@@ -693,7 +693,9 @@ relays protocol steps. Within that tier, the following is normative:
 
 - messages are self-describing, length-prefixed frames;
 - the message set is `Shares(Vec<Share>)` (coordinator → party), `Open(Vec<Share>)` (party →
-  coordinator), `Step(StepCode)`, `Swap{a, b, swap}`, and `Done`;
+  coordinator), `Step(StepCode)`, `Swap{a, b, swap}`, `SwapLayer(Vec<SwapGate>)`, and `Done`.
+- the disclosed-key sort sends one `SwapLayer` per comparator layer. Each gate carries a pair
+  of row indices and its public swap decision. Gates within the layer use disjoint rows.
 - `StepCode` is one of `SumAndOpen = 1`, `MulAndOpen = 2`, `SwapNetworkAndOpen = 3`;
 - field elements travel as canonical unsigned 64-bit big-endian integers, 8 bytes each.
 

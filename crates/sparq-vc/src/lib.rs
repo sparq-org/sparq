@@ -1,4 +1,9 @@
-//! # sparq-vc — W3C Data Integrity (`eddsa-rdfc-2022`) over RDFC-1.0
+//! # sparq-vc — W3C Data Integrity over RDFC-1.0
+//!
+//! Use [`verify_ecdsa`] with a resolved P-256 or P-384 SEC1 issuer key
+//! for `ecdsa-rdfc-2019`. Use [`sign_mldsa44`] and [`verify_mldsa44`] for
+//! the research-grade, externally unaudited W3C `mldsa44-rdfc-2024` draft.
+//! The default [`sign`] and [`verify`] use Ed25519.
 //!
 //! The **vetted, standards-interop** half of verifiable RDF, and the complement
 //! to sparq's ZK estate. Where [`sparq-zk`](https://docs.rs/sparq-zk)'s
@@ -66,7 +71,7 @@
 //!   with [`VcError::InvalidProofOption`]: `verificationMethod` must be an
 //!   absolute IRI, `proofPurpose` one of [`SUPPORTED_PURPOSE_TERMS`] (hashed as
 //!   the `@id` the VC v2 `@context` gives it) or an absolute IRI (hashed
-//!   verbatim), and `created` an XSD 1.1 `xsd:dateTime` (hashed exactly as
+//!   verbatim), and `created` and `expires` XSD 1.1 `xsd:dateTime` values (hashed exactly as
 //!   given). **Incompatibility:** earlier releases appended *any* purpose to
 //!   `sec:`. Only `assertionMethod` (the published vector's purpose) still hashes
 //!   the same, so its signature bytes are unchanged. Proofs they made with
@@ -128,11 +133,22 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod did;
+pub mod ecdsa;
+pub mod mldsa;
+mod quantum;
+pub use mldsa::SUITE as MLDSA44_RDFC_2024;
+pub use quantum::{
+    decode_mldsa44_proof_value, sign_mldsa44, sign_mldsa44_graph, verify_mldsa44,
+    verify_mldsa44_graph, MlDsa44SigningKey,
+};
 mod proof_options;
 mod suite;
 
-pub use proof_options::{ProofOptionError, SUPPORTED_PURPOSE_TERMS};
+pub use proof_options::{validate_created, ProofOptionError, SUPPORTED_PURPOSE_TERMS};
+#[cfg(feature = "vc-api")]
+pub use suite::api;
 pub use suite::{
-    CRYPTOSUITE, DataIntegrityProof, PROOF_TYPE, ProofConfig, SigningKey, VcError, VerifiedProof,
-    VerifyingKey, sign, sign_graph, verify, verify_graph,
+    rdfc_hash_data, sign, sign_graph, verify, verify_ecdsa, verify_ecdsa_hash_data, verify_graph,
+    DataIntegrityProof, ProofConfig, SigningKey, VcError, VerifiedProof, VerifyingKey, CRYPTOSUITE,
+    ECDSA_RDFC_2019, PROOF_TYPE,
 };

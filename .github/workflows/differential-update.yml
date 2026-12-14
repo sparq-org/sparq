@@ -126,7 +126,7 @@ jobs:
           rustup default stable
           rustup show active-toolchain
       - name: Cache cargo + target
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           # Both shards build the identical sparq-bench release-fast binary — share one
           # cache key (and the same key as the query-differential lane, which
@@ -234,7 +234,7 @@ jobs:
           echo "pushed the auto-filed bug bead to main."
       - name: Upload the repro artifact (log + parsed seed/sequence)
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: differential-update-repro-${{ matrix.name }}
           path: |

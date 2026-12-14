@@ -24,7 +24,9 @@
 //!
 //! Fragment honesty (stage 1): SELECT/ASK over BGP + FILTER, with the
 //! solution modifiers that do not change pattern input sets (DISTINCT /
-//! REDUCED / LIMIT-OFFSET / projection). Everything else — property paths,
+//! REDUCED / projection). A solution slice (`LIMIT` / `OFFSET`) is refused
+//! wherever it appears, since it can change which solutions exist.
+//! Everything else — property paths,
 //! OPTIONAL, MINUS, UNION, `GRAPH` (contradictory with graph-set privacy,
 //! plan §2.4), `FROM` / `FROM NAMED` dataset clauses (which would re-define
 //! the dataset the fixed statement is about, so ignoring one mis-scopes the
@@ -154,6 +156,32 @@ pub fn fragment_patterns(sparql: &str) -> Result<Vec<PatternKey>, VerifyError> {
     Ok(out)
 }
 
+/// The refusal every extractor raises for a solution-SLICE node (`LIMIT` and/or
+/// `OFFSET`), at the top level or inside a subquery.
+///
+/// A proof of this design states that a disclosed solution is a MEMBER of the
+/// query's answer. A slice makes that statement unprovable from the disclosed
+/// data in both directions, and neither direction is a privacy choice:
+///
+/// * a positive `OFFSET` (or a `LIMIT` smaller than the answer) selects an
+///   implementation-nondeterministic SUBSET of the unsliced answer, so a witness
+///   for the unsliced evaluation is not a witness for every legal evaluation of
+///   the sliced one — `OFFSET 1` over a one-solution answer makes the answer
+///   EMPTY while the witness for that one solution still checks out;
+/// * `LIMIT 0` makes the answer the empty multiset whatever the data.
+///
+/// Peeling the modifier off and proving membership in the UNSLICED answer would
+/// therefore accept a solution the query text itself excludes. Refused instead,
+/// in every extractor, which is the simplest rule that is sound for all of them.
+/// The compose planner already refuses to PLAN a sliced query
+/// (`sparq_zk_compose::planner`), so this closes the verifier side of the same
+/// rule rather than narrowing what a prover can ask for.
+fn slice_refused() -> VerifyError {
+    VerifyError::UnsupportedFragment(
+        "LIMIT / OFFSET (a solution slice selects an implementation-nondeterministic subset of the answer, and LIMIT 0 empties it, so membership in the unsliced answer does not establish membership in the sliced one)".into(),
+    )
+}
+
 fn collect_patterns(gp: &GraphPattern, out: &mut Vec<PatternKey>) -> Result<(), VerifyError> {
     match gp {
         GraphPattern::Bgp { patterns } => {
@@ -177,8 +205,8 @@ fn collect_patterns(gp: &GraphPattern, out: &mut Vec<PatternKey>) -> Result<(), 
         }
         GraphPattern::Project { inner, .. }
         | GraphPattern::Distinct { inner }
-        | GraphPattern::Reduced { inner }
-        | GraphPattern::Slice { inner, .. } => collect_patterns(inner, out),
+        | GraphPattern::Reduced { inner } => collect_patterns(inner, out),
+        GraphPattern::Slice { .. } => Err(slice_refused()),
         GraphPattern::Path { .. } => {
             Err(VerifyError::UnsupportedFragment("property path".into()))
         }
@@ -279,6 +307,113 @@ pub struct QueryFilter {
     pub bound: u64,
 }
 
+/// One query FILTER comparison with its constant kept as the TYPED RDF literal
+/// the query spells: `?variable op constant`, normalized so the variable is on
+/// the left (a `const op ?var` comparison is flipped, exactly as
+/// [`QueryFilter`] does).
+///
+/// The difference from [`QueryFilter`] is the constant. `QueryFilter::bound` is
+/// a `u64`, so it can only carry a non-negative `xsd:integer`; this keeps the
+/// `oxrdf::Literal` verbatim — datatype, language and lexical form — because a
+/// relying party that wants to PIN a value-lane FILTER input has to derive the
+/// lane, the scale and the encoded bound from exactly those bytes. No
+/// canonicality judgement is made here: a non-canonical lexical form is RETURNED
+/// as spelled, and refusing it is the pinning step's job (where the refusal can
+/// name which encoder rejected it).
+///
+/// Extraction is datatype-GENERAL: any literal operand is accepted. What is NOT
+/// widened is the comparison SHAPE — `?var op literal` (or the flipped form) is
+/// still the only admitted conjunct, so `?a op ?b`, arithmetic, function calls
+/// and IRI operands remain outside the fragment and fail closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedQueryFilter {
+    /// The variable the FILTER constrains (its operand column).
+    pub variable: String,
+    /// The comparison operator, already normalized to `?var op const` form.
+    pub op: FilterCmp,
+    /// The constant operand, verbatim as the query spells it.
+    pub constant: oxrdf::Literal,
+}
+
+/// What a FILTER walk needs in order to turn one parsed comparison into an
+/// obligation, and how to word each refusal.
+///
+/// Implemented twice — for [`QueryFilter`] (integer-only, the established
+/// stage-1 gate) and for [`TypedQueryFilter`] (datatype-general). Private on
+/// purpose: it is an internal factoring of ONE walk, not an extension point. An
+/// open trait here would let a caller define its own notion of "bindable
+/// FILTER", which is exactly the closed, fail-closed decision this module must
+/// own.
+trait FilterExtraction: Sized {
+    /// Parse one comparison `(a, b)` under `op` into a normalized obligation, or
+    /// `None` when the operand pair is outside the extraction's fragment.
+    fn from_comparison(op: FilterCmp, a: &Expression, b: &Expression) -> Option<Self>;
+    /// The refusal for a `Not(..)` whose payload is not an admitted equality.
+    fn not_payload_error(other: &Expression) -> VerifyError;
+    /// The refusal for an expression node that is not an admitted comparison.
+    fn expression_error(other: &Expression) -> VerifyError;
+    /// The refusal for an admitted comparison node with inadmissible operands.
+    fn comparison_error() -> VerifyError;
+}
+
+impl FilterExtraction for QueryFilter {
+    fn from_comparison(op: FilterCmp, a: &Expression, b: &Expression) -> Option<Self> {
+        comparison_filter(op, a, b)
+    }
+    fn not_payload_error(other: &Expression) -> VerifyError {
+        VerifyError::UnsupportedFragment(format!(
+            "FILTER `!(...)` is not a bindable integer `!=` (only `?var != <xsd:integer>` binds): {other:?}"
+        ))
+    }
+    fn expression_error(other: &Expression) -> VerifyError {
+        VerifyError::UnsupportedFragment(format!(
+            "FILTER expression not a bindable integer comparison: {other:?}"
+        ))
+    }
+    fn comparison_error() -> VerifyError {
+        VerifyError::UnsupportedFragment(
+            "FILTER comparison is not `?var <op> <xsd:integer>` (the bindable fragment)".into(),
+        )
+    }
+}
+
+impl FilterExtraction for TypedQueryFilter {
+    fn from_comparison(op: FilterCmp, a: &Expression, b: &Expression) -> Option<Self> {
+        let var_of = |e: &Expression| match e {
+            Expression::Variable(v) => Some(v.as_str().to_string()),
+            _ => None,
+        };
+        let lit_of = |e: &Expression| match e {
+            Expression::Literal(l) => Some(l.clone()),
+            _ => None,
+        };
+        if let (Some(variable), Some(constant)) = (var_of(a), lit_of(b)) {
+            return Some(TypedQueryFilter { variable, op, constant });
+        }
+        // `const op ?var` — flip so the variable is on the left, the same
+        // normalization `comparison_filter` applies.
+        if let (Some(constant), Some(variable)) = (lit_of(a), var_of(b)) {
+            return Some(TypedQueryFilter { variable, op: flip_cmp(op), constant });
+        }
+        None
+    }
+    fn not_payload_error(other: &Expression) -> VerifyError {
+        VerifyError::UnsupportedFragment(format!(
+            "FILTER `!(...)` is not a typed `!=` comparison (only `?var != <literal>` binds): {other:?}"
+        ))
+    }
+    fn expression_error(other: &Expression) -> VerifyError {
+        VerifyError::UnsupportedFragment(format!(
+            "FILTER expression not a typed comparison: {other:?}"
+        ))
+    }
+    fn comparison_error() -> VerifyError {
+        VerifyError::UnsupportedFragment(
+            "FILTER comparison is not `?var <op> <literal>` (the typed fragment)".into(),
+        )
+    }
+}
+
 /// xsd:integer datatype IRI (the only literal datatype the `filter_int`
 /// circuit can bind — see `encode.rs` / `filter_int.nr`).
 const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
@@ -304,24 +439,24 @@ fn flip_cmp(op: FilterCmp) -> FilterCmp {
 /// by any honest proof and must fail closed (audit hardening, lexical-form
 /// note).
 fn comparison_filter(op: FilterCmp, a: &Expression, b: &Expression) -> Option<QueryFilter> {
-    let var_of = |e: &Expression| match e {
-        Expression::Variable(v) => Some(v.as_str().to_string()),
-        _ => None,
-    };
-    let int_of = |e: &Expression| match e {
-        Expression::Literal(l) if l.datatype().as_str() == XSD_INTEGER => {
-            canonical_u64(l.value())
-        }
-        _ => None,
-    };
-    if let (Some(variable), Some(bound)) = (var_of(a), int_of(b)) {
-        return Some(QueryFilter { variable, op, bound });
+    let typed = TypedQueryFilter::from_comparison(op, a, b)?;
+    query_filter_u64(&typed)
+}
+
+/// Reduce a typed conjunct to the established string-lane integer view.
+///
+/// This is the same reduction used by [`fragment_filters`]: only canonical,
+/// non-negative `xsd:integer` literals that fit `u64` have a view. No query is
+/// parsed here; `None` means this conjunct needs a typed value-lane proof.
+pub fn query_filter_u64(filter: &TypedQueryFilter) -> Option<QueryFilter> {
+    if filter.constant.datatype().as_str() != XSD_INTEGER {
+        return None;
     }
-    // `const op ?var` — flip so the variable is on the left.
-    if let (Some(bound), Some(variable)) = (int_of(a), var_of(b)) {
-        return Some(QueryFilter { variable, op: flip_cmp(op), bound });
-    }
-    None
+    Some(QueryFilter {
+        variable: filter.variable.clone(),
+        op: filter.op,
+        bound: canonical_u64(filter.constant.value())?,
+    })
 }
 
 /// Parse a canonical non-negative xsd:integer lexical form to `u64`. Rejects
@@ -349,7 +484,19 @@ fn canonical_u64(lex: &str) -> Option<u64> {
 /// cannot vouch for fails CLOSED rather than being silently disclosed unproven
 /// (audit #10: a FILTER must have a bound sub-proof, so an unbindable FILTER
 /// must be rejected, never ignored).
-fn collect_filter_expr(e: &Expression, out: &mut Vec<QueryFilter>) -> Result<(), VerifyError> {
+///
+/// # One walker, two extractions
+/// The walk itself — flatten `AND`, recognise `Not(Equal(..))` as `!=`, reject
+/// everything else — is identical for the integer-only [`QueryFilter`]
+/// extraction and the datatype-general [`TypedQueryFilter`] one, so it is
+/// written once and parameterised by [`FilterExtraction`]. Only the per-operand
+/// parse and the refusal WORDING differ, and the implementation supplies both.
+/// `QueryFilter`'s arm reproduces the previous messages verbatim, so the
+/// `fragment_filters` surface is unchanged down to its error strings.
+fn collect_filter_expr<T: FilterExtraction>(
+    e: &Expression,
+    out: &mut Vec<T>,
+) -> Result<(), VerifyError> {
     use Expression as E;
     match e {
         E::And(a, b) => {
@@ -372,30 +519,24 @@ fn collect_filter_expr(e: &Expression, out: &mut Vec<QueryFilter>) -> Result<(),
         // anything beyond the equality shape `comparison_filter` already vets.
         E::Not(inner) => match inner.as_ref() {
             E::Equal(a, b) => push_cmp(FilterCmp::Ne, a, b, out),
-            other => Err(VerifyError::UnsupportedFragment(format!(
-                "FILTER `!(...)` is not a bindable integer `!=` (only `?var != <xsd:integer>` binds): {other:?}"
-            ))),
+            other => Err(T::not_payload_error(other)),
         },
-        other => Err(VerifyError::UnsupportedFragment(format!(
-            "FILTER expression not a bindable integer comparison: {other:?}"
-        ))),
+        other => Err(T::expression_error(other)),
     }
 }
 
-fn push_cmp(
+fn push_cmp<T: FilterExtraction>(
     op: FilterCmp,
     a: &Expression,
     b: &Expression,
-    out: &mut Vec<QueryFilter>,
+    out: &mut Vec<T>,
 ) -> Result<(), VerifyError> {
-    match comparison_filter(op, a, b) {
+    match T::from_comparison(op, a, b) {
         Some(qf) => {
             out.push(qf);
             Ok(())
         }
-        None => Err(VerifyError::UnsupportedFragment(
-            "FILTER comparison is not `?var <op> <xsd:integer>` (the bindable fragment)".into(),
-        )),
+        None => Err(T::comparison_error()),
     }
 }
 
@@ -404,6 +545,41 @@ fn push_cmp(
 /// [`QueryFilter`] per integer comparison. Rejects any FILTER outside the
 /// bindable integer fragment (so it cannot be silently disclosed unproven).
 pub fn fragment_filters(sparql: &str) -> Result<Vec<QueryFilter>, VerifyError> {
+    fragment_filters_as::<QueryFilter>(sparql)
+}
+
+/// Re-derive the query's FILTER obligations keeping each constant as the TYPED
+/// RDF literal the query spells, rather than reducing it to a `u64`.
+///
+/// Returns one [`TypedQueryFilter`] per comparison, in the same walk order and
+/// under the same fail-closed discipline as [`fragment_filters`]: `AND` chains
+/// flatten, `?v != c` is recognised, `const op ?var` is flipped so the variable
+/// is on the left, and any FILTER outside the one-comparison-per-conjunct shape
+/// is `Err(UnsupportedFragment)` — never silently dropped.
+///
+/// # Why a second entry point rather than a widening
+/// [`QueryFilter`] carries `bound: u64`, which can only ever represent a
+/// non-negative `xsd:integer`. A relying party that wants to PIN a value-lane
+/// FILTER's constant needs the constant's DATATYPE and LEXICAL FORM, because the
+/// lane, the scale and the encoded bound all derive from them. Widening
+/// `QueryFilter` would change an established verifier-side gate's type; this
+/// leaves that path byte-identical (error strings included) and adds the typed
+/// view beside it.
+///
+/// # Honest scope
+/// This is a QUERY-side extraction only. It decides nothing about any proof: it
+/// does not route a filter to a lane, does not encode a constant, and does not
+/// discharge any FILTER obligation. What consumes it is the relying party's
+/// value-lane pin check, whose own gates are CLOSED (see
+/// `sparq_zk_compose::value_pin`).
+pub fn fragment_typed_filters(sparql: &str) -> Result<Vec<TypedQueryFilter>, VerifyError> {
+    fragment_filters_as::<TypedQueryFilter>(sparql)
+}
+
+/// The shared body of [`fragment_filters`] and [`fragment_typed_filters`]: ONE
+/// independent `spargebra` parse, the same `SELECT`/`ASK`-only + no-dataset-clause
+/// admission, and the same walk, with the extraction supplied by `T`.
+fn fragment_filters_as<T: FilterExtraction>(sparql: &str) -> Result<Vec<T>, VerifyError> {
     let query = spargebra::SparqlParser::new()
         .parse_query(sparql)
         .map_err(|e| VerifyError::Parse(e.to_string()))?;
@@ -418,7 +594,10 @@ pub fn fragment_filters(sparql: &str) -> Result<Vec<QueryFilter>, VerifyError> {
     Ok(out)
 }
 
-fn collect_filters_gp(gp: &GraphPattern, out: &mut Vec<QueryFilter>) -> Result<(), VerifyError> {
+fn collect_filters_gp<T: FilterExtraction>(
+    gp: &GraphPattern,
+    out: &mut Vec<T>,
+) -> Result<(), VerifyError> {
     match gp {
         GraphPattern::Bgp { .. } => Ok(()),
         GraphPattern::Filter { expr, inner } => {
@@ -434,8 +613,8 @@ fn collect_filters_gp(gp: &GraphPattern, out: &mut Vec<QueryFilter>) -> Result<(
         }
         GraphPattern::Project { inner, .. }
         | GraphPattern::Distinct { inner }
-        | GraphPattern::Reduced { inner }
-        | GraphPattern::Slice { inner, .. } => collect_filters_gp(inner, out),
+        | GraphPattern::Reduced { inner } => collect_filters_gp(inner, out),
+        GraphPattern::Slice { .. } => Err(slice_refused()),
         // Every other node is already rejected by `collect_patterns`; the
         // verifier always calls `recheck` (which runs `fragment_patterns`)
         // before/with the filter extraction, so a structurally-unsupported
@@ -923,8 +1102,8 @@ fn collect_expr_obligations_gp(
         }
         GraphPattern::Project { inner, .. }
         | GraphPattern::Distinct { inner }
-        | GraphPattern::Reduced { inner }
-        | GraphPattern::Slice { inner, .. } => collect_expr_obligations_gp(inner, out),
+        | GraphPattern::Reduced { inner } => collect_expr_obligations_gp(inner, out),
+        GraphPattern::Slice { .. } => Err(slice_refused()),
         // Everything else (paths, UNION, OPTIONAL, MINUS, GRAPH, VALUES,
         // aggregates/Group — so HAVING over an aggregate — ORDER BY, SERVICE,
         // …) is outside the structural surface this extractor models and FAILS
@@ -1284,14 +1463,20 @@ pub fn fragment_query(sparql: &str) -> Result<FragmentQuery, VerifyError> {
     reject_dataset_clause(&query)?;
 
     // Peel the OUTER solution-modifier stack (membership-indifferent:
-    // LIMIT/OFFSET, DISTINCT/REDUCED) down to the query's own projection.
-    // Any Project encountered DEEPER in the tree is a subquery.
+    // DISTINCT/REDUCED) down to the query's own projection. Any Project
+    // encountered DEEPER in the tree is a subquery.
+    //
+    // A solution SLICE is NOT membership-indifferent and is refused rather than
+    // peeled — see `slice_refused`.
     let mut node = pattern;
-    while let GraphPattern::Slice { inner, .. }
-    | GraphPattern::Distinct { inner }
-    | GraphPattern::Reduced { inner } = node
-    {
-        node = inner.as_ref();
+    loop {
+        match node {
+            GraphPattern::Slice { .. } => return Err(slice_refused()),
+            GraphPattern::Distinct { inner } | GraphPattern::Reduced { inner } => {
+                node = inner.as_ref();
+            }
+            _ => break,
+        }
     }
     let (projected, body): (Vec<String>, &GraphPattern) =
         if let GraphPattern::Project { inner, variables } = node {
@@ -1383,14 +1568,12 @@ fn collect_extended(
         GraphPattern::Distinct { inner } | GraphPattern::Reduced { inner } => {
             collect_extended(inner, fresh)
         }
-        // A Slice HERE is inside a subquery (the top-level one was peeled):
-        // it selects an implementation-nondeterministic subset of the inner
-        // evaluation, so a membership witness for the unrestricted inner
-        // evaluation is NOT a witness for every legal evaluation of the
-        // sliced one. Fail closed.
-        GraphPattern::Slice { .. } => Err(VerifyError::UnsupportedFragment(
-            "LIMIT / OFFSET inside a subquery (nondeterministic subset selection — the membership statement is defined over the unrestricted inner evaluation)".into(),
-        )),
+        // A Slice at ANY depth is refused, here as at the top level
+        // (`slice_refused`): inside a subquery it selects an
+        // implementation-nondeterministic subset of the inner evaluation, so a
+        // membership witness for the unrestricted inner evaluation is not a
+        // witness for every legal evaluation of the sliced one.
+        GraphPattern::Slice { .. } => Err(slice_refused()),
         GraphPattern::OrderBy { .. } => Err(VerifyError::UnsupportedFragment(
             "ORDER BY (membership-indifferent but implies an unproved top-k claim; excluded pending an explicit order-not-proved manifest flag)".into(),
         )),
@@ -1998,6 +2181,207 @@ mod tests {
     }
 
     #[test]
+    fn typed_integer_reduction_matches_the_established_filter_view() {
+        for (expr, reducible) in [
+            ("?o >= 18", true), ("18 < ?o", true), ("!(?o = 18)", true),
+            ("?o = 18446744073709551615", true),
+            ("?o = 18446744073709551616", false),
+            ("?o = \"018\"^^<http://www.w3.org/2001/XMLSchema#integer>", false),
+            ("?o = \"+18\"^^<http://www.w3.org/2001/XMLSchema#integer>", false),
+            ("?o = \"-1\"^^<http://www.w3.org/2001/XMLSchema#integer>", false),
+            ("?o = 1.5", false), ("?o = true", false), ("?o = \"18\"", false),
+        ] {
+            let query = format!("SELECT * WHERE {{ ?s ?p ?o FILTER({expr}) }}");
+            let typed = fragment_typed_filters(&query).unwrap();
+            let view = query_filter_u64(&typed[0]);
+            assert_eq!(view.is_some(), reducible, "{expr}");
+            if let Some(view) = view {
+                assert_eq!(fragment_filters(&query).unwrap(), vec![view]);
+            } else {
+                assert!(fragment_filters(&query).is_err(), "{expr}");
+            }
+        }
+    }
+
+    // =====================================================================
+    // Typed FILTER extraction (`fragment_typed_filters`) + the regression that
+    // factoring the walk left `fragment_filters` byte-identical.
+    // =====================================================================
+
+    fn typed_lit(value: &str, datatype: &str) -> oxrdf::Literal {
+        oxrdf::Literal::new_typed_literal(value, oxrdf::NamedNode::new_unchecked(datatype))
+    }
+
+    /// The typed extraction keeps the constant's DATATYPE and LEXICAL FORM, and
+    /// normalizes the operand order exactly as the integer path does.
+    #[test]
+    fn typed_filters_keep_the_literal_verbatim_in_both_operand_orders() {
+        let dt = "http://www.w3.org/2001/XMLSchema#decimal";
+        let q = format!(
+            "SELECT ?s ?p WHERE {{ ?s <http://ex/p> ?p FILTER(?p >= \"1.50\"^^<{}>) }}",
+            dt
+        );
+        assert_eq!(
+            fragment_typed_filters(&q).unwrap(),
+            vec![TypedQueryFilter {
+                variable: "p".into(),
+                op: FilterCmp::Ge,
+                constant: typed_lit("1.50", dt),
+            }],
+            "the lexical form `1.50` must survive verbatim — the scale is in it"
+        );
+        let q2 = format!(
+            "SELECT ?s ?p WHERE {{ ?s <http://ex/p> ?p FILTER(\"1.50\"^^<{}> <= ?p) }}",
+            dt
+        );
+        assert_eq!(
+            fragment_typed_filters(&q2).unwrap(),
+            vec![TypedQueryFilter {
+                variable: "p".into(),
+                op: FilterCmp::Ge,
+                constant: typed_lit("1.50", dt),
+            }],
+            "const <= ?var must normalize to ?var >= const"
+        );
+    }
+
+    /// Datatypes the integer path refuses are IN the typed fragment (that is the
+    /// point of the second entry point), and `!=` / `AND` behave as in the
+    /// integer walk.
+    #[test]
+    fn typed_filters_admit_non_integer_datatypes_and_the_same_shapes() {
+        let dbl = "http://www.w3.org/2001/XMLSchema#double";
+        let q = format!(
+            "SELECT ?s ?h WHERE {{ ?s <http://ex/h> ?h FILTER(?h != \"1.5\"^^<{}>) }}",
+            dbl
+        );
+        // The integer path refuses this; the typed path admits it.
+        assert!(matches!(
+            fragment_filters(&q),
+            Err(VerifyError::UnsupportedFragment(_))
+        ));
+        assert_eq!(
+            fragment_typed_filters(&q).unwrap(),
+            vec![TypedQueryFilter {
+                variable: "h".into(),
+                op: FilterCmp::Ne,
+                constant: typed_lit("1.5", dbl),
+            }]
+        );
+
+        // An `AND` chain flattens, one obligation per conjunct, in query order.
+        let dt = "http://www.w3.org/2001/XMLSchema#integer";
+        let q2 = format!(
+            "SELECT ?s ?a WHERE {{ ?s <http://ex/a> ?a FILTER(?a >= \"1\"^^<{dt}> && ?a < \"9\"^^<{dt}>) }}"
+        );
+        let fs = fragment_typed_filters(&q2).unwrap();
+        assert_eq!(fs.len(), 2);
+        assert_eq!(fs[0].op, FilterCmp::Ge);
+        assert_eq!(fs[1].op, FilterCmp::Lt);
+
+        // A NON-canonical lexical form is returned AS SPELLED — refusing it is
+        // the pinning step's job, not the extraction's.
+        let q3 = format!(
+            "SELECT ?s ?a WHERE {{ ?s <http://ex/a> ?a FILTER(?a >= \"018\"^^<{}>) }}",
+            dt
+        );
+        assert!(matches!(
+            fragment_filters(&q3),
+            Err(VerifyError::UnsupportedFragment(_))
+        ));
+        assert_eq!(
+            fragment_typed_filters(&q3).unwrap()[0].constant,
+            typed_lit("018", dt)
+        );
+    }
+
+    /// The typed extraction widens the DATATYPE axis only: the comparison SHAPE
+    /// stays exactly as closed as the integer walk's.
+    #[test]
+    fn typed_filters_still_fail_closed_outside_the_comparison_shape() {
+        let dt = "http://www.w3.org/2001/XMLSchema#integer";
+        for q in [
+            // var vs var
+            "SELECT ?s WHERE { ?s <http://ex/a> ?a . ?s <http://ex/b> ?b FILTER(?a >= ?b) }".to_string(),
+            // disjunction
+            format!("SELECT ?s WHERE {{ ?s <http://ex/a> ?a FILTER(?a >= \"1\"^^<{dt}> || ?a < \"0\"^^<{dt}>) }}"),
+            // arithmetic operand
+            format!("SELECT ?s WHERE {{ ?s <http://ex/a> ?a FILTER(?a + \"1\"^^<{dt}> >= \"2\"^^<{dt}>) }}"),
+            // negation of a non-equality
+            format!("SELECT ?s WHERE {{ ?s <http://ex/a> ?a FILTER(!(?a > \"1\"^^<{dt}>)) }}"),
+            // an IRI operand is not a literal constant
+            "SELECT ?s WHERE { ?s <http://ex/a> ?a FILTER(?a = <http://ex/x>) }".to_string(),
+            // EXISTS
+            "SELECT ?s WHERE { ?s <http://ex/a> ?a FILTER(EXISTS { ?s <http://ex/b> ?b }) }".to_string(),
+        ] {
+            assert!(
+                matches!(
+                    fragment_typed_filters(&q),
+                    Err(VerifyError::UnsupportedFragment(_))
+                ),
+                "must fail closed: {q}"
+            );
+        }
+        // And the admission boundary is the same: CONSTRUCT / DESCRIBE are out.
+        assert!(fragment_typed_filters("CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }").is_err());
+    }
+
+    /// REGRESSION for the walker factoring: `fragment_filters`'s accept/reject
+    /// decisions AND its refusal strings must be exactly what they were before
+    /// the walk was shared with the typed extraction. The messages are asserted
+    /// verbatim because they are the only observable the refactor could have
+    /// silently moved.
+    #[test]
+    fn fragment_filters_messages_are_unchanged_by_the_shared_walker() {
+        let dt = "http://www.w3.org/2001/XMLSchema#integer";
+
+        // (1) An admitted comparison node with inadmissible operands.
+        let q = "SELECT ?s WHERE { ?s <http://ex/h> ?h FILTER(?h >= \"18\") }";
+        match fragment_filters(q) {
+            Err(VerifyError::UnsupportedFragment(msg)) => assert_eq!(
+                msg,
+                "FILTER comparison is not `?var <op> <xsd:integer>` (the bindable fragment)"
+            ),
+            other => panic!("expected UnsupportedFragment, got {other:?}"),
+        }
+
+        // (2) A `Not(..)` whose payload is not an equality.
+        let q = format!("SELECT ?s WHERE {{ ?s <http://ex/a> ?a FILTER(!(?a > \"1\"^^<{dt}>)) }}");
+        match fragment_filters(&q) {
+            Err(VerifyError::UnsupportedFragment(msg)) => assert!(
+                msg.starts_with(
+                    "FILTER `!(...)` is not a bindable integer `!=` (only `?var != <xsd:integer>` binds): "
+                ),
+                "unexpected message: {msg}"
+            ),
+            other => panic!("expected UnsupportedFragment, got {other:?}"),
+        }
+
+        // (3) An expression node that is not an admitted comparison.
+        let q = format!(
+            "SELECT ?s WHERE {{ ?s <http://ex/a> ?a FILTER(?a >= \"1\"^^<{dt}> || ?a < \"0\"^^<{dt}>) }}"
+        );
+        match fragment_filters(&q) {
+            Err(VerifyError::UnsupportedFragment(msg)) => assert!(
+                msg.starts_with("FILTER expression not a bindable integer comparison: "),
+                "unexpected message: {msg}"
+            ),
+            other => panic!("expected UnsupportedFragment, got {other:?}"),
+        }
+
+        // (4) And the typed path's messages are its OWN, so the two surfaces
+        // cannot be confused in a log.
+        let q = "SELECT ?s WHERE { ?s <http://ex/a> ?a . ?s <http://ex/b> ?b FILTER(?a >= ?b) }";
+        match fragment_typed_filters(q) {
+            Err(VerifyError::UnsupportedFragment(msg)) => assert_eq!(
+                msg,
+                "FILTER comparison is not `?var <op> <literal>` (the typed fragment)"
+            ),
+            other => panic!("expected UnsupportedFragment, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn unbindable_filters_fail_closed() {
         // Non-integer / arithmetic / var-var / disjunction / non-canonical:
         // each is OUTSIDE the bindable fragment and must REJECT (never be
@@ -2225,10 +2609,9 @@ mod tests {
         assert!(fq.projected.is_empty());
         assert_eq!(fq.branches[0].path_reach[0].closure, PathClosure::ZeroOrMore);
 
-        let fq = fragment_query(
-            "SELECT DISTINCT ?s WHERE { ?s <http://ex/p> ?o } LIMIT 5 OFFSET 2",
-        )
-        .unwrap();
+        // DISTINCT / REDUCED are peeled; a solution SLICE is refused instead of
+        // peeled (`every_solution_slice_is_refused`).
+        let fq = fragment_query("SELECT DISTINCT ?s WHERE { ?s <http://ex/p> ?o }").unwrap();
         assert_eq!(fq.projected, vec!["s".to_string()]);
         assert_eq!(fq.branches[0].patterns.len(), 1);
     }
@@ -2336,7 +2719,7 @@ mod tests {
             // Subquery composed of NON-fragment operators.
             (
                 "SELECT * WHERE { { SELECT ?x WHERE { ?x <http://ex/p> ?y } LIMIT 3 } }",
-                "LIMIT / OFFSET inside a subquery",
+                "LIMIT / OFFSET",
             ),
             (
                 "SELECT * WHERE { { SELECT ?x WHERE { ?x <http://ex/p> ?y } ORDER BY ?x } }",
@@ -2373,6 +2756,76 @@ mod tests {
             }
         }
         assert!(matches!(fragment_query("SELECT WHERE"), Err(VerifyError::Parse(_))));
+    }
+
+    /// EVERY solution slice is refused rather than peeled away — at the top
+    /// level and inside a subquery, with any `LIMIT`, any `OFFSET`, or both.
+    ///
+    /// The case that forces the whole-node rule rather than a `LIMIT 0` one is a
+    /// positive OFFSET: `SELECT ?x WHERE { VALUES ?x { <urn:a> } } OFFSET 1` has
+    /// the EMPTY answer (its one solution is skipped), yet peeling the slice off
+    /// left the rest to be re-derived as the unsliced query, whose answer does
+    /// contain that solution — so a presentation disclosing it was an answer to a
+    /// query that has none. `LIMIT 0` is the same fault with a different
+    /// modifier, and a `LIMIT` smaller than the answer selects an
+    /// implementation-nondeterministic subset. The membership-indifferent
+    /// modifiers (`DISTINCT` / `REDUCED`) are still peeled.
+    #[test]
+    fn every_solution_slice_is_refused() {
+        for q in [
+            // The counterexample: a positive OFFSET empties a one-solution answer.
+            "SELECT ?x WHERE { VALUES ?x { <urn:a> } } OFFSET 1",
+            "SELECT ?s WHERE { VALUES ?s { <http://ex/a> } } LIMIT 0",
+            "SELECT * WHERE { ?s <http://ex/p> ?o } LIMIT 0",
+            "SELECT * WHERE { ?s <http://ex/p> ?o } LIMIT 0 OFFSET 3",
+            "ASK { ?s <http://ex/p> ?o } LIMIT 0",
+            // Slices that keep SOME solution are refused too: which solutions
+            // they keep is not determined by the query.
+            "SELECT * WHERE { ?s <http://ex/p> ?o } LIMIT 1",
+            "SELECT * WHERE { ?s <http://ex/p> ?o } LIMIT 10 OFFSET 2",
+            "SELECT * WHERE { ?s <http://ex/p> ?o } OFFSET 5",
+            "SELECT DISTINCT ?s WHERE { ?s <http://ex/p> ?o } LIMIT 5 OFFSET 2",
+            "ASK { ?s <http://ex/a>* ?o } LIMIT 1",
+            // ... and at depth, inside a subquery.
+            "SELECT * WHERE { { SELECT ?x WHERE { ?x <http://ex/p> ?y } LIMIT 3 } }",
+            "SELECT * WHERE { { SELECT ?x WHERE { ?x <http://ex/p> ?y } OFFSET 1 } }",
+        ] {
+            match fragment_query(q) {
+                Err(VerifyError::UnsupportedFragment(msg)) => {
+                    assert!(msg.contains("LIMIT / OFFSET"), "{q}: got `{msg}`")
+                }
+                other => panic!("{q}: every solution slice must be refused, got {other:?}"),
+            }
+        }
+        // The FLAT extractors refuse it too, each on its own: `recheck`'s pattern
+        // walk, the FILTER extraction and the expression-tree extraction all used
+        // to descend THROUGH a slice.
+        let flat = "SELECT * WHERE { ?s <http://ex/p> ?o FILTER(?o >= 18) } LIMIT 1";
+        for (what, got) in [
+            ("fragment_patterns", fragment_patterns(flat).map(|_| ())),
+            ("fragment_filters", fragment_filters(flat).map(|_| ())),
+            ("fragment_expr_trees", fragment_expr_trees(flat).map(|_| ())),
+        ] {
+            match got {
+                Err(VerifyError::UnsupportedFragment(msg)) => {
+                    assert!(msg.contains("LIMIT / OFFSET"), "{what}: got `{msg}`")
+                }
+                other => panic!("{what}: a sliced query must be refused, got {other:?}"),
+            }
+        }
+        // CONTROL: the membership-indifferent modifiers are still peeled, and the
+        // branch structure under them is unchanged.
+        let base = fragment_query("SELECT * WHERE { ?s <http://ex/p> ?o }").unwrap();
+        for q in [
+            "SELECT DISTINCT * WHERE { ?s <http://ex/p> ?o }",
+            "SELECT REDUCED * WHERE { ?s <http://ex/p> ?o }",
+        ] {
+            assert_eq!(fragment_query(q).as_ref(), Ok(&base), "{q} must still be peeled");
+        }
+        // CONTROL: the same queries without their slice are accepted, so the
+        // refusals above are the slice's doing and not the fixtures'.
+        assert!(fragment_query("SELECT ?x WHERE { VALUES ?x { <urn:a> } }").is_ok());
+        assert!(fragment_patterns("SELECT * WHERE { ?s <http://ex/p> ?o FILTER(?o >= 18) }").is_ok());
     }
 
     #[test]

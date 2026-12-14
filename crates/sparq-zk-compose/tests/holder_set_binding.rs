@@ -34,8 +34,9 @@
 //! `HolderSetMalformedProof`, and a crafted-blob `HolderSetRootMismatch`, all
 //! reachable before any bb call because `bind_holder_set` runs after the
 //! per-sub-proof bb loop and these fire on EMPTY `sub_proofs`). The full
-//! prove→verify→tamper round-trips are `#[ignore]` + toolchain-gated (skip cleanly
-//! when nargo/bb are absent), mirroring `holder_pok_binding.rs` /
+//! prove→verify→tamper round-trips are `#[ignore]` + LIVE (they fail loud when
+//! nargo/bb are absent, unless the lane declares itself toolchain-free), mirroring
+//! `holder_pok_binding.rs` /
 //! `family_members_pzet.rs`.
 
 use oxrdf::{Literal, NamedNode, NamedOrBlankNode, Term, Triple};
@@ -44,7 +45,7 @@ use sparq_zk::encode::salt_from_bytes;
 use sparq_zk::field::{field_to_be_bytes_32, Fr};
 use sparq_zk::sig::{public_key_to_hex, PublicKey, SecretKey, SignatureScheme};
 use sparq_zk_compose::build::{build_scan, Pattern, Slot};
-use sparq_zk_compose::driver::{CircuitProver, ProofArtifacts};
+use sparq_zk_compose::driver::{CircuitProver, DriverError, ProofArtifacts};
 use sparq_zk_compose::holder::{
     holder_pok_witness, holder_set_membership_witness, holder_set_prover_toml, holder_set_root,
     HolderSetWitness,
@@ -79,6 +80,18 @@ const HOLDER_SET_DEPTH: u32 = 4;
 /// commitment still needs an issuer attestation + revocation reference to pass the
 /// prefilter, exactly like every other scan e2e).
 const ISSUER_SEED: u64 = 1;
+
+/// The STRING-CANONICAL commitment method's `zk:scheme` digest -- the method the
+/// fixtures below commit under, and the one their issuer now ATTESTS.
+///
+/// The fixtures sign the METHOD-BOUND presentation message (`ZKSIG_M5`) rather
+/// than the method-unbound `ZKSIG_C3`, because `MethodPolicy::current` now
+/// refuses an unbound attestation.
+fn string_canonical_scheme() -> Fr {
+    sparq_zk::sig::scheme_iri_to_field(
+        sparq_zk::commit::CommitmentMethod::StringCanonicalV1.scheme_iri(),
+    )
+}
 
 fn iri(s: &str) -> NamedNode {
     NamedNode::new(s).unwrap()
@@ -180,7 +193,7 @@ fn attest_bearer(commitment: Fr, salt: Fr, sk: &SecretKey) -> CommitmentAttestat
     CommitmentAttestation {
         commitment: FieldHex::from_field(&commitment),
         issuer_public_key: public_key_to_hex(&sk.public_key()),
-        signature: sk.sign_commitment_with_status(
+        signature: sk.sign_presentation_with_status_and_scheme(
             &commitment,
             &salt,
             &sparq_zk::sig::status_ref_digest(
@@ -188,6 +201,7 @@ fn attest_bearer(commitment: Fr, salt: Fr, sk: &SecretKey) -> CommitmentAttestat
                 STATUS_INDEX,
                 STATUS_VERSION,
             ),
+            &string_canonical_scheme(),
         ),
         cryptosuite: SignatureScheme::Poseidon2SchnorrV1
             .cryptosuite_iri()
@@ -203,16 +217,7 @@ fn attest_bearer(commitment: Fr, salt: Fr, sk: &SecretKey) -> CommitmentAttestat
     }
 }
 
-fn toolchain_available() -> bool {
-    fn on_path(tool: &str) -> bool {
-        std::process::Command::new(tool)
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-    on_path("nargo") && on_path("bb")
-}
+mod support;
 
 /// A minimal `Challenge`-bound manifest carrying a single `HolderSetProof` and NO
 /// `sub_proofs` (so the bb sub-proof loop is a no-op and the structural
@@ -299,7 +304,7 @@ fn holder_set_proof_serde_round_trip() {
 #[test]
 fn holder_set_circuit_id_round_trips() {
     let id = CircuitId::HolderSet { depth: HOLDER_SET_DEPTH };
-    assert_eq!(id.package(), "holder_set_d4");
+    assert_eq!(id.package().unwrap(), "holder_set_d4");
     let json = serde_json::to_string(&id).expect("serializes");
     let back: CircuitId = serde_json::from_str(&json).expect("deserializes");
     assert_eq!(back, id, "HolderSet CircuitId round-trips");
@@ -578,10 +583,12 @@ fn manifest_with_scan_and_set(
 #[test]
 #[ignore = "requires nargo + bb on PATH"]
 fn hidden_holder_set_in_set_verifies_end_to_end() {
-    if !toolchain_available() {
-        eprintln!("nargo/bb absent; skipping");
+    let Some(live) = support::gate(
+        "hidden_holder_set_in_set_verifies_end_to_end",
+        &["nargo", "bb"],
+    ) else {
         return;
-    }
+    };
     let prover = CircuitProver::from_crate_root();
     let depth = HOLDER_SET_DEPTH;
     let holders = holder_set_keys();
@@ -621,6 +628,7 @@ fn hidden_holder_set_in_set_verifies_end_to_end() {
         &InMemorySeenNonces::new(),
     )
     .expect("an in-set holder's set-membership proof verifies end-to-end");
+    support::complete(live);
 }
 
 /// NEGATIVE end-to-end (the trust anchor): the SAME in-set holder's proof, but the
@@ -630,10 +638,12 @@ fn hidden_holder_set_in_set_verifies_end_to_end() {
 #[test]
 #[ignore = "requires nargo + bb on PATH"]
 fn hidden_holder_set_forged_set_root_rejected_end_to_end() {
-    if !toolchain_available() {
-        eprintln!("nargo/bb absent; skipping");
+    let Some(live) = support::gate(
+        "hidden_holder_set_forged_set_root_rejected_end_to_end",
+        &["nargo", "bb"],
+    ) else {
         return;
-    }
+    };
     let prover = CircuitProver::from_crate_root();
     let depth = HOLDER_SET_DEPTH;
     // The PROVER's set (includes the in-set holder) and its root.
@@ -684,24 +694,44 @@ fn hidden_holder_set_forged_set_root_rejected_end_to_end() {
         Err(CheckError::HolderSetRootMismatch) => {}
         other => panic!("expected HolderSetRootMismatch (forged set), got {other:?}"),
     }
+    support::complete(live);
 }
 
 /// NEGATIVE end-to-end (unprovable witness): an OUT-OF-SET holder cannot produce a
 /// satisfying `holder_set_d{depth}` witness against the relying party's
 /// authoritative root — the membership fold cannot recompute the root for a
-/// non-member digest, so `nargo execute` / `bb prove` FAILS (the proof never
-/// exists). Asserted by the prove call returning an error.
+/// non-member digest, so `nargo execute` FAILS (the proof never exists). The SAME
+/// prover first proves an IN-SET holder against the same root and depth, so the
+/// refusal below cannot be an infrastructure failure of this member, and the
+/// refusal must name the membership constraint.
 #[test]
 #[ignore = "requires nargo + bb on PATH"]
 fn hidden_holder_set_out_of_set_holder_is_unprovable_end_to_end() {
-    if !toolchain_available() {
-        eprintln!("nargo/bb absent; skipping");
+    let Some(live) = support::gate(
+        "hidden_holder_set_out_of_set_holder_is_unprovable_end_to_end",
+        &["nargo", "bb"],
+    ) else {
         return;
-    }
+    };
     let prover = CircuitProver::from_crate_root();
     let depth = HOLDER_SET_DEPTH;
     let holders = holder_set_keys();
     let root = holder_set_root(&holders, depth).unwrap();
+
+    // Positive control: an in-set holder proves against this root and depth.
+    let in_set_index = holders
+        .iter()
+        .position(|h| *h == SecretKey::from_seed(IN_SET_HOLDER_SEED).public_key())
+        .unwrap() as u64;
+    prove_holder_set(
+        &prover,
+        IN_SET_HOLDER_SEED,
+        &root,
+        &holders,
+        depth,
+        in_set_index,
+        "out_of_set_honest",
+    );
 
     // The out-of-set holder, trying to claim slot 0 (any slot) with that slot's path.
     let hsk = SecretKey::from_seed(OUT_OF_SET_HOLDER_SEED);
@@ -711,9 +741,16 @@ fn hidden_holder_set_out_of_set_holder_is_unprovable_end_to_end() {
     let challenge = FieldHex(CHALLENGE_HEX.into()).to_field().unwrap();
     let toml = holder_set_prover_toml(&challenge, &root, &witness);
     let out = scratch("out_of_set_unprovable");
-    let result = prover.prove_in(&CircuitId::HolderSet { depth }, &toml, &out, "out_of_set");
-    assert!(
-        result.is_err(),
-        "an out-of-set holder must NOT be able to produce a holder_set proof against the trusted root (membership fold fails)"
-    );
+    match prover.prove_in(&CircuitId::HolderSet { depth }, &toml, &out, "out_of_set") {
+        Err(DriverError::Tool { tool, stderr }) => assert!(
+            tool.starts_with("nargo")
+                && stderr.contains("holder is not a member of the committed holder set"),
+            "an out-of-set holder must be refused by the membership fold, got `{tool}`:\n{stderr}"
+        ),
+        Err(other) => panic!("infrastructure failure, not a constraint refusal: {other}"),
+        Ok(_) => panic!(
+            "an out-of-set holder must NOT be able to produce a holder_set proof against the trusted root"
+        ),
+    }
+    support::complete(live);
 }

@@ -16,9 +16,16 @@
     {
       "key": "dual-leaf",
       "iri": "https://sparq.dev/ns/zk#poseidon2-dualleaf-v1",
+      "production_selectable": false,
+      "removes_inv_vl": true,
+      "note": "The FIRST dual-leaf version, SUPERSEDED by dual-leaf-v2. Still recognised for legacy string-lane verification; value members are refused, but no longer selectable for new issuance: its value-lane constants are plain folds of the datatype bytes and its reserved no-value sentinel lies inside the reachable value-handle band, leaving the research/zk-field-native-encoding.md section 14.1 reserved-tag requirement unmet. REMOVES INV-VL (value<->lexical agreement becomes trusted-issuer-honesty; CR-G8 / sq-qhy4). Opt-in (`dual-leaf` feature)."
+    },
+    {
+      "key": "dual-leaf-v2",
+      "iri": "https://sparq.dev/ns/zk#poseidon2-dualleaf-v2",
       "production_selectable": true,
       "removes_inv_vl": true,
-      "note": "The #769 value-optimised method: unlocks the value lane AND keeps term identity (via lexical_component). REMOVES INV-VL (value<->lexical agreement becomes trusted-issuer-honesty; CR-G8 / sq-qhy4). Opt-in (`dual-leaf` feature); host leaf encoding (sq-j506) not yet implemented."
+      "note": "The VERSIONED dual-leaf method, and the dual-leaf version a new issuance selects: value-lane constants derived in BLAKE3 key-derivation mode over a length-framed (datatype, params) pair, a no-value sentinel asserted outside the reachable value-handle band, and a dedicated bit-domain xsd:boolean member (filter_value_dl_bool) that constrains its handle and its bound to {0, 1} in-circuit. Dedicated component-witnessed scan/join members have their own dispatch row. REMOVES INV-VL exactly as v1 does \u2014 the versioning changes constant derivation, not the trust model (CR-G8 / sq-qhy4). Opt-in (`dual-leaf` feature)."
     },
     {
       "key": "value-only",
@@ -40,6 +47,9 @@
         "dual-leaf": {
           "legal": true
         },
+        "dual-leaf-v2": {
+          "legal": true
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -54,6 +64,9 @@
           "legal": true
         },
         "dual-leaf": {
+          "legal": true
+        },
+        "dual-leaf-v2": {
           "legal": true
         },
         "value-only": {
@@ -72,6 +85,9 @@
         "dual-leaf": {
           "legal": true
         },
+        "dual-leaf-v2": {
+          "legal": true
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -86,6 +102,9 @@
           "legal": true
         },
         "dual-leaf": {
+          "legal": true
+        },
+        "dual-leaf-v2": {
           "legal": true
         },
         "value-only": {
@@ -104,6 +123,9 @@
         "dual-leaf": {
           "legal": true
         },
+        "dual-leaf-v2": {
+          "legal": true
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -118,6 +140,9 @@
           "legal": true
         },
         "dual-leaf": {
+          "legal": true
+        },
+        "dual-leaf-v2": {
           "legal": true
         },
         "value-only": {
@@ -136,6 +161,9 @@
         "dual-leaf": {
           "legal": true
         },
+        "dual-leaf-v2": {
+          "legal": true
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -150,6 +178,9 @@
           "legal": true
         },
         "dual-leaf": {
+          "legal": true
+        },
+        "dual-leaf-v2": {
           "legal": true
         },
         "value-only": {
@@ -168,6 +199,9 @@
         "dual-leaf": {
           "legal": true
         },
+        "dual-leaf-v2": {
+          "legal": true
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -182,6 +216,9 @@
           "legal": true
         },
         "dual-leaf": {
+          "legal": true
+        },
+        "dual-leaf-v2": {
           "legal": true
         },
         "value-only": {
@@ -200,6 +237,9 @@
         "dual-leaf": {
           "legal": true
         },
+        "dual-leaf-v2": {
+          "legal": true
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -216,9 +256,32 @@
         "dual-leaf": {
           "legal": true
         },
+        "dual-leaf-v2": {
+          "legal": true
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
+        }
+      }
+    },
+    "filter_value_dl_bool": {
+      "circuit_size": 3032,
+      "lane": "value",
+      "configs": {
+        "string-canonical": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf": {
+          "legal": false,
+          "reason": "LegacyV1ValueMember"
+        },
+        "dual-leaf-v2": {
+          "legal": true
+        },
+        "value-only": {
+          "legal": true
         }
       }
     },
@@ -231,6 +294,10 @@
           "reason": "IllegalPair"
         },
         "dual-leaf": {
+          "legal": false,
+          "reason": "LegacyV1ValueMember"
+        },
+        "dual-leaf-v2": {
           "legal": true
         },
         "value-only": {
@@ -247,6 +314,10 @@
           "reason": "IllegalPair"
         },
         "dual-leaf": {
+          "legal": false,
+          "reason": "LegacyV1ValueMember"
+        },
+        "dual-leaf-v2": {
           "legal": true
         },
         "value-only": {
@@ -263,6 +334,10 @@
           "reason": "IllegalPair"
         },
         "dual-leaf": {
+          "legal": false,
+          "reason": "LegacyV1ValueMember"
+        },
+        "dual-leaf-v2": {
           "legal": true
         },
         "value-only": {
@@ -279,6 +354,10 @@
           "reason": "IllegalPair"
         },
         "dual-leaf": {
+          "legal": false,
+          "reason": "LegacyV1ValueMember"
+        },
+        "dual-leaf-v2": {
           "legal": true
         },
         "value-only": {
@@ -294,6 +373,9 @@
           "legal": true
         },
         "dual-leaf": {
+          "legal": true
+        },
+        "dual-leaf-v2": {
           "legal": true
         },
         "value-only": {
@@ -312,6 +394,9 @@
         "dual-leaf": {
           "legal": true
         },
+        "dual-leaf-v2": {
+          "legal": true
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -326,6 +411,9 @@
           "legal": true
         },
         "dual-leaf": {
+          "legal": true
+        },
+        "dual-leaf-v2": {
           "legal": true
         },
         "value-only": {
@@ -344,6 +432,10 @@
         "dual-leaf": {
           "legal": true
         },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -359,6 +451,10 @@
         },
         "dual-leaf": {
           "legal": true
+        },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
         },
         "value-only": {
           "legal": false,
@@ -376,6 +472,10 @@
         "dual-leaf": {
           "legal": true
         },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -390,6 +490,31 @@
           "legal": true
         },
         "dual-leaf": {
+          "legal": true
+        },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "value-only": {
+          "legal": false,
+          "reason": "IllegalPair"
+        }
+      }
+    },
+    "join_eq_v2dl_na16_nb16": {
+      "circuit_size": 45233,
+      "lane": "string",
+      "configs": {
+        "string-canonical": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
           "legal": true
         },
         "value-only": {
@@ -408,6 +533,9 @@
         "dual-leaf": {
           "legal": true
         },
+        "dual-leaf-v2": {
+          "legal": true
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -422,6 +550,9 @@
           "legal": true
         },
         "dual-leaf": {
+          "legal": true
+        },
+        "dual-leaf-v2": {
           "legal": true
         },
         "value-only": {
@@ -440,6 +571,9 @@
         "dual-leaf": {
           "legal": true
         },
+        "dual-leaf-v2": {
+          "legal": true
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -456,6 +590,9 @@
         "dual-leaf": {
           "legal": true
         },
+        "dual-leaf-v2": {
+          "legal": true
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -470,6 +607,10 @@
           "legal": true
         },
         "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
           "legal": false,
           "reason": "IllegalPair"
         },
@@ -490,6 +631,10 @@
           "legal": false,
           "reason": "IllegalPair"
         },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -504,6 +649,10 @@
           "legal": true
         },
         "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
           "legal": false,
           "reason": "IllegalPair"
         },
@@ -524,6 +673,10 @@
           "legal": false,
           "reason": "IllegalPair"
         },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -538,6 +691,10 @@
           "legal": true
         },
         "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
           "legal": false,
           "reason": "IllegalPair"
         },
@@ -558,6 +715,10 @@
           "legal": false,
           "reason": "IllegalPair"
         },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -572,6 +733,10 @@
           "legal": true
         },
         "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
           "legal": false,
           "reason": "IllegalPair"
         },
@@ -592,6 +757,10 @@
           "legal": false,
           "reason": "IllegalPair"
         },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -606,6 +775,10 @@
           "legal": true
         },
         "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
           "legal": false,
           "reason": "IllegalPair"
         },
@@ -626,6 +799,10 @@
           "legal": false,
           "reason": "IllegalPair"
         },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -640,6 +817,10 @@
           "legal": true
         },
         "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
           "legal": false,
           "reason": "IllegalPair"
         },
@@ -660,6 +841,10 @@
           "legal": false,
           "reason": "IllegalPair"
         },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -674,6 +859,10 @@
           "legal": true
         },
         "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
           "legal": false,
           "reason": "IllegalPair"
         },
@@ -694,6 +883,10 @@
           "legal": false,
           "reason": "IllegalPair"
         },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -708,6 +901,10 @@
           "legal": true
         },
         "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
           "legal": false,
           "reason": "IllegalPair"
         },
@@ -728,6 +925,10 @@
           "legal": false,
           "reason": "IllegalPair"
         },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -742,6 +943,10 @@
           "legal": true
         },
         "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
           "legal": false,
           "reason": "IllegalPair"
         },
@@ -762,6 +967,10 @@
           "legal": false,
           "reason": "IllegalPair"
         },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -776,6 +985,10 @@
           "legal": true
         },
         "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
           "legal": false,
           "reason": "IllegalPair"
         },
@@ -796,6 +1009,10 @@
           "legal": false,
           "reason": "IllegalPair"
         },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -810,6 +1027,10 @@
           "legal": true
         },
         "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
           "legal": false,
           "reason": "IllegalPair"
         },
@@ -830,6 +1051,10 @@
           "legal": false,
           "reason": "IllegalPair"
         },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -844,6 +1069,10 @@
           "legal": true
         },
         "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
           "legal": false,
           "reason": "IllegalPair"
         },
@@ -864,6 +1093,10 @@
           "legal": false,
           "reason": "IllegalPair"
         },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -878,6 +1111,10 @@
           "legal": true
         },
         "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
           "legal": false,
           "reason": "IllegalPair"
         },
@@ -898,6 +1135,10 @@
           "legal": false,
           "reason": "IllegalPair"
         },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -912,6 +1153,10 @@
           "legal": true
         },
         "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
           "legal": false,
           "reason": "IllegalPair"
         },
@@ -932,6 +1177,10 @@
           "legal": false,
           "reason": "IllegalPair"
         },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -946,6 +1195,10 @@
           "legal": true
         },
         "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
           "legal": false,
           "reason": "IllegalPair"
         },
@@ -966,6 +1219,10 @@
           "legal": false,
           "reason": "IllegalPair"
         },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -980,6 +1237,10 @@
           "legal": true
         },
         "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
           "legal": false,
           "reason": "IllegalPair"
         },
@@ -1000,6 +1261,262 @@
           "legal": false,
           "reason": "IllegalPair"
         },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "value-only": {
+          "legal": false,
+          "reason": "IllegalPair"
+        }
+      }
+    },
+    "result_v5_k1_n16_p3_r4_f0_d10": {
+      "circuit_size": 32290,
+      "lane": "string",
+      "configs": {
+        "string-canonical": {
+          "legal": true
+        },
+        "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "value-only": {
+          "legal": false,
+          "reason": "IllegalPair"
+        }
+      }
+    },
+    "result_v5_k1_n16_p3_r4_f1_date_d10": {
+      "circuit_size": 44473,
+      "lane": "string",
+      "configs": {
+        "string-canonical": {
+          "legal": true
+        },
+        "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "value-only": {
+          "legal": false,
+          "reason": "IllegalPair"
+        }
+      }
+    },
+    "result_v5_k1_n16_p3_r4_f1_in_d10": {
+      "circuit_size": 32821,
+      "lane": "string",
+      "configs": {
+        "string-canonical": {
+          "legal": true
+        },
+        "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "value-only": {
+          "legal": false,
+          "reason": "IllegalPair"
+        }
+      }
+    },
+    "result_v5_k1_n16_p3_r4_f2_i64_d10": {
+      "circuit_size": 107642,
+      "lane": "string",
+      "configs": {
+        "string-canonical": {
+          "legal": true
+        },
+        "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "value-only": {
+          "legal": false,
+          "reason": "IllegalPair"
+        }
+      }
+    },
+    "result_v5_k1_n16_p3_r4_f2_i64_d17": {
+      "circuit_size": 108190,
+      "lane": "string",
+      "configs": {
+        "string-canonical": {
+          "legal": true
+        },
+        "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "value-only": {
+          "legal": false,
+          "reason": "IllegalPair"
+        }
+      }
+    },
+    "result_v5_k1_n16_p3_r4_f2_i64_d20": {
+      "circuit_size": 108425,
+      "lane": "string",
+      "configs": {
+        "string-canonical": {
+          "legal": true
+        },
+        "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "value-only": {
+          "legal": false,
+          "reason": "IllegalPair"
+        }
+      }
+    },
+    "result_v5_k2_n16_p3_r4_f0_d10": {
+      "circuit_size": 59104,
+      "lane": "string",
+      "configs": {
+        "string-canonical": {
+          "legal": true
+        },
+        "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "value-only": {
+          "legal": false,
+          "reason": "IllegalPair"
+        }
+      }
+    },
+    "result_v5_k2_n16_p3_r4_f1_date_d10": {
+      "circuit_size": 71285,
+      "lane": "string",
+      "configs": {
+        "string-canonical": {
+          "legal": true
+        },
+        "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "value-only": {
+          "legal": false,
+          "reason": "IllegalPair"
+        }
+      }
+    },
+    "result_v5_k2_n16_p3_r4_f1_in_d10": {
+      "circuit_size": 59635,
+      "lane": "string",
+      "configs": {
+        "string-canonical": {
+          "legal": true
+        },
+        "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "value-only": {
+          "legal": false,
+          "reason": "IllegalPair"
+        }
+      }
+    },
+    "result_v5_k2_n16_p3_r4_f2_i64_d10": {
+      "circuit_size": 134455,
+      "lane": "string",
+      "configs": {
+        "string-canonical": {
+          "legal": true
+        },
+        "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "value-only": {
+          "legal": false,
+          "reason": "IllegalPair"
+        }
+      }
+    },
+    "result_v5_k2_n16_p3_r4_f2_i64_d17": {
+      "circuit_size": 135551,
+      "lane": "string",
+      "configs": {
+        "string-canonical": {
+          "legal": true
+        },
+        "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "value-only": {
+          "legal": false,
+          "reason": "IllegalPair"
+        }
+      }
+    },
+    "result_v5_k2_n16_p3_r4_f2_i64_d20": {
+      "circuit_size": 136021,
+      "lane": "string",
+      "configs": {
+        "string-canonical": {
+          "legal": true
+        },
+        "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -1014,6 +1531,9 @@
           "legal": true
         },
         "dual-leaf": {
+          "legal": true
+        },
+        "dual-leaf-v2": {
           "legal": true
         },
         "value-only": {
@@ -1032,6 +1552,9 @@
         "dual-leaf": {
           "legal": true
         },
+        "dual-leaf-v2": {
+          "legal": true
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -1047,6 +1570,10 @@
         },
         "dual-leaf": {
           "legal": true
+        },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
         },
         "value-only": {
           "legal": false,
@@ -1064,6 +1591,10 @@
         "dual-leaf": {
           "legal": true
         },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -1079,6 +1610,10 @@
         },
         "dual-leaf": {
           "legal": true
+        },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
         },
         "value-only": {
           "legal": false,
@@ -1096,6 +1631,10 @@
         "dual-leaf": {
           "legal": true
         },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -1111,6 +1650,10 @@
         },
         "dual-leaf": {
           "legal": true
+        },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
         },
         "value-only": {
           "legal": false,
@@ -1128,6 +1671,10 @@
         "dual-leaf": {
           "legal": true
         },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -1143,6 +1690,10 @@
         },
         "dual-leaf": {
           "legal": true
+        },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
         },
         "value-only": {
           "legal": false,
@@ -1160,6 +1711,31 @@
         "dual-leaf": {
           "legal": true
         },
+        "dual-leaf-v2": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "value-only": {
+          "legal": false,
+          "reason": "IllegalPair"
+        }
+      }
+    },
+    "scan_v2dl_k1_n16_r4": {
+      "circuit_size": 25095,
+      "lane": "string",
+      "configs": {
+        "string-canonical": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf": {
+          "legal": false,
+          "reason": "IllegalPair"
+        },
+        "dual-leaf-v2": {
+          "legal": true
+        },
         "value-only": {
           "legal": false,
           "reason": "IllegalPair"
@@ -1171,7 +1747,7 @@
     "integer": {
       "value_lane_member": "filter_value_dl_int",
       "value_lane_circuit_size": 3033,
-      "value_lane_method": "dual-leaf",
+      "value_lane_method": "dual-leaf-v2",
       "string_lane_member": "filter_int_d2",
       "string_lane_circuit_size": 17416,
       "string_lane_method": "string-canonical",
@@ -1180,7 +1756,7 @@
     "double": {
       "value_lane_member": "filter_value_dl_f64",
       "value_lane_circuit_size": 4502,
-      "value_lane_method": "dual-leaf",
+      "value_lane_method": "dual-leaf-v2",
       "string_lane_member": "filter_f64_d2",
       "string_lane_circuit_size": 17416,
       "string_lane_method": "string-canonical",
@@ -1189,19 +1765,24 @@
     "decimal": {
       "value_lane_member": "filter_value_dl_decimal",
       "value_lane_circuit_size": 3070,
-      "value_lane_method": "dual-leaf"
+      "value_lane_method": "dual-leaf-v2"
     },
     "datetime": {
       "value_lane_member": "filter_value_dl_datetime",
       "value_lane_circuit_size": 3070,
-      "value_lane_method": "dual-leaf"
+      "value_lane_method": "dual-leaf-v2"
+    },
+    "boolean": {
+      "value_lane_member": "filter_value_dl_bool",
+      "value_lane_circuit_size": 3032,
+      "value_lane_method": "dual-leaf-v2"
     }
   },
   "summary": {
-    "circuits": 69,
-    "methods": 3,
-    "configs": 207,
-    "legal_configs": 106,
-    "illegal_configs": 101
+    "circuits": 84,
+    "methods": 4,
+    "configs": 336,
+    "legal_configs": 143,
+    "illegal_configs": 193
   }
 }

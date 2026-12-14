@@ -54,6 +54,12 @@ pub(super) fn term_pattern_to_term(tp: &TermPattern) -> Result<Term, String> {
 /// this prefix can never hide a real one.
 pub(super) const BNODE_VAR_PREFIX: &str = "#bn#";
 
+/// Synthetic columns that carry BGP matching witnesses.
+pub(super) fn is_witness_variable(v: &Variable) -> bool {
+    let name = v.as_str();
+    name.starts_with(BNODE_VAR_PREFIX) || name.starts_with(QT_VAR_PREFIX)
+}
+
 pub(super) fn bnode_var(b: &oxrdf::BlankNode) -> Variable {
     Variable::new_unchecked(format!("{BNODE_VAR_PREFIX}{}", b.as_str()))
 }

@@ -68,8 +68,9 @@
 //! - [`join`] — **(§2 convention #6; §4.3 step 4; §5.2 Q3)** The [`GlobalJoin`]
 //!   trait + [`DisclosedKeyJoin`] (M2, crypto-free disclosed-key equi-join over
 //!   GLOBAL IRIs) AND [`HiddenValueJoin`] (M3): joining on a PRIVATE key via the
-//!   Shamir-backed secret-shared equality test, disclosing only the result
-//!   payload — the capability M2 could not provide. (The crypto-free path
+//!   bounded [`HiddenValueJoin::batched_join`] or
+//!   [`HiddenValueJoin::fully_oblivious_batched_join`] entry points with an
+//!   explicit candidate binding and public output bound. (The crypto-free path
 //!   remains the default where the key is a public global IRI, convention #4.)
 //! - [`oblivious`] — **(§3 the substrate gap; §4.1 L2; §8 step 1) — sq-18lk, the
 //!   keystone hidden-regime primitive.** Oblivious **shuffle** (Waksman/Beneš
@@ -179,6 +180,10 @@ pub mod auth_disclose;
 // sq-hoaj. See the module docs for the critical-honesty constraint (no
 // single-process wall-clock masquerading as an MPC latency).
 pub mod bench;
+// Lazy enumeration of a bounded property-path unroll's fixed predicate sequences,
+// shared by the disclosed (`bounded_path`) and hidden (`hidden_path`) unrolls.
+// Crate-internal: it is a memory shape, not a public surface.
+mod chain_odometer;
 // sq-py8h.1: bounded property-path over DISCLOSED global-IRI keys —
 // the crypto-free "headline federation" regime. Unrolls a bounded path
 // `?a (p){m,k} ?b` (sequence / exact {k} / range {m,k} / reflexive {0,k} /
@@ -327,6 +332,13 @@ mod owa_omission_tests;
 #[cfg(test)]
 mod witness_validation_tests;
 
+// sq-yyro / issue #6117: how many dealers one protocol run mints. Test-only.
+// Pins the "ONE fresh dealer per run" contract the public hidden-regime entry
+// points document — and its mirror, that a `*_through` entry mints none and so
+// runs entirely on the caller's source. See the module docs.
+#[cfg(test)]
+mod dealer_mint_tests;
+
 // sq-km34.1: the IT-MAC authenticated-sharing foundation surface.
 pub use authenticated::{
     auth_add, auth_add_constant, auth_scale, auth_sub, auth_sum, AuthenticatedShare, MacKey,
@@ -345,20 +357,23 @@ pub use bench::{
 // sq-py8h.1: the disclosed-key bounded property-path surface.
 pub use bounded_path::{
     eval_bounded_path_disclosed, BoundedRepetition, DisclosedEdges, PathForm, PathStep,
+    MAX_PATH_FORM_DEPTH, MAX_PATH_FORM_ROWS, MAX_PATH_FORM_WORK,
 };
 // sq-py8h.2: the HIDDEN-intermediate exactly-`k` chain surface (the
 // cryptographic regime — intermediate node-sets never opened).
 pub use hidden_path::{
-    eval_bounded_path_hidden, eval_bounded_path_hidden_slots, eval_exact_k_chain_hidden,
-    eval_exact_k_chain_hidden_slots, HiddenBoundedPath, HiddenEdge, HiddenEdges, HiddenNode,
-    PredicatedEdge, PredicatedEdges, MAX_CHAIN_TUPLES,
+    eval_bounded_path_hidden, eval_bounded_path_hidden_slots, eval_bounded_path_hidden_with_widths,
+    eval_exact_k_chain_hidden, eval_exact_k_chain_hidden_slots,
+    eval_exact_k_chain_hidden_with_widths, HiddenBoundedPath, HiddenEdge, HiddenEdges, HiddenNode,
+    PredicatedEdge, PredicatedEdges, MAX_CHAIN_TUPLES, MAX_HOP_COUNT,
 };
 // sq-py8h.4: the hidden-key endpoint DISTINCT surface — collapse
 // duplicate SECRET endpoint pairs (oblivious sort by a never-opened secure
 // comparator + adjacent-equality keep-bit + oblivious compaction).
 pub use hidden_distinct::{
-    distinct_hidden_pairs, distinct_hidden_pairs_oblivious, distinct_hidden_pairs_slots,
-    DistinctCost, SecretEndpointPair, MAX_DISTINCT_ROWS,
+    distinct_hidden_pairs, distinct_hidden_pairs_oblivious,
+    distinct_hidden_pairs_oblivious_with_widths, distinct_hidden_pairs_slots, DistinctCost,
+    SecretEndpointPair, MAX_DISTINCT_ROWS,
 };
 // sq-py8h.5: the planner guard + cost-model surface for the hidden
 // bounded property-path operator (reject statically-large unrolls, refuse a hidden
@@ -399,13 +414,13 @@ pub use auth_disclose::experimental_tamper_evident_disclose_threshold_verdict;
 pub use field::Fp;
 pub use holder::{Holder, HolderResult};
 pub use join::{
-    BatchedHiddenInput, BatchedJoinOutput, DisclosedKeyJoin, GlobalJoin, HiddenKeyedRows,
-    HiddenValueJoin, JoinPlan,
+    BatchedHiddenInput, BatchedJoinOutput, DisclosedKeyJoin, GlobalJoin, HiddenValueJoin, JoinPlan,
 };
 pub use metrics::{CommCounter, FIELD_BYTES};
 pub use oblivious::{
-    shuffle, sort_by, sort_with_keys, AccessPattern, Comparator, SecretColumn, ShuffleCost,
-    SortByResult, SortCost, SortWithKeysResult, SortingNetwork, Switch, WaksmanNetwork,
+    rerandomise_sharings, sample_random_permutation, shuffle, sort_by, sort_with_keys,
+    AccessPattern, Comparator, SecretColumn, ShuffleCost, SortByResult, SortCost,
+    SortWithKeysResult, SortingNetwork, Switch, WaksmanNetwork, MAX_NETWORK_WIDTH,
 };
 pub use partial::{HolderId, MpcError, PartialResult};
 // sq-dl81: the collision-resistant Term->Fp join-key encoder surface.
@@ -426,8 +441,11 @@ pub use federated_binding::{
 };
 // sq-jnkm: the oblivious set-returning output path surface.
 pub use oblivious_join::{
-    oblivious_join_output, oblivious_set_output, oblivious_set_output_hidden_keys, Candidate,
-    MatchBit, ObliviousOutput, ObliviousOutputCost, OutputSlot,
+    oblivious_join_output, oblivious_set_output, oblivious_set_output_hidden_keys,
+    oblivious_set_output_to_recipient, Candidate, MatchBit, ObliviousOutput, ObliviousOutputCost,
+    OutputSlot, PayloadWidths, RecipientOutputShares,
+    MAX_OUTPUT_BOUND, MAX_PAYLOAD_ARITY, MAX_PAYLOAD_TERM_BYTES,
+    MAX_SLOT_LIMBS, MAX_SLOT_WORK,
 };
 pub use rng::{MpcRng, SecureRng};
 // sq-yyro: the dealer-less correlated-randomness seam surface.
@@ -439,4 +457,6 @@ pub use shamir::{MacSession, ShamirBackend, Share};
 // sq-tg6b: the network-tier surface — the real loopback transport
 // (Tier 2) and the tc/netem LAN/WAN profiles (Tier 3, privilege-gated).
 pub use netprofiles::NetemProfile;
-pub use transport::{run_cell_networked, Channel, Coordinator, Message, NetworkCell, StepCode};
+pub use transport::{
+    run_cell_networked, Channel, Coordinator, Message, NetworkCell, PublicPermutation, StepCode,
+};

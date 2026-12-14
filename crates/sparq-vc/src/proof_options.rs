@@ -1,10 +1,9 @@
 //! Lexical validation of the typed Data Integrity proof options.
 //!
-//! zkp-14.3. [`check`] is the **single validation seam** every public
-//! entry point ([`crate::sign`], [`crate::sign_graph`], [`crate::verify`],
-//! [`crate::verify_graph`], [`crate::ProofConfig::validate`]) runs **before** any
+//! zkp-14.3. [`check`] for readers and [`check_for_issuance`] for signers
+//! validate the same options through [`check_options`] before any
 //! graph materialization, RDFC-1.0 canonicalization, signing, or
-//! `verificationMethod` resolution. Its result, [`CheckedProofConfig`], is the only
+//! `verificationMethod` resolution. The result, [`CheckedProofConfig`], is the only
 //! input the proof-configuration RDF builder accepts, so no unchecked option value
 //! reaches the hashed RDF.
 //!
@@ -39,23 +38,20 @@
 //!   `assertionMethod`; proofs made with the other four compact terms signed the
 //!   wrong IRI, no longer verify, and must be re-signed. There is deliberately
 //!   no fallback.
-//! - **`created`**, when present, must be in the XSD 1.1 `xsd:dateTime` lexical
+//! - **`created` and `expires`**, when present, must be in the XSD 1.1 `xsd:dateTime` lexical
 //!   space ([XSD 1.1 §3.3.7]), as the cryptosuite's proof-configuration algorithm
 //!   requires ([vc-di-eddsa §3.3.5]): year zero (a leap year) and negative years
 //!   are allowed; the year has at least four digits and no leading zero beyond
 //!   four; month/day must be a real calendar date; `24:00:00` is allowed only with
-//!   an all-zero fraction; fractions may have any number of digits; the timezone
-//!   is optional and at most `±14:00`. No whitespace collapsing is applied, since
-//!   the exact literal is what gets signed — surrounding whitespace is rejected.
-//!   The accepted literal is hashed exactly as supplied, never normalized.
+//!   an all-zero fraction. Issuers must include `Z` or an offset within `±14:00`.
+//!   Readers also accept legacy times without a timezone. The signed literal
+//!   retains its exact spelling and rejects surrounding whitespace.
 //! - `domain` and `challenge` are arbitrary strings, hashed as plain literals.
 //!
 //! There is no narrower capacity limit: the `created` validator is one linear
 //! pass over the bytes with constant memory and no arithmetic that can overflow,
 //! so arbitrarily long years/fractions and non-ASCII input are handled without
-//! panicking. The VC Data Integrity core spec additionally recommends a
-//! `dateTimeStamp` (timezone required) for `created`; that stricter profile is
-//! **not** enforced here.
+//! panicking.
 //!
 //! # What this is not
 //!
@@ -118,7 +114,14 @@ pub enum ProofOptionError {
         /// Why it was rejected.
         reason: String,
     },
-    /// `created` is not an XSD 1.1 `xsd:dateTime` lexical form.
+    /// `expires` is invalid or lacks a timezone during issuance.
+    Expires {
+        /// The rejected value.
+        value: String,
+        /// Why it was rejected.
+        reason: String,
+    },
+    /// `created` is invalid or lacks a timezone during issuance.
     Created {
         /// The rejected value.
         value: String,
@@ -132,6 +135,7 @@ impl std::fmt::Display for ProofOptionError {
         let (option, reason) = match self {
             ProofOptionError::VerificationMethod { reason, .. } => ("verificationMethod", reason),
             ProofOptionError::ProofPurpose { reason, .. } => ("proofPurpose", reason),
+            ProofOptionError::Expires { reason, .. } => ("expires", reason),
             ProofOptionError::Created { reason, .. } => ("created", reason),
         };
         write!(f, "invalid proof option `{option}`: {reason}")
@@ -153,8 +157,36 @@ pub(crate) struct CheckedProofConfig<'a> {
     pub(crate) proof_purpose: NamedNode,
 }
 
+/// Check a proof's `created` value as XSD 1.1 `dateTime` without normalizing it.
+/// Accepts older timestamps without an offset. Returns [`ProofOptionError::Created`]
+/// for invalid syntax or calendar dates.
+pub fn validate_created(created: &str) -> Result<(), ProofOptionError> {
+    check_created(created, false)
+}
+
+fn check_created(created: &str, require_timezone: bool) -> Result<(), ProofOptionError> {
+    check_date_time(created, require_timezone).map_err(|reason| ProofOptionError::Created {
+        value: created.to_owned(),
+        reason: reason.to_string(),
+    })
+}
+
 /// Validates every option of `config`, in field order, and pre-builds its IRIs.
 pub(crate) fn check(config: &ProofConfig) -> Result<CheckedProofConfig<'_>, ProofOptionError> {
+    check_options(config, false)
+}
+
+/// Data Integrity issuers must include a timezone on both optional timestamps.
+pub(crate) fn check_for_issuance(
+    config: &ProofConfig,
+) -> Result<CheckedProofConfig<'_>, ProofOptionError> {
+    check_options(config, true)
+}
+
+fn check_options(
+    config: &ProofConfig,
+    require_timezone: bool,
+) -> Result<CheckedProofConfig<'_>, ProofOptionError> {
     let verification_method = NamedNode::new(config.verification_method.as_str()).map_err(|e| {
         ProofOptionError::VerificationMethod {
             value: config.verification_method.clone(),
@@ -163,8 +195,11 @@ pub(crate) fn check(config: &ProofConfig) -> Result<CheckedProofConfig<'_>, Proo
     })?;
     let proof_purpose = purpose_iri(&config.proof_purpose)?;
     if let Some(created) = &config.created {
-        check_xsd11_date_time(created).map_err(|reason| ProofOptionError::Created {
-            value: created.clone(),
+        check_created(created, require_timezone)?;
+    }
+    if let Some(expires) = &config.expires {
+        check_date_time(expires, require_timezone).map_err(|reason| ProofOptionError::Expires {
+            value: expires.clone(),
             reason: reason.to_string(),
         })?;
     }
@@ -234,7 +269,7 @@ fn purpose_iri(value: &str) -> Result<NamedNode, ProofOptionError> {
 /// Single pass, constant memory: the only arithmetic is the year reduced modulo
 /// 400 (enough for the Gregorian leap rule, which is sign-symmetric) and two-digit
 /// field values, none of which can overflow.
-fn check_xsd11_date_time(lex: &str) -> Result<(), &'static str> {
+fn check_date_time(lex: &str, require_timezone: bool) -> Result<(), &'static str> {
     let b = lex.as_bytes();
     let mut i = 0;
 
@@ -302,6 +337,7 @@ fn check_xsd11_date_time(lex: &str) -> Result<(), &'static str> {
 
     // timezoneFrag?
     match b.get(i) {
+        None if require_timezone => return Err("issuance requires Z or a numeric timezone offset"),
         None => return Ok(()),
         Some(b'Z') => i += 1,
         Some(b'+' | b'-') => {
@@ -357,7 +393,11 @@ fn days_in_month(year_mod_400: u16, month: u8) -> u8 {
         2 => {
             let leap = year_mod_400 == 0
                 || (year_mod_400.is_multiple_of(4) && !year_mod_400.is_multiple_of(100));
-            if leap { 29 } else { 28 }
+            if leap {
+                29
+            } else {
+                28
+            }
         }
         4 | 6 | 9 | 11 => 30,
         _ => 31,
@@ -369,12 +409,31 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    fn check_xsd11_date_time(lex: &str) -> Result<(), &'static str> {
+        check_date_time(lex, false)
+    }
+
     fn ok(lex: &str) {
         assert_eq!(check_xsd11_date_time(lex), Ok(()), "should accept {lex:?}");
     }
 
     fn bad(lex: &str) {
         assert!(check_xsd11_date_time(lex).is_err(), "should reject {lex:?}");
+    }
+
+    #[test]
+    fn issuance_checks_the_creation_offset_before_expiration() {
+        let config = ProofConfig::new("urn:key")
+            .with_created("2026-02-24T23:36:38")
+            .with_expires("invalid");
+        assert!(matches!(
+            check_for_issuance(&config),
+            Err(ProofOptionError::Created { .. })
+        ));
+        assert!(matches!(
+            check(&config),
+            Err(ProofOptionError::Expires { .. })
+        ));
     }
 
     #[test]

@@ -23,7 +23,7 @@
 //!
 //! sq-7pifo: because it is non-`#[ignore]`d it is SKIPPED by the
 //! zk-toolchain lane's `cargo test -- --ignored` step, and the default ci.yml
-//! lanes have no `nargo`/`bb` so it self-skips there — i.e. it ran in NO CI lane
+//! lanes have no `nargo`/`bb` so it skipped there — i.e. it ran in NO CI lane
 //! and its baselines went silently stale (the sq-25mgo fix grew filter_f64 well
 //! past the checked-in regression tolerance untripped). The zk-toolchain lane now runs the
 //! non-ignored `gate_count` + `sparql_catalog` binaries in a dedicated step (WITH
@@ -36,7 +36,6 @@
 
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// The checked-in baseline snapshot (compiled into the test binary).
 const SNAPSHOT_JSON: &str = include_str!("gate_count_snapshot.json");
@@ -85,16 +84,7 @@ struct BbFunction {
     circuit_size: u64,
 }
 
-fn toolchain_available() -> bool {
-    fn on_path(tool: &str) -> bool {
-        Command::new(tool)
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-    on_path("nargo") && on_path("bb")
-}
+mod support;
 
 /// The repo's top-level `zk/` directory, relative to this crate (workspace
 /// layout: `crates/sparq-zk-compose` → `../../zk`).
@@ -180,8 +170,8 @@ fn top_level_bin_circuits(zk: &Path) -> Vec<(String, PathBuf)> {
 
 /// Compile the whole workspace once (idempotent), producing `target/<pkg>.json`
 /// ACIR for every member.
-fn compile_workspace(dir: &Path) {
-    let out = Command::new("nargo")
+fn compile_workspace(gate: &support::LiveToolchain, dir: &Path) {
+    let out = support::live_tool(gate, "nargo")
         .arg("compile")
         .arg("--workspace")
         .current_dir(dir)
@@ -195,9 +185,9 @@ fn compile_workspace(dir: &Path) {
 }
 
 /// `bb gates -s ultra_honk` → the member's `circuit_size`.
-fn gate_count(dir: &Path, member: &str) -> u64 {
+fn gate_count(gate: &support::LiveToolchain, dir: &Path, member: &str) -> u64 {
     let acir = dir.join("target").join(format!("{member}.json"));
-    let out = Command::new("bb")
+    let out = support::live_tool(gate, "bb")
         .arg("gates")
         .arg("-s")
         .arg("ultra_honk")
@@ -223,18 +213,18 @@ fn gate_count(dir: &Path, member: &str) -> u64 {
 /// assert the live gate count has not regressed beyond the tolerance.
 #[test]
 fn gate_count_regression() {
-    if !toolchain_available() {
-        eprintln!("nargo/bb absent; skipping gate-count regression gate");
-        return;
-    }
+    let gate = match support::gate("gate_count_regression", &["nargo", "bb"]) {
+        Some(g) => g,
+        None => return,
+    };
     let snapshot: Snapshot =
         serde_json::from_str(SNAPSHOT_JSON).expect("gate_count_snapshot.json parses");
     let dir = compose_dir();
-    compile_workspace(&dir);
+    compile_workspace(&gate, &dir);
 
     let mut regressions = Vec::new();
     for (member, &baseline) in &snapshot.members {
-        let live = gate_count(&dir, member);
+        let live = gate_count(&gate, &dir, member);
         let ceiling = (baseline as f64 * (1.0 + snapshot.tolerance_pct / 100.0)).floor() as u64;
         let delta_pct = (live as f64 - baseline as f64) / baseline as f64 * 100.0;
         eprintln!(
@@ -253,6 +243,83 @@ fn gate_count_regression() {
         "circuit gate-count REGRESSION(s) detected (silent bloat — re-baseline only if INTENTIONAL):\n{}",
         regressions.join("\n")
     );
+    support::complete(gate);
+}
+
+fn compose_bin_members(dir: &Path) -> Vec<String> {
+    let mut members = Vec::new();
+    for entry in std::fs::read_dir(dir).expect("read zk/compose") {
+        let entry = entry.expect("dir entry");
+        if !entry.file_type().expect("member file type").is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let manifest = entry.path().join("Nargo.toml");
+        if name == "target" || !manifest.exists() {
+            continue;
+        }
+        let (_, kind) = parse_nargo_toml(&manifest).expect("Noir package manifest");
+        match kind.as_str() {
+            "bin" => members.push(name),
+            "lib" => {},
+            _ => panic!("unsupported Noir package type in {}", manifest.display()),
+        }
+    }
+    members.sort();
+    members
+}
+
+fn member_fixture_dir(root: &Path) -> std::io::Result<PathBuf> {
+    let builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    let builder = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = builder;
+        builder.mode(0o700);
+        builder
+    };
+    for suffix in 0..1024 {
+        let path = root.join(format!("sparq-compose-member-types-{}-{suffix}", std::process::id()));
+        match builder.create(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "member discovery could not allocate an isolated directory",
+    ))
+}
+
+#[test]
+fn compose_member_discovery_retains_unbaselined_bins_and_skips_libraries() {
+    let dir = member_fixture_dir(&std::env::temp_dir()).unwrap();
+    for (name, kind) in [("needs_baseline", "bin"), ("shared_helper", "lib")] {
+        let package = dir.join(name);
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("Nargo.toml"), format!("[package]\nname = \"{name}\"\ntype = \"{kind}\"\n")).unwrap();
+    }
+    assert_eq!(compose_bin_members(&dir), vec!["needs_baseline"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn compose_member_fixture_retries_occupied_directory_names() {
+    let root = member_fixture_dir(&std::env::temp_dir()).unwrap();
+    let stale = root.join(format!("sparq-compose-member-types-{}-0", std::process::id()));
+    std::fs::create_dir(&stale).unwrap();
+    std::fs::write(stale.join("previous"), "retained").unwrap();
+    let first = member_fixture_dir(&root).unwrap();
+    let second = member_fixture_dir(&root).unwrap();
+    assert_ne!(first, stale);
+    assert_ne!(second, first);
+    assert_eq!(std::fs::read_dir(&first).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(&second).unwrap().count(), 0);
+    std::fs::remove_dir_all(first).unwrap();
+    std::fs::remove_dir_all(second).unwrap();
+    assert_eq!(std::fs::read_to_string(stale.join("previous")).unwrap(), "retained");
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// Belt-and-braces: the snapshot must cover every compiled member directory under
@@ -267,25 +334,10 @@ fn snapshot_covers_every_member() {
         eprintln!("zk/compose absent; skipping coverage check");
         return;
     }
-    // Member packages are the subdirs with a Nargo.toml that are NOT the shared
-    // `compose_core` library (which is not a proving member).
-    let mut missing = Vec::new();
-    for entry in std::fs::read_dir(&dir).expect("read zk/compose") {
-        let entry = entry.expect("dir entry");
-        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name == "compose_core" || name == "target" {
-            continue;
-        }
-        if !entry.path().join("Nargo.toml").exists() {
-            continue;
-        }
-        if !snapshot.members.contains_key(&name) {
-            missing.push(name);
-        }
-    }
+    let missing: Vec<_> = compose_bin_members(&dir)
+        .into_iter()
+        .filter(|name| !snapshot.members.contains_key(name))
+        .collect();
     assert!(
         missing.is_empty(),
         "compiled member(s) have NO gate-count baseline in tests/gate_count_snapshot.json: {missing:?} \

@@ -8,14 +8,13 @@
 //! in `authenticated_rdf_genuine.rs`; both are ignored drivers. Every nonce store
 //! here is an in-memory test double, never a production store.
 //!
-//! They still link the embedded V5 artifact, so they need the feature's guest
-//! build and its not-yet-generated lock; at the current checkpoint they are unrun.
+//! They still link the embedded V5 artifact, so they need the feature's guest build.
 #![cfg(feature = "authenticated-rdf")]
 
 #[path = "support/authenticated_rdf.rs"]
 mod fixture;
 
-use fixture::{CountingNonces, Expect};
+use fixture::{CountingNonces, Expect, check_insurance, insurance};
 use sparq_proved_evaluator::authenticated_rdf::{
     check_query_profile, prove_with_artifact, verify_revealed_with_artifact, verify_with_artifact,
 };
@@ -296,4 +295,162 @@ fn paper_queries_run_on_the_payment_credential_under_both_suites() {
         let shown = format!("{:?}", results[0]);
         assert!(shown.contains(needle) || (needle == "false" && shown.contains("false")), "{name}: {shown}");
     }
+}
+
+#[test]
+fn p256_policy_requires_a_compressed_key_and_hidden_signatures() {
+    let witness = fixture::p256_witness(NONCE);
+    let journal = auth::evaluate(&witness).unwrap();
+    assert_eq!(journal.result, Expect::Ask(true).result());
+    assert!(journal.signed_messages.is_empty());
+    let mut revealed = witness.clone();
+    revealed.request.policy.signature_mode = auth::SignatureMode::Revealed;
+    revealed.dataset.credentials[0].signature.clear();
+    let mode_error = sparq_proved_evaluator_model::Rejected("P-256 requires hidden signature mode");
+    assert_eq!(
+        auth::validate_request(&revealed.request),
+        Err(mode_error.clone())
+    );
+    assert_eq!(auth::evaluate(&revealed).unwrap_err(), mode_error);
+
+    for (label, bytes) in fixture::other_p256_encodings() {
+        let mut changed = witness.clone();
+        changed.request.policy.authorization[0].public_key = bytes;
+        assert_eq!(
+            auth::validate_request(&changed.request),
+            Err(sparq_proved_evaluator_model::Rejected(
+                "P-256 key must be compressed SEC1"
+            )),
+            "{label}"
+        );
+        assert!(auth::dataset_commitment(&changed.dataset, &changed.request.policy).is_err());
+    }
+    let mut changed = witness.clone();
+    changed.request.policy.authorization[0].public_key[0] ^= 1;
+    assert!(auth::evaluate(&changed).is_err());
+    let mut changed = witness;
+    changed.dataset.credentials[0].signature.push(0);
+    assert!(auth::evaluate(&changed).is_err());
+}
+
+#[test]
+fn mldsa44_solid_target_and_policy_controls() {
+    let witness = insurance(3, NONCE);
+    let mut journal = auth::evaluate(&witness).unwrap();
+    check_insurance(&witness, &journal, true);
+    let negative = insurance(4, NONCE);
+    check_insurance(&negative, &auth::evaluate(&negative).unwrap(), false);
+    let mut reordered = witness.clone();
+    reordered.dataset.credentials.reverse();
+    assert_eq!(auth::evaluate(&reordered).unwrap(), journal);
+    let mut changed = witness.request.clone();
+    changed.policy.mapping = auth::Mapping::ScopedCanonicalUnion;
+    assert!(auth::bind_journal(&journal, &changed).is_err());
+    assert!(check_query_profile(&changed).is_err());
+    journal.cryptosuite = "eddsa-rdfc-2022".into();
+    assert!(auth::bind_journal(&journal, &witness.request).is_err());
+    let mut wrong = witness.clone();
+    wrong.request.policy.authorization[0].public_key[0] ^= 1;
+    assert!(auth::evaluate(&wrong).is_err());
+    let mut wrong_issuer = witness.clone();
+    wrong_issuer.request.policy.authorization[0].issuer = "urn:other".into();
+    assert!(auth::evaluate(&wrong_issuer).is_err());
+    let mut invalid = witness.clone();
+    invalid.dataset.credentials[1].signature[100] ^= 1;
+    assert!(auth::evaluate(&invalid).is_err());
+    invalid.dataset.credentials[1].signature.truncate(64);
+    assert!(auth::evaluate(&invalid).is_err());
+}
+
+#[test]
+fn mldsa44_issuer_graphs_reserve_the_link_and_require_one_blank_proof_node() {
+    let witness = insurance(3, NONCE);
+    let mut forged = witness.clone();
+    forged.dataset.credentials[0]
+        .document
+        .push_str("<urn:source> <https://w3id.org/sparq/vcq#verifiedIssuer> <urn:issuer> .\n");
+    assert_eq!(
+        auth::evaluate(&forged).unwrap_err().0,
+        "verifiedIssuer is reserved for the verifier"
+    );
+
+    let config = &witness.dataset.credentials[0].proof_config;
+    for (invalid, reason) in [
+        (
+            config.replace("_:c14n0", "<urn:proof>"),
+            "proof configuration subject must be a blank node",
+        ),
+        (
+            config.replacen("_:c14n0", "_:other", 1),
+            "proof configuration must describe one proof node",
+        ),
+    ] {
+        let mut changed = witness.clone();
+        changed.dataset.credentials[0].proof_config = invalid;
+        assert_eq!(auth::evaluate(&changed).unwrap_err().0, reason);
+    }
+}
+
+#[test]
+fn mldsa44_draft_vector_hidden_and_open_issuers() {
+    use sparq_proved_evaluator::authenticated_rdf::OpenIssuerRequest;
+    use sparq_vc::{decode_mldsa44_proof_value, did::mldsa44_multikey};
+
+    let key = fixture::hex::<1312>(
+        include_str!("../../../../crates/sparq-vc/tests/fixtures/mldsa44/public.hex").trim_end(),
+    );
+    let mut issuer = auth::AuthorizedKey {
+        issuer: "did:key:zDnaegE6RR3atJtHKwTRTWHsJ3kNHqFwv7n9YjTgmU7TyfU76".into(),
+        verification_method: format!("did:key:{}", mldsa44_multikey(&key)),
+        public_key: key.to_vec(),
+    };
+    let mut witness = fixture::witness("ASK { ?s ?p ?o }", DatasetAuthority::HolderDeclared, NONCE);
+    witness.request.policy = auth::Policy::new(vec![issuer.clone()])
+        .with_cryptosuite(auth::Cryptosuite::Mldsa44Rdfc2024);
+    witness.dataset.credentials[0] = auth::SignedCredential {
+        document: include_str!("../../../../crates/sparq-vc/tests/fixtures/mldsa44/document.nq")
+            .into(),
+        proof_config: include_str!("../../../../crates/sparq-vc/tests/fixtures/mldsa44/proof.nq")
+            .into(),
+        signature: decode_mldsa44_proof_value(
+            include_str!("../../../../crates/sparq-vc/tests/fixtures/mldsa44/signature.txt")
+                .trim_end(),
+        )
+        .unwrap(),
+    };
+    let journal = auth::evaluate(&witness).unwrap();
+    assert_eq!(journal.result, Expect::Ask(true).result());
+    assert!(journal.signed_messages.is_empty());
+
+    // The draft's did:key exceeds the standard disclosure configuration bound.
+    assert!(auth::check_rdf_sizes(&witness.dataset.credentials).is_err());
+    let mut padded = witness.clone();
+    let limit = padded.request.policy.cryptosuite.config_bytes();
+    let config = &mut padded.dataset.credentials[0].proof_config;
+    config.push_str(&" ".repeat(limit - config.len()));
+    assert_eq!(auth::evaluate(&padded).unwrap(), journal);
+    padded.dataset.credentials[0].proof_config.push(' ');
+    assert_eq!(
+        auth::evaluate(&padded).unwrap_err().0,
+        "authenticated credential input capacity"
+    );
+
+    let open = OpenIssuerRequest {
+        query: witness.request.query,
+        authority: witness.request.authority,
+        evaluation: witness.request.policy.evaluation,
+        cryptosuite: auth::Cryptosuite::Mldsa44Rdfc2024,
+        nonce: NONCE,
+    };
+    witness.request = open.guest_request(std::slice::from_ref(&issuer)).unwrap();
+    let mut detached = [std::mem::take(
+        &mut witness.dataset.credentials[0].signature,
+    )];
+    let journal = auth::evaluate(&witness).unwrap();
+    auth::bind_journal(&journal, &witness.request).unwrap();
+    auth::check_revealed_signatures(&journal, &witness.request, &detached).unwrap();
+    detached[0][2419] ^= 1;
+    assert!(auth::check_revealed_signatures(&journal, &witness.request, &detached).is_err());
+    issuer.public_key.pop();
+    assert!(open.guest_request(&[issuer]).is_err());
 }

@@ -174,17 +174,14 @@ window-functions = []
 # Pulls in ZERO new dependencies (sparq-core is already a direct dep) and contains no
 # `unsafe` — the kernels are plain index loops the compiler auto-vectorises.
 vectorized = []
+# Flat, column-resolved programs for scalar FILTER and BIND. No dependencies.
+scalar-program = []
 # [OPUS-4.8] (sq-iywur) Opt-in DP join-order enumerator (`dp` module): a connected-
 # subgraph-complement-pair (DPccp; Moerkotte & Neumann, VLDB 2006) dynamic program that
 # finds a Cout-optimal BUSHY join tree for a BGP, with a greedy-GOO fallback ABOVE a
-# connected-subgraph-count budget (and on disconnected BGPs) to bound planning blow-up.
-# `with_dp_planner` / `with_dp_planner_budget` install it per-thread, exactly like
-# `with_cs_table`. The default planner stays greedy GOO. ORDER-ONLY: a BGP is a
-# commutative/associative natural join, so every tree yields the SAME bindings — the DP
-# only changes join order, never the answer (asserted by tests/dp_planner_differential.rs
-# in BOTH feature states). OPT-IN and OFF by default: when off, zero DP code compiles and
-# the default native + wasm builds are byte-identical. Pulls in ZERO new dependencies
-# (rustc-hash is already a direct dep) and contains no `unsafe`.
+# connected-subgraph budget and on disconnected BGPs. When compiled, DP is
+# active by default. Plain single-key BGPs can use ordered scans, bind joins
+# and optional bitmap prefilters. No additional dependencies.
 dp-planner = []
 # [FABLE-5] (sq-7d3dj.30.14) Membership-cluster PRE-MATERIALISATION for the greedy BGP
 # planner (SP2Bench q07, research/sp2bench-complex-shape-deficit.md §5). When a BGP has the
@@ -361,10 +358,11 @@ algebra-rewrite = []
 # the `numeric_value` cache's f64 for numerics, value for strings/lang-tagged/booleans),
 # value-comparable temporals and triple terms pair through the EXACT evaluator, and the
 # original FILTER is re-applied verbatim over the joined rows as the exact recheck (key
-# collisions eliminated by the same sq-lr2ii machinery that runs today). Anything not
-# provably eligible — non-total filter expressions (function calls), quoted-triple patterns,
-# an armed budget or zk trace, no cross-component equality conjunct — DECLINES to the
-# verbatim path. OPT-IN and OFF by default: when off, zero of this code compiles and the
+# collisions eliminated by the same sq-lr2ii machinery that runs today). Only the component
+# hash join requires a cross-component equality. Separately, a mandatory residual literal
+# equality can seed indexed scans of one or two patterns. Both paths decline non-total
+# filters (function calls), triple-term patterns and an armed budget or zk trace.
+# OPT-IN and OFF by default: when off, zero of this code compiles and the
 # conjunctive path is byte-identical. No new dependencies, no `unsafe`.
 value-join = []
 # [GPT-5.6] (sq-lsp7k.3.1) Programmatic full-path enumeration over one predicate.
@@ -421,7 +419,7 @@ required-features = ["vectorized"]
 [dependencies]
 # `version` alongside `path`: cargo uses the path locally and the version on crates.io
 # (required to publish — crates.io strips `path`).
-sparq-core = { path = "../sparq-core", version = "0.1.6", default-features = false }
+sparq-core = { path = "../sparq-core", version = "0.1.8", default-features = false }
 # [OPUS-4.8] sq-ev41x + sq-hknqs + sq-vezew (epic sq-qonbz): the shared id-level evaluation
 # substrate — the numeric value tower (`Num` / `Dec` / `as_numeric` + XSD lexical helpers,
 # Phase 2), the four id-tuple join kernels (merge / hash / bind / leapfrog-trie behind the
@@ -434,7 +432,7 @@ sparq-core = { path = "../sparq-core", version = "0.1.6", default-features = fal
 # here, not optionally — `oxrdf` and `rustc-hash` (which `numeric`/`join` pull) are already in
 # the engine's dep tree and `compare` is pure-`std`, so this pulls no new crate and the lean
 # wasm bundle delta is only the moved code itself.
-sparq-substrate = { path = "../sparq-substrate", version = "0.1.6", default-features = false, features = ["numeric", "join", "compare"] }
+sparq-substrate = { path = "../sparq-substrate", version = "0.1.8", default-features = false, features = ["numeric", "join", "compare"] }
 oxrdf.workspace = true
 spargebra.workspace = true
 # Relative-IRI resolution for IRI()/URI() against the query's BASE (already in the
@@ -454,18 +452,25 @@ serde_json = { version = "1", optional = true }
 # (which forwards to its own `serialize-rdf`/`streaming-serialization`), so the default + wasm
 # builds never compile it or its transitive `sparq-jsonld` dependency — the byte-identical
 # feature-off contract is preserved. `default-features = false`: an empty (feature-off) build.
-sparq-engine-serialize = { path = "../sparq-engine-serialize", version = "0.1.6", optional = true, default-features = false }
+sparq-engine-serialize = { path = "../sparq-engine-serialize", version = "0.1.8", optional = true, default-features = false }
 # [OPUS-4.8] (sq-6vshe.4) Seam A2 of the facade split: the SPARQL 1.1 federated-SERVICE client
 # (`service` module — HTTP transport, SPARQL-Results JSON/XML parse, bound-join batching, SSRF
 # egress policy) moved to this internal sub-crate, re-exported through the facade (src/lib.rs + the
 # `service` feature above). OPTIONAL + pulled in ONLY by `service` (which forwards to its own
 # `service` feature), so the default + wasm builds never compile it or its ureq/serde/serde_json/
 # quick-xml stack — the byte-identical feature-off contract is preserved. `default-features = false`.
-sparq-engine-service = { path = "../sparq-engine-service", version = "0.1.6", optional = true, default-features = false }
-regex = { version = "1", optional = true }
+sparq-engine-service = { path = "../sparq-engine-service", version = "0.1.8", optional = true, default-features = false }
 md-5 = { version = "0.11", optional = true }
 sha1 = { version = "0.11", optional = true }
 sha2 = { version = "0.11", optional = true }
+
+# The regex backend already uses ordered maps without its std feature. Retain
+# the same pattern and acceleration features in guests, without hash seeding.
+[target.'cfg(target_os = "zkvm")'.dependencies]
+regex = { version = "1", optional = true, default-features = false, features = ["perf", "unicode"] }
+
+[target.'cfg(not(target_os = "zkvm"))'.dependencies]
+regex = { version = "1", optional = true }
 
 # UUID()/STRUUID() need an OS RNG; depending on uuid from the wasm build would drag
 # getrandom into the browser dependency graph, so the functions are native-only.
@@ -482,7 +487,7 @@ uuid = { version = "1", features = ["v4"] }
 # external (out-of-core) build paths — the tests need sparq-core's mmap feature even
 # though the library itself doesn't. `dict-spill` adds the spilled-dictionary build's
 # byte-identity differential (tests/dict_spill_differential.rs).
-sparq-core = { path = "../sparq-core", version = "0.1.6", features = ["mmap", "parallel", "dict-spill"] }
+sparq-core = { path = "../sparq-core", version = "0.1.8", features = ["mmap", "parallel", "dict-spill"] }
 rayon.workspace = true
 # [OPUS-4.8] (sq-7d3dj.30.1) DEV-only re-listing of the ALREADY-present `spargebra` dep so
 # tests/rewrite_pass.rs can parse a query to RAW `spargebra` algebra (the un-rewritten
@@ -490,10 +495,11 @@ rayon.workspace = true
 # `algebra-rewrite` pass. `spargebra` is already a normal dependency (above), so this adds
 # ZERO new crate to the lock/graph; it only makes the type visible to the integration-test
 # crate. Normal library code never uses this entry.
-spargebra.workspace = true
+# Exercise a parser-only function (ADJUST) in scalar program fallback tests.
+spargebra = { workspace = true, features = ["sep-0002"] }
 # The cs-planner q-error gate builds its characteristic-set tables through the
 # dict-id accessor (dev-only; the library never depends on introspection).
-sparq-introspect = { path = "../sparq-introspect", version = "0.1.6" }
+sparq-introspect = { path = "../sparq-introspect", version = "0.1.8" }
 # [FABLE-5] sq-3dyje.3: property-based eval tests (tests/proptest_eval.rs — engine ≡
 # naive reference / join-order invariance / ORDER BY laws). DEV/TEST ONLY, exactly like
 # the sparq-core + sparq-substrate proptest dev-deps: it never appears in [dependencies]

@@ -51,12 +51,7 @@ impl Dec {
     #[inline]
     pub fn parse(s: &str) -> Option<Dec> {
         let (neg, int, frac) = split_decimal(s)?;
-        let scale = frac.len() as u32;
-        let mut mag: i128 = 0;
-        for &ch in int.as_bytes().iter().chain(frac.as_bytes()) {
-            mag = mag.checked_mul(10)?.checked_add((ch - b'0') as i128)?;
-        }
-        Some(Dec { mant: if neg { -mag } else { mag }, scale })
+        Self::from_digits(neg, int, frac)
     }
 
     /// Both mantissas scaled to the common (max) scale, or `None` on overflow.
@@ -68,11 +63,39 @@ impl Dec {
         Some((a, b))
     }
 
-    /// EXACT addition, or `None` on overflow (the caller falls back to f64).
+    /// Exact addition, or `None` if the sum's mantissa overflows at the common scale.
     #[inline]
     pub fn checked_add(self, o: Dec) -> Option<Dec> {
-        let (a, b) = self.align(o)?;
-        Some(Dec { mant: a.checked_add(b)?, scale: self.scale.max(o.scale) })
+        let mant = match self.align(o) {
+            Some((a, b)) => a.checked_add(b)?,
+            None => self.add_after_alignment_overflow(o)?,
+        };
+        Some(Dec {
+            mant,
+            scale: self.scale.max(o.scale),
+        })
+    }
+
+    #[cold]
+    fn add_after_alignment_overflow(self, o: Dec) -> Option<i128> {
+        let (coarse, fine) = if self.scale < o.scale {
+            (self, o)
+        } else {
+            (o, self)
+        };
+        if coarse.mant == 0 {
+            return Some(fine.mant);
+        }
+        // Cancellation can bring an out-of-range aligned mantissa back into i128.
+        let magnitude = coarse
+            .mant
+            .unsigned_abs()
+            .checked_mul(10u128.checked_pow(fine.scale - coarse.scale)?)?;
+        if coarse.mant < 0 {
+            fine.mant.checked_sub_unsigned(magnitude)
+        } else {
+            fine.mant.checked_add_unsigned(magnitude)
+        }
     }
     /// EXACT subtraction, or `None` on overflow (the caller falls back to f64).
     #[inline]
@@ -112,11 +135,20 @@ impl Dec {
         if (int.is_empty() && frac.is_empty()) || !int.bytes().chain(frac.bytes()).all(|c| c.is_ascii_digit()) {
             return None;
         }
-        let mut mag: i128 = 0;
-        for &ch in int.as_bytes().iter().chain(frac.as_bytes()) {
-            mag = mag.checked_mul(10)?.checked_add((ch - b'0') as i128)?;
+        Self::from_digits(neg, int, frac)
+    }
+
+    #[inline]
+    fn from_digits(negative: bool, int: &str, frac: &str) -> Option<Dec> {
+        // Accumulate negatively so i128::MIN fits throughout the digit scan.
+        let mut mant: i128 = 0;
+        for digit in int.bytes().chain(frac.bytes()) {
+            mant = mant.checked_mul(10)?.checked_sub(i128::from(digit - b'0'))?;
         }
-        Some(Dec { mant: if neg { -mag } else { mag }, scale: frac.len() as u32 })
+        if !negative {
+            mant = mant.checked_neg()?;
+        }
+        Some(Dec { mant, scale: frac.len() as u32 })
     }
 
     /// EXACT decimal division. The result's scale is the SMALLEST `s >= 1` at which the
@@ -203,6 +235,15 @@ impl Dec {
         ];
         if self.mant.unsigned_abs() <= 1 << 53 && (self.scale as usize) < POW10.len() {
             return self.mant as f64 / POW10[self.scale as usize];
+        }
+        // |mant| <= 2^127 (including i128::MIN). The smallest f64 subnormal is
+        // 2^-1074, so magnitudes strictly below its half, 2^-1075, round to zero.
+        // At scale >= 362, |value| <= 2^127 / 10^362 < 2^-1075 because
+        // 2^1202 < 10^362. Thus return signed zero without an O(scale) lexical;
+        // scale 361 still permits nonzero subnormals and must use the exact route.
+        const ZERO_SCALE: u32 = 362;
+        if self.scale >= ZERO_SCALE {
+            return if self.mant < 0 { -0.0 } else { 0.0 };
         }
         match self.lexical().parse::<f64>() {
             Ok(f) => f,
@@ -310,12 +351,21 @@ pub fn split_decimal(s: &str) -> Option<(bool, &str, &str)> {
 /// zero. This is the string-exact tier [`Num::cmp_total`]'s f64-tie disambiguation
 /// rides on. sq-wjl8i
 pub fn cmp_plain_decimal(a: &str, b: &str) -> Option<Ordering> {
-    let (na, ia, fa) = split_decimal(a)?;
-    let (nb, ib, fb) = split_decimal(b)?;
+    Some(cmp_decimal_parts(split_decimal(a)?, split_decimal(b)?))
+}
+
+/// [`cmp_plain_decimal`] over lexicals already split by [`split_decimal`] (or an equivalent
+/// validating scan): `(negative, integer digits without leading zeros, fraction digits
+/// without trailing zeros)`, both digit strings ASCII digits only.
+#[inline]
+pub fn cmp_decimal_parts(
+    (na, ia, fa): (bool, &str, &str),
+    (nb, ib, fb): (bool, &str, &str),
+) -> Ordering {
     let a_zero = ia.is_empty() && fa.is_empty();
     let b_zero = ib.is_empty() && fb.is_empty();
     if a_zero && b_zero {
-        return Some(Ordering::Equal);
+        return Ordering::Equal;
     }
     // Magnitude: longer (normalised) integer part wins, then integer digits, then
     // fraction digits with implicit trailing-zero padding.
@@ -333,12 +383,12 @@ pub fn cmp_plain_decimal(a: &str, b: &str) -> Option<Ordering> {
     });
     let neg_a = na && !a_zero;
     let neg_b = nb && !b_zero;
-    Some(match (neg_a, neg_b) {
+    match (neg_a, neg_b) {
         (true, false) => Ordering::Less,
         (false, true) => Ordering::Greater,
         (false, false) => mag,
         (true, true) => mag.reverse(),
-    })
+    }
 }
 
 /// The EXACT plain-decimal expansion of a finite `f64` (every finite `f64` is an exact
@@ -1095,6 +1145,23 @@ mod tests {
     }
 
     #[test]
+    fn decimal_parsers_cover_the_signed_mantissa_range() {
+        for mant in [i128::MIN, i128::MAX] {
+            let decimal = Dec { mant, scale: 1 };
+            let lexical = decimal.lexical();
+            assert_eq!(Dec::parse(&lexical), Some(decimal), "{lexical}");
+            assert_eq!(Dec::parse_lexical(&lexical), Some(decimal), "{lexical}");
+        }
+        for lexical in [
+            "+17014118346046923173168730371588410572.8",
+            "-17014118346046923173168730371588410572.9",
+        ] {
+            assert_eq!(Dec::parse(lexical), None, "{lexical}");
+            assert_eq!(Dec::parse_lexical(lexical), None, "{lexical}");
+        }
+    }
+
+    #[test]
     fn exact_decimal_arithmetic_is_not_f64_rounded() {
         // 0.1 + 0.2 is EXACTLY 0.3 (the f64 path gets 0.30000000000000004).
         let a = as_numeric(&typed("0.1", xsd::DECIMAL)).unwrap();
@@ -1641,6 +1708,85 @@ mod tests {
             assert_eq!(parse_xsd_f32(lexical).unwrap().to_bits(), exact.to_bits());
             assert_eq!(Num::Double(value).f32().to_bits(), exact.to_bits());
         }
+    }
+
+    #[test]
+    fn dec_f64_matches_exact_route_across_scales() {
+        let mantissas = [
+            0,
+            1,
+            -1,
+            (1i128 << 53) + 1,
+            i128::MAX,
+            i128::MIN,
+            1_180_591_691_086_155_481_089,
+            46_116_862_933_052_948_481,
+        ];
+        for scale in 0..=400 {
+            for mant in mantissas {
+                let d = Dec { mant, scale };
+                assert_eq!(
+                    d.f64().to_bits(),
+                    d.lexical().parse::<f64>().unwrap().to_bits(),
+                    "{d:?}"
+                );
+            }
+        }
+        // Scale 361 still reaches the subnormal range: i128::MAX / 10^361 is about
+        // 1.7e-323, between the smallest subnormals 2^-1074 * 3 and * 4.
+        for mant in [i128::MAX, i128::MIN] {
+            let d = Dec { mant, scale: 361 };
+            assert_ne!(d.f64(), 0.0, "{d:?}");
+            assert_eq!(
+                d.f64().to_bits(),
+                d.lexical().parse::<f64>().unwrap().to_bits()
+            );
+        }
+        assert_eq!(
+            Dec {
+                mant: -1,
+                scale: 362
+            }
+            .f64()
+            .to_bits(),
+            (-0.0f64).to_bits()
+        );
+        assert_eq!(
+            Dec {
+                mant: 0,
+                scale: 362
+            }
+            .f64()
+            .to_bits(),
+            0.0f64.to_bits()
+        );
+    }
+
+    #[test]
+    fn dec_f64_large_scale_skips_lexical() {
+        // Check the cutoff first so reverting the fast path fails before the
+        // u32::MAX case could try to allocate a multi-gigabyte lexical.
+        for scale in [362, 2_000_001, i32::MAX as u32 + 1, u32::MAX] {
+            for mant in [i128::MIN, -1, 0, 1, i128::MAX] {
+                let calls = LEXICAL_CALLS.get();
+                let d = Dec { mant, scale };
+                assert_eq!(d.f64().to_bits(), if mant < 0 { 1 << 63 } else { 0 });
+                assert_eq!(Num::Dec(d).f64().to_bits(), d.f64().to_bits());
+                assert_eq!(
+                    LEXICAL_CALLS.get(),
+                    calls,
+                    "promotion must skip the O(scale) lexical"
+                );
+            }
+        }
+        // The counter observes the retained exact conversion below 362.
+        let calls = LEXICAL_CALLS.get();
+        Dec {
+            mant: 1,
+            scale: 361,
+        }
+        .f64();
+        assert_eq!(LEXICAL_CALLS.get(), calls + 1);
     }
 
     #[test]
@@ -2260,20 +2406,10 @@ mod tests {
         }
     }
 
-    /// (sq-9781x / sq-74oy4 / sq-6b1lj) TRUE cross-seam differential: the sparq-core
-    /// numeric-value CACHE acceptance (`sparq_core::numeric_cache_value` — the EXACT acceptance
-    /// `numerics_of`/`numeric_of`/`dictspill` compute, NOT a re-implementation, so this is not
-    /// circular) vs the datatype-AWARE evaluator `as_numeric` (`Num::of_literal`, which decides
-    /// `values_equal`). As of sq-6b1lj the cache is DATATYPE-AWARE, so the two seams AGREE for
-    /// every case: a lexical ill-formed FOR its datatype (`"1.5"^^xsd:integer`,
-    /// `"1E2"^^xsd:decimal`, an i128-overflow decimal) MISSES the cache exactly as `of_literal`
-    /// type-errors it. This test now pins that agreement: any NEW divergence — the cache
-    /// admitting a lexical `of_literal` rejects, or rejecting one it accepts — fails here.
+    /// Compare the core conversion with the arithmetic tower. The cache has
+    /// stricter admission rules for NaN and decimals without a safe round trip.
     #[test]
     fn cache_f64_seam_vs_as_numeric_differential() {
-        // (lexical, datatype). Post sq-6b1lj the cache acceptance ⟺ `Num::of_literal` acceptance
-        // (modulo the genuine-NaN-double sentinel, which both treat as a cache miss), so EVERY
-        // case must AGREE — the divergence surface is closed.
         let cases: &[(&str, oxrdf::NamedNodeRef<'_>)] = &[
             // ---- both accept (well-formed for datatype), same f64 image ----
             ("42", xsd::INTEGER),
@@ -2308,36 +2444,19 @@ mod tests {
             ("9999999999999999999999999999999999999999", xsd::INTEGER),
             // 39-digit integer that FITS i128 (i128::MAX ~1.7e38): both ACCEPT (large int).
             ("123456789012345678901234567890123456789", xsd::INTEGER),
+            ("-170141183460469231731687303715884105728", xsd::INTEGER),
+            ("170141183460469231731687303715884105728", xsd::INTEGER),
         ];
         for (lex, dt) in cases {
-            // CACHE seam: the ACTUAL cache acceptance (public wrapper over the fn `numerics_of`/
-            // `numeric_of`/`dictspill` call). NaN-double folds to `None` (cache-miss sentinel).
-            let cache_hit = sparq_core::numeric_cache_value(lex, dt.as_str()).is_some();
-            // EVALUATOR seam: datatype-aware acceptance (NaN-double excluded symmetrically —
-            // it is "accepted" as a term but is the cache's not-cached sentinel).
-            let eval_accepts = matches!(as_numeric(&typed(lex, *dt)), Some(n) if !n.f64().is_nan());
-            assert_eq!(
-                cache_hit, eval_accepts,
-                "cache seam vs as_numeric MUST agree for {:?}^^{:?}: cache_hit={} eval_accepts={}. \
-                 The datatype-aware cache (sq-6b1lj) means cache acceptance ⟺ of_literal acceptance; \
-                 a mismatch is a regression of that invariant.",
-                lex, dt.as_str(), cache_hit, eval_accepts
-            );
-            // Where BOTH accept, the f64 images MUST be VALUE-equal (the cache stores that f64).
-            // Compared by `==` not bits: `"-0"^^xsd:integer` caches `parse_xsd_f64("-0") = -0.0`
-            // while `of_literal` yields `Int(0).f64() = +0.0` — the SAME value (`-0.0 == 0.0`),
-            // and every consumer canonicalises signed zero (the `JKey::Num` path folds `-0.0`
-            // into `+0.0`) or compares by value. That signed-zero bit-difference is the only
-            // permitted one; any real value drift still fails here.
-            if cache_hit && eval_accepts {
-                let cache_f64 = sparq_core::numeric_cache_value(lex, dt.as_str()).unwrap();
-                let eval_f64 = as_numeric(&typed(lex, *dt)).unwrap().f64();
-                assert!(
-                    cache_f64 == eval_f64 || (cache_f64 == 0.0 && eval_f64 == 0.0),
-                    "f64 image mismatch for {:?}^^{:?}: cache={} eval={}",
-                    lex, dt.as_str(), cache_f64, eval_f64
-                );
-            }
+            let expected = as_numeric(&typed(lex, *dt)).map(Num::f64);
+            assert_eq!(sparq_core::numeric_literal_f64(lex, dt.as_str()), expected, "{lex}^^{dt}");
+            assert_eq!(sparq_core::numeric_cache_value(lex, dt.as_str()), expected, "{lex}^^{dt}");
+        }
+        for lexical in ["1.000000000000000001", "-1.70141183460469231731687303715884105728"] {
+            let expected = as_numeric(&typed(lexical, xsd::DECIMAL)).unwrap().f64();
+            let dt = xsd::DECIMAL.as_str();
+            assert_eq!(sparq_core::numeric_literal_f64(lexical, dt), Some(expected));
+            assert_eq!(sparq_core::numeric_cache_value(lexical, dt), None);
         }
     }
 

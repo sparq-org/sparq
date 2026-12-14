@@ -44,8 +44,9 @@ tower), and the XSD lexical helpers `split_decimal`, `parse_xsd_f64`, `parse_xsd
 shared XSD f64 SPELLING body. The `sparq-core` numeric-value cache layers a DATATYPE-AWARE
 gate on top (`sparq_core::numeric_cache_value`: integer digit grammar and subtype
 facets and decimals without exponents). Raw RDF lexical bytes are
-validated verbatim; boundary whitespace is invalid. Cache representation and
-arithmetic capacity remain separate from validity, so a cache miss alone is not
+validated verbatim. Boundary whitespace is invalid. A decimal can fit `Num`
+and still miss the cache when its precision or magnitude requires exact comparison.
+Use `sparq_core::numeric_literal_f64` for a possibly rounded image. A cache miss alone is no
 proof of an ill-typed literal. String-sourced SPARQL constructors normalize XML
 boundary whitespace before calling these raw parsers.
 `Num::of_literal` and `as_numeric` share the lexical/facet check
@@ -53,7 +54,9 @@ boundary whitespace before calling these raw parsers.
 and out-of-range subtype values such as `"1200"^^xsd:byte` return `None`.
 A valid integer or decimal beyond the tower's finite mantissa capacity also returns
 `None`; use `numeric_literal_valid` when asking about datatype membership instead
-of arithmetic representability. The existing overflow promotion policy is unchanged.
+of arithmetic representability. `Dec::checked_add` returns a decimal at the greater
+operand scale if the sum's mantissa fits in `i128`, including when cancellation
+brings the sum into range. `Num::binop` promotes overflowing exact sums to `xsd:double`.
 
 Pulls `oxrdf` only when enabled. Two ordering methods on `Num`:
 - `Num::cmp_total` — ORDER BY / MIN/MAX total order; NaN totalised FIRST.

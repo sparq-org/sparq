@@ -1,5 +1,6 @@
 """Hermetic provenance rejection tests; no simulated proof is evidence."""
 
+import ast
 import importlib.util
 import json
 from pathlib import Path
@@ -193,6 +194,21 @@ class EvidenceGuards(unittest.TestCase):
         self.assertIn('"--example", "export_authrdf_guest"', runner)
         self.assertIn("creates no V5 receipt", evidence.AUTHRDF_SCOPE)
 
+    def test_native_host_command_executes_stage_and_measurement_tests(self):
+        source = (Path(__file__).parents[2] / "scripts/ci_exact_evaluator_evidence.py").read_text()
+        commands = [node for node in ast.walk(ast.parse(source))
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                    and node.func.id == "run_logged" and len(node.args) > 1
+                    and isinstance(node.args[1], ast.Constant)
+                    and node.args[1].value == "native-authrdf-host"]
+        self.assertEqual(len(commands), 1)
+        argv = ast.literal_eval(commands[0].args[0].right)
+        self.assertIn("--lib", argv)
+        self.assertEqual(self.targets(argv), ["authenticated_rdf"])
+        examples = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--example"]
+        self.assertEqual(examples, ["paper_sweep", "paper_verify"])
+        self.assertNotIn("--ignored", argv)
+
     # zkp-14.6: feature and target selection of the added commands.
     @staticmethod
     def targets(argv):
@@ -253,11 +269,14 @@ class EvidenceGuards(unittest.TestCase):
         source = (Path(__file__).parents[2]
                   / "zk/sparql-evaluator/host/tests/actual_authenticated_rdf.rs").read_text()
         reasons = re.findall(r'#\[ignore = "([^"]+)"\]', source)
-        self.assertEqual(len(reasons), 4)
+        self.assertEqual(len(reasons), 7)
+        self.assertEqual(source.count("#[test]"), len(reasons))
+        self.assertIn("fn actual_authrdf_guest_checks_p256_inside_the_image()", source)
+        self.assertIn("fn actual_authrdf_guest_checks_mldsa44_inside_the_image()", source)
         for reason in reasons:
             self.assertIn("creates no receipt", reason)
         # Executor only: no prover, presentation, proof job or receipt export.
-        for forbidden in [".prove(", "prove_with_artifact", "Presentation", "PROOF_JOB",
+        for forbidden in [".prove(", "prove_with_artifact", "--receipt-kind", "Presentation", "PROOF_JOB",
                           "SPARQ_EVALUATOR_EVIDENCE_DIR", "support/evidence.rs"]:
             self.assertNotIn(forbidden, source)
         runner = (Path(__file__).parents[2] / "scripts/ci_exact_evaluator_evidence.py").read_text()
@@ -296,7 +315,7 @@ class EvidenceGuards(unittest.TestCase):
         workflow = (root / ".github/workflows/zk-exact-evaluator.yml").read_text()
         self.assertIn("python3 scripts/ci_exact_evaluator_evidence.py", workflow)
         self.assertIn("if-no-files-found: error", workflow)
-        self.assertIn("actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a", workflow)
+        self.assertIn("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", workflow)
         runner = (root / "scripts/ci_exact_evaluator_evidence.py").read_text()
         self.assertIn('"--nocapture", "--test-threads=1"', runner)
         # zkp-14.6: once, for the direct V5 executor target only (see above).
