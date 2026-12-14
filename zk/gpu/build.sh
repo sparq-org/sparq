@@ -61,17 +61,17 @@ esac
 fetch AztecProtocol/aztec-packages v5.0.0-nightly.20260324 7ac4a3c97c4c0b9056edac36f207b7ef839877fc bb
 src="$root/pin/barretenberg/cpp"
 cp "$here"/{msm.hpp,bucket.h} "$src/src/barretenberg/ecc/scalar_multiplication/"
-export CC=clang CXX=clang++
+export CC="${CC:-clang}" CXX="${CXX:-clang++}"
 case "$backend" in
     metal)
         xcrun -sdk macosx metal -std=metal3.0 -c "$here/bucket.metal" -o bucket.air
         xcrun -sdk macosx metallib bucket.air -o bucket.metallib
         xxd -i bucket.metallib > library.h
-        clang++ -std=c++20 -O3 -fobjc-arc -I. -c "$here/metal.mm" -o bucket.o ;;
+        "$CXX" -std=c++20 -O3 -fobjc-arc -I. -c "$here/metal.mm" -o bucket.o ;;
     cuda)
         nvcc -std=c++17 -O3 -arch=native -c "$here/cuda.cu" -o bucket.o ;;
     reference)
-        clang++ -std=c++20 -O3 -c "$here/reference.cpp" -o bucket.o ;;
+        "$CXX" -std=c++20 -O3 -c "$here/reference.cpp" -o bucket.o ;;
 esac
 cmake -S "$src" -B run -G Ninja -DCMAKE_BUILD_TYPE=Release -DAVM=OFF -DBB_LITE=ON \
     -DSPARQ_DEVICE="$backend" -DSPARQ_OBJECT="$root/bucket.o"
