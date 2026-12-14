@@ -59,30 +59,97 @@ impl Access {
     }
 }
 
-/// A plan that opens its scans by index admits one credential per issuer. The
-/// circuit asserts it over the signed issuer digests of the occupied slots; the
-/// holder learns the same rule here, by name, before any witness is rendered.
-/// A full opening under the same profile keeps the base method's rule, which
-/// separates two credentials of one issuer by their content.
-pub(crate) fn check_one_credential_per_issuer(
-    plan:&Plan,
-    credentials:&[crate::credential::Credential],
-)->Result<(),Error> {
-    if !plan.opens_scans_by_index() {return Ok(())}
-    let mut issuers:Vec<oxrdf::NamedNode>=vec![];
+/// The admission rules of an indexed profile, checked by name before any
+/// witness is rendered or any proof is attempted. A plan that opens its scans
+/// by index admits one credential per issuer. A full opening under an indexed
+/// profile admits two credentials only when their issuers or their content
+/// values differ. Every other plan keeps the base method's rules.
+pub(crate) fn check_admission(
+    plan: &Plan,
+    credentials: &[crate::credential::Credential],
+) -> Result<(), Error> {
+    if plan.opens_scans_by_index() {
+        check_one_credential_per_issuer(credentials)
+    } else if plan.indexed().run.is_some() {
+        check_distinct_credentials(credentials)
+    } else {
+        Ok(())
+    }
+}
+
+/// The circuit asserts this over the signed issuer digests of the occupied
+/// slots of an opened plan.
+fn check_one_credential_per_issuer(
+    credentials: &[crate::credential::Credential],
+) -> Result<(), Error> {
+    let mut issuers: Vec<oxrdf::NamedNode> = vec![];
     for credential in credentials {
-        let subject=credential.vc_subject()?;
-        let Some(oxrdf::Term::NamedNode(issuer))=credential
-            .property(&subject,"https://www.w3.org/2018/credentials#issuer")?
-        else {
-            return Err(Error::Invalid("credential issuer cardinality or kind".into()));
-        };
+        let issuer = credential_issuer(credential)?;
         if issuers.contains(&issuer) {
             return Err(Error::Invalid("indexed issuer repeated".into()));
         }
         issuers.push(issuer);
     }
     Ok(())
+}
+
+/// Two indexed credentials are distinct when their issuers or their content
+/// values differ. Signed messages carry the tree salt, so they bind the
+/// dataset commitment but do not decide this rule. The circuit asserts the
+/// same rule over the signed issuer digest and `core::credential_content`.
+pub(crate) fn check_distinct_credentials(
+    credentials: &[crate::credential::Credential],
+) -> Result<(), Error> {
+    let mut seen: Vec<(oxrdf::NamedNode, ContentValue)> = vec![];
+    for credential in credentials.iter().filter(|c| c.is_indexed()) {
+        let entry = (credential_issuer(credential)?, content_value(credential)?);
+        if seen.contains(&entry) {
+            return Err(Error::DuplicateCredential);
+        }
+        seen.push(entry);
+    }
+    Ok(())
+}
+
+/// The content value of a credential: its quad count together with its
+/// unsalted quad hashes in increasing order. No salt enters it, so two
+/// issuances of the same quads have one content value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ContentValue {
+    pub count: usize,
+    pub quad_hashes: Vec<[u8; 32]>,
+}
+
+pub(crate) fn content_value(
+    credential: &crate::credential::Credential,
+) -> Result<ContentValue, Error> {
+    let mut quad_hashes = credential
+        .quads()?
+        .iter()
+        .map(|q| {
+            sparq_merkle_suite::poseidon::quad_hash(q)
+                .map(sparq_merkle_suite::poseidon::field_bytes)
+                .map_err(|e| Error::Invalid(e.to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    // Big-endian bytes of canonical field elements order as the integers do.
+    quad_hashes.sort_unstable();
+    Ok(ContentValue {
+        count: quad_hashes.len(),
+        quad_hashes,
+    })
+}
+
+fn credential_issuer(
+    credential: &crate::credential::Credential,
+) -> Result<oxrdf::NamedNode, Error> {
+    let subject = credential.vc_subject()?;
+    match credential.property(&subject, "https://www.w3.org/2018/credentials#issuer")? {
+        Some(oxrdf::Term::NamedNode(issuer)) => Ok(issuer),
+        _ => Err(Error::Invalid(
+            "credential issuer cardinality or kind".into(),
+        )),
+    }
 }
 
 impl Plan {

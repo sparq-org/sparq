@@ -131,9 +131,17 @@ catalogued combinations prove.
   `holderBinding`: that combination refuses with `indexed holder binding`, and a
   holder-bound request uses `long-objects` instead. A run longer than
   `openedRun` is an `opened run` capacity refusal, never a truncation, under
-  either profile. Where a plan opens its scans, the presented credentials must
-  come from pairwise different issuers; a repeated issuer refuses with
-  `indexed issuer repeated`. A filter that reads an opened literal through a
+  either profile. For an `ASK` with one scan, no `VALUES` and no filter other
+  than one pushed interval, `'indexed-presence'` first selects the first
+  qualifying quad of each credential in primary-tree order and applies
+  `openedRun` to that selection; `'indexed'` counts the whole selected run
+  before any `LIMIT`/`OFFSET` slices it. So two matching triples prove under
+  presence with `openedRun: 1` and refuse under range. Where a plan opens its
+  scans, the presented credentials must come from pairwise different issuers; a
+  repeated issuer refuses with `indexed issuer repeated`. Where an indexed plan
+  falls back to full recomputation, two credentials are admitted only when
+  their issuers or their unsalted content differ; the same quads issued twice
+  by one issuer refuse with `CREDENTIAL_NOT_ADMITTED_ERROR`. A filter that reads an opened literal through a
   private opening admits `xsd:string` and the comparison-key classes `0x01`,
   `0x03`, `0x05` and `0x08`, so a zone-free `xsd:dateTime` refuses with
   `indexed read datatype`.

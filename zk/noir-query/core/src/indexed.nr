@@ -59,6 +59,20 @@ pub fn one_credential_per_issuer<let C:u32>(headers:[Header;C],active:[bool;C]) 
     }
 }
 
+/// A full opening admits two occupied slots only when they differ in the
+/// signed issuer digest or in the content value of the credential, which no
+/// salt enters (`credential_content::digest`).
+pub fn distinct_credentials<let C:u32>(headers:[Header;C],contents:[Field;C],active:[bool;C]) {
+    for i in 0..C {
+        for j in 0..C {
+            if i<j {
+                assert(!(active[i] & active[j]) | (headers[i].issuer != headers[j].issuer)
+                    | (contents[i] != contents[j]), "indexed credential repeated");
+            }
+        }
+    }
+}
+
 fn check_full(header:Header, root:Field, issuer:Field) {
     assert((root == header.root) & (issuer == open_resource_digest::<1>(1,header.issuer,0).enc()), "indexed full opening");
 }
@@ -70,11 +84,12 @@ pub fn full<let N:u32,let R:u32,let L:u32,let M:u32,let C:u32,
     count:u32,active:bool,bound:u32,index:u32,digest:[u8;32],mode:u8,revealed:Field,key:Field,
     policy:PublicPolicy,evidence:crate::ops_core_envelope::CredentialEvidence<N>,holders:[HolderEvidence;C],
     header:Header,
-) -> (OpenedCredential<N>,crate::term::TermCell,[bool;C],Field) {
+) -> (OpenedCredential<N>,crate::term::TermCell,[bool;C],Field,Field) {
     let mut view=crate::ops_core_suite::inactive_bounded(raw,proof,count,bound,index,active,revealed,key);
     let mut issuer=crate::term::padding();
     let mut used=[false;C];
     let mut signed=0;
+    let mut content=0;
     if active {
         let c=crate::suite::open_digest_credential_revealed(normalize(raw,count),proof.salts,proof.salt,count,
             proof.config,proof.created,method::<M>(proof.method),proof.pk,index);
@@ -84,8 +99,9 @@ pub fn full<let N:u32,let R:u32,let L:u32,let M:u32,let C:u32,
         signed=message(header,proof,count,metadata_digest(c.created_at(),c.verification_key(),c.verification_method()));
         verify_mode(proof,mode,revealed,key,signed,c.verification_key().enc());
         view=crate::ops_core_suite::from_authenticated_bounded::<N,R,L,0>(c,raw,index,digest);
+        content=crate::credential_content::digest(c.quads(),c.count());
     }
-    (view,issuer,used,signed)
+    (view,issuer,used,signed,content)
 }
 
 pub struct Leaf<let R:u32,let L:u32,let D:u32> {
@@ -274,6 +290,44 @@ fn two_occupied_slots_share_an_issuer() {
 #[test(should_fail_with="indexed issuer repeated")]
 fn a_later_slot_pair_shares_an_issuer() {
     one_credential_per_issuer([slot(3),slot(4),slot(4)],[true,true,true]);
+}
+fn content_iri<let N:u32>(text:[u8;N]) -> crate::term::TermCell {
+    let none=std::collections::bounded_vec::BoundedVec::<u8,1>::new();
+    crate::term::open_term(1,std::collections::bounded_vec::BoundedVec::<u8,N>::from_array(text),none,none,[0;31],0)
+}
+fn content_quad<let N:u32>(object:[u8;N]) -> [crate::term::TermCell;4] {
+    let none=std::collections::bounded_vec::BoundedVec::<u8,1>::new();
+    [content_iri("urn:s".as_bytes()),content_iri("urn:p".as_bytes()),content_iri(object),
+        crate::term::open_term(0,none,none,none,[0;31],0)]
+}
+fn content_root(quads:[[crate::term::TermCell;4];1],salt:Field) -> Field {
+    crate::suite::credential_root(quads,[crate::suite::leaf_salt(salt,0)],salt,1)
+}
+fn content_of(quads:[[crate::term::TermCell;4];1]) -> Field { crate::credential_content::digest(quads,1) }
+#[test]
+fn indexed_content_digest_ignores_capacity_and_salt() {
+    let quads=[content_quad("urn:o".as_bytes())];
+    let padded=[quads[0],content_quad("urn:q".as_bytes())];
+    assert(content_of(quads)==crate::credential_content::digest(padded,1));
+    assert(content_of(quads)!=crate::credential_content::digest(padded,2));
+    assert(content_of(quads)!=content_of([content_quad("urn:q".as_bytes())]));
+    // The tree salt changes the root and so the signed message, not the content.
+    assert(content_root(quads,7)!=content_root(quads,8));
+}
+#[test]
+fn indexed_fallback_admits_different_content_or_issuer() {
+    let a=content_of([content_quad("urn:o".as_bytes())]);
+    let b=content_of([content_quad("urn:q".as_bytes())]);
+    distinct_credentials([slot(3),slot(3)],[a,b],[true,true]);
+    distinct_credentials([slot(3),slot(4)],[a,a],[true,true]);
+    distinct_credentials([slot(3),slot(3)],[a,a],[true,false]);
+}
+#[test(should_fail_with="indexed credential repeated")]
+fn indexed_fallback_refuses_equal_content_from_one_issuer() {
+    // Two issuances of one document under different tree salts.
+    let a=content_of([content_quad("urn:o".as_bytes())]);
+    let b=content_of([content_quad("urn:o".as_bytes())]);
+    distinct_credentials([slot(3),slot(4),slot(3)],[a,a,b],[true,true,true]);
 }
 #[test(should_fail_with="indexed count")]
 fn count_above_public_bound() { check_count(4,3,4,true); }

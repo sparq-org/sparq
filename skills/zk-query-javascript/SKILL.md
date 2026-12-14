@@ -143,12 +143,27 @@ profile admits `holderBinding` — that pair rejects with `indexed holder
 binding`, so a holder-bound request keeps `openingProfile: 'long-objects'`. An
 opened run longer than `openedRun` rejects `prove` with `capacity refusal` and
 the `opened run` diagnostic, under either profile and whatever the plan's shape.
+The two profiles count the run differently. For an `ASK` with one scan, no
+`VALUES` and no filter other than one pushed interval, `'indexed-presence'`
+first selects the first qualifying quad of each credential in primary-tree
+order and applies `openedRun` to that selection, so two matching triples prove
+with `openedRun: 1`. `'indexed'` counts every quad of the selected run before
+any `LIMIT`/`OFFSET` slices it, so the same two triples refuse with
+`opened run`.
 Where a plan opens its scans, the presented credentials must come from pairwise
-different issuers; a repeated issuer rejects with `indexed issuer repeated`. A
+different issuers; a repeated issuer rejects with `indexed issuer repeated`.
+Where an indexed plan falls back to full recomputation, two credentials are
+admitted only when their issuers or their unsalted content (the quad count and
+the sorted quad hashes) differ; the same quads issued twice by one issuer reject
+with `CREDENTIAL_NOT_ADMITTED_ERROR`, whatever their tree salts. A
 filter that reads an opened literal through a private opening admits
 `xsd:string` and the comparison-key classes `0x01`, `0x03`, `0x05` and `0x08`,
-so every built-in integer subtype is admitted and a zone-free `xsd:dateTime`
-rejects with `indexed read datatype`. Issuance under this cryptosuite requires a
+so the integer subtypes are admitted by class and a zone-free `xsd:dateTime`
+rejects with `indexed read datatype`. An integer subtype whose datatype IRI is
+longer than the 41-byte datatype capacity, such as `xsd:unsignedInt` or
+`xsd:nonNegativeInteger`, rejects with
+`capacity refusal: term opening datatype bytes`; the
+[query-proofs skill](../zk-query-proofs/SKILL.md#issuance) lists the examples. Issuance under this cryptosuite requires a
 `cred:credentialSubject` on the credential root, refuses an object literal
 whose timezone only the legacy key reading accepts
 (`indexed timezone reading`), and requires any `dcterms:created` in the proof

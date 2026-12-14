@@ -49,7 +49,8 @@ pub enum Error {
     EvaluationCapacity,
     /// The holder's row bucket policy refuses the requested plan.
     RowBucketsNotAllowed,
-    /// Two active credential slots carry the same signed message.
+    /// Two active credential slots carry the same signed message, or, under an
+    /// indexed profile, the same issuer and the same content value.
     DuplicateCredential,
     /// The supplied object does not follow the plan contract.
     Invalid(String),

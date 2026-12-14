@@ -16,7 +16,7 @@ pub(super) fn declare(source:&mut String, access:&Access, c:usize,n:u32,resource
     }
 }
 
-pub(super) fn open(source:&mut String, plan:&Plan, access:&Access, term:impl Fn(u32)->String) {
+pub(super) fn open(source:&mut String, plan:&Plan, access:&Access, term:impl Fn(u32)->String, wiring:&mut Wiring) {
     let opening=plan.opening_profile().limits();
     let (resource,lexical)=(opening.resource,opening.object);
     let run=access.run.unwrap();
@@ -35,11 +35,13 @@ pub(super) fn open(source:&mut String, plan:&Plan, access:&Access, term:impl Fn(
         let mut data=format!("core::ops_core_suite::empty_dataset::<{total}>()");
         let mut key=0;
         if !access.presence {
+            // Free slots and missing bounds go through the shared wiring, which
+            // also imports the helper they name.
             let pattern=array(scan.pattern.iter().map(|p|match p {
-                Slot::Variable(_)=>"unbound()".to_string(),
+                Slot::Variable(_)=>wiring.unbound(),
                 Slot::Parameter(p)=>term(*p)
             }));
-            let bound=|v:Option<(u32,bool)>|v.map_or(("unbound()".into(),false),|(p,inc)|(term(p),inc));
+            let mut bound=|v:Option<(u32,bool)>|v.map_or_else(||(wiring.unbound(),false),|(p,inc)|(term(p),inc));
             let (lo,include_lo)=bound(scan.interval.lower);
             let (hi,include_hi)=bound(scan.interval.upper);
             key=u8::from(scan.reads_object_key());

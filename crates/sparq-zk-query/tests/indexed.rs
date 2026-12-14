@@ -221,23 +221,21 @@ fn rendered_runs_are_contiguous_bracketed_paths_of_the_signed_index_tree() {
 }
 
 fn corpus()->serde_json::Value {
+    let root=std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut corpus:serde_json::Value=serde_json::from_str(
-        &std::fs::read_to_string(repository().join("zk/sparql-evaluator/fixtures/conformance/cases.json")).unwrap()).unwrap();
+        &std::fs::read_to_string(root.join("../../zk/sparql-evaluator/fixtures/conformance/cases.json")).unwrap()).unwrap();
     let local:Vec<serde_json::Value>=serde_json::from_str(
-        &std::fs::read_to_string(repository().join("zk/noir-query/fixtures/conformance.json")).unwrap()).unwrap();
+        &std::fs::read_to_string(root.join("../../zk/noir-query/fixtures/conformance.json")).unwrap()).unwrap();
     corpus["cases"].as_array_mut().unwrap().extend(local);
     corpus
-}
-fn repository()->std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../")
 }
 
 /// Differential: wherever a plan admits a path or sorted-range opening, the
 /// restricted scan input must answer exactly as full recomputation does.
 #[test]
 fn admitted_corpus_plans_answer_as_full_recomputation() {
-    let core=std::fs::read_to_string(
-        repository().join("zk/sparql-evaluator/fixtures/conformance/core.nt")).unwrap();
+    let core=std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../zk/sparql-evaluator/fixtures/conformance/core.nt")).unwrap();
     let mut compared=0;
     let mut admitted=0;
     for case in corpus()["cases"].as_array().unwrap() {
@@ -476,75 +474,268 @@ fn indexed_holder_binding_is_refused_at_preparation() {
     }
 }
 
+const TWO: Bounds = Bounds {
+    credentials: 2,
+    quads_per_credential: 8,
+    rows_per_table: 4,
+};
+
+fn integer_quad(s: &str, v: u32) -> String {
+    format!("<{s}> <urn:p> \"{v}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n")
+}
+
+/// An indexed issuance of `source` by `issuer` under `key`, with the tree salt
+/// `salt`.
+fn issued(
+    source: &str,
+    index: u64,
+    issuer: &str,
+    method: &str,
+    key: &sig::SecretKey,
+    salt: u64,
+) -> Credential {
+    let mut c = authenticated::canonical_sign_with_key(source, index, issuer, method, key);
+    let config = c
+        .credential
+        .proof_config
+        .replace(poseidon::SCHNORR_POSEIDON2_MERKLE_2026, indexed::NAME);
+    c.credential = indexed::issue(&c.credential.document, &config, key, Fr::from(salt)).unwrap();
+    c
+}
+
+/// The canonical policy with a second trust member, `urn:issuer:2`.
+fn two_issuer_policy(second: &sig::SecretKey) -> sparq_zk_query::envelope_policy::PolicyInput {
+    let mut policy = authenticated::canonical_policy();
+    policy
+        .trust_members
+        .push(sparq_zk_query::envelope_policy::TrustMember {
+            issuer: oxrdf::NamedNode::new("urn:issuer:2").unwrap(),
+            verification_method: oxrdf::NamedNode::new("urn:method:2").unwrap(),
+            key: second.public_key(),
+        });
+    policy
+}
+
+fn render_pair(
+    plan: &sparq_zk_query::plan::Plan,
+    policy: &sparq_zk_query::envelope_policy::PolicyInput,
+    pair: [&Credential; 2],
+) -> Result<String, Error> {
+    let data = [pair[0].cells(0).unwrap(), pair[1].cells(1).unwrap()];
+    let trace = evaluate(plan, &data, &SuiteEncoder).unwrap();
+    prover_toml_enveloped(
+        plan,
+        &[pair[0].clone(), pair[1].clone()],
+        &trace,
+        [7; 32],
+        [4; 32],
+        EnvelopeInput {
+            policy,
+            evidence: &EnvelopeWitness::default(),
+            revealed: None,
+        },
+    )
+}
+
+fn generated_source(plan: &sparq_zk_query::plan::Plan) -> String {
+    codegen::generate(plan)
+        .unwrap()
+        .files
+        .into_values()
+        .collect()
+}
+
 /// A plan that opens its scans by index admits one credential per issuer across
-/// its occupied slots; a full opening under the same profile keeps the base
-/// method's whole-credential rule. Removing
-/// `indexed::check_one_credential_per_issuer` from
-/// `witness_envelope::render_authorized` makes the two refusals below fail, and
-/// widening it back to every indexed profile makes the last assertion fail.
+/// its occupied slots. Removing `check_one_credential_per_issuer` from
+/// `indexed::check_admission` makes the two refusals below fail.
 #[test]
 fn an_indexed_opening_admits_one_credential_per_issuer() {
-    const TWO:Bounds=Bounds{credentials:2,quads_per_credential:8,rows_per_table:4};
-    let quad=|s:&str,v:u32| format!("<{s}> <urn:p> \"{v}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n");
-    let indexed_with_key=|source:&str,index:u64,issuer:&str,method:&str,key:&sig::SecretKey| {
-        let mut c=authenticated::canonical_sign_with_key(source,index,issuer,method,key);
-        let config=c.credential.proof_config.replace(poseidon::SCHNORR_POSEIDON2_MERKLE_2026,indexed::NAME);
-        c.credential=indexed::issue(&c.credential.document,&config,key,Fr::from(index+7)).unwrap();
-        c
-    };
-    let first=sig::SecretKey::from_seed(19);
-    let second=sig::SecretKey::from_seed(21);
-    let one=indexed_with_key(&quad("urn:s1",1),0,"urn:issuer","urn:method",&first);
+    let first = sig::SecretKey::from_seed(19);
+    let second = sig::SecretKey::from_seed(21);
+    let one = issued(
+        &integer_quad("urn:s1", 1),
+        0,
+        "urn:issuer",
+        "urn:method",
+        &first,
+        7,
+    );
     // The same issuer IRI and key in a second slot: one issuer, two credentials.
-    let same=indexed_with_key(&quad("urn:s2",2),1,"urn:issuer","urn:method",&first);
-    let other=indexed_with_key(&quad("urn:s2",2),1,"urn:issuer:2","urn:method:2",&second);
-    assert_eq!(one.issuer,same.issuer);
-    assert_ne!(one.issuer,other.issuer);
-    // The same issuer, key, content and salt: one issuer, two credentials of
-    // equal content, so one signed message.
-    let twin=indexed_with_key(&quad("urn:s1",1),0,"urn:issuer","urn:method",&first);
-    assert_eq!(one.signed_message().unwrap(),twin.signed_message().unwrap());
-    assert_ne!(one.signed_message().unwrap(),same.signed_message().unwrap());
+    let same = issued(
+        &integer_quad("urn:s2", 2),
+        1,
+        "urn:issuer",
+        "urn:method",
+        &first,
+        8,
+    );
+    let other = issued(
+        &integer_quad("urn:s2", 2),
+        1,
+        "urn:issuer:2",
+        "urn:method:2",
+        &second,
+        8,
+    );
+    assert_eq!(one.issuer, same.issuer);
+    assert_ne!(one.issuer, other.issuer);
+    // The same quads from the same issuer under a fresh tree salt.
+    let reissued = issued(
+        &integer_quad("urn:s1", 1),
+        0,
+        "urn:issuer",
+        "urn:method",
+        &first,
+        9,
+    );
+    let policy = two_issuer_policy(&second);
 
-    let mut policy=authenticated::canonical_policy();
-    policy.trust_members.push(sparq_zk_query::envelope_policy::TrustMember {
-        issuer:oxrdf::NamedNode::new("urn:issuer:2").unwrap(),
-        verification_method:oxrdf::NamedNode::new("urn:method:2").unwrap(),
-        key:second.public_key(),
-    });
-    let render=|plan:&sparq_zk_query::plan::Plan,pair:[&Credential;2]| {
-        let data=[pair[0].cells(0).unwrap(),pair[1].cells(1).unwrap()];
-        let trace=evaluate(plan,&data,&SuiteEncoder).unwrap();
-        prover_toml_enveloped(plan,&[pair[0].clone(),pair[1].clone()],&trace,[7;32],[4;32],
-            EnvelopeInput{policy:&policy,evidence:&EnvelopeWitness::default(),revealed:None})
-    };
-    let source=|plan:&sparq_zk_query::plan::Plan| codegen::generate(plan).unwrap().files
-        .into_values().collect::<String>();
-
-    let opened=lower(ASK,TWO).unwrap().with_opening_profile(profile(1,false));
+    let opened = lower(ASK, TWO)
+        .unwrap()
+        .with_opening_profile(profile(1, false));
     assert!(opened.opens_scans_by_index());
-    assert!(source(&opened).contains("one_credential_per_issuer"));
-    let repeated=Some(Error::Invalid("indexed issuer repeated".into()));
-    assert_eq!(render(&opened,[&one,&same]).err(),repeated);
-    assert_eq!(render(&opened,[&one,&twin]).err(),repeated);
+    let source = generated_source(&opened);
+    assert!(source.contains("one_credential_per_issuer"));
+    assert!(!source.contains("distinct_credentials"));
+    let repeated = Some(Error::Invalid("indexed issuer repeated".into()));
+    assert_eq!(render_pair(&opened, &policy, [&one, &same]).err(), repeated);
+    assert_eq!(
+        render_pair(&opened, &policy, [&one, &reissued]).err(),
+        repeated
+    );
     // Two issuers over the same two documents render, so the refusal is about
     // the issuer and not about the slots or the documents.
-    assert!(render(&opened,[&one,&other]).is_ok());
+    assert!(render_pair(&opened, &policy, [&one, &other]).is_ok());
+}
 
-    // A full opening under the same profile keeps the base method's rule:
-    // two credentials of one issuer are separated by their content, and
-    // `ops_core_statement::check_suite_dataset` admits one signed message once.
-    let whole=lower("ASK { <urn:s1> ?p ?v }",TWO).unwrap().with_opening_profile(profile(1,false));
+/// A full opening under an indexed profile admits two credentials only when
+/// their issuers or their content values differ. The content value is the quad
+/// count with the unsalted quad hashes in increasing order, so the same quads
+/// issued twice under different tree salts are one content value under two
+/// signed messages. The generated program asserts the rule in
+/// `core::indexed::distinct_credentials`; the host refuses the pair by name in
+/// witness rendering, in `credential::assemble_issuer_dataset` and in
+/// `Compiler::prove_with_envelope` through `credential::messages_for_plan`.
+/// Removing `check_distinct_credentials` from `indexed::check_admission` makes
+/// the rendering refusal below fail.
+#[test]
+fn indexed_fallback_admits_two_credentials_only_when_issuer_or_content_differs() {
+    let first = sig::SecretKey::from_seed(19);
+    let second = sig::SecretKey::from_seed(21);
+    let one = issued(
+        &integer_quad("urn:s1", 1),
+        0,
+        "urn:issuer",
+        "urn:method",
+        &first,
+        7,
+    );
+    let reissued = issued(
+        &integer_quad("urn:s1", 1),
+        0,
+        "urn:issuer",
+        "urn:method",
+        &first,
+        9,
+    );
+    let different = issued(
+        &integer_quad("urn:s2", 2),
+        1,
+        "urn:issuer",
+        "urn:method",
+        &first,
+        8,
+    );
+    let other_issuer = issued(
+        &integer_quad("urn:s1", 1),
+        1,
+        "urn:issuer:2",
+        "urn:method:2",
+        &second,
+        9,
+    );
+    // Equal canonical quads, different salted messages.
+    assert_eq!(one.credential.document, reissued.credential.document);
+    assert_ne!(
+        one.signed_message().unwrap(),
+        reissued.signed_message().unwrap()
+    );
+    let policy = two_issuer_policy(&second);
+
+    let whole = lower("ASK { <urn:s1> ?p ?v }", TWO)
+        .unwrap()
+        .with_opening_profile(profile(1, false));
     assert!(!whole.opens_scans_by_index());
-    let whole_source=source(&whole);
-    assert!(!whole_source.contains("one_credential_per_issuer"));
-    assert!(whole_source.contains("check_suite_dataset"));
-    assert!(render(&whole,[&one,&same]).is_ok());
-    // The duplicate-content pair reaches the same rendering, because the rule
-    // that separates it is the base method's: `check_suite_dataset` above, and
-    // `Compiler::prove_with_envelope`, which takes the messages asserted equal
-    // at the top of this test through `credential::messages_for_plan`.
-    assert!(render(&whole,[&one,&twin]).is_ok());
+    let source = generated_source(&whole);
+    assert!(!source.contains("one_credential_per_issuer"));
+    assert!(source.contains("core::indexed::distinct_credentials"));
+    assert!(source.contains("check_suite_dataset"));
+
+    assert_eq!(
+        render_pair(&whole, &policy, [&one, &reissued]).err(),
+        Some(Error::DuplicateCredential)
+    );
+    assert_eq!(
+        render_pair(&whole, &policy, [&reissued, &one]).err(),
+        Some(Error::DuplicateCredential)
+    );
+    assert!(render_pair(&whole, &policy, [&one, &different]).is_ok());
+    assert!(render_pair(&whole, &policy, [&one, &other_issuer]).is_ok());
+
+    let assemble = |pair: [&Credential; 2]| {
+        sparq_zk_query::credential::assemble_issuer_dataset(
+            &[pair[0].clone(), pair[1].clone()],
+            &policy.trust_members,
+            [7; 32],
+        )
+        .map(|_| ())
+    };
+    assert_eq!(assemble([&one, &reissued]), Err(Error::DuplicateCredential));
+    assert_eq!(assemble([&one, &different]), Ok(()));
+    assert_eq!(assemble([&one, &other_issuer]), Ok(()));
+}
+
+/// Generated indexed programs compile under the pinned compiler: a range scan
+/// whose three positions are constants, whose free slots and missing bounds
+/// name `unbound` through the shared wiring, and a two-credential full fallback,
+/// which compares issuers and content values. Compiling, rather than reading
+/// the source, is what checks that every helper the program names is imported.
+#[test]
+#[ignore = "live generated indexed programs with the pinned nargo"]
+fn generated_indexed_programs_compile() {
+    let Some(gate) = support::gate("generated_indexed_programs_compile", &["nargo"]) else {
+        return;
+    };
+    const CATALOGUE: Bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 8,
+        rows_per_table: 2,
+    };
+    let constants = lower("ASK { <urn:s> <urn:p> <urn:o> }", CATALOGUE)
+        .unwrap()
+        .with_opening_profile(profile(1, false));
+    assert!(constants.opens_scans_by_index());
+    let fallback = lower("ASK { <urn:s1> ?p ?v }", TWO)
+        .unwrap()
+        .with_opening_profile(profile(1, false));
+    assert!(!fallback.opens_scans_by_index());
+    for plan in [constants, fallback] {
+        let package = codegen::generate(&plan).unwrap();
+        let workspace = Workspace::new(&package);
+        let out = support::live_tool(&gate, "nargo")
+            .arg("check")
+            .arg("--program-dir")
+            .arg(&workspace.0)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    support::complete(gate);
 }
 
 /// Opened scans change the relation the method proves, so an indexed profile

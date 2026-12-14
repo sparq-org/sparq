@@ -179,8 +179,10 @@ index tree being sorted by that key over the **whole** signed set, exactly as it
 already relies on the issuer for the signed count. The circuit checks strict
 ascent only between adjacent *opened* leaves. A plan that opens its scans by
 index also admits one credential per issuer across its occupied slots; a full
-opening under the same profile keeps the base method's rule, which separates two
-credentials of one issuer by their content.
+opening under the same profile admits two credentials only when their issuers or
+their content values (the quad count and the sorted unsalted quad hashes, MRK-35)
+differ, so the same quads issued twice under different tree salts are one
+credential.
 
 **Test vector.** `crates/sparq-merkle-suite/tests/indexed-vector.json` pins one
 complete issuance: the canonical document and configuration, the key and issuance

@@ -302,7 +302,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             // opening keeps the whole-credential rule of the base method.
             let headers = array((0..capacities.len()).map(|c| format!("header_{c}")));
             writeln!(source,"    core::indexed::one_credential_per_issuer({headers}, credential_flags);").unwrap();
-            indexed::open(&mut source,plan,&access,term);
+            indexed::open(&mut source,plan,&access,term,&mut wiring);
         } else {
         let mut offset = 0;
         writeln!(
@@ -314,7 +314,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             writeln!(source, "    let credential_index_{c}: u32 = {c};").unwrap();
             if canonical_envelope {
                 let (message, opener, header) = if indexed {
-                    (format!(", message_{c}"), "indexed::full", format!(",header_{c}"))
+                    (format!(", message_{c}, content_{c}"), "indexed::full", format!(",header_{c}"))
                 } else {
                     (String::new(), "ops_core_envelope::open_slot_selected", String::new())
                 };
@@ -366,6 +366,13 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 )
                 .unwrap();
             }
+        }
+        if indexed {
+            // Signed messages carry the tree salt and so bind the dataset
+            // commitment. Distinct credentials are compared without salts.
+            let headers = array((0..capacities.len()).map(|c| format!("header_{c}")));
+            let contents = array((0..capacities.len()).map(|c| format!("content_{c}")));
+            writeln!(source,"    core::indexed::distinct_credentials({headers}, {contents}, credential_flags);").unwrap();
         }
         let messages = array((0..capacities.len()).map(|c| if indexed {format!("message_{c}")} else {format!("opened_{c}.message()")} ));
         writeln!(source,"    core::ops_core_statement::check_suite_dataset({messages}, credential_count, presentation_salt, input_commitment);").unwrap();

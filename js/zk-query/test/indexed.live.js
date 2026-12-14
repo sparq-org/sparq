@@ -47,16 +47,25 @@ for (const openingProfile of ['indexed-presence', 'indexed']) {
     const other = issued(indexedGraph(ONE), '0a'.repeat(32), 'schnorr-poseidon2-merkle-2026');
     await assert.rejects(prove({ request: stored, credentials: [other] }));
 
+    const two = issued(indexedGraph(TWO), '09'.repeat(32));
     if (seeded) {
-      // Two matching quads exceed the opened run of one. A presence opening
-      // needs one witness and is not bounded the same way.
+      // A range opening counts the whole selected run before any slice, so
+      // two matching quads exceed the opened run of one.
       const diagnostics = [];
       await assert.rejects(prove({
         request: stored,
-        credentials: [issued(indexedGraph(TWO), '09'.repeat(32))],
+        credentials: [two],
         onCapacityDiagnostic: reason => diagnostics.push(reason),
       }), { message: 'capacity refusal' });
       assert.deepEqual(diagnostics, ['opened run']);
+    } else {
+      // A presence opening of one scan selects the first qualifying quad of
+      // each credential in primary-tree order, and the opened run of one
+      // applies to that selection, so the same two matching quads prove.
+      const { presentation: selected } = await prove({ request: stored, credentials: [two] });
+      const checked = await verify({ request: stored, presentation: selected, seenNonces: new Set() });
+      assert.equal(checked.verified, true, checked.reason);
+      assert.deepEqual(checked.released, { boolean: true });
     }
   });
 }

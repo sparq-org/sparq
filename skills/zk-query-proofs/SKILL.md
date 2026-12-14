@@ -368,8 +368,14 @@ holder-bound requests. The run capacity is independent of both rules: a run
 longer than `run` is `Error::Capacity("opened run")` under either profile,
 whatever the plan's shape.
 
-A run longer than `run` is a named
-capacity refusal, never a truncation. Both openings are generated Noir programs,
+The run capacity applies to the quads each profile selects. A **presence**
+opening of an `ASK` with one scan, no `VALUES` and no filter other than one
+pushed interval selects, per credential, the first qualifying quad in
+primary-tree order (CIRC-40), and the capacity applies after that selection, so
+two matching triples prove under `run = 1`. A **range** opening counts every
+quad of the selected run before any slice, so the same two triples are
+`Error::Capacity("opened run")` under `run = 1`. In both cases a run longer than
+`run` is a named capacity refusal, never a truncation. Both openings are generated Noir programs,
 so a `Compiler::native(..)` configured with a native backend refuses an indexed
 profile with `Error::Unsupported("indexed opening requires Noir")` rather than
 compile a program without the index checks. Opened scans take their own
@@ -380,9 +386,15 @@ answers offer all read it from, and every other profile keeps `request::METHOD`.
 A plan that opens its scans by index admits one credential per issuer: the
 circuit asserts that the occupied credential slots carry pairwise different
 signed issuer digests, and the host refuses a repeated issuer by name before
-rendering a witness. A full opening under the same profile keeps the base
-method's rule instead, which separates two credentials of one issuer by their
-content.
+rendering a witness. A full opening under an indexed profile admits two
+credentials only when their issuers or their content values differ. The content
+value is the quad count with the unsalted quad hashes in increasing order, so no
+tree salt enters it: the circuit compares the signed issuer digest and
+`core::credential_content::digest` across occupied slots
+(`core::indexed::distinct_credentials`), and the host refuses an equal pair
+with `Error::DuplicateCredential` before rendering or proving
+(`indexed::check_admission`). Signed messages still bind the dataset
+commitment.
 
 Two kinds of read under an indexed profile read a literal's comparison key.
 A **filter read**, ordinary or closed, goes through a private opening: it admits

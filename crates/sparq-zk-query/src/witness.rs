@@ -793,7 +793,10 @@ pub(crate) fn read_opening(plan: &Plan) -> ReadOpening {
 /// `xsd:string` literals and the literals whose comparison key carries the
 /// decimal, date, date-time or boolean class, so a literal outside those is
 /// refused by name rather than opened. The admitted set is read by class rather
-/// than by datatype name, so every built-in integer subtype is admitted. A
+/// than by datatype name, so the integer subtypes are admitted by class; a
+/// datatype IRI longer than the 41-byte datatype capacity, such as
+/// `xsd:unsignedInt`, is refused as `term opening datatype bytes` (examples in
+/// `skills/zk-query-proofs/SKILL.md`). A
 /// selector's own literals go through the key check instead, under
 /// `codegen_indexed`, and carry no rule of their own here.
 pub(crate) fn indexed_read_opening(

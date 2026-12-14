@@ -105,7 +105,7 @@ impl Credential {
         }
         Ok(cells)
     }
-    fn is_indexed(&self) -> bool {
+    pub(crate) fn is_indexed(&self) -> bool {
         sparq_merkle_suite::indexed::matches(&self.credential.proof_config)
     }
     fn verify(&self) -> bool {
@@ -426,7 +426,9 @@ pub(crate) fn messages_for_plan(
     if credentials.len() > plan.bounds().credentials as usize {
         return Err(Error::Capacity("credential dataset".into()));
     }
-    distinct_messages(credentials)
+    let messages = distinct_messages(credentials)?;
+    crate::indexed::check_admission(plan, credentials)?;
+    Ok(messages)
 }
 
 /// Keep holder order. The signed message identifies a credential independently
@@ -458,6 +460,7 @@ pub fn assemble_issuer_dataset(
         .collect::<Result<Vec<_>, _>>()?;
     canonical_set_root(&members)?;
     distinct_messages(credentials)?;
+    crate::indexed::check_distinct_credentials(credentials)?;
     let mut opened = Vec::with_capacity(credentials.len());
     let mut issuers = Vec::with_capacity(credentials.len());
     for (index, credential) in credentials.iter().enumerate() {
