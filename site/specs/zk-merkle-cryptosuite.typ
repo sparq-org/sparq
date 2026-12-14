@@ -592,6 +592,13 @@ holder never chooses it. The opened-run capacity per scan and credential is a
 public bound of the request. A run longer than that capacity has no proof and
 MUST be reported as a named capacity refusal, never truncated.
 
+An opening is not, by itself, the smaller circuit. It pays for a Merkle path per
+opened leaf, for the two bracketing leaves, and for recomputing a comparison key
+inside the circuit, while the full recomputation pays for the signed quad count.
+On a credential whose signed quad count is near the opened run, the full
+recomputation can be the smaller of the two. Which profile a plan should select
+is therefore a measurement, not a consequence of the shape.
+
 = Security and privacy considerations
 
 #table(

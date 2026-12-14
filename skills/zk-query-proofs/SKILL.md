@@ -326,7 +326,11 @@ so a `Compiler::native(..)` configured with a native backend refuses an indexed
 profile with `Error::Unsupported("indexed opening requires Noir")` rather than
 compile a program without the index checks. What these openings establish, and
 the issuer-side ordering a verifier still relies on, are set out in the
-[cryptosuite specification](../../site/specs/zk-merkle-cryptosuite.typ).
+[cryptosuite specification](../../site/specs/zk-merkle-cryptosuite.typ). An
+opening is not automatically the smaller circuit: it pays for a Merkle path per
+opened leaf, for the bracketing leaves, and for recomputing a comparison key
+in-circuit, so on a credential whose signed quad count is near the opened run the
+full recomputation can be smaller. Measure the plan before choosing a profile.
 
 Generate a supplied-cell operator program directly from the lowered plan with
 `codegen::generate_operator_fixture(&plan)`. Use `Request::new_operator_fixture`
