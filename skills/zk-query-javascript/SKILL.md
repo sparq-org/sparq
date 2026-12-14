@@ -87,8 +87,9 @@ membership paths. Signed graphs must include a VerifiableCredential root and
 issuer IRI, and the proof configuration must name the authorized verification
 method. Issuance preserves the supplied graph; it adds no envelope properties.
 Pass credentials in presentation order with distinct signed messages.
-In comparisons, a language-tagged query literal differs from a plain string or a number.
-Equality returns false in FILTER, membership and released bindings.
+In FILTER, membership and released bindings, a language-tagged literal compares
+unequal to a plain string or a well-typed number. For two distinct literal terms,
+an ill-typed literal or an unsupported datatype causes an expression error.
 Repeated messages cause `CREDENTIAL_NOT_ADMITTED_ERROR` in either signature mode.
 Default graph patterns read the merged credential claims. In issuer-scoped
 queries, join the credential graph label to an assertion in the reserved graph.

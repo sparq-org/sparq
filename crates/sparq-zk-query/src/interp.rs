@@ -657,7 +657,7 @@ fn compare<const RELEASED: bool>(op: Compare, a: Value, b: Value) -> Result<Valu
 }
 
 // Value-comparable operands take precedence. For the remaining families,
-// unequal literals are an error only if a datatype has no supported key.
+// distinct literals raise an error for ill-typed or unsupported values.
 // The equality view above classifies language strings by datatype.
 fn identity_equality(a: Cell, b: Cell) -> Value {
     let same = a.same_term(b);

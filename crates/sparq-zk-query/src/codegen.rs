@@ -539,44 +539,28 @@ fn constant_profile(parameter: Option<&Parameter>) -> u32 {
     }
 }
 
-/// Per-variable value-read datatype profiles. They depend on the expression shape and on
-/// the class of each compared constant, both of which the plan hash encodes: a variable
-/// compared only with typed constants needs key checks for those constants' comparable
-/// datatypes. Other uses need all of them. For disjoint supported families the
-/// datatype and class decide equality without comparing value keys.
+/// Only ordering against a constant can narrow a variable's read profile.
+/// The hashed plan fixes the operator and constant class. Equality and IN need
+/// every typed key to distinguish an ill-typed literal from a disjoint value.
+/// Identity-only sites strip the plain-string bit after combining all uses.
 pub(crate) fn read_profiles(expr: &Expr, parameters: &[Parameter], out: &mut BTreeMap<Var, u32>) {
-    fn all(e: &Expr, out: &mut BTreeMap<Var, u32>) {
-        e.visit_variables(&mut |v| {
-            out.insert(v, READ_ALL);
-        });
-    }
-    let mut add = |v: Var, bits: u32| *out.entry(v).or_insert(0) |= bits;
+    let mut all = |v| {
+        out.insert(v, READ_ALL);
+    };
     match expr {
-        Expr::Compare(_, a, b) => match (&**a, &**b) {
+        Expr::Compare(op, a, b) if *op != Compare::Equal => match (&**a, &**b) {
             (Expr::Term(Slot::Variable(v)), Expr::Term(Slot::Parameter(p)))
             | (Expr::Term(Slot::Parameter(p)), Expr::Term(Slot::Variable(v))) => {
-                add(*v, constant_profile(parameters.get(*p as usize)))
+                *out.entry(*v).or_default() |= constant_profile(parameters.get(*p as usize));
             }
-            _ => all(expr, out),
-        },
-        Expr::In(a, list) => match &**a {
-            Expr::Term(Slot::Variable(v))
-                if list.iter().all(|e| matches!(e, Expr::Term(Slot::Parameter(_)))) =>
-            {
-                let bits = list.iter().fold(0, |bits, e| match e {
-                    Expr::Term(Slot::Parameter(p)) => bits | constant_profile(parameters.get(*p as usize)),
-                    _ => READ_ALL,
-                });
-                add(*v, bits)
-            }
-            _ => all(expr, out),
+            _ => expr.visit_variables(&mut all),
         },
         Expr::And(a, b) | Expr::Or(a, b) => {
             read_profiles(a, parameters, out);
             read_profiles(b, parameters, out);
         }
         Expr::Not(a) => read_profiles(a, parameters, out),
-        _ => all(expr, out),
+        _ => expr.visit_variables(&mut all),
     }
 }
 
@@ -733,6 +717,31 @@ fn expression(
 
 #[cfg(test)]
 mod read_profile_tests {
+    use super::*;
+
+    #[test]
+    fn only_ordering_can_narrow_a_constant_comparison() {
+        let parameters = [Parameter::Term(oxrdf::Literal::from(1).into())];
+        let variable = Box::new(Expr::Term(Slot::Variable(0)));
+        let constant = Box::new(Expr::Term(Slot::Parameter(0)));
+        let order = Expr::Compare(Compare::Less, variable.clone(), constant.clone());
+        let equal = Expr::Compare(Compare::Equal, constant.clone(), variable.clone());
+        let member = Expr::In(variable.clone(), vec![*constant]);
+        let indexed = Expr::InList {
+            value: variable,
+            start: 0,
+            count: 1,
+        };
+        for expr in [equal, member, indexed] {
+            let negated = Expr::Not(Box::new(expr));
+            let mut profiles = BTreeMap::new();
+            read_profiles(&order, &parameters, &mut profiles);
+            assert_eq!(profiles[&0], 2 | 4);
+            read_profiles(&negated, &parameters, &mut profiles);
+            assert_eq!(profiles[&0], READ_ALL, "{negated:?}");
+        }
+    }
+
     #[test]
     fn read_profile_bits_match_the_noir_core() {
         // The XSD local names a read profile admits, in bit order.

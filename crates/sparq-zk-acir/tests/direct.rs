@@ -72,6 +72,11 @@ fn literal_filter_cases() -> impl Iterator<Item = (Fixture, bool)> {
         ("'a'^^<urn:opaque> = 'a'^^<urn:opaque>", true),
         ("'1' != 1", true),
         ("1 = 1.0", true),
+        ("!('x'^^<http://www.w3.org/2001/XMLSchema#date> = 1)", false),
+        (
+            "1 NOT IN ('x'^^<http://www.w3.org/2001/XMLSchema#date>)",
+            false,
+        ),
     ]
     .into_iter()
     .map(|(expr, expected)| {

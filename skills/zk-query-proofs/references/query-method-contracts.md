@@ -271,14 +271,13 @@ Values and list members stay outside the hash: a public membership list reads
 every supported datatype and compares at run time, so a member's class changes
 neither the mask nor the program.
 
-A variable compared only with constants gets the datatypes comparable with them:
-integer or decimal constants admit `{integer, decimal}`, a date constant admits
-`{date}`, a dateTime constant admits `{dateTime}`, boolean admits `{boolean}`,
-and a plain string admits `{string}`. Any other use admits every supported
-datatype. Identity-mode sites never value-check plain strings. The read site
-recomputes the key only for a value inside the profile. A supported value outside
-it keeps its unchecked key. For disjoint supported families, the authenticated
-datatype and class suffice to decide equality as false. Ordering a string
+Only ordering against constants can narrow a variable's datatype profile.
+Integer or decimal constants require checks for both numeric datatypes.
+Date, dateTime, boolean and plain-string constants each require their own
+datatype. Equality and IN require the full profile even when the other operand
+is constant. The read site checks each typed key against its lexical form,
+including for date compared with dateTime. Plain strings can use authenticated
+identity when every use permits it. Ordering a string
 against a number produces an expression error, so FILTER drops the row even
 under negation and BIND leaves its variable unbound. Ordering date against
 dateTime remains a named profile limit (`mixed temporal datatypes`). Private
@@ -374,12 +373,14 @@ The additive envelope seam is `authenticate_bounded` followed by its consumer
 and `from_authenticated_bounded`. Existing unbounded fixture entry points remain
 available, with the same suite authentication relation.
 
-Equality compares compatible values first, including promoted numbers.
-Language strings require identical text and language tag. Equality between
-disjoint supported families is false in FILTER, IN, BIND and released expressions.
+For two distinct literal terms, equality raises an expression error if either
+literal has an unsupported datatype or its lexical form is invalid for its
+datatype. Negation preserves that error. Well-typed literals compare by value
+with numeric promotion. Language strings require identical text and language tag.
+Disjoint supported families compare false, as does an IRI or blank node compared
+with a literal. These rules apply to FILTER, IN, BIND and released expressions.
 The engine still reports an error for some plain-string comparisons with
-numbers, dates or booleans. Unequal literals involving an unsupported datatype
-produce an expression error. Identity tokens cannot supply lexical input to
+numbers, dates or booleans. Identity tokens cannot supply lexical input to
 string functions.
 
 The query proof tests default to `SPARQ_NOIR_QUERY_PROOF_PROFILE=full`.

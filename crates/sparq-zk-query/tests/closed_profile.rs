@@ -571,6 +571,71 @@ fn value_reads_follow_the_column_datatype_profile() {
     support::complete(gate);
 }
 
+#[test]
+fn negated_literal_comparisons_check_cross_family_openings() {
+    let Some(gate) = support::gate("negated literal comparisons", &["nargo"]) else {
+        return;
+    };
+    let bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 4,
+        rows_per_table: 2,
+    };
+    for condition in [
+        "!(?x = 1)",
+        "?x NOT IN ('1970-01-01T00:00:00Z'^^xsd:dateTime)",
+    ] {
+        let query = format!("PREFIX xsd: <{XSD}> ASK {{ ?s <urn:p> ?x FILTER({condition}) }}");
+        let plan = graphs::bind_issuer_registry(
+            graphs::lower(&query, bounds).unwrap(),
+            &issuer_registry(),
+        )
+        .unwrap();
+        let package = codegen::generate_suite_fixture(&plan).unwrap();
+        let workspace = closed_native::Workspace::new(&package);
+        let root = workspace.0.path();
+        for (text, expected) in [("1970-01-01", true), ("x", false)] {
+            let value = format!("\"{text}\"^^<{XSD}date>");
+            let credentials = [signed(
+                triple("<urn:s>", "<urn:p>", &value),
+                "urn:issuer",
+                3,
+            )];
+            let trace = graphs::evaluate(&plan, &credentials).unwrap();
+            assert_eq!(trace.result, ResultValue::Ask(expected), "{query} {value}");
+            let witness = witness_closed::prover_toml(
+                &plan,
+                &credentials,
+                &trace,
+                [7; 32],
+                [3; 32],
+                issuer_root(),
+            )
+            .unwrap();
+            execute_bounded(&gate, root, &package.name, &witness, "honest").unwrap();
+
+            // Change only the lexical read. The signed source and row stay intact.
+            let read = witness
+                .lines()
+                .find(|s| s.starts_with("closed_reads_"))
+                .unwrap();
+            let typed = "key=[8,128,";
+            let none = "key=[0,0,";
+            let changed = if expected {
+                read.replacen(typed, none, 1)
+            } else {
+                read.replacen(none, typed, 1)
+            };
+            assert_ne!(changed, read);
+            let wrong = witness.replacen(read, &changed, 1);
+            let error =
+                execute_bounded(&gate, root, &package.name, &wrong, "wrong_class").unwrap_err();
+            assert!(error.contains("key disagrees with lexical form"), "{error}");
+        }
+    }
+    support::complete(gate);
+}
+
 fn execute_bounded(
     gate: &support::LiveToolchain,
     root: &Path,

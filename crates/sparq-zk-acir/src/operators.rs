@@ -1184,6 +1184,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn equality_and_membership_reopen_the_temporal_key_class() {
+        use oxrdf::{vocab::xsd, Literal, Term};
+        use sparq_zk_query::{capacity::Bounds, lower::lower};
+
+        let bounds = Bounds {
+            credentials: 1,
+            quads_per_credential: 1,
+            rows_per_table: 1,
+        };
+        let plan = lower("ASK {}", bounds).unwrap();
+        let date = Literal::new_typed_literal("1970-01-01", xsd::DATE);
+        let time = Literal::new_typed_literal("1970-01-01T00:00:00Z", xsd::DATE_TIME);
+        for (literal, other) in [(date.clone(), Literal::from(1)), (time, date)] {
+            let value = Term::from(literal.clone());
+            let variable = Box::new(Expr::Term(Slot::Variable(0)));
+            let equal = Expr::Compare(
+                Compare::Equal,
+                variable.clone(),
+                Box::new(Expr::Term(Slot::Parameter(0))),
+            );
+            let member = Expr::InList {
+                value: variable,
+                start: 0,
+                count: 0,
+            };
+            for expr in [equal, member] {
+                let negated = Expr::Not(Box::new(expr));
+                for (missing_class, missing_key) in [(false, false), (true, false), (true, true)] {
+                    let c = Circuit::default();
+                    let mut cell = term::object(&c, Some(&value), 32).unwrap().cell;
+                    let param = term::object(&c, Some(&other.clone().into()), 32)
+                        .unwrap()
+                        .cell;
+                    let ctx = Context {
+                        plan: &plan,
+                        c: &c,
+                        tables: vec![],
+                        terms: vec![param; IN_CAPACITY],
+                        indices: vec![c.one()],
+                        reads: scalar::Reads::default(),
+                    };
+                    ctx.reads.record(&c, cell, &value);
+                    // Preserve the RDF identity and datatype. Check the class
+                    // separately and together with a matching empty key.
+                    if missing_class {
+                        cell[3] = c.zero();
+                    }
+                    if missing_key {
+                        cell[4] = c.zero();
+                    }
+                    let row = Row {
+                        live: c.one(),
+                        cells: vec![cell],
+                    };
+                    let result = ctx.expr(&row, &[0], &negated).unwrap();
+                    if missing_class {
+                        assert_eq!(
+                            c.check(),
+                            Err(Error::Invalid("ACIR constraint in scalar".into()))
+                        );
+                    } else {
+                        c.check().unwrap();
+                        assert_eq!((c.val(result.yes), c.val(result.no)), (ONE, ZERO));
+                    }
+                }
+            }
+            // The direct profile refuses ill-typed private literals at admission.
+            let invalid = Literal::new_typed_literal("x", literal.datatype());
+            assert_eq!(
+                term::object(&Circuit::default(), Some(&invalid.into()), 32).err(),
+                Some(Error::Unsupported("ACIR ill-typed literal".into()))
+            );
+        }
+    }
+
+    #[test]
     fn mixed_temporal_equality_is_false_and_ordering_is_refused() {
         let c = Circuit::default();
         let value = |text: &str, datatype: oxrdf::NamedNodeRef<'_>| {

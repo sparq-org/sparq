@@ -235,8 +235,7 @@ mod tests {
                     .collect();
                 assert_eq!(profiles["n"], READ_ALL);
                 if contextual && table == input {
-                    const READ_BOOLEAN: u32 = 1 << 5;
-                    assert_eq!(profiles["flag"], READ_BOOLEAN);
+                    assert_eq!(profiles["flag"], READ_ALL);
                 }
                 assert!(!site.identity_strings);
             }
