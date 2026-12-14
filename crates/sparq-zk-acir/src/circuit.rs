@@ -6,10 +6,10 @@ use sparq_zk::{poseidon2, Fr};
 use sparq_zk_query::Error;
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct W(pub u32);
 pub(crate) const ONE: Fr = Fr::ONE;
 pub(crate) const ZERO: Fr = Fr::ZERO;
@@ -17,10 +17,14 @@ pub(crate) fn pow2(n: u32) -> Fr {
     Fr::from(2).pow([n as u64])
 }
 
+type Folded = (Option<(Fr, W, W)>, Vec<(Fr, W)>, Fr);
+
 #[derive(Default)]
 pub(crate) struct Circuit {
     values: RefCell<Vec<Fr>>,
     constants: RefCell<HashMap<Fr, W>>,
+    // The value of each pooled constant wire. This depends on shape only.
+    fixed: RefCell<HashMap<W, Fr>>,
     private: RefCell<Vec<W>>,
     #[cfg(test)]
     pub perturb_input: Cell<Option<usize>>,
@@ -33,6 +37,16 @@ pub(crate) struct Circuit {
     pub section: Cell<&'static str>,
     failed: Cell<Option<&'static str>>,
     limbs: RefCell<HashMap<W, [W; 2]>>,
+    // Proven integer widths: a RANGE or boolean constraint on the wire, a
+    // constant, or a pack of digits that were themselves proven.
+    widths: RefCell<HashMap<W, u32>>,
+    bounded: RefCell<HashSet<(usize, W)>>,
+    // Products and equality flags already emitted, keyed by their operand
+    // wires. Each output is a function of its operands in every satisfying
+    // assignment, so a repeated request may reuse the first output.
+    products: RefCell<HashMap<(W, W), W>>,
+    equalities: RefCell<HashMap<(W, W), W>>,
+    tables: RefCell<HashMap<Vec<Fr>, Rom>>,
 }
 impl Circuit {
     pub fn val(&self, x: W) -> Fr {
@@ -96,8 +110,25 @@ impl Circuit {
         *self.constants.borrow_mut().entry(x).or_insert_with(|| {
             let w = self.wire(x);
             self.assert_zero(None, &[(ONE, w)], -x);
+            self.fixed.borrow_mut().insert(w, x);
+            self.widths
+                .borrow_mut()
+                .insert(w, x.into_bigint().num_bits());
             w
         })
+    }
+    /// The value of `w` if it is a pooled constant wire.
+    fn known(&self, w: W) -> Option<Fr> {
+        self.fixed.borrow().get(&w).copied()
+    }
+    /// The width already proven for `w`, if any.
+    fn width(&self, w: W) -> Option<u32> {
+        self.widths.borrow().get(&w).copied()
+    }
+    fn prove_width(&self, w: W, n: u32) {
+        let mut widths = self.widths.borrow_mut();
+        let known = widths.entry(w).or_insert(n);
+        *known = (*known).min(n);
     }
     pub fn zero(&self) -> W {
         self.constant(ZERO)
@@ -120,7 +151,53 @@ impl Circuit {
         p.tag(name);
         p
     }
+    /// Pooled constant wires are fixed by their own gates, so their values
+    /// may stand in for them: the polynomial is the same on every satisfying
+    /// assignment, with fewer wires. The result depends on shape alone.
+    fn fold(&self, product: Option<(Fr, W, W)>, linear: &[(Fr, W)], bias: Fr) -> Folded {
+        let mut bias = bias;
+        let mut terms = Vec::with_capacity(linear.len() + 1);
+        let product = match product {
+            Some((q, a, b)) => match (self.known(a), self.known(b)) {
+                (Some(x), Some(y)) => {
+                    bias += q * x * y;
+                    None
+                }
+                (Some(x), None) => {
+                    terms.push((q * x, b));
+                    None
+                }
+                (None, Some(y)) => {
+                    terms.push((q * y, a));
+                    None
+                }
+                (None, None) => Some((q, a, b)),
+            },
+            None => None,
+        };
+        for &(q, w) in linear {
+            match self.known(w) {
+                Some(k) => bias += q * k,
+                None => terms.push((q, w)),
+            }
+        }
+        // bb expects a single coefficient per wire.
+        terms.sort_unstable_by_key(|(_, x)| x.0);
+        terms.dedup_by(|(q, w), (r, v)| {
+            if w != v {
+                return false;
+            }
+            *r += *q;
+            true
+        });
+        terms.retain(|&(q, _)| q != ZERO);
+        (product, terms, bias)
+    }
     pub fn assert_zero(&self, product: Option<(Fr, W, W)>, linear: &[(Fr, W)], bias: Fr) {
+        let (product, terms, bias) = self.fold(product, linear, bias);
+        if product.is_none() && terms.is_empty() && bias == ZERO {
+            return;
+        }
         let mut p = self.opcode("AssertZero");
         let mut v = bias;
         p.array(3);
@@ -132,24 +209,12 @@ impl Circuit {
             p.uint(a.0);
             p.uint(b.0);
         }
-        // bb expects a single coefficient per wire.
-        let mut terms = linear.to_vec();
-        terms.sort_unstable_by_key(|(_, x)| x.0);
-        terms.dedup_by(|(q, w), (r, v)| {
-            if w != v {
-                return false;
-            }
-            *r += *q;
-            true
-        });
-        p.array(terms.iter().filter(|(q, _)| *q != ZERO).count());
+        p.array(terms.len());
         for &(q, w) in terms.iter() {
-            if q != ZERO {
-                v += q * self.val(w);
-                p.array(2);
-                p.field(q);
-                p.uint(w.0);
-            }
+            v += q * self.val(w);
+            p.array(2);
+            p.field(q);
+            p.uint(w.0);
         }
         p.field(bias);
         self.require(v == ZERO);
@@ -157,6 +222,11 @@ impl Circuit {
     pub fn range(&self, w: W, n: u32) {
         assert!((1..=253).contains(&n));
         self.require(self.val(w).into_bigint().num_bits() <= n);
+        // A constraint already proving w < 2^m with m <= n implies this one.
+        if self.width(w).is_some_and(|m| m <= n) {
+            return;
+        }
+        self.prove_width(w, n);
         let mut p = self.opcode("RANGE");
         p.array(2);
         p.input(w);
@@ -171,22 +241,33 @@ impl Circuit {
         self.assert_zero(None, &[(ONE, a)], -x.into());
     }
     pub fn implies(&self, flag: W, a: W, b: W) {
-        if a != b {
-            self.assert_zero(Some((ONE, flag, self.sub(a, b))), &[], ZERO);
+        if a == b {
+            return;
+        }
+        // With a constant side k, flag * (a - k) is flag * a - k * flag:
+        // the same polynomial without a wire for the difference.
+        match (self.known(a), self.known(b)) {
+            (_, Some(k)) => self.assert_zero(Some((ONE, flag, a)), &[(-k, flag)], ZERO),
+            (Some(k), _) => self.assert_zero(Some((ONE, flag, b)), &[(-k, flag)], ZERO),
+            _ => self.assert_zero(Some((ONE, flag, self.sub(a, b))), &[], ZERO),
         }
     }
     pub fn forbid(&self, a: W, b: W) {
         self.assert_zero(Some((ONE, a, b)), &[], ZERO);
     }
+    /// (1 - flag) * w = 0, the same polynomial as forbidding w unless flag.
     pub fn zero_unless(&self, flag: W, w: W) {
         self.assert_zero(Some((ONE, flag, w)), &[(-ONE, w)], ZERO);
     }
     pub fn bit(&self, x: bool) -> W {
         let w = self.input(x);
         self.assert_zero(Some((ONE, w, w)), &[(-ONE, w)], ZERO);
+        self.prove_width(w, 1);
         w
     }
     pub fn linear(&self, terms: &[(Fr, W)], bias: Fr) -> W {
+        let (_, terms, bias) = self.fold(None, terms, bias);
+        let terms = &terms[..];
         if terms.is_empty() {
             return self.constant(bias);
         }
@@ -215,9 +296,41 @@ impl Circuit {
         self.linear(&[(-ONE, x)], ONE)
     }
     pub fn mul(&self, x: W, y: W) -> W {
+        // A constant one or zero factor fixes the product without a gate.
+        for (a, b) in [(x, y), (y, x)] {
+            match self.known(a) {
+                Some(k) if k == ONE => return b,
+                Some(k) if k == ZERO => return a,
+                _ => {}
+            }
+        }
+        let key = (x.min(y), x.max(y));
+        if let Some(&out) = self.products.borrow().get(&key) {
+            return out;
+        }
         let out = self.wire(self.val(x) * self.val(y));
         self.assert_zero(Some((ONE, x, y)), &[(-ONE, out)], ZERO);
+        self.products.borrow_mut().insert(key, out);
         out
+    }
+    /// `q * x * y + terms + bias` as one gate, instead of a product gate
+    /// followed by a linear gate. With at most two further wires besides
+    /// `x` and `y` it fits a single width-four row.
+    pub fn product(&self, q: Fr, x: W, y: W, terms: &[(Fr, W)], bias: Fr) -> W {
+        let value = terms
+            .iter()
+            .fold(q * self.val(x) * self.val(y) + bias, |v, &(r, w)| {
+                v + r * self.val(w)
+            });
+        let out = self.wire(value);
+        let mut equation = terms.to_vec();
+        equation.push((-ONE, out));
+        self.assert_zero(Some((q, x, y)), &equation, bias);
+        out
+    }
+    /// x * (1 - y) as one gate, without a wire for 1 - y.
+    pub fn and_not(&self, x: W, y: W) -> W {
+        self.product(-ONE, x, y, &[(ONE, x)], ZERO)
     }
     pub fn or(&self, x: W, y: W) -> W {
         let out = self.wire(self.val(x) + self.val(y) - self.val(x) * self.val(y));
@@ -228,21 +341,56 @@ impl Circuit {
         if t == f {
             return t;
         }
-        let d = self.sub(t, f);
-        let out = self.wire(self.val(f) + self.val(flag) * self.val(d));
-        self.assert_zero(Some((ONE, flag, d)), &[(ONE, f), (-ONE, out)], ZERO);
+        let out = self.wire(self.val(f) + self.val(flag) * (self.val(t) - self.val(f)));
+        // f + flag * (t - f), expanded when either branch is a constant k
+        // so the difference needs no wire of its own.
+        match (self.known(t), self.known(f)) {
+            (_, Some(k)) => self.assert_zero(Some((ONE, flag, t)), &[(-k, flag), (-ONE, out)], k),
+            (Some(k), _) => self.assert_zero(
+                Some((-ONE, flag, f)),
+                &[(k, flag), (ONE, f), (-ONE, out)],
+                ZERO,
+            ),
+            _ => {
+                let d = self.sub(t, f);
+                self.assert_zero(Some((ONE, flag, d)), &[(ONE, f), (-ONE, out)], ZERO);
+            }
+        }
         out
     }
     pub fn eq(&self, x: W, y: W) -> W {
         if x == y {
             return self.one();
         }
-        let d = self.sub(x, y);
-        let v = self.val(d);
+        let key = (x.min(y), x.max(y));
+        if let Some(&z) = self.equalities.borrow().get(&key) {
+            return z;
+        }
+        let z = self.equality(x, y);
+        self.equalities.borrow_mut().insert(key, z);
+        z
+    }
+    fn equality(&self, x: W, y: W) -> W {
+        let v = self.val(x) - self.val(y);
+        // Against a constant k, d = x - k is substituted into both gates:
+        // (x - k) * inv + z = 1 and (x - k) * z = 0 are the same polynomials.
+        let (x, k) = match (self.known(x), self.known(y)) {
+            (_, Some(k)) => (x, k),
+            (Some(k), _) => (y, k),
+            _ => {
+                let d = self.sub(x, y);
+                let z = self.wire(Fr::from(v == ZERO));
+                let inv = self.input(v.inverse().unwrap_or(ZERO));
+                self.assert_zero(Some((ONE, d, inv)), &[(ONE, z)], -ONE);
+                self.forbid(d, z);
+                return z;
+            }
+        };
+        let v = self.val(x) - k;
         let z = self.wire(Fr::from(v == ZERO));
         let inv = self.input(v.inverse().unwrap_or(ZERO));
-        self.assert_zero(Some((ONE, d, inv)), &[(ONE, z)], -ONE);
-        self.forbid(d, z);
+        self.assert_zero(Some((ONE, x, inv)), &[(-k, inv), (ONE, z)], -ONE);
+        self.assert_zero(Some((ONE, x, z)), &[(-k, z)], ZERO);
         z
     }
     pub fn is(&self, x: W, n: u32) -> W {
@@ -306,7 +454,7 @@ impl Circuit {
     pub fn pack(&self, ws: &[W], bits: u32) -> W {
         let mut power = ONE;
         let step = pow2(bits);
-        self.linear(
+        let out = self.linear(
             &ws.iter()
                 .rev()
                 .map(|&w| {
@@ -316,7 +464,14 @@ impl Circuit {
                 })
                 .collect::<Vec<_>>(),
             ZERO,
-        )
+        );
+        // Digits below 2^bits give an integer below 2^(bits * len) without
+        // wraparound, since the result is narrower than the field.
+        let total = bits * ws.len() as u32;
+        if total < 253 && ws.iter().all(|&w| self.width(w).is_some_and(|m| m <= bits)) {
+            self.prove_width(out, total);
+        }
+        out
     }
     fn permute(&self, state: [W; 4]) -> [W; 4] {
         let result = poseidon2::permutation(&state.map(|w| self.val(w))).map(|v| self.wire(v));
@@ -372,6 +527,7 @@ impl Circuit {
 
 // ROM is column-major, so a routed occurrence uses the same constrained
 // index across all fields. The native evaluator reads the identical block.
+#[derive(Clone)]
 pub(crate) struct Rom {
     id: u32,
     words: Vec<W>,
@@ -388,9 +544,28 @@ impl Circuit {
         p.text("Memory");
         Rom { id, words }
     }
+    /// One shared ROM per table of constants. Its entries are pooled
+    /// constant wires, so every reader sees the same fixed values.
+    pub fn constant_rom(&self, values: &[Fr]) -> Rom {
+        if let Some(rom) = self.tables.borrow().get(values) {
+            return rom.clone();
+        }
+        let rom = self.rom(values.iter().map(|&v| self.constant(v)).collect());
+        self.tables
+            .borrow_mut()
+            .insert(values.to_vec(), rom.clone());
+        rom
+    }
     pub fn read(&self, rom: &Rom, index: W) -> W {
         let len = rom.words.len();
-        if len == 1 {
+        // An index whose proven width fits the ROM, or one already bounded for
+        // a ROM of this length, needs no further check.
+        let fits = self
+            .width(index)
+            .is_some_and(|m| m < usize::BITS && 1 << m <= len);
+        if fits || !self.bounded.borrow_mut().insert((len, index)) {
+            self.require(self.word(index) < len as u128);
+        } else if len == 1 {
             self.fix(index, ZERO);
         } else {
             let last = len - 1;
@@ -436,7 +611,7 @@ mod tests {
         // Expose each result so the verifier checks the claim even when bb
         // computes intermediate values itself.
         let c = Circuit::default();
-        let public = std::array::from_fn::<_, 6, _>(|_| c.public(ZERO));
+        let public = std::array::from_fn::<_, 7, _>(|_| c.public(ZERO));
         let selected = c.select(c.input(1), c.input(12), c.input(7));
         let wide = c.pack(&(0..31).map(|i| c.input(i)).collect::<Vec<_>>(), 8);
         let byte = c.input(255);
@@ -445,8 +620,10 @@ mod tests {
         let compression = c.sha([c.input(0); 16], [c.input(1); 8]);
         let rom = c.rom(vec![c.input(11), c.input(13)]);
         let read = c.read(&rom, c.input(1));
+        let folded = c.eq(c.input(6), c.constant(6));
         let cases = [
             ("AssertZero", selected),
+            ("AssertZero folded constant", folded),
             ("AssertZero shifted sum", wide),
             ("RANGE", byte),
             ("Poseidon2Permutation", permutation[0]),
@@ -498,6 +675,49 @@ mod tests {
                 "{name}: {out:?}"
             );
         }
+    }
+
+    #[test]
+    fn constant_operands_fold_without_changing_the_relation() {
+        for x in [5u32, 6] {
+            for swap in [false, true] {
+                let c = Circuit::default();
+                let k = c.constant(5);
+                let w = c.input(x);
+                let before = c.stats.borrow()["AssertZero"];
+                let z = if swap { c.eq(k, w) } else { c.eq(w, k) };
+                assert_eq!(c.stats.borrow()["AssertZero"] - before, 2);
+                assert_eq!(c.val(z), Fr::from(x == 5));
+                c.check().unwrap();
+            }
+        }
+        // The inverse hint is the second input. A wrong one is rejected.
+        let c = Circuit::default();
+        c.perturb_input.set(Some(1));
+        c.eq(c.input(6), c.constant(5));
+        assert!(c.check().is_err());
+        for flag in [0u32, 1] {
+            let pick = |t: u32, f: u32| Fr::from(if flag == 1 { t } else { f });
+            let c = Circuit::default();
+            let f = c.input(flag);
+            let t = c.input(12);
+            let seven = c.constant(7);
+            assert_eq!(c.val(c.select(f, t, seven)), pick(12, 7));
+            assert_eq!(c.val(c.select(f, seven, t)), pick(7, 12));
+            assert_eq!(c.val(c.and_not(t, f)), pick(0, 12));
+            assert_eq!(
+                c.val(c.product(Fr::from(2), f, t, &[(ONE, t)], ONE)),
+                pick(37, 13)
+            );
+            c.implies(f, t, c.constant(12));
+            c.check().unwrap();
+            c.implies(f, seven, t);
+            assert_eq!(c.check().is_ok(), flag == 0);
+        }
+        let c = Circuit::default();
+        let x = c.input(3);
+        assert_eq!(c.mul(c.one(), x), x);
+        assert_eq!(c.mul(x, c.zero()), c.zero());
     }
 
     #[test]

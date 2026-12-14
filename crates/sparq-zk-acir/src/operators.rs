@@ -45,7 +45,7 @@ fn row_order(c: &Circuit, a: &[TermWire], b: &[TermWire]) -> (W, W) {
     for (x, y) in a.iter().zip(b) {
         for j in [0, 2, 1, 7] {
             let lt = match j {
-                0 => c.mul(c.not(x[j]), y[j]),
+                0 => c.and_not(y[j], x[j]),
                 2 => c.field_lt(x[j], y[j]),
                 _ => c.lt(x[j], y[j], 32),
             };
@@ -94,7 +94,7 @@ fn table(
         let row = Row { live, cells };
         if let Some(last) = out.last() {
             order(c, last, &row, set);
-            c.forbid(c.not(last.live), live);
+            c.zero_unless(last.live, live);
         }
         out.push(row);
     }
@@ -196,11 +196,7 @@ fn route(c: &Circuit, candidates: Rows, out: &[Row], set: bool) {
             selected |= take;
             let flag = c.bit(take);
             flags.push(flag);
-            let first = if set {
-                c.mul(flag, c.not(seen[j]))
-            } else {
-                flag
-            };
+            let first = if set { c.and_not(flag, seen[j]) } else { flag };
             for (a, b) in row.cells.iter().zip(&dst.cells) {
                 for k in 0..8 {
                     c.implies(
@@ -274,7 +270,7 @@ impl Context<'_> {
             // A negated property set binds only the endpoints. Its inverse
             // and the bag union of directions are lowered by the planner.
             for &p in excluded {
-                live = c.mul(live, c.not(same(c, q.cells[1], self.terms[p as usize])));
+                live = c.and_not(live, same(c, q.cells[1], self.terms[p as usize]));
             }
             let values = q
                 .cells
@@ -312,7 +308,7 @@ impl Context<'_> {
             for b in self.input(right) {
                 let live = compatibility(c, a, sa, b, sb);
                 if optional {
-                    unmatched = c.mul(unmatched, c.not(live));
+                    unmatched = c.and_not(unmatched, live);
                 }
                 let cells = schema
                     .iter()
@@ -409,7 +405,7 @@ impl Context<'_> {
                                     .map_or(hit, |y| c.or(hit, c.mul(a.cells[i][0], y[0])))
                             });
                             let remove = c.mul(overlap, compatibility(c, a, sa, b, sb));
-                            live = c.mul(live, c.not(remove));
+                            live = c.and_not(live, remove);
                         }
                         Row {
                             live,
@@ -446,7 +442,7 @@ impl Context<'_> {
                     .map(|(i, r)| {
                         let mut out = r.clone();
                         if i > 0 {
-                            out.live = c.mul(out.live, c.not(same_row(c, r, &rows[i - 1])));
+                            out.live = c.and_not(out.live, same_row(c, r, &rows[i - 1]));
                         }
                         out
                     })
@@ -464,7 +460,7 @@ impl Context<'_> {
                     .enumerate()
                     .map(|(i, row)| {
                         let j = c.constant(i as u32);
-                        let mut live = c.mul(row.live, c.not(c.lt(j, offset, 32)));
+                        let mut live = c.and_not(row.live, c.lt(j, offset, 32));
                         if let Some(n) = end {
                             live = c.mul(live, c.lt(j, n, 33));
                         }
@@ -780,7 +776,7 @@ fn compare(c: &Circuit, op: Compare, a: TermWire, b: TermWire, live: W) -> Resul
                 sparq_merkle_suite::poseidon::DATATYPE_DOMAIN,
                 oxrdf::vocab::rdf::LANG_STRING.as_str().as_bytes(),
             ));
-            let opaque = |t: TermWire| c.mul(c.is(t[3], 0), c.not(c.eq(t[5], language)));
+            let opaque = |t: TermWire| c.and_not(c.is(t[3], 0), c.eq(t[5], language));
             let literals = c.mul(c.is(a[1], 3), c.is(b[1], 3));
             let unknown = c.mul(literals, c.or(opaque(a), opaque(b)));
             let identical = same(c, a, b);
@@ -815,7 +811,7 @@ fn compare(c: &Circuit, op: Compare, a: TermWire, b: TermWire, live: W) -> Resul
     let ok = c.mul(enabled, defined);
     Ok(Truth {
         yes: c.mul(ok, yes),
-        no: c.mul(ok, c.not(yes)),
+        no: c.and_not(ok, yes),
     })
 }
 
@@ -910,7 +906,7 @@ impl Context<'_> {
                 )?;
                 let zero = c.eq(x[4], c.constant(Fr::from(5) * crate::circuit::pow2(240)));
                 Truth {
-                    yes: c.mul(x[0], c.not(zero)),
+                    yes: c.and_not(x[0], zero),
                     no: c.mul(x[0], zero),
                 }
             }
@@ -1034,7 +1030,7 @@ impl Context<'_> {
                     .iter()
                     .fold(r.live, |hit, k| c.mul(hit, same(c, cell(i, k), cell(j, k))));
                 if j < i {
-                    live = c.mul(live, c.not(member));
+                    live = c.and_not(live, member);
                 }
                 members.push(member);
             }
@@ -1075,7 +1071,7 @@ impl Context<'_> {
                     } else {
                         same(c, t, operand(j))
                     };
-                    take = c.mul(take, c.not(c.mul(duplicate, prior)));
+                    take = c.and_not(take, c.mul(duplicate, prior));
                 }
             }
             if matches!(a.kind, Kind::CountAll | Kind::Count) {
@@ -1098,7 +1094,7 @@ impl Context<'_> {
                 continue;
             }
             self.reads.check(c, t, rows[i].live, self.plan)?;
-            error = c.or(error, c.mul(take, c.not(t[0])));
+            error = c.or(error, c.and_not(take, t[0]));
             take = c.mul(take, t[0]);
             require_class(
                 c,
@@ -1153,7 +1149,7 @@ impl Context<'_> {
                 // a bounded scaled quotient. The product of this magnitude
                 // and a u32 count cannot wrap in the circuit field.
                 let divisor = c.add(count, empty);
-                let sum = c.mul(total, c.not(error));
+                let sum = c.and_not(total, error);
                 let mean = average(c, sum, divisor)?;
                 value = scalar::numeric(c, &self.reads, mean, present)?;
             }

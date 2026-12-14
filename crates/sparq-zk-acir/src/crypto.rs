@@ -21,14 +21,20 @@ fn add(c: &Circuit, [x, y]: Point, [u, v]: Point) -> Point {
     let a = c.mul(x, u);
     let b = c.mul(y, v);
     let t = c.mul(a, b);
-    let divide = |n: W, d: Fr| {
-        let q = c.input(c.val(n) * (ONE + d * c.val(t)).inverse().unwrap_or(ZERO));
-        c.assert_zero(Some((d, q, t)), &[(ONE, q), (-ONE, n)], ZERO);
+    // Each numerator enters its quotient gate as the same linear terms,
+    // so q * (1 + d t) = n holds exactly as before with fewer gates.
+    let divide = |n: &[(Fr, W)], d: Fr| {
+        let value = n.iter().fold(ZERO, |s, &(r, w)| s + r * c.val(w));
+        let q = c.input(value * (ONE + d * c.val(t)).inverse().unwrap_or(ZERO));
+        let mut equation = vec![(ONE, q)];
+        equation.extend(n.iter().map(|&(r, w)| (-r, w)));
+        c.assert_zero(Some((d, q, t)), &equation, ZERO);
         q
     };
+    let xv = c.mul(x, v);
     [
-        divide(c.add(c.mul(x, v), c.mul(y, u)), D),
-        divide(c.sub(b, a), -D),
+        divide(&[(ONE, c.product(ONE, y, u, &[(ONE, xv)], ZERO))], D),
+        divide(&[(ONE, b), (-ONE, a)], -D),
     ]
 }
 
@@ -131,7 +137,9 @@ fn joint(c: &Circuit, pk: Point, s: &[W], h: W) -> Point {
     let coordinates = [0, 1].map(|j| c.rom(points.iter().map(|p| p[j]).collect()));
     let mut acc = id;
     for (a, b) in s.iter().zip(digits) {
-        let index = c.linear(&[(ONE, *a), (Fr::from(8), b)], ZERO);
+        // Both digits are proven below eight, so the packed index is proven
+        // below the table length and its read needs no range check.
+        let index = c.pack(&[b, *a], 3);
         let step = coordinates.each_ref().map(|rom| c.read(rom, index));
         acc = add(c, double(c, double(c, double(c, acc))), step);
     }
@@ -144,9 +152,13 @@ pub(crate) fn set_root(c: &Circuit, leaf: W, depth: W, index: u64, path: &[Fr]) 
     for (i, &bit) in bits.iter().rev().enumerate() {
         let sibling = c.input(path.get(i).copied().unwrap_or(ZERO));
         let used = c.lt(c.constant(i as u32), depth, 3);
-        c.forbid(c.not(used), bit);
-        c.forbid(c.not(used), sibling);
-        let parent = c.hash(&[c.select(bit, sibling, node), c.select(bit, node, sibling)]);
+        c.zero_unless(used, bit);
+        c.zero_unless(used, sibling);
+        // The right child is the other one: node + sibling - left equals
+        // select(bit, node, sibling) as a field identity.
+        let left = c.select(bit, sibling, node);
+        let right = c.linear(&[(ONE, node), (ONE, sibling), (-ONE, left)], ZERO);
+        let parent = c.hash(&[left, right]);
         node = c.select(used, parent, node);
     }
     node
@@ -178,7 +190,7 @@ pub(crate) fn commitment(c: &Circuit, messages: &[W], active: &[W], salt: [u8; 3
         let [a, b] = c.split(msg);
         data.extend(c.unpack(a, 16, 8));
         data.extend(c.unpack(b, 16, 8));
-        c.forbid(c.not(active[i]), msg);
+        c.zero_unless(active[i], msg);
     }
     data.resize((data.len() / 64 + 1) * 64, c.zero());
     let mut state = [
