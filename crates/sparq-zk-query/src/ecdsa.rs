@@ -2,7 +2,7 @@
 //! Inputs start at the canonical RDF boundary, after context processing.
 use crate::{
     capacity::EcdsaBounds,
-    credential::{cell, SuiteEncoder},
+    credential::{cell, commit_messages, push_distinct_message, SuiteEncoder},
     envelope_policy::{canonical_set_membership, trust_leaf},
     interp::{Cell, CredentialCells, EncodeTerm, Word},
     request::{Request, SignatureMode},
@@ -85,16 +85,20 @@ pub(crate) fn revealed(
     if request.signature_mode() == SignatureMode::Hidden {
         return Ok(None);
     }
+    verify_disclosures(&p.revealed_signatures).map(Some)
+}
+
+fn verify_disclosures(signatures: &[RevealedSignature]) -> Result<RevealedInputs, Error> {
     let mut inputs = RevealedInputs {
         messages: vec![],
         keys: vec![],
     };
-    for s in &p.revealed_signatures {
+    for s in signatures {
         let key = s.verify()?;
-        inputs.messages.push(s.message());
+        push_distinct_message(&mut inputs.messages, s.message())?;
         inputs.keys.push(suite::field_bytes(key_word(&key)));
     }
-    Ok(Some(inputs))
+    Ok(inputs)
 }
 
 /// W3C hashData. Sign this message with ordinary ECDSA/SHA-256.
@@ -234,9 +238,7 @@ pub(crate) fn open<'a>(
     if credentials.len() > plan.bounds().credentials as usize {
         return Err(Error::Capacity("credential dataset".into()));
     }
-    let mut hash = Sha256::new();
-    hash.update(crate::credential::DATASET_DOMAIN);
-    hash.update(salt);
+    let mut messages = Vec::with_capacity(credentials.len());
     let mut dataset = Dataset {
         openings: vec![],
         cells: vec![],
@@ -250,6 +252,7 @@ pub(crate) fn open<'a>(
         if opening.quads.len() > bounds[slot] as usize {
             return Err(Error::Capacity("per-credential quad count".into()));
         }
+        push_distinct_message(&mut messages, opening.disclosure.message())?;
         let mut quads = vec![];
         for q in &opening.quads {
             let [s, p, o, _] =
@@ -261,12 +264,11 @@ pub(crate) fn open<'a>(
                 q.object.clone(),
             ]);
         }
-        hash.update(opening.disclosure.message());
         dataset.issuers.push(opening.issuer);
         dataset.cells.push(CredentialCells { quads });
         dataset.openings.push(opening);
     }
-    dataset.commitment = hash.finalize().into();
+    dataset.commitment = commit_messages(&messages, salt);
     Ok(dataset)
 }
 

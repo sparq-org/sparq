@@ -15,6 +15,7 @@ use p256::ecdsa::{
     signature::{Signer, Verifier},
 };
 use sha2::{Digest as _, Sha256};
+use sparq_proved_evaluator_model::authenticated_rdf::RDFC_LIMITS;
 use sparq_vc::ecdsa::compressed_p256_key;
 use sparq_zk::vc_bridge_sd::{SdCryptosuite, SdPresentation, SelectiveDisclosureVerifier};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -34,6 +35,9 @@ pub struct BaseCredential {
 }
 
 pub(crate) fn default_graph_quads(doc: &[Triple]) -> Outcome<Vec<oxrdf::Quad>> {
+    if doc.len() > RDFC_LIMITS.max_quads {
+        return Err(Rejection::Capacity);
+    }
     if doc.iter().any(|t| matches!(&t.object, Term::Triple(_))) {
         return Err(Rejection::Credential);
     }
@@ -46,7 +50,14 @@ pub(crate) fn default_graph_quads(doc: &[Triple]) -> Outcome<Vec<oxrdf::Quad>> {
 
 fn canonical_ids(doc: &[Triple]) -> Outcome<HashMap<String, String>> {
     let quads = default_graph_quads(doc)?;
-    sparq_canon::issue_quads_appendix_a_with::<Sha256>(&quads).map_err(|_| Rejection::Credential)
+    sparq_canon::issue_quads_appendix_a_bounded_with::<Sha256>(&quads, &RDFC_LIMITS)
+        .map_err(|_| Rejection::Credential)
+}
+
+// The view commitment and transport retain the original V5 encoding.
+pub(crate) fn canonical(doc: &[Triple]) -> Outcome<String> {
+    sparq_canon::canonicalize_quads_bounded_with::<Sha256>(&default_graph_quads(doc)?, &RDFC_LIMITS)
+        .map_err(|_| Rejection::Credential)
 }
 
 type Labels = HashMap<String, Digest>;
@@ -132,9 +143,7 @@ fn mandatory(doc: &[Triple]) -> Outcome<impl Fn(&Triple) -> bool + use<>> {
 }
 
 fn sign_data(config: &[Triple], public: &[u8], mandatory: &[u8]) -> Outcome<Vec<u8>> {
-    let nq = sparq_canon::canonicalize_triples(config)
-        .map_err(|_| INVALID)?
-        .to_nquads();
+    let nq = canonical(config)?;
     let mut bytes = Sha256::digest(nq).to_vec();
     bytes.extend_from_slice(public);
     bytes.extend(Sha256::digest(mandatory));
@@ -210,12 +219,8 @@ fn derived(
     parts: [Cbor; 5],
 ) -> Outcome<SignedCredential> {
     Ok(SignedCredential {
-        document: sparq_canon::canonicalize_triples(revealed)
-            .map_err(|_| INVALID)?
-            .to_nquads(),
-        proof_config: sparq_canon::canonicalize_triples(config)
-            .map_err(|_| INVALID)?
-            .to_nquads(),
+        document: canonical(revealed)?,
+        proof_config: canonical(config)?,
         signature: encode(header, parts)?,
     })
 }
@@ -341,7 +346,9 @@ impl SelectiveDisclosureVerifier for EcdsaSd2023 {
         if !self.supports(p.suite) {
             return Err("unsupported cryptosuite".into());
         }
-        verify_derived(p).map_err(|_| "invalid ecdsa-sd-2023 disclosure".into())
+        verify_derived(p)
+            .map(|_| ())
+            .map_err(|_| "invalid ecdsa-sd-2023 disclosure".into())
     }
 }
 
@@ -389,18 +396,14 @@ fn check_config(config: &[Triple], suite: &str) -> Outcome<()> {
             _ => None,
         });
     let expected = configuration(verification_method(config)?, suite, created)?;
-    let canonical = |t: &[Triple]| {
-        sparq_canon::canonicalize_triples(t)
-            .map(|g| g.lines)
-            .map_err(|_| INVALID)
-    };
     if canonical(config)? != canonical(&expected)? {
         return Err(INVALID);
     }
     Ok(())
 }
 
-fn verify_derived(p: &SdPresentation<'_>) -> Outcome<()> {
+// Return the exact Multikey bytes authenticated by the issuer signature.
+pub(crate) fn verify_derived(p: &SdPresentation<'_>) -> Outcome<Vec<u8>> {
     check_config(p.proof_config, SUITE)?;
     let [base, public, sigs, map, indexes] = components(p.derived_proof_value, DERIVED)?;
     let (public, scoped) = scoped_key(&public)?;
@@ -428,7 +431,8 @@ fn verify_derived(p: &SdPresentation<'_>) -> Outcome<()> {
         &issuer,
         &base,
         &sign_data(p.proof_config, public, mandatory.as_bytes())?,
-    )
+    )?;
+    Ok(public.to_vec())
 }
 
 #[cfg(test)]

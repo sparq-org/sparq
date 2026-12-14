@@ -2,6 +2,7 @@
 //! request as the inner challenge so every other offer is covered as well.
 use super::*;
 use oxrdf::NamedNode;
+use sparq_proved_evaluator_model::authenticated_rdf as auth;
 use sparq_query_protocol as protocol;
 use sparq_zk::sig;
 use sparq_zk_query::{
@@ -34,6 +35,7 @@ fn refusal(e: Error) -> Rejection {
         Error::Capacity(_) | Error::EvaluationCapacity => Rejection::Capacity,
         Error::Infrastructure(_) => Rejection::BackendUnavailable,
         Error::Unsupported(_) | Error::Excluded(_) | Error::Parse(_) => Rejection::UnsupportedQuery,
+        Error::DuplicateCredential => Rejection::Credential,
         Error::RowBucketsNotAllowed => Rejection::Pin,
         Error::Invalid(_) | Error::Protocol(_) => Rejection::InvalidProof,
     }
@@ -204,8 +206,11 @@ fn circuit_credential(c: &SignedCredential, keys: &[IssuerKey]) -> Outcome<ecdsa
     };
     let canonical = |graph: &[oxrdf::Triple]| {
         let quads = sd::default_graph_quads(graph)?;
-        sparq_canon::canonicalize_quads_appendix_a_with::<sha2::Sha256>(&quads, None)
-            .map_err(|_| Rejection::Credential)
+        sparq_canon::canonicalize_quads_appendix_a_with::<sha2::Sha256>(
+            &quads,
+            Some(&auth::RDFC_LIMITS),
+        )
+        .map_err(|_| Rejection::Credential)
     };
     Ok(ecdsa::Credential {
         document: canonical(&disclosure::parse(&c.document)?)?,
@@ -250,6 +255,7 @@ impl ProofMethod for Circuit<'_> {
         };
         Declaration {
             iri: request::METHOD,
+            result_kind: ResultKind::Exact,
             profile: QueryProfile::CredentialGraphs,
             verification_key: self.key.clone(),
             suite: if self.profile.ecdsa_bounds().is_some() {
@@ -279,6 +285,7 @@ impl ProofMethod for Circuit<'_> {
     ) -> Outcome<Evidence> {
         let inner = self.inner(req, digest)?;
         let (result, commitment, frame) = if self.profile.ecdsa_bounds().is_some() {
+            auth::check_rdf_sizes(&wallet.ecdsa).map_err(|_| Rejection::Capacity)?;
             let credentials = wallet
                 .ecdsa
                 .iter()

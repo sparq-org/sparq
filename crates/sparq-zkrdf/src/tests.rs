@@ -11,29 +11,66 @@ fn iri_term(iri: &str) -> Term {
 // solution tracing. Each component is finalized against the stated view
 // and answer, including in cases the honest holder would never produce.
 fn present(person: &str, score: i64, result: Answer) -> (QueryRequest, Presentation) {
+    present_with_issuer(person, score, result, "urn:registry")
+}
+
+fn present_with_issuer(
+    person: &str,
+    score: i64,
+    result: Answer,
+    stated: &str,
+) -> (QueryRequest, Presentation) {
     let registry = SecretKey::generate();
     let employer = SecretKey::generate();
     let req = QueryRequest {
-        query: "SELECT ?org WHERE { ?s <urn:score> ?n . ?s <urn:works> ?org FILTER (?n >= 18 && ?n <= 31) }".into(),
+        query:
+            "ASK WHERE { ?s <urn:score> ?n . ?s <urn:works> ?org FILTER (?n >= 18 && ?n <= 31) }"
+                .into(),
         domain: "urn:verifier".into(),
-        challenge: [4;32],
-        trusted_issuers:vec![registry.public_key(),employer.public_key()],
+        challenge: [4; 32],
+        trusted_issuers: vec![
+            IssuerKey {
+                issuer: "urn:registry".into(),
+                verification_method: "urn:key:a".into(),
+                key: registry.public_key(),
+            },
+            IssuerKey {
+                issuer: "urn:employer".into(),
+                verification_method: "urn:key:b".into(),
+                key: employer.public_key(),
+            },
+        ],
         max_result_size: 2,
         max_presentation_bytes: 100_000,
+    };
+    let metadata = |issuer: &str| {
+        format!(
+        "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
+         <urn:vc> <https://www.w3.org/2018/credentials#issuer> <{issuer}> ."
+    )
     };
     let credentials = [
         issue(
             &registry,
             &format!(
-                r#"<urn:alice> <urn:score> "{score}"^^<http://www.w3.org/2001/XMLSchema#integer> ."#
+                r#"<urn:alice> <urn:score> "{score}"^^<http://www.w3.org/2001/XMLSchema#integer> .
+{}"#,
+                metadata(stated)
             ),
         )
         .unwrap(),
-        issue(&employer, &format!("<{person}> <urn:works> <urn:org> .")).unwrap(),
+        issue(
+            &employer,
+            &format!(
+                "<{person}> <urn:works> <urn:org> .\n{}",
+                metadata("urn:employer")
+            ),
+        )
+        .unwrap(),
     ];
     let subject = Term::BlankNode(BlankNode::default());
     let node = BlankNode::default();
-    let view = vec![
+    let mut view = vec![
         View {
             issuer: 0,
             statements: vec![Some([
@@ -47,6 +84,11 @@ fn present(person: &str, score: i64, result: Answer) -> (QueryRequest, Presentat
             statements: vec![Some([subject, iri_term("urn:works"), iri_term("urn:org")])],
         },
     ];
+    for (graph, credential) in view.iter_mut().zip(&credentials) {
+        graph
+            .statements
+            .extend(credential.facts[1..].iter().cloned().map(Some));
+    }
     let mut masks = HashMap::new();
     let mut commitments = vec![];
     let mut pending = vec![];
@@ -79,29 +121,130 @@ fn present(person: &str, score: i64, result: Answer) -> (QueryRequest, Presentat
     (req, p)
 }
 
-fn expected() -> Answer {
-    Answer::Select {
-        variables: vec!["org".into()],
-        rows: vec![vec![iri_term("urn:org")]],
+#[test]
+fn each_signed_root_must_name_the_issuer_of_its_own_key() {
+    let (req, p) = present_with_issuer("urn:alice", 21, Answer::Ask(true), "urn:employer");
+    assert_eq!(verify(&req, &p), Err(Error::UntrustedIssuer));
+}
+
+#[test]
+fn each_issuer_can_contribute_only_one_signed_view() {
+    let key = SecretKey::generate();
+    let other = SecretKey::generate();
+    let mut req = QueryRequest {
+        query: "ASK { ?s <urn:role> <urn:editor> }".into(),
+        domain: "urn:verifier".into(),
+        challenge: [4; 32],
+        trusted_issuers: [&key, &other]
+            .into_iter()
+            .enumerate()
+            .map(|(i, key)| IssuerKey {
+                issuer: "urn:registry".into(),
+                verification_method: format!("urn:key:{i}"),
+                key: key.public_key(),
+            })
+            .collect(),
+        max_result_size: 1,
+        max_presentation_bytes: 100_000,
+    };
+    let doc = "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
+               <urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:registry> .
+               <urn:a> <urn:role> <urn:editor> .
+               <urn:a> <urn:team> <urn:blue> .";
+    let first = issue(&key, doc).unwrap();
+    for (index, issuer) in [(0, "urn:registry"), (1, "urn:registry"), (1, "urn:other")] {
+        req.trusted_issuers[index].issuer = issuer.into();
+        let second = if index == 0 {
+            first.clone()
+        } else {
+            issue(&other, &doc.replace("urn:registry", issuer)).unwrap()
+        };
+        let mut view = vec![];
+        let mut proofs = vec![];
+        let mut commitments = vec![];
+        for (credential, issuer, show_team) in [(&first, 0, false), (&second, index, true)] {
+            let graph = View {
+                issuer,
+                statements: credential
+                    .facts
+                    .iter()
+                    .map(|fact| {
+                        (show_team || fact[1] != iri_term("urn:team")).then(|| fact.clone())
+                    })
+                    .collect(),
+            };
+            let (init, input) = credential.init(&graph, &mut HashMap::new()).unwrap();
+            frame(&mut commitments, &input);
+            proofs.push(init);
+            view.push(graph);
+        }
+        let p = assemble(&req, view, Answer::Ask(true), proofs, vec![], commitments).unwrap();
+        let expected = if issuer == "urn:registry" {
+            Err(Error::UntrustedIssuer)
+        } else {
+            Ok(ResultKind::Contained)
+        };
+        assert_eq!(verify(&req, &p), expected);
+    }
+}
+
+#[test]
+fn every_filled_entry_obeys_the_root_rules() {
+    let root = Term::BlankNode(BlankNode::default());
+    let ty = iri_term("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    let vc = iri_term("https://www.w3.org/2018/credentials#VerifiableCredential");
+    let issuer = iri_term("https://www.w3.org/2018/credentials#issuer");
+    let name = iri_term("urn:issuer");
+    let other = Term::BlankNode(BlankNode::default());
+    let type_entry = [root.clone(), ty.clone(), vc.clone()];
+    let issuer_entry = [root.clone(), issuer.clone(), name.clone()];
+    let valid = View {
+        issuer: 0,
+        statements: vec![Some(type_entry.clone()), Some(issuer_entry.clone())],
+    };
+    valid.check_issuer("urn:issuer").unwrap();
+    for index in 0..2 {
+        let mut missing = valid.clone();
+        missing.statements[index] = None;
+        assert!(missing.check_issuer("urn:issuer").is_err());
+    }
+    for extra in [
+        [other.clone(), ty.clone(), vc],
+        [other.clone(), ty, root.clone()],
+        [other.clone(), issuer.clone(), name.clone()],
+        [
+            root.clone(),
+            iri_term("https://w3id.org/sparq/vcq#verifiedIssuer"),
+            name.clone(),
+        ],
+    ] {
+        let mut invalid = valid.clone();
+        invalid.statements.push(Some(extra));
+        assert!(invalid.check_issuer("urn:issuer").is_err());
+    }
+    for entry in [[other.clone(), issuer.clone(), name], [root, issuer, other]] {
+        let mut invalid = valid.clone();
+        invalid.statements[1] = Some(entry);
+        assert!(invalid.check_issuer("urn:issuer").is_err());
     }
 }
 
 #[test]
 fn reject_distinct_signed_subjects_under_one_placeholder() {
-    let (req, p) = present("urn:bob", 21, expected());
+    let (req, p) = present("urn:bob", 21, Answer::Ask(true));
     assert_eq!(verify(&req, &p), Err(Error::InvalidProof));
 }
 
 #[test]
 fn reject_in_range_opening_for_an_out_of_range_signed_message() {
     for score in [17, 32] {
-        let (req, p) = present("urn:alice", score, expected());
+        let (req, p) = present("urn:alice", score, Answer::Ask(true));
         assert_eq!(verify(&req, &p), Err(Error::InvalidProof));
     }
 }
 
 #[test]
-fn recompute_answer_even_when_proof_binds_a_different_answer() {
+fn refuse_projected_answers_even_when_the_proof_binds_them() {
     let (req, p) = present(
         "urn:alice",
         21,
@@ -115,7 +258,7 @@ fn recompute_answer_even_when_proof_binds_a_different_answer() {
 
 #[test]
 fn verify_signature_and_range_after_outer_digest_checks() {
-    let (req, p) = present("urn:alice", 21, expected());
+    let (req, p) = present("urn:alice", 21, Answer::Ask(true));
     verify(&req, &p).unwrap();
     let mut fake = p.clone();
     fake.view[1].statements[0].as_mut().unwrap()[2] = iri_term("urn:other");
@@ -123,6 +266,9 @@ fn verify_signature_and_range_after_outer_digest_checks() {
     assert_eq!(verify(&req, &fake), Err(Error::InvalidProof));
     let mut wrong = req.clone();
     wrong.trusted_issuers.swap(0, 1);
+    assert_eq!(verify(&wrong, &p), Err(Error::InvalidRequest));
+    let mut wrong = req.clone();
+    wrong.trusted_issuers[0].verification_method = "urn:key:0".into();
     let mut fake = p.clone();
     fake.request_digest = digest((declaration(), &wrong)).unwrap();
     assert_eq!(verify(&wrong, &fake), Err(Error::InvalidProof));
@@ -143,8 +289,8 @@ fn verify_signature_and_range_after_outer_digest_checks() {
 
 #[test]
 fn proof_initializations_require_exact_response_and_bit_counts() {
-    let (req, p) = present("urn:alice", 21, expected());
-    let layout = p.view[0].layout(req.trusted_issuers[0]).unwrap();
+    let (req, p) = present("urn:alice", 21, Answer::Ask(true));
+    let layout = p.view[0].layout(req.trusted_issuers[0].key).unwrap();
     let mut proof = p.signatures[0].clone();
     let check = |proof: &Proof| {
         layout

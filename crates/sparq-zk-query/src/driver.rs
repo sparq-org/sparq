@@ -352,6 +352,7 @@ impl Compiler {
         freshness(request, now())?;
         evidence.check_slots(&plan, credentials)?;
         let revealed_signatures = request.disclosed_signatures(credentials)?;
+        let messages = crate::credential::messages_for_plan(&plan, credentials)?;
         let authorized;
         let (credentials, issuers) = if let Some(policy) = request.envelope_policy() {
             let (with_paths, issuers) = witness::authorize(credentials, policy, &envelope)?;
@@ -379,7 +380,7 @@ impl Compiler {
                 cells: &cells,
                 issuers: &issuers,
                 vocabulary: &vocabulary,
-                input_commitment: crate::credential::dataset_commitment(credentials, salt)?,
+                input_commitment: crate::credential::commit_messages(&messages, salt),
                 revealed_signatures,
             },
             |trace, public, revealed, work| {

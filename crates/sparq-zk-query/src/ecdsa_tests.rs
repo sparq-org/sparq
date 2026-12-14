@@ -18,17 +18,16 @@ const BYTES: EcdsaBounds = EcdsaBounds {
 const QUERY: &str =
     "ASK { <did:example:abcdefgh> <https://www.w3.org/ns/credentials/examples#alumniOf> ?school }";
 
+const BOUNDS: Bounds = Bounds {
+    credentials: 1,
+    quads_per_credential: 8,
+    rows_per_table: 2,
+};
+
 fn plan(bytes: EcdsaBounds) -> crate::plan::Plan {
-    lower(
-        QUERY,
-        Bounds {
-            credentials: 1,
-            quads_per_credential: 8,
-            rows_per_table: 2,
-        },
-    )
-    .unwrap()
-    .with_opening_profile(OpeningProfile::EcdsaRdfc2019(bytes))
+    lower(QUERY, BOUNDS)
+        .unwrap()
+        .with_opening_profile(OpeningProfile::EcdsaRdfc2019(bytes))
 }
 
 fn hex<const N: usize>(s: &str) -> [u8; N] {
@@ -100,6 +99,53 @@ fn exact_bounds_and_identity_are_required() {
         let mut bad = c.clone();
         mutate(&mut bad);
         assert!(matches!(bad.open(BYTES, &leaves), Err(Error::Invalid(_))));
+    }
+}
+
+#[test]
+fn signed_message_identifies_both_private_and_revealed_credentials() {
+    let (credential, member) = vector();
+    let leaves = [member.digest().unwrap()];
+    let first = credential.open(BYTES, &leaves).unwrap();
+    // The vector and its low-S equivalent disclose different valid signatures.
+    let mut other = credential.clone();
+    other.signature = first.normalized;
+    let second = other.open(BYTES, &leaves).unwrap();
+    assert_ne!(first.disclosure.signature, second.disclosure.signature);
+    assert_eq!(
+        verify_disclosures(&[first.disclosure, second.disclosure]).unwrap_err(),
+        Error::DuplicateCredential
+    );
+    let plan = lower(
+        QUERY,
+        Bounds {
+            credentials: 2,
+            ..BOUNDS
+        },
+    )
+    .unwrap()
+    .with_opening_profile(OpeningProfile::EcdsaRdfc2019(BYTES));
+    assert!(matches!(
+        open(&plan, &leaves, &[credential, other], [3; 32]),
+        Err(Error::DuplicateCredential)
+    ));
+}
+
+#[test]
+fn signed_string_uses_the_shared_equality_rule() {
+    let (credential, member) = vector();
+    let credentials = [credential];
+    let leaves = [member.digest().unwrap()];
+    let data = open(&plan(BYTES), &leaves, &credentials, [3; 32]).unwrap();
+    let dataset = assemble_dataset(&data.cells, &data.issuers, [7; 32]).unwrap();
+    // Negation distinguishes unequal values from an expression error.
+    for (rhs, expected) in [(r#""The School of Examples""#, false), ("1", true)] {
+        let query = QUERY.replace(" }", &format!(" FILTER(!(?school = {rhs})) }}"));
+        let plan = lower(&query, BOUNDS)
+            .unwrap()
+            .with_opening_profile(OpeningProfile::EcdsaRdfc2019(BYTES));
+        let trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+        assert_eq!(trace.result, ResultValue::Ask(expected), "{query}");
     }
 }
 

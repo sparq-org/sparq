@@ -35,10 +35,35 @@ pub fn generate_enveloped(plan: &Plan) -> Result<Package, Error> {
     generate_inner(plan, GenerationMode::CanonicalEnvelope)
 }
 
+/// Emission state shared by the main program and closed operators.
+struct Wiring<'a> {
+    plan: &'a Plan,
+    mode: GenerationMode,
+    inputs: String,
+    /// Complete dataset before selecting the default graph.
+    source: String,
+    capacities: Vec<u32>,
+    fixture_issuers: bool,
+    graphs_emitted: bool,
+    uses_unbound: bool,
+}
+
+impl Wiring<'_> {
+    fn unbound(&mut self) -> String {
+        self.uses_unbound = true;
+        "unbound()".into()
+    }
+
+    fn has_issuer_graph(&self) -> bool {
+        self.mode == GenerationMode::CanonicalEnvelope || self.fixture_issuers
+    }
+}
+
 fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     let authenticated = mode != GenerationMode::Operator;
     let canonical_envelope = mode == GenerationMode::CanonicalEnvelope;
-    if canonical_envelope && crate::credential_graphs::is_profile(plan) {
+    let fixture_issuers = crate::credential_graphs::is_profile(plan);
+    if canonical_envelope && fixture_issuers {
         return Err(Error::Unsupported(
             "credential graph fixture profile in canonical generation".into(),
         ));
@@ -56,18 +81,9 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
         .map(|b| format!("{b:02x}"))
         .collect();
     let name = format!("query_{hash}");
-    let mut source = String::from(
-        "// Research query program; the selected library entry point defines its credential contract.\n\
-         use core::table::{TermCell, Table};\n\
-         use core::{ops_core, ops_core_statement};\n\nfn main(\n",
-    );
-    if plan
-        .nodes
-        .iter()
-        .any(|n| matches!(n.operator, Operator::Filter(..)))
-    {
-        source = source.replacen("\nfn main(", "\nuse core::ops_core_expr;\nfn main(", 1);
-    }
+    // Closed operators can add witness inputs while emitting their calls.
+    // Build the parameter list and function body separately to retain ABI order.
+    let mut inputs = String::new();
     let term_ids: Vec<_> = plan
         .parameters
         .iter()
@@ -112,44 +128,49 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
         u8::from(features.freshness),
     );
     let layout = crate::statement::Layout::new(plan);
-    let scan_capacity = if authenticated {
-        plan.credential_quad_capacities().iter().sum::<u32>()
-            + if canonical_envelope { cap.credentials } else { 0 }
+    let capacities = if authenticated {
+        plan.credential_quad_capacities()
     } else {
-        cap.credentials * cap.quads_per_credential
+        vec![cap.quads_per_credential; cap.credentials as usize]
     };
-    source.push_str(&if authenticated {
+    let scan_capacity = capacities.iter().sum::<u32>()
+        + if canonical_envelope {
+            cap.credentials
+        } else {
+            0
+        };
+    inputs.push_str(&if authenticated {
         layout.declarations_authenticated()
     } else {
         layout.declarations()
     });
     if authenticated {
-        for (c, n) in plan.credential_quad_capacities().into_iter().enumerate() {
+        for (c, n) in capacities.iter().enumerate() {
             if let Some(bytes) = ecdsa {
-                writeln!(source, "    credential_{c}: [core::rdfc::Quad; {n}],\n    credential_proof_{c}: core::ecdsa::Proof<{}, {}>,", bytes.document_bytes, bytes.config_bytes).unwrap();
+                writeln!(inputs, "    credential_{c}: [core::rdfc::Quad; {n}],\n    credential_proof_{c}: core::ecdsa::Proof<{}, {}>,", bytes.document_bytes, bytes.config_bytes).unwrap();
                 continue;
             }
-            writeln!(source,"    credential_{c}: [core::ops_core_profile::QuadOpening<{resource}, {lexical}>; {n}],\n    credential_proof_{c}: core::ops_core_suite::BoundedCredentialProof<{n}>,").unwrap();
+            writeln!(inputs,"    credential_{c}: [core::ops_core_profile::QuadOpening<{resource}, {lexical}>; {n}],\n    credential_proof_{c}: core::ops_core_suite::BoundedCredentialProof<{n}>,").unwrap();
         }
         writeln!(
-            source,
+            inputs,
             "    counts: [u32; {}],\n    credential_count: u32,\n    presentation_salt: [u8; 32],",
             cap.credentials
         )
         .unwrap();
     } else {
-        writeln!(source,"    credentials: [[[TermCell; 4]; {}]; {}],\n    counts: [u32; {}],\n    credential_count: u32,\n    presentation_salt: [u8; 32],",cap.quads_per_credential,cap.credentials,cap.credentials).unwrap();
+        writeln!(inputs,"    credentials: [[[TermCell; 4]; {}]; {}],\n    counts: [u32; {}],\n    credential_count: u32,\n    presentation_salt: [u8; 32],",cap.quads_per_credential,cap.credentials,cap.credentials).unwrap();
     }
     if canonical_envelope && ecdsa.is_none() {
         writeln!(
-            source,
+            inputs,
             "    holder_evidence: [core::envelope::HolderEvidence; {}],",
             cap.credentials
         )
         .unwrap();
-        for (c, n) in plan.credential_quad_capacities().iter().enumerate() {
+        for (c, n) in capacities.iter().enumerate() {
             writeln!(
-                source,
+                inputs,
                 "    envelope_{c}: core::ops_core_envelope::CredentialEvidence<{n}>,"
             )
             .unwrap();
@@ -157,42 +178,64 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     }
     for (i, node) in plan.nodes.iter().enumerate() {
         writeln!(
-            source,
+            inputs,
             "    t{i}: Table<{}, {}>,",
             node.output.capacity,
             node.output.abi_width()
         )
         .unwrap();
         if matches!(node.operator, Operator::Scan(_)) {
-            writeln!(source, "    target_{i}: [u32; {scan_capacity}],\n    source_{i}: [u32; {}],", node.output.capacity).unwrap();
+            writeln!(
+                inputs,
+                "    target_{i}: [u32; {scan_capacity}],\n    source_{i}: [u32; {}],",
+                node.output.capacity
+            )
+            .unwrap();
         }
         if authenticated {
             if let Operator::Filter(input, expr) = &node.operator {
                 let columns = read_columns(expr, &plan.nodes[*input as usize].output.variables);
                 if !columns.is_empty() {
-                    writeln!(source, "    reads_{i}: [[core::suite_entry::BoundedTermOpening<{lexical}, 41, 1>; {}]; {}],",
+                    writeln!(inputs, "    reads_{i}: [[core::suite_entry::BoundedTermOpening<{lexical}, 41, 1>; {}]; {}],",
                         columns.len(), plan.nodes[*input as usize].output.capacity).unwrap();
                 }
             }
         }
     }
+    let mut source = String::new();
     writeln!(source,") {{\n    ops_core::check_parameters(parameters, {});\n    ops_core::check_indices(indices, {});",term_ids.len(),index_ids.len()).unwrap();
-    let dataset_name = if plan
-        .nodes
-        .iter()
-        .any(|n| matches!(n.operator, Operator::Scan(_) | Operator::Closed(
-            crate::plan_closed::ClosedOperator::DatasetScan { .. }
-                | crate::plan_closed::ClosedOperator::Scan { credential: None, .. }
-                | crate::plan_closed::ClosedOperator::PathReach { scope: None, .. }
-                | crate::plan_closed::ClosedOperator::PathNegated { scope: None, .. }
-        )))
-    {
-        "dataset"
-    } else {
-        "_dataset"
+    let needs_dataset = plan.nodes.iter().any(|n| {
+        matches!(
+            n.operator,
+            Operator::Scan(_)
+                | Operator::Closed(
+                    crate::plan_closed::ClosedOperator::DatasetScan { .. }
+                        | crate::plan_closed::ClosedOperator::Scan {
+                            credential: None,
+                            ..
+                        }
+                        | crate::plan_closed::ClosedOperator::PathReach { scope: None, .. }
+                        | crate::plan_closed::ClosedOperator::PathNegated { scope: None, .. }
+                )
+        )
+    });
+    let dataset_name = if needs_dataset { "dataset" } else { "_dataset" };
+    let mut wiring = Wiring {
+        plan,
+        mode,
+        inputs,
+        source: if authenticated {
+            format!("dataset_{}", capacities.len() - 1)
+        } else {
+            dataset_name.into()
+        },
+        capacities,
+        fixture_issuers,
+        graphs_emitted: false,
+        uses_unbound: false,
     };
     if authenticated {
-        let capacities = plan.credential_quad_capacities();
+        let capacities = &wiring.capacities;
         let total: u32 = capacities.iter().sum();
         if canonical_envelope {
             source.push_str("    let policy_inputs=core::envelope::PublicPolicy {issuer_root,issuer_depth,holder_required,holder_issuers_present,holder_issuer_count,holder_issuers,status_required,allow_missing_status,snapshot_root,snapshot_depth,validity_required,now,freshness_required,earliest_created};\n");
@@ -237,7 +280,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             offset += n;
         }
         let assembled = format!("dataset_{}", capacities.len() - 1);
-        if canonical_envelope && dataset_name == "dataset" {
+        if canonical_envelope && needs_dataset {
             writeln!(source, "    let dataset = core::ops_closed_dataset::named({assembled}, 0, {total});").unwrap();
         } else {
             writeln!(source, "    let {dataset_name} = {assembled};").unwrap();
@@ -255,6 +298,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                     )
                 )
             }) {
+                wiring.graphs_emitted = true;
                 writeln!(
                     source,
                     "    let closed_named_dataset = ops_core::named_view(dataset_{});",
@@ -269,6 +313,16 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
         writeln!(source,"    let {dataset_name} = ops_core::open_dataset::<{}, {}, {}>(credentials, counts, credential_count, bounds);",cap.credentials,cap.quads_per_credential,cap.credentials*cap.quads_per_credential).unwrap();
         source.push_str("    ops_core_statement::check_dataset(credentials, counts, credential_count, presentation_salt, input_commitment, signature_mode);\n");
     }
+    let evaluator = if wiring.fixture_issuers {
+        "core::ops_closed_expr"
+    } else {
+        "ops_core_expr"
+    };
+    let bound_checker = if plan.supports_bucket_bound_check() {
+        "ops_core"
+    } else {
+        "core::ops_closed_common"
+    };
     for (i, node) in plan.nodes.iter().enumerate() {
         let schema = &node.output.variables;
         let columns = |id: NodeId| -> String {
@@ -285,7 +339,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             }))
         };
         match &node.operator {
-            Operator::Closed(op) => closed::generate(op, i, plan, &term_ids, &mut source)?,
+            Operator::Closed(op) => closed::generate(op, i, &mut wiring, &term_ids, &mut source)?,
             Operator::Unit => writeln!(source, "    ops_core::unit(t{i});").unwrap(),
             Operator::Scan(slots) => {
                 let mapping = array(slots.iter().map(|slot| {
@@ -299,7 +353,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                     }
                 }));
                 let constants = array(slots.iter().map(|slot| match slot {
-                    Slot::Variable(_) => "unbound()".into(),
+                    Slot::Variable(_) => wiring.unbound(),
                     Slot::Parameter(p) => term(*p),
                 }));
                 writeln!(source,"    ops_core::scan(dataset.rows, dataset.active, {mapping}, {constants}, t{i}, target_{i}, source_{i});").unwrap();
@@ -358,7 +412,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 );
                 writeln!(
                     source,
-                    "    let predicate_{i} = ops_core_expr::evaluate_indexed(t{a}, parameters, indices, {});",
+                    "    let predicate_{i} = {evaluator}::evaluate_indexed(t{a}, parameters, indices, {});",
                     array(steps.iter().map(Step::source))
                 )
                 .unwrap();
@@ -381,17 +435,17 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 "    ops_core::values({}, t{i});",
                 array(rows.iter().map(|r| {
                     if r.is_empty() {
-                        return "[unbound()]".into();
+                        return array([wiring.unbound()]);
                     }
                     array(
                         r.iter()
-                            .map(|p| p.map(&term).unwrap_or_else(|| "unbound()".into())),
+                            .map(|p| p.map(&term).unwrap_or_else(|| wiring.unbound())),
                     )
                 }))
             )
             .unwrap(),
         }
-        writeln!(source, "    ops_core::check_bound(t{i}, bounds[2]);").unwrap();
+        writeln!(source, "    {bound_checker}::check_bound(t{i}, bounds[2]);").unwrap();
     }
     let result = plan.result;
     match plan.form {
@@ -429,14 +483,28 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
         ""
     };
     writeln!(source, "    ops_core_statement::{binder}({issuer_argument}request_digest, input_commitment, signature_mode, bounds, parameters, indices, result, {revealed_argument}statement_binding);\n}}\n").unwrap();
-    if source.contains("unbound()") {
-        source = source.replacen("\nfn main(", "\nuse core::table::unbound;\nfn main(", 1);
+    let mut program = String::from(
+        "// Research query program; the selected library entry point defines its credential contract.\n\
+         use core::table::{TermCell, Table};\n\
+         use core::{ops_core, ops_core_statement};\n\n",
+    );
+    if plan
+        .nodes
+        .iter()
+        .any(|node| matches!(node.operator, Operator::Filter(..) | Operator::Closed(_)))
+    {
+        program.push_str("use core::ops_core_expr;\n");
     }
-    closed::finish(plan, &mut source);
+    if wiring.uses_unbound {
+        program.push_str("use core::table::unbound;\n");
+    }
+    program.push_str("fn main(\n");
+    program.push_str(&wiring.inputs);
+    program.push_str(&source);
     let files=BTreeMap::from([
         ("Nargo.toml".into(),format!("[workspace]\nmembers = [\"{name}\"]\n")),
         (format!("{name}/Nargo.toml"),format!("[package]\nname = \"{name}\"\ntype = \"bin\"\nauthors = [\"sparq\"]\ncompiler_version = \">=1.0.0\"\n\n[dependencies]\ncore = {{ path = \"../zk/noir-query/core\" }}\n")),
-        (format!("{name}/src/main.nr"),source),
+        (format!("{name}/src/main.nr"),program),
     ]);
     Ok(Package { name, files })
 }
@@ -471,56 +539,36 @@ fn constant_profile(parameter: Option<&Parameter>) -> u32 {
     };
     match ConstantClass::of(term) {
         ConstantClass::Numeric => 2 | 4,
-        // Temporal constants admit their own datatype. The comparator never orders date
-        // against dateTime (a type error or a refusal, pinned by the Noir test
-        // `unchecked_other_temporal_cells_never_compare_with_a_date`), so the other
-        // temporal type needs no key check.
-        ConstantClass::Date => 8,
-        ConstantClass::DateTime => 16,
+        // Check both temporal keys before evaluating a mixed pair as an expression error.
+        ConstantClass::Date | ConstantClass::DateTime => 8 | 16,
         ConstantClass::Boolean => 32,
         ConstantClass::String => READ_STRING,
         ConstantClass::NonLiteral | ConstantClass::OtherLiteral => READ_ALL,
     }
 }
 
-/// Per-variable value-read datatype profiles. They depend on the expression shape and on
-/// the class of each compared constant, both of which the plan hash encodes: a variable
-/// compared only with typed constants needs key checks for those constants' comparable
-/// datatypes; any other use needs all of them. A supported value outside its profile is
-/// not key-checked; it compares with those constants as a type error, exactly as SPARQL.
+/// Only ordering against a constant can narrow a variable's read profile.
+/// The hashed plan fixes the operator and constant class. Equality and IN need
+/// every typed key to distinguish an ill-typed literal from a disjoint value.
+/// Identity-only sites strip the plain-string bit after combining all uses.
 pub(crate) fn read_profiles(expr: &Expr, parameters: &[Parameter], out: &mut BTreeMap<Var, u32>) {
-    fn all(e: &Expr, out: &mut BTreeMap<Var, u32>) {
-        e.visit_variables(&mut |v| {
-            out.insert(v, READ_ALL);
-        });
-    }
-    let mut add = |v: Var, bits: u32| *out.entry(v).or_insert(0) |= bits;
+    let mut all = |v| {
+        out.insert(v, READ_ALL);
+    };
     match expr {
-        Expr::Compare(_, a, b) => match (&**a, &**b) {
+        Expr::Compare(op, a, b) if *op != Compare::Equal => match (&**a, &**b) {
             (Expr::Term(Slot::Variable(v)), Expr::Term(Slot::Parameter(p)))
             | (Expr::Term(Slot::Parameter(p)), Expr::Term(Slot::Variable(v))) => {
-                add(*v, constant_profile(parameters.get(*p as usize)))
+                *out.entry(*v).or_default() |= constant_profile(parameters.get(*p as usize));
             }
-            _ => all(expr, out),
-        },
-        Expr::In(a, list) => match &**a {
-            Expr::Term(Slot::Variable(v))
-                if list.iter().all(|e| matches!(e, Expr::Term(Slot::Parameter(_)))) =>
-            {
-                let bits = list.iter().fold(0, |bits, e| match e {
-                    Expr::Term(Slot::Parameter(p)) => bits | constant_profile(parameters.get(*p as usize)),
-                    _ => READ_ALL,
-                });
-                add(*v, bits)
-            }
-            _ => all(expr, out),
+            _ => expr.visit_variables(&mut all),
         },
         Expr::And(a, b) | Expr::Or(a, b) => {
             read_profiles(a, parameters, out);
             read_profiles(b, parameters, out);
         }
         Expr::Not(a) => read_profiles(a, parameters, out),
-        _ => all(expr, out),
+        _ => expr.visit_variables(&mut all),
     }
 }
 
@@ -677,6 +725,51 @@ fn expression(
 
 #[cfg(test)]
 mod read_profile_tests {
+    use super::*;
+
+    #[test]
+    fn ordering_against_either_temporal_constant_checks_both_keys() {
+        use oxrdf::{vocab::xsd, Literal};
+
+        for (lexical, datatype) in [
+            ("1970-01-01", xsd::DATE),
+            ("1970-01-01T00:00:00Z", xsd::DATE_TIME),
+        ] {
+            let parameters = [Parameter::Term(
+                Literal::new_typed_literal(lexical, datatype).into(),
+            )];
+            let variable = Expr::Term(Slot::Variable(0));
+            let constant = Expr::Term(Slot::Parameter(0));
+            let order = Expr::Compare(Compare::Less, Box::new(variable), Box::new(constant));
+            let mut profiles = BTreeMap::new();
+            read_profiles(&order, &parameters, &mut profiles);
+            assert_eq!(profiles[&0], 8 | 16);
+        }
+    }
+
+    #[test]
+    fn only_ordering_can_narrow_a_constant_comparison() {
+        let parameters = [Parameter::Term(oxrdf::Literal::from(1).into())];
+        let variable = Box::new(Expr::Term(Slot::Variable(0)));
+        let constant = Box::new(Expr::Term(Slot::Parameter(0)));
+        let order = Expr::Compare(Compare::Less, variable.clone(), constant.clone());
+        let equal = Expr::Compare(Compare::Equal, constant.clone(), variable.clone());
+        let member = Expr::In(variable.clone(), vec![*constant]);
+        let indexed = Expr::InList {
+            value: variable,
+            start: 0,
+            count: 1,
+        };
+        for expr in [equal, member, indexed] {
+            let negated = Expr::Not(Box::new(expr));
+            let mut profiles = BTreeMap::new();
+            read_profiles(&order, &parameters, &mut profiles);
+            assert_eq!(profiles[&0], 2 | 4);
+            read_profiles(&negated, &parameters, &mut profiles);
+            assert_eq!(profiles[&0], READ_ALL, "{negated:?}");
+        }
+    }
+
     #[test]
     fn read_profile_bits_match_the_noir_core() {
         // The XSD local names a read profile admits, in bit order.

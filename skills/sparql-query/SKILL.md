@@ -35,6 +35,12 @@ SPARQL results as before: a scale-zero decimal sum can be `"6"^^xsd:decimal`,
 plain SELECT and STR, as do MIN/MAX/SAMPLE when selecting an input term.
 Result writers preserve those terms.
 
+In EXISTS and NOT EXISTS, bound outer terms constrain subquery inputs before
+projection and both OPTIONAL operands before matching. Dependent nested tests
+inherit this substitution before MINUS compares solution domains, including
+when a local match binds a variable left unbound by the outer row.
+An ordinary DISTINCT subquery can test a hidden outer variable with BOUND
+even if a different captured variable appears in the projection.
 [Correlated EXISTS with MINUS](exists-minus.md) documents how captured bindings
 affect solution domains, including those of eligible `SELECT DISTINCT` projections.
 
