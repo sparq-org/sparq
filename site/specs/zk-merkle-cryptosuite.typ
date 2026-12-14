@@ -538,8 +538,9 @@ one that Table 7 gives under the key profile that the proof method specification
 When the key check fails, the computation #strong[MUST NOT] use the key.
 
 #rid("MRK-12")
-A computation #strong[MUST] compare two comparison keys only when their classes are
-equal. For two literals whose keys have one class among `0x01` to `0x06`, the comparison
+A computation #strong[MUST] compare two comparison keys as values only when their classes
+are equal. The order of index keys and the selectors of @sec-mrk-partial compare keys as
+integers across classes, and that order decides no comparison of values. For two literals whose keys have one class among `0x01` to `0x06`, the comparison
 of the payloads as unsigned integers gives the outcome of the operators `=`, `!=`, `<`,
 `>`, `<=` and `>=` of #cite("SPARQL12-QUERY") on the two literals. For class `0x08` it
 gives the outcome that Definition 2 of #msec("sec-answers") assigns to those operators on
@@ -1817,7 +1818,7 @@ configuration. The identifiers MRK-6, MRK-24, MRK-25, MRK-37 and MRK-38 are reti
   [#rref("MRK-52")], [@sec-mrk-opening], [O, M],
   [#rref("MRK-53")], [@sec-mrk-index], [I, V, O],
   [#rref("MRK-54")], [@sec-mrk-partial], [O],
-  [#rref("MRK-55")], [@sec-mrk-partial], [O],
+  [#rref("MRK-55")], [@sec-mrk-partial], [O, M],
   [#rref("MRK-56")], [@sec-mrk-partial], [O, M],
   [#rref("MRK-57")], [@sec-mrk-members], [S],
   [#rref("MRK-58")], [@sec-mrk-index], [I, V],
