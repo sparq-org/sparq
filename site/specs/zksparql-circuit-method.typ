@@ -555,7 +555,7 @@ document nor that code establishes.
     checks. Entry points: Table 12.],
   [`vcq:MerkleRoot`], [`schnorr-poseidon2-merkle-pos-2026`, provisional and at risk in
     #cite("ZK-MERKLE-CRYPTOSUITE")], [yes, at risk], [pending, in a change under review at
-    commit `eb5821f3c92f`],
+    commit `966c30a83`],
     [none], [Opened scans (@sec-circ-opened): range and path openings of the member's
     index tree authenticate the quads that a scan reads (#mreq("VCQ-DAT-4")). No
     configuration is registered for them yet (Issue 7).],
@@ -1000,8 +1000,14 @@ the indexed member `schnorr-poseidon2-merkle-pos-2026` of #cite("ZK-MERKLE-CRYPT
 through the path and range openings of that member (#mrk("MRK-54"), #mrk("MRK-55")), in
 place of the opening of whole credentials of #rref("CIRC-22"). These openings change the
 relation of #rref("CIRC-26") and the interface of the input suite, so by #rref("CIRC-29")
-they belong to a new method IRI, which Issue 7 leaves open. Table 3 has no configuration
-for them in this version, and #rref("CIRC-34") refuses an entry that names the indexed
+they belong to a new method IRI, which Issue 7 leaves open. The change under review
+uses the provisional IRI `urn:sparq:vcq:method:noir-query-pos:v1` for every request under
+the opening profiles `indexed` and `indexed-presence` (Table 6), including a plan that
+`indexed` opens whole, and the method IRI of Table 1, item 1, under every other profile. The IRI
+it selects appears in the method descriptor stored with a request (`MethodDescriptor`), in
+the canonical RDF of the request and in the declaration that `Circuit::declaration` of the
+Answers adapter (`proof-methods/answers`) returns. Table 3 has no configuration
+for opened scans in this version, and #rref("CIRC-34") refuses an entry that names the indexed
 member.
 
 An #dfn[opened scan] is a scan node of the plan whose table the circuit fills from the
@@ -1031,7 +1037,8 @@ ordinary node.
 - Under `indexed`, the generator release #strong[MUST] range-open every scan of an
   openable plan that has at least one scan and whose scan patterns each have a constant
   predicate and a variable subject, or three constants. For every other plan it #strong[MUST] open every
-  credential whole (#rref("CIRC-22")), with the run capacity still in the plan hash.
+  credential whole (#rref("CIRC-22")), with the run capacity still in the plan hash, and C5 of
+  #rref("CIRC-26") holds for it unchanged.
 - Under `indexed-presence`, the generator release #strong[MUST] path-open every scan of
   an openable plan that is ASK, has at least one scan and has no slice node; the scan
   patterns are free. For every other plan Compile Plan #strong[MUST] refuse.
@@ -1855,6 +1862,8 @@ This section is non-normative.
   companion before.
 - 14 December 2026, later: opened scans over the indexed member
   `schnorr-poseidon2-merkle-pos-2026` (@sec-circ-opened, Issue 7), at risk.
+- 14 December 2026, later: the provisional method IRI of the two indexed profiles, and
+  C5 unchanged for a plan that `indexed` opens whole.
 
 = References <sec-circ-refs>
 
