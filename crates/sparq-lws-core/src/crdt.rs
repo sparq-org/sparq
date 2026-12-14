@@ -417,6 +417,8 @@ pub(crate) struct CrdtState<S: Store> {
     socket_url: String,
     cors: crate::ldp::cors::CorsPolicy,
     connections: Arc<tokio::sync::Semaphore>,
+    /// Registered with the process drain by the first admitted socket.
+    settle: std::sync::OnceLock<()>,
 }
 
 impl<S: Store + 'static> CrdtState<S> {
@@ -432,6 +434,7 @@ impl<S: Store + 'static> CrdtState<S> {
             socket_url,
             cors,
             connections,
+            settle: Default::default(),
         })
     }
 
@@ -451,6 +454,7 @@ impl<S: Store + 'static> CrdtState<S> {
             )),
             socket_url: socket_url(&state.cfg.base_url, LWS_SOCKET),
             cors: state.cfg.cors.clone(),
+            settle: Default::default(),
         })
     }
 }
@@ -711,12 +715,17 @@ async fn serve<S: Store + 'static>(
         },
         None => None,
     };
-    let stopping = async {
-        match drain {
-            Some(drain) => drain.draining().await,
-            None => std::future::pending().await,
-        }
-    };
+    if let Some(drain) = &drain {
+        // Edits the relay accepted are stored before the checkpoint, unless the store keeps
+        // failing past the relay's longest retry delay.
+        state.settle.get_or_init(|| {
+            let relay = state.relay.clone();
+            drain.before_checkpoint(Box::pin(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(30), relay.settle()).await;
+            }));
+        });
+    }
+    let stopping = crate::drain::begun(drain);
     tokio::pin!(stopping);
     let Ok(_permit) = state.connections.clone().try_acquire_owned() else {
         close(&mut socket, Fault::Capacity).await;

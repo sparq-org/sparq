@@ -1019,6 +1019,9 @@ fn drain_from_env() -> Result<Drain, &'static str> {
     let token = std::env::var_os(ENV_DRAIN_TOKEN)
         .map(|v| v.into_string().map_err(|_| "SOLID_SERVER_DRAIN_TOKEN must be ASCII"))
         .transpose()?;
+    if env_flag(ENV_DRAIN_ON_SIGTERM) {
+        eprintln!("  HANDOVER: SIGTERM starts a drain ({ENV_DRAIN_ON_SIGTERM})");
+    }
     Drain::new(token.as_deref())
 }
 
@@ -1194,6 +1197,7 @@ where
         // handed the configured limit rather than relying on the `DefaultBodyLimit` layer.
         cfg.max_body = overload_config.body_limit_bytes;
         cfg.cors = cors.clone();
+        cfg.drain = Some(drain.clone());
         eprintln!(
             "  PROTOCOL: Linked Web Storage — storage {} owner {} {}",
             cfg.storage(),
@@ -1278,6 +1282,7 @@ where
     }
 
     let mut ldp = LdpState::new(store, base_url.to_string());
+    ldp.drain = Some(drain.clone());
     // ETag-keyed parsed-ACL cache (read-path optimisation #3). Default-on; `=0` disables it (byte-
     // identical pre-cache behaviour). A cache HIT reuses the parsed `.acl` triples of an UNCHANGED ACL
     // across reads (keyed by `(acl-iri, etag)`) — it can never serve a rotated/removed ACL stale, so
@@ -1545,7 +1550,7 @@ async fn shutdown_signal() -> bool {
             _ = ctrl_c => { eprintln!("  SHUTDOWN: SIGINT (Ctrl-C) received — draining."); false }
             _ = terminate => {
                 eprintln!("  SHUTDOWN: SIGTERM received — draining.");
-                std::env::var(ENV_DRAIN_ON_SIGTERM).as_deref() == Ok("1")
+                env_flag(ENV_DRAIN_ON_SIGTERM)
             }
         }
     }
@@ -1581,6 +1586,8 @@ mod tests {
             ("-TERM", None, "no"),
             ("-TERM", Some("0"), "no"),
             ("-TERM", Some("1"), "yes"),
+            ("-TERM", Some(" true "), "yes"),
+            ("-TERM", Some("yes"), "no"),
             ("-INT", Some("1"), "no"),
         ] {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap());
@@ -1861,6 +1868,8 @@ mod tests {
         }
     }
 
+    const OPERATOR: &str = "operator-token-0123456789abcdef0123";
+
     #[test]
     fn native_drain_gates_both_protocols_outside_the_storage_mount() {
         use axum::{body::Body, http::Request};
@@ -1868,7 +1877,7 @@ mod tests {
         use tower::ServiceExt;
 
         let _lock = REAL_ENV_LOCK.lock().unwrap();
-        let _token = RealEnvVar::set("SOLID_SERVER_DRAIN_TOKEN", Some("operator"));
+        let _token = RealEnvVar::set("SOLID_SERVER_DRAIN_TOKEN", Some(OPERATOR));
         let _mount = RealEnvVar::set("SOLID_SERVER_LWS_MOUNT_BASE_PATH", Some("1"));
         let _open = RealEnvVar::set("SOLID_SERVER_LWS_OPEN", Some("1"));
         let rt = seed_probe_runtime();
@@ -1894,7 +1903,8 @@ mod tests {
                 let admin = Request::post("/admin/drain");
                 assert_eq!(call(admin).await.unwrap().status(), 401);
                 assert_eq!(call(Request::get("/readyz")).await.unwrap().status(), 200);
-                let admin = Request::post("/admin/drain").header("authorization", "Bearer operator");
+                let admin = Request::post("/admin/drain")
+                    .header("authorization", format!("Bearer {OPERATOR}"));
                 assert_eq!(call(admin).await.unwrap().status(), 202);
                 assert_eq!(call(Request::get("/readyz")).await.unwrap().status(), 503);
                 let write = if mode == "solid" { "/item" } else { "/alice/item" };

@@ -2847,7 +2847,9 @@ pub(crate) fn spawn_expiry_sweeper<S: Store + 'static>(
     mut closed: tokio::sync::watch::Receiver<()>,
 ) {
     let (weak, wake) = (state.downgrade(), state.notify.sweep_now.clone());
+    let drain = crate::drain::begun(state.cfg.drain.clone());
     tokio::spawn(async move {
+        tokio::pin!(drain);
         let mut sweeper = Sweeper::default();
         let start = tokio::time::Instant::now() + EXPIRY_SWEEP_EVERY;
         let mut ticks = tokio::time::interval_at(start, EXPIRY_SWEEP_EVERY);
@@ -2857,6 +2859,8 @@ pub(crate) fn spawn_expiry_sweeper<S: Store + 'static>(
                 // Every owner's handle is gone (see `LwsState`): the sweeper goes, and its
                 // removals under way with it (aborted, see `Sweeper::removals`).
                 _ = closed.changed() => return,
+                // Nothing is removed after the final checkpoint.
+                () = &mut drain => return,
                 _ = ticks.tick() => {}
                 () = wake.notified() => {}
             }

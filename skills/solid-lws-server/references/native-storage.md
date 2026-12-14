@@ -101,13 +101,15 @@ Dropping the final client joins its actor and explicitly releases its index lock
 The native binary reserves `POST /admin/drain` at the listener root in both
 protocol modes, including with a mounted LWS base. With no
 `SOLID_SERVER_DRAIN_TOKEN` (default), the POST returns 404. If configured,
-use a nonempty random token of printable ASCII without spaces and send a
-single `Authorization: Bearer <token>` header. Missing, duplicate or wrong
+use a random token of at least 32 printable ASCII characters without spaces
+(shorter tokens fail startup) and send a single `Authorization: Bearer <token>`
+header over TLS or loopback only. Missing, duplicate or wrong
 credentials return 401. An authorized POST returns 202, including repeated
 requests during drain. Keep this operation private and separate from ordinary
-resource write permissions. Alternatively set `SOLID_SERVER_DRAIN_ON_SIGTERM=1`
-(default off) for the same transition on Unix SIGTERM. Ctrl-C retains ordinary
-graceful shutdown.
+resource write permissions. Alternatively set `SOLID_SERVER_DRAIN_ON_SIGTERM`
+to `1` or `true` (also `TRUE` or `True`; surrounding whitespace is ignored;
+default off) for the same transition on Unix SIGTERM. Startup logs when it is
+on. Other values and Ctrl-C retain ordinary graceful shutdown.
 
 The first trigger wins. At drain start the server cancels the periodic blob
 reconciler, changes `/readyz` to 503 and keeps `/livez` up. It rejects new
@@ -115,10 +117,17 @@ mutations before dispatch with `503`, `Content-Type: application/problem+json`,
 `Cache-Control: no-store` and `Retry-After: 2`. GET, HEAD, OPTIONS, QUERY and
 the enabled query-only SPARQL POST continue through normal authorization.
 New WebSocket upgrades get the same 503 as writes. Active collaboration
-sockets finish the current frame and disconnect. Keep pending edits locally
-for [resynchronization](collaboration.md) after reconnecting.
-Once admitted requests and their held work finish and GC has joined, the
-actor compacts and syncs the durable index. The listeners then shut down
+sockets finish the current frame and disconnect. Edits the relay accepted are
+stored before the checkpoint; a store that keeps failing for 30 seconds ends
+that wait. Keep unacknowledged edits locally for
+[resynchronization](collaboration.md) after reconnecting. History sweeps and
+LWS subscription expiry stop at drain start; a notification stream that ends
+during the drain keeps its stored subscription until it expires or the next
+process removes it.
+Once admitted requests and their held work finish, collaboration rooms have
+stored their accepted edits and GC has joined, the actor compacts and syncs the
+durable index. Ordinary graceful shutdown waits for the same work after the
+listeners stop. The listeners then shut down
 gracefully. Event streams end so clients can reconnect. The graph keeps its
 locks until the last handle drops. Compaction errors propagate to process exit.
 
@@ -130,8 +139,9 @@ read retries across the listener gap. See the [deployment and rollback recipes](
 For Rust hosts, create one `sparq_lws_core::drain::Drain::new(token)` per
 process and call `wrap(router, cors, query_path)` on the assembled router.
 Pass the exact read-only SPARQL POST path, including any mount prefix, or
-`None` when absent. After binding call `ready(|| None)` or return the periodic
-task handle from that closure. Use `drain.clone().stopped()` for each graceful
+`None` when absent. Also set `LwsConfig::drain` (LWS) or `LdpState::drain`
+(Solid) to the same `Drain` so background maintenance stops at drain start. After binding call
+`ready(|| None)` or return the periodic task handle from that closure. Use `drain.clone().stopped()` for each graceful
 listener stop and await `drain.run(serving, signal, compact)`. The signal
 future yields `true` for handover and `false` for ordinary shutdown. The serving
 and checkpoint futures return the same result type. A host may also call

@@ -522,7 +522,7 @@ impl Harness {
 
     async fn file_state(&self) -> Doc {
         let names = self.store.list_children(ROOM).await.unwrap();
-        let mut records = Vec::new();
+        let mut files = Vec::new();
         for name in names {
             if name.as_str().ends_with(".meta") {
                 continue;
@@ -538,36 +538,44 @@ impl Harness {
                 )
                 .await;
             assert_eq!(response.status(), StatusCode::OK);
-            let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-            // Independent envelope decoder; neither the relay loader nor LogFile is used.
-            assert!(bytes.len() >= 16);
-            let snapshot = match &bytes[..4] {
-                b"JYU1" => false,
-                b"JYS1" => true,
-                _ => panic!("unexpected log marker"),
-            };
-            let ms = u64::from_be_bytes(bytes[4..12].try_into().unwrap());
-            let nonce = u32::from_be_bytes(bytes[12..16].try_into().unwrap());
-            records.push((ms, nonce, snapshot, bytes[16..].to_vec()));
+            files.push(to_bytes(response.into_body(), 1024 * 1024).await.unwrap());
         }
-        records.sort_by_key(|f| (f.0, f.1));
-        let latest = records.iter().rposition(|f| f.2);
-        let doc = Doc::new();
-        let mut txn = doc.transact_mut();
-        if let Some(i) = latest {
-            txn.apply_update(Update::decode_v1(&records[i].3).unwrap())
-                .unwrap();
-        }
-        for record in records
-            .iter()
-            .filter(|f| !f.2 && f.0 >= latest.map(|i| records[i].0).unwrap_or(0))
-        {
-            txn.apply_update(Update::decode_v1(&record.3).unwrap())
-                .unwrap();
-        }
-        drop(txn);
-        doc
+        replay(files)
     }
+}
+
+/// Fold stored room logs into a document with an independent envelope decoder; neither the
+/// relay loader nor `LogFile` is used.
+fn replay(files: Vec<Bytes>) -> Doc {
+    let mut records = Vec::new();
+    for bytes in files {
+        assert!(bytes.len() >= 16);
+        let snapshot = match &bytes[..4] {
+            b"JYU1" => false,
+            b"JYS1" => true,
+            _ => panic!("unexpected log marker"),
+        };
+        let ms = u64::from_be_bytes(bytes[4..12].try_into().unwrap());
+        let nonce = u32::from_be_bytes(bytes[12..16].try_into().unwrap());
+        records.push((ms, nonce, snapshot, bytes[16..].to_vec()));
+    }
+    records.sort_by_key(|f| (f.0, f.1));
+    let latest = records.iter().rposition(|f| f.2);
+    let doc = Doc::new();
+    let mut txn = doc.transact_mut();
+    if let Some(i) = latest {
+        txn.apply_update(Update::decode_v1(&records[i].3).unwrap())
+            .unwrap();
+    }
+    for record in records
+        .iter()
+        .filter(|f| !f.2 && f.0 >= latest.map(|i| records[i].0).unwrap_or(0))
+    {
+        txn.apply_update(Update::decode_v1(&record.3).unwrap())
+            .unwrap();
+    }
+    drop(txn);
+    doc
 }
 
 struct Client {
@@ -705,7 +713,7 @@ async fn drain_retires_an_already_upgraded_writer() {
     let token = lws::tokens::mint(&cfg, OWNER, "https://client.example/id", &cfg.realm());
     let drain = Drain::new(None).unwrap();
     let app = drain.wrap(
-        lws::router(store, cfg).await.unwrap(),
+        lws::router(store.clone(), cfg).await.unwrap(),
         Default::default(),
         None,
     );
@@ -736,26 +744,64 @@ async fn drain_retires_an_already_upgraded_writer() {
         let (mut ws, _) = tokio_tungstenite::client_async(ticket["url"].as_str().unwrap(), client)
             .await
             .unwrap();
+        // An edit the relay has accepted but not yet stored.
+        let doc = Doc::new();
+        doc.get_or_insert_text("text")
+            .push(&mut doc.transact_mut(), "kept");
+        let update = doc
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        let sync = Message::Sync(SyncMessage::Update(update));
+        ws.send(Ws::Binary(sync.encode_v1().into())).await.unwrap();
         let sync = Message::Sync(SyncMessage::SyncStep1(StateVector::default()));
         ws.send(Ws::Binary(sync.encode_v1().into())).await.unwrap();
-        let mut joined = false;
+        // The relay answers in order, so its state confirms the edit was accepted.
         loop {
-            match ws.next().await.unwrap().unwrap() {
-                Ws::Binary(_) if !joined => {
-                    joined = true;
-                    drain.begin(true);
+            let Ws::Binary(bytes) = ws.next().await.unwrap().unwrap() else {
+                continue;
+            };
+            if let Message::Sync(SyncMessage::SyncStep2(state)) =
+                Message::decode_v1(&bytes).unwrap()
+            {
+                let seen = Doc::new();
+                seen.transact_mut()
+                    .apply_update(Update::decode_v1(&state).unwrap())
+                    .unwrap();
+                if seen.get_or_insert_text("text").get_string(&seen.transact()) == "kept" {
+                    break;
                 }
-                Ws::Close(Some(frame)) => {
-                    assert!(joined);
+            }
+        }
+        let serving = async {
+            drain.clone().stopped().await;
+            Ok::<_, ()>(())
+        };
+        let closed = async {
+            loop {
+                if let Ws::Close(Some(frame)) = ws.next().await.unwrap().unwrap() {
                     assert_eq!(u16::from(frame.code), 1012);
                     break;
                 }
-                _ => {}
             }
-        }
+        };
+        let (run, ()) = tokio::join!(drain.run(serving, async { true }, async { Ok(()) }), closed);
+        run.unwrap();
     })
     .await
     .expect("the upgraded writer must disconnect during drain");
+
+    // Handover saves what the relay accepted before the checkpoint.
+    let mut files = Vec::new();
+    for name in store.list_children(ROOM).await.unwrap() {
+        if !name.as_str().ends_with(".meta") {
+            files.push(store.read(name.as_str()).await.unwrap().body);
+        }
+    }
+    let doc = replay(files);
+    assert_eq!(
+        doc.get_or_insert_text("text").get_string(&doc.transact()),
+        "kept"
+    );
 }
 
 async fn sq5(lws: bool) {

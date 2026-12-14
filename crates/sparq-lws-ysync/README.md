@@ -22,6 +22,8 @@ Compaction reuses a lone snapshot only if it includes all live edits and deletio
 
 `Relay`, `Limits`, `Session` and `Changes` support bounded room admission,
 single-use tickets, presence cleanup, retried flushes and event-driven ingestion.
+`Relay::settle` waits until every loaded room has stored its accepted updates and
+stops compaction, for a host that checkpoints its store after the last session left.
 The native HTTP adapter is enabled with `sparq-lws-core/crdt-sync`.
 See `skills/solid-lws-server/references/collaboration.md` for the wire contract.
 

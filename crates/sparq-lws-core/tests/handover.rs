@@ -14,7 +14,8 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tower::ServiceExt;
 
-const AUTH: &str = "Bearer operator";
+const TOKEN: &str = "operator-token-0123456789abcdef0123";
+const AUTH: &str = "Bearer operator-token-0123456789abcdef0123";
 const ADMIN: &str = "/admin/drain";
 
 async fn send(app: &Router, req: Request<Body>) -> Response {
@@ -58,14 +59,14 @@ fn router(drain: &Drain) -> Router {
 
 #[tokio::test]
 async fn only_the_configured_operator_can_drain_and_reads_continue() {
-    for invalid in ["", " ", "one two", "bad\n"] {
+    for invalid in ["", " ", "one two", "bad\n", "operator"] {
         assert!(Drain::new(Some(invalid)).is_err());
     }
     let off = Drain::new(None).unwrap();
     off.ready(|| None);
     assert_eq!(drain_post(&router(&off), &[AUTH]).await, 404);
 
-    let drain = Drain::new(Some("operator")).unwrap();
+    let drain = Drain::new(Some(TOKEN)).unwrap();
     let app = router(&drain);
     assert_eq!(get(&app, "/readyz").await.status(), 503);
     assert_eq!(get(&app, "/livez").await.status(), 200);
@@ -73,7 +74,7 @@ async fn only_the_configured_operator_can_drain_and_reads_continue() {
     for bad in [
         &[][..],
         &["Bearer wrong"],
-        &["DPoP operator"],
+        &["DPoP operator-token-0123456789abcdef0123"],
         &[AUTH, AUTH],
     ] {
         assert_eq!(drain_post(&app, bad).await, 401);
@@ -139,7 +140,14 @@ async fn ordinary_shutdown_finishes_serving_before_checkpoint() {
 }
 
 #[tokio::test]
-async fn signal_drain_waits_for_detached_work_and_stops_even_on_checkpoint_error() {
+async fn shutdown_waits_for_detached_work_and_stops_even_on_checkpoint_error() {
+    // Handover and ordinary shutdown share the barrier.
+    for handover in [true, false] {
+        detached_work_delays_checkpoint(handover).await;
+    }
+}
+
+async fn detached_work_delays_checkpoint(handover: bool) {
     use axum::Extension;
     use sparq_lws_core::overload::AdmissionSlot;
 
@@ -170,7 +178,7 @@ async fn signal_drain_waits_for_detached_work_and_stops_even_on_checkpoint_error
         drain.clone().stopped().await;
         Ok(())
     };
-    let run = drain.run(serve, async { true }, async {
+    let run = drain.run(serve, async move { handover }, async {
         started.send(()).unwrap();
         Err("checkpoint")
     });
@@ -214,7 +222,7 @@ mod durable {
         let mut cfg = LwsConfig::new(BASE);
         cfg.open = true;
         let app = lws::router(store, cfg).await.unwrap();
-        let drain = Drain::new(Some("operator")).unwrap();
+        let drain = Drain::new(Some(TOKEN)).unwrap();
         let app = drain.wrap(
             with_overload_layers(app, OverloadConfig::new(8, None)),
             CorsPolicy::default(),
