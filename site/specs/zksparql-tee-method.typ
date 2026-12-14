@@ -164,42 +164,41 @@ data item, map, array, byte string, text string and tag number, are those of
   of Table 2.
 / #dfn[enclave]: One running instance of a program in a TEE.
 / #dfn[hypervisor]: The software layer of a machine that runs virtual machines on it and
-  assigns memory and processors to each. On `aws-nitro` the hypervisor enforces the
-  isolation of an enclave and, with the attesting module, reports its PCRs.
+  assigns memory and processors to each.
 / #dfn[parent instance]: The machine, physical or virtual, that starts an enclave, lends it
   memory and processors, and holds the local channel over which the enclave exchanges
   messages.
 / #dfn[enclave image file]: The file from which a platform starts an enclave. It holds all
   software of the enclave, which is the kernel, the bootstrap and the application, and
   beside the software a description of the file and, in a signed file, a signature.
+/ #dfn[production mode]: The way of starting an enclave in which the platform isolates the
+  enclave from every other party, its parent instance included.
+/ #dfn[debug mode]: A way of starting an enclave for development, in which the parent
+  instance can read the console output of the enclave.
 / #dfn[measurement]: A digest that a platform computes, by a rule of the platform, over
-  contents of an enclave image file, and that it reports for every enclave started from
-  the file.
+  contents of an enclave image file, and that it reports for an enclave which it started
+  from the file in production mode.
 / #dfn[measured software]: The contents of an enclave image file that its measurement
   covers.
+/ #dfn[platform configuration register] (PCR): A numbered value in which a platform reports
+  a measurement of an enclave or a digest that identifies part of the enclave's
+  surroundings.
+/ #dfn[attesting module]: The component of a platform that signs statements about an
+  enclave when the software of the enclave asks for one by the call `Attest`
+  (@sec-tee-platforms). On `aws-nitro` it is the Nitro Secure Module.
+/ #dfn[attestation document]: The byte string that an attesting module produces and signs
+  in answer to a call of `Attest`. Its #dfn[authenticated fields] are the part that the
+  signature covers. They carry the PCRs of the calling enclave, the time, the certificates
+  of the signing key, and byte strings that the caller chose: the #dfn[user data] and the
+  #dfn[document nonce]. The #dfn[signer certificate] is the certificate that holds the
+  signing key.
 / #dfn[enclave program]: The measured software of an enclave image file, taken as one
   program that receives a guest input and answers with a journal and an attestation
   document, or with a refusal (@sec-tee-relation). It enforces the conditions that the
   guest program of #cite("ZKSPARQL-ZKVM") enforces.
-/ #dfn[platform configuration register] (PCR): A numbered value in which a platform reports
-  a measurement of an enclave or a digest that identifies part of the enclave's
-  surroundings.
-/ #dfn[attesting module]: The component of a platform that an enclave program calls to
-  obtain an attestation document, and that signs the document. On `aws-nitro` it is the
-  Nitro Secure Module.
-/ #dfn[attestation document]: A byte string that an attesting module produces and signs
-  for the enclave that calls it. Its #dfn[authenticated fields] are the part that the
-  signature covers. They carry the PCRs of that enclave, the time, the certificates of the
-  signing key, and byte strings that the enclave program chose: the #dfn[user data] and the
-  #dfn[document nonce].
 / #dfn[vendor root certificate]: The self-signed X.509 certificate #cite("RFC5280") that a
   platform vendor publishes as the end of the certificate chain of every attestation
   document. A verifier component holds its own copy, the #dfn[pinned root].
-/ #dfn[production mode]: The way of starting an enclave in which the platform isolates the
-  enclave from every other party, its parent instance included, and reports the
-  measurements of the enclave in its attestation documents.
-/ #dfn[debug mode]: A way of starting an enclave for development, in which the platform
-  gives the parent instance insight into the enclave, such as its console.
 / #dfn[approved enclave image]: An enclave image file whose measured software a party
   accepts as an implementation of #rref("TEE-14") and #rref("TEE-15"), with its
   measurement (@sec-tee-key).
@@ -249,8 +248,8 @@ test clock of the vector, and `Verify` accepts what a prover returns for a posit
 
 #rid("TEE-1")
 For every input of `Prove`, a prover #strong[MUST] return a method proof that is conforming
-for the given request, entry and statement at the time of the return, or raise the error
-that @sec-tee-prove names.
+for the given request, entry and statement at the return time, which step 5 of `Prove`
+reads from the prover's clock, or raise the error that @sec-tee-prove names.
 
 #rid("TEE-2")
 A product #strong[MUST] return, for every operation of its class and every input, an output
@@ -310,12 +309,13 @@ lacks.
     most 16384 bytes: at most 21847 characters (@sec-tee-proof).],
   [#decl("14")], [Issuance link], [The enclave program recomputes each signed message from
     the quads that the query reads (#zsec("sec-zkvm-dataset")).],
-  [#decl("15")], [Possession], [Shown in part. Under the trust of @sec-tee-trust, the
-    measured software of the approved image processed a witness for the request after the
-    request digest existed. The document dates its own creation alone: the claim has no
-    bound on when the program received the credentials or last held them, and it names
-    neither the operator of the enclave nor the presenter, so a presentation can be
-    forwarded (@sec-tee-binding).],
+  [#decl("15")], [Possession], [Shown in part. For an accepted presentation, under the
+    trust of @sec-tee-trust, the measured software of the approved image processed a
+    witness for the request, and the document was created after the request digest
+    existed. The document dates its own creation alone: the claim has no bound on when the
+    program received the credentials or last held them, and it names neither the operator
+    of the enclave nor the presenter, so a presentation can be forwarded
+    (@sec-tee-binding).],
   [#decl("16")], [Entry points], [`Evaluate`, `Prove` and `Verify`\; for the
     implementation, @sec-tee-status.],
   [#decl("17")], [Soundness and completeness], [@sec-tee-soundness],
@@ -340,15 +340,17 @@ every other case.
 #rid("TEE-5")
 A result #strong[MUST] be an answer for the query over the input dataset. Where SPARQL
 permits several, the method fixes the choice (#mreq("VCQ-ANS-4")): the result is the one
-that the approved enclave image of the entry computes for the guest input that `Evaluate`
-forms (@sec-tee-prove). Which SELECT results are ordered, and what the order of the
-solutions of the others means, is as #zreq("ZKVM-6") states.
+that the approved enclave image of the entry computes for the guest input that `Prove`
+forms, and `Evaluate` computes the same result on the holder service (@sec-tee-prove).
+Which SELECT results are ordered, and what the order of the solutions of the others
+means, is as #zreq("ZKVM-6") states.
 
 The closed list of cases that the method refuses (#mreq("VCQ-ANS-6")) is that of
-#zreq("ZKVM-7"). In each of them, and for a result that has no canonical result
-(#msec("sec-alg-create"), step 8), an enclave program answers with a refusal of the status
-#emph[not provable] before any call of `Attest` (#rref("TEE-14")). `Evaluate` then raises
-`RESULT_NOT_PROVABLE_ERROR`, and `Prove` refuses (@sec-tee-prove).
+#zreq("ZKVM-7"). For each of them, and for a result that has no canonical result
+(#msec("sec-alg-create"), step 8), `Evaluate` raises `RESULT_NOT_PROVABLE_ERROR`. An
+enclave program decides its answer by the ordered rule of #rref("TEE-14"): for a guest
+input that passes step 1 of that rule, each of these cases ends in a refusal of the
+status #emph[not provable], before any call of `Attest`.
 
 == Configurations <sec-tee-configurations>
 
@@ -374,11 +376,12 @@ A platform provides the following items.
 
 / `Parse(bytes)`: The attestation document that the bytes encode, or a failure.
 / `Chain(doc, now)`: Ok when the signature of `doc` verifies over its authenticated fields
-  under the key of a signer certificate, a certification path ties that certificate to the
-  pinned root, and the pinned root and every certificate of the path are valid at the time
-  of the document and at the time `now`. A failure otherwise.
-/ `Measure(doc)`: The measurement of the enclave image file from which the enclave that
-  called `Attest` was started, or a failure for a document without one.
+  under the key of the signer certificate, a certification path ties that certificate to
+  the pinned root, and the pinned root and every certificate of the path are valid at the
+  time of the document and at the time `now`. A failure otherwise.
+/ `Measure(doc)`: The value that `doc` reports as the measurement of the calling enclave,
+  which for an enclave in production mode is the measurement of its enclave image file, or
+  a failure for a document without one.
 / `UserData(doc)`, `Nonce(doc)`: The user data and the document nonce: the two arguments of
   the call of `Attest` that produced `doc`, each a byte string or absent.
 / `Time(doc)`: The time at which the attesting module created `doc`, by the clock of the
@@ -442,18 +445,22 @@ states no security property for them.
 #table(
   columns: (0.9fr, 1.3fr, 1.3fr, 2.4fr, 2fr),
   table.header[Platform][Attestation document][Measurement][Mapping][Outstanding for a row],
-  [Intel TDX], [The TD quote, the signed statement of the platform #cite("INTEL-TDX").],
-    [The fields MRTD and RTMR of the quote.], [The 64 bytes of the field REPORTDATA hold
+  [Intel TDX], [The TD quote, the signed statement of the platform #cite("INTEL-TDX") for
+    a trust domain (TD), the virtual machine that the platform isolates.],
+    [The initial measurement of the TD (MRTD) and its four runtime measurement registers
+    (RTMR[0] to RTMR[3]) #cite("INTEL-TDVF").], [The 64 bytes of the field REPORTDATA hold
     the statement digest followed by the nonce of the guest request. `Chain` validates the
     quote with the collateral of the Intel provisioning certification service.], [A5: the
     quote has no signed time of its creation #cite("INTEL-TDX"), and the mapping fills
     REPORTDATA. The definitions of the seven functions.],
   [AMD SEV-SNP], [The attestation report #cite("AMD-SNP").], [The field MEASUREMENT of the
     report.], [The 64 bytes of the field REPORT_DATA hold the statement digest followed by
-    the nonce. `Chain` validates the report under the certificate of the key that signed
-    it, which the vendor names VCEK, and the chain of that certificate to the AMD root.],
+    the nonce. The mapping covers a report whose field SIGNING_KEY names the Versioned
+    Chip Endorsement Key (VCEK) in its legacy form: `Chain` validates the report under the
+    certificate of that key and the chain of that certificate to the AMD root.],
     [A5: the report has no signed time of its creation #cite("AMD-SNP"), and the mapping
-    fills REPORT_DATA. The definitions of the seven functions.],
+    fills REPORT_DATA. The other values of SIGNING_KEY. The definitions of the seven
+    functions.],
   [Arm CCA], [The realm token.], [The realm initial measurement.], [The challenge of the
     token holds the statement digest followed by the nonce.], [A stable verifier library
     for the token, and on it the definitions of the seven functions.],
@@ -563,8 +570,8 @@ the value that the command `nitro-cli build-enclave` reports for the file that i
 It covers the measured sections of the file and leaves out the metadata and the signature
 of the file. The key thus identifies the measured software, and `parameters` needs no
 second digest. In a query request the key has the byte-string encoding of
-#mreq("VCQ-DOC-8"). A verifier that accepts several enclave images sends them in several
-requests, because a request has one entry per method IRI (#mreq("VCQ-REQ-14")).
+#mreq("VCQ-DOC-8"). A request has one entry per method IRI (#mreq("VCQ-REQ-14")), so a
+verifier that accepts several measurements sends one request for each.
 
 #rid("TEE-8")
 The `parameters` of an entry #strong[MUST] be a JSON object with the first three members of
@@ -675,19 +682,19 @@ from an approved enclave image in production mode.
 #rid("TEE-20")
 A prover #strong[MUST] send a guest input to an enclave only over the local channel of a
 parent instance that the holder service operates, or that it controls together with that
-channel, and #strong[MUST] establish this before it sends an input, for `Evaluate` as for
-`Prove`.
+channel, and #strong[MUST] establish this before it sends an input.
 
 An operator bases the decision of #rref("TEE-11") on the source of the measured software
 and on a build that it trusts. The decision covers every part of that software, because
 #rref("TEE-14") binds each call of `Attest`, whichever part makes it. A verifier component
 needs the measurement alone\; a prover also needs the file. #rref("TEE-12") and
-#rref("TEE-20") protect the holder. An enclave program of a verifier's choosing could hand
-the credentials to its parent instance, and an enclave in debug mode opens them to that
-instance. The parent instance reads every guest input in the clear before the enclave
-does, and a guest input holds the values that #mreq("VCQ-MOD-1") keeps with the holder, so
-an enclave service on the parent instance of another party is outside this version
-(@sec-tee-third, Issue 3).
+#rref("TEE-20") protect the holder. An enclave program of a verifier's choosing could
+write the credentials into its answer or into the user data, which reach the verifier. An
+enclave in debug mode shows its parent instance what its program prints to the console,
+and its documents fail step 7 of `Verify`. The parent instance reads every guest input in
+the clear before the enclave does, and a guest input holds the values that
+#mreq("VCQ-MOD-1") keeps with the holder, so an enclave service on the parent instance of
+another party is outside this version (@sec-tee-third, Issue 3).
 
 == Order, GraphName, Commit, EncodeResult and DecodeResult <sec-tee-shared>
 
@@ -696,14 +703,30 @@ A prover and a verifier component #strong[MUST] compute the following as
 #cite("ZKSPARQL-ZKVM") defines them, read as @sec-tee-terms states: `EncodeResult` and
 `DecodeResult`, by the algorithms of #zsec("sec-zkvm-statement"), with the normal form of
 a result (#zreq("ZKVM-32"))\; the guest request with its digest (#zreq("ZKVM-16"))\; and
-the expected journal (#zreq("ZKVM-23")). A prover #strong[MUST] also compute `Order`
-(#zreq("ZKVM-19")), `GraphName` (#zreq("ZKVM-20")), the labels of blank nodes
-(#zreq("ZKVM-30")), the guest input (#zreq("ZKVM-18")) and `Commit`, which this section
-defines.
+the expected journal (#zreq("ZKVM-23")). A prover #strong[MUST] also compute `GraphName`
+(#zreq("ZKVM-20")), the labels of blank nodes (#zreq("ZKVM-30")), the guest input
+(#zreq("ZKVM-18")), and `Order` and `Commit`, which this section defines.
 
 A verifier component forms the guest request and the expected journal from the statement,
 which holds the credentials and the salt through the dataset commitment alone. The nonce
 of the guest request is $h$.
+
+`Order`. Inputs: `request`\; `entry`\; `credentials` (the admitted credentials, each with
+its credential graph, its proof configuration and its issuer record). Output: the
+sequence $C$\; or a failure, for which #msec("sec-alg-dataset") raises
+`CREDENTIAL_NOT_ADMITTED_ERROR` (#mreq("VCQ-MTH-2")).
+
+#rid("TEE-21")
+`Order` #strong[MUST] fail in each case of #zreq("ZKVM-19"), for a credential whose proof
+configuration fails #zreq("ZKVM-9"), and for a credential in a case of #zreq("ZKVM-21").
+In every other case it #strong[MUST] return the credentials in ascending order of their
+document hashes, compared as byte strings.
+
+The tests of #zreq("ZKVM-9") and #zreq("ZKVM-21") make the eligibility of a credential
+part of `Order`, and with it of the premises of #mreq("VCQ-STM-2"): a credential whose
+`created` value has a fraction of a second, which its cryptosuite accepts, ends in
+`CREDENTIAL_NOT_ADMITTED_ERROR` before `Evaluate` runs. An enclave program tests the same
+conditions on its own (G4 and G7).
 
 `Commit`. Inputs: `request`\; `entry`\; `policy` (the resolved policy of
 #msec("sec-alg-policy"))\; `mode`\; $C$ (the output of `Order`, with the issuer records)\;
@@ -717,11 +740,10 @@ of the guest request is $h$.
   evaluation limits of `entry`, `salt` and $C$.
 
 A prover draws the salt of a presentation as #zreq("ZKVM-28") states, so step 2 fails for
-the salt of an agreed dataset commitment alone, and `Evaluate` names the error
-(@sec-tee-prove).
+the salt of an agreed dataset commitment alone, and `Evaluate` then returns the result
+without $k$ (@sec-tee-prove).
 
-The dataset text, the issuance link and the cases in which `Prove` fails for a credential
-(#zreq("ZKVM-9"), #zreq("ZKVM-21")) are those of #zsec("sec-zkvm-dataset"). For the same
+The dataset text and the issuance link are those of #zsec("sec-zkvm-dataset"). For the same
 credentials, salt, suite, authorization table and evaluation limits, the dataset
 commitment of this method equals the hidden-mode commitment of the zkVM method. A request
 with an agreed dataset commitment and the one signature mode hidden can thus list an entry
@@ -742,13 +764,37 @@ the same commitment serves full disclosure in a request of its own.
 
 == Evaluate and Prove <sec-tee-prove>
 
-`Evaluate` gives the holder service the result and the dataset commitment. In Create
-Answer Presentation (#msec("sec-alg-create")) it replaces the choice of $R$ in step 8 and
-runs after the salt of step 9 is drawn, as #zsec("sec-zkvm-prove") describes, with one
-adaptation. That section reports a mismatch with an agreed dataset commitment before the
-errors of step 8. This method keeps the order of Create (#mreq("VCQ-ALG-1")): `Evaluate`
-first finds the outcome of step 8, and returns a mismatch as a mark for which step 9
-raises `INPUT_COMMITMENT_MISMATCH_ERROR`. Both operations use `Run`.
+`Evaluate` gives the holder service the result and the dataset commitment. It runs on the
+holder service alone, with no enclave and no call of `Attest`. In Create Answer
+Presentation (#msec("sec-alg-create")) it supplies $R$ in step 8 and $k$ in step 9, and
+this method keeps the order of the two steps: Create applies the tests of step 8 to the
+result, and step 9 then raises `INPUT_COMMITMENT_MISMATCH_ERROR` for a $k$ that is absent
+or differs from an agreed dataset commitment. `Prove`, in step 12, is the one operation
+that sends a guest input to an enclave.
+
+`Evaluate`. Inputs: `request`\; `entry`\; `policy` (the resolved policy of step 5 of
+Create)\; `mode`\; the witness, which is the credentials of $C$ with their credential
+graphs, proof configurations, issuer records and issuer signatures, and the salt. Output:
+the bytes of a canonical result, with $k$ or without it\; or an error.
+
++ If `mode` is other than hidden, or `Supports` or `EstablishKey` fails for `request` and
+  `entry`, raise `PROOF_CREATION_ERROR`.
++ For each credential of $C$ in order, form its credential record (Table 10 of
+  #cite("ZKSPARQL-ZKVM")). If the credential fails #zreq("ZKVM-9") or #zreq("ZKVM-21"), or
+  exceeds a capacity of Table 9 of that document, raise `PROOF_CREATION_ERROR`.
++ Let $T$ be the authorization table that step 3 of `Commit` reads from `policy`, with the
+  rows in ascending order of their verification method IRIs. If the credential records
+  and $T$ fail one of G3 to G5, G7, G8 and G10 of #zreq("ZKVM-24"), or an issuer
+  signature fails the rule of the suite (G6), raise `PROOF_CREATION_ERROR`.
++ Evaluate the query of `request` over the graph of the dataset text of $C$, within the
+  evaluation limits of `entry`, with the evaluation of the measured software of the
+  approved enclave image of `entry`, run on the holder service (#rref("TEE-5")). If a case
+  of #zreq("ZKVM-7") applies, or the result has no canonical result
+  (#msec("sec-alg-create"), step 8), raise `RESULT_NOT_PROVABLE_ERROR`. If the evaluation
+  fails for another reason, raise `PROOF_CREATION_ERROR`.
++ Let $r$ be the canonical result of the answer in normal form (#zreq("ZKVM-32")). Let $k$
+  be `Commit(request, entry, policy, mode, C, salt)`, and absent when `Commit` fails.
++ Return $r$, with $k$ where there is one.
 
 `Run`. Inputs: `entry`\; a guest input. Output: a journal with an attestation document\; a
 refusal with its status (#rref("TEE-14"))\; or a failure.
@@ -763,60 +809,27 @@ refusal with its status (#rref("TEE-14"))\; or a failure.
 The encoding of the guest input on the local channel is a matter between a prover and the
 enclave program that it runs, and stays outside this document.
 
-`Evaluate`. Inputs: `request`\; `entry`\; `policy` (the resolved policy of step 5 of
-Create)\; `mode`\; the witness, which is the credentials of $C$ with their credential
-graphs, proof configurations, issuer records and issuer signatures, and the salt. Output:
-the bytes of a canonical result, with $k$ or with the mark #emph[mismatch]\; or an error.
-
-+ If `mode` is other than hidden, or `Supports` or `EstablishKey` fails for `request` and
-  `entry`, raise `PROOF_CREATION_ERROR`.
-+ Let $k$ be `Commit(request, entry, policy, mode, C, salt)`. The call is a #emph[trial]
-  when `Commit` fails, or `request` has `inputCommitment` and $k$ differs from it. A trial
-  serves to find the outcome of step 8 of Create alone. It replaces a salt for which
-  `Commit` failed by a salt drawn as #zreq("ZKVM-28") states, and lets $k'$ be `Commit`
-  with the salt of the trial.
-+ For each credential of $C$ in order, form its credential record (Table 10 of
-  #cite("ZKSPARQL-ZKVM")). If the credential fails #zreq("ZKVM-9") or #zreq("ZKVM-21"), or
-  exceeds a capacity of Table 9 of that document, raise `PROOF_CREATION_ERROR`.
-+ Form the guest input from the guest request of `request`, `entry`, hidden mode and the
-  authorization table that step 3 of `Commit` reads from `policy`, with the rows in ascending order of their verification
-  method IRIs\; the credential records in the order of $C$\; and the salt. In a trial the
-  guest request has $k'$ as its agreed dataset commitment where `request` has one, and
-  the salt is that of the trial. If forming the input fails, or the input fails
-  #zreq("ZKVM-18"), raise `PROOF_CREATION_ERROR`.
-+ Call `Run`. On a refusal of the status not provable, raise `RESULT_NOT_PROVABLE_ERROR`.
-  On a failure or a refusal of the status rejected, raise `PROOF_CREATION_ERROR`.
-+ Let $J$ be the journal of the answer and $r$ `DecodeResult` of its result member. If that
-  fails, $r$ is outside normal form, or the dataset commitment of $J$ differs from $k$, in
-  a trial from $k'$, raise `PROOF_CREATION_ERROR`.
-+ Return $r$ with $k$, or in a trial $r$ with the mark mismatch.
-
-Create applies the remaining tests of its step 8 to $r$. A prover that holds the software
-of the approved image can obtain $J$ in step 5 by running that software outside an
-enclave, which gives the same journal and no document. The document of a trial is
-discarded: its journal names a guest request that differs from the one of every
-statement for `request`.
-
 `Prove`. Inputs: `request`\; `entry`\; the statement $x$\; the witness of `Evaluate`.
 Output: a method proof\; a refusal, for which #msec("sec-alg-create") raises
 `RESULT_NOT_PROVABLE_ERROR`\; or a failure, for which it raises `PROOF_CREATION_ERROR`.
 
-+ If `x.signatureMode` is other than hidden, fail. Form the guest input by steps 1, 3 and
-  4 of `Evaluate`, with `x.policy` as the policy. If a step raises an error, fail.
-+ Take the answer of the call of `Run` by which `Evaluate` obtained `x.result` for this
-  guest input, where the prover kept one, and otherwise call `Run`. On a refusal of the
-  status not provable, refuse. On a failure or a refusal of the status rejected, fail.
++ If `x.signatureMode` is other than hidden, fail. Apply steps 1 to 3 of `Evaluate` with
+  `x.policy` as the policy. If a step raises an error, fail.
++ Form the guest input from the guest request of `request`, `entry`, hidden mode and $T$\;
+  the credential records in the order of $C$\; and the salt. If that fails, or the input
+  fails #zreq("ZKVM-18"), fail.
++ Call `Run`. On a refusal of the status not provable, refuse. On a failure or a refusal
+  of the status rejected, fail.
 + If the journal of the answer differs from the expected journal of `request`, `entry` and
   $x$, fail.
-+ Run `Verify` for `request`, `entry`, $x$ and the document of the answer, with the
-  prover's clock in the place of the verifier's. If it fails for an answer that the
-  prover kept from `Evaluate`, call `Run`, apply the tests of steps 2 and 3 to the new
-  answer, and repeat this step. If it fails for an answer of a call of `Run` of this
-  operation, fail.
++ Read the prover's clock: its value $n$ is the #emph[return time]. Run `Verify` for
+  `request`, `entry`, $x$ and the document of the answer, with $n$ as `now`. If it fails
+  for the first answer of this operation, repeat steps 3 to 5 once. If it fails for the
+  second answer, fail.
 + Return the bytes of the document.
 
-Step 4 replaces a document that aged past `maxAge`, or whose certificates ended their
-validity, while the holder decided on the release.
+The repetition in step 5 replaces a document that left the interval of step 6 of `Verify`,
+or whose certificates ended their validity, between its creation and the return time.
 
 == The conditions on an enclave program <sec-tee-relation>
 
@@ -835,15 +848,20 @@ each guest input that it receives.
 For a guest input whose query passes #zreq("ZKVM-4"), an enclave program #strong[MUST]
 decide its answer in three steps, in this order.
 
-+ If a condition among G1 to G10 fails, or the suite or the signature mode is another
-  than this requirement names, it answers with a refusal of the status #emph[rejected].
++ It tests G1 to G5, G7, G8 and G10, the suite and the signature mode that this
+  requirement names, and each issuer signature by the rule of the suite (G6). It computes
+  the value $k$ of #zreq("ZKVM-22") for $C$, the salt and the values of the guest request,
+  and compares $k$ with the agreed dataset commitment where the guest request has one. If
+  a test fails or the two differ, it answers with a refusal of the status
+  #emph[rejected].
 + If a case of #zreq("ZKVM-7") applies, or the result of the query has no canonical
   result, which holds for an empty CONSTRUCT result and for every other CONSTRUCT result
   that `resultGraph` cannot carry (#msec("sec-alg-create"), step 8), it answers with a
   refusal of the status #emph[not provable].
-+ Otherwise it forms the journal $J$ of G12, calls `Attest`, and answers with $J$ and the
-  document that the call returns, or with a refusal of the status rejected when the call
-  fails.
++ In every other case it forms the journal $J$ of G12 with $k$ as the dataset commitment
+  and with an empty list of signed messages, which gives G6 and G9 for $J$. It calls
+  `Attest`, and answers with $J$ and the document that the call returns, or with a
+  refusal of the status rejected when the call fails.
 
 #rid("TEE-15")
 An enclave program #strong[MUST] keep inside the enclave every value that it derives from
@@ -853,12 +871,13 @@ two values of #rref("TEE-14"). Its answer #strong[MUST] consist of the journal a
 document, or of a refusal with its status alone. On `aws-nitro` the call of `Attest`
 #strong[MUST] leave the field `public_key` absent.
 
-`Evaluate`, `Prove` and `Verify` test #zreq("ZKVM-4") before they rely on an enclave
-program, so no accepted method proof depends on the answer of an enclave program for
-another query. Steps 1 and 2 precede every call of `Attest`, so a refused case yields no
-document. #rref("TEE-14") gives every document that the measured software of a conforming
-image obtains a user data that is the statement digest of a journal for which the
-conditions held, which is what the soundness argument uses (@sec-tee-soundness).
+`Prove` and `Verify` test #zreq("ZKVM-4") before they rely on an enclave program, so no
+accepted method proof depends on the answer of an enclave program for another query. For
+a query that passes #zreq("ZKVM-4"), steps 1 and 2 precede the call of `Attest`, so a
+refused case yields no document. #rref("TEE-14") gives every document that the measured
+software of a conforming image obtains a user data that is the statement digest of a
+journal for which the conditions held, which is what the soundness argument uses
+(@sec-tee-soundness).
 
 == Platform aws-nitro <sec-tee-nitro>
 
@@ -866,10 +885,14 @@ This section defines the seven functions of @sec-tee-platforms for `aws-nitro`, 
 attestation document that #cite("NITRO-ENCLAVES") and #cite("NITRO-NSM") describe.
 `Attest` is the attestation request of the Nitro Secure Module. The local channel is a
 socket connection between a parent instance and its enclave, which the hypervisor carries
-(a vsock connection). The command `nitro-cli run-enclave` starts an enclave: in debug
-mode with its option `--debug-mode` or `--attach-console`, which make the console of the
-enclave available to the parent instance, and in production mode otherwise. The
-authenticated fields are the protected header and the payload.
+(a vsock connection). The command `nitro-cli run-enclave` starts an enclave with the
+settings of its command line and of the JSON file that its option `--config` names
+#cite("NITRO-ENCLAVES"). The enclave is in debug mode when the effective settings turn on
+`debug_mode` or `attach_console`, which the options `--debug-mode` and `--attach-console`
+do as well, and in production mode when both are off. In debug mode the parent instance
+reads the console output of the enclave, which holds what the software of the enclave
+prints, and the documents of the enclave report PCRs of zero bytes in the place of its
+measurements. The authenticated fields are the protected header and the payload.
 
 #rid("TEE-16")
 `Parse(bytes)` #strong[MUST] return a document only when all of N1 to N4 hold, and a
@@ -887,9 +910,11 @@ failure otherwise.
   map. Each of its keys is a text string and a name of Table 6, each name occurs at most
   once, each required name occurs, and each value is as Table 6 states.
 
-N2 and N3 are the header profile of the platform #cite("NITRO-NSM"). Under it each header
-map has unique labels and no `crit` parameter, which are the two header rules of
-#cite("RFC9052"), section 3, that bear on verification.
+N2 and N3 are the header profile of this method. The two map shapes are those of the
+documents that the platform produces #cite("NITRO-VALIDATION"). As a consequence of the
+profile each header map has unique labels, which #cite("RFC9052"), section 3, requires,
+and has no `crit` parameter, so the processing of section 3.1 of that document has no
+case.
 
 #table(
   columns: (1.5fr, 0.9fr, 3.6fr),
@@ -902,7 +927,7 @@ map has unique labels and no `crit` parameter, which are the two header rules of
     32, the index of a PCR, and occurs once. Each value is a byte string of 32, 48 or 64
     bytes.],
   [`certificate`], [required], [A byte string of 1 to 1024 bytes: the DER encoding of the
-    X.509 certificate of the key that signed the document, the #dfn[signer certificate].],
+    signer certificate, an X.509 certificate.],
   [`cabundle`], [required], [An array of 1 to 8 byte strings, each of 1 to 1024 bytes: DER
     encodings of X.509 certificates. The first is a copy of the vendor root certificate,
     and the others are certificates of the vendor's certification authorities.],
@@ -915,9 +940,9 @@ Table 6: the payload of an attestation document of `aws-nitro`, with the limits 
 method.
 
 `Measure(doc)` is the value of the entry of `pcrs` with the index 0, and a failure for a
-document without that entry. `Debug(doc)` is true when every byte of that value is zero: an
-enclave in debug mode has PCRs of zero bytes #cite("NITRO-ENCLAVES"). Table 7 lists the
-PCRs to which the platform gives a meaning.
+document without that entry. `Debug(doc)` is true when every byte of that value is zero,
+the value that the platform reports for an enclave in debug mode #cite("NITRO-ENCLAVES").
+Table 7 lists the PCRs to which the platform gives a meaning.
 
 #table(
   columns: (0.6fr, 4fr),
@@ -929,10 +954,13 @@ PCRs to which the platform gives a meaning.
     instance uses when it calls AWS services.],
   [4], [The instance ID of the parent instance: the identifier that AWS gives the
     instance.],
+  [6], [The enclave image file through its defined extent, metadata included, for a file
+    that sets its `PCIE` flag #cite("NITRO-EIF").],
   [8], [The signing certificate of the enclave image file, for a signed file.],
 )
 
-Table 7: the PCRs of `aws-nitro` #cite("NITRO-ENCLAVES"). This method reads PCR0.
+Table 7: the PCRs of `aws-nitro` #cite("NITRO-ENCLAVES") #cite("NITRO-EIF"). This method
+reads PCR0.
 
 #rid("TEE-17")
 `Chain(doc, now)` #strong[MUST] return ok only when all of C1 to C6 hold, and a failure
@@ -1010,9 +1038,8 @@ of #msec("sec-alg-verify") returns at that moment, in milliseconds since
 + Let $J$ be the expected journal of `request`, `entry` and $x$ (#rref("TEE-13")). If its
   computation fails, fail.
 + Let `doc` be `Parse` of the method proof. If `Parse` or `Chain(doc, now)` fails, fail.
-+ If `Time(doc)` is less than `now` − `parameters.maxAge` or greater than `now` + 60000,
-  fail. The accepted times are the interval from `now` − `maxAge` to `now` + 60000, the
-  two ends included.
++ If `Time(doc)` lies outside the interval from `now` − `parameters.maxAge` to `now` +
+  60000, the two ends included, fail.
 + If `Measure(doc)` fails, `Debug(doc)` is true, or `Measure(doc)` differs from
   `entry.verificationKey`, fail.
 + If `UserData(doc)` is absent or differs from $D(J)$ (#rref("TEE-10")), fail.
@@ -1029,6 +1056,13 @@ and `now` from the clock of the verifier component. The method assumes that both
 UTC. The 60000 milliseconds admit a verifier clock that is behind the clock of the module
 by up to that amount\; a verifier clock that is ahead shortens the accepted age by its
 lead.
+
+A failure that depends on `now` is of two kinds. A document older than `maxAge`, or with a
+certificate past the end of its validity, fails at every later time. A document dated
+more than 60000 milliseconds ahead of `now`, or with a certificate before the start of
+its validity, can pass a later run of `Verify` on the same input. Both kinds end in
+`METHOD_PROOF_ERROR`, which the retry rule of #msec("sec-error-types") counts among the
+errors that recur for the same input (Issue 6).
 
 A document passes `Verify` again, for the same request, entry and statement, while its age
 is within `maxAge` and the pinned root and the certificates of its path are within their
@@ -1072,16 +1106,16 @@ first two exceptions are those of A1.
 
 + `Verify` returned ok, so the method proof parses to a document for which `Chain` returns
   ok, whose time lies in the interval of step 6, which has the measurement of the entry
-  and comes from production mode (step 7), and which carries $D(J)$ for the expected
+  and for which `Debug` returns false (step 7), and which carries $D(J)$ for the expected
   journal $J$ and the nonce $h$ (steps 8 and 9). Assurance: tested, by conformance tests
   against a chain made for the tests, for the checks that @sec-tee-vectors lists\; assumed
   for the others, among them the profile of N2 and N3, and the comparisons of steps 8 and
   9 on the digest of #rref("TEE-10") and on the expected journal of the documents of
   #cite("ZKSPARQL-ANSWERS") (Issue 2).
-+ By A1, outside its two exceptions, and by A2, an enclave that the platform started in
-  production mode from an enclave image file with the measurement of the entry called
-  `Attest` with the user data $D(J)$ and the document nonce $h$. Assurance: assumed
-  (Issue 1).
++ By A3 the document comes from an enclave outside debug mode. By A1, outside its two
+  exceptions, and by A2, an enclave that the platform started in production mode from an
+  enclave image file with the measurement of the entry called `Attest` with the user data
+  $D(J)$ and the document nonce $h$. Assurance: assumed (Issue 1).
 + By the measurement assumption, that call belongs to one guest input and one journal $J'$
   for which the conditions of #rref("TEE-14") hold, with $D(J')$ as the user data. The
   preimage of $D$ is the tag followed by the journal, so $D(J') = D(J)$ gives $J' = J$
@@ -1103,42 +1137,46 @@ Every step is assumed in whole or in part, so the property is conditional on eac
 
 Completeness (#mreq("VCQ-STM-2")). Take a request and an entry for which `Supports` and
 `EstablishKey` return ok at both parties, hidden mode, and a witness whose credentials
-pass #zreq("ZKVM-9"), #zreq("ZKVM-21"), `Order` and the limits, outside the cases of
-#zreq("ZKVM-7") and with a result that has a canonical result. On the premises T1 to T4,
-`Evaluate` returns the result, `Prove` returns a method proof that `Verify` accepts, and
-Create Answer Presentation with these values produces a presentation that Verify Answer
-Presentation accepts on the premises of #mreq("VCQ-STM-2").
+pass `Order` (#rref("TEE-21")) and the limits, outside the cases of #zreq("ZKVM-7") and
+with a result that has a canonical result. On the premises T1 to T4, `Evaluate` returns
+the result, `Prove` returns a method proof that `Verify` accepts, and Create Answer
+Presentation with these values produces a presentation that Verify Answer Presentation
+accepts on the premises of #mreq("VCQ-STM-2"). In T1 to T4, `doc` is the document that
+`Prove` returns, after any repetition of its step 5.
 
-/ T1, run: The enclave answers within the prover's bound on a run, and `Attest` succeeds.
-/ T2, clocks: The prover's clock at step 4 of `Prove`, and the verifier's clock at the
-  start of `Verify`, are each at most 60000 milliseconds behind the clock of the attesting
-  module.
-/ T3, age: The verifier's `Verify` starts at most `maxAge` after `Time(doc)`. The span
-  holds the transport of the presentation and the steps of the verifier service before
-  `Verify`.
-/ T4, certificates: The pinned root and every certificate of the path of the document are
-  valid at `Time(doc)`, at step 4 of `Prove` and at the start of the verifier's `Verify`.
-  A signer certificate can end its validity while the document is within `maxAge`.
+/ T1, run: The enclave answers within the prover's bound on a run, and the call of
+  `Attest` that produces `doc` succeeds.
+/ T2, prover's check: For the return time $n$ of `Prove`, the difference $n$ −
+  `Time(doc)` is at least −60000 and at most `maxAge`.
+/ T3, verifier's check: The value `now` of the verifier's `Verify` satisfies the same two
+  bounds. The span from `Time(doc)` to `now` holds the transport of the presentation and
+  the steps of the verifier service before `Verify`.
+/ T4, certificates: The pinned root and every certificate of the path of `doc` are valid
+  at `Time(doc)`, at the return time and at the `now` of the verifier's `Verify`. A
+  signer certificate can end its validity while the document is within `maxAge`.
 
-Under T1 a conforming enclave program finds the conditions of #rref("TEE-14") true for the
-guest input of `Evaluate` and answers with a journal and a document. That journal is the
-expected journal of the statement which Create builds from the result and $k$, so steps 8
-and 9 of `Verify` pass, and step 7 passes for an enclave of #rref("TEE-12"). Step 4 of
-`Prove` replaces a document that fails the prover's own check, which covers the time that
-the holder takes to approve\; T2 to T4 then carry steps 5 and 6 at the verifier. `Order`
-excludes a credential whose signature its cryptosuite accepts and #zreq("ZKVM-29")
-refuses, a declared limit of the method. Assurance: assumed (Issue 6). The conformance
-tests cover a round trip on the implementation's own request structure\; none covers the
-operations on the documents of #cite("ZKSPARQL-ANSWERS") (Issue 2).
+`Evaluate` computes the result that a conforming enclave program computes
+(#rref("TEE-5")), so under T1 the enclave of `Prove` finds the conditions of
+#rref("TEE-14") true and answers with a document and with the expected journal of the
+statement that Create builds from the result and $k$. Steps 8 and 9 of `Verify` thus
+pass, and step 7 passes for an enclave of #rref("TEE-12"). T2 and T4 carry step 5 of
+`Prove`, and T3 and T4 carry steps 5 and 6 of `Verify` at the verifier. `Order` excludes
+a credential that its cryptosuite accepts and #zreq("ZKVM-9"), #zreq("ZKVM-21") or
+#zreq("ZKVM-29") refuses, a declared limit of the method. Assurance: assumed (Issue 6).
+The conformance tests cover a round trip on the implementation's own request structure\;
+none covers the operations on the documents of #cite("ZKSPARQL-ANSWERS") (Issue 2).
 
 #issue(1)[
   Steps 2 and 3 of the soundness argument rest on the platform vendor and on the
   operator's approval. No published proof covers the isolation of an enclave, the vendor's
   handling of its keys or the absence of side channels, the enclave program has had no
   audit against #rref("TEE-14") and #rref("TEE-15"), and no error bound is derived
-  (#mreq("VCQ-STM-1")). An independent evaluation of the platform, an audit of the
-  measured software of an approved enclave image, and a reviewed bound that adds the
-  advantages against ECDSA over P-384, SHA-256 and the signature scheme of the suite
+  (#mreq("VCQ-STM-1")). A3 rests on the vendor's description of debug mode, since the
+  fixture test with a PCR0 of zero bytes exercises step 7 of `Verify` and no debug launch
+  of the platform. A4 rests on the vendor for the publication of the root and for
+  verification without interaction. An independent evaluation of the platform, an audit
+  of the measured software of an approved enclave image, and a reviewed bound that adds
+  the advantages against ECDSA over P-384, SHA-256 and the signature scheme of the suite
   close this issue.
 ]
 
@@ -1152,11 +1190,17 @@ operations on the documents of #cite("ZKSPARQL-ANSWERS") (Issue 2).
 
 #issue(6)[
   The premises T2 to T4 are outside the list of #mreq("VCQ-STM-2"): a request within its
-  validity window can outlive `maxAge` or a certificate of the path, and then `Verify`
-  fails for a presentation that meets every premise of that requirement. Completeness in
-  the sense of #mreq("VCQ-STM-2") is therefore open, and the argument above has no review.
-  The issue closes when #cite("ZKSPARQL-ANSWERS") admits premises of a method on the age
-  and the validity of its evidence, and the argument has a review.
+  validity window can outlive `maxAge` or a certificate of the path, and a clock can read
+  outside the bounds of T2 or T3. `Prove` or `Verify` then fails for a presentation that
+  meets every premise of that requirement. Completeness in the sense of
+  #mreq("VCQ-STM-2") is therefore open, and the argument above has no review. The retry
+  rule of #msec("sec-error-types") is in conflict with step 6 of `Verify` as well: a
+  document dated ahead of the accepted interval ends in `METHOD_PROOF_ERROR` and can pass
+  later on the same input, which that rule allows for two other error types alone, while
+  an expired document fails again, as the rule states. The issue closes when
+  #cite("ZKSPARQL-ANSWERS") admits premises of a method on the clocks, the age and the
+  validity of its evidence, its retry rule covers a failure that depends on the time of
+  method verification, and the argument has a review.
 ]
 
 Issuer attribution is as #zsec("sec-zkvm-soundness") describes it for listed keys: a
@@ -1205,14 +1249,15 @@ and leaves the converse open.
 
 Freshness has two sources. The challenge of the request, whose single use is a duty of the
 verifier service (#msec("sec-sec-replay")), bounds the number of acceptances. The time of
-the document bounds its age: step 6 of `Verify` accepts a document created from `maxAge`
-before `now` to 60000 milliseconds after it, on A5 and on the clocks of @sec-tee-verify,
-whatever the validity window of the request.
+the document bounds its age by the interval of step 6 of `Verify`, on A5 and on the
+clocks of @sec-tee-verify, whatever the validity window of the request.
 
-Possession. A document with the nonce $h$ was created after the request existed, short of
-a guess of $h$. Under A1 and the measurement assumption it shows that the measured
-software of the approved image processed a witness for this request: credentials and a
-salt for which G1 to G12 hold. The time of the document dates its creation. The receipt
+Possession. Take a presentation that Verify Answer Presentation accepts for the stored
+request. Steps 2 to 5 of the soundness argument, with their exceptions, give a guest input
+that has the guest request of the statement and holds a witness for it, credentials and a
+salt for which G1 to G12 hold: the measured software of the approved image processed that
+witness. The document nonce is $h$, so the call of `Attest` came after the request
+existed, short of a guess of $h$. The time of the document dates its creation. The receipt
 of the credentials has no date in the authenticated fields, and #rref("TEE-14") sets no
 time between receipt, evaluation and the call of `Attest`, so the claim has no bound on
 when the program received the credentials or last held them. The party that sent the
@@ -1238,11 +1283,13 @@ A verifier that took a measurement of a holder's choosing would accept the docum
 program of that holder's choosing, such as one that attests the expected journal for
 credentials that no issuer signed. A measurement identifies the measured software of an
 image, so the parties of an exchange use the measurement of one published image, or each
-takes it from a build of its own (#rref("TEE-11")). A verifier that replaces an approved
-image sends requests with the new measurement\; documents of the old image then fail step
-7 of `Verify`. The pinned root is configuration of the verifier component, checked against
-its published digest (#rref("TEE-18")). The copy of the root that a document carries in
-`cabundle` serves the comparison of C1 alone.
+takes it from a build of its own (#rref("TEE-11")). When the replacement of an approved
+image changes PCR0, the verifier sends requests with the new measurement, and documents
+of the old image then fail step 7 of `Verify`. A replacement that changes the signature
+of the file alone keeps PCR0, and documents of the old file still pass that step. The
+pinned root is configuration of the verifier component, checked against its published
+digest (#rref("TEE-18")). The copy of the root that a document carries in `cabundle` is
+compared with the pinned root (C1) and tested as an authority (C3).
 
 == Cryptographic agility and lifetime <sec-tee-agility>
 
@@ -1278,6 +1325,14 @@ breaks.
     unforgeability of ECDSA over P-384 for every key of the chain, and the secrecy of the
     vendor's private keys], [Assumed (Issue 1).], [Fails: #cite("SHOR") computes the
     private key of every certificate of the chain from its public key.],
+  [Debug indicator (A3): the platform reports PCRs of zero bytes for every enclave in
+    debug mode], [Assumed (Issue 1), on the vendor's description of debug mode.], [As for
+    the classical adversary: the property uses no computational assumption.],
+  [Published root (A4): the vendor's publication of the root certificate and its digest,
+    and verification without interaction and without a secret], [Tested for the
+    comparison of the embedded root with the published digest (@sec-tee-vectors). Assumed
+    (Issue 1) for the publication and for verification without interaction.], [As for the
+    classical adversary. The signatures below the root fail with the first row.],
   [Integrity of the run, and confidentiality of the memory of the enclave towards the
     parent instance and the other tenants of the machine: the isolation of the enclave by
     hardware and hypervisor], [Assumed (Issue 1), side channels included in the
@@ -1300,11 +1355,12 @@ breaks.
     (Issue 5).], [Assumed (Issue 5), with a lower margin #cite("BHT")\; no bound is
     derived. The link from the document to its signer fails with the first row.],
   [Hiding of the credentials from the verifier: the approved enclave program
-    (#rref("TEE-15")), and for the dataset commitment the salt, with SHA-256 as a random
-    function], [Assumed (Issue 7) for a salt of the holder's choosing. An agreed salt hides
-    from a party that lacks it\; a party that has it tests candidate credentials.], [As
-    for the classical adversary, with a lower margin #cite("GROVER"), also for a recorded
-    presentation.],
+    (#rref("TEE-15")), and for the dataset commitment a secret salt drawn as
+    #zreq("ZKVM-28") states, with SHA-256 as a random function], [Assumed (Issue 7) for a
+    salt that the holder draws, and for an agreed salt that its author drew from the same
+    distribution and keeps secret. A party that has an agreed salt, or can guess it,
+    tests candidate credentials.], [As for the classical adversary, with a lower margin
+    #cite("GROVER"), also for a recorded presentation.],
   [Absence of a link between two presentations of one credential through their dataset
     commitments, for new secret salts (@sec-tee-link). The result and the fields of the
     document are disclosed and link as that section states], [Assumed (Issue 8), on the
@@ -1344,8 +1400,9 @@ learns the attestation document, in the clear:
   instance ID of the parent instance #cite("NITRO-ENCLAVES")\;
 - `timestamp`, the time of creation of the document to the millisecond\;
 - every PCR that the attesting module reports: with those of Table 7, digests of the
-  software of the enclave, of the IAM role and of the instance ID of the parent instance
-  and, for a signed image file, of its signing certificate\;
+  software of the enclave, of the IAM role and of the instance ID of the parent instance,
+  for an image file with the `PCIE` flag of the file with its metadata, and for a signed
+  image file of its signing certificate\;
 - `certificate`, the signer certificate, which the platform issues for a short time
   #cite("NITRO-VALIDATION"), and the certificates of `cabundle`: the copy of the vendor root
   certificate and the vendor's certification authorities between the root and the signer\;
@@ -1365,22 +1422,29 @@ isolated, the holder controls the parent instance and the local channel
 (#rref("TEE-20")), and the dataset commitment hides its inputs. The exceptions are those
 of #zsec("sec-zkvm-hiding"): the row, when the authorization table has one\; the salt of
 an agreed dataset commitment that the verifier knows\; and, with that salt, whether a
-guessed set of credentials is the committed one. The status of a refusal tells the holder
-service which of the two kinds of #rref("TEE-14") applied. The result reveals what the query selects, so a verifier who writes the query
-decides how much it learns (#msec("sec-priv-exposed")).
+guessed set of credentials is the committed one. An agreed salt hides as a salt of the
+holder does when it is secret and drawn from the distribution of #zreq("ZKVM-28"): a
+verifier that can guess the salt, such as one of a few known values, tests a guessed set
+of credentials under each guess. The status of a refusal tells the holder service which
+of the two kinds of #rref("TEE-14") applied. The result reveals what the query selects,
+so a verifier who writes the query decides how much it learns
+(#msec("sec-priv-exposed")).
 
 #issue(7)[
   The hiding claims are assumed. No audit covers an enclave program against
   #rref("TEE-15"), no published analysis covers the isolation of an enclave, side channels
   included, and the hiding of the dataset commitment treats SHA-256 as a random function
-  without an analysis of the commitment. An audit of the measured software of an approved
-  image, an independent evaluation of the platform and a reviewed argument for the
-  commitment close this issue.
+  without an analysis of the commitment. For an agreed salt the claim has a further
+  premise, a secret salt of the distribution of #zreq("ZKVM-28"), of which the method
+  tests the length and the presence of a nonzero byte alone. An audit of the measured
+  software of an approved image, an independent evaluation of the platform and a reviewed
+  argument for the commitment, with a rule for the generation of an agreed salt, close
+  this issue.
 ]
 
 == Linkability <sec-tee-link>
 
-The fields of the document recur at five levels, whatever the salt.
+The fields of the document recur at six levels, whatever the salt.
 
 - The enclave. `module_id` recurs across the presentations that one enclave produces. The
   signer certificate recurs across those that fall within the time for which the platform
@@ -1391,6 +1455,8 @@ The fields of the document recur at five levels, whatever the salt.
 - The role. PCR3 recurs across the parent instances that have one IAM role.
 - The signer of the image. PCR8 recurs across the image files that one certificate signed,
   whatever software they hold.
+- The image file. PCR6, where a document reports it, recurs across the enclaves of one
+  file, and tells apart two files that have one PCR0.
 - The image. PCR0, PCR1 and PCR2 recur for every holder that uses the approved image.
 
 No field names the holder. A holder is told apart from others as far as an enclave, a
@@ -1423,7 +1489,7 @@ leave these two.
 
 The parent instance receives the guest input before the enclave does, in the clear, so
 whoever controls the parent instance reads the credentials, the issuer signatures and the
-salt, in `Evaluate` as in `Prove`. #rref("TEE-20") therefore has the holder service
+salt of every call of `Prove`. #rref("TEE-20") therefore has the holder service
 operate or control the parent instance and the channel: the holder then discloses the
 guest input to its own instance and to the enclave, and relies on the vendor for the
 isolation of both. An enclave service of another party would read what
@@ -1456,8 +1522,11 @@ This section is non-normative.
   test clock at which the document verifies, because such a document passes `Verify` for
   a limited time. One negative vector is planned per failing step of `Verify`, per
   condition N1 to N4 and C1 to C6, per case of #zreq("ZKVM-7"), per limit of Table 6, and
-  for a request that fails step 8 of Create while its commitment differs from the agreed
-  one (@sec-tee-prove).
+  for a call of `Attest` that fails in `Prove`. Three more cover the order of steps 8 and
+  9 of Create (@sec-tee-prove): a commitment that differs from the agreed one with a
+  result over `maxResultSize`, for which step 8 raises its error\; the same with a result
+  within `maxResultSize`, for which step 9 raises its error\; and an agreed salt of 32
+  zero bytes with a query that step 8 refuses.
 ]
 
 The conformance tests of revision `c2ef9d4` are in `proof-methods/tee/tests/tee.rs`. They
@@ -1539,7 +1608,7 @@ Table 11 assigns each requirement to the classes of products that it binds: E (e
   table.header[Classes][Requirements `TEE-<n>`, by $n$],
   [E], [7, 8],
   [MP, P, V], [9],
-  [P], [1, 12, 20],
+  [P], [1, 12, 20, 21],
   [V], [18, 19],
   [EP], [14, 15],
   [P, V], [2, 3, 4, 6, 11, 13, 16, 17],
@@ -1567,8 +1636,9 @@ This section is non-normative.
   ("NITRO-EIF", [Amazon Web Services. #emph[AWS Nitro Enclaves Image Format], section "EIF
     Measurements". https://github.com/aws/aws-nitro-enclaves-image-format.]),
   ("NITRO-ENCLAVES", [Amazon Web Services. #emph[AWS Nitro Enclaves User Guide], sections
-    "Cryptographic attestation", "Verifying the root of trust" and "Nitro Enclaves
-    concepts". https://docs.aws.amazon.com/enclaves/latest/user/.]),
+    "Cryptographic attestation", "Verifying the root of trust", "Nitro Enclaves concepts",
+    "nitro-cli run-enclave" and "nitro-cli console".
+    https://docs.aws.amazon.com/enclaves/latest/user/.]),
   ("NITRO-NSM", [Amazon Web Services. #emph[AWS Nitro Enclaves NSM API], document
     "Attestation process".
     https://github.com/aws/aws-nitro-enclaves-nsm-api/blob/main/docs/attestation_process.md.]),
@@ -1603,7 +1673,8 @@ This section is non-normative.
 == Informative references <sec-tee-refs-informative>
 
 #references((
-  ("AMD-SNP", [AMD. The specification of the SEV-SNP attestation report, Table 23.
+  ("AMD-SNP", [AMD. #emph[SEV Secure Nested Paging Firmware ABI Specification],
+    publication 56860, revision 1.60, Table 27, the attestation report.
     https://docs.amd.com/api/khub/documents/NJQrpYY7KZGtlxDEdBGtzA/content.]),
   ("AWS-KMS-NITRO", [Amazon Web Services. #emph[AWS Key Management Service Developer Guide],
     section "Monitoring requests for Nitro enclaves".
@@ -1618,6 +1689,9 @@ This section is non-normative.
   ("INTEL-TDX", [Intel. #emph[TDX Migration TD Design Guide], revision 0.9.2, Figure 4-3,
     the layout of a TD quote.
     https://cdrdv2-public.intel.com/733580/TDX%20Migration%20TD%20Design%20Guide%20Rev%200.9.2.pdf.]),
+  ("INTEL-TDVF", [Intel. #emph[TDX Virtual Firmware Design Guide], revision 004, section
+    8.1, the measurement of a TD.
+    https://cdrdv2-public.intel.com/733585/tdx-virtual-firmware-design-guide-rev-004-20231206.pdf.]),
   ("NITRO-VALIDATION", [Amazon Web Services. Validating attestation documents produced by
     AWS Nitro Enclaves. #emph[AWS Compute Blog].
     https://aws.amazon.com/blogs/compute/validating-attestation-documents-produced-by-aws-nitro-enclaves/.]),
