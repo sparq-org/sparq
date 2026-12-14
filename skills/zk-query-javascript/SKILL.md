@@ -86,6 +86,11 @@ must equal `trustedIssuers`. Rust derives its canonical authorization root and
 membership paths. Signed graphs must include a VerifiableCredential root and
 issuer IRI, and the proof configuration must name the authorized verification
 method. Issuance preserves the supplied graph; it adds no envelope properties.
+Pass credentials in presentation order with distinct signed messages.
+In FILTER, membership and released bindings, a language-tagged literal compares
+unequal to a plain string or a well-typed number. For two distinct literal terms,
+an ill-typed literal or an unsupported datatype causes an expression error.
+Repeated messages cause `CREDENTIAL_NOT_ADMITTED_ERROR` in either signature mode.
 Default graph patterns read the merged credential claims. In issuer-scoped
 queries, join the credential graph label to an assertion in the reserved graph.
 
@@ -99,10 +104,15 @@ SELECT ?s WHERE {
 
 `GRAPH ?g` ranges over each credential graph and `vcq:verifiedIssuers`. The Node
 package accepts catalogued plan shapes. For EXISTS and NOT EXISTS, the compiler
-refuses a subquery that uses an outer variable and omits it from its projection,
-or an OPTIONAL right operand that uses an outer variable.
-Optional
-`credentialQuadBounds` sets ordered slot limits. Request validity uses
+applies captured bindings before subquery projection and on both sides of OPTIONAL.
+Unordered slices inside these bodies require a cardinality-only consumer.
+The compiler refuses slices and SAMPLE/MIN/MAX that can choose a binding
+captured by FILTER, BIND or an OPTIONAL condition. A LIMIT 1 on an outer
+OPTIONAL that supplies only unrelated columns can preserve the captured
+bindings and row count. The compiler checks the condition and later captures
+together. A join on a captured group key can return an unrelated MAX.
+REDUCED keeps duplicate rows in subqueries and before LIMIT or OFFSET.
+Optional `credentialQuadBounds` sets ordered slot limits. Request validity uses
 `notBefore` and `notAfter` in Unix seconds, defaulting to creation and an hour
 later. `maxResultSize` defaults to the table bound; `maxPresentationBytes` defaults
 to sixteen mebibytes. `inputCommitment` names an agreed salted dataset commitment.

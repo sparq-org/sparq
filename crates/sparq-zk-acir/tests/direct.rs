@@ -59,6 +59,69 @@ fn typed(lex: &str, ty: &str) -> String {
     format!(r#""{lex}"^^<http://www.w3.org/2001/XMLSchema#{ty}>"#)
 }
 
+fn literal_filter_cases() -> impl Iterator<Item = (Fixture, bool)> {
+    [
+        ("?x != 1", true),
+        ("?x NOT IN (2)", true),
+        ("!(?x = 'a')", true),
+        ("!(?x IN (1, 'a'))", true),
+        ("!(?x = 1 && ?x = 'a')", true),
+        ("?x = 'a'@en", true),
+        ("?x = 'a'@fr", false),
+        ("?x != 'a'^^<urn:opaque>", false),
+        ("'a'^^<urn:opaque> = 'a'^^<urn:opaque>", true),
+        ("'1' != 1", true),
+        ("1 = 1.0", true),
+        ("!('x'^^<http://www.w3.org/2001/XMLSchema#date> = 1)", false),
+        (
+            "1 NOT IN ('x'^^<http://www.w3.org/2001/XMLSchema#date>)",
+            false,
+        ),
+    ]
+    .into_iter()
+    .map(|(expr, expected)| {
+        let query = format!("ASK {{ VALUES ?x {{ 'a'@en }} FILTER({expr}) }}");
+        (with_object(&query, "<urn:o>"), expected)
+    })
+}
+
+#[test]
+fn literal_filter_equality_matches_the_method() {
+    for (f, expected) in literal_filter_cases() {
+        assert_eq!(f.trace.result, ResultValue::Ask(expected));
+        let solved = emit(&f.plan, Some(f.input())).unwrap();
+        assert_eq!(solved.artifact, emit(&f.plan, None).unwrap().artifact);
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn literal_filter_equality_matches_generated_noir() {
+    for (f, expected) in literal_filter_cases() {
+        assert_eq!(f.trace.result, ResultValue::Ask(expected));
+        compare_with_noir(&[(f, None)]);
+    }
+}
+
+#[test]
+fn mixed_temporal_ordering_in_a_filter_is_an_expression_error() {
+    let date = typed("1970-01-01", "date");
+    let time = typed("1970-01-01T00:00:00Z", "dateTime");
+    for (object, constant) in [(&date, &time), (&time, &date)] {
+        for (condition, expected) in [
+            (format!("?x < {constant}"), false),
+            (format!("!(?x < {constant})"), false),
+            (format!("?x < {constant} || ?x = ?x"), true),
+        ] {
+            let query = format!("ASK {{ ?s <urn:p> ?x FILTER({condition}) }}");
+            let f = with_object(&query, object);
+            assert_eq!(f.trace.result, ResultValue::Ask(expected), "{query}");
+            let solved = emit(&f.plan, Some(f.input())).unwrap();
+            assert_eq!(solved.artifact, emit(&f.plan, None).unwrap().artifact);
+        }
+    }
+}
+
 #[test]
 fn released_distinct_covers_each_binding_in_both_directions() {
     let mut f = with_object("SELECT DISTINCT ?x { VALUES ?x { 1 1 2 } }", "<urn:o>");
@@ -947,6 +1010,77 @@ fn status_profile_distinguishes_explicit_size_from_invalid_size() {
     }
 }
 
+const GRAPH_PAIR: &str =
+    "ASK { GRAPH ?g1 { ?s <urn:p> ?x } GRAPH ?g2 { ?t <urn:p> ?y } FILTER(?g1 != ?g2) }";
+
+fn graph_claims(slots: usize) -> Fixture {
+    let mut x = catalogue("bgp");
+    x["bounds"]["credentials"] = 2.into();
+    x["query"] = GRAPH_PAIR.into();
+    x["sources"] = serde_json::json!(vec!["<urn:s> <urn:p> <urn:o> ."; slots]);
+    Fixture::new(&x).unwrap()
+}
+
+// Both slots already have identical ground claims and issuer. Change only
+// the second issuance and rebind the commitment, keeping the same tables.
+fn repeat_first_message(f: &mut Fixture) {
+    f.credentials[1] = f.credentials[0].clone();
+    f.reconstruct().unwrap();
+}
+
+#[test]
+fn graph_pair_requires_distinct_signed_messages() {
+    let single = graph_claims(1);
+    assert_eq!(single.trace.result, ResultValue::Ask(false));
+    emit(&single.plan, Some(single.input())).unwrap();
+
+    let mut pair = graph_claims(2);
+    assert_eq!(pair.trace.result, ResultValue::Ask(true));
+    let compiled = emit(&pair.plan, None).unwrap();
+    assert_eq!(
+        compiled.artifact,
+        emit(&pair.plan, Some(pair.input())).unwrap().artifact
+    );
+    pair.credentials.reverse();
+    pair.reconstruct().unwrap();
+    emit(&pair.plan, Some(pair.input())).unwrap();
+    repeat_first_message(&mut pair);
+    assert_eq!(
+        sparq_zk_query::credential::assemble_issuer_dataset(
+            &pair.credentials,
+            &pair.policy.trust_members,
+            fixture::DIGEST,
+        )
+        .unwrap_err(),
+        Error::DuplicateCredential
+    );
+    assert_eq!(
+        emit(&pair.plan, Some(pair.input())).err(),
+        Some(Error::Invalid(
+            "ACIR constraint in credential distinctness".into()
+        ))
+    );
+}
+
+#[test]
+#[ignore = "requires pinned nargo and bb"]
+fn noir_graph_pair_requires_distinct_signed_messages() {
+    let root = tempfile::tempdir().unwrap();
+    let mut pair = graph_claims(2);
+    let prover = noir_prover(&pair, root.path());
+    prover
+        .execute(&pair.noir_toml().unwrap(), "distinct")
+        .unwrap();
+    repeat_first_message(&mut pair);
+    let error = prover
+        .execute(&pair.noir_toml().unwrap(), "repeated")
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("duplicate credential message"),
+        "{error}"
+    );
+}
+
 fn noir_prover(f: &Fixture, root: &Path) -> sparq_zk_compose::driver::ProgramProver {
     use sparq_zk_compose::driver::ProgramProver;
     let package = sparq_zk_query::codegen::generate(&f.plan).unwrap();
@@ -1102,6 +1236,108 @@ fn both_backends_verify_the_expanded_release_before_consuming_the_challenge() {
     round_trip("released-bindings", released_ages(), IssuerPolicy::Listed);
 }
 
+#[test]
+#[ignore = "requires pinned nargo, bb and local CRS"]
+fn both_compilers_refuse_duplicate_credentials_before_proving() {
+    let f = graph_claims(2);
+    let data = vec![f.credentials[0].clone(); 2];
+    let root = tempfile::tempdir().unwrap();
+    let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
+    let crs = "/tmp/sparq_noir_query_crs";
+    let now = 1_794_576_000;
+    for backend in [
+        compiler(root.path(), crs).unwrap(),
+        Compiler::new(root.path(), tree).unwrap().with_crs_path(crs),
+    ] {
+        let mut policy = sparq_zk_query::capacity::BucketPolicy::default();
+        policy.allow_plan(&f.plan);
+        let backend = backend.with_bucket_policy(policy);
+        let prepared = backend.prepare(GRAPH_PAIR, f.plan.bounds()).unwrap();
+        let request = live_request(&f, prepared, GRAPH_PAIR, IssuerPolicy::Listed, now);
+        assert_eq!(
+            backend
+                .prove(&request, &data, &[], &SuiteEncoder, SALT, || now)
+                .err(),
+            Some(Error::DuplicateCredential)
+        );
+        let revealed = request
+            .with_signature_mode(sparq_zk_query::request::SignatureMode::Revealed)
+            .unwrap();
+        assert_eq!(
+            backend
+                .prove_with_envelope(&revealed, &data, &[], SALT, &f.evidence, || now)
+                .err(),
+            Some(Error::DuplicateCredential)
+        );
+    }
+}
+
+fn live_request(
+    f: &Fixture,
+    prepared: sparq_zk_query::method::Prepared,
+    query: &str,
+    issuers: IssuerPolicy,
+    now: u64,
+) -> Request {
+    let select = matches!(f.trace.result, ResultValue::Select { .. });
+    let open = issuers == IssuerPolicy::Open;
+    let bounds = f.plan.bounds();
+    let id = |s: &str| Identifier::new(s).unwrap();
+    let audience = id("urn:verifier");
+    let stored = StoredRequest::new(StoredRequestSpec {
+        requirements: QueryRequirements::new(RequirementsSpec {
+            contract: if select {
+                ResultContract::SelectSequence
+            } else {
+                ResultContract::AskBoolean
+            },
+            mode: EvaluationMode::ExactBounded,
+            authority: ScopeAuthority::HolderDeclared,
+            anchor: None,
+            source_evidence: Some(SourceEvidence::IssuerAuthenticated),
+            status: Some(StatusPolicy::NotRequested),
+            holder: Some(HolderPolicy::BearerAccepted),
+            assembly: DatasetAssembly::UnionDefaultGraph,
+            query_profile: QueryProfile {
+                dialect: id("urn:sparq:sparql11"),
+                fragment: id(PROFILE),
+            },
+            accepted_suites: vec![id(SUITE)],
+            accepted_mappings: vec![id(PROFILE)],
+            accepted_linking: vec![id(PROFILE)],
+            resources: ResourceBounds::new(bounds.rows_per_table, 1 << 24).unwrap(),
+            methods: vec![prepared.descriptor],
+        })
+        .unwrap(),
+        query: query.into(),
+        challenge: Challenge32::new([8; 32]).unwrap(),
+        audience,
+        not_before: now - 1,
+        not_after: now + 60,
+        form: if select {
+            QueryForm::Select
+        } else {
+            QueryForm::Ask
+        },
+        base_iri: None,
+        describe_policy: None,
+    })
+    .unwrap();
+    let mut policy = f.policy.clone();
+    if open {
+        policy.trust_members.clear();
+    }
+    Request::new_authenticated_with_issuer_policy(
+        stored,
+        bounds,
+        prepared.verification_key,
+        policy,
+        issuers,
+        None,
+    )
+    .unwrap()
+}
+
 fn round_trip(name: &str, expected: Answer, issuers: IssuerPolicy) {
     let root = tempfile::tempdir().unwrap();
     let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
@@ -1123,58 +1359,7 @@ fn round_trip(name: &str, expected: Answer, issuers: IssuerPolicy) {
     ] {
         let prepared = backend.prepare(query, bounds).unwrap();
         keys.push(prepared.verification_key.clone());
-        let stored = StoredRequest::new(StoredRequestSpec {
-            requirements: QueryRequirements::new(RequirementsSpec {
-                contract: if select {
-                    ResultContract::SelectSequence
-                } else {
-                    ResultContract::AskBoolean
-                },
-                mode: EvaluationMode::ExactBounded,
-                authority: ScopeAuthority::HolderDeclared,
-                anchor: None,
-                source_evidence: Some(SourceEvidence::IssuerAuthenticated),
-                status: Some(StatusPolicy::NotRequested),
-                holder: Some(HolderPolicy::BearerAccepted),
-                assembly: DatasetAssembly::UnionDefaultGraph,
-                query_profile: QueryProfile {
-                    dialect: id("urn:sparq:sparql11"),
-                    fragment: id(PROFILE),
-                },
-                accepted_suites: vec![id(SUITE)],
-                accepted_mappings: vec![id(PROFILE)],
-                accepted_linking: vec![id(PROFILE)],
-                resources: ResourceBounds::new(bounds.rows_per_table, 1 << 24).unwrap(),
-                methods: vec![prepared.descriptor],
-            })
-            .unwrap(),
-            query: query.into(),
-            challenge: Challenge32::new([8; 32]).unwrap(),
-            audience: audience.clone(),
-            not_before: now - 1,
-            not_after: now + 60,
-            form: if select {
-                QueryForm::Select
-            } else {
-                QueryForm::Ask
-            },
-            base_iri: None,
-            describe_policy: None,
-        })
-        .unwrap();
-        let mut policy = f.policy.clone();
-        if open {
-            policy.trust_members.clear();
-        }
-        let mut request = Request::new_authenticated_with_issuer_policy(
-            stored,
-            bounds,
-            prepared.verification_key,
-            policy,
-            issuers.clone(),
-            None,
-        )
-        .unwrap();
+        let mut request = live_request(&f, prepared, query, issuers.clone(), now);
         if open {
             let content = sparq_zk_query::issuer_policy::disclose_issuers(&f.credentials).unwrap();
             request = request.with_issuer_evidence(&content).unwrap();

@@ -91,7 +91,7 @@ pub fn graph_scan_bound<let D:u32,let CR:u32,let VC:u32,let R:u32,let V:u32>(dat
 /// Canonical credential ranks prevent presentation-slot choices from naming graphs.
 pub fn canonical_credentials<let C:u32>(messages:[Field;C],count:u32){
     assert(count<=C,"credential count");
-    for c in 1..C {assert((c>=count) | !messages[c].lt(messages[c-1]),"canonical credential order");}
+    for c in 1..C {assert((c>=count) | messages[c-1].lt(messages[c]),"canonical credential order");}
 }
 
 /// Use the shared suite's request-scoped graph constructor for both fixture and

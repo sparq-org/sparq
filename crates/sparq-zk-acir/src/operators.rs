@@ -753,10 +753,12 @@ fn compare(c: &Circuit, op: Compare, a: TermWire, b: TermWire, live: W) -> Resul
         let num = c.mul(enabled, c.is(t[3], 1));
         let x = c.mul(num, c.linear(&[(ONE, t[4])], -scalar::bias()));
         scalar::magnitude(c, x)?;
-        // Comparisons use only the supported scalar profile. In
-        // particular a mixed temporal pair must refuse even under OR.
         let literal = c.mul(enabled, c.is(t[1], 3));
-        let admitted = c.sum([1, 3, 5, 6, 7, 8].map(|k| c.is(t[3], k)));
+        let mut admitted = c.sum([1, 3, 5, 6, 7, 8].map(|k| c.is(t[3], k)));
+        if op == Compare::Equal {
+            // Public language-tagged and opaque literals carry no scalar key.
+            admitted = c.add(admitted, c.is(t[3], 0));
+        }
         if c.val(literal) == ONE && c.val(admitted) != ONE {
             return Err(Error::Unsupported("ACIR comparison literal class".into()));
         }
@@ -769,22 +771,22 @@ fn compare(c: &Circuit, op: Compare, a: TermWire, b: TermWire, live: W) -> Resul
             );
         }
     }
-    let temporal = |t: TermWire| c.add(c.is(t[3], 3), c.is(t[3], 8));
-    let both = c.mul(enabled, c.mul(temporal(a), temporal(b)));
-    c.implies(both, a[3], b[3]);
-    c.implies(both, a[5], b[5]);
+    // A date and a dateTime have different classes, so their ordering is undefined.
     let class = |n| c.mul(c.is(a[3], n), c.is(b[3], n));
     let value = c.sum([class(1), class(3), class(5), class(8)]);
     let (defined, yes) = match op {
         Compare::Equal => {
-            let string = |t: TermWire| c.or(c.is(t[3], 6), c.is(t[3], 7));
-            let rdf = c.or(
-                c.not(c.mul(c.is(a[1], 3), c.is(b[1], 3))),
-                c.mul(string(a), string(b)),
-            );
+            let language = c.constant(sparq_merkle_suite::poseidon::hash_bytes(
+                sparq_merkle_suite::poseidon::DATATYPE_DOMAIN,
+                oxrdf::vocab::rdf::LANG_STRING.as_str().as_bytes(),
+            ));
+            let opaque = |t: TermWire| c.mul(c.is(t[3], 0), c.not(c.eq(t[5], language)));
+            let literals = c.mul(c.is(a[1], 3), c.is(b[1], 3));
+            let unknown = c.mul(literals, c.or(opaque(a), opaque(b)));
+            let identical = same(c, a, b);
             (
-                c.or(value, rdf),
-                c.select(rdf, same(c, a, b), c.eq(a[4], b[4])),
+                c.or(identical, c.not(unknown)),
+                c.select(c.mul(literals, value), c.eq(a[4], b[4]), identical),
             )
         }
         _ => {
@@ -842,13 +844,33 @@ impl Context<'_> {
         }
         Ok(result)
     }
+    // Keyless literals in VALUES can use public parameters in place of
+    // private openings. Match every cell field, including datatype and tag.
+    fn equality_read(&self, cell: TermWire) -> TermWire {
+        let c = self.c;
+        let public = self.terms.iter().fold(c.zero(), |found, param| {
+            let equal = cell
+                .iter()
+                .zip(param)
+                .fold(c.one(), |eq, (&x, &y)| c.mul(eq, c.eq(x, y)));
+            c.or(found, equal)
+        });
+        choose(c, c.mul(public, c.is(cell[3], 0)), [c.zero(); 8], cell)
+    }
+
     fn expr(&self, row: &Row, sa: &[Var], e: &Expr) -> Result<Truth, Error> {
         let c = self.c;
         let eval = |e| self.expr(row, sa, e);
         let read = |s: &Slot| -> Result<TermWire, Error> {
             let cell = self.slot(row, sa, s);
             if matches!(s, Slot::Variable(_)) {
-                self.reads.check(c, cell, row.live, self.plan)?;
+                let checked = match e {
+                    Expr::Compare(Compare::Equal, ..) | Expr::In(..) | Expr::InList { .. } => {
+                        self.equality_read(cell)
+                    }
+                    _ => cell,
+                };
+                self.reads.check(c, checked, row.live, self.plan)?;
             }
             Ok(cell)
         };
@@ -1156,7 +1178,83 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mixed_temporal_comparisons_are_refused_at_the_read() {
+    fn equality_and_membership_reopen_the_temporal_key_class() {
+        use oxrdf::{vocab::xsd, Literal, Term};
+        use sparq_zk_query::{capacity::Bounds, lower::lower};
+
+        let bounds = Bounds {
+            credentials: 1,
+            quads_per_credential: 1,
+            rows_per_table: 1,
+        };
+        let plan = lower("ASK {}", bounds).unwrap();
+        let date = Literal::new_typed_literal("1970-01-01", xsd::DATE);
+        let time = Literal::new_typed_literal("1970-01-01T00:00:00Z", xsd::DATE_TIME);
+        for (literal, other) in [(date.clone(), Literal::from(1)), (time, date)] {
+            let value = Term::from(literal.clone());
+            let variable = Box::new(Expr::Term(Slot::Variable(0)));
+            let equal = Expr::Compare(
+                Compare::Equal,
+                variable.clone(),
+                Box::new(Expr::Term(Slot::Parameter(0))),
+            );
+            let member = Expr::InList {
+                value: variable,
+                start: 0,
+                count: 0,
+            };
+            for expr in [equal, member] {
+                let negated = Expr::Not(Box::new(expr));
+                for (missing_class, missing_key) in [(false, false), (true, false), (true, true)] {
+                    let c = Circuit::default();
+                    let mut cell = term::object(&c, Some(&value), 32).unwrap().cell;
+                    let param = term::object(&c, Some(&other.clone().into()), 32)
+                        .unwrap()
+                        .cell;
+                    let ctx = Context {
+                        plan: &plan,
+                        c: &c,
+                        tables: vec![],
+                        terms: vec![param; IN_CAPACITY],
+                        indices: vec![c.one()],
+                        reads: scalar::Reads::default(),
+                    };
+                    ctx.reads.record(&c, cell, &value);
+                    // Preserve the RDF identity and datatype. Check the class
+                    // separately and together with a matching empty key.
+                    if missing_class {
+                        cell[3] = c.zero();
+                    }
+                    if missing_key {
+                        cell[4] = c.zero();
+                    }
+                    let row = Row {
+                        live: c.one(),
+                        cells: vec![cell],
+                    };
+                    let result = ctx.expr(&row, &[0], &negated).unwrap();
+                    if missing_class {
+                        assert_eq!(
+                            c.check(),
+                            Err(Error::Invalid("ACIR constraint in scalar".into()))
+                        );
+                    } else {
+                        c.check().unwrap();
+                        assert_eq!((c.val(result.yes), c.val(result.no)), (ONE, ZERO));
+                    }
+                }
+            }
+            // The direct profile refuses ill-typed private literals at admission.
+            let invalid = Literal::new_typed_literal("x", literal.datatype());
+            assert_eq!(
+                term::object(&Circuit::default(), Some(&invalid.into()), 32).err(),
+                Some(Error::Unsupported("ACIR ill-typed literal".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_temporal_equality_is_false_and_ordering_is_an_expression_error() {
         let c = Circuit::default();
         let value = |text: &str, datatype: oxrdf::NamedNodeRef<'_>| {
             let literal = oxrdf::Literal::new_typed_literal(text, datatype);
@@ -1167,11 +1265,22 @@ mod tests {
         };
         let date = value("2026-01-01", oxrdf::vocab::xsd::DATE);
         let time = value("2026-01-01T00:00:00Z", oxrdf::vocab::xsd::DATE_TIME);
-        compare(&c, Compare::Equal, date, date, c.one()).unwrap();
-        compare(&c, Compare::Less, date, time, c.zero()).unwrap();
+        let same = compare(&c, Compare::Equal, date, date, c.one()).unwrap();
+        assert_eq!(c.val(same.yes), ONE);
+        let different = compare(&c, Compare::Equal, date, time, c.one()).unwrap();
+        assert_eq!(c.val(different.no), ONE);
+        for (left, right) in [(date, time), (time, date)] {
+            for op in [
+                Compare::Less,
+                Compare::LessOrEqual,
+                Compare::Greater,
+                Compare::GreaterOrEqual,
+            ] {
+                let result = compare(&c, op, left, right, c.one()).unwrap();
+                assert_eq!((c.val(result.yes), c.val(result.no)), (ZERO, ZERO));
+            }
+        }
         c.check().unwrap();
-        compare(&c, Compare::Less, date, time, c.one()).unwrap();
-        assert!(c.check().is_err());
     }
 
     #[test]
