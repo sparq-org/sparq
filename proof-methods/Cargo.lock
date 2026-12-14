@@ -2019,6 +2019,7 @@ dependencies = [
  "sparq-proved-evaluator-model",
  "sparq-query-protocol",
  "sparq-vc",
+ "sparq-vcq-disclosed",
  "sparq-zk",
  "sparq-zk-query",
  "sparq-zkrdf",

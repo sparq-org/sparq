@@ -115,6 +115,15 @@ cargo run --release --manifest-path proof-methods/Cargo.toml \
   -p sparq-vcq-disclosed --example measure --features fixtures -- 31
 ```
 
-`measure` prints one JSON object per query and credential count: issuer,
-holder and verifier times (median and quartiles) and presentation sizes,
-over the Q1–Q5 set in `disclosed/src/fixtures.rs`.
+`measure` prints one `SPARQ-BENCH-RESULT ` line per query and credential
+count, followed by a JSON object: issuer, holder and verifier times in
+milliseconds (median and quartiles) and presentation sizes, over the Q1–Q5
+set in `disclosed/src/fixtures.rs`, which the `tee` driver also uses.
+`answers`'s `measure_answers` example prints the same lines for full
+disclosure, selective disclosure (`ecdsa-sd-2023`, `bbs-2023`) and zkRDF
+through the answer protocol, over the same credentials with one issuer each.
+Selective disclosure and zkRDF admit only a true positive ASK, so it also
+measures the nearest positive ASK form of each query (`equivalent_of`) and
+reports each refusal with `admitted: false` and its reason.
+`bench-methods.sh [reps]` builds and runs both drivers, prints only those
+lines and ends with a `SPARQ-BENCH-DONE ` status line.

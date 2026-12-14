@@ -75,8 +75,11 @@ jobs:
           bash -n proof-methods/acir/gates.sh
           python3 -m unittest proof-methods/acir/test_blake3_leaf.py
 
-      - name: Measurement example runs
-        run: cargo run --locked --release --manifest-path proof-methods/Cargo.toml -p sparq-vcq-disclosed --example measure --features fixtures -- 3
+      - name: Measurement examples run
+        run: |
+          bash -n proof-methods/bench-methods.sh
+          cargo run --locked --release --manifest-path proof-methods/Cargo.toml -p sparq-vcq-disclosed --example measure --features fixtures -- 3
+          cargo run --locked --release --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers --example measure_answers -- 1
 
       - name: Aggregate wasm build and clippy
         run: |
