@@ -384,6 +384,7 @@ mod tests {
                 concat!(
                     "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> ",
                     "<https://www.w3.org/2018/credentials#VerifiableCredential> .\n",
+                    "<urn:vc> <https://www.w3.org/2018/credentials#credentialSubject> <urn:subject> .\n",
                     "<urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n",
                 ),
                 concat!(

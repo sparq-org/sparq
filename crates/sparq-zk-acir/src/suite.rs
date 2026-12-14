@@ -153,7 +153,7 @@ pub(crate) fn dataset(
         let mut leaves = vec![];
         let mut flags = vec![];
         let mut previous = None;
-        let mut content = c.zero();
+        let mut content = c.hash(&[c.constant(suite::CONTENT_DOMAIN), qcount]);
         let mut quads = Vec::new();
         let assertion = term::iri(VERIFIED_ISSUER);
         for j in 0..n {
@@ -197,7 +197,6 @@ pub(crate) fn dataset(
                 object_enc: o.enc,
             });
         }
-        let content = c.hash(&[c.constant(suite::CONTENT_DOMAIN), qcount, content]);
         let root = root(c, leaves, &flags);
         c.section.set("metadata");
         let meta = cred.map(Credential::metadata).transpose()?;
@@ -275,6 +274,19 @@ pub(crate) fn dataset(
             Some(vc),
             active,
         );
+        // C4 requires at least one subject, independently of holder binding.
+        // Unlike issuer, credentialSubject can have several values.
+        let predicate = term::fixed(
+            c,
+            &term::iri("https://www.w3.org/2018/credentials#credentialSubject"),
+        );
+        let subjects = c.sum(quads.iter().map(|q| {
+            c.mul(
+                q.active,
+                c.mul(same(c, q.cells[0], subject), same(c, q.cells[1], predicate)),
+            )
+        }));
+        c.constrain(c.not(c.is(subjects, 0)), active);
         let issuer = property(
             c,
             &quads,

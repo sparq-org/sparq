@@ -4,13 +4,14 @@ use crate::{
     interp::{Cell, CredentialCells, Dataset, EncodeTerm, Word},
     Error,
 };
-use oxrdf::{GraphName, Quad, Term};
+use oxrdf::{GraphName, NamedNode, Quad, Term};
 use sha2::{Digest, Sha256};
 use sparq_merkle_suite::{poseidon as suite, Fr};
 use sparq_zk::{
     field::{field_from_hex_str_strict, field_to_be_bytes_32},
-    poseidon2, sig,
+    sig,
 };
+use std::collections::BTreeSet;
 
 /// The initial issuer registry uses the shared membership relation.
 pub const ISSUER_DEPTH: u32 = 4;
@@ -39,7 +40,7 @@ impl EncodeTerm for SuiteEncoder {
         Ok(cell(suite::term_cell(term, 0).map_err(suite_error)?))
     }
 }
-fn cell(c: suite::TermCell) -> Cell {
+pub(crate) fn cell(c: suite::TermCell) -> Cell {
     Cell {
         bound: c.bound,
         kind: c.kind,
@@ -74,6 +75,9 @@ impl Credential {
         credential_index: u32,
         profile: crate::capacity::OpeningProfile,
     ) -> Result<CredentialCells, Error> {
+        if profile.ecdsa_bounds().is_some() {
+            return Err(Error::Invalid("credential suite mismatch".into()));
+        }
         let cells = self.cells(credential_index)?;
         let limits = profile.limits();
         for quad in self.quads()? {
@@ -182,75 +186,14 @@ impl Credential {
         ))
     }
     pub(crate) fn vc_subject(&self) -> Result<oxrdf::NamedOrBlankNode, Error> {
-        let roots = self
-            .quads()?
-            .into_iter()
-            .filter(|q| {
-                q.predicate.as_str() == "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
-                    && q.object
-                        == Term::NamedNode(oxrdf::NamedNode::new_unchecked(
-                            "https://www.w3.org/2018/credentials#VerifiableCredential",
-                        ))
-            })
-            .map(|q| q.subject)
-            .collect::<Vec<_>>();
-        let [subject] = roots.as_slice() else {
-            return Err(Error::Invalid("credential root cardinality".into()));
-        };
-        Ok(subject.clone())
+        vc_subject(&self.quads()?)
     }
     pub(crate) fn property(
         &self,
         subject: &oxrdf::NamedOrBlankNode,
         predicate: &str,
     ) -> Result<Option<Term>, Error> {
-        let values = self
-            .quads()?
-            .into_iter()
-            .filter(|q| &q.subject == subject && q.predicate.as_str() == predicate)
-            .map(|q| q.object)
-            .collect::<Vec<_>>();
-        if values.len() > 1 {
-            return Err(Error::Invalid("property cardinality".into()));
-        }
-        Ok(values.into_iter().next())
-    }
-    fn issuer_iri(&self) -> Result<oxrdf::NamedNode, Error> {
-        let subject = self.vc_subject()?;
-        let Some(Term::NamedNode(issuer)) = self
-            .property(&subject, "https://www.w3.org/2018/credentials#issuer")
-            .map_err(|_| Error::Invalid("credential issuer cardinality or kind".into()))?
-        else {
-            return Err(Error::Invalid(
-                "credential issuer cardinality or kind".into(),
-            ));
-        };
-        Ok(issuer)
-    }
-
-    // Suite issuance already sorts by unsigned quad hash. Bind the count at
-    // the end so even a different-length sequence needs a hash collision.
-    fn content_digest(&self) -> Result<Fr, Error> {
-        let quads = self.quads()?;
-        let count = self.credential.count;
-        if quads.len() != count as usize {
-            return Err(Error::Invalid("credential quad count".into()));
-        }
-        let mut state = Fr::from(0);
-        let mut previous = None;
-        for quad in quads {
-            let hash = suite::quad_hash(&quad).map_err(suite_error)?;
-            if previous.is_some_and(|prior| prior >= hash) {
-                return Err(Error::Invalid("credential quad order".into()));
-            }
-            previous = Some(hash);
-            state = poseidon2::hash(&[state, hash]);
-        }
-        Ok(poseidon2::hash(&[
-            Fr::from(suite::CONTENT_DOMAIN),
-            Fr::from(count),
-            state,
-        ]))
+        property(&self.quads()?, subject, predicate)
     }
 
     /// Derive the signed issuer, verification method and verifying key.
@@ -262,7 +205,7 @@ impl Credential {
                 "credential suite signature or opening".into(),
             ));
         }
-        let issuer = self.issuer_iri()?;
+        let issuer = credential_issuer(&self.quads()?)?;
         let Some(Term::NamedNode(method)) = self.metadata()?.verification_method else {
             return Err(Error::Invalid("credential verification method".into()));
         };
@@ -341,6 +284,68 @@ impl Credential {
             };
         }
         Ok((field_to_be_bytes_32(&node), member.issuer))
+    }
+}
+
+fn vc_subject(quads: &[Quad]) -> Result<oxrdf::NamedOrBlankNode, Error> {
+    let mut roots = quads.iter().filter(|q| {
+        q.predicate == oxrdf::vocab::rdf::TYPE
+            && q.object
+                == Term::NamedNode(oxrdf::NamedNode::new_unchecked(
+                    "https://www.w3.org/2018/credentials#VerifiableCredential",
+                ))
+    });
+    match (roots.next(), roots.next()) {
+        (Some(root), None) => Ok(root.subject.clone()),
+        _ => Err(Error::Invalid("credential root cardinality".into())),
+    }
+}
+
+fn property(
+    quads: &[Quad],
+    subject: &oxrdf::NamedOrBlankNode,
+    predicate: &str,
+) -> Result<Option<Term>, Error> {
+    let mut values = quads
+        .iter()
+        .filter(|q| &q.subject == subject && q.predicate.as_str() == predicate);
+    match (values.next(), values.next()) {
+        (value, None) => Ok(value.map(|q| q.object.clone())),
+        _ => Err(Error::Invalid("property cardinality".into())),
+    }
+}
+
+pub(crate) fn credential_issuer(quads: &[Quad]) -> Result<oxrdf::NamedNode, Error> {
+    let subject = vc_subject(quads)?;
+    if quads.iter().any(|q| !q.graph_name.is_default_graph()) {
+        return Err(Error::Unsupported("credential named graph".into()));
+    }
+    if quads
+        .iter()
+        .any(|q| q.predicate.as_str() == VERIFIED_ISSUER)
+    {
+        return Err(Error::Excluded(
+            "credential verifiedIssuer assertion".into(),
+        ));
+    }
+    // Whole coverage permits several subjects. Only the root can supply them.
+    if !quads.iter().any(|q| {
+        q.subject == subject
+            && q.predicate.as_str() == "https://www.w3.org/2018/credentials#credentialSubject"
+    }) {
+        return Err(Error::Invalid(
+            "credentialSubject absent on credential root".into(),
+        ));
+    }
+    match property(
+        quads,
+        &subject,
+        "https://www.w3.org/2018/credentials#issuer",
+    ) {
+        Ok(Some(Term::NamedNode(issuer))) => Ok(issuer),
+        _ => Err(Error::Invalid(
+            "credential issuer cardinality or kind".into(),
+        )),
     }
 }
 
@@ -439,18 +444,34 @@ pub(crate) fn messages_for_plan(
     checked_messages(credentials)
 }
 
+/// One input suite per plan, so every pair compares values of one suite. A
+/// slot is identified by the issuer IRI of its authenticated credential root
+/// and its unsalted content word: the digest of the content value for the
+/// Poseidon2 Merkle suite, SHA-256 of the canonical document for ecdsa-rdfc.
+#[derive(Default)]
+pub(crate) struct CredentialIdentities(BTreeSet<(NamedNode, Word)>);
+
+impl CredentialIdentities {
+    pub(crate) fn insert(&mut self, issuer: NamedNode, content: Word) -> Result<(), Error> {
+        if !self.0.insert((issuer, content)) {
+            return Err(Error::DuplicateCredential);
+        }
+        Ok(())
+    }
+}
+
 /// VCQ-DAT-5 compares the root issuer and the complete graph. Signature,
 /// proof configuration, salt and presentation-local graph names are irrelevant.
 pub(crate) fn distinct_credentials(credentials: &[Credential]) -> Result<(), Error> {
     if credentials.len() < 2 {
         return Ok(());
     }
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = CredentialIdentities::default();
     for credential in credentials {
-        let identity = (credential.issuer_iri()?, credential.content_digest()?);
-        if !seen.insert(identity) {
-            return Err(Error::DuplicateCredential);
-        }
+        seen.insert(
+            credential_issuer(&credential.quads()?)?,
+            crate::credential_content::content_value(credential)?.digest()?,
+        )?;
     }
     Ok(())
 }

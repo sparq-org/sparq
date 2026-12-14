@@ -146,7 +146,7 @@ impl Fixture {
             let key = sig::SecretKey::from_seed(seed);
             let mut source = doc.to_owned();
             if !doc.contains("credentials#VerifiableCredential>") {
-                source+=&format!("\n<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:vc> <https://www.w3.org/2018/credentials#issuer> <{issuer}> .\n");
+                source+=&format!("\n<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:vc> <https://www.w3.org/2018/credentials#issuer> <{issuer}> .\n<urn:vc> <https://www.w3.org/2018/credentials#credentialSubject> <urn:subject> .\n");
             }
             if plan.envelope_features().status {
                 let index =
@@ -160,7 +160,7 @@ impl Fixture {
                         &sig::SecretKey::from_seed(23).public_key(),
                     )
                     .unwrap();
-                    source+=&format!("<urn:vc> <{VC}credentialSubject> <urn:subject> .\n<urn:subject> <{VC}confidenceMethod> <urn:holder:key> .\n<urn:holder:key> <{TYPE}> <https://w3id.org/security#Multikey> .\n<urn:holder:key> <https://w3id.org/security#publicKeyMultibase> \"{key}\" .\n");
+                    source+=&format!("<urn:subject> <{VC}confidenceMethod> <urn:holder:key> .\n<urn:holder:key> <{TYPE}> <https://w3id.org/security#Multikey> .\n<urn:holder:key> <https://w3id.org/security#publicKeyMultibase> \"{key}\" .\n");
                 }
             }
             let credential = poseidon::issue(&source, &config, &key, Fr::from(i as u32 + 101))

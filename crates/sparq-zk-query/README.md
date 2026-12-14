@@ -25,8 +25,8 @@ Equality promotes numbers and compares language strings by text and tag. Well-ty
 For two distinct literal terms, an ill-typed literal or an unsupported datatype causes an expression error. The engine still reports errors for some plain-string comparisons with numbers, dates or booleans.
 [Arithmetic filters](../../skills/zk-query-proofs/references/query-method-contracts.md#closed-graph-fixtures) accept exact XSD integer subtypes in public parameters. Private reads require a supported datatype and lexical length unless the entire cell matches a public parameter. Out-of-range values refuse.
 
-Present credentials in holder order. Both compilers return `Error::DuplicateCredential` for the same issuer IRI and canonical quads, even with different tree salts.
-Both circuits compare every occupied pair in hidden and revealed modes. The content digest stays private.
+Present one suite in holder order. Each default graph needs one VerifiableCredential root with one issuer IRI and at least one `cred:credentialSubject`. Omit `vcq:verifiedIssuer` throughout.
+Both modes reject equal issuer and content pairs (`Error::DuplicateCredential`), even with fresh Merkle salts or ECDSA proof times. Revealed ECDSA exposes the document hash. Merkle content digests stay private.
 The default graph merges claims. `GRAPH ?g` ranges over request-scoped credential graphs and the reserved `<https://w3id.org/sparq/vcq#verifiedIssuers>` graph of issuer assertions.
 
 EXISTS and NOT EXISTS carry captures through projection and OPTIONAL into nested tests. The planner refuses observable unordered slices and SAMPLE/MIN/MAX captures. A join can use a group key while returning an unrelated MAX. COUNT and unrelated OPTIONAL labels with LIMIT 1 remain available.
@@ -60,7 +60,7 @@ Use `prepare_with_opening_profile` and
 `Request::new_authenticated_with_opening_profile` with the same profile for larger openings; `new_authenticated_with_envelope_and_profile` retains typed envelope
 properties as well. `prepare_with_envelope_features` selects the optional consumers required by the stored policy; ordinary preparation selects issuer authorization alone. Oversized lexical forms receive a capacity refusal.
 
-The current suite profile opens complete credentials and checks canonical trust-member membership. Source identities are key-independent. Value consumers check complete active inputs, including rejected rows. Released RDF clears value-key metadata. Overflow refuses.
+Both profiles open complete credentials and check canonical trust-member membership. Source identities are key-independent. Value consumers check complete active inputs, including rejected rows. Released RDF clears value-key metadata. Overflow refuses.
 The verifier reconstructs the plan and constants from its stored request, re-encodes the released RDF answer, and consumes the shared challenge after proof verification and a final validity check.
 Existing constructors use listed issuers. For a digest-pinned list or open disclosure use `Request::new_authenticated_with_issuer_policy`.
 Both parties validate detached bytes with `with_issuer_evidence`. Open requires `Compiler::verify_with_issuer_decision` over all signing keys. See [issuer policy](../../skills/zk-query-proofs/references/query-method-contracts.md#issuer-policy).
@@ -79,13 +79,13 @@ padded rows before length. `Request::with_signature_mode(SignatureMode::Revealed
 adds `signatureMode: "revealed"` to canonical request parameters and changes the request digest.
 Omission selects hidden mode. Both modes share a plan and key, and the verifier uses its stored mode.
 
-The hidden circuit computes the signed digest and checks the issuer signature privately.
-Revealed mode discloses each credential's issuer Schnorr signature, signed digest word and
-signer public key in slot order, linking presentations that reuse the credential. The verifier
-checks each signature natively. The circuit binds the digest and key encoding to the opening
-and checks membership against the verifier's issuer root. Openings, salts and traces stay in the
-witness. Hidden presentations omit per-slot keys and signatures. The answer or roster can identify the signer.
-The dataset commitment binds ordered authenticated suite messages and the presentation salt.
+Hidden mode verifies signatures privately. Revealed mode discloses the issuer key, signature and signed message per slot for native verification. The circuit binds the key and message to each opening and checks issuer membership in both modes. The dataset commitment binds the ordered messages and presentation salt. Reusing disclosures links presentations.
+
+### W3C ecdsa-rdfc-2019
+
+For listed bearer issuers use the Rust Noir compiler with `OpeningProfile::EcdsaRdfc2019(EcdsaBounds { document_bytes, config_bytes })`. Pin `request::ECDSA_SUITE`, the prepared descriptor and the same limits in `Request::new_ecdsa`. For unequal credential limits or custom table sizes pass both preparation overrides to `Request::new_ecdsa_with_bounds`. Approve that plan with `BucketPolicy`. Use `Compiler::prove_ecdsa` and `verify_ecdsa` as in the [answers adapter](../../proof-methods/answers/src/circuit.rs).
+Supply `ecdsa::Credential` with RDFC-1.0 Appendix A default-graph N-Quads, canonical single assertion proof configuration (optional `created` as XSD 1.1 dateTime up to 32 bytes, preserving fractional seconds), raw P-256 signature and compressed SEC1 key. The circuit consumes every sorted line into the usual term cells and checks the issuer, verification method and key against the trust tree. It computes SHA-256(config) followed by SHA-256(document). ECDSA verifies the SHA-256 digest of that concatenation. Revealed mode exposes both unsalted hashes, so a verifier can test guesses.
+Exact capacities include final line feeds. Document and config bounds are 1–16384 and 1–1024 bytes respectively. Each has a named capacity refusal. This profile uses issuer authorization alone.
 
 `new_authenticated_with_envelope` stores typed policy properties and uses
 `envelope_policy::derive` for admission and verifier reconstruction. Time values

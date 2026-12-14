@@ -101,6 +101,9 @@ pub struct Program {
 /// Emit a plan alone for key derivation, or solve it using authorized inputs.
 /// This low-level interface performs no request authentication.
 pub fn emit(plan: &Plan, input: Option<BackendWitness<'_>>) -> Result<Program, Error> {
+    if plan.opening_profile().ecdsa_bounds().is_some() {
+        return Err(Error::Unsupported("ecdsa-rdfc-2019 requires Noir".into()));
+    }
     if let Some(w) = &input {
         w.evidence.check_slots(plan, w.credentials)?;
     }

@@ -77,6 +77,9 @@ test('canonical witness refuses an unauthorized issuer or verification method', 
     const stored = request({ query: r.query, policy, nonce: r.nonce });
     assert.throws(() => host.hostCall('prepareProof', JSON.stringify({ request: stored, credentials: [credential], clock: r.policy.notBefore })), /issuer authorization set/);
   }
+  const misplaced = canonicalGraph('').replace('<urn:vc> <https://www.w3.org/2018/credentials#credentialSubject>', '<urn:other> <https://www.w3.org/2018/credentials#credentialSubject>');
+  const wrongRoot = issueFixture(issuer, misplaced, '02'.repeat(32));
+  assert.throws(() => host.hostCall('prepareProof', JSON.stringify({ request: fixture.request, credentials: [wrongRoot], clock: fixture.request.policy.notBefore })), /credentialSubject absent on credential root/);
   const graphOnly = issueFixture(issuer, '<urn:a> <urn:p> <urn:b> .', '01'.repeat(32));
   assert.throws(() => host.hostCall('prepareProof', JSON.stringify({ request: fixture.request, credentials: [graphOnly], clock: fixture.request.policy.notBefore })), /credential root cardinality/);
 });
@@ -142,7 +145,7 @@ test('agreed commitments use the supplied presentation salt and reject a differe
   assert.throws(() => prepare(anchored, '04'.repeat(32)), /dataset commitment agreement/);
 });
 
-test('holder preparation refuses reissued content in both signature modes', () => {
+test('holder preparation accepts a varied claim and refuses a fresh-salt reissue in both signature modes', () => {
   const host = createRequire(import.meta.url)('../wasm/sparq_zk_query_wasm.cjs');
   const cases = JSON.parse(readFileSync(new URL('./fixtures/n0.json', import.meta.url)));
   const { query, bounds, sources } = cases.find(sample => sample.name === 'join-two-credentials');
@@ -152,15 +155,19 @@ test('holder preparation refuses reissued content in both signature modes', () =
     audience: 'urn:sparq:test:verifier', notBefore: 0, notAfter: 32503680000,
   };
   const first = issueFixture(issuer, sources[0], '01'.repeat(32));
+  // Same issuer and document, fresh tree salt: one credential.
   const reissued = issueFixture(issuer, sources[0], '02'.repeat(32));
-  const different = issueFixture(issuer, sources[1], '02'.repeat(32));
   assert.notEqual(first.saltHex, reissued.saltHex);
+  // Same issuer, one claim changed: a different credential.
+  const claim = '<urn:b> <urn:p> "2"^^<http://www.w3.org/2001/XMLSchema#integer> .';
+  assert.ok(sources[0].includes(claim));
+  const varied = issueFixture(issuer, sources[0].replace(claim, claim.replace('"2"', '"3"')), '02'.repeat(32));
   for (const signatureMode of ['hidden', 'revealed']) {
     const stored = request({ query, policy: { ...policy, signatureMode }, nonce: '09'.repeat(32) });
     const prepare = other => host.hostCall('prepareProof', JSON.stringify({
       request: stored, credentials: [first, other], clock: 1, presentationSaltHex: '03'.repeat(32),
     }));
-    assert.ok(JSON.parse(prepare(different)).presentationSkeleton.inputCommitment);
+    assert.ok(JSON.parse(prepare(varied)).presentationSkeleton.inputCommitment);
     for (const duplicate of [clone(first), reissued]) {
       assert.throws(() => prepare(duplicate), /CREDENTIAL_NOT_ADMITTED_ERROR: duplicate credential content/);
     }

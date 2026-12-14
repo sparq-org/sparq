@@ -415,16 +415,25 @@ root. The signature, signed digest word and signer public key are disclosed in
 slot order and link reuse of a signed message. Openings, presentation salts and
 query traces stay private.
 
-For the complete Poseidon2 member, VCQ-DAT-5 and CIRC-26 C5 require every
-occupied pair to differ in the root issuer IRI or MRK-35 content. The host
-returns `Error::DuplicateCredential` on a duplicate. The circuits fold the
-strictly increasing unsalted quad hashes used for the signed tree, starting
-at zero and applying `Poseidon2(state, quad_hash)` to each occupied leaf.
-The private digest is `Poseidon2(poseidon::CONTENT_DOMAIN, count, state)`.
-It excludes padding, salts, proof configuration, signing keys and slot labels.
-Both signature modes enforce this comparison. The verifier can reject repeated
-messages immediately. For distinct revealed messages it relies on the proof
-binding the checked openings to those messages and keys.
+CIRC-26 C4 requires a single VerifiableCredential root with one issuer IRI
+and at least one `cred:credentialSubject`. Both whole-document openings check
+these requirements over active triples and exclude `vcq:verifiedIssuer` everywhere.
+The separate holder policy can restrict the subject further.
+
+VCQ-DAT-5 and CIRC-26 C5 require every occupied pair to differ in the root
+issuer IRI or content. The host returns `Error::DuplicateCredential` on a
+duplicate. Each plan selects one input suite. Both signature modes check
+the pairs in the proof and retain holder order for the message commitment.
+
+- Complete Poseidon2 Merkle (Noir and direct ACIR) starts with
+  `Poseidon2(MS26CONT, count)` and folds `Poseidon2(state, quad_hash)` over
+  the strictly increasing unsalted quad hashes used for the signed tree.
+  This private digest excludes padding, salts, signing keys and slot labels.
+  The verifier relies on the proof to detect reissuance under a fresh salt.
+- ECDSA RDFC (Noir) compares all 32 bytes of SHA-256 of the canonical document.
+  The signature covers both configuration and document hashes. Revealed mode
+  also checks for repeated document hashes in the disclosures. Each admitted
+  document already contains its unique issuer IRI.
 
 Authenticated query programs open complete credential identities once. Value-consuming
 FILTER inputs validate each consumed literal on every active input row, including

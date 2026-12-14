@@ -1,8 +1,14 @@
 # Noir query core
 
 Research-grade, externally unaudited credential gadgets for the query-method
-programme. This lane supplies `suite*` and `term*`; operators and expressions
-belong to the other lanes.
+programme. The Merkle and P-256 openings share the term and operator gadgets.
+
+For `ecdsa-rdfc-2019`, `rdfc.nr` consumes the complete default-graph document
+and single assertion proof configuration in canonical N-Quads. It checks lexical
+hints, delimiters, escapes, strict line order and the exact end position.
+`ecdsa.nr` hashes both byte streams, authorizes the issuer and binds the P-256
+key and message in hidden and revealed modes. Run
+`nargo test rdfc:: ecdsa::` here for the parser and authorization controls.
 
 Use nargo `1.0.0-beta.21` and bb `5.0.0-nightly.20260324`. Run `nargo test`
 here. Nargo manifests use the repository convention `>=1.0.0`; this compiler
@@ -126,6 +132,14 @@ check its returned opaque suite object, and pass it to `from_authenticated`.
 an assertion to the reserved `vcq:verifiedIssuers` named graph. Constant-list evaluation uses `evaluate_indexed` with
 the public active-length index. Canonical policy consumption uses the envelope module; graph
 dispatch retains its own admission contract.
+
+Both whole-document suites check for a single VerifiableCredential root with an
+issuer IRI and at least one `cred:credentialSubject`. They exclude the reserved
+issuer predicate throughout the signed graph. Each plan uses one suite.
+`ops_core_statement::check_suite_dataset` compares the issuer and content of
+each occupied pair. Complete Merkle uses `credential_content::digest` over the
+count and ordered unsalted hashes. ECDSA uses two big-endian 128-bit halves of
+the document hash. The dataset commitment still uses the ordered messages.
 
 The `ops_core_profile` adapter holds raw witness structs and normalization only.
 Its `QuadOpening` carries subjects and predicates as `ResourceDigestOpening`

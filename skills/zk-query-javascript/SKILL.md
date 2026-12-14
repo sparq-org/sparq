@@ -83,9 +83,11 @@ configuration. It does not enable status enforcement; `acceptedSnapshots` does.
 Policy requires `bounds`, `trustedIssuers`, `trustMembers` and `audience`.
 Each trust member is `{ issuer, verificationMethod, publicKey }`; its key set
 must equal `trustedIssuers`. Rust derives its canonical authorization root and
-membership paths. Signed graphs must include a VerifiableCredential root and
-issuer IRI, and the proof configuration must name the authorized verification
-method. Issuance preserves the supplied graph; it adds no envelope properties.
+membership paths. Supply a default graph with one VerifiableCredential root,
+one issuer IRI and at least one `cred:credentialSubject` on that root. Omit
+`vcq:verifiedIssuer` throughout. Allow at least three quads plus the claims in
+each slot. Name the authorized verification method in the proof configuration.
+Issuance preserves the supplied graph.
 Pass credentials in presentation order. In either signature mode, repeating
 the same issuer IRI and canonical quads causes `CREDENTIAL_NOT_ADMITTED_ERROR`,
 even if the issuer changes the tree salt or signing key.

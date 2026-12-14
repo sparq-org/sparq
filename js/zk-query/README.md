@@ -44,10 +44,11 @@ canonical authorization root and membership paths from these entries.
 The optional credential-envelope policy fields are described under
 [Credential envelope](#credential-envelope).
 Issuance signs the supplied graph without adding credential properties. For
-query proving, it must include a credential root typed as VerifiableCredential
-and its issuer IRI. The proof configuration must name its verification-method
-IRI. Both must match an authorized trust member; arbitrary signed graphs without
-these properties receive a named refusal.
+query proving, supply a default graph with one VerifiableCredential root,
+one issuer IRI and at least one `cred:credentialSubject` on that root. Omit
+`vcq:verifiedIssuer` throughout. Budget at least three quads before adding
+other claims. The issuer and the proof configuration's verification method
+must match an authorized trust member.
 Pass credentials in presentation order. Two credentials with the same issuer
 IRI and canonical quads cause `CREDENTIAL_NOT_ADMITTED_ERROR` in either
 signature mode, even when issued with different tree salts.

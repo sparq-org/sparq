@@ -14,7 +14,7 @@ pub const TERM_DOMAIN: u64 = u64::from_be_bytes(*b"MS26TERM");
 /// Unsalted quad digest domain (private inside a presentation).
 pub const QUAD_DOMAIN: u64 = u64::from_be_bytes(*b"MS26QUAD");
 /// Private MRK-35 digest of the count and folded unsalted quad hashes.
-pub const CONTENT_DOMAIN: u64 = u64::from_be_bytes(*b"VCQCONT1");
+pub const CONTENT_DOMAIN: u64 = u64::from_be_bytes(*b"MS26CONT");
 /// Derivation of the leaf salt from the tree salt and index.
 pub const SALT_DOMAIN: u64 = u64::from_be_bytes(*b"MS26SALT");
 /// Salted leaf digest domain.

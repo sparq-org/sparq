@@ -72,7 +72,7 @@ fn different_tree_salts_and_capacities_still_give_one_credential() {
     let m = signed_message(7, 2, root_a, config(), 0);
     let n = signed_message(8, 2, root_b, config(), 0);
     assert((root_a != root_b) & (m != n) & (a == b));
-    crate::ops_core_statement::check_suite_dataset([m, n], [1, 1], [a, b], 2, [0; 32], [0; 32]);
+    crate::ops_core_statement::check_suite_dataset([m, n], [1, 1], [[a, 0], [b, 0]], 2, [0; 32], [0; 32]);
 }
 
 #[test]

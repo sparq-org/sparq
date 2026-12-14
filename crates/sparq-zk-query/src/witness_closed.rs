@@ -88,6 +88,15 @@ pub(crate) fn append_authenticated(
             }
         }
     }
+    append_reads(plan, &literals, trace, out)
+}
+
+pub(crate) fn append_reads(
+    plan: &Plan,
+    literals: &[(Cell, Term)],
+    trace: &Trace,
+    out: &mut String,
+) -> Result<(), Error> {
     let parameters = plan
         .parameters()
         .iter()

@@ -734,7 +734,7 @@ fn direct_admission_names_excluded_policies_with_matching_evidence() {
 fn validity_case(from: Option<u32>, until: Option<u32>, created: Option<u32>) -> Fixture {
     let mut case = catalogue("authenticated-smoke");
     case["envelope"] = serde_json::json!({"validity": true});
-    case["bounds"]["quadsPerCredential"] = 4.into();
+    case["bounds"]["quadsPerCredential"] = 5.into();
     let date = |year| format!("{year}-01-01T00:00:00Z");
     case["created"] = created.map(date).into();
     let mut source = String::new();
@@ -1039,9 +1039,9 @@ fn reissued_pair() -> Fixture {
     pair
 }
 
-// Reconstruct the verifier's public inputs from the two independently
+// Reconstruct the verifier's public inputs from independently
 // verified signatures. The proof must still enforce C5 on their openings.
-fn reveal_pair(f: &mut Fixture) -> sparq_zk_query::statement::RevealedInputs {
+fn reveal_signatures(f: &mut Fixture) -> sparq_zk_query::statement::RevealedInputs {
     use sparq_zk_query::{
         credential::dataset_commitment,
         envelope_policy,
@@ -1073,6 +1073,72 @@ fn reveal_pair(f: &mut Fixture) -> sparq_zk_query::statement::RevealedInputs {
 }
 
 #[test]
+fn direct_emission_refuses_rdfc_plans() {
+    use sparq_zk_query::capacity::{EcdsaBounds, OpeningProfile};
+    let plan = fixture::plan(&catalogue("authenticated-smoke"))
+        .unwrap()
+        .with_opening_profile(OpeningProfile::EcdsaRdfc2019(EcdsaBounds {
+            document_bytes: 512,
+            config_bytes: 512,
+        }));
+    assert_eq!(
+        emit(&plan, None).err(),
+        Some(Error::Unsupported("ecdsa-rdfc-2019 requires Noir".into()))
+    );
+}
+
+#[test]
+fn signed_credential_subject_must_belong_to_the_root_even_without_a_scan() {
+    let mut case = catalogue("authenticated-smoke");
+    case["bounds"]["quadsPerCredential"] = 4.into();
+    let mut f = Fixture::new(&case).unwrap();
+    let original = f.credentials[0].credential.clone();
+    let subject = "<urn:vc> <https://www.w3.org/2018/credentials#credentialSubject>";
+    assert!(original.document.contains(subject));
+    let other = "<urn:other> <https://www.w3.org/2018/credentials#credentialSubject>";
+    for (document, section) in [
+        (
+            format!("{}{subject} <urn:second> .\n", original.document),
+            None,
+        ),
+        (
+            original
+                .document
+                .replace(subject, "<urn:vc> <urn:unrelated>"),
+            Some("issuer"),
+        ),
+        (original.document.replace(subject, other), Some("issuer")),
+        (
+            format!(
+                "{}<urn:other> <https://w3id.org/sparq/vcq#verifiedIssuer> <urn:issuer> .\n",
+                original.document
+            ),
+            Some("term"),
+        ),
+    ] {
+        // Issue each complete document and rebind the commitment. No scan
+        // or holder policy can reject a row on the circuit's behalf.
+        f.credentials[0].credential = sparq_merkle_suite::poseidon::issue(
+            &document,
+            &original.proof_config,
+            &sparq_zk::sig::SecretKey::from_seed(19),
+            original.salt,
+        )
+        .unwrap();
+        assert!(sparq_merkle_suite::poseidon::verify(
+            &f.credentials[0].credential,
+            &f.credentials[0].issuer
+        ));
+        assert_eq!(f.credentials[0].trust_member().is_err(), section.is_some());
+        f.reconstruct().unwrap();
+        let expected = section.map(|name| Error::Invalid(format!("ACIR constraint in {name}")));
+        assert_eq!(emit(&f.plan, Some(f.input())).err(), expected);
+        reveal_signatures(&mut f);
+        assert_eq!(emit(&f.plan, Some(f.input())).err(), expected);
+    }
+}
+
+#[test]
 fn graph_pair_requires_distinct_issuer_or_content() {
     let single = graph_claims(&[CLAIM], &[]);
     assert_eq!(single.trace.result, ResultValue::Ask(false));
@@ -1098,7 +1164,7 @@ fn graph_pair_requires_distinct_issuer_or_content() {
             compiled.artifact,
             emit(&valid.plan, Some(valid.input())).unwrap().artifact
         );
-        reveal_pair(&mut valid);
+        reveal_signatures(&mut valid);
         assert_eq!(
             compiled.artifact,
             emit(&valid.plan, Some(valid.input())).unwrap().artifact
@@ -1122,7 +1188,7 @@ fn different_salts_do_not_distinguish_credentials() {
         "ACIR constraint in credential distinctness".into(),
     ));
     assert_eq!(emit(&pair.plan, Some(pair.input())).err(), rejected);
-    reveal_pair(&mut pair);
+    reveal_signatures(&mut pair);
     assert_eq!(emit(&pair.plan, Some(pair.input())).err(), rejected);
     pair.credentials[1] = pair.credentials[0].clone();
     pair.reconstruct().unwrap();
@@ -1163,7 +1229,7 @@ fn noir_graph_pair_requires_distinct_issuer_or_content() {
         ("reissued", pair),
     ] {
         for revealed in [false, true] {
-            let inputs = revealed.then(|| reveal_pair(&mut f));
+            let inputs = revealed.then(|| reveal_signatures(&mut f));
             let witness = prover_toml_enveloped(
                 &f.plan,
                 &f.credentials,

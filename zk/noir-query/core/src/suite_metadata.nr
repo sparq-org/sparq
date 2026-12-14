@@ -83,26 +83,11 @@ impl<let N: u32> OpenedCredential<N> {
     pub fn verification_method(self) -> TermCell { self.verification_method }
     /// Complete singleton lookup over the authenticated table, never a supplied subset.
     pub fn property(self, subject: TermCell, predicate: TermCell) -> TermCell {
-        let mut value = padding(); let mut matches: u32 = 0;
-        for i in 0..N {
-            let row = self.quads[i];
-            if (i < self.count) & same_term(row[0], subject) & same_term(row[1], predicate) & (row[3].kind() == 0) {
-                value = row[2]; matches = matches + 1;
-            }
-        }
-        assert(matches <= 1, "property cardinality"); value
+        property(self.quads, self.count, subject, predicate)
     }
     /// The unique default-graph VerifiableCredential subject, or canonical absence.
     pub fn credential_subject(self) -> TermCell {
-        let mut value = padding(); let mut matches: u32 = 0;
-        for i in 0..N {
-            let row = self.quads[i];
-            if (i < self.count) & same_term(row[1], crate::term::iri_rdf_type())
-                & same_term(row[2], crate::term::iri_vc_type()) & (row[3].kind() == 0) {
-                value = row[0]; matches = matches + 1;
-            }
-        }
-        assert(matches <= 1, "credential subject cardinality"); value
+        credential_subject(self.quads, self.count)
     }
     pub fn valid_from(self) -> TermCell { self.property(self.credential_subject(), crate::term::iri_valid_from()) }
     pub fn valid_until(self) -> TermCell { self.property(self.credential_subject(), crate::term::iri_valid_until()) }
@@ -310,4 +295,27 @@ pub fn open_digest_credential_mixed_hidden<let N: u32, let S: u32, let K: u32, l
     let opened = open_digest_credential_mixed_revealed(raw_short, raw_long, long_index, salts, salt, count,
         configuration, created_raw, method_raw, pk, credential_index);
     authenticate_signature(opened, pk, r, s, e, e_k)
+}
+
+pub(crate) fn property<let N: u32>(quads: [[TermCell;4];N], count: u32, subject: TermCell, predicate: TermCell) -> TermCell {
+    let mut value = padding(); let mut matches: u32 = 0;
+    for i in 0..N {
+        let row = quads[i];
+        if (i < count) & same_term(row[0], subject) & same_term(row[1], predicate) & (row[3].kind() == 0) {
+            value = row[2]; matches = matches + 1;
+        }
+    }
+    assert(matches <= 1, "property cardinality"); value
+}
+
+pub(crate) fn credential_subject<let N: u32>(quads: [[TermCell;4];N], count: u32) -> TermCell {
+    let mut value = padding(); let mut matches: u32 = 0;
+    for i in 0..N {
+        let row = quads[i];
+        if (i < count) & same_term(row[1], crate::term::iri_rdf_type())
+            & same_term(row[2], crate::term::iri_vc_type()) & (row[3].kind() == 0) {
+            value = row[0]; matches = matches + 1;
+        }
+    }
+    assert(matches <= 1, "credential subject cardinality"); value
 }

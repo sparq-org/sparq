@@ -5,10 +5,13 @@ pub mod capacity;
 pub mod closed_arith;
 pub mod codegen;
 pub mod credential;
+mod credential_content;
 pub mod credential_graphs;
 mod disclosure;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod driver;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod ecdsa;
 pub mod envelope_policy;
 pub mod interp;
 pub mod interp_closed_group;

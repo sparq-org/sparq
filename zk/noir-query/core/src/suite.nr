@@ -2,7 +2,7 @@
 use poseidon::poseidon2::Poseidon2;
 use compose::issuer::{Point, schnorr_verify};
 use crate::term::{TermCell, field_lt};
-use crate::suite_constants::{QUAD_DOMAIN, CONTENT_DOMAIN, SALT_DOMAIN, LEAF_DOMAIN, NODE_DOMAIN, MESSAGE_DOMAIN, SUITE_ID, KIND_IRI, KIND_BLANK_NODE, KIND_LITERAL};
+use crate::suite_constants::{QUAD_DOMAIN, SALT_DOMAIN, LEAF_DOMAIN, NODE_DOMAIN, MESSAGE_DOMAIN, SUITE_ID, KIND_IRI, KIND_BLANK_NODE, KIND_LITERAL};
 
 pub fn quad_hash(enc: [Field; 4]) -> Field {
     Poseidon2::hash([QUAD_DOMAIN, enc[0], enc[1], enc[2], enc[3]], 5)
@@ -26,7 +26,6 @@ pub(crate) fn credential_root_and_content<let N: u32>(
     assert((count > 0) & (count <= N), "wrong count");
     let mut row: [Field; N] = [0; N];
     let mut previous: Field = 0;
-    let mut content: Field = 0;
     for i in 0..N {
         let mut value: Field = 0;
         if i < count {
@@ -39,7 +38,6 @@ pub(crate) fn credential_root_and_content<let N: u32>(
             let q = quad_hash([quad[0].enc(), quad[1].enc(), quad[2].enc(), quad[3].enc()]);
             if i > 0 { assert(field_lt(previous, q), "quads not strictly increasing"); }
             previous = q;
-            content = Poseidon2::hash([content, q], 2);
             assert(salts[i] == leaf_salt(salt, i), "leaf salt not derived from tree salt");
             value = leaf(q, salt, i);
         } else {
@@ -59,7 +57,7 @@ pub(crate) fn credential_root_and_content<let N: u32>(
         let covered = 1 << (level + 1);
         if (count > covered / 2) & (count <= covered) { result = row[0]; }
     }
-    (result, Poseidon2::hash([CONTENT_DOMAIN, count as Field, content], 3))
+    (result, crate::credential_content::digest(quads, count))
 }
 
 /// Both configuration halves are range-constrained by their u128 types.

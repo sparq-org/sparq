@@ -375,7 +375,7 @@ fn signed_dataset_derives_each_issuer_from_its_authorized_identity_method_and_ke
         }
     };
     let document = |issuer: &str| {
-        format!("<urn:credential> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:credential> <https://www.w3.org/2018/credentials#issuer> <{issuer}> .\n<urn:subject> <urn:fact> <urn:value> .\n")
+        format!("<urn:credential> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:credential> <https://www.w3.org/2018/credentials#issuer> <{issuer}> .\n<urn:credential> <https://www.w3.org/2018/credentials#credentialSubject> <urn:subject> .\n<urn:subject> <urn:fact> <urn:value> .\n")
     };
     let trust: Vec<_> = (1..=2)
         .map(|i| TrustMember {
@@ -418,7 +418,7 @@ fn signed_dataset_derives_each_issuer_from_its_authorized_identity_method_and_ke
         assert_eq!(path.len(), set.depth as usize);
     }
     let dataset = assemble_issuer_dataset(&credentials, &trust, [7; 32]).unwrap();
-    assert_eq!(dataset.credential_counts(), [3, 3]);
+    assert_eq!(dataset.credential_counts(), [4, 4]);
     let predicate = SuiteEncoder
         .encode(&Term::NamedNode(NamedNode::new_unchecked(VERIFIED_ISSUER)))
         .unwrap();
@@ -433,7 +433,7 @@ fn signed_dataset_derives_each_issuer_from_its_authorized_identity_method_and_ke
         assert!(dataset
             .quads()
             .contains(&[graph, predicate, issuer, issuer_graph]));
-        assert_eq!(dataset.quads().iter().filter(|q| q[3] == graph).count(), 3);
+        assert_eq!(dataset.quads().iter().filter(|q| q[3] == graph).count(), 4);
     }
     let mut reordered = trust.clone();
     reordered.reverse();

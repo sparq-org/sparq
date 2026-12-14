@@ -1,6 +1,22 @@
 use sparq_merkle_suite::{key_class as k, poseidon as p, Fr};
 use sparq_zk::field::field_from_hex_str_strict;
 use std::collections::BTreeMap;
+
+#[test]
+fn content_domain_matches_the_shared_noir_digest() {
+    let source = include_str!("../../../zk/noir-query/core/src/credential_content.nr");
+    let value = source
+        .lines()
+        .find_map(|line| line.strip_prefix("global CONTENT_DOMAIN: Field = "))
+        .unwrap();
+    assert_eq!(
+        field_from_hex_str_strict(value.trim_end_matches(';')).unwrap(),
+        Fr::from(p::CONTENT_DOMAIN)
+    );
+    // One definition: the suite constants table does not carry another one.
+    assert!(!SOURCE.contains("CONTENT_DOMAIN"));
+}
+
 const SOURCE: &str = include_str!("../../../zk/noir-query/core/src/suite_constants.nr");
 #[test]
 fn every_noir_constant_equals_its_rust_source() {
@@ -52,7 +68,6 @@ fn every_noir_constant_equals_its_rust_source() {
     for (name, value) in [
         ("TERM_DOMAIN", p::TERM_DOMAIN),
         ("QUAD_DOMAIN", p::QUAD_DOMAIN),
-        ("CONTENT_DOMAIN", p::CONTENT_DOMAIN),
         ("SALT_DOMAIN", p::SALT_DOMAIN),
         ("LEAF_DOMAIN", p::LEAF_DOMAIN),
         ("NODE_DOMAIN", p::NODE_DOMAIN),

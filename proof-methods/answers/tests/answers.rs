@@ -766,6 +766,101 @@ fn issuer_graph_and_repeated_variables_do_not_select_unrelated_statements() {
 }
 
 #[test]
+#[ignore = "requires the pinned native Noir compiler, backend and CRS"]
+fn native_ecdsa_lender() {
+    let dir = tempfile::tempdir().unwrap();
+    let crs = std::env::temp_dir().join("sparq_noir_query_crs");
+    let compiler = compiler(dir.path(), &crs);
+    use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+    let signer = SigningKey::random(&mut rand_core::OsRng);
+    let (wallet, keys) = bank_with_p256(&signer);
+    for (q, expected) in [
+        (Q1, Answer::Ask(false)),
+        (POSITIVE, Answer::Ask(true)),
+        (
+            AMOUNTS,
+            Answer::Select {
+                variables: vec!["amount".into()],
+                rows: vec![vec![Some(
+                    "\"1310\"^^<http://www.w3.org/2001/XMLSchema#integer>".into(),
+                )]],
+            },
+        ),
+    ] {
+        let circuit =
+            Circuit::prepare_ecdsa(&compiler, q, BOUNDS, SignatureMode::Hidden, BYTES).unwrap();
+        assert_eq!(circuit.declaration().suite, "ecdsa-rdfc-2019");
+        let req = request(q, &keys, &[&circuit]);
+        let p = prove(&circuit, &req, &wallet, &options()).unwrap();
+        let frame: serde_json::Value = serde_json::from_slice(&proof_bytes(&p)).unwrap();
+        assert_eq!(frame["signatures"], serde_json::json!([]));
+        let store = Store::default();
+        let v = verifier(&store);
+        assert_eq!(p.result_kind, ResultKind::Exact);
+        let mut contained = p.clone();
+        contained.result_kind = ResultKind::Contained;
+        assert_eq!(
+            verify(&circuit, &req, &contained.encode(), &v),
+            Err(Rejection::ResultForm)
+        );
+        let mut bad = p.clone();
+        bad.commitment[0] ^= 1;
+        assert!(verify(&circuit, &req, &bad.encode(), &v).is_err());
+        assert_eq!(
+            verify(&circuit, &req, &p.encode(), &v).unwrap().result,
+            expected
+        );
+        assert_eq!(
+            verify(&circuit, &req, &p.encode(), &v),
+            Err(Rejection::Replay)
+        );
+    }
+
+    let revealed =
+        Circuit::prepare_ecdsa(&compiler, POSITIVE, BOUNDS, SignatureMode::Revealed, BYTES)
+            .unwrap();
+    let mut req = request(POSITIVE, &keys, &[&revealed]);
+    req.modes = vec![Mode::Revealed];
+    let p = prove(&revealed, &req, &wallet, &options()).unwrap();
+    let store = Store::default();
+    let mut bad = p.clone();
+    edit_proof(&mut bad, |frame| {
+        let b = &mut frame["signatures"][0][1][0];
+        *b = serde_json::json!(b.as_u64().unwrap() ^ 1);
+    });
+    assert!(verify(&revealed, &req, &bad.encode(), &verifier(&store)).is_err());
+
+    // Sign a different statement under the same authorized method. The new
+    // disclosure passes native verification independently of the proof.
+    let original = &wallet.ecdsa[0];
+    let other = original.document.replace("1310", "1311");
+    assert_ne!(original.document, other);
+    let data = sparq_zk_query::ecdsa::hash_data(&other, &original.proof_config);
+    let signature: Signature = signer.sign(&data);
+    let raw = signature.to_bytes();
+    sparq_vc::ecdsa::verify_p256(signer.verifying_key(), &data, &raw).unwrap();
+    let mut substituted = p.clone();
+    edit_proof(&mut substituted, |frame| {
+        let disclosure = &mut frame["signatures"][0];
+        let point = signer.verifying_key().to_encoded_point(true);
+        assert_eq!(disclosure[0], format!("u{}", URL_SAFE_NO_PAD.encode(point)));
+        assert_ne!(disclosure[1], serde_json::json!(data.as_slice()));
+        disclosure[1] = serde_json::json!(data.as_slice());
+        disclosure[2] = format!("u{}", URL_SAFE_NO_PAD.encode(raw)).into();
+    });
+    assert_eq!(
+        verify(&revealed, &req, &substituted.encode(), &verifier(&store)),
+        Err(Rejection::InvalidProof)
+    );
+    assert_eq!(
+        verify(&revealed, &req, &p.encode(), &verifier(&store))
+            .unwrap()
+            .result,
+        Answer::Ask(true)
+    );
+}
+
+#[test]
 fn p256_alumni_vector_authenticates_the_same_dataset_for_both_methods() {
     let multikey = "zDnaepBuvsQ8cpsWrVKw8fbpGpvPeNSjVPTWoq6cRqaYzBKVP";
     let key = bs58::decode(&multikey[1..]).into_vec().unwrap();
@@ -842,6 +937,9 @@ fn p256_alumni_vector_authenticates_the_same_dataset_for_both_methods() {
 fn suite_is_bound_to_each_offer_and_issuer_key() {
     let (wallet, keys) = bank();
     let req = request(POSITIVE, &keys, &DISCLOSURE_METHODS);
+    let mut reordered = req.clone();
+    reordered.keys.reverse();
+    assert_eq!(req.digest().unwrap(), reordered.digest().unwrap());
     let mut swapped = req.clone();
     for issuer in &mut swapped.keys {
         issuer.key = match issuer.key {

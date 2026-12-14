@@ -54,7 +54,7 @@ pub fn sign_ed25519(
     )
 }
 
-/// Issue a P-256 ecdsa-rdfc-2019 credential for full disclosure or the V5 guest.
+/// Issue a P-256 ecdsa-rdfc-2019 credential for the circuit, full disclosure or the V5 guest.
 pub fn sign_p256(
     doc: &[Triple],
     method: &str,
