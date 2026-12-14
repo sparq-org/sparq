@@ -1012,8 +1012,9 @@ values, join, filter, projection, distinct and slice nodes, and the filter expre
 an ordinary filter node is built from variables, constants, the six comparison
 operators, `&&`, `||`, `!` and `IN`, so that its value on a row depends on that row
 alone. The release classifies the nodes of the lowered plan, which the plan hash covers.
-It gives arithmetic, `EXISTS` and aggregates nodes of other kinds, and it gives such kinds
-to a property path or a join under limits per table where its lowering needs them.
+It gives arithmetic, `EXISTS` and aggregates nodes of other kinds, as well as a join when
+the limit per table of an input or of its output is above 4, and a property path that it
+does not lower to scans and joins.
 
 #rid("CIRC-38")
 An entry #strong[MUST] have the `openingProfile` `indexed` or `indexed-presence` exactly
@@ -1077,22 +1078,23 @@ opened quads is therefore a true ASK over every quad of the credentials.
 
 #rid("CIRC-41")
 For an entry with the indexed member, the conditions C3, C4, C5, C9 and C10 of
-#rref("CIRC-26") #strong[MUST] read as follows for every occupied slot $i$ of a plan that
-opens scans; the other conditions stay as they are.
+#rref("CIRC-26") #strong[MUST] read as follows for a plan that opens scans; the other
+conditions stay as they are.
 
-/ C3: For a slot at or above $n$, the quad count, every run length and every range start
-  are 0, and its other values enter no table and no check. Opened quads, paths and
+/ C3: The bytes of a lexical form of an opened quad beyond its length are 0. For a slot at
+  or above $n$, the quad count, every run length and every range start are 0, and its
+  other values enter no table and no check. Opened quads, paths and
   positions beyond the length of a run, or beyond the quads that a path-opened scan
   reads, enter no table and no check. The siblings of a path beyond the depth of the
   slot's tree are 0.
-/ C4: `S.KeyValid` accepts the key. The signed message $m_i$ is the value of
+/ C4: For every occupied slot $i$: `S.KeyValid` accepts the key. The signed message $m_i$ is the value of
   #mrk("MRK-53") for the slot's tree salt, quad count, primary root, index root, issuer
   digest, configuration digest, creation time and verification method, as #mrk("MRK-56")
   requires; the index root is the root that the openings return or, without an opening, a
   private input. The quad count is at most `credentialQuadBounds[i]`. Every opening of the
   slot is a path or range opening of the index tree with that salt and count.
 / C5: Every two occupied slots have different issuer digests.
-/ C9: The issuer of the slot is the IRI whose term identity is $P(1, iota)$ and whose term
+/ C9: For every occupied slot, the issuer of the slot is the IRI whose term identity is $P(1, iota)$ and whose term
   hash is $P(1, iota, 0)$ for the issuer digest $iota$. The cell of the issuer in the
   slot's verified-issuer triple carries the term identity (#rref("CIRC-30")), and C6 and
   C7 use the term hash. The table of every opened scan holds the rows of #rref("CIRC-39") or
@@ -1109,12 +1111,14 @@ opens scans; the other conditions stay as they are.
 
 C5 meets #mrk("MRK-35") by admitting one credential of each issuer. For a plan that opens
 scans, `Prove` #strong[MUST] refuse when two credentials have one issuer, and when a
-literal that the circuit reads as a value has a datatype other than `xsd:integer`,
-`xsd:decimal`, `xsd:date`, `xsd:dateTime`, `xsd:boolean` and `xsd:string`, or a lexical
-form of more than 32 bytes for one of the first five. A literal is read as a value by a
-selector with an object or an interval, at the neighbours of such a range included, and
-by an ordinary filter that compares it. These cases belong to the closed list of
-#rref("CIRC-6"). C4 with
+literal that a selector with an object or an interval reads, the neighbours of its range
+included, has a datatype other than `xsd:integer`, `xsd:decimal`, `xsd:date`,
+`xsd:dateTime`, `xsd:boolean` and `xsd:string`, or a lexical form longer than 32 bytes
+for one of the first five or longer than the object capacity of Table 7 for
+`xsd:string`. These cases belong to the closed list of #rref("CIRC-6"). A filter reads
+the literals of opened quads as it reads those of a whole opening. For such a plan, step 3
+of `Prove` evaluates the plan over the opened tables for the cases of #rref("CIRC-6") and
+the table limits, and over the input dataset of all quads for the answer. C4 with
 #mrk("MRK-58") gives steps 4 to 6 of Convert Payload on the issuer's word (A6,
 #mrk("MRK-32")). The issuer digest enters the signed message, so the issuer that C7
 authorizes is the one that signed the quads.
@@ -1131,7 +1135,8 @@ request takes is therefore a measurement for the credentials expected.
   registered (#rref("CIRC-29"), #rref("CIRC-36")); whether they admit credential checks,
   operator nodes beyond those of an openable plan, and range-opened patterns with a
   constant subject and a variable in another position, which open every credential whole
-  today; and the evidence for C3 to C5, C9 and C10 as #rref("CIRC-41") reads them, which
+  today; which literal reads of an ordinary filter over opened quads the circuit supports,
+  which follows the change under review in detail; and the evidence for C3 to C5, C9 and C10 as #rref("CIRC-41") reads them, which
   is _assumed_ (Issue 6) and covered by tests of the gadgets of the change under review
   for the indexed member. The order of the index tree rests on the issuer (A6). A
   registered configuration with vectors for each condition closes this issue.
