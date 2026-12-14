@@ -308,7 +308,7 @@ fn engine(reps: usize, credentials: &[&Credential], text: &str, line: &mut serde
     line["statements"] = graph.len().into();
     if reps > 0 {
         line["load"] = time(reps, || (), |()| load());
-        line["query"] = time(reps, || (), |()| run(&graph));
+        line["evaluation"] = time(reps, || (), |()| run(&graph));
     }
 }
 
@@ -346,7 +346,7 @@ fn main() {
                     "benchmark": fixture.benchmark,
                     "query": q.id,
                     "form": q.form,
-                    "holder": holder.iri,
+                    "subject": holder.iri,
                     "set": set,
                     "credentials": creds.len(),
                     "issuers": creds.iter().map(|c| c.issuer.as_str()).collect::<std::collections::BTreeSet<_>>().len(),
