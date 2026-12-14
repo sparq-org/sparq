@@ -1114,9 +1114,10 @@ conditions stay as they are.
 
 C5 meets #mrk("MRK-35") by admitting one credential of each issuer. For a plan that opens
 scans, `Prove` #strong[MUST] refuse when two credentials have one issuer, and when a
-literal of an opened quad that an ordinary filter reads as a value is outside the classes
-that the circuit reads as values: the `xsd:string` literals and the literals whose
-comparison key has the class `0x01`, `0x03`, `0x05` or `0x08`
+literal of an opened quad that an ordinary filter reads as a value through a private
+opening is outside the classes that the circuit reads as values; a literal equal to a
+constant of the query is read through that constant. The circuit reads as values the
+`xsd:string` literals and the literals whose comparison key has the class `0x01`, `0x03`, `0x05` or `0x08`
 #cite("ZK-MERKLE-CRYPTOSUITE"), each with a lexical form of at most the object capacity
 of Table 7. These cases belong to the closed list of #rref("CIRC-6"). A selector that
 fixes an object or carries an interval reads the literals of a run and of its neighbours
