@@ -18,8 +18,19 @@ use crate::{
 };
 
 pub const METHOD: &str = "urn:sparq:vcq:method:noir-query:v1";
+/// Provisional method identifier for both indexed profiles, including full openings.
+pub const INDEXED_METHOD: &str = "urn:sparq:vcq:method:noir-query-pos:v1";
+/// The method identifier of an opening profile. Every profile outside the
+/// indexed member keeps the original identifier.
+pub fn method(profile: OpeningProfile) -> &'static str {
+    match profile {
+        OpeningProfile::Indexed { .. } => INDEXED_METHOD,
+        _ => METHOD,
+    }
+}
 pub const DIALECT: &str = "urn:sparq:sparql11";
 pub const PROFILE: &str = "urn:sparq:vcq:noir-query:poseidon2-cells:v1";
+pub const INDEXED_SUITE: &str = "urn:sparq:cryptosuite:schnorr-poseidon2-merkle-pos-2026";
 pub const SUITE: &str = "urn:sparq:cryptosuite:schnorr-poseidon2-merkle-2026";
 pub const ECDSA_SUITE: &str = "urn:sparq:cryptosuite:ecdsa-rdfc-2019";
 const BACKEND: &str = "urn:sparq:noir:beta.21:bb:5.0.0-nightly.20260324";
@@ -96,6 +107,7 @@ pub(crate) fn shaped_plan(
     if let Some(quad_bounds) = quad_bounds {
         plan = plan.with_credential_quad_bounds(quad_bounds)?;
     }
+    plan.validated_access()?;
     Ok(plan)
 }
 
@@ -109,7 +121,7 @@ pub fn descriptor(plan: &Plan, key: &[u8]) -> Result<MethodDescriptor, Error> {
         parameters.extend(n.to_be_bytes());
     }
     MethodDescriptor::new(
-        Identifier::new(METHOD).map_err(Error::Protocol)?,
+        Identifier::new(method(plan.opening_profile())).map_err(Error::Protocol)?,
         1,
         Identifier::new(PROFILE).map_err(Error::Protocol)?,
         Digest32::new(Sha256::digest(parameters).into()).map_err(Error::Protocol)?,
@@ -419,16 +431,11 @@ impl Request {
             return Err(Error::Unsupported("evaluation mode".into()));
         }
         if envelope.is_some() {
-            let suite = if opening_profile.ecdsa_bounds().is_some() {
-                ECDSA_SUITE
-            } else {
-                SUITE
-            };
             if requirements.source_evidence() != SourceEvidence::IssuerAuthenticated
                 || !requirements
                     .accepted_suites()
                     .iter()
-                    .any(|s| s.as_str() == suite)
+                    .any(|s| s.as_str() == opening_profile.suite())
             {
                 return Err(Error::Unsupported(
                     "authenticated credential suite policy".into(),
@@ -697,7 +704,11 @@ fn canonical_request(request: &Request, plan: &Plan) -> Result<String, Error> {
     );
     triple("_:r", &format!("{VCQ}query"), literal(stored.query()));
     triple("_:r", &format!("{VCQ}proofMethod"), "_:m".into());
-    triple("_:m", &format!("{VCQ}method"), format!("<{METHOD}>"));
+    triple(
+        "_:m",
+        &format!("{VCQ}method"),
+        format!("<{}>", method(plan.opening_profile())),
+    );
     triple("_:m", &format!("{VCQ}verificationKey"), bytes(&request.key));
     // The local structural encoding is an explicitly named method parameter,
     // never substituted for the request's RDF canonicalization.
@@ -710,7 +721,10 @@ fn canonical_request(request: &Request, plan: &Plan) -> Result<String, Error> {
         "storedRequestEncoding":sparq_query_protocol::LOCAL_ENCODING_PROFILE,
         "storedRequest":URL_SAFE_NO_PAD.encode(sparq_query_protocol::encode_stored_request(stored)),
     });
-    if let Some(bytes) = plan.opening_profile().ecdsa_bounds() {
+    if let OpeningProfile::Indexed { run, .. } = plan.opening_profile() {
+        parameters["bounds"]["openedRun"] = serde_json::json!(run);
+        parameters["suite"] = serde_json::json!(INDEXED_SUITE);
+    } else if let Some(bytes) = plan.opening_profile().ecdsa_bounds() {
         parameters["bounds"]["documentBytes"] = serde_json::json!(bytes.document_bytes);
         parameters["bounds"]["configBytes"] = serde_json::json!(bytes.config_bytes);
     }

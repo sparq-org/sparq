@@ -18,6 +18,7 @@ pub enum Key {
     Ed25519Merkle(Digest),
     Bbs2023(sparq_zkrdf::bbs::PublicKey),
     Schnorr(sparq_zk::sig::PublicKey),
+    IndexedSchnorr(sparq_zk::sig::PublicKey),
     Bbs(sparq_zkrdf::bbs::PublicKey),
 }
 
@@ -29,6 +30,7 @@ impl Key {
             Self::P256Rdfc(_) => sparq_vc::ECDSA_RDFC_2019,
             Self::Ed25519Merkle(_) => VmSuite::EddsaSha256Merkle2026.name(),
             Self::Bbs2023(_) => sd::BBS_SUITE,
+            Self::IndexedSchnorr(_) => sparq_merkle_suite::indexed::NAME,
             Self::Schnorr(_) => "schnorr-poseidon2-merkle-2026",
             Self::Bbs(_) => sparq_zkrdf::declaration().cryptosuite,
         }
@@ -42,7 +44,7 @@ impl Key {
                 ([0x80, 0x24], pk)
             }
             Self::Bbs(pk) | Self::Bbs2023(pk) => ([0xeb, 1], &pk.to_bytes()), // bls12_381-g2-pub
-            Self::Schnorr(pk) => {
+            Self::Schnorr(pk) | Self::IndexedSchnorr(pk) => {
                 return sparq_merkle_suite::metadata::multikey(pk).map_err(|_| Rejection::Issuer);
             }
         };

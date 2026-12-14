@@ -18,6 +18,7 @@ import './consumer-live.mjs';
 import '../test/binary.live.js';
 import '../test/revealed.live.js';
 import '../test/scan.live.js';
+import '../test/indexed.live.js';
 import '../test/layout.live.js';
 test('split prover, seeded issuance and compiler agreement live contracts', async () => {
 const root = fileURLToPath(new URL('../../../', import.meta.url));

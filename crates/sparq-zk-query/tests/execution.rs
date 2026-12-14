@@ -342,12 +342,10 @@ fn generated_n0_shapes_execute_with_exact_table_controls() {
         return;
     };
     let mut paired = fixture();
-    paired.push(CredentialCells {
-        quads: vec![
-            quad(&iri("urn:a"), &iri("urn:q"), &iri("urn:g")),
-            quad(&iri("urn:b"), &iri("urn:q"), &iri("urn:h")),
-        ],
-    });
+    paired.push(CredentialCells::supplied(vec![
+        quad(&iri("urn:a"), &iri("urn:q"), &iri("urn:g")),
+        quad(&iri("urn:b"), &iri("urn:q"), &iri("urn:h")),
+    ]));
     let decimal = |s: &str| {
         oxrdf::Literal::new_typed_literal(
             s,
@@ -355,12 +353,10 @@ fn generated_n0_shapes_execute_with_exact_table_controls() {
         )
         .into()
     };
-    let decimals = vec![CredentialCells {
-        quads: vec![
-            quad(&iri("urn:a"), &iri("urn:p"), &decimal("1.25")),
-            quad(&iri("urn:b"), &iri("urn:p"), &decimal("2.5")),
-        ],
-    }];
+    let decimals = vec![CredentialCells::supplied(vec![
+        quad(&iri("urn:a"), &iri("urn:p"), &decimal("1.25")),
+        quad(&iri("urn:b"), &iri("urn:p"), &decimal("2.5")),
+    ])];
     let cases = vec![
         ("SELECT ?s WHERE {?s <urn:p> ?x}", fixture()),
         ("SELECT ?s WHERE {?s <urn:p> ?x . ?s <urn:p> ?y}", fixture()),
@@ -556,13 +552,11 @@ fn constant_membership_length_is_data_and_inactive_values_cannot_match() {
     let package = generate_operator_fixture(&a).unwrap();
     assert_eq!(a.hash(), short.hash());
     assert_eq!(package, generate_operator_fixture(&short).unwrap());
-    let data = vec![CredentialCells {
-        quads: vec![fixture_support::quad(
-            &fixture_support::iri("urn:s"),
-            &fixture_support::iri("urn:p"),
-            &fixture_support::integer(0),
-        )],
-    }];
+    let data = vec![CredentialCells::supplied(vec![fixture_support::quad(
+        &fixture_support::iri("urn:s"),
+        &fixture_support::iri("urn:p"),
+        &fixture_support::integer(0),
+    )])];
     let yes = sparq_zk_query::interp::evaluate(&a, &data, &FixtureEncoder).unwrap();
     let no = sparq_zk_query::interp::evaluate(&short, &data, &FixtureEncoder).unwrap();
     assert_eq!(yes.result, ResultValue::Ask(true));
@@ -683,13 +677,11 @@ fn inactive_expression_rows_skip_values_but_active_capacity_still_refuses() {
             "inactive_values",
         )
         .unwrap();
-    let data = vec![sparq_zk_query::interp::CredentialCells {
-        quads: vec![fixture_support::quad(
-            &fixture_support::iri("urn:s"),
-            &fixture_support::iri("urn:p"),
-            &fixture_support::integer(1),
-        )],
-    }];
+    let data = vec![sparq_zk_query::interp::CredentialCells::supplied(vec![fixture_support::quad(
+        &fixture_support::iri("urn:s"),
+        &fixture_support::iri("urn:p"),
+        &fixture_support::integer(1),
+    )])];
     assert!(matches!(
         evaluate(&large, &data, &FixtureEncoder),
         Err(sparq_zk_query::Error::Capacity(_))

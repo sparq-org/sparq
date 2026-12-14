@@ -18,6 +18,7 @@ pub const VERIFIED_ISSUER: &str = crate::credential::VERIFIED_ISSUER;
 pub const ISSUER: &str = "https://www.w3.org/2018/credentials#issuer";
 pub fn canonical_credentials(credentials: Vec<Credential>) -> Result<Vec<Credential>, Error> {
     let messages = crate::credential::distinct_messages(&credentials)?;
+    crate::indexed::check_distinct_credentials(&credentials)?;
     let mut keyed: Vec<_> = messages.into_iter().zip(credentials).collect();
     keyed.sort_unstable_by_key(|(message, _)| *message);
     Ok(keyed.into_iter().map(|(_, c)| c).collect())
@@ -197,7 +198,10 @@ fn open_cells(credentials: &[Credential]) -> Result<Vec<CredentialCells>, Error>
                 }
                 quads.push(row);
             }
-            Ok(CredentialCells { quads })
+            Ok(CredentialCells {
+                quads,
+                source: crate::interp::CellSource::Poseidon,
+            })
         })
         .collect()
 }
@@ -347,6 +351,7 @@ pub fn evaluate_cells_for_request(
     encoder: &impl EncodeTerm,
     digest: [u8; 32],
 ) -> Result<crate::interp::Trace, Error> {
+    crate::credential::check_graph_sources(credentials)?;
     let mut quads = vec![];
     let mut counts = vec![];
     let issuer_graph = is_profile(plan)

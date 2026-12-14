@@ -171,6 +171,17 @@ pub fn open_key_checked<let L: u32, let D: u32, let G: u32>(
     check_literal_key_for(open_literal_for_key_check(raw, credential), expected_dt)
 }
 
+/// An indexed opening checks the key with the opened datatype itself, over the
+/// full object backing and on the bracketing neighbours as well as the run. The
+/// admitted datatypes are exactly those the suite's key relation defines,
+/// including the built-in integer subtypes.
+pub(crate) fn open_indexed_literal<let L: u32>(
+    raw: crate::suite_entry::BoundedTermOpening<L, 41, 1>,
+) -> KeyCheckedCell {
+    let opened = open_literal_for_key_check(raw, 0);
+    check_literal_key_for(opened, opened.cell.dt)
+}
+
 // Only fresh construction or a checked full lexical opening reaches this helper.
 fn check_opened_key<let L: u32>(cell: TermCell, lexical: BoundedVec<u8, L>, expected_datatype: Field) -> KeyCheckedCell {
     assert(cell.kind == KIND_LITERAL, "key requires literal");

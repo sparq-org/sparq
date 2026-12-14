@@ -124,6 +124,7 @@ pub struct Wallet {
     pub bbs: Vec<sd::BaseCredential>,
     pub selective: Vec<sd::BaseCredential>,
     pub circuit: Vec<Credential>,
+    pub indexed: Vec<Credential>,
     pub zkrdf: Vec<sparq_zkrdf::Credential>,
 }
 

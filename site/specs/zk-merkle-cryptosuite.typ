@@ -1752,11 +1752,13 @@ Table 11: status of the members.
 The code does not yet meet every requirement of this draft. The sparq project records each
 place where the code differs from this draft as an implementation task, named by the
 requirement identifiers of this document. The change under review for the indexed member
-computes its comparison keys with the legacy timezone reading, which #rref("MRK-11")
-reserves for two older identifiers, and refuses to issue a credential with a literal on
-which the two readings give different keys. The keys of the quads of every credential
-that it issues therefore agree with the reading of #rref("MRK-11"); the key of the
-`created` value of the proof configuration still takes the legacy reading.
+computes the comparison keys of its quads with the legacy timezone reading, which
+#rref("MRK-11") reserves for two older identifiers, and refuses to issue a credential
+with a literal on which the two readings give different keys. The keys of the quads of
+every credential that it issues therefore agree with the reading of #rref("MRK-11"). The
+key of the `created` value of the proof configuration takes the reading of
+#rref("MRK-11"), and the member refuses to issue a credential whose `created` value is
+not an `xsd:dateTime` of class `0x03`.
 
 = Appendix C: Requirement index <sec-mrk-req-index>
 

@@ -60,6 +60,7 @@ pub fn prover_toml(
     salt: [u8; 32],
     issuer_root: [u8; 32],
 ) -> Result<String, Error> {
+    plan.access_for_mode(crate::plan::GenerationMode::Suite)?;
     crate::credential_graphs::check_issuer_registry(plan, credentials)?;
     let mut out = crate::witness::prover_toml_suite_fixture(
         plan,
@@ -131,7 +132,7 @@ pub(crate) fn append_reads(
                     } else {
                         None
                     };
-                    row.push(crate::witness::value_read_opening(
+                    row.push(crate::witness::read_opening(plan)(
                         term.as_ref(),
                         plan.opening_profile().limits().object as usize,
                     )?);

@@ -63,7 +63,7 @@ fn run(v: &Value, enc: &Catalog, out: &mut Value) -> Result<(), Error> {
         }
         quads.push(q);
     }
-    let data = [CredentialCells { quads }];
+    let data = [CredentialCells::supplied(quads)];
     out["stage"] = json!("evaluate");
     let trace = evaluate(&p, &data, enc)?;
     out["lengths"] = json!(trace

@@ -2,7 +2,7 @@
 //! Inputs start at the canonical RDF boundary, after context processing.
 use crate::{
     capacity::EcdsaBounds,
-    credential::{cell, commit_messages, push_distinct_message, SuiteEncoder},
+    credential::{cell, commit_messages, push_distinct, SuiteEncoder},
     envelope_policy::{canonical_set_membership, trust_leaf},
     interp::{Cell, CredentialCells, EncodeTerm, Word},
     request::{Request, SignatureMode},
@@ -95,7 +95,7 @@ fn verify_disclosures(signatures: &[RevealedSignature]) -> Result<RevealedInputs
     };
     for s in signatures {
         let key = s.verify()?;
-        push_distinct_message(&mut inputs.messages, s.message())?;
+        push_distinct(&mut inputs.messages, s.message())?;
         inputs.keys.push(suite::field_bytes(key_word(&key)));
     }
     Ok(inputs)
@@ -252,7 +252,7 @@ pub(crate) fn open<'a>(
         if opening.quads.len() > bounds[slot] as usize {
             return Err(Error::Capacity("per-credential quad count".into()));
         }
-        push_distinct_message(&mut messages, opening.disclosure.message())?;
+        push_distinct(&mut messages, opening.disclosure.message())?;
         let mut quads = vec![];
         for q in &opening.quads {
             let [s, p, o, _] =
@@ -265,7 +265,10 @@ pub(crate) fn open<'a>(
             ]);
         }
         dataset.issuers.push(opening.issuer);
-        dataset.cells.push(CredentialCells { quads });
+        dataset.cells.push(CredentialCells {
+            quads,
+            source: crate::interp::CellSource::Ecdsa,
+        });
         dataset.openings.push(opening);
     }
     dataset.commitment = commit_messages(&messages, salt);

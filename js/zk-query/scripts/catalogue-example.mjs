@@ -3,7 +3,7 @@
 // placeholders derive the same plan as any verifier's real values.
 export const trustMembers = issuer => [{ issuer: 'urn:issuer', verificationMethod: 'urn:method', publicKey: issuer.publicKey }];
 export function examplePolicy(example, issuer, audience) {
-  const { holder, status, validity, freshness, tableRowBounds, openingProfile } = example.envelope ?? {};
+  const { holder, status, validity, freshness, tableRowBounds, openingProfile, openedRun } = example.envelope ?? {};
   return {
     bounds: example.bounds,
     ...(example.credentialQuadBounds === undefined ? {} : { credentialQuadBounds: example.credentialQuadBounds }),
@@ -13,6 +13,7 @@ export function examplePolicy(example, issuer, audience) {
     ...(validity ? { validityTime: 0 } : {}),
     ...(freshness ? { earliestCreated: 0 } : {}),
     ...(tableRowBounds ? { tableRowBounds } : {}),
+    ...(openedRun === undefined ? {} : { openedRun }),
     ...(openingProfile ? { openingProfile } : {}),
   };
 }

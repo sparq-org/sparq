@@ -228,7 +228,7 @@ fn exists_with_values_shares_a_scan_only_when_the_full_table_fits() {
 
     // Each credential fits individually, but a scan of their merge does not.
     let quads = data[0].quads.split_off(2);
-    data.push(CredentialCells { quads });
+    data.push(CredentialCells::supplied(quads));
     let bounds = Bounds {
         credentials: 2,
         quads_per_credential: 2,

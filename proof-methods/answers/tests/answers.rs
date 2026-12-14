@@ -78,6 +78,22 @@ fn native_circuit_comparison() {
     for q in [Q1, POSITIVE] {
         let circuit = Circuit::prepare(&compiler, q, BOUNDS, SignatureMode::Hidden).unwrap();
         compare(q, &wallet, &keys, Some(&circuit));
+        let indexed = Circuit::prepare_with_profile(
+            &compiler,
+            q,
+            BOUNDS,
+            SignatureMode::Hidden,
+            indexed_profile(q),
+        )
+        .unwrap();
+        // The offer declares the method identifier of its opening profile, the
+        // same one the inner request descriptor and canonical RDF carry.
+        assert_eq!(circuit.declaration().iri, sparq_zk_query::request::METHOD);
+        assert_eq!(
+            indexed.declaration().iri,
+            sparq_zk_query::request::INDEXED_METHOD
+        );
+        compare(q, &wallet, &keys, Some(&indexed));
     }
     let revealed = Circuit::prepare(&compiler, POSITIVE, BOUNDS, SignatureMode::Revealed).unwrap();
     let mut req = request(POSITIVE, &keys, &[&revealed]);

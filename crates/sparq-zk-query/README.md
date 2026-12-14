@@ -8,6 +8,8 @@ Public bounds select the smallest fitting credential, quad and table buckets. Th
 Separate public quad limits choose the ordered credential-slot buckets. `OpeningProfile` selects compact
 `Solid` bounds, `LongObjects` for holder Multikey lexicals, or `Extended` for larger resource identifiers.
 The request stores selected opening bounds and optional envelope consumers. The plan hash commits both.
+`OpeningProfile::Indexed { run, presence }` selects a contiguous range of index leaves with bracketing neighbours for exact scans and absence, or a Merkle path for a positive ASK.
+`Plan::opens_scans_by_index` reports the plan-hashed choice. A run exceeding the public per-scan, per-credential `run` capacity is a named refusal. Both profiles use the provisional `request::INDEXED_METHOD` returned by `request::method`.
 
 Constants are public parameters. The plan hash commits to wiring, schemas, row buckets,
 bound-check selection, the generation mode and expression constant datatype classes.
@@ -25,7 +27,10 @@ Equality promotes numbers and compares language strings by text and tag. Well-ty
 For two distinct literal terms, an ill-typed literal or an unsupported datatype causes an expression error. The engine still reports errors for some plain-string comparisons with numbers, dates or booleans.
 [Arithmetic filters](../../skills/zk-query-proofs/references/query-method-contracts.md#closed-graph-fixtures) accept exact XSD integer subtypes in public parameters. Private reads require a supported datatype and lexical length unless the entire cell matches a public parameter. Out-of-range values refuse.
 
-Present credentials in holder order. Both compilers reject repeated signed messages with `Error::DuplicateCredential`; the circuits check each active pair and the verifier checks revealed messages. Distinct issuances may contain identical claims.
+Present credentials in holder order. Use one Merkle member for the entire input and its opening profile. Graph assembly checks this before assigning names. `Credential::cells` retains the member. Use `CredentialCells::supplied(quads)` for unauthenticated operator fixtures.
+Both compilers return `Error::DuplicateCredential` for repeated signed messages. The circuits check active pairs and the verifier checks revealed messages.
+Indexed profiles require a canonical envelope. Presence and range scans admit one credential per issuer and return `Error::Invalid("indexed issuer repeated")` for a repeated issuer, even across distinct documents.
+Whole indexed openings and graph assembly return `Error::DuplicateCredential` for the same issuer and unsalted content (quad count and sorted quad hashes), regardless of tree salt.
 The default graph merges claims. `GRAPH ?g` ranges over request-scoped credential graphs and the reserved `<https://w3id.org/sparq/vcq#verifiedIssuers>` graph of issuer assertions.
 
 EXISTS and NOT EXISTS carry captures through projection and OPTIONAL into nested tests. The planner refuses observable unordered slices and SAMPLE/MIN/MAX captures. A join can use a group key while returning an unrelated MAX. COUNT and unrelated OPTIONAL labels with LIMIT 1 remain available.
@@ -36,15 +41,13 @@ Nonempty negated property sets deduplicate endpoint pairs per direction and foll
 The complete reachability table must fit even when the released answer is smaller.
 See the [property path profile](../../skills/zk-query-proofs/references/query-method-contracts.md#property-paths) for capacity and composition limits.
 
-Status paths carry actual bit-tree depth; active paths constrain unused siblings to zero. Admission checks
-path length before bounded padding. The public accepted-snapshot set depth is separate.
+Status paths carry actual bit-tree depth; active paths constrain unused siblings to zero. Admission checks path length before bounded padding. The public accepted-snapshot set depth is separate.
 
 ## 🚀 Host contracts
 
-Run `cargo test -p sparq-zk-query`. The default-off `ordered-json` feature selects
-serde_json's insertion-order map backend for canonicalization regression tests;
-run it with `cargo test -p sparq-zk-query --features ordered-json`.
-`SPARQ_NOIR_QUERY_SEED` optionally seeds the interpreter differential test; unset, it replays fixed regression seeds. It affects test inputs only.
+Run `cargo test -p sparq-zk-query`. The default-off `ordered-json` feature selects serde_json's insertion-order map backend for
+canonicalization regression tests; run it with `cargo test -p sparq-zk-query --features ordered-json`. `SPARQ_NOIR_QUERY_SEED` optionally
+seeds the interpreter differential test; unset, it replays fixed regression seeds. It affects test inputs only.
 
 `method::Compiler` provides `prepare`, `prove` and `verify`. Choose an artifact root outside a Nargo workspace;
 `with_crs_path` selects a writable CRS cache. Driver, pin guard and challenge-store contracts are shared.
@@ -65,11 +68,9 @@ Existing constructors use listed issuers. For a digest-pinned list or open discl
 Both parties validate detached bytes with `with_issuer_evidence`. Open requires `Compiler::verify_with_issuer_decision` over all signing keys. See [issuer policy](../../skills/zk-query-proofs/references/query-method-contracts.md#issuer-policy).
 Generate supplied-cell programs from a lowered plan with `codegen::generate_operator_fixture(&plan)`.
 
-The request digest is SHA-256 over RDFC canonical N-Quads of this method's request.
-The typed protocol encoding is a named method parameter within that RDF. Public inputs, in order, are request digest, salted input commitment, signature
-mode, request bounds, constant cells, index parameters, canonical result, envelope
-policy group, ordered credential quad bounds, revealed count/messages/keys and
-statement binding. The envelope group carries issuer root/depth, holder flags and issuer list,
+The request digest is SHA-256 over RDFC canonical N-Quads of this method's request. The typed protocol encoding is a named method parameter within that RDF. Public inputs, in order, are request
+digest, salted input commitment, signature mode, request bounds, constant cells, index parameters, canonical result, envelope policy group, ordered credential quad bounds, revealed count/messages/keys
+and statement binding. The envelope group carries issuer root/depth, holder flags and issuer list,
 status flags and snapshot root/depth, validity flag/time, and freshness flag/earliest creation.
 `statement::Layout` generates declarations, reconstructs canonical big endian field
 words, and audits the locally compiled ABI. Cells flatten as bound, kind, encoding,

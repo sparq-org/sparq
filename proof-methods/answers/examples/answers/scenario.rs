@@ -90,6 +90,12 @@ pub fn bank_with_p256(ecdsa: &p256::ecdsa::SigningKey) -> (Wallet, Vec<IssuerKey
     let bbs = sparq_zkrdf::bbs::SecretKey::generate();
     let schnorr = sparq_zk::sig::SecretKey::generate().unwrap();
     let config = "_:proof <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n_:proof <https://w3id.org/security#verificationMethod> <urn:bank:sn> .\n";
+    let indexed_config = config
+        .replace(
+            sparq_merkle_suite::poseidon::SCHNORR_POSEIDON2_MERKLE_2026,
+            sparq_merkle_suite::indexed::NAME,
+        )
+        .replace("urn:bank:sn", "urn:bank:pos");
     let mut seed = [0; 32];
     OsRng.fill_bytes(&mut seed);
     let mut salt = [0; 32];
@@ -125,6 +131,18 @@ pub fn bank_with_p256(ecdsa: &p256::ecdsa::SigningKey) -> (Wallet, Vec<IssuerKey
             issuer_index: 0,
             issuer_siblings: vec![],
         }],
+        indexed: vec![Credential {
+            credential: sparq_merkle_suite::indexed::issue_deterministic(
+                DOCUMENT,
+                &indexed_config,
+                &schnorr,
+                &seed,
+            )
+            .unwrap(),
+            issuer: schnorr.public_key(),
+            issuer_index: 0,
+            issuer_siblings: vec![],
+        }],
     };
     let key = |vm: &str, key| IssuerKey {
         issuer: ISSUER.into(),
@@ -146,6 +164,7 @@ pub fn bank_with_p256(ecdsa: &p256::ecdsa::SigningKey) -> (Wallet, Vec<IssuerKey
                 ),
             ),
             key("urn:bank:sn", Key::Schnorr(schnorr.public_key())),
+            key("urn:bank:pos", Key::IndexedSchnorr(schnorr.public_key())),
             key("urn:bank:bbs", Key::Bbs(bbs.public_key())),
             key(
                 "urn:bank:ec",
@@ -187,11 +206,20 @@ pub fn request(query: &str, keys: &[IssuerKey], methods: &[&dyn ProofMethod]) ->
     }
 }
 
+/// Presence needs a positive ASK, so only the positive query is offered it.
+pub fn indexed_profile(q: &str) -> OpeningProfile {
+    OpeningProfile::Indexed {
+        run: 1,
+        presence: q == POSITIVE,
+    }
+}
+
 pub fn compiler(root: &Path, crs: &Path) -> Compiler {
     let mut allowed = BucketPolicy::default();
     for q in [Q1, POSITIVE, AMOUNTS] {
         let plan = sparq_zk_query::lower::lower(q, BOUNDS).unwrap();
         allowed.allow_plan(&plan);
+        allowed.allow_plan(&plan.clone().with_opening_profile(indexed_profile(q)));
         allowed.allow_plan(&plan.with_opening_profile(OpeningProfile::EcdsaRdfc2019(BYTES)));
     }
     Compiler::new(root, Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk"))

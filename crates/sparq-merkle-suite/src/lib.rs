@@ -5,6 +5,7 @@
 
 pub mod keys;
 pub mod metadata;
+pub mod indexed;
 pub mod poseidon;
 #[cfg(feature = "os-random")]
 pub mod random;

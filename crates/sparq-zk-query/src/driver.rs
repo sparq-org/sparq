@@ -1,5 +1,5 @@
 //! Query preparation and proof lifecycle over the shared native proving driver.
-//! Both credential profiles use the canonical issuer membership tree.
+//! All credential profiles use the canonical issuer membership tree.
 
 use crate::{
     answer::Answer,
@@ -243,10 +243,16 @@ impl Compiler {
         })
     }
     fn compiled(&self, plan: &Plan) -> Result<Arc<Compiled>, Error> {
-        if self.backend.is_some() && plan.opening_profile().ecdsa_bounds().is_some() {
-            return Err(Error::Unsupported("ecdsa-rdfc-2019 requires Noir".into()));
-        }
         let files = if self.backend.is_some() {
+            match plan.opening_profile() {
+                OpeningProfile::Indexed { .. } => {
+                    return Err(Error::Unsupported("indexed opening requires Noir".into()));
+                }
+                OpeningProfile::EcdsaRdfc2019(_) => {
+                    return Err(Error::Unsupported("ecdsa-rdfc-2019 requires Noir".into()));
+                }
+                _ => {}
+            }
             BTreeMap::new()
         } else {
             library_files(&self.zk)?

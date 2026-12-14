@@ -49,7 +49,7 @@ impl<'a> Circuit<'a> {
         bounds: Bounds,
         mode: SignatureMode,
     ) -> Outcome<Self> {
-        Self::prepare_profile(compiler, query, bounds, mode, OpeningProfile::default())
+        Self::prepare_with_profile(compiler, query, bounds, mode, OpeningProfile::default())
     }
 
     /// Select the complete W3C P-256 credential opening for this query key.
@@ -60,7 +60,7 @@ impl<'a> Circuit<'a> {
         mode: SignatureMode,
         bytes: EcdsaBounds,
     ) -> Outcome<Self> {
-        Self::prepare_profile(
+        Self::prepare_with_profile(
             compiler,
             query,
             bounds,
@@ -69,7 +69,8 @@ impl<'a> Circuit<'a> {
         )
     }
 
-    fn prepare_profile(
+    /// Compile the method offer for the selected credential suite and opening.
+    pub fn prepare_with_profile(
         compiler: &'a Compiler,
         query: &str,
         bounds: Bounds,
@@ -123,11 +124,7 @@ impl<'a> Circuit<'a> {
                 dialect: id(request::DIALECT)?,
                 fragment: profile.clone(),
             },
-            accepted_suites: vec![id(if self.profile.ecdsa_bounds().is_some() {
-                request::ECDSA_SUITE
-            } else {
-                request::SUITE
-            })?],
+            accepted_suites: vec![id(self.profile.suite())?],
             accepted_mappings: vec![profile.clone()],
             accepted_linking: vec![profile],
             resources: ResourceBounds::new(req.max_result_size, req.max_presentation_bytes)
@@ -170,8 +167,10 @@ impl<'a> Circuit<'a> {
             .map_err(refusal);
         }
         let mut policy = PolicyInput::default();
+        let indexed = matches!(self.profile, OpeningProfile::Indexed { .. });
         for k in &req.keys {
-            if let Key::Schnorr(key) = &k.key {
+            if let (true, Key::IndexedSchnorr(key)) | (false, Key::Schnorr(key)) = (indexed, &k.key)
+            {
                 policy.trust_members.push(TrustMember {
                     issuer: NamedNode::new(&k.issuer).map_err(|_| Rejection::Issuer)?,
                     verification_method: NamedNode::new(&k.verification_method)
@@ -180,12 +179,13 @@ impl<'a> Circuit<'a> {
                 });
             }
         }
-        request::Request::new_authenticated_with_envelope(
+        request::Request::new_authenticated_with_envelope_and_profile(
             stored,
             self.bounds,
             self.key.clone(),
             policy,
             None,
+            self.profile,
         )
         .and_then(|r| r.with_signature_mode(self.mode))
         .map_err(refusal)
@@ -253,16 +253,20 @@ impl ProofMethod for Circuit<'_> {
             SignatureMode::Hidden => (Mode::Hidden, Disclosure::OnlyResult),
             SignatureMode::Revealed => (Mode::Revealed, Disclosure::Signatures),
         };
+        // One identifier per profile, shared with the request descriptor and
+        // the request's canonical RDF.
+        let iri = request::method(self.profile);
+        let suite = match self.profile {
+            OpeningProfile::Indexed { .. } => sparq_merkle_suite::indexed::NAME,
+            OpeningProfile::EcdsaRdfc2019(_) => sparq_vc::ECDSA_RDFC_2019,
+            _ => sparq_merkle_suite::poseidon::SCHNORR_POSEIDON2_MERKLE_2026,
+        };
         Declaration {
-            iri: request::METHOD,
+            iri,
             result_kind: ResultKind::Exact,
             profile: QueryProfile::CredentialGraphs,
             verification_key: self.key.clone(),
-            suite: if self.profile.ecdsa_bounds().is_some() {
-                sparq_vc::ECDSA_RDFC_2019
-            } else {
-                "schnorr-poseidon2-merkle-2026"
-            },
+            suite,
             mode,
             disclosure,
             parameters: BTreeMap::from([
@@ -311,9 +315,13 @@ impl ProofMethod for Circuit<'_> {
             };
             (p.result, p.input_commitment, frame)
         } else {
+            let credentials = match self.profile {
+                OpeningProfile::Indexed { .. } => &wallet.indexed,
+                _ => &wallet.circuit,
+            };
             let p = self
                 .compiler
-                .prove(&inner, &wallet.circuit, &[], &SuiteEncoder, salt, now)
+                .prove(&inner, credentials, &[], &SuiteEncoder, salt, now)
                 .map_err(refusal)?;
             let frame = Frame {
                 proof: multibase(&p.proof),
@@ -431,5 +439,19 @@ impl ProofMethod for Circuit<'_> {
             )
             .map_err(refusal)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexed_admission_reasons_keep_their_public_rejections() {
+        assert_eq!(
+            refusal(Error::Invalid("indexed issuer repeated".into())),
+            Rejection::InvalidProof
+        );
+        assert_eq!(refusal(Error::DuplicateCredential), Rejection::Credential);
     }
 }

@@ -36,8 +36,10 @@ pub fn comparison_key(literal: &Literal) -> [u8; KEY_BYTES] {
     comparison_key_for(literal, true)
 }
 
-#[cfg(feature = "sha256-salted")]
-pub(crate) fn salted_sha256_comparison_key(literal: &Literal) -> [u8; KEY_BYTES] {
+/// The 31-byte comparison key of `literal` under the current timezone reading.
+/// The legacy reading is reserved for the two older suite identifiers, so a
+/// member outside them reads a timezone this way.
+pub(crate) fn current_timezone_comparison_key(literal: &Literal) -> [u8; KEY_BYTES] {
     comparison_key_for(literal, false)
 }
 

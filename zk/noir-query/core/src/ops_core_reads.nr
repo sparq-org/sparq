@@ -25,17 +25,28 @@ pub fn check_identity_equalities<let R:u32,let V:u32,let K:u32,let L:u32,let P:u
 /// Reads whose columns carry compile-time datatype profiles (`ops_core_suite::READ_*`).
 pub fn check_profiled<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32>(
     input:Table<R,V>,raw:[[BoundedTermOpening<L,41,1>;K];R],columns:[u32;K],profiles:[u32;K],parameters:[crate::table::TermCell;P]) {
-    check_profiled_mode::<R,V,K,L,P,0>(input,raw,columns,profiles,parameters);
+    check_profiled_mode::<R,V,K,L,P,0,0>(input,raw,columns,profiles,parameters);
 }
 pub fn check_identity_profiled<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32>(
     input:Table<R,V>,raw:[[BoundedTermOpening<L,41,1>;K];R],columns:[u32;K],profiles:[u32;K],parameters:[crate::table::TermCell;P]) {
-    check_profiled_mode::<R,V,K,L,P,1>(input,raw,columns,profiles,parameters);
+    check_profiled_mode::<R,V,K,L,P,1,0>(input,raw,columns,profiles,parameters);
 }
 fn check_mode<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let IDENTITY_STRINGS:u32>(
     input:Table<R,V>,raw:[[BoundedTermOpening<L,41,1>;K];R],columns:[u32;K],parameters:[crate::table::TermCell;P]) {
-    check_profiled_mode::<R,V,K,L,P,IDENTITY_STRINGS>(input,raw,columns,[crate::ops_core_suite::READ_ALL;K],parameters);
+    check_profiled_mode::<R,V,K,L,P,IDENTITY_STRINGS,0>(input,raw,columns,[crate::ops_core_suite::READ_ALL;K],parameters);
 }
-fn check_profiled_mode<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let IDENTITY_STRINGS:u32>(
+/// Reads under an indexed opening. The key is checked against the opened
+/// datatype over the full object backing, so the admitted datatypes are the
+/// suite's whole key domain rather than a compiled column profile.
+pub fn check_indexed<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32>(
+    input:Table<R,V>,raw:[[BoundedTermOpening<L,41,1>;K];R],columns:[u32;K],parameters:[crate::table::TermCell;P]) {
+    check_profiled_mode::<R,V,K,L,P,0,1>(input,raw,columns,[crate::ops_core_suite::READ_ALL;K],parameters);
+}
+pub fn check_identity_indexed<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32>(
+    input:Table<R,V>,raw:[[BoundedTermOpening<L,41,1>;K];R],columns:[u32;K],parameters:[crate::table::TermCell;P]) {
+    check_profiled_mode::<R,V,K,L,P,1,1>(input,raw,columns,[crate::ops_core_suite::READ_ALL;K],parameters);
+}
+fn check_profiled_mode<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let IDENTITY_STRINGS:u32,let INDEXED:u32>(
     input:Table<R,V>,raw:[[BoundedTermOpening<L,41,1>;K];R],columns:[u32;K],profiles:[u32;K],parameters:[crate::table::TermCell;P]) {
     assert(input.len<=R,"read table capacity");
     for k in 0..K {
@@ -46,7 +57,9 @@ fn check_profiled_mode<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let IDE
             for p in 0..P {public=public | equal_cell(cell,parameters[p]);}
             let identity_only=(IDENTITY_STRINGS==1) & (cell.dt==crate::suite_constants::DT_STRING);
             if (r<input.len) & cell.bound & (cell.kind==3) & !public & !identity_only {
-                let checked=if profiles[k]==crate::ops_core_suite::READ_ALL {
+                let checked=if INDEXED==1 {
+                    crate::envelope::from_suite_cell(crate::term::open_indexed_literal(raw[r][k]).cell())
+                } else if profiles[k]==crate::ops_core_suite::READ_ALL {
                     crate::ops_core_suite::checked_bounded_literal(cell,raw[r][k])
                 } else {
                     crate::ops_core_suite::checked_profiled_literal(cell,raw[r][k],profiles[k])

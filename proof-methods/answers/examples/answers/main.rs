@@ -41,6 +41,13 @@ fn main() {
         );
         let merkle = Circuit::prepare(&compiler, q, BOUNDS, SignatureMode::Hidden);
         let circuit = Circuit::prepare_ecdsa(&compiler, q, BOUNDS, SignatureMode::Hidden, BYTES);
+        let indexed = Circuit::prepare_with_profile(
+            &compiler,
+            q,
+            BOUNDS,
+            SignatureMode::Hidden,
+            indexed_profile(q),
+        );
         let mut methods = DISCLOSURE_METHODS.to_vec();
         for method in &vm {
             methods.push(method);
@@ -50,11 +57,14 @@ fn main() {
                 methods.push(method);
             }
         }
-        for method in [&merkle, &circuit].into_iter().flatten() {
+        for method in [&merkle, &circuit, &indexed].into_iter().flatten() {
             methods.push(method);
         }
         let req = request(q, &keys, &methods);
-        let mut iris = std::collections::BTreeSet::from([sparq_zk_query::request::METHOD]);
+        let mut iris = std::collections::BTreeSet::from([
+            sparq_zk_query::request::METHOD,
+            sparq_zk_query::request::INDEXED_METHOD,
+        ]);
         iris.extend(req.methods.iter().map(|d| d.iri));
         for iri in iris {
             for issuer in &keys {
@@ -67,6 +77,9 @@ fn main() {
                 let Some(method) = method else {
                     let error = match (&issuer.key, iri) {
                         (Key::Schnorr(_), sparq_zk_query::request::METHOD) => merkle.as_ref().err(),
+                        (Key::IndexedSchnorr(_), sparq_zk_query::request::INDEXED_METHOD) => {
+                            indexed.as_ref().err()
+                        }
                         (Key::P256Rdfc(_), sparq_zk_query::request::METHOD) => {
                             circuit.as_ref().err()
                         }

@@ -77,7 +77,7 @@ fn run(case: &Value, row: &mut Value) -> AnyResult<()> {
     quads.sort_by_key(|q| q.map(|c| c.enc));
     quads.dedup();
     assert_eq!(quads.len() as u64, case["quads"].as_u64().unwrap());
-    let data = [CredentialCells { quads }];
+    let data = [CredentialCells::supplied(quads)];
     for p in plan.parameters() {
         if let Parameter::Term(t) = p {
             encode(t, &mut row["dictionary"])?;

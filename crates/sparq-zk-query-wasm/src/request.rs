@@ -92,6 +92,8 @@ pub(crate) struct Policy {
     /// Lexical opening limits; holder keys need `long-objects`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opening_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_run: Option<u32>,
 }
 impl Policy {
     pub fn normalize(&self) -> Result<Self> {
@@ -215,6 +217,14 @@ impl Policy {
             .collect()
     }
     pub fn profile(&self) -> Result<OpeningProfile> {
+        if let Some(run) = self.opened_run {
+            let presence = match self.opening_profile.as_deref() {
+                Some("indexed-presence") => true,
+                Some("indexed") => false,
+                _ => return Err("openedRun requires an indexed opening".into()),
+            };
+            return Ok(OpeningProfile::Indexed { run, presence });
+        }
         match self.opening_profile.as_deref() {
             None => Ok(OpeningProfile::default()),
             Some(name) => [
@@ -308,7 +318,7 @@ fn native(query: &str, p: &Policy, nonce: &str, key: &[u8]) -> Result<Request> {
             dialect: id(request::DIALECT)?,
             fragment: id(request::PROFILE)?,
         },
-        accepted_suites: vec![id(request::SUITE)?],
+        accepted_suites: vec![id(plan.opening_profile().suite())?],
         accepted_mappings: vec![id(request::PROFILE)?],
         accepted_linking: vec![id(request::PROFILE)?],
         resources: ResourceBounds::new(
@@ -466,6 +476,85 @@ pub(crate) fn agreement(request: &Request, commitment: [u8; 32]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both halves of an indexed choice travel over the wire, and half of one is
+    /// refused rather than quietly dropped out of the plan the hash commits.
+    #[test]
+    fn an_indexed_wire_profile_needs_both_the_name_and_the_run() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../js/zk-query/test/fixtures/authenticated.json"
+        ))
+        .unwrap();
+        let wire: RequestWire = serde_json::from_value(fixture["request"].clone()).unwrap();
+        let with = |name: Option<&str>, run: Option<u32>| {
+            let mut policy = wire.policy.clone();
+            policy.opening_profile = name.map(str::to_owned);
+            policy.opened_run = run;
+            policy.profile()
+        };
+        assert_eq!(
+            with(Some("indexed"), Some(3)).unwrap(),
+            OpeningProfile::Indexed {
+                run: 3,
+                presence: false
+            }
+        );
+        assert_eq!(
+            with(Some("indexed-presence"), Some(1)).unwrap(),
+            OpeningProfile::Indexed {
+                run: 1,
+                presence: true
+            }
+        );
+        for refused in [
+            with(Some("solid"), Some(3)),
+            with(None, Some(3)),
+            with(Some("indexed"), None),
+            with(Some("indexed-presence"), None),
+        ] {
+            assert!(refused.is_err(), "{:?}", refused);
+        }
+    }
+
+    /// The request's canonical RDF declares the method identifier of its
+    /// opening profile, the same one the descriptor carries. Making
+    /// `request::method` constant makes the assertions below fail.
+    #[test]
+    fn the_request_rdf_declares_the_profile_s_method_identifier() {
+        use sparq_zk_query::request::{descriptor, method, INDEXED_METHOD, METHOD};
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../js/zk-query/test/fixtures/authenticated.json"
+        ))
+        .unwrap();
+        let wire: RequestWire = serde_json::from_value(fixture["request"].clone()).unwrap();
+        let key = bytes(&wire.verification_key).unwrap();
+        for (name, run, expected) in [
+            (None, None, METHOD),
+            (Some("indexed"), Some(1), INDEXED_METHOD),
+        ] {
+            let mut policy = wire.policy.clone();
+            policy.opening_profile = name.map(str::to_owned);
+            policy.opened_run = run;
+            let request = native(&wire.query, &policy, &wire.nonce, &key).unwrap();
+            let plan = request.plan().unwrap();
+            assert_eq!(method(plan.opening_profile()), expected);
+            assert_eq!(descriptor(&plan, &key).unwrap().method().as_str(), expected);
+            assert!(
+                request
+                    .canonical_rdf()
+                    .contains(&format!("<{}>", expected)),
+                "{}",
+                request.canonical_rdf()
+            );
+            // The other identifier is nowhere in the same document.
+            let other = if expected == METHOD {
+                INDEXED_METHOD
+            } else {
+                METHOD
+            };
+            assert!(!request.canonical_rdf().contains(&format!("<{}>", other)));
+        }
+    }
 
     #[test]
     fn catalogue_checks_public_row_limit_before_witness_preparation() {

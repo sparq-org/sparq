@@ -7,6 +7,12 @@ live tests/execution.rs::generated_program_executes_trace_and_refuses_changed_ro
 live tests/execution.rs::indexed_scan_hints_execute_in_each_witness_layout
 live tests/execution.rs::repeated_scan_variable_keeps_the_first_position_payload
 live tests/execution.rs::seeded_engine_interpreter_and_circuit_differential
+live tests/indexed.rs::indexed_execution_and_controls
+live tests/indexed.rs::indexed_integer_boundaries_and_interval
+live tests/indexed.rs::indexed_fallback_executes_content_comparison
+live tests/indexed.rs::generated_indexed_programs_compile
+structural tests/indexed.rs::indexed_holder_binding_is_refused_at_preparation
+structural tests/indexed.rs::a_native_backend_refuses_an_indexed_opening
 live tests/proofs.rs::released_checks_complete_the_native_proof
 live tests/proofs.rs::native_proof_reconstructs_inputs_and_consumes_only_after_acceptance
 live tests/proofs.rs::optional_exists_proves_matches_and_fallback_together
