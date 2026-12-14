@@ -39,3 +39,26 @@ index fde92ef..f9d735f 100644
 +        static CUDA: std::sync::Once = std::sync::Once::new();
 +        CUDA.call_once(|| eprintln!("sparq-hash-rows=cuda"));
      }
+diff --git a/risc0/sys/kernels/zkp/metal/poseidon2.metal b/risc0/sys/kernels/zkp/metal/poseidon2.metal
+index cc89e9e..3822450 100644
+--- a/risc0/sys/kernels/zkp/metal/poseidon2.metal
++++ b/risc0/sys/kernels/zkp/metal/poseidon2.metal
+@@ -87,9 +87,9 @@ void multiply_by_m_ext(thread Fp* old_cells) {
+   Fp cells[CELLS];
+   for (uint i = 0; i < CELLS; i++) {
+-    cells[0] = 0;
++    cells[0] = 0u;
+   }
+   Fp tmp_sums[4];
+   for (uint i = 0; i < 4; i++) {
+-    tmp_sums[i] = 0;
++    tmp_sums[i] = 0u;
+   }
+   for (uint i = 0; i < CELLS / 4; i++) {
+@@ -184,5 +184,5 @@ kernel void poseidon2_rows(const device Fp* ROUND_CONSTANTS,
+     // Zero pad to get a CELLS_RATE-aligned number of inputs
+     for (uint i = used; i < CELLS_RATE; i++)  {
+-        cells[i] = 0;
++        cells[i] = 0u;
+     }
+     poseidon2_mix(ROUND_CONSTANTS, M_INT_DIAG, cells);
