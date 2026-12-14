@@ -915,6 +915,67 @@ fn bind_cases() -> [(String, &'static str, bool); 3] {
     ]
 }
 
+const SCORES: &str = r#"<urn:a> <urn:p> <urn:issuer> .
+<urn:a> <urn:score> "4"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<urn:a> <urn:trusted> <urn:issuer> ."#;
+const ISSUER_GROUP: &str = "{ SELECT ?i (MAX(?score) AS ?best) WHERE {
+    ?s <urn:p> ?i ; <urn:score> ?score
+} GROUP BY ?i }";
+
+#[test]
+fn joined_group_key_can_supply_a_capture_without_the_aggregate() {
+    use sparq_zk_query::{credential::assemble_issuer_dataset, interp::evaluate_dataset};
+    let data = [authenticated::canonical_sign(SCORES, 0)];
+    let graph = issuer_graph(&data[0].credential.document);
+    let policy = authenticated::canonical_policy();
+    let dataset = assemble_issuer_dataset(&data, &policy.trust_members, [7; 32]).unwrap();
+    let bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 8,
+        rows_per_table: 2,
+    };
+    let scan = "GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer ?i }";
+    for join in [
+        format!("{scan} {ISSUER_GROUP}"),
+        format!("{ISSUER_GROUP} {scan}"),
+    ] {
+        let query = |form, condition| {
+            format!(
+                "PREFIX vcq: <https://w3id.org/sparq/vcq#>
+                {form} WHERE {{ {condition} {join} FILTER EXISTS {{ ?x <urn:trusted> ?i }} }}"
+            )
+        };
+        for form in ["SELECT ?i ?best", "ASK"] {
+            let query = query(form, "");
+            let plan = lower(&query, bounds).unwrap();
+            let trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+            fixture_support::assert_engine_on_graph(&query, &graph, &trace.result, &SuiteEncoder);
+            if form == "ASK" {
+                assert_eq!(sparq_engine::ask(&graph, &query), Ok(true));
+            } else {
+                let rows = sparq_engine::query(&graph, &query).unwrap().rows;
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0][0].as_ref().unwrap().to_string(), "<urn:issuer>");
+                assert_eq!(rows[0][1], Some(oxrdf::Literal::from(4).into()));
+            }
+        }
+        for condition in [
+            "VALUES ?best { 4 }",
+            "FILTER(?best = 4)",
+            "FILTER EXISTS { ?x <urn:score> ?best }",
+        ] {
+            let query = query("ASK", condition);
+            assert_eq!(
+                lower(&query, bounds).err(),
+                Some(sparq_zk_query::Error::Unsupported(
+                    "SAMPLE/MIN/MAX with observable bindings in EXISTS".into()
+                )),
+                "{query}"
+            );
+        }
+    }
+}
+
 #[test]
 fn optional_subqueries_keep_the_active_graph() {
     for (query, source, expected) in graph_cases() {
@@ -1538,43 +1599,219 @@ fn canonical_status_depth_binds_the_snapshot_and_padding() {
 }
 
 #[test]
-fn correlated_issuer_exists_refuses_hidden_projection_and_optional_capture() {
+#[ignore = "requires the pinned native query toolchain"]
+fn correlated_issuer_exists_executes_projection_and_optional_controls() {
+    let Some(gate) = support::gate(
+        "correlated_issuer_exists_executes_projection_and_optional_controls",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
     use sparq_zk_query::{
-        credential::{VERIFIED_ISSUER, VERIFIED_ISSUERS},
-        Error,
+        credential::{assemble_issuer_dataset, VERIFIED_ISSUER, VERIFIED_ISSUERS},
+        interp::{evaluate_dataset, Cell, ResultValue, Trace},
+        plan::Operator,
+        plan_closed::ClosedOperator,
+        witness::{prover_toml_enveloped, EnvelopeInput, EnvelopeWitness},
     };
-    let issuer_scan = |variable| {
-        format!("GRAPH <{VERIFIED_ISSUERS}> {{?g <{VERIFIED_ISSUER}> ?{variable}}}")
-    };
-    let scan = issuer_scan("i");
-    let independent_scan = issuer_scan("issuer");
-    let bounds = Bounds {
-        credentials: 1,
-        quads_per_credential: 4,
-        rows_per_table: 2,
-    };
-    let hidden = "EXISTS capture hidden by subquery projection";
-    let optional = "EXISTS capture in OPTIONAL right operand";
-    for exists in ["EXISTS", "NOT EXISTS"] {
-        for (body, reason) in [
-            (format!("{{SELECT ?g WHERE {{{scan}}}}}"), hidden),
-            (
-                format!("GRAPH <{VERIFIED_ISSUERS}> {{OPTIONAL {{?g <{VERIFIED_ISSUER}> ?i}}}}"),
-                optional,
-            ),
-            (format!("OPTIONAL {{{{SELECT ?g ?i WHERE {{{scan}}}}}}}"), optional),
-            ("OPTIONAL {{SELECT ?i WHERE {}}}".into(), optional),
-            (
-                format!("{{SELECT ?g WHERE {{{independent_scan} FILTER(?issuer = ?i)}}}}"),
-                hidden,
-            ),
-            (format!("OPTIONAL {{{independent_scan} FILTER(?issuer = ?i)}}"), optional),
-        ] {
-            let query = format!("ASK {{VALUES ?i {{<urn:other>}} FILTER {exists} {{{body}}}}}");
-            let error = lower(&query, bounds).unwrap_err();
-            assert!(matches!(&error, Error::Unsupported(name) if name == reason), "{query}: {error}");
+    #[derive(Clone, Copy)]
+    enum Target {
+        Projection,
+        Group,
+        Fallback,
+        Minus,
+        Optional,
+    }
+    let policy = authenticated::canonical_policy();
+    let claim = "<urn:a> <urn:p> <urn:issuer> .";
+    let plain = [authenticated::canonical_sign(claim, 0)];
+    let scored = [authenticated::canonical_sign(SCORES, 0)];
+    let labelled = [authenticated::canonical_sign(
+        &format!("{claim}\n<urn:a> <urn:label> \"A\" .\n<urn:b> <urn:label> \"B\" ."),
+        0,
+    )];
+    let [digest, alternate_digest] = [[7; 32], [8; 32]];
+    let scan = format!("GRAPH <{VERIFIED_ISSUERS}> {{ ?g <{VERIFIED_ISSUER}> ?i }}");
+    let optional =
+        format!("GRAPH <{VERIFIED_ISSUERS}> {{ OPTIONAL {{ ?g <{VERIFIED_ISSUER}> ?i }} }}");
+    let nested_projection = format!(
+        "{{ SELECT ?s WHERE {{ ?s <urn:p> ?o FILTER EXISTS {{
+        GRAPH <{VERIFIED_ISSUERS}> {{ ?g <{VERIFIED_ISSUER}> ?o }} MINUS {{ {scan} }}
+    }} }} }}"
+    );
+    let nested_optional = format!(
+        "OPTIONAL {{ ?g <urn:p> ?i }} FILTER EXISTS {{
+        ?x <urn:p> ?i MINUS {{ GRAPH <{VERIFIED_ISSUERS}> {{ ?c <{VERIFIED_ISSUER}> ?i }} }}
+    }}"
+    );
+    let minus_first = format!(
+        "?s <urn:p> ?x MINUS {{ ?s <urn:p> ?i }}
+         FILTER NOT EXISTS {{ {{ SELECT ?g WHERE {{ {scan} }} }} }}"
+    );
+    let local_test = format!("FILTER EXISTS {{ {scan} MINUS {{ ?a <urn:p> ?i }} }}");
+    let local_projection = format!("{{ SELECT ?s WHERE {{ ?s <urn:p> ?i {local_test} }} }}");
+    let local_optional = format!("OPTIONAL {{ ?s <urn:p> ?i }} {local_test}");
+    let optional_condition = "OPTIONAL {
+        VALUES ?s { <urn:a> } FILTER EXISTS { ?s <urn:p> ?i }
+    } FILTER(?s = <urn:a>)";
+    let labels = format!(
+        "{scan} OPTIONAL {{
+            {{ SELECT ?g ?label WHERE {{ GRAPH ?g {{ ?s <urn:label> ?label }} }} LIMIT 1 }}
+        }}"
+    );
+    let joined_group = format!("{scan} {ISSUER_GROUP}");
+    let other = "VALUES ?i { <urn:other> }";
+    let issuer = "VALUES ?i { <urn:issuer> }";
+    let unbound = "VALUES ?i { UNDEF }";
+    // ASK with EXISTS and NOT EXISTS can both succeed for a mixed input.
+    let matched = [true, false];
+    let missed = [false, true];
+    for (body, outer, [positive, negative], target) in [
+        (
+            "?x <urn:trusted> ?i".into(),
+            joined_group.as_str(),
+            matched,
+            Target::Group,
+        ),
+        (
+            "{ SELECT REDUCED ?g WHERE { ?g <urn:p> ?i VALUES ?x { 1 2 } } OFFSET 1 }".into(),
+            issuer,
+            matched,
+            Target::Projection,
+        ),
+        (minus_first.clone(), other, matched, Target::Minus),
+        (minus_first, issuer, missed, Target::Minus),
+        (local_projection.clone(), unbound, matched, Target::Minus),
+        (
+            local_projection,
+            "VALUES ?i { <urn:other> UNDEF }",
+            [true, true],
+            Target::Minus,
+        ),
+        (local_optional.clone(), unbound, matched, Target::Minus),
+        (
+            local_optional,
+            "OPTIONAL { ?u <urn:absent> ?i }",
+            matched,
+            Target::Minus,
+        ),
+        ("?x <urn:p> ?i".into(), labels.as_str(), matched, Target::Optional),
+        (format!("{{ SELECT ?g WHERE {{ {scan} }} }}"), other, missed, Target::Projection),
+        (format!("{{ SELECT ?g ?i WHERE {{ {scan} }} }}"), other, missed, Target::Projection),
+        (format!("{{ SELECT ?g WHERE {{ {scan} }} }}"), issuer, matched, Target::Projection),
+        (format!("{{ SELECT DISTINCT ?g WHERE {{ {scan} }} }}"), other, missed, Target::Projection),
+        (optional_condition.into(), other, missed, Target::Fallback),
+        (optional_condition.into(), issuer, matched, Target::Optional),
+        (optional, other, matched, Target::Fallback),
+        (
+            format!("OPTIONAL {{ {{ SELECT ?g ?i WHERE {{ {scan} }} }} }}"),
+            other,
+            matched,
+            Target::Fallback,
+        ),
+        (nested_projection.clone(), other, matched, Target::Minus),
+        (nested_projection, issuer, missed, Target::Minus),
+        (nested_optional.clone(), issuer, matched, Target::Minus),
+        (nested_optional, other, missed, Target::Minus),
+        (
+            "?g <urn:p> ?i OPTIONAL { { SELECT ?g ?label WHERE { ?g <urn:label> ?label } LIMIT 1 } }".into(),
+            issuer,
+            matched,
+            Target::Optional,
+        ),
+    ] {
+        let (data, quads_per_credential) = match target {
+            Target::Optional => (&labelled, 8),
+            Target::Group => (&scored, 8),
+            _ => (&plain, 4),
+        };
+        let graph = issuer_graph(&data[0].credential.document);
+        let [dataset, alternate_dataset] = [digest, alternate_digest]
+            .map(|digest| assemble_issuer_dataset(data, &policy.trust_members, digest).unwrap());
+        let bounds = Bounds {
+            credentials: 1,
+            quads_per_credential,
+            rows_per_table: 2,
+        };
+        for (exists, expected) in [("EXISTS", positive), ("NOT EXISTS", negative)] {
+            let query = format!("ASK {{ {outer} FILTER {exists} {{ {body} }} }}");
+            let plan = lower(&query, bounds).unwrap();
+            let trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+            assert_eq!(trace.result, ResultValue::Ask(expected), "{query}");
+            assert_eq!(sparq_engine::ask(&graph, &query), Ok(expected), "{query}");
+            fixture_support::assert_engine_on_graph(&query, &graph, &trace.result, &SuiteEncoder);
+            let package = sparq_zk_query::codegen::generate(&plan).unwrap();
+            let workspace = fixture_support::Workspace::new(&package);
+            let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+            let render = |trace: &Trace, digest| {
+                prover_toml_enveloped(
+                    &plan,
+                    data,
+                    trace,
+                    digest,
+                    [3; 32],
+                    EnvelopeInput {
+                        policy: &policy,
+                        evidence: &EnvelopeWitness::default(),
+                        revealed: None,
+                    },
+                )
+                .unwrap()
+            };
+            let input = render(&trace, digest);
+            driver
+                .execute(&input, "correlated_issuer")
+                .unwrap_or_else(|error| panic!("{query}: {error}"));
+
+            let (node, table) = plan
+                .nodes()
+                .iter()
+                .enumerate()
+                .find(|(_, node)| match (target, &node.operator) {
+                    (Target::Projection, Operator::Project(_))
+                    | (Target::Group, Operator::Closed(ClosedOperator::Group { .. }))
+                    | (Target::Minus, Operator::Closed(ClosedOperator::Minus { .. })) => true,
+                    (
+                        Target::Fallback | Target::Optional,
+                        Operator::Closed(ClosedOperator::LeftJoin { left, .. }),
+                    ) => !trace.tables[*left as usize].rows.is_empty(),
+                    _ => false,
+                })
+                .unwrap();
+            if let (Target::Fallback, Operator::Closed(ClosedOperator::LeftJoin { right, .. })) =
+                (target, &table.operator)
+            {
+                assert!(trace.tables[*right as usize].rows.is_empty(), "{query}");
+                assert_eq!(
+                    trace.tables[node].rows,
+                    [vec![Cell::default(); table.output.variables.len()]],
+                    "expected the unmatched left row for {query}"
+                );
+            }
+            let mut altered = trace.clone();
+            let rows = &mut altered.tables[node].rows;
+            if rows.pop().is_none() {
+                rows.push(vec![Cell::default(); table.output.variables.len()]);
+            }
+            fixture_support::assert_execution_refused(
+                &driver,
+                &render(&altered, digest),
+                "altered_correlated_table",
+                "operator length",
+            );
+            fixture_support::assert_result_refused(&driver, &trace, |changed| {
+                render(changed, digest)
+            });
+
+            let alternate = evaluate_dataset(&plan, &alternate_dataset, &SuiteEncoder).unwrap();
+            fixture_support::assert_digest_refused(
+                &driver,
+                &input,
+                &render(&alternate, alternate_digest),
+            );
         }
     }
+    support::complete(gate);
 }
 
 #[test]

@@ -6,7 +6,7 @@ use crate::{
     plan_closed::{ClosedOperator as C, Predicate},
     Error,
 };
-use spargebra::algebra::{AggregateExpression, Expression, GraphPattern, OrderExpression};
+use spargebra::algebra::{Expression, GraphPattern};
 
 /// The core lowering has one dispatch hook; later closed families register here.
 pub(super) fn handles(pattern: &GraphPattern, outer: bool) -> bool {
@@ -58,13 +58,6 @@ impl Builder {
         vars.sort_unstable();
         vars.dedup();
         vars
-    }
-    fn captures(&self, context: Option<NodeId>, mut used: impl FnMut(&str) -> bool) -> bool {
-        context.is_some_and(|c| {
-            self.schema(c)
-                .iter()
-                .any(|&v| used(&self.plan.variable_names[v as usize]))
-        })
     }
     /// The body can be evaluated once, without substitution, when every
     /// variable it shares with the outer row is bound on both sides: it is a
@@ -174,18 +167,21 @@ impl Builder {
         self.closed_push(C::Capture { input, row, parent }, vars)
     }
 
-    // Substitution filters VALUES and clears captured cells. It never adds
-    // occurrences, even with duplicates or UNDEF in the public rows.
-    fn bound_values(&mut self, id: NodeId) -> Result<u32, Error> {
+    // Substitution can remove occurrences but never adds them. Count every
+    // public VALUES row, including duplicates and UNDEF, before rounding.
+    fn bound_public_rows(&mut self, id: NodeId) -> Result<u32, Error> {
         let input = match self.plan.nodes[id as usize].operator {
             Operator::Closed(C::Substitute { input, .. }) => input,
             _ => id,
         };
-        if let Operator::Values(rows) = &self.plan.nodes[input as usize].operator {
-            let capacity = crate::capacity::row_bucket(rows.len().max(1) as u32)?;
-            self.plan.nodes[id as usize].output.capacity = capacity;
-        }
-        Ok(self.plan.nodes[id as usize].output.capacity)
+        let rows = match &self.plan.nodes[input as usize].operator {
+            Operator::Values(rows) => rows.len().max(1) as u32,
+            Operator::Unit | Operator::Closed(C::Unit { .. }) => 1,
+            _ => return Ok(self.plan.nodes[id as usize].output.capacity),
+        };
+        let capacity = crate::capacity::row_bucket(rows)?;
+        self.plan.nodes[id as usize].output.capacity = capacity;
+        Ok(capacity)
     }
 
     // Joining one captured occurrence cannot enlarge the right input.
@@ -196,7 +192,7 @@ impl Builder {
         merged: NodeId,
     ) -> Result<(), Error> {
         self.plan.nodes[capture as usize].output.capacity = crate::capacity::row_bucket(1)?;
-        self.plan.nodes[merged as usize].output.capacity = self.bound_values(right)?;
+        self.plan.nodes[merged as usize].output.capacity = self.bound_public_rows(right)?;
         Ok(())
     }
 
@@ -243,9 +239,20 @@ impl Builder {
                     if let Some(id) = self.optional_bgp(body, input)? {
                         return Ok(Predicate::SemiJoin(id));
                     }
+                    // A single triple has at most one match per input quad.
+                    // If the full scan fits, compatibility implements substitution
+                    // even when some outer rows leave a variable unbound.
+                    let bounds = self.plan.bounds;
+                    if matches!(body.as_ref(), GraphPattern::Bgp { patterns } if patterns.len() == 1)
+                        && bounds.credentials * bounds.quads_per_credential <= bounds.rows_per_table
+                    {
+                        return Ok(Predicate::SemiJoin(self.closed_in(body, None, None)?));
+                    }
                 }
+                // The predicate array must match the input table. Size that
+                // table before duplicating the body for each possible row.
                 let mut rights = vec![];
-                for row in 0..self.plan.nodes[input as usize].output.capacity {
+                for row in 0..self.bound_public_rows(input)? {
                     let capture = self.capture(input, row, context)?;
                     rights.push(self.closed_in(body, Some(capture), graph)?);
                 }
@@ -338,7 +345,7 @@ impl Builder {
         // the full square cannot fit, unroll only the public VALUES buckets.
         let compact = graph.is_some() && (slots as usize).pow(2) >= super::MAX_NODES;
         if compact {
-            slots = self.bound_values(left)?;
+            slots = self.bound_public_rows(left)?;
         }
         let mut output = None;
         for row in 0..slots {
@@ -399,28 +406,38 @@ impl Builder {
                 right,
                 expression,
             } => {
+                // Both operands read the same outer solution before joining.
                 let a = self.closed_in(left, context, graph)?;
                 let b = self.closed_in(right, context, graph)?;
-                if context.is_some_and(|c| !self.schema(c).is_empty()) {
-                    let mut used = vec![];
-                    pattern_variables(right, &mut used);
-                    // The parser lifts a top-level OPTIONAL filter into the join condition.
-                    if let Some(e) = expression {
-                        expression_variables(e, &mut used);
-                    }
-                    if self.captures(context, |v| used.iter().any(|name| name == v)) {
-                        return Err(Error::Unsupported(
-                            "EXISTS capture in OPTIONAL right operand".into(),
-                        ));
-                    }
-                }
                 if let Some(e) = expression.as_ref().filter(|e| has_exists(e)) {
                     return self.optional_exists(a, b, e, context, graph);
                 }
+                // The OPTIONAL condition is evaluated for each pair of slots.
+                self.bound_public_rows(a)?;
+                self.bound_public_rows(b)?;
                 let condition = expression
                     .as_ref()
                     .map(|e| self.expression(e))
                     .transpose()?;
+                // An empty group contributes no bindings. Evaluate the lifted
+                // condition over the right table with the same capture, once
+                // outside the pair loop. Keep the left join for empty fallback.
+                if matches!(
+                    self.plan.nodes[a as usize].operator,
+                    Operator::Closed(C::Unit { .. })
+                ) {
+                    if let Some(expr) = condition {
+                        let passing = self.closed_push(
+                            C::Filter {
+                                input: b,
+                                predicate: Predicate::Expression(expr),
+                                context,
+                            },
+                            self.schema(b),
+                        )?;
+                        return self.left_join(a, passing, None, context);
+                    }
+                }
                 self.left_join(a, b, condition, context)
             }
             G::Minus { left, right } | G::Union { left, right } => {
@@ -483,19 +500,9 @@ impl Builder {
                 self.closed_filter(input, expr, context, graph)
             }
             G::Project { inner, variables } => {
+                // Apply the capture while evaluating the child, including
+                // reads of variables omitted from the subquery projection.
                 let input = self.closed_in(inner, context, graph)?;
-                if context.is_some_and(|c| !self.schema(c).is_empty()) {
-                    let mut used = vec![];
-                    pattern_variables(inner, &mut used);
-                    if self.captures(context, |v| {
-                        used.iter().any(|name| name == v)
-                            && !variables.iter().any(|projected| projected.as_str() == v)
-                    }) {
-                        return Err(Error::Unsupported(
-                            "EXISTS capture hidden by subquery projection".into(),
-                        ));
-                    }
-                }
                 let vars = variables
                     .iter()
                     .map(|v| self.variable(v.as_str()))
@@ -588,8 +595,8 @@ impl Builder {
                 }
             }
             G::Join { .. } => self.closed_join(pattern, context, graph),
-            // Match the unscoped choice of full duplicate elimination for REDUCED.
-            G::Distinct { inner } | G::Reduced { inner } if context.is_some() => {
+            G::Reduced { inner } => self.closed_in(inner, context, graph),
+            G::Distinct { inner } if context.is_some() => {
                 let a = self.closed_in(inner, context, graph)?;
                 self.push(Operator::Distinct(a), self.schema(a))
             }
@@ -672,83 +679,7 @@ fn uncorrelated_shape(p: &GraphPattern, bound: &mut Vec<String>) -> bool {
         _ => false,
     }
 }
-// Include variables mentioned below projections and in expressions, which the
-// in-scope schema deliberately omits.
-fn pattern_variables(p: &GraphPattern, out: &mut Vec<String>) {
-    use spargebra::term::NamedNodePattern;
-    use GraphPattern as G;
-    match p {
-        G::Bgp { .. } | G::Path { .. } | G::Values { .. } => {
-            p.on_in_scope_variable(|v| out.push(v.as_str().into()));
-        }
-        G::Join { left, right }
-        | G::Union { left, right }
-        | G::Minus { left, right }
-        | G::Lateral { left, right } => {
-            pattern_variables(left, out);
-            pattern_variables(right, out);
-        }
-        G::LeftJoin {
-            left,
-            right,
-            expression,
-        } => {
-            pattern_variables(left, out);
-            pattern_variables(right, out);
-            if let Some(e) = expression {
-                expression_variables(e, out);
-            }
-        }
-        G::Graph { name, inner } | G::Service { name, inner, .. } => {
-            if let NamedNodePattern::Variable(v) = name {
-                out.push(v.as_str().into());
-            }
-            pattern_variables(inner, out);
-        }
-        G::Extend {
-            inner,
-            variable,
-            expression,
-        } => {
-            out.push(variable.as_str().into());
-            expression_variables(expression, out);
-            pattern_variables(inner, out);
-        }
-        G::Filter { inner, expr } => {
-            expression_variables(expr, out);
-            pattern_variables(inner, out);
-        }
-        G::OrderBy { inner, expression } => {
-            for OrderExpression::Asc(e) | OrderExpression::Desc(e) in expression {
-                expression_variables(e, out);
-            }
-            pattern_variables(inner, out);
-        }
-        G::Group {
-            inner,
-            variables,
-            aggregates,
-        } => {
-            out.extend(variables.iter().map(|v| v.as_str().into()));
-            for (v, aggregate) in aggregates {
-                out.push(v.as_str().into());
-                if let AggregateExpression::FunctionCall { expr, .. } = aggregate {
-                    expression_variables(expr, out);
-                }
-            }
-            pattern_variables(inner, out);
-        }
-        G::Project { inner, variables } => {
-            out.extend(variables.iter().map(|v| v.as_str().into()));
-            pattern_variables(inner, out);
-        }
-        G::Distinct { inner }
-        | G::Reduced { inner }
-        | G::Slice { inner, .. } => pattern_variables(inner, out),
-    }
-}
-
-/// Collect every variable an expression reads. Return false for forms that see outside it.
+/// Collect direct variable reads. Return false for expressions requiring broader scope.
 pub(super) fn expression_variables(e: &Expression, out: &mut Vec<String>) -> bool {
     use Expression as E;
     match e {
@@ -760,10 +691,7 @@ pub(super) fn expression_variables(e: &Expression, out: &mut Vec<String>) -> boo
             out.push(v.as_str().into());
             false
         }
-        E::Exists(body) => {
-            pattern_variables(body, out);
-            false
-        }
+        E::Exists(_) => false,
         E::NamedNode(_) | E::Literal(_) => true,
         E::Or(a, b)
         | E::And(a, b)

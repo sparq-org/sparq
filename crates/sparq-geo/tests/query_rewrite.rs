@@ -426,16 +426,24 @@ fn exists_does_not_capture_an_outer_value_in_the_default_link_check() {
 }
 
 #[test]
-fn exists_subquery_resolves_default_geometry_in_its_own_scope() {
+fn exists_subquery_matches_captured_endpoints_against_default_geometry() {
     let graph = default_geometry_fixture();
-    for (outer, target, expected) in [
-        ("local", "near", &[][..]),
-        ("renamed", "near", &[][..]),
-        ("local", "far", &["<http://example.org/unrelated>"][..]),
+    for (outer, value, target, expected) in [
+        ("local", "unrelated", "near", &[][..]),
+        ("local", "unrelated", "far", &[][..]),
+        ("local", "a", "near", &[][..]),
+        ("local", "a", "far", &["<http://example.org/a>"][..]),
+        ("renamed", "unrelated", "near", &[][..]),
+        (
+            "renamed",
+            "unrelated",
+            "far",
+            &["<http://example.org/unrelated>"][..],
+        ),
     ] {
         let sparql = format!(
             "{PREFIXES} SELECT ?{outer} WHERE {{
-              VALUES ?{outer} {{ ex:unrelated }}
+              VALUES ?{outer} {{ ex:{value} }}
               FILTER EXISTS {{
                 SELECT ?tag WHERE {{ ?local geo:sfEquals ex:{target} ; ex:tag ?tag }}
               }}

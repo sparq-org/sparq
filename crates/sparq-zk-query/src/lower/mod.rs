@@ -77,6 +77,11 @@ pub(crate) fn lower_with_table_rows(
     let mut disclosure = crate::disclosure::Disclosure::default();
     if form == ResultForm::Select {
         disclosure.order = crate::disclosure::order(&mut pattern)?;
+        // Only terminal REDUCED chooses set equality at release. Elsewhere
+        // retain every occurrence for OFFSET and aggregates, as the engine does.
+        if let GraphPattern::Reduced { inner } = pattern {
+            pattern = GraphPattern::Distinct { inner };
+        }
     } else if form == ResultForm::Construct {
         // A final unsliced sort cannot change the graph. Slices stay in the plan.
         crate::disclosure::order(&mut pattern)?;
@@ -222,7 +227,8 @@ impl Builder {
                     .collect();
                 self.push(Operator::Project(input), schema)
             }
-            G::Distinct { inner } | G::Reduced { inner } => {
+            G::Reduced { inner } => self.pattern(inner, outer),
+            G::Distinct { inner } => {
                 let input = self.pattern(inner, outer)?;
                 self.push(Operator::Distinct(input), self.schema(input))
             }
