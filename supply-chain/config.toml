@@ -1174,15 +1174,11 @@ version = "1.16.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.i_float]]
-version = "5.0.0"
+version = "3.0.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.i_key_sort]]
 version = "0.10.3"
-criteria = "safe-to-deploy"
-
-[[exemptions.i_key_sort]]
-version = "0.12.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.i_overlay]]
@@ -1190,7 +1186,7 @@ version = "4.5.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.i_overlay]]
-version = "9.3.0"
+version = "7.0.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.i_shape]]
@@ -1198,7 +1194,7 @@ version = "1.18.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.i_shape]]
-version = "5.0.0"
+version = "3.0.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.i_tree]]
@@ -1206,7 +1202,7 @@ version = "0.18.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.i_tree]]
-version = "0.20.0"
+version = "0.19.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.iana-time-zone]]
@@ -1886,13 +1882,8 @@ version = "1.0.18"
 criteria = "safe-to-deploy"
 
 [[exemptions.proj4rs]]
-version = "0.3.1"
+version = "0.1.10"
 criteria = "safe-to-deploy"
-
-[[exemptions.proj4rs-geodesic]]
-version = "0.2.0"
-criteria = "safe-to-deploy"
-notes = "Geodesic routines from the same project as proj4rs, used by the optional reprojection feature."
 
 [[exemptions.proptest]]
 version = "1.11.0"

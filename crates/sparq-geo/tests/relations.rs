@@ -462,55 +462,6 @@ fn intersection_polygon_clips_line() {
 }
 
 #[test]
-fn line_clipping_preserves_the_shared_cut_point_and_containment() {
-    let line = parse_wkt_literal("LINESTRING(0 0,7 7)").unwrap();
-    let poly = parse_wkt_literal("POLYGON((0 0,10 3,9 8,2 4,0 0))").unwrap();
-    let inside = geof::intersection(&line, &poly).unwrap();
-    let outside = geof::difference(&line, &poly).unwrap();
-    assert!(
-        geof::sf_within(&inside, &poly).unwrap(),
-        "got {}",
-        inside.to_wkt_literal()
-    );
-    // The former grid rounds the crossing at 20/3 toward the interior.
-    let cut = "6.66666666418314 6.66666666418314";
-    assert_eq!(inside.to_wkt_literal(), format!("LINESTRING(0 0,{cut})"));
-    assert_eq!(outside.to_wkt_literal(), format!("LINESTRING({cut},7 7)"));
-}
-
-#[test]
-fn line_clipping_preserves_the_grid_origin_for_decimal_bounds() {
-    // min + (max - min) / 2 and (min + max) / 2 round differently here.
-    let poly = "POLYGON((-1.48 0,8.02 0,8.02 2,-1.48 2,-1.48 0))";
-    let clipped = lex::intersection(poly, "LINESTRING(-1.98 1,8.52 1)").unwrap();
-    assert_eq!(clipped, "LINESTRING(-1.48 1,8.02 1)");
-    assert!(lex::sf_within(&clipped, poly).unwrap());
-}
-
-#[test]
-fn line_clipping_handles_collapsed_and_out_of_range_bounds() {
-    let collapsed = "POLYGON((1 1,1 1,1 1,1 1))";
-    let empty = lex::difference("LINESTRING(1 1,1 1)", collapsed).unwrap();
-    assert!(
-        empty.contains("EMPTY") || empty.contains("()"),
-        "got {empty}"
-    );
-    let line = "LINESTRING(0 0,1e200 1)";
-    let poly = "POLYGON((0 0,1 0,1 1,0 1,0 0))";
-    assert!(matches!(
-        lex::intersection(line, poly),
-        Err(GeoError::Unsupported(_))
-    ));
-    assert!(matches!(
-        lex::difference(line, poly),
-        Err(GeoError::Unsupported(_))
-    ));
-    // A nonzero radius can be too small for a finite legacy scale.
-    let tiny = lex::difference("LINESTRING(0 0,1e-310 0)", "POLYGON((0 0,0 0,0 0,0 0))");
-    assert!(matches!(tiny, Err(GeoError::Unsupported(_))));
-}
-
-#[test]
 fn intersection_line_grazing_polygon_vertex_is_a_multipoint() {
     // A line that only TOUCHES the polygon at an isolated corner vertex (with no
     // in-polygon span): the intersection is that single point as a MULTIPOINT.

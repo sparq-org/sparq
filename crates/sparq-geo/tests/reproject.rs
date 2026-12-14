@@ -139,54 +139,6 @@ fn nad83_lat_long_normalises_into_crs84_long_lat() {
     assert!((p.y() - 34.3).abs() < 1e-9, "lat {}", p.y());
 }
 
-fn assert_point_within(input: &str, polygon: &str, expected: (f64, f64)) {
-    let out = to_crs84(&parse_wkt_literal(input).unwrap()).unwrap();
-    let region = parse_wkt_literal(polygon).unwrap();
-    assert!(
-        geof::sf_within(&out, &region).unwrap(),
-        "got {}",
-        out.to_wkt_literal()
-    );
-    let geo_types::Geometry::Point(p) = out.geometry else {
-        panic!("point in, point out")
-    };
-    assert!((p.x() - expected.0).abs() < 1e-12, "lon {}", p.x());
-    assert!((p.y() - expected.1).abs() < 1e-12, "lat {}", p.y());
-}
-
-#[test]
-fn web_mercator_null_grid_skips_the_cartesian_round_trip() {
-    // The spherical inverse lands just west of 4°E. An extra conversion
-    // through Cartesian coordinates moves it onto the polygon boundary.
-    let check = |code| {
-        assert_point_within(
-            &format!("<{EPSG}/{code}> POINT(445277.96317309426 0)"),
-            "POLYGON((3 -1,4 -1,4 1,3 1,3 -1))",
-            (3.999999999999999, 0.0),
-        );
-    };
-    check(3857);
-    #[cfg(feature = "epsg_full")]
-    check(3785);
-}
-
-#[test]
-fn zero_helmert_retains_the_ellipsoid_shift_at_a_polygon_boundary() {
-    // Seven zero parameters still converted GRS80 to WGS84 via Cartesian coordinates.
-    assert_point_within(
-        &format!("<{EPSG}/4258> POINT(51 5)"),
-        "POLYGON((0 50,10 50,10 51,0 51,0 50))",
-        (5.0, 50.9999999990777),
-    );
-
-    // The same shift follows the inverse projection for Lambert-93.
-    assert_point_within(
-        &format!("<{EPSG}/2154> POINT(700000 6600000)"),
-        "POLYGON((2 46,4 46,4 46.5,2 46.5,2 46))",
-        (3.0, 46.49999999905809),
-    );
-}
-
 #[test]
 fn geographic_codes_agree_with_the_same_point_written_as_4326() {
     // The same physical point written as EPSG:4326 (axis-swapped on parse)
@@ -292,8 +244,11 @@ mod epsg_full {
         // No `+axis=`, but AXIS[…,NORTH],AXIS[…,EAST]: a pure TRANSPOSE of
         // what proj4rs would read. EPSG:8433 (Macao 1920 / Macao Grid) and
         // EPSG:8441 (Tananarive / Laborde Grid) are the registry's only two.
-        // Even where proj4rs supports the projection (Laborde for 8441),
-        // the axis mismatch must prevent a silently transposed result.
+        // A transpose COULD be normalised by swapping (x, y), but neither of
+        // these is evaluable here anyway — 8433 carries no datum information
+        // on an International-1924 ellipsoid, and 8441 needs `+proj=labrd`,
+        // which proj4rs does not implement — so no swap is implemented and
+        // both stay refused rather than silently transposed.
         assert!(proj4_definition(8433).is_none());
         assert!(proj4_definition(8441).is_none());
 
@@ -432,8 +387,13 @@ mod epsg_full {
             let g = parse_wkt_literal(&format!("<{EPSG}/{code}> POINT(0 0)")).unwrap();
             assert!(to_crs84(&g).is_ok(), "EPSG:{code}");
         }
-        // EPSG:8352 passes the axis check, but like its easting/northing
-        // twin EPSG:8353 it uses Krovak, outside the supported projections.
+        // EPSG:8352 (S-JTSK [JTSK03] / Krovak) is admitted on the same
+        // grounds — its `+axis=swu` matches AXIS[…,SOUTH],AXIS[…,WEST]. It is
+        // not EVALUABLE here, though: proj4rs gates its Krovak projection
+        // behind an optional feature this crate does not enable, so the
+        // transform fails loudly. That gap is upstream of the axis rule and
+        // pre-dates it — the already-admitted easting/northing twin
+        // EPSG:8353 fails identically.
         assert!(proj4_definition(8352).is_some_and(|d| d.contains("+axis=swu")));
         for code in [8352, 8353] {
             let g = parse_wkt_literal(&format!("<{EPSG}/{code}> POINT(0 0)")).unwrap();
@@ -443,67 +403,6 @@ mod epsg_full {
                 "EPSG:{code}"
             );
         }
-    }
-
-    #[test]
-    fn newly_available_projections_keep_their_lookup_and_transform_contract() {
-        // Cassini, cylindrical equal area, oblique Mercator and polyconic.
-        // Krovak is covered by the axis-order test above.
-        for code in [2314, 6933, 2057, 5880] {
-            assert!(proj4_definition(code).is_some(), "EPSG:{code}");
-            let g = parse_wkt_literal(&format!("<{EPSG}/{code}> POINT(0 0)")).unwrap();
-            assert!(
-                matches!(to_crs84(&g), Err(GeoError::Parse(m)) if m.contains(&format!("EPSG:{code}"))),
-                "EPSG:{code}"
-            );
-        }
-    }
-
-    #[test]
-    fn registry_coordinates_match_the_previous_projection_engine() {
-        // Compatibility values from proj4rs 0.1.10, not surveyed locations.
-        // Exercise explicit and named semi-minor axes, a scale alias and
-        // both geographic and projected prime meridians.
-        let projected = (421_000.0, 1_234_000.0);
-        let geographic = (0.75_f64.to_degrees(), 0.2_f64.to_degrees());
-        for (code, (x, y), lon, lat) in [
-            (2063, projected, -15.721296402, 11.162251718),
-            (2736, projected, 29.305467382, -78.944485607),
-            (29902, projected, -3.743452424, 62.269648687),
-            (2192, projected, 0.317003212, 38.114219934),
-            (4807, geographic, 11.458844209, 42.971888145),
-            (27572, projected, 131.896135443, 38.113813459),
-        ] {
-            let (actual_lon, actual_lat) = point(code, x, y);
-            assert!((actual_lon - lon).abs() < 1e-8, "EPSG:{code} lon {actual_lon}");
-            assert!((actual_lat - lat).abs() < 1e-8, "EPSG:{code} lat {actual_lat}");
-        }
-    }
-
-    #[test]
-    fn registry_zero_helmert_preserves_the_shift_only_when_specified() {
-        // Both definitions use GRS80. Only EPSG:4617 specifies a seven-zero Helmert.
-        let (_, shifted) = point(4617, 51.0, 5.0);
-        let (_, unshifted) = point(7844, 51.0, 5.0);
-        assert!((shifted - 50.9999999990777).abs() < 1e-12, "lat {shifted}");
-        assert!((unshifted - 51.0).abs() < 1e-12, "lat {unshifted}");
-        // A Cartesian round trip on WGS84 itself resets longitude at the pole.
-        assert_eq!(point(4130, 90.0, 33.0), (0.0, 90.0));
-    }
-
-    #[test]
-    fn polar_laea_keeps_the_previous_side_of_the_twentieth_parallel() {
-        super::assert_point_within(
-            &format!("<{EPSG}/6931> POINT(0 -7316018.004)"),
-            "POLYGON((-1 0,1 0,1 20,-1 20,-1 0))",
-            (0.0, 19.99999998752529),
-        );
-        let (lon, lat) = point(6932, 0.0, 7_316_018.004);
-        assert!(
-            lon.abs() < 1e-12 && (lat + 19.99999998752529).abs() < 1e-12,
-            "{lon} {lat}"
-        );
-        assert_eq!(point(3575, 0.0, 0.0), (10.0, 90.0));
     }
 
     #[test]
