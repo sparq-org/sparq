@@ -840,7 +840,8 @@ holds up to the probabilities of a forgery, of a false BBS proof and of a SHA-25
 
 / S1: Step 5 ran Obtain Credential Graph on every disclosed credential with keys from the
   authorization set and tested #mreq("VCQ-AUT-1"), #mreq("VCQ-DAT-5"), #rref("DISC-17") and
-  #rref("DISC-12").
+  #rref("DISC-12"). For selective disclosure, the views are pairwise different credentials
+  on the premise of Issue 2 that an issuer makes one base proof per credential graph.
 / S2: Step 7 computed $k$ from $C$ and $s$. Short of a collision of SHA-256, $k$ fixes what
   @sec-disc-commit lists for its method.
 / S3: For full disclosure, step 5 built the dataset from whole credential graphs, and step 8

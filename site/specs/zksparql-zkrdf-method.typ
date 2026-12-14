@@ -1042,6 +1042,8 @@ admitted view forms with their issuer records). Output: the sequence $C$. Error:
   outside `intervals`, or a label behind which the term is other than a comparable
   literal of the kind of its variable's interval with a value from `lo` to `hi`, or if
   two different range keys have one variable, raise the error.
++ If two view forms have issuer records with equal `issuer` values, raise the error
+  (#rref("ZKRDF-32")).
 + Return the view forms in the sequence in which the holder service supplied them.
 
 #rid("ZKRDF-19")
@@ -1052,11 +1054,9 @@ The masked views in the member `view` of a method proof, and its signature proof
 A holder service #strong[MUST] refuse, and `Verify` #strong[MUST] reject, two view forms
 whose issuer records have equal `issuer` values. A signature proof is unlinkable to the
 signature it derives from, and the root of a view can be hidden, so the verifier cannot tell
-two masked views of one credential from views of two credentials of one issuer. Two views of
-one credential rename the blank nodes of one subject apart, so a query such as
-`FILTER(?x != ?y)` would count one subject twice. One view per issuer makes the views
-pairwise different credentials (#mreq("VCQ-DAT-5")), and Build Input Dataset tests it on the
-holder's side. The #dfn[range keys of $C$] are the range keys
+two masked views of one credential from views of two credentials of one issuer. One view per
+issuer makes the views pairwise different credentials, as #mreq("VCQ-DAT-5") requires.
+`Order` tests it on the holder's side, and step 6 of `Verify` on the verifier's. The #dfn[range keys of $C$] are the range keys
 of its view forms, each once, in the order of their first occurrence.
 
 *GraphName.* Called from step 3 of #msec("sec-alg-dataset"). Input: `i`. Output: the blank
@@ -1361,7 +1361,7 @@ the stored request and the presentation); `methodProof`. Output: ok, or a failur
   `v.ranges` returns $c$.
 + Return ok.
 
-Steps 5 to 10 are the check that this method defines in the place of Obtain Credential
+Steps 5 to 11 are the check that this method defines in the place of Obtain Credential
 Graph and of the evaluation over the dataset (#mreq("VCQ-MOD-3")). A method proof carries
 no base form, also for a view that shows every term. Step 5 applies steps 4 to 6 of
 Convert Payload for the coverage `view`, #mreq("VCQ-AUT-1") and #mreq("VCQ-DAT-3") to
@@ -1454,9 +1454,10 @@ every step marked _assumed_.
   graph of step 3 with the received masked view. Steps 1 to 3 and step 5 of `Verify` make
   each masked view well formed for its signed list, so the steps of the profile accept
   each view form, and the issuer, the verification method and the key are those of one
-  element of the authorization set that names the profile (S1, except for Issue 2).
+  element of the authorization set that names the profile. Step 6 makes the issuers
+  pairwise different, so the views are pairwise different credentials (S1).
   `Verify` recomputes $k$ from these masked views in step 4 (S2). The result has the
-  size 1, Parse and step 7 keep the limits, and the request has no credential check (S4).
+  size 1, Parse and step 8 keep the limits, and the request has no credential check (S4).
   _Assumed_: a written argument.
 
 #issue(1)[
@@ -1541,7 +1542,7 @@ the classical and the quantum adversary of the main specification
     [Property], table.cell(colspan: 2)[`zkrdf-bbs-sha256-v1`],
     [], [Classical], [Quantum],
   ),
-  [Issuer authenticity of every filled row (S1, except for Issue 2)], [A1], [Q],
+  [Issuer authenticity of every filled row (S1)], [A1], [Q],
   [`true` holds over the views: equal labels and intervals (S3)], [A2], [Q],
   [Statement binding], [B], [Bq],
   [The dataset commitment fixes the masked views (S2)], [H], [Hq],
@@ -1605,8 +1606,8 @@ A verifier component meets its bounds in this order, with the pairings last:
 - the form of the method proof and the numbers of masked views, rows, range proofs and
   digits, before the decoding of points and the comparison of the canonical bytes
   (Parse);
-- the root tests and the range keys (`Verify`, steps 5 and 6);
-- the prefix bound (`Verify`, step 7, and on the holder's side Build Input Dataset before
+- the root tests, the issuer test and the range keys (`Verify`, steps 5 to 7);
+- the prefix bound (`Verify`, step 8, and on the holder's side Build Input Dataset before
   a proof is computed).
 
 The prefix bound limits every intermediate result of an evaluation that joins the patterns
