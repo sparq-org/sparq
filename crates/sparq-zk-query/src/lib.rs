@@ -12,6 +12,8 @@ mod interp_closed_join;
 pub mod closed_arith;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod driver;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod ecdsa;
 pub mod envelope_policy;
 pub mod interp;
 pub mod issuer_policy;

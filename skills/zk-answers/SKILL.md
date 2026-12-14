@@ -55,7 +55,12 @@ evidence hooks on the trait alone do not implement the protocol checks.
   RDF triples with a `sparq_vc::SigningKey`. Only the default graph is available
   to the guest. `ZkVm::development()` discloses the full witness for native replay.
 - `Circuit::prepare` takes a compiler, query, bounds and hidden or revealed mode.
-  Put the existing compiler's suite credentials in `Wallet::circuit`.
+  Put Poseidon2 Merkle credentials in `Wallet::circuit`. For the research-grade,
+  externally unaudited P-256 opening, use `Circuit::prepare_ecdsa` with the same
+  arguments plus `EcdsaBounds`. Add `ecdsa::Credential` to `Wallet::ecdsa` and
+  pin the compressed SEC1 key as `Key::EcdsaRdfc2019`. The lender example
+  signs the complete RDFC document and proof configuration. Revealed mode
+  publishes both unsalted hashes, the key and the signature.
 - `SelectiveDisclosure` reads `Wallet::selective`. Use `sd::issue` with a P-256 key
   and pin its compressed SEC1 public key. Keep the base proof private. For
   direct bridge use, pass `&sd::EcdsaSd2023` to

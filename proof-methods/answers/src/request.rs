@@ -13,6 +13,7 @@ const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 pub enum Key {
     Ed25519(Digest),
     P256([u8; 33]),
+    EcdsaRdfc2019([u8; 33]),
     Schnorr(sparq_zk::sig::PublicKey),
     Bbs(sparq_zkrdf::bbs::PublicKey),
 }
@@ -22,6 +23,7 @@ impl Key {
         match self {
             Self::Ed25519(_) => sparq_vc::CRYPTOSUITE,
             Self::P256(_) => sd::SUITE,
+            Self::EcdsaRdfc2019(_) => "ecdsa-rdfc-2019",
             Self::Schnorr(_) => "schnorr-poseidon2-merkle-2026",
             Self::Bbs(_) => sparq_zkrdf::declaration().cryptosuite,
         }
@@ -30,7 +32,7 @@ impl Key {
     fn multikey(&self) -> Outcome<String> {
         let (prefix, bytes): ([u8; 2], &[u8]) = match self {
             Self::Ed25519(pk) => ([0xed, 1], pk),
-            Self::P256(pk) => ([0x80, 0x24], pk),
+            Self::P256(pk) | Self::EcdsaRdfc2019(pk) => ([0x80, 0x24], pk),
             Self::Bbs(pk) => ([0xeb, 1], &pk.to_bytes()), // bls12_381-g2-pub
             Self::Schnorr(pk) => {
                 return sparq_merkle_suite::metadata::multikey(pk).map_err(|_| Rejection::Issuer);

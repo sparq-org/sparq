@@ -42,12 +42,13 @@ fn main() {
             Q1,
         ),
         ("Positive · any amount above 1300?", POSITIVE),
+        ("SELECT · payment amounts", AMOUNTS),
     ] {
         println!(
             "\n{name}\n{:<52} {:<10} {:<36} {:>9}  learned",
             "method", "result", "decision", "bytes"
         );
-        let circuit = Circuit::prepare(&compiler, q, BOUNDS, SignatureMode::Hidden);
+        let circuit = Circuit::prepare_ecdsa(&compiler, q, BOUNDS, SignatureMode::Hidden, BYTES);
         let mut methods = DISCLOSURE_METHODS.to_vec();
         methods.push(&vm);
         if host.is_none() {

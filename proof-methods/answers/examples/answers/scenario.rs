@@ -1,8 +1,9 @@
 use rand_core::{OsRng, RngCore};
 use sparq_zk_answers::*;
 use sparq_zk_query::{
-    capacity::{Bounds, BucketPolicy},
+    capacity::{Bounds, BucketPolicy, EcdsaBounds, OpeningProfile},
     credential::Credential,
+    ecdsa,
     method::Compiler,
 };
 use std::{
@@ -15,6 +16,11 @@ use std::{
 pub const Q1: &str =
     include_str!("../../../../zk/sparql-evaluator/fixtures/paper/q1-ask-payment-returned.rq");
 pub const POSITIVE: &str = "PREFIX bank: <https://bank.example/vocab#> ASK { ?p bank:amount ?amount FILTER(?amount > 1300) }";
+pub const AMOUNTS: &str = "SELECT ?amount WHERE { ?p <https://bank.example/vocab#amount> ?amount }";
+pub const BYTES: EcdsaBounds = EcdsaBounds {
+    document_bytes: 800,
+    config_bytes: 416,
+};
 pub const BOUNDS: Bounds = Bounds {
     credentials: 1,
     quads_per_credential: 8,
@@ -58,7 +64,25 @@ pub fn bank() -> (Wallet, Vec<IssuerKey>) {
     let config = "_:proof <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n_:proof <https://w3id.org/security#verificationMethod> <urn:bank:sn> .\n";
     let mut seed = [0; 32];
     OsRng.fill_bytes(&mut seed);
+    use p256::ecdsa::signature::Signer;
+    let rdfc = p256::ecdsa::SigningKey::random(&mut OsRng);
+    let document = sparq_canon::canonicalize_nquads(DOCUMENT).unwrap();
+    let method = oxrdf::NamedNode::new("urn:bank:p256").unwrap();
+    let proof_config = ecdsa::configuration(&method, None);
+    let signature: p256::ecdsa::Signature = rdfc.sign(&ecdsa::hash_data(&document, &proof_config));
+    let key = rdfc
+        .verifying_key()
+        .to_encoded_point(true)
+        .as_bytes()
+        .try_into()
+        .unwrap();
     let wallet = Wallet {
+        ecdsa: vec![ecdsa::Credential {
+            document,
+            proof_config,
+            signature: signature.to_bytes().into(),
+            key,
+        }],
         ed25519: vec![sign_ed25519(&doc, "urn:bank:ed", &ed).unwrap()],
         selective: vec![sd::issue(&doc, "urn:bank:sd", None, &sd).unwrap()],
         zkrdf: vec![sparq_zkrdf::issue(&bbs, DOCUMENT).unwrap()],
@@ -72,6 +96,7 @@ pub fn bank() -> (Wallet, Vec<IssuerKey>) {
             issuer_siblings: vec![],
         }],
     };
+    let rdfc_key = key;
     let key = |vm: &str, key| IssuerKey {
         issuer: ISSUER.into(),
         verification_method: vm.into(),
@@ -91,6 +116,7 @@ pub fn bank() -> (Wallet, Vec<IssuerKey>) {
                         .unwrap(),
                 ),
             ),
+            key(method.as_str(), Key::EcdsaRdfc2019(rdfc_key)),
             key("urn:bank:sn", Key::Schnorr(schnorr.public_key())),
             key("urn:bank:bbs", Key::Bbs(bbs.public_key())),
         ],
@@ -119,8 +145,10 @@ pub fn request(query: &str, keys: &[IssuerKey], methods: &[&dyn ProofMethod]) ->
 
 pub fn compiler(root: &Path, crs: &Path) -> Compiler {
     let mut allowed = BucketPolicy::default();
-    for q in [Q1, POSITIVE] {
-        allowed.allow_plan(&sparq_zk_query::lower::lower(q, BOUNDS).unwrap());
+    for q in [Q1, POSITIVE, AMOUNTS] {
+        let plan = sparq_zk_query::lower::lower(q, BOUNDS).unwrap();
+        allowed.allow_plan(&plan);
+        allowed.allow_plan(&plan.with_opening_profile(OpeningProfile::EcdsaRdfc2019(BYTES)));
     }
     Compiler::new(root, Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk"))
         .unwrap()

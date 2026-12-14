@@ -34,7 +34,7 @@ an external cryptographic audit.
     result of SELECT, ASK and CONSTRUCT queries in its fragment], [`eddsa-rdfc-2022` against
     listed keys, or open issuers in revealed mode through the low-level host],
   [`urn:sparq:vcq:method:` \ `noir-query:v1` (Noir)], [Bounded exact ASK and SELECT],
-    [Listed, trust-list reference and open in Rust],
+    [Poseidon2 Merkle with listed, trust-list reference and open in Rust. P-256 `ecdsa-rdfc-2019` with listed issuers in Rust.],
   [`urn:sparq:vcq:method:` \ `noir-selected-support-unsigned:v2` (Noir circuits)], [Only that
     returned solutions are solutions: ASK when `true`, and SELECT over basic graph patterns
     with integer FILTERs; not usable with the data model yet (@sec-impl)], [Schnorr
@@ -198,6 +198,12 @@ provenance. Both parties derive the plan and verification key from the request. 
 refuses an entry whose key differs from its independently derived key. The verifier uses its
 stored query and domain, never a query or key chosen by the presentation. Trust in these
 components is required in addition to any issuer claims about the world.
+
+The Rust Noir compiler selects the opening per plan. For `ecdsa-rdfc-2019`,
+`rdfc.nr` checks the complete canonical document and assertion proof configuration.
+`ecdsa.nr` authenticates their SHA-256 hashes and binds the P-256 key to the issuer
+tree. Both byte capacities enter the request and the compiled plan. This opening
+is separate from the Node catalogue.
 
 == Statement, layout and disclosures
 

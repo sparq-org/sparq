@@ -60,7 +60,7 @@ Use `prepare_with_opening_profile` and
 `Request::new_authenticated_with_opening_profile` with the same profile for larger openings; `new_authenticated_with_envelope_and_profile` retains typed envelope
 properties as well. `prepare_with_envelope_features` selects the optional consumers required by the stored policy; ordinary preparation selects issuer authorization alone. Oversized lexical forms receive a capacity refusal.
 
-The current suite profile opens complete credentials and checks canonical trust-member membership. Source identities are key-independent. Value consumers check complete active inputs, including rejected rows. Released RDF clears value-key metadata. Overflow refuses.
+Both profiles open complete credentials and check canonical trust-member membership. Source identities are key-independent. Value consumers check complete active inputs, including rejected rows. Released RDF clears value-key metadata. Overflow refuses.
 The verifier reconstructs the plan and constants from its stored request, re-encodes the released RDF answer, and consumes the shared challenge after proof verification and a final validity check.
 Existing constructors use listed issuers. For a digest-pinned list or open disclosure use `Request::new_authenticated_with_issuer_policy`.
 Both parties validate detached bytes with `with_issuer_evidence`. Open requires `Compiler::verify_with_issuer_decision` over all signing keys. See [issuer policy](../../skills/zk-query-proofs/references/query-method-contracts.md#issuer-policy).
@@ -79,13 +79,13 @@ padded rows before length. `Request::with_signature_mode(SignatureMode::Revealed
 adds `signatureMode: "revealed"` to canonical request parameters and changes the request digest.
 Omission selects hidden mode. Both modes share a plan and key, and the verifier uses its stored mode.
 
-The hidden circuit computes the signed digest and checks the issuer signature privately.
-Revealed mode discloses each credential's issuer Schnorr signature, signed digest word and
-signer public key in slot order, linking presentations that reuse the credential. The verifier
-checks each signature natively. The circuit binds the digest and key encoding to the opening
-and checks membership against the verifier's issuer root. Openings, salts and traces stay in the
-witness. Hidden presentations omit per-slot keys and signatures. The answer or roster can identify the signer.
-The dataset commitment binds ordered authenticated suite messages and the presentation salt.
+Hidden mode verifies signatures privately. Revealed mode discloses the issuer key, signature and signed message per slot for native verification. The circuit binds the key and message to each opening and checks issuer membership in both modes. The dataset commitment binds the ordered messages and presentation salt. Reusing disclosures links presentations.
+
+### W3C ecdsa-rdfc-2019
+
+For listed bearer issuers use the Rust Noir compiler with `OpeningProfile::EcdsaRdfc2019(EcdsaBounds { document_bytes, config_bytes })`. Pin `request::ECDSA_SUITE`, the prepared descriptor and the same limits in `Request::new_ecdsa`. Approve that plan with `BucketPolicy`. Use `Compiler::prove_ecdsa` and `verify_ecdsa` as in the [answers adapter](../../proof-methods/answers/src/circuit.rs).
+Supply `ecdsa::Credential` with canonical default-graph N-Quads, canonical single assertion proof configuration (optional created), raw P-256 signature and compressed SEC1 key. The circuit consumes every sorted line into the usual term cells and checks the issuer, verification method and key against the trust tree. It computes SHA-256(config) followed by SHA-256(document). ECDSA verifies the SHA-256 digest of that concatenation. Revealed mode exposes both unsalted hashes, so a verifier can test guesses.
+Exact capacities include final line feeds. Document and config bounds are 1–16384 and 1–1024 bytes respectively. Each has a named capacity refusal. This profile uses issuer authorization alone.
 
 `new_authenticated_with_envelope` stores typed policy properties and uses
 `envelope_policy::derive` for admission and verifier reconstruction. Time values

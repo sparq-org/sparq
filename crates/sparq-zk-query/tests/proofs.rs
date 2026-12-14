@@ -122,6 +122,68 @@ impl ChallengeStore for Store {
 }
 
 #[test]
+fn ecdsa_request_pins_both_lengths_and_suite() {
+    use sparq_zk_query::{
+        capacity::{EcdsaBounds, OpeningProfile},
+        ecdsa::TrustMember,
+        request::{descriptor, ECDSA_SUITE},
+    };
+    let query = "ASK {}";
+    let bytes = EcdsaBounds {
+        document_bytes: 1024,
+        config_bytes: 512,
+    };
+    let plan = sparq_zk_query::lower::lower(query, B)
+        .unwrap()
+        .with_opening_profile(OpeningProfile::EcdsaRdfc2019(bytes));
+    let key = vec![1];
+    let prepared = Prepared {
+        descriptor: descriptor(&plan, &key).unwrap(),
+        plan,
+        verification_key: key.clone(),
+        artifact: serde_json::Value::Null,
+    };
+    let generator = p256::ecdsa::SigningKey::from_slice(&[1; 32]).unwrap();
+    let members = [TrustMember {
+        issuer: oxrdf::NamedNode::new("urn:issuer").unwrap(),
+        verification_method: oxrdf::NamedNode::new("urn:method").unwrap(),
+        key: generator
+            .verifying_key()
+            .to_encoded_point(true)
+            .as_bytes()
+            .try_into()
+            .unwrap(),
+    }];
+    let original = authenticated_stored(&stored(&prepared, query, 7, "urn:verifier", None));
+    let make = |spec, limits| Request::new_ecdsa(spec, B, key.clone(), &members, limits);
+    assert!(make(original.clone(), bytes).is_err());
+    let mut spec = request_spec(&original);
+    let mut requirements = requirements_spec(&spec.requirements);
+    requirements.accepted_suites = vec![id(ECDSA_SUITE)];
+    spec.requirements = QueryRequirements::new(requirements).unwrap();
+    let stored = StoredRequest::new(spec).unwrap();
+    let request = make(stored.clone(), bytes).unwrap();
+    assert!(request.canonical_rdf().contains("documentBytes"));
+    assert!(request.canonical_rdf().contains("configBytes"));
+    assert!(make(
+        stored.clone(),
+        EcdsaBounds {
+            config_bytes: 513,
+            ..bytes
+        }
+    )
+    .is_err());
+    assert!(make(
+        stored,
+        EcdsaBounds {
+            document_bytes: 1025,
+            ..bytes
+        }
+    )
+    .is_err());
+}
+
+#[test]
 fn stored_signature_mode_checks_disclosures_before_proof_verification() {
     use sparq_zk::sig;
     use sparq_zk_query::{method::Presentation, request::descriptor};

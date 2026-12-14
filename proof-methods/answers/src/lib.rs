@@ -103,6 +103,7 @@ pub struct Wallet {
     pub ed25519: Vec<SignedCredential>,
     pub selective: Vec<sd::BaseCredential>,
     pub circuit: Vec<Credential>,
+    pub ecdsa: Vec<sparq_zk_query::ecdsa::Credential>,
     pub zkrdf: Vec<sparq_zkrdf::Credential>,
 }
 

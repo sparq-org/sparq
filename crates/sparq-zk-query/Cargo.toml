@@ -28,6 +28,7 @@ sparq-query-protocol = { path = "../sparq-query-protocol" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 sparq-zk-compose = { path = "../sparq-zk-compose" }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 tempfile = "3"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

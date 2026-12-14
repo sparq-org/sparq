@@ -117,7 +117,8 @@ This document uses the RDF 1.2 terms #emph[RDF dataset], #emph[graph], #emph[IRI
   In the credential statement profile the verifier also supplies the public policy derived
   from the stored request (@sec-envelope-draft).
 / Signed message: The bytes an issuer's signature is computed over, as the cryptosuite defines
-  them. For `eddsa-rdfc-2022` #cite("VC-DI-EDDSA") it is the SHA-256 hash of the canonical
+  them. For `eddsa-rdfc-2022` #cite("VC-DI-EDDSA") and P-256 `ecdsa-rdfc-2019`
+  #cite("VC-DI-ECDSA") it is the SHA-256 hash of the canonical
   proof configuration followed by the SHA-256 hash of the canonical credential document. The
   Merkle-root cryptosuites #cite("ZK-MERKLE-CRYPTOSUITE") (`eddsa-sha256-merkle-2026`,
   `schnorr-poseidon2-merkle-2026` and `mldsa44-sha256-merkle-2026`) sign a digest of the suite
@@ -735,6 +736,43 @@ shapes and keys, a typed request and a method-specific presentation. The JSON-LD
 @sec-request and @sec-presentation is a proposed wire format. The implementation is research
 grade and externally unaudited.
 
+== P-256 credentials in the Rust Noir method
+
+The research-grade, externally unaudited Rust compiler admits either the Poseidon2
+Merkle suite or the P-256 profile of `ecdsa-rdfc-2019` #cite("VC-DI-ECDSA") per plan.
+For the latter, the verifier MUST pin `urn:sparq:cryptosuite:ecdsa-rdfc-2019`
+and the exact `documentBytes` and `configBytes` limits in its request. Both limits
+include the final LF. They enter the plan hash and determine the two witness array
+lengths. Exceeding either limit MUST refuse the credential with the corresponding
+document or config capacity error. This profile supports listed issuers, bearer
+credentials and issuer authorization alone.
+
+The holder supplies RDFC-1.0 canonical N-Quads for the default-graph document
+and a single proof configuration without the proof value. Context processing and
+blank node canonicalization precede the opening. The configuration MUST contain
+the Data Integrity proof type, suite, assertion purpose and verification method IRI.
+It MAY also carry a creation time. The circuit checks that complete configuration.
+It parses the document using bounded lexical hints, matching every token, escape,
+separator and line feed in strictly increasing line order through the exact final
+byte. Padding MUST be zero. Each parsed triple yields one scoped row using the
+ordinary term encoding. All query operators consume that complete table.
+Value comparisons reconstruct their keys from the corresponding lexical openings.
+
+Let `hashData = SHA-256(configuration) || SHA-256(document)`. The circuit computes
+both digests. The trust leaf binds the credential root's issuer IRI and the
+configuration's verification method to assertion authorization and the P-256
+key. The suite key word is the length-bound term byte hash with domain
+`RDFCP256` on the concatenated big-endian coordinates. The slot message uses
+the same hash with domain `RDFCMSG1` on `hashData`. The salted dataset commitment
+uses these slot messages in order.
+
+Hidden mode verifies the raw P-256 signature over `SHA-256(hashData)` inside
+the circuit, using the equivalent low-S representation. Revealed mode discloses
+the compressed SEC1 key, original signature and `hashData`. The verifier MUST
+check ECDSA with SHA-256 on that message and reconstruct the public key and
+message words. The circuit checks both words and issuer membership. These
+unsalted hashes allow a verifier to test guesses and link repeated disclosures.
+
 == Implemented policy in the Node packages
 
 The Node package supports listed issuers only. In `@sparq-org/zk-query`, the public request digest binds the exact query, including any
@@ -801,8 +839,8 @@ Authentication and dataset conversion MUST use the same credential-index binding
 consumes the resulting internal view; an independent witnessed view MUST NOT replace it.
 The method makes no additional graph-to-issuer inference. The trust set binds issuer, verification method, cryptosuite,
 assertion authorization and key together. The issuer IRI comes from the opened credential
-root's unique `issuer` property; the verification-method IRI and Multikey come from the
-suite-authenticated proof metadata. The key coordinates MUST open that Multikey, and the
+root's unique `issuer` property. The verification-method IRI comes from the authenticated
+proof metadata. For the Poseidon2 suite the key coordinates MUST open the signed Multikey. The
 authorization term is exactly `https://w3id.org/security#assertionMethod`. Hidden mode proves
 membership in its public digest with the member and membership path private. A query can require an issuer for a particular
 fact, for example:

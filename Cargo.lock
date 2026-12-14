@@ -6342,6 +6342,7 @@ dependencies = [
  "num-traits",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
+ "p256",
  "serde_json",
  "sha2 0.10.9",
  "sparq-canon",

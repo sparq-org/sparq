@@ -753,3 +753,66 @@ fn issuer_graph_and_repeated_variables_do_not_select_unrelated_statements() {
     )
     .unwrap();
 }
+
+#[test]
+#[ignore = "requires the pinned native Noir compiler, backend and CRS"]
+fn native_ecdsa_lender() {
+    let dir = tempfile::tempdir().unwrap();
+    let crs = std::env::temp_dir().join("sparq_noir_query_crs");
+    let compiler = compiler(dir.path(), &crs);
+    let (wallet, keys) = bank();
+    for (q, expected) in [
+        (Q1, Answer::Ask(false)),
+        (POSITIVE, Answer::Ask(true)),
+        (
+            AMOUNTS,
+            Answer::Select {
+                variables: vec!["amount".into()],
+                rows: vec![vec![Some(
+                    "\"1310\"^^<http://www.w3.org/2001/XMLSchema#integer>".into(),
+                )]],
+            },
+        ),
+    ] {
+        let circuit =
+            Circuit::prepare_ecdsa(&compiler, q, BOUNDS, SignatureMode::Hidden, BYTES).unwrap();
+        assert_eq!(circuit.declaration().suite, "ecdsa-rdfc-2019");
+        let req = request(q, &keys, &[&circuit]);
+        let p = prove(&circuit, &req, &wallet, &options()).unwrap();
+        let frame: serde_json::Value = serde_json::from_slice(&proof_bytes(&p)).unwrap();
+        assert_eq!(frame["signatures"], serde_json::json!([]));
+        let store = Store::default();
+        let v = verifier(&store);
+        let mut bad = p.clone();
+        bad.commitment[0] ^= 1;
+        assert!(verify(&circuit, &req, &bad.encode(), &v).is_err());
+        assert_eq!(
+            verify(&circuit, &req, &p.encode(), &v).unwrap().result,
+            expected
+        );
+        assert_eq!(
+            verify(&circuit, &req, &p.encode(), &v),
+            Err(Rejection::Replay)
+        );
+    }
+
+    let revealed =
+        Circuit::prepare_ecdsa(&compiler, POSITIVE, BOUNDS, SignatureMode::Revealed, BYTES)
+            .unwrap();
+    let mut req = request(POSITIVE, &keys, &[&revealed]);
+    req.modes = vec![Mode::Revealed];
+    let p = prove(&revealed, &req, &wallet, &options()).unwrap();
+    let store = Store::default();
+    let mut bad = p.clone();
+    edit_proof(&mut bad, |frame| {
+        let b = &mut frame["signatures"][0][1][0];
+        *b = serde_json::json!(b.as_u64().unwrap() ^ 1);
+    });
+    assert!(verify(&revealed, &req, &bad.encode(), &verifier(&store)).is_err());
+    assert_eq!(
+        verify(&revealed, &req, &p.encode(), &verifier(&store))
+            .unwrap()
+            .result,
+        Answer::Ask(true)
+    );
+}

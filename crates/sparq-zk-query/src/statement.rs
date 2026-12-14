@@ -55,8 +55,8 @@ impl RevealedSignature {
 /// Public message/key values admitted only after external signature verification.
 #[derive(Clone, Debug)]
 pub struct RevealedInputs {
-    messages: Vec<Word>,
-    keys: Vec<Word>,
+    pub(crate) messages: Vec<Word>,
+    pub(crate) keys: Vec<Word>,
 }
 impl RevealedInputs {
     pub fn verify(signatures: &[RevealedSignature]) -> Result<Self, Error> {

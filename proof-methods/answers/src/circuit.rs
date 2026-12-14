@@ -7,8 +7,9 @@ use sparq_zk::sig;
 use sparq_zk_query::{
     Error,
     answer::Answer as NativeAnswer,
-    capacity::Bounds,
+    capacity::{Bounds, EcdsaBounds, OpeningProfile},
     credential::SuiteEncoder,
+    ecdsa,
     envelope_policy::{PolicyInput, TrustMember},
     method::{Compiler, Presentation},
     plan::ResultForm,
@@ -25,6 +26,7 @@ pub struct Circuit<'a> {
     form: ResultForm,
     key: Vec<u8>,
     mode: SignatureMode,
+    profile: OpeningProfile,
 }
 
 fn refusal(e: Error) -> Rejection {
@@ -45,7 +47,36 @@ impl<'a> Circuit<'a> {
         bounds: Bounds,
         mode: SignatureMode,
     ) -> Outcome<Self> {
-        let prepared = compiler.prepare(query, bounds).map_err(refusal)?;
+        Self::prepare_profile(compiler, query, bounds, mode, OpeningProfile::default())
+    }
+
+    /// Select the complete W3C P-256 credential opening for this query key.
+    pub fn prepare_ecdsa(
+        compiler: &'a Compiler,
+        query: &str,
+        bounds: Bounds,
+        mode: SignatureMode,
+        bytes: EcdsaBounds,
+    ) -> Outcome<Self> {
+        Self::prepare_profile(
+            compiler,
+            query,
+            bounds,
+            mode,
+            OpeningProfile::EcdsaRdfc2019(bytes),
+        )
+    }
+
+    fn prepare_profile(
+        compiler: &'a Compiler,
+        query: &str,
+        bounds: Bounds,
+        mode: SignatureMode,
+        profile: OpeningProfile,
+    ) -> Outcome<Self> {
+        let prepared = compiler
+            .prepare_with_opening_profile(query, bounds, None, profile)
+            .map_err(refusal)?;
         Ok(Self {
             compiler,
             bounds,
@@ -54,6 +85,7 @@ impl<'a> Circuit<'a> {
             form: prepared.plan.form(),
             key: prepared.verification_key,
             mode,
+            profile,
         })
     }
 
@@ -89,7 +121,11 @@ impl<'a> Circuit<'a> {
                 dialect: id(request::DIALECT)?,
                 fragment: profile.clone(),
             },
-            accepted_suites: vec![id(request::SUITE)?],
+            accepted_suites: vec![id(if self.profile.ecdsa_bounds().is_some() {
+                request::ECDSA_SUITE
+            } else {
+                request::SUITE
+            })?],
             accepted_mappings: vec![profile.clone()],
             accepted_linking: vec![profile],
             resources: ResourceBounds::new(req.max_result_size, req.max_presentation_bytes)
@@ -109,6 +145,28 @@ impl<'a> Circuit<'a> {
             describe_policy: None,
         })
         .map_err(|_| Rejection::InvalidRequest)?;
+        if let Some(bytes) = self.profile.ecdsa_bounds() {
+            let mut members = Vec::new();
+            for k in &req.keys {
+                if let Key::EcdsaRdfc2019(key) = &k.key {
+                    members.push(ecdsa::TrustMember {
+                        issuer: NamedNode::new(&k.issuer).map_err(|_| Rejection::Issuer)?,
+                        verification_method: NamedNode::new(&k.verification_method)
+                            .map_err(|_| Rejection::Issuer)?,
+                        key: *key,
+                    });
+                }
+            }
+            return request::Request::new_ecdsa(
+                stored,
+                self.bounds,
+                self.key.clone(),
+                &members,
+                bytes,
+            )
+            .and_then(|r| r.with_signature_mode(self.mode))
+            .map_err(refusal);
+        }
         let mut policy = PolicyInput::default();
         for k in &req.keys {
             if let Key::Schnorr(key) = &k.key {
@@ -152,7 +210,7 @@ impl ChallengeStore for InnerChallenge {
 #[serde(deny_unknown_fields)]
 struct Frame {
     proof: String,
-    signatures: Vec<(String, Digest, String)>,
+    signatures: Vec<(String, Vec<u8>, String)>,
 }
 
 impl ProofMethod for Circuit<'_> {
@@ -165,7 +223,11 @@ impl ProofMethod for Circuit<'_> {
             iri: request::METHOD,
             profile: QueryProfile::CredentialGraphs,
             verification_key: self.key.clone(),
-            suite: "schnorr-poseidon2-merkle-2026",
+            suite: if self.profile.ecdsa_bounds().is_some() {
+                "ecdsa-rdfc-2019"
+            } else {
+                "schnorr-poseidon2-merkle-2026"
+            },
             mode,
             disclosure,
             parameters: BTreeMap::from([
@@ -187,11 +249,48 @@ impl ProofMethod for Circuit<'_> {
         now: &dyn Fn() -> u64,
     ) -> Outcome<Evidence> {
         let inner = self.inner(req, digest)?;
-        let p = self
-            .compiler
-            .prove(&inner, &wallet.circuit, &[], &SuiteEncoder, salt, now)
-            .map_err(refusal)?;
-        let result = match p.result {
+        let (result, commitment, frame) = if self.profile.ecdsa_bounds().is_some() {
+            let p = self
+                .compiler
+                .prove_ecdsa(&inner, &wallet.ecdsa, salt, now)
+                .map_err(refusal)?;
+            let frame = Frame {
+                proof: multibase(&p.proof),
+                signatures: p
+                    .revealed_signatures
+                    .iter()
+                    .map(|s| {
+                        (
+                            multibase(&s.key),
+                            s.hash_data.to_vec(),
+                            multibase(&s.signature),
+                        )
+                    })
+                    .collect(),
+            };
+            (p.result, p.input_commitment, frame)
+        } else {
+            let p = self
+                .compiler
+                .prove(&inner, &wallet.circuit, &[], &SuiteEncoder, salt, now)
+                .map_err(refusal)?;
+            let frame = Frame {
+                proof: multibase(&p.proof),
+                signatures: p
+                    .revealed_signatures
+                    .iter()
+                    .map(|s| {
+                        (
+                            sig::public_key_to_hex(&s.key),
+                            s.message.to_vec(),
+                            sig::signature_to_hex(&s.signature),
+                        )
+                    })
+                    .collect(),
+            };
+            (p.result, p.input_commitment, frame)
+        };
+        let result = match result {
             NativeAnswer::Ask(v) => Answer::Ask(v),
             NativeAnswer::Select { variables, rows } => Answer::Select {
                 variables,
@@ -201,23 +300,9 @@ impl ProofMethod for Circuit<'_> {
                     .collect(),
             },
         };
-        let frame = Frame {
-            proof: multibase(&p.proof),
-            signatures: p
-                .revealed_signatures
-                .iter()
-                .map(|s| {
-                    (
-                        sig::public_key_to_hex(&s.key),
-                        s.message,
-                        sig::signature_to_hex(&s.signature),
-                    )
-                })
-                .collect(),
-        };
         Ok(Evidence {
             result,
-            commitment: p.input_commitment,
+            commitment,
             proof: serde_json::to_vec(&frame).map_err(|_| Rejection::Malformed)?,
         })
     }
@@ -231,17 +316,6 @@ impl ProofMethod for Circuit<'_> {
     ) -> Outcome<()> {
         let inner = self.inner(req, p.request_digest)?;
         let frame: Frame = serde_json::from_slice(proof).map_err(|_| Rejection::Malformed)?;
-        let revealed_signatures = frame
-            .signatures
-            .into_iter()
-            .map(|(k, message, s)| {
-                Ok(RevealedSignature {
-                    key: sig::public_key_from_hex(&k).ok_or(Rejection::InvalidProof)?,
-                    message,
-                    signature: sig::signature_from_hex(&s).ok_or(Rejection::InvalidProof)?,
-                })
-            })
-            .collect::<Outcome<_>>()?;
         let result = match &p.result {
             Answer::Ask(v) => NativeAnswer::Ask(*v),
             Answer::Select { variables, rows } => NativeAnswer::Select {
@@ -260,6 +334,43 @@ impl ProofMethod for Circuit<'_> {
                     .collect::<Outcome<_>>()?,
             },
         };
+        let store = InnerChallenge(p.request_digest, AtomicBool::new(false));
+        if self.profile.ecdsa_bounds().is_some() {
+            let revealed_signatures = frame
+                .signatures
+                .into_iter()
+                .map(|(key, data, sig)| {
+                    Ok(ecdsa::RevealedSignature {
+                        key: decode(&key)?.try_into().map_err(|_| Rejection::Malformed)?,
+                        hash_data: data.try_into().map_err(|_| Rejection::Malformed)?,
+                        signature: decode(&sig)?.try_into().map_err(|_| Rejection::Malformed)?,
+                    })
+                })
+                .collect::<Outcome<_>>()?;
+            let native = Presentation {
+                request_digest: inner.digest(),
+                input_commitment: p.commitment,
+                signature_mode: self.mode.word(),
+                revealed_signatures,
+                result,
+                proof: decode(&frame.proof)?,
+            };
+            self.compiler
+                .verify_ecdsa(&inner, &native, inner.stored().audience(), &store, now)
+                .map_err(refusal)?;
+            return Ok(());
+        }
+        let revealed_signatures = frame
+            .signatures
+            .into_iter()
+            .map(|(k, message, s)| {
+                Ok(RevealedSignature {
+                    key: sig::public_key_from_hex(&k).ok_or(Rejection::InvalidProof)?,
+                    message: message.try_into().map_err(|_| Rejection::Malformed)?,
+                    signature: sig::signature_from_hex(&s).ok_or(Rejection::InvalidProof)?,
+                })
+            })
+            .collect::<Outcome<_>>()?;
         let native = Presentation {
             request_digest: inner.digest(),
             input_commitment: p.commitment,
@@ -274,7 +385,7 @@ impl ProofMethod for Circuit<'_> {
                 &native,
                 &SuiteEncoder,
                 inner.stored().audience(),
-                &InnerChallenge(p.request_digest, AtomicBool::new(false)),
+                &store,
                 now,
             )
             .map_err(refusal)?;

@@ -1,8 +1,14 @@
 # Noir query core
 
 Research-grade, externally unaudited credential gadgets for the query-method
-programme. This lane supplies `suite*` and `term*`; operators and expressions
-belong to the other lanes.
+programme. The Merkle and P-256 openings share the term and operator gadgets.
+
+For `ecdsa-rdfc-2019`, `rdfc.nr` consumes the complete default-graph document
+and single assertion proof configuration in canonical N-Quads. It checks lexical
+hints, delimiters, escapes, strict line order and the exact end position.
+`ecdsa.nr` hashes both byte streams, authorizes the issuer and binds the P-256
+key and message in hidden and revealed modes. Run
+`nargo test rdfc:: ecdsa::` here for the parser and authorization controls.
 
 Use nargo `1.0.0-beta.21` and bb `5.0.0-nightly.20260324`. Run `nargo test`
 here. Nargo manifests use the repository convention `>=1.0.0`; this compiler

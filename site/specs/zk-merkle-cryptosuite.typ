@@ -304,6 +304,11 @@ one.
   credential, but presentations of the same credential are linkable through the
   message and the signature.
 
+The separate research-grade, externally unaudited `ecdsa-rdfc-2019` opening
+in the Rust Noir query method reuses the Poseidon2 term encoding for queries.
+It authenticates the complete canonical N-Quads and proof configuration with
+the original P-256 signature. Issuance requires no Merkle tree or tree salt.
+
 = The Poseidon2 member
 
 `schnorr-poseidon2-merkle-2026` is implemented by the native

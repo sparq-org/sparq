@@ -39,7 +39,7 @@ impl EncodeTerm for SuiteEncoder {
         Ok(cell(suite::term_cell(term, 0).map_err(suite_error)?))
     }
 }
-fn cell(c: suite::TermCell) -> Cell {
+pub(crate) fn cell(c: suite::TermCell) -> Cell {
     Cell {
         bound: c.bound,
         kind: c.kind,
@@ -74,6 +74,9 @@ impl Credential {
         credential_index: u32,
         profile: crate::capacity::OpeningProfile,
     ) -> Result<CredentialCells, Error> {
+        if profile.ecdsa_bounds().is_some() {
+            return Err(Error::Invalid("credential suite mismatch".into()));
+        }
         let cells = self.cells(credential_index)?;
         let limits = profile.limits();
         for quad in self.quads()? {
@@ -182,38 +185,14 @@ impl Credential {
         ))
     }
     pub(crate) fn vc_subject(&self) -> Result<oxrdf::NamedOrBlankNode, Error> {
-        let roots = self
-            .quads()?
-            .into_iter()
-            .filter(|q| {
-                q.predicate.as_str() == "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
-                    && q.object
-                        == Term::NamedNode(oxrdf::NamedNode::new_unchecked(
-                            "https://www.w3.org/2018/credentials#VerifiableCredential",
-                        ))
-            })
-            .map(|q| q.subject)
-            .collect::<Vec<_>>();
-        let [subject] = roots.as_slice() else {
-            return Err(Error::Invalid("credential root cardinality".into()));
-        };
-        Ok(subject.clone())
+        vc_subject(&self.quads()?)
     }
     pub(crate) fn property(
         &self,
         subject: &oxrdf::NamedOrBlankNode,
         predicate: &str,
     ) -> Result<Option<Term>, Error> {
-        let values = self
-            .quads()?
-            .into_iter()
-            .filter(|q| &q.subject == subject && q.predicate.as_str() == predicate)
-            .map(|q| q.object)
-            .collect::<Vec<_>>();
-        if values.len() > 1 {
-            return Err(Error::Invalid("property cardinality".into()));
-        }
-        Ok(values.into_iter().next())
+        property(&self.quads()?, subject, predicate)
     }
     /// Derive the signed issuer, verification method and verifying key.
     pub fn trust_member(&self) -> Result<crate::envelope_policy::TrustMember, Error> {
@@ -224,15 +203,7 @@ impl Credential {
                 "credential suite signature or opening".into(),
             ));
         }
-        let subject = self.vc_subject()?;
-        let Some(Term::NamedNode(issuer)) = self
-            .property(&subject, "https://www.w3.org/2018/credentials#issuer")
-            .map_err(|_| Error::Invalid("credential issuer cardinality or kind".into()))?
-        else {
-            return Err(Error::Invalid(
-                "credential issuer cardinality or kind".into(),
-            ));
-        };
+        let issuer = credential_issuer(&self.quads()?)?;
         let Some(Term::NamedNode(method)) = self.metadata()?.verification_method else {
             return Err(Error::Invalid("credential verification method".into()));
         };
@@ -311,6 +282,42 @@ impl Credential {
             };
         }
         Ok((field_to_be_bytes_32(&node), member.issuer))
+    }
+}
+
+fn vc_subject(quads: &[Quad]) -> Result<oxrdf::NamedOrBlankNode, Error> {
+    let mut roots = quads.iter().filter(|q| {
+        q.predicate == oxrdf::vocab::rdf::TYPE
+            && q.object
+                == Term::NamedNode(oxrdf::NamedNode::new_unchecked(
+                    "https://www.w3.org/2018/credentials#VerifiableCredential",
+                ))
+    });
+    match (roots.next(), roots.next()) {
+        (Some(root), None) => Ok(root.subject.clone()),
+        _ => Err(Error::Invalid("credential root cardinality".into())),
+    }
+}
+
+fn property(
+    quads: &[Quad],
+    subject: &oxrdf::NamedOrBlankNode,
+    predicate: &str,
+) -> Result<Option<Term>, Error> {
+    let mut values = quads
+        .iter()
+        .filter(|q| &q.subject == subject && q.predicate.as_str() == predicate);
+    match (values.next(), values.next()) {
+        (value, None) => Ok(value.map(|q| q.object.clone())),
+        _ => Err(Error::Invalid("property cardinality".into())),
+    }
+}
+
+pub(crate) fn credential_issuer(quads: &[Quad]) -> Result<oxrdf::NamedNode, Error> {
+    let subject = vc_subject(quads)?;
+    match property(quads, &subject, "https://www.w3.org/2018/credentials#issuer") {
+        Ok(Some(Term::NamedNode(issuer))) => Ok(issuer),
+        _ => Err(Error::Invalid("credential issuer cardinality or kind".into())),
     }
 }
 
