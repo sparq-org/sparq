@@ -9,6 +9,7 @@ live tests/execution.rs::repeated_scan_variable_keeps_the_first_position_payload
 live tests/execution.rs::seeded_engine_interpreter_and_circuit_differential
 live tests/indexed.rs::indexed_execution_and_controls
 live tests/indexed.rs::indexed_integer_boundaries_and_interval
+live tests/indexed.rs::indexed_fallback_executes_content_comparison
 live tests/indexed.rs::generated_indexed_programs_compile
 structural tests/indexed.rs::indexed_holder_binding_is_refused_at_preparation
 structural tests/indexed.rs::a_native_backend_refuses_an_indexed_opening

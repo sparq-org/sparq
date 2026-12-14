@@ -8,11 +8,8 @@ Public bounds select the smallest fitting credential, quad and table buckets. Th
 Separate public quad limits choose the ordered credential-slot buckets. `OpeningProfile` selects compact
 `Solid` bounds, `LongObjects` for holder Multikey lexicals, or `Extended` for larger resource identifiers.
 The request stores selected opening bounds and optional envelope consumers. The plan hash commits both.
-`OpeningProfile::Indexed { run, presence }` selects the indexed suite instead: each admitted scan opens either a sorted
-range (a contiguous run of index-tree leaves with two bracketing neighbours, which proves absence and keeps scans exact)
-or, for a positive ASK alone, presence by Merkle path. `Plan::opens_scans_by_index` reports the choice, the plan hash commits
-it, and `run` is the public opened-run capacity per scan and credential; a longer run is a named capacity refusal.
-`request::method` gives the profile's method identifier: the provisional `INDEXED_METHOD` for both indexed profiles.
+`OpeningProfile::Indexed { run, presence }` selects a contiguous range of index leaves with bracketing neighbours for exact scans and absence, or a Merkle path for a positive ASK.
+`Plan::opens_scans_by_index` reports the plan-hashed choice. A run exceeding the public per-scan, per-credential `run` capacity is a named refusal. Both profiles use the provisional `request::INDEXED_METHOD` returned by `request::method`.
 
 Constants are public parameters. The plan hash commits to wiring, schemas, row buckets,
 bound-check selection, the generation mode and expression constant datatype classes.
@@ -30,7 +27,10 @@ Equality promotes numbers and compares language strings by text and tag. Well-ty
 For two distinct literal terms, an ill-typed literal or an unsupported datatype causes an expression error. The engine still reports errors for some plain-string comparisons with numbers, dates or booleans.
 [Arithmetic filters](../../skills/zk-query-proofs/references/query-method-contracts.md#closed-graph-fixtures) accept exact XSD integer subtypes in public parameters. Private reads require a supported datatype and lexical length unless the entire cell matches a public parameter. Out-of-range values refuse.
 
-Present credentials in holder order. Both compilers reject repeated signed messages with `Error::DuplicateCredential`; the circuits check each active pair and the verifier checks revealed messages. Distinct issuances may contain identical claims, except under an indexed profile: there two credentials are admitted only when their issuers or their unsalted content (the quad count and the sorted quad hashes) differ, and an equal pair is `Error::DuplicateCredential` whatever its tree salts.
+Present credentials in holder order. Use one Merkle member for the entire input and its opening profile. Graph assembly checks this before assigning names. `Credential::cells` retains the member. Use `CredentialCells::supplied(quads)` for unauthenticated operator fixtures.
+Both compilers return `Error::DuplicateCredential` for repeated signed messages. The circuits check active pairs and the verifier checks revealed messages.
+Indexed profiles require a canonical envelope. Presence and range scans admit one credential per issuer and return `Error::Invalid("indexed issuer repeated")` for a repeated issuer, even across distinct documents.
+Whole indexed openings and graph assembly return `Error::DuplicateCredential` for the same issuer and unsalted content (quad count and sorted quad hashes), regardless of tree salt.
 The default graph merges claims. `GRAPH ?g` ranges over request-scoped credential graphs and the reserved `<https://w3id.org/sparq/vcq#verifiedIssuers>` graph of issuer assertions.
 
 EXISTS and NOT EXISTS carry captures through projection and OPTIONAL into nested tests. The planner refuses observable unordered slices and SAMPLE/MIN/MAX captures. A join can use a group key while returning an unrelated MAX. COUNT and unrelated OPTIONAL labels with LIMIT 1 remain available.

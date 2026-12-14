@@ -1,7 +1,7 @@
 //! Credential-suite adapter. Authentication and term encodings have one source.
 
 use crate::{
-    interp::{Cell, CredentialCells, Dataset, EncodeTerm, Word},
+    interp::{Cell, CellSource, CredentialCells, Dataset, EncodeTerm, Word},
     Error,
 };
 use oxrdf::{GraphName, Quad, Term};
@@ -77,9 +77,7 @@ impl Credential {
         if profile.ecdsa_bounds().is_some() {
             return Err(Error::Invalid("credential suite mismatch".into()));
         }
-        if self.is_indexed() != matches!(profile, crate::capacity::OpeningProfile::Indexed { .. }) {
-            return Err(Error::Invalid("credential opening suite".into()));
-        }
+        require_one_member([self.suite(), profile.suite()])?;
         let cells = self.cells(credential_index)?;
         let limits = profile.limits();
         for quad in self.quads()? {
@@ -108,6 +106,14 @@ impl Credential {
         }
         Ok(cells)
     }
+    pub(crate) fn suite(&self) -> &'static str {
+        if self.is_indexed() {
+            crate::request::INDEXED_SUITE
+        } else {
+            crate::request::SUITE
+        }
+    }
+
     pub(crate) fn is_indexed(&self) -> bool {
         sparq_merkle_suite::indexed::matches(&self.credential.proof_config)
     }
@@ -133,8 +139,14 @@ impl Credential {
         let scope = credential_index
             .checked_add(1)
             .ok_or_else(|| Error::Capacity("credential scope".into()))?;
-        let mut quads = vec![];
-        for quad in self.quads()? {
+        let document = self.quads()?;
+        let source = if self.is_indexed() {
+            CellSource::Indexed(crate::indexed::identity(&document)?)
+        } else {
+            CellSource::Poseidon
+        };
+        let mut quads = Vec::with_capacity(document.len());
+        for quad in document {
             if quad.predicate.as_str() == VERIFIED_ISSUER {
                 return Err(Error::Excluded(
                     "credential verifiedIssuer assertion".into(),
@@ -172,7 +184,7 @@ impl Credential {
                 Cell::default(),
             ]);
         }
-        Ok(CredentialCells { quads })
+        Ok(CredentialCells { quads, source })
     }
     pub(crate) fn quads(&self) -> Result<Vec<Quad>, Error> {
         oxttl::NQuadsParser::new()
@@ -367,6 +379,29 @@ pub fn credential_graph(request_digest: Word, index: u32) -> Result<Cell, Error>
     ))
 }
 
+/// This method uses the one-member option in MRK-35.
+pub(crate) fn require_one_member<T: Eq>(members: impl IntoIterator<Item = T>) -> Result<(), Error> {
+    let mut members = members.into_iter();
+    if members
+        .next()
+        .is_some_and(|first| members.any(|member| member != first))
+    {
+        return Err(Error::Invalid("credential opening suite".into()));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_graph_sources(cells: &[CredentialCells]) -> Result<(), Error> {
+    require_one_member(cells.iter().map(|c| std::mem::discriminant(&c.source)))?;
+    let mut seen = Vec::new();
+    for cell in cells {
+        if let CellSource::Indexed(identity) = &cell.source {
+            push_distinct(&mut seen, identity)?;
+        }
+    }
+    Ok(())
+}
+
 /// Assemble credential graph views and the reserved issuer graph.
 /// The envelope supplies issuer cells authenticated against the stored trust set.
 pub fn assemble_dataset(
@@ -374,6 +409,7 @@ pub fn assemble_dataset(
     issuers: &[Cell],
     request_digest: Word,
 ) -> Result<Dataset, Error> {
+    check_graph_sources(credentials)?;
     if credentials.len() != issuers.len() {
         return Err(Error::Invalid("verified issuer count".into()));
     }
@@ -441,19 +477,20 @@ pub(crate) fn messages_for_plan(
 /// Keep holder order. The signed message identifies a credential independently
 /// of its signature, membership path and presentation-local graph label.
 pub(crate) fn distinct_messages(credentials: &[Credential]) -> Result<Vec<Word>, Error> {
+    require_one_member(credentials.iter().map(Credential::suite))?;
     let mut messages = Vec::with_capacity(credentials.len());
     for credential in credentials {
         let message = suite::field_bytes(credential.signed_message()?);
-        push_distinct_message(&mut messages, message)?;
+        push_distinct(&mut messages, message)?;
     }
     Ok(messages)
 }
 
-pub(crate) fn push_distinct_message(messages: &mut Vec<Word>, message: Word) -> Result<(), Error> {
-    if messages.contains(&message) {
+pub(crate) fn push_distinct<T: Eq>(seen: &mut Vec<T>, value: T) -> Result<(), Error> {
+    if seen.contains(&value) {
         return Err(Error::DuplicateCredential);
     }
-    messages.push(message);
+    seen.push(value);
     Ok(())
 }
 
@@ -472,7 +509,6 @@ pub fn assemble_issuer_dataset(
         .collect::<Result<Vec<_>, _>>()?;
     canonical_set_root(&members)?;
     distinct_messages(credentials)?;
-    crate::indexed::check_distinct_credentials(credentials)?;
     let mut opened = Vec::with_capacity(credentials.len());
     let mut issuers = Vec::with_capacity(credentials.len());
     for (index, credential) in credentials.iter().enumerate() {

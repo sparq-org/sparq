@@ -504,9 +504,10 @@ wiring is available through `codegen::generate_enveloped`; its private evidence
 contains raw fields, while sealed suite cells remain internal.
 
 `codegen::generate` selects the canonical envelope consumer. `generate_enveloped`
-is its explicit spelling. For suite-opening controls without the canonical dataset,
-use `generate_suite_fixture` with `prover_toml_suite_fixture` or
-`prover_toml_suite_fixture_revealed`; operator fixtures remain separate.
+is its explicit spelling. Indexed plans require this mode for both generation and rendering.
+For original Merkle suite controls use `generate_suite_fixture` with
+`prover_toml_suite_fixture` or `prover_toml_suite_fixture_revealed`.
+Construct unauthenticated operator fixtures with `interp::CredentialCells::supplied(quads)` instead of a struct literal.
 `prover_toml_authenticated_with_envelope` consumes canonical trust-member paths at
 the stored issuer depth, including singleton paths. It renders empty private evidence.
 `prover_toml_enveloped` instead takes an `EnvelopeInput` containing typed policy,

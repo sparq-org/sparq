@@ -521,7 +521,7 @@ fn method_dataset_keeps_named_copies_and_a_deduplicated_default_merge() {
         &fixture_support::iri("urn:p"),
         &fixture_support::integer(1),
     );
-    let credentials = vec![sparq_zk_query::interp::CredentialCells { quads: vec![cell] }; 2];
+    let credentials = vec![sparq_zk_query::interp::CredentialCells::supplied(vec![cell]); 2];
     let issuers = [
         SuiteEncoder
             .encode(&fixture_support::iri("urn:issuer:a"))

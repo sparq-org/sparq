@@ -64,9 +64,7 @@ fn commitment_covers_private_salt_cells_and_credential_boundaries() {
     assert_ne!(original, dataset_commitment(&altered, [3; 32]).unwrap());
     let mut split = data.clone();
     split[0].quads.pop();
-    split.push(sparq_zk_query::interp::CredentialCells {
-        quads: vec![data[0].quads[1]],
-    });
+    split.push(sparq_zk_query::interp::CredentialCells::supplied(vec![data[0].quads[1]]));
     assert_ne!(original, dataset_commitment(&split, [3; 32]).unwrap());
     let plan = lower(
         "SELECT ?s WHERE {?s <urn:p> ?x}",

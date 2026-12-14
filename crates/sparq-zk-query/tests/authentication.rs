@@ -512,9 +512,7 @@ fn signed_key_witness(
             Default::default(),
         ]);
     }
-    let bad_cells = vec![CredentialCells {
-        quads: operator_rows,
-    }];
+    let bad_cells = vec![CredentialCells::supplied(operator_rows)];
     let trace = evaluate(plan, &bad_cells, &SuiteEncoder).unwrap();
     for (i, node) in plan.nodes().iter().enumerate() {
         if let sparq_zk_query::plan::Operator::Filter(input, _) = node.operator {

@@ -249,9 +249,7 @@ fn claims_and_medications_keep_distinct_verifier_selected_row_buckets() {
             ]
         })
         .collect::<Vec<_>>();
-    let mut data = [sparq_zk_query::interp::CredentialCells {
-        quads: cells[..16].to_vec(),
-    }];
+    let mut data = [sparq_zk_query::interp::CredentialCells::supplied(cells[..16].to_vec())];
     assert!(sparq_zk_query::interp::evaluate(
         &claims,
         &data,

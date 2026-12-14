@@ -2,7 +2,7 @@
 
 use crate::{
     interp::{row_key, Cell, CredentialCells, EncodeTerm, ResultValue, Trace},
-    plan::{Operator, Parameter, Plan, ResultForm, Schema, Slot},
+    plan::{GenerationMode, Operator, Parameter, Plan, ResultForm, Schema, Slot},
     Error,
 };
 use std::{collections::HashMap, fmt::Write};
@@ -19,6 +19,7 @@ pub fn prover_toml(
     request_digest: [u8; 32],
     presentation_salt: [u8; 32],
 ) -> Result<String, Error> {
+    plan.access_for_mode(GenerationMode::Operator)?;
     prover_toml_with_scan_dataset(
         plan,
         credentials,
@@ -448,6 +449,7 @@ pub fn prover_toml_suite_fixture_with_envelope(
     presentation_salt: [u8; 32],
     envelope: &crate::statement::EnvelopeInputs,
 ) -> Result<String, Error> {
+    plan.access_for_mode(GenerationMode::Suite)?;
     prover_toml_authenticated_mode(
         plan,
         credentials,
@@ -471,6 +473,7 @@ pub fn prover_toml_suite_fixture_revealed(
     presentation_salt: [u8; 32],
     envelope: &crate::statement::EnvelopeInputs,
 ) -> Result<String, Error> {
+    plan.access_for_mode(GenerationMode::Suite)?;
     let revealed = revealed_inputs(credentials)?;
     prover_toml_authenticated_mode(
         plan,
@@ -1188,9 +1191,7 @@ mod tests {
         let term = SuiteEncoder
             .encode(&NamedNode::new_unchecked("urn:term").into())
             .unwrap();
-        let credentials = [CredentialCells {
-            quads: vec![[term, term, term, Cell::default()]],
-        }];
+        let credentials = [CredentialCells::supplied(vec![[term, term, term, Cell::default()]])];
         let trace = evaluate(&plan, &credentials, &SuiteEncoder).unwrap();
         let before = SCAN_DATASET_BUILDS.get();
         let input =
@@ -1227,7 +1228,7 @@ mod tests {
             quads.push([subject, predicate, object, Cell::default()]);
         }
         quads.push(quads[0]);
-        let credentials = [CredentialCells { quads }];
+        let credentials = [CredentialCells::supplied(quads)];
         let dataset = padded_scan_dataset(&credentials, [64]);
         let trace = evaluate(&plan, &credentials, &SuiteEncoder).unwrap();
         let mut hints = String::new();

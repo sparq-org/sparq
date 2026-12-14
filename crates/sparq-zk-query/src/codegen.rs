@@ -110,12 +110,9 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             "credential graph fixture profile in canonical generation".into(),
         ));
     }
-    let access = plan.validated_access()?;
+    let access = plan.access_for_mode(mode)?;
     let indexed = access.run.is_some();
     let partial = !access.scans.is_empty();
-    if indexed && !canonical_envelope {
-        return Err(Error::Unsupported("indexed opening requires canonical envelope".into()));
-    }
     let ecdsa = plan.opening_profile().ecdsa_bounds();
     if let Some(bytes) = ecdsa {
         bytes.check(0, 0)?;

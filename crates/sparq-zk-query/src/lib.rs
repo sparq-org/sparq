@@ -51,8 +51,8 @@ pub enum Error {
     EvaluationCapacity,
     /// The holder's row bucket policy refuses the requested plan.
     RowBucketsNotAllowed,
-    /// Two active credential slots carry the same signed message, or, under an
-    /// indexed profile, the same issuer and the same content value.
+    /// Two slots carry the same signed message, or two whole indexed
+    /// credentials have the same issuer and the same unsalted content.
     DuplicateCredential,
     /// The supplied object does not follow the plan contract.
     Invalid(String),
@@ -70,7 +70,9 @@ impl std::fmt::Display for Error {
             Self::Capacity(name) => write!(f, "capacity refusal: {name}"),
             Self::EvaluationCapacity => f.write_str("capacity refusal"),
             Self::RowBucketsNotAllowed => write!(f, "row buckets not allowed by holder policy"),
-            Self::DuplicateCredential => f.write_str("CREDENTIAL_NOT_ADMITTED_ERROR: duplicate credential message"),
+            Self::DuplicateCredential => f.write_str(
+                "CREDENTIAL_NOT_ADMITTED_ERROR: duplicate credential message or repeated indexed content from one issuer",
+            ),
             Self::Invalid(why) => write!(f, "invalid query-method input: {why}"),
             Self::Infrastructure(why) => write!(f, "query-method infrastructure: {why}"),
             Self::Protocol(why) => write!(f, "{why}"),

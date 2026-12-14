@@ -34,12 +34,10 @@ pub fn quad(s: &Term, p: &Term, o: &Term) -> [Cell; 4] {
 }
 #[allow(dead_code)]
 pub fn fixture() -> Vec<CredentialCells> {
-    vec![CredentialCells {
-        quads: vec![
-            quad(&iri("urn:a"), &iri("urn:p"), &integer(1)),
-            quad(&iri("urn:b"), &iri("urn:p"), &integer(2)),
-        ],
-    }]
+    vec![CredentialCells::supplied(vec![
+        quad(&iri("urn:a"), &iri("urn:p"), &integer(1)),
+        quad(&iri("urn:b"), &iri("urn:p"), &integer(2)),
+    ])]
 }
 
 #[allow(dead_code)]
@@ -60,7 +58,7 @@ pub fn dataset(rdf: &str) -> (Vec<CredentialCells>, Vec<Term>) {
         quads.push(q);
         vocabulary.extend([s, p, o]);
     }
-    (vec![CredentialCells { quads }], vocabulary)
+    (vec![CredentialCells::supplied(quads)], vocabulary)
 }
 
 #[allow(dead_code)]

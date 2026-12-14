@@ -116,10 +116,31 @@ impl Trace {
     }
 }
 
-/// A complete credential's cells, supplied in full to the opening contract.
+/// A complete credential's cells. Signed cells retain the member for graph
+/// assembly and, for indexed openings, the issuer and unsalted content.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CredentialCells {
     pub quads: Vec<[Cell; 4]>,
+    pub(crate) source: CellSource,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CellSource {
+    Supplied,
+    Poseidon,
+    Indexed(crate::indexed::Identity),
+    #[cfg(not(target_arch = "wasm32"))]
+    Ecdsa,
+}
+
+impl CredentialCells {
+    /// Construct an unauthenticated operator fixture. Signed inputs use `Credential::cells`.
+    pub fn supplied(quads: Vec<[Cell; 4]>) -> Self {
+        Self {
+            quads,
+            source: CellSource::Supplied,
+        }
+    }
 }
 
 /// Complete default and named views. Counts refer to signed input quads.

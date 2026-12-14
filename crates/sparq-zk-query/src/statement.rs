@@ -72,7 +72,7 @@ impl RevealedInputs {
             }
             let key = sparq_merkle_suite::metadata::key_cell(&signature.key)
                 .map_err(|e| Error::Invalid(e.to_string()))?;
-            crate::credential::push_distinct_message(&mut messages, signature.message)?;
+            crate::credential::push_distinct(&mut messages, signature.message)?;
             keys.push(field_to_be_bytes_32(&key.enc));
         }
         Ok(Self { messages, keys })

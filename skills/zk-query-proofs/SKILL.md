@@ -71,6 +71,10 @@ cover portable planning, canonical envelope policy, [issuer policy](references/q
 private holder/status evidence, indexed core SCAN hints and native proof lifecycle.
 Use `evidence.check_slots(&plan, &credentials)?` to check the envelope counts before proving.
 Present credentials in holder order with pairwise distinct signed messages.
+Use one Merkle member across the input, matching the opening profile. Graph assembly
+checks the member before assigning names and returns `Error::Invalid("credential opening suite")`
+for a mismatch. Use `Credential::cells` for signed credentials and
+`interp::CredentialCells::supplied(quads)` for unauthenticated operator fixtures.
 Both compilers and the revealed-signature verifier return `Error::DuplicateCredential` for a repeated message.
 Equality compares compatible values, including promoted numbers. Well-typed literals
 from disjoint supported families compare false, including a language string against
@@ -373,9 +377,12 @@ no `VALUES` and at most one pushed interval as the only filter, the holder
 selects the first qualifying quad per credential in primary-tree order
 (CIRC-40) before applying the capacity.
 
-Path openings admit one credential per issuer. A full opening under an indexed
-profile admits two credentials only when their issuers or their content values
-differ. The content value consists of the quad count and the unsalted quad
+Indexed plans require the canonical envelope. Both signature modes return
+`Error::Unsupported("indexed opening requires canonical envelope")` for suite fixtures.
+Presence and range openings admit one credential per issuer. A repeated issuer
+returns `Error::Invalid("indexed issuer repeated")` even with different claims.
+Whole indexed openings and graph assembly return `Error::DuplicateCredential`
+for the same issuer and content across salts. The content value consists of the quad count and the unsalted quad
 hashes in increasing order. The host applies `indexed::check_admission` before
 rendering. The circuit compares the signed issuer digests and
 `core::credential_content::digest` across occupied slots with

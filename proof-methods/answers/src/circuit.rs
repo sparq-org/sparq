@@ -441,3 +441,17 @@ impl ProofMethod for Circuit<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexed_admission_reasons_keep_their_public_rejections() {
+        assert_eq!(
+            refusal(Error::Invalid("indexed issuer repeated".into())),
+            Rejection::InvalidProof
+        );
+        assert_eq!(refusal(Error::DuplicateCredential), Rejection::Credential);
+    }
+}

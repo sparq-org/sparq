@@ -68,6 +68,9 @@ pub(crate) fn check_admission(
     plan: &Plan,
     credentials: &[crate::credential::Credential],
 ) -> Result<(), Error> {
+    crate::credential::require_one_member(
+        std::iter::once(plan.opening_profile().suite()).chain(credentials.iter().map(|c| c.suite())),
+    )?;
     if plan.opens_scans_by_index() {
         check_one_credential_per_issuer(credentials)
     } else if plan.indexed().run.is_some() {
@@ -100,18 +103,17 @@ fn check_one_credential_per_issuer(
 pub(crate) fn check_distinct_credentials(
     credentials: &[crate::credential::Credential],
 ) -> Result<(), Error> {
-    let mut seen: Vec<(oxrdf::NamedNode, ContentValue)> = vec![];
+    let mut seen = Vec::new();
     for credential in credentials.iter().filter(|c| c.is_indexed()) {
-        let entry = (
-            credential_issuer(&credential.quads()?)?,
-            content_value(credential)?,
-        );
-        if seen.contains(&entry) {
-            return Err(Error::DuplicateCredential);
-        }
-        seen.push(entry);
+        crate::credential::push_distinct(&mut seen, identity(&credential.quads()?)?)?;
     }
     Ok(())
+}
+
+pub(crate) type Identity = (oxrdf::NamedNode, ContentValue);
+
+pub(crate) fn identity(quads: &[oxrdf::Quad]) -> Result<Identity, Error> {
+    Ok((credential_issuer(quads)?, content_value(quads)?))
 }
 
 /// The content value of a credential: its quad count together with its
@@ -123,11 +125,8 @@ pub(crate) struct ContentValue {
     pub quad_hashes: Vec<[u8; 32]>,
 }
 
-pub(crate) fn content_value(
-    credential: &crate::credential::Credential,
-) -> Result<ContentValue, Error> {
-    let mut quad_hashes = credential
-        .quads()?
+fn content_value(quads: &[oxrdf::Quad]) -> Result<ContentValue, Error> {
+    let mut quad_hashes = quads
         .iter()
         .map(|q| {
             sparq_merkle_suite::poseidon::quad_hash(q)
@@ -144,6 +143,16 @@ pub(crate) fn content_value(
 }
 
 impl Plan {
+    pub(crate) fn access_for_mode(&self, mode: GenerationMode) -> Result<Access, Error> {
+        let access = self.validated_access()?;
+        if access.run.is_some() && mode != GenerationMode::CanonicalEnvelope {
+            return Err(Error::Unsupported(
+                "indexed opening requires canonical envelope".into(),
+            ));
+        }
+        Ok(access)
+    }
+
     pub(crate) fn validated_access(&self) -> Result<Access, Error> {
         let access = self.indexed();
         if access.run.is_some() && self.envelope_features.holder {

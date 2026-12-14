@@ -91,8 +91,9 @@ evidence hooks on the trait alone do not implement the protocol checks.
   Issue with `sparq_merkle_suite::indexed::issue`, store the credentials in
   `Wallet::indexed` and authorize the issuer with `Key::IndexedSchnorr`.
   Its method offer uses `sparq_zk_query::request::INDEXED_METHOD`.
-  Opened scans admit one credential per issuer. Full indexed openings require
-  distinct pairs of issuer and unsalted content. See the
+  Opened scans admit one credential per issuer and map a repeated issuer to
+  `Rejection::InvalidProof`. Full indexed openings map duplicate pairs of issuer
+  and unsalted content to `Rejection::Credential` regardless of tree salt. See the
   [query skill](../zk-query-proofs/SKILL.md) for profile and run selection.
 - `SelectiveDisclosure` reads `Wallet::selective`. Use `sd::issue` with a P-256 key
   and pin its compressed SEC1 public key as `Key::P256`. Keep the base proof private. For

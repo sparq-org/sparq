@@ -34,11 +34,8 @@ fn credential()->Credential {
     indexed_credential(&source)
 }
 
-fn indexed_credential(source:&str)->Credential {
-    let mut c=authenticated::canonical_sign(source,0);
-    let config=c.credential.proof_config.replace(poseidon::SCHNORR_POSEIDON2_MERKLE_2026,indexed::NAME);
-    c.credential=indexed::issue(&c.credential.document,&config,&sig::SecretKey::from_seed(19),7u64.into()).unwrap();
-    c
+fn indexed_credential(source: &str) -> Credential {
+    issued(source, 0, "urn:issuer", "urn:method", &sig::SecretKey::from_seed(19), 7)
 }
 
 fn quads(document:&str)->Vec<oxrdf::Quad> {
@@ -537,17 +534,140 @@ fn render_pair(
     )
 }
 
-fn generated_source(plan: &sparq_zk_query::plan::Plan) -> String {
-    codegen::generate(plan)
-        .unwrap()
-        .files
-        .into_values()
-        .collect()
+#[test]
+fn graph_assembly_requires_one_merkle_member_in_either_order() {
+    use sparq_zk_query::{
+        credential::{assemble_dataset, assemble_issuer_dataset},
+        credential_graphs,
+        interp::EncodeTerm,
+    };
+    let source = integer_quad("urn:s1", 1);
+    let base = authenticated::canonical_sign(&source, 0);
+    let indexed = indexed_credential(&source);
+    let other = indexed_credential(&integer_quad("urn:s1", 2));
+    let policy = authenticated::canonical_policy();
+    let issuer = SuiteEncoder
+        .encode(&policy.trust_members[0].issuer.clone().into())
+        .unwrap();
+    let plan = lower("ASK { <urn:s1> ?p ?v }", TWO).unwrap();
+    let error = Error::Invalid("credential opening suite".into());
+    for pair in [
+        [base.clone(), indexed.clone()],
+        [indexed.clone(), base.clone()],
+        [base.clone(), other.clone()],
+    ] {
+        assert_eq!(
+            assemble_issuer_dataset(&pair, &policy.trust_members, [7; 32]).unwrap_err(),
+            error
+        );
+        assert_eq!(
+            credential_graphs::canonical_credentials(pair.to_vec()).unwrap_err(),
+            error
+        );
+        assert_eq!(credential_graphs::cells(&pair).unwrap_err(), error);
+        assert_eq!(
+            credential_graphs::evaluate(&plan, &pair).unwrap_err(),
+            error
+        );
+        let cells = [pair[0].cells(0).unwrap(), pair[1].cells(1).unwrap()];
+        assert_eq!(
+            assemble_dataset(&cells, &[issuer; 2], [7; 32]).unwrap_err(),
+            error
+        );
+        assert_eq!(
+            credential_graphs::evaluate_cells(&plan, &cells, &SuiteEncoder).unwrap_err(),
+            error
+        );
+    }
+    let reissue = issued(
+        &source,
+        0,
+        "urn:issuer",
+        "urn:method",
+        &sig::SecretKey::from_seed(19),
+        9,
+    );
+    for (second, repeated) in [(reissue, true), (other, false)] {
+        let cells = [indexed.cells(0).unwrap(), second.cells(1).unwrap()];
+        let ordered = credential_graphs::canonical_credentials(vec![indexed.clone(), second]);
+        let dataset = assemble_dataset(&cells, &[issuer; 2], [7; 32]);
+        let trace = credential_graphs::evaluate_cells(&plan, &cells, &SuiteEncoder);
+        if repeated {
+            assert_eq!(ordered.unwrap_err(), Error::DuplicateCredential);
+            assert_eq!(dataset.unwrap_err(), Error::DuplicateCredential);
+            assert_eq!(trace.unwrap_err(), Error::DuplicateCredential);
+        } else {
+            assert_eq!(ordered.unwrap().len(), 2);
+            assert_eq!(dataset.unwrap().credential_counts(), &[4, 4]);
+            assert_eq!(trace.unwrap().result, ResultValue::Ask(true));
+        }
+    }
+    let original = [
+        base,
+        authenticated::canonical_sign(&integer_quad("urn:s1", 2), 1),
+    ];
+    assert!(assemble_issuer_dataset(&original, &policy.trust_members, [7; 32]).is_ok());
 }
 
-/// A plan that opens its scans by index admits one credential per issuer across
-/// its occupied slots. Removing `check_one_credential_per_issuer` from
-/// `indexed::check_admission` makes the two refusals below fail.
+#[test]
+fn indexed_fixtures_require_the_canonical_envelope_in_both_signature_modes() {
+    use sparq_zk_query::{statement::EnvelopeInputs, witness};
+    let mut cred = credential();
+    cred.issuer_siblings = authenticated::sign("<urn:s> <urn:p> <urn:o> .", 0).issuer_siblings;
+    let root = cred.issuer_root().unwrap();
+    let envelope = EnvelopeInputs::issuer_only(root);
+    let data = [cred.cells(0).unwrap()];
+    let credentials = [cred];
+    for (query, presence) in [(ASK, false), (ASK, true), ("ASK { <urn:s1> ?p ?v }", false)] {
+        let plan = lower(query, B)
+            .unwrap()
+            .with_opening_profile(profile(4, presence));
+        let trace = evaluate(&plan, &data, &SuiteEncoder).unwrap();
+        let error = Error::Unsupported("indexed opening requires canonical envelope".into());
+        assert_eq!(codegen::generate_suite_fixture(&plan).unwrap_err(), error);
+        assert_eq!(
+            codegen::generate_operator_fixture(&plan).unwrap_err(),
+            error
+        );
+        assert_eq!(
+            witness::prover_toml_suite_fixture(&plan, &credentials, &trace, [7; 32], [4; 32], root)
+                .unwrap_err(),
+            error
+        );
+        assert_eq!(
+            witness::prover_toml_suite_fixture_revealed(
+                &plan,
+                &credentials,
+                &trace,
+                [7; 32],
+                [4; 32],
+                &envelope,
+            )
+            .unwrap_err(),
+            error
+        );
+        assert_eq!(
+            sparq_zk_query::witness_closed::prover_toml(
+                &plan,
+                &credentials,
+                &trace,
+                [7; 32],
+                [4; 32],
+                root,
+            )
+            .unwrap_err(),
+            error
+        );
+        assert_eq!(
+            witness::prover_toml(&plan, &data, &SuiteEncoder, &trace, [7; 32], [4; 32])
+                .unwrap_err(),
+            error
+        );
+    }
+}
+
+/// For path and range scans, `indexed::check_admission` checks the member
+/// of every input before applying the one-credential-per-issuer rule.
 #[test]
 fn an_indexed_opening_admits_one_credential_per_issuer() {
     let first = sig::SecretKey::from_seed(19);
@@ -590,34 +710,32 @@ fn an_indexed_opening_admits_one_credential_per_issuer() {
     );
     let policy = two_issuer_policy(&second);
 
-    let opened = lower(ASK, TWO)
-        .unwrap()
-        .with_opening_profile(profile(1, false));
-    assert!(opened.opens_scans_by_index());
-    let source = generated_source(&opened);
-    assert!(source.contains("one_credential_per_issuer"));
-    assert!(!source.contains("distinct_credentials"));
-    let repeated = Some(Error::Invalid("indexed issuer repeated".into()));
-    assert_eq!(render_pair(&opened, &policy, [&one, &same]).err(), repeated);
-    assert_eq!(
-        render_pair(&opened, &policy, [&one, &reissued]).err(),
-        repeated
-    );
-    // Two issuers over the same two documents render, so the refusal is about
-    // the issuer and not about the slots or the documents.
-    assert!(render_pair(&opened, &policy, [&one, &other]).is_ok());
+    let original = authenticated::canonical_sign(&integer_quad("urn:s1", 1), 0);
+    for presence in [false, true] {
+        let opened = lower("ASK { ?s <urn:p> ?v }", TWO)
+            .unwrap()
+            .with_opening_profile(profile(1, presence));
+        assert!(opened.opens_scans_by_index());
+        for pair in [[&one, &original], [&original, &one]] {
+            assert_eq!(
+                render_pair(&opened, &policy, pair).unwrap_err(),
+                Error::Invalid("credential opening suite".into())
+            );
+        }
+        for pair in [[&one, &same], [&one, &reissued]] {
+            let error = render_pair(&opened, &policy, pair).unwrap_err();
+            assert_eq!(error, Error::Invalid("indexed issuer repeated".into()));
+            assert_eq!(
+                error.to_string(),
+                "invalid query-method input: indexed issuer repeated"
+            );
+        }
+        assert!(render_pair(&opened, &policy, [&one, &other]).is_ok());
+    }
 }
 
-/// A full opening under an indexed profile admits two credentials only when
-/// their issuers or their content values differ. The content value is the quad
-/// count with the unsalted quad hashes in increasing order, so the same quads
-/// issued twice under different tree salts are one content value under two
-/// signed messages. The generated program asserts the rule in
-/// `core::indexed::distinct_credentials`; the host refuses the pair by name in
-/// witness rendering, in `credential::assemble_issuer_dataset` and in
-/// `Compiler::prove_with_envelope` through `credential::messages_for_plan`.
-/// Removing `check_distinct_credentials` from `indexed::check_admission` makes
-/// the rendering refusal below fail.
+/// For full indexed openings, `indexed::check_distinct_credentials` requires
+/// distinct pairs of issuer and unsalted content across tree salts.
 #[test]
 fn indexed_fallback_admits_two_credentials_only_when_issuer_or_content_differs() {
     let first = sig::SecretKey::from_seed(19);
@@ -666,19 +784,14 @@ fn indexed_fallback_admits_two_credentials_only_when_issuer_or_content_differs()
         .unwrap()
         .with_opening_profile(profile(1, false));
     assert!(!whole.opens_scans_by_index());
-    let source = generated_source(&whole);
-    assert!(!source.contains("one_credential_per_issuer"));
-    assert!(source.contains("core::indexed::distinct_credentials"));
-    assert!(source.contains("check_suite_dataset"));
-
-    assert_eq!(
-        render_pair(&whole, &policy, [&one, &reissued]).err(),
-        Some(Error::DuplicateCredential)
-    );
-    assert_eq!(
-        render_pair(&whole, &policy, [&reissued, &one]).err(),
-        Some(Error::DuplicateCredential)
-    );
+    for pair in [[&one, &reissued], [&reissued, &one]] {
+        let error = render_pair(&whole, &policy, pair).unwrap_err();
+        assert_eq!(error, Error::DuplicateCredential);
+        assert_eq!(
+            error.to_string(),
+            "CREDENTIAL_NOT_ADMITTED_ERROR: duplicate credential message or repeated indexed content from one issuer"
+        );
+    }
     assert!(render_pair(&whole, &policy, [&one, &different]).is_ok());
     assert!(render_pair(&whole, &policy, [&one, &other_issuer]).is_ok());
 
@@ -691,8 +804,86 @@ fn indexed_fallback_admits_two_credentials_only_when_issuer_or_content_differs()
         .map(|_| ())
     };
     assert_eq!(assemble([&one, &reissued]), Err(Error::DuplicateCredential));
+    assert_eq!(assemble([&reissued, &one]), Err(Error::DuplicateCredential));
     assert_eq!(assemble([&one, &different]), Ok(()));
     assert_eq!(assemble([&one, &other_issuer]), Ok(()));
+}
+
+/// Keep the issuer scan and its first source row fixed while changing only the
+/// claim object in the second slot. Both executions use the same full opening.
+#[test]
+#[ignore = "live two-slot indexed fallback with the pinned nargo"]
+fn indexed_fallback_executes_content_comparison() {
+    use sparq_zk_query::{
+        credential::dataset_commitment,
+        envelope_policy,
+        statement::{hex, Layout, Statement},
+    };
+    let Some(gate) = support::gate(
+        "indexed_fallback_executes_content_comparison",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let bounds = Bounds {
+        credentials: 2,
+        quads_per_credential: 4,
+        rows_per_table: 2,
+    };
+    let plan = lower("ASK { <urn:credential> ?p <urn:issuer> }", bounds)
+        .unwrap()
+        .with_opening_profile(profile(1, false));
+    assert!(!plan.opens_scans_by_index());
+    let key = sig::SecretKey::from_seed(19);
+    let issue = |object: &str, salt| {
+        let claim = format!("<urn:s1> <urn:p> <{object}> .\n");
+        issued(&claim, 0, "urn:issuer", "urn:method", &key, salt)
+    };
+    let first = issue("urn:o", 7);
+    let changed = issue("urn:y", 9);
+    let reissued = issue("urn:o", 9);
+    let policy = authenticated::canonical_policy();
+    let valid = render_pair(&plan, &policy, [&first, &changed]).unwrap();
+    let donor = render_pair(&plan, &policy, [&changed, &reissued]).unwrap();
+
+    // Assemble the repeated pair directly from two signed slots. Rebind the
+    // ordered commitment and public statement to those exact credentials.
+    let mut repeated = valid.clone();
+    for name in [
+        "credential_1",
+        "credential_proof_1",
+        "header_1",
+        "envelope_1",
+    ] {
+        repeated = repeated.replacen(assignment(&valid, name), assignment(&donor, name), 1);
+    }
+    let statement = Statement {
+        request_digest: [7; 32],
+        input_commitment: dataset_commitment(&[first, reissued], [4; 32]).unwrap(),
+        signature_mode: 1,
+        result: ResultValue::Ask(true),
+    };
+    let envelope = envelope_policy::derive(&policy).unwrap().into();
+    let words = Layout::new(&plan)
+        .reconstruct_authenticated_with_envelope(&plan, &statement, &envelope)
+        .unwrap();
+    repeated = repeated.replacen(
+        assignment(&valid, "input_commitment"),
+        &format!("input_commitment = {:?}", statement.input_commitment),
+        1,
+    );
+    repeated = repeated.replacen(
+        assignment(&valid, "statement_binding"),
+        &format!("statement_binding = \"{}\"", hex(*words.last().unwrap())),
+        1,
+    );
+
+    let package = codegen::generate(&plan).unwrap();
+    let workspace = Workspace::new(&package);
+    let prover = ProgramProver::new(&workspace.0, &package.name).unwrap();
+    prover.execute(&valid, "changed_claim").unwrap();
+    assert_execution_refused(&prover, &repeated, "reissue", "indexed credential repeated");
+    support::complete(gate);
 }
 
 /// Generated indexed programs compile under the pinned compiler: a range scan
