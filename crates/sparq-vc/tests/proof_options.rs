@@ -1,9 +1,9 @@
 //! Public-API tests for the typed proof-option validation seam (zkp-14.3).
 //!
-//! Every invalid option must be rejected identically by
+//! Lexically invalid options must be rejected identically by
 //! [`ProofConfig::validate`], [`sign`], [`sign_graph`], [`verify`] and
 //! [`verify_graph`], before canonicalization and before the `verificationMethod`
-//! resolver is consulted. Valid options must round-trip verbatim. The compact
+//! resolver is consulted. Signing additionally requires zoned times. The compact
 //! `proofPurpose` terms are checked against the VC v2 `@context` `@id`s written
 //! out by hand below, not against the production lookup.
 //!
@@ -18,15 +18,15 @@ use proptest::prelude::*;
 use sparq_core::Graph;
 use sparq_vc::did::{Did, DidError, DidKeyResolver, DidResolver};
 use sparq_vc::{
-    DataIntegrityProof, ProofConfig, ProofOptionError, SUPPORTED_PURPOSE_TERMS, SigningKey,
-    VcError, VerifiedProof, VerifyingKey, sign, sign_graph, verify, verify_graph,
+    sign, sign_graph, verify, verify_graph, DataIntegrityProof, ProofConfig, ProofOptionError,
+    SigningKey, VcError, VerifiedProof, VerifyingKey, SUPPORTED_PURPOSE_TERMS,
 };
 
 /// XSD 1.1 `xsd:dateTime` values at the edges of the lexical space.
 const VALID_CREATED: &[&str] = &[
     "2023-02-24T23:36:38Z",
     "0000-01-01T00:00:00Z",
-    "0000-02-29T12:00:00",
+    "0000-02-29T12:00:00Z",
     "-0000-06-15T00:00:00Z",
     "-0001-12-31T23:59:59Z",
     "-0004-02-29T00:00:00+14:00",
@@ -37,7 +37,7 @@ const VALID_CREATED: &[&str] = &[
     "2023-12-31T24:00:00Z",
     "2023-12-31T24:00:00.000Z",
     "2023-01-01T00:00:00.123456789012345678901234567890Z",
-    "2023-01-01T00:00:00",
+    "2023-01-01T00:00:00Z",
     "2023-01-01T00:00:00+13:59",
     "2023-01-01T00:00:00-00:00",
 ];
@@ -118,8 +118,10 @@ const W3C_V2_PURPOSE_IDS: [(&str, &str); 5] = [
 /// The same single triple as [`triples`], as N-Triples for the store path.
 const NT: &str = "<https://example.test/s> <https://example.test/p> \"o\" .\n";
 
+const ED_SEED: [u8; 32] = [31; 32];
+
 fn key() -> SigningKey {
-    SigningKey::from_seed(&[31_u8; 32])
+    SigningKey::from_seed(&ED_SEED)
 }
 
 fn vm_for(key: &SigningKey) -> String {
@@ -276,6 +278,89 @@ fn boundary_created_values_round_trip_verbatim() {
         assert_eq!(proof.config.created.as_deref(), Some(created));
         let v = verified(verify(&triples(), &proof, &DidKeyResolver));
         assert_eq!(v.config.created.as_deref(), Some(created));
+    }
+}
+
+#[test]
+fn issuance_requires_zoned_times_but_verification_reads_older_proofs() {
+    use ed25519_dalek::Signer;
+    use sparq_vc::{sign_mldsa44, sign_mldsa44_graph, MlDsa44SigningKey};
+
+    let fx = fixture();
+    let ml = MlDsa44SigningKey::from_seed(&[6; 32]);
+    let ed = ed25519_dalek::SigningKey::from_bytes(&ED_SEED);
+    for value in ["0000-02-29T12:00:00", "2023-01-01T00:00:00"] {
+        let cfg = ProofConfig::new(vm_for(&fx.key));
+        for cfg in [cfg.clone().with_created(value), cfg.with_expires(value)] {
+            cfg.validate().unwrap();
+            let errors = [
+                invalid_option(sign(&triples(), &fx.key, &cfg)),
+                invalid_option(sign_graph(&fx.graph, &fx.key, &cfg)),
+                invalid_option(sign_mldsa44(&triples(), &ml, &cfg)),
+                invalid_option(sign_mldsa44_graph(&fx.graph, &ml, &cfg)),
+            ];
+            for error in errors {
+                match error {
+                    ProofOptionError::Created { .. } => assert!(cfg.created.is_some()),
+                    ProofOptionError::Expires { .. } => assert!(cfg.expires.is_some()),
+                    other => panic!("unexpected option error {other:?}"),
+                }
+            }
+            // Reconstruct a legacy signature directly over the original RDF.
+            let config = cfg.to_triples(sparq_vc::CRYPTOSUITE).unwrap();
+            let data = sparq_vc::rdfc_hash_data::<sha2::Sha256>(&triples(), &config).unwrap();
+            let signature = bs58::encode(ed.sign(&data).to_bytes()).into_string();
+            let proof = DataIntegrityProof {
+                config: cfg.clone(),
+                proof_value: format!("z{signature}"),
+                ..fx.good.clone()
+            };
+            assert_eq!(
+                verified(verify(&triples(), &proof, &DidKeyResolver)).config,
+                cfg
+            );
+        }
+    }
+    check_zoned_round_trips(&fx, &ml);
+}
+
+fn check_zoned_round_trips(fx: &Fixture, ml: &sparq_vc::MlDsa44SigningKey) {
+    use sparq_vc::{sign_mldsa44, sign_mldsa44_graph, verify_mldsa44, verify_mldsa44_graph};
+    for zone in ["Z", "+05:30", "-03:30"] {
+        let created = format!("2026-02-24T23:36:38.00{zone}");
+        let expires = format!("2027-02-24T23:36:38{zone}");
+        let mut cfg = ProofConfig::new(vm_for(&fx.key))
+            .with_created(&created)
+            .with_expires(&expires);
+        assert_accepted_everywhere(fx, &cfg);
+        cfg.verification_method = ml.did_key();
+        let proof = sign_mldsa44(&triples(), ml, &cfg).unwrap();
+        assert_eq!(sign_mldsa44_graph(&fx.graph, ml, &cfg).unwrap(), proof);
+        assert_eq!(
+            verified(verify_mldsa44(&triples(), &proof, &DidKeyResolver)).config,
+            cfg
+        );
+        assert_eq!(
+            verified(verify_mldsa44_graph(&fx.graph, &proof, &DidKeyResolver)).config,
+            cfg
+        );
+        let triples = cfg.to_triples(&proof.cryptosuite).unwrap();
+        for (predicate, time) in [
+            ("http://purl.org/dc/terms/created", created),
+            ("https://w3id.org/security#expiration", expires),
+        ] {
+            let triple = triples
+                .iter()
+                .find(|t| t.predicate.as_str() == predicate)
+                .unwrap();
+            assert_eq!(
+                triple.object,
+                Term::Literal(Literal::new_typed_literal(
+                    time,
+                    oxrdf::vocab::xsd::DATE_TIME
+                ))
+            );
+        }
     }
 }
 
@@ -552,13 +637,45 @@ proptest! {
                 prop_assert!(verify(&triples(), &proof, &DidKeyResolver).is_ok());
             }
             Err(VcError::InvalidProofOption(err)) => {
-                prop_assert_eq!(cfg.validate(), Err(err.clone()));
+                if cfg.validate().is_ok() {
+                    let zoned = cfg.clone().with_created(format!("{created}Z"));
+                    prop_assert!(sign(&triples(), &key, &zoned).is_ok());
+                } else {
+                    prop_assert_eq!(cfg.validate(), Err(err.clone()));
+                }
                 match err {
                     ProofOptionError::Created { value, .. } => prop_assert_eq!(value, created),
                     other => prop_assert!(false, "unexpected option error {:?}", other),
                 }
             }
             Err(other) => prop_assert!(false, "unexpected error {:?}", other),
+        }
+    }
+}
+
+#[test]
+fn mldsa44_bad_expiration_precedes_canonicalization_and_resolution() {
+    use sparq_vc::{
+        sign_mldsa44, sign_mldsa44_graph, verify_mldsa44, verify_mldsa44_graph, MlDsa44SigningKey,
+    };
+    let key = MlDsa44SigningKey::from_seed(&[4; 32]);
+    let graph = Graph::load_str(NT, "ntriples").unwrap();
+    let mut proof = sign_mldsa44(&triples(), &key, &ProofConfig::new("urn:method")).unwrap();
+    for time in INVALID_CREATED {
+        proof.config.expires = Some((*time).into());
+        let expected = proof.config.validate().unwrap_err();
+        assert!(matches!(&expected, ProofOptionError::Expires { value, .. } if value == time));
+        for error in [
+            invalid_option(sign_mldsa44(&uncanonicalizable(), &key, &proof.config)),
+            invalid_option(sign_mldsa44_graph(&graph, &key, &proof.config)),
+            invalid_option(verify_mldsa44(
+                &uncanonicalizable(),
+                &proof,
+                &DidKeyResolver,
+            )),
+            invalid_option(verify_mldsa44_graph(&graph, &proof, &DidKeyResolver)),
+        ] {
+            assert_eq!(error, expected);
         }
     }
 }

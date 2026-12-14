@@ -44,11 +44,16 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 | IRI suffix | Rust adapter | Cryptosuites | Mode and evidence |
 |---|---|---|---|
 | `noir-query:v1` | `Circuit::prepare`, `Circuit::prepare_ecdsa` | `schnorr-poseidon2-merkle-2026`, `ecdsa-rdfc-2019` (P-256) | Hidden or revealed, pinned query key and plan |
-| `risc0-authenticated-rdf:v5` | `ZkVm::new` | `eddsa-rdfc-2022`, `ecdsa-rdfc-2019` (P-256), `eddsa-sha256-merkle-2026` | Hidden, pinned image and succinct receipt, default graph only |
-| `full-disclosure:v1` | `FullDisclosure`, `FullDisclosureEcdsa` | `eddsa-rdfc-2022`, `ecdsa-rdfc-2019` (P-256) | Disclosed, complete credentials |
+| `risc0-authenticated-rdf:v5` | `ZkVm::new` | `eddsa-rdfc-2022`, `mldsa44-rdfc-2024`, `ecdsa-rdfc-2019` (P-256), `eddsa-sha256-merkle-2026` | Hidden, pinned image and succinct receipt, default graph only |
+| `full-disclosure:v1` | `FullDisclosure`, `FullDisclosureMlDsa44`, `FullDisclosureEcdsa` | `eddsa-rdfc-2022`, `mldsa44-rdfc-2024`, `ecdsa-rdfc-2019` (P-256) | Disclosed, complete credentials |
 | `selective-disclosure:v1` | `SelectiveDisclosure`, `SelectiveDisclosureBbs` | `ecdsa-sd-2023`, `bbs-2023` (baseline) | Disclosed, authenticated subset |
 | `zkrdf:v1` | `ZkRdf` | `zkrdf-bbs-sha256-v1` only | Disclosed, BBS view with hidden terms and range proofs |
 | `development-replay:v5` | `ZkVm::development` | Same as the V5 receipt method | Disclosed, native replay with the entire witness, no receipt |
+
+For ML-DSA-44, use `sign_mldsa44`, `Wallet::mldsa44` and the issuer's
+`Key::MlDsa44`. Choose `VmSuite::Mldsa44Rdfc2024` for the authenticated guest.
+The guest verifies signatures in hidden mode and journals the suite identifier.
+The holder is a bearer. The proof uses a succinct STARK without a wrapper.
 
 Each declaration pins one suite. The declaration's disclosure field determines
 whether the method uses open-world admission. The verifier can offer the same IRI for
@@ -70,9 +75,10 @@ cargo build --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-pro
 
 Pass the helper executable as the second demo argument and an independently
 approved `pin.json` from `export_authrdf_guest` as the third. The example uses the
-file's `image_id`, defaulting to the local V5 example fixture ID. That fixture
-predates the native checks for a blank proof subject and the reserved issuer
-predicate. A guest built with those checks needs a new approved pin.
+file's `image_id`, defaulting to the local V5 example fixture ID. The pinned
+guest checks for one blank proof subject and rejects the reserved issuer
+predicate in credential documents. Independently approve the guest pin before
+verifying receipts.
 The helper compares the pin with its embedded guest. Without an explicit helper the example looks beside
 the executable and also runs the separate development row.
 
@@ -108,7 +114,7 @@ with prefix `02` or `03`.
 They merge claims into the default graph with separate blank-node scopes and
 assign each credential a fresh graph name. Only the method populates
 `vcq:verifiedIssuers` with one `vcq:verifiedIssuer` edge per graph. Full disclosure
-shares V5's salted commitment. Both RDFC issuers use Appendix A for signature
+shares V5's salted commitment. All RDFC issuers use Appendix A for signature
 input, including literal escapes for U+FFFE and U+FFFF. Commitments keep the
 original V5 encoding. Selective disclosure commits to the sorted hashes
 of **disclosed** documents with a fresh salt. The circuit retains its own commitment.
