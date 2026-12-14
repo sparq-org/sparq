@@ -353,6 +353,11 @@ pub fn inactive_bounded<let N:u32,let R:u32,let L:u32>(
     OpenedCredential{constructed:[],rows:[[unbound();3];N],active:[false;N],message:0,graph:unbound()}
 }
 
+/// Empty table view for a slot whose opening another suite member performs.
+pub(crate) fn empty_view<let N:u32>() -> OpenedCredential<N> {
+    OpenedCredential{constructed:[],rows:[[unbound();3];N],active:[false;N],message:0,graph:unbound()}
+}
+
 /// Thin lifecycle dispatch; the suite owns the only credential opener.
 pub fn open_bounded_one<let N:u32,let R:u32,let L:u32,let CHECK:u32>(
     credentials:[crate::ops_core_profile::QuadOpening<R,L>;N],proof:BoundedCredentialProof<N>,
