@@ -151,8 +151,8 @@ defines it.
   proof configuration followed by the hash of the mandatory N-Quads, which the issuer signs
   together with the other N-Quads (`bbsHeader`), and the byte string that a holder binds into
   one derived proof (`presentationHeader`).
-/ #dfn[base-proof identity]: A byte string that is equal for all derived proofs of one base
-  proof (Table 2).
+/ #dfn[base-proof identity]: For a configuration that has one, a byte string that is equal
+  for all derived proofs of one base proof (Table 2).
 / #dfn[key table]: For a request and a configuration of full disclosure, one entry, of an
   issuer, a verification method and a key, for each verification method IRI that a trust
   requirement naming the configuration's profile lists with a key of the configuration's
@@ -285,8 +285,9 @@ Table 2 registers the configurations. An entry names one in the member `suite` o
     point. Request binding: none.],
   [`bbs-2023`], [Selective disclosure], [`vcq:DataIntegritySd`, `bbs-2023` with the feature
     option baseline and the ciphersuite BLS12-381-SHA-256 of #cite("CFRG-BBS")],
-    [BLS12-381 G2, Multikey header `0xeb01`], [Base-proof identity: the BBS header. Request
-    binding: presentation header, which is $h$ (#rref("DISC-18")).],
+    [BLS12-381 G2, Multikey header `0xeb01`], [Base-proof identity: none\; at most one
+    credential per issuer (#rref("DISC-12")). Request binding: presentation header, which is
+    $h$ (#rref("DISC-18")).],
 )
 
 Table 2: the registered configurations.
@@ -295,7 +296,7 @@ The algorithms of @sec-disc-algorithms read a configuration, written `cfg`, thro
 columns of Table 2. A configuration of full disclosure supplies an issuance profile with the
 coverage `whole` whose signed message is the proof-configuration hash followed by the
 document hash, a tag of its own and a key encoding of fixed length. One of selective
-disclosure supplies an issuance profile with the coverage `view`, a base-proof identity and
+disclosure supplies an issuance profile with the coverage `view`, a base-proof identity or the rule of one credential per issuer, and
 a request binding, _none_ or _presentation header_. SHA-256 and everything else are
 constants of the method version, and `Verify` establishes the statement by recomputation.
 
@@ -306,7 +307,8 @@ new `suite` value, once the following is shown for it, each point with an assura
 - its signature scheme is unforgeable under chosen-message attack;
 - a proof of the configuration verifies under no other registered configuration;
 - for selective disclosure, a derived proof verifies only for N-Quads that one base proof
-  authenticates, and all derived proofs of one base proof have one base-proof identity;
+  authenticates, and either all derived proofs of one base proof have one base-proof
+  identity or the configuration admits one credential per issuer;
 - its columns of Table 7 are stated for both adversaries.
 
 The properties of Table 7 are claimed for the registered configurations alone.
@@ -345,8 +347,8 @@ any datatype, and operators the value spaces of that definition.
 
 Each method evaluates every query that `Supports` admits. The closed list of
 #mreq("VCQ-ANS-6") is empty for full disclosure and has two cases of the witness for
-selective disclosure: two derived credentials with equal base-proof identities
-(#rref("DISC-12")), and a derived proof whose required presentation header differs from $h$
+selective disclosure: two derived credentials that #rref("DISC-12") treats as views of one
+base proof, and a derived proof whose required presentation header differs from $h$
 (#rref("DISC-18")).
 
 #rid("DISC-19")
@@ -639,14 +641,19 @@ whose issuer record has another profile or identifier than `cfg`, or a key of an
 
 #rid("DISC-12")
 For selective disclosure, a prover #strong[MUST] refuse, and a verifier component
-#strong[MUST] reject, two derived credentials whose derived proofs have equal base-proof
-identities (Table 2).
+#strong[MUST] reject, two derived credentials that can be views of one base proof. Under
+`ecdsa-sd-2023` these are two credentials whose derived proofs have equal base-proof
+identities (Table 2). Under `bbs-2023` they are two credentials whose issuer records have
+equal `issuer` values. A `bbs-2023` derived proof is unlinkable to its base proof by design,
+so it carries no value that is equal for every derived proof of one base proof and
+different across base proofs, and the issuer is the finest identity that the verifier can
+check. A presentation under `bbs-2023` therefore holds at most one credential per issuer.
 
 + If the issuer record of a credential fails #rref("DISC-17"), raise the error.
 + For selective disclosure, if two credentials fail #rref("DISC-12"), raise the error.
 + For full disclosure, let the `orderKey` of a credential be its document hash. For selective
   disclosure, let it be the view hash followed by the base-proof identity, which Table 2
-  locates in the derived proof.
+  locates in the derived proof, or the view hash alone under `bbs-2023`.
 + Return the credentials in ascending order of `orderKey`.
 
 == GraphName and blank node labels <sec-disc-names>
@@ -854,8 +861,10 @@ issuer of its view (#msec("sec-conversion")).
 
 #issue(2)[
   The four premises are assumed. The first rests on the label maps of the two cryptosuites,
-  of which the editors know no published analysis. The second rests on #rref("DISC-12"),
-  and under `bbs-2023` on the BBS header alone. The last two are the issuer's conduct: two
+  of which the editors know no published analysis. The second rests on #rref("DISC-12"):
+  on the proof-scoped key under `ecdsa-sd-2023`, and under `bbs-2023` on the rule of one
+  credential per issuer, which a later version can relax only with an identity that
+  survives derivation. The last two are the issuer's conduct: two
   base proofs over one graph give two views that count as two credentials, and a whole graph
   with a second credential root has no input dataset. The lemma is open for `FILTER`
   (Issue 1 of the main specification) until the comparisons of Table 3 are shown invariant
@@ -1162,7 +1171,7 @@ DISC-16 moved to the main specification (#msec("sec-profile-sd")).
   [DISC-9], [`parameters` has the members of Table 5 and a registered `suite`], [E], [@sec-disc-entry],
   [DISC-10], [Request limits], [P, V], [@sec-disc-entry],
   [DISC-11], [The method proof is a disclosure frame], [MP], [@sec-disc-proof],
-  [DISC-12], [Two derived credentials with one base-proof identity], [P, V],
+  [DISC-12], [Two derived credentials that can be views of one base proof], [P, V],
     [@sec-disc-order],
   [DISC-13], [Labels of blank nodes in the dataset], [P, V], [@sec-disc-names],
   [DISC-15], [The salt], [P], [@sec-disc-commit],

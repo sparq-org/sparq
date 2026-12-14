@@ -341,8 +341,8 @@ Items 1 to 17 of #mreq("VCQ-MTH-5") are, in order, rows 1 and 2, 3, 4, 5, 6, 7, 
   [#decl("8a")], [Compatibility table], [Table 6. The profile reads N-Triples lines, so the
     method holds no context copies.], [@sec-zkrdf-suites],
   [#decl("8b")], [Dataset], [Views, in the holder's order. Graph names are `g0`, `g1` and so
-    on. A query reads the default graph. The holder side refuses a repeated credential, and
-    the verifier side leaves #mreq("VCQ-DAT-5") open (Issue 2).], [@sec-zkrdf-dataset],
+    on. A query reads the default graph. At most one view per issuer, on both sides
+    (#rref("ZKRDF-32")).], [@sec-zkrdf-dataset],
   [#decl("8c")], [Issuer policy and signature mode], [Listed keys, disclosed mode.
     `DecodeTrustList` fails for every input.], [@sec-zkrdf-suites],
   [#decl("8d")], [Credential checks, status snapshot], [`Supports` fails for a request with
@@ -638,7 +638,7 @@ beside four constants (#msec("sec-entries")).
   columns: (0.4fr, 3.2fr, 1fr),
   table.header[\#][Quantity][Limit],
   [1], [Triples of one signed list, and rows of one masked view], [1 to 256],
-  [2], [Masked views of a method proof], [1 to 16],
+  [2], [Masked views of a method proof], [1 to 4],
   [3], [Key records of a key table], [1 to 64],
   [4], [Prefix bound: for the triple patterns $p_1, ..., p_m$ in the order of the query
     text, the number of solutions of $p_1, ..., p_j$ over the masked graph, for each $j$],
@@ -1011,7 +1011,8 @@ does for a dataset without a provable result.
 + Let `patterns` be the triple patterns of the query. Find a provable solution $mu$
   (@sec-zkrdf-intervals) of `patterns` over the union of the credential graphs and, for
   each pattern, one credential that holds the triple that $mu$ makes of the pattern, with
-  no more credentials in all than row 2 of Table 8 allows. If the search finds none, fail.
+  no more credentials in all than row 2 of Table 8 allows and at most one credential per
+  issuer (#rref("ZKRDF-32")). If the search finds none, fail.
 + Use the picked credentials. For each of them, `filled` has the indices of the triples
   picked for it, of its type triple and of its issuer triple.
 + Let `visible` be the set of these terms: every IRI and literal that occurs in
@@ -1047,9 +1048,15 @@ admitted view forms with their issuer records). Output: the sequence $C$. Error:
 The masked views in the member `view` of a method proof, and its signature proofs,
 #strong[MUST] be in the order of $C$.
 
-Two view forms are the same credential when their base forms have equal `triples` and
-their issuer records have equal `issuer` values (#mreq("VCQ-DAT-5")). Build Input Dataset
-makes this comparison on the holder's side. The #dfn[range keys of $C$] are the range keys
+#rid("ZKRDF-32")
+A holder service #strong[MUST] refuse, and `Verify` #strong[MUST] reject, two view forms
+whose issuer records have equal `issuer` values. A signature proof is unlinkable to the
+signature it derives from, and the root of a view can be hidden, so the verifier cannot tell
+two masked views of one credential from views of two credentials of one issuer. Two views of
+one credential rename the blank nodes of one subject apart, so a query such as
+`FILTER(?x != ?y)` would count one subject twice. One view per issuer makes the views
+pairwise different credentials (#mreq("VCQ-DAT-5")), and Build Input Dataset tests it on the
+holder's side. The #dfn[range keys of $C$] are the range keys
 of its view forms, each once, in the order of their first occurrence.
 
 *GraphName.* Called from step 3 of #msec("sec-alg-dataset"). Input: `i`. Output: the blank
@@ -1335,6 +1342,8 @@ the stored request and the presentation); `methodProof`. Output: ok, or a failur
     subject is `root`, the same IRI or the placeholder with the same label, and that its
     object is the IRI `issuer`, code point for code point.
   + Require that no filled row has the predicate `vcq:verifiedIssuer`.
++ Require that no two masked views have key records with equal `issuer` values
+  (#rref("ZKRDF-32")).
 + Require that the range keys of
   `v.ranges` have pairwise different variables, that each variable is a compared variable,
   and that each label is the label of a hidden position of a layout.
@@ -1461,13 +1470,9 @@ every step marked _assumed_.
 ]
 
 #issue(2)[
-  The relation requires pairwise different credentials, compared as the credentials that
-  the views are taken from (#mreq("VCQ-DAT-5")). The holder side makes that comparison
-  (@sec-zkrdf-dataset). `Verify` cannot tell two masked views of one credential from views
-  of two: the root can be hidden, and two credentials can share an issuer and a root. The
-  queries of Table 4 read the default graph, so the result is the same in both readings,
-  and the number of credentials stays unestablished. A proof that two signed lists under
-  one key differ, analysed with Issue 1, closes this issue.
+  #rref("ZKRDF-32") establishes #mreq("VCQ-DAT-5") by admitting one view per issuer, which
+  rules out a query over two credentials of one issuer. A proof that two signed lists under
+  one key differ, analysed with Issue 1, would let a later version admit such queries.
 ]
 
 *Completeness* (#mreq("VCQ-STM-2")). Let a request have an entry that the method admits,
@@ -1792,6 +1797,7 @@ to the first draft and are retired.
     [@sec-zkrdf-profile],
   [ZKRDF-30], [Registered configurations], [V], [@sec-zkrdf-config],
   [ZKRDF-31], [Refused cases], [P], [@sec-zkrdf-intervals],
+  [ZKRDF-32], [One view per issuer], [P, V], [@sec-zkrdf-dataset],
 )
 
 Table 15: the requirements of this specification.
