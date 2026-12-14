@@ -46,6 +46,10 @@ This **open-world** method accepts only positive ASK queries that evaluate to
 true. It refuses every SELECT, including `SELECT DISTINCT … LIMIT`. A holder
 can omit facts and credentials, so a refusal cannot establish absence.
 
+Each presentation contains one to four contributing credentials. The holder
+and verifier allow at most one per authorized issuer IRI, even when several
+keys belong to that issuer. Unused wallet entries do not count.
+
 Use one nonempty basic graph pattern with variable joins and optional conjunctive
 FILTERs comparing
 a variable with an integer or date constant using `<`, `<=`, `=`, `>=` or `>`.

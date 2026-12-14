@@ -129,10 +129,11 @@ fn cross_issuer_join_range_and_disclosure() {
 #[test]
 fn range_limits_are_inclusive_after_strict_comparison_conversion() {
     let a = SecretKey::generate();
-    let req = request(JOIN, &[&a]);
+    let b = SecretKey::generate();
+    let req = request(JOIN, &[&a, &b]);
     let org = issue(
-        &a,
-        &document(0, "<urn:alice> <urn:works> <urn:publisher> ."),
+        &b,
+        &document(1, "<urn:alice> <urn:works> <urn:publisher> ."),
     )
     .unwrap();
     for x in [17, 65] {
@@ -143,6 +144,72 @@ fn range_limits_are_inclusive_after_strict_comparison_conversion() {
     }
     let p = prove(&req, &[org, issue(&a, &record(64)).unwrap()]).unwrap();
     verify(&req, &p).unwrap();
+}
+
+#[test]
+fn issuer_identity_is_independent_of_the_verification_method() {
+    let a = SecretKey::generate();
+    let b = SecretKey::generate();
+    let mut req = request("ASK { ?s <urn:role> <urn:editor> }", &[&a, &b]);
+    req.trusted_issuers[1].issuer = "urn:issuer:0".into();
+    let first = issue(&a, &document(0, "<urn:a> <urn:role> <urn:editor> .")).unwrap();
+    let second = issue(&b, &document(0, "<urn:b> <urn:role> <urn:editor> .")).unwrap();
+    let p = prove(&req, std::slice::from_ref(&first)).unwrap();
+    assert_eq!(verify(&req, &p), Ok(ResultKind::Contained));
+    assert_eq!(
+        prove(&req, &[first, second]).unwrap_err(),
+        Error::UntrustedIssuer
+    );
+}
+
+#[test]
+fn view_limit_applies_to_contributors_at_both_boundaries() {
+    let keys = [(); 5].map(|_| SecretKey::generate());
+    let req = request("ASK { ?s <urn:role> <urn:editor> }", &keys.each_ref());
+    let data: Vec<_> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            issue(
+                key,
+                &document(i, &format!("<urn:member:{i}> <urn:role> <urn:editor> .")),
+            )
+            .unwrap()
+        })
+        .collect();
+    let mut p = prove(&req, &data[..4]).unwrap();
+    assert_eq!(p.view.len(), 4);
+    let decoded = Presentation::decode(&req, &p.encode().unwrap()).unwrap();
+    assert_eq!(verify(&req, &decoded), Ok(ResultKind::Contained));
+    assert_eq!(prove(&req, &data).unwrap_err(), Error::Capacity);
+
+    p.view.push(p.view[0].clone());
+    let bytes = p.encode().unwrap();
+    assert!(bytes.len() < req.max_presentation_bytes);
+    assert_eq!(
+        Presentation::decode(&req, &bytes).unwrap_err(),
+        Error::Capacity
+    );
+    assert_eq!(verify(&req, &p), Err(Error::Capacity));
+}
+
+#[test]
+fn issuer_graph_and_variable_inequality_are_outside_the_ground_bgp_profile() {
+    let key = SecretKey::generate();
+    let data = [issue(&key, &document(0, "<urn:a> <urn:role> <urn:editor> .")).unwrap()];
+    let mut req = request("ASK { ?s <urn:role> <urn:editor> }", &[&key]);
+    let p = prove(&req, &data).unwrap();
+    for query in [
+        "PREFIX vcq: <https://w3id.org/sparq/vcq#>
+         ASK { GRAPH vcq:verifiedIssuers { ?g1 vcq:verifiedIssuer ?i . ?g2 vcq:verifiedIssuer ?i }
+               FILTER(?g1 != ?g2) }",
+        "ASK { ?x <urn:role> <urn:editor> . ?y <urn:role> <urn:editor> FILTER(?x != ?y) }",
+    ] {
+        req.query = query.into();
+        assert_eq!(declaration().admit(query), Err(Error::AbsenceDependent));
+        assert_eq!(prove(&req, &data).unwrap_err(), Error::AbsenceDependent);
+        assert_eq!(verify(&req, &p), Err(Error::AbsenceDependent));
+    }
 }
 
 #[test]

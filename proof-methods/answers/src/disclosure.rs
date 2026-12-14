@@ -7,7 +7,7 @@ use sparq_proved_evaluator_model::authenticated_rdf as auth;
 use sparq_zk::vc_bridge_sd::{SdCryptosuite, SdPresentation, verify_disclosed_proof};
 use sparq_zk_query::credential::{VERIFIED_ISSUER, VERIFIED_ISSUERS, credential_graph};
 
-pub(crate) const SELECTIVE_IRI: &str = "urn:sparq:vcq:method:selective-disclosure:v1";
+const SELECTIVE_IRI: &str = "urn:sparq:vcq:method:selective-disclosure:v1";
 pub(crate) const ISSUER: &str = "https://www.w3.org/2018/credentials#issuer";
 
 pub(crate) fn parse(text: &str) -> Outcome<Vec<Triple>> {
@@ -215,12 +215,18 @@ struct VerifiedView {
     canonical: String,
 }
 
-fn order(views: &mut [VerifiedView]) -> Outcome<()> {
-    // A frame uses one suite. ECDSA-SD identifies credentials by key even
-    // when the derived views differ. Other suites retain document identity.
+fn order(views: &mut [VerifiedView], method: Reevaluation) -> Outcome<()> {
+    // Each frame uses one suite. Baseline BBS has no proof-scoped key, so
+    // each authenticated issuer can contribute only one credential.
     let mut identities = std::collections::HashSet::new();
     for view in views.iter() {
-        let identity = view.scoped_key.as_deref().unwrap_or(&view.hash);
+        let identity: &[u8] = match method {
+            Reevaluation::Full(_) => &view.hash,
+            Reevaluation::Selective(SdCryptosuite::EcdsaSd2023) => {
+                view.scoped_key.as_deref().ok_or(Rejection::Credential)?
+            }
+            Reevaluation::Selective(SdCryptosuite::Bbs2023) => view.issuer.as_str().as_bytes(),
+        };
         if !identities.insert(identity) {
             return Err(Rejection::Credential);
         }
@@ -267,7 +273,7 @@ fn evaluate(
             canonical,
         });
     }
-    order(&mut entries)?;
+    order(&mut entries, method)?;
     let commitment = if let Some(full) = full_commitment {
         full
     } else {
@@ -453,14 +459,20 @@ mod tests {
             canonical: String::new(),
         };
         let mut entries = [entry(2, 1), entry(1, 3), entry(1, 2)];
-        order(&mut entries).unwrap();
+        order(&mut entries, SELECTIVE_DISCLOSURE).unwrap();
         assert_eq!(entries.map(|e| e.scoped_key.unwrap()[0]), [2, 3, 1]);
         let mut repeated = [entry(1, 1), entry(2, 2), entry(3, 1)];
-        assert_eq!(order(&mut repeated), Err(Rejection::Credential));
+        assert_eq!(
+            order(&mut repeated, SELECTIVE_DISCLOSURE),
+            Err(Rejection::Credential)
+        );
         let mut complete = [entry(2, 1), entry(2, 2)];
         for e in &mut complete {
             e.scoped_key = None;
         }
-        assert_eq!(order(&mut complete), Err(Rejection::Credential));
+        assert_eq!(
+            order(&mut complete, FULL_DISCLOSURE),
+            Err(Rejection::Credential)
+        );
     }
 }

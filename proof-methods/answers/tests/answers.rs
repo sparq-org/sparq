@@ -1152,18 +1152,113 @@ fn selective_filters_require_a_binding_in_every_union_branch() {
     }
 }
 
+fn bbs_member(issuer: &str, method: &str) -> (sd::BaseCredential, IssuerKey) {
+    let signing = sparq_zkrdf::bbs::SecretKey::generate();
+    let doc = format!(
+        "<{method}:credential> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
+         <{method}:credential> <https://www.w3.org/2018/credentials#issuer> <{issuer}> .
+         _:member <urn:role> <urn:editor> .
+         _:member <urn:team> <urn:blue> ."
+    );
+    let triples = oxttl::NTriplesParser::new()
+        .for_slice(doc.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    (
+        sd::issue_bbs(&triples, method, None, &signing).unwrap(),
+        IssuerKey {
+            issuer: issuer.into(),
+            verification_method: method.into(),
+            key: Key::Bbs2023(signing.public_key()),
+        },
+    )
+}
+
 #[test]
-fn variable_graph_names_require_selective_credential_identity() {
-    let (wallet, keys) = bank();
-    let req = request(
-        "ASK { GRAPH ?g { ?s ?p ?o } }",
-        &keys,
-        &[&SelectiveDisclosureBbs],
-    );
-    assert_eq!(
-        prove(&SelectiveDisclosureBbs, &req, &wallet, &options()),
-        Err(Rejection::UnsupportedQuery)
-    );
+fn bbs_verifier_requires_distinct_issuers_across_disclosed_views() {
+    use sha2::{Digest as _, Sha256};
+
+    let (base, key) = bbs_member("urn:issuer", "urn:key");
+    let keys = [key];
+    let method = &SelectiveDisclosureBbs;
+    for query in [
+        "PREFIX vcq: <https://w3id.org/sparq/vcq#>
+         ASK { GRAPH vcq:verifiedIssuers { ?g1 vcq:verifiedIssuer ?i . ?g2 vcq:verifiedIssuer ?i }
+               FILTER(?g1 != ?g2) }",
+        "ASK { ?x <urn:role> <urn:editor> . ?y <urn:role> <urn:editor> FILTER(?x != ?y) }",
+    ] {
+        let req = request(query, &keys, &[method]);
+        let digest = req.digest().unwrap();
+        let views = [
+            base.derive_bbs(&digest, |t| t.predicate.as_str() == "urn:role")
+                .unwrap(),
+            base.derive_bbs(&digest, |_| true).unwrap(),
+        ];
+        assert_ne!(views[0].document, views[1].document);
+        // Commit to the two canonical documents independently of holder admission.
+        let salt = [7u8; 32];
+        let mut hashes = views.each_ref().map(|v| Sha256::digest(&v.document));
+        hashes.sort();
+        let mut commitment = Sha256::new();
+        commitment.update(b"sparq:selective-disclosure:v1\0");
+        commitment.update(salt);
+        for hash in hashes {
+            commitment.update(hash);
+        }
+        let proof = serde_json::json!({
+            "request_digest": digest, "dataset": {"credentials": views, "salt": salt}
+        });
+        let p = AnswerPresentation {
+            method: method.declaration().iri.into(),
+            suite: sd::BBS_SUITE.into(),
+            request_digest: digest,
+            challenge: req.challenge,
+            audience: req.audience.clone(),
+            mode: Mode::Disclosed,
+            commitment: commitment.finalize().into(),
+            result_kind: ResultKind::Contained,
+            result: Answer::Ask(true),
+            proof: format!(
+                "u{}",
+                URL_SAFE_NO_PAD.encode(serde_json::to_vec(&proof).unwrap())
+            ),
+        };
+        assert_eq!(
+            verify(method, &req, &p.encode(), &verifier(&Store::default())),
+            Err(Rejection::Credential),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn bbs_credential_graphs_are_distinct_by_issuer_even_across_keys() {
+    let method = &SelectiveDisclosureBbs;
+    for issuer in ["urn:a", "urn:b"] {
+        let (first, a) = bbs_member("urn:a", "urn:key:1");
+        let (second, b) = bbs_member(issuer, "urn:key:2");
+        let wallet = Wallet {
+            bbs: vec![first, second],
+            ..Wallet::default()
+        };
+        let req = request(
+            "ASK { GRAPH ?g1 { ?x <urn:role> <urn:editor> }
+                   GRAPH ?g2 { ?y <urn:role> <urn:editor> } FILTER(?g1 != ?g2) }",
+            &[a, b],
+            &[method],
+        );
+        let result = prove(method, &req, &wallet, &options());
+        if issuer == "urn:a" {
+            assert_eq!(result, Err(Rejection::Credential));
+        } else {
+            let p = result.unwrap();
+            assert_eq!(p.result, Answer::Ask(true));
+            assert_eq!(
+                verify(method, &req, &p.encode(), &verifier(&Store::default())),
+                Ok(p)
+            );
+        }
+    }
 }
 
 #[test]

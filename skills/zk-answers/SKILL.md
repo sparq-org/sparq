@@ -89,7 +89,8 @@ evidence hooks on the trait alone do not implement the protocol checks.
   `base.derive_bbs(&digest, select)` and verify with
   `sd::Bbs2023 { presentation_header: &digest }` and the independently
   authorized compressed G2 key. Obtain the digest from the stored request.
-  Baseline BBS has no proof-scoped key and refuses variable GRAPH names.
+  Present at most one BBS credential per authorized issuer IRI, even across
+  different keys. Both selective suites allow variable GRAPH names.
 - Full and selective disclosure accept one to four credentials. Both selective
   adapters use bounded RDFC-1.0 for documents and proof configurations.
 - Both adapters compute the proof map using Appendix A identifiers for the
@@ -103,7 +104,8 @@ evidence hooks on the trait alone do not implement the protocol checks.
   for ground N-Triples. Pin each issuer's validated G2 key with `Key::Bbs`,
   offer `ZkRdf.declaration()` and allow `Mode::Disclosed`. Use the same
   `exchange` function with `&ZkRdf`. The adapter passes the request digest as
-  the inner challenge. Use distinct keys. Each contributing view must show the
+  the inner challenge. Use distinct keys. Present one to four contributing
+  credentials, at most one per issuer IRI. Each contributing view must show the
   credential type and the authorized issuer IRI on one root. The commitment
   covers only the selected view, including hidden-term placeholders.
   Leave `Options::salt` unset.

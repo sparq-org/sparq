@@ -128,6 +128,67 @@ fn each_signed_root_must_name_the_issuer_of_its_own_key() {
 }
 
 #[test]
+fn each_issuer_can_contribute_only_one_signed_view() {
+    let key = SecretKey::generate();
+    let other = SecretKey::generate();
+    let mut req = QueryRequest {
+        query: "ASK { ?s <urn:role> <urn:editor> }".into(),
+        domain: "urn:verifier".into(),
+        challenge: [4; 32],
+        trusted_issuers: [&key, &other]
+            .into_iter()
+            .enumerate()
+            .map(|(i, key)| IssuerKey {
+                issuer: "urn:registry".into(),
+                verification_method: format!("urn:key:{i}"),
+                key: key.public_key(),
+            })
+            .collect(),
+        max_result_size: 1,
+        max_presentation_bytes: 100_000,
+    };
+    let doc = "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
+               <urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:registry> .
+               <urn:a> <urn:role> <urn:editor> .
+               <urn:a> <urn:team> <urn:blue> .";
+    let first = issue(&key, doc).unwrap();
+    for (index, issuer) in [(0, "urn:registry"), (1, "urn:registry"), (1, "urn:other")] {
+        req.trusted_issuers[index].issuer = issuer.into();
+        let second = if index == 0 {
+            first.clone()
+        } else {
+            issue(&other, &doc.replace("urn:registry", issuer)).unwrap()
+        };
+        let mut view = vec![];
+        let mut proofs = vec![];
+        let mut commitments = vec![];
+        for (credential, issuer, show_team) in [(&first, 0, false), (&second, index, true)] {
+            let graph = View {
+                issuer,
+                statements: credential
+                    .facts
+                    .iter()
+                    .map(|fact| {
+                        (show_team || fact[1] != iri_term("urn:team")).then(|| fact.clone())
+                    })
+                    .collect(),
+            };
+            let (init, input) = credential.init(&graph, &mut HashMap::new()).unwrap();
+            frame(&mut commitments, &input);
+            proofs.push(init);
+            view.push(graph);
+        }
+        let p = assemble(&req, view, Answer::Ask(true), proofs, vec![], commitments).unwrap();
+        let expected = if issuer == "urn:registry" {
+            Err(Error::UntrustedIssuer)
+        } else {
+            Ok(ResultKind::Contained)
+        };
+        assert_eq!(verify(&req, &p), expected);
+    }
+}
+
+#[test]
 fn every_filled_entry_obeys_the_root_rules() {
     let root = Term::BlankNode(BlankNode::default());
     let ty = iri_term("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");

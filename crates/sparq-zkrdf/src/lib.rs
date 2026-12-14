@@ -40,6 +40,16 @@ use std::collections::{HashMap, HashSet};
 
 pub type Fact = [Term; 3];
 
+// Match the disclosure limit without depending on the detached evaluator.
+const MAX_CREDENTIALS: usize = 4;
+
+fn check_view_count(count: usize) -> Result<()> {
+    if count > MAX_CREDENTIALS {
+        return Err(Error::Capacity);
+    }
+    Ok(())
+}
+
 /// Meaning of an accepted answer. zkRDF supports only contained results.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -121,6 +131,19 @@ pub struct QueryRequest {
 }
 
 impl QueryRequest {
+    // Several authorized keys can belong to one issuer. Count only the
+    // credentials contributing to this presentation, by issuer IRI.
+    fn view_key<'a>(&'a self, index: usize, seen: &mut HashSet<&'a str>) -> Result<&'a IssuerKey> {
+        let key = self
+            .trusted_issuers
+            .get(index)
+            .ok_or(Error::UntrustedIssuer)?;
+        if !seen.insert(&key.issuer) {
+            return Err(Error::UntrustedIssuer);
+        }
+        Ok(key)
+    }
+
     fn plan(&self) -> Result<Plan> {
         if self.domain.is_empty() || self.trusted_issuers.is_empty() {
             return Err(Error::InvalidRequest);
@@ -180,7 +203,9 @@ impl Presentation {
         if bytes.len() > request.max_presentation_bytes {
             return Err(Error::Capacity);
         }
-        serde_json::from_slice(bytes).map_err(|_| Error::InvalidProof)
+        let presentation: Self = serde_json::from_slice(bytes).map_err(|_| Error::InvalidProof)?;
+        check_view_count(presentation.view.len())?;
+        Ok(presentation)
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -226,6 +251,7 @@ pub fn prove(request: &QueryRequest, credentials: &[Credential]) -> Result<Prese
     // Select credentials before adding mandatory statements. A shared root
     // fact still needs its own signed position in each contributing view.
     let mut selected = Vec::new();
+    let mut issuers = HashSet::new();
     for credential in credentials {
         let mut filled: Vec<_> = credential
             .facts
@@ -235,6 +261,13 @@ pub fn prove(request: &QueryRequest, credentials: &[Credential]) -> Result<Prese
         if !filled.contains(&true) {
             continue;
         }
+        check_view_count(selected.len() + 1)?;
+        let issuer = request
+            .trusted_issuers
+            .iter()
+            .position(|entry| entry.key == credential.issuer)
+            .ok_or(Error::UntrustedIssuer)?;
+        request.view_key(issuer, &mut issuers)?;
         for (show, fact) in filled.iter_mut().zip(&credential.facts) {
             *show |= rdf::required(fact);
             if *show {
@@ -244,14 +277,14 @@ pub fn prove(request: &QueryRequest, credentials: &[Credential]) -> Result<Prese
                 }
             }
         }
-        selected.push((credential, filled));
+        selected.push((credential, issuer, filled));
     }
     let mut placeholders = HashMap::<Term, BlankNode>::new();
     let mut masks = HashMap::new();
     let mut view = vec![];
     let mut pending = vec![];
     let mut commitments = vec![];
-    for (credential, filled) in selected {
+    for (credential, issuer, filled) in selected {
         let statements: Vec<_> = credential
             .facts
             .iter()
@@ -268,11 +301,6 @@ pub fn prove(request: &QueryRequest, credentials: &[Credential]) -> Result<Prese
                 })
             })
             .collect();
-        let issuer = request
-            .trusted_issuers
-            .iter()
-            .position(|entry| entry.key == credential.issuer)
-            .ok_or(Error::UntrustedIssuer)?;
         let graph = View { issuer, statements };
         let (init, input) = credential.init(&graph, &mut masks)?;
         frame(&mut commitments, &input);
@@ -345,8 +373,9 @@ fn assemble(
 
 /// Check every credential against the verifier's key table and require a true ASK.
 pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<ResultKind> {
-    let plan = request.plan()?;
     let p = presentation;
+    check_view_count(p.view.len())?;
+    let plan = request.plan()?;
     if p.encode()?.len() > request.max_presentation_bytes {
         return Err(Error::Capacity);
     }
@@ -363,11 +392,9 @@ pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<Res
     }
     let mut commitments = vec![];
     let mut responses = HashMap::new();
+    let mut issuers = HashSet::new();
     for (graph, proof) in p.view.iter().zip(&p.signatures) {
-        let key = request
-            .trusted_issuers
-            .get(graph.issuer)
-            .ok_or(Error::UntrustedIssuer)?;
+        let key = request.view_key(graph.issuer, &mut issuers)?;
         let layout = graph.layout(key.key)?;
         let input = layout
             .params

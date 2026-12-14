@@ -63,6 +63,9 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
 - Sort the key table by verification method IRI. Methods and public keys must
   be unique. The digest includes every issuer, method and key. Regenerate
   earlier key-only requests and presentations.
+- Present one to four contributing credentials, at most one per issuer IRI
+  across all authorized keys. Unused wallet entries do not count. A fifth
+  view returns `Error::Capacity` on proof generation, decoding and verification.
 - Use a single BGP and conjunctive variable-versus-constant FILTERs. The
   [profile](../../crates/sparq-zkrdf/README.md) lists the exact operators and limits.
   Handle `AbsenceDependent`, `FalseAsk`, `Aggregate`,

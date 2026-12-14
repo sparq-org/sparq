@@ -105,6 +105,16 @@ pub struct Declaration {
     pub disclosure: Disclosure,
 }
 
+impl Declaration {
+    // Derive the flag from the disclosure already bound by the request digest.
+    fn is_open_world(&self) -> bool {
+        match self.disclosure {
+            Disclosure::MatchingStatements | Disclosure::MaskedStatements => true,
+            Disclosure::OnlyResult | Disclosure::Signatures | Disclosure::Credentials => false,
+        }
+    }
+}
+
 /// Each method reads only its credential suite. No private input is serialized by default.
 #[derive(Default)]
 pub struct Wallet {

@@ -18,25 +18,7 @@ pub(crate) fn check(
     if query.dataset().is_some() {
         return Err(Rejection::UnsupportedQuery);
     }
-    // Query profiles describe algebra. The method determines which result
-    // can be established for each query form, even when profiles coincide.
-    let open = method.iri == disclosure::SELECTIVE_IRI || method.iri == sparq_zkrdf::iri();
-    let pattern = match (open, method.result_kind, &query) {
-        (true, ResultKind::Contained, Query::Ask { pattern, .. }) => {
-            // ASK has one implicit projection. A further projection is a subquery.
-            match pattern {
-                G::Project { inner, .. } => inner.as_ref(),
-                _ => pattern,
-            }
-        }
-        (true, ResultKind::Contained, Query::Select { .. }) => {
-            return Err(Rejection::RequiresCompleteDataset);
-        }
-        (false, ResultKind::Exact, Query::Ask { pattern, .. } | Query::Select { pattern, .. }) => {
-            pattern
-        }
-        _ => return Err(Rejection::UnsupportedQuery),
-    };
+    let pattern = admitted_pattern(method, &query)?;
     let mut patterns = Vec::new();
     collect(pattern, method, &mut patterns)?;
     if let Some(answer) = result {
@@ -82,6 +64,28 @@ pub(crate) fn check(
     Ok(patterns)
 }
 
+fn admitted_pattern<'a>(method: &Declaration, query: &'a Query) -> Outcome<&'a G> {
+    // Query profiles describe algebra. The method determines which result
+    // can be established for each query form, even when profiles coincide.
+    let pattern = match (method.is_open_world(), method.result_kind, query) {
+        (true, ResultKind::Contained, Query::Ask { pattern, .. }) => {
+            // ASK has one implicit projection. A further projection is a subquery.
+            match pattern {
+                G::Project { inner, .. } => inner.as_ref(),
+                _ => pattern,
+            }
+        }
+        (true, ResultKind::Contained, Query::Select { .. }) => {
+            return Err(Rejection::RequiresCompleteDataset);
+        }
+        (false, ResultKind::Exact, Query::Ask { pattern, .. } | Query::Select { pattern, .. }) => {
+            pattern
+        }
+        _ => return Err(Rejection::UnsupportedQuery),
+    };
+    Ok(pattern)
+}
+
 fn collect(g: &G, method: &Declaration, out: &mut Vec<TriplePattern>) -> Outcome<()> {
     match g {
         G::Bgp { patterns } => {
@@ -98,13 +102,6 @@ fn collect(g: &G, method: &Declaration, out: &mut Vec<TriplePattern>) -> Outcome
             return Err(Rejection::UnsupportedQuery);
         }
         G::Project { .. } | G::Distinct { .. } if method.result_kind == ResultKind::Contained => {
-            return Err(Rejection::UnsupportedQuery);
-        }
-        // The BBS baseline has no stable proof-scoped credential identity.
-        G::Graph {
-            name: NamedNodePattern::Variable(_),
-            ..
-        } if method.iri == disclosure::SELECTIVE_IRI && method.suite == sd::BBS_SUITE => {
             return Err(Rejection::UnsupportedQuery);
         }
         G::Graph { .. } if method.profile == QueryProfile::DefaultGraph => {
@@ -168,7 +165,10 @@ fn certainly_bound(input: &G, variable: &Variable) -> bool {
 
 fn expression(e: &E, input: &G, method: &Declaration, out: &mut Vec<TriplePattern>) -> Outcome<()> {
     match e {
-        E::Variable(v) if method.iri == disclosure::SELECTIVE_IRI && !certainly_bound(input, v) => {
+        E::Variable(v)
+            if method.disclosure == Disclosure::MatchingStatements
+                && !certainly_bound(input, v) =>
+        {
             Err(Rejection::UnsupportedQuery)
         }
         E::Variable(_) | E::NamedNode(_) | E::Literal(_) => Ok(()),
@@ -211,4 +211,30 @@ pub(crate) fn matches(p: &TriplePattern, t: &Triple) -> bool {
         }
     };
     pred && term(&p.subject, &subject) && term(&p.object, &t.object)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_world_admission_follows_the_declaration_across_method_iris() {
+        let ask = SparqlParser::new().parse_query("ASK { ?s ?p ?o }").unwrap();
+        let select = SparqlParser::new()
+            .parse_query("SELECT * { ?s ?p ?o }")
+            .unwrap();
+        for mut method in [SelectiveDisclosure.declaration(), ZkRdf.declaration()] {
+            method.iri = "urn:other:method";
+            admitted_pattern(&method, &ask).unwrap();
+            assert_eq!(
+                admitted_pattern(&method, &select),
+                Err(Rejection::RequiresCompleteDataset)
+            );
+            method.result_kind = ResultKind::Exact;
+            assert_eq!(
+                admitted_pattern(&method, &ask),
+                Err(Rejection::UnsupportedQuery)
+            );
+        }
+    }
 }

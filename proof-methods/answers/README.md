@@ -49,7 +49,8 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 | `zkrdf:v1` | `ZkRdf` | `zkrdf-bbs-sha256-v1` only | Disclosed, BBS view with hidden terms and range proofs |
 | `development-replay:v5` | `ZkVm::development` | Same as the V5 receipt method | Disclosed, native replay with the entire witness, no receipt |
 
-Each declaration pins one suite. The verifier can offer the same IRI for
+Each declaration pins one suite. The declaration's disclosure field determines
+whether the method uses open-world admission. The verifier can offer the same IRI for
 several suites. The local JSON presentation identifies the selected pair with
 `method` and `suite`. The request digest binds the suite to each issuer key and
 the result kind to each offer. Regenerate earlier requests and presentations.
@@ -125,6 +126,9 @@ The [BBS baseline](https://www.w3.org/TR/vc-di-bbs/) uses the draft-15
 BLS12-381 SHA-256 byte API in `sparq-zkrdf`. It signs one message per
 non-mandatory statement. The proof configuration and mandatory statements
 supply the signed header. The presentation header binds the request digest.
+The holder and verifier allow at most one BBS credential per authorized
+issuer IRI in each presentation, even when the issuer has several keys.
+Variable GRAPH names can identify the resulting credential graphs.
 The anonymous holder-binding and pseudonym extensions are outside this profile.
 
 Both selective suites use RDFC-1.0 Appendix A identifiers when assigning
@@ -140,8 +144,7 @@ have properties. Named nodes below the issuer must be leaves. Derived verificati
 uses the signed indexes and accepts additional mandatory statements.
 
 Both selective suites admit positive ASK queries only. A false ASK or any
-SELECT yields `RequiresCompleteDataset`. Baseline BBS lacks a proof-scoped
-credential key and refuses variable GRAPH names. FILTER expressions may use
+SELECT yields `RequiresCompleteDataset`. FILTER expressions may use
 only variables bound in every solution of their input. Both suites refuse
 absence-sensitive operators such as MINUS, OPTIONAL and NOT EXISTS.
 Neither disclosure method supplies zero knowledge or holder authentication.
@@ -155,8 +158,9 @@ those slots.
 Use [`sparq_zkrdf::issue`](../../crates/sparq-zkrdf/README.md) on ground N-Triples
 and put the credentials in `Wallet::zkrdf`. Supply trusted `Key::Bbs` keys in
 the request. The adapter orders issuer IRI, verification method IRI and key
-entries by verification method IRI. Keys must be unique. Each contributing
-view shows its credential type and the listed issuer on the same root. The
+entries by verification method IRI. Keys must be unique. Each presentation
+contains one to four contributing credentials, at most one per issuer IRI.
+Each view shows its credential type and the listed issuer on the same root. The
 adapter passes the audience, query and limits to the native verifier and
 compares the verified result and view commitment with the envelope.
 
