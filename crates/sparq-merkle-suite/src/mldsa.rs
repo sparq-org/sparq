@@ -34,6 +34,11 @@ pub fn suite_id() -> Fr {
     p::hash_bytes(p::SUITE_DOMAIN, MLDSA44_POSEIDON2_MERKLE_2026.as_bytes())
 }
 
+/// Deterministic signing key from a 32-byte seed (FIPS 204 key generation).
+pub fn signing_key(seed: [u8; 32]) -> SigningKey {
+    SigningKey::from_seed(&seed.into())
+}
+
 /// Encoded public key of a signing key.
 pub fn public_key(key: &SigningKey) -> [u8; KEY_BYTES] {
     use ml_dsa::signature::Keypair;
@@ -64,7 +69,10 @@ pub fn multikey(key: &[u8; KEY_BYTES]) -> String {
 
 /// Literal key cell of the issuer key.
 pub fn key_cell(key: &[u8; KEY_BYTES]) -> Result<p::TermCell, Error> {
-    p::term_cell(&Term::Literal(Literal::new_simple_literal(multikey(key))), 0)
+    p::term_cell(
+        &Term::Literal(Literal::new_simple_literal(multikey(key))),
+        0,
+    )
 }
 
 /// Trust-set key word, mirrored in-circuit as `h3(MLDSA_SUITE_ID, digest, 0)`.
@@ -92,12 +100,21 @@ pub struct Credential {
 }
 
 /// Signed message of this member.
-pub fn signed_message(salt: Fr, count: u32, root: Fr, configuration: &[u8; 32], metadata: Fr) -> Fr {
+pub fn signed_message(
+    salt: Fr,
+    count: u32,
+    root: Fr,
+    configuration: &[u8; 32],
+    metadata: Fr,
+) -> Fr {
     p::message_for_suite(suite_id(), salt, count, root, configuration, metadata)
 }
 
 /// Proof metadata under the key-digest Multikey.
-pub fn metadata(configuration: &str, key: &[u8; KEY_BYTES]) -> Result<crate::metadata::Metadata, Error> {
+pub fn metadata(
+    configuration: &str,
+    key: &[u8; KEY_BYTES],
+) -> Result<crate::metadata::Metadata, Error> {
     crate::metadata::from_configuration_with_key(configuration, key_cell(key)?)
 }
 

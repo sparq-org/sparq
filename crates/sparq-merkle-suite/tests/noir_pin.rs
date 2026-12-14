@@ -206,6 +206,14 @@ fn every_noir_constant_equals_its_rust_source() {
             .enc,
     );
     expected.insert("SUITE_ID".to_owned(), p::suite_id());
+    expected.insert(
+        "HBS_SUITE_ID".to_owned(),
+        sparq_merkle_suite::hbs::suite_id(),
+    );
+    expected.insert(
+        "MLDSA_SUITE_ID".to_owned(),
+        sparq_merkle_suite::mldsa::suite_id(),
+    );
     assert_eq!(actual, expected);
     let tags = [
         p::TERM_DOMAIN,
@@ -232,9 +240,18 @@ fn noir_identity_vectors_equal_native() {
     use oxrdf::{BlankNode, Literal, NamedNode, Term};
     let vectors = include_str!("../../../zk/noir-query/core/src/term_identity_tests.nr");
     let terms = [
-        ("iri", Term::NamedNode(NamedNode::new_unchecked("urn:identity"))),
-        ("blank", Term::BlankNode(BlankNode::new_unchecked("urn:identity"))),
-        ("plain", Term::Literal(Literal::new_simple_literal("example"))),
+        (
+            "iri",
+            Term::NamedNode(NamedNode::new_unchecked("urn:identity")),
+        ),
+        (
+            "blank",
+            Term::BlankNode(BlankNode::new_unchecked("urn:identity")),
+        ),
+        (
+            "plain",
+            Term::Literal(Literal::new_simple_literal("example")),
+        ),
         (
             "typed",
             Term::Literal(Literal::new_typed_literal(
@@ -261,6 +278,10 @@ fn noir_identity_vectors_equal_native() {
             .split_once(')')
             .unwrap()
             .0;
-        assert_eq!(field_from_hex_str_strict(literal).unwrap(), native, "{name}");
+        assert_eq!(
+            field_from_hex_str_strict(literal).unwrap(),
+            native,
+            "{name}"
+        );
     }
 }

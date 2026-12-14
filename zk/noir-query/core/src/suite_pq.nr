@@ -28,14 +28,11 @@ use crate::ops_core_profile::{QuadOpening, ResourceOpening};
 use crate::suite_entry::BoundedTermOpening;
 use crate::suite_metadata::OpenedCredential;
 use crate::term::{TermCell, same_term};
+use crate::suite_constants::{HBS_SUITE_ID, MLDSA_SUITE_ID};
+/// Unsigned varints of the private-use multicodecs 0x300002 and 0x300004.
+fn issuer_prefix() -> [u8; 4] { [0x82, 0x80, 0xc0, 0x01] }
+fn mldsa_prefix() -> [u8; 4] { [0x84, 0x80, 0xc0, 0x01] }
 
-/// `hash_bytes(SUITE_DOMAIN, "lms-poseidon2-merkle-2026")`, pinned by the host test.
-pub global HBS_SUITE_ID: Field = 0x2dfad5f6bb59cd3d198ce32c847abf5bae96cb156c3123aa583eac1933887a47;
-global ISSUER_PREFIX: [u8; 4] = [0x82, 0x80, 0xc0, 0x01];
-global HOLDER_PREFIX: [u8; 4] = [0x83, 0x80, 0xc0, 0x01];
-/// `hash_bytes(SUITE_DOMAIN, "mldsa44-poseidon2-merkle-2026")`, pinned by the host test.
-pub global MLDSA_SUITE_ID: Field = 0x014c6aa019c5d582591c35f6dea8fd8d11e2b1f7c84bf12da4e6f8300e711a6c;
-global MLDSA_PREFIX: [u8; 4] = [0x84, 0x80, 0xc0, 0x01];
 
 pub struct HbsCredentialProof<let N: u32> {
     pub salt: Field, pub salts: [Field; N], pub config: [u128; 2],
@@ -83,7 +80,8 @@ fn multikey_text<let B: u32, let T: u32>(binary: [u8; B]) -> TermCell {
 /// Issuer key Multikey: varint(0x300002) || identifier (32 bytes) || root.
 pub fn issuer_key_cell(pk: HbsPublicKey) -> TermCell {
     let mut binary: [u8; 68] = [0; 68];
-    for i in 0..4 { binary[i] = ISSUER_PREFIX[i]; }
+    let prefix = issuer_prefix();
+    for i in 0..4 { binary[i] = prefix[i]; }
     let id = (pk.id as Field).to_be_bytes::<32>();
     let root = pk.root.to_be_bytes::<32>();
     for i in 0..32 { binary[i + 4] = id[i]; binary[i + 36] = root[i]; }
@@ -98,11 +96,11 @@ fn short_key_cell(prefix: [u8; 4], key: Field) -> TermCell {
     multikey_text::<36, 73>(binary)
 }
 
-/// Holder key Multikey: varint(0x300003) || hash key (32 bytes).
-pub fn holder_key_cell(key: Field) -> TermCell { short_key_cell(HOLDER_PREFIX, key) }
+/// Holder hash-key literal: `f` + hex(hash key, 32 bytes), 65 bytes.
+pub fn holder_key_cell(key: Field) -> TermCell { multikey_text::<32, 65>(key.to_be_bytes::<32>()) }
 
 /// ML-DSA-44 key-digest Multikey: varint(0x300004) || key digest (32 bytes).
-pub fn mldsa_key_cell(key: Field) -> TermCell { short_key_cell(MLDSA_PREFIX, key) }
+pub fn mldsa_key_cell(key: Field) -> TermCell { short_key_cell(mldsa_prefix(), key) }
 
 /// Trust-set key word, mirrored by `sparq_merkle_suite::hbs::key_word`.
 pub fn key_word(pk: HbsPublicKey) -> Field { h3(HBS_SUITE_ID, pk.id as Field, pk.root) }
