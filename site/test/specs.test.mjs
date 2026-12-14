@@ -184,3 +184,9 @@ test("mergeHeadingAnchors moves a heading-anchor id onto its heading", () => {
   assert.ok(withToc.indexOf('<nav id="toc"') < withToc.indexOf('<h2 id="sec-a">'));
   assert.match(withToc, /href="#sec-a"/);
 });
+
+test("injectTocAndIds never generates a slug that an existing id already uses", () => {
+  const out = injectTocAndIds('<h2>1. Intro</h2><h3 id="intro">1.1. Later</h3>');
+  assert.equal(out.split('id="intro"').length - 1, 1);
+  assert.match(out, /<h2 id="intro-2">1\. Intro<\/h2>/);
+});
