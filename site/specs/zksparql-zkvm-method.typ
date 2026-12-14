@@ -384,12 +384,23 @@ the following closed list (#mreq("VCQ-ANS-6")):
   an intermediate value or a result that needs an unscaled integer outside $-2^127$ to
   $2^127 - 1$, or `SUBSTR` has a numeric argument outside that range\;
 + a date or time value has a year outside 1 to 1000000000\;
-+ the query compares or orders two `xsd:date` values, for which
-  #cite("ZKSPARQL-ANSWERS") extends SPARQL\;
++ an operator `=`, `!=`, `<`, `>`, `<=` or `>=`, also inside `IN` or `NOT IN`, compares two
+  `xsd:date` values of which exactly one has a timezone, and their starting instants are at
+  most 14 hours apart\;
 + the evaluation exceeds a work budget of the guest program's query engine (Issue 1).
 
 Comparisons of numeric literals, also under `ORDER BY`, are exact and outside cases 3 and
 4.
+
+The #dfn[starting instant] of an `xsd:date` value is the `xsd:dateTime` value at time
+00:00:00 on that date, with the timezone of the date, or with the implicit timezone `Z` when
+the date has none #cite("XPATH-FUNCTIONS-31"). A comparison of two `xsd:date` values, also
+under `ORDER BY`, compares their starting instants, as `op:date-equal` and
+`op:date-less-than` do in the extension of #msec("sec-answers"). It is outside case 6 when
+both values have a timezone or neither has. Of two `xsd:date` values with the same starting
+instant, `ORDER BY` puts the one without a timezone first. Case 6 holds the pairs whose
+comparison depends on the timezone, from `-14:00` to `+14:00`, that is assumed for the value
+without one.
 
 == Credential suites, issuer policy and signature modes <sec-zkvm-suites>
 

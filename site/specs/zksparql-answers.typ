@@ -1373,6 +1373,74 @@ to a method IRI, an entry's parameters, a statement and the representation of th
 proof: a conforming prover's output is accepted by `Verify`, and a conforming verifier
 component returns ok exactly where `Verify` does.
 
+== Method selection <sec-method-selection>
+
+This section is non-normative.
+
+A verifier service that lists several entries (#rref("VCQ-REQ-14")) leaves the choice among
+those that Admit Proof Method Entry accepts to the holder service (@sec-alg-create, step 4).
+This section gives guidance for that choice: prefer an entry whose presentation shows the
+verifier no more than a method proof in hidden mode would, and among those the one that costs
+least.
+
+The reference is a proof method in hidden mode with a new salt (#rref("VCQ-ALG-9")) whose
+declaration (#rref("VCQ-MTH-5"), item 6) names, beyond the statement, the length of the method
+proof alone. The #dfn[reference leakage] for a request and the holder's credentials is the
+request, the result and that length. The verifier's #dfn[observation] of a presentation is
+every byte that it receives, with the size, the time taken and any refusal. #dfn[Public data]
+are the keys that the request lists, the issuance profiles and the credential schemas.
+
+An entry with a signature mode is #dfn[leakage-equivalent] for a request and the holder's
+credentials when it passes three tests:
+
+/ Information: An efficient simulator computes the observation from the reference leakage and
+  public data. An issuer signature in the clear counts through what it states, that the issuer
+  signed those values, which an accepted presentation in hidden mode also establishes when the
+  result contains them.
+/ Linkability: Across requests answered from overlapping credentials, every value that recurs
+  in the presentations, such as an issuer signature, a key, a number of statements or the
+  position of a statement, is a function of the results. A recurring value passes when every
+  presentation that carries it shows in its result one stable identifier of the credential,
+  such as its `id` or its subject's IRI.
+/ Evidence: Everything that the verifier receives is evidence for this request alone, through
+  its digest $h$ (@sec-priv-reusable).
+
+An entry that passes the information test is #dfn[information-equivalent]. Where it fails one
+of the other two, it suits a holder who has agreed to give the verifier reusable evidence that
+links presentations.
+
+The following rule is sufficient for the three tests and conservative. It reads the request,
+the result of the query over the selected credentials, public data and the holder's standing
+approvals (#rref("VCQ-ALG-15")), and takes the first step whose conditions hold:
+
++ Full disclosure, information-equivalent: the query is a SELECT of every variable of the
+  pattern `GRAPH ?g { ?s ?p ?o }`, with no FILTER, OPTIONAL or MINUS and no solution modifier
+  other than DISTINCT, so that the result lists every statement of every credential with its
+  graph; every value of an issuer proof other than its signature is public data or in the
+  result, as when each issuer has one verification method in the request and the proofs carry
+  no `created` value; and the holder has agreed to give reusable evidence.
++ Selective disclosure: the query is an ASK without variables and without UNION inside the
+  method's fragment, its result is true, the request limits admit one credential, and the
+  issuer publishes as public data a fixed number and order of the statements of the
+  credential type and its mandatory statements. Under `bbs-2023` this choice is
+  leakage-equivalent. Under `ecdsa-sd-2023` it is information-equivalent and needs the
+  holder's agreement to give reusable evidence.
++ A method that hides terms of a view's triples (#rref("VCQ-MOD-3")): the query is an ASK
+  inside the method's fragment, its result is true, the request limits admit one credential,
+  the issuer publishes the number and order of statements as in step 2, the request lists one
+  key per issuer, the query names the credential type or the issuer's key signs one type, and
+  the credential schema fixes the datatype of every value that the query compares.
++ Otherwise, the entry in hidden mode that costs least among those that remain.
+
+A false ASK result, an absence test, an aggregate, a projection that omits a matched variable,
+and a complete SELECT or CONSTRUCT result reach the last step: a view proves only contained
+results (#rref("VCQ-ANS-2")), and the statements that it shows bind every variable that they
+match. The query form, the fragments, the bounds and the listed entries are known from the
+request alone, so a verifier service can apply the same rule to decide which entries to list.
+No issuance profile of @sec-profile-registry carries a fixed number and order of statements
+for a credential type, so steps 2 and 3 apply only where the issuer publishes one with the
+credential schema.
+
 = Algorithms <sec-algorithms>
 
 == Conventions <sec-alg-conventions>
@@ -1521,13 +1589,21 @@ given for the single presentation or beforehand as a rule that covers it.
 A holder service #strong[SHOULD] draw a new salt for each presentation over credentials of
 its own choosing.
 
+#rid("VCQ-ALG-15")
+A holder service #strong[SHOULD] base its choice of an entry and a signature mode in step 4 on
+the request, the result of the query over the selected credentials, public data about the
+issuers (the keys that the request lists, the issuance profiles and the credential schemas)
+and the holder's standing approvals (#rref("VCQ-ALG-8")) alone. A choice that reads a value of
+a credential discloses that value through the method that the presentation names.
+
 + Run Validate Query Request to get `request` and $h$.
 + If `now` is later than `validUntil`, raise `REQUEST_EXPIRED_ERROR`.
 + Run Admit Proof Method Entry on each entry of `request`, and set aside each entry for which
   it raises an error. If no entry remains, raise `NO_ACCEPTABLE_PROOF_METHOD_ERROR`.
 + Select the credentials from `held`: with `inputCommitment` those of `agreed`, otherwise
   credentials of the holder's choosing. If the request has `inputCommitment` and `agreed` is
-  absent, raise `INPUT_COMMITMENT_MISMATCH_ERROR`. Select a remaining entry `entry` and a
+  absent, raise `INPUT_COMMITMENT_MISMATCH_ERROR`. Select, on the inputs that
+  #rref("VCQ-ALG-15") names (@sec-method-selection), a remaining entry `entry` and a
   signature mode `mode` of the request for which `ResultKind(request, entry, mode)` returns
   a kind and which the method supports for the credentials' profiles. Where the request has
   `reuseMode`, select `freshProof`, which its list contains (#rref("VCQ-REQ-24"),
@@ -1824,6 +1900,24 @@ releases (Table 5). In hidden mode it learns that a key of the authorization set
 each credential, and a set with one entry names the only issuer that can have done so. An
 unsalted signed message lets a verifier confirm a guess of the credential.
 
+== Reusable evidence <sec-priv-reusable>
+
+#dfn[Reusable evidence] is issuer-signed data that a party other than the holder can check
+against the issuer's key for any request. A full-disclosure configuration carries each
+credential whole with its issuer proof. Under `ecdsa-sd-2023` #cite("VC-DI-ECDSA") a derived
+proof carries the issuer's base signature, the proof-scoped public key and one signature per
+shown non-mandatory statement, and its verification takes no value of the request. In
+revealed mode the records carry each issuer signature with its signed message. A verifier can
+show any of these to others as evidence that the issuer signed those values, and from a
+full-disclosure presentation or an `ecdsa-sd-2023` derived proof it can form a method proof
+for a later request that the shown values satisfy. Under `bbs-2023` #cite("VC-DI-BBS") each
+derived proof is a new zero-knowledge proof of knowledge of the issuer's signature, which
+verifiers cannot link to the base proof or to other derived proofs through its proof value,
+and it verifies only with its presentation header, which `zksparql-disclosure-methods`
+(@sec-method-specs) sets to the request digest $h$\; the shown statements, labels and
+positions still recur (@sec-priv-correlation). In hidden mode the verifier receives no issuer signature
+(#rref("VCQ-MOD-1")), and the method proof binds $h$ (#rref("VCQ-STM-4")).
+
 == Correlation <sec-priv-correlation>
 
 #cite("VC-DATA-MODEL-2.0") requires of a securing mechanism that it leak no information that
@@ -1859,7 +1953,8 @@ through successive comparisons with a date (#rref("VCQ-ALG-7")).
 == Choice of proof method and mode <sec-priv-choice>
 
 A request that lists revealed or disclosed mode alone leaves the holder that mode's release
-or a refusal.
+or a refusal. @sec-method-selection gives guidance for the holder service's choice among
+several entries.
 
 == Third parties <sec-priv-third>
 
@@ -2335,7 +2430,8 @@ This index is normative (@sec-conformance).
   [#rref("VCQ-ALG-5")], [H, M], [#rref("VCQ-ALG-6")], [H], [#rref("VCQ-ALG-7")], [H],
   [#rref("VCQ-ALG-8")], [H], [#rref("VCQ-ALG-9")], [H], [#rref("VCQ-ALG-10")], [AP, V],
   [#rref("VCQ-ALG-11")], [V], [#rref("VCQ-ALG-12")], [V], [#rref("VCQ-ALG-13")], [V],
-  [#rref("VCQ-ALG-14")], [V, H, M], [#rref("VCQ-VOC-1")], [QR, AP, VO], [#rref("VCQ-VOC-2")], [VO],
+  [#rref("VCQ-ALG-14")], [V, H, M], [#rref("VCQ-ALG-15")], [H], [#rref("VCQ-VOC-1")], [QR, AP, VO],
+  [#rref("VCQ-VOC-2")], [VO], [], [], [], [],
 )
 
 Table 13: the requirement identifiers and the classes that each binds.
