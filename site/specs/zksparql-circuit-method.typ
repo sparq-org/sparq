@@ -555,7 +555,7 @@ document nor that code establishes.
     checks. Entry points: Table 12.],
   [`vcq:MerkleRoot`], [`schnorr-poseidon2-merkle-pos-2026`, provisional and at risk in
     #cite("ZK-MERKLE-CRYPTOSUITE")], [yes, at risk], [pending, in a change under review at
-    commit `f396183442d2`],
+    commit `eb5821f3c92f`],
     [none], [Opened scans (@sec-circ-opened): range and path openings of the member's
     index tree authenticate the quads that a scan reads (#mreq("VCQ-DAT-4")). No
     configuration is registered for them yet (Issue 7).],
@@ -658,8 +658,8 @@ circuit reads from a credential.
 
 Table 7: capacities of the opening profiles. In every profile a datatype IRI has the
 capacity 41, a literal that is read as a value 32, a creation time 32 and a language tag 1.
-Under `indexed` and `indexed-presence`, an `xsd:string` literal that is read as a value has
-the object capacity.
+Under `indexed` and `indexed-presence`, a literal of an opened quad that is read as a value
+has the object capacity.
 
 === Generator release and plan hash <sec-circ-backends>
 
@@ -1114,12 +1114,14 @@ conditions stay as they are.
 
 C5 meets #mrk("MRK-35") by admitting one credential of each issuer. For a plan that opens
 scans, `Prove` #strong[MUST] refuse when two credentials have one issuer, and when a
-literal that a selector with an object or an interval reads, the neighbours of its range
-included, has a datatype other than `xsd:integer`, `xsd:decimal`, `xsd:date`,
-`xsd:dateTime`, `xsd:boolean` and `xsd:string`, or a lexical form longer than 32 bytes
-for one of the first five or longer than the object capacity of Table 7 for
-`xsd:string`. These cases belong to the closed list of #rref("CIRC-6"). A filter reads
-the literals of opened quads as it reads those of a whole opening. For such a plan, step 3
+literal of an opened quad that an ordinary filter reads as a value through a private
+opening is outside the classes that the circuit reads as values; a literal equal to a
+constant of the query is read through that constant. The circuit reads as values the
+`xsd:string` literals and the literals whose comparison key has the class `0x01`, `0x03`, `0x05` or `0x08`
+#cite("ZK-MERKLE-CRYPTOSUITE"), each with a lexical form of at most the object capacity
+of Table 7. These cases belong to the closed list of #rref("CIRC-6"). A selector that
+fixes an object or carries an interval reads the literals of a run and of its neighbours
+through the key check (#mrk("MRK-55")), over the same capacity. For such a plan, step 3
 of `Prove` evaluates the plan over the opened tables for the cases of #rref("CIRC-6") and
 the table limits, and over the input dataset of all quads for the answer. C4 with
 #mrk("MRK-58") gives steps 4 to 6 of Convert Payload on the issuer's word (A6,
