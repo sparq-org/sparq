@@ -282,15 +282,15 @@ class Lubm:
         return cred
 
     def publications(self, holder, person, univ):
-        pubs = self.d.subjects(UB + "publicationAuthor", person)
-        if not pubs:
+        papers = self.d.subjects(UB + "publicationAuthor", person)
+        if not papers:
             return None
         cred = Credential(holder, UB + "PublicationRecordCredential", univ + "/library", person)
-        for pub in pubs:
-            for p, o in self.d.out(pub):
+        for paper in papers:
+            for p, o in self.d.out(paper):
                 if p != RDF_TYPE:
-                    cred.add(pub, p, o)
-            self.add_types(cred, pub)
+                    cred.add(paper, p, o)
+            self.add_types(cred, paper)
         return cred
 
     def assistantship(self, holder, person, univ):
@@ -330,7 +330,7 @@ class Lubm:
             univ = self.univ_of(dept)
             w = [self.record(p, p, "EmploymentCredential", dept)]
             for e in extra:
-                w.append(self.publications(p, p, univ) if e == "pub" else self.degree(p, p, e))
+                w.append(self.publications(p, p, univ) if e == "publication" else self.degree(p, p, e))
             return None if None in w else w
 
         def undergrad(p):
@@ -342,7 +342,7 @@ class Lubm:
             "chair": ([s for s in persons("FullProfessor") if self.d.objects(s, UB + "headOf")],
                       lambda p: faculty(p, ["doctoralDegreeFrom", "mastersDegreeFrom", "undergraduateDegreeFrom"]), 4),
             "asstprof": (persons("AssistantProfessor"),
-                         lambda p: faculty(p, ["pub", "doctoralDegreeFrom", "mastersDegreeFrom"]), 4),
+                         lambda p: faculty(p, ["publication", "doctoralDegreeFrom", "mastersDegreeFrom"]), 4),
             "undergrad": (persons("UndergraduateStudent")[:400], undergrad, 1),
         }
 
