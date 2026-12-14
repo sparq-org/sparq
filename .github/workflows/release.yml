@@ -356,7 +356,7 @@ jobs:
         run: |
           rustup default stable
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
       - name: Emit served-surface conformance report (JSON, fail-closed)
         env:
           VERSION: ${{ needs.setup.outputs.version }}
