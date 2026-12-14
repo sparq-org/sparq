@@ -206,7 +206,8 @@ impl Request {
             emit(&node, VCQ, "method", iri(m.iri)?);
             emit(&node, VCQ, "verificationKey", bytes(&m.verification_key));
             let params = serde_json::json!({"disclosure":m.disclosure,
-                "mode":m.mode, "parameters":m.parameters, "profile":m.profile, "suite":m.suite});
+                "mode":m.mode, "parameters":m.parameters, "profile":m.profile,
+                "resultKind":m.result_kind, "suite":m.suite});
             emit(
                 &node,
                 VCQ,

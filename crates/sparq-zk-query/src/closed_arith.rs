@@ -52,8 +52,7 @@ fn signed(n: Fr, negative: bool) -> Result<i128, Error> {
 // Keep raw term kinds until we know whether the consumer is arithmetic or '='.
 enum Operand {
     Number(i128),
-    Resource,
-    LanguageString,
+    NonNumeric,
     Error,
 }
 
@@ -141,11 +140,11 @@ impl Integer {
                 if c.key_class == key_class::DOUBLE {
                     return Err(Error::Unsupported("floating-point arithmetic".into()));
                 }
-                if matches!(c.kind, 1 | 2) {
-                    return Ok(Operand::Resource);
-                }
-                if c.dt == *LANGUAGE_STRING_DATATYPE {
-                    return Ok(Operand::LanguageString);
+                if matches!(c.kind, 1 | 2)
+                    || c.dt == *LANGUAGE_STRING_DATATYPE
+                    || matches!(c.key_class, 3..=8)
+                {
+                    return Ok(Operand::NonNumeric);
                 }
                 let integer = INTEGER_DATATYPES.contains(&c.dt);
                 if c.key_class != key_class::DECIMAL || !(integer || c.dt == *DECIMAL_DATATYPE) {
@@ -226,17 +225,11 @@ impl Comparison {
         let b = self.right.evaluate(vars, row, params)?;
         let (a, b) = match (a, b) {
             (Operand::Number(a), Operand::Number(b)) => (a, b),
-            (Operand::Resource, Operand::Number(_)) | (Operand::Number(_), Operand::Resource)
+            (Operand::NonNumeric, Operand::Number(_))
+            | (Operand::Number(_), Operand::NonNumeric)
                 if self.op == Compare::Equal =>
             {
                 return Ok((false, false))
-            }
-            (Operand::LanguageString, _) | (_, Operand::LanguageString)
-                if self.op == Compare::Equal =>
-            {
-                return Err(Error::Unsupported(
-                    "language-tagged arithmetic equality".into(),
-                ));
             }
             _ => return Ok((false, true)),
         };

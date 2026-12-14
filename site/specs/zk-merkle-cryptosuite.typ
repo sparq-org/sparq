@@ -90,7 +90,7 @@ gives the status of each member and the known differences between the code and t
 document.
 
 Two members are at risk: `mldsa44-sha256-merkle-2026` and the provisional
-`schnorr-poseidon2-merkle-indexed-2026`. Three issues are open: the term hash of the
+`schnorr-poseidon2-merkle-pos-2026`. Three issues are open: the term hash of the
 provisional member (Issue 1), the N-Quads form under two older identifiers (Issue 2) and
 the assumed steps of the security table (Issue 3).
 
@@ -140,10 +140,12 @@ it receives the credential.
 / Comparison key: A number that a member computes from a literal's datatype and lexical
   form. Two keys of one class that represents a value, such as two decimals, two dates
   or two short strings, have the order of the two values (@sec-mrk-keys).
-/ Index tree: In the provisional member, a second tree over the same quads, sorted by
-  predicate, object and subject. The quads with a given predicate, or predicate and
-  object, are neighbours in it, and the quad before them and the quad after them, where
-  the tree has one, show that it holds no other (@sec-mrk-partial).
+/ Index tree: In the indexed member, a second tree over the same quads, sorted by
+  predicate, then by the comparison key of the object, then by object, subject and graph
+  name. The quads with a given predicate, with a given predicate and object, or with a
+  given predicate and an object value in an interval of one key class, are neighbours in
+  it, and the quad before them and the quad after them, where the tree has one, show that
+  it holds no other (@sec-mrk-partial).
 
 #table(
   columns: (0.8fr, 3fr),
@@ -267,7 +269,7 @@ members and, for a processor, the limits of #rref("MRK-28").
     [Schnorr over Baby Jubjub (@sec-mrk-schnorr)], [whole tree],
   [`mldsa44-sha256-merkle-2026` (at risk)], [original SHA-256 (@sec-mrk-sha)], [base],
     [ML-DSA-44 #cite("FIPS204")], [whole tree],
-  [`schnorr-poseidon2-merkle-indexed-2026` (provisional, at risk)], [Poseidon2 with an
+  [`schnorr-poseidon2-merkle-pos-2026` (provisional, at risk)], [Poseidon2 with an
     index tree (@sec-mrk-index)], [extended], [Schnorr over Baby Jubjub
     (@sec-mrk-schnorr)], [whole tree, path, range],
 )
@@ -536,8 +538,9 @@ one that Table 7 gives under the key profile that the proof method specification
 When the key check fails, the computation #strong[MUST NOT] use the key.
 
 #rid("MRK-12")
-A computation #strong[MUST] compare two comparison keys only when their classes are
-equal. For two literals whose keys have one class among `0x01` to `0x06`, the comparison
+A computation #strong[MUST] compare two comparison keys as values only when their classes
+are equal. The order of index keys and the selectors of @sec-mrk-partial compare keys as
+integers across classes, and that order decides no comparison of values. For two literals whose keys have one class among `0x01` to `0x06`, the comparison
 of the payloads as unsigned integers gives the outcome of the operators `=`, `!=`, `<`,
 `>`, `<=` and `>=` of #cite("SPARQL12-QUERY") on the two literals. For class `0x08` it
 gives the outcome that Definition 2 of #msec("sec-answers") assigns to those operators on
@@ -792,38 +795,85 @@ $R_x > r - R_x$; then $s$ as 32 bytes, least significant byte first. A processor
 
 == Indexed Poseidon2 member <sec-mrk-index>
 
-The member `schnorr-poseidon2-merkle-indexed-2026` is provisional and at risk: it is
-specified here, it has no implementation, and its identifier becomes final together with
-Issue 1. It uses the functions of @sec-mrk-poseidon, the extended key profile, and two
-trees over the same $n$ quads. In the second tree the quads with one predicate, and
-within them the quads with one object, are neighbours, which is what the range opening of
-@sec-mrk-partial reads.
+The member `schnorr-poseidon2-merkle-pos-2026` is provisional and at risk: its code is in
+a change under review, at commit `f396183442d2` of the sparq repository, which is not yet
+part of the commit of the status section, and its identifier becomes
+final together with Issue 1. It uses the functions of @sec-mrk-poseidon, the extended key
+profile, and two trees over the same $n$ quads. The second tree sorts the quads by
+predicate, then by the comparison key of the object, then by object, subject and graph
+name. The quads with one predicate are neighbours in it, and so, within them, are the
+quads with one object and the quads whose objects have values in one interval of one key
+class. The openings of @sec-mrk-partial read these neighbours, and the signed message
+also covers the issuer, so that a computation that reads some of the quads can still
+authorize the issuer.
+
+#rid("MRK-58")
+An issuing processor of this member #strong[MUST] refuse to issue a credential, and
+Hashing #strong[MUST] fail on it, unless its canonical quads meet all of these
+conditions:
+
++ every quad is in the default graph, and no quad has the predicate `vcq:verifiedIssuer`;
++ exactly one node has the type `cred:VerifiableCredential`, and that node has exactly one
+  value of `cred:issuer`, which is an IRI, and at least one value of
+  `cred:credentialSubject`;
++ no object is a literal whose comparison key has the class `0x02` or `0x7F`;
++ no two quads have equal index keys (#rref("MRK-53")).
+
+The first two conditions are steps 4 and 5 of Convert Payload (#msec("sec-conversion")),
+so a credential of this member passes those steps whichever of its quads a computation
+reads. The third keeps every quad that a comparison by `<`, `<=`, `>` or `>=` with a
+constant of class `0x01` or `0x08`, the comparisons of an interval (@sec-mrk-partial), can
+admit inside the class of that constant: a literal of class `0x7F` has a value and no place in the order
+of keys, and a literal of class `0x02` has a place outside class `0x01` while the
+operators of #cite("SPARQL12-QUERY") compare its value with the values of that class, so
+a range over an interval of class `0x01` would leave out a quad whose object the
+comparison admits. Two different quads have different index keys, short of a collision of
+$P$, so the fourth condition fails only on such a collision.
 
 #rid("MRK-53")
 The #dfn[primary tree] #strong[MUST] be the tree of #rref("MRK-21"), with the root
-$"root"_0$. The #dfn[index tree] #strong[MUST] hold the same quads in strictly increasing
-order of their #dfn[index key], the tuple $("id"(p), "id"(o), "id"(s), "id"(g))$ of term
-identities, compared as integers component by component from the first. The leaf at
-position $j$ of the index tree #strong[MUST] be
+$"root"_0$. The #dfn[index key] of a quad $(s, p, o, g)$ is the tuple
 
-$ P("MS26LEAF", q, P("MS26SALT", sigma, j, 1)) $
+$ ("id"(p), k(o), "id"(o), "id"(s), "id"(g)) $
+
+of the term identities and the comparison key $k(o)$ of #rref("MRK-20"), which is 0 for an
+object other than a literal. Index keys are compared as integers component by component,
+from the first. The #dfn[index tree] #strong[MUST] hold the same quads in strictly
+increasing order of their index keys. Its leaf at position $j$ #strong[MUST] be
+
+$ P("MS26LEAF", q, P("MS26SALT", sigma, j)) $
 
 for the quad hash $q$ of the quad at that position, with the padding and the inner nodes
-of #rref("MRK-21")\; its root is $"root"_1$. The signed message #strong[MUST] be the 32
-bytes of the field element
+of #rref("MRK-21")\; its root is $"root"_1$. The #dfn[issuer digest] is
+$iota = B("MS26TERM", "enc"'(i))$ for the IRI $i$ that is the value of `cred:issuer` in
+#rref("MRK-58"). The signed message #strong[MUST] be the 32 bytes of the field element
 
-$ m = P("MS26MESG", "suite", sigma, n, "root"_0, "root"_1, c_1, c_0, "meta"), $
+$ m = P("MS26MESG", "suite", sigma, n, P("root"_0, "root"_1, iota), c_1, c_0, "meta"), $
 
 with $"suite"$ computed from the member's identifier and the other values as in
 #rref("MRK-22").
 
+The comparison key precedes the object's identity in the index key, and the first byte
+of a key is its class. Within one predicate the quads are therefore ordered by class and,
+inside each class from `0x01` to `0x06` and `0x08`, by the value of the object, so the
+quads whose objects lie in one interval of values of one class are neighbours. The issuer
+digest is the inner digest of the issuer's term identity and term hash,
+$"id"(i) = P(1, iota)$ and $"encF"(i) = P(1, iota, 0)$ for the kind byte 1 of an IRI, so
+a computation that holds $iota$ computes both without opening the quad that states the
+issuer.
+
+The signed message states, through the member's identifier, that the index tree is sorted
+by index key over all $n$ quads. Verify Proof recomputes the tree and so checks the order
+for the holder. A verifier that accepts a range opening takes the order on the issuer's
+word, as it takes the number $n$ (@sec-mrk-partial).
+
 #issue(1)[
   The term hash of this member is that of #rref("MRK-20"), which covers the comparison
-  key, as in `schnorr-poseidon2-merkle-2026`. Whether it stays so is open. Under the
-  alternative the term hash equals the term identity, the key leaves the leaf, and a new
-  key class needs no new identifier; a computation derives keys by #rref("MRK-9") in both
-  cases, and the index key is the same in both. A decision, followed by test vectors for
-  the member, closes this issue.
+  key, as in `schnorr-poseidon2-merkle-2026`, and the change under review keeps it.
+  Whether it stays so is open. Under the alternative the term hash equals the term
+  identity, the key leaves the leaf, and a new key class needs no new identifier; a
+  computation derives keys by #rref("MRK-9") in both cases, and the index key holds
+  $k(o)$ in both. A decision, followed by test vectors for the member, closes this issue.
 ]
 
 = Algorithms <sec-mrk-algorithms>
@@ -985,8 +1035,8 @@ bytes. Error: `PROOF_GENERATION_ERROR`.
   the quad hashes and place the quads in their order. Require that the order is strict.
 + Compute the leaves and the Merkle root: #rref("MRK-15") or #rref("MRK-16") with
   #rref("MRK-17") for a SHA-256 member, #rref("MRK-21") for a Poseidon2 member. For the
-  indexed member, also order the quads by index key, require that this order is strict,
-  and compute $"root"_1$ (#rref("MRK-53")).
+  indexed member, also require the conditions of #rref("MRK-58"), order the quads by
+  index key, and compute $"root"_1$ and the issuer digest (#rref("MRK-53")).
 + Return the signed message of #rref("MRK-18"), or of #rref("MRK-22") or #rref("MRK-53")
   with `publicKey` as the key of $e_"key"$.
 
@@ -1092,8 +1142,8 @@ signed message. The computation accepts only when every step succeeds.
 + Perform steps 1 to 3 of Hashing on `quads` in the given order, with the comparison key
   of each literal either derived by #rref("MRK-10") and #rref("MRK-11") or taken as an
   input. Require the strict order of step 2. For the indexed member, compute $"root"_1$
-  as step 3 of Hashing does, or take it as a private input on the issuer's word
-  (@sec-mrk-partial).
+  and the issuer digest as step 3 of Hashing does, or take them as private inputs on the
+  issuer's word (@sec-mrk-partial).
 + Compute `message` by #rref("MRK-18") with `c`, or by #rref("MRK-22") or #rref("MRK-53")
   with the halves of `c`, `publicKey`, `created` and `method`.
 + In hidden mode, require that Signature Verification for the member, `message`,
@@ -1131,7 +1181,11 @@ configuration, that the configuration has the form of #rref("MRK-30"). The key c
 A method proof #strong[MUST] take the credential graph of an opened credential from the
 quads that its openings return and from no other source. The conversion of those quads to
 a credential graph and to the input dataset is steps 4 to 6 of Convert Payload
-(#msec("sec-conversion")) and #msec("sec-input").
+(#msec("sec-conversion")) and #msec("sec-input"). Under the path and range openings of
+@sec-mrk-partial the returned quads are part of the credential graph: steps 4 and 5 hold
+for the whole graph by #rref("MRK-58"), on the issuer's word, and step 6 returns the
+issuer whose term identity is $P(1, iota)$ for the issuer digest $iota$
+(#rref("MRK-53"), #rref("MRK-56")).
 
 #rid("MRK-33")
 A computation #strong[MUST] take every value that it uses of a term of an opened quad,
@@ -1141,9 +1195,10 @@ identifier and the language identifier, from the one term encoding that entered 
 #rid("MRK-34")
 In every opening, the following #strong[MUST] be private inputs or private intermediate
 values of the computation: the tree salt, the leaf salts, the quad hashes, the leaves,
-the Merkle paths, every Merkle root, the number of quads, the canonical proof
-configuration, and every term encoding and comparison key, except for a term that the
-result or a public input of the proof method states.
+the Merkle paths, every Merkle root, the number of quads, the positions that a path or
+range opening reads, the length of a run, the issuer digest of the indexed member, the
+canonical proof configuration, and every term encoding and comparison key, except for a
+term that the result or a public input of the proof method states.
 
 Beside the values of #rref("MRK-34"), the signed message and the signature bytes form a
 second group, which the signature mode releases (#mreq("VCQ-MOD-1"), #mreq("VCQ-PRE-5"), #mreq("VCQ-PRE-7")). The public
@@ -1168,7 +1223,8 @@ contain a collision of the member's hash. Members differ in hash profile, key pr
 reading of timezones (#rref("MRK-11")), so equal quads under two members can have
 different quad hashes. A proof method that shows #mreq("VCQ-DAT-5") for credentials of
 this family #strong[MUST] compare, inside its computation, their issuers and their
-content values or digests computed from those values. It #strong[MUST] either admit one
+content values or digests computed from those values, or #strong[MUST] admit at most one
+credential of each issuer, which makes the comparison of content values unnecessary. It #strong[MUST] either admit one
 member per presentation or define the comparison of two credentials of different
 members.
 
@@ -1190,76 +1246,114 @@ the tree has the nodes $a = P("MS26NODE", ell_0, ell_1)$ and $b = P("MS26NODE", 
 and the root $P("MS26NODE", a, b)$, and the Merkle path of position 2 is $(0, a)$.
 
 #rid("MRK-54")
-A #dfn[path opening] #strong[MUST] perform the following steps. Inputs: the tree number
-$tau$, 0 for the primary tree and 1 for the index tree; the tree salt $sigma$; $n$; a
-position $i$; a quad, each term with the components of its term encoding; and a Merkle
-path. Output: a root and the quad. The computation accepts only when every step succeeds.
+A #dfn[path opening] #strong[MUST] perform the following steps. Inputs: the tree, primary
+or index; the tree salt $sigma$; $n$; a position $i$; a quad, each term with the
+components of its term encoding; and a Merkle path. Output: a root and the quad. The
+computation accepts only when every step succeeds. For a subject, a predicate or a graph
+name, the kind and the digest $B("MS26TERM", "enc"'(t))$ can stand for the components of
+the term encoding, as they do in the quad hash.
 
 + Require that $n$ and $i$ are integers with $0 <= i < n < 2^32$ and that the path has
   $D$ digests.
-+ Let $lambda$ be $P("MS26SALT", sigma, i)$ when $tau = 0$ and
-  $P("MS26SALT", sigma, i, 1)$ when $tau = 1$.
-+ Let $v$ be $P("MS26LEAF", q, lambda)$ for the quad hash $q$ of the quad
-  (#rref("MRK-21")).
++ Let $v$ be $P("MS26LEAF", q, P("MS26SALT", sigma, i))$ for the quad hash $q$ of the
+  quad (#rref("MRK-21")).
 + For $k$ from 0 to $D - 1$: if bit $k$ of $i$, counted from the least significant, is 0,
   replace $v$ by $P("MS26NODE", v, h_k)$; otherwise replace $v$ by $P("MS26NODE", h_k, v)$.
 + Return $v$ and the quad.
 
-A #dfn[prefix] is a sequence of $k$ term identities, with $k$ from 1 to 3, for the first
-$k$ components of the index key: a predicate, a predicate and an object, or these and a
-subject. A quad #emph[matches] the prefix when the first $k$ components of its index key
-equal it. Tuples of $k$ components are compared as index keys are.
+A #dfn[selector] fixes the first components of the index key and can bound the second.
+It is one of: a predicate; a predicate and an interval; a predicate and an object; or a
+predicate, an object and a subject. A predicate, an object and a subject stand for their
+term identities, and an object also fixes its comparison key, so a selector with an
+object fixes the components from the first to the third, and one with a subject also the
+fourth. An #dfn[interval] $J$ has a class $c$, which is `0x01` or `0x08`, and the
+integers $ell_J$ and $u_J$ that bound it, each a key of class $c$ or one beyond the keys
+of that class:
+
+- with a lower bound $>= a$ or $> a$ for a literal $a$ of class $c$, $ell_J$ is $k(a)$ or
+  $k(a) + 1$, and without one it is $c dot 2^240$, the least key of class $c$;
+- with an upper bound $<= b$ or $< b$ for a literal $b$ of class $c$, $u_J$ is $k(b)$ or
+  $k(b) - 1$, and without one it is $(c + 1) dot 2^240 - 1$, the greatest key of class
+  $c$.
+
+A quad #emph[compares] with a selector as below, inside or above it. Compare the
+components that the selector fixes, in order, with those of the quad's index key, as
+integers. At the first that differs, the quad is below when its component is the smaller
+and above otherwise. When all agree and the selector has an interval, the quad is below
+when $k(o) < ell_J$; otherwise it is above when $k(o) > u_J$; otherwise it is inside. When
+all agree and the selector has none, the quad is inside. An interval with
+$ell_J > u_J$ has no quad inside. These comparisons are of integers, and they order the
+keys of two classes by class; only inside one class do they follow values. Under
+#rref("MRK-12"), a literal of class $c$ is inside an interval exactly when its value meets
+the bounds.
 
 #rid("MRK-55")
 A #dfn[range opening] #strong[MUST] perform the following steps. Inputs: $sigma$; $n$; a
-prefix; integers $a$ and $l$ with $0 <= a$, $0 <= l$ and $a + l <= n$; and, for every
+selector; integers $a$ and $l$ with $0 <= a$, $0 <= l$ and $a + l <= n$; and, for every
 position $j$ from $max(a - 1, 0)$ to $min(a + l, n - 1)$, a quad and a Merkle path.
 Output: a root and the #dfn[run], the quads at the positions $a$ to $a + l - 1$. The
 computation accepts only when every step succeeds; $l = 0$ gives an empty run.
 
-+ Perform the path opening with $tau = 1$, $sigma$ and $n$ for every such position, and
-  require that all of them return one root.
++ Perform the path opening in the index tree with $sigma$ and $n$ for every such
+  position, and require that all of them return one root.
 + Require that the index keys at the positions read are strictly increasing in the order
   of the positions.
-+ Require that every quad of the run matches the prefix.
-+ If $a > 0$, require that the first $k$ components of the index key at position $a - 1$
-  are less than the prefix.
-+ If $a + l < n$, require that the first $k$ components of the index key at position
-  $a + l$ are greater than the prefix.
++ Require that every quad of the run compares inside the selector.
++ If $a > 0$, require that the quad at position $a - 1$ compares below the selector.
++ If $a + l < n$, require that the quad at position $a + l$ compares above the selector.
 + Return the root and the run. The quads at the positions $a - 1$ and $a + l$ serve the
   comparisons alone.
 
+Where the selector fixes an object or has an interval, every comparison key $k(o)$ of a
+literal that steps 2 to 5 read #strong[MUST] be the key that the key check of
+#rref("MRK-9") derives from the object, at the neighbours as in the run. Where the
+selector fixes the predicate alone, steps 2 to 5 read the key of the term encoding, which
+the quad hash covers. The key of an object other than a literal is 0. A computation that
+cannot perform the key check of such a literal refuses, and the proof method
+specification lists those literals.
+
 For example, let the index keys at the positions 0 to 4 begin with the predicate
-identities 3, 5, 5, 8 and 8. For the prefix (5), $a = 1$ and $l = 2$: the run is the
-quads at the positions 1 and 2, and the quads at the positions 0 and 3 enclose it. For
-the prefix (6), $a = 3$ and $l = 0$: the neighbours at the positions 2 and 3, with 5
-below and 8 above, show that the credential has no quad with that predicate. For the
-prefix (9), $a = 5$ and $l = 0$, and the one neighbour is the last quad.
+identities 3, 5, 5, 8 and 8. For the selector of the predicate 5, $a = 1$ and $l = 2$:
+the run is the quads at the positions 1 and 2, and the quads at the positions 0 and 3
+enclose it. For the predicate 6, $a = 3$ and $l = 0$: the neighbours at the positions 2
+and 3, with 5 below and 8 above, show that the credential has no quad with that
+predicate. For the predicate 9, $a = 5$ and $l = 0$, and the one neighbour is the last
+quad. Let the objects at the positions 1 and 2 be the integers 17 and 30, and let the
+selector be the predicate 5 with the interval of class `0x01` for $>= 18$: then $a = 2$
+and $l = 1$, the quad at position 1 compares below, and the quad at position 3 compares
+above through its predicate.
 
 #rid("MRK-56")
 A computation that uses path or range openings of a credential #strong[MUST] use one
 $sigma$ and one $n$ in all of them, #strong[MUST] require that all openings of one tree
 return one root, and #strong[MUST] compute the signed message by #rref("MRK-53") from
-$sigma$, $n$, the two roots and the other inputs of #rref("MRK-50"), where each root is
-the value that the openings of its tree return or, for a tree without an opening, a
-private input. It #strong[MUST] perform steps 1 and 5 of #rref("MRK-50") and meet
-#rref("MRK-52"). Its returned quads are those of the path openings and the runs. The
-prefix of a range opening #strong[MUST] hold the term identities that the triple pattern
-under evaluation fixes for those components. The proof method specification
-#strong[MUST] show that the returned quads determine the answer, steps 4 to 6 of Convert
-Payload and every credential check over the whole credential graph (#mreq("VCQ-DAT-4"),
-#mreq("VCQ-CHK-2")), and #strong[MUST] state how the method meets #rref("MRK-35"), whose
-content value these openings leave open: by reading every quad hash against $"root"_0$,
-or by admitting one credential of each issuer.
+$sigma$, $n$, the two roots, the issuer digest and the other inputs of #rref("MRK-50").
+Each root is the value that the openings of its tree return or, for a tree without an
+opening, a private input. The issuer digest is a private input from which the computation
+derives the term identity and the term hash of the credential's issuer. It #strong[MUST] perform steps 1 and 5 of
+#rref("MRK-50") and meet #rref("MRK-52"). Its returned quads are those of the path
+openings and the runs. The selector of a range opening #strong[MUST] fix the terms that
+the triple pattern under evaluation fixes for those components, and an interval
+#strong[MUST] be one whose comparison the proof method applies to every solution of that
+pattern. The proof method specification #strong[MUST] show that the returned quads
+determine the answer, that steps 4 to 6 of Convert Payload hold, and that every
+credential check over the whole credential graph holds (#mreq("VCQ-DAT-4"),
+#mreq("VCQ-CHK-2")). It #strong[MUST] state how the method meets #rref("MRK-35"), whose
+content value these openings leave open: by reading every quad hash against
+$"root"_0$, or by admitting one credential of each issuer.
 
 Under the assumptions of @sec-mrk-opening, a path opening whose root enters the verified
 signed message shows that its quad is in that tree and so, for the primary tree, among
 the $n$ quads of the credential. An opening of the index tree shows a fact about the
-credential on the further condition that the index tree is sorted and holds the quads of
-the primary tree, which Verify Proof checks for the holder and a verifier takes on the
-issuer's word. A range opening then shows that the run is every quad that matches the
-prefix: in a sorted tree the matches are neighbours, and a neighbour below the prefix
-and one above it, or an end of the tree, leave no room for another.
+credential on the further condition that the index tree is sorted, holds the quads of the
+primary tree and meets #rref("MRK-58"). Verify Proof checks this for the holder, and a
+verifier takes it on the issuer's word, as it takes $n$. A range opening then shows that
+the run is every quad that compares inside the selector: in a sorted tree these quads are
+neighbours, and a neighbour below the selector and one above it, or an end of the tree,
+leave no room for another. A quad that matches a triple pattern compares inside a
+selector that fixes only the pattern's terms, so the run holds every match of the
+pattern and, with an interval, every match whose object meets the bounds. The computation
+selects the matches from the run.
 
 = Security Considerations <sec-mrk-security>
 
@@ -1281,7 +1375,7 @@ Whether that party is an acceptable issuer is decided by the issuer policy of
 The adversaries are those of #msec("sec-adversaries"). In Table 8, E stands for
 `eddsa-sha256-merkle-2026` and `eddsa-sha256-merkle-salted-2026`, P for
 `schnorr-poseidon2-merkle-2026` and the provisional
-`schnorr-poseidon2-merkle-indexed-2026`, and M for `mldsa44-sha256-merkle-2026`. A cell
+`schnorr-poseidon2-merkle-pos-2026`, and M for `mldsa44-sha256-merkle-2026`. A cell
 that says "holds" names its assumption, and the step from the assumption to the property
 is _assumed_ (#mreq("VCQ-MTH-6")) unless the cell cites a proof; Issue 3 lists these
 steps. The rows cover the cryptosuite, and a method proof adds the properties of its
@@ -1328,9 +1422,10 @@ proof system.
   [Unlinkability of two presentations that release the signed message or the signature],
     [all], [Does not hold: both values recur (@sec-mrk-priv-correlation).], [Does not
     hold: comparing two released values needs no computation.],
-  [Completeness of a range opening: the run is every match], [indexed member], [Holds
-    under content binding and issuer authenticity, on the conditions of
-    @sec-mrk-partial, among them the issuer's word for the index tree.], [Does not hold
+  [Completeness of a range opening: the run is every quad that the selector places
+    inside], [indexed member], [Holds under content binding and issuer authenticity, on
+    the conditions of @sec-mrk-partial, among them the issuer's word for the order of the
+    index tree and for #rref("MRK-58").], [Does not hold
     as an issuer-attested property (first row). For a correct tree the argument keeps
     the margin of content binding.],
   [Agreement of a comparison key with its literal], [all], [Holds under content binding
@@ -1615,9 +1710,12 @@ identifiers that it exercises.
   timezone reading, with payloads at the bounds of each row.
 + Signature bytes that #rref("MRK-31") and #rref("MRK-40") accept and refuse, including
   the neutral point and a point outside the subgroup.
-+ For the indexed member: the index order of a credential, a path opening in each tree,
-  and range openings with a run in the middle, an empty run in the middle and an empty
-  run at each end.
++ For the indexed member: the index order of a credential, its issuer digest, a path
+  opening in each tree, range openings with a run in the middle, an empty run in the
+  middle and an empty run at each end, a range opening with an interval of class `0x01`
+  and one of class `0x08`, one secured document for each of the first three refusals of
+  #rref("MRK-58"), and a test at the interface that orders quads by index key with two
+  equal keys, which a credential gives only through a collision.
 + For two credentials with equal quads under two tree salts: their content values
   (#rref("MRK-35")).
 
@@ -1644,15 +1742,19 @@ This section is non-normative. #emph[Specified] refers to this document,
     configuration. The holder's verification that #rref("MRK-52") requires runs on
     N-Quads.], [`suites.rs`, `noir_pin.rs`, `live_noir.rs`],
   [`mldsa44-sha256-merkle-2026`], [yes, at risk], [pending], [pending], [no],
-  [`schnorr-poseidon2-merkle-indexed-2026`], [yes, provisional and at risk], [pending],
-    [pending], [no],
+  [`schnorr-poseidon2-merkle-pos-2026`], [yes, provisional and at risk], [pending: module
+    `indexed` of `sparq-merkle-suite`, in a change under review], [pending: path and
+    range openings in the circuit library, in the same change], [pending],
 )
 
 Table 11: status of the members.
 
 The code does not yet meet every requirement of this draft. The sparq project records each
 place where the code differs from this draft as an implementation task, named by the
-requirement identifiers of this document.
+requirement identifiers of this document. The change under review for the indexed member
+issues and verifies without the `cred:credentialSubject` condition of #rref("MRK-58"),
+and computes its comparison keys with the legacy timezone reading, which #rref("MRK-11")
+reserves for two older identifiers.
 
 = Appendix C: Requirement index <sec-mrk-req-index>
 
@@ -1717,9 +1819,10 @@ configuration. The identifiers MRK-6, MRK-24, MRK-25, MRK-37 and MRK-38 are reti
   [#rref("MRK-52")], [@sec-mrk-opening], [O, M],
   [#rref("MRK-53")], [@sec-mrk-index], [I, V, O],
   [#rref("MRK-54")], [@sec-mrk-partial], [O],
-  [#rref("MRK-55")], [@sec-mrk-partial], [O],
+  [#rref("MRK-55")], [@sec-mrk-partial], [O, M],
   [#rref("MRK-56")], [@sec-mrk-partial], [O, M],
   [#rref("MRK-57")], [@sec-mrk-members], [S],
+  [#rref("MRK-58")], [@sec-mrk-index], [I, V],
 )
 
 Table 12: the requirements and the classes that each binds.
@@ -1733,6 +1836,12 @@ This section is non-normative.
   `schnorr-poseidon2-merkle-indexed-2026` (provisional), a closed set of proof members with
   the proof purpose `assertionMethod`, credential identity through the content value, and
   the security table for a classical and a quantum adversary.
+- 14 December 2026, later: the indexed member takes the identifier
+  `schnorr-poseidon2-merkle-pos-2026` of the change under review. Its index key places
+  the comparison key of the object before the object's identity, the index tree salts
+  its leaves as the primary tree does, the signed message covers the issuer digest, the
+  issuance conditions of #rref("MRK-58") are new, and a range opening takes a selector
+  with an interval of one key class.
 
 = References <sec-mrk-refs>
 

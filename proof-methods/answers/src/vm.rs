@@ -143,6 +143,7 @@ impl ProofMethod for ZkVm {
             iri,
             mode,
             disclosure,
+            result_kind: ResultKind::Exact,
             profile: QueryProfile::DefaultGraph,
             suite: self.suite.name(),
             verification_key: self.image_id.iter().flat_map(|n| n.to_le_bytes()).collect(),

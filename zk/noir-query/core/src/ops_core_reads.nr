@@ -189,8 +189,7 @@ fn profiled_reads_still_check_keys() {
     let mut swapped=integer(1);swapped.lexical[0]=50;
     check_profiled(input(),[[swapped],[integer(2)]],[0],[numeric],[crate::table::unbound()]);
 }
-// A supported datatype outside the profile is not key-checked: the comparison with the
-// column's constants is a type error, so the row's result is exact without its key.
+// Ordering against a date constant never consumes a numeric key.
 #[test]
 fn profiled_reads_leave_a_supported_datatype_outside_the_profile_unchecked() {
     let mut forged=integer(1);forged.lexical[0]=57;
@@ -210,11 +209,10 @@ fn profiled_reads_refuse_an_unsupported_datatype() {
     table.rows[1][0].dt=crate::suite_constants::DT_LONG;
     check_profiled(table,[[integer(1)],[integer(2)]],[0],[numeric],[crate::table::unbound()]);
 }
-// F1 exactness: a supported datatype outside the profile compares with the column's
-// constants as a type error, whatever its unchecked key says. FILTER drops the row,
-// `!` keeps the error, and a BIND would leave its variable unbound.
+// The comparator ignores cross-family payloads. Equality sites separately
+// validate the class and payload of each typed key before evaluation.
 #[test]
-fn unchecked_out_of_profile_cells_compare_as_type_errors_whatever_their_key() {
+fn unchecked_out_of_profile_comparisons_ignore_key_payload() {
     let step=|op:u8,a:u32,b:u32,parameter:u32,comparison:u8| crate::ops_core_expr::Step {op,a,b,parameter,comparison};
     for key in [6*0x1000000000000000000000000000000000000000000000000000000000000,
         6*0x1000000000000000000000000000000000000000000000000000000000000+0x3100000000000000000000000000000000000000000000000000000000] {
@@ -224,51 +222,107 @@ fn unchecked_out_of_profile_cells_compare_as_type_errors_whatever_their_key() {
         let integer_constant=[cell(integer(1))];
         for comparison in [0,1,2,3,4] {
             let compared=crate::ops_core_expr::evaluate(table,integer_constant,[step(0,0,0,0,0),step(1,0,0,0,0),step(2,0,1,0,comparison)]);
-            assert(!compared[0].value & compared[0].is_error);
+            assert(!compared[0].value & (compared[0].is_error == (comparison != 0)));
             let negated=crate::ops_core_expr::evaluate(table,integer_constant,[step(0,0,0,0,0),step(1,0,0,0,0),step(2,0,1,0,comparison),step(5,2,2,0,0)]);
-            assert(!negated[0].value & negated[0].is_error);
+            assert((negated[0].value == (comparison == 0)) & (negated[0].is_error == (comparison != 0)));
         }
     }
     for forged in [1,2] {
-        // An integer with an unchecked key in a column compared only with a plain string.
+        // An integer compared with a plain string.
         let mut table=input();
         table.rows[0][0].key=table.rows[0][0].key+forged;
         let string_constant=[crate::table::TermCell {bound:true,kind:3,enc:9,key_class:6,
             key:6*0x1000000000000000000000000000000000000000000000000000000000000,dt:crate::suite_constants::DT_STRING,lang:0,scope:0}];
         for comparison in [0,1,2,3,4] {
             let compared=crate::ops_core_expr::evaluate(table,string_constant,[step(0,0,0,0,0),step(1,0,0,0,0),step(2,0,1,0,comparison)]);
-            assert(!compared[0].value & compared[0].is_error);
+            assert(!compared[0].value & (compared[0].is_error == (comparison != 0)));
         }
     }
 }
-fn date_constant() -> crate::table::TermCell {
-    crate::table::TermCell {bound:true,kind:3,enc:11,key_class:8,
-        key:8*0x1000000000000000000000000000000000000000000000000000000000000+0x100000000000000000000000000000000000000000000,
-        dt:crate::suite_constants::DT_DATE,lang:0,scope:0}
-}
-fn date_time_cell(key_class:u8) -> crate::table::TermCell {
-    crate::table::TermCell {bound:true,kind:3,enc:13,key_class,
-        key:key_class as Field*0x1000000000000000000000000000000000000000000000000000000000000,
-        dt:crate::suite_constants::DT_DATETIME,lang:0,scope:0}
-}
-// Date-compared columns admit only xsd:date, so a dateTime cell there keeps an unchecked
-// key. Exact only while the comparator never orders date against dateTime: with no key
-// class an ordering is a type error (equality is a refusal), and with a temporal key
-// class every comparison is a refusal.
 #[test]
-fn unchecked_other_temporal_cells_never_compare_with_a_date() {
-    let step=|op:u8,a:u32,b:u32,parameter:u32,comparison:u8| crate::ops_core_expr::Step {op,a,b,parameter,comparison};
-    let mut table=input();
-    table.rows[0][0]=date_time_cell(0);
-    for comparison in [1,2,3,4] {
-        let compared=crate::ops_core_expr::evaluate(table,[date_constant()],[step(0,0,0,0,0),step(1,0,0,0,0),step(2,0,1,0,comparison)]);
-        assert(!compared[0].value & compared[0].is_error);
+fn profiled_temporal_reads_report_mixed_ordering_errors() {
+    let step=|op:u8,a:u32,b:u32,comparison:u8| crate::ops_core_expr::Step {op,a,b,parameter:0,comparison};
+    let profile=crate::ops_core_suite::READ_DATE+crate::ops_core_suite::READ_DATETIME;
+    for time in [false,true] {
+        let raw=epoch(time,true);
+        let other=cell(epoch(!time,true));
+        let table=Table {rows:[[cell(raw)]],len:1};
+        check_profiled(table,[[raw]],[0],[profile],[other]);
+        for comparison in [1,2,3,4] {
+            let compared=crate::ops_core_expr::evaluate(table,[other],
+                [step(0,0,0,0),step(1,0,0,0),step(2,0,1,comparison)])[0];
+            assert(!compared.value & compared.is_error);
+        }
     }
 }
-#[test(should_fail_with="mixed temporal datatypes not yet supported")]
-fn unchecked_zoned_date_times_are_refused_against_a_date() {
-    let step=|op:u8,a:u32,b:u32,parameter:u32,comparison:u8| crate::ops_core_expr::Step {op,a,b,parameter,comparison};
-    let mut table=input();
-    table.rows[0][0]=date_time_cell(3);
-    let _=crate::ops_core_expr::evaluate(table,[date_constant()],[step(0,0,0,0,0),step(1,0,0,0,0),step(2,0,1,0,4)]);
+
+// Both epoch spellings have a zero time word before biasing. Changing the
+// first day of the month to day zero keeps the datatype but invalidates it.
+fn epoch(time:bool, valid:bool) -> BoundedTermOpening<65,41,1> {
+    let mut raw=crate::ops_core_profile::empty::<65>();
+    raw.bound=true;
+    raw.kind=3;
+    let lexical="1970-01-01T00:00:00Z".as_bytes();
+    let datatype="http://www.w3.org/2001/XMLSchema#dateTime".as_bytes();
+    raw.lexical_len=if time {20} else {10};
+    raw.datatype_len=if time {41} else {37};
+    for i in 0..20 {if i<raw.lexical_len {raw.lexical[i]=lexical[i];}}
+    for i in 0..41 {if i<raw.datatype_len {raw.datatype[i]=datatype[i];}}
+    if valid {
+        raw.key[0]=if time {3} else {8};
+        raw.key[1]=128;
+    } else {
+        raw.lexical[9]=48;
+    }
+    raw
 }
+
+fn equality_read(raw:BoundedTermOpening<65,41,1>, other:crate::table::TermCell) -> Table<1,1> {
+    let table=Table {rows:[[cell(raw)]],len:1};
+    let profile=crate::ops_core_suite::READ_ALL & !crate::ops_core_suite::READ_STRING;
+    check_identity_profiled(table,[[raw]],[0],[profile],[other]);
+    table
+}
+
+#[test]
+fn cross_family_equality_and_membership_follow_the_lexical_form() {
+    let step=|op:u8,a:u32,b:u32| crate::ops_core_expr::Step {op,a,b,parameter:0,comparison:0};
+    let load=step(0,0,0);
+    let parameter=step(1,0,0);
+    let negate=step(5,2,2);
+    for time in [false,true] {
+        let other=if time {cell(epoch(false,true))} else {cell(integer(1))};
+        for valid in [true,false] {
+            let table=equality_read(epoch(time,valid),other);
+            for op in [2,6] {
+                let compare=step(op,0,1);
+                let result=crate::ops_core_expr::evaluate(table,[other],[load,parameter,compare])[0];
+                assert(!result.value & (result.is_error == !valid));
+                let negated=crate::ops_core_expr::evaluate(table,[other],[load,parameter,compare,negate])[0];
+                assert((negated.value == valid) & (negated.is_error == !valid));
+            }
+            let list=step(8,0,0);
+            let not=step(5,1,1);
+            let result=crate::ops_core_expr::evaluate_indexed(table,[other;16],[1],[load,list,not])[0];
+            assert((result.value == valid) & (result.is_error == !valid));
+        }
+    }
+}
+
+fn swap_temporal_class(time:bool, valid:bool) {
+    let original=epoch(time,valid);
+    let mut changed=original;
+    changed.key=epoch(time,!valid).key;
+    assert(cell(original).enc == cell(changed).enc);
+    assert(cell(original).key_class != cell(changed).key_class);
+    let other=if time {cell(epoch(false,true))} else {cell(integer(1))};
+    let _=equality_read(changed,other);
+}
+#[test(should_fail_with="key disagrees with lexical form")]
+fn equality_rejects_missing_date_class() {swap_temporal_class(false,true);}
+#[test(should_fail_with="key disagrees with lexical form")]
+fn equality_rejects_date_class_for_invalid_day() {swap_temporal_class(false,false);}
+#[test(should_fail_with="key disagrees with lexical form")]
+fn equality_rejects_missing_date_time_class() {swap_temporal_class(true,true);}
+#[test(should_fail_with="key disagrees with lexical form")]
+fn equality_rejects_date_time_class_for_invalid_day() {swap_temporal_class(true,false);}
