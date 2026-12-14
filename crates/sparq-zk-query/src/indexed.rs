@@ -59,7 +59,40 @@ impl Access {
     }
 }
 
+/// An indexed opening admits one credential per issuer. The circuit asserts it
+/// over the signed issuer digests of the occupied slots; the holder learns the
+/// same rule here, by name, before any witness is rendered.
+pub(crate) fn check_one_credential_per_issuer(
+    plan:&Plan,
+    credentials:&[crate::credential::Credential],
+)->Result<(),Error> {
+    if !matches!(plan.opening_profile(),OpeningProfile::Indexed{..}) {return Ok(())}
+    let mut issuers:Vec<oxrdf::NamedNode>=vec![];
+    for credential in credentials {
+        let subject=credential.vc_subject()?;
+        let Some(oxrdf::Term::NamedNode(issuer))=credential
+            .property(&subject,"https://www.w3.org/2018/credentials#issuer")?
+        else {
+            return Err(Error::Invalid("credential issuer cardinality or kind".into()));
+        };
+        if issuers.contains(&issuer) {
+            return Err(Error::Invalid("indexed issuer repeated".into()));
+        }
+        issuers.push(issuer);
+    }
+    Ok(())
+}
+
 impl Plan {
+    pub(crate) fn validated_access(&self) -> Result<Access, Error> {
+        let access = self.indexed();
+        if access.run.is_some() && self.envelope_features.holder {
+            return Err(Error::Unsupported("indexed holder binding".into()));
+        }
+        access.validate()?;
+        Ok(access)
+    }
+
     pub(crate) fn indexed(&self)->Access {
         let OpeningProfile::Indexed{run,presence}=self.opening_profile else {return Access::default()};
         let full=Access{run:Some(run),presence,scans:vec![]};

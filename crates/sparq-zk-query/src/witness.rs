@@ -754,7 +754,12 @@ fn prover_toml_authenticated_mode(
                     } else {
                         None
                     };
-                    row.push(value_read_opening(term.as_ref(), opening.object as usize)?);
+                    let render = if matches!(plan.opening_profile(), crate::capacity::OpeningProfile::Indexed { .. }) {
+                        indexed_read_opening
+                    } else {
+                        value_read_opening
+                    };
+                    row.push(render(term.as_ref(), opening.object as usize)?);
                 }
                 reads.push(serde_json::Value::Array(row));
             }
@@ -771,6 +776,25 @@ fn prover_toml_authenticated_mode(
 
 // Identity-only source terms do not need the narrower scalar parser profile.
 // Admit those bounds only when a private lexical opening is consumed as a value.
+/// A value read under an indexed opening. The key relation reads a selector
+/// literal as an integer, a decimal, a date, a date-time, a boolean or a string,
+/// so a literal outside those is refused by name rather than opened. Every
+/// built-in integer subtype reads as an integer, so each one is admitted.
+pub(crate) fn indexed_read_opening(
+    term: Option<&oxrdf::Term>,
+    capacity: usize,
+) -> Result<serde_json::Value, Error> {
+    if let Some(oxrdf::Term::Literal(literal)) = term {
+        use sparq_merkle_suite::key_class::{BOOLEAN, DATE, DATE_TIME, DECIMAL};
+        let string = literal.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#string";
+        let class = sparq_merkle_suite::comparison_key(literal)[0];
+        if !string && !matches!(class, DECIMAL | DATE | DATE_TIME | BOOLEAN) {
+            return Err(Error::Unsupported("indexed read datatype".into()));
+        }
+    }
+    term_opening_with_capacity(term, capacity)
+}
+
 pub(crate) fn value_read_opening(
     term: Option<&oxrdf::Term>,
     capacity: usize,
@@ -910,6 +934,58 @@ mod tests {
         lower::lower,
     };
     use oxrdf::NamedNode;
+
+    /// The key relation reads a selector literal as an integer, a decimal, a
+    /// date, a date-time, a boolean or a string. Removing the check in
+    /// `indexed_read_opening` makes the refusals below fail.
+    #[test]
+    fn an_indexed_value_read_admits_the_key_relation_s_selector_datatypes() {
+        let typed = |value: &str, datatype: &str| {
+            oxrdf::Term::Literal(oxrdf::Literal::new_typed_literal(
+                value,
+                NamedNode::new_unchecked(format!("http://www.w3.org/2001/XMLSchema#{}", datatype)),
+            ))
+        };
+        let read = |term: oxrdf::Term| indexed_read_opening(Some(&term), 65);
+        for (value, datatype) in [
+            ("1", "int"),
+            ("1", "long"),
+            ("1", "byte"),
+            ("1", "integer"),
+            ("1.5", "decimal"),
+            ("2026-01-01", "date"),
+            ("2026-01-01T00:00:00Z", "dateTime"),
+            ("true", "boolean"),
+            ("a", "string"),
+        ] {
+            assert!(read(typed(value, datatype)).is_ok(), "{}", datatype);
+        }
+        // A plain literal is a string, and an IRI carries no key at all.
+        assert!(read(oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal("a"))).is_ok());
+        assert!(read(oxrdf::Term::NamedNode(NamedNode::new_unchecked("urn:s"))).is_ok());
+        assert!(indexed_read_opening(None, 65).is_ok());
+        for (value, datatype) in [
+            ("1.5", "double"),
+            ("1.5", "float"),
+            ("urn:s", "anyURI"),
+            // An invalid lexical form carries no key either.
+            ("not-a-date", "date"),
+        ] {
+            assert_eq!(
+                read(typed(value, datatype)).err(),
+                Some(Error::Unsupported("indexed read datatype".into())),
+                "{}",
+                datatype
+            );
+        }
+        assert_eq!(
+            read(oxrdf::Term::Literal(oxrdf::Literal::new_language_tagged_literal_unchecked(
+                "a", "en",
+            )))
+            .err(),
+            Some(Error::Unsupported("indexed read datatype".into()))
+        );
+    }
 
     #[test]
     fn operator_witness_without_a_scan_skips_dataset_build() {

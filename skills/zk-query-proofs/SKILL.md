@@ -313,7 +313,9 @@ scans against its signed index tree instead of recomputing every signed quad.
 `Plan::opens_scans_by_index` reports whether the selected profile actually does
 that for a given plan, the plan hash commits the choice and the
 `bounds.openedRun` request parameter publishes `run`, the opened-run capacity per
-scan and credential. There are two openings. A **sorted-range** opening applies
+scan and credential. `run` is bounded by 1 through 64; outside that the plan is a
+named `Error::Capacity("opened run")` at preparation. There are two openings. A
+**sorted-range** opening applies
 to a triple pattern whose bound positions are a prefix of the P-O-S index order,
 optionally with a conjunction of one-sided comparisons on the next position
 inside one comparison class; the witness supplies the contiguous run of matching
@@ -325,17 +327,46 @@ index keys rise strictly. The run is then the complete scan table, so an empty
 run proves absence and exact `SELECT` and joins stay exact. A **presence**
 opening supplies paths alone; it is admitted only for a positive `ASK` with no
 `LIMIT`/`OFFSET`, and the circuit additionally asserts the released answer is
-true. Either opening requires a plan with no closed-graph operator and no
-optional envelope consumer beyond issuer authorization, which is always enforced:
-a plan with a holder, status, validity or freshness consumer keeps the
-Poseidon2 member's full recomputation, as does anything else outside these
-shapes. A run longer than `run` is a named
+true.
+
+The two openings fail differently outside their shapes, and the difference
+matters when choosing a profile. A **range** opening *falls back*: any plan or
+pattern it cannot open keeps the Poseidon2 member's full recomputation under the
+same indexed profile, with the same plan hash and the same answer. A **presence**
+opening *refuses*: the profile admits no plan whose scans it cannot open, so a
+non-`ASK` form, a closed-graph operator, a `LIMIT`/`OFFSET`, an envelope consumer
+beyond issuer authorization, or a plan with no scan at all is
+`Error::Unsupported("presence requires positive ASK")` at preparation rather than
+a full opening. An `indexed-presence` `ASK ... LIMIT 1` is therefore a refusal,
+not a slower proof. Under a **range** opening the same shapes instead force the
+full fallback across every scan: a closed-graph operator, or a status, validity
+or freshness consumer, keeps full recomputation, as does anything else outside
+these shapes. Holder binding is
+the one envelope consumer with no fallback — its signed Multikey literal is
+longer than every indexed opening's object capacity, so an indexed profile with a
+holder-binding policy is refused at preparation with
+`Error::Unsupported("indexed holder binding")` instead of selecting a full opening
+that cannot render. Use the `long-objects` profile and the Poseidon2 member for
+holder-bound requests.
+
+A run longer than `run` is a named
 capacity refusal, never a truncation. Both openings are generated Noir programs,
 so a `Compiler::native(..)` configured with a native backend refuses an indexed
 profile with `Error::Unsupported("indexed opening requires Noir")` rather than
-compile a program without the index checks. What these openings establish, and
-the issuer-side ordering a verifier still relies on, are set out in the
-[cryptosuite specification](../../site/specs/zk-merkle-cryptosuite.typ). An
+compile a program without the index checks. An indexed opening also admits one
+credential per issuer: the circuit asserts that the occupied credential slots
+carry pairwise different signed issuer digests, and the host refuses a repeated
+issuer by name before rendering a witness. Value reads under an indexed profile
+check each opened literal's key against its own opened datatype over the full
+object backing rather than against a compiled per-column datatype profile, so
+every datatype the key relation reads as the same class is admitted — the
+built-in integer subtypes included. A selector literal the key relation does not
+read as an integer, a decimal, a date, a date-time, a boolean or a string is a
+named refusal, `Error::Unsupported("indexed read datatype")`, when the witness is
+rendered. The
+member these openings read, its index key, its signed message and the issuer-side
+ordering a verifier still relies on are defined under "The indexed member" in the
+[merkle-credentials skill](../merkle-credentials/SKILL.md). An
 opening is not automatically the smaller circuit: it pays for a Merkle path per
 opened leaf, for the bracketing leaves, and for recomputing a comparison key
 in-circuit, so on a credential whose signed quad count is near the opened run the

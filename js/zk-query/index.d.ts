@@ -25,9 +25,13 @@ export interface Policy {
   earliestCreated?: number;
   /** Row limits, one per plan node in plan order, committed in the plan hash. */
   tableRowBounds?: number[];
-  /** Lexical opening limits, default `solid`; holder keys need `long-objects`. */
+  /**
+   * Lexical opening limits, default `solid`; holder keys need `long-objects`.
+   * The two indexed profiles select the indexed credential suite and refuse
+   * `holderBinding`; `indexed-presence` refuses any plan it cannot open.
+   */
   openingProfile?: 'solid' | 'long-objects' | 'extended' | 'indexed' | 'indexed-presence';
-  /** Required with indexed openings, per credential and scan. */
+  /** Required with indexed openings, per credential and scan; 1 to 64. */
   openedRun?: number;
 }
 export interface HolderKey { secretKeyHex: string; publicKey: string; multikey: string }

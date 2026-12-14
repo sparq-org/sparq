@@ -85,6 +85,15 @@ impl Index {
             }
             _ => return Err(Error("expected one issuer IRI")),
         };
+        // The member signs a verifiable credential, whose root carries a
+        // credential subject.
+        if !quads.iter().any(|q| {
+            q.subject == *subject
+                && q.predicate.as_str()
+                    == "https://www.w3.org/2018/credentials#credentialSubject"
+        }) {
+            return Err(Error("missing credential subject"));
+        }
         let mut rows = Vec::new();
         for (offset, q) in quads.iter().enumerate() {
             if q.graph_name != GraphName::DefaultGraph
@@ -103,6 +112,18 @@ impl Index {
             // rather than let an opening skip a row.
             if o.key_class == key_class::UNREPRESENTABLE || o.key_class == key_class::DOUBLE {
                 return Err(Error("indexed comparison capacity"));
+            }
+            // The legacy timezone reading is reserved for the two older suite
+            // identifiers, so this member admits an object literal only where
+            // the current reading gives it the same key. On the admitted set
+            // the two readings therefore agree, and the signed index order
+            // never depends on the legacy one.
+            if let oxrdf::Term::Literal(literal) = &q.object {
+                if crate::keys::current_timezone_comparison_key(literal)
+                    != crate::comparison_key(literal)
+                {
+                    return Err(Error("indexed timezone reading"));
+                }
             }
             let order =
                 [pred.identity, o.key, o.identity, s.identity, g.identity].map(p::field_bytes);

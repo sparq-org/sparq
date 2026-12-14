@@ -68,6 +68,16 @@ evidence hooks on the trait alone do not implement the protocol checks.
   `sparq_proved_evaluator_model::merkle_suite::issue` and a fresh tree salt.
 - `Circuit::prepare` takes a compiler, query, bounds and hidden or revealed mode.
   Put the existing compiler's suite credentials in `Wallet::circuit`.
+- `Circuit::prepare_with_profile` takes the same arguments plus a
+  `capacity::OpeningProfile`. `OpeningProfile::Indexed { run, presence }` is a
+  separate method offer with its own verification-method IRI, cryptosuite and
+  key: issue with `sparq_merkle_suite::indexed::issue`, put those credentials in
+  `Wallet::indexed` rather than `Wallet::circuit`, and pin the issuer with
+  `Key::IndexedSchnorr`. Following the `Wallet::circuit` instructions alone
+  leaves the indexed offer without credentials. The
+  [zk-query-proofs skill](../zk-query-proofs/SKILL.md) has the admission rules,
+  the fallback-versus-refusal difference between the two indexed profiles and
+  the run bounds.
 - `SelectiveDisclosure` reads `Wallet::selective`. Use `sd::issue` with a P-256 key
   and pin its compressed SEC1 public key as `Key::P256`. Keep the base proof private. For
   direct bridge use, pass `&sd::EcdsaSd2023` to

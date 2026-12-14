@@ -2,7 +2,7 @@
 //! contain the same default-graph VC, sorted as specified, with one issuer.
 use poseidon::poseidon2::Poseidon2;
 use crate::suite_constants::{MESSAGE_DOMAIN, INDEXED_SUITE_ID, NODE_DOMAIN};
-use crate::ops_core_profile::{QuadOpening, normalize, method};
+use crate::ops_core_profile::{QuadOpening, normalize, method, ResourceDigestOpening, ObjectOpening};
 use crate::ops_core_suite::{BoundedCredentialProof, OpenedCredential, verify_mode};
 use crate::envelope::{PublicPolicy, HolderEvidence, Membership, from_suite_cell};
 use crate::suite_metadata::{metadata_digest, multikey_cell};
@@ -44,6 +44,19 @@ pub fn authenticate<let N:u32,let M:u32>(header:Header,proof:BoundedCredentialPr
             Membership {index:proof.issuer_index,siblings:proof.issuer_siblings});
     }
     signed
+}
+
+/// An indexed opening admits one credential per issuer: the occupied slots
+/// carry pairwise different signed issuer digests.
+pub fn one_credential_per_issuer<let C:u32>(headers:[Header;C],active:[bool;C]) {
+    for i in 0..C {
+        for j in 0..C {
+            if i<j {
+                assert(!(active[i] & active[j]) | (headers[i].issuer != headers[j].issuer),
+                    "indexed issuer repeated");
+            }
+        }
+    }
 }
 
 fn check_full(header:Header, root:Field, issuer:Field) {
@@ -105,7 +118,11 @@ fn open<let R:u32,let L:u32,let D:u32,let KEY:u32>(entry:Leaf<R,L,D>,salt:Field,
     path(hash,salt,entry.position,entry.siblings,count,root);
     let mut object=from_suite_cell(q[2]);
     if (KEY==1) & (object.kind==3) {
-        object=crate::ops_core_suite::checked_bounded_literal(object,raw[0].object);
+        // Both cells are built from the same opening, and a literal carries no
+        // blank-node scope, so this is `q[2]` with its key checked against the
+        // lexical form. The datatype is the opened one, so the admitted domain
+        // is the suite's whole key relation.
+        object=from_suite_cell(crate::term::open_indexed_literal(raw[0].object).cell());
     }
     [from_suite_cell(q[0]),from_suite_cell(q[1]),object]
 }
@@ -242,6 +259,22 @@ pub fn range<let R:u32,let L:u32,let D:u32,let K:u32,let T:u32,let KEY:u32>(
     data
 }
 
+fn slot(issuer:Field) -> Header { Header{root:1,pos:2,issuer} }
+#[test]
+fn occupied_slots_carry_one_credential_per_issuer() {
+    one_credential_per_issuer([slot(3),slot(4)],[true,true]);
+    // An empty slot holds no credential, so its header is not compared.
+    one_credential_per_issuer([slot(3),slot(3)],[true,false]);
+    one_credential_per_issuer([slot(3),slot(3)],[false,false]);
+}
+#[test(should_fail_with="indexed issuer repeated")]
+fn two_occupied_slots_share_an_issuer() {
+    one_credential_per_issuer([slot(3),slot(3)],[true,true]);
+}
+#[test(should_fail_with="indexed issuer repeated")]
+fn a_later_slot_pair_shares_an_issuer() {
+    one_credential_per_issuer([slot(3),slot(4),slot(4)],[true,true,true]);
+}
 #[test(should_fail_with="indexed count")]
 fn count_above_public_bound() { check_count(4,3,4,true); }
 #[test(should_fail_with="indexed count")]
@@ -336,5 +369,51 @@ fn unbound_order_prefix() {
 fn inside_neighbour() { side(predicate_order(10),1); }
 #[test(should_fail_with="indexed range side")]
 fn extra_leaf() { side(predicate_order(9),0); }
+// A real two-leaf tree with a gap between its predicate identities. Every
+// bracket carries its own authentication path, even when the run is empty.
+fn bracket_raw(framed:Field) -> QuadOpening<4,32> {
+    let mut lexical=[0;32];
+    for i in 0..5 { lexical[i]="urn:o".as_bytes()[i]; }
+    QuadOpening {
+        subject:ResourceDigestOpening{kind:1,framed:3},
+        predicate:ResourceDigestOpening{kind:1,framed},
+        object:ObjectOpening{kind:1,lexical,lexical_len:5,datatype:[0;41],datatype_len:0,
+            language:[0;1],language_len:0,key:[0;31]}
+    }
+}
+fn bracket_hash(raw:QuadOpening<4,32>,position:u32) -> Field {
+    let q=open_credential_digest_quads(normalize([raw],1),1)[0];
+    crate::suite::leaf(crate::suite::quad_hash([q[0].enc(),q[1].enc(),q[2].enc(),q[3].enc()]),7,position)
+}
+fn empty_window(start:u32, gap:u32, move_left:bool, move_right:bool) {
+    let a=open_resource_digest::<1>(1,1,0).identity();
+    let b=open_resource_digest::<1>(1,2,0).identity();
+    let ascending_ab=field_lt(a,b);
+    let low=if ascending_ab {a} else {b};
+    let high=if ascending_ab {b} else {a};
+    let first=bracket_raw(if ascending_ab {1} else {2});
+    let last=bracket_raw(if ascending_ab {2} else {1});
+    let left=bracket_hash(first,0);
+    let right=bracket_hash(last,1);
+    let root=Poseidon2::hash([NODE_DOMAIN,left,right],3);
+    let before=Leaf{raw:first,position:0,siblings:[right]};
+    let after=Leaf{raw:last,position:1,siblings:[left]};
+    let mut query=interval_query(crate::table::unbound(),crate::table::unbound());
+    query.pattern[1].enc=if gap==0 {low-1} else if gap==1 {low+1} else {high+1};
+    let data=range::<4,32,1,1,1,0>(crate::ops_core_suite::empty_dataset::<1>(),[before],0,
+        7,2,root,0,start,if (start==2)|move_left {after} else {before},
+        if (start==0)|move_right {before} else {after},query);
+    assert(!data.active[0]);
+}
+#[test]
+fn empty_runs_at_both_boundaries_and_inside() {
+    for i in 0..3 { empty_window(i,i,false,false); }
+}
 #[test(should_fail_with="indexed range side")]
-fn empty_run_wrong_side() { side(predicate_order(9),1); }
+fn empty_run_wrong_side() { empty_window(1,0,false,false); }
+#[test(should_fail_with="indexed range side")]
+fn empty_run_wrong_successor() { empty_window(1,2,false,false); }
+#[test(should_fail_with="indexed adjacency")]
+fn empty_run_moved_predecessor() { empty_window(1,1,true,false); }
+#[test(should_fail_with="indexed adjacency")]
+fn empty_run_moved_successor() { empty_window(1,1,false,true); }

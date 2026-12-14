@@ -313,6 +313,7 @@ pub(crate) fn render_authorized(
     salt: Word,
     input: CanonicalInput<'_>,
 ) -> Result<String, Error> {
+    crate::indexed::check_one_credential_per_issuer(plan, credentials)?;
     let CanonicalInput {
         public: envelope,
         evidence,

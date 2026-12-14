@@ -112,6 +112,26 @@ catalogued combinations prove.
   preparation. An intermediate row overflow refuses proving.
 - `openingProfile` selects the lexical opening limits: `solid` (default),
   `long-objects` or `extended`.
+- `openingProfile: 'indexed'` and `'indexed-presence'` select the indexed
+  credential suite `schnorr-poseidon2-merkle-pos-2026` and open a plan's scans
+  against its signed index tree. Both require `openedRun`, the opened-run
+  capacity per credential and scan, between 1 and 64; both are part of the plan
+  hash, so an indexed request needs its own catalogue entry. Issue the
+  credentials with that cryptosuite in `status.proofConfigNQuads`. `'indexed'`
+  falls back to full recomputation for any plan or pattern it cannot open, with
+  the same answer. `'indexed-presence'` instead refuses any plan it cannot open
+  — a non-ASK form, a `LIMIT`/`OFFSET`, a closed-graph operator or an envelope
+  consumer — with `presence requires positive ASK`. Neither admits
+  `holderBinding`: that combination refuses with `indexed holder binding`, and a
+  holder-bound request uses `long-objects` instead. A run longer than
+  `openedRun` is an `opened run` capacity refusal, never a truncation. Under
+  either profile the presented credentials must come from pairwise different
+  issuers; a repeated issuer refuses with `indexed issuer repeated`. A selector
+  literal the key relation does not read as an integer, a decimal, a date, a
+  date-time, a boolean or a string refuses with `indexed read datatype`.
+  Issuance under this cryptosuite requires a `cred:credentialSubject` on the
+  credential root and refuses an object literal whose timezone only the legacy
+  key reading accepts (`indexed timezone reading`).
 
 ```js
 const holder = holderKeygen();            // holder keeps secretKeyHex

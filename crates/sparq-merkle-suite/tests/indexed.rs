@@ -1,7 +1,9 @@
 //! Behaviour of the indexed Poseidon2 member: what it signs, what it refuses
 //! to sign, and the holder material it hands to an opening.
 use oxrdf::Quad;
+use sha2::{Digest, Sha256};
 use sparq_merkle_suite::{indexed, poseidon as p, Fr};
+use sparq_zk::field::field_to_hex;
 use sparq_zk::poseidon2;
 
 const CONFIG: &str = concat!(
@@ -10,14 +12,27 @@ const CONFIG: &str = concat!(
 );
 
 /// The framing every indexed document needs: one credential root with one
-/// issuer IRI. Both quads are themselves leaves of the index tree.
+/// issuer IRI and one credential subject. All three quads are themselves
+/// leaves of the index tree.
 const FRAME: &str = concat!(
     "<urn:vc:1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> ",
     "<https://www.w3.org/2018/credentials#VerifiableCredential> .\n",
     "<urn:vc:1> <https://www.w3.org/2018/credentials#issuer> <urn:issuer:1> .\n",
+    "<urn:vc:1> <https://www.w3.org/2018/credentials#credentialSubject> ",
+    "<urn:subject:1> .\n",
 );
 /// Leaves the framing contributes to every index tree.
-const FRAME_LEAVES: usize = 2;
+const FRAME_LEAVES: usize = 3;
+
+/// The quads of `FRAME` that the predicate does or does not name, so the frame
+/// stays the one source of the framing.
+fn frame_quads(subject_quad: bool) -> String {
+    FRAME
+        .lines()
+        .filter(|line| line.contains("#credentialSubject>") == subject_quad)
+        .map(|line| format!("{}\n", line))
+        .collect()
+}
 
 fn issued(document: &str) -> (p::Credential, sparq_zk::sig::PublicKey) {
     let key = p::keypair_from_seed(&[11; 32]);
@@ -71,17 +86,82 @@ fn an_issued_indexed_credential_verifies_under_its_own_member_only() {
 fn the_signed_message_binds_both_roots_and_the_issuer_digest() {
     let (credential, public) = issued(&literal("7", "integer"));
     let index = indexed::Index::build(&credential.document, credential.salt).unwrap();
-    let message = indexed::signed_message(&credential, &public).unwrap();
+    // Construct the preimage independently of both member message builders.
+    let issuer =
+        p::resource_digest(&oxrdf::NamedNode::new("urn:issuer:1").unwrap().into()).unwrap();
+    let config = Sha256::digest(credential.proof_config.as_bytes());
+    let half = |bytes: &[u8]| Fr::from(u128::from_be_bytes(bytes.try_into().unwrap()));
+    let key = sparq_merkle_suite::metadata::key_cell(&public).unwrap().enc;
+    let metadata = poseidon2::hash(&[
+        Fr::from(sparq_merkle_suite::metadata::METADATA_DOMAIN),
+        0u64.into(),
+        key,
+        0u64.into(),
+    ]);
+    let fields = [
+        Fr::from(p::MESSAGE_DOMAIN),
+        p::hash_bytes(p::SUITE_DOMAIN, b"schnorr-poseidon2-merkle-pos-2026"),
+        credential.salt,
+        Fr::from(credential.count),
+        credential.root,
+        index.root(),
+        issuer,
+        half(&config[..16]),
+        half(&config[16..]),
+        metadata,
+    ];
+    let message = |f: &[Fr; 10]| {
+        poseidon2::hash(&[
+            f[0],
+            f[1],
+            f[2],
+            f[3],
+            poseidon2::hash(&f[4..7]),
+            f[7],
+            f[8],
+            f[9],
+        ])
+    };
+    let expected = message(&fields);
+    assert_eq!(
+        indexed::signed_message(&credential, &public).unwrap(),
+        expected
+    );
     assert!(sparq_zk::sig::verify(
         &public,
-        &message,
+        &expected,
         &credential.signature
     ));
-    // Swapping the quad root for the index root is a different message, so the
-    // pair is ordered and an opening cannot present one for the other.
-    let swapped = poseidon2::hash(&[index.root(), credential.root, index.issuer_digest()]);
-    let honest = poseidon2::hash(&[credential.root, index.root(), index.issuer_digest()]);
-    assert_ne!(swapped, honest);
+    for i in 0..fields.len() {
+        let mut changed = fields;
+        changed[i] += Fr::from(1u64);
+        assert!(
+            !sparq_zk::sig::verify(&public, &message(&changed), &credential.signature),
+            "component {i}"
+        );
+    }
+
+    let offset = credential
+        .document
+        .lines()
+        .position(|line| line.contains("<urn:p>"))
+        .unwrap();
+    let position = index.offsets().iter().position(|&i| i == offset).unwrap();
+    let q = p::quad_hash(&parse(literal("7", "integer").trim())).unwrap();
+    let vector = serde_json::json!({
+        "keySeedByte": 11, "issuanceSeedByte": 3,
+        "canonicalDocument": credential.document, "canonicalConfiguration": credential.proof_config,
+        "suiteId": field_to_hex(&fields[1]), "salt": field_to_hex(&credential.salt),
+        "count": credential.count, "primaryRoot": field_to_hex(&credential.root),
+        "indexRoot": field_to_hex(&index.root()), "issuerDigest": field_to_hex(&issuer),
+        "metadata": field_to_hex(&metadata), "message": field_to_hex(&expected),
+        "position": position, "quadHash": field_to_hex(&q),
+        "leaf": field_to_hex(&p::leaf(q, credential.salt, position as u32)),
+        "siblings": index.path(position).unwrap().iter().map(field_to_hex).collect::<Vec<_>>(),
+    });
+    let pinned: serde_json::Value =
+        serde_json::from_str(include_str!("indexed-vector.json")).unwrap();
+    assert_eq!(vector, pinned);
 }
 
 #[test]
@@ -153,6 +233,89 @@ fn issuance_refuses_a_document_the_index_order_cannot_bracket() {
     .is_ok());
 }
 
+/// Verification signs the same rule as issuance: the credential root carries a
+/// credential subject. Removing that check in `indexed::Index::build` makes the
+/// refusal below fail.
+#[test]
+fn verification_requires_a_credential_subject_on_the_credential_root() {
+    let (credential, public) = issued(&literal("7", "integer"));
+    assert!(indexed::verify(&credential, &public));
+    // The same credential without the credential-subject quad, with the count
+    // and root its remaining quads actually have, so verification reaches the
+    // index tree rather than stopping at the document checks.
+    let kept: Vec<&str> = credential
+        .document
+        .lines()
+        .filter(|line| !line.contains("#credentialSubject>"))
+        .collect();
+    let hashes: Vec<Fr> = kept.iter().map(|line| p::quad_hash(&parse(line)).unwrap()).collect();
+    let without = p::Credential {
+        document: kept.iter().map(|line| format!("{}\n", line)).collect(),
+        count: u32::try_from(kept.len()).unwrap(),
+        root: p::root(&hashes, credential.salt).unwrap(),
+        ..credential
+    };
+    assert_eq!(
+        indexed::signed_message(&without, &public).expect_err("expected a refusal").0,
+        "missing credential subject"
+    );
+    assert!(!indexed::verify(&without, &public));
+}
+
+/// The legacy timezone reading of the comparison key is reserved for the two
+/// older suite identifiers. This member reads a timezone the way the current
+/// key relation does, so it admits an object literal only where that reading
+/// gives it the same key. Removing that check in `indexed::Index::build` makes
+/// the refusal below fail.
+#[test]
+fn the_member_reads_a_timezone_as_the_current_key_relation_does() {
+    let key = p::keypair_from_seed(&[11; 32]);
+    let issue = |document: &str| {
+        indexed::issue_deterministic(&format!("{}{}", FRAME, document), CONFIG, &key, &[3; 32])
+    };
+    // A zone that is neither absent, nor `Z`, nor a signed offset. The legacy
+    // reading takes the characters after the `Z` as an offset and gives this a
+    // date-time key; the current reading gives it no key at all.
+    assert_eq!(
+        issue(&literal("2026-01-01T00:00:00Z05:30", "dateTime"))
+            .expect_err("expected a refusal")
+            .0,
+        "indexed timezone reading"
+    );
+    // A signed offset and a zone-free value are read the same way by both, so
+    // the refusal above is about the zone form and not about date-times.
+    assert!(issue(&literal("2026-01-01T00:00:00+05:30", "dateTime")).is_ok());
+    assert!(issue(&literal("2026-01-01T00:00:00", "dateTime")).is_ok());
+}
+
+/// Issuance signs a verifiable credential, so the credential root carries a
+/// credential subject. Removing that check in `indexed::Index::build` makes the
+/// two refusals below fail.
+#[test]
+fn issuance_requires_a_credential_subject_on_the_credential_root() {
+    let key = p::keypair_from_seed(&[11; 32]);
+    let issue = |document: &str| indexed::issue_deterministic(document, CONFIG, &key, &[3; 32]);
+    let claim = literal("2", "integer");
+    let root = frame_quads(false);
+    assert_eq!(
+        issue(&format!("{}{}", root, claim))
+            .expect_err("expected a refusal")
+            .0,
+        "missing credential subject"
+    );
+    // A credential subject on some other node is not the root's.
+    let elsewhere = frame_quads(true).replace("<urn:vc:1>", "<urn:other>");
+    assert_eq!(
+        issue(&format!("{}{}{}", root, elsewhere, claim))
+            .expect_err("expected a refusal")
+            .0,
+        "missing credential subject"
+    );
+    // The same document with the root's credential subject is admitted, so the
+    // refusals are not vacuous.
+    assert!(issue(&format!("{}{}", FRAME, claim)).is_ok());
+}
+
 #[test]
 fn the_index_order_is_predicate_then_object_value_then_subject() {
     let document = concat!(
@@ -175,6 +338,7 @@ fn the_index_order_is_predicate_then_object_value_then_subject() {
     assert!(ordered[first + 1].contains("urn:pa"), "{:?}", ordered);
 }
 
+#[cfg(feature = "os-random")]
 #[test]
 fn a_fresh_salt_differs_between_issuances_of_the_same_document() {
     let key = p::keypair_from_seed(&[11; 32]);

@@ -3,6 +3,8 @@
 mod authenticated;
 #[path = "support/fixture.rs"]
 mod fixture;
+#[path = "../../sparq-zk-compose/tests/support/mod.rs"]
+mod support;
 
 use fixture::{assert_digest_refused, assert_execution_refused, assert_result_refused, Workspace};
 use sparq_merkle_suite::{indexed, poseidon, Fr};
@@ -29,7 +31,11 @@ fn profile(run:u32,presence:bool)->OpeningProfile {OpeningProfile::Indexed{run,p
 
 fn credential()->Credential {
     let source=(1..=4).map(|x| format!("<urn:s{x}> <urn:p> \"{x}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n")).collect::<String>();
-    let mut c=authenticated::canonical_sign(&source,0);
+    indexed_credential(&source)
+}
+
+fn indexed_credential(source:&str)->Credential {
+    let mut c=authenticated::canonical_sign(source,0);
     let config=c.credential.proof_config.replace(poseidon::SCHNORR_POSEIDON2_MERKLE_2026,indexed::NAME);
     c.credential=indexed::issue(&c.credential.document,&config,&sig::SecretKey::from_seed(19),7u64.into()).unwrap();
     c
@@ -73,9 +79,9 @@ fn assignment<'a>(toml:&'a str,name:&str)->&'a str {
 fn value<'a>(toml:&'a str,name:&str)->&'a str {
     assignment(toml,name).split_once(" = ").unwrap().1
 }
-/// Split one rendered array into its top-level elements.
+/// Split one rendered array or inline table into its top-level elements.
 fn elements(rendered:&str)->Vec<String> {
-    let inner=rendered.strip_prefix('[').unwrap().strip_suffix(']').unwrap();
+    let inner = &rendered[1..rendered.len() - 1];
     let mut depth=0i32;
     let mut parts=vec![String::new()];
     for ch in inner.chars() {
@@ -89,17 +95,52 @@ fn elements(rendered:&str)->Vec<String> {
     }
     parts.into_iter().map(|p|p.trim().to_owned()).filter(|p|!p.is_empty()).collect()
 }
-/// `position` and `siblings` of one rendered leaf.
-fn leaf_witness(rendered:&str)->(usize,Vec<Fr>) {
-    let (_,rest)=rendered.split_once("position = ").unwrap();
-    let position=rest.split([',','}']).next().unwrap().trim().parse().unwrap();
-    let (_,rest)=rendered.split_once("siblings = ").unwrap();
-    let siblings=elements(rest.split_once(']').map(|(a,_)|format!("{a}]")).unwrap().trim())
-        .iter()
-        .map(|hex|field_from_hex_str_strict(hex.trim_matches('"')).unwrap())
-        .collect();
-    (position,siblings)
+fn member(record: &str, name: &str) -> String {
+    let prefix = format!("{name} = ");
+    elements(record).into_iter().find_map(|v| v.strip_prefix(&prefix).map(str::to_owned)).unwrap()
 }
+
+fn leaf_witness(rendered: &str) -> (usize, Vec<Fr>) {
+    let position = member(rendered, "position").parse().unwrap();
+    let siblings = elements(&member(rendered, "siblings")).iter()
+        .map(|hex| field_from_hex_str_strict(hex.trim_matches('"')).unwrap())
+        .collect();
+    (position, siblings)
+}
+
+// Decode the rendered digest openings and byte arrays independently of the
+// document. Fold the actual keyed term encodings into the authenticated leaf.
+fn rendered_quad_hash(rendered: &str) -> Fr {
+    let raw = member(rendered, "raw");
+    let kind = |record: &str| member(record, "kind").parse::<u8>().unwrap();
+    let resource = |name| {
+        let record = member(&raw, name);
+        let framed = field_from_hex_str_strict(member(&record, "framed").trim_matches('"')).unwrap();
+        poseidon2::hash(&[kind(&record).into(), framed, 0u64.into()])
+    };
+    let object = member(&raw, "object");
+    let bytes = |name| serde_json::from_str::<Vec<u8>>(&member(&object, name)).unwrap();
+    let tag = kind(&object);
+    let mut encoding = vec![tag];
+    for name in ["lexical", "datatype", "language"] {
+        let backing = bytes(name);
+        let len = member(&object, &format!("{name}_len")).parse::<u32>().unwrap();
+        assert!(backing[len as usize..].iter().all(|&b| b == 0));
+        if tag == 3 || name == "lexical" {
+            encoding.extend(len.to_be_bytes());
+            encoding.extend(&backing[..len as usize]);
+        } else {
+            assert_eq!(len, 0);
+        }
+    }
+    let key = bytes("key");
+    assert_eq!(key.len(), 31);
+    let packed = key.into_iter().fold(Fr::from(0u64), |n, b| n * Fr::from(256u64) + Fr::from(b));
+    let framed = poseidon::hash_bytes(poseidon::TERM_DOMAIN, &encoding);
+    let cell = poseidon2::hash(&[tag.into(), framed, packed]);
+    poseidon::hash_quad([resource("subject"), resource("predicate"), cell, poseidon::default_graph().enc])
+}
+
 /// The Merkle fold the indexed gadget performs, over the signed quad count.
 fn path_root(leaf:Fr,mut position:usize,siblings:&[Fr],count:usize)->Fr {
     let mut hash=leaf;
@@ -141,14 +182,12 @@ fn rendered_runs_are_contiguous_bracketed_paths_of_the_signed_index_tree() {
         let length:usize=value(&toml,"length_0_0").trim().parse().unwrap();
         assert_eq!(length,expected.len(),"{query}");
         let entries=elements(value(&toml,"entries_0_0"));
-        let leaf_at=|position:usize| {
-            let quad=&document[tree.offsets()[position]];
-            poseidon::leaf(poseidon::quad_hash(quad).unwrap(),signed.salt,position as u32)
-        };
         let checked=|rendered:&str,expected_position:usize| {
             let (position,siblings)=leaf_witness(rendered);
             assert_eq!(position,expected_position,"{query}: claimed position");
-            assert_eq!(path_root(leaf_at(position),position,&siblings,count),tree.root(),
+            let hash = rendered_quad_hash(rendered);
+            let leaf = poseidon::leaf(hash, signed.salt, position as u32);
+            assert_eq!(path_root(leaf,position,&siblings,count),tree.root(),
                 "{query}: path at {position} must reach the signed index root");
             &document[tree.offsets()[position]]
         };
@@ -241,6 +280,9 @@ fn admitted_corpus_plans_answer_as_full_recomputation() {
 #[test]
 #[ignore="live indexed credentials with the pinned nargo"]
 fn indexed_execution_and_controls() {
+    let Some(gate) = support::gate("indexed_execution_and_controls", &["nargo", "bb"]) else {
+        return;
+    };
     let credentials=[credential()];
     let cells=[credentials[0].cells(0).unwrap()];
     let count=credentials[0].credential.count as usize;
@@ -367,6 +409,108 @@ fn indexed_execution_and_controls() {
         assert_ne!(changed,honest);
         assert_execution_refused(&prover,&changed,"boundary","indexed boundary");
     }
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "live integer subtype openings with the pinned nargo"]
+fn indexed_integer_boundaries_and_interval() {
+    let Some(gate) = support::gate("indexed_integer_boundaries_and_interval", &["nargo", "bb"]) else {
+        return;
+    };
+    let credentials = [indexed_credential(
+        r#"<urn:s> <urn:p> "1"^^<http://www.w3.org/2001/XMLSchema#int> .
+<urn:t> <urn:p> "2"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<urn:u> <urn:p> "3"^^<http://www.w3.org/2001/XMLSchema#int> .
+"#,
+    )];
+    let data = [credentials[0].cells(0).unwrap()];
+    let policy = authenticated::canonical_policy();
+    for query in ["ASK { ?s <urn:p> 2 }", "ASK { ?s <urn:p> ?o FILTER(?o >= 3 && ?o < 4) }"] {
+        let plan = lower(query, B).unwrap().with_opening_profile(profile(1, false));
+        assert!(plan.opens_scans_by_index());
+        let trace = evaluate(&plan, &data, &SuiteEncoder).unwrap();
+        assert_eq!(trace.result, ResultValue::Ask(true));
+        let witness = prover_toml_enveloped(
+            &plan, &credentials, &trace, [7; 32], [4; 32],
+            EnvelopeInput { policy: &policy, evidence: &EnvelopeWitness::default(), revealed: None },
+        ).unwrap();
+        let package = codegen::generate(&plan).unwrap();
+        let workspace = Workspace::new(&package);
+        let prover = ProgramProver::new(&workspace.0, &package.name).unwrap();
+        prover.execute(&witness, "integer_subtypes").unwrap();
+    }
+    support::complete(gate);
+}
+
+#[test]
+fn indexed_holder_binding_is_refused_at_preparation() {
+    use sparq_zk_query::{envelope_policy, plan::EnvelopeFeatures, statement::EnvelopeInputs};
+
+    let key = sig::SecretKey::from_seed(27).public_key();
+    let multikey = sparq_merkle_suite::metadata::multikey(&key).unwrap();
+    let credential = indexed_credential(&format!(r#"
+<urn:subject> <https://www.w3.org/2018/credentials#confidenceMethod> <urn:key> .
+<urn:key> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://w3id.org/security#Multikey> .
+<urn:key> <https://w3id.org/security#publicKeyMultibase> "{multikey}" .
+"#));
+    let mut policy = authenticated::canonical_policy();
+    assert_eq!(credential.issuer, policy.trust_members[0].key);
+    policy.holder_binding = Some(envelope_policy::HolderBinding {
+        issuers: Some(vec![policy.trust_members[0].issuer.clone()]),
+    });
+    let inputs = EnvelopeInputs::from(envelope_policy::derive(&policy).unwrap());
+    let features = EnvelopeFeatures::from_policy(&inputs);
+    credential.cells(0).unwrap();
+    assert!(multikey.len() > profile(1, false).limits().object as usize);
+
+    let temp = tempfile::tempdir().unwrap();
+    let compiler = sparq_zk_query::method::Compiler::native(temp.path(), Absent).unwrap();
+    for presence in [false, true] {
+        let result = compiler.prepare_with_envelope_features(ASK, B, None, profile(1, presence), features);
+        assert_eq!(result.err(), Some(Error::Unsupported("indexed holder binding".into())));
+    }
+}
+
+/// An indexed opening admits one credential per issuer across its occupied
+/// slots. Removing `indexed::check_one_credential_per_issuer` from
+/// `witness_envelope::render_authorized` makes the first assertion below fail.
+#[test]
+fn an_indexed_opening_admits_one_credential_per_issuer() {
+    const TWO:Bounds=Bounds{credentials:2,quads_per_credential:8,rows_per_table:4};
+    let quad=|s:&str,v:u32| format!("<{s}> <urn:p> \"{v}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n");
+    let indexed_with_key=|source:&str,index:u64,issuer:&str,method:&str,key:&sig::SecretKey| {
+        let mut c=authenticated::canonical_sign_with_key(source,index,issuer,method,key);
+        let config=c.credential.proof_config.replace(poseidon::SCHNORR_POSEIDON2_MERKLE_2026,indexed::NAME);
+        c.credential=indexed::issue(&c.credential.document,&config,key,Fr::from(index+7)).unwrap();
+        c
+    };
+    let first=sig::SecretKey::from_seed(19);
+    let second=sig::SecretKey::from_seed(21);
+    let one=indexed_with_key(&quad("urn:s1",1),0,"urn:issuer","urn:method",&first);
+    // The same issuer IRI and key in a second slot: one issuer, two credentials.
+    let same=indexed_with_key(&quad("urn:s2",2),1,"urn:issuer","urn:method",&first);
+    let other=indexed_with_key(&quad("urn:s2",2),1,"urn:issuer:2","urn:method:2",&second);
+    assert_eq!(one.issuer,same.issuer);
+    assert_ne!(one.issuer,other.issuer);
+
+    let mut policy=authenticated::canonical_policy();
+    policy.trust_members.push(sparq_zk_query::envelope_policy::TrustMember {
+        issuer:oxrdf::NamedNode::new("urn:issuer:2").unwrap(),
+        verification_method:oxrdf::NamedNode::new("urn:method:2").unwrap(),
+        key:second.public_key(),
+    });
+    let plan=lower(ASK,TWO).unwrap().with_opening_profile(profile(1,false));
+    let render=|pair:[&Credential;2]| {
+        let data=[pair[0].cells(0).unwrap(),pair[1].cells(1).unwrap()];
+        let trace=evaluate(&plan,&data,&SuiteEncoder).unwrap();
+        prover_toml_enveloped(&plan,&[pair[0].clone(),pair[1].clone()],&trace,[7;32],[4;32],
+            EnvelopeInput{policy:&policy,evidence:&EnvelopeWitness::default(),revealed:None})
+    };
+    assert_eq!(render([&one,&same]).err(),Some(Error::Invalid("indexed issuer repeated".into())));
+    // Two issuers over the same two documents render, so the refusal is about
+    // the issuer and not about the slots or the documents.
+    assert!(render([&one,&other]).is_ok());
 }
 
 /// A backend that compiles nothing. Only its presence matters here.

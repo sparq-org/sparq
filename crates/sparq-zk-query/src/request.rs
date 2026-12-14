@@ -86,6 +86,7 @@ pub(crate) fn shaped_plan(
     if let Some(quad_bounds) = quad_bounds {
         plan = plan.with_credential_quad_bounds(quad_bounds)?;
     }
+    plan.validated_access()?;
     Ok(plan)
 }
 
@@ -348,7 +349,6 @@ impl Request {
             quad_bounds,
             table_rows,
         )?;
-        plan.indexed().validate()?;
         let credential_quad_bounds = plan.credential_quad_bounds();
         let requirements = stored.requirements();
         if stored.base_iri().is_some() {

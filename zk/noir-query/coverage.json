@@ -1946,7 +1946,9 @@
       "positive_cases": [
         "noir:indexed::both_directions_and_minimal_depth",
         "noir:indexed::adjacent_leaves_rise_on_each_key_component",
-        "noir:indexed::one_class_interval_is_admitted"
+        "noir:indexed::one_class_interval_is_admitted",
+        "noir:indexed::empty_runs_at_both_boundaries_and_inside",
+        "noir:indexed::occupied_slots_carry_one_credential_per_issuer"
       ],
       "rejection_cases": [
         "noir:indexed::count_above_public_bound",
@@ -1966,11 +1968,16 @@
         "noir:indexed::inside_neighbour",
         "noir:indexed::extra_leaf",
         "noir:indexed::empty_run_wrong_side",
+        "noir:indexed::empty_run_wrong_successor",
+        "noir:indexed::empty_run_moved_predecessor",
+        "noir:indexed::empty_run_moved_successor",
         "noir:indexed::repeated_opened_leaf",
         "noir:indexed::descending_opened_leaves",
         "noir:indexed::descending_payload_under_an_equal_prefix",
         "noir:indexed::mixed_class_interval",
-        "noir:indexed::unbound_order_prefix"
+        "noir:indexed::unbound_order_prefix",
+        "noir:indexed::two_occupied_slots_share_an_issuer",
+        "noir:indexed::a_later_slot_pair_shares_an_issuer"
       ],
       "evidence": {
         "layer": "isolated_gadget_execution",

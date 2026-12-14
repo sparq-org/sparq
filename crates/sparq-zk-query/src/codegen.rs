@@ -45,8 +45,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             "credential graph fixture profile in canonical generation".into(),
         ));
     }
-    let access = plan.indexed();
-    access.validate()?;
+    let access = plan.validated_access()?;
     let indexed = access.run.is_some();
     let partial = !access.scans.is_empty();
     if indexed && !canonical_envelope {
@@ -213,6 +212,10 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             }
         }
         writeln!(source,"    let credential_flags = core::ops_core_suite::credential_mode_flags::<{}>(credential_count, bounds[0], signature_mode, revealed_count, revealed_messages, revealed_keys);",cap.credentials).unwrap();
+        if indexed {
+            let headers = array((0..capacities.len()).map(|c| format!("header_{c}")));
+            writeln!(source,"    core::indexed::one_credential_per_issuer({headers}, credential_flags);").unwrap();
+        }
         if partial {
             indexed::open(&mut source,plan,&access,term);
         } else {
@@ -348,7 +351,14 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                     let profiles = filter_read_profiles(plan, *a, expr, &read_columns);
                     let identity = identity_string_reads(expr);
                     let columns = array(read_columns.iter().map(usize::to_string));
-                    if profiles.iter().any(|&p| p != READ_ALL) {
+                    if indexed {
+                        let checker = if identity { "check_identity_indexed" } else { "check_indexed" };
+                        writeln!(
+                            source,
+                            "    core::ops_core_reads::{checker}(t{a}, reads_{i}, {columns}, parameters);"
+                        )
+                        .unwrap();
+                    } else if profiles.iter().any(|&p| p != READ_ALL) {
                         let checker = if identity { "check_identity_profiled" } else { "check_profiled" };
                         writeln!(
                             source,

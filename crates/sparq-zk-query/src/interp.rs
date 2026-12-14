@@ -216,8 +216,7 @@ pub fn evaluate_dataset(
         dataset.push(*quad);
     }
     let mut tables: Vec<Table> = vec![];
-    let access = plan.indexed();
-    access.validate()?;
+    let access = plan.validated_access()?;
     for (node_id,node) in plan.nodes.iter().enumerate() {
         let input = |id: NodeId| &tables[id as usize].rows;
         let schema = |id: NodeId| &plan.nodes[id as usize].output.variables;

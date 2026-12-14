@@ -66,7 +66,7 @@ pub enum OpeningProfile {
     Solid,
     LongObjects,
     Extended,
-    /// Indexed suite, Solid lexical bounds. Presence admits true positive ASK only.
+    /// Indexed suite, full object backing for lexical key checks. Presence admits true positive ASK only.
     Indexed { run: u32, presence: bool },
 }
 
@@ -107,7 +107,7 @@ impl OpeningProfile {
         OpeningLimits {
             resource,
             object,
-            scalar: 32,
+            scalar: if matches!(self, Self::Indexed { .. }) { object } else { 32 },
             datatype: 41,
             language: 1,
             created: 32,
