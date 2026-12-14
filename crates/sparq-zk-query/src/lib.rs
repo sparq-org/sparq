@@ -1,30 +1,30 @@
 //! Bounded query plans for the research query method. Not externally audited.
 
 pub mod answer;
-mod disclosure;
 pub mod capacity;
+pub mod closed_arith;
 pub mod codegen;
 pub mod credential;
 pub mod credential_graphs;
-pub mod witness_closed;
-mod reads_closed;
-mod interp_closed_join;
-pub mod closed_arith;
+mod disclosure;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod driver;
 pub mod envelope_policy;
 pub mod interp;
-pub mod issuer_policy;
 pub mod interp_closed_group;
 mod interp_closed_group_plan;
+mod interp_closed_join;
 pub mod interp_closed_order;
+pub mod issuer_policy;
 pub mod lower;
 pub mod plan;
 pub mod plan_closed;
 pub mod presentation;
+mod reads_closed;
 pub mod request;
 pub mod statement;
 pub mod witness;
+pub mod witness_closed;
 
 /// Lane B's proof lifecycle primitive; lane E supplies the protocol adapter.
 pub mod method {

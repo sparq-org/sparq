@@ -422,7 +422,9 @@ fn signed_dataset_derives_each_issuer_from_its_authorized_identity_method_and_ke
     let predicate = SuiteEncoder
         .encode(&Term::NamedNode(NamedNode::new_unchecked(VERIFIED_ISSUER)))
         .unwrap();
-    let issuer_graph = SuiteEncoder.encode(&NamedNode::new_unchecked(VERIFIED_ISSUERS).into()).unwrap();
+    let issuer_graph = SuiteEncoder
+        .encode(&NamedNode::new_unchecked(VERIFIED_ISSUERS).into())
+        .unwrap();
     for (i, member) in trust.iter().enumerate() {
         let graph = sparq_zk_query::credential::credential_graph([7; 32], i as u32).unwrap();
         let issuer = SuiteEncoder

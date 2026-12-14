@@ -383,7 +383,8 @@ pub fn assemble_dataset(
     }
     let predicate =
         SuiteEncoder.encode(&oxrdf::NamedNode::new_unchecked(VERIFIED_ISSUER).into())?;
-    let issuer_graph = SuiteEncoder.encode(&oxrdf::NamedNode::new_unchecked(VERIFIED_ISSUERS).into())?;
+    let issuer_graph =
+        SuiteEncoder.encode(&oxrdf::NamedNode::new_unchecked(VERIFIED_ISSUERS).into())?;
     let mut quads = vec![];
     let mut counts = vec![];
     for (i, (credential, issuer)) in credentials.iter().zip(issuers).enumerate() {

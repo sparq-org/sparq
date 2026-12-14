@@ -1,9 +1,9 @@
 //! Credential profile and generated-runner contract controls.
 
 mod closed_native;
-mod support;
 #[path = "support/fixture.rs"]
 mod fixtures;
+mod support;
 use sparq_zk_query::credential_graphs::evaluate_cells as evaluate;
 use sparq_zk_query::{
     capacity::Bounds,
@@ -448,19 +448,37 @@ fn compact_profile_credential_executes() {
     let witness =
         witness_closed::prover_toml(&p, &credentials, &trace, [7; 32], [3; 32], issuer_root())
             .unwrap();
-    execute_bounded(&gate, temp.path(), &pkg.name, &witness, "compact_authenticated").unwrap();
+    execute_bounded(
+        &gate,
+        temp.path(),
+        &pkg.name,
+        &witness,
+        "compact_authenticated",
+    )
+    .unwrap();
     let raw_line = witness
         .lines()
         .find(|line| line.starts_with("credential_0 = "))
         .unwrap();
-    for (field, label) in [("subject", "nonliteral position"),("predicate", "predicate kind")] {
-        let start = raw_line.find(&format!("{field} = {{")).expect("resource digest opening");
+    for (field, label) in [
+        ("subject", "nonliteral position"),
+        ("predicate", "predicate kind"),
+    ] {
+        let start = raw_line
+            .find(&format!("{field} = {{"))
+            .expect("resource digest opening");
         let position = start + raw_line[start..].find("kind = 1").expect("resource kind");
         let mut raw = raw_line.to_owned();
         raw.replace_range(position..position + 8, "kind = 3");
         let changed = witness.replace(raw_line, &raw);
-        let error = execute_bounded(&gate, temp.path(), &pkg.name, &changed, "compact_wrong_position")
-            .unwrap_err();
+        let error = execute_bounded(
+            &gate,
+            temp.path(),
+            &pkg.name,
+            &changed,
+            "compact_wrong_position",
+        )
+        .unwrap_err();
         assert!(error.contains(label), "{error}");
     }
     let raw_key = |n| {
@@ -852,7 +870,14 @@ fn literal_families_are_plan_bound_and_cover_unused_rows() {
         )
         .unwrap()
     };
-    execute_bounded(&gate, temp.path(), &package.name, &render(&valid), "types_honest").unwrap();
+    execute_bounded(
+        &gate,
+        temp.path(),
+        &package.name,
+        &render(&valid),
+        "types_honest",
+    )
+    .unwrap();
     let error = execute_bounded(
         &gate,
         temp.path(),

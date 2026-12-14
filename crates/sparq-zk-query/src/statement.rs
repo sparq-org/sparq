@@ -662,7 +662,10 @@ mod literal_tests {
 
     #[test]
     fn noir_issuer_vocabulary_matches_the_suite() {
-        use crate::{credential::{VERIFIED_ISSUER, VERIFIED_ISSUERS}, interp::EncodeTerm};
+        use crate::{
+            credential::{VERIFIED_ISSUER, VERIFIED_ISSUERS},
+            interp::EncodeTerm,
+        };
         let source = include_str!("../../../zk/noir-query/core/src/ops_core_suite.nr");
         for (iri, constant) in [
             (VERIFIED_ISSUER, "VERIFIED_ISSUER_ENCODING"),
@@ -677,7 +680,10 @@ mod literal_tests {
                 .split_once(';')
                 .unwrap()
                 .0;
-            assert_eq!(field(expected).unwrap(), field_from_hex_str_strict(literal).unwrap());
+            assert_eq!(
+                field(expected).unwrap(),
+                field_from_hex_str_strict(literal).unwrap()
+            );
         }
     }
 

@@ -58,7 +58,10 @@ impl EnvelopeWitness {
             return Err(Error::Invalid("holder evidence coverage".into()));
         }
         if !plan.envelope_features().status
-            && self.credentials.iter().any(|slot| !slot.statuses.is_empty())
+            && self
+                .credentials
+                .iter()
+                .any(|slot| !slot.statuses.is_empty())
         {
             return Err(Error::Invalid("disabled status evidence".into()));
         }

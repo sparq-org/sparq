@@ -646,7 +646,11 @@ mod tests {
         ] {
             let plan = lower(
                 query,
-                Bounds { credentials: 1, quads_per_credential: 4, rows_per_table: 4 },
+                Bounds {
+                    credentials: 1,
+                    quads_per_credential: 4,
+                    rows_per_table: 4,
+                },
             )
             .unwrap();
             let trace = interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();

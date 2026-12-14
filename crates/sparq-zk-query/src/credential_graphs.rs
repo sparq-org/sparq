@@ -353,7 +353,8 @@ pub fn evaluate_cells_for_request(
         .then(|| SuiteEncoder.encode(&oxrdf::NamedNode::new_unchecked(VERIFIED_ISSUERS).into()))
         .transpose()?;
     let issuer_property = SuiteEncoder.encode(&oxrdf::NamedNode::new_unchecked(ISSUER).into())?;
-    let predicate = SuiteEncoder.encode(&oxrdf::NamedNode::new_unchecked(VERIFIED_ISSUER).into())?;
+    let predicate =
+        SuiteEncoder.encode(&oxrdf::NamedNode::new_unchecked(VERIFIED_ISSUER).into())?;
     for (i, c) in credentials.iter().enumerate() {
         counts.push(c.quads.len());
         let graph = crate::credential::credential_graph(digest, i as u32)?;
@@ -380,8 +381,16 @@ pub fn evaluate_cells_for_request(
             quads.push([graph, predicate, issuer, issuer_graph]);
         }
     }
-    let dataset = Dataset { quads, counts, graph_request: Some(digest), issuer_graph };
-    check_trace(plan, crate::interp::evaluate_dataset(plan, &dataset, encoder)?)
+    let dataset = Dataset {
+        quads,
+        counts,
+        graph_request: Some(digest),
+        issuer_graph,
+    };
+    check_trace(
+        plan,
+        crate::interp::evaluate_dataset(plan, &dataset, encoder)?,
+    )
 }
 /// Evaluate authenticated credentials under the verifier-owned graph policy.
 pub fn evaluate(plan: &Plan, credentials: &[Credential]) -> Result<crate::interp::Trace, Error> {
