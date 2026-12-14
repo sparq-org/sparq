@@ -48,7 +48,7 @@ run it with `cargo test -p sparq-zk-query --features ordered-json`.
 `SPARQ_NOIR_QUERY_SEED` optionally seeds the interpreter differential test; unset, it replays fixed regression seeds. It affects test inputs only.
 
 `method::Compiler` provides `prepare`, `prove` and `verify`. Choose an artifact root outside a Nargo workspace;
-`with_crs_path` selects a writable CRS cache. Driver, pin guard and challenge-store contracts are shared.
+`with_crs_path` selects a writable CRS cache. Set `SPARQ_BB_PROVER` to a [trusted local prover](../../zk/gpu/README.md) for native proof generation only. It defaults to unset. Keep stock bb on PATH for keys and verification.
 Keys are cached by plan hash and trusted source. The holder checks the key before reading private inputs.
 
 `Request::new_authenticated` stores the key, issuer-set root, protocol request and bounds.

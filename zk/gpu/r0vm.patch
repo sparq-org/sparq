@@ -1,0 +1,41 @@
+diff --git a/risc0/zkp/src/hal/cpu.rs b/risc0/zkp/src/hal/cpu.rs
+index b549e5a..bd7cf0c 100644
+--- a/risc0/zkp/src/hal/cpu.rs
++++ b/risc0/zkp/src/hal/cpu.rs
+@@ -558,4 +558,26 @@ impl<F: Field> Hal for CpuHal<F> {
+         assert_eq!(matrix.size(), col_size * row_size);
+         let mut output = output.as_slice_mut();
++        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
++        if self.suite.name == "poseidon2"
++            && std::env::var_os("SPARQ_R0VM_METAL").as_deref() == Some(std::ffi::OsStr::new("1"))
++        {
++            use risc0_core::field::baby_bear::BabyBearElem;
++            use super::metal::MetalHalPoseidon2;
++            // Only this concrete field and hash have the same device representation.
++            let values = (matrix as &dyn std::any::Any)
++                .downcast_ref::<CpuBuffer<BabyBearElem>>()
++                .expect("expected BabyBear matrix")
++                .as_slice();
++            let hal = MetalHalPoseidon2::new();
++            let src = hal.copy_from_elem("matrix", &values);
++            let dst = hal.alloc_digest("rows", row_size);
++            hal.hash_rows(&dst, &src);
++            dst.view(|rows| output.copy_from_slice(rows));
++            static METAL: std::sync::Once = std::sync::Once::new();
++            METAL.call_once(|| eprintln!("sparq-hash-rows=metal"));
++            return;
++        }
++        static CPU: std::sync::Once = std::sync::Once::new();
++        CPU.call_once(|| eprintln!("sparq-hash-rows=cpu"));
+         let matrix = &*matrix.as_slice();
+         let hashfn = self.suite.hashfn.as_ref();
+diff --git a/risc0/zkp/src/hal/cuda.rs b/risc0/zkp/src/hal/cuda.rs
+index fde92ef..f9d735f 100644
+--- a/risc0/zkp/src/hal/cuda.rs
++++ b/risc0/zkp/src/hal/cuda.rs
+@@ -970,3 +970,5 @@ impl<CH: CudaHash + ?Sized> Hal for CudaHal<CH> {
+     fn hash_rows(&self, output: &Self::Buffer<Digest>, matrix: &Self::Buffer<Self::Elem>) {
+         self.hash.as_ref().unwrap().hash_rows(output, matrix);
++        static CUDA: std::sync::Once = std::sync::Once::new();
++        CUDA.call_once(|| eprintln!("sparq-hash-rows=cuda"));
+     }

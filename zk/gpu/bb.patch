@@ -1,0 +1,92 @@
+diff --git a/barretenberg/cpp/CMakeLists.txt b/barretenberg/cpp/CMakeLists.txt
+index a25b022c..60927593 100644
+--- a/barretenberg/cpp/CMakeLists.txt
++++ b/barretenberg/cpp/CMakeLists.txt
+@@ -234,2 +234,14 @@ if(SYNTAX_ONLY)
+   set(CMAKE_C_ARCHIVE_FINISH "touch <TARGET>")
+ endif()
++
++if(BB_LITE)
++    # The native msgpack entry in this release still references IPC.
++    target_link_libraries(bb PRIVATE ipc)
++endif()
++target_link_libraries(bb PRIVATE "${SPARQ_OBJECT}")
++if(SPARQ_DEVICE STREQUAL "cuda")
++    find_package(CUDAToolkit 12 REQUIRED)
++    target_link_libraries(bb PRIVATE CUDA::cudart)
++elseif(SPARQ_DEVICE STREQUAL "metal")
++    target_link_libraries(bb PRIVATE "-framework Metal" "-framework Foundation" objc)
++endif()
+diff --git a/barretenberg/cpp/src/CMakeLists.txt b/barretenberg/cpp/src/CMakeLists.txt
+index e140ca0a..1f9f9b81 100644
+--- a/barretenberg/cpp/src/CMakeLists.txt
++++ b/barretenberg/cpp/src/CMakeLists.txt
+@@ -128,4 +128,6 @@ if(NOT FUZZING AND NOT WASM AND NOT BB_LITE)
+     add_subdirectory(barretenberg/ipc)
+     add_subdirectory(barretenberg/nodejs_module)
++elseif(BB_LITE)
++    add_subdirectory(barretenberg/ipc)
+ endif()
+
+diff --git a/barretenberg/cpp/src/barretenberg/bb/main.cpp b/barretenberg/cpp/src/barretenberg/bb/main.cpp
+index 54d1a8d6..acfb0052 100644
+--- a/barretenberg/cpp/src/barretenberg/bb/main.cpp
++++ b/barretenberg/cpp/src/barretenberg/bb/main.cpp
+@@ -1,6 +1,17 @@
+ #include "barretenberg/bb/cli.hpp"
+
++#include <string_view>
++namespace sparq_gpu {
++extern bool proving;
++int test();
++}
++
+ int main(int argc, char* argv[])
+ {
++    if (argc > 1) {
++        std::string_view command(argv[1]);
++        if (command == "--msm-test") return sparq_gpu::test();
++        sparq_gpu::proving = command == "prove";
++    }
+     return bb::parse_and_run_cli_command(argc, argv);
+ }
+diff --git a/barretenberg/cpp/src/barretenberg/common/version.cpp b/barretenberg/cpp/src/barretenberg/common/version.cpp
+index d4f1dc72..2e78341e 100644
+--- a/barretenberg/cpp/src/barretenberg/common/version.cpp
++++ b/barretenberg/cpp/src/barretenberg/common/version.cpp
+@@ -8,4 +8,4 @@ namespace bb {
+ // Format: "BARRETENBERG_VERSION_SENTINEL" followed by version space "00000000.00000000.00000000"
+ // The inject_version script writes the version starting at the offset after the sentinel.
+-const char* const BB_VERSION_PLACEHOLDER = "BARRETENBERG_VERSION_SENTINEL00000000.00000000.00000000";
++const char* const BB_VERSION_PLACEHOLDER = "BARRETENBERG_VERSION_SENTINEL5.0.0-nightly.20260324";
+ } // namespace bb
+diff --git a/barretenberg/cpp/src/barretenberg/ecc/scalar_multiplication/scalar_multiplication.cpp b/barretenberg/cpp/src/barretenberg/ecc/scalar_multiplication/scalar_multiplication.cpp
+index b320789e..e59195f0 100644
+--- a/barretenberg/cpp/src/barretenberg/ecc/scalar_multiplication/scalar_multiplication.cpp
++++ b/barretenberg/cpp/src/barretenberg/ecc/scalar_multiplication/scalar_multiplication.cpp
+@@ -19,4 +19,5 @@
+ #include "barretenberg/common/mem.hpp"
+ #include "barretenberg/numeric/bitop/get_msb.hpp"
++#include "msm.hpp"
+
+ namespace bb::scalar_multiplication {
+@@ -442,4 +443,19 @@ std::vector<typename Curve::AffineElement> MSM<Curve>::batch_multi_scalar_mul(
+     BB_ASSERT_EQ(points.size(), scalars.size());
+     const size_t num_msms = points.size();
++    if constexpr (std::is_same_v<Curve, curve::BN254>) {
++        if (sparq_gpu::proving && !handle_edge_cases &&
++            std::any_of(scalars.begin(), scalars.end(), [](auto s) { return s.size() >= sparq_gpu::threshold; })) {
++            std::vector<AffineElement> out;
++            for (size_t i = 0; i < num_msms; ++i) {
++                BB_ASSERT_GTE(points[i].size(), scalars[i].size());
++                if (scalars[i].size() >= sparq_gpu::threshold) {
++                    out.push_back(sparq_gpu::msm(points[i], scalars[i]));
++                } else {
++                    out.push_back(batch_multi_scalar_mul(points.subspan(i, 1), scalars.subspan(i, 1), true)[0]);
++                }
++            }
++            return out;
++        }
++    }
+
+     std::vector<std::vector<uint32_t>> msm_scalar_indices;
