@@ -56,6 +56,13 @@ evidence hooks on the trait alone do not implement the protocol checks.
 - `FullDisclosure` and `ZkVm::new` read `Wallet::ed25519`. Use `sign_ed25519` on
   RDF triples with a `sparq_vc::SigningKey`. Only the default graph is available
   to the guest. `ZkVm::development()` discloses the full witness for native replay.
+- For the draft `mldsa44-rdfc-2024`, issue with
+  `sign_mldsa44(&triples, method, &key)?` using a `sparq_vc::MlDsa44SigningKey`.
+  Store the split credential in `Wallet::mldsa44`. Authorize its issuer and
+  method with `Key::MlDsa44(Box::new(key.verifying_key()))`. Offer
+  `FullDisclosureMlDsa44` or use `.with_suite(VmSuite::Mldsa44Rdfc2024)`
+  for receipts and replay. The V5 journal names the suite. Approve a new guest
+  pin for this journal format. These methods use bearer credentials.
 - For P-256 `ecdsa-rdfc-2019`, put `sign_p256(&triples, method, &key)?` in
   `Wallet::ecdsa` and pin the compressed SEC1 bytes with `Key::P256Rdfc`.
   Offer `FullDisclosureEcdsa` or configure the receipt or replay adapter with

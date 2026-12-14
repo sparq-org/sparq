@@ -41,7 +41,7 @@
 //! under this one, and there is deliberately no legacy fallback — re-sign them.
 //!
 //! Only the typed subset `ProofConfig` carries is represented (type,
-//! cryptosuite, verificationMethod, proofPurpose, created, domain, challenge);
+//! cryptosuite, verificationMethod, proofPurpose, created, expires, domain, challenge);
 //! any other proof option or `@context` a JSON-LD proof may carry is not
 //! preserved.
 //!
@@ -152,6 +152,8 @@ pub struct ProofConfig {
     /// Must be an XSD 1.1 `xsd:dateTime` lexical form (year zero, negative years,
     /// `24:00:00`, and an absent timezone are allowed). Hashed exactly as given.
     pub created: Option<String>,
+    /// Optional proof expiration (`sec:expiration`). Signed verbatim without a clock check.
+    pub expires: Option<String>,
     /// An optional domain the proof is bound to (`sec:domain`).
     pub domain: Option<String>,
     /// An optional challenge nonce (`sec:challenge`) — a verifier-supplied
@@ -167,6 +169,7 @@ impl ProofConfig {
             verification_method: verification_method.into(),
             proof_purpose: "assertionMethod".to_string(),
             created: None,
+            expires: None,
             domain: None,
             challenge: None,
         }
@@ -175,6 +178,12 @@ impl ProofConfig {
     /// Set the `xsd:dateTime` `created` time.
     pub fn with_created(mut self, created: impl Into<String>) -> ProofConfig {
         self.created = Some(created.into());
+        self
+    }
+
+    /// Set the signed XSD dateTime `expires` option.
+    pub fn with_expires(mut self, expires: impl Into<String>) -> ProofConfig {
+        self.expires = Some(expires.into());
         self
     }
 
@@ -425,7 +434,7 @@ pub fn verify_graph<R: DidResolver>(
 }
 
 /// Checks the proof's type and cryptosuite, then validates its proof options.
-fn check_proof<'a>(
+pub(crate) fn check_proof<'a>(
     proof: &'a DataIntegrityProof,
     suite: &str,
 ) -> Result<CheckedProofConfig<'a>, VcError> {
@@ -577,7 +586,7 @@ fn hash_data_from_canonical<D: Digest>(
 /// Takes only a [`CheckedProofConfig`]: the two option IRIs come pre-parsed from
 /// the validation seam, and `pred` is applied to fixed vocabulary terms only —
 /// never to caller input. zkp-14.3
-fn proof_config_triples(checked: &CheckedProofConfig<'_>, suite: &str) -> Vec<Triple> {
+pub(crate) fn proof_config_triples(checked: &CheckedProofConfig<'_>, suite: &str) -> Vec<Triple> {
     let config = checked.config;
     let subject = || NamedOrBlankNode::BlankNode(oxrdf::BlankNode::new_unchecked("proof"));
     let pred = |local: &str| NamedNode::new_unchecked(format!("{}{}", SEC, local));
@@ -614,13 +623,16 @@ fn proof_config_triples(checked: &CheckedProofConfig<'_>, suite: &str) -> Vec<Tr
             Term::NamedNode(checked.proof_purpose.clone()),
         ),
     ];
-    if let Some(created) = &config.created {
-        // dcterms:created "…"^^xsd:dateTime
+    for (property, time) in [
+        (NamedNode::new_unchecked(DCTERMS_CREATED), &config.created),
+        (pred("expiration"), &config.expires),
+    ] {
+        let Some(time) = time else { continue };
         t.push(Triple::new(
             subject(),
-            NamedNode::new_unchecked(DCTERMS_CREATED),
+            property,
             Term::Literal(Literal::new_typed_literal(
-                created.clone(),
+                time.clone(),
                 NamedNode::new_unchecked(XSD_DATETIME),
             )),
         ));

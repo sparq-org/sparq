@@ -1,8 +1,9 @@
-//! # `did.rs` — standard Ed25519 `did:key` / `did:web` resolution
+//! # `did.rs` — offline Multikey and Ed25519 `did:web` resolution
 //!
 //! Resolves a W3C [`did:key`]/[`did:web`] DID (or a fragment-bearing
 //! `verificationMethod` IRI) to a **standard Ed25519** [`VerifyingKey`] — the key
 //! the `eddsa-rdfc-2022` cryptosuite checks signatures against.
+//! [`MlDsa44Resolver::resolve_mldsa44`] separately resolves ML-DSA-44 `did:key` IRIs.
 //!
 //! [`did:key`]: https://w3c-ccg.github.io/did-method-key/
 //! [`did:web`]: https://w3c-ccg.github.io/did-method-web/
@@ -12,7 +13,7 @@
 //! `sparq-trust::did` resolves to a **Baby-JubJub** key under a *sparq-private*
 //! multicodec, because the ZK estate's issuer signature is Schnorr-over-Baby-JubJub
 //! and it explicitly **rejects** the standard Ed25519 `z6Mk…` form. This module is
-//! the opposite: it is the **W3C-interoperable** resolver, so it accepts exactly
+//! the opposite: it is the **W3C-interoperable** resolver. Its [`DidResolver`] implementation accepts exactly
 //! the standard Ed25519 multicodec (`0xed01`, the `z6Mk…` form) and rejects
 //! everything else. The two coexist; they serve the two distinct trust models
 //! (vetted-interop here, custom-ZK there).
@@ -96,7 +97,7 @@ impl std::fmt::Display for DidError {
         match self {
             DidError::Malformed(s) => write!(f, "malformed DID: {}", s),
             DidError::UnsupportedMethod(m) => write!(f, "unsupported DID method: {}", m),
-            DidError::BadKeyMaterial(s) => write!(f, "bad Ed25519 key material: {}", s),
+            DidError::BadKeyMaterial(s) => write!(f, "bad key material: {}", s),
             DidError::FetchFailed(e) => write!(f, "did:web document fetch failed: {}", e),
             DidError::NoIssuerKey(s) => write!(f, "no usable Ed25519 verification method: {}", s),
         }
@@ -118,11 +119,57 @@ pub trait DidResolver {
     }
 }
 
-/// The offline `did:key` resolver: decode the multibase/multicodec key material in
-/// the DID identifier to an Ed25519 [`VerifyingKey`]. No network, no document — the
-/// DID *is* the key. Only the standard Ed25519 multicodec (`0xed01`, the `z6Mk…`
-/// form) is accepted; any other codec fails closed with [`DidError::BadKeyMaterial`].
+/// Resolve an ML-DSA-44 verification method to the raw public key.
+/// Implement this for a verifier-owned key table or use [`DidKeyResolver`] offline.
+pub trait MlDsa44Resolver {
+    /// Resolve the complete verification method IRI, including any fragment.
+    fn resolve_mldsa44(&self, method: &str) -> Result<[u8; crate::mldsa::KEY_BYTES], DidError>;
+}
+
+/// Self-certifying offline `did:key` resolver. [`DidResolver`] requires Ed25519
+/// and [`MlDsa44Resolver`] requires the FPWD ML-DSA-44 Multikey.
 pub struct DidKeyResolver;
+
+/// Encode the FPWD ML-DSA-44 Multikey (varint 0x1210 followed by the raw key).
+pub fn mldsa44_multikey(key: &[u8; crate::mldsa::KEY_BYTES]) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let bytes = [&[0x90, 0x24][..], key].concat();
+    format!("u{}", URL_SAFE_NO_PAD.encode(bytes))
+}
+
+/// Decode only the FPWD base64url Multikey with the ML-DSA-44 codec and size.
+pub fn decode_mldsa44_multikey(value: &str) -> Result<[u8; crate::mldsa::KEY_BYTES], DidError> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    let bad = || DidError::BadKeyMaterial("invalid ML-DSA-44 Multikey".into());
+    let mut bytes = [0; 2 + crate::mldsa::KEY_BYTES];
+    let len = URL_SAFE_NO_PAD
+        .decode_slice(value.strip_prefix('u').ok_or_else(bad)?, &mut bytes)
+        .map_err(|_| bad())?;
+    bytes[..len]
+        .strip_prefix(&[0x90, 0x24])
+        .ok_or_else(bad)?
+        .try_into()
+        .map_err(|_| bad())
+}
+
+impl MlDsa44Resolver for DidKeyResolver {
+    /// Resolve the FPWD bare `did:key` or its matching Multikey fragment offline.
+    fn resolve_mldsa44(&self, method: &str) -> Result<[u8; crate::mldsa::KEY_BYTES], DidError> {
+        let did = Did::parse(method).ok_or_else(|| DidError::Malformed(method.into()))?;
+        if did.method != "key" {
+            return Err(DidError::UnsupportedMethod(did.method));
+        }
+        if method
+            .split_once('#')
+            .is_some_and(|(_, id)| id != did.method_specific_id)
+        {
+            return Err(DidError::BadKeyMaterial(
+                "mismatched did:key fragment".into(),
+            ));
+        }
+        decode_mldsa44_multikey(&did.method_specific_id)
+    }
+}
 
 impl DidResolver for DidKeyResolver {
     fn resolve(&self, did: &Did) -> Result<VerifyingKey, DidError> {

@@ -22,7 +22,7 @@
 //! VC JSON-LD document
 //!    ├─ split           → unsecured document | proof
 //!    ├─ proof config    = proof − proofValue, @context ← document.@context   (DI §3.2.2)
-//!    ├─ multibase       → proofValue (`z`, base58-btc) → raw signature bytes
+//!    ├─ multibase       → proofValue (`z` or `u` by suite) → raw signature bytes
 //!    ├─ expand (oxjsonld, caller-supplied contexts, NO network) → RDF triples
 //!    └─ verify_source_proof_by_token(credential, proof_config, cryptosuite, pk, sig)
 //! ```
@@ -51,14 +51,14 @@
 //!   covers. (Strip/normalise such a document before calling.)
 //! - **One `proof`.** A `proof` array (proof sets / chains) is refused; the bridge
 //!   verifies a single Data-Integrity proof.
-//! - **`z` multibase only.** `proofValue` must be base58-btc, which is what
-//!   `eddsa-rdfc-2022` and `ecdsa-rdfc-2019` specify. Any other multibase prefix
-//!   is refused rather than guessed at.
+//! - `mldsa44-rdfc-2024` requires unpadded base64url Multibase (`u`).
+//!   Ed25519 and ECDSA require base58btc (`z`).
 //! - **No `did:` resolution.** As in [`crate::vc_bridge`], the caller supplies the
 //!   *resolved* issuer key bytes. `proof.verificationMethod` is returned verbatim
 //!   in the [`VcEnvelope`] so the caller can check it names the key it resolved —
 //!   this module does **not** check that binding for you.
-//! - **`proof.type` is not pre-checked**, deliberately. It is *covered* by the
+//! - The FPWD requires literal `DataIntegrityProof`. For the other suites,
+//!   `proof.type` is checked after expansion. It is *covered* by the
 //!   signature: `type` expands into the proof configuration's RDF, so altering it
 //!   changes `proofConfigHash` and verification fails. Re-checking the string
 //!   before expansion would add a second, weaker copy of a check the hash already
@@ -114,7 +114,7 @@ pub struct VcEnvelope {
 ///
 /// Every failure is a fail-closed `Err`, never a panic: malformed JSON, a missing
 /// or non-object `proof`, a `proof` array, a missing `cryptosuite` /
-/// `verificationMethod` / `proofValue`, a non-`z` multibase, an unavailable
+/// `verificationMethod` / `proofValue`, an incorrect multibase, an unavailable
 /// `@context`, or an expansion that escapes the default graph.
 ///
 /// Use this when you want the pieces (e.g. to re-commit via
@@ -176,7 +176,17 @@ pub fn parse_vc_json(
             ))
         }
     };
-    let signature = decode_multibase_base58btc(&proof_value)?;
+    let signature = if cryptosuite == sparq_vc::MLDSA44_RDFC_2024 {
+        if required_string(&proof, "type")? != sparq_vc::PROOF_TYPE {
+            return Err(VcBridgeError::MalformedVcJson(
+                "expected DataIntegrityProof".into(),
+            ));
+        }
+        sparq_vc::decode_mldsa44_proof_value(&proof_value)
+            .map_err(|err| VcBridgeError::MalformedVcJson(err.to_string()))?
+    } else {
+        decode_multibase_base58btc(&proof_value)?
+    };
 
     // 3. DI §3.2.2 step 4: the proof configuration takes the *document's*
     //    `@context`, replacing whatever the proof node carried. Without this the
@@ -207,11 +217,12 @@ pub fn parse_vc_json(
 /// same fail-closed RDF-native verification the bridge has always done, reached
 /// from a JSON envelope instead of from triples. In particular the
 /// `ecdsa-rdfc-2019` curve profile (P-256/SHA-256 vs P-384/SHA-384) is still
-/// resolved from `issuer_pk`. After expansion, an optional `dcterms:created`
-/// must be a single valid `xsd:dateTime`. Its signed spelling is preserved.
+/// resolved from `issuer_pk`. After expansion, optional `dcterms:created` and
+/// `sec:expiration` each require a single valid `xsd:dateTime`. Their signed
+/// spelling is preserved.
 ///
-/// `issuer_pk` is the **already-resolved** verification key (Ed25519 32B; ECDSA
-/// SEC1). Check [`VcEnvelope::verification_method`] on the returned envelope names
+/// `issuer_pk` is the **already-resolved** verification key (Ed25519 32B,
+/// ML-DSA-44 1312B or ECDSA SEC1). Check [`VcEnvelope::verification_method`] on the returned envelope names
 /// the key you resolved — this function does not, and a proof that verifies under
 /// a key you chose says nothing about the issuer you *expected*.
 ///
@@ -251,7 +262,7 @@ fn required_string(proof: &Map<String, Value>, key: &str) -> Result<String, VcBr
 }
 
 /// Decode a multibase `proofValue`. Only `z` (base58-btc) is accepted — the
-/// encoding both in-scope `rdfc` suites specify. Any other prefix is refused
+/// encoding the Ed25519 and ECDSA suites specify. Any other prefix is refused
 /// rather than guessed at, because guessing an alphabet silently changes the
 /// signature bytes.
 fn decode_multibase_base58btc(proof_value: &str) -> Result<Vec<u8>, VcBridgeError> {
@@ -261,7 +272,7 @@ fn decode_multibase_base58btc(proof_value: &str) -> Result<Vec<u8>, VcBridgeErro
         Some(other) => {
             return Err(VcBridgeError::MalformedVcJson(format!(
                 "`proof.proofValue` uses multibase prefix {:?}; only `z` (base58-btc) is \
-                 implemented for the `rdfc` suites",
+                 implemented for this suite",
                 other
             )))
         }
@@ -461,6 +472,54 @@ mod tests {
         assert_eq!(
             ingested.registry_entry().source_cryptosuite.as_deref(),
             Some("eddsa-rdfc-2022")
+        );
+    }
+
+    #[test]
+    fn mldsa44_json_binds_the_suite_key_and_registry_entry() {
+        use sparq_vc::{sign_mldsa44, MlDsa44SigningKey, ProofConfig};
+        let suite = VcCryptosuite::Mldsa44Rdfc2024;
+        let sk = MlDsa44SigningKey::from_seed(&[21; 32]);
+        let key = sk.verifying_key();
+        let draft = parse_vc_json(&vc_json(CONTEXT, "eddsa-rdfc-2022", "z1"), &[]).unwrap();
+        let config =
+            ProofConfig::new(draft.verification_method).with_created("2023-02-24T23:36:38Z");
+        let proof = sign_mldsa44(&draft.credential, &sk, &config).unwrap();
+        let json = vc_json(CONTEXT, "mldsa44-rdfc-2024", &proof.proof_value);
+        let env = verify_vc_json(&json, &[], &key).unwrap();
+        let ingested = ingest_verified_vc(
+            NamedNode::new("urn:vc:example").unwrap(),
+            &env.credential,
+            &env.proof_config,
+            suite,
+            &key,
+            &env.signature,
+            salt_from_bytes(&[5; 32]),
+        )
+        .unwrap();
+        assert_eq!(
+            ingested.registry_entry().source_cryptosuite.as_deref(),
+            Some("mldsa44-rdfc-2024")
+        );
+        let mut other = key;
+        other[0] ^= 1;
+        assert!(matches!(
+            verify_vc_json(&json, &[], &other),
+            Err(VcBridgeError::VerificationFailed)
+        ));
+        assert!(matches!(
+            verify_vc_json(&json, &[], &key[1..]),
+            Err(VcBridgeError::MalformedPublicKey)
+        ));
+        assert!(verify_vc_json(&json.replace("School", "College"), &[], &key).is_err());
+        assert!(verify_vc_json(
+            &json.replace(&proof.proof_value, &multibase_z(&env.signature)),
+            &[],
+            &key
+        )
+        .is_err());
+        assert!(
+            verify_vc_json(&json.replace(suite.token(), "eddsa-rdfc-2022"), &[], &key).is_err()
         );
     }
 

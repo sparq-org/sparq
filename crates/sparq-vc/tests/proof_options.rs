@@ -562,3 +562,30 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn mldsa44_bad_expiration_precedes_canonicalization_and_resolution() {
+    use sparq_vc::{
+        sign_mldsa44, sign_mldsa44_graph, verify_mldsa44, verify_mldsa44_graph, MlDsa44SigningKey,
+    };
+    let key = MlDsa44SigningKey::from_seed(&[4; 32]);
+    let graph = Graph::load_str(NT, "ntriples").unwrap();
+    let mut proof = sign_mldsa44(&triples(), &key, &ProofConfig::new("urn:method")).unwrap();
+    for time in INVALID_CREATED {
+        proof.config.expires = Some((*time).into());
+        let expected = proof.config.validate().unwrap_err();
+        assert!(matches!(&expected, ProofOptionError::Expires { value, .. } if value == time));
+        for error in [
+            invalid_option(sign_mldsa44(&uncanonicalizable(), &key, &proof.config)),
+            invalid_option(sign_mldsa44_graph(&graph, &key, &proof.config)),
+            invalid_option(verify_mldsa44(
+                &uncanonicalizable(),
+                &proof,
+                &DidKeyResolver,
+            )),
+            invalid_option(verify_mldsa44_graph(&graph, &proof, &DidKeyResolver)),
+        ] {
+            assert_eq!(error, expected);
+        }
+    }
+}

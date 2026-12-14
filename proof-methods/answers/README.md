@@ -41,11 +41,16 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 | IRI suffix | Rust adapter | Cryptosuites | Mode and evidence |
 |---|---|---|---|
 | `noir-query:v1` | `Circuit::prepare` | `schnorr-poseidon2-merkle-2026` | Hidden or revealed, pinned query key and plan |
-| `risc0-authenticated-rdf:v5` | `ZkVm::new` | `eddsa-rdfc-2022`, `ecdsa-rdfc-2019` (P-256), `eddsa-sha256-merkle-2026` | Hidden, pinned image and succinct receipt, default graph only |
-| `full-disclosure:v1` | `FullDisclosure`, `FullDisclosureEcdsa` | `eddsa-rdfc-2022`, `ecdsa-rdfc-2019` (P-256) | Disclosed, complete credentials |
+| `risc0-authenticated-rdf:v5` | `ZkVm::new` | `eddsa-rdfc-2022`, `mldsa44-rdfc-2024`, `ecdsa-rdfc-2019` (P-256), `eddsa-sha256-merkle-2026` | Hidden, pinned image and succinct receipt, default graph only |
+| `full-disclosure:v1` | `FullDisclosure`, `FullDisclosureMlDsa44`, `FullDisclosureEcdsa` | `eddsa-rdfc-2022`, `mldsa44-rdfc-2024`, `ecdsa-rdfc-2019` (P-256) | Disclosed, complete credentials |
 | `selective-disclosure:v1` | `SelectiveDisclosure`, `SelectiveDisclosureBbs` | `ecdsa-sd-2023`, `bbs-2023` (baseline) | Disclosed, authenticated subset |
 | `zkrdf:v1` | `ZkRdf` | `zkrdf-bbs-sha256-v1` only | Disclosed, BBS view with hidden terms and range proofs |
 | `development-replay:v5` | `ZkVm::development` | Same as the V5 receipt method | Disclosed, native replay with the entire witness, no receipt |
+
+For ML-DSA-44, use `sign_mldsa44`, `Wallet::mldsa44` and the issuer's
+`Key::MlDsa44`. Choose `VmSuite::Mldsa44Rdfc2024` for the authenticated guest.
+The guest verifies signatures in hidden mode and journals the suite identifier.
+The holder is a bearer. The proof uses a succinct STARK without a wrapper.
 
 Each declaration pins one suite. The verifier can offer the same IRI for
 several suites. The local JSON presentation identifies the selected pair with

@@ -1,6 +1,7 @@
 // zkp-14.5: direct V5 guest execution; these are not receipts or proofs.
+// The separate ML-DSA-44 receipt test below also runs the succinct prover.
 // Rust guideline compliant 2026-02-21
-//! Every test is ignored and needs `RISC0_SERVER_PATH` naming the real local
+//! Live tests are ignored and need `RISC0_SERVER_PATH` naming the real local
 //! `r0vm`. Inputs go straight to the executor, bypassing every host precheck, so
 //! each rejection here is enforced by the guest image itself. A rejection counts
 //! only when one SDK error-chain entry equals the guest's own abort exactly, after
@@ -430,4 +431,231 @@ fn actual_authrdf_guest_checks_p256_inside_the_image() {
     ] {
         rejected(&bytes(&words(&bad)), artifact, AUTH_ABORT, label);
     }
+}
+
+// Solid target 1a. Only the relation writes the issuer graph.
+fn insurance(points: u8) -> auth::Witness {
+    use sparq_vc::{MlDsa44SigningKey, ProofConfig, decode_mldsa44_proof_value, sign_mldsa44};
+    let mut witness = fixture::witness(
+        include_str!(
+            "../../../../crates/sparq-zk-query/tests/fixtures/solid_paths/insurance-count.rq"
+        ),
+        DatasetAuthority::HolderDeclared,
+        NONCE,
+    );
+    let policy = &mut witness.request.policy;
+    policy.cryptosuite = auth::Cryptosuite::Mldsa44Rdfc2024;
+    policy.mapping = auth::Mapping::VerifiedIssuerGraphs;
+    policy.authorization.clear();
+    witness.dataset.credentials.clear();
+    let integer = |name: &str, value: u8| {
+        format!(
+            "<urn:subject> <urn:claim:{name}> \"{value}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
+        )
+    };
+    for (seed, role, claims) in [
+        (
+            1,
+            "licensing",
+            integer("licence.years", 5) + &integer("licence.points", points),
+        ),
+        (
+            2,
+            "claims-register",
+            integer("claims.five-year-count", 0)
+                + "<urn:subject> <urn:claim:claims.five-year-complete> \"true\"^^<http://www.w3.org/2001/XMLSchema#boolean> .\n",
+        ),
+    ] {
+        let issuer = format!("urn:fictional:insurance-quote:{role}");
+        let document = format!(
+            "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
+             <urn:vc> <https://www.w3.org/2018/credentials#issuer> <{issuer}> .\n{claims}"
+        );
+        let triples = oxttl::NTriplesParser::new()
+            .for_slice(document.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = MlDsa44SigningKey::from_seed(&[seed; 32]);
+        let method = format!("urn:method:{role}");
+        let proof = sign_mldsa44(&triples, &key, &ProofConfig::new(&method)).unwrap();
+        let config = proof.config.to_triples(&proof.cryptosuite).unwrap();
+        policy.authorization.push(auth::AuthorizedKey {
+            issuer,
+            verification_method: method,
+            public_key: key.verifying_key().to_vec(),
+        });
+        witness.dataset.credentials.push(SignedCredential {
+            document,
+            proof_config: sparq_canon::canonicalize_triples(&config)
+                .unwrap()
+                .to_nquads(),
+            signature: decode_mldsa44_proof_value(&proof.proof_value).unwrap(),
+        });
+    }
+    witness
+}
+
+fn check_insurance(witness: &auth::Witness, journal: &auth::Journal, value: bool) {
+    auth::bind_journal(journal, &witness.request).unwrap();
+    assert_eq!(journal.cryptosuite, "mldsa44-rdfc-2024");
+    assert!(journal.signed_messages.is_empty());
+    assert_eq!(
+        journal.result,
+        v3::CanonicalResult::Select {
+            variables: vec!["result".into()],
+            order: sparq_proved_evaluator_model::RowOrder::Bag,
+            rows: vec![vec![Some(format!(
+                "\"{value}\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
+            ))]],
+        }
+    );
+}
+
+#[test]
+fn mldsa44_solid_target_and_policy_controls() {
+    let witness = insurance(3);
+    let mut journal = auth::evaluate(&witness).unwrap();
+    check_insurance(&witness, &journal, true);
+    let negative = insurance(4);
+    check_insurance(&negative, &auth::evaluate(&negative).unwrap(), false);
+    let mut reordered = witness.clone();
+    reordered.dataset.credentials.reverse();
+    assert_eq!(auth::evaluate(&reordered).unwrap(), journal);
+    let mut changed = witness.request.clone();
+    changed.policy.mapping = auth::Mapping::ScopedCanonicalUnion;
+    assert!(auth::bind_journal(&journal, &changed).is_err());
+    assert!(sparq_proved_evaluator::authenticated_rdf::check_query_profile(&changed).is_err());
+    journal.cryptosuite = "eddsa-rdfc-2022".into();
+    assert!(auth::bind_journal(&journal, &witness.request).is_err());
+    let mut wrong = witness.clone();
+    wrong.request.policy.authorization[0].public_key[0] ^= 1;
+    assert!(auth::evaluate(&wrong).is_err());
+    let mut wrong_issuer = witness.clone();
+    wrong_issuer.request.policy.authorization[0].issuer = "urn:other".into();
+    assert!(auth::evaluate(&wrong_issuer).is_err());
+    let mut invalid = witness.clone();
+    invalid.dataset.credentials[1].signature[100] ^= 1;
+    assert!(auth::evaluate(&invalid).is_err());
+    invalid.dataset.credentials[1].signature.truncate(64);
+    assert!(auth::evaluate(&invalid).is_err());
+}
+
+// The CLI file transport requires no listener. Supply only the binary and the
+// typed witness. Verify the resulting receipt through the normal host API.
+#[test]
+#[ignore = "real succinct proof with RISC0_SERVER_PATH"]
+fn mldsa44_solid_succinct_receipt() {
+    use sparq_proved_evaluator::authenticated_rdf::verify_with_artifact;
+    use sparq_proved_evaluator::{AcceptedGuest, Presentation, embedded_authrdf_pin};
+    use std::{fs, process::Command};
+    assert!(std::env::var_os("RISC0_DEV_MODE").is_none());
+    let server = PathBuf::from(std::env::var_os("RISC0_SERVER_PATH").unwrap());
+    let artifact = embedded_authrdf_artifact();
+    let guest = AcceptedGuest::from_artifact(artifact.to_vec(), &embedded_authrdf_pin()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("authrdf.bin");
+    let input = dir.path().join("input");
+    let receipt = dir.path().join("receipt");
+    fs::write(&elf, artifact).unwrap();
+    let run = |witness: &auth::Witness| {
+        fs::write(&input, bytes(&words(witness))).unwrap();
+        let mut cmd = Command::new(&server);
+        cmd.arg("--elf")
+            .arg(&elf)
+            .arg("--initial-input")
+            .arg(&input)
+            .args(["--receipt-kind", "succinct", "--receipt"])
+            .arg(&receipt)
+            .env("RISC0_INFO", "1")
+            .env("RUST_LOG", "risc0_zkvm::host::server::session=info");
+        cmd
+    };
+    let witness = insurance(3);
+    let mut forged = witness.clone();
+    let credential = &mut forged.dataset.credentials[0];
+    credential.document = credential.document.replace("\"3\"", "\"4\"");
+    let failure = run(&forged).output().unwrap();
+    let error = String::from_utf8_lossy(&failure.stderr);
+    assert!(!failure.status.success() && !receipt.exists());
+    assert!(
+        error.lines().any(|line| line.trim().ends_with(AUTH_ABORT)),
+        "{error}"
+    );
+
+    let start = std::time::Instant::now();
+    assert!(run(&witness).status().unwrap().success());
+    eprintln!("succinct proving elapsed {:?}", start.elapsed());
+    let mut proof = Presentation {
+        receipt: bincode::deserialize(&fs::read(receipt).unwrap()).unwrap(),
+    };
+    let mut nonces = fixture::CountingNonces::default();
+    let journal = verify_with_artifact(&proof, &witness.request, &mut nonces, &guest).unwrap();
+    check_insurance(&witness, &journal, true);
+    assert_eq!(nonces.calls, 1);
+    assert!(verify_with_artifact(&proof, &witness.request, &mut nonces, &guest).is_err());
+
+    let mut nonces = fixture::CountingNonces::default();
+    let mut changed = witness.request.clone();
+    changed.policy.authorization[0].public_key[0] ^= 1;
+    assert!(verify_with_artifact(&proof, &changed, &mut nonces, &guest).is_err());
+    let mut altered = journal.clone();
+    altered.request_digest[0] ^= 1;
+    proof.receipt.journal.bytes = bytes(&words(&altered));
+    assert!(verify_with_artifact(&proof, &witness.request, &mut nonces, &guest).is_err());
+    let mut altered = journal;
+    altered.result = auth::evaluate(&insurance(4)).unwrap().result;
+    proof.receipt.journal.bytes = bytes(&words(&altered));
+    assert!(verify_with_artifact(&proof, &witness.request, &mut nonces, &guest).is_err());
+    assert_eq!(nonces.calls, 0);
+}
+
+#[test]
+fn mldsa44_draft_vector_hidden_and_open_issuers() {
+    use sparq_proved_evaluator::authenticated_rdf::OpenIssuerRequest;
+    use sparq_vc::{decode_mldsa44_proof_value, did::mldsa44_multikey};
+
+    let key = fixture::hex::<1312>(
+        include_str!("../../../../crates/sparq-vc/tests/fixtures/mldsa44/public.hex").trim_end(),
+    );
+    let mut issuer = auth::AuthorizedKey {
+        issuer: "did:key:zDnaegE6RR3atJtHKwTRTWHsJ3kNHqFwv7n9YjTgmU7TyfU76".into(),
+        verification_method: format!("did:key:{}", mldsa44_multikey(&key)),
+        public_key: key.to_vec(),
+    };
+    let mut witness = fixture::witness("ASK { ?s ?p ?o }", DatasetAuthority::HolderDeclared, NONCE);
+    witness.request.policy = auth::Policy::new(vec![issuer.clone()])
+        .with_cryptosuite(auth::Cryptosuite::Mldsa44Rdfc2024);
+    witness.dataset.credentials[0] = SignedCredential {
+        document: include_str!("../../../../crates/sparq-vc/tests/fixtures/mldsa44/document.nq")
+            .into(),
+        proof_config: include_str!("../../../../crates/sparq-vc/tests/fixtures/mldsa44/proof.nq")
+            .into(),
+        signature: decode_mldsa44_proof_value(
+            include_str!("../../../../crates/sparq-vc/tests/fixtures/mldsa44/signature.txt")
+                .trim_end(),
+        )
+        .unwrap(),
+    };
+    let journal = auth::evaluate(&witness).unwrap();
+    assert_eq!(journal.result, Expect::Ask(true).result());
+    assert!(journal.signed_messages.is_empty());
+
+    let open = OpenIssuerRequest {
+        query: witness.request.query,
+        authority: witness.request.authority,
+        evaluation: witness.request.policy.evaluation,
+        cryptosuite: auth::Cryptosuite::Mldsa44Rdfc2024,
+        nonce: NONCE,
+    };
+    witness.request = open.guest_request(std::slice::from_ref(&issuer)).unwrap();
+    let mut detached = [std::mem::take(
+        &mut witness.dataset.credentials[0].signature,
+    )];
+    let journal = auth::evaluate(&witness).unwrap();
+    auth::bind_journal(&journal, &witness.request).unwrap();
+    auth::check_revealed_signatures(&journal, &witness.request, &detached).unwrap();
+    detached[0][2419] ^= 1;
+    assert!(auth::check_revealed_signatures(&journal, &witness.request, &detached).is_err());
+    issuer.public_key.pop();
+    assert!(open.guest_request(&[issuer]).is_err());
 }

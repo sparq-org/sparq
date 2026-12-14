@@ -53,6 +53,23 @@ pub fn sign_ed25519(
     )
 }
 
+/// Issue an ML-DSA-44 credential for full disclosure or the V5 guest.
+pub fn sign_mldsa44(
+    doc: &[Triple],
+    method: &str,
+    key: &sparq_vc::MlDsa44SigningKey,
+) -> Outcome<SignedCredential> {
+    let proof = sparq_vc::sign_mldsa44(doc, key, &sparq_vc::ProofConfig::new(method))
+        .map_err(|_| Rejection::Credential)?;
+    let signature = sparq_vc::decode_mldsa44_proof_value(&proof.proof_value)
+        .map_err(|_| Rejection::Credential)?;
+    split(
+        doc,
+        &configuration(method, &proof.cryptosuite, None)?,
+        signature,
+    )
+}
+
 /// Issue a P-256 ecdsa-rdfc-2019 credential for full disclosure or the V5 guest.
 pub fn sign_p256(
     doc: &[Triple],
@@ -290,6 +307,7 @@ pub enum Reevaluation {
 
 // Keep the original unit-style adapters and the same method IRIs across suites.
 pub const FULL_DISCLOSURE: Reevaluation = Reevaluation::Full(VmSuite::EddsaRdfc2022);
+pub const FULL_DISCLOSURE_MLDSA44: Reevaluation = Reevaluation::Full(VmSuite::Mldsa44Rdfc2024);
 pub const FULL_DISCLOSURE_ECDSA: Reevaluation = Reevaluation::Full(VmSuite::EcdsaRdfc2019);
 pub const SELECTIVE_DISCLOSURE: Reevaluation = Reevaluation::Selective(SdCryptosuite::EcdsaSd2023);
 pub const SELECTIVE_DISCLOSURE_BBS: Reevaluation = Reevaluation::Selective(SdCryptosuite::Bbs2023);

@@ -27,11 +27,12 @@ encodings and APIs unchanged. It enables `graph-results` and an optional exact
 `DatasetAuthority` and a nonce. It also binds a verifier-owned table of 1–16
 `AuthorizedKey { issuer, verification_method, public_key }` entries. `Policy::new(table)`
 defaults to `Cryptosuite::EddsaRdfc2022`, hidden signatures and default V3 capacities.
-The mapping is `Mapping::ScopedCanonicalUnion`. Use `Policy::with_cryptosuite`
-to select `EcdsaRdfc2019` (hidden P-256) or `EddsaSha256Merkle2026` for the
+The default is `Mapping::ScopedCanonicalUnion`. Use `Policy::with_cryptosuite`
+to select `Mldsa44Rdfc2024`, `EcdsaRdfc2019` (hidden P-256) or `EddsaSha256Merkle2026` for the
 whole table. The [VCQ adapter](vcq-authenticated-rdf-adapter.md#policy-binding)
-accepts only hidden Ed25519 RDFC with listed keys. Table IRIs must be absolute
-and at most 512 bytes. Verification methods must be unique. Ed25519 points
+accepts hidden Ed25519 or ML-DSA-44 RDFC with listed keys. Table IRIs must be absolute
+and at most 512 bytes, or 4096 for ML-DSA-44 to accommodate a Multikey DID
+and its fragment. The ML-DSA-44 proof configuration limit is 8192 bytes. Verification methods must be unique. Ed25519 points
 must decompress and must not have small order.
 
 `Witness` holds only `PrivateCredentials`: 1–4 `SignedCredential { document,
@@ -50,7 +51,7 @@ canonicalizes the proof configuration and checks the document in leaf order.
 - **Proof configuration.** One proof node carries exactly:
   - `rdf:type sec:DataIntegrityProof`;
   - `sec:cryptosuite` matching the policy, typed `sec:cryptosuiteString`, including
-    `eddsa-rdfc-2022`, `ecdsa-rdfc-2019` and `eddsa-sha256-merkle-2026`;
+    `eddsa-rdfc-2022`, `ecdsa-rdfc-2019`, `mldsa44-rdfc-2024` and `eddsa-sha256-merkle-2026`;
   - one IRI `sec:verificationMethod`;
   - `sec:proofPurpose sec:assertionMethod`;
   - optionally one `dcterms:created` typed `xsd:dateTime`.
@@ -61,21 +62,29 @@ canonicalizes the proof configuration and checks the document in leaf order.
   `VerifiableCredential` node, and exactly one IRI issuer.
 - **Authorization.** The table must contain the verification method, and the
   document issuer must equal that entry's pinned issuer.
-- **Signature.** The RDFC suites use strict Ed25519 or P-256 ECDSA with SHA-256
+- **Signature.** The RDFC suites use strict Ed25519, pure ML-DSA-44 or P-256 ECDSA with SHA-256
   over `SHA-256(config) || SHA-256(document)`. Use the raw signature bytes.
   P-256 requires hidden mode and a compressed 33-byte SEC1 key. Ed25519 uses
-  32-byte keys. The Merkle suite authenticates the salted root and metadata.
+  32-byte keys. ML-DSA-44 takes 1312 public key bytes and 2420 signature bytes. The Merkle suite authenticates the salted root and metadata.
 
 A valid signature alone is therefore insufficient.
 
 Verified credentials are sorted by document hash, and duplicate canonical
-documents reject. The model builds the V3 dataset internally as a default-graph
+documents reject. Under `Mapping::VerifiedIssuerGraphs` the guest places each
+credential in `urn:sparq:vcq:credential:{index}` using its zero-based sorted
+index. The only other graph, `https://w3id.org/sparq/vcq#verifiedIssuers`,
+links each graph IRI to its authorized issuer via
+`https://w3id.org/sparq/vcq#verifiedIssuer`. The default graph is empty.
+By default the model builds the V3 dataset internally as a default-graph
 union of the hashed canonical document quads. Each credential's blank nodes get
 their own scope, so they never join across credentials. Signed literal lexical
 forms are kept, for example `"018"^^xsd:integer`. V3 evaluates under an internal
 `HolderDeclared` authority, and only its result is kept.
 
 ## Commitment and journal
+
+The journal includes `cryptosuite`. The verifier requires the exact suite
+name from its own policy as well as checking the request digest.
 
 `dataset_commitment(&PrivateCredentials, &Policy)` first rejects a
 `Policy::evaluation` outside the V3 resource and canonicalization program
@@ -96,12 +105,13 @@ Appendix A changes a label or literal escape in the RDFC signature input.
 A commitment accepted under one policy cannot anchor another. Salt reuse is
 publicly linkable.
 
-`evaluate(&Witness) -> Journal { version, request_digest, dataset_commitment,
-provenance, result }`. The journal does not publish a credential count or issuer
-list. `request_digest` frames every request and policy field. After receipt
+`evaluate(&Witness) -> Journal { version, cryptosuite, request_digest,
+dataset_commitment, provenance, result, signed_messages }`. Hidden mode leaves
+`signed_messages` empty. Revealed mode publishes the method and signed message
+for each credential and requires detached signature verification. `request_digest` frames every request and policy field. After receipt
 verification (see the [V5 guest reference](authenticated-rdf-guest.md); one
 adapter-driven genuine receipt is recorded, for one case),
-`bind_journal(&journal, &expected)` checks the version and request digest. For `VerifierAgreed`, it also requires the new
+`bind_journal(&journal, &expected)` checks the version, suite and request digest. For `VerifierAgreed`, it also requires the new
 authenticated commitment and `Provenance::VerifierAgreedAuthenticated`. For
 `HolderDeclared`, it requires `Provenance::HolderSelectedAuthenticated`. Calling
 it verifies no proof.

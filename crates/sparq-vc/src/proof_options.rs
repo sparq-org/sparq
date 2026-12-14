@@ -118,6 +118,13 @@ pub enum ProofOptionError {
         /// Why it was rejected.
         reason: String,
     },
+    /// `expires` is not an XSD 1.1 `xsd:dateTime` lexical form.
+    Expires {
+        /// The rejected value.
+        value: String,
+        /// Why it was rejected.
+        reason: String,
+    },
     /// `created` is not an XSD 1.1 `xsd:dateTime` lexical form.
     Created {
         /// The rejected value.
@@ -132,6 +139,7 @@ impl std::fmt::Display for ProofOptionError {
         let (option, reason) = match self {
             ProofOptionError::VerificationMethod { reason, .. } => ("verificationMethod", reason),
             ProofOptionError::ProofPurpose { reason, .. } => ("proofPurpose", reason),
+            ProofOptionError::Expires { reason, .. } => ("expires", reason),
             ProofOptionError::Created { reason, .. } => ("created", reason),
         };
         write!(f, "invalid proof option `{option}`: {reason}")
@@ -173,6 +181,12 @@ pub(crate) fn check(config: &ProofConfig) -> Result<CheckedProofConfig<'_>, Proo
     let proof_purpose = purpose_iri(&config.proof_purpose)?;
     if let Some(created) = &config.created {
         validate_created(created)?;
+    }
+    if let Some(expires) = &config.expires {
+        check_xsd11_date_time(expires).map_err(|reason| ProofOptionError::Expires {
+            value: expires.clone(),
+            reason: reason.to_string(),
+        })?;
     }
     Ok(CheckedProofConfig {
         config,

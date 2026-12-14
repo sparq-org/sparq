@@ -1,6 +1,6 @@
 // Issuer-authenticated RDF relation V5; zkp-14.5 runs it in a separate guest.
-//! Issuer-authenticated bounded RDF queries over W3C `eddsa-rdfc-2022`, P-256 `ecdsa-rdfc-2019`
-//! and `eddsa-sha256-merkle-2026` credentials.
+//! Issuer-authenticated bounded RDF queries over W3C `eddsa-rdfc-2022`, P-256 `ecdsa-rdfc-2019`,
+//! `mldsa44-rdfc-2024` and `eddsa-sha256-merkle-2026` credentials.
 //!
 //! This is relation version 5. Source for a separately pinned optional guest
 //! (methods feature `authenticated-rdf`) runs this relation unchanged behind a
@@ -14,7 +14,7 @@
 //! A verifier-owned [`Request`] binds a V3 query, V3 evaluation policy, dataset
 //! authority and nonce plus a bounded [`AuthorizedKey`] table and the fixed
 //! [`Cryptosuite`] and [`Mapping`] profile. The private [`Witness`] holds only 1–4
-//! signed credentials (document N-Quads, proof-configuration N-Quads, 64 signature
+//! signed credentials (document N-Quads, proof-configuration N-Quads, raw suite signature
 //! bytes) and a salt. There is no separately supplied query dataset.
 //!
 //! For each credential, [`evaluate`] and [`dataset_commitment`]:
@@ -31,13 +31,14 @@
 //!    or `sec:proofValue`, one `VerifiableCredential` node and one IRI issuer;
 //! 4. require the verification method to be in the table and the document issuer
 //!    to equal that entry's pinned issuer;
-//! 5. in [`SignatureMode::Hidden`], verify strict Ed25519 or P-256 ECDSA over the signed message
+//! 5. in [`SignatureMode::Hidden`], verify strict Ed25519, ML-DSA-44 or P-256 ECDSA over the signed message
 //!    `SHA-256(config) || SHA-256(document)`; in [`SignatureMode::Revealed`],
 //!    publish that signed message in the journal instead (see below).
 //!
 //! Verified credentials are sorted by document hash (for the Merkle suite, by the
 //! salted signed message), and duplicates reject. The
-//! exact hashed canonical document quads are unioned into one default graph,
+//! exact hashed canonical document quads are unioned into one default graph by default,
+//! or placed in separate graphs under [`Mapping::VerifiedIssuerGraphs`],
 //! with blank nodes renamed `k{index}_{label}` so that credentials never share a
 //! blank node. Literal lexical forms are copied unchanged. V3 then evaluates that
 //! graph under an internal `HolderDeclared` authority; only its result is kept.
@@ -60,7 +61,7 @@
 //! [`SignatureMode::Hidden`] (the default) keeps signatures, signed messages and
 //! the key-to-credential mapping private: the proof shows a valid signature from a
 //! table key on every credential. [`SignatureMode::Revealed`] moves only the
-//! Ed25519 check out of the proof. The witness then carries no signatures, and the
+//! Ed25519 or ML-DSA-44 check out of the proof. The witness then carries no signatures, and the
 //! journal lists one [`SignedMessage`] per credential, in that credential order:
 //! the verification method and the exact 64 signed bytes derived in-proof from
 //! the canonical inputs that were mapped into the queried dataset. The verifier
@@ -96,6 +97,8 @@
 
 #[path = "../../../../crates/sparq-vc/src/ecdsa.rs"]
 mod ecdsa;
+#[path = "../../../../crates/sparq-vc/src/mldsa.rs"]
+mod mldsa;
 
 use crate::merkle_suite as merkle;
 use crate::{DatasetAuthority, ProofContract, Rejected, v3};
@@ -114,11 +117,11 @@ pub const VERSION: u32 = 5;
 pub const MAX_CREDENTIALS: usize = 4;
 /// Maximum verifier-authorized keys in one request.
 pub const MAX_AUTHORIZED_KEYS: usize = 16;
-/// Maximum bytes of each issuer or verification-method IRI in the table.
+/// Standard IRI bound. Use [`Cryptosuite::iri_bytes`] for the selected suite.
 pub const MAX_IRI_BYTES: usize = 512;
 /// Maximum source bytes of one document input.
 pub const MAX_DOCUMENT_BYTES: usize = 8_192;
-/// Maximum source bytes of one proof-configuration input.
+/// Standard configuration bound. Use [`Cryptosuite::config_bytes`] for the selected suite.
 pub const MAX_PROOF_CONFIG_BYTES: usize = 2_048;
 /// Maximum document plus proof-configuration bytes across the witness.
 pub const MAX_TOTAL_BYTES: usize = 32_768;
@@ -128,19 +131,22 @@ pub const MAX_DOCUMENT_QUADS: usize = 128;
 pub const MAX_PROOF_CONFIG_QUADS: usize = 8;
 /// Maximum document statements across the witness; equals the V3 default ceiling.
 pub const MAX_TOTAL_QUADS: usize = 256;
+// Accommodate the FPWD did:key, including a repeated Multikey fragment.
+const MLDSA_IRI_BYTES: usize = 4096;
+const MLDSA_CONFIG_BYTES: usize = 8192;
 /// Raw byte ceiling of the V5 guest's serialized witness, checked before decoding.
 ///
 /// The pinned SDK encoding packs each string into words behind a length word and
 /// spends one word per `u8` element of a key, signature, anchor, nonce or salt.
 /// The terms cover the V3 query, all credential source bytes, a full table (two
-/// IRIs and a length word plus a 33-word key per entry) and four 96-word signature-and-salt values. The fixed margin
+/// IRIs and a length word plus an ML-DSA-44 key per entry) and four ML-DSA-44 signatures. The fixed margin
 /// covers lengths, enum tags, V3 policy scalars, anchor, nonce, salt and padding.
 /// No valid V5 witness reaches this bound. The V5 guest image embeds it, so
 /// changing it changes that image ID; the exact guest never compiles it.
 pub const MAX_WITNESS_BYTES: usize = crate::MAX_QUERY_BYTES
     + MAX_TOTAL_BYTES
-    + MAX_AUTHORIZED_KEYS * (2 * MAX_IRI_BYTES + 34 * 4)
-    + MAX_CREDENTIALS * (64 + merkle::SALT_BYTES) * 4
+    + MAX_AUTHORIZED_KEYS * (2 * MLDSA_IRI_BYTES + (1 + mldsa::KEY_BYTES) * 4)
+    + MAX_CREDENTIALS * mldsa::SIGNATURE_BYTES * 4
     + 4_096;
 
 // Per-input RDFC-1.0 limits. Input and output allow re-serialization escapes and
@@ -179,6 +185,8 @@ pub enum Cryptosuite {
     EddsaSha256Merkle2026,
     /// W3C P-256/SHA-256 with a compressed SEC1 issuer key, hidden mode only.
     EcdsaRdfc2019,
+    /// W3C FPWD ML-DSA-44 with SHA-256 and the empty FIPS 204 context.
+    Mldsa44Rdfc2024,
 }
 
 /// Whether issuer signatures are verified inside the proof or by the verifier.
@@ -206,6 +214,9 @@ impl SignatureMode {
 pub enum Mapping {
     /// Default-graph union of hashed canonical documents, blank nodes scoped per credential.
     ScopedCanonicalUnion,
+    /// One named graph per sorted credential and a guest-generated
+    /// `vcq:verifiedIssuers` graph linking graph names to authorized issuers.
+    VerifiedIssuerGraphs,
 }
 
 /// One verifier-pinned key authorized for an issuer's assertions.
@@ -216,7 +227,7 @@ pub struct AuthorizedKey {
     pub issuer: String,
     /// Absolute IRI the proof configuration must name; unique within a table.
     pub verification_method: String,
-    /// Exactly 32 Ed25519 bytes or 33 compressed SEC1 P-256 bytes, selected by policy.
+    /// 32 Ed25519, 1312 ML-DSA-44 or 33 compressed SEC1 P-256 bytes, selected by policy.
     pub public_key: Vec<u8>,
 }
 
@@ -282,7 +293,7 @@ pub struct SignedCredential {
     pub document: String,
     /// N-Quads of the proof configuration, without `proofValue`.
     pub proof_config: String,
-    /// The raw bytes decoded from `proofValue`: the 64-byte Ed25519 or P-256 signature,
+    /// The raw bytes decoded from `proofValue`: the ML-DSA-44, Ed25519 or P-256 signature,
     /// followed for the Merkle suite by its 32-byte tree salt. In
     /// [`SignatureMode::Revealed`] the signature is omitted (the verifier receives
     /// it instead), leaving only the salt, if any.
@@ -332,6 +343,8 @@ pub enum Provenance {
 #[serde(deny_unknown_fields)]
 pub struct Journal {
     pub version: u32,
+    /// W3C cryptosuite identifier, checked against the verifier's policy.
+    pub cryptosuite: String,
     pub request_digest: [u8; 32],
     /// Authenticated commitment; it publishes no credential count or issuer list.
     pub dataset_commitment: [u8; 32],
@@ -356,6 +369,7 @@ pub struct SignedMessage {
 impl Cryptosuite {
     fn profile(self) -> &'static str {
         match self {
+            Self::Mldsa44Rdfc2024 => "mldsa44-rdfc-2024:rdfc-1.0:sha-256:ml-dsa-44:assertionMethod",
             Self::EcdsaRdfc2019 => "ecdsa-rdfc-2019:rdfc-1.0:sha-256:p256:assertionMethod",
             Self::EddsaRdfc2022 => "eddsa-rdfc-2022:rdfc-1.0:sha-256:ed25519-strict:assertionMethod",
             Self::EddsaSha256Merkle2026 => {
@@ -368,18 +382,48 @@ impl Cryptosuite {
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
+            Self::Mldsa44Rdfc2024 => mldsa::SUITE,
             Self::EcdsaRdfc2019 => "ecdsa-rdfc-2019",
             Self::EddsaRdfc2022 => EDDSA_RDFC_2022,
             Self::EddsaSha256Merkle2026 => merkle::EDDSA_SHA256_MERKLE_2026,
         }
     }
 
+    /// Maximum authorized issuer or verification method IRI length in bytes.
+    pub const fn iri_bytes(self) -> usize {
+        match self {
+            Self::Mldsa44Rdfc2024 => MLDSA_IRI_BYTES,
+            _ => MAX_IRI_BYTES,
+        }
+    }
+
+    /// Maximum proof configuration length in bytes.
+    pub const fn config_bytes(self) -> usize {
+        match self {
+            Self::Mldsa44Rdfc2024 => MLDSA_CONFIG_BYTES,
+            _ => MAX_PROOF_CONFIG_BYTES,
+        }
+    }
+
+    /// Expected raw issuer public key size in bytes.
+    pub const fn key_bytes(self) -> usize {
+        match self {
+            Self::Mldsa44Rdfc2024 => mldsa::KEY_BYTES,
+            Self::EcdsaRdfc2019 => 33,
+            Self::EddsaRdfc2022 | Self::EddsaSha256Merkle2026 => 32,
+        }
+    }
+
     /// Exact witness `signature` bytes: the issuer signature in hidden mode
     /// (none in revealed mode), then the 32-byte tree salt for the Merkle suite.
     fn witness_bytes(self, mode: SignatureMode) -> usize {
-        let signature = if mode == SignatureMode::Hidden { 64 } else { 0 };
+        let signature = match (mode, self) {
+            (SignatureMode::Revealed, _) => 0,
+            (_, Self::Mldsa44Rdfc2024) => mldsa::SIGNATURE_BYTES,
+            _ => 64,
+        };
         match self {
-            Self::EddsaRdfc2022 | Self::EcdsaRdfc2019 => signature,
+            Self::EddsaRdfc2022 | Self::EcdsaRdfc2019 | Self::Mldsa44Rdfc2024 => signature,
             Self::EddsaSha256Merkle2026 => signature + merkle::SALT_BYTES,
         }
     }
@@ -388,19 +432,24 @@ impl Cryptosuite {
 impl Mapping {
     fn profile(self) -> &'static str {
         match self {
+            Self::VerifiedIssuerGraphs => "verified-issuer-graphs:sorted-credential-index:v1",
             Self::ScopedCanonicalUnion => "hashed-canonical-default-graph-union:per-credential-blank-scope",
         }
     }
 }
 
-enum IssuerKey {
+enum IssuerKey<'a> {
+    MlDsa44(&'a [u8]),
     Ed25519(VerifyingKey),
     P256(p256::ecdsa::VerifyingKey),
 }
 
-impl IssuerKey {
+impl IssuerKey<'_> {
     fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), Rejected> {
         match self {
+            Self::MlDsa44(key) => mldsa::verify(key, message, signature)
+                .then_some(())
+                .ok_or(Rejected("ML-DSA-44 signature verification failed")),
             Self::Ed25519(key) => {
                 let signature = signature.try_into()
                     .map_err(|_| Rejected("Ed25519 signature must be 64 bytes"))?;
@@ -413,7 +462,7 @@ impl IssuerKey {
     }
 }
 
-type Entry<'a> = (&'a AuthorizedKey, IssuerKey);
+type Entry<'a> = (&'a AuthorizedKey, IssuerKey<'a>);
 
 fn checked_table(policy: &Policy) -> Result<Vec<Entry<'_>>, Rejected> {
     let keys = &policy.authorization;
@@ -426,11 +475,17 @@ fn checked_table(policy: &Policy) -> Result<Vec<Entry<'_>>, Rejected> {
     let mut table = Vec::with_capacity(keys.len());
     for entry in keys {
         for iri in [&entry.issuer, &entry.verification_method] {
-            if iri.len() > MAX_IRI_BYTES || NamedNode::new(iri.as_str()).is_err() {
+            if iri.len() > policy.cryptosuite.iri_bytes() || NamedNode::new(iri.as_str()).is_err() {
                 return Err(Rejected("authorization table IRI rejected"));
             }
         }
         let key = match policy.cryptosuite {
+            Cryptosuite::Mldsa44Rdfc2024 => {
+                if entry.public_key.len() != mldsa::KEY_BYTES {
+                    return Err(Rejected("ML-DSA-44 key must be 1312 bytes"));
+                }
+                IssuerKey::MlDsa44(&entry.public_key)
+            }
             Cryptosuite::EcdsaRdfc2019 => IssuerKey::P256(
                 ecdsa::compressed_p256_key(&entry.public_key)
                     .map_err(|_| Rejected("P-256 key must be compressed SEC1"))?,
@@ -477,9 +532,9 @@ fn policy_digest(policy: &Policy, table: &[Entry<'_>]) -> Result<[u8; 32], Rejec
     for bound in [
         MAX_CREDENTIALS,
         MAX_AUTHORIZED_KEYS,
-        MAX_IRI_BYTES,
+        policy.cryptosuite.iri_bytes(),
         MAX_DOCUMENT_BYTES,
-        MAX_PROOF_CONFIG_BYTES,
+        policy.cryptosuite.config_bytes(),
         MAX_TOTAL_BYTES,
         MAX_DOCUMENT_QUADS,
         MAX_PROOF_CONFIG_QUADS,
@@ -622,7 +677,7 @@ pub fn evaluate_observed(witness: &Witness, observe: &mut dyn FnMut(Phase)) -> R
         request: inner_request(request),
         dataset: v3::PrivateDataset {
             nquads: authenticated.nquads,
-            named_graphs: Vec::new(),
+            named_graphs: authenticated.named_graphs,
             salt: witness.dataset.salt,
         },
     })?;
@@ -632,6 +687,7 @@ pub fn evaluate_observed(witness: &Witness, observe: &mut dyn FnMut(Phase)) -> R
     observe(Phase::Query);
     let journal = Journal {
         version: VERSION,
+        cryptosuite: request.policy.cryptosuite.name().into(),
         request_digest: request_digest(request)?,
         dataset_commitment: authenticated.commitment,
         provenance,
@@ -652,7 +708,10 @@ pub fn evaluate_observed(witness: &Witness, observe: &mut dyn FnMut(Phase)) -> R
 /// Rejects other versions, substituted requests or policies, unequal
 /// commitments and provenance from the other authority.
 pub fn bind_journal(journal: &Journal, expected: &Request) -> Result<(), Rejected> {
-    if journal.version != VERSION || journal.request_digest != request_digest(expected)? {
+    if journal.version != VERSION
+        || journal.cryptosuite != expected.policy.cryptosuite.name()
+        || journal.request_digest != request_digest(expected)?
+    {
         return Err(Rejected("authenticated journal request mismatch"));
     }
     let revealed = expected.policy.signature_mode == SignatureMode::Revealed;
@@ -678,8 +737,8 @@ pub fn bind_journal(journal: &Journal, expected: &Request) -> Result<(), Rejecte
 
 /// Verifies presented signatures against a bound revealed-mode journal.
 ///
-/// Call after [`bind_journal`]. `signatures` holds one 64-byte `proofValue` per
-/// journal entry, in journal order. Each is checked with strict Ed25519 under the
+/// Call after [`bind_journal`]. `signatures` holds one raw `proofValue` per
+/// journal entry, in journal order. Each is checked with the policy suite under the
 /// request table key for that entry's verification method.
 ///
 /// # Errors
@@ -714,6 +773,7 @@ fn lookup<'t>(table: &'t [Entry<'_>], method: &str) -> Result<&'t Entry<'t>, Rej
 struct Authenticated {
     commitment: [u8; 32],
     nquads: String,
+    named_graphs: Vec<String>,
     signed_messages: Vec<SignedMessage>,
 }
 
@@ -763,12 +823,30 @@ fn authenticate(
     hash.update(policy_digest);
     hash.update(dataset.salt);
     hash.update((verified.len() as u32).to_le_bytes());
+    const ISSUERS: &str = "https://w3id.org/sparq/vcq#verifiedIssuers";
+    let mut named_graphs = Vec::new();
+    if policy.mapping == Mapping::VerifiedIssuerGraphs {
+        named_graphs.push(ISSUERS.to_owned());
+    }
     let mut nquads = String::new();
     let mut signed_messages = Vec::new();
     for (scope, credential) in verified.iter().enumerate() {
         hash.update(credential.document_hash);
         hash.update(credential.config_hash);
-        map_scoped(&mut nquads, scope, &credential.quads)?;
+        let graph = if policy.mapping == Mapping::VerifiedIssuerGraphs {
+            let issuer = &lookup(&table, &credential.method)?.0.issuer;
+            let name = format!("urn:sparq:vcq:credential:{scope}");
+            writeln!(
+                nquads,
+                "<{name}> <https://w3id.org/sparq/vcq#verifiedIssuer> <{issuer}> <{ISSUERS}> ."
+            )
+            .map_err(|_| Rejected("issuer mapping serialization"))?;
+            named_graphs.push(name.clone());
+            format!(" <{name}>")
+        } else {
+            String::new()
+        };
+        map_scoped(&mut nquads, scope, &credential.quads, &graph)?;
         if policy.signature_mode == SignatureMode::Revealed {
             signed_messages.push(SignedMessage {
                 verification_method: credential.method.clone(),
@@ -779,6 +857,7 @@ fn authenticate(
     let authenticated = Authenticated {
         commitment: hash.finalize().into(),
         nquads,
+        named_graphs,
         signed_messages,
     };
     observe(Phase::Mapping);
@@ -801,11 +880,14 @@ fn admit_sizes(credentials: &[SignedCredential], suite: Cryptosuite, mode: Signa
     for credential in credentials {
         if credential.signature.len() != suite.witness_bytes(mode) {
             return Err(match (suite, mode) {
+                (Cryptosuite::Mldsa44Rdfc2024, SignatureMode::Hidden) => {
+                    Rejected("ML-DSA-44 signature must be 2420 bytes")
+                }
                 (Cryptosuite::EcdsaRdfc2019, _) => Rejected("P-256 signature must be 64 bytes"),
                 (Cryptosuite::EddsaRdfc2022, SignatureMode::Hidden) => {
                     Rejected("Ed25519 signature must be 64 bytes")
                 }
-                (Cryptosuite::EddsaRdfc2022, SignatureMode::Revealed) => {
+                (Cryptosuite::EddsaRdfc2022 | Cryptosuite::Mldsa44Rdfc2024, SignatureMode::Revealed) => {
                     Rejected("revealed mode carries no witness signature")
                 }
                 (Cryptosuite::EddsaSha256Merkle2026, _) => {
@@ -814,7 +896,7 @@ fn admit_sizes(credentials: &[SignedCredential], suite: Cryptosuite, mode: Signa
             });
         }
         if credential.document.len() > MAX_DOCUMENT_BYTES
-            || credential.proof_config.len() > MAX_PROOF_CONFIG_BYTES
+            || credential.proof_config.len() > suite.config_bytes()
         {
             return Err(Rejected("authenticated credential input capacity"));
         }
@@ -912,7 +994,7 @@ fn verify(
     let (entry, key) = lookup(table, &method)?;
     observe(Phase::ProofConfig);
     let (quads, document_hash, identity, message) = match suite {
-        Cryptosuite::EddsaRdfc2022 | Cryptosuite::EcdsaRdfc2019 => {
+        Cryptosuite::EddsaRdfc2022 | Cryptosuite::EcdsaRdfc2019 | Cryptosuite::Mldsa44Rdfc2024 => {
             let document = canonical(&credential.document, MAX_DOCUMENT_QUADS, suite)?;
             let message = signed_bytes(&config.signature_hash, &document.signature_hash);
             (
@@ -947,7 +1029,11 @@ fn verify(
     check_document(&quads, &entry.issuer)?;
     observe(Phase::Document);
     if mode == SignatureMode::Hidden {
-        key.verify(&message, &credential.signature[..64])?;
+        let signature = match suite {
+            Cryptosuite::EddsaSha256Merkle2026 => &credential.signature[..64],
+            _ => &credential.signature[..],
+        };
+        key.verify(&message, signature)?;
         observe(Phase::Signature);
     }
     Ok(Verified {
@@ -1042,7 +1128,7 @@ fn check_document(quads: &[Quad], issuer: &str) -> Result<(), Rejected> {
     Ok(())
 }
 
-fn map_scoped(out: &mut String, scope: usize, quads: &[Quad]) -> Result<(), Rejected> {
+fn map_scoped(out: &mut String, scope: usize, quads: &[Quad], graph: &str) -> Result<(), Rejected> {
     // Canonical labels start with `c14n`, so each scope prefix yields disjoint labels.
     let relabel = |node: &BlankNode| BlankNode::new_unchecked(format!("k{scope}_{}", node.as_str()));
     for quad in quads {
@@ -1054,7 +1140,7 @@ fn map_scoped(out: &mut String, scope: usize, quads: &[Quad]) -> Result<(), Reje
             Term::BlankNode(node) => Term::from(relabel(node)),
             object => object.clone(),
         };
-        writeln!(out, "{subject} {} {object} .", quad.predicate)
+        writeln!(out, "{subject} {} {object}{graph} .", quad.predicate)
             .map_err(|_| Rejected("authenticated mapping serialization"))?;
     }
     Ok(())

@@ -919,3 +919,45 @@ fn both_p256_request_variants_require_valid_compressed_multikeys() {
         }
     }
 }
+
+#[test]
+fn mldsa44_disclosure_and_replay_share_the_issuer_policy() {
+    let (mut wallet, keys) = bank();
+    let vm = ZkVm::development().with_suite(VmSuite::Mldsa44Rdfc2024);
+    let methods: [&dyn ProofMethod; 2] = [&FullDisclosureMlDsa44, &vm];
+    let mut req = request(POSITIVE, &keys, &methods);
+    let mut opts = options();
+    opts.salt = Some([22; 32]);
+    let full = prove(&FullDisclosureMlDsa44, &req, &wallet, &opts).unwrap();
+    assert_eq!(full.suite, "mldsa44-rdfc-2024");
+    req.commitment = Some(full.commitment);
+    let mut wrong = req.clone();
+    wrong.keys.retain(|k| !matches!(k.key, Key::MlDsa44(_)));
+    let mut wrong_issuer = req.clone();
+    wrong_issuer
+        .keys
+        .iter_mut()
+        .find(|k| matches!(k.key, Key::MlDsa44(_)))
+        .unwrap()
+        .issuer = "urn:other".into();
+    for method in methods {
+        let p = prove(method, &req, &wallet, &opts).unwrap();
+        assert_eq!(p.commitment, full.commitment);
+        assert_eq!(
+            verify(method, &req, &p.encode(), &verifier(&Store::default()))
+                .unwrap()
+                .result,
+            Answer::Ask(true)
+        );
+        for other in [&wrong, &wrong_issuer] {
+            assert!(prove(method, other, &wallet, &opts).is_err());
+        }
+    }
+    wallet.mldsa44[0].signature[999] ^= 1;
+    for method in methods {
+        assert_eq!(
+            prove(method, &req, &wallet, &opts),
+            Err(Rejection::Credential)
+        );
+    }
+}
