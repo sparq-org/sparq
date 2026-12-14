@@ -41,7 +41,7 @@
 //! under this one, and there is deliberately no legacy fallback — re-sign them.
 //!
 //! Only the typed subset `ProofConfig` carries is represented (type,
-//! cryptosuite, verificationMethod, proofPurpose, created, domain, challenge);
+//! cryptosuite, verificationMethod, proofPurpose, created, expires, domain, challenge);
 //! any other proof option or `@context` a JSON-LD proof may carry is not
 //! preserved.
 //!
@@ -71,7 +71,7 @@ pub mod api;
 /// The `type` of a W3C Data Integrity proof.
 pub const PROOF_TYPE: &str = "DataIntegrityProof";
 
-/// The cryptosuite identifier this crate implements.
+/// The Ed25519 Data Integrity cryptosuite identifier.
 pub const CRYPTOSUITE: &str = "eddsa-rdfc-2022";
 
 // The `https://w3id.org/security#` vocabulary terms the proof config RDF uses.
@@ -149,9 +149,11 @@ pub struct ProofConfig {
     pub proof_purpose: String,
     /// The proof creation time (`dcterms:created`). Optional.
     ///
-    /// Must be an XSD 1.1 `xsd:dateTime` lexical form (year zero, negative years,
-    /// `24:00:00`, and an absent timezone are allowed). Hashed exactly as given.
+    /// Signed as an XSD 1.1 `xsd:dateTime` literal, exactly as given. Signing
+    /// requires `Z` or a numeric offset on both `created` and `expires`.
     pub created: Option<String>,
+    /// Optional proof expiration (`sec:expiration`). Signed verbatim without a clock check.
+    pub expires: Option<String>,
     /// An optional domain the proof is bound to (`sec:domain`).
     pub domain: Option<String>,
     /// An optional challenge nonce (`sec:challenge`) — a verifier-supplied
@@ -167,6 +169,7 @@ impl ProofConfig {
             verification_method: verification_method.into(),
             proof_purpose: "assertionMethod".to_string(),
             created: None,
+            expires: None,
             domain: None,
             challenge: None,
         }
@@ -175,6 +178,12 @@ impl ProofConfig {
     /// Set the `xsd:dateTime` `created` time.
     pub fn with_created(mut self, created: impl Into<String>) -> ProofConfig {
         self.created = Some(created.into());
+        self
+    }
+
+    /// Set the signed XSD dateTime `expires` option.
+    pub fn with_expires(mut self, expires: impl Into<String>) -> ProofConfig {
+        self.expires = Some(expires.into());
         self
     }
 
@@ -193,8 +202,10 @@ impl ProofConfig {
     /// Lexically validates the proof options, as every sign/verify call does first.
     ///
     /// Checks that `verification_method` is an absolute IRI, that `proof_purpose`
-    /// is a supported compact term or an absolute IRI, and that `created` (if set)
-    /// is an XSD 1.1 `xsd:dateTime`. `domain` and `challenge` accept any string.
+    /// is a supported compact term or an absolute IRI, and that `created` and
+    /// `expires` (if set) are XSD 1.1 `xsd:dateTime` values. This accepts legacy
+    /// times without a timezone. Signing additionally requires `Z` or a numeric
+    /// offset. `domain` and `challenge` accept any string.
     ///
     /// Passing is **lexical** well-formedness only. It does not establish that the
     /// verification method is authorized for the purpose, nor that the purpose,
@@ -217,7 +228,7 @@ impl ProofConfig {
     /// # Errors
     ///
     /// Returns the [`ProofOptionError`] for the first invalid option, in the
-    /// order `verification_method`, `proof_purpose`, `created`.
+    /// order `verification_method`, `proof_purpose`, `created`, `expires`.
     pub fn validate(&self) -> Result<(), ProofOptionError> {
         proof_options::check(self).map(|_| ())
     }
@@ -234,11 +245,14 @@ impl ProofConfig {
 pub struct DataIntegrityProof {
     /// Always [`PROOF_TYPE`] (`DataIntegrityProof`).
     pub proof_type: String,
-    /// [`CRYPTOSUITE`] or [`ECDSA_RDFC_2019`].
+    /// One of [`eddsa-rdfc-2022`](CRYPTOSUITE), [`ecdsa-rdfc-2019`](ECDSA_RDFC_2019)
+    /// or [`mldsa44-rdfc-2024`](crate::MLDSA44_RDFC_2024).
     pub cryptosuite: String,
     /// The proof configuration the signature is bound to.
     pub config: ProofConfig,
-    /// Multibase `z`-base58btc over the raw signature.
+    /// Multibase-encoded signature. Ed25519 and ECDSA use `z`-prefixed base58btc.
+    /// ML-DSA-44 uses `u`-prefixed unpadded base64url. Decode it with
+    /// [`crate::decode_mldsa44_proof_value`].
     pub proof_value: String,
 }
 
@@ -266,9 +280,11 @@ pub struct VerifiedProof {
 pub enum VcError {
     /// RDFC-1.0 canonicalization of the document or proof config failed.
     Canon(sparq_canon::CanonError),
-    /// The `verificationMethod` DID did not resolve to an Ed25519 key.
+    /// The resolver could not obtain the suite's Ed25519 or ML-DSA-44 key
+    /// from `verificationMethod`. ECDSA takes a caller-supplied SEC1 key.
     Did(DidError),
-    /// The `proofValue` did not decode as multibase `z`-base58btc / 64-byte sig.
+    /// The [`DataIntegrityProof::proof_value`] encoding or signature format
+    /// does not match the selected suite and key.
     BadProofValue(String),
     /// The signature did not verify over `hashData` — the document was
     /// modified, signed by a different key, or the proof config disagrees.
@@ -326,14 +342,14 @@ impl From<ProofOptionError> for VcError {
 /// # Errors
 ///
 /// [`VcError::InvalidProofOption`] if `config` fails [`ProofConfig::validate`]
-/// (checked before canonicalizing anything), or [`VcError::Canon`] if the
-/// triples cannot be RDFC-1.0 canonicalized.
+/// or a timestamp lacks a timezone (checked before canonicalization),
+/// or [`VcError::Canon`] if the triples cannot be RDFC-1.0 canonicalized.
 pub fn sign(
     triples: &[Triple],
     key: &SigningKey,
     config: &ProofConfig,
 ) -> Result<DataIntegrityProof, VcError> {
-    let checked = proof_options::check(config)?;
+    let checked = proof_options::check_for_issuance(config)?;
     sign_checked(triples, key, &checked)
 }
 
@@ -350,7 +366,7 @@ pub fn sign_graph(
     key: &SigningKey,
     config: &ProofConfig,
 ) -> Result<DataIntegrityProof, VcError> {
-    let checked = proof_options::check(config)?;
+    let checked = proof_options::check_for_issuance(config)?;
     let triples = sparq_canon::graph_triples(graph)?;
     sign_checked(&triples, key, &checked)
 }
@@ -425,7 +441,7 @@ pub fn verify_graph<R: DidResolver>(
 }
 
 /// Checks the proof's type and cryptosuite, then validates its proof options.
-fn check_proof<'a>(
+pub(crate) fn check_proof<'a>(
     proof: &'a DataIntegrityProof,
     suite: &str,
 ) -> Result<CheckedProofConfig<'a>, VcError> {
@@ -577,7 +593,7 @@ fn hash_data_from_canonical<D: Digest>(
 /// Takes only a [`CheckedProofConfig`]: the two option IRIs come pre-parsed from
 /// the validation seam, and `pred` is applied to fixed vocabulary terms only —
 /// never to caller input. zkp-14.3
-fn proof_config_triples(checked: &CheckedProofConfig<'_>, suite: &str) -> Vec<Triple> {
+pub(crate) fn proof_config_triples(checked: &CheckedProofConfig<'_>, suite: &str) -> Vec<Triple> {
     let config = checked.config;
     let subject = || NamedOrBlankNode::BlankNode(oxrdf::BlankNode::new_unchecked("proof"));
     let pred = |local: &str| NamedNode::new_unchecked(format!("{}{}", SEC, local));
@@ -614,13 +630,16 @@ fn proof_config_triples(checked: &CheckedProofConfig<'_>, suite: &str) -> Vec<Tr
             Term::NamedNode(checked.proof_purpose.clone()),
         ),
     ];
-    if let Some(created) = &config.created {
-        // dcterms:created "…"^^xsd:dateTime
+    for (property, time) in [
+        (NamedNode::new_unchecked(DCTERMS_CREATED), &config.created),
+        (pred("expiration"), &config.expires),
+    ] {
+        let Some(time) = time else { continue };
         t.push(Triple::new(
             subject(),
-            NamedNode::new_unchecked(DCTERMS_CREATED),
+            property,
             Term::Literal(Literal::new_typed_literal(
-                created.clone(),
+                time.clone(),
                 NamedNode::new_unchecked(XSD_DATETIME),
             )),
         ));

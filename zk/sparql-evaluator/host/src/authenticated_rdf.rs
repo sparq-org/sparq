@@ -34,7 +34,7 @@
 //! fits the ceiling nor that the other five declared tuples have retained
 //! proofs.
 //!
-//! [`check_query_profile`] rejects `GRAPH`, `DESCRIBE`, and dataset clauses (`FROM`,
+//! [`check_query_profile`] rejects `GRAPH` under the default mapping, `DESCRIBE`, and dataset clauses (`FROM`,
 //! `FROM NAMED`). Proving and both verification paths apply it to the request.
 //!
 //! Experimental, not externally audited. Neither provenance establishes
@@ -91,15 +91,24 @@ pub fn prove_with_artifact(
 
 pub(crate) const GRAPH_REFUSAL: &str = "GRAPH is outside the V5 query profile";
 
-/// Checks the authenticated evaluator's default-graph profile on the host.
+/// Checks the query against the verifier-selected mapping.
 ///
 /// # Errors
-/// Rejects an unparsable query, `DESCRIBE`, `GRAPH`, and any dataset clause.
+/// Rejects an unparsable query, `DESCRIBE`, dataset clauses and unmapped `GRAPH`.
 pub fn check_query_profile(request: &Request) -> Result<(), Error> {
-    check_query_text_profile(&request.query)
+    check_mapping(
+        &request.query,
+        request.policy.mapping
+            == sparq_proved_evaluator_model::authenticated_rdf::Mapping::VerifiedIssuerGraphs,
+    )
 }
 
+#[cfg(feature = "vcq-authenticated")]
 pub(crate) fn check_query_text_profile(query: &str) -> Result<(), Error> {
+    check_mapping(query, false)
+}
+
+fn check_mapping(query: &str, named: bool) -> Result<(), Error> {
     let query = spargebra::SparqlParser::new()
         .parse_query(query)
         .map_err(|_| Error("V5 query parse rejected"))?;
@@ -109,7 +118,7 @@ pub(crate) fn check_query_text_profile(query: &str) -> Result<(), Error> {
         | Query::Construct { pattern, .. }
         | Query::Describe { pattern, .. } => pattern,
     };
-    if contains_graph(pattern) {
+    if !named && contains_graph(pattern) {
         return Err(Error(GRAPH_REFUSAL));
     }
     if matches!(query, Query::Describe { .. }) {
@@ -252,7 +261,7 @@ fn consume_nonce(expected: &Request, nonces: &mut impl Nonces) -> Result<(), Err
 pub struct AnswerPresentation {
     /// The complete low-level presentation, including receipt metadata and journal.
     pub presentation: Presentation,
-    /// Detached Ed25519 signatures for the revealed entry point, otherwise absent.
+    /// Detached Ed25519 or ML-DSA-44 signatures for the revealed entry point, otherwise absent.
     pub signatures: Option<Vec<Vec<u8>>>,
 }
 
@@ -425,7 +434,7 @@ fn verify_hidden(
 /// Verifies a revealed-mode V5 receipt and the presented issuer signatures.
 ///
 /// As [`verify_with_artifact`], and before the nonce is consumed, checks each
-/// presented `proofValue` (journal order, 64 bytes each) with strict Ed25519
+/// presented `proofValue` in journal order with the expected suite
 /// against the journal's signed message and the request table key it names.
 ///
 /// # Errors
