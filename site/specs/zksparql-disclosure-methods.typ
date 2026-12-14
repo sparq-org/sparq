@@ -811,7 +811,7 @@ An accepted method proof means that an issuer with a listed key signed the conte
 disclosed credential, on four conditions. The signature scheme is unforgeable: without the
 issuer's private key, producing a signature that verifies on a message that the issuer left
 unsigned is infeasible. The schemes are Ed25519 #cite("RFC8032"), ECDSA over P-256
-#cite("FIPS186-5") and BBS over BLS12-381 #cite("CFRG-BBS"). A BBS proof is sound: it
+#cite("FIPS186-5") and BBS over BLS12-381 #cite("CFRG-BBS"). A BBS proof is sound: it  // privacy-claims-allow: one of the four stated assumptions, not a claim about the implementation
 verifies only for messages under a signature that its producer knew. Finding two inputs
 with one SHA-256 digest is infeasible. The verifier's software for JSON-LD conversion with
 its fixed context copies, for RDFC-1.0, for the cryptosuite and for SPARQL evaluation
