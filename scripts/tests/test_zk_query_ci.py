@@ -15,6 +15,14 @@ gate = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = gate
 spec.loader.exec_module(gate)
 
+REPEATED_SCAN_TESTS = (
+    "ops_core_scan_tests::repeated_scan_variable_retains_the_first_position_payload",
+    "ops_core_scan_tests::repeated_scan_variable_rejects_the_later_position_payload",
+    "ops_closed_plan_tests::default_scan_keeps_the_first_position_of_a_repeated_variable",
+    "ops_closed_plan_tests::graph_scan_keeps_the_first_position_of_a_repeated_variable",
+    "ops_closed_plan_tests::substitution_scan_keeps_the_first_position_payload",
+    "ops_closed_plan_tests::substitution_scan_rejects_the_later_position_payload",
+)
 OPENING_AND_EXPRESSION_TESTS = (
     "suite_metadata_tests::digest_default_graph_is_canonical",
     "suite_metadata_tests::digest_opening_authenticates_the_same_signed_tree",
@@ -32,17 +40,35 @@ OPENING_AND_EXPRESSION_TESTS = (
 )
 
 
+class QueryPrivacyDocs(unittest.TestCase):
+    def test_native_readme_keeps_answer_and_row_bound_disclosures(self):
+        readme = ROOT / "crates/sparq-zk-query/README.md"
+        paragraphs = readme.read_text().split("\n\n")
+        policy = next((p for p in paragraphs if "`Compiler::with_bucket_policy`" in p), "")
+        self.assertIn(
+            "Successive answers can reveal additional information even with one approved bucket vector",
+            " ".join(policy.split()),
+        )
+        target = "../../skills/zk-query-proofs/references/query-method-contracts.md"
+        self.assertIn(f"]({target}#holder-row-bucket-policy)", policy)
+        self.assertIn("### Holder row bucket policy", (readme.parent / target).read_text().splitlines())
+
+
 class QueryProfiles(unittest.TestCase):
     def test_hosted_keeps_agreement_authentication_and_native_verification(self):
         required = {
             "tests/execution.rs::indexed_scan_hints_execute_in_each_witness_layout",
+            "tests/execution.rs::repeated_scan_variable_keeps_the_first_position_payload",
             "tests/coverage.rs::compiler_agreement_for_every_passing_plan",
             "tests/proofs.rs::native_proof_reconstructs_inputs_and_consumes_only_after_acceptance",
+            "tests/proofs.rs::holder_keeps_interpreter_capacity_details_local",
+            "tests/proofs.rs::minimum_row_bucket_retains_the_exact_native_key",
             "tests/authentication.rs::suite_program_checks_authentication_membership_keys_and_credential_limits",
             "tests/authentication.rs::suite_constant_scan_preserves_literal_identity",
             "tests/authentication.rs::read_site_keys_bind_complete_consumer_inputs_and_lexical_openings",
             "tests/authentication.rs::canonical_envelope_executes_complete_private_evidence_and_policy_controls",
             "tests/authentication.rs::converted_credential_view_cannot_be_witnessed_or_constructed",
+            "tests/property_paths.rs::authenticated_paths_use_the_reserved_issuer_graph_only_in_graph_scope",
         }
         self.assertEqual(set(profile.HOSTED_TESTS), required)
         hosted = profile.steps(ROOT, "hosted")
@@ -52,6 +78,11 @@ class QueryProfiles(unittest.TestCase):
         for cmd in selected:
             self.assertIn("--include-ignored", cmd)
             self.assertIn("--test-threads=1", cmd)
+
+    def test_hosted_checks_program_wiring_and_ground_ask(self):
+        self.assertIn((["python3", "bench/zk-paper/assurance/run.py", "checks", "--wiring"], ROOT),
+                      profile.steps(ROOT, "hosted"))
+        self.assertIn("scan_ground_ask_requires_a_live_empty_mapping", profile.ROWS_CONTRACTS)
 
     def test_dependency_alias_audit_follows_committed_manifest_loading(self):
         for mode in ("hosted", "full"):
@@ -84,7 +115,7 @@ class QueryProfiles(unittest.TestCase):
         names += ["sparq_noir_query_core ops_core_reads::reads_check_every_active_input_row"]
         names += [f"sparq_noir_query_core ops_core_tests::{name}" for name in profile.ROWS_CONTRACTS]
         names += [f"sparq_noir_query_core ops_core_scan_tests::{name}" for name in profile.INDEXED_SCAN_CONTRACTS]
-        names += [f"sparq_noir_query_core {name}" for name in OPENING_AND_EXPRESSION_TESTS]
+        names += [f"sparq_noir_query_core {name}" for name in REPEATED_SCAN_TESTS + OPENING_AND_EXPRESSION_TESTS]
         self.assertEqual(profile.check_noir_listing("\n".join(names)), len(names))
         for missing in range(len(names)):
             with self.subTest(missing=missing), self.assertRaises(ValueError):
@@ -105,6 +136,7 @@ class QueryProfiles(unittest.TestCase):
                  for case in ("honest", "missing", "extra", "reordered", "padding", "overflow")}
         names |= {f"ops_core_tests::{name}" for name in profile.ROWS_CONTRACTS}
         names |= {f"ops_core_scan_tests::{name}" for name in profile.INDEXED_SCAN_CONTRACTS}
+        names.update(REPEATED_SCAN_TESTS)
         for name in names:
             self.assertTrue(any(selected in name for selected in profile.NOIR_FILTERS), name)
 
@@ -127,7 +159,7 @@ class QueryProfiles(unittest.TestCase):
                  for case in ("honest", "missing", "extra", "reordered", "padding", "overflow")}
         names |= {f"ops_core_tests::{name}" for name in profile.ROWS_CONTRACTS}
         names.add("ops_core_reads::reads_check_every_active_input_row")
-        names.update(OPENING_AND_EXPRESSION_TESTS)
+        names.update(REPEATED_SCAN_TESTS + OPENING_AND_EXPRESSION_TESTS)
         guards = {f"ops_core_scan_tests::{name}" for name in expected}
         names |= guards
         self.assertEqual(profile.check_noir_listing("\n".join(f"sparq_noir_query_core {n}" for n in names)), len(names))
@@ -244,13 +276,14 @@ class QueryPolicyFeatures(unittest.TestCase):
         names += ["sparq_noir_query_core ops_core_reads::reads_check_every_active_input_row"]
         names += [f"sparq_noir_query_core ops_core_tests::{name}" for name in profile.ROWS_CONTRACTS]
         names += [f"sparq_noir_query_core ops_core_scan_tests::{name}" for name in profile.INDEXED_SCAN_CONTRACTS]
-        names += [f"sparq_noir_query_core {name}" for name in OPENING_AND_EXPRESSION_TESTS]
+        names += [f"sparq_noir_query_core {name}" for name in REPEATED_SCAN_TESTS + OPENING_AND_EXPRESSION_TESTS]
         names += self.policy_listing()
         core = ROOT / "zk/noir-query/core"
         for missing, other_package in (
             (None, False),
             ("ops_core_scan_tests::indexed_scan_rejects_a_constant_match_in_output_padding", True),
             ("ops_core_scan_tests::indexed_scan_rejects_a_wrong_payload_source", False),
+            ("ops_closed_plan_tests::substitution_scan_rejects_the_later_position_payload", False),
             ("suite_metadata_tests::digest_opening_cannot_change_a_term_kind", False),
             ("expr_binding_tests::bind_error_is_unbound", False),
             ("expr_binding_tests::bind_error_is_unbound", True),

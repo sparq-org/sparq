@@ -1,8 +1,8 @@
 // sq-py8h.4 — hidden-key endpoint DISTINCT (the gated sub-piece of the
 // bounded property-path operator): collapse duplicate *secret* endpoint pairs.
 //! Hidden-key endpoint **DISTINCT**: collapse duplicate *secret* endpoint pairs
-//! `(?a, ?b)` — where BOTH endpoints are private secret-shared join keys — into a
-//! set, **without ever opening a key** (design
+//! `(?a, ?b)` into a set using an in-process simulation of the secret-key
+//! circuit (design
 //! `research/mpc-bounded-property-path-design.md` §2.5, §3 "the one genuinely gated
 //! sub-piece", §6 step 4).
 //!
@@ -29,7 +29,7 @@
 //! ## The construction (design §2.5 / §3, realised against landed primitives)
 //!
 //! Given `N` candidate rows, each carrying a secret-shared composite key
-//! `(a_key, b_key)` (both `< 2^`[`crate::compare::COMPARE_BITS`]) and the
+//! `(a_key, b_key)` (both canonical [`Fp`] field elements) and the
 //! disclosed-on-output endpoint terms `(a_term, b_term)`:
 //!
 //! 1. **Oblivious sort by the secret composite key.** Run the data-independent
@@ -37,16 +37,12 @@
 //!    compare-exchange access pattern is a function of `N` only, the obliviousness
 //!    substrate). At each compare-exchange `(i, j)` we decide the swap with a
 //!    **secret-shared** comparator: `swap = lex_greater((a_i,b_i), (a_j,b_j))` built
-//!    from [`crate::compare::secure_greater_than`] +
+//!    from full-field ordering and
 //!    [`crate::compare::secure_equal_to_bit`] (lexicographic on `a` then `b`) — a
 //!    fresh degree-`t` 0/1 sharing that is **NEVER opened**. The two rows' key limbs
 //!    are then swapped by the arithmetic **conditional swap** `x' = x + swap·(y − x)`,
-//!    so the *order* of the comparison verdicts is never revealed. The disclosed
-//!    payload terms ride co-indexed through the same swap (the simulation holds them
-//!    in the clear exactly as [`crate::oblivious_join::oblivious_set_output`] does;
-//!    the permutation is hidden because every swap bit is secret and the FINAL output
-//!    re-shuffles before any reveal — so the sorted intermediate order is never
-//!    opened).
+//!    and the payload terms follow the same permutation. The output stage shuffles
+//!    the slots before revealing them.
 //!
 //! 2. **Adjacent-equality scan → secret keep-bit.** After the sort, equal-key rows
 //!    are contiguous. For each row `r > 0` we compute `dup_r = [key_r == key_{r−1}]`
@@ -65,37 +61,23 @@
 //!    `B` shuffled slots: a duplicate row (`keep = 0`) opens to a dummy and is
 //!    filtered, so each distinct secret pair survives **once**.
 //!
-//! ## What stays hidden / what is disclosed (state it precisely)
+//! ## Output disclosure
 //!
-//! - **Hidden:** every endpoint join KEY (`a_key`, `b_key` — never reconstructed);
-//!   every per-comparison swap bit and every adjacent-equality `dup` bit
-//!   (secret-shared, never opened); WHICH rows were duplicates of which (the
-//!   multiplicity structure); the input→output position linkage (the final shuffle
-//!   destroys it).
-//! - **Disclosed:** the row count `N` and the public padded bound `B` (the sort
-//!   network width and the output slot count are public, the standard MPC
-//!   assumption); the endpoint TERMS of the surviving distinct pairs (the result the
-//!   recipient asked for). The true DISTINCT COUNT is bounded by `B`, and whether it
-//!   is also disclosed depends on the output mode: this stage uses the ALL-PARTY
-//!   mode, where every compute party opens the `B` tags and therefore learns the
-//!   exact count; the recipient-only mode
-//!   ([`crate::oblivious_join::oblivious_set_output_to_recipient`]) keeps it out of
-//!   their transcript, and hiding it from the recipient too is the separate
-//!   DP-cardinality mode (bead sq-shk5).
+//! The input count `N` and padded bound `B` are public. The all-party output
+//! opens `B` shuffled slot tags and the endpoint terms of the real slots. The
+//! tags disclose the exact distinct count. The simulator host must be trusted
+//! with both key limbs and the input endpoint terms.
 //!
 //! ## Security tier (HONESTY — privacy-claims gate, cite sq-qhy4)
 //!
 //! Honest-majority, semi-honest ONLY — inherits the [`crate::shamir::ShamirBackend`]
-//! / [`crate::compare`] / [`crate::oblivious_join`] model and adds **no new
-//! assumption**. Every comparison, equality and conditional swap routes through
+//! / [`crate::compare`] / [`crate::oblivious_join`] model. Every comparison,
+//! equality and conditional swap routes through
 //! [`crate::shamir::degree_reduce_through`], whose reshare has no in-protocol
 //! check that a deviating party reshared honestly, so this is **NOT** maliciously
 //! secure (the same degree-`2t`-at-`n=2t+1` residual the rest of the backend
-//! documents; sq-6d6g / sq-km34 IT-MAC is the named fix). The confidentiality this
-//! closes (collapsing secret duplicates without opening keys) is a CONFIDENTIALITY
-//! axis, orthogonal to malicious security; external soundness sign-off is still
-//! pending (sq-qhy4). No guarantee beyond the documented semi-honest model is
-//! claimed.
+//! documents; sq-6d6g / sq-km34 IT-MAC is the named fix). External soundness
+//! sign-off is pending (sq-qhy4).
 //!
 //! ## Cost (MODELLED — counted, not measured)
 //!
@@ -111,19 +93,16 @@
 //! [`crate::randomness::DistributedRandomness`] seam: the key sharings (`a_key`
 //! then `b_key`, row by row) via `vss_own_input`, every conditional swap and AND
 //! via [`crate::shamir::degree_reduce_through`], and every comparison / equality
-//! via the [`crate::compare`] `*_through` chain. The single-dealer simulation's
-//! sort-and-scan draws are unchanged from the pre-seam code (a seeded prefix pin
-//! test); a source that cannot share a holder's own input (PRSS today) makes any
-//! DISTINCT fail closed. The
-//! final oblivious output stage draws from the SAME source
+//! via the [`crate::compare`] `*_through` chain. A seeded test pins the current
+//! full-width sort-and-scan draw prefix. A source that cannot share a holder's
+//! own input (PRSS today) makes DISTINCT fail closed. The final oblivious output
+//! stage draws from the same source
 //! (`oblivious_join::oblivious_set_output_through`), so one continuous
 //! source covers the whole operator — and because that stage always shares the
 //! real-row tag and the payload limbs, even an EMPTY DISTINCT now fails closed
 //! under PRSS.
 
-use crate::compare::{
-    secure_equal_to_bit_through, secure_greater_than_through, COMPARE_MAX_EXCLUSIVE,
-};
+use crate::compare::{secure_equal_to_bit_through, secure_key_greater_than_through};
 use crate::field::Fp;
 use crate::oblivious::SortingNetwork;
 use crate::oblivious_join::{
@@ -147,20 +126,18 @@ const OBJECT_VAR: &str = "__pp_b";
 /// guard, not a tuning knob.
 pub const MAX_DISTINCT_ROWS: usize = 1 << 12; // 4096
 
-/// One candidate endpoint pair whose endpoints are **secret** join keys. The keys
-/// are compared in MPC and never reconstructed; the terms are the disclosed-on-
-/// output payload (convention #4 — the path result is the disclosed binding). Both
-/// keys must be `< 2^`[`crate::compare::COMPARE_BITS`] (fail-closed, so the secure
-/// comparator's bit-decomposition is injective).
+/// One candidate endpoint pair for the trusted DISTINCT simulator. Both keys can
+/// be any canonical [`Fp`] field element. The terms are the payload disclosed
+/// when the pair survives DISTINCT.
 /// `Debug` is hand-written: both keys are private, and both terms are disclosed
 /// only if the pair survives the DISTINCT — a `Debug` rendering is not that
 /// condition. All four fields are redacted; they stay public for the callers that
 /// legitimately read them.
 #[derive(Clone)]
 pub struct SecretEndpointPair {
-    /// The subject endpoint's private join key (compared, never reconstructed).
+    /// The subject endpoint's private join key.
     pub a_key: Fp,
-    /// The object endpoint's private join key (compared, never reconstructed).
+    /// The object endpoint's private join key.
     pub b_key: Fp,
     /// The subject endpoint's disclosed term (emitted iff this pair survives).
     pub a_term: Term,
@@ -239,9 +216,8 @@ fn secret_and(
 
 /// Secret-shared lexicographic strict-greater on the composite key `(a, b)`:
 /// `(a_i, b_i) > (a_j, b_j)` iff `a_i > a_j`, OR `a_i == a_j` AND `b_i > b_j`. Built
-/// from [`crate::compare::secure_greater_than`] +
-/// [`crate::compare::secure_equal_to_bit`] (their seam-drawing `*_through` forms);
-/// the result is a fresh degree-`t` 0/1 sharing that is **never opened** (it drives
+/// from full-field ordering and equality over the two limbs. The result is a
+/// fresh degree-`t` 0/1 sharing that is **never opened** (it drives
 /// the conditional swap arithmetically).
 fn lex_greater_bit(
     source: &mut dyn DistributedRandomness,
@@ -250,9 +226,9 @@ fn lex_greater_bit(
     a_j: Fp,
     b_j: Fp,
 ) -> Result<Vec<Share>, MpcError> {
-    let a_gt = secure_greater_than_through(source, a_i, a_j)?; // [a_i > a_j]
+    let a_gt = secure_key_greater_than_through(source, a_i, a_j)?; // [a_i > a_j]
     let a_eq = secure_equal_to_bit_through(source, a_i, a_j)?; // [a_i == a_j]
-    let b_gt = secure_greater_than_through(source, b_i, b_j)?; // [b_i > b_j]
+    let b_gt = secure_key_greater_than_through(source, b_i, b_j)?; // [b_i > b_j]
 
     // tie_break = [a_i == a_j] ∧ [b_i > b_j]
     let tie_break = secret_and(source, &a_eq, &b_gt)?;
@@ -304,13 +280,8 @@ fn const_sharing(n: usize, c: Fp) -> Vec<Share> {
 
 /// Fail-closed parameter checks: `n >= 2t+1` (the conditional swap / AND / compare
 /// all need the degree-reduction headroom), `N` within [`MAX_DISTINCT_ROWS`],
-/// `bound >= N` (never truncate a distinct pair), and every key `< 2^COMPARE_BITS`.
-/// Public shape checks precede the data-dependent key-range check; all precede draws.
-fn check_params(
-    backend: &ShamirBackend,
-    pairs: &[SecretEndpointPair],
-    bound: usize,
-) -> Result<(), MpcError> {
+/// and `bound >= N` (never truncate a distinct pair). All checks precede draws.
+fn check_params(backend: &ShamirBackend, row_count: usize, bound: usize) -> Result<(), MpcError> {
     let t = backend.threshold();
     if backend.parties() < 2 * t + 1 {
         return Err(MpcError::Protocol(format!(
@@ -319,12 +290,11 @@ fn check_params(
             backend.parties()
         )));
     }
-    if pairs.len() > MAX_DISTINCT_ROWS {
+    if row_count > MAX_DISTINCT_ROWS {
         return Err(MpcError::Protocol(format!(
-            "hidden-key DISTINCT over N={} rows exceeds the MAX_DISTINCT_ROWS cap of {} — \
-             refusing (the O(N log² N) oblivious sort would be a CPU/round denial-of-service)",
-            pairs.len(),
-            MAX_DISTINCT_ROWS
+            "hidden-key DISTINCT over N={row_count} rows exceeds the MAX_DISTINCT_ROWS cap of \
+             {MAX_DISTINCT_ROWS} — refusing (the O(N log² N) oblivious sort would be a CPU/round \
+             denial-of-service)"
         )));
     }
     // The guarantee is: BEFORE ANY DRAW OR ALLOCATION, not "first". The checks
@@ -333,20 +303,11 @@ fn check_params(
     // and no `B`-sized allocation can precede this. The sort-and-scan draws per
     // comparison and the output stage materialises `B` slots.
     crate::oblivious_join::check_output_bound_cap(bound)?;
-    if bound < pairs.len() {
+    if bound < row_count {
         return Err(MpcError::Protocol(format!(
-            "hidden-key DISTINCT: padded bound B={bound} < row count {} — would truncate \
-             candidates and could drop a distinct pair",
-            pairs.len()
+            "hidden-key DISTINCT: padded bound B={bound} < row count {row_count} — would truncate \
+             candidates and could drop a distinct pair"
         )));
-    }
-    for (k, p) in pairs.iter().enumerate() {
-        if p.a_key.value() >= COMPARE_MAX_EXCLUSIVE || p.b_key.value() >= COMPARE_MAX_EXCLUSIVE {
-            return Err(MpcError::Protocol(format!(
-                "hidden-key DISTINCT: row {k} has a key >= 2^COMPARE_BITS ({COMPARE_MAX_EXCLUSIVE}) \
-                 — out of the secure comparator's injective range",
-            )));
-        }
     }
     Ok(())
 }
@@ -449,9 +410,8 @@ fn build_distinct_candidates(
 /// Evaluate the hidden-key endpoint **DISTINCT** over `pairs` and return the
 /// disclosed distinct endpoint terms as a [`PartialResult`] with
 /// `vars == [?__pp_a, ?__pp_b]` (real rows only, dummies filtered, in canonical
-/// order — the SET result is order-independent). Duplicate *secret* pairs are
-/// collapsed without opening any key; `bound` is the public padded `B` (must cover
-/// `pairs.len()` — fail-closed).
+/// order). The simulator host must be trusted with the input keys and terms.
+/// The public padded `bound` must cover `pairs.len()`.
 ///
 /// See the module docs for the full construction and the (semi-honest,
 /// honest-majority) security tier.
@@ -498,20 +458,14 @@ pub fn distinct_hidden_pairs_slots(
     )
 }
 
-/// [`distinct_hidden_pairs_slots`] with the sort-and-scan stage's randomness drawn
-/// through the [`DistributedRandomness`] seam (sq-yyro, issue #6117), and — since
-/// #6117 step 6 — the output stage's too. Under the single-dealer simulation the
-/// REVEALED multiset and the [`DistinctCost`] are unchanged from the pre-seam code,
-/// and the sort-and-scan prefix of the draw transcript is pinned unchanged; the
-/// revealed slot ORDER moved, since the shuffle now samples a different point of
-/// one continuous keystream rather than a second dealer's fresh one.
+/// [`distinct_hidden_pairs_slots`] with one continuous [`DistributedRandomness`]
+/// source for the full-width sort and scan and the oblivious output stage
+/// ([`oblivious_set_output_through`]). The shuffle draws from the same source
+/// after the sort and scan.
+///
 /// A source whose `(n, t)` differs from `backend`'s is
 /// refused ([`require_source_matches`]); a source that cannot share a holder's own
 /// input (PRSS today) makes the DISTINCT fail closed with that source's error.
-/// The oblivious output stage draws from the SAME `source`
-/// ([`oblivious_set_output_through`]) — one continuous source for the whole
-/// operator, where it previously minted a second dealer from `backend` and
-/// restarted the keystream.
 pub(crate) fn distinct_hidden_pairs_slots_through(
     source: &mut dyn DistributedRandomness,
     backend: &ShamirBackend,
@@ -534,7 +488,7 @@ pub(crate) fn distinct_hidden_pairs_slots_through(
     )?;
 
     require_source_matches(source, backend)?;
-    check_params(backend, pairs, bound)?;
+    check_params(backend, pairs.len(), bound)?;
     let (candidates, sort_ce, adj_eq) = build_distinct_candidates(backend, source, pairs)?;
     let (slots, _out_cost) =
         oblivious_set_output_through(source, backend, &candidates, widths, bound)?;
@@ -611,7 +565,7 @@ fn distinct_hidden_pairs_oblivious_through(
     )?;
 
     require_source_matches(source, backend)?;
-    check_params(backend, pairs, bound)?;
+    check_params(backend, pairs.len(), bound)?;
     let (candidates, _ce, _eq) = build_distinct_candidates(backend, source, pairs)?;
     oblivious_set_output_through(source, backend, &candidates, widths, bound)
 }

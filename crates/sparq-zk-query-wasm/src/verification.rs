@@ -7,7 +7,6 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sparq_query_protocol::{consume_challenge, ChallengeStore};
 use sparq_zk_query::{
-    credential::SuiteEncoder,
     request::Request,
     statement::{Layout, Statement},
 };
@@ -41,7 +40,7 @@ pub(crate) fn statement(request: &Request, presentation: &PresentationWire) -> R
         request_digest: request.digest(),
         input_commitment: p.input_commitment,
         signature_mode: request.signature_mode().word(),
-        result: p.result.encode(&SuiteEncoder).map_err(err)?,
+        result: p.result.encode_for_plan(&plan).map_err(err)?,
     };
     let public = Layout::new(&plan)
         .reconstruct_authenticated_mode(

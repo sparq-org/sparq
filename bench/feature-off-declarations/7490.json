@@ -1,0 +1,5 @@
+{
+  "pr": 7490,
+  "date": "2026-12-12",
+  "reason": "EXPLAIN now applies ASK simplification, plans fixed GRAPH targets in the visible named graph and defers variable GRAPH scans. This planning code and the evaluator changes that borrow flat patterns and distinguish preparation from scanning compile into the default WebAssembly bundle even with value-join disabled."
+}

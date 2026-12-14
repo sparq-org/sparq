@@ -45,6 +45,26 @@ pub enum Expr {
     },
 }
 
+impl Expr {
+    pub(crate) fn visit_variables(&self, visit: &mut impl FnMut(Var)) {
+        match self {
+            Self::Term(Slot::Variable(v)) => visit(*v),
+            Self::Term(Slot::Parameter(_)) => (),
+            Self::Compare(_, a, b) | Self::And(a, b) | Self::Or(a, b) => {
+                a.visit_variables(visit);
+                b.visit_variables(visit);
+            }
+            Self::Not(a) | Self::InList { value: a, .. } => a.visit_variables(visit),
+            Self::In(a, list) => {
+                a.visit_variables(visit);
+                for b in list {
+                    b.visit_variables(visit);
+                }
+            }
+        }
+    }
+}
+
 /// The datatype family the generator reads from a public term constant in an expression.
 /// Two constants of one class generate the same program; this is the only parameter
 /// property in the hash.
@@ -113,7 +133,7 @@ pub enum Parameter {
 }
 
 /// Every operator produces lexicographically ordered term encodings in schema order.
-/// Equal rows retain multiplicity unless the operator is explicitly DISTINCT.
+/// Ordering preserves multiplicity for bag-valued operators.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CanonicalOrder {
     TermEncoding,
@@ -237,6 +257,7 @@ pub struct Plan {
     pub(crate) variable_names: Vec<String>,
     pub(crate) result: NodeId,
     pub(crate) form: ResultForm,
+    pub(crate) disclosure: crate::disclosure::Disclosure,
 }
 
 impl Plan {
@@ -329,6 +350,15 @@ impl Plan {
         &self.nodes[self.result as usize].output
     }
 
+    pub(crate) fn supports_bucket_bound_check(&self) -> bool {
+        self.bounds.rows_per_table == self.capacity.rows_per_table && self.has_uniform_row_bucket()
+    }
+
+    fn has_uniform_row_bucket(&self) -> bool {
+        !crate::credential_graphs::is_profile(self)
+            && self.nodes.iter().all(|n| n.output.capacity == self.capacity.rows_per_table)
+    }
+
     /// The canonical-envelope encoding: [`Self::canonical_bytes_for`] in production mode.
     pub fn canonical_bytes(&self) -> Vec<u8> {
         self.canonical_bytes_for(GenerationMode::CanonicalEnvelope)
@@ -340,7 +370,31 @@ impl Plan {
     /// the classes of public list members or pattern constants, which the generator never
     /// reads.
     pub fn canonical_bytes_for(&self, mode: GenerationMode) -> Vec<u8> {
-        let mut w = Encoding(b"sparq.noir-query.plan\0\x06".to_vec(), &self.parameters);
+        let d = &self.disclosure;
+        // Preserve the exact version-six bytes for unaffected requests.
+        let mut w = Encoding(b"sparq.noir-query.plan\0".to_vec(), &self.parameters);
+        if *d == Default::default() {
+            w.u8(6);
+        } else {
+            w.u8(7);
+            w.u8(u8::from(d.distinct));
+            w.u8(u8::from(d.folded));
+            w.len(d.order.len());
+            for key in &d.order {
+                w.len(key.column);
+                w.u8(u8::from(key.descending));
+            }
+            w.len(d.projection.len());
+            for &v in &d.projection {
+                w.u32(v);
+            }
+            w.len(d.bindings.len());
+            for op in &d.bindings {
+                let bytes = op.canonical_bytes(&self.parameters);
+                w.len(bytes.len());
+                w.0.extend(bytes);
+            }
+        }
         w.u8(mode as u8);
         for n in [
             self.capacity.credentials,
@@ -452,6 +506,13 @@ impl Plan {
                 }
             }
         }
+        // Uniform buckets previously shared an identity even when their
+        // public ceilings selected different bound checks. Keep the exact
+        // bucket identity, and tag the independent check for uniform buckets.
+        // Heterogeneous buckets and credential profiles already imply it.
+        if self.has_uniform_row_bucket() && !self.supports_bucket_bound_check() {
+            w.u8(1);
+        }
         w.0
     }
 
@@ -551,7 +612,7 @@ impl Encoding<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{lower::lower, Error};
+    use crate::{lower::lower, plan_closed::with_row_bounds, Error};
 
     #[test]
     fn check_credential_counts_enforces_each_slots_public_bound() {
@@ -571,5 +632,29 @@ mod tests {
             plan.check_credential_counts(&[3, 4]),
             Err(Error::Capacity(reason)) if reason == "per-credential quad count"
         ));
+    }
+    #[test]
+    fn supports_bucket_bound_check_requires_an_exact_uniform_bucket() {
+        let bounds = |rows_per_table| Bounds {
+            credentials: 1,
+            quads_per_credential: 4,
+            rows_per_table,
+        };
+        let query = "SELECT ?s { ?s <urn:p> ?o }";
+        for (ceiling, expected) in [(1, false), (2, true), (3, false), (4, true), (8, true)] {
+            let plan = lower(query, bounds(ceiling)).unwrap();
+            assert_eq!(plan.supports_bucket_bound_check(), expected, "{ceiling}");
+        }
+        let plan = lower(query, bounds(4)).unwrap();
+        let mut rows = vec![4; plan.nodes().len()];
+        rows[0] = 2;
+        let heterogeneous = with_row_bounds(plan.clone(), bounds(4), &rows).unwrap();
+        assert!(!heterogeneous.supports_bucket_bound_check());
+        rows.fill(4);
+        let independent = with_row_bounds(plan, bounds(8), &rows).unwrap();
+        assert!(!independent.supports_bucket_bound_check());
+        assert!(!crate::credential_graphs::lower(query, bounds(4))
+            .unwrap()
+            .supports_bucket_bound_check());
     }
 }

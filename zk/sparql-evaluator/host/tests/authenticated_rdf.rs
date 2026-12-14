@@ -8,8 +8,7 @@
 //! in `authenticated_rdf_genuine.rs`; both are ignored drivers. Every nonce store
 //! here is an in-memory test double, never a production store.
 //!
-//! They still link the embedded V6 artifact, so they need the feature's guest
-//! build and its not-yet-generated lock; at the current checkpoint they are unrun.
+//! They still link the embedded V6 artifact, so they need the feature's guest build.
 #![cfg(feature = "authenticated-rdf")]
 
 #[path = "support/authenticated_rdf.rs"]
@@ -307,5 +306,57 @@ fn paper_queries_run_on_the_payment_credential_under_both_suites() {
         assert!(results.windows(2).all(|pair| pair[0] == pair[1]), "{name}");
         let shown = format!("{:?}", results[0]);
         assert!(shown.contains(needle) || (needle == "false" && shown.contains("false")), "{name}: {shown}");
+    }
+}
+
+#[test]
+fn p256_policy_requires_a_compressed_key_and_hidden_signatures() {
+    let witness = fixture::p256_witness(NONCE);
+    let journal = auth::evaluate(&witness).unwrap();
+    assert_eq!(journal.result, Expect::Ask(true).result());
+    assert!(journal.signed_messages.is_empty());
+    let mut revealed = witness.clone();
+    revealed.request.policy.signature_mode = auth::SignatureMode::Revealed;
+    revealed.dataset.credentials[0].signature.clear();
+    let mode_error = sparq_proved_evaluator_model::Rejected("P-256 requires hidden signature mode");
+    assert_eq!(
+        auth::validate_request(&revealed.request),
+        Err(mode_error.clone())
+    );
+    assert_eq!(auth::evaluate(&revealed).unwrap_err(), mode_error);
+
+    for (label, bytes) in fixture::other_p256_encodings() {
+        let mut changed = witness.clone();
+        changed.request.policy.authorization[0].public_key = bytes;
+        assert_eq!(
+            auth::validate_request(&changed.request),
+            Err(sparq_proved_evaluator_model::Rejected(
+                "P-256 key must be compressed SEC1"
+            )),
+            "{label}"
+        );
+        assert!(auth::dataset_commitment(&changed.dataset, &changed.request.policy).is_err());
+    }
+    let mut changed = witness.clone();
+    changed.request.policy.authorization[0].public_key[0] ^= 1;
+    assert!(auth::evaluate(&changed).is_err());
+    let mut changed = witness;
+    changed.dataset.credentials[0].signature.push(0);
+    assert!(auth::evaluate(&changed).is_err());
+}
+
+#[test]
+fn p256_credential_graph_joins_only_its_verified_issuer() {
+    let mut witness = fixture::p256_witness(NONCE);
+    for (issuer, expected) in [(fixture::W3C_ISSUER, true), (fixture::OTHER_ISSUER, false)] {
+        witness.request.query = format!(
+            "PREFIX vcq: <https://w3id.org/sparq/vcq#>
+             ASK {{ GRAPH vcq:verifiedIssuers {{ ?g vcq:verifiedIssuer <{issuer}> }}
+                   GRAPH ?g {{ ?c <https://schema.org/name> \"Alumni Credential\" }} }}"
+        );
+        check_query_profile(&witness.request).unwrap();
+        let journal = auth::evaluate(&witness).unwrap();
+        assert_eq!(journal.result, Expect::Ask(expected).result());
+        auth::bind_journal(&journal, &witness.request).unwrap();
     }
 }

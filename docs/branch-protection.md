@@ -17,7 +17,7 @@ There is exactly **one** required status check (maintainer decision, 2026-10-05)
 
 | Required check | Workflow | What it covers |
 |---|---|---|
-| **`ci-fast`** | [`.github/workflows/ci-fast.yml`](../.github/workflows/ci-fast.yml) | clippy `-D warnings`, nextest + doctests on the core crates and on sparq-reason, and the W3C SPARQL conformance ratchet. The lint job also checks unsafe register locations and counts on PRs changing `crates/**/*.rs`, the register, snapshot, checker or its workflows, and on every non-PR run. The `ci-fast` job is an ordinary `needs:` aggregator over those four jobs — no cross-workflow polling. |
+| **`ci-fast`** | [`.github/workflows/ci-fast.yml`](../.github/workflows/ci-fast.yml) | Clippy `-D warnings`, nextest and doctests for the core crates and sparq-reason, and the W3C SPARQL conformance ratchet. The lint job also checks unsafe register locations and counts on PRs changing `crates/**/*.rs`, the register, snapshot, checker or its workflows, and on every non-PR run. The detached evaluator docs job builds rustdoc with `-D warnings` for `phase-cycles` and all features and checks generated adapter links when evaluator inputs change or the diff is uncertain. The `ci-fast` job requires success from each of these jobs through `needs`. |
 
 `strict_required_status_checks_policy` is `false` (PRs need not be rebased onto `main`
 before merging). `ci-fast` also runs on `merge_group`, so it works with or without the

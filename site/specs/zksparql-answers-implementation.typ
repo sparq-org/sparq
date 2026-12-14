@@ -32,7 +32,11 @@ an external cryptographic audit.
     has no `trustedIssuers`],
   [`urn:sparq:vcq:method:` \ `risc0-authenticated-rdf:v5` (RISC Zero program)], [The full
     result of SELECT, ASK and CONSTRUCT queries in its fragment], [`eddsa-rdfc-2022` against
-    `IssuerKeys`, inside the proof],
+    listed keys, or open issuers in revealed mode through the low-level host.
+    The hidden answer profile also supports P-256 `ecdsa-rdfc-2019` and
+    `eddsa-sha256-merkle-2026`],
+  [`urn:sparq:vcq:method:` \ `noir-query:v1` (Noir)], [Bounded exact ASK and SELECT],
+    [Listed, trust-list reference and open in Rust],
   [`urn:sparq:vcq:method:` \ `noir-selected-support-unsigned:v2` (Noir circuits)], [Only that
     returned solutions are solutions: ASK when `true`, and SELECT over basic graph patterns
     with integer FILTERs; not usable with the data model yet (@sec-impl)], [Schnorr
@@ -42,6 +46,12 @@ an external cryptographic audit.
     checks the signatures and evaluates the query itself. Its dataset commitment is the one
     `risc0-authenticated-rdf:v5` computes, so one agreed commitment serves both. A baseline
     that hides nothing.], [`eddsa-rdfc-2022` against `IssuerKeys`, by the verifier],
+  [`full-disclosure:v1` (answer comparison)], [Reevaluation of the full credentials],
+    [`eddsa-rdfc-2022` or P-256 `ecdsa-rdfc-2019`],
+  [`selective-disclosure:v1` (answer comparison)], [Reevaluation of the disclosed claims],
+    [P-256 `ecdsa-sd-2023` or baseline `bbs-2023`],
+  [`zkrdf:v1` (answer comparison)], [Positive answers from a disclosed view],
+    [BBS-based by construction, using `zkrdf-bbs-sha256-v1`],
   [`urn:sparq:vcq:method:` \ `tee-attestation:v1` (`proof-methods/tee`)], [The full result,
     attested by a program in an AWS Nitro Enclave whose attestation document carries the
     statement digest. Only the `aws-nitro` platform is built.], [`eddsa-rdfc-2022`, inside the
@@ -58,12 +68,6 @@ following methods are proposed and not built. Their IRIs use the same prefix and
   columns: (1.5fr, 1fr, 2fr),
   align: (left, left, left),
   table.header[Name][Evidence kind][What it is],
-  [`selective-disclosure-reevaluation`], [disclosed credentials, selectively], [The holder
-    discloses, with `bbs-2023` or `ecdsa-sd-2023`, the claims each returned solution uses,
-    together with any claims the issuer made mandatory to disclose and the structure the
-    cryptosuite needs; the verifier checks them and evaluates the query over them. It can
-    show only that returned solutions are solutions, so it supports the same results as the
-    Noir method above.],
   [`vole-designated-verifier`], [zero-knowledge proof, interactive, designated-verifier],
   [An interactive proof based on VOLE. It convinces only the verifier that took part.],
   [`tee-attestation` on other platforms], [attestation], [The `parameters` name the platform:
@@ -156,8 +160,9 @@ credentials; how holder and verifier agree on the same version of the list, for 
 the verifier resolving it at a stated time and putting a digest of the sorted key set in the
 request; and how a proof shows that each credential's key is in that set, for example by a
 Merkle membership proof against that digest, which also keeps hidden which listed issuer
-signed. Until then a verifier that trusts the issuers on a list can resolve the list itself
-and send the result as `IssuerKeys` entries. A vocabulary for verifier trust policies is
+signed. A verifier can already resolve these sources into `IssuerKeys` or pin a snapshot
+in a supported proof method's list format using `TrustListReference`. The latter does
+not define how to interpret a particular framework's entries. A vocabulary for verifier trust policies is
 also planned by the W3C Verifiable Credentials Working Group ("Verifiable Issuers and
 Verifiers"); a later version of the data model should reuse it.
 
@@ -211,6 +216,22 @@ order. The verifier checks each disclosed signature before verifying the proof. 
 program binds the messages and keys to the same openings and trust set that supply the reserved
 issuer graph. Hidden mode checks signatures inside the circuit. The modes share the compiled
 program and verification key, and the request digest binds the selected mode.
+
+The research-grade, externally unaudited Rust query method keeps the original parameters
+for listed issuers. For a reference its canonical parameters add `issuerPolicy` set to
+`trustList`, `trustListUrl` and `trustListDigest` (unpadded base64url). For open issuers
+they add `issuerPolicy` set to `open` and select revealed mode. Both forms reserve zero
+issuer root and depth in the request. The verifier derives the actual public words from
+detached evidence as specified in the credential statement profile. This leaves the
+plan and verification key unchanged. The Node package uses listed issuers.
+
+The V5 zkVM host supports only listed and open issuers. `OpenIssuerRequest` derives a
+separate guest nonce for open mode and uses the unchanged revealed guest. Its request
+digest binds the disclosed table. Any verifier-agreed dataset commitment must cover
+that table and revealed mode. The verifier checks each signature against the method
+named by the receipt, rejects unused table entries and applies its decision in journal
+order. The low-level host consumes the original nonce on acceptance. The separate
+`vcq-authenticated` adapter remains listed only.
 
 The envelope uses the following public group,
 after the result and before `credential_quad_bounds`, with exactly this declaration order:

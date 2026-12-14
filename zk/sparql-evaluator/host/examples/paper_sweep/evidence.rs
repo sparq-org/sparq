@@ -126,7 +126,7 @@ fn witness(
     let policy = Policy::new(vec![AuthorizedKey {
         issuer: issuer.into(),
         verification_method: method.into(),
-        public_key: key().verifying_key().to_bytes(),
+        public_key: key().verifying_key().to_bytes().to_vec(),
     }])
     .with_cryptosuite(suite)
     .with_signature_mode(mode);

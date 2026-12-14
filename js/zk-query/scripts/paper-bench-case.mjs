@@ -9,7 +9,8 @@ import { canonicalGraph, issueFixture } from './test-credentials.mjs';
 
 const table = JSON.parse(readFileSync(new URL('../assets/catalogue.json', import.meta.url)));
 const n0 = [{ name: 'authenticated-smoke', sources: [canonicalGraph('')] },
-  ...JSON.parse(readFileSync(new URL('../test/fixtures/n0.json', import.meta.url)))];
+  ...JSON.parse(readFileSync(new URL('../test/fixtures/n0.json', import.meta.url))),
+  { name: 'released-bindings', sources: [readFileSync(new URL('../test/fixtures/released-bindings.nq', import.meta.url), 'utf8')] }];
 const xsd = 'http://www.w3.org/2001/XMLSchema#';
 const trueRow = [[`"true"^^<${xsd}boolean>`]];
 const wasmRefusal = 'catalogue plan requires the native prover backend';
@@ -64,7 +65,6 @@ function fixtureFor(name) {
 function expectedN0(result, name) {
   const rdfType = '<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>';
   const issuer = '<https://www.w3.org/2018/credentials#issuer>';
-  const verifiedIssuer = '<https://w3id.org/sparq/vcq#verifiedIssuer>';
   const integer = n => `"${n}"^^<${xsd}integer>`;
   const a = '<urn:a>', b = '<urn:b>', p = '<urn:p>';
   const expected = {
@@ -77,9 +77,17 @@ function expectedN0(result, name) {
     'date-range': { variables: ['s'], rows: [[a]] },
     membership: { variables: ['s'], rows: [[a]] },
     values: { variables: ['s'], rows: [[a], [a], [b]] },
-    'projection-bag': { variables: ['p'], rows: [[p], [p], [issuer], [rdfType], [verifiedIssuer]] },
-    distinct: { variables: ['p'], rows: [[p], [issuer], [rdfType], [verifiedIssuer]] },
+    'projection-bag': { variables: ['p'], rows: [[p], [p], [issuer], [rdfType]] },
+    distinct: { variables: ['p'], rows: [[p], [issuer], [rdfType]] },
   };
+  if (name === 'released-bindings') {
+    const yes = trueRow[0][0];
+    assert.deepEqual(result, {
+      variables: ['age', 'adult', 'copy', 'yes'],
+      rows: [[integer(19), yes, integer(19), yes], [integer(17), `"false"^^<${xsd}boolean>`, integer(17), yes]],
+    });
+    return;
+  }
   // Without ORDER BY the slice may select either eligible row.
   if (name === 'slice') {
     assert.deepEqual(result.variables, ['s']);

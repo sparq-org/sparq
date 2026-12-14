@@ -47,6 +47,9 @@ fn deleted_cache_is_lazy_reused_and_accounted() {
     let mut store = TripleStore::from_triples(triples());
     store.apply_delta(&[], &[[1, 1, 2], [2, 2, 4], [3, 3, 6]]);
     let ov = store.overlay.as_ref().unwrap();
+    // A full dump can start merging without building a deletion projection.
+    let flow = store.scan_batches(&[None; 3], None, |_| std::ops::ControlFlow::Break(()));
+    assert!(flow.is_break());
     assert!(ov.deleted_by_perm.iter().all(|s| s.get().is_none()));
     let cold_heap = ov.heap_bytes();
     let mut expected_heap = cold_heap;

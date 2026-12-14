@@ -18,6 +18,13 @@ const checked = await verify({ request: stored, presentation, seenNonces });
 if (!checked.verified) throw new Error(checked.reason);
 ```
 
+Use `verify` on the full RDF result. For eligible catalogue plans it
+recomputes projected bindings, checks unsliced order on disclosed keys
+and checks terminal DISTINCT or REDUCED uniqueness before accepting a proof.
+The `released-bindings` example combines these checks. Its constant filter
+is folded at plan time. Issue a fresh request for the updated catalogue key.
+Hidden inputs, removed rows and sliced results still require circuit checks.
+
 Keep the verifier's own stored request. Its query, audience, bounds, challenge,
 issuer set and key are authoritative. Do not substitute presentation metadata.
 Missing catalogue plans and mismatched keys refuse. Request constants remain
@@ -25,6 +32,8 @@ public parameters, while capacities select a compiled shape.
 The reserved issuer graph changes the plan encoding and all catalogue plan hashes.
 Finish outstanding requests with the issuing package version or issue fresh requests
 after upgrading.
+Reissue requests for the one-row authenticated smoke profile after its plan
+identity migration. Its verification key remains the same.
 
 Set `policy.signatureMode` to `'revealed'` when creating the stored request to
 disclose each credential's issuer Schnorr signature, signed digest word and
@@ -77,6 +86,11 @@ must equal `trustedIssuers`. Rust derives its canonical authorization root and
 membership paths. Signed graphs must include a VerifiableCredential root and
 issuer IRI, and the proof configuration must name the authorized verification
 method. Issuance preserves the supplied graph; it adds no envelope properties.
+Pass credentials in presentation order with distinct signed messages.
+In FILTER, membership and released bindings, a language-tagged literal compares
+unequal to a plain string or a well-typed number. For two distinct literal terms,
+an ill-typed literal or an unsupported datatype causes an expression error.
+Repeated messages cause `CREDENTIAL_NOT_ADMITTED_ERROR` in either signature mode.
 Default graph patterns read the merged credential claims. In issuer-scoped
 queries, join the credential graph label to an assertion in the reserved graph.
 
@@ -105,6 +119,10 @@ credential's `confidenceMethod` Multikey; needs `openingProfile: 'long-objects'`
 `earliestCreated` (epoch milliseconds), `tableRowBounds` and `openingProfile`.
 The holder calls `prove({ request, credentials, holder, statusLists })`, with
 `holder` from `holderKeygen()` (or test-only `testHolderKeygen(seedHex)`).
+An interpreter capacity failure rejects `prove` with `capacity refusal`. Supply
+`onCapacityDiagnostic(reason)` to inspect the reason locally. The callback can
+be async and may finish after `prove` rejects. Callback exceptions and promise
+rejections are discarded. The underlying binding is `prepareProofWithCapacityDiagnostics`.
 Set bits, unaccepted or missing lists and missing or unrequested holder keys
 refuse before proving; out-of-window, too-old or foreign-holder credentials refuse
 at witness execution. Without envelope fields, `prove({ request, credentials })`
@@ -148,8 +166,9 @@ checks pinned native proof verification and the portable operator prover.
 The catalogue route is a trust assumption: in Node, holder and verifier both rely
 on the package's digest-pinned mapping from plan to program and key, rebuilt in CI
 from the native compiler. Only catalogued query shapes work, and the catalogue
-fixes each shape's row buckets (the holder's allow-list). A native party can check
-any entry by compiling the plan itself.
+fixes each shape's `tableRowBounds` and public `rowsPerTable` limit. Node checks
+this allow-list when creating a request and before witness preparation. The native
+holder defaults to the same list. See the [query-method contracts](../zk-query-proofs/references/query-method-contracts.md#holder-row-bucket-policy).
 
 For a verifier-agreed `inputCommitment`, the holder passes the existing commitment's
 salt as `backend: { type: 'native', presentationSaltHex }` (or the corresponding

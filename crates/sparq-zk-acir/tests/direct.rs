@@ -1,0 +1,1558 @@
+mod fixture;
+use fixture::{catalogue, Fixture, SALT};
+use sparq_query_protocol::*;
+use sparq_zk_acir::{compiler, emit};
+use sparq_zk_query::{
+    answer::Answer,
+    credential::SuiteEncoder,
+    driver::{BackendWitness, Compiler},
+    interp::ResultValue,
+    plan::Operator,
+    request::{IssuerPolicy, Request, PROFILE, SUITE},
+    Error,
+};
+use std::{path::Path, sync::Mutex};
+
+#[test]
+fn witness_is_independent_of_program_and_checks_four_controls() {
+    for name in ["authenticated-smoke", "bgp", "integer-range", "date-range"] {
+        let f = Fixture::new(&catalogue(name)).unwrap();
+        let compiled = emit(&f.plan, None).unwrap();
+        let solved = emit(&f.plan, Some(f.input())).unwrap();
+        assert_eq!(compiled.artifact, solved.artifact);
+        assert!(compiled.witness.is_none() && solved.witness.is_some());
+        assert!(!compiled.opcodes.contains_key("BrilligCall"));
+        f.controls();
+    }
+}
+
+#[test]
+fn same_shape_uses_same_bytecode_across_query_constants() {
+    let mut x = catalogue("bgp");
+    let a = Fixture::new(&x).unwrap();
+    x["query"] = "SELECT ?s ?x WHERE {?s <urn:other> ?x}".into();
+    let b = Fixture::new(&x).unwrap();
+    assert_eq!(a.plan.canonical_bytes(), b.plan.canonical_bytes());
+    assert_ne!(a.public, b.public);
+    assert_eq!(
+        emit(&a.plan, Some(a.input())).unwrap().artifact,
+        emit(&b.plan, Some(b.input())).unwrap().artifact
+    );
+}
+
+#[test]
+fn refuses_unsupported_path_before_proving() {
+    let mut x = catalogue("bgp");
+    x["query"] = "SELECT ?x WHERE { <urn:s> <urn:p>+ ?x }".into();
+    let p = fixture::plan(&x).unwrap();
+    assert!(matches!(emit(&p, None), Err(Error::Unsupported(_))));
+}
+
+fn with_object(query: &str, object: &str) -> Fixture {
+    let mut x = catalogue("bgp");
+    x["query"] = query.into();
+    x["sources"] = serde_json::json!([format!("<urn:s> <urn:p> {object} .")]);
+    Fixture::new(&x).unwrap()
+}
+
+fn typed(lex: &str, ty: &str) -> String {
+    format!(r#""{lex}"^^<http://www.w3.org/2001/XMLSchema#{ty}>"#)
+}
+
+fn literal_filter_cases() -> impl Iterator<Item = (Fixture, bool)> {
+    [
+        ("?x != 1", true),
+        ("?x NOT IN (2)", true),
+        ("!(?x = 'a')", true),
+        ("!(?x IN (1, 'a'))", true),
+        ("!(?x = 1 && ?x = 'a')", true),
+        ("?x = 'a'@en", true),
+        ("?x = 'a'@fr", false),
+        ("?x != 'a'^^<urn:opaque>", false),
+        ("'a'^^<urn:opaque> = 'a'^^<urn:opaque>", true),
+        ("'1' != 1", true),
+        ("1 = 1.0", true),
+        ("!('x'^^<http://www.w3.org/2001/XMLSchema#date> = 1)", false),
+        (
+            "1 NOT IN ('x'^^<http://www.w3.org/2001/XMLSchema#date>)",
+            false,
+        ),
+    ]
+    .into_iter()
+    .map(|(expr, expected)| {
+        let query = format!("ASK {{ VALUES ?x {{ 'a'@en }} FILTER({expr}) }}");
+        (with_object(&query, "<urn:o>"), expected)
+    })
+}
+
+#[test]
+fn literal_filter_equality_matches_the_method() {
+    for (f, expected) in literal_filter_cases() {
+        assert_eq!(f.trace.result, ResultValue::Ask(expected));
+        let solved = emit(&f.plan, Some(f.input())).unwrap();
+        assert_eq!(solved.artifact, emit(&f.plan, None).unwrap().artifact);
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn literal_filter_equality_matches_generated_noir() {
+    for (f, expected) in literal_filter_cases() {
+        assert_eq!(f.trace.result, ResultValue::Ask(expected));
+        compare_with_noir(&[(f, None)]);
+    }
+}
+
+#[test]
+fn mixed_temporal_ordering_in_a_filter_is_an_expression_error() {
+    let date = typed("1970-01-01", "date");
+    let time = typed("1970-01-01T00:00:00Z", "dateTime");
+    for (object, constant) in [(&date, &time), (&time, &date)] {
+        for (condition, expected) in [
+            (format!("?x < {constant}"), false),
+            (format!("!(?x < {constant})"), false),
+            (format!("?x < {constant} || ?x = ?x"), true),
+        ] {
+            let query = format!("ASK {{ ?s <urn:p> ?x FILTER({condition}) }}");
+            let f = with_object(&query, object);
+            assert_eq!(f.trace.result, ResultValue::Ask(expected), "{query}");
+            let solved = emit(&f.plan, Some(f.input())).unwrap();
+            assert_eq!(solved.artifact, emit(&f.plan, None).unwrap().artifact);
+        }
+    }
+}
+
+#[test]
+fn released_distinct_covers_each_binding_in_both_directions() {
+    let mut f = with_object("SELECT DISTINCT ?x { VALUES ?x { 1 1 2 } }", "<urn:o>");
+    let result = f.plan.result_node() as usize;
+    assert!(f.plan.released_set());
+    let rows = &f.trace.tables[result].rows;
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .all(|r| r[0].key_class == 0 && r[0].key == [0; 32]));
+    f.noir_toml().unwrap();
+    let solved = emit(&f.plan, Some(f.input())).unwrap();
+    assert_eq!(solved.artifact, emit(&f.plan, None).unwrap().artifact);
+    f.controls();
+
+    // Match the statement to the altered terminal table. The set relation
+    // itself must reject missing rows, extra rows and padding as evidence.
+    let original = rows.clone();
+    for missing in [true, false] {
+        let mut altered = original.clone();
+        if missing {
+            altered.pop();
+        } else {
+            altered.insert(0, vec![Default::default()]);
+        }
+        f.trace.tables[result].rows.clone_from(&altered);
+        let ResultValue::Select { rows, .. } = &mut f.trace.result else {
+            unreachable!()
+        };
+        *rows = altered;
+        f.reconstruct().unwrap();
+        assert_eq!(
+            emit(&f.plan, Some(f.input())).err(),
+            Some(Error::Invalid("ACIR constraint in operator".into()))
+        );
+    }
+}
+
+#[test]
+fn private_distinct_retains_keys_for_the_filter_before_release() {
+    let f = with_object(
+        "SELECT DISTINCT ?x WHERE { { SELECT DISTINCT ?x WHERE { VALUES ?x { 1 1 2 } } } FILTER(?x > 1) }",
+        "<urn:o>",
+    );
+    let sets: Vec<_> = f
+        .plan
+        .nodes()
+        .iter()
+        .zip(&f.trace.tables)
+        .filter(|(n, _)| matches!(n.operator, Operator::Distinct(_)))
+        .map(|(_, t)| &t.rows)
+        .collect();
+    assert_eq!(sets.len(), 2);
+    assert_eq!(sets[0].len(), 2);
+    assert!(sets[0].iter().all(|row| row[0].key_class != 0));
+    assert_eq!(sets[1].len(), 1);
+    assert_eq!(sets[1][0][0].key_class, 0);
+    f.noir_toml().unwrap();
+    emit(&f.plan, Some(f.input())).unwrap();
+}
+
+fn released_ages() -> Answer {
+    let row = |age: i32| {
+        let age_term = Some(oxrdf::Literal::from(age).into());
+        vec![
+            age_term.clone(),
+            Some(oxrdf::Literal::from(age >= 18).into()),
+            age_term,
+            Some(oxrdf::Literal::from(true).into()),
+        ]
+    };
+    Answer::Select {
+        variables: ["age", "adult", "copy", "yes"].map(String::from).to_vec(),
+        rows: vec![row(19), row(17)],
+    }
+}
+
+#[test]
+fn projected_bindings_use_only_the_proved_columns_in_the_statement() {
+    let f = Fixture::new(&catalogue("released-bindings")).unwrap();
+    assert_eq!(f.plan.result_schema().variables.len(), 1);
+    let result = f.trace.witness_result(&f.plan).unwrap();
+    assert_eq!(released_ages().encode_for_plan(&f.plan).unwrap(), result);
+    let ages = [17, 19].map(|n| oxrdf::Literal::from(n).into());
+    let answer = Answer::release(&f.trace.result, &f.plan, &ages, &SuiteEncoder).unwrap();
+    assert_eq!(answer, released_ages());
+    f.noir_toml().unwrap();
+    emit(&f.plan, Some(f.input())).unwrap();
+}
+
+#[test]
+fn campaign_checks_released_columns_and_their_statement() {
+    let mut f = Fixture::new(&catalogue("released-bindings")).unwrap();
+    f.check_release(&[]).unwrap();
+    let original = f.public.clone();
+    let ResultValue::Select { variables, rows } = &mut f.trace.result else {
+        unreachable!()
+    };
+    assert_eq!(variables[1], "adult");
+    assert_ne!(rows[0][1], rows[1][1]);
+    rows[0][1] = rows[1][1];
+    f.reconstruct().unwrap();
+    assert_eq!(f.public, original);
+    assert_eq!(
+        f.check_release(&[]),
+        Err(Error::Invalid("released expression".into()))
+    );
+
+    let mut f = Fixture::new(&catalogue("authenticated-smoke")).unwrap();
+    f.trace = f.altered_result();
+    assert_eq!(
+        f.check_release(&[]),
+        Err(Error::Invalid("released statement mismatch".into()))
+    );
+}
+
+#[test]
+fn result_controls_rebind_only_the_answer_including_empty_selects() {
+    for query in [
+        "SELECT ?x { VALUES ?x { 1 2 } }",
+        "SELECT ?x { ?s <urn:absent> ?x }",
+        "SELECT DISTINCT (true AS ?ok) WHERE {}",
+    ] {
+        let f = with_object(query, "<urn:o>");
+        let altered = f.altered_result();
+        assert_eq!(altered.tables, f.trace.tables);
+        let honest = f.noir_toml().unwrap();
+        let changed = f.noir_trace(&altered).unwrap();
+        let mut fields: Vec<_> = honest
+            .lines()
+            .zip(changed.lines())
+            .filter(|(a, b)| a != b)
+            .map(|(a, _)| a.split_once(" = ").unwrap().0)
+            .collect();
+        fields.sort_unstable();
+        assert_eq!(fields, ["result", "statement_binding"]);
+        emit(&f.plan, Some(f.input())).unwrap();
+        f.controls();
+    }
+}
+
+#[test]
+fn credential_admission_names_unsupported_keys_even_without_a_scan() {
+    for (lex, ty, error) in [
+        (
+            "abc",
+            "integer",
+            Error::Unsupported("ACIR ill-typed literal".into()),
+        ),
+        (
+            "0.0000000000000000001",
+            "decimal",
+            Error::Capacity("ACIR literal key range".into()),
+        ),
+        (
+            "2026-01-01T00:00:00",
+            "dateTime",
+            Error::Unsupported("ACIR local dateTime".into()),
+        ),
+    ] {
+        let f = with_object("ASK {}", &typed(lex, ty));
+        assert_eq!(emit(&f.plan, Some(f.input())).err(), Some(error), "{ty}");
+    }
+}
+
+#[test]
+fn decimal_admission_counts_trailing_zeros_only_on_value_reads() {
+    let query = "ASK { ?s <urn:p> ?x FILTER(?x > 0) }";
+    let decimal = |n| typed(&format!("1.5{}", "0".repeat(n)), "decimal");
+    let f = with_object(query, &decimal(17));
+    emit(&f.plan, Some(f.input())).unwrap();
+    let f = with_object("ASK { ?s <urn:p> ?x }", &decimal(18));
+    emit(&f.plan, Some(f.input())).unwrap();
+    let f = with_object(query, &decimal(18));
+    assert_eq!(
+        emit(&f.plan, Some(f.input())).err(),
+        Some(Error::Capacity("ACIR decimal fractional digits".into()))
+    );
+}
+
+#[test]
+fn value_reads_name_out_of_profile_numeric_and_temporal_spellings() {
+    for (lex, ty, error) in [
+        (
+            "000000000000000000000000000000001",
+            "integer",
+            Error::Capacity("ACIR numeric lexical bytes".into()),
+        ),
+        (
+            "2026-01-01T00:00:00.100Z",
+            "dateTime",
+            Error::Unsupported("ACIR dateTime outside whole-second UTC form".into()),
+        ),
+    ] {
+        let f = with_object("ASK { ?s <urn:p> ?x FILTER(?x = ?x) }", &typed(lex, ty));
+        assert_eq!(emit(&f.plan, Some(f.input())).err(), Some(error), "{ty}");
+    }
+}
+
+#[test]
+fn numeric_aggregates_name_a_bound_nonnumeric_operand() {
+    // Graph labels reach both extrema through the interpreter's order check.
+    for query in [
+        "SELECT (SUM(?x) AS ?v) WHERE { ?s <urn:p> ?x }",
+        "ASK { SELECT (MIN(?g) AS ?v) WHERE { GRAPH ?g { ?s <urn:p> ?x } } }",
+        "ASK { SELECT (MAX(?g) AS ?v) WHERE { GRAPH ?g { ?s <urn:p> ?x } } }",
+    ] {
+        let f = with_object(query, r#""abc""#);
+        assert_eq!(
+            emit(&f.plan, Some(f.input())).err(),
+            Some(Error::Unsupported(
+                "ACIR nonnumeric aggregate operand".into()
+            )),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn numeric_extrema_refuse_both_signs_at_the_first_integer_over_capacity() {
+    let largest = ((1u128 << 112) - 1) / 1_000_000_000_000_000_000;
+    for op in ["MIN", "MAX"] {
+        for sign in ["", "-"] {
+            let fixture = |n| {
+                with_object(
+                    &format!("SELECT ({op}(?n) AS ?v) WHERE {{ VALUES ?n {{ {sign}{n} }} }}"),
+                    "<urn:o>",
+                )
+            };
+            let f = fixture(largest);
+            emit(&f.plan, Some(f.input())).unwrap();
+            let f = fixture(largest + 1);
+            assert_eq!(
+                emit(&f.plan, Some(f.input())).err(),
+                Some(Error::Capacity("ACIR numeric magnitude".into())),
+                "{op} {sign}"
+            );
+        }
+    }
+}
+
+fn graph_case(form: &str) -> Fixture {
+    with_object(
+        &format!("{form} {{ GRAPH ?g {{ ?s <urn:p> ?x }} }}"),
+        "<urn:o>",
+    )
+}
+
+#[test]
+fn only_releasing_the_credential_graph_label_is_unsupported() {
+    let select = graph_case("SELECT ?g WHERE");
+    assert_eq!(
+        emit(&select.plan, Some(select.input())).err(),
+        Some(Error::Unsupported(
+            "ACIR credential graph label release".into()
+        ))
+    );
+    for form in ["ASK", "SELECT ?x WHERE"] {
+        let f = graph_case(form);
+        emit(&f.plan, Some(f.input())).unwrap();
+    }
+    let empty = with_object(
+        "SELECT ?g WHERE { GRAPH ?g { ?s <urn:absent> ?x } }",
+        "<urn:o>",
+    );
+    assert_eq!(select.plan.hash(), empty.plan.hash());
+    assert_eq!(
+        emit(&select.plan, None).unwrap().artifact,
+        emit(&empty.plan, Some(empty.input())).unwrap().artifact
+    );
+}
+
+#[test]
+fn only_live_graph_labels_and_enabled_comparison_literals_are_excluded() {
+    for query in [
+        "SELECT (SAMPLE(?g) AS ?v) WHERE { GRAPH ?g { ?s <urn:p> ?x } }",
+        r#"ASK { ?s <urn:p> ?x FILTER(?x = "2025-06-01T00:00:00"^^<http://www.w3.org/2001/XMLSchema#dateTime>) }"#,
+    ] {
+        let f = with_object(query, "<urn:o>");
+        f.noir_toml().unwrap();
+        let reason = if query.starts_with("ASK") {
+            "ACIR comparison literal class"
+        } else {
+            "ACIR credential graph label release"
+        };
+        assert_eq!(
+            emit(&f.plan, Some(f.input())).err(),
+            Some(Error::Unsupported(reason.into()))
+        );
+        let empty = with_object(&query.replace("urn:p", "urn:absent"), "<urn:o>");
+        assert_eq!(empty.plan.hash(), f.plan.hash());
+        emit(&empty.plan, Some(empty.input())).unwrap();
+    }
+}
+
+#[test]
+fn filter_admission_distinguishes_boolean_and_ordering_profiles() {
+    let f = with_object("ASK { ?s <urn:p> ?x FILTER(?x) }", r#""abc""#);
+    assert_eq!(
+        emit(&f.plan, Some(f.input())).err(),
+        Some(Error::Unsupported(
+            "ACIR effective boolean value of a non-boolean term".into()
+        ))
+    );
+    // Equality uses identity, even when only a prefix fits in the string key.
+    let long = format!(r#""{}""#, "a".repeat(31));
+    let f = with_object(r#"ASK { ?s <urn:p> ?x FILTER(?x = "a") }"#, &long);
+    emit(&f.plan, Some(f.input())).unwrap();
+    // Unlike string/string ordering, this pair passes the shared interpreter.
+    let f = with_object("ASK { ?s <urn:p> ?x FILTER(?x < 1) }", &long);
+    assert_eq!(
+        emit(&f.plan, Some(f.input())).err(),
+        Some(Error::Unsupported(
+            "ACIR ordering with a string prefix key".into()
+        ))
+    );
+}
+
+fn rebind(result: &mut [u8]) {
+    let last = result.len() - 32;
+    let binding = sparq_zk_query::statement::binding(
+        &result[..last]
+            .chunks_exact(32)
+            .map(|b| b.try_into().unwrap())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    result[last..].copy_from_slice(&binding);
+}
+
+fn rejects_rebound_word(f: &Fixture, word: usize, value: u8, section: &str) {
+    let mut public = f.public.clone();
+    public[word * 32 + 31] = value;
+    rebind(&mut public);
+    let input = BackendWitness {
+        public: &public,
+        ..f.input()
+    };
+    assert_eq!(
+        emit(&f.plan, Some(input)).err(),
+        Some(Error::Invalid(format!("ACIR constraint in {section}"))),
+        "word {word} = {value}"
+    );
+}
+
+#[test]
+fn rebound_public_limits_and_padding_are_checked() {
+    let mut f = Fixture::new(&catalogue("authenticated-smoke")).unwrap();
+    assert!(f.plan.parameters().is_empty());
+    f.credentials.clear();
+    let digest = sparq_zk_query::credential::dataset_commitment(&[], SALT).unwrap();
+    for (i, byte) in digest.into_iter().enumerate() {
+        f.public[(32 + i) * 32 + 31] = byte;
+    }
+    rebind(&mut f.public);
+    emit(&f.plan, Some(f.input())).unwrap();
+    for bound in [0, 2] {
+        rejects_rebound_word(&f, 65, bound, "statement");
+    }
+    // The two empty parameter arrays occupy one cell and one index in the ABI.
+    for word in 68..77 {
+        rejects_rebound_word(&f, word, 1, "parameters");
+    }
+    let two = Fixture::new(&catalogue("join-two-credentials")).unwrap();
+    assert_eq!(two.credentials.len(), 2);
+    rejects_rebound_word(&two, 65, 1, "statement");
+}
+
+#[test]
+fn rebound_constant_requires_a_valid_term_kind_even_when_the_scan_is_empty() {
+    let f = with_object("ASK { ?s <urn:absent> ?x }", r#""abc""#);
+    emit(&f.plan, Some(f.input())).unwrap();
+    for kind in [0, 4] {
+        rejects_rebound_word(&f, 69, kind, "parameters");
+    }
+}
+
+#[test]
+fn aggregate_output_and_its_spelling_are_bound() {
+    let mut x = catalogue("bgp");
+    x["query"] =
+        "SELECT (SUM(?x) AS ?v) (MIN(?x) AS ?m) (COUNT(DISTINCT ?s) AS ?n) WHERE { ?s <urn:p> ?x }"
+            .into();
+    x["sources"]=serde_json::json!(["<urn:s> <urn:p> \"-1.25\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n<urn:t> <urn:p> \"2.50\"^^<http://www.w3.org/2001/XMLSchema#decimal> ."]);
+    let f = Fixture::new(&x).unwrap();
+    emit(&f.plan, Some(f.input())).unwrap();
+    f.controls();
+}
+
+fn envelope_case() -> serde_json::Value {
+    let mut x = catalogue("target-insurance-1a");
+    x["query"] = "ASK {}".into();
+    x["sources"] = serde_json::json!([""]);
+    x["created"] = "2026-09-01T00:00:00Z".into();
+    x["bounds"] = serde_json::json!({"credentials":1,"quadsPerCredential":16,"rowsPerTable":1});
+    x["credentialQuadBounds"] = serde_json::Value::Null;
+    x
+}
+
+fn assert_both_refuse(f: &Fixture, error: Error) {
+    assert_eq!(emit(&f.plan, Some(f.input())).err(), Some(error.clone()));
+    assert_eq!(f.noir_toml().err(), Some(error));
+}
+
+#[test]
+fn standalone_resource_limits_count_bytes_in_both_positions() {
+    use sparq_zk_query::capacity::OpeningProfile::{Extended, LongObjects, Solid};
+    for len in [64, 65] {
+        let iri = format!("urn:{}é", "a".repeat(len - "urn:é".len()));
+        for (s, p) in [(iri.as_str(), "urn:p"), ("urn:s", iri.as_str())] {
+            // Prepare the signed trace before selecting the compact profile.
+            // Fixture::new would otherwise refuse it before emit runs.
+            let mut case = catalogue("bgp");
+            case["query"] = "ASK { ?s ?p ?o }".into();
+            case["sources"][0] = format!("<{s}> <{p}> <urn:o> .").into();
+            case["envelope"] = serde_json::json!({"openingProfile": "extended"});
+            let mut f = Fixture::new(&case).unwrap();
+            for profile in [Extended, Solid, LongObjects] {
+                f.plan = f.plan.with_opening_profile(profile);
+                f.reconstruct().unwrap();
+                if len == 65 && profile != Extended {
+                    assert_both_refuse(&f, Error::Capacity("opening profile lexical bytes".into()));
+                } else {
+                    f.noir_toml().unwrap();
+                    let solved = emit(&f.plan, Some(f.input())).unwrap();
+                    assert!(solved.witness.is_some());
+                    assert_eq!(solved.artifact, emit(&f.plan, None).unwrap().artifact);
+                }
+            }
+        }
+    }
+}
+
+fn empty_presentation() -> Fixture {
+    let mut case = catalogue("authenticated-smoke");
+    case["envelope"] = serde_json::json!({"holder": true});
+    case["roster"] = serde_json::json!({"urn:issuer": 19});
+    case["sources"] = serde_json::json!([]);
+    Fixture::new(&case).unwrap()
+}
+
+#[test]
+fn empty_presentation_requires_empty_holder_evidence() {
+    let mut f = empty_presentation();
+    assert_eq!(f.evidence.holders.len(), 1);
+    assert_both_refuse(&f, Error::Invalid("holder evidence coverage".into()));
+
+    f.evidence.holders.clear();
+    f.noir_toml().unwrap();
+    let solved = emit(&f.plan, Some(f.input())).unwrap();
+    assert_eq!(solved.artifact, emit(&f.plan, None).unwrap().artifact);
+}
+
+#[test]
+fn evidence_is_bounded_by_presented_credentials_and_holder_capacity() {
+    let mut enabled = envelope_case();
+    enabled["bounds"]["credentials"] = 2.into();
+    let enabled = Fixture::new(&enabled).unwrap();
+    let holder = enabled.evidence.holders[0].clone();
+    let mut disabled = catalogue("authenticated-smoke");
+    // Leave a spare planned slot. It cannot receive credential evidence.
+    disabled["bounds"]["credentials"] = 2.into();
+    for mut f in [enabled, Fixture::new(&disabled).unwrap()] {
+        f.evidence.credentials.resize(1, Default::default());
+        f.noir_toml().unwrap();
+        emit(&f.plan, Some(f.input())).unwrap();
+        let capacity = Error::Capacity("envelope evidence slots".into());
+        f.evidence.credentials.push(Default::default());
+        assert_both_refuse(&f, capacity.clone());
+        f.evidence.credentials.pop();
+        let cap = f.plan.capacity().credentials as usize;
+        f.evidence.holders.resize(cap, holder.clone());
+        f.noir_toml().unwrap();
+        let direct_limit = if f.plan.envelope_features().holder {
+            Error::Capacity("ACIR shared holder key".into())
+        } else {
+            Error::Invalid("disabled holder evidence".into())
+        };
+        assert_eq!(emit(&f.plan, Some(f.input())).err(), Some(direct_limit));
+        f.evidence.holders.push(holder.clone());
+        assert_both_refuse(&f, capacity);
+    }
+}
+
+#[test]
+fn status_evidence_requires_an_enabled_status_consumer_in_both_backends() {
+    let stale = Fixture::new(&envelope_case()).unwrap().evidence.credentials;
+    for freshness in [false, true] {
+        let mut case = catalogue("authenticated-smoke");
+        if freshness {
+            case["created"] = "2026-09-01T00:00:00Z".into();
+            case["envelope"] = serde_json::json!({"freshness": true});
+        }
+        let mut f = Fixture::new(&case).unwrap();
+        f.evidence.credentials.push(Default::default());
+        f.noir_toml().unwrap();
+        emit(&f.plan, Some(f.input())).unwrap();
+        f.evidence.credentials.clone_from(&stale);
+        assert_both_refuse(&f, Error::Invalid("disabled status evidence".into()));
+    }
+}
+
+fn add_snapshot(f: &mut Fixture) {
+    let set = &mut f.policy.accepted_snapshots.as_mut().unwrap().digests;
+    set.push([1; 32]);
+    let (_, index, path) =
+        sparq_zk_query::envelope_policy::canonical_set_membership(set, set[0]).unwrap();
+    let status = &mut f.evidence.credentials[0].statuses[0];
+    status.accepted_index = index;
+    status.accepted_siblings = path;
+    f.reconstruct().unwrap();
+}
+
+#[test]
+fn status_words_must_be_canonical_in_both_backends() {
+    use ark_ff::{BigInteger, PrimeField};
+    use sparq_zk::Fr;
+    let mut f = Fixture::new(&envelope_case()).unwrap();
+    add_snapshot(&mut f);
+    let canonical = f.evidence.credentials[0].statuses[0].clone();
+    f.noir_toml().unwrap();
+    emit(&f.plan, Some(f.input())).unwrap();
+    for i in 0..3 {
+        let mut status = canonical.clone();
+        let word = match i {
+            0 => &mut status.root,
+            1 => &mut status.path[0],
+            _ => &mut status.accepted_siblings[0],
+        };
+        let mut alias = Fr::from_be_bytes_mod_order(word).into_bigint();
+        assert!(!alias.add_with_carry(&Fr::MODULUS));
+        word.copy_from_slice(&alias.to_bytes_be());
+        f.evidence.credentials[0].statuses[0] = status;
+        assert_both_refuse(&f, Error::Invalid("noncanonical field word".into()));
+    }
+}
+
+#[test]
+fn status_selector_must_name_the_signed_status_property() {
+    let mut x = envelope_case();
+    x["sources"][0] =
+        "<urn:other> <https://www.w3.org/2018/credentials#credentialStatus> <urn:other-entry> ."
+            .into();
+    let mut f = Fixture::new(&x).unwrap();
+    let quads = oxttl::NQuadsParser::new()
+        .for_slice(f.credentials[0].credential.document.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let issuer = quads
+        .iter()
+        .position(|q| q.predicate.as_str().ends_with("#issuer"))
+        .unwrap();
+    let other = quads
+        .iter()
+        .position(|q| q.subject.to_string() == "<urn:other>")
+        .unwrap();
+    let valid = quads
+        .iter()
+        .position(|q| {
+            q.subject == quads[issuer].subject
+                && q.predicate.as_str().ends_with("#credentialStatus")
+        })
+        .unwrap();
+    f.evidence.credentials[0].statuses[0].quad_index = valid;
+    f.noir_toml().unwrap();
+    emit(&f.plan, Some(f.input())).unwrap();
+    for index in [usize::MAX, quads.len(), issuer, other] {
+        f.evidence.credentials[0].statuses[0].quad_index = index;
+        assert!(matches!(f.noir_toml(), Err(Error::Invalid(_))));
+        assert_eq!(
+            emit(&f.plan, Some(f.input())).err(),
+            Some(Error::Invalid("status evidence row".into()))
+        );
+    }
+}
+
+fn excluded_policies() -> [(Fixture, &'static str); 2] {
+    let mut status = Fixture::new(&envelope_case()).unwrap();
+    status
+        .policy
+        .accepted_snapshots
+        .as_mut()
+        .unwrap()
+        .allow_missing = true;
+    status.reconstruct().unwrap();
+
+    let mut holder = Fixture::new(&envelope_case()).unwrap();
+    holder.policy.holder_binding.as_mut().unwrap().issuers =
+        Some(vec![holder.policy.trust_members[0].issuer.clone()]);
+    holder.reconstruct().unwrap();
+    [
+        (status, "ACIR status allowMissing"),
+        (holder, "ACIR issuer-scoped holder binding"),
+    ]
+}
+
+#[test]
+fn direct_admission_names_excluded_policies_with_matching_evidence() {
+    let usual = Fixture::new(&envelope_case()).unwrap();
+    for (f, reason) in excluded_policies() {
+        assert_eq!(usual.plan.hash(), f.plan.hash());
+        assert_ne!(usual.public, f.public);
+        assert_eq!(
+            emit(&f.plan, Some(f.input())).err(),
+            Some(Error::Unsupported(reason.into()))
+        );
+    }
+}
+
+fn validity_case(from: Option<u32>, until: Option<u32>, created: Option<u32>) -> Fixture {
+    let mut case = catalogue("authenticated-smoke");
+    case["envelope"] = serde_json::json!({"validity": true});
+    case["bounds"]["quadsPerCredential"] = 4.into();
+    let date = |year| format!("{year}-01-01T00:00:00Z");
+    case["created"] = created.map(date).into();
+    let mut source = String::new();
+    for (name, year) in [("validFrom", from), ("validUntil", until)] {
+        if let Some(year) = year {
+            let value = typed(&date(year), "dateTime");
+            source += &format!("<urn:vc> <https://www.w3.org/2018/credentials#{name}> {value} .\n");
+        }
+    }
+    case["sources"][0] = source.into();
+    Fixture::new(&case).unwrap()
+}
+
+#[test]
+fn validity_profile_refuses_open_intervals_but_preserves_policy_errors() {
+    let valid = validity_case(Some(2020), Some(2030), None);
+    let program = emit(&valid.plan, None).unwrap();
+    assert_eq!(
+        program.artifact,
+        emit(&valid.plan, Some(valid.input())).unwrap().artifact
+    );
+    for (f, missing) in [
+        (validity_case(Some(2020), None, None), "validUntil"),
+        (validity_case(None, Some(2030), None), "validFrom"),
+        (validity_case(None, None, Some(2020)), "validFrom"),
+    ] {
+        assert_eq!(f.plan.hash(), valid.plan.hash());
+        assert_eq!(
+            emit(&f.plan, Some(f.input())).err(),
+            Some(Error::Unsupported(format!(
+                "ACIR validity requires {missing}"
+            )))
+        );
+    }
+    for f in [
+        validity_case(Some(2019), Some(2020), None),
+        validity_case(None, Some(2020), None),
+        validity_case(Some(2030), None, None),
+        validity_case(None, None, Some(2030)),
+        validity_case(None, None, None),
+    ] {
+        assert_eq!(
+            emit(&f.plan, Some(f.input())).err(),
+            Some(Error::Invalid("ACIR constraint in validity".into()))
+        );
+    }
+}
+
+#[test]
+fn creation_profile_distinguishes_absence_and_signed_literal_types() {
+    let mut case = catalogue("authenticated-smoke");
+    let absent = Fixture::new(&case).unwrap();
+    let compiled = emit(&absent.plan, None).unwrap();
+    let timestamp = "2026-09-01T00:00:00Z";
+    case["created"] = timestamp.into();
+    let timed = Fixture::new(&case).unwrap();
+    assert_ne!(absent.public, timed.public);
+    for f in [&absent, &timed] {
+        assert_eq!(
+            emit(&f.plan, Some(f.input())).unwrap().artifact,
+            compiled.artifact
+        );
+    }
+    let unsupported = Some(Error::Unsupported(
+        "ACIR creation requires xsd:dateTime".into(),
+    ));
+    for (value, datatype) in [(timestamp, "string"), ("2026-09-01", "date")] {
+        case["created"] = value.into();
+        case["createdDatatype"] = datatype.into();
+        let mut f = Fixture::new(&case).unwrap();
+        assert_eq!(f.plan.hash(), absent.plan.hash());
+        assert_ne!(f.public, timed.public);
+        assert_ne!(f.public, absent.public);
+        assert_eq!(emit(&f.plan, Some(f.input())).err(), unsupported);
+        f.public[31] ^= 1;
+        assert_eq!(
+            emit(&f.plan, Some(f.input())).err(),
+            Some(Error::Invalid("ACIR constraint in statement".into()))
+        );
+        f.public[31] ^= 1;
+        f.credentials[0].credential.signature.s += ark_ed_on_bn254::Fr::from(1);
+        assert_both_refuse(
+            &f,
+            Error::Invalid("credential suite signature or opening".into()),
+        );
+    }
+
+    case["bounds"]["quadsPerCredential"] = 4.into();
+    let unknown = Some(Error::Invalid("creation time unavailable".into()));
+    for (policy, subject, expected) in [
+        ("freshness", "urn:vc", &unknown),
+        ("validity", "urn:other", &unknown),
+        ("validity", "urn:vc", &unsupported),
+    ] {
+        case["envelope"] = serde_json::json!({(policy): true});
+        case["sources"][0] = format!(
+            "<{subject}> <https://www.w3.org/2018/credentials#validFrom> {} .",
+            typed(timestamp, "dateTime")
+        )
+        .into();
+        let f = Fixture::new(&case).unwrap();
+        assert_eq!(&emit(&f.plan, Some(f.input())).err(), expected);
+    }
+}
+
+#[test]
+fn status_profile_distinguishes_padded_zero_from_invalid_indices() {
+    let mut case = envelope_case();
+    case["envelope"] = serde_json::json!({"status": true});
+    let invalid = Some(Error::Invalid("ACIR constraint in status".into()));
+    for (purpose, reason) in [
+        ("revocation", "ACIR padded status index"),
+        ("suspension", "ACIR suspension status purpose"),
+    ] {
+        case["statusPurpose"] = purpose.into();
+        for index in ["00", "00000000000000000000"] {
+            case["statusIndex"] = index.into();
+            let mut f = Fixture::new(&case).unwrap();
+            assert_eq!(
+                emit(&f.plan, Some(f.input())).err(),
+                Some(Error::Unsupported(reason.into()))
+            );
+            f.evidence.credentials[0].statuses[0].root[31] ^= 1;
+            assert_eq!(emit(&f.plan, Some(f.input())).err(), invalid);
+        }
+        case["statusIndex"] = "00".into();
+        let mut f = Fixture::new(&case).unwrap();
+        f.credentials[0].credential.signature.s += ark_ed_on_bn254::Fr::from(1);
+        assert_eq!(
+            emit(&f.plan, Some(f.input())).err(),
+            Some(Error::Invalid("ACIR constraint in signature".into()))
+        );
+        for index in ["1", "01", "", "+0", "0 "] {
+            case["statusIndex"] = index.into();
+            let f = Fixture::new(&case).unwrap();
+            assert_eq!(
+                emit(&f.plan, Some(f.input())).err(),
+                Some(Error::Invalid("ACIR status index".into())),
+                "{index:?}"
+            );
+        }
+        case["statusIndex"] = "0".repeat(21).into();
+        let over = Fixture::new(&case).unwrap();
+        assert_both_refuse(&over, Error::Capacity("envelope lexical bytes".into()));
+    }
+    case["statusIndex"] = "00".into();
+    case["statusPurpose"] = "suspension".into();
+    case["sources"][0] =
+        r#"<urn:entry> <https://www.w3.org/ns/credentials/status#statusListIndex> "000" ."#.into();
+    let duplicate = Fixture::new(&case).unwrap();
+    assert_eq!(
+        emit(&duplicate.plan, Some(duplicate.input())).err(),
+        invalid
+    );
+}
+
+#[test]
+fn status_profile_refuses_only_the_signed_suspension_purpose() {
+    let mut case = envelope_case();
+    case["envelope"] = serde_json::json!({"status": true});
+    case["sources"][0] =
+        r#"<urn:other> <https://www.w3.org/ns/credentials/status#statusPurpose> "suspension" ."#
+            .into();
+    let revocation = Fixture::new(&case).unwrap();
+    let compiled = emit(&revocation.plan, None).unwrap();
+    let solved = emit(&revocation.plan, Some(revocation.input())).unwrap();
+    assert_eq!(compiled.artifact, solved.artifact);
+
+    case["sources"][0] = "".into();
+    case["statusPurpose"] = "suspension".into();
+    let mut f = Fixture::new(&case).unwrap();
+    assert_eq!(f.plan.hash(), revocation.plan.hash());
+    let refused = Some(Error::Unsupported("ACIR suspension status purpose".into()));
+    assert_eq!(emit(&f.plan, Some(f.input())).err(), refused);
+
+    let mut altered = f.credentials.clone();
+    altered[0].credential.signature.s += ark_ed_on_bn254::Fr::from(1);
+    let input = BackendWitness {
+        credentials: &altered,
+        ..f.input()
+    };
+    assert_eq!(
+        emit(&f.plan, Some(input)).err(),
+        Some(Error::Invalid("ACIR constraint in signature".into()))
+    );
+
+    let invalid = Some(Error::Invalid("ACIR constraint in status".into()));
+    f.policy.accepted_snapshots = revocation.policy.accepted_snapshots;
+    f.reconstruct().unwrap();
+    assert_eq!(emit(&f.plan, Some(f.input())).err(), invalid);
+
+    case["statusPurpose"] = "Suspension".into();
+    let unknown = Fixture::new(&case).unwrap();
+    assert_eq!(emit(&unknown.plan, Some(unknown.input())).err(), invalid);
+
+    case["statusPurpose"] = "suspension".into();
+    for (name, value) in [
+        ("statusSize", typed("2", "integer")),
+        ("statusListIndex", "\"1\"".into()),
+    ] {
+        case["sources"][0] =
+            format!("<urn:entry> <https://www.w3.org/ns/credentials/status#{name}> {value} .")
+                .into();
+        let malformed = Fixture::new(&case).unwrap();
+        assert_eq!(
+            emit(&malformed.plan, Some(malformed.input())).err(),
+            invalid
+        );
+    }
+}
+
+#[test]
+fn suspension_refusal_requires_valid_status_evidence() {
+    let mut case = envelope_case();
+    case["statusPurpose"] = "suspension".into();
+    let mut f = Fixture::new(&case).unwrap();
+    let refused = Some(Error::Unsupported("ACIR suspension status purpose".into()));
+    let invalid = Some(Error::Invalid("ACIR constraint in status".into()));
+    let original = f.evidence.clone();
+    // The snapshot set has depth zero. Unused siblings and index bits must be zero.
+    for (index, byte, expected) in [(0, 0, &refused), (1, 0, &invalid), (0, 1, &invalid)] {
+        let status = &mut f.evidence.credentials[0].statuses[0];
+        status.accepted_index = index;
+        status.accepted_siblings = vec![[byte; 32]];
+        assert_eq!(&emit(&f.plan, Some(f.input())).err(), expected);
+    }
+    f.evidence.clone_from(&original);
+    f.evidence.credentials[0].statuses[0].path[0][31] ^= 1;
+    assert_eq!(emit(&f.plan, Some(f.input())).err(), invalid);
+    f.evidence.clone_from(&original);
+    f.evidence.credentials[0].statuses[0].root[31] ^= 1;
+    assert_eq!(emit(&f.plan, Some(f.input())).err(), invalid);
+    f.evidence = original;
+    add_snapshot(&mut f);
+    f.noir_toml().unwrap();
+    assert_eq!(emit(&f.plan, Some(f.input())).err(), refused);
+    f.evidence.credentials[0].statuses[0].accepted_siblings[0][31] ^= 1;
+    assert_eq!(emit(&f.plan, Some(f.input())).err(), invalid);
+}
+
+fn status_size_case(size: Option<(&str, &str)>) -> Fixture {
+    let mut case = envelope_case();
+    case["envelope"] = serde_json::json!({"status": true});
+    if let Some((entry, value)) = size {
+        case["sources"][0] =
+            format!("<{entry}> <https://www.w3.org/ns/credentials/status#statusSize> {value} .")
+                .into();
+    }
+    Fixture::new(&case).unwrap()
+}
+
+#[test]
+fn status_profile_distinguishes_explicit_size_from_invalid_size() {
+    let omitted = status_size_case(None);
+    let compiled = emit(&omitted.plan, None).unwrap();
+    let unrelated = status_size_case(Some(("urn:other", &typed("1", "integer"))));
+    for f in [omitted, unrelated] {
+        assert_eq!(
+            compiled.artifact,
+            emit(&f.plan, Some(f.input())).unwrap().artifact
+        );
+    }
+    let invalid = Error::Invalid("ACIR constraint in status".into());
+    let unsupported = Error::Unsupported("ACIR explicit statusSize".into());
+    for (value, expected) in [
+        (typed("1", "integer"), unsupported.clone()),
+        (typed("01", "integer"), unsupported),
+        (typed("2", "integer"), invalid.clone()),
+        (typed("1.0", "decimal"), invalid),
+    ] {
+        let f = status_size_case(Some(("urn:entry", &value)));
+        assert_eq!(emit(&f.plan, Some(f.input())).err(), Some(expected));
+    }
+}
+
+const GRAPH_PAIR: &str =
+    "ASK { GRAPH ?g1 { ?s <urn:p> ?x } GRAPH ?g2 { ?t <urn:p> ?y } FILTER(?g1 != ?g2) }";
+
+fn graph_claims(slots: usize) -> Fixture {
+    let mut x = catalogue("bgp");
+    x["bounds"]["credentials"] = 2.into();
+    x["query"] = GRAPH_PAIR.into();
+    x["sources"] = serde_json::json!(vec!["<urn:s> <urn:p> <urn:o> ."; slots]);
+    Fixture::new(&x).unwrap()
+}
+
+// Both slots already have identical ground claims and issuer. Change only
+// the second issuance and rebind the commitment, keeping the same tables.
+fn repeat_first_message(f: &mut Fixture) {
+    f.credentials[1] = f.credentials[0].clone();
+    f.reconstruct().unwrap();
+}
+
+#[test]
+fn graph_pair_requires_distinct_signed_messages() {
+    let single = graph_claims(1);
+    assert_eq!(single.trace.result, ResultValue::Ask(false));
+    emit(&single.plan, Some(single.input())).unwrap();
+
+    let mut pair = graph_claims(2);
+    assert_eq!(pair.trace.result, ResultValue::Ask(true));
+    let compiled = emit(&pair.plan, None).unwrap();
+    assert_eq!(
+        compiled.artifact,
+        emit(&pair.plan, Some(pair.input())).unwrap().artifact
+    );
+    pair.credentials.reverse();
+    pair.reconstruct().unwrap();
+    emit(&pair.plan, Some(pair.input())).unwrap();
+    repeat_first_message(&mut pair);
+    assert_eq!(
+        sparq_zk_query::credential::assemble_issuer_dataset(
+            &pair.credentials,
+            &pair.policy.trust_members,
+            fixture::DIGEST,
+        )
+        .unwrap_err(),
+        Error::DuplicateCredential
+    );
+    assert_eq!(
+        emit(&pair.plan, Some(pair.input())).err(),
+        Some(Error::Invalid(
+            "ACIR constraint in credential distinctness".into()
+        ))
+    );
+}
+
+#[test]
+#[ignore = "requires pinned nargo and bb"]
+fn noir_graph_pair_requires_distinct_signed_messages() {
+    let root = tempfile::tempdir().unwrap();
+    let mut pair = graph_claims(2);
+    let prover = noir_prover(&pair, root.path());
+    prover
+        .execute(&pair.noir_toml().unwrap(), "distinct")
+        .unwrap();
+    repeat_first_message(&mut pair);
+    let error = prover
+        .execute(&pair.noir_toml().unwrap(), "repeated")
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("duplicate credential message"),
+        "{error}"
+    );
+}
+
+fn noir_prover(f: &Fixture, root: &Path) -> sparq_zk_compose::driver::ProgramProver {
+    use sparq_zk_compose::driver::ProgramProver;
+    let package = sparq_zk_query::codegen::generate(&f.plan).unwrap();
+    for (name, source) in package.files {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, source).unwrap();
+    }
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_dir as symlink;
+    symlink(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk"),
+        root.join("zk"),
+    )
+    .unwrap();
+    ProgramProver::new(root, &package.name).unwrap()
+}
+
+#[test]
+#[ignore = "requires pinned nargo and bb"]
+fn noir_solves_empty_presentation_only_with_empty_holder_evidence() {
+    let root = tempfile::tempdir().unwrap();
+    let mut f = empty_presentation();
+    assert_both_refuse(&f, Error::Invalid("holder evidence coverage".into()));
+    f.evidence.holders.clear();
+    noir_prover(&f, root.path())
+        .execute(&f.noir_toml().unwrap(), "empty")
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires pinned nargo and bb"]
+fn noir_solves_both_policies_refused_by_direct_admission() {
+    compare_with_noir(&excluded_policies().map(|(f, reason)| (f, Some(reason))));
+}
+
+#[test]
+#[ignore = "requires pinned nargo and bb"]
+fn noir_solves_omitted_and_explicit_singleton_status_size() {
+    compare_with_noir(&[
+        (status_size_case(None), None),
+        (
+            status_size_case(Some(("urn:entry", &typed("1", "integer")))),
+            Some("ACIR explicit statusSize"),
+        ),
+    ]);
+}
+
+#[test]
+#[ignore = "requires pinned nargo and bb"]
+fn noir_solves_graph_and_validity_cases_across_the_direct_profile_boundary() {
+    compare_with_noir(&[(
+        graph_case("SELECT ?g WHERE"),
+        Some("ACIR credential graph label release"),
+    )]);
+    compare_with_noir(&[(graph_case("ASK"), None)]);
+    compare_with_noir(&[
+        (
+            validity_case(Some(2020), None, Some(2020)),
+            Some("ACIR validity requires validUntil"),
+        ),
+        (
+            validity_case(None, Some(2030), Some(2020)),
+            Some("ACIR validity requires validFrom"),
+        ),
+        (validity_case(Some(2020), Some(2030), Some(2020)), None),
+    ]);
+}
+
+fn compare_with_noir(fixtures: &[(Fixture, Option<&str>)]) {
+    let root = tempfile::tempdir().unwrap();
+    let first = &fixtures[0].0;
+    let prover = noir_prover(first, root.path());
+    for (f, refusal) in fixtures {
+        assert_eq!(first.plan.hash(), f.plan.hash());
+        prover.execute(&f.noir_toml().unwrap(), "profile").unwrap();
+        assert_eq!(
+            emit(&f.plan, Some(f.input())).err(),
+            refusal.map(|why| Error::Unsupported(why.into()))
+        );
+    }
+}
+
+#[test]
+fn holder_status_and_time_are_bound_to_one_credential() {
+    let mut x = envelope_case();
+    let mut f = Fixture::new(&x).unwrap();
+    emit(&f.plan, Some(f.input())).unwrap();
+    f.evidence.credentials[0].statuses[0].path[0][31] ^= 1;
+    assert!(
+        matches!(emit(&f.plan,Some(f.input())),Err(Error::Invalid(ref why)) if why.contains("status"))
+    );
+    f.evidence.credentials[0].statuses[0].path[0][31] ^= 1;
+    f.evidence.credentials[0].statuses[0].root[31] ^= 1;
+    assert!(
+        matches!(emit(&f.plan,Some(f.input())),Err(Error::Invalid(ref why)) if why.contains("status"))
+    );
+    f.evidence.credentials[0].statuses[0].root[31] ^= 1;
+    f.evidence.holders[0].signature.s += ark_ed_on_bn254::Fr::from(1);
+    assert_eq!(
+        f.noir_toml().err(),
+        Some(Error::Invalid("holder signature".into()))
+    );
+    assert!(
+        matches!(emit(&f.plan,Some(f.input())),Err(Error::Invalid(ref why)) if why.contains("holder signature"))
+    );
+    f.evidence.holders[0].signature.s -= ark_ed_on_bn254::Fr::from(1);
+    f.evidence.credentials[0].statuses[0].path_index = 1;
+    assert!(matches!(
+        emit(&f.plan, Some(f.input())),
+        Err(Error::Unsupported(_))
+    ));
+    x["created"] = "2025-09-01T00:00:00Z".into();
+    let older = Fixture::new(&x).unwrap();
+    assert!(
+        matches!(emit(&older.plan,Some(older.input())),Err(Error::Invalid(ref why)) if why.contains("validity"))
+    );
+}
+
+#[derive(Default)]
+struct Store(Mutex<Option<Challenge32>>);
+impl ChallengeStore for Store {
+    fn consume(&self, challenge: &Challenge32) -> Result<ChallengeOutcome, ChallengeStoreError> {
+        Ok(if self.0.lock().unwrap().replace(*challenge).is_none() {
+            ChallengeOutcome::Fresh
+        } else {
+            ChallengeOutcome::AlreadyConsumed
+        })
+    }
+}
+
+#[test]
+#[ignore = "requires pinned nargo, bb and local CRS"]
+fn same_request_workflow_with_separate_keys_and_single_use_challenges() {
+    round_trip(
+        "authenticated-smoke",
+        Answer::Ask(true),
+        IssuerPolicy::Listed,
+    );
+}
+
+#[test]
+#[ignore = "requires pinned nargo, bb and local CRS"]
+fn both_backends_require_a_decision_on_verified_open_issuers() {
+    round_trip("authenticated-smoke", Answer::Ask(true), IssuerPolicy::Open);
+}
+
+#[test]
+#[ignore = "requires pinned nargo, bb and local CRS"]
+fn both_backends_verify_the_expanded_release_before_consuming_the_challenge() {
+    round_trip("released-bindings", released_ages(), IssuerPolicy::Listed);
+}
+
+#[test]
+#[ignore = "requires pinned nargo, bb and local CRS"]
+fn both_compilers_refuse_duplicate_credentials_before_proving() {
+    let f = graph_claims(2);
+    let data = vec![f.credentials[0].clone(); 2];
+    let root = tempfile::tempdir().unwrap();
+    let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
+    let crs = "/tmp/sparq_noir_query_crs";
+    let now = 1_794_576_000;
+    for backend in [
+        compiler(root.path(), crs).unwrap(),
+        Compiler::new(root.path(), tree).unwrap().with_crs_path(crs),
+    ] {
+        let mut policy = sparq_zk_query::capacity::BucketPolicy::default();
+        policy.allow_plan(&f.plan);
+        let backend = backend.with_bucket_policy(policy);
+        let prepared = backend.prepare(GRAPH_PAIR, f.plan.bounds()).unwrap();
+        let request = live_request(&f, prepared, GRAPH_PAIR, IssuerPolicy::Listed, now);
+        assert_eq!(
+            backend
+                .prove(&request, &data, &[], &SuiteEncoder, SALT, || now)
+                .err(),
+            Some(Error::DuplicateCredential)
+        );
+        let revealed = request
+            .with_signature_mode(sparq_zk_query::request::SignatureMode::Revealed)
+            .unwrap();
+        assert_eq!(
+            backend
+                .prove_with_envelope(&revealed, &data, &[], SALT, &f.evidence, || now)
+                .err(),
+            Some(Error::DuplicateCredential)
+        );
+    }
+}
+
+fn live_request(
+    f: &Fixture,
+    prepared: sparq_zk_query::method::Prepared,
+    query: &str,
+    issuers: IssuerPolicy,
+    now: u64,
+) -> Request {
+    let select = matches!(f.trace.result, ResultValue::Select { .. });
+    let open = issuers == IssuerPolicy::Open;
+    let bounds = f.plan.bounds();
+    let id = |s: &str| Identifier::new(s).unwrap();
+    let audience = id("urn:verifier");
+    let stored = StoredRequest::new(StoredRequestSpec {
+        requirements: QueryRequirements::new(RequirementsSpec {
+            contract: if select {
+                ResultContract::SelectSequence
+            } else {
+                ResultContract::AskBoolean
+            },
+            mode: EvaluationMode::ExactBounded,
+            authority: ScopeAuthority::HolderDeclared,
+            anchor: None,
+            source_evidence: Some(SourceEvidence::IssuerAuthenticated),
+            status: Some(StatusPolicy::NotRequested),
+            holder: Some(HolderPolicy::BearerAccepted),
+            assembly: DatasetAssembly::UnionDefaultGraph,
+            query_profile: QueryProfile {
+                dialect: id("urn:sparq:sparql11"),
+                fragment: id(PROFILE),
+            },
+            accepted_suites: vec![id(SUITE)],
+            accepted_mappings: vec![id(PROFILE)],
+            accepted_linking: vec![id(PROFILE)],
+            resources: ResourceBounds::new(bounds.rows_per_table, 1 << 24).unwrap(),
+            methods: vec![prepared.descriptor],
+        })
+        .unwrap(),
+        query: query.into(),
+        challenge: Challenge32::new([8; 32]).unwrap(),
+        audience,
+        not_before: now - 1,
+        not_after: now + 60,
+        form: if select {
+            QueryForm::Select
+        } else {
+            QueryForm::Ask
+        },
+        base_iri: None,
+        describe_policy: None,
+    })
+    .unwrap();
+    let mut policy = f.policy.clone();
+    if open {
+        policy.trust_members.clear();
+    }
+    Request::new_authenticated_with_issuer_policy(
+        stored,
+        bounds,
+        prepared.verification_key,
+        policy,
+        issuers,
+        None,
+    )
+    .unwrap()
+}
+
+fn round_trip(name: &str, expected: Answer, issuers: IssuerPolicy) {
+    let root = tempfile::tempdir().unwrap();
+    let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
+    let crs = "/tmp/sparq_noir_query_crs";
+    let x = catalogue(name);
+    let f = Fixture::new(&x).unwrap();
+    let select = matches!(expected, Answer::Select { .. });
+    let open = issuers == IssuerPolicy::Open;
+    let bounds = f.plan.bounds();
+    let query = x["query"].as_str().unwrap();
+    let now = 1_794_576_000;
+    let id = |s: &str| Identifier::new(s).unwrap();
+    let audience = id("urn:verifier");
+    let mut keys = vec![];
+    let stale = Fixture::new(&envelope_case()).unwrap().evidence.credentials;
+    for backend in [
+        compiler(root.path(), crs).unwrap(),
+        Compiler::new(root.path(), tree).unwrap().with_crs_path(crs),
+    ] {
+        let prepared = backend.prepare(query, bounds).unwrap();
+        keys.push(prepared.verification_key.clone());
+        let mut request = live_request(&f, prepared, query, issuers.clone(), now);
+        if open {
+            let content = sparq_zk_query::issuer_policy::disclose_issuers(&f.credentials).unwrap();
+            request = request.with_issuer_evidence(&content).unwrap();
+        }
+        let mut evidence = sparq_zk_query::witness::EnvelopeWitness::default();
+        evidence.credentials.resize(2, Default::default());
+        assert_eq!(
+            backend
+                .prove_with_envelope(&request, &f.credentials, &[], SALT, &evidence, || now)
+                .err(),
+            Some(Error::Capacity("envelope evidence slots".into()))
+        );
+        // The shared count check runs before private credential processing,
+        // independently of either backend's own admission checks.
+        let mut malformed = f.credentials.clone();
+        malformed[0].credential.document.clear();
+        assert_eq!(
+            backend
+                .prove_with_envelope(&request, &malformed, &[], SALT, &evidence, || now)
+                .err(),
+            Some(Error::Capacity("envelope evidence slots".into()))
+        );
+        evidence.credentials.clone_from(&stale);
+        assert_eq!(
+            backend
+                .prove_with_envelope(&request, &malformed, &[], SALT, &evidence, || now)
+                .err(),
+            Some(Error::Invalid("disabled status evidence".into()))
+        );
+        evidence.credentials[0].statuses.clear();
+        let presentation = backend
+            .prove_with_envelope(&request, &f.credentials, &[], SALT, &evidence, || now)
+            .unwrap();
+        let store = Store::default();
+        let verify = |p: &_| backend.verify(&request, p, &SuiteEncoder, &audience, &store, || now);
+        let mut bad = presentation.clone();
+        bad.proof[0] ^= 1;
+        if open {
+            assert_eq!(
+                verify(&presentation),
+                Err(Error::Invalid("open issuer decision required".into()))
+            );
+            let decide = |p, decision: Option<bool>| {
+                backend.verify_with_issuer_decision(
+                    &request,
+                    p,
+                    &audience,
+                    &store,
+                    || now,
+                    |keys| {
+                        assert_eq!(keys, [f.credentials[0].issuer]);
+                        decision.expect("issuer decision before proof verification")
+                    },
+                )
+            };
+            assert_eq!(
+                decide(&bad, None),
+                Err(Error::Invalid("query proof".into()))
+            );
+            assert_eq!(
+                decide(&presentation, Some(false)),
+                Err(Error::Invalid("open issuer decision rejected".into()))
+            );
+            assert!(store.0.lock().unwrap().is_none());
+            assert_eq!(decide(&presentation, Some(true)).unwrap(), expected);
+            assert!(matches!(
+                decide(&presentation, Some(true)),
+                Err(Error::Protocol(e)) if e.code() == ErrorCode::ChallengeReplayed
+            ));
+            continue;
+        }
+        assert!(verify(&bad).is_err());
+        assert!(store.0.lock().unwrap().is_none());
+        if select {
+            let reject = |edit: fn(&mut Vec<Vec<Option<oxrdf::Term>>>), reason: &str| {
+                let mut altered = presentation.clone();
+                let Answer::Select { rows, .. } = &mut altered.result else {
+                    unreachable!()
+                };
+                edit(rows);
+                assert_eq!(verify(&altered), Err(Error::Invalid(reason.into())));
+                assert!(store.0.lock().unwrap().is_none());
+            };
+            reject(|r| r[0][1] = r[1][1].clone(), "released expression");
+            reject(|r| r.reverse(), "result order");
+            reject(|r| r.push(r[1].clone()), "duplicate released binding");
+        }
+        assert_eq!(verify(&presentation).unwrap(), expected);
+        assert!(verify(&presentation).is_err());
+    }
+    assert_ne!(keys[0], keys[1]);
+}
+
+#[test]
+fn changed_salt_and_rebound_issuer_root_are_rejected() {
+    let f = Fixture::new(&catalogue("authenticated-smoke")).unwrap();
+    let changed = BackendWitness {
+        salt: [4; 32],
+        ..f.input()
+    };
+    assert!(
+        matches!(emit(&f.plan,Some(changed)),Err(Error::Invalid(ref why)) if why.ends_with("commitment"))
+    );
+    let mut public = f.public.clone();
+    // The empty parameter arrays still occupy canonical ABI slots.
+    let layout = sparq_zk_query::statement::Layout::new(&f.plan);
+    let root = 68 + layout.parameters * 8 + layout.indices + 1;
+    public[root * 32 + 31] ^= 1;
+    rebind(&mut public);
+    let changed = BackendWitness {
+        public: &public,
+        ..f.input()
+    };
+    assert!(
+        matches!(emit(&f.plan,Some(changed)),Err(Error::Invalid(ref why)) if why.ends_with("issuer"))
+    );
+}
+
+#[test]
+fn computed_average_needs_its_canonical_decimal_in_the_release_vocabulary() {
+    let f = with_object("SELECT (AVG(?x) AS ?v) { VALUES ?x { 1 4 } }", "<urn:o>");
+    emit(&f.plan, Some(f.input())).unwrap();
+    let release =
+        |terms: &[oxrdf::Term]| Answer::release(&f.trace.result, &f.plan, terms, &SuiteEncoder);
+    assert_eq!(
+        release(&[]),
+        Err(Error::Invalid("missing RDF result term".into()))
+    );
+    let value = oxrdf::Literal::new_typed_literal("2.5", oxrdf::vocab::xsd::DECIMAL).into();
+    f.check_release(std::slice::from_ref(&value)).unwrap();
+    let answer = release(std::slice::from_ref(&value)).unwrap();
+    assert_eq!(
+        answer,
+        Answer::Select {
+            variables: vec!["v".into()],
+            rows: vec![vec![Some(value)]]
+        }
+    );
+    assert_eq!(
+        answer.encode_for_plan(&f.plan).unwrap(),
+        f.trace.witness_result(&f.plan).unwrap()
+    );
+}
+
+#[test]
+fn exact_average_and_canonical_sample_match_the_shared_trace() {
+    for query in [
+        "SELECT (AVG(?x) AS ?a) WHERE { VALUES ?x { 1 4 } }",
+        "SELECT (AVG(DISTINCT ?x) AS ?a) WHERE { VALUES ?x { -3 -3 4 } }",
+        "SELECT (AVG(?x) AS ?a) WHERE { VALUES ?x { UNDEF } }",
+        "SELECT (SAMPLE(?x) AS ?s) WHERE { VALUES (?i ?x) { (1 <urn:a>) (2 <urn:b>) (3 UNDEF) } }",
+        "SELECT (SAMPLE(?x) AS ?s) WHERE { VALUES (?i ?x) { (1 <urn:b>) (2 <urn:a>) (3 UNDEF) } }",
+    ] {
+        let f = with_object(query, "<urn:o>");
+        let solved = emit(&f.plan, Some(f.input())).unwrap();
+        assert_eq!(solved.artifact, emit(&f.plan, None).unwrap().artifact);
+        assert!(!f.noir_toml().unwrap().is_empty());
+        let sample = query.contains("SAMPLE");
+        assert_eq!(f.controls(), [if sample { "sample" } else { "avg" }]);
+        if sample {
+            let (_, altered) = f.altered_outputs().pop().unwrap();
+            let other = altered.tables[1].rows[0][0];
+            assert!(other.bound && !other.same_term(f.trace.tables[1].rows[0][0]));
+            assert!(f.trace.tables[0].rows.iter().any(|r| r.contains(&other)));
+        }
+    }
+    let mut x = catalogue("bgp");
+    x["query"] = "SELECT (AVG(?x) AS ?a) WHERE { VALUES ?x { 0 0 1 } }".into();
+    assert!(matches!(
+        Fixture::new(&x),
+        Err(Error::Capacity(_) | Error::EvaluationCapacity)
+    ));
+}
+
+#[test]
+fn negated_sets_deduplicate_per_direction_and_preserve_union_bags() {
+    let mut x = catalogue("bgp");
+    x["sources"] = serde_json::json!(["<urn:a> <urn:p> <urn:b> .
+        <urn:a> <urn:q> <urn:b> .
+        <urn:b> <urn:r> <urn:a> .
+        <urn:a> <urn:excluded> <urn:c> ."]);
+    x["bounds"]["quadsPerCredential"] = 8.into();
+    for (query, endpoints) in [
+        (
+            "SELECT ?x { <urn:a> !(<urn:excluded>|^<urn:excluded>) ?x }",
+            2,
+        ),
+        ("SELECT ?x { ?x !<urn:excluded> ?x }", 0),
+    ] {
+        x["query"] = query.into();
+        let f = Fixture::new(&x).unwrap();
+        let solved = emit(&f.plan, Some(f.input())).unwrap();
+        assert_eq!(solved.artifact, emit(&f.plan, None).unwrap().artifact);
+        assert_eq!(f.controls(), vec!["negated"; endpoints]);
+    }
+}

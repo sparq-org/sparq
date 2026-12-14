@@ -20,9 +20,9 @@ use sha2::{Digest, Sha256};
 use sparq_query_protocol::*;
 use sparq_zk_compose::driver::ProgramProver;
 use sparq_zk_query::{
-    capacity::Bounds,
+    capacity::{Bounds, BucketPolicy},
     codegen,
-    credential::SuiteEncoder,
+    credential::{SuiteEncoder, VERIFIED_ISSUERS},
     method::{Compiler, Prepared},
     plan::{Plan, ResultForm},
     request::{Request, SignatureMode, DIALECT, PROFILE, SUITE},
@@ -100,9 +100,11 @@ impl Options {
             resume: false,
             smoke: false,
             host_only: false,
-            issuer_graph: std::env::var("SPARQ_BENCH_ISSUER_GRAPH")
-                .ok()
-                .filter(|g| !g.is_empty()),
+            issuer_graph: Some(
+                std::env::var("SPARQ_BENCH_ISSUER_GRAPH")
+                    .unwrap_or_else(|_| VERIFIED_ISSUERS.to_owned()),
+            )
+            .filter(|g| !g.is_empty()),
             signature_mode: None,
             prove_log2: None,
             pinned_crs_only: false,
@@ -397,6 +399,14 @@ struct Run {
     negative_driver: Option<negative::Driver>,
 }
 
+// Approve only the public plan selected by this benchmark case. The compiler
+// independently reconstructs the request and checks it against this policy.
+fn case_compiler(workspace: &Path, zk: &Path, plan: &Plan) -> Result<Compiler, Error> {
+    let mut policy = BucketPolicy::default();
+    policy.allow_plan(plan);
+    Ok(Compiler::new(workspace, zk)?.with_bucket_policy(policy))
+}
+
 struct PreparedRun {
     compiler: Compiler,
     prepared: Prepared,
@@ -647,8 +657,8 @@ impl Run {
         record: &mut Value,
     ) -> AnyResult<PreparedRun> {
         let workspace = scratch()?;
-        let compiler =
-            Compiler::new(workspace.path(), &self.options.zk)?.with_crs_path(&self.options.crs);
+        let compiler = case_compiler(workspace.path(), &self.options.zk, plan)?
+            .with_crs_path(&self.options.crs);
         let prepared = tools.phase(record, "prepare", || {
             compiler.prepare_with_table_rows(
                 &case.query,
@@ -712,7 +722,7 @@ impl Run {
             request_digest: presentation.request_digest,
             input_commitment: presentation.input_commitment,
             signature_mode: presentation.signature_mode,
-            result: presentation.result.encode(&SuiteEncoder)?,
+            result: presentation.result.encode_for_plan(&prepared.plan)?,
         };
         let revealed = request.revealed_inputs(&presentation)?;
         let words = Layout::new(&prepared.plan).reconstruct_authenticated_mode(
@@ -946,6 +956,55 @@ mod tests {
         })
         .collect();
         assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn campaign_approves_only_the_selected_scoped_plan() -> AnyResult<()> {
+        let request = |graph| -> AnyResult<Request> {
+            let case = &negative::cases(graph)?[0];
+            let fixture = case.issue()?;
+            let (plan, _) = case.admit(&fixture, &mut json!({}))?;
+            let verification_key = vec![1];
+            let prepared = Prepared {
+                descriptor: sparq_zk_query::request::descriptor(&plan, &verification_key)?,
+                plan,
+                verification_key,
+                artifact: Value::Null,
+            };
+            make_request(case, &fixture, &prepared, 0)
+        };
+        let selected = request(Some(VERIFIED_ISSUERS))?;
+        let workspace = scratch()?;
+        let compiler = case_compiler(workspace.path(), workspace.path(), &selected.plan()?)?;
+        compiler.holder_plan(&selected)?;
+        assert!(matches!(
+            compiler.holder_plan(&request(None)?),
+            Err(Error::RowBucketsNotAllowed)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn catalogue_projections_match_the_engine() -> AnyResult<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let cases = cases::catalogue(&root, "catalogue-n0")?;
+        for name in ["projection-bag", "distinct", "released-bindings"] {
+            let case = cases
+                .iter()
+                .find(|case| case.id == name)
+                .expect("catalogue case");
+            let mut fixture = case.issue()?;
+            fixture.check_engine(case)?;
+            let (plan, answer) = case.admit(&fixture, &mut json!({}))?;
+            cases::check_catalogue(case, &plan)?;
+            let expected = fixture.expected.as_ref().expect("engine answer");
+            assert!(
+                case.answer_check(&fixture)?.matches(&answer, expected),
+                "{name}"
+            );
+            answer.encode_for_plan(&plan)?;
+        }
+        Ok(())
     }
 
     #[test]

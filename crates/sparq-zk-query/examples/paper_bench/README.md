@@ -35,8 +35,11 @@ completeness statement, a record signed by another trusted issuer that claims
 the bank, and overlapping records. All controls share one set of public bounds,
 so each query has one program. `issuer-scoped-capacity` probes those bounds
 with more records, payments and rows to find the first refused input; run it
-with `--host-only`. The verified-issuer pattern reads the default graph unless
-`--issuer-graph IRI` (or `SPARQ_BENCH_ISSUER_GRAPH`) names the reserved graph.
+with `--host-only`. The verified-issuer pattern defaults to the reserved
+`https://w3id.org/sparq/vcq#verifiedIssuers` graph. The `--issuer-graph IRI`
+option or `SPARQ_BENCH_ISSUER_GRAPH` selects a query graph. An empty environment
+value queries the default graph, which contains claims only. Each compiled case
+approves its exact plan and row bounds for the holder check.
 Records add the occupied quads, each table's capacity and the host-interpreted
 row count of each intermediate table. The manifest supplies the intended input
 and purpose of each control. The capacity manifest runs host admission and

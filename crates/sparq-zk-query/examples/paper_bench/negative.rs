@@ -235,7 +235,7 @@ impl Run {
                 request_digest: request.digest(),
                 input_commitment: presentation.input_commitment,
                 signature_mode: presentation.signature_mode,
-                result: presentation.result.encode(&SuiteEncoder)?,
+                result: presentation.result.encode_for_plan(&prepared.plan)?,
             },
             &request.envelope_inputs()?,
         )?;
@@ -678,7 +678,7 @@ mod tests {
 
     #[test]
     fn verification_alterations_replace_only_the_target_public_words() -> AnyResult<()> {
-        let cases = cases(None)?;
+        let cases = cases(Some(VERIFIED_ISSUERS))?;
         let case = &cases[0];
         let fixture = case.issue()?;
         let (plan, _) = case.admit(&fixture, &mut json!({}))?;
@@ -756,7 +756,7 @@ mod tests {
 
     #[test]
     fn all_alterations_reach_the_circuit_witness_boundary() -> AnyResult<()> {
-        for case in cases(None)? {
+        for case in cases(Some(VERIFIED_ISSUERS))? {
             let alteration = alteration(&case).unwrap();
             if !ALTERATIONS.contains(&alteration) {
                 continue;

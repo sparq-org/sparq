@@ -47,6 +47,18 @@ assert_eq!(r.len(), 1);                   // London–Paris ≈ 343.6 km
 
 `POINT` / WKT coordinates are **longitude latitude** (CRS84, the GeoSPARQL default). A leading `<CRS-IRI>` before the WKT selects a CRS; `EPSG:4326` literals are LAT/LONG and are axis-swapped to internal long/lat on parse and back on output.
 
+An empty or whitespace-only `geo:wktLiteral` or `geo:gmlLiteral` represents an
+empty geometry in CRS84. GML `Point` and `LineString` elements containing only a
+blank `posList` without `count` also represent empty geometries. The list may
+contain XML whitespace, including in CDATA, character references, or literal
+whitespace entities. A blank list supports a bare doctype or an internal
+subset of literal entity declarations. GML `MultiPoint` and `MultiCurve` omit
+empty members when parsed. `geof:sfEquals`
+returns `true` for two empty geometries in compatible CRSs, including mixed WKT
+and GML operands. Dimensions are undefined for empty geometries.
+GML coordinate parsing inherits `srsDimension` from the nearest enclosing
+element that declares it, with an element's own declaration taking precedence.
+
 ## Key APIs
 
 ```rust
@@ -77,12 +89,9 @@ pub fn geof_registry() -> sparq_engine::FunctionRegistry;
 
 // --- GeoSPARQL query-rewrite extension: topology PROPERTY forms ---
 // OPT-IN `geosparql_rewrite` feature (OFF by default; implies `engine`). The whole
-// surface below compiles out of a default build, so default SPARQL behaviour is
-// unchanged. Expands `?a geo:sfWithin ?b` (sf*/eh*/rcc8*) triple patterns into
-// `(geo:hasDefaultGeometry|geo:hasGeometry)/geo:asWKT` geometry-resolution joins +
-// the matching `geof:` FILTER. Run the returned PreparedQuery UNDER geof_registry().
-// Opt-in entry point only — the standard sparq_engine entry points still match a
-// geo:sfWithin predicate as an ordinary asserted triple (W3C conformance unaffected).
+// rewrite combines asserted and geometry-derived matches for topology predicates
+// (sf*/eh*/rcc8*). Run the returned PreparedQuery under geof_registry().
+// Standard sparq_engine entry points match topology predicates as ordinary RDF triples.
 // Conformance: tests/ogc_query_rewrite_ratchet.rs pins the measured property-form
 // pass count (the OGC `/conf/query-rewrite-extension` class) in the central scoreboard.
 pub fn geosparql_rewrite(sparql: &str) -> Result<sparq_engine::PreparedQuery, String>;
@@ -134,14 +143,23 @@ let r = query_with_functions(&g,
      FILTER(geof:sfWithin(?pt, ?poly)) }", &geof_registry()).unwrap();
 ```
 
-**Topology PROPERTY form via the query-rewrite extension** (opt-in `geosparql_rewrite` feature) — write the relation as a triple, not a FILTER; the rewrite resolves each feature's default geometry and applies the matching `geof:`:
+With `geosparql_rewrite`, write the topology relation as a triple pattern. The
+rewrite combines asserted matches with matches from the corresponding `geof:`
+function. Each operand can carry `geo:asWKT` or `geo:asGML` directly, or link to a
+geometry through `geo:hasDefaultGeometry` or `geo:defaultGeometry`.
+`geo:hasGeometry` serves as a fallback when neither default link is present.
+RCC8 functions return false for same-CRS pairs with a non-area operand.
+Asserted RCC8 triples match regardless of the operand geometries.
+When the engine's `params` feature is enabled, `PreparedQuery::bind` substitutes
+parameters before expanding topology patterns. Each matching RDF triple contributes
+one match before the rest of the query is evaluated.
+
 ```rust
 let prepared = sparq_geo::geosparql_rewrite(
   "PREFIX geo: <http://www.opengis.net/ont/geosparql#>
-   SELECT ?city WHERE { ?city geo:sfWithin <http://ex/region> }").unwrap();
+   SELECT ?object WHERE { ?object geo:sfWithin <http://ex/region> }").unwrap();
 let reg = geof_registry();
 let r = sparq_engine::with_functions(&reg, || sparq_engine::query_prepared(&g, &prepared)).unwrap();
-// Needs ?city (geo:hasDefaultGeometry|geo:hasGeometry)/geo:asWKT <wktLiteral> in the data.
 ```
 
 **Chain geometry-producing + relation functions in one expression:** `geof:envelope` / `geof:buffer` return a `geo:wktLiteral` that feeds straight back into another `geof:` call:
@@ -281,14 +299,17 @@ Results are the lowest-dimension geometry capturing the answer and serialise bac
   term metadata and lexical values, WKT space/newline removal and lowercasing,
   GML XML canonicalization without comments, and numbered alternative answers.
   Numeric rounding, geometry equivalence and reordered rows are not accepted.
+  At the pinned revision, the empty WKT/GML literal equality queries (R13/R16),
+  default-SRS query (R11), and axis-order query (R12) pass.
 
-  **Known benchmark gaps:** topology-property queries and the rewrite extension
-  do not yet preserve the benchmark's asserted-plus-inferred answers. RDFS closure
-  also adds geometry-property solutions absent from some expected answers.
-  Empty WKT/GML literal equality queries (R13/R16) return an unbound result;
-  the default-SRS and axis-order queries (R11/R12) pass. Non-topological functions differ
-  in metric results and exact geometry serialization (ring start/orientation,
-  singleton geometry types, coordinate precision and GML/WKT output choices).
+  **Known benchmark gaps.** Some topology-property queries still differ from the
+  published answers. For example, the rewrite derives self-intersection for a
+  nonempty polygon and considers default links added by RDFS materialization.
+  The benchmark omits some of those bindings. RDFS closure also adds
+  geometry-property solutions absent from some expected answers.
+  Non-topological functions differ in metric results and exact geometry
+  serialization (ring start/orientation, singleton geometry types, coordinate
+  precision and GML/WKT output choices).
   These failures do not by themselves establish an incorrect geometry: the
   benchmark compares serialization, not spatial equivalence. This community
   corpus is not an official OGC ETS and passing it does not confer certification.

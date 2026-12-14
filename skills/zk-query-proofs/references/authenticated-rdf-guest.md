@@ -51,14 +51,15 @@ Direct execution observed each image rejecting the other's input.
 that is the root manifest, `sparq-canon`, `sparq-core`, `sparq-engine`,
 `sparq-substrate`, `vendor/spargebra`, the four patched SDK crates, the model
 and the exact guest workspace. With the feature it also watches
-`methods/guest-authrdf`. `package.metadata.risc0.methods` lists both guest
-directories; only this `build.rs` builds them.
+`methods/guest-authrdf` and the [shared P-256 verifier](../../../crates/sparq-vc/src/ecdsa.rs)
+in `crates/sparq-vc/src/ecdsa.rs`. Rebuild and review the pin when either changes.
 
-`methods/guest-authrdf/Cargo.lock` is committed, taken from an independently
-reviewed real Cargo resolution (SHA-256
-`c40877fd9d0f354a2ebca562a393a257590bf42dea47f654989c081ec0ac2df4`). The
-`--locked` child build uses it; nothing falls back to an unlocked build. The
-detached workspace lock is committed the same way.
+The child build uses the committed `methods/guest-authrdf/Cargo.lock` with
+`--locked`. Its SHA-256 at `b3b9df58e` is
+`f8e7504c672b614fd2310cb08e57058269794f62a68c22ac905115d1956b5b71`.
+The earlier digest
+`c40877fd9d0f354a2ebca562a393a257590bf42dea47f654989c081ec0ac2df4`
+belongs to `6bf6314a`. Use the lock and image pin for the revision being tested.
 
 ## Guest
 
@@ -72,9 +73,10 @@ abort. It runs `authenticated_rdf::evaluate` and commits its `Journal`. Any
 rejection aborts with `bounded authenticated-RDF relation rejected`, and no
 journal is produced.
 
-Credential parsing, RDFC-1.0 canonicalization, table checks, strict Ed25519
-verification, the agreed-commitment comparison and V3 evaluation all run inside
-the guest. The host supplies no precomputed dataset, journal or verdict.
+The guest parses credentials, canonicalizes RDF, checks the key table, compares
+the agreed commitment and runs the V3 evaluator. In hidden mode it verifies
+strict Ed25519 or P-256 signatures. The host supplies no precomputed dataset,
+journal or verdict.
 
 Proving uses the exact APIs' prover-local limits (`1 << 25` session cycles,
 `2^20` segments). The valid synthetic V6 witnesses of the direct execution
@@ -128,9 +130,14 @@ for the vcq adapter. No public API exposes it.
 
 `Policy::cryptosuite` selects one suite for every credential of a request; set
 it with `Policy::with_cryptosuite`. The suite profile is framed into the policy
-digest.
+digest. Both RDFC suites hash Appendix A bytes for the signature, including
+escapes for U+FFFE and U+FFFF in literals. The [V6 model](authenticated-rdf-model.md#relation)
+retains the V5 source commitment encoding and adds request-scoped graph views.
 
 - `EddsaRdfc2022` (the default): W3C `eddsa-rdfc-2022`, as described above.
+- `EcdsaRdfc2019` accepts P-256 in hidden mode with a compressed SEC1 key
+  (33 bytes, prefix `02` or `03`). ECDSA with SHA-256 covers the concatenated
+  SHA-256 hashes of the canonical proof configuration and document.
 - `EddsaSha256Merkle2026`: the `eddsa-sha256-merkle-2026` suite specified in
   `site/specs/zk-merkle-cryptosuite.typ`. The issuer signs a salted SHA-256
   Merkle root over typed quad leaves. Each literal leaf carries an
@@ -144,7 +151,7 @@ digest.
 
 The vcq adapter accepts only `EddsaRdfc2022` in hidden mode. The paper's
 canonical query set Q1–Q5 is in `fixtures/paper/`. A host test runs it over the
-payment credential under both suites and both modes.
+payment credential under both Ed25519 suites and both modes.
 
 ## Signature modes
 
@@ -152,12 +159,11 @@ payment credential under both suites and both modes.
 `signatureModes` request member and `signatureMode` presentation member of the
 ZK SPARQL answers spec (`site/specs/zksparql-answers.typ`).
 
-- `Hidden` (the default, and the only mode before this field existed): each
-  witness credential carries its 64-byte Ed25519 signature, and the guest
-  verifies it. The proof shows knowledge of a valid issuer signature, and the
-  journal's `signed_messages` is empty.
-- `Revealed`: witness credentials carry an empty signature, and the guest
-  verifies none. For each credential the guest still canonicalizes, hashes and
+- In `Hidden` mode (the default), the guest verifies the 64-byte Ed25519
+  or P-256 `r || s` signature in each witness credential. The journal's
+  `signed_messages` is empty.
+- In `Revealed` mode (Ed25519 only), witness credentials carry an empty
+  signature and the guest verifies none. For each credential the guest still canonicalizes, hashes and
   checks the table. It commits a `SignedMessage { verification_method, message }`
   in credential order (by document hash, or by the salted message for the
   Merkle suite), where `message` is SHA-256(canonical proof config) ||
@@ -192,7 +198,7 @@ salt.
 ## Query coverage and measurement
 
 `host/examples/paper_sweep.rs` (feature `authenticated-rdf`) issues synthetic
-credentials under both cryptosuites, presents them in both signature modes and
+credentials under both Ed25519 suites, presents them in both signature modes and
 runs a query set through the accepted V6 image. `--set main` runs the paper's
 queries in `fixtures/paper/*.rq` over the payment credential; `--set sweep` runs
 the feature cases in `fixtures/paper/sweep.json`. `--execute` runs the RISC Zero
@@ -391,7 +397,7 @@ already recorded. Each such job's evidence stands alone; no tool merges them.
 Evidence (all files `create_new`, owner-only on Unix, never removed):
 
 - `metadata.json` is written first. It is not a success record. It names the
-  accepted guest (`sparq-authrdf-guest`, relation version 5) and the exact guest
+  accepted guest (`sparq-authrdf-guest`, relation version 6) and the exact guest
   (`sparq-exact-guest`, cross-image controls only), each with its pin. It records
   `declared_cases`, `all_defined_cases_declared` and the expected results of the
   declared cases only, keyed by case ID.

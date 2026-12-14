@@ -89,8 +89,9 @@ use std::collections::HashMap;
 
 mod bounded;
 pub use bounded::{
-    CanonicalizationLimits, canonicalize_quads_bounded_with, issue_quads_bounded_with,
-    issue_quads_bounded_ordered_with,
+    canonicalize_nquads_bounded, canonicalize_quads_appendix_a_with,
+    canonicalize_quads_bounded_with, issue_quads_appendix_a_bounded_with,
+    issue_quads_bounded_ordered_with, issue_quads_bounded_with, CanonicalizationLimits,
 };
 
 // ---------------------------------------------------------------------------
@@ -367,9 +368,30 @@ pub fn digest_quads_with<D: Digest>(dataset: &[Quad]) -> Result<Vec<u8>, CanonEr
 pub fn issue_quads_with<D: Digest>(
     dataset: &[Quad],
 ) -> Result<HashMap<String, String>, CanonError> {
-    let quads02 = bridge_to_02(dataset)?;
-    let opts = rdfc::CanonicalizationOptions::default();
-    let map = rdfc::issue_quads_with::<D>(&quads02, &opts)
+    issue_with_profile::<D>(dataset, rdfc::NQuadsSerialization::Legacy)
+}
+
+/// Map input blank-node labels to `c14nN` identifiers using Appendix A
+/// literal escaping during RDFC-1.0 hashing. Use SHA-256 for ECDSA-SD and BBS.
+/// Existing commitments use [`issue_quads_with`].
+///
+/// # Errors
+/// Rejects unsupported RDF terms and canonicalization failures.
+pub fn issue_quads_appendix_a_with<D: Digest>(
+    dataset: &[Quad],
+) -> Result<HashMap<String, String>, CanonError> {
+    issue_with_profile::<D>(dataset, rdfc::NQuadsSerialization::AppendixA)
+}
+
+fn issue_with_profile<D: Digest>(
+    dataset: &[Quad],
+    serialization: rdfc::NQuadsSerialization,
+) -> Result<HashMap<String, String>, CanonError> {
+    let opts = rdfc::CanonicalizationOptions {
+        serialization,
+        ..Default::default()
+    };
+    let map = rdfc::issue_quads_with::<D>(&bridge_to_02(dataset)?, &opts)
         .map_err(|e| CanonError::Canonicalization(e.to_string()))?;
     Ok(map.into_iter().collect())
 }
@@ -752,6 +774,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn appendix_a_ids_and_commitment_ids_use_their_own_literal_encodings() {
+        // Sorted first-degree SHA-256 hashes start with b11b for "1", dcc7
+        // and f2e7 for the escapes, and 29c6 and 171a for the raw characters.
+        for value in ["\u{fffe}", "\u{ffff}"] {
+            let x = BlankNode::new("x").unwrap();
+            let y = BlankNode::new("y").unwrap();
+            let doc = [
+                Triple::new(iri("urn:vc"), iri("urn:claim"), x.clone()),
+                Triple::new(iri("urn:vc"), iri("urn:claim"), y.clone()),
+                Triple::new(x, iri("urn:p"), Literal::new_simple_literal("1")),
+                Triple::new(y, iri("urn:p"), Literal::new_simple_literal(value)),
+            ];
+            let quads = doc.clone().map(|t| t.in_graph(GraphName::DefaultGraph));
+            let ids = issue_quads_appendix_a_with::<sha2::Sha256>(&quads).unwrap();
+            assert_eq!((ids["x"].as_str(), ids["y"].as_str()), ("c14n0", "c14n1"));
+            let sha384 = issue_quads_appendix_a_with::<sha2::Sha384>(&quads).unwrap();
+            assert_eq!(
+                (sha384["x"].as_str(), sha384["y"].as_str()),
+                ("c14n1", "c14n0")
+            );
+            let original = issue_triples(&doc).unwrap();
+            assert_eq!(issue_quads_with::<sha2::Sha256>(&quads).unwrap(), original);
+            assert_eq!(
+                (original["x"].as_str(), original["y"].as_str()),
+                ("c14n1", "c14n0")
+            );
+            assert_eq!(
+                canonicalize_triples(&doc).unwrap().to_nquads(),
+                format!(
+                    "<urn:vc> <urn:claim> _:c14n0 .\n<urn:vc> <urn:claim> _:c14n1 .\n\
+                     _:c14n0 <urn:p> \"{value}\" .\n_:c14n1 <urn:p> \"1\" .\n"
+                )
+            );
+        }
+    }
+
     /// Direct test for `issue_triples` (single-graph, SHA-256 issuer map).
     /// Asserts the EXACT issued label "c14n0". Kills bnode-label prefix mutations.
     #[test]
@@ -784,6 +843,12 @@ mod tests {
             iri("http://ex/asserts"),
             Term::Triple(Box::new(inner)),
         );
+        assert!(matches!(
+            issue_quads_appendix_a_with::<sha2::Sha256>(&[t
+                .clone()
+                .in_graph(GraphName::DefaultGraph)]),
+            Err(CanonError::TripleTerm)
+        ));
         assert!(
             matches!(issue_triples(&[t]), Err(CanonError::TripleTerm)),
             "`issue_triples` must fail closed on triple-term objects"

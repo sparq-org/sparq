@@ -106,7 +106,10 @@ pub fn encode_term(term: &Term) -> Fp {
     // uniform and the truncation costs nothing (the field is the bottleneck).
     let mut be = [0u8; 16];
     be.copy_from_slice(&digest[..16]);
-    let wide = u128::from_be_bytes(be);
+    reduce_digest_prefix(u128::from_be_bytes(be))
+}
+
+fn reduce_digest_prefix(wide: u128) -> Fp {
     // p < 2^61, so wide % p < 2^61 fits a u64 — exactly Fp's canonical range.
     Fp::new((wide % (P as u128)) as u64)
 }
@@ -285,6 +288,24 @@ mod tests {
         let b = encode_term(&t);
         assert_eq!(a, b, "encoding must be deterministic");
         assert!(a.value() < P, "encoded key must be canonical in [0, P)");
+    }
+
+    #[test]
+    fn encoder_maximum_fits_key_comparisons() {
+        use crate::compare::{open_verdict, secure_equal_to_bit, secure_key_greater_than_through};
+        use crate::shamir::ShamirBackend;
+
+        let max_key = reduce_digest_prefix(2 * u128::from(P) - 1);
+        assert_eq!(max_key.value(), P - 1);
+        // These keys agree in every bit below the most significant one.
+        let low_key = Fp::new(max_key.value() ^ (1 << max_key.value().ilog2()));
+        let backend = ShamirBackend::new_seeded(3, 0xD181).unwrap();
+        let mut dealer = backend.dealer();
+
+        let equal = secure_equal_to_bit(&mut dealer, max_key, low_key).unwrap();
+        assert!(!open_verdict(&backend, &equal).unwrap());
+        let greater = secure_key_greater_than_through(&mut dealer, max_key, low_key).unwrap();
+        assert!(open_verdict(&backend, &greater).unwrap());
     }
 
     // === Variant disambiguation: an IRI <x> and a plain literal "x" with the

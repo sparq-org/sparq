@@ -160,7 +160,9 @@ from each sweep class repeatedly, checking identities, journal hashes, user and
 padded cycles, segment counts, and every phase count. Rejected cases must abort
 consistently; the SDK returns no session counts or journal for those cases.
 The production exact image also executes both its original and named-dataset
-entries repeatedly, comparing their journals with native evaluation.
+entries repeatedly, comparing their journals with native evaluation. The same
+check executes the published P-256 alumni credential on the production V5
+image in hidden mode, independently of the Ed25519 paper measurements.
 
 The observer permits exactly the SDK's guest-start entropy request, varies its
 reply between samples, checks the reply by reading its buffer back, and stops
@@ -378,8 +380,14 @@ for the record and its caveats.
 The model crate's `authenticated-rdf` feature (off by default) adds the
 native relation version 6 in `authenticated_rdf`; V1–V3 are unchanged. The
 verifier-owned policy table authorizes each issuer, verification method and public
-key. Each credential needs strict Ed25519 over the hashes of its RDFC-1.0 canonical
-document and proof configuration and an issuer matching the method's table entry.
+key. Set `Policy.cryptosuite` for the entire dataset. `AuthorizedKey.public_key`
+now takes a byte vector. Supply exactly 32 Ed25519 bytes for `eddsa-rdfc-2022`
+or `eddsa-sha256-merkle-2026`, or a compressed 33-byte SEC1 P-256 point for
+`ecdsa-rdfc-2019` (prefix `02` or `03`). This suite requires hidden mode and a raw 64-byte
+signature. Both RDFC suites use Appendix A for blank-node hashing and signature
+input. Reissue signatures made with unescaped U+FFFE or U+FFFF in literals.
+The issuer must match the method's table entry. All proof configuration triples
+must share one blank node as subject.
 The model builds a deduplicated default-graph union, scoping blank nodes per
 credential. It also exposes each credential's claims through a named graph with
 a synthetic blank name derived from the request digest and sorted credential
@@ -425,6 +433,42 @@ job the remainder. The research registry lists it as
 (see below). Experimental and not externally audited (`sq-qhy4`). See the
 [authenticated-RDF guest reference](../../skills/zk-query-proofs/references/authenticated-rdf-guest.md)
 for digests, identities and audit records.
+
+The research-grade, externally unaudited low-level V6 host supports listed
+keys (default) and open issuers only. For open use
+`authenticated_rdf::OpenIssuerRequest` with query, authority, evaluation
+bounds, cryptosuite and original nonce. The holder supplies one `AuthorizedKey`
+per distinct used verification method. Both parties call
+`guest_request(&disclosed)` to derive the revealed V6 request with a
+domain-separated nonce. A verifier-agreed commitment must already bind
+this table and revealed mode. Move the signatures out of the witness before
+calling `prove_with_artifact`. Send the table alongside the `AnswerPresentation`
+with detached signatures in journal order.
+Use `open.verify_with_artifact(&answer, &disclosed, &mut nonces, &guest, accept)`.
+After checking the receipt, table and signatures the verifier calls `accept`
+with each used entry in journal order. Only acceptance consumes the original
+nonce. Every issuer key is public. Trust-list references are unsupported.
+The separate VCQ adapter below accepts only listed Ed25519 RDFC keys.
+Regenerate its descriptors after upgrading. Its parameter digest includes
+the V6 witness size bound, which now accounts for the key length and the
+extra byte of a compressed P-256 point.
+
+## Local answer comparison
+
+The `answer_receipt` example behind `authenticated-rdf` connects this host to
+[the shared answer interface](../../proof-methods/answers/README.md) through
+local standard input and output. It requires an independently approved image ID
+and uses `RISC0_SERVER_PATH` for proving. The V6 guest has a new image ID.
+With the pinned toolchain, export to a fresh directory from the repository root.
+
+```sh
+RISC0_BUILD_LOCKED=1 cargo run --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator --features authenticated-rdf --example export_authrdf_guest -- /tmp/authrdf-export
+```
+
+Check `pin.json` against your approved build before configuring the helper.
+The shared P-256 verifier in `crates/sparq-vc/src/ecdsa.rs` is a guest input.
+The [demo pin](fixtures/answers-authrdf-pin.json) is a local fixture. Earlier evidence covers only its recorded image.
+This comparison is research grade and externally unaudited.
 
 ## vcq adapter for authenticated RDF (V6)
 

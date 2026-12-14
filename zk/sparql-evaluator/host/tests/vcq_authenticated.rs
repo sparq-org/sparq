@@ -378,9 +378,10 @@ fn policy_and_parameter_digests_follow_the_documented_composition() {
         hash.update(id.as_bytes());
     }
     // Hand-copied bounds: query bytes, then the V6 model bounds in declaration
-    // order. The witness bound is 8192 + 32768 + 16 * (2 * 512 + 128) + 4 * 384 + 4096.
+    // order. Each key now has a length word and at most 33 one-byte words.
+    // 8192 + 32768 + 16 * (2 * 512 + 34 * 4) + 4 * 384 + 4096.
     for bound in [
-        8_192_u64, 4, 16, 512, 8_192, 2_048, 32_768, 128, 8, 256, 65_024,
+        8_192_u64, 4, 16, 512, 8_192, 2_048, 32_768, 128, 8, 256, 65_152,
     ] {
         hash.update(bound.to_be_bytes());
     }
@@ -389,7 +390,7 @@ fn policy_and_parameter_digests_follow_the_documented_composition() {
     }
     let expected: [u8; 32] = hash.finalize().into();
     assert_eq!(vcq6::parameter_digest(&policy).unwrap(), expected);
-    assert_eq!(auth::MAX_WITNESS_BYTES, 65_024);
+    assert_eq!(auth::MAX_WITNESS_BYTES, 65_152);
 }
 
 #[test]
@@ -397,8 +398,8 @@ fn every_policy_field_changes_every_binding_but_table_order_does_not() {
     // The model policy has no `created` or controller field: `created` is a
     // signed proof option inside each credential (covered by the signature and
     // the commitment's config hash), and the entry's issuer is the only
-    // issuer-to-key authorization. The suite, mapping and DESCRIBE policy have
-    // one variant each, so they cannot be mutated here.
+    // issuer-to-key authorization. The adapter admits only Ed25519 RDFC,
+    // one mapping and one DESCRIBE policy.
     let base = two_entry_policy();
     let mut cases: Vec<(&'static str, Policy)> = vec![("base", base.clone())];
     let mut push = |name: &'static str, change: &dyn Fn(&mut Policy)| {
@@ -413,7 +414,7 @@ fn every_policy_field_changes_every_binding_but_table_order_does_not() {
         p.authorization[0].verification_method = "did:example:w3c#key-2".into();
     });
     push("entry0-key", &|p| {
-        p.authorization[0].public_key = fixture::hex(fixture::RFC8032_TEST1_PUBLIC_KEY);
+        p.authorization[0].public_key = fixture::hex::<32>(fixture::RFC8032_TEST1_PUBLIC_KEY).to_vec();
     });
     push("entry1-issuer", &|p| {
         p.authorization[1].issuer = "https://vc.example/issuers/2222".into();
@@ -422,7 +423,7 @@ fn every_policy_field_changes_every_binding_but_table_order_does_not() {
         p.authorization[1].verification_method = "did:example:other-issuer#key-2".into();
     });
     push("entry1-key", &|p| {
-        p.authorization[1].public_key = fixture::hex(fixture::W3C_PUBLIC_KEY);
+        p.authorization[1].public_key = fixture::hex::<32>(fixture::W3C_PUBLIC_KEY).to_vec();
     });
     push("entry-removed", &|p| {
         p.authorization.pop();
@@ -519,7 +520,8 @@ fn invalid_policies_reject_before_any_descriptor() {
     oversized.verification_method = format!("did:example:{}", "a".repeat(600));
     let mut identity = valid();
     // The Ed25519 identity point: a valid encoding of small order.
-    identity.public_key = std::array::from_fn(|i| u8::from(i == 0));
+    identity.public_key = vec![0; 32];
+    identity.public_key[0] = 1;
     let mut no_rows = fixture::policy();
     no_rows.evaluation.dataset.max_rows = 0;
     let mut excess_rows = fixture::policy();
@@ -527,6 +529,7 @@ fn invalid_policies_reject_before_any_descriptor() {
     let mut no_quads = fixture::policy();
     no_quads.evaluation.canonicalization.max_quads = 0;
     let cases = [
+        ("unsupported-p256", fixture::p256_witness([1; 32]).request.policy),
         ("empty-table", Policy::new(Vec::new())),
         ("seventeen-keys", Policy::new(seventeen)),
         ("repeated-method", Policy::new(vec![valid(), valid()])),

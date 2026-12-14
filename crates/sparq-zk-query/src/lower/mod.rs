@@ -22,20 +22,27 @@ mod closed_group;
 mod closed_graph;
 mod closed_join;
 mod closed_arith;
+mod paths;
 
 use crate::{capacity::Bounds, plan::*, Error};
 use spargebra::{algebra::GraphPattern, SparqlParser};
 
+pub(crate) const MAX_PARAMETERS: usize = 1024;
+pub(crate) const MAX_NODES: usize = 256;
+
 /// Lower a self-contained query using only public request bounds.
 pub fn lower(query: &str, bounds: Bounds) -> Result<Plan, Error> {
     let capacity = bounds.capacity()?;
-    let parsed = SparqlParser::new().parse_query(query).map_err(|e| {
-        if SparqlParser::new().parse_update(query).is_ok() {
-            Error::Excluded("SPARQL Update".into())
-        } else {
-            Error::Parse(e.to_string())
-        }
-    })?;
+    let parsed = SparqlParser::new()
+        .with_preserved_path_sequences()
+        .parse_query(query)
+        .map_err(|e| {
+            if SparqlParser::new().parse_update(query).is_ok() {
+                Error::Excluded("SPARQL Update".into())
+            } else {
+                Error::Parse(e.to_string())
+            }
+        })?;
     if let Some(dataset) = parsed.dataset() {
         return Err(Error::Excluded(if dataset.default.is_empty() {
             "FROM NAMED".into()
@@ -43,13 +50,17 @@ pub fn lower(query: &str, bounds: Bounds) -> Result<Plan, Error> {
             "FROM".into()
         }));
     }
-    let (pattern, form) = match parsed {
+    let (mut pattern, form) = match parsed {
         spargebra::Query::Select { pattern, .. } => (pattern, ResultForm::Select),
         spargebra::Query::Ask { pattern, .. } => (pattern, ResultForm::Ask),
         spargebra::Query::Construct { .. } => return Err(Error::Unsupported("CONSTRUCT".into())),
         spargebra::Query::Describe { .. } => return Err(Error::Excluded("DESCRIBE".into())),
     };
     n0::check_exclusions(&pattern)?;
+    let mut disclosure = crate::disclosure::Disclosure::default();
+    if form == ResultForm::Select {
+        disclosure.order = crate::disclosure::order(&mut pattern)?;
+    }
     let mut builder = Builder {
         plan: Plan {
             bounds,
@@ -62,9 +73,11 @@ pub fn lower(query: &str, bounds: Bounds) -> Result<Plan, Error> {
             variable_names: vec![],
             result: 0,
             form,
+            disclosure,
         },
     };
     builder.plan.result = builder.pattern(&pattern, true)?;
+    builder.plan.split_disclosure();
     Ok(builder.plan)
 }
 
@@ -86,8 +99,18 @@ impl Builder {
         self.plan.parameters.push(parameter);
         id
     }
-    fn push(&mut self, operator: Operator, variables: Vec<Var>) -> Result<NodeId, Error> {
-        if self.plan.nodes.len() >= 256 || variables.len() > 16 || self.plan.parameters.len() > 1024
+    fn push(&mut self, mut operator: Operator, variables: Vec<Var>) -> Result<NodeId, Error> {
+        // All FILTER paths, including optimized GRAPH scans, arrive here.
+        match &mut operator {
+            Operator::Filter(_, expr) => crate::disclosure::fold(expr, &mut self.plan),
+            Operator::Closed(crate::plan_closed::ClosedOperator::Filter { predicate, .. }) => {
+                crate::disclosure::fold_closed(predicate, &mut self.plan);
+            }
+            _ => (),
+        }
+        if self.plan.nodes.len() >= MAX_NODES
+            || variables.len() > 16
+            || self.plan.parameters.len() > MAX_PARAMETERS
         {
             return Err(Error::Capacity("plan structure".into()));
         }
@@ -116,6 +139,11 @@ impl Builder {
         use GraphPattern as G;
         match pattern {
             _ if closed::handles(pattern, outer) => self.closed_pattern(pattern, None),
+            G::Path {
+                subject,
+                path,
+                object,
+            } => self.path_pattern(subject, path, object, None),
             G::Bgp { patterns } => {
                 let mut input = None;
                 for pattern in patterns {
@@ -165,7 +193,7 @@ impl Builder {
                     .collect();
                 self.push(Operator::Project(input), schema)
             }
-            G::Distinct { inner } => {
+            G::Distinct { inner } | G::Reduced { inner } => {
                 let input = self.pattern(inner, outer)?;
                 self.push(Operator::Distinct(input), self.schema(input))
             }
@@ -214,14 +242,12 @@ impl Builder {
             G::Service { .. } => Err(Error::Excluded("SERVICE".into())),
             other => Err(Error::Unsupported(
                 match other {
-                    G::Path { .. } => "property path",
                     G::LeftJoin { .. } => "OPTIONAL",
                     G::Union { .. } => "UNION",
                     G::Graph { .. } => "GRAPH",
                     G::Extend { .. } => "BIND / SELECT expression",
                     G::Minus { .. } => "MINUS",
                     G::OrderBy { .. } => "ORDER BY",
-                    G::Reduced { .. } => "REDUCED",
                     G::Group { .. } => "GROUP BY / aggregate / HAVING",
                     G::Lateral { .. } => "LATERAL",
                     _ => unreachable!("handled operator"),

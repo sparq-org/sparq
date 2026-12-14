@@ -349,6 +349,17 @@ crates = ["sparq-zk-compose"]
 pattern = "site/scripts/capture-zk-manifest.mjs"
 crates = ["sparq-zk-compose"]
 
+# sparq-conformance's JSON-LD conversion suite (tests/jsonld_suite/fixtures.rs)
+# reads these repository JSON-LD documents. Matched before the site/** safe entry
+# (first match wins).
+[[map]]
+pattern = "bench/jsonld/fixtures/**"
+crates = ["sparq-conformance"]
+
+[[map]]
+pattern = "site/public/ns/**"
+crates = ["sparq-conformance"]
+
 # ---------------------------------------------------------------------------
 # ADDITIONAL-READERS (`readers`, sq-m4bxc [FABLE-5]) — sibling-crate inputs read
 # across a boundary where a real cargo dep edge would be a forbidden CYCLE, so no
@@ -374,6 +385,23 @@ crates = ["sparq-zk-compose"]
 # the ORDINARY reverse-dependency closure over real cargo edges — the selector
 # reaches all three without a map entry. Do not re-add them; re-adding one would
 # mean a cross-package `include_str!` came back (see sq-3705).
+
+# sparq-conformance's JSON-LD conversion suite reads these sibling-crate fixtures.
+# It has no cargo edge to either crate, so they are additional readers.
+[[map]]
+pattern = "crates/sparq-lws-core/tests/fixtures/storage-description/**"
+readers = ["sparq-conformance"]
+
+[[map]]
+pattern = "crates/sparq-jsonld-registry/contexts/**"
+readers = ["sparq-conformance"]
+
+# sparq-vc's published vc-di-ecdsa vector test reads sparq-zk's W3C credential
+# fixture. sparq-zk DEPENDS ON sparq-vc (optional), so the reverse dev-dep would be
+# a cycle: additional-readers instead.
+[[map]]
+pattern = "crates/sparq-zk/tests/fixtures/w3c-di-vectors/**"
+readers = ["sparq-vc"]
 
 # Cross-crate ODRL fixture read by sparq-policy's differential parser test.
 [[map]]
@@ -504,11 +532,11 @@ crates = ["sparq-zk-query"]
 pattern = "zk/sparql-evaluator/fixtures/conformance/core.nt"
 crates = ["sparq-zk-query"]
 
-# sparq-zk-query's native tests copy the Noir library roots they compile against
+# sparq-zk-query's and sparq-zk-acir's native tests copy the Noir library roots they compile against
 # (zk/noir-query/core, zk/compose/compose_core, zk/dual-leaf-v2) from the zk root.
 [[map]]
 pattern = "zk"
-crates = ["sparq-zk-query"]
+crates = ["sparq-zk-query", "sparq-zk-acir"]
 
 [[map]]
 pattern = "zk/compose/compose_core/**"
@@ -535,12 +563,17 @@ crates = ["sparq-merkle-suite"]
 pattern = "zk/compose/compose_core"
 crates = ["sparq-zk-query", "sparq-merkle-suite"]
 
-# The query compiler's proof tests read the Node catalogue to pick a catalogued plan.
+# The native holder and query adapter both embed the published catalogue.
 [[map]]
 pattern = "js/zk-query/assets/catalogue.json"
-crates = ["sparq-zk-query-wasm", "sparq-zk-query"]
+crates = ["sparq-zk-query-wasm", "sparq-zk-query", "sparq-zk-acir"]
 
-# The query adapter embeds catalogue and binary pins for independent validation.
+# The direct ACIR tests read the package's n0 witness fixture.
+[[map]]
+pattern = "js/zk-query/test/fixtures/n0.json"
+crates = ["sparq-zk-query-wasm", "sparq-zk-acir"]
+
+# The query adapter embeds binary pins for independent validation.
 [[map]]
 pattern = "js/zk-query/**"
 crates = ["sparq-zk-query-wasm"]

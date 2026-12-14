@@ -756,6 +756,7 @@ impl<S: SparqClient + 'static, B: BlobStore> CompositeStore<S, B> {
             blob: Arc::new(blob),
             blob_scope: policy,
             body_cache: Arc::new(body_cache),
+            failed_folds: self.failed_folds,
             lifecycle: self.lifecycle,
             history: self.history,
             holding: self.holding,

@@ -15,8 +15,25 @@ let proof = sign(&triples, &key, &ProofConfig::new(vm))?; // triples: &[oxrdf::T
 verify(&triples, &proof, &DidKeyResolver)?;
 ```
 
+## ECDSA verification
+
+Use `verify_ecdsa(&triples, &proof, &issuer_key)` for
+[`ecdsa-rdfc-2019`](https://www.w3.org/TR/vc-di-ecdsa/). Resolve the SEC1
+key independently for the proof's verification method. P-256 selects SHA-256
+and P-384 selects SHA-384 for both RDFC blank-node labels and the two hashes
+in `rdfc_hash_data`. Supply the original base58btc `proofValue`. Raw SEC1 APIs
+accept compressed and uncompressed points. Use `ecdsa::compressed_p256_key`
+for a P-256 Multikey payload after removing its multicodec prefix.
+The Ed25519 signing, DID resolution and HTTP APIs retain their existing scope.
+See the [published-vector tests](tests/w3c_ecdsa_rdfc.rs).
+
 ## ✨ Features
 
+- Use `validate_created(value)` to check a proof timestamp against the same
+  XSD 1.1 calendar and lexical rules as `ProofConfig::validate`. The original
+  spelling is signed.
+- Both RDFC suites use Appendix A for blank-node hashing and signature input.
+  Re-sign proofs that used unescaped U+FFFE or U+FFFF in literals.
 - **Status:** research-grade, not externally audited; only a typed subset of proof options is supported.
 - A passing `verify` shows integrity under the resolved key — **not** issuer key authorization, freshness, credential status, confidentiality or selective disclosure. Those checks are the caller's.
 - **Proof options are validated first:** `sign`, `verify` and the graph wrappers reject a non-absolute `verificationMethod`, an unsupported `proofPurpose` or an invalid `xsd:dateTime` `created` with `VcError::InvalidProofOption` before canonicalizing, signing or resolving a DID (`ProofConfig::validate`).
@@ -38,9 +55,15 @@ HTTP runner, presentation verification at `POST /presentations/verify`, and `spa
 and comes from `SPARQ_VC_TEST_SEED`; JSON-LD contexts are prepared before startup.
 See [the runbook](vercel/README.md) and
 [usage skill](../../skills/vc-api/SKILL.md) for configuration, W3C suite runs,
-and the separate Vercel adapter. Related-resource digests are checked against
-exact bytes of any document already held in its offline cache; unknown resource
-IDs are signed unchanged and their resource integrity is not checked.
+and the separate Vercel adapter. The service preserves single digests and digest
+lists in `relatedResource`, including case-insensitive SRI algorithm names,
+SRI digests in standard or URL-safe base64 with or without padding, and
+SHA3-256 and SHA3-384 multihashes.
+It checks digests against exact bytes when the resource is already in its
+offline cache. Verification compares supplied
+domain options as sets. The `VC-API interoperability` workflow collects W3C
+suite reports from pinned suite commits and context snapshots verified against
+the checked-in manifest. Direct runs require a clean sparq checkout.
 
 Problem types and the DID document's `testOnly` context term share the namespace
 `https://sparq.jeswr.org/ns/vc-api#`. Issuance and verification apply the same

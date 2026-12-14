@@ -322,12 +322,12 @@ fn policy(
         AuthorizedKey {
             issuer: PAYMENT_ISSUER.into(),
             verification_method: PAYMENT_VM.into(),
-            public_key: bank.verifying_key().to_bytes(),
+            public_key: bank.verifying_key().to_bytes().to_vec(),
         },
         AuthorizedKey {
             issuer: OTHER_ISSUER.into(),
             verification_method: OTHER_VM.into(),
-            public_key: other.verifying_key().to_bytes(),
+            public_key: other.verifying_key().to_bytes().to_vec(),
         },
     ])
     .with_cryptosuite(suite)

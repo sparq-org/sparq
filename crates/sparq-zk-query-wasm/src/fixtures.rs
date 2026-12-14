@@ -29,11 +29,19 @@ pub(crate) fn operator(input: &str) -> Result<Value> {
     let digest = [7; 32];
     let salt = [8; 32];
     let commitment = statement::dataset_commitment(&data, salt).map_err(err)?;
+    let proved = trace.witness_result(&plan).map_err(err)?;
+    if let Some(released) = input.get("released") {
+        let wire: crate::presentation::AnswerWire =
+            serde_json::from_value(released.clone()).map_err(err)?;
+        if wire.answer()?.encode_for_plan(&plan).map_err(err)? != proved {
+            return Err("fixture result mismatch".into());
+        }
+    }
     let statement = Statement {
         request_digest: digest,
         input_commitment: commitment,
         signature_mode: 0,
-        result: trace.result.clone(),
+        result: proved,
     };
     let public = Layout::new(&plan)
         .reconstruct(&plan, &statement, &SuiteEncoder)

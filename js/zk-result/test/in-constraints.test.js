@@ -13,7 +13,7 @@ test('scoped IN admits one pattern per declared graph in preparation and reconst
   const f = inFixture(true);
   const prepared = prepare(f);
   const query = f.query.replace(/^ +\?h vcq:verifiedIssuer[^\n]+\n/m, '').replace('GRAPH ?h', 'GRAPH ?g');
-  const reason = /scoped IN requires one triple pattern per graph variable/;
+  const reason = /scoped GRAPH requires one triple pattern per graph variable/;
   assert.throws(() => prepare({ ...f, query }), reason);
   const presentation = { ...prepared.presentationSkeleton, query };
   assert.throws(() => host.reconstructPublicInputs(query, JSON.stringify(presentation), JSON.stringify(f.policy), f.nonce), reason);

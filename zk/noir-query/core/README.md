@@ -18,6 +18,11 @@ by the constructors, not ABI witness types.
 Their private empty-storage marker makes opaque cells invalid as ABI witnesses.
 Construct them in constrained code; do not obtain them from hints.
 
+For terminal DISTINCT and REDUCED, `ops_core::released_set` checks both
+inclusions after converting blanks to release-local labels. The verifier
+checks uniqueness, order and any computed columns before acceptance.
+Internal DISTINCT still checks duplicate elimination in the circuit.
+
 Scan, join, DISTINCT, sameTerm, parameters and released terms use
 `TermCell::identity()`; blank nodes additionally compare credential scope.
 `enc()` stays for commitments; value consumers keep full key checks. The identity
@@ -155,9 +160,12 @@ packed-time adapter for operator consumers and retains the exact zero-tail const
 
 ## Canonical table outputs
 
-Scan validates the supplied canonical bindings directly: every matching source
-binding is present, every active output has a matching source, and bindings are
-unique. Each metadata field is selected from its first matching source position.
+Indexed SCAN uses private target and source arrays to check that every matching
+source binding is present and every active output has a matching source.
+Bindings are unique. The first matching source fixes each output payload.
+In indexed, closed and substitution scans, the first position of a repeated
+variable supplies its payload. Every occurrence must match the same RDF term.
+Negated property sets scan the surviving endpoint pairs in subject then object order.
 `table::assert_canonicalized` checks stable canonical permutations for projection
 and SELECT. Computed occurrence ordinals preserve repeated rows and their full
 payload order. No witness-chosen permutation or source index is used; metadata
@@ -184,8 +192,26 @@ is bound at that occurrence. Complete pair coverage and complete output use
 preserve bag multiplicity; an undersized output refuses. All occurrence choices
 are computed inside the gadget.
 
+The property path gadget checks all single-step and zero-length seeds against
+the canonical endpoint table. Repetition also checks that every one-step
+extension is present. It propagates reachability from the seeds through that
+checked table, which rules out unsupported pairs even when they form a cycle.
+An undersized table fails the seed or extension check. Endpoint identity uses
+the authenticated term encoding and credential scope, and each cell's payload
+comes from the explicit seed or the first matching active graph node.
+The dataset view passed to the gadget masks rows outside the active graph.
+Default path views mask the reserved issuer slots. Named path views use the
+selected credential or issuer graph slot. Negated property sets mask excluded
+predicates, then use the closed scan relation to check distinct endpoint bindings.
+Endpoint comparisons reopen lexical values at their consumer's read site.
+
 Plain-string equality classifies its operands from the authenticated datatype
 before value-key guards; identity-only comparison does not inspect unused keys.
+Language strings compare by lexical form and tag. Numeric promotion still applies.
+Well-typed literals from disjoint supported families compare false. For two
+distinct literal terms, an ill-typed literal or an unsupported datatype causes
+an expression error. Equality and IN check every typed key against its lexical
+form even when a constant belongs to a different family.
 
 Closed FILTER membership (`ops_closed_expr::membership`) is separate from those
 identity-string reads: at a FILTER's top-level AND/OR only, `?v = c` and

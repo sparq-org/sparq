@@ -23,7 +23,9 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#defn_aggCount",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "aggregate-count-distinct-unbound"
+        "aggregate-count-distinct-unbound",
+        "path-sequence-aggregate-bag",
+        "path-alternative-aggregate-bag"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -171,7 +173,10 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "exists-filter-only-outer-variable",
-        "exists-mixed-arithmetic-boolean"
+        "exists-mixed-arithmetic-boolean",
+        "optional-exists-empty",
+        "optional-exists-merged-conjunct",
+        "optional-exists-empty-right"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -228,7 +233,9 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#GroupPatterns",
       "status": "partial_fixture_coverage",
       "positive_cases": [
+        "issuer-claim-join",
         "join-shared-variable",
+        "repeated-variable-match",
         "repeated-variable-no-match"
       ],
       "rejection_cases": [],
@@ -271,7 +278,9 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "not-exists-correlated",
-        "not-exists-fixed-pattern-removes-all"
+        "not-exists-fixed-pattern-removes-all",
+        "optional-not-exists-empty",
+        "optional-not-exists-unbound"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -291,7 +300,12 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#optionals",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "optional-unbound-versus-empty"
+        "optional-unbound-versus-empty",
+        "optional-exists-empty",
+        "optional-not-exists-empty",
+        "optional-exists-merged-conjunct",
+        "optional-not-exists-unbound",
+        "optional-exists-empty-right"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -299,8 +313,11 @@
     {
       "id": "optional_correlation",
       "spec": "https://www.w3.org/TR/sparql11-query/#OptionalMatching",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "optional-exists-merged-conjunct",
+        "optional-not-exists-unbound"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -309,7 +326,8 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#modOffset",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "limit-zero"
+        "limit-zero",
+        "ordered-unbound-first"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -317,8 +335,11 @@
     {
       "id": "paths_alternative",
       "spec": "https://www.w3.org/TR/sparql11-query/#propertypaths",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "path-alternative-duplicates",
+        "path-alternative-aggregate-bag"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -335,32 +356,46 @@
     {
       "id": "paths_negated",
       "spec": "https://www.w3.org/TR/sparql11-query/#propertypaths",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "path-negated-set",
+        "path-negated-repeated-variable",
+        "path-negated-duplicate-forward",
+        "path-negated-duplicate-reverse",
+        "path-negated-both-orientations"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "id": "paths_sequence",
       "spec": "https://www.w3.org/TR/sparql11-query/#propertypaths",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "path-sequence",
+        "path-sequence-aggregate-bag"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "id": "paths_transitive",
       "spec": "https://www.w3.org/TR/sparql11-query/#PropertyPathPatterns",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "path-transitive-deduplicates"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "id": "paths_zero",
       "spec": "https://www.w3.org/TR/sparql11-query/#PropertyPathPatterns",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "path-zero-length",
+        "path-zero-or-one"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -394,8 +429,10 @@
     {
       "id": "reduced",
       "spec": "https://www.w3.org/TR/sparql11-query/#modReduced",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "reduced-unique-input"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -539,9 +576,14 @@
     {
       "id": "nullable_path_composition",
       "spec": "https://www.w3.org/TR/sparql11-query/#defn_evalPP",
-      "status": "not_attempted",
-      "positive_cases": [],
-      "rejection_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "nullable-path-alternative-absent-constant"
+      ],
+      "rejection_cases": [
+        "reject-nullable-path-lowered-sequence",
+        "reject-nullable-path-nested-quantifier"
+      ],
       "guest_proof_evidence": "not_asserted"
     },
     {
@@ -604,16 +646,23 @@
     {
       "name": "EXISTS",
       "group": "exists",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "optional-exists-empty",
+        "optional-exists-merged-conjunct",
+        "optional-exists-empty-right"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "NOT EXISTS",
       "group": "not_exists",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "optional-not-exists-empty",
+        "optional-not-exists-unbound"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -1129,7 +1178,15 @@
       "status": "passing"
     },
     {
+      "id": "issuer-claim-join",
+      "status": "passing"
+    },
+    {
       "id": "join-shared-variable",
+      "status": "passing"
+    },
+    {
+      "id": "repeated-variable-match",
       "status": "passing"
     },
     {
@@ -1194,6 +1251,26 @@
     },
     {
       "id": "not-in-absent",
+      "status": "passing"
+    },
+    {
+      "id": "optional-exists-empty",
+      "status": "passing"
+    },
+    {
+      "id": "optional-not-exists-empty",
+      "status": "passing"
+    },
+    {
+      "id": "optional-exists-merged-conjunct",
+      "status": "passing"
+    },
+    {
+      "id": "optional-not-exists-unbound",
+      "status": "passing"
+    },
+    {
+      "id": "optional-exists-empty-right",
       "status": "passing"
     },
     {
@@ -1265,8 +1342,7 @@
     },
     {
       "id": "ordered-unbound-first",
-      "status": "refused",
-      "refusal": "ORDER BY is not yet supported by the query method"
+      "status": "passing"
     },
     {
       "id": "limit-zero",
@@ -1282,8 +1358,7 @@
     },
     {
       "id": "path-sequence",
-      "status": "refused",
-      "refusal": "query blank node is not yet supported by the query method"
+      "status": "passing"
     },
     {
       "id": "path-inverse",
@@ -1291,28 +1366,35 @@
     },
     {
       "id": "path-alternative-duplicates",
-      "status": "refused",
-      "refusal": "property path is not yet supported by the query method"
+      "status": "passing"
+    },
+    {
+      "id": "path-sequence-aggregate-bag",
+      "status": "passing"
+    },
+    {
+      "id": "path-alternative-aggregate-bag",
+      "status": "passing"
     },
     {
       "id": "path-transitive-deduplicates",
-      "status": "refused",
-      "refusal": "property path is not yet supported by the query method"
+      "status": "passing"
     },
     {
       "id": "path-zero-length",
-      "status": "refused",
-      "refusal": "property path is not yet supported by the query method"
+      "status": "passing"
     },
     {
       "id": "path-zero-or-one",
-      "status": "refused",
-      "refusal": "property path is not yet supported by the query method"
+      "status": "passing"
     },
     {
       "id": "path-negated-set",
-      "status": "refused",
-      "refusal": "property path is not yet supported by the query method"
+      "status": "passing"
+    },
+    {
+      "id": "path-negated-repeated-variable",
+      "status": "passing"
     },
     {
       "id": "term-types",
@@ -1540,8 +1622,7 @@
     },
     {
       "id": "reduced-unique-input",
-      "status": "refused",
-      "refusal": "REDUCED is not yet supported by the query method"
+      "status": "passing"
     },
     {
       "id": "reject-update",
@@ -1614,12 +1695,12 @@
     {
       "id": "reject-exists-nullable-path",
       "status": "refused",
-      "refusal": "property path is not yet supported by the query method"
+      "refusal": "residual property path in EXISTS is not yet supported by the query method"
     },
     {
       "id": "reject-exists-residual-path",
       "status": "refused",
-      "refusal": "property path is not yet supported by the query method"
+      "refusal": "residual property path in EXISTS is not yet supported by the query method"
     },
     {
       "id": "reject-exists-nested-exists",
@@ -1636,33 +1717,29 @@
     },
     {
       "id": "nullable-path-alternative-absent-constant",
-      "status": "refused",
-      "refusal": "property path is not yet supported by the query method"
+      "status": "passing"
     },
     {
       "id": "reject-nullable-path-lowered-sequence",
       "status": "refused",
-      "refusal": "property path is not yet supported by the query method"
+      "refusal": "nullable path composition is not yet supported by the query method"
     },
     {
       "id": "reject-nullable-path-nested-quantifier",
       "status": "refused",
-      "refusal": "property path is not yet supported by the query method"
+      "refusal": "nullable path composition is not yet supported by the query method"
     },
     {
       "id": "path-negated-duplicate-forward",
-      "status": "refused",
-      "refusal": "property path is not yet supported by the query method"
+      "status": "passing"
     },
     {
       "id": "path-negated-duplicate-reverse",
-      "status": "refused",
-      "refusal": "property path is not yet supported by the query method"
+      "status": "passing"
     },
     {
       "id": "path-negated-both-orientations",
-      "status": "refused",
-      "refusal": "property path is not yet supported by the query method"
+      "status": "passing"
     }
   ],
   "isolated_extensions": [

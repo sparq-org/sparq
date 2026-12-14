@@ -3,6 +3,19 @@ use super::*;
 // ---- Algebra dispatch ---------------------------------------------------------
 
 pub(super) fn eval_modified(graph: &Graph, local: &mut LocalVocab, p: &GraphPattern) -> Result<Bindings, String> {
+    eval_modifiers(graph, local, p, false)
+}
+
+pub(super) fn eval_query_root(graph: &Graph, local: &mut LocalVocab, p: &GraphPattern) -> Result<Bindings, String> {
+    eval_modifiers(graph, local, p, true)
+}
+
+fn eval_modifiers(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    p: &GraphPattern,
+    root: bool,
+) -> Result<Bindings, String> {
     // Pin NOW() for this execution (SPARQL 1.1 §17.4.5.1). Outermost call samples
     // the clock once; the recursive / EXISTS re-entries see it active and keep the
     // outer instant (a Cell read). sq-98w7z.1
@@ -47,7 +60,11 @@ pub(super) fn eval_modified(graph: &Graph, local: &mut LocalVocab, p: &GraphPatt
             // any rows are valid.
             if let Some(len) = length {
                 if let Some(cap) = start.checked_add(*len) {
-                    if let Some(mut b) = try_capped(graph, local, inner, cap)? {
+                    let mut capped = try_capped(graph, local, inner, cap, CapUse::Slice)?;
+                    if root && capped.is_none() {
+                        capped = try_capped_cycle(graph, inner, cap)?;
+                    }
+                    if let Some(mut b) = capped {
                         slice_bindings(&mut b, *start, *length);
                         return Ok(b);
                     }
@@ -90,7 +107,7 @@ pub(super) fn eval_modified(graph: &Graph, local: &mut LocalVocab, p: &GraphPatt
                     if let Some(n) = try_count(graph, inner) {
                         let id = value_to_id(graph, local, &Value::Num(Num::Int(n as i64)));
                         let row: Row = std::iter::once(id).collect();
-                        return Ok(Bindings { vars: vec![av.clone()], rows: vec![row], sorted_by: None });
+                        return Ok(Bindings::unsorted(vec![av.clone()], vec![row]));
                     }
                 }
             }
@@ -592,7 +609,7 @@ pub(super) fn try_topk_orderby_indexed(
     if other_pats.iter().any(|op| op.prepared.is_none()) {
         return Ok(None);
     }
-    let mut result = Bindings { vars: out_vars, rows: collected, sorted_by: None };
+    let mut result = Bindings::unsorted(out_vars, collected);
     let use_topk = result.rows.len() > row_budget;
     order_bindings(graph, local, &mut result, expression, if use_topk { Some(row_budget) } else { None })?;
     Ok(Some(result))
@@ -680,7 +697,7 @@ pub(super) fn try_distinct_pushdown(
 
     distinct_pushdown::record(out_ids.len(), total_scanned);
     let rows: Vec<Row> = out_ids.iter().map(|&id| std::iter::once(id).collect()).collect();
-    Ok(Some(Bindings { vars: vec![pvar.clone()], rows, sorted_by: None }))
+    Ok(Some(Bindings::unsorted(vec![pvar.clone()], rows)))
 }
 
 /// Flattens a (possibly nested) `UNION` into its branch patterns; a non-union pattern is
@@ -858,11 +875,13 @@ pub(super) fn skipscan_distinct(graph: &Graph, id_pat: &IdPattern, target_pos: u
     Some((out, scanned))
 }
 
-/// Returns `true` when the same query variable occupies more than one of the subject,
-/// predicate, or object slots in `tp` (e.g. `?x ?p ?x`). The fallback path enforces
-/// positional equality for repeated variables via `build_row`; the skip-scan helpers do
-/// not, so we must decline to push down any branch that contains such a pattern.
+/// Returns whether a variable or blank node label repeats within the triple.
+/// Skip scans bypass `build_row`, which enforces equality between repeated positions.
 pub(super) fn has_intra_triple_repeated_var(tp: &TriplePattern) -> bool {
+    // `prepare_pattern` gives equal blank node labels the same synthetic variable.
+    if let (TermPattern::BlankNode(s), TermPattern::BlankNode(o)) = (&tp.subject, &tp.object) {
+        return s == o;
+    }
     let sv = if let TermPattern::Variable(v) = &tp.subject {
         Some(v)
     } else {
@@ -1053,25 +1072,22 @@ pub(super) fn cached_anchor_ids(
     Some(set)
 }
 
-/// (sq-jnb1e) Per-pushdown cache of anchor PREDICATE-INCIDENCE sets, keyed by the
-/// anchor membership set (identified by the anchor's prepared id-pattern + join position) and
-/// the probe's canonical JOIN position (0=subject, 2=object; a predicate never joins). The
-/// value is `Some(set)` where `set` is exactly the predicates that relate SOME anchor member
-/// at that position, or `None` when the set could not be computed (budget / overlay / no built
-/// permutation) — cached so the two q09 branches never recompute the same incidence.
+/// Anchor pattern and join position, probe join position and optional bound id.
+/// For a predicate projection the probe join position determines the remaining
+/// subject or object slot, so the last two fields distinguish both position and id.
 #[cfg(feature = "cs-anchor-incidence")]
-pub(super) type IncidenceCache = FxHashMap<(IdPattern, usize, usize), Option<std::rc::Rc<FxHashSet<Id>>>>;
+pub(super) type IncidenceCache =
+    FxHashMap<(IdPattern, usize, usize, Option<Id>), Option<FxHashSet<Id>>>;
 
 /// (sq-jnb1e) The set of predicates that relate ANY anchor member at the probe's
 /// canonical join position `probe_jpos` (0=subject or 2=object) — a characteristic-set-style
 /// incidence summary. Computed by ONE range-restricted scan over the anchor's id window: the
-/// permutation sorted by `probe_jpos` groups triples by that column, so restricting to
-/// `[a_min, a_max]` (every anchor member lies in that window) and, for each row whose join
-/// value is an actual anchor member, recording its predicate, yields exactly
-/// `{ predicate(t) : t is a triple with t[probe_jpos] ∈ anchor }`.
+/// first unbound column must be `probe_jpos`, so the matching triples in `[a_min, a_max]`
+/// form a contiguous range. Checking actual anchor membership within it gives exactly
+/// `{ predicate(t) : t matches probe_ip and t[probe_jpos] ∈ anchor }`.
 ///
-/// SOUNDNESS. This set is EXACT on the base index: a predicate P is in it iff some triple uses
-/// P with an anchor member at `probe_jpos`, i.e. iff the (anchor ⋈ probe-on-P) branch is
+/// SOUNDNESS. This set is EXACT on the base index: a predicate P is in it iff a matching triple
+/// uses P with an anchor member at `probe_jpos`, i.e. iff the (anchor ⋈ probe-on-P) branch is
 /// non-empty. So `P ∉ set` ⇒ that branch contributes no solution ⇒ P can be pruned WITHOUT
 /// scanning P's block, and `P ∈ set` still takes the exact per-block scan. Pruning only
 /// provably-empty checks makes the DISTINCT answer identical to the block-scan path.
@@ -1088,6 +1104,7 @@ pub(super) fn anchor_probe_incidence(
     graph: &Graph,
     anchor: &AnchorSet,
     probe_jpos: usize,
+    probe_ip: &IdPattern,
 ) -> Option<FxHashSet<Id>> {
     // Conservative invalidation: a delta-overlay means the base-index incidence may be stale
     // (an inserted triple could add a predicate; a deleted one could remove the last member
@@ -1100,19 +1117,16 @@ pub(super) fn anchor_probe_incidence(
         return None;
     }
     let (a_min, a_max) = (anchor.sorted[0], anchor.sorted[anchor.sorted.len() - 1]);
-    // A permutation whose FIRST column is `probe_jpos` so the anchor id window is one
-    // contiguous range and the predicate sits at a fixed column. Bind nothing; sort by the
-    // join column. `scan_sorted` picks such a perm when built; if the chosen perm is not
-    // actually led by `probe_jpos`, we cannot range-restrict soundly — decline.
-    let all_unbound: IdPattern = [None, None, None];
-    let scan = graph.store().scan_sorted(&all_unbound, probe_jpos);
+    // Keep the probe's bound prefix. On compact indexes scan_sorted can fall back
+    // to a different order, so check the first unbound column before clipping.
+    let scan = graph.store().scan_sorted(probe_ip, probe_jpos);
     let order = scan.perm.order();
-    if order[0] != probe_jpos {
+    let jk = order.iter().position(|&c| probe_ip[c].is_none())?;
+    if order[jk] != probe_jpos {
         return None;
     }
     // Predicate lives at whichever column of this perm is canonical position 1.
     let pk = order.iter().position(|&c| c == 1)?;
-    let jk = 0usize; // join column is the leading column (== probe_jpos)
     let rows = scan.rows.as_ref();
     // Restrict to the anchor id window `[a_min, a_max]` with two binary searches: rows outside
     // it can never carry an anchor member at the join column, so they cannot contribute a
@@ -1132,29 +1146,6 @@ pub(super) fn anchor_probe_incidence(
         }
     }
     Some(inc)
-}
-
-/// (sq-jnb1e) The predicate-incidence set for `(anchor, probe_jpos)`, memoised in
-/// `cache`. Keyed by the anchor identity (`anchor_ip` + `anchor_jpos`) and the probe join
-/// position, so q09's two branches share one computation per position. The cached value is an
-/// `Option` (a computed-and-failed decline is cached too, so a second branch on the same
-/// position does not retry a scan that already declined).
-#[cfg(feature = "cs-anchor-incidence")]
-pub(super) fn cached_incidence(
-    graph: &Graph,
-    anchor_ip: &IdPattern,
-    anchor_jpos: usize,
-    anchor: &AnchorSet,
-    probe_jpos: usize,
-    cache: &mut IncidenceCache,
-) -> Option<std::rc::Rc<FxHashSet<Id>>> {
-    let key = (*anchor_ip, anchor_jpos, probe_jpos);
-    if let Some(v) = cache.get(&key) {
-        return v.clone();
-    }
-    let computed = anchor_probe_incidence(graph, anchor, probe_jpos).map(std::rc::Rc::new);
-    cache.insert(key, computed.clone());
-    computed
 }
 
 /// (sq-7d3dj.30.10) The "pattern-trick" strategy for the loose semi-join: iterate
@@ -1306,47 +1297,47 @@ pub(super) fn probe_anchor_distinct(
     if let Some((new, scanned)) = maybe_anchor_driven(graph, probe_ip, ppos, jpos, &a, seen)? {
         return Ok(Some((new, scanned)));
     }
-    // We need a permutation ordered `[.., P, J, third]` so a `?p`-block is sorted by the
+    // We need a permutation ordered `[..bound, P, J, ..]` so a `?p`-block is sorted by the
     // join variable (bounding the per-block existence scan). `scan_sorted(ppos)` only
     // pins the FIRST unbound column, so choose the exact permutation ourselves.
     let third = 3 - ppos - jpos;
-    let want = perm_for_order([ppos, jpos, third]).ok_or("no such permutation")?;
+    // With a constant, scan its range in predicate then join order. The runtime
+    // incidence toggle compares pruning against this same exact block scan.
+    let conditioned =
+        cfg!(feature = "cs-anchor-incidence") && ppos == 1 && probe_ip[third].is_some();
+    let (order, kp, jk) = if conditioned {
+        ([third, ppos, jpos], 1, 2)
+    } else {
+        ([ppos, jpos, third], 0, 1)
+    };
+    let want = perm_for_order(order).ok_or("no such permutation")?;
     let scan = match graph.store().scan_perm(probe_ip, want) {
         Some(s) => s,
         // Permutation not built (e.g. the compact wasm index) or the pattern's bound
         // positions are not a prefix in it → decline (fall back to the full path).
         None => return Ok(None),
     };
-    // `want.order() == [ppos, jpos, third]`, so P is column 0 and J is column 1, but only
-    // when every bound position precedes them; `scan_perm` guarantees the bound prefix, and
-    // both P and J are variables here, so this holds.
-    let (kp, jk) = (0usize, 1usize);
+    // `scan_perm` guarantees the bound prefix; P and J follow it in that order.
     debug_assert_eq!(scan.perm.order()[kp], ppos);
     debug_assert_eq!(scan.perm.order()[jk], jpos);
     let rows = scan.rows.as_ref();
-    // (sq-jnb1e) OPT-IN characteristic-set anchor-incidence prune. When the probe
-    // pattern constrains ONLY the projected predicate and the join variable (every other
-    // position free — the q09 shape `?subject ?predicate ?person` / `?person ?predicate
-    // ?object`), a candidate predicate `pv_id` qualifies iff it relates SOME anchor member at
-    // the join position — exactly the precomputed incidence set. A `pv_id` NOT in that set is
-    // pruned by an O(1) membership test instead of the clip+gallop block scan. The prune is
-    // sound ONLY when the probe has no OTHER bound position (else a predicate could relate an
-    // anchor member on a DIFFERENT triple than the one satisfying the bound constraint); we
-    // decline the incidence set otherwise and every candidate takes the exact scan.
+    // (sq-jnb1e, sq-3m7qw) OPT-IN predicate incidence, conditioned on the probe's extra
+    // bound position. Only triples satisfying that constraint contribute to the set, so an
+    // absent predicate provably has no hit. Non-predicate projections use the exact scan.
     #[cfg(feature = "cs-anchor-incidence")]
-    let incidence: Option<std::rc::Rc<FxHashSet<Id>>> = {
-        // "Bound only P and J" ⇔ the probe id-pattern binds no position (both P and J are
-        // variables, so a bound slot would be the third position).
-        let probe_only_pj = probe_ip.iter().all(|s| s.is_none());
-        if anchor_incidence::enabled() && probe_only_pj {
-            let inc = cached_incidence(graph, anchor_ip, anchor_jpos, &a, jpos, incidence_cache);
-            if inc.is_some() {
-                anchor_incidence::note_built();
-            }
-            inc
-        } else {
-            None
+    let incidence = if anchor_incidence::enabled() && ppos == 1 {
+        let key = (*anchor_ip, anchor_jpos, jpos, probe_ip[third]);
+        // Repeated UNION branches can reuse either a set or a declined scan.
+        let inc = incidence_cache
+            .entry(key)
+            .or_insert_with(|| anchor_probe_incidence(graph, &a, jpos, probe_ip))
+            .as_ref();
+        if inc.is_some() {
+            anchor_incidence::note_built();
         }
+        inc
+    } else {
+        None
     };
     let mut out: Vec<Id> = Vec::new();
     let mut scanned = 0usize;
@@ -1369,9 +1360,10 @@ pub(super) fn probe_anchor_distinct(
         // NOT contain this predicate, the (anchor ⋈ probe-on-`pv_id`) branch is provably empty
         // — skip the whole block WITHOUT the clip+gallop scan (one metadata consultation counts
         // as one unit of examination). A `pv_id` IN the set falls through to the exact block
-        // scan below, so the emitted answer is bit-for-bit identical to the feature-off path.
+        // scan below. Toggling incidence preserves this scan's row order. Across builds
+        // the DISTINCT set is the same, but row order may differ without ORDER BY.
         #[cfg(feature = "cs-anchor-incidence")]
-        if let Some(inc) = incidence.as_ref() {
+        if let Some(inc) = incidence {
             if !inc.contains(&pv_id) {
                 scanned += 1;
                 anchor_incidence::note_pruned(1);
@@ -1410,6 +1402,58 @@ pub(super) fn probe_anchor_distinct(
     Ok(Some((out, scanned)))
 }
 
+/// A cyclic prefix is safe only at the final slice, optionally through
+/// one projection. Keep it out of recursive `try_capped` calls: a parent
+/// join can use the entire first UNION arm as its set of probe keys.
+fn try_capped_cycle(graph: &Graph, inner: &GraphPattern, cap: usize) -> Result<Option<Bindings>, String> {
+    let (body, projection) = match inner {
+        GraphPattern::Project { inner, variables } => (inner.as_ref(), Some(variables)),
+        body => (body, None),
+    };
+    let GraphPattern::Bgp { patterns } = body else {
+        return Ok(None);
+    };
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        return Ok(None);
+    }
+    if view::default_is_empty() || trace::enabled() || patterns.iter().any(has_quoted_triple_term)
+        || bgp_uses_binary(patterns)
+    {
+        return Ok(None);
+    }
+
+    budget::check(0)?;
+    let b = eval_bgp_wcoj(graph, patterns, None, None, &[], cap)?;
+    // Projecting unbound variables adds cells to every row, including those
+    // discarded by OFFSET. Charge the wider of the two prefix tables.
+    let width = b.vars.len().max(projection.map_or(0, Vec::len));
+    budget::check_with_width(b.rows.len(), width)?;
+    Ok(Some(match projection {
+        Some(vars) => project_bindings(b, vars),
+        None => b,
+    }))
+}
+
+#[derive(Clone, Copy)]
+enum CapUse {
+    Slice,
+    JoinProbe,
+    // Keep the original capped left block and evaluate all OPTIONAL matches
+    // when a consumer can raise a whole-query error on a later solution.
+    PreserveOptional,
+}
+
+impl CapUse {
+    fn through_expression(self, expr: &Expression) -> Self {
+        if can_skip_expression(expr) {
+            self
+        } else {
+            Self::PreserveOptional
+        }
+    }
+}
+
 /// Evaluates a pattern with an early-termination row cap, when that is safe. The
 /// contract every arm preserves (and the `Slice` caller relies on): the returned
 /// rows are a sub-multiset of the full result, and a return of FEWER than `cap`
@@ -1422,18 +1466,19 @@ pub(super) fn probe_anchor_distinct(
 /// numeric filter) under projection — the scan itself stops at `cap` rows; a
 /// conjunctive multi-pattern BGP (+ FILTERs) — the block-driven join chain
 /// (`eval_bgp_binary_capped`); UNION — left branch first, the right branch is not
-/// evaluated when the left already satisfies the cap; OPTIONAL — capping the LEFT
-/// side caps the output, since no left row is ever dropped; Join — a capped-left
+/// evaluated when the left already satisfies the cap; OPTIONAL — cap the left
+/// and seed eligible right patterns from its keys; Join — a capped-left
 /// probe joined through the SIP correlated path, declining when the probe misses;
 /// BIND — row-count preserving. Everything else returns `None` and the caller falls
 /// back to full evaluation — in particular DISTINCT / ORDER BY / aggregation need
 /// the full result, and a bare FILTER over a non-conjunctive inner cannot count
 /// capped rows soundly (a row may only count once it has passed every filter).
-pub(super) fn try_capped(
+fn try_capped(
     graph: &Graph,
     local: &mut LocalVocab,
     inner: &GraphPattern,
     cap: usize,
+    usage: CapUse,
 ) -> Result<Option<Bindings>, String> {
     // zk-trace: early termination would consume only part of each scan range,
     // recording a TRUNCATED input set — but the completeness witness (the
@@ -1449,9 +1494,9 @@ pub(super) fn try_capped(
     }
     match inner {
         GraphPattern::Project { inner, variables } => {
-            Ok(try_capped(graph, local, inner, cap)?.map(|b| project_bindings(b, variables)))
+            Ok(try_capped(graph, local, inner, cap, usage)?.map(|b| project_bindings(b, variables)))
         }
-        GraphPattern::Reduced { inner } => try_capped(graph, local, inner, cap),
+        GraphPattern::Reduced { inner } => try_capped(graph, local, inner, cap, usage),
         p if is_conjunctive(p) => {
             let mut patterns = Vec::new();
             let mut filters = Vec::new();
@@ -1464,22 +1509,7 @@ pub(super) fn try_capped(
                 if residual.is_empty() {
                     // Single pattern, every FILTER pushed into the scan: stop the
                     // SCAN itself at `cap` rows (the cheapest capped form).
-                    let (id_pat, pos_vars, unsat) = prepare_pattern(graph, &patterns[0])?;
-                    if unsat {
-                        return Ok(Some(Bindings::unsorted(collect_vars(&patterns), vec![])));
-                    }
-                    let filt = pat_filters[0];
-                    let sort_col = filt.map(|(c, _)| c);
-                    return Ok(Some(scan_to_bindings(
-                        graph,
-                        &id_pat,
-                        &pos_vars,
-                        sort_col,
-                        filt,
-                        Some(cap),
-                        #[cfg(feature = "semijoin-bitmap")]
-                        None,
-                    )));
+                    return try_single_scan(graph, &patterns[0], pat_filters[0], Some(cap), None);
                 }
             }
             // Multi-pattern (or residual-FILTER) conjunctive shape: the block-driven
@@ -1490,7 +1520,7 @@ pub(super) fn try_capped(
             // Left branch first; the right branch is only touched when the left did
             // not already satisfy the cap (the ASK short-circuit: a non-empty left
             // branch answers the query alone).
-            let l = match try_capped(graph, local, left, cap)? {
+            let l = match try_capped(graph, local, left, cap, usage)? {
                 Some(b) => b,
                 None => eval_graph_pattern(graph, local, left)?,
             };
@@ -1502,14 +1532,18 @@ pub(super) fn try_capped(
             }
             // Fewer than `cap` rows ⇒ `l` is the COMPLETE left result (the
             // contract): the union needs only `cap - |l|` further rows.
-            let r = match try_capped(graph, local, right, cap - l.rows.len())? {
+            let r = match try_capped(graph, local, right, cap - l.rows.len(), usage)? {
                 Some(b) => b,
                 None => eval_graph_pattern(graph, local, right)?,
             };
             Ok(Some(union_bindings(l, r)))
         }
         GraphPattern::Join { left, right } => {
-            let l = match try_capped(graph, local, left, cap)? {
+            let probe = match usage {
+                CapUse::Slice => CapUse::JoinProbe,
+                other => other,
+            };
+            let l = match try_capped(graph, local, left, cap, probe)? {
                 Some(b) => b,
                 None => return Ok(None),
             };
@@ -1524,7 +1558,7 @@ pub(super) fn try_capped(
             // left — the same machinery as the full Join arm (sq-7d3dj.30.3). Joins
             // are per-left-row local, so the joined rows are exactly the full join's
             // rows originating from `l`'s rows.
-            let joined = match try_sip_join(graph, local, &l, right)? {
+            let joined = match try_sip_join(graph, local, &l, right, SipJoin::Inner)? {
                 Some(j) => j,
                 None => {
                     let r = eval_graph_pattern(graph, local, right)?;
@@ -1539,21 +1573,92 @@ pub(super) fn try_capped(
             Ok(None)
         }
         GraphPattern::LeftJoin { left, right, expression } => {
-            // OPTIONAL never drops a left row (each yields >= 1 output row, joined
-            // or kept with the right unbound), so capping the LEFT side caps the
-            // output. The right side is still evaluated in full so every emitted row
-            // is a genuine LeftJoin solution (v1 boundary: no correlated OPTIONAL).
-            let l = match try_capped(graph, local, left, cap)? {
+            // A condition also observes the matches of OPTIONALs on its left.
+            let usage = expression.as_ref().map_or(usage, |e| usage.through_expression(e));
+            let mut l = match try_capped(graph, local, left, cap, usage)? {
                 Some(b) => b,
                 None => return Ok(None),
             };
-            let r = eval_graph_pattern(graph, local, right)?;
-            Ok(Some(left_outer_join(graph, local, l, r, expression.as_ref())?))
+            // Checked expressions can fail the whole query, including on other
+            // right keys or on a left row past the cap in the final block.
+            // EXISTS captures also take precedence over same-named left keys.
+            if matches!(usage, CapUse::PreserveOptional)
+                || budget::evaluation_capacity_active()
+                || !local.correlation.is_empty()
+                || local.substitute_exists_domains
+            {
+                let r = eval_graph_pattern(graph, local, right)?;
+                return Ok(Some(left_outer_join(graph, local, l, r, expression.as_ref())?));
+            }
+            // Every left row survives OPTIONAL, so a final slice can trim
+            // the block and its matches. An enclosing Join can reject either
+            // prefix. Keep the whole probe to avoid restarting on a false miss.
+            let final_slice = matches!(usage, CapUse::Slice);
+            let cap = if final_slice { cap } else { usize::MAX };
+            if l.rows.len() > cap {
+                // A child can finish its last batch after its final budget poll.
+                budget::check_with_width(l.rows.len(), l.vars.len())?;
+                l.rows.truncate(cap);
+            }
+            if l.rows.is_empty() && matches!(right.as_ref(), GraphPattern::Bgp { .. }) {
+                return Ok(Some(union_bindings(l, Bindings::unsorted(in_scope_vars(right), vec![]))));
+            }
+            // Reject scope boundaries before building SIP key groups.
+            use GraphPattern as G;
+            let mut direct = None;
+            let candidate = match right.as_ref() {
+                _ if !sip::enabled() || l.rows.len() > SIP_MAX_SMALL_ROWS || trace::enabled() => false,
+                G::Bgp { patterns } if patterns.len() == 1 && has_quoted_triple_term(&patterns[0]) => false,
+                G::Bgp { patterns } if patterns.len() == 1 => {
+                    // Apply the binary planner's bind-join crossover. A probe
+                    // has to read all matches anyway, so scan a small right
+                    // side directly when it fits the budget.
+                    let crossover = l.rows.len().saturating_mul(8);
+                    let threshold = if final_slice { crossover } else { crossover.max(SIP_MAX_SMALL_ROWS) };
+                    direct = try_single_scan(graph, &patterns[0], None, None, Some(threshold))?;
+                    direct.is_none()
+                }
+                // Under a working-set limit, only consider a larger BGP if
+                // every scan can benefit from a left key. Reject chains with
+                // an unseeded tail before computing certain variables and IRIs.
+                G::Bgp { patterns }
+                    if patterns.len() >= 3
+                        && budget::snapshot().working_set_limited()
+                        && patterns.iter().any(|tp| !l.vars.iter().any(|v| pattern_var_pos(tp, v).is_some())) =>
+                {
+                    // This untraced BGP is already flat. Borrow it for the
+                    // ordinary plan, retaining the operator's budget checks.
+                    budget::check(0)?;
+                    direct = Some(eval_flat_conjunctive(graph, local, patterns, Vec::new())?);
+                    false
+                }
+                G::Bgp { .. } | G::Join { .. } | G::Union { .. } | G::Filter { .. } | G::Path { .. } => true,
+                _ => false,
+            };
+            if candidate {
+                let join = SipJoin::CappedOptional { expression: expression.as_ref(), cap };
+                if let Some(joined) = try_sip_join(graph, local, &l, right, join)? {
+                    return Ok(Some(joined));
+                }
+            }
+            let r = match direct {
+                Some(r) => {
+                    budget::check_with_width(r.rows.len(), r.vars.len())?;
+                    r
+                }
+                None => eval_graph_pattern(graph, local, right)?,
+            };
+            // Even if seeding would disconnect the right, the final join
+            // only needs to emit the slice. Probes still retain all matches.
+            let joined = left_outer_join_capped(graph, local, l, r, expression.as_ref(), cap)?;
+            budget::check_with_width(joined.rows.len(), joined.vars.len())?;
+            Ok(Some(joined))
         }
         GraphPattern::Extend { inner, variable, expression } => {
-            // BIND is row-count preserving (an expression error leaves the variable
-            // unbound, the row is kept), so extending a capped subset is sound.
-            let b = match try_capped(graph, local, inner, cap)? {
+            // Ordinary BIND errors leave the variable unbound. Hard failures
+            // must still be observed on every match of a capped OPTIONAL.
+            let usage = usage.through_expression(expression);
+            let b = match try_capped(graph, local, inner, cap, usage)? {
                 Some(b) => b,
                 None => return Ok(None),
             };
@@ -1561,6 +1666,39 @@ pub(super) fn try_capped(
         }
         _ => Ok(None),
     }
+}
+
+/// Prepare a single scan once. A row limit stops the scan after enough
+/// matches. A range threshold instead declines a large scan before reading
+/// any rows, letting OPTIONAL seed it from the left.
+pub(super) fn try_single_scan(
+    graph: &Graph,
+    tp: &TriplePattern,
+    filter: Option<(usize, ScanCmp)>,
+    limit: Option<usize>,
+    max_range: Option<usize>,
+) -> Result<Option<Bindings>, String> {
+    let (pat, vars, unsat) = prepare_pattern(graph, tp)?;
+    if unsat {
+        let vars = collect_vars(std::slice::from_ref(tp));
+        return Ok(Some(Bindings::unsorted(vars, vec![])));
+    }
+    if let Some(max) = max_range {
+        let rows = graph.store().estimate(&pat);
+        if rows > max || !budget::fits(rows, vars.iter().flatten().count()) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(scan_to_bindings(
+        graph,
+        &pat,
+        &vars,
+        filter.map(|(c, _)| c),
+        filter,
+        limit,
+        #[cfg(feature = "semijoin-bitmap")]
+        None,
+    )))
 }
 
 /// The syntactic in-scope variables of a pattern (spargebra's authoritative
@@ -1583,8 +1721,8 @@ pub(super) const CAPPED_SEED_BLOCK: usize = 1024;
 /// Second-tier block: one escalation before the remainder is processed whole, so a
 /// first-block miss still avoids the full chain when a solution lives within the
 /// first ~64k seed rows. Exactly two escalations bound a NO-solution query to
-/// three blocks; identical non-bind RHS scans may be reused within a private storage
-/// allowance when no budget is armed.
+/// three blocks. Identical non-bind RHS scans and their hash indexes share a private
+/// storage allowance when no budget is armed.
 pub(super) const CAPPED_SEED_BLOCK_2: usize = 65_536;
 
 /// Capped conjunctive (BGP + FILTER) evaluation — the ASK / LIMIT-k first-solutions
@@ -1600,10 +1738,10 @@ pub(super) const CAPPED_SEED_BLOCK_2: usize = 65_536;
 /// concatenation over the whole seed IS the full result, and stopping early only
 /// truncates it (the `try_capped` contract). A row counts toward `cap` only after
 /// the WHOLE chain including every residual FILTER, so a first candidate eliminated
-/// by a late FILTER never satisfies the cap. The join ORDER is re-derived per block
-/// from the planner estimates (a block's size can change the bind-join admission),
-/// which affects row order only — the contract is multiset-level and a BGP join is
-/// order-independent.
+/// by a late FILTER never satisfies the cap. GOO uses only planner estimates, so
+/// blocks share the pattern order. Bind admission and merge eligibility still use
+/// each block's actual cardinality and sort metadata. Pinning a cached hash build
+/// to the RHS can change row order, which the multiset contract allows.
 ///
 /// Returns `None` (caller falls back to full evaluation) for the shapes the binary
 /// chain does not cover: cyclic (WCOJ / LFTJ) BGPs and quoted-triple (RDF 1.2)
@@ -1616,7 +1754,7 @@ pub(super) fn eval_bgp_binary_capped(
     cap: usize,
 ) -> Result<Option<Bindings>, String> {
     if !bgp_uses_binary(patterns) {
-        return Ok(None); // cyclic -> LFTJ: no capped variant (v1 boundary)
+        return Ok(None); // Only a root slice can try capped LFTJ.
     }
     let (_, constraints) = extract_quoted_constraints(patterns);
     if !constraints.is_empty() {
@@ -1652,8 +1790,15 @@ pub(super) fn eval_bgp_binary_capped(
     // filters are immutable here; each slot also keys the requested scan order.
     // Armed budgets retain the old per-step lifetime and polling: their working-set
     // estimate does not account for multiple retained RHS relations.
-    let reuse_rhs = !budget::active();
+    let reuse_rhs = seed_all.rows.len() > CAPPED_SEED_BLOCK && !budget::active();
     let (mut rhs_cache, mut rhs_remaining) = capped_rhs_cache(prepared.len(), reuse_rhs);
+    // Extend the plan only when a block first reaches a step. An empty
+    // intermediate can skip the rest of a long chain in every block.
+    let mut order: SmallVec<[usize; 8]> = smallvec::smallvec![seed];
+    let mut cs_ctx = CsCtx::new(&prepared);
+    let mut done = vec![false; prepared.len()];
+    let mut cur_card = prepared[seed].est as f64;
+    let mut var_ndv = FxHashMap::default();
     let mut acc: Option<Bindings> = None;
     let mut start = 0usize;
     while start < seed_all.rows.len() {
@@ -1668,23 +1813,24 @@ pub(super) fn eval_bgp_binary_capped(
         };
         // One seed slice through the whole chain. A contiguous slice of a sorted
         // scan stays sorted, so merge-join eligibility is preserved.
-        let mut result = Bindings {
-            vars: seed_all.vars.clone(),
-            rows: seed_all.rows[start..end].to_vec(),
-            sorted_by: seed_all.sorted_by.clone(),
-        };
-        let mut cs_ctx = CsCtx::new(&prepared);
-        let mut done = vec![false; prepared.len()];
-        done[seed] = true;
-        cs_ctx.note_done(seed);
-        let mut cur_card = prepared[seed].est as f64;
-        let mut var_ndv: FxHashMap<Variable, f64> = FxHashMap::default();
-        record_pattern_ndv(graph, &prepared, seed, cur_card, &mut var_ndv, &cs_ctx);
-        for _ in 1..prepared.len() {
-            let (i, new_card, _connected) = goo_pick(graph, &prepared, &done, &var_ndv, cur_card, &cs_ctx);
-            cur_card = new_card;
-            done[i] = true;
-            cs_ctx.note_done(i);
+        let mut result = Bindings::new(
+            seed_all.vars.clone(),
+            seed_all.rows[start..end].to_vec(),
+            seed_all.sorted_by.clone(),
+        );
+        for step in 1..prepared.len() {
+            if step == order.len() {
+                let prev = order[step - 1];
+                done[prev] = true;
+                cs_ctx.note_done(prev);
+                record_pattern_ndv(graph, &prepared, prev, cur_card, &mut var_ndv, &cs_ctx);
+                let (i, card, _) = goo_pick(graph, &prepared, &done, &var_ndv, cur_card, &cs_ctx);
+                #[cfg(test)]
+                capped_rhs_tests::observe(4);
+                cur_card = card;
+                order.push(i);
+            }
+            let i = order[step];
             // Same step selection as `eval_bgp_binary`: bind-join when the running
             // block is much smaller than the pattern; else merge / hash / cross.
             let connecting: Vec<Variable> =
@@ -1700,7 +1846,7 @@ pub(super) fn eval_bgp_binary_capped(
                 capped_rhs_tests::observe(3);
                 #[cfg(test)]
                 capped_rhs_tests::step(start, i, "bind", None, false, None);
-                result = bind_join(graph, result, &prepared[i].id_pat, &prepared[i].pos_vars, rk, pp, pfilter(i));
+                result = bind_join(graph, result, &prepared[i].id_pat, &prepared[i].pos_vars, rk, pp, pfilter(i))?;
             } else {
                 let filt = pfilter(i);
                 let merge_var = result.sorted_by.clone().filter(|sv| prepared[i].var_pos(sv).is_some());
@@ -1710,7 +1856,7 @@ pub(super) fn eval_bgp_binary_capped(
                 let slot = rhs_cache.get_mut(i).unwrap_or(&mut spare_slot);
                 #[cfg(test)]
                 let mut scanned = false;
-                let rhs = capped_rhs(slot, &mut rhs_remaining, &mut uncached, scan_sort, || {
+                let (rhs, index) = capped_rhs(slot, &mut rhs_remaining, &mut uncached, scan_sort, || {
                     #[cfg(test)]
                     {
                         capped_rhs_tests::observe(2);
@@ -1727,22 +1873,25 @@ pub(super) fn eval_bgp_binary_capped(
                         None,
                     )
                 });
-                let connected = prepared[i].pos_vars.iter().flatten().any(|v| result.vars.contains(v));
                 if let Some(jv) = merge_var.filter(|jv| rhs.sorted_by.as_ref() == Some(jv)) {
                     #[cfg(test)]
                     capped_rhs_tests::step(start, i, "merge", scan_sort, scanned, rhs.sorted_by.as_ref());
                     result = merge_join_ref(&result, rhs, &jv);
-                } else if connected {
+                } else if !connecting.is_empty() {
                     #[cfg(test)]
                     capped_rhs_tests::step(start, i, "hash", scan_sort, scanned, rhs.sorted_by.as_ref());
-                    result = hash_join_ref(&result, rhs);
+                    result = capped_hash_join(
+                        &result, rhs, index, &mut rhs_remaining, end < seed_all.rows.len(),
+                    );
                 } else {
                     #[cfg(test)]
                     capped_rhs_tests::step(start, i, "cross", scan_sort, scanned, rhs.sorted_by.as_ref());
                     result = cross_product_ref(&result, rhs);
                 }
+                // As in eval_bgp_binary, charge the completed join before
+                // residual filters can shrink this block to the requested cap.
+                budget::check_with_width(result.rows.len(), result.vars.len())?;
             }
-            record_pattern_ndv(graph, &prepared, i, cur_card, &mut var_ndv, &cs_ctx);
             if result.rows.is_empty() {
                 break;
             }
@@ -1782,12 +1931,18 @@ pub(super) fn eval_bgp_binary_capped(
     Ok(Some(acc.unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![]))))
 }
 
-// Conservative private allowance for retained scan storage, not a
+// Conservative private allowance for retained scan and index storage, not a
 // public QueryBudget or a limit on transient join/scan allocations. Keep room below
 // the diagnostic's extra-heap rejection threshold; do not retain one RHS per pattern.
 pub(super) const CAPPED_RHS_STORAGE: usize = 4 * 1024 * 1024;
-// Requested order, immutable scan relation, and its charged allocated storage.
-pub(super) type CappedRhs = (Option<usize>, Bindings, usize);
+// The index contains offsets into this exact scan. Replacing the scan
+// invalidates the index even if the new scan has the same variables.
+pub(super) struct CappedRhs {
+    sort: Option<usize>,
+    scan: Bindings,
+    scan_bytes: usize,
+    index: Vec<u32>,
+}
 
 pub(super) fn capped_rhs_cache(len: usize, enabled: bool) -> (Vec<Option<CappedRhs>>, usize) {
     let mut slots = Vec::new();
@@ -1850,25 +2005,133 @@ pub(super) fn capped_rhs<'a>(
     uncached: &'a mut Option<Bindings>,
     sort: Option<usize>,
     scan: impl FnOnce() -> Bindings,
-) -> &'a Bindings {
-    if slot
-        .as_ref()
-        .is_none_or(|(cached_sort, _, _)| *cached_sort != sort)
-    {
+) -> (&'a Bindings, Option<&'a mut Vec<u32>>) {
+    if slot.as_ref().is_none_or(|cached| cached.sort != sort) {
         if let Some(old) = slot.take() {
-            *remaining += old.2;
+            *remaining += old.scan_bytes + old.index.capacity() * size_of::<u32>();
             drop(old); // release stale ownership/accounting before its replacement scan
         }
         let mut rhs = scan();
         if let Some(bytes) = capped_rhs_storage(&mut rhs, *remaining) {
             *remaining -= bytes;
-            *slot = Some((sort, rhs, bytes));
+            *slot = Some(CappedRhs {
+                sort,
+                scan: rhs,
+                scan_bytes: bytes,
+                index: Vec::new(),
+            });
         } else {
             *uncached = Some(rhs);
-            return uncached.as_ref().unwrap();
+            return (uncached.as_ref().unwrap(), None);
         }
     }
-    &slot.as_ref().unwrap().1
+    let cached = slot.as_mut().unwrap();
+    (&cached.scan, Some(&mut cached.index))
+}
+
+// Bucket chains link one representative per distinct key. Each representative
+// heads the rows with that key, so a miss skips all their duplicates.
+// The scan allowance bounds every retained row offset well below u32::MAX.
+pub(super) fn capped_hash_join(
+    left: &Bindings,
+    rhs: &Bindings,
+    index: Option<&mut Vec<u32>>,
+    remaining: &mut usize,
+    more_blocks: bool,
+) -> Bindings {
+    let Some(index) = index else {
+        return hash_join_ref(left, rhs);
+    };
+    let n = rhs.rows.len();
+    let build = index.is_empty();
+    let mut charge = 0;
+    if build {
+        // No speculative build on the last block. A declined index leaves
+        // the scan reusable and keeps the usual smaller-side join.
+        let len = 2 * n + n.next_power_of_two();
+        if !more_blocks
+            || n == 0
+            || len > *remaining / size_of::<u32>()
+            || index.try_reserve_exact(len).is_err()
+        {
+            return hash_join_ref(left, rhs);
+        }
+        charge = index.capacity() * size_of::<u32>();
+        if charge > *remaining {
+            *index = Vec::new();
+            return hash_join_ref(left, rhs);
+        }
+        index.resize(len, u32::MAX);
+    }
+    // Earlier blocks can choose different join kernels and hence different
+    // left column positions. join_layout enumerates shared columns in RHS
+    // order, stable because the set of preceding patterns is fixed.
+    let (vars, shared, right_only) = join_layout(left, rhs);
+    let (next_row, rest) = index.split_at_mut(n);
+    let (next_key, heads) = rest.split_at_mut(n);
+    let mask = heads.len() - 1;
+    // Both sides hash the same fixed-width projection. Feed ids directly
+    // to the hasher so a three-column key never spills to the heap.
+    let bucket = |row: &[Id], is_rhs: bool| {
+        use std::hash::Hasher;
+        let mut hash = rustc_hash::FxHasher::default();
+        for &(lc, rc) in &shared {
+            hash.write_u32(row[if is_rhs { rc } else { lc }]);
+        }
+        hash.finish() as usize & mask
+    };
+    if build {
+        // There are at least as many buckets as rows. Bound unusually long
+        // chains of distinct keys to keep both insertion and lookup cheap.
+        const MAX_BUCKET_KEYS: usize = 32;
+        // Prepending in reverse preserves scan order within each posting list.
+        for (i, row) in rhs.rows.iter().enumerate().rev() {
+            let mut link = &mut heads[bucket(row, true)];
+            let mut skipped = 0;
+            while *link != u32::MAX {
+                let j = *link as usize;
+                if shared.iter().all(|&(_, rc)| row[rc] == rhs.rows[j][rc]) {
+                    break;
+                }
+                skipped += 1;
+                if skipped == MAX_BUCKET_KEYS {
+                    // Discard only the uncharged index, leaving the scan cached.
+                    *index = Vec::new();
+                    return hash_join_ref(left, rhs);
+                }
+                link = &mut next_key[j];
+            }
+            let old = std::mem::replace(link, i as u32);
+            if old != u32::MAX {
+                // The new representative inherits the old one's bucket link.
+                next_row[i] = old;
+                next_key[i] = next_key[old as usize];
+            }
+        }
+        *remaining -= charge;
+        #[cfg(test)]
+        capped_rhs_tests::observe(5);
+    }
+    #[cfg(test)]
+    capped_rhs_tests::observe(6);
+    let mut rows = Vec::new();
+    for l in &left.rows {
+        let mut i = heads[bucket(l, false)];
+        while i != u32::MAX {
+            #[cfg(test)]
+            capped_rhs_tests::KEY_CHECKS.with(|count| count.set(count.get() + 1));
+            let r = &rhs.rows[i as usize];
+            if shared.iter().all(|&(lc, rc)| l[lc] == r[rc]) {
+                while i != u32::MAX {
+                    rows.push(merge_rows(l, &rhs.rows[i as usize], &shared, &right_only));
+                    i = next_row[i as usize];
+                }
+                break;
+            }
+            i = next_key[i as usize];
+        }
+    }
+    Bindings::unsorted(vars, rows)
 }
 
 /// Distinct (non-repeated) variable positions of a prepared pattern, or `None` if
@@ -2210,10 +2473,8 @@ pub(super) fn eval_graph_named_pref(
         #[cfg(feature = "zk")]
         let _zk = crate::zk::graph_scope(gname);
         let mut sub_local = LocalVocab {
-            ebv_semantics: local.ebv_semantics,
             correlation: local.correlation.clone(),
-            dataset: local.dataset,
-            ..LocalVocab::default()
+            ..local.nested()
         };
         let b = eval_graph_pattern(sub, &mut sub_local, inner)?;
         let rows: Vec<Row> = b
@@ -2237,12 +2498,7 @@ pub(super) fn eval_graph_named_pref(
             // A graph outside an installed dataset view takes the absent-graph
             // branch below: non-visible must be INDISTINGUISHABLE from absent
             // (the L1 view's security property).
-            let sub = if view::allows(&target) {
-                dataset.named_graph(&target)
-            } else {
-                None
-            };
-            match sub {
+            match view::named_graph(dataset, &target) {
                 Some(sub) => eval_translated(
                     graph,
                     local,
@@ -2262,7 +2518,7 @@ pub(super) fn eval_graph_named_pref(
                     #[cfg(feature = "zk")]
                     let _zk = crate::zk::graph_scope(&target);
                     let empty = Graph::new();
-                    let mut el = LocalVocab { ebv_semantics: local.ebv_semantics, dataset: local.dataset, ..LocalVocab::default() };
+                    let mut el = local.nested();
                     let mut b = eval_graph_pattern(&empty, &mut el, inner)?;
                     b.rows.clear();
                     Ok(b)
@@ -2365,20 +2621,23 @@ pub(super) fn eval_graph_named_pref(
 /// the evaluator — the only cost on the normal path is one thread-local flag read
 /// per *operator* (the same class of check `budget::check` already does here).
 pub(super) fn eval_graph_pattern(graph: &Graph, local: &mut LocalVocab, p: &GraphPattern) -> Result<Bindings, String> {
+    eval_operator(graph, p, &[], || eval_graph_pattern_inner(graph, local, p))
+}
+
+/// Keep ordinary and id-seeded scans under the same trace and output budget.
+pub(super) fn eval_operator(
+    graph: &Graph,
+    p: &GraphPattern,
+    seeds: &[(&Variable, Id)],
+    eval: impl FnOnce() -> Result<Bindings, String>,
+) -> Result<Bindings, String> {
     let b = if trace::enabled() {
-        eval_graph_pattern_traced(graph, local, p)?
+        eval_graph_pattern_traced(graph, p, seeds, eval)?
     } else {
-        eval_graph_pattern_inner(graph, local, p)?
+        eval()?
     };
-    // (sq-s5is) Byte-accounted cap: price THIS operator's output at its true
-    // WIDTH (`vars × BYTES_PER_ID`), the dimension the row cap misses. The operator
-    // dispatcher is the single cooperative chokepoint every materialised intermediate
-    // flows back through, so one width-aware check here bounds the widest intermediate.
-    // No-op (one thread-local read) when no budget is installed.
-    let prev = budget::set_width(b.vars.len());
-    let r = budget::check(b.rows.len());
-    budget::restore_width(prev);
-    r?;
+    // (sq-s5is) Price this operator's output at its materialized row width.
+    budget::check_with_width(b.rows.len(), b.vars.len())?;
     Ok(b)
 }
 
@@ -2386,8 +2645,13 @@ pub(super) fn eval_graph_pattern(graph: &Graph, local: &mut LocalVocab, p: &Grap
 /// row count and wall time. `#[cold]` keeps it (and the `Instant` plumbing) off
 /// the normal path entirely.
 #[cold]
-pub(super) fn eval_graph_pattern_traced(graph: &Graph, local: &mut LocalVocab, p: &GraphPattern) -> Result<Bindings, String> {
-    let idx = trace::enter(trace_label(p));
+fn eval_graph_pattern_traced(
+    _graph: &Graph,
+    p: &GraphPattern,
+    _seeds: &[(&Variable, Id)],
+    eval: impl FnOnce() -> Result<Bindings, String>,
+) -> Result<Bindings, String> {
+    let idx = trace::enter(trace_label(p, _seeds.is_empty()));
     // Structured EXPLAIN (`explain-json`): attach the planner's estimated output
     // cardinality to conjunctive (BGP) nodes so the q-error compares the engine's own
     // estimate against the ANALYZE actual. Only BGP nodes carry a cardinality model;
@@ -2395,13 +2659,13 @@ pub(super) fn eval_graph_pattern_traced(graph: &Graph, local: &mut LocalVocab, p
     // sq-u4lgr
     #[cfg(feature = "explain-json")]
     if is_conjunctive(p) {
-        if let Ok(est) = bgp_estimate(graph, p) {
+        if let Ok(est) = bgp_estimate(_graph, p, _seeds, false, None) {
             trace::set_est(idx, est);
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
     let start = std::time::Instant::now();
-    let r = eval_graph_pattern_inner(graph, local, p);
+    let r = eval();
     #[cfg(not(target_arch = "wasm32"))]
     let nanos = start.elapsed().as_nanos() as u64;
     // `Instant` is unusable on wasm32-unknown-unknown (it panics): rows only there.
@@ -2411,21 +2675,20 @@ pub(super) fn eval_graph_pattern_traced(graph: &Graph, local: &mut LocalVocab, p
     r
 }
 
-/// Crate-internal accessor for [`trace_label`], used by the structured EXPLAIN
-/// (`explain-json`) to label planning-only tree nodes with the SAME operator labels
-/// the text ANALYZE trace prints. sq-u4lgr
-#[cfg(feature = "explain-json")]
-pub(crate) fn trace_label_pub(p: &GraphPattern) -> String {
-    trace_label(p)
-}
-
-/// The operator label an EXPLAIN ANALYZE trace node carries (only built while tracing).
-pub(super) fn trace_label(p: &GraphPattern) -> String {
+/// Shared by the dry plan and the execution trace. Capped and externally
+/// seeded evaluations bypass the component-join dispatch.
+pub(crate) fn trace_label(p: &GraphPattern, _allow_components: bool) -> String {
     if is_conjunctive(p) {
         let mut patterns = Vec::new();
         let mut filters = Vec::new();
         flatten_conjunction(p, &mut patterns, &mut filters);
         let plan = if bgp_uses_binary(&patterns) { "binary GOO" } else { "worst-case-optimal (LFTJ)" };
+        #[cfg(feature = "value-join")]
+        let plan = if _allow_components && component_join_plan(&patterns, &filters).is_some() {
+            "component value join"
+        } else {
+            plan
+        };
         return format!("BGP [{plan}] ({} patterns, {} filters)", patterns.len(), filters.len());
     }
     match p {
@@ -2451,16 +2714,17 @@ pub(super) fn trace_label(p: &GraphPattern) -> String {
 
 
 pub(super) fn eval_graph_pattern_inner(graph: &Graph, local: &mut LocalVocab, p: &GraphPattern) -> Result<Bindings, String> {
-    let bindings = eval_graph_pattern_unsubstituted(graph, local, p)?;
     if !local.substitute_exists_domains {
-        return Ok(bindings);
+        return eval_graph_pattern_unsubstituted(graph, local, p);
     }
+    let bindings = if matches!(p, GraphPattern::Distinct { .. }) {
+        exists_domain::eval_projected_set(graph, local, p)?
+    } else {
+        eval_graph_pattern_unsubstituted(graph, local, p)?
+    };
     // Charge the materialized intermediate before capture filtering and
     // projection reduce it. Tracing then sees the actual substituted output.
-    let previous = budget::set_width(bindings.vars.len());
-    let result = budget::check(bindings.rows.len());
-    budget::restore_width(previous);
-    result?;
+    budget::check_with_width(bindings.rows.len(), bindings.vars.len())?;
     Ok(exists_domain::restrict(graph, local, bindings))
 }
 
@@ -2517,7 +2781,7 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
             // `Filter(!bound(?nb), LeftJoin(A, B, Some(F)))` with an OPTIONAL condition
             // that references OUTER variables (SP2Bench q06) — the #1735 rewrite declines
             // it (it needs `expression: None`). This recognises the shape, seeds the right
-            // scan sideways with the outer correlation IRI, and evaluates a correlated
+            // scan sideways with the outer correlation term, and evaluates a correlated
             // anti-join with the residual theta re-checked verbatim. Any miss returns
             // `None` and falls through to the identical cold `Filter{LeftJoin}` plan below.
             if let Some(b) = try_theta_antijoin(graph, local, expr, inner)? {
@@ -2563,7 +2827,7 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
             // (incl. inside UNION branches) from `l`'s bound IRIs instead of cold.
             // Conservative: any scope/threshold condition failure returns `None` and
             // we fall through to the cold join below, bit-for-bit. (sq-7d3dj.30.3)
-            if let Some(joined) = try_sip_join(graph, local, &l, right)? {
+            if let Some(joined) = try_sip_join(graph, local, &l, right, SipJoin::Inner)? {
                 return Ok(joined);
             }
             let r = eval_graph_pattern(graph, local, right)?;
@@ -2671,16 +2935,20 @@ pub(super) fn eval_flat_conjunctive(
 ) -> Result<Bindings, String> {
     let (mut b, residual) = if bgp_uses_binary(patterns) {
         let (pat_filters, residual) = split_sargable(graph, patterns, &filters);
-        // (sq-5zf8i / §A4) Acyclic BGP: run the Yannakakis full-semijoin
-        // prepass before the binary join when the opt-in `yannakakis` feature is on
-        // (it internally cost-gates + falls back to `eval_bgp_binary`, threading the
-        // same pushed-down `pat_filters` through the materialising scans so the result
-        // — and the FILTER semantics — are identical). OFF by default => the next line
-        // is the only code that compiles, byte-identical to before.
-        #[cfg(feature = "yannakakis")]
-        let bound = eval_bgp_yannakakis(graph, patterns, &pat_filters)?;
-        #[cfg(not(feature = "yannakakis"))]
-        let bound = eval_bgp_binary(graph, patterns, &pat_filters)?;
+        // Only seed from residual equalities. The ordinary numeric and temporal
+        // pushdowns keep their scan filters, and every seed gets an exact recheck.
+        #[cfg(feature = "value-join")]
+        let seeded = eqjoin::try_literal_seed(graph, local, patterns, &pat_filters, &residual)?;
+        #[cfg(not(feature = "value-join"))]
+        let seeded = None;
+        let bound = match seeded {
+            Some(b) => b,
+            // The optional Yannakakis prepass cost-gates the unseeded binary join.
+            #[cfg(feature = "yannakakis")]
+            None => eval_bgp_yannakakis(graph, patterns, &pat_filters)?,
+            #[cfg(not(feature = "yannakakis"))]
+            None => eval_bgp_binary(graph, patterns, &pat_filters)?,
+        };
         (bound, residual)
     } else {
         (eval_bgp(graph, patterns)?, filters)

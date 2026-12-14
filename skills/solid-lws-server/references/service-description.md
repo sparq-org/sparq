@@ -67,7 +67,7 @@ NotificationService's `subscriptionType` is currently `["WebhookSubscription"]`.
 When enabled, versions and trash add `ssd:VersioningService` / `ssd:TrashService`
 and their `ssd:Versioning` / `ssd:Trash` capabilities in either mode. Versioning's
 `serviceEndpoint` is an IRI; its separate literal `ssd:listingTemplate` appends
-`?resource={resource}` to that endpoint. Trash covers data resources only;
-recursive deletes remain permanent until #7236. See [history services](history.md)
+`?resource={resource}` to that endpoint. Trash covers data resources and recursive LWS
+container deletes. Each subtree is restored or purged as one member. See [history services](history.md)
 for settings, requests and the draft additions used in their listings.
 Neither mode advertises move, CRDT sync, or unmounted channels.

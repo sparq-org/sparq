@@ -10,11 +10,17 @@ reconstruction, key derivation and issuance with the native crates.
 The package build generates bindings from source; no WebAssembly binary is tracked.
 `hostCall` handles JSON preparation operations. `verifyWith` takes JSON plus
 synchronous proof, atomic challenge-store and clock callbacks. Rust checks the
-stored request, reconstructs the statement, checks the catalogue key, calls the
+stored request and catalogue key. It replays disclosed expressions, order and
+set uniqueness via `Answer::encode_for_plan`, reconstructs the statement, calls the
 proof verifier, checks validity again and consumes the original challenge last.
 For a stored revealed-mode request, Rust also checks the disclosed issuer
 Schnorr signatures before invoking the proof verifier.
 The callbacks carry proof-system and storage operations; they do not evaluate queries.
+
+`hostCall('prepareProof', input)` reports interpreter capacity failures as
+`capacity refusal`. `prepareProofWithCapacityDiagnostics(input, callback)` adds
+a holder-local diagnostic callback and returns the same refusal. The callback
+can be async. Callback exceptions and promise rejections are discarded.
 
 The native reference bridge accepts JSON on standard input:
 `cargo run -p sparq-zk-query-wasm --example host_json`.

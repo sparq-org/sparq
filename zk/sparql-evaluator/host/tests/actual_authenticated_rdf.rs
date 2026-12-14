@@ -417,7 +417,7 @@ fn check_signed_graph_refusals(check_guest: impl Fn(&auth::Witness, &str)) {
                 fixture::PAYMENT_ISSUER
             ),
             bank_key(),
-            "credential verifiedIssuer assertion is not admitted",
+            "verifiedIssuer is reserved for the verifier",
         ),
         (
             format!("{clean}<urn:s> <urn:p> <urn:o> <{VCQ}verifiedIssuers> .\n"),
@@ -655,7 +655,7 @@ fn actual_authrdf_guest_rejects_forged_spliced_and_unauthorized_credentials() {
     cases.push(("verification_method_mismatch", other_method));
     let mut rekeyed = base();
     rekeyed.request.policy.authorization[0].public_key =
-        fixture::hex(fixture::RFC8032_TEST1_PUBLIC_KEY);
+        fixture::hex::<32>(fixture::RFC8032_TEST1_PUBLIC_KEY).to_vec();
     cases.push(("other_authorized_key", rekeyed));
     // Anchors and blinding.
     let mut wrong_anchor = base();
@@ -773,5 +773,98 @@ fn actual_exact_guest_rejects_v6_input_and_still_accepts_v3() {
             EXACT_ABORT,
             "v6_witness_in_exact_guest",
         );
+    }
+}
+
+#[test]
+#[ignore = "actual guest execution: needs a real RISC0_SERVER_PATH; creates no receipt"]
+fn actual_authrdf_guest_binds_open_signing_keys() {
+    use sha2::{Digest, Sha256};
+    use sparq_proved_evaluator::authenticated_rdf::OpenIssuerRequest;
+
+    let mut witness = fixture::witness(fixture::ASK_ISSUER, DatasetAuthority::HolderDeclared, NONCE);
+    let signature = std::mem::take(&mut witness.dataset.credentials[0].signature);
+    // An agreed commitment covers the signature mode as well as the key table.
+    witness.request.policy.signature_mode = auth::SignatureMode::Revealed;
+    let commitment = auth::dataset_commitment(&witness.dataset, &witness.request.policy).unwrap();
+    let disclosed = witness.request.policy.authorization.clone();
+    let request = OpenIssuerRequest {
+        query: witness.request.query.clone(),
+        authority: DatasetAuthority::VerifierAgreed { commitment },
+        evaluation: witness.request.policy.evaluation.clone(),
+        cryptosuite: witness.request.policy.cryptosuite,
+        nonce: NONCE,
+    };
+    witness.request = request.guest_request(&disclosed).unwrap();
+    let native = auth::evaluate(&witness).unwrap();
+    let journal: auth::Journal = accepted(
+        &bytes(&words(&witness)),
+        embedded_authrdf_artifact(),
+        "open issuers",
+    )
+    .decode()
+    .expect("V6 journal");
+    assert_eq!(journal, native);
+    let expected = request.guest_request(&disclosed).unwrap();
+    auth::bind_journal(&journal, &expected).unwrap();
+    assert_eq!(journal.result, Expect::Ask(true).result());
+    assert!(auth::check_revealed_signatures(&journal, &expected, &[]).is_err());
+    auth::check_revealed_signatures(&journal, &expected, &[signature]).unwrap();
+    let mut changed = disclosed;
+    changed[0].verification_method = fixture::OTHER_VM.into();
+    assert!(auth::bind_journal(&journal, &request.guest_request(&changed).unwrap()).is_err());
+
+    // Check the revealed message itself against independently escaped N-Quads.
+    witness.request.authority = DatasetAuthority::HolderDeclared;
+    witness.dataset.credentials[0]
+        .document
+        .push_str("_:x <urn:p> \"\u{fffe}\u{ffff}\" .\n");
+    let canonical = format!(
+        "{}_:c14n0 <urn:p> \"\\uFFFE\\uFFFF\" .\n",
+        fixture::W3C_DOCUMENT
+    );
+    let expected = [
+        Sha256::digest(fixture::W3C_PROOF),
+        Sha256::digest(canonical),
+    ]
+    .concat();
+    let journal: auth::Journal = accepted(
+        &bytes(&words(&witness)),
+        embedded_authrdf_artifact(),
+        "Appendix A",
+    )
+    .decode()
+    .unwrap();
+    assert_eq!(journal.signed_messages[0].message, expected);
+    assert_eq!(journal, auth::evaluate(&witness).unwrap());
+}
+
+#[test]
+#[ignore = "actual guest execution: needs a real RISC0_SERVER_PATH; creates no receipt"]
+fn actual_authrdf_guest_checks_p256_inside_the_image() {
+    let mut witness = fixture::p256_witness(NONCE);
+    let artifact = embedded_authrdf_artifact();
+    let journal: auth::Journal = accepted(&bytes(&words(&witness)), artifact, "P-256")
+        .decode()
+        .unwrap();
+    assert_eq!(journal, auth::evaluate(&witness).unwrap());
+    assert_eq!(journal.result, Expect::Ask(true).result());
+    assert!(journal.signed_messages.is_empty());
+    for (label, bytes_for_key) in fixture::other_p256_encodings() {
+        let mut changed = witness.clone();
+        changed.request.policy.authorization[0].public_key = bytes_for_key;
+        rejected(&bytes(&words(&changed)), artifact, AUTH_ABORT, label);
+    }
+    let mut altered = witness.clone();
+    altered.dataset.credentials[0].document = fixture::W3C_DOCUMENT.replace("School", "College");
+    let mut forged = witness.clone();
+    forged.dataset.credentials[0].signature[0] ^= 1;
+    witness.request.policy.authorization[0].public_key[0] ^= 1;
+    for (label, bad) in [
+        ("document", altered),
+        ("signature", forged),
+        ("key", witness),
+    ] {
+        rejected(&bytes(&words(&bad)), artifact, AUTH_ABORT, label);
     }
 }

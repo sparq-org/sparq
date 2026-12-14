@@ -103,6 +103,11 @@ impl Builder {
             | Operator::Distinct(a)
             | Operator::Closed(
                 C::Filter { input: a, .. }
+                | C::Capture {
+                    input: a,
+                    parent: None,
+                    ..
+                }
                 | C::Extend { input: a, .. }
                 | C::BindBoolean { input: a, .. },
             ) => self.certain(*a),
@@ -114,7 +119,7 @@ impl Builder {
     /// A FILTER's top-level AND/OR tree, where error and false both reject:
     /// `?v = c` and `?v IN (c...)` over IRIs and simple literals become identity
     /// membership. BIND and NOT keep the value comparison.
-    pub(super) fn filter_predicate(
+    fn filter_predicate(
         &mut self,
         e: &Expression,
         input: NodeId,
@@ -159,6 +164,68 @@ impl Builder {
             _ => self.closed_predicate(e, input, context, graph),
         }
     }
+    fn capture(
+        &mut self,
+        input: NodeId,
+        row: u32,
+        parent: Option<NodeId>,
+    ) -> Result<NodeId, Error> {
+        let vars = parent.map_or_else(|| self.schema(input), |p| self.merged_schema(input, p));
+        self.closed_push(C::Capture { input, row, parent }, vars)
+    }
+
+    // Substitution filters VALUES and clears captured cells. It never adds
+    // occurrences, even with duplicates or UNDEF in the public rows.
+    fn bound_values(&mut self, id: NodeId) -> Result<u32, Error> {
+        let input = match self.plan.nodes[id as usize].operator {
+            Operator::Closed(C::Substitute { input, .. }) => input,
+            _ => id,
+        };
+        if let Operator::Values(rows) = &self.plan.nodes[input as usize].operator {
+            let capacity = crate::capacity::row_bucket(rows.len().max(1) as u32)?;
+            self.plan.nodes[id as usize].output.capacity = capacity;
+        }
+        Ok(self.plan.nodes[id as usize].output.capacity)
+    }
+
+    // Joining one captured occurrence cannot enlarge the right input.
+    fn bound_singleton_merge(
+        &mut self,
+        capture: NodeId,
+        right: NodeId,
+        merged: NodeId,
+    ) -> Result<(), Error> {
+        self.plan.nodes[capture as usize].output.capacity = crate::capacity::row_bucket(1)?;
+        self.plan.nodes[merged as usize].output.capacity = self.bound_values(right)?;
+        Ok(())
+    }
+
+    /// An unrolled OPTIONAL would need one capture per pair of row slots.
+    /// Keep the old plans wherever that expansion fits. For a plain BGP,
+    /// substitution just restricts matching triples on bound variables.
+    /// A compatibility test leaves each unbound variable free to match.
+    fn optional_bgp(
+        &mut self,
+        body: &GraphPattern,
+        input: NodeId,
+    ) -> Result<Option<NodeId>, Error> {
+        let rows = self.plan.capacity.rows_per_table as usize;
+        if rows * rows < super::MAX_NODES || !matches!(body, GraphPattern::Bgp { .. }) {
+            return Ok(None);
+        }
+        let Operator::Join(left, right) = self.plan.nodes[input as usize].operator else {
+            return Ok(None);
+        };
+        if !matches!(
+            self.plan.nodes[left as usize].operator,
+            Operator::Closed(C::Capture { parent: None, .. })
+        ) {
+            return Ok(None);
+        }
+        self.bound_singleton_merge(left, right, input)?;
+        self.closed_in(body, None, None).map(Some)
+    }
+
     pub(super) fn closed_predicate(
         &mut self,
         e: &Expression,
@@ -169,21 +236,17 @@ impl Builder {
         use Expression as E;
         Ok(match e {
             E::Exists(body) => {
-                if context.is_none() && graph.is_none() && self.uncorrelated(body, input) {
-                    return Ok(Predicate::SemiJoin(self.closed_in(body, None, None)?));
+                if context.is_none() && graph.is_none() {
+                    if self.uncorrelated(body, input) {
+                        return Ok(Predicate::SemiJoin(self.closed_in(body, None, None)?));
+                    }
+                    if let Some(id) = self.optional_bgp(body, input)? {
+                        return Ok(Predicate::SemiJoin(id));
+                    }
                 }
                 let mut rights = vec![];
-                for row in 0..self.plan.capacity.rows_per_table {
-                    let vars = context
-                        .map_or_else(|| self.schema(input), |p| self.merged_schema(input, p));
-                    let capture = self.closed_push(
-                        C::Capture {
-                            input,
-                            row,
-                            parent: context,
-                        },
-                        vars,
-                    )?;
+                for row in 0..self.plan.nodes[input as usize].output.capacity {
+                    let capture = self.capture(input, row, context)?;
                     rights.push(self.closed_in(body, Some(capture), graph)?);
                 }
                 Predicate::Exists(rights)
@@ -212,6 +275,94 @@ impl Builder {
             _ => Predicate::Expression(self.expression(e)?),
         })
     }
+    pub(super) fn closed_filter(
+        &mut self,
+        input: NodeId,
+        expr: &Expression,
+        context: Option<NodeId>,
+        graph: Option<u32>,
+    ) -> Result<NodeId, Error> {
+        let predicate = self.filter_predicate(expr, input, context, graph)?;
+        self.closed_push(
+            C::Filter {
+                input,
+                predicate,
+                context,
+            },
+            self.schema(input),
+        )
+    }
+
+    fn left_join(
+        &mut self,
+        left: NodeId,
+        right: NodeId,
+        condition: Option<Expr>,
+        context: Option<NodeId>,
+    ) -> Result<NodeId, Error> {
+        self.closed_push(
+            C::LeftJoin {
+                left,
+                right,
+                condition,
+                context,
+            },
+            self.merged_schema(left, right),
+        )
+    }
+
+    fn union_branch(&mut self, previous: Option<NodeId>, right: NodeId) -> Result<NodeId, Error> {
+        let Some(left) = previous else {
+            return Ok(right);
+        };
+        self.closed_push(C::Union { left, right }, self.merged_schema(left, right))
+    }
+
+    /// Filter compatible merges per left occurrence. Rejoining a surviving
+    /// extension to its own singleton is the identity, and an empty selection
+    /// produces exactly that singleton. A padded capture contributes nothing.
+    fn optional_exists(
+        &mut self,
+        left: NodeId,
+        right: NodeId,
+        expr: &Expression,
+        context: Option<NodeId>,
+        graph: Option<u32>,
+    ) -> Result<NodeId, Error> {
+        let mut slots = match &self.plan.nodes[left as usize].operator {
+            Operator::Unit | Operator::Closed(C::Unit { .. }) => 1,
+            Operator::Values(rows) if rows.len() <= 1 => 1,
+            _ => self.plan.capacity.rows_per_table,
+        };
+        // Scoped EXISTS needs a capture for each candidate merge. When
+        // the full square cannot fit, unroll only the public VALUES buckets.
+        let compact = graph.is_some() && (slots as usize).pow(2) >= super::MAX_NODES;
+        if compact {
+            slots = self.bound_values(left)?;
+        }
+        let mut output = None;
+        for row in 0..slots {
+            let one = if slots == 1 {
+                left
+            } else {
+                self.capture(left, row, None)?
+            };
+            let merged = self.join(one, right)?;
+            if compact {
+                self.bound_singleton_merge(one, right, merged)?;
+            }
+            let passing = self.closed_filter(merged, expr, context, graph)?;
+            let branch = self.left_join(one, passing, None, None)?;
+            // Filtering and singleton fallback cannot exceed the merge
+            // bucket. Only the union needs room for all occurrences.
+            let capacity = self.plan.nodes[merged as usize].output.capacity;
+            self.plan.nodes[passing as usize].output.capacity = capacity;
+            self.plan.nodes[branch as usize].output.capacity = capacity;
+            output = Some(self.union_branch(output, branch)?);
+        }
+        Ok(output.expect("positive row capacity"))
+    }
+
     pub(super) fn closed_pattern(
         &mut self,
         pattern: &GraphPattern,
@@ -227,6 +378,11 @@ impl Builder {
     ) -> Result<NodeId, Error> {
         use GraphPattern as G;
         match pattern {
+            G::Path {
+                subject,
+                path,
+                object,
+            } => self.path_pattern(subject, path, object, context.map(|node| (node, graph))),
             G::Group { .. } if context.is_some() => Err(Error::Unsupported(
                 "correlated GROUP BY / aggregate substitution".into(),
             )),
@@ -258,19 +414,14 @@ impl Builder {
                         ));
                     }
                 }
+                if let Some(e) = expression.as_ref().filter(|e| has_exists(e)) {
+                    return self.optional_exists(a, b, e, context, graph);
+                }
                 let condition = expression
                     .as_ref()
                     .map(|e| self.expression(e))
                     .transpose()?;
-                self.closed_push(
-                    C::LeftJoin {
-                        left: a,
-                        right: b,
-                        condition,
-                        context,
-                    },
-                    self.merged_schema(a, b),
-                )
+                self.left_join(a, b, condition, context)
             }
             G::Minus { left, right } | G::Union { left, right } => {
                 let a = self.closed_in(left, context, graph)?;
@@ -278,7 +429,7 @@ impl Builder {
                 if matches!(pattern, G::Minus { .. }) {
                     self.closed_push(C::Minus { left: a, right: b }, self.schema(a))
                 } else {
-                    self.closed_push(C::Union { left: a, right: b }, self.merged_schema(a, b))
+                    self.union_branch(Some(a), b)
                 }
             }
             G::Extend {
@@ -300,13 +451,10 @@ impl Builder {
                 vars.push(var);
                 vars.sort_unstable();
                 vars.dedup();
-                if matches!(
-                    expression,
-                    Expression::Variable(_) | Expression::NamedNode(_) | Expression::Literal(_)
-                ) {
-                    let Expr::Term(value) = self.expression(expression)? else {
-                        unreachable!("term expression")
-                    };
+                // Classify after lowering. A folded unary sign is a term,
+                // and a failed conversion is a missing slot, even in BIND.
+                let mut predicate = self.closed_predicate(expression, input, context, graph)?;
+                if let Predicate::Expression(Expr::Term(value)) = predicate {
                     return self.closed_push(
                         C::Extend {
                             input,
@@ -317,7 +465,9 @@ impl Builder {
                         vars,
                     );
                 }
-                let predicate = self.closed_predicate(expression, input, context, graph)?;
+                if super::closed_arith::has_arithmetic(expression) {
+                    crate::disclosure::fold_closed(&mut predicate, &mut self.plan);
+                }
                 self.closed_push(
                     C::BindBoolean {
                         input,
@@ -330,15 +480,7 @@ impl Builder {
             }
             G::Filter { inner, expr } => {
                 let input = self.closed_in(inner, context, graph)?;
-                let predicate = self.filter_predicate(expr, input, context, graph)?;
-                self.closed_push(
-                    C::Filter {
-                        input,
-                        predicate,
-                        context,
-                    },
-                    self.schema(input),
-                )
+                self.closed_filter(input, expr, context, graph)
             }
             G::Project { inner, variables } => {
                 let input = self.closed_in(inner, context, graph)?;
@@ -370,14 +512,7 @@ impl Builder {
                     Some(c) => c,
                     None => {
                         let unit = self.push(Operator::Unit, vec![])?;
-                        self.closed_push(
-                            C::Capture {
-                                input: unit,
-                                row: 0,
-                                parent: None,
-                            },
-                            vec![],
-                        )?
+                        self.capture(unit, 0, None)?
                     }
                 };
                 let mut output = None;
@@ -409,16 +544,7 @@ impl Builder {
                         },
                         vars,
                     )?;
-                    output = Some(match output {
-                        None => branch,
-                        Some(left) => self.closed_push(
-                            C::Union {
-                                left,
-                                right: branch,
-                            },
-                            self.merged_schema(left, branch),
-                        )?,
-                    });
+                    output = Some(self.union_branch(output, branch)?);
                 }
                 Ok(output.expect("credential capacity"))
             }
@@ -462,7 +588,8 @@ impl Builder {
                 }
             }
             G::Join { .. } => self.closed_join(pattern, context, graph),
-            G::Distinct { inner } if context.is_some() => {
+            // Match the unscoped choice of full duplicate elimination for REDUCED.
+            G::Distinct { inner } | G::Reduced { inner } if context.is_some() => {
                 let a = self.closed_in(inner, context, graph)?;
                 self.push(Operator::Distinct(a), self.schema(a))
             }
@@ -497,6 +624,7 @@ impl Builder {
                     self.schema(input),
                 )
             }
+            G::OrderBy { .. } => Err(Error::Unsupported("ORDER BY".into())),
             _ => self.pattern(pattern, true),
         }
     }

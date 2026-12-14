@@ -154,7 +154,7 @@ class EvidenceGuards(unittest.TestCase):
         self.assertNotIn("--release", host)
         with self.assertRaisesRegex(ValueError, "unknown package"):
             evidence.clean_command("ambiguous", "Cargo.toml", self.root, [])
-        # zkp-14.5: the V5 guest invalidates its own guest/release artifacts.
+        # zkp-14.5: the V6 guest invalidates its own guest/release artifacts.
         authrdf = evidence.clean_command("authrdf-guest", evidence.AUTHRDF_GUEST_MANIFEST,
                                          self.root, ["sparq-canon"])
         self.assertEqual(authrdf[authrdf.index("--target") + 1], "riscv32im-risc0-zkvm-elf")
@@ -186,13 +186,13 @@ class EvidenceGuards(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "not distinct"):
                     evidence.guest_pins(self.pin, same)
 
-    def test_campaign_exports_and_confirms_both_guests_without_v5_receipts(self):
+    def test_campaign_exports_and_confirms_both_guests_without_v6_receipts(self):
         runner = (Path(__file__).parents[2] / "scripts/ci_exact_evaluator_evidence.py").read_text()
         for step in ["export-authrdf-guest", "confirm-authrdf-guest", "native-authrdf",
                      "native-authrdf-host", "lint-authrdf"]:
             self.assertIn(f'"{step}"', runner)
         self.assertIn('"--example", "export_authrdf_guest"', runner)
-        self.assertIn("creates no V5 receipt", evidence.AUTHRDF_SCOPE)
+        self.assertIn("creates no V6 receipt", evidence.AUTHRDF_SCOPE)
 
     def test_native_host_command_executes_stage_and_measurement_tests(self):
         source = (Path(__file__).parents[2] / "scripts/ci_exact_evaluator_evidence.py").read_text()
@@ -258,7 +258,7 @@ class EvidenceGuards(unittest.TestCase):
         self.assertEqual([name for name, _ in evidence.VCQ_COMMANDS if name.startswith("lint-")],
                          ["lint-vcq-authenticated"])
 
-    def test_only_the_direct_v5_executor_target_runs_ignored_tests(self):
+    def test_only_the_direct_v6_executor_target_runs_ignored_tests(self):
         commands = dict(evidence.VCQ_COMMANDS)
         ignored = [name for name, argv in evidence.VCQ_COMMANDS if "--ignored" in argv]
         self.assertEqual(ignored, ["actual-authrdf-direct-execution"])
@@ -269,7 +269,9 @@ class EvidenceGuards(unittest.TestCase):
         source = (Path(__file__).parents[2]
                   / "zk/sparql-evaluator/host/tests/actual_authenticated_rdf.rs").read_text()
         reasons = re.findall(r'#\[ignore = "([^"]+)"\]', source)
-        self.assertEqual(len(reasons), 8)
+        self.assertEqual(len(reasons), 12)
+        self.assertIn("fn actual_authrdf_guest_checks_p256_inside_the_image()", source)
+        self.assertIn("fn actual_authrdf_guest_evaluates_scoped_q1()", source)
         for reason in reasons:
             self.assertIn("creates no receipt", reason)
         # Executor only: no prover, presentation, proof job or receipt export.
@@ -278,12 +280,12 @@ class EvidenceGuards(unittest.TestCase):
             self.assertNotIn(forbidden, source)
         runner = (Path(__file__).parents[2] / "scripts/ci_exact_evaluator_evidence.py").read_text()
         self.assertEqual(runner.count('"--ignored"'), 1)
-        # Genuine proof drivers are never selected; the V5 adapter driver's file
+        # Genuine proof drivers are never selected; the V6 adapter driver's file
         # runs only its non-ignored native tests under native-vcq-authenticated.
         for driver in ["authenticated_rdf_genuine", "vcq_genuine", "actual_engine_replay"]:
             self.assertNotIn(f'"{driver}"', runner)
 
-    def test_v5_command_scopes_distinguish_native_direct_execution_and_zero_receipts(self):
+    def test_v6_command_scopes_distinguish_native_direct_execution_and_zero_receipts(self):
         scopes = evidence.AUTHRDF_COMMAND_SCOPES
         runner = (Path(__file__).parents[2] / "scripts/ci_exact_evaluator_evidence.py").read_text()
         zkp_14_5 = {"export-authrdf-guest", "confirm-authrdf-guest", "native-authrdf",
@@ -294,28 +296,32 @@ class EvidenceGuards(unittest.TestCase):
             self.assertGreaterEqual(runner.count(f'"{name}"'), 2, name)
         self.assertEqual([name for name, scope in scopes.items() if scope == "direct-sdk-execution"],
                          ["actual-authrdf-direct-execution"])
-        for phrase in ["Native:", "Direct SDK execution:", "without proving", "zero V5 receipts",
-                       "counts no direct execution as a receipt", "runs no genuine V5 proof driver"]:
+        for phrase in ["Native:", "Direct SDK execution:", "without proving", "zero V6 receipts",
+                       "counts no direct execution as a receipt", "runs no genuine V6 proof driver"]:
             self.assertIn(phrase, evidence.AUTHRDF_SCOPE)
         self.assertIn('"authrdf_command_scopes": AUTHRDF_COMMAND_SCOPES, "authrdf_receipts": 0', runner)
-        # The receipt collector admits exactly the V1-V3 fixtures; a V5 file is rejected.
+        # The receipt collector admits exactly the V1-V3 fixtures; both authenticated guest versions are rejected.
         _, expected = evidence.active_profile(Path(__file__).parents[2])
         self.assertFalse({name for name in expected if not name.startswith(("v1-", "v2-", "v3-"))})
         (self.root / "receipts").mkdir()
-        for name in expected | {"v5-direct-execution"}:
+        for name in expected:
             (self.root / "receipts" / f"{name}.json").write_text("{}")
-        with self.assertRaisesRegex(ValueError, "missing or unexpected"):
-            evidence.receipts(self.root, self.pin, expected)
+        for version in ("v5", "v6"):
+            extra = self.root / "receipts" / f"{version}-direct-execution.json"
+            extra.write_text("{}")
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, "missing or unexpected"):
+                evidence.receipts(self.root, self.pin, expected)
+            extra.unlink()
 
     def test_workflow_requires_export_and_upload_of_actual_evidence(self):
         root = Path(__file__).parents[2]
         workflow = (root / ".github/workflows/zk-exact-evaluator.yml").read_text()
         self.assertIn("python3 scripts/ci_exact_evaluator_evidence.py", workflow)
         self.assertIn("if-no-files-found: error", workflow)
-        self.assertIn("actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a", workflow)
+        self.assertIn("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", workflow)
         runner = (root / "scripts/ci_exact_evaluator_evidence.py").read_text()
         self.assertIn('"--nocapture", "--test-threads=1"', runner)
-        # zkp-14.6: once, for the direct V5 executor target only (see above).
+        # zkp-14.6: once, for the direct V6 executor target only (see above).
         self.assertEqual(runner.count('"--ignored"'), 1)
 
 

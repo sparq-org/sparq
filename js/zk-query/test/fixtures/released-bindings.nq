@@ -1,0 +1,4 @@
+<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
+<urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .
+<urn:s17> <urn:age> "17"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<urn:s19> <urn:age> "19"^^<http://www.w3.org/2001/XMLSchema#integer> .

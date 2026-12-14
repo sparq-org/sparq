@@ -307,13 +307,13 @@ def exact_differential(output, binary, runtime):
                                env=dict(os.environ, RISC0_SERVER_PATH=str(driver)))
             with raw.open() as source:
                 records = [json.loads(line) for line in source]
-            if len(records) != 2 or {row["version"] for row in records} != {1, 2}:
-                raise ValueError("incomplete production exact-image entry coverage")
+            if sorted(row["version"] for row in records) != [1, 2, 5]:
+                raise ValueError("incomplete production guest entry coverage")
             if previous is not None:
                 compare(previous, records)
             previous = records
     with counters.open() as source:
-        validate_observations([json.loads(line) for line in source], 2, SAMPLES)
+        validate_observations([json.loads(line) for line in source], 3, SAMPLES)
 
 
 def run(output, binary, runtime):
@@ -348,6 +348,7 @@ def run(output, binary, runtime):
         "randomness_calls_per_execution": 1, "application_randomness_calls": 0,
         "startup_entropy_varied": True, "result": "execution_repeats_passed",
         "production_exact_versions": [1, 2],
+        "production_authrdf_vector": "ecdsa-rdfc-2019",
         "rejected_cases": "identical aborts; the SDK returns no session counts or journal",
     }, indent=2) + "\n")
 

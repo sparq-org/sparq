@@ -11,11 +11,15 @@ import subprocess
 QUERY_PREFIX = "crates/sparq-zk-query/"
 HOSTED_TESTS = (
     "tests/execution.rs::indexed_scan_hints_execute_in_each_witness_layout",
+    "tests/execution.rs::repeated_scan_variable_keeps_the_first_position_payload",
     "tests/coverage.rs::compiler_agreement_for_every_passing_plan",
     "tests/proofs.rs::native_proof_reconstructs_inputs_and_consumes_only_after_acceptance",
+    "tests/proofs.rs::holder_keeps_interpreter_capacity_details_local",
+    "tests/proofs.rs::minimum_row_bucket_retains_the_exact_native_key",
     "tests/authentication.rs::suite_program_checks_authentication_membership_keys_and_credential_limits",
     "tests/authentication.rs::suite_constant_scan_preserves_literal_identity",
     "tests/authentication.rs::read_site_keys_bind_complete_consumer_inputs_and_lexical_openings",
+    "tests/property_paths.rs::authenticated_paths_use_the_reserved_issuer_graph_only_in_graph_scope",
     "tests/authentication.rs::canonical_envelope_executes_complete_private_evidence_and_policy_controls",
     "tests/authentication.rs::converted_credential_view_cannot_be_witnessed_or_constructed",
 )
@@ -33,7 +37,16 @@ INDEXED_SCAN_CONTRACTS = (
     "indexed_scan_rejects_a_later_source_after_nonmatching_rows",
     "indexed_scan_rejects_a_repeated_variable_mismatch_with_the_correct_projection",
 )
+REPEATED_SCAN_CONTRACTS = (
+    "ops_core_scan_tests::repeated_scan_variable_retains_the_first_position_payload",
+    "ops_core_scan_tests::repeated_scan_variable_rejects_the_later_position_payload",
+    "ops_closed_plan_tests::default_scan_keeps_the_first_position_of_a_repeated_variable",
+    "ops_closed_plan_tests::graph_scan_keeps_the_first_position_of_a_repeated_variable",
+    "ops_closed_plan_tests::substitution_scan_keeps_the_first_position_payload",
+    "ops_closed_plan_tests::substitution_scan_rejects_the_later_position_payload",
+)
 ROWS_CONTRACTS = (
+    "scan_ground_ask_requires_a_live_empty_mapping",
     "identity_named_view_excludes_default_assertions_and_inactive_rows",
     "rows_plain_string_numeric_class_is_not_a_numeric_value",
     "rows_plain_string_range_class_still_compares_identity",
@@ -138,12 +151,13 @@ OPENING_AND_EXPRESSION_CONTRACTS = (
 )
 NOIR_FILTERS = tuple(f"ops_core_tests::{op}_" for op in OPERATORS) + (
     "ops_core_scan_tests::indexed_scan_",
+    "ops_path_tests::",
     "ops_core_tests::rows_", "ops_core_reads::", "ops_core_suite::table_identity_", "ops_core_tests::identity_",
     "ops_core_tests::expression_temporal_key_",
     "ops_core_tests::expression_same_type_strings_compare_authenticated_identity",
     "ops_core_tests::expression_string_ordering_keeps_checked_payloads",
     "ops_core_envelope::",
-) + OPENING_AND_EXPRESSION_CONTRACTS
+) + REPEATED_SCAN_CONTRACTS + OPENING_AND_EXPRESSION_CONTRACTS
 
 
 def live_tests(root: Path) -> set[str]:
@@ -171,6 +185,7 @@ def steps(root: Path, profile: str) -> list[tuple[list[str], Path]]:
     core = root / "zk/noir-query/core"
     smoke = root / "zk/noir-query/fixtures/generated_smoke"
     common = [
+        (["python3", "bench/zk-paper/assurance/run.py", "checks", "--wiring"], root),
         (["node", "zk/noir-query/compiler-agreement/check.mjs", "--self-test"], root),
         (["nargo", "check"], core),
         (["python3", "scripts/check-noir-dependency-aliases.py"], root),
@@ -215,7 +230,7 @@ def check_noir_listing(output: str) -> int:
                 for case in ("honest", "missing", "extra", "reordered", "padding", "overflow")}
     required |= {f"ops_core_tests::{name}" for name in ROWS_CONTRACTS}
     required |= {f"ops_core_scan_tests::{name}" for name in INDEXED_SCAN_CONTRACTS}
-    required.update(OPENING_AND_EXPRESSION_CONTRACTS)
+    required.update(REPEATED_SCAN_CONTRACTS + OPENING_AND_EXPRESSION_CONTRACTS)
     if not required <= names or not any(n.startswith("ops_core_reads::") for n in names):
         raise ValueError("hosted Noir contract inventory is incomplete")
     return len(names)

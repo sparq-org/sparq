@@ -7,6 +7,13 @@ unless the verifier supplies an agreed dataset commitment. This does not establi
 that every credential available elsewhere was presented. Repeated questions can
 reveal more through their answers. Queries, capacities and released results are public.
 
+Use `verify` on the full RDF result. For eligible catalogue plans it
+recomputes projected bindings, checks unsliced order on disclosed keys
+and checks terminal DISTINCT or REDUCED uniqueness before accepting a proof.
+The `released-bindings` example combines these checks. Its constant filter
+is folded at plan time. Issue a fresh request for the updated catalogue key.
+Hidden inputs, removed rows and sliced results still require circuit checks.
+
 ## API
 
 ```js
@@ -41,6 +48,8 @@ query proving, it must include a credential root typed as VerifiableCredential
 and its issuer IRI. The proof configuration must name its verification-method
 IRI. Both must match an authorized trust member; arbitrary signed graphs without
 these properties receive a named refusal.
+Pass credentials in presentation order. Repeating a signed message raises
+`CREDENTIAL_NOT_ADMITTED_ERROR` in either signature mode.
 The default graph is the merge of credential claims. The method derives
 `vcq:verifiedIssuer` assertions from the authenticated trust members and places them
 in `<https://w3id.org/sparq/vcq#verifiedIssuers>`. `GRAPH ?g` ranges over the
@@ -100,7 +109,9 @@ catalogued combinations prove.
 - `validityTime` (epoch milliseconds) requires `validFrom <= validityTime <= validUntil`.
 - `earliestCreated` (epoch milliseconds) requires the proof configuration's
   `created` instant to be no earlier.
-- `tableRowBounds` gives one row limit per plan node, in plan order; an overflow refuses.
+- `tableRowBounds` gives one row limit per plan node in plan order. The catalogue
+  allow-lists the compiled buckets and exact `rowsPerTable` limit before witness
+  preparation. An intermediate row overflow refuses proving.
 - `openingProfile` selects the lexical opening limits: `solid` (default),
   `long-objects` or `extended`.
 
@@ -119,6 +130,10 @@ instants (`notBefore`, `notAfter`) stay in Unix seconds.
 `prove` returns `{ presentation, result }`. ASK results contain `boolean`; SELECT
 results contain `variables` and ordered `rows` of RDF term strings or `null` for
 unbound positions. Duplicate rows are retained when the query requires them.
+An interpreter capacity failure rejects `prove` with `capacity refusal`.
+Supply `onCapacityDiagnostic` to receive the reason locally. The callback can
+be async and may finish after `prove` rejects. Callback exceptions and promise
+rejections are discarded. Keep its output on the holder's machine.
 `verify` returns `{ verified, released, reason?, report }`. Refusals contain no
 report. Successful reports contain `rule` with the exact query and plan hash,
 `issuers` with the whole trusted public-key set relied on for membership

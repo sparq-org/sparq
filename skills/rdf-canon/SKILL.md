@@ -81,7 +81,27 @@ unchanged.
 These are algorithmic/input bounds, not elapsed-time or process-memory guarantees.
 Tests: `crates/sparq-canon/tests/bounded_canonicalization.rs`.
 
+For Data Integrity inputs use
+`canonicalize_quads_appendix_a_with::<sha2::Sha384>(&quads, Some(&limits))`
+for P-384 or select `sha2::Sha256` for P-256 and Ed25519. Pass `None` for the
+default RDFC work limit. Appendix A escapes U+FFFE and U+FFFF in literal values
+during both blank-node hashing and final serialization. Keep the existing
+quad APIs when reproducing commitments made with the original encoding.
+
+For `ecdsa-sd-2023` and `bbs-2023`, place the credential triples in the default
+graph and call `sparq_canon::issue_quads_appendix_a_with::<sha2::Sha256>(&quads)?`.
+For untrusted graphs, pass explicit work limits with
+`sparq_canon::issue_quads_appendix_a_bounded_with::<sha2::Sha256>(&quads, &limits)?`.
+The map pairs input blank-node labels with `c14nN` identifiers, both without
+the `_:` prefix. Compute a fresh map for each disclosed subset.
+
 ### Text in, text out (`canonicalize_nquads`)
+
+Use `canonicalize_nquads_bounded(input, &limits)` to apply SHA-256 and
+[RDFC-1.0 Appendix A](https://www.w3.org/TR/rdf-canon/#canonical-quads) serialization
+to both blank-node hashing and canonical output. It checks source bytes before
+parsing and caps the number of parsed quads before deduplication. Existing
+entry points keep their historical serialization for stored digests and signatures.
 
 When you already hold serialized RDF — e.g. across a language boundary — skip the
 oxrdf term plumbing: `canonicalize_nquads(&str) -> Result<String, _>` parses an

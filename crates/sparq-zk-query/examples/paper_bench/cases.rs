@@ -59,10 +59,7 @@ enum Kind {
     Scaling {
         closed: bool,
     },
-    Scoped {
-        control: usize,
-        issuer_graph: Option<String>,
-    },
+    Scoped { control: usize },
 }
 
 #[derive(Clone)]
@@ -196,7 +193,7 @@ impl Case {
     }
 
     pub fn scoped_description(&self) -> AnyResult<&'static str> {
-        let Kind::Scoped { control, .. } = self.kind else {
+        let Kind::Scoped { control } = self.kind else {
             return Err("expected an issuer-scoped case".into());
         };
         let (name, ..) = scoped_controls()
@@ -247,7 +244,7 @@ impl Case {
             Kind::Consumer(target) => solid_fixture(target, true),
             Kind::Degree => degree_fixture(&self.id),
             Kind::Scaling { closed } => scaling_fixture(self, *closed),
-            Kind::Scoped { control, .. } => scoped_fixture(self, *control),
+            Kind::Scoped { control } => scoped_fixture(self, *control),
         }
     }
 
@@ -284,7 +281,7 @@ impl Case {
             pattern: *inner,
             base_iri,
         });
-        let result = sparq_engine::query_prepared(&fixture.engine_graph(self)?, &unsliced)?;
+        let result = sparq_engine::query_prepared(&engine_graph(&fixture.credentials)?, &unsliced)?;
         Ok(AnswerCheck::UnorderedSliceSubset(result.rows))
     }
 
@@ -467,7 +464,12 @@ pub(super) fn catalogue(root: &Path, suite: &str) -> AnyResult<Vec<Case>> {
     let package = root.join("js/zk-query");
     let catalogue: Value =
         serde_json::from_slice(&fs::read(package.join("assets/catalogue.json"))?)?;
-    let n0: Vec<Value> = serde_json::from_slice(&fs::read(package.join("test/fixtures/n0.json"))?)?;
+    let fixtures = package.join("test/fixtures");
+    let mut n0: Vec<Value> = serde_json::from_slice(&fs::read(fixtures.join("n0.json"))?)?;
+    n0.push(json!({
+        "name": "released-bindings",
+        "sources": [fs::read_to_string(fixtures.join("released-bindings.nq"))?],
+    }));
     let targets = [
         ("target-insurance-1a", "1a"),
         ("target-insurance-1b", "1b"),
@@ -725,14 +727,22 @@ fn slice_subset(actual: &Answer, expected: &Answer, unsliced: &[Vec<Option<Term>
     })
 }
 
+// The reference dataset always puts issuer assertions in the reserved graph.
+// A query's choice of graph must not move those assertions into its scope.
 fn engine_graph(credentials: &[Credential]) -> AnyResult<Graph> {
     let mut document = String::new();
     for (slot, credential) in credentials.iter().enumerate() {
-        document.push_str(&credential.credential.document);
+        let graph = format!("<urn:spq:oracle:credential:{slot}>");
+        for quad in oxttl::NQuadsParser::new().for_slice(credential.credential.document.as_bytes())
+        {
+            let triple = quad?;
+            document.push_str(&format!("{triple} .\n{triple} {graph} .\n"));
+        }
         let issuer = credential.trust_member()?.issuer;
         document.push_str(&format!(
-            "<urn:spq:oracle:credential:{slot}> <{}> {issuer} .\n",
-            credential::VERIFIED_ISSUER
+            "{graph} <{}> {issuer} <{}> .\n",
+            credential::VERIFIED_ISSUER,
+            credential::VERIFIED_ISSUERS
         ));
     }
     Ok(Graph::load_dataset(&document, "nquads")?)
@@ -1188,28 +1198,19 @@ impl Fixture {
     }
 
     pub fn check_engine(&mut self, case: &Case) -> AnyResult<()> {
-        match case.kind {
-            Kind::N0(..) => {
-                self.expected = Some(engine_answer(&case.query, &self.engine_graph(case)?)?);
-            }
+        let target = match case.kind {
+            Kind::N0(..) => &mut self.expected,
             Kind::Payment | Kind::Scaling { .. } if self.expected.is_some() => {
-                self.engine_answer = Some(engine_answer(&case.query, &self.engine_graph(case)?)?);
+                &mut self.engine_answer
             }
-            Kind::Scoped { .. } => {
-                self.engine_answer = Some(engine_answer(&case.query, &self.engine_graph(case)?)?);
-            }
-            _ => {}
-        }
+            Kind::Scoped { .. } => &mut self.engine_answer,
+            _ => return Ok(()),
+        };
+        *target = Some(engine_answer(
+            &case.query,
+            &engine_graph(&self.credentials)?,
+        )?);
         Ok(())
-    }
-
-    fn engine_graph(&self, case: &Case) -> AnyResult<Graph> {
-        match &case.kind {
-            Kind::Scoped { issuer_graph, .. } => {
-                engine_graph_named(&self.credentials, issuer_graph.as_deref())
-            }
-            _ => engine_graph(&self.credentials),
-        }
     }
 }
 
@@ -1239,9 +1240,7 @@ pub(super) const SCOPED_BOUNDS: Bounds = Bounds {
     rows_per_table: 8,
 };
 
-/// Q1 and its SELECT variant. `issuer_graph` names the reserved graph that holds
-/// the verified-issuer triples; `None` reads them from the default graph, as the
-/// method does at the measured commit.
+/// Q1 variants. An empty graph setting queries the default graph as a control.
 fn scoped_queries(issuer_graph: Option<&str>) -> [(&'static str, String); 3] {
     let p = format!(
         "PREFIX bank: <{BANK}>\nPREFIX vcq: <https://w3id.org/sparq/vcq#>\nPREFIX xsd: <{XSD}>\n"
@@ -1529,10 +1528,7 @@ fn scoped_cases(
                 profile: OpeningProfile::Extended,
                 features: EnvelopeFeatures::default(),
                 catalogue_hash: None,
-                kind: Kind::Scoped {
-                    control: index,
-                    issuer_graph: issuer_graph.map(str::to_owned),
-                },
+                kind: Kind::Scoped { control: index },
             });
         }
     }
@@ -1613,27 +1609,4 @@ fn scoped_fixture(case: &Case, control: usize) -> AnyResult<Fixture> {
         ),
     });
     Ok(fixture)
-}
-
-/// The method's input dataset has the merged claims as the
-/// default graph, each credential also in its own named graph, and the
-/// verified-issuer triples in the default graph or in `issuer_graph`.
-fn engine_graph_named(credentials: &[Credential], issuer_graph: Option<&str>) -> AnyResult<Graph> {
-    let mut document = String::new();
-    for (slot, credential) in credentials.iter().enumerate() {
-        let graph = format!("<urn:spq:oracle:credential:{slot}>");
-        for line in credential.credential.document.lines() {
-            let Some(triple) = line.trim_end().strip_suffix(" .") else {
-                continue;
-            };
-            document.push_str(&format!("{triple} .\n{triple} {graph} .\n"));
-        }
-        let issuer = credential.trust_member()?.issuer;
-        let target = issuer_graph.map_or_else(String::new, |g| format!(" <{g}>"));
-        document.push_str(&format!(
-            "{graph} <{}> {issuer}{target} .\n",
-            credential::VERIFIED_ISSUER
-        ));
-    }
-    Ok(Graph::load_dataset(&document, "nquads")?)
 }

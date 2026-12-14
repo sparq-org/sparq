@@ -48,34 +48,9 @@ use sparq_core::dict::Id;
 use sparq_core::Graph;
 
 /// Cosine similarity of two equal-length vectors, in `[-1, 1]` (0 if either is zero).
-/// Eight independent accumulator lanes so the compiler auto-vectorizes the loop.
+/// Uses the same eight-lane reduction order on SIMD and scalar hosts.
 pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len(), "cosine over mismatched dims");
-    const LANES: usize = 8;
-    let mut dot = [0f32; LANES];
-    let mut na = [0f32; LANES];
-    let mut nb = [0f32; LANES];
-    let chunks = a.len() / LANES;
-    for c in 0..chunks {
-        for l in 0..LANES {
-            let (x, y) = (a[c * LANES + l], b[c * LANES + l]);
-            dot[l] += x * y;
-            na[l] += x * x;
-            nb[l] += y * y;
-        }
-    }
-    for i in chunks * LANES..a.len() {
-        dot[0] += a[i] * b[i];
-        na[0] += a[i] * a[i];
-        nb[0] += b[i] * b[i];
-    }
-    let (dot, na, nb) =
-        (dot.iter().sum::<f32>(), na.iter().sum::<f32>(), nb.iter().sum::<f32>());
-    if na == 0.0 || nb == 0.0 {
-        0.0
-    } else {
-        dot / (na.sqrt() * nb.sqrt())
-    }
+    crate::simd::cosine(a, b)
 }
 
 /// **Exact** top-`k` by cosine similarity: a full scan of the store. The ground-truth
@@ -381,6 +356,7 @@ pub(crate) struct NPoint(pub(crate) Arc<[f32]>);
 
 #[cfg(feature = "approx-ann")]
 impl Point for NPoint {
+    #[inline(always)]
     fn distance(&self, other: &Self) -> f32 {
         // (sq-lfo84) The HNSW build + search call this millions of times — it is the
         // dominant cost of both. Dispatch to the explicit NEON/AVX2 kernel (scalar fallback where

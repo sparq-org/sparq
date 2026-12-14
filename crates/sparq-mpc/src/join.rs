@@ -1021,8 +1021,8 @@ impl HiddenValueJoin {
     /// ## Cost (honest — this is the expensive path)
     ///
     /// `secure_equal_to_bit` is a bit-decomposition + AND-tree of secure
-    /// multiplications ([`crate::compare::COMPARE_BITS`] equalities + `COMPARE_BITS
-    /// − 1` ANDs, each one [`shamir::mul_shares_raw`] + one
+    /// multiplications (one equality per field bit, combined in an AND-tree,
+    /// each gate one [`shamir::mul_shares_raw`] + one
     /// [`crate::shamir::ShamirDealer::degree_reduce`] round), per candidate pair —
     /// **vastly** more multiplication rounds than `batched_join`'s single masked-open
     /// per pair. The reward is the per-pair confidentiality. This is the LAN,
@@ -1038,9 +1038,8 @@ impl HiddenValueJoin {
     ///   match-graph leak `batched_join` has is **eliminated at the decision**.
     /// - **Output: oblivious.** Cardinality bounded to the public `B`, shuffled so
     ///   position→candidate linkage is destroyed (sq-jnkm transform, unchanged).
-    /// - **Operand range.** Both holders' private keys must be `< 2^COMPARE_BITS`
-    ///   (`secure_equal_to_bit` fails closed otherwise so the bit-decomposition is
-    ///   injective and field-equality ⇔ recovered-bit-equality).
+    /// - **Operand range.** Both holders can use any canonical [`Fp`] key,
+    ///   including every output of [`crate::term_encode::encode_term`].
     ///
     /// HONESTY (NOT an overclaim; privacy-claims gate is live, cite sq-qhy4).
     /// Semi-honest, honest-majority ONLY — unchanged from the [`ShamirBackend`] /
@@ -2739,6 +2738,33 @@ mod batched_hidden_value_tests {
         }
     }
 
+    #[test]
+    fn fully_oblivious_join_accepts_high_field_keys() {
+        let boundary = 1 << 60;
+        let max_key = (1 << 61) - 2;
+        let l = [
+            (boundary, vec![lit("L0")]),
+            (max_key, vec![lit("L1")]),
+            (boundary, vec![lit("L2")]),
+            (max_key, vec![lit("L3")]),
+        ];
+        let r = [
+            (boundary, vec![lit("R0")]),
+            (max_key, vec![lit("R1")]),
+            (0, vec![lit("R2")]),
+            (max_key - boundary, vec![lit("R3")]),
+        ];
+        let join = HiddenValueJoin::new(ShamirBackend::new_seeded(3, 0x0BBE).unwrap());
+        let left = positional("L", &["lname"], &l);
+        let right = positional("R", &["rname"], &r);
+        let (result, cost) = join.fully_oblivious_batched_join(&left, &right, 4).unwrap();
+        assert_eq!(cost.bound, 4);
+        assert_eq!(
+            real_multiset(&result),
+            expect_multiset(&plaintext_positional(&l, &r))
+        );
+    }
+
     /// The fully-oblivious join agrees with the leaky-per-pair `batched_join` on the
     /// RESULT multiset (same correctness), differing only in WHAT leaks: the
     /// fully-oblivious path never opens a per-pair match bit. Cross-check across
@@ -3652,13 +3678,10 @@ mod randomness_seam_tests {
     /// re-sharings — and then one shuffle.
     const OUTPUT_STAGE_DRAWS: usize = 98;
 
-    /// The rows are the canonicalised result — unchanged — and the WITNESS draw
-    /// after the run pins the total draw count of the whole join. The witness and
-    /// the modelled costs other than `degree_reductions` were pinned against the
-    /// pre-routing code; the witness was re-captured when the per-element degree
-    /// reduction added its `2t + 1` re-sharings per selected element.
+    /// Pin the canonicalised rows, output-stage costs, and the next dealer draw
+    /// after the full-width equality checks and padded output.
     #[test]
-    fn seeded_fully_oblivious_join_draws_exactly_what_the_dealer_drew_before_the_seam() {
+    fn seeded_fully_oblivious_join_rows_and_draws_are_pinned() {
         let b = ShamirBackend::new_seeded(5, 0x0B16).unwrap();
         let join = HiddenValueJoin::new(b.clone());
         let (l, r) = positional_pair();
@@ -3676,7 +3699,7 @@ mod randomness_seam_tests {
         // One degree reduction per selected element: the tag plus its three limbs,
         // over four slots.
         assert_eq!(cost.degree_reductions, 16);
-        assert_eq!(dealer.draw_fp().value(), 982498321419405726);
+        assert_eq!(dealer.draw_fp().value(), 856546262678734701);
 
         // The public entry point mints its own dealer from the same seeded
         // backend, so it reproduces the same run.
@@ -3686,10 +3709,8 @@ mod randomness_seam_tests {
 
     /// The OUTPUT-STAGE suffix of the fully-oblivious join's seam transcript —
     /// every sharing in consumption order then the shuffled column — folded into
-    /// the order-sensitive fingerprint. Only the suffix: the long prefix is the
-    /// per-pair `secure_equal_to_bit` chain, whose own transcript the `compare` seam
-    /// tests already pin, and which this change does not touch. The suffix pin was
-    /// re-captured when the per-element degree reduction grew the stage's draws.
+    /// the order-sensitive fingerprint. The full-width per-pair equality checks
+    /// consume draws from the same source before this suffix.
     #[test]
     fn seeded_fully_oblivious_output_stage_transcript_is_pinned() {
         use crate::randomness::test_sources::{fingerprint, RecordingSource};
@@ -3713,7 +3734,7 @@ mod randomness_seam_tests {
             ]
             .concat()
         );
-        assert_eq!(fingerprint(suffix), 0xefb1_95a0_08bb_d36e);
+        assert_eq!(fingerprint(suffix), 0x2761_c8ae_530a_0b6b);
     }
 
     /// A source whose `(n, t)` differs from the backend's is refused before the
