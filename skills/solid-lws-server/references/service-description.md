@@ -32,34 +32,41 @@ Solid's two representations are one RDF graph, serialized by the RDF writers.
 The storage root is both `pim:Storage` and `lws:Storage`; `did:service` links
 service nodes with `rdf:type` and `did:serviceEndpoint`. `lws:capability` links
 capability nodes. The extension namespace is `https://jeswr.org/ns/solid-sd#`.
-`describe::extension_context()` returns its inline mappings.
+`describe::extension_context()` returns its inline mappings, and
+`describe::EXTENSION_CONTEXT` names the draft's context IRI. Both modes conform to the
+Solid Storage Service Description draft's SHACL shapes.
 
-The deployed Solid entries are `lws:StorageRoot`, `lws:StorageDescription`,
-`ssd:SolidNotificationService`, and (when mounted) `ssd:SparqlQueryService`.
-The notification entry names the `notify:WebSocketChannel2023` channel type with
-`ssd:channelType`. The original `notificationChannel` array, `channelType`, and
-`subscriptionService` keys remain in compact JSON-LD, whose first context is the
-standard notifications context followed by inline discovery mappings. The graph
-includes `notify:subscription` from the storage root to the subscription service
-and `notify:channelType` from that service to `notify:WebSocketChannel2023`.
-The query entry carries the ACQ profile and is also linked directly with
+The deployed Solid entries are `lws:StorageRoot`, `ssd:SolidNotificationService`,
+and (when mounted) `ssd:SparqlQueryService`. Neither mode lists a
+`StorageDescription` service. An `ssd:SolidNotificationService` entry is identified by
+its endpoint rather than a fragment, so one node is both the `notify:subscription`
+object of the storage root and the `did:service` entry. That node names its channel
+type with `notify:channelType` (`notify:WebSocketChannel2023`) and keeps
+`notify:subscriptionService`. The original `notificationChannel` array, `channelType`,
+and `subscriptionService` keys remain in compact JSON-LD, whose first context is the
+standard notifications context followed by inline discovery mappings.
+The query entry carries the ACQ profile (`conformsTo`) in both modes and is also linked directly with
 `http://www.w3.org/ns/solid/sparql#endpoint`. Root GET/HEAD responses carry that
 same link on allowed and denied reads. Discovery does not inspect resource ACLs.
-Solid advertises `ssd:AccessControl` with `ssd:WAC`, and `ssd:PatchSupport` with
-`ssd:format` nodes: `ssd:source "text/turtle"` and `ssd:patchType "text/n3"`,
-`"application/sparql-update"`, derived from the handler's accepted patch formats.
+Each `ssd:PatchSupport` capability covers one source media type: one `ssd:source`
+and one `ssd:patchType` per accepted patch media type, without parameters, all within
+what `Accept-Patch` announces for that type. Solid advertises `ssd:AccessControl` with
+`ssd:WAC`, and one `ssd:PatchSupport` with `ssd:source "text/turtle"` and
+`ssd:patchType "text/n3"`, `"application/sparql-update"`, derived from the handler's
+accepted patch formats.
 The graph is available as `text/turtle` and `application/ld+json`; Solid mode does
 not serve `application/lws+cid`.
 
-LWS retains its root, authorization server, grants, requests, notifications, type
-index and type search entries, and adds `lws:StorageDescription` pointing at the
-storage URI. With `sparql-endpoint`, `ssd:SparqlQueryService` points to
-`/.lws/sparql`; the endpoint and its entry are absent when the feature is off.
-`conformsTo` names `https://www.w3.org/TR/lws10-core/`. Its first two
-contexts stay CID v1 then LWS v1; the third is an inline extension mapping, with
-no extension context URL to retrieve. `ssd:PatchSupport.mediaType` maps
-`application/json`, `application/ld+json`, and `application/linkset+json` to `["application/json-patch+json"]`. This applies to data documents and
-linksets; containers remain server-managed. The data-document PATCH handler also
+LWS lists its root, authorization server, grants, requests, notifications, type
+index and type search entries; the storage itself is typed `lws:Storage`. With
+`sparql-endpoint`, `ssd:SparqlQueryService` points to `/.lws/sparql`; the endpoint
+and its entry are absent when the feature is off.
+`conformsTo` names `https://www.w3.org/TR/lws10-core/`. Its contexts are CID v1,
+LWS v1, then `https://jeswr.org/ns/solid-sd/context/v1`; every extension key it uses
+is defined there or written as an absolute IRI. Three `ssd:PatchSupport` capabilities
+list `application/json`, `application/ld+json`, and `application/linkset+json` as
+`source`, each with `patchType` `["application/json-patch+json"]`. This applies to
+data documents and linksets; containers remain server-managed. The data-document PATCH handler also
 accepts other media types with a `+json` structured syntax suffix, without listing
 media-type patterns in the catalog.
 `ssd:RecursiveDelete` reflects `DELETE` with `Depth: infinity`.

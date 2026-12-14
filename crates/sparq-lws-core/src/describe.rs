@@ -11,8 +11,14 @@ use serde_json::{json, Map, Value};
 pub const SSD: &str = "https://jeswr.org/ns/solid-sd#";
 /// Access-controlled query discovery relation.
 pub const SPARQL_ENDPOINT: &str = "http://www.w3.org/ns/solid/sparql#endpoint";
+/// JSON-LD context of the draft extension, listed after the CID and LWS contexts.
+pub const EXTENSION_CONTEXT: &str = "https://jeswr.org/ns/solid-sd/context/v1";
+/// Profile of the access-controlled query protocol served by the query endpoint.
+#[cfg(feature = "sparql-endpoint")]
+pub(crate) const ACQ_PROFILE: &str =
+    "https://jeswr.github.io/solid-specs/specs/access-controlled-query/";
 const NOTIFICATIONS_CONTEXT: &str = "https://www.w3.org/ns/solid/notifications-context/v1";
-const NOTIFY: &str = "http://www.w3.org/ns/solid/notifications#";
+pub(crate) const NOTIFY: &str = "http://www.w3.org/ns/solid/notifications#";
 const LWS: &str = "https://www.w3.org/ns/lws#";
 /// LWS Core specification advertised by the storage description.
 pub(crate) const LWS_CORE_SPEC: &str = "https://www.w3.org/TR/lws10-core/";
@@ -81,7 +87,14 @@ impl ServiceCatalog {
             .iter()
             .map(|s| {
                 let mut entry = s.extras.clone();
-                entry.insert("id".into(), json!(format!("{storage}#{}", s.fragment)));
+                // A Solid notification service shares its node with the `notify:subscription`
+                // object: the subscription service IRI, which is also its endpoint.
+                let id = if is_solid_notification(s) {
+                    s.endpoint.clone()
+                } else {
+                    format!("{storage}#{}", s.fragment)
+                };
+                entry.insert("id".into(), json!(id));
                 entry.insert("type".into(), json!(s.type_term));
                 entry.insert("serviceEndpoint".into(), json!(s.endpoint));
                 Value::Object(entry)
@@ -115,14 +128,8 @@ impl ServiceCatalog {
         let channels: Vec<_> = self
             .services
             .iter()
-            .filter(|service| service.type_term == format!("{SSD}SolidNotificationService"))
-            .map(|service| {
-                json!({
-                    "id": service.endpoint,
-                    "channelType": service.extras.get(&format!("{SSD}channelType")),
-                    "subscriptionService": service.endpoint,
-                })
-            })
+            .filter(|service| is_solid_notification(service))
+            .map(|service| json!({"id": service.endpoint, "subscriptionService": service.endpoint}))
             .collect();
         document["notificationChannel"] = json!(channels);
         for service in &self.services {
@@ -168,8 +175,7 @@ impl ServiceCatalog {
         let mut output: Value =
             serde_json::from_str(&output).map_err(|e| ServerError::Storage(e.to_string()))?;
         let mut context = solid_context();
-        // The first remote context already defines these protected terms. Keep its
-        // definitions intact, and avoid aliasing the extension's channelType to notify's.
+        // The first remote context already defines these protected terms; keep its definitions.
         for term in ["id", "type", "channelType", "feature"] {
             context
                 .as_object_mut()
@@ -198,11 +204,8 @@ pub fn extension_context() -> Value {
         "ODRLGrants",
         "WebSocketSubscription",
         "SseSubscription",
-        "channelType",
-        "feature",
         "roomTemplate",
         "retention",
-        "format",
         "source",
         "patchType",
         "model",
@@ -210,6 +213,13 @@ pub fn extension_context() -> Value {
         "target",
     ] {
         context.insert(term.into(), json!(format!("{SSD}{term}")));
+    }
+    // Notification terms are reused from Solid Notifications, not minted in the extension.
+    for term in ["channelType", "feature"] {
+        context.insert(
+            term.into(),
+            json!({"@id": format!("{NOTIFY}{term}"), "@type": "@vocab"}),
+        );
     }
     context.insert(
         "profile".into(),
@@ -254,15 +264,6 @@ fn solid_context() -> Value {
     let mut context = local_context();
     let c = context.as_object_mut().expect("object context");
     c.insert(
-        "channelType".into(),
-        json!({"@id": format!("{NOTIFY}channelType"), "@type": "@vocab"}),
-    );
-    c.insert(
-        "feature".into(),
-        json!({"@id": format!("{NOTIFY}feature"), "@type": "@vocab"}),
-    );
-    c.insert("ssdChannelType".into(), json!(format!("{SSD}channelType")));
-    c.insert(
         "notificationChannel".into(),
         json!({"@id": format!("{NOTIFY}subscription"), "@type": "@id", "@container": "@set"}),
     );
@@ -287,6 +288,21 @@ pub(crate) fn capability(type_term: &str, extras: Value) -> Capability {
         type_term: type_term.into(),
         extras: extras.as_object().cloned().unwrap_or_default(),
     }
+}
+
+/// One `ssd:PatchSupport` per source media type, listing the patch media types it accepts.
+pub(crate) fn patch_support<'a>(
+    source: &str,
+    patch_types: impl IntoIterator<Item = &'a str>,
+) -> Capability {
+    capability(
+        &format!("{SSD}PatchSupport"),
+        json!({"source": source, "patchType": patch_types.into_iter().collect::<Vec<_>>()}),
+    )
+}
+
+fn is_solid_notification(service: &ServiceEntry) -> bool {
+    service.type_term == format!("{SSD}SolidNotificationService")
 }
 
 // Applied outside authentication, so root discovery is identical on allowed and denied reads.

@@ -3,7 +3,7 @@
 Build the native server with `--features crdt-sync`. This default-off feature
 mounts the same Yjs service in both modes; the native container image enables it.
 It is independent of the RDF CRDT capability crates. A mounted service advertises
-`https://jeswr.org/ns/solid-sd#CrdtSyncService`, with `profile` pointing to
+`https://jeswr.org/ns/solid-sd#CrdtSyncService`, with `dcterms:conformsTo` naming
 `https://jeswr.org/ns/solid-sd#y-protocol-v1`, its ticket URL as `serviceEndpoint`
 and its socket template as `roomTemplate`.
 
