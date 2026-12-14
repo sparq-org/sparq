@@ -821,8 +821,9 @@ conditions:
 
 The first two conditions are steps 4 and 5 of Convert Payload (#msec("sec-conversion")),
 so a credential of this member passes those steps whichever of its quads a computation
-reads. The third keeps every quad that a comparison of values can admit inside the key
-class of the comparison: a literal of class `0x7F` has a value and no place in the order
+reads. The third keeps every quad that a comparison with a constant of class `0x01` or
+`0x08`, the classes of an interval (@sec-mrk-partial), can admit inside the class of that
+comparison: a literal of class `0x7F` has a value and no place in the order
 of keys, and a literal of class `0x02` has a place outside class `0x01` while the
 operators of #cite("SPARQL12-QUERY") compare its value with the values of that class, so
 a range over an interval of class `0x01` would leave out a quad whose object the

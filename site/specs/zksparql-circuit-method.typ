@@ -658,6 +658,8 @@ circuit reads from a credential.
 
 Table 7: capacities of the opening profiles. In every profile a datatype IRI has the
 capacity 41, a literal that is read as a value 32, a creation time 32 and a language tag 1.
+Under `indexed` and `indexed-presence`, an `xsd:string` literal that is read as a value has
+the object capacity.
 
 === Generator release and plan hash <sec-circ-backends>
 
@@ -1013,7 +1015,7 @@ an ordinary filter node is built from variables, constants, the six comparison
 operators, `&&`, `||`, `!` and `IN`, so that its value on a row depends on that row
 alone. The release classifies the nodes of the lowered plan, which the plan hash covers.
 It gives arithmetic, `EXISTS` and aggregates nodes of other kinds, as well as a join when
-the limit per table of an input or of its output is above 4, and a property path that it
+`tableRowBounds` gives an input or its output a limit above 4, and a property path that it
 does not lower to scans and joins.
 
 #rid("CIRC-38")
@@ -1081,7 +1083,8 @@ For an entry with the indexed member, the conditions C3, C4, C5, C9 and C10 of
 #rref("CIRC-26") #strong[MUST] read as follows for a plan that opens scans; the other
 conditions stay as they are.
 
-/ C3: The bytes of a lexical form of an opened quad beyond its length are 0. For a slot at
+/ C3: The bytes beyond its length of every lexical form that the circuit reads, those of
+  the creation time and the verification method included, are 0. For a slot at
   or above $n$, the quad count, every run length and every range start are 0, and its
   other values enter no table and no check. Opened quads, paths and
   positions beyond the length of a run, or beyond the quads that a path-opened scan
