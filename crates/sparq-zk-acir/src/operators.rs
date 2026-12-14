@@ -164,7 +164,16 @@ fn check_indices(
         let first = if set {
             // All hits have the same identity. The reverse hit must be
             // the earliest one and supplies the remaining payload.
-            c.range(c.mul(row.live, c.sub(position, source)), n.ilog2() + 1);
+            // Every source lies in [0, n]: an inactive output row fixes
+            // it to n, and the hit count below forces each live output row's
+            // source to equal some candidate position. So position - source
+            // lies in (-n, n), and any width w with n < 2^w far below the
+            // field order separates its signs. Widths under eight use the
+            // byte-wide table bb already builds instead of a table of their own.
+            c.range(
+                c.mul(row.live, c.sub(position, source)),
+                (n.ilog2() + 1).max(8),
+            );
             c.mul(row.live, c.eq(position, source))
         } else {
             c.implies(row.live, source, position);
@@ -795,7 +804,7 @@ fn compare(c: &Circuit, op: Compare, a: TermWire, b: TermWire, live: W) -> Resul
                 }
                 c.forbid(enabled, prefix);
             }
-            let lt = |x: W, y: W| c.lt(x, y, 248);
+            let lt = |x: W, y: W| c.lt(x, y, Circuit::KEY_BITS);
             (
                 c.or(value, class(6)),
                 match op {
@@ -1120,9 +1129,9 @@ impl Context<'_> {
                 }
                 Kind::Min | Kind::Max => {
                     let lt = if a.kind == Kind::Min {
-                        c.lt(t[4], value[4], 248)
+                        c.lt(t[4], value[4], Circuit::KEY_BITS)
                     } else {
-                        c.lt(value[4], t[4], 248)
+                        c.lt(value[4], t[4], Circuit::KEY_BITS)
                     };
                     let tie = c.mul(c.eq(t[4], value[4]), c.field_lt(t[2], value[2]));
                     let best = c.or(c.not(value[0]), c.or(lt, tie));

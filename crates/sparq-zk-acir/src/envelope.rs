@@ -192,9 +192,9 @@ impl Slot<'_> {
                 self.reads.check(c, value, self.active, self.plan)?;
                 c.implies(self.active, value[3], c.constant(3));
                 let outside = if start {
-                    c.lt(now, value[4], 248)
+                    c.lt(now, value[4], Circuit::KEY_BITS)
                 } else {
-                    c.lt(value[4], now, 248)
+                    c.lt(value[4], now, Circuit::KEY_BITS)
                 };
                 c.forbid(self.active, outside);
                 if c.val(value[0]) == ONE {
@@ -218,7 +218,10 @@ impl Slot<'_> {
         }
         if features.freshness {
             c.implies(self.active, created[3], c.constant(3));
-            c.forbid(self.active, c.lt(created[4], time(p[16]), 248));
+            c.forbid(
+                self.active,
+                c.lt(created[4], time(p[16]), Circuit::KEY_BITS),
+            );
         }
         Ok(())
     }

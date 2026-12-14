@@ -396,6 +396,13 @@ impl Circuit {
     pub fn is(&self, x: W, n: u32) -> W {
         self.eq(x, self.constant(n))
     }
+    /// The width for comparing scalar keys, which lie below 2^248. `lt` is
+    /// exact for any width that bounds both operands while 2^(n + 1) stays
+    /// below the field order, so every width from 248 to 252 orders keys
+    /// alike. bb splits wide range checks into fourteen-bit limbs plus a
+    /// remainder limb; at 252 there is no remainder, so the comparison needs
+    /// no range table of its own, with the same number of limbs as at 248.
+    pub const KEY_BITS: u32 = 252;
     /// Both operands are already n-bit integers. A single borrow bit
     /// makes the difference fit in n bits, without field wraparound.
     pub fn lt(&self, x: W, y: W, n: u32) -> W {

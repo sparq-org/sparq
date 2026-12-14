@@ -74,7 +74,10 @@ fn number(c: &Circuit, t: &Text, numeric: W, decimal: W) -> Result<W, Error> {
     if c.val(fraction) > Fr::from(18) {
         return Err(Error::Capacity("ACIR decimal fractional digits".into()));
     }
-    c.range(c.linear(&[(-ONE, fraction)], Fr::from(18)), 5);
+    // The fraction count is a nonnegative integer below the frame length,
+    // so 18 - fraction below 2^8 bounds it by 18 just as five bits would;
+    // the byte-wide table is already present.
+    c.range(c.linear(&[(-ONE, fraction)], Fr::from(18)), 8);
     let scale = c.linear(
         &(0..=18)
             .map(|i| (Fr::from(10u64.pow(18 - i)), c.is(fraction, i)))
@@ -89,12 +92,18 @@ fn number(c: &Circuit, t: &Text, numeric: W, decimal: W) -> Result<W, Error> {
     ))
 }
 
+// The calendar divides integers below 2^14 (four-digit years, and month
+// offsets far below that) by at most 400. Every bound below is checked in
+// fourteen bits, the width bb already tabulates for wider range checks, so
+// no further range table is needed: a quotient and remainder below 2^14
+// with r <= n - 1 give n * q + r without wraparound, which fixes both.
 fn div(c: &Circuit, x: W, n: u32) -> (W, W) {
+    assert!((2..=400).contains(&n));
     let q = c.input(c.word(x) / (n as u128));
-    c.range(q, 16);
+    c.range(q, 14);
     let r = c.linear(&[(ONE, x), (-Fr::from(n), q)], ZERO);
-    c.range(r, 10);
-    c.range(c.linear(&[(-ONE, r)], Fr::from(n - 1)), 10);
+    c.range(r, 14);
+    c.range(c.linear(&[(-ONE, r)], Fr::from(n - 1)), 14);
     (q, r)
 }
 
@@ -151,7 +160,10 @@ fn calendar(c: &Circuit, t: &Text, date: W, time: W) -> W {
         c.mul(months[1], leap),
     );
     c.forbid(enabled, c.is(day, 0));
-    c.range(c.sub(max, day), 5);
+    // Day and max are two-digit integers, so max - day below 2^8 (the
+    // byte-wide table already present) is as strong as below 2^5: a day past
+    // max wraps to a field element far above either bound.
+    c.range(c.sub(max, day), 8);
     let y = c.sub(year, c.add(months[0], months[1]));
     let mp = c.linear(
         &[
@@ -177,7 +189,9 @@ fn calendar(c: &Circuit, t: &Text, date: W, time: W) -> W {
     );
     let (hour, min, sec) = (pair(11), pair(14), pair(17));
     for (v, limit) in [(hour, 23), (min, 59), (sec, 59)] {
-        c.range(c.linear(&[(-ONE, v)], Fr::from(limit)), 6);
+        // Two-digit values: limit - v below 2^8 bounds v by limit just as
+        // six bits would, with the byte-wide table already present.
+        c.range(c.linear(&[(-ONE, v)], Fr::from(limit)), 8);
     }
     let millis = c.linear(
         &[
@@ -443,6 +457,44 @@ mod tests {
         assert_eq!(key("-3"), key("-3.0"));
         assert_ne!(key("1.25"), key("12.5"));
         assert_ne!(key("1.25"), key("-1.25"));
+    }
+
+    #[test]
+    fn the_calendar_admits_exactly_the_valid_fields() {
+        for (lex, valid) in [
+            ("2024-02-29", true),
+            ("2000-02-29", true),
+            ("2100-02-28", true),
+            ("9999-12-31", true),
+            ("0001-01-01", true),
+            ("2023-02-29", false),
+            ("1900-02-29", false),
+            ("2024-04-31", false),
+            ("2024-13-01", false),
+            ("2024-00-10", false),
+            ("2024-01-00", false),
+            ("0000-01-01", false),
+            ("2024-01-01T23:59:59Z", true),
+            ("2024-01-01T00:00:00Z", true),
+            ("2024-01-01T24:00:00Z", false),
+            ("2024-01-01T23:60:00Z", false),
+            ("2024-01-01T23:59:60Z", false),
+        ] {
+            let c = Circuit::default();
+            let t = term::text(&c, lex.as_bytes(), 32);
+            let time = lex.len() == 20;
+            let key = calendar(&c, &t, c.bit(!time), c.bit(time));
+            assert_eq!(c.check().is_ok(), valid, "{lex}");
+            if valid {
+                let ty = if time { "dateTime" } else { "date" };
+                let lit = Literal::new_typed_literal(
+                    lex,
+                    oxrdf::NamedNode::new_unchecked(format!("{}{ty}", term::XSD)),
+                );
+                let cell = sparq_merkle_suite::poseidon::term_cell(&lit.into(), 0).unwrap();
+                assert_eq!(c.val(key), cell.key, "{lex}");
+            }
+        }
     }
 
     #[test]
