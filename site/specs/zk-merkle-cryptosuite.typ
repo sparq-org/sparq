@@ -1754,8 +1754,9 @@ place where the code differs from this draft as an implementation task, named by
 requirement identifiers of this document. The change under review for the indexed member
 computes its comparison keys with the legacy timezone reading, which #rref("MRK-11")
 reserves for two older identifiers, and refuses to issue a credential with a literal on
-which the two readings give different keys. Its keys therefore agree with the reading of
-#rref("MRK-11") on every credential that it issues.
+which the two readings give different keys. The keys of the quads of every credential
+that it issues therefore agree with the reading of #rref("MRK-11"); the key of the
+`created` value of the proof configuration still takes the legacy reading.
 
 = Appendix C: Requirement index <sec-mrk-req-index>
 

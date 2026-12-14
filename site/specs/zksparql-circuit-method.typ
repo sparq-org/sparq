@@ -1114,13 +1114,13 @@ conditions stay as they are.
 
 C5 meets #mrk("MRK-35") by admitting one credential of each issuer. For a plan that opens
 scans, `Prove` #strong[MUST] refuse when two credentials have one issuer, and when a
-literal that a selector with an object or an interval reads, the neighbours of its range
-included, is outside the classes that the circuit reads as values. Those are the
-`xsd:string` literals with a lexical form of at most the object capacity of Table 7, and
-the literals whose comparison key has the class `0x01`, `0x03`, `0x05` or `0x08`
-#cite("ZK-MERKLE-CRYPTOSUITE") with a lexical form of at most 32 bytes, which admits every
-built-in datatype derived from `xsd:integer`. These cases belong to the closed list of #rref("CIRC-6"). A filter reads
-the literals of opened quads as it reads those of a whole opening. For such a plan, step 3
+literal of an opened quad that an ordinary filter reads as a value is outside the classes
+that the circuit reads as values. Those are the `xsd:string` literals with a lexical form
+of at most the object capacity of Table 7, and the literals whose comparison key has the
+class `0x01`, `0x03`, `0x05` or `0x08` #cite("ZK-MERKLE-CRYPTOSUITE") with a lexical form
+of at most 32 bytes. These cases belong to the closed list of #rref("CIRC-6"). A selector
+reads the literals of a run and of its neighbours through the key check over the object
+capacity of Table 7. For such a plan, step 3
 of `Prove` evaluates the plan over the opened tables for the cases of #rref("CIRC-6") and
 the table limits, and over the input dataset of all quads for the answer. C4 with
 #mrk("MRK-58") gives steps 4 to 6 of Convert Payload on the issuer's word (A6,
