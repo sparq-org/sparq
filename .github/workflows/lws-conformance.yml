@@ -65,7 +65,7 @@ jobs:
       LWS_BLOB_TEST_SECRET_KEY: local-contract-password
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           key: lws-blob-object
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -152,7 +152,7 @@ jobs:
           distribution: temurin
           java-version: "21"
           cache: maven
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           key: lws-conformance
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -211,7 +211,7 @@ jobs:
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: "10.0.x"
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           key: lws-conformance
           save-if: ${{ github.ref == 'refs/heads/main' }}
