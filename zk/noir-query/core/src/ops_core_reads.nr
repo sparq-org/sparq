@@ -226,33 +226,21 @@ fn unchecked_out_of_profile_comparisons_ignore_key_payload() {
         }
     }
 }
-fn date_constant() -> crate::table::TermCell {
-    crate::table::TermCell {bound:true,kind:3,enc:11,key_class:8,
-        key:8*0x1000000000000000000000000000000000000000000000000000000000000+0x100000000000000000000000000000000000000000000,
-        dt:crate::suite_constants::DT_DATE,lang:0,scope:0}
-}
-fn date_time_cell(key_class:u8) -> crate::table::TermCell {
-    crate::table::TermCell {bound:true,kind:3,enc:13,key_class,
-        key:key_class as Field*0x1000000000000000000000000000000000000000000000000000000000000,
-        dt:crate::suite_constants::DT_DATETIME,lang:0,scope:0}
-}
-// Only ordering against a date constant can skip the dateTime key check.
 #[test]
-fn unchecked_other_temporal_cells_never_compare_with_a_date() {
-    let step=|op:u8,a:u32,b:u32,parameter:u32,comparison:u8| crate::ops_core_expr::Step {op,a,b,parameter,comparison};
-    let mut table=input();
-    table.rows[0][0]=date_time_cell(0);
-    for comparison in [1,2,3,4] {
-        let compared=crate::ops_core_expr::evaluate(table,[date_constant()],[step(0,0,0,0,0),step(1,0,0,0,0),step(2,0,1,0,comparison)]);
-        assert(!compared[0].value & compared[0].is_error);
+fn profiled_temporal_reads_report_mixed_ordering_errors() {
+    let step=|op:u8,a:u32,b:u32,comparison:u8| crate::ops_core_expr::Step {op,a,b,parameter:0,comparison};
+    let profile=crate::ops_core_suite::READ_DATE+crate::ops_core_suite::READ_DATETIME;
+    for time in [false,true] {
+        let raw=epoch(time,true);
+        let other=cell(epoch(!time,true));
+        let table=Table {rows:[[cell(raw)]],len:1};
+        check_profiled(table,[[raw]],[0],[profile],[other]);
+        for comparison in [1,2,3,4] {
+            let compared=crate::ops_core_expr::evaluate(table,[other],
+                [step(0,0,0,0),step(1,0,0,0),step(2,0,1,comparison)])[0];
+            assert(!compared.value & compared.is_error);
+        }
     }
-}
-#[test(should_fail_with="mixed temporal datatypes not yet supported")]
-fn unchecked_zoned_date_times_are_refused_against_a_date() {
-    let step=|op:u8,a:u32,b:u32,parameter:u32,comparison:u8| crate::ops_core_expr::Step {op,a,b,parameter,comparison};
-    let mut table=input();
-    table.rows[0][0]=date_time_cell(3);
-    let _=crate::ops_core_expr::evaluate(table,[date_constant()],[step(0,0,0,0,0),step(1,0,0,0,0),step(2,0,1,0,4)]);
 }
 
 // Both epoch spellings have a zero time word before biasing. Changing the

@@ -753,7 +753,6 @@ fn compare(c: &Circuit, op: Compare, a: TermWire, b: TermWire, live: W) -> Resul
         let num = c.mul(enabled, c.is(t[3], 1));
         let x = c.mul(num, c.linear(&[(ONE, t[4])], -scalar::bias()));
         scalar::magnitude(c, x)?;
-        // Ordering a mixed temporal pair must refuse even under OR.
         let literal = c.mul(enabled, c.is(t[1], 3));
         let mut admitted = c.sum([1, 3, 5, 6, 7, 8].map(|k| c.is(t[3], k)));
         if op == Compare::Equal {
@@ -772,12 +771,7 @@ fn compare(c: &Circuit, op: Compare, a: TermWire, b: TermWire, live: W) -> Resul
             );
         }
     }
-    if op != Compare::Equal {
-        let temporal = |t: TermWire| c.add(c.is(t[3], 3), c.is(t[3], 8));
-        let both = c.mul(enabled, c.mul(temporal(a), temporal(b)));
-        c.implies(both, a[3], b[3]);
-        c.implies(both, a[5], b[5]);
-    }
+    // A date and a dateTime have different classes, so their ordering is undefined.
     let class = |n| c.mul(c.is(a[3], n), c.is(b[3], n));
     let value = c.sum([class(1), class(3), class(5), class(8)]);
     let (defined, yes) = match op {
@@ -1260,7 +1254,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_temporal_equality_is_false_and_ordering_is_refused() {
+    fn mixed_temporal_equality_is_false_and_ordering_is_an_expression_error() {
         let c = Circuit::default();
         let value = |text: &str, datatype: oxrdf::NamedNodeRef<'_>| {
             let literal = oxrdf::Literal::new_typed_literal(text, datatype);
@@ -1275,10 +1269,18 @@ mod tests {
         assert_eq!(c.val(same.yes), ONE);
         let different = compare(&c, Compare::Equal, date, time, c.one()).unwrap();
         assert_eq!(c.val(different.no), ONE);
-        compare(&c, Compare::Less, date, time, c.zero()).unwrap();
+        for (left, right) in [(date, time), (time, date)] {
+            for op in [
+                Compare::Less,
+                Compare::LessOrEqual,
+                Compare::Greater,
+                Compare::GreaterOrEqual,
+            ] {
+                let result = compare(&c, op, left, right, c.one()).unwrap();
+                assert_eq!((c.val(result.yes), c.val(result.no)), (ZERO, ZERO));
+            }
+        }
         c.check().unwrap();
-        compare(&c, Compare::Less, date, time, c.one()).unwrap();
-        assert!(c.check().is_err());
     }
 
     #[test]

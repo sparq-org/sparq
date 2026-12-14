@@ -273,14 +273,15 @@ neither the mask nor the program.
 
 Only ordering against constants can narrow a variable's datatype profile.
 Integer or decimal constants require checks for both numeric datatypes.
-Date, dateTime, boolean and plain-string constants each require their own
-datatype. Equality and IN require the full profile even when the other operand
+Date and dateTime constants require checks for both temporal datatypes.
+Boolean and plain-string constants each require their own datatype.
+Equality and IN require the full profile even when the other operand
 is constant. The read site checks each typed key against its lexical form,
 including for date compared with dateTime. Plain strings can use authenticated
-identity when every use permits it. Ordering a string
-against a number produces an expression error, so FILTER drops the row even
-under negation and BIND leaves its variable unbound. Ordering date against
-dateTime remains a named profile limit (`mixed temporal datatypes`). Private
+identity when every use permits it. Ordering a string against a number or
+a date against a dateTime produces an expression error. FILTER drops the row
+even under negation and BIND leaves its variable unbound. Comparing dateTime
+values with and without a timezone still exceeds the profile. Private
 reads still require a supported opening or an exact public parameter match.
 
 For the closed-world integration, `credential::assemble_dataset` takes complete

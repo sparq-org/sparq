@@ -269,7 +269,7 @@ pub global READ_DATE:u32=8;
 pub global READ_DATETIME:u32=16;
 pub global READ_BOOLEAN:u32=32;
 pub global READ_ALL:u32=63;
-/// A constant ordering comparison can omit checks for incomparable datatypes.
+/// Ordering against a temporal constant checks both date and dateTime keys.
 /// Equality and membership require all typed keys, even across families, since
 /// the lexical form determines whether a literal is ill-typed. Plain strings
 /// can use authenticated identity at identity-only sites. Unsupported private

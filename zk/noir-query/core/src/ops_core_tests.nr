@@ -508,11 +508,13 @@ fn expression_date_and_datetime_equality_is_false() {
     let result=mixed_string_equality(date,time);
     assert(!result.value & !result.is_error);
 }
-#[test(should_fail_with="mixed temporal datatypes not yet supported")]
-fn expression_refuses_mixed_temporal_datatypes() {
-    let a=expression_cell(3,1,1);
-    let mut b=expression_cell(8,1,2);b.dt=2;
-    expression_compare_case(a,b,1);
+#[test]
+fn expression_mixed_temporal_ordering_preserves_error_under_negation() {
+    let mut date=expression_cell(8,1,1);date.dt=crate::suite_constants::DT_DATE;
+    let mut time=expression_cell(3,1,2);time.dt=crate::suite_constants::DT_DATETIME;
+    let result=crate::ops_core_expr::evaluate(Table {rows:[[date]],len:1},[time],
+        [expr_step(0,0,0,0,0),expr_step(1,0,0,0,0),expr_step(2,0,1,0,1),expr_step(5,2,2,0,0)])[0];
+    assert(!result.value & result.is_error);
 }
 #[test(should_fail)]
 fn expression_refuses_language_tagged_string_ordering() {

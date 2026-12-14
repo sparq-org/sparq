@@ -76,6 +76,8 @@ Equality compares compatible values, including promoted numbers. Well-typed lite
 from disjoint supported families compare false, including a language string against
 a plain string or number. For two distinct literal terms, an ill-typed literal or
 an unsupported datatype causes an expression error in FILTER, IN and released expressions.
+Ordering an `xsd:date` against an `xsd:dateTime` produces an expression error
+in either direction. Negating the comparison preserves that error.
 Credential evidence follows presented credentials. Holder slots use the plan's credential capacity.
 Leave both evidence lists empty when presenting no credentials.
 Leave status lists empty when status is disabled.

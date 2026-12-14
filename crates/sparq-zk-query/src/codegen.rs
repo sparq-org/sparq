@@ -527,12 +527,8 @@ fn constant_profile(parameter: Option<&Parameter>) -> u32 {
     };
     match ConstantClass::of(term) {
         ConstantClass::Numeric => 2 | 4,
-        // Temporal constants admit their own datatype. The comparator never orders date
-        // against dateTime (a type error or a refusal, pinned by the Noir test
-        // `unchecked_other_temporal_cells_never_compare_with_a_date`), so the other
-        // temporal type needs no key check.
-        ConstantClass::Date => 8,
-        ConstantClass::DateTime => 16,
+        // Check both temporal keys before evaluating a mixed pair as an expression error.
+        ConstantClass::Date | ConstantClass::DateTime => 8 | 16,
         ConstantClass::Boolean => 32,
         ConstantClass::String => READ_STRING,
         ConstantClass::NonLiteral | ConstantClass::OtherLiteral => READ_ALL,
@@ -718,6 +714,26 @@ fn expression(
 #[cfg(test)]
 mod read_profile_tests {
     use super::*;
+
+    #[test]
+    fn ordering_against_either_temporal_constant_checks_both_keys() {
+        use oxrdf::{vocab::xsd, Literal};
+
+        for (lexical, datatype) in [
+            ("1970-01-01", xsd::DATE),
+            ("1970-01-01T00:00:00Z", xsd::DATE_TIME),
+        ] {
+            let parameters = [Parameter::Term(
+                Literal::new_typed_literal(lexical, datatype).into(),
+            )];
+            let variable = Expr::Term(Slot::Variable(0));
+            let constant = Expr::Term(Slot::Parameter(0));
+            let order = Expr::Compare(Compare::Less, Box::new(variable), Box::new(constant));
+            let mut profiles = BTreeMap::new();
+            read_profiles(&order, &parameters, &mut profiles);
+            assert_eq!(profiles[&0], 8 | 16);
+        }
+    }
 
     #[test]
     fn only_ordering_can_narrow_a_constant_comparison() {

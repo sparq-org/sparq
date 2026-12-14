@@ -104,6 +104,25 @@ fn literal_filter_equality_matches_generated_noir() {
 }
 
 #[test]
+fn mixed_temporal_ordering_in_a_filter_is_an_expression_error() {
+    let date = typed("1970-01-01", "date");
+    let time = typed("1970-01-01T00:00:00Z", "dateTime");
+    for (object, constant) in [(&date, &time), (&time, &date)] {
+        for (condition, expected) in [
+            (format!("?x < {constant}"), false),
+            (format!("!(?x < {constant})"), false),
+            (format!("?x < {constant} || ?x = ?x"), true),
+        ] {
+            let query = format!("ASK {{ ?s <urn:p> ?x FILTER({condition}) }}");
+            let f = with_object(&query, object);
+            assert_eq!(f.trace.result, ResultValue::Ask(expected), "{query}");
+            let solved = emit(&f.plan, Some(f.input())).unwrap();
+            assert_eq!(solved.artifact, emit(&f.plan, None).unwrap().artifact);
+        }
+    }
+}
+
+#[test]
 fn released_distinct_covers_each_binding_in_both_directions() {
     let mut f = with_object("SELECT DISTINCT ?x { VALUES ?x { 1 1 2 } }", "<urn:o>");
     let result = f.plan.result_node() as usize;

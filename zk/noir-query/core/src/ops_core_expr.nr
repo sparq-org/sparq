@@ -177,7 +177,7 @@ fn compare(op: u8, a: Value, b: Value, membership: bool) -> (Lane<bool>, bool) {
                 & ((a.lang == 0) | (a.dt == DT_STRING)) & ((b.lang == 0) | (b.dt == DT_STRING))), "language-tagged string ordering not yet supported");
             let temporal_a = (a.key_class == 3) | (a.key_class == 4) | (a.key_class == 8);
             let temporal_b = (b.key_class == 3) | (b.key_class == 4) | (b.key_class == 8);
-            assert((op == 0) | !(temporal_a & temporal_b) | (a.dt == b.dt), "mixed temporal datatypes not yet supported");
+            // DATE and DATETIME use separate scalar tags. Ordering across them is an expression error.
             assert(!(temporal_a & temporal_b) | (a.dt != b.dt) | (a.key_class == b.key_class), "mixed timezone comparison not yet supported");
         }
         let string_pair = is_string(a) & is_string(b);

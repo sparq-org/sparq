@@ -620,13 +620,17 @@ fn negated_literal_comparisons_check_cross_family_openings() {
                 .find(|s| s.starts_with("closed_reads_"))
                 .unwrap();
             let typed = "key=[8,128,";
+            let (_, rows) = read.split_once(" = [[{").unwrap();
+            let (first, _) = rows.split_once('}').unwrap();
+            assert!(first.contains("bound=true") && first.contains("kind=3"));
             let none = "key=[0,0,";
-            let changed = if expected {
-                read.replacen(typed, none, 1)
+            let (from, to) = if expected {
+                (typed, none)
             } else {
-                read.replacen(none, typed, 1)
+                (none, typed)
             };
-            assert_ne!(changed, read);
+            assert!(first.contains(from), "{query} {value}");
+            let changed = read.replacen(first, &first.replacen(from, to, 1), 1);
             let wrong = witness.replacen(read, &changed, 1);
             let error =
                 execute_bounded(&gate, root, &package.name, &wrong, "wrong_class").unwrap_err();

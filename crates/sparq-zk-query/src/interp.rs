@@ -605,13 +605,6 @@ fn compare<const RELEASED: bool>(op: Compare, a: Value, b: Value) -> Result<Valu
     }
     if a.kind == 3 && b.kind == 3 {
         if op != Compare::Equal
-            && matches!(a.key_class, 3 | 4 | 8)
-            && matches!(b.key_class, 3 | 4 | 8)
-            && a.dt != b.dt
-        {
-            return Err(Error::Unsupported("mixed temporal datatypes".into()));
-        }
-        if op != Compare::Equal
             && ((string_cell(a) && string_cell(b) && (!plain_string(a) || !plain_string(b)))
                 || (RELEASED
                     && a.dt == *LANGUAGE_STRING_DATATYPE

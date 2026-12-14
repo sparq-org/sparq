@@ -1110,6 +1110,66 @@ fn request_values_use_exact_verifier_encoded_keys_without_private_openings() {
 }
 
 #[test]
+fn authenticated_mixed_temporal_ordering_preserves_expression_errors() {
+    let Some(gate) = support::gate(
+        "authenticated_mixed_temporal_ordering_preserves_expression_errors",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 4,
+        rows_per_table: 2,
+    };
+    let date = r#""1970-01-01"^^<http://www.w3.org/2001/XMLSchema#date>"#;
+    let time = r#""1970-01-01T00:00:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTime>"#;
+    for (object, comparison) in [
+        (time, format!("?x < {date}")),
+        (date, format!("{time} > ?x")),
+    ] {
+        let query = format!("ASK {{ ?s <urn:p> ?x FILTER(!({comparison})) }}");
+        let source = format!("<urn:s> <urn:p> {object} .");
+        let plan = lower(&query, bounds).unwrap();
+        let credential = authenticated::sign(&source, 0);
+        let cells = [credential.cells(0).unwrap()];
+        let trace = evaluate(&plan, &cells, &SuiteEncoder).unwrap();
+        assert_eq!(
+            trace.result,
+            sparq_zk_query::interp::ResultValue::Ask(false)
+        );
+        let input = prover_toml_authenticated(
+            &plan,
+            &[credential],
+            &trace,
+            [7; 32],
+            [3; 32],
+            authenticated::issuer_root(),
+        )
+        .unwrap();
+        let package = sparq_zk_query::codegen::generate_suite_fixture(&plan).unwrap();
+        let workspace = fixture_support::Workspace::new(&package);
+        let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+        let mut changed = parse(&input);
+        driver
+            .execute(&render(&changed), "temporal_honest")
+            .unwrap();
+        let (_, rows) = changed
+            .iter_mut()
+            .find(|(name, _)| name.starts_with("reads_"))
+            .unwrap();
+        let opening = &mut rows[0][0];
+        assert_eq!(opening["bound"], json!(true));
+        assert_eq!(opening["key"][0], json!(if object == date { 8 } else { 3 }));
+        opening["key"] = json!(vec![0; 31]);
+        assert!(driver
+            .execute(&render(&changed), "temporal_changed")
+            .is_err());
+    }
+    support::complete(gate);
+}
+
+#[test]
 #[ignore = "requires the pinned native query toolchain"]
 fn authenticated_temporal_ranges_use_the_checked_scalar_payload() {
     let Some(gate) = support::gate(
