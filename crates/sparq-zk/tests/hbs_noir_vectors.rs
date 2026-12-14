@@ -52,7 +52,7 @@ fn render() -> String {
          // Do not edit: run that test with SPARQ_HBS_REGENERATE=1.\n\
          use crate::hbs::{HbsPublicKey, HbsSignature};\n\n",
     );
-    // Suite parameters (w = 4, height 20), four populated one-time keys.
+    // Suite parameters (w = 2, height 20), four populated one-time keys.
     let mut suite = SecretKey::generate(
         Params::SUITE,
         Fr::from(0x5eed_0001u64),

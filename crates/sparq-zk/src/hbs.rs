@@ -102,8 +102,10 @@ pub struct Params {
 }
 
 impl Params {
-    /// The configuration the query suite uses: `w = 4`, height 20.
-    pub const SUITE: Params = Params { w: 4, height: 20 };
+    /// The configuration the query suite uses: `w = 2`, height 20. In a
+    /// circuit every chain costs its worst case `2^w - 1` hashes, so a smaller
+    /// width is cheaper to verify there despite the longer signature.
+    pub const SUITE: Params = Params { w: 2, height: 20 };
 
     fn check(self) -> Result<Self, HbsError> {
         if matches!(self.w, 1 | 2 | 4 | 8) && (1..=24).contains(&self.height) {
@@ -440,7 +442,7 @@ mod tests {
             (p(1).chains(), p(2).chains(), p(4).chains(), p(8).chains()),
             (262, 132, 67, 34)
         );
-        assert_eq!(Params::SUITE.checksum_digits(), 3);
+        assert_eq!(Params::SUITE.checksum_digits(), 5);
         assert!(SecretKey::generate(Params { w: 3, height: 4 }, Fr::from(1u64), 1, 1).is_err());
         assert!(SecretKey::generate(SMALL, Fr::from(1u64), 1, 4).is_err());
     }
@@ -454,12 +456,13 @@ mod tests {
 
     #[test]
     fn digits_carry_the_checksum() {
-        let a = digits(Params::SUITE, Fr::zero());
+        let w4 = Params { w: 4, height: 20 };
+        let a = digits(w4, Fr::zero());
         assert_eq!(a.len(), 67);
         assert!(a[..64].iter().all(|d| *d == 0));
         // 64 * 15 = 960 = 0x3c0, little-endian nibbles.
         assert_eq!(&a[64..], &[0, 0xc, 0x3]);
-        let top = digits(Params::SUITE, -Fr::from(1u64));
+        let top = digits(w4, -Fr::from(1u64));
         assert!(top[63] <= 3, "canonical top digit");
     }
 

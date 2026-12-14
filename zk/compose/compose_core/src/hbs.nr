@@ -32,11 +32,13 @@ pub global D_LEAF: Field = 0x82;
 pub global D_INTR: Field = 0x83;
 global TWO_128: Field = 0x100000000000000000000000000000000;
 
-/// The suite parameter set: W = 4, 64 message digits, 3 checksum digits.
-pub global SUITE_W: u32 = 4;
-pub global SUITE_MESSAGE_DIGITS: u32 = 64;
-pub global SUITE_CHECKSUM_DIGITS: u32 = 3;
-pub global SUITE_CHAINS: u32 = 67;
+/// The suite parameter set: W = 2, 127 message digits, 5 checksum digits.
+/// Every chain costs its static worst case (2^W - 1 hashes), so W = 2 is
+/// cheaper in the circuit than W = 4 despite the longer signature.
+pub global SUITE_W: u32 = 2;
+pub global SUITE_MESSAGE_DIGITS: u32 = 127;
+pub global SUITE_CHECKSUM_DIGITS: u32 = 5;
+pub global SUITE_CHAINS: u32 = 132;
 pub global SUITE_HEIGHT: u32 = 20;
 
 pub struct HbsPublicKey {
@@ -147,7 +149,7 @@ pub fn lms_verify<let W: u32, let MD: u32, let CD: u32, let P: u32, let H: u32>(
     assert(lms_root::<W, MD, CD, P, H>(pk.id, sig, message) == pk.root, "hash-based issuer signature");
 }
 
-/// The suite instance (W = 4, height 20).
+/// The suite instance (W = 2, height 20).
 pub fn suite_verify(pk: HbsPublicKey, sig: SuiteSignature, message: Field) {
     lms_verify::<SUITE_W, SUITE_MESSAGE_DIGITS, SUITE_CHECKSUM_DIGITS, SUITE_CHAINS, SUITE_HEIGHT>(pk, sig, message);
 }
@@ -175,7 +177,7 @@ fn rejects_another_message() {
 #[test(should_fail_with = "hash-based issuer signature")]
 fn rejects_a_changed_chain_value() {
     let mut sig = v::suite_signature_0();
-    sig.y[66] = sig.y[66] + 1;
+    sig.y[131] = sig.y[131] + 1;
     suite_verify(v::SUITE_KEY, sig, v::SUITE_MESSAGE_0);
 }
 #[test(should_fail_with = "hash-based issuer signature")]
