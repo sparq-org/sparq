@@ -1289,7 +1289,7 @@ guest program of this revision.
 Issuer attribution. The query runs over the default graph of the input dataset, the union
 of the credential graphs (@sec-zkvm-dataset). A solution therefore attests that each
 matched triple comes from a credential of an accepted issuer: under listed keys, an issuer
-of the authorization table; under open issuers, an issuer whose record the result reveals.
+of the authorization table; under open issuers, an issuer whose record the statement reveals.
 Which accepted issuer signed a given triple stays open. G7 binds one triple per credential:
 the `cred:issuer` value of its credential node is the issuer of its row. Any other triple
 with the predicate `cred:issuer` is content that its issuer chose, so when two or more
