@@ -402,6 +402,14 @@ fn document_structure_is_checked_on_the_signed_canonical_bytes() {
             "embedded proofs are not admitted",
         ),
         (
+            signed(document(
+                "urn:vc:a",
+                ISSUER_A,
+                "<urn:other> <https://w3id.org/sparq/vcq#verifiedIssuer> <urn:issuer> .\n",
+            )),
+            "verifiedIssuer is reserved for the verifier",
+        ),
+        (
             signed(document("urn:vc:a", ISSUER_A, &document("urn:vc:b", ISSUER_A, ""))),
             "document must have exactly one VerifiableCredential node",
         ),
@@ -478,6 +486,10 @@ fn unknown_duplicate_and_missing_proof_options_reject() {
         (
             option(format!("_:proof <{SEC}proofPurpose> <{SEC}authentication> .\n")),
             "duplicate proof configuration predicate",
+        ),
+        (
+            config(VM_A).replace("_:proof", "<urn:proof>"),
+            "proof configuration subject must be a blank node",
         ),
         (without_method, "proof configuration is missing a required field"),
         (

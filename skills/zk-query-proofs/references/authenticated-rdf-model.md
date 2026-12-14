@@ -1,7 +1,9 @@
 # Issuer-authenticated RDF: native V5 model
 
-**Native model.** A separately pinned optional guest and a low-level
-host API run it unchanged; at source `42d13fed` that guest was built and
+**Native model.** The existing guest pin predates the checks for a blank
+proof subject and the reserved issuer predicate. To enforce those checks in a
+receipt, build and independently pin a guest from the updated source.
+At source `42d13fed` the optional guest was built and
 executed directly, without proving (see the
 [V5 guest reference](authenticated-rdf-guest.md)). A separate
 [vcq adapter](vcq-authenticated-rdf-adapter.md) has passed a scoped native gate
@@ -36,18 +38,21 @@ must decompress and must not have small order.
 
 `Witness` holds only `PrivateCredentials`: 1–4 `SignedCredential { document,
 proof_config, signature }` values and a salt. It has no separately supplied query
-dataset. Byte and statement bounds (`MAX_*` constants) reject before parsing.
+dataset. `authenticated_rdf::check_rdf_sizes` checks the count and the byte
+and statement bounds (`MAX_*` constants) before parsing. The same check applies
+to selective disclosure. Each suite checks its own proof bytes.
 `MAX_WITNESS_BYTES` is the separate V5 guest's raw input bound over the SDK
 encoding of a whole witness; the model's own checks never read it.
 
 For each credential, the model parses both N-Quads inputs. It admits only the
 default graph and rejects triple terms and directional literals. The RDFC suites
-canonicalize both inputs with bounded RDFC-1.0/SHA-256. Signature input uses
+canonicalize both inputs with bounded RDFC-1.0/SHA-256. The disclosure adapters
+share the per-input limits in `authenticated_rdf::RDFC_LIMITS`. Signature input uses
 Appendix A, which escapes U+FFFE and U+FFFF in literals during blank-node
 hashing and serialization. The Merkle suite
 canonicalizes the proof configuration and checks the document in leaf order.
 
-- **Proof configuration.** One proof node carries exactly:
+- **Proof configuration.** One blank node is the subject of every proof triple and carries exactly
   - `rdf:type sec:DataIntegrityProof`;
   - `sec:cryptosuite` matching the policy, typed `sec:cryptosuiteString`, including
     `eddsa-rdfc-2022`, `ecdsa-rdfc-2019` and `eddsa-sha256-merkle-2026`;
@@ -57,7 +62,7 @@ canonicalizes the proof configuration and checks the document in leaf order.
 
   Any other option rejects, including challenge, expiration, `previousProof` and
   `proofValue`.
-- **Document.** It has no `sec:proof` or `sec:proofValue`, exactly one
+- **Document.** It has no `sec:proof`, `sec:proofValue` or `vcq:verifiedIssuer` predicate, exactly one
   `VerifiableCredential` node, and exactly one IRI issuer.
 - **Authorization.** The table must contain the verification method, and the
   document issuer must equal that entry's pinned issuer.

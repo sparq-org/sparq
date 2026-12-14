@@ -2,10 +2,10 @@
 <!-- internal-stub -->
 
 Opt-in, unpublished Rust backend for authenticated query plans. Research grade and externally unaudited.
-Use `sparq_zk_acir::compiler(work, crs)?` with a private working directory and a local CRS cache.
-Prepare a fresh key with pinned `bb`. Use `Compiler::verify_with_issuer_decision` for [open issuers](../../skills/zk-query-proofs/references/query-method-contracts.md#issuer-policy) and `Compiler::verify` otherwise. Paired runs also need pinned `nargo`.
+Use `sparq_zk_acir::compiler(work, crs)?` with a private directory and a local CRS cache. Prepare a key with pinned `bb`. Use `Compiler::verify_with_issuer_decision` for [open issuers](../../skills/zk-query-proofs/references/query-method-contracts.md#issuer-policy) and `Compiler::verify` otherwise. Paired runs also need pinned `nargo`.
 Propagate `Unsupported` and `Capacity` outside the [direct profile](../../research/zk-direct-acir.md#limits-and-evidence). Named refusals cover issuer-scoped holder binding, status `allowMissing`, an explicit `statusSize` of integer `1`, open validity intervals and credential graph label release.
-`emit` checks subject and predicate IRI byte lengths against the plan's resource limit and applies `EnvelopeWitness::check_slots`. Empty presentations require empty evidence.
+`emit` checks distinct signed messages in holder order for active slots, IRI length limits for subjects and predicates and `EnvelopeWitness::check_slots`. Empty presentations require empty evidence.
+Well-typed literals from disjoint supported families compare unequal. Ordering a date against a dateTime gives an expression error. Distinct literal terms give an expression error if either is ill-typed or has an unsupported datatype. Direct ACIR refuses ill-typed private literals at admission. Keyless literal variables need an exact public parameter match.
 Use `xsd:dateTime` for optional creation metadata. Validity needs both signed endpoints. For status, use the signed revocation row, the exact string `"0"` as index and canonical field words. Malformed or nonzero signed indices return `Invalid("ACIR status index")`. Omit `statusSize` on the checked entry. Leave status evidence empty when disabled.
 Include computed SUM and AVG literals in the [result vocabulary](../../skills/zk-query-proofs/references/query-method-contracts.md#result-vocabulary).
 

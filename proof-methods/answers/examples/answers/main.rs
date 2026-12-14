@@ -91,7 +91,7 @@ fn main() {
                                 &encoded,
                                 &verifier(&Store::default()),
                             ) {
-                                Ok(_) => "accepted".into(),
+                                Ok(checked) => format!("accepted {:?}", checked.result_kind),
                                 Err(e) => format!("refused {e:?}"),
                             };
                             let learned = match method.declaration().disclosure {

@@ -302,6 +302,21 @@ fn released_order_matches_the_engine_sequence() {
 }
 
 #[test]
+fn released_language_comparisons_bind_true_for_negated_unequal_terms() {
+    for expr in fixture::LANGUAGE_FILTERS {
+        let query = format!("SELECT ?x ({expr} AS ?ok) WHERE {{ VALUES ?x {{ 'a'@en }} }}");
+        let (plan, mut answer) = release(&query, "");
+        assert_eq!(plan.result_schema().variables.len(), 1);
+        assert_eq!(rows(&mut answer)[0][1], Some(Literal::from(true).into()));
+        rows(&mut answer)[0][1] = None;
+        assert_eq!(
+            answer.encode_for_plan(&plan),
+            Err(Error::Invalid("released expression".into()))
+        );
+    }
+}
+
+#[test]
 fn released_language_equality_binds_false_and_preserves_unbound_errors() {
     for expression in ["?k = 'a'@en", "'a'@en = ?k", "?k IN ('a'@en, 'z'@fr)"] {
         let query = format!("SELECT ?k ({expression} AS ?same) WHERE {{ VALUES ?k {{ 'b'@en 'a'@fr 'a'@en UNDEF }} }}");

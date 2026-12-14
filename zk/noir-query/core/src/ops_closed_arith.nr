@@ -51,7 +51,7 @@ fn evaluate_rows<let R:u32,let V:u32,let P:u32,let E:u32>(input:Table<R,V>,param
     let mut output=[Boolean{value:false,is_error:true};R];
     for r in 0..R {if r<input.len {
         let mut values=[(crate::expr_core::lane(crate::expr_core::zero_numeric()),true);E];
-        let mut resource=[false;E];
+        let mut nonnumeric=[false;E];
         for s in 0..E {
             let step=steps[s];
             if step.op<=1 {
@@ -63,20 +63,19 @@ fn evaluate_rows<let R:u32,let V:u32,let P:u32,let E:u32>(input:Table<R,V>,param
                     c=parameters[step.parameter];
                 }
                 values[s]=integer(c);
-                resource[s]=c.bound & ((c.kind==1)|(c.kind==2));
-                if ((s==left)|(s==right)) & (op==crate::expr_compare::EQ) {
-                    assert(!(c.bound & (c.kind==3) & (c.dt==crate::suite_constants::DT_LANGSTRING)),
-                           "language-tagged arithmetic equality");
-                }
+                let other_literal = (c.dt == crate::suite_constants::DT_LANGSTRING)
+                    | (c.dt == crate::suite_constants::DT_STRING)
+                    | (c.key_class == 3) | (c.key_class == 4) | (c.key_class == 5) | (c.key_class == 8);
+                nonnumeric[s] = c.bound & ((c.kind == 1) | (c.kind == 2) | ((c.kind == 3) & other_literal));
             }
             else {assert((step.a<s)&(step.b<s),"integer topology");let a=values[step.a];let b=values[step.b];
                 if step.op==2 {values[s]=add(a,b);}else if step.op==3 {values[s]=subtract(a,b);}else {assert(step.op==4,"integer opcode");values[s]=multiply(a,b);}}
         }
         assert((left<E)&(right<E),"integer roots");
         let numeric=compare(values[left],values[right],op);
-        // Only a raw IRI or blank node opposite a successful numeric result
-        // gets RDF term equality. Arithmetic never propagates a resource tag.
-        let unlike=(resource[left] & !values[right].1) | (resource[right] & !values[left].1);
+        // Only raw supported terms can compare unequal to a successful number.
+        // Failed arithmetic and unbound operands still propagate errors.
+        let unlike=(nonnumeric[left] & !values[right].1) | (nonnumeric[right] & !values[left].1);
         output[r]=if (op==crate::expr_compare::EQ) & unlike {
             Boolean{value:false,is_error:false}
         } else {numeric};
@@ -131,13 +130,14 @@ fn resource(kind:u8)->TermCell {
     c
 }
 
-#[test(should_fail_with="language-tagged arithmetic equality")]
-fn language_tagged_equality_refuses() {
+#[test]
+fn language_tagged_equality_is_false() {
     let mut c=crate::table::unbound();
     c.bound=true;
     c.kind=3;
     c.dt=crate::suite_constants::DT_LANGSTRING;
-    let _eq=compare_term(int_operand(),c,crate::expr_compare::EQ);
+    let eq=compare_term(int_operand(),c,crate::expr_compare::EQ);
+    assert(!eq.value & !eq.is_error);
 }
 
 #[test]
