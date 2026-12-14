@@ -71,7 +71,7 @@ The `geof::*` / `geof::lex::*` plain-Rust API and the R-tree `GeoIndex`
   `GeoError::Unsupported` (`bd list -l area:sparq-geo`).
 - **CRS handling** — CRS84 and EPSG:4326 normalise axis order. Other CRSs stay verbatim.
   Pure Rust reprojection uses a curated table (`reproject`) or filtered EPSG lookup
-  (`epsg_full`). [Registry compatibility](../../skills/geosparql/SKILL.md) applies.
+  (`epsg_full`). Both preserve the [legacy datum conversion](../../skills/geosparql/SKILL.md).
 - **RDFS/OWL entailment + query rewrite** — GeoSPARQL ontology entailment uses the
   generic `sparq-reason` closure. The **opt-in `geosparql_rewrite` feature** enables
   topology patterns such as `?f geo:sfWithin ?region` to match asserted and derived
@@ -100,7 +100,7 @@ pairs (bounded by vertex arc spacing; uncommon for typical GeoSPARQL geometries)
 area/length/perimeter functions use one local equirectangular frame; undefined
 dimensions are errors, and `geof:centroid` preserves the input CRS. `geof:simplify`
 uses coordinate-space Douglas–Peucker, retains input vertices, and preserves CRS. sq-lsp7k.18 / sq-lsp7k.23. Line/polygon
-set-subtraction is rolled in-crate over `i_overlay`; a `LineString` difference is proposed
+clipping keeps the original grid for intersection and difference. A line difference is proposed
 upstream to [georust/geo](https://github.com/georust/geo) (bead `sq-fxv3`).
 
 ## 📚 Learn more

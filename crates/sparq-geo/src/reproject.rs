@@ -363,6 +363,59 @@ fn registry_source(def: &str, src: Proj) -> Result<(Proj, Option<Proj>), proj4rs
     Ok((Proj::from_proj_string(&inverse)?, datum))
 }
 
+/// proj4rs 0.3 reduces a seven-zero Helmert to three zeros, then treats
+/// GRS80 and WGS84 as identical. Preserve the Cartesian conversion that
+/// 0.1 performed for these definitions, even with no translation or rotation.
+fn zero_helmert_frames(def: &str) -> Result<Option<(Proj, Proj)>, proj4rs::errors::Error> {
+    let mut params = def.split_ascii_whitespace();
+    if !params.clone().any(|p| p == "+towgs84=0,0,0,0,0,0,0") {
+        return Ok(None);
+    }
+    let source = match params.find(|p| p.starts_with("+ellps=")) {
+        Some("+ellps=GRS80") => "+proj=geocent +ellps=GRS80",
+        Some("+ellps=WGS84") => "+proj=geocent +ellps=WGS84",
+        // Other ellipsoids still trigger the ordinary datum conversion.
+        _ => return Ok(None),
+    };
+    Ok(Some((
+        Proj::from_proj_string(source)?,
+        Proj::from_proj_string("+proj=geocent +datum=WGS84")?,
+    )))
+}
+
+/// The registry's admitted LAEA definitions are polar WGS84. Compute the
+/// coefficients of the proj4rs 0.1 inverse authalic series once per geometry.
+#[cfg(feature = "epsg_full")]
+fn polar_laea_latitude(src: &Proj) -> Option<impl Fn(f64, f64) -> f64 + '_> {
+    if src.projname() != "laea" || src.latitude_of_origin().abs() != std::f64::consts::FRAC_PI_2 {
+        return None;
+    }
+    let (a, b) = src.ellipse_parameters();
+    if a == b {
+        return None;
+    }
+    let inv_a = a.recip();
+    let e2 = (a * a - b * b) / (a * a);
+    let e = e2.sqrt();
+    let qp = (1.0 - e2) * (1.0 / (1.0 - e * e) - (0.5 / e) * ((1.0 - e) / (1.0 + e)).ln());
+    let e4 = e2 * e2;
+    let e6 = e4 * e2;
+    let c2 = e2 * (1.0 / 3.0) + e4 * (31.0 / 180.0) + e6 * (517.0 / 5040.0);
+    let c4 = e4 * (23.0 / 360.0) + e6 * (251.0 / 3780.0);
+    let c6 = e6 * (761.0 / 45360.0);
+    Some(move |x: f64, y: f64| {
+        // Recover authalic latitude directly from the projected radius.
+        let x = (x * src.to_meter() - src.false_easting()) * inv_a;
+        let y = (y * src.to_meter() - src.false_northing()) * inv_a;
+        let radius_sq = x * x + y * y;
+        if radius_sq == 0.0 {
+            return src.latitude_of_origin();
+        }
+        let beta = (src.latitude_of_origin().signum() * (1.0 - radius_sq / qp)).asin();
+        beta + c2 * (2.0 * beta).sin() + c4 * (4.0 * beta).sin() + c6 * (6.0 * beta).sin()
+    })
+}
+
 /// Reprojects a geometry into CRS84 (WGS84 long/lat degrees).
 ///
 /// CRS84 / EPSG:4326 inputs are returned as-is (re-tagged CRS84 —
@@ -400,14 +453,24 @@ pub fn to_crs84(g: &GeoGeometry) -> Result<GeoGeometry, GeoError> {
     let src = Proj::from_proj_string(&def).map_err(definition_error)?;
     #[cfg(feature = "epsg_full")]
     let (src, datum) = registry_source(&def, src).map_err(definition_error)?;
-    let dst = Proj::from_proj_string("+proj=longlat +datum=WGS84 +no_defs")
+    #[cfg(feature = "epsg_full")]
+    let laea_latitude = polar_laea_latitude(&src);
+    // In 0.1 the null grid disabled datum conversion. An ellipsoid-only
+    // target keeps Web Mercator's spherical inverse free of a Cartesian pass.
+    let target = if def.split_ascii_whitespace().any(|p| p == "+nadgrids=@null") {
+        "+proj=longlat +ellps=WGS84 +no_defs"
+    } else {
+        "+proj=longlat +datum=WGS84 +no_defs"
+    };
+    let dst = Proj::from_proj_string(target)
         .map_err(|e| GeoError::Parse(format!("proj4 WGS84 definition: {e}")))?;
+    let frames = zero_helmert_frames(&def).map_err(definition_error)?;
     let src_axis = geographic_axis_order(epsg);
 
     // proj4rs transforms in place; failures (e.g. coordinates outside the
     // projection's domain) abort the whole geometry.
-    let transform = |source: &Proj, p: &mut (f64, f64, f64)| {
-        proj4rs::transform::transform(source, &dst, p).map_err(|e| {
+    let transform = |source: &Proj, target: &Proj, p: &mut (f64, f64, f64)| {
+        proj4rs::transform::transform(source, target, p).map_err(|e| {
             GeoError::Unsupported(format!("EPSG:{epsg} -> CRS84 transform failed: {e}"))
         })
     };
@@ -421,10 +484,21 @@ pub fn to_crs84(g: &GeoGeometry) -> Result<GeoGeometry, GeoError> {
             None => (c.x, c.y),
         };
         let mut p = (x, y, 0.0);
-        transform(&src, &mut p)?;
+        if let Some((source_xyz, wgs84_xyz)) = &frames {
+            transform(&src, source_xyz, &mut p)?;
+            transform(wgs84_xyz, &dst, &mut p)?;
+        } else {
+            transform(&src, &dst, &mut p)?;
+            // Polar LAEA is already on WGS84, so the inverse above does
+            // no datum shift. Keep its longitude and restore the old latitude.
+            #[cfg(feature = "epsg_full")]
+            if let Some(latitude) = &laea_latitude {
+                p.1 = latitude(x, y);
+            }
+        }
         #[cfg(feature = "epsg_full")]
         if let Some(datum) = &datum {
-            transform(datum, &mut p)?;
+            transform(datum, &dst, &mut p)?;
         }
         // Geographic outputs are radians in proj convention.
         Ok(Coord { x: p.0.to_degrees(), y: p.1.to_degrees() })

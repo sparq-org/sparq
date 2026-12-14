@@ -708,9 +708,7 @@ fn boundary_geometry(g: &Geometry<f64>) -> Result<Geometry<f64>, GeoError> {
 // roll-your-own pieces (see AGENTS.md "Upstream blockers"):
 //
 //   * line ∩ polygon / line − polygon — a robustly-noded polyline clip via
-//     `i_overlay`'s string-line overlay (`FloatClip::clip_by`). This is the
-//     SAME overlay engine `geo 0.33` itself uses for polygon overlay, exposed
-//     for the open-path (string) case `geo` does not re-export. `invert=false`
+//     `i_overlay`'s string-line overlay with a fixed grid. `invert=false`
 //     keeps the in-polygon portions (intersection); `invert=true` keeps the
 //     out-of-polygon portions (difference).
 //   * line − line / line ∆ line — `i_overlay`'s string overlay clips lines
@@ -729,8 +727,10 @@ use geo::CoordinatePosition;
 use geo_types::Line;
 
 use i_overlay::core::fill_rule::FillRule;
-use i_overlay::float::clip::FloatClip;
+use i_overlay::i_float::float::{number::FloatNumber, rect::FloatRect};
+use i_overlay::i_float::int::point::IntPoint;
 use i_overlay::string::clip::ClipRule;
+use i_overlay::string::overlay::StringOverlay;
 
 /// The topological dimension of a geometry: 0 = point(s), 1 = curve(s),
 /// 2 = surface(s). `None` for an empty geometry or a heterogeneous
@@ -873,8 +873,8 @@ fn intersection_geometry(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<Geometr
         // Line ∩ line.
         (Some(1), Some(1)) => Ok(line_line_intersection(a, b)),
         // Line ∩ polygon (clip the line to the polygon).
-        (Some(1), Some(2)) => Ok(intersect_line_with_polygon(a, &polygonal(b).unwrap())),
-        (Some(2), Some(1)) => Ok(intersect_line_with_polygon(b, &polygonal(a).unwrap())),
+        (Some(1), Some(2)) => intersect_line_with_polygon(a, &polygonal(b).unwrap()),
+        (Some(2), Some(1)) => intersect_line_with_polygon(b, &polygonal(a).unwrap()),
         _ => Err(GeoError::Unsupported(format!(
             "geof:intersection does not support {} ∩ {}",
             wkt_type_name(a),
@@ -945,10 +945,13 @@ fn point_on_linestring(c: Coord<f64>, ls: &LineString<f64>) -> bool {
 /// used for line − polygon. Returns a (MULTI)LINESTRING, or — when the line
 /// only touches the polygon at isolated points (which `i_overlay` drops as
 /// zero-length pieces) — a MULTIPOINT of those touch points.
-fn intersect_line_with_polygon(line: &Geometry<f64>, poly: &MultiPolygon<f64>) -> Geometry<f64> {
-    let pieces = clip_line_by_polygon(line, poly, false, true);
+fn intersect_line_with_polygon(
+    line: &Geometry<f64>,
+    poly: &MultiPolygon<f64>,
+) -> Result<Geometry<f64>, GeoError> {
+    let pieces = clip_line_by_polygon(line, poly, false, true)?;
     if !pieces.is_empty() {
-        return collect_lines(pieces);
+        return Ok(collect_lines(pieces));
     }
     // No 1-D overlap: the line may still graze the polygon at isolated vertices.
     // `i_overlay` drops these zero-length pieces, so recover them directly as a
@@ -961,7 +964,7 @@ fn intersect_line_with_polygon(line: &Geometry<f64>, poly: &MultiPolygon<f64>) -
             }
         }
     }
-    collect_points(touch_points)
+    Ok(collect_points(touch_points))
 }
 
 /// The parameter t∈[0,1] of `c` along `seg` (projection onto the longer axis;
@@ -1026,17 +1029,24 @@ fn ring_to_contour(ring: &LineString<f64>) -> Vec<[f64; 2]> {
     coords.iter().map(|c| [c.x, c.y]).collect()
 }
 
-/// A multipolygon as `i_overlay` "shapes" (each shape: outer contour + hole
-/// contours).
-fn polygon_to_shapes(poly: &MultiPolygon<f64>) -> Vec<Vec<Vec<[f64; 2]>>> {
-    poly.0
-        .iter()
-        .map(|p| {
-            std::iter::once(ring_to_contour(p.exterior()))
-                .chain(p.interiors().iter().map(ring_to_contour))
-                .collect()
-        })
-        .collect()
+/// Match i_overlay 7's grid for a single path and the entire polygon. Version
+/// 9 changed both the exponent rounding and the order of operations for the
+/// midpoint. Even the latter can move a cut across a polygon edge.
+fn clip_grid(bounds: FloatRect<f64>) -> Result<([f64; 2], f64), GeoError> {
+    let half_width = bounds.width() * 0.5;
+    let half_height = bounds.height() * 0.5;
+    let center = [bounds.min_x + half_width, bounds.min_y + half_height];
+    let radius = half_width.max(half_height);
+    if radius == 0.0 {
+        return Ok((center, 1.0));
+    }
+    let scale = 2.0_f64.powi(29 - FloatNumber::log2(radius) as i32);
+    if !scale.is_finite() {
+        return Err(GeoError::Unsupported(
+            "line clipping scale is out of range".into(),
+        ));
+    }
+    Ok((center, scale))
 }
 
 /// Clip the 1-D operand `line` by `poly` with `i_overlay`'s robustly-noded
@@ -1051,8 +1061,13 @@ fn clip_line_by_polygon(
     poly: &MultiPolygon<f64>,
     invert: bool,
     boundary_included: bool,
-) -> Vec<LineString<f64>> {
-    let shapes = polygon_to_shapes(poly);
+) -> Result<Vec<LineString<f64>>, GeoError> {
+    let contours: Vec<_> = poly
+        .iter()
+        .flat_map(|p| std::iter::once(p.exterior()).chain(p.interiors()))
+        .map(ring_to_contour)
+        .collect();
+    let vertices: usize = contours.iter().map(Vec::len).sum();
     // Even-odd fill is winding-direction-insensitive and resolves holes
     // correctly regardless of how the WKT oriented the rings (verified by
     // spike); the positive/negative rules are NOT — do not use them.
@@ -1063,14 +1078,34 @@ fn clip_line_by_polygon(
             continue;
         }
         let path: Vec<[f64; 2]> = ls.0.iter().map(|c| [c.x, c.y]).collect();
-        for piece in path.clip_by(&shapes, FillRule::EvenOdd, rule) {
+        let bounds = FloatRect::with_iter(path.iter().chain(contours.iter().flatten()))
+            .map_err(|e| GeoError::Unsupported(format!("line clipping bounds: {e}")))?
+            .unwrap_or_else(FloatRect::zero);
+        let ([cx, cy], scale) = clip_grid(bounds)?;
+        // The old grid uses up to 30 magnitude bits. Use the wider engine
+        // so rounded endpoints fit comfortably within its coordinate range.
+        let snap = |v: f64| (v + 0.5_f64.copysign(v)) as i64;
+        let to_grid =
+            |&[x, y]: &[f64; 2]| IntPoint::new(snap((x - cx) * scale), snap((y - cy) * scale));
+        let from_grid = |p: IntPoint<i64>| Coord {
+            x: p.x as f64 / scale + cx,
+            y: p.y as f64 / scale + cy,
+        };
+        let mut overlay = StringOverlay::new(vertices + path.len());
+        for contour in &contours {
+            overlay.add_shape_contour_iter(contour.iter().map(to_grid));
+        }
+        for segment in path.windows(2) {
+            overlay.add_string_line([to_grid(&segment[0]), to_grid(&segment[1])]);
+        }
+        for piece in overlay.clip_string_lines(FillRule::EvenOdd, rule) {
             if piece.len() < 2 {
                 continue;
             }
-            out.push(LineString(piece.into_iter().map(|p| Coord { x: p[0], y: p[1] }).collect()));
+            out.push(LineString(piece.into_iter().map(from_grid).collect()));
         }
     }
-    out
+    Ok(out)
 }
 
 /// `a − b` for two 1-D operands (line − line): the portions of `a` not
@@ -1213,7 +1248,7 @@ fn difference_geometry(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<Geometry<
         // complement of line∩polygon (verified).
         (Some(1), Some(2)) => {
             let poly = polygonal(b).unwrap();
-            Ok(collect_lines(clip_line_by_polygon(a, &poly, true, true)))
+            Ok(collect_lines(clip_line_by_polygon(a, &poly, true, true)?))
         }
         // Polygon − (line | point): removing a measure-zero set leaves the
         // surface unchanged.
