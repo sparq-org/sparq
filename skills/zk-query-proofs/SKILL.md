@@ -129,7 +129,8 @@ SELECT release encoding and ORDER BY are outside that fragment.
 For [CONSTRUCT in native Noir](references/query-method-contracts.md#construct-graphs),
 use `QueryForm::Construct`, `ResultContract::GraphRdfc10` and a holder-approved
 `BucketPolicy`. The research-grade, externally unaudited compiler returns
-`Answer::Construct { ntriples }` as canonical `resultGraph` text. When building a
+`Answer::Construct { ntriples }` as canonical `resultGraph` text. RDFC-1.0 Appendix A
+uses the same escapes for blank-node hashing and output. When building a
 witness directly, call `trace.release(&plan, &vocabulary, &SuiteEncoder)?` first.
 
 For SELECT, use `Plan::released_variables()` for answer columns and

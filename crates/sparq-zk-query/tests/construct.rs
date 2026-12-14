@@ -117,9 +117,75 @@ fn graph_answer_has_one_canonical_spelling_and_three_columns() {
 }
 
 #[test]
+fn appendix_a_literal_bytes_are_required_even_without_blank_nodes() {
+    for (raw, escape) in [("\u{fffe}", r"\uFFFE"), ("\u{ffff}", r"\uFFFF")] {
+        let query = format!(r#"CONSTRUCT {{ <urn:s> <urn:p> "{escape}" }} WHERE {{}}"#);
+        let plan = lower(&query, B).unwrap();
+        let mut trace = evaluate(&plan, &[], &SuiteEncoder).unwrap();
+        let graph = |value| Answer::Construct {
+            ntriples: format!("<urn:s> <urn:p> \"{value}\" .\n"),
+        };
+        assert_eq!(
+            trace.release(&plan, &[], &SuiteEncoder).unwrap(),
+            graph(escape)
+        );
+        assert_eq!(
+            graph(escape).encode_for_plan(&plan).unwrap(),
+            trace.witness_result(&plan).unwrap()
+        );
+        assert_eq!(
+            graph(raw).encode_for_plan(&plan).unwrap_err(),
+            Error::Invalid("noncanonical CONSTRUCT answer".into())
+        );
+    }
+}
+
+#[test]
+fn appendix_a_escapes_determine_graph_bytes_and_private_blank_labels() {
+    for escape in [r"\uFFFE", r"\uFFFF"] {
+        let query = format!(
+            r#"CONSTRUCT {{ <urn:vc> <urn:claim> _:x, _:y .
+                _:x <urn:p> "1" . _:y <urn:p> "{escape}" }} WHERE {{}}"#
+        );
+        // Hashing the raw characters reverses the order of x and y.
+        let expected = format!(
+            "<urn:vc> <urn:claim> _:c14n0 .\n<urn:vc> <urn:claim> _:c14n1 .\n\
+             _:c14n0 <urn:p> \"1\" .\n_:c14n1 <urn:p> \"{escape}\" .\n"
+        );
+        let plan = lower(&query, B).unwrap();
+        let mut trace = evaluate(&plan, &[], &SuiteEncoder).unwrap();
+        let answer = trace.release(&plan, &[], &SuiteEncoder).unwrap();
+        fixture_support::assert_engine_graph(&query, "", &answer);
+        assert_eq!(answer, Answer::Construct { ntriples: expected });
+        assert_eq!(
+            answer.encode_for_plan(&plan).unwrap(),
+            trace.witness_result(&plan).unwrap()
+        );
+        let witness = sparq_zk_query::witness::prover_toml(
+            &plan,
+            &[],
+            &SuiteEncoder,
+            &trace,
+            [1; 32],
+            [2; 32],
+        )
+        .unwrap();
+        assert!(witness.contains("graph_labels = [[0, 1], [0, 2], [1, 0], [2, 0],"));
+    }
+}
+
+#[test]
 fn capacity_is_checked_before_dedup_and_never_truncates_the_graph() {
     let template = "<urn:s> <urn:p> <urn:o> . ";
     let query = |count| format!("CONSTRUCT {{ {} }} WHERE {{}}", template.repeat(count));
+    // An impossible template must refuse before its variables exhaust the projection width.
+    let wide = (0..33)
+        .map(|i| format!("<urn:s> <urn:p> ?v{i} . "))
+        .collect::<String>();
+    assert_eq!(
+        lower(&format!("CONSTRUCT {{ {wide} }} WHERE {{}}"), B).unwrap_err(),
+        Error::Capacity("CONSTRUCT row-template pairs".into())
+    );
     let boundary = lower(&query(32), B).unwrap();
     let rows = vec![4; boundary.nodes().len()];
     assert_eq!(

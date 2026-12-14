@@ -33,6 +33,14 @@ pub(crate) const MAX_NODES: usize = 256;
 
 /// Lower a self-contained query using only public request bounds.
 pub fn lower(query: &str, bounds: Bounds) -> Result<Plan, Error> {
+    lower_with_table_rows(query, bounds, None)
+}
+
+pub(crate) fn lower_with_table_rows(
+    query: &str,
+    bounds: Bounds,
+    table_rows: Option<&[u32]>,
+) -> Result<Plan, Error> {
     let capacity = bounds.capacity()?;
     let parsed = SparqlParser::new()
         .with_preserved_path_sequences()
@@ -94,6 +102,11 @@ pub fn lower(query: &str, bounds: Bounds) -> Result<Plan, Error> {
         builder.construct(template)?;
     }
     builder.plan.split_disclosure();
+    // The ceiling is provisional until the verifier's table buckets are installed.
+    if let Some(rows) = table_rows {
+        return crate::plan_closed::with_row_bounds(builder.plan, bounds, rows);
+    }
+    builder.plan.check_graph_capacity()?;
     Ok(builder.plan)
 }
 

@@ -738,7 +738,7 @@ pub fn with_row_bounds(
         rows_per_table: plan.result_schema().capacity,
         ..capacity
     };
-    plan.check_graph_capacity(plan.template.len())?;
+    plan.check_graph_capacity()?;
     Ok(plan)
 }
 

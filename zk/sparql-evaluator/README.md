@@ -21,7 +21,8 @@ guest executions of the accepted V5 image; `scripts/authenticated_rdf_coverage.p
 regenerates it from the `host/examples/paper_sweep.rs` executor records.
 V2 native and actual-guest test definitions are listed in the linked V2 reference.
 The separate [V3 graph-result API](../../skills/zk-query-proofs/references/graph-results-v3.md)
-adds bounded blank-node/graph results; its guest/receipt evidence is separate.
+adds bounded blank-node and graph results. Graph answers use RDFC-1.0 Appendix A
+for both blank-node hashing and N-Triples output. Guest and receipt evidence is separate.
 
 `ProofContract::SelectedSupport` describes the existing Noir answer-support API.
 The evaluator rejects it: this guest implements `ExactDataset` only. Exactness

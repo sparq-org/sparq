@@ -10,7 +10,7 @@ use crate::{
 use oxrdf::{GraphName, NamedOrBlankNode, Quad, Term};
 use sha2::Sha256;
 use sparq_canon::{
-    canonicalize_quads_bounded_with, issue_quads_bounded_with, CanonicalizationLimits,
+    canonicalize_quads_appendix_a_with, issue_quads_appendix_a_bounded_with, CanonicalizationLimits,
 };
 use std::collections::BTreeMap;
 
@@ -31,12 +31,16 @@ pub(crate) enum Slot {
     Blank(u32),
 }
 
+pub(crate) fn check_pairs(rows: u32, triples: usize) -> Result<(), Error> {
+    if triples > MAX_PAIRS / rows as usize {
+        return Err(Error::Capacity("CONSTRUCT row-template pairs".into()));
+    }
+    Ok(())
+}
+
 impl Plan {
-    pub(crate) fn check_graph_capacity(&self, triples: usize) -> Result<(), Error> {
-        if triples > MAX_PAIRS / self.result_schema().capacity as usize {
-            return Err(Error::Capacity("CONSTRUCT row-template pairs".into()));
-        }
-        Ok(())
+    pub(crate) fn check_graph_capacity(&self) -> Result<(), Error> {
+        check_pairs(self.result_schema().capacity, self.template.len())
     }
 
     pub(crate) fn graph_capacity(&self) -> usize {
@@ -126,7 +130,7 @@ pub(crate) fn check_rows(plan: &Plan, rows: &[Row]) -> Result<(), Error> {
 }
 
 fn canonical(quads: &[Quad]) -> Result<String, Error> {
-    canonicalize_quads_bounded_with::<Sha256>(quads, &LIMITS)
+    canonicalize_quads_appendix_a_with::<Sha256>(quads, Some(&LIMITS))
         .map_err(|_| Error::Capacity("CONSTRUCT canonicalization".into()))
 }
 
@@ -162,7 +166,7 @@ pub(crate) fn release(
     }
     let ntriples = canonical(&quads)?;
     if let Some(hints) = hints.filter(|h| h.iter().flatten().any(|&n| n != 0)) {
-        let labels = issue_quads_bounded_with::<Sha256>(&quads, &LIMITS)
+        let labels = issue_quads_appendix_a_bounded_with::<Sha256>(&quads, &LIMITS)
             .map_err(|_| Error::Capacity("CONSTRUCT canonicalization".into()))?;
         for n in hints.iter_mut().flatten().filter(|n| **n != 0) {
             let name = labels
@@ -231,4 +235,56 @@ pub(crate) fn encode(ntriples: &str, encoder: &impl EncodeTerm) -> Result<Result
     }
     rows.sort_by_key(|r| row_key(r));
     Ok(ResultValue::Construct(rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{capacity::Bounds, lower::lower};
+
+    fn plan() -> Plan {
+        lower(
+            "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }",
+            Bounds {
+                credentials: 1,
+                quads_per_credential: 4,
+                rows_per_table: 2,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn template_and_projection_obey_the_same_pair_limit() {
+        let refused = Err(Error::Capacity("CONSTRUCT row-template pairs".into()));
+        assert_eq!(check_pairs(1, MAX_PAIRS), Ok(()));
+        assert_eq!(check_pairs(1, MAX_PAIRS + 1), refused);
+        let mut plan = plan();
+        plan.template.resize(MAX_PAIRS / 2, plan.template[0]);
+        assert_eq!(plan.check_graph_capacity(), Ok(()));
+        plan.template.push(plan.template[0]);
+        assert_eq!(plan.check_graph_capacity(), refused);
+    }
+
+    #[test]
+    fn public_table_requires_distinct_ordered_rdf_triples() {
+        let plan = plan();
+        let iri = Cell {
+            kind: 1,
+            ..blank(1)
+        };
+        let first = vec![iri, iri, blank(1)];
+        let second = vec![iri, iri, blank(2)];
+        assert_eq!(check_rows(&plan, &[first.clone(), second.clone()]), Ok(()));
+        for rows in [
+            vec![first.clone(), first.clone()],
+            vec![second, first],
+            vec![vec![iri, blank(1), iri]],
+        ] {
+            assert_eq!(
+                check_rows(&plan, &rows),
+                Err(Error::Invalid("CONSTRUCT triple set".into()))
+            );
+        }
+    }
 }

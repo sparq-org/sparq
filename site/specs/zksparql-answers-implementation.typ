@@ -190,11 +190,12 @@ template variables. Each template blank is identified by its first occurrence in
 template and the row index in canonical solution order, separate from source blanks.
 Unbound terms, literal subjects and non-IRI predicates suppress that triple. The circuit
 checks both directions of set equality with a strictly ordered triple table and a
-bijection on blank identities. The row bucket times the template length must fit
+bijection on blank identities. The final projection bucket times the template length must fit
 64 candidates. Excess capacity refuses the request.
 
 As in the zkVM method, the released `resultGraph` is RDFC-1.0 canonical N-Triples
-of the default graph using SHA-256. The verifier checks this spelling, encodes each
+of the default graph using SHA-256 and Appendix A literal escapes for both
+blank-node hashing and output. The verifier checks this spelling, encodes each
 `_:c14nN` as the positive label `N + 1` and reconstructs the table in term-encoding
 order. The Node catalogue remains limited to its published query shapes.
 

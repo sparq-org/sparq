@@ -1,7 +1,8 @@
 //! Project the complete solution bag onto the variables the template reads.
 use super::Builder;
 use crate::{
-    construct::Slot,
+    capacity::row_bucket,
+    construct::{check_pairs, Slot},
     plan::{Operator, Slot as Binding},
     Error,
 };
@@ -16,7 +17,8 @@ fn index<T: Eq>(values: &mut Vec<T>, value: T) -> u32 {
 
 impl Builder {
     pub(super) fn construct(&mut self, template: Vec<TriplePattern>) -> Result<(), Error> {
-        self.plan.check_graph_capacity(template.len())?;
+        // Refuse templates that cannot fit even the smallest projection bucket.
+        check_pairs(row_bucket(1)?, template.len())?;
         let input = self.plan.result;
         let mut variables = Vec::new();
         let mut blanks = Vec::new();

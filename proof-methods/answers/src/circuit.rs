@@ -45,6 +45,7 @@ impl<'a> Circuit<'a> {
         bounds: Bounds,
         mode: SignatureMode,
     ) -> Outcome<Self> {
+        query::parse(query)?;
         let prepared = compiler.prepare(query, bounds).map_err(refusal)?;
         Ok(Self {
             compiler,
@@ -63,6 +64,7 @@ impl<'a> Circuit<'a> {
             return Err(Rejection::Pin);
         }
         let (form, contract) = match self.form {
+            ResultForm::Construct => return Err(Rejection::UnsupportedQuery),
             ResultForm::Select => (QueryForm::Select, ResultContract::SelectSequence),
             ResultForm::Ask => (QueryForm::Ask, ResultContract::AskBoolean),
         };
@@ -192,6 +194,7 @@ impl ProofMethod for Circuit<'_> {
             .prove(&inner, &wallet.circuit, &[], &SuiteEncoder, salt, now)
             .map_err(refusal)?;
         let result = match p.result {
+            NativeAnswer::Construct { .. } => return Err(Rejection::ResultForm),
             NativeAnswer::Ask(v) => Answer::Ask(v),
             NativeAnswer::Select { variables, rows } => Answer::Select {
                 variables,

@@ -89,7 +89,8 @@ use std::collections::HashMap;
 
 mod bounded;
 pub use bounded::{
-    canonicalize_nquads_bounded, canonicalize_quads_appendix_a_with, canonicalize_quads_bounded_with,
+    canonicalize_nquads_bounded, canonicalize_quads_appendix_a_with,
+    canonicalize_quads_bounded_with, issue_quads_appendix_a_bounded_with,
     issue_quads_bounded_ordered_with, issue_quads_bounded_with, CanonicalizationLimits,
 };
 
@@ -789,6 +790,19 @@ mod tests {
             let quads = doc.clone().map(|t| t.in_graph(GraphName::DefaultGraph));
             let ids = issue_quads_appendix_a_with::<sha2::Sha256>(&quads).unwrap();
             assert_eq!((ids["x"].as_str(), ids["y"].as_str()), ("c14n0", "c14n1"));
+            let mut limits = CanonicalizationLimits {
+                max_quads: quads.len(),
+                max_input_bytes: 1024,
+                max_output_bytes: 1024,
+                max_hndq_calls: 0,
+                max_permutation_steps: 0,
+            };
+            assert_eq!(
+                issue_quads_appendix_a_bounded_with::<sha2::Sha256>(&quads, &limits).unwrap(),
+                ids
+            );
+            limits.max_quads -= 1;
+            assert!(issue_quads_appendix_a_bounded_with::<sha2::Sha256>(&quads, &limits).is_err());
             let sha384 = issue_quads_appendix_a_with::<sha2::Sha384>(&quads).unwrap();
             assert_eq!(
                 (sha384["x"].as_str(), sha384["y"].as_str()),

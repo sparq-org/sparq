@@ -1464,6 +1464,77 @@ fn stored_request_reconstructs_the_verifier_selected_opening_profile() {
 }
 
 #[test]
+fn construct_preparation_and_request_use_the_final_projection_bucket() {
+    use sparq_zk_compose::driver::ProofArtifacts;
+    use sparq_zk_query::{
+        driver::{BackendWitness, NativeBackend},
+        plan::Plan,
+        statement::Layout,
+    };
+    use std::path::Path;
+
+    // Exercise public preparation without a toolchain. Only accepted plans reach compile.
+    struct Admission;
+    impl NativeBackend for Admission {
+        fn compile(&self, plan: &Plan, _: &Path) -> Result<(serde_json::Value, Vec<u8>), Error> {
+            assert_eq!(Layout::new(plan).rows, 6);
+            Ok((serde_json::Value::Null, plan.hash().to_vec()))
+        }
+        fn prove(
+            &self,
+            _: &Plan,
+            _: BackendWitness<'_>,
+            _: &Path,
+        ) -> Result<ProofArtifacts, Error> {
+            unreachable!()
+        }
+        fn verify(&self, _: &[u8], _: &[u8], _: &[u8], _: &Path) -> Result<bool, Error> {
+            unreachable!()
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let compiler = Compiler::native(tmp.path(), Admission).unwrap();
+    let query = "CONSTRUCT { <urn:a> <urn:p> ?v . <urn:b> <urn:p> ?v . <urn:c> <urn:p> ?v }
+                 WHERE { VALUES ?v { 1 } }";
+    let bounds = Bounds {
+        rows_per_table: 32,
+        ..B
+    };
+    let prepare = |rows: Option<&[u32]>| {
+        compiler.prepare_with_table_rows(
+            query,
+            bounds,
+            None,
+            Default::default(),
+            Default::default(),
+            rows,
+        )
+    };
+    let narrow = [32, 32, 2];
+    let prepared = prepare(Some(&narrow)).unwrap();
+    let stored = authenticated_stored(&stored(&prepared, query, 9, "urn:verifier", None));
+    let request = |rows: Option<&[u32]>| {
+        Request::new_authenticated_with_envelope_profile_and_table_rows(
+            stored.clone(),
+            bounds,
+            prepared.verification_key.clone(),
+            canonical_policy(),
+            None,
+            Default::default(),
+            rows,
+        )
+    };
+    let plan = request(Some(&narrow)).unwrap().plan().unwrap();
+    assert_eq!(plan.hash(), prepared.plan.hash());
+    assert_eq!(Layout::new(&plan).rows, 6);
+    for rows in [None, Some([2, 2, 32].as_slice()), Some([32; 3].as_slice())] {
+        let expected = Error::Capacity("CONSTRUCT row-template pairs".into());
+        assert_eq!(prepare(rows).unwrap_err(), expected);
+        assert_eq!(request(rows).unwrap_err(), expected);
+    }
+}
+
+#[test]
 fn stored_request_reconstructs_per_table_row_bounds() {
     use sparq_zk_query::{capacity::OpeningProfile, plan::EnvelopeFeatures, plan_closed};
     let query = "SELECT ?s WHERE { ?s <urn:p> ?o FILTER NOT EXISTS { ?s <urn:q> ?x } }";

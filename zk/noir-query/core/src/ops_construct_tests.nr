@@ -47,7 +47,8 @@ fn split_subject_and_object() {
     let mut result = empty::<2, 3>();
     result.len = 1;
     result.rows[0] = [term(2, 1), term(1, 7), term(2, 2)];
-    construct(bag(), [[blank(1), column(0), blank(1)]], [[1, 2]; 2], result);
+    let input = Table { len: 1, rows: [[term(1, 7)], [unbound()]] };
+    construct(input, [[blank(1), column(0), blank(1)]], [[1, 2], [0, 0]], result);
 }
 
 #[test(should_fail_with = "table order")]

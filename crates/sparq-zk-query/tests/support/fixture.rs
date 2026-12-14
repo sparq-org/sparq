@@ -134,7 +134,8 @@ pub fn assert_engine_graph(query: &str, rdf: &str, actual: &sparq_zk_query::answ
         .into_iter()
         .map(|t| t.in_graph(oxrdf::GraphName::DefaultGraph))
         .collect::<Vec<_>>();
-    let ntriples = sparq_canon::canonicalize_quads(&quads).unwrap();
+    let ntriples =
+        sparq_canon::canonicalize_quads_appendix_a_with::<sha2::Sha256>(&quads, None).unwrap();
     assert_eq!(
         actual,
         &sparq_zk_query::answer::Answer::Construct { ntriples },

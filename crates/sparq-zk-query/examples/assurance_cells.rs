@@ -103,7 +103,7 @@ fn run(case: &Value, row: &mut Value) -> AnyResult<()> {
                     .into_iter()
                     .map(|t| t.in_graph(oxrdf::GraphName::DefaultGraph))
                     .collect::<Vec<_>>();
-                json!({"resultGraph": sparq_canon::canonicalize_quads(&quads)?})
+                json!({"resultGraph": sparq_canon::canonicalize_quads_appendix_a_with::<sha2::Sha256>(&quads, None)?})
             }
             interp::ResultValue::Ask(_) => json!(sparq_engine::ask(&graph, query)?),
             interp::ResultValue::Select { .. } => {

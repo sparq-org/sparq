@@ -6,39 +6,45 @@ use spargebra::{
     algebra::{Expression as E, GraphPattern as G},
     term::{NamedNodePattern, TermPattern, TriplePattern},
 };
+use sparq_query_protocol::QueryForm;
+
+pub(crate) fn parse(query: &str) -> Outcome<(QueryForm, G)> {
+    let query = SparqlParser::new()
+        .parse_query(query)
+        .map_err(|_| Rejection::UnsupportedQuery)?;
+    if query.dataset().is_some() {
+        return Err(Rejection::UnsupportedQuery);
+    }
+    match query {
+        Query::Ask { pattern, .. } => Ok((QueryForm::Ask, pattern)),
+        Query::Select { pattern, .. } => Ok((QueryForm::Select, pattern)),
+        _ => Err(Rejection::UnsupportedQuery),
+    }
+}
 
 pub(crate) fn check(
     req: &Request,
     method: &Declaration,
     result: Option<&Answer>,
 ) -> Outcome<Vec<TriplePattern>> {
-    let query = SparqlParser::new()
-        .parse_query(&req.query)
-        .map_err(|_| Rejection::UnsupportedQuery)?;
-    if query.dataset().is_some() {
-        return Err(Rejection::UnsupportedQuery);
-    }
+    let (form, pattern) = parse(&req.query)?;
     let selective = method.profile == QueryProfile::PositiveDisclosed;
-    let pattern = match &query {
-        Query::Ask { pattern, .. } | Query::Select { pattern, .. } => pattern,
-        _ => return Err(Rejection::UnsupportedQuery),
-    };
     let mut patterns = Vec::new();
-    collect(pattern, method.profile, &mut patterns)?;
+    collect(&pattern, method.profile, &mut patterns)?;
     if let Some(answer) = result {
-        match (&query, answer) {
-            (Query::Ask { .. }, Answer::Ask(value)) => {
+        match (form, answer) {
+            (QueryForm::Ask, Answer::Ask(value)) => {
                 if selective && !value {
                     return Err(Rejection::RequiresCompleteDataset);
                 }
             }
-            (Query::Select { .. }, Answer::Select { variables, rows }) => {
+            (QueryForm::Select, Answer::Select { variables, rows }) => {
                 if rows.len() > req.max_result_size as usize {
                     return Err(Rejection::ResultSize);
                 }
-                let inner = match pattern {
+                let inner = match &pattern {
                     G::Distinct { inner } => inner.as_ref(),
-                    _ => pattern,
+                    _ => &pattern,
                 };
                 let G::Project {
                     variables: expected,

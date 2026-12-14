@@ -74,7 +74,8 @@ domain and full V3 policy. Equivalent source relabelings can have different
 commitments while yielding the same canonical result.
 
 `v3::CanonicalResult` returns SELECT variables/order/rows, ASK truth, or canonical
-graph N-Triples. `v3::bind_journal` checks independently expected version, request
+graph N-Triples. Graph answers use RDFC-1.0 Appendix A for both blank-node
+hashing and serialization. `v3::bind_journal` checks independently expected version, request
 and authority **after receipt verification**; calling it alone verifies no proof.
 The typed host `v3::{prove_with_artifact, verify_with_artifact}` APIs and guest
 version dispatch define the V3 relation. Native and actual-guest checks are recorded in

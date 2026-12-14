@@ -164,7 +164,8 @@ do not provide graph proofs. The existing WHERE operator limits apply.
 `Plan::result_schema()` describes the projected WHERE bag. The canonical plan
 binds ordered template slots by column, public parameter or first occurrence
 of a template blank. The stored query and reconstructed parameters bind
-constant values. The product of the final row bucket and template length
+constant values. With per-table bounds the final projection bucket replaces
+the global row ceiling for this check. Its product with the template length
 must fit 64 pairs, or lowering returns `Error::Capacity("CONSTRUCT row-template pairs")`.
 Each valid pair produces a triple. An unbound term, literal subject or non-IRI
 predicate skips that pair. Repeated solutions retain distinct template blanks.
@@ -176,8 +177,10 @@ The request's released-row limit counts distinct triples.
 Each fresh blank uses the canonical solution occurrence and template blank
 index. Scoped input blanks retain their identity. The circuit checks a
 bijection to the graph labels, including across subject and object positions.
-The host canonicalizes the default graph with RDFC-1.0 and SHA-256, as in the
-zkVM method. The presentation carries only `resultGraph` for the answer.
+The host canonicalizes the default graph with RDFC-1.0 Appendix A and SHA-256,
+as in the zkVM method. Both methods escape U+FFFE and U+FFFF in literal values
+when hashing blank nodes and serializing triples. The presentation carries only
+`resultGraph` for the answer.
 `Answer::encode_for_plan` requires byte-identical canonical N-Triples, maps
 `_:c14nN` to the positive label `N + 1` and sorts triples by encoded term
 identity for the public table. Canonicalization exceeding its work or byte

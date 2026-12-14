@@ -12,7 +12,7 @@ pub use crate::issuer_policy::IssuerPolicy;
 use crate::{
     capacity::{Bounds, OpeningProfile},
     envelope_policy::{self, PolicyInput},
-    lower::lower,
+    lower::lower_with_table_rows,
     plan::{EnvelopeFeatures, Plan, ResultForm},
     Error,
 };
@@ -76,12 +76,9 @@ pub(crate) fn shaped_plan(
     quad_bounds: Option<&[u32]>,
     table_rows: Option<&[u32]>,
 ) -> Result<Plan, Error> {
-    let mut plan = lower(query, bounds)?
+    let mut plan = lower_with_table_rows(query, bounds, table_rows)?
         .with_opening_profile(profile)
         .with_envelope_features(features);
-    if let Some(rows) = table_rows {
-        plan = crate::plan_closed::with_row_bounds(plan, bounds, rows)?;
-    }
     if let Some(quad_bounds) = quad_bounds {
         plan = plan.with_credential_quad_bounds(quad_bounds)?;
     }
