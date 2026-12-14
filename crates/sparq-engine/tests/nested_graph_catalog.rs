@@ -58,6 +58,21 @@ fn graph_variable_keeps_all_columns_after_an_empty_inner_join() {
         select(&graph, &format!("SELECT ?g ?a ?b ?c {{ {pattern} }}")),
         vec![vec![iri("match"), iri("a"), iri("b"), iri("c")]],
     );
+    // The subquery hides the captured graph name but must retain every join column.
+    assert_eq!(
+        select(
+            &graph,
+            &format!(
+                "SELECT ?g {{ VALUES ?g {{ ex:empty-join ex:match ex:missing }}
+                   FILTER EXISTS {{
+                     {{ SELECT ?a ?b ?c {{ {pattern} }} }}
+                     FILTER(?a = ex:a && ?b = ex:b && ?c = ex:c)
+                   }}
+                 }}"
+            ),
+        ),
+        vec![vec![iri("match")]],
+    );
     assert!(
         select(
             &graph,

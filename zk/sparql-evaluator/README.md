@@ -386,6 +386,7 @@ or `eddsa-sha256-merkle-2026`, or a compressed 33-byte SEC1 P-256 point for
 `ecdsa-rdfc-2019` (prefix `02` or `03`). This suite requires hidden mode and a raw 64-byte
 signature. Both RDFC suites use Appendix A for blank-node hashing and signature
 input. Reissue signatures made with unescaped U+FFFE or U+FFFF in literals.
+V6 retains the V5 source commitment encoding and binds its graph mapping in the request.
 The issuer must match the method's table entry. All proof configuration triples
 must share one blank node as subject.
 The model builds a deduplicated default-graph union, scoping blank nodes per

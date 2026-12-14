@@ -70,8 +70,9 @@ cargo build --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-pro
 Pass the helper executable as the second demo argument and an independently
 approved `pin.json` from `export_authrdf_guest` as the third. The example uses the
 file's `image_id`, defaulting to the local V6 example fixture ID. The comparison
-adapters keep their default-graph profile and method identifiers. Approve the
-rebuilt guest independently before accepting receipts.
+adapters keep their default-graph profile and method identifiers. The guest checks
+for a single blank proof subject and refuses signed `vcq:verifiedIssuer` claims.
+Independently approve the rebuilt guest before accepting receipts.
 The helper compares the pin with its embedded guest. Without an explicit helper the example looks beside
 the executable and also runs the separate development row.
 

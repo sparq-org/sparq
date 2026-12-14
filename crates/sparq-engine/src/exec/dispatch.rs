@@ -98,7 +98,7 @@ fn eval_modifiers(
             // COUNT(*) pushdown: a whole-dataset COUNT over a single pattern is the
             // scan range size — no need to materialise the solutions just to count
             // them (QLever counts lazily too; this is the q02-style win).
-            if variables.is_empty() && aggregates.len() == 1 {
+            if !local.substitute_exists_domains && variables.is_empty() && aggregates.len() == 1 {
                 if let (av, AggregateExpression::CountSolutions { distinct: false }) = (&aggregates[0].0, &aggregates[0].1) {
                     // COUNT(*) == the inner pattern's solution count. Use `try_count`, not
                     // just `count_pushdown`: it also covers OPTIONAL (lazy left-join count,
@@ -240,7 +240,7 @@ pub(super) fn try_topk_orderby_indexed(
     }
     // Preserve the existing evaluator's intermediate row/byte
     // accounting and cooperative cancellation schedule before doing any new work.
-    if budget::active() {
+    if budget::active() || local.substitute_exists_domains {
         return Ok(None);
     }
     if view::default_is_empty() {
@@ -632,7 +632,7 @@ pub(super) fn try_topk_orderby_indexed(
 /// declines while the recorder is armed.
 pub(super) fn try_distinct_pushdown(
     graph: &Graph,
-    _local: &mut LocalVocab,
+    local: &mut LocalVocab,
     inner: &GraphPattern,
 ) -> Result<Option<Bindings>, String> {
     #[cfg(feature = "zk")]
@@ -641,7 +641,7 @@ pub(super) fn try_distinct_pushdown(
     }
     // An empty-default dataset view short-circuits the BGP at eval time; stay on the
     // general path so the view semantics are applied uniformly.
-    if view::default_is_empty() {
+    if view::default_is_empty() || local.substitute_exists_domains {
         return Ok(None);
     }
     // Shape gate: DISTINCT over a single-variable projection.
@@ -1489,8 +1489,10 @@ fn try_capped(
     if crate::zk::enabled() {
         return Ok(None);
     }
-    if view::default_is_empty() {
-        return Ok(None); // empty-default view: the general path short-circuits at the BGP
+    // The general evaluator handles empty views and applies captured bindings
+    // before deciding which rows can count toward the cap.
+    if view::default_is_empty() || local.substitute_exists_domains {
+        return Ok(None);
     }
     match inner {
         GraphPattern::Project { inner, variables } => {
@@ -2474,6 +2476,8 @@ pub(super) fn eval_graph_named_pref(
         let _zk = crate::zk::graph_scope(gname);
         let mut sub_local = LocalVocab {
             correlation: local.correlation.clone(),
+            substitute_exists_domains: local.substitute_exists_domains,
+            substitute_nested_exists: local.substitute_nested_exists,
             ..local.nested()
         };
         let b = eval_graph_pattern(sub, &mut sub_local, inner)?;
@@ -2584,6 +2588,13 @@ pub(super) fn eval_graph_named_pref(
                 }
                 Ok(())
             };
+            let captured = local.correlation.get(v).filter(|_| local.substitute_exists_domains);
+            if let Some(target) = captured.cloned() {
+                if let Some(sub) = dataset.named_graph(&target).filter(|_| view::allows(&target)) {
+                    per_graph(graph, local, &target, sub)?;
+                }
+                return Ok(Bindings::unsorted(out_vars, out_rows));
+            }
             match prefix {
                 // Indexed range scan over only the prefix-matching graphs (O(log G + matches)).
                 // The view-visibility (L1) check stays — a non-visible graph is still skipped.
@@ -2621,7 +2632,13 @@ pub(super) fn eval_graph_named_pref(
 /// the evaluator — the only cost on the normal path is one thread-local flag read
 /// per *operator* (the same class of check `budget::check` already does here).
 pub(super) fn eval_graph_pattern(graph: &Graph, local: &mut LocalVocab, p: &GraphPattern) -> Result<Bindings, String> {
-    eval_operator(graph, p, &[], || eval_graph_pattern_inner(graph, local, p))
+    eval_graph_pattern_in_scope(graph, local, p, false)
+}
+
+fn eval_graph_pattern_in_scope(
+    graph: &Graph, local: &mut LocalVocab, p: &GraphPattern, minus_operand: bool,
+) -> Result<Bindings, String> {
+    eval_operator(graph, p, &[], || eval_graph_pattern_inner(graph, local, p, minus_operand))
 }
 
 /// Keep ordinary and id-seeded scans under the same trace and output budget.
@@ -2713,11 +2730,13 @@ pub(crate) fn trace_label(p: &GraphPattern, _allow_components: bool) -> String {
 }
 
 
-pub(super) fn eval_graph_pattern_inner(graph: &Graph, local: &mut LocalVocab, p: &GraphPattern) -> Result<Bindings, String> {
+fn eval_graph_pattern_inner(
+    graph: &Graph, local: &mut LocalVocab, p: &GraphPattern, minus_operand: bool,
+) -> Result<Bindings, String> {
     if !local.substitute_exists_domains {
         return eval_graph_pattern_unsubstituted(graph, local, p);
     }
-    let bindings = if matches!(p, GraphPattern::Distinct { .. }) {
+    let bindings = if exists_domain::independent_projected_set(p, &local.correlation, minus_operand) {
         exists_domain::eval_projected_set(graph, local, p)?
     } else {
         eval_graph_pattern_unsubstituted(graph, local, p)?
@@ -2730,7 +2749,7 @@ pub(super) fn eval_graph_pattern_inner(graph: &Graph, local: &mut LocalVocab, p:
 
 pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalVocab, p: &GraphPattern) -> Result<Bindings, String> {
     budget::check(0)?; // coarse cooperative cancellation: once per operator entry
-    if is_conjunctive(p) {
+    if !local.substitute_exists_domains && is_conjunctive(p) {
         let mut patterns = Vec::new();
         let mut filters = Vec::new();
         flatten_conjunction(p, &mut patterns, &mut filters);
@@ -2757,7 +2776,10 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
             // STILL runs and is exact, so the result is unchanged — the pushdown only restricts
             // which graphs are visited.
             if let GraphPattern::Graph { name: NamedNodePattern::Variable(gv), inner: ginner } = inner.as_ref() {
-                if let Some(prefix) = recognise_graph_prefix(expr, gv) {
+                if let Some(prefix) = (!local.correlation.contains_key(gv))
+                    .then(|| recognise_graph_prefix(expr, gv))
+                    .flatten()
+                {
                     let mut b = eval_graph_named_pref(
                         graph,
                         local,
@@ -2867,8 +2889,8 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
         GraphPattern::Minus { left, right } => {
             #[cfg(feature = "zk")]
             let _zk = crate::zk::op_scope(crate::zk::Op::Minus);
-            let l = eval_graph_pattern(graph, local, left)?;
-            let r = eval_graph_pattern(graph, local, right)?;
+            let l = eval_graph_pattern_in_scope(graph, local, left, true)?;
+            let r = eval_graph_pattern_in_scope(graph, local, right, true)?;
             Ok(minus_bindings(l, r))
         }
         GraphPattern::Values { variables, bindings } => Ok(values_bindings(graph, local, variables, bindings)),

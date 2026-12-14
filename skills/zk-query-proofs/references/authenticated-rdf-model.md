@@ -1,7 +1,7 @@
 # Issuer-authenticated RDF: native V6 model
 
-Build and independently pin the V6 guest to enforce the proof subject and
-reserved issuer predicate checks in a receipt.
+Build and independently pin the V6 guest to enforce the single blank proof
+subject and reserved issuer predicate checks in a receipt.
 
 **Historical V5 evidence.** At source `42d13fed` the earlier guest was built and
 executed directly, without proving (see the
