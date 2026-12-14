@@ -200,7 +200,10 @@ pub fn request(query: &str, keys: &[IssuerKey], methods: &[&dyn ProofMethod]) ->
 
 /// Presence needs a positive ASK, so only the positive query is offered it.
 pub fn indexed_profile(q: &str) -> OpeningProfile {
-    OpeningProfile::Indexed { run: 1, presence: q == POSITIVE }
+    OpeningProfile::Indexed {
+        run: 1,
+        presence: q == POSITIVE,
+    }
 }
 
 pub fn compiler(root: &Path, crs: &Path) -> Compiler {

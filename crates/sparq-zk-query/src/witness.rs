@@ -754,12 +754,7 @@ fn prover_toml_authenticated_mode(
                     } else {
                         None
                     };
-                    let render = if matches!(plan.opening_profile(), crate::capacity::OpeningProfile::Indexed { .. }) {
-                        indexed_read_opening
-                    } else {
-                        value_read_opening
-                    };
-                    row.push(render(term.as_ref(), opening.object as usize)?);
+                    row.push(read_opening(plan)(term.as_ref(), opening.object as usize)?);
                 }
                 reads.push(serde_json::Value::Array(row));
             }
@@ -772,6 +767,24 @@ fn prover_toml_authenticated_mode(
         }
     }
     Ok(out)
+}
+
+/// The value-read opening renderer of one plan. Under an indexed opening a read
+/// renders the full object backing and admits the comparison-key classes the
+/// circuit reads as values; every other profile renders the scalar read.
+/// Ordinary and closed value reads select the same way, as the generated read
+/// checkers do (`codegen::read_checker`).
+pub(crate) type ReadOpening =
+    fn(Option<&oxrdf::Term>, usize) -> Result<serde_json::Value, Error>;
+pub(crate) fn read_opening(plan: &Plan) -> ReadOpening {
+    if matches!(
+        plan.opening_profile(),
+        crate::capacity::OpeningProfile::Indexed { .. }
+    ) {
+        indexed_read_opening
+    } else {
+        value_read_opening
+    }
 }
 
 // Identity-only source terms do not need the narrower scalar parser profile.
@@ -887,17 +900,31 @@ fn term_opening_with_capacity(
         ),
         Some(oxrdf::Term::Triple(_)) => return Err(Error::Excluded("triple term".into())),
     };
-    let pad = |text: &str, capacity: usize| -> Result<Vec<u8>, Error> {
+    // Each backing names its own capacity: the lexical form takes the opening
+    // profile's capacity for the position, the datatype IRI and the language
+    // tag the suite's fixed ones.
+    let pad = |text: &str, capacity: usize, name: &'static str| -> Result<Vec<u8>, Error> {
         if text.len() > capacity {
-            return Err(Error::Capacity("term opening bytes".into()));
+            return Err(Error::Capacity(name.into()));
         }
         let mut bytes = text.as_bytes().to_vec();
         bytes.resize(capacity, 0);
         Ok(bytes)
     };
+    let lexical = pad(text, capacity, "term opening bytes")?;
+    let datatype = pad(
+        dt,
+        crate::credential::DATATYPE_CAPACITY,
+        "term opening datatype bytes",
+    )?;
+    let language = pad(
+        lang,
+        crate::credential::LANGUAGE_CAPACITY,
+        "term opening language bytes",
+    )?;
     Ok(
-        serde_json::json!({"bound":term.is_some(),"kind":kind,"lexical":pad(text,capacity)?,"lexical_len":text.len(),
-        "datatype":pad(dt,crate::credential::DATATYPE_CAPACITY)?,"datatype_len":dt.len(),"language":pad(lang,crate::credential::LANGUAGE_CAPACITY)?,"language_len":lang.len(),"key":key.as_slice()}),
+        serde_json::json!({"bound":term.is_some(),"kind":kind,"lexical":lexical,"lexical_len":text.len(),
+        "datatype":datatype,"datatype_len":dt.len(),"language":language,"language_len":lang.len(),"key":key.as_slice()}),
     )
 }
 fn json_toml(value: &serde_json::Value) -> String {

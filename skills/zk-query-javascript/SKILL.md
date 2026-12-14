@@ -131,22 +131,28 @@ recomputing every signed quad. Issue those credentials with
 `issue`/`testIssue` are otherwise unchanged, and a credential of the ordinary
 member will not satisfy an indexed request. Both profiles are part of the plan
 hash and need their own catalogue entries; `indexed-presence` and `indexed` for
-the same query are different plans. `'indexed'` falls back to full recomputation
-for any plan or pattern it cannot open and still answers exactly.
-`'indexed-presence'` refuses instead: a non-ASK form, a `LIMIT`/`OFFSET`, a
-closed-graph operator or any envelope consumer rejects with
-`presence requires positive ASK` when the request is created. Neither profile
-admits `holderBinding` — that pair rejects with `indexed holder binding`, so a
-holder-bound request keeps `openingProfile: 'long-objects'`. An opened run longer
-than `openedRun` rejects `prove` with `capacity refusal` and the `opened run`
-diagnostic. Under either profile the presented credentials must come from
-pairwise different issuers; a repeated issuer rejects with
-`indexed issuer repeated`, and a selector literal the key relation does not read
-as an integer, a decimal, a date, a date-time, a boolean or a string rejects with
-`indexed read datatype`. Issuance under this cryptosuite requires a
-`cred:credentialSubject` on the credential root and refuses an object literal
+the same query are different plans. The two have separate admission rules.
+`'indexed'` opens a scan whose pattern has a constant predicate with a variable
+subject, or three constants, in a plan with no closed-graph operator and no
+envelope consumer beyond issuer authorization; `SELECT` and `LIMIT`/`OFFSET` are
+both eligible. Any other plan or pattern falls back to full recomputation and
+still answers exactly. `'indexed-presence'` opens any scan pattern but only in
+such a plan that is an `ASK` with no `LIMIT`/`OFFSET`, and refuses anything else
+with `presence requires positive ASK` when the request is created. Neither
+profile admits `holderBinding` — that pair rejects with `indexed holder
+binding`, so a holder-bound request keeps `openingProfile: 'long-objects'`. An
+opened run longer than `openedRun` rejects `prove` with `capacity refusal` and
+the `opened run` diagnostic, under either profile and whatever the plan's shape.
+Where a plan opens its scans, the presented credentials must come from pairwise
+different issuers; a repeated issuer rejects with `indexed issuer repeated`. A
+filter that reads an opened literal through a private opening admits
+`xsd:string` and the comparison-key classes `0x01`, `0x03`, `0x05` and `0x08`,
+so every built-in integer subtype is admitted and a zone-free `xsd:dateTime`
+rejects with `indexed read datatype`. Issuance under this cryptosuite requires a
+`cred:credentialSubject` on the credential root, refuses an object literal
 whose timezone only the legacy key reading accepts
-(`indexed timezone reading`).
+(`indexed timezone reading`), and requires any `dcterms:created` in the proof
+configuration to be a zoned `xsd:dateTime` (`indexed creation time`).
 
 The holder calls `prove({ request, credentials, holder, statusLists })`, with
 `holder` from `holderKeygen()` (or test-only `testHolderKeygen(seedHex)`).

@@ -96,8 +96,8 @@ Guest adoption is tracked by [#7391](https://github.com/sparq-org/sparq/issues/7
 
 ## The indexed member
 
-`indexed::{issue, issue_deterministic, verify, signed_message, matches, suite_id}`
-is the indexed revision `schnorr-poseidon2-merkle-pos-2026`
+`indexed::{issue, issue_deterministic, verify, signed_message, metadata, matches,
+suite_id}` is the indexed revision `schnorr-poseidon2-merkle-pos-2026`
 (`indexed::NAME`). This section is the definition of the member as implemented;
 it is complete enough to reimplement, and nothing else in the repository
 overrides it.
@@ -160,6 +160,15 @@ literal only where the current reading gives it the same key
 (`indexed timezone reading`), so the two readings agree on everything it signs
 and the index order never depends on the legacy one.
 
+**Creation time.** Where the proof configuration carries
+`dcterms:created`, its object is an `xsd:dateTime` literal with a timezone that
+the current reading accepts, and `indexed::metadata` computes its comparison key
+with that reading; anything else is `indexed creation time`. `indexed::metadata`
+is the one helper both issuance and message reconstruction take the proof
+metadata from, so the legacy reading takes no part in this member anywhere, in a
+quad or in the configuration. `metadata::from_configuration` keeps the legacy
+reading for the two older identifiers.
+
 **Interval rule.** A query interval over the index order is admitted only within
 one comparison class, and only for the decimal (`0x01`) and calendar-day (`0x08`)
 classes. Everything else keeps the whole predicate group as the opened run.
@@ -167,8 +176,10 @@ classes. Everything else keeps the whole predicate group as the opened run.
 **Issuer assumptions.** A verifier of an opening relies on the issuer for the
 index tree being sorted by that key over the **whole** signed set, exactly as it
 already relies on the issuer for the signed count. The circuit checks strict
-ascent only between adjacent *opened* leaves. It also admits one credential per
-issuer across the occupied slots of an indexed opening.
+ascent only between adjacent *opened* leaves. A plan that opens its scans by
+index also admits one credential per issuer across its occupied slots; a full
+opening under the same profile keeps the base method's rule, which separates two
+credentials of one issuer by their content.
 
 **Test vector.** `crates/sparq-merkle-suite/tests/indexed-vector.json` pins one
 complete issuance: the canonical document and configuration, the key and issuance

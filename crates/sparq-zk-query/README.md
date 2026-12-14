@@ -8,10 +8,11 @@ Public bounds select the smallest fitting credential, quad and table buckets. Th
 Separate public quad limits choose the ordered credential-slot buckets. `OpeningProfile` selects compact
 `Solid` bounds, `LongObjects` for holder Multikey lexicals, or `Extended` for larger resource identifiers.
 The request stores selected opening bounds and optional envelope consumers. The plan hash commits both.
-`OpeningProfile::Indexed { run, presence }` selects the indexed suite instead: each admitted scan opens either a sorted range
-(a contiguous run of index-tree leaves with its two bracketing neighbours, which proves absence and keeps scans exact) or,
-for a positive ASK alone, presence by Merkle path. `Plan::opens_scans_by_index` reports the choice, the plan hash commits
+`OpeningProfile::Indexed { run, presence }` selects the indexed suite instead: each admitted scan opens either a sorted
+range (a contiguous run of index-tree leaves with two bracketing neighbours, which proves absence and keeps scans exact)
+or, for a positive ASK alone, presence by Merkle path. `Plan::opens_scans_by_index` reports the choice, the plan hash commits
 it, and `run` is the public opened-run capacity per scan and credential; a longer run is a named capacity refusal.
+`request::method` gives the profile's method identifier: the provisional `INDEXED_METHOD` for both indexed profiles.
 
 Constants are public parameters. The plan hash commits to wiring, schemas, row buckets,
 bound-check selection, the generation mode and expression constant datatype classes.

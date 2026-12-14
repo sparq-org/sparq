@@ -40,16 +40,53 @@ pub fn verify(credential: &p::Credential, key: &sig::PublicKey) -> bool {
 }
 
 pub fn signed_message(credential: &p::Credential, key: &sig::PublicKey) -> Result<Fr, Error> {
-    let metadata = crate::metadata::from_configuration(&credential.proof_config, key)?;
-    Ok(
-        Index::build(&credential.document, credential.salt)?.message(
-            credential.salt,
-            credential.count,
-            credential.root,
-            &Sha256::digest(credential.proof_config.as_bytes()).into(),
-            metadata.digest,
-        ),
+    message_for(
+        &credential.document,
+        &credential.proof_config,
+        key,
+        credential.salt,
+        credential.count,
+        credential.root,
     )
+}
+
+/// Proof metadata of this member. Where the proof configuration carries a
+/// creation time, its object is an `xsd:dateTime` literal with a timezone that
+/// the current key relation reads, and its comparison key is the one that
+/// reading gives. The legacy timezone reading that MRK-11 reserves for the two
+/// older identifiers takes no part in this member, in a quad or in the
+/// configuration.
+pub fn metadata(config: &str, key: &sig::PublicKey) -> Result<crate::metadata::Metadata, Error> {
+    let metadata = crate::metadata::from_configuration_with(config, key, false)?;
+    if let Some(Term::Literal(created)) = &metadata.created {
+        let dated = created.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#dateTime";
+        if !dated
+            || crate::keys::current_timezone_comparison_key(created)[0] != key_class::DATE_TIME
+        {
+            return Err(Error("indexed creation time"));
+        }
+    }
+    Ok(metadata)
+}
+
+/// The message this member signs. One funnel for issuance and for
+/// reconstruction, so both read the creation time the same way.
+pub(crate) fn message_for(
+    document: &str,
+    config: &str,
+    key: &sig::PublicKey,
+    salt: Fr,
+    count: u32,
+    root: Fr,
+) -> Result<Fr, Error> {
+    let metadata = metadata(config, key)?;
+    Ok(Index::build(document, salt)?.message(
+        salt,
+        count,
+        root,
+        &Sha256::digest(config.as_bytes()).into(),
+        metadata.digest,
+    ))
 }
 
 /// Private holder material. Positions refer to the POS order, offsets to the

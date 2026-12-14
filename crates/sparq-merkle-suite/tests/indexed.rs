@@ -288,6 +288,72 @@ fn the_member_reads_a_timezone_as_the_current_key_relation_does() {
     assert!(issue(&literal("2026-01-01T00:00:00", "dateTime")).is_ok());
 }
 
+/// A creation time in the proof configuration of this member is an
+/// `xsd:dateTime` literal with a timezone that the current key relation reads.
+/// The same configurations stay admitted under the two older identifiers, which
+/// keep the legacy reading. Removing the check in `indexed::metadata` makes the
+/// four refusals below fail.
+#[test]
+fn indexed_creation_metadata_takes_a_zoned_date_time() {
+    let key = p::keypair_from_seed(&[11; 32]);
+    let public = key.public_key();
+    let config = |suite: &str, created: &str| {
+        format!(
+            "_:p <https://w3id.org/security#cryptosuite> \"{}\" .\n\
+             _:p <http://purl.org/dc/terms/created> {} .\n",
+            suite, created
+        )
+    };
+    let date_time = |lexical: &str| {
+        format!(
+            "\"{}\"^^<http://www.w3.org/2001/XMLSchema#dateTime>",
+            lexical
+        )
+    };
+    let document = format!("{}{}", FRAME, literal("2", "integer"));
+    let issue = |created: &str| {
+        indexed::issue_deterministic(&document, &config(indexed::NAME, created), &key, &[3; 32])
+    };
+    // A zone the current reading rejects, no zone at all, a malformed value and
+    // a literal of another datatype.
+    for created in [
+        date_time("2026-01-01T00:00:00Z05:30"),
+        date_time("2026-01-01T00:00:00"),
+        date_time("2026-13-01T00:00:00Z"),
+        "\"2026-01-01\"^^<http://www.w3.org/2001/XMLSchema#date>".to_owned(),
+    ] {
+        assert_eq!(
+            indexed::metadata(&config(indexed::NAME, &created), &public)
+                .expect_err("expected a refusal")
+                .0,
+            "indexed creation time",
+            "{}",
+            created
+        );
+        assert_eq!(
+            issue(&created).expect_err("expected a refusal").0,
+            "indexed creation time",
+            "{}",
+            created
+        );
+        // An older identifier reads the same creation time without this rule.
+        assert!(p::issue_deterministic(
+            &document,
+            &config(p::SCHNORR_POSEIDON2_MERKLE_2026, &created),
+            &key,
+            &[3; 32]
+        )
+        .is_ok());
+    }
+    // `Z` and a signed offset are admitted, so the refusals are about the zone
+    // form and the datatype rather than about creation times.
+    for created in ["2026-01-01T00:00:00Z", "2026-01-01T00:00:00+05:30"] {
+        let credential = issue(&date_time(created)).expect("a zoned creation time");
+        assert!(indexed::verify(&credential, &public));
+        assert!(indexed::metadata(&credential.proof_config, &public).is_ok());
+    }
+}
+
 /// Issuance signs a verifiable credential, so the credential root carries a
 /// credential subject. Removing that check in `indexed::Index::build` makes the
 /// two refusals below fail.

@@ -59,14 +59,16 @@ impl Access {
     }
 }
 
-/// An indexed opening admits one credential per issuer. The circuit asserts it
-/// over the signed issuer digests of the occupied slots; the holder learns the
-/// same rule here, by name, before any witness is rendered.
+/// A plan that opens its scans by index admits one credential per issuer. The
+/// circuit asserts it over the signed issuer digests of the occupied slots; the
+/// holder learns the same rule here, by name, before any witness is rendered.
+/// A full opening under the same profile keeps the base method's rule, which
+/// separates two credentials of one issuer by their content.
 pub(crate) fn check_one_credential_per_issuer(
     plan:&Plan,
     credentials:&[crate::credential::Credential],
 )->Result<(),Error> {
-    if !matches!(plan.opening_profile(),OpeningProfile::Indexed{..}) {return Ok(())}
+    if !plan.opens_scans_by_index() {return Ok(())}
     let mut issuers:Vec<oxrdf::NamedNode>=vec![];
     for credential in credentials {
         let subject=credential.vc_subject()?;
@@ -150,6 +152,16 @@ fn filter_interval(expr:&Expr, object:Var, parameters:&[Parameter])->Option<Inte
 }
 
 impl Scan {
+    /// Whether this selector fixes the object or carries an interval. The
+    /// circuit then reads the comparison key of every leaf of the run and of
+    /// its bracketing neighbours; without it the selector fixes the predicate
+    /// prefix alone and the key enters no check. Shared with the generated
+    /// range call's key generic.
+    pub fn reads_object_key(&self)->bool {
+        matches!(self.pattern[2],Slot::Parameter(_))
+            || self.interval.lower.is_some() || self.interval.upper.is_some()
+    }
+
     pub fn compare(&self, row:&[Cell;4], params:&[Option<Cell>])->Ordering {
         let param=|p:u32|params[p as usize].expect("scan constant");
         let cmp=|position:usize| match self.pattern[position] {
@@ -246,6 +258,19 @@ mod tests {
         for (i,a) in encodings.iter().enumerate() {
             for b in &encodings[i+1..] {assert_ne!(a,b);}
         }
+    }
+
+    #[test]
+    fn a_selector_reads_the_object_key_for_an_object_or_an_interval() {
+        let pattern=|object|[Slot::Variable(0),Slot::Parameter(1),object];
+        let bound=|v|Interval{lower:Some((v,true)),upper:None};
+        let upper=|v|Interval{lower:None,upper:Some((v,false))};
+        // A fixed object, a lower bound and an upper bound each read the key.
+        assert!(scan(pattern(Slot::Parameter(2)),Interval::default()).reads_object_key());
+        assert!(scan(pattern(Slot::Variable(2)),bound(3)).reads_object_key());
+        assert!(scan(pattern(Slot::Variable(2)),upper(3)).reads_object_key());
+        // The predicate prefix alone does not.
+        assert!(!scan(pattern(Slot::Variable(2)),Interval::default()).reads_object_key());
     }
 
     #[test]

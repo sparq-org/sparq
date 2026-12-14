@@ -11,14 +11,14 @@ existing `sparq_zk::sig::SecretKey` and a fresh private field salt. Its canonica
 proof configuration must name `schnorr-poseidon2-merkle-2026` with
 `https://w3id.org/security#cryptosuite`.
 
-`indexed::{issue, verify}` is the indexed revision `schnorr-poseidon2-merkle-pos-2026`:
-the same member plus one signed tree over the same quad hashes, same leaf salting and
-node hashing, sorted by the P-O-S index key, so a proof can open a contiguous run of
-leaves. `indexed::Index` gives the holder that tree's positions, root and paths, and an
-indexed opening admits one credential per issuer. Its definition — identifier, sort key,
-leaves, signed message, interval rule, refusals, issuer assumptions — and its pinned test
-vector are under "The indexed member" in the
-[Merkle credentials skill](../../skills/merkle-credentials/SKILL.md).
+`indexed::{issue, verify, metadata}` is the indexed revision
+`schnorr-poseidon2-merkle-pos-2026`: the same member plus one signed tree over the same
+quad hashes, same leaf salting and node hashing, sorted by the P-O-S index key, so a proof
+can open a contiguous run of leaves. `indexed::Index` gives the holder that tree's
+positions, root and paths, and a plan that opens its scans by index admits one credential
+per issuer. Its definition — identifier, sort key, leaves, signed message, creation time,
+interval rule, refusals, issuer assumptions — and test vector are under "The indexed
+member" in the [Merkle credentials skill](../../skills/merkle-credentials/SKILL.md).
 
 Enable the default-off `sha256-salted` feature and use `sha256_salted::{issue, verify}` for the
 native Ed25519/SHA-256 successor. Its proof configuration names `eddsa-sha256-merkle-salted-2026`

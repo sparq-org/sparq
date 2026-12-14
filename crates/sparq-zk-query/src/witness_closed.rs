@@ -122,7 +122,7 @@ pub(crate) fn append_authenticated(
                     } else {
                         None
                     };
-                    row.push(crate::witness::value_read_opening(
+                    row.push(crate::witness::read_opening(plan)(
                         term.as_ref(),
                         plan.opening_profile().limits().object as usize,
                     )?);

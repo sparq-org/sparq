@@ -18,6 +18,20 @@ use crate::{
 };
 
 pub const METHOD: &str = "urn:sparq:vcq:method:noir-query:v1";
+/// Provisional identifier of the opened-scan profiles. Opened scans change the
+/// relation the method proves and the input-suite interface, so they take a
+/// method identifier of their own; the circuit method registers no
+/// configuration for the indexed member yet, and this identifier stands until
+/// that revision names one.
+pub const INDEXED_METHOD: &str = "urn:sparq:vcq:method:noir-query-pos:v1";
+/// The method identifier of an opening profile. Every profile outside the
+/// indexed member keeps the original identifier.
+pub fn method(profile: OpeningProfile) -> &'static str {
+    match profile {
+        OpeningProfile::Indexed { .. } => INDEXED_METHOD,
+        _ => METHOD,
+    }
+}
 pub const DIALECT: &str = "urn:sparq:sparql11";
 pub const PROFILE: &str = "urn:sparq:vcq:noir-query:poseidon2-cells:v1";
 pub const INDEXED_SUITE: &str = "urn:sparq:cryptosuite:schnorr-poseidon2-merkle-pos-2026";
@@ -100,7 +114,7 @@ pub fn descriptor(plan: &Plan, key: &[u8]) -> Result<MethodDescriptor, Error> {
         parameters.extend(n.to_be_bytes());
     }
     MethodDescriptor::new(
-        Identifier::new(METHOD).map_err(Error::Protocol)?,
+        Identifier::new(method(plan.opening_profile())).map_err(Error::Protocol)?,
         1,
         Identifier::new(PROFILE).map_err(Error::Protocol)?,
         Digest32::new(Sha256::digest(parameters).into()).map_err(Error::Protocol)?,
@@ -629,7 +643,11 @@ fn canonical_request(request: &Request, plan: &Plan) -> Result<String, Error> {
     );
     triple("_:r", &format!("{VCQ}query"), literal(stored.query()));
     triple("_:r", &format!("{VCQ}proofMethod"), "_:m".into());
-    triple("_:m", &format!("{VCQ}method"), format!("<{METHOD}>"));
+    triple(
+        "_:m",
+        &format!("{VCQ}method"),
+        format!("<{}>", method(plan.opening_profile())),
+    );
     triple("_:m", &format!("{VCQ}verificationKey"), bytes(&request.key));
     // The local structural encoding is an explicitly named method parameter,
     // never substituted for the request's RDF canonicalization.

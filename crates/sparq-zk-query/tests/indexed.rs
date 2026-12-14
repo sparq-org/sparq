@@ -443,6 +443,10 @@ fn indexed_integer_boundaries_and_interval() {
     support::complete(gate);
 }
 
+/// `Plan::validated_access` is the one funnel request creation, code generation
+/// and trace evaluation take an indexed access plan from, and it refuses a
+/// holder-binding policy there. Deleting that refusal makes the assertions
+/// below fail.
 #[test]
 fn indexed_holder_binding_is_refused_at_preparation() {
     use sparq_zk_query::{envelope_policy, plan::EnvelopeFeatures, statement::EnvelopeInputs};
@@ -472,9 +476,12 @@ fn indexed_holder_binding_is_refused_at_preparation() {
     }
 }
 
-/// An indexed opening admits one credential per issuer across its occupied
-/// slots. Removing `indexed::check_one_credential_per_issuer` from
-/// `witness_envelope::render_authorized` makes the first assertion below fail.
+/// A plan that opens its scans by index admits one credential per issuer across
+/// its occupied slots; a full opening under the same profile keeps the base
+/// method's whole-credential rule. Removing
+/// `indexed::check_one_credential_per_issuer` from
+/// `witness_envelope::render_authorized` makes the two refusals below fail, and
+/// widening it back to every indexed profile makes the last assertion fail.
 #[test]
 fn an_indexed_opening_admits_one_credential_per_issuer() {
     const TWO:Bounds=Bounds{credentials:2,quads_per_credential:8,rows_per_table:4};
@@ -493,6 +500,11 @@ fn an_indexed_opening_admits_one_credential_per_issuer() {
     let other=indexed_with_key(&quad("urn:s2",2),1,"urn:issuer:2","urn:method:2",&second);
     assert_eq!(one.issuer,same.issuer);
     assert_ne!(one.issuer,other.issuer);
+    // The same issuer, key, content and salt: one issuer, two credentials of
+    // equal content, so one signed message.
+    let twin=indexed_with_key(&quad("urn:s1",1),0,"urn:issuer","urn:method",&first);
+    assert_eq!(one.signed_message().unwrap(),twin.signed_message().unwrap());
+    assert_ne!(one.signed_message().unwrap(),same.signed_message().unwrap());
 
     let mut policy=authenticated::canonical_policy();
     policy.trust_members.push(sparq_zk_query::envelope_policy::TrustMember {
@@ -500,17 +512,175 @@ fn an_indexed_opening_admits_one_credential_per_issuer() {
         verification_method:oxrdf::NamedNode::new("urn:method:2").unwrap(),
         key:second.public_key(),
     });
-    let plan=lower(ASK,TWO).unwrap().with_opening_profile(profile(1,false));
-    let render=|pair:[&Credential;2]| {
+    let render=|plan:&sparq_zk_query::plan::Plan,pair:[&Credential;2]| {
         let data=[pair[0].cells(0).unwrap(),pair[1].cells(1).unwrap()];
-        let trace=evaluate(&plan,&data,&SuiteEncoder).unwrap();
-        prover_toml_enveloped(&plan,&[pair[0].clone(),pair[1].clone()],&trace,[7;32],[4;32],
+        let trace=evaluate(plan,&data,&SuiteEncoder).unwrap();
+        prover_toml_enveloped(plan,&[pair[0].clone(),pair[1].clone()],&trace,[7;32],[4;32],
             EnvelopeInput{policy:&policy,evidence:&EnvelopeWitness::default(),revealed:None})
     };
-    assert_eq!(render([&one,&same]).err(),Some(Error::Invalid("indexed issuer repeated".into())));
+    let source=|plan:&sparq_zk_query::plan::Plan| codegen::generate(plan).unwrap().files
+        .into_values().collect::<String>();
+
+    let opened=lower(ASK,TWO).unwrap().with_opening_profile(profile(1,false));
+    assert!(opened.opens_scans_by_index());
+    assert!(source(&opened).contains("one_credential_per_issuer"));
+    let repeated=Some(Error::Invalid("indexed issuer repeated".into()));
+    assert_eq!(render(&opened,[&one,&same]).err(),repeated);
+    assert_eq!(render(&opened,[&one,&twin]).err(),repeated);
     // Two issuers over the same two documents render, so the refusal is about
     // the issuer and not about the slots or the documents.
-    assert!(render([&one,&other]).is_ok());
+    assert!(render(&opened,[&one,&other]).is_ok());
+
+    // A full opening under the same profile keeps the base method's rule:
+    // two credentials of one issuer are separated by their content, and
+    // `ops_core_statement::check_suite_dataset` admits one signed message once.
+    let whole=lower("ASK { <urn:s1> ?p ?v }",TWO).unwrap().with_opening_profile(profile(1,false));
+    assert!(!whole.opens_scans_by_index());
+    let whole_source=source(&whole);
+    assert!(!whole_source.contains("one_credential_per_issuer"));
+    assert!(whole_source.contains("check_suite_dataset"));
+    assert!(render(&whole,[&one,&same]).is_ok());
+}
+
+/// Opened scans change the relation the method proves, so an indexed profile
+/// declares its own provisional method identifier and every other profile keeps
+/// the original one. The descriptor and `request::method` are two of the three
+/// surfaces that carry it; the third, the request's canonical RDF, is asserted
+/// in `sparq-zk-query-wasm`. Making `request::method` constant makes the
+/// assertions below fail.
+#[test]
+fn the_declared_method_identifier_follows_the_opening_profile() {
+    use sparq_zk_query::request::{descriptor, method, INDEXED_METHOD, METHOD};
+    let key = vec![37; 8];
+    let declared = |p: OpeningProfile| {
+        let plan = lower(ASK, B).unwrap().with_opening_profile(p);
+        let iri = descriptor(&plan, &key).unwrap().method().as_str().to_owned();
+        assert_eq!(iri, method(p));
+        iri
+    };
+    for p in [profile(1, false), profile(64, false), profile(1, true)] {
+        assert_eq!(declared(p), INDEXED_METHOD);
+    }
+    for p in [
+        OpeningProfile::Solid,
+        OpeningProfile::Extended,
+        OpeningProfile::LongObjects,
+    ] {
+        assert_eq!(declared(p), METHOD);
+    }
+}
+
+/// A filter read through a private opening admits the `xsd:string` literals and
+/// the literals whose comparison key has the class `0x01`, `0x03`, `0x05` or
+/// `0x08`, each over the object capacity. A zone-free `xsd:dateTime` carries
+/// the class `0x04`, so it is a named refusal at rendering; two zoned ones
+/// render; and a zoned value against a zone-free one is the interpreter's own
+/// refusal before any rendering. Removing the check in
+/// `witness::indexed_read_opening` makes the local-value refusal below fail.
+#[test]
+fn an_indexed_filter_read_admits_the_circuit_s_value_classes() {
+    let dt=|lexical:&str|
+        format!("\"{lexical}\"^^<http://www.w3.org/2001/XMLSchema#dateTime>");
+    let policy=authenticated::canonical_policy();
+    let render=|object:&str,constant:&str| {
+        let credential=indexed_credential(&format!("<urn:s1> <urn:p> {object} .\n"));
+        let query=format!("ASK {{ ?s <urn:p> ?o FILTER(?o > {constant}) }}");
+        let plan=lower(&query,B).unwrap().with_opening_profile(profile(1,false));
+        let data=[credential.cells_with_profile(0,plan.opening_profile()).unwrap()];
+        let trace=evaluate(&plan,&data,&SuiteEncoder)?;
+        assert_eq!(trace.result,ResultValue::Ask(true));
+        prover_toml_enveloped(&plan,&[credential],&trace,[7;32],[4;32],
+            EnvelopeInput{policy:&policy,evidence:&EnvelopeWitness::default(),revealed:None})
+            .map(|_|())
+    };
+    let zoned=dt("2026-01-01T00:00:00Z");
+    let local=dt("2026-01-01T00:00:00");
+    assert!(render(&zoned,&dt("2025-01-01T00:00:00Z")).is_ok());
+    assert_eq!(render(&local,&dt("2025-01-01T00:00:00")).err(),
+        Some(Error::Unsupported("indexed read datatype".into())));
+    // Across the two readings the comparison itself is refused, so no witness
+    // is reached in either direction.
+    for (object,constant) in [(&zoned,&local),(&local,&zoned)] {
+        assert_eq!(render(object,constant).err(),
+            Some(Error::Unsupported("mixed timezone comparison".into())));
+    }
+}
+
+/// Ordinary and closed value reads under one profile select the same read
+/// checker and the same rendered opening, so a credential an ordinary filter
+/// reads is one a closed read reads as well. Restoring the separate selection
+/// in `codegen_closed::emit_reads` or `witness_closed` makes the closed reads
+/// below fail.
+#[test]
+fn ordinary_and_closed_value_reads_share_the_profile_s_selection() {
+    let xsd=|t:&str| format!("http://www.w3.org/2001/XMLSchema#{t}");
+    // A built-in integer subtype: the comparison key reads it as a decimal,
+    // and the datatype IRI fits the datatype backing.
+    let source=format!("<urn:s1> <urn:p> \"2\"^^<{}> .\n",xsd("int"));
+    let credential=indexed_credential(&source);
+    let policy=authenticated::canonical_policy();
+    let render=|query:&str| {
+        let plan=lower(query,B).unwrap().with_opening_profile(profile(1,false));
+        let data=[credential.cells_with_profile(0,plan.opening_profile()).unwrap()];
+        let trace=evaluate(&plan,&data,&SuiteEncoder).unwrap();
+        let source=codegen::generate(&plan).unwrap().files.into_values().collect::<String>();
+        let witness=prover_toml_enveloped(&plan,std::slice::from_ref(&credential),&trace,[7;32],[4;32],
+            EnvelopeInput{policy:&policy,evidence:&EnvelopeWitness::default(),revealed:None});
+        (plan.opens_scans_by_index(),source,witness)
+    };
+    // An ordinary filter read over an opened run.
+    let ordinary=render("ASK { ?s <urn:p> ?o FILTER(?o > 1) }");
+    assert!(ordinary.0);
+    assert!(ordinary.1.contains("ops_core_reads::check_indexed"));
+    assert!(ordinary.2.is_ok(),"{:?}",ordinary.2.err());
+    // A computed column is a closed node, so the same profile opens every
+    // credential whole and reads the same literal through a closed read site.
+    let closed=render("SELECT ?s (?o > 1 AS ?a) WHERE { ?s <urn:p> ?o }");
+    assert!(!closed.0);
+    assert!(closed.1.contains("ops_core_reads::check_indexed"));
+    assert!(closed.2.is_ok(),"{:?}",closed.2.err());
+}
+
+/// A selector that fixes an object reads the comparison key of every leaf of
+/// its run and of both bracketing neighbours, so each of those object literals
+/// is opened over the opening profile's object capacity and the suite's
+/// 41-byte datatype capacity. Each refusal names the capacity it is about.
+/// Removing the datatype name from `witness::term_opening_with_capacity` makes
+/// the last refusal below fail.
+#[test]
+fn a_selector_run_and_its_neighbours_open_within_their_backings() {
+    let xsd=|t:&str| format!("http://www.w3.org/2001/XMLSchema#{t}");
+    let quad=|s:&str,value:&str,datatype:&str|
+        format!("<urn:{s}> <urn:p> \"{value}\"^^<{}> .\n",xsd(datatype));
+    let query=format!("SELECT ?s WHERE {{ ?s <urn:p> \"2\"^^<{}> }}",xsd("integer"));
+    // The run is the one match; `lo` brackets it below and `hi` above.
+    let render=|lo:String,hi:String| {
+        let credential=indexed_credential(&format!("{lo}{}{hi}",quad("mid","2","integer")));
+        let data=[credential.cells(0).unwrap()];
+        let plan=lower(&query,B).unwrap().with_opening_profile(profile(1,false));
+        assert!(plan.opens_scans_by_index());
+        let trace=evaluate(&plan,&data,&SuiteEncoder).unwrap();
+        prover_toml_enveloped(&plan,&[credential],&trace,[7;32],[4;32],
+            EnvelopeInput{policy:&authenticated::canonical_policy(),
+                evidence:&EnvelopeWitness::default(),revealed:None})
+    };
+    let padded=|digits:usize,value:&str| format!("{}{value}","0".repeat(digits-value.len()));
+    let capacity=profile(1,false).limits().object as usize;
+    // Both neighbours at exactly the object capacity, on both sides.
+    assert!(render(quad("lo",&padded(capacity,"1"),"integer"),
+        quad("hi",&padded(capacity,"30"),"integer")).is_ok());
+    // One byte over it, on either side. The profile's own quad check names it
+    // ahead of the backing.
+    let over=Some(Error::Capacity("opening profile lexical bytes".into()));
+    assert_eq!(render(quad("lo",&padded(capacity+1,"1"),"integer"),
+        quad("hi","3","integer")).err(),over);
+    assert_eq!(render(quad("lo","1","integer"),
+        quad("hi",&padded(capacity+1,"30"),"integer")).err(),over);
+    // A neighbour of the same comparison class whose datatype IRI is longer
+    // than the datatype backing.
+    assert!(xsd("unsignedInt").len()>profile(1,false).limits().datatype as usize);
+    assert_eq!(render(quad("lo","1","unsignedInt"),quad("hi","3","integer")).err(),
+        Some(Error::Capacity("term opening datatype bytes".into())));
 }
 
 /// A backend that compiles nothing. Only its presence matters here.

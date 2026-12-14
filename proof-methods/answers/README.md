@@ -43,7 +43,7 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 | IRI suffix | Rust adapter | Cryptosuites | Mode and evidence |
 |---|---|---|---|
 | `noir-query:v1` | `Circuit::prepare` | `schnorr-poseidon2-merkle-2026` | Hidden or revealed, pinned query key and plan |
-| `noir-query-pos:v1` | `Circuit::prepare_with_profile` with `OpeningProfile::Indexed` | `schnorr-poseidon2-merkle-pos-2026` | Hidden or revealed, `Wallet::indexed` credentials and `Key::IndexedSchnorr` |
+| `noir-query-pos:v1` (provisional) | `Circuit::prepare_with_profile` with `OpeningProfile::Indexed` | `schnorr-poseidon2-merkle-pos-2026` | Hidden or revealed, `Wallet::indexed` credentials and `Key::IndexedSchnorr` |
 | `risc0-authenticated-rdf:v5` | `ZkVm::new` | `eddsa-rdfc-2022`, `ecdsa-rdfc-2019` (P-256), `eddsa-sha256-merkle-2026` | Hidden, pinned image and succinct receipt, default graph only |
 | `full-disclosure:v1` | `FullDisclosure`, `FullDisclosureEcdsa` | `eddsa-rdfc-2022`, `ecdsa-rdfc-2019` (P-256) | Disclosed, complete credentials |
 | `selective-disclosure:v1` | `SelectiveDisclosure`, `SelectiveDisclosureBbs` | `ecdsa-sd-2023`, `bbs-2023` (baseline) | Disclosed, authenticated subset |

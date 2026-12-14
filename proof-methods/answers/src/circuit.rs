@@ -7,7 +7,7 @@ use sparq_zk::sig;
 use sparq_zk_query::{
     Error,
     answer::Answer as NativeAnswer,
-    capacity::{Bounds,OpeningProfile},
+    capacity::{Bounds, OpeningProfile},
     credential::SuiteEncoder,
     envelope_policy::{PolicyInput, TrustMember},
     method::{Compiler, Presentation},
@@ -47,14 +47,20 @@ impl<'a> Circuit<'a> {
         bounds: Bounds,
         mode: SignatureMode,
     ) -> Outcome<Self> {
-        Self::prepare_with_profile(compiler,query,bounds,mode,OpeningProfile::default())
+        Self::prepare_with_profile(compiler, query, bounds, mode, OpeningProfile::default())
     }
 
     /// The indexed suite has a separate method offer, credential set and key.
     pub fn prepare_with_profile(
-        compiler: &'a Compiler, query:&str,bounds:Bounds,mode:SignatureMode,opening:OpeningProfile,
+        compiler: &'a Compiler,
+        query: &str,
+        bounds: Bounds,
+        mode: SignatureMode,
+        opening: OpeningProfile,
     ) -> Outcome<Self> {
-        let prepared=compiler.prepare_with_opening_profile(query,bounds,None,opening).map_err(refusal)?;
+        let prepared = compiler
+            .prepare_with_opening_profile(query, bounds, None, opening)
+            .map_err(refusal)?;
         Ok(Self {
             compiler,
             bounds,
@@ -122,7 +128,8 @@ impl<'a> Circuit<'a> {
         let mut policy = PolicyInput::default();
         for k in &req.keys {
             let indexed = matches!(self.opening, OpeningProfile::Indexed { .. });
-            if let (true, Key::IndexedSchnorr(key)) | (false,Key::Schnorr(key)) = (indexed,&k.key) {
+            if let (true, Key::IndexedSchnorr(key)) | (false, Key::Schnorr(key)) = (indexed, &k.key)
+            {
                 policy.trust_members.push(TrustMember {
                     issuer: NamedNode::new(&k.issuer).map_err(|_| Rejection::Issuer)?,
                     verification_method: NamedNode::new(&k.verification_method)
@@ -173,9 +180,12 @@ impl ProofMethod for Circuit<'_> {
             SignatureMode::Hidden => (Mode::Hidden, Disclosure::OnlyResult),
             SignatureMode::Revealed => (Mode::Revealed, Disclosure::Signatures),
         };
-        let (iri,suite)= match self.opening {
-            OpeningProfile::Indexed{..} => ("urn:sparq:vcq:method:noir-query-pos:v1",sparq_merkle_suite::indexed::NAME),
-            _ => (request::METHOD,sparq_merkle_suite::poseidon::SCHNORR_POSEIDON2_MERKLE_2026),
+        // One identifier per profile, shared with the request descriptor and
+        // the request's canonical RDF.
+        let iri = request::method(self.opening);
+        let suite = match self.opening {
+            OpeningProfile::Indexed { .. } => sparq_merkle_suite::indexed::NAME,
+            _ => sparq_merkle_suite::poseidon::SCHNORR_POSEIDON2_MERKLE_2026,
         };
         Declaration {
             iri,
@@ -204,9 +214,9 @@ impl ProofMethod for Circuit<'_> {
         now: &dyn Fn() -> u64,
     ) -> Outcome<Evidence> {
         let inner = self.inner(req, digest)?;
-        let credentials=match self.opening {
-            OpeningProfile::Indexed{..}=>&wallet.indexed,
-            _=>&wallet.circuit,
+        let credentials = match self.opening {
+            OpeningProfile::Indexed { .. } => &wallet.indexed,
+            _ => &wallet.circuit,
         };
         let p = self
             .compiler

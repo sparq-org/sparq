@@ -516,6 +516,46 @@ mod tests {
         }
     }
 
+    /// The request's canonical RDF declares the method identifier of its
+    /// opening profile, the same one the descriptor carries. Making
+    /// `request::method` constant makes the assertions below fail.
+    #[test]
+    fn the_request_rdf_declares_the_profile_s_method_identifier() {
+        use sparq_zk_query::request::{descriptor, method, INDEXED_METHOD, METHOD};
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../js/zk-query/test/fixtures/authenticated.json"
+        ))
+        .unwrap();
+        let wire: RequestWire = serde_json::from_value(fixture["request"].clone()).unwrap();
+        let key = bytes(&wire.verification_key).unwrap();
+        for (name, run, expected) in [
+            (None, None, METHOD),
+            (Some("indexed"), Some(1), INDEXED_METHOD),
+        ] {
+            let mut policy = wire.policy.clone();
+            policy.opening_profile = name.map(str::to_owned);
+            policy.opened_run = run;
+            let request = native(&wire.query, &policy, &wire.nonce, &key).unwrap();
+            let plan = request.plan().unwrap();
+            assert_eq!(method(plan.opening_profile()), expected);
+            assert_eq!(descriptor(&plan, &key).unwrap().method().as_str(), expected);
+            assert!(
+                request
+                    .canonical_rdf()
+                    .contains(&format!("<{}>", expected)),
+                "{}",
+                request.canonical_rdf()
+            );
+            // The other identifier is nowhere in the same document.
+            let other = if expected == METHOD {
+                INDEXED_METHOD
+            } else {
+                METHOD
+            };
+            assert!(!request.canonical_rdf().contains(&format!("<{}>", other)));
+        }
+    }
+
     #[test]
     fn catalogue_checks_public_row_limit_before_witness_preparation() {
         let fixture: Value = serde_json::from_str(include_str!(

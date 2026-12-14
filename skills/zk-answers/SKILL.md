@@ -77,7 +77,8 @@ evidence hooks on the trait alone do not implement the protocol checks.
   A repeated signed message yields `Rejection::Credential`.
 - `Circuit::prepare_with_profile` takes the same arguments plus a
   `capacity::OpeningProfile`. `OpeningProfile::Indexed { run, presence }` is a
-  separate method offer with its own verification-method IRI, cryptosuite and
+  separate method offer with its own provisional method IRI
+  (`sparq_zk_query::request::INDEXED_METHOD`), cryptosuite and
   key: issue with `sparq_merkle_suite::indexed::issue`, put those credentials in
   `Wallet::indexed` rather than `Wallet::circuit`, and pin the issuer with
   `Key::IndexedSchnorr`. Following the `Wallet::circuit` instructions alone

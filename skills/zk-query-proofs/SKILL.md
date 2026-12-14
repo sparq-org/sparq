@@ -341,41 +341,70 @@ opening supplies paths alone; it is admitted only for a positive `ASK` with no
 `LIMIT`/`OFFSET`, and the circuit additionally asserts the released answer is
 true.
 
-The two openings fail differently outside their shapes, and the difference
-matters when choosing a profile. A **range** opening *falls back*: any plan or
-pattern it cannot open keeps the Poseidon2 member's full recomputation under the
-same indexed profile, with the same plan hash and the same answer. A **presence**
-opening *refuses*: the profile admits no plan whose scans it cannot open, so a
-non-`ASK` form, a closed-graph operator, a `LIMIT`/`OFFSET`, an envelope consumer
-beyond issuer authorization, or a plan with no scan at all is
-`Error::Unsupported("presence requires positive ASK")` at preparation rather than
-a full opening. An `indexed-presence` `ASK ... LIMIT 1` is therefore a refusal,
-not a slower proof. Under a **range** opening the same shapes instead force the
-full fallback across every scan: a closed-graph operator, or a status, validity
-or freshness consumer, keeps full recomputation, as does anything else outside
-these shapes. Holder binding is
-the one envelope consumer with no fallback — its signed Multikey literal is
-longer than every indexed opening's object capacity, so an indexed profile with a
-holder-binding policy is refused at preparation with
+The two profiles have separate admission rules, and they fail differently
+outside them. Both start from an **openable** plan: one with no envelope
+consumer beyond issuer authorization (`envelopeFeatures` is 0) and no
+closed-graph operator, so every node is unit, scan, values, join, filter,
+projection, distinct or slice.
+
+- A **range** opening applies to an openable plan with at least one scan whose
+  scan patterns each have a constant predicate with a variable subject, or three
+  constants. `SELECT` and `ASK` are both eligible, and a `LIMIT`/`OFFSET` is an
+  ordinary node, so `ASK { ?s <urn:p> ?o } LIMIT 1` still opens a range.
+- A **presence** opening applies to an openable plan that is `ASK`, has at least
+  one scan and has no `LIMIT`/`OFFSET`; its scan patterns are free.
+
+Outside its rule a **range** opening *falls back*: the plan keeps the Poseidon2
+member's full recomputation under the same indexed profile, with the same plan
+hash and the same answer. Outside its rule a **presence** opening *refuses*:
+`Error::Unsupported("presence requires positive ASK")` at preparation, so an
+`indexed-presence` `ASK ... LIMIT 1` is a refusal and not a slower proof. Holder
+binding is the one envelope consumer with no fallback — its signed Multikey
+literal is longer than every indexed opening's object capacity, so an indexed
+profile with a holder-binding policy is refused at preparation with
 `Error::Unsupported("indexed holder binding")` instead of selecting a full opening
 that cannot render. Use the `long-objects` profile and the Poseidon2 member for
-holder-bound requests.
+holder-bound requests. The run capacity is independent of both rules: a run
+longer than `run` is `Error::Capacity("opened run")` under either profile,
+whatever the plan's shape.
 
 A run longer than `run` is a named
 capacity refusal, never a truncation. Both openings are generated Noir programs,
 so a `Compiler::native(..)` configured with a native backend refuses an indexed
 profile with `Error::Unsupported("indexed opening requires Noir")` rather than
-compile a program without the index checks. An indexed opening also admits one
-credential per issuer: the circuit asserts that the occupied credential slots
-carry pairwise different signed issuer digests, and the host refuses a repeated
-issuer by name before rendering a witness. Value reads under an indexed profile
-check each opened literal's key against its own opened datatype over the full
-object backing rather than against a compiled per-column datatype profile, so
-every datatype the key relation reads as the same class is admitted — the
-built-in integer subtypes included. A selector literal the key relation does not
-read as an integer, a decimal, a date, a date-time, a boolean or a string is a
-named refusal, `Error::Unsupported("indexed read datatype")`, when the witness is
-rendered. The
+compile a program without the index checks. Opened scans take their own
+provisional method identifier, `request::INDEXED_METHOD`; `request::method` is
+the one function the request descriptor, the request's canonical RDF and the
+answers offer all read it from, and every other profile keeps `request::METHOD`.
+
+A plan that opens its scans by index admits one credential per issuer: the
+circuit asserts that the occupied credential slots carry pairwise different
+signed issuer digests, and the host refuses a repeated issuer by name before
+rendering a witness. A full opening under the same profile keeps the base
+method's rule instead, which separates two credentials of one issuer by their
+content.
+
+Two kinds of read under an indexed profile read a literal's comparison key.
+A **filter read**, ordinary or closed, goes through a private opening: it admits
+the `xsd:string` literals and the literals whose comparison key has the class
+`0x01`, `0x03`, `0x05` or `0x08`, each over the profile's object capacity, and
+refuses the rest with `Error::Unsupported("indexed read datatype")` when the
+witness is rendered. Reading the admitted set by comparison-key class rather
+than by datatype name admits every built-in integer subtype, and a zone-free
+`xsd:dateTime`, whose class is `0x04`, is refused. A literal equal to a
+constant of the query is read through that constant and takes no private
+opening. A **selector** that fixes an object or carries an interval instead
+reads the literals of its run and of both bracketing neighbours through the
+circuit's key check, over the same object capacity; it imposes no datatype rule
+of its own, and a selector that fixes the predicate prefix alone reads no key.
+Each backing names its own capacity when a literal does not fit:
+`Error::Capacity("opening profile lexical bytes")` for a lexical form beyond the
+object capacity, and `Error::Capacity("term opening datatype bytes")` for a
+datatype IRI beyond 41 bytes, which the longer `xsd:integer` subtype IRIs
+exceed — `xsd:unsignedInt` and `xsd:nonNegativeInteger` among them — whatever
+class the key relation gives them.
+
+The
 member these openings read, its index key, its signed message and the issuer-side
 ordering a verifier still relies on are defined under "The indexed member" in the
 [merkle-credentials skill](../merkle-credentials/SKILL.md). An

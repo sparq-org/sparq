@@ -21,6 +21,46 @@ pub fn generate(plan: &Plan) -> Result<Package, Error> {
     generate_enveloped(plan)
 }
 
+/// The read checker of one value-read site, with the arguments that precede
+/// `parameters`. Under an indexed opening a read checks each opened literal's
+/// key against its own opened datatype over the full object backing, so it
+/// takes no compiled column profile. Ordinary and closed value reads select
+/// the same way.
+pub(crate) fn read_checker(
+    plan: &Plan,
+    identity: bool,
+    profiles: &[u32],
+) -> (&'static str, String) {
+    if matches!(
+        plan.opening_profile(),
+        crate::capacity::OpeningProfile::Indexed { .. }
+    ) {
+        let checker = if identity {
+            "check_identity_indexed"
+        } else {
+            "check_indexed"
+        };
+        return (checker, String::new());
+    }
+    if profiles.iter().any(|&p| p != READ_ALL) {
+        let checker = if identity {
+            "check_identity_profiled"
+        } else {
+            "check_profiled"
+        };
+        return (
+            checker,
+            format!("{}, ", array(profiles.iter().map(u32::to_string))),
+        );
+    }
+    let checker = if identity {
+        "check_identity_equalities"
+    } else {
+        "check_with_parameters"
+    };
+    (checker, String::new())
+}
+
 /// Suite-opening fixture without the canonical envelope or dataset assertion.
 /// Native preparation uses `generate`.
 pub fn generate_suite_fixture(plan: &Plan) -> Result<Package, Error> {
@@ -257,11 +297,11 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             }
         }
         writeln!(source,"    let credential_flags = core::ops_core_suite::credential_mode_flags::<{}>(credential_count, bounds[0], signature_mode, revealed_count, revealed_messages, revealed_keys);",cap.credentials).unwrap();
-        if indexed {
+        if partial {
+            // The issuer-only rule belongs to a plan that opens scans. A full
+            // opening keeps the whole-credential rule of the base method.
             let headers = array((0..capacities.len()).map(|c| format!("header_{c}")));
             writeln!(source,"    core::indexed::one_credential_per_issuer({headers}, credential_flags);").unwrap();
-        }
-        if partial {
             indexed::open(&mut source,plan,&access,term);
         } else {
         let mut offset = 0;
@@ -407,29 +447,12 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                     let profiles = filter_read_profiles(plan, *a, expr, &read_columns);
                     let identity = identity_string_reads(expr);
                     let columns = array(read_columns.iter().map(usize::to_string));
-                    if indexed {
-                        let checker = if identity { "check_identity_indexed" } else { "check_indexed" };
-                        writeln!(
-                            source,
-                            "    core::ops_core_reads::{checker}(t{a}, reads_{i}, {columns}, parameters);"
-                        )
-                        .unwrap();
-                    } else if profiles.iter().any(|&p| p != READ_ALL) {
-                        let checker = if identity { "check_identity_profiled" } else { "check_profiled" };
-                        writeln!(
-                            source,
-                            "    core::ops_core_reads::{checker}(t{a}, reads_{i}, {columns}, {}, parameters);",
-                            array(profiles.iter().map(u32::to_string))
-                        )
-                        .unwrap();
-                    } else {
-                        let checker = if identity { "check_identity_equalities" } else { "check_with_parameters" };
-                        writeln!(
-                            source,
-                            "    core::ops_core_reads::{checker}(t{a}, reads_{i}, {columns}, parameters);"
-                        )
-                        .unwrap();
-                    }
+                    let (checker, extra) = read_checker(plan, identity, &profiles);
+                    writeln!(
+                        source,
+                        "    core::ops_core_reads::{checker}(t{a}, reads_{i}, {columns}, {extra}parameters);"
+                    )
+                    .unwrap();
                 }
                 let mut steps = vec![];
                 expression(

@@ -178,6 +178,10 @@ impl Credential {
             .collect()
     }
     pub fn metadata(&self) -> Result<sparq_merkle_suite::metadata::Metadata, Error> {
+        if self.is_indexed() {
+            return sparq_merkle_suite::indexed::metadata(&self.credential.proof_config, &self.issuer)
+                .map_err(suite_error);
+        }
         sparq_merkle_suite::metadata::from_configuration(
             &self.credential.proof_config,
             &self.issuer,

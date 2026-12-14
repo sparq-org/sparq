@@ -134,6 +134,17 @@ pub struct TermCell {
 /// The field encoding of a term. Triple terms are outside this member.
 /// Blank-node scope belongs to the dataset cell, not the issuer's RDF encoding.
 pub fn term_cell(term: &Term, credential: u32) -> Result<TermCell, Error> {
+    term_cell_with(term, credential, true)
+}
+
+/// `legacy_timezone` selects the timezone reading of the literal's comparison
+/// key. The legacy reading belongs to the two older suite identifiers; a member
+/// outside them reads a timezone as the current key relation does.
+pub(crate) fn term_cell_with(
+    term: &Term,
+    credential: u32,
+    legacy_timezone: bool,
+) -> Result<TermCell, Error> {
     if matches!(term, Term::Triple(_)) {
         return Err(Error("triple terms are not admitted"));
     }
@@ -142,7 +153,11 @@ pub fn term_cell(term: &Term, credential: u32) -> Result<TermCell, Error> {
     let (key, dt, lang) = if let Term::Literal(literal) = term {
         bytes.truncate(bytes.len() - KEY_BYTES);
         (
-            comparison_key(literal),
+            if legacy_timezone {
+                comparison_key(literal)
+            } else {
+                crate::keys::current_timezone_comparison_key(literal)
+            },
             hash_bytes(DATATYPE_DOMAIN, literal.datatype().as_str().as_bytes()),
             hash_bytes(LANGUAGE_DOMAIN, literal.language().unwrap_or("").as_bytes()),
         )
@@ -368,17 +383,11 @@ pub(crate) fn issue_for(
     let count = u32::try_from(rows.len()).map_err(|_| Error("quad count exceeds member range"))?;
     let root = root(&rows.iter().map(|(q, _)| *q).collect::<Vec<_>>(), salt)?;
     let digest: [u8; 32] = Sha256::digest(proof_config.as_bytes()).into();
-    let metadata = crate::metadata::from_configuration(&proof_config, &key.public_key())?;
     let ordered: String = rows.iter().map(|(_, line)| format!("{line}\n")).collect();
     let message = if member == crate::indexed::NAME {
-        crate::indexed::Index::build(&ordered, salt)?.message(
-            salt,
-            count,
-            root,
-            &digest,
-            metadata.digest,
-        )
+        crate::indexed::message_for(&ordered, &proof_config, &key.public_key(), salt, count, root)?
     } else {
+        let metadata = crate::metadata::from_configuration(&proof_config, &key.public_key())?;
         signed_message(salt, count, root, &digest, metadata.digest)
     };
     let signature = sig::sign_deterministic(key, &message);

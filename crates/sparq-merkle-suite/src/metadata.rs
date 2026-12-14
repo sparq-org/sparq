@@ -58,7 +58,19 @@ pub struct Metadata {
     pub digest: Fr,
 }
 /// Extract metadata before issuance/verification. This helper alone does not verify a signature.
+/// The creation time takes the legacy timezone reading, which the two older
+/// suite identifiers use; `indexed::metadata` is the indexed member's form.
 pub fn from_configuration(configuration: &str, key: &sig::PublicKey) -> Result<Metadata, Error> {
+    from_configuration_with(configuration, key, true)
+}
+
+/// `legacy_timezone` selects the timezone reading of the creation time's
+/// comparison key, which its cell and so the metadata digest cover.
+pub(crate) fn from_configuration_with(
+    configuration: &str,
+    key: &sig::PublicKey,
+    legacy_timezone: bool,
+) -> Result<Metadata, Error> {
     let quads = oxttl::NQuadsParser::new()
         .for_slice(configuration.as_bytes())
         .collect::<Result<Vec<_>, _>>()
@@ -103,7 +115,7 @@ pub fn from_configuration(configuration: &str, key: &sig::PublicKey) -> Result<M
     let key = key_cell(key)?;
     let created_enc = created
         .as_ref()
-        .map(|t| p::term_cell(t, 0).map(|c| c.enc))
+        .map(|t| p::term_cell_with(t, 0, legacy_timezone).map(|c| c.enc))
         .transpose()?
         .unwrap_or(Fr::from(0u64));
     let digest = poseidon2::hash(&[Fr::from(METADATA_DOMAIN), created_enc, key.enc, method_enc]);

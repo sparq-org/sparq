@@ -42,7 +42,7 @@ pub(super) fn open(source:&mut String, plan:&Plan, access:&Access, term:impl Fn(
             let bound=|v:Option<(u32,bool)>|v.map_or(("unbound()".into(),false),|(p,inc)|(term(p),inc));
             let (lo,include_lo)=bound(scan.interval.lower);
             let (hi,include_hi)=bound(scan.interval.upper);
-            key=u8::from(matches!(scan.pattern[2],Slot::Parameter(_)) || scan.interval.lower.is_some() || scan.interval.upper.is_some());
+            key=u8::from(scan.reads_object_key());
             writeln!(source,"    let query_{i}=core::indexed::Query {{pattern:{pattern},lo:{lo},hi:{hi},include_lo:{include_lo},include_hi:{include_hi}}};").unwrap();
         }
         for (c,n) in capacities.iter().enumerate() {
