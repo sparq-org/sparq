@@ -86,9 +86,10 @@ from each server. A generic rzup installation cannot provide those markers.
 Install the guest Rust toolchain with `rzup install rust 1.97.0` in the
 [expected RISC0_HOME](../sparql-evaluator/README.md#toolchain-and-use).
 The SDK build fetches a [checksum-pinned recursion archive](https://github.com/risc0/risc0/blob/1cc70cf05033a79ebc90f07c679cb4bd1cd301b9/risc0/circuit/recursion/build.rs).
-If access is restricted, set `RECURSION_SRC_PATH` to the absolute path of
-the matching cached zip before building either runtime. The SDK checks its
-digest and otherwise attempts the download.
+`build.sh` pulls that archive from the pinned checkout's Git LFS, which needs
+`git-lfs`. Otherwise set `RECURSION_SRC_PATH` to the absolute path of the
+matching zip. The SDK checks its digest either way. The CUDA runtime also
+needs `protoc` (`protobuf-compiler`).
 Use the same paper executable and guest for both measurements. Local loopback
 must be available for the SDK. From the repository root, with `device` and
 `gpu` set as above, run
