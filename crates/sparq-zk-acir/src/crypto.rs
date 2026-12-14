@@ -220,6 +220,37 @@ pub(crate) fn commitment(c: &Circuit, messages: &[W], active: &[W], salt: [u8; 3
     }
 }
 
+/// Poseidon2 over the domain, the salt reduced into the field and the active
+/// message prefix. The sponge length is 2 + count, and block `i > 0` starts with
+/// message `3i - 2`, so its prefix flag selects that block. Inactive messages are
+/// zero, which is the sponge's own padding of a partial block.
+pub(crate) fn poseidon2_commitment(
+    c: &Circuit,
+    messages: &[W],
+    active: &[W],
+    count: W,
+    salt: [u8; 32],
+    digest: &[W],
+) {
+    // Every field element is the reduction of some 32-byte salt, so the salt
+    // word needs no range check.
+    let salt = c.input(Fr::from_be_bytes_mod_order(&salt));
+    let mut words = vec![
+        c.constant(sparq_zk_query::credential::POSEIDON2_DATASET_DOMAIN),
+        salt,
+    ];
+    words.extend(messages);
+    let more: Vec<_> = (1..words.len().div_ceil(3))
+        .map(|i| active[3 * i - 2])
+        .collect();
+    let h = c.sponge(&words, c.add(c.constant(2), count), &more);
+    // The digest bytes are range checked with the statement. Canonical limbs
+    // make the 32 public bytes the unique big-endian encoding of h.
+    let [hi, lo] = c.split(h);
+    c.constrain(hi, c.pack(&digest[..16], 8));
+    c.constrain(lo, c.pack(&digest[16..], 8));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,6 +308,68 @@ mod tests {
             let active = std::array::from_fn::<_, 4, _>(|i| c.bit(i < count));
             distinct_messages(&c, &messages.map(|m| c.input(m)), &active);
             assert_eq!(c.check().is_ok(), valid, "{messages:?}");
+        }
+    }
+
+    #[test]
+    fn poseidon2_commitment_matches_the_host_for_every_active_prefix() {
+        use sparq_merkle_suite::poseidon::field_bytes;
+        use sparq_zk_query::plan::CommitmentHash;
+        let salt = [0xa5; 32];
+        let words = [11u32, 12, 13, 14].map(|m| Fr::from(m) * pow2(200) + Fr::from(m));
+        let mut code = None;
+        for count in 0..=4 {
+            let bytes: Vec<_> = words[..count].iter().map(|&w| field_bytes(w)).collect();
+            let run = |digest: [u8; 32]| {
+                let c = Circuit::default();
+                let public = digest.map(|b| c.public(b.into()));
+                let active: Vec<_> = (0..4).map(|i| c.bit(i < count)).collect();
+                let messages: Vec<_> = (0..4)
+                    .map(|i| c.input(if i < count { words[i] } else { ZERO }))
+                    .collect();
+                let n = c.input(count as u32);
+                poseidon2_commitment(&c, &messages, &active, n, salt, &public);
+                (c.check().is_ok(), c.bytecode().0)
+            };
+            let host = CommitmentHash::Poseidon2.commit(&bytes, salt).unwrap();
+            let (ok, program) = run(host);
+            assert!(ok, "count {count}");
+            assert_eq!(code.get_or_insert_with(|| program.clone()), &program);
+            // The other configuration's digest, and a neighbouring one, fail.
+            let sha = CommitmentHash::Sha256.commit(&bytes, salt).unwrap();
+            assert_ne!(sha, host);
+            assert!(!run(sha).0);
+            let mut next = host;
+            next[31] ^= 1;
+            assert!(!run(next).0);
+        }
+    }
+
+    #[test]
+    fn poseidon2_commitment_rejects_the_noncanonical_encoding() {
+        use sparq_zk_query::plan::CommitmentHash;
+        // A small digest plus the modulus still fits in 32 bytes.
+        let salt = (0u8..).find_map(|i| {
+            let salt = [i; 32];
+            let h = CommitmentHash::Poseidon2.commit(&[], salt).unwrap();
+            (h[0] < 0x10).then_some((salt, h))
+        });
+        let (salt, h) = salt.unwrap();
+        let mut wide = [0u8; 32];
+        let p = Fr::MODULUS.to_bytes_be();
+        let mut carry = 0u16;
+        for i in (0..32).rev() {
+            let v = h[i] as u16 + p[i] as u16 + carry;
+            wide[i] = v as u8;
+            carry = v >> 8;
+        }
+        assert_eq!(carry, 0);
+        for (digest, valid) in [(h, true), (wide, false)] {
+            let c = Circuit::default();
+            let public = digest.map(|b| c.public(b.into()));
+            let active = [c.bit(false)];
+            poseidon2_commitment(&c, &[c.zero()], &active, c.zero(), salt, &public);
+            assert_eq!(c.check().is_ok(), valid);
         }
     }
 

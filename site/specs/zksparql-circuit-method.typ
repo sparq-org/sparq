@@ -1984,7 +1984,9 @@ This section is non-normative. It describes the sparq repository at commit
     and literals of a subset of the datatypes of Table 4; negated property sets in the
     default graph as the only paths; `COUNT` and `SAMPLE`, and the numeric aggregates over
     bound numeric operands. Blank nodes in credentials, credential graph names in a SELECT
-    result, correlated patterns and general arithmetic are refused.],
+    result, correlated patterns and general arithmetic are refused. An opt-in plan option
+    computes `Commit` with $P$ over a fixed domain, the salt and the message words in place
+    of SHA-256; no row of Table 3 names it.],
   [Answers adapter (`proof-methods/answers`)], [listed keys], [one, fixed when the method
     is prepared], [none], [As Rust with K1, and from commit `4ec3a3c5b122` with K3, with an
     empty caller's vocabulary.],

@@ -13,7 +13,7 @@ use sparq_zk::Fr;
 use sparq_zk_query::{
     credential::{Credential, VERIFIED_ISSUER, VERIFIED_ISSUERS},
     driver::BackendWitness,
-    plan::Plan,
+    plan::{CommitmentHash, Plan},
     Error,
 };
 
@@ -339,12 +339,14 @@ pub(crate) fn dataset(
     c.section.set("credential distinctness");
     crypto::distinct_messages(c, &messages, &used);
     c.section.set("commitment");
-    crypto::commitment(
-        c,
-        &messages,
-        &used,
-        input.map_or([0; 32], |x| x.salt),
-        &public.words[32..64],
-    );
+    let salt = input.map_or([0; 32], |x| x.salt);
+    match plan.commitment_hash() {
+        CommitmentHash::Sha256 => {
+            crypto::commitment(c, &messages, &used, salt, &public.words[32..64])
+        }
+        CommitmentHash::Poseidon2 => {
+            crypto::poseidon2_commitment(c, &messages, &used, count, salt, &public.words[32..64])
+        }
+    }
     Ok(dataset)
 }
