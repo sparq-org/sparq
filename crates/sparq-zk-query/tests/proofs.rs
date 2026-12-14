@@ -5,6 +5,8 @@ mod support;
 
 #[path = "support/authenticated.rs"]
 mod authenticated;
+#[path = "support/backend.rs"]
+mod backend;
 use authenticated::{canonical_fixture as fixture, canonical_policy};
 use fixture_support::{integer, iri};
 use sparq_query_protocol::*;
@@ -2584,5 +2586,18 @@ fn issuer_policies_verify_bound_slots_before_consuming_the_challenge() {
         }
         assert_eq!(store.0.lock().unwrap().len(), 1);
     }
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires nargo, bb and, with the provekit feature, the pinned ProveKit CLI"]
+fn independent_ask_proofs_and_witness_controls() {
+    let Some(gate) = support::gate(
+        "independent_ask_proofs_and_witness_controls",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    backend::check_ask();
     support::complete(gate);
 }

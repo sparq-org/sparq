@@ -26,6 +26,9 @@ use std::{
 
 pub use crate::presentation::{Prepared, Presentation};
 
+#[cfg(feature = "provekit")]
+pub(crate) mod provekit;
+
 /// Authorized private inputs and independently reconstructed statement for a native prover.
 pub struct BackendWitness<'a> {
     pub credentials: &'a [Credential],
@@ -51,6 +54,8 @@ pub trait NativeBackend: Send + Sync + UnwindSafe + RefUnwindSafe {
 
 enum Driver {
     Noir(ProgramProver),
+    #[cfg(feature = "provekit")]
+    ProveKit(provekit::Program),
     Native(Arc<dyn NativeBackend>),
 }
 
@@ -75,6 +80,8 @@ pub struct Compiler {
     root: PathBuf,
     zk: PathBuf,
     backend: Option<Arc<dyn NativeBackend>>,
+    #[cfg(feature = "provekit")]
+    provekit_cli: Option<PathBuf>,
     crs_path: Option<PathBuf>,
     bucket_policy: BucketPolicy,
     capacity_diagnostic: Option<CapacityDiagnostic>,
@@ -92,6 +99,8 @@ impl Compiler {
         Ok(Self {
             root,
             backend: None,
+            #[cfg(feature = "provekit")]
+            provekit_cli: None,
             zk: zk.into().canonicalize().map_err(infrastructure)?,
             crs_path: None,
             bucket_policy: BucketPolicy::catalogue()?.clone(),
@@ -252,6 +261,12 @@ impl Compiler {
         for (name, bytes) in package.files {
             write(workspace.path().join(name), bytes)?;
         }
+        #[cfg(feature = "provekit")]
+        if let Some(cli) = &self.provekit_cli {
+            let compiled = provekit::compile(cli, plan, workspace, &package.name)?;
+            cache.insert(cache_key, Arc::clone(&compiled));
+            return Ok(compiled);
+        }
         let mut driver =
             ProgramProver::new(workspace.path(), &package.name).map_err(infrastructure)?;
         if let Some(path) = &self.crs_path {
@@ -365,6 +380,20 @@ impl Compiler {
             .prefix("proof_")
             .tempdir_in(&self.root)
             .map_err(infrastructure)?;
+        let render = || {
+            witness::render_authorized(
+                &plan,
+                credentials,
+                &trace,
+                request.digest(),
+                salt,
+                witness::CanonicalInput {
+                    public: &envelope,
+                    evidence,
+                    revealed: revealed.as_ref(),
+                },
+            )
+        };
         let artifacts = match &compiled.driver {
             Driver::Native(backend) => backend.prove(
                 &plan,
@@ -377,23 +406,11 @@ impl Compiler {
                 },
                 work.path(),
             )?,
-            Driver::Noir(driver) => {
-                let input = witness::render_authorized(
-                    &plan,
-                    credentials,
-                    &trace,
-                    request.digest(),
-                    salt,
-                    witness::CanonicalInput {
-                        public: &envelope,
-                        evidence,
-                        revealed: revealed.as_ref(),
-                    },
-                )?;
-                driver
-                    .prove(&input, work.path(), "query")
-                    .map_err(infrastructure)?
-            }
+            Driver::Noir(driver) => driver
+                .prove(&render()?, work.path(), "query")
+                .map_err(infrastructure)?,
+            #[cfg(feature = "provekit")]
+            Driver::ProveKit(driver) => driver.prove(&render()?, work.path())?,
         };
         if artifacts.vk != compiled.key {
             return Err(Error::Invalid("prover key mismatch".into()));
@@ -483,6 +500,10 @@ impl Compiler {
             Driver::Noir(driver) => driver
                 .verify_with(&presentation.proof, &public, &compiled.key, work.path())
                 .map_err(infrastructure)?,
+            #[cfg(feature = "provekit")]
+            Driver::ProveKit(driver) => {
+                driver.verify(&presentation.proof, &public, &compiled.key, work.path())?
+            }
         };
         if !valid {
             return Err(Error::Invalid("query proof".into()));

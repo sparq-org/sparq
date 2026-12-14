@@ -74,6 +74,9 @@ Credential evidence follows presented credentials. Holder slots use the plan's c
 Leave both evidence lists empty when presenting no credentials.
 Leave status lists empty when status is disabled.
 For native `Answer::release`, build the vocabulary with `driver::release_vocabulary(&credentials, &result_terms)?`.
+The default-off native `sparq-zk-query/provekit` feature adds
+`Compiler::provekit(root, zk, cli)?`. Use the [pinned ProveKit build with ordered coefficients](references/query-method-contracts.md#provekit)
+on both sides. This research-grade, externally unaudited experiment keeps the classical issuer signature.
 For the research-grade, externally unaudited Rust alternative, see
 [direct ACIR](references/query-method-contracts.md#direct-acir). Check its resource,
 literal and operand limits before proving. Use `xsd:dateTime` for optional creation
