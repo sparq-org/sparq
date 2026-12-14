@@ -393,12 +393,17 @@ expected policy. Rebuild and independently approve the image for this journal
 format. The proof is a succinct STARK with no wrapper. All RDFC suites use Appendix A for blank-node hashing and signature
 input. Reissue signatures made with unescaped U+FFFE or U+FFFF in literals.
 The V5 commitment and query mapping retain their original encoding.
-The issuer must match the method's table entry.
+The issuer must match the method's table entry. All proof configuration triples
+must share one blank node as subject. Credential graphs may not use the reserved
+predicate `https://w3id.org/sparq/vcq#verifiedIssuer`.
+
 The default mapping builds a V3 default-graph union with scoped blank nodes.
 For the low-level Solid profile, use `Mapping::VerifiedIssuerGraphs`. It
-assigns each sorted credential its own named graph and writes the authenticated
-issuer links to `https://w3id.org/sparq/vcq#verifiedIssuers`. The default graph
-is then empty. The mapping is part of the policy digest. `VerifierAgreed` and `HolderDeclared` authority bind distinct
+assigns each sorted credential its own named graph. After checking the input
+documents, the guest writes issuer links using the reserved predicate in
+`https://w3id.org/sparq/vcq#verifiedIssuers`. The default graph is then empty.
+The mapping is part of the policy digest.
+`VerifierAgreed` and `HolderDeclared` authority bind distinct
 authenticated provenance values. It makes no credential status, holder binding or
 wallet-completeness claim. See the
 [native model reference](../../skills/zk-query-proofs/references/authenticated-rdf-model.md).

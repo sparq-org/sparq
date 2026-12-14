@@ -370,5 +370,5 @@ Projected membership needs no new circuit member. One hidden membership uses
 the existing authenticated private binding. These members require status depth
 ten and the default integer capacity. Preparation refuses `HideInU64` for hidden
 membership. Mixing hidden IN with hidden numeric predicates or adding another
-hidden IN refuses. The Node adapter admits one triple pattern per graph variable
-for scoped queries with IN or with lowered text that exceeds the query budget.
+hidden IN refuses. The Node adapter requires one GRAPH block with exactly one
+triple pattern per graph variable for every issuer-scoped query.

@@ -98,6 +98,14 @@ fn substitution_scan_rejects_the_later_position_payload() {
     assert(multiply(integer(unbound()),a).1);
 }
 #[test(should_fail)] fn integer_multiplication_overflow_is_unsatisfiable(){let n=crate::expr_core::exact(crate::expr_core::INTEGER,false,281474976710656*1000000000000000000);let value=crate::ops_closed_arith::multiply((crate::expr_core::lane(n),false),(crate::expr_core::lane(n),false));assert(!value.0.capacity,"numeric capacity");}
+#[test(should_fail_with="canonical credential order")]
+fn equal_credential_ranks_are_refused() {
+    crate::ops_closed_dataset::canonical_credentials([4,4],2);
+}
+#[test]
+fn canonical_credential_ranks_ignore_padding() {
+    crate::ops_closed_dataset::canonical_credentials([1,2,0,0],2);
+}
 #[test(should_fail_with="canonical credential order")] fn credential_order_is_constrained(){crate::ops_closed_dataset::canonical_credentials([2,1],2);}
 #[test]
 fn signed_blank_node_cannot_alias_a_credential_graph(){

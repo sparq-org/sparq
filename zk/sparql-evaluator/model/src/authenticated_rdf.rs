@@ -23,12 +23,13 @@
 //! 2. parse both inputs, admitting only the default graph and rejecting triple
 //!    terms and directional literals, then canonicalize each with bounded
 //!    RDFC-1.0/SHA-256;
-//! 3. check the canonical RDF for one proof node with exactly
+//! 3. check the canonical RDF for one blank proof node with exactly
 //!    `rdf:type sec:DataIntegrityProof`, a `sec:cryptosuite` literal typed
 //!    `sec:cryptosuiteString`, one IRI `sec:verificationMethod`,
 //!    `sec:proofPurpose sec:assertionMethod` and at most one `dcterms:created`
-//!    typed `xsd:dateTime`, with no other option; the document has no `sec:proof`
-//!    or `sec:proofValue`, one `VerifiableCredential` node and one IRI issuer;
+//!    typed `xsd:dateTime`, with no other option. The document has one
+//!    `VerifiableCredential` node and one IRI issuer. It excludes `sec:proof`,
+//!    `sec:proofValue` and `vcq:verifiedIssuer` predicates;
 //! 4. require the verification method to be in the table and the document issuer
 //!    to equal that entry's pinned issuer;
 //! 5. in [`SignatureMode::Hidden`], verify strict Ed25519, ML-DSA-44 or P-256 ECDSA over the signed message
@@ -152,7 +153,8 @@ pub const MAX_WITNESS_BYTES: usize = crate::MAX_QUERY_BYTES
 // Per-input RDFC-1.0 limits. Input and output allow re-serialization escapes and
 // canonical labels; exceeding them rejects and never truncates. HNDQ and
 // permutation ceilings equal the V3 defaults.
-const RDFC_LIMITS: CanonicalizationLimits = CanonicalizationLimits {
+/// Per-input RDFC work limits shared with disclosure adapters.
+pub const RDFC_LIMITS: CanonicalizationLimits = CanonicalizationLimits {
     max_quads: MAX_DOCUMENT_QUADS,
     max_input_bytes: 2 * MAX_DOCUMENT_BYTES,
     max_output_bytes: 2 * MAX_DOCUMENT_BYTES + 4_096,
@@ -163,6 +165,7 @@ const RDFC_LIMITS: CanonicalizationLimits = CanonicalizationLimits {
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const VC_TYPE: &str = "https://www.w3.org/2018/credentials#VerifiableCredential";
 const VC_ISSUER: &str = "https://www.w3.org/2018/credentials#issuer";
+const VERIFIED_ISSUER: &str = "https://w3id.org/sparq/vcq#verifiedIssuer";
 const SEC_PROOF: &str = "https://w3id.org/security#proof";
 const SEC_PROOF_VALUE: &str = "https://w3id.org/security#proofValue";
 const SEC_DATA_INTEGRITY_PROOF: &str = "https://w3id.org/security#DataIntegrityProof";
@@ -838,7 +841,7 @@ fn authenticate(
             let name = format!("urn:sparq:vcq:credential:{scope}");
             writeln!(
                 nquads,
-                "<{name}> <https://w3id.org/sparq/vcq#verifiedIssuer> <{issuer}> <{ISSUERS}> ."
+                "<{name}> <{VERIFIED_ISSUER}> <{issuer}> <{ISSUERS}> ."
             )
             .map_err(|_| Rejected("issuer mapping serialization"))?;
             named_graphs.push(name.clone());
@@ -872,11 +875,12 @@ fn statement_bound(text: &str) -> usize {
         .count()
 }
 
-fn admit_sizes(credentials: &[SignedCredential], suite: Cryptosuite, mode: SignatureMode) -> Result<(), Rejected> {
-    if credentials.is_empty() || credentials.len() > MAX_CREDENTIALS {
-        return Err(Rejected("authenticated credential count must be 1 to 4"));
-    }
-    let (mut bytes, mut quads) = (0, 0);
+fn admit_sizes(
+    credentials: &[SignedCredential],
+    suite: Cryptosuite,
+    mode: SignatureMode,
+) -> Result<(), Rejected> {
+    check_rdf_sizes_with_limit(credentials, suite.config_bytes())?;
     for credential in credentials {
         if credential.signature.len() != suite.witness_bytes(mode) {
             return Err(match (suite, mode) {
@@ -887,16 +891,37 @@ fn admit_sizes(credentials: &[SignedCredential], suite: Cryptosuite, mode: Signa
                 (Cryptosuite::EddsaRdfc2022, SignatureMode::Hidden) => {
                     Rejected("Ed25519 signature must be 64 bytes")
                 }
-                (Cryptosuite::EddsaRdfc2022 | Cryptosuite::Mldsa44Rdfc2024, SignatureMode::Revealed) => {
-                    Rejected("revealed mode carries no witness signature")
-                }
+                (
+                    Cryptosuite::EddsaRdfc2022 | Cryptosuite::Mldsa44Rdfc2024,
+                    SignatureMode::Revealed,
+                ) => Rejected("revealed mode carries no witness signature"),
                 (Cryptosuite::EddsaSha256Merkle2026, _) => {
                     Rejected("Merkle proof value must be the signature (hidden mode only) and salt")
                 }
             });
         }
+    }
+    Ok(())
+}
+
+/// Check the standard disclosure frame bounds before parsing.
+/// V5 applies the same checks with the selected suite's configuration limit.
+/// Signature length and proof validity are checked separately by each suite.
+pub fn check_rdf_sizes(credentials: &[SignedCredential]) -> Result<(), Rejected> {
+    check_rdf_sizes_with_limit(credentials, MAX_PROOF_CONFIG_BYTES)
+}
+
+fn check_rdf_sizes_with_limit(
+    credentials: &[SignedCredential],
+    config_bytes: usize,
+) -> Result<(), Rejected> {
+    if credentials.is_empty() || credentials.len() > MAX_CREDENTIALS {
+        return Err(Rejected("authenticated credential count must be 1 to 4"));
+    }
+    let (mut bytes, mut quads) = (0, 0);
+    for credential in credentials {
         if credential.document.len() > MAX_DOCUMENT_BYTES
-            || credential.proof_config.len() > suite.config_bytes()
+            || credential.proof_config.len() > config_bytes
         {
             return Err(Rejected("authenticated credential input capacity"));
         }
@@ -1051,8 +1076,10 @@ fn is_iri(term: &Term, iri: &str) -> bool {
 }
 
 fn proof_method(quads: &[Quad], suite: Cryptosuite) -> Result<String, Rejected> {
-    let subject = quads.first().map(|quad| &quad.subject);
-    if quads.iter().any(|quad| Some(&quad.subject) != subject) {
+    let Some(subject @ NamedOrBlankNode::BlankNode(_)) = quads.first().map(|q| &q.subject) else {
+        return Err(Rejected("proof configuration subject must be a blank node"));
+    };
+    if quads.iter().any(|quad| &quad.subject != subject) {
         return Err(Rejected("proof configuration must describe one proof node"));
     }
     let mut seen = [false; 5];
@@ -1108,6 +1135,12 @@ fn check_document(quads: &[Quad], issuer: &str) -> Result<(), Rejected> {
         .any(|quad| matches!(quad.predicate.as_str(), SEC_PROOF | SEC_PROOF_VALUE))
     {
         return Err(Rejected("embedded proofs are not admitted"));
+    }
+    if quads
+        .iter()
+        .any(|q| q.predicate.as_str() == VERIFIED_ISSUER)
+    {
+        return Err(Rejected("verifiedIssuer is reserved for the verifier"));
     }
     let mut credentials = quads
         .iter()

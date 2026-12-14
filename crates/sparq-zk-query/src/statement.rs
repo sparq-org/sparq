@@ -72,6 +72,9 @@ impl RevealedInputs {
             }
             let key = sparq_merkle_suite::metadata::key_cell(&signature.key)
                 .map_err(|e| Error::Invalid(e.to_string()))?;
+            if messages.contains(&signature.message) {
+                return Err(Error::DuplicateCredential);
+            }
             messages.push(signature.message);
             keys.push(field_to_be_bytes_32(&key.enc));
         }

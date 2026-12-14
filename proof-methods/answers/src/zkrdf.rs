@@ -27,7 +27,14 @@ fn inner(req: &Request, digest: Digest) -> QueryRequest {
         .keys
         .iter()
         .filter_map(|k| match k.key {
-            Key::Bbs(pk) => Some((&k.verification_method, pk)),
+            Key::Bbs(pk) => Some((
+                &k.verification_method,
+                sparq_zkrdf::IssuerKey {
+                    issuer: k.issuer.clone(),
+                    verification_method: k.verification_method.clone(),
+                    key: pk,
+                },
+            )),
             _ => None,
         })
         .collect();
@@ -62,6 +69,7 @@ impl ProofMethod for ZkRdf {
             iri: native.method,
             suite: native.cryptosuite,
             profile: QueryProfile::PositiveDisclosed,
+            result_kind: native.result_kind,
             mode: Mode::Disclosed,
             disclosure: Disclosure::MaskedStatements,
             verification_key: vec![],
@@ -94,7 +102,10 @@ impl ProofMethod for ZkRdf {
     ) -> Outcome<()> {
         let expected = inner(req, p.request_digest);
         let view = Presentation::decode(&expected, proof).map_err(refusal)?;
-        sparq_zkrdf::verify(&expected, &view).map_err(refusal)?;
+        let kind = sparq_zkrdf::verify(&expected, &view).map_err(refusal)?;
+        if kind != p.result_kind {
+            return Err(Rejection::ResultForm);
+        }
         p.check_result(view.input_commitment, answer(view.result))
     }
 }

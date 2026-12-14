@@ -263,10 +263,10 @@ fn issuer_pointer_includes_nested_blank_nodes_in_both_suites() {
 }
 
 #[test]
-fn both_rdfc_issuers_sign_escaped_bytes_for_v5() {
+fn rdfc_issuers_sign_escaped_bytes_for_v5() {
     use sha2::{Digest, Sha256};
     use sparq_proved_evaluator_model::authenticated_rdf as auth;
-    use sparq_zk_answers::{sign_ed25519, sign_p256};
+    use sparq_zk_answers::{sign_ed25519, sign_mldsa44, sign_p256};
 
     let canonical = concat!(
         "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n",
@@ -276,6 +276,7 @@ fn both_rdfc_issuers_sign_escaped_bytes_for_v5() {
     let doc = parse(canonical);
     let ed = sparq_vc::SigningKey::from_seed(&[3; 32]);
     let ec = p256::ecdsa::SigningKey::from_slice(&[5; 32]).unwrap();
+    let ml = sparq_vc::MlDsa44SigningKey::from_seed(&[7; 32]);
     for (suite, public_key, credential) in [
         (
             auth::Cryptosuite::EddsaRdfc2022,
@@ -290,18 +291,34 @@ fn both_rdfc_issuers_sign_escaped_bytes_for_v5() {
                 .to_vec(),
             sign_p256(&doc, "urn:key", &ec).unwrap(),
         ),
+        (
+            auth::Cryptosuite::Mldsa44Rdfc2024,
+            ml.verifying_key().to_vec(),
+            sign_mldsa44(&doc, "urn:key", &ml).unwrap(),
+        ),
     ] {
         let config_hash = Sha256::digest(&credential.proof_config);
         let data = [config_hash, Sha256::digest(canonical)].concat();
-        if suite == auth::Cryptosuite::EcdsaRdfc2019 {
-            sparq_vc::verify_ecdsa_hash_data(&public_key, &data, &credential.signature).unwrap();
-        } else {
-            ed.verifying_key()
+        match suite {
+            auth::Cryptosuite::EcdsaRdfc2019 => {
+                sparq_vc::verify_ecdsa_hash_data(&public_key, &data, &credential.signature)
+                    .unwrap();
+            }
+            auth::Cryptosuite::Mldsa44Rdfc2024 => {
+                assert!(sparq_vc::mldsa::verify(
+                    &public_key,
+                    &data,
+                    &credential.signature
+                ));
+            }
+            auth::Cryptosuite::EddsaRdfc2022 => ed
+                .verifying_key()
                 .verify_strict(
                     &data,
                     &ed25519_dalek::Signature::from_slice(&credential.signature).unwrap(),
                 )
-                .unwrap();
+                .unwrap(),
+            auth::Cryptosuite::EddsaSha256Merkle2026 => unreachable!(),
         }
         let policy = auth::Policy::new(vec![auth::AuthorizedKey {
             issuer: "urn:i".into(),

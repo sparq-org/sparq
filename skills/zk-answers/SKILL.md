@@ -32,20 +32,26 @@ limits and use a half-open validity window in Unix seconds. This bearer profile
 rejects a nonempty `required_checks`. Store the request before giving it to a holder.
 
 ```rust
-use sparq_zk_answers::{Answer, Options, Outcome, ProofMethod, Request, Verifier, Wallet, prove, verify};
+use sparq_zk_answers::{Answer, Options, Outcome, ProofMethod, Request, ResultKind, Verifier, Wallet, prove, verify};
 
 fn exchange(
     method: &dyn ProofMethod,
     stored: &Request,
     wallet: &Wallet,
     state: &Verifier<'_>,
-) -> Outcome<Answer> {
+) -> Outcome<(ResultKind, Answer)> {
     let options = Options { now: state.now, salt: None };
     let presentation = prove(method, stored, wallet, &options)?;
     let accepted = verify(method, stored, &presentation.encode(), state)?;
-    Ok(accepted.result)
+    Ok((accepted.result_kind, accepted.result))
 }
 ```
+
+The request digest binds each offer's `result_kind`. Regenerate earlier requests
+and presentations. Full disclosure, circuit and V5 methods return
+`ResultKind::Exact` for the chosen dataset. Selective disclosure and zkRDF
+return `ResultKind::Contained` with `Answer::Ask(true)`. They refuse all SELECT
+queries, including `SELECT DISTINCT` with `LIMIT`.
 
 Resolve the adapter and its verification key or image ID from local policy.
 Pass the original presentation bytes to `verify`. Configure the verifier's clock,
@@ -67,17 +73,20 @@ evidence hooks on the trait alone do not implement the protocol checks.
   `Wallet::ecdsa` and pin the compressed SEC1 bytes with `Key::P256Rdfc`.
   Offer `FullDisclosureEcdsa` or configure the receipt or replay adapter with
   `.with_suite(VmSuite::EcdsaRdfc2019)`. The verifier pins the suite per key.
-- Both RDFC signers apply Appendix A for blank-node hashing and signature input.
+- All RDFC signers apply Appendix A for blank-node hashing and signature input.
   Reissue credentials signed with unescaped U+FFFE or U+FFFF literals. Existing
   salted commitments still use the original V5 encoding.
 - For the V5 Merkle suite, use `VmSuite::EddsaSha256Merkle2026`,
   `Key::Ed25519Merkle` and `Wallet::merkle`. Issue with
   `sparq_proved_evaluator_model::merkle_suite::issue` and a fresh tree salt.
 - `Circuit::prepare` takes a compiler, query, bounds and hidden or revealed mode.
-  Put the existing compiler's suite credentials in `Wallet::circuit`.
+  Put the compiler's suite credentials in `Wallet::circuit` in presentation order.
+  A repeated signed message yields `Rejection::Credential`.
 - `SelectiveDisclosure` reads `Wallet::selective`. Use `sd::issue` with a P-256 key
   and pin its compressed SEC1 public key as `Key::P256`. Keep the base proof private. For
-  direct bridge use, pass `&sd::EcdsaSd2023` to
+  each base proof, present at most one view. The holder and verifier check the
+  proof-scoped key and order views by hash, then by key bytes. For direct
+  bridge use, pass `&sd::EcdsaSd2023` to
   `sparq_zk::vc_bridge_sd::verify_disclosed_proof` with decoded derived CBOR
   bytes, expanded RDF and the independently resolved issuer key.
 - `SelectiveDisclosureBbs` reads `Wallet::bbs`. Use
@@ -87,6 +96,10 @@ evidence hooks on the trait alone do not implement the protocol checks.
   `base.derive_bbs(&digest, select)` and verify with
   `sd::Bbs2023 { presentation_header: &digest }` and the independently
   authorized compressed G2 key. Obtain the digest from the stored request.
+  Present at most one BBS credential per authorized issuer IRI, even across
+  different keys. Both selective suites allow variable GRAPH names.
+- Full and selective disclosure accept one to four credentials. Both selective
+  adapters use bounded RDFC-1.0 for documents and proof configurations.
 - Both adapters compute the proof map using Appendix A identifiers for the
   disclosed graph. Pass the disclosed triples directly to the verifier. It
   recomputes the identifiers independently of the document's blank-node labels.
@@ -98,19 +111,21 @@ evidence hooks on the trait alone do not implement the protocol checks.
   for ground N-Triples. Pin each issuer's validated G2 key with `Key::Bbs`,
   offer `ZkRdf.declaration()` and allow `Mode::Disclosed`. Use the same
   `exchange` function with `&ZkRdf`. The adapter passes the request digest as
-  the inner challenge. The commitment covers only the selected view, including
-  hidden-term placeholders. Leave `Options::salt` unset.
+  the inner challenge. Use distinct keys. Present one to four contributing
+  credentials, at most one per issuer IRI. Each contributing view must show the
+  credential type and the authorized issuer IRI on one root. The commitment
+  covers only the selected view, including hidden-term placeholders.
+  Leave `Options::salt` unset.
 
-Use positive basic graph patterns and numeric comparisons for comparisons across
-methods. Both selective adapters release mandatory issuer information and statements
-matching any triple pattern before joins and filters. Results describe only the
-disclosed claims. Hidden claims may add solutions. Expect
-`Rejection::RequiresCompleteDataset` for a false ASK, empty SELECT or a query
-requiring evidence of absence. Never interpret a refusal as a negative answer.
+Use a positive ASK over a basic graph pattern with integer comparisons for
+cross-method comparisons. Both selective adapters release mandatory issuer
+information and statements matching any triple pattern before joins and filters.
+In a selective FILTER, use only variables bound in every input solution.
+For a UNION, both branches must bind each variable used by an outer FILTER.
+A false ASK yields `Rejection::RequiresCompleteDataset` for selective disclosure
+and `Rejection::ZkRdf(sparq_zkrdf::Error::FalseAsk)` for zkRDF. Treat each
+refusal as a failure to establish the answer.
 
-`ZkRdf` accepts a single basic graph pattern with optional integer or date
-bounds. The verifier sees the masked statements and tested bounds. The lender
-demo's positive ASK hides the amount. Q1 yields
-`Rejection::ZkRdf(sparq_zkrdf::Error::FalseAsk)`. Empty SELECT yields
-`ZkRdf(NoSolutions)`. Both are open-world refusals. The common verifier also
-rejects absence-sensitive algebra with `RequiresCompleteDataset`.
+`ZkRdf` accepts one basic graph pattern with optional integer or date bounds.
+The verifier sees the masked statements and tested bounds. The lender demo's
+positive ASK hides the amount.

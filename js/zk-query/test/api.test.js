@@ -141,3 +141,22 @@ test('agreed commitments use the supplied presentation salt and reject a differe
   assert.equal(prepare(anchored, salt).presentationSkeleton.inputCommitment, anchored.policy.inputCommitment);
   assert.throws(() => prepare(anchored, '04'.repeat(32)), /dataset commitment agreement/);
 });
+
+test('holder preparation accepts separate issuances and rejects a repeated signed message', () => {
+  const host = createRequire(import.meta.url)('../wasm/sparq_zk_query_wasm.cjs');
+  const cases = JSON.parse(readFileSync(new URL('./fixtures/n0.json', import.meta.url)));
+  const { query, bounds, sources } = cases.find(sample => sample.name === 'join-two-credentials');
+  const issuer = testIssuerKeygen('00'.repeat(32));
+  const policy = {
+    bounds, trustedIssuers: [issuer.publicKey], trustMembers: trustMembers(issuer),
+    audience: 'urn:sparq:test:verifier', notBefore: 0, notAfter: 32503680000,
+  };
+  const stored = request({ query, policy, nonce: '09'.repeat(32) });
+  const first = issueFixture(issuer, sources[0], '01'.repeat(32));
+  const second = issueFixture(issuer, sources[0], '02'.repeat(32));
+  const prepare = other => host.hostCall('prepareProof', JSON.stringify({
+    request: stored, credentials: [first, other], clock: 1, presentationSaltHex: '03'.repeat(32),
+  }));
+  assert.ok(JSON.parse(prepare(second)).presentationSkeleton.inputCommitment);
+  assert.throws(() => prepare(clone(first)), /CREDENTIAL_NOT_ADMITTED_ERROR: duplicate credential message/);
+});

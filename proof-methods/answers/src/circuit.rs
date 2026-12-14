@@ -32,6 +32,7 @@ fn refusal(e: Error) -> Rejection {
         Error::Capacity(_) | Error::EvaluationCapacity => Rejection::Capacity,
         Error::Infrastructure(_) => Rejection::BackendUnavailable,
         Error::Unsupported(_) | Error::Excluded(_) | Error::Parse(_) => Rejection::UnsupportedQuery,
+        Error::DuplicateCredential => Rejection::Credential,
         Error::RowBucketsNotAllowed => Rejection::Pin,
         Error::Invalid(_) | Error::Protocol(_) => Rejection::InvalidProof,
     }
@@ -163,6 +164,7 @@ impl ProofMethod for Circuit<'_> {
         };
         Declaration {
             iri: request::METHOD,
+            result_kind: ResultKind::Exact,
             profile: QueryProfile::CredentialGraphs,
             verification_key: self.key.clone(),
             suite: "schnorr-poseidon2-merkle-2026",

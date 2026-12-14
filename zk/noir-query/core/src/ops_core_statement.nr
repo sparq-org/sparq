@@ -78,6 +78,10 @@ pub fn check_suite_dataset<let C: u32>(messages: [Field; C], count: u32, salt: [
     for i in 0..32 { bytes[16 + i] = salt[i]; }
     for c in 0..C {
         assert((c < count) | (messages[c] == 0), "message padding");
+        // Occupied slots form a prefix in holder order.
+        for earlier in 0..c {
+            assert((c >= count) | (messages[earlier] != messages[c]), "duplicate credential message");
+        }
         let encoded: [u8; 32] = messages[c].to_be_bytes();
         for i in 0..32 { bytes[48 + c * 32 + i] = encoded[i]; }
     }
@@ -185,6 +189,10 @@ pub fn bind_ask_authenticated<let C: u32, let P: u32, let I: u32>(
     assert(state == statement_binding, "authenticated statement binding");
 }
 
+#[test(should_fail_with = "duplicate credential message")]
+fn suite_dataset_rejects_nonadjacent_equal_messages() {
+    check_suite_dataset([9, 3, 9, 0], 3, [0; 32], [0; 32]);
+}
 #[test]
 fn suite_dataset_empty_vector_matches_the_host() {
     check_suite_dataset([0],0,[0;32],[221,90,92,201,14,84,121,10,133,160,143,37,218,1,88,150,180,168,181,120,184,67,40,113,173,128,217,66,12,56,36,177]);

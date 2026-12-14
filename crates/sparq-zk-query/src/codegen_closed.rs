@@ -33,24 +33,25 @@ fn steps(e: &Expr, vars: &[Var], ids: &[u32], plan: &Plan) -> String {
 pub(super) fn generate(
     op: &C,
     i: usize,
-    plan: &Plan,
+    wiring: &mut Wiring<'_>,
     ids: &[u32],
     out: &mut String,
 ) -> Result<(), Error> {
-    if !out.contains("use core::ops_core_expr;") {
-        *out = out.replacen("\nfn main(", "\nuse core::ops_core_expr;\nfn main(", 1);
+    let plan = wiring.plan;
+    if wiring.mode != GenerationMode::Operator {
+        emit_reads(i, plan, &mut wiring.inputs, out);
     }
-    emit_reads(i, plan, out);
     let schema = |id: NodeId| plan.nodes[id as usize].output.variables.as_slice();
     let vars = &plan.nodes[i].output.variables;
     let cols = |id: NodeId| columns(schema(id), vars);
     match op {
         C::Join { left, right } => {
-            let declaration = format!(
-                "    closed_pairs_{i}: [[u32; 2]; {}],\n",
+            writeln!(
+                wiring.inputs,
+                "    closed_pairs_{i}: [[u32; 2]; {}],",
                 plan.nodes[i].output.capacity
-            );
-            *out = out.replacen(") {", &format!("{declaration}) {{"), 1);
+            )
+            .unwrap();
             writeln!(out,"    core::ops_closed_join::join(t{left}, t{right}, {}, {}, closed_pairs_{i}, t{i});",cols(*left),cols(*right)).unwrap();
         }
         C::CredentialProfile {
@@ -69,7 +70,7 @@ pub(super) fn generate(
                     "closed credential literal profile".into(),
                 ));
             }
-            if out.contains("credential_0:") {
+            if wiring.mode != GenerationMode::Operator {
                 if issuers.is_empty() {
                     return Err(Error::Unsupported(
                         "credential graph issuer registry (lane E)".into(),
@@ -83,7 +84,7 @@ pub(super) fn generate(
                 for c in 0..plan.capacity().credentials {
                     writeln!(out,"    core::ops_closed_opening::profile_literal_capacity(credential_{c}, counts[{c}], {literal_capacity});").unwrap();
                 }
-                let capacities = plan.credential_quad_capacities();
+                let capacities = &wiring.capacities;
                 let mut offset = 0;
                 for (c, n) in capacities.iter().enumerate() {
                     writeln!(out,"    core::ops_closed_issuer_standin::issuer_identity(dataset_{}, {offset}, {n}, credential_proof_{c}.pk, credential_flags[{c}], {registry});",capacities.len()-1).unwrap();
@@ -93,30 +94,20 @@ pub(super) fn generate(
                     array((0..plan.capacity().credentials).map(|c| format!("opened_{c}.message()")));
                 writeln!(out,"    core::ops_closed_dataset::canonical_credentials({messages}, credential_count);").unwrap();
             }
-            let source = if out.contains("credential_0:") {
-                format!("dataset_{}", plan.credential_quad_capacities().len() - 1)
-            } else if out.contains("let dataset =") {
-                "dataset".into()
-            } else {
-                "_dataset".into()
-            };
+            let source = &wiring.source;
             writeln!(
                 out,
                 "    core::ops_closed_opening::literal_types({source}, {literal_types});"
             )
             .unwrap();
             writeln!(out, "    ops_core::unit(t{i});").unwrap();
-            *out = out.replace(
-                "ops_core_expr::evaluate_indexed(",
-                "core::ops_closed_expr::evaluate_indexed(",
-            );
         }
         C::GraphScan {
             pattern,
             selector,
             context,
-        } => graph_scan_source(pattern, selector, *context, i, plan, ids, out),
-        C::DatasetScan { pattern } => scan_source(pattern, None, None, i, plan, ids, out),
+        } => graph_scan_source(pattern, selector, *context, i, wiring, ids, out),
+        C::DatasetScan { pattern } => scan_source(pattern, None, None, i, wiring, ids, out),
         C::PathReach {
             edges,
             seed,
@@ -124,14 +115,14 @@ pub(super) fn generate(
             scope,
         } => {
             use crate::plan_closed::PathQuantifier as Q;
-            let (dataset, context) = path_source(*scope, plan, out);
-            let start = seed.map_or_else(|| "unbound()".into(), |p| term(p, ids));
+            let (dataset, context) = path_source(*scope, wiring, out);
+            let start = seed.map_or_else(|| wiring.unbound(), |p| term(p, ids));
             let reflexive = *quantifier != Q::OneOrMore;
             let repeat = *quantifier != Q::ZeroOrOne;
             writeln!(out, "    core::ops_path::reach({dataset}, {context}, t{edges}, {start}, {reflexive}, {repeat}, t{i});").unwrap();
         }
         C::PathMatch { input, ends } => {
-            let constants = path_constants(ends, ids);
+            let constants = path_constants(ends, ids, wiring);
             let columns = array((0..vars.len().max(1)).map(|i| {
                 vars.get(i)
                     .and_then(|v| ends.iter().rposition(|s| *s == Slot::Variable(*v)))
@@ -146,8 +137,8 @@ pub(super) fn generate(
             excluded,
             scope,
         } => {
-            let (dataset, context) = path_source(*scope, plan, out);
-            let constants = path_constants(ends, ids);
+            let (dataset, context) = path_source(*scope, wiring, out);
+            let constants = path_constants(ends, ids, wiring);
             let slots = array(ends.iter().map(|s| {
                 match s {
                     Slot::Variable(v) => vars.iter().position(|x| x == v).expect("path column"),
@@ -192,7 +183,7 @@ pub(super) fn generate(
                         .iter()
                         .position(|x| x == v)
                         .unwrap_or(schema(*input).len().max(1)),
-                    "unbound()".into(),
+                    wiring.unbound(),
                     false,
                 ),
                 Slot::Parameter(p) => (0, term(*p, ids), true),
@@ -246,12 +237,12 @@ pub(super) fn generate(
                         .iter()
                         .position(|x| x == v)
                         .unwrap_or(schema(*context).len().max(1)),
-                    "unbound()".into(),
+                    wiring.unbound(),
                 ),
                 Slot::Parameter(p) => (schema(*context).len().max(1), term(*p, ids)),
             };
             if *credential == plan.capacity.credentials {
-                let present = has_issuer_graph(plan, out);
+                let present = wiring.has_issuer_graph();
                 writeln!(out,"    core::ops_closed_graph::issuer_seed(t{context}, {present}, {column}, {constant}, t{i});").unwrap();
             } else {
                 let name = graph_name(*name, plan);
@@ -282,7 +273,7 @@ pub(super) fn generate(
             context,
             credential,
         } => {
-            scan_source(pattern, Some(*context), *credential, i, plan, ids, out);
+            scan_source(pattern, Some(*context), *credential, i, wiring, ids, out);
         }
         C::LeftJoin {
             left,
@@ -499,10 +490,11 @@ fn scan_source(
     context: Option<NodeId>,
     credential: Option<u32>,
     i: usize,
-    plan: &Plan,
+    wiring: &mut Wiring<'_>,
     ids: &[u32],
     out: &mut String,
 ) {
+    let plan = wiring.plan;
     let vars = &plan.nodes[i].output.variables;
     let ctxvars = context
         .map(|c| plan.nodes[c as usize].output.variables.as_slice())
@@ -529,24 +521,28 @@ fn scan_source(
     }));
     let constants = array(pattern.iter().map(|s| match s {
         Slot::Parameter(p) => term(*p, ids),
-        _ => "core::table::unbound()".into(),
+        _ => format!("core::table::{}", wiring.unbound()),
     }));
-    let selected = selected_dataset(credential, plan, out);
+    let selected = selected_dataset(credential, wiring, out);
     let ctx = context
         .map(|c| format!("t{c}"))
         .unwrap_or_else(|| "core::ops_closed_dataset::unit_context()".into());
     writeln!(out,"    core::ops_closed_dataset::scan({selected}, {ctx}, {mapping}, {captures}, {constants}, t{i});").unwrap();
 }
 
-fn path_constants(ends: &[Slot; 2], ids: &[u32]) -> String {
+fn path_constants(ends: &[Slot; 2], ids: &[u32], wiring: &mut Wiring<'_>) -> String {
     array(ends.iter().map(|s| match s {
         Slot::Parameter(p) => term(*p, ids),
-        Slot::Variable(_) => "unbound()".into(),
+        Slot::Variable(_) => wiring.unbound(),
     }))
 }
 
-fn path_source(scope: Option<(NodeId, u32)>, plan: &Plan, out: &mut String) -> (String, String) {
-    let dataset = selected_dataset(scope.map(|(_, credential)| credential), plan, out);
+fn path_source(
+    scope: Option<(NodeId, u32)>,
+    wiring: &mut Wiring<'_>,
+    out: &mut String,
+) -> (String, String) {
+    let dataset = selected_dataset(scope.map(|(_, credential)| credential), wiring, out);
     let context = scope.map_or_else(
         || "core::ops_closed_dataset::unit_context()".into(),
         |(id, _)| format!("t{id}"),
@@ -554,25 +550,14 @@ fn path_source(scope: Option<(NodeId, u32)>, plan: &Plan, out: &mut String) -> (
     (dataset, context)
 }
 
-fn selected_dataset(credential: Option<u32>, plan: &Plan, out: &mut String) -> String {
-    let authenticated = out.contains("credential_0:");
-    let capacities = if authenticated {
-        plan.credential_quad_capacities()
-    } else {
-        vec![plan.capacity().quads_per_credential; plan.capacity().credentials as usize]
-    };
-    let total: u32 = capacities.iter().sum();
-    let source = if authenticated {
-        format!("dataset_{}", capacities.len() - 1)
-    } else if out.contains("let dataset =") {
-        "dataset".into()
-    } else {
-        "_dataset".into()
-    };
+fn selected_dataset(credential: Option<u32>, wiring: &mut Wiring<'_>, out: &mut String) -> String {
+    let total: u32 = wiring.capacities.iter().sum();
+    let source = &wiring.source;
+    let capacities = &wiring.capacities;
     match credential {
-        Some(c) if c == plan.capacity.credentials => {
-            if has_issuer_graph(plan, out) {
-                ensure_graphs(plan, out);
+        Some(c) if c == wiring.plan.capacity.credentials => {
+            if wiring.has_issuer_graph() {
+                ensure_graphs(wiring, out);
                 format!("core::ops_closed_dataset::named(closed_named_dataset, {total}, {c})")
             } else {
                 format!("core::ops_closed_dataset::named({source}, {total}, 0)")
@@ -644,10 +629,11 @@ fn graph_scan_source(
     selector: &Slot,
     context: Option<NodeId>,
     i: usize,
-    plan: &Plan,
+    wiring: &mut Wiring<'_>,
     ids: &[u32],
     out: &mut String,
 ) {
+    let plan = wiring.plan;
     let vars = &plan.nodes[i].output.variables;
     let ctxvars = context
         .map(|id| plan.nodes[id as usize].output.variables.as_slice())
@@ -678,18 +664,14 @@ fn graph_scan_source(
             .chain(std::iter::once(selector))
             .map(|s| match s {
                 Slot::Parameter(p) => term(*p, ids),
-                _ => "core::table::unbound()".into(),
+                _ => format!("core::table::{}", wiring.unbound()),
             }),
     );
-    ensure_graphs(plan, out);
+    ensure_graphs(wiring, out);
     let ctx = context
         .map(|id| format!("t{id}"))
         .unwrap_or_else(|| "core::ops_closed_dataset::unit_context()".into());
     writeln!(out,"    core::ops_closed_dataset::graph_scan_bound(closed_named_dataset, {ctx}, {mapping}, {captures}, {constants}, t{i});").unwrap();
-}
-
-fn has_issuer_graph(plan: &Plan, out: &str) -> bool {
-    out.contains("    envelope_0:") || crate::credential_graphs::is_profile(plan)
 }
 
 fn graph_name(index: u32, plan: &Plan) -> String {
@@ -700,23 +682,13 @@ fn graph_name(index: u32, plan: &Plan) -> String {
     }
 }
 
-fn ensure_graphs(plan: &Plan, out: &mut String) {
-    if out.contains("let closed_named_dataset =") {
+fn ensure_graphs(wiring: &mut Wiring<'_>, out: &mut String) {
+    if wiring.graphs_emitted {
         return;
     }
-    let auth = out.contains("credential_0:");
-    let capacities = if auth {
-        plan.credential_quad_capacities()
-    } else {
-        vec![plan.capacity().quads_per_credential; plan.capacity().credentials as usize]
-    };
-    let source = if auth {
-        format!("dataset_{}", capacities.len() - 1)
-    } else if out.contains("let dataset =") {
-        "dataset".into()
-    } else {
-        "_dataset".into()
-    };
+    wiring.graphs_emitted = true;
+    let source = &wiring.source;
+    let capacities = &wiring.capacities;
     let mut offset = 0;
     let offsets = array(capacities.iter().map(|n| {
         let o = offset;
@@ -724,7 +696,7 @@ fn ensure_graphs(plan: &Plan, out: &mut String) {
         o.to_string()
     }));
     let lengths = array(capacities.iter().map(u32::to_string));
-    if crate::credential_graphs::is_profile(plan) {
+    if wiring.fixture_issuers {
         let total = capacities.iter().sum::<u32>() + capacities.len() as u32;
         writeln!(out,"    let credential_graphs = core::ops_closed_dataset::request_graphs({source}, {offsets}, {lengths}, request_digest);").unwrap();
         writeln!(out,"    let closed_named_dataset = core::ops_closed_dataset::with_fixture_issuers::<_, _, {total}>(credential_graphs, {offsets}, {lengths}, credential_count);").unwrap();
@@ -733,19 +705,17 @@ fn ensure_graphs(plan: &Plan, out: &mut String) {
     }
 }
 
-fn emit_reads(i: usize, plan: &Plan, out: &mut String) {
-    if !out.contains("credential_0:") {
-        return;
-    }
+fn emit_reads(i: usize, plan: &Plan, inputs: &mut String, out: &mut String) {
     for site in crate::reads_closed::sites(plan, i) {
         let name = site.name(i);
         let lexical = plan.opening_profile().limits().object;
-        let declaration = format!(
-            "    {name}: [[core::suite_entry::BoundedTermOpening<{lexical}, 41, 1>; {}]; {}],\n",
+        writeln!(
+            inputs,
+            "    {name}: [[core::suite_entry::BoundedTermOpening<{lexical}, 41, 1>; {}]; {}],",
             site.columns.len(),
             plan.nodes[site.input as usize].output.capacity
-        );
-        *out = out.replacen(") {", &format!("{declaration}) {{"), 1);
+        )
+        .unwrap();
         let columns = array(site.columns.iter().map(usize::to_string));
         if site.profiled() {
             let checker = if site.identity_strings {
@@ -773,16 +743,5 @@ fn emit_reads(i: usize, plan: &Plan, out: &mut String) {
             )
             .unwrap();
         }
-    }
-}
-
-/// Select bound wiring from the committed table shape. Independent table
-/// buckets can be smaller than the request ceiling.
-pub(super) fn finish(plan: &Plan, out: &mut String) {
-    if !plan.supports_bucket_bound_check() {
-        *out = out.replace(
-            "ops_core::check_bound(",
-            "core::ops_closed_common::check_bound(",
-        );
     }
 }

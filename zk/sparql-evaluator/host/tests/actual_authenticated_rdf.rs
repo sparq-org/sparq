@@ -540,6 +540,35 @@ fn mldsa44_solid_target_and_policy_controls() {
     assert!(auth::evaluate(&invalid).is_err());
 }
 
+#[test]
+fn mldsa44_issuer_graphs_reserve_the_link_and_require_one_blank_proof_node() {
+    let witness = insurance(3);
+    let mut forged = witness.clone();
+    forged.dataset.credentials[0]
+        .document
+        .push_str("<urn:source> <https://w3id.org/sparq/vcq#verifiedIssuer> <urn:issuer> .\n");
+    assert_eq!(
+        auth::evaluate(&forged).unwrap_err().0,
+        "verifiedIssuer is reserved for the verifier"
+    );
+
+    let config = &witness.dataset.credentials[0].proof_config;
+    for (invalid, reason) in [
+        (
+            config.replace("_:c14n0", "<urn:proof>"),
+            "proof configuration subject must be a blank node",
+        ),
+        (
+            config.replacen("_:c14n0", "_:other", 1),
+            "proof configuration must describe one proof node",
+        ),
+    ] {
+        let mut changed = witness.clone();
+        changed.dataset.credentials[0].proof_config = invalid;
+        assert_eq!(auth::evaluate(&changed).unwrap_err().0, reason);
+    }
+}
+
 // The CLI file transport requires no listener. Supply only the binary and the
 // typed witness. Verify the resulting receipt through the normal host API.
 #[test]
@@ -639,6 +668,19 @@ fn mldsa44_draft_vector_hidden_and_open_issuers() {
     let journal = auth::evaluate(&witness).unwrap();
     assert_eq!(journal.result, Expect::Ask(true).result());
     assert!(journal.signed_messages.is_empty());
+
+    // The draft's did:key exceeds the standard disclosure configuration bound.
+    assert!(auth::check_rdf_sizes(&witness.dataset.credentials).is_err());
+    let mut padded = witness.clone();
+    let limit = padded.request.policy.cryptosuite.config_bytes();
+    let config = &mut padded.dataset.credentials[0].proof_config;
+    config.push_str(&" ".repeat(limit - config.len()));
+    assert_eq!(auth::evaluate(&padded).unwrap(), journal);
+    padded.dataset.credentials[0].proof_config.push(' ');
+    assert_eq!(
+        auth::evaluate(&padded).unwrap_err().0,
+        "authenticated credential input capacity"
+    );
 
     let open = OpenIssuerRequest {
         query: witness.request.query,

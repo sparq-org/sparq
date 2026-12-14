@@ -269,12 +269,11 @@ pub global READ_DATE:u32=8;
 pub global READ_DATETIME:u32=16;
 pub global READ_BOOLEAN:u32=32;
 pub global READ_ALL:u32=63;
-/// `checked_bounded_literal` restricted to a compile-time datatype profile. Key checks
-/// outside the profile are not compiled. A supported datatype outside the profile keeps
-/// its unchecked key: every consumer of a profiled column compares it only with
-/// constants whose class differs, and the comparator dispatches such a pair to a type
-/// error from the authenticated datatype and key class, never from the key payload.
-/// An unsupported datatype has no proof.
+/// Ordering against a temporal constant checks both date and dateTime keys.
+/// Equality and membership require all typed keys, even across families, since
+/// the lexical form determines whether a literal is ill-typed. Plain strings
+/// can use authenticated identity at identity-only sites. Unsupported private
+/// datatypes are refused.
 pub fn checked_profiled_literal<let L:u32>(cell:TermCell,raw:BoundedTermOpening<L,41,1>,profile:u32) -> TermCell {
     assert((cell.dt==DT_STRING)|(cell.dt==DT_INTEGER)|(cell.dt==DT_DECIMAL)|(cell.dt==DT_DATE)
         |(cell.dt==DT_DATETIME)|(cell.dt==DT_BOOLEAN),"N0 credential literal datatype");
