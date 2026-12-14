@@ -99,14 +99,12 @@
 //!     south/west one, so the two disagree and neither can be trusted), and
 //!     the two transposed entries EPSG:8433 (Macao Grid) and EPSG:8441
 //!     (Tananarive / Laborde Grid), whose WKT declares `NORTH,EAST` against
-//!     an `enu` proj4 string. A transposed pair COULD be normalised by
-//!     swapping (x, y) before the transform, but neither of those two is
-//!     evaluable here for an unrelated reason — 8433's definition carries no
-//!     datum information on an International-1924 ellipsoid (refused by the
-//!     datum rule above) and 8441 needs `+proj=labrd`, which proj4rs does not
-//!     implement — so there is no entry a swap could correctly serve and no
-//!     worked example that could regression-test one. The swap is therefore
-//!     deliberately NOT implemented rather than shipped untested.
+//!     an `enu` proj4 string. Both stay refused even where proj4rs can
+//!     evaluate the underlying projection.
+//!
+//! The axis and datum checks govern definition lookup. A returned
+//! definition may still use a projection outside the supported set, in
+//! which case [`to_crs84`] returns [`GeoError::Parse`].
 //!
 //! Geographic (`+proj=longlat`) registry definitions follow the EPSG
 //! lat/long axis-order convention for geographic 2D CRSs (the same rule as
@@ -307,6 +305,64 @@ pub fn epsg_code(crs: &Crs) -> Option<u32> {
         .and_then(|c| c.parse().ok())
 }
 
+/// Preserve the registry transforms that callers get with proj4rs 0.1.
+/// Keep this translation local to evaluation so definition lookup always
+/// returns the original registry text.
+#[cfg(feature = "epsg_full")]
+fn registry_source(def: &str, src: Proj) -> Result<(Proj, Option<Proj>), proj4rs::errors::Error> {
+    // These registry projections became available after proj4rs 0.1.
+    if matches!(src.projname(), "cass" | "cea" | "krovak" | "omerc" | "poly") {
+        return Err(proj4rs::errors::Error::ProjectionNotFound);
+    }
+
+    // Transverse Mercator used (a - b) / b when the ellipsoid specified
+    // its semi-minor axis, including these named registry ellipsoids.
+    let minor_axis = matches!(src.projname(), "utm" | "tmerc")
+        && def.split_ascii_whitespace().any(|p| {
+            p.starts_with("+b=")
+                || matches!(p, "+ellps=clrk66" | "+ellps=mod_airy" | "+datum=ire65")
+        });
+    if !minor_axis && !def.contains("+k_0=") && !def.contains("+pm=") {
+        return Ok((src, None));
+    }
+
+    let mut inverse = String::new();
+    let mut geographic = String::from("+proj=longlat");
+    for param in def.split_ascii_whitespace() {
+        // Only +k and +k0 were recognised as scale factors. Prime
+        // meridians were ignored for geographic coordinates.
+        if param.starts_with("+k_0=") || param.starts_with("+pm=") {
+            continue;
+        }
+        let out = if minor_axis
+            && ["+a=", "+b=", "+ellps=", "+datum=", "+towgs84="]
+                .iter()
+                .any(|key| param.starts_with(key))
+        {
+            &mut geographic
+        } else {
+            &mut inverse
+        };
+        out.push(' ');
+        out.push_str(param);
+    }
+    if !src.is_latlong() && src.from_greenwich() != 0.0 {
+        // Legacy projected inputs treated a named meridian's degree
+        // value as radians. The r suffix makes that convention explicit.
+        inverse.push_str(&format!(" +pm={}r", src.from_greenwich().to_degrees()));
+    }
+    let datum = if minor_axis {
+        // Use the original axes for the datum shift. Only the inverse
+        // projection needs the legacy flattening.
+        let (a, b) = src.ellipse_parameters();
+        inverse.push_str(&format!(" +a={a} +f={}", (a - b) / b));
+        Some(Proj::from_proj_string(&geographic)?)
+    } else {
+        None
+    };
+    Ok((Proj::from_proj_string(&inverse)?, datum))
+}
+
 /// Reprojects a geometry into CRS84 (WGS84 long/lat degrees).
 ///
 /// CRS84 / EPSG:4326 inputs are returned as-is (re-tagged CRS84 —
@@ -340,14 +396,21 @@ pub fn to_crs84(g: &GeoGeometry) -> Result<GeoGeometry, GeoError> {
                     EPSG registry";
         GeoError::Unsupported(format!("no built-in proj4 definition for EPSG:{epsg} ({hint})"))
     })?;
-    let src = Proj::from_proj_string(&def)
-        .map_err(|e| GeoError::Parse(format!("proj4 definition for EPSG:{epsg}: {e}")))?;
+    let definition_error = |e| GeoError::Parse(format!("proj4 definition for EPSG:{epsg}: {e}"));
+    let src = Proj::from_proj_string(&def).map_err(definition_error)?;
+    #[cfg(feature = "epsg_full")]
+    let (src, datum) = registry_source(&def, src).map_err(definition_error)?;
     let dst = Proj::from_proj_string("+proj=longlat +datum=WGS84 +no_defs")
         .map_err(|e| GeoError::Parse(format!("proj4 WGS84 definition: {e}")))?;
     let src_axis = geographic_axis_order(epsg);
 
     // proj4rs transforms in place; failures (e.g. coordinates outside the
     // projection's domain) abort the whole geometry.
+    let transform = |source: &Proj, p: &mut (f64, f64, f64)| {
+        proj4rs::transform::transform(source, &dst, p).map_err(|e| {
+            GeoError::Unsupported(format!("EPSG:{epsg} -> CRS84 transform failed: {e}"))
+        })
+    };
     let geometry = g.geometry.try_map_coords(|c: Coord<f64>| -> Result<Coord<f64>, GeoError> {
         // Normalise the input into proj's convention: geographic sources are
         // written in the authority axis order in DEGREES but proj4rs consumes
@@ -358,9 +421,11 @@ pub fn to_crs84(g: &GeoGeometry) -> Result<GeoGeometry, GeoError> {
             None => (c.x, c.y),
         };
         let mut p = (x, y, 0.0);
-        proj4rs::transform::transform(&src, &dst, &mut p).map_err(|e| {
-            GeoError::Unsupported(format!("EPSG:{epsg} -> CRS84 transform failed: {e}"))
-        })?;
+        transform(&src, &mut p)?;
+        #[cfg(feature = "epsg_full")]
+        if let Some(datum) = &datum {
+            transform(datum, &mut p)?;
+        }
         // Geographic outputs are radians in proj convention.
         Ok(Coord { x: p.0.to_degrees(), y: p.1.to_degrees() })
     })?;

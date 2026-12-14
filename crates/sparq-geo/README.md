@@ -69,9 +69,9 @@ The `geof::*` / `geof::lex::*` plain-Rust API and the R-tree `GeoIndex`
   (`srsDimension="3"`) coordinates, whose Z ordinate is parsed then projected out (the
   model is 2-D). Tessellated patches (`gml:Triangle` / `gml:TIN`) stay a clean
   `GeoError::Unsupported` (`bd list -l area:sparq-geo`).
-- **CRS handling** — CRS84 (default) / EPSG:4326 (axis-order normalised); other CRS IRIs
-  carried verbatim (relations valid within one CRS); opt-in CRS84 reprojection (pure-Rust
-  proj4rs): a curated EPSG table (`reproject`) or the full EPSG registry (`epsg_full`).
+- **CRS handling** — CRS84 and EPSG:4326 normalise axis order. Other CRSs stay verbatim.
+  Pure Rust reprojection uses a curated table (`reproject`) or filtered EPSG lookup
+  (`epsg_full`). [Registry compatibility](../../skills/geosparql/SKILL.md) applies.
 - **RDFS/OWL entailment + query rewrite** — GeoSPARQL ontology entailment uses the
   generic `sparq-reason` closure. The **opt-in `geosparql_rewrite` feature** enables
   topology patterns such as `?f geo:sfWithin ?region` to match asserted and derived

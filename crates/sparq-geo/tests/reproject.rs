@@ -244,11 +244,8 @@ mod epsg_full {
         // No `+axis=`, but AXIS[…,NORTH],AXIS[…,EAST]: a pure TRANSPOSE of
         // what proj4rs would read. EPSG:8433 (Macao 1920 / Macao Grid) and
         // EPSG:8441 (Tananarive / Laborde Grid) are the registry's only two.
-        // A transpose COULD be normalised by swapping (x, y), but neither of
-        // these is evaluable here anyway — 8433 carries no datum information
-        // on an International-1924 ellipsoid, and 8441 needs `+proj=labrd`,
-        // which proj4rs does not implement — so no swap is implemented and
-        // both stay refused rather than silently transposed.
+        // Even where proj4rs supports the projection (Laborde for 8441),
+        // the axis mismatch must prevent a silently transposed result.
         assert!(proj4_definition(8433).is_none());
         assert!(proj4_definition(8441).is_none());
 
@@ -387,13 +384,8 @@ mod epsg_full {
             let g = parse_wkt_literal(&format!("<{EPSG}/{code}> POINT(0 0)")).unwrap();
             assert!(to_crs84(&g).is_ok(), "EPSG:{code}");
         }
-        // EPSG:8352 (S-JTSK [JTSK03] / Krovak) is admitted on the same
-        // grounds — its `+axis=swu` matches AXIS[…,SOUTH],AXIS[…,WEST]. It is
-        // not EVALUABLE here, though: proj4rs gates its Krovak projection
-        // behind an optional feature this crate does not enable, so the
-        // transform fails loudly. That gap is upstream of the axis rule and
-        // pre-dates it — the already-admitted easting/northing twin
-        // EPSG:8353 fails identically.
+        // EPSG:8352 passes the axis check, but like its easting/northing
+        // twin EPSG:8353 it uses Krovak, outside the supported projections.
         assert!(proj4_definition(8352).is_some_and(|d| d.contains("+axis=swu")));
         for code in [8352, 8353] {
             let g = parse_wkt_literal(&format!("<{EPSG}/{code}> POINT(0 0)")).unwrap();
@@ -402,6 +394,41 @@ mod epsg_full {
                 matches!(to_crs84(&g), Err(GeoError::Parse(m)) if m.contains(&named)),
                 "EPSG:{code}"
             );
+        }
+    }
+
+    #[test]
+    fn newly_available_projections_keep_their_lookup_and_transform_contract() {
+        // Cassini, cylindrical equal area, oblique Mercator and polyconic.
+        // Krovak is covered by the axis-order test above.
+        for code in [2314, 6933, 2057, 5880] {
+            assert!(proj4_definition(code).is_some(), "EPSG:{code}");
+            let g = parse_wkt_literal(&format!("<{EPSG}/{code}> POINT(0 0)")).unwrap();
+            assert!(
+                matches!(to_crs84(&g), Err(GeoError::Parse(m)) if m.contains(&format!("EPSG:{code}"))),
+                "EPSG:{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn registry_coordinates_match_the_previous_projection_engine() {
+        // Compatibility values from proj4rs 0.1.10, not surveyed locations.
+        // Exercise explicit and named semi-minor axes, a scale alias and
+        // both geographic and projected prime meridians.
+        let projected = (421_000.0, 1_234_000.0);
+        let geographic = (0.75_f64.to_degrees(), 0.2_f64.to_degrees());
+        for (code, (x, y), lon, lat) in [
+            (2063, projected, -15.721296402, 11.162251718),
+            (2736, projected, 29.305467382, -78.944485607),
+            (29902, projected, -3.743452424, 62.269648687),
+            (2192, projected, 0.317003212, 38.114219934),
+            (4807, geographic, 11.458844209, 42.971888145),
+            (27572, projected, 131.896135443, 38.113813459),
+        ] {
+            let (actual_lon, actual_lat) = point(code, x, y);
+            assert!((actual_lon - lon).abs() < 1e-8, "EPSG:{code} lon {actual_lon}");
+            assert!((actual_lat - lat).abs() < 1e-8, "EPSG:{code} lat {actual_lat}");
         }
     }
 

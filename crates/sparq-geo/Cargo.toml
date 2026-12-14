@@ -109,11 +109,8 @@ geo = "0.33"
 geo-types = "0.7"
 # 1-D (string-line) overlay: clip a polyline by a polygon (line∩polygon and
 # line−polygon), which `geo`'s `BooleanOps` does NOT provide — `BooleanOps`
-# only nodes/overlays polygons. This is the SAME engine `geo 0.33` already
-# uses for polygon overlay (it depends on i_overlay 4.5.x), so adding it as a
-# direct dependency pulls in no new transitive crates. `default-features =
-# false` mirrors geo's own usage and keeps the lockfile stable.
-i_overlay = { version = "7.0.0", default-features = false }
+# only nodes/overlays polygons. geo 0.33 uses i_overlay 4 for those operations.
+i_overlay = { version = "9.1.0", default-features = false }
 # R-tree (bulk-loaded STR) over geometry bounding boxes.
 rstar = "0.13"
 # GML-SF geometry parsing (geo:gmlLiteral). A streaming XML reader, NOT a full
@@ -126,9 +123,8 @@ rstar = "0.13"
 # and RUSTSEC-2026-0195 (unbounded NsReader namespace-declaration allocation); both
 # transitive 0.37.5 copies are scoped-ignored in deny.toml until oxigraph bumps.
 quick-xml = { version = "0.41", default-features = false }
-# Behind the `reproject` feature: pure-Rust proj4 (NOT the C `proj` binding —
-# the workspace's pure-Rust constraint holds). One transitive dep (thiserror).
-proj4rs = { version = "0.1", optional = true }
+# Pure-Rust coordinate transformations behind the `reproject` feature.
+proj4rs = { version = "0.3", optional = true }
 # Behind the `epsg_full` feature: the embedded EPSG registry (CC0-licensed
 # proj4 definition strings; no_std, zero transitive deps). The `wkt` strings
 # are compiled in alongside `proj4` because they carry the AXIS metadata the
