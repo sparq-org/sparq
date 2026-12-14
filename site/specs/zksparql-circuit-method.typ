@@ -95,9 +95,9 @@
   each credential's signed message and issuer signature, which the verifier service checks.
   The method is parameterised by a configuration, which names the cryptosuite of the input
   credentials, the hash used inside the proof for terms and trees, the in-proof hash of the
-  dataset commitment and the result digest, and the proving backend. Five configurations
-  are registered: four over `schnorr-poseidon2-merkle-2026` #cite("ZK-MERKLE-CRYPTOSUITE"),
-  two of them with the Poseidon2 in-proof hash, and one over `ecdsa-rdfc-2019` with P-256
+  dataset commitment and the result digest, and the proving backend. Four configurations
+  are registered: three over `schnorr-poseidon2-merkle-2026` #cite("ZK-MERKLE-CRYPTOSUITE"),
+  one of them with the Poseidon2 in-proof hash, and one over `ecdsa-rdfc-2019` with P-256
   keys #cite("VC-DI-ECDSA").
 ]
 
@@ -205,8 +205,10 @@ of #cite("ZK-MERKLE-CRYPTOSUITE").
   verifier procedure accepts with one sequence of public inputs is accepted with another
   sequence only with negligible probability.
 / #dfn[cross-key binding]: The property that a proof which the verifier procedure accepts
-  for one verification key and one sequence of public inputs is accepted for another key of
-  the same backend only with negligible probability.
+  for one verification key and one sequence of public inputs is accepted for another key
+  only with negligible probability, across all keys that a verifier component admits for
+  that verifier procedure: derived or from a catalogue, and under every registered backend
+  that shares it.
 / #dfn[configuration]: A quadruple of an #dfn[input suite] $S$, a #dfn[hash component] $H$,
   an in-proof hash $D$ and a #dfn[backend] $B$, each named by an identifier and defined in
   @sec-circ-config. $H$ also denotes the hash function of the hash component. $D$ is the
@@ -341,8 +343,9 @@ A publisher of a catalogue of keys is responsible for #rref("CIRC-28") and #rref
     a field element in 32 bytes, most significant byte first. Binding argument: Table 8.],
     [@sec-circ-statement, @sec-circ-binding],
   [#decl("12")], [Dataset commitment], [`D.Commit` of the in-proof hash over a salt of 32
-    bytes and the message words in order, under SHA-256 with a domain string; the same in
-    both modes; covers whole credentials.],
+    bytes and the message words in order: under SHA-256 with a domain string, under
+    Poseidon2-BN254 (K2P) with a domain and the salt reduced modulo $r$; the same in both
+    modes; covers whole credentials.],
     [@sec-circ-commit],
   [#decl("13")], [`proofValue`], [The backend's proof bytes, at most 65536 bytes.],
     [@sec-circ-proof],
@@ -426,7 +429,11 @@ A component #strong[MUST] have the following properties, and its row in Table 2
   cross-key binding. `B.Verify` takes the public inputs as the given sequence of words, so
   that different sequences are different public inputs, and rejects a byte string that is
   anything other than one whole proof. `B.DeriveKey` is deterministic for one reference
-  string and gives different circuits different keys.
+  string and gives different circuits different keys, and configurations with different
+  in-proof hashes disjoint sets of keys, on both routes of `EstablishKey`. Where registered
+  backends share `B.Verify`, cross-key binding and disjoint keys hold across the keys of all
+  of them\; a backend with a `B.Verify` of its own has proof encodings that the `B.Verify`
+  of no other registered backend accepts.
 
 #table(
   columns: (0.8fr, 2fr, 2.6fr, 2fr),
@@ -481,15 +488,18 @@ A component #strong[MUST] have the following properties, and its row in Table 2
   [In-proof hash _Poseidon2-BN254_], [#iri("urn:sparq:vcq:hash:poseidon2-bn254")],
     [`D.Digest` of $x$ is the byte hash of #mrk("MRK-19") with the domain `VCQDIGST` on $x$,
     written as a word. `D.Commit` of a salt $s$ and message words $m_0$ to $m_(n-1)$ is the
-    field construction (#mreq("VCQ-HASH-1")) that applies $P$ of #mrk("MRK-19") to the
-    domain of `NQSUITE1`, $s_1$, $s_0$ and $m_0$ to $m_(n-1)$, written as a word, where
-    $s_1$ and $s_0$ are the first and the last 16 bytes of $s$, each read as an unsigned
-    big-endian integer. The packing is injective: $s_1$ and $s_0$ lie below $2^128 < r$ and
-    together keep the whole salt with no reduction modulo $r$, each message word is a field
-    element, and $P$ separates numbers of inputs.], [Collision resistance: _assumed_
+    field construction (#mreq("VCQ-HASH-1")) $P(d, s', m_0, ..., m_(n-1))$, where $P$ is the
+    hash of #mrk("MRK-19"), whose initial state carries the number of inputs, $d$ is the
+    domain of the 8-byte label `NQP2DSET`, $s'$ is $s$ read as an unsigned big-endian integer and
+    reduced modulo $r$, and $m_i$ is the message word of slot $i$, in slot order. Its output
+    is the 32-byte canonical big-endian encoding of the field element, written as the 32
+    commitment words of #rref("CIRC-25"). The packing of the message words is injective,
+    because each is a field element and $P$ separates numbers of inputs. The salt keeps a
+    min-entropy above 253 bits after the reduction, because each residue below $r$ has at
+    most six preimages among the $2^256$ salts.], [Collision resistance: _assumed_
     #cite("POSEIDON2"), for an output of one field element. Hiding of `D.Commit`:
-    _assumed_, with $P$ modelled as a random function. `D.Commit` is untested (Issue
-    8).],
+    _assumed_, with $P$ modelled as a random function. `D.Commit` and `D.Digest` have no
+    vector (Issue 8).],
   [Backend _Noir_], [#iri("urn:sparq:noir:beta.21:bb:5.0.0-nightly.20260324")], [The release writes Noir
     source #cite("NOIR"), which `nargo 1.0.0-beta.21` compiles to the circuit format ACIR.
     `bb 5.0.0-nightly.20260324` #cite("BARRETENBERG") runs UltraHonk in its zero-knowledge
@@ -509,9 +519,10 @@ column.
 #issue(1)[
   No published analysis covers the UltraHonk variant that the pinned `bb` implements. For
   both backend rows every property of #rref("CIRC-35") is assumed, with the kind of the
-  zero knowledge, cross-key binding and the property that different circuits have
-  different keys. A published proof or an audit of the pinned variant closes this issue
-  for these rows.
+  zero knowledge, cross-key binding across the keys of both rows, which share `bb verify`,
+  and the property that different circuits have different keys and different in-proof
+  hashes disjoint keys, on both routes. A published proof or an audit of the pinned variant
+  closes this issue for these rows.
 ]
 
 #table(
@@ -520,20 +531,22 @@ column.
   [K1], [Schnorr-Merkle], [Poseidon2 cells], [SHA-256], [Noir],
   [K2], [Schnorr-Merkle], [Poseidon2 cells], [SHA-256], [ACIR],
   [K3], [ECDSA-RDFC], [Poseidon2 cells], [SHA-256], [Noir],
-  [K1P], [Schnorr-Merkle], [Poseidon2 cells], [Poseidon2-BN254], [Noir],
   [K2P], [Schnorr-Merkle], [Poseidon2 cells], [Poseidon2-BN254], [ACIR],
 )
 
-Table 3: the registered configurations, each component by its short name in Table 2. K1P
-and K2P are K1 and K2 with the in-proof hash Poseidon2-BN254.
+Table 3: the registered configurations, each component by its short name in Table 2. K2P
+is K2 with the in-proof hash Poseidon2-BN254, which is registered with the ACIR backend
+alone.
 
 #issue(8)[
-  No implementation computes `D.Commit` of `urn:sparq:vcq:hash:poseidon2-bn254` yet, and no
-  vector covers it, so C8 under K1P and K2P is _assumed_. Its definition in Table 2 is
-  fixed: a different construction takes a new method IRI (#rref("CIRC-29")), and K1P and
-  K2P keep this one. The vectors R3 and R5 under K1P and K2P, among them salts whose integer
-  value is at or above $r$, and an implementation that passes them under both backends close
-  this issue.
+  The construction of `D.Commit` of `urn:sparq:vcq:hash:poseidon2-bn254` in Table 2 is
+  fixed, and a different construction takes a new method IRI (#rref("CIRC-29")). A change
+  that follows the commit of @sec-circ-status implements it for the ACIR backend, and keeps
+  the result digest under SHA-256, so no entry point implements `D.Digest` of
+  Poseidon2-BN254 and none runs K2P whole. No vector covers either function, so C8 and the
+  result digest under K2P are _assumed_. An implementation of `D.Digest` and the vectors R3
+  and R5 under K2P, among them salts whose integer value is at or above $r$, close this
+  issue.
 ]
 
 #rid("CIRC-36")
@@ -1611,8 +1624,10 @@ This section is non-normative.
 The arguments of this section use these assumptions. Each is _assumed_ in the sense of
 #mreq("VCQ-MTH-6") and belongs to the issue that it names.
 
-/ A1: The backend has the properties of #rref("CIRC-35"), among them cross-key binding and
-  different keys for different circuits, and its reference string was generated honestly
+/ A1: The backend has the properties of #rref("CIRC-35"), among them cross-key binding
+  across all admitted keys that share its verifier procedure, derived or from a catalogue
+  and under K1, K2, K3 and K2P alike, different keys for different circuits and disjoint
+  keys for different in-proof hashes, and its reference string was generated honestly
   (Issue 1).
 / A2: SHA-256, BLAKE3, $H$, `D.Digest` and `D.Commit` are collision resistant, $H$ also at every number of inputs
   at which the cell functions and the byte hash of #mrk("MRK-19") call it, and the signature scheme of the
@@ -1620,8 +1635,8 @@ The arguments of this section use these assumptions. Each is _assumed_ in the se
 / A3: The generator release named in the entry is conforming (Issue 3). Assurance per
   condition of the relation: @sec-circ-soundness.
 / A4: The programs that compile circuits, derive keys and verify proofs are those that the
-  backend identifier names and preserve the meaning of the release's output: under K1, K1P
-  and K3 the Noir compiler and `bb`, under K2 and K2P `bb` (Issue 6).
+  backend identifier names and preserve the meaning of the release's output: under K1 and K3
+  the Noir compiler and `bb`, under K2 and K2P `bb` (Issue 6).
 / A5: A catalogue from which a key was taken is honest (#rref("CIRC-28"), Issue 6).
 / A6: Under a Merkle suite, an issuer signs with a conforming issuing processor of the
   input suite alone (#mrk("MRK-52")), so that every signed message covers a proof
@@ -1787,9 +1802,9 @@ alone: private inputs for the statement can be extracted from it.
 
 The #emph[classical adversary] and the #emph[quantum adversary] are those of
 #msec("sec-adversaries"). K1 and K2 share every primitive and differ in the programs that
-A4 trusts, so each cell of Table 9 holds for both, and in the same way for K1P and K2P.
-K1P and K2P differ from K1 and K2 in the in-proof hash alone. Table 9 splits each row that
-rests on the in-proof hash by its value, and every other row holds for all four. K3 shares
+A4 trusts, so each cell of Table 9 holds for both. K2P differs from K2 in the in-proof hash
+alone. Table 9 splits each row that rests on the in-proof hash by its value, and every other
+row holds for all three. K3 shares
 the hash, the in-proof hash and the backend with K1, and Table 10 gives the rows in which
 it differs. Each "holds" is conditional on the
 assumptions that its cell names, with the assurance _assumed_ (Issues 1, 4 and 6). "No
@@ -1818,7 +1833,7 @@ no analysis of the pinned variant says more.
     $2^128$ evaluations classically, and about $2^84$ oracle queries against $H$, whose
     output is a field element below $r$, about $2^254$. These are costs of generic attacks,
     and a lower bound is open (Issue 4).],
-  [Statement binding; in-proof hash Poseidon2-BN254 (K1P, K2P)], [$B$, SHA-256, $P$, $H$],
+  [Statement binding; in-proof hash Poseidon2-BN254 (K2P)], [$B$, SHA-256, $P$, $H$],
     [Holds under A2, with the collision resistance of the result digest, one field element,
     _assumed_ #cite("POSEIDON2"), and the assumed input binding and cross-key binding (A1,
     Issue 1).], [No guarantee for the input binding (row above). Against the result digest
@@ -1834,23 +1849,24 @@ no analysis of the pinned variant says more.
     resistance of SHA-256 #cite("FIPS180-4") (@sec-circ-commit), and for the quads under
     that of the suite's hash.], [Expected to hold with the reduced margin of the
     statement-binding row with SHA-256 (Issue 4).],
-  [Commitment binding; in-proof hash Poseidon2-BN254 (K1P, K2P)], [$P$; the signed message
-    of $S$], [Holds for the salt and the sequence of message words under the collision
-    resistance of $P$, _assumed_ #cite("POSEIDON2") for an output of one field element, and
-    for the quads under that of the suite's hash. `D.Commit` is untested (Issue 8).],
+  [Commitment binding; in-proof hash Poseidon2-BN254 (K2P)], [$P$; the signed message
+    of $S$], [Holds for the sequence of message words, and for the salt modulo $r$, under
+    the collision resistance of $P$, _assumed_ #cite("POSEIDON2") for an output of one field
+    element, and for the quads under that of the suite's hash. `D.Commit` has no vector
+    (Issue 8).],
     [Expected to hold with the margin of the statement-binding row with
     Poseidon2-BN254, with no quantum analysis of $P$ (Issue 4).],
   [Commitment hiding; in-proof hash SHA-256 (K1, K2)], [SHA-256 with a secret salt of 256
     bits], [Holds for a salt that is uniformly random and used once, with SHA-256 modelled
-    as a random function. An agreed commitment recurs.], [A generic search for the 256-bit
-    salt #cite("GROVER") takes about $2^128$ oracle queries. A statement of hiding against
-    this adversary is open (Issue 4).],
-  [Commitment hiding; in-proof hash Poseidon2-BN254 (K1P, K2P)], [$P$ with a secret salt of
-    256 bits in two field elements], [Holds for a salt that is uniformly random and used
-    once, with $P$ modelled as a random function #cite("POSEIDON2"). An agreed commitment
-    recurs.], [Holds in the same model for quantum algorithms, _assumed_. Several salts can
-    give one output for fixed message words, so a search for the salt is no test of a
-    guess\; a statement of hiding against this adversary is open (Issue 4).],
+    as a random function. An agreed commitment recurs.], [For a uniform salt against which
+    an adversary can test each guess, a generic search #cite("GROVER") takes about $2^128$
+    oracle queries. A statement of hiding against this adversary is open (Issue 4).],
+  [Commitment hiding; in-proof hash Poseidon2-BN254 (K2P)], [$P$ with a secret salt of
+    256 bits reduced modulo $r$], [Holds for a salt that is uniformly random and used once,
+    with $P$ modelled as a random function #cite("POSEIDON2"), on the min-entropy of the
+    reduced salt (Table 2). An agreed commitment recurs.], [Holds in the same model for
+    quantum algorithms, _assumed_. An analysis of the concrete construction against this
+    adversary is open (Issue 4).],
   [Hiding of withheld data, hidden mode: quads, signatures, keys, salts], [$B$; commitment
     hiding], [Holds for what the public inputs leave undetermined, under the zero
     knowledge of the proof system (Issue 1).], [Holds for a stored proof if that zero
@@ -1872,7 +1888,7 @@ no analysis of the pinned variant says more.
     holds. The key then gives no soundness (first row).],
 )
 
-Table 9: security properties of K1, K2, K1P and K2P against the two adversaries.
+Table 9: security properties of K1, K2 and K2P against the two adversaries.
 
 #table(
   columns: (1.3fr, 1.1fr, 2fr, 2.3fr),
@@ -1933,7 +1949,7 @@ is why the holder service establishes the key itself before it selects credentia
 A weakness in a component or in a generator release is handled by verifiers ceasing to
 list entries that name it, and a replacement is registered under #rref("CIRC-36").
 Because soundness falls to a quantum adversary (Table 9), a presentation under K1, K2,
-K3, K1P or K2P is evidence only when it was verified before such an adversary exists. A
+K3 or K2P is evidence only when it was verified before such an adversary exists. A
 change of the in-proof hash alone leaves this unchanged, because the soundness rests on the
 backend.
 
@@ -2109,7 +2125,8 @@ This section is non-normative. It describes the sparq repository at commit
     and literals of a subset of the datatypes of Table 4; negated property sets in the
     default graph as the only paths; `COUNT` and `SAMPLE`, and the numeric aggregates over
     bound numeric operands. Blank nodes in credentials, credential graph names in a SELECT
-    result, correlated patterns and general arithmetic are refused.],
+    result, correlated patterns and general arithmetic are refused. A later change adds
+    `D.Commit` of K2P as an option of the plan (below).],
   [Answers adapter (`proof-methods/answers`)], [listed keys], [one, fixed when the method
     is prepared], [none], [As Rust with K1, and from commit `4ec3a3c5b122` with K3, with an
     empty caller's vocabulary.],
@@ -2120,10 +2137,14 @@ This section is non-normative. It describes the sparq repository at commit
 
 Table 13: capabilities per entry point.
 
-The code implements only the SHA-256 value of the in-proof hash, for the dataset commitment
-and for the result digest, so every entry point of Table 13 runs K1, K2 or K3 and none
-accepts K1P or K2P. A Poseidon2 dataset commitment is being implemented, and Issue 8 records
-the tests that it lacks.
+At this commit the code implements only the SHA-256 value of the in-proof hash, so every
+entry point of Table 13 runs K1, K2 or K3. A later change adds `D.Commit` of Poseidon2-BN254
+(Table 2) to the direct ACIR entry point as an option of the plan, which the Noir compiler
+and K3 refuse, and keeps the result digest under SHA-256, so no entry point runs K2P whole
+(Issue 8). The code names the option by the stored request parameter
+`"commitmentHash": "poseidon2"`, omitted for SHA-256, and keeps the identifier of the hash
+component unchanged\; this document selects the option by the member `inProofHash` with
+the identifier of the registry (#mreq("VCQ-HASH-2")).
 
 The code does not yet meet every requirement of this draft. The sparq project records each
 place where the code differs from this draft as an implementation task, named by the
@@ -2200,6 +2221,11 @@ This section is non-normative.
   configuration and the member `inProofHash` of `parameters`, with the values SHA-256, under
   which K1 to K3 are unchanged, and Poseidon2-BN254, which configurations K1P and K2P use
   (Issue 8)\; requirement CIRC-45 on the keys of a catalogue.
+- 14 December 2026, later: `D.Commit` of Poseidon2-BN254 as the repository implements it,
+  over the domain `NQP2DSET` with the salt reduced modulo $r$, with the rule of
+  #mreq("VCQ-HASH-1") on reduced salts\; configuration K1P withdrawn, so that Poseidon2-BN254
+  is registered with the ACIR backend alone\; cross-key binding stated across all keys that
+  share a verifier procedure.
 
 = References <sec-circ-refs>
 

@@ -448,7 +448,8 @@ binding digest is the first element of `public` in Compute Challenge, so it ente
 proof challenge (#rref("ZKRDF-25")). The verifier computes the binding digest and the
 dataset commitment with the effective in-proof hash of the entry, and a method proof
 computed under the other value fails the comparisons of steps 3 and 4 of `Verify`, unless
-it carries a cross-hash match for each of the two digests (@sec-zkrdf-binding).
+it carries a #dfn[cross-hash match] for each of the two digests: byte strings $x$ and $y$ for
+which SHA-256 of $x$ equals Poseidon2-BN254 of $y$ (@sec-zkrdf-binding).
 
 Every other encoding is a constant of the method version. A later version of this
 specification adds a row with a new `suite` value once the following is shown for it,
@@ -955,8 +956,8 @@ condition is false.
 
 == Issue Credential <sec-zkrdf-issue>
 
-The issuer runs this algorithm. Inputs: a configuration of Table 3, to which the names
-of @sec-zkrdf-notation refer\; `SK` (the issuer's secret key, a scalar from 1 to
+The issuer runs this algorithm. Inputs: a suite row of Table 3, to which the names of
+@sec-zkrdf-notation refer\; `SK` (the issuer's secret key, a scalar from 1 to
 $r - 1$ that the key generation of #cite("BBS-SIGNATURES") produced); `verificationMethod`
 (the IRI under which the issuer publishes `PK`, which is `BP2 * SK`); `graph` (a set of
 triples). Output: a base form, or a failure.
@@ -1539,8 +1540,7 @@ equations were checked by hand, and no test covers them in the form of this docu
   `challenge` for the values that `Verify` recomputed. `frame` prefixes a length, and
   `json` writes each value in one way. Two different inputs with one proof challenge
   therefore give a collision of `hash_to_scalar`, of SHA-256 or of the in-proof hash, or,
-  between entries with different in-proof hashes, a #dfn[cross-hash match]: byte strings
-  $x$ and $y$ for which SHA-256 of $x$ equals Poseidon2-BN254 of $y$
+  between entries with different in-proof hashes, a cross-hash match
   (#msec("sec-in-proof-hash")). Two requests with different $h$ can give equal binding
   digests and dataset commitments under the two functions, so a cross-hash match is no
   collision of either. Its infeasibility is a separate assumption (Issue 3).

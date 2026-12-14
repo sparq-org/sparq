@@ -371,6 +371,12 @@ projection and any number of `DISTINCT`, `REDUCED`, `LIMIT`, `OFFSET` and `BIND`
 An ordered result is in a canonical row order of #msec("sec-canonical-result"). The order
 of the solutions of every other SELECT result carries no meaning.
 
+The #dfn[starting instant] of an `xsd:date` value is the `xsd:dateTime` value at time
+00:00:00 on that date, with the timezone of the date, or with the implicit timezone `Z` when
+the date has none #cite("XPATH-FUNCTIONS-31"). An operator compares two `xsd:date` values by
+their starting instants, as `op:date-equal` and `op:date-less-than` do in the extension of
+#msec("sec-answers").
+
 #rid("ZKVM-7")
 A guest program #strong[MUST] end abnormally, and `Evaluate` #strong[MUST] raise
 `RESULT_NOT_PROVABLE_ERROR`, with the result neither shortened nor altered, in each case of
@@ -392,15 +398,13 @@ the following closed list (#mreq("VCQ-ANS-6")):
 Comparisons of numeric literals, also under `ORDER BY`, are exact and outside cases 3 and
 4.
 
-The #dfn[starting instant] of an `xsd:date` value is the `xsd:dateTime` value at time
-00:00:00 on that date, with the timezone of the date, or with the implicit timezone `Z` when
-the date has none #cite("XPATH-FUNCTIONS-31"). A comparison of two `xsd:date` values, also
-under `ORDER BY`, compares their starting instants, as `op:date-equal` and
-`op:date-less-than` do in the extension of #msec("sec-answers"). It is outside case 6 when
-both values have a timezone or neither has. Of two `xsd:date` values with the same starting
-instant, `ORDER BY` puts the one without a timezone first. Case 6 holds the pairs whose
-comparison depends on the timezone, from `-14:00` to `+14:00`, that is assumed for the value
-without one.
+Case 6 holds the pairs whose three-way comparison, as less, equal or greater, depends on the
+timezone from `-14:00` to `+14:00` that is assumed for the value without one. When the
+starting instants are 14 hours apart, the comparison is strict for every assumed timezone
+but one, where it is equality, so such a pair is in case 6 also under `<=` and `>=`, whose
+value is the same for every assumed timezone. `ORDER BY` is outside case 6: it places
+`xsd:date` values by the value order of #msec("sec-canonical-result") in the direction of
+each order condition, and the comparison of the cells decides what that order ties.
 
 == Credential suites, issuer policy and signature modes <sec-zkvm-suites>
 
@@ -648,8 +652,9 @@ The proof binds the in-proof hash through the image ID and the journal. By B3 th
 names the guest program, whose one in-proof hash `EstablishKey` compared with the entry.
 `Verify` recomputes the policy digest, the guest request digest and, under open issuers,
 the nonce of the expected journal with the effective in-proof hash of the entry, so a guest
-program that computed them with another hash writes a journal that fails the comparison of
-`Verify`, except where the two functions agree on those digests.
+program that computed the policy digest and the guest request digest with another hash
+writes a journal that fails the comparison of `Verify`, except where the two functions agree
+on those digests.
 
 #issue(7)[
   The in-proof hash `urn:sparq:vcq:hash:poseidon2-bn254` is registered in
@@ -1483,8 +1488,8 @@ property that lacks a published argument, and #emph[fails] one that the adversar
     only where the agreement draws it so and keeps it from every other party\; a party that
     has the salt tests candidate credentials. A repeated commitment links the presentations
     that carry it (@sec-zkvm-link).], [As for the classical adversary, also for a recorded
-    commitment. A generic search for a 256-bit salt takes about $2^128$ oracle queries
-    #cite("GROVER").],
+    commitment. For a uniform 256-bit salt against which an adversary can test each guess, a
+    generic search takes about $2^128$ oracle queries #cite("GROVER").],
   [Unlinkability in hidden mode with new salts (@sec-zkvm-link): B2 and the hiding of the
     commitment], [Open with a succinct receipt, assumed with a Groth16 receipt.], [As for
     the classical adversary.],
@@ -1570,7 +1575,11 @@ This section is non-normative.
   `ecdsa-rdfc-2019`\; P5 and P6, `eddsa-sha256-merkle-2026` in each mode\; each with the
   inputs and outputs of every operation and a receipt per registered backend. One negative
   vector is planned per failing step of each operation, per case of #rref("ZKVM-7") and per
-  limit of Tables 8 and 9.
+  limit of Tables 8 and 9. The vectors for the approval of a guest program include
+  `ORDER BY` over `xsd:date` values with equal starting instants, in both directions and
+  both input orders, among them `"2025-01-01Z"` with `"2025-01-01+00:00"` and `"2025-01-01"`
+  with `"2025-01-01Z"`, and a pair of case 6 inside `FILTER`, `IN` and `NOT IN`, for which
+  the guest program publishes no journal and `Evaluate` raises `RESULT_NOT_PROVABLE_ERROR`.
 ]
 
 Tests of revision `93c687c` exercise parts of this document in two ways, with paths
@@ -1609,7 +1618,12 @@ implements the operations of @sec-zkvm-algorithms under their names. Other proof
 this set run the code of the guest program natively and in an enclave.
 
 The code implements the in-proof hash SHA-256, the one value of this method IRI. It does
-not yet meet every requirement of this draft. The sparq project records each
+not yet meet every requirement of this draft. Among the differences that Issue 2 tracks, the
+query engine of the guest program keeps the input order of `"2025-01-01Z"` and
+`"2025-01-01+00:00"` under `ORDER BY`, places an `xsd:date` before an `xsd:string`, gives
+false for a case 6 pair inside `FILTER` where #rref("ZKVM-7") requires an abnormal end,
+and gives false for `!=` between an `xsd:date` and an `xsd:string` literal, which the
+extension of #msec("sec-answers") makes true. The sparq project records each
 place where the code differs from this draft as an implementation task, named by the
 requirement identifiers of this document.
 
@@ -1640,6 +1654,11 @@ This section is non-normative.
 - 14 December 2026: first version, written as a proof method specification of
   #cite("ZKSPARQL-ANSWERS"). The method was a row of an informative implementation
   companion before.
+- 14 December 2026, later: comparisons of two `xsd:date` values without a timezone, for
+  which a guest program publishes where the first version required an abnormal end. No
+  guest program was approved against the first version, so the method IRI and guest input
+  version 5 stay, with this version as the baseline of #rref("ZKVM-24")\; an image is
+  checked against this version before its approval.
 
 = References <sec-zkvm-refs>
 

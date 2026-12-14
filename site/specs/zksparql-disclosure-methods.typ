@@ -616,8 +616,8 @@ Inputs: `request`; `entry`. Output: ok, or a failure.
 + If `request` has `holderBinding`, `statusPolicy`, `validityTime` or `earliestCreated`, fail
   on a credential check.
 + If `entry.parameters.suite` names no configuration of the method in Table 2, fail.
-+ If the implementation lacks that configuration or the effective in-proof hash of
-  `entry`, fail.
++ If the implementation lacks the combination of that configuration and the effective
+  in-proof hash of `entry`, fail.
 + If the issuer policy has another form than listed keys, or `signatureMode` lacks
   `disclosed`, fail.
 + If no trust requirement names the profile of `cfg` and lists a key of its key type, or
@@ -1045,12 +1045,12 @@ whole credentials.
   is secret from the party and drawn independently with high entropy, as #rref("DISC-15")
   draws a salt of the holder's choosing. An agreed salt has this property only where the
   agreement draws it so and keeps it from the party. A repeated commitment links the
-  presentations that carry it (L). For Cq, a generic search for the 256-bit salt
-  #cite("GROVER-1996") takes about $2^128$ oracle queries, also for a stored commitment.
-  _Assumed_.
+  presentations that carry it (L). For Cq, a generic search for a uniform 256-bit salt
+  against which the party can test each guess #cite("GROVER-1996") takes about $2^128$
+  oracle queries, also for a stored commitment. _Assumed_.
 / Cp, Cpq: Holds on the conditions of C, if Poseidon2-BN254 behaves as a random function,
-  for Cpq also against quantum algorithms. Several salts can give one output for a fixed
-  input, so a search for the salt is no test of a guess. _Assumed_.
+  for Cpq also against quantum algorithms. _Assumed_ in that model\; an analysis of the
+  concrete construction is open.
 / W, Wq: Holds for the content of the withheld N-Quads, against parties other than the
   issuer, if HMAC-SHA-256 is pseudorandom under the label key that the issuer generates, for
   Wq with the margin that Grover's search leaves for a key of 256 bits. The derived proof
