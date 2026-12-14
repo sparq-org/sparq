@@ -12,7 +12,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { SPECS, specBySlug, STATUS_LABEL } from "../src/data/specs.ts";
-import { injectTocAndIds } from "../scripts/build-specs.mjs";
+import { injectTocAndIds, mergeHeadingAnchors } from "../scripts/build-specs.mjs";
 
 const SITE = dirname(fileURLToPath(import.meta.url)).replace(/\/test$/, "");
 
@@ -165,4 +165,22 @@ test("injectTocAndIds never lets an auto-slug collide with a pre-existing custom
   // Both anchors are distinct in the ToC.
   assert.match(out, /<a href="#intro">/);
   assert.match(out, /<a href="#intro-2">/);
+});
+
+test("mergeHeadingAnchors moves a heading-anchor id onto its heading", () => {
+  const body =
+    '<p>Intro.</p><p><span id="sec-a" class="heading-anchor"></span></p><h2>1. Alpha</h2>' +
+    '<p id="sec-b"><span id="sec-b" class="heading-anchor"></span></p><h3 id="sec-b">1.1. Beta</h3>' +
+    '<p><span id="sec-c" class="heading-anchor"></span></p><h3 id="other">1.2. Gamma</h3>' +
+    '<pre><code>id="sec-a"</code></pre>';
+  const out = mergeHeadingAnchors(body);
+  assert.match(out, /<h2 id="sec-a">1\. Alpha<\/h2>/);
+  assert.match(out, /<\/h2><h3 id="sec-b">1\.1\. Beta/);
+  assert.equal(out.split('id="sec-b"').length - 1, 1, "duplicate id dropped");
+  assert.match(out, /<h3 id="other"><span id="sec-c" class="heading-anchor"><\/span>1\.2\. Gamma/);
+  assert.ok(out.includes('<code>id="sec-a"</code>'), "code text untouched");
+  // The ToC goes before the heading that now carries the anchor id, and keeps that id.
+  const withToc = injectTocAndIds(out);
+  assert.ok(withToc.indexOf('<nav id="toc"') < withToc.indexOf('<h2 id="sec-a">'));
+  assert.match(withToc, /href="#sec-a"/);
 });

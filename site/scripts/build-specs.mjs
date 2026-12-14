@@ -256,14 +256,21 @@ export function injectTocAndIds(body) {
   return withIds.slice(0, firstNumberedIndex) + html + withIds.slice(firstNumberedIndex);
 }
 
-// A `heading-anchor` span (site/specs/_lib/spec.typ) gives a labelled heading an id that
-// sibling specifications can link to. Drop the span where Typst already put that id on the
-// heading itself, so every id stays unique.
-function dropDuplicateHeadingAnchors(html) {
-  return html.replace(/<span id="([^"]+)" class="heading-anchor"><\/span>/g, (span, id) => {
-    const count = html.split(`id="${id}"`).length - 1;
-    return count > 1 ? "" : span;
-  });
+// A `heading-anchor` span (site/specs/_lib/spec.typ) carries a labelled heading's id so that
+// sibling specifications can link to it. Typst emits the span in its own paragraph just before
+// the heading. Move the id onto the heading, so a link lands on the heading itself and the ToC
+// pass sees the id as taken. Where Typst already gave the heading that id, drop the span; where
+// it gave a different one, keep the span as the heading's first child.
+export function mergeHeadingAnchors(html) {
+  return html.replace(
+    /(?:<p(?:\s[^>]*)?>)?<span id="([^"]+)" class="heading-anchor"><\/span>(?:<\/p>)?(\s*)<(h[1-6])((?:\s[^>]*)?)>/g,
+    (_match, id, gap, tag, attrs) => {
+      const existing = /\sid\s*=\s*"([^"]*)"/.exec(attrs)?.[1];
+      if (existing === undefined) return `${gap}<${tag}${attrs} id="${id}">`;
+      if (existing === id) return `${gap}<${tag}${attrs}>`;
+      return `${gap}<${tag}${attrs}><span id="${id}" class="heading-anchor"></span>`;
+    },
+  );
 }
 
 // ---- compile one spec to PDF + HTML -------------------------------------------------------
@@ -296,7 +303,7 @@ function compileSpec(typst, spec) {
   const full = readFileSync(htmlOut, "utf8");
   const bodyMatch = full.match(/<body[^>]*>([\s\S]*)<\/body>/i);
   const body = bodyMatch ? bodyMatch[1] : full;
-  const fragment = injectTocAndIds(dropDuplicateHeadingAnchors(body));
+  const fragment = injectTocAndIds(mergeHeadingAnchors(body));
   writeFileSync(htmlOut, generatedHeader(spec.source) + fragment, "utf8");
 
   console.log(`[spec-factory] built ${spec.slug}: ${pdfOut} + ${htmlOut}`);
