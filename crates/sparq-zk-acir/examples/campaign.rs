@@ -80,25 +80,39 @@ fn run(
     )
 }
 
+fn error_status(error: &(dyn std::error::Error + 'static)) -> &'static str {
+    match error.downcast_ref::<Error>() {
+        Some(
+            Error::Unsupported(_)
+            | Error::Excluded(_)
+            | Error::Capacity(_)
+            | Error::Parse(_)
+            | Error::EvaluationCapacity
+            | Error::RowBucketsNotAllowed
+            | Error::DuplicateCredential,
+        ) => "refused",
+        Some(Error::Invalid(reason)) if reason == "issuer authorization set" => "refused",
+        _ => "failed",
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let case = serde_json::from_slice(&fs::read(args.next().unwrap()).unwrap()).unwrap();
     let path = args.next().unwrap();
     let backend = args.next().expect("specify acir or noir");
     let result = run(case, Path::new(&path), &backend, args.next().is_some()).unwrap_or_else(|e| {
-        let status = match e.downcast_ref::<Error>() {
-            Some(
-                Error::Unsupported(_)
-                | Error::Excluded(_)
-                | Error::Capacity(_)
-                | Error::Parse(_)
-                | Error::EvaluationCapacity
-                | Error::RowBucketsNotAllowed,
-            ) => "refused",
-            Some(Error::Invalid(reason)) if reason == "issuer authorization set" => "refused",
-            _ => "failed",
-        };
+        let status = error_status(e.as_ref());
         json!({"status":status, "error":e.to_string()})
     });
     println!("{result}");
+}
+
+#[test]
+fn duplicate_credentials_are_refused_by_the_campaign() {
+    assert_eq!(error_status(&Error::DuplicateCredential), "refused");
+    assert_eq!(
+        error_status(&Error::Infrastructure("tool".into())),
+        "failed"
+    );
 }
