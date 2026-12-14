@@ -4,3 +4,7 @@
   crate: "sparq-zk-query"
   features: "ordered-json"
   test: true
+- name: "sparq-zk-query (provekit)"
+  crate: "sparq-zk-query"
+  features: "provekit"
+  test: true

@@ -89,6 +89,9 @@ pub(crate) fn shaped_plan(
 }
 
 pub fn descriptor(plan: &Plan, key: &[u8]) -> Result<MethodDescriptor, Error> {
+    let backend = BACKEND;
+    #[cfg(all(feature = "provekit", not(target_arch = "wasm32")))]
+    let backend = crate::driver::provekit::backend_id(key).unwrap_or(backend);
     let mut parameters = plan.hash().to_vec();
     let b = plan.bounds();
     for n in [b.credentials, b.quads_per_credential, b.rows_per_table]
@@ -105,7 +108,7 @@ pub fn descriptor(plan: &Plan, key: &[u8]) -> Result<MethodDescriptor, Error> {
         ArtifactIdentity::VerificationKey {
             vk_digest: Digest32::new(Sha256::digest(key).into()).map_err(Error::Protocol)?,
         },
-        Identifier::new(BACKEND).map_err(Error::Protocol)?,
+        Identifier::new(backend).map_err(Error::Protocol)?,
     )
     .map_err(Error::Protocol)
 }

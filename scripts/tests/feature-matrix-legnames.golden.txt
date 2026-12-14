@@ -223,3 +223,4 @@ opt-in sparq-zk-compose (dual-leaf — value-lane members + dispatch matrix + bo
 opt-in sparq-zk-compose (extended-fragment + dual-leaf — wave-1 routing, binding layers and encoding policy)
 opt-in sparq-zk-compose (successful-results — selected answers and private witnesses)
 opt-in sparq-zk-query (ordered-json — canonical request parameters)
+opt-in sparq-zk-query (provekit)

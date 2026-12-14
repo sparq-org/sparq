@@ -700,6 +700,51 @@ Lexical openings remain profile-bounded. These operator interfaces are research
 grade and not externally audited; full target execution and proof evidence remain
 required for a whole-method claim.
 
+## ProveKit
+
+Enable the default-off `provekit` feature of `sparq-zk-query` on native Rust.
+Build `provekit-cli` in a clean, separate [pinned source tree](https://github.com/worldfnd/provekit/tree/5ecf4c7987b35b33e9abd0f807b8e31804bbbc8f).
+For independent key generation, order the combined spread coefficients by
+witness index. At this revision, iterating a hash map there gives different
+R1CS encodings across preparations. Apply this one-line change to the
+external compiler before building on Linux.
+
+```sh
+set -e
+test "$(git rev-parse HEAD)" = 5ecf4c7987b35b33e9abd0f807b8e31804bbbc8f
+file=provekit/r1cs-compiler/src/spread.rs
+sed -i '/let mut combined: HashMap<usize, FieldElement>/s/HashMap/BTreeMap/g' "$file"
+echo "d876db64f5b3df5132b2638ca30e1bfe405fd02bddf955a13d1acbfca3dad4e4  $file" | sha256sum -c -
+cargo build --locked --release --bin provekit-cli
+```
+
+Give both parties a trusted, fixed path to that executable. Each calls
+`Compiler::provekit(root, zk, cli)?` with its own private scratch directory
+and the repository's trusted `zk` tree. Use the usual `prepare`, `prove` and
+`verify` methods. `Compiler::new` still uses UltraHonk.
+
+The CLI embeds Noir beta.26 and prepares the generated package with
+`--hash sha256 --witness-mode zk`. It requires no CRS or recursive wrapper.
+The adapter checks the compiled Noir version, public ABI and verifier file
+header. The operator must establish the provenance of the binary.
+The request key is the backend identifier followed by the SHA-256 digest
+of the locally derived verifier file, which includes the R1CS. The verifier
+checks the JSON proof's complete field vector against the reconstructed
+statement and verifies the proof using its local file. Allow space for the
+JSON proof in the presentation budget. Backend selection is local and
+there is no fallback.
+
+This research-grade, externally unaudited mode selects a hiding witness
+commitment. It establishes neither full-proof zero knowledge nor post-quantum
+credential authentication. The circuit retains its Poseidon2 hashes and
+classical Baby Jubjub Schnorr verification.
+
+Run `cargo test -p sparq-zk-query --features provekit --lib provekit` for host
+checks. The live test uses the pinned Nargo and bb toolchain. It exercises UltraHonk by default and ProveKit when enabled.
+Set `SPARQ_PROVEKIT_CLI` to the trusted executable path for that test only
+(unset by default, required when explicitly running the test), then run
+`cargo test -p sparq-zk-query --features provekit --test proofs -- independent_ask_proofs_and_witness_controls --ignored --exact`.
+
 ## Direct ACIR
 
 The opt-in, unpublished `sparq-zk-acir` crate is research grade and externally unaudited.
