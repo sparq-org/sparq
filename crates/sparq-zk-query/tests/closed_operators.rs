@@ -11,7 +11,7 @@ use sparq_zk_query::{
     interp::{Cell, ResultValue},
     lower::lower,
     plan::Operator,
-    plan_closed::ClosedOperator,
+    plan_closed::{ClosedOperator, Predicate},
     witness::prover_toml,
 };
 fn evaluate(
@@ -96,6 +96,106 @@ fn optional_errors_preserve_left_and_minus_observes_dynamic_domains() {
         panic!("SELECT");
     }
 }
+#[test]
+fn correlated_exists_sizes_captures_and_optional_from_public_rows() {
+    let bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 16,
+        rows_per_table: 16,
+    };
+    let rdf = "<urn:g> <urn:p> <urn:issuer> .";
+    let (data, _) = fixtures::dataset(rdf);
+    for (values, count) in [
+        ("<urn:other>", 1),
+        ("<urn:issuer> UNDEF <urn:issuer> <urn:other>", 4),
+    ] {
+        let query = format!(
+            "SELECT ?i {{ VALUES ?i {{ {values} }} FILTER EXISTS {{
+                OPTIONAL {{ ?g <urn:p> ?issuer FILTER(?i = ?issuer) }}
+                FILTER(?g = <urn:g>)
+            }} }}"
+        );
+        let plan = lower(&query, bounds).unwrap();
+        let bucket = |rows_per_table| {
+            Bounds {
+                rows_per_table,
+                ..bounds
+            }
+            .capacity()
+            .unwrap()
+            .rows_per_table
+        };
+        let slots = bucket(count);
+        let mut captures = vec![];
+        let mut joins = 0;
+        for node in plan.nodes() {
+            match node.operator {
+                Operator::Closed(ClosedOperator::Capture { input, row, .. }) => {
+                    assert_eq!(plan.nodes()[input as usize].output.capacity, slots);
+                    captures.push(row);
+                }
+                Operator::Closed(ClosedOperator::LeftJoin {
+                    left,
+                    right,
+                    ref condition,
+                    context,
+                }) => {
+                    joins += 1;
+                    assert_eq!(plan.nodes()[left as usize].output.capacity, bucket(1));
+                    assert!(condition.is_none());
+                    let right = &plan.nodes()[right as usize];
+                    assert_eq!(right.output.capacity, bounds.rows_per_table);
+                    assert!(matches!(
+                        right.operator,
+                        Operator::Closed(ClosedOperator::Filter {
+                            predicate: Predicate::Expression(_),
+                            context: Some(capture),
+                            ..
+                        }) if Some(capture) == context
+                    ));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(captures, (0..slots).collect::<Vec<_>>());
+        assert_eq!(joins, slots);
+        let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
+        fixtures::assert_engine(&query, rdf, &trace.result);
+    }
+}
+
+#[test]
+fn exists_with_values_shares_a_scan_only_when_the_full_table_fits() {
+    let rdf = "<urn:a> <urn:p> <urn:x> .\n<urn:b> <urn:p> <urn:y> .\n<urn:c> <urn:p> <urn:z> .";
+    let (data, _) = fixtures::dataset(rdf);
+    // Only one result matches the bound value. A full scan would overflow
+    // the smaller request, even though substitution fits.
+    let query = "SELECT ?i { VALUES ?i { <urn:x> <urn:other> } FILTER EXISTS { ?s <urn:p> ?i } }";
+    let partial = query.replace("<urn:other>", "UNDEF");
+    for (query, rows_per_table, shared) in
+        [(query, 2, false), (query, 4, true), (&partial, 4, true)]
+    {
+        let bounds = Bounds {
+            credentials: 1,
+            rows_per_table,
+            ..B
+        };
+        let plan = lower(query, bounds).unwrap();
+        assert_eq!(
+            plan.nodes().iter().any(|n| matches!(
+                n.operator,
+                Operator::Closed(ClosedOperator::Filter {
+                    predicate: Predicate::SemiJoin(_),
+                    ..
+                })
+            )),
+            shared
+        );
+        let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
+        fixtures::assert_engine(query, rdf, &trace.result);
+    }
+}
+
 #[test]
 fn optional_exists_checks_each_merge_before_fallback() {
     let rdf = "<urn:a> <urn:p> <urn:x> .\n<urn:b> <urn:p> <urn:y> .";

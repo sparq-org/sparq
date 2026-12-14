@@ -167,18 +167,21 @@ impl Builder {
         self.closed_push(C::Capture { input, row, parent }, vars)
     }
 
-    // Substitution filters VALUES and clears captured cells. It never adds
-    // occurrences, even with duplicates or UNDEF in the public rows.
-    fn bound_values(&mut self, id: NodeId) -> Result<u32, Error> {
+    // Substitution can remove occurrences but never adds them. Count every
+    // public VALUES row, including duplicates and UNDEF, before rounding.
+    fn bound_public_rows(&mut self, id: NodeId) -> Result<u32, Error> {
         let input = match self.plan.nodes[id as usize].operator {
             Operator::Closed(C::Substitute { input, .. }) => input,
             _ => id,
         };
-        if let Operator::Values(rows) = &self.plan.nodes[input as usize].operator {
-            let capacity = crate::capacity::row_bucket(rows.len().max(1) as u32)?;
-            self.plan.nodes[id as usize].output.capacity = capacity;
-        }
-        Ok(self.plan.nodes[id as usize].output.capacity)
+        let rows = match &self.plan.nodes[input as usize].operator {
+            Operator::Values(rows) => rows.len().max(1) as u32,
+            Operator::Unit | Operator::Closed(C::Unit { .. }) => 1,
+            _ => return Ok(self.plan.nodes[id as usize].output.capacity),
+        };
+        let capacity = crate::capacity::row_bucket(rows)?;
+        self.plan.nodes[id as usize].output.capacity = capacity;
+        Ok(capacity)
     }
 
     // Joining one captured occurrence cannot enlarge the right input.
@@ -189,7 +192,7 @@ impl Builder {
         merged: NodeId,
     ) -> Result<(), Error> {
         self.plan.nodes[capture as usize].output.capacity = crate::capacity::row_bucket(1)?;
-        self.plan.nodes[merged as usize].output.capacity = self.bound_values(right)?;
+        self.plan.nodes[merged as usize].output.capacity = self.bound_public_rows(right)?;
         Ok(())
     }
 
@@ -236,9 +239,20 @@ impl Builder {
                     if let Some(id) = self.optional_bgp(body, input)? {
                         return Ok(Predicate::SemiJoin(id));
                     }
+                    // A single triple has at most one match per input quad.
+                    // If the full scan fits, compatibility implements substitution
+                    // even when some outer rows leave a variable unbound.
+                    let bounds = self.plan.bounds;
+                    if matches!(body.as_ref(), GraphPattern::Bgp { patterns } if patterns.len() == 1)
+                        && bounds.credentials * bounds.quads_per_credential <= bounds.rows_per_table
+                    {
+                        return Ok(Predicate::SemiJoin(self.closed_in(body, None, None)?));
+                    }
                 }
+                // The predicate array must match the input table. Size that
+                // table before duplicating the body for each possible row.
                 let mut rights = vec![];
-                for row in 0..self.plan.nodes[input as usize].output.capacity {
+                for row in 0..self.bound_public_rows(input)? {
                     let capture = self.capture(input, row, context)?;
                     rights.push(self.closed_in(body, Some(capture), graph)?);
                 }
@@ -331,7 +345,7 @@ impl Builder {
         // the full square cannot fit, unroll only the public VALUES buckets.
         let compact = graph.is_some() && (slots as usize).pow(2) >= super::MAX_NODES;
         if compact {
-            slots = self.bound_values(left)?;
+            slots = self.bound_public_rows(left)?;
         }
         let mut output = None;
         for row in 0..slots {
@@ -398,10 +412,32 @@ impl Builder {
                 if let Some(e) = expression.as_ref().filter(|e| has_exists(e)) {
                     return self.optional_exists(a, b, e, context, graph);
                 }
+                // The OPTIONAL condition is evaluated for each pair of slots.
+                self.bound_public_rows(a)?;
+                self.bound_public_rows(b)?;
                 let condition = expression
                     .as_ref()
                     .map(|e| self.expression(e))
                     .transpose()?;
+                // An empty group contributes no bindings. Evaluate the lifted
+                // condition over the right table with the same capture, once
+                // outside the pair loop. Keep the left join for empty fallback.
+                if matches!(
+                    self.plan.nodes[a as usize].operator,
+                    Operator::Closed(C::Unit { .. })
+                ) {
+                    if let Some(expr) = condition {
+                        let passing = self.closed_push(
+                            C::Filter {
+                                input: b,
+                                predicate: Predicate::Expression(expr),
+                                context,
+                            },
+                            self.schema(b),
+                        )?;
+                        return self.left_join(a, passing, None, context);
+                    }
+                }
                 self.left_join(a, b, condition, context)
             }
             G::Minus { left, right } | G::Union { left, right } => {
