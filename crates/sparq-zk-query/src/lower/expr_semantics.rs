@@ -246,6 +246,23 @@ fn is_numeric(ty: LaneType) -> bool {
         LaneType::Integer | LaneType::Decimal | LaneType::Float | LaneType::Double
     )
 }
+// Datatype dispatch alone cannot tell disjoint values from invalid lexicals.
+fn check_literal(term: &Term, ty: LaneType) -> std::result::Result<(), Error> {
+    match ty {
+        LaneType::String => Ok(()),
+        LaneType::Boolean => {
+            let Term::Literal(lit) = term else {
+                return Err(Error::Sparql);
+            };
+            boolean(lit).map(drop)
+        }
+        LaneType::Date | LaneType::DateTime => {
+            super::expr_functions_semantics::date(term).map(drop)
+        }
+        ty if is_numeric(ty) => number(term).map(drop),
+        _ => Err(Error::Sparql),
+    }
+}
 fn compare(a: &Term, b: &Term, op: &ExprOp) -> std::result::Result<bool, Error> {
     let at = constant_type(a);
     let bt = constant_type(b);
@@ -268,22 +285,23 @@ fn compare(a: &Term, b: &Term, op: &ExprOp) -> std::result::Result<bool, Error> 
             },
         );
     }
-    if let (Term::Literal(a), Term::Literal(b)) = (a, b) {
+    if let (Term::Literal(left), Term::Literal(right)) = (a, b) {
         if at == LaneType::Boolean && bt == LaneType::Boolean {
-            return Ok(relation(boolean(a)?, boolean(b)?, op));
+            return Ok(relation(boolean(left)?, boolean(right)?, op));
         }
         if matches!(op, ExprOp::Eq | ExprOp::Ne) {
             let same = a == b;
-            if !same && (at == LaneType::Term || bt == LaneType::Term) {
-                return Err(Error::Sparql);
+            if !same {
+                check_literal(a, at)?;
+                check_literal(b, bt)?;
             }
             return Ok(if *op == ExprOp::Eq { same } else { !same });
         }
         if at == LaneType::String && bt == LaneType::String {
-            if a.language().is_some() || b.language().is_some() {
+            if left.language().is_some() || right.language().is_some() {
                 return Err(Error::Sparql);
             }
-            return Ok(relation(a.value(), b.value(), op));
+            return Ok(relation(left.value(), right.value(), op));
         }
         return Err(Error::Sparql);
     }
