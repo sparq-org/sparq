@@ -399,10 +399,10 @@ Comparisons of numeric literals, also under `ORDER BY`, are exact and outside ca
 4.
 
 Case 6 holds the pairs whose three-way comparison, as less, equal or greater, depends on the
-timezone from `-14:00` to `+14:00` that is assumed for the value without one. When the
-starting instants are 14 hours apart, the comparison is strict for every assumed timezone
-but one, where it is equality, so such a pair is in case 6 also under `<=` and `>=`, whose
-value is the same for every assumed timezone. `ORDER BY` is outside case 6: it places
+timezone from `-14:00` to `+14:00` that is assumed for the value without one. At exactly
+14 hours, one assumed offset gives equality and every other offset gives the same strict
+order. Case 6 therefore applies to both `<=` and `>=` even when the particular comparison
+has a constant truth value. Ordering dates directly with `ORDER BY` is outside case 6: it places
 `xsd:date` values by the value order of #msec("sec-canonical-result") in the direction of
 each order condition, and the comparison of the cells decides what that order ties.
 

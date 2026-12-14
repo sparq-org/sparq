@@ -1326,7 +1326,9 @@ construction for a digest. A field construction #strong[MUST]:
 - write its output as 32 bytes, the field element as an unsigned big-endian integer.
 
 The binding of the committed data rests on their injective packing and holds for any salt.
-The hiding of a salted digest rests on the entropy that the salt keeps after a reduction.
+A reduced salt is bound through its residue alone: two salts with one residue give one
+output for the same data, so the method states binding over the residue and the committed
+data. The hiding of a salted digest rests on the entropy that the salt keeps after a reduction.
 
 The default in-proof hash is `urn:sparq:vcq:hash:sha-256`. The choice moves cost between the
 prover and the verifier's native code: Poseidon2 is cheap inside an arithmetic circuit and
@@ -1399,13 +1401,13 @@ identifier that a receipt carries. The shape of the query serves to shortlist en
 the holder service checks the presentation that each remaining choice produces.
 
 The choice is itself observable. Where it depends on a value of a credential, the method that
-the presentation names can reveal a predicate of that value, also where the result does not.
+the presentation names can reveal a predicate of that value, even when the result does not.
 
-Cost ranks only the choices that disclose least. Whatever the choice, consent
-(#rref("VCQ-ALG-8")) shows the holder what the presentation actually discloses, for approval
-or refusal. A verifier service preparing a request has neither the credentials nor the
-result, so it screens only public prerequisites, such as the query form, the fragments and
-the bounds, when it decides which entries to list.
+Cost ranks only the choices that disclose least. Before release, the holder service shows
+the holder what the presentation discloses and requires approval under #rref("VCQ-ALG-8").
+A verifier preparing a request cannot rely on knowing the credentials or the result, so it
+screens only public prerequisites, such as the query form, the fragments and the bounds,
+when it decides which entries to list.
 
 = Algorithms <sec-algorithms>
 
@@ -1868,14 +1870,18 @@ unsalted signed message lets a verifier confirm a guess of the credential.
 == Reusable evidence <sec-priv-reusable>
 
 #dfn[Reusable evidence] is issuer-signed data that a party other than the holder can check
-against the issuer's key and carry into an answer to a request with another digest $h$. A
+against the issuer's key and forward to others. A
 full-disclosure configuration carries each credential whole with its issuer proof. Under
 `ecdsa-sd-2023` #cite("VC-DI-ECDSA") a derived proof carries the issuer's base signature, the
 proof-scoped public key and one signature per shown non-mandatory statement, and its
 verification takes no value of the request. In revealed mode the records carry each issuer
-signature with its signed message. A verifier can show any of these to others as evidence
-that the issuer signed those values, and can form from them a method proof for a later
-request that the shown values satisfy. Under `bbs-2023` #cite("VC-DI-BBS") a derived proof
+signature with its signed message. A verifier can show any of these to others, who can
+check that the issuer signed those values. Full credentials under full disclosure and
+derived views under `ecdsa-sd-2023` also let a recipient present again to a later
+compatible request that the shown values satisfy. A forwarded revealed record can be
+checked against the issuer's key, but a new method proof needs the credential witness,
+which the record lacks: it carries no quads, and the tree salt stays with the holder
+(#rref("VCQ-PRE-7")). Under `bbs-2023` #cite("VC-DI-BBS") a derived proof
 verifies only with its presentation header, which `zksparql-disclosure-methods`
 (@sec-method-specs) sets to $h$, so a third party can check a forwarded view with its
 original header, and the derived proof answers no request with another digest. Its

@@ -395,7 +395,11 @@ The components have these interfaces.
   hash, datatype identifier, language identifier, key class and comparison key of a term.
 / In-proof hash $D$: an identifier of #msec("sec-in-proof-hash"); `D.Digest`, a function
   from a byte string to 32 bytes; and `D.Commit`, a function from a salt of 32 bytes and a
-  sequence of message words to 32 bytes, which the circuit computes as constraints. $D$
+  sequence of message words to 32 bytes, which the circuit computes as constraints. The
+  #dfn[effective salt] is the value that `D.Commit` takes from its salt: under SHA-256 the
+  32 salt bytes, under Poseidon2-BN254 the salt's residue modulo $r$ (Table 2). A
+  #dfn[commitment collision] of `D.Commit` is two different pairs, each of an effective salt
+  and an ordered sequence of message words, with one output. $D$
   computes the dataset commitment (@sec-circ-commit) and the last 32 words of
   `EncodeResult` (@sec-circ-result) (#mreq("VCQ-HASH-1")). The other hashes of the method stay with the party
   that defines them: the request digest and the digest of a trust list with
@@ -423,7 +427,8 @@ A component #strong[MUST] have the following properties, and its row in Table 2
   suite's specification states.
 - Hash component: $H$ is collision resistant, and each cell function is the one from
   which the input suite derives the cells of its quads.
-- In-proof hash: `D.Digest` and `D.Commit` are collision resistant, and `D.Commit` hides
+- In-proof hash: `D.Digest` is collision resistant, finding a commitment collision of
+  `D.Commit` is infeasible, and `D.Commit` hides
   the message words for a salt that is secret, uniformly random and used once.
 - Backend: its proof system is complete, knowledge sound, zero knowledge, input binding and
   cross-key binding. `B.Verify` takes the public inputs as the given sequence of words, so
@@ -483,7 +488,8 @@ A component #strong[MUST] have the following properties, and its row in Table 2
     of $x$ is the SHA-256 digest of $x$. `D.Commit` of a salt $s$ and message words $m_0$ to
     $m_(n-1)$ is the SHA-256 digest of the concatenation of $t$, $s$ and $m_0$ to
     $m_(n-1)$, where $t$ is the 11 bytes of the ASCII string `NQ/SUITE/V1` followed by 5
-    zero bytes.], [Collision resistance: _assumed_ #cite("FIPS180-4"). Hiding of
+    zero bytes.], [Collision resistance of `D.Digest`, and infeasibility of a commitment
+    collision of `D.Commit`: _assumed_ #cite("FIPS180-4"). Hiding of
     `D.Commit`: _assumed_, with SHA-256 modelled as a random function.],
   [In-proof hash _Poseidon2-BN254_], [#iri("urn:sparq:vcq:hash:poseidon2-bn254")],
     [`D.Digest` of $x$ is the byte hash of #mrk("MRK-19") with the domain `VCQDIGST` on $x$,
@@ -494,10 +500,12 @@ A component #strong[MUST] have the following properties, and its row in Table 2
     reduced modulo $r$, and $m_i$ is the message word of slot $i$, in slot order. Its output
     is the 32-byte canonical big-endian encoding of the field element, written as the 32
     commitment words of #rref("CIRC-25"). The packing of the message words is injective,
-    because each is a field element and $P$ separates numbers of inputs. The salt keeps a
-    min-entropy above 253 bits after the reduction, because each residue below $r$ has at
-    most six preimages among the $2^256$ salts.], [Collision resistance: _assumed_
-    #cite("POSEIDON2"), for an output of one field element. Hiding of `D.Commit`:
+    because each is a field element and $P$ separates numbers of inputs. The effective salt
+    is $s'$. For a uniformly random 32-byte salt, the reduced salt has more than 253 bits of
+    min-entropy, because each residue below $r$ has at most six preimages among the $2^256$
+    salts.], [Infeasibility of a commitment collision of `D.Commit`, over $s'$ and the message words:
+    _assumed_ #cite("POSEIDON2"), as collision resistance of $P$ for an output of one field
+    element. Hiding of `D.Commit`:
     _assumed_, with $P$ modelled as a random function. `D.Commit` and `D.Digest` have no
     vector (Issue 8).],
   [Backend _Noir_], [#iri("urn:sparq:noir:beta.21:bb:5.0.0-nightly.20260324")], [The release writes Noir
@@ -541,12 +549,14 @@ alone.
 #issue(8)[
   The construction of `D.Commit` of `urn:sparq:vcq:hash:poseidon2-bn254` in Table 2 is
   fixed, and a different construction takes a new method IRI (#rref("CIRC-29")). A change
-  that follows the commit of @sec-circ-status implements it for the ACIR backend, and keeps
-  the result digest under SHA-256, so no entry point implements `D.Digest` of
-  Poseidon2-BN254 and none runs K2P whole. No vector covers either function, so C8 and the
-  result digest under K2P are _assumed_. An implementation of `D.Digest` and the vectors R3
-  and R5 under K2P, among them salts whose integer value is at or above $r$, close this
-  issue.
+  that follows the commit of @sec-circ-status implements it for the ACIR backend as K2P's
+  dataset commitment alone. Under either in-proof hash the public inputs of the code carry
+  no result digest: the policy words follow the row words of `EncodeResult` directly. So no
+  entry point implements `D.Digest` of Poseidon2-BN254 and none runs K2P whole. No vector
+  covers either function, so C8 and the result digest under K2P are _assumed_. The 32 words
+  of `D.Digest` of the selected in-proof hash in the public inputs of the host and the
+  circuit, and the vectors R3 and R5 under K2P, among them salts whose integer value is at
+  or above $r$, close this issue.
 ]
 
 #rid("CIRC-36")
@@ -1629,8 +1639,9 @@ The arguments of this section use these assumptions. Each is _assumed_ in the se
   and under K1, K2, K3 and K2P alike, different keys for different circuits and disjoint
   keys for different in-proof hashes, and its reference string was generated honestly
   (Issue 1).
-/ A2: SHA-256, BLAKE3, $H$, `D.Digest` and `D.Commit` are collision resistant, $H$ also at every number of inputs
-  at which the cell functions and the byte hash of #mrk("MRK-19") call it, and the signature scheme of the
+/ A2: SHA-256, BLAKE3, $H$ and `D.Digest` are collision resistant, $H$ also at every number of inputs
+  at which the cell functions and the byte hash of #mrk("MRK-19") call it, finding a
+  commitment collision of `D.Commit` is infeasible, and the signature scheme of the
   input suite and, where holder binding is offered, `S.Holder` are unforgeable (Issue 6).
 / A3: The generator release named in the entry is conforming (Issue 3). Assurance per
   condition of the relation: @sec-circ-soundness.
@@ -1679,8 +1690,8 @@ be their statement.
   derivation, under A2, A6 and A7.
 
 The probability that the service accepts while $x$ has no witness is at most the sum of
-the soundness error of the proof system and of the probabilities of a collision of SHA-256,
-of `D.Digest` or `D.Commit`, of $H$ at any number of inputs that A2 names or, on the catalogue route, of BLAKE3, and of a forged signature of the input suite
+the soundness error of the proof system and of the probabilities of a collision of SHA-256
+or of `D.Digest`, of a commitment collision of `D.Commit`, of $H$ at any number of inputs that A2 names or, on the catalogue route, of BLAKE3, and of a forged signature of the input suite
 or, under holder binding, of `S.Holder`. The bound is conditional on A1 and A3 to A7 and on the derivation above.
 
 The assurance of step 2 is as follows.
@@ -1850,7 +1861,7 @@ no analysis of the pinned variant says more.
     that of the suite's hash.], [Expected to hold with the reduced margin of the
     statement-binding row with SHA-256 (Issue 4).],
   [Commitment binding; in-proof hash Poseidon2-BN254 (K2P)], [$P$; the signed message
-    of $S$], [Holds for the sequence of message words, and for the salt modulo $r$, under
+    of $S$], [Holds for the effective salt $s'$ and the sequence of message words under
     the collision resistance of $P$, _assumed_ #cite("POSEIDON2") for an output of one field
     element, and for the quads under that of the suite's hash. `D.Commit` has no vector
     (Issue 8).],
@@ -2140,8 +2151,10 @@ Table 13: capabilities per entry point.
 At this commit the code implements only the SHA-256 value of the in-proof hash, so every
 entry point of Table 13 runs K1, K2 or K3. A later change adds `D.Commit` of Poseidon2-BN254
 (Table 2) to the direct ACIR entry point as an option of the plan, which the Noir compiler
-and K3 refuse, and keeps the result digest under SHA-256, so no entry point runs K2P whole
-(Issue 8). The code names the option by the stored request parameter
+and K3 refuse\; it implements K2P's dataset commitment alone. Under either in-proof hash
+the public inputs of the code carry no result digest: the policy words follow the row words
+of `EncodeResult` directly, without the 32 words of `D.Digest`. No entry point therefore
+runs K2P whole (Issue 8). The code names the option by the stored request parameter
 `"commitmentHash": "poseidon2"`, omitted for SHA-256, and keeps the identifier of the hash
 component unchanged\; this document selects the option by the member `inProofHash` with
 the identifier of the registry (#mreq("VCQ-HASH-2")).
@@ -2219,7 +2232,7 @@ This section is non-normative.
   configuration K3 (@sec-circ-rdfc), with `S.Signed` added to the input-suite interface.
 - 14 December 2026, later: the in-proof hash $D$ as a fourth component of the
   configuration and the member `inProofHash` of `parameters`, with the values SHA-256, under
-  which K1 to K3 are unchanged, and Poseidon2-BN254, which configurations K1P and K2P use
+  which K1 to K3 are unchanged, and Poseidon2-BN254, which that draft assigned to K1P and K2P
   (Issue 8)\; requirement CIRC-45 on the keys of a catalogue.
 - 14 December 2026, later: `D.Commit` of Poseidon2-BN254 as the repository implements it,
   over the domain `NQP2DSET` with the salt reduced modulo $r$, with the rule of
