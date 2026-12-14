@@ -68,6 +68,13 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             "credential graph fixture profile in canonical generation".into(),
         ));
     }
+    let ecdsa = plan.opening_profile().ecdsa_bounds();
+    if let Some(bytes) = ecdsa {
+        bytes.check(0, 0)?;
+        if !canonical_envelope || plan.envelope_features().mask() != 0 {
+            return Err(Error::Unsupported("ecdsa-rdfc-2019 opening mode".into()));
+        }
+    }
     let hash: String = plan
         .hash_for(mode)
         .iter()
@@ -139,6 +146,10 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     });
     if authenticated {
         for (c, n) in capacities.iter().enumerate() {
+            if let Some(bytes) = ecdsa {
+                writeln!(inputs, "    credential_{c}: [core::rdfc::Quad; {n}],\n    credential_proof_{c}: core::ecdsa::Proof<{}, {}>,", bytes.document_bytes, bytes.config_bytes).unwrap();
+                continue;
+            }
             writeln!(inputs,"    credential_{c}: [core::ops_core_profile::QuadOpening<{resource}, {lexical}>; {n}],\n    credential_proof_{c}: core::ops_core_suite::BoundedCredentialProof<{n}>,").unwrap();
         }
         writeln!(
@@ -150,7 +161,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     } else {
         writeln!(inputs,"    credentials: [[[TermCell; 4]; {}]; {}],\n    counts: [u32; {}],\n    credential_count: u32,\n    presentation_salt: [u8; 32],",cap.quads_per_credential,cap.credentials,cap.credentials).unwrap();
     }
-    if canonical_envelope {
+    if canonical_envelope && ecdsa.is_none() {
         writeln!(
             inputs,
             "    holder_evidence: [core::envelope::HolderEvidence; {}],",
@@ -229,12 +240,9 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
         if canonical_envelope {
             source.push_str("    let policy_inputs=core::envelope::PublicPolicy {issuer_root,issuer_depth,holder_required,holder_issuers_present,holder_issuer_count,holder_issuers,status_required,allow_missing_status,snapshot_root,snapshot_depth,validity_required,now,freshness_required,earliest_created};\n");
             writeln!(source,"    let policy=core::ops_core_envelope::select_policy::<{holder},{status},{validity},{freshness}>(policy_inputs);").unwrap();
-            writeln!(
-                source,
-                "    let holder_used_start=[false;{}];",
-                cap.credentials
-            )
-            .unwrap();
+            if ecdsa.is_none() {
+                writeln!(source, "    let holder_used_start=[false;{}];", cap.credentials).unwrap();
+            }
         }
         writeln!(source,"    let credential_flags = core::ops_core_suite::credential_mode_flags::<{}>(credential_count, bounds[0], signature_mode, revealed_count, revealed_messages, revealed_keys);",cap.credentials).unwrap();
         let mut offset = 0;
@@ -245,7 +253,9 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
         .unwrap();
         for (c, n) in capacities.iter().enumerate() {
             writeln!(source, "    let credential_index_{c}: u32 = {c};").unwrap();
-            if canonical_envelope {
+            if ecdsa.is_some() {
+                writeln!(source,"    let (opened_{c}, issuer_{c})=core::ecdsa::open_slot(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,revealed_messages[{c}],revealed_keys[{c}],policy);").unwrap();
+            } else if canonical_envelope {
                 writeln!(source,"    let (opened_{c}, issuer_{c}, used_{c})=core::ops_core_envelope::open_slot_selected::<{n},{resource},{lexical},{method},{},{holder},{status},{validity},{freshness}>(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,revealed_messages[{c}],revealed_keys[{c}],policy,envelope_{c},holder_evidence);",cap.credentials).unwrap();
                 let previous = if c == 0 {
                     "holder_used_start".into()
@@ -276,7 +286,9 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             writeln!(source, "    let {dataset_name} = {assembled};").unwrap();
         }
         if canonical_envelope {
-            writeln!(source,"    core::ops_core_envelope::check_selected_holders::<{holder},{}>(request_digest,holder_used_{},holder_evidence);",cap.credentials,capacities.len()-1).unwrap();
+            if ecdsa.is_none() {
+                writeln!(source,"    core::ops_core_envelope::check_selected_holders::<{holder},{}>(request_digest,holder_used_{},holder_evidence);",cap.credentials,capacities.len()-1).unwrap();
+            }
             if plan.nodes.iter().any(|n| {
                 matches!(
                     n.operator,

@@ -301,7 +301,7 @@ local CRS cache directory; absent this setting, the native tool uses its default
 The query compiler exposes the same explicit path setting. Its draft
 `method::Compiler::{prepare, prove, verify}` primitive lives in `driver.rs`;
 `request::Request` owns the stored protocol request, bounds and expected key.
-The generated proof path opens complete Poseidon Merkle-suite credentials and
+The default generated proof path opens complete Poseidon Merkle-suite credentials and
 checks canonical trust-member membership in both signature modes. The circuit
 verifies issuer signatures in hidden mode, and the verifier checks them natively
 in revealed mode. Use `Request::new_authenticated_with_envelope` for typed policy
@@ -317,6 +317,24 @@ lane supplies the protocol adapter and holder, status and validity envelope.
 Verification derives its plan and result encoding from the stored request and RDF
 answer and consumes the original challenge last. Toolchain pins and verifier
 target are independent of the cache location.
+
+For W3C `ecdsa-rdfc-2019` use the research-grade, externally unaudited Rust Noir
+profile with listed bearer issuers. Pass `OpeningProfile::EcdsaRdfc2019(bytes)`
+to `prepare_with_opening_profile` and approve that plan with `BucketPolicy`.
+Set `accepted_suites` to `request::ECDSA_SUITE` and store
+`Request::new_ecdsa(stored, bounds, key, members, bytes)` with `ecdsa::TrustMember`
+entries and `capacity::EcdsaBounds { document_bytes, config_bytes }`.
+For per-slot quad or per-table row limits, call
+`Request::new_ecdsa_with_bounds(stored, bounds, key, members, bytes, quad_bounds, table_rows)`
+with the same optional slices as `Compiler::prepare_with_table_rows` and use
+the default envelope features. Each credential must fit its own slot.
+Use `Compiler::prove_ecdsa` with `ecdsa::Credential` and `Compiler::verify_ecdsa`.
+Supply the complete RDFC-1.0 default graph and single assertion proof configuration
+including final line feeds, raw P-256 signature and compressed SEC1 key.
+Use Appendix A escapes, including U+FFFE and U+FFFF. An optional `created` is
+an XSD 1.1 dateTime of up to 32 bytes. Keep its signed fractional seconds intact.
+The [profile](../../crates/sparq-zk-query/README.md#w3c-ecdsa-rdfc-2019)
+refuses excess bytes. Revealed mode publishes both unsalted SHA-256 hashes.
 
 Generate a supplied-cell operator program directly from the lowered plan with
 `codegen::generate_operator_fixture(&plan)`. Use `Request::new_operator_fixture`

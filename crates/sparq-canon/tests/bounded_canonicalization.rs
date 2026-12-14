@@ -52,11 +52,7 @@ fn bounded_nquads_sorts_appendix_a_lines() {
         "<urn:s> <urn:p> \"\u{FFFE}\"^^<urn:datatype> <urn:graph> .\n",
         "<urn:s> <urn:p> \"\u{FFFF}\"@en .\n",
     );
-    let expected = concat!(
-        "<urn:s> <urn:p> \"\\uFFFE\"^^<urn:datatype> <urn:graph> .\n",
-        "<urn:s> <urn:p> \"\\uFFFF\"@en .\n",
-        "<urn:s> <urn:p> \"a\" .\n",
-    );
+    let expected = include_str!("fixtures/appendix-a-literals.nq");
     assert_eq!(
         canonicalize_nquads_bounded(input, &limits()).unwrap(),
         expected
