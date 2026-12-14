@@ -329,6 +329,8 @@ semantics. Keep **one replica**; this is a single-instance index and blob store.
 
 ### Backup and restore
 
+With `SOLID_SERVER_DATA_DIR`, set `SOLID_SERVER_SNAPSHOT_TOKEN` (default unset, nonempty visible ASCII without spaces) to enable `POST /admin/snapshot` at the native origin in both protocols. Send `Authorization: Bearer <token>` and save the `timestamp` string from the `201` JSON response. Stop the server before running `sparq-lws-core restore-snapshot <timestamp>` with the same storage settings. The snapshot keeps a compacted index and pins its immutable blobs on the existing backend. See [online snapshots](references/native-storage.md#online-snapshots) for the Rust methods, retention, bucket lifecycle and recovery checks.
+
 An offline copy of the whole data directory covers the embedded index and the
 filesystem blob backend in both Solid and LWS modes. Stop the server with SIGTERM
 and wait for exit status zero: shutdown has drained requests and completed
@@ -337,9 +339,8 @@ compaction. Then archive the **whole** data directory, including `format.json`,
 
 Restore by unpacking into an **empty** directory and starting the server with
 `SOLID_SERVER_DATA_DIR` pointing at it. Retain the public base URL and external
-configuration/signing keys. Online or hot backup is unsupported; copying a
-running data directory is unsafe. A backup is only as consistent as the stop
-that preceded it.
+configuration/signing keys. Only copy a whole data directory after a clean stop.
+Use the snapshot endpoint while the server is running.
 
 With encryption enabled, the same offline procedure preserves `e1-` blobs,
 wrapped keys in the index, and the major-2 `format.json` marker. Back up the local

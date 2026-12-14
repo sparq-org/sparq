@@ -1,0 +1,393 @@
+use super::*;
+use crate::reconcile_runtime::SharedStore;
+use axum::body::{to_bytes, Body};
+use axum::http::{header, Request, StatusCode};
+use axum::Router;
+use bytes::Bytes;
+use sparq_lws_core::store::{
+    reconcile_orphans, CompositeStore, EmbeddedSparqClient, ReconcileOptions, SparqClient, Store,
+};
+use std::collections::{BTreeMap, BTreeSet};
+use tower::ServiceExt;
+
+const TOKEN: &str = "snapshot-test";
+const PATH: &str = "/admin/snapshot";
+const DOC: &str = "https://pod.example/doc";
+const INSERT: &[u8] = b"<urn:s> <urn:p> <urn:o> .\n";
+
+fn request(auth: Option<&str>) -> Request<Body> {
+    let mut builder = Request::post(PATH);
+    if let Some(value) = auth {
+        builder = builder.header(header::AUTHORIZATION, value);
+    }
+    builder.body(Body::empty()).unwrap()
+}
+
+async fn take(app: Router) -> String {
+    let response = app
+        .oneshot(request(Some("Bearer snapshot-test")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = to_bytes(response.into_body(), 1024).await.unwrap();
+    let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let id = response["timestamp"].as_str().unwrap();
+    assert!(id.parse::<u128>().is_ok());
+    id.into()
+}
+
+#[tokio::test]
+async fn snapshot_route_is_opt_in_and_operator_only_in_both_protocols() {
+    assert!(config(&[(ENV_SNAPSHOT_TOKEN, TOKEN)]).is_err());
+    for bad in ["", "  ", "a b"] {
+        assert!(config(&[(ENV_DATA_DIR, "data"), (ENV_SNAPSHOT_TOKEN, bad)]).is_err());
+    }
+    for lws in [false, true] {
+        let dir = Directory::new();
+        let cfg = config(&[
+            (ENV_DATA_DIR, dir.0.to_str().unwrap()),
+            (ENV_SNAPSHOT_TOKEN, TOKEN),
+        ])
+        .unwrap();
+        let (index, blobs) = cfg.open_embedded().await.unwrap();
+        let disabled = dir
+            .config()
+            .with_snapshot_route(Router::new(), index.clone());
+        assert_eq!(
+            disabled.oneshot(request(None)).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+
+        let issuer = auth_fixture::KeyKit::generate();
+        let router = embedded::protocol_router(index.clone(), blobs, lws, true, &issuer).await;
+        let app = cfg.with_snapshot_route(router, index.clone());
+        for bad in [
+            None,
+            Some("Bearer snapshot-tesT"),
+            Some("Basic snapshot-test"),
+        ] {
+            let response = app.clone().oneshot(request(bad)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(response.headers()[header::WWW_AUTHENTICATE], "Bearer");
+        }
+        let mut duplicate = request(Some("Bearer snapshot-test"));
+        duplicate
+            .headers_mut()
+            .append(header::AUTHORIZATION, "Bearer another".parse().unwrap());
+        assert_eq!(
+            app.clone().oneshot(duplicate).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(!dir.0.join("snapshots").exists());
+        let id = take(app).await;
+        let snapshot = dir.0.join("snapshots").join(id);
+        assert_eq!(
+            fs::read(snapshot.join("format.json")).unwrap(),
+            fs::read(dir.0.join("format.json")).unwrap()
+        );
+        assert!(snapshot.join("index").is_dir());
+        let logs = embedded::logs(&dir.0.join("index"));
+        assert!(!logs.is_empty());
+        assert!(logs
+            .iter()
+            .all(|path| fs::metadata(path).unwrap().len() == 0));
+        assert!(!index.referenced_blob_keys().await.unwrap().is_empty());
+    }
+}
+
+async fn sweep(index: &EmbeddedSparqClient, blobs: &impl BlobStore) -> usize {
+    let report = reconcile_orphans(
+        index,
+        blobs,
+        &ReconcileOptions {
+            grace: Duration::ZERO,
+            dry_run: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.delete_errors, 0);
+    report.deleted
+}
+
+async fn concurrent_restore(cfg: StorageConfig) {
+    const OVERWRITE: &str = "https://pod.example/overwrite";
+    const LATER: &str = "https://pod.example/later";
+    const WRITER: &str = "https://pod.example/writer";
+    let data = cfg.data_dir.as_ref().unwrap();
+    let (index, raw) = cfg.open_embedded().await.unwrap();
+    let blobs = SharedStore::new(raw);
+    let store = CompositeStore::new(index.clone(), blobs.clone());
+    store
+        .write(
+            OVERWRITE,
+            Bytes::from_static(b"\0old\xff"),
+            "application/octet-stream",
+        )
+        .await
+        .unwrap();
+    let initial = store.meta(OVERWRITE).await.unwrap().unwrap();
+    store.write(DOC, Bytes::new(), "text/turtle").await.unwrap();
+    store.append(DOC, Bytes::from_static(INSERT)).await.unwrap();
+    let mut before = BTreeMap::new();
+    for entry in blobs.list().await.unwrap() {
+        before.insert(entry.key.clone(), blobs.get(&entry.key).await.unwrap());
+    }
+    assert_eq!(before.len(), 3);
+    let mut writer_keys = BTreeMap::new();
+    let app = cfg.with_snapshot_route(Router::new(), index.clone());
+    // Acknowledge one revision, then race the next ones against the HTTP request.
+    // Any single revision is valid, but the index, manifest, and body must agree.
+    let first = store
+        .write(WRITER, Bytes::from_static(b"0"), "text/plain")
+        .await
+        .unwrap();
+    writer_keys.insert(first.blob_key, Bytes::from_static(b"0"));
+    let ((), id) = tokio::join!(
+        async {
+            for n in 1..=5 {
+                let body = Bytes::from(n.to_string());
+                let meta = store
+                    .write(WRITER, body.clone(), "text/plain")
+                    .await
+                    .unwrap();
+                writer_keys.insert(meta.blob_key, body);
+            }
+        },
+        take(app)
+    );
+    let snapshot = data.join("snapshots").join(&id);
+    let manifest = fs::read_to_string(snapshot.join("blob-keys.txt")).unwrap();
+    let keys: BTreeSet<_> = manifest.lines().map(str::to_owned).collect();
+    let revisions: Vec<_> = writer_keys
+        .keys()
+        .filter(|key| keys.contains(*key))
+        .collect();
+    assert_eq!(revisions.len(), 1);
+    let revision = revisions[0];
+    before.insert(revision.clone(), writer_keys[revision].clone());
+    assert_eq!(keys, before.keys().cloned().collect());
+    assert_eq!(manifest.lines().count(), keys.len());
+
+    store.delete(DOC, None).await.unwrap();
+    store.delete(WRITER, None).await.unwrap();
+    let replaced = store
+        .write(OVERWRITE, Bytes::from_static(b"new"), "text/plain")
+        .await
+        .unwrap();
+    let later = store
+        .write(LATER, Bytes::from_static(b"later"), "text/plain")
+        .await
+        .unwrap();
+    assert_eq!(sweep(&index, &blobs).await, 0);
+    for (key, body) in &before {
+        assert_eq!(blobs.get(key).await.unwrap(), *body);
+    }
+    drop((store, index, blobs));
+
+    // Pins must be reconstructed before the first sweep of a restarted server.
+    let (index, blobs) = cfg.open_embedded().await.unwrap();
+    assert_eq!(sweep(&index, &blobs).await, 0);
+    drop((index, blobs));
+    cfg.restore_snapshot(&id).await.unwrap();
+    let (index, raw) = cfg.open_embedded().await.unwrap();
+    let blobs = SharedStore::new(raw);
+    let store = CompositeStore::new(index.clone(), blobs.clone());
+    assert!(!store.exists(LATER).await.unwrap());
+    assert_eq!(store.read(OVERWRITE).await.unwrap().meta, initial);
+    assert_eq!(store.read(DOC).await.unwrap().body, INSERT);
+    assert_eq!(
+        store.read(WRITER).await.unwrap().body,
+        writer_keys[revision]
+    );
+    for key in [&replaced.blob_key, &later.blob_key] {
+        assert!(blobs.exists(key).await.unwrap());
+    }
+    assert_eq!(sweep(&index, &blobs).await, 2);
+    for key in [&replaced.blob_key, &later.blob_key] {
+        assert!(!blobs.exists(key).await.unwrap());
+    }
+    for (key, body) in &before {
+        assert_eq!(blobs.get(key).await.unwrap(), *body);
+    }
+}
+
+#[tokio::test]
+async fn snapshot_restores_bytes_after_overwrite_delete_and_gc() {
+    let data = Directory::new();
+    concurrent_restore(
+        config(&[
+            (ENV_DATA_DIR, data.0.to_str().unwrap()),
+            (ENV_SNAPSHOT_TOKEN, TOKEN),
+        ])
+        .unwrap(),
+    )
+    .await;
+}
+
+#[cfg(feature = "blob-object")]
+#[tokio::test]
+async fn object_snapshot_restores_bytes_after_overwrite_delete_and_gc() {
+    let data = Directory::new();
+    let objects = Directory::new();
+    let url = url::Url::from_directory_path(&objects.0).unwrap();
+    concurrent_restore(
+        config(&[
+            (ENV_DATA_DIR, data.0.to_str().unwrap()),
+            (ENV_BLOB_URL, url.as_str()),
+            (ENV_SNAPSHOT_TOKEN, TOKEN),
+        ])
+        .unwrap(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn snapshot_pins_survive_pending_reclaim_and_expire_independently() {
+    let dir = Directory::new();
+    let cfg = dir.config();
+    let (index, raw) = cfg.open_embedded().await.unwrap();
+    let blobs = SharedStore::new(raw);
+    let store = CompositeStore::new(index.clone(), blobs.clone());
+    let first = store
+        .write(DOC, Bytes::from_static(b"one"), "text/plain")
+        .await
+        .unwrap();
+    let one = index.snapshot().await.unwrap();
+    // Interrupt a delete between its durable reclaim marker and byte cleanup.
+    index.delete_resource(DOC, None).await.unwrap();
+    assert!(index.begin_reclaim(&first.blob_key).await.unwrap());
+    drop((store, index, blobs));
+
+    let (index, raw) = cfg.open_embedded().await.unwrap();
+    let blobs = SharedStore::new(raw);
+    let store = CompositeStore::new(index.clone(), blobs.clone());
+    store.finish_reclaims().await.unwrap();
+    assert!(index.reclaiming().await.unwrap().is_empty());
+    assert_eq!(blobs.get(&first.blob_key).await.unwrap(), b"one"[..]);
+    let second = store
+        .write(DOC, Bytes::from_static(b"two"), "text/plain")
+        .await
+        .unwrap();
+    let two = index.snapshot().await.unwrap();
+    let root = dir.0.join("snapshots");
+    // A new manifest only pins the new image, never all earlier images.
+    assert_eq!(
+        fs::read_to_string(root.join(&two).join("blob-keys.txt")).unwrap(),
+        format!("{}\n", second.blob_key)
+    );
+    store.delete(DOC, None).await.unwrap();
+    assert_eq!(sweep(&index, &blobs).await, 0);
+    drop((store, index, blobs));
+
+    fs::remove_dir_all(root.join(one)).unwrap();
+    fs::create_dir(root.join(".pending-9")).unwrap();
+    let (index, blobs) = cfg.open_embedded().await.unwrap();
+    assert_eq!(sweep(&index, &blobs).await, 1);
+    assert!(!blobs.exists(&first.blob_key).await.unwrap());
+    assert_eq!(blobs.get(&second.blob_key).await.unwrap(), b"two"[..]);
+    drop((index, blobs));
+    fs::write(root.join(two).join("blob-keys.txt"), "").unwrap();
+    let error = cfg.open_embedded().await.err().unwrap();
+    assert!(error.to_string().contains("checksum"));
+}
+
+#[tokio::test]
+async fn failed_snapshot_publishes_nothing_and_does_not_pin_live_bytes() {
+    let dir = Directory::new();
+    let cfg = config(&[
+        (ENV_DATA_DIR, dir.0.to_str().unwrap()),
+        (ENV_SNAPSHOT_TOKEN, TOKEN),
+    ])
+    .unwrap();
+    let (index, raw) = cfg.open_embedded().await.unwrap();
+    let blobs = SharedStore::new(raw);
+    let store = CompositeStore::new(index.clone(), blobs.clone());
+    let old = store
+        .write(DOC, Bytes::from_static(b"old"), "text/plain")
+        .await
+        .unwrap();
+    let marker = dir.0.join("format.json");
+    let moved = dir.0.join("saved-format");
+    fs::rename(&marker, &moved).unwrap();
+    let app = cfg.with_snapshot_route(Router::new(), index);
+    let response = app
+        .oneshot(request(Some("Bearer snapshot-test")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(fs::read_dir(dir.0.join("snapshots"))
+        .unwrap()
+        .next()
+        .is_none());
+    fs::rename(moved, marker).unwrap();
+    store.delete(DOC, None).await.unwrap();
+    assert!(!blobs.exists(&old.blob_key).await.unwrap());
+}
+
+#[tokio::test]
+async fn empty_snapshot_has_no_phantom_pins_and_only_native_roots_can_publish() {
+    let memory = EmbeddedSparqClient::in_memory().unwrap();
+    assert!(memory.snapshot().await.is_err());
+    let dir = Directory::new();
+    let cfg = dir.config();
+    let (index, blobs) = cfg.open_embedded().await.unwrap();
+    let id = index.snapshot().await.unwrap();
+    let root = dir.0.join("snapshots");
+    assert_eq!(fs::read(root.join(&id).join("blob-keys.txt")).unwrap(), b"");
+    let store = CompositeStore::new(index, blobs);
+    store
+        .write(DOC, Bytes::from_static(b"later"), "text/plain")
+        .await
+        .unwrap();
+    drop(store);
+    cfg.restore_snapshot(&id).await.unwrap();
+    let (index, blobs) = cfg.open_embedded().await.unwrap();
+    assert!(!index.exists(DOC).await.unwrap());
+    assert_eq!(sweep(&index, &blobs).await, 1);
+    drop((index, blobs));
+    fs::write(root.join("123"), b"incomplete").unwrap();
+    assert!(cfg.open_embedded().await.is_err());
+}
+
+#[tokio::test]
+async fn failed_insert_cleanup_stays_retryable_and_out_of_the_next_snapshot() {
+    let dir = Directory::new();
+    let cfg = dir.config();
+    let (index, raw) = cfg.open_embedded().await.unwrap();
+    let blobs = SharedStore::new(raw);
+    let store = CompositeStore::new(index.clone(), blobs.clone());
+    let base = store.write(DOC, Bytes::new(), "text/turtle").await.unwrap();
+    store.append(DOC, Bytes::from_static(INSERT)).await.unwrap();
+    let insert = blobs
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.key != base.blob_key)
+        .unwrap()
+        .key;
+    // Interpose a directory so unlink fails even when the test runs as root.
+    let suffix = insert.strip_prefix("b1-").unwrap();
+    let file = dir
+        .0
+        .join("blobs/objects")
+        .join(&suffix[..2])
+        .join(&suffix[2..4])
+        .join(&insert);
+    let saved = dir.0.join("saved-insert");
+    fs::rename(&file, &saved).unwrap();
+    fs::create_dir(&file).unwrap();
+    store.delete(DOC, None).await.unwrap();
+    fs::remove_dir(&file).unwrap();
+    fs::rename(saved, file).unwrap();
+    assert!(index.reclaiming().await.unwrap().contains(&insert));
+    let id = index.snapshot().await.unwrap();
+    assert_eq!(
+        fs::read(dir.0.join("snapshots").join(id).join("blob-keys.txt")).unwrap(),
+        b""
+    );
+    store.finish_reclaims().await.unwrap();
+    assert!(blobs.list().await.unwrap().is_empty());
+    assert!(index.reclaiming().await.unwrap().is_empty());
+}

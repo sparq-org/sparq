@@ -89,6 +89,9 @@ use super::sparq::{DeleteOutcome, ReadPlan, ResourceMeta, SparqClient, SparqErro
 use super::sparql;
 use super::timestamp;
 
+mod snapshot;
+pub(super) use snapshot::Snapshots;
+
 /// The OS-thread name the [`Graph`]-owning actor runs under. Named so a `ps`/profiler/crash dump
 /// attributes engine CPU to the data path, and so the tests can assert that engine work really does
 /// run on the dedicated thread (not a tokio worker or blocking-pool thread).
@@ -513,12 +516,17 @@ impl EmbeddedSparqClient {
             .await
     }
 
-    /// Hand `graph` to a freshly-spawned [`GraphActor`] and wrap it as a client. The single place a
-    /// `Graph` is moved onto its owning thread, shared by both constructors.
-    fn over(graph: Graph) -> Result<Self, SparqError> {
+    /// Give an existing graph to a new actor. For example, use a fork of a
+    /// snapshot to check its wrapped keys before restoring it. Use
+    /// [Self::open_data_dir] for a live native store so retained pins are loaded.
+    pub fn over(graph: Graph) -> Result<Self, SparqError> {
+        Self::with_lifecycle(graph, super::Lifecycle::default())
+    }
+
+    fn with_lifecycle(graph: Graph, lifecycle: super::Lifecycle) -> Result<Self, SparqError> {
         Ok(Self {
             actor: Arc::new(GraphActor::spawn(graph)?),
-            lifecycle: Default::default(),
+            lifecycle: Arc::new(lifecycle),
             round_trips: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -637,6 +645,27 @@ impl EmbeddedSparqClient {
             })
             .await
     }
+}
+
+// A snapshot records only its own image's keys. GC also counts all retained images.
+fn graph_blob_keys(graph: &Graph) -> Result<std::collections::HashSet<String>, SparqError> {
+    let q = sparql::select_referenced_blob_keys();
+    let result =
+        sparq_engine::query(graph, &q).map_err(|e| engine_err("referenced_blob_keys", e))?;
+    let bk_col = var_col(&result, "bk").ok_or_else(|| {
+        SparqError::Backend("fatal: referenced-blob-keys result missing ?bk column".into())
+    })?;
+    let mut keys = std::collections::HashSet::with_capacity(result.rows.len());
+    for row in &result.rows {
+        // A missing `bk` binding is a malformed result — FATAL, never silently dropped: a
+        // shortened referenced set would make the reconciler treat a still-referenced blob as
+        // an orphan and DELETE live bytes. Fail-closed (the reconciler aborts the sweep).
+        let bk = term_value(row.get(bk_col).and_then(|c| c.as_ref())).ok_or_else(|| {
+            SparqError::Backend("fatal: referenced-blob-keys row missing the 'bk' binding".into())
+        })?;
+        keys.insert(bk);
+    }
+    Ok(keys)
 }
 
 /// A graph a failed directory swap froze ([`Graph::is_frozen`]) is reported as failed, never
@@ -1409,24 +1438,11 @@ impl SparqClient for EmbeddedSparqClient {
     }
 
     async fn referenced_blob_keys(&self) -> Result<std::collections::HashSet<String>, SparqError> {
-        let q = sparql::select_referenced_blob_keys();
+        let lifecycle = self.lifecycle.clone();
         self.dispatch(move |graph| {
-            let result = sparq_engine::query(graph, &q)
-                .map_err(|e| engine_err("referenced_blob_keys", e))?;
-            let bk_col = var_col(&result, "bk").ok_or_else(|| {
-                SparqError::Backend("fatal: referenced-blob-keys result missing ?bk column".into())
-            })?;
-            let mut keys = std::collections::HashSet::with_capacity(result.rows.len());
-            for row in &result.rows {
-                // A missing `bk` binding is a malformed result — FATAL, never silently dropped: a
-                // shortened referenced set would make the reconciler treat a still-referenced blob as
-                // an orphan and DELETE live bytes. Fail-closed (the reconciler aborts the sweep).
-                let bk = term_value(row.get(bk_col).and_then(|c| c.as_ref())).ok_or_else(|| {
-                    SparqError::Backend(
-                        "fatal: referenced-blob-keys row missing the 'bk' binding".into(),
-                    )
-                })?;
-                keys.insert(bk);
+            let mut keys = graph_blob_keys(graph)?;
+            if let Some(snapshots) = &lifecycle.snapshots {
+                snapshots.include_pins(&mut keys);
             }
             Ok(keys)
         })
