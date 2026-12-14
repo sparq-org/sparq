@@ -402,6 +402,7 @@ impl Request {
         let expected = match plan.form() {
             ResultForm::Select => (QueryForm::Select, ResultContract::SelectSequence),
             ResultForm::Ask => (QueryForm::Ask, ResultContract::AskBoolean),
+            ResultForm::Construct => (QueryForm::Construct, ResultContract::GraphRdfc10),
         };
         if stored.form() != expected.0 || requirements.contract() != expected.1 {
             return Err(Error::Invalid("query form and result contract".into()));

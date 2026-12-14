@@ -1,0 +1,234 @@
+//! Exact CONSTRUCT release. The circuit proves the graph up to a bijection on
+//! blanks. The verifier fixes the only acceptable spelling by rerunning RDFC.
+use crate::{
+    answer::Answer,
+    interp::{released_cell, row_key, Cell, EncodeTerm, ResultValue, Row, Trace},
+    plan::{ParameterId, Plan, ResultForm},
+    statement::number,
+    Error,
+};
+use oxrdf::{GraphName, NamedOrBlankNode, Quad, Term};
+use sha2::Sha256;
+use sparq_canon::{
+    canonicalize_quads_bounded_with, issue_quads_bounded_with, CanonicalizationLimits,
+};
+use std::collections::BTreeMap;
+
+// Set coverage and blank correspondence both compare pairs quadratically.
+const MAX_PAIRS: usize = 64;
+const LIMITS: CanonicalizationLimits = CanonicalizationLimits {
+    max_quads: MAX_PAIRS,
+    max_input_bytes: 1 << 20,
+    max_output_bytes: 1 << 20,
+    max_hndq_calls: 64,
+    max_permutation_steps: 1 << 20,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Slot {
+    Column(u32),
+    Constant(ParameterId),
+    Blank(u32),
+}
+
+impl Plan {
+    pub(crate) fn check_graph_capacity(&self, triples: usize) -> Result<(), Error> {
+        if triples > MAX_PAIRS / self.result_schema().capacity as usize {
+            return Err(Error::Capacity("CONSTRUCT row-template pairs".into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn graph_capacity(&self) -> usize {
+        self.result_schema().capacity as usize * self.template.len().max(1)
+    }
+}
+
+pub(crate) fn wiring(plan: &Plan, term: impl Fn(ParameterId) -> String) -> String {
+    use crate::codegen::array;
+    // Noir array lengths are positive. One always-invalid triple represents {}.
+    if plan.template.is_empty() {
+        return "[[core::ops_construct::constant(unbound()); 3]]".into();
+    }
+    array(plan.template.iter().map(|triple| {
+        array(triple.map(|slot| match slot {
+            Slot::Column(v) => format!("core::ops_construct::column({v})"),
+            Slot::Constant(p) => format!("core::ops_construct::constant({})", term(p)),
+            Slot::Blank(b) => format!("core::ops_construct::blank({b})"),
+        }))
+    }))
+}
+
+fn blank(label: u32) -> Cell {
+    Cell {
+        bound: true,
+        kind: 2,
+        enc: number(label.into()),
+        ..Cell::default()
+    }
+}
+
+pub(crate) fn evaluate(
+    plan: &Plan,
+    rows: Vec<Row>,
+    params: &[Option<Cell>],
+    labels: &mut Vec<[u32; 2]>,
+) -> ResultValue {
+    let mut ids = BTreeMap::new();
+    let mut graph = BTreeMap::new();
+    labels.resize(plan.graph_capacity(), [0; 2]);
+    for (r, row) in rows.iter().enumerate() {
+        for (t, template) in plan.template.iter().enumerate() {
+            let mut triple = template.map(|slot| match slot {
+                Slot::Column(v) => released_cell(row[v as usize]),
+                Slot::Constant(p) => released_cell(params[p as usize].expect("term parameter")),
+                Slot::Blank(i) => Cell {
+                    scope: r as u32 + 1,
+                    ..blank(i)
+                },
+            });
+            if !valid(&triple) {
+                continue;
+            }
+            for (b, p) in [0, 2].into_iter().enumerate() {
+                let c = triple[p];
+                if c.kind == 2 {
+                    let identity = (matches!(template[p], Slot::Blank(_)), c.scope, c.enc);
+                    let next = ids.len() as u32 + 1;
+                    let label = *ids.entry(identity).or_insert(next);
+                    labels[r * plan.template.len() + t][b] = label;
+                    triple[p] = blank(label);
+                }
+            }
+            graph.insert(row_key(&triple), triple.to_vec());
+        }
+    }
+    ResultValue::Construct(graph.into_values().collect())
+}
+
+fn valid(row: &[Cell]) -> bool {
+    row.len() == 3 && row.iter().all(|c| c.bound) && row[0].kind != 3 && row[1].kind == 1
+}
+
+pub(crate) fn check_rows(plan: &Plan, rows: &[Row]) -> Result<(), Error> {
+    if plan.form() != ResultForm::Construct {
+        return Err(Error::Invalid("result form".into()));
+    }
+    if rows.len() > plan.result_schema().capacity as usize * plan.template.len() {
+        return Err(Error::Capacity("CONSTRUCT triples".into()));
+    }
+    if !rows.iter().all(|r| valid(r))
+        || rows.windows(2).any(|rs| row_key(&rs[0]) >= row_key(&rs[1]))
+    {
+        return Err(Error::Invalid("CONSTRUCT triple set".into()));
+    }
+    Ok(())
+}
+
+fn canonical(quads: &[Quad]) -> Result<String, Error> {
+    canonicalize_quads_bounded_with::<Sha256>(quads, &LIMITS)
+        .map_err(|_| Error::Capacity("CONSTRUCT canonicalization".into()))
+}
+
+fn canonical_label(name: &str) -> Result<u32, Error> {
+    name.strip_prefix("c14n")
+        .and_then(|s| s.parse::<u32>().ok())
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(|| Error::Invalid("CONSTRUCT blank label".into()))
+}
+
+pub(crate) fn release(
+    rows: &[Row],
+    resolve: impl Fn(&Cell) -> Result<Option<Term>, Error>,
+    hints: Option<&mut [[u32; 2]]>,
+) -> Result<Answer, Error> {
+    let mut quads = Vec::with_capacity(rows.len());
+    for row in rows {
+        let invalid = || Error::Invalid("CONSTRUCT triple".into());
+        let subject = match resolve(&row[0])? {
+            Some(Term::NamedNode(n)) => NamedOrBlankNode::NamedNode(n),
+            Some(Term::BlankNode(b)) => NamedOrBlankNode::BlankNode(b),
+            _ => return Err(invalid()),
+        };
+        let Some(Term::NamedNode(predicate)) = resolve(&row[1])? else {
+            return Err(invalid());
+        };
+        quads.push(Quad::new(
+            subject,
+            predicate,
+            resolve(&row[2])?.ok_or_else(invalid)?,
+            GraphName::DefaultGraph,
+        ));
+    }
+    let ntriples = canonical(&quads)?;
+    if let Some(hints) = hints.filter(|h| h.iter().flatten().any(|&n| n != 0)) {
+        let labels = issue_quads_bounded_with::<Sha256>(&quads, &LIMITS)
+            .map_err(|_| Error::Capacity("CONSTRUCT canonicalization".into()))?;
+        for n in hints.iter_mut().flatten().filter(|n| **n != 0) {
+            let name = labels
+                .get(&format!("b{n}"))
+                .ok_or_else(|| Error::Invalid("CONSTRUCT blank label".into()))?;
+            *n = canonical_label(name)?;
+        }
+    }
+    Ok(Answer::Construct { ntriples })
+}
+
+impl Trace {
+    /// Resolve released terms and prepare the private blank-node correspondence
+    /// before rendering a CONSTRUCT witness. Other forms use ordinary release.
+    pub fn release(
+        &mut self,
+        plan: &Plan,
+        vocabulary: &[Term],
+        encoder: &impl EncodeTerm,
+    ) -> Result<Answer, Error> {
+        let mut labels = self.graph_labels.clone();
+        let answer = Answer::release_with_labels(
+            &self.result,
+            plan,
+            vocabulary,
+            encoder,
+            Some(&mut labels),
+        )?;
+        if matches!(answer, Answer::Construct { .. }) {
+            self.result = answer.encode(encoder)?;
+            self.graph_labels = labels;
+        }
+        Ok(answer)
+    }
+}
+
+pub(crate) fn encode(ntriples: &str, encoder: &impl EncodeTerm) -> Result<ResultValue, Error> {
+    if ntriples.len() > LIMITS.max_output_bytes {
+        return Err(Error::Capacity("CONSTRUCT answer bytes".into()));
+    }
+    let mut quads = Vec::new();
+    for t in oxttl::NTriplesParser::new().for_slice(ntriples.as_bytes()) {
+        if quads.len() == MAX_PAIRS {
+            return Err(Error::Capacity("CONSTRUCT triples".into()));
+        }
+        let t = t.map_err(|_| Error::Invalid("CONSTRUCT N-Triples".into()))?;
+        if matches!(t.object, Term::Triple(_)) {
+            return Err(Error::Excluded("triple term".into()));
+        }
+        quads.push(t.in_graph(GraphName::DefaultGraph));
+    }
+    if canonical(&quads)? != ntriples {
+        return Err(Error::Invalid("noncanonical CONSTRUCT answer".into()));
+    }
+    let cell = |term: Term| match term {
+        Term::BlankNode(b) => Ok(blank(canonical_label(b.as_str())?)),
+        _ => encoder.encode(&term).map(released_cell),
+    };
+    let mut rows = Vec::with_capacity(quads.len());
+    for q in quads {
+        rows.push(vec![
+            cell(q.subject.into())?,
+            cell(q.predicate.into())?,
+            cell(q.object)?,
+        ]);
+    }
+    rows.sort_by_key(|r| row_key(r));
+    Ok(ResultValue::Construct(rows))
+}

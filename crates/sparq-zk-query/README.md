@@ -10,8 +10,7 @@ Separate public quad limits choose the ordered credential-slot buckets. `Opening
 `Solid` bounds, `LongObjects` for holder Multikey lexicals, or `Extended` for larger resource identifiers.
 The request stores selected opening bounds and optional envelope consumers. The plan hash commits both.
 
-Constants are public parameters. The plan hash commits to wiring, schemas, row buckets,
-bound-check selection, the generation mode and expression constant datatype classes.
+Constants are public parameters. The plan hash commits to wiring, schemas, row buckets, bound-check selection, the generation mode and expression constant datatype classes.
 Rows sort lexicographically by term encoding in schema order. Core SCAN uses private `target[D]` and
 `source[R]` indices to check completeness, uniqueness and the first matching source payload.
 Repeated variables match by RDF term identity and keep the first position's payload.
@@ -19,6 +18,10 @@ Default scans mask reserved issuer slots. Closed graph scans match graph terms. 
 Joins consume one output occurrence per compatible pair. FILTER checks its complete stable subsequence by destination rank. Leading projections preserve row order.
 `Answer::encode_for_plan` checks uniqueness, engine term order with canonical ties and computed columns.
 Use `Trace::witness_result` for [proved columns](../../research/zk-minimal-disclosure.md) and `driver::release_vocabulary(&credentials, &result_terms)?` for `Answer::release`.
+
+Native Noir proves ASK, SELECT and [CONSTRUCT](../../skills/zk-query-proofs/references/query-method-contracts.md#construct-graphs). Pair `QueryForm::Construct` with `ResultContract::GraphRdfc10`.
+Use `trace.release(&plan, &vocabulary, &SuiteEncoder)?` before rendering a graph witness. It returns `Answer::Construct { ntriples }` in RDFC-1.0 form and prepares the blank labels.
+The plan binds template wiring. The final row bucket times template length must fit 64 pairs. Approve the plan with a custom bucket policy.
 
 OPTIONAL supports boolean filters with EXISTS and NOT EXISTS. Each left occurrence
 keeps all passing merges or falls back once. BIND preserves signed numeric terms and leaves errors unbound. Expressions distinguish values, SPARQL errors and capacity refusals.
@@ -72,11 +75,8 @@ mode, request bounds, constant cells, index parameters, canonical result, envelo
 policy group, ordered credential quad bounds, revealed count/messages/keys and
 statement binding. The envelope group carries issuer root/depth, holder flags and issuer list,
 status flags and snapshot root/depth, validity flag/time, and freshness flag/earliest creation.
-`statement::Layout` generates declarations, reconstructs canonical big endian field
-words, and audits the locally compiled ABI. Cells flatten as bound, kind, encoding,
-key class, key, datatype, language and credential scope. SELECT tables flatten
-padded rows before length. `Request::with_signature_mode(SignatureMode::Revealed)`
-adds `signatureMode: "revealed"` to canonical request parameters and changes the request digest.
+`statement::Layout` generates declarations, reconstructs canonical big-endian field words and audits the locally compiled ABI. Cells flatten as bound, kind, encoding, key class, key, datatype, language and credential scope. SELECT and CONSTRUCT tables flatten padded rows before length.
+`Request::with_signature_mode(SignatureMode::Revealed)` adds `signatureMode: "revealed"` to canonical request parameters and changes the request digest.
 Omission selects hidden mode. Both modes share a plan and key, and the verifier uses its stored mode.
 
 The hidden circuit computes the signed digest and checks the issuer signature privately.

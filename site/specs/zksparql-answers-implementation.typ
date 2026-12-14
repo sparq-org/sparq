@@ -35,7 +35,7 @@ an external cryptographic audit.
     listed keys, or open issuers in revealed mode through the low-level host.
     The hidden answer profile also supports P-256 `ecdsa-rdfc-2019` and
     `eddsa-sha256-merkle-2026`],
-  [`urn:sparq:vcq:method:` \ `noir-query:v1` (Noir)], [Bounded exact ASK and SELECT],
+  [`urn:sparq:vcq:method:` \ `noir-query:v1` (Noir)], [Bounded exact ASK, SELECT and CONSTRUCT (native Noir)],
     [Listed, trust-list reference and open in Rust],
   [`urn:sparq:vcq:method:` \ `noir-selected-support-unsigned:v2` (Noir circuits)], [Only that
     returned solutions are solutions: ASK when `true`, and SELECT over basic graph patterns
@@ -183,6 +183,20 @@ bounded SELECT, ASK (including false) and CONSTRUCT answers over the credential 
 their default merge, under simple entailment. Absence is relative to the selected input dataset;
 the data model's closed-world qualifications apply even for an agreed commitment. Agreement
 authenticates which dataset was selected, not world completeness.
+
+The local Rust Noir compiler supports CONSTRUCT over its bounded WHERE fragment.
+The plan records the template slots and projects the complete solution bag onto the
+template variables. Each template blank is identified by its first occurrence in the
+template and the row index in canonical solution order, separate from source blanks.
+Unbound terms, literal subjects and non-IRI predicates suppress that triple. The circuit
+checks both directions of set equality with a strictly ordered triple table and a
+bijection on blank identities. The row bucket times the template length must fit
+64 candidates. Excess capacity refuses the request.
+
+As in the zkVM method, the released `resultGraph` is RDFC-1.0 canonical N-Triples
+of the default graph using SHA-256. The verifier checks this spelling, encodes each
+`_:c14nN` as the positive label `N + 1` and reconstructs the table in term-encoding
+order. The Node catalogue remains limited to its published query shapes.
 
 The target excludes SERVICE, FROM, FROM NAMED, DESCRIBE, evaluation-time and environment
 functions (NOW, RAND, UUID, STRUUID and argument-free BNODE), RDF triple terms, and REGEX or

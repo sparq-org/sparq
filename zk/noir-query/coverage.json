@@ -205,8 +205,13 @@
     {
       "id": "graph_outputs",
       "spec": "https://www.w3.org/TR/sparql11-query/#construct",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "reject-construct",
+        "construct-bag-fresh",
+        "construct-skip-invalid",
+        "construct-empty"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -1549,8 +1554,19 @@
     },
     {
       "id": "reject-construct",
-      "status": "refused",
-      "refusal": "CONSTRUCT is not yet supported by the query method"
+      "status": "passing"
+    },
+    {
+      "id": "construct-bag-fresh",
+      "status": "passing"
+    },
+    {
+      "id": "construct-skip-invalid",
+      "status": "passing"
+    },
+    {
+      "id": "construct-empty",
+      "status": "passing"
     },
     {
       "id": "reject-describe",

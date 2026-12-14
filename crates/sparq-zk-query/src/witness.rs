@@ -114,6 +114,16 @@ fn prover_toml_with_scan_dataset(
     writeln!(out, "indices = {}", array(indices)).unwrap();
     let result = match (plan.form(), &statement.result) {
         (ResultForm::Ask, ResultValue::Ask(v)) => v.to_string(),
+        (ResultForm::Construct, ResultValue::Construct(rows)) => {
+            let labels = array(
+                trace
+                    .graph_labels
+                    .iter()
+                    .map(|pair| array(pair.map(|n| n.to_string()))),
+            );
+            writeln!(out, "graph_labels = {labels}").unwrap();
+            padded_table(rows, plan.graph_capacity(), 3)
+        }
         (ResultForm::Select, ResultValue::Select { rows, variables }) => {
             let expected: Vec<_> = plan
                 .result_schema()
@@ -293,6 +303,14 @@ fn table(rows: &[Vec<Cell>], schema: &Schema) -> Result<String, Error> {
     if rows.iter().any(|r| r.len() != schema.variables.len()) {
         return Err(Error::Invalid("witness row width".into()));
     }
+    Ok(padded_table(
+        rows,
+        schema.capacity as usize,
+        schema.abi_width(),
+    ))
+}
+
+fn padded_table(rows: &[Vec<Cell>], capacity: usize, width: usize) -> String {
     let mut padded: Vec<_> = rows
         .iter()
         .map(|r| {
@@ -304,17 +322,10 @@ fn table(rows: &[Vec<Cell>], schema: &Schema) -> Result<String, Error> {
         })
         .collect();
     padded.resize(
-        schema.capacity as usize,
-        array(std::iter::repeat_n(
-            cell(Cell::default()),
-            schema.abi_width(),
-        )),
+        capacity,
+        array(std::iter::repeat_n(cell(Cell::default()), width)),
     );
-    Ok(format!(
-        "{{ len = {}, rows = {} }}",
-        rows.len(),
-        array(padded)
-    ))
+    format!("{{ len = {}, rows = {} }}", rows.len(), array(padded))
 }
 
 /// Render a canonical issuer-only witness with the compiled trust-set depth.

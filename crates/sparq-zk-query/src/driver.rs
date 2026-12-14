@@ -332,12 +332,13 @@ impl Compiler {
             .collect::<Result<Vec<_>, _>>()?;
         let vocabulary = release_vocabulary(credentials, vocabulary)?;
         let dataset = crate::credential::assemble_dataset(&cells, &issuers, request.digest())?;
-        let trace = interp::evaluate_for_holder(&plan, &dataset, encoder, |reason| {
+        let mut trace = interp::evaluate_for_holder(&plan, &dataset, encoder, |reason| {
             if let Some(diagnostic) = &self.capacity_diagnostic {
                 diagnostic(reason);
             }
         })?;
-        let result = Answer::release(&trace.result, &plan, &vocabulary, encoder)?;
+        let result = trace.release(&plan, &vocabulary, encoder)?;
+        check_result_bound(request, &result)?;
         let input_commitment = crate::credential::dataset_commitment(credentials, salt)?;
         agreement(request, input_commitment)?;
         let mut presentation = Presentation {
@@ -543,13 +544,20 @@ fn agreement(request: &Request, commitment: [u8; 32]) -> Result<(), Error> {
     }
     Ok(())
 }
+fn check_result_bound(request: &Request, result: &Answer) -> Result<(), Error> {
+    let count = match result {
+        Answer::Select { rows, .. } => rows.len(),
+        Answer::Construct { ntriples } => ntriples.lines().count(),
+        Answer::Ask(_) => 0,
+    };
+    if count > request.stored().requirements().resources().released_rows() as usize {
+        return Err(Error::Capacity("released result".into()));
+    }
+    Ok(())
+}
 fn resource_bounds(request: &Request, presentation: &Presentation) -> Result<(), Error> {
     let bounds = request.stored().requirements().resources();
-    if let Answer::Select { rows, .. } = &presentation.result {
-        if rows.len() > bounds.released_rows() as usize {
-            return Err(Error::Capacity("released result".into()));
-        }
-    }
+    check_result_bound(request, &presentation.result)?;
     if presentation
         .encoded()?
         .len()

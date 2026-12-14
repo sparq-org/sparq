@@ -35,13 +35,15 @@ fn stored(
     audience: &str,
     anchor: Option<[u8; 32]>,
 ) -> StoredRequest {
+    use sparq_zk_query::plan::ResultForm;
+    let (form, contract) = match prepared.plan.form() {
+        ResultForm::Ask => (QueryForm::Ask, ResultContract::AskBoolean),
+        ResultForm::Select => (QueryForm::Select, ResultContract::SelectSequence),
+        ResultForm::Construct => (QueryForm::Construct, ResultContract::GraphRdfc10),
+    };
     StoredRequest::new(StoredRequestSpec {
         requirements: QueryRequirements::new(RequirementsSpec {
-            contract: if matches!(prepared.plan.form(), sparq_zk_query::plan::ResultForm::Ask) {
-                ResultContract::AskBoolean
-            } else {
-                ResultContract::SelectSequence
-            },
+            contract,
             mode: EvaluationMode::ExactBounded,
             authority: if anchor.is_some() {
                 ScopeAuthority::VerifierAgreedAnchor
@@ -69,11 +71,7 @@ fn stored(
         audience: id(audience),
         not_before: NOW - 60,
         not_after: NOW + 3600,
-        form: if matches!(prepared.plan.form(), sparq_zk_query::plan::ResultForm::Ask) {
-            QueryForm::Ask
-        } else {
-            QueryForm::Select
-        },
+        form,
         base_iri: None,
         describe_policy: None,
     })
@@ -935,6 +933,7 @@ fn n0_native_proof_profile_matches_the_engine_and_refuses_altered_answers() {
         let prove_seconds = start.elapsed().as_secs_f64();
         let mut changed = presentation.clone();
         match &mut changed.result {
+            Answer::Construct { ntriples } => ntriples.clear(),
             Answer::Ask(value) => *value = !*value,
             Answer::Select { rows, .. } => {
                 rows.pop();
@@ -2584,5 +2583,85 @@ fn issuer_policies_verify_bound_slots_before_consuming_the_challenge() {
         }
         assert_eq!(store.0.lock().unwrap().len(), 1);
     }
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn construct_proof_binds_the_canonical_graph() {
+    let Some(gate) = support::gate(
+        "construct_proof_binds_the_canonical_graph",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let zk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
+    let compiler = Compiler::new(tmp.path(), &zk)
+        .unwrap()
+        .with_crs_path(std::env::temp_dir().join("sparq_noir_query_crs"));
+    let query = "CONSTRUCT { _:n <urn:q> ?s . ?s <urn:r> _:n } WHERE { ?s <urn:p> ?o }";
+    let bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 4,
+        rows_per_table: 2,
+    };
+    let prepared = compiler.prepare(query, bounds).unwrap();
+    let mut buckets = BucketPolicy::default();
+    buckets.allow_plan(&prepared.plan);
+    let compiler = compiler.with_bucket_policy(buckets);
+    let request = authenticated_request(
+        stored(&prepared, query, 7, "urn:verifier", None),
+        bounds,
+        prepared.verification_key,
+    )
+    .unwrap();
+    let data = [authenticated::canonical_sign(
+        "<urn:a> <urn:p> <urn:b> .",
+        0,
+    )];
+    let mut spec = request_spec(request.stored());
+    let mut requirements = requirements_spec(&spec.requirements);
+    requirements.resources = ResourceBounds::new(1, 1 << 24).unwrap();
+    spec.requirements = QueryRequirements::new(requirements).unwrap();
+    let limited = authenticated_request(
+        StoredRequest::new(spec).unwrap(),
+        bounds,
+        request.key().to_vec(),
+    )
+    .unwrap();
+    assert!(matches!(
+        compiler.prove(&limited, &data, &[], &FixtureEncoder, [3; 32], || NOW),
+        Err(Error::Capacity(reason)) if reason == "released result"
+    ));
+    let p = compiler
+        .prove(&request, &data, &[], &FixtureEncoder, [3; 32], || NOW)
+        .unwrap();
+    let ntriples = "<urn:a> <urn:r> _:c14n0 .\n_:c14n0 <urn:q> <urn:a> .\n";
+    let wire: serde_json::Value = serde_json::from_slice(&p.encoded().unwrap()).unwrap();
+    assert_eq!(wire["resultGraph"], ntriples);
+    assert!(wire.get("result").is_none());
+    let store = Store::default();
+    let check = |p: &sparq_zk_query::method::Presentation| {
+        compiler.verify(
+            &request,
+            p,
+            &FixtureEncoder,
+            &id("urn:verifier"),
+            &store,
+            || NOW,
+        )
+    };
+    let mut altered = p.clone();
+    altered.result = Answer::Construct {
+        ntriples: ntriples.replace("urn:a", "urn:b"),
+    };
+    assert!(check(&altered).is_err());
+    assert_eq!(
+        check(&p).unwrap(),
+        Answer::Construct {
+            ntriples: ntriples.into()
+        }
+    );
     support::complete(gate);
 }

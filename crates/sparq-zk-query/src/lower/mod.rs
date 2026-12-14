@@ -17,6 +17,7 @@ mod expr_test_support;
 #[cfg(test)]
 mod expr_tests;
 mod n0;
+mod construct;
 mod closed;
 mod closed_group;
 mod closed_graph;
@@ -50,16 +51,27 @@ pub fn lower(query: &str, bounds: Bounds) -> Result<Plan, Error> {
             "FROM".into()
         }));
     }
+    let mut template = Vec::new();
     let (mut pattern, form) = match parsed {
         spargebra::Query::Select { pattern, .. } => (pattern, ResultForm::Select),
         spargebra::Query::Ask { pattern, .. } => (pattern, ResultForm::Ask),
-        spargebra::Query::Construct { .. } => return Err(Error::Unsupported("CONSTRUCT".into())),
+        spargebra::Query::Construct {
+            pattern,
+            template: triples,
+            ..
+        } => {
+            template = triples;
+            (pattern, ResultForm::Construct)
+        }
         spargebra::Query::Describe { .. } => return Err(Error::Excluded("DESCRIBE".into())),
     };
     n0::check_exclusions(&pattern)?;
     let mut disclosure = crate::disclosure::Disclosure::default();
     if form == ResultForm::Select {
         disclosure.order = crate::disclosure::order(&mut pattern)?;
+    } else if form == ResultForm::Construct {
+        // A final unsliced sort cannot change the graph. Slices stay in the plan.
+        crate::disclosure::order(&mut pattern)?;
     }
     let mut builder = Builder {
         plan: Plan {
@@ -73,10 +85,14 @@ pub fn lower(query: &str, bounds: Bounds) -> Result<Plan, Error> {
             variable_names: vec![],
             result: 0,
             form,
+            template: Vec::new(),
             disclosure,
         },
     };
     builder.plan.result = builder.pattern(&pattern, true)?;
+    if form == ResultForm::Construct {
+        builder.construct(template)?;
+    }
     builder.plan.split_disclosure();
     Ok(builder.plan)
 }
