@@ -6,10 +6,10 @@
 
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
-use sparq_proved_evaluator_model::DatasetAuthority;
 use sparq_proved_evaluator_model::authenticated_rdf::{
     self as auth, AuthorizedKey, Policy, Request, SignedCredential,
 };
+use sparq_proved_evaluator_model::DatasetAuthority;
 
 /// RFC 8032 section 7.1 TEST 1 secret key (published).
 pub const SECRET_KEY: [u8; 32] = [
@@ -194,7 +194,8 @@ pub fn policy() -> Policy {
         verification_method: VERIFICATION_METHOD.to_owned(),
         public_key: SigningKey::from_bytes(&SECRET_KEY)
             .verifying_key()
-            .to_bytes().to_vec(),
+            .to_bytes()
+            .to_vec(),
     }])
 }
 
