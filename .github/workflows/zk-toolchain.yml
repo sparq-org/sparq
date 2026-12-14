@@ -285,7 +285,7 @@ jobs:
         env:
           HARDWARE_CONCURRENCY: "2"
           CARGO_BUILD_JOBS: "2"
-        run: cargo test --locked --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers --test answers native_circuit_comparison -- --ignored --exact
+        run: cargo test --locked --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers --test answers -- --ignored --exact native_circuit_comparison native_ecdsa_lender --test-threads=1
       - name: Run hosted query profile
         run: python3 scripts/zk_query_ci.py hosted
       - name: Check direct ACIR against the pinned query tools

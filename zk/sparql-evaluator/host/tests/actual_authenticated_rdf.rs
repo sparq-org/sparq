@@ -431,3 +431,25 @@ fn actual_authrdf_guest_checks_p256_inside_the_image() {
         rejected(&bytes(&words(&bad)), artifact, AUTH_ABORT, label);
     }
 }
+
+#[test]
+#[ignore = "actual guest execution: needs a real RISC0_SERVER_PATH; creates no receipt"]
+fn actual_authrdf_guest_checks_mldsa44_inside_the_image() {
+    let witness = fixture::insurance(3, NONCE);
+    let artifact = embedded_authrdf_artifact();
+    let journal: auth::Journal = accepted(&bytes(&words(&witness)), artifact, "ML-DSA-44")
+        .decode()
+        .unwrap();
+    fixture::check_insurance(&witness, &journal, true);
+    assert_eq!(journal, auth::evaluate(&witness).unwrap());
+
+    let mut altered = witness.clone();
+    let document = &mut altered.dataset.credentials[0].document;
+    *document = document.replace("\"3\"", "\"4\"");
+    assert_ne!(*document, witness.dataset.credentials[0].document);
+    let mut forged = witness;
+    forged.dataset.credentials[1].signature[0] ^= 1;
+    for (label, bad) in [("document", altered), ("signature", forged)] {
+        rejected(&bytes(&words(&bad)), artifact, AUTH_ABORT, label);
+    }
+}

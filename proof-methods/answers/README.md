@@ -8,29 +8,32 @@ outside this profile.
 
 ## Run the lender comparison
 
-From the repository root, run the following commands.
-
 ```sh
 cargo run --locked --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers --example answers
 cargo test --locked --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers
-cargo test --locked --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers --test answers native_circuit_comparison -- --ignored --exact
+cargo test --locked --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers --test answers -- --ignored --exact native_circuit_comparison native_ecdsa_lender --test-threads=1
 ```
 
-The last command and the live circuit row require the repository's pinned
+The last command and the live circuit rows require the repository's pinned
 `nargo`, `bb` and BN254 CRS. The example accepts a CRS directory as its first
 argument, defaulting to `sparq_noir_query_crs` under the system temporary directory.
-Unavailable methods print a named refusal. The issuer signs the same synthetic
-record under each suite. The paper's Q1 asks whether **any** payment was
-returned. The complete June–August 2026 record yields false. The positive ASK
-with a numeric filter yields true. The record contains the bank's completeness
-assertion. Q1 itself tests payment status and does not establish completeness.
+Unavailable methods print a named refusal. The bank signs the same synthetic record under each suite.
+The circuit rows cover Poseidon2 Merkle and the [P-256 opening](../../crates/sparq-zk-query/README.md#w3c-ecdsa-rdfc-2019).
+Set `Key::P256Rdfc` to the compressed key, put the output of `sign_p256` in `Wallet::ecdsa`
+and pass both byte limits to `Circuit::prepare_ecdsa`. The adapter resolves the method
+and recovers Appendix A signing bytes from the same credential used by full
+disclosure and the guest. Revealed mode exposes unsalted hashes.
+Q1 asks whether **any** payment was returned. It yields false for June–August 2026.
+The bank asserts completeness separately. The numeric ASK yields true and SELECT returns the amount.
 The zkRDF row refuses Q1 with `ZkRdf(FalseAsk)` because a disclosed view cannot
 establish absence. It accepts the positive ASK with the amount hidden.
 
 Each query has one request. The matrix crosses every method IRI with every
 issuance suite. A missing pairing prints `UnsupportedCryptosuite`. A supported
-pair can still refuse the query or require a configured proof backend. Each row models a separate verifier experiment so
-each can accept the same challenge once. The byte column measures the entire
+pair can still refuse the query or require a configured proof backend.
+The decision column shows the verified result kind on acceptance. Each row
+uses a separate verifier so each can accept the same challenge once.
+The byte column measures the entire
 local presentation. In an application all methods and instances must share
 one durable, atomic challenge store.
 
@@ -40,17 +43,27 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 
 | IRI suffix | Rust adapter | Cryptosuites | Mode and evidence |
 |---|---|---|---|
-| `noir-query:v1` | `Circuit::prepare` | `schnorr-poseidon2-merkle-2026` | Hidden or revealed, pinned query key and plan |
-| `risc0-authenticated-rdf:v5` | `ZkVm::new` | `eddsa-rdfc-2022`, `ecdsa-rdfc-2019` (P-256), `eddsa-sha256-merkle-2026` | Hidden, pinned image and succinct receipt, default graph only |
-| `full-disclosure:v1` | `FullDisclosure`, `FullDisclosureEcdsa` | `eddsa-rdfc-2022`, `ecdsa-rdfc-2019` (P-256) | Disclosed, complete credentials |
+| `noir-query:v1` | `Circuit::prepare`, `Circuit::prepare_ecdsa` | `schnorr-poseidon2-merkle-2026`, `ecdsa-rdfc-2019` (P-256) | Hidden or revealed, pinned query key and plan |
+| `risc0-authenticated-rdf:v5` | `ZkVm::new` | `eddsa-rdfc-2022`, `mldsa44-rdfc-2024`, `ecdsa-rdfc-2019` (P-256), `eddsa-sha256-merkle-2026` | Hidden, pinned image and succinct receipt, default graph only |
+| `full-disclosure:v1` | `FullDisclosure`, `FullDisclosureMlDsa44`, `FullDisclosureEcdsa` | `eddsa-rdfc-2022`, `mldsa44-rdfc-2024`, `ecdsa-rdfc-2019` (P-256) | Disclosed, complete credentials |
 | `selective-disclosure:v1` | `SelectiveDisclosure`, `SelectiveDisclosureBbs` | `ecdsa-sd-2023`, `bbs-2023` (baseline) | Disclosed, authenticated subset |
 | `zkrdf:v1` | `ZkRdf` | `zkrdf-bbs-sha256-v1` only | Disclosed, BBS view with hidden terms and range proofs |
 | `development-replay:v5` | `ZkVm::development` | Same as the V5 receipt method | Disclosed, native replay with the entire witness, no receipt |
 
-Each declaration pins one suite. The verifier can offer the same IRI for
+For ML-DSA-44, use `sign_mldsa44`, `Wallet::mldsa44` and the issuer's
+`Key::MlDsa44`. Choose `VmSuite::Mldsa44Rdfc2024` for the authenticated guest.
+The guest verifies signatures in hidden mode and journals the suite identifier.
+The holder is a bearer. The proof uses a succinct STARK without a wrapper.
+
+Each declaration pins one suite. The declaration's disclosure field determines
+whether the method uses open-world admission. The verifier can offer the same IRI for
 several suites. The local JSON presentation identifies the selected pair with
 `method` and `suite`. The request digest binds the suite to each issuer key and
-each method offer. Regenerate requests and presentations from earlier versions.
+the result kind to each offer. Regenerate earlier requests and presentations.
+Read `result_kind` from the `AnswerPresentation` returned by `verify`. Full
+disclosure, circuit and V5 methods return `ResultKind::Exact` for their input
+dataset. Selective disclosure and zkRDF return `ResultKind::Contained` for a
+positive ASK. The JSON values are `exact` and `contained`.
 
 To enable receipts, build the local helper with the
 [guest toolchain](../../zk/sparql-evaluator/README.md). Set `RISC0_SERVER_PATH`
@@ -62,8 +75,11 @@ cargo build --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-pro
 
 Pass the helper executable as the second demo argument and an independently
 approved `pin.json` from `export_authrdf_guest` as the third. The example uses the
-file's `image_id`, defaulting to the local V5 example fixture ID. The helper compares
-it with its embedded guest. Without an explicit helper the example looks beside
+file's `image_id`, defaulting to the local V5 example fixture ID. The pinned
+guest checks for one blank proof subject and rejects the reserved issuer
+predicate in credential documents. Independently approve the guest pin before
+verifying receipts.
+The helper compares the pin with its embedded guest. Without an explicit helper the example looks beside
 the executable and also runs the separate development row.
 
 ## Verification contract
@@ -87,13 +103,15 @@ are RDF term strings or null. Backend admission and capacity limits also apply.
 
 ### Full and selective disclosure
 
-These methods authenticate each credential before local evaluation.
+These methods accept one to four credentials. They check the count before
+processing credential contents and apply the V5 canonicalization work limits.
+They authenticate each credential before local evaluation.
 P-256 issuer and proof-scoped keys must be valid compressed SEC1 points
 with prefix `02` or `03`.
 They merge claims into the default graph with separate blank-node scopes and
 assign each credential a fresh graph name. Only the method populates
 `vcq:verifiedIssuers` with one `vcq:verifiedIssuer` edge per graph. Full disclosure
-shares V5's salted commitment. Both RDFC issuers use Appendix A for signature
+shares V5's salted commitment. All RDFC issuers use Appendix A for signature
 input, including literal escapes for U+FFFE and U+FFFF. Commitments keep the
 original V5 encoding. Selective disclosure commits to the sorted hashes
 of **disclosed** documents with a fresh salt. The circuit retains its own commitment.
@@ -102,6 +120,9 @@ The [W3C ECDSA selective suite](https://www.w3.org/TR/vc-di-ecdsa/#test-vectors)
 implementation operates on expanded RDF, P-256 and the mandatory pointer
 `/issuer` (root types, issuer edge and issuer properties). It uses a fresh
 proof-scoped signing key, HMAC-SHA-256 blank-node labels and tagged CBOR.
+Both holder and verifier reject repeated proof-scoped keys, including across
+different views. They order views by their hash and then by the authenticated
+key bytes. Equal views from distinct keys are allowed.
 Only the holder receives the base proof. The derived proof authenticates
 mandatory statements and claims matching any query triple pattern. Selection
 checks constants and repeated variables, ignoring joins and filter selectivity.
@@ -112,6 +133,9 @@ The [BBS baseline](https://www.w3.org/TR/vc-di-bbs/) uses the draft-15
 BLS12-381 SHA-256 byte API in `sparq-zkrdf`. It signs one message per
 non-mandatory statement. The proof configuration and mandatory statements
 supply the signed header. The presentation header binds the request digest.
+The holder and verifier allow at most one BBS credential per authorized
+issuer IRI in each presentation, even when the issuer has several keys.
+Variable GRAPH names can identify the resulting credential graphs.
 The anonymous holder-binding and pseudonym extensions are outside this profile.
 
 Both selective suites use RDFC-1.0 Appendix A identifiers when assigning
@@ -126,11 +150,11 @@ so the issuer and its descendants must have a single incoming edge when they
 have properties. Named nodes below the issuer must be leaves. Derived verification
 uses the signed indexes and accepts additional mandatory statements.
 
-Answers hold over the disclosed claims only. The unknown remainder is open
-world. A nonempty SELECT can omit other solutions. This method refuses negative
-ASK answers, empty SELECT results and absence-sensitive algebra such as MINUS,
-OPTIONAL, NOT EXISTS and aggregation with `RequiresCompleteDataset`. Neither
-disclosure method supplies zero knowledge or holder authentication.
+Both selective suites admit positive ASK queries only. A false ASK or any
+SELECT yields `RequiresCompleteDataset`. FILTER expressions may use
+only variables bound in every solution of their input. Both suites refuse
+absence-sensitive operators such as MINUS, OPTIONAL and NOT EXISTS.
+Neither disclosure method supplies zero knowledge or holder authentication.
 
 ### zkRDF
 
@@ -140,13 +164,16 @@ those slots.
 
 Use [`sparq_zkrdf::issue`](../../crates/sparq-zkrdf/README.md) on ground N-Triples
 and put the credentials in `Wallet::zkrdf`. Supply trusted `Key::Bbs` keys in
-the request. The adapter orders these keys by verification method IRI for the
-view's issuer indices. It passes the audience, query and limits to the native
-verifier and compares the verified result and view commitment with the envelope.
+the request. The adapter orders issuer IRI, verification method IRI and key
+entries by verification method IRI. Keys must be unique. Each presentation
+contains one to four contributing credentials, at most one per issuer IRI.
+Each view shows its credential type and the listed issuer on the same root. The
+adapter passes the audience, query and limits to the native verifier and
+compares the verified result and view commitment with the envelope.
 
 The method supports positive basic graph patterns over the default graph,
 including hidden joins and integer or date bounds. The verifier learns statement
 positions, issuer indices, predicates, visible terms, equality patterns and bounds.
-SELECT preserves the projected bag over the holder-selected view. Hidden claims
-can add solutions. The commitment covers only that view, including its fresh
+Only a true ASK is accepted. Every SELECT is refused. The commitment
+covers only the holder-selected view, including its fresh
 placeholders. `Options::salt` has no effect on it.

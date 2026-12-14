@@ -52,11 +52,7 @@ fn bounded_nquads_sorts_appendix_a_lines() {
         "<urn:s> <urn:p> \"\u{FFFE}\"^^<urn:datatype> <urn:graph> .\n",
         "<urn:s> <urn:p> \"\u{FFFF}\"@en .\n",
     );
-    let expected = concat!(
-        "<urn:s> <urn:p> \"\\uFFFE\"^^<urn:datatype> <urn:graph> .\n",
-        "<urn:s> <urn:p> \"\\uFFFF\"@en .\n",
-        "<urn:s> <urn:p> \"a\" .\n",
-    );
+    let expected = include_str!("fixtures/appendix-a-literals.nq");
     assert_eq!(
         canonicalize_nquads_bounded(input, &limits()).unwrap(),
         expected
@@ -171,6 +167,7 @@ fn permutation_budget_is_shared_across_calls_and_counts_skipped_candidates() {
     for result in [
         canonicalize_quads_bounded_with::<Sha256>(&graph, &cap).map(|_| ()),
         issue_quads_bounded_with::<Sha256>(&graph, &cap).map(|_| ()),
+        sparq_canon::issue_quads_appendix_a_bounded_with::<Sha256>(&graph, &cap).map(|_| ()),
         issue_quads_bounded_ordered_with::<Sha256>(&graph, &cap).map(|_| ()),
     ] {
         assert!(result
@@ -302,6 +299,7 @@ fn guest_negative_fixture_rejects_before_rdfc() {
     for result in [
         canonicalize_quads_bounded_with::<Sha256>(&graph, &cap).map(|_| ()),
         issue_quads_bounded_with::<Sha256>(&graph, &cap).map(|_| ()),
+        sparq_canon::issue_quads_appendix_a_bounded_with::<Sha256>(&graph, &cap).map(|_| ()),
         issue_quads_bounded_ordered_with::<Sha256>(&graph, &cap).map(|_| ()),
     ] {
         assert!(result
@@ -335,6 +333,7 @@ fn guest_negative_fixture_without_quad_cap_stops_at_the_work_budget() {
     for result in [
         canonicalize_quads_bounded_with::<Sha256>(&graph, &cap).map(|_| ()),
         issue_quads_bounded_with::<Sha256>(&graph, &cap).map(|_| ()),
+        sparq_canon::issue_quads_appendix_a_bounded_with::<Sha256>(&graph, &cap).map(|_| ()),
         issue_quads_bounded_ordered_with::<Sha256>(&graph, &cap).map(|_| ()),
     ] {
         let message = result.unwrap_err().to_string();
@@ -344,4 +343,14 @@ fn guest_negative_fixture_without_quad_cap_stops_at_the_work_budget() {
         );
         assert!(!message.contains("input"), "{message}");
     }
+}
+
+#[test]
+fn bounded_appendix_a_labels_preserve_signature_encoding() {
+    let quads =
+        sparq_canon::parse_nquads("_:x <urn:p> \"1\" .\n_:y <urn:p> \"\u{ffff}\" .\n").unwrap();
+    let labels =
+        sparq_canon::issue_quads_appendix_a_bounded_with::<Sha256>(&quads, &limits()).unwrap();
+    assert_eq!(labels["x"], "c14n0");
+    assert_eq!(labels["y"], "c14n1");
 }

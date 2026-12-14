@@ -11,6 +11,7 @@ impl Wallet {
     pub(crate) fn complete(&self, suite: VmSuite) -> &[SignedCredential] {
         match suite {
             VmSuite::EddsaRdfc2022 => &self.ed25519,
+            VmSuite::Mldsa44Rdfc2024 => &self.mldsa44,
             VmSuite::EcdsaRdfc2019 => &self.ecdsa,
             VmSuite::EddsaSha256Merkle2026 => &self.merkle,
         }
@@ -25,6 +26,7 @@ pub(crate) fn policy(req: &Request, suite: VmSuite) -> auth::Policy {
             let public_key = match (&k.key, suite) {
                 (Key::Ed25519(pk), VmSuite::EddsaRdfc2022)
                 | (Key::Ed25519Merkle(pk), VmSuite::EddsaSha256Merkle2026) => pk.to_vec(),
+                (Key::MlDsa44(pk), VmSuite::Mldsa44Rdfc2024) => pk.to_vec(),
                 (Key::P256Rdfc(pk), VmSuite::EcdsaRdfc2019) => pk.to_vec(),
                 _ => return None,
             };
@@ -143,6 +145,7 @@ impl ProofMethod for ZkVm {
             iri,
             mode,
             disclosure,
+            result_kind: ResultKind::Exact,
             profile: QueryProfile::DefaultGraph,
             suite: self.suite.name(),
             verification_key: self.image_id.iter().flat_map(|n| n.to_le_bytes()).collect(),

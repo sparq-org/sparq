@@ -585,7 +585,7 @@ fn compare<const RELEASED: bool>(op: Compare, a: Value, b: Value) -> Result<Valu
     }
     if op == Compare::Equal {
         for c in [&mut a, &mut b] {
-            if c.kind == 3 && c.dt == *STRING_DATATYPE {
+            if c.kind == 3 && (c.dt == *STRING_DATATYPE || c.dt == *LANGUAGE_STRING_DATATYPE) {
                 c.key_class = 6;
                 c.key = [0; 32];
                 c.key[1] = 6;
@@ -604,9 +604,6 @@ fn compare<const RELEASED: bool>(op: Compare, a: Value, b: Value) -> Result<Valu
         return Err(Error::Unsupported("floating-point comparison".into()));
     }
     if a.kind == 3 && b.kind == 3 {
-        if matches!(a.key_class, 3 | 4 | 8) && matches!(b.key_class, 3 | 4 | 8) && a.dt != b.dt {
-            return Err(Error::Unsupported("mixed temporal datatypes".into()));
-        }
         if op != Compare::Equal
             && ((string_cell(a) && string_cell(b) && (!plain_string(a) || !plain_string(b)))
                 || (RELEASED
@@ -618,40 +615,16 @@ fn compare<const RELEASED: bool>(op: Compare, a: Value, b: Value) -> Result<Valu
         }
         if matches!(a.key_class, 3 | 4 | 8)
             && matches!(b.key_class, 3 | 4 | 8)
+            && a.dt == b.dt
             && a.key_class != b.key_class
         {
             return Err(Error::Unsupported("mixed timezone comparison".into()));
         }
-        if op == Compare::Equal && string_cell(a) && string_cell(b) {
-            return Ok(Value::Boolean(a.same_term(b), false));
-        }
-        if op == Compare::Equal
-            && (a.dt == *LANGUAGE_STRING_DATATYPE || b.dt == *LANGUAGE_STRING_DATATYPE)
-        {
-            // The engine decides equality of a language-tagged literal by
-            // RDF identity. Keep the circuit mirror's error lane separate.
-            if RELEASED
-                && [a, b]
-                    .iter()
-                    .any(|c| c.key_class == 0 && c.dt != *LANGUAGE_STRING_DATATYPE)
-            {
-                return Err(Error::Unsupported(
-                    "literal equality without a supported value key".into(),
-                ));
-            }
-            let same = a.same_term(b);
-            return Ok(Value::Boolean(same, !RELEASED && !same));
-        }
         if op == Compare::Equal && (string_cell(a) || string_cell(b)) {
-            return Ok(Value::Boolean(false, true));
+            return Ok(identity_equality(a, b));
         }
         if string_cell(a) && string_cell(b) && (a.key_class == 7 || b.key_class == 7) {
             return Err(Error::Unsupported("string comparison capacity".into()));
-        }
-        if op == Compare::Equal && (a.key_class == 0 || b.key_class == 0) {
-            return Err(Error::Unsupported(
-                "literal equality without a supported value key".into(),
-            ));
         }
     }
     if a.kind == 3
@@ -671,14 +644,18 @@ fn compare<const RELEASED: bool>(op: Compare, a: Value, b: Value) -> Result<Valu
         ));
     }
     if op == Compare::Equal {
-        if a.kind != 3 || b.kind != 3 {
-            return Ok(Value::Boolean(a.same_term(b), false));
-        }
-        if a.same_term(b) {
-            return Ok(Value::Boolean(true, false));
-        }
+        return Ok(identity_equality(a, b));
     }
     Ok(Value::Boolean(false, true))
+}
+
+// Value-comparable operands take precedence. For the remaining families,
+// distinct literals raise an error for ill-typed or unsupported values.
+// The equality view above classifies language strings by datatype.
+fn identity_equality(a: Cell, b: Cell) -> Value {
+    let same = a.same_term(b);
+    let unknown = a.kind == 3 && b.kind == 3 && (a.key_class == 0 || b.key_class == 0);
+    Value::Boolean(same, !same && unknown)
 }
 
 fn eval<const RELEASED: bool>(

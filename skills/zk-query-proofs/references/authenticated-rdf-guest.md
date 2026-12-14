@@ -80,7 +80,7 @@ journal is produced.
 
 The guest parses credentials, canonicalizes RDF, checks the key table, compares
 the agreed commitment and runs the V3 evaluator. In hidden mode it verifies
-strict Ed25519 or P-256 signatures. The host supplies no precomputed dataset,
+strict Ed25519, pure ML-DSA-44 or P-256 signatures. The host supplies no precomputed dataset,
 journal or verdict.
 
 Proving uses the exact APIs' prover-local limits (`1 << 25` session cycles,
@@ -121,8 +121,8 @@ and verifies the receipt before returning.
 1. Validate the expected V5 request.
 2. Require `InnerReceipt::Succinct` and verify it with dev mode disabled against
    the accepted image ID. The SDK's claim check requires `Halted(0)`.
-3. Decode the V5 journal and run `bind_journal`. This checks the version, the
-   request digest (query, V3 policy, key table, suite and mapping profile,
+3. Decode the V5 journal and run `bind_journal`. This checks the version,
+   suite name, request digest (query, V3 policy, key table, suite and mapping profile,
    authority and nonce) and the authority: the agreed commitment with
    `VerifierAgreedAuthenticated`, or `HolderSelectedAuthenticated`.
 4. Only then call `Nonces::consume` once.
@@ -135,11 +135,15 @@ for the vcq adapter. No public API exposes it.
 
 `Policy::cryptosuite` selects one suite for every credential of a request; set
 it with `Policy::with_cryptosuite`. The suite profile is framed into the policy
-digest. Both RDFC suites hash Appendix A bytes for the signature, including
+digest. All RDFC suites hash Appendix A bytes for the signature, including
 escapes for U+FFFE and U+FFFF in literals. The [V5 model](authenticated-rdf-model.md#relation)
 retains the original commitment and query mapping.
 
 - `EddsaRdfc2022` (the default): W3C `eddsa-rdfc-2022`, as described above.
+- `Mldsa44Rdfc2024` accepts a raw ML-DSA-44 public key. In hidden mode
+  the guest checks the entire 2420-byte signature on the configuration and
+  document digest pair. The journal names the expected suite and must match
+  the verifier policy. Approve a fresh guest pin before use.
 - `EcdsaRdfc2019` accepts P-256 in hidden mode with a compressed SEC1 key
   (33 bytes, prefix `02` or `03`). ECDSA with SHA-256 covers the concatenated
   SHA-256 hashes of the canonical proof configuration and document.
@@ -154,20 +158,21 @@ retains the original commitment and query mapping.
   message and comparison-key functions, plus `issue` for issuers and test harnesses.
   Fixed vectors are in `model/tests/merkle_suite.rs` and the spec.
 
-The vcq adapter accepts only `EddsaRdfc2022` in hidden mode. The paper's
+The vcq adapter accepts `EddsaRdfc2022` or `Mldsa44Rdfc2024` in hidden mode. The paper's
 canonical query set Q1–Q5 is in `fixtures/paper/`. A host test runs it over the
 payment credential under both Ed25519 suites and both modes.
 
 ## Signature modes
 
-`Policy::signature_mode` selects what the proof hides. The names match the
-`signatureModes` request member and `signatureMode` presentation member of the
-ZK SPARQL answers spec (`site/specs/zksparql-answers.typ`).
+`Policy::signature_mode` selects what the proof hides. The ZK SPARQL answers
+spec (`site/specs/zksparql-answers.typ`) uses `signatureMode` in both documents.
+Its value is a list of one or more accepted mode IRIs in the request and a
+single IRI from that list in the presentation.
 
-- In `Hidden` mode (the default), the guest verifies the 64-byte Ed25519
-  or P-256 `r || s` signature in each witness credential. The journal's
+- In `Hidden` mode (the default), the guest verifies the Ed25519, ML-DSA-44
+  or P-256 signature in each witness credential. The journal's
   `signed_messages` is empty.
-- In `Revealed` mode (Ed25519 only), witness credentials carry an empty
+- In `Revealed` mode (Ed25519 or ML-DSA-44), witness credentials carry an empty
   signature and the guest verifies none. For each credential the guest still canonicalizes, hashes and
   checks the table. It commits a `SignedMessage { verification_method, message }`
   in credential order (by document hash, or by the salted message for the
@@ -243,7 +248,10 @@ matches nothing and `FROM` selects an empty default graph. `SERVICE`, `BNODE()`,
 `NOW()`, `RAND()`, nested `EXISTS`, triple terms and custom functions are
 rejected. The manifest records executions, not proofs.
 
-The host rejects `GRAPH`, `DESCRIBE`, `FROM`, and `FROM NAMED` through
+The low-level host also supports the opt-in `Mapping::VerifiedIssuerGraphs`
+[credential mapping](authenticated-rdf-model.md#relation) with `GRAPH`.
+The host rejects `GRAPH` under the default mapping. It always rejects
+`DESCRIBE`, `FROM`, and `FROM NAMED` through
 `authenticated_rdf::check_query_profile` before proving and in both verification
 paths. The host check covers nested graph patterns, including patterns inside
 expressions.
@@ -303,7 +311,15 @@ other issuer and method appear nowhere in the signed inputs.
   length and zero-padded packing, and the salt as the final 32 words. The exact
   guest must still execute V3 and must abort with its own exact message on V5
   input. Any other executor failure, including a session-limit error, fails the
-  test.
+  test. `actual_authrdf_guest_checks_mldsa44_inside_the_image` runs the Solid
+  insurance query with hidden ML-DSA-44 signatures, then checks guest rejection
+  of a changed credential and a changed signature. It creates no receipt.
+- **Solid insurance receipt** (`mldsa44_solid_succinct_receipt` in
+  `host/tests/authenticated_rdf_genuine.rs`, ignored). Select this test by
+  exact name with the job and executable settings below. It uses the approved
+  guest and a nonce derived from the job seed. It verifies the succinct receipt
+  and checks replay, key substitution and journal changes. It is separate from
+  the archived cases and the CI executor target.
 - **Genuine receipts** (`genuine_authrdf_receipts_verify_declared_cases_and_reject_controls`
   in `host/tests/authenticated_rdf_genuine.rs`, ignored). Six cases are defined:
   SELECT (bag), ASK (true under agreed, false under holder) and CONSTRUCT, each

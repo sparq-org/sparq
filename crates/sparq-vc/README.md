@@ -15,6 +15,24 @@ let proof = sign(&triples, &key, &ProofConfig::new(vm))?; // triples: &[oxrdf::T
 verify(&triples, &proof, &DidKeyResolver)?;
 ```
 
+## ML-DSA-44 issuance and verification
+
+The [16 June 2026 draft](https://www.w3.org/TR/2026/WD-vc-di-quantum-resistant-20260616/)
+defines `mldsa44-rdfc-2024`. Use `MlDsa44SigningKey::generate()`, then
+`sign_mldsa44(&triples, &key, &ProofConfig::new(key.did_key()))` and
+`verify_mldsa44(&triples, &proof, &DidKeyResolver)`. The graph variants are
+`sign_mldsa44_graph` and `verify_mldsa44_graph`. This research implementation
+is externally unaudited. The HTTP test service remains Ed25519 only.
+For a verifier-owned key table implement `sparq_vc::did::MlDsa44Resolver`.
+The resolver receives the complete verification method IRI.
+
+Both Multikey and proof value use `u`-prefixed unpadded base64url Multibase.
+Only the key includes the multicodec prefix. Use
+`decode_mldsa44_proof_value(&proof.proof_value)` to read the raw signature.
+See the [draft vectors](tests/w3c_mldsa44_rdfc.rs). Use
+`ProofConfig::with_expires` to sign an expiration time. Applications must
+check the time window themselves.
+
 ## ECDSA verification
 
 Use `verify_ecdsa(&triples, &proof, &issuer_key)` for
@@ -29,14 +47,15 @@ See the [published-vector tests](tests/w3c_ecdsa_rdfc.rs).
 
 ## ✨ Features
 
-- Use `validate_created(value)` to check a proof timestamp against the same
-  XSD 1.1 calendar and lexical rules as `ProofConfig::validate`. The original
-  spelling is signed.
-- Both RDFC suites use Appendix A for blank-node hashing and signature input.
+- Ed25519 and ML-DSA-44 issuance require `Z` or a numeric offset on each
+  supplied `created` and `expires` value. The signed RDF keeps the original
+  spelling and `xsd:dateTime` datatype. Readers, `ProofConfig::validate` and
+  `validate_created(value)` still accept older offset-free timestamps.
+- All RDFC suites use Appendix A for blank-node hashing and signature input.
   Re-sign proofs that used unescaped U+FFFE or U+FFFF in literals.
 - **Status:** research-grade, not externally audited; only a typed subset of proof options is supported.
 - A passing `verify` shows integrity under the resolved key — **not** issuer key authorization, freshness, credential status, confidentiality or selective disclosure. Those checks are the caller's.
-- **Proof options are validated first:** `sign`, `verify` and the graph wrappers reject a non-absolute `verificationMethod`, an unsupported `proofPurpose` or an invalid `xsd:dateTime` `created` with `VcError::InvalidProofOption` before canonicalizing, signing or resolving a DID (`ProofConfig::validate`).
+- **Proof options are validated first:** `sign`, `verify` and the graph wrappers reject a non-absolute `verificationMethod`, an unsupported `proofPurpose` or an invalid `xsd:dateTime` in `created` or `expires` with `VcError::InvalidProofOption` before canonicalizing, signing or resolving a DID (`ProofConfig::validate`).
 - **Breaking:** compact `proofPurpose` terms now hash as their VC v2 `@context` IRIs. Only `assertionMethod` proofs are unaffected; re-sign proofs made with the other four terms or an absolute-IRI purpose (no fallback).
 - **Breaking:** the proof configuration now hashes `created` as `dcterms:created` and `cryptosuite` as a `sec:cryptosuiteString` literal, matching the W3C test vectors. Re-sign proofs made with the earlier `sec:created` / plain-literal mapping (no fallback).
 

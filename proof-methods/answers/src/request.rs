@@ -12,6 +12,7 @@ const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 #[derive(Clone, Debug)]
 pub enum Key {
     Ed25519(Digest),
+    MlDsa44(Box<[u8; sparq_vc::mldsa::KEY_BYTES]>),
     /// P-256 issuer for ecdsa-sd-2023 only.
     P256([u8; 33]),
     P256Rdfc([u8; 33]),
@@ -24,6 +25,7 @@ pub enum Key {
 impl Key {
     pub fn suite(&self) -> &'static str {
         match self {
+            Self::MlDsa44(_) => sparq_vc::MLDSA44_RDFC_2024,
             Self::Ed25519(_) => sparq_vc::CRYPTOSUITE,
             Self::P256(_) => sd::SUITE,
             Self::P256Rdfc(_) => sparq_vc::ECDSA_RDFC_2019,
@@ -36,6 +38,7 @@ impl Key {
 
     fn multikey(&self) -> Outcome<String> {
         let (prefix, bytes): ([u8; 2], &[u8]) = match self {
+            Self::MlDsa44(pk) => return Ok(sparq_vc::did::mldsa44_multikey(pk)),
             Self::Ed25519(pk) | Self::Ed25519Merkle(pk) => ([0xed, 1], pk),
             Self::P256(pk) | Self::P256Rdfc(pk) => {
                 sparq_vc::ecdsa::compressed_p256_key(pk).map_err(|_| Rejection::Issuer)?;
@@ -204,7 +207,8 @@ impl Request {
             emit(&node, VCQ, "method", iri(m.iri)?);
             emit(&node, VCQ, "verificationKey", bytes(&m.verification_key));
             let params = serde_json::json!({"disclosure":m.disclosure,
-                "mode":m.mode, "parameters":m.parameters, "profile":m.profile, "suite":m.suite});
+                "mode":m.mode, "parameters":m.parameters, "profile":m.profile,
+                "resultKind":m.result_kind, "suite":m.suite});
             emit(
                 &node,
                 VCQ,

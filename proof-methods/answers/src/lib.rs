@@ -12,8 +12,8 @@ mod zkrdf;
 pub use circuit::Circuit;
 pub use disclosure::{
     FULL_DISCLOSURE as FullDisclosure, FULL_DISCLOSURE_ECDSA as FullDisclosureEcdsa,
-    SELECTIVE_DISCLOSURE as SelectiveDisclosure,
-    SELECTIVE_DISCLOSURE_BBS as SelectiveDisclosureBbs, sign_ed25519, sign_p256,
+    FULL_DISCLOSURE_MLDSA44 as FullDisclosureMlDsa44, SELECTIVE_DISCLOSURE as SelectiveDisclosure,
+    SELECTIVE_DISCLOSURE_BBS as SelectiveDisclosureBbs, sign_ed25519, sign_mldsa44, sign_p256,
 };
 pub use request::{IssuerKey, Key, Request};
 pub use sparq_proved_evaluator_model::authenticated_rdf::{
@@ -22,6 +22,7 @@ pub use sparq_proved_evaluator_model::authenticated_rdf::{
 pub use sparq_query_protocol::{
     Challenge32, ChallengeOutcome, ChallengeStore, ChallengeStoreError,
 };
+pub use sparq_zkrdf::ResultKind;
 pub use vm::ZkVm;
 pub use zkrdf::ZkRdf;
 
@@ -98,9 +99,20 @@ pub struct Declaration {
     pub verification_key: Vec<u8>,
     pub parameters: BTreeMap<&'static str, String>,
     pub profile: QueryProfile,
+    pub result_kind: ResultKind,
     pub suite: &'static str,
     pub mode: Mode,
     pub disclosure: Disclosure,
+}
+
+impl Declaration {
+    // Derive the flag from the disclosure already bound by the request digest.
+    fn is_open_world(&self) -> bool {
+        match self.disclosure {
+            Disclosure::MatchingStatements | Disclosure::MaskedStatements => true,
+            Disclosure::OnlyResult | Disclosure::Signatures | Disclosure::Credentials => false,
+        }
+    }
 }
 
 /// Each method reads only its credential suite. No private input is serialized by default.
@@ -108,6 +120,7 @@ pub struct Declaration {
 pub struct Wallet {
     pub ed25519: Vec<SignedCredential>,
     pub ecdsa: Vec<SignedCredential>,
+    pub mldsa44: Vec<SignedCredential>,
     pub merkle: Vec<SignedCredential>,
     pub bbs: Vec<sd::BaseCredential>,
     pub selective: Vec<sd::BaseCredential>,
@@ -136,6 +149,7 @@ pub struct AnswerPresentation {
     pub audience: String,
     pub mode: Mode,
     pub commitment: Digest,
+    pub result_kind: ResultKind,
     pub result: Answer,
     /// Multibase base64url, without padding.
     pub proof: String,
@@ -228,6 +242,9 @@ fn check_statement(
     if p.mode != declaration.mode || !request.modes.contains(&p.mode) {
         return Err(Rejection::Mode);
     }
+    if p.result_kind != declaration.result_kind {
+        return Err(Rejection::ResultForm);
+    }
     query::check(request, declaration, Some(&p.result))?;
     Ok(())
 }
@@ -261,6 +278,7 @@ pub fn prove(
         audience: request.audience.clone(),
         mode: declaration.mode,
         commitment: evidence.commitment,
+        result_kind: declaration.result_kind,
         result: evidence.result,
         proof: multibase(&evidence.proof),
     };
