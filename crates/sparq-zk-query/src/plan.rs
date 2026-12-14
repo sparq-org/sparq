@@ -244,6 +244,36 @@ impl EnvelopeFeatures {
     }
 }
 
+/// Issuer suite member the canonical program authenticates. The default
+/// Baby Jubjub member keeps its exact plan encoding and verification key; the
+/// other members are opt-in and change the plan hash.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IssuerSuite {
+    /// `schnorr-poseidon2-merkle-2026` with a Baby Jubjub holder signature.
+    #[default]
+    Schnorr,
+    /// `lms-poseidon2-merkle-2026`: hash-based issuer signature verified in
+    /// the proof, hash-preimage holder key.
+    HashBased,
+    /// `mldsa44-poseidon2-merkle-2026`: ML-DSA-44 issuer signature verified by
+    /// the verifier over a released message, hash-preimage holder key.
+    MlDsa44,
+}
+impl IssuerSuite {
+    /// Cryptosuite name, also the plan-encoding tag of an opt-in member.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Schnorr => "schnorr-poseidon2-merkle-2026",
+            Self::HashBased => sparq_merkle_suite::hbs::LMS_POSEIDON2_MERKLE_2026,
+            Self::MlDsa44 => sparq_merkle_suite::mldsa::MLDSA44_POSEIDON2_MERKLE_2026,
+        }
+    }
+    /// Members whose holder key is a hash preimage rather than a signing key.
+    pub fn post_quantum(self) -> bool {
+        self != Self::Schnorr
+    }
+}
+
 /// A plan is constructed only by lowering, with topologically ordered nodes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
@@ -251,6 +281,7 @@ pub struct Plan {
     pub(crate) capacity: Capacity,
     pub(crate) opening_profile: OpeningProfile,
     pub(crate) envelope_features: EnvelopeFeatures,
+    pub(crate) issuer_suite: IssuerSuite,
     pub(crate) credential_quad_bounds: Vec<u32>,
     pub(crate) nodes: Vec<Node>,
     pub(crate) parameters: Vec<Parameter>,
@@ -268,6 +299,15 @@ impl Plan {
     }
     pub fn envelope_features(&self) -> EnvelopeFeatures {
         self.envelope_features
+    }
+
+    /// Select an opt-in issuer suite member before deriving the plan hash or key.
+    pub fn with_issuer_suite(mut self, suite: IssuerSuite) -> Self {
+        self.issuer_suite = suite;
+        self
+    }
+    pub fn issuer_suite(&self) -> IssuerSuite {
+        self.issuer_suite
     }
 
     /// Choose opening bounds from the verifier's request, independently of witnesses.
@@ -422,6 +462,10 @@ impl Plan {
             w.0.extend(b"ecdsa-rdfc-2019");
             w.u32(bytes.document_bytes);
             w.u32(bytes.config_bytes);
+        }
+        if self.issuer_suite.post_quantum() {
+            // Absent for the default member, whose encoding is unchanged.
+            w.0.extend(self.issuer_suite.name().as_bytes());
         }
         w.u32(crate::credential::ISSUER_DEPTH);
         w.u8(self.envelope_features.mask());
