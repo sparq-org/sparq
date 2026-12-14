@@ -1,4 +1,7 @@
-//! TEE attestation: `urn:sparq:vcq:method:tee-attestation` v1, platform `aws-nitro`.
+//! TEE attestation: `urn:sparq:vcq:method:tee-attestation` v1, platforms
+//! `aws-nitro` (this page, [`verify`]) and `gcp-confidential-space`
+//! ([`confidential_space`]). Both run the same relation and bind the same
+//! statement digest and request nonce; they differ in who signs the evidence.
 //!
 //! The holder sends the request, its credentials and the commitment salt to a
 //! program running in an AWS Nitro Enclave. The program runs the same relation
@@ -34,6 +37,8 @@ use sparq_proved_evaluator_model::authenticated_rdf::{self as auth, Journal, Req
 
 pub use sparq_proved_evaluator_model::Rejected;
 
+pub mod confidential_space;
+pub mod http;
 pub mod nitro;
 pub mod protocol;
 
@@ -43,7 +48,8 @@ pub const METHOD_ID: &str = "urn:sparq:vcq:method:tee-attestation";
 pub const METHOD_VERSION: u32 = 1;
 /// Kind of evidence, as named in the answer specification.
 pub const EVIDENCE_KIND: &str = "attestation";
-/// The `parameters` platform this crate implements.
+/// The `parameters` platform [`verify`] implements; see
+/// [`confidential_space::PLATFORM`] for the other.
 pub const PLATFORM: &str = "aws-nitro";
 
 /// What a presentation states: the evaluation result and its input commitment.
@@ -55,13 +61,15 @@ pub type Statement = Journal;
 pub struct TeeProof {
     /// [`METHOD_VERSION`].
     pub version: u32,
-    /// [`PLATFORM`].
+    /// [`PLATFORM`] or [`confidential_space::PLATFORM`].
     pub platform: String,
-    /// The Nitro attestation document: a CBOR-encoded COSE_Sign1.
+    /// On `aws-nitro`, the Nitro attestation document: a CBOR-encoded
+    /// COSE_Sign1. On `gcp-confidential-space`, the compact JWT attestation
+    /// token, as ASCII bytes.
     pub attestation: Vec<u8>,
 }
 
-/// What the verifier accepts.
+/// What the `aws-nitro` verifier accepts.
 #[derive(Clone, Debug)]
 pub struct TrustPolicy {
     /// DER of the trust anchor; [`nitro::aws_root_g1`] for AWS.

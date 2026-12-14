@@ -16,7 +16,7 @@ outer audience, validity window, method offers and set of acceptable modes.
 | `disclosed` | `urn:sparq:vcq:method:disclosed-reevaluation` v1 | disclosed credentials |
 | `vole` (scripts, not a crate) | prototype for `urn:sparq:vcq:method:vole-designated-verifier` | zero-knowledge proof, interactive, designated verifier |
 | [`aggregate`](aggregate/README.md) | joint count, sum and comparison with signed commitments | publicly verifiable release, verdict or refusal |
-| `tee` | `urn:sparq:vcq:method:tee-attestation` v1, platform `aws-nitro` | attestation |
+| `tee` | `urn:sparq:vcq:method:tee-attestation` v1, platforms `aws-nitro` and `gcp-confidential-space` | attestation |
 
 `disclosed` runs the relation that the `risc0-authenticated-rdf` v5 guest
 proves (`zk/sparql-evaluator/model`, `authenticated_rdf::evaluate`) natively,
@@ -61,6 +61,47 @@ not the credentials. The evidence is publicly verifiable and transferable.
 Tests run the verifier against a test certificate authority of the same shape;
 `tee/nitro/run.sh` builds the enclave image and runs Q1–Q5 on an instance with
 Nitro Enclaves enabled. Only the hidden signature mode is supported.
+
+On platform `gcp-confidential-space` the same relation runs in the workload
+container of a Google Cloud Confidential Space VM (AMD SEV, or Intel TDX). The
+workload asks the Confidential Space launcher (`POST /v1/token` on
+`/run/container_launcher/teeserver.sock`) for a custom OIDC token whose
+`eat_nonce` claim holds two nonces: the lowercase hex of the statement digest,
+then the lowercase hex of the request nonce, the values Nitro carries in
+`user_data` and `nonce`. The proof is that JWT. The verifier needs no network:
+it checks the RS256 signature against Google's Confidential Space signing keys,
+which it supplies as a JSON Web Key Set (published at the `jwks_uri` of
+`https://confidentialcomputing.googleapis.com/.well-known/openid-configuration`),
+any other algorithm being refused; then the issuer, the audience, `exp`, `nbf`
+and `iat` with a freshness window, `swname` `CONFIDENTIAL_SPACE`, an accepted
+`hwmodel` (`GCP_AMD_SEV`, `GCP_AMD_SEV_ES` or `GCP_INTEL_TDX` by default),
+secure boot, `dbgstat` `disabled-since-boot` and the `STABLE` support attribute
+of a production image (the debug image is refused unless a test flag allows
+it), the container's `image_digest` against the approved digests (the
+counterpart of PCR0), and the two nonces. The token is signed by Google's
+attestation service, which checks the VM's AMD SEV or Intel TDX report and the
+measured boot of the Confidential Space image and the container it launches.
+The verifier therefore trusts the hardware vendor, Google's attestation service
+and its signing keys, and the measured image identified by its digest. As on
+Nitro, the evidence is transferable and the proof is not zero-knowledge in the
+cryptographic sense; RS256 is not a post-quantum signature. Tests run the
+verifier against tokens signed with locally generated RSA keys.
+
+The workload binary `sparq-vcq-tee-cs` (feature `confidential-space`) is also
+the measurement driver: it fetches the key set once over HTTPS, then for Q1–Q5
+over 1 and 4 credentials times evaluation, token fetch and verification
+separately and prints one line per query and credential count to the serial
+console. `tee/gcp/build-image.sh` assembles a single-layer OCI image (static
+musl binary, CA bundle, launch policy allowing log redirect) without a
+container daemon, pushes it to Artifact Registry and prints the image by
+digest, which is the approved image digest. `tee/gcp/run.sh` runs that image
+on one Confidential VM, which Compute Engine deletes after two hours at the
+latest, collects the result lines and deletes the VM:
+
+```sh
+proof-methods/tee/gcp/build-image.sh            # prints REGISTRY/REPOSITORY@sha256:...
+proof-methods/tee/gcp/run.sh REGISTRY/REPOSITORY@sha256:... 21
+```
 
 Research prototypes, not externally audited.
 
