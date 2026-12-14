@@ -1033,7 +1033,7 @@
     {
       "id": "corpus-reject-exists-optional",
       "status": "refused",
-      "reason": "EXISTS capture in OPTIONAL right operand is not yet supported by the query method"
+      "reason": "ACIR closed operator is not yet supported by the query method"
     },
     {
       "id": "corpus-reject-exists-values",
@@ -1144,6 +1144,151 @@
       "id": "corpus-path-alternative-aggregate-bag",
       "status": "admitted",
       "plan": "595883e23ff822dd60c027c765745c3377713ab624e81b26d98f6f3e08ff2bbc"
+    },
+    {
+      "id": "corpus-optional-exists-empty",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-optional-not-exists-empty",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-optional-exists-merged-conjunct",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-optional-not-exists-unbound",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-optional-exists-empty-right",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-exists-hidden-capture",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-not-exists-hidden-capture",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-exists-projected-capture",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-exists-optional-capture",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-exists-optional-capture-filtered-result",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-not-exists-optional-capture",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-exists-optional-projected-capture",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-exists-optional-condition-capture",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-exists-optional-left-capture",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-exists-hidden-capture-offset",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-exists-capture-limit-cardinality",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-not-exists-capture-nested-slice-cardinality",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-exists-capture-limit-observed",
+      "status": "refused",
+      "reason": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-not-exists-capture-offset-observed",
+      "status": "refused",
+      "reason": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-exists-capture-slice-before-distinct-offset",
+      "status": "refused",
+      "reason": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-exists-optional-slice-emptiness",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-exists-optional-slice-filtered",
+      "status": "refused",
+      "reason": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-exists-sliced-outer-capture",
+      "status": "refused",
+      "reason": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-exists-outer-optional-slice-independent",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-exists-optional-label-capture",
+      "status": "refused",
+      "reason": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-exists-aggregate-capture",
+      "status": "refused",
+      "reason": "SAMPLE/MIN/MAX with observable bindings in EXISTS is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-exists-hidden-capture-reduced-offset",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-exists-joined-group-key",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-exists-optional-condition-sliced-capture",
+      "status": "refused",
+      "reason": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
     }
   ]
 }

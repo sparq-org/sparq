@@ -391,6 +391,9 @@ pub struct LocalVocab<'dataset> {
     blank_nodes: Option<view::BlankNodes<'dataset>>,
     /// Remove substituted variables before domain-sensitive operators.
     substitute_exists_domains: bool,
+    /// A surrounding projection or OPTIONAL also governs nested tests,
+    /// even if this level has no bound captures to substitute.
+    substitute_nested_exists: bool,
 }
 
 impl<'dataset> LocalVocab<'dataset> {
