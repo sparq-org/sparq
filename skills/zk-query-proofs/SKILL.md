@@ -65,6 +65,13 @@ profile `local-struct-v1`, and defines a shared `ChallengeStore` contract that c
 original challenge once. It has no backend, interoperable wire encoding, transport, parser,
 hash or other cryptography, ships no production challenge store, proves no cryptographic claim,
 and registers no method. See [query-method contracts](references/query-method-contracts.md).
+Native provers can set `SPARQ_BB_PROVER` (unset by default) to a trusted
+[GPU bb binary](../../zk/gpu/README.md). This research-grade, externally unaudited
+option changes only proving. Keep pinned stock bb on PATH for key generation
+and verification. For existing artifacts use
+`CircuitProver::prove_witness_into(&acir, &witness_gz, &private_dir)`.
+Read `proof`, `public_inputs` and `vk` from that directory.
+
 The research-grade, externally unaudited [Noir query compiler contracts](references/query-method-contracts.md#noir-query-compiler)
 cover portable planning, canonical envelope policy, [issuer policy](references/query-method-contracts.md#issuer-policy)
 (`IssuerPolicy::Listed` by default, `TrustList` or `Open`), verifier-selected capacities,
