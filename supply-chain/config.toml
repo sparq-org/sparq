@@ -490,7 +490,7 @@ criteria = "safe-to-deploy"
 notes = "RustCrypto/dalek AEAD+X25519 stack pulled in by the opt-in, publish=false sparq-e2ee-ng crate (XChaCha20-Poly1305 + X25519 wrap); no trusted-import audit available upstream. [SONNET-4.6]"
 
 [[exemptions.chrono]]
-version = "0.4.45"
+version = "0.4.46"
 criteria = "safe-to-deploy"
 
 [[exemptions.ciborium]]
@@ -1181,7 +1181,7 @@ version = "0.27.9"
 criteria = "safe-to-deploy"
 
 [[exemptions.hyper-util]]
-version = "0.1.21"
+version = "0.1.22"
 criteria = "safe-to-deploy"
 
 [[exemptions.i_float]]
@@ -2220,7 +2220,7 @@ version = "1.1.4"
 criteria = "safe-to-run"
 
 [[exemptions.rustls]]
-version = "0.23.48"
+version = "0.23.49"
 criteria = "safe-to-deploy"
 notes = "TLS dependency of the native HTTP stack. This exemption covers the locked release only."
 
