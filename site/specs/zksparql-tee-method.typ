@@ -1231,7 +1231,8 @@ request structure\; none covers the operations on the documents of
 #issue(6)[
   Completeness in the sense of #mreq("VCQ-STM-2") is open, and the argument above has no
   review. The premises T1 to T5 are outside the list of that requirement. T1 and T2 assume
-  that the holder's local evaluator and an enclave are available for each run and that the platform produces documents
+  that the holder can complete local evaluation in step 8 of Create, that an enclave is
+  available for each call of `Run`, and that the platform produces documents
   within the profile of N1 to N4 and of the conditions of `Chain` that are independent of
   time\; a genuine document outside that profile, such as one with a critical extension
   that C5 refuses in a certificate of its path, would fail at both parties. For T3 to T5,
