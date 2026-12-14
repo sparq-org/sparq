@@ -635,8 +635,13 @@ supported bucket for every node within the public ceiling. The plan hash commits
 each choice and the shared interpreter checks every table. Read
 `nodes()[i].output.capacity` for intermediate tables; the refined
 `capacity().rows_per_table` selects the public result ABI. EXISTS capture slots
-must match the left table's bucket. These choices come from the receiver's stored
-profile, independently of private cardinalities.
+must match the left table's bucket. To select limits for EXISTS and NOT EXISTS,
+use `plan_closed::exists_row_bounds(&plan, outer, body)` and set the request
+ceiling to `outer.max(body)`. Larger limits preserve the compiled buckets of
+capture inputs, including those inside nested bodies. Passing an explicitly
+mismatched input bucket to `with_row_bounds` returns a capacity error.
+These choices come from the receiver's stored profile, independently of
+private cardinalities.
 
 Refinement emits `ClosedOperator::Join` for wide joins. Its supplied-cell fixture
 uses `witness_closed::operator_prover_toml`, which includes private inverse maps
@@ -676,9 +681,10 @@ merge. Each left occurrence with no passing merge survives once, with any
 right-only variables unbound. For a plain basic graph pattern in the default
 graph, a semi-join can avoid building a capture for every pair of slots.
 Unbound shared variables remain free to match. Scoped subqueries keep the
-active graph for the condition and its EXISTS body. REDUCED uses DISTINCT
-after projection to make duplicate elimination deterministic. Before that
-step, each VALUES occurrence counts separately. When the full expansion
+active graph for the condition and its EXISTS body. A terminal SELECT REDUCED
+uses DISTINCT at release. Below other operators REDUCED keeps all projected
+occurrences, so OFFSET and COUNT see the same multiplicity as in the engine.
+DISTINCT removes duplicates before those consumers. When the full expansion
 would exceed the node budget, public VALUES counts can bound the number
 of captures in GRAPH. Oversized plans refuse with `plan structure`.
 Nested ORDER BY refuses with `ORDER BY`.
@@ -691,10 +697,45 @@ Boolean. Unsupported value computations such as `BIND(?x + 1 AS ?n)` refuse.
 Each candidate table, body and combined output must fit. Keep the unrolled
 left input's row bucket fixed when using
 `with_row_bounds`. An EXISTS used as a value operand remains unsupported.
-For both EXISTS and NOT EXISTS, `EXISTS capture hidden by subquery projection`
-refuses a subquery that uses an outer variable without projecting it. `EXISTS
-capture in OPTIONAL right operand` refuses references to an enclosing EXISTS
-mapping in an OPTIONAL right operand or its lifted condition.
+
+For EXISTS and NOT EXISTS, bound outer terms constrain subquery inputs even
+when the SELECT omits their variables. OPTIONAL evaluates both operands with
+the same capture and keeps an unmatched left row when the right has no
+compatible solution satisfying its condition. Unbound outer cells leave their
+variables free to match. Dependent nested tests inherit the captures on both
+sides of MINUS, including terms first bound by a local match after an outer
+`UNDEF` or unmatched OPTIONAL.
+
+The planner rejects `SAMPLE/MIN/MAX with observable bindings in EXISTS` when
+these aggregates can supply a capture, including through aliases. SAMPLE can
+select any member. MIN and MAX can tie on distinct RDF terms such as `1` and
+`1.0`. The engine can keep the first term while the circuit uses canonical
+term order. Admission checks the query structure without assuming that private
+inputs have no ties. COUNT can still supply a capture. A join can use the
+group key and return a separate MAX when only the key feeds EXISTS. Using
+the aggregate as a shared join key, a filter input or a capture makes the
+choice observable.
+
+Unordered `LIMIT` and `OFFSET` inside EXISTS and NOT EXISTS are admitted when the
+planner can establish that the consumer needs only emptiness or row count, such
+as a slice directly under the boolean test. Admission refuses `LIMIT/OFFSET with
+observable bindings in EXISTS` when a later operation can inspect which rows
+survive. This includes a slice supplying captured bindings to a correlated
+FILTER, BIND or OPTIONAL condition, even when the body hides those variables
+with SELECT. An EXISTS condition in OPTIONAL can capture either input.
+Its reads count alongside captures needed by later expressions.
+On the input side, an OPTIONAL with a right subquery limited to one row
+preserves each left row exactly once. The planner permits that slice when the
+right side supplies none of the required bindings. For example, an issuer
+from the left can feed EXISTS while the right supplies an unrelated label.
+Capturing the label itself still triggers the refusal.
+
+Inside a body, filters, inner joins and variable GRAPH selectors consume
+bindings. When only emptiness matters, either OPTIONAL operand may be sliced
+because every left row survives. A later filter, join or OFFSET can observe
+the matches. DISTINCT also consumes bindings when its row count feeds OFFSET.
+`LIMIT 0` always produces the empty table.
+
 Lexical openings remain profile-bounded. These operator interfaces are research
 grade and not externally audited; full target execution and proof evidence remain
 required for a whole-method claim.

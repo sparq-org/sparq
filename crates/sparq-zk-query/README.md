@@ -14,7 +14,7 @@ bound-check selection, the generation mode and expression constant datatype clas
 Rows sort lexicographically by term encoding in schema order. Core SCAN uses private `target[D]` and
 `source[R]` indices to check completeness, uniqueness and the first matching source payload.
 Repeated variables match by RDF term identity and keep the first position's payload.
-Default scans mask reserved issuer slots. Closed graph scans match graph terms. Subqueries keep the active graph and implement REDUCED as DISTINCT.
+Default scans mask reserved issuer slots. Closed graph scans match graph terms. Subqueries keep the active graph. REDUCED preserves duplicates below other operators and uses DISTINCT at terminal release.
 Joins consume one output occurrence per compatible pair. FILTER checks its complete stable subsequence by destination rank. Leading projections preserve row order.
 `Answer::encode_for_plan` checks uniqueness, engine term order with canonical ties and computed columns.
 Use `Trace::witness_result` for [proved columns](../../research/zk-minimal-disclosure.md) and `driver::release_vocabulary(&credentials, &result_terms)?` for `Answer::release`.
@@ -25,15 +25,14 @@ Equality promotes numbers and compares language strings by text and tag. Well-ty
 For two distinct literal terms, an ill-typed literal or an unsupported datatype causes an expression error. The engine still reports errors for some plain-string comparisons with numbers, dates or booleans.
 [Arithmetic filters](../../skills/zk-query-proofs/references/query-method-contracts.md#closed-graph-fixtures) accept exact XSD integer subtypes in public parameters. Private reads require a supported datatype and lexical length unless the entire cell matches a public parameter. Out-of-range values refuse.
 
-Present credentials in holder order. Both compilers reject repeated signed messages with `Error::DuplicateCredential`.
-The circuits check each active pair and the verifier checks revealed messages. Distinct issuances may contain identical claims.
-The default graph merges claims. Each credential gets a request-scoped named graph. `GRAPH ?g` also includes
-`<https://w3id.org/sparq/vcq#verifiedIssuers>`, which holds the derived `vcq:verifiedIssuer` assertions.
+Present credentials in holder order. Both compilers reject repeated signed messages with `Error::DuplicateCredential`; the circuits check each active pair and the verifier checks revealed messages. Distinct issuances may contain identical claims.
+The default graph merges claims. `GRAPH ?g` ranges over request-scoped credential graphs and the reserved `<https://w3id.org/sparq/vcq#verifiedIssuers>` graph of issuer assertions.
 
-Property paths use the active graph for every step and zero-length seed.
+EXISTS and NOT EXISTS carry captures through projection and OPTIONAL into nested tests. The planner refuses observable unordered slices and SAMPLE/MIN/MAX captures. A join can use a group key while returning an unrelated MAX. COUNT and unrelated OPTIONAL labels with LIMIT 1 remain available.
+
+Property paths use the active graph for every step. Zero-length matches use its subjects and objects or an explicit endpoint term.
 Sequences and alternatives preserve route multiplicity. Sequence midpoints are local to the join.
 Nonempty negated property sets deduplicate endpoint pairs per direction and follow SCAN's payload rule. `+`, `*` and `?` return distinct pairs.
-Zero-length matches use subjects and objects of the active graph or an explicit endpoint term.
 The complete reachability table must fit even when the released answer is smaller.
 See the [property path profile](../../skills/zk-query-proofs/references/query-method-contracts.md#property-paths) for capacity and composition limits.
 

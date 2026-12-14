@@ -60,6 +60,11 @@ pub fn lower(query: &str, bounds: Bounds) -> Result<Plan, Error> {
     let mut disclosure = crate::disclosure::Disclosure::default();
     if form == ResultForm::Select {
         disclosure.order = crate::disclosure::order(&mut pattern)?;
+        // Only terminal REDUCED chooses set equality at release. Elsewhere
+        // retain every occurrence for OFFSET and aggregates, as the engine does.
+        if let GraphPattern::Reduced { inner } = pattern {
+            pattern = GraphPattern::Distinct { inner };
+        }
     }
     let mut builder = Builder {
         plan: Plan {
@@ -193,7 +198,8 @@ impl Builder {
                     .collect();
                 self.push(Operator::Project(input), schema)
             }
-            G::Distinct { inner } | G::Reduced { inner } => {
+            G::Reduced { inner } => self.pattern(inner, outer),
+            G::Distinct { inner } => {
                 let input = self.pattern(inner, outer)?;
                 self.push(Operator::Distinct(input), self.schema(input))
             }
