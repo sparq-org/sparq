@@ -658,8 +658,8 @@ circuit reads from a credential.
 
 Table 7: capacities of the opening profiles. In every profile a datatype IRI has the
 capacity 41, a literal that is read as a value 32, a creation time 32 and a language tag 1.
-Under `indexed` and `indexed-presence`, an `xsd:string` literal that is read as a value has
-the object capacity.
+Under `indexed` and `indexed-presence`, a literal of an opened quad that is read as a value
+has the object capacity.
 
 === Generator release and plan hash <sec-circ-backends>
 
@@ -1115,12 +1115,12 @@ conditions stay as they are.
 C5 meets #mrk("MRK-35") by admitting one credential of each issuer. For a plan that opens
 scans, `Prove` #strong[MUST] refuse when two credentials have one issuer, and when a
 literal of an opened quad that an ordinary filter reads as a value is outside the classes
-that the circuit reads as values. Those are the `xsd:string` literals with a lexical form
-of at most the object capacity of Table 7, and the literals whose comparison key has the
-class `0x01`, `0x03`, `0x05` or `0x08` #cite("ZK-MERKLE-CRYPTOSUITE") with a lexical form
-of at most 32 bytes. These cases belong to the closed list of #rref("CIRC-6"). A selector
-reads the literals of a run and of its neighbours through the key check over the object
-capacity of Table 7. For such a plan, step 3
+that the circuit reads as values: the `xsd:string` literals and the literals whose
+comparison key has the class `0x01`, `0x03`, `0x05` or `0x08`
+#cite("ZK-MERKLE-CRYPTOSUITE"), each with a lexical form of at most the object capacity
+of Table 7. These cases belong to the closed list of #rref("CIRC-6"). A selector that
+fixes an object or carries an interval reads the literals of a run and of its neighbours
+through the key check (#mrk("MRK-55")), over the same capacity. For such a plan, step 3
 of `Prove` evaluates the plan over the opened tables for the cases of #rref("CIRC-6") and
 the table limits, and over the input dataset of all quads for the answer. C4 with
 #mrk("MRK-58") gives steps 4 to 6 of Convert Payload on the issuer's word (A6,
