@@ -104,7 +104,7 @@ pub(crate) fn verify(
     if let Some(rows) = &policy.table_row_bounds {
         report["tableRowBounds"] = json!(rows);
     }
-    let accepted = json!({"verified":true,"released":AnswerWire::from_answer(&input.presentation.result.answer()?),
+    let accepted = json!({"verified":true,"released":AnswerWire::from_answer(&input.presentation.result.answer()?)?,
         "report":report});
     request::freshness(&request, clock()?)?;
     consume_challenge(store, request.stored()).map_err(err)?;

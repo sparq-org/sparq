@@ -150,6 +150,35 @@ fn signed_string_uses_the_shared_equality_rule() {
 }
 
 #[test]
+fn construct_releases_the_signed_literal_and_renders_its_blank_label() {
+    let (credential, member) = vector();
+    let credentials = [credential];
+    let set = canonical_set_root(&[member.digest().unwrap()]).unwrap();
+    let mut envelope = EnvelopeInputs::issuer_only(set.root);
+    envelope.issuer_depth = set.depth;
+    let query = QUERY.replace("ASK", "CONSTRUCT { _:n <urn:school> ?school } WHERE");
+    let plan = lower(&query, BOUNDS)
+        .unwrap()
+        .with_opening_profile(OpeningProfile::EcdsaRdfc2019(BYTES));
+    let data = open(&plan, &set.members, &credentials, [3; 32]).unwrap();
+    let dataset = assemble_dataset(&data.cells, &data.issuers, [7; 32]).unwrap();
+    let mut trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+    let answer = trace
+        .release(&plan, &data.vocabulary, &SuiteEncoder)
+        .unwrap();
+    assert_eq!(
+        answer,
+        crate::answer::Answer::Construct {
+            ntriples: "_:c14n0 <urn:school> \"The School of Examples\" .\n".into()
+        }
+    );
+    assert_eq!(answer.encode_for_plan(&plan).unwrap(), trace.result);
+    let input =
+        witness::render_ecdsa(&plan, &data, &trace, [7; 32], [3; 32], &envelope, None).unwrap();
+    assert!(input.contains("graph_labels = [[1, 0], [0, 0]]"));
+}
+
+#[test]
 fn exact_slot_limit_applies_inside_a_larger_bucket() {
     let (c, member) = vector();
     let limits = plan(BYTES).with_credential_quad_bounds(&[7]).unwrap();

@@ -7,17 +7,22 @@ use spargebra::{
     term::{NamedNodePattern, TermPattern, TriplePattern},
 };
 
+pub(crate) fn parse(query: &str) -> Outcome<Query> {
+    let query = SparqlParser::new()
+        .parse_query(query)
+        .map_err(|_| Rejection::UnsupportedQuery)?;
+    if query.dataset().is_some() || !matches!(query, Query::Ask { .. } | Query::Select { .. }) {
+        return Err(Rejection::UnsupportedQuery);
+    }
+    Ok(query)
+}
+
 pub(crate) fn check(
     req: &Request,
     method: &Declaration,
     result: Option<&Answer>,
 ) -> Outcome<Vec<TriplePattern>> {
-    let query = SparqlParser::new()
-        .parse_query(&req.query)
-        .map_err(|_| Rejection::UnsupportedQuery)?;
-    if query.dataset().is_some() {
-        return Err(Rejection::UnsupportedQuery);
-    }
+    let query = parse(&req.query)?;
     let pattern = admitted_pattern(method, &query)?;
     let mut patterns = Vec::new();
     collect(pattern, method, &mut patterns)?;

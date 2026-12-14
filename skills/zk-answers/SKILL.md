@@ -19,7 +19,10 @@ cargo run --locked --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers 
 See [the lender fixture](../../proof-methods/answers/examples/answers/scenario.rs)
 for issuer setup, synthetic data, a query-specific circuit key, and a test store.
 The example accepts positional paths to the CRS directory, local receipt helper
-and approved guest pin in that order. See the crate README for the toolchains.
+and approved guest pin in that order. Check the [demo pin](../../zk/sparql-evaluator/fixtures/answers-authrdf-pin.json)
+against the approved V5 export after changes to the shared graph encoder,
+including Appendix A escaping. Earlier receipts remain tied to their original
+images. See the crate README for the toolchains.
 
 ## Use the common verifier
 
@@ -86,6 +89,8 @@ evidence hooks on the trait alone do not implement the protocol checks.
   `Key::Ed25519Merkle` and `Wallet::merkle`. Issue with
   `sparq_proved_evaluator_model::merkle_suite::issue` and a fresh tree salt.
 - `Circuit::prepare` takes a compiler, query, bounds and hidden or revealed mode.
+  Use SELECT or ASK. This adapter returns `Rejection::UnsupportedQuery` for
+  CONSTRUCT before compiling a key.
   Put Poseidon2 Merkle credentials in `Wallet::circuit`. For the research-grade,
   externally unaudited P-256 opening, use `Circuit::prepare_ecdsa` with the same
   arguments plus `EcdsaBounds`. Use the same `Wallet::ecdsa` credentials and
