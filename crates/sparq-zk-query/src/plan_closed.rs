@@ -426,7 +426,25 @@ impl ClosedOperator {
     }
 }
 impl Predicate {
-    fn inputs(&self, ids: &mut Vec<NodeId>) {
+    /// Include identity-only operands. Reads of other tables are tracked by inputs().
+    pub(crate) fn visit_variables(&self, visit: &mut impl FnMut(Var)) {
+        match self {
+            Self::Expression(e) => e.visit_variables(visit),
+            Self::Arithmetic(e) => {
+                e.left.visit_variables(visit);
+                e.right.visit_variables(visit);
+            }
+            Self::Membership { variable, .. } => visit(*variable),
+            Self::Not(a) => a.visit_variables(visit),
+            Self::And(a, b) | Self::Or(a, b) => {
+                a.visit_variables(visit);
+                b.visit_variables(visit);
+            }
+            Self::Exists(_) | Self::SemiJoin(_) => (),
+        }
+    }
+
+    pub(crate) fn inputs(&self, ids: &mut Vec<NodeId>) {
         match self {
             Self::Expression(_) | Self::Arithmetic(_) | Self::Membership { .. } => (),
             Self::Exists(rights) => ids.extend(rights),
@@ -579,14 +597,17 @@ impl Writer<'_> {
     }
 }
 
-/// Per-node row limits from two public numbers: `body` for every table of an
-/// EXISTS or NOT EXISTS body and `outer` for every other table. Pass the result
-/// to [`with_row_bounds`] with `max(outer, body)` as the request ceiling.
+/// Use `body` for tables in EXISTS and NOT EXISTS bodies and `outer` elsewhere.
+/// A larger limit preserves the compiled bucket of a capture input. A smaller
+/// limit that would invalidate the captures is rejected by [`with_row_bounds`].
+/// Pass the result to [`with_row_bounds`] with `max(outer, body)` as the ceiling.
 pub fn exists_row_bounds(plan: &crate::plan::Plan, outer: u32, body: u32) -> Vec<u32> {
+    use crate::plan::Operator;
+
     let mut rows = vec![outer; plan.nodes.len()];
     let mut stack = vec![];
     for node in &plan.nodes {
-        if let crate::plan::Operator::Closed(
+        if let Operator::Closed(
             ClosedOperator::Filter { predicate, .. }
             | ClosedOperator::BindBoolean { predicate, .. },
         ) = &node.operator
@@ -603,9 +624,17 @@ pub fn exists_row_bounds(plan: &crate::plan::Plan, outer: u32, body: u32) -> Vec
         // A captured outer row belongs to the outer side.
         if !matches!(
             plan.nodes[id].operator,
-            crate::plan::Operator::Closed(ClosedOperator::Capture { .. })
+            Operator::Closed(ClosedOperator::Capture { .. })
         ) {
             stack.extend(plan.nodes[id].operator.inputs());
+        }
+    }
+    // Resolve both limits first. A nested capture can read a body table,
+    // and widening its input would require another branch for each new slot.
+    for node in &plan.nodes {
+        if let Operator::Closed(ClosedOperator::Capture { input, .. }) = node.operator {
+            let input = input as usize;
+            rows[input] = rows[input].min(plan.nodes[input].output.capacity);
         }
     }
     rows
@@ -620,7 +649,7 @@ pub fn with_row_bounds(
     bounds: crate::capacity::Bounds,
     rows: &[u32],
 ) -> Result<crate::plan::Plan, crate::Error> {
-    use crate::{capacity::Bounds, Error};
+    use crate::{capacity::Bounds, plan::Operator, Error};
     if bounds.credentials != plan.bounds.credentials
         || bounds.quads_per_credential != plan.bounds.quads_per_credential
         || rows.len() != plan.nodes.len()
@@ -629,6 +658,23 @@ pub fn with_row_bounds(
         return Err(Error::Capacity("per-table row bounds".into()));
     }
     let capacity = bounds.capacity()?;
+    // An OPTIONAL with an existence condition has one fallback branch per
+    // original left slot. Resizing that input requires lowering it again.
+    for node in &plan.nodes {
+        let Operator::Closed(ClosedOperator::LeftJoin { left, .. }) = node.operator else {
+            continue;
+        };
+        let Operator::Closed(ClosedOperator::Capture { input, .. }) =
+            plan.nodes[left as usize].operator
+        else {
+            continue;
+        };
+        if rows[input as usize] != plan.nodes[input as usize].output.capacity {
+            return Err(Error::Capacity(
+                "OPTIONAL row bucket requires matching capture skeleton".into(),
+            ));
+        }
+    }
     for (node, &r) in plan.nodes.iter_mut().zip(rows) {
         let rounded = Bounds {
             rows_per_table: r,

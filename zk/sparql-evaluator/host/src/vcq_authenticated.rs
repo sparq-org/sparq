@@ -19,16 +19,16 @@
 //! # What the relation checks
 //!
 //! Each private credential is a pair of N-Quads inputs (unsecured document and
-//! proof configuration without `proofValue`) plus 64 raw Ed25519 signature
+//! proof configuration without `proofValue`) plus raw Ed25519 or ML-DSA-44 signature
 //! bytes. Inside the pinned V5 guest, per credential and within fixed bounds,
 //! the relation parses both inputs (default graph only), canonicalizes each with
 //! bounded RDFC-1.0/SHA-256 and reads every check from those canonical bytes:
-//! one `DataIntegrityProof` node whose typed `cryptosuite` is `eddsa-rdfc-2022`,
+//! one `DataIntegrityProof` node whose typed `cryptosuite` is `eddsa-rdfc-2022` or `mldsa44-rdfc-2024`,
 //! one IRI `verificationMethod`, `proofPurpose assertionMethod`, and at most one
 //! `created` in a restricted whole-second UTC profile (never compared with a
 //! clock). The verification method must appear in the verifier's table and the
 //! document's single issuer must equal that entry's pinned issuer. Strict
-//! Ed25519 is then verified over `SHA-256(canonical config) ||
+//! Ed25519 or ML-DSA-44 is then verified over `SHA-256(canonical config) ||
 //! SHA-256(canonical document)`. The hashed canonical documents are unioned
 //! into one default graph with per-credential blank-node scopes, and the V3
 //! query is evaluated over that union. See
@@ -48,7 +48,7 @@
 //! `GraphRdfc10` (CONSTRUCT only), each under `VerifierAgreedAnchor` and
 //! `HolderDeclared`. Every tuple is `ExactBounded`, query profile
 //! ([`QUERY_DIALECT`], [`QUERY_FRAGMENT`]), `UnionDefaultGraph` assembly, source
-//! evidence `IssuerAuthenticated` with suite [`SUITE`], status `NotRequested`,
+//! evidence `IssuerAuthenticated` with suite [`SUITE`] or [`MLDSA_SUITE`], status `NotRequested`,
 //! holder `BearerAccepted`, mapping [`MAPPING_PROFILE`] and linking
 //! [`LINKING_PROFILE`]. Authenticity, mapping, linking and query are enforced
 //! by the guest relation [`RELATION`]. The anchor comparison is the public host
@@ -119,6 +119,7 @@
 //! [`QUERY_DIALECT`]: crate::vcq_authenticated::QUERY_DIALECT
 //! [`QUERY_FRAGMENT`]: crate::vcq_authenticated::QUERY_FRAGMENT
 //! [`SUITE`]: crate::vcq_authenticated::SUITE
+//! [`MLDSA_SUITE`]: crate::vcq_authenticated::MLDSA_SUITE
 //! [`MAPPING_PROFILE`]: crate::vcq_authenticated::MAPPING_PROFILE
 //! [`LINKING_PROFILE`]: crate::vcq_authenticated::LINKING_PROFILE
 //! [`RELATION`]: crate::vcq_authenticated::RELATION
@@ -178,6 +179,8 @@ pub const QUERY_DIALECT: &str = crate::vcq::QUERY_DIALECT;
 pub const QUERY_FRAGMENT: &str = crate::vcq::QUERY_FRAGMENT;
 /// Authenticity suite: the bounded canonical RDF profile of `eddsa-rdfc-2022`.
 pub const SUITE: &str = "urn:sparq:vcq:suite:di-eddsa-rdfc-2022:v5-bounded-canonical-rdf";
+/// ML-DSA-44 authenticity suite for the same bounded RDF profile.
+pub const MLDSA_SUITE: &str = "urn:sparq:vcq:suite:di-mldsa44-rdfc-2024:v5-bounded-canonical-rdf";
 /// Mapping profile: hashed canonical documents in one default-graph union.
 ///
 /// Blank nodes are scoped per credential; literal lexical forms are unchanged.
@@ -221,11 +224,14 @@ const POLICY_INVALID: &str = "vcq-authrdf-policy-invalid";
 fn profile_ids(policy: &Policy) -> (&'static str, &'static str) {
     let suite = match policy.cryptosuite {
         Cryptosuite::EddsaRdfc2022 => SUITE,
+        Cryptosuite::Mldsa44Rdfc2024 => MLDSA_SUITE,
+        Cryptosuite::EcdsaRdfc2019 => "urn:sparq:vcq:suite:di-ecdsa-rdfc-2019:unsupported",
         // Never offered: `policy_digest_at` rejects it first.
         Cryptosuite::EddsaSha256Merkle2026 => "urn:sparq:vcq:suite:di-eddsa-sha256-merkle-2026:unsupported",
     };
     let mapping = match policy.mapping {
         Mapping::ScopedCanonicalUnion => MAPPING_PROFILE,
+        Mapping::VerifiedIssuerGraphs => "urn:sparq:vcq:map:verified-issuer-graphs:unsupported",
     };
     (suite, mapping)
 }
@@ -242,9 +248,13 @@ fn sentinel_request(policy: &Policy) -> auth::Request {
 
 fn policy_digest_at(policy: &Policy, phase: Phase) -> Result<[u8; 32], ProtocolError> {
     // This adapter verifies no presented signature, so only hidden mode is offered,
-    // and it exposes only the `eddsa-rdfc-2022` suite identifiers.
+    // with the original default graph assembly.
     if policy.signature_mode != auth::SignatureMode::Hidden
-        || policy.cryptosuite != Cryptosuite::EddsaRdfc2022
+        || !matches!(
+            policy.cryptosuite,
+            Cryptosuite::EddsaRdfc2022 | Cryptosuite::Mldsa44Rdfc2024
+        )
+        || policy.mapping != Mapping::ScopedCanonicalUnion
     {
         return Err(invalid(phase, POLICY_INVALID));
     }
@@ -284,9 +294,9 @@ fn parameter_digest_at(policy: &Policy, phase: Phase) -> Result<[u8; 32], Protoc
         MAX_QUERY_BYTES,
         auth::MAX_CREDENTIALS,
         auth::MAX_AUTHORIZED_KEYS,
-        auth::MAX_IRI_BYTES,
+        policy.cryptosuite.iri_bytes(),
         auth::MAX_DOCUMENT_BYTES,
-        auth::MAX_PROOF_CONFIG_BYTES,
+        policy.cryptosuite.config_bytes(),
         auth::MAX_TOTAL_BYTES,
         auth::MAX_DOCUMENT_QUADS,
         auth::MAX_PROOF_CONFIG_QUADS,
@@ -304,11 +314,11 @@ fn parameter_digest_at(policy: &Policy, phase: Phase) -> Result<[u8; 32], Protoc
 /// Digest of the verifier policy, profile identifiers and fixed capacities.
 ///
 /// SHA-256 over [`PARAMETER_DOMAIN`]; the method version as big-endian `u32`;
-/// [`policy_digest`]; the [`SUITE`], [`MAPPING_PROFILE`], [`LINKING_PROFILE`]
+/// [`policy_digest`]; the chosen [`SUITE`] or [`MLDSA_SUITE`], [`MAPPING_PROFILE`], [`LINKING_PROFILE`]
 /// and [`RELATION`] identifiers, each as a big-endian `u64` length and bytes;
 /// then as big-endian `u64` the query byte bound and the V5 model bounds
-/// `MAX_CREDENTIALS`, `MAX_AUTHORIZED_KEYS`, `MAX_IRI_BYTES`,
-/// `MAX_DOCUMENT_BYTES`, `MAX_PROOF_CONFIG_BYTES`, `MAX_TOTAL_BYTES`,
+/// `MAX_CREDENTIALS`, `MAX_AUTHORIZED_KEYS`, the suite IRI limit,
+/// `MAX_DOCUMENT_BYTES`, the suite proof configuration limit, `MAX_TOTAL_BYTES`,
 /// `MAX_DOCUMENT_QUADS`, `MAX_PROOF_CONFIG_QUADS`, `MAX_TOTAL_QUADS` and
 /// `MAX_WITNESS_BYTES`; and last, as big-endian `u32`, the released-row and
 /// presentation-byte ceilings.
@@ -338,7 +348,7 @@ pub fn descriptor(pin: &ArtifactPin, policy: &Policy) -> Result<MethodDescriptor
     )
 }
 
-fn capabilities(descriptor: MethodDescriptor) -> Result<Capabilities, ProtocolError> {
+fn capabilities(descriptor: MethodDescriptor, suite: &str) -> Result<Capabilities, ProtocolError> {
     let id = Identifier::new;
     let profile = QueryProfile {
         dialect: id(QUERY_DIALECT)?,
@@ -368,7 +378,7 @@ fn capabilities(descriptor: MethodDescriptor) -> Result<Capabilities, ProtocolEr
                 status: StatusPolicy::NotRequested,
                 holder: HolderPolicy::BearerAccepted,
                 assembly: DatasetAssembly::UnionDefaultGraph,
-                suite: Some(id(SUITE)?),
+                suite: Some(id(suite)?),
                 mapping: id(MAPPING_PROFILE)?,
                 linking: vec![id(LINKING_PROFILE)?],
                 enforcement: Enforcement {
@@ -577,11 +587,12 @@ impl Risc0AuthenticatedRdfV5 {
             .authorization
             .sort_by(|a, b| a.verification_method.cmp(&b.verification_method));
         let descriptor = descriptor(pin, &policy)?;
+        let (suite, _) = profile_ids(&policy);
         Ok(Self {
             guest,
             policy,
             descriptor_digest: descriptor_digest(&descriptor),
-            capabilities: capabilities(descriptor)?,
+            capabilities: capabilities(descriptor, suite)?,
             r0vm: None,
             audience: None,
             clock: system_unix_seconds,
@@ -844,7 +855,7 @@ mod tests {
         Policy::new(vec![auth::AuthorizedKey {
             issuer: ISSUER.to_owned(),
             verification_method: METHOD.to_owned(),
-            public_key: key(),
+            public_key: key().to_vec(),
         }])
     }
 
@@ -861,7 +872,7 @@ mod tests {
             image_id: [1; 8],
         };
         let descriptor = descriptor(&pin, &policy()).unwrap();
-        let capabilities = capabilities(descriptor.clone()).unwrap();
+        let capabilities = capabilities(descriptor.clone(), SUITE).unwrap();
         let requirements = QueryRequirements::new(RequirementsSpec {
             contract,
             mode: EvaluationMode::ExactBounded,
@@ -911,7 +922,7 @@ mod tests {
             let (request, admission) = setup(
                 ResultContract::AskBoolean, QueryForm::Ask, query, ScopeAuthority::HolderDeclared, 4,
             );
-            let capabilities = capabilities(admission.descriptor().clone()).unwrap();
+            let capabilities = capabilities(admission.descriptor().clone(), SUITE).unwrap();
             for phase in [Phase::Prepare, Phase::Verify] {
                 let expected = fail(BackendFailure::Unsupported, phase, "vcq-authrdf-graph-unsupported");
                 assert_eq!(
@@ -946,6 +957,7 @@ mod tests {
         result: v3::CanonicalResult,
     ) -> auth::Journal {
         auth::Journal {
+            cryptosuite: "eddsa-rdfc-2022".into(),
             version: auth::VERSION,
             request_digest: [7; 32],
             dataset_commitment: commitment,

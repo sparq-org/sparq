@@ -388,7 +388,7 @@ LEDGER_EXCLUSIONS: dict[str, str] = {
 # Exact allow-annotation ratchet: file -> number of annotations. Each annotation is
 # scoped to its own line (or the line below it), never to the file.
 ALLOW_RATCHET: dict[str, int] = {
-    "crates/sparq-zk-compose/src/driver.rs": 9,
+    "crates/sparq-zk-compose/src/driver.rs": 11,
     "crates/sparq-zk-compose/src/result.rs": 3,
     "crates/sparq-zk-compose/src/result/proof_bindings.rs": 1,
     "crates/sparq-zk-compose/src/result/signed.rs": 2,
@@ -1901,13 +1901,24 @@ def check_query_workflow(root: Path, doc: dict) -> list[Finding]:
             findings.append(Finding(jid, "D", "query ledger must be set literally at job level"))
         steps = job.get("steps") or []
         required = {
-            "Check query execution profiles": "python3 scripts/tests/test_zk_query_ci.py",
-            f"Run {profile} query profile": f"python3 scripts/zk_query_ci.py {profile}",
-            f"Verify {profile} query ledger": f'python3 scripts/check-zk-toolchain-gate.py --verify-ledger "{ledger}" --profile query-{profile}',
+            "Check query execution profiles": {"run": "python3 scripts/tests/test_zk_query_ci.py"},
+            f"Run {profile} query profile": {"run": f"python3 scripts/zk_query_ci.py {profile}"},
+            f"Verify {profile} query ledger": {
+                "run": f'python3 scripts/check-zk-toolchain-gate.py --verify-ledger "{ledger}" --profile query-{profile}',
+            },
         }
-        for name, command in required.items():
+        if profile == "hosted":
+            required["Exercise the shared answer verifier with native proofs"] = {
+                "env": {"HARDWARE_CONCURRENCY": "2", "CARGO_BUILD_JOBS": "2"},
+                "run": (
+                    "cargo test --locked --manifest-path proof-methods/Cargo.toml "
+                    "-p sparq-zk-answers --test answers -- --ignored --exact "
+                    "native_circuit_comparison native_ecdsa_lender --test-threads=1"
+                ),
+            }
+        for name, fields in required.items():
             matches = [step for step in steps if step.get("name") == name]
-            if len(matches) != 1 or set(matches[0]) != {"name", "run"} or matches[0].get("run") != command:
+            if matches != [{"name": name, **fields}]:
                 findings.append(Finding(jid, "D", f"required unconditional query step changed: {name}"))
         if not steps or steps[-1].get("name") != f"Verify {profile} query ledger":
             findings.append(Finding(jid, "D", "query verification must be last"))

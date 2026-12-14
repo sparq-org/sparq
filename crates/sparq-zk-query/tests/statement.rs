@@ -317,7 +317,23 @@ fn revealed_inputs_verify_signatures_and_reconstruct_ordered_padded_words() {
             .unwrap()
             .last()
     );
-    let over = RevealedInputs::verify(&[item.clone(), item.clone(), item.clone()]).unwrap();
+    // Identity is the message, even with a different signing key and a gap.
+    let second_key = sig::SecretKey::from_seed(20);
+    let repeated = RevealedSignature {
+        key: second_key.public_key(),
+        message: item.message,
+        signature: sig::sign_deterministic(&second_key, &message),
+    };
+    assert_eq!(
+        RevealedInputs::verify(&[item.clone(), other.clone(), repeated]).unwrap_err(),
+        sparq_zk_query::Error::DuplicateCredential
+    );
+    let third = RevealedSignature {
+        key: secret.public_key(),
+        message: number(9),
+        signature: sig::sign_deterministic(&secret, &Fr::from(9u64)),
+    };
+    let over = RevealedInputs::verify(&[item.clone(), other.clone(), third]).unwrap();
     assert!(layout
         .reconstruct_revealed(&plan, &statement, &envelope, &over)
         .is_err());

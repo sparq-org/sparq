@@ -176,12 +176,30 @@ const MAX_GROUP_JOBS: usize = 16;
 /// The authoritative graph and the actor's fail-closed commit state.
 struct ActorGraph {
     graph: Graph,
+    // Only names are indexed. Read the metadata from the authoritative graphs.
+    version_members: std::collections::BTreeSet<String>,
     stopped: bool,
     stop_reason: Option<String>,
     #[cfg(test)]
     apply_failure: Option<sparq_engine::ApplyError>,
     #[cfg(test)]
     read_plan_query: Option<String>,
+}
+
+impl ActorGraph {
+    // A saved dataset can have several slots for one name. A drop removes only
+    // the first, so derive membership from the committed graph after each change.
+    fn refresh_version_member(&mut self, member: &str) {
+        if !member.starts_with(super::history::VERSIONS) {
+            return;
+        }
+        let name = oxrdf::NamedNode::new_unchecked(member).into();
+        if self.named_graph_index(&name).is_some() {
+            self.version_members.insert(member.to_owned());
+        } else {
+            self.version_members.remove(member);
+        }
+    }
 }
 
 impl std::ops::Deref for ActorGraph {
@@ -334,6 +352,16 @@ impl Drop for SaveDirectories {
 /// hand out reads of a torn index. An indeterminate commit stops the actor the same way.
 fn actor_loop(graph: Graph, mut rx: mpsc::UnboundedReceiver<Job>) {
     let mut graph = ActorGraph {
+        version_members: graph
+            .named()
+            .iter()
+            .filter_map(|(name, _)| match name {
+                oxrdf::Term::NamedNode(n) if n.as_str().starts_with(super::history::VERSIONS) => {
+                    Some(n.as_str().to_owned())
+                }
+                _ => None,
+            })
+            .collect(),
         graph,
         stopped: false,
         stop_reason: None,
@@ -920,6 +948,15 @@ impl SparqClient for EmbeddedSparqClient {
         })
         .await
     }
+    async fn change_subtree(
+        &self,
+        tree: &super::history::Subtree,
+        op: super::history::SubtreeOp,
+    ) -> Result<Vec<String>, SparqError> {
+        let tree = tree.clone();
+        self.dispatch(move |g| history_ops::change_subtree(g, &tree, op))
+            .await
+    }
     async fn restore_from_trash(
         &self,
         member: &str,
@@ -989,6 +1026,8 @@ impl SparqClient for EmbeddedSparqClient {
             modified.as_deref(),
             0,
         )?;
+        let lineage = sparql::insert_fold_predecessor(iri, &expected.blob_key)?;
+        let update = format!("{update}; {lineage}");
         let expected = expected.clone();
         self.dispatch(move |graph| {
             let result = sparq_engine::query(graph, &q).map_err(|e| engine_err("fold/read", e))?;
@@ -999,6 +1038,27 @@ impl SparqClient for EmbeddedSparqClient {
             }
             commit(graph, &update, "fold_appends")?;
             Ok(true)
+        })
+        .await
+    }
+
+    async fn fold_successor(
+        &self,
+        iri: &str,
+        previous_key: &str,
+    ) -> Result<Option<String>, SparqError> {
+        super::limits::refuse_marker_operands(&[Some(iri)])?;
+        let query = sparql::select_fold_successor(iri, previous_key)?;
+        self.dispatch(move |graph| {
+            let result =
+                sparq_engine::query(graph, &query).map_err(|e| engine_err("fold/successor", e))?;
+            match result.rows.as_slice() {
+                [] => Ok(None),
+                [row] => term_value(row.first().and_then(Option::as_ref))
+                    .map(Some)
+                    .ok_or_else(|| SparqError::Backend("missing fold successor key".into())),
+                _ => Err(SparqError::Backend("multiple fold successors".into())),
+            }
         })
         .await
     }
@@ -1137,8 +1197,11 @@ impl SparqClient for EmbeddedSparqClient {
         // DROP SILENT the resource's whole named graph (idempotent on an absent graph) — the SAME
         // `update_delete_resource` builder. Atomic single-op.
         let u = sparql::update_delete_resource(iri)?;
+        let iri = iri.to_owned();
         self.dispatch(move |graph| {
-            commit(graph, &u, "delete_meta")
+            commit(graph, &u, "delete_meta")?;
+            graph.refresh_version_member(&iri);
+            Ok(())
         })
         .await
     }
@@ -1163,9 +1226,8 @@ impl SparqClient for EmbeddedSparqClient {
         let mut u = sparql::update_delete_resource_with_parent(iri, parent)?;
         let iri = iri.to_string();
         self.dispatch(move |graph| {
-            let mut version_keys = Vec::new();
-            for v in history_ops::versions(graph, Some(&iri))? {
-                version_keys.push(v.meta.blob_key);
+            let versions = history_ops::versions(graph, Some(&iri))?;
+            for v in &versions {
                 u.push_str("; ");
                 u.push_str(&sparql::update_delete_resource(&v.member)?);
             }
@@ -1178,9 +1240,10 @@ impl SparqClient for EmbeddedSparqClient {
                 Err(e) => return Err(e),
             };
             commit(graph, &u, "delete_resource")?;
+            graph.refresh_version_member(&iri);
             Ok(super::history::RetiredResource {
                 live_key: key,
-                version_keys,
+                version_keys: history_ops::retire(graph, versions),
             })
         })
         .await
@@ -1248,6 +1311,34 @@ impl SparqClient for EmbeddedSparqClient {
         meta: ResourceMeta,
     ) -> Result<Option<ResourceMeta>, SparqError> {
         self.commit_child(container, child, meta, true).await
+    }
+
+    async fn create_child_if_absent(
+        &self,
+        container: &str,
+        child: &str,
+        meta: ResourceMeta,
+    ) -> Result<bool, SparqError> {
+        super::limits::refuse_marker_operands(&[Some(container), Some(child)])?;
+        let parent_q = sparql::ask_exists(container)?;
+        let child_q = sparql::ask_exists(child)?;
+        let update =
+            sparql::update_create_child_meta(container, child, &meta, &next_nonce(), None)?;
+        self.dispatch(move |graph| {
+            if !sparq_engine::ask(graph, &parent_q)
+                .map_err(|e| engine_err("create_child_if_absent/parent", e))?
+            {
+                return Err(SparqError::NotFound);
+            }
+            if sparq_engine::ask(graph, &child_q)
+                .map_err(|e| engine_err("create_child_if_absent/child", e))?
+            {
+                return Ok(false);
+            }
+            commit(graph, &update, "create_child_if_absent")?;
+            Ok(true)
+        })
+        .await
     }
 
     async fn remove_child(&self, container: &str, child: &str) -> Result<(), SparqError> {

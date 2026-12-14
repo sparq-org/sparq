@@ -186,13 +186,23 @@ fn tiny_budget_eviction_matches_comfortable_budget_byte_for_byte() {
 /// exercising a second mmap round trip through the loader on spill-produced files.
 #[test]
 fn spill_built_store_mmap_reload_round_trip() {
-    let nt = synthetic_nt(600);
+    let mut nt = synthetic_nt(600);
+    let tiny = format!("0.{}1", "0".repeat(324));
+    nt.push_str(&format!(
+        "<urn:s> <urn:v> \"{tiny}\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n"
+    ));
     let spill_dir = scratch("reload");
     let cfg = SpillConfig { mem_budget: 1, disk_floor: 0 }; // tight budget => spill activates
     Graph::build_external_spill(nt.as_bytes(), "ntriples", &spill_dir, 256, &cfg).unwrap();
 
     let mem = Graph::load_str(&nt, "ntriples").unwrap();
     let ext = Graph::open(&spill_dir).unwrap();
+    let term = oxrdf::Term::Literal(oxrdf::Literal::new_typed_literal(
+        tiny,
+        oxrdf::vocab::xsd::DECIMAL,
+    ));
+    assert_eq!(ext.numeric_value(ext.id_of(&term).unwrap()), None);
+    assert!(ext.has_decimal_needing_exact_comparison());
 
     // Counts + full term-level content.
     assert_eq!(mem.len(), ext.len(), "triple count differs (mem vs spill-mmap)");

@@ -1,0 +1,9 @@
+PREFIX bank: <https://bank.example/vocab#>
+PREFIX vcq: <https://w3id.org/sparq/vcq#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT ?start ?end ?returned WHERE {
+  GRAPH <https://w3id.org/sparq/vcq#verifiedIssuers> { ?g vcq:verifiedIssuer <https://bank.example/issuers/1> . }
+  GRAPH ?g { ?s bank:account <did:example:abcdefgh> ; bank:completeness bank:AllPayments ; bank:periodStart ?start ; bank:periodEnd ?end . }
+  FILTER(?start <= "2026-06-01"^^xsd:date && ?end >= "2026-08-31"^^xsd:date)
+  BIND(EXISTS { GRAPH ?g { ?s bank:payment ?q . ?q bank:paymentStatus bank:Returned ; bank:paymentDate ?d . } FILTER(?d >= "2026-06-01"^^xsd:date && ?d <= "2026-08-31"^^xsd:date) } AS ?returned)
+}

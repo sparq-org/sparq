@@ -3,11 +3,9 @@
 #
 # WHY THIS LANE EXISTS
 # --------------------
-# `crates/sparq-vectors/src/simd.rs` ships TWO runtime-dispatched intrinsic kernels behind
-# `#[cfg(target_arch = …)]`: `l2_sq_neon` (aarch64/NEON) and `l2_sq_avx2` (x86_64/AVX2+FMA).
-# Its unit tests (`simd::tests`) are arch-GENERIC — they call the dispatcher `l2_sq_dist` and
-# check it against an f64 reference — so WHICH kernel they verify is decided entirely by the
-# host they run on. Every pre-existing lane that runs `sparq-vectors` tests (ci.yml's sharded
+# `crates/sparq-vectors/src/simd.rs` dispatches both ordered distances and fused
+# HNSW distances at runtime. Its tests exercise the intrinsic kernels selected by
+# the host. Every pre-existing lane that runs `sparq-vectors` tests (ci.yml's sharded
 # nextest matrix, asan.yml, the coverage lanes) is `runs-on: ubuntu-latest`, i.e. x86_64.
 # The repo DOES have aarch64 rows, but none of them touches this crate's tests:
 # build-matrix.yml's `arm64-linux` tier only `cargo auditable build`s the release binaries, and
@@ -27,12 +25,8 @@
 # NUMERIC-AGREEMENT argument (`simd::tests` vs an f64 reference), and an argument asserted by
 # a test that never runs on the arch in question is not evidence.
 #
-# SCOPE — no new test is written here. The guards already exist and are arch-generic; they
-# only ever needed an aarch64 host. This lane supplies the host. It is scoped by ARCH, not by
-# kernel: it runs whatever `simd::tests` the crate carries, so kernels added to simd.rs later
-# (e.g. the deterministic exact/DiskANN/PQ kernels sq-9wrkc proposes, which are NOT in the tree
-# at the time of writing — simd.rs currently ships the two above) are covered on aarch64 the
-# moment they land, with no change here.
+# This lane exercises both the default exact/DiskANN/PQ kernels and the
+# opt-in HNSW kernel. The ordered tests also force scalar dispatch.
 #
 # TRIGGERS — gating on the PR head, with push-to-`main` as the post-merge net; deliberately
 # NO `merge_group` and NO nightly `schedule`:
@@ -92,13 +86,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  # `approx-ann` is LOAD-BEARING twice over, which is why it is asserted mechanically below:
-  #   (a) `mod simd` is `#[cfg(feature = "approx-ann")]` (crates/sparq-vectors/src/lib.rs), so
-  #       without it the kernels are not compiled at all; and
-  #   (b) it gates the kernel's ONLY call site — `l2_sq_dist` is called from exactly one place
-  #       in the crate, `impl Point for NPoint` in ann.rs (the HNSW distance function), itself
-  #       `#[cfg(feature = "approx-ann")]`. So `approx-ann` is precisely the feature under
-  #       which a NEON kernel is reachable at all, today.
+  # `approx-ann` adds the HNSW graph tests to the default ordered SIMD tests.
   # `filtered-ann` is added for breadth at ~zero cost: it is a dependency-free feature
   # (`filtered-ann = []` in Cargo.toml), so it pulls no extra crate into the arm build while
   # enabling tests/filtered.rs and the filtered half of tests/cost_model.rs.
@@ -174,15 +162,12 @@ jobs:
       # SHA-pinned install-action MUST carry an explicit `with: tool:` — the SHA pin drops the
       # `@<tool>` ref selector and the action would install NOTHING (scripts/check-install-action-tool.py).
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@183e4297cca2404691e9380e1307288dced5c82a # v2.87.25
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: nextest
 
       # ---- NON-VACUITY GUARD 2: the NEON-bearing module is actually in this build ----
-      # `mod simd` is `#[cfg(feature = "approx-ann")]`. Drop that feature from VECTORS_FEATURES
-      # and the kernels vanish from the binary while the rest of the crate's suite still runs
-      # GREEN — a lane that claims to cover NEON and covers nothing. Listing the tests proves
-      # they were compiled BEFORE the run step is allowed to report success.
+      # Require the ordered and fused numeric checks in the listing.
       - name: Assert the SIMD kernel tests are compiled into this run
         run: |
           set -euo pipefail
@@ -200,10 +185,12 @@ jobs:
             -E 'package(sparq-vectors) & test(/^simd::tests::/)' > "${out}"
           listed="$(grep -c 'simd::tests::' "${out}" || true)"
           cat "${out}"
-          if [ "${listed}" -lt 1 ]; then
-            echo "::error::no simd::tests:: test was compiled into this run — 'mod simd' is #[cfg(feature = \"approx-ann\")], so the NEON kernels are absent and this lane covers nothing. Check VECTORS_FEATURES."
-            exit 1
-          fi
+          for test in ordered_kernels_preserve_scalar_bits_including_unaligned_tails simd_matches_reference_across_all_dims_and_tails; do
+            if ! grep -Eq "(^|[[:space:]])simd::tests::${test}$" "${out}"; then
+              echo "::error::missing simd::tests::${test} in the aarch64 build"
+              exit 1
+            fi
+          done
           echo "${listed} simd::tests:: test(s) compiled for aarch64 — the NEON kernels are in this build."
 
       # The crate's whole suite for these features, not just `simd::tests`. The DIRECT kernel

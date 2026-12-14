@@ -541,6 +541,11 @@ notes = "Existing proof-methods aggregate dependency, pending source review."
 version = "0.1.58"
 criteria = "safe-to-deploy"
 
+[[exemptions.cmov]]
+version = "0.5.4"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in ML-DSA-44 research suite (#7384), conditional moves. No imported source audit. Reassess on upgrade."
+
 [[exemptions.co_sort]]
 version = "0.2.0"
 criteria = "safe-to-deploy"
@@ -667,6 +672,11 @@ criteria = "safe-to-deploy"
 version = "0.2.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.ctutils]]
+version = "0.4.9"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in ML-DSA-44 research suite (#7384), constant-time utilities. No imported source audit. Reassess on upgrade."
+
 [[exemptions.curve25519-dalek]]
 version = "4.1.3"
 criteria = "safe-to-deploy"
@@ -727,6 +737,11 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 version = "1.0.0"
 criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 10d60334b3b2e7c9d91ef8150abfb6fa4c1c39ebbcf4a81c2e346aad939fee3e. Format-string parsing under the defmt macro chain affects generated code; its utility label must retain compile-time parser risk. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+
+[[exemptions.der]]
+version = "0.8.3"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in ML-DSA-44 research suite (#7384), optional PKCS#8 dependency resolved by Cargo, disabled in the signing and guest builds. No imported source audit. Reassess on upgrade."
 
 [[exemptions.der-parser]]
 version = "10.0.0"
@@ -1364,6 +1379,11 @@ version = "10.4.0"
 criteria = "safe-to-deploy"
 notes = "solid-server-rs import pre-flight (sq-gg0qq.1): transitive of solid-oidc-verifier — JWS verification for DPoP/Solid-OIDC access tokens. [FABLE-5]"
 
+[[exemptions.keccak]]
+version = "0.2.2"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in ML-DSA-44 research suite (#7384), Keccak permutation. No imported source audit. Reassess on upgrade."
+
 [[exemptions.khronos-egl]]
 version = "6.0.0"
 criteria = "safe-to-deploy"
@@ -1524,6 +1544,16 @@ criteria = "safe-to-deploy"
 [[exemptions.mio]]
 version = "1.2.1"
 criteria = "safe-to-deploy"
+
+[[exemptions.ml-dsa]]
+version = "0.1.3"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in ML-DSA-44 research suite (#7384), FIPS 204 signatures. No imported source audit. Reassess on upgrade."
+
+[[exemptions.module-lattice]]
+version = "0.2.7"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in ML-DSA-44 research suite (#7384), lattice operations. No imported source audit. Reassess on upgrade."
 
 [[exemptions.moka]]
 version = "0.12.15"
@@ -1794,6 +1824,11 @@ criteria = "safe-to-deploy"
 [[exemptions.pkcs8]]
 version = "0.10.2"
 criteria = "safe-to-deploy"
+
+[[exemptions.pkcs8]]
+version = "0.11.0"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in ML-DSA-44 research suite (#7384), optional PKCS#8 dependency resolved by Cargo, disabled in the signing and guest builds. No imported source audit. Reassess on upgrade."
 
 [[exemptions.pkg-config]]
 version = "0.3.33"
@@ -2382,6 +2417,11 @@ version = "0.10.9"
 criteria = "safe-to-deploy"
 notes = "Existing proof-methods aggregate dependency, pending source review."
 
+[[exemptions.shake]]
+version = "0.1.0"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in ML-DSA-44 research suite (#7384), SHAKE. No imported source audit. Reassess on upgrade."
+
 [[exemptions.shlex]]
 version = "2.0.1"
 criteria = "safe-to-deploy"
@@ -2393,6 +2433,11 @@ criteria = "safe-to-deploy"
 [[exemptions.signal-hook-registry]]
 version = "1.4.8"
 criteria = "safe-to-deploy"
+
+[[exemptions.signature]]
+version = "3.0.0"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in ML-DSA-44 research suite (#7384), signature traits. No imported source audit. Reassess on upgrade."
 
 [[exemptions.simd-adler32]]
 version = "0.3.9"
@@ -2475,6 +2520,16 @@ criteria = "safe-to-deploy"
 [[exemptions.spki]]
 version = "0.7.3"
 criteria = "safe-to-deploy"
+
+[[exemptions.spki]]
+version = "0.8.1"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in ML-DSA-44 research suite (#7384), optional PKCS#8 dependency resolved by Cargo, disabled in the signing and guest builds. No imported source audit. Reassess on upgrade."
+
+[[exemptions.sponge-cursor]]
+version = "0.1.0"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in ML-DSA-44 research suite (#7384), sponge state. No imported source audit. Reassess on upgrade."
 
 [[exemptions.stability]]
 version = "0.2.1"

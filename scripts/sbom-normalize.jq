@@ -165,7 +165,7 @@ def derive_supplier($author):
           and (.name | test("^sparq[-_]verifiable[-_]aggregate$"))) then
       {name: "Jesse Wright", url: ["https://github.com/sparq-org/sparq"]}
     elif (($ref | test("^path\\+file://.*/proof-methods/(disclosed|tee)#"))
-          and (.name | test("^sparq[-_]vcq[-_](disclosed|tee([-_](enclave|holder))?)$"))) then
+          and (.name | test("^sparq[-_]vcq[-_](disclosed|tee([-_](enclave|holder|cs))?)$"))) then
       {name: "Jesse Wright", url: ["https://github.com/sparq-org/sparq"]}
     elif ($ref | test("^path\\+file://.*/vendor/")) then
       # vendored [patch.crates-io] upstream crate -> crates.io is the supplier-of-record

@@ -90,7 +90,20 @@
 # WHY a margin: line% drifts a little with toolchain bumps / nondeterministic test
 # ordering. MARGIN=2 (points) keeps the gate meaningful without flaking. The floor is
 # the ratchet of record — raise it deliberately as coverage grows.
-import argparse, json, math, os, subprocess, sys, tempfile
+import argparse, json, math, os, subprocess, sys
+
+if __spec__ and __spec__.parent:
+    from .lib import ratchet
+else:
+    # Isolated interpreters and file loaders can omit the script directory.
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    try:
+        from lib import ratchet
+    finally:
+        sys.path.pop(0)
+
+load = ratchet.load
+DEFAULT_FLOOR = ratchet.baseline_path(__file__, "coverage-floor.json")
 
 MARGIN = 2  # percentage points of slack below the measured value
 
@@ -133,16 +146,12 @@ CONFORMANCE_MERGE_NOTE = (
     "per-commit `floor`. See scripts/coverage.sh measure_merged + the coverage-nightly job."
 )
 
-def load(p):
-    with open(p) as f:
-        return json.load(f)
-
 def seed(summary_path, floor_path, allow_lower):
     s = load(summary_path)
     tier = s.get("tier")                       # sq-bjct
-    existing = load(floor_path)["crates"] if os.path.exists(floor_path) else {}
+    existing = ratchet.existing_crates(floor_path)
     out = {}
-    raised, kept, new, lowered = [], [], [], []
+    changes = ratchet.Seed(ratchet.FLOOR, allow_lower)
     # A crate's MERGED nightly measurement seeds `nightly_floor`, NOT the base floor:
     # only when seeding FROM a nightly summary AND the row actually merged the binaries.
     def is_merged_row(crate, row):
@@ -153,7 +162,8 @@ def seed(summary_path, floor_path, allow_lower):
         if not row.get("measured", False):
             # carry an existing floor forward; never invent one for an unmeasured crate
             if crate in existing:
-                out[crate] = prev_entry; kept.append(crate)
+                out[crate] = prev_entry
+                changes.kept += 1
             continue
         if crate in ARTIFACT_ZERO:
             entry = {"floor": 0, "note": ARTIFACT_ZERO[crate]}
@@ -169,27 +179,13 @@ def seed(summary_path, floor_path, allow_lower):
             entry = prev_entry if prev_entry else {"floor": 0}
             prev = entry.get("nightly_floor")
             label = f"{crate}.nightly_floor"
-            if prev is None:
-                entry["nightly_floor"] = proposed; new.append(f"{label}={proposed}")
-            elif proposed > prev:
-                entry["nightly_floor"] = proposed; raised.append(f"{label} {prev}->{proposed}")
-            elif proposed < prev and allow_lower:
-                entry["nightly_floor"] = proposed; lowered.append(f"{label} {prev}->{proposed}")
-            else:
-                entry["nightly_floor"] = prev; kept.append(label)  # ratchet
+            entry["nightly_floor"] = changes.choose(label, prev, proposed)
             entry.setdefault("nightly_note", CONFORMANCE_MERGE_NOTE)
             out[crate] = entry
             continue
         prev = existing.get(crate, {}).get("floor")
         note = NIGHTLY_NOTE.get(crate)
-        if prev is None:
-            chosen = proposed; new.append(f"{crate}={chosen}")
-        elif proposed > prev:
-            chosen = proposed; raised.append(f"{crate} {prev}->{chosen}")
-        elif proposed < prev and allow_lower:
-            chosen = proposed; lowered.append(f"{crate} {prev}->{chosen}")
-        else:
-            chosen = prev; kept.append(crate)  # ratchet: never auto-lower
+        chosen = changes.choose(crate, prev, proposed)
         # Rebuilt from the measurement, so a `seed_pending` flag on the previous entry is
         # DELIBERATELY dropped here: this floor has now been seeded from a real run over
         # the current denominator, which is exactly what the flag was waiting for.
@@ -241,14 +237,7 @@ def seed(summary_path, floor_path, allow_lower):
         "margin_points": MARGIN,
         "crates": out,
     }
-    with open(floor_path, "w") as f:
-        json.dump(doc, f, indent=2, sort_keys=True); f.write("\n")
-    print(f"seeded {floor_path}: {len(out)} crates")
-    if new:     print("  NEW:    " + ", ".join(new))
-    if raised:  print("  RAISED: " + ", ".join(raised))
-    if lowered: print("  LOWERED (--allow-lower): " + ", ".join(lowered))
-    if kept:    print(f"  kept:   {len(kept)} unchanged")
-    return 0
+    return changes.write(floor_path, doc)
 
 def check(summary_path, floor_path, require_all):
     # sq-039g: distinguish MISSING (a crate entirely ABSENT from this tier's
@@ -276,19 +265,17 @@ def check(summary_path, floor_path, require_all):
     measured = s["crates"]
     tier = s.get("tier")            # sq-bjct: tier-aware nightly_floor
     cone_inherited = set((s.get("cone") or {}).get("inherited") or [])
-    fails, missing, unmeasured, oks = [], [], [], []
+    fails, unmeasured, oks = [], [], []
+    present, missing = ratchet.split_rows(
+        floors, measured, lambda entry: effective_floor(entry, tier))
     # sq-iwf3c: (crate, measured, committed floor, seed-procedure floor) for
     # each `seed_pending` entry that this tier actually measured — see the header.
     pending = []
-    for crate, fentry in sorted(floors.items()):
-        floor = effective_floor(fentry, tier)
-        row = measured.get(crate)
-        if row is None:
-            missing.append((crate, floor)); continue
+    for crate, fentry, floor, row in present:
         if not row.get("measured", False):
             unmeasured.append((crate, floor)); continue
         val = row["lines_pct"]
-        if val + 1e-9 < floor:
+        if _below_floor(val, floor):
             # A sub-floor crate is reported as the ordinary floor breach it is, with no
             # seed line: its seed cannot be stale anyway, since val < floor implies
             # floor(val) - MARGIN < floor.
@@ -302,7 +289,7 @@ def check(summary_path, floor_path, require_all):
     unmeasured_gated = [(c, f) for c, f in unmeasured if f > 0]
     for crate, val, floor in oks:
         print(f"  ok   {crate:<20} {val:6.2f}% >= floor {floor}")
-    for crate, floor in missing:
+    for crate, floor in missing.items():
         if crate in cone_inherited:
             print(f"  --   {crate:<20} INHERITED (outside the PR's changed cone — "
                   f"unchanged since main; floor {floor} verdict carried forward)")
@@ -318,9 +305,10 @@ def check(summary_path, floor_path, require_all):
     for crate, val, floor in fails:
         print(f"  FAIL {crate:<20} {val:6.2f}% < floor {floor}")
     # sq-iwf3c: a carried-forward floor is settled HERE, by the measurement.
-    stale_seeds = [t for t in pending if t[3] > t[2]]
+    stale_seeds = []
     for crate, val, floor, proposed in pending:
-        if proposed > floor:
+        if ratchet.FLOOR.improved(proposed, floor):
+            stale_seeds.append((crate, val, floor, proposed))
             print(f"  FAIL {crate:<20} seed_pending: measured {val:.2f}% over the CURRENT "
                   f"denominator seeds floor {proposed}, but the carried-forward floor is "
                   f"{floor} — the committed floor is LOOSER than the measurement supports")
@@ -329,30 +317,28 @@ def check(summary_path, floor_path, require_all):
                   f"floor {proposed} <= committed floor {floor} — the carried-forward "
                   f"floor is valid over the current denominator; drop the "
                   f"\"seed_pending\" flag and record this measurement in the note")
-    bad = bool(fails) or bool(unmeasured_gated) or bool(stale_seeds) \
-        or (require_all and bool(missing))
     if stale_seeds:
-        print(f"::error::{len(stale_seeds)} crate(s) carry \"seed_pending\" but measure "
-              f"ABOVE their carried-forward floor: "
-              + "; ".join(f"set bench/coverage-floor.json crates.{c}.floor = {p} "
-                          f"(floor({v:.2f}) - {MARGIN}), drop \"seed_pending\", and record "
-                          f"the measurement in the note"
-                          for c, v, _f, p in stale_seeds))
+        ratchet.error(
+            f"{len(stale_seeds)} crate(s) carry \"seed_pending\" but measure "
+            f"ABOVE their carried-forward floor: "
+            + "; ".join(f"set bench/coverage-floor.json crates.{c}.floor = {p} "
+                        f"(floor({v:.2f}) - {MARGIN}), drop \"seed_pending\", and record "
+                        f"the measurement in the note"
+                        for c, v, _f, p in stale_seeds))
     if fails:
-        print(f"::error::coverage regressed below the floor for {len(fails)} crate(s)")
+        ratchet.error(f"coverage regressed below the floor for {len(fails)} crate(s)")
     if unmeasured_gated:
-        print(f"::error::{len(unmeasured_gated)} crate(s) FAILED TO MEASURE but have a "
-              f"non-zero floor (would otherwise be SILENTLY un-gated): "
-              f"{', '.join(c for c, _ in unmeasured_gated)}")
-    if require_all and missing:
-        print(f"::error::{len(missing)} floor crate(s) absent from the summary "
-              f"(--require-all): {', '.join(c for c, _ in missing)}")
-    n_inherited = sum(1 for c, _ in missing if c in cone_inherited)
+        ratchet.error(
+            f"{len(unmeasured_gated)} crate(s) FAILED TO MEASURE but have a "
+            f"non-zero floor (would otherwise be SILENTLY un-gated): "
+            f"{', '.join(c for c, _ in unmeasured_gated)}")
+    absent = ratchet.report_missing(missing, require_all, "floor crate(s) absent from the summary")
+    n_inherited = sum(1 for c in missing if c in cone_inherited)
     print(f"\ncoverage gate: {len(oks)} ok / {len(fails)} fail / "
           f"{len(unmeasured)} unmeasured ({len(unmeasured_gated)} gated) / "
           f"{len(missing) - n_inherited} missing / {n_inherited} inherited (changed cone) / "
           f"{len(pending)} seed_pending ({len(stale_seeds)} stale)")
-    return 1 if bad else 0
+    return 1 if fails or unmeasured_gated or stale_seeds or absent else 0
 
 # --- pure aggregation primitives (unit-tested by --self-test) -----------------
 # sq-x4jy: these are PURE functions over plain dicts so the robust
@@ -380,6 +366,10 @@ def effective_floor(fentry, tier):
         return fentry["nightly_floor"]
     return base
 
+def _below_floor(value, floor):
+    # Remeasure and final verdict must use the same rounding tolerance.
+    return ratchet.FLOOR.regressed(value + 1e-9, floor)
+
 def sub_floor_crates(summary, floors):
     """Pure: the set of crates that are MEASURED in `summary` AND below their floor.
 
@@ -393,79 +383,41 @@ def sub_floor_crates(summary, floors):
         row = measured.get(crate)
         if row is None or not row.get("measured", False):
             continue
-        if row["lines_pct"] + 1e-9 < effective_floor(fentry, tier):
+        if _below_floor(row["lines_pct"], effective_floor(fentry, tier)):
             out.append(crate)
     return sorted(out)
 
+
+def _floor_changes(base_floors, new_floors, *, advances):
+    """Compare existing bounds. A dropped nightly floor counts only as a regression.
+
+    Whole-crate drops are reported separately. The advance pause must allow both
+    adding a new floor and explicitly lowering an old one during recovery.
+    """
+    changed = ratchet.FLOOR.improved if advances else ratchet.FLOOR.regressed
+    for crate in sorted(base_floors.keys() & new_floors.keys()):
+        base, new = base_floors[crate], new_floors[crate]
+        old, current = floor_of(base), floor_of(new)
+        if changed(current, old):
+            yield crate, old, current
+        if isinstance(base, dict) and base.get("nightly_floor") is not None:
+            old = base["nightly_floor"]
+            current = new.get("nightly_floor") if isinstance(new, dict) else None
+            if current is None:
+                if not advances:
+                    yield f"{crate}.nightly_floor", old, "DROPPED"
+            elif changed(current, old):
+                yield f"{crate}.nightly_floor", old, current
+
+
 def floor_regressions(base_floors, new_floors):
-    """sq-neq8: PURE — return the list of (crate, base_floor, new_floor) tuples
-    where the new floor file LOWERED a crate's floor relative to `base_floors`.
-
-    Both args are the `crates` mapping of a floor file (crate -> {"floor": N} | N). A crate
-    only in `new_floors` (a newly-added crate) is NOT a regression; a crate only in
-    `base_floors` (dropped from the floor file) is reported separately by the caller — it is
-    NOT a *floor* lowering but it IS a way to erode the ratchet, so the caller treats a drop
-    as a regression too. Here we report only the floor DECREASES; equal/raised floors pass.
-
-    sq-bjct: a crate's `nightly_floor` (the merged-suite gate for
-    sparq-core / sparq-engine) is part of the same ratchet, so LOWERING it — or
-    DROPPING it once present — is reported too (as a "<crate>.nightly_floor" row).
-    A newly-ADDED nightly_floor is not a regression."""
-    out = []
-    for crate, bentry in sorted(base_floors.items()):
-        if crate not in new_floors:
-            continue  # dropped-crate handling is the caller's (it is reported, not silent)
-        nentry = new_floors[crate]
-        bf, nf = floor_of(bentry), floor_of(nentry)
-        if nf < bf:
-            out.append((crate, bf, nf))
-        # nightly_floor ratchet (only when the base had one — a new one cannot regress).
-        bnf = bentry.get("nightly_floor") if isinstance(bentry, dict) else None
-        if bnf is not None:
-            nnf = nentry.get("nightly_floor") if isinstance(nentry, dict) else None
-            if nnf is None or nnf < bnf:
-                out.append((f"{crate}.nightly_floor", bnf,
-                            nnf if nnf is not None else "DROPPED"))
-    return out
-
-
-def dropped_crates(base_floors, new_floors):
-    """sq-neq8: PURE — crates present in the BASE floor file but ABSENT from the
-    new one. Removing a crate's floor row erodes the ratchet just as a floor decrease does
-    (its coverage is no longer gated at all), so --check-monotonic treats it as a regression
-    unless --allow-lower is given."""
-    return sorted(c for c in base_floors if c not in new_floors)
+    """sq-neq8 / sq-bjct: lowering or dropping an existing nightly floor also counts."""
+    return list(_floor_changes(base_floors, new_floors, advances=False))
 
 
 def floor_advances(base_floors, new_floors):
-    """sq-6vshe.17: PURE — the exact MIRROR of floor_regressions: the list of
-    (label, base_floor, new_floor) rows where THIS branch RAISES a floor relative to
-    `base_floors`. Used by --check-advance-allowed to answer "does this branch advance the
-    ratchet?" without re-deriving the floor-file shape.
-
-    Deliberately NARROW — only a RAISE of a floor the base already had counts:
-      * a brand-NEW crate row is NOT an advance (adding a crate to the ratchet must stay
-        possible while the post-merge alarm is open — it gates something previously
-        un-gated, it does not move an existing bar);
-      * a newly-ADDED `nightly_floor` is likewise not an advance;
-      * a LOWERING is not an advance (floor_regressions owns that direction).
-    Keeping it narrow keeps the advance BLOCK's blast radius to exactly the operation the
-    demotion protocol pauses, and never blocks the RECOVERY path (a governed, reviewed
-    re-baseline that lowers a floor under --allow-lower)."""
-    out = []
-    for crate, bentry in sorted(base_floors.items()):
-        if crate not in new_floors:
-            continue  # dropped, not raised — floor_regressions/dropped_crates own it
-        nentry = new_floors[crate]
-        bf, nf = floor_of(bentry), floor_of(nentry)
-        if nf > bf:
-            out.append((crate, bf, nf))
-        bnf = bentry.get("nightly_floor") if isinstance(bentry, dict) else None
-        if bnf is not None:
-            nnf = nentry.get("nightly_floor") if isinstance(nentry, dict) else None
-            if nnf is not None and nnf > bnf:
-                out.append((f"{crate}.nightly_floor", bnf, nnf))
-    return out
+    """sq-6vshe.17: pause only raises, leaving new crates and recovery possible."""
+    return list(_floor_changes(base_floors, new_floors, advances=True))
 
 
 def advance_block_verdict(advances, alarm_open):
@@ -520,13 +472,7 @@ def open_alarm_issue_state(lane=COVERAGE_ALARM_LANE, log=print):
     return False
 
 
-def check_advance_allowed(floor_path, base_ref, base_file, lane=COVERAGE_ALARM_LANE,
-                         probe=None, log=print):
-    """sq-6vshe.17: "no ratchet ADVANCE while post-merge coverage is RED".
-
-    The companion to --check-monotonic in the same fast, no-compile `coverage-floors` job:
-    monotonic forbids LOWERING a floor in any state; this forbids RAISING one while the
-    demoted post-merge coverage lane's alarm is open. Returns an exit code."""
+def _comparison_floors(floor_path, base_ref, base_file, log):
     new_floors = _load_floors_obj(load(floor_path))
     if base_file is not None:
         base_floors = _load_floors_obj(load(base_file))
@@ -534,6 +480,17 @@ def check_advance_allowed(floor_path, base_ref, base_file, lane=COVERAGE_ALARM_L
     else:
         base_floors = _base_floors_from_git(base_ref, floor_path, log=log)
         src = f"{base_ref}:{os.path.basename(floor_path)}"
+    return base_floors, new_floors, src
+
+
+def check_advance_allowed(floor_path, base_ref, base_file, lane=COVERAGE_ALARM_LANE,
+                         probe=None, log=print):
+    """sq-6vshe.17: "no ratchet ADVANCE while post-merge coverage is RED".
+
+    The companion to --check-monotonic in the same fast, no-compile `coverage-floors` job:
+    monotonic forbids LOWERING a floor in any state; this forbids RAISING one while the
+    demoted post-merge coverage lane's alarm is open. Returns an exit code."""
+    base_floors, new_floors, src = _comparison_floors(floor_path, base_ref, base_file, log)
     if base_floors is None:
         log("coverage advance gate: no base to compare — PASS")
         return 0
@@ -552,12 +509,13 @@ def check_advance_allowed(floor_path, base_ref, base_file, lane=COVERAGE_ALARM_L
         state = "none open" if alarm_open is False else "probe unavailable (fail-OPEN)"
         log(f"  post-merge coverage alarm: {state} — the advance is allowed. PASS")
         return 0
-    log(f"::error::coverage RATCHET ADVANCE paused: this branch raises "
+    log(ratchet.diagnostic(
+        f"coverage RATCHET ADVANCE paused: this branch raises "
         f"{len(advances)} floor(s) while the post-merge coverage lane on `main` is RED "
         f"(an open '[demoted-lane] lane={lane}' issue). The coverage MEASUREMENT is "
         f"demoted off the merge queue (sq-6vshe.17), so main is the enforcement point — "
         f"fix/close that alarm first, then re-push this raise. Nothing here lowers a "
-        f"floor; drop the raise from this PR to unblock it.")
+        f"floor; drop the raise from this PR to unblock it."))
     log("coverage advance gate: FAIL")
     return 1
 
@@ -648,16 +606,14 @@ def check_robust(summary_path, floor_path, k, require_all,
         if extra_env:
             env.update(extra_env)
         subprocess.run(["bash", cov_sh], env=env, check=True)
-        with open(tmp) as f:
-            return json.load(f)
+        return load(tmp)
 
     print(f"==> robust coverage gate: max across up to K={k} measurement(s) "
           f"(re-measure ONLY sub-floor crates)")
     code, final = robust_aggregate(measure_fn, initial, floors, k=k,
                                    require_all=require_all)
     # Persist the per-crate-MAX summary so the uploaded artifact is the accurate one.
-    with open(out_path, "w") as f:
-        json.dump(final, f, indent=2, sort_keys=True); f.write("\n")
+    ratchet.write(out_path, final, sort_keys=True)
     print(f"==> wrote final per-crate-MAX summary to {out_path}")
     # Canonical check for the familiar per-crate table + the authoritative exit code.
     print("==> final verdict (canonical --check over the per-crate-MAX summary):")
@@ -696,24 +652,18 @@ def check_monotonic(floor_path, base_ref, base_file, allow_lower, log=print):
     """sq-neq8: FAIL if THIS branch's floor file LOWERS or DROPS any crate's floor
     vs the base (origin/main by default). Mirrors the conformance ratchet's only-rises rule.
     `--allow-lower` permits a deliberate, reviewed regression. Returns an exit code."""
-    new_floors = _load_floors_obj(load(floor_path))
-    if base_file is not None:
-        base_floors = _load_floors_obj(load(base_file))
-        src = base_file
-    else:
-        base_floors = _base_floors_from_git(base_ref, floor_path, log=log)
-        src = f"{base_ref}:{os.path.basename(floor_path)}"
+    base_floors, new_floors, src = _comparison_floors(floor_path, base_ref, base_file, log)
     if base_floors is None:
         log("coverage monotonic gate: no base to compare — PASS")
         return 0
 
     regressions = floor_regressions(base_floors, new_floors)
-    dropped = dropped_crates(base_floors, new_floors)
+    dropped = ratchet.missing_rows(base_floors, new_floors)
     log(f"==> coverage monotonic gate: comparing floors vs {src}")
     for crate, bf, nf in regressions:
         log(f"  LOWERED  {crate:<20} floor {bf} -> {nf}")
-    for crate in dropped:
-        log(f"  DROPPED  {crate:<20} (floor {floor_of(base_floors[crate])} -> absent)")
+    for crate, entry in dropped.items():
+        log(f"  DROPPED  {crate:<20} (floor {floor_of(entry)} -> absent)")
     bad = bool(regressions) or bool(dropped)
     if not bad:
         log("  ok: every base crate's floor is preserved or RAISED")
@@ -724,9 +674,10 @@ def check_monotonic(floor_path, base_ref, base_file, allow_lower, log=print):
             "decrease — PASS")
         log("coverage monotonic gate: PASS (--allow-lower)")
         return 0
-    log(f"::error::coverage floor regressed for {len(regressions)} crate(s) and "
+    log(ratchet.diagnostic(
+        f"coverage floor regressed for {len(regressions)} crate(s) and "
         f"{len(dropped)} dropped crate(s) vs {src}. The coverage ratchet only RISES "
-        f"(sq-neq8). If this lowering is intentional, re-run with --allow-lower.")
+        f"(sq-neq8). If this lowering is intentional, re-run with --allow-lower."))
     log("coverage monotonic gate: FAIL")
     return 1
 
@@ -747,9 +698,7 @@ def main():
     ap.add_argument("summary", nargs="?", default=None,
                     help="coverage-summary.json from scripts/coverage.sh "
                          "(not used by --check-monotonic)")
-    g = ap.add_mutually_exclusive_group(required=True)
-    g.add_argument("--seed", action="store_true", help="(re)generate the floor file")
-    g.add_argument("--check", action="store_true", help="enforce the floor file")
+    g = ratchet.add_modes(ap, "floor")
     g.add_argument("--check-robust", action="store_true",
                    help="robust gate: re-measure ONLY sub-floor crates up to "
                         "K times, keep the per-crate MAX, fail only if still below floor")
@@ -760,13 +709,11 @@ def main():
                    help="sq-6vshe.17: FAIL if the floor file RAISES a floor "
                         "while the post-merge coverage alarm issue is OPEN (fail-OPEN on "
                         "any probe error; never blocks a lowering)")
-    ap.add_argument("--floor", default=os.path.join(os.path.dirname(__file__), "..",
-                    "bench", "coverage-floor.json"))
-    ap.add_argument("--allow-lower", action="store_true",
-                    help="permit --seed/--check-monotonic to LOWER a floor "
-                         "(deliberate, reviewed regression)")
-    ap.add_argument("--require-all", action="store_true",
-                    help="--check fails if a floor crate is absent from the summary")
+    ap.add_argument("--floor", default=DEFAULT_FLOOR)
+    ratchet.add_options(ap, ratchet.FLOOR,
+                        allow_help="permit --seed/--check-monotonic to LOWER a floor "
+                                   "(deliberate, reviewed regression)",
+                        require_help="--check fails if a floor crate is absent from the summary")
     ap.add_argument("-k", "--max-measurements", type=int, default=DEFAULT_K,
                     help=f"--check-robust: total measurements per crate (default {DEFAULT_K})")
     ap.add_argument("--out", default=None,
@@ -948,13 +895,12 @@ def self_test():
     assert floor_regressions(b661, n661) == [("sparq-serve", 92, 83)], "must catch #661"
     # no regression when every floor is preserved or raised.
     assert floor_regressions(base, {"a": {"floor": 80}, "b": 83, "c": {"floor": 91}}) == []
-    # a DROPPED crate is not a "floor lowering" but IS reported by dropped_crates.
-    assert dropped_crates(base, {"a": {"floor": 80}, "c": {"floor": 90}}) == ["b"], \
-        dropped_crates(base, {"a": {"floor": 80}, "c": {"floor": 90}})
-    assert dropped_crates(base, nw) == []  # nothing dropped (a,b,c all present)
+    # a DROPPED crate is not a "floor lowering" but IS reported by missing_rows.
+    assert ratchet.missing_rows(base, {"a": {"floor": 80}, "c": {"floor": 90}}) == {"b": 83}
+    assert ratchet.missing_rows(base, nw) == {}  # nothing dropped (a,b,c all present)
     # a brand-new crate present only in `new` is never a regression.
     assert floor_regressions(base, {**base, "z": {"floor": 99}}) == []
-    assert dropped_crates(base, {**base, "z": {"floor": 99}}) == []
+    assert ratchet.missing_rows(base, {**base, "z": {"floor": 99}}) == {}
 
     # sq-bjct: nightly_floor is part of the ratchet — lowering or DROPPING
     # one (once present in base) is a regression; ADDING one is not.
@@ -1003,13 +949,8 @@ def self_test():
 
     # check_advance_allowed end-to-end over the PURE seam (injected probe, no gh):
     # a raise + open alarm FAILS; the same tree with no alarm PASSES.
-    with tempfile.TemporaryDirectory() as td:
-        bfp = os.path.join(td, "base-floor.json")
-        nfp = os.path.join(td, "coverage-floor.json")
-        with open(bfp, "w") as fh:
-            json.dump({"crates": {"a": {"floor": 80}}}, fh)
-        with open(nfp, "w") as fh:
-            json.dump({"crates": {"a": {"floor": 85}}}, fh)
+    with ratchet.fixtures({"crates": {"a": {"floor": 80}}},
+                          {"crates": {"a": {"floor": 85}}}) as (bfp, nfp):
         assert check_advance_allowed(nfp, "origin/main", bfp,
                                      probe=lambda lane, log=print: True, log=quiet) == 1
         assert check_advance_allowed(nfp, "origin/main", bfp,
@@ -1031,36 +972,19 @@ def self_test():
     # its floor. Fix: an UNMEASURED crate with a non-zero (effective) floor ALWAYS fails;
     # a genuinely-MISSING crate keeps the --require-all semantics; a floor-0 unmeasured
     # crate (artifact) is reported but not fatal.
-    # `tempfile` is now a MODULE-level import (the sq-6vshe.17 advance-pause
-    # scenarios above use it earlier in this same function; a function-local `import
-    # tempfile` here would make the name local for the WHOLE function body and turn those
-    # earlier uses into an UnboundLocalError).
-    import contextlib, io
     def run_check(summary_crates, floor_crates, require_all, tier=None, cone=None,
                   capture=None):
         """Drive the real check() over tempfile summary + floor; return its exit code.
         `cone` populates the summary's sq-3dr4t `cone` block; `capture` (a list) collects
         check()'s stdout so a test can assert on the per-crate labels."""
-        sdoc = {"crates": {k: (crate(*v) if isinstance(v, tuple) else crate(v))
-                           for k, v in summary_crates.items()}}
-        if tier is not None:
-            sdoc["tier"] = tier
+        sdoc = summ(summary_crates, tier)
         if cone is not None:
             sdoc["cone"] = cone
-        fdoc = {"crates": floor_crates}
-        with tempfile.NamedTemporaryFile("w", suffix=".sum.json", delete=False) as sf, \
-             tempfile.NamedTemporaryFile("w", suffix=".floor.json", delete=False) as ff:
-            json.dump(sdoc, sf); sp = sf.name
-            json.dump(fdoc, ff); fp = ff.name
-        try:
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                rc = check(sp, fp, require_all)
+        with ratchet.fixtures({"crates": floor_crates}, sdoc) as (fp, sp):
+            rc, output = ratchet.capture(check, sp, fp, require_all)
             if capture is not None:
-                capture.append(buf.getvalue())
+                capture.append(output)
             return rc
-        finally:
-            os.unlink(sp); os.unlink(fp)
 
     FL = {"a": {"floor": 80}, "z": {"floor": 0, "note": "artifact"}}
     # a crate that MEASURED at/above floor + an artifact-zero crate -> PASS.
@@ -1158,16 +1082,10 @@ def self_test():
     assert run_check({"p": 95.0}, FSPN, require_all=False, tier="nightly") == 0, \
         "seed_pending compares against the EFFECTIVE (tier) floor"
     # --seed rebuilds the entry from the measurement, which is what drops the flag.
-    with tempfile.NamedTemporaryFile("w", suffix=".sum.json", delete=False) as sf, \
-         tempfile.NamedTemporaryFile("w", suffix=".floor.json", delete=False) as ff:
-        json.dump({"crates": {"p": crate(95.0)}}, sf); sp = sf.name
-        json.dump({"crates": FSP}, ff); fp = ff.name
-    try:
-        with contextlib.redirect_stdout(io.StringIO()):
-            seed(sp, fp, allow_lower=False)
+    with ratchet.fixtures({"crates": FSP}, summ({"p": 95.0})) as (fp, sp):
+        rc, output = ratchet.capture(seed, sp, fp, allow_lower=False)
+        assert rc == 0, output
         reseeded = load(fp)["crates"]["p"]
-    finally:
-        os.unlink(sp); os.unlink(fp)
     assert reseeded["floor"] == 93, f"--seed must raise the floor to 93, got {reseeded}"
     assert "seed_pending" not in reseeded, "--seed must clear the seed_pending flag"
 

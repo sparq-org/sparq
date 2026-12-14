@@ -1,5 +1,5 @@
 //! Parse once, expose every BGP binding to trace the contributing facts,
-//! then apply FILTER, projection and DISTINCT in that order. On the verifier
+//! then apply FILTER to establish a positive ASK. On the verifier
 //! side a hidden FILTER is a lookup in the verified range relation.
 use crate::range::{Bounds, Kind};
 use crate::{Answer, Error, Fact, Result};
@@ -110,8 +110,6 @@ fn filters(expr: &Expr, ranges: &mut BTreeMap<Variable, Bounds>) -> Result<()> {
 pub(crate) struct Plan {
     bgp: PreparedQuery,
     patterns: Vec<[TermPattern; 3]>,
-    project: Option<Vec<Variable>>,
-    distinct: bool,
     pub ranges: BTreeMap<Variable, Bounds>,
 }
 
@@ -120,31 +118,18 @@ impl Plan {
         let (query, versions) = SparqlParser::new()
             .parse_query_with_versions(text)
             .map_err(|_| Error::UnsupportedQuery)?;
-        let (mut pattern, ask) = match query {
-            Query::Select {
-                dataset: None,
-                pattern,
-                ..
-            } => (pattern, false),
-            Query::Ask {
-                dataset: None,
-                pattern,
-                ..
-            } => (pattern, true),
-            _ => return Err(Error::UnsupportedQuery),
-        };
-        let distinct = matches!(pattern, Pattern::Distinct { .. });
-        if let Pattern::Distinct { inner } = pattern {
-            pattern = *inner;
-        }
-        let project = if let Pattern::Project { inner, variables } = pattern {
-            pattern = *inner;
-            (!ask).then_some(variables)
-        } else if ask {
-            None
-        } else {
+        let Query::Ask {
+            dataset: None,
+            mut pattern,
+            ..
+        } = query
+        else {
             return Err(Error::UnsupportedQuery);
         };
+        // The parser wraps ASK in the implicit projection of all variables.
+        if let Pattern::Project { inner, .. } = pattern {
+            pattern = *inner;
+        }
         let mut ranges = BTreeMap::new();
         while let Pattern::Filter { expr, inner } = pattern {
             filters(&expr, &mut ranges)?;
@@ -187,12 +172,7 @@ impl Plan {
             }
             patterns.push(parts);
         }
-        if project
-            .iter()
-            .flatten()
-            .chain(ranges.keys())
-            .any(|v| !variables.contains(v))
-        {
+        if ranges.keys().any(|v| !variables.contains(v)) {
             return Err(Error::UnsupportedQuery);
         }
         let bgp = PreparedQuery::from_query_with_versions(
@@ -210,8 +190,6 @@ impl Plan {
         Ok(Self {
             bgp,
             patterns,
-            project,
-            distinct,
             ranges,
         })
     }
@@ -258,35 +236,10 @@ impl Plan {
     }
 
     pub fn answer(&self, rows: &[Row]) -> Result<Answer> {
-        let Some(vars) = &self.project else {
-            return if rows.is_empty() {
-                Err(Error::FalseAsk)
-            } else {
-                Ok(Answer::Ask(true))
-            };
-        };
         if rows.is_empty() {
-            return Err(Error::NoSolutions);
+            return Err(Error::FalseAsk);
         }
-        let mut bindings: Vec<Vec<_>> = rows
-            .iter()
-            .map(|row| vars.iter().map(|v| row[v].clone()).collect())
-            .collect();
-        if bindings
-            .iter()
-            .flatten()
-            .any(|t| matches!(t, Term::BlankNode(_)))
-        {
-            return Err(Error::InvalidProof);
-        }
-        bindings.sort_by_cached_key(|row| row.iter().map(ToString::to_string).collect::<Vec<_>>());
-        if self.distinct {
-            bindings.dedup();
-        }
-        Ok(Answer::Select {
-            variables: vars.iter().map(|v| v.as_str().to_owned()).collect(),
-            rows: bindings,
-        })
+        Ok(Answer::Ask(true))
     }
 
     // Resolve origins by substituting each full solution into every pattern.
@@ -295,9 +248,6 @@ impl Plan {
         let mut used = HashSet::new();
         let mut visible = HashSet::new();
         for row in rows {
-            for v in self.project.iter().flatten() {
-                visible.insert(row[v].clone());
-            }
             for pattern in &self.patterns {
                 let fact = pattern.each_ref().map(|part| match part {
                     TermPattern::Variable(v) => row[v].clone(),

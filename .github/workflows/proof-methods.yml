@@ -47,14 +47,14 @@ jobs:
           rustup component add clippy rustfmt
           rustup target add wasm32-unknown-unknown
 
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           key: proof-methods
           workspaces: proof-methods
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Format
-        run: cargo fmt --manifest-path proof-methods/Cargo.toml -p sparq-vcq-disclosed -p sparq-vcq-tee -p sparq-verifiable-aggregate --check
+        run: cargo fmt --manifest-path proof-methods/Cargo.toml -p sparq-vcq-disclosed -p sparq-vcq-tee -p sparq-verifiable-aggregate -p sparq-zk-answers --check
 
       - name: Tests
         run: cargo test --locked --release --manifest-path proof-methods/Cargo.toml --all-features
@@ -62,8 +62,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --release --manifest-path proof-methods/Cargo.toml --all-features --all-targets -- -D warnings
 
-      - name: VOLE and ACIR scripts parse and unit tests
+      - name: VOLE, ACIR and TEE scripts parse and unit tests
         run: |
+          bash -n proof-methods/tee/nitro/run.sh
+          bash -n proof-methods/tee/gcp/build-image.sh
+          bash -n proof-methods/tee/gcp/run.sh
           python3 -m py_compile proof-methods/vole/acir_to_sieve.py proof-methods/vole/circuits/gen.py proof-methods/vole/quicksilver_run.py
           bash -n proof-methods/vole/bench.sh
           python3 -m unittest proof-methods/vole/test_acir_to_sieve.py
@@ -72,15 +75,18 @@ jobs:
           bash -n proof-methods/acir/gates.sh
           python3 -m unittest proof-methods/acir/test_blake3_leaf.py
 
-      - name: Measurement example runs
-        run: cargo run --locked --release --manifest-path proof-methods/Cargo.toml -p sparq-vcq-disclosed --example measure --features fixtures -- 3
+      - name: Measurement examples run
+        run: |
+          bash -n proof-methods/bench-methods.sh
+          cargo run --locked --release --manifest-path proof-methods/Cargo.toml -p sparq-vcq-disclosed --example measure --features fixtures -- 3
+          cargo run --locked --release --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers --example measure_answers -- 1
 
       - name: Aggregate wasm build and clippy
         run: |
           cargo build --locked --release --manifest-path proof-methods/Cargo.toml -p sparq-verifiable-aggregate --target wasm32-unknown-unknown --features wasm
           cargo clippy --locked --manifest-path proof-methods/Cargo.toml -p sparq-verifiable-aggregate --target wasm32-unknown-unknown --features wasm -- -D warnings
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
 

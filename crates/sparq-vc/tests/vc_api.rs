@@ -185,6 +185,8 @@ async fn jsonld_hashing_matches_the_existing_rdf_cryptosuite() {
     let app = app();
     let mut input = credential();
     input["id"] = "urn:vc-api:independent-vector".into();
+    let name = "Alice\u{fffe}\u{ffff}";
+    input["credentialSubject"]["name"] = name.into();
     let vc = issue(&app, input).await;
     let node = |s: &str| NamedNode::new(s).unwrap();
     let root = node("urn:vc-api:independent-vector");
@@ -209,7 +211,7 @@ async fn jsonld_hashing_matches_the_existing_rdf_cryptosuite() {
         Triple::new(
             subject,
             node("https://schema.org/name"),
-            Term::Literal(Literal::new_simple_literal("Alice")),
+            Term::Literal(Literal::new_simple_literal(name)),
         ),
     ];
     let config = ProofConfig::new(vc["proof"]["verificationMethod"].as_str().unwrap())
@@ -229,9 +231,30 @@ async fn jsonld_hashing_matches_the_existing_rdf_cryptosuite() {
     let config = ProofConfig::new(format!("{did}#{}", did.strip_prefix("did:key:").unwrap()));
     triples[2].object = node(&did).into();
     let proof = sparq_vc::sign(&triples, &external_key, &config).unwrap();
+    // Only the name needs escaping in this document, which has no blank nodes.
+    let canonical = |graph: &[Triple]| {
+        sparq_canon::canonicalize_triples(graph)
+            .unwrap()
+            .to_nquads()
+    };
+    let data = [
+        Sha256::digest(canonical(
+            &config.to_triples(sparq_vc::CRYPTOSUITE).unwrap(),
+        )),
+        Sha256::digest(canonical(&triples).replace(name, "Alice\\uFFFE\\uFFFF")),
+    ]
+    .concat();
+    let raw = bs58::decode(proof.proof_value.strip_prefix('z').unwrap())
+        .into_vec()
+        .unwrap();
+    external_key
+        .verifying_key()
+        .verify_strict(&data, &ed25519_dalek::Signature::from_slice(&raw).unwrap())
+        .unwrap();
     let mut external = credential();
     external["id"] = "urn:vc-api:independent-vector".into();
     external["issuer"] = did.into();
+    external["credentialSubject"]["name"] = name.into();
     external["proof"] = json!({"type":"DataIntegrityProof","cryptosuite":"eddsa-rdfc-2022",
         "verificationMethod":config.verification_method,"proofPurpose":"assertionMethod",
         "proofValue":proof.proof_value});
@@ -512,6 +535,7 @@ async fn malformed_requests_and_unsupported_options() {
         json!({"type":"unknown"}),
         json!({"proofPurpose":"authentication"}),
         json!({"created":"2023-02-29T00:00:00Z"}),
+        json!({"created":"2023-02-24T23:36:38"}),
         json!({"verificationMethod":"did:key:other"}),
         json!({"unknown":true}),
         json!({"domain":5}),

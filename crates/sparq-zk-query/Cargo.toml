@@ -12,6 +12,7 @@ default = []
 ordered-json = ["serde_json/preserve_order"]
 
 [dependencies]
+sparq-substrate = { path = "../sparq-substrate", features = ["compare", "numeric"] }
 sparq-merkle-suite = { path = "../sparq-merkle-suite" }
 oxttl = { workspace = true }
 sparq-zk = { path = "../sparq-zk" }
@@ -26,7 +27,9 @@ spargebra = { workspace = true }
 sparq-query-protocol = { path = "../sparq-query-protocol" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+sparq-vc = { path = "../sparq-vc" }
 sparq-zk-compose = { path = "../sparq-zk-compose" }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 tempfile = "3"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

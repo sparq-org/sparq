@@ -9,6 +9,10 @@ identity. Issuer identities, capacities and result size are observable.
 
 Build the library for wasm32 and generate the Node bindings with wasm-bindgen.
 Consumers use the prebuilt [Node package](../../js/zk-result/README.md).
+For issuer-scoped queries, both preparation and reconstruction require one
+GRAPH block with exactly one triple pattern per graph variable. Each block may
+filter its own bindings. Different graph variables may use different credentials
+from the same issuer.
 
 The JSON functions are `issuerKeygen()`, `testIssuerKeygen(seedHex)`,
 `issue(issuerJson, graphNQuads, statusRefJson)`, `testIssue(inputJson)`,

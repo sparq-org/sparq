@@ -272,7 +272,7 @@ fn strings_booleans_and_dates() {
     check_bool(
         value_compare((lane(a), false), (lane(b), false), EQ),
         false,
-        true,
+        false,
     );
     check_bool(
         value_compare((lane(a), false), (lane(b), false), LT),
@@ -399,7 +399,7 @@ fn compare_error_low() {
 }
 #[test(should_fail_with = "forced error low")]
 fn equality_error_low() {
-    let a = scalar(NUMERIC);
+    let a = scalar(TERM);
     let mut b = scalar(STRING);
     b.term.enc = 2;
     assert(!value_compare((lane(a), false), (lane(b), false), EQ).1, "forced error low");
@@ -579,8 +579,7 @@ fn literal_dispatch_matches_recommendation() {
     let mut tagged_other_lang = tagged;
     tagged_other_lang.term.enc = 14;
     tagged_other_lang.string.lang = 2;
-    // Section 17.3 has a character comparison for simple/xsd:string pairs.
-    // Other literal pairs reach RDFterm-equal, with its identity/error rule.
+    // Unequal supported literals have a defined negation.
     for pair in [
         [plain, tagged],
         [tagged, plain],
@@ -594,14 +593,14 @@ fn literal_dispatch_matches_recommendation() {
         check_bool(
             value_compare((lane(pair[0]), false), (lane(pair[1]), false), EQ),
             false,
-            true,
+            false,
         );
         check_bool(
             logical_not(
                 value_compare((lane(pair[0]), false), (lane(pair[1]), false), EQ),
             ),
-            false,
             true,
+            false,
         );
     }
     check_bool(
@@ -672,7 +671,7 @@ fn capacity_and_error_channels_remain_distinct() {
 
 #[test(should_fail_with = "forced literal error low")]
 fn language_literal_error_low() {
-    let mut a = scalar(STRING);
+    let mut a = scalar(TERM);
     let mut b = a;
     a.term.enc = 10;
     b.term.enc = 11;

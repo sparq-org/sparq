@@ -148,13 +148,11 @@ pub fn merkle_root<let D: u32>(leaf: Field, member: Membership<D>) -> Field {
 /// Same fields and hash arities as envelope_policy::trust_member_digest.
 /// The method and Multikey come from the signed suite metadata.
 pub fn trusted_key_leaf(issuer: TermCell, method: TermCell, pk: Point) -> Field {
-    h5(
-        KEY_SET_LEAF,
-        issuer.enc(),
-        method.enc(),
-        h3(crate::suite_constants::SUITE_ID, pk.x, pk.y),
-        crate::term::iri_assertion_method().enc(),
-    )
+    trust_leaf(issuer, method, h3(crate::suite_constants::SUITE_ID, pk.x, pk.y))
+}
+
+pub(crate) fn trust_leaf(issuer: TermCell, method: TermCell, suite_key: Field) -> Field {
+    h5(KEY_SET_LEAF, issuer.enc(), method.enc(), suite_key, crate::term::iri_assertion_method().enc())
 }
 pub fn check_issuer<let N: u32, let K: u32>(
     c: OpenedCredential<N>,

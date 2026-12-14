@@ -30,6 +30,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 # Still TOGGLEABLE: `--no-default-features --features mmap,mimalloc,dict-spill` drops it.
 default = ["mmap", "mimalloc", "dict-spill", "jsonld"]
 mmap = ["sparq-core/mmap"]
+# Trade some scan orders for a smaller native store. Independent of compression.
+compact-index = ["sparq-core/compact-index"]
 # Spillable build-time term dictionary for `build` (bounded peak RSS; env-gated at
 # runtime via SPARQ_DICT_SPILL — default behavior is unchanged when the vars are unset).
 dict-spill = ["sparq-core/dict-spill"]

@@ -4,14 +4,14 @@
 //! evaluator runs; the generated program checks them independently.
 
 #[path = "interp_closed.rs"]
-mod closed;
+pub(crate) mod closed;
 
 #[path = "interp_path.rs"]
 mod path;
 
 use crate::{plan::*, Error};
 use oxrdf::Term;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::LazyLock};
 
 /// Canonical field word, big endian. The suite adapter owns its derivation.
 pub type Word = [u8; 32];
@@ -43,6 +43,17 @@ impl Cell {
             && (!self.bound
                 || (self.kind == other.kind && self.enc == other.enc && self.scope == other.scope))
     }
+
+    // SCAN keeps the first position's payload and matches later positions by term identity.
+    pub(crate) fn bind_scan_cell(&mut self, next: Self) -> bool {
+        if self.bound {
+            self.same_term(next)
+        } else {
+            *self = next;
+            true
+        }
+    }
+
     fn identity(self) -> (bool, Word, u8, u32) {
         (self.bound, self.enc, self.kind, self.scope)
     }
@@ -95,6 +106,14 @@ pub enum ResultValue {
 pub struct Trace {
     pub tables: Vec<Table>,
     pub result: ResultValue,
+}
+
+impl Trace {
+    /// Derive the public table for witness generation. For verification,
+    /// use the released RDF answer and `Answer::encode_for_plan` instead.
+    pub fn witness_result(&self, plan: &Plan) -> Result<ResultValue, Error> {
+        plan.circuit_result(&self.result)
+    }
 }
 
 /// A complete credential's cells, supplied in full to the opening contract.
@@ -182,20 +201,7 @@ pub fn evaluate_dataset(
     encoder: &impl EncodeTerm,
 ) -> Result<Trace, Error> {
     plan.check_credential_counts(&input_dataset.counts)?;
-    let params: Vec<Option<Cell>> = plan
-        .parameters
-        .iter()
-        .map(|p| match p {
-            Parameter::Term(t) => encoder.encode(t).and_then(|c| {
-                c.validate()?;
-                if !c.bound || c.scope != 0 {
-                    return Err(Error::Invalid("public constant".into()));
-                }
-                Ok(Some(c))
-            }),
-            Parameter::Index(_) => Ok(None),
-        })
-        .collect::<Result<_, _>>()?;
+    let params = parameter_cells(&plan.parameters, encoder)?;
     let mut dataset = vec![];
     for quad in &input_dataset.quads {
         for cell in quad {
@@ -247,7 +253,7 @@ pub fn evaluate_dataset(
                 let mut rows = vec![];
                 for row in input(*a) {
                     let (value, error) =
-                        eval(e, schema(*a), row, &params, &plan.parameters)?.ebv()?;
+                        eval::<false>(e, schema(*a), row, &params, &plan.parameters)?.ebv()?;
                     if value && !error {
                         rows.push(row.clone());
                     }
@@ -313,21 +319,51 @@ pub fn evaluate_dataset(
         ResultForm::Ask => ResultValue::Ask(!output.is_empty()),
         ResultForm::Select => ResultValue::Select {
             variables: plan
-                .result_schema()
-                .variables
+                .released_variables()
                 .iter()
                 .map(|&v| plan.variable_names[v as usize].clone())
                 .collect(),
-            rows: release_rows(output),
+            rows: release_rows(output, plan, &params)?,
         },
     };
+    if plan.released_set() {
+        // The terminal set witness is already in result-local blank-node
+        // scope and carries no private value keys.
+        if let ResultValue::Select { rows, .. } = plan.circuit_result(&result)? {
+            tables[plan.result as usize].rows = rows;
+        }
+    }
     Ok(Trace { tables, result })
 }
 
-fn scan_rows<'a>(
+pub(crate) fn parameter_cells(
+    parameters: &[Parameter],
+    encoder: &impl EncodeTerm,
+) -> Result<Vec<Option<Cell>>, Error> {
+    parameters
+        .iter()
+        .map(|p| match p {
+            Parameter::Term(t) => encoder.encode(t).and_then(|c| {
+                c.validate()?;
+                if !c.bound || c.scope != 0 {
+                    return Err(Error::Invalid("public constant".into()));
+                }
+                Ok(Some(c))
+            }),
+            Parameter::Index(_) => Ok(None),
+        })
+        .collect()
+}
+
+pub(crate) fn constant_ebv(expr: &Expr, parameters: &[Parameter]) -> Result<(bool, bool), Error> {
+    let cells = parameter_cells(parameters, &crate::credential::SuiteEncoder)?;
+    eval::<false>(expr, &[], &[], &cells, parameters)?.ebv()
+}
+
+fn scan_rows(
     pattern: &[Slot],
     variables: &[Var],
-    dataset: impl IntoIterator<Item = &'a [Cell; 4]>,
+    dataset: impl IntoIterator<Item = impl AsRef<[Cell]>>,
     parameters: &[Option<Cell>],
     context: Option<(&[Var], Option<&[Cell]>)>,
 ) -> Vec<Row> {
@@ -336,26 +372,24 @@ fn scan_rows<'a>(
     }
     let mut rows = vec![];
     let mut seen = BTreeSet::new();
-    for quad in dataset {
+    for cells in dataset {
+        let cells = cells.as_ref();
         let mut row = vec![Cell::default(); variables.len()];
         let mut matches = true;
         for (i, slot) in pattern.iter().enumerate() {
             match slot {
                 Slot::Parameter(p) => {
-                    matches &= quad[i].same_term(parameters[*p as usize].expect("term parameter"));
+                    matches &= cells[i].same_term(parameters[*p as usize].expect("term parameter"));
                 }
                 Slot::Variable(v) => {
                     let captured = context
                         .and_then(|(schema, row)| row.map(|row| lookup(schema, row, *v)))
                         .unwrap_or_default();
                     if captured.bound {
-                        matches &= quad[i].same_term(captured);
+                        matches &= cells[i].same_term(captured);
                     } else {
                         let col = variables.iter().position(|x| x == v).expect("scan schema");
-                        if row[col].bound {
-                            matches &= row[col].same_term(quad[i]);
-                        }
-                        row[col] = quad[i];
+                        matches &= row[col].bind_scan_cell(cells[i]);
                     }
                 }
             }
@@ -370,10 +404,10 @@ fn scan_rows<'a>(
 
 // Result blank nodes have presentation-local identities, independent of the
 // credential-local identities used by joins in private operator tables.
-fn release_rows(mut rows: Vec<Row>) -> Vec<Row> {
+fn release_rows(mut rows: Vec<Row>, plan: &Plan, params: &[Option<Cell>]) -> Result<Vec<Row>, Error> {
     let mut labels = std::collections::BTreeMap::new();
     for row in &mut rows {
-        for c in row {
+        for c in row.iter_mut() {
             if c.bound && c.kind == 2 {
                 let next = labels.len() as u32 + 1;
                 let label = *labels.entry((c.enc, c.scope)).or_insert(next);
@@ -385,13 +419,17 @@ fn release_rows(mut rows: Vec<Row>) -> Vec<Row> {
                     enc,
                     ..Cell::default()
                 };
-            } else {
-                *c = released_cell(*c);
             }
+        }
+        if !plan.disclosure.bindings.is_empty() {
+            *row = plan.expand_row(row, params)?;
+        }
+        for c in row {
+            *c = released_cell(*c);
         }
     }
     rows.sort_by_key(|r| row_key(r));
-    rows
+    Ok(rows)
 }
 
 // A released RDF term carries identity and RDF metadata, with no value-key claim.
@@ -404,7 +442,7 @@ pub(crate) fn released_cell(mut cell: Cell) -> Cell {
 pub(crate) fn row_key(row: &[Cell]) -> Vec<(bool, Word, u8, u32)> {
     row.iter().map(|c| c.identity()).collect()
 }
-fn lookup(schema: &[Var], row: &[Cell], v: Var) -> Cell {
+pub(crate) fn lookup(schema: &[Var], row: &[Cell], v: Var) -> Cell {
     schema
         .iter()
         .position(|&a| a == v)
@@ -427,7 +465,12 @@ impl Value {
                         "language-tagged effective boolean value".into(),
                     ));
                 }
-                0 if NUMERIC_BOOLEAN_DATATYPES.contains(&c.dt) => (false, false),
+                0 if INTEGER_DATATYPES.contains(&c.dt)
+                    || c.dt == *DECIMAL_DATATYPE
+                    || FLOAT_BOOLEAN_DATATYPES.contains(&c.dt) =>
+                {
+                    (false, false)
+                }
                 1 => {
                     check_exact_magnitude(c)?;
                     let mut zero = [0; 32];
@@ -475,21 +518,19 @@ fn datatype_id(iri: &[u8]) -> Word {
         iri,
     ))
 }
-static STRING_DATATYPE: std::sync::LazyLock<Word> =
-    std::sync::LazyLock::new(|| datatype_id(b"http://www.w3.org/2001/XMLSchema#string"));
-static LANGUAGE_STRING_DATATYPE: std::sync::LazyLock<Word> = std::sync::LazyLock::new(|| {
-    datatype_id(b"http://www.w3.org/1999/02/22-rdf-syntax-ns#langString")
-});
+static STRING_DATATYPE: LazyLock<Word> = LazyLock::new(|| xsd_datatype("string"));
+pub(crate) static LANGUAGE_STRING_DATATYPE: LazyLock<Word> =
+    LazyLock::new(|| datatype_id(b"http://www.w3.org/1999/02/22-rdf-syntax-ns#langString"));
 fn plain_string(c: Cell) -> bool {
     c.lang == [0; 32] || c.dt == *STRING_DATATYPE
 }
-static NUMERIC_BOOLEAN_DATATYPES: std::sync::LazyLock<Vec<Word>> = std::sync::LazyLock::new(|| {
+fn xsd_datatype(name: &str) -> Word {
+    datatype_id(format!("http://www.w3.org/2001/XMLSchema#{name}").as_bytes())
+}
+pub(crate) static DECIMAL_DATATYPE: LazyLock<Word> = LazyLock::new(|| xsd_datatype("decimal"));
+pub(crate) static INTEGER_DATATYPES: LazyLock<[Word; 13]> = LazyLock::new(|| {
     [
         "integer",
-        "decimal",
-        "double",
-        "float",
-        "boolean",
         "nonPositiveInteger",
         "negativeInteger",
         "long",
@@ -503,15 +544,15 @@ static NUMERIC_BOOLEAN_DATATYPES: std::sync::LazyLock<Vec<Word>> = std::sync::La
         "unsignedByte",
         "positiveInteger",
     ]
-    .iter()
-    .map(|name| datatype_id(format!("http://www.w3.org/2001/XMLSchema#{name}").as_bytes()))
-    .collect()
+    .map(xsd_datatype)
 });
+static FLOAT_BOOLEAN_DATATYPES: LazyLock<[Word; 3]> =
+    LazyLock::new(|| ["double", "float", "boolean"].map(xsd_datatype));
 fn string_cell(cell: Cell) -> bool {
     cell.kind == 3 && matches!(cell.key_class, 6 | 7)
 }
 
-fn compare(op: Compare, a: Value, b: Value) -> Result<Value, Error> {
+fn compare<const RELEASED: bool>(op: Compare, a: Value, b: Value) -> Result<Value, Error> {
     let (mut a, mut b) = match (a, b) {
         (Value::Term(a), Value::Term(b)) => (a, b),
         (Value::Boolean(a, ae), Value::Boolean(b, be)) => {
@@ -544,7 +585,7 @@ fn compare(op: Compare, a: Value, b: Value) -> Result<Value, Error> {
     }
     if op == Compare::Equal {
         for c in [&mut a, &mut b] {
-            if c.kind == 3 && c.dt == *STRING_DATATYPE {
+            if c.kind == 3 && (c.dt == *STRING_DATATYPE || c.dt == *LANGUAGE_STRING_DATATYPE) {
                 c.key_class = 6;
                 c.key = [0; 32];
                 c.key[1] = 6;
@@ -563,40 +604,27 @@ fn compare(op: Compare, a: Value, b: Value) -> Result<Value, Error> {
         return Err(Error::Unsupported("floating-point comparison".into()));
     }
     if a.kind == 3 && b.kind == 3 {
-        if matches!(a.key_class, 3 | 4 | 8) && matches!(b.key_class, 3 | 4 | 8) && a.dt != b.dt {
-            return Err(Error::Unsupported("mixed temporal datatypes".into()));
-        }
         if op != Compare::Equal
-            && string_cell(a)
-            && string_cell(b)
-            && ((!plain_string(a)) || (!plain_string(b)))
+            && ((string_cell(a) && string_cell(b) && (!plain_string(a) || !plain_string(b)))
+                || (RELEASED
+                    && a.dt == *LANGUAGE_STRING_DATATYPE
+                    && a.dt == b.dt
+                    && a.lang == b.lang))
         {
             return Err(Error::Unsupported("language-tagged string ordering".into()));
         }
         if matches!(a.key_class, 3 | 4 | 8)
             && matches!(b.key_class, 3 | 4 | 8)
+            && a.dt == b.dt
             && a.key_class != b.key_class
         {
             return Err(Error::Unsupported("mixed timezone comparison".into()));
         }
-        if op == Compare::Equal && string_cell(a) && string_cell(b) {
-            return Ok(Value::Boolean(a.same_term(b), false));
-        }
-        if op == Compare::Equal
-            && (a.dt == *LANGUAGE_STRING_DATATYPE || b.dt == *LANGUAGE_STRING_DATATYPE)
-        {
-            return Ok(Value::Boolean(a.same_term(b), !a.same_term(b)));
-        }
         if op == Compare::Equal && (string_cell(a) || string_cell(b)) {
-            return Ok(Value::Boolean(false, true));
+            return Ok(identity_equality(a, b));
         }
         if string_cell(a) && string_cell(b) && (a.key_class == 7 || b.key_class == 7) {
             return Err(Error::Unsupported("string comparison capacity".into()));
-        }
-        if op == Compare::Equal && (a.key_class == 0 || b.key_class == 0) {
-            return Err(Error::Unsupported(
-                "literal equality without a supported value key".into(),
-            ));
         }
     }
     if a.kind == 3
@@ -616,40 +644,42 @@ fn compare(op: Compare, a: Value, b: Value) -> Result<Value, Error> {
         ));
     }
     if op == Compare::Equal {
-        if a.kind != 3 || b.kind != 3 {
-            return Ok(Value::Boolean(a.same_term(b), false));
-        }
-        if a.same_term(b) {
-            return Ok(Value::Boolean(true, false));
-        }
+        return Ok(identity_equality(a, b));
     }
     Ok(Value::Boolean(false, true))
 }
 
-fn eval(
+// Value-comparable operands take precedence. For the remaining families,
+// distinct literals raise an error for ill-typed or unsupported values.
+// The equality view above classifies language strings by datatype.
+fn identity_equality(a: Cell, b: Cell) -> Value {
+    let same = a.same_term(b);
+    let unknown = a.kind == 3 && b.kind == 3 && (a.key_class == 0 || b.key_class == 0);
+    Value::Boolean(same, !same && unknown)
+}
+
+fn eval<const RELEASED: bool>(
     e: &Expr,
     schema: &[Var],
     row: &[Cell],
     params: &[Option<Cell>],
     public: &[Parameter],
 ) -> Result<Value, Error> {
+    let operand = |e| eval::<RELEASED>(e, schema, row, params, public);
+    let compare = compare::<RELEASED>;
     Ok(match e {
         Expr::Term(slot) => Value::Term(match slot {
             Slot::Variable(v) => lookup(schema, row, *v),
             Slot::Parameter(p) => params[*p as usize].expect("term parameter"),
         }),
-        Expr::Compare(op, a, b) => compare(
-            *op,
-            eval(a, schema, row, params, public)?,
-            eval(b, schema, row, params, public)?,
-        )?,
+        Expr::Compare(op, a, b) => compare(*op, operand(a)?, operand(b)?)?,
         Expr::Not(a) => {
-            let (v, e) = eval(a, schema, row, params, public)?.ebv()?;
+            let (v, e) = operand(a)?.ebv()?;
             Value::Boolean(!v, e)
         }
         Expr::And(a, b) | Expr::Or(a, b) => {
-            let (a, ae) = eval(a, schema, row, params, public)?.ebv()?;
-            let (b, be) = eval(b, schema, row, params, public)?.ebv()?;
+            let (a, ae) = operand(a)?.ebv()?;
+            let (b, be) = operand(b)?.ebv()?;
             if matches!(e, Expr::And(..)) {
                 Value::Boolean(a && b, (ae || be) && !(!a && !ae || !b && !be))
             } else {
@@ -667,7 +697,7 @@ fn eval(
             if count as usize > crate::plan::IN_CAPACITY {
                 return Err(Error::Capacity("IN list".into()));
             }
-            let a = eval(value, schema, row, params, public)?;
+            let a = operand(value)?;
             let mut matched = false;
             let mut error = false;
             for i in 0..count {
@@ -680,12 +710,11 @@ fn eval(
             Value::Boolean(matched, error && !matched)
         }
         Expr::In(a, bs) => {
-            let a = eval(a, schema, row, params, public)?;
+            let a = operand(a)?;
             let mut matched = false;
             let mut error = false;
             for b in bs {
-                let (v, e) =
-                    compare(Compare::Equal, a, eval(b, schema, row, params, public)?)?.ebv()?;
+                let (v, e) = compare(Compare::Equal, a, operand(b)?)?.ebv()?;
                 matched |= v && !e;
                 error |= e;
             }

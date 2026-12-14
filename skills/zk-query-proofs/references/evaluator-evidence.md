@@ -122,8 +122,9 @@ recorded at that revision.
   the non-ignored job-parser and policy tests in `vcq_authenticated_genuine.rs`,
   and the V3 adapter tests again with both features enabled.
 - `actual-authrdf-direct-execution` is the only command with `--ignored`, and it
-  selects one target. Its four tests run the embedded V5 guest (and one exact-guest
-  control rejecting V5 input) in the real `r0vm` executor. They create no proof,
+  selects one target. Its seven tests run the embedded V5 guest (and one exact-guest
+  control rejecting V5 input) in the real `r0vm` executor. They cover P-256
+  and ML-DSA-44 signature checks inside the image. They create no proof,
   receipt or presentation, and a direct execution never counts as a receipt.
   `RISC0_DEV_MODE` must be unset for these tests, not merely `0`.
 - The ignored genuine drivers (`authenticated_rdf_genuine`,

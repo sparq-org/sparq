@@ -79,7 +79,7 @@ fn all_aggregate(a: &AggregateExpression, visitor: &mut impl Visitor) -> bool {
         }
 }
 
-fn all_expr(e: &Expression, visitor: &mut impl Visitor) -> bool {
+pub(crate) fn all_expr(e: &Expression, visitor: &mut impl Visitor) -> bool {
     visitor.expression(e)
         && match e {
             Expression::NamedNode(_)

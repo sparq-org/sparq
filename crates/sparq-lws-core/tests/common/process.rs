@@ -134,6 +134,19 @@ impl Process {
         );
     }
 
+    pub fn assert_boot_refusal(self, expected: impl std::fmt::Debug) -> String {
+        let output = self.finish();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "boot refusal exit: {stderr}");
+        let diagnostic = format!("Error: {expected:?}");
+        assert_eq!(
+            stderr.lines().last(),
+            Some(diagnostic.as_str()),
+            "wrong boot refusal: {stderr}"
+        );
+        stderr
+    }
+
     pub fn finish(self) -> Output {
         self.finish_with_timeout(Duration::from_secs(20))
     }

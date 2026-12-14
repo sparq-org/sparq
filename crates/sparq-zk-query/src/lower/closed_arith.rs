@@ -41,14 +41,12 @@ impl Builder {
                         if let crate::plan::Parameter::Term(oxrdf::Term::Literal(l)) =
                             &self.plan.parameters[p as usize]
                         {
-                            if !matches!(
-                                l.datatype().as_str(),
-                                "http://www.w3.org/2001/XMLSchema#integer"
-                                    | "http://www.w3.org/2001/XMLSchema#decimal"
+                            // Other constants use the same checked term dispatch as variables.
+                            if matches!(
+                                l.datatype(),
+                                oxrdf::vocab::xsd::FLOAT | oxrdf::vocab::xsd::DOUBLE
                             ) {
-                                return Err(Error::Unsupported(
-                                    "lane D integer arithmetic operands".into(),
-                                ));
+                                return Err(Error::Unsupported("floating-point arithmetic".into()));
                             }
                         }
                     }

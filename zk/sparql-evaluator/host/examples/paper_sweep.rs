@@ -352,7 +352,7 @@ fn run(
     let policy = Policy::new(vec![AuthorizedKey {
         issuer: issuer.into(),
         verification_method: vm.into(),
-        public_key: public,
+        public_key: public.to_vec(),
     }])
     .with_cryptosuite(config.suite)
     .with_signature_mode(config.mode);

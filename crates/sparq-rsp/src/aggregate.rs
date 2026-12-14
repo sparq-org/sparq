@@ -50,7 +50,9 @@ pub fn window_aggregate(window: &WindowResult, var: &str, aggregate: Agg) -> Opt
         .filter_map(Option::as_ref)
         .filter_map(|value| match value {
             Term::Literal(literal) => {
-                sparq_core::numeric_cache_value(literal.value(), literal.datatype().as_str())
+                // The f64 fold still counts decimals that need exact comparisons.
+                sparq_core::numeric_literal_f64(literal.value(), literal.datatype().as_str())
+                    .filter(|value| !value.is_nan())
             }
             _ => None,
         })

@@ -376,27 +376,7 @@ pub(super) fn eval_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[
     }
 }
 
-/// Correlated `EXISTS { inner }` for one outer solution row. The bounded
-/// BGP/Join/UNION/FILTER/MINUS branch constrains captured IRI/literal values and
-/// removes their columns before MINUS observes child domains, per SPARQL 1.1.
-/// Other shapes retain the native practical compatibility evaluation, including
-/// the unresolved blank-node and variable-only-position substitution cases.
-/// These fallbacks are not a claim of complete published-2013 correlation support.
-///
-/// The inner pattern is evaluated against `graph`, which inside `GRAPH <g> { … }`
-/// is the active named graph — so an EXISTS nested in a GRAPH pattern sees the same
-/// dataset as its surrounding group, per the spec.
-///
-/// Note: the inner evaluation is re-run per outer row (the expression evaluator is
-/// read-only, so there is no per-FILTER place to memoise the inner bindings). Fine
-/// for correctness and small/mid results; a shared cache is a follow-up optimisation.
-///
-/// sq-rd2 early-exit: when the inner pattern shares NO in-scope variable
-/// with a BOUND outer cell, the row's compatibility test is vacuous — EXISTS is true
-/// iff the inner has ANY solution. That uncorrelated case routes through the same
-/// first-solution-stop path as ASK (`Slice { LIMIT 1 }`, which the single-pattern
-/// scan / count pushdown answers without materialising the whole relation) instead
-/// of building every inner solution just to call `.any()` on it.
+/// Evaluate EXISTS for a single outer solution in the current active graph.
 pub(super) fn eval_exists(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[Id], inner: &GraphPattern) -> Result<bool, String> {
     // (sq-7d3dj.30.11, PR #1785 review) Defence-in-depth against the id-fast column set
     // leaking into EXISTS re-entry: install an EMPTY set for the whole inner evaluation, so a
@@ -431,10 +411,10 @@ pub(super) fn eval_exists_inner(
     // including variables used only in FILTER expressions. A separate local
     // vocabulary preserves actual term identity across graph/local ID spaces.
     let mut inner_local = LocalVocab {
-        ebv_semantics: local.ebv_semantics,
         correlation: local.correlation.clone(),
-        dataset: local.dataset,
-        ..LocalVocab::default()
+        substitute_nested_exists: local.substitute_nested_exists
+            || exists_domain::has_projection_or_optional(inner),
+        ..local.nested()
     };
     for (column, variable) in b.vars.iter().enumerate() {
         if let Some(term) = term_of(graph, local, row[column]) {
@@ -445,27 +425,14 @@ pub(super) fn eval_exists_inner(
         }
     }
 
-    // MINUS observes solution domains before final compatibility. For
-    // the admitted BGP/projected-set/Join/UNION/FILTER/MINUS shape, restrict and remove each
-    // bound IRI/literal column before its parent operator can inspect domains.
-    if exists_domain::required(inner, &inner_local.correlation) {
-        inner_local.substitute_exists_domains = true;
-        let result = eval_graph_pattern(graph, &mut inner_local, inner)?;
-        return Ok(!result.rows.is_empty());
-    }
-
-    // Only shared solution columns require the compatibility scan below.
-    // Expression-only dependencies are already captured in inner_local and
-    // therefore remain valid under the first-solution shortcut.
-    let mut correlated = false;
-    inner.on_in_scope_variable(|v| {
-        if inner_local.correlation.contains_key(v) {
-            correlated = true;
-        }
-    });
+    let correlated = inner_local
+        .correlation
+        .keys()
+        .any(|v| antijoin::pattern_has_var(inner, v));
     if !correlated {
-        // First-solution stop, reusing the ASK machinery (count pushdown / capped
-        // single-pattern scan). zk-trace stays armed inside via the scope above.
+        // Reuse the ASK first-solution path with tracing still armed. Its
+        // rows can bind a variable left free by UNDEF, so a nested EXISTS
+        // still inherits the substitution rule.
         let sliced = GraphPattern::Slice {
             inner: Box::new(inner.clone()),
             start: 0,
@@ -474,6 +441,14 @@ pub(super) fn eval_exists_inner(
         let b1 = eval_modified(graph, &mut inner_local, &sliced)?;
         budget::check(b1.rows.len())?;
         return Ok(!b1.rows.is_empty());
+    }
+
+    if inner_local.substitute_nested_exists
+        || exists_domain::required(inner, &inner_local.correlation)
+    {
+        inner_local.substitute_exists_domains = true;
+        let result = eval_graph_pattern(graph, &mut inner_local, inner)?;
+        return Ok(!result.rows.is_empty());
     }
 
     let inner_b = eval_graph_pattern(graph, &mut inner_local, inner)?;
@@ -492,23 +467,32 @@ pub(super) fn eval_exists_inner(
         })
         .collect();
     Ok(inner_b.rows.iter().any(|irow| {
-        shared.iter().all(|&(ic, expected, graph_id)| {
-            let actual = irow[ic];
-            actual == NO_ID
-                || if !is_local(actual) {
-                    graph_id == Some(actual)
-                } else {
-                    inner_local.term(actual) == expected
-                }
+        shared.iter().all(|&(column, term, id)| {
+            exists_domain::compatible_cell(&inner_local, irow[column], term, id)
         })
     }))
 }
 
-/// Fast numeric evaluation that never materialises a term: a numeric variable
-/// resolves to its value via the dictionary cache, a numeric literal via one
-/// parse, and arithmetic recurses. Returns `None` for anything non-numeric, so
-/// the caller falls back to the full (identity-preserving) `eval_expr` path.
-/// Used only where the value — not the term — matters (comparison / arithmetic).
+// Num::neg promotes an overflowing integer or decimal to double. Decline
+// these images before the tie recheck can negate the original digits. Nearby
+// values sharing an image also take the typed path, which knows their tier.
+// A scaled decimal with an i128::MIN mantissa already misses the cache.
+fn cached_negation(value: f64) -> Option<f64> {
+    (value != i64::MIN as f64 && value != i128::MIN as f64).then_some(-value)
+}
+
+// The arithmetic shortcut widens integers to Dec, losing the distinction
+// between i64::MIN (negation overflows) and the same decimal (it fits).
+fn decimal_negation(d: Dec) -> Option<Dec> {
+    if d.scale == 0 && d.mant == i128::from(i64::MIN) {
+        return None;
+    }
+    Some(Dec { mant: d.mant.checked_neg()?, scale: d.scale })
+}
+
+/// Fast comparison operand lookup for variables, literals and unary signs.
+/// Callers already route binary arithmetic through exact or typed evaluation.
+/// A cache miss or possible negation overflow also requires the typed path.
 pub(super) fn eval_numeric(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[Id], e: &Expression) -> Option<f64> {
     use Expression::*;
     match e {
@@ -530,12 +514,8 @@ pub(super) fn eval_numeric(graph: &Graph, local: &LocalVocab, b: &Bindings, row:
         // (`numeric_cache_f64`), so a datatype-ill-formed literal constant (`"1.5"^^xsd:integer`)
         // is a type error on this fast comparison path exactly as the graph-term side is.
         Literal(l) => numeric_cache_f64(l),
-        Add(a, c) => Some(eval_numeric(graph, local, b, row, a)? + eval_numeric(graph, local, b, row, c)?),
-        Subtract(a, c) => Some(eval_numeric(graph, local, b, row, a)? - eval_numeric(graph, local, b, row, c)?),
-        Multiply(a, c) => Some(eval_numeric(graph, local, b, row, a)? * eval_numeric(graph, local, b, row, c)?),
-        Divide(a, c) => Some(eval_numeric(graph, local, b, row, a)? / eval_numeric(graph, local, b, row, c)?),
         UnaryPlus(a) => eval_numeric(graph, local, b, row, a),
-        UnaryMinus(a) => Some(-eval_numeric(graph, local, b, row, a)?),
+        UnaryMinus(a) => cached_negation(eval_numeric(graph, local, b, row, a)?),
         _ => None,
     }
 }
@@ -723,18 +703,8 @@ pub(super) fn eval_compiled_numeric(graph: &Graph, local: &LocalVocab, row: &[Id
         }
         // sq-6b1lj: datatype-aware, verbatim-validated constant, matching `eval_numeric`.
         Literal(l, _) => numeric_cache_f64(l),
-        Add(a, d) => Some(eval_compiled_numeric(graph, local, row, a)? + eval_compiled_numeric(graph, local, row, d)?),
-        Subtract(a, d) => {
-            Some(eval_compiled_numeric(graph, local, row, a)? - eval_compiled_numeric(graph, local, row, d)?)
-        }
-        Multiply(a, d) => {
-            Some(eval_compiled_numeric(graph, local, row, a)? * eval_compiled_numeric(graph, local, row, d)?)
-        }
-        Divide(a, d) => {
-            Some(eval_compiled_numeric(graph, local, row, a)? / eval_compiled_numeric(graph, local, row, d)?)
-        }
         UnaryPlus(a) => eval_compiled_numeric(graph, local, row, a),
-        UnaryMinus(a) => Some(-eval_compiled_numeric(graph, local, row, a)?),
+        UnaryMinus(a) => cached_negation(eval_compiled_numeric(graph, local, row, a)?),
         _ => None,
     }
 }
@@ -798,10 +768,7 @@ pub(super) fn eval_compiled_dec(graph: &Graph, local: &LocalVocab, row: &[Id], e
             eval_compiled_dec(graph, local, row, a)?.checked_mul(eval_compiled_dec(graph, local, row, d)?)
         }
         UnaryPlus(a) => eval_compiled_dec(graph, local, row, a),
-        UnaryMinus(a) => {
-            let d = eval_compiled_dec(graph, local, row, a)?;
-            Some(Dec { mant: d.mant.checked_neg()?, scale: d.scale })
-        }
+        UnaryMinus(a) => decimal_negation(eval_compiled_dec(graph, local, row, a)?),
         _ => None,
     }
 }
@@ -834,27 +801,12 @@ pub(super) fn eval_compiled_exact_lexical(graph: &Graph, local: &LocalVocab, row
 // Keep existing callers on the substrate's single exact decimal comparator.
 pub(super) use sparq_substrate::numeric::cmp_plain_decimal as cmp_decimal_str;
 
-/// Significant decimal digits in a numeric lexical — used to decide whether the f64
-/// sargable path is precision-safe (<= 15 digits round-trips through f64 unambiguously).
-pub(super) fn sig_digits(s: &str) -> usize {
-    let (_, int, frac) = match split_decimal(s) {
-        Some(p) => p,
-        None => return usize::MAX,
-    };
-    if int.is_empty() {
-        // 0.00123 -> significant digits start at the first non-zero fraction digit.
-        frac.trim_start_matches('0').len()
-    } else {
-        int.len() + frac.len()
-    }
-}
-
 /// `true` if the expression performs arithmetic (`+ - * /`, possibly under a unary sign), so a
 /// comparison over it must not use the untyped f64 fast path: integer/decimal arithmetic is
 /// decided exactly, and float/double arithmetic in its promoted tier by the typed evaluator
-/// (value comparison is monotonic; arithmetic introduces rounding the tier determines). The
-/// unary sign alone is exact in every tier, and numeric functions are not evaluated by the
-/// fast path at all.
+/// (e.g. `"16777217"^^xsd:float + 1` rounds to 16777216 in the float tier).
+/// The cache handles unary signs unless negation could overflow.
+/// Numeric functions are not evaluated by the fast path at all.
 pub(super) fn expr_has_arith(e: &Expression) -> bool {
     use Expression::*;
     match e {
@@ -866,7 +818,7 @@ pub(super) fn expr_has_arith(e: &Expression) -> bool {
 
 /// Evaluates an expression EXACTLY as a fixed-point decimal, for integer/decimal operands
 /// and `+ - *`. `None` for anything not exactly representable this way (division, doubles,
-/// non-numeric operands, overflow) — the caller then uses the f64 path.
+/// non-numeric operands, overflow) — the caller then uses the typed evaluator.
 pub(super) fn eval_dec(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[Id], e: &Expression) -> Option<Dec> {
     use Expression::*;
     match e {
@@ -886,10 +838,7 @@ pub(super) fn eval_dec(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[I
         Subtract(a, c) => eval_dec(graph, local, b, row, a)?.checked_sub(eval_dec(graph, local, b, row, c)?),
         Multiply(a, c) => eval_dec(graph, local, b, row, a)?.checked_mul(eval_dec(graph, local, b, row, c)?),
         UnaryPlus(a) => eval_dec(graph, local, b, row, a),
-        UnaryMinus(a) => {
-            let d = eval_dec(graph, local, b, row, a)?;
-            Some(Dec { mant: d.mant.checked_neg()?, scale: d.scale })
-        }
+        UnaryMinus(a) => decimal_negation(eval_dec(graph, local, b, row, a)?),
         _ => None,
     }
 }
@@ -918,10 +867,6 @@ pub(super) fn cmp_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[I
     // Fast path: both sides numeric -> compare f64 directly, no term materialised.
     // Reaching here means BOTH operands are numeric, so a `None` partial_cmp is a
     // NaN value (op:numeric ordering of NaN is false) — NOT a cross-type error.
-    // The f64 fast path below evaluates arithmetic UNTYPED (always in f64), but XPath evaluates
-    // it in the promoted tier: `"16777217"^^xsd:float + 1` is a FLOAT and rounds to 16777216.
-    // Arithmetic the exact path above did not decide (a float/double operand) takes the typed
-    // evaluator instead.
     let fast = if arith { None } else { eval_numeric(graph, local, b, row, a).zip(eval_numeric(graph, local, b, row, c)) };
     if let Some((x, y)) = fast {
         // f64 rounding is monotonic — it only ever COLLAPSES distinct values to equal,
@@ -998,10 +943,6 @@ pub(super) fn equal_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &
         }
     }
     // Fast path: both numeric (NaN == NaN is false, matching op:numeric-equal).
-    // The f64 fast path below evaluates arithmetic UNTYPED (always in f64), but XPath evaluates
-    // it in the promoted tier: `"16777217"^^xsd:float + 1` is a FLOAT and rounds to 16777216.
-    // Arithmetic the exact path above did not decide (a float/double operand) takes the typed
-    // evaluator instead.
     let fast = if arith { None } else { eval_numeric(graph, local, b, row, a).zip(eval_numeric(graph, local, b, row, c)) };
     if let Some((x, y)) = fast {
         // Re-check exactly when f64 says equal (see `cmp_expr`): distinct integers > 2^53
@@ -1369,9 +1310,9 @@ pub(super) fn as_num(v: &Value) -> Option<f64> {
     match v {
         Value::Num(n) => Some(n.f64()),
         Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-        // Keep scalar comparisons and caches on the same raw
-        // lexical/facet acceptance path; string constructors preprocess separately.
-        Value::Term(Term::Literal(l)) => numeric_cache_f64(l),
+        // Total ordering still needs an image for uncached decimals and NaN.
+        // CompareTerm::exact_cmp orders exact values that share an image.
+        Value::Term(Term::Literal(l)) => sparq_core::numeric_literal_f64(l.value(), l.datatype().as_str()),
         _ => None,
     }
 }
@@ -1384,15 +1325,10 @@ pub(super) fn is_numeric_dt(l: &Literal) -> bool {
         || dt == xsd::FLOAT.as_str()
 }
 
-/// Returns the raw literal's numeric image within the shared cache lane.
-/// Invalid lexical forms, subtype facets and unsupported representations return None.
+/// Constants and locally interned terms use the same admission rule as stored terms.
 #[inline]
 pub(super) fn numeric_cache_f64(l: &Literal) -> Option<f64> {
-    if is_numeric_dt(l) && Num::of_literal(l).is_some() {
-        sparq_core::numeric_lexical_f64(l.value(), l.datatype().as_str())
-    } else {
-        None
-    }
+    sparq_core::numeric_cache_value(l.value(), l.datatype().as_str())
 }
 
 // sq-vezew (epic sq-qonbz, Phase 4): the engine implements the substrate's
@@ -1540,13 +1476,16 @@ pub(crate) fn compare_numeric_literals(a: &Literal, b: &Literal) -> Ordering {
 }
 
 /// SPARQL built-in function calls (`STR`, `LANG`, `CONCAT`, `SUBSTR`, type tests, numeric, …).
-/// Unsupported functions (hashes, dateTime, REGEX, BNODE/RAND/UUID) return a clear error rather
-/// than a silent wrong answer. SPARQL type errors map to `Value::Error` (EBV false; unbound on BIND).
+/// Unsupported functions return an error. SPARQL type errors map to
+/// `Value::Error` (EBV false, unbound on BIND).
 ///
 /// Inner body of SPARQL function evaluation, generic over the per-argument evaluator `ev`.
 /// Called both from [`eval_function`] (with `eval_expr` as evaluator) and from [`eval_compiled`]
 /// (with `eval_compiled` as evaluator). sq-7d3dj.4.
 pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
+    graph: &Graph,
+    local: &LocalVocab,
+    b: &Bindings,
     f: &spargebra::algebra::Function,
     nargs: usize,
     ev: E,
@@ -1769,22 +1708,29 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
             None => Value::Error,
         },
         F::BNode => {
+            use view::BNODE_PREFIX;
+            let fallback;
+            let occupied = match &local.blank_nodes {
+                Some(nodes) => nodes,
+                None => {
+                    fallback = view::BlankNodes::new(local.dataset.unwrap_or(graph), view::snapshot());
+                    &fallback
+                }
+            };
             if nargs == 0 {
                 // BNODE(): a fresh blank node per call.
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Value::Term(Term::BlankNode(BlankNode::new_unchecked(format!("fnb{n}"))))
+                fresh_bnode(occupied, format_args!("{BNODE_PREFIX}{n}"))
             } else {
-                // BNODE(str): the label is derived from (solution-row scope, argument),
-                // so equal arguments within ONE solution map to the same blank node and
-                // everything else stays distinct (see ROW_SCOPE).
+                // Equal arguments within one solution share a blank node.
                 match string_literal(&ev(0)?) {
                     Some(s) => {
-                        let (scope, idx) = ROW_SCOPE.get();
-                        Value::Term(Term::BlankNode(BlankNode::new_unchecked(format!(
-                            "fnb{scope:x}r{idx}h{:016x}",
-                            fx64(&s)
-                        ))))
+                        let (scope, idx) = b.bnode_solution(ROW_INDEX.get());
+                        fresh_bnode(
+                            occupied,
+                            format_args!("{BNODE_PREFIX}{scope:x}r{idx}h{:016x}", fx64(&s)),
+                        )
                     }
                     None => Value::Error,
                 }
@@ -1962,7 +1908,7 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
                     } else { literal.value() };
                     budget::check_temporal(lexical, nn.as_str())?;
                 }
-                if let Some(out) = eval_cast(nn.as_str(), &vals[0]) {
+                if let Some(out) = eval_cast(nn.as_ref(), &vals[0]) {
                     return Ok(out);
                 }
             }
@@ -1991,10 +1937,10 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
             }
             return Err(format!("unsupported SPARQL function: Custom({})", nn.as_str()));
         }
-        // With every default feature on, the arms above are exhaustive (the
-        // `F::Custom` arm is no longer guarded on arity); this arm is reached
-        // only when the feature-gated builtins (regex / digest / native-only
-        // UUID) are compiled out — i.e. the wasm build.
+        // The default native build can exhaust all variants above.
+        // Disabled builtins and variants enabled only in the parser
+        // (e.g. ADJUST via feature unification) fail before requesting
+        // any argument. Scalar programs must preserve that order.
         #[allow(unreachable_patterns)]
         other => return Err(format!("unsupported SPARQL function: {other:?}")),
     })
@@ -2009,7 +1955,9 @@ pub(super) fn eval_function(
     f: &spargebra::algebra::Function,
     args: &[Expression],
 ) -> Result<Value, String> {
-    eval_function_inner(f, args.len(), |i| eval_expr(graph, local, b, row, &args[i]))
+    eval_function_inner(graph, local, b, f, args.len(), |i| {
+        eval_expr(graph, local, b, row, &args[i])
+    })
 }
 
 // ── Compiled comparison / arithmetic helpers (sq-7d3dj.4) ───────────────────────────────
@@ -2040,10 +1988,6 @@ pub(super) fn cmp_compiled(
             }
         }
     }
-    // The f64 fast path below evaluates arithmetic UNTYPED (always in f64), but XPath evaluates
-    // it in the promoted tier: `"16777217"^^xsd:float + 1` is a FLOAT and rounds to 16777216.
-    // Arithmetic the exact path above did not decide (a float/double operand) takes the typed
-    // evaluator instead.
     let fast = if arith {
         None
     } else {
@@ -2163,10 +2107,6 @@ pub(super) fn equal_compiled(
             }
         }
     }
-    // The f64 fast path below evaluates arithmetic UNTYPED (always in f64), but XPath evaluates
-    // it in the promoted tier: `"16777217"^^xsd:float + 1` is a FLOAT and rounds to 16777216.
-    // Arithmetic the exact path above did not decide (a float/double operand) takes the typed
-    // evaluator instead.
     let fast = if arith {
         None
     } else {
@@ -2313,9 +2253,9 @@ pub(super) fn eval_compiled(
             }
             Ok(if errored { Value::Error } else { Value::Bool(false) })
         }
-        FunctionCall(f, args) => {
-            eval_function_inner(f, args.len(), |i| eval_compiled(graph, local, b, row, &args[i]))
-        }
+        FunctionCall(f, args) => eval_function_inner(graph, local, b, f, args.len(), |i| {
+            eval_compiled(graph, local, b, row, &args[i])
+        }),
         Exists(inner) => Ok(Value::Bool(eval_exists(graph, local, b, row, inner)?)),
     }
 }
@@ -2411,12 +2351,41 @@ pub(super) fn dec_trim(d: Dec) -> String {
     d.lexical()
 }
 
-/// The XSD constructor-cast table. `None` when `target` is not a recognised cast IRI
-/// (the caller reports an unsupported function); `Some(Value::Error)` for a cast that
-/// fails per XPath (invalid source lexical, wrong source type, NaN/INF to exact types).
+/// Unary constructors take precedence over registered extensions. The theta
+/// anti-join uses the same set to distinguish casts from opaque callbacks.
+#[derive(PartialEq, Eq)]
+pub(super) enum XsdCast {
+    String,
+    Boolean,
+    DateTime,
+    Integer,
+    Decimal,
+    Float,
+    Double,
+}
+
+impl XsdCast {
+    pub(super) fn from_iri(iri: oxrdf::NamedNodeRef<'_>) -> Option<Self> {
+        Some(match iri {
+            xsd::STRING => Self::String,
+            xsd::BOOLEAN => Self::Boolean,
+            xsd::DATE_TIME => Self::DateTime,
+            xsd::INTEGER => Self::Integer,
+            xsd::DECIMAL => Self::Decimal,
+            xsd::FLOAT => Self::Float,
+            xsd::DOUBLE => Self::Double,
+            _ => return None,
+        })
+    }
+}
+
+/// The XSD constructor-cast table. `None` leaves the IRI for extension lookup.
+/// A failed cast (invalid lexical, wrong source type or NaN/INF to an exact
+/// type) returns `Some(Value::Error)`.
 /// The result LEXICAL forms follow the conventions of the W3C cast test expected
 /// results (which track the reference implementations), varying by source type.
-pub(super) fn eval_cast(target: &str, v: &Value) -> Option<Value> {
+fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
+    let target = XsdCast::from_iri(iri)?;
     // The source as a STRING lexical only when it is a simple/xsd:string literal
     // (language-tagged literals and non-string types are NOT castable as strings).
     let src_str = || match v {
@@ -2429,7 +2398,7 @@ pub(super) fn eval_cast(target: &str, v: &Value) -> Option<Value> {
     let typed = |lex: String, dt: oxrdf::NamedNodeRef<'_>| Value::Term(Term::Literal(Literal::new_typed_literal(lex, dt)));
     // Classify a numeric SOURCE by its tower type (computed value or literal).
     let src_num = || as_numeric(v).filter(|_| !matches!(v, Value::Bool(_)));
-    if target == xsd::STRING.as_str() {
+    if target == XsdCast::String {
         // STR semantics with VALUE canonicalisation for typed sources: booleans print
         // true/false, decimals trim trailing zeros ("0.0" -> "0"), float/double print
         // plain when integral ("0E1" -> "0") — everything else keeps its lexical.
@@ -2453,7 +2422,7 @@ pub(super) fn eval_cast(target: &str, v: &Value) -> Option<Value> {
             other => value_str(other).map(|s| typed(s, xsd::STRING)).unwrap_or(Value::Error),
         });
     }
-    if target == xsd::BOOLEAN.as_str() {
+    if target == XsdCast::Boolean {
         if let Some(b) = as_bool_val(v) {
             return Some(Value::Bool(b));
         }
@@ -2466,7 +2435,7 @@ pub(super) fn eval_cast(target: &str, v: &Value) -> Option<Value> {
             _ => Value::Error,
         });
     }
-    if target == xsd::DATE_TIME.as_str() {
+    if target == XsdCast::DateTime {
         return Some(match v {
             Value::Term(Term::Literal(l))
                 if (l.datatype() == xsd::DATE_TIME || l.datatype() == xsd::DATE_TIME_STAMP)
@@ -2480,14 +2449,7 @@ pub(super) fn eval_cast(target: &str, v: &Value) -> Option<Value> {
             },
         });
     }
-    let is_int = target == xsd::INTEGER.as_str();
-    let is_dec = target == xsd::DECIMAL.as_str();
-    let is_flt = target == xsd::FLOAT.as_str();
-    let is_dbl = target == xsd::DOUBLE.as_str();
-    if !(is_int || is_dec || is_flt || is_dbl) {
-        return None; // not a cast IRI this engine knows
-    }
-    if is_int {
+    if target == XsdCast::Integer {
         // Truncate toward zero; strings must be valid xsd:integer lexicals.
         if let Some(b) = as_bool_val(v) {
             return Some(Value::Num(Num::Int(b as i64)));
@@ -2521,7 +2483,7 @@ pub(super) fn eval_cast(target: &str, v: &Value) -> Option<Value> {
             sparq_core::numeric_literal_valid(&s, xsd::INTEGER.as_str()), s.parse::<i64>().ok()))
             .map(|i| Value::Num(Num::Int(i))).unwrap_or(Value::Error));
     }
-    if is_dec {
+    if target == XsdCast::Decimal {
         if let Some(b) = as_bool_val(v) {
             return Some(typed(if b { "1.0" } else { "0.0" }.to_string(), xsd::DECIMAL));
         }
@@ -2552,6 +2514,7 @@ pub(super) fn eval_cast(target: &str, v: &Value) -> Option<Value> {
         );
     }
     // float / double
+    let is_flt = target == XsdCast::Float;
     let dt = if is_flt { xsd::FLOAT } else { xsd::DOUBLE };
     if let Some(b) = as_bool_val(v) {
         return Some(typed(if b { "1.0E0" } else { "0E0" }.to_string(), dt));
@@ -2654,13 +2617,23 @@ pub(super) fn resolve_iri(s: &str) -> Option<oxrdf::NamedNode> {
 }
 
 thread_local! {
-    /// The identity of the solution row an expression is being evaluated for:
-    /// (bindings identity — the rows buffer address —, row index). Set by the per-row
-    /// evaluation loops (BIND / FILTER); BNODE(str) derives its label from it, so equal
-    /// arguments within one solution share a blank node while distinct solutions get
-    /// distinct ones. The buffer address is stable across consecutive Extends over the
-    /// same Bindings (the SELECT-expression case the per-solution rule exists for).
-    pub(super) static ROW_SCOPE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    static ROW_INDEX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The row within the current bindings. Nested expressions (e.g. EXISTS)
+/// and work stolen by a Rayon worker must restore the enclosing row.
+pub(super) struct RowIndex(usize);
+
+impl RowIndex {
+    pub(super) fn enter(index: usize) -> Self {
+        Self(ROW_INDEX.replace(index))
+    }
+}
+
+impl Drop for RowIndex {
+    fn drop(&mut self) {
+        ROW_INDEX.set(self.0);
+    }
 }
 
 /// The query execution's `NOW()` instant as an `xsd:dateTime` lexical (civil-from-days
@@ -2688,6 +2661,18 @@ pub(super) fn now_lexical() -> String {
     format!("{year:04}-{month:02}-{day:02}T{h:02}:{mi:02}:{s:02}Z")
 }
 
+/// SPARQL 1.1 §17.4.2.9 requires freshness before either term comparison or
+/// ID lookup. Neither base format contains '_', so retries for different
+/// bases stay disjoint. Identical BNODE(str) calls repeat the same search.
+fn fresh_bnode(occupied: &view::BlankNodes, base: std::fmt::Arguments<'_>) -> Value {
+    let mut term = Term::BlankNode(BlankNode::new_unchecked(base.to_string()));
+    let mut suffix = 0u64;
+    while occupied.contains(&term) {
+        term = Term::BlankNode(BlankNode::new_unchecked(format!("{base}_{suffix}")));
+        suffix += 1;
+    }
+    Value::Term(term)
+}
 
 /// 64-bit FxHash of a string (label material for BNODE(str)).
 pub(super) fn fx64(s: &str) -> u64 {

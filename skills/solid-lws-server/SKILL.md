@@ -384,6 +384,12 @@ primitive atomically publishes the insert record and directory, allocates its vi
 sequence and refreshes validators while the target still names `key`. Its default
 refuses. Composite append uses publication rather than a preliminary metadata bump,
 so a read snapshot cannot acquire an insert after its validators were issued.
+If publication loses to a fold, the store calls `SparqClient::fold_successor`
+with the original key and retries once with the same insert blob against the
+current key. A fold records its direct predecessor in the same index transaction.
+Inserts preserve that record, and replacement or deletion clears it. The default
+`fold_successor` reports no known successor. Other publication races return a
+retryable resource-change error.
 HTTP append and fold publication uses both the nonce fence and the active writer
 epoch, with confirmation through a unique receipt under the same serial-update
 backend assumption as reclamation. A superseded epoch is reported as refused before
@@ -406,8 +412,9 @@ retained version and trash records keep that same pod when folded, and their
 catalog metadata follows the new pointer in the same index transaction.
 The old directory is reclaimed when no live record, version or hold names its key.
 The first uncached read assembles the chain; a successful fold lets later reads use
-the folded base. Folding is best effort: a full shared quota or unsupported index
-can defer it while the original snapshot remains intact and readable.
+the folded base. Folding is best effort. A full shared quota can defer it. An
+index refusal or a lost snapshot comparison briefly defers another attempt
+for that resource and snapshot while reads continue to serve the merged bytes.
 
 Individual inserts do not create history versions, even with version retention
 enabled. A fold changes storage layout only and also creates no history version.
@@ -426,6 +433,16 @@ observation, so ordinary reads and writes with no appends retain their backend c
 Its default conservatively requests a directory check after a successful claim.
 
 ### Child record replacement
+
+`Store::create_in_container_if_absent(container, child, body, content_type)`
+publishes a new child and its containment edge through
+`SparqClient::create_child_if_absent(container, child, meta)`. Both return
+`true` on creation and `false` on an occupied child. The parent must exist.
+The trait defaults refuse, so storage adapters must implement or delegate the
+operation. The HTTP client fences the update and confirms a nonce-scoped receipt
+that records creation, an occupied child, or a missing parent at update time.
+The wasm snapshot adapter journals successful creations with its existing
+child-create record.
 
 `SparqClient::replace_child(container, child, meta)` commits the child record and
 containment together, reporting the previous metadata when supported. The in-memory
@@ -582,7 +599,9 @@ one. Container IRIs are refused from their trailing slash alone. Other stored ty
 (including JSON-LD and non-RDF types) remain refused (`403` for an authenticated writer),
 using the index's type alone: accepting lines that no representation shows would lose the
 inserted data. Creating a missing target also needs
-`acl:Append` on its container; appending to an existing document does not. CTH
+`acl:Append` on its container; appending to an existing document does not. If a
+concurrent writer creates the target first, the PATCH retries the insert against
+that document. CTH
 `web-access-control/protected-operation/write-access-bob.feature`, "Bob can PATCH rdf no A",
 pins the latter behavior. A full store still answers `507` against the shared ceilings. A
 reader's `PATCH` reads the document by the same stored type, keeps that type, and leaves an
@@ -813,10 +832,14 @@ Solid collaboration room access composes an attached ODRL gate; live compaction,
 replay-byte reservations, snapshot cutoffs, bounded awareness clock tombstones,
 and socket upgrade Origin checks follow the collaboration contract. Compaction
 backs off without progress; reload preserves concurrent appends while peers continue
-editing. Failed update creates reconcile by envelope key against the room listing
-before retrying, so an already stored batch can clear and allow compaction. Folded
-resources reported missing by an authorized deletion count as already deleted.
+editing. After an update write reports an error, the relay checks the log
+and rereads known files missing from the listing. Each retry refreshes the
+timestamp. A bounded history of envelope keys lets a later listing confirm a
+replayable write for that revision even when another copy would exceed the flush limit.
+Folded resources reported missing by an authorized deletion count as already deleted.
 Admission keeps headroom for a compaction snapshot.
+The relay refreshes a stale listing once if a member disappears before its read.
+Compaction reuses a lone snapshot only if it covers the live document, including deletions.
 See [collaboration](references/collaboration.md) for ticket JSON, room templates,
 read/write access, awareness, persistent room logs and configurable bounds.
 Live updates broadcast before persistence: clients retain their local Yjs state
@@ -1377,7 +1400,7 @@ What the server exposes, all discoverable from the storage description
   tasks and have no cross-commit delivery-order guarantee; stream cursors follow publication
   order. Trash moves (through DELETE or POST) and trash restores use the same commit capture,
   background selection and admission handoff. A move retains the resource's pre-delete state;
-  a restore captures the new resource's creator and format. The internal CRDT room-create feed
+  a restore captures each restored resource's creator and format. The internal CRDT room-create feed
   also runs on that task, including when the subscription notification service is halted.
   Content-only PATCH reuses the metadata read by its locked Read authorization check;
   open mode needs no LWS metadata lookup because every subscriber may read. Closed-mode owner
@@ -1398,7 +1421,7 @@ What the server exposes, all discoverable from the storage description
   wrapped-key bookkeeping map capacity refusals to `507`.
   A recursive delete too large to put back is refused before any of its
   notifications is prepared.
-- Writes and deletes are **whole or not at all**: a PUT that changes metadata, a linkset PATCH or PUT and a `DELETE`
+- Writes and deletes are **whole or not at all**: a PUT that changes metadata, a linkset PATCH or PUT and a permanent `DELETE`
   (a whole `Depth: infinity` subtree included) record what each store step replaced and put it
   all back when a later step fails, so content, metadata, listings and validators (`ETag`,
   `Last-Modified`) are as they were. A recursive delete too large to put back is refused with
@@ -1466,7 +1489,7 @@ What the server exposes, all discoverable from the storage description
   refuses if that keeps happening. A write's container is touched by the task that runs its store
   calls, so a client that goes away mid-write cannot leave the container's date behind. A
   create whose store reply was lost is removed whole the same way. A write that changes
-  metadata and a recursive delete first store a durable intent: what each resource it will
+  metadata and a permanent recursive delete first store a durable intent: what each resource it will
   change holds now, kept as a member of a `urn:` container outside the storage (no request can
   name it). The intent is cleared once the change is put back, or once it is kept and its
   container's date has been moved on (until then it names that container); one a process stop
@@ -1802,9 +1825,9 @@ reconstructed from the code and cites it line by line; it also maps the source-r
 
 ## Optional versions and trash
 
-`SOLID_SERVER_VERSIONS=1` and `SOLID_SERVER_TRASH=1` enable the services in either protocol; both default to unset (off). `SOLID_SERVER_VERSIONS_MAX` defaults to `20` retained states per resource. `SOLID_SERVER_VERSIONS_RETENTION` and `SOLID_SERVER_TRASH_RETENTION` default to `P30D` and accept positive day/time XSD durations. An HTTP index with either service enabled is refused at startup. Trash covers data resources only. Empty-container deletion remains permanent; recursive LWS `Depth: infinity` deletes are permanent until #7236.
+`SOLID_SERVER_VERSIONS=1` and `SOLID_SERVER_TRASH=1` enable the services in either protocol; both default to unset (off). `SOLID_SERVER_VERSIONS_MAX` defaults to `20` retained states per resource. `SOLID_SERVER_VERSIONS_RETENTION` and `SOLID_SERVER_TRASH_RETENTION` default to `P30D` and accept positive day/time XSD durations. An HTTP index with either service enabled is refused at startup. Trash covers data resources and LWS container deletes with `Depth: infinity`. Each recursive delete creates one browsable trash member. Restore returns its whole subtree to the original URLs, including containment, metadata and retained versions. Each restored resource and container gets a fresh live modification time. Content ETags and retained version dates stay unchanged. Deleting an empty container without that header remains permanent.
 
-History follows the resource through trash. Solid restore also requires Write on the target; LWS restore takes the create path's locks. Access-control documents ending in `.acl` or `.acr` are excluded.
+History follows the resource through trash. Solid restore also requires Write on the target; LWS subtree restore locks each target and the original parent. `Store::change_subtree` and `SparqClient::change_subtree` commit a captured `history::Subtree` with `SubtreeOp::Trash`, `Restore` or `Purge` in one index transaction. A data document ending in `.acl` or `.acr` anywhere in the subtree causes `409 Conflict` and leaves the entire tree in place. Containers such as `reports.acl/` and `reports.acr/` can be moved. In a trash listing, follow `up` to the containing folder or the trash collection. Data items include their media type in `format`. During a concurrent restore or purge, a folder GET returns the complete listing or `404`. LWS version listings read the retained and live states under the same resource lock. A subtree purge records reclaimable keys atomically. History sweeps retry pending keys in bounded batches after normal expiry. LWS startup also resumes cleanup.
 
 POST to the trash endpoint with `{"resource":"<absolute-resource-URL>"}` moves a resource to trash and returns `201 Created` with the member URL in `Location`. DELETE-to-trash remains available. In LWS mode it returns a bare `204 No Content`, including for a caller with Delete but without Read; a settled-absent DELETE for that caller has the same response. POST retains its member `Location` response. POST with `{"restore":"<trash-member-URL>"}` restores; provide exactly one of `resource` or `restore`. Enabled services advertise `ssd:Versioning` / `ssd:Trash`; the version service has an IRI endpoint and a separate literal `ssd:listingTemplate`. RDF listings use the IANA `original` relation.
 

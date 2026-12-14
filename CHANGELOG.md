@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **sparq-core:** `decimal_needs_exact_comparison` checks decimal precision and
+  magnitude. `numeric_literal_f64` converts validated literals for approximate summaries.
+
 - **sparq-lws-core (LWS):** `SOLID_SERVER_LWS_MOUNT_BASE_PATH` opts the native
   listener into mounting at the path in `SOLID_SERVER_BASE_URL`; the default
   remains storage-relative routing behind a prefix-stripping proxy. The bare
@@ -24,10 +27,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **sparq-core / sparq-engine:** the numeric cache skips decimals that can lose
+  precision or underflow, so FILTER agrees with BIND (#7322). Opening an older
+  numeric cache rebuilds it in memory from the dictionary.
+
 - **sparq-lws-core:** embedded and HTTP read plans bound query depth for long
   paths. Short walks use balanced constant-graph branches; longer walks retain
   the VALUES plan. Embedded reads retain one actor snapshot; both clients retain
   metadata validation and candidate order.
+
+- **sparq-lws-core:** an insert that races a fold retries once with the same blob
+  when the index records the original key as the current key's direct fold
+  predecessor. Other inserts can change the validators before or after the fold.
+  A failed fold switch briefly defers another attempt on that snapshot. Insert-only
+  PATCH without Read uses atomic child creation and appends if another writer wins.
 
 - **sparq-lws-core:** metadata writes, resource deletes, containment removals and
   append/fold publication use fenced HTTP updates. Resource deletion detaches its
@@ -52,6 +65,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **sparq-core:** `Graph::has_high_precision_decimal` is renamed to
+  `Graph::has_decimal_needing_exact_comparison` to reflect the magnitude guard.
+  The former name remains available as a deprecated forwarding alias.
+
 - **sparq-lws-core:** insert-only LDP PATCH without Read stores inserts beside a
   Turtle, N-Triples or N-Quads document and returns `204` with no Location or ETag
   for both append and creation. Other stored types remain refused from index
@@ -59,15 +76,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Store::append` and `SparqClient::publish_append` support
   merged reads, replacement, put-back and reclamation. Reader-triggered folding uses
   `SparqClient::fold_appends` to replace a matching snapshot with merged bytes while
-  preserving its validators; merged snapshots are cached and insert fetches overlap.
+  preserving its validators. `SparqClient::fold_successor` lets a pending insert
+  retry after a direct fold. The public `store::APPEND_FOLD_THRESHOLD` sets
+  when readers attempt a fold. Merged snapshots are cached and insert fetches overlap.
+  `store::append_dir` names an insert directory, and
+  `SparqClient::begin_reclaim_with_appends` reports its presence with a reclaim claim.
+  The public SPARQL helpers include `sparql::select_append_receipt`,
+  `sparql::p_append_seq` for the sequence predicate, and
+  `sparql::select_reclaim_with_appends`. `update_put_meta` and
+  `update_put_meta_fenced` now write `appendSeq 0`.
   Individual inserts and layout-only folds do not create history versions.
   The wasm persistence journal
   records and replays stored inserts.
   **Breaking:** `ResourceMeta` gains the public `append_seq: u64` field; downstream
-  struct literals must initialize it. Insert-only PATCH on a container by a writer
+  struct literals must initialize it. Insert-only PATCH creation without Read
+  changes from `201 Created` to `204 No Content`. Insert-only PATCH on a container by a writer
   without Read now returns `403` (`401` for anonymous callers), whether present or
   absent. All `If-Match` and `If-None-Match` headers on that path require Read,
   including `*`. The unused metadata-only `bump_append` API has been removed.
+  `Store::create_in_container_if_absent` and `SparqClient::create_child_if_absent`
+  expose conditional creation to storage adapters.
 - **Breaking — sparq-lws-core:** the public `update_create_child_fenced` and
   `update_delete_container_if_empty_fenced` builders take an `epoch` parameter after
   their nonce. Other public `*_fenced` builders also require the epoch. The internal
