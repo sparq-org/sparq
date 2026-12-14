@@ -521,7 +521,15 @@ pub(in crate::lws) async fn connect<S: Store + 'static>(
             })
             .into_response()
     } else {
-        let mut response = Response::new(Body::new(connection));
+        // An open event stream has no natural end for graceful HTTP shutdown to await.
+        let body = Body::new(connection);
+        let body = if let Some(drain) = parts.extensions.remove::<crate::drain::Drain>() {
+            use futures_util::StreamExt;
+            Body::from_stream(body.into_data_stream().take_until(drain.stopped()))
+        } else {
+            body
+        };
+        let mut response = Response::new(body);
         set(
             response.headers_mut(),
             header::CONTENT_TYPE,

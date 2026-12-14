@@ -90,11 +90,53 @@ blobs refuses boot. Durable blobs with an ephemeral index also refuse unless
 that inconsistent combination; this override never permits a durable index with
 ephemeral bytes.
 
-SIGTERM or Ctrl-C stops accepting and drains requests. The periodic reconciler is
+By default SIGTERM or Ctrl-C stops accepting and drains requests. The periodic reconciler is
 stopped and awaited before `EmbeddedSparqClient::compact()` runs on the embedded
 actor for a directory-backed index. Successful compaction empties its journals;
 a failure is logged and returns a non-zero exit while retaining recovery data.
 Dropping the final client joins its actor and explicitly releases its index locks.
+
+## Drain and handover
+
+The native binary reserves `POST /admin/drain` at the listener root in both
+protocol modes, including with a mounted LWS base. With no
+`SOLID_SERVER_DRAIN_TOKEN` (default), the POST returns 404. If configured,
+use a nonempty random token of printable ASCII without spaces and send a
+single `Authorization: Bearer <token>` header. Missing, duplicate or wrong
+credentials return 401. An authorized POST returns 202, including repeated
+requests during drain. Keep this operation private and separate from ordinary
+resource write permissions. Alternatively set `SOLID_SERVER_DRAIN_ON_SIGTERM=1`
+(default off) for the same transition on Unix SIGTERM. Ctrl-C retains ordinary
+graceful shutdown.
+
+The first trigger wins. At drain start the server cancels the periodic blob
+reconciler, changes `/readyz` to 503 and keeps `/livez` up. It rejects new
+mutations before dispatch with `503`, `Content-Type: application/problem+json`,
+`Cache-Control: no-store` and `Retry-After: 2`. GET, HEAD, OPTIONS, QUERY and
+the enabled query-only SPARQL POST continue through normal authorization.
+New WebSocket upgrades get the same 503 as writes. Active collaboration
+sockets finish the current frame and disconnect. Keep pending edits locally
+for [resynchronization](collaboration.md) after reconnecting.
+Once admitted requests and their held work finish and GC has joined, the
+actor compacts and syncs the durable index. The listeners then shut down
+gracefully. Event streams end so clients can reconnect. The graph keeps its
+locks until the last handle drops. Compaction errors propagate to process exit.
+
+A replacement validates the marker before it waits and again after it acquires
+the lock. It starts the optional reconciler at listener readiness after opening
+both planes. Only one instance serves the data directory at a time. Allow for
+read retries across the listener gap. See the [deployment and rollback recipes](../../../deploy/lws-handover.md).
+
+For Rust hosts, create one `sparq_lws_core::drain::Drain::new(token)` per
+process and call `wrap(router, cors, query_path)` on the assembled router.
+Pass the exact read-only SPARQL POST path, including any mount prefix, or
+`None` when absent. After binding call `ready(|| None)` or return the periodic
+task handle from that closure. Use `drain.clone().stopped()` for each graceful
+listener stop and await `drain.run(serving, signal, compact)`. The signal
+future yields `true` for handover and `false` for ordinary shutdown. The serving
+and checkpoint futures return the same result type. A host may also call
+`begin(true)` directly. Drop all router and client clones at shutdown so the
+next owner can take the lock.
 
 ## Backup and restore
 

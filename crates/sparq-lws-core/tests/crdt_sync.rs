@@ -690,6 +690,74 @@ impl Client {
     }
 }
 
+#[tokio::test]
+async fn drain_retires_an_already_upgraded_writer() {
+    use hyper_util::rt::TokioIo;
+    use sparq_lws_core::drain::Drain;
+
+    let store = CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new());
+    store
+        .write(ROOM, Bytes::new(), "text/turtle")
+        .await
+        .unwrap();
+    let mut cfg = LwsConfig::new(common::BASE_URL);
+    cfg.owner = Some(OWNER.into());
+    let token = lws::tokens::mint(&cfg, OWNER, "https://client.example/id", &cfg.realm());
+    let drain = Drain::new(None).unwrap();
+    let app = drain.wrap(
+        lws::router(store, cfg).await.unwrap(),
+        Default::default(),
+        None,
+    );
+    drain.ready(|| None);
+    let req = Request::post("/.lws/crdt/tickets")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"room": ROOM}).to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = to_bytes(response.into_body(), 8192).await.unwrap();
+    let ticket: Value = serde_json::from_slice(&body).unwrap();
+
+    // Supply a real HTTP upgrade to the router without opening a network listener.
+    let (client, server) = tokio::io::duplex(8192);
+    // Keep the router's strong LWS state alive after Hyper hands off the connection.
+    let service = app.clone();
+    let http = hyper::service::service_fn(move |req| service.clone().oneshot(req));
+    tokio::spawn(async move {
+        hyper::server::conn::http1::Builder::new()
+            .serve_connection(TokioIo::new(server), http)
+            .with_upgrades()
+            .await
+            .unwrap();
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut ws, _) = tokio_tungstenite::client_async(ticket["url"].as_str().unwrap(), client)
+            .await
+            .unwrap();
+        let sync = Message::Sync(SyncMessage::SyncStep1(StateVector::default()));
+        ws.send(Ws::Binary(sync.encode_v1().into())).await.unwrap();
+        let mut joined = false;
+        loop {
+            match ws.next().await.unwrap().unwrap() {
+                Ws::Binary(_) if !joined => {
+                    joined = true;
+                    drain.begin(true);
+                }
+                Ws::Close(Some(frame)) => {
+                    assert!(joined);
+                    assert_eq!(u16::from(frame.code), 1012);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the upgraded writer must disconnect during drain");
+}
+
 async fn sq5(lws: bool) {
     let h = Harness::new(lws, Limits::default()).await;
     let mut a = h.client(OWNER, 1).await;

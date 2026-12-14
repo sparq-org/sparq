@@ -15,10 +15,8 @@ proof-of-possession (mTLS cert-bound tokens, DPoP-SK), notifications
 ## 🚀 Quickstart
 
 ```bash
-# Build + run the server binary (in-memory store, plain TCP)
-cargo run -p sparq-lws-core
-# Full test suite (default features — includes the in-process engine backend)
-cargo test -p sparq-lws-core
+cargo run -p sparq-lws-core   # In-memory store, plain TCP
+cargo test -p sparq-lws-core  # Default features, including the in-process engine
 # Core Solid tier: engine-free and `/sparql` compiled out
 cargo test -p sparq-lws-core --no-default-features
 # Opt in to one periodic orphan-blob sweep task (interval in seconds)
@@ -39,7 +37,9 @@ The binary is configured entirely by `SOLID_SERVER_*` / `PSS_*` env variables (b
 
 Boot atomically publishes and syncs `format.json` (`schema=1`, `index.major=1`, `blobs.major=1`) before creating either plane; content without a marker or an incompatible marker refuses boot. Object storage adds `blobs.backend="object"` and `blobs.url` with the exact configured URL. Legacy markers without a backend mean filesystem blobs. Reopening with a different backend or URL refuses before either plane opens; a location change requires migration. Provider options may rotate but must continue to address the same namespace. The index opens before blob construction; its `index.lock` + `index/sparq.lock` guard the data root. `SOLID_SERVER_WAIT_FOR_LOCK_SECS` (default `0`, non-negative integer seconds) retries index contention with backoff, then names the lock path; other errors fail immediately.
 
-Durable blobs with an ephemeral index refuse boot unless `SOLID_SERVER_ALLOW_INCONSISTENT_DURABILITY=1` (default unset); a durable index with ephemeral bytes always refuses. SIGTERM/Ctrl-C drains listeners and stops the reconciler before actor compaction; failure logs and exits non-zero with recovery data retained. Final client drop joins the actor and releases the lock. Checkpoints can upgrade the index manifest. With the outside lock held, shutdown compaction packs eligible small named graphs in a clean restored index. Keep a backup before upgrading. See the [native storage guide](../../skills/solid-lws-server/references/native-storage.md) and [storage format guidance](../../skills/data-formats/named-accessors.md#durable-layout-and-journals).
+Durable blobs with an ephemeral index refuse boot unless `SOLID_SERVER_ALLOW_INCONSISTENT_DURABILITY=1` (default unset); a durable index with ephemeral bytes always refuses. By default SIGTERM and Ctrl-C stop reconciliation and drain listeners before actor compaction. A compaction failure logs an error and exits non-zero with recovery data retained. Final client drop joins the actor and releases the lock. Checkpoints can upgrade the index manifest. With the outside lock held, shutdown compaction packs eligible small named graphs in a clean restored index. Keep a backup before upgrading. See the [native storage guide](../../skills/solid-lws-server/references/native-storage.md) and [storage format guidance](../../skills/data-formats/named-accessors.md#durable-layout-and-journals).
+
+For [single-writer handover](../../deploy/lws-handover.md), set `SOLID_SERVER_DRAIN_ON_SIGTERM=1` (default off) or configure `SOLID_SERVER_DRAIN_TOKEN` (default unset) and send `POST /admin/drain` with that operator bearer token. Acceptance returns 202. Readiness drops to 503 and reconciliation stops immediately. Reads continue while admitted requests finish and the index compacts. New mutations get `503 application/problem+json` with `Retry-After: 2`. The waiting replacement starts serving and reconciling only after the old writer releases its locks and the new listener is ready. Rust hosts can use [`drain::Drain`](../../skills/solid-lws-server/references/native-storage.md#drain-and-handover) for the same lifecycle.
 
 ## 📦 Native container image
 

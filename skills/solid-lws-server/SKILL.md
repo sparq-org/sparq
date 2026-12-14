@@ -226,6 +226,8 @@ Without a data directory, the native binary uses in-memory blobs.
 | `SOLID_SERVER_BLOB_OPTIONS` | JSON object of provider option names to string values (default unset, empty map); requires `SOLID_SERVER_BLOB_URL`. Unknown keys fail startup. Credentials belong here or in provider-default discovery, never in the URL. Values are never logged or recorded in the marker. |
 | `SOLID_SERVER_SPARQ_DIR` | Legacy existing index snapshot (default unset); retains the durable-index/in-memory-blob refusal. A directory-backed index opened through this path also compacts on graceful shutdown. |
 | `SOLID_SERVER_WAIT_FOR_LOCK_SECS` | Non-negative integer seconds to retry the data-directory index lock (default `0`). |
+| `SOLID_SERVER_DRAIN_ON_SIGTERM` | Set to `1` to start handover on Unix SIGTERM. Default off, other values keep ordinary graceful shutdown. |
+| `SOLID_SERVER_DRAIN_TOKEN` | Operator bearer token for `POST /admin/drain` (default unset, route disabled). Use a random secret of printable ASCII without spaces. |
 | `SOLID_SERVER_ALLOW_INCONSISTENT_DURABILITY` | `1` permits only the durable-blob/ephemeral-index mismatch (default unset). |
 
 See [native storage](references/native-storage.md) for the `format.json` contract,
@@ -234,6 +236,15 @@ Journal checkpoints can upgrade the index's named-graph manifest. With the outsi
 lock held, graceful shutdown packs eligible small named graphs in a clean restored index.
 Keep a pre-upgrade backup or save a fresh index image with the current build before
 running an older binary against the data directory. See the [storage format guidance](../data-formats/named-accessors.md#durable-layout-and-journals).
+
+For [drain and handover](references/native-storage.md#drain-and-handover), start
+the compatible replacement with a positive lock wait. Send the private
+origin-level `POST /admin/drain` with `Authorization: Bearer <operator-token>`
+to the old instance or use opt-in SIGTERM. A 202 means accepted. Readiness
+becomes 503, reconciliation stops and new mutations receive
+`503 application/problem+json` with `Retry-After: 2`. Retry on the new ready
+instance. See the [Kubernetes and ECS recipes](../../deploy/lws-handover.md)
+and the native storage guide for the Rust `drain::Drain` API.
 
 ### How to run the P0-9 measurement
 
