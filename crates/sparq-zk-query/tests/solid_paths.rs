@@ -1624,3 +1624,279 @@ fn required_closed_value_reads_fail_at_actual_query_sites() {
     }
     support::complete(gate);
 }
+
+/// The six targets re-issued under an opt-in post-quantum member, with
+/// hash-preimage holder binding on every credential.
+mod post_quantum {
+    use super::*;
+    use sparq_merkle_suite::{hbs as member_hbs, mldsa as member_mldsa, Fr};
+    use sparq_zk_query::{
+        credential_pq::{self, PqCredential, PqTrustMember},
+        envelope_policy::{HolderBinding, PolicyInput},
+        plan::{EnvelopeFeatures, IssuerSuite},
+        witness::{prover_toml_pq, HashHolderWitness, PqInput},
+    };
+    const HOLDER_SECRET: u64 = 0x5eed_4a11;
+    const METHOD: &str = "urn:method";
+    /// Holder-key node quads per credential.
+    pub const HOLDER_QUADS: u32 = 3;
+
+    pub enum Keys {
+        HashBased(Vec<sparq_zk::hbs::SecretKey>),
+        MlDsa(Vec<member_mldsa::SigningKey>),
+    }
+    impl Keys {
+        pub fn new(suite: IssuerSuite) -> Self {
+            match suite {
+                IssuerSuite::HashBased => Self::HashBased(
+                    (0..ISSUERS.len())
+                        .map(|i| {
+                            sparq_zk::hbs::SecretKey::generate(
+                                sparq_zk::hbs::Params::SUITE,
+                                Fr::from(0x1b5_0000 + i as u64),
+                                0x10 + i as u128,
+                                3,
+                            )
+                            .unwrap()
+                        })
+                        .collect(),
+                ),
+                _ => Self::MlDsa(
+                    (0..ISSUERS.len())
+                        .map(|i| member_mldsa::signing_key([40 + i as u8; 32]))
+                        .collect(),
+                ),
+            }
+        }
+        pub fn members(&self) -> Vec<PqTrustMember> {
+            (0..ISSUERS.len())
+                .map(|i| PqTrustMember {
+                    issuer: oxrdf::NamedNode::new_unchecked(ISSUERS[i]),
+                    verification_method: oxrdf::NamedNode::new_unchecked(METHOD),
+                    key_word: match self {
+                        Self::HashBased(k) => member_hbs::key_word(&k[i].public_key()),
+                        Self::MlDsa(k) => member_mldsa::key_word(&member_mldsa::public_key(&k[i])),
+                    },
+                })
+                .collect()
+        }
+        fn issue(&mut self, document: &str, issuer: usize, salt: Fr) -> PqCredential {
+            match self {
+                Self::HashBased(keys) => {
+                    let config = format!("_:proof <https://w3id.org/security#cryptosuite> \"{}\" .\n_:proof <https://w3id.org/security#verificationMethod> <{METHOD}> .\n", member_hbs::LMS_POSEIDON2_MERKLE_2026);
+                    let key = &mut keys[issuer];
+                    let public = key.public_key();
+                    PqCredential::hash_based(
+                        member_hbs::issue(document, &config, key, salt).unwrap(),
+                        public,
+                    )
+                }
+                Self::MlDsa(keys) => {
+                    let config = format!("_:proof <https://w3id.org/security#cryptosuite> \"{}\" .\n_:proof <https://w3id.org/security#verificationMethod> <{METHOD}> .\n", member_mldsa::MLDSA44_POSEIDON2_MERKLE_2026);
+                    PqCredential::ml_dsa(
+                        member_mldsa::issue(document, &config, &keys[issuer], salt).unwrap(),
+                        member_mldsa::public_key(&keys[issuer]),
+                    )
+                }
+            }
+        }
+    }
+
+    /// Re-issue the honest fixture documents with the holder's key node.
+    pub fn credentials(target: &str, keys: &mut Keys) -> Vec<PqCredential> {
+        let key = credential_pq::holder_key(Fr::from(HOLDER_SECRET)).unwrap();
+        let holder = credential_pq::holder_key_quads("urn:subject", "urn:holder-key", key);
+        let mut out: Vec<(Word, PqCredential)> = fixtures(target, "honest")
+            .iter()
+            .enumerate()
+            .map(|(n, c)| {
+                let document = format!("{}{holder}", c.credential.document);
+                let issuer = ISSUERS
+                    .iter()
+                    .position(|i| document.contains(&format!("<{}> <{}> <{i}>", "urn:credential", graphs::ISSUER)))
+                    .expect("fixture issuer");
+                let c = keys.issue(&document, issuer, Fr::from(700 + n as u64));
+                (sparq_merkle_suite::poseidon::field_bytes(c.signed_message().unwrap()), c)
+            })
+            .collect();
+        out.sort_unstable_by_key(|(m, _)| *m);
+        out.into_iter().map(|(_, c)| c).collect()
+    }
+    type Word = [u8; 32];
+
+    pub fn policy() -> PolicyInput {
+        PolicyInput {
+            holder_binding: Some(HolderBinding { issuers: None }),
+            ..Default::default()
+        }
+    }
+
+    pub fn plan(target: &str, suite: IssuerSuite, holder: bool) -> Plan {
+        let base = canonical_plan(target, Size::Small);
+        let b = base.bounds();
+        let bounds = Bounds {
+            quads_per_credential: b.quads_per_credential + HOLDER_QUADS,
+            ..b
+        };
+        let plan = sparq_zk_query::lower::lower(&query(target), bounds).unwrap();
+        plan.with_issuer_suite(suite)
+            .with_envelope_features(EnvelopeFeatures {
+                holder,
+                ..Default::default()
+            })
+    }
+
+    pub struct Case {
+        pub plan: Plan,
+        pub data: Vec<PqCredential>,
+        pub members: Vec<PqTrustMember>,
+        pub trace: Trace,
+    }
+    pub fn case(target: &str, suite: IssuerSuite) -> Case {
+        let mut keys = Keys::new(suite);
+        let data = credentials(target, &mut keys);
+        let members = keys.members();
+        let plan = plan(target, suite, true);
+        let dataset = credential_pq::assemble_dataset(&data, &members, DIGEST).unwrap();
+        let trace = sparq_zk_query::interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+        assert_eq!(released_for(target, &trace.result), Some(true), "{target}");
+        Case { plan, data, members, trace }
+    }
+    pub fn render(case: &Case, trace: &Trace) -> Result<String, sparq_zk_query::Error> {
+        prover_toml_pq(
+            &case.plan,
+            &case.data,
+            trace,
+            DIGEST,
+            [3; 32],
+            PqInput {
+                policy: &policy(),
+                members: &case.members,
+                holders: &[HashHolderWitness {
+                    secret: Fr::from(HOLDER_SECRET),
+                }],
+                holder_slots: &vec![0; case.data.len()],
+            },
+        )
+    }
+
+    pub fn run(gate: &support::LiveToolchain, suite: IssuerSuite) {
+        let export = std::env::var_os("SPARQ_PQ_EXPORT").map(std::path::PathBuf::from);
+        for target in TARGETS {
+            let case = case(target, suite);
+            let input = render(&case, &case.trace).unwrap();
+            let package = codegen::generate(&case.plan).unwrap();
+            let workspace = closed_native::Workspace::new(&package);
+            execute(gate, workspace.0.path(), &package.name, &input, "pq_target")
+                .unwrap_or_else(|e| panic!("{target}: {e}"));
+            let mut altered = case.trace.clone();
+            alter_result(target, &mut altered);
+            assert!(
+                execute(
+                    gate,
+                    workspace.0.path(),
+                    &package.name,
+                    &render(&case, &altered).unwrap(),
+                    "pq_wrong_result"
+                )
+                .is_err(),
+                "{target}"
+            );
+            // A wrong holder preimage has no witness.
+            let wrong = input.replacen(
+                &format!("secret = \"{}\"", sparq_zk::field::field_to_hex(&Fr::from(HOLDER_SECRET))),
+                "secret = \"0x02\"",
+                1,
+            );
+            assert_ne!(wrong, input, "{target}");
+            assert!(
+                execute(gate, workspace.0.path(), &package.name, &wrong, "pq_wrong_holder").is_err(),
+                "{target}"
+            );
+            if let Some(root) = &export {
+                let dir = root.join(suite.name()).join(target);
+                write_package(&package, &dir);
+                std::fs::write(dir.join(&package.name).join("Prover.toml"), &input).unwrap();
+                if suite == IssuerSuite::MlDsa44 {
+                    let signatures = credential_pq::released_signatures(&case.data).unwrap();
+                    let bytes: usize = signatures.iter().map(|s| s.signature.len()).sum();
+                    std::fs::write(dir.join("released_signature_bytes"), bytes.to_string()).unwrap();
+                }
+            }
+            eprintln!("{} target {target}: execution accepted; altered result and wrong holder secret refused", suite.name());
+        }
+    }
+    #[test]
+    fn member_plans_change_only_their_own_hash() {
+        let target = TARGETS[0];
+        let default = canonical_plan(target, Size::Small);
+        assert_eq!(
+            default.hash(),
+            default.clone().with_issuer_suite(IssuerSuite::Schnorr).hash()
+        );
+        let a = default.clone().with_issuer_suite(IssuerSuite::HashBased);
+        let b = default.clone().with_issuer_suite(IssuerSuite::MlDsa44);
+        assert_ne!(a.hash(), default.hash());
+        assert_ne!(b.hash(), default.hash());
+        assert_ne!(a.hash(), b.hash());
+        assert_eq!(
+            codegen::generate(&default).unwrap().files,
+            codegen::generate(&default.clone().with_issuer_suite(IssuerSuite::Schnorr)).unwrap().files
+        );
+    }
+    /// The default member at the same bounds, without holder binding: the
+    /// comparison program. Exported beside the members under `SPARQ_PQ_EXPORT`.
+    #[test]
+    fn default_member_renders_at_member_bounds() {
+        let export = std::env::var_os("SPARQ_PQ_EXPORT").map(std::path::PathBuf::from);
+        let targets = if export.is_some() { &TARGETS[..] } else { &TARGETS[..1] };
+        for &target in targets {
+            let (data, policy) = canonical_fixtures(target, "honest");
+            let plan = plan(target, IssuerSuite::Schnorr, false);
+            let dataset = sparq_zk_query::credential::assemble_issuer_dataset(
+                &data,
+                &policy.trust_members,
+                DIGEST,
+            )
+            .unwrap();
+            let trace =
+                sparq_zk_query::interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+            assert_eq!(released_for(target, &trace.result), Some(true), "{target}");
+            let input = canonical_toml(&plan, &data, &policy, &trace);
+            let package = codegen::generate(&plan).unwrap();
+            if let Some(root) = &export {
+                let dir = root.join(IssuerSuite::Schnorr.name()).join(target);
+                write_package(&package, &dir);
+                std::fs::write(dir.join(&package.name).join("Prover.toml"), &input).unwrap();
+            }
+        }
+    }
+    #[test]
+    fn released_signatures_are_checked_natively() {
+        let case = case(TARGETS[0], IssuerSuite::MlDsa44);
+        let mut signatures = credential_pq::released_signatures(&case.data).unwrap();
+        credential_pq::verify_released(&signatures).unwrap();
+        signatures[0].message[31] ^= 1;
+        assert!(credential_pq::verify_released(&signatures).is_err());
+    }
+}
+
+#[test]
+fn hash_based_member_executes_all_six_solid_targets() {
+    let Some(gate) = support::gate(
+        "hash_based_member_executes_all_six_solid_targets",
+        &["nargo"],
+    ) else {
+        return;
+    };
+    post_quantum::run(&gate, sparq_zk_query::plan::IssuerSuite::HashBased);
+    support::complete(gate);
+}
+#[test]
+fn ml_dsa_member_executes_all_six_solid_targets() {
+    let Some(gate) = support::gate("ml_dsa_member_executes_all_six_solid_targets", &["nargo"]) else {
+        return;
+    };
+    post_quantum::run(&gate, sparq_zk_query::plan::IssuerSuite::MlDsa44);
+    support::complete(gate);
+}
