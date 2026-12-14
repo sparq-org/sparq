@@ -117,7 +117,8 @@ a join and a capture while an unrelated MAX appears in the result. COUNT
 remains available. An outer OPTIONAL may use LIMIT 1 for an unrelated label.
 Inside the body, a sliced OPTIONAL is allowed when only emptiness matters.
 The subprocess driver remains native.
-The [closed graph fixture adapter](references/query-method-contracts.md#closed-graph-fixtures)
+Use `plan_closed::exists_row_bounds` to keep smaller capture inputs when raising
+the row limits for a fixture. The [closed graph fixture adapter](references/query-method-contracts.md#closed-graph-fixtures)
 documents canonical fixture ordering, per-table bounds and the current integration
 boundary. Source generation, interpreter checks, circuit execution and proof
 verification have separate evidence requirements.

@@ -8,7 +8,7 @@ use sparq_zk_compose::driver::ProgramProver;
 use sparq_zk_query::{
     capacity::Bounds,
     codegen::generate_operator_fixture as generate,
-    interp::{Cell, ResultValue},
+    interp::{Cell, CredentialCells, ResultValue},
     lower::lower,
     plan::Operator,
     plan_closed::{ClosedOperator, Predicate},
@@ -16,7 +16,7 @@ use sparq_zk_query::{
 };
 fn evaluate(
     plan: &sparq_zk_query::plan::Plan,
-    data: &[sparq_zk_query::interp::CredentialCells],
+    data: &[CredentialCells],
     encoder: &impl sparq_zk_query::interp::EncodeTerm,
 ) -> Result<sparq_zk_query::interp::Trace, sparq_zk_query::Error> {
     sparq_zk_query::credential_graphs::evaluate_cells_for_request(plan, data, encoder, [7; 32])
@@ -165,9 +165,40 @@ fn correlated_exists_sizes_captures_and_optional_from_public_rows() {
 }
 
 #[test]
-fn exists_with_values_shares_a_scan_only_when_the_full_table_fits() {
-    let rdf = "<urn:a> <urn:p> <urn:x> .\n<urn:b> <urn:p> <urn:y> .\n<urn:c> <urn:p> <urn:z> .";
+fn correlated_optional_error_keeps_only_the_live_unit() {
+    let rdf = "<urn:g> <urn:p> <urn:issuer> .";
     let (data, _) = fixtures::dataset(rdf);
+    let query = "ASK { VALUES ?i { UNDEF } FILTER EXISTS {
+        OPTIONAL { ?s <urn:p> ?o FILTER(?o = ?i) }
+    } }";
+    let plan = lower(query, B).unwrap();
+    let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
+    assert_eq!(trace.result, ResultValue::Ask(true));
+    fixtures::assert_engine(query, rdf, &trace.result);
+
+    let mut joins = plan
+        .nodes()
+        .iter()
+        .zip(&trace.tables)
+        .filter_map(|(node, table)| {
+            matches!(
+                node.operator,
+                Operator::Closed(ClosedOperator::LeftJoin { .. })
+            )
+            .then_some(&table.rows)
+        });
+    // The comparison errors, so the live unit survives with both columns unbound.
+    assert_eq!(joins.next().unwrap(), &[vec![Cell::default(); 2]]);
+    assert!(joins.next().unwrap().is_empty());
+    assert!(joins.next().is_none());
+}
+
+#[test]
+fn exists_with_values_shares_a_scan_only_when_the_full_table_fits() {
+    use sparq_zk_query::interp::EncodeTerm;
+
+    let rdf = "<urn:a> <urn:p> <urn:x> .\n<urn:b> <urn:p> <urn:y> .\n<urn:c> <urn:p> <urn:z> .";
+    let (mut data, _) = fixtures::dataset(rdf);
     // Only one result matches the bound value. A full scan would overflow
     // the smaller request, even though substitution fits.
     let query = "SELECT ?i { VALUES ?i { <urn:x> <urn:other> } FILTER EXISTS { ?s <urn:p> ?i } }";
@@ -194,6 +225,27 @@ fn exists_with_values_shares_a_scan_only_when_the_full_table_fits() {
         let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
         fixtures::assert_engine(query, rdf, &trace.result);
     }
+
+    // Each credential fits individually, but a scan of their merge does not.
+    let quads = data[0].quads.split_off(2);
+    data.push(CredentialCells { quads });
+    let bounds = Bounds {
+        credentials: 2,
+        quads_per_credential: 2,
+        rows_per_table: 2,
+    };
+    let plan = lower(query, bounds).unwrap();
+    assert!(plan.nodes().iter().any(|node| matches!(
+        node.operator,
+        Operator::Closed(ClosedOperator::Capture { .. })
+    )));
+    let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
+    fixtures::assert_engine(query, rdf, &trace.result);
+    let ResultValue::Select { rows, .. } = trace.result else {
+        panic!("SELECT");
+    };
+    let x = FixtureEncoder.encode(&fixtures::iri("urn:x")).unwrap();
+    assert_eq!(rows, [vec![x]]);
 }
 
 #[test]

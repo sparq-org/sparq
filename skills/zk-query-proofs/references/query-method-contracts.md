@@ -635,8 +635,13 @@ supported bucket for every node within the public ceiling. The plan hash commits
 each choice and the shared interpreter checks every table. Read
 `nodes()[i].output.capacity` for intermediate tables; the refined
 `capacity().rows_per_table` selects the public result ABI. EXISTS capture slots
-must match the left table's bucket. These choices come from the receiver's stored
-profile, independently of private cardinalities.
+must match the left table's bucket. To select limits for EXISTS and NOT EXISTS,
+use `plan_closed::exists_row_bounds(&plan, outer, body)` and set the request
+ceiling to `outer.max(body)`. Larger limits preserve the compiled buckets of
+capture inputs, including those inside nested bodies. Passing an explicitly
+mismatched input bucket to `with_row_bounds` returns a capacity error.
+These choices come from the receiver's stored profile, independently of
+private cardinalities.
 
 Refinement emits `ClosedOperator::Join` for wide joins. Its supplied-cell fixture
 uses `witness_closed::operator_prover_toml`, which includes private inverse maps
