@@ -190,7 +190,8 @@ data item, map, array, byte string, text string and tag number, are those of
 / #dfn[attesting module]: The component of a platform that signs statements about an
   enclave when the software of the enclave asks for one by the call `Attest`
   (@sec-tee-platforms). On `aws-nitro` it is the attestation service of the Nitro
-  Hypervisor, which the software of an enclave reaches through the Nitro Secure Module.
+  Hypervisor, which the software of an enclave reaches through the Nitro Secure Module, the
+  enclave's device for requests to that service.
 / #dfn[attestation document]: The byte string that an attesting module produces and signs
   in answer to a call of `Attest`. Its #dfn[signer certificate] is the X.509 certificate
   #cite("RFC5280") that contains the public key with which the signature of the document
@@ -840,19 +841,18 @@ Output: a method proof\; a refusal, for which #msec("sec-alg-create") raises
 + If the journal of the answer differs from the expected journal of `request`, `entry` and
   $x$, fail.
 + Read the prover's clock, and let $a$ be the output of `Verify` for `request`, `entry`,
-  $x$ and the document of the answer, with that value as `now`.
+  $x$ and the document of the answer, with that value as `now`. Where $a$ is ok, retain
+  the path with which C5 held.
 + Where $a$ is ok, read the prover's clock again: its value $n$ is the #emph[return time].
   Let $b$ be ok when `Time` of the document lies in the interval of step 6 of `Verify`
   for $n$ as `now`, and the validity periods of the pinned root and of every certificate
-  of the path with which C5 held in step 5 contain $n$, in seconds as #rref("TEE-17")
+  of the path that step 5 retained contain $n$, in seconds as #rref("TEE-17")
   counts them.
 + If $a$ and $b$ are ok, return the bytes of the document.
 + For the first answer of this operation, repeat steps 3 to 7 once. For the second, fail.
 
 Step 6 tests the conditions of `Verify` that depend on `now`, so the document that step 7
-returns passes `Verify` at the return time. The repetition of step 8 replaces a document
-that left the interval of step 6 of `Verify`, or whose certificates ended their validity,
-by one of the two readings.
+returns passes `Verify` at the return time.
 
 == The conditions on an enclave program <sec-tee-relation>
 
@@ -905,9 +905,7 @@ journal for which the conditions held, which is what the soundness argument uses
 
 This section defines the seven functions of @sec-tee-platforms for `aws-nitro`, on the
 attestation document that #cite("NITRO-ENCLAVES") and #cite("NITRO-NSM") describe.
-`Attest` is the attestation request that the software of an enclave makes through the
-Nitro Secure Module, the device of the enclave that reaches the attestation service of
-the Nitro Hypervisor, which creates and signs the document. The local channel is a
+On AWS Nitro, `Attest` is the Nitro Secure Module's attestation request. The local channel is a
 socket connection between a parent instance and its enclave, which the hypervisor carries
 (a vsock connection). The command `nitro-cli run-enclave` starts an enclave with settings
 that it takes either from the individual options of its command line or from the JSON
@@ -1177,7 +1175,8 @@ accepts on the premises of #mreq("VCQ-STM-2").
 / T1, run: For each call of `Run`, an enclave that meets #rref("TEE-12") and
   #rref("TEE-20") is available, its measured software meets #rref("TEE-5") and
   #rref("TEE-14"), it answers within the prover's bound on a run, and its call of `Attest`
-  succeeds.
+  succeeds. The holder service has a local evaluator that runs the procedure of
+  #rref("TEE-5") to completion within the declared limits.
 / T2, evidence: A2 and A5 hold for each candidate. Each candidate passes N1 to N4 and the
   conditions of `Chain` that are independent of time: C1, C3, C4, C6 and, in C5, every
   check other than the validity periods.
@@ -1189,7 +1188,9 @@ accepts on the premises of #mreq("VCQ-STM-2").
   presentation, the steps of the verifier service before `Verify` and the lead of one
   clock over the other, which can make it negative.
 / T5, certificates: The pinned root and every certificate of one path of `doc` that meets
-  T2 are valid at `Time(doc)`, at the two values of T3 and at the `now` of T4. A signer
+  T2 are valid at `Time(doc)` and at the first value of T3, and the pinned root and every
+  certificate of the path that step 5 of `Prove` retains are valid at the second value of
+  T3 and at the `now` of T4. A signer
   certificate can end its validity while the document is within `maxAge`.
 
 `Evaluate` runs the procedure of #rref("TEE-5"), so under T1 each enclave of `Prove` finds
@@ -1230,7 +1231,7 @@ request structure\; none covers the operations on the documents of
 #issue(6)[
   Completeness in the sense of #mreq("VCQ-STM-2") is open, and the argument above has no
   review. The premises T1 to T5 are outside the list of that requirement. T1 and T2 assume
-  that an enclave is available for each run and that the platform produces documents
+  that the holder's local evaluator and an enclave are available for each run and that the platform produces documents
   within the profile of N1 to N4 and of the conditions of `Chain` that are independent of
   time\; a genuine document outside that profile, such as one with a critical extension
   that C5 refuses in a certificate of its path, would fail at both parties. For T3 to T5,
@@ -1586,7 +1587,8 @@ This section is non-normative.
   for a call of `Attest` that fails in `Prove`. One covers an evaluation that fails in
   `Evaluate`, with no call of `Run`. Two have a test clock that crosses a boundary between
   steps 5 and 6 of `Prove`, the end of `maxAge` in one and the end of validity of a
-  certificate of the path in the other, each with the repetition that follows. Three more
+  certificate of the path in the other, each with the repetition that follows. One has a
+  `cabundle` with two paths to the signer that end their validity at different times. Three more
   cover the order of steps 8 and
   9 of Create (@sec-tee-prove): a commitment that differs from the agreed one with a
   result over `maxResultSize`, for which step 8 raises its error\; the same with a result
