@@ -1,7 +1,7 @@
 <!-- zkp-14.5: usage reference for the separate V5 guest and low-level host API. -->
 # Issuer-authenticated RDF: separate V5 guest and host API
 
-**Built and directly executed; one genuine receipt, through the adapter.** At
+**Evidence for the earlier V5 image.** At
 source `42d13fed`, an independently audited scoped gate built both guests,
 passed the native host tests and executed the V5 guest directly, without
 proving; see [recorded evidence](#recorded-evidence). The one low-level
@@ -109,7 +109,11 @@ cargo run --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluat
 As with `export_guest`, the directory must not exist; the example writes
 `guest.bin` and `pin.json`. It refuses to export when the V5 digest or image ID
 equals the exact guest's, since both exports share that file layout. Keep the
-two exports in separately named directories.
+two exports in separately named directories. Both guests compile the shared
+graph encoder, including Appendix A literal escaping. After changing that encoder,
+review both images and refresh the [answer demo fixture](../../../zk/sparql-evaluator/fixtures/answers-authrdf-pin.json)
+from the V5 export. The [recorded evidence](#recorded-evidence) applies to
+the guest images named there.
 
 `prove_with_artifact` first runs `validate_request` and `dataset_commitment`
 natively, only so that invalid input fails before proving. Nothing relies on

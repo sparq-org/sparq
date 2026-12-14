@@ -118,7 +118,9 @@ zkVM host supports listed keys and `authenticated_rdf::OpenIssuerRequest` only.
 For hidden `ecdsa-rdfc-2019` use `Cryptosuite::EcdsaRdfc2019` and a compressed
 P-256 SEC1 byte vector in `AuthorizedKey.public_key`. Ed25519 uses a 32-byte
 vector. V5 uses RDFC-1.0 Appendix A for signature inputs and preserves its
-existing commitment encoding. Approve the rebuilt image before verifying receipts. Regenerate VCQ
+existing commitment encoding. The exact and V5 guests share the graph encoder.
+After the Appendix A graph change, export and approve each rebuilt image
+separately. Earlier receipts cover their recorded images. Regenerate VCQ
 descriptors because the [parameter digest](references/vcq-authenticated-rdf-adapter.md#policy-binding)
 includes the model's `MAX_WITNESS_BYTES`. The VCQ adapter accepts only hidden
 Ed25519 RDFC with listed keys. See the [guest build inputs](references/authenticated-rdf-guest.md#features-and-images).

@@ -19,7 +19,9 @@ cargo run --locked --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers 
 See [the lender fixture](../../proof-methods/answers/examples/answers/scenario.rs)
 for issuer setup, synthetic data, a query-specific circuit key, and a test store.
 The example accepts positional paths to the CRS directory, local receipt helper
-and approved guest pin in that order. See the crate README for the toolchains.
+and approved guest pin in that order. The [default demo pin](../../zk/sparql-evaluator/fixtures/answers-authrdf-pin.json)
+tracks the V5 helper built with Appendix A graph encoding. Earlier receipts
+remain tied to their original images. See the crate README for the toolchains.
 
 ## Use the common verifier
 

@@ -451,7 +451,7 @@ extra byte of a compressed P-256 point.
 The `answer_receipt` example behind `authenticated-rdf` connects this host to
 [the shared answer interface](../../proof-methods/answers/README.md) through
 local standard input and output. It requires an independently approved image ID
-and uses `RISC0_SERVER_PATH` for proving. The V5 guest has a new image ID.
+and uses `RISC0_SERVER_PATH` for proving.
 With the pinned toolchain, export to a fresh directory from the repository root.
 
 ```sh
@@ -459,8 +459,13 @@ RISC0_BUILD_LOCKED=1 cargo run --locked --manifest-path zk/sparql-evaluator/Carg
 ```
 
 Check `pin.json` against your approved build before configuring the helper.
-The shared P-256 verifier in `crates/sparq-vc/src/ecdsa.rs` is a guest input.
-The [demo pin](fixtures/answers-authrdf-pin.json) is a local fixture. Earlier evidence covers only its recorded image.
+Both the exact and V5 guests compile the graph encoder in `model/src/v3/result.rs`.
+Its Appendix A literal escaping changes both images. The shared P-256 verifier
+in `crates/sparq-vc/src/ecdsa.rs` is also a V5 input.
+The answer demo uses the [V5 fixture](fixtures/answers-authrdf-pin.json).
+Refresh it by copying the exported V5 `pin.json` verbatim and run the
+`answer_receipt` example tests. Each earlier receipt and execution record
+covers only the image identified in that record.
 This comparison is research grade and externally unaudited.
 
 ## vcq adapter for authenticated RDF (V5)
