@@ -22,7 +22,7 @@
 //!   re-evaluation of the query over what was disclosed, and challenge use.
 //!
 //! A query the method refuses is reported once per n with `admitted: false`
-//! and the refusal.
+//! and the refusal; any other holder or verifier failure aborts the run.
 
 mod fixtures;
 
@@ -43,15 +43,46 @@ fn stats(samples: Vec<f64>) -> serde_json::Value {
     serde_json::json!({"median": median, "q1": q1, "q3": q3})
 }
 
-/// Median and quartiles of `f` in milliseconds.
-fn time<T>(reps: usize, mut f: impl FnMut() -> T) -> serde_json::Value {
+/// Median and quartiles of `f` in milliseconds. Each repetition's input is
+/// made by `input` and its output dropped outside the timed region.
+fn time<I, T>(
+    reps: usize,
+    mut input: impl FnMut() -> I,
+    mut f: impl FnMut(I) -> T,
+) -> serde_json::Value {
     let mut samples = Vec::with_capacity(reps);
     for _ in 0..reps {
+        let x = input();
         let start = Instant::now();
-        std::hint::black_box(f());
+        let out = std::hint::black_box(f(std::hint::black_box(x)));
         samples.push(start.elapsed().as_secs_f64() * 1e3);
+        drop(out);
     }
     stats(samples)
+}
+
+/// Whether `e` is the method declining the query or its answer, as opposed
+/// to a fault in the bench data, keys or request, which must not be reported
+/// as a refusal.
+fn is_refusal(e: &Rejection) -> bool {
+    use sparq_zkrdf::Error as Z;
+    matches!(
+        e,
+        Rejection::UnsupportedQuery
+            | Rejection::RequiresCompleteDataset
+            | Rejection::ResultForm
+            | Rejection::Capacity
+            | Rejection::ZkRdf(
+                Z::UnsupportedRdf
+                    | Z::UnsupportedQuery
+                    | Z::UnsupportedComparison
+                    | Z::AbsenceDependent
+                    | Z::Aggregate
+                    | Z::FalseAsk
+                    | Z::NoSolutions
+                    | Z::Capacity
+            )
+    )
 }
 
 fn arg_or_env(index: usize, var: &str) -> Option<String> {
@@ -96,7 +127,7 @@ fn main() {
             let issued: Vec<_> = data
                 .iter()
                 .map(|(amounts, dataset)| {
-                    let cost = time(reps, || issuers.issue(method, dataset));
+                    let cost = time(reps, || (), |()| issuers.issue(method, dataset));
                     (*amounts, cost, issuers.issue(method, dataset))
                 })
                 .collect();
@@ -123,6 +154,12 @@ fn main() {
                 let first = match prove(pm, &req, wallet, &fixtures::options()) {
                     Ok(p) => p,
                     Err(e) => {
+                        assert!(
+                            is_refusal(&e),
+                            "{} {} n={n}: holder fails: {e:?}",
+                            method.name(),
+                            q.id
+                        );
                         line["admitted"] = false.into();
                         line["reason"] = format!("{e:?}").into();
                         emit(line);
@@ -143,11 +180,15 @@ fn main() {
                 .unwrap_or_else(|e| {
                     panic!("{} {} n={n}: verifier refuses: {e:?}", method.name(), q.id)
                 });
-                let holder = time(reps, || {
-                    prove(pm, &req, wallet, &fixtures::options())
-                        .expect("proves")
-                        .encode()
-                });
+                let holder = time(
+                    reps,
+                    || (),
+                    |()| {
+                        prove(pm, &req, wallet, &fixtures::options())
+                            .expect("proves")
+                            .encode()
+                    },
+                );
                 let mut verifier = Vec::with_capacity(reps);
                 for _ in 0..reps {
                     let store = Store::default();
@@ -157,8 +198,9 @@ fn main() {
                         challenges: &store,
                     };
                     let start = Instant::now();
-                    std::hint::black_box(verify(pm, &req, &bytes, &v).expect("verifies"));
+                    let out = std::hint::black_box(verify(pm, &req, &bytes, &v).expect("verifies"));
                     verifier.push(start.elapsed().as_secs_f64() * 1e3);
+                    drop(out);
                 }
                 line["admitted"] = true.into();
                 line["reps"] = reps.into();

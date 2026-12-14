@@ -8,7 +8,8 @@
 //! `SPARQ_BENCH_LABEL` is set, each object carries it as `label`.
 //!
 //! Timed regions, each repeated `reps` times:
-//! - `issuer`: signing all n credentials ([`fixtures::credentials`]).
+//! - `issuer`: signing all n credentials ([`fixtures::sign_with`]); the
+//!   documents and the expanded key are made outside the timed region.
 //! - `holder`: [`present`], which evaluates the request over the credentials
 //!   (signature checks, dataset commitment, query) and builds the proof.
 //! - `verifier`: [`verify`], which repeats that evaluation and compares the
@@ -31,13 +32,20 @@ fn median_iqr(mut v: Vec<f64>) -> (f64, f64, f64) {
     (at(0.5), at(0.25), at(0.75))
 }
 
-/// Median and quartiles in milliseconds.
-fn time<T>(reps: usize, mut f: impl FnMut() -> T) -> serde_json::Value {
+/// Median and quartiles of `f` in milliseconds. Each repetition's input is
+/// made by `input` and its output dropped outside the timed region.
+fn time<I, T>(
+    reps: usize,
+    mut input: impl FnMut() -> I,
+    mut f: impl FnMut(I) -> T,
+) -> serde_json::Value {
     let mut samples = Vec::with_capacity(reps);
     for _ in 0..reps {
+        let x = input();
         let start = Instant::now();
-        std::hint::black_box(f());
+        let out = std::hint::black_box(f(std::hint::black_box(x)));
         samples.push(start.elapsed().as_secs_f64() * 1e3);
+        drop(out);
     }
     let (median, q1, q3) = median_iqr(samples);
     serde_json::json!({"median": median, "q1": q1, "q3": q3})
@@ -57,7 +65,17 @@ fn main() {
     let label = std::env::var("SPARQ_BENCH_LABEL").ok();
     let salt = [0xa5; 32];
     for n in [1, 4] {
-        let issuer = time(reps, || fixtures::credentials(n));
+        let documents: Vec<String> = (0..n).map(fixtures::document).collect();
+        let key = fixtures::signing_key();
+        let issuer = time(
+            reps,
+            || documents.clone(),
+            |docs| {
+                docs.into_iter()
+                    .map(|d| fixtures::sign_with(&key, d))
+                    .collect::<Vec<_>>()
+            },
+        );
         let credentials = fixtures::credentials(n);
         let raw_bytes: usize = credentials
             .iter()
@@ -66,14 +84,18 @@ fn main() {
         let triples: usize = credentials.iter().map(|c| c.document.lines().count()).sum();
         for q in QUERIES {
             let request = fixtures::request(q.text, DatasetAuthority::HolderDeclared, [7; 32]);
-            let holder = time(reps, || {
-                present(&request, credentials.clone(), salt).expect("presents")
-            });
+            let holder = time(
+                reps,
+                || credentials.clone(),
+                |c| present(&request, c, salt).expect("presents"),
+            );
             let (statement, proof) =
                 present(&request, credentials.clone(), salt).expect("presents");
-            let verifier = time(reps, || {
-                verify(&request, &statement, &proof).expect("verifies")
-            });
+            let verifier = time(
+                reps,
+                || (),
+                |()| verify(&request, &statement, &proof).expect("verifies"),
+            );
             let proof_json = serde_json::to_vec(&proof).expect("serializes").len();
             let statement_json = serde_json::to_vec(&statement).expect("serializes").len();
             let mut line = serde_json::json!({
