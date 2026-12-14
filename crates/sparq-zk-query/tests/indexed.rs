@@ -746,7 +746,10 @@ fn generated_indexed_programs_compile() {
 /// assertions below fail.
 #[test]
 fn the_declared_method_identifier_follows_the_opening_profile() {
-    use sparq_zk_query::request::{descriptor, method, INDEXED_METHOD, METHOD};
+    use sparq_zk_query::{
+        capacity::EcdsaBounds,
+        request::{descriptor, method, ECDSA_SUITE, INDEXED_METHOD, INDEXED_SUITE, METHOD, SUITE},
+    };
     let key = vec![37; 8];
     let declared = |p: OpeningProfile| {
         let plan = lower(ASK, B).unwrap().with_opening_profile(p);
@@ -756,6 +759,7 @@ fn the_declared_method_identifier_follows_the_opening_profile() {
     };
     for p in [profile(1, false), profile(64, false), profile(1, true)] {
         assert_eq!(declared(p), INDEXED_METHOD);
+        assert_eq!(p.suite(), INDEXED_SUITE);
     }
     for p in [
         OpeningProfile::Solid,
@@ -763,7 +767,18 @@ fn the_declared_method_identifier_follows_the_opening_profile() {
         OpeningProfile::LongObjects,
     ] {
         assert_eq!(declared(p), METHOD);
+        assert_eq!(p.suite(), SUITE);
     }
+    let ecdsa = OpeningProfile::EcdsaRdfc2019(EcdsaBounds {
+        document_bytes: 1024,
+        config_bytes: 512,
+    });
+    assert_eq!(declared(ecdsa), METHOD);
+    assert_eq!(ecdsa.suite(), ECDSA_SUITE);
+    assert_eq!(
+        credential().cells_with_profile(0, ecdsa).unwrap_err(),
+        Error::Invalid("credential suite mismatch".into())
+    );
 }
 
 /// A filter read through a private opening admits the `xsd:string` literals and

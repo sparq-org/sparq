@@ -34,7 +34,7 @@ pub struct BaseCredential {
     pub proof_value: String,
 }
 
-fn default_graph_quads(doc: &[Triple]) -> Outcome<Vec<oxrdf::Quad>> {
+pub(crate) fn default_graph_quads(doc: &[Triple]) -> Outcome<Vec<oxrdf::Quad>> {
     if doc.len() > RDFC_LIMITS.max_quads {
         return Err(Rejection::Capacity);
     }

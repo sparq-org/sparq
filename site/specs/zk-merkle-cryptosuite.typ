@@ -796,7 +796,7 @@ $R_x > r - R_x$; then $s$ as 32 bytes, least significant byte first. A processor
 == Indexed Poseidon2 member <sec-mrk-index>
 
 The member `schnorr-poseidon2-merkle-pos-2026` is provisional and at risk: its code is in
-a change under review, at commit `eb5821f3c92f` of the sparq repository, which is not yet
+a change under review, at commit `966c30a83` of the sparq repository, which is not yet
 part of the commit of the status section, and its identifier becomes
 final together with Issue 1. It uses the functions of @sec-mrk-poseidon, the extended key
 profile, and two trees over the same $n$ quads. The second tree sorts the quads by

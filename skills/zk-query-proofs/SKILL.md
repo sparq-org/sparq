@@ -301,7 +301,7 @@ local CRS cache directory; absent this setting, the native tool uses its default
 The query compiler exposes the same explicit path setting. Its draft
 `method::Compiler::{prepare, prove, verify}` primitive lives in `driver.rs`;
 `request::Request` owns the stored protocol request, bounds and expected key.
-The generated proof path opens complete Poseidon Merkle-suite credentials and
+The default generated proof path opens complete Poseidon Merkle-suite credentials and
 checks canonical trust-member membership in both signature modes. The circuit
 verifies issuer signatures in hidden mode, and the verifier checks them natively
 in revealed mode. Use `Request::new_authenticated_with_envelope` for typed policy
@@ -318,112 +318,80 @@ Verification derives its plan and result encoding from the stored request and RD
 answer and consumes the original challenge last. Toolchain pins and verifier
 target are independent of the cache location.
 
-`capacity::OpeningProfile::Indexed { run, presence }` selects the indexed
-credential suite `schnorr-poseidon2-merkle-pos-2026` (see the
-[merkle-credentials skill](../merkle-credentials/SKILL.md)) and opens a plan's
-scans against its signed index tree instead of recomputing every signed quad.
-`Plan::opens_scans_by_index` reports whether the selected profile actually does
-that for a given plan, the plan hash commits the choice and the
-`bounds.openedRun` request parameter publishes `run`, the opened-run capacity per
-scan and credential. `run` is bounded by 1 through 64; outside that the plan is a
-named `Error::Capacity("opened run")` at preparation. There are two openings. A
-**sorted-range** opening applies
-to a triple pattern whose bound positions are a prefix of the P-O-S index order,
-optionally with a conjunction of one-sided comparisons on the next position
-inside one comparison class; the witness supplies the contiguous run of matching
-leaves plus the two bracketing neighbours, and the circuit checks each path
-against the signed index root, that the positions are consecutive, that the
-bracketing leaves fall outside the pattern or that the run touches position 0 or
-the signed count, that every run leaf falls inside it, and that adjacent opened
-index keys rise strictly. The run is then the complete scan table, so an empty
-run proves absence and exact `SELECT` and joins stay exact. A **presence**
-opening supplies paths alone; it is admitted only for a positive `ASK` with no
-`LIMIT`/`OFFSET`, and the circuit additionally asserts the released answer is
-true.
+For W3C `ecdsa-rdfc-2019` use the research-grade, externally unaudited Rust Noir
+profile with listed bearer issuers. Pass `OpeningProfile::EcdsaRdfc2019(bytes)`
+to `prepare_with_opening_profile` and approve that plan with `BucketPolicy`.
+Set `accepted_suites` to `request::ECDSA_SUITE` and store
+`Request::new_ecdsa(stored, bounds, key, members, bytes)` with `ecdsa::TrustMember`
+entries and `capacity::EcdsaBounds { document_bytes, config_bytes }`.
+For per-slot quad or per-table row limits, call
+`Request::new_ecdsa_with_bounds(stored, bounds, key, members, bytes, quad_bounds, table_rows)`
+with the same optional slices as `Compiler::prepare_with_table_rows` and use
+the default envelope features. Each credential must fit its own slot.
+Use `Compiler::prove_ecdsa` with `ecdsa::Credential` and `Compiler::verify_ecdsa`.
+Supply the complete RDFC-1.0 default graph and single assertion proof configuration
+including final line feeds, raw P-256 signature and compressed SEC1 key.
+Use Appendix A escapes, including U+FFFE and U+FFFF. An optional `created` is
+an XSD 1.1 dateTime of up to 32 bytes. Keep its signed fractional seconds intact.
+The [profile](../../crates/sparq-zk-query/README.md#w3c-ecdsa-rdfc-2019)
+sets the byte limits. Revealed mode publishes both unsalted SHA-256 hashes.
 
-The two profiles have separate admission rules, and they fail differently
-outside them. Both start from an **openable** plan: one with no envelope
-consumer beyond issuer authorization (`envelopeFeatures` is 0) and no
-closed-graph operator, so every node is unit, scan, values, join, filter,
-projection, distinct or slice.
+`capacity::OpeningProfile::Indexed { run, presence }` selects only
+`schnorr-poseidon2-merkle-pos-2026`. Use the Noir compiler and set
+`accepted_suites` to `request::INDEXED_SUITE`. The
+[merkle-credentials skill](../merkle-credentials/SKILL.md) defines the P-O-S
+index key, signed message and issuer ordering rules. For both indexed profiles,
+including full openings, `request::method` selects the provisional
+`request::INDEXED_METHOD` in the descriptor, canonical RDF and answers offer.
+Other profiles, including P-256, use `request::METHOD`.
 
-- A **range** opening applies to an openable plan with at least one scan whose
-  scan patterns each have a constant predicate with a variable subject, or three
-  constants. `SELECT` and `ASK` are both eligible, and a `LIMIT`/`OFFSET` is an
-  ordinary node, so `ASK { ?s <urn:p> ?o } LIMIT 1` still opens a range.
-- A **presence** opening applies to an openable plan that is `ASK`, has at least
-  one scan and has no `LIMIT`/`OFFSET`; its scan patterns are free.
+The plan hash binds the opening choice. `Plan::opens_scans_by_index` reports
+whether the plan uses paths. Both path openings require at least one scan,
+issuer authorization alone (`envelopeFeatures` is zero) and a plan built from
+unit, scan, values, join, filter, projection, distinct and slice. For holder
+binding use `LongObjects` with the original Poseidon2 Merkle member.
 
-Outside its rule a **range** opening *falls back*: the plan keeps the Poseidon2
-member's full recomputation under the same indexed profile, with the same plan
-hash and the same answer. Outside its rule a **presence** opening *refuses*:
-`Error::Unsupported("presence requires positive ASK")` at preparation, so an
-`indexed-presence` `ASK ... LIMIT 1` is a refusal and not a slower proof. Holder
-binding is the one envelope consumer with no fallback — its signed Multikey
-literal is longer than every indexed opening's object capacity, so an indexed
-profile with a holder-binding policy is refused at preparation with
-`Error::Unsupported("indexed holder binding")` instead of selecting a full opening
-that cannot render. Use the `long-objects` profile and the Poseidon2 member for
-holder-bound requests. The run capacity is independent of both rules: a run
-longer than `run` is `Error::Capacity("opened run")` under either profile,
-whatever the plan's shape.
+- **Sorted range** (`presence: false`) supports `SELECT` and `ASK`, including
+  slices. Every scan must have a constant predicate and variable subject, or
+  three constants. A direct filter on the object variable can narrow the
+  prefix by at most one lower and one upper comparison in the same decimal
+  or date class. Other filters apply to the complete prefix. The circuit
+  authenticates the contiguous run and its bracketing neighbours against the
+  signed root. It checks consecutive positions, strictly increasing keys,
+  membership inside the run and the lower and upper bounds at the neighbours
+  or at positions zero and the signed count. This gives exact scans for joins
+  and proves absence with an empty run. Other eligible indexed plans use
+  full recomputation under the same indexed profile.
+- **Presence** (`presence: true`) requires a positive `ASK` without
+  `LIMIT` or `OFFSET`. Scan patterns are unrestricted. The circuit checks
+  the paths of the selected quads and requires a true result.
 
-The run capacity applies to the quads each profile selects. A **presence**
-opening of an `ASK` with one scan, no `VALUES` and no filter other than one
-pushed interval selects, per credential, the first qualifying quad in
-primary-tree order (CIRC-40), and the capacity applies after that selection, so
-two matching triples prove under `run = 1`. A **range** opening counts every
-quad of the selected run before any slice, so the same two triples are
-`Error::Capacity("opened run")` under `run = 1`. In both cases a run longer than
-`run` is a named capacity refusal, never a truncation. Both openings are generated Noir programs,
-so a `Compiler::native(..)` configured with a native backend refuses an indexed
-profile with `Error::Unsupported("indexed opening requires Noir")` rather than
-compile a program without the index checks. Opened scans take their own
-provisional method identifier, `request::INDEXED_METHOD`; `request::method` is
-the one function the request descriptor, the request's canonical RDF and the
-answers offer all read it from, and every other profile keeps `request::METHOD`.
+`bounds.openedRun` publishes `run`, a capacity of 1 through 64 per scan per
+credential. The named capacity is `Error::Capacity("opened run")`.
+Range counts every matching quad before slicing. For presence with one scan,
+no `VALUES` and at most one pushed interval as the only filter, the holder
+selects the first qualifying quad per credential in primary-tree order
+(CIRC-40) before applying the capacity.
 
-A plan that opens its scans by index admits one credential per issuer: the
-circuit asserts that the occupied credential slots carry pairwise different
-signed issuer digests, and the host refuses a repeated issuer by name before
-rendering a witness. A full opening under an indexed profile admits two
-credentials only when their issuers or their content values differ. The content
-value is the quad count with the unsalted quad hashes in increasing order, so no
-tree salt enters it: the circuit compares the signed issuer digest and
-`core::credential_content::digest` across occupied slots
-(`core::indexed::distinct_credentials`), and the host refuses an equal pair
-with `Error::DuplicateCredential` before rendering or proving
-(`indexed::check_admission`). Signed messages still bind the dataset
+Path openings admit one credential per issuer. A full opening under an indexed
+profile admits two credentials only when their issuers or their content values
+differ. The content value consists of the quad count and the unsalted quad
+hashes in increasing order. The host applies `indexed::check_admission` before
+rendering. The circuit compares the signed issuer digests and
+`core::credential_content::digest` across occupied slots with
+`core::indexed::distinct_credentials`. Signed messages bind the dataset
 commitment.
 
-Two kinds of read under an indexed profile read a literal's comparison key.
-A **filter read**, ordinary or closed, goes through a private opening: it admits
-the `xsd:string` literals and the literals whose comparison key has the class
-`0x01`, `0x03`, `0x05` or `0x08`, each over the profile's object capacity, and
-refuses the rest with `Error::Unsupported("indexed read datatype")` when the
-witness is rendered. Reading the admitted set by comparison-key class rather
-than by datatype name admits every built-in integer subtype, and a zone-free
-`xsd:dateTime`, whose class is `0x04`, is refused. A literal equal to a
-constant of the query is read through that constant and takes no private
-opening. A **selector** that fixes an object or carries an interval instead
-reads the literals of its run and of both bracketing neighbours through the
-circuit's key check, over the same object capacity; it imposes no datatype rule
-of its own, and a selector that fixes the predicate prefix alone reads no key.
-Each backing names its own capacity when a literal does not fit:
-`Error::Capacity("opening profile lexical bytes")` for a lexical form beyond the
-object capacity, and `Error::Capacity("term opening datatype bytes")` for a
-datatype IRI beyond 41 bytes, which the longer `xsd:integer` subtype IRIs
-exceed — `xsd:unsignedInt` and `xsd:nonNegativeInteger` among them — whatever
-class the key relation gives them.
-
-The
-member these openings read, its index key, its signed message and the issuer-side
-ordering a verifier still relies on are defined under "The indexed member" in the
-[merkle-credentials skill](../merkle-credentials/SKILL.md). An
-opening is not automatically the smaller circuit: it pays for a Merkle path per
-opened leaf, for the bracketing leaves, and for recomputing a comparison key
-in-circuit, so on a credential whose signed quad count is near the opened run the
-full recomputation can be smaller. Measure the plan before choosing a profile.
+Ordinary and closed filter reads through private openings admit `xsd:string`
+and comparison classes `0x01`, `0x03`, `0x05` and `0x08`. Integer subtypes
+share the decimal class. A literal equal to a query constant uses that
+constant. Selectors that fix an object or carry an interval recompute the
+comparison key from each literal's lexical form in the run and both neighbours,
+with no additional datatype rule. A predicate-only selector reads no object
+key. The object limit is 65 bytes and the datatype IRI limit is 41 bytes
+for all indexed term openings. For example, the datatype IRIs for
+`xsd:int` and `xsd:integer` fit within that limit. Longer integer subtype
+IRIs such as `xsd:unsignedInt` require a larger datatype backing.
 
 Generate a supplied-cell operator program directly from the lowered plan with
 `codegen::generate_operator_fixture(&plan)`. Use `Request::new_operator_fixture`

@@ -15,6 +15,7 @@ structural tests/indexed.rs::a_native_backend_refuses_an_indexed_opening
 live tests/proofs.rs::released_checks_complete_the_native_proof
 live tests/proofs.rs::native_proof_reconstructs_inputs_and_consumes_only_after_acceptance
 live tests/proofs.rs::optional_exists_proves_matches_and_fallback_together
+live tests/proofs.rs::ecdsa_prepared_shape_and_signed_lexical_forms
 live tests/proofs.rs::holder_keeps_interpreter_capacity_details_local
 live tests/proofs.rs::minimum_row_bucket_retains_the_exact_native_key
 live tests/proofs.rs::revealed_signatures_verify_natively_for_catalogued_and_validity_shapes
@@ -88,3 +89,4 @@ live tests/property_paths.rs::equal_path_plans_execute_in_both_cache_orders
 live tests/property_paths.rs::authenticated_path_endpoints_feed_the_checked_value_read
 live tests/property_paths.rs::authenticated_paths_use_the_reserved_issuer_graph_only_in_graph_scope
 live tests/proofs.rs::issuer_policies_verify_bound_slots_before_consuming_the_challenge
+live src/ecdsa_tests.rs::w3c_rdfc_opening_and_query_controls

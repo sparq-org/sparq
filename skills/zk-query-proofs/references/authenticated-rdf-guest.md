@@ -160,9 +160,10 @@ payment credential under both Ed25519 suites and both modes.
 
 ## Signature modes
 
-`Policy::signature_mode` selects what the proof hides. The names match the
-`signatureModes` request member and `signatureMode` presentation member of the
-ZK SPARQL answers spec (`site/specs/zksparql-answers.typ`).
+`Policy::signature_mode` selects what the proof hides. The ZK SPARQL answers
+spec (`site/specs/zksparql-answers.typ`) uses `signatureMode` in both documents.
+Its value is a list of one or more accepted mode IRIs in the request and a
+single IRI from that list in the presentation.
 
 - In `Hidden` mode (the default), the guest verifies the 64-byte Ed25519
   or P-256 `r || s` signature in each witness credential. The journal's

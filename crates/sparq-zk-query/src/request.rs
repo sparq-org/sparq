@@ -18,11 +18,7 @@ use crate::{
 };
 
 pub const METHOD: &str = "urn:sparq:vcq:method:noir-query:v1";
-/// Provisional identifier of the opened-scan profiles. Opened scans change the
-/// relation the method proves and the input-suite interface, so they take a
-/// method identifier of their own; the circuit method registers no
-/// configuration for the indexed member yet, and this identifier stands until
-/// that revision names one.
+/// Provisional method identifier for both indexed profiles, including full openings.
 pub const INDEXED_METHOD: &str = "urn:sparq:vcq:method:noir-query-pos:v1";
 /// The method identifier of an opening profile. Every profile outside the
 /// indexed member keeps the original identifier.
@@ -36,6 +32,7 @@ pub const DIALECT: &str = "urn:sparq:sparql11";
 pub const PROFILE: &str = "urn:sparq:vcq:noir-query:poseidon2-cells:v1";
 pub const INDEXED_SUITE: &str = "urn:sparq:cryptosuite:schnorr-poseidon2-merkle-pos-2026";
 pub const SUITE: &str = "urn:sparq:cryptosuite:schnorr-poseidon2-merkle-2026";
+pub const ECDSA_SUITE: &str = "urn:sparq:cryptosuite:ecdsa-rdfc-2019";
 const BACKEND: &str = "urn:sparq:noir:beta.21:bb:5.0.0-nightly.20260324";
 const VCQ: &str = "https://w3id.org/sparq/vcq#";
 
@@ -80,6 +77,8 @@ pub struct Request {
     signature_mode: SignatureMode,
     issuer_policy: IssuerPolicy,
     issuer_evidence_len: Option<usize>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) ecdsa_members: Vec<[u8; 32]>,
 }
 
 /// The one trusted plan reconstruction shared by request construction and `Request::plan`.
@@ -91,6 +90,14 @@ pub(crate) fn shaped_plan(
     quad_bounds: Option<&[u32]>,
     table_rows: Option<&[u32]>,
 ) -> Result<Plan, Error> {
+    if let Some(bytes) = profile.ecdsa_bounds() {
+        bytes.check(0, 0)?;
+        if features.mask() != 0 {
+            return Err(Error::Unsupported(
+                "ecdsa-rdfc-2019 optional envelope".into(),
+            ));
+        }
+    }
     let mut plan = lower(query, bounds)?
         .with_opening_profile(profile)
         .with_envelope_features(features);
@@ -259,6 +266,52 @@ impl Request {
     pub(crate) fn issuer_evidence_len(&self) -> usize {
         self.issuer_evidence_len.unwrap_or_default()
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Store a listed P-256 issuer policy for the bounded RDFC opening.
+    pub fn new_ecdsa(
+        stored: StoredRequest,
+        bounds: Bounds,
+        key: Vec<u8>,
+        members: &[crate::ecdsa::TrustMember],
+        bytes: crate::capacity::EcdsaBounds,
+    ) -> Result<Self, Error> {
+        Self::new_ecdsa_with_bounds(stored, bounds, key, members, bytes, None, None)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Retain the verifier's per-credential and per-table overrides from preparation.
+    pub fn new_ecdsa_with_bounds(
+        stored: StoredRequest,
+        bounds: Bounds,
+        key: Vec<u8>,
+        members: &[crate::ecdsa::TrustMember],
+        bytes: crate::capacity::EcdsaBounds,
+        quad_bounds: Option<&[u32]>,
+        table_rows: Option<&[u32]>,
+    ) -> Result<Self, Error> {
+        let leaves = members
+            .iter()
+            .map(crate::ecdsa::TrustMember::digest)
+            .collect::<Result<Vec<_>, _>>()?;
+        let set = envelope_policy::canonical_set_root(&leaves)?;
+        if set.depth > crate::credential::ISSUER_DEPTH {
+            return Err(Error::Capacity("issuer set depth".into()));
+        }
+        let mut envelope = crate::statement::EnvelopeInputs::issuer_only(set.root);
+        envelope.issuer_depth = set.depth;
+        let mut request = Self::new_inner_with_profile(
+            stored,
+            bounds,
+            key,
+            Some(envelope),
+            quad_bounds,
+            OpeningProfile::EcdsaRdfc2019(bytes),
+            table_rows,
+        )?;
+        request.ecdsa_members = set.members;
+        Ok(request)
+    }
+
     /// Store the same opening profile used to prepare the verification key.
     pub fn new_authenticated_with_opening_profile(
         stored: StoredRequest,
@@ -268,6 +321,9 @@ impl Request {
         quad_bounds: Option<&[u32]>,
         profile: OpeningProfile,
     ) -> Result<Self, Error> {
+        if profile.ecdsa_bounds().is_some() {
+            return Err(Error::Invalid("use Request::new_ecdsa".into()));
+        }
         crate::credential::field(issuer_root)?;
         Self::new_inner_with_profile(
             stored,
@@ -309,6 +365,9 @@ impl Request {
         profile: OpeningProfile,
         table_rows: Option<&[u32]>,
     ) -> Result<Self, Error> {
+        if profile.ecdsa_bounds().is_some() {
+            return Err(Error::Invalid("use Request::new_ecdsa".into()));
+        }
         let envelope = crate::envelope_policy::derive(&policy)?.into();
         let mut request = Self::new_inner_with_profile(
             stored,
@@ -440,6 +499,8 @@ impl Request {
             signature_mode: SignatureMode::Hidden,
             issuer_policy: IssuerPolicy::Listed,
             issuer_evidence_len: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            ecdsa_members: Vec::new(),
         };
         request.bind_canonical_request(&plan)?;
         Ok(request)
@@ -663,6 +724,9 @@ fn canonical_request(request: &Request, plan: &Plan) -> Result<String, Error> {
     if let OpeningProfile::Indexed { run, .. } = plan.opening_profile() {
         parameters["bounds"]["openedRun"] = serde_json::json!(run);
         parameters["suite"] = serde_json::json!(INDEXED_SUITE);
+    } else if let Some(bytes) = plan.opening_profile().ecdsa_bounds() {
+        parameters["bounds"]["documentBytes"] = serde_json::json!(bytes.document_bytes);
+        parameters["bounds"]["configBytes"] = serde_json::json!(bytes.config_bytes);
     }
     match &request.issuer_policy {
         IssuerPolicy::Listed => {}

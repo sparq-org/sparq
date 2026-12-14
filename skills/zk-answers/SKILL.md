@@ -24,9 +24,15 @@ and approved guest pin in that order. See the crate README for the toolchains.
 ## Use the common verifier
 
 Construct a trusted `Request` with the original query, issuer keys and verification
-method IRIs, modes, and one `ProofMethod::declaration()` per allowed
-(IRI, cryptosuite) pair. The local presentation names both in
-`method` and `suite`. Choose the matching trusted adapter and reject duplicate pairs.
+method IRIs, modes and the allowed `ProofMethod::declaration()` entries.
+[VCQ-REQ-14](../../site/specs/zksparql-answers.typ) permits each method IRI
+only once per request. To follow the spec, offer `FullDisclosure` and
+`FullDisclosureEcdsa` in separate requests because both use `full-disclosure:v1`.
+
+Selecting by (method IRI, cryptosuite) pair is a local extension. The comparison
+allows the same IRI for different suites and rejects duplicate pairs.
+Choose the trusted adapter matching both `method` and `suite` in the local presentation.
+
 Generate a fresh random challenge, set the audience, set the byte and SELECT row
 limits and use a half-open validity window in Unix seconds. This bearer profile
 rejects a nonempty `required_checks`. Store the request before giving it to a holder.
@@ -73,19 +79,21 @@ evidence hooks on the trait alone do not implement the protocol checks.
   `Key::Ed25519Merkle` and `Wallet::merkle`. Issue with
   `sparq_proved_evaluator_model::merkle_suite::issue` and a fresh tree salt.
 - `Circuit::prepare` takes a compiler, query, bounds and hidden or revealed mode.
-  Put the compiler's suite credentials in `Wallet::circuit` in presentation order.
-  A repeated signed message yields `Rejection::Credential`.
-- `Circuit::prepare_with_profile` takes the same arguments plus a
-  `capacity::OpeningProfile`. `OpeningProfile::Indexed { run, presence }` is a
-  separate method offer with its own provisional method IRI
-  (`sparq_zk_query::request::INDEXED_METHOD`), cryptosuite and
-  key: issue with `sparq_merkle_suite::indexed::issue`, put those credentials in
-  `Wallet::indexed` rather than `Wallet::circuit`, and pin the issuer with
-  `Key::IndexedSchnorr`. Following the `Wallet::circuit` instructions alone
-  leaves the indexed offer without credentials. The
-  [zk-query-proofs skill](../zk-query-proofs/SKILL.md) has the admission rules,
-  the fallback-versus-refusal difference between the two indexed profiles and
-  the run bounds.
+  Put Poseidon2 Merkle credentials in `Wallet::circuit`. For the research-grade,
+  externally unaudited P-256 opening, use `Circuit::prepare_ecdsa` with the same
+  arguments plus `EcdsaBounds`. Use the same `Wallet::ecdsa` credentials and
+  `Key::P256Rdfc` entries as full disclosure and the V5 guest. The lender example
+  signs the complete RDFC document and proof configuration. Revealed mode
+  publishes both unsalted hashes, the key and the signature.
+  Keep credentials in presentation order with distinct signed messages.
+- For the indexed Merkle member, use
+  `Circuit::prepare_with_profile(compiler, query, bounds, mode, OpeningProfile::Indexed { run, presence })`.
+  Issue with `sparq_merkle_suite::indexed::issue`, store the credentials in
+  `Wallet::indexed` and authorize the issuer with `Key::IndexedSchnorr`.
+  Its method offer uses `sparq_zk_query::request::INDEXED_METHOD`.
+  Opened scans admit one credential per issuer. Full indexed openings require
+  distinct pairs of issuer and unsalted content. See the
+  [query skill](../zk-query-proofs/SKILL.md) for profile and run selection.
 - `SelectiveDisclosure` reads `Wallet::selective`. Use `sd::issue` with a P-256 key
   and pin its compressed SEC1 public key as `Key::P256`. Keep the base proof private. For
   each base proof, present at most one view. The holder and verifier check the

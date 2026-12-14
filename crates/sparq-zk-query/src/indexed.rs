@@ -1,6 +1,6 @@
 //! One verifier-selected access plan shared by lowering, trace evaluation,
 //! witness rendering and code generation. The holder never selects the mode.
-use crate::{capacity::OpeningProfile, interp::Cell, plan::*, Error};
+use crate::{capacity::OpeningProfile, credential::credential_issuer, interp::Cell, plan::*, Error};
 use std::cmp::Ordering;
 
 #[derive(Clone,Copy,Default)]
@@ -84,7 +84,7 @@ fn check_one_credential_per_issuer(
 ) -> Result<(), Error> {
     let mut issuers: Vec<oxrdf::NamedNode> = vec![];
     for credential in credentials {
-        let issuer = credential_issuer(credential)?;
+        let issuer = credential_issuer(&credential.quads()?)?;
         if issuers.contains(&issuer) {
             return Err(Error::Invalid("indexed issuer repeated".into()));
         }
@@ -102,7 +102,10 @@ pub(crate) fn check_distinct_credentials(
 ) -> Result<(), Error> {
     let mut seen: Vec<(oxrdf::NamedNode, ContentValue)> = vec![];
     for credential in credentials.iter().filter(|c| c.is_indexed()) {
-        let entry = (credential_issuer(credential)?, content_value(credential)?);
+        let entry = (
+            credential_issuer(&credential.quads()?)?,
+            content_value(credential)?,
+        );
         if seen.contains(&entry) {
             return Err(Error::DuplicateCredential);
         }
@@ -138,18 +141,6 @@ pub(crate) fn content_value(
         count: quad_hashes.len(),
         quad_hashes,
     })
-}
-
-fn credential_issuer(
-    credential: &crate::credential::Credential,
-) -> Result<oxrdf::NamedNode, Error> {
-    let subject = credential.vc_subject()?;
-    match credential.property(&subject, "https://www.w3.org/2018/credentials#issuer")? {
-        Some(oxrdf::Term::NamedNode(issuer)) => Ok(issuer),
-        _ => Err(Error::Invalid(
-            "credential issuer cardinality or kind".into(),
-        )),
-    }
 }
 
 impl Plan {

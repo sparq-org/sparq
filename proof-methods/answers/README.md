@@ -8,22 +8,24 @@ outside this profile.
 
 ## Run the lender comparison
 
-From the repository root, run the following commands.
-
 ```sh
 cargo run --locked --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers --example answers
 cargo test --locked --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers
-cargo test --locked --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers --test answers native_circuit_comparison -- --ignored --exact
+cargo test --locked --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers --test answers -- --ignored --exact native_circuit_comparison native_ecdsa_lender --test-threads=1
 ```
 
-The last command and the live circuit row require the repository's pinned
+The last command and the live circuit rows require the repository's pinned
 `nargo`, `bb` and BN254 CRS. The example accepts a CRS directory as its first
 argument, defaulting to `sparq_noir_query_crs` under the system temporary directory.
-Unavailable methods print a named refusal. The issuer signs the same synthetic
-record under each suite. The paper's Q1 asks whether **any** payment was
-returned. The complete June–August 2026 record yields false. The positive ASK
-with a numeric filter yields true. The record contains the bank's completeness
-assertion. Q1 itself tests payment status and does not establish completeness.
+Unavailable methods print a named refusal. The bank signs the same synthetic record under each suite.
+The circuit rows cover the original and indexed Poseidon2 Merkle members and the [P-256 opening](../../crates/sparq-zk-query/README.md#w3c-ecdsa-rdfc-2019).
+Set `Key::P256Rdfc` to the compressed key, put the output of `sign_p256` in `Wallet::ecdsa`
+and pass both byte limits to `Circuit::prepare_ecdsa`. The adapter resolves the method
+and recovers Appendix A signing bytes from the same credential used by full
+disclosure and the guest. Revealed mode exposes unsalted hashes.
+For the indexed member the lender uses presence for the positive ASK and exact ranges for Q1 and SELECT.
+Q1 asks whether **any** payment was returned. It yields false for June–August 2026.
+The bank asserts completeness separately. The numeric ASK yields true and SELECT returns the amount.
 The zkRDF row refuses Q1 with `ZkRdf(FalseAsk)` because a disclosed view cannot
 establish absence. It accepts the positive ASK with the amount hidden.
 
@@ -42,7 +44,7 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 
 | IRI suffix | Rust adapter | Cryptosuites | Mode and evidence |
 |---|---|---|---|
-| `noir-query:v1` | `Circuit::prepare` | `schnorr-poseidon2-merkle-2026` | Hidden or revealed, pinned query key and plan |
+| `noir-query:v1` | `Circuit::prepare`, `Circuit::prepare_ecdsa` | `schnorr-poseidon2-merkle-2026`, `ecdsa-rdfc-2019` (P-256) | Hidden or revealed, pinned query key and plan |
 | `noir-query-pos:v1` (provisional) | `Circuit::prepare_with_profile` with `OpeningProfile::Indexed` | `schnorr-poseidon2-merkle-pos-2026` | Hidden or revealed, `Wallet::indexed` credentials and `Key::IndexedSchnorr` |
 | `risc0-authenticated-rdf:v5` | `ZkVm::new` | `eddsa-rdfc-2022`, `ecdsa-rdfc-2019` (P-256), `eddsa-sha256-merkle-2026` | Hidden, pinned image and succinct receipt, default graph only |
 | `full-disclosure:v1` | `FullDisclosure`, `FullDisclosureEcdsa` | `eddsa-rdfc-2022`, `ecdsa-rdfc-2019` (P-256) | Disclosed, complete credentials |
