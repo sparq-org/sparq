@@ -53,9 +53,10 @@ an external cryptographic audit.
   [`zkrdf:v1` (answer comparison)], [Positive answers from a disclosed view],
     [BBS-based by construction, using `zkrdf-bbs-sha256-v1`],
   [`urn:sparq:vcq:method:` \ `tee-attestation:v1` (`proof-methods/tee`)], [The full result,
-    attested by a program in an AWS Nitro Enclave whose attestation document carries the
-    statement digest. Only the `aws-nitro` platform is built.], [`eddsa-rdfc-2022`, inside the
-    enclave; hidden mode only],
+    attested by a program in an AWS Nitro Enclave or a Google Cloud Confidential Space
+    container whose attestation evidence carries the statement digest. The `aws-nitro` and
+    `gcp-confidential-space` platforms are built.], [`eddsa-rdfc-2022`, inside the
+    enclave or container; hidden mode only],
 )
 
 A prototype of `vole-designated-verifier:v1`, an interactive proof based on vector oblivious

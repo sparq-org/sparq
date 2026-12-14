@@ -192,6 +192,7 @@ pub struct Node {
 pub enum ResultForm {
     Select,
     Ask,
+    Construct,
 }
 
 /// Status entries checked per credential when the status consumer is selected.
@@ -285,6 +286,7 @@ pub struct Plan {
     pub(crate) variable_names: Vec<String>,
     pub(crate) result: NodeId,
     pub(crate) form: ResultForm,
+    pub(crate) template: Vec<[crate::construct::Slot; 3]>,
     pub(crate) disclosure: crate::disclosure::Disclosure,
 }
 
@@ -471,7 +473,20 @@ impl Plan {
         w.u8(match self.form {
             ResultForm::Select => 0,
             ResultForm::Ask => 1,
+            ResultForm::Construct => 2,
         });
+        if self.form == ResultForm::Construct {
+            w.len(self.template.len());
+            for slot in self.template.iter().flatten() {
+                let (tag, index) = match *slot {
+                    crate::construct::Slot::Column(i) => (0, i),
+                    crate::construct::Slot::Constant(i) => (1, i),
+                    crate::construct::Slot::Blank(i) => (2, i),
+                };
+                w.u8(tag);
+                w.u32(index);
+            }
+        }
         w.u32(self.result);
         w.len(self.parameters.len());
         for p in &self.parameters {

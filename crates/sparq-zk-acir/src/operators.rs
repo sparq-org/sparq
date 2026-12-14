@@ -672,6 +672,7 @@ pub(crate) fn evaluate(
     c.section.set("answer");
     let result = ctx.input(plan.result_node());
     match plan.form() {
+        ResultForm::Construct => return Err(Error::Unsupported("CONSTRUCT".into())),
         ResultForm::Ask => c.constrain(public.result[0], result[0].live),
         ResultForm::Select => {
             let width = plan.result_schema().abi_width();

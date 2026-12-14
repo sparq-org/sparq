@@ -111,7 +111,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           # CI-economy (2026-07-18 directive 2b): this wasm lane compiles
           # the same sparq-wasm dependency stack as the other js/pages/gui/site wasm
@@ -265,7 +265,7 @@ jobs:
       # lanes are only equivalent if they build with the same renderer, and
       # scripts/check-guide-publish-wiring.py fails the build if they diverge.
       - name: Install mdbook (pinned)
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: mdbook@0.4.40
       # Shared with docs.yml so the validate lane and the publish lane cannot drift. The script
@@ -345,7 +345,7 @@ jobs:
       # 0.23.0 is the version lycheeverse/lychee-action@v2.8.0 ships, so behaviour matches the
       # markdown gate.
       - name: Install lychee
-        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: lychee@0.23.0
       - name: Link-check the static-export HTML (lychee --offline)

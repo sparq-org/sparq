@@ -282,6 +282,12 @@ impl Fixture {
     pub fn altered_result(&self) -> Trace {
         let mut trace = self.trace.clone();
         match &mut trace.result {
+            ResultValue::Construct(rows) => {
+                if rows.pop().is_none() {
+                    let term = oxrdf::NamedNode::new_unchecked("urn:extra");
+                    rows.push(vec![SuiteEncoder.encode(&term.into()).unwrap(); 3]);
+                }
+            }
             ResultValue::Ask(value) => *value = !*value,
             ResultValue::Select { variables, rows } => {
                 if rows.pop().is_none() {

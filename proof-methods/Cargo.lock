@@ -1545,6 +1545,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustls"
+version = "0.23.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+dependencies = [
+ "once_cell",
+ "ring",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "rustls-pki-types"
 version = "1.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1911,11 +1925,14 @@ name = "sparq-vcq-tee"
 version = "0.1.0"
 dependencies = [
  "aws-nitro-enclaves-nsm-api",
+ "base64",
  "ciborium",
  "const-oid 0.9.6",
  "der 0.7.10",
  "p384",
  "rand_core 0.6.4",
+ "ring",
+ "rustls",
  "rustls-pki-types",
  "rustls-webpki",
  "serde",
@@ -2002,6 +2019,7 @@ dependencies = [
  "sparq-proved-evaluator-model",
  "sparq-query-protocol",
  "sparq-vc",
+ "sparq-vcq-disclosed",
  "sparq-zk",
  "sparq-zk-query",
  "sparq-zkrdf",

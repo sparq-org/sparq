@@ -120,7 +120,7 @@ pub(crate) fn prepare(input: &str, on_capacity: impl FnOnce(&str)) -> Result<Val
         },
     )
     .map_err(err)?;
-    let presentation = PresentationWire::from_native(&presentation);
+    let presentation = PresentationWire::from_native(&presentation)?;
     Ok(
         value!({"planHash":hex(&plan.hash()),"packageName":format!("query_{}",hex(&plan.hash())),
         "witnessInputs":{"json":noir_numbers(witness_json(&toml)?),"toml":toml},"presentationSkeleton":presentation,

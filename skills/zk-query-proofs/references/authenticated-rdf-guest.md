@@ -1,7 +1,7 @@
 <!-- zkp-14.5: usage reference for the separate V5 guest and low-level host API. -->
 # Issuer-authenticated RDF: separate V5 guest and host API
 
-**Built and directly executed; one genuine receipt, through the adapter.** At
+**Evidence for the earlier V5 image.** At
 source `42d13fed`, an independently audited scoped gate built both guests,
 passed the native host tests and executed the V5 guest directly, without
 proving; see [recorded evidence](#recorded-evidence). The one low-level
@@ -56,8 +56,9 @@ Direct execution observed each image rejecting the other's input.
 that is the root manifest, `sparq-canon`, `sparq-core`, `sparq-engine`,
 `sparq-substrate`, `vendor/spargebra`, the four patched SDK crates, the model
 and the exact guest workspace. With the feature it also watches
-`methods/guest-authrdf` and the [shared P-256 verifier](../../../crates/sparq-vc/src/ecdsa.rs)
-in `crates/sparq-vc/src/ecdsa.rs`. Rebuild and review the pin when either changes.
+`methods/guest-authrdf` and the shared [P-256](../../../crates/sparq-vc/src/ecdsa.rs)
+and [ML-DSA-44](../../../crates/sparq-vc/src/mldsa.rs) verifiers. Rebuild and
+review the V5 pin when any of these inputs change.
 
 The child build uses the committed `methods/guest-authrdf/Cargo.lock` with
 `--locked`. Its SHA-256 at `b3b9df58e` is
@@ -102,14 +103,18 @@ There is no embedded-default `prove` or `verify`. Load the guest with
 exported with:
 
 ```sh
-cargo run --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator \
+RISC0_BUILD_LOCKED=1 cargo run --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator \
   --features authenticated-rdf --example export_authrdf_guest -- /abs/NEW_DIRECTORY
 ```
 
 As with `export_guest`, the directory must not exist; the example writes
 `guest.bin` and `pin.json`. It refuses to export when the V5 digest or image ID
 equals the exact guest's, since both exports share that file layout. Keep the
-two exports in separately named directories.
+two exports in separately named directories. Both guests compile the shared
+graph encoder, including Appendix A literal escaping. After changing that encoder,
+review both images and refresh the [answer demo fixture](../../../zk/sparql-evaluator/fixtures/answers-authrdf-pin.json)
+from the V5 export. The [recorded evidence](#recorded-evidence) applies to
+the guest images named there.
 
 `prove_with_artifact` first runs `validate_request` and `dataset_commitment`
 natively, only so that invalid input fails before proving. Nothing relies on
