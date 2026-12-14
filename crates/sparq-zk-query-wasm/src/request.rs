@@ -477,6 +477,45 @@ pub(crate) fn agreement(request: &Request, commitment: [u8; 32]) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// Both halves of an indexed choice travel over the wire, and half of one is
+    /// refused rather than quietly dropped out of the plan the hash commits.
+    #[test]
+    fn an_indexed_wire_profile_needs_both_the_name_and_the_run() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../js/zk-query/test/fixtures/authenticated.json"
+        ))
+        .unwrap();
+        let wire: RequestWire = serde_json::from_value(fixture["request"].clone()).unwrap();
+        let with = |name: Option<&str>, run: Option<u32>| {
+            let mut policy = wire.policy.clone();
+            policy.opening_profile = name.map(str::to_owned);
+            policy.opened_run = run;
+            policy.profile()
+        };
+        assert_eq!(
+            with(Some("indexed"), Some(3)).unwrap(),
+            OpeningProfile::Indexed {
+                run: 3,
+                presence: false
+            }
+        );
+        assert_eq!(
+            with(Some("indexed-presence"), Some(1)).unwrap(),
+            OpeningProfile::Indexed {
+                run: 1,
+                presence: true
+            }
+        );
+        for refused in [
+            with(Some("solid"), Some(3)),
+            with(None, Some(3)),
+            with(Some("indexed"), None),
+            with(Some("indexed-presence"), None),
+        ] {
+            assert!(refused.is_err(), "{:?}", refused);
+        }
+    }
+
     #[test]
     fn catalogue_checks_public_row_limit_before_witness_preparation() {
         let fixture: Value = serde_json::from_str(include_str!(

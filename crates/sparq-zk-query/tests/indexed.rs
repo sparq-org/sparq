@@ -245,7 +245,9 @@ fn indexed_execution_and_controls() {
     let cells=[credentials[0].cells(0).unwrap()];
     let count=credentials[0].credential.count as usize;
     let policy=authenticated::canonical_policy();
-    for (query,run,presence) in [(ASK,1,true),(RANGE,2,false),(WIDE,3,false),("ASK { <urn:s2> ?p ?v }",1,false)] {
+    // RANGE is opened with one spare slot so an added leaf is not merely a
+    // capacity refusal.
+    for (query,run,presence) in [(ASK,1,true),(RANGE,3,false),(WIDE,3,false),("ASK { <urn:s2> ?p ?v }",1,false)] {
         let plan=lower(query,B).unwrap().with_opening_profile(profile(run,presence));
         let opened=plan.opens_scans_by_index();
         let trace=evaluate(&plan,&cells,&SuiteEncoder).unwrap();
@@ -268,7 +270,13 @@ fn indexed_execution_and_controls() {
             assert_result_refused(&prover,&trace,|t|render(t,7));
         }
         assert_digest_refused(&prover,&honest,&render(&trace,8));
-        // The index root and the signed count are both inside the signed message.
+        // The index root and the signed count are both inside the signed message,
+        // so changing either leaves no proof. The refusal names the first
+        // assertion a tampered witness reaches. For an index-opened program that
+        // is the Schnorr challenge hint the renderer derived, no longer bound to
+        // the changed message's preimage; for the full fallback, which decodes
+        // every signed quad, a raised count first offers the quad decoder a
+        // padding slot as though the issuer had signed it.
         let header=value(&honest,"header_0");
         let header_field=|name:&str| header.split_once(&format!("{name} = \""))
             .unwrap().1.split('"').next().unwrap().to_owned();
@@ -279,7 +287,9 @@ fn indexed_execution_and_controls() {
             let from=assignment(&honest,if label=="root" {"header_0"} else {"counts"});
             let changed=honest.replacen(from,&to,1);
             assert_ne!(changed,honest,"{label}");
-            assert_execution_refused(&prover,&changed,label,"schnorr verification equation failed");
+            assert_execution_refused(&prover,&changed,label,
+                if label=="count" && !opened { "subject kind" }
+                else { "challenge reduction not bound to its preimage" });
         }
         if !opened {
             continue;
@@ -323,6 +333,25 @@ fn indexed_execution_and_controls() {
             .replacen(assignment(&honest,"after_0_0"),&format!("after_0_0 = {}",entries[length-1]),1);
         assert_ne!(changed,honest);
         assert_execution_refused(&prover,&changed,"inside","indexed range side");
+        // A leaf added to the run must itself be a real leaf of the signed index
+        // tree at the position it claims. The run's last leaf presented a second
+        // time one position further on decodes, brackets and matches, and is
+        // still refused: its path reconstructs the signed root only at the
+        // position it was opened at.
+        if (length as u32)<run {
+            let mut parts=entries.clone();
+            parts[length]=entries[length-1].replacen(
+                &format!("position = {}",start+length-1),
+                &format!("position = {}",start+length),1);
+            assert_ne!(parts[length],entries[length-1]);
+            let changed=honest
+                .replacen(assignment(&honest,"entries_0_0"),
+                    &format!("entries_0_0 = [{}]",parts.join(",")),1)
+                .replacen(assignment(&honest,"length_0_0"),
+                    &format!("length_0_0 = {}",length+1),1);
+            assert_ne!(changed,honest);
+            assert_execution_refused(&prover,&changed,"added_leaf","indexed path root");
+        }
         // A bracketing neighbour must stand next to the run, not away from it.
         if start>0 {
             let changed=honest.replacen(
