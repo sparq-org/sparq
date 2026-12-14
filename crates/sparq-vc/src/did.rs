@@ -83,8 +83,8 @@ pub enum DidError {
     Malformed(String),
     /// The DID method is not supported by this resolver.
     UnsupportedMethod(String),
-    /// The `did:key` / document key material did not decode to a valid Ed25519 key
-    /// (bad multibase, base58, multicodec, or point length).
+    /// The key material does not match the resolver's expected Ed25519
+    /// or ML-DSA-44 Multikey format.
     BadKeyMaterial(String),
     /// A `did:web` document fetch failed (the pluggable fetcher returned an error).
     FetchFailed(String),

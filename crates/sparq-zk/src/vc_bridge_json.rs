@@ -57,12 +57,9 @@
 //!   *resolved* issuer key bytes. `proof.verificationMethod` is returned verbatim
 //!   in the [`VcEnvelope`] so the caller can check it names the key it resolved —
 //!   this module does **not** check that binding for you.
-//! - The FPWD requires literal `DataIntegrityProof`. For the other suites,
-//!   `proof.type` is checked after expansion. It is *covered* by the
-//!   signature: `type` expands into the proof configuration's RDF, so altering it
-//!   changes `proofConfigHash` and verification fails. Re-checking the string
-//!   before expansion would add a second, weaker copy of a check the hash already
-//!   makes, and would reject documents whose context aliases the term differently.
+//! - All suites require the literal JSON string `"DataIntegrityProof"` for
+//!   `proof.type`. Aliases are rejected even if they expand to the same IRI.
+//!   Verification also checks the expanded RDF type in the signed configuration.
 //! - **Not externally audited** (sq-qhy4). Off-circuit, ingest-time host
 //!   verification; asserts no in-circuit or query-soundness property.
 
@@ -118,7 +115,8 @@ pub struct VcEnvelope {
 /// `verificationMethod` / `proofPurpose` / `proofValue`, invalid timestamps, an
 /// incorrect multibase, an unavailable `@context`, or an expansion that escapes
 /// the default graph. The verification method must match its single expanded
-/// IRI verbatim. Purpose and timestamp options must be JSON strings.
+/// IRI verbatim. The type must be the string `"DataIntegrityProof"`. The purpose
+/// and any challenge or timestamps must also be JSON strings.
 ///
 /// Use this when you want the pieces (e.g. to re-commit via
 /// [`crate::vc_bridge::ingest_verified_vc`]); use [`verify_vc_json`] when you want
@@ -167,12 +165,12 @@ pub fn parse_vc_json(
     let cryptosuite = required_string(&proof, "cryptosuite")?.to_owned();
     let method_spelling = required_string(&proof, "verificationMethod")?.to_owned();
     let proof_value = required_string(&proof, PROOF_VALUE_KEY)?;
+    if required_string(&proof, "type")? != sparq_vc::PROOF_TYPE {
+        return Err(VcBridgeError::MalformedVcJson(
+            "`proof.type` must be DataIntegrityProof".into(),
+        ));
+    }
     let signature = if cryptosuite == sparq_vc::MLDSA44_RDFC_2024 {
-        if required_string(&proof, "type")? != sparq_vc::PROOF_TYPE {
-            return Err(VcBridgeError::MalformedVcJson(
-                "expected DataIntegrityProof".into(),
-            ));
-        }
         sparq_vc::decode_mldsa44_proof_value(proof_value)
             .map_err(|err| VcBridgeError::MalformedVcJson(err.to_string()))?
     } else {
@@ -181,6 +179,9 @@ pub fn parse_vc_json(
     proof.remove(PROOF_VALUE_KEY);
 
     required_string(&proof, "proofPurpose")?;
+    if proof.contains_key("challenge") {
+        required_string(&proof, "challenge")?;
+    }
     for field in ["created", "expires"] {
         if proof.contains_key(field) {
             let time = required_string(&proof, field)?;
@@ -383,6 +384,7 @@ mod tests {
         "verificationMethod": {"@id": "sec:verificationMethod", "@type": "@id"},
         "created": {"@id": "http://purl.org/dc/terms/created", "@type": "xsd:dateTime"},
         "expires": {"@id": "sec:expiration", "@type": "xsd:dateTime"},
+        "challenge": "sec:challenge",
         "alumniOf": "https://example.org/vc#alumniOf",
         "issuer": {"@id": "https://example.org/vc#issuer", "@type": "@id"},
         "credentialSubject": {"@id": "https://example.org/vc#credentialSubject", "@type": "@id"}
@@ -492,16 +494,19 @@ mod tests {
         );
     }
 
+    fn signing_input() -> (Vec<Triple>, sparq_vc::ProofConfig) {
+        let draft = parse_vc_json(&vc_json(CONTEXT, sparq_vc::CRYPTOSUITE, "z1"), &[]).unwrap();
+        let config = sparq_vc::ProofConfig::new(draft.verification_method)
+            .with_created("2023-02-24T23:36:38Z");
+        (draft.credential, config)
+    }
+
     fn signed_mldsa44_vc() -> (String, [u8; sparq_vc::mldsa::KEY_BYTES]) {
-        use sparq_vc::{sign_mldsa44, MlDsa44SigningKey, ProofConfig};
-        let sk = MlDsa44SigningKey::from_seed(&[21; 32]);
-        let key = sk.verifying_key();
-        let draft = parse_vc_json(&vc_json(CONTEXT, "eddsa-rdfc-2022", "z1"), &[]).unwrap();
-        let config =
-            ProofConfig::new(draft.verification_method).with_created("2023-02-24T23:36:38Z");
-        let proof = sign_mldsa44(&draft.credential, &sk, &config).unwrap();
-        let json = vc_json(CONTEXT, "mldsa44-rdfc-2024", &proof.proof_value);
-        (json, key)
+        let (doc, config) = signing_input();
+        let sk = sparq_vc::MlDsa44SigningKey::from_seed(&[21; 32]);
+        let proof = sparq_vc::sign_mldsa44(&doc, &sk, &config).unwrap();
+        let json = vc_json(CONTEXT, &proof.cryptosuite, &proof.proof_value);
+        (json, sk.verifying_key())
     }
 
     #[test]
@@ -550,34 +555,38 @@ mod tests {
         expand_to_triples(&config, &[], "proof configuration").unwrap()
     }
 
-    #[test]
-    fn signed_json_options_require_strings_before_expansion() {
-        let (json, key) = signed_mldsa44_vc();
-        let valid = verify_vc_json(&json, &[], &key).unwrap();
-        let original: Value = serde_json::from_str(&json).unwrap();
-        for (field, value) in [
-            ("proofPurpose", serde_json::json!(["assertionMethod"])),
-            ("created", serde_json::json!(["2023-02-24T23:36:38Z"])),
-            ("expires", serde_json::json!([])),
-        ] {
+    fn check_signed_options(original: &Value, key: &[u8]) {
+        let valid = verify_vc_json(&original.to_string(), &[], key).unwrap();
+        let reject = |field: &str, value: Value| {
             let mut changed = original.clone();
             changed["proof"][field] = value;
             verify_source_proof_by_token(
                 &valid.credential,
                 &expanded_config(&changed),
                 &valid.cryptosuite,
-                &key,
+                key,
                 &valid.signature,
             )
             .unwrap();
             assert!(
                 matches!(
-                    verify_vc_json(&changed.to_string(), &[], &key),
+                    verify_vc_json(&changed.to_string(), &[], key),
                     Err(VcBridgeError::MalformedVcJson(msg)) if msg.contains(field)
                 ),
-                "{field}"
+                "{}: {field}",
+                valid.cryptosuite
             );
+        };
+        if original["proof"].get("challenge").is_some() {
+            reject("challenge", serde_json::json!(["n"]));
+            return;
         }
+        reject("type", serde_json::json!(["DataIntegrityProof"]));
+        reject("type", "sec:DataIntegrityProof".into());
+        reject("challenge", serde_json::json!([]));
+        reject("proofPurpose", serde_json::json!(["assertionMethod"]));
+        reject("created", serde_json::json!(["2023-02-24T23:36:38Z"]));
+        reject("expires", serde_json::json!([]));
         for field in ["created", "expires"] {
             let mut changed = original.clone();
             changed["proof"][field] = "2023-02-29T23:36:38Z".into();
@@ -585,6 +594,52 @@ mod tests {
                 parse_vc_json(&changed.to_string(), &[]),
                 Err(VcBridgeError::MalformedVcJson(msg)) if msg.contains(field)
             ));
+        }
+    }
+
+    #[test]
+    fn signed_json_options_require_strings_before_expansion() {
+        use p256::ecdsa::signature::Signer;
+        let (doc, config) = signing_input();
+        let ed = sparq_vc::SigningKey::from_seed(&[11; 32]);
+        let ml = sparq_vc::MlDsa44SigningKey::from_seed(&[21; 32]);
+        let p256 = p256::ecdsa::SigningKey::from_slice(&[11; 32]).unwrap();
+        let p384 = p384::ecdsa::SigningKey::from_slice(&[13; 48]).unwrap();
+
+        for options in [config.clone(), config.with_challenge("n")] {
+            let check = |suite: &str, proof_value: &str, key: &[u8]| {
+                let mut vc: Value =
+                    serde_json::from_str(&vc_json(CONTEXT, suite, proof_value)).unwrap();
+                if let Some(challenge) = &options.challenge {
+                    vc["proof"]["challenge"] = challenge.as_str().into();
+                }
+                check_signed_options(&vc, key);
+            };
+            let proof = sparq_vc::sign(&doc, &ed, &options).unwrap();
+            check(
+                &proof.cryptosuite,
+                &proof.proof_value,
+                ed.verifying_key().as_bytes(),
+            );
+            let proof = sparq_vc::sign_mldsa44(&doc, &ml, &options).unwrap();
+            check(&proof.cryptosuite, &proof.proof_value, &ml.verifying_key());
+
+            let suite = sparq_vc::ECDSA_RDFC_2019;
+            let config = options.to_triples(suite).unwrap();
+            let sig: p256::ecdsa::Signature =
+                p256.sign(&hash_data_from_triples(&doc, &config).unwrap());
+            check(
+                suite,
+                &multibase_z(&sig.to_bytes()),
+                p256.verifying_key().to_encoded_point(true).as_bytes(),
+            );
+            let sig: p384::ecdsa::Signature =
+                p384.sign(&hash_data_from_triples_sha384(&doc, &config).unwrap());
+            check(
+                suite,
+                &multibase_z(&sig.to_bytes()),
+                p384.verifying_key().to_encoded_point(true).as_bytes(),
+            );
         }
     }
 
@@ -800,8 +855,7 @@ mod tests {
 
     #[test]
     fn non_base58_multibase_proof_value_fails_closed() {
-        // `u` is base64url in multibase — a real alphabet, but not the one the
-        // `rdfc` suites use, so it is refused rather than decoded as base58.
+        // Ed25519 requires base58btc even though ML-DSA-44 uses base64url.
         for pv in ["uAAAA", "f00ff", "", "z!!not-base58!!"] {
             let vc = vc_json(CONTEXT, "eddsa-rdfc-2022", pv);
             assert!(
@@ -848,6 +902,7 @@ mod tests {
           "@id": "urn:uuid:outer",
           "contains": {"@id": "urn:uuid:inner", "https://example.org/vc#p": "v"},
           "proof": {
+            "type": "DataIntegrityProof",
             "cryptosuite": "eddsa-rdfc-2022",
             "verificationMethod": "did:example:issuer#key-1",
             "proofPurpose": "assertionMethod",

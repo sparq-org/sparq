@@ -26,8 +26,9 @@ is externally unaudited. The HTTP test service remains Ed25519 only.
 For a verifier-owned key table implement `sparq_vc::did::MlDsa44Resolver`.
 The resolver receives the complete verification method IRI.
 
-Both Multikey and proof value use unpadded base64url Multibase. The key
-includes the multicodec prefix, the signature has no prefix bytes.
+Both Multikey and proof value use `u`-prefixed unpadded base64url Multibase.
+Only the key includes the multicodec prefix. Use
+`decode_mldsa44_proof_value(&proof.proof_value)` to read the raw signature.
 See the [draft vectors](tests/w3c_mldsa44_rdfc.rs). Use
 `ProofConfig::with_expires` to sign an expiration time. Applications must
 check the time window themselves.

@@ -37,7 +37,8 @@ impl MlDsa44SigningKey {
     }
 }
 
-/// Decode the unpadded base64url Multibase proof value to raw signature bytes.
+/// Decode the `u`-prefixed, unpadded base64url [`DataIntegrityProof::proof_value`]
+/// of an `mldsa44-rdfc-2024` proof into raw ML-DSA-44 signature bytes.
 pub fn decode_mldsa44_proof_value(value: &str) -> Result<Vec<u8>, VcError> {
     let bad = || VcError::BadProofValue("expected a base64url ML-DSA-44 signature".into());
     let mut bytes = vec![0; SIGNATURE_BYTES];
@@ -51,6 +52,8 @@ pub fn decode_mldsa44_proof_value(value: &str) -> Result<Vec<u8>, VcError> {
 }
 
 /// Issue a deterministic `mldsa44-rdfc-2024` proof over an RDF graph.
+/// Use [`decode_mldsa44_proof_value`] to recover the raw signature from
+/// the `u`-prefixed unpadded base64url [`DataIntegrityProof::proof_value`].
 pub fn sign_mldsa44(
     triples: &[Triple],
     key: &MlDsa44SigningKey,

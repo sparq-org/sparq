@@ -96,7 +96,8 @@ Use `did::decode_mldsa44_multikey` for a Multikey. Import `did::MlDsa44Resolver`
 to call `DidKeyResolver.resolve_mldsa44` on a DID. A DID fragment must repeat
 the Multikey. Implement that trait for a verifier-owned key table. The
 resolver receives the complete verification method IRI.
-`decode_mldsa44_proof_value` decodes the raw 2420-byte signature.
+Pass the full `u`-prefixed unpadded base64url `proof.proof_value` to
+`decode_mldsa44_proof_value` to obtain the raw 2420-byte signature.
 `mldsa::verify` accepts an authorized raw key, the 64 bytes from
 `rdfc_hash_data::<Sha256>` and the raw signature. Signing uses deterministic
 pure ML-DSA with empty context. The suite constant is `MLDSA44_RDFC_2024`.

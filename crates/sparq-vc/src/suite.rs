@@ -71,7 +71,7 @@ pub mod api;
 /// The `type` of a W3C Data Integrity proof.
 pub const PROOF_TYPE: &str = "DataIntegrityProof";
 
-/// The cryptosuite identifier this crate implements.
+/// The Ed25519 Data Integrity cryptosuite identifier.
 pub const CRYPTOSUITE: &str = "eddsa-rdfc-2022";
 
 // The `https://w3id.org/security#` vocabulary terms the proof config RDF uses.
@@ -245,11 +245,14 @@ impl ProofConfig {
 pub struct DataIntegrityProof {
     /// Always [`PROOF_TYPE`] (`DataIntegrityProof`).
     pub proof_type: String,
-    /// [`CRYPTOSUITE`] or [`ECDSA_RDFC_2019`].
+    /// One of [`eddsa-rdfc-2022`](CRYPTOSUITE), [`ecdsa-rdfc-2019`](ECDSA_RDFC_2019)
+    /// or [`mldsa44-rdfc-2024`](crate::MLDSA44_RDFC_2024).
     pub cryptosuite: String,
     /// The proof configuration the signature is bound to.
     pub config: ProofConfig,
-    /// Multibase `z`-base58btc over the raw signature.
+    /// Multibase-encoded signature. Ed25519 and ECDSA use `z`-prefixed base58btc.
+    /// ML-DSA-44 uses `u`-prefixed unpadded base64url. Decode it with
+    /// [`crate::decode_mldsa44_proof_value`].
     pub proof_value: String,
 }
 
@@ -277,9 +280,11 @@ pub struct VerifiedProof {
 pub enum VcError {
     /// RDFC-1.0 canonicalization of the document or proof config failed.
     Canon(sparq_canon::CanonError),
-    /// The `verificationMethod` DID did not resolve to an Ed25519 key.
+    /// The resolver could not obtain the suite's Ed25519 or ML-DSA-44 key
+    /// from `verificationMethod`. ECDSA takes a caller-supplied SEC1 key.
     Did(DidError),
-    /// The `proofValue` did not decode as multibase `z`-base58btc / 64-byte sig.
+    /// The [`DataIntegrityProof::proof_value`] encoding or signature format
+    /// does not match the selected suite and key.
     BadProofValue(String),
     /// The signature did not verify over `hashData` — the document was
     /// modified, signed by a different key, or the proof config disagrees.
