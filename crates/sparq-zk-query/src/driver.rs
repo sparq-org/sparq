@@ -199,11 +199,7 @@ impl Compiler {
         quad_bounds: Option<&[u32]>,
         profile: OpeningProfile,
     ) -> Result<Prepared, Error> {
-        let mut plan = lower(query, bounds)?.with_opening_profile(profile);
-        if let Some(quad_bounds) = quad_bounds {
-            plan = plan.with_credential_quad_bounds(quad_bounds)?;
-        }
-        self.prepare_plan(plan)
+        self.prepare_with_envelope_features(query, bounds, quad_bounds, profile, Default::default())
     }
     /// Prepare the exact optional consumers the verifier will store in its policy.
     /// Ordinary preparation selects issuer authorization without optional checks.

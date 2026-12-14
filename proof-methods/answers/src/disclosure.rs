@@ -1,9 +1,6 @@
 use super::*;
-use crate::request::{SEC, VC};
-use oxrdf::{
-    BlankNode, Literal, NamedNode, NamedOrBlankNode, Term, Triple,
-    vocab::{rdf, xsd},
-};
+use crate::request::VC;
+use oxrdf::{BlankNode, NamedNode, NamedOrBlankNode, Term, Triple, vocab::rdf};
 use sha2::{Digest as _, Sha256};
 use sparq_core::Graph;
 use sparq_proved_evaluator_model::authenticated_rdf as auth;
@@ -30,27 +27,7 @@ pub(crate) fn configuration(
 ) -> Outcome<Vec<Triple>> {
     let mut options = sparq_vc::ProofConfig::new(method);
     options.created = created.map(str::to_owned);
-    options.validate().map_err(|_| Rejection::Credential)?;
-    let node = BlankNode::new_unchecked("proof");
-    let sec = |name| NamedNode::new_unchecked(format!("{SEC}{name}"));
-    let mut config = vec![
-        Triple::new(node.clone(), rdf::TYPE, sec("DataIntegrityProof")),
-        Triple::new(
-            node.clone(),
-            sec("cryptosuite"),
-            Literal::new_typed_literal(suite, sec("cryptosuiteString")),
-        ),
-        Triple::new(node.clone(), sec("proofPurpose"), sec("assertionMethod")),
-        Triple::new(node.clone(), sec("verificationMethod"), named(method)?),
-    ];
-    if let Some(time) = created {
-        config.push(Triple::new(
-            node,
-            named("http://purl.org/dc/terms/created")?,
-            Literal::new_typed_literal(time, xsd::DATE_TIME),
-        ));
-    }
-    Ok(config)
+    options.to_triples(suite).map_err(|_| Rejection::Credential)
 }
 
 /// Produce the split, signed RDF credential shared with the authenticated V5 evaluator.
@@ -61,22 +38,47 @@ pub fn sign_ed25519(
 ) -> Outcome<SignedCredential> {
     let proof = sparq_vc::sign(doc, key, &sparq_vc::ProofConfig::new(method))
         .map_err(|_| Rejection::Credential)?;
-    let config = configuration(method, sparq_vc::CRYPTOSUITE, None)?;
+    let signature = bs58::decode(
+        proof
+            .proof_value
+            .strip_prefix('z')
+            .ok_or(Rejection::Credential)?,
+    )
+    .into_vec()
+    .map_err(|_| Rejection::Credential)?;
+    split(
+        doc,
+        &configuration(method, sparq_vc::CRYPTOSUITE, None)?,
+        signature,
+    )
+}
+
+/// Issue a P-256 ecdsa-rdfc-2019 credential for the circuit, full disclosure or the V5 guest.
+pub fn sign_p256(
+    doc: &[Triple],
+    method: &str,
+    key: &p256::ecdsa::SigningKey,
+) -> Outcome<SignedCredential> {
+    use p256::ecdsa::{Signature, signature::Signer};
+    let config = configuration(method, sparq_vc::ECDSA_RDFC_2019, None)?;
+    let data =
+        sparq_vc::rdfc_hash_data::<Sha256>(doc, &config).map_err(|_| Rejection::Credential)?;
+    let sig: Signature = key.sign(&data);
+    split(doc, &config, sig.to_bytes().to_vec())
+}
+
+// Preserve the existing transport and commitment representation. The signer
+// has already built the suite's hashData from the original RDF.
+fn split(doc: &[Triple], config: &[Triple], signature: Vec<u8>) -> Outcome<SignedCredential> {
+    let canonical = |graph: &[Triple]| {
+        sparq_canon::canonicalize_triples(graph)
+            .map(|g| g.to_nquads())
+            .map_err(|_| Rejection::Credential)
+    };
     Ok(SignedCredential {
-        document: sparq_canon::canonicalize_triples(doc)
-            .map_err(|_| Rejection::Credential)?
-            .to_nquads(),
-        proof_config: sparq_canon::canonicalize_triples(&config)
-            .map_err(|_| Rejection::Credential)?
-            .to_nquads(),
-        signature: bs58::decode(
-            proof
-                .proof_value
-                .strip_prefix('z')
-                .ok_or(Rejection::Credential)?,
-        )
-        .into_vec()
-        .map_err(|_| Rejection::Credential)?,
+        document: canonical(doc)?,
+        proof_config: canonical(config)?,
+        signature,
     })
 }
 
@@ -129,6 +131,8 @@ fn verify_sd(
     credential: &SignedCredential,
     doc: &[Triple],
     issuer: &NamedNode,
+    suite: SdCryptosuite,
+    digest: Digest,
 ) -> Outcome<()> {
     let config = parse(&credential.proof_config)?;
     let method = sd::verification_method(&config)?;
@@ -137,18 +141,30 @@ fn verify_sd(
         .iter()
         .find(|k| k.issuer == issuer.as_str() && k.verification_method == method)
         .ok_or(Rejection::Issuer)?;
-    let Key::P256(pk) = &key.key else {
-        return Err(Rejection::Issuer);
+    let bbs = sd::Bbs2023 {
+        presentation_header: &digest,
+    };
+    let bbs_key;
+    let (pk, verifier): (
+        &[u8],
+        &dyn sparq_zk::vc_bridge_sd::SelectiveDisclosureVerifier,
+    ) = match (&key.key, suite) {
+        (Key::P256(pk), SdCryptosuite::EcdsaSd2023) => (pk, &sd::EcdsaSd2023),
+        (Key::Bbs2023(pk), SdCryptosuite::Bbs2023) => {
+            bbs_key = pk.to_bytes();
+            (&bbs_key, &bbs)
+        }
+        _ => return Err(Rejection::Issuer),
     };
     verify_disclosed_proof(
         &SdPresentation {
-            suite: SdCryptosuite::EcdsaSd2023,
+            suite,
             disclosed_credential: doc,
             proof_config: &config,
             derived_proof_value: &credential.signature,
             issuer_pk: pk,
         },
-        &sd::EcdsaSd2023,
+        verifier,
     )
     .map_err(|_| Rejection::Credential)
 }
@@ -164,23 +180,25 @@ fn evaluate(
     req: &Request,
     digest: Digest,
     data: &auth::PrivateCredentials,
-    selective: bool,
+    method: Reevaluation,
 ) -> Outcome<(Answer, Digest)> {
     if data.credentials.is_empty() || data.salt == [0; 32] {
         return Err(Rejection::Credential);
     }
-    // V5 authenticates every Ed25519 signature and the issuer/configuration pair.
-    let full_commitment = if selective {
-        None
-    } else {
-        Some(auth::dataset_commitment(data, &vm::policy(req)).map_err(|_| Rejection::Credential)?)
+    // V5 authenticates each complete credential before the graph is built.
+    let full_commitment = match method {
+        Reevaluation::Full(suite) => Some(
+            auth::dataset_commitment(data, &vm::policy(req, suite))
+                .map_err(|_| Rejection::Credential)?,
+        ),
+        Reevaluation::Selective(_) => None,
     };
     let mut entries = Vec::new();
     for credential in &data.credentials {
         let doc = parse(&credential.document)?;
         let (_, issuer) = credential_root(&doc)?;
-        if selective {
-            verify_sd(req, credential, &doc, &issuer)?;
+        if let Reevaluation::Selective(suite) = method {
+            verify_sd(req, credential, &doc, &issuer, suite, digest)?;
         }
         let canonical =
             sparq_canon::canonicalize_triples(&doc).map_err(|_| Rejection::Credential)?;
@@ -266,28 +284,33 @@ fn evaluate(
 /// Re-evaluate complete signed credentials, or only authenticated disclosed statements.
 #[derive(Clone, Copy)]
 pub enum Reevaluation {
-    FullDisclosure,
-    SelectiveDisclosure,
+    Full(VmSuite),
+    Selective(SdCryptosuite),
 }
-pub use Reevaluation::*;
+
+// Keep the original unit-style adapters and the same method IRIs across suites.
+pub const FULL_DISCLOSURE: Reevaluation = Reevaluation::Full(VmSuite::EddsaRdfc2022);
+pub const FULL_DISCLOSURE_ECDSA: Reevaluation = Reevaluation::Full(VmSuite::EcdsaRdfc2019);
+pub const SELECTIVE_DISCLOSURE: Reevaluation = Reevaluation::Selective(SdCryptosuite::EcdsaSd2023);
+pub const SELECTIVE_DISCLOSURE_BBS: Reevaluation = Reevaluation::Selective(SdCryptosuite::Bbs2023);
 
 impl ProofMethod for Reevaluation {
     fn declaration(&self) -> Declaration {
         let (iri, suite, disclosure) = match self {
-            FullDisclosure => (
+            Self::Full(suite) => (
                 "urn:sparq:vcq:method:full-disclosure:v1",
-                sparq_vc::CRYPTOSUITE,
+                suite.name(),
                 Disclosure::Credentials,
             ),
-            SelectiveDisclosure => (
+            Self::Selective(suite) => (
                 "urn:sparq:vcq:method:selective-disclosure:v1",
-                sd::SUITE,
+                suite.token(),
                 Disclosure::MatchingStatements,
             ),
         };
         let profile = match self {
-            FullDisclosure => QueryProfile::CredentialGraphs,
-            SelectiveDisclosure => QueryProfile::PositiveDisclosed,
+            Self::Full(_) => QueryProfile::CredentialGraphs,
+            Self::Selective(_) => QueryProfile::PositiveDisclosed,
         };
         Declaration {
             iri,
@@ -309,26 +332,29 @@ impl ProofMethod for Reevaluation {
         _: &dyn Fn() -> u64,
     ) -> Outcome<Evidence> {
         let credentials = match self {
-            FullDisclosure => wallet.ed25519.clone(),
-            SelectiveDisclosure => {
+            Self::Full(suite) => wallet.complete(*suite).to_vec(),
+            Self::Selective(suite) => {
                 let patterns = query::check(req, &self.declaration(), None)?;
-                wallet
-                    .selective
-                    .iter()
-                    .map(|base| base.derive(|t| patterns.iter().any(|p| query::matches(p, t))))
-                    .collect::<Outcome<_>>()?
+                let select = |t: &Triple| patterns.iter().any(|p| query::matches(p, t));
+                match suite {
+                    SdCryptosuite::EcdsaSd2023 => wallet
+                        .selective
+                        .iter()
+                        .map(|base| base.derive(select))
+                        .collect::<Outcome<_>>()?,
+                    SdCryptosuite::Bbs2023 => wallet
+                        .bbs
+                        .iter()
+                        .map(|base| base.derive_bbs(&digest, select))
+                        .collect::<Outcome<_>>()?,
+                }
             }
         };
         let disclosed = Disclosed {
             request_digest: digest,
             dataset: auth::PrivateCredentials { credentials, salt },
         };
-        let (result, commitment) = evaluate(
-            req,
-            digest,
-            &disclosed.dataset,
-            matches!(self, SelectiveDisclosure),
-        )?;
+        let (result, commitment) = evaluate(req, digest, &disclosed.dataset, *self)?;
         Ok(Evidence {
             result,
             commitment,
@@ -348,12 +374,7 @@ impl ProofMethod for Reevaluation {
         if disclosed.request_digest != p.request_digest {
             return Err(Rejection::RequestDigest);
         }
-        let (result, commitment) = evaluate(
-            req,
-            p.request_digest,
-            &disclosed.dataset,
-            matches!(self, SelectiveDisclosure),
-        )?;
+        let (result, commitment) = evaluate(req, p.request_digest, &disclosed.dataset, *self)?;
         p.check_result(commitment, result)
     }
 }

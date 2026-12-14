@@ -32,7 +32,9 @@ an external cryptographic audit.
     has no `trustedIssuers`],
   [`urn:sparq:vcq:method:` \ `risc0-authenticated-rdf:v5` (RISC Zero program)], [The full
     result of SELECT, ASK and CONSTRUCT queries in its fragment], [`eddsa-rdfc-2022` against
-    listed keys, or open issuers in revealed mode through the low-level host],
+    listed keys, or open issuers in revealed mode through the low-level host.
+    The hidden answer profile also supports P-256 `ecdsa-rdfc-2019` and
+    `eddsa-sha256-merkle-2026`],
   [`urn:sparq:vcq:method:` \ `noir-query:v1` (Noir)], [Bounded exact ASK and SELECT],
     [Poseidon2 Merkle with listed, trust-list reference and open in Rust. P-256 `ecdsa-rdfc-2019` with listed issuers in Rust.],
   [`urn:sparq:vcq:method:` \ `noir-selected-support-unsigned:v2` (Noir circuits)], [Only that
@@ -44,6 +46,12 @@ an external cryptographic audit.
     checks the signatures and evaluates the query itself. Its dataset commitment is the one
     `risc0-authenticated-rdf:v5` computes, so one agreed commitment serves both. A baseline
     that hides nothing.], [`eddsa-rdfc-2022` against `IssuerKeys`, by the verifier],
+  [`full-disclosure:v1` (answer comparison)], [Reevaluation of the full credentials],
+    [`eddsa-rdfc-2022` or P-256 `ecdsa-rdfc-2019`],
+  [`selective-disclosure:v1` (answer comparison)], [Reevaluation of the disclosed claims],
+    [P-256 `ecdsa-sd-2023` or baseline `bbs-2023`],
+  [`zkrdf:v1` (answer comparison)], [Positive answers from a disclosed view],
+    [BBS-based by construction, using `zkrdf-bbs-sha256-v1`],
   [`urn:sparq:vcq:method:` \ `tee-attestation:v1` (`proof-methods/tee`)], [The full result,
     attested by a program in an AWS Nitro Enclave whose attestation document carries the
     statement digest. Only the `aws-nitro` platform is built.], [`eddsa-rdfc-2022`, inside the
@@ -60,12 +68,6 @@ following methods are proposed and not built. Their IRIs use the same prefix and
   columns: (1.5fr, 1fr, 2fr),
   align: (left, left, left),
   table.header[Name][Evidence kind][What it is],
-  [`selective-disclosure-reevaluation`], [disclosed credentials, selectively], [The holder
-    discloses, with `bbs-2023` or `ecdsa-sd-2023`, the claims each returned solution uses,
-    together with any claims the issuer made mandatory to disclose and the structure the
-    cryptosuite needs; the verifier checks them and evaluates the query over them. It can
-    show only that returned solutions are solutions, so it supports the same results as the
-    Noir method above.],
   [`vole-designated-verifier`], [zero-knowledge proof, interactive, designated-verifier],
   [An interactive proof based on VOLE. It convinces only the verifier that took part.],
   [`tee-attestation` on other platforms], [attestation], [The `parameters` name the platform:

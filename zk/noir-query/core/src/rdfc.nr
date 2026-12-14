@@ -48,18 +48,27 @@ impl Cursor {
 
     fn literal<let D: u32>(&mut self, bytes: [u8; D], raw: BoundedTermOpening<65,53,16>, dt: Field) {
         self.take(bytes, 34);
+        let mut next = 0;
         for i in 0..65 {
-            if i < raw.lexical_len {
+            if (i >= next) & (i < raw.lexical_len) {
                 let b = raw.lexical[i];
+                // Appendix A writes EF BF BE and EF BF BF as Unicode escapes.
+                let last = raw.lexical[(i + 2) % 65];
+                let special = (i + 2 < raw.lexical_len) & (b == 239)
+                    & (raw.lexical[(i + 1) % 65] == 191) & ((last == 190) | (last == 191));
                 let escaped = if b == 8 { 98 } else if b == 9 { 116 } else if b == 10 { 110 }
                     else if b == 12 { 102 } else if b == 13 { 114 } else { b };
                 if (escaped != b) | (b == 34) | (b == 92) {
                     self.take(bytes, 92);
                     self.take(bytes, escaped);
-                } else if (b < 32) | (b == 127) {
-                    self.fixed(bytes, "\\u00".as_bytes());
-                    self.take(bytes, hex(b >> 4));
-                    self.take(bytes, hex(b & 15));
+                } else if (b < 32) | (b == 127) | special {
+                    self.fixed(bytes, "\\u".as_bytes());
+                    let high = if special { 70 } else { 48 };
+                    self.take(bytes, high);
+                    self.take(bytes, high);
+                    self.take(bytes, if special { 70 } else { hex(b >> 4) });
+                    self.take(bytes, hex(if special { last & 15 } else { b & 15 }));
+                    if special { next = i + 3; }
                 } else {
                     self.take(bytes, b);
                 }
@@ -281,9 +290,61 @@ fn invalid_created() {
 }
 
 fn check_created(time: TermCell, created: BoundedTermOpening<32,41,1>) {
-    assert(crate::suite_metadata::open_time(time, BoundedVec::from_parts_unchecked(
-        created.lexical, created.lexical_len)).known(), "RDFC created");
+    // The XSD parser reserves CLASS_NONE for invalid lexical/calendar values.
+    // A valid dateTime can be local or outside the millisecond key's precision.
+    let lexical = BoundedVec::from_parts_unchecked(created.lexical, created.lexical_len);
+    let dt = crate::suite_constants::DT_DATETIME;
+    let (class, _) = crate::term_key::recompute(lexical, dt);
+    assert((time.kind() == 3) & (time.datatype() == dt)
+        & (class != crate::suite_constants::CLASS_NONE), "RDFC created");
 }
 
 #[test(should_fail_with="RDFC method IRI")]
 fn missing_method() { let _method = method_cell(std::mem::zeroed()); }
+
+fn check_date<let L: u32>(text: [u8; L]) {
+    let mut created = crate::ops_core_profile::empty::<32>();
+    created.bound = true;
+    created.kind = 3;
+    created.datatype = "http://www.w3.org/2001/XMLSchema#dateTime".as_bytes();
+    created.datatype_len = 41;
+    created.lexical_len = L;
+    for i in 0..L { created.lexical[i] = text[i]; }
+    check_created(open_bounded_cell(created, 0), created);
+}
+
+#[test]
+fn created_preserves_fraction() {
+    check_date("2026-01-02T03:04:05.123456Z".as_bytes());
+    check_date("2024-02-29T24:00:00.0000".as_bytes());
+    check_date("2024-02-29T13:00:00+14:00".as_bytes());
+}
+
+#[test(should_fail_with="RDFC created")]
+fn invalid_calendar() { check_date("2026-02-29T03:04:05.123456Z".as_bytes()); }
+
+#[test(should_fail_with="RDFC created")]
+fn invalid_offset() { check_date("2024-02-29T13:00:00+14:01".as_bytes()); }
+
+fn appendix_a_literal() -> BoundedTermOpening<65,53,16> {
+    let mut raw: BoundedTermOpening<65,53,16> = std::mem::zeroed();
+    let text: [u8; 10] = [239,191,189,239,191,190,239,191,191,97];
+    raw.lexical_len = text.len();
+    for i in 0..text.len() { raw.lexical[i] = text[i]; }
+    raw
+}
+
+#[test]
+fn appendix_a_escapes() {
+    let bytes = "\"�\\uFFFE\\uFFFFa\"".as_bytes();
+    let mut cursor = Cursor { pos: 0 };
+    cursor.literal(bytes, appendix_a_literal(), crate::suite_constants::DT_STRING);
+    cursor.finish(bytes.len());
+}
+
+#[test(should_fail_with="RDFC token")]
+fn unescaped_noncharacters() {
+    let mut cursor = Cursor { pos: 0 };
+    cursor.literal([34,239,191,189,239,191,190,239,191,191,97,34],
+        appendix_a_literal(), crate::suite_constants::DT_STRING);
+}

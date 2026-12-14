@@ -1,6 +1,6 @@
 ---
 name: zk-answers
-description: Compare request-bound SPARQL answers in Rust with circuit, zkVM, full disclosure, ECDSA selective disclosure and zkRDF methods.
+description: Compare request-bound SPARQL answers in Rust with circuit, zkVM, full disclosure, ECDSA and BBS selective disclosure and zkRDF methods.
 ---
 
 # SPARQL answer methods
@@ -24,7 +24,9 @@ and approved guest pin in that order. See the crate README for the toolchains.
 ## Use the common verifier
 
 Construct a trusted `Request` with the original query, issuer keys and verification
-method IRIs, modes, and one `ProofMethod::declaration()` per allowed IRI.
+method IRIs, modes, and one `ProofMethod::declaration()` per allowed
+(IRI, cryptosuite) pair. The local presentation names both in
+`method` and `suite`. Choose the matching trusted adapter and reject duplicate pairs.
 Generate a fresh random challenge, set the audience, set the byte and SELECT row
 limits and use a half-open validity window in Unix seconds. This bearer profile
 rejects a nonempty `required_checks`. Store the request before giving it to a holder.
@@ -54,19 +56,43 @@ evidence hooks on the trait alone do not implement the protocol checks.
 - `FullDisclosure` and `ZkVm::new` read `Wallet::ed25519`. Use `sign_ed25519` on
   RDF triples with a `sparq_vc::SigningKey`. Only the default graph is available
   to the guest. `ZkVm::development()` discloses the full witness for native replay.
+- For P-256 `ecdsa-rdfc-2019`, put `sign_p256(&triples, method, &key)?` in
+  `Wallet::ecdsa` and pin the compressed SEC1 bytes with `Key::P256Rdfc`.
+  Offer `FullDisclosureEcdsa` or configure the receipt or replay adapter with
+  `.with_suite(VmSuite::EcdsaRdfc2019)`. The verifier pins the suite per key.
+- Both RDFC signers apply Appendix A for blank-node hashing and signature input.
+  Reissue credentials signed with unescaped U+FFFE or U+FFFF literals. Existing
+  salted commitments still use the original V5 encoding.
+- For the V5 Merkle suite, use `VmSuite::EddsaSha256Merkle2026`,
+  `Key::Ed25519Merkle` and `Wallet::merkle`. Issue with
+  `sparq_proved_evaluator_model::merkle_suite::issue` and a fresh tree salt.
 - `Circuit::prepare` takes a compiler, query, bounds and hidden or revealed mode.
   Put Poseidon2 Merkle credentials in `Wallet::circuit`. For the research-grade,
   externally unaudited P-256 opening, use `Circuit::prepare_ecdsa` with the same
-  arguments plus `EcdsaBounds`. Add `ecdsa::Credential` to `Wallet::ecdsa` and
-  pin the compressed SEC1 key as `Key::EcdsaRdfc2019`. The lender example
+  arguments plus `EcdsaBounds`. Use the same `Wallet::ecdsa` credentials and
+  `Key::P256Rdfc` entries as full disclosure and the V5 guest. The lender example
   signs the complete RDFC document and proof configuration. Revealed mode
   publishes both unsalted hashes, the key and the signature.
 - `SelectiveDisclosure` reads `Wallet::selective`. Use `sd::issue` with a P-256 key
-  and pin its compressed SEC1 public key. Keep the base proof private. For
+  and pin its compressed SEC1 public key as `Key::P256`. Keep the base proof private. For
   direct bridge use, pass `&sd::EcdsaSd2023` to
   `sparq_zk::vc_bridge_sd::verify_disclosed_proof` with decoded derived CBOR
   bytes, expanded RDF and the independently resolved issuer key.
-- `ZkRdf` reads `Wallet::zkrdf`. Use [`sparq_zkrdf::issue`](../zkrdf/SKILL.md)
+- `SelectiveDisclosureBbs` reads `Wallet::bbs`. Use
+  `sd::issue_bbs(&triples, method, None, &secret)?` with a
+  `sparq_zkrdf::bbs::SecretKey` and trust `Key::Bbs2023(secret.public_key())`.
+  For direct use, call
+  `base.derive_bbs(&digest, select)` and verify with
+  `sd::Bbs2023 { presentation_header: &digest }` and the independently
+  authorized compressed G2 key. Obtain the digest from the stored request.
+- Both adapters compute the proof map using Appendix A identifiers for the
+  disclosed graph. Pass the disclosed triples directly to the verifier. It
+  recomputes the identifiers independently of the document's blank-node labels.
+- Both selective suites issue and derive with `/issuer`. Nested issuer blank
+  nodes are mandatory. Use a tree with no shared property-bearing nodes and
+  only leaf IRIs below the issuer. Verification uses the issuer-authenticated
+  mandatory indexes, which can include other statements.
+- `ZkRdf` requires its own BBS term slots by construction and reads `Wallet::zkrdf`. Use [`sparq_zkrdf::issue`](../zkrdf/SKILL.md)
   for ground N-Triples. Pin each issuer's validated G2 key with `Key::Bbs`,
   offer `ZkRdf.declaration()` and allow `Mode::Disclosed`. Use the same
   `exchange` function with `&ZkRdf`. The adapter passes the request digest as
@@ -74,7 +100,7 @@ evidence hooks on the trait alone do not implement the protocol checks.
   hidden-term placeholders. Leave `Options::salt` unset.
 
 Use positive basic graph patterns and numeric comparisons for comparisons across
-methods. `SelectiveDisclosure` releases mandatory issuer information and statements
+methods. Both selective adapters release mandatory issuer information and statements
 matching any triple pattern before joins and filters. Results describe only the
 disclosed claims. Hidden claims may add solutions. Expect
 `Rejection::RequiresCompleteDataset` for a false ASK, empty SELECT or a query

@@ -10,9 +10,10 @@ use crate::{
     Error,
 };
 use oxrdf::{NamedNode, Quad, Term};
-use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
+use p256::ecdsa::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use sparq_merkle_suite::{poseidon as suite, Fr};
+use sparq_vc::ecdsa as di;
 
 /// Canonical default-graph N-Quads including final line feeds, decoded raw
 /// signature (r || s) and the resolved compressed SEC1 issuer key.
@@ -41,7 +42,7 @@ pub struct RevealedSignature {
 pub type Presentation = crate::presentation::Presentation<RevealedSignature>;
 
 fn public_key(key: &[u8; 33]) -> Result<VerifyingKey, Error> {
-    VerifyingKey::from_sec1_bytes(key).map_err(|_| Error::Invalid("P-256 issuer key".into()))
+    di::compressed_p256_key(key).map_err(|_| Error::Invalid("P-256 issuer key".into()))
 }
 
 fn key_word(key: &VerifyingKey) -> Fr {
@@ -62,13 +63,11 @@ impl TrustMember {
 }
 
 impl RevealedSignature {
-    fn verify(&self) -> Result<(Signature, VerifyingKey), Error> {
+    fn verify(&self) -> Result<VerifyingKey, Error> {
         let invalid = || Error::Invalid("ecdsa-rdfc-2019 signature".into());
-        let signature = Signature::from_slice(&self.signature).map_err(|_| invalid())?;
         let key = public_key(&self.key)?;
-        key.verify(&self.hash_data, &signature)
-            .map_err(|_| invalid())?;
-        Ok((signature, key))
+        di::verify_p256(&key, &self.hash_data, &self.signature).map_err(|_| invalid())?;
+        Ok(key)
     }
     fn message(&self) -> Word {
         suite::field_bytes(suite::hash_bytes(
@@ -91,7 +90,7 @@ pub(crate) fn revealed(
         keys: vec![],
     };
     for s in &p.revealed_signatures {
-        let (_, key) = s.verify()?;
+        let key = s.verify()?;
         inputs.messages.push(s.message());
         inputs.keys.push(suite::field_bytes(key_word(&key)));
     }
@@ -128,7 +127,10 @@ fn parse(text: &str) -> Result<Vec<Quad>, Error> {
     if quads.iter().any(|q| !q.graph_name.is_default_graph()) {
         return Err(Error::Unsupported("credential named graph".into()));
     }
-    if sparq_canon::canonicalize_quads(&quads).map_err(|e| Error::Invalid(e.to_string()))? != text {
+    if sparq_canon::canonicalize_quads_appendix_a_with::<Sha256>(&quads, None)
+        .map_err(|e| Error::Invalid(e.to_string()))?
+        != text
+    {
         return Err(Error::Invalid("noncanonical RDFC input".into()));
     }
     Ok(quads)
@@ -155,8 +157,10 @@ impl Credential {
             signature: self.signature,
             hash_data: hash_data(&self.document, &self.proof_config),
         };
-        let (signature, key) = disclosure.verify()?;
+        let key = disclosure.verify()?;
         // The Noir primitive takes low S. Preserve the original DI bytes for disclosure.
+        let signature = Signature::from_slice(&self.signature)
+            .map_err(|_| Error::Invalid("ecdsa-rdfc-2019 signature".into()))?;
         let normalized = signature
             .normalize_s()
             .unwrap_or(signature)
@@ -176,7 +180,12 @@ impl Credential {
         };
         let created = get("http://purl.org/dc/terms/created");
         let time = match &created {
-            Some(Term::Literal(l)) if chrono::DateTime::parse_from_rfc3339(l.value()).is_ok() => {
+            Some(Term::Literal(l)) if l.datatype() == oxrdf::vocab::xsd::DATE_TIME => {
+                if l.value().len() > crate::credential::CREATION_CAPACITY {
+                    return Err(Error::Capacity("opening profile metadata bytes".into()));
+                }
+                sparq_vc::validate_created(l.value())
+                    .map_err(|_| Error::Invalid("RDFC created".into()))?;
                 Some(l.value())
             }
             None => None,
@@ -235,9 +244,10 @@ pub(crate) fn open<'a>(
         vocabulary: vec![],
         commitment: [0; 32],
     };
+    let bounds = plan.credential_quad_bounds();
     for (slot, credential) in credentials.iter().enumerate() {
         let opening = credential.open(limits, members)?;
-        if opening.quads.len() > plan.bounds().quads_per_credential as usize {
+        if opening.quads.len() > bounds[slot] as usize {
             return Err(Error::Capacity("per-credential quad count".into()));
         }
         let mut quads = vec![];

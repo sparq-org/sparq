@@ -117,9 +117,10 @@ This document uses the RDF 1.2 terms #emph[RDF dataset], #emph[graph], #emph[IRI
   In the credential statement profile the verifier also supplies the public policy derived
   from the stored request (@sec-envelope-draft).
 / Signed message: The bytes an issuer's signature is computed over, as the cryptosuite defines
-  them. For `eddsa-rdfc-2022` #cite("VC-DI-EDDSA") and P-256 `ecdsa-rdfc-2019`
-  #cite("VC-DI-ECDSA") it is the SHA-256 hash of the canonical
-  proof configuration followed by the SHA-256 hash of the canonical credential document. The
+  them. For `eddsa-rdfc-2022` #cite("VC-DI-EDDSA") it is the SHA-256 hash of the canonical
+  proof configuration followed by the SHA-256 hash of the canonical credential document.
+  The P-256 profile of `ecdsa-rdfc-2019` #cite("VC-DI-ECDSA") signs the same form of
+  hash concatenation with ECDSA and SHA-256. P-384 uses SHA-384 throughout. The
   Merkle-root cryptosuites #cite("ZK-MERKLE-CRYPTOSUITE") (`eddsa-sha256-merkle-2026`,
   `schnorr-poseidon2-merkle-2026` and `mldsa44-sha256-merkle-2026`) sign a digest of the suite
   identifier, a 32-byte salt, the number of quads, the root of a Merkle tree with one leaf per
@@ -603,6 +604,30 @@ circuit or program for the same method, for example a circuit compiled directly 
 instead of from Noir, has a new verification key, and the verifier names that key in
 `verificationKey`.
 
+== Local credential method declarations (informative)
+
+The research comparison lists one offer per method and cryptosuite. Each offer binds
+its suite, issuer keys and proof parameters into the request. Each issuer entry binds its
+own cryptosuite alongside its verification method. The presentation identifies
+both the method and the suite. The following names use the `urn:sparq:vcq:method:` prefix.
+
+- `risc0-authenticated-rdf:v5` checks `eddsa-rdfc-2022`, P-256 `ecdsa-rdfc-2019`
+  or `eddsa-sha256-merkle-2026` in the pinned guest in hidden mode. The separate
+  `development-replay:v5` checks the same suites locally and reveals the whole witness.
+- `full-disclosure:v1` checks complete credentials under `eddsa-rdfc-2022` or
+  P-256 `ecdsa-rdfc-2019` and evaluates the query over the supplied dataset.
+- `selective-disclosure:v1` checks P-256 `ecdsa-sd-2023` or baseline `bbs-2023`
+  derived proofs. The latter uses the request digest as its presentation header.
+  The verifier evaluates the query over the authenticated disclosure.
+- `zkrdf:v1` is BBS-based by construction. Its `zkrdf-bbs-sha256-v1` view binds
+  hidden RDF terms and numeric predicates using its own message encoding. A
+  `bbs-2023` Data Integrity proof cannot substitute for this view.
+- `noir-query:v1` uses the pinned circuit with `schnorr-poseidon2-merkle-2026`
+  or P-256 `ecdsa-rdfc-2019`.
+
+An authenticated subset alone cannot establish absence from the original dataset.
+These local declarations describe research-grade, externally unaudited code.
+
 The implementation status companion records earlier method designs
 (https://sparq.jeswr.org/specs/zksparql-answers-implementation). The implementations described
 here are research grade and externally unaudited.
@@ -751,7 +776,12 @@ The holder supplies RDFC-1.0 canonical N-Quads for the default-graph document
 and a single proof configuration without the proof value. Context processing and
 blank node canonicalization precede the opening. The configuration MUST contain
 the Data Integrity proof type, suite, assertion purpose and verification method IRI.
-It MAY also carry a creation time. The circuit checks that complete configuration.
+It MAY also carry a creation time in the lexical space of XSD 1.1 `dateTime`
+within the 32-byte opening. The host and circuit check calendar validity and
+preserve the exact signed spelling, including fractional seconds. This check
+requires no conversion to a millisecond comparison key. Both graphs use
+RDFC-1.0 Appendix A escapes, including `\uFFFE` and `\uFFFF` in literals.
+The circuit checks the complete configuration.
 It parses the document using bounded lexical hints, matching every token, escape,
 separator and line feed in strictly increasing line order through the exact final
 byte. Padding MUST be zero. Each parsed triple yields one scoped row using the

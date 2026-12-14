@@ -148,7 +148,7 @@ impl<'a> Circuit<'a> {
         if let Some(bytes) = self.profile.ecdsa_bounds() {
             let mut members = Vec::new();
             for k in &req.keys {
-                if let Key::EcdsaRdfc2019(key) = &k.key {
+                if let Key::P256Rdfc(key) = &k.key {
                     members.push(ecdsa::TrustMember {
                         issuer: NamedNode::new(&k.issuer).map_err(|_| Rejection::Issuer)?,
                         verification_method: NamedNode::new(&k.verification_method)
@@ -190,6 +190,35 @@ impl<'a> Circuit<'a> {
     }
 }
 
+// The wallet stores V5 transport RDF. Recover the Appendix A signing bytes
+// and resolve the proof's method against the verifier's P-256 authorizations.
+fn circuit_credential(c: &SignedCredential, keys: &[IssuerKey]) -> Outcome<ecdsa::Credential> {
+    let config = disclosure::parse(&c.proof_config)?;
+    let method = sd::verification_method(&config)?;
+    let Some(Key::P256Rdfc(key)) = keys
+        .iter()
+        .find(|k| k.verification_method == method)
+        .map(|k| &k.key)
+    else {
+        return Err(Rejection::Issuer);
+    };
+    let canonical = |graph: &[oxrdf::Triple]| {
+        let quads = sd::default_graph_quads(graph)?;
+        sparq_canon::canonicalize_quads_appendix_a_with::<sha2::Sha256>(&quads, None)
+            .map_err(|_| Rejection::Credential)
+    };
+    Ok(ecdsa::Credential {
+        document: canonical(&disclosure::parse(&c.document)?)?,
+        proof_config: canonical(&config)?,
+        signature: c
+            .signature
+            .as_slice()
+            .try_into()
+            .map_err(|_| Rejection::Credential)?,
+        key: *key,
+    })
+}
+
 // The inner API consumes the derived challenge for this invocation. The outer
 // verifier owns the durable, cross-method check on the original challenge.
 struct InnerChallenge(Digest, AtomicBool);
@@ -224,7 +253,7 @@ impl ProofMethod for Circuit<'_> {
             profile: QueryProfile::CredentialGraphs,
             verification_key: self.key.clone(),
             suite: if self.profile.ecdsa_bounds().is_some() {
-                "ecdsa-rdfc-2019"
+                sparq_vc::ECDSA_RDFC_2019
             } else {
                 "schnorr-poseidon2-merkle-2026"
             },
@@ -250,9 +279,14 @@ impl ProofMethod for Circuit<'_> {
     ) -> Outcome<Evidence> {
         let inner = self.inner(req, digest)?;
         let (result, commitment, frame) = if self.profile.ecdsa_bounds().is_some() {
+            let credentials = wallet
+                .ecdsa
+                .iter()
+                .map(|c| circuit_credential(c, &req.keys))
+                .collect::<Outcome<Vec<_>>>()?;
             let p = self
                 .compiler
-                .prove_ecdsa(&inner, &wallet.ecdsa, salt, now)
+                .prove_ecdsa(&inner, &credentials, salt, now)
                 .map_err(refusal)?;
             let frame = Frame {
                 proof: multibase(&p.proof),

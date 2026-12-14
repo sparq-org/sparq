@@ -52,14 +52,26 @@ fn bounded_nquads_sorts_appendix_a_lines() {
         "<urn:s> <urn:p> \"\u{FFFE}\"^^<urn:datatype> <urn:graph> .\n",
         "<urn:s> <urn:p> \"\u{FFFF}\"@en .\n",
     );
-    let expected = concat!(
-        "<urn:s> <urn:p> \"\\uFFFE\"^^<urn:datatype> <urn:graph> .\n",
-        "<urn:s> <urn:p> \"\\uFFFF\"@en .\n",
-        "<urn:s> <urn:p> \"a\" .\n",
-    );
+    let expected = include_str!("fixtures/appendix-a-literals.nq");
     assert_eq!(
         canonicalize_nquads_bounded(input, &limits()).unwrap(),
         expected
+    );
+    let quads = sparq_canon::parse_nquads(input).unwrap();
+    for cap in [Some(&limits()), None] {
+        assert_eq!(
+            sparq_canon::canonicalize_quads_appendix_a_with::<sha2::Sha384>(&quads, cap).unwrap(),
+            expected
+        );
+    }
+    let cap = CanonicalizationLimits {
+        max_quads: 1,
+        ..limits()
+    };
+    assert!(sparq_canon::canonicalize_quads_appendix_a_with::<Sha256>(&quads, Some(&cap)).is_err());
+    assert_eq!(
+        canonicalize_quads_bounded_with::<Sha256>(&quads, &limits()).unwrap(),
+        input
     );
     assert_eq!(sparq_canon::canonicalize_nquads(input).unwrap(), input);
 }

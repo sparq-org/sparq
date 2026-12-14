@@ -27,6 +27,7 @@ spargebra = { workspace = true }
 sparq-query-protocol = { path = "../sparq-query-protocol" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+sparq-vc = { path = "../sparq-vc" }
 sparq-zk-compose = { path = "../sparq-zk-compose" }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 tempfile = "3"

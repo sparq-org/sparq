@@ -231,3 +231,24 @@ fn prepare(
     }
     crate::parse_02(&document.text)
 }
+
+/// Canonicalize using RDFC-1.0 Appendix A for blank-node hashing and output.
+/// Use this profile for Data Integrity signature inputs. Pass explicit limits
+/// for bounded processing, or `None` for the default RDFC work limit.
+///
+/// # Errors
+/// Rejects unsupported RDF terms, exceeded limits and canonicalization failures.
+pub fn canonicalize_quads_appendix_a_with<D: Digest>(
+    dataset: &[Quad],
+    limits: Option<&CanonicalizationLimits>,
+) -> Result<String, CanonError> {
+    if let Some(limits) = limits {
+        return canonicalize_bounded::<D>(dataset, limits, NQuadsSerialization::AppendixA);
+    }
+    let options = crate::rdfc::CanonicalizationOptions {
+        serialization: NQuadsSerialization::AppendixA,
+        ..Default::default()
+    };
+    crate::rdfc::canonicalize_quads_with::<D>(&crate::bridge_to_02(dataset)?, &options)
+        .map_err(|error| CanonError::Canonicalization(error.to_string()))
+}

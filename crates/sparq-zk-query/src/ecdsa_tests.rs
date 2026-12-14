@@ -104,6 +104,17 @@ fn exact_bounds_and_identity_are_required() {
 }
 
 #[test]
+fn exact_slot_limit_applies_inside_a_larger_bucket() {
+    let (c, member) = vector();
+    let limits = plan(BYTES).with_credential_quad_bounds(&[7]).unwrap();
+    assert_eq!(limits.credential_quad_capacities(), [8]);
+    assert!(matches!(
+        open(&limits, &[member.digest().unwrap()], &[c], [3; 32]),
+        Err(Error::Capacity(reason)) if reason == "per-credential quad count"
+    ));
+}
+
+#[test]
 #[ignore = "requires pinned nargo and bb"]
 fn w3c_rdfc_opening_and_query_controls() {
     let Some(gate) = crate::support::gate("w3c_rdfc_opening_and_query_controls", &["nargo", "bb"])

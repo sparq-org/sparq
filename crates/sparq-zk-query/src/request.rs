@@ -263,6 +263,20 @@ impl Request {
         members: &[crate::ecdsa::TrustMember],
         bytes: crate::capacity::EcdsaBounds,
     ) -> Result<Self, Error> {
+        Self::new_ecdsa_with_bounds(stored, bounds, key, members, bytes, None, None)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Retain the verifier's per-credential and per-table overrides from preparation.
+    pub fn new_ecdsa_with_bounds(
+        stored: StoredRequest,
+        bounds: Bounds,
+        key: Vec<u8>,
+        members: &[crate::ecdsa::TrustMember],
+        bytes: crate::capacity::EcdsaBounds,
+        quad_bounds: Option<&[u32]>,
+        table_rows: Option<&[u32]>,
+    ) -> Result<Self, Error> {
         let leaves = members
             .iter()
             .map(crate::ecdsa::TrustMember::digest)
@@ -278,9 +292,9 @@ impl Request {
             bounds,
             key,
             Some(envelope),
-            None,
+            quad_bounds,
             OpeningProfile::EcdsaRdfc2019(bytes),
-            None,
+            table_rows,
         )?;
         request.ecdsa_members = set.members;
         Ok(request)
