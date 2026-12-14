@@ -2234,9 +2234,9 @@ the holder service produced, with the media type `application/vp`.
 
 This section is non-normative.
 
-Four proof method documents, written to the requirements of @sec-methods, are released
+Five proof method documents, written to the requirements of @sec-methods, are released
 together with this specification: `zksparql-circuit-method`, `zksparql-zkvm-method`,
-`zksparql-zkrdf-method` and `zksparql-disclosure-methods`. Each describes the state of its
+`zksparql-zkrdf-method`, `zksparql-disclosure-methods` and `zksparql-tee-method`. Each describes the state of its
 implementation. No sparq implementation yet computes the request
 digest by the algorithm of @sec-alg-digest.
 
