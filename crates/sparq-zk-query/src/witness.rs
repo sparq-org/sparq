@@ -914,6 +914,9 @@ fn json_toml(value: &serde_json::Value) -> String {
 
 #[path = "witness_envelope.rs"]
 mod envelope;
+#[path = "witness_pq.rs"]
+mod pq;
+pub use pq::{envelope_inputs as pq_envelope_inputs, prover_toml_pq, HashHolderWitness, PqInput};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use envelope::{authenticated_issuers, authorize, render_authorized, CanonicalInput};
 pub use envelope::{

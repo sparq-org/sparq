@@ -77,6 +77,10 @@ impl RevealedInputs {
         }
         Ok(Self { messages, keys })
     }
+    /// Messages and key encodings already checked by a member-specific verifier.
+    pub(crate) fn from_parts(messages: Vec<Word>, keys: Vec<Word>) -> Self {
+        Self { messages, keys }
+    }
     pub(crate) fn words(&self, plan: &Plan) -> Result<(u32, Vec<Word>, Vec<Word>), Error> {
         if self.messages.len() > plan.bounds().credentials as usize {
             return Err(Error::Capacity("revealed credential count".into()));

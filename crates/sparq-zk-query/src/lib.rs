@@ -5,6 +5,7 @@ mod disclosure;
 pub mod capacity;
 pub mod codegen;
 pub mod credential;
+pub mod credential_pq;
 pub mod credential_graphs;
 pub mod witness_closed;
 mod reads_closed;
