@@ -69,7 +69,7 @@ jobs:
         with:
           key: lws-blob-object
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           # Match the toolchain directive in the pinned MinIO go.mod.
           go-version: "1.24.2"
