@@ -428,9 +428,12 @@ before completing a proof; the only genuine V5 receipt, for one case, came later
 through the vcq adapter (see below). The dependency, SBOM
 and exact-evaluator campaign gates register its workspace and
 lock and fail closed without that lock; no completed campaign run with the V5
-steps is recorded, and the campaign creates no V5 receipt. The ignored
-genuine-proof driver `host/tests/authenticated_rdf_genuine.rs` proves only the
-case IDs its versioned test job declares (one to six of six defined cases,
+steps is recorded, and the campaign creates no V5 receipt. The direct ML-DSA-44
+test in `host/tests/actual_authenticated_rdf.rs` runs the Solid insurance query
+and checks guest rejection of altered credentials. The ignored
+`mldsa44_solid_succinct_receipt` test lives in `host/tests/authenticated_rdf_genuine.rs`.
+The separate archive driver in that file proves only the case IDs its
+versioned test job declares (one to six of six defined cases,
 validated before any proof), so a bounded job can prove a subset and a later
 job the remainder. The research registry lists it as
 `method:risc0-authenticated-rdf` version 5, with `adapter_available: false`

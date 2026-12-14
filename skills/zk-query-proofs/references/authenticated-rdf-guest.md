@@ -311,7 +311,15 @@ other issuer and method appear nowhere in the signed inputs.
   length and zero-padded packing, and the salt as the final 32 words. The exact
   guest must still execute V3 and must abort with its own exact message on V5
   input. Any other executor failure, including a session-limit error, fails the
-  test.
+  test. `actual_authrdf_guest_checks_mldsa44_inside_the_image` runs the Solid
+  insurance query with hidden ML-DSA-44 signatures, then checks guest rejection
+  of a changed credential and a changed signature. It creates no receipt.
+- **Solid insurance receipt** (`mldsa44_solid_succinct_receipt` in
+  `host/tests/authenticated_rdf_genuine.rs`, ignored). Select this test by
+  exact name with the job and executable settings below. It uses the approved
+  guest and a nonce derived from the job seed. It verifies the succinct receipt
+  and checks replay, key substitution and journal changes. It is separate from
+  the archived cases and the CI executor target.
 - **Genuine receipts** (`genuine_authrdf_receipts_verify_declared_cases_and_reject_controls`
   in `host/tests/authenticated_rdf_genuine.rs`, ignored). Six cases are defined:
   SELECT (bag), ASK (true under agreed, false under holder) and CONSTRUCT, each
