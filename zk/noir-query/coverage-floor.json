@@ -38,6 +38,7 @@
     "in-match-survives-error",
     "issuer-claim-join",
     "join-shared-variable",
+    "lender-payment-absence",
     "limit-zero",
     "minus-disjoint-domains-keeps-left",
     "minus-removes-compatible",

@@ -388,7 +388,9 @@ or `eddsa-sha256-merkle-2026`, or a compressed 33-byte SEC1 P-256 point for
 signature. Both RDFC suites use Appendix A for blank-node hashing and signature
 input. Reissue signatures made with unescaped U+FFFE or U+FFFF in literals.
 The V5 commitment and query mapping retain their original encoding.
-The issuer must match the method's table entry.
+The issuer must match the method's table entry. All proof configuration triples
+must share one blank node as subject. Credential graphs may not use the reserved
+predicate `https://w3id.org/sparq/vcq#verifiedIssuer`.
 The model internally builds the V3 default-graph union, scoping blank nodes per
 credential. `VerifierAgreed` and `HolderDeclared` authority bind distinct
 authenticated provenance values. It makes no credential status, holder binding or

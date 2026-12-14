@@ -33,6 +33,14 @@
     }
   },
   {
+    "id": "lender-payment-absence",
+    "features": ["ask", "joins"],
+    "spec": "https://www.w3.org/TR/sparql11-query/#GroupPatterns",
+    "dataset": "<urn:payment:2026-07> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://bank.example/vocab#Payment> .\n<urn:payment:2026-07> <https://bank.example/vocab#paymentStatus> <https://bank.example/vocab#Settled> .",
+    "query": "PREFIX bank: <https://bank.example/vocab#> ASK { ?p a bank:Payment ; bank:paymentStatus bank:Returned }",
+    "expected": { "kind": "result", "result": { "Ask": false } }
+  },
+  {
     "id": "repeated-variable-match",
     "features": ["joins"],
     "spec": "https://www.w3.org/TR/sparql11-query/#GroupPatterns",

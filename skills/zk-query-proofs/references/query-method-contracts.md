@@ -305,23 +305,18 @@ Values and list members stay outside the hash: a public membership list reads
 every supported datatype and compares at run time, so a member's class changes
 neither the mask nor the program.
 
-A variable compared only with constants gets the datatypes comparable with them:
-integer or decimal constants admit `{integer, decimal}`, a date constant admits
-`{date}`, a dateTime constant admits `{dateTime}`, boolean admits `{boolean}`,
-and a plain string admits `{string}`. Any other use admits every supported
-datatype. Identity-mode sites never value-check plain strings. The read site
-recomputes the key only for a value inside the profile. A supported value outside
-it keeps its unchecked key, and that is exact: the column's consumers compare it
-only with constants of another class, and the comparator dispatches such a pair
-from the authenticated datatype and key class to a type error (date against
-dateTime is a type error or a capacity refusal, never an order). So a FILTER
-drops the row, also under `!`, and a BIND leaves its variable unbound, exactly as
-SPARQL. For example, a string in a numeric-compared column is simply not
-selected, and a decimal in an `{integer, decimal}` column is key-checked and
-compared. An unsupported datatype has no proof (the read path's named
-unsupported-datatype refusal). Ordering date against dateTime is likewise a
-named profile limit (`mixed temporal datatypes`), listed with capacity: SPARQL
-gives a type error there, and the method refuses rather than answer.
+Only ordering against constants can narrow a variable's datatype profile.
+Integer or decimal constants require checks for both numeric datatypes.
+Date and dateTime constants require checks for both temporal datatypes.
+Boolean and plain-string constants each require their own datatype.
+Equality and IN require the full profile even when the other operand
+is constant. The read site checks each typed key against its lexical form,
+including for date compared with dateTime. Plain strings can use authenticated
+identity when every use permits it. Ordering a string against a number or
+a date against a dateTime produces an expression error. FILTER drops the row
+even under negation and BIND leaves its variable unbound. Comparing dateTime
+values with and without a timezone still exceeds the profile. Private
+reads still require a supported opening or an exact public parameter match.
 
 For the closed-world integration, `credential::assemble_dataset` takes complete
 opened credential cells, envelope-authenticated issuer cells and the request
@@ -413,10 +408,15 @@ The additive envelope seam is `authenticate_bounded` followed by its consumer
 and `from_authenticated_bounded`. Existing unbounded fixture entry points remain
 available, with the same suite authentication relation.
 
-String equality keeps type errors distinct from false. Term-identity tokens are
-local to same-datatype string equality; mixed string types and value families
-pass through the shared comparison's type classes. These tokens must never be
-used as lexical input by string functions.
+For two distinct literal terms, equality raises an expression error if either
+literal has an unsupported datatype or its lexical form is invalid for its
+datatype. Negation preserves that error. Well-typed literals compare by value
+with numeric promotion. Language strings require identical text and language tag.
+Disjoint supported families compare false, as does an IRI or blank node compared
+with a literal. These rules apply to FILTER, IN, BIND and released expressions.
+The engine still reports an error for some plain-string comparisons with
+numbers, dates or booleans. Identity tokens cannot supply lexical input to
+string functions.
 
 The query proof tests default to `SPARQ_NOIR_QUERY_PROOF_PROFILE=full`.
 `smoke` selects a small authenticated ASK sample for hosted CI. Unknown values
@@ -651,10 +651,10 @@ Approved requests can still disclose these bounds.
 ### Closed graph fixtures
 
 `credential_graphs` supplies a separate research fixture adapter.
-`canonical_credentials` returns `Result`; propagate metadata-validation errors
-before assigning fixture ranks. Its graph evaluation requires canonical credential
-order and refuses an unsorted fixture. The canonical native method preserves the
-ordered slots selected by its request.
+`canonical_credentials` sorts by signed message and rejects equal messages.
+Fixture evaluation requires strictly increasing message order. The authenticated
+method preserves holder order and checks every active pair in both signature
+modes. Distinct issuances may carry the same RDF claims.
 
 `credential_graphs::lower` and `bind_issuer_registry` produce issuer-registry
 fixture profiles. Use `codegen::generate_operator_fixture` for supplied-cell
@@ -701,11 +701,10 @@ Representable float and double operands refuse with `floating-point arithmetic`.
 An unrepresentable key, including a variable bound to NaN, triggers a
 numeric capacity refusal.
 
-A successful numeric result compares unequal to an IRI or blank node in
-either operand order. Ordering these terms produces a type error, as does
-using a resource inside arithmetic. Comparisons with incompatible literals
-such as strings and booleans also produce type errors. Equality against a
-language-tagged literal refuses with `language-tagged arithmetic equality`.
+A successful numeric result compares unequal to an IRI, blank node, string
+(including a language string), boolean or temporal literal in either operand
+order. Ordering against these terms produces a type error, as does using
+a resource inside arithmetic. Errors inside the arithmetic still propagate.
 
 The closed profile admits correlated EXISTS and NOT EXISTS in boolean FILTER,
 BIND and OPTIONAL conditions, implicit-group MIN/COUNT expressions, exact

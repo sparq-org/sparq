@@ -70,6 +70,14 @@ cover portable planning, canonical envelope policy, [issuer policy](references/q
 (`IssuerPolicy::Listed` by default, `TrustList` or `Open`), verifier-selected capacities,
 private holder/status evidence, indexed core SCAN hints and native proof lifecycle.
 Use `evidence.check_slots(&plan, &credentials)?` to check the envelope counts before proving.
+Present credentials in holder order with pairwise distinct signed messages.
+Both compilers and the revealed-signature verifier return `Error::DuplicateCredential` for a repeated message.
+Equality compares compatible values, including promoted numbers. Well-typed literals
+from disjoint supported families compare false, including a language string against
+a plain string or number. For two distinct literal terms, an ill-typed literal or
+an unsupported datatype causes an expression error in FILTER, IN and released expressions.
+Ordering an `xsd:date` against an `xsd:dateTime` produces an expression error
+in either direction. Negating the comparison preserves that error.
 Credential evidence follows presented credentials. Holder slots use the plan's credential capacity.
 Leave both evidence lists empty when presenting no credentials.
 Leave status lists empty when status is disabled.
@@ -126,8 +134,12 @@ Open verification uses `Compiler::verify_with_issuer_decision` in Rust. The sepa
 zkVM host supports listed keys and `authenticated_rdf::OpenIssuerRequest` only.
 For hidden `ecdsa-rdfc-2019` use `Cryptosuite::EcdsaRdfc2019` and a compressed
 P-256 SEC1 byte vector in `AuthorizedKey.public_key`. Ed25519 uses a 32-byte
-vector. V5 uses RDFC-1.0 Appendix A for signature inputs and preserves its
-existing commitment encoding. The exact and V5 guests share the graph encoder.
+vector. The [V5 model](references/authenticated-rdf-model.md) exposes
+`authenticated_rdf::check_rdf_sizes` for frame bounds and `RDFC_LIMITS` for
+canonicalization. All configuration statements must share one blank subject.
+Credential documents must omit the `vcq:verifiedIssuer` predicate. V5 uses
+RDFC-1.0 Appendix A for signature inputs and preserves its existing commitment
+encoding. The exact and V5 guests share the graph encoder.
 After the Appendix A graph change, export and approve each rebuilt image
 separately. Earlier receipts cover their recorded images. Regenerate VCQ
 descriptors because the [parameter digest](references/vcq-authenticated-rdf-adapter.md#policy-binding)
@@ -298,7 +310,7 @@ local CRS cache directory; absent this setting, the native tool uses its default
 The query compiler exposes the same explicit path setting. Its draft
 `method::Compiler::{prepare, prove, verify}` primitive lives in `driver.rs`;
 `request::Request` owns the stored protocol request, bounds and expected key.
-The generated proof path opens complete Poseidon Merkle-suite credentials and
+The default generated proof path opens complete Poseidon Merkle-suite credentials and
 checks canonical trust-member membership in both signature modes. The circuit
 verifies issuer signatures in hidden mode, and the verifier checks them natively
 in revealed mode. Use `Request::new_authenticated_with_envelope` for typed policy
@@ -314,6 +326,24 @@ lane supplies the protocol adapter and holder, status and validity envelope.
 Verification derives its plan and result encoding from the stored request and RDF
 answer and consumes the original challenge last. Toolchain pins and verifier
 target are independent of the cache location.
+
+For W3C `ecdsa-rdfc-2019` use the research-grade, externally unaudited Rust Noir
+profile with listed bearer issuers. Pass `OpeningProfile::EcdsaRdfc2019(bytes)`
+to `prepare_with_opening_profile` and approve that plan with `BucketPolicy`.
+Set `accepted_suites` to `request::ECDSA_SUITE` and store
+`Request::new_ecdsa(stored, bounds, key, members, bytes)` with `ecdsa::TrustMember`
+entries and `capacity::EcdsaBounds { document_bytes, config_bytes }`.
+For per-slot quad or per-table row limits, call
+`Request::new_ecdsa_with_bounds(stored, bounds, key, members, bytes, quad_bounds, table_rows)`
+with the same optional slices as `Compiler::prepare_with_table_rows` and use
+the default envelope features. Each credential must fit its own slot.
+Use `Compiler::prove_ecdsa` with `ecdsa::Credential` and `Compiler::verify_ecdsa`.
+Supply the complete RDFC-1.0 default graph and single assertion proof configuration
+including final line feeds, raw P-256 signature and compressed SEC1 key.
+Use Appendix A escapes, including U+FFFE and U+FFFF. An optional `created` is
+an XSD 1.1 dateTime of up to 32 bytes. Keep its signed fractional seconds intact.
+The [profile](../../crates/sparq-zk-query/README.md#w3c-ecdsa-rdfc-2019)
+refuses excess bytes. Revealed mode publishes both unsalted SHA-256 hashes.
 
 Generate a supplied-cell operator program directly from the lowered plan with
 `codegen::generate_operator_fixture(&plan)`. Use `Request::new_operator_fixture`
@@ -526,8 +556,8 @@ timezone-free `xsd:date` comparisons are admitted. `ResultOptions::integer_capac
 range policy or explicit `IntegerCapacityPolicy::HideInU64`; method-bound hidden
 integer comparisons use the full-width family and keep decimal length private.
 Hidden `IN` membership requires the default capacity policy. The result adapter
-admits one triple pattern per graph variable for scoped queries with `IN` or with
-lowered text that exceeds the query budget.
+requires exactly one GRAPH block with one triple pattern per graph variable
+for every issuer-scoped query.
 Status capacity is independently derived from all freshness-accepted snapshots.
 Public predicates run in the verifier and select the member without numeric
 circuitry. Roots/salts/status indices and intermediate encodings are private;

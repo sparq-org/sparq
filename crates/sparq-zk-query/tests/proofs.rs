@@ -11,10 +11,11 @@ use sparq_query_protocol::*;
 use sparq_zk_query::credential::SuiteEncoder as FixtureEncoder;
 use sparq_zk_query::{
     answer::Answer,
-    capacity::{Bounds, BucketPolicy},
+    capacity::{Bounds, BucketPolicy, EcdsaBounds, OpeningProfile},
+    ecdsa::{self, TrustMember},
     envelope_policy::PolicyInput,
     method::{Compiler, Prepared},
-    request::{IssuerPolicy, Request, SignatureMode, PROFILE},
+    request::{IssuerPolicy, Request, SignatureMode, ECDSA_SUITE, PROFILE},
     Error,
 };
 use std::{collections::HashSet, sync::Mutex};
@@ -99,10 +100,14 @@ fn authenticated_request_with_policy(
     )
 }
 fn authenticated_stored(stored: &StoredRequest) -> StoredRequest {
+    stored_for_suite(stored, sparq_zk_query::request::SUITE)
+}
+
+fn stored_for_suite(stored: &StoredRequest, suite: &str) -> StoredRequest {
     let mut spec = request_spec(stored);
     let mut requirements = requirements_spec(&spec.requirements);
     requirements.source_evidence = Some(SourceEvidence::IssuerAuthenticated);
-    requirements.accepted_suites = vec![id(sparq_zk_query::request::SUITE)];
+    requirements.accepted_suites = vec![id(suite)];
     spec.requirements = QueryRequirements::new(requirements).unwrap();
     StoredRequest::new(spec).unwrap()
 }
@@ -117,6 +122,189 @@ impl ChallengeStore for Store {
             ChallengeOutcome::AlreadyConsumed
         })
     }
+}
+
+fn p256_issuer() -> (p256::ecdsa::SigningKey, [TrustMember; 1]) {
+    let generator = p256::ecdsa::SigningKey::from_slice(&[1; 32]).unwrap();
+    let member = TrustMember {
+        issuer: oxrdf::NamedNode::new("urn:issuer").unwrap(),
+        verification_method: oxrdf::NamedNode::new("urn:method").unwrap(),
+        key: generator
+            .verifying_key()
+            .to_encoded_point(true)
+            .as_bytes()
+            .try_into()
+            .unwrap(),
+    };
+    (generator, [member])
+}
+
+#[test]
+fn ecdsa_request_pins_both_lengths_and_suite() {
+    use sparq_zk_query::request::descriptor;
+    let query = "ASK {}";
+    let bytes = EcdsaBounds {
+        document_bytes: 1024,
+        config_bytes: 512,
+    };
+    let plan = sparq_zk_query::lower::lower(query, B)
+        .unwrap()
+        .with_opening_profile(OpeningProfile::EcdsaRdfc2019(bytes));
+    let key = vec![1];
+    let prepared = Prepared {
+        descriptor: descriptor(&plan, &key).unwrap(),
+        plan,
+        verification_key: key.clone(),
+        artifact: serde_json::Value::Null,
+    };
+    let (_, members) = p256_issuer();
+    let original = authenticated_stored(&stored(&prepared, query, 7, "urn:verifier", None));
+    let make = |spec, limits| Request::new_ecdsa(spec, B, key.clone(), &members, limits);
+    assert!(make(original.clone(), bytes).is_err());
+    let stored = stored_for_suite(&original, ECDSA_SUITE);
+    let request = make(stored.clone(), bytes).unwrap();
+    assert!(request.canonical_rdf().contains("documentBytes"));
+    assert!(request.canonical_rdf().contains("configBytes"));
+    assert!(make(
+        stored.clone(),
+        EcdsaBounds {
+            config_bytes: 513,
+            ..bytes
+        }
+    )
+    .is_err());
+    assert!(make(
+        stored,
+        EcdsaBounds {
+            document_bytes: 1025,
+            ..bytes
+        }
+    )
+    .is_err());
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn ecdsa_prepared_shape_and_signed_lexical_forms() {
+    use p256::ecdsa::{signature::Signer, Signature};
+    let Some(gate) = support::gate(
+        "ecdsa_prepared_shape_and_signed_lexical_forms",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let work = tempfile::tempdir().unwrap();
+    let zk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
+    let compiler = Compiler::new(work.path(), zk)
+        .unwrap()
+        .with_crs_path(std::env::temp_dir().join("sparq_noir_query_crs"));
+    let query = r#"ASK { <urn:s> <urn:p> "\uFFFF"@en }"#;
+    let bounds = Bounds {
+        credentials: 2,
+        ..B
+    };
+    let bytes = EcdsaBounds {
+        document_bytes: 320,
+        config_bytes: 528,
+    };
+    let slots = [4, 8];
+    let rows = vec![
+        2;
+        sparq_zk_query::lower::lower(query, bounds)
+            .unwrap()
+            .nodes()
+            .len()
+    ];
+    let prepared = compiler
+        .prepare_with_table_rows(
+            query,
+            bounds,
+            Some(&slots),
+            OpeningProfile::EcdsaRdfc2019(bytes),
+            Default::default(),
+            Some(&rows),
+        )
+        .unwrap();
+    let (key, members) = p256_issuer();
+    let spec = stored_for_suite(
+        &stored(&prepared, query, 7, "urn:verifier", None),
+        ECDSA_SUITE,
+    );
+    let make = |quad_bounds: Option<&[u32]>, table_rows: Option<&[u32]>| {
+        Request::new_ecdsa_with_bounds(
+            spec.clone(),
+            bounds,
+            prepared.verification_key.clone(),
+            &members,
+            bytes,
+            quad_bounds,
+            table_rows,
+        )
+    };
+    assert!(make(None, Some(&rows)).is_err());
+    assert!(make(Some(&slots), None).is_err());
+    let req = make(Some(&slots), Some(&rows)).unwrap();
+    assert_eq!(req.plan().unwrap(), prepared.plan);
+    assert_eq!(req.table_row_bounds(), Some(rows.as_slice()));
+    let mut policy = BucketPolicy::default();
+    policy.allow_plan(&prepared.plan);
+    let compiler = compiler.with_bucket_policy(policy);
+
+    // Use the same Appendix A lines as the bounded canonicalizer, in the default graph.
+    let lines = include_str!("../../sparq-canon/tests/fixtures/appendix-a-literals.nq")
+        .replace(" <urn:graph>", "");
+    let issue = |subject: &str, assertions: &str, time: &str| {
+        let document = format!(concat!(
+            "<urn:{0}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n",
+            "<urn:{0}> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n{1}"
+        ), subject, assertions);
+        let proof_config = ecdsa::configuration(&members[0].verification_method, Some(time));
+        let signature: Signature = key.sign(&ecdsa::hash_data(&document, &proof_config));
+        ecdsa::Credential {
+            document,
+            proof_config,
+            key: members[0].key,
+            signature: signature.to_bytes().into(),
+        }
+    };
+    let good = [
+        issue("a", "", "2024-02-29T24:00:00"),
+        issue("b", &lines, "2026-01-02T03:04:05.123456Z"),
+    ];
+    let invalid = [issue("a", "", "2026-02-29T03:04:05.123456Z")];
+    for mode in [SignatureMode::Hidden, SignatureMode::Revealed] {
+        let request = req.clone().with_signature_mode(mode).unwrap();
+        let prove =
+            |data: &[ecdsa::Credential]| compiler.prove_ecdsa(&request, data, [5; 32], || NOW);
+        assert_eq!(
+            prove(&invalid).unwrap_err(),
+            Error::Invalid("RDFC created".into())
+        );
+        assert_eq!(
+            prove(&good[1..]).unwrap_err(),
+            Error::Capacity("per-credential quad count".into())
+        );
+        let presentation = prove(&good).unwrap();
+        if mode == SignatureMode::Revealed {
+            assert_eq!(
+                presentation.revealed_signatures[1].hash_data,
+                ecdsa::hash_data(&good[1].document, &good[1].proof_config)
+            );
+        }
+        assert_eq!(
+            compiler
+                .verify_ecdsa(
+                    &request,
+                    &presentation,
+                    request.stored().audience(),
+                    &Store::default(),
+                    || NOW
+                )
+                .unwrap(),
+            Answer::Ask(true)
+        );
+    }
+    support::complete(gate);
 }
 
 #[test]

@@ -987,6 +987,15 @@ class LaneWiring(unittest.TestCase):
     def setUp(self):
         self.text = (REPO / WORKFLOW).read_text(encoding="utf-8")
 
+    def test_hosted_query_requires_both_native_lender_tests(self):
+        import yaml  # noqa: PLC0415
+
+        self.assertFalse(checker.check_query_workflow(REPO, yaml.safe_load(self.text)))
+        for test in ("native_circuit_comparison", "native_ecdsa_lender"):
+            with self.subTest(removed=test):
+                changed = self.text.replace(f" {test} ", " ", 1)
+                self.assertTrue(checker.check_query_workflow(REPO, yaml.safe_load(changed)))
+
     def test_the_ledger_path_is_set_at_job_level(self):
         self.assertIn(
             f"      {LEDGER_ENV}: " + "${{ github.workspace }}/.zk-live-ledger-${{ github.run_id }}-${{ github.run_attempt }}.txt", self.text

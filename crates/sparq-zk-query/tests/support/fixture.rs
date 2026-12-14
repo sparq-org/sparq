@@ -482,7 +482,7 @@ pub fn mixed_string_queries() -> Vec<(String, bool, bool)> {
             for (left, right) in [(lhs, rhs), (rhs, lhs)] {
                 cases.push((
                     format!("ASK {{ FILTER(!({left} = {right})) }}"),
-                    expected && rhs != "\"a\"@en",
+                    true,
                     expected,
                 ));
             }
@@ -503,9 +503,18 @@ pub fn mixed_string_queries() -> Vec<(String, bool, bool)> {
     ] {
         cases.push((
             format!("ASK {{ FILTER(!({lhs} = {rhs})) }}"),
-            expected && !lhs.ends_with("@en"),
+            expected,
             expected,
         ));
     }
     cases
 }
+
+#[allow(dead_code)]
+pub const LANGUAGE_FILTERS: [&str; 5] = [
+    "?x != 1",
+    "?x NOT IN (2)",
+    r#"! (?x = "a")"#,
+    r#"! (?x IN (1, "a"))"#,
+    r#"! (?x = 1 && ?x = "a")"#,
+];

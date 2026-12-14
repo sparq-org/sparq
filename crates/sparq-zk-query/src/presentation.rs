@@ -18,16 +18,38 @@ pub struct Prepared {
 /// A presentation carries RDF results and evidence, never a plan, program,
 /// verification key, ABI, capacity or public-input blob.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Presentation {
+pub struct Presentation<S = RevealedSignature> {
     pub request_digest: [u8; 32],
     pub input_commitment: [u8; 32],
     pub signature_mode: u8,
     /// Issuer evidence in credential-slot order, empty in hidden mode.
-    pub revealed_signatures: Vec<RevealedSignature>,
+    pub revealed_signatures: Vec<S>,
     pub result: Answer,
     pub proof: Vec<u8>,
 }
-impl Presentation {
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+
+impl From<&RevealedSignature> for serde_json::Value {
+    fn from(s: &RevealedSignature) -> Self {
+        serde_json::json!({"message": URL_SAFE_NO_PAD.encode(s.message),
+            "publicKey": sparq_zk::sig::public_key_to_hex(&s.key),
+            "signatureHex": sparq_zk::sig::signature_to_hex(&s.signature)})
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl From<&crate::ecdsa::RevealedSignature> for serde_json::Value {
+    fn from(s: &crate::ecdsa::RevealedSignature) -> Self {
+        serde_json::json!({"hashData": URL_SAFE_NO_PAD.encode(s.hash_data),
+            "publicKey": URL_SAFE_NO_PAD.encode(s.key),
+            "signature": URL_SAFE_NO_PAD.encode(s.signature)})
+    }
+}
+
+impl<S> Presentation<S>
+where
+    for<'a> serde_json::Value: From<&'a S>,
+{
     /// Canonical local envelope for this draft primitive. The public adapter
     /// additionally applies its complete transport envelope's resource bound.
     pub fn encoded(&self) -> Result<Vec<u8>, Error> {
@@ -37,7 +59,6 @@ impl Presentation {
             Answer::Select { variables, rows } => serde_json::json!({"variables":variables,
                 "rows":rows.iter().map(|r|r.iter().map(|t|t.as_ref().map(ToString::to_string)).collect::<Vec<_>>()).collect::<Vec<_>>() }),
         };
-        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
         let field = if matches!(self.result, Answer::Construct { .. }) {
             "resultGraph"
         } else {
@@ -52,11 +73,7 @@ impl Presentation {
             presentation["revealedSignatures"] = serde_json::json!(self
                 .revealed_signatures
                 .iter()
-                .map(|s| {
-                    serde_json::json!({"message": URL_SAFE_NO_PAD.encode(s.message),
-                    "publicKey": sparq_zk::sig::public_key_to_hex(&s.key),
-                    "signatureHex": sparq_zk::sig::signature_to_hex(&s.signature)})
-                })
+                .map(serde_json::Value::from)
                 .collect::<Vec<_>>());
         }
         serde_json::to_vec(&presentation).map_err(|e| Error::Infrastructure(e.to_string()))

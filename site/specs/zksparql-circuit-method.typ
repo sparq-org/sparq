@@ -94,7 +94,7 @@
 #sotd()
 
 This document describes a research prototype. It has had no external security audit, and it
-carries six open issues, each marked in the text.
+carries seven open issues, each marked in the text.
 
 The text was written against the sparq repository at commit
 `93c687c67dbbc9d5c9f6a64a86f6c8fbba986375`, the Noir compiler `nargo 1.0.0-beta.21` and the
@@ -233,19 +233,22 @@ only when, they appear in capitals.
 This document defines six classes of products (#mreq("VCQ-MTH-9")).
 
 / #dfn[conforming entry]: A proof method entry with the method IRI of this document that
-  meets #rref("CIRC-8") to #rref("CIRC-11") and #rref("CIRC-34"). The verifier service that
+  meets #rref("CIRC-8") to #rref("CIRC-11"), #rref("CIRC-34") and, for the indexed member,
+  #rref("CIRC-38"). The verifier service that
   lists it is responsible for it.
 / #dfn[registered configuration]: A row of Table 3. This document and its revisions are
   responsible for #rref("CIRC-29"), #rref("CIRC-35") and #rref("CIRC-36").
 / #dfn[conforming generator release]: A generator release that meets #rref("CIRC-11"),
-  #rref("CIRC-20"), #rref("CIRC-26") and #rref("CIRC-37").
+  #rref("CIRC-20"), #rref("CIRC-26") and #rref("CIRC-37"), and, where it opens scans,
+  #rref("CIRC-38") to #rref("CIRC-41").
 / #dfn[conforming method proof]: For a request, a conforming entry and a statement $x$, a
   byte string for which the steps of `Verify` (@sec-circ-verify) end in ok when `B.Verify`
   runs.
 / #dfn[conforming prover]: A component of a holder service that implements `Supports`,
   `EstablishKey`, `ResultKind`, `DecodeTrustList`, `Order`, `GraphName`, `Commit`,
   `EncodeResult` and `Prove`, and that meets #rref("CIRC-1"), #rref("CIRC-3"),
-  #rref("CIRC-21"), #rref("CIRC-24") and #rref("CIRC-31").
+  #rref("CIRC-21"), #rref("CIRC-24") and #rref("CIRC-31"), and, where it opens scans,
+  #rref("CIRC-39") to #rref("CIRC-41").
 / #dfn[conforming verifier component]: A component of a verifier service that implements
   `Supports`, `EstablishKey`, `ResultKind`, `DecodeTrustList`, `EncodeResult` and `Verify`,
   and that meets #rref("CIRC-2"), #rref("CIRC-3") and #rref("CIRC-31").
@@ -261,7 +264,8 @@ For the same requests and entries, the `Verify` of a conforming verifier compone
 
 An implementation declares which of these features it has: each of the four credential
 checks; the trust-list-reference form and the open-issuers form of the issuer
-policy; the opening profiles `long-objects` and `extended` (Table 7); each registered
+policy; the opening profiles `long-objects` and `extended` (Table 7); opened scans
+(@sec-circ-opened); each registered
 configuration, of which it implements one or more; the generator releases that it holds.
 #rid("CIRC-3")
 The `Supports` of an implementation #strong[MUST] return the outcome of the steps of
@@ -549,10 +553,12 @@ document nor that code establishes.
     own request format], [V1, V4, V5 in that format], [All three forms of the issuer
     policy, open issuers in revealed mode alone; hidden and revealed mode; all four
     checks. Entry points: Table 12.],
-  [`vcq:MerkleRoot`], [`schnorr-poseidon2-merkle-indexed-2026`, provisional and at risk in
-    #cite("ZK-MERKLE-CRYPTOSUITE")], [pending], [pending], [none], [An input suite whose
-    `S.Open` authenticates the matches of a scan by the path and range openings of the
-    member's index tree (#mreq("VCQ-DAT-4")).],
+  [`vcq:MerkleRoot`], [`schnorr-poseidon2-merkle-pos-2026`, provisional and at risk in
+    #cite("ZK-MERKLE-CRYPTOSUITE")], [yes, at risk], [pending, in a change under review at
+    commit `966c30a83`],
+    [none], [Opened scans (@sec-circ-opened): range and path openings of the member's
+    index tree authenticate the quads that a scan reads (#mreq("VCQ-DAT-4")). No
+    configuration is registered for them yet (Issue 7).],
   [`vcq:MerkleRoot`], [`eddsa-sha256-merkle-2026`, `eddsa-sha256-merkle-salted-2026`,
     `mldsa44-sha256-merkle-2026`], [no], [no], [none], [An input suite with SHA-256 leaf
     and tree constraints, a hash component whose cell functions those leaves authenticate,
@@ -613,7 +619,8 @@ members of Table 6 that are marked "always", any of the others and no further me
   [`planHash`], [string], [always], [The plan hash, 32 bytes, as a byte string of
     #mreq("VCQ-DOC-8").],
   [`bounds`], [object], [always], [The request limits `credentials`, `quadsPerCredential`
-    and `rowsPerTable`, each a positive integer.],
+    and `rowsPerTable`, each a positive integer, and, exactly when `inputSuite` is the
+    indexed member (@sec-circ-opened), the run capacity `openedRun`.],
   [`credentialQuadBounds`], [array of integers], [always], [`bounds.credentials`
     integers, each from 1 to `bounds.quadsPerCredential`: the request limit on the quads of
     the credential at that index.],
@@ -621,7 +628,8 @@ members of Table 6 that are marked "always", any of the others and no further me
     the plan, in node order: the request limit on the rows of that node's table. Each is a
     value of the row list of #rref("CIRC-10") at or below `bounds.rowsPerTable`. Absent,
     every table has the limit `bounds.rowsPerTable`.],
-  [`openingProfile`], [string], [at choice], [`solid`, `long-objects` or `extended`. Absent,
+  [`openingProfile`], [string], [at choice], [`solid`, `long-objects` or `extended`, or, for
+    an entry with the indexed member, `indexed` or `indexed-presence` (@sec-circ-opened). Absent,
     the value is `solid`.],
   [`envelopeFeatures`], [integer], [always], [The sum of 1 for holder binding, 2 for
     status, 4 for validity and 8 for freshness, over the checks that the request has.],
@@ -645,10 +653,13 @@ circuit reads from a credential.
   [`solid`], [64], [65], [32],
   [`long-objects`], [64], [137], [32],
   [`extended`], [128], [160], [128],
+  [`indexed`, `indexed-presence`], [64], [65], [32],
 )
 
 Table 7: capacities of the opening profiles. In every profile a datatype IRI has the
 capacity 41, a literal that is read as a value 32, a creation time 32 and a language tag 1.
+Under `indexed` and `indexed-presence`, a literal of an opened quad that is read as a value
+has the object capacity.
 
 === Generator release and plan hash <sec-circ-backends>
 
@@ -982,6 +993,167 @@ the opening profile, a term is a triple term, a quad has the predicate `vcq:veri
 or the proof configuration has no verification method. These cases belong to the closed
 list of #rref("CIRC-6").
 
+=== Opened scans <sec-circ-opened>
+
+This subsection is at risk. It specifies how a revision of this method reads credentials of
+the indexed member `schnorr-poseidon2-merkle-pos-2026` of #cite("ZK-MERKLE-CRYPTOSUITE")
+through the path and range openings of that member (#mrk("MRK-54"), #mrk("MRK-55")), in
+place of the opening of whole credentials of #rref("CIRC-22"). These openings change the
+relation of #rref("CIRC-26") and the interface of the input suite, so by #rref("CIRC-29")
+they belong to a new method IRI, which Issue 7 leaves open. The change under review
+uses the provisional IRI `urn:sparq:vcq:method:noir-query-pos:v1` for every request under
+the opening profiles `indexed` and `indexed-presence` (Table 6), including a plan that
+`indexed` opens whole, and the method IRI of Table 1, item 1, under every other profile. The IRI
+it selects appears in the method descriptor stored with a request (`MethodDescriptor`), in
+the canonical RDF of the request and in the declaration that `Circuit::declaration` of the
+Answers adapter (`proof-methods/answers`) returns. Table 3 has no configuration
+for opened scans in this version, and #rref("CIRC-34") refuses an entry that names the indexed
+member.
+
+An #dfn[opened scan] is a scan node of the plan whose table the circuit fills from the
+quads that openings return. A #dfn[range-opened] scan reads, per credential, one range
+opening of the index tree. A #dfn[path-opened] scan reads, per credential, path openings
+of quads that the holder chooses. In both, the number of quads that a scan reads from one
+credential is at most the public #dfn[run capacity] `bounds.openedRun`. The generator
+release classifies the operator nodes of a plan. Its #dfn[ordinary nodes] are unit, scan,
+values, join, filter, projection, distinct and slice nodes, and the filter expression of
+an ordinary filter node is built from variables, constants, the six comparison
+operators, `&&`, `||`, `!` and `IN`, so that its value on a row depends on that row
+alone. The release classifies the nodes of the lowered plan, which the plan hash covers.
+It gives arithmetic, `EXISTS` and aggregates nodes of other kinds, as well as a join when
+`tableRowBounds` gives an input or its output a limit above 4, and a property path that it
+does not lower to scans and joins.
+
+#rid("CIRC-38")
+An entry #strong[MUST] have the `openingProfile` `indexed` or `indexed-presence` exactly
+when its `inputSuite` is the indexed member. Such an entry #strong[MUST] have
+`bounds.openedRun`, an integer from 1 to 64; `Supports` #strong[MUST] refuse another
+value. Compile Plan decides from the plan alone which scans are opened, and the canonical
+bytes of the plan (#rref("CIRC-11")) #strong[MUST] cover that decision, the selector form
+of every range-opened scan and the run capacity. A plan is #dfn[openable] when the
+request has no credential check (`envelopeFeatures` is 0) and every operator node is an
+ordinary node.
+
+- Under `indexed`, the generator release #strong[MUST] range-open every scan of an
+  openable plan that has at least one scan and whose scan patterns each have a constant
+  predicate and a variable subject, or three constants. For every other plan it #strong[MUST] open every
+  credential whole (#rref("CIRC-22")), with the run capacity still in the plan hash, and C5 of
+  #rref("CIRC-26") holds for it unchanged.
+- Under `indexed-presence`, the generator release #strong[MUST] path-open every scan of
+  an openable plan that is ASK, has at least one scan and has no slice node; the scan
+  patterns are free. For every other plan Compile Plan #strong[MUST] refuse.
+
+#rid("CIRC-39")
+The selector of a range-opened scan (#mrk("MRK-55")) #strong[MUST] fix the predicate of
+its pattern and, where the object is a constant, the object, and where all three positions
+are constants, also the subject. It #strong[MUST] carry an interval exactly when the
+object is a variable and the one node that reads the scan's table is a filter whose
+expression is a conjunction of at most one lower and at most one upper bound, each a
+comparison by `>`, `>=`, `<` or `<=` with the variable on the left and a literal
+constant on the right, the constants' comparison keys sharing one class, `0x01` or
+`0x08`; the interval is that of those bounds. The filter node evaluates its expression on
+the rows of the run as on any table. The table of the scan for one credential
+#strong[MUST] be the solutions of the pattern over the quads of the run. `Prove`
+#strong[MUST] refuse a credential whose run for some scan is longer than the run
+capacity; this case belongs to the closed list of #rref("CIRC-6").
+
+The run holds every quad that the selector places inside (#mrk("MRK-56")). Without an
+interval the table of the scan is therefore the table that a whole opening gives, and an
+empty run shows that the credential has no match. With an interval the table holds the
+rows whose object lies in the interval, and the filter that carries it keeps exactly
+those rows of a whole opening's table. For a quad outside the interval at least one bound
+is false or an error under Definition 2 (#msec("sec-answers")), given #mrk("MRK-58") and
+the classes `0x01` and `0x08`, so the conjunction is not true and the output of the filter
+is the same under both openings. A
+range-opened plan therefore proves the exact answers of SELECT and of ASK, false included.
+#rref("CIRC-6") and the table limits apply to the tables that the plan computes, which for
+a range-opened scan are at most the run.
+
+#rid("CIRC-40")
+For a path-opened plan, the circuit #strong[MUST] require that the row word of the ASK
+result is 1, and the table of each scan for one credential #strong[MUST] be the solutions
+of the pattern over the quads that the path openings return. `Prove` opens, for each scan
+and credential, the quads that match the scan's pattern and, where the one node that reads
+its table is a filter with bounds as in #rref("CIRC-39"), meet those bounds. Where the plan
+has one scan, no values node, and no filter other than that one, `Prove` opens, per
+credential, the first such quad in the order of the primary tree, where there is one. `Prove`
+#strong[MUST] refuse when more quads than the run capacity remain or when the ASK result
+is `false`; both cases belong to the closed list of #rref("CIRC-6").
+
+A path-opened table holds part of the solutions of the scan. Each node kind of an openable
+plan without a slice node keeps every row that it outputs when its input tables grow,
+because an ordinary filter decides on one row by that row alone. A true ASK over the
+opened quads is therefore a true ASK over every quad of the credentials.
+
+#rid("CIRC-41")
+For an entry with the indexed member, the conditions C3, C4, C5, C9 and C10 of
+#rref("CIRC-26") #strong[MUST] read as follows for a plan that opens scans; the other
+conditions stay as they are.
+
+/ C3: The bytes beyond its length of every lexical form that the circuit reads, those of
+  the creation time and the verification method included, are 0. For a slot at
+  or above $n$, the quad count, every run length and every range start are 0, and its
+  other values enter no table and no check. Opened quads, paths and
+  positions beyond the length of a run, or beyond the quads that a path-opened scan
+  reads, enter no table and no check. The siblings of a path beyond the depth of the
+  slot's tree are 0.
+/ C4: For every occupied slot $i$: `S.KeyValid` accepts the key. The signed message $m_i$ is the value of
+  #mrk("MRK-53") for the slot's tree salt, quad count, primary root, index root, issuer
+  digest, configuration digest, creation time and verification method, as #mrk("MRK-56")
+  requires; the index root is the root that the openings return or, without an opening, a
+  private input. The quad count is at most `credentialQuadBounds[i]`. Every opening of the
+  slot is a path or range opening of the index tree with that salt and count.
+/ C5: Every two occupied slots have different issuer digests.
+/ C9: For every occupied slot, the issuer of the slot is the IRI whose term identity is $P(1, iota)$ and whose term
+  hash is $P(1, iota, 0)$ for the issuer digest $iota$. The cell of the issuer in the
+  slot's verified-issuer triple carries the term identity (#rref("CIRC-30")), and C6 and
+  C7 use the term hash. The table of every opened scan holds the rows of #rref("CIRC-39") or
+  #rref("CIRC-40") for every occupied slot, over the input dataset of #msec("sec-input")
+  for those quads.
+/ C10: C10 of #rref("CIRC-26") with its first sentence read as follows, and its other
+  sentences, which bind $R$ to the row words and the count word, unchanged. For a
+  range-opened plan: some result $R$ is an answer for $Q$ over the dataset of
+  #msec("sec-input") for all quads of the credentials with the choices of
+  #rref("CIRC-5"), and the evaluation over the opened tables meets no case of
+  #rref("CIRC-6") and fits the table limits. For a path-opened plan: the plan evaluated
+  over the opened quads gives `true` and meets no case of #rref("CIRC-6"), and $R$ is
+  `true`.
+
+C5 meets #mrk("MRK-35") by admitting one credential of each issuer. For a plan that opens
+scans, `Prove` #strong[MUST] refuse when two credentials have one issuer, and when a
+literal of an opened quad that an ordinary filter reads as a value through a private
+opening is outside the classes that the circuit reads as values; a literal equal to a
+constant of the query is read through that constant. The circuit reads as values the
+`xsd:string` literals and the literals whose comparison key has the class `0x01`, `0x03`, `0x05` or `0x08`
+#cite("ZK-MERKLE-CRYPTOSUITE"), each with a lexical form of at most the object capacity
+of Table 7. These cases belong to the closed list of #rref("CIRC-6"). A selector that
+fixes an object or carries an interval reads the literals of a run and of its neighbours
+through the key check (#mrk("MRK-55")), over the same capacity. For such a plan, step 3
+of `Prove` evaluates the plan over the opened tables for the cases of #rref("CIRC-6") and
+the table limits, and over the input dataset of all quads for the answer. C4 with
+#mrk("MRK-58") gives steps 4 to 6 of Convert Payload on the issuer's word (A6,
+#mrk("MRK-32")). The issuer digest enters the signed message, so the issuer that C7
+authorizes is the one that signed the quads.
+
+The verifier chooses between a range opening, path openings and whole credentials when it
+compiles the plan, and the choice is in the plan hash, so a holder neither makes nor
+changes it. The cost of an opened scan grows with the run capacity, through a Merkle path
+per opened quad, the two neighbours of a run and the key checks of a selector, while the
+cost of a whole opening grows with the quad capacity of every slot. Which profile a
+request takes is therefore a measurement for the credentials expected.
+
+#issue(7)[
+  Open are: the method IRI and the configuration row under which opened scans are
+  registered (#rref("CIRC-29"), #rref("CIRC-36")); whether they admit credential checks,
+  operator nodes beyond those of an openable plan, and range-opened patterns with a
+  constant subject and a variable in another position, which open every credential whole
+  today; which literal reads of an ordinary filter over opened quads the circuit supports,
+  which follows the change under review in detail; and the evidence for C3 to C5, C9 and C10 as #rref("CIRC-41") reads them, which
+  is _assumed_ (Issue 6) and covered by tests of the gadgets of the change under review
+  for the indexed member. The order of the index tree rests on the issuer (A6). A
+  registered configuration with vectors for each condition closes this issue.
+]
+
 == Commit <sec-circ-commit>
 
 `Commit` computes the dataset commitment (#mreq("VCQ-STM-3")). Inputs: a signature mode;
@@ -1226,7 +1398,9 @@ The arguments of this section use these assumptions. Each is _assumed_ in the se
 / A5: A catalogue from which a key was taken is honest (#rref("CIRC-28"), Issue 6).
 / A6: An issuer signs with a conforming issuing processor of the input suite alone
   (#mrk("MRK-52")), so that every signed message covers a proof configuration of the
-  suite's form and the quads of a credential (Issue 2).
+  suite's form and the quads of a credential (Issue 2). For opened scans this includes an
+  index tree sorted over all quads of the credential and the conditions of
+  #mrk("MRK-58") (Issue 7).
 / A7: The composer of the authorization set listed the right entries, which is the
   verifier's own decision.
 
@@ -1673,6 +1847,10 @@ This section is non-normative.
   [CIRC-35], [@sec-circ-config], [Properties of a component.],
   [CIRC-36], [@sec-circ-config], [Registration of a component or configuration.],
   [CIRC-37], [@sec-circ-post], [The release function.],
+  [CIRC-38], [@sec-circ-opened], [Entries with the indexed member, and the plans that open scans.],
+  [CIRC-39], [@sec-circ-opened], [Range-opened scans and the run capacity.],
+  [CIRC-40], [@sec-circ-opened], [Path-opened plans and their refusals.],
+  [CIRC-41], [@sec-circ-opened], [The relation for opened scans.],
 )
 
 = Appendix D: Revision history <sec-circ-revisions>
@@ -1682,6 +1860,10 @@ This section is non-normative.
 - 14 December 2026: first version, written as a proof method specification of
   #cite("ZKSPARQL-ANSWERS"). The method was a row of an informative implementation
   companion before.
+- 14 December 2026, later: opened scans over the indexed member
+  `schnorr-poseidon2-merkle-pos-2026` (@sec-circ-opened, Issue 7), at risk.
+- 14 December 2026, later: the provisional method IRI of the two indexed profiles, and
+  C5 unchanged for a plan that `indexed` opens whole.
 
 = References <sec-circ-refs>
 

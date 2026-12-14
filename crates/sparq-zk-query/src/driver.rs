@@ -1,5 +1,5 @@
 //! Query preparation and proof lifecycle over the shared native proving driver.
-//! Credential authentication uses the shared Merkle suite and issuer membership.
+//! Both credential profiles use the canonical issuer membership tree.
 
 use crate::{
     answer::Answer,
@@ -47,6 +47,46 @@ pub trait NativeBackend: Send + Sync + UnwindSafe + RefUnwindSafe {
         work: &Path,
     ) -> Result<ProofArtifacts, Error>;
     fn verify(&self, proof: &[u8], public: &[u8], key: &[u8], work: &Path) -> Result<bool, Error>;
+}
+
+struct ProvingData<'a, S> {
+    plan: &'a Plan,
+    compiled: &'a Compiled,
+    envelope: &'a crate::statement::EnvelopeInputs,
+    cells: &'a [interp::CredentialCells],
+    issuers: &'a [interp::Cell],
+    vocabulary: &'a [Term],
+    input_commitment: [u8; 32],
+    revealed_signatures: Vec<S>,
+}
+
+trait Evidence: Sized {
+    fn revealed(
+        request: &Request,
+        p: &Presentation<Self>,
+    ) -> Result<Option<crate::statement::RevealedInputs>, Error>;
+}
+impl Evidence for crate::statement::RevealedSignature {
+    fn revealed(
+        request: &Request,
+        p: &Presentation,
+    ) -> Result<Option<crate::statement::RevealedInputs>, Error> {
+        if request.opening_profile().ecdsa_bounds().is_some() {
+            return Err(Error::Invalid("credential suite mismatch".into()));
+        }
+        request.revealed_inputs(p)
+    }
+}
+impl Evidence for crate::ecdsa::RevealedSignature {
+    fn revealed(
+        request: &Request,
+        p: &crate::ecdsa::Presentation,
+    ) -> Result<Option<crate::statement::RevealedInputs>, Error> {
+        if request.opening_profile().ecdsa_bounds().is_none() {
+            return Err(Error::Invalid("credential suite mismatch".into()));
+        }
+        crate::ecdsa::revealed(request, p)
+    }
 }
 
 enum Driver {
@@ -159,11 +199,7 @@ impl Compiler {
         quad_bounds: Option<&[u32]>,
         profile: OpeningProfile,
     ) -> Result<Prepared, Error> {
-        let mut plan = lower(query, bounds)?.with_opening_profile(profile);
-        if let Some(quad_bounds) = quad_bounds {
-            plan = plan.with_credential_quad_bounds(quad_bounds)?;
-        }
-        self.prepare_plan(plan)
+        self.prepare_with_envelope_features(query, bounds, quad_bounds, profile, Default::default())
     }
     /// Prepare the exact optional consumers the verifier will store in its policy.
     /// Ordinary preparation selects issuer authorization without optional checks.
@@ -207,6 +243,9 @@ impl Compiler {
         })
     }
     fn compiled(&self, plan: &Plan) -> Result<Arc<Compiled>, Error> {
+        if self.backend.is_some() && plan.opening_profile().ecdsa_bounds().is_some() {
+            return Err(Error::Unsupported("ecdsa-rdfc-2019 requires Noir".into()));
+        }
         let files = if self.backend.is_some() {
             BTreeMap::new()
         } else {
@@ -313,6 +352,7 @@ impl Compiler {
         freshness(request, now())?;
         evidence.check_slots(&plan, credentials)?;
         let revealed_signatures = request.disclosed_signatures(credentials)?;
+        let messages = crate::credential::messages_for_plan(&plan, credentials)?;
         let authorized;
         let (credentials, issuers) = if let Some(policy) = request.envelope_policy() {
             let (with_paths, issuers) = witness::authorize(credentials, policy, &envelope)?;
@@ -324,22 +364,143 @@ impl Compiler {
                 witness::authenticated_issuers(credentials, &envelope)?,
             )
         };
-        let encoder = &SuiteEncoder;
         let cells = credentials
             .iter()
             .enumerate()
             .map(|(i, c)| c.cells_with_profile(i as u32, plan.opening_profile()))
             .collect::<Result<Vec<_>, _>>()?;
         let vocabulary = release_vocabulary(credentials, vocabulary)?;
-        let dataset = crate::credential::assemble_dataset(&cells, &issuers, request.digest())?;
-        let mut trace = interp::evaluate_for_holder(&plan, &dataset, encoder, |reason| {
+        self.prove_data(
+            request,
+            now,
+            ProvingData {
+                plan: &plan,
+                compiled: &compiled,
+                envelope: &envelope,
+                cells: &cells,
+                issuers: &issuers,
+                vocabulary: &vocabulary,
+                input_commitment: crate::credential::commit_messages(&messages, salt),
+                revealed_signatures,
+            },
+            |trace, public, revealed, work| {
+                let plan = &plan;
+                match &compiled.driver {
+                    Driver::Native(backend) => backend.prove(
+                        plan,
+                        BackendWitness {
+                            credentials,
+                            trace,
+                            salt,
+                            evidence,
+                            public,
+                        },
+                        work,
+                    ),
+                    Driver::Noir(driver) => {
+                        let input = witness::render_authorized(
+                            plan,
+                            credentials,
+                            trace,
+                            request.digest(),
+                            salt,
+                            witness::CanonicalInput {
+                                public: &envelope,
+                                evidence,
+                                revealed,
+                            },
+                        )?;
+                        driver.prove(&input, work, "query").map_err(infrastructure)
+                    }
+                }
+            },
+        )
+    }
+
+    /// Prove a complete answer over listed P-256 credentials.
+    pub fn prove_ecdsa(
+        &self,
+        request: &Request,
+        credentials: &[crate::ecdsa::Credential],
+        salt: [u8; 32],
+        now: impl Fn() -> u64,
+    ) -> Result<crate::ecdsa::Presentation, Error> {
+        let envelope = request.envelope_inputs()?;
+        let plan = self.holder_plan(request)?;
+        let compiled = self.checked_key(request, &plan)?;
+        freshness(request, now())?;
+        let data = crate::ecdsa::open(&plan, &request.ecdsa_members, credentials, salt)?;
+        let revealed_signatures = match request.signature_mode() {
+            request::SignatureMode::Hidden => vec![],
+            request::SignatureMode::Revealed => {
+                data.openings.iter().map(|o| o.disclosure.clone()).collect()
+            }
+        };
+        self.prove_data(
+            request,
+            now,
+            ProvingData {
+                plan: &plan,
+                compiled: &compiled,
+                envelope: &envelope,
+                cells: &data.cells,
+                issuers: &data.issuers,
+                vocabulary: &data.vocabulary,
+                input_commitment: data.commitment,
+                revealed_signatures,
+            },
+            |trace, _, revealed, work| {
+                let Driver::Noir(driver) = &compiled.driver else {
+                    return Err(Error::Unsupported("ecdsa-rdfc-2019 requires Noir".into()));
+                };
+                let input = witness::render_ecdsa(
+                    &plan,
+                    &data,
+                    trace,
+                    request.digest(),
+                    salt,
+                    &envelope,
+                    revealed,
+                )?;
+                driver.prove(&input, work, "query").map_err(infrastructure)
+            },
+        )
+    }
+
+    fn prove_data<S: Evidence>(
+        &self,
+        request: &Request,
+        now: impl Fn() -> u64,
+        data: ProvingData<'_, S>,
+        prove: impl FnOnce(
+            &interp::Trace,
+            &[u8],
+            Option<&crate::statement::RevealedInputs>,
+            &Path,
+        ) -> Result<ProofArtifacts, Error>,
+    ) -> Result<Presentation<S>, Error>
+    where
+        for<'a> serde_json::Value: From<&'a S>,
+    {
+        let ProvingData {
+            plan,
+            compiled,
+            envelope,
+            cells,
+            issuers,
+            vocabulary,
+            input_commitment,
+            revealed_signatures,
+        } = data;
+        let encoder = &SuiteEncoder;
+        let dataset = crate::credential::assemble_dataset(cells, issuers, request.digest())?;
+        let mut trace = interp::evaluate_for_holder(plan, &dataset, encoder, |reason| {
             if let Some(diagnostic) = &self.capacity_diagnostic {
                 diagnostic(reason);
             }
         })?;
-        let result = trace.release(&plan, &vocabulary, encoder)?;
+        let result = trace.release(plan, vocabulary, encoder)?;
         check_result_bound(request, &result)?;
-        let input_commitment = crate::credential::dataset_commitment(credentials, salt)?;
         agreement(request, input_commitment)?;
         let mut presentation = Presentation {
             request_digest: request.digest(),
@@ -349,53 +510,24 @@ impl Compiler {
             result,
             proof: Vec::new(),
         };
-        let revealed = request.revealed_inputs(&presentation)?;
+        let revealed = S::revealed(request, &presentation)?;
         let statement = Statement {
             request_digest: request.digest(),
             input_commitment,
             signature_mode: request.signature_mode().word(),
-            result: presentation.result.encode_for_plan(&plan)?,
+            result: presentation.result.encode_for_plan(plan)?,
         };
-        let public = public_input_bytes(&Layout::new(&plan).reconstruct_authenticated_mode(
-            &plan,
+        let public = public_input_bytes(&Layout::new(plan).reconstruct_authenticated_mode(
+            plan,
             &statement,
-            &envelope,
+            envelope,
             revealed.as_ref(),
         )?);
         let work = tempfile::Builder::new()
             .prefix("proof_")
             .tempdir_in(&self.root)
             .map_err(infrastructure)?;
-        let artifacts = match &compiled.driver {
-            Driver::Native(backend) => backend.prove(
-                &plan,
-                BackendWitness {
-                    credentials,
-                    trace: &trace,
-                    salt,
-                    evidence,
-                    public: &public,
-                },
-                work.path(),
-            )?,
-            Driver::Noir(driver) => {
-                let input = witness::render_authorized(
-                    &plan,
-                    credentials,
-                    &trace,
-                    request.digest(),
-                    salt,
-                    witness::CanonicalInput {
-                        public: &envelope,
-                        evidence,
-                        revealed: revealed.as_ref(),
-                    },
-                )?;
-                driver
-                    .prove(&input, work.path(), "query")
-                    .map_err(infrastructure)?
-            }
-        };
+        let artifacts = prove(&trace, &public, revealed.as_ref(), work.path())?;
         if artifacts.vk != compiled.key {
             return Err(Error::Invalid("prover key mismatch".into()));
         }
@@ -444,6 +576,47 @@ impl Compiler {
         now: impl Fn() -> u64,
         accept: impl FnOnce(&[sparq_zk::sig::PublicKey]) -> bool,
     ) -> Result<Answer, Error> {
+        self.verify_data(request, presentation, expected_audience, store, now, || {
+            if request.issuer_policy() == &IssuerPolicy::Open {
+                let keys: Vec<_> = presentation
+                    .revealed_signatures
+                    .iter()
+                    .map(|s| s.key)
+                    .collect();
+                if !accept(&keys) {
+                    return Err(Error::Invalid("open issuer decision rejected".into()));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Check a P-256 presentation against the verifier's stored request.
+    pub fn verify_ecdsa(
+        &self,
+        request: &Request,
+        presentation: &crate::ecdsa::Presentation,
+        expected_audience: &Identifier,
+        store: &dyn ChallengeStore,
+        now: impl Fn() -> u64,
+    ) -> Result<Answer, Error> {
+        self.verify_data(request, presentation, expected_audience, store, now, || {
+            Ok(())
+        })
+    }
+
+    fn verify_data<S: Evidence>(
+        &self,
+        request: &Request,
+        presentation: &Presentation<S>,
+        expected_audience: &Identifier,
+        store: &dyn ChallengeStore,
+        now: impl Fn() -> u64,
+        decision: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<Answer, Error>
+    where
+        for<'a> serde_json::Value: From<&'a S>,
+    {
         let envelope = request.envelope_inputs()?;
         if request.stored().audience() != expected_audience {
             return Err(Error::Invalid("request audience".into()));
@@ -458,7 +631,7 @@ impl Compiler {
             presentation.revealed_signatures.len(),
         )?;
         resource_bounds(request, presentation)?;
-        let revealed = request.revealed_inputs(presentation)?;
+        let revealed = S::revealed(request, presentation)?;
         let plan = request.plan()?;
         let compiled = self.checked_key(request, &plan)?;
         let statement = Statement {
@@ -488,16 +661,7 @@ impl Compiler {
         if !valid {
             return Err(Error::Invalid("query proof".into()));
         }
-        if request.issuer_policy() == &IssuerPolicy::Open {
-            let keys: Vec<_> = presentation
-                .revealed_signatures
-                .iter()
-                .map(|s| s.key)
-                .collect();
-            if !accept(&keys) {
-                return Err(Error::Invalid("open issuer decision rejected".into()));
-            }
-        }
+        decision()?;
         freshness(request, now())?;
         let answer = presentation.result.clone();
         consume_challenge(store, request.stored()).map_err(Error::Protocol)?;
@@ -555,7 +719,10 @@ fn check_result_bound(request: &Request, result: &Answer) -> Result<(), Error> {
     }
     Ok(())
 }
-fn resource_bounds(request: &Request, presentation: &Presentation) -> Result<(), Error> {
+fn resource_bounds<S>(request: &Request, presentation: &Presentation<S>) -> Result<(), Error>
+where
+    for<'a> serde_json::Value: From<&'a S>,
+{
     let bounds = request.stored().requirements().resources();
     check_result_bound(request, &presentation.result)?;
     if presentation

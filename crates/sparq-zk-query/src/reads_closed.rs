@@ -136,6 +136,54 @@ mod tests {
     use crate::{capacity::Bounds, lower::lower};
 
     #[test]
+    fn generated_checks_cover_each_closed_read_site_in_authenticated_modes() {
+        use crate::codegen::{generate, generate_operator_fixture, generate_suite_fixture};
+
+        let bounds = Bounds {
+            credentials: 2,
+            quads_per_credential: 2,
+            rows_per_table: 4,
+        };
+        for query in [
+            "ASK { <urn:s> <urn:p> ?n FILTER (?n + 1 = 4 || ?n = true) }",
+            "ASK { <urn:s> <urn:p> ?n FILTER EXISTS {
+                VALUES (?n ?flag) { (UNDEF true) }
+                FILTER (?flag = true && (?n = true || !(?n + 1 < 4)))
+            } }",
+            "SELECT (SUM(?n) AS ?sum) WHERE { ?s <urn:p> ?n }",
+            "ASK { GRAPH ?g { ?s <urn:p> ?n } FILTER (?n + 1 > 3) }",
+        ] {
+            let plan = lower(query, bounds).unwrap();
+            let names: Vec<_> = (0..plan.nodes().len())
+                .flat_map(|i| sites(&plan, i).into_iter().map(move |site| site.name(i)))
+                .collect();
+            assert!(!names.is_empty(), "{query}");
+            for (package, expected) in [
+                (generate(&plan).unwrap(), names.as_slice()),
+                (generate_suite_fixture(&plan).unwrap(), names.as_slice()),
+                (generate_operator_fixture(&plan).unwrap(), &[][..]),
+            ] {
+                let source = &package.files[&format!("{}/src/main.nr", package.name)];
+                let calls: Vec<_> = source
+                    .lines()
+                    .filter(|line| line.contains("ops_core_reads::"))
+                    .collect();
+                assert_eq!(calls.len(), expected.len(), "{query}: {calls:?}");
+                assert_eq!(source.matches("closed_reads_").count(), 2 * expected.len());
+                for name in expected {
+                    assert_eq!(source.matches(&format!("{name}: ")).count(), 1, "{query}");
+                    let arg = format!(", {name},");
+                    assert_eq!(
+                        calls.iter().filter(|line| line.contains(&arg)).count(),
+                        1,
+                        "{query}: {name}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn mixed_arithmetic_requires_full_reads_on_each_input() {
         let bounds = Bounds {
             credentials: 1,
@@ -187,8 +235,7 @@ mod tests {
                     .collect();
                 assert_eq!(profiles["n"], READ_ALL);
                 if contextual && table == input {
-                    const READ_BOOLEAN: u32 = 1 << 5;
-                    assert_eq!(profiles["flag"], READ_BOOLEAN);
+                    assert_eq!(profiles["flag"], READ_ALL);
                 }
                 assert!(!site.identity_strings);
             }
