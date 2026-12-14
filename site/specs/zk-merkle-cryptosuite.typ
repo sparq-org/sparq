@@ -854,9 +854,10 @@ The comparison key precedes the object's identity in the index key, and the firs
 of a key is its class. Within one predicate the quads are therefore ordered by class and,
 inside each class from `0x01` to `0x06` and `0x08`, by the value of the object, so the
 quads whose objects lie in one interval of values of one class are neighbours. The issuer
-digest is the inner digest of the issuer's term identity, $"id"(i) = P(kappa, iota)$, so
-a computation that holds $iota$ has the term of the issuer without opening the quad that
-states it.
+digest is the inner digest of the issuer's term identity and term hash,
+$"id"(i) = P(1, iota)$ and $"encF"(i) = P(1, iota, 0)$ for the kind byte 1 of an IRI, so
+a computation that holds $iota$ computes both without opening the quad that states the
+issuer.
 
 The signed message states, through the member's identifier, that the index tree is sorted
 by index key over all $n$ quads. Verify Proof recomputes the tree and so checks the order
@@ -1177,7 +1178,11 @@ configuration, that the configuration has the form of #rref("MRK-30"). The key c
 A method proof #strong[MUST] take the credential graph of an opened credential from the
 quads that its openings return and from no other source. The conversion of those quads to
 a credential graph and to the input dataset is steps 4 to 6 of Convert Payload
-(#msec("sec-conversion")) and #msec("sec-input").
+(#msec("sec-conversion")) and #msec("sec-input"). Under the path and range openings of
+@sec-mrk-partial the returned quads are part of the credential graph: steps 4 and 5 hold
+for the whole graph by #rref("MRK-58"), on the issuer's word, and step 6 returns the
+issuer whose term identity is $P(1, iota)$ for the issuer digest $iota$
+(#rref("MRK-53"), #rref("MRK-56")).
 
 #rid("MRK-33")
 A computation #strong[MUST] take every value that it uses of a term of an opened quad,
@@ -1215,7 +1220,8 @@ contain a collision of the member's hash. Members differ in hash profile, key pr
 reading of timezones (#rref("MRK-11")), so equal quads under two members can have
 different quad hashes. A proof method that shows #mreq("VCQ-DAT-5") for credentials of
 this family #strong[MUST] compare, inside its computation, their issuers and their
-content values or digests computed from those values. It #strong[MUST] either admit one
+content values or digests computed from those values, or #strong[MUST] admit at most one
+credential of each issuer, which makes the comparison of content values unnecessary. It #strong[MUST] either admit one
 member per presentation or define the comparison of two credentials of different
 members.
 
@@ -1268,9 +1274,12 @@ A quad #emph[compares] with a selector as below, inside or above it. Compare the
 components that the selector fixes, in order, with those of the quad's index key, as
 integers. At the first that differs, the quad is below when its component is the smaller
 and above otherwise. When all agree and the selector has an interval, the quad is below
-when $k(o) < ell_J$, above when $k(o) > u_J$, and inside otherwise. When all agree and
-the selector has none, the quad is inside. Under #rref("MRK-12"), a literal of class $c$
-is inside an interval exactly when its value meets the bounds.
+when $k(o) < ell_J$; otherwise it is above when $k(o) > u_J$; otherwise it is inside. When
+all agree and the selector has none, the quad is inside. An interval with
+$ell_J > u_J$ has no quad inside. These comparisons are of integers, and they order the
+keys of two classes by class; only inside one class do they follow values. Under
+#rref("MRK-12"), a literal of class $c$ is inside an interval exactly when its value meets
+the bounds.
 
 #rid("MRK-55")
 A #dfn[range opening] #strong[MUST] perform the following steps. Inputs: $sigma$; $n$; a
@@ -1289,9 +1298,11 @@ computation accepts only when every step succeeds; $l = 0$ gives an empty run.
 + Return the root and the run. The quads at the positions $a - 1$ and $a + l$ serve the
   comparisons alone.
 
-Where the selector has an interval, every comparison key $k(o)$ that steps 2 to 5 read
-#strong[MUST] be the key that the key check of #rref("MRK-9") derives from the object;
-otherwise steps 2 to 5 read the key of the term encoding, which the quad hash covers.
+Where the selector fixes an object or has an interval, every comparison key $k(o)$ of a
+literal that steps 2 to 5 read #strong[MUST] be the key that the key check of
+#rref("MRK-9") derives from the object, at the neighbours as in the run. Where the
+selector fixes the predicate alone, steps 2 to 5 read the key of the term encoding, which
+the quad hash covers. The key of an object other than a literal is 0.
 
 For example, let the index keys at the positions 0 to 4 begin with the predicate
 identities 3, 5, 5, 8 and 8. For the selector of the predicate 5, $a = 1$ and $l = 2$:
@@ -1694,8 +1705,9 @@ identifiers that it exercises.
 + For the indexed member: the index order of a credential, its issuer digest, a path
   opening in each tree, range openings with a run in the middle, an empty run in the
   middle and an empty run at each end, a range opening with an interval of class `0x01`
-  and one of class `0x08`, and one secured document for each refusal of
-  #rref("MRK-58").
+  and one of class `0x08`, one secured document for each of the first three refusals of
+  #rref("MRK-58"), and a test at the interface that orders quads by index key with two
+  equal keys, which a credential gives only through a collision.
 + For two credentials with equal quads under two tree salts: their content values
   (#rref("MRK-35")).
 
@@ -1732,7 +1744,9 @@ Table 11: status of the members.
 The code does not yet meet every requirement of this draft. The sparq project records each
 place where the code differs from this draft as an implementation task, named by the
 requirement identifiers of this document. The change under review for the indexed member
-issues without the `cred:credentialSubject` condition of #rref("MRK-58").
+issues and verifies without the `cred:credentialSubject` condition of #rref("MRK-58"),
+and computes its comparison keys with the legacy timezone reading, which #rref("MRK-11")
+reserves for two older identifiers.
 
 = Appendix C: Requirement index <sec-mrk-req-index>
 
