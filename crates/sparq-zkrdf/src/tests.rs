@@ -314,3 +314,70 @@ fn proof_initializations_require_exact_response_and_bit_counts() {
         Err(Error::InvalidProof)
     );
 }
+
+#[test]
+fn holder_skips_a_choice_that_exceeds_the_view_limit() {
+    let keys: Vec<_> = (0..5).map(|_| SecretKey::generate()).collect();
+    let req = QueryRequest {
+        query: "ASK { ?a <urn:in> <urn:A> . ?a <urn:knows> ?y }".into(),
+        domain: "urn:verifier".into(),
+        challenge: [5; 32],
+        trusted_issuers: keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| IssuerKey {
+                issuer: format!("urn:issuer:{i}"),
+                verification_method: format!("urn:issuer:{i}#key"),
+                key: key.public_key(),
+            })
+            .collect(),
+        max_result_size: 2,
+        max_presentation_bytes: 1_000_000,
+    };
+    let credential = |i: usize, claims: &str| {
+        issue(
+            &keys[i],
+            &format!(
+                "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
+                 <urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:issuer:{i}> .\n{claims}"
+            ),
+        )
+        .unwrap()
+    };
+    let first = credential(0, "<urn:a0> <urn:in> <urn:A> .");
+    // Order the issuer's two credentials so that the first choice keeps `first`.
+    let second = (0..)
+        .map(|k| {
+            credential(
+                0,
+                &format!("<urn:a1> <urn:in> <urn:A> .\n<urn:a1> <urn:knows> <urn:z{k}> ."),
+            )
+        })
+        .find(|c| c.document_hash() > first.document_hash())
+        .unwrap();
+    let others: Vec<_> = (1..5)
+        .map(|i| credential(i, &format!("<urn:a0> <urn:knows> <urn:b{i}> .")))
+        .collect();
+    // With `first`, the solutions need five views.
+    let mut over = vec![first.clone()];
+    over.extend(others.iter().cloned());
+    assert_eq!(prove(&req, &over).unwrap_err(), Error::Capacity);
+    // The holder skips that choice and presents `second` alone.
+    let mut wallet = over;
+    wallet.push(second);
+    let p = prove(&req, &wallet).unwrap();
+    assert_eq!(p.view.len(), 1);
+    assert_eq!(verify(&req, &p), Ok(ResultKind::Contained));
+}
+
+#[test]
+fn selection_count_is_bounded_by_the_product() {
+    assert_eq!(selection_count([]), Ok(1));
+    assert_eq!(selection_count([8, 8]), Ok(MAX_SELECTIONS));
+    let over = Err(Error::SelectionLimit {
+        limit: MAX_SELECTIONS,
+    });
+    assert_eq!(selection_count([8, 9]), over);
+    assert_eq!(selection_count([MAX_SELECTIONS + 1]), over);
+    assert_eq!(selection_count([usize::MAX, 2]), over);
+}

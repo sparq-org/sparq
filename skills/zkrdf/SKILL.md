@@ -66,9 +66,17 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
 - Present one to four contributing credentials, at most one per issuer IRI
   across all authorized keys. Unused wallet entries do not count. A fifth
   view returns `Error::Capacity` on proof generation, decoding and verification.
+  When contributing credentials share an issuer IRI, `prove` keeps one of
+  each. It tries the choices first by issuer IRI, then by the hash of the
+  signed N-Triples, and presents the first that proves. A failing choice moves
+  to the next. Beyond `MAX_SELECTIONS` choices it returns
+  `Error::SelectionLimit`.
+- `prove` returns `Error::ResultNotProvable` when no choice makes the ASK true.
+  It is the specification's `RESULT_NOT_PROVABLE_ERROR`. `FalseAsk` remains
+  the refusal of a false ASK answer by `Declaration::admit_answer` and `verify`.
 - Use a single BGP and conjunctive variable-versus-constant FILTERs. The
   [profile](../../crates/sparq-zkrdf/README.md) lists the exact operators and limits.
-  Handle `AbsenceDependent`, `FalseAsk`, `Aggregate`,
+  Handle `AbsenceDependent`, `ResultNotProvable`, `FalseAsk`, `Aggregate`,
   `UnsupportedComparison` and `UnsupportedQuery` as refusals. Never turn one into
   a verified negative answer.
 - The draft byte API (`bbs::sign`, `verify`, `proof_gen`, `proof_verify`) is

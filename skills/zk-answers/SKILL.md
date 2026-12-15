@@ -125,7 +125,14 @@ evidence hooks on the trait alone do not implement the protocol checks.
   `sd::Bbs2023 { presentation_header: &digest }` and the independently
   authorized compressed G2 key. Obtain the digest from the stored request.
   Present at most one BBS credential per authorized issuer IRI, even across
-  different keys. Both selective suites allow variable GRAPH names.
+  different keys. The holder presents one for each issuer IRI in
+  `Wallet::bbs`, used or not, and each counts toward four: the SPARQL answer
+  does not record which credentials it used. From several of one issuer, it
+  tries the choices first by issuer IRI, then by the hash of the canonical base
+  document. A SELECT takes the first choice. An ASK takes the first under which
+  it holds, and a failing choice moves to the next. Beyond
+  `sparq_zkrdf::MAX_SELECTIONS` choices it returns `Rejection::SelectionLimit`.
+  Both selective suites allow variable GRAPH names.
 - Full and selective disclosure accept one to four credentials. Both selective
   adapters use bounded RDFC-1.0 for documents and proof configurations.
 - Both adapters compute the proof map using Appendix A identifiers for the
@@ -140,7 +147,12 @@ evidence hooks on the trait alone do not implement the protocol checks.
   offer `ZkRdf.declaration()` and allow `Mode::Disclosed`. Use the same
   `exchange` function with `&ZkRdf`. The adapter passes the request digest as
   the inner challenge. Use distinct keys. Present one to four contributing
-  credentials, at most one per issuer IRI. Each contributing view must show the
+  credentials, at most one per issuer IRI. Unused wallet entries do not count.
+  When contributing credentials share an issuer IRI, the holder tries the
+  choices first by issuer IRI, then by the hash of the signed N-Triples, and
+  presents the first that proves. More than 64 choices give
+  `Rejection::SelectionLimit`; no proving choice gives
+  `Rejection::ZkRdf(ResultNotProvable)`. Each contributing view must show the
   credential type and the authorized issuer IRI on one root. The commitment
   covers only the selected view, including hidden-term placeholders.
   Leave `Options::salt` unset.
@@ -151,8 +163,9 @@ information and statements matching any triple pattern before joins and filters.
 In a selective FILTER, use only variables bound in every input solution.
 For a UNION, both branches must bind each variable used by an outer FILTER.
 A false ASK yields `Rejection::RequiresCompleteDataset` for selective disclosure
-and `Rejection::ZkRdf(sparq_zkrdf::Error::FalseAsk)` for zkRDF. Treat each
-refusal as a failure to establish the answer.
+and `Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable)` for zkRDF, the
+specification's `RESULT_NOT_PROVABLE_ERROR`. Treat each refusal as a failure
+to establish the answer.
 
 `ZkRdf` accepts one basic graph pattern with optional integer or date bounds.
 The verifier sees the masked statements and tested bounds. The lender demo's
