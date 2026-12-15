@@ -391,7 +391,8 @@ bytes without the Multikey prefix and supply the 2420 signature bytes in
 hidden mode. The guest verifies pure ML-DSA-44 over the SHA-256 digest pair.
 The journal carries the suite name and `bind_journal` compares it with the
 expected policy. Rebuild and independently approve the image for this journal
-format. The proof is a succinct STARK with no wrapper. All RDFC suites use Appendix A for blank-node hashing and signature
+format. The receipt helper requests a succinct STARK with no wrapper.
+All RDFC suites use Appendix A for blank-node hashing and signature
 input. Reissue signatures made with unescaped U+FFFE or U+FFFF in literals.
 The V5 commitment and query mapping retain their original encoding.
 The issuer must match the method's table entry. All proof configuration triples
@@ -405,13 +406,19 @@ context or shared signature code changes.
 - `VcJwtEs256` uses a compressed P-256 key. Import with
   `authenticated_rdf::verify_vc_jwt(compact, &policy)`. The guest repeats
   ES256 verification over the original encoded segments and expands the
-  JSON-LD payload offline with the pinned VC v2 context.
+  JSON-LD payload offline with the [pinned VC v2 context](model/contexts/credentials-v2.jsonld).
+  The protected `typ` must be `vc+jwt`. The profile rejects `application/vc+jwt`,
+  `aud` and `nbf`. It type-checks `iat` without mapping it. Integer `exp`
+  values in Unix seconds map to the credential's `validUntil` as a UTC
+  `xsd:dateTime`. Any existing `validUntil` must denote that instant. Queries
+  can filter on expiry explicitly. The guest does not consult a clock.
 - `EcdsaSd2023` uses compressed P-256 and `Bbs2023` uses a compressed
-  96-byte G2 key. Put the decoded, tagged base proof in `signature`. Both use
-  the `/issuer` mandatory pointer profile. The guest build pins accelerated
+  96-byte G2 key. Put the decoded, tagged base proof in `signature`. Private
+  verification requires `mandatoryPointers == ["/issuer"]`. Derived proofs
+  carry the signed mandatory statement indices. The guest build pins accelerated
   BLS12-381 pairing arithmetic. The host's `authenticated_rdf::session_limit`
-  selects a bounded prover budget for each selective suite and keeps the
-  existing ceiling for the other suites. ECDSA SD admits only positive ASK witnesses.
+  selects separate budgets for ECDSA SD signatures and BBS pairings.
+  BBS needs the larger limit. ECDSA SD admits only positive ASK witnesses.
   For public evidence use `evaluate_disclosed` with all-statement derived proofs
   from the [answer adapter](../../proof-methods/answers/README.md).
 

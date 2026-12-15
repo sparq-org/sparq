@@ -178,12 +178,12 @@ explicit base IRI, a parse failure, an unadmitted query and an oversized query.
      `config_bytes()` 2,048 (8192 for ML-DSA-44),
      `MAX_TOTAL_BYTES` 32,768, `MAX_DOCUMENT_QUADS` 128, `MAX_PROOF_CONFIG_QUADS` 8,
      `MAX_TOTAL_QUADS` 256 and [`MAX_WITNESS_BYTES`](../../../zk/sparql-evaluator/model/src/authenticated_rdf.rs)
-     522,304.
+     298,880.
   5. as big-endian `u32`: the released-row (4,096) and presentation-byte (16 MiB) ceilings.
 
-The shared guest envelope reserves space for ML-DSA-44 keys and up to four
-selective disclosure proofs even for Ed25519 policies. Regenerate descriptors with `parameter_digest(policy)`
-and the approved guest pin.
+Both VCQ suites keep the original ML-DSA-44 wire ceiling. The larger
+selective disclosure allowance leaves their parameter digests unchanged.
+The rebuilt V5 guest still requires an independently approved image pin.
 
 `Risc0AuthenticatedRdfV5::new` stores the policy with its table sorted by verification method,
 and the policy cannot be changed afterwards. Build one adapter per verifier policy. A different

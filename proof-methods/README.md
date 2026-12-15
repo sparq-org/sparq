@@ -27,15 +27,19 @@ Each column uses one issuance of the routing fixture's base licence. Every
 admitted pair answers the same `age` ASK over the typed date of birth.
 ✓ means implemented, + means a positive ASK with a contained result,
 × means excluded by the method's design and – means no implementation.
-The zkVM needs a separately approved guest and receipt helper. The TEE
-comparison uses a local attestation signer and measures no hardware isolation.
+For the zkVM, **E** means executor-checked with no receipt produced for this
+comparison. **E+** has the same evidence and the positive ASK restriction.
+Receipt generation needs a separately approved guest and receipt helper.
+BBS needs the larger session limit selected by
+`authenticated_rdf::session_limit(Cryptosuite::Bbs2023)` for pairing checks.
+The TEE comparison uses a local attestation signer and measures no hardware isolation.
 
 | Proof method | Ed RDFC | P-256 RDFC | ES256 JWT | ECDSA SD | BBS | ML-DSA | Ed Merkle | Schnorr Merkle | zkRDF BBS |
 |---|---|---|---|---|---|---|---|---|---|
 | Full disclosure | ✓ | ✓ | ✓ | + | ✓ | ✓ | ✓ | – | – |
 | Disclosed re-evaluation | ✓ | ✓ | ✓ | + | ✓ | ✓ | ✓ | – | – |
 | TEE | ✓ | ✓ | ✓ | + | ✓ | ✓ | ✓ | – | – |
-| zkVM | ✓ | ✓ | ✓ | + | ✓ | ✓ | ✓ | – | – |
+| zkVM | E | E | E | E+ | E | E | E | – | – |
 | Selective disclosure | × | × | × | + | + | × | × | × | × |
 | zkRDF | × | × | × | × | × | × | × | × | + |
 | Circuit | – | ✓ | – | – | – | – | – | ✓ | – |
@@ -45,7 +49,11 @@ In order, the columns are `eddsa-rdfc-2022`, `ecdsa-rdfc-2019` with P-256,
 `eddsa-sha256-merkle-2026`, `schnorr-poseidon2-merkle-2026` and
 `zkrdf-bbs-sha256-v1`. The last uses a different message layout from W3C BBS.
 
-The TEE and guest verify the issuer's base proofs privately. Full disclosure,
+The TEE and guest verify the issuer's base proofs privately. For ECDSA SD and
+BBS, private verification and holder derivation require exactly
+`mandatoryPointers == ["/issuer"]`. The input is expanded RDF, which loses
+the original JSON paths. Public derived proofs instead carry statement
+indices and can authenticate other signed mandatory sets. Full disclosure,
 native replay and disclosed re-evaluation derive a public proof selecting all
 statements. For [BBS](https://www.w3.org/TR/vc-di-bbs/) they check that zero
 messages remain hidden and bind the proof to the request nonce.

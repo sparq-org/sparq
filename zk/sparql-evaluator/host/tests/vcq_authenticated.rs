@@ -373,10 +373,9 @@ fn policy_and_parameter_digests_follow_the_documented_composition() {
     }
     // Hand-copied bounds: query bytes, then the V5 model bounds in declaration
     // order. Each key now has a length word and at most 1312 one-byte words.
-    // The wire envelope now allows four maximal selective disclosure proofs.
-    // 8192 + 32768 + 16 * (2 * 4096 + 1313 * 4) + 4 * 16384 * 4 + 4096.
+    // 8192 + 32768 + 16 * (2 * 4096 + 1313 * 4) + 4 * 2420 * 4 + 4096.
     for bound in [
-        8_192_u64, 4, 16, 512, 8_192, 2_048, 32_768, 128, 8, 256, 522_304,
+        8_192_u64, 4, 16, 512, 8_192, 2_048, 32_768, 128, 8, 256, 298_880,
     ] {
         hash.update(bound.to_be_bytes());
     }
@@ -385,7 +384,7 @@ fn policy_and_parameter_digests_follow_the_documented_composition() {
     }
     let expected: [u8; 32] = hash.finalize().into();
     assert_eq!(vcq5::parameter_digest(&policy).unwrap(), expected);
-    assert_eq!(auth::MAX_WITNESS_BYTES, 522_304);
+    assert_eq!(auth::MAX_WITNESS_BYTES, 298_880);
 }
 
 #[test]

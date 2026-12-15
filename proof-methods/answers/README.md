@@ -44,7 +44,7 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 | IRI suffix | Rust adapter | Cryptosuites | Mode and evidence |
 |---|---|---|---|
 | `noir-query:v1` | `Circuit::prepare`, `Circuit::prepare_ecdsa` | `schnorr-poseidon2-merkle-2026`, `ecdsa-rdfc-2019` (P-256) | Hidden or revealed, pinned query key and plan |
-| `risc0-authenticated-rdf:v5` | `ZkVm::new` | All seven shared V5 suites in the issuance comparison | Hidden, pinned image and succinct receipt, default graph only |
+| `risc0-authenticated-rdf:v5` | `ZkVm::new` | All seven shared V5 suites, executor-checked | Hidden, default graph only. No receipt produced for this comparison |
 | `full-disclosure:v1` | `FullDisclosure`, `FullDisclosureMlDsa44`, `FullDisclosureEcdsa`, `FullDisclosureMerkle`, `FullDisclosureVcJwt`, `FullDisclosureEcdsaSd`, `FullDisclosureBbs` | Same as the V5 receipt method | Disclosed, all available statements |
 | `selective-disclosure:v1` | `SelectiveDisclosure`, `SelectiveDisclosureBbs` | `ecdsa-sd-2023`, `bbs-2023` (baseline) | Disclosed, authenticated subset |
 | `zkrdf:v1` | `ZkRdf` | `zkrdf-bbs-sha256-v1` only | Disclosed, BBS view with hidden terms and range proofs |
@@ -53,8 +53,11 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 | `tee-attestation:v1` | `TeeAttestation::nitro`, `TeeAttestation::confidential_space` | Same as the V5 receipt method | Hidden, enclave journal and attestation, default graph only |
 
 `DisclosedReevaluation`, `TeeAttestation` and `ZkVm` default to `eddsa-rdfc-2022`.
-Use `.with_suite(suite)` on each adapter to select another V5 suite. Both TEE
-constructors return `Outcome<TeeAttestation>`. The prover attaches an `Enclave`
+Use `.with_suite(suite)` on each adapter to select another V5 suite. For
+zkVM execution, BBS pairing checks require the larger session limit selected
+by the host's `authenticated_rdf::session_limit(VmSuite::Bbs2023)`.
+
+Both TEE constructors return `Outcome<TeeAttestation>`. The prover attaches an `Enclave`
 with `.with_enclave(...)`. The verifier needs only the platform policy. The
 entry's `verificationKey` pins the accepted PCR0 or Confidential Space image digests.
 
@@ -69,7 +72,7 @@ and `sparq-vcq-disclosed` consume no challenges.
 For ML-DSA-44, use `sign_mldsa44`, `Wallet::mldsa44` and the issuer's
 `Key::MlDsa44`. Choose `VmSuite::Mldsa44Rdfc2024` for the authenticated guest.
 The guest verifies signatures in hidden mode and journals the suite identifier.
-The holder is a bearer. The proof uses a succinct STARK without a wrapper.
+The holder is a bearer. The receipt helper requests a succinct STARK without a wrapper.
 
 Use `Key::Es256` with a compressed P-256 public key for
 [VC-JOSE-COSE](https://www.w3.org/TR/vc-jose-cose/) compact JWS. Import with
@@ -80,14 +83,21 @@ header containing only `typ` (`vc+jwt`), `alg` (`ES256`) and an authorized IRI
 `kid`, and the expanded issuer. Use the VC v2 context alone in an array,
 absolute IRIs for additional properties and safe integer JSON numbers. The
 offline loader names unsupported contexts on import. The profile excludes
-`aud` and `nbf` and checks `iss` when present. V5 does not check credential
-validity against a clock.
+`aud` and `nbf`, checks `iss` when present and rejects `typ: application/vc+jwt`.
+It type-checks `iat` without mapping it to RDF. A signed `exp` in whole Unix
+seconds maps to the credential's `validUntil` as a UTC `xsd:dateTime`. If
+the payload supplies both, they must denote the same instant. Equivalent
+offsets yield one UTC statement. Use a SPARQL filter to compare expiry with
+a chosen instant. V5 does not check credential validity against a clock.
 
 For standalone V5 calls use `wallet.private_credentials(suite)?` for the TEE
 or guest and `wallet.disclosed_credentials(suite, &request.digest()?)?` for public evidence.
 The latter derives all available statements from the same `selective` or `bbs`
 wallet entries as the selective adapters. Only the holder and private evaluator
 receive base proofs. For BBS the public verifier requires zero hidden messages.
+ECDSA SD and BBS base proofs require exactly `mandatoryPointers == ["/issuer"]`
+for private evaluation and holder derivation. Public verification checks
+the signed mandatory statements by index and can accept other mandatory sets.
 
 Each declaration pins one suite. The verifier can offer the same IRI for
 several suites. The local JSON presentation identifies the selected pair with

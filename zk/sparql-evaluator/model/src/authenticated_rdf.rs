@@ -17,8 +17,11 @@
 //! signed credentials and a salt. There is no separately supplied query dataset.
 //! For compact JWS the relation verifies the original protected and payload segments
 //! under the pinned `kid` before expanding the payload with the bundled VC v2 context.
-//! For the two selective suites it checks the base proof on private input and a
-//! derived proof on public input. ECDSA-SD allows only positive ASK witnesses
+//! An integer `exp` supplies the credential's UTC `validUntil`. The relation
+//! type-checks `iat` without adding it to the graph.
+//! For the two selective suites it checks a base proof with `["/issuer"]`
+//! mandatory pointers on private input and a derived proof with signed mandatory
+//! statements on public input. ECDSA-SD allows only positive ASK witnesses
 //! because the optional statement count is unsigned.
 //!
 //! For RDFC inputs [`evaluate`] and [`dataset_commitment`] perform these steps.
@@ -144,20 +147,22 @@ const MLDSA_IRI_BYTES: usize = 4096;
 const MLDSA_CONFIG_BYTES: usize = 8192;
 /// Upper bound on one tagged proof with a signature per statement and label map.
 pub const MAX_SD_PROOF_BYTES: usize = 16_384;
-/// Raw byte ceiling of the V5 guest's serialized witness, checked before decoding.
-///
-/// The pinned SDK encoding packs each string into words behind a length word and
-/// spends one word per `u8` element of a key, signature, anchor, nonce or salt.
-/// The terms cover the V3 query, all credential source bytes, a full table (two
-/// IRIs and a length word plus an ML-DSA-44 key per entry) and four maximal selective proofs. The fixed margin
-/// covers lengths, enum tags, V3 policy scalars, anchor, nonce, salt and padding.
-/// No valid V5 witness reaches this bound. The V5 guest image embeds it, so
-/// changing it changes that image ID; the exact guest never compiles it.
-pub const MAX_WITNESS_BYTES: usize = crate::MAX_QUERY_BYTES
-    + MAX_TOTAL_BYTES
-    + MAX_AUTHORIZED_KEYS * (2 * MLDSA_IRI_BYTES + (1 + mldsa::KEY_BYTES) * 4)
-    + MAX_CREDENTIALS * MAX_SD_PROOF_BYTES * 4
-    + 4_096;
+/// Standard V5 wire ceiling, sized for ML-DSA-44. The VCQ parameter digest
+/// binds this value for both Ed25519 and ML-DSA-44 RDFC.
+pub const MAX_WITNESS_BYTES: usize =
+    wire_capacity(Cryptosuite::Mldsa44Rdfc2024, mldsa::SIGNATURE_BYTES);
+/// Selective suites can carry four tagged proofs. BBS has the larger issuer key.
+pub const MAX_SD_WITNESS_BYTES: usize = wire_capacity(Cryptosuite::Bbs2023, MAX_SD_PROOF_BYTES);
+
+// The SDK packs strings but uses one word per key or signature byte. The
+// fixed margin covers length words, tags, policy, anchor, nonce, salt and padding.
+const fn wire_capacity(suite: Cryptosuite, proof_bytes: usize) -> usize {
+    crate::MAX_QUERY_BYTES
+        + MAX_TOTAL_BYTES
+        + MAX_AUTHORIZED_KEYS * (2 * suite.iri_bytes() + (1 + suite.key_bytes()) * 4)
+        + MAX_CREDENTIALS * proof_bytes * 4
+        + 4_096
+}
 
 // Per-input RDFC-1.0 limits. Input and output allow re-serialization escapes and
 // canonical labels; exceeding them rejects and never truncates. HNDQ and
@@ -436,6 +441,14 @@ impl Cryptosuite {
             Self::EcdsaRdfc2019 | Self::EcdsaSd2023 | Self::VcJwtEs256 => 33,
             Self::Bbs2023 => 96,
             Self::EddsaRdfc2022 | Self::EddsaSha256Merkle2026 => 32,
+        }
+    }
+
+    /// Maximum encoded size of the entire V5 witness for this suite.
+    pub const fn max_witness_bytes(self) -> usize {
+        match self {
+            Self::EcdsaSd2023 | Self::Bbs2023 => MAX_SD_WITNESS_BYTES,
+            _ => MAX_WITNESS_BYTES,
         }
     }
 

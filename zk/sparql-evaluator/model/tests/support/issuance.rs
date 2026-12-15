@@ -33,15 +33,19 @@ fn witness(
 
 // VC-JOSE-COSE examples omit the protected typ required here. Use an
 // independently serialized header and a VC v2 object with an issuer object.
-fn compact() -> Witness {
+pub fn compact(typ: &str, claims: serde_json::Value) -> Witness {
     let key = SigningKey::from_slice(&[7; 32]).unwrap();
-    let payload = r#"{
+    let mut payload = serde_json::json!({
         "@context":["https://www.w3.org/ns/credentials/v2"],
         "issuer":{"id":"urn:authority"}, "type":"VerifiableCredential",
         "credentialSubject":{"id":"urn:subject","name":"Alex"}
-    }"#;
-    let header = r#"{ "kid":"urn:key","alg":"ES256","typ":"vc+jwt"}"#;
-    let document = B64.encode(payload);
+    });
+    payload
+        .as_object_mut()
+        .unwrap()
+        .extend(claims.as_object().unwrap().clone());
+    let header = format!(r#"{{ "kid":"urn:key","alg":"ES256","typ":"{typ}"}}"#);
+    let document = B64.encode(payload.to_string());
     let proof_config = B64.encode(header);
     let signature: Signature = key.sign(format!("{proof_config}.{document}").as_bytes());
     witness(
@@ -60,10 +64,17 @@ fn compact() -> Witness {
     )
 }
 
+pub const EXPIRY_QUERY: &str = r#"ASK {
+    ?c <https://www.w3.org/2018/credentials#validUntil> ?end .
+    FILTER (?end > "2029-12-31T23:59:59Z"^^<http://www.w3.org/2001/XMLSchema#dateTime>)
+}"#;
+
 // Reuse the published vc-di-ecdsa and vc-di-bbs examples and their original
 // base proof bytes from the answer adapter's vector corpus.
 pub fn cases() -> Vec<Witness> {
-    let mut cases = vec![compact()];
+    let mut jwt = compact("vc+jwt", serde_json::json!({"exp": 1_893_456_000}));
+    jwt.request.query = EXPIRY_QUERY.into();
+    let mut cases = vec![jwt];
     let vectors: Vec<serde_json::Value> = serde_json::from_str(include_str!(
         "../../../../../proof-methods/answers/tests/w3c.json"
     ))

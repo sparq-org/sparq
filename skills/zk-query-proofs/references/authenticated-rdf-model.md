@@ -44,15 +44,27 @@ dataset. `authenticated_rdf::check_rdf_sizes` checks the count and standard
 byte and statement bounds (`MAX_*` constants) before parsing selective
 disclosures. V5 uses the same checks with `Cryptosuite::config_bytes()` for
 the proof configuration limit. Each suite checks its own proof bytes.
-`MAX_WITNESS_BYTES` is the separate V5 guest's raw input bound over the SDK
-encoding of a whole witness; the model's own checks never read it.
+`Cryptosuite::max_witness_bytes()` bounds the SDK encoding of a whole witness
+in the V5 guest. Only ECDSA SD and BBS use `MAX_SD_WITNESS_BYTES`. All other
+suites use `MAX_WITNESS_BYTES`. The model also checks the total expanded
+document statements against `MAX_TOTAL_QUADS` before building the query dataset.
 
 For compact JWS import with `verify_vc_jwt(compact, &policy)`. Store the
 untouched base64url header in `proof_config`, the encoded payload in `document`
 and the raw ES256 bytes in `signature`. The policy digest includes the fixed
-VC v2 context. Private evaluation repeats signature and JSON-LD checks.
+[VC v2 context](../../../zk/sparql-evaluator/model/contexts/credentials-v2.jsonld).
+Private evaluation repeats signature and JSON-LD checks. The protected `typ`
+must be `vc+jwt`. The profile rejects `application/vc+jwt`, `aud` and `nbf`.
+It type-checks `iat` without mapping it. Integer `exp` values are Unix seconds.
+The model checks every expanded `validUntil` on the credential against that
+instant and emits one UTC `xsd:dateTime` before canonicalization. An offset
+denoting the same instant is accepted. A missing timezone or a different
+instant causes refusal. The query can test expiry against an explicit cutoff.
+
 For ECDSA SD and BBS, `signature` holds the tagged base CBOR in `evaluate`
-or a derived proof in `evaluate_disclosed`. See the
+or a derived proof in `evaluate_disclosed`. Base proofs require exactly
+`mandatoryPointers == ["/issuer"]`. Derived proofs identify the signed
+mandatory statements by index. See the
 [issuance comparison](../../../proof-methods/README.md#one-driving-licence-across-issuance-methods)
 for result coverage. `disclosed_documents` returns the commitment and verified
 graphs in V5 commitment order (sorted by document hash). Use

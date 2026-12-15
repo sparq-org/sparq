@@ -55,8 +55,9 @@ Direct execution observed each image rejecting the other's input.
 `methods/build.rs` reruns when any image source input changes. For both images
 that is the root manifest, `sparq-canon`, `sparq-core`, `sparq-engine`,
 `sparq-substrate`, `vendor/spargebra`, the four patched SDK crates, the model
-and the exact guest workspace. With the feature it also watches
-`methods/guest-authrdf` and the shared [P-256](../../../crates/sparq-vc/src/ecdsa.rs)
+and the exact guest workspace. The model includes the pinned VC v2 context.
+With the feature it also watches `methods/guest-authrdf`, `sparq-zkrdf`
+and the shared [P-256](../../../crates/sparq-vc/src/ecdsa.rs)
 and [ML-DSA-44](../../../crates/sparq-vc/src/mldsa.rs) verifiers. Rebuild and
 review the V5 pin when any of these inputs change.
 
@@ -69,11 +70,12 @@ belongs to `6bf6314a`. Use the lock and image pin for the revision being tested.
 
 ## Guest
 
-The guest reads at most `authenticated_rdf::MAX_WITNESS_BYTES` raw bytes, a
-bound derived from the model's V5 constants, before any typed deserialization.
+Before typed deserialization the guest bounds the raw input by the larger of
+`MAX_WITNESS_BYTES` and `MAX_SD_WITNESS_BYTES`.
 It requires word-aligned input whose first word is `authenticated_rdf::VERSION`
 (5), so V1–V3 inputs abort. It then deserializes one
-`authenticated_rdf::Witness` and requires the SDK re-encoding to equal the input
+`authenticated_rdf::Witness`, checks `Cryptosuite::max_witness_bytes()` for
+the decoded policy and requires the SDK re-encoding to equal the input
 exactly. Trailing words, nonzero string padding and narrowing aliases therefore
 abort. It runs `authenticated_rdf::evaluate` and commits its `Journal`. Any
 rejection aborts with `bounded authenticated-RDF relation rejected`, and no
@@ -312,7 +314,7 @@ other issuer and method appear nowhere in the signed inputs.
   - wrong or differently salted anchors, zero salt, no credentials and a
     duplicate credential;
   - a V3 version word, trailing, truncated, padded, narrowed, unframed input,
-    input one word above `MAX_WITNESS_BYTES`, and a complete V3 witness.
+    input one word above the raw input ceiling, and a complete V3 witness.
 
   The corruptions first assert the SDK layout they rely on: version word, query
   length and zero-padded packing, and the salt as the final 32 words. The exact

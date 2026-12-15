@@ -309,7 +309,7 @@ fn actual_authrdf_guest_rejects_noncanonical_and_foreign_wire_forms() {
     invalid.push(("truncated".into(), truncated));
     // One word past the raw bound; the guest must refuse it before decoding.
     let mut oversized = bytes(&original);
-    oversized.resize(auth::MAX_WITNESS_BYTES + 4, 0);
+    oversized.resize(auth::MAX_WITNESS_BYTES.max(auth::MAX_SD_WITNESS_BYTES) + 4, 0);
     invalid.push(("oversized".into(), oversized));
     for short in [Vec::new(), vec![5], vec![5, 0, 0], vec![5, 0, 0, 0, 0]] {
         invalid.push((format!("unframed_{}_bytes", short.len()), short));

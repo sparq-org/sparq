@@ -2,14 +2,16 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use json_event_parser::{JsonEvent, SliceJsonParser};
+use oxrdf::{GraphName, Literal, NamedNodeRef, vocab::xsd};
 use p256::ecdsa::{Signature, signature::Verifier};
 use serde_json::Value;
+use sparq_core::{civil::format_utc, temporal::ExactTimeline};
 use std::collections::BTreeSet;
 
 const CONTEXT: &str = "https://www.w3.org/ns/credentials/v2";
-pub(super) const V2: &[u8] = include_bytes!(
-    "../../../../../crates/sparq-vc/tests/api-fixtures/contexts/credentials-v2.jsonld"
-);
+pub(super) const V2: &[u8] = include_bytes!("../../contexts/credentials-v2.jsonld");
+const VALID_UNTIL: NamedNodeRef<'_> =
+    NamedNodeRef::new_unchecked("https://www.w3.org/2018/credentials#validUntil");
 const INVALID: &str = "invalid vc+jwt ES256 credential";
 
 #[derive(Deserialize)]
@@ -132,6 +134,34 @@ fn prepare(value: &mut Value, root: bool, next: &mut usize) -> Result<usize, Str
     }
 }
 
+// Check the expanded predicate so an absolute IRI or a second spelling cannot
+// bypass the comparison. Commit a single UTC value on the credential itself.
+fn map_expiry(input: &mut Vec<Quad>, root: NamedOrBlankNode, exp: i64) -> Result<(), &'static str> {
+    let utc = format_utc(exp);
+    let expiry = ExactTimeline::parse_datetime(&utc).ok_or(INVALID)?;
+    let valid_until = |q: &Quad| q.subject == root && q.predicate == VALID_UNTIL;
+    for q in input.iter().filter(|q| valid_until(q)) {
+        if !matches!(&q.object, Term::Literal(lit)
+            if lit.datatype() == xsd::DATE_TIME
+                && ExactTimeline::parse_datetime(lit.value())
+                    .and_then(|date| date.compare(expiry)) == Some(std::cmp::Ordering::Equal))
+        {
+            return Err("vc+jwt exp and validUntil must denote the same instant");
+        }
+    }
+    input.retain(|q| !valid_until(q));
+    if input.len() >= MAX_DOCUMENT_QUADS {
+        return Err("vc+jwt expiry exceeds document statement capacity");
+    }
+    input.push(Quad::new(
+        root,
+        VALID_UNTIL,
+        Literal::new_typed_literal(utc, xsd::DATE_TIME),
+        GraphName::DefaultGraph,
+    ));
+    Ok(())
+}
+
 fn expand(bytes: &[u8], issuer: &str) -> Result<CanonicalInput, String> {
     check_json(bytes)?;
     let mut payload: Value = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
@@ -140,12 +170,14 @@ fn expand(bytes: &[u8], issuer: &str) -> Result<CanonicalInput, String> {
         || obj.contains_key("nbf")
         || obj.contains_key("aud")
         || obj.remove("iss").is_some_and(|iss| iss != issuer)
-        || ["iat", "exp"]
-            .iter()
-            .any(|k| obj.remove(*k).is_some_and(|v| !v.is_i64()))
+        || obj.remove("iat").is_some_and(|v| !v.is_i64())
     {
         return Err(INVALID.into());
     }
+    let exp = obj
+        .remove("exp")
+        .map(|v| v.as_i64().ok_or(INVALID))
+        .transpose()?;
     let expected = prepare(&mut payload, true, &mut 0)?;
     let json = serde_json::to_vec(&payload).map_err(|_| INVALID)?;
     let parser = oxjsonld::JsonLdParser::new()
@@ -170,17 +202,18 @@ fn expand(bytes: &[u8], issuer: &str) -> Result<CanonicalInput, String> {
     if input.len() != expected {
         return Err("lossy vc+jwt JSON-LD expansion".into());
     }
-    let document =
-        canonical_quads(input, MAX_DOCUMENT_QUADS, Cryptosuite::VcJwtEs256).map_err(|e| e.0)?;
-    let (root, _) = check_document(&document.quads, issuer).map_err(|e| e.0)?;
-    if !document.quads.iter().any(|q| {
+    let (root, _) = check_document(&input, issuer).map_err(|e| e.0)?;
+    if !input.iter().any(|q| {
         q.subject == root
             && q.predicate.as_str() == "https://www.w3.org/2018/credentials#credentialSubject"
             && matches!(q.object, Term::NamedNode(_) | Term::BlankNode(_))
     }) {
         return Err("missing vc+jwt credential subject".into());
     }
-    Ok(document)
+    if let Some(exp) = exp {
+        map_expiry(&mut input, root, exp)?;
+    }
+    canonical_quads(input, MAX_DOCUMENT_QUADS, Cryptosuite::VcJwtEs256).map_err(|e| e.0.into())
 }
 
 pub(super) fn verify(

@@ -18,6 +18,9 @@ cargo run --locked --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers 
 
 Run `proof-methods/bench-issuance.sh` for the
 [licence comparison](../../proof-methods/README.md#one-driving-licence-across-issuance-methods).
+The zkVM comparison has executor checks for all seven shared V5 suites.
+No receipt has been produced for this comparison. The host selects a larger
+session limit for BBS pairing checks with `authenticated_rdf::session_limit`.
 Set `SPARQ_RECEIPT_HELPER` for real receipts (unset by default) and
 `SPARQ_GUEST_PIN` for a reviewed pin (default local fixture). `SPARQ_CRS`
 defaults to the temporary directory's `sparq_noir_query_crs`. `SKIP_CIRCUIT=1`
@@ -111,6 +114,11 @@ evidence hooks on the trait alone do not implement the protocol checks.
   Offer `FullDisclosureVcJwt`. Use an array with only the VC v2 context and
   absolute IRIs for custom properties. The protected header carries `typ`
   equal to `vc+jwt`, `alg` equal to `ES256` and an authorized IRI `kid`.
+  The profile rejects `typ: application/vc+jwt`, `aud` and `nbf`. It type-checks
+  `iat` without mapping it to RDF. A signed integer `exp` in Unix seconds
+  yields a UTC `xsd:dateTime` on the credential's `validUntil` predicate.
+  An existing `validUntil` must denote that same instant. Use a FILTER to
+  test expiry against a chosen instant. V5 performs no clock check.
 - Offer `FullDisclosureEcdsaSd` or `FullDisclosureBbs` with the same base
   credentials as the selective adapters. Select `VmSuite::EcdsaSd2023` or
   `VmSuite::Bbs2023` for V5. The TEE and receipt adapters read private base
@@ -166,9 +174,10 @@ evidence hooks on the trait alone do not implement the protocol checks.
 - Both adapters compute the proof map using Appendix A identifiers for the
   disclosed graph. Pass the disclosed triples directly to the verifier. It
   recomputes the identifiers independently of the document's blank-node labels.
-- Both selective suites issue and derive with `/issuer`. Nested issuer blank
+- Both selective suites require `mandatoryPointers == ["/issuer"]` for issuance,
+  derivation and private base proof verification. Nested issuer blank
   nodes are mandatory. Use a tree with no shared property-bearing nodes and
-  only leaf IRIs below the issuer. Verification uses the issuer-authenticated
+  only leaf IRIs below the issuer. Public verification uses the issuer-authenticated
   mandatory indexes, which can include other statements.
 - `ZkRdf` requires its own BBS term slots by construction and reads `Wallet::zkrdf`. Use [`sparq_zkrdf::issue`](../zkrdf/SKILL.md)
   for ground N-Triples. Pin each issuer's validated G2 key with `Key::Bbs`,

@@ -78,9 +78,8 @@ const SOURCES: [&str; 12] = [
 ];
 
 /// V5 also compiles the shared signature verifiers directly.
-const AUTHRDF_SOURCES: [&str; 5] = [
+const AUTHRDF_SOURCES: [&str; 4] = [
     "zk/sparql-evaluator/methods/guest-authrdf",
-    "crates/sparq-vc/tests/api-fixtures/contexts/credentials-v2.jsonld",
     "crates/sparq-zkrdf",
     "crates/sparq-vc/src/ecdsa.rs",
     "crates/sparq-vc/src/mldsa.rs",

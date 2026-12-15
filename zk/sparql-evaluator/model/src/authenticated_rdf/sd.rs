@@ -405,7 +405,9 @@ pub(super) fn verify(
 
 pub fn hmac_key<'a>(hmac: &'a Cbor, required: &Cbor) -> Outcome<&'a [u8]> {
     if required != &pointers() {
-        return Err(INVALID);
+        return Err(Rejected(
+            r#"selective disclosure base proofs require mandatoryPointers == ["/issuer"]"#,
+        ));
     }
     hmac.as_bytes()
         .filter(|k| k.len() == 32)

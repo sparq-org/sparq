@@ -304,7 +304,7 @@ fn parameter_digest_at(policy: &Policy, phase: Phase) -> Result<[u8; 32], Protoc
         auth::MAX_DOCUMENT_QUADS,
         auth::MAX_PROOF_CONFIG_QUADS,
         auth::MAX_TOTAL_QUADS,
-        auth::MAX_WITNESS_BYTES,
+        policy.cryptosuite.max_witness_bytes(),
     ] {
         hash.update((bound as u64).to_be_bytes());
     }
@@ -323,7 +323,7 @@ fn parameter_digest_at(policy: &Policy, phase: Phase) -> Result<[u8; 32], Protoc
 /// `MAX_CREDENTIALS`, `MAX_AUTHORIZED_KEYS`, the suite IRI limit,
 /// `MAX_DOCUMENT_BYTES`, the suite proof configuration limit, `MAX_TOTAL_BYTES`,
 /// `MAX_DOCUMENT_QUADS`, `MAX_PROOF_CONFIG_QUADS`, `MAX_TOTAL_QUADS` and
-/// `MAX_WITNESS_BYTES`; and last, as big-endian `u32`, the released-row and
+/// the suite's encoded witness ceiling, then as big-endian `u32` the released-row and
 /// presentation-byte ceilings.
 ///
 /// # Errors
