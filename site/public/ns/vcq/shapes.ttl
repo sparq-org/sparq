@@ -14,6 +14,9 @@
 # A request conforms to vcqsh:QueryRequestShape (checked by step 3 of Validate Query Request) and
 # to vcqsh:IssuerPolicyShape (checked by step 5): the whole of each trust requirement, through
 # vcqsh:TrustRequirementShape, and VCQ-REQ-7 to VCQ-REQ-9 and VCQ-ISS-3.
+# For a request, validate the RDF of a copy without its top-level `id` (specification section
+# sec-shapes): its root is then a blank node, also where the request's `id` names a Multikey,
+# and every Multikey keeps its `id`. The request digest is computed from the request as received.
 # For a presentation, validate the union of its graphs except the result graph: the proof node
 # lives in the named graph that sec:proof links. The value of resultGraph is exempt and is not
 # shaped.
@@ -33,8 +36,9 @@ PREFIX spec: <https://sparq.jeswr.org/specs/zksparql-answers/#>
 vcqsh:QueryRequestShape a sh:NodeShape ;
   sh:targetClass vcq:QueryRequest ;
   rdfs:isDefinedBy spec:sec-request ;
-  sh:nodeKind sh:BlankNodeOrIRI ;          # without `id` the root is a blank node; an `id` is an
-                                           # absolute IRI (VCQ-DOC-13, checked on the JSON)
+  sh:nodeKind sh:BlankNodeOrIRI ;          # the shapes see a copy without the top-level `id`
+                                           # (sec-shapes); an `id` is an absolute IRI
+                                           # (VCQ-DOC-13, checked on the JSON)
   sh:closed true ;
   sh:property
     [ sh:path rdf:type ; sh:minCount 1 ; sh:maxCount 1 ; sh:hasValue vcq:QueryRequest ;

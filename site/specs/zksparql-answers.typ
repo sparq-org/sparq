@@ -329,6 +329,7 @@ Prefixes:
   table.header[Prefix][Namespace IRI],
   [`vcq:`], [`https://w3id.org/sparq/vcq#`],
   [`vcqsh:`], [`https://w3id.org/sparq/vcq/shapes#`],
+  [`sh:`], [`http://www.w3.org/ns/shacl#`],
   [`cred:`], [`https://www.w3.org/2018/credentials#`],
   [`sec:`], [`https://w3id.org/security#`],
   [`status:`], [`https://www.w3.org/ns/credentials/status#`],
@@ -915,7 +916,6 @@ graphs and the issuer graph. A method that omits the issuer graph #strong[MUST] 
 triples, each object using exactly the code points of the issuer record's IRI.
 
 In the merge a `cred:issuer` triple and a claim can come from different credentials.
-Example 1 relates a claim to its issuer through `?licence`.
 
 #rid("VCQ-DAT-4") For an exact answer the method #strong[MUST] use whole graphs,
 including triples outside the pattern matches. It #strong[MAY] read fewer quads if the
@@ -938,9 +938,8 @@ check is available.
 #cite("ZK-MERKLE-CRYPTOSUITE"), on salt-independent content values, and
 #link("../zksparql-disclosure-methods/#sec-disc-order")[DISC-12] and
 #link("../zksparql-zkrdf-method/#sec-zkrdf-dataset")[ZKRDF-32], which allow one BBS credential
-per issuer. For `ecdsa-sd-2023`, the issuer generates a public key for each base proof.
-DISC-12 compares these proof-scoped public keys, which assumes that each issuer creates one
-base proof per credential graph.]
+per issuer. For `ecdsa-sd-2023`, DISC-12 compares the public keys that the issuer
+generates for each base proof, which assumes one base proof per credential graph.]
 
 A #dfn[view dataset] $V$ is Definition 1 applied to secured views. A dataset $D'$
 #dfn[contains] $V$ under $sigma$ when the following hold.
@@ -1035,9 +1034,6 @@ whose operands `=` compares by value, or an intermediate result beyond a declare
 on credentials, when some evaluation of the query gives the result and every such
 evaluation meets a listed case, or when every evaluation of the query meets one. Otherwise, when
 no evaluation gives the result, `Prove` fails with another error.
-
-#note[For example, `"01"^^xsd:integer IN (1)` succeeds by numeric value, while
-`DISTINCT` keeps the two literals apart as distinct RDF terms.]
 
 == Issuer authentication <sec-issuer-auth>
 
@@ -1497,9 +1493,8 @@ Steps 3 and 4 of @sec-alg-create fix which pairs of entry and signature mode are
 indistinguishable to a party that knows the request, the result and the public data: the
 keys that the request lists, the issuance profiles and the credential schemas. That depends
 on the concrete presentation and on what the method declares that it exposes
-(#rref("VCQ-MTH-5")). Two choices can be incomparable, as when one shows a
-credential's issuer and the other its creation time. The holder's policy then chooses among
-the choices that no other choice improves on.
+(#rref("VCQ-MTH-5")). When two choices are incomparable, the holder's policy chooses among
+those that no other choice improves on.
 
 The choice is itself observable. Where it depends on a value of a credential, the method that
 the presentation names can reveal a predicate of that value, even when the result does not.
@@ -1778,9 +1773,11 @@ Inputs: `request`; `policy`; `presentation`. Output: the records ordered by inde
   `revealedSignature` is absent, and return the empty sequence.
 + If `revealedSignature` is absent, return the empty sequence. If one of its $m$ records, or
   a Multikey object in one, has a member outside its closed shape (#rref("VCQ-DOC-13")),
-  raise `MALFORMED_PRESENTATION_ERROR`. Require of each record and each Multikey object in
-  it the rest of #rref("VCQ-DOC-13"), #rref("VCQ-PRE-5") and, when `policy` is _open_,
-  #rref("VCQ-PRE-6")\; values of `credentialIndex` from 0 to $m - 1$, each once\; pairwise
+  raise `MALFORMED_PRESENTATION_ERROR`. Require of each record conformance to
+  `vcqsh:RevealedSignatureRecordShape`\; of each record and each Multikey object in it the
+  rest of #rref("VCQ-DOC-13") and the members, kinds and spellings of #rref("VCQ-PRE-5")
+  and, when `policy` is _open_, of #rref("VCQ-PRE-6"), including the term `Multikey`\;
+  values of `credentialIndex` from 0 to $m - 1$, each once\; pairwise
   different `signedMessage` values\; and, when `policy` is _open_, one key and one issuer
   for each `verificationMethod.id`. Order the records by index.
 + For each record:
@@ -1877,9 +1874,8 @@ Store failure or an unconfirmed outcome raises `CHALLENGE_STORE_ERROR`. The serv
 then holds. The store #strong[MAY] drop a challenge once its clock passes the
 associated `validUntil`.
 
-#note[The verifier application can run the document conformance check of
-#cite("VC-DATA-MODEL-2.0") §7.1 on the returned document. Its outcome leaves
-the challenge store unchanged.]
+#note[A document conformance check of #cite("VC-DATA-MODEL-2.0") §7.1 by the verifier
+application leaves the challenge store unchanged.]
 
 == Processing errors <sec-errors>
 
@@ -1999,9 +1995,10 @@ method, which finds one in about $sqrt(n)$ operations in a group of prime order 
 Shor's
 algorithm #cite("SHOR") computes discrete logarithms in every group named below, so a premise
 that rests on one has no quantum guarantee. A #dfn[pairing] maps two source groups into a
-target group, linearly in each input. Under the $q$-#dfn[strong Diffie–Hellman] assumption,
-given group elements with exponents $a, a^2, ..., a^q$ for a secret $a$, finding a $c$ and
-the element with exponent $1\/(a+c)$ is infeasible (#cite("KZG"), Definition 3).
+target group, linearly in each input, and is #dfn[symmetric] when they are equal. Under the
+$q$-#dfn[strong Diffie–Hellman] assumption for a symmetric pairing, given elements of its
+source group with exponents $a, a^2, ..., a^q$ for a secret $a$, finding a
+$c$ and the element with exponent $1\/(a+c)$ is infeasible (#cite("KZG"), Definition 3).
 
 / #prem("CR-SHA256"): Collision resistance of SHA-256 #cite("FIPS180-4"): about $2^128$
   classical evaluations, about $2^85$ quantum queries with quantum memory of that order.
@@ -2049,18 +2046,20 @@ the element with exponent $1\/(a+c)$ is infeasible (#cite("KZG"), Definition 3).
   by generic search, less in the target group of the pairing by number field sieve
   variants #cite("BD-2019")\; #cite("CFRG-PAIRING") estimates about $2^126$ for BLS12-381.
   #cite("TESSARO-ZHU-2023") (Theorem 1) proves EUF-CMA of BBS for a fixed message count,
-  sampled generators and a uniform signature exponent under its two-group $q$-strong
+  sampled generators and a uniformly sampled signature scalar $e$ under its two-group $q$-strong
   Diffie–Hellman assumption (Figure 2), $q$ the maximum number of signing queries: given
   $g_1, g_1^a, ..., g_1^(a^q), g_2, g_2^a$, for generators $g_1$, $g_2$ of the two source
-  groups, finding $c != -a$ and $g_1^(1\/(a+c))$ is infeasible. For #cite("CFRG-BBS"), which
-  hashes to that exponent, EUF-CMA is assumed.
+  groups, finding $c != -a$ and $g_1^(1\/(a+c))$ is infeasible. CoreSign in
+  #cite("CFRG-BBS") derives $e$ by hashing. EUF-CMA for that scheme is assumed.
 / #prem("DL-BN254"): Discrete logarithms in the groups of BN254: about $2^127$ classical by
   generic search, less in the target group, as #cite("BD-2019") estimates for other BN
-  curves. Two further hypotheses over BN254: the $t$-strong Diffie–Hellman assumption, $t$
-  the degree bound, under which Kate–Zaverucha–Goldberg (KZG) polynomial commitments bind
-  (#cite("KZG"), Theorem 1), and the #dfn[generic bilinear group model], the generic group
-  model with the pairing, in which #cite("GROTH16") proves Groth16 knowledge sound (Theorem
-  2). KS that rests on either has no quantum guarantee.
+  curves. Kate–Zaverucha–Goldberg (KZG) polynomial commitments bind under the $t$-strong
+  Diffie–Hellman assumption for a symmetric pairing, $t$ the degree bound (#cite("KZG"),
+  Theorem 1). For BN254, whose KZG parameters also give $g_2^a$ as in DL-BLS12, binding under
+  the two-group challenge of DL-BLS12 with $q = t$ is assumed. Groth16 rests on the
+  #dfn[generic bilinear group model], the generic group model with the pairing, in which
+  #cite("GROTH16") proves Groth16 knowledge sound (Theorem 2). KS that rests on either has no
+  quantum guarantee.
 / #prem("MLD"): EUF-CMA of ML-DSA-44 against both adversaries, the design target of its
   security category 2 #cite("FIPS204").
 / #prem("ZK"): Zero knowledge, in the model that the proof system states: for every true
@@ -2201,7 +2200,7 @@ Each term of the vocabulary #strong[SHOULD] be dereferenceable to its descriptio
   table(columns: (auto, 1fr, auto), inset: 3pt,
     table.header([*Error type*], [*Raised by*], [*Side*]),
     [`RESOURCE_LIMIT_ERROR`], [Digest 1, 6, Validate 1, 4, Create 8 and Result 5], [H V],
-    [`MALFORMED_REQUEST_ERROR`], [Digest 1–5 and Validate 3], [H V],
+    [`MALFORMED_REQUEST_ERROR`], [Digest 1–5 and Validate 3, 5], [H V],
     [`INVALID_QUERY_ERROR`], [Validate 4], [H V],
     [`UNSUPPORTED_ISSUER_POLICY_ERROR`], [Validate 5], [H V],
     [`PROOF_METHOD_NOT_ADMITTED_ERROR`], [Admit 1, 2], [H V],
@@ -2218,7 +2217,7 @@ Each term of the vocabulary #strong[SHOULD] be dereferenceable to its descriptio
     [`CONSENT_REFUSED_ERROR`], [Create 11, 14], [H],
     [`PROOF_CREATION_ERROR`], [Create 8, 9, 12], [H],
     [`BACKEND_UNAVAILABLE_ERROR`], [Create 12 and Verify 13], [H V],
-    [`MALFORMED_PRESENTATION_ERROR`], [Verify 1, 3], [V],
+    [`MALFORMED_PRESENTATION_ERROR`], [Verify 1, 3 and Records 2], [V],
     [`PRESENTATION_SIZE_ERROR`], [Verify 2], [V],
     [`REQUEST_DIGEST_MISMATCH_ERROR`], [Verify 4], [V],
     [`VALIDITY_WINDOW_ERROR`], [Verify 5 and Accept 1], [V],
@@ -2401,13 +2400,18 @@ its issuer policy, which applies `vcqsh:TrustRequirementShape` to each trust req
 (`vcqsh:QueryAnswerPresentationShape`), its proof (`vcqsh:QueryAnswerProofShape`) and the
 objects inside them: the closed set of members of each kind of object, the number of values
 of each member, and their datatypes, node kinds and permitted values. The shapes are normative
-for this structure. Tables 1
-and 3 and the two tables below are generated from the shapes, with each property shape's
-`sh:description` as the description of its row. An `id` row describes the node identifier. An object conforms to a shape when
+for this structure. A #dfn[property shape] constrains the values reached from a node along a
+specified path (#cite("SHACL") §2.3). Tables 1 and 3 and the two tables below are generated
+from the shapes: each property shape gives a row, with its `sh:description` as the
+description, and an `id` row describes the node identifier. An object conforms to a shape when
 SHACL conformance checking (#cite("SHACL") §3.5) of its node against the shape, over the RDF
-of its document, returns true, and a document conforms when its top object does. A request
-meets the constraints of a row of Table 1 when conformance checking of its node against the
-property shape of that row returns true. The RDF of an answer presentation is here the union of its graphs except the
+of its document, returns true, and a document conforms when its top object does. The RDF of
+a query request is here that of a copy without its top-level `id`, so its top object is a
+blank node. The copy keeps every Multikey `id`, so that objects describing one key share a
+node. #rref("VCQ-DOC-13") applies to the request as received, and Compute Request Digest reads
+the whole request. A request meets the constraints of a property row of Table 1 when
+conformance checking of its node against the property shape of that row returns true. The
+RDF of an answer presentation is here the union of its graphs except the
 result graph. Table 1 gives the condition for `cryptosuite` in Level. Table 3 and the record
 table give presence conditions in Description. Verify Answer Presentation checks each property
 of Table 3 whose row names no other algorithm. A row of a Multikey bounds the values in each object that describes the key.

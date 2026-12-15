@@ -223,7 +223,7 @@ vcq:earliestCreated a rdf:Property ; rdfs:domain vcq:QueryRequest ; rdfs:range x
 vcq:RESOURCE_LIMIT_ERROR a vcq:ProcessingError ; rdfs:label "RESOURCE_LIMIT_ERROR" ;
   rdfs:comment "Raised by Digest 1, 6, Validate 1, 4, Create 8 and Result 5 (holder and verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
 vcq:MALFORMED_REQUEST_ERROR a vcq:ProcessingError ; rdfs:label "MALFORMED_REQUEST_ERROR" ;
-  rdfs:comment "Raised by Digest 1-5 and Validate 3 (holder and verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+  rdfs:comment "Raised by Digest 1-5 and Validate 3, 5 (holder and verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
 vcq:INVALID_QUERY_ERROR a vcq:ProcessingError ; rdfs:label "INVALID_QUERY_ERROR" ;
   rdfs:comment "Raised by Validate 4 (holder and verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
 vcq:UNSUPPORTED_ISSUER_POLICY_ERROR a vcq:ProcessingError ; rdfs:label "UNSUPPORTED_ISSUER_POLICY_ERROR" ;
@@ -257,7 +257,7 @@ vcq:PROOF_CREATION_ERROR a vcq:ProcessingError ; rdfs:label "PROOF_CREATION_ERRO
 vcq:BACKEND_UNAVAILABLE_ERROR a vcq:ProcessingError ; rdfs:label "BACKEND_UNAVAILABLE_ERROR" ;
   rdfs:comment "Raised by Create 12 and Verify 13 (holder and verifier); a retry can succeed."@en ; rdfs:isDefinedBy spec:sec-error-types .
 vcq:MALFORMED_PRESENTATION_ERROR a vcq:ProcessingError ; rdfs:label "MALFORMED_PRESENTATION_ERROR" ;
-  rdfs:comment "Raised by Verify 1, 3 (verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+  rdfs:comment "Raised by Verify 1, 3 and Records 2 (verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
 vcq:PRESENTATION_SIZE_ERROR a vcq:ProcessingError ; rdfs:label "PRESENTATION_SIZE_ERROR" ;
   rdfs:comment "Raised by Verify 2 (verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
 vcq:REQUEST_DIGEST_MISMATCH_ERROR a vcq:ProcessingError ; rdfs:label "REQUEST_DIGEST_MISMATCH_ERROR" ;

@@ -3,11 +3,11 @@
   "sources": {
     "shapes": {
       "path": "site/public/ns/vcq/shapes.ttl",
-      "sha256": "6baf40d96558ee5732bafd5f14413249291e20d2eb3d7bb64c96c9774c430438"
+      "sha256": "0bd24a3de64d6b06dc38295ad147d1c9d3ec39089e313cd7297c8314e7448bd7"
     },
     "vocabulary": {
       "path": "site/public/ns/vcq/vcq.ttl",
-      "sha256": "448afa63842bfe7d0757212a7e16c0d6f1e5206aef3989650c23fbd868f29008"
+      "sha256": "61a5336b6bfe30259a26d8a58586da5ca25deaa556641ffd70cb7f21b251e333"
     },
     "context": {
       "path": "site/public/ns/vcq/v1.jsonld",

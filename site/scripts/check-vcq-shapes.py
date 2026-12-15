@@ -22,7 +22,9 @@ Checks:
   4. every positive case conforms to shapes.ttl and every mutated copy does not; for requests,
      a fault that step 3 of Validate Query Request reports breaks vcqsh:QueryRequestShape, a
      fault inside a trust requirement breaks vcqsh:TrustRequirementShape alone (step 5), and a
-     fault of the issuer policy (step 5) breaks vcqsh:IssuerPolicyShape alone;
+     fault of the issuer policy (step 5) breaks vcqsh:IssuerPolicyShape alone. A request is
+     validated as a copy without its top-level `id` (section sec-shapes), so a request whose
+     `id` is the IRI of its Multikey conforms;
   5. the JSON-level rules of VCQ-DOC-13 that the shapes cannot see, read from the generated
      tables (site/specs/_generated/vcq-shapes.json): the JSON kind of each member, terms spelled
      as the tables show them, the members that each object itself must have (also each object
@@ -36,7 +38,14 @@ Checks:
      applies;
   6. the error that Validate Query Request returns for single faults of a request, with the
      order of its steps 3 and 5 (the query of step 4 is valid), equals the error type of the
-     baseline: MALFORMED_REQUEST_ERROR or UNSUPPORTED_ISSUER_POLICY_ERROR.
+     baseline: MALFORMED_REQUEST_ERROR or UNSUPPORTED_ISSUER_POLICY_ERROR;
+  7. the error that step 2 of Check Revealed Signature Records returns for single faults of the
+     records, from the received records alone: MALFORMED_PRESENTATION_ERROR for a member outside
+     a closed shape, REVEALED_SIGNATURE_ERROR for the shape, the rest of VCQ-DOC-13, the index
+     range against the received count, repeated messages and key or issuer disagreement. A
+     record dropped from a valid presentation, or replaced by a valid record of another
+     credential, passes step 2: the number of credentials and the correspondence of the records
+     with them are part of S1, which the method proof shows (Verify step 13).
 
 Usage: python3 site/scripts/check-vcq-shapes.py [--spec path/to/zksparql-answers.typ]
 With --spec, the fixtures are also compared with the ```json blocks of that source.
@@ -315,6 +324,12 @@ POSITIVE = {
         holderBinding={
             "issuer": ["https://licensing.example/", "https://licensing.example/"]
         },
+    ),
+    "derived: request whose id is the IRI of its Multikey": merged(
+        req, id=req["trustedIssuers"][0]["verificationMethod"][0]["id"]
+    ),
+    "derived: open-issuers request with an absolute HTTPS id": merged(
+        open_req, id="https://venue.example/requests/1"
     ),
 }
 
@@ -615,6 +630,17 @@ SH_TARGET = rdflib.URIRef("http://www.w3.org/ns/shacl#targetClass")
 SHAPES_NS = "https://w3id.org/sparq/vcq/shapes#"
 
 
+def shape_copy(doc):
+    """The document whose RDF the shapes check (section sec-shapes): for a query request, a copy
+    without its top-level `id`, so that its root is a blank node; every Multikey keeps its `id`.
+    The request digest and the JSON-level rules use the request as received."""
+    types = doc.get("type")
+    types = types if isinstance(types, list) else [types]
+    if "QueryAnswerPresentation" in types or "id" not in doc:
+        return doc
+    return {k: v for k, v in doc.items() if k != "id"}
+
+
 def conforms(doc, only=None):
     """Validate against all shapes, or with `only` against that one target shape alone.
 
@@ -634,7 +660,7 @@ def conforms(doc, only=None):
                 rdflib.URIRef(VCQ + "trustedIssuers"),
             ))
     conf, _, text = validate(
-        union(to_dataset(doc)),
+        union(to_dataset(shape_copy(doc))),
         shacl_graph=g,
         inference="none",
         allow_warnings=False,
@@ -648,6 +674,21 @@ for name, doc in POSITIVE.items():
         ok(f"shapes accept {name}")
     else:
         fail(f"shapes reject {name}:\n{text}")
+
+# The copy rule of sec-shapes is load-bearing: validated with its `id`, the request whose `id`
+# names its Multikey shares one node with the key, which then has two types and the key's
+# members, and vcqsh:QueryRequestShape rejects it.
+SAME_ID = "derived: request whose id is the IRI of its Multikey"
+kept, _, _ = validate(
+    union(to_dataset(POSITIVE[SAME_ID])),
+    shacl_graph=shapes,
+    inference="none",
+    allow_warnings=False,
+)
+if kept:
+    fail(f"shapes accept {SAME_ID} also with its id kept (the copy rule is untested)")
+else:
+    ok(f"with its id kept the shapes reject {SAME_ID}; the copy without it conforms")
 
 for name, doc in NEGATIVE.items():
     try:
@@ -873,6 +914,10 @@ JSON_POSITIVE = {
         merged(req, id="https://venue.example/requests/1"),
         None,
     ),
+    "request whose id is the IRI of its Multikey": (
+        merged(req, id=req["trustedIssuers"][0]["verificationMethod"][0]["id"]),
+        None,
+    ),
     "record with an IRI string under listed keys": (
         merged(
             open_pres,
@@ -1080,6 +1125,98 @@ for name, (doc, want) in SINGLE.items():
         fail(f"Validate Query Request returns {got} for {name}, the baseline {want}")
     else:
         ok(f"Validate Query Request: {name}: {got}")
+# Requests that the baseline accepts: Validate Query Request returns them.
+for name in (SAME_ID, "derived: open-issuers request with an absolute HTTPS id",
+             "Example 1 request (listed keys)",
+             "Example 3 request fragment in Example 1 (open issuers)",
+             "Example 4 request fragment in Example 1 (trust list, checks)"):
+    got = validate_error(POSITIVE[name])
+    if got is not None:
+        fail(f"Validate Query Request returns {got} for the valid {name}")
+    else:
+        ok(f"Validate Query Request accepts {name}")
+
+# ---- 7. error of Check Revealed Signature Records, step 2, for single faults ------------------------
+
+MALFORMED_P = "MALFORMED_PRESENTATION_ERROR"
+REVEALED = "REVEALED_SIGNATURE_ERROR"
+RECORD_MEMBERS = {r["member"] for r in TABLES["vcqsh:RevealedSignatureRecordShape"]["properties"]}
+MULTIKEY_MEMBERS = {r["member"] for r in TABLES["vcqsh:MultikeyShape"]["properties"]}
+
+
+def records_error(doc, request):
+    """Step 2 of Check Revealed Signature Records, from the m received records alone; None
+    when it passes. The number of credentials and the credential that each record describes
+    are part of S1 (Verify step 13), which this step cannot see."""
+    recs = doc.get("revealedSignature")
+    if recs is None:
+        return None
+    is_open = any(t.get("type") == "OpenIssuers" for t in request["trustedIssuers"])
+    for x in recs:
+        vm = x.get("verificationMethod")
+        if set(x) - RECORD_MEMBERS or isinstance(vm, dict) and set(vm) - MULTIKEY_MEMBERS:
+            return MALFORMED_P
+    if not shape_ok(doc, "QueryAnswerPresentationShape"):
+        return REVEALED  # vcqsh:RevealedSignatureRecordShape, through the presentation shape
+    for i, x in enumerate(recs):
+        if json_errors(x, "vcqsh:RevealedSignatureRecordShape", is_open, f"record[{i}]"):
+            return REVEALED  # the rest of VCQ-DOC-13, VCQ-PRE-5 and VCQ-PRE-6
+    if sorted(x["credentialIndex"] for x in recs) != list(range(len(recs))):
+        return REVEALED
+    if len({x["signedMessage"] for x in recs}) < len(recs):
+        return REVEALED
+    if is_open:
+        seen = {}
+        for x in recs:
+            vm = x["verificationMethod"]
+            val = (vm["publicKeyMultibase"], x["issuer"])
+            if seen.setdefault(vm["id"], val) != val:
+                return REVEALED
+    return None
+
+
+rec0 = dict(record)
+rec1 = dict(record, credentialIndex=1, signedMessage="uBX…", signatureValue="uR8…")
+two_pres = merged(open_pres, revealedSignature=[rec0, rec1])
+RECORDS = {
+    "two records for two credentials": (two_pres, None),
+    # H1 of the m5 review: Verify step 13 owns both (METHOD_PROOF_ERROR in the baseline).
+    "the last of two records removed, receipt unchanged (S1, Verify step 13)": (
+        merged(two_pres, revealedSignature=[rec0]), None),
+    "a valid record of another credential under the same key, index 0 (S1, Verify step 13)": (
+        merged(open_pres, revealedSignature=[
+            dict(record, signedMessage="uCY…", signatureValue="uS9…")]), None),
+    "indices 0 and 2 for two records": (
+        merged(two_pres, revealedSignature=[rec0, dict(rec1, credentialIndex=2)]), REVEALED),
+    "index 1 for the only record": (
+        merged(open_pres, revealedSignature=[dict(record, credentialIndex=1)]), REVEALED),
+    "two records with one signedMessage": (
+        merged(two_pres, revealedSignature=[rec0, dict(rec1, signedMessage=rec0["signedMessage"])]),
+        REVEALED),
+    "two records with one key id and different keys": (
+        merged(two_pres, revealedSignature=[rec0, dict(rec1, verificationMethod=dict(
+            rec0["verificationMethod"], publicKeyMultibase="z6MkOther"))]), REVEALED),
+    "two records with one key id and different issuers": (
+        merged(two_pres, revealedSignature=[rec0, dict(rec1, issuer="https://other.example/")]),
+        REVEALED),
+    "record without signatureValue": (NEGATIVE["record without signatureValue"], REVEALED),
+    "record whose Multikey has another type": (
+        NEGATIVE["record whose Multikey has another type (VCQ-PRE-6)"], REVEALED),
+    "record whose Multikey type is spelled as a compact IRI": (
+        merged(open_pres, revealedSignature=[dict(record, verificationMethod=dict(
+            record["verificationMethod"], type="sec:Multikey"))]), REVEALED),
+    "record with an extra defined member (query)": (
+        NEGATIVE["record with an extra defined member (query)"], MALFORMED_P),
+    "record whose Multikey has an extra defined member (issuer)": (
+        merged(open_pres, revealedSignature=[dict(record, verificationMethod=dict(
+            record["verificationMethod"], issuer="https://university.example/"))]), MALFORMED_P),
+}
+for name, (doc, want) in RECORDS.items():
+    got = records_error(doc, open_req)
+    if got != want:
+        fail(f"Check Revealed Signature Records step 2 returns {got} for {name}, expected {want}")
+    else:
+        ok(f"Check Revealed Signature Records step 2: {name}: {got or 'passes'}")
 
 print("SHA-256 of v1.jsonld:", hashlib.sha256(CONTEXT_BYTES).hexdigest())
 print(f"{len(failures)} failure(s)")

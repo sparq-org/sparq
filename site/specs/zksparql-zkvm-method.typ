@@ -1969,10 +1969,9 @@ covers a bound on the method's error.
 
 The notes cite shared premises by their ids in #msec("sec-premises"), which gives each
 premise with its generic classical and quantum bounds and defines random oracle and
-discrete logarithm. B1 and B2 are KS and ZK there for the selected backend. The
-#dfn[generic bilinear group model], a premise of this method alone, gives the adversary
-access to group operations and the pairing through abstract interfaces, hiding details of
-the representation of group elements.
+discrete logarithm. B1 and B2 are KS and ZK there for the selected backend. DL-BN254
+names the generic bilinear group model, in which #cite("GROTH16") proves the knowledge
+soundness of the Groth16 receipt (note (q)).
 
 #[
 #set text(size: 8.5pt)
