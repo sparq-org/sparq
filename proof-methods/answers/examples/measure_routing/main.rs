@@ -1,0 +1,514 @@
+//! Measures the routing set (a driving licence and four questions a wine shop
+//! asks about its holder, `sparq_vcq_disclosed::fixtures::licence`) through
+//! the answer protocol under full disclosure, selective disclosure
+//! (`ecdsa-sd-2023`, `bbs-2023`), zkRDF and the circuit method, over one
+//! credential. Prints one line per (method, query): `SPARQ-BENCH-RESULT `
+//! followed by a JSON object, as `measure_answers` does.
+//!
+//! `cargo run --release -p sparq-zk-answers --example measure_routing -- [reps] [methods] [circuit-reps]`
+//!
+//! `reps` defaults to the `REPS` environment variable, else 21. `methods` is
+//! a comma-separated subset of `full,ecdsa-sd,bbs,zkrdf,circuit` (default all,
+//! or `METHODS`). `circuit-reps` (or `CIRCUIT_REPS`, default 5) applies to the
+//! circuit method. The circuit needs the pinned `nargo` and `bb` on `PATH`;
+//! `SPARQ_CRS` names bb's CRS directory (default `sparq_noir_query_crs` in the
+//! system temporary directory), `CIRCUIT_QUADS` the compiled statement bound
+//! per credential (default 64) and `CIRCUIT_ROWS` the row buckets tried in
+//! order (default `2,4,8,16,32`). `ROUTING_QUERIES` limits the run to a
+//! comma-separated list of query ids. `SPARQ_BENCH_LABEL` is copied into each
+//! object as `label`.
+//!
+//! Timed regions, as in `measure_answers`: `issuer` signs the one licence;
+//! `holder` is [`prove`] and [`AnswerPresentation::encode`]; `verifier` is
+//! [`verify`] with a fresh challenge store. For the circuit, compiling the
+//! query's program and key (`prepare_s`) is outside the holder region, and
+//! the row bucket is the smallest one in `CIRCUIT_ROWS` the query fits.
+//!
+//! The answer envelope has no graph result, so [`Circuit`] refuses CONSTRUCT.
+//! For a CONSTRUCT query the circuit row instead uses the native method API
+//! (`sparq_zk_query::method::Compiler::prove` and `verify` over the same
+//! credential, bounds, key and hidden mode) and is marked `"api": "native"`;
+//! its bytes are the native presentation encoding, without the answer
+//! envelope.
+//!
+//! A query a method refuses is reported with `admitted: false` and the
+//! refusal; any other failure aborts the run.
+
+#[path = "../measure_answers/bench.rs"]
+mod bench;
+mod fixtures;
+
+use bench::{RESULT_MARKER, arg_or_env, is_refusal, stats, time};
+use fixtures::{Authority, Method, Store, options, request, verifier};
+use sparq_query_protocol as protocol;
+use sparq_vcq_disclosed::fixtures::licence::{self, RoutingQuery, Variant};
+use sparq_zk_answers::*;
+use sparq_zk_query::{
+    answer::Answer as NativeAnswer,
+    capacity::{Bounds, BucketPolicy},
+    credential::SuiteEncoder,
+    envelope_policy::{PolicyInput, TrustMember},
+    method::{Compiler, Prepared},
+    request::{self as native, SignatureMode},
+};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+struct CircuitConfig {
+    crs: PathBuf,
+    quads: u32,
+    rows: Vec<u32>,
+    work: tempfile::TempDir,
+}
+
+impl CircuitConfig {
+    fn from_env() -> Self {
+        let crs = std::env::var_os("SPARQ_CRS")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("sparq_noir_query_crs"));
+        let quads = std::env::var("CIRCUIT_QUADS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(64);
+        let rows = std::env::var("CIRCUIT_ROWS")
+            .unwrap_or_else(|_| "2,4,8,16,32".into())
+            .split(',')
+            .map(|s| s.trim().parse().expect("CIRCUIT_ROWS: integers"))
+            .collect();
+        Self {
+            crs,
+            quads,
+            rows,
+            work: tempfile::tempdir().expect("work directory"),
+        }
+    }
+
+    fn bounds(&self, rows: u32) -> Bounds {
+        Bounds {
+            credentials: 1,
+            quads_per_credential: self.quads,
+            rows_per_table: rows,
+        }
+    }
+
+    /// The repository's trusted Noir library tree.
+    fn zk() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk")
+    }
+
+    /// A compiler whose bucket policy admits exactly `query` at `bounds`.
+    fn compiler(&self, query: &str, bounds: Bounds) -> Result<Compiler, Rejection> {
+        let plan =
+            sparq_zk_query::lower::lower(query, bounds).map_err(|_| Rejection::UnsupportedQuery)?;
+        let mut allowed = BucketPolicy::default();
+        allowed.allow_plan(&plan);
+        Ok(Compiler::new(self.work.path(), Self::zk())
+            .expect("compiler")
+            .with_crs_path(&self.crs)
+            .with_bucket_policy(allowed))
+    }
+}
+
+/// Runs `q` under `pm` and returns the line's measured fields, or the
+/// refusal.
+fn measure(
+    pm: &dyn ProofMethod,
+    req: &Request,
+    wallet: &Wallet,
+    reps: usize,
+) -> Result<serde_json::Value, Rejection> {
+    let first = prove(pm, req, wallet, &options())?;
+    let bytes = first.encode();
+    let checked = verify(pm, req, &bytes, &verifier(&Store::default()))
+        .unwrap_or_else(|e| panic!("verifier refuses an honest presentation: {e:?}"));
+    let holder = time(
+        reps,
+        || (),
+        |()| prove(pm, req, wallet, &options()).expect("proves").encode(),
+    );
+    let mut samples = Vec::with_capacity(reps);
+    for _ in 0..reps {
+        let store = Store::default();
+        let v = verifier(&store);
+        let start = Instant::now();
+        let out = std::hint::black_box(verify(pm, req, &bytes, &v).expect("verifies"));
+        samples.push(start.elapsed().as_secs_f64() * 1e3);
+        drop(out);
+    }
+    Ok(serde_json::json!({
+        "reps": reps,
+        "unit": "milliseconds",
+        "holder": holder,
+        "verifier": stats(samples),
+        "presentation_bytes": bytes.len(),
+        "result_kind": checked.result_kind,
+        "result": checked.result,
+    }))
+}
+
+/// The native request for a CONSTRUCT under the circuit: what
+/// `Circuit::inner` builds for ASK and SELECT, with the graph contract.
+fn native_request(
+    prepared: &Prepared,
+    query: &str,
+    bounds: Bounds,
+    key: sparq_zk::sig::PublicKey,
+) -> native::Request {
+    use protocol::*;
+    let id = |s: &str| Identifier::new(s).expect("identifier");
+    let profile = id(native::PROFILE);
+    let mut challenge = [0; 32];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut challenge);
+    let start = fixtures::now();
+    let requirements = QueryRequirements::new(RequirementsSpec {
+        contract: ResultContract::GraphRdfc10,
+        mode: EvaluationMode::ExactBounded,
+        authority: ScopeAuthority::HolderDeclared,
+        anchor: None,
+        source_evidence: Some(SourceEvidence::IssuerAuthenticated),
+        status: Some(StatusPolicy::NotRequested),
+        holder: Some(HolderPolicy::BearerAccepted),
+        assembly: DatasetAssembly::UnionDefaultGraph,
+        query_profile: protocol::QueryProfile {
+            dialect: id(native::DIALECT),
+            fragment: profile.clone(),
+        },
+        accepted_suites: vec![id(native::SUITE)],
+        accepted_mappings: vec![profile.clone()],
+        accepted_linking: vec![profile],
+        resources: ResourceBounds::new(64, 1 << 24).expect("resource bounds"),
+        methods: vec![prepared.descriptor.clone()],
+    })
+    .expect("requirements");
+    let stored = StoredRequest::new(StoredRequestSpec {
+        requirements,
+        query: query.into(),
+        form: QueryForm::Construct,
+        challenge: Challenge32::new(challenge).expect("challenge"),
+        audience: id(fixtures::AUDIENCE),
+        not_before: start,
+        not_after: start + 3600,
+        base_iri: None,
+        describe_policy: None,
+    })
+    .expect("stored request");
+    let mut policy = PolicyInput::default();
+    policy.trust_members.push(TrustMember {
+        issuer: oxrdf::NamedNode::new(licence::ISSUER).expect("issuer IRI"),
+        verification_method: oxrdf::NamedNode::new(fixtures::CIRCUIT_VM).expect("method IRI"),
+        key,
+    });
+    native::Request::new_authenticated_with_envelope(
+        stored,
+        bounds,
+        prepared.verification_key.clone(),
+        policy,
+        None,
+    )
+    .and_then(|r| r.with_signature_mode(SignatureMode::Hidden))
+    .expect("native request")
+}
+
+/// CONSTRUCT under the circuit through the native method API; see the
+/// module documentation.
+fn measure_native_construct(
+    config: &CircuitConfig,
+    authority: &Authority,
+    q: &RoutingQuery,
+    wallet: &Wallet,
+    reps: usize,
+    line: &mut serde_json::Value,
+) -> Result<serde_json::Value, Rejection> {
+    let text = q.query.text;
+    let audience = protocol::Identifier::new(fixtures::AUDIENCE).expect("audience");
+    let prove_once = |compiler: &Compiler, request: &native::Request| {
+        let mut salt = [0; 32];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut salt);
+        compiler.prove(
+            request,
+            &wallet.circuit,
+            &[],
+            &SuiteEncoder,
+            salt,
+            fixtures::now,
+        )
+    };
+    let mut tried = Vec::new();
+    for &rows in &config.rows {
+        let bounds = config.bounds(rows);
+        let start = Instant::now();
+        let unrestricted = Compiler::new(config.work.path(), CircuitConfig::zk())
+            .expect("compiler")
+            .with_crs_path(&config.crs);
+        let prepared = match unrestricted.prepare(text, bounds) {
+            Ok(p) => p,
+            Err(e) => {
+                let capacity = matches!(e, sparq_zk_query::Error::Capacity(_));
+                tried.push(serde_json::json!({"rows_per_table": rows, "refusal": e.to_string()}));
+                if capacity {
+                    continue;
+                }
+                line["row_bucket_refusals"] = tried.into();
+                return Err(Rejection::UnsupportedQuery);
+            }
+        };
+        let mut allowed = BucketPolicy::default();
+        allowed.allow_plan(&prepared.plan);
+        let compiler = unrestricted.with_bucket_policy(allowed);
+        let request = native_request(&prepared, text, bounds, authority.circuit_key());
+        let first = match prove_once(&compiler, &request) {
+            Ok(p) => p,
+            Err(e) => {
+                let capacity = matches!(
+                    e,
+                    sparq_zk_query::Error::Capacity(_) | sparq_zk_query::Error::EvaluationCapacity
+                );
+                tried.push(serde_json::json!({"rows_per_table": rows, "refusal": e.to_string()}));
+                if capacity {
+                    continue;
+                }
+                panic!("circuit {}: native prove fails: {e}", q.query.id);
+            }
+        };
+        let prepare_s = start.elapsed().as_secs_f64();
+        let bytes = first.encoded().expect("encodes");
+        let check = |p: &sparq_zk_query::method::Presentation| {
+            compiler.verify(
+                &request,
+                p,
+                &SuiteEncoder,
+                &audience,
+                &Store::default(),
+                fixtures::now,
+            )
+        };
+        let answer = check(&first).expect("an honest native presentation verifies");
+        let NativeAnswer::Construct { ntriples } = &answer else {
+            panic!("CONSTRUCT answered {answer:?}");
+        };
+        let ntriples = ntriples.clone();
+        let holder = time(
+            reps,
+            || (),
+            |()| {
+                prove_once(&compiler, &request)
+                    .expect("proves")
+                    .encoded()
+                    .expect("encodes")
+            },
+        );
+        let mut samples = Vec::with_capacity(reps);
+        for _ in 0..reps {
+            let start = Instant::now();
+            let out = std::hint::black_box(check(&first).expect("verifies"));
+            samples.push(start.elapsed().as_secs_f64() * 1e3);
+            drop(out);
+        }
+        return Ok(serde_json::json!({
+            "api": "native",
+            "reps": reps,
+            "unit": "milliseconds",
+            "holder": holder,
+            "verifier": stats(samples),
+            "presentation_bytes": bytes.len(),
+            "result_kind": "exact",
+            "result": {"Graph": {"ntriples": ntriples}},
+            "prepare_s": prepare_s,
+            "bounds": {
+                "credentials": bounds.credentials,
+                "quads_per_credential": bounds.quads_per_credential,
+                "rows_per_table": bounds.rows_per_table,
+            },
+            "row_bucket_refusals": tried,
+        }));
+    }
+    line["row_bucket_refusals"] = tried.into();
+    Err(Rejection::Capacity)
+}
+
+/// The circuit: the smallest row bucket the query fits, then [`measure`].
+fn measure_circuit(
+    config: &CircuitConfig,
+    authority: &Authority,
+    q: &RoutingQuery,
+    wallet: &Wallet,
+    reps: usize,
+    line: &mut serde_json::Value,
+) -> Result<serde_json::Value, Rejection> {
+    let keys = authority.keys(Method::Circuit);
+    let mut last = Rejection::Capacity;
+    let mut tried = Vec::new();
+    for &rows in &config.rows {
+        let bounds = config.bounds(rows);
+        let start = Instant::now();
+        let compiler = match config.compiler(q.query.text, bounds) {
+            Ok(c) => c,
+            Err(e) => {
+                tried
+                    .push(serde_json::json!({"rows_per_table": rows, "refusal": format!("{e:?}")}));
+                last = e;
+                break;
+            }
+        };
+        let circuit = match Circuit::prepare(&compiler, q.query.text, bounds, SignatureMode::Hidden)
+        {
+            Ok(c) => c,
+            Err(e) => {
+                // The adapter maps errors to refusals; keep the compiler's own
+                // message for the record.
+                let detail = compiler
+                    .prepare(q.query.text, bounds)
+                    .err()
+                    .map(|e| e.to_string());
+                tried.push(serde_json::json!({
+                    "rows_per_table": rows,
+                    "refusal": format!("{e:?}"),
+                    "detail": detail,
+                }));
+                let retry = e == Rejection::Capacity;
+                last = e;
+                if retry {
+                    continue;
+                }
+                break;
+            }
+        };
+        let prepare_s = start.elapsed().as_secs_f64();
+        let req = request(q.query.text, &keys, circuit.declaration());
+        match measure(&circuit, &req, wallet, reps) {
+            Ok(mut fields) => {
+                fields["prepare_s"] = prepare_s.into();
+                fields["bounds"] = serde_json::json!({
+                    "credentials": bounds.credentials,
+                    "quads_per_credential": bounds.quads_per_credential,
+                    "rows_per_table": bounds.rows_per_table,
+                });
+                fields["row_bucket_refusals"] = tried.into();
+                return Ok(fields);
+            }
+            Err(e) => {
+                tried
+                    .push(serde_json::json!({"rows_per_table": rows, "refusal": format!("{e:?}")}));
+                let retry = e == Rejection::Capacity;
+                last = e;
+                if !retry {
+                    break;
+                }
+            }
+        }
+    }
+    line["row_bucket_refusals"] = tried.into();
+    Err(last)
+}
+
+fn main() {
+    let reps: usize = arg_or_env(1, "REPS")
+        .and_then(|s| s.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(21);
+    let methods: Vec<Method> = match arg_or_env(2, "METHODS") {
+        None => Method::ALL.to_vec(),
+        Some(list) => list
+            .split(',')
+            .map(|name| {
+                *Method::ALL
+                    .iter()
+                    .find(|m| m.name() == name.trim())
+                    .unwrap_or_else(|| panic!("unknown method {name}"))
+            })
+            .collect(),
+    };
+    let circuit_reps: usize = arg_or_env(3, "CIRCUIT_REPS")
+        .and_then(|s| s.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(5);
+    let label = std::env::var("SPARQ_BENCH_LABEL").ok();
+    let circuit = methods
+        .contains(&Method::Circuit)
+        .then(CircuitConfig::from_env);
+    let only: Option<Vec<String>> = std::env::var("ROUTING_QUERIES")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.split(',').map(|id| id.trim().to_owned()).collect());
+    let authority = Authority::generate();
+    for &method in &methods {
+        let reps = if method == Method::Circuit {
+            circuit_reps
+        } else {
+            reps
+        };
+        let issued = [Variant::Base, Variant::AgeFlag].map(|variant| {
+            let cost = time(reps, || (), |()| authority.issue(method, variant));
+            (variant, cost, authority.issue(method, variant))
+        });
+        for q in licence::QUERIES.iter().filter(|q| {
+            only.as_ref()
+                .is_none_or(|ids| ids.iter().any(|id| id == q.query.id))
+        }) {
+            let (_, issuer, wallet) = issued
+                .iter()
+                .find(|(v, ..)| *v == q.variant)
+                .expect("wallet for each variant");
+            let mut line = serde_json::json!({
+                "set": "routing",
+                "method_name": method.name(),
+                "query": q.query.id,
+                "question": q.question,
+                "variant": match q.variant {
+                    Variant::Base => "base",
+                    Variant::AgeFlag => "age-flag",
+                },
+                "query_text": q.query.text,
+                "credentials": 1,
+                "issuers": 1,
+            });
+            let pm: Option<&dyn ProofMethod> = match method {
+                Method::Full => Some(&FullDisclosure),
+                Method::EcdsaSd => Some(&SelectiveDisclosure),
+                Method::Bbs => Some(&SelectiveDisclosureBbs),
+                Method::ZkRdf => Some(&ZkRdf),
+                Method::Circuit => None,
+            };
+            let outcome = if let Some(pm) = pm {
+                let declaration = pm.declaration();
+                line["method"] = declaration.iri.into();
+                line["suite"] = declaration.suite.into();
+                let req = request(q.query.text, &authority.keys(method), declaration);
+                measure(pm, &req, wallet, reps)
+            } else {
+                let config = circuit.as_ref().expect("circuit configuration");
+                line["method"] = sparq_zk_query::request::METHOD.into();
+                line["suite"] = "schnorr-poseidon2-merkle-2026".into();
+                if q.query.text.trim_start().starts_with("CONSTRUCT") {
+                    measure_native_construct(config, &authority, q, wallet, reps, &mut line)
+                } else {
+                    measure_circuit(config, &authority, q, wallet, reps, &mut line)
+                }
+            };
+            match outcome {
+                Ok(fields) => {
+                    line["admitted"] = true.into();
+                    line["issuer"] = issuer.clone();
+                    for (k, v) in fields.as_object().expect("object") {
+                        line[k] = v.clone();
+                    }
+                }
+                Err(e) => {
+                    assert!(
+                        is_refusal(&e),
+                        "{} {}: holder fails: {e:?} {}",
+                        method.name(),
+                        q.query.id,
+                        line["row_bucket_refusals"]
+                    );
+                    line["admitted"] = false.into();
+                    line["reason"] = format!("{e:?}").into();
+                }
+            }
+            if let Some(label) = &label {
+                line["label"] = label.as_str().into();
+            }
+            println!("{RESULT_MARKER}{line}");
+        }
+    }
+}
