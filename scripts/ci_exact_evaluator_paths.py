@@ -12,7 +12,7 @@ EXACT_PREFIXES = (
     "zk/sparql-evaluator/", "bench/zk-bindings/", "crates/sparq-core/", "crates/sparq-engine/",
     "crates/sparq-substrate/", "crates/sparq-canon/", "crates/sparq-query-protocol/",
     "crates/sparq-engine-serialize/", "crates/sparq-engine-service/", "crates/sparq-introspect/",
-    "crates/sparq-jsonld/", "crates/sparq-vc/",
+    "crates/sparq-jsonld/", "crates/sparq-vc/", "crates/sparq-zkrdf/",
     "vendor/smallstr-shim/", "vendor/spargebra/", "vendor/spargebra-shim/", "vendor/zk-sdk/", ".cargo/",
     "rust-toolchain",
     ".github/actions/zk-exact-setup/",

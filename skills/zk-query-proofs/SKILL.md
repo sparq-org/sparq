@@ -139,11 +139,19 @@ boundary. Source generation, interpreter checks, circuit execution and proof
 verification have separate evidence requirements.
 Open verification uses `Compiler::verify_with_issuer_decision` in Rust. The separate V5
 zkVM host supports listed keys and `authenticated_rdf::OpenIssuerRequest` only.
-For hidden `ecdsa-rdfc-2019` use `Cryptosuite::EcdsaRdfc2019` and a compressed
+For hidden or revealed `ecdsa-rdfc-2019` use `Cryptosuite::EcdsaRdfc2019` and a compressed
 P-256 SEC1 byte vector in `AuthorizedKey.public_key`. Ed25519 uses a 32-byte
 vector. For `mldsa44-rdfc-2024`, select `Cryptosuite::Mldsa44Rdfc2024` and
 pin the 1312 raw public key bytes. Hidden mode verifies the raw signature
 inside the guest. The V5 journal binds the suite identifier.
+
+For hidden `Cryptosuite::VcJwtEs256`, pin a compressed P-256 key and call
+`authenticated_rdf::verify_vc_jwt(compact, &policy)`. Signed `exp` maps to UTC
+`validUntil`. Both must denote the same instant. V5 leaves `iat` unmapped.
+For `EcdsaSd2023` (positive ASK only) and `Bbs2023`, base proofs require
+`mandatoryPointers == ["/issuer"]`. The [answer adapters](../zk-answers/SKILL.md)
+derive public proofs for `evaluate_disclosed`. Use the host's
+`authenticated_rdf::session_limit(suite)` for the larger BBS pairing budget.
 
 The [V5 model](references/authenticated-rdf-model.md) exposes
 `authenticated_rdf::check_rdf_sizes` for standard frame bounds and `RDFC_LIMITS`
@@ -157,9 +165,9 @@ V5 uses RDFC-1.0 Appendix A for signature inputs and preserves its existing
 commitment encoding. Both the exact and V5 guests use the Appendix A graph
 encoder for CONSTRUCT. When that encoder changes, export and approve each
 rebuilt image separately before verifying receipts. Earlier receipts cover
-only their recorded images. Regenerate VCQ
-descriptors because the [parameter digest](references/vcq-authenticated-rdf-adapter.md#policy-binding)
-includes the model's `MAX_WITNESS_BYTES`. The VCQ adapter accepts only hidden
+only their recorded images. The VCQ [parameter digest](references/vcq-authenticated-rdf-adapter.md#policy-binding)
+binds `Cryptosuite::max_witness_bytes()`. Only selective suites use
+`MAX_SD_WITNESS_BYTES`. The VCQ adapter accepts only hidden
 Ed25519 or ML-DSA-44 RDFC with listed keys and the default union. See the [guest build inputs](references/authenticated-rdf-guest.md#features-and-images).
 The [Lean operator model](../../formal/zk-sparql-lean/README.md) proves bag semantics
 for a hand-written fragment and lists the assumptions for relating it to Noir.

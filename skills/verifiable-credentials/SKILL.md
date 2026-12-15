@@ -9,6 +9,11 @@ metadata:
 
 # sparq verifiable-credentials (Data Integrity)
 
+For the research-grade, externally unaudited **answer comparison**, use
+[zk-answers](../zk-answers/SKILL.md) for `verify_vc_jwt` with a pinned ES256
+key, or `sd::issue` and `sd::issue_bbs` with private issuer base proofs.
+These adapters live in the detached proof-methods workspace.
+
 **`sparq-vc`** implements the W3C [Data Integrity](https://www.w3.org/TR/vc-data-integrity/)
 [`eddsa-rdfc-2022`](https://www.w3.org/TR/vc-di-eddsa/) cryptosuite: **standard Ed25519**
 (RFC 8032) signatures over the [RDFC-1.0](https://www.w3.org/TR/rdf-canon/) canonical form

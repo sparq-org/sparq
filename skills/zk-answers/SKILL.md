@@ -16,6 +16,18 @@ The interface does not implement JSON-LD transport or OpenID exchange.
 cargo run --locked --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers --example answers
 ```
 
+Run `proof-methods/bench-issuance.sh` for the
+[licence comparison](../../proof-methods/README.md#one-driving-licence-across-issuance-methods).
+The zkVM comparison has executor checks for all seven shared V5 suites.
+No receipt has been produced for this comparison. The host selects a larger
+session limit for BBS pairing checks with `authenticated_rdf::session_limit`.
+Set `SPARQ_RECEIPT_HELPER` for real receipts (unset by default) and
+`SPARQ_GUEST_PIN` for a reviewed pin (default local fixture). `SPARQ_CRS`
+defaults to the temporary directory's `sparq_noir_query_crs`. `SKIP_CIRCUIT=1`
+disables circuit runs. Each marker carries JSON including any refusal.
+Accepted rows include the verified method IRI in `method` and the verified
+`result_kind`. The driver shares one challenge store across the run.
+
 See [the lender fixture](../../proof-methods/answers/examples/answers/scenario.rs)
 for issuer setup, synthetic data, a query-specific circuit key, and a test store.
 The example accepts positional paths to the CRS directory, local receipt helper
@@ -58,7 +70,8 @@ fn exchange(
 
 The request digest binds each offer's `result_kind`. Regenerate earlier requests
 and presentations. Full disclosure, circuit and V5 methods return
-`ResultKind::Exact` for the chosen dataset. Selective disclosure and zkRDF
+`ResultKind::Exact` for the chosen dataset except under ECDSA SD. All
+ECDSA SD methods, selective disclosure and zkRDF
 return `ResultKind::Contained` with `Answer::Ask(true)`. They refuse all SELECT
 queries, including `SELECT DISTINCT` with `LIMIT`.
 
@@ -70,18 +83,20 @@ evidence hooks on the trait alone do not implement the protocol checks.
 
 - `FullDisclosure` and `ZkVm::new` read `Wallet::ed25519`. Use `sign_ed25519` on
   RDF triples with a `sparq_vc::SigningKey`. Only the default graph is available
-  to the guest. `ZkVm::development()` discloses the full witness for native replay.
+  to the guest. `ZkVm::development()` uses public evidence for replay.
 - `DisclosedReevaluation` (`disclosed-reevaluation:v1`) and `TeeAttestation`
-  (`tee-attestation:v1`) read `Wallet::ed25519` and bind the request digest as
-  the V5 nonce. Build the TEE verifier with `TeeAttestation::nitro(root, pcr0,
-  max_age_ms)` or `TeeAttestation::confidential_space(policy)`; both return
-  `Err(Rejection::InvalidRequest)` for a `maxAge` outside `MAX_AGE_RANGE_MS`
-  (1 to 600000 ms). The prover also
+  (`tee-attestation:v1`) default to `Wallet::ed25519`. Like `ZkVm`, both
+  support all seven V5 suites and use `request.digest()?` as the V5 nonce.
+  Use `DisclosedReevaluation.with_suite(suite)` for public evidence and
+  `TeeAttestation::confidential_space(policy)?.with_suite(suite)` or
+  `TeeAttestation::nitro(root, pcr0, max_age_ms)?.with_suite(suite)` for
+  private evaluation. Both constructors return `Err(Rejection::InvalidRequest)`
+  for a `maxAge` outside `MAX_AGE_RANGE_MS` (1 to 600000 ms). The prover also
   needs `.with_enclave(Box::new(enclave))`, an `Enclave` that runs one
   `EnclaveRequest` and returns its `EnclaveResponse`. Without one, `prove`
-  returns `Rejection::BackendUnavailable`. Do not call `sparq_vcq_tee::verify`
-  or `sparq_vcq_disclosed::verify` as the entry point: they check no audience,
-  window or challenge.
+  returns `Rejection::BackendUnavailable`. Use the common `verify` above
+  for audience, window and single-use challenge checks. The lower-level TEE
+  and disclosed verifiers only see the V5 request.
 - For the draft `mldsa44-rdfc-2024`, issue with
   `sign_mldsa44(&triples, method, &key)?` using a `sparq_vc::MlDsa44SigningKey`.
   Store the split credential in `Wallet::mldsa44`. Authorize its issuer and
@@ -93,10 +108,31 @@ evidence hooks on the trait alone do not implement the protocol checks.
   `Wallet::ecdsa` and pin the compressed SEC1 bytes with `Key::P256Rdfc`.
   Offer `FullDisclosureEcdsa` or configure the receipt or replay adapter with
   `.with_suite(VmSuite::EcdsaRdfc2019)`. The verifier pins the suite per key.
+- For compact ES256 use `Key::Es256` with a compressed P-256 key. Import
+  `verify_vc_jwt(compact, &request.issuer_policy(VmSuite::VcJwtEs256))`
+  or issue with `sign_vc_jwt(payload, method, &key)` into `Wallet::vc_jwt`.
+  Offer `FullDisclosureVcJwt`. Use an array with only the VC v2 context and
+  absolute IRIs for custom properties. The protected header carries `typ`
+  equal to `vc+jwt`, `alg` equal to `ES256` and an authorized IRI `kid`.
+  The profile rejects `typ: application/vc+jwt`, `aud` and `nbf`. It type-checks
+  `iat` without mapping it to RDF. A signed integer `exp` in Unix seconds
+  yields a UTC `xsd:dateTime` on the credential's `validUntil` predicate.
+  An existing `validUntil` must denote that same instant. Use a FILTER to
+  test expiry against a chosen instant. V5 performs no clock check.
+- Offer `FullDisclosureEcdsaSd` or `FullDisclosureBbs` with the same base
+  credentials as the selective adapters. Select `VmSuite::EcdsaSd2023` or
+  `VmSuite::Bbs2023` for V5. The TEE and receipt adapters read private base
+  proofs. Disclosed re-evaluation and development replay derive public proofs
+  selecting all statements. The verifier checks zero hidden BBS messages and
+  the request digest in the presentation header. ECDSA SD leaves the optional
+  statement count unsigned.
+- For direct V5 tests, use `wallet.private_credentials(suite)?` inside the
+  private evaluator and `wallet.disclosed_credentials(suite, &request.digest()?)?`
+  for public evidence. Keep base proofs private.
 - All RDFC signers apply Appendix A for blank-node hashing and signature input.
   Reissue credentials signed with unescaped U+FFFE or U+FFFF literals. Existing
   salted commitments still use the original V5 encoding.
-- For the V5 Merkle suite, use `VmSuite::EddsaSha256Merkle2026`,
+- For `FullDisclosureMerkle` and the V5 Merkle suite, use `VmSuite::EddsaSha256Merkle2026`,
   `Key::Ed25519Merkle` and `Wallet::merkle`. Issue with
   `sparq_proved_evaluator_model::merkle_suite::issue` and a fresh tree salt.
 - `Circuit::prepare` takes a compiler, query, bounds and hidden or revealed mode.
@@ -138,9 +174,10 @@ evidence hooks on the trait alone do not implement the protocol checks.
 - Both adapters compute the proof map using Appendix A identifiers for the
   disclosed graph. Pass the disclosed triples directly to the verifier. It
   recomputes the identifiers independently of the document's blank-node labels.
-- Both selective suites issue and derive with `/issuer`. Nested issuer blank
+- Both selective suites require `mandatoryPointers == ["/issuer"]` for issuance,
+  derivation and private base proof verification. Nested issuer blank
   nodes are mandatory. Use a tree with no shared property-bearing nodes and
-  only leaf IRIs below the issuer. Verification uses the issuer-authenticated
+  only leaf IRIs below the issuer. Public verification uses the issuer-authenticated
   mandatory indexes, which can include other statements.
 - `ZkRdf` requires its own BBS term slots by construction and reads `Wallet::zkrdf`. Use [`sparq_zkrdf::issue`](../zkrdf/SKILL.md)
   for ground N-Triples. Pin each issuer's validated G2 key with `Key::Bbs`,

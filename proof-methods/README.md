@@ -3,7 +3,7 @@
 This detached Cargo workspace keeps experimental proof methods and comparisons
 outside the root workspace, default engine build and wasm bundle.
 [`answers`](answers/README.md) binds the verifier's multi-method request and
-compares Ed25519 and P-256 full disclosure, ECDSA and BBS selective disclosure and
+compares full disclosure, ECDSA and BBS selective disclosure and
 [zkRDF](../crates/sparq-zkrdf/README.md) with the existing circuit and zkVM. It is a
 research-grade, unaudited local profile of the
 [answer specification](../site/specs/zksparql-answers.typ).
@@ -21,9 +21,72 @@ request digest and consume the challenge.
 | [`aggregate`](aggregate/README.md) | joint count, sum and comparison with signed commitments | publicly verifiable release, verdict or refusal |
 | `tee` | `urn:sparq:vcq:method:tee-attestation:v1`, platforms `aws-nitro` and `gcp-confidential-space` | attestation |
 
-`disclosed` runs the relation that the `risc0-authenticated-rdf` v5 guest
-proves (`zk/sparql-evaluator/model`, `authenticated_rdf::evaluate`) natively,
-on credentials the holder discloses. Its dataset commitment is the one the
+## One driving licence across issuance methods
+
+Each column uses one issuance of the routing fixture's base licence. Every
+admitted pair answers the same `age` ASK over the typed date of birth.
+✓ means implemented, + means a positive ASK with a contained result,
+× means excluded by the method's design and – means no implementation.
+For the zkVM, **E** means executor-checked with no receipt produced for this
+comparison. **E+** has the same evidence and the positive ASK restriction.
+Receipt generation needs a separately approved guest and receipt helper.
+BBS needs the larger session limit selected by
+`authenticated_rdf::session_limit(Cryptosuite::Bbs2023)` for pairing checks.
+The TEE comparison uses a local attestation signer and measures no hardware isolation.
+
+| Proof method | Ed RDFC | P-256 RDFC | ES256 JWT | ECDSA SD | BBS | ML-DSA | Ed Merkle | Schnorr Merkle | zkRDF BBS |
+|---|---|---|---|---|---|---|---|---|---|
+| Full disclosure | ✓ | ✓ | ✓ | + | ✓ | ✓ | ✓ | – | – |
+| Disclosed re-evaluation | ✓ | ✓ | ✓ | + | ✓ | ✓ | ✓ | – | – |
+| TEE | ✓ | ✓ | ✓ | + | ✓ | ✓ | ✓ | – | – |
+| zkVM | E | E | E | E+ | E | E | E | – | – |
+| Selective disclosure | × | × | × | + | + | × | × | × | × |
+| zkRDF | × | × | × | × | × | × | × | × | + |
+| Circuit | – | ✓ | – | – | – | – | – | ✓ | – |
+
+In order, the columns are `eddsa-rdfc-2022`, `ecdsa-rdfc-2019` with P-256,
+`vc+jwt` with ES256, `ecdsa-sd-2023`, baseline `bbs-2023`, `mldsa44-rdfc-2024`,
+`eddsa-sha256-merkle-2026`, `schnorr-poseidon2-merkle-2026` and
+`zkrdf-bbs-sha256-v1`. The last uses a different message layout from W3C BBS.
+
+The TEE and guest verify the issuer's base proofs privately. For ECDSA SD and
+BBS, private verification and holder derivation require exactly
+`mandatoryPointers == ["/issuer"]`. The input is expanded RDF, which loses
+the original JSON paths. Public derived proofs instead carry statement
+indices and can authenticate other signed mandatory sets. Full disclosure,
+native replay and disclosed re-evaluation derive a public proof selecting all
+statements. For [BBS](https://www.w3.org/TR/vc-di-bbs/) they check that zero
+messages remain hidden and bind the proof to the request nonce.
+[ECDSA SD](https://www.w3.org/TR/vc-di-ecdsa/) authenticates individual optional
+statements without signing their count. A verifier can check every statement
+received but cannot establish completeness. All methods therefore restrict
+this suite to positive ASK witnesses. Selective disclosure can send a subset
+under either suite.
+
+Run `proof-methods/bench-issuance.sh` from the repository root. Each
+`SPARQ-BENCH-RESULT` line carries one JSON object with the method, suite, query,
+admission and either holder and verifier timings or a refusal and reason.
+Each pair gets a fresh request. All methods use the same verifier and challenge
+store for the run. Accepted rows report the verified method IRI in `method`
+and the verified result kind in `result_kind`.
+Circuit preparation is separate. `SPARQ-BENCH-DONE` gives the run status.
+Unexpected execution failures make the script fail. Missing backends have
+their own refusal and never substitute a replay for a receipt.
+
+- Set `SPARQ_RECEIPT_HELPER` to the [answer_receipt executable](answers/README.md#methods)
+  to run the zkVM pairs. By default the helper is unset. Set `SPARQ_GUEST_PIN`
+  to the approved export's `pin.json` to override the local example pin.
+- Circuit rows use the pinned tools and `SPARQ_CRS`, defaulting to
+  `sparq_noir_query_crs` in the system temporary directory. Set
+  `SKIP_CIRCUIT=1` to skip proving and emit explicit refusals.
+
+## Standalone methods
+
+`disclosed` uses the shared V5 relation in
+`zk/sparql-evaluator/model` through `authenticated_rdf::evaluate_disclosed`.
+Use `sparq_vcq_disclosed::present` and `verify` for public evidence. The TEE
+handler calls `sparq_vcq_disclosed::evaluate_private` to evaluate private
+credentials and return only the statement. The dataset commitment is the one the
 zkVM method computes, so one verifier-agreed commitment serves both methods.
 It is the baseline for the cost of the zero-knowledge methods: the same
 statement, checked without a proof. It rejects DESCRIBE and FROM / FROM NAMED

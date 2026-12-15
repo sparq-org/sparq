@@ -16,13 +16,17 @@ pub use attested::{
 };
 pub use circuit::Circuit;
 pub use disclosure::{
-    FULL_DISCLOSURE as FullDisclosure, FULL_DISCLOSURE_ECDSA as FullDisclosureEcdsa,
+    FULL_DISCLOSURE as FullDisclosure, FULL_DISCLOSURE_BBS as FullDisclosureBbs,
+    FULL_DISCLOSURE_ECDSA as FullDisclosureEcdsa,
+    FULL_DISCLOSURE_ECDSA_SD as FullDisclosureEcdsaSd, FULL_DISCLOSURE_JWT as FullDisclosureVcJwt,
+    FULL_DISCLOSURE_MERKLE as FullDisclosureMerkle,
     FULL_DISCLOSURE_MLDSA44 as FullDisclosureMlDsa44, SELECTIVE_DISCLOSURE as SelectiveDisclosure,
     SELECTIVE_DISCLOSURE_BBS as SelectiveDisclosureBbs, sign_ed25519, sign_mldsa44, sign_p256,
+    sign_vc_jwt,
 };
 pub use request::{IssuerKey, Key, Request};
 pub use sparq_proved_evaluator_model::authenticated_rdf::{
-    Cryptosuite as VmSuite, SignedCredential,
+    Cryptosuite as VmSuite, SignedCredential, verify_vc_jwt,
 };
 pub use sparq_query_protocol::{
     Challenge32, ChallengeOutcome, ChallengeStore, ChallengeStoreError,
@@ -116,11 +120,13 @@ pub struct Declaration {
 }
 
 impl Declaration {
-    // Derive the flag from the disclosure already bound by the request digest.
+    // ECDSA-SD authenticates a view even when the holder selects every statement.
     fn is_open_world(&self) -> bool {
         match self.disclosure {
             Disclosure::MatchingStatements | Disclosure::MaskedStatements => true,
-            Disclosure::OnlyResult | Disclosure::Signatures | Disclosure::Credentials => false,
+            Disclosure::OnlyResult | Disclosure::Signatures | Disclosure::Credentials => {
+                self.suite == sd::SUITE
+            }
         }
     }
 }
@@ -130,6 +136,7 @@ impl Declaration {
 pub struct Wallet {
     pub ed25519: Vec<SignedCredential>,
     pub ecdsa: Vec<SignedCredential>,
+    pub vc_jwt: Vec<SignedCredential>,
     pub mldsa44: Vec<SignedCredential>,
     pub merkle: Vec<SignedCredential>,
     pub bbs: Vec<sd::BaseCredential>,

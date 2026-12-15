@@ -227,4 +227,8 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # "depend on it, don't absorb it". cargo-deny allows the ORIGIN here; the exact-rev
 # pin lives in the consuming crate's Cargo.toml + the committed lockfile. Re-pin to
 # a tagged release (and drop this entry for a registry dep) once the verifier cuts one.
-allow-git = ["https://github.com/jeswr/solid-oidc-verifier"]
+allow-git = [
+  "https://github.com/jeswr/solid-oidc-verifier",
+  # V5 guest pairing precompile. The guest manifest and lock pin the exact revision.
+  "https://github.com/risc0/zkcrypto-bls12_381",
+]
