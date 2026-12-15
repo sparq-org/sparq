@@ -365,10 +365,12 @@ The opt-in `sparq-deterministic-paths` feature also lowers fixed-length path
 intermediates into checked monotonic `#sparq-path#` blank-node patterns, on native
 and guest targets. These are existential query variables, excluded from
 `SELECT *`; they are not generated RDF data. The leading `#` cannot be written
-in a source blank-node label, allowing the exact evaluator to admit only these
-internal patterns while rejecting source blank nodes. Normal parser builds keep
-the upstream allocator. The detached evaluator enables this feature explicitly;
-its internal algebra is for execution, not a portable SPARQL text serialization.
+in a source blank-node label, allowing the exact evaluator to distinguish
+internal patterns from source blank nodes. The parser reserves a legal label
+prefix absent from the source. SPARQL serialization uses the reserved label
+without the internal marker, including for CONSTRUCT and UPDATE. Normal parser
+builds keep the upstream allocator. The detached evaluator enables this feature
+explicitly.
 
 The opt-in `sparq-deterministic-blank-nodes` feature (enabled by sparq-engine's
 `deterministic-blank-nodes`) replaces random labels for anonymous nodes (`[]`,
@@ -395,3 +397,37 @@ On `target_os = "zkvm"`, private parser maps use `BTreeMap`. Parser sets use
 a fixed-key hasher because oxrdf blank nodes do not implement `Ord`.
 This avoids host-seeded hash initialization during guest parsing.
 Native builds retain the upstream collection types and public parser signatures.
+
+## 14. Left-associative arithmetic
+
+The parser folds each chain of additive or multiplicative operators from
+the left. Parentheses override grouping. Thus `5 - 2 - 1` means `(5 - 2) - 1`
+and `8 / 2 * 2` means `(8 / 2) * 2`. This implements
+[SPARQL rules 116 and 117](https://www.w3.org/TR/sparql11-query/#rAdditiveExpression)
+with [XPath associativity](https://www.w3.org/TR/2010/REC-xpath20-20101214/#id-precedence-order).
+The [upstream parser](https://github.com/oxigraph/oxigraph/blob/main/lib/spargebra/src/parser.rs)
+uses left-associative infix rules. The vendored grammar uses PEG repetitions
+and a fold for each precedence level.
+
+## 15. Signed numeric tokens
+
+At the start of an operand the parser matches an adjacent signed integer,
+decimal or double before trying a unary operator. This preserves the lexical
+sign in `STR(+1)`. Whitespace and comments can follow a unary or binary
+operator but cannot split a numeric token. The additive loop still consumes
+infix signs under [SPARQL grammar notes 3 and 6](https://www.w3.org/TR/sparql11-query/#grammar).
+
+## 16. Positive numeric objects after property paths
+
+The parser leaves `+` for the object when it immediately precedes a digit or
+a decimal point followed by a digit. Thus `<urn:p> +1`, `<urn:p> +1.00`,
+`<urn:p> +.5` and `<urn:p> +1e0` all keep the sign in the RDF literal.
+The same rule applies to each predicate in a property list and to the last
+element of a sequence or alternative. After a comma the parser already
+expects an object.
+
+Under [SPARQL 1.1 grammar notes 3 and 6](https://www.w3.org/TR/sparql11-query/#grammar),
+`<urn:p>+ 1`, `<urn:p>+ ?o` and `<urn:p>+ <urn:o>` are one-or-more paths.
+A comment and newline between the plus and the number also leave a path
+modifier. Neither `?` nor `*` starts a number. The existing variable check
+recognizes `?1` as a variable, while `? 1` and `*1` use path modifiers.

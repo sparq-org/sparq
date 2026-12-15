@@ -85,6 +85,10 @@ pub mod authz;
 // file is standard library only.
 #[path = "../../sparq-core/src/accept.rs"]
 pub(crate) mod accept;
+// Specificity ranking is used by native LWS and the optional SPARQL endpoint.
+#[cfg(any(not(target_arch = "wasm32"), feature = "sparql-endpoint", test))]
+#[path = "../../sparq-core/src/accept/specificity.rs"]
+mod accept_specificity;
 pub mod body_limit;
 mod clock;
 #[cfg(not(target_arch = "wasm32"))]

@@ -120,10 +120,17 @@ fn log_entries_are_synced_before_first_append_returns() {
             _ => {
                 root.compact().unwrap();
                 drop(root);
-                if replacement == "fresh" {
-                    for slot in [path.clone(), path.join("named/0")] {
-                        for log in ["wal.log", "txn.log"] {
-                            std::fs::remove_file(slot.join(log)).unwrap();
+                for slot in [path.clone(), path.join("named/0")] {
+                    for log in ["wal.log", "txn.log"] {
+                        let log = slot.join(log);
+                        if replacement == "fresh" {
+                            if let Err(e) = std::fs::remove_file(log) {
+                                assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+                            }
+                        } else {
+                            // Packed children open their logs lazily. Exercise
+                            // reopening when empty log entries already exist too.
+                            std::fs::write(log, []).unwrap();
                         }
                     }
                 }
@@ -725,7 +732,7 @@ fn detached_child_survives_sibling_create_and_drop() {
         let tmp = tempdir().unwrap();
         let path = tmp.path().join("store");
         let mut root = store(&path, 2);
-        let (n, mut child) = root.named.pop().unwrap();
+        let (n, mut child) = root.pop_named().unwrap();
         if create {
             root.ensure_named(&name("new")).unwrap();
         } else {
@@ -744,12 +751,12 @@ fn stale_child_drop_changes_only_the_attached_set() {
     let tmp = tempdir().unwrap();
     let path = tmp.path().join("store");
     let mut root = store(&path, 4);
-    let (_, stale) = root.named.remove(1);
+    let (_, stale) = root.remove_named_at(1);
     root.drop_named_durable(&name("g0")).unwrap();
     root.apply_delta(&[triple()], &[]).unwrap();
     root.compact().unwrap();
     // The rewrite assigns g3 to slot 1, which the detached handle previously held.
-    root.named.push((name("old"), stale));
+    root.push_named(name("old"), stale);
     assert!(root.drop_named_durable(&name("old")).unwrap());
     let i = root.ensure_named(&name("g3")).unwrap();
     root.apply_delta_to_named(i, &[triple()], &[]).unwrap();
@@ -766,10 +773,10 @@ fn stale_child_refuses_manifest_republication() {
     let tmp = tempdir().unwrap();
     let path = tmp.path().join("store");
     let mut root = store(&path, 2);
-    let (n, stale) = root.named.pop().unwrap();
+    let (n, stale) = root.pop_named().unwrap();
     root.apply_delta(&[triple()], &[]).unwrap();
     root.compact().unwrap();
-    root.named.push((n, stale));
+    root.push_named(n, stale);
     assert!(root.ensure_named(&name("new")).is_err());
     assert_eq!(
         read_named_manifest(&path).unwrap().unwrap().entries.len(),
@@ -786,7 +793,7 @@ fn duplicate_check_includes_the_dropped_child() {
         Graph::open_dir(&path.join("named/1"), root.lock.clone(), true, Role::Child).unwrap();
     alias.tree = root.tree.clone();
     alias.generation = root.generation;
-    root.named.push((name("g1"), alias));
+    root.push_named(name("g1"), alias);
     assert!(root.drop_named_durable(&name("g1")).is_err());
     assert!(path.join("named/1").is_dir());
     assert_eq!(
@@ -938,7 +945,7 @@ fn last_child_drop_records_the_container() {
     let tmp = tempdir().unwrap();
     let path = tmp.path().join("store");
     let mut root = store(&path, 2);
-    let (_, mut detached) = root.named.pop().unwrap();
+    let (_, mut detached) = root.pop_named().unwrap();
     // Exercise cleanup of a previously undeclared child under the emptying container.
     write_named_manifest(&path, &[(0, name("g0"))], 2).unwrap();
     root.drop_named_durable(&name("g0")).unwrap();
@@ -999,6 +1006,81 @@ fn aggregate_replay_reservation_errors_preserve_both_logs() {
     }
 }
 
+#[cfg(feature = "compact-index")]
+mod compact_index {
+    use super::*;
+
+    const UNBUILT: [&str; 3] = ["perm1.bin", "perm2.bin", "perm5.bin"];
+    const BUILT_FILES: [&str; 3] = ["perm0.bin", "perm3.bin", "perm4.bin"];
+
+    fn save_full_profile(path: &Path, compressed: bool, with_child: bool) {
+        // With the same IRI in all three positions, every order is byte-identical.
+        let mut seed = Graph::load_str("<urn:x> <urn:x> <urn:x> .\n", "ntriples").unwrap();
+        if with_child {
+            seed.ensure_named(&name("child")).unwrap();
+        }
+        if compressed {
+            seed.save_compressed(path).unwrap();
+        } else {
+            seed.save(path).unwrap();
+        }
+        check_slots(path, compressed);
+        for file in UNBUILT {
+            assert!(std::fs::copy(path.join("perm0.bin"), path.join(file)).unwrap() > 0);
+        }
+    }
+
+    fn check_slots(path: &Path, compressed: bool) {
+        for file in UNBUILT {
+            assert_eq!(path.join(file).metadata().unwrap().len(), 0, "{file}");
+        }
+        for file in BUILT_FILES {
+            let bytes = std::fs::read(path.join(file)).unwrap();
+            assert!(!bytes.is_empty(), "{file}");
+            assert_eq!(bytes.starts_with(b"SPQCPRM1"), compressed, "{file}");
+        }
+    }
+
+    fn check_build(build: impl Fn(&[u8], &Path)) {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("store");
+        let nt = b"<http://example/s> <http://example/p> <http://example/o> .\n";
+        for compressed in [false, true] {
+            save_full_profile(&path, !compressed, false);
+            with_build_compressed(compressed, || build(nt, &path));
+            check_slots(&path, compressed);
+            assert_triples(&Graph::open(&path).unwrap(), &[triple()]);
+        }
+    }
+
+    #[test]
+    fn unbuilt_slots_are_rewritten_on_build() {
+        check_build(|nt, path| Graph::build_external_opts(nt, "ntriples", path, 2, false).unwrap());
+    }
+
+    #[cfg(feature = "dict-spill")]
+    #[test]
+    fn unbuilt_slots_are_rewritten_on_spill_build() {
+        let cfg = dictspill::SpillConfig {
+            mem_budget: 1,
+            disk_floor: 0,
+        };
+        check_build(|nt, path| Graph::build_external_spill(nt, "ntriples", path, 2, &cfg).unwrap());
+    }
+
+    #[test]
+    fn unbuilt_slots_are_rewritten_when_packing_children() {
+        let tmp = tempdir().unwrap();
+        let path = tmp.path().join("store");
+        save_full_profile(&path, true, true);
+        let mut graph = Graph::open(&path).unwrap();
+        graph.compact().unwrap();
+        assert!(path.join("named/0/child-base.bin").is_file());
+        check_slots(&path, true);
+        assert_eq!(graph.len(), 1);
+    }
+}
+
 #[test]
 fn root_cache_sync_errors_refuse_saves_builds_and_publication() {
     const NT: &[u8] = b"<http://example/s> <http://example/p> \"7\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n";
@@ -1045,11 +1127,14 @@ fn wal_truncation_error_freezes_root_and_children() {
         let tmp = tempdir().unwrap();
         let path = tmp.path().join("store");
         let mut root = store(&path, children);
+        // Migrate any full child first so the next compaction only truncates logs.
+        root.compact().unwrap();
         let target = if child {
             path.join("named/0")
         } else {
             path.clone()
         };
+        std::fs::write(target.join("wal.log"), []).unwrap();
         fault::fail_when(move |step, p| step == "wal-truncate" && p == target);
         assert!(root.compact().is_err());
         assert_eq!(fault::disarm(), 1);

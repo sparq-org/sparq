@@ -149,6 +149,7 @@ structural src/driver.rs::concurrent_verification_workspaces_never_share_artifac
 structural src/driver.rs::content_addressed_compile_cache_never_rewrites_returned_snapshots
 structural src/driver.rs::display_renders_each_variant_distinctly
 structural src/driver.rs::measurements_are_opt_in_and_spawn_errors_remain_failures
+structural src/driver.rs::prover_override_only_selects_prove
 structural src/driver.rs::run_missing_tool_is_spawn_error_not_panic
 structural src/driver.rs::tagged_input_symlink_cannot_overwrite_its_target
 structural src/driver.rs::tagged_witness_paths_do_not_collide
@@ -281,3 +282,6 @@ structural tests/join_gates.rs::a_joins_member_is_resolved_in_the_verify_loop_fr
 structural tests/support/v2_members.rs::uncompiled_v2_shapes_are_refused_through_verify_manifest
 structural tests/support/v2_members.rs::v2_join_pairings_are_checked_through_verify_manifest
 structural tests/support/v2_members.rs::v2_scan_pairings_are_checked_through_verify_manifest
+
+live src/result/method_predicates.rs::live_method_bound_integer_and_date_predicates
+structural src/result/method_predicates.rs::full_width_legacy_presentations_retain_a_named_refusal

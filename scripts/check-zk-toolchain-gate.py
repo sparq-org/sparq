@@ -31,6 +31,13 @@ WHY
     by construction, and the static command-grammar, feature and `#[ignore]`
     analysis is deleted rather than patched.
 
+QUERY EXECUTION PROFILES
+    The estate job covers non-query sites. A hosted query job runs the declared
+    small live contracts and all operator contract cases. The full query sweep
+    runs only on explicit workflow dispatch. Their ledger profiles partition
+    the inventory; profile selection never removes sites from that inventory.
+    Each job requires its own complete entry/completion ledger.
+
 THE LEDGER
     `zk-toolchain.yml` sets `SPARQ_ZK_LIVE_LEDGER` at JOB level (the name is a
     PRIVATE const inside the gate module, so no test can read or redirect it). Each
@@ -301,10 +308,14 @@ ACCEPTED_JOB_IF = (
 )
 
 SCAN_DIRS: list[tuple[str, str]] = [
+    ("sparq-merkle-suite", "crates/sparq-merkle-suite/tests"),
+    ("sparq-zk-query-wasm", "crates/sparq-zk-query-wasm/tests"),
     ("sparq-zk", "crates/sparq-zk/tests"),
     ("sparq-zk", "crates/sparq-zk/tests/support"),
     ("sparq-zk-compose", "crates/sparq-zk-compose/tests"),
     ("sparq-zk-compose", "crates/sparq-zk-compose/tests/support"),
+    ("sparq-zk-query", "crates/sparq-zk-query/tests"),
+    ("sparq-zk-query", "crates/sparq-zk-query/tests/support"),
 ]
 # `src` trees: live tests also live in the crates' own `#[cfg(test)]` code, which the
 # lib test target runs. Only the test-only REGIONS of these files are linted and
@@ -312,6 +323,7 @@ SCAN_DIRS: list[tuple[str, str]] = [
 SRC_DIRS: list[tuple[str, str]] = [
     ("sparq-zk", "crates/sparq-zk/src"),
     ("sparq-zk-compose", "crates/sparq-zk-compose/src"),
+    ("sparq-zk-query", "crates/sparq-zk-query/src"),
 ]
 # The ONE permitted way for a crate's `src` tests to reach the gate: the SAME FILE,
 # compiled in with `#[path]`. A second copy could drift; this cannot.
@@ -321,14 +333,19 @@ SRC_GATE_DECL = (
 LIB_ROOTS: dict[str, str] = {
     "sparq-zk": "crates/sparq-zk/src/lib.rs",
     "sparq-zk-compose": "crates/sparq-zk-compose/src/lib.rs",
+    "sparq-zk-query": "crates/sparq-zk-query/src/lib.rs",
 }
 HELPER_MODULES: list[str] = [
     "crates/sparq-zk/tests/support/mod.rs",
     "crates/sparq-zk-compose/tests/support/mod.rs",
+    "crates/sparq-zk-query/tests/support/mod.rs",
 ]
 CARGO_TOMLS: dict[str, str] = {
+    "sparq-merkle-suite": "crates/sparq-merkle-suite/Cargo.toml",
+    "sparq-zk-query-wasm": "crates/sparq-zk-query-wasm/Cargo.toml",
     "sparq-zk": "crates/sparq-zk/Cargo.toml",
     "sparq-zk-compose": "crates/sparq-zk-compose/Cargo.toml",
+    "sparq-zk-query": "crates/sparq-zk-query/Cargo.toml",
 }
 
 LIVE_TOOLS = ("nargo", "bb")
@@ -344,8 +361,11 @@ LAUNCHERS = ("env", "xargs", "nice", "nohup", "timeout", "stdbuf", "time", "sets
 # `structural <path>::<fn>`, with `<path>` relative to the crate directory. The
 # checker compares it against what the scanner DISCOVERS in both directions.
 DECLARED_REL: dict[str, str] = {
+    "sparq-merkle-suite": "crates/sparq-merkle-suite/tests/live-tests.txt",
+    "sparq-zk-query-wasm": "crates/sparq-zk-query-wasm/tests/live-tests.txt",
     "sparq-zk": "crates/sparq-zk/tests/live-tests.txt",
     "sparq-zk-compose": "crates/sparq-zk-compose/tests/live-tests.txt",
+    "sparq-zk-query": "crates/sparq-zk-query/tests/live-tests.txt",
 }
 DECLARED_KINDS = ("live", "structural")
 
@@ -368,7 +388,7 @@ LEDGER_EXCLUSIONS: dict[str, str] = {
 # Exact allow-annotation ratchet: file -> number of annotations. Each annotation is
 # scoped to its own line (or the line below it), never to the file.
 ALLOW_RATCHET: dict[str, int] = {
-    "crates/sparq-zk-compose/src/driver.rs": 9,
+    "crates/sparq-zk-compose/src/driver.rs": 11,
     "crates/sparq-zk-compose/src/result.rs": 3,
     "crates/sparq-zk-compose/src/result/proof_bindings.rs": 1,
     "crates/sparq-zk-compose/src/result/signed.rs": 2,
@@ -394,7 +414,7 @@ NEW_RE = re.compile(
 )
 NOTFOUND_RE = re.compile(r"\bNotFound\b")
 CMD_MACRO_RE = re.compile(r"\bcmd!\s*\(")
-DRIVER_REF_RE = re.compile(r"CircuitProver|driver::|live_tool\s*\(|DriverError::Spawn")
+DRIVER_REF_RE = re.compile(r"CircuitProver|ProgramProver|Compiler::|driver::|live_tool\s*\(|DriverError::Spawn")
 # A result arm that ACCEPTS an unnamed error. In a file that reaches the driver
 # without the gate, such an arm is what lets a missing-tool spawn failure be read as
 # the rejection the test was looking for. An arm that names a specific variant
@@ -1785,6 +1805,7 @@ def check_ratchet(trees: Trees) -> list[Finding]:
 class Site:
     key: str
     where: str
+    ident: str | None = None
 
 
 def inventory(trees: Trees) -> tuple[list[Site], list[Finding]]:
@@ -1799,6 +1820,7 @@ def inventory(trees: Trees) -> tuple[list[Site], list[Finding]]:
         # region reader did not see is still a call the lane must reach.
         scoped = unit.text
         lines = scoped.splitlines()
+        callers = fn_spans(scoped)
         # Match on text with comments AND string literals blanked: the over-matching
         # regex would otherwise read a panic message that says "the holder gate (..."
         # as a call site. Blanking preserves every offset, so the argument below is
@@ -1837,13 +1859,125 @@ def inventory(trees: Trees) -> tuple[list[Site], list[Finding]]:
                     )
                     continue
                 seen[key] = at
-                sites.append(Site(key=key, where=at))
+                caller = next((name for start, end, name in callers
+                               if start <= i <= end), None)
+                ident = f"{_crate_of(unit.rel)}/{_ident(unit.rel, caller)}" if caller else None
+                sites.append(Site(key=key, where=at, ident=ident))
     return sites, findings
 
 
 # --------------------------------------------------------------------------- #
 # CHECK D
 # --------------------------------------------------------------------------- #
+
+
+def query_policy(root: Path) -> dict:
+    import runpy
+    return runpy.run_path(str(root / "scripts/zk_query_ci.py"))
+
+
+def check_query_workflow(root: Path, doc: dict) -> list[Finding]:
+    findings = []
+    jobs = doc.get("jobs") or {}
+    try:
+        policy = query_policy(root)
+        policy["live_tests"](root)
+    except (OSError, ValueError, KeyError) as error:
+        return [Finding("query profiles", "D", str(error))]
+    for profile in ("hosted", "full"):
+        jid = f"query-{profile}"
+        job = jobs.get(jid)
+        if not isinstance(job, dict):
+            findings.append(Finding(jid, "D", "query execution job is missing")); continue
+        condition = "needs.forge-suite.outputs.zk == 'true'"
+        if profile == "full":
+            condition += " && github.event_name == 'workflow_dispatch' && inputs.full_query_proofs"
+        if str(job.get("if", "")).strip() != condition or job.get("needs") != "forge-suite":
+            findings.append(Finding(jid, "D", "query execution condition or dependency changed"))
+        if job.get("continue-on-error") or job.get("defaults") is not None or doc.get("defaults") is not None:
+            findings.append(Finding(jid, "D", "query execution must propagate failures"))
+        ledger = '${{ github.workspace }}/.zk-query-' + profile + '-${{ github.run_id }}-${{ github.run_attempt }}.txt'
+        if (job.get("env") or {}).get(LEDGER_ENV) != ledger:
+            findings.append(Finding(jid, "D", "query ledger must be set literally at job level"))
+        steps = job.get("steps") or []
+        required = {
+            "Check query execution profiles": {"run": "python3 scripts/tests/test_zk_query_ci.py"},
+            f"Run {profile} query profile": {"run": f"python3 scripts/zk_query_ci.py {profile}"},
+            f"Verify {profile} query ledger": {
+                "run": f'python3 scripts/check-zk-toolchain-gate.py --verify-ledger "{ledger}" --profile query-{profile}',
+            },
+        }
+        if profile == "hosted":
+            required["Exercise the shared answer verifier with native proofs"] = {
+                "env": {"HARDWARE_CONCURRENCY": "2", "CARGO_BUILD_JOBS": "2"},
+                "run": (
+                    "cargo test --locked --manifest-path proof-methods/Cargo.toml "
+                    "-p sparq-zk-answers --test answers -- --ignored --exact "
+                    "native_circuit_comparison native_ecdsa_lender --test-threads=1"
+                ),
+            }
+        for name, fields in required.items():
+            matches = [step for step in steps if step.get("name") == name]
+            if matches != [{"name": name, **fields}]:
+                findings.append(Finding(jid, "D", f"required unconditional query step changed: {name}"))
+        if not steps or steps[-1].get("name") != f"Verify {profile} query ledger":
+            findings.append(Finding(jid, "D", "query verification must be last"))
+        if not any(step.get("uses") == "./.github/actions/noir-toolchain" for step in steps):
+            findings.append(Finding(jid, "D", "query job must install the shared pinned tools"))
+        if any(step.get("shell") not in (None, "bash") for step in steps):
+            findings.append(Finding(jid, "D", "query steps require the normal bash failure behavior"))
+    job = jobs.get("query-package") or {}
+    ledger = '${{ github.workspace }}/.zk-query-package-${{ github.run_id }}-${{ github.run_attempt }}.txt'
+    steps = job.get("steps") or []
+    verify = f'python3 scripts/check-zk-toolchain-gate.py --verify-ledger "{ledger}" --profile query-package'
+    if job.get("if") != "github.event_name != 'pull_request' || github.event.pull_request.draft != true" or job.get("needs") is not None:
+        findings.append(Finding("query-package", "D", "package execution admission changed"))
+    if (job.get("env") or {}).get(LEDGER_ENV) != ledger:
+        findings.append(Finding("query-package", "D", "package ledger must be set literally at job level"))
+    if job.get("continue-on-error") or job.get("defaults") is not None:
+        findings.append(Finding("query-package", "D", "package execution must propagate failures"))
+    if not any(step.get("uses") == "./.github/actions/noir-toolchain" for step in steps):
+        findings.append(Finding("query-package", "D", "package job must install the shared pinned tools"))
+    bridges = [step for step in steps if step.get("name") == "Build and exercise the split query prover package offline"]
+    required = (
+        "set -euo pipefail",
+        "node js/zk-query/scripts/build.mjs",
+        "node js/zk-query/scripts/build-circuits.mjs",
+        "cargo build --locked -p sparq-zk-query-wasm --example issuance_reference",
+        "python3 js/zk-query/scripts/offline.py cargo test --locked -p sparq-zk-query-wasm --test live -- --test-threads=1",
+    )
+    if len(bridges) != 1 or set(bridges[0]) != {"name", "run"} or not all(command in bridges[0].get("run", "").splitlines() for command in required):
+        findings.append(Finding("query-package", "D", "unconditional offline package bridge is missing or changed"))
+    if not steps or steps[-1] != {"name": "Verify query package ledger", "run": verify}:
+        findings.append(Finding("query-package", "D", "package ledger verification must be unconditional and last"))
+    if any(step.get("shell") not in (None, "bash") for step in steps):
+        findings.append(Finding("query-package", "D", "package steps require normal bash failure behavior"))
+    return findings
+
+
+def profile_keys(root: Path, sites: list[Site], profile: str) -> set[str]:
+    keys = {site.key for site in sites} - set(LEDGER_EXCLUSIONS)
+    if profile == "all":
+        return keys
+    if not (root / "scripts/zk_query_ci.py").is_file():
+        raise ValueError("scoped ledger requires explicit query execution profiles")
+    policy = query_policy(root)
+    policy["live_tests"](root)
+    query = {site.key for site in sites if site.key.startswith(policy["QUERY_PREFIX"])}
+    package = {site.key for site in sites if site.key.startswith("crates/sparq-zk-query-wasm/")}
+    if profile == "estate":
+        return keys - query - package
+    if profile == "query-package":
+        return keys & package
+    if profile == "query-full":
+        return keys & query
+    if profile == "query-hosted":
+        expected_ids = {"sparq-zk-query/" + ident for ident in policy["HOSTED_TESTS"]}
+        selected = {site.key for site in sites if site.ident in expected_ids}
+        if {site.ident for site in sites if site.key in selected} != expected_ids:
+            raise ValueError("hosted query ledger inventory is incomplete")
+        return keys & selected
+    raise ValueError("unknown ledger execution profile")
 
 
 def check_workflow(root: Path) -> list[Finding]:
@@ -1875,7 +2009,8 @@ def check_workflow(root: Path) -> list[Finding]:
                     f"expected exactly one step named {VERIFY_STEP!r}, found {total}")
         ]
 
-    findings: list[Finding] = []
+    query_profiles = (root / "scripts/zk_query_ci.py").is_file()
+    findings: list[Finding] = check_query_workflow(root, doc) if query_profiles else []
     jid, job = hosts[0]
     steps = [s or {} for s in (job.get("steps") or [])]
     if not [s for s in steps if s.get("run")]:
@@ -1901,7 +2036,8 @@ def check_workflow(root: Path) -> list[Finding]:
         )
 
     verify = next(s for s in steps if s.get("name") == VERIFY_STEP)
-    if str(verify.get("run", "")).strip() != VERIFY_CMD:
+    expected_verify = VERIFY_CMD + (" --profile estate" if query_profiles else "")
+    if str(verify.get("run", "")).strip() != expected_verify:
         findings.append(
             Finding(VERIFY_STEP, "D",
                     "the run block must be exactly the one verify command with the "
@@ -2022,7 +2158,7 @@ def report_check(root: Path) -> int:
     return 1
 
 
-def verify_ledger(root: Path, ledger: Path) -> int:
+def verify_ledger(root: Path, ledger: Path, profile: str = "all") -> int:
     findings, sites = static_findings(root)
     blocking = findings
     if blocking:
@@ -2063,7 +2199,14 @@ def verify_ledger(root: Path, ledger: Path) -> int:
             print(f"  {line!r}", file=sys.stderr)
         return 1
     keys = {s.key for s in sites}
-    expected = keys - set(LEDGER_EXCLUSIONS)
+    try:
+        expected = profile_keys(root, sites, profile)
+    except (ValueError, OSError) as error:
+        print(f"FAIL: {error}", file=sys.stderr)
+        return 1
+    if not expected:
+        print("FAIL: ledger execution profile has no expected call sites", file=sys.stderr)
+        return 1
     unknown = sorted((entered | completed) - keys)
     orphan = sorted(completed - entered)
     no_entry = sorted(expected - entered)
@@ -2150,7 +2293,7 @@ jobs:
           if [ -n "${__OPTOUT__:-}" ]; then exit 1; fi
       - name: Run the default-run live ZK tests (real nargo/bb)
         run: |
-          cargo test -p sparq-zk-compose -p sparq-zk -- --test-threads=1
+          cargo test -p sparq-zk-compose -p sparq-zk -p sparq-zk-query -- --test-threads=1
       - name: __VERIFY__
         run: __VERIFYCMD__
 """
@@ -2546,7 +2689,9 @@ EVASION_RULES: dict[str, str] = {
 # one: `<file>:<line>` of the line the call starts on. Written down rather than read
 # back from the inventory, so a change to either side has to be noticed.
 _FIXTURE_KEYS = [
+    "crates/sparq-merkle-suite/tests/live.rs:5",
     "crates/sparq-zk-compose/src/thing.rs:11",
+    "crates/sparq-zk-query/src/thing.rs:11",
     "crates/sparq-zk-compose/tests/live.rs:5",
     "crates/sparq-zk/src/thing.rs:11",
     "crates/sparq-zk/tests/plain.rs:5",
@@ -2554,6 +2699,9 @@ _FIXTURE_KEYS = [
 
 
 _DECLARED = {
+    "sparq-zk-query-wasm": "",
+    "sparq-zk-query": "live src/thing.rs::src_live_case\n",
+    "sparq-merkle-suite": "live tests/live.rs::live_case\n",
     "sparq-zk": "live tests/plain.rs::plain_case\nlive src/thing.rs::src_live_case\n",
     "sparq-zk-compose": (
         "# the clean fixture's live and structural tests\n"
@@ -2588,6 +2736,7 @@ def _write_fixture(root: Path) -> None:
     for pkg, rel in DECLARED_REL.items():
         (root / rel).write_text(_DECLARED[pkg], encoding="utf-8")
     (root / "crates/sparq-zk-compose/tests/live.rs").write_text(_GOOD_LIVE, encoding="utf-8")
+    (root / "crates/sparq-merkle-suite/tests/live.rs").write_text(_GOOD_LIVE, encoding="utf-8")
     (root / "crates/sparq-zk/tests/plain.rs").write_text(_GOOD_PLAIN, encoding="utf-8")
     # A STRUCTURAL driver-route suite: it builds a CircuitProver but every arm it
     # accepts names a specific variant and its wildcard arm panics, so a missing
@@ -2757,7 +2906,11 @@ def self_test() -> int:
         return root
 
     def expect_clean(root: Path, label: str) -> None:
+        before = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
         findings, _ = static_findings(root)
+        after = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+        if before != after:
+            failures.append(f"{label}: validation changed fixture files")
         if findings:
             failures.append(f"{label} must be clean, got: " + "; ".join(map(str, findings)))
 
@@ -3100,13 +3253,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--check", action="store_true", help="check the tree (default)")
     ap.add_argument("--self-test", action="store_true", help="run the negative fixtures")
     ap.add_argument("--verify-ledger", metavar="PATH", help="verify a runtime ledger")
+    ap.add_argument("--profile", choices=("all", "estate", "query-hosted", "query-full", "query-package"), default="all", help="explicit workflow execution profile")
     ap.add_argument("--root", default=None, help="root to check (default: this repo)")
     args = ap.parse_args(argv)
     if args.self_test:
         return self_test()
     root = Path(args.root).resolve() if args.root else Path(__file__).resolve().parent.parent
     if args.verify_ledger:
-        return verify_ledger(root, Path(args.verify_ledger))
+        return verify_ledger(root, Path(args.verify_ledger), args.profile)
     return report_check(root)
 
 

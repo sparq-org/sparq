@@ -278,6 +278,7 @@ fn finish_serial(groups: Groups, ledger: &mut Ledger) -> Result<Graph, LoadError
     let mut graph = graph.unwrap_or_default();
     // Every graph is freshly built; reuse the admitted vector as the ordinary loaders do.
     graph.named = named;
+    graph.named_changed();
     Ok(graph)
 }
 

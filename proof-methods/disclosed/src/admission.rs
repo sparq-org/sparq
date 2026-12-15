@@ -41,7 +41,9 @@ pub(crate) fn admit_request(request: &Request) -> Result<(), Rejected> {
     if keys.is_empty()
         || keys.len() > MAX_AUTHORIZED_KEYS
         || keys.iter().any(|key| {
-            key.issuer.len() > MAX_IRI_BYTES || key.verification_method.len() > MAX_IRI_BYTES
+            key.public_key.len() > 33
+                || key.issuer.len() > MAX_IRI_BYTES
+                || key.verification_method.len() > MAX_IRI_BYTES
         })
     {
         return Err(Rejected("disclosed request key table capacity"));

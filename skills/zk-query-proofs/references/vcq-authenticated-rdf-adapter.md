@@ -84,13 +84,15 @@ Per credential, inside the pinned V5 guest and within fixed bounds, the relation
 - It parses the document and proof configuration as N-Quads (default graph only) and
   canonicalizes each with bounded RDFC-1.0/SHA-256.
 - It reads every check from those canonical bytes: one `DataIntegrityProof` node, typed
-  `cryptosuite` `eddsa-rdfc-2022`, one IRI `verificationMethod`, `proofPurpose assertionMethod`,
+  `cryptosuite` `eddsa-rdfc-2022` or `mldsa44-rdfc-2024`, one IRI `verificationMethod`, `proofPurpose assertionMethod`,
   and at most one `created` in a restricted whole-second UTC profile, never compared with a clock.
 - The method must be in the verifier's table, and the document's single issuer must equal that
   entry's pinned issuer.
-- It verifies strict Ed25519 over `SHA-256(canonical config) || SHA-256(canonical document)`.
+- It verifies strict Ed25519 or pure ML-DSA-44 over `SHA-256(canonical config) || SHA-256(canonical document)`
+  using RDFC-1.0 Appendix A for blank-node hashing and literal escaping.
 
-It then unions the hashed canonical documents into one default graph with per-credential
+The commitment and query mapping retain the original V5 encoding. The model
+unions the canonical documents into one default graph with per-credential
 blank-node scopes and evaluates the V3 query over that union.
 
 This is a bounded canonical RDF profile, **not** a Data Integrity processor. It does no
@@ -111,7 +113,9 @@ field: an entry's `issuer` is the only issuer-to-key authorization.
   `VerifierAgreedAnchor` and `HolderDeclared`. All are `ExactBounded`, with profile
   `urn:sparq:vcq:dialect:sparq-sparql11-graph-results:v3` / `urn:sparq:vcq:fragment:v3-static-admission`
   (the V3 language, unchanged). Assembly is `UnionDefaultGraph` and source evidence is
-  `IssuerAuthenticated`, with suite `urn:sparq:vcq:suite:di-eddsa-rdfc-2022:v5-bounded-canonical-rdf`.
+  `IssuerAuthenticated`, with suite `urn:sparq:vcq:suite:di-eddsa-rdfc-2022:v5-bounded-canonical-rdf`
+  or `urn:sparq:vcq:suite:di-mldsa44-rdfc-2024:v5-bounded-canonical-rdf`.
+  Every tuple of an instance names the single suite selected by its policy.
   Status is `NotRequested` and the holder `BearerAccepted`. Mapping is
   `urn:sparq:vcq:map:v5-scoped-canonical-union` and linking is
   `urn:sparq:vcq:link:authenticated-dataset-evaluation`.
@@ -135,7 +139,9 @@ These requests are rejected at admission (`TupleUnsupported`, `QueryProfileUnsup
 - another dialect;
 - a V3 or other-policy descriptor.
 
-The typed query-shape check then rejects a form mismatch, an ordered SELECT, DESCRIBE, an
+The authenticated request check refuses GRAPH as `vcq-authrdf-graph-unsupported`
+at preparation and verification. The typed query-shape check rejects a form
+mismatch, an ordered SELECT, DESCRIBE, an
 explicit base IRI, a parse failure, an unadmitted query and an oversized query.
 
 ## Policy binding
@@ -147,14 +153,14 @@ explicit base IRI, a parse failure, an unadmitted query and an oversized query.
 - Why not a second encoder: the model's policy encoder is private, and the model is out of scope.
   With every other sentinel field fixed, the model request digest depends only on its framed
   policy digest. That covers the suite and mapping profile tags, every fixed model bound, the
-  serialized V3 evaluation policy, and each entry's issuer, verification method and 32-byte key,
+  serialized V3 evaluation policy, and each entry's issuer, verification method and raw public key,
   sorted by method. So every authorized-key, method, issuer and evaluation-policy field changes
   the digest, while table order does not.
 - The model policy has no `created` or controller field. `created` is a signed proof option
   inside each credential. The signature and the commitment's proof-configuration hash cover it.
-- The suite, mapping and DESCRIBE policy each have one variant. An exhaustive match maps the
-  suite and mapping to this adapter's identifiers, so a new model variant fails to compile until
-  it has its own identifiers.
+- This adapter accepts hidden `EddsaRdfc2022` or `Mldsa44Rdfc2024` with listed keys and
+  `ScopedCanonicalUnion`. The [V5 model](authenticated-rdf-model.md#relation)
+  also supports P-256 and the Ed25519 Merkle suite through its separate API.
 - Invalid policies reject as `invalid` `vcq-authrdf-policy-invalid` at `request`:
   - an empty table, or more than 16 keys;
   - a relative or oversized IRI;
@@ -167,10 +173,16 @@ explicit base IRI, a parse failure, an unadmitted query and an oversized query.
   3. the suite, mapping, linking and relation identifiers, each a big-endian `u64` length and
      its bytes;
   4. as big-endian `u64`: query bytes (8,192), then `MAX_CREDENTIALS` 4, `MAX_AUTHORIZED_KEYS`
-     16, `MAX_IRI_BYTES` 512, `MAX_DOCUMENT_BYTES` 8,192, `MAX_PROOF_CONFIG_BYTES` 2,048,
+     16, `iri_bytes()` 512 (4096 for ML-DSA-44), `MAX_DOCUMENT_BYTES` 8,192,
+     `config_bytes()` 2,048 (8192 for ML-DSA-44),
      `MAX_TOTAL_BYTES` 32,768, `MAX_DOCUMENT_QUADS` 128, `MAX_PROOF_CONFIG_QUADS` 8,
-     `MAX_TOTAL_QUADS` 256 and `MAX_WITNESS_BYTES` 64,512;
+     `MAX_TOTAL_QUADS` 256 and [`MAX_WITNESS_BYTES`](../../../zk/sparql-evaluator/model/src/authenticated_rdf.rs)
+     298,880.
   5. as big-endian `u32`: the released-row (4,096) and presentation-byte (16 MiB) ceilings.
+
+The model bound includes the key length and space for ML-DSA-44 keys and signatures
+even for Ed25519 policies. Regenerate descriptors with `parameter_digest(policy)`
+and the approved guest pin.
 
 `Risc0AuthenticatedRdfV5::new` stores the policy with its table sorted by verification method,
 and the policy cannot be changed afterwards. Build one adapter per verifier policy. A different

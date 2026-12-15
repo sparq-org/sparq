@@ -268,7 +268,8 @@ pub fn facets(graph: &Graph, req: &FacetRequest) -> FacetResponse {
             {
                 #[cfg(feature = "numeric-facets")]
                 let numeric_predicate_iri = predicate_iri.clone();
-                let value = graph.dict().term(object).to_string();
+                let term = graph.dict().term(object);
+                let value = term.to_string();
                 *value_counts
                     .entry(predicate_iri)
                     .or_default()
@@ -277,6 +278,13 @@ pub fn facets(graph: &Graph, req: &FacetRequest) -> FacetResponse {
                 #[cfg(feature = "numeric-facets")]
                 if let Some(value) = graph
                     .numeric_value(object)
+                    .or_else(|| match &term {
+                        // Histograms use approximate values even for uncached decimals.
+                        Term::Literal(l) if l.datatype() == oxrdf::vocab::xsd::DECIMAL => {
+                            sparq_core::numeric_literal_f64(l.value(), l.datatype().as_str())
+                        }
+                        _ => None,
+                    })
                     .filter(|value| value.is_finite())
                 {
                     numeric_values

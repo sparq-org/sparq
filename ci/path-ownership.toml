@@ -131,6 +131,12 @@ differential-smoke = ["sparq-core", "sparq-engine", "sparq-bench"]
 pattern = "zk/sparql-evaluator/fixtures/conformance/raw-literal-whitespace.json"
 crates = ["sparq-engine"]
 
+# The JS result package's compiled circuit artifacts are read by the wasm
+# crate's ABI test (include_str!), so an artifact change re-runs it.
+[[map]]
+pattern = "js/zk-result/assets/**"
+crates = ["sparq-zk-result-wasm"]
+
 [[map]]
 pattern = "AGENTS.md"
 crates = ["sparq-kb"]
@@ -243,6 +249,56 @@ crates = ["sparq-zk-compose"]
 pattern = "zk/compose/compose_core/src/result_m5.nr"
 crates = ["sparq-zk-compose"]
 
+# The hidden-integer wrapper pin reads each member's main.nr with include_str!,
+# so a change to any compared source must re-run sparq-zk-compose.
+[[map]]
+pattern = "zk/compose/result_v2_k1_n16_p3_r4_f2_i64_d10/src/main.nr"
+crates = ["sparq-zk-compose"]
+
+[[map]]
+pattern = "zk/compose/result_v5_k1_n16_p3_r4_f2_i64_d10/src/main.nr"
+crates = ["sparq-zk-compose"]
+
+[[map]]
+pattern = "zk/compose/result_v2_k1_n16_p3_r4_f2_i64_d17/src/main.nr"
+crates = ["sparq-zk-compose"]
+
+[[map]]
+pattern = "zk/compose/result_v5_k1_n16_p3_r4_f2_i64_d17/src/main.nr"
+crates = ["sparq-zk-compose"]
+
+[[map]]
+pattern = "zk/compose/result_v2_k1_n16_p3_r4_f2_i64_d20/src/main.nr"
+crates = ["sparq-zk-compose"]
+
+[[map]]
+pattern = "zk/compose/result_v5_k1_n16_p3_r4_f2_i64_d20/src/main.nr"
+crates = ["sparq-zk-compose"]
+
+[[map]]
+pattern = "zk/compose/result_v2_k2_n16_p3_r4_f2_i64_d10/src/main.nr"
+crates = ["sparq-zk-compose"]
+
+[[map]]
+pattern = "zk/compose/result_v5_k2_n16_p3_r4_f2_i64_d10/src/main.nr"
+crates = ["sparq-zk-compose"]
+
+[[map]]
+pattern = "zk/compose/result_v2_k2_n16_p3_r4_f2_i64_d17/src/main.nr"
+crates = ["sparq-zk-compose"]
+
+[[map]]
+pattern = "zk/compose/result_v5_k2_n16_p3_r4_f2_i64_d17/src/main.nr"
+crates = ["sparq-zk-compose"]
+
+[[map]]
+pattern = "zk/compose/result_v2_k2_n16_p3_r4_f2_i64_d20/src/main.nr"
+crates = ["sparq-zk-compose"]
+
+[[map]]
+pattern = "zk/compose/result_v5_k2_n16_p3_r4_f2_i64_d20/src/main.nr"
+crates = ["sparq-zk-compose"]
+
 # sq-j506: the value-obligation diagnostic tests (crates/sparq-zk-compose/src/
 # value_obligation.rs) read the boolean value relation with include_str! to pin
 # that it constrains both operands, so a change to it must re-run sparq-zk-compose.
@@ -293,6 +349,17 @@ crates = ["sparq-zk-compose"]
 pattern = "site/scripts/capture-zk-manifest.mjs"
 crates = ["sparq-zk-compose"]
 
+# sparq-conformance's JSON-LD conversion suite (tests/jsonld_suite/fixtures.rs)
+# reads these repository JSON-LD documents. Matched before the site/** safe entry
+# (first match wins).
+[[map]]
+pattern = "bench/jsonld/fixtures/**"
+crates = ["sparq-conformance"]
+
+[[map]]
+pattern = "site/public/ns/**"
+crates = ["sparq-conformance"]
+
 # ---------------------------------------------------------------------------
 # ADDITIONAL-READERS (`readers`, sq-m4bxc [FABLE-5]) — sibling-crate inputs read
 # across a boundary where a real cargo dep edge would be a forbidden CYCLE, so no
@@ -318,6 +385,23 @@ crates = ["sparq-zk-compose"]
 # the ORDINARY reverse-dependency closure over real cargo edges — the selector
 # reaches all three without a map entry. Do not re-add them; re-adding one would
 # mean a cross-package `include_str!` came back (see sq-3705).
+
+# sparq-conformance's JSON-LD conversion suite reads these sibling-crate fixtures.
+# It has no cargo edge to either crate, so they are additional readers.
+[[map]]
+pattern = "crates/sparq-lws-core/tests/fixtures/storage-description/**"
+readers = ["sparq-conformance"]
+
+[[map]]
+pattern = "crates/sparq-jsonld-registry/contexts/**"
+readers = ["sparq-conformance"]
+
+# sparq-vc's published vc-di-ecdsa vector test reads sparq-zk's W3C credential
+# fixture. sparq-zk DEPENDS ON sparq-vc (optional), so the reverse dev-dep would be
+# a cycle: additional-readers instead.
+[[map]]
+pattern = "crates/sparq-zk/tests/fixtures/w3c-di-vectors/**"
+readers = ["sparq-vc"]
 
 # Cross-crate ODRL fixture read by sparq-policy's differential parser test.
 [[map]]
@@ -429,3 +513,71 @@ safe = true
 [[map]]
 pattern = "ci/formal-verification.toml"
 safe = true
+
+# The Noir query method library. sparq-zk-query compiles generated programs against
+# it (statement layout pin, native execution and proof tests) and sparq-merkle-suite
+# pins the suite constants it declares, so a change re-runs both.
+[[map]]
+pattern = "zk/noir-query/**"
+crates = ["sparq-zk-query", "sparq-merkle-suite"]
+
+# The conformance corpus the query method's coverage manifest is ratcheted against.
+[[map]]
+pattern = "zk/sparql-evaluator/fixtures/conformance/cases.json"
+crates = ["sparq-zk-query"]
+
+# The closed operators also execute the corpus's core dataset
+# (tests/closed_operators.rs, tests/closed_plan_group.rs).
+[[map]]
+pattern = "zk/sparql-evaluator/fixtures/conformance/core.nt"
+crates = ["sparq-zk-query"]
+
+# sparq-zk-query's and sparq-zk-acir's native tests copy the Noir library roots they compile against
+# (zk/noir-query/core, zk/compose/compose_core, zk/dual-leaf-v2) from the zk root.
+[[map]]
+pattern = "zk"
+crates = ["sparq-zk-query", "sparq-zk-acir"]
+
+[[map]]
+pattern = "zk/compose/compose_core/**"
+readers = ["sparq-zk-query", "sparq-merkle-suite"]
+
+[[map]]
+pattern = "zk/dual-leaf-v2/**"
+readers = ["sparq-zk-query"]
+
+# sparq-merkle-suite's parity test compiles the frozen zkVM model's SHA-256 suite
+# source and reads its vectors, so a change to either re-runs the parity test.
+[[map]]
+pattern = "zk/sparql-evaluator/model/src/merkle_suite.rs"
+crates = ["sparq-merkle-suite"]
+
+[[map]]
+pattern = "zk/sparql-evaluator/model/tests/merkle_suite.rs"
+crates = ["sparq-merkle-suite"]
+
+# sparq-merkle-suite's and sparq-zk-query's live tests compile generated programs
+# against compose_core and pass its root to nargo as a path dependency. The directory entry attributes the library root the tests name; the shared readers
+# entry above unions the crate into the run set for every file beneath it.
+[[map]]
+pattern = "zk/compose/compose_core"
+crates = ["sparq-zk-query", "sparq-merkle-suite"]
+
+# The native holder and query adapter both embed the published catalogue.
+[[map]]
+pattern = "js/zk-query/assets/catalogue.json"
+crates = ["sparq-zk-query-wasm", "sparq-zk-query", "sparq-zk-acir"]
+
+# The direct ACIR tests read the package's n0 witness fixture.
+[[map]]
+pattern = "js/zk-query/test/fixtures/n0.json"
+crates = ["sparq-zk-query-wasm", "sparq-zk-acir"]
+
+# The query adapter embeds binary pins for independent validation.
+[[map]]
+pattern = "js/zk-query/**"
+crates = ["sparq-zk-query-wasm"]
+
+[[map]]
+pattern = "js/zk-shared/**"
+crates = ["sparq-zk-query-wasm", "sparq-zk-result-wasm"]

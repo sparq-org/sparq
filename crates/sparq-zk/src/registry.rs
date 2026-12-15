@@ -49,7 +49,7 @@ pub const ZK_CRYPTOSUITE: &str = "https://sparq.dev/ns/zk#cryptosuite";
 /// *sparq* scheme the in-circuit / verifier-side query proof binds to
 /// (`poseidon2-schnorr-v1`); `zk:sourceCryptosuite` is *back-compat / perf-
 /// comparison provenance only* — it records which W3C suite (`eddsa-rdfc-2022`,
-/// `ecdsa-rdfc-2019`, …) the credential carried before it was off-circuit
+/// `ecdsa-rdfc-2019`, `mldsa44-rdfc-2024`, …) the credential carried before it was off-circuit
 /// verified and re-committed. It is **NOT** a re-verifiable in-proof property
 /// (§5.3): the query proof does not re-check the VC's Data-Integrity signature.
 /// Recorded as a plain literal (the verbatim `proof.cryptosuite` value, which is
@@ -654,7 +654,7 @@ pub fn install_registry(graph: &mut Graph, entries: &[RegistryEntry]) -> Result<
 /// are dropped.
 pub fn read_registry(graph: &Graph) -> Vec<RegistryEntry> {
     let name = Term::NamedNode(NamedNode::new_unchecked(ZK_GRAPH));
-    let Some((_, reg)) = graph.named().iter().find(|(gname, _)| *gname == name) else {
+    let Some(reg) = graph.named_graph(&name) else {
         return Vec::new();
     };
 

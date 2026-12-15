@@ -2,7 +2,7 @@
 //! targets, paths and constraint components.
 
 use crate::path::Path;
-use crate::view::{GraphView, RDF_TYPE};
+use crate::view::{GraphView, RDFS_SUBCLASS_OF, RDF_TYPE};
 use oxrdf::Term;
 use rustc_hash::FxHashMap;
 use sparq_core::Graph;
@@ -398,6 +398,7 @@ pub struct Shape {
     /// sh:message literals, copied into results.
     pub messages: Vec<Term>,
     pub deactivated: bool,
+    pub(crate) conditions: Vec<usize>,
     /// Child property shapes (sh:property) — also feeds sh:closed.
     pub property_children: Vec<usize>,
     /// (sq-rnkdh) SHACL 1.2 `sh:values [ sh:select … ]` /
@@ -571,6 +572,12 @@ impl ShapesModel {
         ] {
             roots.extend(g.subjects_of(&sh(pred)));
         }
+        // A condition is a shape even when its owner is an inference rule.
+        roots.extend(
+            g.objects_of(&sh("condition"))
+                .into_iter()
+                .filter(|condition| matches!(condition, Term::NamedNode(_) | Term::BlankNode(_))),
+        );
         // Implicit class shapes: a node that is an rdfs:Class with SHACL constraints is
         // itself a node shape (with an implicit class target) per the SHACL spec. Root discovery
         // previously only collected explicitly-typed shapes and shapes with sh:target* — so an
@@ -581,8 +588,87 @@ impl ShapesModel {
         for t in g.triples(None, Some(RDF_TYPE), Some(&iri(RDFS_CLASS))) {
             roots.push(t[0].clone());
         }
+        // Conformance expressions may compute the name of an untyped shape.
+        // Resolve named definitions once, before evaluation needs their ids.
+        if !g
+            .subjects_of("http://www.w3.org/ns/shacl-node-expr#conformsToShape")
+            .is_empty()
+            || !g.subjects_of(&sh("conformsToShape")).is_empty()
+        {
+            // Built-in constraint-component parameters, plus user-declared ones.
+            let mut parameters: rustc_hash::FxHashSet<String> = [
+                "and",
+                "class",
+                "closed",
+                "datatype",
+                "disjoint",
+                "equals",
+                "expression",
+                "flags",
+                "hasValue",
+                "ignoredProperties",
+                "in",
+                "languageIn",
+                "lessThan",
+                "lessThanOrEquals",
+                "maxCount",
+                "maxExclusive",
+                "maxInclusive",
+                "maxLength",
+                "maxListLength",
+                "memberShape",
+                "minCount",
+                "minExclusive",
+                "minInclusive",
+                "minLength",
+                "minListLength",
+                "node",
+                "nodeByExpression",
+                "nodeKind",
+                "not",
+                "or",
+                "pattern",
+                "property",
+                "qualifiedMaxCount",
+                "qualifiedMinCount",
+                "qualifiedValueShape",
+                "qualifiedValueShapesDisjoint",
+                "reificationRequired",
+                "reifierShape",
+                "rootClass",
+                "singleLine",
+                "someValue",
+                "sparql",
+                "subsetOf",
+                "uniqueLang",
+                "uniqueMembers",
+                "uniqueValuesFor",
+                "xone",
+            ]
+            .into_iter()
+            .map(sh)
+            .collect();
+            parameters.extend(
+                m.components
+                    .iter()
+                    .flat_map(|component| component.parameters.iter().map(|p| p.predicate.clone())),
+            );
+            for predicate in parameters {
+                roots.extend(
+                    g.subjects_of(&predicate)
+                        .into_iter()
+                        .filter(|node| matches!(node, Term::NamedNode(_))),
+                );
+            }
+        }
+
         for root in crate::view::dedup(roots) {
             m.shape_id(&g, &root);
+        }
+
+        // Custom bodies can contain inline shapes even when the call site does not.
+        for [_, _, body] in g.triples(None, Some(&sh("bodyExpression")), None) {
+            m.register_node_expr_shapes(shapes_graph, &body);
         }
 
         // Fix up qualified-value-shape sibling lists: the qualified shapes of the
@@ -753,6 +839,39 @@ impl ShapesModel {
         }
     }
 
+    /// Intern a shape or rule's conditions and their shape-class superclasses.
+    pub(crate) fn condition_ids(&mut self, g: &GraphView, owner: &Term) -> Vec<usize> {
+        let mut conditions = Vec::new();
+        let is_shape_class = |node: &Term| {
+            g.is_instance_of(node, &iri(&sh("ShapeClass")))
+                || (g.is_instance_of(node, &iri(&sh("NodeShape")))
+                    && g.is_instance_of(node, &iri(RDFS_CLASS)))
+        };
+        let mut visited = rustc_hash::FxHashSet::default();
+        for condition in g.objects(owner, &sh("condition")) {
+            if !matches!(condition, Term::NamedNode(_) | Term::BlankNode(_)) {
+                self.record_ill_formed(owner, "condition", "expected a shape".into());
+                continue;
+            }
+            if is_shape_class(&condition) {
+                let mut pending = g.objects(&condition, RDFS_SUBCLASS_OF);
+                while let Some(class) = pending.pop() {
+                    if visited.insert(class.clone()) {
+                        if is_shape_class(&class) {
+                            conditions.push(class.clone());
+                        }
+                        pending.extend(g.objects(&class, RDFS_SUBCLASS_OF));
+                    }
+                }
+            }
+            conditions.push(condition);
+        }
+        crate::view::dedup(conditions)
+            .iter()
+            .map(|condition| self.shape_id(g, condition))
+            .collect()
+    }
+
     /// (sq-5q76d) The shapes-graph-declared `sh:conformanceDisallows`
     /// severity set (full IRIs), or `None` when the graph declares none (the
     /// default {Violation, Warning, Info} then applies). Used by
@@ -848,7 +967,6 @@ impl ShapesModel {
     /// seam): the same on-demand inline-shape registration the `sh:expression`
     /// constraint parse does, so a `findFirst`/`matchAll`/`nodesMatching`/
     /// `filterShape` over an anonymous `[ … ]` shape resolves at eval time.
-    #[cfg(feature = "shacl-af")]
     pub(crate) fn register_node_expr_shapes(&mut self, shapes_graph: &Graph, expr: &Term) {
         self.register_expression_shapes(shapes_graph, expr, 0);
     }
@@ -856,7 +974,6 @@ impl ShapesModel {
     /// Walks an expression term registering inline `sh:filterShape` / function
     /// filter shapes (`shnex:`/`sh:` `findFirst`/`matchAll`/`nodesMatching`) as
     /// shapes so they resolve. Depth-bounded against pathological cyclic graphs.
-    #[cfg(feature = "shacl-af")]
     fn register_expression_shapes(&mut self, shapes_graph: &Graph, term: &Term, depth: usize) {
         if depth > 64 || matches!(term, Term::Literal(_)) {
             return;
@@ -890,7 +1007,6 @@ impl ShapesModel {
     /// carry no `rdf:type`/target, so they are not roots; this lets the function
     /// registry register such a shape and then check conformance against it.
     /// `None` only if `node` is a literal (literals are never shapes).
-    #[cfg(feature = "shacl-af")]
     pub(crate) fn ensure_shape(&mut self, shapes_graph: &Graph, node: &Term) -> Option<usize> {
         if matches!(node, Term::Literal(_)) {
             return None;
@@ -921,6 +1037,7 @@ impl ShapesModel {
             severity: sh("Violation"),
             messages: Vec::new(),
             deactivated: false,
+            conditions: Vec::new(),
             property_children: Vec::new(),
             value_expr: None,
             value_constant: None,
@@ -1082,6 +1199,7 @@ impl ShapesModel {
                 g.object(node, &sh("deactivated")),
                 Some(Term::Literal(l)) if l.value() == "true"
             ),
+            conditions: self.condition_ids(g, node),
             property_children: Vec::new(),
             value_expr: None,
             value_constant: None,

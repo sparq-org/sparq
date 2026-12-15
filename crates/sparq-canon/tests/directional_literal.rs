@@ -33,6 +33,9 @@ fn standard_dataset_paths_reject_directional_literal_with_typed_error() {
     assert_directional(sparq_canon::canonicalize(&ds));
     assert_directional(sparq_canon::canonicalize_quads(&ds));
     assert_directional(sparq_canon::issue_quads(&ds));
+    assert_directional(sparq_canon::issue_quads_appendix_a_with::<sha2::Sha256>(
+        &ds,
+    ));
     assert_directional(sparq_canon::issued_identifiers(&ds));
 }
 

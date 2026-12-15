@@ -59,10 +59,14 @@ fn multiset(g: &Graph, q: &str) -> Table {
 
 /// Runs `q` with the theta anti-join forced OFF then ON, returning both multisets.
 fn on_off(g: &Graph, q: &str) -> (Table, Table) {
+    theta_variants(|| multiset(g, q))
+}
+
+fn theta_variants<T>(run: impl Fn() -> T) -> (T, T) {
     let prev = theta_antijoin_testing::set_enabled(false);
-    let off = multiset(g, q);
+    let off = run();
     theta_antijoin_testing::set_enabled(true);
-    let on = multiset(g, q);
+    let on = run();
     theta_antijoin_testing::set_enabled(prev);
     (off, on)
 }
@@ -172,7 +176,8 @@ fn literal_correlation_value_correct() {
     // it. Correlate on a shared integer KEY that appears in two lexical forms.
     let g = load(
         "ex:d0 ex:key \"1\"^^xsd:integer .   ex:d0 ex:rank \"5\"^^xsd:integer .
-         ex:d1 ex:key \"01\"^^xsd:integer .  ex:d1 ex:rank \"3\"^^xsd:integer .",
+         ex:d1 ex:key \"01\"^^xsd:integer .  ex:d1 ex:rank \"3\"^^xsd:integer .
+         ex:d2 ex:key 2 . ex:d2 ex:rank 1 .",
     );
     // Anti-join: a document with NO other document of the SAME key value and a lower
     // rank. d0 (key=1, rank=5) and d1 (key=01≡1, rank=3): d1's rank 3 < d0's rank 5,
@@ -188,9 +193,9 @@ fn literal_correlation_value_correct() {
     }";
     let (off, on) = on_off(&g, q);
     assert_eq!(off, on, "literal value-equality correlation differs on vs off");
-    // Only d1 survives (its rank is the minimum for key value 1).
-    assert_eq!(on.len(), 1, "exactly one document (d1) survives the value-correct anti-join");
-    assert_eq!(on[0][0].as_deref(), Some("<http://example.org/d1>"));
+    // Skipping the key recheck would let the lower-ranked d2 eliminate d1.
+    let docs: Vec<_> = on.iter().map(|row| row[0].as_deref().unwrap()).collect();
+    assert_eq!(docs, ["<http://example.org/d1>", "<http://example.org/d2>"]);
 }
 
 #[test]
@@ -500,6 +505,720 @@ fn sameterm_literal_hash_path_equivalence() {
 }
 
 #[test]
+fn hash_value_comparisons_include_rows_outside_identity_buckets() {
+    // All right keys are value-equal to left keys, but have distinct IDs.
+    let mut ttl = String::new();
+    let mut all = Table::new();
+    for i in 1..=65 {
+        ttl.push_str(&format!(
+            "ex:d{i} ex:left {i} . ex:w{i} ex:right \"0{i}\"^^xsd:integer .\n"
+        ));
+        all.push(vec![Some(format!("<http://example.org/d{i}>"))]);
+    }
+    all.sort();
+    let g = load(&ttl);
+    let none = Table::new();
+    for (relation, expected) in [
+        ("sameTerm(?a, ?b)", &all),
+        ("?a = ?b", &none),
+        ("?a IN (?b)", &none),
+    ] {
+        let q = format!(
+            "SELECT ?d {{
+                ?d ex:left ?a
+                OPTIONAL {{ ?w ex:right ?b FILTER({relation}) }}
+                FILTER(!bound(?w))
+            }}"
+        );
+        theta_antijoin_testing::reset_stats();
+        let (off, on) = on_off(&g, &q);
+        assert_eq!(
+            theta_antijoin_testing::stats(),
+            (true, 65, 65),
+            "{relation}"
+        );
+        assert_eq!(on, off, "{relation}");
+        assert_eq!(&on, expected, "{relation}");
+    }
+}
+
+fn assert_small_term_seed(first: &str, second: &str, identical: bool) {
+    let mut ttl = format!(
+        "ex:d0 ex:selected true; ex:key {first}; ex:rank 5 .
+         ex:d1 ex:selected true; ex:key {second}; ex:rank 3 .\n"
+    );
+    for i in 0..20 {
+        ttl.push_str(&format!("ex:noise{i} ex:key \"noise{i}\"; ex:rank 1 .\n"));
+    }
+    let g = load(&ttl);
+    let q = "SELECT ?d WHERE {
+        ?d ex:selected true; ex:key ?k; ex:rank ?r
+        OPTIONAL {
+          ?d2 ex:key ?k2; ex:rank ?r2
+          FILTER (sameTerm(?k, ?k2) && ?r2 < ?r && (isLiteral(?k2) || isBlank(?k2)))
+        } FILTER(!bound(?k2))
+    }";
+    theta_antijoin_testing::reset_stats();
+    let (off, on) = on_off(&g, q);
+    assert_eq!(off, on, "sameTerm seed differs for {first} / {second}");
+    let expected = if identical {
+        vec![vec![Some("<http://example.org/d1>".to_string())]]
+    } else {
+        vec![
+            vec![Some("<http://example.org/d0>".to_string())],
+            vec![Some("<http://example.org/d1>".to_string())],
+        ]
+    };
+    assert_eq!(on, expected, "term identity changed for {first} / {second}");
+    // The seeded child returns just the selected documents across all groups.
+    // An unseeded scan would include every noise document for each key.
+    assert_eq!(
+        theta_antijoin_testing::stats(),
+        (true, 2, if identical { 1 } else { 2 })
+    );
+}
+
+#[test]
+fn sameterm_small_literal_seed_preserves_term_identity() {
+    for (first, second, identical) in [
+        ("\"1\"^^xsd:integer", "\"01\"^^xsd:integer", false),
+        ("\"1\"^^xsd:integer", "\"1.0\"^^xsd:decimal", false),
+        ("\"hello\"", "\"hello\"^^xsd:string", true),
+        ("\"hello\"@EN", "\"hello\"@en", true),
+        ("\"hello\"@en", "\"hello\"@fr", false),
+    ] {
+        assert_small_term_seed(first, second, identical);
+    }
+}
+
+#[test]
+fn sameterm_small_blank_seed_preserves_term_identity() {
+    assert_small_term_seed("_:shared", "_:shared", true);
+    assert_small_term_seed("_:first", "_:second", false);
+}
+
+#[test]
+fn sameterm_small_blank_subject_seed_keeps_query_blank_scope() {
+    let g = load(
+        "_:a ex:selected true; ex:rank 5; ex:next _:b .
+         _:b ex:selected true; ex:rank 3; ex:next _:a .
+         _:other ex:rank 1; ex:next _:a .",
+    );
+    let q = "SELECT ?r WHERE {
+        ?k ex:selected true; ex:rank ?r
+        OPTIONAL {
+          ?k2 ex:rank ?r2; ex:next _:queryBlank .
+          _:queryBlank ex:rank ?r3
+          FILTER (sameTerm(?k, ?k2) && ?r2 < ?r)
+        } FILTER(!bound(?k2))
+    }";
+    theta_antijoin_testing::reset_stats();
+    let (off, on) = on_off(&g, q);
+    assert_eq!(off, on);
+    assert_eq!(on.len(), 2, "both distinct blank subjects must survive");
+    assert_eq!(theta_antijoin_testing::stats(), (true, 2, 2));
+}
+
+#[test]
+fn sameterm_small_mixed_keys_seed_every_occurrence() {
+    let g = load(
+        r#"ex:d ex:key "a"; ex:owner _:a .
+           ex:x ex:key "a"; ex:owner _:a; ex:mirror "a" .
+           ex:y ex:key "a"; ex:owner _:b; ex:mirror "a" .
+           ex:z ex:key "a"; ex:owner _:a; ex:mirror "b" ."#,
+    );
+    let q = "SELECT ?k WHERE {
+        ex:d ex:key ?k; ex:owner ?owner
+        OPTIONAL {
+          ?w ex:key ?inner; ex:owner ?other; ex:mirror ?inner
+          FILTER(sameTerm(?inner, ?k) && ?owner = ?other && isBlank(?other))
+        } FILTER(!bound(?w))
+    }";
+    theta_antijoin_testing::reset_stats();
+    let (off, on) = on_off(&g, q);
+    assert_eq!(on, off);
+    assert!(on.is_empty());
+    assert_eq!(theta_antijoin_testing::stats(), (true, 1, 1));
+}
+
+#[test]
+fn sameterm_small_local_miss_and_conflicting_keys() {
+    let g = load(r#"ex:d ex:key ex:a, ex:b, "b" ."#);
+    // A later constraint on the same inner slot must not overwrite the first.
+    // The absent literal has a query-local id and cannot match a graph row.
+    let q = r#"SELECT ?a WHERE {
+        VALUES (?a ?b) { (ex:a ex:b) ("missing" "b") ("b" "b") }
+        OPTIONAL {
+          ?w ex:key ?k FILTER(sameTerm(?a, ?k) && sameTerm(?b, ?k))
+        } FILTER(!bound(?w))
+    }"#;
+    theta_antijoin_testing::reset_stats();
+    let (off, on) = on_off(&g, q);
+    assert_eq!(on, off);
+    assert_eq!(
+        on,
+        vec![
+            vec![Some("\"missing\"".to_owned())],
+            vec![Some("<http://example.org/a>".to_owned())]
+        ]
+    );
+    assert_eq!(theta_antijoin_testing::stats(), (true, 2, 3));
+    let trace = sparq_engine::explain_analyze(&g, &format!("{PFX}{q}")).unwrap();
+    assert!(
+        trace
+            .lines()
+            .any(|l| l.trim_start().starts_with("BGP") && l.contains("rows=0 ")),
+        "{trace}"
+    );
+}
+
+#[test]
+fn sameterm_small_seed_respects_scope_and_triple_terms() {
+    let g = load(
+        r#"ex:d0 ex:key "hello"; ex:rank 5 .
+           ex:d1 ex:key "hello"; ex:rank 3 .
+           ex:other ex:key "other"; ex:rank 1 .
+           ex:d1 ex:fact <<( ex:x ex:rank 7 )>> .
+           ex:other ex:fact <<( ex:y ex:rank 1 )>> ."#,
+    );
+    // The global winner has a different key. Seeding below LIMIT would
+    // incorrectly pick d1 and eliminate d0, just as the flat BGP does.
+    for (right, survives, rows) in [
+        ("?d2 ex:key ?k2; ex:rank ?r2", false, 2),
+        // Only the unrelated key has a lower rank inside its triple term.
+        ("?d2 ex:key ?k2; ex:fact <<( ?x ex:rank ?r2 )>>", true, 2),
+        (
+            "{ SELECT ?k2 ?r2 WHERE { ?d2 ex:key ?k2; ex:rank ?r2 } ORDER BY ?r2 LIMIT 1 }",
+            true,
+            1,
+        ),
+    ] {
+        let q = format!(
+            "SELECT ?d WHERE {{
+            VALUES ?d {{ ex:d0 }} ?d ex:key ?k; ex:rank ?r
+            OPTIONAL {{ {right} FILTER (sameTerm(?k, ?k2) && ?r2 < ?r) }}
+            FILTER(!bound(?k2))
+        }}"
+        );
+        theta_antijoin_testing::reset_stats();
+        let (off, on) = on_off(&g, &q);
+        assert_eq!(off, on);
+        if survives {
+            assert_eq!(on, vec![vec![Some("<http://example.org/d0>".to_owned())]]);
+        } else {
+            assert!(on.is_empty());
+        }
+        assert_eq!(theta_antijoin_testing::stats(), (true, rows, 1));
+    }
+}
+
+#[test]
+fn sameterm_seed_respects_captured_operand() {
+    for (stored, captured) in [(r#""a""#, r#""b""#), ("ex:a", "ex:b")] {
+        let g = load(&format!("ex:d ex:key {stored} ."));
+        let q = format!(
+            "SELECT ?k2 WHERE {{
+            VALUES ?k2 {{ {captured} }}
+            FILTER EXISTS {{
+                ?d ex:key ?k
+                OPTIONAL {{ ?w ex:key ?k2 FILTER(sameTerm(?k, ?k2)) }}
+                FILTER(!bound(?w))
+            }}
+        }}"
+        );
+        let (off, on) = on_off(&g, &q);
+        assert_eq!(off.len(), 1);
+        assert_eq!(on, off, "captured {captured}");
+    }
+}
+
+#[test]
+fn sameterm_seed_keeps_temporal_capacity_checks() {
+    let mut ttl = String::from(r#"ex:d ex:key "3000-01-01T00:00:00Z"^^xsd:dateTime ."#);
+    let budget = sparq_engine::QueryBudget {
+        temporal_year_range: Some((1900, 2100)),
+        ..sparq_engine::QueryBudget::unlimited()
+    };
+    let q = format!(
+        "{PFX}SELECT ?d {{
+        ?d ex:key ?k OPTIONAL {{ ?w ex:key ?k2 FILTER(sameTerm(?k, ?k2)) }}
+        FILTER(!bound(?k2))
+    }}"
+    );
+    // Both the small seed and the large hash probe can elide the comparison.
+    for large in [false, true] {
+        if large {
+            for i in 0..70 {
+                ttl.push_str(&format!("\nex:d{i} ex:key {i} ."));
+            }
+        }
+        let g = load(&ttl);
+        let (off, on) = theta_variants(|| sparq_engine::query_with_budget(&g, &q, &budget));
+        let error = off.unwrap_err();
+        assert!(error.contains("temporal-year"));
+        assert_eq!(on.unwrap_err(), error);
+    }
+}
+
+#[test]
+fn theta_preserves_numeric_capacity_errors_on_mixed_terms() {
+    use sparq_engine::{EvaluationCapacity, PreparedQuery, QueryBudget, QueryFailure};
+
+    let budget = QueryBudget {
+        strict_numeric_capacity: true,
+        ..QueryBudget::unlimited()
+    };
+    let mut ttl = String::from(
+        r#"ex:d ex:key "s"; ex:owner _:a .
+           ex:w ex:key2 "s"; ex:owner2 "9223372036854775808"^^xsd:integer ."#,
+    );
+    // A blank node probe could skip the checked numeric operand on either strategy.
+    for large in [false, true] {
+        if large {
+            for i in 0..64 {
+                ttl.push_str(&format!("\nex:d{i} ex:key \"s\"; ex:owner _:b{i} ."));
+            }
+        }
+        let g = load(&ttl);
+        for cond in ["sameTerm(?k, ?k2) && ?b = ?b2", "?b = ?b2", "?b IN (?b2)"] {
+            let q = PreparedQuery::parse(&format!(
+                "{PFX}SELECT ?d {{
+                    ?d ex:key ?k; ex:owner ?b
+                    OPTIONAL {{ ?w ex:key2 ?k2; ex:owner2 ?b2 FILTER({cond}) }}
+                    FILTER(!bound(?w))
+                }}"
+            ))
+            .unwrap();
+            let (off, on) = theta_variants(|| {
+                sparq_engine::query_prepared_with_budget_detailed(&g, &q, &budget)
+            });
+            let expected = QueryFailure::Capacity(EvaluationCapacity::NumericRepresentation);
+            assert_eq!(off.unwrap_err(), expected, "{cond}");
+            assert_eq!(on.unwrap_err(), expected, "{cond}");
+        }
+    }
+}
+
+fn candidate_order_graph() -> Graph {
+    load(
+        r#"ex:a ex:key "K" . ex:b ex:key "K" .
+           ex:b ex:p ex:x . ex:a ex:p ex:y .
+           ex:x ex:q 1 . ex:y ex:q 2 .
+           ex:c ex:key "L"; ex:p ex:z ."#,
+    )
+}
+
+#[test]
+fn theta_preserves_hard_errors_in_nested_conditions() {
+    let g = candidate_order_graph();
+    // Swap which candidate succeeds. With ?w = ?w both candidates succeed
+    // and the OR must short-circuit without raising the error at all.
+    for success in ["ex:b", "ex:a", "?w"] {
+        for (expr, diagnostic) in [
+            ("ex:missing(?rank)", "unsupported SPARQL function"),
+            ("xsd:integer()", "unsupported SPARQL function"),
+            ("xsd:integer(?rank, 0)", "unsupported SPARQL function"),
+            ("xsd:unknown(?rank)", "unsupported SPARQL function"),
+            (
+                "isLiteral(ex:missing(?rank))",
+                "unsupported SPARQL function",
+            ),
+            (
+                "EXISTS { ?o ex:q+ <<( ?j ex:p ex:v )>> }",
+                "variable where a term was expected",
+            ),
+            #[cfg(not(feature = "regex"))]
+            ("REGEX(STR(?rank), '1')", "unsupported SPARQL function"),
+            #[cfg(not(feature = "digest"))]
+            ("SHA256(STR(?rank)) = ''", "unsupported SPARQL function"),
+        ] {
+            let q = format!(
+                r#"{PFX}SELECT ?k {{
+                    VALUES ?k {{ "K" }}
+                    OPTIONAL {{
+                        ?w ex:key ?k2; ex:p ?v . ?v ex:q ?rank
+                        FILTER(sameTerm(?k, ?k2) && (?w = {success} || {expr}))
+                    }}
+                    FILTER(!bound(?w))
+                }}"#
+            );
+            let (off, on) = theta_variants(|| query(&g, &q));
+            if success == "?w" {
+                assert!(off.unwrap().rows.is_empty());
+                assert!(on.unwrap().rows.is_empty());
+                continue;
+            }
+            let error = off.unwrap_err();
+            assert!(error.contains(diagnostic), "{error}");
+            assert_eq!(on.unwrap_err(), error, "{success} / {expr}");
+        }
+    }
+}
+
+// Give each execution a fresh callback that fails only on its first lookup.
+fn with_transient_lookup(g: &Graph, q: &str) -> (Table, Vec<String>) {
+    use std::sync::{Arc, Mutex};
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&calls);
+    let mut registry = sparq_engine::FunctionRegistry::new();
+    registry.register("http://example.org/resolve", move |args| {
+        let mut seen = seen.lock().unwrap();
+        seen.push(args[0].to_string());
+        if seen.len() == 1 {
+            return Err("transient lookup failure".into());
+        }
+        Ok(oxrdf::Literal::from(true).into())
+    });
+    let rows = sparq_engine::with_functions(&registry, || multiset(g, q));
+    let calls = calls.lock().unwrap().clone();
+    (rows, calls)
+}
+
+#[test]
+fn sameterm_seed_preserves_extension_candidate_order() {
+    let g = candidate_order_graph();
+    let q = r#"SELECT ?k {
+        VALUES ?k { "K" }
+        OPTIONAL {
+            ?w ex:key ?k2; ex:p ?v . ?v ex:q ?rank
+            FILTER(sameTerm(?k, ?k2) && ex:resolve(?rank) && ?rank = 1)
+        }
+        FILTER(!bound(?w))
+    }"#;
+    let (off, on) = theta_variants(|| with_transient_lookup(&g, q));
+    assert_eq!(off.1.len(), 2);
+    assert!(off.0.is_empty());
+    assert_eq!(on, off);
+}
+
+#[test]
+fn sameterm_seed_preserves_extension_outer_order() {
+    let g = load(
+        r#"ex:w1 ex:amount 1; ex:rank "1" .
+           ex:w2 ex:amount 2; ex:rank "1" ."#,
+    );
+    // a fails before the lookup. Grouping by price alone moves c ahead of b
+    // and gives the transient failure to the wrong record.
+    for billed in ["?billed = ?amount", "?amount IN (?billed)"] {
+        let q = format!(
+            "SELECT ?id {{
+                VALUES (?id ?price ?billed) {{ (ex:a 1 5) (ex:b 2 2) (ex:c 1 1) }}
+                OPTIONAL {{
+                    ?w ex:amount ?amount; ex:rank ?rank
+                    FILTER(sameTerm(?price, ?amount) && {billed} &&
+                           xsd:integer(?rank) < 2 && ex:resolve(?id))
+                }}
+                FILTER(!bound(?w))
+            }}"
+        );
+        let (off, on) = theta_variants(|| with_transient_lookup(&g, &q));
+        assert_eq!(off.1, ["<http://example.org/b>", "<http://example.org/c>"]);
+        assert_eq!(
+            off.0,
+            vec![
+                vec![Some("<http://example.org/a>".to_owned())],
+                vec![Some("<http://example.org/b>".to_owned())],
+            ]
+        );
+        assert_eq!(on, off, "{billed}");
+    }
+}
+
+fn small_row_budget() -> sparq_engine::QueryBudget {
+    sparq_engine::QueryBudget {
+        max_rows: Some(30),
+        ..sparq_engine::QueryBudget::unlimited()
+    }
+}
+
+fn cast_graph(n: usize) -> Graph {
+    let mut ttl = String::new();
+    for i in 0..n {
+        ttl.push_str(&format!("ex:p{i} ex:key ex:k{i}; ex:rank \"{i}\" .\n"));
+    }
+    load(&ttl)
+}
+
+#[test]
+fn theta_unary_cast_keeps_iri_seed_under_row_budget() {
+    let g = cast_graph(40);
+    let budget = small_row_budget();
+    let mut registry = sparq_engine::FunctionRegistry::new();
+    registry.register("http://example.org/check", |_| {
+        Ok(oxrdf::Literal::from(true).into())
+    });
+    // A comparison entirely inside the right side cannot change the outer
+    // groups, even when a callback observes the condition.
+    for extra in ["", " && ?k2 = ?k2 && ex:check(?p)"] {
+        let q = format!(
+            "{PFX}SELECT ?k {{
+                VALUES ?k {{ ex:k1 }}
+                OPTIONAL {{
+                    ?p ex:key ?k2; ex:rank ?rank
+                    FILTER(sameTerm(?k, ?k2) && xsd:integer(?rank) < 2{extra})
+                }}
+                FILTER(!bound(?p))
+            }}"
+        );
+        theta_antijoin_testing::reset_stats();
+        let (off, on) = theta_variants(|| {
+            sparq_engine::query_with_functions_and_budget(&g, &q, &registry, &budget)
+        });
+        assert!(off.unwrap_err().contains("max-rows"));
+        assert!(on.unwrap().is_empty());
+        assert_eq!(theta_antijoin_testing::stats(), (true, 1, 1));
+    }
+}
+
+#[test]
+fn theta_unary_cast_keeps_hash_probes() {
+    let g = cast_graph(65);
+    let q = "SELECT ?k {
+        ?d ex:key ?k
+        OPTIONAL {
+            ?p ex:key ?k2; ex:rank ?rank
+            FILTER(sameTerm(?k, ?k2) && xsd:integer(?rank) < 64)
+        }
+        FILTER(!bound(?p))
+    }";
+    theta_antijoin_testing::reset_stats();
+    let (off, on) = on_off(&g, q);
+    assert_eq!(on, off);
+    assert_eq!(on, vec![vec![Some("<http://example.org/k64>".to_owned())]]);
+    assert_eq!(theta_antijoin_testing::stats(), (true, 65, 65));
+}
+
+#[test]
+fn theta_cast_error_stays_local_even_with_a_registered_namesake() {
+    let g = load(
+        r#"ex:w ex:key "K"; ex:rank "invalid" .
+           ex:other ex:key "L"; ex:rank "1" ."#,
+    );
+    let q = r#"SELECT ?k {
+        VALUES ?k { "K" }
+        OPTIONAL {
+            ?p ex:key ?k2; ex:rank ?rank
+            FILTER(sameTerm(?k, ?k2) && xsd:integer(?rank) < 2)
+        }
+        FILTER(!bound(?p))
+    }"#;
+    let mut registry = sparq_engine::FunctionRegistry::new();
+    for registered in [false, true] {
+        if registered {
+            registry.register(oxrdf::vocab::xsd::INTEGER.as_str(), |_| {
+                panic!("the unary constructor takes precedence")
+            });
+        }
+        theta_antijoin_testing::reset_stats();
+        let (off, on) = sparq_engine::with_functions(&registry, || on_off(&g, q));
+        assert_eq!(on, off);
+        assert_eq!(on, vec![vec![Some("\"K\"".to_owned())]]);
+        assert_eq!(theta_antijoin_testing::stats(), (true, 1, 1));
+    }
+}
+
+#[test]
+fn sameterm_seed_finishes_disconnected_components_under_row_budget() {
+    let budget = small_row_budget();
+    for key in [r#""K""#, "_:k"] {
+        let mut ttl = format!(
+            "ex:anchor ex:value {key} . ex:q0 ex:has ex:selected . ex:miss ex:unused \"L\" .\n"
+        );
+        for i in 0..10 {
+            ttl.push_str(&format!(
+                r#"ex:p{i} ex:key {key}, "L" .
+                   ex:q{i} ex:other {key}, "M" .
+                   ex:z{i} ex:has ex:selected .
+                "#
+            ));
+        }
+        let g = load(&ttl);
+        // Binding ?k2 disconnects ?p from ?q. Only one ?q passes the last join.
+        for (patterns, matches) in [
+            (
+                "?p ex:key ?k2 . ?q ex:other ?k2 . ?q ex:has ex:selected",
+                10,
+            ),
+            (
+                "?q ex:other ?k2 . ?p ex:key ?k2 . ?q ex:has ex:selected",
+                10,
+            ),
+            // An empty first component must prevent any product of the other two.
+            ("?p ex:key ?k2 . ?q ex:other ?k2 . ?r ex:unused ?k2", 0),
+        ] {
+            let q = format!(
+                "{PFX}SELECT ?k {{
+                    ex:anchor ex:value ?k
+                    OPTIONAL {{
+                        {patterns}
+                        FILTER(sameTerm(?k, ?k2))
+                    }}
+                    FILTER(!bound(?p))
+                }}"
+            );
+            theta_antijoin_testing::reset_stats();
+            let (off, on) = theta_variants(|| sparq_engine::query_with_budget(&g, &q, &budget));
+            let expected = off.unwrap().rows;
+            assert_eq!(expected.is_empty(), matches > 0);
+            assert_eq!(on.unwrap().rows, expected, "{key} / {patterns}");
+            assert_eq!(theta_antijoin_testing::stats(), (true, matches, 1));
+        }
+    }
+}
+
+#[test]
+fn sameterm_seed_preserves_connected_join_under_budget() {
+    let q = format!(
+        "{PFX}SELECT ?k {{
+            ex:anchor ex:value ?k
+            OPTIONAL {{
+                ?r ex:status ?k2 .
+                ?p ex:key ?k2; ex:tag ?tag .
+                ?q ex:tag ?tag; ex:rank ?rank .
+                FILTER(sameTerm(?k, ?k2) && xsd:integer(?rank) < 2)
+            }}
+            FILTER(!bound(?p))
+        }}"
+    );
+    for key in [r#""K""#, "_:k"] {
+        // Only q0 has both a tag and a rank. Joining on the common tag
+        // before checking rank exceeds the cap even without a cross product.
+        let mut ttl =
+            format!("ex:anchor ex:value {key} . ex:one ex:status {key} . ex:q0 ex:rank \"1\" .\n");
+        for i in 0..10 {
+            ttl.push_str(&format!(
+                r#"ex:p{i} ex:key {key}; ex:tag ex:g .
+                   ex:q{i} ex:key "L"; ex:tag ex:g .
+                   ex:z{i} ex:status ex:x{i}, ex:y{i}; ex:rank "2" .
+                "#
+            ));
+        }
+        let g = load(&ttl);
+        let byte_budget = sparq_engine::QueryBudget {
+            max_bytes: Some(100 * std::mem::size_of::<sparq_core::dict::Id>()),
+            ..sparq_engine::QueryBudget::unlimited()
+        };
+        for budget in [small_row_budget(), byte_budget] {
+            let (off, on) = theta_variants(|| sparq_engine::query_with_budget(&g, &q, &budget));
+            assert!(off.unwrap().is_empty());
+            assert_eq!(on.map(|result| result.rows), Ok(vec![]), "{key}");
+        }
+
+        // Single scans still seed under a cap, as do joins with only a
+        // cancellation flag. An unrestricted key scan would return all keys.
+        let cancel = sparq_engine::QueryBudget::cancelled_by(Default::default());
+        for (right, budget) in [
+            ("?p ex:key ?k2", small_row_budget()),
+            ("?p ex:key ?k2; ex:tag ?tag", cancel),
+        ] {
+            let probe = format!(
+                "{PFX}SELECT ?k {{
+                    ex:anchor ex:value ?k
+                    OPTIONAL {{ {right} FILTER(sameTerm(?k, ?k2)) }}
+                    FILTER(!bound(?p))
+                }}"
+            );
+            theta_antijoin_testing::reset_stats();
+            let answer = sparq_engine::query_with_budget(&g, &probe, &budget).unwrap();
+            assert!(answer.is_empty());
+            assert_eq!(theta_antijoin_testing::stats(), (true, 10, 1), "{right}");
+        }
+    }
+}
+
+#[test]
+fn sameterm_seed_preserves_cyclic_plan_under_row_budget() {
+    let mut ttl = String::from(r#"ex:hub ex:key "K" . ex:y0 ex:key "K" ."#);
+    for i in 0..6 {
+        ttl.push_str(&format!(
+            "\nex:x{i} ex:p ex:hub . ex:hub ex:q ex:z{i} .
+             ex:u{i} ex:p ex:y{i} . ex:y{i} ex:q ex:v{i} .
+             ex:w{i} ex:r ex:x0, ex:x1, ex:x2, ex:x3 ."
+        ));
+    }
+    ttl.push_str("\nex:z3 ex:r ex:x4 .");
+    let g = load(&ttl);
+    let q = format!(
+        r#"{PFX}SELECT ?a {{
+            VALUES ?a {{ "K" }}
+            OPTIONAL {{
+                ?x ex:p ?y . ?y ex:q ?z . ?z ex:r ?x . ?y ex:key ?inner
+                FILTER(sameTerm(?a, ?inner))
+            }}
+            FILTER(!bound(?x))
+        }}"#
+    );
+    // The hub's fan-in times fan-out exceeds the budget before the closing edge.
+    let budget = small_row_budget();
+    let (off, on) = theta_variants(|| sparq_engine::query_with_budget(&g, &q, &budget));
+    assert!(off.unwrap().rows.is_empty());
+    assert!(on.unwrap().rows.is_empty());
+    let trace = sparq_engine::explain_analyze_with_budget(&g, &q, &budget).unwrap();
+    assert!(
+        trace
+            .lines()
+            .any(|l| l.contains("LFTJ") && l.contains("rows=1 ")),
+        "{trace}"
+    );
+    #[cfg(feature = "explain-json")]
+    {
+        fn bgp(plan: &sparq_engine::PlanNode) -> Option<&sparq_engine::PlanNode> {
+            if plan.operator.contains("LFTJ") {
+                Some(plan)
+            } else {
+                plan.children.iter().find_map(bgp)
+            }
+        }
+        let plan = sparq_engine::explain_plan_analyze_with_budget(&g, &q, &budget).unwrap();
+        let right = bgp(&plan).expect("cyclic right BGP");
+        // LFTJ estimates the smallest relation (two key triples).
+        assert_eq!((right.estimated, right.actual), (Some(2.0), Some(1)));
+    }
+}
+
+#[cfg(feature = "zk")]
+#[test]
+fn theta_records_the_original_optional_scan_for_a_local_miss() {
+    use oxrdf::{Literal, NamedNode, Term};
+    use sparq_engine::zk::{self, Op, SlotPattern, Step};
+
+    let g = load(r#"ex:d ex:key "b" ."#);
+    let q = format!(
+        r#"{PFX}SELECT ?a {{
+            VALUES ?a {{ "missing" }}
+            OPTIONAL {{ ?w ex:key ?k FILTER(sameTerm(?a, ?k)) }}
+            FILTER(!bound(?w))
+        }}"#
+    );
+    let (off, on) = theta_variants(|| {
+        let _guard = zk::install();
+        let result = query(&g, &q).unwrap();
+        (result.rows, zk::take())
+    });
+    assert_eq!(on, off);
+    let (rows, trace) = on;
+    assert_eq!(rows, vec![vec![Some(Term::from(Literal::from("missing")))]]);
+    let key = Term::from(NamedNode::new("http://example.org/key").unwrap());
+    let d = Term::from(NamedNode::new("http://example.org/d").unwrap());
+    assert_eq!(trace.patterns.len(), 1);
+    assert_eq!(
+        trace.patterns[0].pattern.slots,
+        [
+            SlotPattern::Var("w".into()),
+            SlotPattern::Term(key.clone()),
+            SlotPattern::Var("k".into())
+        ]
+    );
+    assert_eq!(
+        trace.patterns[0].triples,
+        vec![[d, key, Literal::from("b").into()]]
+    );
+    assert!(trace.steps.contains(&Step::Scan { pattern: 0 }));
+    assert!(trace.steps.contains(&Step::Enter(Op::Optional)));
+}
+
+#[test]
 fn in_single_var_correlation_equivalence_and_fires() {
     // `?author IN (?author2)` desugars to `?author = ?author2` — a value-equality
     // correlation. The detector must treat it as such (fire) and stay bag-equivalent.
@@ -638,7 +1357,8 @@ fn randomised_differential() {
         // (> 64 authors), and between IRI-typed and BLANK-NODE authors, so both
         // strategies AND both id-hashable term kinds are fuzzed against the cold path.
         let big = trial % 2 == 0;
-        let bnode_authors = trial % 3 == 0;
+        // Vary term kind independently of the strategy and comparison below.
+        let bnode_authors = (trial / 6) % 2 == 0;
         // Rotate the correlation relation across the three detector arms (sq-3cmr4).
         let rel = match trial % 3 {
             0 => "?author = ?author2",

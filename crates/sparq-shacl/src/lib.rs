@@ -13,8 +13,14 @@ mod functions;
 #[cfg(feature = "imports")]
 pub mod imports;
 pub mod model;
+mod node_expr;
 pub mod path;
 mod report;
+#[cfg(any(feature = "shacl-af", feature = "sparql-rl"))]
+mod rule_schedule;
+pub use node_expr::{
+    eval_node_expression, eval_node_expression_result, eval_node_expression_with_scope, Scope,
+};
 // (sq-d1dw) SHACL-AF rules (`sh:rule`) — OPT-IN behind the `shacl-af`
 // cargo feature so the base validation path carries zero rule code when off.
 #[cfg(feature = "shacl-af")]
@@ -27,6 +33,8 @@ pub mod rules12;
 #[cfg(feature = "scs")]
 pub mod scs;
 mod sparql;
+#[cfg(feature = "sparql-rl")]
+pub mod sparql_rl;
 pub mod view;
 
 // (sq-11a) `IllFormedConstruct` records a shapes-graph construct that
@@ -54,8 +62,8 @@ pub use imports::{resolve_imports, resolve_shapes_graph, ShapesGraphResolution};
 #[cfg(feature = "shacl-af")]
 pub use rules::{
     apply_rules, apply_rules_in_scope, apply_rules_in_scope_with_model, apply_rules_with_model,
-    conforms, eval_node_expression, eval_node_expression_with_scope, expand, expand_dataset,
-    ConformanceCheck, DatasetExpansion, Destination, GraphScope, Inference, Scope,
+    conforms, conforms_shacl12, expand, expand_dataset, ConformanceCheck, DatasetExpansion,
+    Destination, GraphScope, Inference,
 };
 
 use oxrdf::Triple;
@@ -100,14 +108,24 @@ pub fn validate(data: &Graph, shapes: &Graph) -> ValidationReport {
 /// `sh:conformanceDisallows` declaration ([`ShapesModel::conformance_disallows`])
 /// when present, falling back to the default {Violation, Warning, Info} set.
 pub fn validate_with_model(data: &Graph, model: &ShapesModel) -> ValidationReport {
+    validate_with_policy(data, model, report::SeverityPolicy::Shacl12)
+}
+
+fn validate_with_policy(
+    data: &Graph,
+    model: &ShapesModel,
+    severity: report::SeverityPolicy,
+) -> ValidationReport {
     #[cfg(feature = "shacl-af")]
     if model.rule_entailment {
         let (sets, all) = rules12::entailments(&model.source);
         return match rules12::execute(data, &model.source, &sets, all) {
-            Ok(inference) => {
-                validate_asserted_with_model(&rules::expand_graph(data, &inference.triples), model)
-            }
-            Err(message) => ValidationReport::with_diagnostics_and_disallows(
+            Ok(inference) => validate_asserted_with_model(
+                &rules::expand_graph(data, &inference.triples),
+                model,
+                severity,
+            ),
+            Err(message) => ValidationReport::with_diagnostics(
                 Vec::new(),
                 vec![ShapeDiagnostic {
                     source_shape: oxrdf::NamedNode::new_unchecked(model::sh("RulesEntailment"))
@@ -115,16 +133,23 @@ pub fn validate_with_model(data: &Graph, model: &ShapesModel) -> ValidationRepor
                     source_component: model::sh("failure"),
                     message,
                 }],
+                severity,
                 model.conformance_disallows(),
             ),
         };
     }
-    validate_asserted_with_model(data, model)
+    validate_asserted_with_model(data, model, severity)
 }
 
-fn validate_asserted_with_model(data: &Graph, model: &ShapesModel) -> ValidationReport {
+fn validate_asserted_with_model(
+    data: &Graph,
+    model: &ShapesModel,
+    severity: report::SeverityPolicy,
+) -> ValidationReport {
     let ((results, mut diagnostics), failures) =
-        functions::with_validation(data, &model.source, || eval::validate_graph(data, model));
+        functions::with_validation(data, &model.source, severity, || {
+            eval::validate_graph(data, model, severity)
+        });
     diagnostics.extend(failures.into_iter().map(|node| ShapeDiagnostic {
         source_shape: node,
         source_component: model::sh("failure"),
@@ -140,9 +165,10 @@ fn validate_asserted_with_model(data: &Graph, model: &ShapesModel) -> Validation
         source_component: i.predicate.clone(),
         message: i.message.clone(),
     }));
-    ValidationReport::with_diagnostics_and_disallows(
+    ValidationReport::with_diagnostics(
         results,
         diagnostics,
+        severity,
         model.conformance_disallows(),
     )
 }
@@ -238,8 +264,10 @@ pub fn validate_strict(data: &Graph, shapes: &Graph) -> Result<ValidationReport,
 }
 
 /// Strict validation using the SHACL 1.0 Appendix A admission restrictions.
-/// Unlike [`validate_strict`] (SHACL 1.2), rejects author-written `VALUES` even
-/// for local variables and subqueries that do not project each pre-bound name.
+/// Rejects author-written `VALUES` even for local variables and subqueries that
+/// do not project each pre-bound name. Any validation result prevents
+/// conformance, including results with custom severity IRIs.
+/// Shape evaluation ignores shape-owned `sh:condition`.
 pub fn validate_strict_shacl10(
     data: &Graph,
     shapes: &Graph,
@@ -248,7 +276,7 @@ pub fn validate_strict_shacl10(
     model
         .pre_binding_failures
         .extend(sparql::legacy_failures(&model));
-    validate_strict_with_model(data, &model)
+    validate_strict_with_policy(data, &model, report::SeverityPolicy::Shacl10)
 }
 
 /// (sq-0mjfd) [`validate_strict`] against an already-parsed model: an
@@ -260,6 +288,14 @@ pub fn validate_strict_with_model(
     data: &Graph,
     model: &ShapesModel,
 ) -> Result<ValidationReport, ShaclFailure> {
+    validate_strict_with_policy(data, model, report::SeverityPolicy::Shacl12)
+}
+
+fn validate_strict_with_policy(
+    data: &Graph,
+    model: &ShapesModel,
+    severity: report::SeverityPolicy,
+) -> Result<ValidationReport, ShaclFailure> {
     let pre_binding = model.pre_binding_failures();
     let ill_formed = model.ill_formed();
     if !pre_binding.is_empty() || !ill_formed.is_empty() {
@@ -268,7 +304,7 @@ pub fn validate_strict_with_model(
             ill_formed: ill_formed.to_vec(),
         });
     }
-    let report = validate_with_model(data, model);
+    let report = validate_with_policy(data, model, severity);
     let failures: Vec<_> = report
         .diagnostics
         .iter()
@@ -324,7 +360,11 @@ pub fn graph_from_triples<I: IntoIterator<Item = Triple>>(triples: I) -> Graph {
 /// targets (`sh:targetWhere`, the SPARQL-valued `sh:targetNode`, and the
 /// `sh:shape` data-graph link) that a pure shapes-graph scan cannot express.
 pub fn count_focus_nodes(data: &Graph, model: &ShapesModel) -> usize {
-    eval::count_focus_nodes(data, model)
+    let severity = report::SeverityPolicy::Shacl12;
+    functions::with_validation(data, &model.source, severity, || {
+        eval::count_focus_nodes(data, model, severity)
+    })
+    .0
 }
 
 /// (sq-7d3dj.33.1) The calling thread's monotonically-increasing count of

@@ -55,13 +55,22 @@
 #   --self-test          Run fixtures and require the real register to pass.
 #
 # Exit 0 = pass, 1 = ratchet / register mismatch, 2 = usage / input error.
-import json
 import os
 import re
 import sys
 
+if __spec__ and __spec__.parent:
+    from .lib import ratchet
+else:
+    # Isolated interpreters and file loaders can omit the script directory.
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    try:
+        from lib import ratchet
+    finally:
+        sys.path.pop(0)
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_SNAPSHOT = os.path.join(REPO_ROOT, "bench", "unsafe-snapshot.json")
+DEFAULT_SNAPSHOT = os.path.abspath(ratchet.baseline_path(__file__, "unsafe-snapshot.json"))
 DEFAULT_REGISTER = os.path.join(REPO_ROOT, "compliance", "memsafety", "unsafe-register.md")
 SCAN_ROOT = os.path.join(REPO_ROOT, "crates")
 
@@ -69,9 +78,10 @@ SCAN_ROOT = os.path.join(REPO_ROOT, "crates")
 # which has no following `{`/`fn`/`impl`/`trait`/`extern`).
 _KW = re.compile(r"\bunsafe\b(\s*\{|\s+fn\b|\s+impl\b|\s+trait\b|\s+extern\b)")
 _CRATE_HEADING = re.compile(r"^#{1,6}\s+`(sparq-[\w-]+)`")
-# The backticks delimit ONLY the location; a cell may also carry a feature suffix,
-# e.g. `src/simd.rs:98` (`approx-ann`). Do not full-match the entire cell.
-_REGISTER_CELL = re.compile(r"^`([^`:\s]+):([0-9]+)`(?:\s|$)")
+_THEMATIC_BREAK = re.compile(r"([-*_])(?:[ \t]*\1){2,}")
+# One location per cell, optionally annotated with a feature as in
+# `src/simd.rs:98` (`approx-ann`). A second location must have its own row.
+_REGISTER_CELL = re.compile(r"`([^`:\s]+):([0-9]+)`(?:\s+\(`[^`:\s]+`\))?")
 
 
 def _mask_line(line: str, in_block: bool):
@@ -157,12 +167,6 @@ def per_crate_counts():
     return counts
 
 
-def load_snapshot(path):
-    with open(path) as fh:
-        doc = json.load(fh)
-    return doc.get("crates", {})
-
-
 def cmd_list():
     n = 0
     for _crate, rel, ln, txt in sorted(enumerate_sites()):
@@ -188,9 +192,7 @@ def cmd_seed(path):
         "total": sum(counts.values()),
         "crates": dict(sorted(counts.items())),
     }
-    with open(path, "w") as fh:
-        json.dump(doc, fh, indent=2)
-        fh.write("\n")
+    ratchet.write(path, doc)
     print(f"seeded {path}: total={doc['total']} across {len(counts)} crate(s)")
     for c, n in doc["crates"].items():
         print(f"  {c}: {n}")
@@ -199,12 +201,13 @@ def cmd_seed(path):
 
 def cmd_check(path):
     if not os.path.exists(path):
-        print(f"::error::unsafe snapshot not found: {path} (run --seed)", file=sys.stderr)
+        ratchet.error(f"unsafe snapshot not found: {path} (run --seed)", file=sys.stderr)
         return 2
-    snap = load_snapshot(path)
+    snap = ratchet.load(path).get("crates", {})
     live = per_crate_counts()
     regressed = []
     below = []
+    # The scan is sparse. A missing crate has no remaining unsafe sites.
     crates = sorted(set(snap) | set(live))
     print(f"{'crate':24} {'snapshot':>9} {'live':>6}")
     for c in crates:
@@ -215,10 +218,10 @@ def cmd_check(path):
         if s is None and v > 0:
             regressed.append(f"{c}: not in snapshot but has {v} unsafe site(s) — re-seed + register them")
             flag = "  NEW (FAIL)"
-        elif s is not None and v > s:
+        elif s is not None and ratchet.CEILING.regressed(v, s):
             regressed.append(f"{c}: {v} unsafe site(s) > snapshot {s} (+{v - s}) — add register rows + re-seed")
             flag = "  RISE (FAIL)"
-        elif s is not None and v < s:
+        elif s is not None and ratchet.CEILING.improved(v, s):
             below.append(f"{c}: {v} < snapshot {s} (re-seed to tighten)")
             flag = "  below"
         print(f"{c:24} {s_disp:>9} {v:>6}{flag}")
@@ -226,7 +229,8 @@ def cmd_check(path):
     for b in below:
         print(f"note: {b}")
     if regressed:
-        print("\n::error::unsafe-count ratchet REGRESSED:", file=sys.stderr)
+        print(file=sys.stderr)
+        ratchet.error("unsafe-count ratchet REGRESSED:", file=sys.stderr)
         for r in regressed:
             print(f"  - {r}", file=sys.stderr)
         print(
@@ -237,6 +241,60 @@ def cmd_check(path):
         return 1
     print("\nunsafe-count ratchet: PASS (no crate rose above its snapshot).")
     return 0
+
+
+def _register_lines(source):
+    """Blank out HTML comment blocks and code fences, preserving line numbers and table breaks."""
+    in_comment = False
+    fence = None
+    for raw in source.splitlines():
+        marker = re.match(r" {0,3}(`{3,}|~{3,})(.*)", raw)
+        if fence:
+            # A closer uses the same character, at least as many times, with no info string.
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = None
+        elif in_comment or re.match(r" {0,3}<!--", raw):
+            in_comment = "-->" not in raw
+        elif marker and (marker[1][0] == "~" or "`" not in marker[2]):
+            fence = marker[1]
+        else:
+            yield raw
+            continue
+        yield ""
+
+
+def _register_cells(source):
+    """Yield the register line, enclosing crate and first cell of each File:line data row."""
+    crate = None
+    at_block_start = True
+    in_table = False
+    header_width = 0
+    for row_number, raw in enumerate(_register_lines(source), 1):
+        if at_block_start and raw.expandtabs(4).startswith("    "):
+            continue  # Indented code cannot open a table or change the crate.
+        line = raw.strip()
+        is_heading = re.match(r"#{1,6}(?:\s|$)", line)
+        if "|" not in line or is_heading:
+            if is_heading:
+                heading = _CRATE_HEADING.match(line)
+                crate = heading.group(1) if heading else None
+            # A table cannot interrupt a paragraph. Blank lines, headings and
+            # thematic breaks allow a new block to start on the next line.
+            at_block_start = not line or bool(is_heading or _THEMATIC_BREAK.fullmatch(line))
+            in_table = False
+            header_width = 0
+            continue
+        cells = re.split(r"(?<!\\)\|", line.removeprefix("|").removesuffix("|"))
+        cell = cells[0].strip()
+        if in_table:
+            yield row_number, crate, cell
+            continue
+        # Only the line immediately after the header can be its delimiter.
+        in_table = len(cells) == header_width and all(
+            re.fullmatch(r":?-+:?", column.strip()) for column in cells
+        )
+        header_width = len(cells) if at_block_start and cell == "File:line" else 0
+        at_block_start = False
 
 
 def register_mismatches(source, sites):
@@ -250,23 +308,8 @@ def register_mismatches(source, sites):
     live = {(rel, ln): txt.strip() for _crate, rel, ln, txt in sites}
     rows = {}
     problems = []
-    crate = None
-    in_table = False
-    for row_number, raw in enumerate(source.splitlines(), 1):
-        line = raw.strip()
-        if line.startswith("#"):
-            heading = _CRATE_HEADING.match(line)
-            crate = heading.group(1) if heading else None
-        if not line.startswith("|"):
-            in_table = False
-            continue
-        cell = line.split("|", 2)[1].strip()
-        if cell == "File:line":
-            in_table = True
-            continue
-        if not in_table or re.fullmatch(r":?-+:?", cell):
-            continue
-        match = _REGISTER_CELL.match(cell)
+    for row_number, crate, cell in _register_cells(source):
+        match = _REGISTER_CELL.fullmatch(cell)
         if not match:
             problems.append(f"register row {row_number}: malformed File:line cell: {cell}")
             continue
@@ -298,12 +341,12 @@ def cmd_verify_register(path):
         with open(path, encoding="utf-8") as fh:
             source = fh.read()
     except (OSError, UnicodeError) as error:
-        print(f"::error::cannot read unsafe register {path}: {error}", file=sys.stderr)
+        ratchet.error(f"cannot read unsafe register {path}: {error}", file=sys.stderr)
         return 2
     sites = list(enumerate_sites())
     problems = register_mismatches(source, sites)
     if problems:
-        print(f"::error::unsafe-register: {len(problems)} mismatch(es) in {path}:", file=sys.stderr)
+        ratchet.error(f"unsafe-register: {len(problems)} mismatch(es) in {path}:", file=sys.stderr)
         for problem in problems:
             print(f"  - {problem}", file=sys.stderr)
         return 1
@@ -313,9 +356,8 @@ def cmd_verify_register(path):
 
 def self_test():
     """Build-free fixtures exercise the CLI, then check the real register too."""
-    import contextlib
-    import io
     import tempfile
+    import textwrap
     from unittest.mock import patch
 
     header = "| File:line | Kind | Invariant relied on | Why sound / how bounded |\n|---|---|---|---|\n"
@@ -329,11 +371,53 @@ def self_test():
         + "| `src/lib.rs:1` | unsafe trait | fixture | fixture |\n"
         + '| `crates/sparq-other/src/lib.rs:2` | unsafe extern | fixture | fixture |\n'
     )
+    # Markdown allows the outer pipes to be omitted independently on each row.
+    # A heading ends the table even if the heading itself contains a pipe.
+    plain_header = "File:line | Kind | Invariant relied on | Why sound / how bounded\n"
+    plain_row = "`src/lib.rs:6` (`approx-ann`) | block | fixture | fixture\n"
+    plain_table = plain_header + ":---|---:|:---:|---\n" + plain_row
+    notes = (
+        "### Notes | examples\n"
+        "Kind | Example\n---|---\nblock | `unsafe {}`\n"
+    )
+    example = "### `sparq-other`\n\n" + plain_table.replace("lib.rs:6", "lib.rs:30")
+    fenced_example = "````md\n```\n" + example + "`````\n"
+    passed = "PASS (5 live sites each have exactly one register row)"
+    missing_block = "live unsafe site has no register row: crates/sparq-fixture/src/lib.rs:6:"
+
+    def with_table(table):
+        return baseline.replace(header + block_row, table)
+
+    def missing_table(label, table):
+        return label, with_table(table), 1, [missing_block], 1
+
     # Each case asserts the exit status AND its diagnostic(s), so an unrelated
     # failure cannot masquerade as detection. The mixed case pins full reporting.
     cases = [
-        ("valid/crate-relative-root-relative-and-suffix", baseline, 0,
-         ["PASS (5 live sites each have exactly one register row)"], 0),
+        ("valid/crate-relative-root-relative-and-suffix", baseline, 0, [passed], 0),
+        ("valid/no-outer-pipes", with_table(plain_table + notes), 0, [passed], 0),
+        ("valid/fenced-example", with_table(fenced_example + plain_table), 0, [passed], 0),
+        ("valid/commented-example", with_table("<!--\n" + example + "-->\n" + plain_table),
+         0, [passed], 0),
+        ("stale-after-comment", "<!--\n" + header + block_row + "-->\n" + header
+         + block_row.replace("lib.rs:6", "lib.rs:60") + "\n" + baseline, 1,
+         ["register row 8: no live unsafe site at crates/sparq-fixture/src/lib.rs:60"], 1),
+        # Leave a blank line so the paragraph rule alone cannot hide these tables.
+        missing_table("commented-table", "<!--\n\n" + plain_table + "-->\n"),
+        missing_table("fenced-table", "~~~md\n\n" + plain_table + "~~~\n"),
+        missing_table("wrong-fence-marker", "```md\n~~~\n\n" + header + block_row + "```\n"),
+        missing_table("fence-with-info", "```md\n```text\n\n" + plain_table + "```\n"),
+        missing_table("indented-code", textwrap.indent(plain_table, "    ")),
+        missing_table("paragraph", "Example without a blank line\n" + plain_table),
+        missing_table("missing-delimiter", plain_header + plain_row),
+        missing_table("interrupted-header", plain_header + "<!-- a | b -->\n---|---|---|---\n" + plain_row),
+        missing_table("short-delimiter", plain_header + "---|---|---\n" + plain_row),
+        missing_table("long-delimiter", header.replace("|---|", "|---|---|", 1) + block_row),
+        missing_table("invalid-delimiter", plain_header + "---|---|x|---\n" + plain_row),
+        ("stale-unbordered-row", baseline + "`src/lib.rs:30` (`approx-ann`) | block | old | old\n", 1,
+         ["no live unsafe site at crates/sparq-other/src/lib.rs:30"], 1),
+        ("two-locations-in-cell", baseline.replace("(`optional`)", "(`optional`) `src/lib.rs:30`"), 1,
+         ["malformed File:line cell", "`src/lib.rs:30`", missing_block], 2),
         ("stale-line", baseline.replace("src/lib.rs:3`", "src/lib.rs:30`"), 1,
          ["no live unsafe site at crates/sparq-fixture/src/lib.rs:30",
           "live unsafe site has no register row: crates/sparq-fixture/src/lib.rs:3:"], 2),
@@ -377,10 +461,7 @@ def self_test():
                 else:
                     with open(register, "w", encoding="utf-8") as fh:
                         fh.write(source)
-                output = io.StringIO()
-                with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
-                    rc = main(["unsafe-gate.py", "--verify-register", register])
-                diagnostic = output.getvalue()
+                rc, diagnostic = ratchet.capture(main, ["unsafe-gate.py", "--verify-register", register])
                 ok = (rc == expected and all(message in diagnostic for message in messages)
                       and diagnostic.count("  - ") == problem_count)
                 print(f"[self-test] {'OK' if ok else 'FAIL'} {label} (exit {rc}, expected {expected})")
@@ -391,15 +472,13 @@ def self_test():
             # negative assertion must fail if cmd_verify_register stops checking.
             with open(register, "w", encoding="utf-8") as fh:
                 fh.write(baseline.replace("src/lib.rs:3`", "src/lib.rs:30`"))
-            output = io.StringIO()
-            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
-                rc = cmd_verify_register(register)
+            rc, diagnostic = ratchet.capture(cmd_verify_register, register)
             ok = (rc == 1 and "no live unsafe site at crates/sparq-fixture/src/lib.rs:30"
-                  in output.getvalue() and output.getvalue().count("  - ") == 2)
+                  in diagnostic and diagnostic.count("  - ") == 2)
             print(f"[self-test] {'OK' if ok else 'FAIL'} direct-verifier-stale-line")
             if not ok:
                 failures += 1
-                print(output.getvalue())
+                print(diagnostic)
     # No expected-failure exception or crate allow-list: this must go green when
     # the real register is reconciled, and red on any subsequent source drift.
     rc = main(["unsafe-gate.py", "--verify-register"])

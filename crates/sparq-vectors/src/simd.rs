@@ -1,74 +1,43 @@
 //! (sq-lfo84) **Explicit-SIMD distance kernels** for the ANN hot loop.
 //!
-//! The HNSW graph build (`instant-distance`) and search evaluate the squared-Euclidean
-//! distance between unit vectors *millions* of times; that inner loop is the dominant cost of
-//! both build and query (the sq-z2z18 sweep root-caused the QPS/build-time gap vs hnswlib to
-//! `instant-distance` shipping only a **scalar** distance kernel). This module replaces the
-//! scalar reduction on the HNSW path with a hand-written, runtime-detected SIMD kernel —
-//! **NEON** on `aarch64`, **AVX2 + FMA** on `x86_64` — with a scalar fallback that is
-//! **bit-identical to the previous 8-lane auto-vectorised loop** so hardware without the
-//! target feature (and the deterministic-gated exact/Vamana/PQ paths, which do not use this
-//! module) are numerically unchanged.
+//! (sq-9wrkc) Exact cosine, DiskANN and PQ preserve scalar score bits. Each
+//! group of eight updates the same eight lanes, the tail goes into lane zero,
+//! and the lanes are summed in order. Fusing a multiply-add or using a horizontal
+//! reduction tree here can change a nearest-neighbour tie or a k-means assignment.
+//! Only HNSW uses the faster fused, reassociated squared distance.
 //!
-//! **No new dependency.** The kernels are `core::arch` intrinsics behind `#[cfg]` — the
-//! lean-core constraint holds (this module adds nothing to the dependency graph). It compiles
-//! only under the opt-in `approx-ann` feature (the HNSW backend it serves), so the default
-//! `sparq-vectors` build carries zero SIMD code.
-//!
-//! **Safety.** The intrinsic kernels are `unsafe` (raw pointer loads, `#[target_feature]`).
-//! Each is entered **only** after a runtime `is_*_feature_detected!` check confirms the ISA
-//! extension is present, and reads exactly `a.len()` lanes with a scalar tail for the
-//! remainder — no out-of-bounds access. The public [`l2_sq_dist`] wrapper is safe.
-//!
-//! **Non-vacuity.** Every numeric guard in this module is arch-GENERIC — it calls the
-//! dispatcher and checks it against an f64 reference, which the *scalar fallback* satisfies
-//! just as well as an intrinsic kernel does. So a host missing the ISA extension runs the whole
-//! suite green with the kernel never executed. `active_kernel` states the dispatch decision
-//! once so a test can assert WHICH kernel ran, and `simd::tests` fails closed on an x86_64 host
-//! that would leave `l2_sq_avx2` unexecuted (`SPARQ_VECTORS_REQUIRE_SIMD` overrides the arming).
-//! #5065. The NEON half is #5028, closed out-of-tree instead: the
-//! `.github/workflows/vectors-aarch64.yml` lane supplies a real aarch64 host and fails closed on
-//! a missing `asimd`. There is no in-tree NEON equivalent of the x86_64 guard below.
+//! The x86_64 CI tests require AVX2+FMA (#5065). The vectors-aarch64 workflow
+//! runs the same tests on a NEON host (#5028).
 
-/// Which distance kernel `l2_sq_dist` dispatches to on this host.
-///
-/// Only the variants reachable on the target arch exist, so there is no unconstructible variant
-/// to `allow(dead_code)` away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))]
-pub(crate) enum Kernel {
-    /// The NEON kernel, `l2_sq_neon`.
+enum Kernel {
     #[cfg(target_arch = "aarch64")]
     Neon,
-    /// The AVX2 + FMA kernel, `l2_sq_avx2`.
     #[cfg(target_arch = "x86_64")]
     Avx2,
-    /// The portable fallback, `l2_sq_scalar`.
     Scalar,
 }
 
-/// The kernel `l2_sq_dist` resolves to on this host, from runtime CPU feature detection.
-///
-/// **Single source of truth for the dispatch decision:** `l2_sq_dist` branches on this
-/// function's answer, so a test asserting `active_kernel() == Kernel::Avx2` is asserting the
-/// very condition that selects the kernel — it cannot drift into re-stating a *different*
-/// predicate that happens to agree today (#5065).
-///
-/// Cost is unchanged: the `is_*_feature_detected!` macros memoise their answer in a
-/// process-global after the first call, which is what the previous inline `if` already did.
-/// On a target with no intrinsic kernel (e.g. `wasm32`) this always answers `Scalar` and
-/// nothing branches on it — hence the `dead_code` allow, scoped to exactly those targets.
+// Test-only feature mask and observation of the kernel actually entered. Thread
+// local so a forced fallback cannot change another test's dispatch.
+#[cfg(test)]
+thread_local! {
+    static FORCE_SCALAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static LAST_KERNEL: std::cell::Cell<Option<Kernel>> = const { std::cell::Cell::new(None) };
+}
+
 #[inline]
-#[cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))]
-pub(crate) fn active_kernel() -> Kernel {
-    #[cfg(target_arch = "aarch64")]
-    {
+fn active_kernel() -> Kernel {
+    #[cfg(test)]
+    let enabled = !FORCE_SCALAR.get();
+    #[cfg(not(test))]
+    let enabled = true;
+    if enabled {
+        #[cfg(target_arch = "aarch64")]
         if std::arch::is_aarch64_feature_detected!("neon") {
             return Kernel::Neon;
         }
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
+        #[cfg(target_arch = "x86_64")]
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
             return Kernel::Avx2;
@@ -77,60 +46,192 @@ pub(crate) fn active_kernel() -> Kernel {
     Kernel::Scalar
 }
 
-/// Squared-Euclidean distance `Σ (aᵢ − bᵢ)²` — the metric the HNSW graph ranks with (unit
-/// vectors, so it is rank-equivalent to cosine; see `ann`'s module docs). Dispatches to the
-/// best available SIMD kernel at runtime, falling back to [`l2_sq_scalar`] when no supported
-/// vector ISA is detected.
-///
-/// # Panics
-/// Debug-asserts equal lengths; a length mismatch is a programming error (the store's vectors
-/// and the query always share `dim`).
+// The intrinsic loads and stores below require exactly eight f32s per chunk.
+const LANES: usize = 8;
+const _: () = assert!(LANES == 8);
+
 #[inline]
-pub(crate) fn l2_sq_dist(a: &[f32], b: &[f32]) -> f32 {
-    debug_assert_eq!(a.len(), b.len(), "l2_sq_dist over mismatched dims");
-    #[cfg(target_arch = "aarch64")]
-    {
-        if active_kernel() == Kernel::Neon {
-            // SAFETY: `active_kernel` answers `Neon` ONLY inside a successful runtime
-            // `is_aarch64_feature_detected!("neon")`, so the ISA extension is present; the kernel
-            // reads exactly `a.len()`/`b.len()` (equal by the debug_assert) f32 lanes via
-            // `vld1q_f32` in 4-wide steps plus a scalar tail, so every load is in-bounds.
-            return unsafe { l2_sq_neon(a, b) };
-        }
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if active_kernel() == Kernel::Avx2 {
-            // SAFETY: `active_kernel` answers `Avx2` ONLY inside a successful runtime
-            // `is_x86_feature_detected!("avx2") && …("fma")`, so both extensions are present; the
-            // kernel reads exactly `a.len()` f32 lanes via `_mm256_loadu_ps` (unaligned load) in
-            // 8-wide steps plus a scalar tail, so every load is in-bounds.
-            return unsafe { l2_sq_avx2(a, b) };
-        }
-    }
-    l2_sq_scalar(a, b)
+pub(crate) fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len(), "cosine over mismatched dims");
+    ordered::<true>(a, b)
 }
 
-/// The portable scalar reduction — **bit-identical** to the 8-lane accumulator loop the ANN
-/// distance functions used before this module (so a non-SIMD target, or a future exact-path
-/// adopter, gets exactly the previous numeric result). Eight independent accumulator lanes so
-/// the compiler still auto-vectorises it where it can.
+/// Squared distance for Vamana and PQ, including unnormalised subvectors.
 #[inline]
-pub(crate) fn l2_sq_scalar(a: &[f32], b: &[f32]) -> f32 {
-    const LANES: usize = 8;
-    let mut acc = [0f32; LANES];
-    let chunks = a.len() / LANES;
-    for c in 0..chunks {
-        for l in 0..LANES {
-            let d = a[c * LANES + l] - b[c * LANES + l];
-            acc[l] += d * d;
+pub(crate) fn sq_dist(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len(), "sq_dist over mismatched dims");
+    // Small PQ subspaces consist entirely of the scalar tail. Avoid paying
+    // for dispatch and reducing seven empty lanes on every centroid.
+    if a.len() < LANES {
+        #[cfg(test)]
+        LAST_KERNEL.set(Some(Kernel::Scalar));
+        return a.iter().zip(b).fold(0.0, |sum, (x, y)| {
+            let d = x - y;
+            sum + d * d
+        });
+    }
+    ordered::<false>(a, b)
+}
+
+/// COSINE selects dot product plus both norms, or just squared distance. The
+/// unused accumulators and branches disappear at monomorphisation.
+#[inline]
+fn ordered<const COSINE: bool>(a: &[f32], b: &[f32]) -> f32 {
+    match active_kernel() {
+        Kernel::Scalar => ordered_scalar::<COSINE>(a, b),
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        // SAFETY: each target has just one non-scalar kernel, selected only
+        // after checking its target features. Both inputs are chunked safely.
+        _ => unsafe { ordered_simd::<COSINE>(a, b) },
+    }
+}
+
+#[derive(Default)]
+struct Sums {
+    value: [f32; LANES],
+    aa: [f32; LANES],
+    bb: [f32; LANES],
+}
+
+impl Sums {
+    #[inline]
+    fn add<const COSINE: bool>(&mut self, lane: usize, x: f32, y: f32) {
+        if COSINE {
+            self.value[lane] += x * y;
+            self.aa[lane] += x * x;
+            self.bb[lane] += y * y;
+        } else {
+            let d = x - y;
+            self.value[lane] += d * d;
         }
     }
-    for i in chunks * LANES..a.len() {
-        let d = a[i] - b[i];
-        acc[0] += d * d;
+
+    #[inline]
+    fn finish<const COSINE: bool>(mut self, a_tail: &[f32], b_tail: &[f32]) -> f32 {
+        for (&x, &y) in a_tail.iter().zip(b_tail) {
+            self.add::<COSINE>(0, x, y);
+        }
+        let value = self.value.iter().sum::<f32>();
+        if !COSINE {
+            return value;
+        }
+        let aa = self.aa.iter().sum::<f32>();
+        let bb = self.bb.iter().sum::<f32>();
+        if aa == 0.0 || bb == 0.0 {
+            0.0
+        } else {
+            value / (aa.sqrt() * bb.sqrt())
+        }
     }
-    acc.iter().sum()
+}
+
+#[inline]
+fn ordered_scalar<const COSINE: bool>(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(test)]
+    LAST_KERNEL.set(Some(Kernel::Scalar));
+    let (a, at) = a.as_chunks::<LANES>();
+    let (b, bt) = b.as_chunks::<LANES>();
+    let mut sums = Sums::default();
+    for (x, y) in a.iter().zip(b) {
+        for lane in 0..LANES {
+            sums.add::<COSINE>(lane, x[lane], y[lane]);
+        }
+    }
+    sums.finish::<COSINE>(at, bt)
+}
+
+/// # Safety
+/// The caller must have detected AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn ordered_simd<const COSINE: bool>(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    #[cfg(test)]
+    LAST_KERNEL.set(Some(Kernel::Avx2));
+    let (a, at) = a.as_chunks::<LANES>();
+    let (b, bt) = b.as_chunks::<LANES>();
+    let mut value = _mm256_setzero_ps();
+    let mut aa = value;
+    let mut bb = value;
+    for (x, y) in a.iter().zip(b) {
+        // SAFETY: each chunk is eight f32s and loadu requires no alignment.
+        let x = _mm256_loadu_ps(x.as_ptr());
+        let y = _mm256_loadu_ps(y.as_ptr());
+        if COSINE {
+            value = _mm256_add_ps(value, _mm256_mul_ps(x, y));
+            aa = _mm256_add_ps(aa, _mm256_mul_ps(x, x));
+            bb = _mm256_add_ps(bb, _mm256_mul_ps(y, y));
+        } else {
+            let d = _mm256_sub_ps(x, y);
+            value = _mm256_add_ps(value, _mm256_mul_ps(d, d));
+        }
+    }
+    let mut sums = Sums::default();
+    // SAFETY: every destination holds eight f32s, with no alignment requirement.
+    _mm256_storeu_ps(sums.value.as_mut_ptr(), value);
+    _mm256_storeu_ps(sums.aa.as_mut_ptr(), aa);
+    _mm256_storeu_ps(sums.bb.as_mut_ptr(), bb);
+    sums.finish::<COSINE>(at, bt)
+}
+
+/// # Safety
+/// The caller must have detected NEON.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn ordered_simd<const COSINE: bool>(a: &[f32], b: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    #[cfg(test)]
+    LAST_KERNEL.set(Some(Kernel::Neon));
+    let (a, at) = a.as_chunks::<LANES>();
+    let (b, bt) = b.as_chunks::<LANES>();
+    let mut value = [vdupq_n_f32(0.0); 2];
+    let mut aa = value;
+    let mut bb = value;
+    for (x, y) in a.iter().zip(b) {
+        for half in 0..2 {
+            // SAFETY: each half of an eight-element chunk holds four f32s.
+            let x = vld1q_f32(x.as_ptr().add(4 * half));
+            let y = vld1q_f32(y.as_ptr().add(4 * half));
+            if COSINE {
+                value[half] = vaddq_f32(value[half], vmulq_f32(x, y));
+                aa[half] = vaddq_f32(aa[half], vmulq_f32(x, x));
+                bb[half] = vaddq_f32(bb[half], vmulq_f32(y, y));
+            } else {
+                let d = vsubq_f32(x, y);
+                value[half] = vaddq_f32(value[half], vmulq_f32(d, d));
+            }
+        }
+    }
+    let mut sums = Sums::default();
+    for half in 0..2 {
+        // SAFETY: as above, the stores write disjoint four-element halves.
+        vst1q_f32(sums.value.as_mut_ptr().add(4 * half), value[half]);
+        vst1q_f32(sums.aa.as_mut_ptr().add(4 * half), aa[half]);
+        vst1q_f32(sums.bb.as_mut_ptr().add(4 * half), bb[half]);
+    }
+    sums.finish::<COSINE>(at, bt)
+}
+
+/// HNSW can use FMA and a tree reduction. Other callers use the ordered kernels.
+#[cfg(any(feature = "approx-ann", test))]
+#[inline]
+pub(crate) fn l2_sq_dist(a: &[f32], b: &[f32]) -> f32 {
+    assert!(a.len() == b.len(), "l2_sq_dist over mismatched dims");
+    match active_kernel() {
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: runtime detection confirmed NEON and the lengths match.
+        Kernel::Neon => unsafe { l2_sq_neon(a, b) },
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: runtime detection confirmed AVX2 and FMA and the lengths match.
+        Kernel::Avx2 => unsafe { l2_sq_avx2(a, b) },
+        Kernel::Scalar => l2_sq_scalar(a, b),
+    }
+}
+
+#[cfg(any(feature = "approx-ann", test))]
+#[inline(never)] // Keep the scalar loop's register pressure out of the HNSW dispatcher.
+fn l2_sq_scalar(a: &[f32], b: &[f32]) -> f32 {
+    ordered_scalar::<false>(a, b)
 }
 
 /// NEON squared-Euclidean distance. Four 128-bit accumulators (16 f32 lanes/iteration) with
@@ -139,7 +240,7 @@ pub(crate) fn l2_sq_scalar(a: &[f32], b: &[f32]) -> f32 {
 /// # Safety
 /// The caller must have confirmed the `neon` feature is available at runtime, and `a` and `b`
 /// must have equal length. Reads exactly `a.len()` lanes (no over-read).
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", any(feature = "approx-ann", test)))]
 #[target_feature(enable = "neon")]
 unsafe fn l2_sq_neon(a: &[f32], b: &[f32]) -> f32 {
     use std::arch::aarch64::*;
@@ -182,7 +283,7 @@ unsafe fn l2_sq_neon(a: &[f32], b: &[f32]) -> f32 {
 /// # Safety
 /// The caller must have confirmed both `avx2` and `fma` are available at runtime, and `a` and
 /// `b` must have equal length. Uses unaligned loads and reads exactly `a.len()` lanes.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", any(feature = "approx-ann", test)))]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn l2_sq_avx2(a: &[f32], b: &[f32]) -> f32 {
     use std::arch::x86_64::*;
@@ -193,7 +294,10 @@ unsafe fn l2_sq_avx2(a: &[f32], b: &[f32]) -> f32 {
     let mut i = 0usize;
     while i + 16 <= n {
         let d0 = _mm256_sub_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i)));
-        let d1 = _mm256_sub_ps(_mm256_loadu_ps(pa.add(i + 8)), _mm256_loadu_ps(pb.add(i + 8)));
+        let d1 = _mm256_sub_ps(
+            _mm256_loadu_ps(pa.add(i + 8)),
+            _mm256_loadu_ps(pb.add(i + 8)),
+        );
         acc0 = _mm256_fmadd_ps(d0, d0, acc0);
         acc1 = _mm256_fmadd_ps(d1, d1, acc1);
         i += 16;
@@ -222,14 +326,15 @@ unsafe fn l2_sq_avx2(a: &[f32], b: &[f32]) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_arch = "x86_64")]
-    use super::{active_kernel, Kernel};
-    use super::{l2_sq_dist, l2_sq_scalar};
+    use super::*;
 
     /// The reference squared distance — the mathematical definition, computed left-to-right in
     /// f64 so it is the highest-precision baseline the SIMD/scalar kernels are checked against.
     fn reference_l2_sq(a: &[f32], b: &[f32]) -> f64 {
-        a.iter().zip(b).map(|(&x, &y)| ((x - y) as f64).powi(2)).sum()
+        a.iter()
+            .zip(b)
+            .map(|(&x, &y)| ((x - y) as f64).powi(2))
+            .sum()
     }
 
     fn splitmix64(state: &mut u64) -> u64 {
@@ -241,6 +346,141 @@ mod tests {
     }
     fn randf(state: &mut u64) -> f32 {
         ((splitmix64(state) >> 40) as f32 / (1u64 << 23) as f32) * 2.0 - 1.0
+    }
+
+    // Independent of Sums::finish, so even a change shared by both paths
+    // (e.g. adding the tail after reduction) must still match the old order.
+    fn original_sum(a: &[f32], b: &[f32], term: fn(f32, f32) -> f32) -> f32 {
+        let mut lanes = [0f32; 8];
+        for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
+            let lane = if i < a.len() / 8 * 8 { i % 8 } else { 0 };
+            lanes[lane] += term(x, y);
+        }
+        lanes.iter().sum()
+    }
+
+    #[test]
+    fn ordered_kernels_preserve_scalar_bits_including_unaligned_tails() {
+        let mut st = 0x9a42e;
+        let kernel = active_kernel();
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            assert_eq!(kernel, Kernel::Neon);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            assert_eq!(kernel, Kernel::Avx2);
+        }
+        for dim in (0..=257).chain([384, 767, 768, 1536]) {
+            let a: Vec<_> = (0..=dim).map(|_| randf(&mut st) - 1.0).collect();
+            let b: Vec<_> = (0..dim + 3).map(|_| randf(&mut st) - 1.0).collect();
+            let (a, b) = (&a[1..], &b[3..]);
+            let dot = |x, y| original_sum(x, y, |u, v| u * v);
+            let expected = if dim == 0 {
+                0.0
+            } else {
+                dot(a, b) / (dot(a, a).sqrt() * dot(b, b).sqrt())
+            };
+            LAST_KERNEL.set(None);
+            let cosine = crate::cosine(a, b);
+            assert_eq!(LAST_KERNEL.take(), Some(kernel));
+            assert_eq!(
+                cosine.to_bits(),
+                ordered_scalar::<true>(a, b).to_bits(),
+                "cosine dim {dim}"
+            );
+            assert_eq!(
+                cosine.to_bits(),
+                expected.to_bits(),
+                "original cosine dim {dim}"
+            );
+
+            let expected = original_sum(a, b, |x, y| (x - y) * (x - y));
+            LAST_KERNEL.set(None);
+            let dist = sq_dist(a, b);
+            assert_eq!(
+                LAST_KERNEL.take(),
+                Some(if dim < 8 { Kernel::Scalar } else { kernel })
+            );
+            assert_eq!(dist.to_bits(), l2_sq_scalar(a, b).to_bits(), "L2 dim {dim}");
+            assert_eq!(dist.to_bits(), expected.to_bits(), "original L2 dim {dim}");
+        }
+        let zero = [0.0; 17];
+        assert_eq!(crate::cosine(&zero, &[1.0; 17]), 0.0);
+        assert_eq!(crate::cosine(&[1.0; 17], &zero), 0.0);
+    }
+
+    #[test]
+    fn runtime_fallback_preserves_rankings_graph_and_pq_codes() {
+        use crate::{
+            nearest_exact, DiskAnnIndex, DistanceTable, PqConfig, ProductQuantizer, VectorStore,
+        };
+
+        // Two full chunks plus a tail in each PQ subspace. Include a duplicate
+        // vector so the exact top-k boundary also exercises the id tie-break.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("sparq-simd-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut store = VectorStore::create(dir.join("vectors.spqv"), 35).unwrap();
+        let mut st = 0x2777;
+        let mut vector = || (0..35).map(|_| randf(&mut st)).collect::<Vec<_>>();
+        let query = vector();
+        store.put(1, &query).unwrap();
+        store.put(2, &query).unwrap();
+        for id in 3..=40 {
+            store.put(id, &vector()).unwrap();
+        }
+        store.finalize().unwrap();
+
+        let run = |kernel| {
+            let check = || assert_eq!(LAST_KERNEL.take(), Some(kernel));
+            LAST_KERNEL.set(None);
+            let exact = nearest_exact(&store, &query, 1);
+            check();
+            assert_eq!(exact[0].0, 1);
+            let path = dir.join("index.spqg");
+            let graph = DiskAnnIndex::build(&store, &path).unwrap();
+            check();
+            let hits = graph.nearest(&query, 8);
+            check();
+            assert_eq!(hits.len(), 8);
+            let cfg = PqConfig {
+                m: 2,
+                k: 8,
+                iters: 3,
+                ..PqConfig::default()
+            };
+            let pq = ProductQuantizer::fit(35, store.iter().map(|(_, v)| v), cfg).unwrap();
+            check();
+            let codes = pq.encode_store(&store).unwrap();
+            check();
+            let table = DistanceTable::new(&pq, &query);
+            check();
+            let distances: Vec<_> = codes.iter().map(|(_, _, c)| table.distance(c)).collect();
+            (
+                exact,
+                std::fs::read(path).unwrap(),
+                hits,
+                pq.to_bytes(),
+                codes.codes().to_vec(),
+                distances,
+            )
+        };
+        let native = run(active_kernel());
+        FORCE_SCALAR.set(true);
+        let fallback = run(Kernel::Scalar);
+        let other = vector();
+        let distance = l2_sq_dist(&query, &other);
+        assert_eq!(LAST_KERNEL.take(), Some(Kernel::Scalar));
+        assert_eq!(distance, l2_sq_scalar(&query, &other));
+        FORCE_SCALAR.set(false);
+        assert_eq!(native, fallback);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -274,10 +514,24 @@ mod tests {
         let mut st = 7u64;
         for dim in [1usize, 3, 8, 15, 16, 100, 128, 129] {
             let a: Vec<f32> = (0..dim).map(|_| randf(&mut st)).collect();
-            assert_eq!(l2_sq_dist(&a, &a), 0.0, "dim {}: self-distance is exactly 0", dim);
-            assert_eq!(l2_sq_scalar(&a, &a), 0.0, "dim {}: scalar self-distance is exactly 0", dim);
+            assert_eq!(
+                l2_sq_dist(&a, &a),
+                0.0,
+                "dim {}: self-distance is exactly 0",
+                dim
+            );
+            assert_eq!(
+                l2_sq_scalar(&a, &a),
+                0.0,
+                "dim {}: scalar self-distance is exactly 0",
+                dim
+            );
             let b: Vec<f32> = (0..dim).map(|_| randf(&mut st)).collect();
-            assert!(l2_sq_dist(&a, &b) >= 0.0, "dim {}: distance is non-negative", dim);
+            assert!(
+                l2_sq_dist(&a, &b) >= 0.0,
+                "dim {}: distance is non-negative",
+                dim
+            );
         }
     }
 
@@ -292,7 +546,13 @@ mod tests {
             let b: Vec<f32> = (0..dim).map(|_| randf(&mut st)).collect();
             let d = l2_sq_dist(&a, &b);
             let s = l2_sq_scalar(&a, &b);
-            assert!((d - s).abs() <= 1e-4 * dim as f32, "dim {}: simd {} vs scalar {}", dim, d, s);
+            assert!(
+                (d - s).abs() <= 1e-4 * dim as f32,
+                "dim {}: simd {} vs scalar {}",
+                dim,
+                d,
+                s
+            );
         }
     }
 
@@ -342,7 +602,10 @@ mod tests {
                  to knowingly accept scalar-only coverage here.",
                 kernel
             );
-            eprintln!("skipping: this host has no avx2+fma, l2_sq_dist dispatches to {:?}", kernel);
+            eprintln!(
+                "skipping: this host has no avx2+fma, l2_sq_dist dispatches to {:?}",
+                kernel
+            );
             return;
         }
         // AVX2 is what the dispatcher selects, so these calls DO execute `l2_sq_avx2` — as did

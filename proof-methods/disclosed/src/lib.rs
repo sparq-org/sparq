@@ -2,7 +2,7 @@
 //!
 //! The evidence is the credentials themselves. The holder sends every
 //! credential in the input dataset together with the salt of the dataset
-//! commitment. The verifier checks each `eddsa-rdfc-2022` signature against its
+//! commitment. The verifier checks each Ed25519 or P-256 signature against its
 //! own key table, builds the input dataset and evaluates the query. It accepts
 //! the presentation only when its own result and dataset commitment equal the
 //! ones the presentation states.

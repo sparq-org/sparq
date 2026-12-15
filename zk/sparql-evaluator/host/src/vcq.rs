@@ -1,10 +1,10 @@
 // zkp-16.2 first executable vcq adapter; experimental, not externally audited.
 //! `sparq-query-protocol` adapter over the exact RISC Zero V3 relation.
 //!
-//! [`Risc0ExactV3`] implements [`QueryMethod`] for one exact descriptor,
-//! `urn:sparq:vcq:method:risc0-exact` version 3, built from an independently
-//! approved [`ArtifactPin`] and [`AcceptedGuest`]. Both are verifier
-//! configuration; a presentation never selects them. Proving uses
+//! [`Risc0ExactV3`] implements [`sparq_query_protocol::QueryMethod`] for one
+//! exact descriptor, `urn:sparq:vcq:method:risc0-exact` version 3, built from an
+//! independently approved [`ArtifactPin`] and [`AcceptedGuest`]. Both are
+//! verifier configuration; a presentation never selects them. Proving uses
 //! [`crate::v3::prove_with_artifact`] and verification uses the existing checked
 //! V3 path (Succinct receipt, dev mode disabled, journal decoded only after the
 //! proof checks, then independent request binding).
@@ -31,26 +31,26 @@
 //! `local-struct-v1` bytes of the selected descriptor. Every stored-request
 //! field therefore reaches the V3 request digest the guest journals. The
 //! verifier also checks audience and validity (`not_before <= now < not_after`)
-//! against its own [`StoredRequest`] and clock.
+//! against its own [`sparq_query_protocol::StoredRequest`] and clock.
 //!
 //! # Challenge
 //!
 //! The method owns the challenge and consumes it on success. The V3 verifier
 //! calls its nonce store once, after every other check; this adapter's bridge
 //! accepts exactly that one call with the expected derived nonce and consumes
-//! the ORIGINAL [`StoredRequest::challenge`] through the shared
-//! [`ChallengeStore`]. Replay and store failure are classified from the typed
-//! store outcome, never from error text.
+//! the ORIGINAL [`sparq_query_protocol::StoredRequest::challenge`] through the
+//! shared [`sparq_query_protocol::ChallengeStore`]. Replay and store failure
+//! are classified from the typed store outcome, never from error text.
 //!
 //! # Resource bounds
 //!
-//! Two distinct checks, each `capacity` at [`Phase::Verify`]. The encoded
-//! presentation length is checked against `presentation_bytes` before the
-//! receipt is decoded (`vcq-presentation-bytes`). The released-row count is a
-//! semantic bound on the result: it is read from the verified, request-bound
-//! journal and checked against `released_rows` after the proof checks and
-//! before the original challenge is consumed (`vcq-released-rows`). SELECT rows
-//! and CONSTRUCT N-Triples lines count; ASK has no row bound.
+//! Two distinct checks, each `capacity` at [`sparq_query_protocol::Phase::Verify`].
+//! The encoded presentation length is checked against `presentation_bytes`
+//! before the receipt is decoded (`vcq-presentation-bytes`). The released-row
+//! count is a semantic bound on the result: it is read from the verified,
+//! request-bound journal and checked against `released_rows` after the proof
+//! checks and before the original challenge is consumed (`vcq-released-rows`).
+//! SELECT rows and CONSTRUCT N-Triples lines count; ASK has no row bound.
 //!
 //! # Limits
 //!
@@ -59,7 +59,19 @@
 //! holder's chosen bytes. The research registry records the `vcq_adapter` of
 //! `method:risc0-exact` as available for version 3 and for exactly the six
 //! tuples above; every other version and contract has no adapter. This code
-//! never reads the registry: admission checks only the local [`Capabilities`].
+//! never reads the registry: admission checks only the local
+//! [`sparq_query_protocol::Capabilities`].
+//!
+//! [`Risc0ExactV3`]: crate::vcq::Risc0ExactV3
+//! [`QUERY_DIALECT`]: crate::vcq::QUERY_DIALECT
+//! [`QUERY_FRAGMENT`]: crate::vcq::QUERY_FRAGMENT
+//! [`MAPPING_PROFILE`]: crate::vcq::MAPPING_PROFILE
+//! [`LINKING_PROFILE`]: crate::vcq::LINKING_PROFILE
+//! [`RELATION`]: crate::vcq::RELATION
+//! [`ANCHOR_CHECK`]: crate::vcq::ANCHOR_CHECK
+//! [`parameter_digest`]: crate::vcq::parameter_digest
+//! [`derive_nonce`]: crate::vcq::derive_nonce
+//! [`NONCE_DOMAIN`]: crate::vcq::NONCE_DOMAIN
 
 use crate::v3::{CheckedFailure, prove_with_artifact, verify_checked_with_artifact};
 use crate::{AcceptedGuest, ArtifactPin, Error, Nonces, Presentation};

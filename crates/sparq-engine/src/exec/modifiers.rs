@@ -4,18 +4,23 @@ use super::*;
 
 pub(super) fn project_bindings(b: Bindings, vars: &[Variable]) -> Bindings {
     let cols: Vec<Option<usize>> = vars.iter().map(|v| b.col(v)).collect();
+    // A join can already emit the requested columns in order. Reuse its
+    // rows instead of copying the full fan-out into a second buffer.
+    if cols.len() == b.vars.len() && cols.iter().enumerate().all(|(i, c)| *c == Some(i)) {
+        return b;
+    }
     let rows = b
         .rows
         .iter()
         .map(|row| cols.iter().map(|c| c.map(|i| row[i]).unwrap_or(NO_ID)).collect())
         .collect();
     let sorted_by = b.sorted_by.filter(|sv| vars.contains(sv));
-    Bindings { vars: vars.to_vec(), rows, sorted_by }
+    Bindings { vars: vars.to_vec(), rows, sorted_by, bnode_scope: b.bnode_scope }
 }
 
 pub(super) fn distinct_bindings(b: &mut Bindings) {
     let mut seen = WorkSet::new();
-    b.rows.retain(|r| seen.insert(r.clone()));
+    b.retain_rows(|r| seen.insert(r.clone()));
 }
 
 pub(super) fn slice_bindings(b: &mut Bindings, start: usize, length: Option<usize>) {
@@ -24,6 +29,13 @@ pub(super) fn slice_bindings(b: &mut Bindings, start: usize, length: Option<usiz
     }
     if let Some(l) = length {
         b.rows.truncate(l);
+    }
+    if let Some(scope) = b.bnode_scope.get_mut() {
+        if start > 0 {
+            scope.remap(start..start + b.rows.len());
+        } else {
+            scope.original_rows.truncate(b.rows.len());
+        }
     }
 }
 
@@ -469,134 +481,29 @@ pub(super) fn order_bindings(
         // ties exactly — the same order `cmp_expr` and MIN/MAX give (#3198).
         Ok(sort_cell_val(eval_compiled(graph, local, b, row, e)?))
     };
-    // The sort key (vector of (descending, SortCell)) for one row.
-    let key_of = |row: &Row| -> Result<Vec<(bool, SortCell)>, String> {
+    // Carry the input index with each key so both sorts can gather rows
+    // and their BNODE(str) identities in the same order.
+    let key_of = |(i, row): (usize, &Row)| -> Result<_, String> {
+        let _row = RowIndex::enter(i);
         let mut key = Vec::with_capacity(compiled_order.len());
         for (desc, ce) in &compiled_order {
             key.push((*desc, cell_of(row, ce)?));
         }
-        Ok(key)
+        Ok((key, i))
     };
 
     let n = b.rows.len();
 
-    // Top-k bounded-selection path: O(n + k log k) instead of O(n log n).
-    // Activated when the caller supplies a row_budget k < n. The comparator
-    // adds `input_idx` as a tiebreaker so the partition and final sort reproduce
-    // the stable-sort tie semantics exactly (smaller input_idx appears first).
-    // sq-7d3dj.30.2
-    if let Some(k) = row_budget {
-        // LIMIT 0 (k == 0) is legal SPARQL and is exercised by the W3C conformance
-        // suite. The result is empty regardless of order, so short-circuit here:
-        // `select_nth_unstable_by(k - 1)` below would underflow `k - 1` to
-        // `usize::MAX` and abort the process (SIGABRT). sq-7d3dj.30.2
-        if k == 0 {
-            b.rows.clear();
-            b.sorted_by = None;
-            return Ok(());
-        }
-        // Invariant for the bounded-selection path below: 0 < k < n, so
-        // `k - 1 < n = keyed.len()` and `select_nth_unstable_by(k - 1)` is in range.
-        if k < n {
-            // Build (key, input_idx) — parallel for large sets. INDEX-CARRY: the keyed
-            // vector holds only the sort key + the original `b.rows` index, NOT a cloned
-            // `Row`. `key_of` borrows each row read-only (via `cell_of`, which touches
-            // `graph`/`local` but never `b.rows`), so `b.rows` is still owned + intact
-            // after this build; only the k surviving rows are cloned when we gather the
-            // output below. This eliminates the n up-front `Row::clone`s of the previous
-            // `(key, input_idx, Row)` tuple — only k clones happen (n=17663 → k=60 on the
-            // SP2Bench q11 residual). Byte-identical output: the tuple index reproduces the
-            // same stable-sort tie order, and the gathered row is `b.rows[i]` unchanged.
-            // sq-7d3dj.30.23
-            // Use Vec<_> to avoid the clippy::type_complexity lint on the explicit type.
-            #[cfg(feature = "parallel")]
-            let mut keyed: Vec<_> = if n >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
-                use rayon::prelude::*;
-                // sq-6aefu: mirror FILTER/BIND worker_install pattern — key_of -> eval_compiled
-                // can re-enter EXISTS / custom extension functions / spatial expressions on rayon
-                // workers; without the snapshot+reinstall the workers see NO view (named-graph
-                // leak) and NO function registry (spurious error).
-                let fns = functions::snapshot();
-                let vw = view::snapshot();
-                let spx = spatial::snapshot();
-                // (sq-lsp7k.2.2) Keep LOCAL SERVICE handlers visible on the worker too:
-                // a worker that missed the registry would dial the IRI instead of answering it.
-                #[cfg(feature = "service-local")]
-                let lsv = local_services::snapshot();
-                #[cfg(not(target_arch = "wasm32"))]
-                let qn = query_now::snapshot(); // sq-98w7z.1: keep NOW() pinned on workers
-                let qb = query_base_snapshot(); // keep BASE visible to IRI()/URI() on workers
-                b.rows
-                    .par_iter()
-                    .enumerate()
-                    .map(|(i, row)| {
-                        let _fns = functions::worker_install(&fns);
-                        let _vw = view::worker_install(&vw);
-                        let _spx = spatial::worker_install(&spx);
-                        #[cfg(feature = "service-local")]
-                        let _lsv = local_services::worker_install(&lsv);
-                        #[cfg(not(target_arch = "wasm32"))]
-                        let _qn = query_now::worker_install(qn);
-                        let _qb = query_base_worker_install(&qb);
-                        Ok((key_of(row)?, i))
-                    })
-                    .collect::<Result<Vec<_>, String>>()?
-            } else {
-                b.rows
-                    .iter()
-                    .enumerate()
-                    .map(|(i, row)| Ok((key_of(row)?, i)))
-                    .collect::<Result<Vec<_>, String>>()?
-            };
-            #[cfg(not(feature = "parallel"))]
-            let mut keyed: Vec<_> = b
-                .rows
-                .iter()
-                .enumerate()
-                .map(|(i, row)| Ok((key_of(row)?, i)))
-                .collect::<Result<_, String>>()?;
-
-            // Strict total-order comparator: sort key first (descending as flagged),
-            // then input_idx as tiebreaker (smaller index = appears earlier in the
-            // stable sort, so it sorts LESS here — reproduces the stable sort exactly).
-            let cmp_total = |a: &(Vec<(bool, SortCell)>, usize), c: &(Vec<(bool, SortCell)>, usize)| {
-                for ((desc, av), (_, cv)) in a.0.iter().zip(c.0.iter()) {
-                    let ord = cmp_sort_cells(graph, local, av, cv);
-                    let ord = if *desc { ord.reverse() } else { ord };
-                    if ord != Ordering::Equal {
-                        return ord;
-                    }
-                }
-                // Tiebreak: smaller input_idx wins (matches stable sort input order).
-                a.1.cmp(&c.1)
-            };
-
-            // Partition: after select_nth_unstable_by(k-1), keyed[..k] holds the k
-            // smallest elements by cmp_total (not yet sorted within that prefix).
-            // select_nth_unstable_by requires k > 0 and k-1 < len, both guaranteed here.
-            debug_assert!(k > 0 && k <= keyed.len());
-            keyed.select_nth_unstable_by(k - 1, |a, c| cmp_total(a, c));
-
-            // Sort the selected prefix into the correct final order.
-            keyed[..k].sort_by(|a, c| cmp_total(a, c));
-
-            // Gather the k surviving rows by index — the ONLY `Row::clone`s in this path.
-            // `keyed[..k]` is now in final sorted order, so the gathered rows land in that
-            // exact order. sq-7d3dj.30.23
-            b.rows = keyed[..k].iter().map(|(_, i)| b.rows[*i].clone()).collect();
-            b.sorted_by = None;
-            return Ok(());
-        }
-        // k >= n: top-k budget covers all rows, fall through to full stable sort.
+    if row_budget == Some(0) {
+        b.rows.clear();
+        b.sorted_by = None;
+        return Ok(());
     }
 
-    // Full stable sort path (unchanged). Precompute the keys (independent, read-only)
-    // — in parallel for large result sets.
     #[cfg(feature = "parallel")]
-    let mut keyed: Vec<(Vec<(bool, SortCell)>, Row)> = if n >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
+    let mut keyed: Vec<_> = if n >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
         use rayon::prelude::*;
-        // sq-6aefu: mirror FILTER/BIND worker_install pattern — same rationale as the
-        // top-k path above: key_of -> eval_compiled can re-enter EXISTS / custom
+        // sq-6aefu: mirror FILTER/BIND worker_install because key_of can re-enter EXISTS,
         // extension functions / spatial on rayon workers.
         let fns = functions::snapshot();
         let vw = view::snapshot();
@@ -610,7 +517,8 @@ pub(super) fn order_bindings(
         let qb = query_base_snapshot(); // keep BASE visible to IRI()/URI() on workers
         b.rows
             .par_iter()
-            .map(|row| {
+            .enumerate()
+            .map(|entry| {
                 let _fns = functions::worker_install(&fns);
                 let _vw = view::worker_install(&vw);
                 let _spx = spatial::worker_install(&spx);
@@ -619,17 +527,16 @@ pub(super) fn order_bindings(
                 #[cfg(not(target_arch = "wasm32"))]
                 let _qn = query_now::worker_install(qn);
                 let _qb = query_base_worker_install(&qb);
-                Ok((key_of(row)?, row.clone()))
+                key_of(entry)
             })
             .collect::<Result<_, String>>()?
     } else {
-        b.rows.iter().map(|row| Ok((key_of(row)?, row.clone()))).collect::<Result<_, String>>()?
+        b.rows.iter().enumerate().map(key_of).collect::<Result<_, String>>()?
     };
     #[cfg(not(feature = "parallel"))]
-    let mut keyed: Vec<(Vec<(bool, SortCell)>, Row)> =
-        b.rows.iter().map(|row| Ok((key_of(row)?, row.clone()))).collect::<Result<_, String>>()?;
+    let mut keyed: Vec<_> = b.rows.iter().enumerate().map(key_of).collect::<Result<_, String>>()?;
 
-    let cmp = |a: &(Vec<(bool, SortCell)>, Row), c: &(Vec<(bool, SortCell)>, Row)| {
+    let cmp = |a: &(Vec<(bool, SortCell)>, usize), c: &(Vec<(bool, SortCell)>, usize)| {
         for ((desc, av), (_, cv)) in a.0.iter().zip(c.0.iter()) {
             let ord = cmp_sort_cells(graph, local, av, cv);
             let ord = if *desc { ord.reverse() } else { ord };
@@ -639,28 +546,30 @@ pub(super) fn order_bindings(
         }
         Ordering::Equal
     };
-    // ORDER BY tie handling: `cmp` returns `Ordering::Equal` only for rows that
-    // tie on *every* ORDER BY key (no secondary tie-breaker), and SPARQL leaves the relative
-    // order of ORDER BY-tied solutions unspecified, so any tie order is conformant. We still
-    // keep it *deterministic at a fixed thread count*: both branches use a STABLE sort
-    // (`rayon::par_sort_by` is a stable parallel merge sort, same guarantee as `slice::sort_by`),
-    // so ties retain their `b.rows` (scan) input order rather than being shuffled by the
-    // parallel partitioning. The only residual cross-thread-count variation is that `b.rows`
-    // itself is in dict-id (scan) order, which is thread-count-dependent — that is the
-    // umbrella dict-id-order property (research/dict-id-order-determinism-audit.md), not a
-    // tie-break defect in this sort. So no total-order tie-breaker is added: it would cost a
-    // term materialisation per tied row for an order the spec does not constrain.
-    #[cfg(feature = "parallel")]
-    if keyed.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
-        use rayon::prelude::*;
-        keyed.par_sort_by(cmp);
+    if let Some(k) = row_budget.filter(|&k| k < n) {
+        // Partitioning is unstable, so break ties by input position even
+        // at the cutoff. LIMIT 0 was handled before key evaluation.
+        let total = |a: &_, c: &_| cmp(a, c).then_with(|| a.1.cmp(&c.1));
+        keyed.select_nth_unstable_by(k - 1, total);
+        keyed.truncate(k);
+        keyed.sort_by(total);
     } else {
+        // Stable sorting preserves the input order of tied solutions.
+        #[cfg(feature = "parallel")]
+        if n >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
+            use rayon::prelude::*;
+            keyed.par_sort_by(cmp);
+        } else {
+            keyed.sort_by(cmp);
+        }
+        #[cfg(not(feature = "parallel"))]
         keyed.sort_by(cmp);
     }
-    #[cfg(not(feature = "parallel"))]
-    keyed.sort_by(cmp);
 
-    b.rows = keyed.into_iter().map(|(_, r)| r).collect();
+    if let Some(scope) = b.bnode_scope.get_mut() {
+        scope.remap(keyed.iter().map(|(_, i)| *i));
+    }
+    b.rows = keyed.into_iter().map(|(_, i)| std::mem::take(&mut b.rows[i])).collect();
     b.sorted_by = None;
     Ok(())
 }

@@ -28,20 +28,27 @@ loaders live in `sparq-core`; the binary HDT archive format (including content-s
 
 ## Literal validity and cache eligibility
 
-RDF ingestion preserves ill-typed literals. To check numeric datatype
-membership, call `sparq_core::numeric_literal_valid(value, datatype_iri)`: this
-checks raw lexical grammar and integer subtype facets, rejecting all boundary
-whitespace. This includes the
-range of `xsd:byte` and unsigned integer types. It does not impose the evaluator's
-finite mantissa capacity. `numeric_cache_value` can return `None` for a valid large
-number; a missing cache value is not a datatype-validity result.
-`Graph::has_high_precision_decimal()` also flags uncached valid integer/decimal
-literals, so numeric FILTER pushdown defers to exact evaluation rather than
-excluding them. Cached high-precision decimals still set this graph-wide guard;
-ill-typed literals and floating NaN do not. Forks inherit the gate's memo and its
-scanned dictionary watermark. Appending terms to a graph proved safe checks only
-the new IDs; an unsafe verdict remains sticky because dictionary terms linger
-after deletion and compaction.
+RDF ingestion preserves ill-typed literals. Choose the check that fits your use.
+
+- `sparq_core::numeric_literal_valid(value, datatype_iri)` checks raw lexical grammar
+  and integer subtype facets, including unsigned ranges. It rejects boundary
+  whitespace and imposes no arithmetic capacity limit.
+- `sparq_core::numeric_literal_f64(value, datatype_iri)` returns the floating-point
+  image within arithmetic capacity, including NaN. Approximate summaries can use
+  this conversion even when a decimal rounds to zero.
+- `sparq_core::numeric_cache_value(value, datatype_iri)` and `Graph::numeric_value(id)`
+  also exclude NaN and decimals that need exact comparison. A cache miss can
+  represent a valid number. The original RDF term remains in the dictionary.
+
+`sparq_core::decimal_needs_exact_comparison(lexical)` flags invalid decimal spellings,
+more than `f64::DIGITS` significant digits, and nonzero decimals whose floating
+image is zero or subnormal. Literal zero remains eligible at any scale.
+`Graph::has_decimal_needing_exact_comparison()` flags every valid integer or
+decimal missing from the cache. A cache-only filter would drop these terms.
+Forks inherit the verdict and the scanned dictionary prefix. When all entries
+are safe, writes check only the new IDs. Once set, the flag persists because
+dictionary entries survive deletion and compaction.
+`has_high_precision_decimal()` remains a deprecated alias.
 
 `temporal::Timeline::parse_datetime`, `parse_date`, `parse_civil_date` and
 `parse_tz` reject raw boundary whitespace, malformed calendar/timezone values and timestamps outside their
@@ -57,8 +64,10 @@ Raw RDF temporal literals undergo no XML preprocessing; string casts are separat
 `Graph::open` ignores legacy `numerics.bin`/`temporals.bin` and both v2 caches,
 which could contain padded raw literals, and recomputes values from the dictionary.
 It does not rewrite old caches or drop ill-typed RDF terms. Current writers use
-`numerics-v3.bin` and `temporals-v4.bin` across ordinary, compressed and external
-builds; absent or wrong-sized current caches are rebuilt in memory. To persist a
+`numerics-v3.bin` with header `SPQNUM03` and `temporals-v4.bin` across ordinary,
+compressed and external builds. Older numeric headers can contain underflowed
+zeros. Opening those archives rebuilds the numeric cache in memory, as for
+missing or wrong-sized cache files. To persist a
 migrated archive, call `Graph::open(old)?.save(new)?` with a separate destination.
 Until saved, legacy opens repeat the dictionary scan and cache allocation.
 Cache versions signal semantic compatibility; they do not authenticate archive
@@ -67,9 +76,12 @@ bytes or change the existing trusted-storage assumption.
 ## Named graph access
 
 `Graph::named` is private. Read `graph.named()` (an ordered slice) or
-`graph.named_graph(&name)`. Use `add_named`, `extend_named`, `set_named`,
+`graph.named_graph(&name)`. Exact lookups use an in-memory side index;
+`graph.named_graph_index(&name)` returns the first matching Vec position for
+`apply_delta_to_named`. Positions can change after removal and are not durable slot IDs.
+Duplicate names retain their original order and resolve to the first member. Use `add_named`, `extend_named`, `set_named`,
 `remove_named`, `retain_named`, and `take_named` for in-memory members; these
-return `Result` and keep the graph-name prefix index current. Store-backed
+return `Result` and keep both exact-name and prefix indexes current. Store-backed
 members cannot be replaced, extracted, or shifted through those methods. A directory-backed
 root refuses `add_named`, `set_named`, and nonempty `extend_named` batches of in-memory
 graphs: use a dataset `fork()` for views, or logged insertion through `ensure_named`.
@@ -115,10 +127,20 @@ A failed sync can leave a prefix of unacknowledged frames for recovery.
 A group failure freezes the tree: discard the handle and reopen. Dropping an
 unfinished group does not checkpoint its uncommitted memory. In-memory groups are no-ops.
 
-`clear_txn()` requests an immediate checkpoint: dirty WALs, new slot bases, manifest
-and directory entries become durable before the journal is truncated and synced.
+`clear_txn()` requests an immediate checkpoint. New slots created within a transaction
+use an empty-base marker and a log for their triples. Checkpoint syncs the affected WALs,
+slot directories and manifest changes before truncating the journal. The first layout
+checkpoint on an older manifest writes a version-3 image. Later layout checkpoints
+append slot changes and fold history once the manifest grows beyond a bounded share of the
+live image. Compaction folds manifest history on rewrite and packs eligible small named
+graphs while preserving their dictionary IDs. When the outside lock is held, compaction
+can also migrate full bases in a clean image and preserve the permutation encoding of
+bases that stay full. For downgrade,
+open the store with the current build and call `save` into a fresh directory.
 Base rewrites and saves checkpoint first and refuse unfinished materialization;
-writable open checkpoints after ordered replay. Switching between parent and child
+writable open checks access to existing logs, checks that missing logs can be created,
+and checkpoints after ordered replay. Missing logs for compact child bases are retained
+from the first append. Switching between parent and child
 journals checkpoints the earlier completed transaction to preserve their recovery order.
 `close(self)` consumes the handle, refuses unfinished materialization and reports checkpoint errors;
 clean drop attempts the same checkpoint. A refused
@@ -180,6 +202,16 @@ cargo build -p sparq-cli --features hdt
 ```
 
 ## Key APIs
+
+To read a pattern incrementally, call `graph.store().scan_batches(&pattern, sort_col, visit)`.
+Pass `None` for `scan` order or `Some(column)` for the same preference as `scan_sorted`.
+Each `Scan` batch borrows its rows for the duration of the callback. Batches are nonempty.
+If nothing matches, the scan returns `Continue(())` without calling `visit`. Use `batch.to_spo(row)`
+on each element of `batch.rows.iter()` to recover canonical IDs. Return
+`std::ops::ControlFlow::Continue(())` to keep reading or `Break(())` to stop before the next
+block. Untouched raw ranges can arrive as one slice. Compressed scans reuse a decode buffer.
+Overlay merges deliver surviving rows before reading the next block and keep pending
+inserts in the store's cached permutation order.
 
 `sparq_core::Graph` — construction / ingest (all take a `format: &str`):
 
@@ -435,6 +467,11 @@ let g = sparq_core::Graph::open(Path::new("/data/idx"))?;   // query with indexe
 
 On open, small persisted dictionary, cache and permutation files use owned memory;
 larger files remain mapped. This read choice leaves the stored format unchanged.
+
+A six-index build can open raw or compressed images written with `compact-index`.
+For a nonempty compact base, `g.store().scan_perm` returns `None` for SOP, PSO
+and OPS, even on a fork with pending updates. Use `scan` for any matching order
+or check `scan_sorted`'s returned `perm` before relying on a particular sort order.
 
 `g.is_directory_backed()` is `true` for a graph opened this way, or one holding a named graph
 opened this way (updates are written through to the directory), and `false` for a wholly

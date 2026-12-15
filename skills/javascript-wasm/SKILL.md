@@ -5,7 +5,7 @@ description: Use the sparq RDF+SPARQL engine from JavaScript/TypeScript (Node >=
 
 # sparq from JavaScript / WebAssembly
 
-sparq is a Rust RDF triplestore + SPARQL engine compiled to WebAssembly. The npm package **`@sparq-org/sparq`** wraps it in an idiomatic [RDF/JS](https://rdf.js.org/) surface (`SparqStore`, Map-like `Bindings`, spec terms via `@rdfjs/types`); it runs unchanged in Node >= 18 and the browser. There is also a thin raw wasm class (`Store`) if you want SPARQL-JSON strings with no JS-side term materialisation. The bundle size is tracked live on the [benchmarks dashboard](https://sparq.jeswr.org/dev/bench) under the Core metrics (`wasm_bundle_bytes`).
+sparq is a Rust RDF triplestore + SPARQL engine compiled to WebAssembly. The npm package **`@sparq-org/sparq`** wraps it in an idiomatic [RDF/JS](https://rdf.js.org/) surface (`SparqStore`, Map-like `Bindings`, spec terms via `@rdfjs/types`). It runs unchanged in Node >= 18 and the browser. There is also a thin raw wasm class (`Store`) if you want SPARQL-JSON strings with no JS-side term materialisation. The lean Cargo bundle size is tracked on the [benchmarks dashboard](https://sparq.jeswr.org/dev/bench) under the Core metrics (`wasm_bundle_bytes`).
 
 Use `SparqStore` (the high-level wrapper) by default — it covers SELECT/ASK (`query`/`queryBindings`/`queryBoolean`) and CONSTRUCT/DESCRIBE (`queryQuads`, returning RDF/JS `Quad`s). Drop to the raw `Store` only to skip term materialisation entirely (SPARQL-JSON / N-Triples strings) or for query-plan introspection.
 
@@ -46,7 +46,7 @@ Building from a source checkout of the sparq repo (the package ships the wasm pr
 
 ```sh
 cd js
-npm run build   # = build:wasm (wasm-pack --profile release-wasm + copy) then build:ts (tsc)
+npm run build   # web, Node and the lazy OWL 2 DL bundle, then TypeScript
 npm test        # node --test against the built dist/
 ```
 
@@ -89,7 +89,7 @@ validate(data: string, shapes: string, format?: RdfFormat): ValidationReport  //
 // (store-backed validation — the store's OWN triples — is on the raw wasm Store: validateStore(shapes, format))
 
 // OWL 2 DL check: the default graph is the TBox; lazily loads the separate DL bundle (references/owl-dl.md)
-checkOwlDl(abox?: string, opts?: { budget?: { maxSteps?, maxNodes? } }): Promise<OwlDlResult>
+checkOwlDl(abox?: string, opts?: Omit<OwlDlOptions, 'format'>): Promise<OwlDlResult>
 
 // RDF/JS quad lookup (null/undefined/Variable = wildcard; generated SELECT under the hood)
 match(s?, p?, o?, g?): Quad[]
@@ -110,7 +110,24 @@ free(): void                                         // also Symbol.dispose
 
 `SparqSource` (named export, also `store.asSource()` — the RDF/JS [Stream spec](https://rdf.js.org/stream-spec/)'s `Source`/`Sink`/`Store` over a `SparqStore`): `match(s?, p?, o?, g?)` returns an event-based quad `Stream` that PULLS from `matchStream` (never materialised whole); `import(stream, opts?)` / `remove(stream, opts?)` consume a quad `Stream` and apply it as O(batch) deltas of `opts.chunkSize` quads (default 1024, so the JS heap holds at most one chunk; `0` buffers the whole stream and applies ONE all-or-nothing delta on `end` — with chunking, quads applied before a later `error` stay applied, as in N3.js); `removeMatches(s?, p?, o?, g?)` and `deleteGraph(graph)` mutate by pattern. Every mutation returns a stream that emits `end` only once the delta is actually applied. `deleteGraph` takes a `NamedNode`/`BlankNode`/`DefaultGraph` term or a string — `''` is the default graph, any other string a named-graph IRI (N3.js's convention, except that sparq reads a leading `_:` as an IRI rather than a blank-node graph name). An argument that cannot NAME a graph (a `Variable`, a `Literal`, nothing at all) emits `error` and deletes nothing — in particular a `Variable` no longer falls through to `match`'s "every graph" wildcard and deletes the entire dataset. `new SparqSource(store, { chunkSize })` sets the default for that adapter.
 
-`checkOwlDl(tbox, abox?, { format?, budget? }) -> Promise<OwlDlResult>` (named export) — OWL 2 DL consistency, profile check, unsatisfiable classes and inferred subsumptions, three-valued (`"unknown"` + reason + offending triples); the reasoner is a separate wasm bundle loaded on the first call only. `openOwlDlSession() -> Promise<OwlDlSession>` (named export) rechecks successive versions of a draft: `session.check(tbox, abox?, options?)` is synchronous, answers as `checkOwlDl` plus `reuse` (`'none' | 'identical' | 'extension'`), reusing the last decided answer when the axioms are the same or a superset; `session.free()` releases it. Result shape, scope and loading: [`references/owl-dl.md`](references/owl-dl.md).
+`checkOwlDl(tbox, abox?, options?: OwlDlOptions)` returns a promise with the OWL 2 DL
+profile, consistency, unsatisfiable classes and inferred subsumptions. An undecided answer
+includes its reason and the triples involved when available. The reasoner loads a separate
+WASM bundle on first use.
+
+`openOwlDlSession()` returns a session for successive draft checks. Call
+`session.check(tbox, abox?, options?)` synchronously to get the same result plus `reuse`
+(`'none' | 'identical' | 'extension'`). Reuse applies when the datatype map matches and
+the next check has the same axioms or adds to them. Call `session.free()` to release
+the session. See the [OWL 2 DL reference](references/owl-dl.md).
+
+Use `{ inferred: 'direct' }` for inferred strict covers beyond the asserted named hierarchy.
+`{ datatypeMap: 'extended' }` enables five additional XSD temporal datatypes for
+reasoning. `{ justifications: true }` adds subset-minimal logical explanations when
+verified within budget. Replay an explanation's `triples` and `declarations` together
+as N-Triples with the same datatype map. Filtering profile violations by `annotationOnly`
+keeps diagnostics for unresolved ordinary assertion predicates. These options also
+apply to sessions and store checks.
 
 Other named exports from `@sparq-org/sparq`: `DataFactory` (RDF/JS factory: `namedNode`, `blankNode`, `literal`, `variable`, `quad`, ...) and term classes `NamedNode/BlankNode/Literal/Variable/DefaultGraph/Quad`; `init` (idempotent wasm bootstrap); compression helpers `decompress / decompressToString / sniffCodec`; SPARQL helpers `termFromSparqlJson / termToNT / quadsToNQuads / detectQueryForm / SparqlJsonRowsParser`; and the `SparqDictionaryClient` (server dictionary-fetch protocol). `termFromSparqlJson` accepts the SPARQL 1.2 JSON directional-literal shape — `{ type: 'literal', value: 'x', 'xml:lang': 'en', 'its:dir': 'ltr' }` yields a `Literal` with `.language === 'en'`, `.direction === 'ltr'`, and datatype `rdf:dirLangString` (round-tripped by `termToNT` as `"x"@en--ltr`); without `its:dir` the literal stays plain `rdf:langString`. `termToNT` (and so `quadsToNQuads`, `fromQuads`, `addQuads`, `applyDelta`, `match`, `countQuads`) throws on a blank-node label that is not an N-Triples `BLANK_NODE_LABEL`, a language tag that is not a `LANGTAG`, a direction other than `ltr`/`rtl`, or a lone UTF-16 surrogate; IRIs are percent-encoded and literal values escaped.
 
@@ -140,6 +157,9 @@ const response = await pod.handleRequest(
 );
 ```
 
+When changing the adapter or its shared server code, run strict Clippy for both tiers.
+[Contributor checks](../../crates/sparq-lws-wasm/README.md#contributor-checks)
+
 The host MUST complete OIDC validation before supplying an authenticated WebID; the constructor's
 owner parameter only provisions WAC and is not authentication. Do not enable or stub
 `solid-oidc-verifier` inside wasm: its pinned crypto backend is native-only.
@@ -152,9 +172,11 @@ decorator. `snapshot()` returns the bytes to persist (`undefined` for a pod buil
 
 The Solid host's persistence journal also records `Store::append` insert lines without
 reading the target. Journal format version 2 replays these append records after their
-resource is created; the decoder still accepts version 1 snapshots. A replacement or
-delete folds away earlier append records when no retained container dependency prevents
-that fold. Insert-only PATCH without Read refuses every `If-Match` and
+resource is created; the decoder still accepts version 1 snapshots. Insert-only PATCH
+journals a child creation after it commits, or the append if another writer created
+the child first. A replacement or delete folds away earlier append records when
+no retained container dependency prevents that fold. Insert-only PATCH without Read
+refuses every `If-Match` and
 `If-None-Match` header, including `*`, before looking up the target. Reader-triggered
 folding and complete merged-body caching use the core store's snapshot rules
 (see [stored inserts](../solid-lws-server/SKILL.md#stored-inserts)); a layout-only
@@ -490,7 +512,7 @@ const store = Store.load('<a> <b> <c> .', 'ntriples');
 - **ESM only, Node >= 18.** The package is `"type": "module"`; `init()` is idempotent and runs automatically on the first `SparqStore.from*` call (in Node it reads the wasm bytes from disk; in the browser/Deno it `fetch`es relative to the module). One runtime dep: `fzstd` (~8 KB, dynamically imported only when decoding zstd).
 - **`SparqStore.query()` is SELECT/ASK only.** It returns `Bindings[]` (SELECT) or `boolean` (ASK); a CONSTRUCT/DESCRIBE routed through it throws. Use `queryQuads()` (RDF/JS `Quad`s) / `queryQuadsString()` (N-Triples) / `queryQuadsStream()` for the graph-valued forms. Federated (`SERVICE`) queries are still **not** exposed at the JS wrapper layer.
 - **`REGEX` / `REPLACE` are compiled out** of the wasm build (the engine's non-default `regex` cargo feature is off to keep the bundle small). Use `CONTAINS`/`STRSTARTS`/`STRENDS`/... or a custom wasm build with `--features regex`.
-- **SHACL is on `SparqStore.validate` (typed) AND raw `Store.validate` (JSON string), shipped by default.** The published bundle is built with `--features shacl`, so `validate` works out of the box. SHACL is **not free in the binary** — it pulls in the SHACL engine + `regex` + the `sh:sparql` query path, which roughly **doubles** the `.wasm` (measured ~1.21 MiB → ~2.19 MiB, +~1.0 MiB / +85%, pre-gzip). Size-sensitive consumers can build the lean variant (`npm run build:wasm:lean`, equivalently `wasm-pack build … --profile release-wasm` with no `--features`), which omits SHACL — `SparqStore.validate` then throws a clear "requires a SHACL-enabled wasm bundle" error. Use `--features shacl-af` to also compile `sh:rule`. Validation is in-process and best for small documents (~10–100 triples); large graphs should use the server-side HTTP `validate` path.
+- **SHACL validation ships by default.** `SparqStore.validate` returns a typed report and raw `Store.validate` returns a JSON string. The lean build (`npm run build:wasm:lean`) omits SHACL, so `SparqStore.validate` throws a "requires a SHACL-enabled wasm bundle" error. Use `--features shacl-af` to also compile `sh:rule`. For large graphs, prefer the server-side HTTP `validate` path.
 - **JSON-LD ingest (`'jsonld'`) is shipped in the published bundle but is an OPT-IN cargo feature.** The published `@sparq-org/sparq` bundle is built with `--features shacl,jsonld` (the js `build:wasm` script), so `fromString(_, 'jsonld')` works out of the box. JSON-LD adds non-trivial binary size (linked via the `oxjsonld` parser), so the **lean default bundle** (`build:wasm:lean` / `cargo build -p sparq-wasm` with no `--features`) omits it to minimize overhead. On the lean bundle a `'jsonld'` load is not recognised as JSON-LD. Turtle / N-Triples / N-Quads / TriG are always present (no feature needed).
 - **Remote-`@context` JSON-LD (`Store.loadJsonLdWithContexts`) needs the `jsonld-contexts` bundle feature (sq-yz27r, #3251).** Plain `'jsonld'` ingest drives `oxjsonld` with **no** `LoadDocumentCallback`, so a document that names its `@context` by URL rather than inline — which is how essentially every real Verifiable Credential is written (`"@context": "https://www.w3.org/2018/credentials/v1"`) — throws `No LoadDocumentCallback has been set to load remote contexts`. The opt-in `jsonld-contexts` feature (implies `jsonld`) adds `Store.loadJsonLdWithContexts(text, contexts)`, where `contexts` is an ordered `[[url, documentText], …]` array of context documents **the host has already retrieved**: `const ctx = await (await fetch(url)).text(); Store.loadJsonLdWithContexts(vcJson, [[url, ctx]])`. Nested/second-level remote contexts resolve through the same callback (it is `oxjsonld`'s own recursion, not a pre-parse rewrite of the document's `@context`). **The fetch stays in JS by necessity, not by preference** — `oxjsonld`'s `LoadDocumentCallback` is *synchronous* and cannot await `fetch`, so the split is host-fetches / binding-parses; the binding itself performs **no I/O** and the bundle links no HTTP code. **Fail-closed:** a `@context` URL the document references but `contexts` does not carry throws a `JsError` naming that URL (never a silent partial parse that would drop every term the context defines); the supplied map *is* the allowlist, so any same-origin / CSP policy is the host's to enforce at fetch time. Named graphs fold into the default graph, as `load` does. The default npm package enables it in both `build:wasm` and `build:wasm:node`. It stays off in `build:wasm:lean` and the Cargo defaults, so the lean `wasm_bundle_bytes` baseline is unchanged; on a bundle without the feature the method is absent.
 - **`serialize` / `dump` need the `serialize-rdf` bundle feature.** Exposed on BOTH the high-level `SparqStore.serialize(format?, opts?)` (with a `dump` alias) and the raw `Store.serialize(...)` (sq-u78ol / #1117 / #1129). The published `@sparq-org/sparq` bundle is built with `--features shacl,jsonld,serialize-rdf` (the js `build:wasm` script), so `serialize(...)` works out of the box. It is **not free in the binary** — it links `sparq-engine`'s serializer matrix (the pretty Turtle / TriG writers) — so the **lean default bundle** (`build:wasm:lean` / `cargo build -p sparq-wasm` with no `--features`) omits it. On the lean bundle `SparqStore.serialize`/`dump` throw a clear "requires a serialize-rdf-enabled wasm bundle" error (and the raw `Store.serialize` method is absent).
@@ -505,7 +527,7 @@ const store = Store.load('<a> <b> <c> .', 'ntriples');
 - **Lifetime.** Call `.free()` (or use `using`) to release wasm linear memory; the store and any held cursors must not be used afterward. wasm32 caps linear memory at 4 GB (a real tab is happier under ~2 GB): ~30 M triples raw, ~75 M with `compressed`.
 - **Raw `Store` budget knobs are wasm-portable only.** `askWithMaxRows` bounds the working set by row count; the engine's wall-clock deadline budget is native-only (`std::time::Instant` is unusable on wasm32).
 - **`explainAnalyze` wall times read 0 on wasm32.** There is no monotonic clock in the wasm bundle, so the per-operator trace reports 0 for every wall time; the per-operator **row counts are exact**. `explainAnalyze` executes the query (SELECT/ASK only) — CONSTRUCT/DESCRIBE/UPDATE are rejected; use `explain` (a non-executing dry run that accepts every query form) for those.
-- **The bundle ships under the size-optimised `release-wasm` cargo profile (sq-7d3dj.1).** `build:wasm{,:lean}` build `wasm-pack --profile release-wasm` (root `Cargo.toml`): the COLD run-once parse crates (`spargebra`/`oxiri`/`oxttl`) compile at `opt-level = "z"` and the profile strips symbols (`strip = "symbols"`; the js scripts pass `--config profile.release-wasm.strip=false` so wasm-opt can read the `target_features` section, and wasm-opt strips instead), while the HOT engine/core query-eval crates stay `opt-level 3` — so the bundle is materially smaller with no runtime-perf change (pure parser code, off every hot query path). The `wasm_bundle_bytes` perf-gate (`scripts/ci-bench.sh`) builds under the SAME cargo profile as the shipped bundle — it ratchets a raw `cargo build` `.wasm` (not the post-`wasm-bindgen`/`wasm-opt` npm artifact), so it tracks the profile the shipped bundle is built under rather than the shipped bytes themselves.
+- **Bundle size.** `build:wasm` and `build:wasm:node` use the workspace `release-wasm` profile with `crates/sparq-wasm/npm.toml` to optimise JSON-LD, SHACL and pattern parsing for size. The query engine retains its speed settings. Run `node --test test/wasm-budget.test.mjs` from `js/` after `npm run build` to check both shipped engines against the Solid Suite SDK budget, raw and gzipped. The separate `wasm_bundle_bytes` ratchet measures the lean Cargo artifact before wasm-bindgen and wasm-opt.
 - **Benchmarking the bundle vs the JS/WASM ecosystem (sq-hmd7l.17).** `bench/wasm-compare/run.sh --bundle-only` is the DETERMINISTIC shipped-bundle-bytes comparison vs the pinned `oxigraph` npm artifact (the one wasm metric that can be canonical without a quiet box); `bench/wasm-compare/browser/` holds the per-phase browser harness (sq-3ul2n.1: Chromium/Firefox/WebKit + Node, shipped bundle only) and `compare.mjs`, the cross-library latency comparison (sparq vs oxigraph-npm vs N3.js+quadstore) on the same oracle-checked workload — no latency row without row-count agreement. Competitor packages are gather-only installs; first-read gap record `research/gap-wasm-2026-07.md`.
 
 ## See also
