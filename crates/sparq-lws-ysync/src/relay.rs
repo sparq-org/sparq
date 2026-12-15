@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -308,6 +309,7 @@ struct Inner<B> {
     changes: Changes,
     tickets: Mutex<HashMap<[u8; 32], Ticket>>,
     rooms: Mutex<HashMap<String, RoomReady>>,
+    settling: AtomicBool,
 }
 
 type RoomReady = tokio::sync::watch::Receiver<Option<Result<Arc<Mutex<Room>>, Fault>>>;
@@ -339,6 +341,7 @@ impl<B: RoomStore + Authorizer> Relay<B> {
             changes,
             tickets: Mutex::new(HashMap::new()),
             rooms: Mutex::new(HashMap::new()),
+            settling: AtomicBool::new(false),
         }))
     }
 
@@ -744,6 +747,36 @@ impl<B: RoomStore + Authorizer> Relay<B> {
         }
     }
 
+    /// Wait until every loaded room has stored the updates it accepted, and stop compaction.
+    /// Call once no session can submit updates, before a final checkpoint of the store.
+    /// Queued updates are retried at once; later failures keep their usual backoff, so bound
+    /// the wait when the store may keep failing.
+    pub async fn settle(&self) {
+        self.0.settling.store(true, Ordering::SeqCst);
+        let rooms: Vec<_> = self.0.rooms.lock().await.values().cloned().collect();
+        let rooms: Vec<_> = rooms
+            .into_iter()
+            .filter_map(|ready| ready.borrow().clone()?.ok())
+            .collect();
+        let now = Instant::now();
+        for room in &rooms {
+            for batch in room.lock().await.pending.values_mut() {
+                batch.retry = batch.retry.min(now);
+            }
+        }
+        for room in rooms {
+            loop {
+                {
+                    let guard = room.lock().await;
+                    if guard.pending.is_empty() && guard.flushing.is_none() {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+
     fn spawn(
         &self,
         name: String,
@@ -816,6 +849,7 @@ impl<B: RoomStore + Authorizer> Relay<B> {
                 let compact = {
                     let guard = room.lock().await;
                     !guard.needs_reload
+                        && !relay.0.settling.load(Ordering::SeqCst)
                         && Instant::now() >= guard.compact_retry
                         && guard.pending.is_empty()
                         && (guard.update_files >= relay.0.limits.compact_after
