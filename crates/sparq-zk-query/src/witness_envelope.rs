@@ -58,7 +58,10 @@ impl EnvelopeWitness {
             return Err(Error::Invalid("holder evidence coverage".into()));
         }
         if !plan.envelope_features().status
-            && self.credentials.iter().any(|slot| !slot.statuses.is_empty())
+            && self
+                .credentials
+                .iter()
+                .any(|slot| !slot.statuses.is_empty())
         {
             return Err(Error::Invalid("disabled status evidence".into()));
         }
@@ -381,6 +384,7 @@ mod tests {
                 concat!(
                     "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> ",
                     "<https://www.w3.org/2018/credentials#VerifiableCredential> .\n",
+                    "<urn:vc> <https://www.w3.org/2018/credentials#credentialSubject> <urn:subject> .\n",
                     "<urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n",
                 ),
                 concat!(
@@ -400,6 +404,64 @@ mod tests {
             ..Default::default()
         };
         (data, policy)
+    }
+
+    #[test]
+    fn checked_messages_preserves_holder_order_and_refuses_reissuance() {
+        use crate::credential::checked_messages;
+        use sparq_merkle_suite::poseidon::{field_bytes, issue};
+
+        let ([first], _) = canonical_fixture();
+        let sign = |extra: &str| Credential {
+            credential: issue(
+                &format!("{}{extra}", first.credential.document),
+                &first.credential.proof_config,
+                &sig::SecretKey::from_seed(19),
+                102u64.into(),
+            )
+            .unwrap(),
+            ..first.clone()
+        };
+        let other = sign("<urn:a> <urn:p> <urn:b> .\n");
+        let a = field_bytes(first.signed_message().unwrap());
+        let b = field_bytes(other.signed_message().unwrap());
+        assert_ne!(a, b);
+        assert_eq!(
+            checked_messages(&[first.clone(), other.clone()]).unwrap(),
+            [a, b]
+        );
+        assert_eq!(checked_messages(&[other, first.clone()]).unwrap(), [b, a]);
+        let reissued = sign("");
+        assert_ne!(a, field_bytes(reissued.signed_message().unwrap()));
+        assert_eq!(
+            checked_messages(&[first, reissued]),
+            Err(Error::DuplicateCredential)
+        );
+    }
+
+    #[test]
+    fn checked_messages_requires_the_signed_count_and_strict_hash_order() {
+        use crate::credential::checked_messages;
+
+        let ([first], _) = canonical_fixture();
+        let mut changed = first.clone();
+        changed.credential.count += 1;
+        assert_eq!(
+            checked_messages(&[first.clone(), changed]),
+            Err(Error::Invalid("credential quad count".into()))
+        );
+        let mut reversed = first.clone();
+        reversed.credential.document = first
+            .credential
+            .document
+            .lines()
+            .rev()
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert_eq!(
+            checked_messages(&[first, reversed]),
+            Err(Error::Invalid("credential quad order".into()))
+        );
     }
 
     #[test]

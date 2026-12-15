@@ -206,7 +206,7 @@ fn ecdsa_prepared_shape_and_signed_lexical_forms() {
         ..B
     };
     let bytes = EcdsaBounds {
-        document_bytes: 320,
+        document_bytes: 448,
         config_bytes: 528,
     };
     let slots = [4, 8];
@@ -258,6 +258,7 @@ fn ecdsa_prepared_shape_and_signed_lexical_forms() {
     let issue = |subject: &str, assertions: &str, time: &str| {
         let document = format!(concat!(
             "<urn:{0}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n",
+            "<urn:{0}> <https://www.w3.org/2018/credentials#credentialSubject> <urn:subject> .\n",
             "<urn:{0}> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n{1}"
         ), subject, assertions);
         let proof_config = ecdsa::configuration(&members[0].verification_method, Some(time));
@@ -406,12 +407,22 @@ fn minimum_row_bucket_retains_the_exact_native_key() {
     let compiler = Compiler::new(root.path(), zk)
         .unwrap()
         .with_crs_path(std::env::temp_dir().join("sparq_noir_query_crs"));
-    let exact_bounds = Bounds { credentials: 1, quads_per_credential: 4, rows_per_table: 2 };
+    let exact_bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 4,
+        rows_per_table: 2,
+    };
     let exact = compiler.prepare("ASK {}", exact_bounds).unwrap();
-    let rounded = compiler.prepare(
-        "ASK {}",
-        Bounds { quads_per_credential: 2, rows_per_table: 1, ..exact_bounds },
-    ).unwrap();
+    let rounded = compiler
+        .prepare(
+            "ASK {}",
+            Bounds {
+                quads_per_credential: 2,
+                rows_per_table: 1,
+                ..exact_bounds
+            },
+        )
+        .unwrap();
     assert_eq!(
         generate(&exact.plan).unwrap().name,
         "query_65423409a3f6f97b63f4dcb828687478d49782023f2669b79bf0d963d412f033"
@@ -422,11 +433,11 @@ fn minimum_row_bucket_retains_the_exact_native_key() {
     );
     assert_eq!(
         format!("{:x}", Sha256::digest(&exact.verification_key)),
-        "48ebe803f2f63ec459017a4194b37edb581266bcd29927cd60b52284d61d7b95"
+        "b69c7b11e3accdb2488c810281ae29fe3132b3fe93d40dd7f582cc7708a60d4a"
     );
     assert_eq!(
         format!("{:x}", Sha256::digest(&rounded.verification_key)),
-        "2c30c23982d48a84a39b908e5a001fc2c984a5bd86077f0b1a348437b4594695"
+        "473d8f434289daee5e8e27687a574e3f20a2cf6264e9e4aa81e8d3b87b9c0857"
     );
     support::complete(gate);
 }
@@ -1100,7 +1111,10 @@ fn n0_native_proof_profile_matches_the_engine_and_refuses_altered_answers() {
             sparq_zk_query::interp::evaluate_dataset(&prepared.plan, &dataset, &FixtureEncoder)
                 .unwrap();
         // The default graph is the merge of the signed credential documents.
-        let source: String = data.iter().map(|c| c.credential.document.as_str()).collect();
+        let source: String = data
+            .iter()
+            .map(|c| c.credential.document.as_str())
+            .collect();
         if case.name != "slice" {
             fixture_support::assert_engine_with_encoder(
                 case.query,
@@ -1774,7 +1788,10 @@ fn stored_request_reconstructs_per_table_row_bounds() {
     assert!(request.canonical_rdf().contains("tableRowBounds"));
     assert_eq!(EnvelopeFeatures::default(), request.envelope_features());
     // A verifier that drops or widens the stored buckets rebuilds a different plan.
-    assert_eq!(make(None).unwrap_err(), Error::Invalid("method descriptor".into()));
+    assert_eq!(
+        make(None).unwrap_err(),
+        Error::Invalid("method descriptor".into())
+    );
     assert_eq!(
         make(Some(&vec![16; rows.len()])).unwrap_err(),
         Error::Invalid("method descriptor".into())
@@ -1907,8 +1924,12 @@ fn holder_defaults_to_the_catalogue_row_policy() {
             verification_key: key.clone(),
             artifact: serde_json::Value::Null,
         };
-        authenticated_request(stored(&prepared, query, 9, "urn:verifier", None), bounds, key)
-            .unwrap()
+        authenticated_request(
+            stored(&prepared, query, 9, "urn:verifier", None),
+            bounds,
+            key,
+        )
+        .unwrap()
     };
     let allowed = make(1);
     let denied = make(2);
@@ -2310,7 +2331,10 @@ fn native_acceptance_cases_use_the_complete_method_dataset() {
         .unwrap();
         let trace =
             sparq_zk_query::interp::evaluate_dataset(&plan, &dataset, &FixtureEncoder).unwrap();
-        let source: String = data.iter().map(|c| c.credential.document.as_str()).collect();
+        let source: String = data
+            .iter()
+            .map(|c| c.credential.document.as_str())
+            .collect();
         if case.name != "slice" {
             fixture_support::assert_engine_with_encoder(
                 case.query,

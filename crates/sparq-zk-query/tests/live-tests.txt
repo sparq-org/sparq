@@ -90,7 +90,9 @@ live tests/property_paths.rs::authenticated_path_endpoints_feed_the_checked_valu
 live tests/property_paths.rs::authenticated_paths_use_the_reserved_issuer_graph_only_in_graph_scope
 live tests/proofs.rs::issuer_policies_verify_bound_slots_before_consuming_the_challenge
 live tests/proofs.rs::independent_ask_proofs_and_witness_controls
+live src/ecdsa_tests.rs::rdfc_admission_in_generated_program
 live src/ecdsa_tests.rs::w3c_rdfc_opening_and_query_controls
+live src/credential_content.rs::noir_digest_matches_the_host_digest
 live tests/proofs.rs::pq_hash_based_request_round_trip
 live tests/proofs.rs::pq_ml_dsa_request_round_trip
 live tests/solid_paths.rs::pq_checks_issuer_signature

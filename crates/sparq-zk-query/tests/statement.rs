@@ -317,7 +317,7 @@ fn revealed_inputs_verify_signatures_and_reconstruct_ordered_padded_words() {
             .unwrap()
             .last()
     );
-    // Identity is the message, even with a different signing key and a gap.
+    // Exact repeats can be refused before proof verification, even across a gap.
     let second_key = sig::SecretKey::from_seed(20);
     let repeated = RevealedSignature {
         key: second_key.public_key(),

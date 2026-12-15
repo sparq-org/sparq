@@ -446,8 +446,28 @@ the same plan, key and suite opening per active credential. Hidden mode checks
 Schnorr signatures inside the circuit. In revealed mode the verifier checks the
 signatures externally and uses the proof's membership check against the issuer
 root. The signature, signed digest word and signer public key are disclosed in
-slot order and link reuse of a credential. Openings, presentation salts and
+slot order and link reuse of a signed message. Openings, presentation salts and
 query traces stay private.
+
+CIRC-26 C4 requires a single VerifiableCredential root with one issuer IRI
+and at least one `cred:credentialSubject`. Both whole-document openings check
+these requirements over active triples and exclude `vcq:verifiedIssuer` everywhere.
+The separate holder policy can restrict the subject further.
+
+VCQ-DAT-5 and CIRC-26 C5 require every occupied pair to differ in the root
+issuer IRI or content. The host returns `Error::DuplicateCredential` on a
+duplicate. Each plan selects one input suite. Both signature modes check
+the pairs in the proof and retain holder order for the message commitment.
+
+- Complete Poseidon2 Merkle (Noir and direct ACIR) starts with
+  `Poseidon2(MS26CONT, count)` and folds `Poseidon2(state, quad_hash)` over
+  the strictly increasing unsalted quad hashes used for the signed tree.
+  This private digest excludes padding, salts, signing keys and slot labels.
+  The verifier relies on the proof to detect reissuance under a fresh salt.
+- ECDSA RDFC (Noir) compares all 32 bytes of SHA-256 of the canonical document.
+  The signature covers both configuration and document hashes. Revealed mode
+  also checks for repeated document hashes in the disclosures. Each admitted
+  document already contains its unique issuer IRI.
 
 Authenticated query programs open complete credential identities once. Value-consuming
 FILTER inputs validate each consumed literal on every active input row, including
@@ -651,10 +671,11 @@ Approved requests can still disclose these bounds.
 ### Closed graph fixtures
 
 `credential_graphs` supplies a separate research fixture adapter.
-`canonical_credentials` sorts by signed message and rejects equal messages.
-Fixture evaluation requires strictly increasing message order. The authenticated
-method preserves holder order and checks every active pair in both signature
-modes. Distinct issuances may carry the same RDF claims.
+`canonical_credentials` rejects duplicate issuer and content pairs before
+sorting by signed message. The fixture uses strictly increasing message order
+to assign graph positions. The authenticated method preserves holder order.
+Reissuing the same canonical quads under the same issuer IRI creates no extra
+credential graph in either method.
 
 `credential_graphs::lower` and `bind_issuer_registry` produce issuer-registry
 fixture profiles. Use `codegen::generate_operator_fixture` for supplied-cell

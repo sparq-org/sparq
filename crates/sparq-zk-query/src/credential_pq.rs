@@ -290,13 +290,23 @@ pub fn authorize(
         .collect()
 }
 
-/// Distinct signed messages in presentation order.
+/// Signed messages in presentation order, after the same identity check as
+/// the default member: no two credentials share an issuer and content value.
 pub fn messages(credentials: &[PqCredential]) -> Result<Vec<Word>, Error> {
-    let mut out = Vec::with_capacity(credentials.len());
-    for c in credentials {
-        credential::push_distinct_message(&mut out, suite::field_bytes(c.signed_message()?))?;
+    if credentials.len() > 1 {
+        let mut seen = credential::CredentialIdentities::default();
+        for c in credentials {
+            let quads = c.quads()?;
+            seen.insert(
+                credential::credential_issuer(&quads)?,
+                crate::credential_content::content_value_of(&quads, c.count)?.digest()?,
+            )?;
+        }
     }
-    Ok(out)
+    credentials
+        .iter()
+        .map(|c| c.signed_message().map(suite::field_bytes))
+        .collect()
 }
 
 /// Graph views and the reserved issuer graph of authorized credentials.
@@ -343,7 +353,12 @@ pub fn verify_released(
         if !member_mldsa::verify_message(&s.key, message, &s.signature) {
             return Err(Error::Invalid("revealed credential signature".into()));
         }
-        credential::push_distinct_message(&mut messages, s.message)?;
+        // As for the default member's revealed mode, an exact repeat refuses
+        // here and the circuit checks identity on the private openings.
+        if messages.contains(&s.message) {
+            return Err(Error::DuplicateCredential);
+        }
+        messages.push(s.message);
         let key = member_mldsa::key_cell(&s.key).map_err(suite_error)?;
         // The suite cell encoding, as in the default member's revealed mode.
         keys.push(suite::field_bytes(key.enc));

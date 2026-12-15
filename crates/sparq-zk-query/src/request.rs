@@ -641,13 +641,15 @@ impl Request {
             SignatureMode::Hidden => Ok(Vec::new()),
             SignatureMode::Revealed => {
                 self.check_revealed_count(credentials.len())?;
+                crate::credential::distinct_credentials(credentials)?;
                 crate::statement::RevealedSignature::collect(credentials)
             }
         }
     }
     /// Check the presentation's mode against this request and verify the disclosed
     /// signatures before reconstructing public inputs. The proof checks the full
-    /// issuer, verification method and signer key against the stored issuer root.
+    /// issuer, verification method and signer key against the stored issuer root
+    /// and checks distinct issuer/content pairs against the opened messages.
     pub fn revealed_inputs(
         &self,
         presentation: &crate::presentation::Presentation,

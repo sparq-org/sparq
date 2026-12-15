@@ -103,7 +103,7 @@ fn exact_bounds_and_identity_are_required() {
 }
 
 #[test]
-fn signed_message_identifies_both_private_and_revealed_credentials() {
+fn equivalent_signatures_still_identify_one_document() {
     let (credential, member) = vector();
     let leaves = [member.digest().unwrap()];
     let first = credential.open(BYTES, &leaves).unwrap();
@@ -210,22 +210,8 @@ fn w3c_rdfc_opening_and_query_controls() {
     let dataset = assemble_dataset(&data.cells, &data.issuers, [7; 32]).unwrap();
     let trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
     assert_eq!(trace.result, ResultValue::Ask(true));
-    let package = codegen::generate(&plan).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    for (name, contents) in &package.files {
-        let path = dir.path().join(name);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, contents).unwrap();
-    }
-    std::os::unix::fs::symlink(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../zk")
-            .canonicalize()
-            .unwrap(),
-        dir.path().join("zk"),
-    )
-    .unwrap();
-    let driver = ProgramProver::new(dir.path(), &package.name).unwrap();
+    let driver = program(&plan, dir.path());
     let render = |data: &Dataset<'_>, t: &Trace| {
         witness::render_ecdsa(&plan, data, t, [7; 32], [3; 32], &envelope, None).unwrap()
     };
@@ -304,5 +290,226 @@ fn w3c_rdfc_opening_and_query_controls() {
     data.openings[0].quads.pop().unwrap();
     data.cells[0].quads.pop().unwrap();
     reject(render(&data, &trace), "dropped", "RDFC complete input");
+    crate::support::complete(gate);
+}
+
+fn program(plan: &crate::plan::Plan, dir: &std::path::Path) -> ProgramProver {
+    let package = codegen::generate(plan).unwrap();
+    for (name, contents) in &package.files {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+    std::os::unix::fs::symlink(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../zk")
+            .canonicalize()
+            .unwrap(),
+        dir.join("zk"),
+    )
+    .unwrap();
+    ProgramProver::new(dir, &package.name).unwrap()
+}
+
+const PAIR_BYTES: EcdsaBounds = EcdsaBounds {
+    document_bytes: 384,
+    config_bytes: 512,
+};
+
+fn pair_plan() -> crate::plan::Plan {
+    lower(
+        "ASK {}",
+        Bounds {
+            credentials: 2,
+            quads_per_credential: 4,
+            rows_per_table: 1,
+        },
+    )
+    .unwrap()
+    .with_opening_profile(OpeningProfile::EcdsaRdfc2019(PAIR_BYTES))
+}
+
+fn issue(issuer: &str, day: u8, subject: &str, extra: &str) -> (Credential, TrustMember) {
+    use p256::ecdsa::{signature::Signer, SigningKey};
+    let key = SigningKey::from_slice(&[9; 32]).unwrap();
+    let member = TrustMember {
+        issuer: NamedNode::new(issuer).unwrap(),
+        verification_method: NamedNode::new(format!("{issuer}#key")).unwrap(),
+        key: key
+            .verifying_key()
+            .to_encoded_point(true)
+            .as_bytes()
+            .try_into()
+            .unwrap(),
+    };
+    let text = format!(concat!(
+        "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n",
+        "<urn:vc> <https://www.w3.org/2018/credentials#issuer> <{}> .\n",
+        "<{}> <https://www.w3.org/2018/credentials#credentialSubject> <urn:s> .\n",
+        "<urn:vc> <{}> <urn:t> .\n"
+    ), issuer, subject, extra);
+    let quads = sparq_canon::parse_nquads(&text).unwrap();
+    let document = sparq_canon::canonicalize_quads_appendix_a_with::<Sha256>(&quads, None).unwrap();
+    let proof_config = configuration(
+        &member.verification_method,
+        Some(&format!("2026-01-{day:02}T00:00:00Z")),
+    );
+    let signature: Signature = key.sign(&hash_data(&document, &proof_config));
+    (
+        Credential {
+            document,
+            proof_config,
+            key: member.key,
+            signature: signature.to_bytes().into(),
+        },
+        member,
+    )
+}
+
+#[test]
+fn rdfc_identity_uses_the_document_even_when_created_changes() {
+    let (first, member) = issue("urn:i", 1, "urn:vc", "urn:claim");
+    let (second, _) = issue("urn:i", 2, "urn:vc", "urn:claim");
+    let leaves = [member.digest().unwrap()];
+    let a = first.open(PAIR_BYTES, &leaves).unwrap().disclosure;
+    let b = second.open(PAIR_BYTES, &leaves).unwrap().disclosure;
+    assert_ne!(a.message(), b.message());
+    assert_ne!(a.signature, b.signature);
+    assert_eq!(a.content(), b.content());
+    assert_eq!(
+        a.content(),
+        <Word>::from(Sha256::digest(first.document.as_bytes()))
+    );
+    assert_eq!(
+        verify_disclosures(&[a, b]).unwrap_err(),
+        Error::DuplicateCredential
+    );
+    assert!(matches!(
+        open(&pair_plan(), &leaves, &[first.clone(), second], [3; 32]),
+        Err(Error::DuplicateCredential)
+    ));
+
+    let (other, _) = issue(
+        "urn:i",
+        1,
+        "urn:vc",
+        "https://www.w3.org/2018/credentials#credentialSubject",
+    );
+    let pair = [first.clone(), other];
+    let good = open(&pair_plan(), &leaves, &pair, [3; 32]).unwrap();
+    let signatures: Vec<_> = good.openings.iter().map(|o| o.disclosure.clone()).collect();
+    verify_disclosures(&signatures).unwrap();
+
+    let (other, other_member) = issue("urn:j", 1, "urn:vc", "urn:claim");
+    open(
+        &pair_plan(),
+        &[leaves[0], other_member.digest().unwrap()],
+        &[first, other],
+        [3; 32],
+    )
+    .unwrap();
+    // An actual document contains its issuer triple. Exercise the equal
+    // content / different issuer branch independently of serialization.
+    let mut seen = CredentialIdentities::default();
+    for issuer in [member.issuer, other_member.issuer] {
+        seen.insert(issuer, signatures[0].content()).unwrap();
+    }
+}
+
+#[test]
+fn rdfc_admission_checks_all_signed_rows_without_a_scan() {
+    let (wrong_root, member) = issue("urn:i", 1, "urn:other", "urn:claim");
+    let (reserved, _) = issue("urn:i", 1, "urn:vc", crate::credential::VERIFIED_ISSUER);
+    let leaves = [member.digest().unwrap()];
+    assert!(
+        matches!(open(&pair_plan(), &leaves, &[wrong_root], [3; 32]),
+        Err(Error::Invalid(s)) if s == "credentialSubject absent on credential root")
+    );
+    assert!(matches!(open(&pair_plan(), &leaves, &[reserved], [3; 32]),
+        Err(Error::Excluded(s)) if s == "credential verifiedIssuer assertion"));
+}
+
+#[test]
+#[ignore = "requires pinned nargo"]
+fn rdfc_admission_in_generated_program() {
+    let Some(gate) = crate::support::gate("rdfc_admission_in_generated_program", &["nargo"]) else {
+        return;
+    };
+    let plan = pair_plan();
+    let (first, member) = issue("urn:i", 1, "urn:vc", "urn:claim");
+    let leaves = [member.digest().unwrap()];
+    let set = canonical_set_root(&leaves).unwrap();
+    let mut envelope = EnvelopeInputs::issuer_only(set.root);
+    envelope.issuer_depth = set.depth;
+    let (other, _) = issue("urn:i", 2, "urn:vc", "urn:different");
+    let valid = [first, other];
+    let mut data = open(&plan, &leaves, &valid, [3; 32]).unwrap();
+    let dataset = assemble_dataset(&data.cells, &data.issuers, [7; 32]).unwrap();
+    let trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let driver = program(&plan, dir.path());
+    let cases = [
+        ("valid", valid[1].clone(), None),
+        (
+            "created",
+            issue("urn:i", 2, "urn:vc", "urn:claim").0,
+            Some("duplicate credential content"),
+        ),
+        (
+            "misplaced",
+            issue("urn:i", 2, "urn:other", "urn:claim").0,
+            Some("credentialSubject absent on credential root"),
+        ),
+        (
+            "reserved",
+            issue("urn:i", 2, "urn:vc", crate::credential::VERIFIED_ISSUER).0,
+            Some("reserved issuer predicate"),
+        ),
+    ];
+    for (label, c, expected) in &cases {
+        // The issuer and configuration are fixed. Replace the complete signed
+        // document and recompute both the commitment and public disclosures.
+        // ASK {} reads no cells. Each document has the same four-row layout.
+        let second = &mut data.openings[1];
+        second.credential = c;
+        second.quads = parse(&c.document).unwrap();
+        assert_eq!(data.cells[1].quads.len(), second.quads.len());
+        second.disclosure.signature = c.signature;
+        second.disclosure.hash_data = hash_data(&c.document, &c.proof_config);
+        let sig = Signature::from_slice(&c.signature).unwrap();
+        second.normalized = sig.normalize_s().unwrap_or(sig).to_bytes().into();
+        let mut inputs = RevealedInputs {
+            messages: vec![],
+            keys: vec![],
+        };
+        for o in &data.openings {
+            let key = o.disclosure.verify().unwrap();
+            inputs.messages.push(o.disclosure.message());
+            inputs.keys.push(suite::field_bytes(key_word(&key)));
+        }
+        data.commitment = commit_messages(&inputs.messages, [3; 32]);
+        for revealed in [false, true] {
+            let input = witness::render_ecdsa(
+                &plan,
+                &data,
+                &trace,
+                [7; 32],
+                [3; 32],
+                &envelope,
+                revealed.then_some(&inputs),
+            )
+            .unwrap();
+            let result = driver.execute(&input, &format!("{label}_{revealed}"));
+            if let Some(reason) = expected {
+                let err = result.unwrap_err();
+                assert!(
+                    matches!(&err, DriverError::Tool{tool,stderr} if tool=="nargo execute" && stderr.contains(reason)),
+                    "{label}: {err}"
+                );
+            } else {
+                result.unwrap();
+            }
+        }
+    }
     crate::support::complete(gate);
 }

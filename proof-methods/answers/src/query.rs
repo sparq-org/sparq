@@ -123,7 +123,7 @@ fn collect(g: &G, method: &Declaration, out: &mut Vec<TriplePattern>) -> Outcome
         G::Project { inner, .. } | G::Distinct { inner } | G::Graph { inner, .. } => {
             collect(inner, method, out)?
         }
-        G::Minus { .. } if method.profile == QueryProfile::PositiveDisclosed => {
+        G::Minus { .. } if method.is_open_world() => {
             return Err(Rejection::RequiresCompleteDataset);
         }
         G::Join { left, right } | G::Union { left, right } | G::Minus { left, right } => {
@@ -134,9 +134,7 @@ fn collect(g: &G, method: &Declaration, out: &mut Vec<TriplePattern>) -> Outcome
             collect(inner, method, out)?;
             expression(expr, inner, method, out)?;
         }
-        G::LeftJoin { .. } | G::Group { .. } | G::Slice { .. }
-            if method.profile == QueryProfile::PositiveDisclosed =>
-        {
+        G::LeftJoin { .. } | G::Group { .. } | G::Slice { .. } if method.is_open_world() => {
             return Err(Rejection::RequiresCompleteDataset);
         }
         _ => return Err(Rejection::UnsupportedQuery),
@@ -171,7 +169,8 @@ fn certainly_bound(input: &G, variable: &Variable) -> bool {
 fn expression(e: &E, input: &G, method: &Declaration, out: &mut Vec<TriplePattern>) -> Outcome<()> {
     match e {
         E::Variable(v)
-            if method.disclosure == Disclosure::MatchingStatements
+            if (method.disclosure == Disclosure::MatchingStatements
+                || method.suite == sd::SUITE)
                 && !certainly_bound(input, v) =>
         {
             Err(Rejection::UnsupportedQuery)
@@ -188,9 +187,7 @@ fn expression(e: &E, input: &G, method: &Declaration, out: &mut Vec<TriplePatter
             expression(b, input, method, out)
         }
         E::Not(a) => expression(a, input, method, out),
-        E::Exists(_) if method.profile == QueryProfile::PositiveDisclosed => {
-            Err(Rejection::RequiresCompleteDataset)
-        }
+        E::Exists(_) if method.is_open_world() => Err(Rejection::RequiresCompleteDataset),
         E::Exists(inner) => collect(inner, method, out),
         _ => Err(Rejection::UnsupportedQuery),
     }

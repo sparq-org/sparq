@@ -77,8 +77,12 @@ cover portable planning, canonical envelope policy, [issuer policy](references/q
 (`IssuerPolicy::Listed` by default, `TrustList` or `Open`), verifier-selected capacities,
 private holder/status evidence, indexed core SCAN hints and native proof lifecycle.
 Use `evidence.check_slots(&plan, &credentials)?` to check the envelope counts before proving.
-Present credentials in holder order with pairwise distinct signed messages.
-Both compilers and the revealed-signature verifier return `Error::DuplicateCredential` for a repeated message.
+Present credentials in holder order. Use a default graph with one VerifiableCredential
+root, one issuer IRI on that root and at least one `cred:credentialSubject` on it.
+Omit `vcq:verifiedIssuer` everywhere. Both compilers return `Error::DuplicateCredential`
+for equal issuer IRIs and canonical quads, regardless of salt or signing key.
+Both signature modes enforce this in the proof. Verifying revealed Merkle signatures
+alone cannot detect reissuance with a different salt.
 Equality compares compatible values, including promoted numbers. Well-typed literals
 from disjoint supported families compare false, including a language string against
 a plain string or number. For two distinct literal terms, an ill-typed literal or
@@ -142,11 +146,19 @@ boundary. Source generation, interpreter checks, circuit execution and proof
 verification have separate evidence requirements.
 Open verification uses `Compiler::verify_with_issuer_decision` in Rust. The separate V5
 zkVM host supports listed keys and `authenticated_rdf::OpenIssuerRequest` only.
-For hidden `ecdsa-rdfc-2019` use `Cryptosuite::EcdsaRdfc2019` and a compressed
+For hidden or revealed `ecdsa-rdfc-2019` use `Cryptosuite::EcdsaRdfc2019` and a compressed
 P-256 SEC1 byte vector in `AuthorizedKey.public_key`. Ed25519 uses a 32-byte
 vector. For `mldsa44-rdfc-2024`, select `Cryptosuite::Mldsa44Rdfc2024` and
 pin the 1312 raw public key bytes. Hidden mode verifies the raw signature
 inside the guest. The V5 journal binds the suite identifier.
+
+For hidden `Cryptosuite::VcJwtEs256`, pin a compressed P-256 key and call
+`authenticated_rdf::verify_vc_jwt(compact, &policy)`. Signed `exp` maps to UTC
+`validUntil`. Both must denote the same instant. V5 leaves `iat` unmapped.
+For `EcdsaSd2023` (positive ASK only) and `Bbs2023`, base proofs require
+`mandatoryPointers == ["/issuer"]`. The [answer adapters](../zk-answers/SKILL.md)
+derive public proofs for `evaluate_disclosed`. Use the host's
+`authenticated_rdf::session_limit(suite)` for the larger BBS pairing budget.
 
 The [V5 model](references/authenticated-rdf-model.md) exposes
 `authenticated_rdf::check_rdf_sizes` for standard frame bounds and `RDFC_LIMITS`
@@ -160,9 +172,9 @@ V5 uses RDFC-1.0 Appendix A for signature inputs and preserves its existing
 commitment encoding. Both the exact and V5 guests use the Appendix A graph
 encoder for CONSTRUCT. When that encoder changes, export and approve each
 rebuilt image separately before verifying receipts. Earlier receipts cover
-only their recorded images. Regenerate VCQ
-descriptors because the [parameter digest](references/vcq-authenticated-rdf-adapter.md#policy-binding)
-includes the model's `MAX_WITNESS_BYTES`. The VCQ adapter accepts only hidden
+only their recorded images. The VCQ [parameter digest](references/vcq-authenticated-rdf-adapter.md#policy-binding)
+binds `Cryptosuite::max_witness_bytes()`. Only selective suites use
+`MAX_SD_WITNESS_BYTES`. The VCQ adapter accepts only hidden
 Ed25519 or ML-DSA-44 RDFC with listed keys and the default union. See the [guest build inputs](references/authenticated-rdf-guest.md#features-and-images).
 The [Lean operator model](../../formal/zk-sparql-lean/README.md) proves bag semantics
 for a hand-written fragment and lists the assumptions for relating it to Noir.
@@ -347,7 +359,10 @@ answer and consumes the original challenge last. Toolchain pins and verifier
 target are independent of the cache location.
 
 For W3C `ecdsa-rdfc-2019` use the research-grade, externally unaudited Rust Noir
-profile with listed bearer issuers. Pass `OpeningProfile::EcdsaRdfc2019(bytes)`
+profile with listed bearer issuers. Use one suite per plan. The direct ACIR backend
+refuses ECDSA. Changing only the proof configuration (including `created`) leaves
+the document hash unchanged and a repeated credential is refused in either mode.
+Pass `OpeningProfile::EcdsaRdfc2019(bytes)`
 to `prepare_with_opening_profile` and approve that plan with `BucketPolicy`.
 Set `accepted_suites` to `request::ECDSA_SUITE` and store
 `Request::new_ecdsa(stored, bounds, key, members, bytes)` with `ecdsa::TrustMember`
