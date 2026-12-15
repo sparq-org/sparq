@@ -516,6 +516,9 @@ mod tests {
             serial.close_document();
             let reference = load_serial(&source, "nquads", None, true, &mut serial).unwrap();
             assert_eq!(snapshot(&graph), snapshot(&reference));
+            // Both admission paths expose named graphs through the name lookup.
+            let name = Term::NamedNode(oxrdf::NamedNode::new_unchecked("urn:g"));
+            assert_eq!(graph.named_graph(&name).map(Graph::len), Some(n));
             for dim in [Dim::SourceBytes, Dim::Facts, Dim::Bytes, Dim::Nodes] {
                 assert_eq!(bulk.spent(dim), serial.spent(dim), "{dim:?}");
             }
