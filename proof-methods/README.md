@@ -94,11 +94,15 @@ Nitro, the evidence is transferable and the proof is not zero-knowledge in the
 cryptographic sense; RS256 is not a post-quantum signature. Tests run the
 verifier against tokens signed with locally generated RSA keys.
 
-The workload binary `sparq-vcq-tee-cs` (feature `confidential-space`) is also
-the measurement driver: it fetches the key set once over HTTPS, then for Q1–Q5
-over 1 and 4 credentials times evaluation, token fetch and verification
-separately and prints one line per query and credential count to the serial
-console. `tee/gcp/build-image.sh` assembles a single-layer OCI image (static
+The workload binary `sparq-vcq-tee-cs` (crate `answers`, feature
+`confidential-space`) is also the measurement driver: it fetches the key set
+once over HTTPS, then for Q1–Q5 over 1 and 4 credentials times evaluation,
+token fetch and verification separately and prints one line per entry, query
+and credential count to the serial console. Entry `answers` goes through the
+`TeeAttestation` method's `prove` and `verify` with a fresh request and
+challenge each time (a query the method refuses gets one line with its
+refusal); entry `building-block` calls `confidential_space::verify_attested`
+over a model request whose nonce is a counter. `tee/gcp/build-image.sh` assembles a single-layer OCI image (static
 musl binary, CA bundle, launch policy allowing log redirect and environment
 overrides of `REPS`, `IMAGE_DIGEST` and `AUDIENCE` only) without a
 container daemon, pushes it to Artifact Registry and prints the image by

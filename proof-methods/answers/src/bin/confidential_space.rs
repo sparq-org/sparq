@@ -1,9 +1,18 @@
 //! The Confidential Space workload and its measurement driver. It runs as the
-//! container a Confidential Space VM launches: for Q1-Q5 over 1 and 4
-//! credentials it evaluates each request exactly as the Nitro enclave does,
-//! asks the launcher for an attestation token binding the statement digest
-//! and request nonce, and verifies the token as a verifier would, timing the
-//! three separately.
+//! container a Confidential Space VM launches. For Q1-Q5 over 1 and 4
+//! credentials it measures two entries:
+//!
+//! - `answers`: the protocol entry point, the `TeeAttestation` method of this
+//!   crate through [`prove`] and [`verify`]. The request nonce is the digest
+//!   of the query request (query, audience, validity window, challenge), and
+//!   the verifier accepts each challenge once. Inside the workload it times
+//!   evaluation and the token fetch; outside, the holder's whole [`prove`]
+//!   and the verifier's whole [`verify`]. A query the method refuses gets a
+//!   line with `admitted: false` and the refusal.
+//! - `building-block`: evaluation, token fetch and
+//!   [`cs::verify_attested`] over a model request whose nonce is a counter,
+//!   as measured before the request envelope existed. It binds no audience,
+//!   window or challenge.
 //!
 //! The issuer's signing keys are fetched once at start-up over HTTPS (OIDC
 //! discovery, then its `jwks_uri`); verification itself uses no network.
@@ -15,35 +24,46 @@
 //! - `SSL_CERT_FILE`: PEM CA bundle (default
 //!   `/etc/ssl/certs/ca-certificates.crt`).
 //! - `TEE_SOCKET`: the launcher socket (default
-//!   [`confidential_space::LAUNCHER_SOCKET`]).
+//!   [`confidential_space::LAUNCHER_SOCKET`](cs::LAUNCHER_SOCKET)).
 //! - `ALLOW_DEBUG_IMAGE=1`: test only, accept tokens from the debug image.
 //!
 //! Output, on stdout (the serial console under `tee-container-log-redirect`):
-//! one line per (query, n), `SPARQ-TEE-RESULT ` followed by a JSON object,
-//! then one `SPARQ-TEE-DONE ` line with a JSON status object, also on
+//! one line per (entry, query, n), `SPARQ-TEE-RESULT ` followed by a JSON
+//! object, then one `SPARQ-TEE-DONE ` line with a JSON status object, also on
 //! failure.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::unix::net::UnixStream;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rand_core::RngCore;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use sha2::{Digest, Sha256};
 use sparq_proved_evaluator_model::DatasetAuthority;
+use sparq_proved_evaluator_model::authenticated_rdf as auth;
 use sparq_vcq_disclosed::fixtures::{self, QUERIES};
 use sparq_vcq_tee::confidential_space::{
     self as cs, DISCOVERY_URL, Jwks, TOKEN_PATH, TokenAttester, TokenTransport, TrustPolicy,
 };
-use sparq_vcq_tee::{http, protocol};
+use sparq_vcq_tee::{Statement, TeeProof, http, protocol};
+use sparq_zk_answers::{
+    Challenge32, ChallengeOutcome, ChallengeStore, ChallengeStoreError, Enclave, EnclaveRequest,
+    EnclaveResponse, IssuerKey, Key, Mode, Options, Outcome, ProofMethod, Rejection, Request,
+    TeeAttestation, Verifier, Wallet, prove, verify,
+};
 
 const RESULT_MARKER: &str = "SPARQ-TEE-RESULT ";
 const DONE_MARKER: &str = "SPARQ-TEE-DONE ";
 const TIMEOUT: Duration = Duration::from_secs(60);
+/// The verifier's identity in the query request (`sec:domain`).
+const REQUEST_AUDIENCE: &str = "https://lender.example/";
 
 /// The launcher's HTTP server on its Unix socket.
 struct LauncherSocket(String);
@@ -175,6 +195,196 @@ fn image_digest() -> Result<String, String> {
     Ok(format!("sha256:{}", hex.to_ascii_lowercase()))
 }
 
+/// What the workload timed and returned in its last run as the
+/// `TeeAttestation` method's enclave.
+#[derive(Default)]
+struct Observed {
+    evaluation: f64,
+    token_fetch: f64,
+    run: Option<(auth::Request, Statement, TeeProof)>,
+    error: Option<String>,
+}
+
+/// This workload as the [`Enclave`] of the `TeeAttestation` method: the same
+/// evaluation and token request as the building-block entry, timed apart.
+struct Workload {
+    attester: RefCell<TokenAttester<LauncherSocket>>,
+    observed: Rc<RefCell<Observed>>,
+}
+
+impl Enclave for Workload {
+    fn run(&self, input: &EnclaveRequest) -> Outcome<EnclaveResponse> {
+        let mut observed = self.observed.borrow_mut();
+        *observed = Observed::default();
+        let credentials = input.credentials.clone();
+        let start = Instant::now();
+        let statement = match protocol::evaluate(&input.request, credentials, input.salt) {
+            Ok(statement) => statement,
+            Err(e) => return Ok(EnclaveResponse::Rejected(e.to_string())),
+        };
+        observed.evaluation = ms(start);
+        let mut attester = self.attester.borrow_mut();
+        let start = Instant::now();
+        let proof = protocol::attest(cs::PLATFORM, &input.request, &statement, &mut *attester)
+            .map_err(|e| {
+                let detail = attester.last_error.take().unwrap_or_default();
+                observed.error = Some(format!("{e}: {detail}"));
+                Rejection::BackendUnavailable
+            })?;
+        observed.token_fetch = ms(start);
+        observed.run = Some((input.request.clone(), statement.clone(), proof.clone()));
+        Ok(EnclaveResponse::Presentation {
+            statement: Box::new(statement),
+            proof,
+        })
+    }
+}
+
+/// Everything [`measure_answers`] needs across queries.
+struct Context<'a> {
+    reps: usize,
+    policy: &'a TrustPolicy,
+    observed: &'a Rc<RefCell<Observed>>,
+    prover: TeeAttestation,
+    verifier: TeeAttestation,
+}
+
+/// One in-memory challenge store for the verifier.
+#[derive(Default)]
+struct Challenges(std::sync::Mutex<std::collections::HashSet<[u8; 32]>>);
+
+impl ChallengeStore for Challenges {
+    fn consume(&self, c: &Challenge32) -> Result<ChallengeOutcome, ChallengeStoreError> {
+        let fresh = self.0.lock().expect("unpoisoned").insert(*c.as_bytes());
+        Ok(if fresh {
+            ChallengeOutcome::Fresh
+        } else {
+            ChallengeOutcome::AlreadyConsumed
+        })
+    }
+}
+
+fn now_s() -> u64 {
+    now_ms() / 1000
+}
+
+/// A query request for `query` offering only `method`, with a fresh
+/// challenge, valid for an hour, and limits that no fixture reaches.
+fn query_request(query: &str, method: &dyn ProofMethod) -> Request {
+    let mut challenge = [0; 32];
+    rand_core::OsRng.fill_bytes(&mut challenge);
+    let start = now_s();
+    Request {
+        query: query.into(),
+        challenge,
+        audience: REQUEST_AUDIENCE.into(),
+        valid_from: start,
+        valid_until: start + 3600,
+        max_presentation_bytes: 1 << 24,
+        max_result_size: 1000,
+        keys: vec![IssuerKey {
+            issuer: fixtures::ISSUER.into(),
+            verification_method: fixtures::VERIFICATION_METHOD.into(),
+            key: Key::Ed25519(fixtures::signing_key().verifying_key().to_bytes()),
+        }],
+        modes: vec![Mode::Hidden],
+        methods: vec![method.declaration()],
+        commitment: None,
+        required_checks: vec![],
+    }
+}
+
+/// Whether `prove` declined the query rather than failed.
+fn is_refusal(rejection: Rejection) -> bool {
+    matches!(
+        rejection,
+        Rejection::UnsupportedQuery
+            | Rejection::ResultForm
+            | Rejection::RequiresCompleteDataset
+            | Rejection::Credential
+    )
+}
+
+/// `reps` request-bound answers to `query` over `n` credentials through
+/// [`prove`] and [`verify`], each under its own request and challenge.
+fn measure_answers(c: &Context<'_>, query: &str, n: usize) -> Result<serde_json::Value, String> {
+    let wallet = Wallet {
+        ed25519: fixtures::credentials(n),
+        ..Wallet::default()
+    };
+    let challenges = Challenges::default();
+    let options = Options {
+        now: &now_s,
+        salt: None,
+    };
+    let verifier = Verifier {
+        audience: REQUEST_AUDIENCE,
+        now: &now_s,
+        challenges: &challenges,
+    };
+    let (mut round_trip, mut evaluation, mut token_fetch, mut verification) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut attestation_bytes, mut presentation_bytes) = (0, 0);
+    let mut hardware_models = BTreeSet::new();
+    let mut key_ids = BTreeSet::new();
+    let mut result = serde_json::Value::Null;
+    for rep in 0..c.reps {
+        let request = query_request(query, &c.prover);
+        let start = Instant::now();
+        let proved = prove(&c.prover, &request, &wallet, &options).map(|p| {
+            let bytes = p.encode();
+            (p, bytes)
+        });
+        let proved_ms = ms(start);
+        let observed = std::mem::take(&mut *c.observed.borrow_mut());
+        let (presentation, bytes) = match proved {
+            Ok(proved) => proved,
+            Err(rejection) if rep == 0 && observed.error.is_none() && is_refusal(rejection) => {
+                return Ok(serde_json::json!({
+                    "admitted": false,
+                    "refusal": format!("{rejection:?}"),
+                }));
+            }
+            Err(rejection) => {
+                return Err(format!(
+                    "prove: {rejection:?} {}",
+                    observed.error.unwrap_or_default()
+                ));
+            }
+        };
+        let start = Instant::now();
+        verify(&c.verifier, &request, &bytes, &verifier)
+            .map_err(|rejection| format!("verify: {rejection:?}"))?;
+        verification.push(ms(start));
+        round_trip.push(proved_ms);
+        evaluation.push(observed.evaluation);
+        token_fetch.push(observed.token_fetch);
+        presentation_bytes = bytes.len();
+        result = serde_json::to_value(&presentation.result).map_err(|e| e.to_string())?;
+
+        // The token's facts, for the record; not timed.
+        let (expected, statement, proof) = observed.run.ok_or("no enclave run")?;
+        attestation_bytes = proof.attestation.len();
+        let (_, attestation) =
+            cs::verify_attested(&expected, &statement, &proof, c.policy, now_ms())
+                .map_err(|e| e.to_string())?;
+        hardware_models.insert(attestation.hardware_model);
+        key_ids.insert(attestation.key_id);
+    }
+    Ok(serde_json::json!({
+        "admitted": true,
+        "result": result,
+        "holder_round_trip": median_iqr(round_trip),
+        "evaluation": median_iqr(evaluation),
+        "token_fetch": median_iqr(token_fetch),
+        "verifier_verify": median_iqr(verification),
+        "attestation_bytes": attestation_bytes,
+        "presentation_bytes": presentation_bytes,
+        "hwmodel": hardware_models.into_iter().collect::<Vec<_>>().join(","),
+        "key_ids": key_ids.into_iter().collect::<Vec<_>>(),
+    }))
+}
+
 fn run() -> Result<serde_json::Value, String> {
     let reps: usize = env_or("REPS", "21")
         .parse()
@@ -191,7 +401,7 @@ fn run() -> Result<serde_json::Value, String> {
     let jwks_key_ids: Vec<String> = jwks.key_ids().map(str::to_owned).collect();
     let mut policy = TrustPolicy::new(jwks, audience.clone(), vec![image_digest.clone()]);
     policy.allow_debug_image = std::env::var("ALLOW_DEBUG_IMAGE").is_ok_and(|v| v == "1");
-    let mut attester = TokenAttester::new(audience, LauncherSocket(socket));
+    let mut attester = TokenAttester::new(audience.clone(), LauncherSocket(socket.clone()));
 
     let mut counter = 0u64;
     let mut lines = 0;
@@ -239,6 +449,7 @@ fn run() -> Result<serde_json::Value, String> {
                 serde_json::json!({
                     "method": sparq_vcq_tee::METHOD_ID,
                     "platform": cs::PLATFORM,
+                    "entry": "building-block",
                     "query": q.id,
                     "credentials": n,
                     "reps": reps,
@@ -255,6 +466,39 @@ fn run() -> Result<serde_json::Value, String> {
                     "jwks_key_ids": jwks_key_ids,
                 })
             );
+            lines += 1;
+        }
+    }
+    let workload = Workload {
+        attester: RefCell::new(TokenAttester::new(audience, LauncherSocket(socket))),
+        observed: Rc::default(),
+    };
+    let observed = workload.observed.clone();
+    let context = Context {
+        reps,
+        policy: &policy,
+        observed: &observed,
+        prover: TeeAttestation::confidential_space(policy.clone())
+            .map_err(|e| format!("Confidential Space entry: {e:?}"))?
+            .with_enclave(Box::new(workload)),
+        verifier: TeeAttestation::confidential_space(policy.clone())
+            .map_err(|e| format!("Confidential Space entry: {e:?}"))?,
+    };
+    for n in [1, 4] {
+        for q in QUERIES {
+            let mut line = measure_answers(&context, q.text, n)
+                .map_err(|e| format!("answers {} n={n}: {e}", q.id))?;
+            line["method"] = sparq_vcq_tee::METHOD_ID.into();
+            line["platform"] = cs::PLATFORM.into();
+            line["entry"] = "answers".into();
+            line["query"] = q.id.into();
+            line["credentials"] = n.into();
+            line["reps"] = reps.into();
+            line["unit"] = "milliseconds".into();
+            line["image_digest"] = image_digest.clone().into();
+            line["jwks_uri"] = jwks_uri.clone().into();
+            line["jwks_key_ids"] = jwks_key_ids.clone().into();
+            println!("{RESULT_MARKER}{line}");
             lines += 1;
         }
     }
