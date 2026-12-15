@@ -320,3 +320,12 @@ Resource-only openings may use empty datatype and language backing capacities
 when assembled from ABI-safe raw witnesses inside constrained code. Empty
 datatype capacity excludes literals; the constructor still checks metadata and
 canonical backing padding. Term identifiers and the byte encoding remain pinned.
+
+## Experimental column companion
+
+For the fixed exact age profile call `columns::issue(nquads, method_iri,
+&issuer_secret, salt)` with a fresh random 32-byte salt. Keep the entire
+`columns::Credential` private and call `columns::open(&credential)` on import.
+The issuer asserts exhaustive partitioning of one default graph into
+timezone-free positive four-digit xsd:date birth dates and residual claims.
+See [the exact method](../../crates/sparq-zk-exact/README.md) for trust assumptions.

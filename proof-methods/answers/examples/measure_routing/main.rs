@@ -8,7 +8,7 @@
 //! `cargo run --release -p sparq-zk-answers --example measure_routing -- [reps] [methods] [circuit-reps]`
 //!
 //! `reps` defaults to the `REPS` environment variable, else 21. `methods` is
-//! a comma-separated subset of `full,ecdsa-sd,bbs,zkrdf,circuit` (default all,
+//! a comma-separated subset of `full,ecdsa-sd,bbs,zkrdf,exact-g16,circuit` (default all,
 //! or `METHODS`). `circuit-reps` (or `CIRCUIT_REPS`, default 5) applies to the
 //! circuit method. The circuit needs the pinned `nargo` and `bb` on `PATH`;
 //! `SPARQ_CRS` names bb's CRS directory (default `sparq_noir_query_crs` in the
@@ -30,6 +30,9 @@
 //! credential, bounds, key and hidden mode) and is marked `"api": "native"`;
 //! its bytes are the native presentation encoding, without the answer
 //! envelope.
+//!
+//! The exact-g16 row separates template generation and holder key validation.
+//! Its nested draft measurement uses a fresh stored request for each sample.
 //!
 //! A query a method refuses is reported with `admitted: false` and the
 //! refusal; any other failure aborts the run.
@@ -121,11 +124,27 @@ fn measure(
     let bytes = first.encode();
     let checked = verify(pm, req, &bytes, &verifier(&Store::default()))
         .unwrap_or_else(|e| panic!("verifier refuses an honest presentation: {e:?}"));
-    let holder = time(
-        reps,
-        || (),
-        |()| prove(pm, req, wallet, &options()).expect("proves").encode(),
-    );
+    let holder = if req.methods[0].iri == sparq_zk_exact::METHOD {
+        time(
+            reps,
+            || {
+                let mut fresh = req.clone();
+                rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut fresh.challenge);
+                fresh
+            },
+            |fresh| {
+                prove(pm, &fresh, wallet, &options())
+                    .expect("proves")
+                    .encode()
+            },
+        )
+    } else {
+        time(
+            reps,
+            || (),
+            |()| prove(pm, req, wallet, &options()).expect("proves").encode(),
+        )
+    };
     let mut samples = Vec::with_capacity(reps);
     for _ in 0..reps {
         let store = Store::default();
@@ -401,6 +420,65 @@ fn measure_circuit(
     Err(last)
 }
 
+fn measure_draft(
+    method: &ExactG16,
+    req: &Request,
+    wallet: &Wallet,
+    reps: usize,
+) -> serde_json::Value {
+    use sparq_zk_exact::{Issuer, Request as Draft, service::StoredRequest};
+    let holder = method.approved();
+    let v = holder.verifier();
+    let template = Draft {
+        domain: req.audience.clone(),
+        query: req.query.clone(),
+        digest: [0; 32],
+        challenge: [0; 32],
+        verification_key: v.digest(),
+        from: req.valid_from,
+        until: req.valid_until,
+        max_bytes: req.max_presentation_bytes,
+        max_results: req.max_result_size,
+        checks: vec![],
+        issuers: req
+            .keys
+            .iter()
+            .map(|k| {
+                let Key::Columns(key) = k.key else {
+                    panic!("column key")
+                };
+                Issuer {
+                    iri: k.issuer.clone(),
+                    method: k.verification_method.clone(),
+                    key,
+                }
+            })
+            .collect(),
+    };
+    let mut proving = Vec::new();
+    let mut verifying = Vec::new();
+    let mut size = 0;
+    let store = Store::default();
+    for _ in 0..reps {
+        let stored = StoredRequest::create(template.clone(), v).expect("stored request");
+        let start = Instant::now();
+        let local =
+            StoredRequest::read(stored.bytes(), template.issuers.clone(), v).expect("read request");
+        let bytes = local
+            .present(holder, &wallet.columns[0], fixtures::now, |_, _| true)
+            .expect("presentation");
+        proving.push(start.elapsed().as_secs_f64() * 1e3);
+        let start = Instant::now();
+        let answer = stored
+            .verify(v, &bytes, &req.audience, &store)
+            .expect("verified");
+        verifying.push(start.elapsed().as_secs_f64() * 1e3);
+        assert!(answer);
+        size = bytes.len();
+    }
+    serde_json::json!({"api":"draft","presentation_bytes":size,"holder":stats(proving),"verifier":stats(verifying)})
+}
+
 fn main() {
     let reps: usize = arg_or_env(1, "REPS")
         .and_then(|s| s.parse().ok())
@@ -437,6 +515,17 @@ fn main() {
         } else {
             reps
         };
+        let exact = (method == Method::ExactG16).then(|| {
+            let start = Instant::now();
+            let setup = sparq_zk_exact::Setup::generate().expect("local verifier setup");
+            let setup_s = start.elapsed().as_secs_f64();
+            let approved = setup.validate().expect("holder validation");
+            (
+                ExactG16::new(approved),
+                setup_s,
+                start.elapsed().as_secs_f64(),
+            )
+        });
         let issued = [Variant::Base, Variant::AgeFlag].map(|variant| {
             let cost = time(reps, || (), |()| authority.issue(method, variant));
             (variant, cost, authority.issue(method, variant))
@@ -467,6 +556,15 @@ fn main() {
                 Method::EcdsaSd => Some(&SelectiveDisclosure),
                 Method::Bbs => Some(&SelectiveDisclosureBbs),
                 Method::ZkRdf => Some(&ZkRdf),
+                Method::ExactG16 => {
+                    let (pm, setup, prepare) = exact.as_ref().expect("approved template");
+                    line["setup_s"] = (*setup).into();
+                    line["key_validation_s"] = (*prepare - *setup).into();
+                    line["prepare_s"] = (*prepare).into();
+                    line["api"] = "answers".into();
+                    line["bounds"] = serde_json::json!({"credentials":1,"quads_per_credential":64});
+                    Some(pm)
+                }
                 Method::Circuit => None,
             };
             let outcome = if let Some(pm) = pm {
@@ -474,7 +572,12 @@ fn main() {
                 line["method"] = declaration.iri.into();
                 line["suite"] = declaration.suite.into();
                 let req = request(q.query.text, &authority.keys(method), declaration);
-                measure(pm, &req, wallet, reps)
+                measure(pm, &req, wallet, reps).map(|mut row| {
+                    if let Some((method, _, _)) = &exact {
+                        row["draft"] = measure_draft(method, &req, wallet, reps);
+                    }
+                    row
+                })
             } else {
                 let config = circuit.as_ref().expect("circuit configuration");
                 line["method"] = sparq_zk_query::request::METHOD.into();
@@ -511,4 +614,45 @@ fn main() {
             println!("{RESULT_MARKER}{line}");
         }
     }
+}
+
+#[test]
+#[ignore = "local Groth16 setup, run with --release"]
+fn exact_adapter() {
+    let authority = Authority::generate();
+    let method = ExactG16::new(
+        sparq_zk_exact::Setup::generate()
+            .unwrap()
+            .validate()
+            .unwrap(),
+    );
+    let declaration = method.declaration();
+    assert_eq!(declaration.mode, Mode::Hidden);
+    assert_eq!(declaration.result_kind, ResultKind::Exact);
+    assert_eq!(declaration.disclosure, Disclosure::OnlyResult);
+    let keys = authority.keys(Method::ExactG16);
+    let mut req = request(licence::QUERIES[0].query.text, &keys, declaration);
+    let wallet = authority.issue(Method::ExactG16, Variant::AgeFlag);
+    let store = Store::default();
+    let check =
+        |r: &Request, p: &AnswerPresentation| verify(&method, r, &p.encode(), &verifier(&store));
+    let mut p = prove(&method, &req, &wallet, &options()).unwrap();
+    assert_eq!(p.result, Answer::Ask(true));
+    let fresh = prove(&method, &req, &wallet, &options()).unwrap();
+    assert_eq!(fresh.encode().len(), p.encode().len());
+    assert_ne!(fresh.commitment, p.commitment);
+    assert_ne!(fresh.proof, p.proof);
+    p.result = Answer::Ask(false);
+    assert_eq!(check(&req, &p), Err(Rejection::InvalidProof));
+    assert_eq!(check(&req, &fresh), Ok(fresh.clone()));
+    assert_eq!(check(&req, &fresh), Err(Rejection::Replay));
+    req.query = req.query.replace("2009-05-23", "1990-04-11");
+    req.challenge[0] ^= 1;
+    let negative = prove(&method, &req, &wallet, &options()).unwrap();
+    assert_eq!(check(&req, &negative).unwrap().result, Answer::Ask(false));
+    req.required_checks.push("validityTime".into());
+    assert_eq!(
+        prove(&method, &req, &wallet, &options()),
+        Err(Rejection::UnsupportedChecks)
+    );
 }

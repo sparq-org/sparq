@@ -2217,3 +2217,17 @@ pinning = "the generators' pins, credentialise.py's deterministic holder choice,
 records_to = "stdout SPARQ-BENCH-RESULT JSON lines"
 featured = false
 status = "ok"
+
+[[benchmark]]
+id = "zk-exact-age"
+name = "Exact age answer routing"
+category = "zk"
+measures = "column issuance, verifier setup, holder key validation, proof and verification through both carriers"
+invoke = "SKIP_CIRCUIT=1 proof-methods/bench-routing.sh"
+source = "crates/sparq-zk-exact/; proof-methods/answers/examples/measure_routing/"
+dataset = "synthetic driving licence"
+quiet_box_sensitive = true
+pinning = "workspace and proof-methods lockfiles"
+records_to = "stdout"
+featured = false
+status = "diagnostic"

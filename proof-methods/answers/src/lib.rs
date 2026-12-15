@@ -4,6 +4,7 @@
 mod attested;
 mod circuit;
 mod disclosure;
+mod exact;
 mod query;
 mod request;
 pub mod sd;
@@ -24,6 +25,7 @@ pub use disclosure::{
     SELECTIVE_DISCLOSURE_BBS as SelectiveDisclosureBbs, sign_ed25519, sign_mldsa44, sign_p256,
     sign_vc_jwt,
 };
+pub use exact::ExactG16;
 pub use request::{IssuerKey, Key, Request};
 pub use sparq_proved_evaluator_model::authenticated_rdf::{
     Cryptosuite as VmSuite, SignedCredential, verify_vc_jwt,
@@ -142,6 +144,7 @@ pub struct Wallet {
     pub bbs: Vec<sd::BaseCredential>,
     pub selective: Vec<sd::BaseCredential>,
     pub circuit: Vec<Credential>,
+    pub columns: Vec<sparq_merkle_suite::columns::Credential>,
     pub zkrdf: Vec<sparq_zkrdf::Credential>,
 }
 
@@ -174,6 +177,9 @@ pub struct AnswerPresentation {
 
 impl AnswerPresentation {
     pub fn encode(&self) -> Vec<u8> {
+        if self.method == sparq_zk_exact::METHOD {
+            return exact::encode(self);
+        }
         serde_json::to_vec(self).expect("serializable answer")
     }
 
@@ -317,7 +323,12 @@ pub fn verify(
     if bytes.len() > request.max_presentation_bytes as usize {
         return Err(Rejection::PresentationSize);
     }
-    let p: AnswerPresentation = serde_json::from_slice(bytes).map_err(|_| Rejection::Malformed)?;
+    let declaration = method.declaration();
+    let p: AnswerPresentation = if declaration.iri == sparq_zk_exact::METHOD {
+        exact::parse(bytes)?
+    } else {
+        serde_json::from_slice(bytes).map_err(|_| Rejection::Malformed)?
+    };
     if p.request_digest != request.digest()? {
         return Err(Rejection::RequestDigest);
     }
@@ -328,7 +339,6 @@ pub fn verify(
     if p.audience != request.audience || p.audience != verifier.audience {
         return Err(Rejection::Audience);
     }
-    let declaration = method.declaration();
     admit(request, &declaration, &p.method, &p.suite)?;
     check_statement(request, &declaration, &p)?;
     let proof = decode(&p.proof)?;

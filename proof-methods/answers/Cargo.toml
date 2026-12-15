@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Research proof methods for request-bound SPARQL answers"
 
 [dependencies]
+sparq-zk-exact = { path = "../../crates/sparq-zk-exact" }
 sparq-merkle-suite = { path = "../../crates/sparq-merkle-suite" }
 sparq-query-protocol = { path = "../../crates/sparq-query-protocol" }
 sparq-zk-query = { path = "../../crates/sparq-zk-query" }

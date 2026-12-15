@@ -16,15 +16,17 @@ pub enum Method {
     EcdsaSd,
     Bbs,
     ZkRdf,
+    ExactG16,
     Circuit,
 }
 
 impl Method {
-    pub const ALL: [Method; 5] = [
+    pub const ALL: [Method; 6] = [
         Method::Full,
         Method::EcdsaSd,
         Method::Bbs,
         Method::ZkRdf,
+        Method::ExactG16,
         Method::Circuit,
     ];
 
@@ -34,6 +36,7 @@ impl Method {
             Method::EcdsaSd => "ecdsa-sd",
             Method::Bbs => "bbs",
             Method::ZkRdf => "zkrdf",
+            Method::ExactG16 => "exact-g16",
             Method::Circuit => "circuit",
         }
     }
@@ -117,6 +120,7 @@ impl Authority {
             }
             Method::Bbs => (vm("bbs-2023"), Key::Bbs2023(self.bbs2023.public_key())),
             Method::ZkRdf => (vm("zkrdf"), Key::Bbs(self.zkrdf.public_key())),
+            Method::ExactG16 => (vm("columns"), Key::Columns(self.schnorr.public_key())),
             Method::Circuit => (CIRCUIT_VM.into(), Key::Schnorr(self.schnorr.public_key())),
         };
         vec![IssuerKey {
@@ -147,6 +151,14 @@ impl Authority {
             Method::ZkRdf => wallet
                 .zkrdf
                 .push(sparq_zkrdf::issue(&self.zkrdf, &text).expect("issues")),
+            Method::ExactG16 => {
+                let mut salt = [0; 32];
+                OsRng.fill_bytes(&mut salt);
+                wallet.columns.push(
+                    sparq_merkle_suite::columns::issue(&text, &vm("columns"), &self.schnorr, salt)
+                        .expect("column credential"),
+                );
+            }
             Method::Circuit => {
                 let config = format!(
                     "_:proof <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n\
@@ -199,5 +211,20 @@ pub fn verifier(store: &Store) -> Verifier<'_> {
         audience: AUDIENCE,
         now: &now,
         challenges: store,
+    }
+}
+
+// In-memory benchmark clock and store, shared across the draft samples.
+impl sparq_zk_exact::service::AcceptOnce for Store {
+    fn accept_once(&self, challenge: Digest, from: u64, until: u64) -> sparq_zk_exact::Result<()> {
+        use sparq_zk_exact::Error;
+        let mut used = self.0.lock().map_err(|_| Error::Store)?;
+        if !(from..=until).contains(&now()) {
+            return Err(Error::Window);
+        }
+        if !used.insert(challenge) {
+            return Err(Error::Replay);
+        }
+        Ok(())
     }
 }

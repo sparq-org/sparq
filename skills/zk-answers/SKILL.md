@@ -209,3 +209,16 @@ to establish the answer.
 `ZkRdf` accepts one basic graph pattern with optional integer or date bounds.
 The verifier sees the masked statements and tested bounds. The lender demo's
 positive ASK hides the amount.
+
+## Exact age comparison
+
+For the experimental `exact-g16` row, supply a holder-validated
+`sparq_zk_exact::Approved` to `ExactG16::new`, use `Key::Columns` in the
+issuer policy and one `columns::Credential` in `Wallet::columns`.
+Offer the method's own declaration and use `AnswerPresentation::encode`
+for its fixed-width multibase fields. The exact ASK can return false.
+Only listed issuer policy is available. The comparison uses the local
+half-open window. The nested draft measurement uses a separate stored
+request, consent callback and inclusive clock checks. See the
+[exact crate](../../crates/sparq-zk-exact/README.md) for designated trust,
+issuer assertions and the unaudited disclosure target.
