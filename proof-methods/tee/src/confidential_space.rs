@@ -245,6 +245,12 @@ impl Jwks {
         self.keys.iter().map(|key| key.kid.as_str())
     }
 
+    /// The modulus and exponent (big-endian) of the key `kid`.
+    pub fn rsa_key(&self, kid: &str) -> Option<(&[u8], &[u8])> {
+        self.get(kid)
+            .map(|key| (key.n.as_slice(), key.e.as_slice()))
+    }
+
     fn get(&self, kid: &str) -> Option<&Jwk> {
         self.keys.iter().find(|key| key.kid == kid)
     }

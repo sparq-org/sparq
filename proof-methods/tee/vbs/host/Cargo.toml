@@ -1,0 +1,26 @@
+[package]
+name = "sparq-vcq-tee-vbs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Host side of TEE attestation on Windows VBS enclaves attested by Microsoft
+# Azure Attestation (platform `azure-vbs`). Windows x64 only at run time.
+[dependencies]
+sparq-vcq-tee = { path = "../.." }
+sparq-vcq-disclosed = { path = "../../../disclosed", features = ["fixtures"] }
+sparq-proved-evaluator-model = { path = "../../../../zk/sparql-evaluator/model", features = ["authenticated-rdf"] }
+serde_json = "1"
+sha2 = "0.10"
+base64 = "0.22.1"
+x509-cert = "0.2.5"
+der = "0.7"
+rsa = { version = "0.9", features = ["sha2"] }
+rand = "0.8"
+ring = "0.17.14"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_TpmBaseServices"] }
