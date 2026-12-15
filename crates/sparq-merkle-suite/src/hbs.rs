@@ -104,8 +104,8 @@ pub fn metadata(
     crate::metadata::from_configuration_with_key(configuration, key_cell(key)?)
 }
 
-/// Issue after RDFC-1.0 canonicalization. Consumes one one-time key of `key`;
-/// the caller must persist `key.next_leaf()` before releasing the credential.
+/// Issue after RDFC-1.0 canonicalization. The signer's durable counter
+/// reservation must succeed before the credential signature is computed.
 pub fn issue(
     document: &str,
     proof_config: &str,
@@ -164,7 +164,14 @@ mod tests {
     use super::*;
 
     fn key(populated: u32) -> hbs::SecretKey {
-        hbs::SecretKey::generate(hbs::Params::SUITE, Fr::from(9u64), 0xabcd, populated).unwrap()
+        hbs::SecretKey::generate(
+            hbs::Params::SUITE,
+            Fr::from(9u64),
+            0xabcd,
+            populated,
+            |_, _, _| Ok(()),
+        )
+        .unwrap()
     }
     const DOC: &str = "<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n";
     const CONFIG: &str = "_:proof <https://w3id.org/security#cryptosuite> \"lms-poseidon2-merkle-2026\" .\n_:proof <https://w3id.org/security#verificationMethod> <urn:method> .\n";

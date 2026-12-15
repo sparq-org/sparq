@@ -1656,6 +1656,7 @@ mod post_quantum {
                                 Fr::from(0x1b5_0000 + i as u64),
                                 0x10 + i as u128,
                                 3,
+                                |_, _, _| Ok(()),
                             )
                             .unwrap()
                         })
@@ -1826,10 +1827,174 @@ mod post_quantum {
             eprintln!("{} target {target}: execution accepted; altered result and wrong holder secret refused", suite.name());
         }
     }
+    fn single(suite: IssuerSuite) -> Case {
+        let mut keys = match suite {
+            IssuerSuite::HashBased => Keys::HashBased(vec![sparq_zk::hbs::SecretKey::generate(
+                sparq_zk::hbs::Params::SUITE,
+                Fr::from(41u64),
+                42,
+                0,
+                |_, _, _| Ok(()),
+            )
+            .unwrap()]),
+            IssuerSuite::MlDsa44 => Keys::MlDsa(vec![member_mldsa::signing_key([43; 32])]),
+            IssuerSuite::Schnorr => unreachable!(),
+        };
+        let holder = credential_pq::holder_key(Fr::from(HOLDER_SECRET)).unwrap();
+        let document = format!(
+            "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:vc> <https://www.w3.org/2018/credentials#issuer> <{}> .\n<urn:vc> <https://www.w3.org/2018/credentials#credentialSubject> <urn:subject> .\n{}",
+            ISSUERS[0], credential_pq::holder_key_quads("urn:subject", "urn:key", holder)
+        );
+        let data = vec![keys.issue(&document, 0, Fr::from(44u64))];
+        let member = data[0].trust_member().unwrap();
+        let mut other = member.clone();
+        other.issuer = oxrdf::NamedNode::new_unchecked(ISSUERS[1]);
+        let members = vec![member, other];
+        let plan = sparq_zk_query::lower::lower(
+            "ASK {}",
+            Bounds {
+                credentials: 1,
+                quads_per_credential: 8,
+                rows_per_table: 2,
+            },
+        )
+        .unwrap()
+        .with_issuer_suite(suite)
+        .with_envelope_features(EnvelopeFeatures {
+            holder: true,
+            ..Default::default()
+        });
+        let dataset = credential_pq::assemble_dataset(&data, &members, DIGEST).unwrap();
+        let trace = sparq_zk_query::interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+        Case {
+            plan,
+            data,
+            members,
+            trace,
+        }
+    }
+
+    #[test]
+    fn renderer_refuses_unusable_holder_evidence() {
+        let case = single(IssuerSuite::MlDsa44);
+        let render = |holders: &[HashHolderWitness], slots: &[u32], policy: &PolicyInput| {
+            prover_toml_pq(
+                &case.plan,
+                &case.data,
+                &case.trace,
+                DIGEST,
+                [3; 32],
+                PqInput {
+                    policy,
+                    members: &case.members,
+                    holders,
+                    holder_slots: slots,
+                },
+            )
+        };
+        let holder = [HashHolderWitness {
+            secret: Fr::from(HOLDER_SECRET),
+        }];
+        let wrong = [HashHolderWitness {
+            secret: Fr::from(HOLDER_SECRET + 1),
+        }];
+        let all = policy();
+        render(&holder, &[0], &all).unwrap();
+        assert!(render(&[], &[0], &all).is_err());
+        assert!(render(&holder, &[1], &all).is_err());
+        assert!(render(&holder, &[0, 0], &all).is_err());
+        assert!(render(&wrong, &[0], &all).is_err());
+        let scoped = PolicyInput {
+            holder_binding: Some(HolderBinding {
+                issuers: Some(vec![case.members[1].issuer.clone()]),
+            }),
+            ..Default::default()
+        };
+        render(&[], &[], &scoped).unwrap();
+        assert!(render(&[], &[1], &scoped).is_err());
+        assert!(render(&holder, &[0], &scoped).is_err());
+    }
+
+    pub fn check_guard(
+        gate: &support::LiveToolchain,
+        suite: IssuerSuite,
+        assertion: &str,
+        change: impl FnOnce(&Case, &str) -> String,
+    ) {
+        let case = single(suite);
+        let input = render(&case, &case.trace).unwrap();
+        let package = codegen::generate(&case.plan).unwrap();
+        let workspace = closed_native::Workspace::new(&package);
+        let run = |toml, tag| execute(gate, workspace.0.path(), &package.name, toml, tag);
+        run(&input, "honest").unwrap();
+        let bad = change(&case, &input);
+        assert_ne!(bad, input);
+        let err = run(&bad, "altered").expect_err(assertion);
+        assert!(
+            err.contains(&format!("Assertion failed: {assertion}")),
+            "{err}"
+        );
+    }
+
+    pub fn change_release(case: &Case, input: &str, message: bool) -> String {
+        use sparq_zk_query::statement::{binding, hex, Layout, Statement};
+        let plan = &case.plan;
+        let envelope = sparq_zk_query::witness::pq_envelope_inputs(&policy(), &case.members).unwrap();
+        let signatures = credential_pq::released_signatures(&case.data).unwrap();
+        let revealed = credential_pq::verify_released(&signatures).unwrap();
+        let statement = Statement {
+            request_digest: DIGEST,
+            input_commitment: plan
+                .commitment_hash()
+                .commit(&[signatures[0].message], [3; 32])
+                .unwrap(),
+            signature_mode: 0,
+            result: case.trace.witness_result(plan).unwrap(),
+        };
+        let mut words = Layout::new(plan)
+            .reconstruct_revealed(plan, &statement, &envelope, &revealed)
+            .unwrap();
+        // In a one-slot statement the final words are message, key, binding.
+        // Rebind the altered public input so only the opening check can reject it.
+        let old_binding = words.pop().unwrap();
+        let i = words.len() - if message { 2 } else { 1 };
+        let old = words[i];
+        words[i][31] ^= 1;
+        assert_eq!(input.matches(&hex(old)).count(), 1);
+        input
+            .replace(&hex(old), &hex(words[i]))
+            .replace(&hex(old_binding), &hex(binding(&words).unwrap()))
+    }
+
+    pub fn change_holder(_: &Case, input: &str) -> String {
+        use sparq_zk::field::field_to_hex;
+        // Keep the preimage check valid. Only the signed literal still names the old key.
+        let old = Fr::from(HOLDER_SECRET);
+        let new = Fr::from(HOLDER_SECRET + 1);
+        let key = |s| field_to_hex(&credential_pq::holder_key(s).unwrap());
+        assert_eq!(input.matches(&key(old)).count(), 1);
+        assert_eq!(input.matches(&field_to_hex(&old)).count(), 1);
+        input
+            .replace(&key(old), &key(new))
+            .replace(&field_to_hex(&old), &field_to_hex(&new))
+    }
+
     #[test]
     fn member_plans_change_only_their_own_hash() {
         let target = TARGETS[0];
         let default = canonical_plan(target, Size::Small);
+        // Captured from main (9d10fca24), insurance-count with bounds 2/8/2.
+        use sha2::{Digest, Sha256};
+        assert_eq!(
+            blake3::Hash::from(default.hash()).to_hex().as_str(),
+            "afd53879adca40870f630553e4c137954661d450c36171c4f5ccd1d9c4b87665"
+        );
+        let package = codegen::generate(&default).unwrap();
+        let source = &package.files[&format!("{}/src/main.nr", package.name)];
+        assert_eq!(
+            format!("{:x}", Sha256::digest(source)),
+            "317bd0e2d48c798b024ce3186be96b533d339ad2162750028f8f24fc3956d8a0"
+        );
         assert_eq!(
             default.hash(),
             default.clone().with_issuer_suite(IssuerSuite::Schnorr).hash()
@@ -1898,5 +2063,91 @@ fn ml_dsa_member_executes_all_six_solid_targets() {
         return;
     };
     post_quantum::run(&gate, sparq_zk_query::plan::IssuerSuite::MlDsa44);
+    support::complete(gate);
+}
+
+#[test]
+fn pq_checks_issuer_signature() {
+    use sparq_zk::field::field_to_hex;
+    use sparq_zk_query::{credential_pq::PqIssuer, plan::IssuerSuite};
+    let Some(gate) = support::gate("pq_checks_issuer_signature", &["nargo"]) else {
+        return;
+    };
+    post_quantum::check_guard(
+        &gate,
+        IssuerSuite::HashBased,
+        "hash-based issuer signature",
+        |case, input| {
+            let PqIssuer::HashBased { signature, .. } = &case.data[0].issuer else {
+                unreachable!()
+            };
+            let c = field_to_hex(&signature.c);
+            assert_eq!(input.matches(&c).count(), 1);
+            input.replace(&c, "0x01")
+        },
+    );
+    support::complete(gate);
+}
+
+#[test]
+fn pq_checks_released_message() {
+    let Some(gate) = support::gate("pq_checks_released_message", &["nargo"]) else {
+        return;
+    };
+    post_quantum::check_guard(
+        &gate,
+        sparq_zk_query::plan::IssuerSuite::MlDsa44,
+        "revealed credential message",
+        |case, input| post_quantum::change_release(case, input, true),
+    );
+    support::complete(gate);
+}
+
+#[test]
+fn pq_checks_released_key() {
+    let Some(gate) = support::gate("pq_checks_released_key", &["nargo"]) else {
+        return;
+    };
+    post_quantum::check_guard(
+        &gate,
+        sparq_zk_query::plan::IssuerSuite::MlDsa44,
+        "revealed credential key",
+        |case, input| post_quantum::change_release(case, input, false),
+    );
+    support::complete(gate);
+}
+
+#[test]
+fn pq_checks_signed_holder_literal() {
+    let Some(gate) = support::gate("pq_checks_signed_holder_literal", &["nargo"]) else {
+        return;
+    };
+    post_quantum::check_guard(
+        &gate,
+        sparq_zk_query::plan::IssuerSuite::MlDsa44,
+        "holder key opening differs",
+        post_quantum::change_holder,
+    );
+    support::complete(gate);
+}
+
+#[test]
+fn pq_checks_issuer_membership() {
+    let Some(gate) = support::gate("pq_checks_issuer_membership", &["nargo"]) else {
+        return;
+    };
+    post_quantum::check_guard(
+        &gate,
+        sparq_zk_query::plan::IssuerSuite::MlDsa44,
+        "issuer authorization set",
+        |_, input| {
+            // Flip the direction of the private path within the two-member tree.
+            if input.contains("issuer_index = 0") {
+                input.replace("issuer_index = 0", "issuer_index = 1")
+            } else {
+                input.replace("issuer_index = 1", "issuer_index = 0")
+            }
+        },
+    );
     support::complete(gate);
 }

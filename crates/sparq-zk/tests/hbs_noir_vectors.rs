@@ -58,6 +58,7 @@ fn render() -> String {
         Fr::from(0x5eed_0001u64),
         0x0123_4567_89ab_cdef_fedc_ba98_7654_3210,
         2,
+        |_, _, _| Ok(()),
     )
     .unwrap();
     let pk = suite.public_key();
@@ -84,7 +85,14 @@ fn render() -> String {
     signature(&mut out, "suite_signature_3", &s3);
     // Fully populated small tree (w = 4, height 3): every path level is real.
     let small_params = Params { w: 4, height: 3 };
-    let mut small = SecretKey::generate(small_params, Fr::from(0x5eed_0002u64), 0x77, 3).unwrap();
+    let mut small = SecretKey::generate(
+        small_params,
+        Fr::from(0x5eed_0002u64),
+        0x77,
+        3,
+        |_, _, _| Ok(()),
+    )
+    .unwrap();
     let small_pk = small.public_key();
     let m5 = Fr::from(5u64);
     let s5 = small.sign_with_leaf(5, &m5).unwrap();
@@ -103,6 +111,7 @@ fn render() -> String {
         Fr::from(0x5eed_0003u64),
         0x78,
         1,
+        |_, _, _| Ok(()),
     )
     .unwrap();
     let w2_pk = w2.public_key();

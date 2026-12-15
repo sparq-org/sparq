@@ -6,6 +6,7 @@ use crate::{
     capacity::{Bounds, BucketPolicy, OpeningProfile},
     codegen,
     credential::{Credential, SuiteEncoder},
+    credential_pq::{self, PqCredential, PqPolicy},
     interp::{self, EncodeTerm},
     lower::lower,
     plan::{CommitmentHash, EnvelopeFeatures, Plan},
@@ -78,6 +79,14 @@ impl Evidence for crate::statement::RevealedSignature {
             return Err(Error::Invalid("credential suite mismatch".into()));
         }
         request.revealed_inputs(p)
+    }
+}
+impl Evidence for credential_pq::ReleasedSignature {
+    fn revealed(
+        request: &Request,
+        p: &credential_pq::Presentation,
+    ) -> Result<Option<crate::statement::RevealedInputs>, Error> {
+        request.revealed_inputs_pq(p)
     }
 }
 impl Evidence for crate::ecdsa::RevealedSignature {
@@ -252,6 +261,30 @@ impl Compiler {
             self.commitment_hash,
         )?)
     }
+    /// Prepare a canonical Noir query for the listed PQ suite and its optional
+    /// consumers. Use the same policy and bounds in [`Request::new_pq`].
+    pub fn prepare_pq(
+        &self,
+        query: &str,
+        bounds: Bounds,
+        policy: &PqPolicy,
+        quad_bounds: Option<&[u32]>,
+        profile: OpeningProfile,
+        table_rows: Option<&[u32]>,
+    ) -> Result<Prepared, Error> {
+        let features = EnvelopeFeatures::from_policy(&policy.inputs()?);
+        let plan = request::shaped_plan(
+            query,
+            bounds,
+            profile,
+            features,
+            quad_bounds,
+            table_rows,
+            self.commitment_hash,
+        )?;
+        self.prepare_plan(plan.with_issuer_suite(policy.suite))
+    }
+
     fn prepare_plan(&self, plan: Plan) -> Result<Prepared, Error> {
         let plan = plan.with_commitment_hash(self.commitment_hash);
         let compiled = self.compiled(&plan)?;
@@ -263,6 +296,11 @@ impl Compiler {
         })
     }
     fn compiled(&self, plan: &Plan) -> Result<Arc<Compiled>, Error> {
+        if self.backend.is_some() && plan.issuer_suite().post_quantum() {
+            return Err(Error::Unsupported(
+                "post-quantum suite requires Noir".into(),
+            ));
+        }
         if self.backend.is_some() && plan.opening_profile().ecdsa_bounds().is_some() {
             return Err(Error::Unsupported("ecdsa-rdfc-2019 requires Noir".into()));
         }
@@ -464,6 +502,73 @@ impl Compiler {
         )
     }
 
+    /// Prove with the request's listed PQ issuers. Holder slots index the
+    /// private preimages, with slot zero as the default. Supply empty slices
+    /// when no presented credential requires holder binding.
+    pub fn prove_pq(
+        &self,
+        request: &Request,
+        credentials: &[PqCredential],
+        salt: [u8; 32],
+        holders: &[witness::HashHolderWitness],
+        holder_slots: &[u32],
+        now: impl Fn() -> u64,
+    ) -> Result<credential_pq::Presentation, Error> {
+        let policy = request.pq_policy()?;
+        let plan = self.holder_plan(request)?;
+        let compiled = self.checked_key(request, &plan)?;
+        freshness(request, now())?;
+        let opened = witness::pq::open(
+            &plan,
+            credentials,
+            salt,
+            witness::PqInput {
+                policy: &policy.envelope,
+                members: &policy.members,
+                holders,
+                holder_slots,
+            },
+        )?;
+        let mut vocabulary = Vec::new();
+        for c in credentials {
+            for quad in c.quads()? {
+                vocabulary.extend([quad.subject.into(), quad.predicate.into(), quad.object]);
+            }
+        }
+        let revealed_signatures = match request.signature_mode() {
+            request::SignatureMode::Hidden => vec![],
+            request::SignatureMode::Revealed => credential_pq::released_signatures(credentials)?,
+        };
+        self.prove_data(
+            request,
+            now,
+            ProvingData {
+                plan: &plan,
+                compiled: &compiled,
+                envelope: &opened.envelope,
+                cells: &opened.cells,
+                issuers: &opened.issuers,
+                vocabulary: &vocabulary,
+                input_commitment: opened.commitment,
+                revealed_signatures,
+            },
+            |trace, _, revealed, work| {
+                let input =
+                    witness::pq::render(&plan, &opened, trace, request.digest(), salt, revealed)?;
+                match &compiled.driver {
+                    Driver::Noir(driver) => {
+                        driver.prove(&input, work, "query").map_err(infrastructure)
+                    }
+                    #[cfg(feature = "provekit")]
+                    Driver::ProveKit(driver) => driver.prove(&input, work),
+                    Driver::Native(_) => Err(Error::Unsupported(
+                        "post-quantum suite requires Noir".into(),
+                    )),
+                }
+            },
+        )
+    }
+
     /// Prove a complete answer over listed P-256 credentials.
     pub fn prove_ecdsa(
         &self,
@@ -634,6 +739,21 @@ impl Compiler {
                     return Err(Error::Invalid("open issuer decision rejected".into()));
                 }
             }
+            Ok(())
+        })
+    }
+
+    /// Verify with the stored PQ suite and trust set. The ML-DSA signature
+    /// check and proof verification both precede challenge consumption.
+    pub fn verify_pq(
+        &self,
+        request: &Request,
+        presentation: &credential_pq::Presentation,
+        expected_audience: &Identifier,
+        store: &dyn ChallengeStore,
+        now: impl Fn() -> u64,
+    ) -> Result<Answer, Error> {
+        self.verify_data(request, presentation, expected_audience, store, now, || {
             Ok(())
         })
     }
@@ -863,7 +983,11 @@ mod tests {
         ] {
             let plan = lower(
                 query,
-                Bounds { credentials: 1, quads_per_credential: 4, rows_per_table: 4 },
+                Bounds {
+                    credentials: 1,
+                    quads_per_credential: 4,
+                    rows_per_table: 4,
+                },
             )
             .unwrap();
             let trace = interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();

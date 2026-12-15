@@ -60,6 +60,24 @@ pub struct PqTrustMember {
     pub key_word: Fr,
 }
 
+/// Listed issuer policy owned by the verifier. The shared envelope carries
+/// the optional holder and freshness rules. Its Schnorr trust set must be empty.
+#[derive(Clone, Debug)]
+pub struct PqPolicy {
+    pub suite: IssuerSuite,
+    pub members: Vec<PqTrustMember>,
+    pub envelope: PolicyInput,
+}
+
+impl PqPolicy {
+    pub(crate) fn inputs(&self) -> Result<crate::statement::EnvelopeInputs, Error> {
+        if !self.suite.post_quantum() {
+            return Err(Error::Invalid("credential suite mismatch".into()));
+        }
+        Ok(derive_policy(&self.envelope, &self.members)?.into())
+    }
+}
+
 impl PqCredential {
     pub fn hash_based(c: member_hbs::Credential, key: hbs::PublicKey) -> Self {
         Self {
@@ -231,6 +249,9 @@ pub fn derive_policy(
     if !input.trust_members.is_empty() {
         return Err(Error::Invalid("mixed issuer suite trust set".into()));
     }
+    if input.accepted_snapshots.is_some() || input.validity_time.is_some() {
+        return Err(Error::Unsupported("post-quantum status or validity".into()));
+    }
     let set: CanonicalSet = envelope_policy::canonical_set_root(&trust_set(members)?)?;
     if set.depth > ISSUER_DEPTH {
         return Err(Error::Capacity("issuer set depth".into()));
@@ -295,8 +316,11 @@ pub fn assemble_dataset(
     credential::assemble_dataset(&opened, &issuers, request_digest)
 }
 
+/// Hash-based presentations carry no disclosed signatures.
+pub type Presentation = crate::presentation::Presentation<ReleasedSignature>;
+
 /// One released ML-DSA-44 signature as presented beside the proof.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReleasedSignature {
     pub key: Box<[u8; member_mldsa::KEY_BYTES]>,
     pub message: Word,
@@ -309,6 +333,9 @@ pub struct ReleasedSignature {
 pub fn verify_released(
     signatures: &[ReleasedSignature],
 ) -> Result<crate::statement::RevealedInputs, Error> {
+    if signatures.len() > crate::capacity::MAX_CREDENTIALS as usize {
+        return Err(Error::Capacity("revealed credential count".into()));
+    }
     let mut messages = Vec::with_capacity(signatures.len());
     let mut keys = Vec::with_capacity(signatures.len());
     for s in signatures {

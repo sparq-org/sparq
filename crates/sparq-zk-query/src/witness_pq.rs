@@ -4,11 +4,11 @@ use super::{
     resource_opening, term_opening_with_capacity, Slots,
 };
 use crate::{
-    credential::{commit_messages, SuiteEncoder, CREATION_CAPACITY, METHOD_CAPACITY},
+    credential::{self, SuiteEncoder, CREATION_CAPACITY, METHOD_CAPACITY},
     credential_pq::{self, PqCredential, PqIssuer, PqTrustMember},
     envelope_policy::PolicyInput,
-    interp::{EncodeTerm, Trace, Word},
-    plan::{IssuerSuite, Plan},
+    interp::{Cell, CredentialCells, EncodeTerm, Trace, Word},
+    plan::{CommitmentHash, IssuerSuite, Plan},
     statement::EnvelopeInputs,
     Error,
 };
@@ -122,6 +122,93 @@ pub fn envelope_inputs(
     Ok(envelope)
 }
 
+/// Validate the same issuer scope and slot coverage as the Noir consumer.
+/// A valid preimage must open the key literal in the signed credential.
+fn holder_evidence(
+    credentials: &[PqCredential],
+    issuers: &[Cell],
+    envelope: &EnvelopeInputs,
+    input: &PqInput<'_>,
+    cap: usize,
+) -> Result<Vec<Value>, Error> {
+    use oxrdf::{Literal, NamedOrBlankNode, Term};
+    if input.holders.len() > cap || input.holder_slots.len() > credentials.len() {
+        return Err(Error::Capacity("envelope evidence slots".into()));
+    }
+    let keys = input
+        .holders
+        .iter()
+        .map(|h| credential_pq::holder_key(h.secret))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut used = vec![false; keys.len()];
+    for (i, (credential, issuer)) in credentials.iter().zip(issuers).enumerate() {
+        let slot = input.holder_slots.get(i).copied().unwrap_or(0) as usize;
+        let applies = envelope.holder_required
+            && (!envelope.holder_issuers_present
+                || envelope.holder_issuers[..envelope.holder_issuer_count as usize]
+                    .contains(&issuer.enc));
+        if !applies {
+            if slot != 0 {
+                return Err(Error::Invalid("unused holder slot".into()));
+            }
+            continue;
+        }
+        let key = keys
+            .get(slot)
+            .ok_or_else(|| Error::Invalid("holder evidence coverage".into()))?;
+        used[slot] = true;
+        let quads = credential.quads()?;
+        let node = |subject: &NamedOrBlankNode, predicate| {
+            credential::property(&quads, subject, predicate)?
+                .and_then(|term| NamedOrBlankNode::try_from(term).ok())
+                .ok_or_else(|| Error::Invalid("holder key node".into()))
+        };
+        let subject = node(
+            &credential::vc_subject(&quads)?,
+            "https://www.w3.org/2018/credentials#credentialSubject",
+        )?;
+        let method = node(
+            &subject,
+            "https://www.w3.org/2018/credentials#confidenceMethod",
+        )?;
+        let literal = Literal::new_simple_literal(sparq_merkle_suite::hbs::holder_multikey(*key));
+        let typed = quads.iter().any(|q| {
+            q.subject == method
+                && q.predicate == oxrdf::vocab::rdf::TYPE
+                && matches!(&q.object, Term::NamedNode(t)
+                    if t.as_str() == "https://w3id.org/security#Multikey")
+        });
+        let attested = credential::property(
+            &quads,
+            &method,
+            "https://w3id.org/security#publicKeyMultibase",
+        )?;
+        if !typed || attested != Some(literal.into()) {
+            return Err(Error::Invalid("holder key opening differs".into()));
+        }
+    }
+    let mut holders = vec![json!({"present": false, "key": "0", "secret": "0"}); cap];
+    for (i, key) in keys.iter().enumerate() {
+        if !used[i] || keys[..i].contains(key) {
+            return Err(Error::Invalid("unused or duplicate holder key".into()));
+        }
+        holders[i] = json!({"present": true, "key": field_to_hex(key),
+            "secret": field_to_hex(&input.holders[i].secret)});
+    }
+    Ok(holders)
+}
+
+/// Shared authorized opening for the standalone renderer and native driver.
+pub(crate) struct Opening {
+    pub credentials: Vec<PqCredential>,
+    pub cells: Vec<CredentialCells>,
+    pub issuers: Vec<Cell>,
+    pub envelope: EnvelopeInputs,
+    pub commitment: Word,
+    holders: Vec<Value>,
+    slots: Vec<u32>,
+}
+
 /// Render inputs for a canonical program generated for a post-quantum member.
 /// The ML-DSA-44 member releases its signed messages and key encodings; the
 /// caller presents the signatures from [`credential_pq::released_signatures`].
@@ -133,41 +220,94 @@ pub fn prover_toml_pq(
     salt: Word,
     input: PqInput<'_>,
 ) -> Result<String, Error> {
+    let opened = open(plan, credentials, salt, input)?;
+    let revealed = if plan.issuer_suite() == IssuerSuite::MlDsa44 {
+        Some(credential_pq::verify_released(
+            &credential_pq::released_signatures(credentials)?,
+        )?)
+    } else {
+        None
+    };
+    render(plan, &opened, trace, digest, salt, revealed.as_ref())
+}
+
+pub(crate) fn open(
+    plan: &Plan,
+    credentials: &[PqCredential],
+    salt: Word,
+    input: PqInput<'_>,
+) -> Result<Opening, Error> {
     let member = plan.issuer_suite();
+    if plan.commitment_hash() != CommitmentHash::Sha256
+        || plan.opening_profile().ecdsa_bounds().is_some()
+    {
+        return Err(Error::Unsupported("post-quantum opening profile".into()));
+    }
     if !member.post_quantum() || credentials.iter().any(|c| c.suite() != member) {
         return Err(Error::Invalid("credential suite mismatch".into()));
     }
     let envelope = envelope_inputs(input.policy, input.members)?;
     plan.envelope_features().check(&envelope)?;
-    let (credentials, _) = credential_pq::authorize(
+    plan.check_credential_counts(
+        &credentials
+            .iter()
+            .map(|c| c.count as usize)
+            .collect::<Vec<_>>(),
+    )?;
+    let (credentials, issuers) = credential_pq::authorize(
         credentials,
         input.members,
         envelope.issuer_root,
         envelope.issuer_depth,
     )?;
-    let cap = plan.capacity().credentials as usize;
-    if input.holders.len() > cap
-        || input
-            .holder_slots
-            .iter()
-            .any(|&s| s as usize >= input.holders.len().max(1))
-    {
-        return Err(Error::Capacity("envelope evidence slots".into()));
-    }
+    let holders = holder_evidence(
+        &credentials,
+        &issuers,
+        &envelope,
+        &input,
+        plan.capacity().credentials as usize,
+    )?;
     let cells = credentials
         .iter()
         .enumerate()
-        .map(|(i, c)| c.cells_with_profile(i as u32, plan.opening_profile()))
+        .map(|(i, c)| {
+            // authorize has already verified the complete credential and its path.
+            let quads = c.quads()?;
+            let metadata = c.metadata()?;
+            credential::check_profile(&quads, &metadata, plan.opening_profile())?;
+            if envelope.freshness_required
+                && sparq_merkle_suite::metadata::timestamp(metadata.created.as_ref())
+                    .is_none_or(|created| created < envelope.earliest_created as i64)
+            {
+                return Err(Error::Invalid("credential freshness".into()));
+            }
+            credential::open_cells(quads, i as u32)
+        })
         .collect::<Result<Vec<_>, _>>()?;
-    plan.check_credential_counts(&cells.iter().map(|c| c.quads.len()).collect::<Vec<_>>())?;
-    let messages = credential_pq::messages(&credentials)?;
-    let input_commitment = commit_messages(&messages, salt);
-    let revealed = match member {
-        IssuerSuite::MlDsa44 => Some(credential_pq::verify_released(
-            &credential_pq::released_signatures(&credentials)?,
-        )?),
-        _ => None,
-    };
+    let commitment = plan
+        .commitment_hash()
+        .commit(&credential_pq::messages(&credentials)?, salt)?;
+    Ok(Opening {
+        credentials,
+        cells,
+        issuers,
+        envelope,
+        commitment,
+        holders,
+        slots: input.holder_slots.to_vec(),
+    })
+}
+
+pub(crate) fn render(
+    plan: &Plan,
+    opening: &Opening,
+    trace: &Trace,
+    digest: Word,
+    salt: Word,
+    revealed: Option<&crate::statement::RevealedInputs>,
+) -> Result<String, Error> {
+    let credentials = &opening.credentials;
+    let member = plan.issuer_suite();
     let object = plan.opening_profile().limits().object as usize;
     let mut raw = vec![];
     let mut proofs = vec![];
@@ -180,7 +320,7 @@ pub fn prover_toml_pq(
         });
     }
     let mut literals = Vec::new();
-    for credential in &credentials {
+    for credential in credentials {
         for quad in credential.quads()? {
             if let oxrdf::Term::Literal(_) = &quad.object {
                 literals.push((SuiteEncoder.encode(&quad.object)?, quad.object));
@@ -192,30 +332,24 @@ pub fn prover_toml_pq(
         trace,
         digest,
         salt,
-        &envelope,
+        &opening.envelope,
         Slots {
-            cells: &cells,
-            input_commitment,
-            revealed: revealed.as_ref(),
+            cells: &opening.cells,
+            input_commitment: opening.commitment,
+            revealed,
             canonical_envelope: true,
             raw,
             proofs,
             literals: literals.clone(),
         },
     )?;
-    let mut holders = vec![json!({"present": false, "key": "0", "secret": "0"}); cap];
-    for (i, holder) in input.holders.iter().enumerate() {
-        let key = credential_pq::holder_key(holder.secret)?;
-        holders[i] = json!({"present": true, "key": field_to_hex(&key),
-            "secret": field_to_hex(&holder.secret)});
-    }
     out.push_str(&format!(
         "holder_evidence = {}\n",
-        json_toml(&Value::Array(holders))
+        json_toml(&Value::Array(opening.holders.clone()))
     ));
     for (i, n) in plan.credential_quad_capacities().into_iter().enumerate() {
         let evidence = crate::witness::CredentialEvidence {
-            holder_slot: input.holder_slots.get(i).copied().unwrap_or(0),
+            holder_slot: opening.slots.get(i).copied().unwrap_or(0),
             statuses: vec![],
         };
         out.push_str(&format!(

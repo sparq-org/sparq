@@ -105,8 +105,8 @@ pub fn lms_root<let W: u32, let MD: u32, let CD: u32, let P: u32, let H: u32>(
     message: Field,
 ) -> Field {
     std::static_assert((H > 0) & (H <= 24), "tree height");
-    // q < 2^H, and its bits select the path directions.
-    let q_bits: [bool; H] = (sig.q as Field).to_le_bits();
+    assert(sig.q < (1 << H), "hash-based leaf index");
+    let q_bits: [bool; 32] = (sig.q as Field).to_le_bits();
     let q = sig.q as Field;
     let digest = Poseidon2::hash([tweak(id, q, 0, 0, D_MESG), sig.c, message], 3);
     let a = digits::<W, MD, CD, P>(digest);
@@ -203,11 +203,13 @@ fn rejects_another_key_identifier() {
     let pk = HbsPublicKey { id: v::SUITE_KEY.id + 1, root: v::SUITE_KEY.root };
     suite_verify(pk, v::suite_signature_0(), v::SUITE_MESSAGE_0);
 }
-#[test(should_fail)]
+#[test(should_fail_with = "hash-based leaf index")]
 fn rejects_a_leaf_index_beyond_the_tree() {
+    // Isolate the range check. Comparing the root with SMALL_KEY would
+    // independently reject a change to q, which is also in the hash tweaks.
     let mut sig = v::small_signature_5();
     sig.q = 13;
-    lms_verify::<4, 64, 3, 67, 3>(v::SMALL_KEY, sig, v::SMALL_MESSAGE_5);
+    let _root = lms_root::<4, 64, 3, 67, 3>(v::SMALL_KEY.id, sig, v::SMALL_MESSAGE_5);
 }
 #[test]
 fn checksum_digits_of_zero() {

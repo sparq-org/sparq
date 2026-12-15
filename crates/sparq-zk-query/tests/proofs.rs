@@ -2939,3 +2939,154 @@ fn independent_ask_proofs_and_witness_controls() {
     backend::check_ask();
     support::complete(gate);
 }
+
+fn pq_request_round_trip(suite: sparq_zk_query::plan::IssuerSuite) {
+    use sparq_merkle_suite::{hbs, mldsa, Fr};
+    use sparq_zk_query::{
+        credential_pq::{PqCredential, PqPolicy},
+        plan::IssuerSuite,
+    };
+    let query = "ASK { <urn:a> <urn:p> <urn:b> }";
+    let bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 4,
+        rows_per_table: 2,
+    };
+    let document = authenticated::canonical_sign("<urn:a> <urn:p> <urn:b> .", 0)
+        .credential
+        .document;
+    let config = format!("_:proof <https://w3id.org/security#cryptosuite> \"{}\" .\n_:proof <https://w3id.org/security#verificationMethod> <urn:method> .\n", suite.name());
+    let salt = Fr::from(101u64);
+    let credential = match suite {
+        IssuerSuite::HashBased => {
+            let mut signer = sparq_zk::hbs::SecretKey::generate(
+                sparq_zk::hbs::Params::SUITE,
+                Fr::from(19u64),
+                17,
+                0,
+                |_, _, _| Ok(()),
+            )
+            .unwrap();
+            PqCredential::hash_based(
+                hbs::issue(&document, &config, &mut signer, salt).unwrap(),
+                signer.public_key(),
+            )
+        }
+        IssuerSuite::MlDsa44 => {
+            let signer = mldsa::signing_key([23; 32]);
+            PqCredential::ml_dsa(
+                mldsa::issue(&document, &config, &signer, salt).unwrap(),
+                mldsa::public_key(&signer),
+            )
+        }
+        IssuerSuite::Schnorr => unreachable!(),
+    };
+    let policy = PqPolicy {
+        suite,
+        members: vec![credential.trust_member().unwrap()],
+        envelope: PolicyInput::default(),
+    };
+    let work = tempfile::tempdir().unwrap();
+    let zk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
+    let compiler = Compiler::new(work.path(), zk)
+        .unwrap()
+        .with_crs_path(std::env::temp_dir().join("sparq_noir_query_crs"));
+    let profile = OpeningProfile::Solid;
+    let prepared = compiler
+        .prepare_pq(query, bounds, &policy, None, profile, None)
+        .unwrap();
+    let mut buckets = BucketPolicy::default();
+    buckets.allow_plan(&prepared.plan);
+    let compiler = compiler.with_bucket_policy(buckets);
+    let base = stored(&prepared, query, 7, "urn:verifier", None);
+    let spec = stored_for_suite(&base, &format!("urn:sparq:cryptosuite:{}", suite.name()));
+    let make = |spec, policy| {
+        Request::new_pq(
+            spec,
+            bounds,
+            prepared.verification_key.clone(),
+            policy,
+            None,
+            profile,
+            None,
+        )
+    };
+    assert!(make(authenticated_stored(&base), policy.clone()).is_err());
+    let request = make(spec.clone(), policy.clone()).unwrap();
+    // The request materializes the implicit uniform quad bounds.
+    let rebuilt = request.plan().unwrap();
+    assert_eq!(rebuilt.canonical_bytes(), prepared.plan.canonical_bytes());
+    assert_eq!(rebuilt.credential_quad_bounds(), prepared.plan.credential_quad_bounds());
+    assert_eq!(request.issuer_suite(), suite);
+    assert!(request.canonical_rdf().contains("issuerSuite"));
+    let opposite = if suite == IssuerSuite::HashBased {
+        SignatureMode::Revealed
+    } else {
+        SignatureMode::Hidden
+    };
+    assert!(request.clone().with_signature_mode(opposite).is_err());
+    let presentation = compiler
+        .prove_pq(&request, &[credential], [3; 32], &[], &[], || NOW)
+        .unwrap();
+    assert_eq!(presentation.result, Answer::Ask(true));
+    let store = Store::default();
+    let verify = |r: &Request, p: &_| {
+        compiler.verify_pq(r, p, &id("urn:verifier"), &store, || NOW)
+    };
+    let mut changed = presentation.clone();
+    if suite == IssuerSuite::HashBased {
+        assert!(changed.revealed_signatures.is_empty());
+        // There is no released key. Substitute a different verifier-owned key
+        // and rebind the request digest so only the proof can reject it.
+        let mut other = policy;
+        other.members[0].key_word += Fr::from(1u64);
+        let request = make(spec, other).unwrap();
+        assert_ne!(request.digest(), presentation.request_digest);
+        changed.request_digest = request.digest();
+        assert_eq!(
+            verify(&request, &changed),
+            Err(Error::Invalid("query proof".into()))
+        );
+    } else {
+        assert_eq!(changed.revealed_signatures.len(), 1);
+        changed.revealed_signatures[0].message[31] ^= 1;
+        let invalid = Err(Error::Invalid("revealed credential signature".into()));
+        assert_eq!(verify(&request, &changed), invalid);
+        changed = presentation.clone();
+        changed.revealed_signatures[0].signature[0] ^= 1;
+        assert_eq!(verify(&request, &changed), invalid);
+        changed = presentation.clone();
+        changed.revealed_signatures[0].key[0] ^= 1;
+        assert_eq!(
+            verify(&request, &changed),
+            Err(Error::Invalid("revealed issuer key is untrusted".into()))
+        );
+        changed.revealed_signatures.clear();
+        assert_eq!(
+            verify(&request, &changed),
+            Err(Error::Invalid("query proof".into()))
+        );
+    }
+    assert_eq!(verify(&request, &presentation).unwrap(), Answer::Ask(true));
+    assert!(verify(&request, &presentation).is_err());
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn pq_hash_based_request_round_trip() {
+    let Some(gate) = support::gate("pq_hash_based_request_round_trip", &["nargo", "bb"]) else {
+        return;
+    };
+    pq_request_round_trip(sparq_zk_query::plan::IssuerSuite::HashBased);
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn pq_ml_dsa_request_round_trip() {
+    let Some(gate) = support::gate("pq_ml_dsa_request_round_trip", &["nargo", "bb"]) else {
+        return;
+    };
+    pq_request_round_trip(sparq_zk_query::plan::IssuerSuite::MlDsa44);
+    support::complete(gate);
+}

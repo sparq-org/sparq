@@ -25,20 +25,17 @@
 //!
 //! # State (SECURITY-critical)
 //! Every leaf is a ONE-TIME key: signing two different messages with the same
-//! leaf reveals enough chain values to forge. The signer keeps a monotonic
-//! next-leaf counter, advances it before it releases a signature, and refuses
-//! any leaf at or below the counter ([`HbsError::LeafReused`]). An issuer must
-//! persist the counter durably (SP 800-208 expects a hardware module) before
-//! releasing each signature, and must never restore an older state.
+//! leaf exposes chain values. Every signing path calls the issuer's durable
+//! compare-and-swap hook before computing a signature. See [`SecretKey::generate`]
+//! for the required persistence and rollback protection.
 //!
 //! # Partially populated keys
 //! [`SecretKey::generate`] builds `2^populated` one-time keys in the leftmost
 //! subtree. With `populated < height` the remaining subtrees are represented by
 //! pseudorandom subtree roots with no one-time keys beneath them, so the key
 //! signs at most `2^populated` messages while verification uses the full
-//! height-`h` path. The verifier sees an ordinary height-`h` tree. This keeps
-//! test and measurement key generation fast; a production issuer populates all
-//! `2^h` leaves.
+//! height-`h` path. The signer caps `populated` at 16, so a height-20
+//! suite key signs at most 65,536 messages.
 //!
 //! Research grade and externally unaudited.
 
@@ -79,6 +76,8 @@ pub enum HbsError {
     LeafReused,
     /// Every populated one-time key has been used.
     Exhausted,
+    /// The counter store could not durably reserve the requested leaves.
+    Persistence,
 }
 
 impl std::fmt::Display for HbsError {
@@ -87,6 +86,7 @@ impl std::fmt::Display for HbsError {
             Self::Parameters => "unsupported hash-based signature parameters",
             Self::LeafReused => "one-time signing key already used",
             Self::Exhausted => "hash-based signing key exhausted",
+            Self::Persistence => "hash-based counter reservation failed",
         })
     }
 }
@@ -260,6 +260,7 @@ pub struct SecretKey {
     /// Pseudorandom sibling roots above the populated subtree, bottom first.
     fillers: Vec<Fr>,
     next: u32,
+    reserve: Box<dyn FnMut(u128, u32, u32) -> Result<(), HbsError> + Send>,
 }
 
 impl Drop for SecretKey {
@@ -281,21 +282,37 @@ impl std::fmt::Debug for SecretKey {
 impl SecretKey {
     /// Generate a key with `2^populated` one-time keys and a fresh counter.
     /// The seed must be secret and uniformly random; `id` must be unique per key.
-    pub fn generate(params: Params, seed: Fr, id: u128, populated: u32) -> Result<Self, HbsError> {
-        Self::restore(params, seed, id, populated, 0)
+    /// At most `min(height, 16)` levels can be populated.
+    ///
+    /// Provision a rollback-protected counter at zero exactly once per fresh
+    /// identifier. All signers for this key must share it. The callback
+    /// `reserve(id, expected, next)` must atomically compare the stored counter
+    /// with `expected` and durably advance it to `next` before returning success.
+    /// Return [`HbsError::LeafReused`] on mismatch and [`HbsError::Persistence`]
+    /// on missing state or uncertain writes. Never reset or recreate lost state.
+    /// A crash after reservation burns the reserved leaves.
+    pub fn generate(
+        params: Params,
+        seed: Fr,
+        id: u128,
+        populated: u32,
+        reserve: impl FnMut(u128, u32, u32) -> Result<(), HbsError> + Send + 'static,
+    ) -> Result<Self, HbsError> {
+        Self::restore(params, seed, id, populated, 0, reserve)
     }
 
-    /// Rebuild a key at a persisted counter. Restoring an older counter than
-    /// the last one persisted reuses one-time keys and breaks the scheme.
+    /// Rebuild at the last persisted counter using the same parameters and
+    /// store as [`Self::generate`]. A stale snapshot fails its first reservation.
     pub fn restore(
         params: Params,
         seed: Fr,
         id: u128,
         populated: u32,
         next: u32,
+        reserve: impl FnMut(u128, u32, u32) -> Result<(), HbsError> + Send + 'static,
     ) -> Result<Self, HbsError> {
         let params = params.check()?;
-        if populated > params.height || populated > 16 {
+        if populated > params.height || populated > 16 || next > 1 << populated {
             return Err(HbsError::Parameters);
         }
         let leaves = 1usize << populated;
@@ -336,6 +353,7 @@ impl SecretKey {
             nodes,
             fillers,
             next,
+            reserve: Box::new(reserve),
         })
     }
 
@@ -343,7 +361,7 @@ impl SecretKey {
         self.public
     }
 
-    /// The next unused leaf. Persist it before releasing any signature.
+    /// Local view of the next leaf, checked against the store at signing.
     pub fn next_leaf(&self) -> u32 {
         self.next
     }
@@ -366,6 +384,7 @@ impl SecretKey {
         if q >= 1u32 << self.populated {
             return Err(HbsError::Exhausted);
         }
+        (self.reserve)(self.public.id, self.next, q + 1)?;
         self.next = q + 1;
         let params = self.public.params;
         let id = self.public.id;
@@ -431,6 +450,7 @@ mod tests {
             Fr::from(77u64),
             0x0123_4567_89ab_cdef_u128,
             populated,
+            |_, _, _| Ok(()),
         )
         .unwrap()
     }
@@ -443,8 +463,15 @@ mod tests {
             (262, 132, 67, 34)
         );
         assert_eq!(Params::SUITE.checksum_digits(), 5);
-        assert!(SecretKey::generate(Params { w: 3, height: 4 }, Fr::from(1u64), 1, 1).is_err());
-        assert!(SecretKey::generate(SMALL, Fr::from(1u64), 1, 4).is_err());
+        assert!(SecretKey::generate(
+            Params { w: 3, height: 4 },
+            Fr::from(1u64),
+            1,
+            1,
+            |_, _, _| Ok(())
+        )
+        .is_err());
+        assert!(SecretKey::generate(SMALL, Fr::from(1u64), 1, 4, |_, _, _| Ok(())).is_err());
     }
 
     #[test]
@@ -499,14 +526,40 @@ mod tests {
         );
         assert_eq!(sk.next_leaf(), 6);
         assert_eq!(sk.remaining(), 2);
-        // A restored signer resumes at the persisted counter.
-        let mut restored =
-            SecretKey::restore(SMALL, Fr::from(77u64), 0x0123_4567_89ab_cdef_u128, 3, 6).unwrap();
+    }
+
+    #[test]
+    fn stale_or_failed_reservations_cannot_release_signatures() {
+        use std::sync::{
+            atomic::{AtomicU32, Ordering},
+            Arc,
+        };
+        let counter = Arc::new(AtomicU32::new(0));
+        let reserve = {
+            let counter = Arc::clone(&counter);
+            move |id, expected, next| {
+                assert_eq!(id, 7);
+                counter
+                    .compare_exchange(expected, next, Ordering::SeqCst, Ordering::SeqCst)
+                    .map(|_| ())
+                    .map_err(|_| HbsError::LeafReused)
+            }
+        };
+        let seed = Fr::from(77u64);
+        let message = Fr::from(9u64);
+        let mut sk = SecretKey::generate(SMALL, seed, 7, 2, reserve.clone()).unwrap();
+        assert_eq!(sk.sign_with_leaf(1, &message).unwrap().q, 1);
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
+        let mut stale = SecretKey::restore(SMALL, seed, 7, 2, 0, reserve.clone()).unwrap();
+        assert_eq!(stale.sign(&message), Err(HbsError::LeafReused));
+        let mut restored = SecretKey::restore(SMALL, seed, 7, 2, 2, reserve).unwrap();
         assert_eq!(restored.public_key(), sk.public_key());
-        assert_eq!(
-            restored.sign_with_leaf(5, &Fr::from(9u64)),
-            Err(HbsError::LeafReused)
-        );
+        assert_eq!(restored.sign(&message).unwrap().q, 2);
+        assert_eq!(sk.sign(&message), Err(HbsError::LeafReused));
+        let mut offline =
+            SecretKey::restore(SMALL, seed, 7, 2, 3, |_, _, _| Err(HbsError::Persistence)).unwrap();
+        assert_eq!(offline.sign(&message), Err(HbsError::Persistence));
+        assert_eq!(offline.next_leaf(), 3);
     }
 
     #[test]

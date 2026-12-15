@@ -103,14 +103,21 @@ member or its keys.
 * `hbs::issue(document, proof_config, &mut sparq_zk::hbs::SecretKey, salt)`
   (`lms-poseidon2-merkle-2026`) signs with a stateful LMS-shaped hash-based
   signature over Poseidon2 (`sparq_zk::hbs`: Winternitz one-time keys under a
-  Merkle tree, parameter set `Params::SUITE`). The key is one-time per leaf:
-  `SecretKey::sign` advances a monotonic counter before releasing a signature
-  and `sign_with_leaf` refuses a used leaf (`HbsError::LeafReused`). Persist
-  `next_leaf()` durably before releasing each credential and never restore an
-  older state (`SecretKey::restore`). `SecretKey::generate(.., populated)`
-  builds only `2^populated` one-time keys; tests and measurements use small
-  values, a production issuer populates the full tree. `hbs::verify`,
-  `hbs::message`, `hbs::key_word` and `hbs::multikey` mirror the Schnorr API.
+  Merkle tree, parameter set `Params::SUITE`). The key is one-time per leaf.
+  `SecretKey::generate(params, seed, id, populated, reserve)` and
+  `SecretKey::restore(.., next, reserve)` take a mandatory counter hook
+  `reserve(id, expected, next)`: every signing call invokes it before computing
+  a signature, and it must atomically compare the issuer's durable,
+  rollback-protected counter with `expected` and advance it to `next`
+  (`HbsError::LeafReused` on mismatch, `HbsError::Persistence` on missing state
+  or an uncertain write). A restore from a stale snapshot therefore fails its
+  first reservation instead of reusing a leaf; a crash after a reservation
+  burns the reserved leaves. An always-`Ok` hook is for tests only.
+  `sign_with_leaf` also refuses a leaf at or below the local counter.
+  `populated` builds `2^populated` one-time keys and is capped at 16, so a
+  `Params::SUITE` key (height 20) signs at most 65,536 messages; the remaining
+  subtrees are pseudorandom roots. `hbs::verify`, `hbs::message`,
+  `hbs::key_word` and `hbs::multikey` mirror the Schnorr API.
 * `mldsa::issue(document, proof_config, &mldsa::SigningKey, salt)`
   (`mldsa44-poseidon2-merkle-2026`) signs the 64-byte `signing_input(message)`
   with deterministic ML-DSA-44. `mldsa::signing_key(seed)` derives a key;

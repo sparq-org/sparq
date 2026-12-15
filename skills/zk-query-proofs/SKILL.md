@@ -545,6 +545,24 @@ refused with these members; holder binding is a hash-preimage key.
   signed message and key encoding, and the verifier calls
   `credential_pq::verify_released(&released_signatures)` before accepting.
   Released messages recur across presentations of one credential and link them.
+* Public request path: `credential_pq::PqPolicy { suite, members, envelope }`
+  is the verifier's suite, listed trust set and optional holder or freshness
+  rules (its Schnorr `trust_members` must be empty; status and validity are
+  refused). `Compiler::prepare_pq(query, bounds, &policy, quad_bounds, profile,
+  table_rows)` prepares the key; `Request::new_pq(stored, bounds, key, policy,
+  ..)` stores the suite and trust set, requires the accepted suite
+  `urn:sparq:cryptosuite:<IssuerSuite::name>`, adds `issuerSuite` to the
+  canonical request parameters and fixes the signature mode
+  (`with_signature_mode` to the other mode is refused). `Request::plan()`
+  rebuilds the plan with the stored suite; `Request::issuer_suite()` reads it.
+  `Compiler::prove_pq(&request, &credentials, salt, holders, holder_slots, now)`
+  returns a `credential_pq::Presentation`; `Compiler::verify_pq(&request,
+  &presentation, audience, store, now)` checks, before proof verification and
+  challenge consumption, that each released ML-DSA key is in the stored trust
+  set and that `verify_released` accepts the released message
+  (`Request::revealed_inputs_pq`); hash-based presentations must carry no
+  released signatures. A request without a post-quantum policy keeps the
+  default member and its unchanged plan bytes and canonical request.
 
 Not established: zero knowledge of the whole ProveKit proof, a current
 cryptanalysis of Poseidon2 at these parameters, and simulation extractability
