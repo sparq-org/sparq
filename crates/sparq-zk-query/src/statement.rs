@@ -72,7 +72,13 @@ impl RevealedInputs {
             }
             let key = sparq_merkle_suite::metadata::key_cell(&signature.key)
                 .map_err(|e| Error::Invalid(e.to_string()))?;
-            crate::credential::push_distinct_message(&mut messages, signature.message)?;
+            // An exact repeat already suffices to refuse. Different messages
+            // can open the same content, so both circuits also check C5 on
+            // the private openings bound to these ordered public inputs.
+            if messages.contains(&signature.message) {
+                return Err(Error::DuplicateCredential);
+            }
+            messages.push(signature.message);
             keys.push(field_to_be_bytes_32(&key.enc));
         }
         Ok(Self { messages, keys })
@@ -678,7 +684,10 @@ mod literal_tests {
 
     #[test]
     fn noir_issuer_vocabulary_matches_the_suite() {
-        use crate::{credential::{VERIFIED_ISSUER, VERIFIED_ISSUERS}, interp::EncodeTerm};
+        use crate::{
+            credential::{VERIFIED_ISSUER, VERIFIED_ISSUERS},
+            interp::EncodeTerm,
+        };
         let source = include_str!("../../../zk/noir-query/core/src/ops_core_suite.nr");
         for (iri, constant) in [
             (VERIFIED_ISSUER, "VERIFIED_ISSUER_ENCODING"),
@@ -693,7 +702,10 @@ mod literal_tests {
                 .split_once(';')
                 .unwrap()
                 .0;
-            assert_eq!(field(expected).unwrap(), field_from_hex_str_strict(literal).unwrap());
+            assert_eq!(
+                field(expected).unwrap(),
+                field_from_hex_str_strict(literal).unwrap()
+            );
         }
     }
 

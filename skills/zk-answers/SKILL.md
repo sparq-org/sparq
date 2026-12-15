@@ -144,8 +144,10 @@ evidence hooks on the trait alone do not implement the protocol checks.
   `Key::P256Rdfc` entries as full disclosure and the V5 guest. The lender example
   signs the complete RDFC document and proof configuration. Revealed mode
   publishes both unsalted hashes, the key and the signature.
-  Keep credentials in presentation order for both profiles. Repeating a
-  signed message yields `Rejection::Credential`.
+  Keep credentials in presentation order. Each root needs an issuer IRI and
+  at least one `cred:credentialSubject`. Omit `vcq:verifiedIssuer` throughout.
+  Repeating the issuer IRI and canonical document yields `Rejection::Credential`
+  even with a fresh Merkle salt or a different ECDSA proof creation time.
 - `SelectiveDisclosure` reads `Wallet::selective`. Use `sd::issue` with a P-256 key
   and pin its compressed SEC1 public key as `Key::P256`. Keep the base proof private. For
   each base proof, present at most one view. The holder and verifier check the

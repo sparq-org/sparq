@@ -368,7 +368,15 @@ impl Compiler {
         freshness(request, now())?;
         evidence.check_slots(&plan, credentials)?;
         let revealed_signatures = request.disclosed_signatures(credentials)?;
-        let messages = crate::credential::messages_for_plan(&plan, credentials)?;
+        let messages = match request.signature_mode() {
+            request::SignatureMode::Hidden => {
+                crate::credential::messages_for_plan(&plan, credentials)?
+            }
+            // disclosed_signatures already checked the bound and credential identities.
+            request::SignatureMode::Revealed => {
+                revealed_signatures.iter().map(|s| s.message).collect()
+            }
+        };
         let authorized;
         let (credentials, issuers) = if let Some(policy) = request.envelope_policy() {
             let (with_paths, issuers) = witness::authorize(credentials, policy, &envelope)?;
@@ -796,7 +804,7 @@ mod tests {
         use crate::envelope_policy::{PolicyInput, TrustMember};
         use oxrdf::NamedNode;
         let key = sparq_zk::sig::SecretKey::from_seed(19);
-        let source = "<urn:credential> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:credential> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n<urn:s> <urn:p> <urn:o> .\n";
+        let source = "<urn:credential> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:credential> <https://www.w3.org/2018/credentials#credentialSubject> <urn:subject> .\n<urn:credential> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n<urn:s> <urn:p> <urn:o> .\n";
         let config = "_:p <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n_:p <https://w3id.org/security#verificationMethod> <urn:method> .\n";
         let data = [Credential {
             credential: sparq_merkle_suite::poseidon::issue(
@@ -828,7 +836,11 @@ mod tests {
         ] {
             let plan = lower(
                 query,
-                Bounds { credentials: 1, quads_per_credential: 4, rows_per_table: 4 },
+                Bounds {
+                    credentials: 1,
+                    quads_per_credential: 4,
+                    rows_per_table: 5,
+                },
             )
             .unwrap();
             let trace = interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();

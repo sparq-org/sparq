@@ -121,6 +121,7 @@ pub(crate) fn dataset(
     c.range(hidden, 1);
     c.constrain(public.revealed[0], c.and_not(count, hidden));
     let mut messages = Vec::new();
+    let mut identities = Vec::new();
     let mut used = Vec::new();
     let mut dataset = Vec::new();
     let limits = plan.opening_profile().limits();
@@ -169,6 +170,7 @@ pub(crate) fn dataset(
         let mut leaves = vec![];
         let mut flags = vec![];
         let mut previous = None;
+        let mut content = c.hash(&[c.constant(suite::CONTENT_DOMAIN), qcount]);
         let mut quads = Vec::new();
         let assertion = term::iri(VERIFIED_ISSUER);
         for j in 0..n {
@@ -197,6 +199,9 @@ pub(crate) fn dataset(
                 c.implies(live, c.field_lt(prior, hash), c.one());
             }
             previous = Some(hash);
+            // MRK-35 uses the strictly ordered hashes before leaf salting.
+            // Omit inactive rows even when two slot capacities differ.
+            content = c.select(live, c.hash(&[content, hash]), content);
             let leaf_salt = c.hash(&[c.constant(suite::SALT_DOMAIN), salt, c.constant(j)]);
             leaves.push(c.mul(
                 live,
@@ -286,6 +291,19 @@ pub(crate) fn dataset(
             Some(vc),
             active,
         );
+        // C4 requires at least one subject, independently of holder binding.
+        // Unlike issuer, credentialSubject can have several values.
+        let predicate = term::fixed(
+            c,
+            &term::iri("https://www.w3.org/2018/credentials#credentialSubject"),
+        );
+        let subjects = c.sum(quads.iter().map(|q| {
+            c.mul(
+                q.active,
+                c.mul(same(c, q.cells[0], subject), same(c, q.cells[1], predicate)),
+            )
+        }));
+        c.constrain(c.not(c.is(subjects, 0)), active);
         let (issuer, hits) = property_hits(
             c,
             &quads,
@@ -304,6 +322,7 @@ pub(crate) fn dataset(
                 .zip(hits)
                 .map(|(q, hit)| c.mul(hit, q.object_enc)),
         );
+        identities.push((issuer_enc, content));
         let leaf = c.hash(&[
             c.constant(0x5643515f454b4559u64),
             issuer_enc,
@@ -353,7 +372,7 @@ pub(crate) fn dataset(
         });
     }
     c.section.set("credential distinctness");
-    crypto::distinct_messages(c, &messages, &used);
+    crypto::distinct_credentials(c, &identities, &used);
     c.section.set("commitment");
     let salt = input.map_or([0; 32], |x| x.salt);
     match plan.commitment_hash() {

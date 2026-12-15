@@ -2,7 +2,7 @@
 //! Inputs start at the canonical RDF boundary, after context processing.
 use crate::{
     capacity::EcdsaBounds,
-    credential::{cell, commit_messages, push_distinct_message, SuiteEncoder},
+    credential::{cell, commit_messages, CredentialIdentities, SuiteEncoder},
     envelope_policy::{canonical_set_membership, trust_leaf},
     interp::{Cell, CredentialCells, EncodeTerm, Word},
     request::{Request, SignatureMode},
@@ -69,6 +69,9 @@ impl RevealedSignature {
         di::verify_p256(&key, &self.hash_data, &self.signature).map_err(|_| invalid())?;
         Ok(key)
     }
+    fn content(&self) -> Word {
+        self.hash_data[32..].try_into().expect("document SHA-256")
+    }
     fn message(&self) -> Word {
         suite::field_bytes(suite::hash_bytes(
             u64::from_be_bytes(*b"RDFCMSG1"),
@@ -93,9 +96,15 @@ fn verify_disclosures(signatures: &[RevealedSignature]) -> Result<RevealedInputs
         messages: vec![],
         keys: vec![],
     };
+    // Identical canonical documents necessarily contain the same unique
+    // issuer. The proof binds this public half of hashData to the opening.
+    let mut documents = std::collections::BTreeSet::new();
     for s in signatures {
         let key = s.verify()?;
-        push_distinct_message(&mut inputs.messages, s.message())?;
+        if !documents.insert(s.content()) {
+            return Err(Error::DuplicateCredential);
+        }
+        inputs.messages.push(s.message());
         inputs.keys.push(suite::field_bytes(key_word(&key)));
     }
     Ok(inputs)
@@ -145,7 +154,7 @@ pub(crate) struct Opening<'a> {
     pub quads: Vec<Quad>,
     pub method: Term,
     pub created: Option<Term>,
-    pub issuer: Cell,
+    pub issuer: NamedNode,
     pub index: u32,
     pub siblings: Vec<Word>,
     pub disclosure: RevealedSignature,
@@ -201,7 +210,6 @@ impl Credential {
         let issuer = crate::credential::credential_issuer(&quads)?;
         let leaf = trust_leaf(&issuer, &method, key_word(&key))?;
         let (_, index, siblings) = canonical_set_membership(leaves, leaf)?;
-        let issuer = SuiteEncoder.encode(&issuer.into())?;
         Ok(Opening {
             credential: self,
             quads,
@@ -238,6 +246,7 @@ pub(crate) fn open<'a>(
     if credentials.len() > plan.bounds().credentials as usize {
         return Err(Error::Capacity("credential dataset".into()));
     }
+    let mut seen = CredentialIdentities::default();
     let mut messages = Vec::with_capacity(credentials.len());
     let mut dataset = Dataset {
         openings: vec![],
@@ -252,7 +261,8 @@ pub(crate) fn open<'a>(
         if opening.quads.len() > bounds[slot] as usize {
             return Err(Error::Capacity("per-credential quad count".into()));
         }
-        push_distinct_message(&mut messages, opening.disclosure.message())?;
+        seen.insert(opening.issuer.clone(), opening.disclosure.content())?;
+        messages.push(opening.disclosure.message());
         let mut quads = vec![];
         for q in &opening.quads {
             let [s, p, o, _] =
@@ -264,7 +274,9 @@ pub(crate) fn open<'a>(
                 q.object.clone(),
             ]);
         }
-        dataset.issuers.push(opening.issuer);
+        dataset
+            .issuers
+            .push(SuiteEncoder.encode(&opening.issuer.clone().into())?);
         dataset.cells.push(CredentialCells { quads });
         dataset.openings.push(opening);
     }

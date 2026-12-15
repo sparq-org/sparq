@@ -77,8 +77,12 @@ cover portable planning, canonical envelope policy, [issuer policy](references/q
 (`IssuerPolicy::Listed` by default, `TrustList` or `Open`), verifier-selected capacities,
 private holder/status evidence, indexed core SCAN hints and native proof lifecycle.
 Use `evidence.check_slots(&plan, &credentials)?` to check the envelope counts before proving.
-Present credentials in holder order with pairwise distinct signed messages.
-Both compilers and the revealed-signature verifier return `Error::DuplicateCredential` for a repeated message.
+Present credentials in holder order. Use a default graph with one VerifiableCredential
+root, one issuer IRI on that root and at least one `cred:credentialSubject` on it.
+Omit `vcq:verifiedIssuer` everywhere. Both compilers return `Error::DuplicateCredential`
+for equal issuer IRIs and canonical quads, regardless of salt or signing key.
+Both signature modes enforce this in the proof. Verifying revealed Merkle signatures
+alone cannot detect reissuance with a different salt.
 Equality compares compatible values, including promoted numbers. Well-typed literals
 from disjoint supported families compare false, including a language string against
 a plain string or number. For two distinct literal terms, an ill-typed literal or
@@ -352,7 +356,10 @@ answer and consumes the original challenge last. Toolchain pins and verifier
 target are independent of the cache location.
 
 For W3C `ecdsa-rdfc-2019` use the research-grade, externally unaudited Rust Noir
-profile with listed bearer issuers. Pass `OpeningProfile::EcdsaRdfc2019(bytes)`
+profile with listed bearer issuers. Use one suite per plan. The direct ACIR backend
+refuses ECDSA. Changing only the proof configuration (including `created`) leaves
+the document hash unchanged and a repeated credential is refused in either mode.
+Pass `OpeningProfile::EcdsaRdfc2019(bytes)`
 to `prepare_with_opening_profile` and approve that plan with `BucketPolicy`.
 Set `accepted_suites` to `request::ECDSA_SUITE` and store
 `Request::new_ecdsa(stored, bounds, key, members, bytes)` with `ecdsa::TrustMember`

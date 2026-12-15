@@ -20,8 +20,7 @@ Joins consume one output occurrence per compatible pair. FILTER checks its compl
 Use `Trace::witness_result` for [proved columns](../../research/zk-minimal-disclosure.md) and `driver::release_vocabulary(&credentials, &result_terms)?` for `Answer::release`.
 
 Native Noir proves ASK, SELECT and [CONSTRUCT](../../skills/zk-query-proofs/references/query-method-contracts.md#construct-graphs). Pair `QueryForm::Construct` with `ResultContract::GraphRdfc10`.
-Use `trace.release(&plan, &vocabulary, &SuiteEncoder)?` before rendering a graph witness. It returns `Answer::Construct { ntriples }` in RDFC-1.0 Appendix A form and prepares the blank labels with the same literal escapes.
-The plan binds template wiring. The final row bucket times template length must fit 64 pairs. Approve the plan with a custom bucket policy.
+Use `trace.release(&plan, &vocabulary, &SuiteEncoder)?` before rendering a graph witness. It returns `Answer::Construct { ntriples }` in RDFC-1.0 Appendix A form and prepares the blank labels with the same literal escapes. The plan binds template wiring. The final row bucket times template length must fit 64 pairs. Approve the plan with a custom bucket policy.
 
 OPTIONAL with EXISTS or NOT EXISTS keeps every passing merge or falls back once. BIND preserves signed numeric terms and leaves errors unbound.
 Comparisons recompute keys from authenticated integer, decimal, date, dateTime, boolean and string lexicals. Temporal ordering checks both date and dateTime keys and returns an expression error for mixed pairs. Identity uses RDF term encoding.
@@ -29,7 +28,8 @@ Equality promotes numbers and compares language strings by text and tag. Well-ty
 For two distinct literal terms, an ill-typed literal or an unsupported datatype causes an expression error. The engine still reports errors for some plain-string comparisons with numbers, dates or booleans.
 [Arithmetic filters](../../skills/zk-query-proofs/references/query-method-contracts.md#closed-graph-fixtures) accept exact XSD integer subtypes in public parameters. Private reads require a supported datatype and lexical length unless the entire cell matches a public parameter. Out-of-range values refuse.
 
-Present credentials in holder order. Both compilers reject repeated signed messages with `Error::DuplicateCredential`; the circuits check each active pair and the verifier checks revealed messages. Distinct issuances may contain identical claims.
+Present one suite in holder order. Each default graph needs one VerifiableCredential root with one issuer IRI and at least one `cred:credentialSubject`. Omit `vcq:verifiedIssuer` throughout.
+Both modes reject equal issuer and content pairs (`Error::DuplicateCredential`), even with fresh Merkle salts or ECDSA proof times. Revealed ECDSA exposes the document hash. Merkle content digests stay private.
 The default graph merges claims. `GRAPH ?g` ranges over request-scoped credential graphs and the reserved `<https://w3id.org/sparq/vcq#verifiedIssuers>` graph of issuer assertions.
 
 EXISTS and NOT EXISTS carry captures through projection and OPTIONAL into nested tests. The planner refuses observable unordered slices and SAMPLE/MIN/MAX captures. A join can use a group key while returning an unrelated MAX. COUNT and unrelated OPTIONAL labels with LIMIT 1 remain available.

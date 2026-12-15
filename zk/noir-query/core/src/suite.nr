@@ -13,6 +13,15 @@ pub fn leaf(q: Field, salt: Field, index: u32) -> Field { Poseidon2::hash([LEAF_
 /// Minimal tree: a larger compiled capacity never changes an issued root.
 /// Padding encodings and supplied salts are canonical zero outside `count`.
 pub fn credential_root<let N: u32>(quads: [[TermCell; 4]; N], salts: [Field; N], salt: Field, count: u32) -> Field {
+    let (root, _) = credential_root_and_content(quads, salts, salt, count);
+    root
+}
+
+// MRK-35 uses the very same ordered hashes as the signed tree.
+// Fold only occupied leaves so that different slot capacities compare equally.
+pub(crate) fn credential_root_and_content<let N: u32>(
+    quads: [[TermCell; 4]; N], salts: [Field; N], salt: Field, count: u32,
+) -> (Field, Field) {
     std::static_assert((N > 0) & ((N & (N - 1)) == 0), "power-of-two credential capacity");
     assert((count > 0) & (count <= N), "wrong count");
     let mut row: [Field; N] = [0; N];
@@ -48,7 +57,7 @@ pub fn credential_root<let N: u32>(quads: [[TermCell; 4]; N], salts: [Field; N],
         let covered = 1 << (level + 1);
         if (count > covered / 2) & (count <= covered) { result = row[0]; }
     }
-    result
+    (result, crate::credential_content::digest(quads, count))
 }
 
 /// Both configuration halves are range-constrained by their u128 types.

@@ -394,7 +394,10 @@ impl Plan {
 
     fn has_uniform_row_bucket(&self) -> bool {
         !crate::credential_graphs::is_profile(self)
-            && self.nodes.iter().all(|n| n.output.capacity == self.capacity.rows_per_table)
+            && self
+                .nodes
+                .iter()
+                .all(|n| n.output.capacity == self.capacity.rows_per_table)
     }
 
     /// The canonical-envelope encoding: [`Self::canonical_bytes_for`] in production mode.

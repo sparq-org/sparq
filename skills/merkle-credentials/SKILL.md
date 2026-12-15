@@ -167,6 +167,13 @@ leaf-salt derivation and the minimal tree. Credential scope must be fixed by the
 caller from the credential's dataset position. A blank-node join compares both
 `identity()` and credential scope.
 
+For authenticated queries `credential_content::digest` starts at
+`Poseidon2(MS26CONT, count)` using `poseidon::CONTENT_DOMAIN` and folds
+`Poseidon2(state, quad_hash)` over strictly increasing unsalted hashes
+of occupied quads (MRK-35). Compare the resulting private
+content digest together with the root issuer IRI. Changing the tree salt or
+slot capacity preserves this identity. Keep the digest out of public inputs.
+
 `suite::{open_credential_hidden, open_credential_revealed}` accept raw quads,
 leaf-salt witnesses, salt/count/configuration, raw creation and verification-method
 openings, the issuer key and a caller-fixed credential index. Hidden mode also
