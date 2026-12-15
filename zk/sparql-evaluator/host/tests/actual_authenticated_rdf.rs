@@ -464,7 +464,7 @@ fn actual_authrdf_guest_checks_mldsa44_inside_the_image() {
 mod issuance;
 
 #[test]
-#[ignore = "actual guest execution requires the local RISC0_SERVER_PATH"]
+#[ignore = "actual guest execution: needs a real RISC0_SERVER_PATH; creates no receipt"]
 fn actual_authrdf_guest_checks_compact_and_base_proofs() {
     let artifact = embedded_authrdf_artifact();
     for witness in issuance::cases() {
