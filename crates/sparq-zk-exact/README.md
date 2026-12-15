@@ -5,11 +5,10 @@ on this crate. The engine and its default build do not depend on it.
 
 ## 🚀 Quickstart
 
-`urn:sparq:vcq:method:exact-g16:v1` admits the default-graph ASK below, with
-variable names and cutoff supplied by the query. Exactly one whole selected
-credential and one or two listed issuer keys are required. The result can be
-true or false. Empty date columns return false, equality qualifies and any
-qualifying date suffices. An age flag has no bearing on the result.
+`urn:sparq:vcq:method:exact-g16:v1` admits one plan for one request entry,
+one selected driving licence and one or two listed issuer keys. Set
+`Request::{min_credentials,max_credentials}` to one and every `Issuer::schema`
+to `columns::SCHEMA`. All issuers use the same suite and projection.
 
 ```sparql
 PREFIX schema: <https://schema.org/>
@@ -17,79 +16,102 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 ASK { ?driver schema:birthDate ?dob . FILTER(?dob <= "2009-05-23"^^xsd:date) }
 ```
 
-`Plan::lower` recognizes the algebra. One typed operation fuses the complete
-column scan, inclusive comparison and ASK. The same Rust constraint program
-produces the R1CS and assignments for parallel arkworks Groth16 on BN254.
-The public input folds the request digest, domain, challenge, window, bounds,
-method entry including verifier key digest, configuration, authorization
-tuples, cutoff, answer and fresh commitment. The three proof points are
-compressed and checked on receipt. Other queries, agreed inputs and additional
-checks are outside this bearer profile. Requested credential checks beyond
-listed issuer policy return `UnsupportedChecks`.
+`Plan::lower` accepts variable names and a valid timezone-free four-digit
+positive-year date cutoff. It refuses other comparisons, negation, zoned
+dates, invalid dates, dateTimes, strings and the HTTP spelling of schema.org.
+The entire default graph contributes. A missing date yields false and any
+qualifying date suffices. The age flag is irrelevant. Requested validity,
+freshness, status and holder checks return `UnsupportedChecks`.
+The answers adapter refuses mixed entries and suites without trying
+another method. Proving and verification use the same public plan.
 
-## ✨ Issuer assumptions
+## ✨ Issuance and coverage
 
-Use `sparq_merkle_suite::columns::issue` with private fresh random salt,
-a verification method IRI and a Baby Jubjub key. The issuer must explicitly
-issue `schnorr-poseidon2-columns-v1` and assert exhaustive partitioning.
-The input is bounded N-Quads with one default graph, one VC root, a unique
-issuer IRI and at least one credential subject. The bound is 64 statements.
-In canonical order each slot has zero or a reversible positive four-digit
-year, timezone-free xsd:date encoded as YYYYMMDD. Seven words pack high
-first into a field, with zero suffix padding. General date objects are refused.
-The signed Poseidon2 message includes the issuer and method, key, salt, count,
-packed column digest and a header binding the graph, dictionary, residual
-partition, root and fixed assertion configuration. Import recomputes these.
-The proof checks calendar and slot validity, authorization and the Schnorr
-signature privately. Correct projection from the graph remains an issuer
-assertion. This method gives no account-wide coverage.
+Call `sparq_merkle_suite::columns::issue` with the complete default graph,
+method IRI, Baby Jubjub signing key and fresh private random salt. The unique
+VC root must have type `columns::LICENCE`, one issuer and a credential subject.
+Up to 64 canonical statements contribute zero or a valid YYYYMMDD birth date.
+Each field packs seven words high first with literal zero suffix padding.
+The signature covers the schema, issuer tuple, salt, count, column and a
+header binding graph, dictionary, residual partition, root and configuration.
+`columns::open` recomputes these on import. The circuit checks the private
+signature, authorization, schema, required slot, date constraints and exact ASK.
 
-## Setup and trust
+**Issuer participation is required.** The issuer asserts the exhaustive
+projection. A verifier needing independent derivation must require a separate
+full-opening profile checking all graph data and projections. This narrow
+method cannot supply it or prove wallet completeness. Existing credentials
+can supply claims for reissuance only with the issuer's approval.
 
-The verifier or its trusted registry runs `Setup::generate`, pins
-`setup.verifier()` locally and sends `setup.encode()` to the holder.
-Trust is designated to the key owner. Soundness assumes honest setup and
-secrecy or destruction of its toxic waste. A proof cannot convince third
-parties who distrust the key generator. Local test keys are test-only.
+| Existing issuance | Why a fresh companion signature is required |
+|---|---|
+| Schnorr/Poseidon2 Merkle or graph commitment | Even the same key signed a different root and message domain. |
+| Ed25519/SHA-256 Merkle, salted or original | Neither root authenticates the column message. |
+| LMS or ML-DSA Poseidon2 Merkle | The tree and signature scheme differ. |
+| Ed25519, ECDSA or ML-DSA RDFC | The signature covers configuration and canonical RDF hashes. |
+| Ed25519 JCS | The signature covers canonical JSON hashes. |
+| ECDSA-SD or BBS | Base signatures cover other messages and derived views can omit dates. |
+| zkRDF | BBS term slots and view proofs do not authenticate the complete column. |
+| JWT or COSE | The envelope authenticates its encoded payload under a different algorithm. |
 
-The holder must use `Approved::import` or `Setup::validate` before proving.
-Following the CRS verification approach of [Fuchsbauer](https://iacr.org/archive/pkc2018/10770155/10770155.pdf)
-and [Abdolmaleki et al.](https://eprint.iacr.org/2017/599), the holder
-checks subgroup membership, nondegeneracy, matching exponents, auxiliary
-powers, quotient bases and all query vectors against the locally interpolated
-constraint matrices. Batch checks use independent random field weights after
-receipt. This adaptation requires independent review. Reuse the validated
-template across cutoffs and issuer sets. The holder self-verifies each proof.
+## Setup and trust model
 
-Commitment bases use SHA-256 of ASCII `sparq/exact-g16/commit/v1`, a byte
-index (0 for blinding, 1 high, 2 low) and a big-endian u32 counter from zero.
-Accept a canonical big-endian y, choose the smaller x, clear the cofactor
-and skip identity. Commit to the two 128-bit limbs of the tagged dataset
-hash with an independent uniform subgroup scalar. The disclosure target is
-only the request, answer, result kind and fact of presentation. This assumes
-fresh randomness, independent bases and correct implementation. Timing,
-transport identifiers and inferences across questions require separate controls.
+Generate a template with `Setup::generate` and retain `setup.verifier()?`.
+Publish only `setup.encode()`. For restoration, `VerifierKey::register_own`
+requires an independently recorded SHA-256 digest of the complete artifact.
+Use only your own setup or a registry under exclusive trust outside other
+relying parties' control. Never reuse another verifier's key. Destroy setup
+secrets after generation. The implementation persists none and zeroizes
+owned secret buffers. Isolate setup to cover temporary copies and crash dumps.
+Local test keys are test-only. Soundness assumes honest generation and
+destruction. The generator could simulate proofs, giving deniability and
+limiting third-party evidence to parties trusting that generator.
 
-## 📚 Exchange
+On request arrival, unconditionally prefetch the artifact before wallet access.
+Call `HolderCache::prefetch(vk_digest, &bytes)` even on cache hits. This checks
+the request pin and caches one complete artifact by digest. For randomized
+setup, EstablishKey and CIRC-28 need a route where the key passes the holder
+check against the compiled plan. Catalogue equality alone is insufficient.
+The holder checks canonical group membership, power and quotient relations
+and query vectors against its own Libsnark reduction using fresh independent
+random batches. This adaptation of [Fuchsbauer](https://iacr.org/archive/pkc2018/10770155/10770155.pdf)
+and [Abdolmaleki et al.](https://eprint.iacr.org/2017/599) requires review.
+The holder self-verifies under the pinned key before returning evidence.
+Only plain arkworks Groth16 and its strict three-point codec are supported.
 
-`service::StoredRequest::create` takes a request template and generates a
-challenge, pin and digest. Keep the original bytes. The holder uses
-`StoredRequest::read` with locally resolved issuer tuples and the validated
-key, then `present` with its clock and consent callback. The verifier uses
-`verify` on the stored request with the expected domain and a shared
-`AcceptOnce` store. The Unix `DirectoryStore` requires a private durable
-directory supporting flock and directory sync and an authoritative monotone
-clock. Store uncertainty rejects. Evidence checks alone cannot authorize use.
+The public input binds the request digest, domain, challenge, window, entry,
+key digest, policy, bounds, cutoff, answer and compressed fresh commitment.
+Derive independent bases by SHA-256 of ASCII `sparq/exact-g16/commit/v1`,
+a byte index (blinder, high, low starting at zero) and big-endian u32 counter
+from zero. Accept canonical big-endian y, choose smaller x, clear the cofactor
+and require nonidentity prime subgroup membership. Blind two dataset hash
+limbs with a fresh uniform scalar. Encode little-endian y with high bit x > −x.
+BN254's classical strength limits active soundness. The passive hiding target
+for honest proof bytes relies on fresh randomness and correct implementation.
 
-The experimental December 2026 draft carrier implements a closed mapping
-for the admitted fields with bounded RDFC-1.0 and SHA-256, canonical JSON
-re-encoding, multibase and inclusive whole-second windows. Draft context
-files are incomplete. This is an experimental profile without a registration
-or conformance claim. The separate answers comparison keeps its local
-half-open clock convention. Run `proof-methods/bench-routing.sh` for the
-`exact-g16` row with separate setup, holder key validation and draft timings.
-Run `cargo test --release -p sparq-zk-exact -- --include-ignored` for full
-local proof coverage.
+## 📚 Exchange and disclosures
+
+Use `StoredRequest::create(template, &owner, session)`. Keep the original.
+The holder calls `StoredRequest::read(bytes, issuers, &approved)`, then
+`present` with clock and consent. Call `verify` on the original with the
+owner key, expected domain and shared durable `AcceptOnce` store. Credit only
+`Acceptance::session`, even on relay. Evidence verification alone grants
+nothing. The Unix store requires private durable storage, flock, directory sync
+and an authoritative monotone clock. The draft uses inclusive UTC seconds.
+The local answers comparison uses half-open windows. The companion still
+requires registration under VCQ-AUT-1. No conformance claim is made.
+
+The target disclosure is request, answer, result kind and fact of presentation.
+Silence or diagnostics may disclose unsupported query, checks, suite or plan,
+bad encoding, request, key or policy, unavailable or invalid credentials,
+capacity, commitment or proof failure, withheld consent, time window or
+deadline, replay or store failure. Keep causes local. Use a fixed public send
+slot, uniform prefetch, local proving and unlinkable transport. This library
+cannot hide network identifiers, timing, wallet search or cross-query inference.
+
+Run `proof-methods/bench-routing.sh` for separate key generation, cold and
+cached validation, evidence creation and carrier measurements. Run
+`cargo test --release -p sparq-zk-exact -- --include-ignored` for proof tests.
 
 ## License
 

@@ -1,20 +1,25 @@
-//! Per-template verifier setup and independent holder validation. The auxiliary
-//! powers are public CRS elements. No trapdoor scalars go to the holder.
+//! Verifier setup, independent holder compilation and CRS validation.
 use crate::{relation::Relation, Digest, Error};
 use ark_bn254::{Bn254, Fr, G1Affine, G1Projective as G1, G2Affine, G2Projective as G2};
 use ark_ec::{
     pairing::Pairing, scalar_mul::BatchMulPreprocessing, AffineRepr, PrimeGroup, VariableBaseMSM,
 };
 use ark_ff::{Field, UniformRand, Zero};
-use ark_groth16::{prepare_verifying_key, PreparedVerifyingKey, ProvingKey, VerifyingKey};
-use ark_poly::{EvaluationDomain, Radix2EvaluationDomain as Domain};
-use ark_relations::gr1cs::{
-    ConstraintSynthesizer, ConstraintSystem, Matrix, SynthesisMode, R1CS_PREDICATE_LABEL,
+use ark_groth16::{
+    prepare_verifying_key,
+    r1cs_to_qap::{LibsnarkReduction, R1CSToQAP},
+    PreparedVerifyingKey, ProvingKey, VerifyingKey,
 };
-use ark_serialize::{CanonicalDeserialize, CanonicalSerialize, Valid};
-use rand::rngs::OsRng;
+use ark_poly::{EvaluationDomain, GeneralEvaluationDomain as Domain};
+use ark_relations::gr1cs::{
+    ConstraintSynthesizer, ConstraintSystem, ConstraintSystemRef, Matrix, SynthesisMode,
+    R1CS_PREDICATE_LABEL,
+};
+use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
+use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest as _, Sha256};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
+use zeroize::Zeroizing;
 
 pub(crate) struct Template {
     pub matrices: Vec<Matrix<Fr>>,
@@ -22,13 +27,17 @@ pub(crate) struct Template {
     pub domain: Domain<Fr>,
 }
 
-pub(crate) static TEMPLATE: LazyLock<Template> = LazyLock::new(|| {
+fn compile() -> ConstraintSystemRef<Fr> {
     let cs = ConstraintSystem::new_ref();
     cs.set_mode(SynthesisMode::Setup);
     Relation::template()
         .generate_constraints(cs.clone())
         .expect("static relation");
     cs.finalize();
+    cs
+}
+
+fn template(cs: ConstraintSystemRef<Fr>) -> Template {
     assert_eq!(cs.num_instance_variables(), 2);
     let domain = Domain::new(cs.num_constraints() + 2).expect("bounded domain");
     let mut all = cs.to_matrices().expect("R1CS");
@@ -39,102 +48,172 @@ pub(crate) static TEMPLATE: LazyLock<Template> = LazyLock::new(|| {
         variables: cs.num_witness_variables() + 2,
         domain,
     }
-});
-
-#[derive(Clone, CanonicalSerialize, CanonicalDeserialize)]
-pub struct Setup {
-    pub(crate) pk: ProvingKey<Bn254>,
-    powers: Vec<G1Affine>,
-    tau: G2Affine,
 }
 
-/// Only constructed after checking the key against the local R1CS.
+// Only locally compiled matrices and the local reduction determine this template.
+pub(crate) static TEMPLATE: LazyLock<Template> = LazyLock::new(|| template(compile()));
+
+#[derive(Clone, CanonicalSerialize, CanonicalDeserialize)]
+struct Artifact {
+    pk: ProvingKey<Bn254>,
+    powers: Vec<G1Affine>,
+    tau: G2Affine,
+    tau_n: G2Affine,
+}
+
+/// Generated locally. Only the public artifact has a wire encoding.
+pub struct Setup(Artifact);
+
+/// Checked holder material cannot be used as a verifier's trust anchor.
+#[derive(Clone)]
 pub struct Approved {
-    pub(crate) pk: ProvingKey<Bn254>,
+    pub(crate) pk: Arc<ProvingKey<Bn254>>,
     pub(crate) verifier: VerifierKey,
 }
 
-/// Keep this verifier-owned key pinned separately from holder material.
+impl Approved {
+    pub fn digest(&self) -> Digest {
+        self.verifier.digest()
+    }
+}
+
+/// One immutable template per cache. Key on the entire artifact, including
+/// the prover queries and auxiliary material, even when the VK is unchanged.
+#[derive(Default)]
+pub struct HolderCache(Option<(Digest, Approved)>);
+
+impl HolderCache {
+    /// Call on arrival, before wallet inspection. Supply the VK digest in X.
+    pub fn prefetch(&mut self, pin: Digest, bytes: &[u8]) -> crate::Result<Approved> {
+        let digest = artifact_digest(bytes)?;
+        if let Some((cached, approved)) = &self.0 {
+            if *cached == digest {
+                return (approved.digest() == pin)
+                    .then(|| approved.clone())
+                    .ok_or(Error::Key);
+            }
+        }
+        let artifact = Artifact::decode(bytes)?;
+        if vk_digest(&artifact.pk.vk) != pin {
+            return Err(Error::Key);
+        }
+        artifact.validate_queries(&TEMPLATE)?;
+        let approved = Approved {
+            verifier: VerifierKey::new(&artifact.pk.vk)?,
+            pk: Arc::new(artifact.pk),
+        };
+        self.0 = Some((digest, approved.clone()));
+        Ok(approved)
+    }
+}
+
+fn artifact_digest(bytes: &[u8]) -> crate::Result<Digest> {
+    if bytes.len() > 8 * 1024 * 1024 {
+        return Err(Error::Capacity);
+    }
+    Ok(Sha256::digest(bytes).into())
+}
+
+fn vk_digest(vk: &VerifyingKey<Bn254>) -> Digest {
+    Sha256::digest(crate::witness::encode(vk)).into()
+}
+
+/// A locally owned verification key. No conversion from holder material.
+#[derive(Clone)]
 pub struct VerifierKey {
     pub(crate) prepared: PreparedVerifyingKey<Bn254>,
     pub(crate) digest: Digest,
 }
 impl VerifierKey {
-    fn new(vk: &VerifyingKey<Bn254>) -> Self {
-        let mut bytes = vec![];
-        vk.serialize_compressed(&mut bytes).expect("vector");
-        Self {
-            prepared: prepare_verifying_key(vk),
-            digest: Sha256::digest(bytes).into(),
+    fn new(vk: &VerifyingKey<Bn254>) -> crate::Result<Self> {
+        if vk.gamma_g2.is_zero() || vk.gamma_abc_g1.len() != 2 || vk.gamma_abc_g1[1].is_zero() {
+            return Err(Error::Key);
         }
+        Ok(Self {
+            // Recompute e(alpha, beta) locally. Never decode prepared pairings.
+            prepared: prepare_verifying_key(vk),
+            digest: vk_digest(vk),
+        })
     }
+
+    /// Explicit owner registration. The full artifact pin must come from the
+    /// verifier's private setup records or an exclusively trusted registry.
+    pub fn register_own(bytes: &[u8], owner_pin: Digest) -> crate::Result<Self> {
+        if artifact_digest(bytes)? != owner_pin {
+            return Err(Error::Key);
+        }
+        let artifact = Artifact::decode(bytes)?;
+        artifact.validate_queries(&TEMPLATE)?;
+        Self::new(&artifact.pk.vk)
+    }
+
     pub fn digest(&self) -> Digest {
         self.digest
     }
 }
 
-impl Approved {
-    /// Import the canonical artifact from an untrusted key generator. Enforce
-    /// the local profile's size cap before decoding variable-length vectors.
-    pub fn import(bytes: &[u8]) -> crate::Result<Self> {
-        if bytes.len() > 8 * 1024 * 1024 {
-            return Err(Error::Capacity);
-        }
-        let mut reader = bytes;
-        let setup = Setup::deserialize_compressed_unchecked(&mut reader).map_err(|_| Error::Key)?;
-        if !reader.is_empty() || setup.encode() != bytes {
-            return Err(Error::Key);
-        }
-        // validate() checks every point before any group operations.
-        setup.validate()
+impl Setup {
+    pub fn encode(&self) -> Vec<u8> {
+        crate::witness::encode(&self.0)
     }
-
-    pub fn verifier(&self) -> &VerifierKey {
-        &self.verifier
+    pub fn verifier(&self) -> crate::Result<VerifierKey> {
+        VerifierKey::new(&self.0.pk.vk)
+    }
+    pub fn generate() -> crate::Result<Self> {
+        let cs = compile();
+        let artifact = Artifact::generate(cs.clone())?;
+        artifact.check_shape(&template(cs))?;
+        Ok(Self(artifact))
     }
 }
 
 fn random(n: usize) -> Vec<Fr> {
-    (0..n).map(|_| Fr::rand(&mut OsRng)).collect()
+    (0..n)
+        .map(|_| {
+            let mut bytes = [0u8; 16];
+            OsRng.fill_bytes(&mut bytes);
+            Fr::from(u128::from_le_bytes(bytes))
+        })
+        .collect()
 }
 
-impl Setup {
-    pub fn encode(&self) -> Vec<u8> {
-        crate::witness::encode(self)
+impl Artifact {
+    fn decode(bytes: &[u8]) -> crate::Result<Self> {
+        let mut reader = bytes;
+        // Checked decoding covers every G1 and G2 point, including the vectors.
+        let artifact = Self::deserialize_compressed(&mut reader).map_err(|_| Error::Key)?;
+        if !reader.is_empty() || crate::witness::encode(&artifact) != bytes {
+            return Err(Error::Key);
+        }
+        Ok(artifact)
     }
 
-    /// Generate locally at the verifier or trusted registry. One shape covers
-    /// all admitted cutoffs and policies.
-    pub fn generate() -> crate::Result<Self> {
-        let t = &*TEMPLATE;
-        let d = t.domain;
-        let n = d.size();
-        let tau = d.sample_element_outside_domain(&mut OsRng);
-        let [alpha, beta, gamma, delta] = std::array::from_fn(|_| Fr::rand(&mut OsRng));
-        let gi = gamma.inverse().ok_or(Error::Key)?;
-        let di = delta.inverse().ok_or(Error::Key)?;
-        let u = d.evaluate_all_lagrange_coefficients(tau);
-        let [a, b, c] = std::array::from_fn(|i| {
-            let mut col = vec![Fr::zero(); t.variables];
-            let m = &t.matrices[i];
-            if i == 0 {
-                col[..2].copy_from_slice(&u[m.len()..m.len() + 2]);
-            }
-            for (row, w) in m.iter().zip(&u) {
-                for &(coefficient, j) in row {
-                    col[j] += coefficient * w
-                }
-            }
-            col
-        });
-        let abc = (0..t.variables)
-            .map(|j| (beta * a[j] + alpha * b[j] + c[j]) * if j < 2 { gi } else { di })
-            .collect::<Vec<_>>();
-        let powers = std::iter::successors(Some(Fr::from(1)), |x| Some(*x * tau))
-            .take(n + 1)
-            .collect::<Vec<_>>();
-        let z = d.evaluate_vanishing_polynomial(tau) * di;
-        let h = powers[..n - 1].iter().map(|p| *p * z).collect::<Vec<_>>();
+    fn generate(cs: ConstraintSystemRef<Fr>) -> crate::Result<Self> {
+        let d = Domain::<Fr>::new(cs.num_constraints() + 2).ok_or(Error::Plan)?;
+        let tau = Zeroizing::new(d.sample_element_outside_domain(&mut OsRng));
+        let secrets = Zeroizing::new(std::array::from_fn::<_, 4, _>(|_| Fr::rand(&mut OsRng)));
+        let [alpha, beta, gamma, delta] = &*secrets;
+        let gi = Zeroizing::new(gamma.inverse().ok_or(Error::Key)?);
+        let di = Zeroizing::new(delta.inverse().ok_or(Error::Key)?);
+        let (a, b, c, z, _, n) =
+            LibsnarkReduction::instance_map_with_evaluation::<Fr, Domain<Fr>>(cs, &tau)?;
+        let [a, b, c] = [a, b, c].map(Zeroizing::new);
+        let abc = Zeroizing::new(
+            (0..a.len())
+                .map(|j| (*beta * a[j] + *alpha * b[j] + c[j]) * if j < 2 { *gi } else { *di })
+                .collect::<Vec<_>>(),
+        );
+        let powers = Zeroizing::new(
+            std::iter::successors(Some(Fr::from(1)), |x| Some(*x * *tau))
+                .take(n + 1)
+                .collect::<Vec<_>>(),
+        );
+        let h = Zeroizing::new(LibsnarkReduction::h_query_scalars::<Fr, Domain<Fr>>(
+            n - 1,
+            *tau,
+            z,
+            *di,
+        )?);
         let g = G1::generator();
         let q = G2::generator();
         let table = BatchMulPreprocessing::new(g, n);
@@ -158,70 +237,72 @@ impl Setup {
         Ok(Self {
             pk,
             powers: table.batch_mul(&powers),
-            tau: (q * tau).into(),
+            tau: (q * *tau).into(),
+            tau_n: (q * powers[n]).into(),
         })
     }
 
-    pub fn verifier(&self) -> VerifierKey {
-        VerifierKey::new(&self.pk.vk)
+    fn check_shape(&self, t: &Template) -> crate::Result<()> {
+        let p = &self.pk;
+        let v = &p.vk;
+        let g = G1Affine::generator();
+        let n = t.domain.size();
+        if self.powers.len() != n + 1
+            || p.h_query.len() != n - 1
+            || p.l_query.len() != t.variables - 2
+            || v.gamma_abc_g1.len() != 2
+            || p.a_query.len() != t.variables
+            || p.b_g1_query.len() != t.variables
+            || p.b_g2_query.len() != t.variables
+        {
+            return Err(Error::Plan);
+        }
+        if self.powers[0] != g
+            || self.powers[1].is_zero()
+            || self.powers[n] == g
+            || self.tau.is_zero()
+            || self.tau_n.is_zero()
+            || v.alpha_g1.is_zero()
+            || p.beta_g1.is_zero()
+            || v.beta_g2.is_zero()
+            || v.gamma_g2.is_zero()
+            || p.delta_g1.is_zero()
+            || v.delta_g2.is_zero()
+            || v.gamma_abc_g1[1].is_zero()
+        {
+            return Err(Error::Key);
+        }
+        Ok(())
     }
 
-    /// Validate even verifier-generated keys once, before accessing a wallet.
-    /// Each batch uses fresh private coefficients after the artifact is fixed.
-    pub fn validate(self) -> crate::Result<Approved> {
-        self.check().map_err(|_| Error::Key)?;
-        self.validate_queries(&TEMPLATE)?;
-        Ok(Approved {
-            verifier: self.verifier(),
-            pk: self.pk,
-        })
-    }
-
+    /// Called only after checked, canonical decoding or local generation.
     fn validate_queries(&self, t: &Template) -> crate::Result<()> {
+        self.check_shape(t)?;
         let p = &self.pk;
         let v = &p.vk;
         let g = G1Affine::generator();
         let q = G2Affine::generator();
         let n = t.domain.size();
-        let len = t.variables;
-        if self.powers.len() != n + 1
-            || self.powers[0] != g
-            || self.powers[n] == g
-            || p.h_query.len() != n - 1
-            || p.l_query.len() != len - 2
-            || v.gamma_abc_g1.len() != 2
-            || p.a_query.len() != len
-            || p.b_g1_query.len() != len
-            || p.b_g2_query.len() != len
-        {
-            return Err(Error::Plan);
-        }
-        let pair = |a: G1Affine, b: G2Affine| Bn254::pairing(a, b);
-        if self.tau.is_zero()
-            || v.alpha_g1.is_zero()
-            || v.beta_g2.is_zero()
-            || v.gamma_g2.is_zero()
-            || v.delta_g2.is_zero()
-            || v.gamma_abc_g1[1].is_zero()
-            || pair(p.beta_g1, q) != pair(g, v.beta_g2)
-            || pair(p.delta_g1, q) != pair(g, v.delta_g2)
-            || pair(p.h_query[0], v.delta_g2) != Bn254::pairing(self.powers[n] - g, q)
-        {
-            return Err(Error::Key);
-        }
-        // tau^i and H_i = tau^i Z(tau)/delta have the same recurrence.
-        for seq in [&self.powers, &p.h_query] {
-            let r = random(seq.len() - 1);
-            if Bn254::pairing(G1::msm_unchecked(&seq[1..], &r), q)
-                != Bn254::pairing(G1::msm_unchecked(&seq[..r.len()], &r), self.tau)
-            {
+        for (a, b) in [
+            (p.beta_g1, v.beta_g2),
+            (p.delta_g1, v.delta_g2),
+            (self.powers[1], self.tau),
+            (self.powers[n], self.tau_n),
+        ] {
+            if Bn254::pairing(a, q) != Bn254::pairing(g, b) {
                 return Err(Error::Key);
             }
         }
-        // Evaluate random linear combinations of the LOCAL QAP columns
-        // in G1 by interpolating their row sums against the checked powers.
-        let r = random(len);
-        let eval = |i: usize| {
+        let r = random(n);
+        if Bn254::pairing(msm(&self.powers[1..], &r)?, q)
+            != Bn254::pairing(msm(&self.powers[..n], &r)?, self.tau)
+        {
+            return Err(Error::Key);
+        }
+
+        // Interpolate the local row sums, including LibsnarkReduction's
+        // input-consistency rows. The prover uses that reduction's coset FFT.
+        let eval = |i: usize, r: &[Fr]| {
             let m = &t.matrices[i];
             let mut values = vec![Fr::zero(); n];
             for (out, row) in values.iter_mut().zip(m) {
@@ -231,26 +312,214 @@ impl Setup {
                 values[m.len()..m.len() + 2].copy_from_slice(&r[..2])
             }
             t.domain.ifft_in_place(&mut values);
-            G1::msm_unchecked(&self.powers[..n], &values)
+            msm(&self.powers[..n], &values)
         };
-        let a = eval(0);
-        let b = eval(1);
-        let b2 = G2::msm_unchecked(&p.b_g2_query, &r);
-        if a != G1::msm_unchecked(&p.a_query, &r)
-            || b != G1::msm_unchecked(&p.b_g1_query, &r)
-            || Bn254::pairing(b, q) != Bn254::pairing(g, b2)
-        {
-            return Err(Error::Plan);
+        for (i, query) in [&p.a_query, &p.b_g1_query].into_iter().enumerate() {
+            let r = random(t.variables);
+            if eval(i, &r)? != msm(query, &r)? {
+                return Err(Error::Plan);
+            }
         }
-        let public = G1::msm_unchecked(&v.gamma_abc_g1, &r[..2]);
-        let private = G1::msm_unchecked(&p.l_query, &r[2..]);
-        if Bn254::pairing(public, v.gamma_g2) + Bn254::pairing(private, v.delta_g2)
-            != Bn254::pairing(a, v.beta_g2)
-                + Bn254::pairing(v.alpha_g1, b2)
-                + Bn254::pairing(eval(2), q)
+        let r = random(t.variables);
+        let b2 = |r: &[Fr]| G2::msm(&p.b_g2_query, r).map_err(|_| Error::Plan);
+        if Bn254::pairing(msm(&p.b_g1_query, &r)?, q) != Bn254::pairing(g, b2(&r)?) {
+            return Err(Error::Key);
+        }
+        for (range, query, divisor) in [
+            (2..t.variables, &p.l_query, v.delta_g2),
+            (0..2, &v.gamma_abc_g1, v.gamma_g2),
+        ] {
+            let mut r = vec![Fr::zero(); t.variables];
+            r[range.clone()].copy_from_slice(&random(range.len()));
+            if Bn254::pairing(msm(query, &r[range])?, divisor)
+                != Bn254::pairing(msm(&p.a_query, &r)?, v.beta_g2)
+                    + Bn254::pairing(v.alpha_g1, b2(&r)?)
+                    + Bn254::pairing(eval(2, &r)?, q)
+            {
+                return Err(Error::Key);
+            }
+        }
+        let r = random(n - 1);
+        if Bn254::pairing(msm(&p.h_query, &r)?, v.delta_g2)
+            != Bn254::pairing(msm(&self.powers[..n - 1], &r)?, self.tau_n - q)
         {
             return Err(Error::Key);
         }
         Ok(())
+    }
+}
+
+fn msm(points: &[G1Affine], r: &[Fr]) -> crate::Result<G1> {
+    G1::msm(points, r).map_err(|_| Error::Plan)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::witness::encode;
+    use ark_relations::lc;
+
+    // Use the production generator and checker on a small matrix so every
+    // index of every vector can be checked independently.
+    fn fixture() -> (Artifact, Template) {
+        let cs = ConstraintSystem::new_ref();
+        cs.set_mode(SynthesisMode::Setup);
+        let x = cs.new_witness_variable(|| Ok(Fr::from(2))).unwrap();
+        let y = cs.new_witness_variable(|| Ok(Fr::from(3))).unwrap();
+        let out = cs.new_input_variable(|| Ok(Fr::from(6))).unwrap();
+        cs.enforce_r1cs_constraint(|| lc!() + x, || lc!() + y, || lc!() + out)
+            .unwrap();
+        cs.finalize();
+        let key = Artifact::generate(cs.clone()).unwrap();
+        (key, template(cs))
+    }
+
+    #[test]
+    #[ignore = "exhaustive pairing checks, run with --release"]
+    fn every_extended_key_element() {
+        let (key, mut t) = fixture();
+        key.validate_queries(&t).unwrap();
+        let reject = |changed: Artifact| {
+            let decoded = Artifact::decode(&encode(&changed)).unwrap();
+            assert!(decoded.validate_queries(&t).is_err());
+        };
+        macro_rules! perturb {
+            ($group:ty, $($field:ident).+ ) => {{
+                let mut changed = key.clone();
+                changed.$($field).+ = (changed.$($field).+ + <$group>::generator()).into();
+                reject(changed);
+            }};
+        }
+        perturb!(G1Affine, pk.vk.alpha_g1);
+        perturb!(G1Affine, pk.beta_g1);
+        perturb!(G1Affine, pk.delta_g1);
+        perturb!(G2Affine, pk.vk.beta_g2);
+        perturb!(G2Affine, pk.vk.gamma_g2);
+        perturb!(G2Affine, pk.vk.delta_g2);
+        perturb!(G2Affine, tau);
+        perturb!(G2Affine, tau_n);
+        macro_rules! vector {
+            ($group:ty, $($field:ident).+ ) => {{
+                for i in 0..key.$($field).+.len() {
+                    let mut changed = key.clone();
+                    let point = &mut changed.$($field).+[i];
+                    *point = (*point + <$group>::generator()).into();
+                    reject(changed);
+                }
+                let mut short = key.clone();
+                short.$($field).+.pop();
+                assert_eq!(short.validate_queries(&t),Err(Error::Plan));
+            }};
+        }
+        vector!(G1Affine, powers);
+        vector!(G1Affine, pk.vk.gamma_abc_g1);
+        vector!(G1Affine, pk.a_query);
+        vector!(G1Affine, pk.b_g1_query);
+        vector!(G2Affine, pk.b_g2_query);
+        vector!(G1Affine, pk.l_query);
+        vector!(G1Affine, pk.h_query);
+        t.matrices[0][0][0].0 += Fr::from(1);
+        assert_eq!(key.validate_queries(&t), Err(Error::Plan));
+    }
+
+    #[test]
+    fn canonical_key_and_owner_sanity() {
+        use ark_bn254::Fq2;
+        let (key, t) = fixture();
+        let mut bytes = encode(&key);
+        Artifact::decode(&bytes).unwrap();
+        bytes.push(0);
+        assert!(Artifact::decode(&bytes).is_err());
+        let mut bad = encode(&key);
+        bad[..32].fill(255);
+        assert!(Artifact::decode(&bad).is_err());
+        let non_member = (1u64..)
+            .filter_map(|x| G2Affine::get_point_from_x_unchecked(Fq2::from(x), false))
+            .find(|p| !p.is_in_correct_subgroup_assuming_on_curve())
+            .unwrap();
+        for set in [
+            |a: &mut Artifact, p| a.tau = p,
+            |a: &mut Artifact, p| a.tau_n = p,
+            |a: &mut Artifact, p| a.pk.vk.beta_g2 = p,
+            |a: &mut Artifact, p| a.pk.vk.gamma_g2 = p,
+            |a: &mut Artifact, p| a.pk.vk.delta_g2 = p,
+            |a: &mut Artifact, p| a.pk.b_g2_query[1] = p,
+        ] {
+            let mut bad = key.clone();
+            set(&mut bad, non_member);
+            assert!(Artifact::decode(&encode(&bad)).is_err());
+        }
+        for clear in [
+            |a: &mut Artifact| a.pk.vk.gamma_abc_g1[1] = Default::default(),
+            |a: &mut Artifact| a.pk.vk.gamma_g2 = Default::default(),
+        ] {
+            let mut bad = key.clone();
+            clear(&mut bad);
+            assert!(VerifierKey::new(&bad.pk.vk).is_err());
+            assert_eq!(bad.check_shape(&t), Err(Error::Key));
+        }
+        for clear in [
+            |a: &mut Artifact| a.pk.vk.alpha_g1 = Default::default(),
+            |a: &mut Artifact| a.pk.beta_g1 = Default::default(),
+            |a: &mut Artifact| a.pk.delta_g1 = Default::default(),
+            |a: &mut Artifact| a.pk.vk.beta_g2 = Default::default(),
+            |a: &mut Artifact| a.pk.vk.delta_g2 = Default::default(),
+            |a: &mut Artifact| a.powers[1] = Default::default(),
+            |a: &mut Artifact| a.tau = Default::default(),
+            |a: &mut Artifact| a.tau_n = Default::default(),
+        ] {
+            let mut bad = key.clone();
+            clear(&mut bad);
+            assert_eq!(bad.check_shape(&t), Err(Error::Key));
+        }
+    }
+
+    #[test]
+    #[ignore = "production template setup and validation, run with --release"]
+    fn owner_registration_and_witness_independent_prefetch() {
+        use crate::tests::{licence, request};
+        let mut setup = Setup::generate().unwrap();
+        let bytes = setup.encode();
+        let owner = setup.verifier().unwrap();
+        let pin = owner.digest();
+        let record = artifact_digest(&bytes).unwrap();
+        assert!(VerifierKey::register_own(&bytes, [0; 32]).is_err());
+        let restored = VerifierKey::register_own(&bytes, record).unwrap();
+        assert_eq!(restored.digest(), pin);
+        assert_eq!(
+            restored.prepared.alpha_g1_beta_g2,
+            Bn254::pairing(setup.0.pk.vk.alpha_g1, setup.0.pk.vk.beta_g2).0
+        );
+        let mut cache = HolderCache::default();
+        let key = cache.prefetch(pin, &bytes).unwrap();
+        let req = request(pin);
+        let plan = req.admit(pin).unwrap();
+        let assignment = |dates: &[&str]| {
+            Relation::prepare(&req, plan, &licence(1, dates, false))
+                .unwrap()
+                .assignment()
+                .unwrap()
+        };
+        let empty = assignment(&[]);
+        let dated = assignment(&["2009-05-23"]);
+        let i = empty[2..]
+            .iter()
+            .zip(&dated[2..])
+            .position(|(a, b)| a.is_zero() && !b.is_zero())
+            .unwrap();
+        let point = &mut setup.0.pk.l_query[i];
+        *point = (*point + G1Affine::generator()).into();
+        let changed = setup.encode();
+        assert_eq!(setup.verifier().unwrap().digest(), pin);
+        assert!(matches!(cache.prefetch(pin, &changed), Err(Error::Key)));
+        assert!(Arc::ptr_eq(
+            &key.pk,
+            &cache.prefetch(pin, &bytes).unwrap().pk
+        ));
+        assert!(VerifierKey::register_own(&changed, record).is_err());
+        let c = licence(1, &[], false);
+        restored
+            .verify(&req, &key.prove(&req, &c).unwrap())
+            .unwrap();
     }
 }

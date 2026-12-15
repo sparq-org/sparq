@@ -9,6 +9,7 @@ use sparq_zk::sig::PublicKey;
 
 #[derive(Clone, Debug)]
 pub struct Issuer {
+    pub schema: u64,
     pub iri: String,
     pub method: String,
     pub key: PublicKey,
@@ -24,6 +25,8 @@ pub struct Request {
     pub until: u64,
     pub max_bytes: u32,
     pub max_results: u32,
+    pub min_credentials: u8,
+    pub max_credentials: u8,
     pub verification_key: Digest,
     pub issuers: Vec<Issuer>,
     pub checks: Vec<String>,
@@ -99,11 +102,17 @@ impl Request {
         {
             return Err(Error::InvalidRequest);
         }
+        if (self.min_credentials, self.max_credentials) != (1, 1) {
+            return Err(Error::Capacity);
+        }
         if !(1..=2).contains(&self.issuers.len()) {
             return Err(Error::Issuer);
         }
         for (i, k) in self.issuers.iter().enumerate() {
-            if !k.key.is_prime_order() || self.issuers[..i].iter().any(|x| x.method == k.method) {
+            if k.schema != columns::SCHEMA
+                || !k.key.is_prime_order()
+                || self.issuers[..i].iter().any(|x| x.method == k.method)
+            {
                 return Err(Error::Issuer);
             }
             columns::identity(&k.iri, &k.method).map_err(|_| Error::Issuer)?;

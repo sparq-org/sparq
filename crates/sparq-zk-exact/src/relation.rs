@@ -7,16 +7,21 @@ use ark_ec::PrimeGroup;
 use ark_ed_on_bn254::{EdwardsAffine, EdwardsProjective, Fr as Scalar};
 use ark_r1cs_std::prelude::*;
 use ark_relations::gr1cs::{ConstraintSynthesizer, Result};
-use sparq_merkle_suite::columns::{CAPACITY, COLUMN, MESSAGE};
+use sparq_merkle_suite::columns::{CAPACITY, COLUMN, MESSAGE, SCHEMA};
 
 #[derive(Clone)]
 pub struct Relation {
     pub statement: Statement,
+    pub selected: bool,
+    pub schema: u64,
+    pub e: Fr,
+    pub quotient: Fr,
     pub second: bool,
     pub salt: [Fr; 2],
     pub header: [Fr; 2],
     pub count: usize,
     pub dates: [u32; CAPACITY],
+    pub issuer: EdwardsAffine,
     pub nonce: EdwardsAffine,
     pub response: Scalar,
     pub blinder: Scalar,
@@ -26,11 +31,16 @@ impl Relation {
     pub fn template() -> Self {
         Self {
             statement: Statement::default(),
+            selected: false,
+            schema: SCHEMA,
+            e: Default::default(),
+            quotient: Default::default(),
             second: false,
             salt: Default::default(),
             header: Default::default(),
             count: 0,
             dates: [0; CAPACITY],
+            issuer: Default::default(),
             nonce: Default::default(),
             response: Default::default(),
             blinder: Default::default(),
@@ -42,7 +52,7 @@ impl Relation {
         let mut prev = Bit::TRUE;
         let mut any = Bit::FALSE;
         let mut packed = vec![constant(COLUMN)];
-        let mut word = constant(0);
+        let mut dates = Vec::with_capacity(CAPACITY);
         for (i, &code) in self.dates.iter().enumerate() {
             let live = Bit::new_witness(cs.clone(), || Ok(i < self.count))?;
             live.conditional_enforce_equal(&Bit::FALSE, &!prev)?;
@@ -53,16 +63,11 @@ impl Relation {
             let (date, hit) = date(cs.clone(), code, &live, cutoff)?;
             prev = live;
             any |= hit;
-            word = word * Fr::from(1u64 << 32) + date;
-            if i % 7 == 6 {
-                packed.push(word);
-                word = constant(0);
-            }
+            dates.push(date);
         }
-        for _ in CAPACITY % 7..7 {
-            word *= Fr::from(1u64 << 32)
+        for block in dates.chunks(7) {
+            packed.push(pack(block)?);
         }
-        packed.push(word);
         Ok((count, sponge(&packed), any))
     }
 }
@@ -76,15 +81,30 @@ impl ConstraintSynthesizer<Fr> for Relation {
         for v in x.context.into_iter().chain(x.keys.into_iter().flatten()) {
             words.push(private(v)?)
         }
+        // Exactly one live credential slot. There are no distinctness
+        // comparisons with inactive slots in this template.
+        let selected = Bit::new_witness(cs.clone(), || Ok(self.selected))?;
+        selected.enforce_equal(&Bit::TRUE)?;
+        let has_second = Bit::new_witness(cs.clone(), || Ok(x.has_second))?;
         let second = Bit::new_witness(cs.clone(), || Ok(self.second))?;
-        let select = |i: usize| second.select(&words[7 + i], &words[3 + i]);
-        // Both tuples come from validated public policy, including their points.
+        second.conditional_enforce_equal(&Bit::FALSE, &!&has_second)?;
+        let tuples = &words[3..];
+        let select = |i: usize| second.select(&tuples[5 + i], &tuples[i]);
         let (id1, id2) = (select(0)?, select(1)?);
-        let key = Point::new(select(2)?, select(3)?);
+        let schema = private(self.schema.into())?;
+        schema.enforce_equal(&constant(SCHEMA))?;
+        schema.enforce_equal(&select(4)?)?;
+        // Witness allocation checks the curve and prime subgroup. Bind the
+        // resulting point back to both coordinates of the selected tuple.
+        let key = Point::new_witness(cs.clone(), || Ok(self.issuer))?;
+        key.enforce_not_equal(&Point::zero())?;
+        key.x.enforce_equal(&select(2)?)?;
+        key.y.enforce_equal(&select(3)?)?;
         let cutoff = private(x.cutoff.into())?;
         let (count, column, answer) = self.scan(cs.clone(), &cutoff)?;
         let message = sponge(&[
             constant(MESSAGE),
+            schema,
             id1,
             id2,
             key.x.clone(),
@@ -97,8 +117,6 @@ impl ConstraintSynthesizer<Fr> for Relation {
             column,
         ]);
 
-        // Full canonical base-field bits act on a prime-order point, so
-        // multiplication itself reduces the challenge modulo the group order.
         let r = Point::new_witness(cs.clone(), || Ok(self.nonce))?;
         r.enforce_not_equal(&Point::zero())?;
         let challenge = sponge(&[
@@ -109,18 +127,25 @@ impl ConstraintSynthesizer<Fr> for Relation {
             key.y.clone(),
             message.clone(),
         ]);
+        let e = challenge_scalar(&challenge, &private(self.e)?, &private(self.quotient)?)?;
         let lhs = fixed(
             EdwardsProjective::generator(),
             &scalar(cs.clone(), self.response)?,
         )?;
-        lhs.enforce_equal(&(r + key.scalar_mul_le(challenge.to_bits_le()?.iter())?))?;
+        lhs.enforce_equal(&(r + key.scalar_mul_le(e.iter())?))?;
 
-        let d =
-            sponge(&[constant(DATASET), constant(MESSAGE), constant(1), message]).to_bits_le()?;
+        let d = sponge(&[
+            constant(DATASET),
+            constant(MESSAGE),
+            Wire::from(selected),
+            message,
+        ])
+        .to_bits_le()?;
         let k = fixed(BASES[0], &scalar(cs, self.blinder)?)?
             + fixed(BASES[1], &d[128..])?
             + fixed(BASES[2], &d[..128])?;
-        words.extend([cutoff, Wire::from(answer), k.x, k.y]);
+        words.extend([Wire::from(has_second), cutoff, Wire::from(answer)]);
+        words.extend(compressed(&k)?);
         sponge(&words).enforce_equal(&input)
     }
 }

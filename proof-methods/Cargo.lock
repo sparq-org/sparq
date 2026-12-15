@@ -2534,6 +2534,7 @@ dependencies = [
  "sparq-merkle-suite",
  "sparq-spargebra",
  "sparq-zk",
+ "zeroize",
 ]
 
 [[package]]

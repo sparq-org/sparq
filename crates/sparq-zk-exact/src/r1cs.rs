@@ -61,10 +61,15 @@ pub fn scalar(cs: Cs, value: Scalar) -> Result<Vec<Bit>> {
     let bits = (0..Scalar::MODULUS_BIT_SIZE)
         .map(|i| Bit::new_witness(cs.clone(), || Ok(values.get_bit(i as usize))))
         .collect::<Result<Vec<_>>>()?;
+    enforce_scalar(&bits)?;
+    Ok(bits)
+}
+
+pub fn enforce_scalar(bits: &[Bit]) -> Result<()> {
     let mut max = Scalar::MODULUS;
     max.0[0] -= 1;
-    Bit::enforce_smaller_or_equal_than_le(&bits, max)?;
-    Ok(bits)
+    Bit::enforce_smaller_or_equal_than_le(bits, max)?;
+    Ok(())
 }
 
 pub fn fixed(base: EdwardsProjective, bits: &[Bit]) -> Result<Point> {
@@ -79,7 +84,8 @@ pub fn fixed(base: EdwardsProjective, bits: &[Bit]) -> Result<Point> {
 // Derive the packed word from bounded calendar components. Missing slots
 // use a valid dummy date internally and contribute exactly zero.
 pub fn date(cs: Cs, value: u32, live: &Bit, cutoff: &Wire) -> Result<(Wire, Bit)> {
-    let present = Bit::new_witness(cs.clone(), || Ok(value != 0))?;
+    let code = Wire::new_witness(cs.clone(), || Ok(Fr::from(value)))?;
+    let present = code.is_neq(&constant(0))?;
     present.conditional_enforce_equal(&Bit::FALSE, &!live)?;
     let v = if value == 0 { 10101 } else { value };
     let part = |n: u32, size| -> Result<(Wire, Vec<Bit>)> {
@@ -113,9 +119,44 @@ pub fn date(cs: Cs, value: u32, live: &Bit, cutoff: &Wire) -> Result<(Wire, Bit)
     }
     flags.enforce_equal(&constant(1))?;
     let _ = (limit - &day).to_bits_le_with_top_bits_zero(5)?;
-    let code = year * Fr::from(10000) + month * Fr::from(100) + day;
-    let code = present.select(&code, &constant(0))?;
+    let calendar = year * Fr::from(10000) + month * Fr::from(100) + day;
+    calendar.conditional_enforce_equal(&code, &present)?;
     let delta = cutoff + Fr::from(1u64 << 27) - &code;
     let (bits, _) = delta.to_bits_le_with_top_bits_zero(28)?;
     Ok((code, present & &bits[27]))
+}
+
+/// Canonical Schnorr challenge decomposition in the base field.
+pub fn challenge_scalar(base: &Wire, e: &Wire, quotient: &Wire) -> Result<Vec<Bit>> {
+    let order = Fr::from_bigint(Scalar::MODULUS).expect("scalar order fits");
+    let (bits, _) = e.to_bits_le_with_top_bits_zero(Scalar::MODULUS_BIT_SIZE as usize)?;
+    enforce_scalar(&bits)?;
+    let (q, _) = quotient.to_bits_le_with_top_bits_zero(3)?;
+    (e + quotient * order).enforce_equal(base)?;
+    // At the largest quotient additionally require e <= p - 7L - 1.
+    let last = Bit::kary_and(&q)?;
+    let masked = bits.iter().map(|b| b & &last).collect::<Vec<_>>();
+    Bit::enforce_smaller_or_equal_than_le(
+        &masked,
+        (-order * Fr::from(7) - Fr::from(1)).into_bigint(),
+    )?;
+    Ok(bits)
+}
+
+/// Canonical compressed Edwards encoding, split into y and its high flag.
+/// For odd p the low bit of canonical 2x mod p is one exactly when x > -x.
+pub fn compressed(k: &Point) -> Result<[Wire; 2]> {
+    let sign = (&k.x + &k.x).to_bits_le()?[0].clone();
+    Ok([k.y.clone(), sign.into()])
+}
+
+/// High word first. Final padding is literal zero, with no witness slots.
+pub fn pack(block: &[Wire]) -> Result<Wire> {
+    let mut packed = constant(0);
+    for i in 0..7 {
+        let word = block.get(i).cloned().unwrap_or_else(|| constant(0));
+        let _ = word.to_bits_le_with_top_bits_zero(32)?;
+        packed = packed * Fr::from(1u64 << 32) + word;
+    }
+    Ok(packed)
 }

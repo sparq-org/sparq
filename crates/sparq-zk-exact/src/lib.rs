@@ -10,7 +10,7 @@ mod statement;
 mod witness;
 
 pub use admission::{Issuer, Plan, Request};
-pub use artifacts::{Approved, Setup, VerifierKey};
+pub use artifacts::{Approved, HolderCache, Setup, VerifierKey};
 pub use witness::Evidence;
 
 pub const METHOD: &str = "urn:sparq:vcq:method:exact-g16:v1";

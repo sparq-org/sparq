@@ -428,7 +428,7 @@ fn measure_draft(
 ) -> serde_json::Value {
     use sparq_zk_exact::{Issuer, Request as Draft, service::StoredRequest};
     let holder = method.approved();
-    let v = holder.verifier();
+    let v = method.verifier();
     let template = Draft {
         domain: req.audience.clone(),
         query: req.query.clone(),
@@ -439,6 +439,8 @@ fn measure_draft(
         until: req.valid_until,
         max_bytes: req.max_presentation_bytes,
         max_results: req.max_result_size,
+        min_credentials: 1,
+        max_credentials: 1,
         checks: vec![],
         issuers: req
             .keys
@@ -448,6 +450,7 @@ fn measure_draft(
                     panic!("column key")
                 };
                 Issuer {
+                    schema: sparq_merkle_suite::columns::SCHEMA,
                     iri: k.issuer.clone(),
                     method: k.verification_method.clone(),
                     key,
@@ -460,10 +463,11 @@ fn measure_draft(
     let mut size = 0;
     let store = Store::default();
     for _ in 0..reps {
-        let stored = StoredRequest::create(template.clone(), v).expect("stored request");
+        let stored =
+            StoredRequest::create(template.clone(), v, req.challenge).expect("stored request");
         let start = Instant::now();
-        let local =
-            StoredRequest::read(stored.bytes(), template.issuers.clone(), v).expect("read request");
+        let local = StoredRequest::read(stored.bytes(), template.issuers.clone(), holder)
+            .expect("read request");
         let bytes = local
             .present(holder, &wallet.columns[0], fixtures::now, |_, _| true)
             .expect("presentation");
@@ -473,7 +477,8 @@ fn measure_draft(
             .verify(v, &bytes, &req.audience, &store)
             .expect("verified");
         verifying.push(start.elapsed().as_secs_f64() * 1e3);
-        assert!(answer);
+        assert!(answer.answer);
+        assert_eq!(answer.session, req.challenge);
         size = bytes.len();
     }
     serde_json::json!({"api":"draft","presentation_bytes":size,"holder":stats(proving),"verifier":stats(verifying)})
@@ -518,12 +523,26 @@ fn main() {
         let exact = (method == Method::ExactG16).then(|| {
             let start = Instant::now();
             let setup = sparq_zk_exact::Setup::generate().expect("local verifier setup");
+            let owner = setup.verifier().expect("own key");
             let setup_s = start.elapsed().as_secs_f64();
-            let approved = setup.validate().expect("holder validation");
+            let bytes = setup.encode();
+            let mut cache = sparq_zk_exact::HolderCache::default();
+            let start = Instant::now();
+            cache
+                .prefetch(owner.digest(), &bytes)
+                .expect("holder validation");
+            let cold_s = start.elapsed().as_secs_f64();
+            let start = Instant::now();
+            let approved = cache
+                .prefetch(owner.digest(), &bytes)
+                .expect("cached validation");
+            let cached_s = start.elapsed().as_secs_f64();
             (
-                ExactG16::new(approved),
+                ExactG16::new(owner, approved).expect("matching keys"),
                 setup_s,
-                start.elapsed().as_secs_f64(),
+                cold_s,
+                cached_s,
+                bytes.len(),
             )
         });
         let issued = [Variant::Base, Variant::AgeFlag].map(|variant| {
@@ -557,10 +576,16 @@ fn main() {
                 Method::Bbs => Some(&SelectiveDisclosureBbs),
                 Method::ZkRdf => Some(&ZkRdf),
                 Method::ExactG16 => {
-                    let (pm, setup, prepare) = exact.as_ref().expect("approved template");
+                    let (pm, setup, cold, cached, size) =
+                        exact.as_ref().expect("approved template");
                     line["setup_s"] = (*setup).into();
-                    line["key_validation_s"] = (*prepare - *setup).into();
-                    line["prepare_s"] = (*prepare).into();
+                    line["key_validation_s"] = (*cold).into();
+                    line["key_generation_s"] = (*setup).into();
+                    line["key_check_cold_s"] = (*cold).into();
+                    line["key_check_cached_s"] = (*cached).into();
+                    line["key_bytes"] = (*size).into();
+                    line["shape"] = sparq_zk_exact::PROFILE.into();
+                    line["prepare_s"] = (*setup + *cold).into();
                     line["api"] = "answers".into();
                     line["bounds"] = serde_json::json!({"credentials":1,"quads_per_credential":64});
                     Some(pm)
@@ -573,7 +598,25 @@ fn main() {
                 line["suite"] = declaration.suite.into();
                 let req = request(q.query.text, &authority.keys(method), declaration);
                 measure(pm, &req, wallet, reps).map(|mut row| {
-                    if let Some((method, _, _)) = &exact {
+                    if let Some((method, ..)) = &exact {
+                        // Evidence only, including assignment and mandatory self-check.
+                        row["proving_ms"] = time(
+                            reps,
+                            || {
+                                let mut fresh = req.clone();
+                                rand_core::RngCore::fill_bytes(
+                                    &mut rand_core::OsRng,
+                                    &mut fresh.challenge,
+                                );
+                                let digest = fresh.digest().expect("request");
+                                (fresh, digest)
+                            },
+                            |(fresh, digest)| {
+                                method
+                                    .make_evidence(&fresh, digest, wallet, [0; 32], &fixtures::now)
+                                    .expect("evidence")
+                            },
+                        );
                         row["draft"] = measure_draft(method, &req, wallet, reps);
                     }
                     row
@@ -620,12 +663,12 @@ fn main() {
 #[ignore = "local Groth16 setup, run with --release"]
 fn exact_adapter() {
     let authority = Authority::generate();
-    let method = ExactG16::new(
-        sparq_zk_exact::Setup::generate()
-            .unwrap()
-            .validate()
-            .unwrap(),
-    );
+    let setup = sparq_zk_exact::Setup::generate().unwrap();
+    let owner = setup.verifier().unwrap();
+    let key = sparq_zk_exact::HolderCache::default()
+        .prefetch(owner.digest(), &setup.encode())
+        .unwrap();
+    let method = ExactG16::new(owner, key).unwrap();
     let declaration = method.declaration();
     assert_eq!(declaration.mode, Mode::Hidden);
     assert_eq!(declaration.result_kind, ResultKind::Exact);
@@ -650,6 +693,29 @@ fn exact_adapter() {
     req.challenge[0] ^= 1;
     let negative = prove(&method, &req, &wallet, &options()).unwrap();
     assert_eq!(check(&req, &negative).unwrap().result, Answer::Ask(false));
+    let mut mixed = req.clone();
+    mixed.methods.push(FullDisclosure.declaration());
+    assert_eq!(
+        prove(&method, &mixed, &wallet, &options()),
+        Err(Rejection::Method)
+    );
+    let mut mixed = req.clone();
+    mixed.keys.extend(authority.keys(Method::Full));
+    assert_eq!(
+        prove(&method, &mixed, &wallet, &options()),
+        Err(Rejection::Issuer)
+    );
+    let mut many = authority.issue(Method::ExactG16, Variant::Base);
+    many.columns.extend(wallet.columns.clone());
+    assert_eq!(
+        prove(&method, &req, &many, &options()),
+        Err(Rejection::Credential)
+    );
+    many.columns.clear();
+    assert_eq!(
+        prove(&method, &req, &many, &options()),
+        Err(Rejection::Credential)
+    );
     req.required_checks.push("validityTime".into());
     assert_eq!(
         prove(&method, &req, &wallet, &options()),

@@ -8,6 +8,9 @@ use sparq_canon::{canonicalize_nquads_bounded, CanonicalizationLimits};
 use sparq_zk::{poseidon2::hash, sig};
 
 pub const SUITE: &str = "schnorr-poseidon2-columns-v1";
+/// Fixed schema for the complete licence projection, separate from the suite.
+pub const SCHEMA: u64 = u64::from_be_bytes(*b"LICENCE1");
+pub const LICENCE: &str = "https://licensing.example/vocab#DrivingLicence";
 pub const DATE: &str = "https://schema.org/birthDate";
 pub const CAPACITY: usize = 64;
 pub const MESSAGE: u64 = u64::from_be_bytes(*b"EXACTMS1");
@@ -25,6 +28,7 @@ const LIMITS: CanonicalizationLimits = CanonicalizationLimits {
 /// have a single encoding under this suite.
 #[derive(Clone)]
 pub struct Credential {
+    pub schema: u64,
     pub document: String,
     pub method: String,
     pub key: sig::PublicKey,
@@ -36,6 +40,7 @@ pub struct Credential {
 /// assertion configuration, graph, dictionary, residual partition and root.
 #[derive(Clone)]
 pub struct Opening {
+    pub schema: u64,
     pub issuer: String,
     pub count: usize,
     pub header: [Fr; 2],
@@ -92,7 +97,12 @@ fn project(document: &str) -> Result<Opening, Error> {
     let mut roots = rows.iter().filter(|q| q.predicate.as_str()=="http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
         && matches!(&q.object,Term::NamedNode(n) if n.as_str()=="https://www.w3.org/2018/credentials#VerifiableCredential"));
     let root = &roots.next().ok_or(INVALID)?.subject;
-    if roots.next().is_some() || rows.len() > CAPACITY {
+    let licence = rows.iter().any(|q| {
+        &q.subject == root
+            && q.predicate.as_str() == "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+            && matches!(&q.object,Term::NamedNode(n) if n.as_str()==LICENCE)
+    });
+    if !licence || roots.next().is_some() || rows.len() > CAPACITY {
         return Err(INVALID);
     }
     let mut issuer = None;
@@ -153,6 +163,7 @@ fn project(document: &str) -> Result<Opening, Error> {
         frame(&mut h, term.as_bytes())
     }
     Ok(Opening {
+        schema: SCHEMA,
         issuer: issuer.ok_or(INVALID)?,
         count: rows.len(),
         header: limbs(&h.finalize().into()),
@@ -173,6 +184,7 @@ impl Opening {
         let [d, e] = self.header;
         Ok(hash(&[
             Fr::from(MESSAGE),
+            Fr::from(self.schema),
             a,
             b,
             key.0.x,
@@ -196,8 +208,12 @@ pub fn issue(
 ) -> Result<Credential, Error> {
     let document = canonicalize_nquads_bounded(input, &LIMITS).map_err(|_| INVALID)?;
     let pk = key.public_key();
+    if !pk.is_prime_order() {
+        return Err(INVALID);
+    }
     let message = project(&document)?.message(method, pk, &salt)?;
     Ok(Credential {
+        schema: SCHEMA,
         document,
         method: method.into(),
         key: pk,
@@ -207,7 +223,10 @@ pub fn issue(
 }
 
 pub fn open(c: &Credential) -> Result<Opening, Error> {
-    if canonicalize_nquads_bounded(&c.document, &LIMITS).map_err(|_| INVALID)? != c.document {
+    if c.schema != SCHEMA
+        || !c.key.is_prime_order()
+        || canonicalize_nquads_bounded(&c.document, &LIMITS).map_err(|_| INVALID)? != c.document
+    {
         return Err(INVALID);
     }
     let o = project(&c.document)?;

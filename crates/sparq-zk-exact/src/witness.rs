@@ -41,7 +41,9 @@ impl Relation {
         let index = req
             .issuers
             .iter()
-            .position(|k| k.iri == o.issuer && k.method == c.method && k.key == c.key)
+            .position(|k| {
+                k.schema == o.schema && k.iri == o.issuer && k.method == c.method && k.key == c.key
+            })
             .ok_or(Error::Issuer)?;
         let Plan::AnyBirthDateThrough(cutoff) = plan;
         let answer = o.dates.iter().any(|&d| d != 0 && d <= cutoff);
@@ -50,13 +52,20 @@ impl Relation {
             .message(&c.method, c.key, &c.salt)
             .map_err(|_| Error::Credential)?;
         let statement = Statement::new(req, plan, answer, commit(msg, blinder));
+        let sig = sparq_zk::sig::in_circuit_witness(&c.key, &msg, &c.signature)
+            .ok_or(Error::Credential)?;
         Ok(Self {
             statement,
+            selected: true,
+            schema: o.schema,
+            e: sig.e,
+            quotient: sig.e_k,
             second: index == 1,
             salt: columns::limbs(&c.salt),
             header: o.header,
             count: o.count,
             dates: o.dates,
+            issuer: c.key.0,
             nonce: c.signature.r,
             response: c.signature.s,
             blinder,

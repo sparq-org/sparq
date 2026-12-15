@@ -24,7 +24,7 @@ pub static BASES: LazyLock<[EdwardsProjective; 3]> = LazyLock::new(|| {
             }
             if let Some(p) = Point::get_point_from_y_unchecked(y, false) {
                 let p = p.clear_cofactor();
-                if !p.is_zero() {
+                if !p.is_zero() && p.is_on_curve() && p.is_in_correct_subgroup_assuming_on_curve() {
                     return p.into_group();
                 }
             }
@@ -48,7 +48,8 @@ pub fn commit(message: Fr, r: Scalar) -> Point {
 #[derive(Default, Clone)]
 pub struct Statement {
     pub context: [Fr; 2],
-    pub keys: [[Fr; 4]; 2],
+    pub keys: [[Fr; 5]; 2],
+    pub has_second: bool,
     pub cutoff: u32,
     pub answer: bool,
     pub commitment: Point,
@@ -81,16 +82,20 @@ impl Statement {
         h.update(req.max_bytes.to_be_bytes());
         h.update(req.max_results.to_be_bytes());
         h.update(req.verification_key);
+        h.update([req.min_credentials, req.max_credentials]);
         h.update([req.issuers.len() as u8]);
         let context: Digest = h.finalize().into();
         let keys = std::array::from_fn(|i| {
-            let k = req.issuers.get(i).unwrap_or(&req.issuers[0]);
+            let Some(k) = req.issuers.get(i) else {
+                return [Fr::from(0); 5];
+            };
             let [a, b] = identity(&k.iri, &k.method).expect("admitted");
-            [a, b, k.key.0.x, k.key.0.y]
+            [a, b, k.key.0.x, k.key.0.y, k.schema.into()]
         });
         Self {
             context: limbs(&context),
             keys,
+            has_second: req.issuers.len() == 2,
             cutoff,
             answer,
             commitment,
@@ -101,10 +106,11 @@ impl Statement {
         words.extend(self.context);
         words.extend(self.keys.into_iter().flatten());
         words.extend([
+            self.has_second.into(),
             self.cutoff.into(),
             self.answer.into(),
-            self.commitment.x,
             self.commitment.y,
+            (self.commitment.x > -self.commitment.x).into(),
         ]);
         hash(&words)
     }

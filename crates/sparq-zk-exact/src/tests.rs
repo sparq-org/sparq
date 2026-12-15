@@ -10,12 +10,13 @@ const QUERY: &str = r#"PREFIX schema: <https://schema.org/> PREFIX xsd: <http://
 ASK { ?driver schema:birthDate ?dob . FILTER(?dob <= "2009-05-23"^^xsd:date) }"#;
 fn issuer(i: u8) -> Issuer {
     Issuer {
+        schema: columns::SCHEMA,
         iri: format!("urn:authority:{i}"),
         method: format!("urn:key:{i}"),
         key: keypair_from_seed(&[i; 32]).public_key(),
     }
 }
-fn request(key: Digest) -> Request {
+pub(super) fn request(key: Digest) -> Request {
     Request {
         digest: [8; 32],
         domain: "https://shop.example".into(),
@@ -24,13 +25,15 @@ fn request(key: Digest) -> Request {
         until: 90,
         max_bytes: 4096,
         max_results: 1,
+        min_credentials: 1,
+        max_credentials: 1,
         verification_key: key,
         issuers: vec![issuer(1), issuer(2)],
         checks: vec![],
         query: QUERY.into(),
     }
 }
-fn licence(i: u8, dates: &[&str], flag: bool) -> Credential {
+pub(super) fn licence(i: u8, dates: &[&str], flag: bool) -> Credential {
     let mut text = format!(
         r#"<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
 <urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:authority:{i}> .
@@ -85,24 +88,33 @@ fn e2e() {
     use ark_groth16::{Groth16, Proof};
     use ark_serialize::CanonicalDeserialize;
     let setup = Setup::generate().unwrap();
-    let verifier = setup.verifier();
-    let mut malformed = setup.clone();
-    malformed.pk.delta_g1 = Default::default();
-    assert!(matches!(malformed.validate(), Err(Error::Key)));
-    let mut mismatch = setup.clone();
-    mismatch.pk.a_query[0] = -mismatch.pk.a_query[0];
-    assert!(matches!(mismatch.validate(), Err(Error::Plan)));
-    let mut wrong = setup.clone();
-    wrong.pk.vk.gamma_abc_g1[1] = Default::default();
-    assert!(matches!(wrong.validate(), Err(Error::Key)));
+    let verifier = setup.verifier().unwrap();
     let bytes = setup.encode();
-    assert!(Approved::import(&bytes[..bytes.len() - 1]).is_err());
-    let approved = Approved::import(&bytes).unwrap();
+    let mut cache = HolderCache::default();
+    let pin = verifier.digest();
+    assert!(cache.prefetch(pin, &bytes[..bytes.len() - 1]).is_err());
+    let approved = cache.prefetch(pin, &bytes).unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &approved.pk,
+        &cache.prefetch(pin, &bytes).unwrap().pk
+    ));
+    assert!(matches!(cache.prefetch([0; 32], &bytes), Err(Error::Key)));
     let mut req = request(verifier.digest());
+    let mut invalid = licence(1, &[], false);
+    invalid.document.clear();
+    let mut unpinned = req.clone();
+    unpinned.verification_key = [0; 32];
+    assert!(matches!(
+        approved.prove(&unpinned, &invalid),
+        Err(Error::Key)
+    ));
     let c = licence(1, &["1990-04-12"], false);
     let e = approved.prove(&req, &c).unwrap();
     assert!(e.answer);
     verifier.verify(&req, &e).unwrap();
+    let mut damaged = approved.clone();
+    std::sync::Arc::make_mut(&mut damaged.pk).delta_g1 = Default::default();
+    assert!(matches!(damaged.prove(&req, &c), Err(Error::Proof)));
     for (i, dates, flag, expected) in [
         (1, vec!["1990-04-12"], true, true),
         (2, vec!["2009-05-23"], false, true),
@@ -180,7 +192,7 @@ fn e2e() {
         .unwrap();
     changed.proof = encode(&p);
     assert_eq!(verifier.verify(&req, &changed), Err(Error::Encoding));
-    let other = Setup::generate().unwrap().verifier();
+    let other = Setup::generate().unwrap().verifier().unwrap();
     assert_eq!(other.verify(&req, &e), Err(Error::Key));
     req.verification_key = other.digest();
     assert_eq!(other.verify(&req, &e), Err(Error::Proof));
@@ -194,10 +206,11 @@ fn e2e() {
 }
 
 fn draft(approved: &Approved, v: &VerifierKey, c: &Credential) {
-    use service::StoredRequest;
+    use service::{Acceptance, StoredRequest};
+    let session = [33; 32];
     let req = request(v.digest());
-    let stored = StoredRequest::create(req.clone(), v).unwrap();
-    let holder = StoredRequest::read(stored.bytes(), req.issuers.clone(), v).unwrap();
+    let stored = StoredRequest::create(req.clone(), v, session).unwrap();
+    let holder = StoredRequest::read(stored.bytes(), req.issuers.clone(), approved).unwrap();
     let present = |c: &Credential| holder.present(approved, c, || req.from, |_, a| a).unwrap();
     let first = present(c);
     for other in [
@@ -225,12 +238,25 @@ fn draft(approved: &Approved, v: &VerifierKey, c: &Credential) {
     let mut doc: serde_json::Value = serde_json::from_slice(stored.bytes()).unwrap();
     doc["holderBinding"] = serde_json::json!({});
     assert!(matches!(
-        StoredRequest::read(doc.to_string().as_bytes(), req.issuers.clone(), v),
+        StoredRequest::read(doc.to_string().as_bytes(), req.issuers.clone(), approved),
         Err(Error::UnsupportedChecks)
     ));
     doc.as_object_mut().unwrap().remove("holderBinding");
+    let original = doc.clone();
+    for field in ["minCredentials", "maxCredentials", "schema"] {
+        let mut changed = original.clone();
+        changed["proofMethod"][0]["parameters"][field] = 0.into();
+        assert!(StoredRequest::read(
+            changed.to_string().as_bytes(),
+            req.issuers.clone(),
+            approved
+        )
+        .is_err());
+    }
     doc["proofMethod"][0]["parameters"]["profile"] = "other".into();
-    assert!(StoredRequest::read(doc.to_string().as_bytes(), req.issuers.clone(), v).is_err());
+    assert!(
+        StoredRequest::read(doc.to_string().as_bytes(), req.issuers.clone(), approved).is_err()
+    );
     #[cfg(unix)]
     {
         let dir = tempfile::tempdir().unwrap();
@@ -246,16 +272,29 @@ fn draft(approved: &Approved, v: &VerifierKey, c: &Credential) {
             check(&vec![0; req.max_bytes as usize + 1]),
             Err(Error::Capacity)
         );
-        assert_eq!(check(&first), Ok(true));
+        assert_eq!(
+            holder.verify(v, &first, &req.domain, &store),
+            Err(Error::InvalidRequest)
+        );
+        assert_eq!(
+            check(&first),
+            Ok(Acceptance {
+                session,
+                answer: true
+            })
+        );
         assert_eq!(check(&first), Err(Error::Replay));
-        let other = StoredRequest::create(req.clone(), v).unwrap();
+        let other = StoredRequest::create(req.clone(), v, session).unwrap();
         let false_bytes = other
             .present(approved, &licence(1, &[], false), || req.from, |_, a| !a)
             .unwrap();
         assert_eq!(check(&false_bytes), Err(Error::Encoding));
         assert_eq!(
             other.verify(v, &false_bytes, &req.domain, &store),
-            Ok(false)
+            Ok(Acceptance {
+                session,
+                answer: false
+            })
         );
     }
 }
@@ -282,6 +321,7 @@ fn issuer_projection_refusals() {
         "#issuer>",
         "#credentialSubject>",
         "#VerifiableCredential>",
+        "#DrivingLicence>",
     ] {
         assert!(issue(&c.document.replace(change, "#unknown>")).is_err());
     }
@@ -325,6 +365,7 @@ fn admission_and_import() {
     for change in [
         |c: &mut Credential| c.document = c.document.replace("Alex", "Alec"),
         |c: &mut Credential| c.document = c.document.replace("2000-02-29", "2000-02-28"),
+        |c: &mut Credential| c.schema ^= 1,
         |c: &mut Credential| c.salt[0] ^= 1,
         |c: &mut Credential| c.method.push('x'),
         |c: &mut Credential| c.key = issuer(2).key,
@@ -400,5 +441,231 @@ fn differential_date_subsets() {
         let r = Relation::prepare(&req, plan, &c).unwrap();
         assert_eq!(r.statement.answer, expected);
         assert!(satisfied(r));
+    }
+}
+
+#[test]
+fn differential_cutoff_policy() {
+    // The only admitted comparison is a plain, valid date with <=.
+    let mut cases = vec![];
+    for op in ["<", "<=", "=", ">=", ">", "!="] {
+        let query = QUERY.replace("<=", op);
+        cases.push((query.clone(), op == "<="));
+        cases.push((
+            query.replace("FILTER(", "FILTER(!(").replace(") }", ")) }"),
+            false,
+        ));
+    }
+    for literal in [
+        r#""2009-05-23+14:00"^^xsd:date"#,
+        r#""2009-05-23-14:00"^^xsd:date"#,
+        r#""2009-05-23Z"^^xsd:date"#,
+        r#""2009-05-23T00:00:00Z"^^xsd:dateTime"#,
+        r#""2009-05-23"^^xsd:string"#,
+        r#""2009-05-23""#,
+        r#""2009-02-29"^^xsd:date"#,
+        r#""invalid"^^xsd:date"#,
+    ] {
+        cases.push((QUERY.replace(r#""2009-05-23"^^xsd:date"#, literal), false));
+    }
+    cases.push((QUERY.replace("https://schema", "http://schema"), false));
+    cases.push((
+        QUERY.replace("http://www.w3.org", "https://www.w3.org"),
+        false,
+    ));
+    cases.push((QUERY.replace("2009-05-23", "2009-05-22"), true));
+    for date in [
+        None,
+        Some("2009-05-22"),
+        Some("2009-05-23"),
+        Some("2009-05-24"),
+    ] {
+        let c = licence(1, &date.into_iter().collect::<Vec<_>>(), false);
+        let graph = sparq_core::Graph::load_str(&c.document, "ntriples").unwrap();
+        for (query, admitted) in &cases {
+            let mut req = request([1; 32]);
+            req.query.clone_from(query);
+            let expected = sparq_engine::ask(&graph, query).unwrap();
+            match req.admit([1; 32]) {
+                Ok(plan) => {
+                    assert!(admitted, "{query}");
+                    let r = Relation::prepare(&req, plan, &c).unwrap();
+                    assert_eq!(r.statement.answer, expected, "{query} {date:?}");
+                    assert!(satisfied(r));
+                }
+                Err(Error::UnsupportedQuery) => assert!(!admitted, "{query}"),
+                other => panic!("unexpected admission {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn signed_schema_and_required_slot() {
+    let req = request([1; 32]);
+    let c = licence(1, &[], false);
+    let plan = req.admit([1; 32]).unwrap();
+    let r = Relation::prepare(&req, plan, &c).unwrap();
+    let mut opening = columns::open(&c).unwrap();
+    let signed = opening.message(&c.method, c.key, &c.salt).unwrap();
+    opening.schema ^= 1;
+    assert_ne!(signed, opening.message(&c.method, c.key, &c.salt).unwrap());
+    for change in [
+        |r: &mut Relation| r.selected = false,
+        |r: &mut Relation| r.schema ^= 1,
+        |r: &mut Relation| r.statement.keys[0][4] += Fr::from(1),
+        |r: &mut Relation| r.count = 0,
+    ] {
+        let mut bad = r.clone();
+        change(&mut bad);
+        assert!(!satisfied(bad));
+    }
+    for change in [
+        |r: &mut Request| r.min_credentials = 0,
+        |r: &mut Request| r.max_credentials = 2,
+        |r: &mut Request| r.max_credentials = 0,
+    ] {
+        let mut bad = req.clone();
+        change(&mut bad);
+        assert!(matches!(bad.admit([1; 32]), Err(Error::Capacity)));
+    }
+    for i in 0..2 {
+        let mut bad = req.clone();
+        bad.issuers[i].schema ^= 1;
+        assert!(matches!(bad.admit([1; 32]), Err(Error::Issuer)));
+    }
+    for check in [
+        "validityTime",
+        "earliestCreated",
+        "statusPolicy",
+        "holderBinding",
+    ] {
+        let mut bad = req.clone();
+        bad.checks.push(check.into());
+        assert!(matches!(bad.admit([1; 32]), Err(Error::UnsupportedChecks)));
+    }
+}
+
+#[test]
+fn issuer_membership_and_padding() {
+    use ark_ed_on_bn254::EdwardsAffine;
+    use sparq_zk::sig::PublicKey;
+    let mut req = request([1; 32]);
+    let c = licence(1, &[], false);
+    let torsion = EdwardsAffine::new_unchecked(Fr::from(0), -Fr::from(1));
+    for point in [
+        EdwardsAffine::default(),
+        torsion,
+        (c.key.0 + torsion).into(),
+    ] {
+        for i in 0..2 {
+            let mut bad = req.clone();
+            bad.issuers[i].key = PublicKey(point);
+            assert!(matches!(bad.admit([1; 32]), Err(Error::Issuer)));
+        }
+        let mut r = Relation::prepare(&req, req.admit([1; 32]).unwrap(), &c).unwrap();
+        r.issuer = point;
+        r.statement.keys[0][2] = point.x;
+        r.statement.keys[0][3] = point.y;
+        assert!(!satisfied(r));
+    }
+    req.issuers.truncate(1);
+    let mut r = Relation::prepare(&req, req.admit([1; 32]).unwrap(), &c).unwrap();
+    assert!(!r.statement.has_second);
+    assert_eq!(r.statement.keys[1], [Fr::from(0); 5]);
+    assert!(satisfied(r.clone()));
+    // Even an otherwise usable tuple cannot be selected in an inactive slot.
+    r.statement.keys[1] = r.statement.keys[0];
+    r.second = true;
+    assert!(!satisfied(r));
+    let mut off_curve = req;
+    off_curve.issuers[0].key.0.y += Fr::from(1);
+    assert!(matches!(off_curve.admit([1; 32]), Err(Error::Issuer)));
+}
+
+#[test]
+fn bounded_packing_and_zero_fill() {
+    use crate::r1cs::{pack, Wire};
+    use ark_r1cs_std::prelude::*;
+    use ark_relations::gr1cs::ConstraintSystem;
+    let check = |words: &[u64]| {
+        let cs = ConstraintSystem::new_ref();
+        let block = words
+            .iter()
+            .map(|&x| Wire::new_witness(cs.clone(), || Ok(Fr::from(x))).unwrap())
+            .collect::<Vec<_>>();
+        let packed = pack(&block).unwrap();
+        (packed.value().unwrap(), cs.is_satisfied().unwrap())
+    };
+    let (expected, ok) = check(&[20090524, 0]);
+    assert!(ok);
+    assert_eq!(check(&[20090524]), (expected, true));
+    assert_eq!(check(&[20090523, 1 << 32]), (expected, false));
+    for i in 0..7 {
+        let mut words = [0; 7];
+        words[i] = 1 << 32;
+        assert!(!check(&words).1);
+    }
+}
+
+#[test]
+fn canonical_challenge_and_response() {
+    use crate::r1cs::{challenge_scalar, enforce_scalar, Wire};
+    use ark_ed_on_bn254::Fr as Scalar;
+    use ark_ff::PrimeField;
+    use ark_r1cs_std::prelude::*;
+    use ark_relations::gr1cs::ConstraintSystem;
+    let order = Fr::from_bigint(Scalar::MODULUS).unwrap();
+    let check = |e: Fr, k: u64| {
+        let cs = ConstraintSystem::new_ref();
+        let private = |x: Fr| Wire::new_witness(cs.clone(), || Ok(x)).unwrap();
+        challenge_scalar(
+            &private(e + order * Fr::from(k)),
+            &private(e),
+            &private(k.into()),
+        )
+        .unwrap();
+        cs.is_satisfied().unwrap()
+    };
+    let limit = -order * Fr::from(7);
+    assert!(check(limit - Fr::from(1), 7));
+    assert!(check(order - Fr::from(1), 6));
+    assert!(!check(limit, 7));
+    assert!(!check(order, 0));
+    assert!(!check(Fr::from(0), 8));
+    let cs = ConstraintSystem::new_ref();
+    let noncanonical = Wire::new_witness(cs.clone(), || Ok(order)).unwrap();
+    let (bits, _) = noncanonical
+        .to_bits_le_with_top_bits_zero(Scalar::MODULUS_BIT_SIZE as usize)
+        .unwrap();
+    enforce_scalar(&bits).unwrap();
+    assert!(!cs.is_satisfied().unwrap());
+}
+
+#[test]
+fn canonical_commitment_bases_and_encoding() {
+    use crate::{
+        r1cs::{compressed, Point},
+        statement::BASES,
+        witness::encode,
+    };
+    use ark_ec::{AffineRepr, CurveGroup};
+    use ark_r1cs_std::prelude::*;
+    use ark_relations::gr1cs::ConstraintSystem;
+    for (i, base) in BASES.iter().enumerate() {
+        let p = base.into_affine();
+        assert!(!p.is_zero() && p.is_on_curve() && p.is_in_correct_subgroup_assuming_on_curve());
+        assert!(!BASES[..i].contains(base));
+        for p in [p, -p] {
+            let cs = ConstraintSystem::new_ref();
+            let k = Point::new_witness(cs.clone(), || Ok(p)).unwrap();
+            let [y, flag] = compressed(&k).unwrap();
+            let mut bytes = encode(&y.value().unwrap());
+            if flag.value().unwrap() == Fr::from(1) {
+                bytes[31] |= 128;
+            }
+            assert_eq!(bytes, encode(&p));
+            assert!(cs.is_satisfied().unwrap());
+        }
     }
 }

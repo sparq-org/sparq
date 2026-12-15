@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use sparq_canon::{canonicalize_nquads_bounded, CanonicalizationLimits};
 use sparq_merkle_suite::{
-    columns::{Credential, SUITE},
+    columns::{Credential, LICENCE, SUITE},
     metadata::multikey,
 };
 
@@ -63,7 +63,7 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
     };
     let from = instant(r.from)?;
     let until = instant(r.until)?;
-    let params = json!({"profile":PROFILE});
+    let params = json!({"profile":PROFILE,"schema":LICENCE,"minCredentials":r.min_credentials,"maxCredentials":r.max_credentials});
     emit("_:r", RDF, "type", format!("<{VCQ}QueryRequest>"));
     emit(
         "_:r",
@@ -167,20 +167,28 @@ fn presentation(r: &Request, e: &Evidence) -> Vec<u8> {
     .into_bytes()
 }
 
+/// Credit only the local session that created the challenge.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Acceptance {
+    pub session: Digest,
+    pub answer: bool,
+}
+
 pub struct StoredRequest {
+    session: Option<Digest>,
     bytes: Vec<u8>,
     request: Request,
 }
 
 impl StoredRequest {
     /// Replace the template's digest, challenge and verifier pin.
-    pub fn create(mut r: Request, v: &VerifierKey) -> Result<Self> {
+    pub fn create(mut r: Request, v: &VerifierKey, session: Digest) -> Result<Self> {
         OsRng.fill_bytes(&mut r.challenge);
         r.verification_key = v.digest();
-        Self::build(r, v)
+        Self::build(r, v.digest(), Some(session))
     }
-    fn build(mut r: Request, v: &VerifierKey) -> Result<Self> {
-        r.admit(v.digest())?;
+    fn build(mut r: Request, pin: Digest, session: Option<Digest>) -> Result<Self> {
+        r.admit(pin)?;
         let (bytes, h) = request_bytes(&r)?;
         r.digest = h;
         // Bound both answers without inspecting a wallet.
@@ -197,13 +205,17 @@ impl StoredRequest {
         {
             return Err(Error::Capacity);
         }
-        Ok(Self { bytes, request: r })
+        Ok(Self {
+            session,
+            bytes,
+            request: r,
+        })
     }
 
     /// Independently reconstruct every field against locally resolved issuer
     /// tuples and the approved verifier key. Exact re-encoding rejects unknown,
     /// duplicate, omitted or noncanonical members, including nested ones.
-    pub fn read(bytes: &[u8], issuers: Vec<Issuer>, v: &VerifierKey) -> Result<Self> {
+    pub fn read(bytes: &[u8], issuers: Vec<Issuer>, holder: &Approved) -> Result<Self> {
         if bytes.len() > MAX_REQUEST {
             return Err(Error::Capacity);
         }
@@ -225,7 +237,16 @@ impl StoredRequest {
                 .and_then(|n| u32::try_from(n).ok())
                 .ok_or(Error::Encoding)
         };
+        let params = &doc["proofMethod"][0]["parameters"];
+        let count = |k: &str| {
+            params[k]
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .ok_or(Error::Capacity)
+        };
         let r = Request {
+            min_credentials: count("minCredentials")?,
+            max_credentials: count("maxCredentials")?,
             digest: [0; 32],
             domain: text(&doc["domain"])?.into(),
             challenge: digest(&doc["challenge"])?,
@@ -238,7 +259,7 @@ impl StoredRequest {
             checks: vec![],
             query: text(&doc["query"])?.into(),
         };
-        let stored = Self::build(r, v)?;
+        let stored = Self::build(r, holder.digest(), None)?;
         if stored.bytes != bytes {
             return Err(Error::Encoding);
         }
@@ -280,7 +301,8 @@ impl StoredRequest {
         bytes: &[u8],
         domain: &str,
         store: &impl AcceptOnce,
-    ) -> Result<bool> {
+    ) -> Result<Acceptance> {
+        let session = self.session.ok_or(Error::InvalidRequest)?;
         let r = &self.request;
         if bytes.len() > r.max_bytes as usize || bytes.len() > 2 * MAX_REQUEST {
             return Err(Error::Capacity);
@@ -299,7 +321,10 @@ impl StoredRequest {
         }
         v.verify(r, &e)?;
         store.accept_once(r.challenge, r.from, r.until)?;
-        Ok(e.answer)
+        Ok(Acceptance {
+            session,
+            answer: e.answer,
+        })
     }
 }
 

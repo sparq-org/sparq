@@ -18,12 +18,12 @@ fn method(m: Method) -> &'static dyn ProofMethod {
         Method::ExactG16 => {
             static EXACT: std::sync::OnceLock<ExactG16> = std::sync::OnceLock::new();
             EXACT.get_or_init(|| {
-                ExactG16::new(
-                    sparq_zk_exact::Setup::generate()
-                        .unwrap()
-                        .validate()
-                        .unwrap(),
-                )
+                let setup = sparq_zk_exact::Setup::generate().unwrap();
+                let owner = setup.verifier().unwrap();
+                let key = sparq_zk_exact::HolderCache::default()
+                    .prefetch(owner.digest(), &setup.encode())
+                    .unwrap();
+                ExactG16::new(owner, key).unwrap()
             })
         }
         Method::Circuit => unreachable!("needs nargo and bb"),

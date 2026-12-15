@@ -3,32 +3,45 @@ use super::*;
 use sparq_merkle_suite::columns;
 use sparq_zk_exact as g16;
 
-pub struct ExactG16(g16::Approved);
+pub struct ExactG16 {
+    owner: g16::VerifierKey,
+    holder: g16::Approved,
+}
 
 impl ExactG16 {
     /// Accept only holder-validated artifacts, pinned in the stored declaration.
-    pub fn new(key: g16::Approved) -> Self {
-        Self(key)
+    pub fn new(owner: g16::VerifierKey, holder: g16::Approved) -> Outcome<Self> {
+        if owner.digest() != holder.digest() {
+            return Err(Rejection::Pin);
+        }
+        Ok(Self { owner, holder })
+    }
+    pub fn verifier(&self) -> &g16::VerifierKey {
+        &self.owner
     }
     pub fn approved(&self) -> &g16::Approved {
-        &self.0
+        &self.holder
     }
     fn request(&self, r: &Request, digest: Digest) -> Outcome<g16::Request> {
+        if r.methods.as_slice() != [self.declaration()] {
+            return Err(Rejection::Method);
+        }
         if r.commitment.is_some() {
             return Err(Rejection::Commitment);
         }
         let issuers = r
             .keys
             .iter()
-            .filter_map(|k| match k.key {
-                Key::Columns(key) => Some(g16::Issuer {
+            .map(|k| match k.key {
+                Key::Columns(key) => Ok(g16::Issuer {
+                    schema: columns::SCHEMA,
                     iri: k.issuer.clone(),
                     method: k.verification_method.clone(),
                     key,
                 }),
-                _ => None,
+                _ => Err(Rejection::Issuer),
             })
-            .collect();
+            .collect::<Outcome<Vec<_>>>()?;
         Ok(g16::Request {
             digest,
             domain: r.audience.clone(),
@@ -37,7 +50,9 @@ impl ExactG16 {
             until: r.valid_until,
             max_bytes: r.max_presentation_bytes,
             max_results: r.max_result_size,
-            verification_key: self.0.verifier().digest(),
+            min_credentials: 1,
+            max_credentials: 1,
+            verification_key: self.owner.digest(),
             issuers,
             checks: r.required_checks.clone(),
             query: r.query.clone(),
@@ -61,8 +76,13 @@ impl ProofMethod for ExactG16 {
     fn declaration(&self) -> Declaration {
         Declaration {
             iri: g16::METHOD,
-            verification_key: self.0.verifier().digest().to_vec(),
-            parameters: BTreeMap::from([("profile", g16::PROFILE.into())]),
+            verification_key: self.owner.digest().to_vec(),
+            parameters: BTreeMap::from([
+                ("profile", g16::PROFILE.into()),
+                ("schema", columns::LICENCE.into()),
+                ("minCredentials", "1".into()),
+                ("maxCredentials", "1".into()),
+            ]),
             profile: QueryProfile::DefaultGraph,
             result_kind: ResultKind::Exact,
             suite: columns::SUITE,
@@ -78,10 +98,12 @@ impl ProofMethod for ExactG16 {
         _salt: Digest,
         _now: &dyn Fn() -> u64,
     ) -> Outcome<Evidence> {
+        let req = self.request(r, digest)?;
+        req.admit(self.holder.digest()).map_err(reject)?;
         let [c] = wallet.columns.as_slice() else {
             return Err(Rejection::Credential);
         };
-        let e = self.0.prove(&self.request(r, digest)?, c).map_err(reject)?;
+        let e = self.holder.prove(&req, c).map_err(reject)?;
         Ok(Evidence {
             result: Answer::Ask(e.answer),
             commitment: e.commitment,
@@ -98,8 +120,7 @@ impl ProofMethod for ExactG16 {
         let Answer::Ask(answer) = p.result else {
             return Err(Rejection::ResultForm);
         };
-        self.0
-            .verifier()
+        self.owner
             .verify(
                 &self.request(r, p.request_digest)?,
                 &g16::Evidence {

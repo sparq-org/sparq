@@ -6829,6 +6829,7 @@ dependencies = [
  "sparq-spargebra",
  "sparq-zk",
  "tempfile",
+ "zeroize",
 ]
 
 [[package]]
