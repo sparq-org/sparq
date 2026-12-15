@@ -1983,7 +1983,7 @@ mod post_quantum {
     fn member_plans_change_only_their_own_hash() {
         let target = TARGETS[0];
         let default = canonical_plan(target, Size::Small);
-        // Captured from main (9d10fca24), insurance-count with bounds 2/8/2.
+        // Captured from main (18700d3bb), insurance-count with bounds 2/8/2.
         use sha2::{Digest, Sha256};
         assert_eq!(
             blake3::Hash::from(default.hash()).to_hex().as_str(),
@@ -1993,7 +1993,7 @@ mod post_quantum {
         let source = &package.files[&format!("{}/src/main.nr", package.name)];
         assert_eq!(
             format!("{:x}", Sha256::digest(source)),
-            "317bd0e2d48c798b024ce3186be96b533d339ad2162750028f8f24fc3956d8a0"
+            "98339ca57226f56d16462b98a686ed3049a1ab8193b8d3645b6b586ec79d44a2"
         );
         assert_eq!(
             default.hash(),
