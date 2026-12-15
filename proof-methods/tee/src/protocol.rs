@@ -96,6 +96,21 @@ pub fn attest(
     })
 }
 
+/// Draws a fresh commitment salt from the operating system's random number
+/// generator. A holder draws one for each presentation, so the dataset
+/// commitment reveals nothing about credentials it has committed to before.
+///
+/// # Errors
+/// The operating system has no randomness to give.
+pub fn draw_salt() -> Result<[u8; 32], Rejected> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut salt = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut salt)
+        .map_err(|_| Rejected("no operating-system randomness for the salt"))?;
+    Ok(salt)
+}
+
 /// Writes one length-prefixed message.
 pub fn write_message(stream: &mut impl Write, body: &[u8]) -> std::io::Result<()> {
     let length = u32::try_from(body.len())

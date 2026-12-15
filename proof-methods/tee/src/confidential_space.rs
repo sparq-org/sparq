@@ -299,9 +299,14 @@ pub struct Attestation {
     pub issued_at: u64,
 }
 
-/// Verifier side: as [`crate::verify`], for a `gcp-confidential-space`
-/// proof checked against `policy` at `now_ms` (milliseconds since the Unix
-/// epoch).
+/// Building block of the verifier: as [`crate::verify`], for a
+/// `gcp-confidential-space` proof checked against `policy` at `now_ms`
+/// (milliseconds since the Unix epoch).
+///
+/// Like [`crate::verify`] it is not the protocol entry point: it neither
+/// binds an audience, validity window or challenge of a query request nor
+/// consumes anything. Verify answers with the `TeeAttestation` method of
+/// `sparq-zk-answers`.
 ///
 /// # Errors
 /// Another version or platform; a request in another signature mode than

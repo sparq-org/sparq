@@ -7,9 +7,11 @@ pub struct ZkRdf;
 
 fn refusal(error: Error) -> Rejection {
     match error {
-        Error::FalseAsk | Error::NoSolutions | Error::UnsupportedComparison => {
-            Rejection::ZkRdf(error)
-        }
+        // `ResultNotProvable` is the specification's RESULT_NOT_PROVABLE_ERROR.
+        Error::ResultNotProvable
+        | Error::FalseAsk
+        | Error::NoSolutions
+        | Error::UnsupportedComparison => Rejection::ZkRdf(error),
         Error::AbsenceDependent | Error::Aggregate => Rejection::RequiresCompleteDataset,
         Error::UnsupportedQuery => Rejection::UnsupportedQuery,
         Error::InvalidKey | Error::UntrustedIssuer => Rejection::Issuer,
@@ -18,6 +20,7 @@ fn refusal(error: Error) -> Rejection {
         Error::Capacity => Rejection::Capacity,
         Error::WrongAnswer => Rejection::ResultMismatch,
         Error::InvalidProof | Error::Evaluation => Rejection::InvalidProof,
+        Error::SelectionLimit { limit } => Rejection::SelectionLimit { limit },
     }
 }
 

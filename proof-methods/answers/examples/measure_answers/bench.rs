@@ -54,6 +54,7 @@ pub fn is_refusal(e: &Rejection) -> bool {
                     | Z::AbsenceDependent
                     | Z::Aggregate
                     | Z::FalseAsk
+                    | Z::ResultNotProvable
                     | Z::NoSolutions
                     | Z::Capacity
             )
