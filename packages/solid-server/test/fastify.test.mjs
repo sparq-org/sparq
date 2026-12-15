@@ -2,7 +2,7 @@
 // Fastify instance driving the REAL wasm pod (no stubs), via fastify's bundled inject()
 // (light-my-request), so no listener socket is needed.
 //
-// The `^5.12.5` peer range is exercised through the `fastify` workspace devDependency
+// The peer range is exercised through the `fastify` workspace devDependency
 // installed by the root `npm ci`, so a failed import is a broken environment and FAILS the
 // suite — it never skips. (Fastify 4.x was dropped: it is end of life with no release fixing
 // GHSA-p68q-wchp-6fh7.)

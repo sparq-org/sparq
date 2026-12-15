@@ -100,6 +100,9 @@ The profile takes issuer keys directly. It supports bearer credentials and
 rejects additional required checks. ASK and unordered SELECT use a restricted
 SPARQL fragment with basic patterns, joins, unions and comparisons. SELECT cells
 are RDF term strings or null. Backend admission and capacity limits also apply.
+The shared answer format has no graph variant. Both `Circuit::prepare` and
+`Circuit::prepare_ecdsa` return `Rejection::UnsupportedQuery` for CONSTRUCT
+before compiling a key.
 
 ### Full and selective disclosure
 

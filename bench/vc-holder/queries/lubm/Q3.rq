@@ -1,0 +1,5 @@
+# LUBM Q3 per holder. holder: asstprof. primary: PublicationRecordCredential. tier: extensional.
+# The author constant is the holder (AssistantProfessor0 of Department0 when available).
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX ub: <http://swat.cse.lehigh.edu/onto/univ-bench.owl#>
+SELECT ?X WHERE { ?X rdf:type ub:Publication . ?X ub:publicationAuthor {{author=<http://www.Department0.University0.edu/AssistantProfessor0>}} . }
