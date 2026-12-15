@@ -1205,7 +1205,7 @@ classical and quantum bounds.
   key pair (@sec-disc-sec-trust). _Assumed_: the editors know of no analysis of
   `ecdsa-sd-2023` as a whole.
 - *Bb.* BBS signature unforgeability is _proved_ in #cite("TESSARO-ZHU-2023") under the
-  $q$-strong Diffie–Hellman assumption, with $q$ the maximum number of signing queries,
+  two-group $q$-strong Diffie–Hellman assumption of DL-BLS12, with $q$ the maximum number of signing queries,
   for a fixed message count, sampled generators and a random signature exponent. For the
   #dfn[interactive protocol] of that paper, in
   which the verifier supplies a challenge during the exchange, special soundness is

@@ -1315,8 +1315,8 @@ every step marked _assumed_.
   (@sec-zkrdf-config). The signature of step 1 itself can be a new one on that list.
   That issuance gives the non-identity `B(msgs)` of base-form step 3, whatever signature
   step 1 yields: an identity `B(msgs)` gives an identity `A`, which fails step 4 of Issue Credential.
-  #cite("TESSARO-ZHU") proves unforgeability under the $q$-strong Diffie-Hellman
-  assumption for a fixed number of messages, sampled generators and a random `e`. For the
+  #cite("TESSARO-ZHU") proves unforgeability under the two-group $q$-strong Diffie–Hellman
+  assumption of DL-BLS12 for a fixed number of messages, sampled generators and a random `e`. For the
   hash-derived `e` and generators and the varying message counts of this profile it is
   _assumed_. By #rref("ZKRDF-29") the list is the Messages of a graph of the profile, the
   #dfn[graph of step 3]. Equal term messages then mean equal terms, and a message in a

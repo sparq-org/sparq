@@ -3,7 +3,7 @@
   "sources": {
     "shapes": {
       "path": "site/public/ns/vcq/shapes.ttl",
-      "sha256": "dd4ed45898e0fa0dc4d0111fa203ece343430adba828a099706354d0ddfbf67c"
+      "sha256": "6baf40d96558ee5732bafd5f14413249291e20d2eb3d7bb64c96c9774c430438"
     },
     "vocabulary": {
       "path": "site/public/ns/vcq/vcq.ttl",
@@ -890,7 +890,7 @@
           "nodeKind": "sh:BlankNodeOrIRI",
           "in": null,
           "hasValue": null,
-          "node": "vcqsh:TrustRequirementShape",
+          "node": null,
           "pattern": null,
           "flags": null,
           "minLength": null,

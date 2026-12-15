@@ -12,7 +12,8 @@
 # per-object members of a Multikey that several objects describe, empty arrays, duplicate
 # members, member names the contexts do not define, `@context` placement.
 # A request conforms to vcqsh:QueryRequestShape (checked by step 3 of Validate Query Request) and
-# to vcqsh:IssuerPolicyShape (VCQ-REQ-7 to VCQ-REQ-9 and VCQ-ISS-3, checked by step 5).
+# to vcqsh:IssuerPolicyShape (checked by step 5): the whole of each trust requirement, through
+# vcqsh:TrustRequirementShape, and VCQ-REQ-7 to VCQ-REQ-9 and VCQ-ISS-3.
 # For a presentation, validate the union of its graphs except the result graph: the proof node
 # lives in the named graph that sec:proof links. The value of resultGraph is exempt and is not
 # shaped.
@@ -41,7 +42,6 @@ vcqsh:QueryRequestShape a sh:NodeShape ;
     [ sh:path vcq:query ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ;
       sh:order 2 ; sh:description "The query."@en ; rdfs:seeAlso spec:sec-query ] ,
     [ sh:path vcq:trustedIssuers ; sh:minCount 1 ; sh:nodeKind sh:BlankNodeOrIRI ;
-      sh:node vcqsh:TrustRequirementShape ;
       sh:order 3 ; sh:description "The issuer policy."@en ;
       rdfs:seeAlso spec:sec-trust ] ,
     [ sh:path sec:cryptosuite ; sh:datatype sec:cryptosuiteString ;
@@ -108,10 +108,11 @@ vcqsh:QueryRequestShape a sh:NodeShape ;
 vcqsh: sh:declare
   [ sh:prefix "vcq" ; sh:namespace "https://w3id.org/sparq/vcq#"^^xsd:anyURI ] .
 
-# Structure of every trust requirement (step 3 of Validate Query Request): one or more profile
-# IRIs (VCQ-REQ-11) and, for each form that its `type` names, the closed member set of that form
-# (VCQ-DOC-13, VCQ-REQ-10). That the type is single and the same for every requirement
-# (VCQ-REQ-7) is checked by vcqsh:IssuerPolicyShape.
+# Structure of every trust requirement, applied by vcqsh:IssuerPolicyShape and checked by step 5
+# of Validate Query Request (MALFORMED_REQUEST_ERROR), after the requirement's `type` (VCQ-REQ-7):
+# one or more profile IRIs (VCQ-REQ-11) and, for each form that its `type` names, the closed
+# member set of that form (VCQ-DOC-13, VCQ-REQ-10). That the type is single and the same for
+# every requirement (VCQ-REQ-7) is checked by vcqsh:TrustRequirementPolicyShape.
 vcqsh:TrustRequirementShape a sh:NodeShape ;
   rdfs:label "Trust requirement"@en ;
   rdfs:isDefinedBy spec:sec-trust ;
@@ -169,14 +170,16 @@ vcqsh:OpenIssuersShape a sh:NodeShape ;
       sh:order 2 ; sh:description "The accepted issuance profiles (VCQ-REQ-11)."@en ;
       rdfs:seeAlso spec:sec-accepted-securing ] .
 
-# The issuer policy (VCQ-REQ-7 to VCQ-REQ-9, VCQ-ISS-3), checked by step 5 of Validate Query
-# Request: every trust requirement has one type of Table 2, the same for all, and names no
-# reserved profile; a trust-list reference is one requirement with its URL and digest; open
-# issuers are one requirement with the signature mode `revealed` alone.
+# The issuer policy, checked by step 5 of Validate Query Request: every trust requirement has
+# the structure of vcqsh:TrustRequirementShape, one type of Table 2, the same for all
+# (VCQ-REQ-7), and names no reserved profile (VCQ-ISS-3); a trust-list reference is one
+# requirement with its URL and digest (VCQ-REQ-8); open issuers are one requirement with the
+# signature mode `revealed` alone (VCQ-REQ-9).
 vcqsh:IssuerPolicyShape a sh:NodeShape ;
   sh:targetClass vcq:QueryRequest ;
   rdfs:isDefinedBy spec:sec-trust ;
-  sh:property [ sh:path vcq:trustedIssuers ; sh:node vcqsh:TrustRequirementPolicyShape ] ;
+  sh:property [ sh:path vcq:trustedIssuers ;
+                sh:node vcqsh:TrustRequirementShape , vcqsh:TrustRequirementPolicyShape ] ;
   sh:xone (
     [ sh:property [ sh:path vcq:trustedIssuers ;
                     sh:node [ sh:property [ sh:path rdf:type ; sh:hasValue vcq:IssuerKeys ] ] ] ]
@@ -194,9 +197,9 @@ vcqsh:TrustRequirementPolicyShape a sh:NodeShape ;
       sh:in ( vcq:TrustListReference vcq:OpenIssuers vcq:IssuerKeys ) ] ,
     [ sh:path vcq:securingMechanism ; sh:not [ sh:in ( vcq:VcSdJwt vcq:SdJwtVc ) ] ] .
 
-# VCQ-REQ-8: presence, count and value of `trustListUrl` and `trustListDigest`, all checked by
-# step 5 (step 3 checks only that their member names are permitted). The generated table of
-# vcqsh:TrustListReferenceShape takes these constraints too.
+# VCQ-REQ-8: presence, count and value of `trustListUrl` and `trustListDigest`, checked by
+# step 5 after the structure of vcqsh:TrustListReferenceShape (UNSUPPORTED_ISSUER_POLICY_ERROR).
+# The generated table of vcqsh:TrustListReferenceShape takes these constraints too.
 vcqsh:TrustListReferencePolicyShape a sh:NodeShape ;
   rdfs:isDefinedBy spec:sec-trust ;
   sh:node vcqsh:TrustListReferenceShape ;

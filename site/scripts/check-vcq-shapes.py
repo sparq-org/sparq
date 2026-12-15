@@ -20,18 +20,23 @@ Checks:
   3. a request's reuseMode list and a presentation's reuseMode expand to vcq:freshProof, and a
      CONSTRUCT resultGraph yields one named graph linked from the root (Issue 3);
   4. every positive case conforms to shapes.ttl and every mutated copy does not; for requests,
-     a fault that step 3 of Validate Query Request reports breaks vcqsh:QueryRequestShape, and a
+     a fault that step 3 of Validate Query Request reports breaks vcqsh:QueryRequestShape, a
+     fault inside a trust requirement breaks vcqsh:TrustRequirementShape alone (step 5), and a
      fault of the issuer policy (step 5) breaks vcqsh:IssuerPolicyShape alone;
   5. the JSON-level rules of VCQ-DOC-13 that the shapes cannot see, read from the generated
      tables (site/specs/_generated/vcq-shapes.json): the JSON kind of each member, terms spelled
      as the tables show them, the members that each object itself must have (also each object
-     of one Multikey), and the `verificationMethod` of a revealed signature record, which is the
-     Multikey object under open issuers and an IRI string otherwise, and an `id` that is an
-     absolute IRI. Single faults that a later step owns pass the part of these rules that
-     step 3 applies: the presence, count and JSON kind of `trustListUrl` and
-     `trustListDigest` (step 5 of Validate Query Request), the members and kinds inside
-     revealed signature records (Check Revealed Signature Records) and the spelling of the
-     presentation's `signatureMode` (step 10 of Verify Answer Presentation).
+     of one Multikey), pairwise different list elements, the `verificationMethod` of a revealed
+     signature record, which is the Multikey object under open issuers and an IRI string
+     otherwise, and an `id` that is an absolute IRI. Step 3 of Validate Query Request and of
+     Verify Answer Presentation leaves out the inside of each trust requirement (step 5 of
+     Validate) and of each revealed signature record (Check Revealed Signature Records), apart
+     from repeated elements, and the spelling of the presentation's `signatureMode` (step 10 of
+     Verify). Single faults that a later step owns pass the part of these rules that step 3
+     applies;
+  6. the error that Validate Query Request returns for single faults of a request, with the
+     order of its steps 3 and 5 (the query of step 4 is valid), equals the error type of the
+     baseline: MALFORMED_REQUEST_ERROR or UNSUPPORTED_ISSUER_POLICY_ERROR.
 
 Usage: python3 site/scripts/check-vcq-shapes.py [--spec path/to/zksparql-answers.typ]
 With --spec, the fixtures are also compared with the ```json blocks of that source.
@@ -371,6 +376,26 @@ NEGATIVE = {
             ),
         ],
     ),
+    "Multikey of a listed-keys requirement with another type (VCQ-REQ-10)": merged(
+        req,
+        trustedIssuers=[
+            dict(
+                req["trustedIssuers"][0],
+                verificationMethod=[
+                    dict(
+                        req["trustedIssuers"][0]["verificationMethod"][0],
+                        type="https://example.org/OtherKey",
+                    )
+                ],
+            )
+        ],
+    ),
+    "trust requirement with an extra defined member (query)": merged(
+        req, trustedIssuers=[dict(req["trustedIssuers"][0], query="ASK {}")]
+    ),
+    "trust-list reference made from listed keys by its type alone (VCQ-DOC-13)": merged(
+        req, trustedIssuers=[dict(req["trustedIssuers"][0], type="TrustListReference")]
+    ),
     "request without cryptosuite for a Data Integrity profile": merged(
         req, cryptosuite=None
     ),
@@ -400,6 +425,20 @@ NEGATIVE = {
             dict(record, verificationMethod="https://university.example/keys#1")
         ],
     ),
+    "record whose Multikey has another type (VCQ-PRE-6)": merged(
+        open_pres,
+        revealedSignature=[
+            dict(
+                record,
+                verificationMethod=dict(
+                    record["verificationMethod"], type="https://example.org/OtherKey"
+                ),
+            )
+        ],
+    ),
+    "record with an extra defined member (query)": merged(
+        open_pres, revealedSignature=[dict(record, query="ASK {}")]
+    ),
     "proof without proofPurpose": with_proof(pres, proofPurpose=None),
     "proof with an extra member (query)": with_proof(pres, query="x"),
     "proof with a wrong proofPurpose": with_proof(pres, proofPurpose="assertionMethod"),
@@ -420,10 +459,22 @@ POLICY = {
         open_req,
         trustedIssuers=[{"type": "IssuanceProfile", "securingMechanism": ["DataIntegrityRdfc"]}],
     ),
+    "trust requirement with two types, one outside Table 2 (VCQ-REQ-7)": merged(
+        open_req,
+        trustedIssuers=[
+            dict(
+                open_req["trustedIssuers"][0],
+                type=["OpenIssuers", "https://example.org/extra"],
+            )
+        ],
+    ),
     "trust requirement without type (VCQ-REQ-7)": merged(
         open_req, trustedIssuers=[{"securingMechanism": ["DataIntegrityRdfc"]}]
     ),
-    "two trust-list references (VCQ-REQ-8)": merged(checks_req, trustedIssuers=[tlr, tlr]),
+    "two trust-list references (VCQ-REQ-8)": merged(
+        checks_req,
+        trustedIssuers=[tlr, dict(tlr, trustListUrl="https://registry.example/other.bin")],
+    ),
     "trust-list reference without trustListUrl (VCQ-REQ-8)": merged(
         checks_req,
         trustedIssuers=[{k: v for k, v in tlr.items() if k != "trustListUrl"}],
@@ -443,6 +494,9 @@ POLICY = {
                 ],
             )
         ],
+    ),
+    "trust-list URL as a number (VCQ-REQ-8)": merged(
+        checks_req, trustedIssuers=[dict(tlr, trustListUrl=42)]
     ),
     "trust-list URL with the scheme ftp (VCQ-REQ-8)": merged(
         checks_req,
@@ -464,10 +518,13 @@ POLICY = {
     ),
 }
 # Faults that step 3 reports (MALFORMED_REQUEST_ERROR): vcqsh:QueryRequestShape rejects them.
-STEP3 = [
+STEP3 = [n for n in NEGATIVE if n.startswith("request")]
+# Faults inside a trust requirement, which step 5 reports (MALFORMED_REQUEST_ERROR):
+# vcqsh:QueryRequestShape accepts them and vcqsh:TrustRequirementShape rejects them.
+STEP5_STRUCTURE = [
     n
     for n in NEGATIVE
-    if n.startswith(("request", "listed keys", "trust requirement", "trust-list", "Multikey"))
+    if n.startswith(("listed keys", "trust requirement", "trust-list", "Multikey"))
 ]
 
 # ---- 2. and 3. expansion ------------------------------------------------------------------------
@@ -559,7 +616,10 @@ SHAPES_NS = "https://w3id.org/sparq/vcq/shapes#"
 
 
 def conforms(doc, only=None):
-    """Validate against all shapes, or with `only` against that one target shape alone."""
+    """Validate against all shapes, or with `only` against that one target shape alone.
+
+    `TrustRequirementShape` has no target of its own: it is then applied to every element of
+    `trustedIssuers`, as vcqsh:IssuerPolicyShape applies it."""
     g = shapes
     if only is not None:
         g = rdflib.Graph()
@@ -567,6 +627,12 @@ def conforms(doc, only=None):
             if t[1] == SH_TARGET and t[0] != rdflib.URIRef(SHAPES_NS + only):
                 continue
             g.add(t)
+        if only == "TrustRequirementShape":
+            g.add((
+                rdflib.URIRef(SHAPES_NS + only),
+                rdflib.URIRef("http://www.w3.org/ns/shacl#targetObjectsOf"),
+                rdflib.URIRef(VCQ + "trustedIssuers"),
+            ))
     conf, _, text = validate(
         union(to_dataset(doc)),
         shacl_graph=g,
@@ -604,6 +670,19 @@ for name in STEP3:
     else:
         ok(f"step 3: vcqsh:QueryRequestShape rejects {name}")
 
+for name in STEP5_STRUCTURE:
+    req_ok, text = conforms(NEGATIVE[name], only="QueryRequestShape")
+    try:
+        trust_ok, _ = conforms(NEGATIVE[name], only="TrustRequirementShape")
+    except Exception:  # noqa: BLE001
+        trust_ok = False
+    if not req_ok:
+        fail(f"trust requirement fault rejected at step 3: {name}:\n{text}")
+    elif trust_ok:
+        fail(f"vcqsh:TrustRequirementShape accepts {name}")
+    else:
+        ok(f"step 5: vcqsh:TrustRequirementShape rejects {name}")
+
 for name, doc in POLICY.items():
     req_ok, text = conforms(doc, only="QueryRequestShape")
     pol_ok, _ = conforms(doc, only="IssuerPolicyShape")
@@ -638,20 +717,41 @@ NESTED = {
 
 
 ABSOLUTE_IRI = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
-# Members whose presence, count and JSON kind step 5 of Validate Query Request tests.
+# Members whose presence, count and JSON kind step 5 of Validate Query Request tests with the
+# issuer policy (VCQ-REQ-8, UNSUPPORTED_ISSUER_POLICY_ERROR), after the trust requirement's
+# structure.
 STEP5_MEMBERS = {("vcqsh:TrustListReferenceShape", "trustListUrl"),
                  ("vcqsh:TrustListReferenceShape", "trustListDigest")}
 
 
-def json_errors(doc, shape, open_issuers, where="top", step3=False):
+def repeats(v, where, exempt=False):
+    """Lists with an element twice (VCQ-DOC-13), in a JSON value and the values inside it."""
+    errs = []
+    if isinstance(v, list):
+        keys = [json.dumps(x, sort_keys=True) for x in v]
+        if not exempt and len(set(keys)) < len(keys):
+            errs.append(f"{where}: a list repeats an element")
+        for i, x in enumerate(v):
+            errs += repeats(x, f"{where}[{i}]")
+    elif isinstance(v, dict):
+        for k, x in v.items():
+            if k not in ("result", "parameters", "resultGraph"):
+                errs += repeats(x, f"{where}.{k}")
+    return errs
+
+
+def json_errors(doc, shape, open_issuers, where="top", step3=False, step5=False):
     """Breaches of the JSON-level rules of VCQ-DOC-13 in one object and the objects inside it.
 
     With step3, only the part that step 3 of Validate Query Request or of Verify Answer
-    Presentation applies."""
+    Presentation applies: nothing inside a trust requirement or a revealed signature record
+    apart from repeated elements. With step5, the part that step 5 of Validate Query Request
+    tests as the structure of a trust requirement, without `trustListUrl` and
+    `trustListDigest`."""
     errs = []
     rows = {r["member"]: r for r in TABLES[shape]["properties"]}
     for m, r in rows.items():
-        if step3 and (shape, m) in STEP5_MEMBERS:
+        if step5 and (shape, m) in STEP5_MEMBERS:
             continue
         if r["minCount"] and m not in doc:
             errs.append(f"{where}: object lacks its own {m}")
@@ -663,8 +763,8 @@ def json_errors(doc, shape, open_issuers, where="top", step3=False):
             continue  # a JSON value
         if m == "resultGraph":
             continue  # exempt
-        if step3 and (shape, m) in STEP5_MEMBERS:
-            continue  # step 5
+        if step5 and (shape, m) in STEP5_MEMBERS:
+            continue  # with the issuer policy (VCQ-REQ-8)
         record_vm = shape == "vcqsh:RevealedSignatureRecordShape" and m == "verificationMethod"
         per = r.get("maxCountPerObject") or r["maxCount"]
         terms = [r["hasValue"]] if r["hasValue"] else r["in"]
@@ -672,10 +772,19 @@ def json_errors(doc, shape, open_issuers, where="top", step3=False):
         if many and not isinstance(v, list):
             errs.append(f"{where}.{m}: a list is a JSON array")
             continue
-        if step3 and m == "revealedSignature":
+        if many:
+            exempt = shape == "vcqsh:HolderBindingShape" and m == "issuer"
+            keys = [json.dumps(x, sort_keys=True) for x in v]
+            if not exempt and len(set(keys)) < len(keys):
+                errs.append(f"{where}.{m}: a list repeats an element")
+        if step3 and m in ("trustedIssuers", "revealedSignature"):
             if not all(isinstance(x, dict) for x in v):
                 errs.append(f"{where}.{m}: object expected")
-            continue  # members and kinds inside records: Check Revealed Signature Records
+            for i, x in enumerate(v):
+                errs += repeats(x, f"{where}.{m}[{i}]")
+            # the rest inside: step 5 of Validate Query Request (trust requirements),
+            # Check Revealed Signature Records (records)
+            continue
         if r["path"] == "@id":
             if not isinstance(v, str) or not ABSOLUTE_IRI.match(v):
                 errs.append(f"{where}.{m}: {v!r} is not an absolute IRI")
@@ -701,7 +810,13 @@ def json_errors(doc, shape, open_issuers, where="top", step3=False):
                 if not isinstance(x, dict):
                     errs.append(f"{where}.{m}: object expected")
                     continue
-                sub = FORMS.get(x.get("type")) if m == "trustedIssuers" else NESTED.get(m)
+                if m == "trustedIssuers":
+                    t = x.get("type")
+                    sub = FORMS.get(t) if isinstance(t, str) else None
+                    if sub is None:
+                        errs.append(f"{where}.{m}: type {t!r} is not one term of Table 2")
+                else:
+                    sub = NESTED.get(m)
                 if sub:
                     errs += json_errors(x, sub, open_issuers, f"{where}.{m}", step3)
             elif kind == "xsd:nonNegativeInteger":
@@ -712,6 +827,28 @@ def json_errors(doc, shape, open_issuers, where="top", step3=False):
                     errs.append(f"{where}.{m}: boolean expected")
             elif not isinstance(x, str):
                 errs.append(f"{where}.{m}: string expected")
+    return errs
+
+
+def form_errors(request):
+    """Step 5 of Validate Query Request, first test: the `type` of each trust requirement is
+    one JSON string that is a term of Table 2, the same for all (VCQ-REQ-7)."""
+    types = [t.get("type") for t in request["trustedIssuers"]]
+    errs = [f"trustedIssuers[{i}].type: {t!r} is not one term of Table 2"
+            for i, t in enumerate(types) if not isinstance(t, str) or t not in FORMS]
+    if len({json.dumps(t) for t in types}) > 1:
+        errs.append("trustedIssuers: the requirements differ in type")
+    return errs
+
+
+def structure_errors(request):
+    """Step 5 of Validate Query Request, second test: the rest of VCQ-DOC-13 inside each trust
+    requirement, without the presence, count and JSON kind of the trust-list members."""
+    errs = []
+    for i, t in enumerate(request["trustedIssuers"]):
+        sub = FORMS.get(t.get("type")) if isinstance(t.get("type"), str) else None
+        if sub:
+            errs += json_errors(t, sub, False, f"top.trustedIssuers[{i}]", step5=True)
     return errs
 
 
@@ -839,6 +976,12 @@ LATER = {
         open_req),
     "presentation signatureMode an unlisted absolute IRI (step 10)": (
         merged(pres, signatureMode="https://example.com/other"), req),
+    "record whose Multikey has another type (Check Revealed Signature Records)": (
+        NEGATIVE["record whose Multikey has another type (VCQ-PRE-6)"], open_req),
+    "trust requirement with two types, one outside Table 2 (step 5)": (
+        POLICY["trust requirement with two types, one outside Table 2 (VCQ-REQ-7)"], None),
+    "Multikey of a listed-keys requirement with another type (step 5)": (
+        NEGATIVE["Multikey of a listed-keys requirement with another type (VCQ-REQ-10)"], None),
 }
 for name, (doc, request) in LATER.items():
     at3 = doc_json_errors(doc, request, step3=True)
@@ -849,9 +992,20 @@ for name, (doc, request) in LATER.items():
         fail(f"full JSON rules accept {name}")
     else:
         ok(f"step 3 JSON rules accept, later step rejects: {name}")
+# Faults inside a trust requirement: step 5 tests them (structure_errors).
+INSIDE_TRUST = ("second Multikey object for one id without controller",
+                "Multikey with two controllers in one object")
 for name, (doc, request) in JSON_NEGATIVE.items():
     if name.startswith("record with"):
         continue  # inside records: Check Revealed Signature Records
+    if name in INSIDE_TRUST:
+        if doc_json_errors(doc, request, step3=True):
+            fail(f"step 3 JSON rules reject a fault inside a trust requirement: {name}")
+        elif not structure_errors(doc):
+            fail(f"step 5 JSON rules accept {name}")
+        else:
+            ok(f"step 5 JSON rules reject, step 3 accepts: {name}")
+        continue
     if not doc_json_errors(doc, request, step3=True):
         fail(f"step 3 JSON rules accept the step-3 fault: {name}")
     else:
@@ -870,6 +1024,62 @@ for name in (
         ok(f"shapes accept, JSON rules reject: {name}")
     else:
         fail(f"expected the shapes to accept (JSON-level rule only): {name}")
+
+# ---- 6. error of Validate Query Request for single faults ------------------------------------------
+
+MALFORMED = "MALFORMED_REQUEST_ERROR"
+UNSUPPORTED = "UNSUPPORTED_ISSUER_POLICY_ERROR"
+
+
+def shape_ok(doc, only):
+    try:
+        return conforms(doc, only=only)[0]
+    except Exception:  # noqa: BLE001 - a processor error also rejects the document
+        return False
+
+
+def validate_error(doc):
+    """The error of steps 3 and 5 of Validate Query Request, in their order (step 4 passes)."""
+    if doc_json_errors(doc, step3=True) or not shape_ok(doc, "QueryRequestShape"):
+        return MALFORMED
+    if form_errors(doc):
+        return UNSUPPORTED
+    if structure_errors(doc) or not shape_ok(doc, "TrustRequirementShape"):
+        return MALFORMED
+    if not shape_ok(doc, "IssuerPolicyShape"):
+        return UNSUPPORTED
+    return None
+
+
+# Each single fault with the error type of the baseline (merge-2026-12-15): VCQ-REQ-7 to
+# VCQ-REQ-9 and VCQ-ISS-3 at step 5 (UNSUPPORTED); VCQ-DOC-13, VCQ-REQ-10 and VCQ-REQ-11 at
+# step 3 (MALFORMED), which step 5 now tests inside a trust requirement. The JSON kind and
+# spelling of a requirement's `type`, which the baseline left open, go with VCQ-REQ-7.
+open_tr = open_req["trustedIssuers"][0]
+SINGLE = {
+    "request without query": (NEGATIVE["request without query"], MALFORMED),
+    "trust requirement whose type is repeated (VCQ-DOC-13, step 3)": (
+        merged(open_req, trustedIssuers=[dict(open_tr, type=["OpenIssuers", "OpenIssuers"])]),
+        MALFORMED),
+    "type spelled as a compact IRI (VCQ-REQ-7)": (
+        merged(open_req, trustedIssuers=[dict(open_tr, type="vcq:OpenIssuers")]), UNSUPPORTED),
+    "type as a one-element list (VCQ-REQ-7)": (
+        merged(open_req, trustedIssuers=[dict(open_tr, type=["OpenIssuers"])]), UNSUPPORTED),
+    "second Multikey object for one id without controller (VCQ-DOC-13)": (
+        JSON_NEGATIVE["second Multikey object for one id without controller"][0], MALFORMED),
+    "listed-keys Multikey id as a blank node identifier (VCQ-DOC-13)": (
+        merged(req, trustedIssuers=[dict(req["trustedIssuers"][0], verificationMethod=[
+            dict(mk, id="_:k")])]), MALFORMED),
+}
+SINGLE.update({n: (POLICY[n], UNSUPPORTED) for n in POLICY})
+SINGLE.update({n: (NEGATIVE[n], MALFORMED) for n in STEP5_STRUCTURE})
+SINGLE.update({n: (NEGATIVE[n], MALFORMED) for n in STEP3})
+for name, (doc, want) in SINGLE.items():
+    got = validate_error(doc)
+    if got != want:
+        fail(f"Validate Query Request returns {got} for {name}, the baseline {want}")
+    else:
+        ok(f"Validate Query Request: {name}: {got}")
 
 print("SHA-256 of v1.jsonld:", hashlib.sha256(CONTEXT_BYTES).hexdigest())
 print(f"{len(failures)} failure(s)")

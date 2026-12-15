@@ -160,7 +160,8 @@ signature made with the corresponding private key over an encoding of the hash o
 canonical request. Four features are at risk: the CONSTRUCT query form, the holder binding
 check, the `bbs-2023` cryptosuite in the selective-disclosure profile and the profile
 `vcq:JoseCose`. This draft has six open issues: Issue 1, Issue 2 and Issue 4 to Issue 7. A later version
-moves the term encoding, the comparison keys and the Poseidon2 profile of
+moves the term encoding, the fixed-width numbers for comparing literals
+(#link("../zk-merkle-cryptosuite/#sec-mrk-key-what")[comparison keys]) and the Poseidon2 profile of
 #cite("ZK-MERKLE-CRYPTOSUITE") to an encodings module and its two Poseidon2 signature
 algorithms to a signature-algorithms module, keeping their requirement identifiers as aliases.
 
@@ -212,9 +213,8 @@ reads the issuer graph, which links each credential graph's name to its issuer, 
 + The venue's software checks the presentation against the request it sent. It accepts
   a result at most once for that request.
 
-A #dfn[zero-knowledge proof] convinces the verifier of the answer under the method's
-trust assumptions, up to its stated error probability. It exposes only what the
-method declares about the credentials, including the result. An #dfn[attestation] is a signed report
+A #dfn[zero-knowledge proof] of the answer exposes only what the method declares about the
+credentials, including the result. An #dfn[attestation] is a signed report
 from a hardware-protected environment that it ran the evaluation. A #dfn[disclosure method]
 sends credentials or selected claims with their proofs for the verifier to evaluate.
 
@@ -914,9 +914,8 @@ graphs and the issuer graph. A method that omits the issuer graph #strong[MUST] 
 #rid("VCQ-DAT-3") The issuer graph #strong[MUST] contain exactly the verified-issuer
 triples, each object using exactly the code points of the issuer record's IRI.
 
-The query determines which issuer the verifier believes for a claim, as Example 1 does by
-joining on `?licence`. In the merge a `cred:issuer` triple
-and a claim can come from different credentials.
+In the merge a `cred:issuer` triple and a claim can come from different credentials.
+Example 1 relates a claim to its issuer through `?licence`.
 
 #rid("VCQ-DAT-4") For an exact answer the method #strong[MUST] use whole graphs,
 including triples outside the pattern matches. It #strong[MAY] read fewer quads if the
@@ -952,9 +951,8 @@ A #dfn[view dataset] $V$ is Definition 1 applied to secured views. A dataset $D'
 - For each named graph $(g,G)$ in $V$, a graph named $sigma(g)$ exists in $D'$ and
   contains all of $sigma(G)$, even when $G$ is empty.
 
-The dataset of pairwise different credentials contains that of one view of each in
-the same order. A single map keeps the graph names and maps each view's blank
-nodes to their counterparts in the corresponding whole graph.
+The dataset of pairwise different credentials contains that of one view of each, in the
+same order, under one map that keeps the graph names.
 
 == Answers <sec-answers>
 
@@ -1279,8 +1277,7 @@ For binding, each call's statement holds that call's `request` and `entry`, whic
 between the two calls, also in a key that one verifier procedure checks. The argument discharges three obligations. The proof system accepts one method proof for one sequence of public
 inputs only, where the public inputs are the values that it verifies against. The encoding
 of the statement into the public inputs is injective. Every digest that compresses part of
-the statement is collision resistant. Soundness (#rref("VCQ-STM-1")) is a separate property
-and gives no binding.
+the statement is collision resistant.
 
 #rid("VCQ-STM-4")
 A method proof #strong[MUST] bind every field of the statement. The method specification
@@ -1499,9 +1496,8 @@ Steps 3 and 4 of @sec-alg-create fix which pairs of entry and signature mode are
 #dfn[eligible]. Two choices disclose the same only when their presentations are
 indistinguishable to a party that knows the request, the result and the public data: the
 keys that the request lists, the issuance profiles and the credential schemas. That depends
-on the concrete presentation, such as its proof options and
-number of credentials, and on what the method declares that it exposes (#rref("VCQ-MTH-5")). The shape of the query serves to shortlist entries, and
-the holder service checks the presentation that each remaining choice produces. Two choices can be incomparable, as when one shows a
+on the concrete presentation and on what the method declares that it exposes
+(#rref("VCQ-MTH-5")). Two choices can be incomparable, as when one shows a
 credential's issuer and the other its creation time. The holder's policy then chooses among
 the choices that no other choice improves on.
 
@@ -1565,17 +1561,23 @@ on the number and the size of the contexts that a credential names.
 + If the length of `requestBytes` exceeds the limit, raise `RESOURCE_LIMIT_ERROR`.
 + Run Compute Request Digest to get `request` and $h$.
 + If `request` fails #rref("VCQ-DOC-6"), #rref("VCQ-DOC-8"), #rref("VCQ-DOC-10") or
-  #rref("VCQ-DOC-13") apart from the presence, count and JSON kind of `trustListUrl` and
-  `trustListDigest` (step 5, #rref("VCQ-REQ-8")), does not conform to `vcqsh:QueryRequestShape` (#rref("VCQ-REQ-1")), or fails a
-  condition of #rref("VCQ-REQ-10") to #rref("VCQ-REQ-14") and #rref("VCQ-REQ-16") to
+  #rref("VCQ-DOC-13"), does not conform to `vcqsh:QueryRequestShape` (#rref("VCQ-REQ-1")), or fails a
+  condition of #rref("VCQ-REQ-12") to #rref("VCQ-REQ-14") and #rref("VCQ-REQ-16") to
   #rref("VCQ-REQ-24") that the content of the request decides, raise
-  `MALFORMED_REQUEST_ERROR`.
+  `MALFORMED_REQUEST_ERROR`. Inside trust requirements, it tests #rref("VCQ-DOC-13") only
+  for repeated elements.
 + If the query exceeds a limit, raise `RESOURCE_LIMIT_ERROR`. Parse it as SPARQL 1.2. If
   parsing fails or the query fails #rref("VCQ-REQ-4"), #rref("VCQ-REQ-5") or
   #rref("VCQ-REQ-6"), raise `INVALID_QUERY_ERROR`.
-+ If `request` does not conform to `vcqsh:IssuerPolicyShape`, or the issuer policy fails
-  #rref("VCQ-REQ-7"), #rref("VCQ-REQ-8"), #rref("VCQ-REQ-9") or #rref("VCQ-ISS-3"), or has a
-  form that the service lacks, raise `UNSUPPORTED_ISSUER_POLICY_ERROR`.
++ If a trust requirement's `type` is not one JSON string naming a form of Table 2, or the
+  requirements differ in it (#rref("VCQ-REQ-7")), raise
+  `UNSUPPORTED_ISSUER_POLICY_ERROR`. If a trust requirement fails the rest of
+  #rref("VCQ-DOC-13"), apart from the presence, count and JSON kind of `trustListUrl` and
+  `trustListDigest`, or does not conform to `vcqsh:TrustRequirementShape`, or `request`
+  fails #rref("VCQ-REQ-10") or #rref("VCQ-REQ-11"), raise `MALFORMED_REQUEST_ERROR`. If
+  `request` does not conform to `vcqsh:IssuerPolicyShape`, fails #rref("VCQ-REQ-8"),
+  #rref("VCQ-REQ-9") or #rref("VCQ-ISS-3"), or has a form that the service lacks, raise
+  `UNSUPPORTED_ISSUER_POLICY_ERROR`.
 + Return `request` and $h$.
 
 == Admit Proof Method Entry <sec-alg-admit>
@@ -1770,13 +1772,14 @@ a verifier service #strong[MUST] compute the canonical result with this algorith
 == Check Revealed Signature Records <sec-alg-records>
 
 Inputs: `request`; `policy`; `presentation`. Output: the records ordered by index. Error:
-`REVEALED_SIGNATURE_ERROR`, which every failing step raises.
+`REVEALED_SIGNATURE_ERROR`, which every failing step raises unless it names another error.
 
 + If the presentation's signature mode is other than `revealed`, require that
   `revealedSignature` is absent, and return the empty sequence.
-+ If `revealedSignature` is absent, return the empty sequence. Otherwise require of each of its $m$
-  records and each Multikey object in them their own members and kinds under
-  #rref("VCQ-PRE-5"), #rref("VCQ-DOC-13") and, when `policy` is _open_,
++ If `revealedSignature` is absent, return the empty sequence. If one of its $m$ records, or
+  a Multikey object in one, has a member outside its closed shape (#rref("VCQ-DOC-13")),
+  raise `MALFORMED_PRESENTATION_ERROR`. Require of each record and each Multikey object in
+  it the rest of #rref("VCQ-DOC-13"), #rref("VCQ-PRE-5") and, when `policy` is _open_,
   #rref("VCQ-PRE-6")\; values of `credentialIndex` from 0 to $m - 1$, each once\; pairwise
   different `signedMessage` values\; and, when `policy` is _open_, one key and one issuer
   for each `verificationMethod.id`. Order the records by index.
@@ -1815,8 +1818,8 @@ A verifier service #strong[MUST] decide on every presentation with this algorith
 + Parse `inputData` and convert it to RDF as steps 1 to 4 of @sec-alg-digest do, with
   `MALFORMED_PRESENTATION_ERROR` in place of every error of those steps. Raise it also if the
   document fails #rref("VCQ-DOC-6"), #rref("VCQ-DOC-8"), #rref("VCQ-DOC-13") apart from the
-  presence and kinds of members inside revealed signature records (@sec-alg-records) and the
-  spelling of `signatureMode` (step 10),
+  inside of each revealed signature record (@sec-alg-records) and the spelling of
+  `signatureMode` (step 10),
   #rref("VCQ-PRE-8") or #rref("VCQ-PRE-10"), breaks #rref("VCQ-PRE-11") for `request`,
   lacks a property that Table 3 marks REQUIRED, or has a `type` whose values
   differ from the two of Table 3. Here #rref("VCQ-PRE-10") is
@@ -1966,7 +1969,7 @@ when updating an evaluator.
 
 == Adversary models <sec-adversaries>
 
-Properties are stated against two adversaries. The #dfn[classical adversary] computes in
+The #dfn[classical adversary] computes in
 probabilistic polynomial time on classical computers. The #dfn[quantum adversary] also has
 a large fault-tolerant quantum computer and, against a privacy property, can record a
 presentation now and analyse it later (harvest now, decrypt later).
@@ -1984,7 +1987,7 @@ analysis (#rref("VCQ-HASH-1")).
 
 == Shared premises <sec-premises>
 
-Other documents cite these premises by identifier. Bounds are the costs of known generic attacks (@sec-sec-agility) and
+Bounds are the costs of known generic attacks (@sec-sec-agility) and
 no lower bound for a concrete function or group, whose resistance is assumed. #dfn[Collision resistance] means that finding two
 distinct inputs with the same output is computationally infeasible. A #dfn[random oracle]
 models a hash. A random oracle assigns each distinct input an independently and uniformly
@@ -2026,8 +2029,8 @@ the element with exponent $1\/(a+c)$ is infeasible (#cite("KZG"), Definition 3).
 / #prem("KS"): Knowledge soundness: from any efficient prover that makes the verifier
   accept, an efficient extractor obtains a witness, except with the #dfn[knowledge error],
   the permitted probability of acceptance without successful extraction. For a
-  hash-based system the quantum knowledge error is that of the backend's analysis, assumed
-  where none is cited.
+  hash-based system, the proof system's analysis gives the quantum knowledge error. Where no
+  analysis is cited, that error is assumed.
 / #prem("DL-Ed25519"): Discrete logarithms in the prime-order subgroup generated by the
   Ed25519 base point: about $2^126$ classical. For the variants it analyses with strict
   verification, #cite("BRENDEL-ED25519") derives EUF-CMA under DL-Ed25519 with SHA-512 as a
@@ -2044,10 +2047,13 @@ the element with exponent $1\/(a+c)$ is infeasible (#cite("KZG"), Definition 3).
   #cite("ZK-MERKLE-CRYPTOSUITE") from it and RF-P2 is assumed; no proof is cited.
 / #prem("DL-BLS12"): Discrete logarithms in the groups of BLS12-381: about $2^127$ classical
   by generic search, less in the target group of the pairing by number field sieve
-  variants #cite("BD-2019")\; #cite("CFRG-PAIRING") estimates about $2^126$ for BLS12-381. With the $q$-strong Diffie–Hellman assumption, $q$ the maximum
-  number of signing queries, #cite("TESSARO-ZHU-2023") proves EUF-CMA of BBS for a fixed
-  message count, sampled generators and a uniform signature exponent; for
-  #cite("CFRG-BBS"), which hashes to that exponent, it is assumed.
+  variants #cite("BD-2019")\; #cite("CFRG-PAIRING") estimates about $2^126$ for BLS12-381.
+  #cite("TESSARO-ZHU-2023") (Theorem 1) proves EUF-CMA of BBS for a fixed message count,
+  sampled generators and a uniform signature exponent under its two-group $q$-strong
+  Diffie–Hellman assumption (Figure 2), $q$ the maximum number of signing queries: given
+  $g_1, g_1^a, ..., g_1^(a^q), g_2, g_2^a$, for generators $g_1$, $g_2$ of the two source
+  groups, finding $c != -a$ and $g_1^(1\/(a+c))$ is infeasible. For #cite("CFRG-BBS"), which
+  hashes to that exponent, EUF-CMA is assumed.
 / #prem("DL-BN254"): Discrete logarithms in the groups of BN254: about $2^127$ classical by
   generic search, less in the target group, as #cite("BD-2019") estimates for other BN
   curves. Two further hypotheses over BN254: the $t$-strong Diffie–Hellman assumption, $t$
@@ -2391,17 +2397,17 @@ algorithms. This version keeps them, with the key type fixing the curve.
 
 The shapes graph `https://w3id.org/sparq/vcq/shapes` states in SHACL #cite("SHACL") the
 structure of a query request (`vcqsh:QueryRequestShape`, and `vcqsh:IssuerPolicyShape` for
-its issuer policy), an answer presentation
+its issuer policy, which applies `vcqsh:TrustRequirementShape` to each trust requirement), an answer presentation
 (`vcqsh:QueryAnswerPresentationShape`), its proof (`vcqsh:QueryAnswerProofShape`) and the
 objects inside them: the closed set of members of each kind of object, the number of values
 of each member, and their datatypes, node kinds and permitted values. The shapes are normative
 for this structure. Tables 1
 and 3 and the two tables below are generated from the shapes, with each property shape's
 `sh:description` as the description of its row. An `id` row describes the node identifier. An object conforms to a shape when
-SHACL validation of its node against the shape, over the RDF of its document, reports no
-result, and a document conforms when its top object does. A request meets the constraints of
-a row of Table 1 when validation of its node against the property shape of that row reports
-no result. The RDF of an answer presentation is here the union of its graphs except the
+SHACL conformance checking (#cite("SHACL") §3.5) of its node against the shape, over the RDF
+of its document, returns true, and a document conforms when its top object does. A request
+meets the constraints of a row of Table 1 when conformance checking of its node against the
+property shape of that row returns true. The RDF of an answer presentation is here the union of its graphs except the
 result graph. Table 1 gives the condition for `cryptosuite` in Level. Table 3 and the record
 table give presence conditions in Description. Verify Answer Presentation checks each property
 of Table 3 whose row names no other algorithm. A row of a Multikey bounds the values in each object that describes the key.
