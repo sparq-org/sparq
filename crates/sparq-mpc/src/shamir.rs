@@ -83,7 +83,7 @@ use crate::backend::{
 use crate::field::Fp;
 use crate::holder::Holder;
 use crate::partial::{HolderId, MpcError, PartialResult};
-use crate::randomness::DistributedRandomness;
+use crate::randomness::{checked_vss_own_input, require_source_matches, DistributedRandomness};
 use crate::rng::{MpcRng, SecureRng};
 
 /// A single Shamir share: the polynomial evaluated at a party's nonzero point.
@@ -95,13 +95,34 @@ use crate::rng::{MpcRng, SecureRng};
 /// itself implement `Drop`; the zeroize-on-drop lives on the owning secret type
 /// (e.g. `MacKey`). Hygiene only — `Zeroize` adds a scrub method, it changes no
 /// sharing/reconstruction arithmetic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, zeroize::Zeroize)]
+/// `Debug` is hand-written, not derived: `y` is the share value, and a derived
+/// `Debug` would print it from EVERY container that holds a `Share` — a message
+/// frame, a candidate's match bit, an authenticated sharing, a keyed-row set — so
+/// one stray `{:?}` in a log line or a panic message would carry share values with
+/// it. The rendering keeps the evaluation point `x`, which is the party index and
+/// public by construction, and redacts `y`.
+///
+/// Note for anyone changing this: `Debug` here must stay independent of `y`, and
+/// must NOT become the basis of a map key. The places in this crate that do build
+/// keys from a `Debug` rendering — `bounded_path::dedup_endpoint_pairs`,
+/// `hidden_path::endpoint_key` and `PredicatedEdges::node_domain` — format `Term`
+/// values, never a `Share`, so they are unaffected by this impl.
+#[derive(Clone, Copy, PartialEq, Eq, zeroize::Zeroize)]
 pub struct Share {
     /// The evaluation point (party index, always `>= 1`). `x = 0` is reserved
     /// for the secret and is never handed to a party.
     pub x: u64,
     /// The share value `f(x)` in `F_p`.
     pub y: Fp,
+}
+
+impl std::fmt::Debug for Share {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Share")
+            .field("x", &self.x)
+            .field("y", &"<redacted>")
+            .finish()
+    }
 }
 
 /// How a [`ShamirBackend`] seeds the masking RNG for each dealing session.
@@ -143,6 +164,7 @@ pub struct ShamirBackend {
 
 impl ShamirBackend {
     /// Build a **production** honest-majority backend for `n` parties (`n >= 2`).
+    /// Refuses `n > crate::robust::MAX_ROBUST_SHARES` with [`MpcError::Protocol`].
     /// The privacy threshold is the honest-majority maximum `t = ⌊(n-1)/2⌋`: any
     /// `<= t` colluding parties learn nothing; reconstruction needs `>= t+1`.
     ///
@@ -160,6 +182,7 @@ impl ShamirBackend {
     /// `#[cfg(any(test, feature = "insecure-test-rng"))]` so the real protocol
     /// cannot construct it. The masks it produces are predictable; never use it
     /// for a real deployment (that is the sq-1vt weakness).
+    /// The party-count bounds are the same as [`Self::new`].
     #[cfg(any(test, feature = "insecure-test-rng"))]
     pub fn new_seeded(n: usize, seed: u64) -> Result<Self, MpcError> {
         Self::with_source(n, RngSource::InsecureSeed(seed))
@@ -171,8 +194,19 @@ impl ShamirBackend {
                 "Shamir honest-majority backend needs n >= 2 parties".into(),
             ));
         }
+        Self::check_share_count(n)?;
         let t = (n - 1) / 2;
         Ok(ShamirBackend { n, t, rng_source })
+    }
+
+    fn check_share_count(n: usize) -> Result<(), MpcError> {
+        let cap = crate::robust::MAX_ROBUST_SHARES;
+        if n > cap {
+            return Err(MpcError::Protocol(format!(
+                "Shamir backend: share count {n} exceeds MAX_ROBUST_SHARES={cap}"
+            )));
+        }
+        Ok(())
     }
 
     /// **Test-only escape hatch** that builds a backend with an EXPLICIT threshold
@@ -180,15 +214,17 @@ impl ShamirBackend {
     /// configurations (`n < 2t+1`, which the public constructors can never build)
     /// can be handed to the fail-closed precondition checks (e.g. the secure
     /// comparison's `n >= 2t+1` guard, sq-rrz4). It uses the seedable insecure RNG.
+    /// The reconstruction share cap is still enforced.
     /// NEVER a production path — it deliberately violates the security invariant the
     /// real constructors enforce. `[OPUS-4.8]`
     #[cfg(test)]
-    pub(crate) fn with_unchecked_threshold(n: usize, t: usize) -> Self {
-        ShamirBackend {
+    pub(crate) fn with_unchecked_threshold(n: usize, t: usize) -> Result<Self, MpcError> {
+        Self::check_share_count(n)?;
+        Ok(ShamirBackend {
             n,
             t,
             rng_source: RngSource::InsecureSeed(0xDEAD_BEEF),
-        }
+        })
     }
 
     /// Number of compute parties.
@@ -288,6 +324,8 @@ impl ShamirBackend {
     /// ChaCha20 CSPRNG — so two dealers from the same (or a cloned) backend draw
     /// independent, unpredictable masks, never a reused keystream.
     pub fn dealer(&self) -> ShamirDealer {
+        #[cfg(test)]
+        dealer_mints::bump();
         let rng: Box<dyn MpcRng> = match self.rng_source {
             RngSource::Os => Box::new(SecureRng::from_os()),
             #[cfg(any(test, feature = "insecure-test-rng"))]
@@ -316,6 +354,37 @@ impl ShamirBackend {
     /// plain Lagrange and makes NO detection claim.
     pub fn reconstruct(&self, shares: &[Share]) -> Result<Fp, MpcError> {
         crate::robust::reconstruct_robust(shares, self.t)
+    }
+}
+
+/// Test-only tally of how many [`ShamirDealer`]s have been minted on the current
+/// thread, so a test can pin the number of dealers ONE protocol run mints — the
+/// "one fresh dealer per run" contract the public entry points document.
+///
+/// The counter is `#[cfg(test)]` and write-only from `dealer()`: it observes the
+/// mint and changes nothing about it. Each `#[test]` runs on its own thread, so a
+/// test owns its own tally; `reset()` then `count()` brackets the run to measure.
+#[cfg(test)]
+pub(crate) mod dealer_mints {
+    use std::cell::Cell;
+
+    thread_local! {
+        static MINTS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Record one mint. Called by [`super::ShamirBackend::dealer`].
+    pub(crate) fn bump() {
+        MINTS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Zero this thread's tally, so the next [`count`] covers only what follows.
+    pub(crate) fn reset() {
+        MINTS.with(|c| c.set(0));
+    }
+
+    /// Mints recorded on this thread since the last [`reset`].
+    pub(crate) fn count() -> usize {
+        MINTS.with(Cell::get)
     }
 }
 
@@ -1081,12 +1150,14 @@ impl MacSession<'_> {
         let sigma = self.dealer.reconstruct(&sigma_shares)?;
         if sigma != Fp::zero() {
             return Err(MpcError::MacCheckFailed {
+                // The opened σ is a function of the batch's values and the secret
+                // α; "non-zero" is the whole verdict, so the message carries the
+                // batch SIZE and the parameters and no opened quantity.
                 detail: format!(
-                    "batched IT-MAC check over {} value(s) opened σ = {} != 0 — a value, share, \
+                    "batched IT-MAC check over {} value(s) opened a non-zero σ — a value, share, \
                      or degree-reduce re-sharing on the authenticated path was tampered (caught at \
                      n = {n}, t = {t}; soundness ≈ 1 − 2^-61 from the secret α, not RS redundancy)",
-                    values.len(),
-                    sigma.value()
+                    values.len()
                 ),
             });
         }
@@ -1251,7 +1322,7 @@ pub(crate) fn mac_check_challenges(
 }
 
 /// Evaluate a polynomial (coeffs low-to-high) at `x` by Horner's method.
-fn eval_poly(coeffs: &[Fp], x: Fp) -> Fp {
+pub(crate) fn eval_poly(coeffs: &[Fp], x: Fp) -> Fp {
     let mut acc = Fp::zero();
     for &c in coeffs.iter().rev() {
         acc = acc.mul(x).add(c);
@@ -1267,7 +1338,21 @@ fn eval_poly(coeffs: &[Fp], x: Fp) -> Fp {
 /// factored out so [`ShamirDealer::degree_reduce`] can reuse it as a FIXED public
 /// linear map (sq-dvuc). The points must be distinct and nonzero; the caller
 /// guarantees this (party indices are `1..=n`). RNG-free / public. `[OPUS-4.8]`
-fn lagrange_zero_weights(xs: &[u64]) -> Vec<Fp> {
+pub(crate) fn lagrange_zero_weights(xs: &[u64]) -> Vec<Fp> {
+    lagrange_weights_at(xs, Fp::zero())
+}
+
+/// [`lagrange_zero_weights`] at an arbitrary target `z`: the public scalars `λ_i`
+/// with `P(z) = Σ_i λ_i · P(x_i)` for any polynomial `P` of degree `< xs.len()`
+/// sampled at `xs`. `λ_i = Π_{j≠i} (z − x_j)/(x_i − x_j)`.
+///
+/// `z = 0` recovers the recombination weights; a `z` outside `xs` is how a caller
+/// EXTRAPOLATES the interpolant of `xs` to another point — which is what
+/// [`crate::prss::PrssRandomness`]'s degree check does to decide whether the
+/// remaining party points lie on the degree-`t` polynomial the first `t+1` define.
+/// The points must be distinct (party indices are `1..=n`); nonzero is required
+/// only for the `z = 0` use. RNG-free / public.
+pub(crate) fn lagrange_weights_at(xs: &[u64], z: Fp) -> Vec<Fp> {
     xs.iter()
         .enumerate()
         .map(|(i, &xi_raw)| {
@@ -1279,7 +1364,7 @@ fn lagrange_zero_weights(xs: &[u64]) -> Vec<Fp> {
                     continue;
                 }
                 let xj = Fp::new(xj_raw);
-                num = num.mul(xj.neg()); // (0 − x_j)
+                num = num.mul(z.sub(xj)); // (z − x_j)
                 den = den.mul(xi.sub(xj)); // (x_i − x_j)
             }
             num.mul(den.inv())
@@ -1520,18 +1605,19 @@ impl MpcBackend for ShamirBackend {
     /// as the disclosed flow — `evaluate_local` — but the value is shared rather
     /// than disclosed. The fragment must project exactly one integer-valued
     /// column in one row; otherwise it is a protocol error, not a guess.)
+    ///
+    /// The sharing is drawn through the [`DistributedRandomness`] seam
+    /// ([`DistributedRandomness::vss_own_input`] on a fresh dealer); for the
+    /// single-dealer simulation that is exactly the plain `share` it always was,
+    /// so the shares are unchanged. It is UNCHECKED plain sharing, not VSS.
     fn share_private_input(&self, holder: &Holder) -> Result<Vec<Self::Share>, MpcError> {
-        // The private contribution is named by a convention fragment: a single
-        // integer the holder agrees to *secret-share* (not disclose). We use the
-        // dedicated private-salary fragment.
-        let private = holder.evaluate_local(PRIVATE_SALARY_FRAGMENT)?;
-        let v = extract_single_integer(&private)?;
-        // A fresh sharing requires fresh, INDEPENDENT randomness. Mint a fresh
-        // dealer (production: a fresh OS-seeded CSPRNG — sq-1vt) rather than
-        // cloning RNG state, so per-input sharings never reuse a keystream. The
-        // trait stays `&self`; the dealer's randomness is per-input by design.
-        let mut dealer = self.dealer();
-        Ok(vec![dealer.share(Fp::new(v))])
+        // Evaluate the holder's fragment FIRST, then mint the dealer: a fragment
+        // that fails must not have opened a live masking-randomness session on the
+        // way in. A fresh sharing requires fresh, INDEPENDENT randomness, so the
+        // dealer is minted per input (production: a fresh OS-seeded CSPRNG —
+        // sq-1vt) rather than cloning RNG state; the trait stays `&self`.
+        let v = self.private_input_value(holder)?;
+        self.share_values_through(&mut self.dealer(), &[Fp::new(v)])
     }
 
     /// [OPUS-4.8] sq-dwb5 — **batched / vector** secret-sharing of a holder's
@@ -1552,20 +1638,18 @@ impl MpcBackend for ShamirBackend {
     ///
     /// One fresh dealer (fresh OS-seeded CSPRNG in production, sq-1vt) shares the
     /// whole batch, so every row gets an independent masking polynomial without
-    /// reusing a keystream across rows.
+    /// reusing a keystream across rows. Each row is drawn through the
+    /// [`DistributedRandomness`] seam ([`DistributedRandomness::vss_own_input`]),
+    /// in row order — for the single-dealer simulation exactly the
+    /// [`ShamirDealer::share_batch`] it always was, so the shares are unchanged.
     fn share_private_inputs(
         &self,
         holder: &Holder,
         fragment: &str,
     ) -> Result<Vec<Self::Share>, MpcError> {
-        let private = holder.evaluate_local(fragment)?;
-        let mut values = extract_integer_vector(&private)?;
-        // Positional row-binding: a deterministic order so two holders' batches
-        // line up by index regardless of local row order (the documented contract).
-        values.sort_unstable();
-        let fps: Vec<Fp> = values.into_iter().map(Fp::new).collect();
-        let mut dealer = self.dealer();
-        Ok(dealer.share_batch(&fps))
+        // Fragment first, dealer second — see [`Self::share_private_input`].
+        let values = self.private_input_values(holder, fragment)?;
+        self.share_values_through(&mut self.dealer(), &values)
     }
 
     /// Run the secure computation over the shared inputs. For the v1 aggregate
@@ -1612,6 +1696,81 @@ impl MpcBackend for ShamirBackend {
     }
 }
 
+impl ShamirBackend {
+    /// [`MpcBackend::share_private_input`] with the holder's input shared through
+    /// `source` ([`DistributedRandomness::vss_own_input`]). Refuses a source whose
+    /// `(n, t)` differs from this backend's, and a sharing that is not the
+    /// canonical `n`-party sharing; a source that cannot share a holder's own input
+    /// (PRSS today) fails closed with its own error. Shape checks only — no VSS /
+    /// consistency guarantee is added.
+    ///
+    /// **Test harness.** The production method mints its own dealer *after*
+    /// evaluating the holder's fragment, so it shares through
+    /// [`Self::share_values_through`] directly rather than through here; this entry
+    /// point exists so a test can substitute an arbitrary source for the same
+    /// path.
+    #[cfg(test)]
+    pub(crate) fn share_private_input_through(
+        &self,
+        source: &mut dyn DistributedRandomness,
+        holder: &Holder,
+    ) -> Result<Vec<ShareVec>, MpcError> {
+        let v = self.private_input_value(holder)?;
+        self.share_values_through(source, &[Fp::new(v)])
+    }
+
+    /// The holder's single private contribution, in the clear, before any
+    /// randomness is drawn. The private contribution is named by a convention
+    /// fragment: a single integer the holder agrees to *secret-share* (not
+    /// disclose). We use the dedicated private-salary fragment.
+    fn private_input_value(&self, holder: &Holder) -> Result<u64, MpcError> {
+        let private = holder.evaluate_local(PRIVATE_SALARY_FRAGMENT)?;
+        extract_single_integer(&private)
+    }
+
+    /// The holder's private contribution VECTOR, in the clear and in the
+    /// documented positional (value-sorted) row order, before any randomness is
+    /// drawn.
+    fn private_input_values(&self, holder: &Holder, fragment: &str) -> Result<Vec<Fp>, MpcError> {
+        let private = holder.evaluate_local(fragment)?;
+        let mut values = extract_integer_vector(&private)?;
+        // Positional row-binding: a deterministic order so two holders' batches
+        // line up by index regardless of local row order (the documented contract).
+        values.sort_unstable();
+        Ok(values.into_iter().map(Fp::new).collect())
+    }
+
+    /// One [`DistributedRandomness::vss_own_input`] per value, in order, each
+    /// refused unless it is the canonical sharing for this backend's `n`. Refuses
+    /// a source whose `(n, t)` differs from this backend's before any draw.
+    fn share_values_through(
+        &self,
+        source: &mut dyn DistributedRandomness,
+        values: &[Fp],
+    ) -> Result<Vec<ShareVec>, MpcError> {
+        require_source_matches(source, self)?;
+        values
+            .iter()
+            .map(|v| checked_vss_own_input(source, self.n, *v))
+            .collect()
+    }
+
+    /// [`MpcBackend::share_private_inputs`] with every row shared through `source`
+    /// ([`DistributedRandomness::vss_own_input`]), one call per row in the
+    /// value-sorted row order. Same refusals as
+    /// [`Self::share_private_input_through`], and the same test-harness note.
+    #[cfg(test)]
+    pub(crate) fn share_private_inputs_through(
+        &self,
+        source: &mut dyn DistributedRandomness,
+        holder: &Holder,
+        fragment: &str,
+    ) -> Result<Vec<ShareVec>, MpcError> {
+        let values = self.private_input_values(holder, fragment)?;
+        self.share_values_through(source, &values)
+    }
+}
+
 /// The fragment a holder evaluates to surface its single private salary as a
 /// value to be SECRET-SHARED (not disclosed). Kept distinct from any disclosed
 /// fragment to make the disclose-vs-hide boundary explicit at the call site.
@@ -1639,7 +1798,10 @@ fn extract_single_integer(p: &PartialResult) -> Result<u64, MpcError> {
             .parse::<u64>()
             .map_err(|e| MpcError::Protocol(format!("private input not a u64 integer: {e}"))),
         other => Err(MpcError::Protocol(format!(
-            "private input must be an integer literal, got {other:?}"
+            // The rejected binding is a holder's PRIVATE input. Name its kind so
+            // the holder can fix its projection; never echo the value.
+            "private input must be an integer literal, got {}",
+            crate::partial::term_slot_kind(other.as_ref())
         ))),
     }
 }
@@ -1678,7 +1840,9 @@ fn extract_integer_vector(p: &PartialResult) -> Result<Vec<u64>, MpcError> {
                     MpcError::Protocol(format!("batched private input not a u64 integer: {e}"))
                 }),
                 other => Err(MpcError::Protocol(format!(
-                    "batched private input must be an integer literal in each row, got {other:?}"
+                    // Same rule as the single-row path: kind only, no value.
+                    "batched private input must be an integer literal in each row, got {}",
+                    crate::partial::term_slot_kind(other.and_then(|slot| slot.as_ref()))
                 ))),
             }
         })
@@ -1693,7 +1857,11 @@ fn extract_integer_vector(p: &PartialResult) -> Result<Vec<u64>, MpcError> {
 /// fail closed with that source's error, and a re-sharing that is not the canonical
 /// `n`-party sharing on `x = 1..=n` is refused. Same preconditions and security model
 /// as [`ShamirDealer::degree_reduce`]; the caller must pass a source whose
-/// `(parties(), threshold())` match the `(n, t)` that produced `shares_2t`.
+/// `(parties(), threshold())` match the `(n, t)` that produced `shares_2t`. That
+/// match is a caller PRECONDITION, not something this function can verify: a source
+/// that under-reports `t` while `2t+1 <= n` still holds passes every check here and
+/// yields a silently WRONG reduction (too few recombination points for the true
+/// degree-`2t` polynomial), rather than an error.
 pub fn degree_reduce_through(
     source: &mut dyn DistributedRandomness,
     shares_2t: &[Share],
@@ -1769,13 +1937,13 @@ pub fn degree_reduce_through(
         // non-canonical re-sharing would silently drop or misplace a
         // contribution. Every re-sharing must be the full n-party sharing on
         // `x = 1..=n`, in order.
-        if sub.len() != n || sub.iter().enumerate().any(|(j, sh)| sh.x != j as u64 + 1) {
-            return Err(MpcError::Protocol(format!(
+        crate::randomness::require_canonical_sharing(&sub, n).map_err(|_| {
+            MpcError::Protocol(format!(
                 "degree_reduce: the randomness source returned a re-sharing that is not the \
                  canonical {n}-party sharing on x = 1..={n} ({} shares)",
                 sub.len()
-            )));
-        }
+            ))
+        })?;
         resharings.push(sub);
     }
 
@@ -1982,7 +2150,59 @@ mod tests {
 
     #[test]
     fn n_too_small_is_a_protocol_error() {
-        assert!(matches!(ShamirBackend::new(1), Err(MpcError::Protocol(_))));
+        for n in [0, 1] {
+            for backend in [ShamirBackend::new(n), ShamirBackend::new_seeded(n, 7)] {
+                assert_eq!(
+                    backend.unwrap_err(),
+                    MpcError::Protocol(
+                        "Shamir honest-majority backend needs n >= 2 parties".into()
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn constructors_at_robust_share_cap_roundtrip() {
+        for backend in [
+            ShamirBackend::new(1024),
+            ShamirBackend::new_seeded(1024, 7),
+            ShamirBackend::with_unchecked_threshold(1024, 511),
+        ] {
+            let backend = backend.unwrap();
+            assert_eq!(backend.parties(), 1024);
+            assert_eq!(backend.threshold(), 511);
+            let secret = Fp::new(42);
+            let shares = backend.dealer().share(secret);
+            assert_eq!(shares.len(), 1024);
+            assert_eq!(backend.reconstruct(&shares).unwrap(), secret);
+            assert_eq!(backend.reconstruct(&shares[..512]).unwrap(), secret);
+        }
+    }
+
+    #[test]
+    fn constructors_above_robust_share_cap_are_protocol_errors() {
+        for n in [1025, usize::MAX] {
+            for backend in [
+                ShamirBackend::new(n),
+                ShamirBackend::new_seeded(n, 7),
+                ShamirBackend::with_unchecked_threshold(n, 0),
+            ] {
+                let err = backend.unwrap_err();
+                assert_eq!(
+                    err,
+                    MpcError::Protocol(format!(
+                        "Shamir backend: share count {n} exceeds MAX_ROBUST_SHARES=1024"
+                    ))
+                );
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "MPC protocol precondition violated: Shamir backend: share count {n} exceeds MAX_ROBUST_SHARES=1024"
+                    )
+                );
+            }
+        }
     }
 
     // ---- BGW degree-reduction round (sq-dvuc) [OPUS-4.8] ------------------
@@ -2025,108 +2245,32 @@ mod tests {
         ));
     }
 
-    /// How [`MalformedResharingSource`] corrupts each own-input re-sharing.
-    #[derive(Clone, Copy, Debug)]
-    enum Malformation {
-        Short,
-        Long,
-        Permuted,
-        DuplicateX,
-        WrongX,
-    }
-
-    /// A source that delegates to a real dealer but corrupts the SHAPE of every
-    /// own-input re-sharing.
-    struct MalformedResharingSource {
-        inner: ShamirDealer,
-        how: Malformation,
-    }
-    impl DistributedRandomness for MalformedResharingSource {
-        fn randomness_model(&self) -> crate::randomness::RandomnessModel {
-            self.inner.randomness_model()
-        }
-        fn parties(&self) -> usize {
-            DistributedRandomness::parties(&self.inner)
-        }
-        fn threshold(&self) -> usize {
-            DistributedRandomness::threshold(&self.inner)
-        }
-        fn shared_mask(&mut self) -> Result<Vec<Share>, MpcError> {
-            self.inner.shared_mask()
-        }
-        fn shared_nonzero_mask(&mut self) -> Result<Vec<Share>, MpcError> {
-            self.inner.shared_nonzero_mask()
-        }
-        fn vss_own_input(&mut self, secret: Fp) -> Result<Vec<Share>, MpcError> {
-            let mut sub = self.inner.vss_own_input(secret)?;
-            match self.how {
-                Malformation::Short => {
-                    sub.pop();
-                }
-                Malformation::Long => {
-                    let x = sub.len() as u64 + 1;
-                    sub.push(Share { x, y: Fp::zero() });
-                }
-                Malformation::Permuted => sub.swap(0, 1),
-                Malformation::DuplicateX => sub[1].x = sub[0].x,
-                Malformation::WrongX => sub[0].x = 0,
-            }
-            Ok(sub)
-        }
-    }
-
     #[test]
     fn degree_reduce_through_rejects_a_malformed_resharing() {
         // The accumulation pairs sub-shares with parties by position, so a malformed
-        // re-sharing (any shape below) must be refused by the re-sharing check.
-        for how in [
-            Malformation::Short,
-            Malformation::Long,
-            Malformation::Permuted,
-            Malformation::DuplicateX,
-            Malformation::WrongX,
-        ] {
-            let b = ShamirBackend::new_seeded(5, 0xD7C).unwrap();
-            let mut dealer = b.dealer();
-            let prod =
-                mul_shares_raw(&dealer.share(Fp::new(6)), &dealer.share(Fp::new(9))).unwrap();
-            let mut source = MalformedResharingSource {
-                inner: b.dealer(),
-                how,
-            };
-            match degree_reduce_through(&mut source, &prod) {
-                Err(MpcError::Protocol(msg)) => assert!(
-                    msg.contains("re-sharing that is not the canonical"),
-                    "{how:?}: refused by the wrong check: {msg}"
-                ),
-                other => panic!("{how:?}: a malformed re-sharing must fail closed, got {other:?}"),
+        // re-sharing (any shape, at any of the 2t+1 recombination positions) must be
+        // refused by the re-sharing check. Each case corrupts exactly ONE re-sharing.
+        use crate::randomness::test_sources::{MalformedSource, SeamMethod, ALL_MALFORMATIONS};
+        for skip in 0..5 {
+            for how in ALL_MALFORMATIONS {
+                let b = ShamirBackend::new_seeded(5, 0xD7C).unwrap();
+                let mut dealer = b.dealer();
+                let prod =
+                    mul_shares_raw(&dealer.share(Fp::new(6)), &dealer.share(Fp::new(9))).unwrap();
+                let mut source =
+                    MalformedSource::new(b.dealer(), SeamMethod::VssOwnInput, skip, how);
+                match degree_reduce_through(&mut source, &prod) {
+                    Err(MpcError::Protocol(msg)) => assert!(
+                        msg.contains("re-sharing that is not the canonical"),
+                        "re-sharing {skip}, {how:?}: refused by the wrong check: {msg}"
+                    ),
+                    other => panic!(
+                        "re-sharing {skip}, {how:?}: a malformed re-sharing must fail closed, \
+                         got {other:?}"
+                    ),
+                }
+                assert!(source.fired(), "re-sharing {skip} was never drawn");
             }
-        }
-    }
-
-    /// A dealer-backed source that misreports its threshold.
-    struct MisreportedThresholdSource {
-        inner: ShamirDealer,
-        t: usize,
-    }
-    impl DistributedRandomness for MisreportedThresholdSource {
-        fn randomness_model(&self) -> crate::randomness::RandomnessModel {
-            self.inner.randomness_model()
-        }
-        fn parties(&self) -> usize {
-            DistributedRandomness::parties(&self.inner)
-        }
-        fn threshold(&self) -> usize {
-            self.t
-        }
-        fn shared_mask(&mut self) -> Result<Vec<Share>, MpcError> {
-            self.inner.shared_mask()
-        }
-        fn shared_nonzero_mask(&mut self) -> Result<Vec<Share>, MpcError> {
-            self.inner.shared_nonzero_mask()
-        }
-        fn vss_own_input(&mut self, secret: Fp) -> Result<Vec<Share>, MpcError> {
-            self.inner.vss_own_input(secret)
         }
     }
 
@@ -2134,17 +2278,25 @@ mod tests {
     fn degree_reduce_through_rejects_source_metadata_outside_honest_majority() {
         // n = 5 allows t <= 2. A larger t, including one whose 2t+1 overflows,
         // must be refused before any arithmetic or draw relies on it.
+        //
+        // `usize::MAX / 2 + 3` is the adversarial case the CHECKED arithmetic
+        // exists for: with wrapping `2t + 1` it lands on exactly 5 = n, so a plain
+        // `2 * t + 1 <= n` test would ACCEPT it and then reduce against a
+        // nonsensical threshold. `checked_mul(2)` overflows instead, so the source
+        // is refused — and the refusal must come from the source-metadata check,
+        // which is why the assertion matches that check's own wording rather than
+        // the (similar) share-count message below it.
         let b = ShamirBackend::new_seeded(5, 0xD7C).unwrap();
         let mut dealer = b.dealer();
         let prod = mul_shares_raw(&dealer.share(Fp::new(6)), &dealer.share(Fp::new(9))).unwrap();
-        for t in [3, usize::MAX / 2, usize::MAX] {
-            let mut source = MisreportedThresholdSource {
+        for t in [3, usize::MAX / 2 + 3, usize::MAX / 2, usize::MAX] {
+            let mut source = crate::randomness::test_sources::MisreportedThresholdSource {
                 inner: b.dealer(),
                 t,
             };
             match degree_reduce_through(&mut source, &prod) {
                 Err(MpcError::Protocol(msg)) => assert!(
-                    msg.contains("needs n >= 2t+1"),
+                    msg.contains("the randomness source reports"),
                     "t={t}: refused by the wrong check: {msg}"
                 ),
                 other => panic!("t={t}: must fail closed, got {other:?}"),
@@ -2527,16 +2679,20 @@ mod tests {
         // constructor) is what the `with_unchecked_threshold` escape hatch
         // exists to exercise: degree_reduce over the FULL n-party sharing must
         // return a descriptive MpcError::Protocol, NEVER panic / mis-reduce.
-        // This pins the fail-closed `shares_2t.len() < 2*self.t + 1` precondition
-        // in BOTH the comparison direction AND the `2*self.t + 1` arithmetic: a
-        // flip that raises the guard's threshold or reverses it lets the
-        // too-short sharing through to the `[..2*self.t + 1]` slice, which is
-        // out of range on the deficient n-party vector → PANIC (a caught mutant)
-        // rather than the original's clean Protocol. The spread of (n, t) puts n
-        // at several offsets from 2t+1 so each arithmetic variant (2*t → 2/t,
-        // 2+t; 2*t+1 → 2*t-1, 2*t*1) diverges on at least one config.
+        //
+        // The guard this pins now lives in `degree_reduce_through`, which
+        // `degree_reduce` delegates to: the recombination count `2t + 1` is
+        // computed with CHECKED arithmetic from the randomness source's reported
+        // `(n, t)` and accepted only while it is `<= n`. On every deficient config
+        // below that filter rejects, so the reduction returns before deriving any
+        // λ-weight or drawing any re-sharing. Drop the `<= n` filter and the
+        // too-short sharing reaches the `[..recomb]` slice, which is out of range
+        // on the deficient n-party vector → PANIC (a caught mutant) rather than
+        // the original's clean Protocol. The spread of (n, t) puts n at several
+        // offsets from 2t+1 so each arithmetic variant (2*t → 2/t, 2+t; 2*t+1 →
+        // 2*t-1, 2*t*1) diverges on at least one config.
         for &(n, t) in &[(3usize, 2usize), (4, 2), (5, 3), (6, 3)] {
-            let b = ShamirBackend::with_unchecked_threshold(n, t); // n < 2t+1
+            let b = ShamirBackend::with_unchecked_threshold(n, t).unwrap(); // n < 2t+1
             let mut dealer = b.dealer();
             let shares = dealer.share(Fp::new(42)); // the full n-party sharing
             assert_eq!(shares.len(), n);
@@ -2588,7 +2744,7 @@ mod tests {
         // exercises it. Pinned at the boundary n == t+1, where the guard's `t+1`
         // arithmetic is load-bearing: a `t+1`->`t` (or `t-1`) mutation moves n out
         // of the no-redundancy arm and mis-reports HonestMajorityAbort instead.
-        let b = ShamirBackend::with_unchecked_threshold(3, 2); // n = 3 = t+1
+        let b = ShamirBackend::with_unchecked_threshold(3, 2).unwrap(); // n = 3 = t+1
         assert_eq!(
             b.malicious_security(),
             MaliciousSecurity::SemiHonestOnly,
@@ -2596,7 +2752,7 @@ mod tests {
         );
         // One share more (n = t+2) DOES carry redundancy → detect-and-abort, so the
         // arm boundary is genuinely at t+1, not below it.
-        let b2 = ShamirBackend::with_unchecked_threshold(4, 2); // n = 4 = t+2
+        let b2 = ShamirBackend::with_unchecked_threshold(4, 2).unwrap(); // n = 4 = t+2
         assert_eq!(
             b2.malicious_security(),
             MaliciousSecurity::HonestMajorityAbort,
@@ -2935,5 +3091,399 @@ mod tests {
         let mut session = dealer.new_mac_session();
         assert!(session.mac_check_and_open(&[]).unwrap().is_empty());
         assert_eq!(session.sigma_opens_for_test(), 0);
+    }
+
+    /// The batched IT-MAC refusal carries the batch SIZE and the parameters, and
+    /// no opened quantity.
+    ///
+    /// The opened `σ` is a function of the batch's values and the secret
+    /// `α`, so it cannot appear in the refusal. `σ` is unpredictable, so instead
+    /// of naming one value this test enumerates every number the detail does
+    /// render and requires each to be one of the PUBLIC parameters — which a
+    /// rendered field element would not be.
+    #[test]
+    fn the_batched_mac_check_refusal_renders_no_opened_sigma() {
+        let left = [7u64, 8, 9];
+        let right = [9u64, 11, 12];
+        let backend = ShamirBackend::new_seeded(5, 0x51_6A).unwrap();
+        let mut dealer = backend.dealer();
+        let mut session = dealer.new_mac_session();
+        let (mut products, _) = all_pairs_equality_batch(&mut session, &left, &right);
+        let batch = products.len();
+        products[1] = tamper_value(&products[1], 12_345);
+
+        let err = session.mac_check_and_open(&products).unwrap_err();
+        let detail = match &err {
+            MpcError::MacCheckFailed { detail } => detail.clone(),
+            other => panic!("expected MacCheckFailed, got {:?}", other),
+        };
+        let text = format!("{} || {:?}", err, err);
+
+        // The tampering delta itself must not survive into the message either.
+        assert!(!text.contains("12345"), "{}", text);
+
+        // Every number the detail renders is a public parameter: the batch size,
+        // the party count, the threshold, and the digits of the `1 - 2^-61`
+        // soundness bound. An opened field element is ~61 bits wide and would not
+        // be among them.
+        let permitted: Vec<String> = [batch, backend.parties(), backend.threshold(), 61, 2, 1]
+            .iter()
+            .map(|v| v.to_string())
+            .collect();
+        let mut run = String::new();
+        for ch in detail.chars().chain(std::iter::once(' ')) {
+            if ch.is_ascii_digit() {
+                run.push(ch);
+                continue;
+            }
+            if !run.is_empty() {
+                assert!(
+                    permitted.contains(&run),
+                    "the refusal renders {}, which is not one of the public parameters {:?}; \
+                     an opened quantity must not appear: {}",
+                    run,
+                    permitted,
+                    detail
+                );
+                run.clear();
+            }
+        }
+        assert!(
+            detail.contains("non-zero σ"),
+            "the verdict is still named: {}",
+            detail
+        );
+    }
+}
+
+#[cfg(test)]
+mod input_randomness_seam_tests {
+    //! Issue #6117 — `ShamirBackend`'s `share_private_input` /
+    //! `share_private_inputs` share each holder's own input through
+    //! [`DistributedRandomness::vss_own_input`] instead of the dealer's inherent
+    //! `share` / `share_batch`. These tests pin that the single-dealer simulation
+    //! draws exactly what it drew before the routing, that every drawn sharing is
+    //! shape-checked, that a mismatched source is refused, and that PRSS fails
+    //! closed wherever a holder's own input must be shared.
+    use super::*;
+    use crate::prss::PrssRandomness;
+    use crate::randomness::test_sources::{
+        fingerprint, MalformedSource, MisreportedThresholdSource, RecordingSource, SeamMethod,
+        ALL_MALFORMATIONS, SHAPE_REFUSAL,
+    };
+
+    const PFX: &str =
+        "@prefix ex: <http://ex/> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n";
+
+    /// The refusal [`require_source_matches`] raises (distinct from the
+    /// `degree_reduce` source-metadata wording).
+    const MISMATCH_REFUSAL: &str = "its sharings would not compose with the backend's";
+
+    fn ys(shares: &[Share]) -> Vec<u64> {
+        shares.iter().map(|s| s.y.value()).collect()
+    }
+
+    /// One holder with a single private salary.
+    fn alice() -> Holder {
+        Holder::from_rdf(
+            "alice",
+            &format!("{PFX} ex:alice ex:salary \"30000\"^^xsd:integer ."),
+            "turtle",
+        )
+        .unwrap()
+    }
+
+    /// One holder with a three-row private salary column, written out of order.
+    fn carol() -> Holder {
+        Holder::from_rdf(
+            "carol",
+            &format!(
+                "{PFX} ex:c1 ex:salary \"3000\"^^xsd:integer . \
+                 ex:c2 ex:salary \"1000\"^^xsd:integer . \
+                 ex:c3 ex:salary \"2000\"^^xsd:integer ."
+            ),
+            "turtle",
+        )
+        .unwrap()
+    }
+
+    const ALICE_SHARES: [u64; 5] = [
+        1606465044617305249,
+        1533016203182391891,
+        2085496484908983877,
+        958062880583387256,
+        456558399419295979,
+    ];
+
+    const CAROL_SHARES: [[u64; 5]; 3] = [
+        [
+            1922808052408219915,
+            1327709945659297389,
+            520548688966927373,
+            1807167291544803818,
+            575879734965538822,
+        ],
+        [
+            829040081727767092,
+            755772935678597082,
+            2086041571066185921,
+            208159969463145707,
+            2039657158510558293,
+        ],
+        [
+            6742955469608262,
+            2216350876204757014,
+            2017137743778061354,
+            1714946567403215233,
+            1309777347080218651,
+        ],
+    ];
+
+    /// Pinned from the PRE-ROUTING code (`dealer.share` / `dealer.share_batch`),
+    /// captured by logging every dealer draw on the unmodified code. The public
+    /// entry points pin the returned sharings; the `*_through` calls on an
+    /// explicit dealer add a WITNESS `draw_fp()` that pins how many draws the
+    /// sharing consumed (captured by replaying the logged draw sequence on a
+    /// fresh dealer from the same seed).
+    #[test]
+    fn seeded_private_inputs_draw_exactly_what_the_dealer_drew_before_the_seam() {
+        let b = ShamirBackend::new_seeded(5, 0x5A1A1).unwrap();
+        let single = b.share_private_input(&alice()).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(ys(&single[0]), ALICE_SHARES);
+        assert_eq!(b.reconstruct(&single[0]).unwrap(), Fp::new(30_000));
+        let mut dealer = b.dealer();
+        let through = b
+            .share_private_input_through(&mut dealer, &alice())
+            .unwrap();
+        assert_eq!(through, single);
+        assert_eq!(dealer.draw_fp().value(), 1946019565462006310);
+
+        let b = ShamirBackend::new_seeded(5, 0x5A1A2).unwrap();
+        let batch = b
+            .share_private_inputs(&carol(), PRIVATE_SALARY_FRAGMENT)
+            .unwrap();
+        assert_eq!(
+            batch.iter().map(|s| ys(s)).collect::<Vec<_>>(),
+            CAROL_SHARES
+        );
+        let mut dealer = b.dealer();
+        let through = b
+            .share_private_inputs_through(&mut dealer, &carol(), PRIVATE_SALARY_FRAGMENT)
+            .unwrap();
+        assert_eq!(through, batch);
+        assert_eq!(dealer.draw_fp().value(), 96461686898578364);
+    }
+
+    /// The COMPLETE draw transcript — every seam call, in order, with every `y`
+    /// it returned — folded into the order-sensitive fingerprint. Captured on the
+    /// pre-routing code by mapping each logged `share` to a `vss_own_input`
+    /// entry. Re-ordering the rows' sharings changes it.
+    #[test]
+    fn seeded_private_input_transcripts_are_pinned() {
+        let b = ShamirBackend::new_seeded(5, 0x5A1A1).unwrap();
+        let mut rec = RecordingSource::new(b.dealer());
+        b.share_private_input_through(&mut rec, &alice()).unwrap();
+        assert_eq!(rec.log.len(), 1);
+        assert!(rec.log.iter().all(|(m, _)| *m == "vss_own_input"));
+        assert_eq!(fingerprint(&rec.log), 0x4e1b_bde1_ce5c_0f02);
+
+        let b = ShamirBackend::new_seeded(5, 0x5A1A2).unwrap();
+        let mut rec = RecordingSource::new(b.dealer());
+        b.share_private_inputs_through(&mut rec, &carol(), PRIVATE_SALARY_FRAGMENT)
+            .unwrap();
+        assert_eq!(rec.log.len(), 3);
+        assert!(rec.log.iter().all(|(m, _)| *m == "vss_own_input"));
+        assert_eq!(fingerprint(&rec.log), 0x21f0_fc40_e0c0_941c);
+    }
+
+    /// Every input sharing is shape-checked where it is consumed: corrupting
+    /// exactly ONE `vss_own_input` draw (the single input, or any one of the three
+    /// rows) must be refused by the shape check itself.
+    #[test]
+    fn malformed_input_sharings_are_refused_at_every_consumption_site() {
+        let b = ShamirBackend::new_seeded(5, 0x5A1A3).unwrap();
+        for how in ALL_MALFORMATIONS {
+            for (label, skip, batched) in [
+                ("single input", 0, false),
+                ("row 0", 0, true),
+                ("row 1", 1, true),
+                ("row 2", 2, true),
+            ] {
+                let mut src = MalformedSource::new(b.dealer(), SeamMethod::VssOwnInput, skip, how);
+                let outcome = if batched {
+                    b.share_private_inputs_through(&mut src, &carol(), PRIVATE_SALARY_FRAGMENT)
+                } else {
+                    b.share_private_input_through(&mut src, &alice())
+                };
+                match outcome {
+                    Err(MpcError::Protocol(m)) => {
+                        assert!(
+                            m.contains(SHAPE_REFUSAL),
+                            "{label}, {how:?}: wrong check: {m}"
+                        )
+                    }
+                    other => panic!("{label}, {how:?}: must fail closed, got {other:?}"),
+                }
+                assert!(src.fired(), "{label}: the targeted draw never happened");
+            }
+        }
+    }
+
+    /// A source whose `(n, t)` differs from the backend's is refused up front.
+    /// The misreported-threshold case is the load-bearing one: its sharings have
+    /// the canonical SHAPE, so only the source-match check can catch it.
+    #[test]
+    fn a_mismatched_source_is_refused_before_any_draw() {
+        let b = ShamirBackend::new_seeded(5, 0x5A1A4).unwrap();
+        for t in [0, 1, 3] {
+            for batched in [false, true] {
+                let mut src = MisreportedThresholdSource {
+                    inner: b.dealer(),
+                    t,
+                };
+                let outcome = if batched {
+                    b.share_private_inputs_through(&mut src, &carol(), PRIVATE_SALARY_FRAGMENT)
+                } else {
+                    b.share_private_input_through(&mut src, &alice())
+                };
+                match outcome {
+                    Err(MpcError::Protocol(m)) => assert!(
+                        m.contains(MISMATCH_REFUSAL),
+                        "t={t}, batched={batched}: wrong check: {m}"
+                    ),
+                    other => panic!("t={t}, batched={batched}: must fail closed, got {other:?}"),
+                }
+            }
+        }
+        // A source for a different party count is refused before it is drawn from.
+        let other = ShamirBackend::new_seeded(3, 0x5A1A4).unwrap();
+        for batched in [false, true] {
+            let mut rec = RecordingSource::new(other.dealer());
+            let outcome = if batched {
+                b.share_private_inputs_through(&mut rec, &carol(), PRIVATE_SALARY_FRAGMENT)
+            } else {
+                b.share_private_input_through(&mut rec, &alice())
+            };
+            assert!(
+                matches!(&outcome, Err(MpcError::Protocol(m)) if m.contains(MISMATCH_REFUSAL)),
+                "batched={batched}: got {outcome:?}"
+            );
+            assert!(
+                rec.log.is_empty(),
+                "batched={batched}: drew before refusing"
+            );
+        }
+    }
+
+    /// PRSS generates correlated randomness; it does not verifiably share a
+    /// holder's own input. Every non-empty input sharing must therefore fail
+    /// closed with PRSS's own `NotYetImplemented` — never an unverified sharing —
+    /// while an empty batch (no row to share) is the one draw-free shape.
+    #[test]
+    fn prss_fails_closed_on_private_input_sharing() {
+        let b = ShamirBackend::new(5).unwrap();
+        let mut prss = PrssRandomness::with_simulated_setup(5).unwrap();
+        assert!(matches!(
+            b.share_private_input_through(&mut prss, &alice()),
+            Err(MpcError::NotYetImplemented { .. })
+        ));
+        assert!(matches!(
+            b.share_private_inputs_through(&mut prss, &carol(), PRIVATE_SALARY_FRAGMENT),
+            Err(MpcError::NotYetImplemented { .. })
+        ));
+        let none = Holder::from_rdf(
+            "none",
+            &format!("{PFX} ex:n ex:name \"nobody\" ."),
+            "turtle",
+        )
+        .unwrap();
+        assert_eq!(
+            b.share_private_inputs_through(&mut prss, &none, PRIVATE_SALARY_FRAGMENT)
+                .unwrap(),
+            Vec::<ShareVec>::new()
+        );
+    }
+
+    /// Refusals on the private-input extraction path name the KIND of the
+    /// offending binding, never its value.
+    ///
+    /// The rejected binding IS the holder's private input, and an error string
+    /// travels further than the value it describes. Each case below uses a
+    /// distinctive, searchable value and asserts it appears in neither the
+    /// `Display` nor the `Debug` rendering of the error.
+    #[test]
+    fn private_input_refusals_name_the_kind_and_not_the_value() {
+        use crate::partial::{HolderId, PartialResult};
+        use oxrdf::{Literal, NamedNode, Term, Variable};
+
+        let one_row = |slot: Option<Term>| PartialResult {
+            holder: HolderId::new("h"),
+            vars: vec![Variable::new("salary").unwrap()],
+            rows: vec![vec![slot]],
+        };
+        let shown = |e: &MpcError| format!("{} || {:?}", e, e);
+
+        // (a) A literal that is not a u64. This path reports the integer-parse
+        // failure, whose rendering never includes the input; the assertion keeps
+        // it that way, so the lexical form cannot be added back.
+        let err = extract_single_integer(&one_row(Some(Term::Literal(
+            Literal::new_simple_literal("SALARY-987654321"),
+        ))))
+        .unwrap_err();
+        let text = shown(&err);
+        assert!(
+            !text.contains("987654321") && !text.contains("SALARY"),
+            "the rejected lexical form must not be rendered: {}",
+            text
+        );
+        assert!(text.contains("not a u64 integer"), "{}", text);
+
+        // (b) A non-literal term: the IRI is the private value.
+        let err = extract_single_integer(&one_row(Some(Term::NamedNode(
+            NamedNode::new("http://ex/secret-patient-77777").unwrap(),
+        ))))
+        .unwrap_err();
+        let text = shown(&err);
+        assert!(
+            !text.contains("77777") && !text.contains("secret-patient"),
+            "the rejected term must not be rendered: {}",
+            text
+        );
+        assert!(
+            text.contains("got an IRI"),
+            "the kind is named instead: {}",
+            text
+        );
+
+        // (c) An unbound binding is named as such.
+        let err = extract_single_integer(&one_row(None)).unwrap_err();
+        assert!(shown(&err).contains("unbound binding"), "{:?}", err);
+
+        // (d) The batched path follows the same rule, on both its branches.
+        let batch = |slots: Vec<Option<Term>>| PartialResult {
+            holder: HolderId::new("h"),
+            vars: vec![Variable::new("salary").unwrap()],
+            rows: slots.into_iter().map(|s| vec![s]).collect(),
+        };
+        let err = extract_integer_vector(&batch(vec![
+            Some(Term::Literal(Literal::from(7i64))),
+            Some(Term::Literal(Literal::new_simple_literal("ROW-123454321"))),
+        ]))
+        .unwrap_err();
+        let text = shown(&err);
+        // Same as (a): the parse-failure branch names no value.
+        assert!(
+            !text.contains("123454321") && !text.contains("ROW-"),
+            "{}",
+            text
+        );
+        let err = extract_integer_vector(&batch(vec![Some(Term::NamedNode(
+            NamedNode::new("http://ex/row-888888").unwrap(),
+        ))]))
+        .unwrap_err();
+        let text = shown(&err);
+        assert!(!text.contains("888888"), "{}", text);
+        assert!(text.contains("got an IRI"), "{}", text);
     }
 }

@@ -30,6 +30,16 @@ document scopes distinct and identities stable when unrelated documents are put
 or deleted, even if named-graph positions change. The source documents retain
 their blank nodes; these IRIs appear in the reasoning input and authorization view.
 
+On a directory-backed dataset, authorization materialization creates `<urn:sparq:auth>`
+with `ensure_named` and logs only the inserted and deleted triples relative to the
+previous view. An unchanged view adds no WAL frames. Absent reserved slots are not dropped.
+The dataset retains its durable root and named-graph manifest across repeated rebuilds.
+`PodStore::new` removes reserved input graphs through durable drops when possible;
+if removal cannot complete, it serves a fork as before.
+`put_acl`/`delete_acl` and their ACP variants refuse directory-backed stores because
+slot replacement and rollback require an in-memory dataset. Use the session-checked
+SPARQL update methods for durable rule edits.
+
 ## What this is — and is NOT (read first)
 
 This is an **architecture / research-track** layer, not a deployable Solid server.
@@ -104,19 +114,126 @@ Materialize the authorization view from the access-control documents, then enfor
   size after each stratum, before RDF list expansion and interning. On `wasm32-unknown-unknown` the
   informational `MaterializeStats::millis` is reported as `0.0` (no `std::time::Instant`);
   the auth view is identical (sq-7agop).
+- `store.set_auth_limits(ClosureLimits)` / `store.auth_limits() -> ClosureLimits` /
+  `default_auth_limits() -> ClosureLimits` — the **reasoning allowance** every authorization
+  materialization of that store runs under (see
+  [Reasoning allowance](#reasoning-allowance)). `default_auth_limits()` is the default:
+  `max_rounds` 128, `max_facts` 256,000, `max_term_bytes` 64 KiB, `max_join_rows` 1,000,000
+  per round and `max_total_join_rows` 4,000,000 over all rounds of one stratum — the two
+  join-row fields being the ones the reasoner's own `ClosureLimits::default()` leaves
+  unbounded, and the cumulative one being what bounds a whole materialization (the per-round
+  allowance is refilled every round). `set_auth_limits` applies from the NEXT materialization (the view in force is
+  not rebuilt), to WAC and ACP alike and to every rebuild the store makes on its own after an
+  access-control write or an update. Raise it for a pod the default refuses; lower it to cap
+  the work one materialization may do. The free `materialize_*` functions always use
+  `default_auth_limits()`.
+- `store.set_auth_budget(AuthBudget)` / `store.auth_budget() -> AuthBudget` /
+  `default_auth_budget() -> AuthBudget` — the **input and whole-decision budget** every
+  authorization materialization of that store runs under (see
+  [Input and whole-decision budget](#input-and-whole-decision-budget)). It covers what the
+  per-closure `ClosureLimits` cannot: the reasoning INPUT the pod's control documents become
+  (`max_document_bytes` 64 KiB per document, `max_input_bytes` 1 MiB over all of them AND
+  over the resource enumeration, `max_generated_bytes` 64 GiB for generated lexical
+  strings (unbounded on narrower pointer widths), `max_input_facts` 32,000,
+  `max_input_term_bytes` 4 KiB for
+  one term, `max_resource_iri_bytes` 2 KiB and `max_resource_path_depth` 64 for one resource
+  IRI the enumeration walks) and the AGGREGATE of
+  all the closures one materialization runs (`max_decision_join_rows` 4,000,000,
+  `max_decision_facts` 512,000) and wall-clock time (`max_materialize_time`: default
+  `Some(Duration::from_secs(5))`, `None` = unbounded). Rollback and post-commit rebuilds
+  omit only the deadline; all count and size caps still apply. Other application rules
+  match `set_auth_limits`: from the NEXT
+  materialization, WAC and ACP alike, every self-made rebuild included; the free
+  `materialize_*` functions always use `default_auth_budget()`.
+- `budget.validate_resource_iri(iri) -> Result<(), String>` checks the per-resource
+  byte-length and container-depth caps before storing a resource or linking ancestors.
+  It returns the materializer's allowance refusal and charges no aggregate allowance.
+- `auth_allowance_refusal(&err) -> Option<AuthAllowance>` / `is_auth_allowance_refusal(&err)
+  -> bool` — whether a materialization error is a refusal by that allowance or budget rather
+  than any other failure, and which one it reached (`AuthAllowance::{TotalJoinRows, JoinRows,
+  RoundsOrFacts, TermBytes, InputBytes, GeneratedBytes, InputFacts, InputTermBytes, ResourceIri,
+  DecisionWork, Deadline, Unspecified}`, `limit_name()` for a message). The refusal carries that kind
+  as a tag directly after the refusal wording, and the pair is read from ANYWHERE in the
+  message, so it still matches when a write path wraps the failed rebuild's error in its own
+  sentence — while an error that merely quotes the tag literal is not read as a refusal.
 - `store.materialize_acp_with(&AccessProvenance) -> Result<MaterializeStats, _>` —
   (sq-3jtd.5) ACP materialization that ALSO resolves `acp:CreatorAgent` /
   `acp:OwnerAgent` matchers against per-resource creator/owner WebIDs supplied by the
   TRUSTED caller. `AccessProvenance::set_creator(resource, webid)` /
   `set_owner(resource, webid)` build the map; the loader synthesizes
-  `<r> solidx:creator|owner <w>` facts from THAT map ONLY. The loader hard-rejects any
-  control-document triple whose predicate is in the derivation-internal `solidx:` namespace
-  (§2.4), so a writer who embeds `<r> solidx:creator <self>` in a content document OR in the
-  `.acr` they control cannot self-grant (this also blocks forged `solidx:appliesToResource`
-  policy redirection). Each grant is RESOURCE-SCOPED (the creator of `R1` is never
-  granted `R2`) and composes with the matcher's own `acp:client`/`acp:issuer` constraints.
-  `materialize_acp()` is `materialize_acp_with(&AccessProvenance::new())` — no provenance ⇒
-  no `CreatorAgent`/`OwnerAgent` grant (fail-closed).
+  `<r> solidx:creator|owner <w>` facts from THAT map ONLY. A control document may describe
+  only its own nodes (subject a blank node or an IRI in the document), name no minted
+  `urn:skolem:`/`urn:sparq:` IRI anywhere, name no reserved principal (`auth:`/`solidx:`, or
+  an IRI containing `&client=`) as agent, member, origin, client or issuer, and use no
+  `auth:`/`solidx:` predicate or class. Under ACP, an `.acr` that uses (as an access
+  control, policy or matcher) a node of a rejected `.acr`, **or a node no loaded document
+  defines**, is withheld with it, to a fixpoint (see
+  [Unresolved references](#unresolved-references-and-cross-pod-policy-links)). `put_acl*` and
+  `update_as*` refuse a write that would add such a triple to a control document the active
+  view reads (`.acr` under ACP, `.acl` under WAC, neither reserved nor authority-less),
+  judged in the state the write leaves (a statement an update adds and removes again is not
+  checked), naming it (nothing changes; a writer of one `.acr`
+  can so learn whether another is rejected); other documents are filtered per triple by the
+  loader; a stored document holding
+  one is rejected whole by the loader, and the resources it governs (ACP: the resource and everything below it; WAC:
+  everything the rejected ACL governs, stored or not) get no grant from any source, static,
+  attached, bridged or trust. So a writer who embeds `<r> solidx:creator <self>` in a
+  content document OR in the `.acr` they control cannot self-grant (this also blocks forged
+  `solidx:appliesToResource` policy redirection). Each grant is RESOURCE-SCOPED (the creator of `R1` is never
+  granted `R2`), and so is every role a provenance matcher plays: in `allOf`, `anyOf` and
+  `noneOf` it is decided against the resource being accessed (an `allOf` of
+  `CreatorAgent` and `OwnerAgent` needs both on the same resource, and a `noneOf`
+  `CreatorAgent` excepts that resource's creator) and composes with `acp:client`/`acp:issuer`
+  constraints on the matcher itself AND on a sibling matcher of the same policy (the
+  resource's creator/owner is crossed with every client and issuer value the policy's
+  matchers name).
+  Provenance is THREE-VALUED: on a resource the caller supplied no creator (resp. owner)
+  for, a `CreatorAgent` (resp. `OwnerAgent`) matcher is UNDECIDED in all three roles — no
+  agent can be ruled out as that resource's creator — so an `acp:allow` whose conditions
+  include it does NOT apply, and an `acp:deny` whose conditions include it DOES, for every
+  agent. That holds for a resource that is absent from the view but has its own `.acr`, and
+  for one whose provenance was forgotten.
+  The store keeps the provenance and credentials of its last successful ACP
+  materialization: `materialize_acp()` and every rebuild after `put_acl_acp`,
+  `delete_acl_acp` or an update use them. Before any is passed there is no provenance ⇒
+  no `CreatorAgent`/`OwnerAgent` grant (fail-closed). `materialize_acp_with(&prov)` stores
+  `prov` with NO credentials (it is `materialize_acp_with_credentials(&prov, &empty)`). To
+  clear them, or when a holding expires or is revoked, call
+  `materialize_acp_with_credentials` with the current maps. Provenance follows every
+  change to which graphs exist, staged with the change and installed only once it
+  commits. Only the net effect counts: a resource (document or container) keeps its creator
+  and owner across a change if it exists before and after it, whatever happens in between,
+  or if its own `.acr` is stored before the change, was stored when the provenance was last
+  installed, and is not removed at any point in it; it loses them otherwise (so an `.acr`
+  stored by an edit the store was not told of keeps nothing). So the facts of a dropped document, or of an emptied container, are
+  kept with its `.acr` and come back with the resource only while that `.acr` stays stored
+  (a `.acl` keeps nothing, as the ACP view never reads one). A SPARQL update never records a
+  creator; a direct edit (below) records its agent as creator of the resources it names that
+  the edit brings into being, unless the resource's own `.acr` was already stored. A container
+  the edit brings into being alongside a resource it names — an ancestor with nothing stored
+  below it before — is not one of them, so a writer never becomes the creator of a container
+  above what it wrote. A commit refused at its
+  commit point unwritten changes nothing; any other failed commit (part of the update may be
+  applied, or journaled for a reopen to replay) drops the view, and `materialize_acp()`
+  refuses until the context is passed again. The dataset is read through `store.graph()`; a
+  caller that edits it through `store.graph_unchecked_mut()` takes `store.stored_graphs()`
+  first and then calls
+  `store.rematerialize_after_edit(&before, creator, created, acp)` — `created` naming the
+  resources `creator` created — which
+  applies the same rule and installs the view and provenance together only on success. It
+  refuses when `acp` is not the model the view in force was built under, rather than replacing
+  that view. Every entry point that installs a view does, and before it changes anything, so
+  the refusal leaves the dataset, the stored provenance and the view as they were:
+  every `update_as*` (whether or not the update changes the access-control documents: what it
+  writes and the facts it stages are installed over the view in force either way), and
+  `put_acl*`/`delete_acl*` (the MCP server passes its session agent and the
+  resource its call created). `store.holds_resource(iri)` asks whether `iri` is a resource of
+  the view, the store's own enumeration.
+  `store.acp_provenance()` reads the stored provenance. A resource removed by editing
+  the dataset without that call is forgotten at the next rebuild, WAC or ACP (unless its
+  own `.acr` is stored and was at the previous install; facts passed back unchanged to
+  `materialize_acp_with*` are judged the same way), so rebuild before creating it again. The view is rebuilt for a provenance change only when its `.acr`
+  documents name `acp:CreatorAgent` or `acp:OwnerAgent`.
 - `store.materialize_acp_with_credentials(&AccessProvenance, &VerifiedCredentials)` —
   (sq-ysv3u, issue #2935) the same, ALSO resolving **`acp:vc`** matchers.
   `VerifiedCredentials::hold(agent_webid, requirement_iri)` asserts that the TRUSTED caller
@@ -149,7 +266,9 @@ Materialize the authorization view from the access-control documents, then enfor
 - `store.query_as(&Session, Mode, sparql)` → `QueryResult` (`.rows`);
   `store.query_json_as(...)` → JSON string; `store.ask_as(...)` → `bool`. These evaluate
   through the engine's **zero-copy `DatasetView`** filtered to the session's authorized
-  graphs (the default, fast path).
+  graphs (the default, fast path). `store.query_json_as_with_budget(&session, mode,
+  sparql, &QueryBudget)` uses the same authorized view and union-default rewrite with
+  an explicit cooperative engine budget; a refusal returns no result JSON.
 - **Empty default graph + union-default-graph opt-in — SPEC-COMPLIANT BY DEFAULT**
   (sq-gq28y, issue #1546; maintainer decision "spec compliant - empty by default").
   The read path (`query_as`/`query_json_as`/`ask_as`) implements the *Access-Controlled SPARQL
@@ -242,9 +361,11 @@ Materialize the authorization view from the access-control documents, then enfor
   primitive. Replaces (or removes) the `.acl`/`.acr` GRAPH and re-materializes
   `<urn:sparq:auth>` as ONE **atomic, fail-closed** unit, so SPARQ stays the source of
   truth (the auth view is always a pure function of the present `.acl` graphs — no stale
-  grant survives a rule change). `content` is parsed FIRST (malformed ⇒ `Err`, nothing
-  mutated); a re-materialization failure (e.g. a reserved-encoding principal) ROLLS BACK to
-  the prior content + prior auth view (all-or-nothing). A non-`.acl`/`.acr` target IRI is
+  grant survives a rule change). Write admission parses the document, then meters stored
+  terms, parsed triples and ACP dependencies before touching the stored slot
+  (see [Write admission](#write-admission)). Malformed content or a statement the document
+  may not make also returns `Err` without mutation; a re-materialization
+  failure ROLLS BACK to the prior content + prior auth view (all-or-nothing). A non-`.acl`/`.acr` target IRI is
   rejected (write content graphs through `update_as`). It performs **NO session
   authorization** — the server authorizes the request itself (e.g. `decide(.., Mode::Control)`)
   and `update_as` remains the session-checked write path. Always-present API (no cargo gate;
@@ -389,7 +510,14 @@ Materialize the authorization view from the access-control documents, then enfor
   does NOT authenticate — it takes an already-resolved session, exactly as this library does. The
   `decide` `scope` is the ACL-*document* discovery scope, while whether a grant within that ACL
   applies is the verdict the oracle computes.
-- `store.materialize_odrl_permission(&Policy, &Request) -> BridgeOutcome` — **opt-in**
+ODRL materialization and refresh methods (including free bridge functions and
+`BridgeLedger::refresh`) return `Result<_, String>`. Propagate storage failures with
+`?`: on a failed derived-view write, `PodStore` disables authorization until a static
+materialization succeeds. Trust admission methods return view-write failures through
+their existing `Result` and disable the view in the same way. Policy refusals remain
+successful results carrying `BridgeOutcome.refused`; they are distinct from I/O errors.
+
+- `store.materialize_odrl_permission(&Policy, &Request) -> Result<BridgeOutcome, String>` — **opt-in**
   (`odrl-bridge` feature, OFF by default; sq-h3uk): run the `sparq-policy` ODRL
   evaluator and, on a *definite Permit*, materialize the equivalent `principal auth:<mode>
   graph` grant into the auth view, then reindex — so this same enforcement path applies it.
@@ -406,19 +534,27 @@ Materialize the authorization view from the access-control documents, then enfor
 - **Loud refusal of an unimplementable `odrl:conflict` strategy** (sq-ihqbl): the bridge
   implements only `odrl:conflict odrl:prohibit` (deny-overrides). A policy declaring `odrl:perm`,
   `odrl:invalid` **with** a detected conflict, or an unknown strategy IRI is **REFUSED** — every
-  `materialize_odrl_*` entry materializes nothing and returns `BridgeOutcome { refused: true, .. }`
+  `materialize_odrl_*` entry materializes nothing and returns `Ok(BridgeOutcome { refused: true, .. })`
   with a `REFUSED (odrl:conflict): …` reason, rather than silently coercing it into deny-overrides.
   An unset `odrl:conflict` operates under `prohibit` (not refused) — sparq's own fail-closed default, a
   **deliberate divergence** from the ODRL 2.2 IM default of `invalid`, not a spec default the bridge is
   following (the ODRL Formal Semantics CG report supplies no conflict default either — its
   conflict-resolution machinery is explicitly pending). See the `usage-control-policy` skill.
-- `store.materialize_odrl_permission_conditional(&Policy, &Request) -> BridgeOutcome` —
+- `store.materialize_odrl_permission_conditional(&Policy, &Request) -> Result<BridgeOutcome, String>` —
   **opt-in** (`odrl-bridge`): the same one-shot grant as `materialize_odrl_permission`. It
   no longer persists recipient/assignee/`dateTime` constraints as re-checked
   `auth:ConditionalGrant` heads, which could grant a session `decide` denies; a
   clock-bounded permission stores nothing (per-request evaluation: #6743). See the
   `usage-control-policy` skill.
 - `odrl_bridge::materialize_odrl_n3(&mut Graph, policy_ttl: &str, &Request) -> Result<BridgeOutcome, String>`
+  (and `materialize_odrl_n3_with_budget(…, AuthBudget)`, the twin that takes the
+  whole-decision budget its five closures are charged against instead of
+  `default_auth_budget()`). `PodStore::materialize_odrl_n3(policy_ttl, &Request)`
+  uses the store's `auth_budget()` and `auth_limits()`, tracks its resulting policy
+  grants and refreshes the session index. Lowered closure limits refuse with
+  the per-closure kind (such as `AuthAllowance::TotalJoinRows`), whose hint names
+  the lowered setting; admission refusals preserve the existing graph.
+  The free functions retain the default per-closure limits.
   — **opt-in** (`odrl-bridge`; sq-zgbso.2, sq-zgbso.2): an alternative
   materialization path that runs the stateless ODRL core as **five stratified `reason_n3` calls**
   (`rules/odrl-{a0,a,b,c,d}.n3`), mirroring the WAC/ACP N3-stratification pattern instead of the
@@ -437,7 +573,7 @@ Materialize the authorization view from the access-control documents, then enfor
     a `use` permission permit a `read` request while the strata match action IRIs exactly).
   **Fail-closed & injection-safe**: `policy_ttl` is parsed
   **strictly as Turtle** (N3 `=>` rules and every Turtle-extension are a syntax `Err`) and only the
-  validated ground terms are re-serialized into the reasoner input, so a crafted policy cannot smuggle
+  validated ground facts enter the compiled reasoner by id, so a crafted policy cannot smuggle
   rules or derive `auth:*` directly; a triple mentioning a reserved/engine-owned IRI term, a
   non-canonical `xsd:dateTime` lexical form (only `YYYY-MM-DDTHH:MM:SSZ` compares correctly
   lexically), an **ambiguous constraint node** (several operand triples in one position, or several
@@ -450,6 +586,16 @@ Materialize the authorization view from the access-control documents, then enfor
   silently ignoring it would drop a deny and WIDEN access), or an invalid request-field IRI all return
   `Err` and materialize **nothing**. Grants/denies land in `<urn:sparq:auth>` +
   `<urn:sparq:auth-bridged>` exactly as the Rust bridge writes them.
+  The bridge ledger covers source admission, request facts and all five closures.
+  Policy source length is checked against `max_input_bytes` before strict Turtle
+  parsing. This is the only policy input-cap check: policy term bytes and quads
+  do not consume bridge input counters. Policy extraction uses its own ledger,
+  sized with `default_policy_limits_for` the loaded graph, as the ordinary parser
+  does. Request facts and lexical bytes are admitted before interning. Control-document
+  and individual-term caps do not apply on this lane. The one new
+  refusal for policy input is a source over `max_input_bytes`, reported as `InputBytes`
+  before parsing.
+  The existing aggregate decision-work allowance still bounds all closures.
 - `store.refresh_odrl_grant(&Policy, &Request, BridgeKind)` / `refresh_odrl_grants()` —
   **opt-in** (`odrl-bridge`; sq-dpk4): re-evaluate **bridged** ODRL grants when
   the policy changes and **retract** the ones that no longer hold (a withdrawn permission, a
@@ -555,10 +701,16 @@ discovery; neither is itself a conformance-tested HTTP layer.
   dimension. sq-3jtd.5: matchers may also use `acp:agent acp:CreatorAgent` /
   `acp:OwnerAgent` — the context agent must be the resource's creator / owner, resolved
   against the TRUSTED per-resource provenance supplied via `materialize_acp_with` (above),
-  resource-scoped and fail-closed. sq-ysv3u: matchers may also constrain on
+  resource-scoped, three-valued (undecided where the resource has no recorded creator /
+  owner: an allow needing it does not apply, a deny needing it does) and fail-closed. sq-ysv3u: matchers may also constrain on
   **`acp:vc`** — the context agent must hold a verified credential satisfying the named
   requirement, resolved against the TRUSTED holdings supplied via
   `materialize_acp_with_credentials` (above), and fail-closed with none supplied.
+  A matcher's attributes are FLAT — `acp:allOf`/`anyOf`/`noneOf` combine a policy's
+  matchers, and each matcher is a conjunction across its attributes and a disjunction
+  within one (so one matcher naming `acp:CreatorAgent`, `acp:OwnerAgent` and a concrete
+  WebID is satisfied by any of the three, and is undecided only when none of them accepts
+  and at least one is unrecorded). A matcher that nests another matcher is NOT supported.
   A matcher with no supported attribute (`acp:agent`, `acp:client`,
   `acp:issuer`, or `acp:vc`) is unsatisfied, as required by
   [ACP §6.5](https://solidproject.org/TR/acp#satisfied-matcher). Removing its final
@@ -574,6 +726,39 @@ discovery; neither is itself a conformance-tested HTTP layer.
   `AnyClient` as the client component when no client was supplied), for ≤12 grant lookups.
   Only an issuer-CONSTRAINED grant mints a triple principal; an issuer-unconstrained grant
   (`AnyIssuer`) reuses the agent / pair term, so issuer-blind pods are unaffected.
+
+### Unresolved references and cross-pod policy links
+
+An `.acr` may name an access control, a policy or a matcher that another document defines.
+What happens then turns on whether that document is in the **loaded set** — the `.acr`
+graphs the ACP loader reads (outside the reserved and skolem spaces, below an authority):
+
+- **Target loaded** (this pod or another) — the reference applies, and the resource is
+  decided by statements the target document's editor controls. This is **intended**: an
+  explicit cross-pod policy link **delegates trust to the linked document's editor**, the
+  same delegation WAC's `acl:agentGroup` makes. Pointing at a document is the referring
+  document's own choice; what the loader removes (via the admissibility check above) is a
+  document *describing* nodes it does not define.
+- **Target not loaded** — another pod's document, or one a partial load left out. Nothing
+  is known about what the named node says, and an unknown statement may be an `acp:deny`,
+  an `acp:noneOf` exception or a condition on an allow. So the **referring document
+  contributes nothing**, exactly like one the loader rejects: its resource and everything
+  below it get **no grant from any source** (static, attached, bridged or trust), and no
+  ancestor's member policy takes over. This propagates to a fixpoint, so a shared policy
+  document with one unresolved reference withholds every `.acr` that applies it.
+
+The two cases differ because a loaded document is known in full: a node it simply does not
+describe is a **known-empty** access control, policy or matcher and decides as ACP §6.5
+says (an attribute-free matcher never matches, so an empty `noneOf` blocks nothing). An
+absent document is not known-empty — it is unknown.
+
+Referencing another document delegates policy semantics to its editors. Keep mandatory
+denies and all their dependencies under owner control.
+
+`put_acl*`/`update_as*` refuse a write that would add such a reference to a control
+document the active view reads, because the written document would be withheld with it,
+Control included, leaving the writer unable to repair it. Order writes so a document is
+stored before one that uses its nodes.
 
 ## ACP conformance harness — sq-3jtd.9
 
@@ -717,6 +902,246 @@ reserved `urn:sparq:` encoding (or carries the `&client=`/`&issuer=` delimiter) 
 CLOSED — it cannot impersonate a minted pair/triple principal. (Again: this is the
 *authorization* boundary — authenticating the WebID **and verifying the issuer↔WebID
 binding** are the relying application's job.)
+
+### Reasoning allowance
+
+Each authorization closure — the WAC stratum, each of the three ACP strata, and the ODRL-bridge
+strata under `odrl-bridge` — runs under an explicit `ClosureLimits` whose join-row allowances
+are FINITE: `max_join_rows` bounds one round's premise joins and rule firings, and
+`max_total_join_rows` bounds them over ALL rounds of that closure. **Every field of
+`ClosureLimits` is PER CLOSURE, and each closure gets it afresh** — its rounds, its per-round
+join rows, its `max_total_join_rows` and its `max_facts` — so a materialization that runs n
+closures may spend n times each of them: a WAC view runs ONE closure, an ACP view runs THREE
+(accepts → rejections → grants, `materialize.rs`), and a bridged ODRL policy runs FIVE
+(`odrl_bridge.rs`). What bounds the n of them together is the separate
+`AuthBudget::max_decision_join_rows` / `max_decision_facts` — see
+[Input and whole-decision budget](#input-and-whole-decision-budget). (The
+reasoner's own `ClosureLimits::default()` leaves both unbounded; the authorization path does
+not inherit that. `max_total_join_rows` is a `sparq-reason` addition: it is charged once and
+never refilled, is unbounded by default, and so changes nothing for any other caller.) The
+default values are listed under [Public API](#public-api), each about ten times the largest
+value the fixtures this crate materializes need. An untrusted writer of a control document
+chooses how far its policies multiply, so these ceilings are what such a writer can spend on
+one materialization; raise them with `set_auth_limits` for a pod that genuinely needs more.
+
+A pod whose policies would need more is **refused**, and the refusal is a materialization
+error like any other: it happens before the dataset is touched, so no partial view is ever
+installed, and it takes the same fail-closed route — a direct `materialize_*` keeps the view
+in force (the dataset is unchanged, so that view still describes it), an update whose rebuild
+is refused is refused itself with nothing changed, and a rebuild that fails after a commit
+drops the view, denying every request until a materialization succeeds. The refusal reads
+`authorization reasoning allowance exceeded: …` and names the limit it reached and its value;
+`auth_allowance_refusal` tells it from any other materialization error and names which
+allowance was reached, so an operator can act on "raise the allowance" rather than reading it
+as a policy decision. Raise it with
+`PodStore::set_auth_limits`.
+
+### Materialization deadline
+
+`AuthBudget::max_materialize_time` gives one native materialization a shared wall-clock
+allowance, defaulting to five seconds. Set it to `None` to disable the deadline. It covers
+input assembly and all strata together, including request-driven edit admission and the
+ODRL N3 bridge. Rollback and post-commit rebuilds omit this clock. The clock is sampled
+per document, per resource batch, during input assembly, at stratum boundaries and once
+per closure round, never per rule row. A round already in progress can overrun the
+allowance; the next sample refuses before installation and preserves the view in force.
+`auth_allowance_refusal` returns `Some(AuthAllowance::Deadline)` with
+`limit_name() == "max_materialize_time"` and the usual refusal wording plus
+`[allowance=deadline]`. Unlike count/size refusals, elapsed-time refusals depend on host
+load. Stateful server waiters share the current refusal, but it is not retained in the
+view cache: the next request retries without requiring a write or restore.
+On wasm32 this field is ignored because there is no monotonic clock.
+Configure it through the existing store budget, for example:
+
+```rust
+let mut budget = sparq_solid::default_auth_budget();
+budget.max_materialize_time = None; // explicitly allow unbounded elapsed time
+let mut store = sparq_solid::PodStore::new(sparq_core::Graph::default());
+store.set_auth_budget(budget);
+```
+
+The deadline is cooperative: it does not interrupt a stratum or undo a successful
+materialization. A refused request-driven build leaves the previous view in force.
+Rollback rebuilds and rebuilds after a committed edit use
+`AuthBudget::without_deadline()`, which returns a copy with `max_materialize_time = None`
+and preserves every count and size cap. The store restores the configured request budget
+after these rebuilds, including when a rebuild unwinds; WAC and ACP candidate admission
+keep their deadlines. If a rollback or post-commit rebuild is refused by a cap,
+authorization is disabled and every request is denied until a rebuild succeeds.
+
+### Write admission
+
+`put_acl` and `put_acl_acp` create one admission `AuthLedger` from the store's
+`AuthBudget`. Admission charges, in order:
+
+1. Apply the stored-row byte lower bound used by materialization, then check each
+   stored term against `max_input_term_bytes`, then the per-document stored-term
+   total against `max_document_bytes` and the aggregate against `max_input_bytes`,
+   before dictionary reconstruction. An impossible row total reports `InputBytes`
+   before individual terms are inspected. Serialized comments and unrelated update data
+   do not consume these allowances. Callers set any request-text cap at the transport layer.
+2. Each parsed row against `max_input_facts`, after its stored terms have been checked.
+3. ACP dependency validation, when a new statement references another ACR. The check
+   borrows stored graphs, charges their document names before retaining descriptors,
+   and charges each row and stored term before reconstructing one triple at a time.
+   Replacement triples are borrowed from the admitted buffer. Candidate documents
+   already charged by the same ledger are not charged again. The dependency view is
+   computed once per write, including repair checks. Removing a rejected document
+   would leave its referrers unresolved, so its cached rejection state decides those
+   checks without another scan or another charge.
+
+All admission completes before the named slot is removed or replaced. A refusal keeps
+stored dictionaries, triples, slot order, ACR lifecycle tracking and the installed view
+unchanged. Document-total or aggregate byte-cap refusals are `AuthAllowance::InputBytes`;
+row-cap refusals are `InputFacts`; per-term byte and nesting refusals are
+`InputTermBytes`. Admission keeps the configured deadline and reports `Deadline` when
+it expires. Dependency-admission refusals retain the allowance kind and omit other
+ACRs' names, terms and sizes. Allowance refusals during admission state that the write was refused and
+the previous authorization view remains in force. These caps also apply to documents
+whose rows are rejected by validation, dependency sets whose combined stored source
+exceeds the input allowance, and empty ACR sets whose document names alone exhaust
+the aggregate byte allowance.
+
+Session-checked SPARQL control writes use the same admission ledger on the candidate
+fork. When surviving additions remain, only affected candidate documents read by the
+active model are charged before the added statements and ACP dependencies are checked.
+Both put and update admission skip an inactive `.acr` graph under WAC and an inactive
+`.acl` graph under ACP. Update text, comments and ordinary data graphs are not charged
+as access-control documents. All public update entry points share this path. Their
+candidate admission and candidate materialization keep their deadlines; a refusal
+discards the fork before commit. Removal-only updates do not charge admission input.
+
+Admission and authorization materialization use separate ledgers: the per-write input
+allowance is up to **2 × `AuthBudget`**, one admission allowance and one rebuild
+allowance. This is deliberate; the existing dataset and the engine's candidate fork
+are separate from these metered buffers. The admitted replacement is not cloned for
+dependency validation. Rollback and post-commit rebuilds omit the elapsed deadline via
+`AuthBudget::without_deadline()` and retain every count and size cap.
+
+`delete_acl` and `delete_acl_acp` add no input-admission refusal: removing a document
+never consumes admission allowance. Their rebuild still checks the remaining store
+against its materialization budget, with the existing rollback on error.
+
+### Input and whole-decision budget
+
+`ClosureLimits` bounds what the RULES may do inside one closure. Two things sit outside it,
+and `AuthBudget` (`PodStore::set_auth_budget`, `default_auth_budget()`) bounds those.
+
+**The reasoning input.** A pod's access-control and group documents become owned term triples
+and are interned into the closure's dictionary before any rule runs, and
+`ClosureLimits::max_term_bytes` bounds only the terms the rules DERIVE — not a term an
+untrusted writer put in a document. So the input has its own budget: `max_document_bytes` for
+what ONE document may contribute, `max_input_bytes` for all of them together and the
+resource enumeration, `max_generated_bytes` separately for generated lexical strings,
+`max_input_term_bytes` for one term, and `max_input_facts` for the assembled fact set
+(document content plus the structural, provenance and credential facts). The per-document and
+per-term dimensions are checked against stored dictionary parts **before a term is
+reconstructed**. The existing byte caps bound a document's row count before its vector
+is reserved: each
+row contributes at least three fixed term-node costs. This pre-check reports
+`InputBytes` before inspecting individual terms, so an oversized document containing
+an oversized term reports `InputBytes` when the row-count pre-check fails; otherwise
+the per-term check can report `InputTermBytes`. Every accepted source or generated
+fact is charged before reserving its assembled output row. Consequently, `InputFacts`
+can take precedence over a later principal-IRI validation or generated-byte refusal.
+Control documents and WAC group documents use the same path. During materialization,
+rejected control-document rows and filtered group rows consume source byte allowance,
+while only rows actually assembled consume input-fact allowance. Skolem names,
+structural and `inDoc` facts, trusted
+provenance, credential holdings and WebID facts charge their generated lexical strings
+before allocation. Discovered principal, WebID and group-document names also charge
+before their lexical copies are allocated; repeated names already in a discovery set
+need no new copy. Generated strings use `max_generated_bytes`, independently of
+`max_input_bytes`; existing source, document and term caps retain their scope. The new
+allowance defaults to 64 GiB on 64-bit targets and is unbounded on narrower targets. Set
+`AuthBudget::max_generated_bytes` through `PodStore::set_auth_budget` to lower it. Its
+refusal is `AuthAllowance::GeneratedBytes`, with `limit_name() == "max_generated_bytes"`
+and tag `[allowance=generated-bytes]`. It has no environment-variable exposure.
+Allocation failure during auxiliary `Nodes` vector reservation maps explicitly to
+`InputFacts`; its detail describes the allocation failure rather than a fact-cap excess.
+The fixed stored triple-term nesting guard
+also reports `InputTermBytes`; it matches the dictionary's existing reconstruction
+guard and is independent of the configurable byte cap. Under the default term-byte
+cap, terms reaching the nesting guard exceed the byte allowance. A raised
+`max_input_term_bytes` can admit the term's bytes while the nesting guard still refuses it.
+Generated lexical strings have an independent allowance and do not debit the source or
+document byte counters.
+
+`ClosureLimits::max_facts` is now charged over the GIVEN facts too, so a refused closure does
+not first hold and copy an input of the caller's choosing.
+
+The input also carries the pod's **resource enumeration**, which neither of those dimensions
+bounds: a resource of the view brings every container on its chain, each an owned prefix
+string, so one name of length L under D containers costs up to L x D bytes — set by the
+pod's NAMES rather than by its documents' bytes, and built before there is a fact to count.
+`max_resource_iri_bytes` bounds the L and `max_resource_path_depth` the D of ONE name, both
+charged before that name's chain is walked, and every string the enumeration owns is charged
+against the aggregate `max_input_bytes` before it is made — so the enumeration of a whole
+pod costs at most the input budget, whatever shape its names have. Past any of the three the
+whole materialization is refused (`AuthAllowance::ResourceIri` for the two per-name caps,
+`InputBytes` for the aggregate), fail-closed, with nothing installed.
+
+ACL discovery indexes control documents once per view by their target IRI, with `.acl`
+preceding `.acr`. Targets beyond that view's `max_resource_iri_bytes` or
+`max_resource_path_depth` are omitted: an admitted resource cannot name them. Each
+ancestor-prefix lookup hashes at most the byte cap, and prefixes deeper than the indexed
+targets are skipped. Resolution submits at most `max_resource_path_depth + 1`
+lookup keys in total, so the total lookup-key bytes are bounded
+by `(max_resource_path_depth + 1) * max_resource_iri_bytes`, including when the depth cap
+is zero. This counts the keys submitted to the hash table. The borrowed ancestor walks
+scan the resource linearly. Request names face the view's captured byte and depth caps
+before discovery: `decide` and `decide_batch` return a definitive `NoAcl` deny without a
+governing ACL, `resolve_acl` returns `None`, and `wac_allow` advertises empty modes.
+`AuthBudget::validate_resource_iri` returns the `AuthAllowance::ResourceIri` cap clause;
+callers add their operation's context, and materialization appends its view-build refusal.
+The HTTP server maps request-name cap refusals to its existing resource-budget refusal.
+
+The HTTP server runs warm stateful decisions and `WAC-Allow` calculation inline on the
+async worker. Waiters use that same placement after view publication without claiming
+a build permit. Stateless requests and stateful miss leaders retain their work on the
+bounded blocking pool. Queries run on a blocking worker even on a cache hit, under the
+request deadline and await grace. Every HTTP authorization query also holds a permit
+from the existing `max_concurrent` worker semaphore until its work finishes. Handler
+drop signals the query budget's cooperative cancellation flag, including with timeout
+disabled. Worker admission uses the existing concurrent-request-limit response.
+
+The store's provenance pruning owns container strings and uses the same three caps, with
+its own aggregate allowance for that pass. Lifecycle replay (`rematerialize_after_edit`
+and update provenance staging) instead borrows names from the before-store or edit events,
+and borrows container prefixes as subslices. Only **added** names face the per-name length
+and depth caps, before their chains are walked. Replay charges no aggregate input bytes;
+materialization charges the resulting store once. **Removals and clears are never refused**
+by replay, including stored names beyond the current caps. A pod can therefore remove an
+over-cap name after lowering its budget. A refused addition leaves the installed view in
+place and grants nothing to the refused resource.
+
+**The whole decision.** Because `ClosureLimits` is per closure, an ACP view's three strata and
+a bridged ODRL policy's five strata could each spend the full allowance. One crate-internal
+`AuthLedger` wraps `sparq_core::meter::Ledger` and the store's `AuthBudget`.
+WAC and ACP share it between input assembly and every stratum of one materialization;
+the ODRL bridge shares it across its strata. Each closure runs through `eval_metered` under the
+smaller of its own count caps and the ledger's remaining `max_decision_join_rows` /
+`max_decision_facts` allowance. A successful closure debits its actual `ClosureCharge`;
+a refused closure debits neither dimension. Join work is counted even with unbounded
+per-closure limits. The sum spent never exceeds the decision cap, and a later stratum
+cannot spend a fresh decision allowance. Each stratum's fixpoint conservatively counts
+the facts it was given again. Deadline cuts map to `AuthAllowance::Deadline`; aggregate
+join/fact cuts map to `DecisionWork`, with the existing refusal prefix and kind tags.
+
+The existing defaults are unchanged; generated strings have their own default allowance.
+The baseline fixture snapshots pin accepted views,
+decisions and summed closure charges. A refusal uses the reasoning-allowance refusal
+family, with the same fail-closed routes and the same typed `AuthAllowance` kinds
+(`InputBytes`, `GeneratedBytes`, `InputFacts`, `InputTermBytes`, `ResourceIri`, `DecisionWork`), so a caller
+that already tells an allowance refusal from a deny needs no second check.
+
+> The ODRL **parse** has its own, non-configurable budget on the other side of this seam:
+> `sparq_policy`'s constraint assembly bounds the nesting depth and the total operand
+> expansion of one rule's `odrl:LogicalConstraint`, because a compact acyclic combinator graph
+> with shared operands describes exponentially many operand nodes. Past either, the WHOLE
+> policy is refused (`sparq_policy::constraint_budget_refusal` names which), and every caller
+> here is fail-closed on that: the bridge materializes nothing and the server's ODRL lane
+> answers 400.
 
 ## Trust-graph authorisation PoC — sq-pfae (issue #940, opt-in `trust-graph`)
 

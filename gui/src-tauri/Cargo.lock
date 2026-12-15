@@ -504,9 +504,9 @@ checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
 
 [[package]]
 name = "cookie"
-version = "0.18.1"
+version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ddef33a339a91ea89fb53151bd0a4689cfce27055c291dfa69945475d22c747"
+checksum = "d55f2d6c30eeec7d5c6f98bd4395d4abb1895629eab97ee6522d340623615f8a"
 dependencies = [
  "time",
  "version_check",
@@ -3593,7 +3593,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-core"
-version = "0.1.6"
+version = "0.1.8"
 dependencies = [
  "hashbrown 0.17.1",
  "memchr",
@@ -3606,7 +3606,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine"
-version = "0.1.6"
+version = "0.1.8"
 dependencies = [
  "md-5",
  "oxiri",
@@ -3627,7 +3627,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine-serialize"
-version = "0.1.6"
+version = "0.1.8"
 dependencies = [
  "oxrdf",
  "rustc-hash",
@@ -3637,11 +3637,10 @@ dependencies = [
 
 [[package]]
 name = "sparq-engine-service"
-version = "0.1.6"
+version = "0.1.8"
 dependencies = [
  "oxrdf",
  "quick-xml 0.41.0",
- "rustc-hash",
  "serde",
  "serde_json",
  "sparq-core",
@@ -3650,7 +3649,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-forms"
-version = "0.1.6"
+version = "0.1.8"
 dependencies = [
  "getrandom 0.3.4",
  "oxrdf",
@@ -3661,7 +3660,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-gui"
-version = "0.1.6"
+version = "0.1.8"
 dependencies = [
  "bzip2",
  "flate2",
@@ -3683,7 +3682,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-hdt"
-version = "0.1.6"
+version = "0.1.8"
 dependencies = [
  "bzip2",
  "crc",
@@ -3696,11 +3695,11 @@ dependencies = [
 
 [[package]]
 name = "sparq-jsonld"
-version = "0.1.6"
+version = "0.1.8"
 
 [[package]]
 name = "sparq-policy"
-version = "0.1.6"
+version = "0.1.8"
 dependencies = [
  "oxrdf",
  "sparq-core",
@@ -3709,13 +3708,14 @@ dependencies = [
 
 [[package]]
 name = "sparq-reason"
-version = "0.1.6"
+version = "0.1.8"
 dependencies = [
  "oxiri",
  "oxrdf",
  "percent-encoding",
  "regex",
  "rustc-hash",
+ "sha2 0.10.9",
  "smallvec",
  "sparq-core",
  "sparq-substrate",
@@ -3723,7 +3723,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-shacl"
-version = "0.1.6"
+version = "0.1.8"
 dependencies = [
  "oxrdf",
  "oxttl",
@@ -3732,11 +3732,12 @@ dependencies = [
  "sparq-core",
  "sparq-engine",
  "sparq-spargebra",
+ "sparq-substrate",
 ]
 
 [[package]]
 name = "sparq-solid"
-version = "0.1.6"
+version = "0.1.8"
 dependencies = [
  "oxrdf",
  "rustc-hash",
@@ -3760,7 +3761,7 @@ dependencies = [
 
 [[package]]
 name = "sparq-substrate"
-version = "0.1.6"
+version = "0.1.8"
 dependencies = [
  "hashbrown 0.17.1",
  "oxrdf",

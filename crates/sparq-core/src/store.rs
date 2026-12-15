@@ -11,6 +11,8 @@
 use crate::dict::Id;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::ops::ControlFlow;
 
 /// The six permutations. Each names the order of (subject, predicate, object)
 /// columns as stored.
@@ -24,18 +26,21 @@ pub enum Perm {
     Ops,
 }
 
-/// The permutations actually built and searched. The full six give every triple
-/// pattern a sorted scan in the order any merge join wants. The `compact-index` set
+const COMPACT: &[Perm] = &[Perm::Spo, Perm::Pos, Perm::Osp];
+
+/// The permutations built by this binary. A reopened store can have fewer.
+/// The full six give every triple pattern a sorted scan in the order any
+/// merge join wants. The `compact-index` set
 /// {SPO, POS, OSP} still answers EVERY triple pattern from one index (SPO→S*/SP*,
 /// POS→P*/PO*, OSP→O*/OS*) at half the memory, at the cost of some merge joins (and
 /// some lazy-count fast paths) falling back to hashing / sorting.
 // Compact set on wasm ALWAYS (memory-bound target), or on native opt-in via the
-// `compact-index` feature (for testing). Keyed on `target_arch` — NOT just a feature —
+// `compact-index` feature. Keyed on `target_arch` — NOT just a feature —
 // so the wasm choice does not leak to the native build via Cargo feature unification.
 #[cfg(not(any(target_arch = "wasm32", feature = "compact-index")))]
 pub const BUILT: &[Perm] = &[Perm::Spo, Perm::Sop, Perm::Pso, Perm::Pos, Perm::Osp, Perm::Ops];
 #[cfg(any(target_arch = "wasm32", feature = "compact-index"))]
-pub const BUILT: &[Perm] = &[Perm::Spo, Perm::Pos, Perm::Osp];
+pub const BUILT: &[Perm] = COMPACT;
 
 impl Perm {
     pub const ALL: [Perm; 6] = [Perm::Spo, Perm::Sop, Perm::Pso, Perm::Pos, Perm::Osp, Perm::Ops];
@@ -58,8 +63,6 @@ impl Perm {
 /// A triple pattern over ids: `None` is a variable (wildcard), `Some(id)` is
 /// bound.
 pub type Pattern = [Option<Id>; 3];
-
-use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Per-predicate statistics for cardinality estimation (a characteristic-set-lite
 /// summary): how many triples use the predicate, and how many *distinct* subjects
@@ -123,6 +126,18 @@ impl PermData {
                 let e = upper_bound(rows, &hi);
                 std::borrow::Cow::Borrowed(&rows[s..e])
             }
+        }
+    }
+
+    fn visit_range(
+        &self,
+        lo: [Id; 3],
+        hi: [Id; 3],
+        mut visit: impl FnMut(&[[Id; 3]]) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        match self {
+            PermData::Compressed(c) => c.visit_range(lo, hi, visit),
+            _ => visit(&self.rows_in(lo, hi)),
         }
     }
 
@@ -225,6 +240,19 @@ impl Overlay {
         }
     }
 
+    /// Count in-range deletions directly unless sorted projections are enabled.
+    #[cfg(not(feature = "overlay-deleted-projections"))]
+    fn deleted_count(&self, perm: Perm, lo: [Id; 3], hi: [Id; 3]) -> usize {
+        let order = perm.order();
+        self.deleted
+            .iter()
+            .filter(|t| {
+                let r = [t[order[0]], t[order[1]], t[order[2]]];
+                r >= lo && r <= hi
+            })
+            .count()
+    }
+
     /// Counts deletions using a lazily sorted projection (#4246).
     /// The first request costs O(d log d) and one additional vector; later requests
     /// use two binary searches. Clone copies initialized vectors by value, and
@@ -266,12 +294,32 @@ impl Overlay {
     /// guarantees downstream merge joins rely on. `added` is disjoint from the base, so
     /// no duplicate handling is needed.
     fn merge(&self, base: &[[Id; 3]], perm: Perm, lo: [Id; 3], hi: [Id; 3]) -> Vec<[Id; 3]> {
-        let add = self.added_rows(perm, lo, hi);
-        let order = perm.order();
+        let mut add = self.added_rows(perm, lo, hi);
         let mut out = Vec::with_capacity(base.len() + add.len());
-        let mut ai = 0;
+        let _ = self.merge_base(base, perm, &mut add, |row| {
+            out.push(row);
+            ControlFlow::Continue(())
+        });
+        out.extend_from_slice(add);
+        out
+    }
+
+    /// Every base key, even a deleted one, bounds the insertions we can emit.
+    /// Carry the remaining sorted suffix across block boundaries.
+    fn merge_base(
+        &self,
+        base: &[[Id; 3]],
+        perm: Perm,
+        add: &mut &[[Id; 3]],
+        mut push: impl FnMut([Id; 3]) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let order = perm.order();
         let check_deleted = !self.deleted.is_empty();
         for &row in base {
+            while !add.is_empty() && add[0] < row {
+                push(add[0])?;
+                *add = &add[1..];
+            }
             if check_deleted {
                 let mut spo = [0; 3];
                 spo[order[0]] = row[0];
@@ -281,37 +329,12 @@ impl Overlay {
                     continue;
                 }
             }
-            while ai < add.len() && add[ai] < row {
-                out.push(add[ai]);
-                ai += 1;
-            }
-            out.push(row);
+            push(row)?;
         }
-        out.extend_from_slice(&add[ai..]);
-        out
+        ControlFlow::Continue(())
     }
 
-    /// How many overlay triples fall in the `[lo, hi]` range of `perm` — the exact
-    /// correction to a base range count. The `added` side rides the cached perm-sorted
-    /// projection. Deleted triples use the original linear filter by
-    /// default; the experimental feature opts into lazy sorted projections.
-    #[cfg(not(feature = "overlay-deleted-projections"))]
-    fn count_correction(&self, perm: Perm, lo: [Id; 3], hi: [Id; 3]) -> (usize, usize) {
-        let order = perm.order();
-        let add = self.added_rows(perm, lo, hi).len();
-        let del = self
-            .deleted
-            .iter()
-            .filter(|t| {
-                let r = [t[order[0]], t[order[1]], t[order[2]]];
-                r >= lo && r <= hi
-            })
-            .count();
-        (add, del)
-    }
-
-    /// Experimental range correction using cached deletion projections.
-    #[cfg(feature = "overlay-deleted-projections")]
+    /// Exact correction to the base count for the inclusive range in `perm` order.
     fn count_correction(&self, perm: Perm, lo: [Id; 3], hi: [Id; 3]) -> (usize, usize) {
         let add = self.added_rows(perm, lo, hi).len();
         let del = self.deleted_count(perm, lo, hi);
@@ -362,6 +385,10 @@ pub struct TripleStore {
     // NOTE: `pred_stats` is not overlay-adjusted (planner estimates only); `estimate`
     // and `len` are exact.
     overlay: Option<Box<Overlay>>,
+    // The lock of the store directory the permutations are mapped from (`None` for a store
+    // that maps nothing): carried by every fork, so a mapping never outlives its lock.
+    #[cfg(feature = "mmap")]
+    pin: crate::dir_lock::Pin,
 }
 
 /// LSD radix sort of `[Id; 3]` rows into ascending lexicographic order — column 0
@@ -479,7 +506,7 @@ fn radix_sort_rows_by_col0(v: &mut Vec<[Id; 3]>) {
 /// re-map plus a stable sort on its new leading column alone ([`radix_sort_rows_by_col0`]).
 ///
 /// Pairs within a wave are independent (their sources are all already materialised) and so
-/// run concurrently; the waves themselves are ordered. Depth is 2 derivations, so the
+/// may run concurrently; the waves themselves are ordered. Depth is 2 derivations, so the
 /// critical path is `full-sort + 2 single-column sorts` rather than six full sorts.
 ///
 /// Every pair must satisfy the derivability invariant asserted in
@@ -497,14 +524,29 @@ const DERIVE_PLAN: &[&[(Perm, Perm)]] = &[
 #[cfg(any(target_arch = "wasm32", feature = "compact-index"))]
 const DERIVE_PLAN: &[&[(Perm, Perm)]] = &[&[(Perm::Spo, Perm::Osp)], &[(Perm::Osp, Perm::Pos)]];
 
+/// Row cutoff for deriving permutation waves without a pool handoff.
+///
+/// Recalibrate with the `measure_derived_vs_radix_all_build` store-build benchmark,
+/// adapting its input sweep to compare forced serial and parallel waves at fixed worker
+/// counts. Use interleaved pairs and an identical-arm control; keep serial below the crossover.
+#[cfg(any(feature = "parallel", test))]
+const SERIAL_PERM_ROWS: usize = 3072;
+
 impl TripleStore {
     /// Builds the [`BUILT`] permutation indexes from canonical s,p,o triples (all
-    /// six by default; just SPO/POS/OSP under `compact-index`). SPO is sorted (in
-    /// parallel) and deduplicated first; the rest are independent and built concurrently.
+    /// six by default; just SPO/POS/OSP under `compact-index`). SPO is sorted and
+    /// deduplicated first; the rest derive in ordered waves. With the `parallel` feature,
+    /// larger stores use parallel work within each wave.
     pub fn from_triples(triples: Vec<[Id; 3]>) -> Self {
         let perms = Self::build_raw_perms(triples);
         let pred_stats = Self::compute_pred_stats(&perms);
-        TripleStore { perms: std::sync::Arc::new(perms), pred_stats: std::sync::Arc::new(pred_stats), overlay: None }
+        TripleStore {
+            perms: std::sync::Arc::new(perms),
+            pred_stats: std::sync::Arc::new(pred_stats),
+            overlay: None,
+            #[cfg(feature = "mmap")]
+            pin: None,
+        }
     }
 
     /// Like [`from_triples`](Self::from_triples) but stores each permutation
@@ -529,14 +571,20 @@ impl TripleStore {
                 }
             }
         }
-        TripleStore { perms: std::sync::Arc::new(perms), pred_stats: std::sync::Arc::new(pred_stats), overlay: None }
+        TripleStore {
+            perms: std::sync::Arc::new(perms),
+            pred_stats: std::sync::Arc::new(pred_stats),
+            overlay: None,
+            #[cfg(feature = "mmap")]
+            pin: None,
+        }
     }
 
     /// Builds the [`BUILT`] raw permutation indexes from canonical [s,p,o] triples (all six
     /// by default; just SPO/POS/OSP under `compact-index`). Two `cfg`-selected bodies — the
-    /// PARALLEL build runs each [`DERIVE_PLAN`] wave concurrently, the NO-THREADS build runs
-    /// the same plan in order — kept as separate `fn` definitions so the wasm codegen carries
-    /// no rayon shape at all.
+    /// PARALLEL build runs large [`DERIVE_PLAN`] waves concurrently and small stores serially;
+    /// the NO-THREADS build runs the same plan in order — kept as separate `fn` definitions
+    /// so the wasm codegen carries no rayon shape at all.
     ///
     /// [sq-dzfzq] DERIVED build. One full 12-digit [`radix_sort_rows`] + ONE dedup
     /// produces SPO; every other permutation is then [derived](Self::derive_perm) from an
@@ -564,11 +612,8 @@ impl TripleStore {
     ///   the trade does not exist and derived wins outright.
     /// * With three permutations AND enough threads to give every permutation its own core,
     ///   concurrent-N runs all three in parallel while the derived chain SPO->OSP->POS is
-    ///   strictly serial, so derived LOSES. This is a knowing, documented regression in a
-    ///   configuration that ships nowhere — `compact-index` is wasm-only in production
-    ///   (`BUILT` keys it on `target_arch`, and the wasm build has no threads) and is
-    ///   native-opt-in "for testing"; the one native consumer is the `bench/memtier` research
-    ///   spike. It is NOT worth a second build path here; see the follow-up issue.
+    ///   strictly serial. The native `compact-index` profile accepts that potential
+    ///   build-time cost to reduce the number of resident indexes.
     ///
     /// The above is the STRUCTURAL argument, and the direction of the six-permutation trade —
     /// including whether concurrent-N eventually catches up at a high enough thread count — is
@@ -603,15 +648,20 @@ impl TripleStore {
         // construction (an ExactSize map-collect, then a same-length radix double-buffer).
         triples.shrink_to_fit();
 
+        let serial = triples.len() < SERIAL_PERM_ROWS;
         let mut perms: [PermData; 6] = std::array::from_fn(|_| PermData::default());
         perms[Perm::Spo as usize] = PermData::Owned(triples);
         for wave in DERIVE_PLAN {
-            // Sources are materialised by an earlier wave, so the pairs inside a wave are
-            // independent and derive concurrently.
-            let built: Vec<(Perm, Vec<[Id; 3]>)> = wave
-                .par_iter()
-                .map(|&(src, dst)| (dst, Self::derive_perm(perms[src as usize].as_slice(), src, dst)))
-                .collect();
+            // Sources are materialised by an earlier wave. Small stores avoid the pool
+            // handoff; larger stores overlap the independent pairs within each wave.
+            let derive = |&(src, dst): &(Perm, Perm)| {
+                (dst, Self::derive_perm(perms[src as usize].as_slice(), src, dst))
+            };
+            let built: Vec<(Perm, Vec<[Id; 3]>)> = if serial {
+                wave.iter().map(derive).collect()
+            } else {
+                wave.par_iter().map(derive).collect()
+            };
             for (p, v) in built {
                 perms[p as usize] = PermData::Owned(v);
             }
@@ -690,9 +740,10 @@ impl TripleStore {
 
     /// Persists the permutation indexes to `dir` (one raw little-endian `[u32;3]` file
     /// per permutation) so they can be memory-mapped later via [`open`](Self::open) —
-    /// the on-disk side of out-of-core querying.
+    /// the on-disk side of out-of-core querying. Crate-internal: a directory is written only
+    /// under its lock, through [`Graph::save`](crate::Graph::save) and the builders.
     #[cfg(feature = "mmap")]
-    pub fn save(&self, dir: &std::path::Path) -> std::io::Result<()> {
+    pub(crate) fn save(&self, dir: &std::path::Path) -> std::io::Result<()> {
         self.save_with(dir, false)
     }
 
@@ -701,7 +752,7 @@ impl TripleStore {
     /// auto-detected by [`open`](Self::open) via [`crate::compress::FILE_MAGIC`], so old
     /// raw directories keep working and the two formats can be mixed.
     #[cfg(feature = "mmap")]
-    pub fn save_compressed(&self, dir: &std::path::Path) -> std::io::Result<()> {
+    pub(crate) fn save_compressed(&self, dir: &std::path::Path) -> std::io::Result<()> {
         self.save_with(dir, true)
     }
 
@@ -709,36 +760,60 @@ impl TripleStore {
     fn save_with(&self, dir: &std::path::Path, compressed: bool) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
         for (i, p) in self.perms.iter().enumerate() {
+            let perm = Perm::ALL[i];
+            let path = dir.join(format!("perm{i}.bin"));
+            // Folding an overlay into a missing index would persist only the additions.
+            if !self.has_perm(perm) {
+                crate::write_fresh(&path, &[])?;
+                continue;
+            }
             // Raw modes borrow zero-copy; a compressed perm is decoded back to raw rows so
             // `save` is total (e.g. a `load_str_compressed` graph can still be persisted).
             let rows: std::borrow::Cow<[[Id; 3]]> = match p {
                 PermData::Compressed(c) => std::borrow::Cow::Owned(c.decode_all()),
                 _ => std::borrow::Cow::Borrowed(p.as_slice()),
             };
-            // A pending delta-overlay is FOLDED into every BUILT permutation on save, so
-            // the persisted base always reflects the full current state (unbuilt perms
-            // stay empty). The in-memory overlay is untouched (`save` takes `&self`).
+            // Fold pending updates into each available order without changing the overlay.
             let rows: std::borrow::Cow<[[Id; 3]]> = match &self.overlay {
-                Some(ov) if BUILT.contains(&Perm::ALL[i]) => {
-                    std::borrow::Cow::Owned(ov.merge(&rows, Perm::ALL[i], [Id::MIN; 3], [Id::MAX; 3]))
+                Some(ov) => {
+                    std::borrow::Cow::Owned(ov.merge(&rows, perm, [Id::MIN; 3], [Id::MAX; 3]))
                 }
-                _ => rows,
+                None => rows,
             };
-            let path = dir.join(format!("perm{i}.bin"));
             if compressed && !rows.is_empty() {
                 // Unbuilt (empty) permutations stay raw-empty so `open` skips them by size.
                 // sq-7d3dj.32.2.7: `encode_emit` honours the emit-format config gate —
                 // `SPQCPRM1` by default, `SPQCPRM2` only when a `spqcprm2` build has opted in.
-                let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
+                let mut w = std::io::BufWriter::new(crate::FreshFile::create(&path)?);
                 crate::compress::CompressedPerm::encode_emit(&rows).write_to(&mut w)?;
-                std::io::Write::flush(&mut w)?;
+                crate::commit_fresh(w)?;
             } else {
                 // SAFETY: reinterpret the contiguous [u32;3] rows as bytes for writing.
                 let bytes = unsafe { std::slice::from_raw_parts(rows.as_ptr().cast::<u8>(), std::mem::size_of_val(rows.as_ref())) };
-                std::fs::write(path, bytes)?;
+                crate::write_fresh(&path, bytes)?;
             }
         }
         self.save_pred_stats(dir)
+    }
+
+    /// Copies available indexes into a staged base without decoding them.
+    #[cfg(feature = "mmap")]
+    pub(crate) fn copy_base_permutations(
+        &self,
+        base: &std::path::Path,
+        staged: &std::path::Path,
+    ) -> std::io::Result<()> {
+        debug_assert!(self.overlay.is_none());
+        for (i, perm) in Perm::ALL.into_iter().enumerate() {
+            let name = format!("perm{i}.bin");
+            let mut target = crate::FreshFile::create(&staged.join(&name))?;
+            if self.has_perm(perm) {
+                let mut source = std::fs::File::open(base.join(name))?;
+                std::io::copy(&mut source, &mut target)?;
+            }
+            target.commit()?;
+        }
+        self.save_pred_stats(staged)
     }
 
     /// Persists per-predicate statistics in ascending predicate-ID order.
@@ -750,9 +825,9 @@ impl TripleStore {
     /// # Errors
     /// Returns an error if creating, writing, or flushing the statistics file fails.
     #[cfg(feature = "mmap")]
-    pub fn save_pred_stats(&self, dir: &std::path::Path) -> std::io::Result<()> {
+    pub(crate) fn save_pred_stats(&self, dir: &std::path::Path) -> std::io::Result<()> {
         use std::io::Write;
-        let mut w = std::io::BufWriter::new(std::fs::File::create(dir.join("predstats.bin"))?);
+        let mut w = std::io::BufWriter::new(crate::FreshFile::create(&dir.join("predstats.bin"))?);
         w.write_all(&(self.pred_stats.len() as u64).to_le_bytes())?;
         // Hash-map iteration can change after loading/reserving identical stats.
         // Canonicalize the shared writer so external builds and re-saves agree bytewise.
@@ -764,7 +839,7 @@ impl TripleStore {
             w.write_all(&(s.ndv_subj as u64).to_le_bytes())?;
             w.write_all(&(s.ndv_obj as u64).to_le_bytes())?;
         }
-        w.flush()
+        crate::commit_fresh(w)
     }
 
     /// Loads persisted per-predicate stats (written by [`save_pred_stats`]); `None` if the
@@ -813,39 +888,51 @@ impl TripleStore {
         Some(stats)
     }
 
-    /// Opens a store whose permutations are MEMORY-MAPPED from `dir` (written by
-    /// [`save`](Self::save)). The 6 (or 3, compact) index files stay on disk; the OS
+    /// Opens permutations from `dir` (written by [`Graph::save`](crate::Graph::save)),
+    /// owning small files and mapping larger files. For mapped indexes the OS
     /// pages in only the ranges a query touches, so datasets larger than RAM are
     /// queryable. Per-predicate stats are recomputed from the mapped POS/PSO indexes.
+    ///
+    /// Crate-internal: a store's files are opened only by its [`Graph`](crate::Graph), under the
+    /// directory's lock, and `pin` (that lock) is kept with the mappings for as long as they,
+    /// or any fork of them, live.
     #[cfg(feature = "mmap")]
-    pub fn open(dir: &std::path::Path) -> std::io::Result<Self> {
+    pub(crate) fn open(dir: &std::path::Path, pin: crate::dir_lock::Pin) -> std::io::Result<Self> {
         let mut perms: [PermData; 6] = std::array::from_fn(|_| PermData::default());
         for (i, slot) in perms.iter_mut().enumerate() {
             let path = dir.join(format!("perm{i}.bin"));
-            let file = std::fs::File::open(&path)?;
-            if file.metadata()?.len() == 0 {
+            let backing = crate::backing::Backing::open(&path)?;
+            if backing.is_empty() {
                 continue; // an empty (unbuilt, e.g. compact-index) permutation
             }
-            // SAFETY: the file is owned by this store for its lifetime and is not mutated.
-            let map = unsafe { memmap2::Mmap::map(&file)? };
             // FORMAT AUTO-DETECTION: a block-compressed file (written by `save_compressed`)
             // starts with FILE_MAGIC (`SPQCPRM1`) or, for a `spqcprm2`-emitting build,
             // FILE_MAGIC_V2 (`SPQCPRM2`); anything else is the original raw [u32;3] format.
-            // sq-7d3dj.32.2.7: both magics route to `from_mmap`, which re-checks the
+            // sq-7d3dj.32.2.7: both magics route to `from_backing`, which re-checks the
             // magic and picks the V1/V2 decode reader — a V1 file decodes byte-identically
-            // forever. Compressed perms are served lazily — block-wise decode off the mapped file.
-            *slot = if map.len() >= 8
-                && (map[..8] == crate::compress::FILE_MAGIC || map[..8] == crate::compress::FILE_MAGIC_V2)
+            // forever. Compressed perms are served lazily, block-wise from the backing.
+            *slot = if backing.len() >= 8
+                && (backing[..8] == crate::compress::FILE_MAGIC || backing[..8] == crate::compress::FILE_MAGIC_V2)
             {
-                PermData::Compressed(crate::compress::CompressedPerm::from_mmap(map)?)
+                PermData::Compressed(crate::compress::CompressedPerm::from_backing(backing)?)
             } else {
-                PermData::Mapped(map)
+                match backing.decode::<12, _>(|b| std::array::from_fn(|i| {
+                    Id::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap())
+                })) {
+                    crate::backing::Array::Owned(rows) => PermData::Owned(rows),
+                    crate::backing::Array::Mapped(map) => PermData::Mapped(map),
+                }
             };
         }
         // Use the persisted stats if present (no POS/PSO re-scan — keeps open fast and the
         // resident set small); else recompute (backward compatible with older saved dirs).
         let pred_stats = Self::load_pred_stats(dir).unwrap_or_else(|| Self::compute_pred_stats(&perms));
-        Ok(TripleStore { perms: std::sync::Arc::new(perms), pred_stats: std::sync::Arc::new(pred_stats), overlay: None })
+        Ok(TripleStore {
+            perms: std::sync::Arc::new(perms),
+            pred_stats: std::sync::Arc::new(pred_stats),
+            overlay: None,
+            pin,
+        })
     }
 
     /// Per-predicate stats: count + distinct objects from POS (always built), and
@@ -916,7 +1003,7 @@ impl TripleStore {
     /// (sq-5lf) Strong-reference count of the `Arc`-shared base permutation
     /// indexes — i.e. how many stores currently SHARE this exact base storage. 1 for a
     /// freshly built / just-compacted store; bumps by one for each live
-    /// [`fork`](Self::fork) / [`Graph::snapshot`](crate::Graph::snapshot) of it. Used to
+    /// `fork` / [`Graph::snapshot`](crate::Graph::snapshot) of it. Used to
     /// PROVE structural sharing in tests (a cheap snapshot bumps this count rather than
     /// duplicating the index memory). Two stores share a base iff this is > 1 and they
     /// were derived from the same lineage.
@@ -995,7 +1082,7 @@ impl TripleStore {
     /// front, query at exactly raw-store speed. Raw/mapped permutations are untouched.
     ///
     /// Runs on freshly built/opened stores (load-time), which are never yet forked;
-    /// on a structurally SHARED store (post-[`fork`](Self::fork)) it is a no-op —
+    /// on a structurally SHARED store (post-`fork`) it is a no-op —
     /// decompression is an optimisation, never a correctness requirement.
     pub fn decompress_to_ram(&mut self) {
         let Some(perms) = std::sync::Arc::get_mut(&mut self.perms) else {
@@ -1012,12 +1099,15 @@ impl TripleStore {
     /// planner stats are SHARED (Arc bumps, O(1)); the pending delta-overlay is
     /// carried by value (O(overlay), bounded by the compaction policy). The fork and
     /// the original then evolve independently through [`apply_delta`](Self::apply_delta)
-    /// — neither ever mutates the shared base, so existing readers are unaffected.
-    pub fn fork(&self) -> TripleStore {
+    /// — neither ever mutates the shared base, so existing readers are unaffected. The fork
+    /// holds the directory lock of mapped permutations, like the original.
+    pub(crate) fn fork(&self) -> TripleStore {
         TripleStore {
             perms: std::sync::Arc::clone(&self.perms),
             pred_stats: std::sync::Arc::clone(&self.pred_stats),
             overlay: self.overlay.clone(),
+            #[cfg(feature = "mmap")]
+            pin: self.pin.clone(),
         }
     }
 
@@ -1037,10 +1127,21 @@ impl TripleStore {
             + self.pred_stats.capacity() * (std::mem::size_of::<(Id, PredStat)>() + 1)
     }
 
+    /// A full reader can open a compact image with only SPO, POS and OSP.
+    /// Compare optional orders with the immutable SPO row count before merging
+    /// any overlay. An empty base can serve every compiled order from the overlay.
+    #[inline]
+    fn has_perm(&self, perm: Perm) -> bool {
+        BUILT.contains(&perm)
+            && (!cfg!(feature = "mmap")
+                || COMPACT.contains(&perm)
+                || self.perms[perm as usize].len() == self.perms[Perm::Spo as usize].len())
+    }
+
     /// Chooses the permutation whose sort order places all bound pattern
     /// positions as a contiguous prefix, so the matches form one range. Returns
     /// the permutation and the number of leading bound columns.
-    fn choose(pattern: &Pattern) -> (Perm, usize) {
+    fn choose(&self, pattern: &Pattern) -> (Perm, usize) {
         // Prefer an order where every bound position precedes every unbound one.
         let bound = |i: usize| pattern[i].is_some();
         for &perm in BUILT {
@@ -1052,7 +1153,7 @@ impl TripleStore {
             }
             // valid if all bound positions are within the leading prefix
             let total_bound = (0..3).filter(|&i| bound(i)).count();
-            if lead == total_bound {
+            if lead == total_bound && self.has_perm(perm) {
                 return (perm, lead);
             }
         }
@@ -1063,7 +1164,7 @@ impl TripleStore {
     /// bound position as a prefix, prefers one whose first *unbound* column is
     /// `sort_col` (a position 0..3 into a canonical triple). This makes the scan
     /// output sorted by that column, enabling a merge join on it.
-    fn choose_sorted(pattern: &Pattern, sort_col: usize) -> (Perm, usize) {
+    fn choose_sorted(&self, pattern: &Pattern, sort_col: usize) -> (Perm, usize) {
         let bound = |i: usize| pattern[i].is_some();
         let total_bound = (0..3).filter(|&i| bound(i)).count();
         // Prefer: bound positions form the leading prefix AND column `sort_col`
@@ -1074,25 +1175,107 @@ impl TripleStore {
             while lead < 3 && bound(order[lead]) {
                 lead += 1;
             }
-            if lead == total_bound && lead < 3 && order[lead] == sort_col {
+            if lead == total_bound && lead < 3 && order[lead] == sort_col && self.has_perm(perm) {
                 return (perm, lead);
             }
         }
-        Self::choose(pattern)
+        self.choose(pattern)
     }
 
     /// Returns the contiguous slice of rows (in `perm` order) matching the bound
     /// prefix of the pattern, together with the chosen permutation.
     pub fn scan(&self, pattern: &Pattern) -> Scan<'_> {
-        let (perm, lead) = Self::choose(pattern);
+        let (perm, lead) = self.choose(pattern);
         self.scan_with(pattern, perm, lead)
     }
 
     /// Scans choosing a permutation whose output is sorted by canonical column
     /// `sort_col` (when possible), for merge joins.
     pub fn scan_sorted(&self, pattern: &Pattern, sort_col: usize) -> Scan<'_> {
-        let (perm, lead) = Self::choose_sorted(pattern, sort_col);
+        let (perm, lead) = self.choose_sorted(pattern, sort_col);
         self.scan_with(pattern, perm, lead)
+    }
+
+    /// Visit nonempty borrowed batches in the order of [`Self::scan`] or, with a
+    /// preferred sort column, [`Self::scan_sorted`]. A miss never calls `visit`.
+    /// Batch sizes are unspecified. Raw ranges can be borrowed whole. Compressed
+    /// blocks and overlay merges use bounded scratch space, reusing the store's
+    /// sorted insertion projection.
+    /// Returning [`ControlFlow::Break`] stops before decoding the next block.
+    pub fn scan_batches(
+        &self,
+        pattern: &Pattern,
+        sort_col: Option<usize>,
+        mut visit: impl FnMut(Scan<'_>) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        use crate::compress::BLOCK;
+
+        let (perm, lead) = match sort_col {
+            Some(c) => self.choose_sorted(pattern, c),
+            None => self.choose(pattern),
+        };
+        let (lo, hi) = Self::bounds(pattern, perm, lead);
+        let base = &self.perms[perm as usize];
+        let mut emit = |rows: &[[Id; 3]]| {
+            if rows.is_empty() {
+                return ControlFlow::Continue(());
+            }
+            visit(Scan {
+                rows: std::borrow::Cow::Borrowed(rows),
+                perm,
+            })
+        };
+        let Some(overlay) = &self.overlay else {
+            return base.visit_range(lo, hi, emit);
+        };
+
+        let mut add = overlay.added_rows(perm, lo, hi);
+        // Tombstones are distinct base triples. If they cover the entire base,
+        // the sorted insertions are the complete result in every permutation.
+        if overlay.deleted.len() == base.len() {
+            return emit(add);
+        }
+        // An unbound scan intersects every nonempty overlay. Skip the deletion
+        // count there and whenever we already know we must merge insertions.
+        if lead > 0 && add.is_empty() && overlay.deleted_count(perm, lo, hi) == 0 {
+            return base.visit_range(lo, hi, emit);
+        }
+        // Every permutation visits each live triple at most once. Once all
+        // have been delivered, even a full drain can skip a deleted tail.
+        let mut remaining = self.len();
+        let mut flush = |batch: &mut Vec<[Id; 3]>| {
+            // Only count accepted batches so a visitor break on the last
+            // batch remains distinguishable from normal completion.
+            emit(batch)?;
+            remaining -= batch.len();
+            batch.clear();
+            if remaining == 0 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        };
+        let mut merged = Vec::with_capacity(BLOCK);
+        let flow = base.visit_range(lo, hi, |rows| {
+            // Raw ranges arrive whole. Give them the same stopping points as
+            // decoded blocks so deleted runs cannot delay a partial batch.
+            for block in rows.chunks(BLOCK) {
+                overlay.merge_base(block, perm, &mut add, |row| {
+                    merged.push(row);
+                    if merged.len() == BLOCK {
+                        flush(&mut merged)?;
+                    }
+                    ControlFlow::Continue(())
+                })?;
+                flush(&mut merged)?;
+            }
+            ControlFlow::Continue(())
+        });
+        if remaining == 0 {
+            return ControlFlow::Continue(());
+        }
+        flow?;
+        emit(add)
     }
 
     /// (sq-7d3dj.30.4) Scans a SPECIFIC permutation `perm`, for callers that
@@ -1103,7 +1286,7 @@ impl TripleStore {
     /// (so a contiguous range scan is impossible). The returned rows are identical to what
     /// `scan`/`scan_sorted` would yield had they chosen `perm` — only the choice differs.
     pub fn scan_perm(&self, pattern: &Pattern, perm: Perm) -> Option<Scan<'_>> {
-        if !BUILT.contains(&perm) {
+        if !self.has_perm(perm) {
             return None;
         }
         let order = perm.order();
@@ -1167,7 +1350,7 @@ impl TripleStore {
     /// subtract binary-search bounds; the compressed mode counts via the block directory
     /// decoding at most two boundary blocks (never the whole range).
     pub fn estimate(&self, pattern: &Pattern) -> usize {
-        let (perm, lead) = Self::choose(pattern);
+        let (perm, lead) = self.choose(pattern);
         let (lo, hi) = Self::bounds(pattern, perm, lead);
         let base = self.perms[perm as usize].count_in(lo, hi);
         match &self.overlay {
@@ -1180,8 +1363,10 @@ impl TripleStore {
     }
 }
 
-/// A range of rows in a permutation's column order. Borrowed from the raw index, or
-/// owned when decoded from a compressed permutation — uniformly a `&[[Id;3]]` to callers.
+/// Rows in a permutation's column order. [`TripleStore::scan`] borrows a raw
+/// range or owns the decoded or merged rows. [`TripleStore::scan_batches`]
+/// lends rows only for the duration of each callback, reusing scratch storage
+/// for compressed blocks and overlay merges.
 pub struct Scan<'a> {
     pub rows: std::borrow::Cow<'a, [[Id; 3]]>,
     pub perm: Perm,
@@ -1301,6 +1486,23 @@ mod tests {
     /// of the store). Runs across both index sets (`compact-index` builds three perms).
     #[test]
     fn from_triples_perms_match_reference_sort() {
+        for n in [SERIAL_PERM_ROWS - 1, SERIAL_PERM_ROWS] {
+            let triples: Vec<[Id; 3]> = (0..n as Id)
+                .rev()
+                .map(|i| [i, i % 17, i % 257])
+                .collect();
+            let store = TripleStore::from_triples(triples.clone());
+            assert_eq!(store.len(), n, "boundary input must remain unique after dedup");
+            for &perm in BUILT {
+                let order = perm.order();
+                let mut want: Vec<_> = triples
+                    .iter()
+                    .map(|t| [t[order[0]], t[order[1]], t[order[2]]])
+                    .collect();
+                want.sort_unstable();
+                assert_eq!(store.perms[perm as usize].as_slice(), want, "boundary {n}, {perm:?}");
+            }
+        }
         let mut st = 0xC0FFEEu32;
         let mut rng = || {
             st ^= st << 13;
@@ -1404,6 +1606,18 @@ mod tests {
     /// and the id-space boundaries.
     #[test]
     fn derived_perms_match_radix_all_build() {
+        for n in [SERIAL_PERM_ROWS - 1, SERIAL_PERM_ROWS] {
+            let triples: Vec<[Id; 3]> = (0..n as Id)
+                .rev()
+                .map(|i| [i, i % 17, i % 257])
+                .collect();
+            let want = build_raw_perms_radix_all(&triples);
+            let store = TripleStore::from_triples(triples);
+            assert_eq!(store.len(), n, "boundary input must remain unique after dedup");
+            for (perm, rows) in want {
+                assert_eq!(store.perms[perm as usize].as_slice(), rows, "boundary {n}, {perm:?}");
+            }
+        }
         let mut st = 0x5EEDBEEFu32;
         let mut rng = || {
             st ^= st << 13;
@@ -1514,6 +1728,198 @@ mod tests {
         }
     }
 
+    fn assert_scan_batches(
+        store: &TripleStore,
+        pattern: &Pattern,
+        sort: Option<usize>,
+        perm: Perm,
+        expected: &[[Id; 3]],
+    ) {
+        let mut rows = Vec::new();
+        let flow = store.scan_batches(pattern, sort, |batch| {
+            assert!(!batch.rows.is_empty());
+            assert_eq!(batch.perm, perm);
+            rows.extend_from_slice(&batch.rows);
+            ControlFlow::Continue(())
+        });
+        assert!(flow.is_continue());
+        assert_eq!(rows, expected, "{pattern:?} sorted by {sort:?}");
+    }
+
+    fn assert_full_scan_batches(store: &TripleStore, expected: &[[Id; 3]]) {
+        assert_scan_batches(store, &[None; 3], None, Perm::Spo, expected);
+    }
+
+    #[test]
+    fn scan_batches_stop_decoding_on_break_even_with_a_deleted_prefix() {
+        use crate::compress::{BLOCK, DECODED_BLOCKS};
+
+        let base: Vec<_> = (1..=1000).map(|s| [s, 1, 0]).collect();
+        let mut store = TripleStore::from_triples_compressed(base.clone());
+        let check = |store: &TripleStore, expected: &[[Id; 3]]| {
+            // Building the store and applying a delta can also decode blocks.
+            DECODED_BLOCKS.set(0);
+            let flow = store.scan_batches(&[None; 3], None, |batch| {
+                assert_eq!(*batch.rows, expected[..BLOCK]);
+                ControlFlow::Break(())
+            });
+            assert!(flow.is_break());
+            assert_eq!(DECODED_BLOCKS.get(), 1);
+
+            DECODED_BLOCKS.set(0);
+            assert_full_scan_batches(store, expected);
+            assert_eq!(DECODED_BLOCKS.get(), base.len().div_ceil(BLOCK));
+        };
+        check(&store, &base);
+
+        // The second subject establishes that every new object for the first
+        // subject can be emitted, even though both base rows are deleted.
+        let mut replacements: Vec<_> = (1..=500).map(|o| [1, 1, o]).collect();
+        store.apply_delta(&replacements, &base[..900]);
+        replacements.extend_from_slice(&base[900..]);
+        check(&store, &replacements);
+    }
+
+    #[test]
+    fn scan_batches_offer_partial_blocks_before_deleted_ranges() {
+        use crate::compress::DECODED_BLOCKS;
+
+        let base: Vec<_> = (1..=1024).map(|s| [s, 1, 0]).collect();
+        for end in [base.len(), 896] {
+            for (mut store, expected_decodes) in [
+                (TripleStore::from_triples_compressed(base.clone()), 4),
+                (TripleStore::from_triples(base.clone()), 0),
+            ] {
+                // A sink can fill its first chunk partway through the fourth
+                // block, even when deletions leave that block partially full.
+                store.apply_delta(&[], &base[480..end]);
+                DECODED_BLOCKS.set(0);
+                let mut prefix = Vec::new();
+                let flow = store.scan_batches(&[None; 3], None, |batch| {
+                    prefix.extend_from_slice(&batch.rows);
+                    if prefix.len() >= 431 {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                });
+                assert!(flow.is_break());
+                assert_eq!(DECODED_BLOCKS.get(), expected_decodes);
+                assert_eq!(prefix, base[..480]);
+
+                DECODED_BLOCKS.set(0);
+                assert_full_scan_batches(&store, &[&base[..480], &base[end..]].concat());
+                if end == base.len() {
+                    assert_eq!(DECODED_BLOCKS.get(), expected_decodes);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scan_batches_skip_empty_ranges() {
+        for store in [
+            TripleStore::from_triples(vec![[1, 1, 1]]),
+            TripleStore::from_triples_compressed(vec![[1, 1, 1]]),
+        ] {
+            let flow = store.scan_batches(&[None, Some(2), None], None, |_| {
+                panic!("a missing predicate has no batch")
+            });
+            assert!(flow.is_continue());
+        }
+    }
+
+    #[test]
+    fn scan_batches_skip_a_fully_deleted_base() {
+        use crate::compress::DECODED_BLOCKS;
+
+        let base: Vec<_> = (1..=1000).map(|s| [s, 1, 0]).collect();
+        let mut store = TripleStore::from_triples_compressed(base.clone());
+        let added: Vec<_> = (1..=500).map(|o| [1, 2, o]).collect();
+        store.apply_delta(&added, &base);
+
+        DECODED_BLOCKS.set(0);
+        assert_full_scan_batches(&store, &added);
+        let flow = store.scan_batches(&[None, Some(2), None], Some(2), |batch| {
+            assert_eq!(batch.to_spo(&batch.rows[0]), added[0]);
+            ControlFlow::Break(())
+        });
+        assert!(flow.is_break());
+        let flow = store.scan_batches(&[None, Some(1), None], Some(2), |_| {
+            panic!("the deleted predicate has no rows")
+        });
+        assert!(flow.is_continue());
+        assert_eq!(DECODED_BLOCKS.get(), 0);
+    }
+
+    #[test]
+    fn scan_batches_borrow_the_raw_range_after_an_unrelated_deletion() {
+        let mut triples: Vec<_> = (0..1000).map(|s| [s, 1, 1000 - s]).collect();
+        triples.push([1, 2, 3]);
+        let mut store = TripleStore::from_triples(triples);
+        store.apply_delta(&[], &[[1, 2, 3]]);
+
+        let pattern = [None, Some(1), None];
+        let reference = store.scan_sorted(&pattern, 2);
+        assert_eq!(reference.rows.len(), 1000);
+        let flow = store.scan_batches(&pattern, Some(2), |batch| {
+            assert_eq!(batch.perm, reference.perm);
+            assert!(std::ptr::eq(batch.rows.as_ref(), reference.rows.as_ref()));
+            ControlFlow::Break(())
+        });
+        assert!(flow.is_break());
+    }
+
+    #[test]
+    fn scan_batches_match_rebuilt_ranges_and_honor_break() {
+        use crate::compress::BLOCK;
+
+        let base: Vec<_> = (0..1200).map(|i| [i * 2, i % 5, i % 17]).collect();
+        let deleted: Vec<_> = base.iter().step_by(7).copied().collect();
+        let added: Vec<_> = (0..1500).map(|i| [i * 2 + 1, i % 6, i % 19]).collect();
+        let mut live: Vec<_> = base
+            .iter()
+            .copied()
+            .filter(|t| !deleted.contains(t))
+            .collect();
+        live.extend_from_slice(&added);
+        let rebuilt = TripleStore::from_triples(live);
+
+        let mut compressed = TripleStore::from_triples_compressed(base.clone());
+        let mut raw = TripleStore::from_triples(base);
+        for store in [&mut raw, &mut compressed] {
+            store.apply_delta(&added, &deleted);
+            for pattern in [
+                [None; 3],
+                [None, Some(2), None],
+                [None, Some(5), None], // overlay only
+                [None, None, Some(0)],
+                [Some(7), None, Some(3)],
+                [Some(100), Some(0), None],
+                [None, Some(1), Some(2)],
+                [Some(0), Some(0), Some(0)], // deleted
+                [Some(1), Some(0), Some(0)], // inserted
+            ] {
+                for sort in [None, Some(0), Some(1), Some(2)] {
+                    let reference = match sort {
+                        None => rebuilt.scan(&pattern),
+                        Some(c) => rebuilt.scan_sorted(&pattern, c),
+                    };
+                    assert_scan_batches(store, &pattern, sort, reference.perm, &reference.rows);
+                }
+            }
+            let mut calls = 0;
+            let flow = store.scan_batches(&[None; 3], Some(2), |batch| {
+                calls += 1;
+                let expected = rebuilt.scan_sorted(&[None; 3], 2);
+                assert_eq!(*batch.rows, expected.rows[..BLOCK]);
+                ControlFlow::Break(())
+            });
+            assert!(flow.is_break());
+            assert_eq!(calls, 1);
+        }
+    }
+
     /// (sq-7d3dj.30.4) `scan_perm` returns the rows for a SPECIFIC built
     /// permutation (with the pattern's bound positions as a leading prefix), and `None`
     /// when the permutation is not built or the bound positions are not a prefix.
@@ -1568,6 +1974,43 @@ mod tests {
             store.scan_perm(&[None, None, Some(100)], Perm::Spo).is_none(),
             "SPO cannot serve an object-only bound pattern as a prefix range"
         );
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn compact_base_uses_complete_orders_even_after_overlay_save() {
+        let dir = std::env::temp_dir().join(format!("sparq_compact_base_{}", std::process::id()));
+        let mut store = TripleStore::from_triples(vec![[1, 2, 3], [1, 2, 4]]);
+        // The layout left by opening a compact image in a full build.
+        let missing = [Perm::Sop, Perm::Pso, Perm::Ops];
+        let perms = std::sync::Arc::get_mut(&mut store.perms).unwrap();
+        for perm in missing {
+            perms[perm as usize] = PermData::default();
+        }
+        store.apply_delta(&[[1, 2, 5]], &[[1, 2, 3]]);
+        let check = |store: &TripleStore| {
+            let pattern = [None, Some(2), None];
+            assert_eq!(store.estimate(&pattern), 2);
+            for (sort, scan) in [
+                (None, store.scan(&pattern)),
+                (Some(0), store.scan_sorted(&pattern, 0)),
+            ] {
+                assert_eq!(scan.perm, Perm::Pos);
+                assert_eq!(&*scan.rows, &[[2, 4, 1], [2, 5, 1]]);
+                assert_scan_batches(store, &pattern, sort, scan.perm, &scan.rows);
+            }
+            for perm in missing {
+                assert!(store.scan_perm(&[None; 3], perm).is_none());
+            }
+        };
+        check(&store);
+        store.save(&dir).unwrap();
+        for perm in missing {
+            let file = dir.join(format!("perm{}.bin", perm as usize));
+            assert_eq!(std::fs::metadata(file).unwrap().len(), 0);
+        }
+        check(&TripleStore::open(&dir, None).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// [sq-7d3dj.31] Direct gate on the concurrent-N build's INDEPENDENT per-perm
@@ -1759,9 +2202,9 @@ mod tests {
         }
         assert!(cmp_total * 2 < raw_total, "expected >2x overall perm compression, got {raw_total}/{cmp_total}");
 
-        let raw = TripleStore::open(&raw_dir).unwrap(); // old format: still opens (compat)
-        let lazy = TripleStore::open(&cmp_dir).unwrap(); // auto-detected compressed
-        let mut eager = TripleStore::open(&cmp_dir).unwrap();
+        let raw = crate::backing::with_threshold(0, || TripleStore::open(&raw_dir, None)).unwrap(); // mapped raw reference
+        let lazy = TripleStore::open(&cmp_dir, None).unwrap(); // auto-detected compressed
+        let mut eager = TripleStore::open(&cmp_dir, None).unwrap();
         eager.decompress_to_ram(); // load-time decompression mode
         assert!(matches!(lazy.perms[Perm::Spo as usize], PermData::Compressed(_)), "compressed file not auto-detected");
         assert!(matches!(raw.perms[Perm::Spo as usize], PermData::Mapped(_)), "raw file must stay mmap'd");
@@ -1797,7 +2240,7 @@ mod tests {
         // Pred stats: persisted identically; and recomputable from compressed perms when
         // predstats.bin is missing (the fallback decodes, it must not panic or differ).
         std::fs::remove_file(cmp_dir.join("predstats.bin")).unwrap();
-        let refallback = TripleStore::open(&cmp_dir).unwrap();
+        let refallback = TripleStore::open(&cmp_dir, None).unwrap();
         for p in 1..=18 {
             assert_eq!(raw.pred_stat(p), lazy.pred_stat(p), "persisted pred_stat differs for {p}");
             assert_eq!(raw.pred_stat(p), refallback.pred_stat(p), "recomputed pred_stat differs for {p}");

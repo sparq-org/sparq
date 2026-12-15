@@ -96,6 +96,7 @@
 
 use crate::fingerprint::{self, Fingerprint, FINGERPRINT_LEN};
 use crate::quant::{DistanceTable, EncodedStore, PqConfig, ProductQuantizer};
+use crate::simd::sq_dist;
 // (sq-98c) The read backing is shared with `.spqv`: a memory map on native targets,
 // f32-aligned owned bytes on wasm32 / `open_from_bytes` (memmap2 is target-gated out of wasm
 // builds in Cargo.toml). Every record read derefs to `[u8]`, so the paths are identical.
@@ -154,27 +155,6 @@ impl Default for VamanaConfig {
             seed: 0x5350_5147_0001,
         }
     }
-}
-
-/// Squared Euclidean distance over two equal-length unit vectors (rank-equivalent to cosine;
-/// avoids the `sqrt` that the greedy search does not need). Eight accumulator lanes so the
-/// loop auto-vectorizes — mirrors [`ann::cosine`](crate::ann::cosine)'s shape.
-fn sq_dist(a: &[f32], b: &[f32]) -> f32 {
-    debug_assert_eq!(a.len(), b.len());
-    const LANES: usize = 8;
-    let mut acc = [0f32; LANES];
-    let chunks = a.len() / LANES;
-    for c in 0..chunks {
-        for l in 0..LANES {
-            let d = a[c * LANES + l] - b[c * LANES + l];
-            acc[l] += d * d;
-        }
-    }
-    for i in chunks * LANES..a.len() {
-        let d = a[i] - b[i];
-        acc[0] += d * d;
-    }
-    acc.iter().sum()
 }
 
 /// L2-normalizes `v`; `None` for an all-zero vector (no direction). Stored vectors are never
@@ -1084,7 +1064,7 @@ impl DiskAnnIndex {
             .into_iter()
             .filter(|&(n, _)| n != id)
             .take(k)
-            .map(|(n, s)| (graph.dict.term(n), s))
+            .map(|(n, s)| (graph.dict().term(n), s))
             .collect()
     }
 

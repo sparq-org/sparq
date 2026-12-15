@@ -25,7 +25,7 @@ use super::access::Action;
 use super::{
     add_page_links, is_uri, jose, json_response, method_not_allowed, problem, relation_key,
     requested_page, set, Agent, LwsRequest, LwsState, ResourceMeta, LD_JSON, LWS_CONTEXT, LWS_JSON,
-    LWS_NS, META_SUFFIX, TYPE_INDEX_PATH, TYPE_SEARCH_PATH,
+    LWS_NS, TYPE_INDEX_PATH, TYPE_SEARCH_PATH,
 };
 use crate::store::Store;
 
@@ -217,9 +217,15 @@ fn all_groups(groups: &Groups, have: impl Fn(&str) -> bool) -> bool {
 /// collects. What is past it fails the request, explicitly, rather than growing with the storage.
 pub const MAX_INDEX_WORKING_SET: usize = 16 << 20;
 
+/// What one listing may hold of linkset records (what legacy edges leave) on top of what the
+/// walk's budget has left: record edges are not followed and not charged to the budget, so the
+/// names the store reads for one listing are bounded by what is left plus this.
+const RECORD_EDGE_ALLOWANCE: usize = 64 << 10;
+
 /// Why the index could not be built.
 enum Failed {
-    /// A listing, a permission check or the metadata of a resource could not be read.
+    /// A listing, or whether a resource the agent may read is there, or its metadata, could not
+    /// be read.
     Store,
     /// What it would keep is past [`MAX_INDEX_WORKING_SET`].
     TooLarge,
@@ -263,8 +269,12 @@ impl Kept {
 }
 
 /// Visit every resource the agent may read now, with its types (full IRIs) and its metadata;
-/// an error when a listing, a permission check or the metadata of one cannot be read, or when
-/// `visit` refuses. Each resource's shared lock is held from its permission check through the
+/// an error when a listing, or whether a resource the agent may read is there, or its metadata,
+/// cannot be read, or when `visit` refuses. Read is decided for each resource before anything but
+/// its lock is asked of it: one whose access cannot be decided is one the agent may not read
+/// (unless a grant names the agent for it, [`super::access::granted`]: then the walk fails),
+/// passed over as one not there is; a container it may not read is still listed, and its
+/// listing charged. Each resource's shared lock is held from its permission check through the
 /// read of its metadata and its visit, so the types and relations seen are those of the state
 /// the check allowed (a delete and a re-create by someone else cannot slip in between); the lock
 /// is released, and the metadata dropped, before the next resource.
@@ -299,32 +309,67 @@ async fn readable<S: Store + 'static>(
         if state.locks.set_asides() != set_asides {
             return Err(Failed::SetAside);
         }
+        let is_container = uri.ends_with('/');
+        // Whether the agent may read it is decided before anything else is asked of it but its
+        // lock (above: a resource set aside fails the walk with `503` before its access is
+        // decided, whoever asks). One it may not read (or whose access cannot be decided, which
+        // fails closed, unless a grant names the agent) is passed over as one that is not there,
+        // with nothing more asked of it but, for a container, its listing (what is under it may
+        // be readable), which is read and charged to the budget as any listing is. So whether a
+        // document the agent may not read is there is never asked; a container it may not read
+        // is listed (a missing one listing nothing), and its listing's size counts.
+        let may_read = match state.check(Action::Read, &uri, agent).await {
+            Ok(may) => may,
+            Err(crate::error::ServerError::NotFound) => false,
+            // Its access cannot be decided (its metadata cannot be read). When a grant names
+            // the agent for it, the agent may be one that reads it, and the walk fails rather
+            // than leave it out; otherwise only its creator could, and the agent is told as it
+            // would be were it not there.
+            Err(_) if super::access::granted(state, Action::Read, &uri, agent) => {
+                return Err(Failed::Store)
+            }
+            Err(_) => false,
+        };
+        if !may_read && !is_container {
+            continue;
+        }
         // A resource removed since it was listed is not in the index: its existence is checked
         // under its lock (its metadata alone does not say, being read as a default when absent).
-        match state.store.exists(&uri).await {
-            Ok(true) => {}
-            Ok(false) => continue,
-            Err(_) => return Err(Failed::Store),
+        // A container the agent may not read is only listed, a removed one listing nothing.
+        if may_read {
+            match state.store.exists(&uri).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(_) => return Err(Failed::Store),
+            }
         }
-        let is_container = uri.ends_with('/');
         // A listing that cannot be read fails the index rather than leaving out what is under
         // it.
         if is_container {
-            // The listing is read only while it fits what the budget has left, so one too large
-            // to keep is refused before it is held whole.
-            let children = match state.store.list_children_within(&uri, kept.left()).await {
+            // The listing is read only while it fits what the budget has left (and the
+            // allowance for record edges, which are not charged), so one too large to keep is
+            // refused before it is held whole.
+            let within = kept.left().saturating_add(RECORD_EDGE_ALLOWANCE);
+            let children = match state.store.list_children_within(&uri, within).await {
                 Ok(Some(c)) => c,
                 Ok(None) => return Err(Failed::TooLarge),
                 Err(crate::error::ServerError::NotFound) => Vec::new(),
                 Err(_) => return Err(Failed::Store),
             };
-            let listed: usize = children.iter().map(|c| c.as_str().len()).sum();
+            // A linkset record a legacy edge lists is not followed, and not charged for: it is
+            // no resource. (The store reads its name, within RECORD_EDGE_ALLOWANCE.)
+            let listed: usize = children
+                .iter()
+                .map(|c| c.as_str())
+                .filter(|c| !super::names_record(c))
+                .map(str::len)
+                .sum();
             kept.charge(listed)?;
             // A listing that names a member twice is followed once.
             let mut once = std::collections::HashSet::new();
             for child in &children {
                 let child = child.as_str();
-                if !child.ends_with(META_SUFFIX)
+                if !super::names_record(child)
                     && child.len() > uri.len()
                     && child.starts_with(uri.as_str())
                     && once.insert(child)
@@ -337,10 +382,8 @@ async fn readable<S: Store + 'static>(
             drop(children);
             kept.refund(listed);
         }
-        match state.check(Action::Read, &uri, agent).await {
-            Ok(true) => {}
-            Ok(false) | Err(crate::error::ServerError::NotFound) => continue,
-            Err(_) => return Err(Failed::Store),
+        if !may_read {
+            continue;
         }
         let meta = match state.resource_meta(&uri).await {
             Ok(m) => m,
@@ -860,6 +903,176 @@ mod tests {
         handle(state, &get, &Agent::anonymous()).await
     }
 
+    /// A storage holding `a` and one more child of the root, named `child`.
+    async fn storage_with(child: &str) -> LwsState<super::super::test_store::FlakyStore> {
+        use super::super::test_store;
+        let (state, _store) = test_store::state(100).await;
+        let root = state.cfg.storage();
+        for name in ["a", child] {
+            state
+                .store
+                .create_in_container(&root, &format!("{root}{name}"), "x".into(), "text/plain")
+                .await
+                .unwrap();
+        }
+        state
+    }
+
+    /// The IRIs the search of everything answers with, in the order it gives them.
+    async fn found<S: Store + 'static>(state: &LwsState<S>) -> Vec<String> {
+        let r = search_all(state).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let doc = super::super::test_store::body_json(r).await;
+        doc["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["id"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// The smallest budget the search of everything is answered within.
+    async fn least_budget<S: Store + 'static>(state: &LwsState<S>) -> usize {
+        let path = format!("{TYPE_SEARCH_PATH}?q={}", jose::b64url(b"{}"));
+        let get = super::super::test_store::request(Method::GET, &path, &[], "");
+        let answered = |budget: usize| {
+            let get = super::super::test_store::request(Method::GET, &path, &[], "");
+            async move {
+                handle_within(state, &get, &Agent::anonymous(), budget)
+                    .await
+                    .status()
+                    == StatusCode::OK
+            }
+        };
+        let (mut low, mut high) = (0usize, 8192usize);
+        assert_eq!(
+            handle_within(state, &get, &Agent::anonymous(), high)
+                .await
+                .status(),
+            StatusCode::OK,
+            "the search fits the budget this search begins from"
+        );
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if answered(mid).await {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        low
+    }
+
+    /// Regression guard for the record-name filter the walk already applies: a container whose
+    /// listing names a linkset record (what a legacy edge leaves) does not have that record
+    /// followed, charged to the budget or answered with among a search's results, since no
+    /// listing shows it and no request reads it. A child of the same length that is not a record
+    /// still is.
+    #[tokio::test]
+    async fn a_record_a_listing_names_is_not_walked() {
+        let record = storage_with("doc.meta").await;
+        let ordinary = storage_with("doc-meta").await;
+        let root = record.cfg.storage();
+        assert_eq!(found(&record).await, vec![root.clone(), format!("{root}a")]);
+        assert_eq!(
+            found(&ordinary).await,
+            vec![root.clone(), format!("{root}a"), format!("{root}doc-meta")]
+        );
+        // Both listings are the same length, so what the walk keeps differs only by the child
+        // it did not follow.
+        assert!(
+            least_budget(&record).await < least_budget(&ordinary).await,
+            "a record a listing names is not charged for"
+        );
+    }
+
+    /// A storage holding the children of the root `names` names.
+    async fn storage_of(names: &[&str]) -> LwsState<super::super::test_store::FlakyStore> {
+        use super::super::test_store;
+        let (state, _store) = test_store::state(100).await;
+        let root = state.cfg.storage();
+        for name in names {
+            state
+                .store
+                .create_in_container(&root, &format!("{root}{name}"), "x".into(), "text/plain")
+                .await
+                .unwrap();
+        }
+        state
+    }
+
+    /// A record edge a listing names costs the walk nothing: the search of everything is
+    /// answered within the same budget as over a storage without it.
+    #[tokio::test]
+    async fn a_record_edge_is_charged_nothing() {
+        let records: Vec<String> = (0..40).map(|i| format!("doc-{i:02}.meta")).collect();
+        let mut names = vec!["a"];
+        names.extend(records.iter().map(String::as_str));
+        let with = storage_of(&names).await;
+        let without = storage_of(&["a"]).await;
+        assert_eq!(found(&with).await, found(&without).await);
+        assert_eq!(least_budget(&with).await, least_budget(&without).await);
+    }
+
+    /// The search of everything, as `agent`: its status, body and the reads it made.
+    async fn searched_as(
+        state: &LwsState<super::super::test_store::FlakyStore>,
+        store: &super::super::test_store::FlakyStore,
+        agent: &Agent,
+    ) -> (StatusCode, Bytes, Vec<String>) {
+        let path = format!("{TYPE_SEARCH_PATH}?q={}", jose::b64url(b"{}"));
+        let get = super::super::test_store::request(Method::GET, &path, &[], "");
+        *store.trace.lock().unwrap() = Some(Vec::new());
+        let r = handle(state, &get, agent).await;
+        let trace = store.trace.lock().unwrap().take().unwrap();
+        let status = r.status();
+        let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, body, trace)
+    }
+
+    /// Read is decided before anything else is asked of a resource the walk reaches: of one the
+    /// agent may not read, nothing is asked whether it is there; and one whose access cannot be
+    /// decided is passed over as one that is not there is, the answer the same as over a
+    /// storage without it (not a `500` that says something is there).
+    #[tokio::test]
+    async fn a_resource_the_agent_may_not_read_is_answered_as_one_not_there() {
+        use super::super::test_store::{agent, closed_state, data};
+        let stranger = agent("https://stranger.example/#me");
+        let (with, with_store) = closed_state(100).await;
+        let x = data(&with, "x").await;
+        let (without, without_store) = closed_state(100).await;
+        let seen = searched_as(&with, &with_store, &stranger).await;
+        assert_eq!(seen.0, StatusCode::OK);
+        assert!(
+            !seen.2.iter().any(|t| t == &format!("exists {x}")),
+            "asked whether a resource it may not read is there: {:?}",
+            seen.2
+        );
+        // Its access cannot be decided: its metadata cannot be read.
+        *with_store.fail_read_of.lock().unwrap() = Some(super::super::meta_key(&x));
+        let unreadable = searched_as(&with, &with_store, &stranger).await;
+        let absent = searched_as(&without, &without_store, &stranger).await;
+        assert_eq!((unreadable.0, &unreadable.1), (absent.0, &absent.1));
+        // A grant to everyone names no one: the stranger is still told what it is told of a
+        // resource that is not there, for that resource and for the whole storage.
+        let everyone = super::super::FOAF_AGENT;
+        for state in [&with, &without] {
+            super::super::test_store::grant_read(state, everyone, &[&x]).await;
+            super::super::test_store::grant_read(state, everyone, &[&state.cfg.storage()]).await;
+        }
+        let public = searched_as(&with, &with_store, &stranger).await;
+        let absent = searched_as(&without, &without_store, &stranger).await;
+        assert_eq!(public.0, StatusCode::OK);
+        assert_eq!((public.0, &public.1), (absent.0, &absent.1));
+        // One a grant names for it may be a reader: for it, the walk fails whole.
+        super::super::test_store::grant_read(&with, "https://reader.example/#me", &[&x]).await;
+        let reader = agent("https://reader.example/#me");
+        let failed = searched_as(&with, &with_store, &reader).await;
+        assert_eq!(failed.0, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
     /// Review findings: the walk waited on the lock of a resource whose change was set aside
     /// (its locks held until it is put back), holding the request; then it skipped it, giving a
     /// `200` that left out what the walk could not see. The walk fails with `503` as soon as
@@ -1303,6 +1516,8 @@ mod tests {
             StatusCode::OK
         );
         let get = test_store::request(Method::GET, TYPE_INDEX_PATH, &[], "");
+        // Bob is granted Read on the secret: a failure to decide it fails the index for him.
+        test_store::grant_read(&state, "https://bob.example/#me", &[&secret]).await;
         let failures = [
             (&state.store.fail_read_of, super::super::meta_key(&secret)),
             (&state.store.fail_list_of, dir.clone()),

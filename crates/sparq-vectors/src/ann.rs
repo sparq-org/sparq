@@ -48,34 +48,9 @@ use sparq_core::dict::Id;
 use sparq_core::Graph;
 
 /// Cosine similarity of two equal-length vectors, in `[-1, 1]` (0 if either is zero).
-/// Eight independent accumulator lanes so the compiler auto-vectorizes the loop.
+/// Uses the same eight-lane reduction order on SIMD and scalar hosts.
 pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len(), "cosine over mismatched dims");
-    const LANES: usize = 8;
-    let mut dot = [0f32; LANES];
-    let mut na = [0f32; LANES];
-    let mut nb = [0f32; LANES];
-    let chunks = a.len() / LANES;
-    for c in 0..chunks {
-        for l in 0..LANES {
-            let (x, y) = (a[c * LANES + l], b[c * LANES + l]);
-            dot[l] += x * y;
-            na[l] += x * x;
-            nb[l] += y * y;
-        }
-    }
-    for i in chunks * LANES..a.len() {
-        dot[0] += a[i] * b[i];
-        na[0] += a[i] * a[i];
-        nb[0] += b[i] * b[i];
-    }
-    let (dot, na, nb) =
-        (dot.iter().sum::<f32>(), na.iter().sum::<f32>(), nb.iter().sum::<f32>());
-    if na == 0.0 || nb == 0.0 {
-        0.0
-    } else {
-        dot / (na.sqrt() * nb.sqrt())
-    }
+    crate::simd::cosine(a, b)
 }
 
 /// **Exact** top-`k` by cosine similarity: a full scan of the store. The ground-truth
@@ -134,7 +109,7 @@ pub fn nearest_term_exact(
         .into_iter()
         .filter(|&(n, _)| n != id)
         .take(k)
-        .map(|(n, s)| (graph.dict.term(n), s))
+        .map(|(n, s)| (graph.dict().term(n), s))
         .collect()
 }
 
@@ -209,7 +184,7 @@ fn tiebreak_domain_term(graph: &Graph, id: Id) -> Result<Term, String> {
             }
         }
     }
-    let term = graph.dict.term(id);
+    let term = graph.dict().term(id);
     if is_ground(&term) {
         Ok(term)
     } else {
@@ -381,6 +356,7 @@ pub(crate) struct NPoint(pub(crate) Arc<[f32]>);
 
 #[cfg(feature = "approx-ann")]
 impl Point for NPoint {
+    #[inline(always)]
     fn distance(&self, other: &Self) -> f32 {
         // (sq-lfo84) The HNSW build + search call this millions of times — it is the
         // dominant cost of both. Dispatch to the explicit NEON/AVX2 kernel (scalar fallback where
@@ -618,7 +594,7 @@ impl VectorIndex {
             .into_iter()
             .filter(|&(n, _)| n != id)
             .take(k)
-            .map(|(n, s)| (graph.dict.term(n), s))
+            .map(|(n, s)| (graph.dict().term(n), s))
             .collect()
     }
 
@@ -760,7 +736,7 @@ mod tests {
         const TWO: &str = "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>";
 
         fn iris(g: &Graph, hits: &[(sparq_core::dict::Id, f32)]) -> Vec<String> {
-            hits.iter().map(|&(id, _)| g.dict.term(id).to_string()).collect()
+            hits.iter().map(|&(id, _)| g.dict().term(id).to_string()).collect()
         }
 
         #[test]
@@ -876,7 +852,7 @@ mod tests {
                 let hits = nearest_exact_tiebreak(&store, &g, &[1.0, 0.0], 1, None).unwrap();
                 assert_eq!(hits.len(), 1);
                 assert_eq!(
-                    g.dict.term(hits[0].0).to_string(),
+                    g.dict().term(hits[0].0).to_string(),
                     "<http://ex/top>".to_string()
                 );
             }

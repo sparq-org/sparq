@@ -26,7 +26,11 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 # `version` alongside `path`: cargo uses the path locally and the version on crates.io
 # (required to publish — crates.io strips `path`).
-sparq-core = { path = "../sparq-core", version = "0.1.6", default-features = false }
+sparq-core = { path = "../sparq-core", version = "0.1.8", default-features = false }
+# The numeric tower for range constraints and the shared SPARQL total-order algorithm
+# for node expressions. sparq-engine already enables both substrate features, so this
+# adds no package to the dependency graph.
+sparq-substrate = { path = "../sparq-substrate", version = "0.1.8", default-features = false, features = ["numeric", "compare"] }
 oxrdf.workspace = true
 oxttl.workspace = true
 # Algebra-level pre-binding of $this (a VALUES injection on the parsed sh:select) — more
@@ -45,10 +49,10 @@ regex = "1"
 # OFF so rayon never leaks in (wasm-deps-guard) and the bundle stays lean. sparq-engine
 # does NOT depend on sparq-shacl, so there is no dependency cycle either way.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-sparq-engine = { path = "../sparq-engine", version = "0.1.6" }
+sparq-engine = { path = "../sparq-engine", version = "0.1.8" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-sparq-engine = { path = "../sparq-engine", version = "0.1.6", default-features = false }
+sparq-engine = { path = "../sparq-engine", version = "0.1.8", default-features = false }
 
 [features]
 default = []
@@ -59,6 +63,9 @@ default = []
 # `sh:sparql` path already depends on (CONSTRUCT for sh:SPARQLRule, ASK for
 # sh:condition gating). See `skills/shacl-validation/SKILL.md` and the crate README.
 shacl-af = []
+# SPARQL 1.2 RL parser and inference. Independent of SHACL-AF.
+# Default off: no parser code or additional dependencies in validation/wasm.
+sparql-rl = []
 # sq-v0b8 (#796): SHACL Compact Syntax (SCS) PARSER — text → SHACL
 # shapes triples (the parse direction of the SCS surface; the display direction
 # ships client-side in the site). OPT-IN: a hand-rolled lexer + recursive-descent

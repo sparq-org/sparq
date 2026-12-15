@@ -74,7 +74,8 @@ domain and full V3 policy. Equivalent source relabelings can have different
 commitments while yielding the same canonical result.
 
 `v3::CanonicalResult` returns SELECT variables/order/rows, ASK truth, or canonical
-graph N-Triples. `v3::bind_journal` checks independently expected version, request
+graph N-Triples. Graph answers use RDFC-1.0 Appendix A for both blank-node
+hashing and serialization. `v3::bind_journal` checks independently expected version, request
 and authority **after receipt verification**; calling it alone verifies no proof.
 The typed host `v3::{prove_with_artifact, verify_with_artifact}` APIs and guest
 version dispatch define the V3 relation. Native and actual-guest checks are recorded in
@@ -110,10 +111,10 @@ exact relation-panic rejection for capacity, domain and admission failures.
 `real_graph_results.rs` requires three genuine Succinct receipts: a holder-declared
 bag, verifier-agreed CONSTRUCT and holder-declared DESCRIBE. Independent request,
 nonce, authority, policy, journal and cross-version substitutions must reject.
-Changes to `sparq-canon` trigger the mandatory actual guest job. The helper retains
-every V1/V2 receipt and requires all three V3 exports,
-with the same independently checked artifact throughout. [Local d7 evidence](../../../zk/sparql-evaluator/proof-evidence-v3.json)
-records eight receipts and later known follow-ups; it is not a blanket conformance claim.
+The exact evaluator campaign checks all V1, V2 and V3 receipts against the
+same exported guest. [Local d7 evidence](../../../zk/sparql-evaluator/proof-evidence-v3.json)
+covers the earlier exact image recorded there. The updated Appendix A graph
+encoder requires a fresh export and new receipts for the rebuilt image.
 
 Sources: [SPARQL 1.1 CONSTRUCT](https://www.w3.org/TR/2013/REC-sparql11-query-20130321/#construct),
 [DESCRIBE](https://www.w3.org/TR/2013/REC-sparql11-query-20130321/#describe),

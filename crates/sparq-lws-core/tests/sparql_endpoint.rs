@@ -32,7 +32,8 @@ struct Harness {
 }
 
 impl Harness {
-    async fn new(with_secret: bool, with_broken_acl: bool) -> Self {
+    /// The root, its owner ACL and one readable resource.
+    async fn seeded() -> MemoryStore {
         let store = MemoryStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new());
         store
             .write(ROOT, Bytes::new(), "text/turtle")
@@ -58,6 +59,11 @@ impl Harness {
             )
             .await
             .expect("seed readable resource");
+        store
+    }
+
+    async fn new(with_secret: bool, with_broken_acl: bool) -> Self {
+        let store = Self::seeded().await;
 
         if with_secret {
             store
@@ -101,6 +107,10 @@ impl Harness {
                 .expect("store deliberately malformed ACL fixture");
         }
 
+        Self::over(store)
+    }
+
+    fn over(store: MemoryStore) -> Self {
         let issuer_key = KeyKit::generate();
         let client_key = KeyKit::generate();
         let config = VerifierConfig::new(vec![ISSUER.to_owned()], BASE_URL);
@@ -233,6 +243,41 @@ async fn direct_no_leak_matches_ldp_get_authorization() {
     );
 }
 
+/// Records of the LWS surface (a linkset record, a service record) that a legacy edge lists are
+/// no graphs of the dataset, even when they hold RDF the requester could otherwise read.
+#[tokio::test]
+async fn lws_records_are_no_graphs() {
+    let store = Harness::seeded().await;
+    let service = "https://pod.example/.lws/";
+    store
+        .create_in_container(ROOT, service, Bytes::new(), "text/turtle")
+        .await
+        .expect("seed the service container");
+    for (parent, key) in [
+        (ROOT, "https://pod.example/a.meta"),
+        (ROOT, "https://pod.example/.META"),
+        (service, "https://pod.example/.lws/g1"),
+    ] {
+        store
+            .create_in_container(
+                parent,
+                key,
+                Bytes::from(format!("<urn:r> <urn:p> \"{key}\" .")),
+                "text/turtle",
+            )
+            .await
+            .expect("seed a record listed by an edge");
+    }
+    let harness = Harness::over(store);
+    let rows = json(
+        harness
+            .direct_query("SELECT ?g WHERE { GRAPH ?g { ?s <urn:p> ?o } } ORDER BY ?g")
+            .await,
+    )
+    .await;
+    assert_eq!(binding_values(&rows, "g"), ["https://pod.example/a"]);
+}
+
 // Dataset assembly must not erase the request's VERSION contract.
 #[tokio::test]
 async fn endpoint_preserves_version_ebv_and_rejects_unknown_labels() {
@@ -244,7 +289,13 @@ async fn endpoint_preserves_version_ebv_and_rejects_unknown_labels() {
         assert_eq!(json(response).await["boolean"], expected);
     }
     for prologue in ["VERSION 'bogus'", "VERSION '1.1' VERSION '1.2'"] {
-        assert_eq!(harness.direct_query(&format!("{prologue} ASK {{}}")).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            harness
+                .direct_query(&format!("{prologue} ASK {{}}"))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 }
 
@@ -271,6 +322,48 @@ async fn negation_cannot_distinguish_an_unreadable_resource_from_absence() {
     )
     .await;
     assert_eq!(bare["boolean"], true);
+}
+
+async fn assert_bad_request(response: Response<Body>) {
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/plain; charset=utf-8"
+    );
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert!(!body.is_empty());
+}
+
+#[tokio::test]
+async fn solid_refuses_describe_of_a_visible_resource() {
+    let harness = Harness::new(false, false).await;
+    let response = harness
+        .direct_query(&format!("DESCRIBE <urn:a> FROM <{UNION}>"))
+        .await;
+    assert_bad_request(response).await;
+}
+
+#[tokio::test]
+async fn form_post_requires_an_absent_or_empty_uri_query() {
+    let harness = Harness::new(false, false).await;
+    let post = |uri| {
+        harness.request(
+            "POST",
+            uri,
+            Some("application/x-www-form-urlencoded"),
+            None,
+            Body::from("query=ASK+%7B%7D"),
+        )
+    };
+    for uri in ["/sparql", "/sparql?"] {
+        let response = post(uri).await;
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/sparql-results+json"
+        );
+        assert_eq!(json(response).await["boolean"], true, "{uri}");
+    }
+    assert_bad_request(post("/sparql?ignored=1").await).await;
 }
 
 #[tokio::test]
@@ -360,6 +453,24 @@ async fn protocol_get_form_post_construct_and_union_default_are_live() {
         unsupported_graph_format.status(),
         StatusCode::NOT_ACCEPTABLE
     );
+    // A zero weight in any spelling, or one that is not a valid qvalue, refuses the only format
+    // the endpoint produces (RFC 9110 section 12.4.2).
+    for refused in [
+        "application/n-triples;q=0.0",
+        "application/n-triples; Q=0.000",
+        "*/*;q=2",
+    ] {
+        let response = harness
+            .request(
+                "POST",
+                "/sparql",
+                Some("application/sparql-query"),
+                Some(refused),
+                Body::from("CONSTRUCT { <urn:a> <urn:p> ?o } WHERE { GRAPH <https://pod.example/a> { <urn:a> <urn:p> ?o } }"),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE, "{refused}");
+    }
 
     let hidden_union_graph = json(
         harness
@@ -512,6 +623,75 @@ struct ChurningSparq {
 
 #[async_trait::async_trait]
 impl SparqClient for ChurningSparq {
+    async fn fold_appends(
+        &self,
+        iri: &str,
+        expected: &ResourceMeta,
+        blob_key: &str,
+    ) -> Result<bool, SparqError> {
+        self.inner.fold_appends(iri, expected, blob_key).await
+    }
+
+    async fn publish_append(&self, iri: &str, key: &str, blob_key: &str) -> Result<(), SparqError> {
+        self.inner.publish_append(iri, key, blob_key).await
+    }
+
+    fn lifecycle(&self) -> std::sync::Arc<sparq_lws_core::store::Lifecycle> {
+        self.inner.lifecycle()
+    }
+
+    fn call_timeout(&self) -> std::time::Duration {
+        self.inner.call_timeout()
+    }
+
+    fn raises_markers(&self) -> bool {
+        self.inner.raises_markers()
+    }
+
+    async fn raise_marker(&self, iri: &str, value: i64) -> Result<i64, SparqError> {
+        self.inner.raise_marker(iri, value).await
+    }
+
+    async fn reset_marker(
+        &self,
+        iri: &str,
+        value: i64,
+        lease: &sparq_lws_core::store::LifecycleGuard,
+    ) -> Result<(), SparqError> {
+        self.inner.reset_marker(iri, value, lease).await
+    }
+
+    async fn begin_reclaim(&self, blob_key: &str) -> Result<bool, SparqError> {
+        self.inner.begin_reclaim(blob_key).await
+    }
+
+    async fn end_reclaim(&self, blob_key: &str) -> Result<(), SparqError> {
+        self.inner.end_reclaim(blob_key).await
+    }
+
+    async fn reclaiming(&self) -> Result<Vec<String>, SparqError> {
+        self.inner.reclaiming().await
+    }
+
+    async fn delete_resource(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+    ) -> Result<Option<String>, SparqError> {
+        self.inner.delete_resource(iri, parent).await
+    }
+
+    async fn list_children_within(
+        &self,
+        container: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<String>>, SparqError> {
+        self.inner.list_children_within(container, max_bytes).await
+    }
+
+    fn exclusive(&self) -> Result<(), SparqError> {
+        self.inner.exclusive()
+    }
     async fn get_meta(&self, iri: &str) -> Result<ResourceMeta, SparqError> {
         let mut meta = self.inner.get_meta(iri).await?;
         if iri == self.churn_iri && self.churn.load(std::sync::atomic::Ordering::SeqCst) {

@@ -63,19 +63,46 @@ output while adding `CanonicalizationLimits`. Set every field explicitly:
 size bound are checked before the library is called; input quads/bytes also
 bound encoding, first-degree hashing and sorting. No new default feature is needed.
 
+`issue_quads_bounded_ordered_with::<sha2::Sha256>(&quads, &limits)` returns the
+same labels as a `BTreeMap<String, String>`. Use it in a zkVM guest to avoid
+constructing a randomly seeded return map. On `target_os = "zkvm"`, the standard
+canonicalizer also uses ordered work maps and sets and a lexical dataset adapter. Native
+builds retain their existing collections and dataset adapter; the existing
+`HashMap`-returning APIs keep their signatures on every target.
+
 The underlying library's default HNDQ limit is 4000 calls. That counter counts
 recursive function entries, not permutation candidates skipped within an entry.
-The bounded APIs additionally compute `calls × d × d!`, where `d` is the largest
-number of related blank-node occurrences for any input blank node, including
-repetitions across quads or term positions. Each call has at most `d` groups
-and each group's permutation loop has at most `d!` iterations. Checked arithmetic
-and an excessive bound return `CanonError::Canonicalization` before that work.
-This deliberately rejects some easy inputs whose first-degree hashes would
-resolve quickly. No weaker comparison or alternate canonicalization is substituted.
+The bounded APIs additionally count every permutation candidate across all
+HNDQ calls, including candidates skipped by path pruning. The budget is shared
+through recursive calls and checked before each candidate is processed.
+Exhaustion returns `CanonError::Canonicalization`. High-degree inputs resolved
+by first-degree hashing consume no permutation budget. The canonical form is
+unchanged.
 These are algorithmic/input bounds, not elapsed-time or process-memory guarantees.
 Tests: `crates/sparq-canon/tests/bounded_canonicalization.rs`.
 
+For Data Integrity inputs use
+`canonicalize_quads_appendix_a_with::<sha2::Sha384>(&quads, Some(&limits))`
+for P-384 or select `sha2::Sha256` for P-256 and Ed25519. Pass `None` for the
+default RDFC work limit. Appendix A escapes U+FFFE and U+FFFF in literal values
+during both blank-node hashing and final serialization. Keep the existing
+quad APIs when reproducing commitments made with the original encoding.
+
+For `ecdsa-sd-2023` and `bbs-2023`, place the credential triples in the default
+graph and call `sparq_canon::issue_quads_appendix_a_with::<sha2::Sha256>(&quads)?`.
+For untrusted graphs, pass explicit work limits with
+`sparq_canon::issue_quads_appendix_a_bounded_with::<sha2::Sha256>(&quads, &limits)?`.
+The map pairs input blank-node labels with `c14nN` identifiers, both without
+the `_:` prefix. Compute a fresh map for each disclosed subset.
+Use the same limits and digest as the Appendix A serializer.
+
 ### Text in, text out (`canonicalize_nquads`)
+
+Use `canonicalize_nquads_bounded(input, &limits)` to apply SHA-256 and
+[RDFC-1.0 Appendix A](https://www.w3.org/TR/rdf-canon/#canonical-quads) serialization
+to both blank-node hashing and canonical output. It checks source bytes before
+parsing and caps the number of parsed quads before deduplication. Existing
+entry points keep their historical serialization for stored digests and signatures.
 
 When you already hold serialized RDF — e.g. across a language boundary — skip the
 oxrdf term plumbing: `canonicalize_nquads(&str) -> Result<String, _>` parses an

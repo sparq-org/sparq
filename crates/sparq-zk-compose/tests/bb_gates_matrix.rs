@@ -135,9 +135,23 @@ fn is_value_lane(member: &str) -> bool {
 
 /// Kept in lockstep with `RESULT_PREFIXES` in `bb_gates_matrix.py`.
 ///
-/// zkp-15.1 adds the version-4 public-pattern members.
+/// zkp-15.1 adds the version-4 public-pattern members, sq-j506 the method-bound
+/// version-5 ones.
+/// Kept in lockstep with `V2_DUAL_LEAF_PREFIXES` in `bb_gates_matrix.py`.
+fn is_v2_dual_leaf(member: &str) -> bool {
+    ["scan_v2dl_", "join_eq_v2dl_"]
+        .iter()
+        .any(|prefix| member.starts_with(prefix))
+}
+
 fn is_successful_result(member: &str) -> bool {
-    ["result_v1_", "result_v2_", "result_v3_", "result_v4_"]
+    [
+        "result_v1_",
+        "result_v2_",
+        "result_v3_",
+        "result_v4_",
+        "result_v5_",
+    ]
         .iter()
         .any(|prefix| member.starts_with(prefix))
 }
@@ -146,15 +160,37 @@ fn is_successful_result(member: &str) -> bool {
 /// members are legal only for value-handle methods; string-lane members are
 /// illegal for `value-only`.
 fn expect_legal(method_key: &str, member: &str) -> bool {
-    if is_successful_result(member) {
+    if is_v2_dual_leaf(member) {
+        // sq-j506: the relation recomputes each leaf from witnessed V2 components,
+        // so only a V2 dual-leaf commitment has the leaf shape it proves over.
+        method_key == "dual-leaf-v2"
+    } else if is_successful_result(member) {
         // The additive result relation authenticates whole string-canonical
         // graphs; it cannot reuse a dual-leaf graph's lexical handle as its root.
         method_key == "string-canonical"
-    } else if is_value_lane(member) {
-        matches!(method_key, "dual-leaf" | "value-only")
-    } else {
+    } else if member.starts_with("scan_k") || member.starts_with("join_eq_na") {
         matches!(method_key, "string-canonical" | "dual-leaf")
+    } else if is_value_lane(member) {
+        // The V1 string-lane compatibility policy never admits value members.
+        matches!(method_key, "dual-leaf-v2" | "value-only")
+    } else {
+        matches!(method_key, "string-canonical" | "dual-leaf" | "dual-leaf-v2")
     }
+}
+
+#[test]
+fn every_v1_value_cell_has_the_named_refusal_and_a_v2_control() {
+    let (_, matrix) = load();
+    let mut checked = 0;
+    for (member, row) in &matrix.matrix {
+        if !is_value_lane(member) { continue; }
+        let v1 = &row.configs["dual-leaf"];
+        assert!(!v1.legal, "V1 value member {member} must be refused");
+        assert_eq!(v1.reason.as_deref(), Some("LegacyV1ValueMember"));
+        assert!(row.configs["dual-leaf-v2"].legal, "V2 control for {member}");
+        checked += 1;
+    }
+    assert_eq!(checked, 5, "check every typed value member");
 }
 
 /// Every matrix circuit MUST exist in the snapshot with the SAME `circuit_size`
@@ -266,7 +302,8 @@ fn illegal_cells_carry_a_reason_not_a_cost() {
                 }
             } else {
                 match cell.reason.as_deref() {
-                    Some("IllegalPair") | Some("IdentityOpAtValueLane") | Some("UnknownMethod") => {}
+                    Some("IllegalPair") | Some("IdentityOpAtValueLane") | Some("UnknownMethod")
+                    | Some("LegacyV1ValueMember") => {}
                     other => errors.push(format!(
                         "{member} × {key}: ILLEGAL cell must carry a fail-closed reason \
                          (a DispatchError variant), found {other:?}"
@@ -395,12 +432,12 @@ fn comparison_numbers_are_joined_from_snapshot() {
     );
 }
 
-/// Sanity: the matrix names exactly the three commitment methods with their
+/// Sanity: the matrix names exactly the four commitment methods with their
 /// registry `zk:scheme` IRIs, and the #769 headline value-lane reduction is
 /// present. Guards against a future edit silently dropping the comparison the
 /// bead exists to produce.
 #[test]
-fn matrix_spans_the_three_methods_and_the_headline_comparison() {
+fn matrix_spans_every_method_and_the_headline_comparison() {
     let (_snapshot, matrix) = load();
     let by_key: BTreeMap<&str, &str> = matrix
         .methods
@@ -418,10 +455,35 @@ fn matrix_spans_the_three_methods_and_the_headline_comparison() {
         "dual-leaf method/IRI must be present"
     );
     assert_eq!(
+        by_key.get("dual-leaf-v2").copied(),
+        Some("https://sparq.dev/ns/zk#poseidon2-dualleaf-v2"),
+        "dual-leaf-v2 method/IRI must be present"
+    );
+    assert_eq!(
         by_key.get("value-only").copied(),
         Some("https://sparq.dev/ns/zk#poseidon2-valuehook-v1"),
         "value-only research-dial method/IRI must be present"
     );
+    assert_eq!(by_key.len(), 4, "the matrix must span exactly these four methods");
+    // Only v2 is selectable for new issuance, of the two dual-leaf versions —
+    // mirroring `CommitmentMethod::is_production_selectable`.
+    let selectable: BTreeMap<&str, bool> = matrix
+        .methods
+        .iter()
+        .map(|m| (m.key.as_str(), m.production_selectable))
+        .collect();
+    assert_eq!(selectable.get("string-canonical"), Some(&true));
+    assert_eq!(selectable.get("dual-leaf-v2"), Some(&true));
+    assert_eq!(selectable.get("dual-leaf"), Some(&false));
+    assert_eq!(selectable.get("value-only"), Some(&false));
+    // The bit-domain boolean member has a comparison row carrying its value-lane
+    // cost alone (it has no blake3-token counterpart, so no ratio is fabricated).
+    let boolean = matrix
+        .comparison
+        .get("boolean")
+        .expect("boolean comparison row must be present");
+    assert_eq!(boolean.value_lane_member, "filter_value_dl_bool");
+    assert!(boolean.gate_reduction_x.is_none());
     // The integer datatype's value-lane reduction is the #769 headline.
     let int = matrix
         .comparison
@@ -447,7 +509,7 @@ fn matrix_spans_the_three_methods_and_the_headline_comparison() {
 #[test]
 fn committed_legality_matches_resolve_circuit() {
     use sparq_zk::commit::CommitmentMethod;
-    use sparq_zk_compose::dispatch::{resolve_circuit, DispatchError};
+    use sparq_zk_compose::dispatch::resolve_circuit;
     use sparq_zk_compose::manifest::CircuitId;
 
     let (_snapshot, matrix) = load();
@@ -457,6 +519,7 @@ fn committed_legality_matches_resolve_circuit() {
     let mut methods: Vec<(&str, CommitmentMethod)> = vec![
         ("string-canonical", CommitmentMethod::StringCanonicalV1),
         ("dual-leaf", CommitmentMethod::DualLeafV1),
+        ("dual-leaf-v2", CommitmentMethod::DualLeafV2),
     ];
     #[cfg(feature = "commitment-value-only")]
     methods.push(("value-only", CommitmentMethod::ValueOnlyV1));
@@ -469,10 +532,14 @@ fn committed_legality_matches_resolve_circuit() {
             "filter_value_dl_int" => Some(CircuitId::FilterValueDl),
             "filter_value_dl_f64" => Some(CircuitId::FilterValueDlF64),
             "filter_value_dl_decimal" => Some(CircuitId::FilterValueDlDecimal),
+            "filter_value_dl_datetime" => Some(CircuitId::FilterValueDlDateTime),
+            "filter_value_dl_bool" => Some(CircuitId::FilterValueDlBool),
             "filter_int_d2" => Some(CircuitId::FilterInt { d: 2 }),
             "filter_f64_d2" => Some(CircuitId::FilterF64 { d: 2 }),
             "scan_k1_n16_r4" => Some(CircuitId::Scan { k: 1, n: 16, r: 4 }),
             "join_eq_na16_nb16" => Some(CircuitId::JoinEq { n_a: 16, n_b: 16 }),
+            "scan_v2dl_k1_n16_r4" => Some(CircuitId::ScanV2Dl { k: 1, n: 16, r: 4 }),
+            "join_eq_v2dl_na16_nb16" => Some(CircuitId::JoinEqV2Dl { n_a: 16, n_b: 16 }),
             "holder_pok" => Some(CircuitId::HolderPok),
             _ => None,
         }
@@ -484,12 +551,11 @@ fn committed_legality_matches_resolve_circuit() {
         let Some(id) = circuit_for(member) else { continue };
         for (key, method) in &methods {
             let Some(cell) = c.configs.get(*key) else { continue };
-            let resolved_legal = match resolve_circuit(*method, &id) {
-                Ok(_) => true,
-                Err(DispatchError::IllegalPair { .. })
-                | Err(DispatchError::IdentityOpAtValueLane { .. })
-                | Err(DispatchError::UnknownMethod { .. }) => false,
-            };
+            // Every refusal is a refusal; the matrix records legality, not which
+            // of the resolver's reasons applied. (`resolve_circuit` is the
+            // legacy/verification view, so it never raises the issuance-only or
+            // lane/member variants here.)
+            let resolved_legal = resolve_circuit(*method, &id).is_ok();
             if resolved_legal != cell.legal {
                 errors.push(format!(
                     "{member} × {key}: committed legal={} but resolve_circuit says {resolved_legal}",
@@ -521,8 +587,9 @@ fn successful_result_members_only_admit_string_canonical_commitments() {
         .iter()
         .filter(|(member, _)| is_successful_result(member))
         .collect();
-    // zkp-15.1: 30 v1-v3 buckets plus exactly the two measured v4 buckets.
-    assert_eq!(members.len(), 32);
+    // Retained unsigned/signed and public-pattern profiles, plus method-bound
+    // public, hidden-integer, hidden-date and hidden-IN profiles.
+    assert_eq!(members.len(), 44);
     let v4: Vec<&str> = members
         .iter()
         .map(|(member, _)| member.as_str())
@@ -535,9 +602,32 @@ fn successful_result_members_only_admit_string_canonical_commitments() {
             "result_v4_k2_n16_p3_r4_f0_d10"
         ]
     );
+    let v5: Vec<&str> = members
+        .iter()
+        .map(|(member, _)| member.as_str())
+        .filter(|member| member.starts_with("result_v5_"))
+        .collect();
+    assert_eq!(
+        v5,
+        [
+            "result_v5_k1_n16_p3_r4_f0_d10",
+            "result_v5_k1_n16_p3_r4_f1_date_d10",
+            "result_v5_k1_n16_p3_r4_f1_in_d10",
+            "result_v5_k1_n16_p3_r4_f2_i64_d10",
+            "result_v5_k1_n16_p3_r4_f2_i64_d17",
+            "result_v5_k1_n16_p3_r4_f2_i64_d20",
+            "result_v5_k2_n16_p3_r4_f0_d10",
+            "result_v5_k2_n16_p3_r4_f1_date_d10",
+            "result_v5_k2_n16_p3_r4_f1_in_d10",
+            "result_v5_k2_n16_p3_r4_f2_i64_d10",
+            "result_v5_k2_n16_p3_r4_f2_i64_d17",
+            "result_v5_k2_n16_p3_r4_f2_i64_d20"
+        ]
+    );
     for (_, row) in members {
         assert!(row.configs["string-canonical"].legal);
         assert!(!row.configs["dual-leaf"].legal);
+        assert!(!row.configs["dual-leaf-v2"].legal);
         assert!(!row.configs["value-only"].legal);
     }
 }

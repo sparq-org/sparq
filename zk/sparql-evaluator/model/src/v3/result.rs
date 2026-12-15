@@ -3,9 +3,11 @@ use super::{CanonicalResult, CanonicalizationPolicy};
 use crate::{Rejected, RowOrder};
 use oxrdf::{BlankNode, GraphName, Literal, NamedNode, Quad, Term, Triple};
 use sha2::Sha256;
-use sparq_canon::{
-    CanonicalizationLimits, canonicalize_quads_bounded_with, issue_quads_bounded_with,
-};
+#[cfg(target_os = "zkvm")]
+use sparq_canon::issue_quads_bounded_ordered_with as issue_quads_bounded_with;
+#[cfg(not(target_os = "zkvm"))]
+use sparq_canon::issue_quads_bounded_with;
+use sparq_canon::{CanonicalizationLimits, canonicalize_quads_appendix_a_with};
 use sparq_engine::QueryResult;
 use std::{collections::BTreeMap, fmt::Write};
 
@@ -210,8 +212,9 @@ pub(super) fn graph(
             GraphName::DefaultGraph,
         ))?;
     }
-    let ntriples = canonicalize_quads_bounded_with::<Sha256>(&encoding.quads, &encoding.limits)
-        .map_err(|_| Rejected("V3 graph canonicalization rejected"))?;
+    let ntriples =
+        canonicalize_quads_appendix_a_with::<Sha256>(&encoding.quads, Some(&encoding.limits))
+            .map_err(|_| Rejected("V3 graph canonicalization rejected"))?;
     let result = CanonicalResult::Graph { ntriples };
     check_output(&result, policy)?;
     Ok(result)

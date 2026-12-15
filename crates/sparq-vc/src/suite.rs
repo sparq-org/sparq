@@ -41,7 +41,7 @@
 //! under this one, and there is deliberately no legacy fallback — re-sign them.
 //!
 //! Only the typed subset `ProofConfig` carries is represented (type,
-//! cryptosuite, verificationMethod, proofPurpose, created, domain, challenge);
+//! cryptosuite, verificationMethod, proofPurpose, created, expires, domain, challenge);
 //! any other proof option or `@context` a JSON-LD proof may carry is not
 //! preserved.
 //!
@@ -56,18 +56,22 @@
 //! releases; proofs made with the other four compact terms must be re-signed.
 
 use oxrdf::{Literal, NamedNode, NamedOrBlankNode, Term, Triple};
-use sha2::{Digest as _, Sha256};
+use sha2::{Digest, Sha256, Sha384};
 
 pub use ed25519_dalek::VerifyingKey;
 use ed25519_dalek::{Signature, Signer, SigningKey as DalekSigningKey, Verifier};
 
-use crate::did::{DidError, DidResolver, did_key_for};
+use crate::did::{did_key_for, DidError, DidResolver};
 use crate::proof_options::{self, CheckedProofConfig, ProofOptionError};
+
+#[cfg(feature = "vc-api")]
+#[path = "api/mod.rs"]
+pub mod api;
 
 /// The `type` of a W3C Data Integrity proof.
 pub const PROOF_TYPE: &str = "DataIntegrityProof";
 
-/// The cryptosuite identifier this crate implements.
+/// The Ed25519 Data Integrity cryptosuite identifier.
 pub const CRYPTOSUITE: &str = "eddsa-rdfc-2022";
 
 // The `https://w3id.org/security#` vocabulary terms the proof config RDF uses.
@@ -145,9 +149,11 @@ pub struct ProofConfig {
     pub proof_purpose: String,
     /// The proof creation time (`dcterms:created`). Optional.
     ///
-    /// Must be an XSD 1.1 `xsd:dateTime` lexical form (year zero, negative years,
-    /// `24:00:00`, and an absent timezone are allowed). Hashed exactly as given.
+    /// Signed as an XSD 1.1 `xsd:dateTime` literal, exactly as given. Signing
+    /// requires `Z` or a numeric offset on both `created` and `expires`.
     pub created: Option<String>,
+    /// Optional proof expiration (`sec:expiration`). Signed verbatim without a clock check.
+    pub expires: Option<String>,
     /// An optional domain the proof is bound to (`sec:domain`).
     pub domain: Option<String>,
     /// An optional challenge nonce (`sec:challenge`) — a verifier-supplied
@@ -163,6 +169,7 @@ impl ProofConfig {
             verification_method: verification_method.into(),
             proof_purpose: "assertionMethod".to_string(),
             created: None,
+            expires: None,
             domain: None,
             challenge: None,
         }
@@ -171,6 +178,12 @@ impl ProofConfig {
     /// Set the `xsd:dateTime` `created` time.
     pub fn with_created(mut self, created: impl Into<String>) -> ProofConfig {
         self.created = Some(created.into());
+        self
+    }
+
+    /// Set the signed XSD dateTime `expires` option.
+    pub fn with_expires(mut self, expires: impl Into<String>) -> ProofConfig {
+        self.expires = Some(expires.into());
         self
     }
 
@@ -189,8 +202,10 @@ impl ProofConfig {
     /// Lexically validates the proof options, as every sign/verify call does first.
     ///
     /// Checks that `verification_method` is an absolute IRI, that `proof_purpose`
-    /// is a supported compact term or an absolute IRI, and that `created` (if set)
-    /// is an XSD 1.1 `xsd:dateTime`. `domain` and `challenge` accept any string.
+    /// is a supported compact term or an absolute IRI, and that `created` and
+    /// `expires` (if set) are XSD 1.1 `xsd:dateTime` values. This accepts legacy
+    /// times without a timezone. Signing additionally requires `Z` or a numeric
+    /// offset. `domain` and `challenge` accept any string.
     ///
     /// Passing is **lexical** well-formedness only. It does not establish that the
     /// verification method is authorized for the purpose, nor that the purpose,
@@ -213,24 +228,31 @@ impl ProofConfig {
     /// # Errors
     ///
     /// Returns the [`ProofOptionError`] for the first invalid option, in the
-    /// order `verification_method`, `proof_purpose`, `created`.
+    /// order `verification_method`, `proof_purpose`, `created`, `expires`.
     pub fn validate(&self) -> Result<(), ProofOptionError> {
         proof_options::check(self).map(|_| ())
     }
+
+    /// Validate the options and build the unsigned Data Integrity configuration.
+    /// The caller selects the suite and is responsible for its additional rules.
+    pub fn to_triples(&self, suite: &str) -> Result<Vec<Triple>, ProofOptionError> {
+        Ok(proof_config_triples(&proof_options::check(self)?, suite))
+    }
 }
 
-/// A completed `eddsa-rdfc-2022` `DataIntegrityProof`: the proof configuration plus
-/// the multibase-encoded Ed25519 `proofValue`. This is the portable, self-describing
-/// attestation a W3C-conformant verifier checks.
+/// A completed RDF Data Integrity proof with a multibase-encoded signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataIntegrityProof {
     /// Always [`PROOF_TYPE`] (`DataIntegrityProof`).
     pub proof_type: String,
-    /// Always [`CRYPTOSUITE`] (`eddsa-rdfc-2022`).
+    /// One of [`eddsa-rdfc-2022`](CRYPTOSUITE), [`ecdsa-rdfc-2019`](ECDSA_RDFC_2019)
+    /// or [`mldsa44-rdfc-2024`](crate::MLDSA44_RDFC_2024).
     pub cryptosuite: String,
     /// The proof configuration the signature is bound to.
     pub config: ProofConfig,
-    /// The `proofValue`: multibase `z`-base58btc over the 64-byte Ed25519 signature.
+    /// Multibase-encoded signature. Ed25519 and ECDSA use `z`-prefixed base58btc.
+    /// ML-DSA-44 uses `u`-prefixed unpadded base64url. Decode it with
+    /// [`crate::decode_mldsa44_proof_value`].
     pub proof_value: String,
 }
 
@@ -253,19 +275,21 @@ pub struct VerifiedProof {
     pub config: ProofConfig,
 }
 
-/// `eddsa-rdfc-2022` failure.
+/// Data Integrity proof failure.
 #[derive(Debug)]
 pub enum VcError {
     /// RDFC-1.0 canonicalization of the document or proof config failed.
     Canon(sparq_canon::CanonError),
-    /// The `verificationMethod` DID did not resolve to an Ed25519 key.
+    /// The resolver could not obtain the suite's Ed25519 or ML-DSA-44 key
+    /// from `verificationMethod`. ECDSA takes a caller-supplied SEC1 key.
     Did(DidError),
-    /// The `proofValue` did not decode as multibase `z`-base58btc / 64-byte sig.
+    /// The [`DataIntegrityProof::proof_value`] encoding or signature format
+    /// does not match the selected suite and key.
     BadProofValue(String),
-    /// The Ed25519 signature did not verify over `hashData` — the document was
+    /// The signature did not verify over `hashData` — the document was
     /// modified, signed by a different key, or the proof config disagrees.
     SignatureInvalid,
-    /// The proof's cryptosuite/type is not `eddsa-rdfc-2022` / `DataIntegrityProof`.
+    /// The cryptosuite or proof type does not match the verifier.
     UnsupportedProof(String),
     /// A [`ProofConfig`] option failed lexical validation. Raised before any
     /// canonicalization, signing, or `verificationMethod` resolution.
@@ -281,7 +305,7 @@ impl std::fmt::Display for VcError {
             VcError::BadProofValue(s) => write!(f, "bad proofValue: {}", s),
             VcError::SignatureInvalid => write!(
                 f,
-                "Ed25519 signature did not verify over the RDFC-1.0 canonical hash data"
+                "Signature did not verify over the RDFC-1.0 canonical hash data"
             ),
             VcError::UnsupportedProof(s) => write!(f, "unsupported proof: {}", s),
         }
@@ -318,14 +342,14 @@ impl From<ProofOptionError> for VcError {
 /// # Errors
 ///
 /// [`VcError::InvalidProofOption`] if `config` fails [`ProofConfig::validate`]
-/// (checked before canonicalizing anything), or [`VcError::Canon`] if the
-/// triples cannot be RDFC-1.0 canonicalized.
+/// or a timestamp lacks a timezone (checked before canonicalization),
+/// or [`VcError::Canon`] if the triples cannot be RDFC-1.0 canonicalized.
 pub fn sign(
     triples: &[Triple],
     key: &SigningKey,
     config: &ProofConfig,
 ) -> Result<DataIntegrityProof, VcError> {
-    let checked = proof_options::check(config)?;
+    let checked = proof_options::check_for_issuance(config)?;
     sign_checked(triples, key, &checked)
 }
 
@@ -342,7 +366,7 @@ pub fn sign_graph(
     key: &SigningKey,
     config: &ProofConfig,
 ) -> Result<DataIntegrityProof, VcError> {
-    let checked = proof_options::check(config)?;
+    let checked = proof_options::check_for_issuance(config)?;
     let triples = sparq_canon::graph_triples(graph)?;
     sign_checked(&triples, key, &checked)
 }
@@ -355,8 +379,7 @@ fn sign_checked(
 ) -> Result<DataIntegrityProof, VcError> {
     let hash_data = hash_data(triples, checked)?;
     let sig: Signature = key.inner.sign(&hash_data);
-    // proofValue: multibase z-base58btc over the 64-byte signature.
-    let proof_value = format!("z{}", bs58::encode(sig.to_bytes()).into_string());
+    let proof_value = encode_proof_value(&sig);
     Ok(DataIntegrityProof {
         proof_type: PROOF_TYPE.to_string(),
         cryptosuite: CRYPTOSUITE.to_string(),
@@ -395,7 +418,7 @@ pub fn verify<R: DidResolver>(
     proof: &DataIntegrityProof,
     resolver: &R,
 ) -> Result<VerifiedProof, VcError> {
-    let checked = check_proof(proof)?;
+    let checked = check_proof(proof, CRYPTOSUITE)?;
     verify_checked(triples, proof, &checked, resolver)
 }
 
@@ -412,20 +435,80 @@ pub fn verify_graph<R: DidResolver>(
     proof: &DataIntegrityProof,
     resolver: &R,
 ) -> Result<VerifiedProof, VcError> {
-    let checked = check_proof(proof)?;
+    let checked = check_proof(proof, CRYPTOSUITE)?;
     let triples = sparq_canon::graph_triples(graph)?;
     verify_checked(&triples, proof, &checked, resolver)
 }
 
 /// Checks the proof's type and cryptosuite, then validates its proof options.
-fn check_proof(proof: &DataIntegrityProof) -> Result<CheckedProofConfig<'_>, VcError> {
+pub(crate) fn check_proof<'a>(
+    proof: &'a DataIntegrityProof,
+    suite: &str,
+) -> Result<CheckedProofConfig<'a>, VcError> {
     if proof.proof_type != PROOF_TYPE {
         return Err(VcError::UnsupportedProof(proof.proof_type.clone()));
     }
-    if proof.cryptosuite != CRYPTOSUITE {
+    if proof.cryptosuite != suite {
         return Err(VcError::UnsupportedProof(proof.cryptosuite.clone()));
     }
     proof_options::check(&proof.config).map_err(VcError::from)
+}
+
+/// W3C Data Integrity ECDSA cryptosuite for RDFC-1.0.
+pub const ECDSA_RDFC_2019: &str = "ecdsa-rdfc-2019";
+
+/// Verify an ECDSA proof with the independently resolved SEC1 key for its
+/// verification method. The key selects P-256/SHA-256 or P-384/SHA-384.
+/// As with [`verify`], the caller checks authorization and expected proof options.
+pub fn verify_ecdsa(
+    triples: &[Triple],
+    proof: &DataIntegrityProof,
+    issuer_key: &[u8],
+) -> Result<VerifiedProof, VcError> {
+    let checked = check_proof(proof, ECDSA_RDFC_2019)?;
+    let sig = signature_bytes(&proof.proof_value)?;
+    let config = proof_config_triples(&checked, ECDSA_RDFC_2019);
+    let data = match issuer_key.len() {
+        33 | 65 => rdfc_hash_data::<Sha256>(triples, &config)?,
+        49 | 97 => rdfc_hash_data::<Sha384>(triples, &config)?,
+        _ => return Err(VcError::SignatureInvalid),
+    };
+    verify_ecdsa_hash_data(issuer_key, &data, &sig).map_err(|e| match e {
+        crate::ecdsa::Error::MalformedSignature => VcError::BadProofValue("invalid r || s".into()),
+        _ => VcError::SignatureInvalid,
+    })?;
+    Ok(VerifiedProof {
+        verification_method: proof.config.verification_method.clone(),
+        config: proof.config.clone(),
+    })
+}
+
+/// Low-level check for RDF bridges that already computed the suite's hashData.
+/// Callers must check the configuration and supply the configuration hash first.
+pub fn verify_ecdsa_hash_data(
+    key: &[u8],
+    hash_data: &[u8],
+    signature: &[u8],
+) -> Result<(), crate::ecdsa::Error> {
+    use crate::ecdsa::{verify_p256, Error};
+    match key.len() {
+        33 | 65 => {
+            let key = crate::ecdsa::p256_key(key)?;
+            verify_p256(&key, hash_data, signature)
+        }
+        49 | 97 if matches!(key[0], 0x02..=0x04) => {
+            let key = p384::ecdsa::VerifyingKey::from_sec1_bytes(key)
+                .map_err(|_| Error::MalformedPublicKey)?;
+            let sig = p384::ecdsa::Signature::from_slice(signature)
+                .map_err(|_| Error::MalformedSignature)?;
+            if hash_data.len() != 96 {
+                return Err(Error::VerificationFailed);
+            }
+            key.verify(hash_data, &sig)
+                .map_err(|_| Error::VerificationFailed)
+        }
+        _ => Err(Error::MalformedPublicKey),
+    }
 }
 
 /// Verifies `proof` over `triples`, given its already-validated configuration.
@@ -458,17 +541,46 @@ fn verify_checked<R: DidResolver>(
 /// `hashData = SHA-256(canon(proofConfig)) ‖ SHA-256(canon(document))` — the
 /// 64-byte input the Ed25519 signature covers (vc-di-eddsa §3, proof config first).
 fn hash_data(triples: &[Triple], checked: &CheckedProofConfig<'_>) -> Result<Vec<u8>, VcError> {
-    let doc_canon = sparq_canon::canonicalize_triples(triples)?;
-    let cfg_triples = proof_config_triples(checked);
-    let cfg_canon = sparq_canon::canonicalize_triples(&cfg_triples)?;
+    let config = proof_config_triples(checked, CRYPTOSUITE);
+    Ok(rdfc_hash_data::<Sha256>(triples, &config)?)
+}
 
-    let doc_hash = Sha256::digest(doc_canon.to_nquads().as_bytes());
-    let cfg_hash = Sha256::digest(cfg_canon.to_nquads().as_bytes());
+/// Compute Data Integrity `hashData` over two default graphs, proof config first.
+/// RDFC-1.0 Appendix A serialization applies to blank-node hashing and final
+/// N-Quads. Use SHA-384 for P-384 and SHA-256 for P-256 and Ed25519.
+pub fn rdfc_hash_data<D: Digest>(
+    credential: &[Triple],
+    proof_config: &[Triple],
+) -> Result<Vec<u8>, sparq_canon::CanonError> {
+    let canonical = |graph: &[Triple]| {
+        // Reject RDF-star before cloning any nested terms.
+        if graph.iter().any(|t| matches!(t.object, Term::Triple(_))) {
+            return Err(sparq_canon::CanonError::TripleTerm);
+        }
+        let quads: Vec<_> = graph
+            .iter()
+            .cloned()
+            .map(|t| t.in_graph(oxrdf::GraphName::DefaultGraph))
+            .collect();
+        sparq_canon::canonicalize_quads_appendix_a_with::<D>(&quads, None)
+    };
+    Ok(hash_data_from_canonical::<D>(
+        &canonical(proof_config)?,
+        &canonical(credential)?,
+    ))
+}
 
-    let mut out = Vec::with_capacity(64);
+fn hash_data_from_canonical<D: Digest>(
+    proof_config_nquads: &str,
+    document_nquads: &str,
+) -> Vec<u8> {
+    let cfg_hash = D::digest(proof_config_nquads);
+    let doc_hash = D::digest(document_nquads);
+
+    let mut out = Vec::with_capacity(cfg_hash.len() + doc_hash.len());
     out.extend_from_slice(&cfg_hash); // proof config hash first
     out.extend_from_slice(&doc_hash);
-    Ok(out)
+    out
 }
 
 /// Build the RDF triples representing the proof configuration, over a single fixed
@@ -481,7 +593,7 @@ fn hash_data(triples: &[Triple], checked: &CheckedProofConfig<'_>) -> Result<Vec
 /// Takes only a [`CheckedProofConfig`]: the two option IRIs come pre-parsed from
 /// the validation seam, and `pred` is applied to fixed vocabulary terms only —
 /// never to caller input. zkp-14.3
-fn proof_config_triples(checked: &CheckedProofConfig<'_>) -> Vec<Triple> {
+pub(crate) fn proof_config_triples(checked: &CheckedProofConfig<'_>, suite: &str) -> Vec<Triple> {
     let config = checked.config;
     let subject = || NamedOrBlankNode::BlankNode(oxrdf::BlankNode::new_unchecked("proof"));
     let pred = |local: &str| NamedNode::new_unchecked(format!("{}{}", SEC, local));
@@ -495,12 +607,12 @@ fn proof_config_triples(checked: &CheckedProofConfig<'_>) -> Vec<Triple> {
             NamedNode::new_unchecked(RDF_TYPE),
             Term::NamedNode(pred(PROOF_TYPE)),
         ),
-        // sec:cryptosuite "eddsa-rdfc-2022"^^sec:cryptosuiteString
+        // sec:cryptosuite typed as sec:cryptosuiteString
         Triple::new(
             subject(),
             pred("cryptosuite"),
             Term::Literal(Literal::new_typed_literal(
-                CRYPTOSUITE,
+                suite,
                 NamedNode::new_unchecked(CRYPTOSUITE_STRING),
             )),
         ),
@@ -518,13 +630,16 @@ fn proof_config_triples(checked: &CheckedProofConfig<'_>) -> Vec<Triple> {
             Term::NamedNode(checked.proof_purpose.clone()),
         ),
     ];
-    if let Some(created) = &config.created {
-        // dcterms:created "…"^^xsd:dateTime
+    for (property, time) in [
+        (NamedNode::new_unchecked(DCTERMS_CREATED), &config.created),
+        (pred("expiration"), &config.expires),
+    ] {
+        let Some(time) = time else { continue };
         t.push(Triple::new(
             subject(),
-            NamedNode::new_unchecked(DCTERMS_CREATED),
+            property,
             Term::Literal(Literal::new_typed_literal(
-                created.clone(),
+                time.clone(),
                 NamedNode::new_unchecked(XSD_DATETIME),
             )),
         ));
@@ -546,19 +661,27 @@ fn proof_config_triples(checked: &CheckedProofConfig<'_>) -> Vec<Triple> {
     t
 }
 
+/// Encode a 64-byte Ed25519 signature as a multibase `z`-base58btc `proofValue`.
+fn encode_proof_value(signature: &Signature) -> String {
+    format!("z{}", bs58::encode(signature.to_bytes()).into_string())
+}
+
 /// Decode a multibase `z`-base58btc `proofValue` into a 64-byte Ed25519 signature.
 fn decode_proof_value(pv: &str) -> Result<Signature, VcError> {
+    let bytes = signature_bytes(pv)?;
+    let arr: [u8; 64] = bytes
+        .try_into()
+        .map_err(|_| VcError::BadProofValue(format!("expected 64-byte signature: {pv}")))?;
+    Ok(Signature::from_bytes(&arr))
+}
+
+fn signature_bytes(pv: &str) -> Result<Vec<u8>, VcError> {
     let b58 = pv
         .strip_prefix('z')
         .ok_or_else(|| VcError::BadProofValue(format!("not multibase-z: {}", pv)))?;
-    let bytes = bs58::decode(b58)
+    bs58::decode(b58)
         .into_vec()
-        .map_err(|e| VcError::BadProofValue(format!("base58: {}", e)))?;
-    let arr: [u8; 64] = bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| VcError::BadProofValue(format!("expected 64-byte signature: {}", pv)))?;
-    Ok(Signature::from_bytes(&arr))
+        .map_err(|e| VcError::BadProofValue(format!("base58: {e}")))
 }
 
 #[cfg(test)]
@@ -701,7 +824,7 @@ mod tests {
     /// The canonical N-Quads the validated builder produces for `cfg`.
     fn canonical_proof_config(cfg: &ProofConfig) -> String {
         let checked = proof_options::check(cfg).unwrap();
-        sparq_canon::canonicalize_triples(&proof_config_triples(&checked))
+        sparq_canon::canonicalize_triples(&proof_config_triples(&checked, CRYPTOSUITE))
             .unwrap()
             .to_nquads()
     }
@@ -919,7 +1042,7 @@ mod tests {
             ..ProofConfig::new("did:key:z6MkrJVnaZkeFzdQyMZu1cgjg7k1pZZ6pvBQ7XJPt4swbTQ2")
         };
         let checked = proof_options::check(&cfg).unwrap();
-        let purpose = proof_config_triples(&checked)
+        let purpose = proof_config_triples(&checked, CRYPTOSUITE)
             .into_iter()
             .find(|t| t.predicate.as_str() == format!("{SEC}proofPurpose"))
             .unwrap();

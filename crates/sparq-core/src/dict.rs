@@ -51,9 +51,13 @@ const INLINE_MAX: u32 = (1 << 30) - 1;
 // persistence paths, which are cfg'd out of the default feature set.
 #[allow(dead_code)]
 pub(crate) const DICT_META_MAGIC: u32 = 0x31_56_4D_44; // b"DMV1" little-endian
-/// Bump when the on-disk meta layout changes incompatibly.
+/// Version of the dictionary metadata written alongside operation journals.
 #[allow(dead_code)]
-pub(crate) const DICT_META_VERSION: u32 = 1;
+pub(crate) const DICT_META_VERSION: u32 = 2;
+
+/// Metadata versions accepted by this build; version 1 is upgraded on journal append.
+#[allow(dead_code)]
+pub(crate) const DICT_META_VERSIONS_READ: [u32; 2] = [1, DICT_META_VERSION];
 
 /// If a literal `value`/`datatype` is a canonical non-negative `xsd:integer` in
 /// range, its inline id. Only the canonical lexical form (no leading zeros / sign)
@@ -121,7 +125,7 @@ pub fn inline_id_of_int(v: i64) -> Option<Id> {
 /// directives target) plus a per-term suffix, and literal datatypes are deduplicated in
 /// `datatypes` — so a long repeated `http://…/` is stored once, not per term, and the
 /// per-term slot (`Stored`) is far smaller than a full `oxrdf::Term`.
-/// `Clone` exists for [`fork`](Dict::fork): on an already-forked dict it bumps the
+/// `Clone` exists for `fork`: on an already-forked dict it bumps the
 /// shared-base `Arc`s and copies only the small extension; on a flat dict it is the
 /// O(n) deep copy that `fork` freezes ONCE into the shared base. It is not intended
 /// as a general-purpose copy (a `Graph` remains deliberately non-`Clone`).
@@ -738,19 +742,26 @@ fn hash_tabled(
     hash_stored_ref(&parse_stored_ref(&b[offs[i] as usize..]), prefixes, datatypes)
 }
 
-/// The mmap-backed term store + lookup index (out-of-core dictionary).
+/// The file-backed term store + lookup index; small sections are owned in memory.
 #[cfg(feature = "mmap")]
 struct MappedDict {
-    blob: memmap2::Mmap,    // concatenated term records (the format `save_mmap` writes)
-    offsets: memmap2::Mmap, // [u64; n] byte offset of each term record in `blob`
-    hashes: memmap2::Mmap,  // [u64; n] content hashes, SORTED (for lookup)
-    hashids: memmap2::Mmap, // [u32; n] term ids parallel to `hashes`
+    blob: crate::backing::Backing,    // concatenated term records (the format `save_mmap` writes)
+    offsets: crate::backing::Array<u64>, // [u64; n] byte offset of each term record in `blob`
+    hashes: crate::backing::Array<u64>,  // [u64; n] content hashes, SORTED (for lookup)
+    hashids: crate::backing::Array<u32>, // [u32; n] term ids parallel to `hashes`
+    // The lock of the store directory these files are in, kept while the mapping (shared by
+    // every clone and fork of the dictionary) lives.
+    _pin: crate::dir_lock::Pin,
 }
 
 #[cfg(feature = "mmap")]
 impl MappedDict {
     #[inline]
-    fn slice_u64(m: &memmap2::Mmap) -> &[u64] {
+    fn slice_u64(array: &crate::backing::Array<u64>) -> &[u64] {
+        let m = match array {
+            crate::backing::Array::Owned(v) => return v,
+            crate::backing::Array::Mapped(m) => m,
+        };
         // SAFETY: `write_pod_slice` wrote these as raw NATIVE-endian u64 (little-endian on
         // every supported target — pinned by `DICT_ON_DISK_LE_GUARD`, sq-lvw8); mmap base is
         // page-aligned (>= 8). This pointer cast reads them back in the same native order.
@@ -766,10 +777,14 @@ impl MappedDict {
     }
     #[inline]
     fn hashids(&self) -> &[u32] {
+        let m = match &self.hashids {
+            crate::backing::Array::Owned(v) => return v,
+            crate::backing::Array::Mapped(m) => m,
+        };
         // SAFETY: `write_pod_slice` wrote these as raw NATIVE-endian u32 (little-endian on
         // every supported target — pinned by `DICT_ON_DISK_LE_GUARD`, sq-lvw8); mmap base is
         // page-aligned (>= 4). This pointer cast reads them back in the same native order.
-        unsafe { std::slice::from_raw_parts(self.hashids.as_ptr().cast::<u32>(), self.hashids.len() / 4) }
+        unsafe { std::slice::from_raw_parts(m.as_ptr().cast::<u32>(), m.len() / 4) }
     }
     /// The parsed term record for a 1-based id.
     ///
@@ -805,7 +820,7 @@ impl MappedDict {
     ///
     /// Any violation is a clean `InvalidData` error — never a panic, never UB.
     #[cfg(feature = "mmap")]
-    fn validate(&self, len: usize, prefixes: &[Box<str>], datatypes: &[NamedNode]) -> std::io::Result<()> {
+    fn validate(files: &[crate::backing::Backing; 4], len: usize, prefixes: &[Box<str>], datatypes: &[NamedNode]) -> std::io::Result<()> {
         // sq-ueuk — delegate to the mmap-free `&[u8]` seam below. The four
         // mmap'd files are passed as plain byte slices (a `memmap2::Mmap` derefs to `&[u8]`),
         // so ALL of the header/length/bounds/record/index logic lives in a pure function
@@ -820,7 +835,17 @@ impl MappedDict {
         // is enforced for the whole persistence format by `DICT_ON_DISK_LE_GUARD` (a build error
         // on a big-endian target), so on every platform this validator actually runs on, the
         // explicit-LE seam and the native-endian readers observe identical integers.
-        validate_dict_bytes(&self.blob, &self.offsets, &self.hashes, &self.hashids, len, prefixes, datatypes)
+        // Preserve direct mapped views for a wholly mapped dictionary. Mixed and
+        // owned sections pass through the same byte validator below.
+        if let [
+            crate::backing::Backing::Mapped(blob),
+            crate::backing::Backing::Mapped(offsets),
+            crate::backing::Backing::Mapped(hashes),
+            crate::backing::Backing::Mapped(hashids),
+        ] = files {
+            return validate_dict_bytes(blob, offsets, hashes, hashids, len, prefixes, datatypes);
+        }
+        validate_dict_bytes(&files[0], &files[1], &files[2], &files[3], len, prefixes, datatypes)
     }
 }
 
@@ -1205,6 +1230,13 @@ mod kani_proofs {
 }
 
 impl Dict {
+    /// The lock of the store directory a memory-mapped dictionary's files are in, `None` for
+    /// one in memory.
+    #[cfg(feature = "mmap")]
+    pub(crate) fn lock_pin(&self) -> crate::dir_lock::Pin {
+        self.mapped.as_ref().and_then(|m| m._pin.clone())
+    }
+
     pub fn new() -> Self {
         Dict::default()
     }
@@ -1986,55 +2018,42 @@ impl Dict {
     /// Serialises the dictionary (prefixes, datatypes, compact terms) to `path` in a
     /// compact binary format. The hash table is NOT written — it is rebuilt on `open`.
     /// Arena-mode only (it serialises `terms`); the compacted/mmap'd modes persist via
-    /// `save_mmap`, which handles appended terms too.
-    pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
+    /// `save_mmap`, which handles appended terms too. Test-only: it writes the legacy format
+    /// that [`open`](Self::open) still reads; graphs persist through the locked
+    /// [`Graph::save`](crate::Graph::save).
+    #[cfg(test)]
+    pub(crate) fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
         use std::io::Write;
         assert_eq!(self.base, 0, "Dict::save is arena-mode only; use save_mmap for blob/mmap'd (or grown) dicts");
         let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
-        w.write_all(&(self.prefixes.len() as u32).to_le_bytes())?;
-        for p in &self.prefixes {
-            write_str(&mut w, p)?;
-        }
-        w.write_all(&(self.datatypes.len() as u32).to_le_bytes())?;
-        for d in &self.datatypes {
-            write_str(&mut w, d.as_str())?;
-        }
-        w.write_all(&(self.terms.len() as u32).to_le_bytes())?;
-        for t in &self.terms {
-            match t {
-                Stored::Iri { prefix, suffix } => {
-                    w.write_all(&[0])?;
-                    w.write_all(&prefix.to_le_bytes())?;
-                    write_str(&mut w, suffix)?;
-                }
-                Stored::Lit { value, datatype, lang } => {
-                    w.write_all(&[1])?;
-                    write_str(&mut w, value)?;
-                    w.write_all(&datatype.to_le_bytes())?;
-                    match lang {
-                        Some(l) => {
-                            w.write_all(&[1])?;
-                            write_str(&mut w, l)?;
-                        }
-                        None => w.write_all(&[0])?,
-                    }
-                }
-                Stored::Blank(b) => {
-                    w.write_all(&[2])?;
-                    write_str(&mut w, b)?;
-                }
-                Stored::Triple(ids) => {
-                    w.write_all(&[3])?;
-                    for id in ids {
-                        w.write_all(&id.to_le_bytes())?;
-                    }
-                }
-            }
-        }
+        self.write_compact(&mut w)?;
         w.flush()
     }
 
-    /// Loads a dictionary written by [`save`](Self::save), rebuilding the hash table.
+    #[cfg(any(test, feature = "mmap"))]
+    pub(super) fn write_compact(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        self.write_symbols(w)?;
+        w.write_all(&(self.len() as u32).to_le_bytes())?;
+        for id in 1..=self.len() as Id {
+            write_record(w, &self.record(id))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "mmap"))]
+    fn write_symbols(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        w.write_all(&(self.prefixes.len() as u32).to_le_bytes())?;
+        for p in &self.prefixes {
+            write_str(w, p)?;
+        }
+        w.write_all(&(self.datatypes.len() as u32).to_le_bytes())?;
+        for d in &self.datatypes {
+            write_str(w, d.as_str())?;
+        }
+        Ok(())
+    }
+
+    /// Loads a dictionary written in the legacy single-file format, rebuilding the hash table.
     pub fn open(path: &std::path::Path) -> std::io::Result<Dict> {
         let file = std::fs::File::open(path)?;
         // sq-f5jh: the legacy single-file `dict.bin` is an UNTRUSTED on-disk file
@@ -2048,40 +2067,56 @@ impl Dict {
         // `read_str` to it; the per-entry `read_exact`s still error cleanly if the file
         // actually ends early. Mirrors the `open_mmap` hardening.
         let file_len = file.metadata()?.len() as usize;
-        let mut r = std::io::BufReader::new(file);
-        let np = read_u32(&mut r)? as usize;
+        Self::read_compact(&mut std::io::BufReader::new(file), file_len)
+    }
+
+    pub(super) fn read_compact(r: &mut impl std::io::Read, file_len: usize) -> std::io::Result<Dict> {
+        let np = read_u32(r)? as usize;
         let mut prefixes = Vec::with_capacity(np.min(file_len));
         let mut prefix_ids = FxHashMap::default();
         for i in 0..np {
-            let p = read_str_bounded_io(&mut r, file_len)?;
+            let p = read_str_bounded_io(r, file_len)?;
             prefix_ids.insert(p.clone(), i as u32);
             prefixes.push(p);
         }
-        let nd = read_u32(&mut r)? as usize;
+        let nd = read_u32(r)? as usize;
         let mut datatypes = Vec::with_capacity(nd.min(file_len));
         let mut datatype_ids = FxHashMap::default();
         for i in 0..nd {
-            let d = read_str_bounded_io(&mut r, file_len)?;
+            let d = read_str_bounded_io(r, file_len)?;
             datatype_ids.insert(d.clone(), i as u32);
             datatypes.push(NamedNode::new_unchecked(String::from(d)));
         }
         let timing = std::env::var("SPARQ_DICT_TIMING").is_ok();
         let t0 = std::time::Instant::now();
-        let nt = read_u32(&mut r)? as usize;
+        let nt = read_u32(r)? as usize;
         let mut terms = Vec::with_capacity(nt.min(file_len));
-        for _ in 0..nt {
-            terms.push(match read_u8(&mut r)? {
-                0 => Stored::Iri { prefix: read_u32(&mut r)?, suffix: read_str_bounded_io(&mut r, file_len)? },
+        for i in 0..nt {
+            let term = match read_u8(r)? {
+                0 => Stored::Iri { prefix: read_u32(r)?, suffix: read_str_bounded_io(r, file_len)? },
                 1 => {
-                    let value = read_str_bounded_io(&mut r, file_len)?;
-                    let datatype = read_u32(&mut r)?;
-                    let lang = if read_u8(&mut r)? == 1 { Some(read_str_bounded_io(&mut r, file_len)?) } else { None };
+                    let value = read_str_bounded_io(r, file_len)?;
+                    let datatype = read_u32(r)?;
+                    let lang = if read_u8(r)? == 1 { Some(read_str_bounded_io(r, file_len)?) } else { None };
                     Stored::Lit { value, datatype, lang }
                 }
-                2 => Stored::Blank(read_str_bounded_io(&mut r, file_len)?),
-                3 => Stored::Triple([read_u32(&mut r)?, read_u32(&mut r)?, read_u32(&mut r)?]),
+                2 => Stored::Blank(read_str_bounded_io(r, file_len)?),
+                3 => Stored::Triple([read_u32(r)?, read_u32(r)?, read_u32(r)?]),
                 other => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("bad term tag {other}"))),
-            });
+            };
+            let valid = match &term {
+                Stored::Iri { prefix, .. } => (*prefix as usize) < prefixes.len(),
+                Stored::Lit { datatype, .. } => (*datatype as usize) < datatypes.len(),
+                Stored::Blank(_) => true,
+                Stored::Triple(ids) => ids.iter().all(|&id| is_inline(id) || (id > 0 && id as usize <= i)),
+            };
+            if !valid {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid dictionary term reference",
+                ));
+            }
+            terms.push(term);
         }
         let t_parse = t0.elapsed();
         // Rebuild the hash table from the arena.
@@ -2118,8 +2153,10 @@ impl Dict {
     /// meta file (prefixes + datatypes) plus four mmap-friendly blobs — the term records,
     /// their byte offsets, and a hash-sorted `(hash, id)` lookup index. Opened by
     /// [`open_mmap`](Self::open_mmap) with NOTHING large resident and no table rebuild.
+    /// Crate-internal: a directory is written only under its lock, through
+    /// [`Graph::save`](crate::Graph::save) and the builders.
     #[cfg(feature = "mmap")]
-    pub fn save_mmap(&self, dir: &std::path::Path) -> std::io::Result<()> {
+    pub(crate) fn save_mmap(&self, dir: &std::path::Path) -> std::io::Result<()> {
         use std::io::Write;
         std::fs::create_dir_all(dir)?;
         // ALL ids — the blob/mmap'd base plus any APPENDED (delta-overlay) terms — so a
@@ -2128,23 +2165,18 @@ impl Dict {
 
         // meta: (review 1409) version header (magic + version + id partition), then
         // prefixes, datatypes, term count.
-        let mut meta = std::io::BufWriter::new(std::fs::File::create(dir.join("dict-meta.bin"))?);
+        let mut meta =
+            std::io::BufWriter::new(crate::FreshFile::create(&dir.join("dict-meta.bin"))?);
         meta.write_all(&DICT_META_MAGIC.to_le_bytes())?;
         meta.write_all(&DICT_META_VERSION.to_le_bytes())?;
         meta.write_all(&INLINE_BASE.to_le_bytes())?; // the id-space partition this file encodes
-        meta.write_all(&(self.prefixes.len() as u32).to_le_bytes())?;
-        for p in &self.prefixes {
-            write_str(&mut meta, p)?;
-        }
-        meta.write_all(&(self.datatypes.len() as u32).to_le_bytes())?;
-        for d in &self.datatypes {
-            write_str(&mut meta, d.as_str())?;
-        }
+        self.write_symbols(&mut meta)?;
         meta.write_all(&(n as u64).to_le_bytes())?;
-        meta.flush()?;
+        crate::commit_fresh(meta)?;
 
         // term blob + per-term byte offsets; collect (hash, id) for the lookup index.
-        let mut blob = std::io::BufWriter::new(std::fs::File::create(dir.join("dict-terms.bin"))?);
+        let mut blob =
+            std::io::BufWriter::new(crate::FreshFile::create(&dir.join("dict-terms.bin"))?);
         let mut offsets: Vec<u64> = Vec::with_capacity(n);
         let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(n);
         let mut pos: u64 = 0;
@@ -2154,7 +2186,7 @@ impl Dict {
             pos += write_record(&mut blob, &r)?;
             pairs.push((hash_stored_ref(&r, &self.prefixes, &self.datatypes), id));
         }
-        blob.flush()?;
+        crate::commit_fresh(blob)?;
         write_pod_slice(&dir.join("dict-offs.bin"), &offsets)?;
 
         // hash-sorted parallel arrays (binary-searchable lookup). Sorted by (hash, id) —
@@ -2169,12 +2201,19 @@ impl Dict {
         Ok(())
     }
 
-    /// Opens a dictionary written by [`save_mmap`](Self::save_mmap) with the term store +
+    /// Opens a dictionary written by `save_mmap` (through [`Graph::save`](crate::Graph::save)) with the term store +
     /// lookup index MEMORY-MAPPED: open is just `mmap` (no term parse, no table rebuild),
     /// and the large data stays off-heap. Only the small prefix/datatype tables are read
     /// into RAM. Read-only (no further interning).
+    ///
+    /// Crate-internal: a store's files are opened only by its [`Graph`](crate::Graph), under the
+    /// directory's lock, and `pin` (that lock) is kept with the mapping for as long as it, or any
+    /// clone or fork of the dictionary, lives.
     #[cfg(feature = "mmap")]
-    pub fn open_mmap(dir: &std::path::Path) -> std::io::Result<Dict> {
+    pub(crate) fn open_mmap(
+        dir: &std::path::Path,
+        pin: crate::dir_lock::Pin,
+    ) -> std::io::Result<Dict> {
         use std::io::Read;
         let meta_file = std::fs::File::open(dir.join("dict-meta.bin"))?;
         // sq-znld: `dict-meta.bin` is attacker-controlled. Its entry COUNTS (np,
@@ -2198,11 +2237,11 @@ impl Dict {
             ));
         }
         let version = read_u32(&mut r)?;
-        if version != DICT_META_VERSION {
+        if !DICT_META_VERSIONS_READ.contains(&version) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
-                    "dict-meta.bin format version {version} is not supported (this build expects {DICT_META_VERSION}); rebuild the store"
+                    "dict-meta.bin format version {version} is not supported (this build reads {DICT_META_VERSIONS_READ:?}); rebuild the store"
                 ),
             ));
         }
@@ -2233,22 +2272,22 @@ impl Dict {
         r.read_exact(&mut nbuf)?;
         let len = u64::from_le_bytes(nbuf) as usize;
 
-        let map = |name: &str| -> std::io::Result<memmap2::Mmap> {
-            let f = std::fs::File::open(dir.join(name))?;
-            // SAFETY: read-only mapping of a file owned by this dict for its lifetime.
-            unsafe { memmap2::Mmap::map(&f) }
-        };
+        let files = [
+            crate::backing::Backing::open(&dir.join("dict-terms.bin"))?,
+            crate::backing::Backing::open(&dir.join("dict-offs.bin"))?,
+            crate::backing::Backing::open(&dir.join("dict-hash.bin"))?,
+            crate::backing::Backing::open(&dir.join("dict-hid.bin"))?,
+        ];
+        // Validate the same byte regions before decoding owned arrays or casting maps.
+        MappedDict::validate(&files, len, &prefixes, &datatypes)?;
+        let [blob, offsets, hashes, hashids] = files;
         let mapped = MappedDict {
-            blob: map("dict-terms.bin")?,
-            offsets: map("dict-offs.bin")?,
-            hashes: map("dict-hash.bin")?,
-            hashids: map("dict-hid.bin")?,
+            blob,
+            offsets: offsets.decode(u64::from_le_bytes),
+            hashes: hashes.decode(u64::from_le_bytes),
+            hashids: hashids.decode(u32::from_le_bytes),
+            _pin: pin,
         };
-        // sq-znld: the four data files above are attacker-controlled. Validate
-        // their sizes + every offset + every record (bounds + UTF-8 + table-index range)
-        // BEFORE handing back a Dict whose `term`/`lookup` paths would otherwise
-        // dereference them unchecked.
-        mapped.validate(len, &prefixes, &datatypes)?;
         Ok(Dict { prefixes, datatypes, mapped: Some(std::sync::Arc::new(mapped)), base: len, ..Default::default() })
     }
 
@@ -2266,7 +2305,7 @@ impl Dict {
     /// O(extension). `Graph::compact` re-freezes (folds the extension into a fresh
     /// shared base), so the extension — and with it the per-fork cost — stays
     /// bounded by the compaction policy.
-    pub fn fork(&self) -> Dict {
+    pub(crate) fn fork(&self) -> Dict {
         if self.frozen.is_some() {
             // Already forked: Clone bumps the frozen (and mapped) Arcs and copies
             // only the extension arena/table + the small prefix/datatype tables.
@@ -2291,7 +2330,7 @@ impl Dict {
         }
     }
 
-    /// Whether this dictionary was produced by [`fork`](Self::fork) (it resolves a
+    /// Whether this dictionary was produced by `fork` (it resolves a
     /// shared frozen base plus a local extension).
     pub fn is_forked(&self) -> bool {
         self.frozen.is_some()
@@ -2309,7 +2348,7 @@ impl Dict {
     }
 
     /// Folds a forked dictionary's extension into a FRESH frozen base (ids
-    /// unchanged), so subsequent [`fork`](Self::fork)s are O(1) again — the dict
+    /// unchanged), so subsequent forks are O(1) again — the dict
     /// half of `Graph::compact`. Non-forked dicts are returned unchanged (well,
     /// cloned); O(n) — call it from a compaction path only.
     pub fn compacted(&self) -> Dict {
@@ -2414,8 +2453,8 @@ impl Dict {
     /// benchmarking). Counts the compact `terms` arena (slots + suffix/value/lang
     /// bytes), the shared prefix + datatype tables, and the hash table (bare ids).
     pub fn heap_bytes(&self) -> usize {
-        // A memory-mapped dictionary keeps only the small prefix/datatype tables resident;
-        // the term blob + offsets + lookup index are mmap'd (OS page cache, not the heap).
+        // Large file sections are mmap'd (OS page cache); small owned sections and
+        // the prefix/datatype tables contribute to the reachable heap footprint.
         // Appended (delta-overlay) terms live in the in-RAM arena in every mode.
         // A forked dict's Arc-shared frozen base counts in full (reachable footprint,
         // like the store's Arc-shared permutations) — after `compacted()` the ENTIRE
@@ -2424,11 +2463,13 @@ impl Dict {
         let appended: usize = self.terms.capacity() * std::mem::size_of::<Stored>()
             + self.terms.iter().map(stored_owned_bytes).sum::<usize>();
         #[cfg(feature = "mmap")]
-        if self.mapped.is_some() {
+        if let Some(mapped) = &self.mapped {
+            let backing = mapped.blob.heap_bytes() + mapped.offsets.heap_bytes()
+                + mapped.hashes.heap_bytes() + mapped.hashids.heap_bytes();
             let prefix_bytes: usize = self.prefixes.iter().map(|p| p.len() + std::mem::size_of::<Box<str>>()).sum();
             let dt_bytes: usize = self.datatypes.iter().map(|d| d.as_str().len() + 32).sum();
             let table = self.table.capacity() * (std::mem::size_of::<Id>() + 1);
-            return frozen_base + appended + table + prefix_bytes + dt_bytes;
+            return frozen_base + backing + appended + table + prefix_bytes + dt_bytes;
         }
         // Compacted (blob) mode: the term blob + u32 offsets + the kept hash table, plus
         // the small prefix/datatype tables — no per-`Stored` slot or per-`Box<str>` term.
@@ -2545,7 +2586,7 @@ fn write_pod_slice<T: Copy>(path: &std::path::Path, data: &[T]) -> std::io::Resu
     let () = DICT_ON_DISK_LE_GUARD;
     // SAFETY: T is u32/u64 (POD); we only read its bytes.
     let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), std::mem::size_of_val(data)) };
-    std::fs::write(path, bytes)
+    crate::write_fresh(path, bytes)
 }
 
 fn read_u32(r: &mut impl std::io::Read) -> std::io::Result<u32> {
@@ -3617,7 +3658,7 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("sparq-dict-hashfirst-{}", std::process::id()));
         d.save_mmap(&dir).unwrap();
-        let m = Dict::open_mmap(&dir).unwrap();
+        let m = Dict::open_mmap(&dir, None).unwrap();
 
         // (a) A hash that is present: `eq` runs for exactly the entries carrying that hash.
         //     With 64 distinct terms and a 64-bit hash that is one entry, so one compare —
@@ -3726,7 +3767,7 @@ mod tests {
         let (oid, iid) = (d.intern(&outer), d.intern(&inner));
         let dir = std::env::temp_dir().join(format!("sparq-dict-star-mmap-{}", std::process::id()));
         d.save_mmap(&dir).unwrap();
-        let d2 = Dict::open_mmap(&dir).unwrap();
+        let d2 = Dict::open_mmap(&dir, None).unwrap();
         assert_eq!(d2.term(oid), outer);
         assert_eq!(d2.term(iid), inner);
         assert_eq!(d2.lookup(&outer), oid);
@@ -3781,7 +3822,7 @@ mod tests {
 
         // (c) End-to-end: the store re-opens and resolves — i.e. the native-endian mmap readers
         //     and the explicit-LE `validate_dict_bytes` (run inside `open_mmap`) agree.
-        let d2 = Dict::open_mmap(&dir).unwrap();
+        let d2 = Dict::open_mmap(&dir, None).unwrap();
         assert_eq!(d2.lookup(&Term::NamedNode(NamedNode::new_unchecked("http://ex/a"))), 1);
         assert_eq!(d2.lookup(&Term::NamedNode(NamedNode::new_unchecked("http://ex/b"))), 2);
         std::fs::remove_dir_all(&dir).ok();
@@ -3805,20 +3846,20 @@ mod tests {
         assert_eq!(&meta[0..4], &DICT_META_MAGIC.to_le_bytes(), "meta starts with the magic");
         assert_eq!(&meta[4..8], &DICT_META_VERSION.to_le_bytes(), "then the version");
         assert_eq!(&meta[8..12], &INLINE_BASE.to_le_bytes(), "then the id partition");
-        assert!(Dict::open_mmap(&dir).is_ok(), "current-format store must open");
+        assert!(Dict::open_mmap(&dir, None).is_ok(), "current-format store must open");
 
         // (b) A store with a MISMATCHED partition (simulating the old INLINE_BASE = 1<<30) must
         //     be rejected — its inline ids would be misread as dictionary ids.
         let mut tampered = meta.clone();
         tampered[8..12].copy_from_slice(&(1u32 << 30).to_le_bytes());
         std::fs::File::create(dir.join("dict-meta.bin")).unwrap().write_all(&tampered).unwrap();
-        let err = Dict::open_mmap(&dir).err().expect("mismatched partition must be rejected");
+        let err = Dict::open_mmap(&dir, None).err().expect("mismatched partition must be rejected");
         assert!(err.to_string().contains("partition mismatch"), "clear rebuild error: {err}");
 
         // (c) A LEGACY header-less file (begins directly with the prefix count) must be rejected.
         let legacy_body = &meta[12..]; // drop magic+version+partition → pre-versioning layout
         std::fs::File::create(dir.join("dict-meta.bin")).unwrap().write_all(legacy_body).unwrap();
-        let err = Dict::open_mmap(&dir).err().expect("legacy header-less file must be rejected");
+        let err = Dict::open_mmap(&dir, None).err().expect("legacy header-less file must be rejected");
         assert!(err.to_string().contains("legacy"), "clear rebuild error: {err}");
 
         std::fs::remove_dir_all(&dir).ok();

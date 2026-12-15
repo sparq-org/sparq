@@ -50,13 +50,13 @@ fn empty_pod() -> PodStore {
 fn graph_len(store: &PodStore, name: &str) -> usize {
     let term = oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(name));
     store
-        .graph
-        .named
+        .graph()
+        .named()
         .iter()
         .find(|(n, _)| *n == term)
         .map(|(_, g)| {
             let pat: sparq_core::store::Pattern = [None, None, None];
-            g.store.scan(&pat).rows.len()
+            g.store().scan(&pat).rows.len()
         })
         .unwrap_or(0)
 }
@@ -186,24 +186,91 @@ fn put_acl_rolls_back_on_reserved_principal() {
     assert_eq!(store.accessible(&sess(ALICE), Mode::Read).len(), 2);
     let prior_acl_len = graph_len(&store, "https://pod.ex/.acl");
 
-    // Now PUT a body naming a RESERVED-encoding agent — materialization REJECTS it.
-    let bad = "<https://pod.ex/.acl#owner> <http://www.w3.org/ns/auth/acl#agent> <urn:sparq:evil> .\n";
+    // A body naming a RESERVED-encoding agent is refused before anything changes.
+    let bad = format!(
+        "{}<https://pod.ex/.acl#owner> <http://www.w3.org/ns/auth/acl#agent> <urn:sparq:evil> .\n",
+        root_acl_read(ALICE)
+    );
     let err = store
-        .put_acl("https://pod.ex/.acl", bad, "ntriples")
-        .expect_err("reserved-encoding principal must be rejected");
-    assert!(err.contains("urn:sparq:") || err.to_lowercase().contains("reserved"), "{err}");
-
-    // Atomic: the PRIOR content and the PRIOR auth view are both intact.
+        .put_acl("https://pod.ex/.acl", &bad, "ntriples")
+        .expect_err("reserved-encoding principal must be refused");
+    assert!(err.contains("may not state"), "{err}");
     assert_eq!(
         graph_len(&store, "https://pod.ex/.acl"),
         prior_acl_len,
-        "the rejected content was rolled back — prior .acl restored"
+        "prior .acl kept"
     );
     assert_eq!(
         store.accessible(&sess(ALICE), Mode::Read).len(),
         2,
-        "alice's prior grant still stands after the failed put (no partial write)"
+        "alice's prior grant still stands after the refused put"
     );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn refused_acl_edits_restore_documents_and_disable_unrebuilt_authorization() {
+    use sparq_solid::{auth_allowance_refusal, default_auth_budget, AuthAllowance};
+    for kind in [AuthAllowance::Deadline, AuthAllowance::InputFacts] {
+        for delete in [false, true] {
+            let mut store = empty_pod();
+            store
+                .put_acl("https://pod.ex/.acl", &root_acl_read(ALICE), "ntriples")
+                .unwrap();
+            assert!(
+                store
+                    .decide(&sess(ALICE), "https://pod.ex/notes/n1", Mode::Read)
+                    .allow
+            );
+            let mut budget = default_auth_budget();
+            match kind {
+                AuthAllowance::Deadline => {
+                    budget.max_materialize_time = Some(std::time::Duration::ZERO)
+                }
+                AuthAllowance::InputFacts => budget.max_input_facts = 0,
+                _ => unreachable!(),
+            }
+            store.set_auth_budget(budget);
+            let result = if delete {
+                store.delete_acl("https://pod.ex/.acl")
+            } else {
+                store.put_acl("https://pod.ex/.acl", &root_acl_read(BOB), "ntriples")
+            };
+            assert_eq!(auth_allowance_refusal(&result.unwrap_err()), Some(kind));
+            let name =
+                oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked("https://pod.ex/.acl"));
+            let restored = store
+                .graph()
+                .named_graph(&name)
+                .expect("the prior ACL is restored");
+            let names =
+                |agent| format!("ASK {{ ?s <http://www.w3.org/ns/auth/acl#agent> <{agent}> }}");
+            assert!(sparq_engine::ask(restored, &names(ALICE)).unwrap());
+            assert!(!sparq_engine::ask(restored, &names(BOB)).unwrap());
+            // Admission refusals preserve the view without rollback. A delete still
+            // rebuilds after removal; its rollback keeps the input-fact cap.
+            for agent in [ALICE, BOB] {
+                assert_eq!(
+                    store
+                        .decide(&sess(agent), "https://pod.ex/notes/n1", Mode::Read)
+                        .allow,
+                    (kind == AuthAllowance::Deadline || !delete) && agent == ALICE
+                );
+            }
+            store.set_auth_budget(default_auth_budget());
+            store.materialize_wac().unwrap();
+            assert!(
+                store
+                    .decide(&sess(ALICE), "https://pod.ex/notes/n1", Mode::Read)
+                    .allow
+            );
+            assert!(
+                !store
+                    .decide(&sess(BOB), "https://pod.ex/notes/n1", Mode::Read)
+                    .allow
+            );
+        }
+    }
 }
 
 // --- input validation ------------------------------------------------------------------

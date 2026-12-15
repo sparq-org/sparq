@@ -104,7 +104,7 @@ impl DiamondProvider {
             indexed.iter().map(|(v, x, y)| (wkt_term(v), *x, *y)).collect();
         let id_universe = id_level.then(|| {
             let ids: FxHashSet<Id> = points.iter().filter_map(|(t, _, _)| graph.id_of(t)).collect();
-            (std::ptr::from_ref(&graph.dict) as usize, Arc::new(ids))
+            (std::ptr::from_ref(graph.dict()) as usize, Arc::new(ids))
         });
         Self {
             points,
@@ -264,6 +264,43 @@ fn differential(
 
 fn subjects(rows: &[Vec<String>]) -> Vec<String> {
     rows.iter().map(|r| r[0].clone()).collect()
+}
+
+#[test]
+fn bnode_string_survives_spatial_filter_compaction() {
+    let graph = Graph::load_str(
+        r#"@prefix geo: <http://www.opengis.net/ont/geosparql#> .
+           <urn:a> <urn:p> "POINT(50 50)"^^geo:wktLiteral .
+           <urn:b> <urn:p> "POINT(5 5)"^^geo:wktLiteral ."#,
+        "turtle",
+    )
+    .unwrap();
+    let text = format!(
+        "SELECT ?s (BNODE('x') AS ?n) WHERE {{
+            {{ ?s <urn:p> ?g FILTER(<urn:record>(?s, BNODE('x'))) }}
+            FILTER(<{SF_WITHIN}>(?g, \"{REGION}\"^^<{WKT}>))
+        }}"
+    );
+    for exact in [false, true] {
+        for ids in [false, true] {
+            let provider = Arc::new(DiamondProvider::new(&graph, INDEXED, exact, ids));
+            let mut reg = diamond_registry(Arc::default());
+            let recorded = Arc::new(std::sync::OnceLock::new());
+            let survivor = recorded.clone();
+            reg.register("urn:record", move |args| {
+                if args[0] == Term::NamedNode(NamedNode::new_unchecked("urn:b")) {
+                    survivor.set(args[1].clone()).unwrap();
+                }
+                Ok(Literal::from(true).into())
+            });
+            let result = with_spatial_index(provider, || {
+                sparq_engine::query_with_functions(&graph, &text, &reg)
+            })
+            .unwrap();
+            assert_eq!(result.len(), 1);
+            assert_eq!(result.rows[0][1].as_ref().unwrap(), recorded.get().unwrap());
+        }
+    }
 }
 
 /// Acceptance (1)+(4): mixed indexed/non-indexed corpus, BOTH predicate orientations,

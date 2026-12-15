@@ -736,7 +736,7 @@ curl http://127.0.0.1:3030/metrics                              # Prometheus tex
 # Admin WAL compaction / vacuum for ERASURE-COMPLETENESS (sq-x32t). POST-only; gated by the
 # WRITE token. Physically purges data removed by DELETE / DROP (incl. orphaned literal VALUES) from the
 # on-disk store so a logical erasure is followed by real erasure. 200 ok; 409 if in-memory
-# (no --persist, nothing to purge); 503 on a transient durable-write error (retryable):
+# (no --persist, nothing to purge); 503 on a durable-write error (check server recovery logs):
 curl -X POST -H 'Authorization: Bearer <TOKEN>' http://127.0.0.1:3030/admin/compact
 
 # Online consistent-snapshot backup + restore (feature `backup`, default OFF). POST-only, WRITE-gated.
@@ -779,7 +779,8 @@ batches** (no race with a concurrent write), preserves the live triple set **exa
 generation published; reads keep flowing throughout). **POST-only**, gated by the **write** token
 (`--auth-token`), like an UPDATE. Responses: `200` ok; `409` if the server is in-memory (no
 `--persist` — there is no on-disk history to purge, so a no-op success would mislead); `503` on a
-transient durable-write error (retryable, writer stays alive). **Offline equivalent:** stop the
+durable-write error. Reads continue from the published snapshot. Check the server logs for
+recovery status; a frozen store refuses further writes until it is reopened. **Offline equivalent:** stop the
 server and run `sparq-cli compact <persist-dir>` (see the `cli` skill). **Honest scope:** this
 scrubs the engine's own on-disk segments + dictionary; it cannot reach bytes already copied off-box
 (filesystem snapshots, COW history, external backups) — those are the operator's responsibility
@@ -816,8 +817,12 @@ to a sibling and swapped in with a **two-rename directory swap** (parent dir fsy
 that an interrupted crash heals deterministically (`Graph::restore_into_durable` reuses the exact WAL
 compaction swap + `recover_compaction` healer). **Fail-closed throughout:** the artifact is imported
 + validated **before** any on-disk change, so a corrupt artifact is `400` with the durable store
-**untouched** and no swap-sibling leftovers; a swap I/O error leaves the OLD store intact and the
-writer alive. `?persist=true` on an **in-memory** server is `409` (no durable dir). **Restore-on-start:**
+**untouched** and no swap-sibling leftovers. A swap I/O error is recovered at once under the
+store's lock: rolled back, the OLD store is intact and the writer appends to it; completed, the
+restore succeeded. Only if neither works is the durable graph frozen (every later update refused
+until a restart re-opens the directory, which heals it to old-or-new); the writer stays alive. A
+store whose parent directory is not writable (no `<dir>.lock` beside it) serves, but its restores
+and compactions are refused: they rename the directory. `?persist=true` on an **in-memory** server is `409` (no durable dir). **Restore-on-start:**
 `--restore <FILE>` / `SPARQ_RESTORE` seeds the in-memory store before binding (bootstrap for
 horizontal-scaling stage-2 + PITR base); with `--persist DIR` it is **refused unless** you add
 **`--restore-persist`** / `SPARQ_RESTORE_PERSIST=1`, which writes the artifact through to `DIR`
@@ -1417,6 +1422,12 @@ surface, `research/sparq-solid-scope.md` §4); this is exactly that missing shel
 - `POST /authz/query` — body `{ "dataset", "session", "mode"?, "query", "view"? }` runs an
   **access-controlled** SPARQL query as the session and returns SPARQL-results JSON; a grant-less
   session sees ZERO rows (empty view), never the whole store.
+  The query uses the server's existing `query_timeout` (`--query-timeout` /
+  `SPARQ_QUERY_TIMEOUT`, default 30 seconds; zero disables it), starting before request
+  parsing, pool admission, view construction, query rewrite, session-view setup, and
+  dataset construction. The blocking task is awaited until that deadline plus the same
+  two-second grace as `/sparql`. Only the deadline is applied here. A timeout returns
+  the same `503` JSON error as `/sparql`, with no partial query results.
   - **ODRL lane** (`odrl-authz` cargo feature, default OFF; sq-lrtc3.1 + sq-3mu76): when the
     request dataset carries ODRL policy rules (`odrl:permission`/`odrl:prohibition`), the handler
     parses them from the UNION of the dataset's graphs and runs the `sparq-solid` bridge
@@ -1424,7 +1435,8 @@ surface, `research/sparq-solid-scope.md` §4); this is exactly that missing shel
     (party = session agent, action = `odrl:read`, target = each rule's target graph, and each
     member the dataset states `odrl:partOf` a target, with that edge as its asset evidence)
     BEFORE the query — an ODRL prohibition beats a static WAC grant through the unchanged
-    `∪ allow ∖ ∪ deny` enforcement. The lane runs on **all three endpoints** (sq-3mu76): the
+    `∪ allow ∖ ∪ deny` enforcement. A failed bridge view write returns `503` and disables
+    that authorization view. The lane runs on **all three endpoints** (sq-3mu76): the
     advisory `/authz/decide` and `/authz/wac-allow` never report an allow `/authz/query` would
     refuse to honour, and their advertisements are **read-scoped** while the lane evidences only
     `odrl:read` — `grantedModes` is masked to the requested mode, `wacAllow` carries at most
@@ -1450,6 +1462,57 @@ deny, never a grant. **Double opt-in**, OFF by default: compiled only with the `
 feature **and** served only when `--solid-authz` / `SPARQ_SOLID_AUTHZ=1` is set (mirrors `shacl` /
 `terse`); with the feature but not the flag, `/authz/*` is `404`. Read-gated by `--auth-token-read`.
 
+Trust count limits apply to the whole parsed block before certification derivation or
+credential admission, including potential derived rules even if an edge would fail verification.
+An over-limit block returns the existing `403` response with `allow: false` and `trustDenied: true`.
+They bound work counts rather than elapsed time; the body-size limit still applies independently.
+Malformed numeric overrides leave defaults unchanged; valid overrides are nonnegative counts.
+
+**Bounded authorization-build pool.** Materialising an authorization view is CPU-bound and its
+size is chosen by untrusted input — the request's own `"dataset"` on the stateless lane, the
+store's control documents on the stateful one. Every lane that builds a view therefore runs on
+ONE bounded blocking pool: the stateless per-request build, stateful per-generation **cache
+misses** (hits use a short cache lookup and claim no slot), the `odrl-authz` lane's store
+build plus policy evaluation and index rebuild under **one claim**, and the
+`solid-authz-trust` lane's **whole pipeline** (trust parsing, effective-rule derivation,
+credential N-Quads parsing, admission, augmented store build and decision) under one claim.
+The stateless build and the stateful miss leader keep the decision, ACL discovery,
+`WAC-Allow` calculation, or query in the same blocking closure under that one permit.
+Other misses await the shared view without a permit. After publication, waiter decisions
+and `WAC-Allow` calculation run inline on the async worker, as cache hits do, without a
+build claim. A completed view is published while the leader retains its permit through
+request completion. Only a completed outcome from the shared read-lock lookup is a warm hit.
+ACL targets are indexed once per view; targets longer than
+`max_resource_iri_bytes` or deeper than `max_resource_path_depth` are omitted. Each
+borrowed ancestor-prefix lookup hashes at most the byte cap; prefixes deeper than the
+indexed targets are skipped. Resolution submits at most `max_resource_path_depth + 1`
+lookup keys in total, bounding the total lookup-key bytes by
+`(max_resource_path_depth + 1) * max_resource_iri_bytes`, including a zero depth cap.
+This counts keys submitted to the hash table. The ancestor walks scan the request resource linearly.
+Request names beyond the view's byte or depth cap are refused before discovery, with
+`AuthAllowance::ResourceIri` and the existing `503` resource-budget response
+(`could not materialise the authorization view`), without an ACL link.
+Cache-hit and published-view waiter queries use a blocking worker so the handler can
+bound their await; they claim no build slot. Every `/authz/query` request holds a permit
+from the existing `max_concurrent` worker semaphore until its blocking work exits,
+shared with streamed read workers. Exhausted worker admission returns the existing
+`429` concurrent-request-limit response. Handler drop, including deadline expiry,
+signals the engine's cooperative cancellation flag, even when `SPARQ_QUERY_TIMEOUT=0`.
+A panicked cached-query worker returns `500` with `query worker panicked`, as `/sparql` does.
+A saturated build pool continues serving completed-view decisions and `WAC-Allow`.
+A stateless or miss-leader query holds its build permit through query completion, so
+other builds can be shed during that interval.
+The permit remains in the blocking task until it finishes, even if the handler is cancelled.
+`SPARQ_SOLID_AUTHZ_BUILD_CONCURRENCY` is clamped to `1..=tokio::sync::Semaphore::MAX_PERMITS`
+(0 becomes 1), and caps the
+builds in flight (default: the CPU count — the work is CPU-bound, so more concurrency than cores
+buys queueing, not throughput) and `SPARQ_SOLID_AUTHZ_BUILD_WAIT_MS` caps the WAIT: a request
+that finds every slot taken waits at most that long and is then **shed** with the same retryable
+`503` a materialisation failure gives, never queued without limit. The existing mappings are
+unchanged — an unparseable dataset is still `400`, a materialisation refusal still `503` — and a
+shed request produces no decision (fail-closed). Saturation warnings emit at most once per
+second, with the count shed since the preceding warning.
+
 **Which pod: `"source"` (`sq-snopa.8`).** Every endpoint takes an optional `"source"` field:
 
 - `"body"` (**default**, and the only mode before sq-snopa.8) — **stateless**: the pod dataset
@@ -1458,10 +1521,31 @@ feature **and** served only when `--solid-authz` / `SPARQ_SOLID_AUTHZ=1` is set 
   carry a `"dataset"` (a body naming both pods is ambiguous → `400`). A pod resource IS a named
   graph of the loaded store, so `"resource"` must be that graph's absolute IRI; relative paths are
   not resolved. The pinned current generation is forked, materialised once, and cached in
-  `AppState` keyed by the **generation number** — so the N3 materialisation is paid once per
-  generation, not once per request, and **an `.acl`/`.acr` write re-materialises automatically**
-  (every commit publishes a new generation, which makes the cached view stale by construction;
-  there is no window in which a revoked grant is still served).
+  `AppState` keyed by **serving lineage, generation and requested view kind** (WAC, ACP or
+  inferred). Concurrent misses for one key share one build; waiters claim no pool slots
+  while awaiting that build.
+  Selecting a new generation or lineage drops superseded slots; restore clears the cache.
+  The three kinds have independent slots. Warm hits use a shared cache read lock and
+  an `Arc` clone; only misses take the write lock and re-check the key. Successful views
+  and deterministic count/size allowance refusals remain cached for that key.
+  `AuthAllowance::Deadline` depends on host load: current waiters receive the refusal,
+  the slot is cleared, and the next request rebuilds the same generation. The native materialization budget
+  `AuthBudget::max_materialize_time` defaults to five seconds (`None` disables it;
+  wasm32 ignores it). Coarse checks cover input assembly and stratum boundaries;
+  expiration is a fail-closed `503`, logged as `max_materialize_time`, with no partial
+  view installed. Library callers recognize `[allowance=deadline]` through
+  `auth_allowance_refusal`; HTTP responses contain no control-document details.
+  Pool shedding, task join failures,
+  panics and other materialization errors are transient and are retried on the next request.
+  A shed returns `503` with `"the authorization build pool is saturated; retry"`;
+  an incomplete or failed build returns the retryable materialization refusal.
+  Incomplete leader tasks evict their own slot and publish `503` to current waiters.
+  Cancelling the initiating handler leaves the pool build running and its outcome still
+  reaches the waiters. **An `.acl`/`.acr` write re-materialises automatically**
+  (every commit publishes a new generation; an in-memory `/admin/restore` replaces the serving
+  lineage even when it restarts at generation zero. Both cache hits and installation check lineage,
+  so a build or waiter from the replaced store receives a fail-closed `503` after restore
+  and cannot install or serve the old view).
 
 The stateful lane is fail-closed on the same terms, and additionally **refuses** (never silently
 un-enforces) two combinations it cannot evaluate faithfully: under `odrl-authz`, a server store
@@ -1504,7 +1588,7 @@ env overrides the default.
 | `--max-subscriptions N` | `SPARQ_MAX_SUBSCRIPTIONS` | `256` | server-wide subs |
 | `--max-subscriptions-per-conn N` | `SPARQ_MAX_SUBSCRIPTIONS_PER_CONN` | `16` | per-socket subs |
 | `--verbose` | — | off | TraceLayer request logging (respects `RUST_LOG`); request URIs **redacted by default** — see "Request-log redaction" |
-| `--log-full-requests` | `SPARQ_LOG_FULL_REQUESTS` | off (redaction ON) | (`sq-toze.34`) OPT OUT of request-log redaction: log the raw request URI (incl. the full `?query=` SPARQL text) verbatim. Inert without `--verbose` — see "Request-log redaction" |
+| `--log-full-requests` | `SPARQ_LOG_FULL_REQUESTS` | off (redaction ON) | (`sq-toze.34`) OPT OUT of log redaction: with `--verbose`, log the raw request URI (incl. the full `?query=` SPARQL text) verbatim; wherever warnings are logged (`--verbose` or `--audit-log`), log error details in full — see "Request-log redaction" |
 | `--auth-token TOKEN` | `SPARQ_AUTH_TOKEN` | off (no auth) | require `Authorization: Bearer TOKEN` on every WRITE (SPARQL Update + GSP PUT/POST/DELETE) → `401` + `WWW-Authenticate: Bearer` otherwise; constant-time compared (QLever's `-a`) |
 | `--auth-token-read` | `SPARQ_AUTH_TOKEN_READ` | off | ALSO gate reads with the same token (only meaningful with a token set) |
 | `--allow-remote` | `SPARQ_ALLOW_REMOTE` | off | opt in to a non-loopback bind; without it a non-loopback `--addr` is **refused** unless the surface is fully authenticated (`--auth-token` AND `--auth-token-read`), with it it warns and proceeds |
@@ -1523,6 +1607,11 @@ env overrides the default.
 | `--shacl-shapes FILE` | `SPARQ_SHACL_SHAPES` | unset | (feature `shacl`) load the guard shapes graph once at startup; required when the guard is on |
 | `--solid-authz` | `SPARQ_SOLID_AUTHZ` | off | (feature `solid-authz`) serve the Solid WAC/ACP authorization endpoints `POST /authz/decide`+`/wac-allow`+`/query` — a fail-closed HTTP shell over `sparq-solid`; POST the pod dataset (or `"source":"server"` for the server's own loaded store, sq-snopa.8) + an already-resolved session, get the decision / `WAC-Allow` value / access-controlled query result; read-only — see "Solid WAC/ACP authorization endpoints" |
 | *(env only — no flag)* | `SPARQ_SOLID_AUTHZ_TRUST` | off | (feature `solid-authz-trust`, implies `solid-authz`) opt-in stateless trust-graph extension to `POST /authz/decide` — a request may carry an additional `"trust"` JSON block containing credentials, a trust policy, and signed certification edges; the server runs the cert-graph closure (`derive_effective_rules`) and the `sparq_trust::admit` gate over them, injects any admitted facts into the pod dataset, then runs the unchanged WAC/ACP decision; double-opt-in: the feature must be compiled AND this flag set AND the request must carry a `"trust"` block — see "Stateless trust-graph decision extension (sq-pfae.17)"; honest scope: anchored-not-proven clear-path only (no ZK/unlinkability claim; sq-qhy4 external audit PENDING) |
+| *(env only — no flag)* | `SPARQ_SOLID_AUTHZ_TRUST_MAX_PAIRS` | `4096` | (feature `solid-authz-trust`) maximum combined signature-verification budget: `certifications + (direct rules + certifications) × presented credentials`; each depth-one certification can add at most one rule. Checked after parsing and before derivation/admission; excess → `403` trust deny, no grant. `0` permits neither certifications nor pairs. |
+| *(env only — no flag)* | `SPARQ_SOLID_AUTHZ_TRUST_MAX_CERTIFICATIONS` | `2048` | (feature `solid-authz-trust`) maximum certification edges per block, checked before any signature verification; excess → `403` trust deny. `0` permits no certifications. |
+| *(env only — no flag)* | `SPARQ_SOLID_AUTHZ_TRUST_MAX_VALIDATION_WORK` | `65536` | (feature `solid-authz-trust`) maximum potential rule/triple validations: `(direct rules + certifications) × sum(credential triple counts)`; checked before derivation/admission because a pair can carry many triples. Excess → `403` trust deny. `0` permits no validation work. |
+| *(env only — no flag)* | `SPARQ_SOLID_AUTHZ_BUILD_CONCURRENCY` | CPU count | (feature `solid-authz`) how many authorization-view BUILDS may run at once on the bounded blocking pool, across every `/authz/*` lane; `0` is read as `1` — see "Bounded authorization-build pool" |
+| *(env only — no flag)* | `SPARQ_SOLID_AUTHZ_BUILD_WAIT_MS` | `2000` | (feature `solid-authz`) how long an `/authz/*` request waits for a free build slot before the fail-closed, retryable `503`; `0` refuses immediately when the pool is saturated — see "Bounded authorization-build pool" |
 | `--brtpf-max-bindings N` | `SPARQ_BRTPF_MAX_BINDINGS` | `1024` (`0`=off) | (feature `brtpf`) **DoS cap on the brTPF binding-set mapping COUNT** — one index scan per mapping, so cost is super-linear in the count, not the bytes → `413` (`sq-r74h`) |
 | `--brtpf-max-values-bytes N` | `SPARQ_BRTPF_MAX_VALUES_BYTES` | `1048576` (`0`=off) | (feature `brtpf`) **DoS cap on the raw brTPF `values` payload BYTES** — bounds the GET query-string carrier that `--max-body-bytes` never sees → `413` (`sq-r74h`) |
 | `--audit-log` | `SPARQ_AUDIT_LOG` | off | (feature `audit-log`) per-query **access audit log** — see "Access audit log" |
@@ -1691,9 +1780,21 @@ sensitive content into operator logs.
 log keeps the URI *path* verbatim but replaces the *query string* with `?<redacted len=N fp=…>`
 — a length signal + a stable, non-reversible FNV-1a fingerprint (the same construction the audit
 log uses). Logs stay correlation-useful (same query → same `fp`) without exposing content.
+For `/tpf`, only `subject`, `predicate`, `object`, `graph`, and `page` names are retained:
+term values and nonnumeric `page` values get placeholders, while nonempty ASCII-digit
+`page` values remain visible. Unknown fields, including their names, are redacted in full.
 **`--log-full-requests`** (env `SPARQ_LOG_FULL_REQUESTS=1`) opts OUT and logs the URI verbatim,
 as the bare TraceLayer did — the deliberate debug escape hatch. Library: `ServerConfig {
 verbose: true, redact_logs: true /* default */, .. }`.
+
+The same switch governs the detail an error withholds from its client when that detail is drawn
+from the request or the data (a parse error quoting the query, a term or a body; an engine
+message quoting data; a refused `SERVICE` host): the warning that records it logs the
+`<redacted len=N fp=…>` placeholder (`sparq_server::redact::placeholder`) unless
+`--log-full-requests` is set, and then the detail in full. The binary logs warnings only with
+`--verbose` (or `--audit-log`); an embedder's own subscriber sees them either way. Operator detail
+(a persist path, an I/O error, a backup or compaction failure) is always logged in full. A short
+detail's fingerprint can be confirmed by guessing it, as a short query's can.
 
 **Default rationale:** enabling `--verbose` for debugging should not silently write
 potentially-sensitive query text to disk / a SIEM; content-logging is the *deliberate* choice.
@@ -1909,6 +2010,38 @@ identities and resource IRIs by design (see the privacy-boundary note above).
   published snapshot, and a recovered write is durable across a restart — covered for a transient
   burst, a permanent jam, AND (sq-bif.14) an INTERLEAVED recover→fail→recover sequence whose final
   durable set is exactly the successful writes (no refused write resurrects).
+- **Durable UPDATE journals include named-graph existence.** One committed frame records
+  inserts, deletes, creates and drops in order. Recovery supports both the previous data-only
+  journal and the current operation format. A failed journal materialization or indeterminate
+  log write freezes the tree; later durable writes are refused until recovery.
+- **Named-graph layout recovery is hardened.** The manifest records stable slot ids and the
+  next allocation id. Creating a graph adds one manifest entry; dropping one removes only that
+  entry. Removing a child from the attached in-memory set does not remove its on-disk manifest
+  entry. Use the durable drop methods to change the persisted set. Public named accessors refuse
+  moving durable children and refuse inserting in-memory children into a directory-backed root.
+  A stale child may be removed from memory without changing the current directories.
+- **Writable opens validate before cleanup.** The complete declared tree, including nested
+  named graphs, must open before undeclared slots are swept. Cleanup preserves separate root
+  stores, unmarked store images and directories containing held locks. Linked `named/`
+  containers are refused before cleanup or a DROP ALL manifest commit. Only a writable opener holding the
+  exclusive store lock cleans undeclared slots. Cleanup failures leave the slot in place and
+  emit a warning naming its path. Read-only opens perform no sweep. A whole-store rewrite
+  (save, compaction or vacuum) produces a fresh layout.
+- **Manifest publication follows the durability barrier.** Child files and directories, the
+  named container, and root files (including numeric, temporal and streamed caches) are synced
+  before publication. Default-only saves and builds sync root files as well. Slot reservation
+  creates a fresh directory, skips occupied ids and reports other errors.
+- **One server per `--persist DIR`.** The server holds `DIR`'s exclusive lock (sparq-core
+  `dir_lock`; `Graph::open_or_create`) for its lifetime: a second server, `sparq-cli compact`, or a
+  read-only `sparq-cli query-mmap` on the same `DIR` fails at once (`WouldBlock`) while it runs.
+  The lock files are `DIR.lock` **beside** `DIR` (taken when it exists or can be created) and
+  `DIR/sparq.lock` inside it. `/admin/restore?persist=true` and `/admin/compact` swap `DIR` under
+  that same lock (`Graph::restore_in_place`, `Graph::vacuum`), and a swap renames `DIR`, so it
+  needs `DIR.lock`: with `--persist` at a volume root on a read-only root filesystem (`/data`,
+  whose `DIR.lock` would go in `/`) the server starts and keeps one writer through the inside
+  lock, but those two endpoints are refused with an error naming the parent; point `--persist`
+  at a subdirectory (`/data/store`) to have both. Never delete either lock file as stale while
+  `DIR` may be in use.
 - **Online backup/restore — opt-in `backup` feature (default OFF).** Build with
   `--features backup` to mount the WRITE-gated, POST-only `/admin/backup` (stream a
   self-describing snapshot artifact of the live store WITHOUT stopping the world) and

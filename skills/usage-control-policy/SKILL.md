@@ -60,9 +60,17 @@ assert_eq!(d.matched_rules.len(), 1);  // the granting permission, for audit
 - **`Policy`** — `permissions: Vec<Rule>`, `prohibitions: Vec<Rule>`, optional `iri`, and `conflict: Option<ConflictStrategy>` (the parsed `odrl:conflict` strategy — see `conflict_admissibility` under static analysis). `Set`/`Offer`/`Agreement` parse identically (subtype affects contracting, not single-node eval).
 - **`Rule`** — `action: Action`, `target`/`assignee`/`assigner: Option<String>`, `constraints: Vec<Constraint>`, `logical_constraints: Vec<LogicalConstraint>`, `duties: Vec<Duty>` (duties on permissions only). The atomic `constraints` and the compound `logical_constraints` are **all** ANDed.
 - **`Action`** — full IRI. `odrl:use` is the ODRL **umbrella** action: a permission for `use` permits any requested action *in the `use` subtree of the [ODRL 2.2 action hierarchy](https://www.w3.org/TR/odrl-vocab/)* — i.e. everything **except** the disjoint ownership-`transfer` subtree (`odrl:sell`/`odrl:give`/`odrl:transfer`). So a `use` permission grants `read`/`write`/`modify`/… but **not** `sell`. All non-`use` actions match by exact IRI. sq-euhr3.
-- **`Constraint`** — atomic `(left: leftOperand-IRI, operator, right: Value)`. The request supplies the *actual* value for `left` in its `context`; the constraint's `right` is the bound.
-- **`LogicalConstraint`** — a compound `odrl:LogicalConstraint`: a `LogicalOperator` (`And`/`Or`/`Xone`) over a set of operand `ConstraintNode`s (each atomic **or** nested compound). sq-a0zef.
+- **`Constraint`** — atomic `(left: leftOperand-IRI, operator, right: Value)`. The request supplies the *actual* value for `left` in its `context`; the constraint's `right` is the bound. Parsed collections may retain text as `Value::SharedIri`, `SharedStr`, `SharedDateTime` or `SharedSet`; these have the same value kind and equality as their owned counterparts. Use `Value::as_str()` to read either representation.
+- **`LogicalConstraint`** — a compound `odrl:LogicalConstraint`: a `LogicalOperator` (`And`/`Or`/`Xone`) over a set of operand `ConstraintNode`s (each atomic **or** nested compound). sq-a0zef. Parsed leaves use `ConstraintNode::SharedAtomic(Arc<Constraint>)`; hand-built leaves may use `Atomic(Constraint)`. Both compare and evaluate by their constraint contents.
 - **`Duty`** — an obligation (`action`) that must be in the request's `discharged_duties` set, or the permission is denied.
+
+The shared variants are a source compatibility change for exhaustive matches on
+`Value` and `ConstraintNode`: handle `SharedIri`, `SharedStr`, `SharedDateTime`,
+`SharedSet` and `SharedAtomic` alongside their owned counterparts. Read text with
+`Value::as_str()` and borrow a shared leaf with `Arc::as_ref()`. Existing owned
+constructors and `Constraint` fields retain their types. Policies retain `Send`
+and `Sync`. `SharedSet` retains shared member groups for mixed collection operands; `Value::as_str()` memoizes their ordered, deduplicated
+text on first access. Accessing that text traverses the represented members. Evaluation tests membership directly across the shared groups without building this text; flat membership uses a shared group index built under the parsing byte ledger. Comparisons and diagnostics stream the represented text without populating that cache.
 
 ## Evaluation semantics (fail-closed)
 
@@ -98,7 +106,7 @@ assert!(evaluate(&policy, &req).allow); // a sub-region of the named region gran
 
 ## Building the request
 
-`Request::new(action_iri)` then chain `.on(target)`, `.by(party)`, `.with(left_operand_iri, Value)` for each context dimension (`dateTime`, `purpose`, `recipient`, `count`, `spatial`, …), `.with_purpose_subsumption(narrower, broader)` / `.with_purpose_taxonomy([(n, b), …])` per asserted subsumption edge (the DPV-purpose taxonomy / spatial region trees, above — one closure for both taxonomic dimensions), `.with_party_membership(party, collection)` / `.with_asset_membership(asset, collection)` (and bulk `…_memberships([…])`) per ODRL collection-membership edge (above), and `.discharge(duty_action_iri)` per discharged duty. `Value` is `Iri` | `Str` | `Num(f64)` | `DateTime(String)`. For purpose specifically, prefer the first-class `.for_purpose(Value)` (sugar over `.with(ODRL_PURPOSE, ..)`; read it back via `req.purpose()`); for the evaluation time prefer `.at(instant)` (sugar over `.with(ODRL_DATETIME, Value::DateTime(..))`; read it back via `req.request_time()`).
+`Request::new(action_iri)` then chain `.on(target)`, `.by(party)`, `.with(left_operand_iri, Value)` for each context dimension (`dateTime`, `purpose`, `recipient`, `count`, `spatial`, …), `.with_purpose_subsumption(narrower, broader)` / `.with_purpose_taxonomy([(n, b), …])` per asserted subsumption edge (the DPV-purpose taxonomy / spatial region trees, above — one closure for both taxonomic dimensions), `.with_party_membership(party, collection)` / `.with_asset_membership(asset, collection)` (and bulk `…_memberships([…])`) per ODRL collection-membership edge (above), and `.discharge(duty_action_iri)` per discharged duty. Construct owned values with `Iri(String)`, `Str(String)`, `Num(f64)` or `DateTime(String)`; parsed values may also use the shared text variants described above. For purpose specifically, prefer the first-class `.for_purpose(Value)` (sugar over `.with(ODRL_PURPOSE, ..)`; read it back via `req.purpose()`); for the evaluation time prefer `.at(instant)` (sugar over `.with(ODRL_DATETIME, Value::DateTime(..))`; read it back via `req.request_time()`).
 
 For the internal `sparq-acbench` corpus, `PersonalDataset`, `ProjectMgmtDataset`, and
 `ConsortiumDataset` export `group_memberships: BTreeMap<String, BTreeSet<String>>`
@@ -183,6 +191,10 @@ A `dateTime` constraint gates a permission/prohibition to a **time window** — 
 
 `odrl:count` limits the **number of times** a permission may be exercised ("read at most 5 times"). Unlike `purpose`/`dateTime`/`recipient` (stateless — a single test against evidence the request carries), a count limit is **stateful**: it lives in a usage counter that persists *across* requests. Behind the off-by-default `count-enforcement` feature on `sparq-policy` (the default build is unchanged — it treats `odrl:count` as the stateless numeric comparison), `evaluate_and_exercise` runs the **real** `evaluate` decision and, on a grant, **atomically consumes** one unit of budget.
 
+Numeric-looking string bounds have the same allowance whether authored as a scalar
+or a singleton collection. Owned and shared string values participate in the same
+minimum when a rule declares several count bounds.
+
 ```rust,ignore
 // cargo: sparq-policy with --features count-enforcement
 use sparq_policy::{evaluate_and_exercise, InMemoryCounterStore, Request};
@@ -241,6 +253,8 @@ match contains(&provider_policy, &request_policy) {
 - **`detect_conflicts(&policy) -> Vec<Conflict>`** — every permission/prohibition pair whose request footprints overlap (a prohibition carves the permission out — deny-overrides). `Conflict { permission_id, prohibition_id, overlap, action, target }`. `overlap` is `Overlap::Certain` **only** when the prohibition names every target and assignee the permission does (unpinned, or the same IRI) AND adds **no** constraint the permission lacks — i.e. every constraint it carries, atomic **or** compound, is *entailed* by the permission's (see the compound-entailment note below) — so the carve-out covers the *whole* permission; otherwise `Overlap::Possible` (the rules *might* overlap but we cannot prove they always do). Only a pair with disjoint concrete actions is omitted: unequal targets or assignees still possibly overlap, because a request's membership evidence can place one party or asset inside another. Conflict is strictly across the permission/prohibition divide — two permissions never conflict.
 - **`contains(outer, inner) -> Containment`** (both `&ValidatedPolicy`) — does `outer` permit everything `inner` permits (refinement / requester-vs-provider containment)? `Containment::NotContained` is backed by a concrete request the comparison builds from an unconstrained, duty-free `inner` permission (its own action, target and assignee, reserved IRIs where it leaves one open, no evidence), which `decide` grants under `inner` and not under `outer`. `Containment::Contains` is claimed **only** when neither side declares an `odrl:PartyCollection` or carries a duty, and every `inner` permission has an `outer` one whose action permits its action, whose target and assignee are open or the same IRIs, and whose every constraint — atomic **or** compound — is *entailed* by the `inner` permission's (see the compound-entailment note below), with no `outer` prohibition on an overlapping action. Everything else is `Containment::Unknown`. An `inner` with no permissions is contained vacuously. `tests/odrl_compare_witness.rs` checks every definite verdict against `decide` over generated policy pairs and sampled requests; `tests/odrl_compare_compound.rs` adds the per-operator rules and a brute-force differential check of every definite verdict over a finite request domain.
 - **`conflict_admissibility(&policy) -> Result<(), String>`** (sq-ihqbl) — the fail-closed guard the bridge runs BEFORE materialising anything, deciding whether a policy's declared `odrl:conflict` conflict-resolution strategy (`Policy.conflict: Option<ConflictStrategy>`, parsed from `odrl:conflict`) is one the engine can faithfully honour. The bridge implements **exactly one** strategy — `odrl:prohibit` (deny-overrides), which is also the operative default when `odrl:conflict` is unset. Any other declared strategy returns `Err(reason)` (a **loud** refusal — see the bridge section) rather than being silently coerced into deny-overrides (an authorization-correctness hazard): `ConflictStrategy::Perm` (`odrl:perm`, permissions override prohibitions — unrepresentable by `∪ allow ∖ ∪ deny`) is **always** refused; `ConflictStrategy::Invalid` (`odrl:invalid`, a conflicting policy is void as a whole) is refused **iff** `detect_conflicts` finds a conflict (else admissible — nothing to void); `ConflictStrategy::Unknown(iri)` (an unrecognised `odrl:conflict` value) is **always** refused. **Honest boundary:** an *unset* `odrl:conflict` defaults to `prohibit`, NOT the ODRL 2.2 spec default of `invalid` — fully honouring `invalid` for every undeclared conflicting policy would refuse the bridge's core deny-overrides use case. This divergence is **deliberate and documented** (decided on issue [#1375](https://github.com/sparq-org/sparq/issues/1375), sq-zjtu1): deny-overrides never authorises what a prohibition forbids, but it is not as strict as `invalid`: a policy with a conflict on one asset still grants an uncontested permission on another, where `invalid` would void the whole policy (declare `odrl:conflict odrl:invalid` for that); see the crate README's ODRL conformance note and the odrl-policy-bridge paper's Limitation #1.
+- **Policy parsing ledger.** Every `parse_policy*` wrapper uses one `sparq_core::meter::Ledger` across index scans, queries, list resolution and constraint assembly. Predicate scans charge their exact range count before opening the range, including pending updates. `default_policy_limits_for(&graph, source_bytes)` supplies the same input-sized limits as the wrappers; use `None` for new calls. Every input uses the parsed graph's summed term bytes for byte sizing; the optional source length is retained for compatibility and does not change the allowance. Explicit metered entry points retain the caller's limits. Atoms are built on demand; malformed or conflicting constraint nodes that no rule reaches are ignored after their field scans, a deliberate difference from the earlier parser. This includes unreached compounds with malformed collection operands: `odrl:and rdf:nil`, a broken list tail, or a rest-only cell. Reached compounds retain their collection refusals. Atoms are shared across compound operand references; folded collection strings share their allocation too. Match both leaf variants when traversing parsed compounds; the shared variants are described with the model above. The policy stays transferable between threads; parser-local caches use `Rc`. See [parsing limits](references/parsing-limits.md) for sizing, examples, calibration and refusal tags.
+
 - **Compound-constraint entailment — `and`/`or`/`xone` in both positions (sq-93rgp).** "Entailed" is a *proof* relation over the runtime semantics above: for **every** request, if every constraint of the narrower rule is `Satisfied`, is every constraint of the broader rule `Satisfied` too? The only atomic fact is **syntactic identity** (the same `leftOperand`/`operator`/`rightOperand` is the same function of the request); a node structurally equal to the goal (node ids ignored — they are never evaluated) proves it; and compounds decompose by combinator, differently depending on whether the compound is a *premise* (narrower side, what must hold) or a *goal* (broader side, what must be proven):
 
   | position | `and` | `or` | `xone` |
@@ -309,7 +323,7 @@ use sparq_policy::Request;
 let req = Request::new("http://www.w3.org/ns/odrl/2/read")
     .on("https://pod.ex/notes/n1").by("https://alice.ex/card#me");
 // On a definite Permit, appends `alice auth:read n1` to the auth view, then reindexes.
-let out = store.materialize_odrl_permission(&policy, &req);
+let out = store.materialize_odrl_permission(&policy, &req)?;
 assert!(out.granted);
 // …now honoured by the unchanged enforcement path:
 assert!(!store.accessible(&Session { agent: Some("https://alice.ex/card#me"), client: None, issuer: None, now: None }, Mode::Read).is_empty());
@@ -339,13 +353,20 @@ A matched ODRL **Prohibition** is materialized as the dual triple — `principal
 // Prohibition side: appends `alice auth:denyWrite n1`, then reindexes.
 let dreq = Request::new("http://www.w3.org/ns/odrl/2/modify")
     .on("https://pod.ex/notes/n1").by("https://alice.ex/card#me");
-let out = store.materialize_odrl_prohibition(&policy, &dreq);
+let out = store.materialize_odrl_prohibition(&policy, &dreq)?;
 assert!(out.prohibited);
 // Both sides of a policy at once (permit grant + matched-prohibition deny):
-let out = store.materialize_odrl_policy(&policy, &req);
+let out = store.materialize_odrl_policy(&policy, &req)?;
 ```
 
 **Deny-overrides:** the deny is honoured by the **existing, unchanged** enforcement — the session layer already computes `∪ allow ∖ ∪ deny` (`AuthIndex::accessible`) and `Mode::from_pred` already parses `auth:deny*`, so a materialized deny **beats any allow grant** for the same principal+target+mode. No new enforcement engine; the bridge only emits the triple. (Within one policy the ODRL evaluator *also* applies deny-overrides upstream, so the permit allow triple is never even emitted when a prohibition carves the request out.)
+
+Bridge materialization functions and `PodStore::materialize_odrl_*` return
+`Result<BridgeOutcome, String>` (the batch method returns `Result<Vec<BridgeOutcome>, String>`).
+`BridgeLedger::refresh` and `PodStore::refresh_odrl_grants` return `Result<usize, String>`;
+`refresh_odrl_grant` returns `Result<(bool, usize), String>`. Propagate these with `?`.
+A storage error disables the store's authorization view until static materialization
+succeeds; semantic policy refusals remain `Ok(BridgeOutcome { refused: true, .. })`.
 
 **Loud refusal of an unimplementable conflict strategy** (sq-ihqbl): the bridge implements only `odrl:conflict odrl:prohibit` (deny-overrides). Every `materialize_*` entry point first runs `sparq_policy::conflict_admissibility(policy)`; a policy declaring a strategy the bridge cannot honour (`odrl:perm`, `odrl:invalid` **with** a detected conflict, or an unknown `odrl:conflict` IRI) materializes **NOTHING** — neither grant nor deny — and the returned `BridgeOutcome` carries `refused = true` plus a `REFUSED (odrl:conflict): …` reason. This is fail-closed and *distinct from a plain deny* (`refused` vs `granted == false`): silently coercing `odrl:perm` into deny-overrides would mis-apply the author's intent. An unset `odrl:conflict` is treated as `prohibit` and is **not** refused (the common case).
 
@@ -366,7 +387,7 @@ let out = store.materialize_odrl_policy(&policy, &req);
   - it is not an `.acl`/`.acr` document or a reserved graph;
   - for `Write` and `Append`, it is not a container (a slash-terminated IRI), not a group document an access-control document references, and its last segment does not read as `.acl`/`.acr` in any case or percent-encoding.
 
-  Attached policies grant data changes, not graph management: a `Write` or `Append` grant applies only in an update made entirely of `INSERT DATA`, `DELETE DATA` and `DELETE`/`INSERT … WHERE` (an `ADD` is one of these). In an update that also has a `CLEAR`, `DROP`, `CREATE`, `LOAD`, `COPY` or `MOVE`, every write needs the static view, and a prohibition still removes it. `decide`, `wac_allow` and `accessible` report a granted `Write` or `Append` as the data-change right it is; to remove a whole resource, ask `decide_removal`, which counts only the static view and the prohibitions (the MCP `resource_delete` tool does).
+  Attached policies grant data changes, not graph management: a `Write` or `Append` grant applies only in an update made entirely of `INSERT DATA`, `DELETE DATA` and `DELETE`/`INSERT … WHERE` (an `ADD` is one of these). In an update that also has a `CLEAR`, `DROP`, `CREATE`, `LOAD`, `COPY` or `MOVE`, every write needs the static view, and a prohibition still removes it. `decide`, `wac_allow` and `accessible` report a granted `Write` or `Append` as the data-change right it is; to remove a whole resource, ask `decide_removal`, which counts only the static view and the prohibitions (the MCP `resource_delete` tool does). Replacing the contents of an existing document (the MCP `resource_put` tool on an existing target) is a data change: a granted `Write` allows it, as it allows `DELETE WHERE { ?s ?p ?o }` followed by `INSERT DATA` on that graph. Creating a document is not, since `resource_put` on a new target authorizes at its container, which a grant never covers.
 
   `Control` is never granted, and a permission never grants a create: `decide_create` applies no grant, a graph that does not exist is never granted, and a container never gets a change mode, so a grant cannot extend to minting a child. Count constraints are not evaluated per request, so a counted permission does not grant here.
 - **Denies.** A mode is removed when an attached prohibition applies, after any grant, so prohibitions beat every allow.
@@ -423,12 +444,12 @@ So deny retraction consults `sparq_policy::prohibition_status`, a three-valued r
 ```rust,ignore
 // alice was bridged a read grant; the policy then WITHDRAWS the permission.
 let (matched, retracted) =
-    store.refresh_odrl_grant(&withdrawn_policy, &req, BridgeKind::Permission);
+    store.refresh_odrl_grant(&withdrawn_policy, &req, BridgeKind::Permission)?;
 // matched == true, retracted == 1 → alice can no longer read (through accessible/query_as).
 
 // A bridged DENY is the dual: retracted only when the Prohibition is DEFINITELY gone.
 let (matched, retracted) =
-    store.refresh_odrl_grant(&withdrawn_prohibition, &write_req, BridgeKind::Prohibition);
+    store.refresh_odrl_grant(&withdrawn_prohibition, &write_req, BridgeKind::Prohibition)?;
 // definite withdrawal → retracted == 1 (deny gone, access restored if an allow exists);
 // ambiguous re-eval (no constraint evidence) → retracted == 0 (deny KEPT, fail-closed).
 ```
@@ -463,38 +484,13 @@ let masked = masked_graph(&contacts, &scope);
 
 *Honest scope:* clear-path authorisation — no cryptographic / privacy / unlinkability guarantee is claimed. Design record: [`research/odrl-pattern-scoped-targets-2026-07.md`](../../research/odrl-pattern-scoped-targets-2026-07.md).
 
-## Conformance — SolidLab ODRL Test Suite — sq-tmsd6
+## Conformance
 
-The evaluator is ratcheted against the MIT-licensed
-[SolidLab ODRL Test Suite](https://github.com/SolidLabResearch/ODRL-Test-Suite)
-(crate-local runner `crates/sparq-policy/tests/odrl_test_suite.rs`). Each of the 68
-self-describing Turtle cases references — by UUID — a policy / request /
-state-of-the-world / *expected compliance report*; the runner loads the policy
-through the real `parse_policy_str`, derives a real `Request`, evaluates it through
-the real `evaluate`, and asserts the decision matches the oracle the expected
-report encodes:
+The [SolidLab conformance runner and invocation](references/conformance.md) exercise the real parse and evaluation paths. The parser differential target also runs the existing policy tests, their generated inputs and fetched conformance policies against the frozen main parser.
 
-| expected rule report | `report:activationState` | expected decision |
-|---|---|---|
-| `report:PermissionReport` | `report:Active` | ALLOW |
-| `report:ProhibitionReport` | `report:Active` | DENY (prohibition fires) |
-| either kind | `report:Inactive` | DENY |
-
-At the pinned suite revision **67/68 pass** (floor `ODRL_SUITE_FLOOR`, may only
-RISE; mirrored in the central conformance scoreboard). The constraint-matching batch
-(sq-euhr3 / sq-k7itg / sq-a0zef) raised the floor from 59 to 67 by
-implementing — through the real `evaluate` path — `odrl:LogicalConstraint`
-(`odrl:and`/`odrl:or`/`odrl:xone`, incl. nesting) compound constraints,
-`odrl:PartyCollection` / `odrl:AssetCollection` membership matching, and the
-`odrl:use` action hierarchy (`use` subsumes its sub-actions but **not** the
-ownership-`transfer` subtree — so a `use` permission is Active for `read`/`write` but
-Inactive for `sell`). The **1** remaining case is a documented **not-implemented**
-divergence — a duty whose discharge state is unknown (`report:NonSet`); sparq is
-fail-closed (a duty must be explicitly discharged) where SolidLab treats a
-not-violated duty as active. It does NOT count as a failure and does NOT gate. Fetch
-with `bash scripts/fetch-odrl-suite.sh` (the data is never committed); the runner
-self-skips cleanly when the fetched dir is absent. Run:
-`cargo test -p sparq-policy --test odrl_test_suite -- --nocapture`.
+After fetching the pinned suite, `bash crates/sparq-policy/earl-report.sh` writes
+`target/earl/sparq-odrl-earl.ttl` and a results table. Reports include unsupported
+cases as failures and measure the documented decision projection.
 
 ## Learn more
 
