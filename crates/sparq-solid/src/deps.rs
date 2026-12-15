@@ -14,8 +14,11 @@
 //!
 //! Outside the index, by construction:
 //! - the container hierarchy (WAC inheritance, ACP member access controls, withheld
-//!   subtrees, the resource enumeration) never leaves an origin, so [`ControlDeps::closure`]
-//!   takes every control document at the origin;
+//!   subtrees, the resource enumeration) never leaves an origin: each walks
+//!   [`parent_iris`](crate::loader::parent_iris), which stops at the authority root. So
+//!   [`ControlDeps::closure`] takes every control document at the origin, and every one that
+//!   governs a resource there (a resource with no path, `https://a.ex`, has its control
+//!   document `https://a.ex.acl` at another origin);
 //! - the trusted creator/owner and credential channels, which are not document content;
 //! - the global residue, which a scoped materializer carries outside every origin's slice
 //!   (design record §3.2, §4): the candidate seeds (`solidx:isCandAgent`, `isCandClient`,
@@ -32,8 +35,8 @@
 //! The tests' `check_closures` checks the whole claim on a WAC and an ACP pod.
 
 use crate::loader::{
-    graph_iri, graph_triples, group_doc_of, iri_origin, reads_as_control, referenced_group_docs,
-    System, ACL_SUFFIX, ACR_SUFFIX,
+    control_target, graph_iri, graph_triples, group_doc_of, iri_origin, reads_as_control,
+    referenced_group_docs, System, ACL_SUFFIX, ACR_SUFFIX,
 };
 use oxrdf::Term;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -109,12 +112,13 @@ impl ControlDeps {
     }
 
     /// `closure(O)` of the design record: the documents `origin`'s slice of the auth view can
-    /// depend on, being every stored control document at `origin` and everything each depends
-    /// on. A write to a document also changes its own origin's slice, in here or not.
+    /// depend on, being every stored control document at `origin` or governing a resource at
+    /// `origin`, and everything each depends on. A write to a document also changes its own
+    /// origin's slice, in here or not.
     pub(crate) fn closure(&self, origin: &str) -> FxHashSet<&str> {
         self.forward
             .iter()
-            .filter(|(d, _)| iri_origin(d) == origin)
+            .filter(|(d, _)| iri_origin(d) == origin || iri_origin(control_target(d)) == origin)
             .flat_map(|(d, on)| std::iter::once(d).chain(on))
             .map(String::as_str)
             .collect()
@@ -246,6 +250,44 @@ mod tests {
         assert!(!wac.forward.contains_key("https://p.ex/.acr"));
     }
 
+    /// Documents that name each other, or themselves, each depend on the others and never on
+    /// themselves, and the build terminates.
+    #[test]
+    fn a_reference_cycle_terminates_and_excludes_each_document_from_its_own_set() {
+        let nq = format!(
+            "<https://a.ex/.acr#c> <{ACP}apply> <https://b.ex/.acr#p> <https://a.ex/.acr> .\n\
+             <https://a.ex/.acr#c> <{ACP}apply> <https://a.ex/.acr#p> <https://a.ex/.acr> .\n\
+             <https://b.ex/.acr#c> <{ACP}apply> <https://c.ex/.acr#p> <https://b.ex/.acr> .\n\
+             <https://c.ex/.acr#c> <{ACP}apply> <https://a.ex/.acr#p> <https://c.ex/.acr> .\n"
+        );
+        let d = deps(&nq, System::Acp);
+        let (a, b, c) = (
+            "https://a.ex/.acr",
+            "https://b.ex/.acr",
+            "https://c.ex/.acr",
+        );
+        for (doc, others) in [(a, [b, c]), (b, [a, c]), (c, [a, b])] {
+            assert_eq!(d.forward[doc], set(&others), "{doc}");
+            assert_eq!(d.reverse[doc], set(&others), "{doc}");
+        }
+    }
+
+    /// A control document whose resource has no path sits at another origin than the resource,
+    /// and the resource's origin's closure takes it.
+    #[test]
+    fn the_closure_takes_the_control_document_of_a_resource_with_no_path() {
+        let nq = format!(
+            "<https://q.ex.acr#c> <{ACP}apply> <https://p.ex/.acr#p> <https://q.ex.acr> .\n"
+        );
+        let d = deps(&nq, System::Acp);
+        let closure: BTreeSet<&str> = d.closure("https://q.ex").into_iter().collect();
+        assert_eq!(
+            closure,
+            BTreeSet::from(["https://p.ex/.acr", "https://q.ex.acr"])
+        );
+        assert!(d.closure("https://q.ex.acr").contains("https://q.ex.acr"));
+    }
+
     const ALICE: &str = "https://alice.ex/me";
     const MALLORY: &str = "https://mallory.ex/me";
 
@@ -272,8 +314,10 @@ mod tests {
             auth("https://b.ex/.acl", "r", &agent(ALICE), "https://b.ex/", &["Read"]),
             auth("https://g.ex/.acl", "o", &agent("https://carol.ex/me"), "https://g.ex/", &["Read"]),
             auth("https://c.ex/.acl", "r", &group("https://h.ex/team#t"), "https://c.ex/", &["Read"]),
+            // A resource with no path, governed from another origin's name.
+            auth("https://q.ex.acl", "r", &agent(ALICE), "https://q.ex", &["Read"]),
             format!("<https://g.ex/team#t> <{VCARD}hasMember> <https://bob.ex/me> <https://g.ex/team> .\n"),
-            resources(&["https://a.ex/doc", "https://b.ex/doc", "https://c.ex/doc"]),
+            resources(&["https://a.ex/doc", "https://b.ex/doc", "https://c.ex/doc", "https://q.ex"]),
         ]
         .concat()
     }
@@ -436,12 +480,48 @@ mod tests {
             "https://x.ex/.acr#pol",
             c,
         );
+        // Control documents that apply p's policy: one above every authority root, one over an
+        // opaque name with a slash, and the own document of a resource below that name.
+        for d in ["https:/.acr", "urn:x/.acr"] {
+            nq += &q(d, &format!("{ACP}accessControl"), &format!("{d}#c"), d);
+            nq += &q(
+                &format!("{d}#c"),
+                &format!("{ACP}apply"),
+                "https://p.ex/.acr#pol",
+                d,
+            );
+        }
+        // An own policy for a resource with no path, and for one under the opaque name.
+        for d in ["https://q.ex?v.acr", "urn:x/y.acr"] {
+            nq += &q(d, &format!("{ACP}accessControl"), &format!("{d}#c"), d);
+            nq += &q(
+                &format!("{d}#c"),
+                &format!("{ACP}apply"),
+                &format!("{d}#pol"),
+                d,
+            );
+            nq += &q(
+                &format!("{d}#pol"),
+                &format!("{ACP}allow"),
+                &format!("{ACL}Read"),
+                d,
+            );
+            nq += &q(
+                &format!("{d}#pol"),
+                &format!("{ACP}allOf"),
+                &format!("{d}#m"),
+                d,
+            );
+            nq += &q(&format!("{d}#m"), &format!("{ACP}agent"), ALICE, d);
+        }
         nq + &resources(&[
             "https://a.ex/doc",
             "https://p.ex/doc",
             "https://m.ex/doc",
             "https://b.ex/doc",
             "https://c.ex/doc",
+            "https://q.ex?v",
+            "urn:x/y",
         ])
     }
 
@@ -653,13 +733,7 @@ mod tests {
             }
         }
         let (mut reads, mut carries) = (0, 0);
-        for text in [
-            include_str!("../rules/common.n3"),
-            include_str!("../rules/wac.n3"),
-            include_str!("../rules/acp-a.n3"),
-            include_str!("../rules/acp-b.n3"),
-            include_str!("../rules/acp-c.n3"),
-        ] {
+        for text in crate::materialize::RULE_SOURCES {
             let parsed = sparq_reason::n3::parser::parse(text).expect("rules parse");
             assert!(
                 parsed.backward_rules.is_empty(),
