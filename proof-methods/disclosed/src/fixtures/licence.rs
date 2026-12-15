@@ -32,6 +32,8 @@ pub const NAME: &str = "Alex Example";
 /// test is true.
 pub const BIRTH_DATE: &str = "1990-04-12";
 
+const NUMBER: &str = "EXAMP904120AB9";
+const VALID_FROM: &str = "2026-01-01T00:00:00Z";
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 const CRED: &str = "https://www.w3.org/2018/credentials#";
 const LIC: &str = "https://licensing.example/vocab#";
@@ -143,7 +145,7 @@ pub fn document(variant: Variant) -> String {
         line(
             SUBJECT,
             &format!("{LIC}licenceNumber"),
-            "\"EXAMP904120AB9\"",
+            &format!("\"{NUMBER}\""),
         ),
         line(
             CREDENTIAL,
@@ -160,7 +162,7 @@ pub fn document(variant: Variant) -> String {
         line(
             CREDENTIAL,
             &format!("{CRED}validFrom"),
-            &typed("2026-01-01T00:00:00Z", "dateTime"),
+            &typed(VALID_FROM, "dateTime"),
         ),
     ];
     if variant == Variant::AgeFlag {
@@ -199,4 +201,22 @@ pub fn request(query: &str, authority: DatasetAuthority, nonce: [u8; 32]) -> Req
         policy: policy(),
         nonce,
     }
+}
+
+/// The base licence in VC v2 JSON-LD, with absolute IRIs for extension terms.
+pub fn payload() -> String {
+    serde_json::json!({
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "id": CREDENTIAL,
+        "type": ["VerifiableCredential", format!("{LIC}DrivingLicence")],
+        "validFrom": VALID_FROM,
+        "issuer": ISSUER,
+        "credentialSubject": {
+            "id": SUBJECT,
+            "name": NAME,
+            (format!("{SCHEMA}birthDate")): {"@value": BIRTH_DATE, "@type": format!("{XSD}date")},
+            (format!("{LIC}licenceNumber")): NUMBER,
+        }
+    })
+    .to_string()
 }

@@ -139,11 +139,18 @@ boundary. Source generation, interpreter checks, circuit execution and proof
 verification have separate evidence requirements.
 Open verification uses `Compiler::verify_with_issuer_decision` in Rust. The separate V5
 zkVM host supports listed keys and `authenticated_rdf::OpenIssuerRequest` only.
-For hidden `ecdsa-rdfc-2019` use `Cryptosuite::EcdsaRdfc2019` and a compressed
+For hidden or revealed `ecdsa-rdfc-2019` use `Cryptosuite::EcdsaRdfc2019` and a compressed
 P-256 SEC1 byte vector in `AuthorizedKey.public_key`. Ed25519 uses a 32-byte
 vector. For `mldsa44-rdfc-2024`, select `Cryptosuite::Mldsa44Rdfc2024` and
 pin the 1312 raw public key bytes. Hidden mode verifies the raw signature
 inside the guest. The V5 journal binds the suite identifier.
+
+For hidden mode with `Cryptosuite::VcJwtEs256`, pin a compressed P-256 key
+and call `authenticated_rdf::verify_vc_jwt(compact, &policy)`. For
+`EcdsaSd2023` and `Bbs2023` keep the issuer's base proofs in the witness.
+Use the host's `authenticated_rdf::session_limit(suite)` for the matching
+execution budget. The [answer adapters](../zk-answers/SKILL.md) derive public evidence for
+`evaluate_disclosed`. ECDSA SD supports positive ASK witnesses only.
 
 The [V5 model](references/authenticated-rdf-model.md) exposes
 `authenticated_rdf::check_rdf_sizes` for standard frame bounds and `RDFC_LIMITS`

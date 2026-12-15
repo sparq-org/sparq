@@ -1,11 +1,11 @@
 // Issuer-authenticated RDF relation V5; zkp-14.5 runs it in a separate guest.
 //! Issuer-authenticated bounded RDF queries over W3C `eddsa-rdfc-2022`, P-256 `ecdsa-rdfc-2019`,
-//! `mldsa44-rdfc-2024` and `eddsa-sha256-merkle-2026` credentials.
+//! ES256 `vc+jwt`, `ecdsa-sd-2023`, `bbs-2023`, `mldsa44-rdfc-2024` and
+//! `eddsa-sha256-merkle-2026` credentials.
 //!
 //! This is relation version 5. Source for a separately pinned optional guest
 //! (methods feature `authenticated-rdf`) runs this relation unchanged behind a
-//! low-level host API (host feature `authenticated-rdf`). At the current
-//! checkpoint that guest is unbuilt and unexecuted, and no receipt is recorded.
+//! low-level host API (host feature `authenticated-rdf`).
 //! It makes no conformance or performance claim. It is not a complete Data
 //! Integrity processor and is not externally audited.
 //!
@@ -14,10 +14,14 @@
 //! A verifier-owned [`Request`] binds a V3 query, V3 evaluation policy, dataset
 //! authority and nonce plus a bounded [`AuthorizedKey`] table and the fixed
 //! [`Cryptosuite`] and [`Mapping`] profile. The private [`Witness`] holds only 1–4
-//! signed credentials (document N-Quads, proof-configuration N-Quads, raw suite signature
-//! bytes) and a salt. There is no separately supplied query dataset.
+//! signed credentials and a salt. There is no separately supplied query dataset.
+//! For compact JWS the relation verifies the original protected and payload segments
+//! under the pinned `kid` before expanding the payload with the bundled VC v2 context.
+//! For the two selective suites it checks the base proof on private input and a
+//! derived proof on public input. ECDSA-SD allows only positive ASK witnesses
+//! because the optional statement count is unsigned.
 //!
-//! For each credential, [`evaluate`] and [`dataset_commitment`]:
+//! For RDFC inputs [`evaluate`] and [`dataset_commitment`] perform these steps.
 //!
 //! 1. enforce byte and statement bounds before any parsing;
 //! 2. parse both inputs, admitting only the default graph and rejecting triple
@@ -62,7 +66,7 @@
 //! [`SignatureMode::Hidden`] (the default) keeps signatures, signed messages and
 //! the key-to-credential mapping private: the proof shows a valid signature from a
 //! table key on every credential. [`SignatureMode::Revealed`] moves only the
-//! Ed25519 or ML-DSA-44 check out of the proof. The witness then carries no signatures, and the
+//! Ed25519, P-256 RDFC or ML-DSA-44 check out of the proof. The witness then carries no signatures, and the
 //! journal lists one [`SignedMessage`] per credential, in that credential order:
 //! the verification method and the exact 64 signed bytes derived in-proof from
 //! the canonical inputs that were mapped into the queried dataset. The verifier
@@ -98,8 +102,11 @@
 
 #[path = "../../../../crates/sparq-vc/src/ecdsa.rs"]
 mod ecdsa;
+mod jwt;
 #[path = "../../../../crates/sparq-vc/src/mldsa.rs"]
 mod mldsa;
+pub mod sd;
+pub use jwt::verify_vc_jwt;
 
 use crate::merkle_suite as merkle;
 use crate::{DatasetAuthority, ProofContract, Rejected, v3};
@@ -135,19 +142,21 @@ pub const MAX_TOTAL_QUADS: usize = 256;
 // Accommodate the FPWD did:key, including a repeated Multikey fragment.
 const MLDSA_IRI_BYTES: usize = 4096;
 const MLDSA_CONFIG_BYTES: usize = 8192;
+/// Upper bound on one tagged proof with a signature per statement and label map.
+pub const MAX_SD_PROOF_BYTES: usize = 16_384;
 /// Raw byte ceiling of the V5 guest's serialized witness, checked before decoding.
 ///
 /// The pinned SDK encoding packs each string into words behind a length word and
 /// spends one word per `u8` element of a key, signature, anchor, nonce or salt.
 /// The terms cover the V3 query, all credential source bytes, a full table (two
-/// IRIs and a length word plus an ML-DSA-44 key per entry) and four ML-DSA-44 signatures. The fixed margin
+/// IRIs and a length word plus an ML-DSA-44 key per entry) and four maximal selective proofs. The fixed margin
 /// covers lengths, enum tags, V3 policy scalars, anchor, nonce, salt and padding.
 /// No valid V5 witness reaches this bound. The V5 guest image embeds it, so
 /// changing it changes that image ID; the exact guest never compiles it.
 pub const MAX_WITNESS_BYTES: usize = crate::MAX_QUERY_BYTES
     + MAX_TOTAL_BYTES
     + MAX_AUTHORIZED_KEYS * (2 * MLDSA_IRI_BYTES + (1 + mldsa::KEY_BYTES) * 4)
-    + MAX_CREDENTIALS * mldsa::SIGNATURE_BYTES * 4
+    + MAX_CREDENTIALS * MAX_SD_PROOF_BYTES * 4
     + 4_096;
 
 // Per-input RDFC-1.0 limits. Input and output allow re-serialization escapes and
@@ -186,10 +195,16 @@ pub enum Cryptosuite {
     /// `eddsa-sha256-merkle-2026`: strict Ed25519 over a salted SHA-256 Merkle root
     /// of the document quads; see [`crate::merkle_suite`].
     EddsaSha256Merkle2026,
-    /// W3C P-256/SHA-256 with a compressed SEC1 issuer key, hidden mode only.
+    /// W3C P-256/SHA-256 with a compressed SEC1 issuer key.
     EcdsaRdfc2019,
     /// W3C FPWD ML-DSA-44 with SHA-256 and the empty FIPS 204 context.
     Mldsa44Rdfc2024,
+    /// Compact application/vc+jwt, with an ES256 issuer key.
+    VcJwtEs256,
+    /// P-256 selective disclosure with a proof-scoped key.
+    EcdsaSd2023,
+    /// Baseline BBS over BLS12-381 and SHA-256.
+    Bbs2023,
 }
 
 /// Whether issuer signatures are verified inside the proof or by the verifier.
@@ -230,7 +245,7 @@ pub struct AuthorizedKey {
     pub issuer: String,
     /// Absolute IRI the proof configuration must name; unique within a table.
     pub verification_method: String,
-    /// 32 Ed25519, 1312 ML-DSA-44 or 33 compressed SEC1 P-256 bytes, selected by policy.
+    /// Policy selects 32 Ed25519, 1312 ML-DSA-44, 96 BBS or 33 compressed P-256 bytes.
     pub public_key: Vec<u8>,
 }
 
@@ -292,11 +307,11 @@ pub struct Request {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignedCredential {
-    /// N-Quads of the unsecured document; canonicalized before hashing.
+    /// Unsecured document N-Quads, or the exact encoded JWS payload segment.
     pub document: String,
-    /// N-Quads of the proof configuration, without `proofValue`.
+    /// Proof configuration N-Quads, or the exact encoded JWS protected segment.
     pub proof_config: String,
-    /// The raw bytes decoded from `proofValue`: the ML-DSA-44, Ed25519 or P-256 signature,
+    /// Raw JWS signature, tagged CBOR for selective suites, or the ML-DSA-44, Ed25519 or P-256 signature,
     /// followed for the Merkle suite by its 32-byte tree salt. In
     /// [`SignatureMode::Revealed`] the signature is omitted (the verifier receives
     /// it instead), leaving only the salt, if any.
@@ -372,6 +387,9 @@ pub struct SignedMessage {
 impl Cryptosuite {
     fn profile(self) -> &'static str {
         match self {
+            Self::VcJwtEs256 => "vc+jwt:ES256:vc-v2:offline:v1",
+            Self::EcdsaSd2023 => "ecdsa-sd-2023:p256:issuer:v1",
+            Self::Bbs2023 => "bbs-2023:baseline:sha-256:issuer:v1",
             Self::Mldsa44Rdfc2024 => "mldsa44-rdfc-2024:rdfc-1.0:sha-256:ml-dsa-44:assertionMethod",
             Self::EcdsaRdfc2019 => "ecdsa-rdfc-2019:rdfc-1.0:sha-256:p256:assertionMethod",
             Self::EddsaRdfc2022 => "eddsa-rdfc-2022:rdfc-1.0:sha-256:ed25519-strict:assertionMethod",
@@ -385,6 +403,9 @@ impl Cryptosuite {
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
+            Self::VcJwtEs256 => "ES256",
+            Self::EcdsaSd2023 => "ecdsa-sd-2023",
+            Self::Bbs2023 => "bbs-2023",
             Self::Mldsa44Rdfc2024 => mldsa::SUITE,
             Self::EcdsaRdfc2019 => "ecdsa-rdfc-2019",
             Self::EddsaRdfc2022 => EDDSA_RDFC_2022,
@@ -412,21 +433,26 @@ impl Cryptosuite {
     pub const fn key_bytes(self) -> usize {
         match self {
             Self::Mldsa44Rdfc2024 => mldsa::KEY_BYTES,
-            Self::EcdsaRdfc2019 => 33,
+            Self::EcdsaRdfc2019 | Self::EcdsaSd2023 | Self::VcJwtEs256 => 33,
+            Self::Bbs2023 => 96,
             Self::EddsaRdfc2022 | Self::EddsaSha256Merkle2026 => 32,
         }
     }
 
-    /// Exact witness `signature` bytes: the issuer signature in hidden mode
+    /// Maximum witness `signature` bytes. The issuer signature in hidden mode
     /// (none in revealed mode), then the 32-byte tree salt for the Merkle suite.
-    fn witness_bytes(self, mode: SignatureMode) -> usize {
+    pub fn witness_bytes(self, mode: SignatureMode) -> usize {
         let signature = match (mode, self) {
             (SignatureMode::Revealed, _) => 0,
             (_, Self::Mldsa44Rdfc2024) => mldsa::SIGNATURE_BYTES,
             _ => 64,
         };
         match self {
-            Self::EddsaRdfc2022 | Self::EcdsaRdfc2019 | Self::Mldsa44Rdfc2024 => signature,
+            Self::EcdsaSd2023 | Self::Bbs2023 => MAX_SD_PROOF_BYTES,
+            Self::EddsaRdfc2022
+            | Self::EcdsaRdfc2019
+            | Self::Mldsa44Rdfc2024
+            | Self::VcJwtEs256 => signature,
             Self::EddsaSha256Merkle2026 => signature + merkle::SALT_BYTES,
         }
     }
@@ -445,11 +471,13 @@ enum IssuerKey<'a> {
     MlDsa44(&'a [u8]),
     Ed25519(VerifyingKey),
     P256(p256::ecdsa::VerifyingKey),
+    Bbs(sparq_zkrdf::bbs::PublicKey),
 }
 
 impl IssuerKey<'_> {
     fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), Rejected> {
         match self {
+            Self::Bbs(_) => Err(Rejected("BBS requires statement verification")),
             Self::MlDsa44(key) => mldsa::verify(key, message, signature)
                 .then_some(())
                 .ok_or(Rejected("ML-DSA-44 signature verification failed")),
@@ -469,8 +497,13 @@ type Entry<'a> = (&'a AuthorizedKey, IssuerKey<'a>);
 
 fn checked_table(policy: &Policy) -> Result<Vec<Entry<'_>>, Rejected> {
     let keys = &policy.authorization;
-    if policy.cryptosuite == Cryptosuite::EcdsaRdfc2019 && policy.signature_mode != SignatureMode::Hidden {
-        return Err(Rejected("P-256 requires hidden signature mode"));
+    if policy.signature_mode == SignatureMode::Revealed
+        && matches!(
+            policy.cryptosuite,
+            Cryptosuite::VcJwtEs256 | Cryptosuite::EcdsaSd2023 | Cryptosuite::Bbs2023
+        )
+    {
+        return Err(Rejected("suite has no detached signature mode"));
     }
     if keys.is_empty() || keys.len() > MAX_AUTHORIZED_KEYS {
         return Err(Rejected("authorization table must hold 1 to 16 keys"));
@@ -489,12 +522,18 @@ fn checked_table(policy: &Policy) -> Result<Vec<Entry<'_>>, Rejected> {
                 }
                 IssuerKey::MlDsa44(&entry.public_key)
             }
-            Cryptosuite::EcdsaRdfc2019 => IssuerKey::P256(
-                ecdsa::compressed_p256_key(&entry.public_key)
-                    .map_err(|_| Rejected("P-256 key must be compressed SEC1"))?,
-            ),
+            Cryptosuite::Bbs2023 => IssuerKey::Bbs(sd::public(&entry.public_key)?),
+            Cryptosuite::EcdsaRdfc2019 | Cryptosuite::EcdsaSd2023 | Cryptosuite::VcJwtEs256 => {
+                IssuerKey::P256(
+                    ecdsa::compressed_p256_key(&entry.public_key)
+                        .map_err(|_| Rejected("P-256 key must be compressed SEC1"))?,
+                )
+            }
             Cryptosuite::EddsaRdfc2022 | Cryptosuite::EddsaSha256Merkle2026 => {
-                let bytes = entry.public_key.as_slice().try_into()
+                let bytes = entry
+                    .public_key
+                    .as_slice()
+                    .try_into()
                     .map_err(|_| Rejected("Ed25519 key must be 32 bytes"))?;
                 let key = VerifyingKey::from_bytes(bytes)
                     .map_err(|_| Rejected("authorized key is not a valid Ed25519 point"))?;
@@ -550,6 +589,15 @@ fn policy_digest(policy: &Policy, table: &[Entry<'_>]) -> Result<[u8; 32], Rejec
     ] {
         hash.update((bound as u64).to_le_bytes());
     }
+    if matches!(
+        policy.cryptosuite,
+        Cryptosuite::EcdsaSd2023 | Cryptosuite::Bbs2023
+    ) {
+        hash.update((MAX_SD_PROOF_BYTES as u64).to_le_bytes());
+    }
+    if policy.cryptosuite == Cryptosuite::VcJwtEs256 {
+        frame(&mut hash, &Sha256::digest(jwt::V2));
+    }
     frame(&mut hash, &evaluation);
     hash.update((table.len() as u32).to_le_bytes());
     for (entry, _) in table {
@@ -582,6 +630,9 @@ pub fn validate_request(request: &Request) -> Result<(), Rejected> {
         return Err(Rejected("unsupported authenticated RDF version"));
     }
     v3::validate_request(&inner_request(request))?;
+    if request.policy.cryptosuite == Cryptosuite::EcdsaSd2023 {
+        sd::check_query(&request.query)?;
+    }
     checked_table(&request.policy).map(drop)
 }
 
@@ -621,7 +672,29 @@ pub fn request_digest(request: &Request) -> Result<[u8; 32], Rejected> {
 /// violations, malformed or unsupported RDF or proof options, unauthorized
 /// methods or issuers, failed signatures and duplicate canonical documents.
 pub fn dataset_commitment(dataset: &PrivateCredentials, policy: &Policy) -> Result<[u8; 32], Rejected> {
-    authenticate(dataset, policy, &mut |_| {}).map(|authenticated| authenticated.commitment)
+    authenticate(dataset, policy, None, &mut |_| {}).map(|authenticated| authenticated.commitment)
+}
+
+/// Authenticate public evidence and return exactly the graphs used by V5,
+/// in credential order. Selective suites require derived proofs here.
+pub fn disclosed_documents(
+    dataset: &PrivateCredentials,
+    policy: &Policy,
+    nonce: &[u8; 32],
+) -> Result<([u8; 32], Vec<Vec<Quad>>), Rejected> {
+    if policy.signature_mode != SignatureMode::Hidden {
+        return Err(Rejected("disclosure requires attached proofs"));
+    }
+    let result = authenticate(dataset, policy, Some(nonce), &mut |_| {})?;
+    Ok((result.commitment, result.documents))
+}
+
+/// Re-evaluate public credentials. Never admit private base proofs as evidence.
+pub fn evaluate_disclosed(witness: &Witness) -> Result<Journal, Rejected> {
+    if witness.request.policy.signature_mode != SignatureMode::Hidden {
+        return Err(Rejected("disclosure requires attached proofs"));
+    }
+    evaluate_inner(witness, Some(&witness.request.nonce), &mut |_| {})
 }
 
 /// Authenticates the credentials and evaluates the V3 query on their mapped union.
@@ -645,7 +718,7 @@ pub enum Phase {
     /// One document: RDFC-1.0 and SHA-256 for `eddsa-rdfc-2022`, or leaves, root
     /// and signed message for the Merkle suite, then the issuer check.
     Document,
-    /// One in-proof Ed25519 verification (hidden mode only).
+    /// One issuer proof verification (hidden mode only).
     Signature,
     /// Sorting, the dataset commitment and the scoped union.
     Mapping,
@@ -662,9 +735,17 @@ pub enum Phase {
 /// # Errors
 /// As [`evaluate`].
 pub fn evaluate_observed(witness: &Witness, observe: &mut dyn FnMut(Phase)) -> Result<Journal, Rejected> {
+    evaluate_inner(witness, None, observe)
+}
+
+fn evaluate_inner(
+    witness: &Witness,
+    disclosure: Option<&[u8; 32]>,
+    observe: &mut dyn FnMut(Phase),
+) -> Result<Journal, Rejected> {
     let request = &witness.request;
     validate_request(request)?;
-    let authenticated = authenticate(&witness.dataset, &request.policy, observe)?;
+    let authenticated = authenticate(&witness.dataset, &request.policy, disclosure, observe)?;
     let provenance = match &request.authority {
         DatasetAuthority::VerifierAgreed { commitment } if *commitment == authenticated.commitment => {
             Provenance::VerifierAgreedAuthenticated
@@ -687,6 +768,7 @@ pub fn evaluate_observed(witness: &Witness, observe: &mut dyn FnMut(Phase)) -> R
     if inner.version != v3::VERSION || inner.provenance != crate::Provenance::HolderDeclaredOnly {
         return Err(Rejected("internal V3 provenance mismatch"));
     }
+    check_coverage(request, &inner.result)?;
     observe(Phase::Query);
     let journal = Journal {
         version: VERSION,
@@ -699,6 +781,15 @@ pub fn evaluate_observed(witness: &Witness, observe: &mut dyn FnMut(Phase)) -> R
     };
     observe(Phase::Journal);
     Ok(journal)
+}
+
+fn check_coverage(request: &Request, result: &v3::CanonicalResult) -> Result<(), Rejected> {
+    if request.policy.cryptosuite == Cryptosuite::EcdsaSd2023
+        && result != &v3::CanonicalResult::Ask(true)
+    {
+        return Err(Rejected("ecdsa-sd-2023 requires a true ASK"));
+    }
+    Ok(())
 }
 
 /// Checks request and authority binding after cryptographic receipt verification.
@@ -717,6 +808,7 @@ pub fn bind_journal(journal: &Journal, expected: &Request) -> Result<(), Rejecte
     {
         return Err(Rejected("authenticated journal request mismatch"));
     }
+    check_coverage(expected, &journal.result)?;
     let revealed = expected.policy.signature_mode == SignatureMode::Revealed;
     if revealed == journal.signed_messages.is_empty() {
         return Err(Rejected("authenticated journal signature mode mismatch"));
@@ -774,6 +866,7 @@ fn lookup<'t>(table: &'t [Entry<'_>], method: &str) -> Result<&'t Entry<'t>, Rej
 }
 
 struct Authenticated {
+    documents: Vec<Vec<Quad>>,
     commitment: [u8; 32],
     nquads: String,
     named_graphs: Vec<String>,
@@ -795,6 +888,7 @@ struct Verified {
 fn authenticate(
     dataset: &PrivateCredentials,
     policy: &Policy,
+    disclosure: Option<&[u8; 32]>,
     observe: &mut dyn FnMut(Phase),
 ) -> Result<Authenticated, Rejected> {
     // Same V3 program ceilings as `validate_request`, before any source work.
@@ -804,13 +898,29 @@ fn authenticate(
     if dataset.salt == [0; 32] {
         return Err(Rejected("authenticated dataset blinding rejected"));
     }
-    admit_sizes(&dataset.credentials, policy.cryptosuite, policy.signature_mode)?;
+    admit_sizes(
+        &dataset.credentials,
+        policy.cryptosuite,
+        policy.signature_mode,
+    )?;
     observe(Phase::Request);
     let mut verified = dataset
         .credentials
         .iter()
-        .map(|credential| verify(credential, &table, policy.cryptosuite, policy.signature_mode, observe))
+        .map(|credential| {
+            verify(
+                credential,
+                &table,
+                policy.cryptosuite,
+                policy.signature_mode,
+                disclosure,
+                observe,
+            )
+        })
         .collect::<Result<Vec<_>, _>>()?;
+    if verified.iter().map(|v| v.quads.len()).sum::<usize>() > MAX_TOTAL_QUADS {
+        return Err(Rejected("expanded document statement capacity"));
+    }
     // Duplicates compare unsalted identities, so reissuing one document under a
     // fresh salt is still a duplicate. The published order uses the salted
     // message instead: an order by unsalted identity would let a verifier compare
@@ -818,7 +928,11 @@ fn authenticate(
     let mut identities: Vec<[u8; 32]> = verified.iter().map(|v| v.identity).collect();
     identities.sort_unstable();
     verified.sort_unstable_by_key(|a| a.document_hash);
-    if identities.windows(2).any(|pair| pair[0] == pair[1]) {
+    if identities.windows(2).any(|pair| pair[0] == pair[1])
+        || verified
+            .windows(2)
+            .any(|pair| pair[0].document_hash == pair[1].document_hash)
+    {
         return Err(Rejected("duplicate authenticated credential document"));
     }
     let mut hash = Sha256::new();
@@ -858,6 +972,11 @@ fn authenticate(
         }
     }
     let authenticated = Authenticated {
+        documents: if disclosure.is_some() {
+            verified.into_iter().map(|v| v.quads).collect()
+        } else {
+            Vec::new()
+        },
         commitment: hash.finalize().into(),
         nquads,
         named_graphs,
@@ -882,12 +1001,22 @@ fn admit_sizes(
 ) -> Result<(), Rejected> {
     check_rdf_sizes_with_limit(credentials, suite.config_bytes())?;
     for credential in credentials {
+        if matches!(suite, Cryptosuite::EcdsaSd2023 | Cryptosuite::Bbs2023)
+            && (1..=MAX_SD_PROOF_BYTES).contains(&credential.signature.len())
+        {
+            continue;
+        }
         if credential.signature.len() != suite.witness_bytes(mode) {
             return Err(match (suite, mode) {
                 (Cryptosuite::Mldsa44Rdfc2024, SignatureMode::Hidden) => {
                     Rejected("ML-DSA-44 signature must be 2420 bytes")
                 }
-                (Cryptosuite::EcdsaRdfc2019, _) => Rejected("P-256 signature must be 64 bytes"),
+                (Cryptosuite::EcdsaSd2023 | Cryptosuite::Bbs2023, _) => {
+                    Rejected("selective proof capacity")
+                }
+                (Cryptosuite::EcdsaRdfc2019 | Cryptosuite::VcJwtEs256, _) => {
+                    Rejected("P-256 signature must be 64 bytes")
+                }
                 (Cryptosuite::EddsaRdfc2022, SignatureMode::Hidden) => {
                     Rejected("Ed25519 signature must be 64 bytes")
                 }
@@ -969,7 +1098,14 @@ struct CanonicalInput {
 }
 
 fn canonical(text: &str, limit: usize, suite: Cryptosuite) -> Result<CanonicalInput, Rejected> {
-    let input = parse(text, limit)?;
+    canonical_quads(parse(text, limit)?, limit, suite)
+}
+
+fn canonical_quads(
+    input: Vec<Quad>,
+    limit: usize,
+    suite: Cryptosuite,
+) -> Result<CanonicalInput, Rejected> {
     let rejected = |_| Rejected("bounded RDFC-1.0 canonicalization rejected");
     let legacy =
         || canonicalize_quads_bounded_with::<Sha256>(&input, &RDFC_LIMITS).map_err(rejected);
@@ -1012,13 +1148,41 @@ fn verify(
     table: &[Entry<'_>],
     suite: Cryptosuite,
     mode: SignatureMode,
+    disclosure: Option<&[u8; 32]>,
     observe: &mut dyn FnMut(Phase),
 ) -> Result<Verified, Rejected> {
+    if suite == Cryptosuite::VcJwtEs256 {
+        return jwt::verify(credential, table, observe)
+            .map_err(|_| Rejected("vc+jwt ES256 verification failed"));
+    }
     let config = canonical(&credential.proof_config, MAX_PROOF_CONFIG_QUADS, suite)?;
     let method = proof_method(&config.quads, suite)?;
     let (entry, key) = lookup(table, &method)?;
     observe(Phase::ProofConfig);
     let (quads, document_hash, identity, message) = match suite {
+        Cryptosuite::VcJwtEs256 => unreachable!(),
+        Cryptosuite::EcdsaSd2023 | Cryptosuite::Bbs2023 => {
+            let document = canonical(&credential.document, MAX_DOCUMENT_QUADS, suite)?;
+            let root = check_document(&document.quads, &entry.issuer)?;
+            observe(Phase::Document);
+            let identity = sd::verify(
+                &document,
+                &config,
+                &credential.signature,
+                key,
+                root,
+                disclosure,
+            )?;
+            observe(Phase::Signature);
+            return Ok(Verified {
+                document_hash: document.commitment_hash,
+                identity,
+                config_hash: config.commitment_hash,
+                quads: document.quads,
+                method,
+                message: Vec::new(),
+            });
+        }
         Cryptosuite::EddsaRdfc2022 | Cryptosuite::EcdsaRdfc2019 | Cryptosuite::Mldsa44Rdfc2024 => {
             let document = canonical(&credential.document, MAX_DOCUMENT_QUADS, suite)?;
             let message = signed_bytes(&config.signature_hash, &document.signature_hash);
@@ -1129,7 +1293,7 @@ fn proof_method(quads: &[Quad], suite: Cryptosuite) -> Result<String, Rejected> 
     }
 }
 
-fn check_document(quads: &[Quad], issuer: &str) -> Result<(), Rejected> {
+fn check_document(quads: &[Quad], issuer: &str) -> Result<(NamedOrBlankNode, NamedNode), Rejected> {
     if quads
         .iter()
         .any(|quad| matches!(quad.predicate.as_str(), SEC_PROOF | SEC_PROOF_VALUE))
@@ -1155,10 +1319,12 @@ fn check_document(quads: &[Quad], issuer: &str) -> Result<(), Rejected> {
     let (Some(stated), None) = (issuers.next(), issuers.next()) else {
         return Err(Rejected("credential must have exactly one issuer"));
     };
-    if !is_iri(&stated.object, issuer) {
-        return Err(Rejected("credential issuer does not match the authorized issuer"));
+    match &stated.object {
+        Term::NamedNode(name) if name.as_str() == issuer => Ok((credential.clone(), name.clone())),
+        _ => Err(Rejected(
+            "credential issuer does not match the authorized issuer",
+        )),
     }
-    Ok(())
 }
 
 fn map_scoped(out: &mut String, scope: usize, quads: &[Quad], graph: &str) -> Result<(), Rejected> {

@@ -3,8 +3,8 @@
 Research grade and externally unaudited. This unpublished Rust crate compares
 proof methods for the [answer specification](../../site/specs/zksparql-answers.typ).
 The existing circuit and guest keep their own protocols. The comparison uses a
-typed request and a local JSON presentation. JSON-LD and OpenID transport are
-outside this profile.
+typed request and a local JSON presentation. The transport is local even when
+the signed credential contains JSON-LD. See the [issuance comparison](../README.md#one-driving-licence-across-issuance-methods).
 
 ## Run the lender comparison
 
@@ -44,25 +44,42 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 | IRI suffix | Rust adapter | Cryptosuites | Mode and evidence |
 |---|---|---|---|
 | `noir-query:v1` | `Circuit::prepare`, `Circuit::prepare_ecdsa` | `schnorr-poseidon2-merkle-2026`, `ecdsa-rdfc-2019` (P-256) | Hidden or revealed, pinned query key and plan |
-| `risc0-authenticated-rdf:v5` | `ZkVm::new` | `eddsa-rdfc-2022`, `mldsa44-rdfc-2024`, `ecdsa-rdfc-2019` (P-256), `eddsa-sha256-merkle-2026` | Hidden, pinned image and succinct receipt, default graph only |
-| `full-disclosure:v1` | `FullDisclosure`, `FullDisclosureMlDsa44`, `FullDisclosureEcdsa` | `eddsa-rdfc-2022`, `mldsa44-rdfc-2024`, `ecdsa-rdfc-2019` (P-256) | Disclosed, complete credentials |
+| `risc0-authenticated-rdf:v5` | `ZkVm::new` | All seven shared V5 suites in the issuance comparison | Hidden, pinned image and succinct receipt, default graph only |
+| `full-disclosure:v1` | `FullDisclosure`, `FullDisclosureMlDsa44`, `FullDisclosureEcdsa`, `FullDisclosureMerkle`, `FullDisclosureVcJwt`, `FullDisclosureEcdsaSd`, `FullDisclosureBbs` | Same as the V5 receipt method | Disclosed, all available statements |
 | `selective-disclosure:v1` | `SelectiveDisclosure`, `SelectiveDisclosureBbs` | `ecdsa-sd-2023`, `bbs-2023` (baseline) | Disclosed, authenticated subset |
 | `zkrdf:v1` | `ZkRdf` | `zkrdf-bbs-sha256-v1` only | Disclosed, BBS view with hidden terms and range proofs |
-| `development-replay:v5` | `ZkVm::development` | Same as the V5 receipt method | Disclosed, native replay with the entire witness, no receipt |
+| `development-replay:v5` | `ZkVm::development` | Same as the V5 receipt method | Disclosed, native replay with public evidence, no receipt |
 
 For ML-DSA-44, use `sign_mldsa44`, `Wallet::mldsa44` and the issuer's
 `Key::MlDsa44`. Choose `VmSuite::Mldsa44Rdfc2024` for the authenticated guest.
 The guest verifies signatures in hidden mode and journals the suite identifier.
 The holder is a bearer. The proof uses a succinct STARK without a wrapper.
 
-Each declaration pins one suite. The declaration's disclosure field determines
-whether the method uses open-world admission. The verifier can offer the same IRI for
+Use `Key::Es256` with a compressed P-256 public key for
+[VC-JOSE-COSE](https://www.w3.org/TR/vc-jose-cose/) compact JWS. Import with
+`verify_vc_jwt(compact, &request.issuer_policy(VmSuite::VcJwtEs256))` or
+issue with `sign_vc_jwt(payload, method, &key)`. Store the returned parts in
+`Wallet::vc_jwt`. The verifier checks the original encoded segments, a protected
+header containing only `typ` (`vc+jwt`), `alg` (`ES256`) and an authorized IRI
+`kid`, and the expanded issuer. Use the VC v2 context alone in an array,
+absolute IRIs for additional properties and safe integer JSON numbers. The
+offline loader names unsupported contexts on import. The profile excludes
+`aud` and `nbf` and checks `iss` when present. V5 does not check credential
+validity against a clock.
+
+For standalone V5 calls use `Wallet::private_credentials(suite)` for the TEE
+or guest and `Wallet::disclosed_credentials(suite, &nonce)` for public evidence.
+The latter derives all available statements from the same `selective` or `bbs`
+wallet entries as the selective adapters. Only the holder and private evaluator
+receive base proofs. For BBS the public verifier requires zero hidden messages.
+
+Each declaration pins one suite. The verifier can offer the same IRI for
 several suites. The local JSON presentation identifies the selected pair with
 `method` and `suite`. The request digest binds the suite to each issuer key and
 the result kind to each offer. Regenerate earlier requests and presentations.
 Read `result_kind` from the `AnswerPresentation` returned by `verify`. Full
 disclosure, circuit and V5 methods return `ResultKind::Exact` for their input
-dataset. Selective disclosure and zkRDF return `ResultKind::Contained` for a
+dataset except that every ECDSA SD adapter, selective disclosure and zkRDF return `ResultKind::Contained` for a
 positive ASK. The JSON values are `exact` and `contained`.
 
 To enable receipts, build the local helper with the
@@ -123,10 +140,10 @@ The [W3C ECDSA selective suite](https://www.w3.org/TR/vc-di-ecdsa/#test-vectors)
 implementation operates on expanded RDF, P-256 and the mandatory pointer
 `/issuer` (root types, issuer edge and issuer properties). It uses a fresh
 proof-scoped signing key, HMAC-SHA-256 blank-node labels and tagged CBOR.
-Both holder and verifier reject repeated proof-scoped keys, including across
-different views. They order views by their hash and then by the authenticated
-key bytes. Equal views from distinct keys are allowed.
-Only the holder receives the base proof. The derived proof authenticates
+The selective adapter rejects repeated proof-scoped keys, including across
+different views. It orders views by their hash and then by the authenticated
+key bytes. Equal selective views from distinct keys are allowed. V5 also
+rejects repeated canonical documents. The selective proof authenticates
 mandatory statements and claims matching any query triple pattern. Selection
 checks constants and repeated variables, ignoring joins and filter selectivity.
 A broad pattern may disclose many statements. Patterns confined to the reserved
@@ -136,7 +153,7 @@ The [BBS baseline](https://www.w3.org/TR/vc-di-bbs/) uses the draft-15
 BLS12-381 SHA-256 byte API in `sparq-zkrdf`. It signs one message per
 non-mandatory statement. The proof configuration and mandatory statements
 supply the signed header. The presentation header binds the request digest.
-The holder and verifier allow at most one BBS credential per authorized
+The selective adapter allows at most one BBS credential per authorized
 issuer IRI in each presentation, even when the issuer has several keys.
 Variable GRAPH names can identify the resulting credential graphs.
 The anonymous holder-binding and pseudonym extensions are outside this profile.

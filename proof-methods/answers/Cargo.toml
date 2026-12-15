@@ -24,7 +24,6 @@ base64 = "0.22"
 bs58 = "0.5"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 ciborium = "0.2"
-hmac = "0.12"
 p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
@@ -32,6 +31,8 @@ serde_json = "1"
 sha2 = "0.10"
 
 [dev-dependencies]
+sparq-vcq-tee = { path = "../tee" }
+ring = "0.17"
 # The Q1-Q5 credentials and queries shared with the other drivers (measure example).
 sparq-vcq-disclosed = { path = "../disclosed", features = ["fixtures"] }
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["rand_core"] }

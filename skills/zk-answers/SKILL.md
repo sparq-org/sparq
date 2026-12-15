@@ -16,6 +16,13 @@ The interface does not implement JSON-LD transport or OpenID exchange.
 cargo run --locked --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers --example answers
 ```
 
+Run `proof-methods/bench-issuance.sh` for the
+[licence comparison](../../proof-methods/README.md#one-driving-licence-across-issuance-methods).
+Set `SPARQ_RECEIPT_HELPER` for real receipts (unset by default) and
+`SPARQ_GUEST_PIN` for a reviewed pin (default local fixture). `SPARQ_CRS`
+defaults to the temporary directory's `sparq_noir_query_crs`. `SKIP_CIRCUIT=1`
+disables circuit runs. Each marker carries JSON including any refusal.
+
 See [the lender fixture](../../proof-methods/answers/examples/answers/scenario.rs)
 for issuer setup, synthetic data, a query-specific circuit key, and a test store.
 The example accepts positional paths to the CRS directory, local receipt helper
@@ -58,7 +65,8 @@ fn exchange(
 
 The request digest binds each offer's `result_kind`. Regenerate earlier requests
 and presentations. Full disclosure, circuit and V5 methods return
-`ResultKind::Exact` for the chosen dataset. Selective disclosure and zkRDF
+`ResultKind::Exact` for the chosen dataset except under ECDSA SD. All
+ECDSA SD methods, selective disclosure and zkRDF
 return `ResultKind::Contained` with `Answer::Ask(true)`. They refuse all SELECT
 queries, including `SELECT DISTINCT` with `LIMIT`.
 
@@ -70,7 +78,7 @@ evidence hooks on the trait alone do not implement the protocol checks.
 
 - `FullDisclosure` and `ZkVm::new` read `Wallet::ed25519`. Use `sign_ed25519` on
   RDF triples with a `sparq_vc::SigningKey`. Only the default graph is available
-  to the guest. `ZkVm::development()` discloses the full witness for native replay.
+  to the guest. `ZkVm::development()` uses public evidence for replay.
 - For the draft `mldsa44-rdfc-2024`, issue with
   `sign_mldsa44(&triples, method, &key)?` using a `sparq_vc::MlDsa44SigningKey`.
   Store the split credential in `Wallet::mldsa44`. Authorize its issuer and
@@ -82,10 +90,23 @@ evidence hooks on the trait alone do not implement the protocol checks.
   `Wallet::ecdsa` and pin the compressed SEC1 bytes with `Key::P256Rdfc`.
   Offer `FullDisclosureEcdsa` or configure the receipt or replay adapter with
   `.with_suite(VmSuite::EcdsaRdfc2019)`. The verifier pins the suite per key.
+- For compact ES256 use `Key::Es256` with a compressed P-256 key. Import
+  `verify_vc_jwt(compact, &request.issuer_policy(VmSuite::VcJwtEs256))`
+  or issue with `sign_vc_jwt(payload, method, &key)` into `Wallet::vc_jwt`.
+  Offer `FullDisclosureVcJwt`. Use an array with only the VC v2 context and
+  absolute IRIs for custom properties. The protected header carries `typ`
+  equal to `vc+jwt`, `alg` equal to `ES256` and an authorized IRI `kid`.
+- Offer `FullDisclosureEcdsaSd` or `FullDisclosureBbs` with the same base
+  credentials as the selective adapters. For the TEE or guest use
+  `wallet.private_credentials(suite)` with `VmSuite::EcdsaSd2023` or
+  `VmSuite::Bbs2023`. For disclosed re-evaluation pass
+  `wallet.disclosed_credentials(suite, &nonce)` to select all statements.
+  The verifier checks zero hidden BBS messages and the request nonce.
+  ECDSA SD leaves the optional statement count unsigned.
 - All RDFC signers apply Appendix A for blank-node hashing and signature input.
   Reissue credentials signed with unescaped U+FFFE or U+FFFF literals. Existing
   salted commitments still use the original V5 encoding.
-- For the V5 Merkle suite, use `VmSuite::EddsaSha256Merkle2026`,
+- For `FullDisclosureMerkle` and the V5 Merkle suite, use `VmSuite::EddsaSha256Merkle2026`,
   `Key::Ed25519Merkle` and `Wallet::merkle`. Issue with
   `sparq_proved_evaluator_model::merkle_suite::issue` and a fresh tree salt.
 - `Circuit::prepare` takes a compiler, query, bounds and hidden or revealed mode.

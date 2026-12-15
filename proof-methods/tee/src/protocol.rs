@@ -74,7 +74,7 @@ pub fn evaluate(
     credentials: Vec<SignedCredential>,
     salt: [u8; 32],
 ) -> Result<Statement, Rejected> {
-    sparq_vcq_disclosed::present(request, credentials, salt).map(|(statement, _)| statement)
+    sparq_vcq_disclosed::evaluate_private(request, credentials, salt)
 }
 
 /// Asks `attester` for evidence over the [statement digest](statement_digest)

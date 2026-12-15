@@ -30,7 +30,8 @@ encodings and APIs unchanged. It enables `graph-results` and an optional exact
 `AuthorizedKey { issuer, verification_method, public_key }` entries. `Policy::new(table)`
 defaults to `Cryptosuite::EddsaRdfc2022`, hidden signatures and default V3 capacities.
 The default is `Mapping::ScopedCanonicalUnion`. Use `Policy::with_cryptosuite`
-to select `Mldsa44Rdfc2024`, `EcdsaRdfc2019` (hidden P-256) or `EddsaSha256Merkle2026` for the
+to select `Mldsa44Rdfc2024`, `EcdsaRdfc2019` (P-256), `VcJwtEs256`,
+`EcdsaSd2023`, `Bbs2023` or `EddsaSha256Merkle2026` for the
 whole table. The [VCQ adapter](vcq-authenticated-rdf-adapter.md#policy-binding)
 accepts hidden Ed25519 or ML-DSA-44 RDFC with listed keys. Table IRIs must be absolute
 and at most 512 bytes, or 4096 for ML-DSA-44 to accommodate a Multikey DID
@@ -46,7 +47,22 @@ the proof configuration limit. Each suite checks its own proof bytes.
 `MAX_WITNESS_BYTES` is the separate V5 guest's raw input bound over the SDK
 encoding of a whole witness; the model's own checks never read it.
 
-For each credential, the model parses both N-Quads inputs. It admits only the
+For compact JWS import with `verify_vc_jwt(compact, &policy)`. Store the
+untouched base64url header in `proof_config`, the encoded payload in `document`
+and the raw ES256 bytes in `signature`. The policy digest includes the fixed
+VC v2 context. Private evaluation repeats signature and JSON-LD checks.
+For ECDSA SD and BBS, `signature` holds the tagged base CBOR in `evaluate`
+or a derived proof in `evaluate_disclosed`. See the
+[issuance comparison](../../../proof-methods/README.md#one-driving-licence-across-issuance-methods)
+for result coverage. `disclosed_documents` returns the commitment and verified
+graphs in V5 commitment order (sorted by document hash). Use
+`Cryptosuite::witness_bytes(mode)`
+for the byte ceiling, including `MAX_SD_PROOF_BYTES` for tagged CBOR.
+The adapter shares label generation, CBOR parsing and view verification
+through `authenticated_rdf::sd`. Use the high-level entry points to check the
+issuer policy and proof configuration together with those statements.
+
+For Data Integrity the model parses both N-Quads inputs. It admits only the
 default graph and rejects triple terms and directional literals. The RDFC suites
 canonicalize both inputs with bounded RDFC-1.0/SHA-256. The disclosure adapters
 share the per-input limits in `authenticated_rdf::RDFC_LIMITS`. Signature input uses
@@ -70,7 +86,7 @@ canonicalizes the proof configuration and checks the document in leaf order.
   document issuer must equal that entry's pinned issuer.
 - **Signature.** The RDFC suites use strict Ed25519, pure ML-DSA-44 or P-256 ECDSA with SHA-256
   over `SHA-256(config) || SHA-256(document)`. Use the raw signature bytes.
-  P-256 requires hidden mode and a compressed 33-byte SEC1 key. Ed25519 uses
+  P-256 RDFC supports both modes with a compressed 33-byte SEC1 key. Ed25519 uses
   32-byte keys. ML-DSA-44 takes 1312 public key bytes and 2420 signature bytes. The Merkle suite authenticates the salted root and metadata.
 
 A valid signature alone is therefore insufficient.

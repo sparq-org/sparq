@@ -81,13 +81,13 @@ journal is produced.
 
 The guest parses credentials, canonicalizes RDF, checks the key table, compares
 the agreed commitment and runs the V3 evaluator. In hidden mode it verifies
-strict Ed25519, pure ML-DSA-44 or P-256 signatures. The host supplies no precomputed dataset,
+Ed25519, ML-DSA-44, P-256 or BBS signatures. The host supplies no precomputed dataset,
 journal or verdict.
 
-Proving uses the exact APIs' prover-local limits (`1 << 25` session cycles,
-`2^20` segments). The valid synthetic V5 witnesses of the direct execution
-tests fit that ceiling. That does not show every valid witness fits; exceeding
-it produces no presentation.
+Proving and direct guest tests use the host's `authenticated_rdf::session_limit(suite)`.
+The two selective suites have separate bounded budgets for signature checks
+and pairings. All other suites use the original ceiling. Exceeding the limit
+produces no presentation.
 
 ## Host API (`sparq_proved_evaluator::authenticated_rdf`)
 
@@ -149,7 +149,10 @@ retains the original commitment and query mapping.
   the guest checks the entire 2420-byte signature on the configuration and
   document digest pair. The journal names the expected suite and must match
   the verifier policy. Approve a fresh guest pin before use.
-- `EcdsaRdfc2019` accepts P-256 in hidden mode with a compressed SEC1 key
+- `VcJwtEs256` authenticates a compact JWS before offline VC v2 expansion.
+  `EcdsaSd2023` and `Bbs2023` verify base proofs with the issuer mandatory.
+  These suites require hidden mode. See the [input formats](authenticated-rdf-model.md).
+- `EcdsaRdfc2019` accepts P-256 in hidden or revealed mode with a compressed SEC1 key
   (33 bytes, prefix `02` or `03`). ECDSA with SHA-256 covers the concatenated
   SHA-256 hashes of the canonical proof configuration and document.
 - `EddsaSha256Merkle2026`: the `eddsa-sha256-merkle-2026` suite specified in
@@ -174,10 +177,9 @@ spec (`site/specs/zksparql-answers.typ`) uses `signatureMode` in both documents.
 Its value is a list of one or more accepted mode IRIs in the request and a
 single IRI from that list in the presentation.
 
-- In `Hidden` mode (the default), the guest verifies the Ed25519, ML-DSA-44
-  or P-256 signature in each witness credential. The journal's
+- In `Hidden` mode (the default), the guest verifies the issuer proof in each witness credential. The journal's
   `signed_messages` is empty.
-- In `Revealed` mode (Ed25519 or ML-DSA-44), witness credentials carry an empty
+- In `Revealed` mode (Ed25519, P-256 RDFC or ML-DSA-44), witness credentials carry an empty
   signature and the guest verifies none. For each credential the guest still canonicalizes, hashes and
   checks the table. It commits a `SignedMessage { verification_method, message }`
   in credential order (by document hash, or by the salted message for the

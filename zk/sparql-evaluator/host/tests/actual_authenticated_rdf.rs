@@ -24,9 +24,7 @@ use std::path::PathBuf;
 const AUTH_ABORT: &str = "Guest panicked: bounded authenticated-RDF relation rejected";
 /// The exact V1–V3 guest's abort (`methods/guest`), rendered the same way.
 const EXACT_ABORT: &str = "Guest panicked: bounded exact-dataset relation rejected";
-/// The production prover's limits: `1 << 25` session cycles, `2^20` segments.
-///
-/// Whether valid V5 witnesses fit this ceiling has not been measured.
+/// Existing controls use the ordinary prover budget.
 const SESSION_LIMIT: u64 = 1 << 25;
 const SEGMENT_LIMIT_PO2: u32 = 20;
 const NONCE: [u8; 32] = [0x4b; 32];
@@ -52,9 +50,9 @@ fn bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
 }
 
-fn environment(input: &[u8]) -> ExecutorEnv<'_> {
+fn environment(input: &[u8], limit: u64) -> ExecutorEnv<'_> {
     ExecutorEnv::builder()
-        .session_limit(Some(SESSION_LIMIT))
+        .session_limit(Some(limit))
         .segment_limit_po2(SEGMENT_LIMIT_PO2)
         .write_slice(input)
         .build()
@@ -63,8 +61,12 @@ fn environment(input: &[u8]) -> ExecutorEnv<'_> {
 
 /// Executes raw input; requires `Halted(0)` and returns the committed journal bytes.
 fn accepted(input: &[u8], artifact: &[u8], label: &str) -> risc0_zkvm::Journal {
+    accepted_in(environment(input, SESSION_LIMIT), artifact, label)
+}
+
+fn accepted_in(env: ExecutorEnv<'_>, artifact: &[u8], label: &str) -> risc0_zkvm::Journal {
     let session = executor()
-        .execute(environment(input), artifact)
+        .execute(env, artifact)
         .unwrap_or_else(|error| panic!("{label}: positive execution failed: {error:#}"));
     assert_eq!(session.exit_code, ExitCode::Halted(0), "{label}");
     session.journal
@@ -72,7 +74,11 @@ fn accepted(input: &[u8], artifact: &[u8], label: &str) -> risc0_zkvm::Journal {
 
 /// Requires one error-chain entry to equal `abort`; any other failure fails.
 fn rejected(input: &[u8], artifact: &[u8], abort: &str, label: &str) {
-    let Some(error) = executor().execute(environment(input), artifact).err() else {
+    rejected_in(environment(input, SESSION_LIMIT), artifact, abort, label);
+}
+
+fn rejected_in(env: ExecutorEnv<'_>, artifact: &[u8], abort: &str, label: &str) {
+    let Some(error) = executor().execute(env, artifact).err() else {
         panic!("{label}: produced a journal");
     };
     // Not a substring: an IPC error, timeout, session limit, OOM or another
@@ -451,5 +457,36 @@ fn actual_authrdf_guest_checks_mldsa44_inside_the_image() {
     forged.dataset.credentials[1].signature[0] ^= 1;
     for (label, bad) in [("document", altered), ("signature", forged)] {
         rejected(&bytes(&words(&bad)), artifact, AUTH_ABORT, label);
+    }
+}
+
+#[path = "../../model/tests/support/issuance.rs"]
+mod issuance;
+
+#[test]
+#[ignore = "actual guest execution requires the local RISC0_SERVER_PATH"]
+fn actual_authrdf_guest_checks_compact_and_base_proofs() {
+    let artifact = embedded_authrdf_artifact();
+    for witness in issuance::cases() {
+        let suite = witness.request.policy.cryptosuite;
+        let label = suite.name();
+        let limit = sparq_proved_evaluator::authenticated_rdf::session_limit(suite);
+        let journal: auth::Journal = accepted_in(
+            environment(&bytes(&words(&witness)), limit),
+            artifact,
+            label,
+        )
+        .decode()
+        .unwrap();
+        assert_eq!(journal, auth::evaluate(&witness).unwrap());
+        assert_eq!(journal.result, Expect::Ask(true).result());
+        for bad in issuance::controls(&witness) {
+            rejected_in(
+                environment(&bytes(&words(&bad)), limit),
+                artifact,
+                AUTH_ABORT,
+                label,
+            );
+        }
     }
 }

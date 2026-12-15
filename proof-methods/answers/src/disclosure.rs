@@ -75,6 +75,26 @@ fn split_proof(
     split(doc, &config, signature)
 }
 
+/// Sign the original JSON-LD bytes with a protected vc+jwt ES256 header.
+/// The split credential preserves the two encoded JWS segments for verification.
+pub fn sign_vc_jwt(
+    payload: &str,
+    method: &str,
+    key: &p256::ecdsa::SigningKey,
+) -> Outcome<SignedCredential> {
+    use p256::ecdsa::{Signature, signature::Signer};
+    named(method)?;
+    let header = serde_json::json!({"alg": "ES256", "typ": "vc+jwt", "kid": method});
+    let proof_config = URL_SAFE_NO_PAD.encode(header.to_string());
+    let document = URL_SAFE_NO_PAD.encode(payload);
+    let signature: Signature = key.sign(format!("{proof_config}.{document}").as_bytes());
+    Ok(SignedCredential {
+        document,
+        proof_config,
+        signature: signature.to_bytes().to_vec(),
+    })
+}
+
 /// Issue a P-256 ecdsa-rdfc-2019 credential for the circuit, full disclosure or the V5 guest.
 pub fn sign_p256(
     doc: &[Triple],
@@ -204,7 +224,7 @@ struct Disclosed {
     dataset: auth::PrivateCredentials,
 }
 
-fn check_count(count: usize) -> Outcome<()> {
+pub(crate) fn check_count(count: usize) -> Outcome<()> {
     if count > auth::MAX_CREDENTIALS {
         return Err(Rejection::Capacity);
     }
@@ -266,9 +286,9 @@ fn evaluate(
         return Err(Rejection::Credential);
     }
     // V5 authenticates each complete credential before the graph is built.
-    let full_commitment = match method {
+    let authenticated = match method {
         Reevaluation::Full(suite) => Some(
-            auth::dataset_commitment(data, &vm::policy(req, suite))
+            auth::disclosed_documents(data, &req.issuer_policy(suite), &digest)
                 .map_err(|_| Rejection::Credential)?,
         ),
         Reevaluation::Selective(_) => {
@@ -277,8 +297,11 @@ fn evaluate(
         }
     };
     let mut entries = Vec::new();
-    for credential in &data.credentials {
-        let doc = parse(&credential.document)?;
+    for (i, credential) in data.credentials.iter().enumerate() {
+        let doc = match &authenticated {
+            Some((_, documents)) => documents[i].iter().cloned().map(Triple::from).collect(),
+            None => parse(&credential.document)?,
+        };
         let canonical = sd::canonical(&doc)?;
         let (_, issuer) = credential_root(&doc)?;
         let scoped_key = match method {
@@ -295,7 +318,7 @@ fn evaluate(
         });
     }
     order(&mut entries, method)?;
-    let commitment = if let Some(full) = full_commitment {
+    let commitment = if let Some((full, _)) = authenticated {
         full
     } else {
         let mut hash = Sha256::new();
@@ -378,6 +401,10 @@ pub enum Reevaluation {
 pub const FULL_DISCLOSURE: Reevaluation = Reevaluation::Full(VmSuite::EddsaRdfc2022);
 pub const FULL_DISCLOSURE_MLDSA44: Reevaluation = Reevaluation::Full(VmSuite::Mldsa44Rdfc2024);
 pub const FULL_DISCLOSURE_ECDSA: Reevaluation = Reevaluation::Full(VmSuite::EcdsaRdfc2019);
+pub const FULL_DISCLOSURE_JWT: Reevaluation = Reevaluation::Full(VmSuite::VcJwtEs256);
+pub const FULL_DISCLOSURE_ECDSA_SD: Reevaluation = Reevaluation::Full(VmSuite::EcdsaSd2023);
+pub const FULL_DISCLOSURE_BBS: Reevaluation = Reevaluation::Full(VmSuite::Bbs2023);
+pub const FULL_DISCLOSURE_MERKLE: Reevaluation = Reevaluation::Full(VmSuite::EddsaSha256Merkle2026);
 pub const SELECTIVE_DISCLOSURE: Reevaluation = Reevaluation::Selective(SdCryptosuite::EcdsaSd2023);
 pub const SELECTIVE_DISCLOSURE_BBS: Reevaluation = Reevaluation::Selective(SdCryptosuite::Bbs2023);
 
@@ -394,6 +421,9 @@ impl ProofMethod for Reevaluation {
             }
         };
         let (profile, result_kind) = match self {
+            Self::Full(VmSuite::EcdsaSd2023) => {
+                (QueryProfile::PositiveDisclosed, ResultKind::Contained)
+            }
             Self::Full(_) => (QueryProfile::CredentialGraphs, ResultKind::Exact),
             Self::Selective(_) => (QueryProfile::PositiveDisclosed, ResultKind::Contained),
         };
@@ -418,11 +448,7 @@ impl ProofMethod for Reevaluation {
         _: &dyn Fn() -> u64,
     ) -> Outcome<Evidence> {
         let credentials = match self {
-            Self::Full(suite) => {
-                let credentials = wallet.complete(*suite);
-                check_count(credentials.len())?;
-                credentials.to_vec()
-            }
+            Self::Full(suite) => wallet.disclosed_credentials(*suite, &digest)?,
             Self::Selective(suite) => {
                 let bases = match suite {
                     SdCryptosuite::EcdsaSd2023 => &wallet.selective,

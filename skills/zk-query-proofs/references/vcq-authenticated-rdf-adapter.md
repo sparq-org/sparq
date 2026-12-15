@@ -160,7 +160,8 @@ explicit base IRI, a parse failure, an unadmitted query and an oversized query.
   inside each credential. The signature and the commitment's proof-configuration hash cover it.
 - This adapter accepts hidden `EddsaRdfc2022` or `Mldsa44Rdfc2024` with listed keys and
   `ScopedCanonicalUnion`. The [V5 model](authenticated-rdf-model.md#relation)
-  also supports P-256 and the Ed25519 Merkle suite through its separate API.
+  also supports P-256 RDFC, the Ed25519 Merkle suite, compact ES256 credentials,
+  ECDSA SD and baseline BBS through its separate API.
 - Invalid policies reject as `invalid` `vcq-authrdf-policy-invalid` at `request`:
   - an empty table, or more than 16 keys;
   - a relative or oversized IRI;
@@ -177,11 +178,11 @@ explicit base IRI, a parse failure, an unadmitted query and an oversized query.
      `config_bytes()` 2,048 (8192 for ML-DSA-44),
      `MAX_TOTAL_BYTES` 32,768, `MAX_DOCUMENT_QUADS` 128, `MAX_PROOF_CONFIG_QUADS` 8,
      `MAX_TOTAL_QUADS` 256 and [`MAX_WITNESS_BYTES`](../../../zk/sparql-evaluator/model/src/authenticated_rdf.rs)
-     298,880.
+     522,304.
   5. as big-endian `u32`: the released-row (4,096) and presentation-byte (16 MiB) ceilings.
 
-The model bound includes the key length and space for ML-DSA-44 keys and signatures
-even for Ed25519 policies. Regenerate descriptors with `parameter_digest(policy)`
+The shared guest envelope reserves space for ML-DSA-44 keys and up to four
+selective disclosure proofs even for Ed25519 policies. Regenerate descriptors with `parameter_digest(policy)`
 and the approved guest pin.
 
 `Risc0AuthenticatedRdfV5::new` stores the policy with its table sorted by verification method,

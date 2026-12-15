@@ -384,8 +384,8 @@ verifier-owned policy table authorizes each issuer, verification method and publ
 key. Set `Policy.cryptosuite` for the entire dataset. `AuthorizedKey.public_key`
 now takes a byte vector. Supply exactly 32 Ed25519 bytes for `eddsa-rdfc-2022`
 or `eddsa-sha256-merkle-2026`, or a compressed 33-byte SEC1 P-256 point for
-`ecdsa-rdfc-2019` (prefix `02` or `03`). This suite requires hidden mode and a raw 64-byte
-signature. For the [draft](https://www.w3.org/TR/2026/WD-vc-di-quantum-resistant-20260616/)
+`ecdsa-rdfc-2019` (prefix `02` or `03`). Supply the raw 64-byte signature in
+hidden mode or pass it separately to `check_revealed_signatures` in revealed mode. For the [draft](https://www.w3.org/TR/2026/WD-vc-di-quantum-resistant-20260616/)
 `mldsa44-rdfc-2024`, set `Cryptosuite::Mldsa44Rdfc2024`, pin the 1312 public key
 bytes without the Multikey prefix and supply the 2420 signature bytes in
 hidden mode. The guest verifies pure ML-DSA-44 over the SHA-256 digest pair.
@@ -397,6 +397,23 @@ The V5 commitment and query mapping retain their original encoding.
 The issuer must match the method's table entry. All proof configuration triples
 must share one blank node as subject. Credential graphs may not use the reserved
 predicate `https://w3id.org/sparq/vcq#verifiedIssuer`.
+
+The following V5 suites use hidden mode only. In each case the guest derives
+the graph itself. Rebuild the [guest](#toolchain-and-use) when the bundled
+context or shared signature code changes.
+
+- `VcJwtEs256` uses a compressed P-256 key. Import with
+  `authenticated_rdf::verify_vc_jwt(compact, &policy)`. The guest repeats
+  ES256 verification over the original encoded segments and expands the
+  JSON-LD payload offline with the pinned VC v2 context.
+- `EcdsaSd2023` uses compressed P-256 and `Bbs2023` uses a compressed
+  96-byte G2 key. Put the decoded, tagged base proof in `signature`. Both use
+  the `/issuer` mandatory pointer profile. The guest build pins accelerated
+  BLS12-381 pairing arithmetic. The host's `authenticated_rdf::session_limit`
+  selects a bounded prover budget for each selective suite and keeps the
+  existing ceiling for the other suites. ECDSA SD admits only positive ASK witnesses.
+  For public evidence use `evaluate_disclosed` with all-statement derived proofs
+  from the [answer adapter](../../proof-methods/answers/README.md).
 
 The default mapping builds a V3 default-graph union with scoped blank nodes.
 For the low-level Solid profile, use `Mapping::VerifiedIssuerGraphs`. It

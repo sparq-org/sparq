@@ -5,6 +5,10 @@ This standalone, unpublished workspace member implements the view-based design o
 *Proving Soundness of SPARQL Query Results Using Selective Disclosure of RDF Datasets
 and Zero-Knowledge Proofs* (ESWC 2026).
 
+The [V5 evaluator](../../zk/sparql-evaluator/README.md#issuer-authenticated-rdf-model)
+uses the BBS byte API with accelerated pairings in its guest build. Its
+`bbs-2023` credential layout is distinct from zkRDF's term slots.
+
 ## 🚀 Quickstart
 
 ```sh

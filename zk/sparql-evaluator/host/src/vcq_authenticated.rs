@@ -226,6 +226,9 @@ fn profile_ids(policy: &Policy) -> (&'static str, &'static str) {
         Cryptosuite::EddsaRdfc2022 => SUITE,
         Cryptosuite::Mldsa44Rdfc2024 => MLDSA_SUITE,
         Cryptosuite::EcdsaRdfc2019 => "urn:sparq:vcq:suite:di-ecdsa-rdfc-2019:unsupported",
+        Cryptosuite::VcJwtEs256 => "urn:sparq:vcq:suite:vc-jwt-es256:unsupported",
+        Cryptosuite::EcdsaSd2023 => "urn:sparq:vcq:suite:di-ecdsa-sd-2023:unsupported",
+        Cryptosuite::Bbs2023 => "urn:sparq:vcq:suite:di-bbs-2023:unsupported",
         // Never offered: `policy_digest_at` rejects it first.
         Cryptosuite::EddsaSha256Merkle2026 => "urn:sparq:vcq:suite:di-eddsa-sha256-merkle-2026:unsupported",
     };
