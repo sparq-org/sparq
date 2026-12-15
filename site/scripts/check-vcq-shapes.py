@@ -41,8 +41,10 @@ Checks:
      baseline: MALFORMED_REQUEST_ERROR or UNSUPPORTED_ISSUER_POLICY_ERROR;
   7. the error that step 2 of Check Revealed Signature Records returns for single faults of the
      records, from the received records alone: MALFORMED_PRESENTATION_ERROR for a member outside
-     a closed shape, REVEALED_SIGNATURE_ERROR for the shape, the rest of VCQ-DOC-13, the index
-     range against the received count, repeated messages and key or issuer disagreement. A
+     a closed shape and for `issuer` in a record under an authorization set (listed keys or a
+     trust-list reference), REVEALED_SIGNATURE_ERROR for the shape, the rest of VCQ-DOC-13,
+     `issuer` missing under open issuers, the index range against the received count, repeated
+     messages and key or issuer disagreement. A
      record dropped from a valid presentation, or replaced by a valid record of another
      credential, passes step 2: the number of credentials and the correspondence of the records
      with them are part of S1, which the method proof shows (Verify step 13).
@@ -1156,11 +1158,15 @@ def records_error(doc, request):
         vm = x.get("verificationMethod")
         if set(x) - RECORD_MEMBERS or isinstance(vm, dict) and set(vm) - MULTIKEY_MEMBERS:
             return MALFORMED_P
+        if not is_open and "issuer" in x:
+            return MALFORMED_P  # an authorization set: `issuer` is outside the record's members
     if not shape_ok(doc, "QueryAnswerPresentationShape"):
         return REVEALED  # vcqsh:RevealedSignatureRecordShape, through the presentation shape
     for i, x in enumerate(recs):
         if json_errors(x, "vcqsh:RevealedSignatureRecordShape", is_open, f"record[{i}]"):
             return REVEALED  # the rest of VCQ-DOC-13, VCQ-PRE-5 and VCQ-PRE-6
+        if is_open and "issuer" not in x:
+            return REVEALED  # VCQ-PRE-6: under open issuers each record has `issuer`
     if sorted(x["credentialIndex"] for x in recs) != list(range(len(recs))):
         return REVEALED
     if len({x["signedMessage"] for x in recs}) < len(recs):
@@ -1211,8 +1217,25 @@ RECORDS = {
         merged(open_pres, revealedSignature=[dict(record, verificationMethod=dict(
             record["verificationMethod"], issuer="https://university.example/"))]), MALFORMED_P),
 }
-for name, (doc, want) in RECORDS.items():
-    got = records_error(doc, open_req)
+# Under an authorization set (listed keys or a trust-list reference) a record has the IRI of its
+# key and no `issuer`; an added `issuer` is a member outside the record's members (m6 M1).
+listed_rec = dict({k: v for k, v in record.items() if k != "issuer"},
+                  verificationMethod="https://licensing.example/keys#2026")
+listed_pres = merged(open_pres, revealedSignature=[listed_rec])
+RECORDS.update({
+    "open issuers: record without issuer": (
+        merged(open_pres, revealedSignature=[{k: v for k, v in record.items() if k != "issuer"}]),
+        REVEALED),
+    "listed keys: record with the IRI of a listed key": (listed_pres, None, req),
+    "listed keys: record with an extra issuer": (
+        merged(listed_pres, revealedSignature=[dict(listed_rec, issuer="https://licensing.example/")]),
+        MALFORMED_P, req),
+    "trust-list reference: record with an extra issuer": (
+        merged(listed_pres, revealedSignature=[dict(listed_rec, issuer="https://licensing.example/")]),
+        MALFORMED_P, checks_req),
+})
+for name, (doc, want, *request) in RECORDS.items():
+    got = records_error(doc, request[0] if request else open_req)
     if got != want:
         fail(f"Check Revealed Signature Records step 2 returns {got} for {name}, expected {want}")
     else:

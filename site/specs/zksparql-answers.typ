@@ -938,8 +938,8 @@ check is available.
 #cite("ZK-MERKLE-CRYPTOSUITE"), on salt-independent content values, and
 #link("../zksparql-disclosure-methods/#sec-disc-order")[DISC-12] and
 #link("../zksparql-zkrdf-method/#sec-zkrdf-dataset")[ZKRDF-32], which allow one BBS credential
-per issuer. For `ecdsa-sd-2023`, DISC-12 compares the public keys that the issuer
-generates for each base proof, which assumes one base proof per credential graph.]
+per issuer. For `ecdsa-sd-2023`, DISC-12 compares the public keys generated per base proof.
+This check assumes each issuer creates one base proof per credential graph.]
 
 A #dfn[view dataset] $V$ is Definition 1 applied to secured views. A dataset $D'$
 #dfn[contains] $V$ under $sigma$ when the following hold.
@@ -1488,13 +1488,12 @@ component returns ok exactly where `Verify` does with the same verifier environm
 
 This section is non-normative.
 
-Steps 3 and 4 of @sec-alg-create fix which pairs of entry and signature mode are
-#dfn[eligible]. Two choices disclose the same only when their presentations are
-indistinguishable to a party that knows the request, the result and the public data: the
-keys that the request lists, the issuance profiles and the credential schemas. That depends
-on the concrete presentation and on what the method declares that it exposes
-(#rref("VCQ-MTH-5")). When two choices are incomparable, the holder's policy chooses among
-those that no other choice improves on.
+Verifiers screen only public prerequisites. Steps 3 and 4 of @sec-alg-create determine which
+pairs of entry and signature mode are #dfn[eligible]. Holders use query form only to
+shortlist pairs, then compare actual disclosures, including those declared under
+#rref("VCQ-MTH-5"). Two choices disclose the same only if an observer who knows the request,
+result, listed keys, issuance profiles and credential schemas cannot distinguish their
+presentations. The holder's policy chooses among pairs that no other pair improves on.
 
 The choice is itself observable. Where it depends on a value of a credential, the method that
 the presentation names can reveal a predicate of that value, even when the result does not.
@@ -1772,8 +1771,9 @@ Inputs: `request`; `policy`; `presentation`. Output: the records ordered by inde
 + If the presentation's signature mode is other than `revealed`, require that
   `revealedSignature` is absent, and return the empty sequence.
 + If `revealedSignature` is absent, return the empty sequence. If one of its $m$ records, or
-  a Multikey object in one, has a member outside its closed shape (#rref("VCQ-DOC-13")),
-  raise `MALFORMED_PRESENTATION_ERROR`. Require of each record conformance to
+  a Multikey object in one, has a member outside its closed shape (#rref("VCQ-DOC-13")), or
+  if `policy` is an authorization set and a record has `issuer`, raise
+  `MALFORMED_PRESENTATION_ERROR`. Require of each record conformance to
   `vcqsh:RevealedSignatureRecordShape`\; of each record and each Multikey object in it the
   rest of #rref("VCQ-DOC-13") and the members, kinds and spellings of #rref("VCQ-PRE-5")
   and, when `policy` is _open_, of #rref("VCQ-PRE-6"), including the term `Multikey`\;
@@ -2402,8 +2402,10 @@ objects inside them: the closed set of members of each kind of object, the numbe
 of each member, and their datatypes, node kinds and permitted values. The shapes are normative
 for this structure. A #dfn[property shape] constrains the values reached from a node along a
 specified path (#cite("SHACL") §2.3). Tables 1 and 3 and the two tables below are generated
-from the shapes: each property shape gives a row, with its `sh:description` as the
-description, and an `id` row describes the node identifier. An object conforms to a shape when
+from the shapes. Each property row comes from a direct `sh:property` of the tabulated node
+shape and uses that property shape's `sh:description`. The trust-list URL and digest rows
+also include the constraints of `vcqsh:TrustListReferencePolicyShape`. An `id` row describes
+the node identifier. An object conforms to a shape when
 SHACL conformance checking (#cite("SHACL") §3.5) of its node against the shape, over the RDF
 of its document, returns true, and a document conforms when its top object does. The RDF of
 a query request is here that of a copy without its top-level `id`, so its top object is a

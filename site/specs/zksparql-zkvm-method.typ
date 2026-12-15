@@ -1796,7 +1796,8 @@ for this revision's program, remain outstanding.
   to the advantages against CR-SHA256 and EUF-CMA (#msec("sec-premises")), including
   EUF-CMA of Ed25519 under the verification that #cite("VC-DI-EDDSA") permits, which
   revealed mode with `eddsa-rdfc-2022` assumes (Table 13, note (d)), reviewed proofs for the encodings, reviewed arguments for the two assumed
-  steps of completeness and for commitment hiding, and an audit of a
+  steps of completeness and for both hiding claims under RF-SHA256 (Table 13, notes (g), (k)
+  and (l)), and an audit of a
   conforming guest. Replay resistance (Table 13, note (n)) rests on a challenge store
   shared by all instances of the verifier service that performs Accept as one indivisible
   operation (#mreq("VCQ-ALG-13")). A reviewed argument that a store does so under
@@ -1967,11 +1968,8 @@ claims the property, the assurance word of #mreq("VCQ-MTH-6") with the issue tha
 the step. The analysis of the selected parameters is outstanding (Issue 3), and Issue 2
 covers a bound on the method's error.
 
-The notes cite shared premises by their ids in #msec("sec-premises"), which gives each
-premise with its generic classical and quantum bounds and defines random oracle and
-discrete logarithm. B1 and B2 are KS and ZK there for the selected backend. DL-BN254
-names the generic bilinear group model, in which #cite("GROTH16") proves the knowledge
-soundness of the Groth16 receipt (note (q)).
+The notes use the premise identifiers, definitions and available generic attack estimates
+in #msec("sec-premises"). B1 and B2 are KS and ZK there for the selected backend.
 
 #[
 #set text(size: 8.5pt)
@@ -2070,7 +2068,8 @@ soundness of the answer as a whole.
 / (o): The argument of @sec-zkvm-soundness from B1, issuer authenticity and binding in
   the same column. Assurance: assumed (Issue 2, and Issue 3 for B1).
 / (p): Issuer authenticity fails (e), and with the Groth16 receipt B1 fails too (r).
-/ (q): #cite("GROTH16") uses the generic bilinear group model. The setup (Table 6), the
+/ (q): For the outer proof, #cite("GROTH16") (Theorem 2) establishes knowledge soundness in
+  the generic bilinear group model defined under DL-BN254. The setup (Table 6), the
   correctness of the verification circuit and B1 of the inner succinct receipt are
   separate assumptions. Assurance: assumed (Issue 3).
 / (r): A quantum adversary can recover discrete logarithms in the pairing groups of
