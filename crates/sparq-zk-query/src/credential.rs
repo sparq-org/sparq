@@ -464,11 +464,39 @@ pub fn assemble_issuer_dataset(
 /// Salted commitment to the ordered suite messages. This low-level encoding
 /// does not admit credentials or assign graphs.
 pub fn dataset_commitment(credentials: &[Credential], salt: Word) -> Result<Word, Error> {
+    dataset_commitment_with(credentials, salt, Default::default())
+}
+
+/// Salted commitment in the given configuration. This low-level encoding does
+/// not admit credentials or assign graphs.
+pub fn dataset_commitment_with(
+    credentials: &[Credential],
+    salt: Word,
+    hash: crate::plan::CommitmentHash,
+) -> Result<Word, Error> {
     let messages = credentials
         .iter()
         .map(|c| c.signed_message().map(suite::field_bytes))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(commit_messages(&messages, salt))
+    hash.commit(&messages, salt)
+}
+
+/// Leading domain of the Poseidon2 dataset commitment, in the suite's tag style.
+pub const POSEIDON2_DATASET_DOMAIN: u64 = u64::from_be_bytes(*b"NQP2DSET");
+
+/// `P(domain, salt mod r, m_0, ..., m_{n-1})` over canonical message words.
+/// The sponge length separates message counts; the domain separates every other use.
+pub(crate) fn poseidon2_commitment(messages: &[Word], salt: Word) -> Result<Word, Error> {
+    let [hi, lo] =
+        [&salt[..16], &salt[16..]].map(|b| Fr::from(u128::from_be_bytes(b.try_into().unwrap())));
+    let mut inputs = vec![
+        Fr::from(POSEIDON2_DATASET_DOMAIN),
+        hi * Fr::from(1u128 << 64) * Fr::from(1u128 << 64) + lo,
+    ];
+    for &message in messages {
+        inputs.push(field(message)?);
+    }
+    Ok(suite::field_bytes(sparq_zk::poseidon2::hash(&inputs)))
 }
 
 pub(crate) fn commit_messages(messages: &[Word], salt: Word) -> Word {
