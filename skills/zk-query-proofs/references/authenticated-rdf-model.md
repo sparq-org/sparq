@@ -29,7 +29,7 @@ encodings and APIs unchanged. It enables `graph-results` and an optional exact
 `DatasetAuthority` and a nonce. It also binds a verifier-owned table of 1–16
 `AuthorizedKey { issuer, verification_method, public_key }` entries. `Policy::new(table)`
 defaults to `Cryptosuite::EddsaRdfc2022`, hidden signatures and default V3 capacities.
-The default is `Mapping::ScopedCanonicalUnion`. Use `Policy::with_cryptosuite`
+The only mapping is `Mapping::VerifiedIssuerGraphs`. Use `Policy::with_cryptosuite`
 to select `Mldsa44Rdfc2024`, `EcdsaRdfc2019` (hidden P-256) or `EddsaSha256Merkle2026` for the
 whole table. The [VCQ adapter](vcq-authenticated-rdf-adapter.md#policy-binding)
 accepts hidden Ed25519 or ML-DSA-44 RDFC with listed keys. Table IRIs must be absolute
@@ -76,13 +76,15 @@ canonicalizes the proof configuration and checks the document in leaf order.
 A valid signature alone is therefore insufficient.
 
 Verified credentials are sorted by document hash, and duplicate canonical
-documents reject. Under `Mapping::VerifiedIssuerGraphs` the guest places each
-credential in `urn:sparq:vcq:credential:{index}` using its zero-based sorted
-index. The only other graph, `https://w3id.org/sparq/vcq#verifiedIssuers`,
-links each graph IRI to its authorized issuer via
-`https://w3id.org/sparq/vcq#verifiedIssuer`. The default graph is empty.
-By default the model builds the V3 dataset internally as a default-graph
-union of the hashed canonical document quads. Each credential's blank nodes get
+documents reject. The guest places each credential in the named graph
+`urn:sparq:vcq:credential:{index}` using its zero-based sorted index. The
+graph `https://w3id.org/sparq/vcq#verifiedIssuers` links each graph IRI to the
+issuer of the table entry that authenticated it via
+`https://w3id.org/sparq/vcq#verifiedIssuer`. The default graph is the RDF merge
+of the credential graphs, so a pattern outside `GRAPH` reads all credentials
+together; a query attributes a claim to an issuer by joining `GRAPH ?g` with the
+issuer graph. The issuer graph adds one quad per credential to the V3
+`max_triples` count. Each credential's blank nodes get
 their own scope, so they never join across credentials. Signed literal lexical
 forms are kept, for example `"018"^^xsd:integer`. V3 evaluates under an internal
 `HolderDeclared` authority, and only its result is kept.

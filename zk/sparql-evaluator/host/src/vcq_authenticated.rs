@@ -29,9 +29,11 @@
 //! clock). The verification method must appear in the verifier's table and the
 //! document's single issuer must equal that entry's pinned issuer. Strict
 //! Ed25519 or ML-DSA-44 is then verified over `SHA-256(canonical config) ||
-//! SHA-256(canonical document)`. The hashed canonical documents are unioned
-//! into one default graph with per-credential blank-node scopes, and the V3
-//! query is evaluated over that union. See
+//! SHA-256(canonical document)`. Each hashed canonical document becomes one
+//! named credential graph with its own blank-node scope, the relation writes the
+//! `vcq:verifiedIssuers` graph linking each credential graph to the issuer of
+//! the table entry that authenticated it, and the default graph is the merge of
+//! the credential graphs. The V3 query is evaluated over that dataset. See
 //! [`sparq_proved_evaluator_model::authenticated_rdf`] for the exact relation.
 //!
 //! This is a bounded canonical RDF profile of W3C `eddsa-rdfc-2022`, not a
@@ -44,10 +46,13 @@
 //!
 //! # Capabilities
 //!
-//! Six whole tuples: result contracts `SelectBag`, `AskBoolean` and
+//! Twelve whole tuples: result contracts `SelectBag`, `AskBoolean` and
 //! `GraphRdfc10` (CONSTRUCT only), each under `VerifierAgreedAnchor` and
-//! `HolderDeclared`. Every tuple is `ExactBounded`, query profile
-//! ([`QUERY_DIALECT`], [`QUERY_FRAGMENT`]), `UnionDefaultGraph` assembly, source
+//! `HolderDeclared`, each with `UnionDefaultGraph` or `CredentialNamedGraphs`
+//! assembly. Both assemblies evaluate over the same relation dataset; a
+//! `UnionDefaultGraph` request refuses `GRAPH`, so its query reads only the
+//! default graph. Every tuple is `ExactBounded`, query profile
+//! ([`QUERY_DIALECT`], [`QUERY_FRAGMENT`]), source
 //! evidence `IssuerAuthenticated` with suite [`SUITE`] or [`MLDSA_SUITE`], status `NotRequested`,
 //! holder `BearerAccepted`, mapping [`MAPPING_PROFILE`] and linking
 //! [`LINKING_PROFILE`]. Authenticity, mapping, linking and query are enforced
@@ -56,7 +61,7 @@
 //! also rejects an unequal agreed commitment. Status and holder binding are
 //! `Absent`. Requests for source evidence `None` or `ReAttested`, another
 //! suite, mapping or linking profile, required status or holder binding,
-//! credential named graphs or exact source catalogs, SELECT sequences, sets,
+//! exact source catalogs, `GRAPH` under `UnionDefaultGraph`, SELECT sequences, sets,
 //! DESCRIBE or an explicit base IRI are rejected at admission or by the typed
 //! query-shape check, before any proof work or challenge use.
 //!
@@ -64,7 +69,7 @@
 //! adapter. That is an implementation declaration only. One independently
 //! audited genuine receipt, at frozen source `7fe88955`, covers only the
 //! verifier-agreed `SelectBag` tuple on one public synthetic fixture. The other
-//! five tuples have not run, so the research registry keeps
+//! tuples have not run, so the research registry keeps
 //! `adapter_available: false` for this method; this code never reads the
 //! registry.
 //!
@@ -181,10 +186,11 @@ pub const QUERY_FRAGMENT: &str = crate::vcq::QUERY_FRAGMENT;
 pub const SUITE: &str = "urn:sparq:vcq:suite:di-eddsa-rdfc-2022:v5-bounded-canonical-rdf";
 /// ML-DSA-44 authenticity suite for the same bounded RDF profile.
 pub const MLDSA_SUITE: &str = "urn:sparq:vcq:suite:di-mldsa44-rdfc-2024:v5-bounded-canonical-rdf";
-/// Mapping profile: hashed canonical documents in one default-graph union.
+/// Mapping profile: one named graph per hashed canonical document, the
+/// relation-written `vcq:verifiedIssuers` graph and their default-graph merge.
 ///
 /// Blank nodes are scoped per credential; literal lexical forms are unchanged.
-pub const MAPPING_PROFILE: &str = "urn:sparq:vcq:map:v5-scoped-canonical-union";
+pub const MAPPING_PROFILE: &str = "urn:sparq:vcq:map:v5-verified-issuer-graphs";
 /// Linking profile: one relation authenticates, maps and evaluates one witness.
 pub const LINKING_PROFILE: &str = "urn:sparq:vcq:link:authenticated-dataset-evaluation";
 /// Relation enforcer: the separately pinned V5 guest program.
@@ -230,8 +236,7 @@ fn profile_ids(policy: &Policy) -> (&'static str, &'static str) {
         Cryptosuite::EddsaSha256Merkle2026 => "urn:sparq:vcq:suite:di-eddsa-sha256-merkle-2026:unsupported",
     };
     let mapping = match policy.mapping {
-        Mapping::ScopedCanonicalUnion => MAPPING_PROFILE,
-        Mapping::VerifiedIssuerGraphs => "urn:sparq:vcq:map:verified-issuer-graphs:unsupported",
+        Mapping::VerifiedIssuerGraphs => MAPPING_PROFILE,
     };
     (suite, mapping)
 }
@@ -247,14 +252,12 @@ fn sentinel_request(policy: &Policy) -> auth::Request {
 }
 
 fn policy_digest_at(policy: &Policy, phase: Phase) -> Result<[u8; 32], ProtocolError> {
-    // This adapter verifies no presented signature, so only hidden mode is offered,
-    // with the original default graph assembly.
+    // This adapter verifies no presented signature, so only hidden mode is offered.
     if policy.signature_mode != auth::SignatureMode::Hidden
         || !matches!(
             policy.cryptosuite,
             Cryptosuite::EddsaRdfc2022 | Cryptosuite::Mldsa44Rdfc2024
         )
-        || policy.mapping != Mapping::ScopedCanonicalUnion
     {
         return Err(invalid(phase, POLICY_INVALID));
     }
@@ -355,12 +358,20 @@ fn capabilities(descriptor: MethodDescriptor, suite: &str) -> Result<Capabilitie
         fragment: id(QUERY_FRAGMENT)?,
     };
     let relation = Enforcer::Relation(id(RELATION)?);
-    let mut tuples = Vec::with_capacity(6);
-    for contract in [
+    let mut tuples = Vec::with_capacity(12);
+    for (contract, assembly) in [
         ResultContract::SelectBag,
         ResultContract::AskBoolean,
         ResultContract::GraphRdfc10,
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|contract| {
+        [
+            DatasetAssembly::UnionDefaultGraph,
+            DatasetAssembly::CredentialNamedGraphs,
+        ]
+        .map(|assembly| (contract, assembly))
+    }) {
         for authority in [
             ScopeAuthority::VerifierAgreedAnchor,
             ScopeAuthority::HolderDeclared,
@@ -377,7 +388,7 @@ fn capabilities(descriptor: MethodDescriptor, suite: &str) -> Result<Capabilitie
                 source_evidence: SourceEvidence::IssuerAuthenticated,
                 status: StatusPolicy::NotRequested,
                 holder: HolderPolicy::BearerAccepted,
-                assembly: DatasetAssembly::UnionDefaultGraph,
+                assembly,
                 suite: Some(id(suite)?),
                 mapping: id(MAPPING_PROFILE)?,
                 linking: vec![id(LINKING_PROFILE)?],
@@ -457,14 +468,15 @@ pub fn statement_digest(
 /// (`vcq-authrdf-policy-invalid`) or does not produce `descriptor`'s parameter
 /// digest (`vcq-authrdf-policy-descriptor-mismatch`), when anchor authority
 /// lacks an anchor, or when the model rejects the resulting request. Returns
-/// `unsupported` (`vcq-authrdf-graph-unsupported`) for a query containing GRAPH.
+/// `unsupported` (`vcq-authrdf-graph-unsupported`) for a query containing GRAPH
+/// under `UnionDefaultGraph` assembly.
 pub fn expected_v5_request(
     request: &StoredRequest,
     descriptor: &MethodDescriptor,
     policy: &Policy,
     phase: Phase,
 ) -> Result<auth::Request, ProtocolError> {
-    reject_graph_request(request.query(), phase)?;
+    reject_graph_request(request, phase)?;
     build_v5_request(request, descriptor, policy, phase)
 }
 
@@ -500,9 +512,13 @@ fn build_v5_request(
     Ok(expected)
 }
 
-fn reject_graph_request(query: &str, phase: Phase) -> Result<(), ProtocolError> {
+// Both assemblies evaluate over the same relation dataset. Only a request for
+// credential named graphs may read them; a default-graph request may not.
+fn reject_graph_request(request: &StoredRequest, phase: Phase) -> Result<(), ProtocolError> {
+    let query = request.query();
+    let graphs = request.requirements().assembly() == DatasetAssembly::CredentialNamedGraphs;
     if query.len() <= MAX_QUERY_BYTES
-        && matches!(check_query_text_profile(query), Err(crate::Error(GRAPH_REFUSAL)))
+        && matches!(check_query_text_profile(query, graphs), Err(crate::Error(GRAPH_REFUSAL)))
     {
         return Err(fail(BackendFailure::Unsupported, phase, "vcq-authrdf-graph-unsupported"));
     }
@@ -515,7 +531,7 @@ fn checked_v5_admission(
     admission: &Admission,
     phase: Phase,
 ) -> Result<Admission, ProtocolError> {
-    reject_graph_request(request.query(), phase)?;
+    reject_graph_request(request, phase)?;
     checked_admission(capabilities, request, admission, phase)
 }
 
@@ -866,6 +882,17 @@ mod tests {
         authority: ScopeAuthority,
         rows: u32,
     ) -> (StoredRequest, Admission) {
+        setup_with(contract, form, query, authority, rows, DatasetAssembly::UnionDefaultGraph)
+    }
+
+    fn setup_with(
+        contract: ResultContract,
+        form: QueryForm,
+        query: &str,
+        authority: ScopeAuthority,
+        rows: u32,
+        assembly: DatasetAssembly,
+    ) -> (StoredRequest, Admission) {
         let id = |text| Identifier::new(text).unwrap();
         let pin = ArtifactPin {
             sha256: [1; 32],
@@ -882,7 +909,7 @@ mod tests {
             source_evidence: Some(SourceEvidence::IssuerAuthenticated),
             status: Some(StatusPolicy::NotRequested),
             holder: Some(HolderPolicy::BearerAccepted),
-            assembly: DatasetAssembly::UnionDefaultGraph,
+            assembly,
             query_profile: QueryProfile {
                 dialect: id(QUERY_DIALECT),
                 fragment: id(QUERY_FRAGMENT),
@@ -911,7 +938,39 @@ mod tests {
     }
 
     #[test]
-    fn graph_requests_are_refused_before_authenticated_rdf_work() {
+    fn graph_requests_are_admitted_only_for_credential_named_graphs() {
+        for query in [
+            "ASK { GRAPH ?g { ?s ?p ?o } }",
+            "ASK { GRAPH <https://w3id.org/sparq/vcq#verifiedIssuers> { ?g ?p ?i } }",
+            "ASK { GRAPH ?g { ?vc <https://www.w3.org/2018/credentials#issuer> ?i } \
+             GRAPH <https://w3id.org/sparq/vcq#verifiedIssuers> { ?g ?p ?i } }",
+        ] {
+            let (request, admission) = setup_with(
+                ResultContract::AskBoolean,
+                QueryForm::Ask,
+                query,
+                ScopeAuthority::HolderDeclared,
+                4,
+                DatasetAssembly::CredentialNamedGraphs,
+            );
+            assert_eq!(admission.tuple().assembly, DatasetAssembly::CredentialNamedGraphs);
+            let capabilities = capabilities(admission.descriptor().clone(), SUITE).unwrap();
+            for phase in [Phase::Prepare, Phase::Verify] {
+                expected_v5_request(&request, admission.descriptor(), &policy(), phase).unwrap();
+                checked_v5_admission(&capabilities, &request, &admission, phase).unwrap();
+            }
+            let mut request = sentinel_request(&policy());
+            request.query = query.into();
+            crate::authenticated_rdf::check_query_profile(&request).unwrap();
+        }
+        // Dataset clauses stay outside the profile under either assembly.
+        let mut request = sentinel_request(&policy());
+        request.query = "ASK FROM NAMED <urn:g> { GRAPH ?g {} }".into();
+        assert!(crate::authenticated_rdf::check_query_profile(&request).is_err());
+    }
+
+    #[test]
+    fn graph_requests_are_refused_under_the_default_graph_assembly() {
         for query in [
             "ASK { GRAPH <urn:g> {} }",
             "ASK { GRAPH ?g { ?s ?p ?o } }",
@@ -934,13 +993,9 @@ mod tests {
                     expected
                 );
             }
-            let mut request = sentinel_request(&policy());
-            request.query = query.into();
-            assert!(matches!(crate::authenticated_rdf::check_query_profile(&request), Err(crate::Error(GRAPH_REFUSAL))));
+            assert!(matches!(check_query_text_profile(query, false), Err(crate::Error(GRAPH_REFUSAL))));
         }
-        let mut request = sentinel_request(&policy());
-        request.query = "ASK { VALUES ?x { \"GRAPH\" <urn:GRAPH> } # GRAPH\n }".into();
-        crate::authenticated_rdf::check_query_profile(&request).unwrap();
+        check_query_text_profile("ASK { VALUES ?x { \"GRAPH\" <urn:GRAPH> } # GRAPH\n }", false).unwrap();
     }
 
     fn bag(rows: usize) -> v3::CanonicalResult {

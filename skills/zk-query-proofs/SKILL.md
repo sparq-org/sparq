@@ -149,10 +149,12 @@ The [V5 model](references/authenticated-rdf-model.md) exposes
 `authenticated_rdf::check_rdf_sizes` for standard frame bounds and `RDFC_LIMITS`
 for canonicalization. V5 applies the selected suite's proof configuration byte
 limit. All configuration statements must share one blank subject. Credential
-documents must omit the `vcq:verifiedIssuer` predicate. For the low-level
-Solid profile, set `policy.mapping = Mapping::VerifiedIssuerGraphs` to enable
-named credential graphs. Only the guest generates the issuer links in the
-`vcq:verifiedIssuers` graph, after checking the credentials.
+documents must omit the `vcq:verifiedIssuer` predicate. The relation builds
+one named graph per credential, the `vcq:verifiedIssuers` graph and a default
+graph that merges the credential graphs (`Mapping::VerifiedIssuerGraphs`, the
+only mapping). Only the guest generates the issuer links, after checking the
+credentials. To attribute a claim to an issuer, join `GRAPH ?g` with the issuer
+graph; a default-graph pattern reads all credentials together.
 V5 uses RDFC-1.0 Appendix A for signature inputs and preserves its existing
 commitment encoding. Both the exact and V5 guests use the Appendix A graph
 encoder for CONSTRUCT. When that encoder changes, export and approve each
@@ -160,7 +162,8 @@ rebuilt image separately before verifying receipts. Earlier receipts cover
 only their recorded images. Regenerate VCQ
 descriptors because the [parameter digest](references/vcq-authenticated-rdf-adapter.md#policy-binding)
 includes the model's `MAX_WITNESS_BYTES`. The VCQ adapter accepts only hidden
-Ed25519 or ML-DSA-44 RDFC with listed keys and the default union. See the [guest build inputs](references/authenticated-rdf-guest.md#features-and-images).
+Ed25519 or ML-DSA-44 RDFC with listed keys, and admits `GRAPH` only for
+`CredentialNamedGraphs` requests. See the [guest build inputs](references/authenticated-rdf-guest.md#features-and-images).
 The [Lean operator model](../../formal/zk-sparql-lean/README.md) proves bag semantics
 for a hand-written fragment and lists the assumptions for relating it to Noir.
 SELECT release encoding and ORDER BY are outside that fragment.
@@ -228,8 +231,8 @@ The V5 host also exposes `AnswerPresentation`, `verify_answer_with_artifact` and
 `verify_answer_with_artifact_timed`. The timed entry point partitions the existing
 verifier work once, with an absent signature interval in hidden mode; see the
 [authenticated RDF guest reference](references/authenticated-rdf-guest.md) and its
-linked host measurement boundaries. Authenticated evaluator requests are limited to
-the default graph and receive a named host refusal for `GRAPH`. Size records distinguish serde_json number-array
+linked host measurement boundaries. Authenticated evaluator requests may use `GRAPH` over the credential
+graphs and the issuer graph. Size records distinguish serde_json number-array
 carriers from complete bincode companion encodings. These local diagnostics add no cryptographic
 assurance; external audit remains pending.
 

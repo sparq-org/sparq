@@ -53,8 +53,8 @@ that local declaration, `admit` could not select it. That is an implementation d
 The research [method registry](../../../research/vc-query-methods.json) lists
 `method:risc0-authenticated-rdf` version 5 with `adapter_available: false`. One genuine adapter
 receipt is now independently audited, for `select-bag-verifier-agreed` only. That is partial
-coverage of one of six declared tuples, so the value stays false for the six-tuple declaration.
-Six source capabilities are not six proven profiles. The adapter never reads the registry.
+coverage of one of the declared tuples, so the value stays false for the declaration.
+Declared source capabilities are not proven profiles. The adapter never reads the registry.
 
 ## API
 
@@ -91,9 +91,11 @@ Per credential, inside the pinned V5 guest and within fixed bounds, the relation
 - It verifies strict Ed25519 or pure ML-DSA-44 over `SHA-256(canonical config) || SHA-256(canonical document)`
   using RDFC-1.0 Appendix A for blank-node hashing and literal escaping.
 
-The commitment and query mapping retain the original V5 encoding. The model
-unions the canonical documents into one default graph with per-credential
-blank-node scopes and evaluates the V3 query over that union.
+The commitment retains the original V5 encoding. The model places each
+canonical document in its own named graph with a per-credential blank-node
+scope, writes the `vcq:verifiedIssuers` graph linking each credential graph to
+its authenticated issuer, makes the default graph the merge of the credential
+graphs and evaluates the V3 query over that dataset.
 
 This is a bounded canonical RDF profile, **not** a Data Integrity processor. It does no
 JSON-LD expansion or context handling, no `proofValue` multibase decoding and no DID or
@@ -109,15 +111,17 @@ field: an entry's `issuer` is the only issuer-to-key authorization.
   `urn:sparq:vcq:backend:risc0-zkvm:3.0.6:succinct`. The backend string equals the V3 adapter's,
   because both guests use the same SDK and receipt kind. Method, version, parameter set, parameter
   digest and artifact all differ from the V3 descriptor.
-- Six whole tuples: `SelectBag`, `AskBoolean` and `GraphRdfc10` (CONSTRUCT only), each under
-  `VerifierAgreedAnchor` and `HolderDeclared`. All are `ExactBounded`, with profile
+- Twelve whole tuples: `SelectBag`, `AskBoolean` and `GraphRdfc10` (CONSTRUCT only), each under
+  `VerifierAgreedAnchor` and `HolderDeclared`, each with assembly `UnionDefaultGraph` or
+  `CredentialNamedGraphs`. Both assemblies evaluate over the same relation dataset. All are
+  `ExactBounded`, with profile
   `urn:sparq:vcq:dialect:sparq-sparql11-graph-results:v3` / `urn:sparq:vcq:fragment:v3-static-admission`
-  (the V3 language, unchanged). Assembly is `UnionDefaultGraph` and source evidence is
+  (the V3 language, unchanged). Source evidence is
   `IssuerAuthenticated`, with suite `urn:sparq:vcq:suite:di-eddsa-rdfc-2022:v5-bounded-canonical-rdf`
   or `urn:sparq:vcq:suite:di-mldsa44-rdfc-2024:v5-bounded-canonical-rdf`.
   Every tuple of an instance names the single suite selected by its policy.
   Status is `NotRequested` and the holder `BearerAccepted`. Mapping is
-  `urn:sparq:vcq:map:v5-scoped-canonical-union` and linking is
+  `urn:sparq:vcq:map:v5-verified-issuer-graphs` and linking is
   `urn:sparq:vcq:link:authenticated-dataset-evaluation`.
 - Enforcers: authenticity, mapping, linking and query are all declared as the relation
   `urn:sparq:vcq:relation:risc0-authenticated-rdf-v5-guest`. The anchor is the public host check
@@ -139,8 +143,9 @@ These requests are rejected at admission (`TupleUnsupported`, `QueryProfileUnsup
 - another dialect;
 - a V3 or other-policy descriptor.
 
-The authenticated request check refuses GRAPH as `vcq-authrdf-graph-unsupported`
-at preparation and verification. The typed query-shape check rejects a form
+For a `UnionDefaultGraph` request, the authenticated request check refuses GRAPH as
+`vcq-authrdf-graph-unsupported` at preparation and verification. A
+`CredentialNamedGraphs` request may use GRAPH. The typed query-shape check rejects a form
 mismatch, an ordered SELECT, DESCRIBE, an
 explicit base IRI, a parse failure, an unadmitted query and an oversized query.
 
@@ -158,8 +163,7 @@ explicit base IRI, a parse failure, an unadmitted query and an oversized query.
   the digest, while table order does not.
 - The model policy has no `created` or controller field. `created` is a signed proof option
   inside each credential. The signature and the commitment's proof-configuration hash cover it.
-- This adapter accepts hidden `EddsaRdfc2022` or `Mldsa44Rdfc2024` with listed keys and
-  `ScopedCanonicalUnion`. The [V5 model](authenticated-rdf-model.md#relation)
+- This adapter accepts hidden `EddsaRdfc2022` or `Mldsa44Rdfc2024` with listed keys. The [V5 model](authenticated-rdf-model.md#relation)
   also supports P-256 and the Ed25519 Merkle suite through its separate API.
 - Invalid policies reject as `invalid` `vcq-authrdf-policy-invalid` at `request`:
   - an empty table, or more than 16 keys;
@@ -249,7 +253,7 @@ not run there. It ran separately for one declared case; see
   provenance upgrade, wrong anchor, wrong version, wrong result kind and row excess reject. The
   expected request must refuse a mismatched or invalid policy. No proof.
 - **Native gates** (`host/tests/vcq_authenticated.rs`, published W3C vector, no proof):
-  - the descriptor and six tuples, and separation from V3;
+  - the descriptor and twelve tuples, and separation from V3;
   - the hand-computed `policy_digest` and `parameter_digest` composition;
   - that each of 17 policy mutations changes the policy, parameter and descriptor digests, the
     nonce and the V5 request digest, while table order does not;

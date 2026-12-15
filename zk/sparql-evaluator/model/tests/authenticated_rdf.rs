@@ -1159,10 +1159,12 @@ fn appendix_a_signatures_preserve_the_v5_commitment() {
     let proof = sparq_canon::canonicalize_nquads(&credential.proof_config).unwrap();
     let data = [Sha256::digest(proof), Sha256::digest(canonical)].concat();
     credential.signature = key(1).sign(&data).to_bytes().to_vec();
-    // Commitment captured on d93f5926b with the same RDF, policy and salt.
+    // Commitment first captured on d93f5926b with the same RDF, policy and salt,
+    // and captured again when the policy digest framed the credential-graph
+    // mapping tag; the commitment encoding is unchanged.
     assert_eq!(
         authenticate(vec![credential.clone()]).unwrap(),
-        hex("8c1d2ad07aca4923deda265a009f123420427424fbeb49cfec10194815e2d781")
+        hex("7c96619087123e421c183fb3f0362f87fb5f2f55c664f2a62cb2d82c65fdd162")
     );
     credential.signature = old_signature;
     assert!(authenticate(vec![credential]).is_err());

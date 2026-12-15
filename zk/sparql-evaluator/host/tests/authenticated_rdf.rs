@@ -344,9 +344,9 @@ fn mldsa44_solid_target_and_policy_controls() {
     reordered.dataset.credentials.reverse();
     assert_eq!(auth::evaluate(&reordered).unwrap(), journal);
     let mut changed = witness.request.clone();
-    changed.policy.mapping = auth::Mapping::ScopedCanonicalUnion;
+    changed.policy.evaluation.dataset.max_rows -= 1;
     assert!(auth::bind_journal(&journal, &changed).is_err());
-    assert!(check_query_profile(&changed).is_err());
+    check_query_profile(&witness.request).unwrap();
     journal.cryptosuite = "eddsa-rdfc-2022".into();
     assert!(auth::bind_journal(&journal, &witness.request).is_err());
     let mut wrong = witness.clone();

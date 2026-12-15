@@ -146,7 +146,9 @@ impl ProofMethod for ZkVm {
             mode,
             disclosure,
             result_kind: ResultKind::Exact,
-            profile: QueryProfile::DefaultGraph,
+            // The relation builds one graph per credential, the issuer graph and
+            // their default-graph merge, so GRAPH is admitted.
+            profile: QueryProfile::CredentialGraphs,
             suite: self.suite.name(),
             verification_key: self.image_id.iter().flat_map(|n| n.to_le_bytes()).collect(),
             parameters: BTreeMap::new(),
