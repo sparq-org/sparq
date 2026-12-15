@@ -140,8 +140,8 @@ evidence hooks on the trait alone do not implement the protocol checks.
   When contributing credentials share an issuer IRI, the holder tries the
   choices first by issuer IRI, then by the hash of the signed N-Triples, and
   presents the first that proves. More than 64 choices give
-  `Rejection::ZkRdf(SelectionLimit)`; no proving choice gives
-  `ResultNotProvable`. Each contributing view must show the
+  `Rejection::SelectionLimit`; no proving choice gives
+  `Rejection::ZkRdf(ResultNotProvable)`. Each contributing view must show the
   credential type and the authorized issuer IRI on one root. The commitment
   covers only the selected view, including hidden-term placeholders.
   Leave `Options::salt` unset.
