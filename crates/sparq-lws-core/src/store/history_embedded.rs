@@ -475,13 +475,14 @@ pub(super) fn change_subtree(
 ///
 /// The checks read every graph, but only a graph that names one of the keys now, or that
 /// `updates` names, can name one once `updates` has run. A fork of those graphs (every slot of
-/// each name) gives the checks the answer the whole dataset would.
+/// each name) gives the checks the answer the whole dataset would. An in-memory graph updates in
+/// place and takes no fork, so it gets no scope.
 fn reclaim_scope(
     graph: &ActorGraph,
     updates: &[String],
     retired: &[String],
 ) -> Result<Option<Vec<oxrdf::Term>>, SparqError> {
-    if retired.is_empty() {
+    if retired.is_empty() || !graph.is_directory_backed() {
         return Ok(None);
     }
     let request = sparq_engine::parse_update_rec2013(&updates.join(";\n"))
