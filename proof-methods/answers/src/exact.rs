@@ -3,18 +3,34 @@ use super::*;
 use sparq_merkle_suite::columns;
 use sparq_zk_exact as g16;
 
+type Consent = dyn Fn(&g16::Request) -> Option<usize> + Send + Sync;
+
 pub struct ExactG16 {
+    origin: String,
+    consent: Box<Consent>,
     owner: g16::VerifierKey,
     holder: g16::Approved,
 }
 
 impl ExactG16 {
     /// Accept only holder-validated artifacts, pinned in the stored declaration.
-    pub fn new(owner: g16::VerifierKey, holder: g16::Approved) -> Outcome<Self> {
+    /// Bind the authenticated origin independently of the request. Consent
+    /// selects a local index and authorizes disclosure of either ASK result.
+    pub fn new(
+        owner: g16::VerifierKey,
+        holder: g16::Approved,
+        origin: impl Into<String>,
+        consent: impl Fn(&g16::Request) -> Option<usize> + Send + Sync + 'static,
+    ) -> Outcome<Self> {
         if owner.digest() != holder.digest() {
             return Err(Rejection::Pin);
         }
-        Ok(Self { owner, holder })
+        Ok(Self {
+            owner,
+            holder,
+            origin: origin.into(),
+            consent: Box::new(consent),
+        })
     }
     pub fn verifier(&self) -> &g16::VerifierKey {
         &self.owner
@@ -50,6 +66,7 @@ impl ExactG16 {
             until: r.valid_until,
             max_bytes: r.max_presentation_bytes,
             max_results: r.max_result_size,
+            allowed_types: vec![columns::LICENCE.into()],
             min_credentials: 1,
             max_credentials: 1,
             verification_key: self.owner.digest(),
@@ -80,6 +97,10 @@ impl ProofMethod for ExactG16 {
             parameters: BTreeMap::from([
                 ("profile", g16::PROFILE.into()),
                 ("schema", columns::LICENCE.into()),
+                (
+                    "allowedTypes",
+                    serde_json::json!([columns::LICENCE]).to_string(),
+                ),
                 ("minCredentials", "1".into()),
                 ("maxCredentials", "1".into()),
             ]),
@@ -96,14 +117,34 @@ impl ProofMethod for ExactG16 {
         digest: Digest,
         wallet: &Wallet,
         _salt: Digest,
-        _now: &dyn Fn() -> u64,
+        now: &dyn Fn() -> u64,
     ) -> Outcome<Evidence> {
-        let req = self.request(r, digest)?;
-        req.admit(self.holder.digest()).map_err(reject)?;
-        let [c] = wallet.columns.as_slice() else {
-            return Err(Rejection::Credential);
-        };
-        let e = self.holder.prove(&req, c).map_err(reject)?;
+        let refuse = Rejection::Refused;
+        let req = self.request(r, digest).map_err(|_| refuse)?;
+        if !r.modes.contains(&Mode::Hidden) || r.digest() != Ok(digest) {
+            return Err(refuse);
+        }
+        r.check_time(now()).map_err(|_| refuse)?;
+        // The false result is the larger encoding. Reserve it regardless of
+        // the credential or which answer the holder will eventually compute.
+        let bound = presentation(
+            r,
+            &self.declaration(),
+            digest,
+            Evidence {
+                result: Answer::Ask(false),
+                commitment: [0; 32],
+                proof: vec![0; 128],
+            },
+        );
+        if bound.encode().len() > r.max_presentation_bytes as usize {
+            return Err(refuse);
+        }
+        let e = self
+            .holder
+            .prove(&req, &self.origin, &wallet.columns, &self.consent)
+            .map_err(|_| refuse)?;
+        r.check_time(now()).map_err(|_| refuse)?;
         Ok(Evidence {
             result: Answer::Ask(e.answer),
             commitment: e.commitment,

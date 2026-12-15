@@ -439,6 +439,7 @@ fn measure_draft(
         until: req.valid_until,
         max_bytes: req.max_presentation_bytes,
         max_results: req.max_result_size,
+        allowed_types: vec![sparq_merkle_suite::columns::LICENCE.into()],
         min_credentials: 1,
         max_credentials: 1,
         checks: vec![],
@@ -469,7 +470,13 @@ fn measure_draft(
         let local = StoredRequest::read(stored.bytes(), template.issuers.clone(), holder)
             .expect("read request");
         let bytes = local
-            .present(holder, &wallet.columns[0], fixtures::now, |_, _| true)
+            .present(
+                holder,
+                fixtures::AUDIENCE,
+                &wallet.columns,
+                fixtures::now,
+                |_| Some(0),
+            )
             .expect("presentation");
         proving.push(start.elapsed().as_secs_f64() * 1e3);
         let start = Instant::now();
@@ -538,7 +545,8 @@ fn main() {
                 .expect("cached validation");
             let cached_s = start.elapsed().as_secs_f64();
             (
-                ExactG16::new(owner, approved).expect("matching keys"),
+                ExactG16::new(owner, approved, fixtures::AUDIENCE, |_| Some(0))
+                    .expect("matching keys"),
                 setup_s,
                 cold_s,
                 cached_s,
@@ -546,7 +554,11 @@ fn main() {
             )
         });
         let issued = [Variant::Base, Variant::AgeFlag].map(|variant| {
-            let cost = time(reps, || (), |()| authority.issue(method, variant));
+            let cost = if method == Method::ExactG16 {
+                time(reps, || (), |()| authority.issue_columns(variant))
+            } else {
+                time(reps, || (), |()| authority.issue(method, variant))
+            };
             (variant, cost, authority.issue(method, variant))
         });
         for q in licence::QUERIES.iter().filter(|q| {
@@ -641,7 +653,10 @@ fn main() {
                 }
                 Err(e) => {
                     assert!(
-                        is_refusal(&e),
+                        is_refusal(&e)
+                            || (method == Method::ExactG16
+                                && e == Rejection::Refused
+                                && sparq_zk_exact::Plan::lower(q.query.text).is_err()),
                         "{} {}: holder fails: {e:?} {}",
                         method.name(),
                         q.query.id,
@@ -668,7 +683,7 @@ fn exact_adapter() {
     let key = sparq_zk_exact::HolderCache::default()
         .prefetch(owner.digest(), &setup.encode())
         .unwrap();
-    let method = ExactG16::new(owner, key).unwrap();
+    let method = ExactG16::new(owner, key, fixtures::AUDIENCE, |_| Some(0)).unwrap();
     let declaration = method.declaration();
     assert_eq!(declaration.mode, Mode::Hidden);
     assert_eq!(declaration.result_kind, ResultKind::Exact);
@@ -679,8 +694,47 @@ fn exact_adapter() {
     let store = Store::default();
     let check =
         |r: &Request, p: &AnswerPresentation| verify(&method, r, &p.encode(), &verifier(&store));
+    let deny = ExactG16::new(
+        method.verifier().clone(),
+        method.approved().clone(),
+        fixtures::AUDIENCE,
+        |_| None,
+    )
+    .unwrap();
+    let relay = ExactG16::new(
+        method.verifier().clone(),
+        method.approved().clone(),
+        "https://relay.example/",
+        |_| panic!("origin before consent"),
+    )
+    .unwrap();
+    for m in [&deny, &relay] {
+        for w in [&wallet, &Wallet::default()] {
+            assert_eq!(prove(m, &req, w, &options()), Err(Rejection::Refused));
+        }
+    }
     let mut p = prove(&method, &req, &wallet, &options()).unwrap();
     assert_eq!(p.result, Answer::Ask(true));
+    let no_lookup = ExactG16::new(
+        method.verifier().clone(),
+        method.approved().clone(),
+        fixtures::AUDIENCE,
+        |_| panic!("public checks before consent"),
+    )
+    .unwrap();
+    let mut short = req.clone();
+    short.max_presentation_bytes = p.encode().len() as u32;
+    let mut wrong_type = req.clone();
+    wrong_type.methods[0]
+        .parameters
+        .insert("allowedTypes", r#"["urn:other"]"#.into());
+    for bad in [short, wrong_type] {
+        assert_eq!(
+            prove(&no_lookup, &bad, &wallet, &options()),
+            Err(Rejection::Refused)
+        );
+        assert!(check(&bad, &p).is_err());
+    }
     let fresh = prove(&method, &req, &wallet, &options()).unwrap();
     assert_eq!(fresh.encode().len(), p.encode().len());
     assert_ne!(fresh.commitment, p.commitment);
@@ -697,28 +751,27 @@ fn exact_adapter() {
     mixed.methods.push(FullDisclosure.declaration());
     assert_eq!(
         prove(&method, &mixed, &wallet, &options()),
-        Err(Rejection::Method)
+        Err(Rejection::Refused)
     );
     let mut mixed = req.clone();
     mixed.keys.extend(authority.keys(Method::Full));
     assert_eq!(
         prove(&method, &mixed, &wallet, &options()),
-        Err(Rejection::Issuer)
+        Err(Rejection::Refused)
     );
     let mut many = authority.issue(Method::ExactG16, Variant::Base);
     many.columns.extend(wallet.columns.clone());
-    assert_eq!(
-        prove(&method, &req, &many, &options()),
-        Err(Rejection::Credential)
-    );
+    let selected = prove(&method, &req, &many, &options()).unwrap();
+    assert_eq!(selected.result, negative.result);
+    assert_eq!(selected.encode().len(), negative.encode().len());
     many.columns.clear();
     assert_eq!(
         prove(&method, &req, &many, &options()),
-        Err(Rejection::Credential)
+        Err(Rejection::Refused)
     );
     req.required_checks.push("validityTime".into());
     assert_eq!(
         prove(&method, &req, &wallet, &options()),
-        Err(Rejection::UnsupportedChecks)
+        Err(Rejection::Refused)
     );
 }

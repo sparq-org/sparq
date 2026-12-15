@@ -215,14 +215,23 @@ positive ASK hides the amount.
 For the experimental `exact-g16` row, generate the verifier's own
 `sparq_zk_exact::Setup`, obtain `owner = setup.verifier()?` and call
 `HolderCache::prefetch` with the requested VK digest and encoded setup before
-accessing the wallet. Pass both roles to `ExactG16::new(owner, approved)?`.
-Use only its declaration, only `Key::Columns` issuers sharing the driving
-licence schema and one `columns::Credential` in `Wallet::columns`.
+accessing the wallet. Fetch unconditionally, including on cache hits.
+Use `ExactG16::new(owner, approved, origin, consent)?` with an independently
+authenticated peer origin. At wallet import push the result of
+`sparq_zk_exact::Imported::import(&credential)?` into `Wallet::columns`.
+Use only the method declaration and `Key::Columns` issuers sharing the driving
+licence schema. The declaration pins the singleton allowed type list.
+Consent receives `&sparq_zk_exact::Request` before wallet lookup and evaluation.
+Return `Some(index)` to select one entry and authorize either answer or
+`None` to decline. Holder failures give `Rejection::Refused`. Use a fixed
+public send slot because proving time can depend on the witness.
 Keep the challenge tied to the originating session and credit only that session.
 Offer the method's own declaration and use `AnswerPresentation::encode`
 for its fixed-width multibase fields. The exact ASK can return false.
 Only listed issuer policy is available. The comparison uses the local
 half-open window. The nested draft measurement uses a separate stored
-request, consent callback and inclusive clock checks. See the
+request with `allowed_types: vec![columns::LICENCE.into()]` and inclusive
+clock checks. Call `stored.present(&approved, origin, &wallet.columns, now, consent)`.
+See the
 [exact crate](../../crates/sparq-zk-exact/README.md) for designated trust,
 issuer assertions and the unaudited disclosure target.

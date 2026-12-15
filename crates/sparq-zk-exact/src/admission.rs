@@ -28,6 +28,8 @@ pub struct Request {
     pub min_credentials: u8,
     pub max_credentials: u8,
     pub verification_key: Digest,
+    /// This plan admits only the singleton driving licence allowlist.
+    pub allowed_types: Vec<String>,
     pub issuers: Vec<Issuer>,
     pub checks: Vec<String>,
     pub query: String,
@@ -105,7 +107,7 @@ impl Request {
         if (self.min_credentials, self.max_credentials) != (1, 1) {
             return Err(Error::Capacity);
         }
-        if !(1..=2).contains(&self.issuers.len()) {
+        if self.allowed_types != [columns::LICENCE] || !(1..=2).contains(&self.issuers.len()) {
             return Err(Error::Issuer);
         }
         for (i, k) in self.issuers.iter().enumerate() {

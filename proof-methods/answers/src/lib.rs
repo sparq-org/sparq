@@ -48,6 +48,8 @@ pub type Outcome<T> = Result<T, Rejection>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rejection {
+    /// Uniform holder response for an exact-g16 presentation that was not sent.
+    Refused,
     PresentationSize,
     Malformed,
     InvalidRequest,
@@ -144,7 +146,7 @@ pub struct Wallet {
     pub bbs: Vec<sd::BaseCredential>,
     pub selective: Vec<sd::BaseCredential>,
     pub circuit: Vec<Credential>,
-    pub columns: Vec<sparq_merkle_suite::columns::Credential>,
+    pub columns: Vec<sparq_zk_exact::Imported>,
     pub zkrdf: Vec<sparq_zkrdf::Credential>,
 }
 
@@ -279,21 +281,49 @@ pub fn prove(
     wallet: &Wallet,
     options: &Options<'_>,
 ) -> Outcome<AnswerPresentation> {
-    let digest = request.digest()?;
     let declaration = method.declaration();
-    admit(request, &declaration, declaration.iri, declaration.suite)?;
+    let result = prepare_answer(method, request, wallet, options, &declaration);
+    if declaration.iri == sparq_zk_exact::METHOD {
+        return result.map_err(|_| Rejection::Refused);
+    }
+    result
+}
+
+fn prepare_answer(
+    method: &dyn ProofMethod,
+    request: &Request,
+    wallet: &Wallet,
+    options: &Options<'_>,
+    declaration: &Declaration,
+) -> Outcome<AnswerPresentation> {
+    let digest = request.digest()?;
+    admit(request, declaration, declaration.iri, declaration.suite)?;
     request.check_time((options.now)())?;
     if !request.modes.contains(&declaration.mode) {
         return Err(Rejection::Mode);
     }
-    query::check(request, &declaration, None)?;
+    query::check(request, declaration, None)?;
     let salt = options.salt.unwrap_or_else(|| {
         let mut salt = [0; 32];
         OsRng.fill_bytes(&mut salt);
         salt
     });
     let evidence = method.make_evidence(request, digest, wallet, salt, options.now)?;
-    let answer = AnswerPresentation {
+    let answer = presentation(request, declaration, digest, evidence);
+    check_statement(request, declaration, &answer)?;
+    if answer.encode().len() > request.max_presentation_bytes as usize {
+        return Err(Rejection::PresentationSize);
+    }
+    Ok(answer)
+}
+
+fn presentation(
+    request: &Request,
+    declaration: &Declaration,
+    digest: Digest,
+    evidence: Evidence,
+) -> AnswerPresentation {
+    AnswerPresentation {
         method: declaration.iri.into(),
         suite: declaration.suite.into(),
         request_digest: digest,
@@ -304,12 +334,7 @@ pub fn prove(
         result_kind: declaration.result_kind,
         result: evidence.result,
         proof: multibase(&evidence.proof),
-    };
-    check_statement(request, &declaration, &answer)?;
-    if answer.encode().len() > request.max_presentation_bytes as usize {
-        return Err(Rejection::PresentationSize);
     }
-    Ok(answer)
 }
 
 /// Algorithm 2 for the local JSON carrier. Limit bytes before decoding anything.

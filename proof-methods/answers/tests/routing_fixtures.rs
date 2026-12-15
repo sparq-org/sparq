@@ -23,7 +23,7 @@ fn method(m: Method) -> &'static dyn ProofMethod {
                 let key = sparq_zk_exact::HolderCache::default()
                     .prefetch(owner.digest(), &setup.encode())
                     .unwrap();
-                ExactG16::new(owner, key).unwrap()
+                ExactG16::new(owner, key, fixtures::AUDIENCE, |_| Some(0)).unwrap()
             })
         }
         Method::Circuit => unreachable!("needs nargo and bb"),
@@ -59,7 +59,7 @@ fn exact_g16_admits_only_the_age_query() {
         let expected = if id == "age" {
             Ok(Answer::Ask(true))
         } else {
-            Err(Rejection::UnsupportedQuery)
+            Err(Rejection::Refused)
         };
         assert_eq!(outcome(&authority, Method::ExactG16, id), expected, "{id}");
     }

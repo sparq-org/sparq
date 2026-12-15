@@ -4,7 +4,7 @@ use ark_ec::{AffineRepr, CurveGroup};
 use ark_ed_on_bn254::{EdwardsAffine as Point, EdwardsProjective, Fr as Scalar};
 use ark_ff::{BigInteger, PrimeField};
 use sha2::{Digest as _, Sha256};
-use sparq_merkle_suite::columns::{identity, limbs, MESSAGE, SUITE};
+use sparq_merkle_suite::columns::{identity, limbs, schema_digest, MESSAGE, SUITE};
 use sparq_zk::poseidon2::hash;
 use std::sync::LazyLock;
 
@@ -49,6 +49,7 @@ pub fn commit(message: Fr, r: Scalar) -> Point {
 pub struct Statement {
     pub context: [Fr; 2],
     pub keys: [[Fr; 5]; 2],
+    pub schema_digest: [Fr; 2],
     pub has_second: bool,
     pub cutoff: u32,
     pub answer: bool,
@@ -95,6 +96,7 @@ impl Statement {
         Self {
             context: limbs(&context),
             keys,
+            schema_digest: schema_digest(&req.allowed_types[0]),
             has_second: req.issuers.len() == 2,
             cutoff,
             answer,
@@ -105,6 +107,7 @@ impl Statement {
         let mut words = vec![STATEMENT.into()];
         words.extend(self.context);
         words.extend(self.keys.into_iter().flatten());
+        words.extend(self.schema_digest);
         words.extend([
             self.has_second.into(),
             self.cutoff.into(),

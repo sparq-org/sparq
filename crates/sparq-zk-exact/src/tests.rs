@@ -28,6 +28,7 @@ pub(super) fn request(key: Digest) -> Request {
         min_credentials: 1,
         max_credentials: 1,
         verification_key: key,
+        allowed_types: vec![columns::LICENCE.into()],
         issuers: vec![issuer(1), issuer(2)],
         checks: vec![],
         query: QUERY.into(),
@@ -59,6 +60,10 @@ pub(super) fn licence(i: u8, dates: &[&str], flag: bool) -> Credential {
     .unwrap()
 }
 
+pub(super) fn imported(i: u8, dates: &[&str], flag: bool) -> Imported {
+    Imported::import(&licence(i, dates, flag)).unwrap()
+}
+
 fn satisfied(r: Relation) -> bool {
     let a = r.assignment().unwrap();
     let m = &TEMPLATE.matrices;
@@ -72,7 +77,7 @@ fn exact_bit() {
     let mut r = Relation::prepare(
         &req,
         req.admit([1; 32]).unwrap(),
-        &licence(2, &["2009-05-23"], true),
+        &imported(2, &["2009-05-23"], true),
     )
     .unwrap();
     assert!(r.statement.answer);
@@ -100,21 +105,28 @@ fn e2e() {
     ));
     assert!(matches!(cache.prefetch([0; 32], &bytes), Err(Error::Key)));
     let mut req = request(verifier.digest());
-    let mut invalid = licence(1, &[], false);
-    invalid.document.clear();
     let mut unpinned = req.clone();
     unpinned.verification_key = [0; 32];
     assert!(matches!(
-        approved.prove(&unpinned, &invalid),
-        Err(Error::Key)
+        approved.prove(&unpinned, &req.domain, &[], |_| panic!("before consent")),
+        Err(Error::Refused)
     ));
-    let c = licence(1, &["1990-04-12"], false);
-    let e = approved.prove(&req, &c).unwrap();
+    let mut source = licence(1, &["1990-04-12"], false);
+    let c = Imported::import(&source).unwrap();
+    source.document.clear();
+    assert!(Imported::import(&source).is_err());
+    let prove = |r: &Request, c: &Imported| {
+        approved.prove(r, &r.domain, std::slice::from_ref(c), |_| Some(0))
+    };
+    let e = prove(&req, &c).unwrap();
     assert!(e.answer);
     verifier.verify(&req, &e).unwrap();
     let mut damaged = approved.clone();
     std::sync::Arc::make_mut(&mut damaged.pk).delta_g1 = Default::default();
-    assert!(matches!(damaged.prove(&req, &c), Err(Error::Proof)));
+    assert!(matches!(
+        damaged.prove(&req, &req.domain, std::slice::from_ref(&c), |_| Some(0)),
+        Err(Error::Refused)
+    ));
     for (i, dates, flag, expected) in [
         (1, vec!["1990-04-12"], true, true),
         (2, vec!["2009-05-23"], false, true),
@@ -123,7 +135,7 @@ fn e2e() {
         (1, vec!["2010-01-01", "2012-02-29"], false, false),
         (2, vec!["2010-01-01", "2000-02-29"], true, true),
     ] {
-        let other = approved.prove(&req, &licence(i, &dates, flag)).unwrap();
+        let other = prove(&req, &imported(i, &dates, flag)).unwrap();
         assert_eq!(other.answer, expected);
         assert_ne!(other.proof, e.proof);
         assert_ne!(other.commitment, e.commitment);
@@ -131,6 +143,9 @@ fn e2e() {
         verifier.verify(&req, &other).unwrap();
     }
     for change in [
+        |r: &mut Request| r.allowed_types[0].push('x'),
+        |r: &mut Request| r.allowed_types.clear(),
+        |r: &mut Request| r.allowed_types.push(columns::LICENCE.into()),
         |r: &mut Request| r.digest[0] ^= 1,
         |r: &mut Request| r.domain.push('x'),
         |r: &mut Request| r.challenge[0] ^= 1,
@@ -199,23 +214,33 @@ fn e2e() {
     req.verification_key = verifier.digest();
     req.query = QUERY.replace("2009-05-23", "1990-04-11");
     req.issuers.truncate(1);
-    assert!(!approved.prove(&req, &c).unwrap().answer);
+    assert!(!prove(&req, &c).unwrap().answer);
     req.issuers[0] = issuer(3);
-    assert!(matches!(approved.prove(&req, &c), Err(Error::Issuer)));
+    assert!(matches!(prove(&req, &c), Err(Error::Refused)));
     draft(&approved, &verifier, &c);
 }
 
-fn draft(approved: &Approved, v: &VerifierKey, c: &Credential) {
+fn draft(approved: &Approved, v: &VerifierKey, c: &Imported) {
     use service::{Acceptance, StoredRequest};
     let session = [33; 32];
     let req = request(v.digest());
     let stored = StoredRequest::create(req.clone(), v, session).unwrap();
     let holder = StoredRequest::read(stored.bytes(), req.issuers.clone(), approved).unwrap();
-    let present = |c: &Credential| holder.present(approved, c, || req.from, |_, a| a).unwrap();
+    let present = |c: &Imported| {
+        holder
+            .present(
+                approved,
+                &req.domain,
+                std::slice::from_ref(c),
+                || req.from,
+                |_| Some(0),
+            )
+            .unwrap()
+    };
     let first = present(c);
     for other in [
         present(c),
-        present(&licence(2, &["2009-05-23", "2011-04-18"], true)),
+        present(&imported(2, &["2009-05-23", "2011-04-18"], true)),
     ] {
         assert_eq!(first.len(), other.len());
         let json = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes).unwrap();
@@ -227,23 +252,63 @@ fn draft(approved: &Approved, v: &VerifierKey, c: &Credential) {
         a["proof"]["proofValue"] = b["proof"]["proofValue"].clone();
         assert_eq!(a, b);
     }
+    let wallet = std::slice::from_ref(c);
+    for (origin, now) in [
+        ("https://relay.example", req.from),
+        (&*req.domain, req.until + 1),
+    ] {
+        assert_eq!(
+            holder.present(
+                approved,
+                origin,
+                wallet,
+                || now,
+                |_| panic!("invalid request")
+            ),
+            Err(Error::Refused)
+        );
+    }
+    for entries in [&[][..], wallet] {
+        let called = std::cell::Cell::new(false);
+        assert_eq!(
+            holder.present(
+                approved,
+                &req.domain,
+                entries,
+                || req.until,
+                |r| {
+                    assert_eq!(r.domain, req.domain);
+                    called.set(true);
+                    None
+                }
+            ),
+            Err(Error::Refused)
+        );
+        assert!(called.get());
+        assert_eq!(
+            holder.present(approved, &req.domain, entries, || req.until, |_| Some(1)),
+            Err(Error::Refused)
+        );
+    }
     assert_eq!(
-        holder.present(approved, c, || req.until, |_, _| false),
-        Err(Error::Consent)
-    );
-    assert_eq!(
-        holder.present(approved, c, || req.until + 1, |_, _| true),
-        Err(Error::Window)
+        holder.present(
+            approved,
+            &req.domain,
+            &[imported(3, &[], false)],
+            || req.from,
+            |_| Some(0)
+        ),
+        Err(Error::Refused)
     );
     let mut doc: serde_json::Value = serde_json::from_slice(stored.bytes()).unwrap();
     doc["holderBinding"] = serde_json::json!({});
     assert!(matches!(
         StoredRequest::read(doc.to_string().as_bytes(), req.issuers.clone(), approved),
-        Err(Error::UnsupportedChecks)
+        Err(Error::Refused)
     ));
     doc.as_object_mut().unwrap().remove("holderBinding");
     let original = doc.clone();
-    for field in ["minCredentials", "maxCredentials", "schema"] {
+    for field in ["minCredentials", "maxCredentials", "schema", "allowedTypes"] {
         let mut changed = original.clone();
         changed["proofMethod"][0]["parameters"][field] = 0.into();
         assert!(StoredRequest::read(
@@ -286,7 +351,13 @@ fn draft(approved: &Approved, v: &VerifierKey, c: &Credential) {
         assert_eq!(check(&first), Err(Error::Replay));
         let other = StoredRequest::create(req.clone(), v, session).unwrap();
         let false_bytes = other
-            .present(approved, &licence(1, &[], false), || req.from, |_, a| !a)
+            .present(
+                approved,
+                &req.domain,
+                &[c.clone(), imported(1, &[], false)],
+                || req.from,
+                |_| Some(1),
+            )
             .unwrap();
         assert_eq!(check(&false_bytes), Err(Error::Encoding));
         assert_eq!(
@@ -376,7 +447,7 @@ fn admission_and_import() {
     ] {
         let mut changed = c.clone();
         change(&mut changed);
-        assert!(columns::open(&changed).is_err());
+        assert!(Imported::import(&changed).is_err());
     }
 }
 
@@ -384,7 +455,7 @@ fn admission_and_import() {
 fn complete_columns_and_signature_wires() {
     let req = request([1; 32]);
     let plan = req.admit([1; 32]).unwrap();
-    let c = licence(2, &["2009-05-24", "2000-02-29"], true);
+    let c = imported(2, &["2009-05-24", "2000-02-29"], true);
     let r = Relation::prepare(&req, plan, &c).unwrap();
     assert!(satisfied(r.clone()));
     for change in [
@@ -401,7 +472,7 @@ fn complete_columns_and_signature_wires() {
         change(&mut changed);
         assert!(!satisfied(changed));
     }
-    let false_case = Relation::prepare(&req, plan, &licence(1, &[], true)).unwrap();
+    let false_case = Relation::prepare(&req, plan, &imported(1, &[], true)).unwrap();
     assert!(!false_case.statement.answer);
     assert!(satisfied(false_case));
 }
@@ -437,6 +508,7 @@ fn differential_date_subsets() {
             .collect();
         let c = licence(1, &dates, mask % 2 == 0);
         let graph = sparq_core::Graph::load_str(&c.document, "ntriples").unwrap();
+        let c = Imported::import(&c).unwrap();
         let expected = sparq_engine::ask(&graph, QUERY).unwrap();
         let r = Relation::prepare(&req, plan, &c).unwrap();
         assert_eq!(r.statement.answer, expected);
@@ -482,6 +554,7 @@ fn differential_cutoff_policy() {
     ] {
         let c = licence(1, &date.into_iter().collect::<Vec<_>>(), false);
         let graph = sparq_core::Graph::load_str(&c.document, "ntriples").unwrap();
+        let c = Imported::import(&c).unwrap();
         for (query, admitted) in &cases {
             let mut req = request([1; 32]);
             req.query.clone_from(query);
@@ -505,7 +578,21 @@ fn signed_schema_and_required_slot() {
     let req = request([1; 32]);
     let c = licence(1, &[], false);
     let plan = req.admit([1; 32]).unwrap();
-    let r = Relation::prepare(&req, plan, &c).unwrap();
+    let r = Relation::prepare(&req, plan, &Imported::import(&c).unwrap()).unwrap();
+    for types in [
+        vec![],
+        vec!["urn:other".into()],
+        vec![columns::LICENCE.into(), "urn:other".into()],
+    ] {
+        let mut bad = req.clone();
+        bad.allowed_types = types;
+        assert!(matches!(bad.admit([1; 32]), Err(Error::Issuer)));
+    }
+    let mut other = req.clone();
+    other.allowed_types[0] = "urn:other".into();
+    let changed =
+        statement::Statement::new(&other, plan, r.statement.answer, r.statement.commitment);
+    assert_ne!(changed.public(), r.statement.public());
     let mut opening = columns::open(&c).unwrap();
     let signed = opening.message(&c.method, c.key, &c.salt).unwrap();
     opening.schema ^= 1;
@@ -513,6 +600,8 @@ fn signed_schema_and_required_slot() {
     for change in [
         |r: &mut Relation| r.selected = false,
         |r: &mut Relation| r.schema ^= 1,
+        |r: &mut Relation| r.statement.schema_digest[0] += Fr::from(1),
+        |r: &mut Relation| r.statement.schema_digest[1] += Fr::from(1),
         |r: &mut Relation| r.statement.keys[0][4] += Fr::from(1),
         |r: &mut Relation| r.count = 0,
     ] {
@@ -552,12 +641,10 @@ fn issuer_membership_and_padding() {
     use sparq_zk::sig::PublicKey;
     let mut req = request([1; 32]);
     let c = licence(1, &[], false);
+    let key = c.key;
+    let c = Imported::import(&c).unwrap();
     let torsion = EdwardsAffine::new_unchecked(Fr::from(0), -Fr::from(1));
-    for point in [
-        EdwardsAffine::default(),
-        torsion,
-        (c.key.0 + torsion).into(),
-    ] {
+    for point in [EdwardsAffine::default(), torsion, (key.0 + torsion).into()] {
         for i in 0..2 {
             let mut bad = req.clone();
             bad.issuers[i].key = PublicKey(point);
@@ -666,6 +753,59 @@ fn canonical_commitment_bases_and_encoding() {
             }
             assert_eq!(bytes, encode(&p));
             assert!(cs.is_satisfied().unwrap());
+        }
+    }
+}
+
+#[test]
+fn companion_signature_domains() {
+    use sparq_zk::sig;
+    let mut c = licence(1, &[], false);
+    let o = columns::open(&c).unwrap();
+    let m = o.message(&c.method, c.key, &c.salt).unwrap();
+    let legacy = sig::sign_deterministic(&keypair_from_seed(&[1; 32]), &m);
+    assert!(sig::verify(&c.key, &m, &legacy));
+    assert_ne!(legacy.r, c.signature.r);
+    assert!(!sig::verify(&c.key, &m, &c.signature));
+    assert!(!sig::columns::verify(&c.key, &m, &legacy));
+    c.signature = legacy;
+    assert!(Imported::import(&c).is_err());
+}
+
+#[test]
+#[ignore = "calendar sweep, run with --release"]
+fn calendar_agreement() {
+    use crate::r1cs::{date, Bit, Wire};
+    use ark_r1cs_std::prelude::*;
+    use ark_relations::gr1cs::ConstraintSystem;
+    use oxrdf::{Literal, NamedNode};
+    let datatype = NamedNode::new("http://www.w3.org/2001/XMLSchema#date").unwrap();
+    let cutoff = 20090523u32;
+    for year in (1..=9999u32).filter(|y| y % 4 == 0 || *y < 30 || *y > 9970 || y % 97 == 1) {
+        for (month, day) in [
+            (2, 28),
+            (2, 29),
+            (2, 30),
+            (1, 31),
+            (4, 30),
+            (4, 31),
+            (12, 31),
+            (13, 1),
+            (0, 1),
+            (1, 0),
+        ] {
+            let text = format!("{year:04}-{month:02}-{day:02}");
+            let literal = Literal::new_typed_literal(&text, datatype.clone());
+            let issuer = columns::date_code(&literal).ok();
+            let code = year * 10000 + month * 100 + day;
+            let cs = ConstraintSystem::new_ref();
+            let live = Bit::new_witness(cs.clone(), || Ok(true)).unwrap();
+            let through = Wire::new_witness(cs.clone(), || Ok(Fr::from(cutoff))).unwrap();
+            let (_, hit) = date(cs.clone(), code, &live, &through).unwrap();
+            assert_eq!(cs.is_satisfied().unwrap().then_some(code), issuer, "{text}");
+            if let Some(v) = issuer {
+                assert_eq!(hit.value().unwrap(), v <= cutoff, "{text}");
+            }
         }
     }
 }

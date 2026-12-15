@@ -198,6 +198,7 @@ impl Artifact {
         let (a, b, c, z, _, n) =
             LibsnarkReduction::instance_map_with_evaluation::<Fr, Domain<Fr>>(cs, &tau)?;
         let [a, b, c] = [a, b, c].map(Zeroizing::new);
+        let z = Zeroizing::new(z);
         let abc = Zeroizing::new(
             (0..a.len())
                 .map(|j| (*beta * a[j] + *alpha * b[j] + c[j]) * if j < 2 { *gi } else { *di })
@@ -211,7 +212,7 @@ impl Artifact {
         let h = Zeroizing::new(LibsnarkReduction::h_query_scalars::<Fr, Domain<Fr>>(
             n - 1,
             *tau,
-            z,
+            *z,
             *di,
         )?);
         let g = G1::generator();
@@ -423,6 +424,53 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "production key pairing checks, run with --release"]
+    fn production_key_perturbations() {
+        let key = Setup::generate().unwrap().0;
+        key.validate_queries(&TEMPLATE).unwrap();
+        macro_rules! change {
+            ($group:ty, $($field:ident).+ $([$index:expr])?) => {{
+                let mut changed = key.clone();
+                let p = &mut changed.$($field).+$([$index])?;
+                *p = (*p + <$group>::generator()).into();
+                assert!(changed.validate_queries(&TEMPLATE).is_err(), stringify!($($field).+$([$index])?));
+            }};
+        }
+        change!(G1Affine, pk.vk.alpha_g1);
+        change!(G1Affine, pk.beta_g1);
+        change!(G2Affine, pk.vk.beta_g2);
+        change!(G2Affine, pk.vk.gamma_g2);
+        change!(G1Affine, pk.delta_g1);
+        change!(G2Affine, pk.vk.delta_g2);
+        change!(G1Affine, pk.vk.gamma_abc_g1[0]);
+        change!(G1Affine, pk.vk.gamma_abc_g1[1]);
+        change!(G1Affine, powers[1]);
+        change!(G1Affine, powers[TEMPLATE.domain.size()]);
+        change!(G2Affine, tau);
+        change!(G2Affine, tau_n);
+        macro_rules! sample {
+            ($group:ty, $query:ident) => {{
+                let n = key.pk.$query.len();
+                for i in [0, n / 2, n - 1] {
+                    change!($group, pk.$query[i]);
+                }
+            }};
+        }
+        sample!(G1Affine, a_query);
+        sample!(G1Affine, b_g1_query);
+        sample!(G2Affine, b_g2_query);
+        sample!(G1Affine, l_query);
+        sample!(G1Affine, h_query);
+        let mut short = key.clone();
+        short.pk.h_query.pop();
+        assert_eq!(short.validate_queries(&TEMPLATE), Err(Error::Plan));
+        let mut swapped = key;
+        assert_ne!(swapped.pk.l_query[3], swapped.pk.l_query[4]);
+        swapped.pk.l_query.swap(3, 4);
+        assert_eq!(swapped.validate_queries(&TEMPLATE), Err(Error::Key));
+    }
+
+    #[test]
     fn canonical_key_and_owner_sanity() {
         use ark_bn254::Fq2;
         let (key, t) = fixture();
@@ -477,7 +525,7 @@ mod tests {
     #[test]
     #[ignore = "production template setup and validation, run with --release"]
     fn owner_registration_and_witness_independent_prefetch() {
-        use crate::tests::{licence, request};
+        use crate::tests::{imported, request};
         let mut setup = Setup::generate().unwrap();
         let bytes = setup.encode();
         let owner = setup.verifier().unwrap();
@@ -495,7 +543,7 @@ mod tests {
         let req = request(pin);
         let plan = req.admit(pin).unwrap();
         let assignment = |dates: &[&str]| {
-            Relation::prepare(&req, plan, &licence(1, dates, false))
+            Relation::prepare(&req, plan, &imported(1, dates, false))
                 .unwrap()
                 .assignment()
                 .unwrap()
@@ -517,9 +565,12 @@ mod tests {
             &cache.prefetch(pin, &bytes).unwrap().pk
         ));
         assert!(VerifierKey::register_own(&changed, record).is_err());
-        let c = licence(1, &[], false);
+        let c = imported(1, &[], false);
         restored
-            .verify(&req, &key.prove(&req, &c).unwrap())
+            .verify(
+                &req,
+                &key.prove(&req, &req.domain, &[c], |_| Some(0)).unwrap(),
+            )
             .unwrap();
     }
 }

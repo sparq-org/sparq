@@ -7,7 +7,7 @@ use ark_ec::PrimeGroup;
 use ark_ed_on_bn254::{EdwardsAffine, EdwardsProjective, Fr as Scalar};
 use ark_r1cs_std::prelude::*;
 use ark_relations::gr1cs::{ConstraintSynthesizer, Result};
-use sparq_merkle_suite::columns::{CAPACITY, COLUMN, MESSAGE, SCHEMA};
+use sparq_merkle_suite::columns::{schema_digest, CAPACITY, COLUMN, LICENCE, MESSAGE, SCHEMA};
 
 #[derive(Clone)]
 pub struct Relation {
@@ -102,9 +102,18 @@ impl ConstraintSynthesizer<Fr> for Relation {
         key.y.enforce_equal(&select(3)?)?;
         let cutoff = private(x.cutoff.into())?;
         let (count, column, answer) = self.scan(cs.clone(), &cutoff)?;
+        let [hi, lo] = x.schema_digest;
+        let digest = [private(hi)?, private(lo)?];
+        for (word, expected) in digest.iter().zip(schema_digest(LICENCE)) {
+            word.enforce_equal(&Wire::Constant(expected))?;
+        }
+        words.extend(digest.iter().cloned());
+        let [type_hi, type_lo] = digest;
         let message = sponge(&[
             constant(MESSAGE),
             schema,
+            type_hi,
+            type_lo,
             id1,
             id2,
             key.x.clone(),
@@ -120,7 +129,7 @@ impl ConstraintSynthesizer<Fr> for Relation {
         let r = Point::new_witness(cs.clone(), || Ok(self.nonce))?;
         r.enforce_not_equal(&Point::zero())?;
         let challenge = sponge(&[
-            constant(u64::from_be_bytes(*b"ZKSIG_C1")),
+            constant(sparq_zk::sig::columns::CHALLENGE),
             r.x.clone(),
             r.y.clone(),
             key.x.clone(),

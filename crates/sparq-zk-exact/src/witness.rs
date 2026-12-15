@@ -13,6 +13,40 @@ use ark_relations::gr1cs::{ConstraintSynthesizer, ConstraintSystem, SynthesisMod
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use rand::rngs::OsRng;
 use sparq_merkle_suite::columns::{self, Credential};
+use sparq_zk::sig;
+
+/// Immutable private wallet entry. Only import can construct one. The source
+/// graph is neither retained here nor reparsed during a presentation.
+#[derive(Clone)]
+pub struct Imported {
+    opening: columns::Opening,
+    method: String,
+    key: sig::PublicKey,
+    salt: [Fr; 2],
+    message: Fr,
+    signature: sig::Signature,
+    challenge: sig::InCircuitSchnorrWitness,
+}
+
+impl Imported {
+    pub fn import(c: &Credential) -> Result<Self> {
+        let opening = columns::open(c).map_err(|_| Error::Credential)?;
+        let message = opening
+            .message(&c.method, c.key, &c.salt)
+            .map_err(|_| Error::Credential)?;
+        let challenge =
+            sig::columns::witness(&c.key, &message, &c.signature).ok_or(Error::Credential)?;
+        Ok(Self {
+            opening,
+            method: c.method.clone(),
+            key: c.key,
+            salt: columns::limbs(&c.salt),
+            message,
+            signature: c.signature,
+            challenge,
+        })
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Evidence {
@@ -36,8 +70,8 @@ fn decode<T: CanonicalDeserialize + CanonicalSerialize>(bytes: &[u8]) -> Result<
 }
 
 impl Relation {
-    pub(crate) fn prepare(req: &Request, plan: Plan, c: &Credential) -> Result<Self> {
-        let o = columns::open(c).map_err(|_| Error::Credential)?;
+    pub(crate) fn prepare(req: &Request, plan: Plan, c: &Imported) -> Result<Self> {
+        let o = &c.opening;
         let index = req
             .issuers
             .iter()
@@ -46,22 +80,20 @@ impl Relation {
             })
             .ok_or(Error::Issuer)?;
         let Plan::AnyBirthDateThrough(cutoff) = plan;
-        let answer = o.dates.iter().any(|&d| d != 0 && d <= cutoff);
+        let answer = o
+            .dates
+            .iter()
+            .fold(false, |acc, &d| acc | ((d != 0) & (d <= cutoff)));
         let blinder = Scalar::rand(&mut OsRng);
-        let msg = o
-            .message(&c.method, c.key, &c.salt)
-            .map_err(|_| Error::Credential)?;
-        let statement = Statement::new(req, plan, answer, commit(msg, blinder));
-        let sig = sparq_zk::sig::in_circuit_witness(&c.key, &msg, &c.signature)
-            .ok_or(Error::Credential)?;
+        let statement = Statement::new(req, plan, answer, commit(c.message, blinder));
         Ok(Self {
             statement,
             selected: true,
             schema: o.schema,
-            e: sig.e,
-            quotient: sig.e_k,
+            e: c.challenge.e,
+            quotient: c.challenge.e_k,
             second: index == 1,
-            salt: columns::limbs(&c.salt),
+            salt: c.salt,
             header: o.header,
             count: o.count,
             dates: o.dates,
@@ -88,23 +120,29 @@ impl Relation {
 }
 
 impl Approved {
-    /// Evidence only. The carrier must enforce consent, time, size and replay.
-    pub fn prove(&self, req: &Request, c: &Credential) -> Result<Evidence> {
-        self.prove_with_consent(req, c, |_, _| true)
-    }
-
-    pub(crate) fn prove_with_consent(
+    /// Evidence only. Supply the authenticated peer origin independently.
+    /// Consent authorizes either answer and selects one local wallet index.
+    /// The carrier enforces time, byte bounds and replay protection.
+    pub fn prove(
         &self,
         req: &Request,
-        c: &Credential,
-        consent: impl FnOnce(&Request, bool) -> bool,
+        origin: &str,
+        wallet: &[Imported],
+        consent: impl FnOnce(&Request) -> Option<usize>,
     ) -> Result<Evidence> {
-        let plan = req.admit(self.verifier.digest)?;
+        if origin != req.domain {
+            return Err(Error::Refused);
+        }
+        let plan = req.admit(self.digest()).map_err(|_| Error::Refused)?;
+        let index = consent(req).ok_or(Error::Refused)?;
+        let c = wallet.get(index).ok_or(Error::Refused)?;
+        self.prove_selected(req, plan, c)
+            .map_err(|_| Error::Refused)
+    }
+
+    fn prove_selected(&self, req: &Request, plan: Plan, c: &Imported) -> Result<Evidence> {
         let relation = Relation::prepare(req, plan, c)?;
         let answer = relation.statement.answer;
-        if !consent(req, answer) {
-            return Err(Error::Consent);
-        }
         let commitment = encode(&relation.statement.commitment)
             .try_into()
             .map_err(|_| Error::Commitment)?;

@@ -54,6 +54,18 @@ pub fn limbs(bytes: &[u8; 32]) -> [Fr; 2] {
     ]
 }
 
+/// The signed header and the public statement use the same lossless digest.
+pub fn schema_digest(credential_type: &str) -> [Fr; 2] {
+    limbs(&type_hash(credential_type))
+}
+
+fn type_hash(credential_type: &str) -> [u8; 32] {
+    let mut h = Sha256::new_with_prefix(b"EXACTTY1");
+    h.update(SCHEMA.to_be_bytes());
+    frame(&mut h, credential_type.as_bytes());
+    h.finalize().into()
+}
+
 fn frame(h: &mut Sha256, bytes: &[u8]) {
     h.update((bytes.len() as u64).to_be_bytes());
     h.update(bytes);
@@ -155,6 +167,7 @@ fn project(document: &str) -> Result<Opening, Error> {
     }
     let mut h = Sha256::new_with_prefix(b"EXACTHD1");
     frame(&mut h, SUITE.as_bytes());
+    h.update(type_hash(LICENCE));
     frame(&mut h, b"assertionMethod/no-created/no-expires/no-checks");
     frame(&mut h, root.to_string().as_bytes());
     h.update(Sha256::digest(document));
@@ -182,9 +195,12 @@ impl Opening {
         let [a, b] = identity(&self.issuer, method)?;
         let [s, t] = limbs(salt);
         let [d, e] = self.header;
+        let [type_hi, type_lo] = schema_digest(LICENCE);
         Ok(hash(&[
             Fr::from(MESSAGE),
             Fr::from(self.schema),
+            type_hi,
+            type_lo,
             a,
             b,
             key.0.x,
@@ -218,7 +234,7 @@ pub fn issue(
         method: method.into(),
         key: pk,
         salt,
-        signature: sig::sign_deterministic(key, &message),
+        signature: sig::columns::sign(key, &message),
     })
 }
 
@@ -231,7 +247,7 @@ pub fn open(c: &Credential) -> Result<Opening, Error> {
     }
     let o = project(&c.document)?;
     let m = o.message(&c.method, c.key, &c.salt)?;
-    if !sig::PublicKey(c.signature.r).is_prime_order() || !sig::verify(&c.key, &m, &c.signature) {
+    if !sig::columns::verify(&c.key, &m, &c.signature) {
         return Err(INVALID);
     }
     Ok(o)

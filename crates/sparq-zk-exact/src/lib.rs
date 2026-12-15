@@ -11,7 +11,7 @@ mod witness;
 
 pub use admission::{Issuer, Plan, Request};
 pub use artifacts::{Approved, HolderCache, Setup, VerifierKey};
-pub use witness::Evidence;
+pub use witness::{Evidence, Imported};
 
 pub const METHOD: &str = "urn:sparq:vcq:method:exact-g16:v1";
 pub const PROFILE: &str = "age-64-bn254-fresh-v1";
@@ -29,7 +29,7 @@ pub enum Error {
     Commitment,
     Capacity,
     Window,
-    Consent,
+    Refused,
     Replay,
     Store,
     Encoding,

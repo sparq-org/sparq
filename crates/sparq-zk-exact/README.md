@@ -1,14 +1,12 @@
 # sparq-zk-exact
 
-Experimental, externally unaudited, unpublished Rust crate. Opt in by depending
-on this crate. The engine and its default build do not depend on it.
+Experimental, externally unaudited, unpublished and opt-in. The engine stays independent.
 
 ## 🚀 Quickstart
 
-`urn:sparq:vcq:method:exact-g16:v1` admits one plan for one request entry,
-one selected driving licence and one or two listed issuer keys. Set
-`Request::{min_credentials,max_credentials}` to one and every `Issuer::schema`
-to `columns::SCHEMA`. All issuers use the same suite and projection.
+`urn:sparq:vcq:method:exact-g16:v1` admits one entry and one or two listed keys.
+Set both credential bounds to one, every `Issuer::schema` to `columns::SCHEMA`
+and `Request::allowed_types` to `vec![columns::LICENCE.into()]` (`allowedTypes`).
 
 ```sparql
 PREFIX schema: <https://schema.org/>
@@ -16,32 +14,28 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 ASK { ?driver schema:birthDate ?dob . FILTER(?dob <= "2009-05-23"^^xsd:date) }
 ```
 
-`Plan::lower` accepts variable names and a valid timezone-free four-digit
-positive-year date cutoff. It refuses other comparisons, negation, zoned
-dates, invalid dates, dateTimes, strings and the HTTP spelling of schema.org.
-The entire default graph contributes. A missing date yields false and any
-qualifying date suffices. The age flag is irrelevant. Requested validity,
-freshness, status and holder checks return `UnsupportedChecks`.
-The answers adapter refuses mixed entries and suites without trying
-another method. Proving and verification use the same public plan.
+`Plan::lower` accepts renamed variables and a valid timezone-free positive
+four-digit-year cutoff. Other operators, datatypes and predicate IRIs refuse.
+Any qualifying date in the default graph suffices. Missing dates yield false.
+This bearer profile ignores age flags. Validity, freshness, status and holder
+checks fail admission with `UnsupportedChecks`. The adapter refuses mixed suites.
 
 ## ✨ Issuance and coverage
 
-Call `sparq_merkle_suite::columns::issue` with the complete default graph,
-method IRI, Baby Jubjub signing key and fresh private random salt. The unique
-VC root must have type `columns::LICENCE`, one issuer and a credential subject.
-Up to 64 canonical statements contribute zero or a valid YYYYMMDD birth date.
-Each field packs seven words high first with literal zero suffix padding.
-The signature covers the schema, issuer tuple, salt, count, column and a
-header binding graph, dictionary, residual partition, root and configuration.
-`columns::open` recomputes these on import. The circuit checks the private
-signature, authorization, schema, required slot, date constraints and exact ASK.
+Call `sparq_merkle_suite::columns::issue` with the default graph, method IRI,
+dedicated Baby Jubjub key and fresh random salt. The unique VC root needs type
+`columns::LICENCE`, one issuer and a subject. Pack up to 64 YYYYMMDD or zero
+words into fields, seven each, high first with literal zero suffix padding.
+The signature binds issuer, schema, salt, count, column and a header covering
+graph, dictionary, residual partition, root, configuration and SHA-256 type digest.
+Both digest limbs enter the public statement and signature check. Column signatures
+use dedicated nonce and challenge tags. Reissue earlier companions and regenerate keys.
 
-**Issuer participation is required.** The issuer asserts the exhaustive
-projection. A verifier needing independent derivation must require a separate
-full-opening profile checking all graph data and projections. This narrow
-method cannot supply it or prove wallet completeness. Existing credentials
-can supply claims for reissuance only with the issuer's approval.
+Use `Imported::import(&credential)?` once to check the graph and signature and
+retain an immutable private projection. Each proof checks signature, authorization,
+type, required slot, dates and exact ASK. The issuer asserts exhaustive projection.
+Independent derivation requires a separate full-opening profile. This method
+cannot prove wallet completeness. Only the issuer can issue a companion.
 
 | Existing issuance | Why a fresh companion signature is required |
 |---|---|
@@ -69,7 +63,10 @@ limiting third-party evidence to parties trusting that generator.
 
 On request arrival, unconditionally prefetch the artifact before wallet access.
 Call `HolderCache::prefetch(vk_digest, &bytes)` even on cache hits. This checks
-the request pin and caches one complete artifact by digest. For randomized
+the request pin and caches one complete artifact by digest. A verifier can
+assign a unique key per holder and recognize a returning cache by fetches,
+latency or refusal on a miss. Fetch on every request with identical network
+behavior, or require a common public key publication log. For randomized
 setup, EstablishKey and CIRC-28 need a route where the key passes the holder
 check against the compiled plan. Catalogue equality alone is insufficient.
 The holder checks canonical group membership, power and quotient relations
@@ -91,27 +88,32 @@ for honest proof bytes relies on fresh randomness and correct implementation.
 
 ## 📚 Exchange and disclosures
 
-Use `StoredRequest::create(template, &owner, session)`. Keep the original.
-The holder calls `StoredRequest::read(bytes, issuers, &approved)`, then
-`present` with clock and consent. Call `verify` on the original with the
-owner key, expected domain and shared durable `AcceptOnce` store. Credit only
-`Acceptance::session`, even on relay. Evidence verification alone grants
-nothing. The Unix store requires private durable storage, flock, directory sync
-and an authoritative monotone clock. The draft uses inclusive UTC seconds.
-The local answers comparison uses half-open windows. The companion still
-requires registration under VCQ-AUT-1. No conformance claim is made.
+Keep the original `StoredRequest::create(template, &owner, session)?`. The holder
+calls `StoredRequest::read(bytes, issuers, &approved)?`, then
+`present(&approved, origin, &wallet, now, consent)`. Supply the authenticated
+transport origin independently to prevent relay. After exact origin and public
+size checks, consent receives only the request. Return `Some(index)` to authorize
+either answer from one entry or `None` to decline before wallet lookup.
+Call `verify` on the original with the owner key, domain and durable shared
+`AcceptOnce` store. Credit only `Acceptance::session`. The Unix store requires
+private storage, flock, directory sync and an authoritative monotone clock.
+Draft UTC seconds are inclusive. The answers adapter uses half-open windows.
+Companion registration under VCQ-AUT-1 remains open.
 
 The target disclosure is request, answer, result kind and fact of presentation.
 Silence or diagnostics may disclose unsupported query, checks, suite or plan,
 bad encoding, request, key or policy, unavailable or invalid credentials,
 capacity, commitment or proof failure, withheld consent, time window or
-deadline, replay or store failure. Keep causes local. Use a fixed public send
-slot, uniform prefetch, local proving and unlinkable transport. This library
-cannot hide network identifiers, timing, wallet search or cross-query inference.
+deadline, origin mismatch, replay or store failure. Holder read, presentation
+and proving return only `Error::Refused`. Keep local diagnostics private.
+Arkworks proving is variable-time. Its multiscalar multiplications skip zero
+scalars and group by bit length. Never transmit completion times. Schedule
+release at a fixed public slot allowing for cold setup validation, refuse a
+missed slot, and use local proving and unlinkable transport. The library
+does not schedule transmission or hide local timing, network identity,
+wallet search, silence or cross-query inference.
 
-Run `proof-methods/bench-routing.sh` for separate key generation, cold and
-cached validation, evidence creation and carrier measurements. Run
-`cargo test --release -p sparq-zk-exact -- --include-ignored` for proof tests.
+Run `cargo test --release -p sparq-zk-exact -- --include-ignored` and `proof-methods/bench-routing.sh`.
 
 ## License
 

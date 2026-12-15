@@ -85,6 +85,7 @@ pub struct Authority {
     p256: p256::ecdsa::SigningKey,
     bbs2023: sparq_zkrdf::bbs::SecretKey,
     zkrdf: sparq_zkrdf::bbs::SecretKey,
+    columns: sparq_zk::sig::SecretKey,
     schnorr: sparq_zk::sig::SecretKey,
 }
 
@@ -95,6 +96,7 @@ impl Authority {
             p256: p256::ecdsa::SigningKey::random(&mut OsRng),
             bbs2023: sparq_zkrdf::bbs::SecretKey::generate(),
             zkrdf: sparq_zkrdf::bbs::SecretKey::generate(),
+            columns: sparq_zk::sig::SecretKey::generate().expect("column key"),
             schnorr: sparq_zk::sig::SecretKey::generate().expect("Schnorr key"),
         }
     }
@@ -120,7 +122,7 @@ impl Authority {
             }
             Method::Bbs => (vm("bbs-2023"), Key::Bbs2023(self.bbs2023.public_key())),
             Method::ZkRdf => (vm("zkrdf"), Key::Bbs(self.zkrdf.public_key())),
-            Method::ExactG16 => (vm("columns"), Key::Columns(self.schnorr.public_key())),
+            Method::ExactG16 => (vm("columns"), Key::Columns(self.columns.public_key())),
             Method::Circuit => (CIRCUIT_VM.into(), Key::Schnorr(self.schnorr.public_key())),
         };
         vec![IssuerKey {
@@ -128,6 +130,18 @@ impl Authority {
             verification_method,
             key,
         }]
+    }
+
+    pub fn issue_columns(&self, variant: Variant) -> sparq_merkle_suite::columns::Credential {
+        let mut salt = [0; 32];
+        OsRng.fill_bytes(&mut salt);
+        sparq_merkle_suite::columns::issue(
+            &licence::document(variant),
+            &vm("columns"),
+            &self.columns,
+            salt,
+        )
+        .expect("column credential")
     }
 
     /// Issuer step: the authority signs the licence under `method`'s suite.
@@ -151,14 +165,10 @@ impl Authority {
             Method::ZkRdf => wallet
                 .zkrdf
                 .push(sparq_zkrdf::issue(&self.zkrdf, &text).expect("issues")),
-            Method::ExactG16 => {
-                let mut salt = [0; 32];
-                OsRng.fill_bytes(&mut salt);
-                wallet.columns.push(
-                    sparq_merkle_suite::columns::issue(&text, &vm("columns"), &self.schnorr, salt)
-                        .expect("column credential"),
-                );
-            }
+            Method::ExactG16 => wallet.columns.push(
+                sparq_zk_exact::Imported::import(&self.issue_columns(variant))
+                    .expect("wallet import"),
+            ),
             Method::Circuit => {
                 let config = format!(
                     "_:proof <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n\

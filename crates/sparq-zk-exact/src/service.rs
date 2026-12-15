@@ -1,7 +1,8 @@
 //! Closed draft carrier. Only the canonical JSON subset produced here is
 //! accepted. Appendix A is compiled into the RDF mapping, with no context I/O.
 use crate::{
-    Approved, Digest, Error, Evidence, Issuer, Request, Result, VerifierKey, METHOD, PROFILE,
+    Approved, Digest, Error, Evidence, Imported, Issuer, Request, Result, VerifierKey, METHOD,
+    PROFILE,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{DateTime, SecondsFormat};
@@ -11,7 +12,7 @@ use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use sparq_canon::{canonicalize_nquads_bounded, CanonicalizationLimits};
 use sparq_merkle_suite::{
-    columns::{Credential, LICENCE, SUITE},
+    columns::{LICENCE, SUITE},
     metadata::multikey,
 };
 
@@ -63,7 +64,7 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
     };
     let from = instant(r.from)?;
     let until = instant(r.until)?;
-    let params = json!({"profile":PROFILE,"schema":LICENCE,"minCredentials":r.min_credentials,"maxCredentials":r.max_credentials});
+    let params = json!({"profile":PROFILE,"schema":LICENCE,"allowedTypes":r.allowed_types,"minCredentials":r.min_credentials,"maxCredentials":r.max_credentials});
     emit("_:r", RDF, "type", format!("<{VCQ}QueryRequest>"));
     emit(
         "_:r",
@@ -216,6 +217,10 @@ impl StoredRequest {
     /// tuples and the approved verifier key. Exact re-encoding rejects unknown,
     /// duplicate, omitted or noncanonical members, including nested ones.
     pub fn read(bytes: &[u8], issuers: Vec<Issuer>, holder: &Approved) -> Result<Self> {
+        Self::parse(bytes, issuers, holder).map_err(|_| Error::Refused)
+    }
+
+    fn parse(bytes: &[u8], issuers: Vec<Issuer>, holder: &Approved) -> Result<Self> {
         if bytes.len() > MAX_REQUEST {
             return Err(Error::Capacity);
         }
@@ -245,6 +250,8 @@ impl StoredRequest {
                 .ok_or(Error::Capacity)
         };
         let r = Request {
+            allowed_types: serde_json::from_value(params["allowedTypes"].clone())
+                .map_err(|_| Error::Encoding)?,
             min_credentials: count("minCredentials")?,
             max_credentials: count("maxCredentials")?,
             digest: [0; 32],
@@ -272,25 +279,25 @@ impl StoredRequest {
         &self.request
     }
 
+    /// Use the origin authenticated by the transport. Consent runs before
+    /// wallet lookup and selects one credential for either possible answer.
     pub fn present(
         &self,
         holder: &Approved,
-        c: &Credential,
+        origin: &str,
+        wallet: &[Imported],
         now: impl Fn() -> u64,
-        consent: impl FnOnce(&Request, bool) -> bool,
+        consent: impl FnOnce(&Request) -> Option<usize>,
     ) -> Result<Vec<u8>> {
         let r = &self.request;
         let window = r.from..=r.until;
         if !window.contains(&now()) {
-            return Err(Error::Window);
+            return Err(Error::Refused);
         }
-        let e = holder.prove_with_consent(r, c, consent)?;
+        let e = holder.prove(r, origin, wallet, consent)?;
         let bytes = presentation(r, &e);
-        if bytes.len() > r.max_bytes as usize {
-            return Err(Error::Capacity);
-        }
-        if !window.contains(&now()) {
-            return Err(Error::Window);
+        if bytes.len() > r.max_bytes as usize || !window.contains(&now()) {
+            return Err(Error::Refused);
         }
         Ok(bytes)
     }
