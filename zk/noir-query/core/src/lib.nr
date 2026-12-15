@@ -79,3 +79,6 @@ pub mod ecdsa;
 // Opt-in post-quantum members (hash-based issuer signature in the circuit, or
 // ML-DSA-44 checked by the verifier) with a hash-preimage holder key.
 pub mod suite_pq;
+
+pub mod ops_construct;
+mod ops_construct_tests;

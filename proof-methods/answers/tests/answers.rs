@@ -69,6 +69,23 @@ fn lender_and_positive_query() {
 }
 
 #[test]
+fn circuit_refuses_graph_answers_before_compilation() {
+    let dir = tempfile::tempdir().unwrap();
+    let compiler = sparq_zk_query::method::Compiler::new(dir.path(), dir.path()).unwrap();
+    let query = "CONSTRUCT { ?s <urn:p> ?o } WHERE { ?s <urn:p> ?o }";
+    for mode in [SignatureMode::Hidden, SignatureMode::Revealed] {
+        assert!(matches!(
+            Circuit::prepare(&compiler, query, BOUNDS, mode),
+            Err(Rejection::UnsupportedQuery)
+        ));
+        assert!(matches!(
+            Circuit::prepare_ecdsa(&compiler, query, BOUNDS, mode, BYTES),
+            Err(Rejection::UnsupportedQuery)
+        ));
+    }
+}
+
+#[test]
 #[ignore = "requires the pinned native Noir compiler, backend and CRS"]
 fn native_circuit_comparison() {
     let dir = tempfile::tempdir().unwrap();

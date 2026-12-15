@@ -38,13 +38,15 @@ fn stored(
     audience: &str,
     anchor: Option<[u8; 32]>,
 ) -> StoredRequest {
+    use sparq_zk_query::plan::ResultForm;
+    let (form, contract) = match prepared.plan.form() {
+        ResultForm::Ask => (QueryForm::Ask, ResultContract::AskBoolean),
+        ResultForm::Select => (QueryForm::Select, ResultContract::SelectSequence),
+        ResultForm::Construct => (QueryForm::Construct, ResultContract::GraphRdfc10),
+    };
     StoredRequest::new(StoredRequestSpec {
         requirements: QueryRequirements::new(RequirementsSpec {
-            contract: if matches!(prepared.plan.form(), sparq_zk_query::plan::ResultForm::Ask) {
-                ResultContract::AskBoolean
-            } else {
-                ResultContract::SelectSequence
-            },
+            contract,
             mode: EvaluationMode::ExactBounded,
             authority: if anchor.is_some() {
                 ScopeAuthority::VerifierAgreedAnchor
@@ -72,11 +74,7 @@ fn stored(
         audience: id(audience),
         not_before: NOW - 60,
         not_after: NOW + 3600,
-        form: if matches!(prepared.plan.form(), sparq_zk_query::plan::ResultForm::Ask) {
-            QueryForm::Ask
-        } else {
-            QueryForm::Select
-        },
+        form,
         base_iri: None,
         describe_policy: None,
     })
@@ -1125,6 +1123,7 @@ fn n0_native_proof_profile_matches_the_engine_and_refuses_altered_answers() {
         let prove_seconds = start.elapsed().as_secs_f64();
         let mut changed = presentation.clone();
         match &mut changed.result {
+            Answer::Construct { ntriples } => ntriples.clear(),
             Answer::Ask(value) => *value = !*value,
             Answer::Select { rows, .. } => {
                 rows.pop();
@@ -1652,6 +1651,77 @@ fn stored_request_reconstructs_the_verifier_selected_opening_profile() {
         Request::new_authenticated(stored, B, key, authenticated::issuer_root()).unwrap_err(),
         Error::Invalid("method descriptor".into()),
     );
+}
+
+#[test]
+fn construct_preparation_and_request_use_the_final_projection_bucket() {
+    use sparq_zk_compose::driver::ProofArtifacts;
+    use sparq_zk_query::{
+        driver::{BackendWitness, NativeBackend},
+        plan::Plan,
+        statement::Layout,
+    };
+    use std::path::Path;
+
+    // Exercise public preparation without a toolchain. Only accepted plans reach compile.
+    struct Admission;
+    impl NativeBackend for Admission {
+        fn compile(&self, plan: &Plan, _: &Path) -> Result<(serde_json::Value, Vec<u8>), Error> {
+            assert_eq!(Layout::new(plan).rows, 6);
+            Ok((serde_json::Value::Null, plan.hash().to_vec()))
+        }
+        fn prove(
+            &self,
+            _: &Plan,
+            _: BackendWitness<'_>,
+            _: &Path,
+        ) -> Result<ProofArtifacts, Error> {
+            unreachable!()
+        }
+        fn verify(&self, _: &[u8], _: &[u8], _: &[u8], _: &Path) -> Result<bool, Error> {
+            unreachable!()
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let compiler = Compiler::native(tmp.path(), Admission).unwrap();
+    let query = "CONSTRUCT { <urn:a> <urn:p> ?v . <urn:b> <urn:p> ?v . <urn:c> <urn:p> ?v }
+                 WHERE { VALUES ?v { 1 } }";
+    let bounds = Bounds {
+        rows_per_table: 32,
+        ..B
+    };
+    let prepare = |rows: Option<&[u32]>| {
+        compiler.prepare_with_table_rows(
+            query,
+            bounds,
+            None,
+            Default::default(),
+            Default::default(),
+            rows,
+        )
+    };
+    let narrow = [32, 32, 2];
+    let prepared = prepare(Some(&narrow)).unwrap();
+    let stored = authenticated_stored(&stored(&prepared, query, 9, "urn:verifier", None));
+    let request = |rows: Option<&[u32]>| {
+        Request::new_authenticated_with_envelope_profile_and_table_rows(
+            stored.clone(),
+            bounds,
+            prepared.verification_key.clone(),
+            canonical_policy(),
+            None,
+            Default::default(),
+            rows,
+        )
+    };
+    let plan = request(Some(&narrow)).unwrap().plan().unwrap();
+    assert_eq!(plan.hash(), prepared.plan.hash());
+    assert_eq!(Layout::new(&plan).rows, 6);
+    for rows in [None, Some([2, 2, 32].as_slice()), Some([32; 3].as_slice())] {
+        let expected = Error::Capacity("CONSTRUCT row-template pairs".into());
+        assert_eq!(prepare(rows).unwrap_err(), expected);
+        assert_eq!(request(rows).unwrap_err(), expected);
+    }
 }
 
 #[test]
@@ -2774,6 +2844,86 @@ fn issuer_policies_verify_bound_slots_before_consuming_the_challenge() {
         }
         assert_eq!(store.0.lock().unwrap().len(), 1);
     }
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn construct_proof_binds_the_canonical_graph() {
+    let Some(gate) = support::gate(
+        "construct_proof_binds_the_canonical_graph",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let zk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
+    let compiler = Compiler::new(tmp.path(), &zk)
+        .unwrap()
+        .with_crs_path(std::env::temp_dir().join("sparq_noir_query_crs"));
+    let query = "CONSTRUCT { _:n <urn:q> ?s . ?s <urn:r> _:n } WHERE { ?s <urn:p> ?o }";
+    let bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 4,
+        rows_per_table: 2,
+    };
+    let prepared = compiler.prepare(query, bounds).unwrap();
+    let mut buckets = BucketPolicy::default();
+    buckets.allow_plan(&prepared.plan);
+    let compiler = compiler.with_bucket_policy(buckets);
+    let request = authenticated_request(
+        stored(&prepared, query, 7, "urn:verifier", None),
+        bounds,
+        prepared.verification_key,
+    )
+    .unwrap();
+    let data = [authenticated::canonical_sign(
+        "<urn:a> <urn:p> <urn:b> .",
+        0,
+    )];
+    let mut spec = request_spec(request.stored());
+    let mut requirements = requirements_spec(&spec.requirements);
+    requirements.resources = ResourceBounds::new(1, 1 << 24).unwrap();
+    spec.requirements = QueryRequirements::new(requirements).unwrap();
+    let limited = authenticated_request(
+        StoredRequest::new(spec).unwrap(),
+        bounds,
+        request.key().to_vec(),
+    )
+    .unwrap();
+    assert!(matches!(
+        compiler.prove(&limited, &data, &[], &FixtureEncoder, [3; 32], || NOW),
+        Err(Error::Capacity(reason)) if reason == "released result"
+    ));
+    let p = compiler
+        .prove(&request, &data, &[], &FixtureEncoder, [3; 32], || NOW)
+        .unwrap();
+    let ntriples = "<urn:a> <urn:r> _:c14n0 .\n_:c14n0 <urn:q> <urn:a> .\n";
+    let wire: serde_json::Value = serde_json::from_slice(&p.encoded().unwrap()).unwrap();
+    assert_eq!(wire["resultGraph"], ntriples);
+    assert!(wire.get("result").is_none());
+    let store = Store::default();
+    let check = |p: &sparq_zk_query::method::Presentation| {
+        compiler.verify(
+            &request,
+            p,
+            &FixtureEncoder,
+            &id("urn:verifier"),
+            &store,
+            || NOW,
+        )
+    };
+    let mut altered = p.clone();
+    altered.result = Answer::Construct {
+        ntriples: ntriples.replace("urn:a", "urn:b"),
+    };
+    assert!(check(&altered).is_err());
+    assert_eq!(
+        check(&p).unwrap(),
+        Answer::Construct {
+            ntriples: ntriples.into()
+        }
+    );
     support::complete(gate);
 }
 

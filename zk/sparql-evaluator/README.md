@@ -21,7 +21,8 @@ guest executions of the accepted V5 image; `scripts/authenticated_rdf_coverage.p
 regenerates it from the `host/examples/paper_sweep.rs` executor records.
 V2 native and actual-guest test definitions are listed in the linked V2 reference.
 The separate [V3 graph-result API](../../skills/zk-query-proofs/references/graph-results-v3.md)
-adds bounded blank-node/graph results; its guest/receipt evidence is separate.
+adds bounded blank-node and graph results. Graph answers use RDFC-1.0 Appendix A
+for both blank-node hashing and N-Triples output. Guest and receipt evidence is separate.
 
 `ProofContract::SelectedSupport` describes the existing Noir answer-support API.
 The evaluator rejects it: this guest implements `ExactDataset` only. Exactness
@@ -464,7 +465,7 @@ the V5 witness size bound, which includes the ML-DSA-44 key and signature sizes.
 The `answer_receipt` example behind `authenticated-rdf` connects this host to
 [the shared answer interface](../../proof-methods/answers/README.md) through
 local standard input and output. It requires an independently approved image ID
-and uses `RISC0_SERVER_PATH` for proving. The V5 guest has a new image ID.
+and uses `RISC0_SERVER_PATH` for proving.
 With the pinned toolchain, export to a fresh directory from the repository root.
 
 ```sh
@@ -472,8 +473,14 @@ RISC0_BUILD_LOCKED=1 cargo run --locked --manifest-path zk/sparql-evaluator/Carg
 ```
 
 Check `pin.json` against your approved build before configuring the helper.
-The shared verifiers in `crates/sparq-vc/src/{ecdsa,mldsa}.rs` are guest inputs.
-The [demo pin](fixtures/answers-authrdf-pin.json) is a local fixture. Earlier evidence covers only its recorded image.
+Both the exact and V5 guests compile the CONSTRUCT graph encoder in
+`model/src/v3/result.rs`. Its Appendix A literal escaping changes both images.
+V5 also compiles the shared P-256 and ML-DSA-44 verifiers in
+`crates/sparq-vc/src/{ecdsa,mldsa}.rs`.
+Refresh the answer demo's [local V5 fixture](fixtures/answers-authrdf-pin.json)
+by copying the exported V5 `pin.json` verbatim and run the `answer_receipt`
+example tests. Each earlier receipt and execution record covers only the
+image identified in that record.
 This comparison is research grade and externally unaudited.
 
 ## vcq adapter for authenticated RDF (V5)

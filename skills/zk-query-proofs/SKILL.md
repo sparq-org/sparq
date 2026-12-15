@@ -157,13 +157,23 @@ Solid profile, set `policy.mapping = Mapping::VerifiedIssuerGraphs` to enable
 named credential graphs. Only the guest generates the issuer links in the
 `vcq:verifiedIssuers` graph, after checking the credentials.
 V5 uses RDFC-1.0 Appendix A for signature inputs and preserves its existing
-commitment encoding. Approve the rebuilt image before verifying receipts. Regenerate VCQ
+commitment encoding. Both the exact and V5 guests use the Appendix A graph
+encoder for CONSTRUCT. When that encoder changes, export and approve each
+rebuilt image separately before verifying receipts. Earlier receipts cover
+only their recorded images. Regenerate VCQ
 descriptors because the [parameter digest](references/vcq-authenticated-rdf-adapter.md#policy-binding)
 includes the model's `MAX_WITNESS_BYTES`. The VCQ adapter accepts only hidden
 Ed25519 or ML-DSA-44 RDFC with listed keys and the default union. See the [guest build inputs](references/authenticated-rdf-guest.md#features-and-images).
 The [Lean operator model](../../formal/zk-sparql-lean/README.md) proves bag semantics
 for a hand-written fragment and lists the assumptions for relating it to Noir.
 SELECT release encoding and ORDER BY are outside that fragment.
+
+For [CONSTRUCT in native Noir](references/query-method-contracts.md#construct-graphs),
+use `QueryForm::Construct`, `ResultContract::GraphRdfc10` and a holder-approved
+`BucketPolicy`. The research-grade, externally unaudited compiler returns
+`Answer::Construct { ntriples }` as canonical `resultGraph` text. RDFC-1.0 Appendix A
+uses the same escapes for blank-node hashing and output. When building a
+witness directly, call `trace.release(&plan, &vocabulary, &SuiteEncoder)?` first.
 
 For SELECT, use `Plan::released_variables()` for answer columns and
 `Plan::result_schema()` for the proved table. Use `trace.witness_result(&plan)`

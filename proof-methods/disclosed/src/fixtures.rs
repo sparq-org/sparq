@@ -11,6 +11,8 @@ use sparq_proved_evaluator_model::authenticated_rdf::{
     self as auth, AuthorizedKey, Policy, Request, SignedCredential,
 };
 
+pub mod licence;
+
 /// RFC 8032 section 7.1 TEST 1 secret key (published).
 pub const SECRET_KEY: [u8; 32] = [
     0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
@@ -165,16 +167,26 @@ pub fn proof_config() -> String {
         + "\n"
 }
 
+/// The issuer's signing key, expanded from [`SECRET_KEY`].
+pub fn signing_key() -> SigningKey {
+    SigningKey::from_bytes(&SECRET_KEY)
+}
+
 /// Issuer step: signs `document` under `eddsa-rdfc-2022` with [`SECRET_KEY`].
 ///
 /// Both inputs must already be in canonical form; this function does not
 /// canonicalize.
 pub fn sign(document: String) -> SignedCredential {
+    sign_with(&signing_key(), document)
+}
+
+/// [`sign`] with an already expanded [`signing_key`].
+pub fn sign_with(key: &SigningKey, document: String) -> SignedCredential {
     let config = proof_config();
     let mut message = Vec::with_capacity(64);
     message.extend_from_slice(&Sha256::digest(config.as_bytes()));
     message.extend_from_slice(&Sha256::digest(document.as_bytes()));
-    let signature = SigningKey::from_bytes(&SECRET_KEY).sign(&message);
+    let signature = key.sign(&message);
     SignedCredential {
         document,
         proof_config: config,
