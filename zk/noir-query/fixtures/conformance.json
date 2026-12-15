@@ -1,5 +1,46 @@
 [
   {
+    "id": "construct-bag-fresh",
+    "features": ["graph_outputs"],
+    "spec": "https://www.w3.org/TR/sparql11-query/#construct",
+    "dataset": "",
+    "query": "CONSTRUCT { _:n <urn:p> ?s . _:n <urn:q> ?s . ?s <urn:r> <urn:a> . ?s <urn:r> <urn:a> } WHERE { VALUES ?s { <urn:a> <urn:a> } }",
+    "expected": {
+      "kind": "result",
+      "result": { "Graph": { "ntriples": "<urn:a> <urn:r> <urn:a> .\n_:c14n0 <urn:p> <urn:a> .\n_:c14n0 <urn:q> <urn:a> .\n_:c14n1 <urn:p> <urn:a> .\n_:c14n1 <urn:q> <urn:a> .\n" } }
+    }
+  },
+  {
+    "id": "construct-skip-invalid",
+    "features": ["graph_outputs"],
+    "spec": "https://www.w3.org/TR/sparql11-query/#construct",
+    "dataset": "<urn:a> <urn:key> _:b .\n<urn:a> <urn:value> \"bad subject\" .\n<urn:b> <urn:key> <urn:good> .\n<urn:b> <urn:value> \"ok\" .\n",
+    "query": "CONSTRUCT { ?s ?p ?o . ?o <urn:q> ?s . ?s <urn:q> ?missing } WHERE { ?s <urn:key> ?p . ?s <urn:value> ?o }",
+    "expected": {
+      "kind": "result",
+      "result": { "Graph": { "ntriples": "<urn:b> <urn:good> \"ok\" .\n" } }
+    }
+  },
+  {
+    "id": "construct-empty",
+    "features": ["graph_outputs"],
+    "spec": "https://www.w3.org/TR/sparql11-query/#construct",
+    "dataset": "<urn:a> <urn:p> <urn:b> .\n",
+    "query": "CONSTRUCT { <urn:a> <urn:p> <urn:b> } WHERE { ?s <urn:missing> ?v }",
+    "expected": {
+      "kind": "result",
+      "result": { "Graph": { "ntriples": "" } }
+    }
+  },
+  {
+    "id": "lender-payment-absence",
+    "features": ["ask", "joins"],
+    "spec": "https://www.w3.org/TR/sparql11-query/#GroupPatterns",
+    "dataset": "<urn:payment:2026-07> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://bank.example/vocab#Payment> .\n<urn:payment:2026-07> <https://bank.example/vocab#paymentStatus> <https://bank.example/vocab#Settled> .",
+    "query": "PREFIX bank: <https://bank.example/vocab#> ASK { ?p a bank:Payment ; bank:paymentStatus bank:Returned }",
+    "expected": { "kind": "result", "result": { "Ask": false } }
+  },
+  {
     "id": "repeated-variable-match",
     "features": ["joins"],
     "spec": "https://www.w3.org/TR/sparql11-query/#GroupPatterns",

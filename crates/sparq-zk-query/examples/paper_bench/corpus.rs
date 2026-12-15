@@ -241,6 +241,9 @@ fn prepare(plan: &Plan, query: &str, source: &str, expected: Option<&Value>) -> 
                 );
             }
         }
+        ResultValue::Construct(_) => {
+            return Err("CONSTRUCT results are outside the paper corpus harness".into());
+        }
         ResultValue::Select { variables, rows } => {
             let engine = sparq_engine::query(&graph, query)?;
             if engine

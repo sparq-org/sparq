@@ -641,6 +641,7 @@ fn select(vars: &[&str], rows: impl IntoIterator<Item = Vec<Term>>) -> Answer {
 pub(super) fn answer_json(answer: &Answer) -> Value {
     match answer {
         Answer::Ask(value) => json!({"boolean":value}),
+        Answer::Construct { ntriples } => json!({"ntriples":ntriples}),
         Answer::Select { variables, rows } => json!({
             "variables":variables,
             "rows":rows.iter().map(|row| row.iter().map(|t| t.as_ref().map(ToString::to_string)).collect::<Vec<_>>()).collect::<Vec<_>>(),

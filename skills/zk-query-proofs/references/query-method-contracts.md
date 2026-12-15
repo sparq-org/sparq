@@ -154,6 +154,40 @@ audited. Its canonical plan and opening profile are reconstructed from the
 verifier's stored request. Credential-slot, quad and table limits select compiled
 capacities; overflow refuses independently of final result limits.
 
+### CONSTRUCT graphs
+
+Native Noir accepts `QueryForm::Construct` with `ResultContract::GraphRdfc10`.
+Approve the prepared plan with `BucketPolicy::allow_plan` and supply it to
+`Compiler::with_bucket_policy`. The Node catalogue and the direct ACIR backend
+do not provide graph proofs. The existing WHERE operator limits apply.
+
+`Plan::result_schema()` describes the projected WHERE bag. The canonical plan
+binds ordered template slots by column, public parameter or first occurrence
+of a template blank. The stored query and reconstructed parameters bind
+constant values. With per-table bounds the final projection bucket replaces
+the global row ceiling for this check. Its product with the template length
+must fit 64 pairs, or lowering returns `Error::Capacity("CONSTRUCT row-template pairs")`.
+Each valid pair produces a triple. An unbound term, literal subject or non-IRI
+predicate skips that pair. Repeated solutions retain distinct template blanks.
+The proof checks set equality with the strictly ordered three-column result.
+The request's released-row limit counts distinct triples.
+
+`Trace::release` returns `Answer::Construct { ntriples }` and updates
+`ResultValue::Construct` and the private blank labels for witness generation.
+Each fresh blank uses the canonical solution occurrence and template blank
+index. Scoped input blanks retain their identity. The circuit checks a
+bijection to the graph labels, including across subject and object positions.
+The host canonicalizes the default graph with RDFC-1.0 Appendix A and SHA-256,
+as in the zkVM method. Both methods escape U+FFFE and U+FFFF in literal values
+when hashing blank nodes and serializing triples. The presentation carries only
+`resultGraph` for the answer.
+`Answer::encode_for_plan` requires byte-identical canonical N-Triples, maps
+`_:c14nN` to the positive label `N + 1` and sorts triples by encoded term
+identity for the public table. Canonicalization exceeding its work or byte
+budget returns a capacity error.
+
+### Operator tables
+
 Generated core SCAN calls take private `target[D]` and `source[R]` arrays after
 the output table. The witness renderers index the physical credential slots,
 including padding. Canonical-envelope SCAN preserves the reserved issuer slots
@@ -412,8 +446,28 @@ the same plan, key and suite opening per active credential. Hidden mode checks
 Schnorr signatures inside the circuit. In revealed mode the verifier checks the
 signatures externally and uses the proof's membership check against the issuer
 root. The signature, signed digest word and signer public key are disclosed in
-slot order and link reuse of a credential. Openings, presentation salts and
+slot order and link reuse of a signed message. Openings, presentation salts and
 query traces stay private.
+
+CIRC-26 C4 requires a single VerifiableCredential root with one issuer IRI
+and at least one `cred:credentialSubject`. Both whole-document openings check
+these requirements over active triples and exclude `vcq:verifiedIssuer` everywhere.
+The separate holder policy can restrict the subject further.
+
+VCQ-DAT-5 and CIRC-26 C5 require every occupied pair to differ in the root
+issuer IRI or content. The host returns `Error::DuplicateCredential` on a
+duplicate. Each plan selects one input suite. Both signature modes check
+the pairs in the proof and retain holder order for the message commitment.
+
+- Complete Poseidon2 Merkle (Noir and direct ACIR) starts with
+  `Poseidon2(MS26CONT, count)` and folds `Poseidon2(state, quad_hash)` over
+  the strictly increasing unsalted quad hashes used for the signed tree.
+  This private digest excludes padding, salts, signing keys and slot labels.
+  The verifier relies on the proof to detect reissuance under a fresh salt.
+- ECDSA RDFC (Noir) compares all 32 bytes of SHA-256 of the canonical document.
+  The signature covers both configuration and document hashes. Revealed mode
+  also checks for repeated document hashes in the disclosures. Each admitted
+  document already contains its unique issuer IRI.
 
 Authenticated query programs open complete credential identities once. Value-consuming
 FILTER inputs validate each consumed literal on every active input row, including
@@ -617,10 +671,11 @@ Approved requests can still disclose these bounds.
 ### Closed graph fixtures
 
 `credential_graphs` supplies a separate research fixture adapter.
-`canonical_credentials` sorts by signed message and rejects equal messages.
-Fixture evaluation requires strictly increasing message order. The authenticated
-method preserves holder order and checks every active pair in both signature
-modes. Distinct issuances may carry the same RDF claims.
+`canonical_credentials` rejects duplicate issuer and content pairs before
+sorting by signed message. The fixture uses strictly increasing message order
+to assign graph positions. The authenticated method preserves holder order.
+Reissuing the same canonical quads under the same issuer IRI creates no extra
+credential graph in either method.
 
 `credential_graphs::lower` and `bind_issuer_registry` produce issuer-registry
 fixture profiles. Use `codegen::generate_operator_fixture` for supplied-cell
@@ -749,6 +804,18 @@ holder bucket policy, authenticated request and verification steps described abo
 Generate the verification key with this compiler and bind it to the request.
 A Noir key and a direct key for the same plan are different. Backend selection
 is a local decision made before accepting a presentation.
+
+The direct compiler also offers a Poseidon2 dataset commitment. The verifier prepares
+with `compiler.with_commitment_hash(plan::CommitmentHash::Poseidon2)`, which changes the
+plan hash and key. `Request` then finds the configuration from the stored descriptor
+(SHA-256 first), records `commitmentHash` in the request parameters and reports it with
+`Request::commitment_hash`. Holders approve the new plan hash in their bucket policy. The
+commitment is `P(POSEIDON2_DATASET_DOMAIN, salt, m_0, ..., m_(n-1))`: the suite's Poseidon2
+hash, the salt read big-endian and reduced into the field, and the canonical message words,
+written as 32 big-endian bytes. Compute it with
+`credential::dataset_commitment_with(&credentials, salt, hash)`. Issuer signatures and
+the cells are unchanged. The Noir compiler and `ecdsa-rdfc-2019` refuse this choice with
+`Unsupported`. SHA-256 stays the default, with unchanged plan hashes, keys and statements.
 
 `sparq_zk_query::driver::Compiler::native` accepts a trusted `NativeBackend`.
 Its compile step receives only the plan. Its prover receives `BackendWitness`

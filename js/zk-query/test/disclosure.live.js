@@ -17,7 +17,7 @@ test('verification replays the released expressions, order and uniqueness before
     query: 'SELECT DISTINCT ?age (?age >= 18 AS ?adult) (?age AS ?copy) (2 > 1 AS ?yes) WHERE { ?s <urn:age> ?age FILTER(1 < 2) } ORDER BY DESC(?age)',
     nonce: '09'.repeat(32),
     policy: {
-      bounds: { credentials: 1, quadsPerCredential: 4, rowsPerTable: 4 },
+      bounds: { credentials: 1, quadsPerCredential: 5, rowsPerTable: 4 },
       trustedIssuers: [issuer.publicKey], trustMembers: trustMembers(issuer),
       audience: 'urn:sparq:test:disclosure',
     },

@@ -66,13 +66,16 @@
   This specification defines the Merkle-root cryptosuites, a family of Data Integrity
   cryptosuites for verifiable credentials expressed in RDF. The issuer canonicalizes the
   credential, hashes each of its quads to a leaf of a Merkle tree, and signs one message
-  computed from the root of the tree, the number of quads, a random salt and the proof
-  configuration. A party that holds the quads, the salt and the proof configuration
-  recomputes that message and checks the signature over it. A proof method that keeps
-  the credential with its holder recomputes the message inside its computation, on
-  private inputs, and the signature is checked there or by the verifier. The encoding of each literal carries a comparison key, a number computed from
-  the literal's datatype and lexical form; for two literals whose keys have one class
-  that represents a value, comparing the keys compares the values. Four members combine
+  computed from the root of the tree, the number of quads, a fresh random value and the
+  proof configuration, which holds the options that describe the proof. A party that holds
+  the quads, that random value and the proof configuration recomputes the message and
+  checks the signature over it. A proof method is a scheme by which a holder produces a
+  proof about its credentials and a verifier checks that proof. A proof method
+  that keeps the credential with its holder recomputes the message inside its computation
+  from the holder's data, and the signature is checked there or by the verifier. The encoding of
+  each literal carries a comparison key, a number computed from the literal's datatype and
+  spelling. For two literals of one kind whose values the key represents, such as two
+  decimals or two dates, comparing the keys compares the values. Four members combine
   SHA-256 with Ed25519 or ML-DSA-44, and Poseidon2 with a Schnorr signature. A fifth,
   provisional member adds a tree sorted by predicate, object and subject, from which a
   computation authenticates the quads with a given predicate, or predicate and object,
@@ -86,11 +89,12 @@ was written against the sparq repository at commit
 `93c687c67dbbc9d5c9f6a64a86f6c8fbba986375`. That code issues and verifies three of the
 members over canonical N-Quads. The steps that start from a JSON-LD document and the
 `proofValue` encoding are specified here and have no implementation yet. @sec-mrk-status
-gives the status of each member and the known differences between the code and this
-document.
+gives the status of each member. The sparq project tracks each difference between the code
+and this document as an implementation task.
 
 Two members are at risk: `mldsa44-sha256-merkle-2026` and the provisional
-`schnorr-poseidon2-merkle-pos-2026`. Three issues are open: the term hash of the
+`schnorr-poseidon2-merkle-pos-2026`. A feature marked as at risk is normative in this
+draft. A later draft may change or remove it. Three issues are open: the term hash of the
 provisional member (Issue 1), the N-Quads form under two older identifiers (Issue 2) and
 the assumed steps of the security table (Issue 3).
 
@@ -100,123 +104,170 @@ signature modes.
 
 = Introduction <sec-mrk-intro>
 
-This section is non-normative. Its subsections @sec-mrk-terminology,
-@sec-mrk-conformance and @sec-mrk-members are normative.
+This section is non-normative. Its subsections 1.1 to 1.3 are normative.
 
-The cryptosuite `eddsa-rdfc-2022` #cite("VC-DI-EDDSA") signs two hashes: one of the proof
-configuration and one of the whole credential in its RDFC-1.0 canonical form
-#cite("RDF-CANON"). A verifier that holds the credential recomputes both hashes and checks
-the signature.
+An issuer using `eddsa-rdfc-2022` signs the concatenation of two #dfn[digests],
+the fixed-length outputs of a hash function. The first covers the #dfn[proof
+configuration], the options that describe the proof. The second covers the whole
+unsecured credential in the canonical form that RDFC-1.0 assigns to its RDF
+dataset. A verifier holding the credential can compute both digests and check
+the signature. #cite("VC-DI-EDDSA") #cite("RDF-CANON")
 
-Some proof methods of #cite("ZKSPARQL-ANSWERS") keep the credentials with the holder. For
-such a method, the verifier's request names a verification key, which fixes one
-computation (#msec("sec-entries")). The holder service runs that computation on the
-credentials and the query and produces a method proof. The verifier checks the method
-proof against a list of values that it computes itself from the request, the result and
-the presentation: the #emph[public inputs] of the computation. Every other input, such as
-a credential or its issuer proof, is a #emph[private input] and stays with the holder.
-An accepted method proof tells the verifier, under the assumptions
-of the proof method, that the computation accepted for those public inputs and some
-private inputs. Every check of a credential that the verifier relies on is therefore a
-step of the computation, or a check that the verifier performs on a value that the
-presentation reveals. Over an `eddsa-rdfc-2022` credential the steps of the computation
-include canonicalizing and hashing the whole document.
+A verifier's #dfn[query request] carries a SPARQL query and the conditions on an
+answer. A holder answering it can keep the credential private and give the
+verifier a #dfn[method proof], evidence that the answer follows from credentials
+meeting the request. The method's operations `Prove` and `Verify`, listed in Table 7 of
+#msec("sec-operations"), produce and check a method proof. The holder returns an
+#dfn[answer presentation] carrying the query result and a proof that names the method and
+contains the method proof. A #dfn[statement] records the public values. A #dfn[witness]
+consists of the holder's private values. The proof shows that some witness satisfies
+the relation in the main specification for that statement (#msec("sec-statement")). In a #dfn[zero-knowledge proof] the verifier
+learns only what the statement reveals. The request names a
+#dfn[verification key] that fixes the computation for the proof (#msec("sec-entries")).
+The #dfn[holder service], the software that answers query requests for a holder,
+runs that computation. The #dfn[verifier service], the software that creates query
+requests for a verifier and verifies the answers returned for them, checks the proof
+against the #dfn[public inputs], values it computes from the stored request and the
+answer presentation. The #dfn[private inputs] are the values that the holder service
+supplies to the computation as the witness, for example a credential and its #dfn[issuer proof], the data
+integrity proof attached by the issuer.
 
-In the cryptosuites of this document the issuer canonicalizes the credential and commits
-to the outcome quad by quad. The computation of a proof method takes the quads, the tree
-salt and the digest of the proof configuration as private inputs and recomputes the
-signed message from them. The issuer signature over that message is checked inside the
-computation in hidden mode and by the verifier in revealed mode. Canonicalization of the
-document stays with the issuer, and the holder checks it once, with Verify Proof, when
-it receives the credential.
+Under the method's assumptions, an accepted proof establishes that the
+computation accepted those public inputs with some private inputs. Each check
+the verifier relies on therefore belongs in the computation or in a verifier
+check on a revealed value. For `eddsa-rdfc-2022`, the computation would
+canonicalize and hash the whole document.
 
-/ Merkle tree: The issuer hashes each canonical quad to a digest, the quad's leaf. It
-  hashes the leaves in pairs, level by level, until one digest remains, the root. For a
-  fixed number of leaves, two different sequences of leaves with one root contain a
-  collision of the hash function.
-/ Tree salt: A party that receives a signed message needs this random value, which the
-  issuer draws for each credential, to test a guess of the credential's content
+In this family the issuer canonicalizes the document and commits to its content
+one quad at a time. The holder checks that work with Verify Proof when it obtains the
+credential graph, the RDF graph of the credential's claims and metadata
+(#msec("sec-profile-merkle")).
+An #dfn[opening] inside the computation reconstructs the signed message from
+private inputs including the quads, a secret random value and the configuration
+digest. In #dfn[hidden mode] the computation checks the issuer signature.
+In #dfn[revealed mode] the verifier checks it.
+
+The following constructions let the computation work directly with quads.
+
+/ #dfn[Tree salt]:
+  The issuer mixes a fresh random value into the signed message. A recipient testing
+  a guess at the content against that message needs the salt as well
   (@sec-mrk-sec-salt).
-/ Comparison key: A number that a member computes from a literal's datatype and lexical
-  form. Two keys of one class that represents a value, such as two decimals, two dates
-  or two short strings, have the order of the two values (@sec-mrk-keys).
-/ Index tree: In the indexed member, a second tree over the same quads, sorted by
-  predicate, then by the comparison key of the object, then by object, subject and graph
-  name. The quads with a given predicate, with a given predicate and object, or with a
-  given predicate and an object value in an interval of one key class, are neighbours in
-  it, and the quad before them and the quad after them, where the tree has one, show that
-  it holds no other (@sec-mrk-partial).
+/ #dfn[Merkle tree]:
+  Start with one #dfn[leaf] per quad, each holding a digest of that quad, salted in
+  some members. Pad this row to a power of two, hash consecutive pairs to form the
+  next row and repeat until one digest remains, the #dfn[Merkle root]. The signed
+  message covers the root and the number of quads. For a fixed construction, tree
+  salt and leaf count, two different rows giving the same root yield a
+  #dfn[collision], two different inputs to a hash with the same output. Starting at
+  a differing leaf, follow the two paths up to the first equal parent digests.
+/ #dfn[Comparison key]:
+  A literal carries a number derived from its datatype and spelling. Its first byte,
+  the #dfn[key class], says what kind of value the literal has. For two keys in
+  the same class that represents a value, for example two decimals or two dates, the
+  numbers have the order of the values (@sec-mrk-keys).
+/ Index tree:
+  The indexed member builds a primary tree and an index tree over the same quads.
+  The index tree orders them by
+  predicate, object comparison key, object, subject and graph name. All quads with a
+  given predicate are neighbours. Within them, so are the quads with a given object,
+  or with object values in an interval of class `0x01` (decimals and integers) or
+  `0x08` (dates without a timezone). The quads on either side,
+  where present, show where the matches start and end (@sec-mrk-partial).
 
 #table(
-  columns: (0.8fr, 3fr),
-  table.header[Role][Algorithms of this document that it runs],
+  columns: (1fr, 3.2fr),
+  table.header([*Role*], [*Algorithm*]),
   [Issuer], [Create Proof (@sec-mrk-create).],
-  [Holder], [Verify Proof (@sec-mrk-verify) on a credential that it receives. This is the
-    call of the issuance profile of #msec("sec-profile-merkle").],
-  [Proof method], [An opening (@sec-mrk-opening, @sec-mrk-partial) inside its
-    computation.],
-  [Verifier], [In revealed mode, Signature Verification (@sec-mrk-verification), which is
-    the signature check of #msec("sec-alg-records"). In disclosed mode, Verify Proof.],
+  [Holder], [Verify Proof when obtaining the credential graph (@sec-mrk-verify), the call
+    in #msec("sec-profile-merkle").],
+  [Proof method], [An opening inside its computation: one that reads every quad, for every
+    member (@sec-mrk-opening), or one that reads selected quads with the digests on their
+    way to the root, for the indexed member alone (@sec-mrk-partial).],
+  [Verifier], [In revealed mode, Signature Verification (@sec-mrk-verification) in
+    #msec("sec-alg-records"). In #dfn[disclosed mode], where the method proof carries the
+    credential, the method's `Verify` runs Verify Proof through Obtain Credential Graph
+    (#mreq("VCQ-MOD-3")). For another representation the method defines the check.],
 )
-
 Table 1: the roles and their algorithms.
 
-A zero-knowledge virtual machine runs an
-ordinary program, often with SHA-256 as an accelerated operation, which the members with
-SHA-256 and Ed25519 use. An arithmetic circuit computes with integers modulo a prime, the
-elements of a #emph[field]\; Poseidon2 #cite("POSEIDON2") hashes such elements, and the
-Schnorr signature of @sec-mrk-schnorr uses a curve over the same field. ML-DSA-44
-#cite("FIPS204") is designed to resist an adversary with a quantum computer
-(@sec-mrk-pq).
+Different computations favour different combinations of hashes and signatures.
+A #dfn[zero-knowledge virtual machine] (zkVM) runs an ordinary program and produces
+a proof of its execution. Many such machines accelerate SHA-256, which suits the
+members that pair it with Ed25519. An #dfn[arithmetic circuit] expresses the checks
+as equations over a #dfn[prime field], the integers with arithmetic modulo a prime.
+Poseidon2 hashes the #dfn[field elements], the members of this field, directly, and the curve for the Schnorr
+signature uses the same field. ML-DSA-44 is designed for security against a quantum
+adversary (@sec-mrk-pq).
 
 == Terminology <sec-mrk-terminology>
 
-This document uses the following terms as their sources define them: _verifiable
-credential_ (shortened to _credential_), _issuer_, _holder_ and _verifier_ from
-#cite("VC-DATA-MODEL-2.0")\; _data integrity proof_, _cryptosuite_, _proof options_,
-_verification method_, _unsecured data document_ and _secured data document_ from
-#cite("VC-DATA-INTEGRITY")\; _Multikey_ and _multibase_ from #cite("CID")\; _quad_, _IRI_,
-_literal_, _blank node_, _lexical form_, _datatype_, _language tag_, _triple term_ and
-_base direction_ from #cite("RDF12-CONCEPTS")\; _canonical N-Quads_ from
-#cite("RDF-CANON")\; and _issuance profile_, _issuer proof_, _issuer signature_, _signed
-message_, _proof method_, _method proof_, _signature mode_, _hidden mode_, _revealed mode_
-and _disclosed mode_ from #msec("sec-terminology") and #msec("sec-modes"). The issuer proof
-of a credential secured by this document is its data integrity proof.
+This document adopts the following definitions by reference.
 
-/ #dfn[member]: One cryptosuite of the family, named by its `cryptosuite` value
-  (@sec-mrk-members).
-/ #dfn[canonical quads]: The quads that Transformation returns for a credential
-  (@sec-mrk-transformation), with the blank node labels of RDFC-1.0.
-/ #dfn[term encoding]: The byte string $"enc"(t)$ that represents a term $t$ of a quad
-  (@sec-mrk-term).
-/ #dfn[comparison key]: The 31 bytes that a member assigns to a literal as a function of
-  its datatype and lexical form (@sec-mrk-keys). Its first byte is the #dfn[key class],
-  and the 30 bytes after it are the #dfn[payload].
-/ #dfn[key profile]: The choice, #emph[base] or #emph[extended], of the datatypes whose
-  literals receive a key class that represents their value (@sec-mrk-key-classes).
-/ #dfn[quad hash]: The digest of the four term encodings of a quad, a function of the
-  quad and the member.
-/ #dfn[tree salt]: The random value that the issuer draws for one credential and hashes
-  into the signed message.
-/ #dfn[leaf salt]: A value derived from the tree salt and the position of a leaf.
-/ #dfn[leaf]: The digest that a Merkle tree holds for one quad.
-/ #dfn[Merkle tree]: The binary tree of digests over a sequence of leaves, in which each
-  inner node is the digest of its two children. Its #dfn[Merkle root] is the node at the
-  top.
-/ #dfn[hash profile]: The functions with which a member hashes a term, a quad, a leaf, an
-  inner node of a tree and the signed message (@sec-mrk-sha, @sec-mrk-poseidon).
-/ #dfn[opening]: The part of a proof method's computation that authenticates quads of one
-  credential against its signed message (@sec-mrk-opening, @sec-mrk-partial).
+- #cite("VC-DATA-MODEL-2.0") defines #dfn[verifiable credential] (credential),
+  #dfn[issuer], #dfn[holder] and #dfn[verifier].
+- #cite("VC-DATA-INTEGRITY") defines #dfn[data integrity proof], #dfn[cryptosuite],
+  #dfn[proof options], #dfn[verification method], #dfn[unsecured data document]
+  and #dfn[secured data document]. #cite("CID") defines #dfn[Multikey] and #dfn[multibase].
+- #cite("RDF12-CONCEPTS") defines #dfn[quad], #dfn[IRI], #dfn[literal], #dfn[blank node],
+  #dfn[lexical form], #dfn[datatype], #dfn[language tag], #dfn[triple term] and
+  #dfn[base direction]. #cite("RDF-CANON") specifies #dfn[canonical N-Quads].
+- The main specification defines #dfn[issuance profile], issuer proof,
+  #dfn[issuer signature], #dfn[signed message], query request, answer presentation,
+  #dfn[proof method], method proof,
+  holder service, verifier service, #dfn[dataset commitment], #dfn[in-proof hash],
+  #dfn[credential graph], #dfn[revealed signature record], #dfn[credential check] and
+  #dfn[secured view] in #msec("sec-terminology"), and the #dfn[signature modes] hidden, revealed and
+  disclosed in #msec("sec-modes"). For this family the issuer proof is the
+  credential's data integrity proof. Each signed message is 32 bytes.
 
-The signed message of a member is 32 bytes.
+In a quad `(s, p, o, g)`, the four components are the subject, predicate, object and graph
+name. Where the quad belongs to the default graph, which has no name in RDF, `g` is the
+#dfn[default-graph marker] of this document. Positions start at zero. In this document
+`n` counts the quads of one credential. In the main specification `n` counts credentials.
 
-Notation. A byte is written as two hexadecimal digits with the prefix `0x`; `||` joins
-byte strings; $"u32"(x)$ is the integer $x$ as four bytes, most significant byte first. A
-quad is written $(s, p, o, g)$, where $g$ is its graph name or stands for the default
-graph. The number of quads of one credential is $n$; in #cite("ZKSPARQL-ANSWERS") the same
-letter counts credentials. Positions in a sequence count from 0. The prefix `sec:` stands
-for `https://w3id.org/security#`, `xsd:` for `http://www.w3.org/2001/XMLSchema#` and
-`rdf:` for `http://www.w3.org/1999/02/22-rdf-syntax-ns#`.
+The following terms apply to this family.
+
+/ #dfn[Member]: One cryptosuite in the registry of @sec-mrk-members.
+/ #dfn[Canonical quads]: The set returned by Transformation (@sec-mrk-transformation),
+  with the blank node labels assigned by RDFC-1.0.
+/ #dfn[Term encoding]: The byte string `enc(t)` for an RDF term `t` or the default-graph
+  marker as specified in @sec-mrk-term.
+/ Comparison key: The 31 bytes assigned to a literal by its member, datatype and lexical
+  form. The first byte is the key class. The remaining 30 bytes are the #dfn[payload].
+/ #dfn[Key profile]: The choice of _base_ or _extended_ rules for assigning comparison
+  keys (@sec-mrk-key-classes).
+/ #dfn[Quad hash]: A digest of the four term encodings, determined by the member and
+  the quad.
+/ Tree salt: The random input drawn for one credential under #rref("MRK-26").
+/ #dfn[Leaf salt]: A value derived from the tree salt and the position of a leaf.
+/ Leaf: A bottom node of a Merkle tree. It holds a quad hash, the digest of a
+  quad hash together with its leaf salt, or a padding value.
+/ Merkle tree and Merkle root: A binary tree in which each inner node holds the
+  digest of its left and right children in that order. The value at its top node is
+  the Merkle root.
+/ #dfn[Hash profile]: The rules for hashing terms and quads, forming leaves and inner
+  nodes, and computing the signed message.
+/ Opening: The part of a proof method's computation that authenticates quads of
+  one credential against its signed message.
+/ #dfn[Whole-tree opening]: An opening that reads every quad of a credential and rebuilds
+  the member's tree, which for the indexed member is its primary tree (@sec-mrk-opening).
+/ #dfn[Merkle path]: The digests of the siblings on the route from one leaf to the root.
+/ #dfn[Path opening]: An opening that computes a root from one quad, its position and its
+  Merkle path (@sec-mrk-partial).
+/ #dfn[Range opening]: An opening that authenticates, by path openings in the index tree
+  of the indexed member, a sequence of consecutive quads, the #dfn[run], together with
+  the quad on either side of it where present (@sec-mrk-partial).
+
+`0x` introduces hexadecimal notation, with two digits per byte. `||` concatenates byte
+strings. `u32(x)` writes the unsigned integer `x` in four bytes, most significant first
+(big-endian). Little-endian places the least significant byte first. `r` is the prime
+modulus of the field of @sec-mrk-poseidon.
+
+The prefixes `sec:`, `xsd:` and `rdf:` expand respectively to
+`https://w3id.org/security#`, `http://www.w3.org/2001/XMLSchema#` and
+`http://www.w3.org/1999/02/22-rdf-syntax-ns#`. The prefixes `cred:` and `vcq:`
+expand to `https://www.w3.org/2018/credentials#` and `https://w3id.org/sparq/vcq#`.
 
 == Conformance <sec-mrk-conformance>
 
@@ -226,12 +277,9 @@ The key words #strong[MUST] and #strong[MUST NOT] in this document are to be
 interpreted as described in BCP 14 #cite("RFC2119") #cite("RFC8174") when, and only when,
 they appear in all capitals.
 
-A feature marked as at risk is normative in this draft and can change or leave a later
-one.
-
 Each requirement carries an identifier of the form `MRK-<n>`, printed in brackets where it
-begins. @sec-mrk-req-index assigns each identifier to the classes of products that it
-binds. An identifier that is absent from the index is retired.
+begins. @sec-mrk-req-index lists the retired identifiers and assigns each current
+requirement to its product classes.
 
 This document is a cryptographic suite specification in the sense of
 #cite("VC-DATA-INTEGRITY"), section 3. It defines six classes of products.
@@ -275,7 +323,10 @@ members and, for a processor, the limits of #rref("MRK-28").
 )
 
 Table 2: the registry of members. A #dfn[Poseidon2 member] has a Poseidon2 hash profile,
-and a #dfn[SHA-256 member] a SHA-256 hash profile.
+and a #dfn[SHA-256 member] a SHA-256 hash profile. `eddsa-sha256-merkle-2026` and
+`mldsa44-sha256-merkle-2026` share the original SHA-256 profile. Their leaves can differ
+where the legacy reading of #rref("MRK-11") changes the key of a literal, as for the first
+date-time of @sec-mrk-vec-keys, and agree for the second.
 
 An identifier fixes every encoding of its member. The first three identifiers are in use.
 This version keeps their term encodings, hash profiles and signed messages, narrows the
@@ -290,102 +341,114 @@ value names a member that it lacks.
 #rid("MRK-57")
 A specification that defines a further member #strong[MUST] give it a new identifier and
 #strong[MUST] state each column of Table 2, the Multikey encoding and key validity rule of
-its keys (@sec-mrk-vm), its proof bytes (@sec-mrk-proof), its signed message, the openings
-that it supports, and its rows of Table 8. A change to any encoding of a member
+its keys (@sec-mrk-vm), its proof bytes (@sec-mrk-proof), its signed message and its
+security assessment against classical and quantum adversaries, as a column pair of
+Table 8. A change to any encoding of a member
 #strong[MUST] take a new identifier.
 
 = Data Model <sec-mrk-data>
 
 == Verification methods <sec-mrk-vm>
 
-The verification method of an issuer proof is a Multikey #cite("CID"). Its
-`publicKeyMultibase` value is the #dfn[Multikey encoding] of the public key.
+The verification method is a Multikey #cite("CID"). Its `publicKeyMultibase`
+string is the #dfn[Multikey encoding] of the public key. Table 3 gives the multibase
+header and base, then the bytes to encode, including the multicodec prefix.
+
+The #dfn[base58-btc multibase encoding] of a byte string is the header `z`, one character
+`1` for each leading zero byte, then the shortest base-58 representation of the big-endian
+integer that the remaining bytes form, written in the base-58-btc alphabet of section 2.4
+of #cite("CID"). An empty remainder contributes no characters. Decoding is the inverse: it
+requires the header `z` and characters of that alphabet, gives one zero byte for each
+leading `1`, and places immediately after them the shortest big-endian bytes of the integer
+that the remaining characters represent. Step 5 of section 3.1 and step 8 of section 3.2 of
+#cite("CID") differ from Examples 18 and 19 there. This document follows the examples.
 
 #table(
-  columns: (1.3fr, 3fr),
-  table.header[Signature algorithm][Multikey encoding],
-  [Ed25519], [As #cite("VC-DI-EDDSA"), section 2.1.1: the base58-btc encoding (header `z`)
-    of the bytes `0xed 0x01` followed by the 32-byte public key.],
-  [Schnorr over Baby Jubjub], [The base16 lower-case encoding (header `f`) of the bytes
-    `0x81 0x80 0xc0 0x01` followed by the coordinate $x$ and then the coordinate $y$ of
-    the public key, each as 32 bytes, most significant byte first. The value has 137
-    characters.],
-  [ML-DSA-44 (at risk)], [The base58-btc encoding (header `z`) of the bytes `0x90 0x24`
-    followed by the 1312-byte public key of #cite("FIPS204").],
+  columns: (1.25fr, 1.2fr, 2.8fr),
+  table.header([*Algorithm*], [*Multibase*], [*Bytes in order*]),
+  [Ed25519], [`z`, base58-btc],
+  [`0xed 0x01`, then the 32-byte public key (section 2.1.1 of #cite("VC-DI-EDDSA")).],
+  [Schnorr over Baby Jubjub], [`f`, lower-case base16],
+  [`0x81 0x80 0xc0 0x01`, then coordinates `x` and `y`, each 32 bytes big-endian.
+    The string has 137 characters.],
+  [ML-DSA-44 (at risk)], [`z`, base58-btc],
+  [`0x90 0x24`, then the 1312-byte public key of #cite("FIPS204").],
 )
-
 Table 3: public keys as Multikey values.
 
-The bytes `0x81 0x80 0xc0 0x01` are the unsigned varint of the multicodec code `0x300001`,
-which lies in the range that #cite("MULTICODEC") reserves for private use; a registered
-code would replace it in a later identifier. The bytes `0x90 0x24` are the varint of the
-code `0x1210`, which #cite("MULTICODEC") lists for `mldsa-44-pub` with the status draft.
+The Baby Jubjub prefix encodes the private-use code `0x300001` as a variable-length
+integer. Use of a registered code would require a new member identifier. The ML-DSA-44
+prefix encodes `0x1210`, listed as `mldsa-44-pub` with status draft in #cite("MULTICODEC").
 
-#rid("MRK-3")
-The #dfn[key validity rule] accepts a public key in exactly these cases, and a processor
-#strong[MUST] refuse every other key. An Ed25519 key is 32 bytes that decode to a point of
-the curve as #cite("RFC8032"), section 5.1.3, describes, that are the encoding of that
-point, and the point has an order greater than 8. A Baby Jubjub key is a pair of
-coordinates below the field modulus $r$ (@sec-mrk-poseidon) that is a point of the curve
-of @sec-mrk-schnorr, lies in its subgroup of prime order $L$, and differs from the neutral
-point $(0, 1)$. An ML-DSA-44 key is 1312 bytes.
+The #dfn[order of a point] on a curve is the least positive number of copies of the
+point whose sum is the neutral point, the identity for addition. A #dfn[subgroup]
+generated by a point consists of all its multiples.
+
+#rid("MRK-3") A processor or opening #strong[MUST] apply the #dfn[key validity
+rule] for the member's algorithm below and refuse every other key.
+
+- *Ed25519.* The 32 bytes decode to a point by section 5.1.3 of #cite("RFC8032"),
+  are the canonical encoding of that point, and the point has order greater than 8.
+- *Baby Jubjub.* Both unsigned coordinates are below `r` (@sec-mrk-poseidon).
+  The point lies on the curve of @sec-mrk-schnorr, belongs to the subgroup of
+  prime order `L` and differs from the neutral point `(0, 1)`.
+- *ML-DSA-44.* The public key has exactly 1312 bytes.
 
 == Proof representations <sec-mrk-proof>
 
-#rid("MRK-39")
-An issuer proof of a member #strong[MUST] be a map with exactly the following members,
-each a string, with the meaning that #cite("VC-DATA-INTEGRITY"), section 2.1, gives them:
+#rid("MRK-39") The issuer proof #strong[MUST] be one map containing exactly the
+following string-valued members, with the meanings in section 2.1 of
+#cite("VC-DATA-INTEGRITY"). Only `created` is optional.
 
-/ `type`: `DataIntegrityProof`.
-/ `cryptosuite`: The identifier of the member (Table 2).
-/ `verificationMethod`: The absolute IRI of a verification method of @sec-mrk-vm.
-/ `proofPurpose`: `assertionMethod`.
-/ `proofValue`: The base58-btc multibase encoding (header `z`) of the
-  #dfn[proof bytes]: the #dfn[signature bytes] followed by the tree salt.
-/ `created` (optional): A string in the lexical space of `xsd:dateTimeStamp`
+- `type` is `DataIntegrityProof`.
+- `cryptosuite` is the member identifier.
+- `verificationMethod` is a valid URL in the sense of section 3.3 of #cite("CID") and an
+  absolute IRI, and identifies a verification method of @sec-mrk-vm. Create Proof applies
+  this test, and Verify Proof applies it whether or not the caller supplies the key.
+- `proofPurpose` is `assertionMethod`.
+- `proofValue` is the base58-btc multibase encoding (@sec-mrk-vm) of the
+  #dfn[proof bytes]. These are the #dfn[signature bytes], the issuer signature in
+  the member's encoding, followed by the tree salt.
+- `created`, when present, is in the lexical space of `xsd:dateTimeStamp`
   #cite("XMLSCHEMA11-2").
 
-The algorithms of @sec-mrk-algorithms refuse a map with any other member, such as
-`expires`, `domain`, `challenge`, `nonce`, `previousProof`, `id` or `@context`. Every
-issuer proof of the family thus has the purpose of an assertion and states no expiry; a
-credential states its validity period with `validFrom` and `validUntil`.
+Create Proof and Verify Proof refuse additional members, including `expires`,
+`domain`, `challenge`, `nonce`, `previousProof`, `id` and `@context`. The proof
+expresses an assertion with no proof expiry. The credential expresses its validity
+period through `validFrom` and `validUntil`.
 
 #table(
-  columns: (1.3fr, 2.4fr, 1.8fr),
-  table.header[Signature algorithm][Signature bytes][Tree salt],
-  [Ed25519], [64 bytes #cite("RFC8032")], [32 bytes],
-  [Schnorr over Baby Jubjub], [64 bytes (#rref("MRK-40"))], [A field element as 32
-    bytes, most significant byte first],
-  [ML-DSA-44], [2420 bytes #cite("FIPS204")], [32 bytes],
+  columns: (1.25fr, 1.5fr, 2fr),
+  table.header([*Algorithm*], [*Signature bytes*], [*Tree salt*]),
+  [Ed25519], [64 #cite("RFC8032")], [32 bytes],
+  [Schnorr], [64 (#rref("MRK-40"))], [One field element as 32 bytes big-endian],
+  [ML-DSA-44], [2420 #cite("FIPS204")], [32 bytes],
 )
-
 Table 4: the proof bytes.
 
-#rid("MRK-4")
-The proof bytes #strong[MUST] have exactly the length that Table 4 gives for the member.
+#rid("MRK-4") The proof bytes #strong[MUST] have exactly the combined length of the
+two parts in Table 4. A verifying processor #strong[MUST] refuse any other length.
 
-#rid("MRK-5")
-The tree salt of a Poseidon2 member #strong[MUST] be the 32-byte encoding of an integer
-below the field modulus $r$, and a processor #strong[MUST] refuse every other value.
+#rid("MRK-5") For a Poseidon2 member the salt #strong[MUST] encode an unsigned
+integer less than `r`. A verifying processor #strong[MUST] refuse any other value.
 
-The issuer proof carries the tree salt to the holder.
-#mreq("VCQ-PRE-7") and #rref("MRK-34") govern what a presentation and a computation release
-of it.
+The issuer proof delivers the salt to the holder. #mreq("VCQ-PRE-7") and
+#rref("MRK-34") govern its release.
 
 == Term encoding <sec-mrk-term>
 
-Each of the four terms of a quad is encoded as a byte string that begins with a
+Each of the four components of a quad is encoded as a byte string that begins with a
 #dfn[kind] byte.
 
 #rid("MRK-7")
-The term encoding $"enc"(t)$ #strong[MUST] be the following, where a #emph[framed string]
+The term encoding `enc(t)` #strong[MUST] be the following, where a #emph[framed string]
 is the length in bytes of the string's UTF-8 encoding, as a 32-bit unsigned big-endian
 integer, followed by those bytes.
 
 #table(
   columns: (1.4fr, 0.6fr, 3.4fr),
   table.header[Term][Kind][Bytes after the kind byte],
-  [The default graph, as a graph name], [`0x00`], [None.],
+  [Default-graph marker in position `g`], [`0x00`], [None.],
   [An IRI], [`0x01`], [The framed IRI.],
   [A blank node], [`0x02`], [The framed canonical label, which is the label after `_:`.],
   [A literal], [`0x03`], [The framed lexical form, the framed datatype IRI, the framed
@@ -395,9 +458,9 @@ integer, followed by those bytes.
 
 Table 5: term encodings.
 
-The datatype IRI of a literal with a language tag is
+In a quad that #rref("MRK-8") admits, the datatype IRI of a literal with a language tag is
 `http://www.w3.org/1999/02/22-rdf-syntax-ns#langString`. Language tags are in lower case
-(@sec-mrk-transformation). $"enc"'(t)$ denotes $"enc"(t)$ with the comparison key removed;
+(@sec-mrk-transformation). `enc'(t)` denotes `enc(t)` with the comparison key removed;
 for every term other than a literal the two are equal.
 
 #rid("MRK-8")
@@ -410,17 +473,18 @@ direction, or a string of more than $2^32 - 1$ bytes.
 
 This section is non-normative.
 
-RDF gives a literal as a lexical form, which is a string, together with a datatype. The
-value is what the string denotes, and several strings denote one value: `"18"`, `"+18"`
+Every RDF literal has a lexical form, which is a string, and a datatype IRI. A
+language-tagged string also has a language tag. A directional language-tagged string has
+both a tag and a base direction. The value is what these denote, and several strings denote one value: `"18"`, `"+18"`
 and `"018"` of type `xsd:integer` and `"18.0"` of type `xsd:decimal` all denote eighteen.
 A filter such as `FILTER(?age >= 18)` compares values, so its evaluation starts with the
 parsing of lexical forms.
 
 A comparison key is the outcome of that parsing, written as a number of fixed width. Its
-first byte, the key class, says what kind of value the literal has and whether the key
-represents it. The 30 bytes that follow, the payload, hold the value as an unsigned
-integer, shifted so that negative values are below positive ones. Within each of the
-classes `0x01` to `0x06` and `0x08`, the order of two payloads is the order of the two
+key class says what kind of value the literal has and whether the key represents it. For
+example, class `0x01` scales a decimal to an integer and adds an offset so that negative
+values sort before zero in an unsigned comparison. For two valid literals in one of the
+classes `0x01` to `0x06` and `0x08`, the order of the payloads is the order of the
 values, and equal payloads mean equal values.
 
 #table(
@@ -435,20 +499,24 @@ values, and equal payloads mean equal values.
   [`"1e2"^^xsd:double`], [`0x02`], [first 8 bytes: the bits of the binary64 value 100,
     with the sign bit set],
   [`"NaN"^^xsd:double`], [`0x7F`], [zero: a valid value without a place in the order],
-  [`"chat"@fr`], [`0x00`], [zero: a literal that the keys leave to its lexical form],
+  [`"chat"@fr`], [`0x00`], [All zero. Evaluation uses the string `chat` and the language
+    tag `fr`.],
 )
 
 Table 6: examples of comparison keys.
 
-When `?age` is bound to the first literal of Table 6, the filter above becomes one
-comparison of two integers: the payload of the literal's key against the payload of the
-key of the constant `18`. The parsing happens in the key check of #rref("MRK-9"): the
-computation derives the key from the lexical form and requires that it equals the key in
-the leaf. A computation that checks the key of a literal once can read the checked key
-in every later comparison of that literal. A comparison is this short when both keys have one class among those that
+When `?age` is bound to the first literal of Table 6, a computation that compares keys
+turns the filter above into one comparison of two integers: the payload of the literal's
+key against the payload of the key of the constant `18`. A value comparison using the key
+stored in the leaf requires the key check of #rref("MRK-9"): the computation derives the
+key from the lexical form and requires that it equals the stored key. The constant has
+no leaf, and its key comes from the derivation rule of #rref("MRK-9"). A computation that
+checks the key of a literal once can read the checked key in every later comparison of
+that literal. A computation can also evaluate from the literal components of #rref("MRK-13")
+throughout and use no key. A comparison of keys is this short when both keys have one class among those that
 represent a value. For keys of two classes, such as a decimal and a double, and for the
-classes `0x00` and `0x7F`, the computation works from the lexical forms or refuses the
-query (#rref("MRK-13")).
+classes `0x00` and `0x7F`, the computation evaluates from the literal components listed in
+#rref("MRK-13") or refuses the case under that requirement.
 
 A key has 31 bytes so that it is below $2^248$ and fits in one element of the field of
 @sec-mrk-poseidon, whose modulus is above $2^253$. A circuit compares two keys as
@@ -456,9 +524,10 @@ integers below $2^248$.
 
 === Classes and payloads <sec-mrk-key-classes>
 
-The #dfn[extended key profile] is Table 7 as written. The #dfn[base key profile] is
-Table 7 with one change: a literal of type `xsd:date`, and a literal of a datatype derived
-from `xsd:integer`, has class `0x00`.
+The #dfn[extended key profile] is Table 7 as written. The #dfn[base key profile] applies
+one rule before Table 7: both a literal of type `xsd:date` and a literal of a datatype
+derived from `xsd:integer` receive the all-zero key, class `0x00` with a zero payload.
+Every other literal receives the key of Table 7.
 
 #rid("MRK-10")
 The comparison key of a literal #strong[MUST] be 31 bytes: the class byte, then the
@@ -489,14 +558,15 @@ bytes after it #strong[MUST] be zero.
     class `0x03`.], [As class `0x03`, with the local time read as UTC.],
   [`0x05`], [A valid `xsd:boolean`.], [1 byte: `0x01` for `true` and `1`, `0x00` for
     `false` and `0`.],
-  [`0x06`], [An `xsd:string` of at most 30 bytes in UTF-8 that contains no U+0000.], [The
-    bytes of the lexical form.],
-  [`0x07`], [Any other `xsd:string`.], [The first 30 bytes of the lexical form.],
+  [`0x06`], [A literal of datatype `xsd:string`, valid or not, whose lexical form has at
+    most 30 bytes in UTF-8 and contains no U+0000.], [The bytes of the lexical form.],
+  [`0x07`], [Any other literal of datatype `xsd:string`.], [The first 30 bytes of the
+    lexical form, or all bytes if shorter.],
   [`0x08`], [A valid `xsd:date` without a timezone and with a year from `0001` to
     `9999`.], [8 bytes: the days from `1970-01-01` to the date, plus $2^63$.],
   [`0x7F`], [Any other valid literal of the datatypes above, for example a decimal with 19
-    fractional digits, `NaN`, a date-time in the year `10000` or a date with a
-    timezone.], [All zero.],
+    fractional digits after trailing zeros are removed, `NaN`, a date-time in the year
+    `10000` or a date with a timezone.], [All zero.],
   [`0x00`], [Any other literal: one with a language tag, one of another datatype, or one
     whose lexical form is invalid for its datatype.], [All zero.],
 )
@@ -504,9 +574,12 @@ bytes after it #strong[MUST] be zero.
 Table 7: classes and payloads of the extended key profile.
 
 A lexical form is #emph[valid] when it is, character for character, in the lexical space
-of its datatype in #cite("XMLSCHEMA11-2")\; every string is a valid `xsd:string`. A literal
-of a datatype derived from `xsd:integer` is valid when, in addition, its value lies in the
-value space of that datatype. Those datatypes are `xsd:nonPositiveInteger`,
+of its datatype in #cite("XMLSCHEMA11-2"). For `xsd:string` this document takes the
+`Char` production of #cite("XML11"): the space holds the strings whose characters all
+match it, which among Unicode scalar values excludes exactly U+0000, U+FFFE and U+FFFF. Classes `0x06` and `0x07` assign bytes to every `xsd:string` literal
+and so do not establish its validity. A literal of a datatype derived from `xsd:integer`
+is valid when, in addition, its value lies in the value space of that datatype. Those
+datatypes are `xsd:nonPositiveInteger`,
 `xsd:negativeInteger`, `xsd:long`, `xsd:int`, `xsd:short`, `xsd:byte`,
 `xsd:nonNegativeInteger`, `xsd:unsignedLong`, `xsd:unsignedInt`, `xsd:unsignedShort`,
 `xsd:unsignedByte` and `xsd:positiveInteger`. Dates follow the proleptic Gregorian
@@ -515,69 +588,95 @@ calendar. The payload of class `0x01` for the lexical form `-0` is that of zero.
 
 #rid("MRK-11")
 In Hashing (@sec-mrk-hashing), the members `eddsa-sha256-merkle-2026` and
-`schnorr-poseidon2-merkle-2026` #strong[MUST] apply the #dfn[legacy timezone reading]: a
-timezone written as `Z` followed by `hh:mm` is read as the offset `+hh:mm`, and a lexical
-form of `xsd:dateTime` or `xsd:date` with such a timezone counts as valid for Table 7.
+`schnorr-poseidon2-merkle-2026` #strong[MUST] apply the #dfn[legacy timezone reading] to
+a lexical form of `xsd:dateTime` or `xsd:date` that ends in `Z` followed by `hh:mm`.
+Under it, Table 7 reads and validates, in place of that lexical form, the temporary
+string in which this final `Z` becomes `+`. When the member's key profile reaches
+Table 7, validity of the whole temporary string, including the range of the offset and
+the calendar date, decides between the valid rows of Table 7 and class `0x00`. The term encoding keeps the original lexical form.
 The other members read timezones as #cite("XMLSCHEMA11-2") defines them.
 
-The two identifiers were published with this reading, and it decides the leaf of a
-literal with such a timezone.
+The two identifiers were published with this reading, and it affects the leaf of a
+literal with such a timezone where it changes the assigned key.
 
 === Using keys <sec-mrk-key-use>
 
-The requirements of this section bind the computation of a proof method.
+These requirements apply to the computation of a proof method.
 
-#rid("MRK-9")
-A computation #strong[MUST] obtain the value of a literal in one of two ways: from its
-lexical form and datatype, or from its comparison key after the #dfn[key check]. The key
-check derives the class and the payload from the literal's lexical form and datatype by
-Table 7, under the member's key profile and with timezones as #cite("XMLSCHEMA11-2")
-defines them, and requires that they equal the key in the literal's term encoding. For a
-term that has no leaf, such as a constant of the query or a computed value, the key is the
-one that Table 7 gives under the key profile that the proof method specification names.
-When the key check fails, the computation #strong[MUST NOT] use the key.
+#rid("MRK-9") The computation #strong[MUST] obtain a literal's value from its
+lexical form, datatype IRI, and language tag and base direction where present, or use
+its comparison key after a #dfn[key check].
+For that check, derive the class and payload by Table 7 under the member's key
+profile, using the timezone grammar of #cite("XMLSCHEMA11-2") for every member.
+Require equality of all 31 bytes with the key in the term encoding. After a failed
+check the computation #strong[MUST NOT] use that key. For literals supplied outside
+leaves, such as query constants and computed values, the method specification
+#strong[MUST] name a key profile. The computation #strong[MUST] derive each key that it
+uses for such a literal by Table 7 under that profile. The creation instant
+(#rref("MRK-52")) and the constants of a selector, the test by which a range opening
+chooses consecutive quads of the index tree (#rref("MRK-55")), have their own
+derivation rules.
 
-#rid("MRK-12")
-A computation #strong[MUST] compare two comparison keys as values only when their classes
-are equal. The order of index keys and the selectors of @sec-mrk-partial compare keys as
-integers across classes, and that order decides no comparison of values. For two literals whose keys have one class among `0x01` to `0x06`, the comparison
-of the payloads as unsigned integers gives the outcome of the operators `=`, `!=`, `<`,
-`>`, `<=` and `>=` of #cite("SPARQL12-QUERY") on the two literals. For class `0x08` it
-gives the outcome that Definition 2 of #msec("sec-answers") assigns to those operators on
-two `xsd:date` literals.
+#rid("MRK-12") The computation #strong[MUST] compare two keys as values only
+within one class. Within any one of `0x01` through `0x06`, comparison of the
+unsigned payloads gives the results of `=`, `!=`, `<`, `>`, `<=` and `>=` in
+#cite("SPARQL12-QUERY"). Within `0x08` it gives the results of those operators on
+`xsd:date` under Definition 2 of #msec("sec-answers"). For two `0x06` keys this holds
+only when both lexical forms are valid, and the computation #strong[MUST] establish
+that validity before it compares the payloads. For index order and the
+selectors of @sec-mrk-partial, the computation compares whole keys as integers
+across classes. That order serves only to locate quads.
 
-#rid("MRK-13")
-Two keys of class `0x07` with different payloads have the order of their payloads. In
-every other case, namely equal payloads of class `0x07`, a key of class `0x00` or `0x7F`,
-keys of different classes, a failed key check, and operations other than the six
-operators, a computation #strong[MUST] either evaluate as Definition 2 of
-#msec("sec-answers") defines, from the lexical forms, datatypes and language tags, or
-refuse the case as its proof method specification declares (#mreq("VCQ-ANS-6")).
+#rid("MRK-13") For the six operators on two checked `0x07` keys with different
+payloads and valid lexical forms, the computation #strong[MUST] use the order of the
+payloads. In every other case outside #rref("MRK-12") it #strong[MUST] evaluate from
+the lexical forms, datatype IRIs, language tags and base directions according to Definition 2, including its
+error rules, or refuse the case as declared under #mreq("VCQ-ANS-6"), which states when
+`Prove` then raises `RESULT_NOT_PROVABLE_ERROR`. The cases covered here
+include equal `0x07` payloads, a string whose validity the computation has not
+established, either key in `0x00` or `0x7F`, different classes, a failed key check and
+operations other than the six comparisons. Expression evaluation, including a filter,
+follows these two rules alone.
 
-#rid("MRK-14")
-A computation #strong[MUST] decide whether two terms are the same RDF term, as
-`sameTerm`, joins and `DISTINCT` require, from the kind and from the IRI, the blank node
-label, or the lexical form, datatype and language tag. Blank nodes of two credentials
-are different terms under every label, as the renaming of Definition 1
-(#msec("sec-input")) fixes. A function with its own rules on the compatibility of its
-arguments, such as `STRSTARTS`, #strong[MUST] apply those rules before it reads a key.
+Where the computation orders values by the value order of #msec("sec-canonical-result")
+rather than evaluating an operator, payload order within `0x01` and within `0x02` is the
+order by exact value that the value order gives numeric literals. For any other pair of
+valid numeric literals other than `NaN` in that order, the computation #strong[MUST]
+compare their exact values from the lexical forms, never values after numeric type
+promotion, or refuse the case as declared under #mreq("VCQ-ANS-6"). For example,
+`"1.00000001"^^xsd:decimal` and `"1.0"^^xsd:float` are equal under `=` after promotion,
+and the decimal follows the float in the value order.
 
-The literals `"1"^^xsd:integer` and `"1.0"^^xsd:decimal` have one key and are two terms.
-The graph names $g_i$ of Definition 1 are blank nodes that are also subjects of
-verified-issuer triples; the proof method defines the values that stand for them
-(#mreq("VCQ-DAT-2")). `vcq:verifiedIssuers` is an IRI, the same term as that IRI in a
-leaf.
+#rid("MRK-14") For RDF term equality, including `sameTerm`, joins and `DISTINCT`,
+the computation #strong[MUST] apply the term equality of #cite("RDF12-CONCEPTS") to
+every operand, including query constants and computed terms. Two terms are equal when
+their kinds agree and, within a kind, their IRI strings agree, they are one blank node
+label in one scope, their lexical forms, datatype IRIs, language tags compared without
+regard to case and base directions agree, or, for triple terms, their components are
+equal in turn. A case that the method does not evaluate, such as an operand with a triple
+term, #strong[MUST] be refused as declared under #mreq("VCQ-ANS-6"). By the renaming in
+Definition 1 of #msec("sec-input"), blank nodes from two credentials differ even when
+their canonical labels agree. A function
+with argument compatibility rules, such as `STRSTARTS`, #strong[MUST] apply
+those rules before reading a key.
+
+#note[For example, `"1"^^xsd:integer` and `"1.0"^^xsd:decimal` have one key and
+are two RDF terms. A join distinguishes them. The `=` comparisons in `IN` and
+`NOT IN` use their values.]
+
+The graph names $g_i$ in Definition 1 are blank nodes that also occur as subjects
+of verified-issuer triples. The method defines their representation under
+#mreq("VCQ-DAT-2"). The graph name `vcq:verifiedIssuers` is an IRI and is the
+same term as that IRI in a leaf.
 
 === Why the key is in the leaf <sec-mrk-key-leaf>
 
 This section is non-normative.
 
 The comparison key is the last component of a literal's term encoding (Table 5), and a
-quad hash covers the term encodings of its four terms. Through the leaf and the root,
-the signed message therefore fixes one key for each literal of the credential, and the
-issuer's signature covers it.
-
-This has three effects.
+quad hash covers the term encodings of its four components. Through the leaf and the
+root, the signed message therefore fixes one key for each literal of the credential.
+This has the following effects.
 
 - Every party that computes a leaf supplies the key: the issuer in Create Proof, the
   holder in Verify Proof, and an opening. A leaf computed with another key has another
@@ -586,320 +685,370 @@ This has three effects.
 - The rules that give a key are part of the member. A change to Table 7, such as a new
   class, changes leaves and takes a new identifier, which is why the two key profiles
   have different identifiers.
-- A term is authenticated with its key. The Poseidon2 profile hashes the key beside a
-  digest of the rest of the term, the term identity (#rref("MRK-20")), which is all that
-  a join reads.
+- A term is authenticated with its key. The Poseidon2 profile hashes the key beside
+  an inner digest of the term's other encoding bytes, and computes the term identity,
+  the digest used to compare RDF terms within a credential, from the same inner digest
+  without the key (#rref("MRK-20"), which gives the
+  default-graph marker fixed values). A join compares RDF terms, which the term identity
+  and, for a blank node, the scope of #rref("MRK-14") determine.
 
-The signature shows that the issuer attached the key. That the key is the one of Table 7
-follows from the signed lexical form: Verify Proof recomputes every key for the holder,
-and a computation derives a key from the lexical form, in the key check
-(#rref("MRK-9")), before it compares by it. A comparison inside a method proof is correct
-through that check, with the key in the leaf or without it. Whether the leaves of the
+The issuer's signature shows that the issuer attached the key. Verify Proof recomputes the
+issuer's key under the member's key profile and timezone reading (#rref("MRK-10") and
+#rref("MRK-11")). To compare literal values by stored keys, the computation checks the keys
+under the timezone grammar of #cite("XMLSCHEMA11-2") in the key check of #rref("MRK-9") and
+applies #rref("MRK-12") or #rref("MRK-13") to the pair. #rref("MRK-55") specifies which
+keys to check for index ordering. A literal outside the leaves, such as a query constant, takes its key from
+the derivation rule of #rref("MRK-9"). Whether the leaves of the
 provisional member cover the key is Issue 1 (@sec-mrk-index).
 
 == SHA-256 profiles and their signed message <sec-mrk-sha>
 
-In this section SHA-256 is the function of #cite("FIPS180-4"), `name` is the member's
-identifier in ASCII, and strings in double quotes are ASCII. The comparison keys inside
-$"enc"$ are those of the member's key profile. Digests are compared as 32-byte unsigned
-big-endian integers.
+Both profiles use SHA-256 #cite("FIPS180-4"). Write `name` for the ASCII bytes
+of the member identifier and quoted strings for their ASCII bytes. Term encodings
+use the member's key profile. Compare digests as unsigned 32-byte big-endian
+integers. The position `i` of a quad is its position after sorting by quad hash.
 
-#rid("MRK-15")
-In the #dfn[original SHA-256 profile], the quad hash of a quad #strong[MUST] be
+#rid("MRK-15") In the #dfn[original SHA-256 profile] the processor or opening
+#strong[MUST] compute the following quad hash, place quads in strictly increasing
+order of that hash and use the hash itself as the leaf.
 
 ```
 q = SHA-256(0x00 || enc(s) || enc(p) || enc(o) || enc(g))
 ```
 
-the quads #strong[MUST] be placed in strictly increasing order of their quad hashes, and
-the leaf at each position #strong[MUST] be the quad hash.
-
-#rid("MRK-16")
-In the #dfn[salted SHA-256 profile], the quads #strong[MUST] be placed in strictly
-increasing order of their quad hashes, and the leaf at position $i$ #strong[MUST] be
-computed from the tree salt `salt` as
+#rid("MRK-16") In the #dfn[salted SHA-256 profile] the processor or opening
+#strong[MUST] order quads by strictly increasing `q_i` and compute the salt
+and leaf at each position `i` as follows. The keyed hash is HMAC with SHA-256
+#cite("RFC2104"), keyed by the tree salt `salt`.
 
 ```
-q_i    = SHA-256(name || "/quad" || 0x00 || enc(s) || enc(p) || enc(o) || enc(g))
-salt_i = HMAC-SHA-256(key = salt, data = name || "/leaf-salt" || 0x00 || u32(i))
+q_i    = SHA-256(name || "/quad" || 0x00 ||
+                 enc(s) || enc(p) || enc(o) || enc(g))
+salt_i = HMAC-SHA-256(key = salt,
+                      data = name || "/leaf-salt" || 0x00 || u32(i))
 leaf_i = SHA-256(name || "/leaf" || 0x00 || q_i || salt_i)
 ```
 
-with HMAC as #cite("RFC2104") defines it.
+#rid("MRK-17") For both profiles the processor or opening #strong[MUST] require
+$1 <= n < 2^32$ and append leaves of 32 zero bytes up to the least power of two
+at least `n`. It #strong[MUST] replace each successive pair at a level by
+`SHA-256(0x01 || left || right)` at the next level until one value remains.
+That value is `root`. For one leaf the root is the leaf.
 
-#rid("MRK-17")
-In both profiles, the number of quads $n$ #strong[MUST] satisfy $1 <= n < 2^32$. The
-sequence of leaves #strong[MUST] be extended with leaves of 32 zero bytes to the least
-power of two that is at least $n$. Each inner node #strong[MUST] be
-`SHA-256(0x01 || left || right)`. The Merkle root is the one node that remains, and the
-root of a tree with one leaf is that leaf.
+The bytes `0x00` and `0x01` distinguish the inputs for original-profile quad
+hashes and inner nodes, as in #cite("RFC6962").
 
-The bytes `0x00` and `0x01` give a quad hash of the original profile and an inner node
-different inputs, as in #cite("RFC6962").
-
-#rid("MRK-18")
-The signed message of a SHA-256 member #strong[MUST] be the 32 bytes
+#rid("MRK-18") With `c` the SHA-256 digest of the canonical proof configuration
+(@sec-mrk-config), the signed message of a SHA-256 member #strong[MUST] be
 
 ```
 SHA-256(name || 0x00 || salt || u32(n) || root || c)
 ```
 
-where `c` is the SHA-256 digest of the canonical proof configuration (@sec-mrk-config).
-
-
 == Poseidon2 profile <sec-mrk-poseidon>
 
-The Poseidon2 profile computes over the #dfn[field] of integers modulo
+This profile processes numbers in the prime field whose modulus `r` is the order
+of the BN254 group.
 
-$ r = 21888242871839275222246405745257275088548364400416034343698204186575808495617, $
+#text(size: 9pt)[`r = 21888242871839275222246405745257275088548364400416034343698204186575808495617`]
 
-the order of the group of the curve BN254. A #dfn[field element] is an integer from 0 to
-$r - 1$. As bytes it is written in 32 bytes, most significant byte first. Field elements
-are compared as integers.
+A field element is represented by the integer from `0` through `r - 1`
+in its residue class. Arithmetic takes place modulo `r`. Comparisons use the
+representative integers. The byte encoding is 32 bytes big-endian.
 
-#rid("MRK-19")
-The hash $P(a_1, ..., a_m)$ of $m >= 1$ field elements #strong[MUST] be computed as
-follows. Let $pi$ be the Poseidon2 permutation of #cite("POSEIDON2") on four field
-elements, with the S-box $x^5$, 8 external and 56 internal rounds, and the matrices and
-round constants of the function `poseidon2_permutation` of #cite("NOIR").
+#rid("MRK-19") The processor or opening #strong[MUST] compute the field hash
+`P` and the byte hash `B` as follows. A #dfn[permutation] rearranges the set
+of possible states one-to-one. Here `pi` is the Poseidon2 permutation
+#cite("POSEIDON2") on four field elements with power function (S-box) $x^5$,
+8 external rounds and 56 internal rounds. Use the matrices and round constants
+of `poseidon2_permutation` in #cite("NOIR").
 
-+ Let the state be $(0, 0, 0, m dot 2^64)$.
-+ For each complete group of three inputs, in order: add the three inputs to the first
-  three elements of the state, and replace the state by $pi$ of the state.
-+ If one or two inputs remain: add them to the first elements of the state, and replace
-  the state by $pi$ of the state.
-+ Return the first element of the state.
+To compute `P(a_1, ..., a_m)` on $m$ field elements, $1 <= m < r$, use a #dfn[sponge],
+which adds successive groups of inputs to a state and permutes the state after
+each group.
 
-For a byte string $b$ of $ell$ bytes and a field element $d$, $B(d, b)$ #strong[MUST] be
-$P(d, ell, c_1, ..., c_k)$, where the $c_j$ are the consecutive groups of 31 bytes of $b$,
-each read as an unsigned big-endian integer, and the last group has the bytes that remain.
++ Initialize the state to $(0, 0, 0, m dot 2^64)$.
++ For every complete group of three inputs, in order, add them respectively
+  to the first three state elements and apply `pi` to the whole state.
++ If one or two inputs remain, add them to the first one or two elements,
+  respectively, and apply `pi` once.
++ Return the first element.
 
-The fourth element of the state takes no input, and its first value, $m dot 2^64$, keeps
-inputs of different lengths apart. @sec-mrk-vec-poseidon gives one value of $pi$.
+For `B(d, b)`, with a #dfn[domain] `d` that distinguishes one use of the hash from
+another, let `ell` be the byte length of `b`, $0 <= ell < r$. Split `b` from the start
+into groups of 31 bytes, using the remaining bytes for the last group. Read
+each group as an unsigned big-endian integer `c_j`. Return
+`P(d, ell, c_1, ..., c_k)` for these `k` groups. The empty byte string gives
+`P(d, 0)`.
 
-A #dfn[domain] is the unsigned big-endian integer of an 8-byte ASCII label. The profile
-uses `MS26TERM`, `MS26TYPE`, `MS26LANG`, `MS26QUAD`, `MS26SALT`, `MS26LEAF`, `MS26NODE`,
-`MS26SUIT`, `MS26META` and `MS26MESG`; below, a label stands for its integer.
+The initial fourth element distinguishes input lengths. Each group enters
+the first three elements directly and reaches the fourth through `pi`.
+@sec-mrk-vec-poseidon gives a value of `pi`.
 
-#rid("MRK-20")
-For an IRI, a blank node or a literal $t$ with kind byte $kappa$, and with $k(t)$ the
-comparison key of a literal read as a 31-byte unsigned big-endian integer and 0 for
-another term, the #dfn[term hash] and the #dfn[term identity] #strong[MUST] be
+Each of the following domain names denotes the unsigned big-endian integer of its
+eight ASCII bytes.
 
-$ "encF"(t) = P(kappa, B("MS26TERM", "enc"'(t)), k(t)) quad "and" quad
-  "id"(t) = P(kappa, B("MS26TERM", "enc"'(t))). $
+```
+MS26TERM  MS26TYPE  MS26LANG  MS26QUAD  MS26SALT
+MS26LEAF  MS26NODE  MS26SUIT  MS26META  MS26MESG
+ZKSIG_C1
+```
 
-For the default graph as a graph name, both values #strong[MUST] be
-$P(0, B("MS26TERM", mono("0x00")), 0)$. The #dfn[datatype identifier] of a literal is
-$B("MS26TYPE", dot)$ of its datatype IRI, and its #dfn[language identifier] is
-$B("MS26LANG", dot)$ of its language tag, which is the empty string for a literal that
-has none.
+#note[The Poseidon2-BN254 in-proof hash in #msec("sec-in-proof-hash") also
+uses #rref("MRK-19"), with `VCQDIGST` for byte strings or a method's own
+domain under #mreq("VCQ-HASH-1"). The member fixes the hashes inside the
+issuer proof independently of that choice.]
 
-Two terms of one credential with equal term identities are the same RDF term, or the pair
-is a collision of $P$. Blank nodes of two credentials are different terms even under one
-label and one term identity (#rref("MRK-14")); #msec("sec-input") defines how a dataset
-keeps them apart.
+#rid("MRK-20") For an IRI, blank node or literal `t` of kind `kappa`, the
+processor or opening #strong[MUST] compute the #dfn[term hash] `encF(t)` and
+#dfn[term identity] `id(t)` below. Here `k(t)` is the comparison key read as
+a 31-byte unsigned big-endian integer for a literal and zero otherwise.
 
-#rid("MRK-21")
-The quads #strong[MUST] be placed in strictly increasing order of their quad hashes, with
-$1 <= n < 2^32$, and the tree #strong[MUST] be built from the tree salt $sigma$, a field
-element, as follows:
+```
+encF(t) = P(kappa, B(MS26TERM, enc'(t)), k(t))
+  id(t) = P(kappa, B(MS26TERM, enc'(t)))
+```
 
-$ q_i &= P("MS26QUAD", "encF"(s), "encF"(p), "encF"(o), "encF"(g)) \
-  sigma_i &= P("MS26SALT", sigma, i) \
-  "leaf"_i &= P("MS26LEAF", q_i, sigma_i) \
-  "node" &= P("MS26NODE", "left", "right") $
+For the default-graph marker, both values #strong[MUST] be
+`P(0, B(MS26TERM, 0x00), 0)`. The #dfn[datatype identifier] of a literal
+#strong[MUST] be `B(MS26TYPE, b)` on the UTF-8 bytes `b` of its datatype IRI.
+The #dfn[language identifier] #strong[MUST] be `B(MS26LANG, b)` on the UTF-8
+bytes of its tag, using the empty string for an absent tag.
 
-The sequence of leaves is extended with the field element 0 to the least power of two
-that is at least $n$, and the root of a tree with one leaf is that leaf.
+Inside one credential equal identities imply equal terms or a collision of `P`.
+Blank nodes from separate credentials can have equal labels and identities.
+Their scopes distinguish them under #rref("MRK-14").
 
-#rid("MRK-22")
-The signed message of `schnorr-poseidon2-merkle-2026` #strong[MUST] be the 32 bytes of the
-field element
+#rid("MRK-21") A processor and a whole-tree opening #strong[MUST] require
+$1 <= n < 2^32$, place the quads in strictly increasing order of quad hash `q_i`, and
+compute the tree as follows with tree salt `sigma` a field element. A path or range
+opening #strong[MUST] apply the formulas for `q_i`, `sigma_i`, `leaf_i` and `node` at
+the positions that it reads (#rref("MRK-54"), #rref("MRK-55")).
 
-$ m = P("MS26MESG", "suite", sigma, n, "root", c_1, c_0, "meta"), $
+```
+q_i     = P(MS26QUAD, encF(s), encF(p), encF(o), encF(g))
+sigma_i = P(MS26SALT, sigma, i)
+leaf_i  = P(MS26LEAF, q_i, sigma_i)
+node    = P(MS26NODE, left, right)
+```
 
-where $"suite"$ is $B("MS26SUIT", dot)$ of the member's identifier in ASCII; $c_1$ and
-$c_0$ are the first and the last 16 bytes of the SHA-256 digest of the canonical proof
-configuration, each read as an unsigned big-endian integer; and
+Append zero field elements as leaves up to the least power of two at least
+`n`. Combine consecutive pairs with `node` at each level until the root remains.
+A single leaf is its own root.
 
-$ "meta" = P("MS26META", e_"created", e_"key", e_"method"). $
+#rid("MRK-22") For `schnorr-poseidon2-merkle-2026` the signed message #strong[MUST]
+be the 32-byte encoding of `m` below. Take `c_1` and `c_0` to be the first and
+last 16 bytes, respectively, of the SHA-256 digest of the canonical proof
+configuration, each read as an unsigned big-endian integer.
 
-Here $e_"created"$ is the term hash of the literal that is the object of the `created`
-quad of the canonical proof configuration, and $e_"method"$ is the term hash of the IRI
-that is the object of its `verificationMethod` quad (#rref("MRK-30")). $e_"created"$ is 0
-when the configuration has no `created` quad. $e_"key"$ is the term hash of the `xsd:string` literal whose lexical form
-is the Multikey encoding of the public key that verifies the signature.
+```
+suite = B(MS26SUIT, identifier)
+meta  = P(MS26META, e_created, e_key, e_method)
+m     = P(MS26MESG, suite, sigma, n, root, c_1, c_0, meta)
+```
 
+Use the ASCII bytes of the member identifier for `identifier`. The inputs to
+`meta` are as follows.
 
-The value $"meta"$ binds the creation time, the verification method and the key to the
-signed message as term hashes. A computation that is given those three terms recomputes
-$"meta"$ and so reads them without the proof configuration (#rref("MRK-52")). The literal
-of $e_"key"$ is built from the key for this purpose. A `sec:publicKeyMultibase` value in a
-credential graph, such as the holder key of #mreq("VCQ-CHK-3"), is another term: a literal
-with the datatype `sec:multibase`, which has the key class `0x00`.
+- `e_created` is the term hash of the object literal of the configuration's
+  `created` quad, or zero if absent.
+- `e_key` is the term hash of an `xsd:string` literal whose lexical form is the
+  Multikey encoding of the public key used to verify the issuer signature.
+- `e_method` is the term hash of the object IRI of the required
+  `verificationMethod` quad.
+
+The #dfn[metadata digest] `meta` binds these three terms. A computation given
+the terms can recompute it and use them when it takes only the configuration digest
+as an input, in which case the verifier relies on the issuer for the form of the
+configuration (#rref("MRK-52")). A
+holder key encoded as a `sec:multibase` literal under `sec:publicKeyMultibase`, as for
+#mreq("VCQ-CHK-3"), has class `0x00`.
 
 === Schnorr signature over Baby Jubjub <sec-mrk-schnorr>
 
-Baby Jubjub #cite("BABYJUBJUB") is used in the form $x^2 + y^2 = 1 + d x^2 y^2$ over the
-field, with
+A Schnorr signature links a point chosen for one signature to the public key
+through a hash of both points and the message. The points lie on the Baby Jubjub
+curve #cite("BABYJUBJUB"), here in the form $x^2 + y^2 = 1 + d x^2 y^2$ over
+the field of @sec-mrk-poseidon.
 
+#[
+#set text(size: 8.8pt)
 #table(
-  columns: (0.4fr, 4fr),
+  columns: (auto, 1fr), inset: 3pt,
   [$d$], [`9706598848417545097372247223557719406784115219466060233080913168975159366771`],
   [$G_x$], [`19698561148652590122159747500897617769866003486955115824547446575314762165298`],
   [$G_y$], [`19298250018296453272277890825869354524455968081175474282777126169995084727839`],
   [$L$], [`2736030358979909402780800718157159386076813972158567259200215660948447373041`],
 )
+]
 
-The points of the curve form a group with the neutral point $(0, 1)$ and the addition
-law
+The neutral point is $(0,1)$. Addition of points uses field arithmetic.
 
-$ (x_1, y_1) + (x_2, y_2) = ((x_1 y_2 + y_1 x_2) / (1 + d x_1 x_2 y_1 y_2),
-  (y_1 y_2 - x_1 x_2) / (1 - d x_1 x_2 y_1 y_2)), $
+$ (x_1, y_1) + (x_2, y_2) =
+  ((x_1 y_2 + y_1 x_2)/(1 + d x_1 x_2 y_1 y_2),
+   (y_1 y_2 - x_1 x_2)/(1 - d x_1 x_2 y_1 y_2)) $
 
-computed in the field. For an integer $k >= 0$ and a point $Q$, $k Q$ is the sum of $k$
-copies of $Q$. The point $G = (G_x, G_y)$ generates a subgroup of prime order $L$: its
-multiples are $L$ points, and $L G$ is the neutral point. The whole group has 8 times as
-many points. A point $Q$ lies in the subgroup exactly when $L Q$ is the neutral point,
-and for such a point $k Q$ depends on $k$ modulo $L$ alone. A private key is an integer
-$a$ with $0 < a < L$, and its public key is $A = a G$.
+#dfn[Scalar multiplication] $k Q$ sums $k$ copies of point $Q$, taking the
+empty sum to be the neutral point. The point $G = (G_x, G_y)$ generates a
+subgroup of prime order $L$. The whole curve has $8 L$ points. A point $Q$
+belongs to the subgroup exactly when $L Q = (0, 1)$. In that subgroup $k Q$
+depends on $k$ modulo $L$. The private key is an integer $0 < a < L$ and the
+public key is $A = a G$.
 
+#rid("MRK-23") To sign the field element `m`, the signer #strong[MUST] choose
+a secret #dfn[nonce], an integer $0 < k < L$ used in forming the signature.
+It #strong[MUST] draw `k` uniformly from 1 through `L - 1` with a cryptographically
+secure generator afresh for each signature, or derive it by applying a
+#dfn[pseudorandom function] keyed by the private key to the message. Such a
+function gives a deterministic result for each input that appears random to a
+party lacking the key. The signer #strong[MUST] keep `k` secret and return
+the pair `(R, s)` given by
 
-#rid("MRK-23")
-A signature on a field element $m$ #strong[MUST] be a pair $(R, s)$ with $R = k G$ for
-an integer $k$ with $0 < k < L$, the #emph[nonce], and with $s = k + e a mod L$, where
+```
+R = kG
+e = P(0x5a4b5349475f4331, R_x, R_y, A_x, A_y, m) mod L
+s = (k + e a) mod L
+```
 
-$ e = P(mono("0x5a4b5349475f4331"), R_x, R_y, A_x, A_y, m) mod L. $
+The hexadecimal integer is the domain `ZKSIG_C1` (@sec-mrk-poseidon) of the
+#dfn[challenge] `e`, the scalar
+computed from the two points and message. To verify, recompute `e`. The signature
+check #strong[MUST] accept exactly when `A` passes #rref("MRK-3"), `R` lies on
+the curve in the order-`L` subgroup and differs from `(0, 1)`, $0 <= s < L$,
+and $s G = R + e A$.
 
-A signer #strong[MUST] keep the nonce secret and #strong[MUST] obtain it in one of two
-ways: by a uniform draw from the integers 1 to $L - 1$ with a cryptographically secure // privacy-claims-allow: a requirement on the random generator, not a claim about the scheme
-generator, new for every signature, or as the output of a pseudorandom function keyed with
-the private key and applied to the message. A verifier #strong[MUST] accept exactly when
-$A$ passes the key validity rule (#rref("MRK-3")), $R$ is a point of the curve in the
-subgroup of order $L$ and differs from $(0, 1)$, $s < L$, and $s G = R + e A$.
+#rid("MRK-40") The signature bytes #strong[MUST] consist of `R_y` as 32 bytes
+little-endian with the most significant bit of the last byte set exactly when
+`R_x > r - R_x`, followed by `s` as 32 bytes little-endian. Decoding
+#strong[MUST] follow these steps and refuse the signature on any failure.
 
-#rid("MRK-40")
-The signature bytes #strong[MUST] be 64 bytes: the 32 bytes of $R_y$, least significant
-byte first, with the most significant bit of the last byte set exactly when
-$R_x > r - R_x$; then $s$ as 32 bytes, least significant byte first. A processor
-#strong[MUST] decode them as follows and refuse the bytes when a step fails.
-
-+ Let $b$ be the most significant bit of byte 31. Let $y$ be the integer of bytes 0 to 31,
-  least significant byte first, with that bit cleared. Require $y < r$.
-+ Let $u = (1 - y^2) / (1 - d y^2)$ in the field. Require that $u$ has a square root, and
-  let $x$ be the root with $x <= r - x$.
-+ If $b$ is 1, replace $x$ by $r - x$. Let $R = (x, y)$.
-+ Let $s$ be the integer of bytes 32 to 63, least significant byte first. Require $s < L$.
-
++ Let `b` be the most significant bit of byte 31. Clear that bit and read bytes
+  0 through 31 little-endian as `y`. Require `y < r`.
++ In the field compute $u = (1 - y^2)/(1 - d y^2)$. Require a square root of
+  `u` and take the root `x` with `x <= r - x`.
++ If `b` is one, replace `x` by `r - x`. Set `R = (x, y)`.
++ Read bytes 32 through 63 little-endian as `s`. Require `s < L`.
 
 == Indexed Poseidon2 member <sec-mrk-index>
 
-The member `schnorr-poseidon2-merkle-pos-2026` is provisional and at risk: its code is in
-a change under review, at commit `f396183442d2` of the sparq repository, which is not yet
-part of the commit of the status section, and its identifier becomes
-final together with Issue 1. It uses the functions of @sec-mrk-poseidon, the extended key
-profile, and two trees over the same $n$ quads. The second tree sorts the quads by
-predicate, then by the comparison key of the object, then by object, subject and graph
-name. The quads with one predicate are neighbours in it, and so, within them, are the
-quads with one object and the quads whose objects have values in one interval of one key
-class. The openings of @sec-mrk-partial read these neighbours, and the signed message
-also covers the issuer, so that a computation that reads some of the quads can still
-authorize the issuer.
+The #dfn[indexed member], `schnorr-poseidon2-merkle-pos-2026`, uses the functions
+of @sec-mrk-poseidon and the extended key profile. It builds two trees over the
+same quads. The second lets a method read all the quads for a predicate, for a
+predicate and object, or for a predicate and an interval of object values in class
+`0x01` (decimals and integers) or `0x08` (dates without a timezone)
+(@sec-mrk-partial). The message also covers the issuer, so the method can authorize the
+issuer when it reads only part of the tree.
 
-#rid("MRK-58")
-An issuing processor of this member #strong[MUST] refuse to issue a credential, and
-Hashing #strong[MUST] fail on it, unless its canonical quads meet all of these
-conditions:
+This member is provisional and at risk. Its code is under review at sparq
+commit `966c30a83`, separate from the commit in the status of this document.
+The identifier becomes final with the resolution of Issue 1.
 
-+ every quad is in the default graph, and no quad has the predicate `vcq:verifiedIssuer`;
-+ exactly one node has the type `cred:VerifiableCredential`, and that node has exactly one
-  value of `cred:issuer`, which is an IRI, and at least one value of
-  `cred:credentialSubject`;
-+ no object is a literal whose comparison key has the class `0x02` or `0x7F`;
-+ no two quads have equal index keys (#rref("MRK-53")).
+#rid("MRK-58") The issuing processor #strong[MUST] refuse issuance and Hashing
+#strong[MUST] fail unless the canonical quads meet all four conditions.
 
-The first two conditions are steps 4 and 5 of Convert Payload (#msec("sec-conversion")),
-so a credential of this member passes those steps whichever of its quads a computation
-reads. The third keeps every quad that a comparison by `<`, `<=`, `>` or `>=` with a
-constant of class `0x01` or `0x08`, the comparisons of an interval (@sec-mrk-partial), can
-admit inside the class of that constant: a literal of class `0x7F` has a value and no place in the order
-of keys, and a literal of class `0x02` has a place outside class `0x01` while the
-operators of #cite("SPARQL12-QUERY") compare its value with the values of that class, so
-a range over an interval of class `0x01` would leave out a quad whose object the
-comparison admits. Two different quads have different index keys, short of a collision of
-$P$, so the fourth condition fails only on such a collision.
++ Every quad is in the default graph. Each predicate differs from `vcq:verifiedIssuer`.
++ Exactly one node has type `cred:VerifiableCredential`. It has exactly one
+  `cred:issuer` value, an IRI, and at least one `cred:credentialSubject` value.
++ Every literal object has a key class other than `0x02` and `0x7F`.
++ The quads have pairwise distinct index keys as defined in #rref("MRK-53").
+
+Conditions 1 and 2, with steps 4 and 5 of Transformation, establish steps 4 and 5 of
+Convert Payload (#msec("sec-conversion")) for the whole credential, whatever subset the
+computation reads. The graph test of step 4 concerns quads: it requires every quad to be
+in the default graph and ignores a named graph that holds no triple, which the canonical
+quads do not represent. Condition 3 keeps the matches of an interval comparison
+(`<`, `<=`, `>` or `>=`) with a class `0x01` or `0x08` constant within its
+class. A `0x7F` value can satisfy a bound while falling outside the value order
+of the keys. SPARQL can also compare a `0x02` value with a `0x01` constant,
+so an interval confined to `0x01` could miss a match. Two distinct quads can
+violate condition 4 only through a collision of `P`.
 
 #rid("MRK-53")
 The #dfn[primary tree] #strong[MUST] be the tree of #rref("MRK-21"), with the root
-$"root"_0$. The #dfn[index key] of a quad $(s, p, o, g)$ is the tuple
+`root_0`. The #dfn[index key] of a quad `(s, p, o, g)` is the tuple
 
-$ ("id"(p), k(o), "id"(o), "id"(s), "id"(g)) $
+```
+(id(p), k(o), id(o), id(s), id(g))
+```
 
-of the term identities and the comparison key $k(o)$ of #rref("MRK-20"), which is 0 for an
+of the term identities and the comparison key `k(o)` of #rref("MRK-20"), which is 0 for an
 object other than a literal. Index keys are compared as integers component by component,
 from the first. The #dfn[index tree] #strong[MUST] hold the same quads in strictly
-increasing order of their index keys. Its leaf at position $j$ #strong[MUST] be
+increasing order of their index keys. Its leaf at position `j` #strong[MUST] be
 
-$ P("MS26LEAF", q, P("MS26SALT", sigma, j)) $
+```
+P(MS26LEAF, q, P(MS26SALT, sigma, j))
+```
 
-for the quad hash $q$ of the quad at that position, with the padding and the inner nodes
-of #rref("MRK-21")\; its root is $"root"_1$. The #dfn[issuer digest] is
-$iota = B("MS26TERM", "enc"'(i))$ for the IRI $i$ that is the value of `cred:issuer` in
+for the quad hash `q` of the quad at that position, with the padding and the inner nodes
+of #rref("MRK-21")\; its root is `root_1`. The #dfn[issuer digest] is
+`iota = B(MS26TERM, enc'(i))` for the IRI `i` that is the value of `cred:issuer` in
 #rref("MRK-58"). The signed message #strong[MUST] be the 32 bytes of the field element
 
-$ m = P("MS26MESG", "suite", sigma, n, P("root"_0, "root"_1, iota), c_1, c_0, "meta"), $
+```
+m = P(MS26MESG, suite, sigma, n, P(root_0, root_1, iota), c_1, c_0, meta)
+```
 
-with $"suite"$ computed from the member's identifier and the other values as in
+with `suite` computed from the member's identifier and the other values as in
 #rref("MRK-22").
 
 The comparison key precedes the object's identity in the index key, and the first byte
 of a key is its class. Within one predicate the quads are therefore ordered by class and,
-inside each class from `0x01` to `0x06` and `0x08`, by the value of the object, so the
-quads whose objects lie in one interval of values of one class are neighbours. The issuer
+inside each class, by payload. Inside the classes `0x01` to `0x05` and `0x08` this is the
+order of the objects' values. Inside `0x06` it is the byte order of the lexical forms,
+which is the value order for valid strings (#rref("MRK-12")). The quads whose objects lie
+in one interval of values of class `0x01` or `0x08`, the classes of a selector interval,
+are therefore neighbours. The issuer
 digest is the inner digest of the issuer's term identity and term hash,
-$"id"(i) = P(1, iota)$ and $"encF"(i) = P(1, iota, 0)$ for the kind byte 1 of an IRI, so
-a computation that holds $iota$ computes both without opening the quad that states the
+`id(i) = P(1, iota)` and `encF(i) = P(1, iota, 0)` for the kind byte 1 of an IRI, so
+a computation that holds `iota` computes both without opening the quad that states the
 issuer.
 
 The signed message states, through the member's identifier, that the index tree is sorted
-by index key over all $n$ quads. Verify Proof recomputes the tree and so checks the order
+by index key over all `n` quads. Verify Proof recomputes the tree and so checks the order
 for the holder. A verifier that accepts a range opening takes the order on the issuer's
-word, as it takes the number $n$ (@sec-mrk-partial).
+word, as it takes the number `n` (@sec-mrk-partial).
 
 #issue(1)[
   The term hash of this member is that of #rref("MRK-20"), which covers the comparison
   key, as in `schnorr-poseidon2-merkle-2026`, and the change under review keeps it.
   Whether it stays so is open. Under the alternative the term hash equals the term
-  identity, the key leaves the leaf, and a new key class needs no new identifier; a
-  computation derives keys by #rref("MRK-9") in both cases, and the index key holds
-  $k(o)$ in both. A decision, followed by test vectors for the member, closes this issue.
+  identity and the key leaves the quad hash. A computation derives keys by
+  #rref("MRK-9") under both proposals, and the index key holds `k(o)` under both, so a
+  new key class can still change the order of the index tree, the positions and salted
+  leaves in it, `root_1` and the signed message, and can change admission under
+  #rref("MRK-58"). A comparison of admission, order and signed encodings under both
+  proposals, a decision, and test vectors for the member close this issue.
+  #rref("MRK-57") governs every change to an encoding.
 ]
 
 = Algorithms <sec-mrk-algorithms>
 
 #rid("MRK-41")
-A processor #strong[MUST] return, for given inputs, a result that the steps of the
-algorithm permit. Where a step draws a value, such as the tree salt or a nonce, or applies
-a limit of the processor, every value that the step permits gives a permitted result.
+For the given inputs and declared limits, the processor #strong[MUST] make each random
+draw as specified and return only the output or error that the steps prescribe.
 "Require" in a step means that the step fails when the condition is false. A failing step
-raises the error that its algorithm names. An error ends the algorithm and every algorithm
-that called it, with that error; step 3 of Verify Proof states the one exception. Where
+raises the error that its algorithm names. An error ends the algorithm. Each calling
+algorithm in this section propagates the same error except as specified in step 3 of
+Verify Proof. Where
 Proof Configuration performs steps of Transformation, a failure raises the error of Proof
 Configuration. Errors carry the types of #cite("VC-DATA-INTEGRITY"), section 4.7.
 
 == Instantiate Cryptosuite <sec-mrk-instantiate>
 
-#rid("MRK-42")
-Input: `options` (a map). Output: `cryptosuite` (a struct).
+#rid("MRK-42") Given a map `options`, the processor #strong[MUST] return the
+`cryptosuite` structure determined by these steps.
 
-+ Let `cryptosuite` be an empty struct.
-+ If `options.type` differs from `DataIntegrityProof`, or `options.cryptosuite` is other
-  than the identifier of a member that the processor implements, return `cryptosuite`.
-+ Set `cryptosuite.createProof` to Create Proof and `cryptosuite.verifyProof` to Verify
-  Proof, each for that member. A processor that lacks Create Proof sets `createProof` to
-  an algorithm that raises `PROOF_GENERATION_ERROR`, and one that lacks Verify Proof sets
-  `verifyProof` to an algorithm that raises `PROOF_VERIFICATION_ERROR`.
++ Let `cryptosuite` be an empty structure.
++ If `options.type` differs from `DataIntegrityProof` or `options.cryptosuite`
+  fails to identify an implemented member, return `cryptosuite`.
++ Set `cryptosuite.createProof` to an algorithm that, given `inputDocument` and
+  `options`, raises `PROOF_GENERATION_ERROR` if `inputDocument` has a member `proof`
+  and otherwise returns Create Proof for that member with `inputDocument` as
+  `unsecuredDocument`. Set `cryptosuite.verifyProof` to Verify Proof for that member.
+  For an operation the processor
+  lacks, set the operation to an algorithm that raises `PROOF_GENERATION_ERROR`
+  for creation or `PROOF_VERIFICATION_ERROR` for verification.
 + Return `cryptosuite`.
 
 == Create Proof <sec-mrk-create>
@@ -936,424 +1085,563 @@ random from all values of its type, with a cryptographically secure generator, a
 
 == Verify Proof <sec-mrk-verify>
 
-#rid("MRK-44")
-Inputs: `securedDocument` (a map); `publicKey` (a public key, optional). Output: a
-verification result, a struct with the items `verified` (a boolean), `verifiedDocument`
-(a map or null), `signedMessage` and `signatureValue` (byte strings, or null). Error:
-`PROOF_VERIFICATION_ERROR`.
+#rid("MRK-44") Given a secured data document `securedDocument` and an optional
+public key `publicKey`, the verifying processor #strong[MUST] return a
+verification result by these steps. Its fields are `verified` (a boolean),
+`verifiedDocument` (a map or null), and `signedMessage` and `signatureValue`
+(byte strings or null). The error is `PROOF_VERIFICATION_ERROR`, subject to step 3.
 
-+ If `securedDocument.proof` is absent or is other than one map, raise
-  `PROOF_VERIFICATION_ERROR`.
-+ Let `unsecuredDocument` be a copy of `securedDocument` with `proof` removed, and let
-  `proofOptions` be a copy of `securedDocument.proof` with `proofValue` removed.
-+ Perform steps 4 to 11. If Transformation raises an error, or the conversion in step 4
-  of Proof Configuration fails, raise `PROOF_TRANSFORMATION_ERROR`. If a step fails in
-  another way, return a verification result with `verified` false and the other items
-  null.
-+ Require that `securedDocument.proof` meets #rref("MRK-39"): it has the listed members
-  and no other, its `proofPurpose` is `assertionMethod`, and it has no `expires`.
-+ Let `proofBytes` be the bytes that `securedDocument.proof.proofValue` encodes in
-  base58-btc multibase. Require #rref("MRK-4") and #rref("MRK-5"). Let `signature` be the
-  signature bytes and `salt` the tree salt.
-+ If `publicKey` is absent, run the Retrieve Verification Method algorithm of
-  #cite("CID"), section 3.3, with `proofOptions.verificationMethod`, the verification
-  relationship `assertionMethod` and the processor's dereferencing options. Require that
-  it returns a Multikey, and let `publicKey` be the key that its `publicKeyMultibase`
-  encodes by Table 3.
-+ Require that `publicKey` is a key of the member's signature algorithm and passes
-  #rref("MRK-3").
-+ Let `quads` be the output of Transformation for `unsecuredDocument` and `proofOptions`.
-+ Let `proofConfig` be the output of Proof Configuration for `unsecuredDocument` and
-  `proofOptions`.
-+ Let `message` be the output of Hashing for `quads`, `proofConfig`, `salt` and
++ Require a single map at `securedDocument.proof`, raising
+  `PROOF_VERIFICATION_ERROR` if absent or of any other form. Let `proof`
+  be that map.
++ Copy `securedDocument` to `unsecuredDocument` omitting `proof`. Copy `proof`
+  to `proofOptions` omitting `proofValue`.
++ Perform steps 4 through 11. If Transformation raises an error or the
+  conversion in step 4 of Proof Configuration fails, raise
+  `PROOF_TRANSFORMATION_ERROR`. On any other failure, including any other
+  error from a called algorithm, return `verified` false with all three
+  remaining fields null.
++ Require that `proof` meets #rref("MRK-39") for this member, including the
+  purpose `assertionMethod` and the absence of `expires` and every unlisted member.
+  Require that the length of `proof.proofValue` in characters, multibase header
+  included, is within the processor's limit of #rref("MRK-28").
++ Decode `proof.proofValue` as a base58-btc multibase encoding (@sec-mrk-vm). Require #rref("MRK-4")
+  and #rref("MRK-5") as applicable. Split the proof bytes into `signature`
+  and `salt` according to Table 4.
++ If `publicKey` was omitted, run Retrieve Verification Method (section 3.3 of
+  #cite("CID")) with `proofOptions.verificationMethod`, the verification
+  relationship `assertionMethod` and the processor's dereferencing options.
+  Require a Multikey and decode its `publicKeyMultibase` by Table 3 to obtain
   `publicKey`.
-+ Require that Signature Verification (@sec-mrk-verification) for the member, `message`,
-  `signature` and `publicKey` returns true.
-+ Return a verification result with `verified` true, `verifiedDocument` set to
-  `unsecuredDocument`, `signedMessage` set to `message` and `signatureValue` set to
-  `signature`.
++ Require that `publicKey` has the member's algorithm and passes #rref("MRK-3").
++ Let `quads` be Transformation of `unsecuredDocument` and `proofOptions`.
++ Let `proofConfig` be Proof Configuration of `unsecuredDocument` and `proofOptions`.
++ Let `message` be Hashing of `quads`, `proofConfig`, `salt` and `publicKey`.
++ Require that Signature Verification (@sec-mrk-verification) returns true
+  for the member, `message`, `signature` and `publicKey`. Return `verified`
+  true, `verifiedDocument` set to `unsecuredDocument`, `signedMessage` set
+  to `message` and `signatureValue` set to `signature`.
 
-#rid("MRK-27")
-A verifying processor #strong[MUST] perform steps 4, 5 and 7 before step 8.
+#rid("MRK-27") The verifying processor #strong[MUST] complete steps 4, 5 and 7
+before starting step 8.
 
-Step 2 of #msec("sec-profile-merkle") is this algorithm with the key of `keyFor` as
-`publicKey`, and its step 3 reads `signedMessage` and `signatureValue` from the result.
-On a supplied `publicKey` the algorithm tests the key's type and validity alone; its
-relation to `verificationMethod` and to the issuer is the caller's
-(#msec("sec-issuer-auth")).
+Step 2 of #msec("sec-profile-merkle") calls Verify Proof with the key from
+`keyFor` as `publicKey` and requires that the result has `verified` true. Step 3
+takes `payload`, `signedMessage` and `signatureValue` from the result's
+`verifiedDocument`, `signedMessage` and `signatureValue`. For a supplied key, Verify Proof checks the key type and
+validity. The caller establishes the key's relation to `verificationMethod`
+and the issuer (#msec("sec-issuer-auth")).
 
 == Transformation <sec-mrk-transformation>
 
-#rid("MRK-45")
-Inputs: `unsecuredDocument` (a map); `options` (a map). Output: the canonical quads, a
-set. Error: `PROOF_TRANSFORMATION_ERROR`.
+#rid("MRK-45") Given the map `unsecuredDocument` and the proof options map
+`options`, the processor #strong[MUST] return a set of canonical quads by these
+steps. The error is `PROOF_TRANSFORMATION_ERROR`.
 
-+ Require that `options.type` is `DataIntegrityProof` and `options.cryptosuite` is the
-  member's identifier.
-+ Require step 1 of Convert Payload (#msec("sec-conversion")) for `unsecuredDocument`:
-  its `@context` is an array of strings that begins with
-  `https://www.w3.org/ns/credentials/v2`, and the processor holds a fixed copy of every
-  context that the array names. Convert the document to an RDF dataset with
-  the options of step 2 of Convert Payload.
-+ Require that the conversion is lossless (#mreq("VCQ-DOC-5")).
-+ Replace every language tag in the dataset by its lower-case form.
-+ Require that every quad of the dataset passes #rref("MRK-8").
-+ Canonicalize the dataset with RDFC-1.0 #cite("RDF-CANON") and SHA-256, within the
-  limits of #rref("MRK-28").
++ Require `options.type` to be `DataIntegrityProof` and `options.cryptosuite`
+  to identify this member.
++ Require that the document's `@context` is an array of strings beginning with
+  `https://www.w3.org/ns/credentials/v2`, as step 1 of Convert Payload
+  (#msec("sec-conversion")) does. Convert `unsecuredDocument` to an RDF dataset using
+  `toRdf` with the options of step 2 of Convert Payload, except that the document loader
+  returns the processor's fixed copy of every context that the document names, directly
+  or through another context, scoped and imported contexts included, retrieves nothing
+  and stays within #rref("MRK-28"). When Obtain Credential Graph runs Verify Proof under
+  #msec("sec-profile-merkle"), this loader is the context loader of
+  #msec("sec-issuance-model"), which also requires each copy to have the digest that the
+  proof method in use declares. Give each `rdf:JSON` literal converted from a value whose
+  expanded type is `@json` the serialization of its JSON value under the JSON
+  Canonicalization Scheme (JCS) #cite("RFC8785") as lexical form. Every other literal keeps
+  the lexical form that the conversion gives it.
++ Require lossless conversion of the document as received under #mreq("VCQ-DOC-5"). For
+  example, the language tag `en_US` fails this test because Object to RDF Conversion
+  (section 8 of #cite("JSON-LD11-API")) returns null for that value. Section 2.4.3 of
+  #cite("VC-DATA-INTEGRITY") requires an error for such a loss. Require also that the
+  output is an RDF 1.2 dataset #cite("RDF12-CONCEPTS"): a literal of datatype
+  `rdf:langString` has a nonempty language tag and no base direction, and a literal of
+  datatype `rdf:dirLangString` has a nonempty language tag and a base direction. For
+  example, a value object whose type is `rdf:dirLangString` fails this test, since a value
+  object with a type has neither component.
++ Write each language tag in lower case.
++ Require that each quad meets #rref("MRK-8").
++ Canonicalize the dataset with RDFC-1.0 using SHA-256 and the canonical
+  N-Quads form of Appendix A of #cite("RDF-CANON"), within #rref("MRK-28").
 + Return the quads of the canonical dataset.
 
-#rid("MRK-28")
-In this algorithm and in @sec-mrk-config, a processor #strong[MUST] enforce a limit of its
-own choice on each of the following: the number and the total size of the contexts; the
-members and array elements of the document, or its bytes where the processor receives
-bytes; the length of `proofValue`; the distinct quads of the converted dataset; the bytes
-of the canonical N-Quads; the calls of the Hash N-Degree Quads algorithm of
-#cite("RDF-CANON")\; and the permutations that those calls try. It #strong[MUST] raise the
-error of the algorithm when a limit is exceeded, and #strong[MUST NOT] refuse for its size
-an input that is within the limits of its conformance claim.
+#rid("MRK-28") The processor #strong[MUST] set limits on all of the following
+quantities. Step 4 of Verify Proof enforces the limit on the length of `proofValue`, and
+Transformation and Proof Configuration enforce the others.
+
+- Number and total size of the named contexts.
+- Number of map members and array elements in the document, or length in bytes
+  where the processor receives bytes.
+- Length of `proofValue` in the secured document, in characters including the
+  multibase header.
+- Number of distinct quads in the converted dataset.
+- Length in bytes of the canonical N-Quads.
+- Number of calls to Hash N-Degree Quads #cite("RDF-CANON").
+- Number of permutations those calls try in total.
+
+The processor #strong[MUST] raise the algorithm's error when a limit is
+exceeded. It #strong[MUST NOT] refuse on grounds of size an input within the
+limits in its conformance claim.
 
 #issue(2)[
-  RDFC-1.0 hashes quads in the N-Quads form of its Appendix A, and this document requires
-  that form for every member. The repository's code for `eddsa-sha256-merkle-2026` and
-  `schnorr-poseidon2-merkle-2026` uses an earlier form that escapes some characters
-  differently, among them U+FFFE and U+FFFF. For a credential with such a character next
-  to blank nodes, the two forms can give different canonical labels and so different
-  signed messages. Either that code moves to Appendix A, or a later draft specifies the
-  earlier form for the two identifiers. A decision with test vectors closes this issue.
+  RDFC-1.0 hashes quads in the N-Quads form of its Appendix A, required here
+  for every member. The code for `eddsa-sha256-merkle-2026` and
+  `schnorr-poseidon2-merkle-2026` uses an earlier form that escapes some
+  characters differently, including U+FFFE and U+FFFF. In quads containing
+  blank nodes, these characters can affect canonical labels and hence the
+  signed message. Moving those implementations to Appendix A or specifying
+  the earlier form under those identifiers in a later draft, with test vectors
+  for the chosen form, closes this issue.
 ]
 
 == Hashing <sec-mrk-hashing>
 
-#rid("MRK-46")
-Inputs: `quads` (the canonical quads); `proofConfig` (the canonical proof configuration,
-a byte string); `salt` (the tree salt); `publicKey`. Output: the signed message, 32
-bytes. Error: `PROOF_GENERATION_ERROR`.
+#rid("MRK-46") Given the canonical set `quads`, canonical proof configuration
+bytes `proofConfig`, tree salt `salt` and public key `publicKey`, the processor
+#strong[MUST] return the 32-byte signed message by these steps. The error is
+`PROOF_GENERATION_ERROR`.
 
-+ For each quad, compute the term encodings of @sec-mrk-term with the comparison keys of
-  the member's key profile (#rref("MRK-10"), #rref("MRK-11")).
-+ Require that the number of quads is in the range of the member's hash profile. Compute
-  the quad hashes and place the quads in their order. Require that the order is strict.
-+ Compute the leaves and the Merkle root: #rref("MRK-15") or #rref("MRK-16") with
-  #rref("MRK-17") for a SHA-256 member, #rref("MRK-21") for a Poseidon2 member. For the
-  indexed member, also require the conditions of #rref("MRK-58"), order the quads by
-  index key, and compute $"root"_1$ and the issuer digest (#rref("MRK-53")).
-+ Return the signed message of #rref("MRK-18"), or of #rref("MRK-22") or #rref("MRK-53")
-  with `publicKey` as the key of $e_"key"$.
++ Form the term encodings of each quad under the member's key profile, applying
+  #rref("MRK-10") and #rref("MRK-11").
++ Set `n` to the number of quads. Require $1 <= n < 2^32$. Compute the quad
+  hashes, sort the quads by those hashes and require strictly increasing order.
++ Compute the leaves and root. For a SHA-256 member use #rref("MRK-15") or
+  #rref("MRK-16") with #rref("MRK-17"). For a Poseidon2 member use
+  #rref("MRK-21") with `salt` as `sigma`. For the indexed member also require
+  #rref("MRK-58"), sort the same quads by index key and compute `root_1`
+  and the issuer digest by #rref("MRK-53").
++ Return the message of #rref("MRK-18") for SHA-256, #rref("MRK-53") for the
+  indexed member or #rref("MRK-22") for the other Poseidon2 member. Use
+  `SHA-256(proofConfig)` as the configuration digest and, for either Poseidon2
+  member, `publicKey` as the key for `e_key`.
 
 == Proof Configuration <sec-mrk-config>
 
-#rid("MRK-47")
-Inputs: `unsecuredDocument` (a map); `options` (a map). Output: the canonical proof
-configuration, a byte string. Error: `PROOF_GENERATION_ERROR`.
+#rid("MRK-47") Given `unsecuredDocument` and `options` as in Transformation,
+the processor #strong[MUST] return the #dfn[canonical proof configuration],
+the byte string obtained by these steps. The error is `PROOF_GENERATION_ERROR`.
 
 + Let `proofConfig` be a copy of `options`.
-+ Require that `proofConfig` has exactly the members `type`, `cryptosuite`,
-  `verificationMethod` and `proofPurpose`, and optionally `created`, with the values that
-  #rref("MRK-39") gives them.
++ Require that `proofConfig` contains exactly `type`, `cryptosuite`,
+  `verificationMethod`, `proofPurpose` and optionally `created`, with the values
+  of #rref("MRK-39") for the member.
 + Set `proofConfig.@context` to `unsecuredDocument.@context`.
-+ Convert `proofConfig` to a canonical dataset by steps 2 to 6 of Transformation.
-+ Let `canonicalProofConfig` be the canonical N-Quads of that dataset, as UTF-8.
-+ Require #rref("MRK-29") and #rref("MRK-30").
-+ Return `canonicalProofConfig`.
++ Convert `proofConfig` by steps 2 through 6 of Transformation with `proofConfig`
+  as the document.
++ Let `bytes` be the UTF-8 encoding of the resulting canonical N-Quads.
++ Require that the configuration meets #rref("MRK-29") and #rref("MRK-30").
++ Return `bytes`.
 
-#rid("MRK-29")
-The canonical proof configuration #strong[MUST] contain exactly one quad with the
-predicate `sec:cryptosuite`. The object of that quad #strong[MUST] be the literal with
-the member's identifier as lexical form and the datatype `sec:cryptosuiteString`. The
-configuration #strong[MUST] contain no quad with the predicate `sec:proofValue`.
+#rid("MRK-29") The configuration #strong[MUST] contain exactly one quad with
+predicate `sec:cryptosuite`. Its object #strong[MUST] be the literal with the
+member identifier as lexical form and `sec:cryptosuiteString` as datatype.
+The configuration #strong[MUST NOT] contain a quad with predicate `sec:proofValue`.
 
-#rid("MRK-30")
-The canonical proof configuration #strong[MUST] consist of exactly the following quads,
-all in the default graph and with one blank node as subject: the quad of #rref("MRK-29")\;
-one with the predicate `rdf:type` and the object `sec:DataIntegrityProof`; one with the
-predicate `sec:verificationMethod` and an IRI as object; one with the predicate
-`sec:proofPurpose` and the object `sec:assertionMethod`; and at most one with the
-predicate `http://purl.org/dc/terms/created`, whose object is a literal with the datatype
-`xsd:dateTime` and a lexical form in the lexical space of `xsd:dateTimeStamp`. In Proof
-Configuration, the IRI #strong[MUST] be `proofConfig.verificationMethod`, and the
-`created` quad #strong[MUST] be present exactly when `proofConfig.created` is, with its
-value as lexical form.
+#rid("MRK-30") The configuration #strong[MUST] consist of exactly the following
+quads, all in the default graph with one common blank node as subject.
 
-The first context of the document defines the members of a data integrity proof as
-protected terms with these IRIs, so a later context that defines one again makes the
-conversion fail.
+- The `sec:cryptosuite` quad of #rref("MRK-29").
+- One `rdf:type` quad with object `sec:DataIntegrityProof`.
+- One `sec:verificationMethod` quad with an IRI as object.
+- One `sec:proofPurpose` quad with object `sec:assertionMethod`.
+- At most one `http://purl.org/dc/terms/created` quad with a literal object
+  of datatype `xsd:dateTime` whose lexical form is in the lexical space
+  of `xsd:dateTimeStamp`.
+
+In the Proof Configuration algorithm the verification method IRI #strong[MUST]
+equal `proofConfig.verificationMethod`. The `created` quad #strong[MUST] occur
+exactly when `proofConfig.created` occurs, with that string as the lexical form.
+
+The context `https://www.w3.org/ns/credentials/v2` defines the proof terms as protected
+terms within the scope of `DataIntegrityProof`. #cite("JSON-LD11") still admits a repeated
+equivalent definition and an override in a property-scoped context, so this protection
+limits redefinition without deciding acceptance. The exact quad set of #rref("MRK-29") and
+#rref("MRK-30") and the comparisons with `proofConfig` above decide it.
 
 == Proof Serialization <sec-mrk-serialization>
 
-#rid("MRK-48")
-Inputs: `message` (the signed message); `salt` (the tree salt); `keyPair`. Output: the
-proof bytes. Error: `PROOF_GENERATION_ERROR`.
+#rid("MRK-48") Given a 32-byte `message`, tree salt `salt` and key pair
+`keyPair`, the issuing processor #strong[MUST] produce proof bytes by these
+steps. The error is `PROOF_GENERATION_ERROR`.
 
-+ Sign `message` with the private key of `keyPair` and the member's signature algorithm:
-  Ed25519 in its pure variant #cite("RFC8032")\; the algorithm of #rref("MRK-23"), with
-  `message` read as a field element and the signature encoded by #rref("MRK-40")\; or
-  ML-DSA-44 in its pure variant with an empty context string #cite("FIPS204"). Require
-  that signing succeeds.
-+ Return the signature bytes followed by `salt` (Table 4).
++ Sign `message` with `keyPair` according to the member. Require success.
+  - For Ed25519 use the pure variant of #cite("RFC8032").
+  - For Schnorr read `message` as a field element, sign by #rref("MRK-23")
+    and encode by #rref("MRK-40").
+  - For ML-DSA-44 use the pure variant with an empty context string
+    #cite("FIPS204").
++ Return the signature bytes followed by `salt` encoded as in Table 4.
 
 == Signature Verification <sec-mrk-verification>
 
-#rid("MRK-49")
-Inputs: the member; `message` (a byte string); `signature` (a byte string); `publicKey`.
-Output: a boolean.
+#rid("MRK-49") Given a member, byte strings `message` and `signature`, and a
+public key `publicKey`, the verifying processor #strong[MUST] return a boolean
+by these steps. This algorithm reports all failures as false.
 
-+ If `message` has another length than 32 bytes, `signature` has another length than
-  Table 4 gives or, for a Poseidon2 member, fails the decoding of #rref("MRK-40"), or
-  `publicKey` is other than a key of the member's signature algorithm that passes
-  #rref("MRK-3"), return false.
-+ Return the outcome of the member's signature verification of `signature` over
-  `message` under `publicKey`: #rref("MRK-31") for Ed25519; #rref("MRK-40") and
-  #rref("MRK-23") for a Poseidon2 member, with `message` read as a field element and
-  false when it is at or above $r$; ML-DSA.Verify of #cite("FIPS204") with an empty
-  context string.
++ Return false if the message length differs from 32 bytes, the signature length
+  differs from Table 4, a Poseidon2 signature fails decoding under #rref("MRK-40"),
+  or the key has the wrong algorithm or fails #rref("MRK-3").
++ Return the result for this member's algorithm, using `publicKey`.
+  - For Ed25519 apply #rref("MRK-31") to `message` and `signature`.
+  - For Schnorr read `message` as a big-endian unsigned integer. Return false
+    if it is at least `r`. Otherwise apply #rref("MRK-23") to this field element
+    and the pair decoded by #rref("MRK-40").
+  - For ML-DSA-44 run `ML-DSA.Verify` with `message`, `signature` and an empty
+    context string #cite("FIPS204").
 
-The check of a revealed signature record in #msec("sec-alg-records") is this algorithm
-with the member that the record's `cryptosuite` names, its `signedMessage`, its
-`signatureValue` and the key that the step takes.
+Check Revealed Signature Records (#msec("sec-alg-records")) calls this algorithm
+with the member identified by the record's `cryptosuite`, its `signedMessage`,
+its `signatureValue` and the key selected in that step.
 
-#rid("MRK-31")
-Ed25519 verification #strong[MUST] proceed as follows, in the notation of
-#cite("RFC8032"), section 5.1.7, for the signature bytes $R || S$. Return false when
-$S >= L$, when the bytes of $R$ fail to decode to a point, or when that point has an order
-of 8 or less. Let $k$ be SHA-512 of the bytes of $R$, the public key bytes and the
-message, read as a little-endian integer modulo $L$. Return true exactly when the
-encoding of $[S]B - [k]A$ equals the bytes of $R$.
+#rid("MRK-31") For Ed25519 use the notation of section 5.1.7 of #cite("RFC8032"),
+including its base point `B` and order `L`. The check #strong[MUST] split the
+signature as `R || S` and return false if the little-endian integer `S` is at
+least `L`, `R` fails to decode or the decoded point has order at most 8.
+Let `A` be the public key point. Read `SHA-512(R || publicKey || message)`,
+using the received bytes of `R` and the public key, as a little-endian integer
+and reduce it modulo `L` to obtain `k`. The check #strong[MUST] return true
+exactly when the encoding of `[S]B - [k]A` equals the received bytes of `R`.
 
 == Whole-tree opening <sec-mrk-opening>
 
-The #dfn[whole-tree opening] repeats Hashing inside the computation of a proof method,
-for all quads of one credential.
+A whole-tree opening repeats Hashing inside a proof method's computation
+for all quads of one credential. It takes either the canonical proof configuration
+or, under the conditions below, its digest. The computation uses the returned
+quads to evaluate the query.
 
-#rid("MRK-50")
-A conforming opening of a whole credential #strong[MUST] perform the following steps.
-Inputs: `quads`, the $n$ quads of the credential in the order of the member's hash
-profile, each term with the components of its term encoding; `salt`, the tree salt;
-`publicKey`; either `config`, the canonical proof configuration as bytes, or `c`, its
-SHA-256 digest (#rref("MRK-52")); for a Poseidon2 member, `created`, a literal or absent,
-and `method`, an IRI; in hidden mode, `signature`. Output: `quads` and `message`, the
-signed message. The computation accepts only when every step succeeds.
+#rid("MRK-50") The opening #strong[MUST] perform the following steps and accept
+only if every step succeeds. Its inputs are
 
-+ Require that `publicKey` is a key of the member's signature algorithm and passes
-  #rref("MRK-3").
-+ With a checked configuration, require that `config` is the canonical N-Quads of quads
-  that meet #rref("MRK-29") and #rref("MRK-30"), let `c` be its SHA-256 digest and, for a
-  Poseidon2 member, require that `created` and `method` are the objects of its `created`
-  and `verificationMethod` quads.
-+ Perform steps 1 to 3 of Hashing on `quads` in the given order, with the comparison key
-  of each literal either derived by #rref("MRK-10") and #rref("MRK-11") or taken as an
-  input. Require the strict order of step 2. For the indexed member, compute $"root"_1$
-  and the issuer digest as step 3 of Hashing does, or take them as private inputs on the
-  issuer's word (@sec-mrk-partial).
-+ Compute `message` by #rref("MRK-18") with `c`, or by #rref("MRK-22") or #rref("MRK-53")
-  with the halves of `c`, `publicKey`, `created` and `method`.
-+ In hidden mode, require that Signature Verification for the member, `message`,
-  `signature` and `publicKey` returns true. In revealed mode, make `message` a public
-  input, on which the verifier service performs this step (#msec("sec-alg-records")).
+- `quads`, the `n` quads in the order of the member's tree, which for the indexed member
+  is its primary tree, with the components of each term encoding,
+- the tree salt `salt` and the issuer's public key `publicKey`,
+- either `config`, the canonical proof configuration bytes, or `c`, their
+  SHA-256 digest, as specified in #rref("MRK-52"),
+- for a Poseidon2 member, `created` (a literal or absent) and `method` (an IRI),
+- in hidden mode, the signature bytes `signature`,
+- for the indexed member, when step 3 takes them as inputs, `root_1` and the issuer
+  digest `iota` together.
+
+The outputs are `quads` and the signed message `message`.
+
++ Require that `publicKey` has the member's algorithm and passes #rref("MRK-3").
++ For a #dfn[checked configuration], require `config` to be the canonical N-Quads
+  of a configuration meeting #rref("MRK-29") and #rref("MRK-30"). Compute
+  `c = SHA-256(config)`. Take from `config` the object IRI of its
+  `verificationMethod` quad and the object literal of its `created` quad, which is
+  absent when that quad is. For a Poseidon2 member require `method` and `created` to
+  equal these, `created` being absent exactly when the literal is.
++ Form the term encodings as step 1 of Hashing does, except that the key of each
+  literal is either derived by #rref("MRK-10") and #rref("MRK-11") or taken as an
+  input. A key taken as an input is the key of the term encoding and serves a value
+  comparison only after the key check of #rref("MRK-9"). Set `n` to the number of
+  quads, require $1 <= n < 2^32$, compute the quad hashes and require that they
+  strictly increase in the supplied order, without sorting. Compute the leaves and
+  root of the member's tree as step 3 of Hashing does. For the indexed member either
+  compute `root_1` and the issuer digest as step 3 of Hashing does, including the
+  check of #rref("MRK-58"), or take both as private inputs. In the second case the
+  order of the index tree, the equality of its quads with those of the primary tree
+  and #rref("MRK-58") rest on the issuer's word (@sec-mrk-partial).
++ Compute `message` by #rref("MRK-18") with `c` for a SHA-256 member. For a
+  Poseidon2 member use #rref("MRK-22") or #rref("MRK-53") with the two halves
+  of `c`, `publicKey`, `created` and `method`.
++ In hidden mode require Signature Verification to return true for this member,
+  `message`, `signature` and `publicKey`. In revealed mode make `message`
+  a public input. The method proof then shows the correspondence between the
+  credential and its revealed signature record that S1 of #msec("sec-statement")
+  states (#mreq("VCQ-MOD-2")), and the verifier service performs the check in
+  #msec("sec-alg-records").
 + Return `quads` and `message`.
 
-#rid("MRK-52")
-A conforming opening #strong[MUST] establish, in one of two ways, that `c` is the digest
-of a canonical proof configuration that meets #rref("MRK-29") and #rref("MRK-30"), and
-the proof method specification #strong[MUST] state which. With a #dfn[checked
-configuration], the computation performs step 2 of #rref("MRK-50"). With an
-#dfn[issuer-attested configuration], which a Poseidon2 member permits, it takes `c`,
-`created` and `method` as inputs in place of that step; the proof method specification
-#strong[MUST] then require that the holder service obtains `verified` true from Verify
-Proof before it opens the credential, and #strong[MUST] list, among what the verifier
-trusts, that the issuer signs with a conforming issuing processor alone. Where a
-credential check needs the creation instant (#mreq("VCQ-CHK-7"), #mreq("VCQ-CHK-8")), a
-computation #strong[MUST] read it through the comparison key of `created` after the key
-check (#rref("MRK-9")); a key of another class than `0x03` is a time that the method
-cannot represent, and the computation #strong[MUST] refuse the credential.
+#rid("MRK-52") The opening #strong[MUST] establish that `c` is the digest of a
+configuration meeting #rref("MRK-29") and #rref("MRK-30") by one of the following
+means. The method specification #strong[MUST] state which it uses.
 
-Suppose that the hash profile is collision resistant, the signature algorithm is
-unforgeable, and the computation is sound. After an opening and the signature check, a
-holder of the private key of `publicKey` signed a message that fixes $n$, the returned
-quads with their comparison keys, and `c`; a Poseidon2 message also fixes `created`,
-`method` and the key through $"meta"$. Verify Proof checks four further things for the
-holder, and a verifier takes them on the issuer's word, as it takes the claims: that the
-quads are the canonical form of the credential, that each leaf holds the key of its
-literal, that $"meta"$ agrees with the proof configuration, and, with an issuer-attested
-configuration, that the configuration has the form of #rref("MRK-30"). The key check of
-#rref("MRK-9") makes a comparison independent of the second of the four.
+- A checked configuration as in step 2 of #rref("MRK-50").
+- For a Poseidon2 member, an #dfn[issuer-attested configuration]. The opening
+  takes `c`, `created` and `method` as inputs. The method specification
+  #strong[MUST] require the holder service to obtain `verified` true from Verify
+  Proof before opening the credential. It #strong[MUST] state that the verifier
+  trusts the issuer to sign only through a conforming issuing processor.
 
-#rid("MRK-32")
-A method proof #strong[MUST] take the credential graph of an opened credential from the
-quads that its openings return and from no other source. The conversion of those quads to
-a credential graph and to the input dataset is steps 4 to 6 of Convert Payload
-(#msec("sec-conversion")) and #msec("sec-input"). Under the path and range openings of
-@sec-mrk-partial the returned quads are part of the credential graph: steps 4 and 5 hold
-for the whole graph by #rref("MRK-58"), on the issuer's word, and step 6 returns the
-issuer whose term identity is $P(1, iota)$ for the issuer digest $iota$
-(#rref("MRK-53"), #rref("MRK-56")).
+When a credential check needs the creation instant (#mreq("VCQ-CHK-7") or
+#mreq("VCQ-CHK-8")), the computation #strong[MUST] read it from the authenticated
+creation literal: under a checked configuration the literal that step 2 of
+#rref("MRK-50") takes from `config`, and under an issuer-attested configuration the
+input `created` that enters `meta`. It #strong[MUST] derive the key of that literal as
+the key check of #rref("MRK-9") does and require any key supplied for it to equal the
+derived key, refusing the credential otherwise. In Table 7 of #msec("sec-operations"),
+`Order` assigns credential indices and `Derive` produces secured views. When the check
+requires the creation instant, the method #strong[MUST] refuse the credential in `Order`
+or `Derive` if the creation literal is absent or its key has a class other than `0x03`.
+Such a credential lies outside the completeness premises of #mreq("VCQ-STM-2").
 
-#rid("MRK-33")
-A computation #strong[MUST] take every value that it uses of a term of an opened quad,
-among them the kind, the term hash, the term identity, the comparison key, the datatype
-identifier and the language identifier, from the one term encoding that entered the leaf.
+A #dfn[collision-resistant hash] makes it computationally infeasible to find
+a collision. An #dfn[unforgeable signature] protects against producing a valid
+signature for a new message without the private key. #dfn[Soundness] of the
+method proof bounds the chance of accepting a false statement. Under these
+assumptions, after the opening and the signature check, a holder of the private
+key signed a message fixing `n`, the returned quads with their keys and `c`.
+For Poseidon2 the message also fixes `created`, `method` and the public key
+through `meta`. In hidden mode that conclusion also rests on the method's argument
+that acceptance entails access to the signature (#mreq("VCQ-MTH-5")).
 
-#rid("MRK-34")
-In every opening, the following #strong[MUST] be private inputs or private intermediate
-values of the computation: the tree salt, the leaf salts, the quad hashes, the leaves,
-the Merkle paths, every Merkle root, the number of quads, the positions that a path or
-range opening reads, the length of a run, the issuer digest of the indexed member, the
-canonical proof configuration, and every term encoding and comparison key, except for a
-term that the result or a public input of the proof method states.
+Verify Proof checks four facts for the holder. To the extent that the opening
+takes them as given, the verifier relies on the issuer for them.
 
-Beside the values of #rref("MRK-34"), the signed message and the signature bytes form a
-second group, which the signature mode releases (#mreq("VCQ-MOD-1"), #mreq("VCQ-PRE-5"), #mreq("VCQ-PRE-7")). The public
-key, the digest `c` with its halves, the creation time and the verification method form
-a third group, which the proof method releases as it decides, within #mreq("VCQ-MOD-1").
++ The quads are the canonical form of the document.
++ Each leaf carries the key assigned to each of its literals.
++ The terms bound by `meta` agree with the configuration and verifying key.
++ For an issuer-attested configuration the digested bytes have the form of
+  #rref("MRK-30").
 
-#rid("MRK-51")
-A proof method specification #strong[MUST] state, for each signature mode that the method
-offers and each value of the second and the third group, whether the value is private, a
-public input of the computation, or bound to a public input through a digest that the
-verifier computes, and where the verifier obtains a public value.
+The key check of #rref("MRK-9") establishes the second fact for each key used
+in a value comparison independently of that reliance.
 
-For example, in revealed mode `message` is a public input that the verifier service
-takes from the `signedMessage` of a revealed signature record, on which it also runs
-Signature Verification.
+#rid("MRK-32") The computation #strong[MUST] form the credential graph only
+from the quads the openings return, applying steps 4 through 6 of Convert Payload
+(#msec("sec-conversion")) and Definition 1 of #msec("sec-input"). After a whole-tree
+opening it applies those steps to the complete set of quads. Where path and range
+openings of the indexed member return part of the graph or none of it, steps 4 and 5 rest for the
+whole graph on the issuer's processing under #rref("MRK-58") and steps 4 and 5 of
+Transformation, and step 6 gives the issuer
+with term identity `P(1, iota)` under #rref("MRK-53") and #rref("MRK-56").
 
-#rid("MRK-35")
-The #dfn[content value] of a credential is $n$ together with its quad hashes in
-increasing order. Two credentials of one member with the same canonical quads have equal
-content values, and two with equal content values have the same canonical quads or
-contain a collision of the member's hash. Members differ in hash profile, key profile or
-reading of timezones (#rref("MRK-11")), so equal quads under two members can have
-different quad hashes. A proof method that shows #mreq("VCQ-DAT-5") for credentials of
-this family #strong[MUST] compare, inside its computation, their issuers and their
-content values or digests computed from those values, or #strong[MUST] admit at most one
-credential of each issuer, which makes the comparison of content values unnecessary. It #strong[MUST] either admit one
-member per presentation or define the comparison of two credentials of different
-members.
+#rid("MRK-33") For each term of an #dfn[opened quad], a quad an opening returns,
+the computation #strong[MUST] derive every value it uses from the one term
+encoding that entered the leaf. This applies to the kind, term hash, term identity,
+comparison key, datatype identifier and language identifier.
 
-#rid("MRK-36")
-Where a proof method makes public an order of the credentials of a presentation, or a
-value that depends on that order, and derives the order from values of this document, it
-#strong[MUST] derive it from values that depend on the tree salt, such as the signed
-messages.
+#rid("MRK-34") In every opening the computation #strong[MUST] keep the following
+first group of values as private inputs or private intermediate values.
+
+- The tree salt, leaf salts, quad hashes, leaves, Merkle paths, all roots and `n`.
+- The positions read by path or range openings, the run length and the indexed
+  member's issuer digest (@sec-mrk-partial).
+- The canonical proof configuration.
+- Every term encoding and comparison key, except for a term stated in the result
+  or a public input of the method.
+
+The second group consists of the signed message and signature bytes. Their
+release follows the signature mode: #mreq("VCQ-MOD-1") keeps them with the holder in
+hidden mode, and #mreq("VCQ-PRE-5") releases them in a revealed signature record in
+revealed mode. The third group consists of the public key, `c` and its halves, the
+creation time and the verification method. In hidden mode the method determines their
+release within #mreq("VCQ-MOD-1"). In revealed mode #mreq("VCQ-PRE-5") releases the
+verification method, #mreq("VCQ-PRE-6") releases the public key under #dfn[open issuers], the issuer policy
+of #msec("sec-trust") in which the holder supplies the keys and the verifier checks their
+authorization and applies its acceptance policy to each issuer (#mreq("VCQ-AUT-5")), and
+#mreq("VCQ-PRE-7") keeps every further value of the issuer proof, such as the tree salt
+and `created`, with the holder.
+
+#rid("MRK-51") For each signature mode offered and each value in the second and
+third groups, the method specification #strong[MUST] state whether the value
+is private, is a public input, is bound to a public input through a digest
+the verifier computes, or is a public value that the verifier service checks
+separately from the method proof. For every public value it #strong[MUST] state where
+the verifier obtains it.
+
+#note[For example, in revealed mode the verifier service takes the public input
+`message` from `signedMessage` in a revealed signature record. The signature bytes
+of that record are a public value checked separately: the statement of
+#msec("sec-statement") omits `signatureValue`, and the verifier service runs
+Signature Verification on it and the message.]
+
+#rid("MRK-35") The #dfn[content value] is `n` followed by the quad hashes in
+increasing order. To establish distinct credentials under #mreq("VCQ-DAT-5"),
+the method #strong[MUST] enforce one of two rules in its computation.
+
+- Compare issuers and content values, or their digests, and refuse a repeated
+  pair.
+- Admit at most one credential per issuer.
+
+The method specification #strong[MUST] restrict each presentation to one member
+or define the comparison across members.
+
+Within one member, equal canonical quads give equal content values under any
+tree salts and proof configurations. Neither rule thus compares a value that two
+issuances of one credential under one member can make different, and neither needs the
+premise on the issuer of #mreq("VCQ-DAT-5").
+Equal content values imply equal canonical quads or a hash collision.
+Across members a different hash profile, key profile or timezone reading can
+give the same quads different hashes.
+
+#rid("MRK-36") When the method makes public a credential order, or a value that
+depends on it, and derives that order from values defined here, the computation
+#strong[MUST] derive it from values that depend on the tree salt, such as the
+signed messages.
 
 == Path and range openings <sec-mrk-partial>
 
-The openings of this section belong to the indexed member (@sec-mrk-index).
+The tree's #dfn[depth] `D` is the least non-negative integer with $2^D >= n$.
+The Merkle path of position `i` consists of `D` digests
+$h_0, ..., h_(D - 1)$. At level `k`, counting leaves as level zero, $h_k$ is
+the digest of the sibling of the node on the route from leaf `i` to the root.
 
-The #dfn[depth] $D$ of a tree with $n$ leaves is the least integer with $2^D >= n$. The
-#dfn[Merkle path] of the leaf at position $i$ is the sequence of $D$ digests
-$h_0, ..., h_(D-1)$, where $h_k$ is the sibling of the node on level $k$ that lies above
-the leaf, and level 0 holds the leaves. With $n = 3$ and leaves $ell_0, ell_1, ell_2$,
-the tree has the nodes $a = P("MS26NODE", ell_0, ell_1)$ and $b = P("MS26NODE", ell_2, 0)$
-and the root $P("MS26NODE", a, b)$, and the Merkle path of position 2 is $(0, a)$.
+#note[For example, with `n = 3` the bottom row is `l_0, l_1, l_2, 0`.
+The next row contains `a = P(MS26NODE, l_0, l_1)` and `b = P(MS26NODE, l_2, 0)`.
+The root is `P(MS26NODE, a, b)`. Position 2 has path `(0, a)`.]
 
-#rid("MRK-54")
-A #dfn[path opening] #strong[MUST] perform the following steps. Inputs: the tree, primary
-or index; the tree salt $sigma$; $n$; a position $i$; a quad, each term with the
-components of its term encoding; and a Merkle path. Output: a root and the quad. The
-computation accepts only when every step succeeds. For a subject, a predicate or a graph
-name, the kind and the digest $B("MS26TERM", "enc"'(t))$ can stand for the components of
-the term encoding, as they do in the quad hash.
+#rid("MRK-54") A path opening takes the tree (primary or index), `sigma`, `n`,
+a position `i`, a quad with the components of each term encoding and a Merkle
+path. For an IRI or blank node as subject, predicate or graph name, the pair of its
+kind `kappa` and its inner digest `h = B(MS26TERM, enc'(t))` can stand for those
+components. The pair gives the term identity `P(kappa, h)` and the term hash
+`P(kappa, h, 0)` of #rref("MRK-20"). For the default-graph marker the opening
+#strong[MUST] use the fixed value of #rref("MRK-20"). Before it reads or returns any
+other value of a term given by a pair, such as an IRI string, the opening #strong[MUST]
+take the term's encoding components and require that their inner digest equals `h`.
+A computation that cannot supply them #strong[MUST] refuse a query that reads such a
+value. The opening #strong[MUST] perform the following steps, accepting only when all
+succeed. Its outputs are a #dfn[candidate root] and the quad, which the computation
+uses only under #rref("MRK-56").
 
-+ Require that $n$ and $i$ are integers with $0 <= i < n < 2^32$ and that the path has
-  $D$ digests.
-+ Let $v$ be $P("MS26LEAF", q, P("MS26SALT", sigma, i))$ for the quad hash $q$ of the
-  quad (#rref("MRK-21")).
-+ For $k$ from 0 to $D - 1$: if bit $k$ of $i$, counted from the least significant, is 0,
-  replace $v$ by $P("MS26NODE", v, h_k)$; otherwise replace $v$ by $P("MS26NODE", h_k, v)$.
-+ Return $v$ and the quad.
++ Require integers `0 <= i < n < 2^32` and a path of `D` digests.
++ Compute the quad hash `q` of #rref("MRK-21"). Set
+  `v = P(MS26LEAF, q, P(MS26SALT, sigma, i))`.
++ For each `k` from 0 through `D - 1`, read bit `k` of `i`, starting at the
+  least significant bit. If zero, set `v = P(MS26NODE, v, h_k)`. If one,
+  set `v = P(MS26NODE, h_k, v)`.
++ Return `v` as the candidate root and return the quad.
 
-A #dfn[selector] fixes the first components of the index key and can bound the second.
-It is one of: a predicate; a predicate and an interval; a predicate and an object; or a
-predicate, an object and a subject. A predicate, an object and a subject stand for their
-term identities, and an object also fixes its comparison key, so a selector with an
-object fixes the components from the first to the third, and one with a subject also the
-fourth. An #dfn[interval] $J$ has a class $c$, which is `0x01` or `0x08`, and the
-integers $ell_J$ and $u_J$ that bound it, each a key of class $c$ or one beyond the keys
-of that class:
+A #dfn[selector] fixes leading components of the index key and can bound its
+second component. The four forms are
 
-- with a lower bound $>= a$ or $> a$ for a literal $a$ of class $c$, $ell_J$ is $k(a)$ or
-  $k(a) + 1$, and without one it is $c dot 2^240$, the least key of class $c$;
-- with an upper bound $<= b$ or $< b$ for a literal $b$ of class $c$, $u_J$ is $k(b)$ or
-  $k(b) - 1$, and without one it is $(c + 1) dot 2^240 - 1$, the greatest key of class
-  $c$.
+- a predicate, fixing `id(p)`,
+- a predicate and an interval, fixing `id(p)` and bounding `k(o)`,
+- a predicate and object, fixing `id(p)`, `k(o)` and `id(o)`,
+- a predicate, object and subject, fixing those three components and `id(s)`.
 
-A quad #emph[compares] with a selector as below, inside or above it. Compare the
-components that the selector fixes, in order, with those of the quad's index key, as
-integers. At the first that differs, the quad is below when its component is the smaller
-and above otherwise. When all agree and the selector has an interval, the quad is below
-when $k(o) < ell_J$; otherwise it is above when $k(o) > u_J$; otherwise it is inside. When
-all agree and the selector has none, the quad is inside. An interval with
-$ell_J > u_J$ has no quad inside. These comparisons are of integers, and they order the
-keys of two classes by class; only inside one class do they follow values. Under
-#rref("MRK-12"), a literal of class $c$ is inside an interval exactly when its value meets
-the bounds.
+An #dfn[interval] $J$ has class $c$ equal to `0x01` or `0x08` and inclusive
+integer endpoints $l_J$ and $u_J$. The lower bound constant $t_"min"$ and the upper bound
+constant $t_"max"$, each where present, have class $c$.
+Form the endpoints as follows, allowing an endpoint one integer beyond the class.
 
-#rid("MRK-55")
-A #dfn[range opening] #strong[MUST] perform the following steps. Inputs: $sigma$; $n$; a
-selector; integers $a$ and $l$ with $0 <= a$, $0 <= l$ and $a + l <= n$; and, for every
-position $j$ from $max(a - 1, 0)$ to $min(a + l, n - 1)$, a quad and a Merkle path.
-Output: a root and the #dfn[run], the quads at the positions $a$ to $a + l - 1$. The
-computation accepts only when every step succeeds; $l = 0$ gives an empty run.
+- For `>=` $t_"min"$ take $l_J = k(t_"min")$. For `>` $t_"min"$ take
+  $l_J = k(t_"min") + 1$.
+  With no lower bound take $l_J = c dot 2^240$.
+- For `<=` $t_"max"$ take $u_J = k(t_"max")$. For `<` $t_"max"$ take
+  $u_J = k(t_"max") - 1$.
+  With no upper bound take $u_J = (c + 1) dot 2^240 - 1$.
 
-+ Perform the path opening in the index tree with $sigma$ and $n$ for every such
-  position, and require that all of them return one root.
-+ Require that the index keys at the positions read are strictly increasing in the order
-  of the positions.
-+ Require that every quad of the run compares inside the selector.
-+ If $a > 0$, require that the quad at position $a - 1$ compares below the selector.
-+ If $a + l < n$, require that the quad at position $a + l$ compares above the selector.
-+ Return the root and the run. The quads at the positions $a - 1$ and $a + l$ serve the
-  comparisons alone.
+Compare a quad to a selector by comparing the fixed components in order as
+integers. At the first difference the quad is _below_ if its component is
+smaller and _above_ if greater. When all agree, a selector with no interval
+puts the quad _inside_. For an interval, first test $k(o) < l_J$ (_below_),
+then $k(o) > u_J$ (_above_), and otherwise return _inside_. This order of tests
+also places every quad when $l_J > u_J$, an empty interval.
 
-Where the selector fixes an object or has an interval, every comparison key $k(o)$ of a
-literal that steps 2 to 5 read #strong[MUST] be the key that the key check of
-#rref("MRK-9") derives from the object, at the neighbours as in the run. Where the
-selector fixes the predicate alone, steps 2 to 5 read the key of the term encoding, which
-the quad hash covers. The key of an object other than a literal is 0. A computation that
-cannot perform the key check of such a literal refuses, and the proof method
-specification lists those literals.
+Across classes the integer comparison orders keys by class. For a literal in
+class $c$ with the fixed predicate, #rref("MRK-12") makes _inside_ equivalent
+to satisfying the bounds on its value.
 
-For example, let the index keys at the positions 0 to 4 begin with the predicate
-identities 3, 5, 5, 8 and 8. For the selector of the predicate 5, $a = 1$ and $l = 2$:
-the run is the quads at the positions 1 and 2, and the quads at the positions 0 and 3
-enclose it. For the predicate 6, $a = 3$ and $l = 0$: the neighbours at the positions 2
-and 3, with 5 below and 8 above, show that the credential has no quad with that
-predicate. For the predicate 9, $a = 5$ and $l = 0$, and the one neighbour is the last
-quad. Let the objects at the positions 1 and 2 be the integers 17 and 30, and let the
-selector be the predicate 5 with the interval of class `0x01` for $>= 18$: then $a = 2$
-and $l = 1$, the quad at position 1 compares below, and the quad at position 3 compares
-above through its predicate.
+#rid("MRK-55") A range opening takes `sigma`, `n`, a selector, a start position
+`a` and a length `l`. It #strong[MUST] require integers $1 <= n < 2^32$, `0 <= a`,
+`0 <= l` and `a + l <= n` before it enumerates positions. The run comprises the
+quads at positions `a` through `a + l - 1`.
+For each position from `max(a - 1, 0)` through `min(a + l, n - 1)` inclusive,
+the #dfn[positions read], it takes a quad and a Merkle path. The positions read are
+the `l` positions of the run and up to two neighbours. A computation with a
+fixed capacity #strong[MUST] verify the quad and path at every position read,
+neighbours included, and treats as padding only the slots outside them. A method
+specification that bounds the size of a range opening #strong[MUST] state whether the
+bound counts the quads of the run or the positions read. A bound on the run
+#strong[MUST] leave room for up to two further quads and paths for the neighbours. The opening #strong[MUST]
+perform these steps, accepting only when all succeed. Its outputs are a candidate root
+and the run, which the computation uses only under #rref("MRK-56"). A successful
+opening with `l = 0` returns an empty run.
 
-#rid("MRK-56")
-A computation that uses path or range openings of a credential #strong[MUST] use one
-$sigma$ and one $n$ in all of them, #strong[MUST] require that all openings of one tree
-return one root, and #strong[MUST] compute the signed message by #rref("MRK-53") from
-$sigma$, $n$, the two roots, the issuer digest and the other inputs of #rref("MRK-50").
-Each root is the value that the openings of its tree return or, for a tree without an
-opening, a private input. The issuer digest is a private input from which the computation
-derives the term identity and the term hash of the credential's issuer. It #strong[MUST] perform steps 1 and 5 of
-#rref("MRK-50") and meet #rref("MRK-52"). Its returned quads are those of the path
-openings and the runs. The selector of a range opening #strong[MUST] fix the terms that
-the triple pattern under evaluation fixes for those components, and an interval
-#strong[MUST] be one whose comparison the proof method applies to every solution of that
-pattern. The proof method specification #strong[MUST] show that the returned quads
-determine the answer, that steps 4 to 6 of Convert Payload hold, and that every
-credential check over the whole credential graph holds (#mreq("VCQ-DAT-4"),
-#mreq("VCQ-CHK-2")). It #strong[MUST] state how the method meets #rref("MRK-35"), whose
-content value these openings leave open: by reading every quad hash against
-$"root"_0$, or by admitting one credential of each issuer.
++ Perform a path opening in the index tree at every supplied position, using
+  the given `sigma` and `n`. Require all paths to return the same root.
++ Require strictly increasing index keys in position order at all positions read.
++ Require every quad of the run to compare inside the selector.
++ If `a > 0`, require the quad at `a - 1` to compare below.
++ If `a + l < n`, require the quad at `a + l` to compare above.
++ Return the candidate root and the run alone. The neighbours serve only for the
+  checks.
 
-Under the assumptions of @sec-mrk-opening, a path opening whose root enters the verified
-signed message shows that its quad is in that tree and so, for the primary tree, among
-the $n$ quads of the credential. An opening of the index tree shows a fact about the
-credential on the further condition that the index tree is sorted, holds the quads of the
-primary tree and meets #rref("MRK-58"). Verify Proof checks this for the holder, and a
-verifier takes it on the issuer's word, as it takes $n$. A range opening then shows that
-the run is every quad that compares inside the selector: in a sorted tree these quads are
-neighbours, and a neighbour below the selector and one above it, or an end of the tree,
-leave no room for another. A quad that matches a triple pattern compares inside a
-selector that fixes only the pattern's terms, so the run holds every match of the
-pattern and, with an interval, every match whose object meets the bounds. The computation
-selects the matches from the run.
+The computation #strong[MUST] require that each term identity and key of a selector,
+those of a fixed predicate, object or subject and the key $k(t_"min")$ or $k(t_"max")$ of each
+present bound constant, equals its derivation by #rref("MRK-20") or by Table 7 under the
+extended key profile, with the timezone grammar of #cite("XMLSCHEMA11-2"), from the
+corresponding constant of the triple pattern or filter that the selector stands for. It
+#strong[MUST] then form the interval endpoints from those bound keys by the strict
+adjustments and defaults above. For a selector fixing an object or specifying an interval, every literal key
+`k(o)` read in steps 2 through 5 #strong[MUST] pass the key check of #rref("MRK-9"),
+including the keys of both neighbours where present. The computation #strong[MUST]
+refuse if it cannot check such a literal, and the method specification #strong[MUST]
+list the literals it cannot check. For a predicate alone the steps use the key
+in the term encoding covered by the quad hash. For a non-literal object use zero.
+
+#note[
+  For example, let the predicate identities at positions 0 through 4 be
+  `3, 5, 5, 8, 8`. The objects at positions 1 and 2 are the integers 17 and 30.
+
+  - For predicate 5, `a = 1` and `l = 2`. Positions 0 and 3 enclose the run.
+  - For predicate 6, `a = 3` and `l = 0`. Position 2 is below and 3 above.
+  - For predicate 9, `a = 5` and `l = 0`. The last quad is the only neighbour.
+  - For predicate 5 with the class `0x01` interval `>= 18`, `a = 2` and `l = 1`.
+    Position 1 is below by value and position 3 above by predicate.
+  - Let the objects at positions 1 and 2 be 18 and 19 instead. For predicate 5 with
+    the one-sided interval `> 18`, the bound key equals `k(18)`, $l_J = k(18) + 1$ and
+    $u_J$ takes the class default. Then `a = 2` and `l = 1`: position 1 is below by
+    value and position 3 above by predicate.
+]
+
+A #dfn[scan] matches one triple pattern against the quads of a credential and returns the
+variable bindings of each match. A #dfn[reader] of a scan is an operation of the query, such
+as a filter, that uses those bindings.
+
+#rid("MRK-56") A computation that opens a credential by path or range openings,
+including a single path opening, a single range opening, a range opening with an
+empty run and a selection of no path, #strong[MUST] meet all the following conditions
+before it uses a returned quad, a run or the issuer digest.
+
++ Use one `sigma` and one `n` throughout, and require $1 <= n < 2^32$ also when both
+  roots are private inputs. Require all openings of each tree
+  to return one root for that tree. Take the root of a tree with no opening
+  as a private input.
++ Take the issuer digest as a private input and derive the issuer's term
+  identity and term hash from it. Apply step 1 of #rref("MRK-50") and
+  #rref("MRK-52"). Compute the signed message by #rref("MRK-53") using
+  `sigma`, `n`, both roots, the issuer digest and the other inputs of
+  #rref("MRK-50"). Apply the signature check of step 5 of #rref("MRK-50").
++ Use as returned quads the quads of individual path openings and the runs of
+  range openings. Fix selector components only to the terms fixed in those
+  positions by the triple pattern under evaluation. Use an interval only when every
+  solution that contributes to the answer satisfies the bound on the matched object
+  and no other use of the scan needs a mapping outside the interval. A filter that is
+  the only reader of the scan, consists of one bound or a conjunction of a lower and an
+  upper bound on the object, and is applied again to the rows taken from the run is a
+  sufficient construction.
+
+The method specification #strong[MUST] show that the returned quads, together with the
+verified-issuer triples that Definition 1 of #msec("sec-input") derives from the
+authenticated issuer digests, determine the answer (#mreq("VCQ-DAT-4")), that steps 4 through 6 of Convert Payload hold,
+and that every required credential check holds over the whole credential graph
+(#mreq("VCQ-CHK-2")). It #strong[MUST] state how it meets #rref("MRK-35"),
+either reading every quad hash against `root_0` or admitting at most one
+credential per issuer.
+
+Under the assumptions of @sec-mrk-opening, a path whose root enters the verified
+message establishes membership of its quad in that tree. In the primary tree this
+places it among the `n` quads. For the index tree, the verifier also relies on
+the issuer for the order, for equality of the two trees' quad sets and for
+#rref("MRK-58"). Verify Proof checks these facts for the holder.
+
+With these conditions the run contains every credential quad inside the selector. The
+order puts all such quads together, and each end of the run reaches a tree boundary or
+an adjacent quad strictly outside on that side. Every match of the triple pattern
+agrees on the terms the selector fixes. Thus the computation can select all matching
+credential quads from the run, or, with an interval, all those satisfying the bounds.
+The verified-issuer triples of Definition 1 lie outside every run, since
+#rref("MRK-58") keeps `vcq:verifiedIssuer` out of the credential quads. A method that
+evaluates a pattern able to read them, in `vcq:verifiedIssuers` or under `GRAPH ?g`,
+builds for each scan the part of Definition 1 that the pattern reads, taking the issuer
+triples from the authenticated issuer digests.
 
 = Security Considerations <sec-mrk-security>
 
@@ -1372,113 +1660,192 @@ Whether that party is an acceptable issuer is decided by the issuer policy of
 
 == Security by member, classical and quantum <sec-mrk-pq>
 
-The adversaries are those of #msec("sec-adversaries"). In Table 8, E stands for
-`eddsa-sha256-merkle-2026` and `eddsa-sha256-merkle-salted-2026`, P for
-`schnorr-poseidon2-merkle-2026` and the provisional
-`schnorr-poseidon2-merkle-pos-2026`, and M for `mldsa44-sha256-merkle-2026`. A cell
-that says "holds" names its assumption, and the step from the assumption to the property
-is _assumed_ (#mreq("VCQ-MTH-6")) unless the cell cites a proof; Issue 3 lists these
-steps. The rows cover the cryptosuite, and a method proof adds the properties of its
-proof system.
+The adversaries are those of #msec("sec-adversaries"). Table 8 gives each member one
+column pair, classical (C) and quantum (Q), in two parts by hash profile. Its columns
+abbreviate the members: E is `eddsa-sha256-merkle-2026`, ES is
+`eddsa-sha256-merkle-salted-2026`, M is `mldsa44-sha256-merkle-2026`, PS is
+`schnorr-poseidon2-merkle-2026` and PI is the provisional
+`schnorr-poseidon2-merkle-pos-2026`. A cell gives the outcome and the premises below. The
+step from a premise to the property is _assumed_ (#mreq("VCQ-MTH-6")) unless the premise
+cites a proof, and Issue 3 lists these steps. The rows cover the cryptosuite, and a method
+proof adds the properties of its proof system.
 
+The #dfn[discrete logarithm problem] is to recover the scalar from a public
+multiple of a given generator. In the #dfn[random-function model] a hash assigns
+an independent uniform output to each distinct input and repeats that output
+on every later call with the same input.
+
+/ DLE: Unforgeability of Ed25519 under the hardness of discrete logarithms, with SHA-512
+  as a random function. #cite("BRENDEL-ED25519") proves it for the Ed25519 variants that
+  it analyses. That the acceptance rule of #rref("MRK-31") is one of them is _assumed_.
+/ DLB: Unforgeability of the Schnorr signature of #rref("MRK-23") under the hardness of
+  discrete logarithms in the subgroup of Baby Jubjub, with `P` as a random function and
+  nonces as #rref("MRK-23") requires. This document cites no proof for the combination.
+/ MLD: Unforgeability of ML-DSA-44 against both adversaries, the design target of
+  #cite("FIPS204").
+/ CRS: Collision resistance of SHA-256. The generic classical search takes about
+  $2^128$ evaluations. The generic quantum search of #cite("BHT") takes about $2^85$
+  queries and a quantum memory of that order; no lower bound for SHA-256 follows from it.
+/ CRP: Collision resistance of `P` as #rref("MRK-19") builds it, with generic searches of
+  about $2^127$ classical evaluations and about $2^85$ quantum queries.
+  #cite("POSEIDON2") gives the design of the permutation. This document cites no quantum
+  cryptanalysis of Poseidon2.
+/ RFS: SHA-256 in the random-function model on an input with a secret, uniform 256-bit
+  tree salt. No bound is cited.
+/ RFP: `P` in the random-function model on an input with a secret, uniform field element
+  as tree salt. No bound is cited.
+/ ISW: The issuer's word for the order of the index tree, for the equality of its quads
+  with those of the primary tree and for #rref("MRK-58") (@sec-mrk-partial).
+/ KCS: Soundness of the method proof's system, applied to the key check of
+  #rref("MRK-9").
+
+Shor's algorithm #cite("SHOR") computes the discrete logarithm of a public key, which
+suffices to sign under Ed25519 and Schnorr over Baby Jubjub. "Reduced margin" refers to the
+generic quantum search that the premise names. For hiding, the generic attack on a
+stored message is Grover's search #cite("GROVER") for the salt, about $2^128$
+evaluations for 32 bytes and about $2^127$ for a field element. That figure applies to a
+uniform salt against which a recipient can test each guess independently, which takes
+the message, the configuration digest, for a Poseidon2 member `meta`, and a guess of the
+quads (@sec-mrk-sec-salt).
+
+#[
+#set text(size: 8.5pt)
 #table(
-  columns: (1.5fr, 0.5fr, 2.3fr, 2.3fr),
-  table.header[Property][Members][Classical adversary][Quantum adversary],
+  columns: (2.1fr, 1fr, 1fr, 1fr, 1fr, 1fr, 1fr),
+  inset: (x: 2.6pt, y: 3.6pt),
+  table.header([*Property*], [*E C*], [*E Q*], [*ES C*], [*ES Q*], [*M C*], [*M Q*]),
   [Issuer authenticity: without the private key of an honestly generated pair, no party
-    makes a verifying signature on a message that the key's holder has not signed], [E],
-    [Holds under the hardness of discrete logarithms, with SHA-512 as a random function:
-    #cite("BRENDEL-ED25519") proves unforgeability for the Ed25519 variants that it
-    analyses. That the acceptance rule of #rref("MRK-31") is one of them is _assumed_.],
-    [Does not hold: Shor's algorithm #cite("SHOR") computes the discrete logarithm of
-    the public key, which suffices to sign.],
-  [], [P], [Holds under the hardness of discrete logarithms in the subgroup of Baby
-    Jubjub, with $P$ as a random function and nonces as #rref("MRK-23") requires. This
-    document cites no proof for the combination.], [Does not hold, for the same reason
-    #cite("SHOR").],
-  [], [M], [Holds under the unforgeability of ML-DSA-44 #cite("FIPS204").], [Holds under
-    the same assumption for quantum algorithms, the design target of #cite("FIPS204").],
-  [Content binding: one signed message of one member fixes $n$, the sequence of quads and
-    the configuration digest], [E, M], [Holds under the collision resistance of SHA-256;
-    the generic search takes about $2^128$ evaluations.], [Holds under the same
-    assumption for quantum algorithms. The generic search of #cite("BHT") takes about
-    $2^85$ queries and a quantum memory of that order; no lower bound for SHA-256
-    follows from it.],
-  [], [P], [Holds under the collision resistance of $P$ as #rref("MRK-19") builds it
-    (generic search: about $2^127$ evaluations) and, for the configuration digest, of
-    SHA-256. #cite("POSEIDON2") gives the design of the permutation.], [As the row
-    above, with about $2^85$ queries. This document cites no quantum cryptanalysis of
-    Poseidon2.],
-  [Separation: a signed message of one member is a signed message of no other], [all],
-    [Holds as content binding does where two members share a signature algorithm; other
-    members differ in key type (@sec-mrk-sec-domains).], [As content binding.],
-  [Hiding of the quads from a party that holds the signed message without the tree salt],
-    [E, M], [Holds computationally when SHA-256 acts as a random function of an input
-    with a secret, uniform 256-bit salt. No bound is cited. Equality of two messages
-    stays visible.], [Holds under the same model for quantum algorithms, _assumed_. The
-    generic attack on a stored message is Grover's search #cite("GROVER") for the salt,
-    about $2^128$ evaluations.],
-  [], [P], [The same, with $P$ and a secret, uniform field element.], [The same, with
-    about $2^127$ evaluations.],
+    makes a verifying signature on a message that the key's holder has not signed],
+    [Holds under DLE], [Does not hold (Shor)], [Holds under DLE], [Does not hold (Shor)],
+    [Holds under MLD], [Holds under MLD],
+  [Content binding: one signed message fixes `n`, the sequence of quads and the
+    configuration digest],
+    [Holds under CRS], [Holds under CRS, reduced margin], [Holds under CRS],
+    [Holds under CRS, reduced margin], [Holds under CRS], [Holds under CRS, reduced margin],
+  [Message separation: a signed message, recomputed by Hashing or an opening under another
+    identifier with the same hash, gives the same digest only through a collision],
+    [Holds under CRS], [Holds under CRS, reduced margin], [Holds under CRS],
+    [Holds under CRS, reduced margin], [Holds under CRS], [Holds under CRS, reduced margin],
+  [Key separation: Signature Verification accepts a key of the member's algorithm alone
+    (#rref("MRK-49"))],
+    [Holds by #rref("MRK-49")], [Holds by #rref("MRK-49")], [Holds by #rref("MRK-49")],
+    [Holds by #rref("MRK-49")], [Holds by #rref("MRK-49")], [Holds by #rref("MRK-49")],
+  [Hiding of the quads from a party that holds the signed message without the tree
+    salt; equality of two messages stays visible],
+    [Holds under RFS], [Holds under RFS; salt search about $2^128$], [Holds under RFS],
+    [Holds under RFS; salt search about $2^128$], [Holds under RFS],
+    [Holds under RFS; salt search about $2^128$],
   [Unlinkability of two presentations that release the signed message or the signature],
-    [all], [Does not hold: both values recur (@sec-mrk-priv-correlation).], [Does not
-    hold: comparing two released values needs no computation.],
-  [Completeness of a range opening: the run is every quad that the selector places
-    inside], [indexed member], [Holds under content binding and issuer authenticity, on
-    the conditions of @sec-mrk-partial, among them the issuer's word for the order of the
-    index tree and for #rref("MRK-58").], [Does not hold
-    as an issuer-attested property (first row). For a correct tree the argument keeps
-    the margin of content binding.],
-  [Agreement of a comparison key with its literal], [all], [Holds under content binding
-    for a credential that Verify Proof accepts, and in a method proof, under the
-    soundness of its proof system, for a key that passed the key check
-    (@sec-mrk-key-leaf).], [The same, against this adversary.],
+    [Does not hold: both recur (@sec-mrk-priv-correlation)], [Does not hold: an equality
+    test links them], [Does not hold: both recur], [Does not hold: an equality test links
+    them], [Does not hold: both recur], [Does not hold: an equality test links them],
+  [Completeness of a range opening: the run is every quad that the selector places inside],
+    [Not applicable: no range opening], [Not applicable], [Not applicable: no range
+    opening], [Not applicable], [Not applicable: no range opening], [Not applicable],
+  [Agreement of each key with its literal under the member's reading (#rref("MRK-10"),
+    #rref("MRK-11")), for a credential that Verify Proof accepts],
+    [Holds under CRS], [Holds under CRS, reduced margin], [Holds under CRS],
+    [Holds under CRS, reduced margin], [Holds under CRS], [Holds under CRS, reduced margin],
+  [Agreement of a checked key with the strict derivation in #rref("MRK-9"), in a method
+    proof. Whether a pair of checked keys decides a comparison is set by #rref("MRK-12")
+    and #rref("MRK-13")],
+    [Holds under KCS], [Holds under KCS against this adversary], [Holds under KCS],
+    [Holds under KCS against this adversary], [Holds under KCS],
+    [Holds under KCS against this adversary],
 )
+]
 
-Table 8: security properties of the members against the two adversaries.
+Table 8, part 1: security properties of the SHA-256 members against the two adversaries.
+
+#[
+#set text(size: 8.5pt)
+#table(
+  columns: (2.1fr, 1fr, 1fr, 1fr, 1fr),
+  inset: (x: 2.6pt, y: 3.6pt),
+  table.header([*Property*], [*PS C*], [*PS Q*], [*PI C*], [*PI Q*]),
+  [Issuer authenticity, as in part 1],
+    [Holds under DLB], [Does not hold (Shor)], [Holds under DLB], [Does not hold (Shor)],
+  [Content binding, as in part 1],
+    [Holds under CRP, and CRS for the configuration digest],
+    [Holds under CRP and CRS, reduced margin],
+    [Holds under CRP, and CRS for the configuration digest],
+    [Holds under CRP and CRS, reduced margin],
+  [Message separation, as in part 1],
+    [Holds under CRP], [Holds under CRP, reduced margin], [Holds under CRP],
+    [Holds under CRP, reduced margin],
+  [Key separation, as in part 1],
+    [Holds by #rref("MRK-49")], [Holds by #rref("MRK-49")], [Holds by #rref("MRK-49")],
+    [Holds by #rref("MRK-49")],
+  [Hiding of the quads, as in part 1],
+    [Holds under RFP], [Holds under RFP; salt search about $2^127$], [Holds under RFP],
+    [Holds under RFP; salt search about $2^127$],
+  [Unlinkability, as in part 1],
+    [Does not hold: both recur], [Does not hold: an equality test links them],
+    [Does not hold: both recur], [Does not hold: an equality test links them],
+  [Completeness of a range opening, on the conditions of @sec-mrk-partial],
+    [Not applicable: no range opening], [Not applicable],
+    [Holds under CRP, DLB and ISW], [Does not hold as an issuer-attested property
+    (Shor). For a correct tree, holds under CRP, reduced margin],
+  [Agreement of each key with its literal, as in part 1],
+    [Holds under CRP], [Holds under CRP, reduced margin], [Holds under CRP],
+    [Holds under CRP, reduced margin],
+  [Agreement of a checked key with the strict derivation in #rref("MRK-9"), as in
+    part 1],
+    [Holds under KCS], [Holds under KCS against this adversary], [Holds under KCS],
+    [Holds under KCS against this adversary],
+)
+]
+
+Table 8, part 2: security properties of the Poseidon2 members against the two adversaries.
 
 #issue(3)[
   The _assumed_ steps of Table 8 are: that the acceptance rule of #rref("MRK-31") is a
   variant that #cite("BRENDEL-ED25519") covers; the unforgeability of the Schnorr
-  signature of #rref("MRK-23") with $P$ as its challenge hash; the collision resistance
-  of $P$ as #rref("MRK-19") builds it; the hiding of a salted message; and every margin
-  against the quantum adversary beyond the generic attacks named. A proof or a published
-  analysis closes each.
+  signature of #rref("MRK-23") with `P` as its challenge hash; the collision resistance
+  of `P` as #rref("MRK-19") builds it; the hiding of a salted message; the arguments from
+  collision resistance to content binding, message separation and key agreement, and
+  from CRP, DLB and ISW to the completeness of a range opening, which @sec-mrk-opening
+  and @sec-mrk-partial state without a published proof; and every margin against the
+  quantum adversary beyond the generic attacks named. A proof or a published analysis
+  closes each.
 ]
 
 == Separation of members and of hash inputs <sec-mrk-sec-domains>
 
 Each SHA-256 member hashes its identifier into the signed message, and the salted profile
 hashes it into every quad hash, leaf salt and leaf. The Poseidon2 profile begins each use
-of $P$ for a quad, salt, leaf, node or message with its own domain and hashes the suite
-value into the signed message. Two members with one signature algorithm therefore sign
-digests of different inputs under one hash, and #rref("MRK-49") tests that a key has the
-type of the member's signature algorithm. Below the signed message, members of one hash
+of `P` for a quad, salt, leaf, node or message with its own domain and hashes the suite
+value into the signed message. A signed message that Hashing or an opening recomputes
+under another identifier with the same hash therefore gives the same digest only through
+a collision of that hash. Separately, #rref("MRK-49") tests that a key has the type of
+the member's signature algorithm, which keeps apart members with different signature
+algorithms. Below the signed message, members of one hash
 profile share quad hashes, inner nodes or the primary tree by design.
 
 == Tree salt <sec-mrk-sec-salt>
 
-A party that holds a signed message, the tree salt, the configuration digest and, for a
-Poseidon2 member, the value $"meta"$, recomputes the message for a guessed set of quads
-and so confirms or refutes the guess. Two credentials of one member with one tree salt,
-equal quads, equal proof configurations and one key have equal signed messages. #rref("MRK-26") therefore requires a uniform draw for
-each credential; the seeded salts that the sparq repository offers for reproducible tests
-are outside it.
+Given the message, tree salt, configuration digest and, for Poseidon2, `meta`,
+a recipient can test a guessed set of quads by rebuilding the trees and comparing
+messages. Two issuances under one member with the same salt, quads, configuration
+and key yield equal messages. #rref("MRK-26") therefore calls for a uniform draw
+for each credential. The seeded salts available in sparq for reproducible tests
+fall outside that rule.
 
 == Resource exhaustion <sec-mrk-sec-limits>
 
-RDFC-1.0 has inputs with blank nodes for which the Hash N-Degree Quads algorithm runs for
-a long time #cite("RDF-CANON"), and building a tree reads every term and sorts the quads.
+For some arrangements of blank nodes, Hash N-Degree Quads in RDFC-1.0 explores
+many permutations. Tree construction reads every term and sorts the quads.
 #rref("MRK-27") places the checks of the proof's members, of the length of the proof
 bytes and of the key before canonicalization, and #rref("MRK-28") bounds the work of
 conversion and canonicalization with limits that a conformance claim states.
 
 == Maturity <sec-mrk-sec-maturity>
 
-Ed25519, SHA-256, HMAC and ML-DSA-44 are standardized. The Schnorr signature of
-@sec-mrk-schnorr and the byte hash $B$ are constructions of this document over Poseidon2
-and Baby Jubjub, and the Baby Jubjub Multikey uses a private-use code. The Schnorr signer
-of the sparq repository has had a source review for operations that depend on the private
-key; its timing is unmeasured.
+Ed25519, SHA-256, HMAC and ML-DSA-44 have published standards. This document
+defines the Schnorr signature over Baby Jubjub and the byte hash `B` using
+Poseidon2. The Multikey for Baby Jubjub uses a private-use code. The sparq
+Schnorr signer has had a source review of operations that depend on the private
+key. Its timing remains unmeasured.
 
 = Privacy Considerations <sec-mrk-privacy>
 
@@ -1486,139 +1853,169 @@ This section is non-normative.
 
 == What a verifier receives <sec-mrk-priv-receives>
 
-In disclosed mode the verifier receives the credential and the issuer proof with the tree
-salt. In revealed mode it receives the signed message, the signature bytes and the
-verification method. In hidden mode it receives what #mreq("VCQ-MOD-1") and
-#rref("MRK-34") leave: the result, and the values that the proof method declares as
-public (#rref("MRK-51")). A result can itself state a term or a count of the credential.
+In every mode the verifier receives the query result and the dataset commitment. A result
+can itself state a term or a count computed by the query. In disclosed mode the verifier
+also receives the credential and the issuer proof with the tree salt, or the
+representation that the method defines under #mreq("VCQ-MOD-3"). In revealed mode it also
+receives the records of #mreq("VCQ-PRE-5"), with the signed message, the signature bytes
+and the verification method, and under open issuers the issuer IRI, public key and
+controller that #mreq("VCQ-PRE-6") adds. In hidden mode it also receives the
+method-specific public inputs that #rref("MRK-51") permits and the method declares.
 
 == Values that confirm guesses <sec-mrk-priv-holder>
 
-The quad hashes of every member, and the root of the original SHA-256 profile, are
-functions of the content alone. A party that holds one of them is able to confirm a guess
-of a quad or of the credential, which is why #rref("MRK-34") keeps them private. A
-configuration digest that a proof method makes public recurs in every presentation of
-the credential and confirms a guess of the verification method and the creation time.
+For a given member, a quad hash depends on the quad alone. In the original
+SHA-256 profile the root also depends only on the content. A recipient could
+compare either with a guess, so #rref("MRK-34") keeps both private.
+A configuration digest that a method releases recurs across presentations and
+can confirm a guess at the verification method and creation time.
 
 == Comparison keys <sec-mrk-priv-keys>
 
-A key of class `0x01` to `0x06` or `0x08` determines the value that Table 7 reads from
-its literal, up to the distinctions that a comparison ignores, such as the sign of zero.
-#rref("MRK-34") keeps a key private with its term and releases it with a term that the
-result or a public input states.
+A key of class `0x01` to `0x05` or `0x08` determines the value that Table 7 reads from
+its literal, up to the distinctions that a comparison ignores, such as the sign of zero. A
+key of class `0x06` holds the whole lexical form. One of class `0x07` holds up to the
+first 30 UTF-8 bytes, padded on the right with zeros, which can leave the original length
+ambiguous: a string of one U+0000 and a string of two give the same payload.
+#rref("MRK-34") keeps a key private with its term. A literal that the result or a public
+input states permits the derivation of its key, and a method specifies any key that it
+transmits.
 
 == Correlation <sec-mrk-priv-correlation>
 
-The signed message and the signature bytes of a credential are the same in every
-presentation that reveals them. Presentations of one credential in revealed mode are
-therefore linkable to each other, across verifiers, and to the issuance by a verifier
-that shares them with the issuer; #msec("sec-priv-correlation") discusses these
-configurations. A credential that the issuer signs again under a new tree salt has a new
-signed message, except by a collision of the hash.
+The signed message and signature bytes of a credential recur unchanged in
+each revealed-mode presentation. Verifiers can link presentations to one
+another, even across services. A verifier sharing these values with the issuer
+can also link a presentation to issuance (#msec("sec-priv-correlation")).
+Re-signing with a different tree salt yields a different message unless the
+hash collides.
 
 == Parts of a credential <sec-mrk-priv-parts>
 
-With path and range openings, the number of positions read and the depth of the tree depend on
-the credential, and a proof method whose public sizes follow them declares so
-(#mreq("VCQ-MTH-5")).
+Tree depth and the number of positions read by path and range openings depend
+on the credential. A method whose public sizes reflect these quantities
+declares that disclosure under #mreq("VCQ-MTH-5").
+
+#counter(heading).update(0)
+#set heading(
+  numbering: (..ns) => if ns.pos().len() > 1 { numbering("A.1", ..ns) },
+  supplement: h => if h.depth == 1 { h.body } else { [Section] },
+)
 
 = Appendix A: Test vectors <sec-mrk-vectors>
 
-This section is non-normative. Each vector illustrates steps of Hashing on given inputs;
-@sec-mrk-vec-index lists the vectors that a complete set still needs.
-Digests and signatures are in hexadecimal. The Ed25519 signatures are made with the key of
-#cite("RFC8032"), section 7.1, TEST 1, whose public key is
-`d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a`.
+This section is non-normative.
+
+These component vectors illustrate steps of Hashing. @sec-mrk-vec-index gives
+the plan for complete credentials. Digests are hexadecimal. Consecutive lines
+of a signature form one byte string. Both Ed25519 signatures use the key from
+TEST 1 in section 7.1 of #cite("RFC8032"), with public key
+
+```
+d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
+```
+
+Its Multikey encoding by Table 3 is the following string. Under the base58-btc multibase
+encoding of @sec-mrk-vm the bytes `00 00 01` give `z112`.
+
+```
+z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw
+```
 
 == Original SHA-256 profile <sec-mrk-vec-sha>
 
-The quad
-`_:c14n0 <http://ex/balance> "1250.50"^^<http://www.w3.org/2001/XMLSchema#decimal> .`
-has the quad hash
+For `eddsa-sha256-merkle-2026` the first quad below has the indicated quad
+hash. Including the second quad gives the root shown.
+
+#text(size: 9pt)[
+```
+_:c14n0 <http://ex/balance> "1250.50"^^<http://www.w3.org/2001/XMLSchema#decimal> .
+<urn:vc:1> <http://ex/name> "Alice"@en .
+```
+]
 
 ```
+Quad hash
 8c4a491021d82e07c77c748df8c123d9721163cb8da614c7d21a4aef901c1146
-```
-
-Together with `<urn:vc:1> <http://ex/name> "Alice"@en .`, the root is
-
-```
+Root
 311072a0f565868c243e392ea085e4c2fe752b39751e0707bcd7e42c78683682
 ```
 
-With 32 bytes of `0x07` as the tree salt, $n = 2$ and 32 bytes of `0x09` in place of the
-configuration digest, the signed message of `eddsa-sha256-merkle-2026` is
+Use a tree salt of 32 bytes of `0x07`, `n = 2` and 32 bytes of `0x09` in
+place of the configuration digest.
 
 ```
+Signed message
 d79eb8afe1cbb6c7c146089a2522aa54a6a875176585d135a39d129d50be81a8
-```
-
-and its Ed25519 signature is
-
-```
+Ed25519 signature
 82f02d82b9845d064bae00df4668950cc03007af33ca6e9970ea0f5514b62eca
 4af505ea8ada76d779bcfc7fa06dcafd997be37abedb75ff6a5ea2ef0bf33501
 ```
 
+The proof bytes are this signature followed by the tree salt. Their `proofValue` is the
+following string, written on two lines that form one string.
+
+```
+zn75wbUCpUDjHW9DZ7oNVpDhnFvsfTYbGnoHDKa5DinfiAjT3J9GcGWcDfuCFP2YwZ
+vtMeAxpKsF4MVU2wuxq82uq9j9eghmmBKsx4QjRzW42BXRxQhQ7wECxyWy3BUSBgza
+```
+
 == Salted SHA-256 profile <sec-mrk-vec-salted>
 
-The credential has three quads, listed in the order of their quad hashes:
+For `eddsa-sha256-merkle-salted-2026` take these three quads in quad-hash
+order and a tree salt of 32 bytes of `0x07`.
 
+#text(size: 9pt)[
 ```
 <urn:s> <urn:p> "2000-02-29"^^<http://www.w3.org/2001/XMLSchema#date> .
 <urn:s> <urn:p> "café"@fr .
 <urn:s> <urn:p> "+0255"^^<http://www.w3.org/2001/XMLSchema#unsignedByte> <urn:g> .
 ```
-
-Their quad hashes are
+]
 
 ```
+Quad hashes
 134823ee4a3e5be57e9e691bb473c26e3acb3e8010e1e1ef70e0bbae74f203e4
 5bc85d70b5b815b7dccd37680ffb5aea52d752ab2136147f53f95d77d529b57f
 d6f4489e0f3e5567fd518d19af26266090afeb03805c66ae3d0f4030de02bf91
-```
 
-With 32 bytes of `0x07` as the tree salt, the leaf salt at position 0 is
-
-```
+Leaf salt at position 0
 6e131a1aa2cc94415b81ff499a4f5c1009aee64b931f95739333943ae5d9efda
-```
 
-the leaves are
-
-```
+Leaves before padding
 a6d469f15e349d40c6d2356e4794ecf10857fee03835bcd9aa8e9fee7189fba7
 415a80b73c3851ac7e798f07120b1130bce018c8d1dfc9be2b244882f7236aac
 0fe3809b47e290217e53b3df5771d49b20efbc87cc5f418a7f8bb8d578e47aa2
-```
 
-and the root is
-
-```
+Root
 fc4a4ce8668698ac3b558df26d761d77fbf270ae1b510a0dd111d60c33324fbe
 ```
 
-The bytes hashed in place of a canonical proof configuration are the one line
-`<urn:p> <https://w3id.org/security#cryptosuite> "eddsa-sha256-merkle-salted-2026" .`
-with its line feed. The line serves as input bytes; a configuration that meets
-#rref("MRK-30") has three or four more quads and the datatype `sec:cryptosuiteString`. Its digest is
+For this hash input only, use the UTF-8 bytes of the following line including
+the final line feed. A configuration under #rref("MRK-30") has three or four
+additional quads, a common blank node subject and the datatype
+`sec:cryptosuiteString` on the identifier.
+
+#text(size: 9pt)[
+```
+<urn:p> <https://w3id.org/security#cryptosuite> "eddsa-sha256-merkle-salted-2026" .
+```
+]
 
 ```
+SHA-256 of the line
 e288615f086849a7af1ccf66fa6c282e66d6fa5230d34713ad98505e7a21cd19
-```
-
-The signed message and its Ed25519 signature are
-
-```
+Signed message
 7ada8086e99b1c2fabeffd699576cde588612b558f875b6eb707965f1f31e326
-
+Ed25519 signature
 e9306fc81e70d844b766670b7b213ced2ee477eea991a04f45bcc704b47d28fc
 191f5756e91f0db8f9d1b3030136d3d2dc7abf9208cee6ae2086802a6f8da600
 ```
 
 == Poseidon2 profile <sec-mrk-vec-poseidon>
 
-The permutation $pi$ of #rref("MRK-19") maps $(0, 0, 0, 0)$ to
+For `schnorr-poseidon2-merkle-2026`, applying `pi` to `(0, 0, 0, 0)`
+gives the following state in order.
 
 ```
 0x18dfb8dc9b82229cff974efefc8df78b1ce96d9d844236b496785c698bc6732e
@@ -1627,97 +2024,147 @@ The permutation $pi$ of #rref("MRK-19") maps $(0, 0, 0, 0)$ to
 0x18a4f34c9c6f99335ff7638b82aeed9018026618358873c982bbdde265b2ed6d
 ```
 
-The suite value of `schnorr-poseidon2-merkle-2026` and the term hash of the default graph
-are
+Use the decimal quad of @sec-mrk-vec-sha alone, `sigma = 7`, `n = 1`,
+32 bytes of `0x09` for the configuration digest and `meta = 0`.
 
 ```
+Suite value
 0x28bc522d9aa85e85e67d0a3b45124f91251266934bd325a9aa440043e74f16ff
+Term hash of the default graph
 0x14acf45f4341c42ed4a746a67fefb355e7f484690e941d3d778167a9457090aa
-```
-
-The quad of @sec-mrk-vec-sha with the decimal literal has the quad hash
-
-```
+Quad hash
 0x18b29490f68c4af6b3b2d96e0824344927f4f541e6dec5bb2802f3e288c5c1a2
-```
-
-With the tree salt 7, the tree of this one quad has the root
-
-```
+Root
 0x0a6bb130a5e4691b0f13a1abe83604e81f62a55e3c0f91ef15c859dee31c83ff
-```
-
-and, with $n = 1$, 32 bytes of `0x09` in place of the configuration digest and
-$"meta" = 0$, the signed message is
-
-```
+Signed message
 0x11d3772b6e07a2d71fb63ccef479fc94c43e6c8837cf7e387737043504aed322
 ```
 
 == Comparison keys <sec-mrk-vec-keys>
 
 #table(
-  columns: (2fr, 1fr, 1fr),
-  table.header[Literal][Class, base key profile][Class, extended key profile],
+  columns: (2.5fr, 1fr, 1fr),
+  table.header([*Literal*], [*Base*], [*Extended*]),
   [`"1970-01-01"^^xsd:date`], [`0x00`], [`0x08`],
   [`"1970-01-01Z"^^xsd:date`], [`0x00`], [`0x7F`],
   [`"255"^^xsd:unsignedByte`], [`0x00`], [`0x01`],
   [`"256"^^xsd:unsignedByte`], [`0x00`], [`0x00`],
 )
-
 Table 9: the class byte of four literals.
 
-Under the legacy timezone reading, `"2000-02-29T00:00:00Z05:30"^^xsd:dateTime` has the
-class `0x03` and a payload that begins with the bytes `80 00 00 dd 99 78 c0 40`.
+Every key in the base column is all zero. In the extended column the payload of
+`"1970-01-01"` begins with `80 00 00 00 00 00 00 00`, the payload of `"255"` is
+$255 dot 10^18 + 2^239$ as 30 bytes, and the other two payloads are zero.
 
+Under the legacy timezone reading of #rref("MRK-11"),
+`"2000-02-29T00:00:00Z05:30"^^xsd:dateTime` has class `0x03`. Its payload
+begins with `80 00 00 dd 99 78 c0 40` in hexadecimal. Under the timezone grammar of
+#cite("XMLSCHEMA11-2"), which the other members and the key check of #rref("MRK-9")
+use, its lexical form is invalid and its key is all zero with class `0x00`, so the key
+check of a leaf that carries the legacy key fails. The literal
+`"2001-02-29T00:00:00Z05:30"^^xsd:dateTime` has class `0x00` under both readings,
+since its calendar date is invalid.
+
+The literal `"1970-01-01Z05:30"^^xsd:date` has the valid temporary string
+`1970-01-01+05:30`, a date with a timezone. `schnorr-poseidon2-merkle-2026` gives it class
+`0x7F` under the legacy reading. `eddsa-sha256-merkle-2026` and `mldsa44-sha256-merkle-2026`
+give it the all-zero key, since their base key profile assigns that key to every
+`xsd:date` before Table 7. `eddsa-sha256-merkle-salted-2026` and
+`schnorr-poseidon2-merkle-pos-2026` give it class `0x00`, since its lexical form is invalid
+under the timezone grammar of #cite("XMLSCHEMA11-2"). Both legacy members keep the lexical
+form `1970-01-01Z05:30` in the term encoding.
 
 == Vectors in the repository and the test-vector plan <sec-mrk-vec-index>
 
+#block(breakable: false)[
+#set text(size: 9.5pt)
 #table(
-  columns: (2.6fr, 3fr),
-  table.header[File in the sparq repository][What it fixes],
-  [`crates/sparq-merkle-suite/tests/suites.rs`], [The quad hash, root and signed message
-    of @sec-mrk-vec-sha and of @sec-mrk-vec-poseidon; keys of derived integer types and
-    of dates; agreement of key order with a SPARQL engine on random literals; refusals
-    of the native verification functions.],
-  [`crates/sparq-merkle-suite/tests/sha_parity.rs`,
-    `zk/sparql-evaluator/model/tests/merkle_suite.rs`], [The signature of
-    @sec-mrk-vec-sha; agreement of the two implementations of the original SHA-256
-    profile; the legacy timezone reading.],
-  [`crates/sparq-zk/src/poseidon2.rs`], [The value of the permutation in
-    @sec-mrk-vec-poseidon.],
-  [`crates/sparq-merkle-suite/tests/sha_salted.rs`], [The vectors of @sec-mrk-vec-salted,
-    a second tree salt, and refusals of the salted member.],
-  [`crates/sparq-merkle-suite/tests/noir_pin.rs`,
-    `crates/sparq-merkle-suite/tests/live_noir.rs`], [Agreement of the circuit library with
-    the native Poseidon2 profile: constants, among them the suite value and the term hash
-    of the default graph of @sec-mrk-vec-poseidon, term identities, and openings in hidden
-    and in revealed mode.],
+  columns: (1.15fr, 1.7fr),
+  table.header([*File*], [*What it fixes*]),
+  [`crates/sparq-merkle-suite/tests/suites.rs`],
+  [Quad hash, root and message of A.1 and A.3. Keys for derived integer types
+    and dates. Key order compared with a SPARQL engine on random literals.
+    Refusals by the native verification functions.],
+  [`crates/sparq-merkle-suite/tests/sha_parity.rs` and `zk/sparql-evaluator/model/tests/merkle_suite.rs`],
+  [The A.1 signature, agreement between the original SHA-256 implementations
+    and the legacy timezone reading.],
+  [`crates/sparq-zk/src/poseidon2.rs`], [The permutation value in A.3.],
+  [`crates/sparq-merkle-suite/tests/sha_salted.rs`], [A.2, a second salt and refusals by the salted member.],
+  [`crates/sparq-merkle-suite/tests/noir_pin.rs` and `crates/sparq-merkle-suite/tests/live_noir.rs`],
+  [Agreement of the circuit library with native Poseidon2 on constants
+    (including the A.3 suite value and default graph term hash), term
+    identities and openings in hidden and revealed mode.],
 )
-
 Table 10: test files.
+]
 
-A complete set, still to be made, has the following vectors, each keyed to the requirement
-identifiers that it exercises.
+The test-vector plan adds the following cases.
 
-+ For each member, one credential as a JSON-LD document with its proof options, canonical
-  quads, canonical proof configuration, tree salt, leaves, roots, signed message,
-  `proofValue` and verification result.
-+ One secured document for each refusal of #rref("MRK-39"), #rref("MRK-3"),
-  #rref("MRK-4"), #rref("MRK-5"), #rref("MRK-8"), #rref("MRK-29") and #rref("MRK-30"),
-  and one input beyond a declared limit of #rref("MRK-28").
-+ One literal for each row of Table 7 under each key profile and under the legacy
-  timezone reading, with payloads at the bounds of each row.
-+ Signature bytes that #rref("MRK-31") and #rref("MRK-40") accept and refuse, including
-  the neutral point and a point outside the subgroup.
-+ For the indexed member: the index order of a credential, its issuer digest, a path
-  opening in each tree, range openings with a run in the middle, an empty run in the
-  middle and an empty run at each end, a range opening with an interval of class `0x01`
-  and one of class `0x08`, one secured document for each of the first three refusals of
-  #rref("MRK-58"), and a test at the interface that orders quads by index key with two
-  equal keys, which a credential gives only through a collision.
-+ For two credentials with equal quads under two tree salts: their content values
-  (#rref("MRK-35")).
++ For each member, one JSON-LD credential with proof options, canonical quads,
+  canonical configuration, salt, leaves, roots, message, `proofValue` and the
+  verification result (#rref("MRK-43") through #rref("MRK-49")). For
+  `eddsa-sha256-merkle-2026`, Add Proof of #cite("VC-DATA-INTEGRITY") on the credential
+  with the values 18 and 19 of item 5 gives a document that Verify Proof accepts, and
+  Add Proof on that document raises `PROOF_GENERATION_ERROR` (#rref("MRK-42")).
++ A secured document for each refusal under #rref("MRK-39"), #rref("MRK-3"),
+  #rref("MRK-4"), #rref("MRK-5"), #rref("MRK-29") and #rref("MRK-30"), an input
+  exceeding a declared #rref("MRK-28") limit, and a document whose context repeats an
+  equivalent definition of a proof term, accepted when the quads of #rref("MRK-29") and
+  #rref("MRK-30") result. A quad with a triple term and a quad with a literal that has a
+  base direction, supplied directly to the check of #rref("MRK-8"), since conversion
+  from JSON-LD produces no triple term and step 3 of Transformation refuses a base
+  direction first. A document with a value that has a base direction, as a test of that
+  step 3. Paired Create Proof and Verify Proof cases for a value with language tag
+  `en_US`, for which Create Proof raises `PROOF_TRANSFORMATION_ERROR` and Verify Proof,
+  given a proof over the quads without that statement, raises it under step 3 of
+  #rref("MRK-44"), and for `en-US`, whose statement the canonical quads keep with tag
+  `en-us`. A document with a value object of type `rdf:dirLangString`, for which Create
+  Proof raises `PROOF_TRANSFORMATION_ERROR` and Verify Proof raises it under step 3 of
+  #rref("MRK-44"). A credential with the property `https://example.org/note` whose `@json`
+  value is the string `"</script>"`, supplied once with the slash escaped and once without:
+  both conversions give the lexical form `"</script>"`, and for fixed salt and
+  configuration both give the same signed message.
++ One literal per row of Table 7 that each key profile and the legacy reading can
+  reach, including payloads at the row boundaries, and both cases of the base key
+  profile's all-zero rule before Table 7 (#rref("MRK-10"), #rref("MRK-11")). Among them, a short
+  `xsd:string` containing U+0000, which has class `0x07`, one containing U+FFFE, which
+  has class `0x06` and an invalid lexical form, and one containing U+0001, which has
+  class `0x06` and a valid lexical form (#rref("MRK-12"), #rref("MRK-13")). The pair
+  `"1.00000001"^^xsd:decimal` and `"1.0"^^xsd:float` in a filter and in the value order
+  of a canonical result (#rref("MRK-13")). For a method that supports `LANGDIR`, the
+  query `ASK { FILTER (LANGDIR("abc"@en--ltr) = "ltr") }`, which gives true, and the
+  same query with `--rtl`, which gives false (#rref("MRK-9"), #rref("MRK-13")).
++ Signature encodings accepted and refused by #rref("MRK-31") and
+  #rref("MRK-40"), with verification cases for the neutral point and a
+  point outside the subgroup (#rref("MRK-23")).
++ For the indexed member, the index order and issuer digest (#rref("MRK-53")),
+  a path in each tree (#rref("MRK-54")), a run in the middle, empty runs
+  in the middle and at each end, and intervals in classes `0x01` and `0x08`
+  (#rref("MRK-55"), #rref("MRK-56")). For the cases of the example in @sec-mrk-partial,
+  a credential in which `<urn:vc:1>` has type `cred:VerifiableCredential`, issuer
+  `<urn:I>` and credential subject `<urn:s>`, and `<urn:s>` has two `xsd:integer` values of
+  `<urn:p>`. Its index tree orders the predicates `rdf:type`, `<urn:p>`, `<urn:p>`,
+  `cred:issuer` and `cred:credentialSubject`. The values 17 and 30 under `>= 18`, and 18
+  and 19 under `> 18`, each give the run at position 2 with `l = 1`. The predicates
+  `<urn:absent>` and `<urn:q>`, which the credential lacks, give empty runs at positions 3
+  and 5. Test the run of one quad and these empty runs under a bound of one run quad. Also
+  `"255"^^xsd:unsignedByte` and `"1970-01-01"^^xsd:date` of Table 9, both
+  as data and as selector constants, and a pattern over `vcq:verifiedIssuers` and a
+  `GRAPH ?g` pattern with no matching credential quad. The query
+  `ASK { GRAPH ?g { ?s <https://w3id.org/sparq/vcq#verifiedIssuer> <urn:I> } }`, under a
+  policy that accepts both issuers, over the credential with the values 18 and 19 issued
+  once by `<urn:I>` and once by `<urn:J>`: each issuance gives an empty run, and the answer
+  is true for the first and false for the second (#rref("MRK-56")). For the first, a
+  selection of no path also gives true. Include one secured document violating
+  each of the first three conditions of #rref("MRK-58"). For the fourth,
+  supply two equal index keys directly to the ordering operation, since
+  obtaining them from distinct quads would require a collision. The credential above,
+  alone and with an added named graph `<urn:empty>` that holds no triple, gives the same
+  canonical quads, and both pass #rref("MRK-58") and step 4 of Convert Payload, started
+  from the payload or from the quads. With one triple in `<urn:empty>`, issuance refuses
+  under condition 1 and both procedures refuse at step 4.
++ The content values of two credentials with the same quads under different
+  salts (#rref("MRK-35")).
 
 = Appendix B: Implementation status <sec-mrk-status>
 
@@ -1731,8 +2178,9 @@ This section is non-normative. #emph[Specified] refers to this document,
     N-Quads][Implemented: opened by a proof method][Demonstrated],
   [`eddsa-sha256-merkle-2026`], [yes], [`sparq-merkle-suite`, module `sha256`], [The
     relation model of the zkVM proof method (`zk/sparql-evaluator/model`), by whole-tree
-    opening with a checked configuration read as N-Quads. The host of that method refuses
-    the member.],
+    opening with a checked configuration read as N-Quads. The protocol host of that
+    method refuses the member. Table 14 of the zkVM method specification gives the
+    support of its low-level host and its answers adapter.],
     [`suites.rs`, `sha_parity.rs`],
   [`eddsa-sha256-merkle-salted-2026`], [yes], [`sparq-merkle-suite`, module
     `sha256_salted`, behind the feature `sha256-salted`], [no], [`sha_salted.rs`],
@@ -1752,96 +2200,110 @@ Table 11: status of the members.
 The code does not yet meet every requirement of this draft. The sparq project records each
 place where the code differs from this draft as an implementation task, named by the
 requirement identifiers of this document. The change under review for the indexed member
-issues and verifies without the `cred:credentialSubject` condition of #rref("MRK-58"),
-and computes its comparison keys with the legacy timezone reading, which #rref("MRK-11")
-reserves for two older identifiers.
+computes its comparison keys with the legacy timezone reading, which #rref("MRK-11")
+reserves for two older identifiers, and refuses to issue a credential with a literal on
+which the two readings give different keys. The keys of the quads of every credential
+that it issues therefore agree with the reading of #rref("MRK-11"), and the key of the
+`created` value of the proof configuration takes the reading of #cite("XMLSCHEMA11-2").
 
 = Appendix C: Requirement index <sec-mrk-req-index>
 
 The classes are those of @sec-mrk-conformance: conforming proof (D), issuing processor
 (I), verifying processor (V), conforming opening (O), proof method specification (M) and
-member specification (S). Where a requirement has parts for several roles, a class is
-bound by the parts for its role: D by the form of a value, I by its construction, V and
-O by its checks, M by what a proof method specification states. An opening that takes a
-value as an input under #rref("MRK-50") or #rref("MRK-52") meets the requirement that
-defines the value through their checks. #rref("MRK-29") and #rref("MRK-30") bind an opening that uses a checked
-configuration. The identifiers MRK-6, MRK-24, MRK-25, MRK-37 and MRK-38 are retired.
+member specification (S). Where a requirement has parts for several roles, D is bound by the form of a
+value, I by its construction, V and O by the checks for their roles, and M by
+what a method specification states. An opening taking a value as an input under
+#rref("MRK-50"), #rref("MRK-52") or #rref("MRK-56") meets the requirement defining
+that value through the checks in those requirements. A path or range opening meets
+#rref("MRK-21") and #rref("MRK-53") by applying their formulas for the quad hash, leaf
+salt, leaf and inner node at the positions that it reads (#rref("MRK-54"),
+#rref("MRK-55")). #rref("MRK-29") and #rref("MRK-30")
+apply to an opening using a checked configuration.
 
+The retired identifiers are `MRK-6`, `MRK-24`, `MRK-25`, `MRK-37` and `MRK-38`.
+
+#block(breakable: false)[
+#set text(size: 9pt)
 #table(
-  columns: (0.9fr, 1fr, 0.9fr, 0.9fr, 1fr, 0.9fr),
-  table.header[Id][Section][Classes][Id][Section][Classes],
-  [#rref("MRK-1")], [@sec-mrk-conformance], [all],
-  [#rref("MRK-2")], [@sec-mrk-members], [I, V],
-  [#rref("MRK-3")], [@sec-mrk-vm], [I, V, O],
-  [#rref("MRK-4")], [@sec-mrk-proof], [D, V],
-  [#rref("MRK-5")], [@sec-mrk-proof], [D, V],
-  [#rref("MRK-7")], [@sec-mrk-term], [I, V, O],
-  [#rref("MRK-8")], [@sec-mrk-term], [I, V],
-  [#rref("MRK-9")], [@sec-mrk-key-use], [O, M],
-  [#rref("MRK-10")], [@sec-mrk-key-classes], [I, V, O],
-  [#rref("MRK-11")], [@sec-mrk-key-classes], [I, V, O],
-  [#rref("MRK-12")], [@sec-mrk-key-use], [O],
-  [#rref("MRK-13")], [@sec-mrk-key-use], [O, M],
-  [#rref("MRK-14")], [@sec-mrk-key-use], [O],
-  [#rref("MRK-15")], [@sec-mrk-sha], [I, V, O],
-  [#rref("MRK-16")], [@sec-mrk-sha], [I, V, O],
-  [#rref("MRK-17")], [@sec-mrk-sha], [I, V, O],
-  [#rref("MRK-18")], [@sec-mrk-sha], [I, V, O],
-  [#rref("MRK-19")], [@sec-mrk-poseidon], [I, V, O],
-  [#rref("MRK-20")], [@sec-mrk-poseidon], [I, V, O],
-  [#rref("MRK-21")], [@sec-mrk-poseidon], [I, V, O],
-  [#rref("MRK-22")], [@sec-mrk-poseidon], [I, V, O],
-  [#rref("MRK-23")], [@sec-mrk-schnorr], [I, V, O],
-  [#rref("MRK-26")], [@sec-mrk-create], [I],
-  [#rref("MRK-27")], [@sec-mrk-verify], [V],
-  [#rref("MRK-28")], [@sec-mrk-transformation], [I, V],
-  [#rref("MRK-29")], [@sec-mrk-config], [I, V, O],
-  [#rref("MRK-30")], [@sec-mrk-config], [I, V, O],
+  columns: (1fr, 1.35fr, 1.1fr, 1fr, 1.35fr, 1.1fr), inset: 3pt,
+  table.header([*Id*], [*Section*], [*Classes*], [*Id*], [*Section*], [*Classes*]),
+  [#rref("MRK-1")], [@sec-mrk-conformance], [All],
   [#rref("MRK-31")], [@sec-mrk-verification], [V, O],
+  [#rref("MRK-2")], [@sec-mrk-members], [I, V],
   [#rref("MRK-32")], [@sec-mrk-opening], [O],
+  [#rref("MRK-3")], [@sec-mrk-vm], [I, V, O],
   [#rref("MRK-33")], [@sec-mrk-opening], [O],
+  [#rref("MRK-4")], [@sec-mrk-proof], [D, V],
   [#rref("MRK-34")], [@sec-mrk-opening], [O],
+  [#rref("MRK-5")], [@sec-mrk-proof], [D, V],
   [#rref("MRK-35")], [@sec-mrk-opening], [O, M],
+  [#rref("MRK-7")], [@sec-mrk-term], [I, V, O],
   [#rref("MRK-36")], [@sec-mrk-opening], [O],
+  [#rref("MRK-8")], [@sec-mrk-term], [I, V],
   [#rref("MRK-39")], [@sec-mrk-proof], [D, I, V],
+  [#rref("MRK-9")], [@sec-mrk-key-use], [O, M],
   [#rref("MRK-40")], [@sec-mrk-schnorr], [D, I, V, O],
+  [#rref("MRK-10")], [@sec-mrk-key-classes], [I, V, O],
   [#rref("MRK-41")], [@sec-mrk-algorithms], [I, V],
+  [#rref("MRK-11")], [@sec-mrk-key-classes], [I, V, O],
   [#rref("MRK-42")], [@sec-mrk-instantiate], [I, V],
+  [#rref("MRK-12")], [@sec-mrk-key-use], [O],
   [#rref("MRK-43")], [@sec-mrk-create], [I],
+  [#rref("MRK-13")], [@sec-mrk-key-use], [O, M],
   [#rref("MRK-44")], [@sec-mrk-verify], [V],
+  [#rref("MRK-14")], [@sec-mrk-key-use], [O],
   [#rref("MRK-45")], [@sec-mrk-transformation], [I, V],
+  [#rref("MRK-15")], [@sec-mrk-sha], [I, V, O],
   [#rref("MRK-46")], [@sec-mrk-hashing], [I, V],
+  [#rref("MRK-16")], [@sec-mrk-sha], [I, V, O],
   [#rref("MRK-47")], [@sec-mrk-config], [I, V],
+  [#rref("MRK-17")], [@sec-mrk-sha], [I, V, O],
   [#rref("MRK-48")], [@sec-mrk-serialization], [I],
+  [#rref("MRK-18")], [@sec-mrk-sha], [I, V, O],
   [#rref("MRK-49")], [@sec-mrk-verification], [V],
+  [#rref("MRK-19")], [@sec-mrk-poseidon], [I, V, O],
   [#rref("MRK-50")], [@sec-mrk-opening], [O],
+  [#rref("MRK-20")], [@sec-mrk-poseidon], [I, V, O],
   [#rref("MRK-51")], [@sec-mrk-opening], [M],
+  [#rref("MRK-21")], [@sec-mrk-poseidon], [I, V, O],
   [#rref("MRK-52")], [@sec-mrk-opening], [O, M],
+  [#rref("MRK-22")], [@sec-mrk-poseidon], [I, V, O],
   [#rref("MRK-53")], [@sec-mrk-index], [I, V, O],
+  [#rref("MRK-23")], [@sec-mrk-schnorr], [I, V, O],
   [#rref("MRK-54")], [@sec-mrk-partial], [O],
+  [#rref("MRK-26")], [@sec-mrk-create], [I],
   [#rref("MRK-55")], [@sec-mrk-partial], [O, M],
+  [#rref("MRK-27")], [@sec-mrk-verify], [V],
   [#rref("MRK-56")], [@sec-mrk-partial], [O, M],
+  [#rref("MRK-28")], [@sec-mrk-transformation], [I, V],
   [#rref("MRK-57")], [@sec-mrk-members], [S],
+  [#rref("MRK-29")], [@sec-mrk-config], [I, V, O],
   [#rref("MRK-58")], [@sec-mrk-index], [I, V],
+  [#rref("MRK-30")], [@sec-mrk-config], [I, V, O],
+  [], [], [],
 )
-
 Table 12: the requirements and the classes that each binds.
+]
 
 = Appendix D: Revision history <sec-mrk-revisions>
 
 This section is non-normative.
 
-- 14 December 2026: rewrite of the draft of 10 October 2026 in the form of the W3C Data
-  Integrity cryptosuite specifications. New: the indexed member
-  `schnorr-poseidon2-merkle-indexed-2026` (provisional), a closed set of proof members with
-  the proof purpose `assertionMethod`, credential identity through the content value, and
-  the security table for a classical and a quantum adversary.
-- 14 December 2026, later: the indexed member takes the identifier
-  `schnorr-poseidon2-merkle-pos-2026` of the change under review. Its index key places
-  the comparison key of the object before the object's identity, the index tree salts
-  its leaves as the primary tree does, the signed message covers the issuer digest, the
-  issuance conditions of #rref("MRK-58") are new, and a range opening takes a selector
-  with an interval of one key class.
+*14 December 2026.* The draft of 10 October 2026 was rewritten in the form
+of the W3C Data Integrity cryptosuite specifications. This revision introduced
+the provisional indexed member as `schnorr-poseidon2-merkle-indexed-2026`,
+the closed set of proof members with purpose `assertionMethod`, credential
+identity by content value, and the table of security properties against
+classical and quantum adversaries.
+
+*14 December 2026, later.* The indexed member took the identifier
+`schnorr-poseidon2-merkle-pos-2026` of the change under review. Its index
+key places the object's comparison key before the object's identity. The two
+trees now derive leaf salts alike, and the signed message covers the issuer
+digest. This revision added #rref("MRK-58") and selectors with an interval
+of one key class for range openings.
+
+#set heading(numbering: none, supplement: auto)
 
 = References <sec-mrk-refs>
 
@@ -1849,14 +2311,18 @@ This section is non-normative.
 
 
 #references((
-  ("CID", [Jones, M. B.; Sporny, M. (eds). #emph[Controlled Identifiers v1.0]. W3C
+  ("CID", [Sporny, M.; Jones, M. B. (eds). #emph[Controlled Identifiers v1.0]. W3C
     Recommendation, 15 May 2025. https://www.w3.org/TR/2025/REC-cid-1.0-20250515/.]),
   ("FIPS180-4", [NIST. #emph[Secure Hash Standard (SHS)]. FIPS PUB 180-4, August 2015.]),
   ("FIPS204", [NIST. #emph[Module-Lattice-Based Digital Signature Standard]. FIPS 204,
     August 2024. https://csrc.nist.gov/pubs/fips/204/final.]),
   ("IEEE754", [IEEE. #emph[IEEE Standard for Floating-Point Arithmetic]. IEEE 754-2019.]),
-  ("MULTICODEC", [Multiformats. #emph[The multicodec table], as of 13 December 2026.
-    https://github.com/multiformats/multicodec/blob/master/table.csv.]),
+  ("JSON-LD11-API", [Kellogg, G.; Longley, D.; Champin, P.-A. (eds). #emph[JSON-LD 1.1
+    Processing Algorithms and API]. W3C Recommendation, 16 July 2020.
+    https://www.w3.org/TR/2020/REC-json-ld11-api-20200716/.]),
+  ("MULTICODEC", [Multiformats. #emph[The multicodec table], commit
+    `f1592100a4d1f93606b67c95bf69a222196349d7`, the table as of 13 December 2026.
+    #link("https://github.com/multiformats/multicodec/blob/f1592100a4d1f93606b67c95bf69a222196349d7/table.csv").]),
   ("NOIR", [Noir Language contributors. #emph[The Noir programming language], version
     1.0.0-beta.21, file `acvm-repo/bn254_blackbox_solver/src/poseidon2.rs` with
     `poseidon2_constants.rs`. https://github.com/noir-lang/noir/tree/v1.0.0-beta.21.]),
@@ -1875,9 +2341,11 @@ This section is non-normative.
   ("RFC2119", [Bradner, S. #emph[Key words for use in RFCs to Indicate Requirement Levels].
     RFC 2119, IETF, March 1997. https://www.rfc-editor.org/rfc/rfc2119.]),
   ("RFC8032", [Josefsson, S.; Liusvaara, I. #emph[Edwards-Curve Digital Signature Algorithm
-    (EdDSA)]. RFC 8032, IETF, January 2017. https://www.rfc-editor.org/rfc/rfc8032.]),
+    (EdDSA)]. RFC 8032, IRTF, January 2017. https://www.rfc-editor.org/rfc/rfc8032.]),
   ("RFC8174", [Leiba, B. #emph[Ambiguity of Uppercase vs Lowercase in RFC 2119 Key Words].
     RFC 8174, IETF, May 2017. https://www.rfc-editor.org/rfc/rfc8174.]),
+  ("RFC8785", [Rundgren, A.; Jordan, B.; Erdtman, S. #emph[JSON Canonicalization Scheme
+    (JCS)]. RFC 8785, Independent Submission, June 2020. https://www.rfc-editor.org/rfc/rfc8785.]),
   ("SPARQL12-QUERY", [Hartig, O.; Seaborne, A.; Taelman, R.; Williams, G.; Pellissier Tanon, T.
     (eds). #emph[SPARQL 1.2 Query Language]. W3C Working Draft, 8 October 2026.
     https://www.w3.org/TR/2026/WD-sparql12-query-20261008/.]),
@@ -1890,6 +2358,9 @@ This section is non-normative.
   ("VC-DI-EDDSA", [Sporny, M.; Bernstein, G.; Thibodeau Jr, T. (eds). #emph[Data Integrity
     EdDSA Cryptosuites v1.0]. W3C Recommendation, 15 May 2025.
     https://www.w3.org/TR/2025/REC-vc-di-eddsa-20250515/.]),
+  ("XML11", [Bray, T.; Paoli, J.; Sperberg-McQueen, C. M.; Maler, E.; Yergeau, F.;
+    Cowan, J. (eds). #emph[Extensible Markup Language (XML) 1.1 (Second Edition)]. W3C
+    Recommendation, 16 August 2006. https://www.w3.org/TR/2006/REC-xml11-20060816/.]),
   ("XMLSCHEMA11-2", [Peterson, D.; Gao, S.; Malhotra, A.; Sperberg-McQueen, C. M.;
     Thompson, H. (eds). #emph[W3C XML Schema Definition Language (XSD) 1.1 Part 2:
     Datatypes]. W3C Recommendation, 5 April 2012.
@@ -1902,16 +2373,18 @@ This section is non-normative.
 == Informative references <sec-mrk-refs-informative>
 
 #references((
-  ("BABYJUBJUB", [Whitehat, B.; Baylina, J.; Bellés, M. #emph[Baby Jubjub Elliptic Curve].
-    Ethereum Improvement Proposal 2494, 2020. https://eips.ethereum.org/EIPS/eip-2494.]),
+  ("BABYJUBJUB", [WhiteHat, B.; Bellés, M.; Baylina, J. #emph[Baby Jubjub Elliptic Curve].
+    ERC-2494, 2020. https://eips.ethereum.org/EIPS/eip-2494.]),
   ("BHT", [Brassard, G.; Høyer, P.; Tapp, A. #emph[Quantum cryptanalysis of hash and
     claw-free functions]. ACM SIGACT News 28(2), 1997.
     https://doi.org/10.1145/261342.261346.]),
   ("BRENDEL-ED25519", [Brendel, J.; Cremers, C.; Jackson, D.; Zhao, M. #emph[The Provable
-    Security of Ed25519: Theory and Practice]. IEEE Symposium on Security and Privacy,
-    2021. https://doi.org/10.1109/SP40001.2021.00042.]),
+    Security of Ed25519: Theory and Practice]. IEEE Symposium on Security and
+    Privacy, 2021. https://doi.org/10.1109/SP40001.2021.00042.]),
   ("GROVER", [Grover, L. K. #emph[A fast quantum mechanical algorithm for database search].
     STOC 1996. https://doi.org/10.1145/237814.237866.]),
+  ("JSON-LD11", [Kellogg, G.; Champin, P.-A.; Longley, D. (eds). #emph[JSON-LD 1.1].
+    W3C Recommendation, 16 July 2020. https://www.w3.org/TR/2020/REC-json-ld11-20200716/.]),
   ("RFC6962", [Laurie, B.; Langley, A.; Kasper, E. #emph[Certificate Transparency]. RFC
     6962, IETF, June 2013. https://www.rfc-editor.org/rfc/rfc6962.]),
   ("SHOR", [Shor, P. W. #emph[Polynomial-Time Algorithms for Prime Factorization and

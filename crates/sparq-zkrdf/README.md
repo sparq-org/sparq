@@ -5,6 +5,10 @@ This standalone, unpublished workspace member implements the view-based design o
 *Proving Soundness of SPARQL Query Results Using Selective Disclosure of RDF Datasets
 and Zero-Knowledge Proofs* (ESWC 2026).
 
+The [V5 evaluator](../../zk/sparql-evaluator/README.md#issuer-authenticated-rdf-model)
+uses the BBS byte API with accelerated pairings in its guest build. Its
+`bbs-2023` credential layout is distinct from zkRDF's term slots.
+
 ## 🚀 Quickstart
 
 ```sh
@@ -46,13 +50,16 @@ This **open-world** method accepts only positive ASK queries that evaluate to
 true. It refuses every SELECT, including `SELECT DISTINCT … LIMIT`. A holder
 can omit facts and credentials, so a refusal cannot establish absence.
 
-Each presentation contains one to four contributing credentials. The holder
-and verifier allow at most one per authorized issuer IRI, even when several
-keys belong to that issuer. Unused wallet entries do not count.
+The holder and verifier allow one to four contributing credentials, at most
+one per authorized issuer IRI across all keys. Unused wallet entries do not
+count. `prove` tries one credential per issuer in issuer IRI order, then by
+hash of the signed N-Triples. It presents the first combination that proves
+the ASK. More than `MAX_SELECTIONS` combinations yield `Error::SelectionLimit`.
+If no combination makes the ASK true, `prove` returns `Error::ResultNotProvable`,
+the specification's `RESULT_NOT_PROVABLE_ERROR`.
 
-Use one nonempty basic graph pattern with variable joins and optional conjunctive
-FILTERs comparing
-a variable with an integer or date constant using `<`, `<=`, `=`, `>=` or `>`.
+Use one nonempty basic graph pattern with variable joins. Optional conjunctive FILTERs
+compare a variable with an integer or date constant using `<`, `<=`, `=`, `>=` or `>`.
 Integers use canonical signed 64-bit decimal lexical forms. Dates use valid
 timezone-free `YYYY-MM-DD` in years 0001 through 9999, encoded as days from 1970-01-01.
 Each credential holds at most 256 statements. Evaluation sets an engine working

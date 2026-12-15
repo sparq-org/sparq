@@ -4,7 +4,7 @@ use compose::issuer::{Point, schnorr_verify, assert_on_curve, assert_in_prime_or
 use poseidon::poseidon2::Poseidon2;
 use crate::term::{TermCell, padding, same_term, open_term, recompute_key_for};
 use crate::suite_entry::{TermOpening, open_cell, BoundedTermOpening, open_bounded_cell, open_credential_quads, open_credential_bounded_quads, merge_mixed_rows, DigestQuadOpening, open_credential_digest_quads};
-use crate::suite::{credential_root, signed_message};
+use crate::suite::{credential_root_and_content, signed_message};
 use crate::suite_constants::{METADATA_DOMAIN, MULTIKEY_LENGTH, MULTIKEY_PREFIX_0, MULTIKEY_PREFIX_1, MULTIKEY_PREFIX_2, MULTIKEY_PREFIX_3, CLASS_STRING_PREFIX, DT_DATETIME, DT_STRING, CLASS_DATE_TIME};
 
 pub struct Timestamp { known: bool, millis: i64 }
@@ -68,13 +68,14 @@ pub fn metadata_digest(created: TermCell, key: TermCell, method: TermCell) -> Fi
 }
 
 pub struct OpenedCredential<let N: u32> {
-    quads: [[TermCell;4];N], count: u32, root: Field, message: Field,
+    quads: [[TermCell;4];N], count: u32, root: Field, content: Field, message: Field,
     created_at: TermCell, created: Timestamp, verification_key: TermCell, verification_method: TermCell,
 }
 impl<let N: u32> OpenedCredential<N> {
     pub fn quads(self) -> [[TermCell;4];N] { self.quads }
     pub fn count(self) -> u32 { self.count }
     pub fn root(self) -> Field { self.root }
+    pub(crate) fn content(self) -> Field { self.content }
     pub fn message(self) -> Field { self.message }
     pub fn created_at(self) -> TermCell { self.created_at }
     pub fn created(self) -> Timestamp { self.created }
@@ -82,26 +83,11 @@ impl<let N: u32> OpenedCredential<N> {
     pub fn verification_method(self) -> TermCell { self.verification_method }
     /// Complete singleton lookup over the authenticated table, never a supplied subset.
     pub fn property(self, subject: TermCell, predicate: TermCell) -> TermCell {
-        let mut value = padding(); let mut matches: u32 = 0;
-        for i in 0..N {
-            let row = self.quads[i];
-            if (i < self.count) & same_term(row[0], subject) & same_term(row[1], predicate) & (row[3].kind() == 0) {
-                value = row[2]; matches = matches + 1;
-            }
-        }
-        assert(matches <= 1, "property cardinality"); value
+        property(self.quads, self.count, subject, predicate)
     }
     /// The unique default-graph VerifiableCredential subject, or canonical absence.
     pub fn credential_subject(self) -> TermCell {
-        let mut value = padding(); let mut matches: u32 = 0;
-        for i in 0..N {
-            let row = self.quads[i];
-            if (i < self.count) & same_term(row[1], crate::term::iri_rdf_type())
-                & same_term(row[2], crate::term::iri_vc_type()) & (row[3].kind() == 0) {
-                value = row[0]; matches = matches + 1;
-            }
-        }
-        assert(matches <= 1, "credential subject cardinality"); value
+        credential_subject(self.quads, self.count)
     }
     pub fn valid_from(self) -> TermCell { self.property(self.credential_subject(), crate::term::iri_valid_from()) }
     pub fn valid_until(self) -> TermCell { self.property(self.credential_subject(), crate::term::iri_valid_until()) }
@@ -132,13 +118,13 @@ fn finish_opening<let N: u32, let C: u32>(quads: [[TermCell; 4]; N], salts: [Fie
             }
         }
     }
-    let root = credential_root(quads, salts, salt, count);
+    let (root, content) = credential_root_and_content(quads, salts, salt, count);
     assert(!created_at.bound() | (created_at.kind() == 3), "created must be a literal");
     let created = open_time(created_at, created_lexical);
     let key = multikey_cell(pk);
     assert(!method.bound() | (method.kind() == 1), "verification method must be an IRI");
     let message = signed_message(salt, count, root, configuration, metadata_digest(created_at, key, method));
-    OpenedCredential { quads, count, root, message, created_at, created, verification_key: key, verification_method: method }
+    OpenedCredential { quads, count, root, content, message, created_at, created, verification_key: key, verification_method: method }
 }
 
 pub fn open_credential_hidden<let N: u32, let L: u32, let C: u32, let V: u32>(
@@ -309,4 +295,27 @@ pub fn open_digest_credential_mixed_hidden<let N: u32, let S: u32, let K: u32, l
     let opened = open_digest_credential_mixed_revealed(raw_short, raw_long, long_index, salts, salt, count,
         configuration, created_raw, method_raw, pk, credential_index);
     authenticate_signature(opened, pk, r, s, e, e_k)
+}
+
+pub(crate) fn property<let N: u32>(quads: [[TermCell;4];N], count: u32, subject: TermCell, predicate: TermCell) -> TermCell {
+    let mut value = padding(); let mut matches: u32 = 0;
+    for i in 0..N {
+        let row = quads[i];
+        if (i < count) & same_term(row[0], subject) & same_term(row[1], predicate) & (row[3].kind() == 0) {
+            value = row[2]; matches = matches + 1;
+        }
+    }
+    assert(matches <= 1, "property cardinality"); value
+}
+
+pub(crate) fn credential_subject<let N: u32>(quads: [[TermCell;4];N], count: u32) -> TermCell {
+    let mut value = padding(); let mut matches: u32 = 0;
+    for i in 0..N {
+        let row = quads[i];
+        if (i < count) & same_term(row[1], crate::term::iri_rdf_type())
+            & same_term(row[2], crate::term::iri_vc_type()) & (row[3].kind() == 0) {
+            value = row[0]; matches = matches + 1;
+        }
+    }
+    assert(matches <= 1, "credential subject cardinality"); value
 }

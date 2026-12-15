@@ -38,7 +38,9 @@ retrieve remote contexts or resources.
   `https://sparq.jeswr.org/ns/vc-api#testOnly`.
 
 Issue options: `type`, `cryptosuite`, `proofPurpose`, `verificationMethod`,
-`created`, `domain`, `challenge`. Supported identifiers are `DataIntegrityProof`,
+`created`, `domain`, `challenge`. Supply `created` as a timestamp string with
+`Z` or a numeric timezone offset. Omit it to use the current UTC time.
+Supported identifiers are `DataIntegrityProof`,
 `eddsa-rdfc-2022`, and `assertionMethod`. Verify accepts those identifiers,
 `checks: ["proof"]`, `domain`, and `challenge`. Defaults select a proof check;
 current-time credential validity is outside this endpoint's scope. Presentation

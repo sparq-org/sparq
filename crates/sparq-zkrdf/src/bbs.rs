@@ -2,7 +2,7 @@
 //! The public byte interface uses the draft API identifier. The RDF profile
 //! uses the same core operations under a separate identifier (section 3.8).
 use crate::{Error, Result};
-use bls12_381_plus::{pairing, G1Projective as Point, G2Affine, G2Projective, Scalar};
+use bls12_381_plus::{G1Projective as Point, G2Affine, G2Projective, Scalar};
 use elliptic_curve::hash2curve::{ExpandMsg, ExpandMsgXmd, Expander};
 use ff::Field;
 use rand_core::OsRng;
@@ -73,9 +73,27 @@ impl PublicKey {
     }
 
     fn check(self, a: Point, b: Point) -> bool {
-        a != Point::IDENTITY
-            && b != Point::IDENTITY
-            && pairing(&a.into(), &self.0) == pairing(&b.into(), &G2Projective::GENERATOR.into())
+        if a == Point::IDENTITY || b == Point::IDENTITY {
+            return false;
+        }
+        #[cfg(not(target_os = "zkvm"))]
+        {
+            use bls12_381_plus::pairing;
+            pairing(&a.into(), &self.0) == pairing(&b.into(), &G2Projective::GENERATOR.into())
+        }
+        #[cfg(target_os = "zkvm")]
+        {
+            // Cross the backend boundary at the pairing equation only.
+            use bls12_381::{pairing, G1Affine, G2Affine};
+            let (Some(a), Some(b), Some(pk)) = (
+                Option::from(G1Affine::from_compressed(&a.to_compressed())),
+                Option::from(G1Affine::from_compressed(&b.to_compressed())),
+                Option::from(G2Affine::from_compressed(&self.to_bytes())),
+            ) else {
+                return false;
+            };
+            pairing(&a, &pk) == pairing(&b, &G2Affine::generator())
+        }
     }
 }
 

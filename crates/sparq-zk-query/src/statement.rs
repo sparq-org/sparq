@@ -55,8 +55,8 @@ impl RevealedSignature {
 /// Public message/key values admitted only after external signature verification.
 #[derive(Clone, Debug)]
 pub struct RevealedInputs {
-    messages: Vec<Word>,
-    keys: Vec<Word>,
+    pub(crate) messages: Vec<Word>,
+    pub(crate) keys: Vec<Word>,
 }
 impl RevealedInputs {
     pub fn verify(signatures: &[RevealedSignature]) -> Result<Self, Error> {
@@ -72,6 +72,9 @@ impl RevealedInputs {
             }
             let key = sparq_merkle_suite::metadata::key_cell(&signature.key)
                 .map_err(|e| Error::Invalid(e.to_string()))?;
+            // An exact repeat already suffices to refuse. Different messages
+            // can open the same content, so both circuits also check C5 on
+            // the private openings bound to these ordered public inputs.
             if messages.contains(&signature.message) {
                 return Err(Error::DuplicateCredential);
             }
@@ -221,9 +224,17 @@ pub struct Layout {
 impl Layout {
     pub fn new(plan: &Plan) -> Self {
         Self {
-            rows: plan.capacity().rows_per_table as usize,
+            rows: if plan.form() == ResultForm::Construct {
+                plan.graph_capacity()
+            } else {
+                plan.capacity().rows_per_table as usize
+            },
             credentials: plan.capacity().credentials as usize,
-            variables: plan.result_schema().abi_width(),
+            variables: if plan.form() == ResultForm::Construct {
+                3
+            } else {
+                plan.result_schema().abi_width()
+            },
             parameters: plan
                 .parameters()
                 .iter()
@@ -251,7 +262,9 @@ impl Layout {
                 "result",
                 match self.form {
                     ResultForm::Ask => Abi::Bool,
-                    ResultForm::Select => Abi::Table(self.rows, self.variables),
+                    ResultForm::Select | ResultForm::Construct => {
+                        Abi::Table(self.rows, self.variables)
+                    }
                 },
             ),
             ("statement_binding", Abi::Field),
@@ -449,6 +462,10 @@ impl Layout {
         words.extend(indices.into_iter().map(|i| number(u64::from(i))));
         match (&statement.result, plan.form()) {
             (ResultValue::Ask(value), ResultForm::Ask) => words.push(number(u64::from(*value))),
+            (ResultValue::Construct(rows), ResultForm::Construct) => {
+                crate::construct::check_rows(plan, rows)?;
+                self.append_table(&mut words, rows)?;
+            }
             (ResultValue::Select { variables, rows }, ResultForm::Select) => {
                 let expected: Vec<_> = plan
                     .result_schema()
@@ -468,28 +485,36 @@ impl Layout {
                 if rows.windows(2).any(|rs| row_key(&rs[0]) > row_key(&rs[1])) {
                     return Err(Error::Invalid("result order".into()));
                 }
-                for i in 0..self.rows {
-                    for j in 0..self.variables {
-                        let c = rows
-                            .get(i)
-                            .and_then(|r| r.get(j))
-                            .copied()
-                            .unwrap_or_default();
-                        c.validate()?;
-                        if c.scope != 0 {
-                            return Err(Error::Invalid("result-local blank node".into()));
-                        }
-                        if c.key_class != 0 || c.key != [0; 32] {
-                            return Err(Error::Invalid("released value metadata".into()));
-                        }
-                        words.extend(cell_words(c));
-                    }
-                }
-                words.push(number(rows.len() as u64));
+                self.append_table(&mut words, rows)?;
             }
             _ => return Err(Error::Invalid("result form".into())),
         }
         Ok(words)
+    }
+    fn append_table(
+        &self,
+        words: &mut Vec<Word>,
+        rows: &[crate::interp::Row],
+    ) -> Result<(), Error> {
+        for i in 0..self.rows {
+            for j in 0..self.variables {
+                let c = rows
+                    .get(i)
+                    .and_then(|r| r.get(j))
+                    .copied()
+                    .unwrap_or_default();
+                c.validate()?;
+                if c.scope != 0 {
+                    return Err(Error::Invalid("result-local blank node".into()));
+                }
+                if c.key_class != 0 || c.key != [0; 32] {
+                    return Err(Error::Invalid("released value metadata".into()));
+                }
+                words.extend(cell_words(c));
+            }
+        }
+        words.push(number(rows.len() as u64));
+        Ok(())
     }
     /// Check the locally compiled ABI against the declaration schema.
     pub fn audit_artifact(&self, artifact: &serde_json::Value) -> Result<(), Error> {
@@ -659,7 +684,10 @@ mod literal_tests {
 
     #[test]
     fn noir_issuer_vocabulary_matches_the_suite() {
-        use crate::{credential::{VERIFIED_ISSUER, VERIFIED_ISSUERS}, interp::EncodeTerm};
+        use crate::{
+            credential::{VERIFIED_ISSUER, VERIFIED_ISSUERS},
+            interp::EncodeTerm,
+        };
         let source = include_str!("../../../zk/noir-query/core/src/ops_core_suite.nr");
         for (iri, constant) in [
             (VERIFIED_ISSUER, "VERIFIED_ISSUER_ENCODING"),
@@ -674,7 +702,10 @@ mod literal_tests {
                 .split_once(';')
                 .unwrap()
                 .0;
-            assert_eq!(field(expected).unwrap(), field_from_hex_str_strict(literal).unwrap());
+            assert_eq!(
+                field(expected).unwrap(),
+                field_from_hex_str_strict(literal).unwrap()
+            );
         }
     }
 

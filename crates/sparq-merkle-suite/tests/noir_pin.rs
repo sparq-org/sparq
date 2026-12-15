@@ -1,6 +1,22 @@
 use sparq_merkle_suite::{key_class as k, poseidon as p, Fr};
 use sparq_zk::field::field_from_hex_str_strict;
 use std::collections::BTreeMap;
+
+#[test]
+fn content_domain_matches_the_shared_noir_digest() {
+    let source = include_str!("../../../zk/noir-query/core/src/credential_content.nr");
+    let value = source
+        .lines()
+        .find_map(|line| line.strip_prefix("global CONTENT_DOMAIN: Field = "))
+        .unwrap();
+    assert_eq!(
+        field_from_hex_str_strict(value.trim_end_matches(';')).unwrap(),
+        Fr::from(p::CONTENT_DOMAIN)
+    );
+    // One definition: the suite constants table does not carry another one.
+    assert!(!SOURCE.contains("CONTENT_DOMAIN"));
+}
+
 const SOURCE: &str = include_str!("../../../zk/noir-query/core/src/suite_constants.nr");
 #[test]
 fn every_noir_constant_equals_its_rust_source() {
@@ -232,9 +248,18 @@ fn noir_identity_vectors_equal_native() {
     use oxrdf::{BlankNode, Literal, NamedNode, Term};
     let vectors = include_str!("../../../zk/noir-query/core/src/term_identity_tests.nr");
     let terms = [
-        ("iri", Term::NamedNode(NamedNode::new_unchecked("urn:identity"))),
-        ("blank", Term::BlankNode(BlankNode::new_unchecked("urn:identity"))),
-        ("plain", Term::Literal(Literal::new_simple_literal("example"))),
+        (
+            "iri",
+            Term::NamedNode(NamedNode::new_unchecked("urn:identity")),
+        ),
+        (
+            "blank",
+            Term::BlankNode(BlankNode::new_unchecked("urn:identity")),
+        ),
+        (
+            "plain",
+            Term::Literal(Literal::new_simple_literal("example")),
+        ),
         (
             "typed",
             Term::Literal(Literal::new_typed_literal(
@@ -261,6 +286,10 @@ fn noir_identity_vectors_equal_native() {
             .split_once(')')
             .unwrap()
             .0;
-        assert_eq!(field_from_hex_str_strict(literal).unwrap(), native, "{name}");
+        assert_eq!(
+            field_from_hex_str_strict(literal).unwrap(),
+            native,
+            "{name}"
+        );
     }
 }
