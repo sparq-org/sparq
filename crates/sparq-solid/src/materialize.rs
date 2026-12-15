@@ -437,7 +437,7 @@ const EXCEPT_MATCHER: &str = "https://sparq.dev/ns/auth#exceptMatcher";
 /// `provUndecided` marks a provenance matcher instance whose resource has no recorded
 /// creator/owner: the session layer reads it as the third truth value (an allow that needs
 /// the exception decided does not apply, a deny that needs it does).
-const MATCHER_FACTS: [&str; 4] = [
+pub(crate) const MATCHER_FACTS: [&str; 4] = [
     "https://sparq.dev/ns/solidx#acceptsAgentP",
     "https://sparq.dev/ns/solidx#acceptsClientP",
     "https://sparq.dev/ns/solidx#acceptsIssuerP",
