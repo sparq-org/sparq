@@ -98,7 +98,7 @@ pub static __enclave_config: ImageEnclaveConfig64 = ImageEnclaveConfig64 {
 };
 
 /// Domain tag of `sparq_vcq_tee::statement_digest`.
-const STATEMENT_DOMAIN: &[u8] = b"sparq:vcq:tee-attestation:statement:v1\0";
+const STATEMENT_DOMAIN: &[u8] = b"sparq:vcq:tee-attestation:journal:v1\0";
 /// `sparq_vcq_tee::protocol::MAX_MESSAGE_BYTES`.
 const MAX_INPUT: u64 = 1 << 20;
 const MAX_REQUEST: u64 = 8 << 20;

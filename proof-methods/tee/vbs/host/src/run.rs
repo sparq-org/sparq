@@ -178,7 +178,7 @@ fn attest_once() -> Result<serde_json::Value, String> {
     let digest: [u8; 32] = {
         use sha2::Digest;
         let mut h = sha2::Sha256::new();
-        h.update(b"sparq:vcq:tee-attestation:statement:v1\0");
+        h.update(sparq_vcq_tee::STATEMENT_DIGEST_TAG);
         h.update(statement);
         h.finalize().into()
     };

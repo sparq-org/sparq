@@ -129,7 +129,7 @@ pub extern "system" fn DllMain(
 }
 
 /// Domain tag of `sparq_vcq_tee::statement_digest`.
-const STATEMENT_DOMAIN: &[u8] = b"sparq:vcq:tee-attestation:statement:v1\0";
+const STATEMENT_DOMAIN: &[u8] = b"sparq:vcq:tee-attestation:journal:v1\0";
 const MAX_STATEMENT: u64 = 1 << 20;
 const MAX_REQUEST: u64 = 8 << 20;
 /// ENCLAVE_REPORT_DATA_LENGTH

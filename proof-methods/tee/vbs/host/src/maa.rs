@@ -30,7 +30,7 @@ use crate::tpm::{self, Tpm};
 
 pub const API_VERSION: &str = "2022-08-01";
 /// `rp_id` sent in every request.
-pub const RP_ID: &str = "urn:sparq:vcq:method:tee-attestation";
+pub const RP_ID: &str = sparq_vcq_tee::METHOD_ID;
 
 /// Per-attestation timings, in milliseconds.
 #[derive(Default, Clone, Debug)]
