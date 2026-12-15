@@ -11,24 +11,14 @@
 
 use sparq_core::Graph;
 use sparq_solid::PodStore;
-use std::time::Instant;
+#[path = "support/mod.rs"]
+mod support;
+use support::{report, time};
 
 const ACL: &str = "http://www.w3.org/ns/auth/acl#";
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const TITLE: &str = "https://ex.dev/ns#title";
 const COMMENT: &str = "http://www.w3.org/2000/01/rdf-schema#comment";
-
-fn report(label: &str, mut ms: Vec<f64>) {
-    ms.sort_by(f64::total_cmp);
-    let q = |p: f64| ms[((ms.len() - 1) as f64 * p).round() as usize];
-    println!(
-        "{label:28} n={:4}  median {:9.4} ms  p10 {:9.4}  p90 {:9.4}",
-        ms.len(),
-        q(0.5),
-        q(0.1),
-        q(0.9)
-    );
-}
 
 /// The root `.acl` of pod `p`, as N-Triples, with a comment that varies per write.
 fn root_acl(p: usize, note: usize) -> String {
@@ -77,11 +67,11 @@ fn main() {
         (vec![], vec![], vec![], vec![], vec![]);
     for i in 1..=runs {
         let acl = root_acl(0, i);
-        let t = Instant::now();
-        store
-            .put_acl("https://p0.ex/.acl", &acl, "ntriples")
-            .expect("put_acl");
-        put.push(t.elapsed().as_secs_f64() * 1e3);
+        put.push(time(|| {
+            store
+                .put_acl("https://p0.ex/.acl", &acl, "ntriples")
+                .expect("put_acl");
+        }));
         // The rebuild this `put_acl` ran, origin-scoped index diff included.
         let s = store.last_rebuild().expect("put_acl rebuilt the view");
         assemble.push(s.assemble_millis);

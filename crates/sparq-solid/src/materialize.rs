@@ -347,6 +347,10 @@ std::thread_local! {
     pub(crate) static STRATUM_DELAY: std::cell::Cell<std::time::Duration> = const {
         std::cell::Cell::new(std::time::Duration::ZERO)
     };
+    /// Slept by a [`crate::PodStore`] rebuild's resource enumeration.
+    pub(crate) static ENUMERATE_DELAY: std::cell::Cell<std::time::Duration> = const {
+        std::cell::Cell::new(std::time::Duration::ZERO)
+    };
 }
 
 /// An authorization refusal of kind `kind` carrying `detail`: the same
@@ -482,11 +486,23 @@ pub struct MaterializeStats {
 }
 
 impl MaterializeStats {
-    /// Charge `millis` of work done before the materialization to its assembly phase,
-    /// keeping `millis` the sum of the phases.
+    /// Record the three materialization phases, with `millis` their sum.
+    fn set_phases(&mut self, assemble: f64, reason: f64, install: f64) {
+        (
+            self.assemble_millis,
+            self.reason_millis,
+            self.install_millis,
+        ) = (assemble, reason, install);
+        self.millis = assemble + reason + install;
+    }
+
+    /// Charge `millis` of work done before the materialization to its assembly phase.
     pub(crate) fn add_assembly(&mut self, millis: f64) {
-        self.assemble_millis += millis;
-        self.millis = self.assemble_millis + self.reason_millis + self.install_millis;
+        self.set_phases(
+            self.assemble_millis + millis,
+            self.reason_millis,
+            self.install_millis,
+        );
     }
 }
 
@@ -587,11 +603,8 @@ fn materialize_wac_rules<'rules>(
     let closure = auth_eval(&mut dict, &facts, rules, limits, &mut work)?;
     let reason_millis = clock.lap();
     let mut stats = install_auth_view(graph, &dict, &closure, deadline)?;
-    stats.install_millis = clock.lap();
+    stats.set_phases(assemble_millis, reason_millis, clock.lap());
     stats.strata_facts = vec![closure.len()];
-    stats.assemble_millis = assemble_millis;
-    stats.reason_millis = reason_millis;
-    stats.millis = assemble_millis + reason_millis + stats.install_millis;
     Ok(stats)
 }
 
@@ -756,11 +769,8 @@ pub(crate) fn materialize_acp_with_deadline(
     let reason_millis = clock.lap();
 
     let mut stats = install_auth_view(graph, &dict, &closure, deadline)?;
-    stats.install_millis = clock.lap();
+    stats.set_phases(assemble_millis, reason_millis, clock.lap());
     stats.strata_facts = strata_facts;
-    stats.assemble_millis = assemble_millis;
-    stats.reason_millis = reason_millis;
-    stats.millis = assemble_millis + reason_millis + stats.install_millis;
     Ok(stats)
 }
 
@@ -1240,23 +1250,43 @@ mod tests {
 
     /// `millis` is the sum of the three phases, and only a `PodStore` method times an index
     /// rebuild.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn the_phase_timings_add_up() {
         for acp in [false, true] {
-            let nq = if acp { crate::acp_fixture() } else { crate::wac_fixture() };
+            let nq = if acp {
+                crate::acp_fixture()
+            } else {
+                crate::wac_fixture()
+            };
             let mut graph = Graph::load_dataset(&nq, "nquads").expect("fixture loads");
-            let s = if acp { materialize_acp(&mut graph) } else { materialize_wac(&mut graph) }
-                .expect("materializes");
-            assert_eq!(s.millis, s.assemble_millis + s.reason_millis + s.install_millis);
+            let s = if acp {
+                materialize_acp(&mut graph)
+            } else {
+                materialize_wac(&mut graph)
+            }
+            .expect("materializes");
+            assert_eq!(
+                s.millis,
+                s.assemble_millis + s.reason_millis + s.install_millis
+            );
             assert!(s.reason_millis > 0.0 && s.index_millis == 0.0, "{s:?}");
             let mut store = crate::PodStore::new(graph);
             assert!(store.last_rebuild().is_none());
-            let s = if acp { store.materialize_acp() } else { store.materialize_wac() }
-                .expect("materializes");
+            let s = if acp {
+                store.materialize_acp()
+            } else {
+                store.materialize_wac()
+            }
+            .expect("materializes");
             assert!(s.index_millis > 0.0, "{s:?}");
             assert_eq!(store.last_rebuild().map(|l| l.millis), Some(s.millis));
             // An access-control write records the rebuild it ran.
-            let doc = if acp { "https://pod.ex/x.acr" } else { "https://pod.ex/x.acl" };
+            let doc = if acp {
+                "https://pod.ex/x.acr"
+            } else {
+                "https://pod.ex/x.acl"
+            };
             let triple = format!("<{doc}#r> <urn:b> <urn:c> .");
             if acp {
                 store.put_acl_acp(doc, &triple, "ntriples")
@@ -1265,7 +1295,63 @@ mod tests {
             }
             .expect("writes");
             let after = store.last_rebuild().expect("recorded");
-            assert!(after.millis != s.millis && after.index_millis > 0.0, "{after:?}");
+            assert!(
+                after.millis != s.millis && after.index_millis > 0.0,
+                "{after:?}"
+            );
+        }
+    }
+
+    /// A `PodStore` rebuild charges each phase where it runs: the resource enumeration before
+    /// the materialization to assembly, the strata to reasoning, and none of the
+    /// materialization to the index.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_store_rebuild_charges_each_phase_where_it_runs() {
+        use std::time::Duration;
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ENUMERATE_DELAY.with(|d| d.set(Duration::ZERO));
+                STRATUM_DELAY.with(|d| d.set(Duration::ZERO));
+            }
+        }
+        let _reset = Reset;
+        const DELAY: Duration = Duration::from_millis(250);
+        let delay = DELAY.as_secs_f64() * 1e3;
+        for acp in [false, true] {
+            let nq = if acp {
+                crate::acp_fixture()
+            } else {
+                crate::wac_fixture()
+            };
+            let mut store =
+                crate::PodStore::new(Graph::load_dataset(&nq, "nquads").expect("fixture loads"));
+            let mut rebuild = |enumerate: Duration, stratum: Duration| {
+                ENUMERATE_DELAY.with(|d| d.set(enumerate));
+                STRATUM_DELAY.with(|d| d.set(stratum));
+                if acp {
+                    store.materialize_acp()
+                } else {
+                    store.materialize_wac()
+                }
+                .expect("materializes")
+            };
+            let s = rebuild(DELAY, Duration::ZERO);
+            assert!(
+                s.assemble_millis >= delay,
+                "enumeration not in assembly: {s:?}"
+            );
+            assert_eq!(
+                s.millis,
+                s.assemble_millis + s.reason_millis + s.install_millis
+            );
+            let s = rebuild(Duration::ZERO, DELAY);
+            assert!(s.reason_millis >= delay, "{s:?}");
+            assert!(
+                s.index_millis < delay,
+                "materialization counted as index: {s:?}"
+            );
         }
     }
 

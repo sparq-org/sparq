@@ -300,7 +300,7 @@ pub struct PodStore {
     /// The auth view was dropped (see [`PodStore::drop_auth_view`]) and no static
     /// materialization has succeeded since: no other grant source may install grants.
     view_dropped: bool,
-    /// The timings of the last successful auth-view rebuild, whatever triggered it.
+    /// The timings of the last successful WAC or ACP rebuild, whatever triggered it.
     last_rebuild: Option<MaterializeStats>,
     /// The ODRL policies evaluated per request (issue #6743). Applied on top of the
     /// cached static view, so attaching or detaching needs no cache invalidation.
@@ -626,9 +626,10 @@ impl PodStore {
         self.materialize_wac_scoped(ReindexScope::Full)
     }
 
-    /// The timings of the last successful auth-view rebuild, including one an access-control
-    /// write ([`PodStore::put_acl`], [`PodStore::delete_acl`]) or an update to an
-    /// access-control or group document ran. `None` before the first.
+    /// The timings of the last successful WAC or ACP rebuild of the auth view, including one
+    /// an access-control write ([`PodStore::put_acl`], [`PodStore::delete_acl`]) or an update
+    /// to an access-control or group document ran. `None` before the first. A grant installed
+    /// on top of the view (a bridged ODRL or trust grant) is not a rebuild and records none.
     pub fn last_rebuild(&self) -> Option<&MaterializeStats> {
         self.last_rebuild.as_ref()
     }
@@ -957,6 +958,8 @@ impl PodStore {
         &self,
         deadline: budget::MaterializeDeadline,
     ) -> Result<FxHashSet<String>, String> {
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        materialize::ENUMERATE_DELAY.with(|delay| std::thread::sleep(delay.get()));
         loader::resources(
             &self.graph,
             &mut budget::AuthLedger::with_deadline(self.auth_budget, deadline),
