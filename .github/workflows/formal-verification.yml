@@ -145,7 +145,7 @@ jobs:
         with:
           toolchain: nightly-2026-06-11
       - name: Cache cargo + target
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           # Distinct from kani.yml's `kani-<crate>` keys so a dispatch on a branch never
           # poisons that lane's warm cache.

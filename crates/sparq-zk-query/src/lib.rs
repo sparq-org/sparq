@@ -4,6 +4,7 @@ pub mod answer;
 pub mod capacity;
 pub mod closed_arith;
 pub mod codegen;
+mod construct;
 pub mod credential;
 mod credential_content;
 pub mod credential_graphs;

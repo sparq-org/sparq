@@ -105,6 +105,17 @@ export const SPECS: Spec[] = [
       "A zero-knowledge proof method that evaluates the query inside a RISC-V zkVM guest over Data Integrity or Merkle-root credentials; configurable by credential suite and receipt kind, with a security table per configuration against a classical and a quantum adversary.",
   },
   {
+    slug: "zksparql-tee-method",
+    source: "zksparql-tee-method.typ",
+    title: "Trusted Execution Proof Method for SPARQL Query Answers",
+    shortName: "zksparql-tee-method",
+    status: "unofficial",
+    date: "2026-12-14",
+    editors: "Jesse Wright · the sparq project",
+    blurb:
+      "A proof method in which a measured program evaluates the query inside a trusted execution environment and the platform signs an attestation document that binds the statement; runs the zkVM method's relation natively, with AWS Nitro Enclaves as its registered platform, and states what the verifier trusts and its security against a classical and a quantum adversary.",
+  },
+  {
     slug: "zksparql-zkrdf-method",
     source: "zksparql-zkrdf-method.typ",
     title: "zkRDF Proof Method for SPARQL Query Answers",

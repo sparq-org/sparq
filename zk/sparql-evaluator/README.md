@@ -21,7 +21,8 @@ guest executions of the accepted V5 image; `scripts/authenticated_rdf_coverage.p
 regenerates it from the `host/examples/paper_sweep.rs` executor records.
 V2 native and actual-guest test definitions are listed in the linked V2 reference.
 The separate [V3 graph-result API](../../skills/zk-query-proofs/references/graph-results-v3.md)
-adds bounded blank-node/graph results; its guest/receipt evidence is separate.
+adds bounded blank-node and graph results. Graph answers use RDFC-1.0 Appendix A
+for both blank-node hashing and N-Triples output. Guest and receipt evidence is separate.
 
 `ProofContract::SelectedSupport` describes the existing Noir answer-support API.
 The evaluator rejects it: this guest implements `ExactDataset` only. Exactness
@@ -384,14 +385,26 @@ key. Set `Policy.cryptosuite` for the entire dataset. `AuthorizedKey.public_key`
 now takes a byte vector. Supply exactly 32 Ed25519 bytes for `eddsa-rdfc-2022`
 or `eddsa-sha256-merkle-2026`, or a compressed 33-byte SEC1 P-256 point for
 `ecdsa-rdfc-2019` (prefix `02` or `03`). This suite requires hidden mode and a raw 64-byte
-signature. Both RDFC suites use Appendix A for blank-node hashing and signature
+signature. For the [draft](https://www.w3.org/TR/2026/WD-vc-di-quantum-resistant-20260616/)
+`mldsa44-rdfc-2024`, set `Cryptosuite::Mldsa44Rdfc2024`, pin the 1312 public key
+bytes without the Multikey prefix and supply the 2420 signature bytes in
+hidden mode. The guest verifies pure ML-DSA-44 over the SHA-256 digest pair.
+The journal carries the suite name and `bind_journal` compares it with the
+expected policy. Rebuild and independently approve the image for this journal
+format. The proof is a succinct STARK with no wrapper. All RDFC suites use Appendix A for blank-node hashing and signature
 input. Reissue signatures made with unescaped U+FFFE or U+FFFF in literals.
 The V5 commitment and query mapping retain their original encoding.
 The issuer must match the method's table entry. All proof configuration triples
 must share one blank node as subject. Credential graphs may not use the reserved
 predicate `https://w3id.org/sparq/vcq#verifiedIssuer`.
-The model internally builds the V3 default-graph union, scoping blank nodes per
-credential. `VerifierAgreed` and `HolderDeclared` authority bind distinct
+
+The default mapping builds a V3 default-graph union with scoped blank nodes.
+For the low-level Solid profile, use `Mapping::VerifiedIssuerGraphs`. It
+assigns each sorted credential its own named graph. After checking the input
+documents, the guest writes issuer links using the reserved predicate in
+`https://w3id.org/sparq/vcq#verifiedIssuers`. The default graph is then empty.
+The mapping is part of the policy digest.
+`VerifierAgreed` and `HolderDeclared` authority bind distinct
 authenticated provenance values. It makes no credential status, holder binding or
 wallet-completeness claim. See the
 [native model reference](../../skills/zk-query-proofs/references/authenticated-rdf-model.md).
@@ -400,17 +413,15 @@ zkp-14.5 adds source for a separately pinned V5 guest
 (`methods/guest-authrdf`, methods feature `authenticated-rdf`, off by default).
 The host feature `authenticated-rdf` (off by default) adds a low-level API:
 `authenticated_rdf::{prove_with_artifact, verify_with_artifact}` against an
-independently accepted V5 guest. The host refuses `GRAPH` in authenticated RDF
-requests, including within subqueries and EXISTS. The API also exposes
+independently accepted V5 guest. The host refuses `GRAPH` with the default mapping, including within subqueries and EXISTS. The API also exposes
 `embedded_authrdf_artifact()`,
 `embedded_authrdf_pin()` and the `export_authrdf_guest` example. The exact V1–V3
 guest keeps its flags, target, manifest, lock and constants. At source
 `42d13fed` its bytes and image ID were the same with the feature off and on;
 a same-absolute-path control also found them unchanged from `8322a6ff`, while an
 earlier differing-path comparison failed, so arbitrary-path reproducibility is
-not established. All credential authentication runs inside the V5 guest. Its
-`methods/guest-authrdf/Cargo.lock` is committed from an independently reviewed
-real Cargo resolution. An independently audited scoped gate at `42d13fed`
+not established. Hidden mode authenticates credentials inside the V5 guest. The guest uses
+its own `methods/guest-authrdf/Cargo.lock`. An independently audited scoped gate at `42d13fed`
 passed the native host and job-parsing tests, a feature Clippy pass and direct
 guest execution, which observed each guest rejecting the other's input and
 created no receipt. The one low-level genuine job attempted there timed out
@@ -418,9 +429,12 @@ before completing a proof; the only genuine V5 receipt, for one case, came later
 through the vcq adapter (see below). The dependency, SBOM
 and exact-evaluator campaign gates register its workspace and
 lock and fail closed without that lock; no completed campaign run with the V5
-steps is recorded, and the campaign creates no V5 receipt. The ignored
-genuine-proof driver `host/tests/authenticated_rdf_genuine.rs` proves only the
-case IDs its versioned test job declares (one to six of six defined cases,
+steps is recorded, and the campaign creates no V5 receipt. The direct ML-DSA-44
+test in `host/tests/actual_authenticated_rdf.rs` runs the Solid insurance query
+and checks guest rejection of altered credentials. The ignored
+`mldsa44_solid_succinct_receipt` test lives in `host/tests/authenticated_rdf_genuine.rs`.
+The separate archive driver in that file proves only the case IDs its
+versioned test job declares (one to six of six defined cases,
 validated before any proof), so a bounded job can prove a subset and a later
 job the remainder. The research registry lists it as
 `method:risc0-authenticated-rdf` version 5, with `adapter_available: false`
@@ -442,17 +456,16 @@ Use `open.verify_with_artifact(&answer, &disclosed, &mut nonces, &guest, accept)
 After checking the receipt, table and signatures the verifier calls `accept`
 with each used entry in journal order. Only acceptance consumes the original
 nonce. Every issuer key is public. Trust-list references are unsupported.
-The separate VCQ adapter below accepts only listed Ed25519 RDFC keys.
+The separate VCQ adapter accepts listed Ed25519 or ML-DSA-44 RDFC keys.
 Regenerate its descriptors after upgrading. Its parameter digest includes
-the V5 witness size bound, which now accounts for the key length and the
-extra byte of a compressed P-256 point.
+the V5 witness size bound, which includes the ML-DSA-44 key and signature sizes.
 
 ## Local answer comparison
 
 The `answer_receipt` example behind `authenticated-rdf` connects this host to
 [the shared answer interface](../../proof-methods/answers/README.md) through
 local standard input and output. It requires an independently approved image ID
-and uses `RISC0_SERVER_PATH` for proving. The V5 guest has a new image ID.
+and uses `RISC0_SERVER_PATH` for proving.
 With the pinned toolchain, export to a fresh directory from the repository root.
 
 ```sh
@@ -460,8 +473,14 @@ RISC0_BUILD_LOCKED=1 cargo run --locked --manifest-path zk/sparql-evaluator/Carg
 ```
 
 Check `pin.json` against your approved build before configuring the helper.
-The shared P-256 verifier in `crates/sparq-vc/src/ecdsa.rs` is a guest input.
-The [demo pin](fixtures/answers-authrdf-pin.json) is a local fixture. Earlier evidence covers only its recorded image.
+Both the exact and V5 guests compile the CONSTRUCT graph encoder in
+`model/src/v3/result.rs`. Its Appendix A literal escaping changes both images.
+V5 also compiles the shared P-256 and ML-DSA-44 verifiers in
+`crates/sparq-vc/src/{ecdsa,mldsa}.rs`.
+Refresh the answer demo's [local V5 fixture](fixtures/answers-authrdf-pin.json)
+by copying the exported V5 `pin.json` verbatim and run the `answer_receipt`
+example tests. Each earlier receipt and execution record covers only the
+image identified in that record.
 This comparison is research grade and externally unaudited.
 
 ## vcq adapter for authenticated RDF (V5)
@@ -480,7 +499,7 @@ invalid policy is rejected.
 
 The six tuples are bag SELECT, boolean ASK and CONSTRUCT graphs, each under
 holder-declared or verifier-agreed authority. Source evidence is
-`IssuerAuthenticated` with the bounded canonical RDF `eddsa-rdfc-2022` suite
+`IssuerAuthenticated` with the bounded canonical RDF `eddsa-rdfc-2022` or `mldsa44-rdfc-2024` suite
 profile, assembly is `UnionDefaultGraph`, status is `NotRequested`, and the
 holder is bearer only. The adapter rejects every other source evidence, suite,
 mapping, linking profile, stronger status or holder policy, named-graph or

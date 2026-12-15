@@ -535,6 +535,7 @@ async fn malformed_requests_and_unsupported_options() {
         json!({"type":"unknown"}),
         json!({"proofPurpose":"authentication"}),
         json!({"created":"2023-02-29T00:00:00Z"}),
+        json!({"created":"2023-02-24T23:36:38"}),
         json!({"verificationMethod":"did:key:other"}),
         json!({"unknown":true}),
         json!({"domain":5}),

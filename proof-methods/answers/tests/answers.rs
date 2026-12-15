@@ -69,6 +69,23 @@ fn lender_and_positive_query() {
 }
 
 #[test]
+fn circuit_refuses_graph_answers_before_compilation() {
+    let dir = tempfile::tempdir().unwrap();
+    let compiler = sparq_zk_query::method::Compiler::new(dir.path(), dir.path()).unwrap();
+    let query = "CONSTRUCT { ?s <urn:p> ?o } WHERE { ?s <urn:p> ?o }";
+    for mode in [SignatureMode::Hidden, SignatureMode::Revealed] {
+        assert!(matches!(
+            Circuit::prepare(&compiler, query, BOUNDS, mode),
+            Err(Rejection::UnsupportedQuery)
+        ));
+        assert!(matches!(
+            Circuit::prepare_ecdsa(&compiler, query, BOUNDS, mode, BYTES),
+            Err(Rejection::UnsupportedQuery)
+        ));
+    }
+}
+
+#[test]
 #[ignore = "requires the pinned native Noir compiler, backend and CRS"]
 fn native_circuit_comparison() {
     let dir = tempfile::tempdir().unwrap();
@@ -440,6 +457,7 @@ fn disclosed_credentials_require_issuer_signature_and_matching_result() {
     for method in [
         FullDisclosure,
         FullDisclosureEcdsa,
+        FullDisclosureMlDsa44,
         SelectiveDisclosure,
         SelectiveDisclosureBbs,
     ] {
@@ -1023,6 +1041,48 @@ fn both_p256_request_variants_require_valid_compressed_multikeys() {
 }
 
 #[test]
+fn mldsa44_disclosure_and_replay_share_the_issuer_policy() {
+    let (mut wallet, keys) = bank();
+    let vm = ZkVm::development().with_suite(VmSuite::Mldsa44Rdfc2024);
+    let methods: [&dyn ProofMethod; 2] = [&FullDisclosureMlDsa44, &vm];
+    let mut req = request(POSITIVE, &keys, &methods);
+    let mut opts = options();
+    opts.salt = Some([22; 32]);
+    let full = prove(&FullDisclosureMlDsa44, &req, &wallet, &opts).unwrap();
+    assert_eq!(full.suite, "mldsa44-rdfc-2024");
+    req.commitment = Some(full.commitment);
+    let mut wrong = req.clone();
+    wrong.keys.retain(|k| !matches!(k.key, Key::MlDsa44(_)));
+    let mut wrong_issuer = req.clone();
+    wrong_issuer
+        .keys
+        .iter_mut()
+        .find(|k| matches!(k.key, Key::MlDsa44(_)))
+        .unwrap()
+        .issuer = "urn:other".into();
+    for method in methods {
+        let p = prove(method, &req, &wallet, &opts).unwrap();
+        assert_eq!(p.commitment, full.commitment);
+        assert_eq!(
+            verify(method, &req, &p.encode(), &verifier(&Store::default()))
+                .unwrap()
+                .result,
+            Answer::Ask(true)
+        );
+        for other in [&wrong, &wrong_issuer] {
+            assert!(prove(method, other, &wallet, &opts).is_err());
+        }
+    }
+    wallet.mldsa44[0].signature[999] ^= 1;
+    for method in methods {
+        assert_eq!(
+            prove(method, &req, &wallet, &opts),
+            Err(Rejection::Credential)
+        );
+    }
+}
+
+#[test]
 fn selective_identity_follows_the_base_proof_across_views() {
     let signing = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
     let keys = [IssuerKey {
@@ -1166,15 +1226,20 @@ fn selective_disclosure_bounds_documents_and_proof_configurations() {
 #[test]
 fn result_kind_is_pinned_and_returned_by_the_verifier() {
     let (wallet, keys) = bank();
-    let vm = ZkVm::development();
-    for (method, expected) in [
+    let replay = VM_SUITES.map(|suite| ZkVm::development().with_suite(suite));
+    let methods = [
         (&FullDisclosure as &dyn ProofMethod, ResultKind::Exact),
         (&FullDisclosureEcdsa, ResultKind::Exact),
-        (&vm, ResultKind::Exact),
+        (&FullDisclosureMlDsa44, ResultKind::Exact),
         (&SelectiveDisclosure, ResultKind::Contained),
         (&SelectiveDisclosureBbs, ResultKind::Contained),
         (&ZkRdf, ResultKind::Contained),
-    ] {
+    ];
+    for (method, expected) in methods.into_iter().chain(
+        replay
+            .iter()
+            .map(|vm| (vm as &dyn ProofMethod, ResultKind::Exact)),
+    ) {
         let req = request(POSITIVE, &keys, &[method]);
         let p = prove(method, &req, &wallet, &options()).unwrap();
         let store = Store::default();

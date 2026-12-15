@@ -160,7 +160,7 @@ def derive_supplier($author):
     # The detached proof-methods workspace: its two members and their binary
     # targets, by exact path and name.
     elif (($ref | test("^path\\+file://.*/proof-methods/(disclosed|tee)#"))
-          and (.name | test("^sparq[-_]vcq[-_](disclosed|tee([-_](enclave|holder))?)$"))) then
+          and (.name | test("^sparq[-_]vcq[-_](disclosed|tee([-_](enclave|holder|cs))?)$"))) then
       {name: "Jesse Wright", url: ["https://github.com/sparq-org/sparq"]}
     elif ($ref | test("^path\\+file://.*/vendor/")) then
       # vendored [patch.crates-io] upstream crate -> crates.io is the supplier-of-record

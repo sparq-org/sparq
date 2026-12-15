@@ -76,6 +76,7 @@ impl<'a> Circuit<'a> {
         mode: SignatureMode,
         profile: OpeningProfile,
     ) -> Outcome<Self> {
+        query::parse(query)?;
         let prepared = compiler
             .prepare_with_opening_profile(query, bounds, None, profile)
             .map_err(refusal)?;
@@ -97,6 +98,7 @@ impl<'a> Circuit<'a> {
             return Err(Rejection::Pin);
         }
         let (form, contract) = match self.form {
+            ResultForm::Construct => return Err(Rejection::UnsupportedQuery),
             ResultForm::Select => (QueryForm::Select, ResultContract::SelectSequence),
             ResultForm::Ask => (QueryForm::Ask, ResultContract::AskBoolean),
         };
@@ -332,6 +334,7 @@ impl ProofMethod for Circuit<'_> {
             (p.result, p.input_commitment, frame)
         };
         let result = match result {
+            NativeAnswer::Construct { .. } => return Err(Rejection::ResultForm),
             NativeAnswer::Ask(v) => Answer::Ask(v),
             NativeAnswer::Select { variables, rows } => Answer::Select {
                 variables,

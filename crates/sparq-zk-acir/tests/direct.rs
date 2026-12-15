@@ -27,6 +27,14 @@ fn witness_is_independent_of_program_and_checks_four_controls() {
 }
 
 #[test]
+fn construct_remains_outside_the_direct_backend() {
+    let mut example = catalogue("bgp");
+    example["query"] = "CONSTRUCT WHERE { ?s ?p ?o }".into();
+    let plan = fixture::plan(&example).unwrap();
+    assert!(matches!(emit(&plan, None), Err(Error::Unsupported(name)) if name == "CONSTRUCT"));
+}
+
+#[test]
 fn same_shape_uses_same_bytecode_across_query_constants() {
     let mut x = catalogue("bgp");
     let a = Fixture::new(&x).unwrap();

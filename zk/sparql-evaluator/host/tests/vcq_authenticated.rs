@@ -372,10 +372,10 @@ fn policy_and_parameter_digests_follow_the_documented_composition() {
         hash.update(id.as_bytes());
     }
     // Hand-copied bounds: query bytes, then the V5 model bounds in declaration
-    // order. Each key now has a length word and at most 33 one-byte words.
-    // 8192 + 32768 + 16 * (2 * 512 + 34 * 4) + 4 * 384 + 4096.
+    // order. Each key now has a length word and at most 1312 one-byte words.
+    // 8192 + 32768 + 16 * (2 * 4096 + 1313 * 4) + 4 * 2420 * 4 + 4096.
     for bound in [
-        8_192_u64, 4, 16, 512, 8_192, 2_048, 32_768, 128, 8, 256, 65_152,
+        8_192_u64, 4, 16, 512, 8_192, 2_048, 32_768, 128, 8, 256, 298_880,
     ] {
         hash.update(bound.to_be_bytes());
     }
@@ -384,7 +384,7 @@ fn policy_and_parameter_digests_follow_the_documented_composition() {
     }
     let expected: [u8; 32] = hash.finalize().into();
     assert_eq!(vcq5::parameter_digest(&policy).unwrap(), expected);
-    assert_eq!(auth::MAX_WITNESS_BYTES, 65_152);
+    assert_eq!(auth::MAX_WITNESS_BYTES, 298_880);
 }
 
 #[test]
@@ -392,7 +392,7 @@ fn every_policy_field_changes_every_binding_but_table_order_does_not() {
     // The model policy has no `created` or controller field: `created` is a
     // signed proof option inside each credential (covered by the signature and
     // the commitment's config hash), and the entry's issuer is the only
-    // issuer-to-key authorization. The adapter admits only Ed25519 RDFC,
+    // issuer-to-key authorization. The adapter admits Ed25519 and ML-DSA-44 RDFC,
     // one mapping and one DESCRIBE policy.
     let base = two_entry_policy();
     let mut cases: Vec<(&'static str, Policy)> = vec![("base", base.clone())];
@@ -1064,4 +1064,27 @@ fn native_oracle_matches_every_hand_defined_expectation() {
             assert_eq!(journal.result, expect.result(), "{query}");
         }
     }
+}
+
+#[test]
+fn mldsa44_policy_offers_only_its_own_bounded_suite() {
+    let mut policy = fixture::policy().with_cryptosuite(auth::Cryptosuite::Mldsa44Rdfc2024);
+    assert!(vcq5::policy_digest(&policy).is_err());
+    let key = sparq_vc::MlDsa44SigningKey::from_seed(&[31; 32]);
+    policy.authorization[0].public_key = key.verifying_key().to_vec();
+    policy.authorization[0].verification_method = key.did_key();
+    let method =
+        Risc0AuthenticatedRdfV5::new(&embedded_authrdf_pin(), v5_guest(), policy.clone()).unwrap();
+    let tuples = method.capabilities().tuples();
+    assert_eq!(tuples.len(), 6);
+    for tuple in tuples {
+        assert_eq!(
+            tuple.suite,
+            Some(id(
+                "urn:sparq:vcq:suite:di-mldsa44-rdfc-2024:v5-bounded-canonical-rdf"
+            ))
+        );
+    }
+    policy.mapping = auth::Mapping::VerifiedIssuerGraphs;
+    assert!(vcq5::policy_digest(&policy).is_err());
 }

@@ -19,6 +19,9 @@ Joins consume one output occurrence per compatible pair. FILTER checks its compl
 `Answer::encode_for_plan` checks uniqueness, engine term order with canonical ties and computed columns.
 Use `Trace::witness_result` for [proved columns](../../research/zk-minimal-disclosure.md) and `driver::release_vocabulary(&credentials, &result_terms)?` for `Answer::release`.
 
+Native Noir proves ASK, SELECT and [CONSTRUCT](../../skills/zk-query-proofs/references/query-method-contracts.md#construct-graphs). Pair `QueryForm::Construct` with `ResultContract::GraphRdfc10`.
+Use `trace.release(&plan, &vocabulary, &SuiteEncoder)?` before rendering a graph witness. It returns `Answer::Construct { ntriples }` in RDFC-1.0 Appendix A form and prepares the blank labels with the same literal escapes. The plan binds template wiring. The final row bucket times template length must fit 64 pairs. Approve the plan with a custom bucket policy.
+
 OPTIONAL with EXISTS or NOT EXISTS keeps every passing merge or falls back once. BIND preserves signed numeric terms and leaves errors unbound.
 Comparisons recompute keys from authenticated integer, decimal, date, dateTime, boolean and string lexicals. Temporal ordering checks both date and dateTime keys and returns an expression error for mixed pairs. Identity uses RDF term encoding.
 Equality promotes numbers and compares language strings by text and tag. Well-typed literals from disjoint supported families compare false in FILTER, IN and released expressions.
@@ -48,7 +51,7 @@ run it with `cargo test -p sparq-zk-query --features ordered-json`.
 `SPARQ_NOIR_QUERY_SEED` optionally seeds the interpreter differential test; unset, it replays fixed regression seeds. It affects test inputs only.
 
 `method::Compiler` provides `prepare`, `prove` and `verify`. Choose an artifact root outside a Nargo workspace;
-`with_crs_path` selects a writable CRS cache. Driver, pin guard and challenge-store contracts are shared.
+`with_crs_path` selects a writable CRS cache. Set `SPARQ_BB_PROVER` to a [trusted local prover](../../zk/gpu/README.md) for native proof generation only. It defaults to unset. Keep stock bb on PATH for keys and verification.
 Keys are cached by plan hash and trusted source. The holder checks the key before reading private inputs.
 
 `Request::new_authenticated` stores the key, issuer-set root, protocol request and bounds.
@@ -72,11 +75,8 @@ mode, request bounds, constant cells, index parameters, canonical result, envelo
 policy group, ordered credential quad bounds, revealed count/messages/keys and
 statement binding. The envelope group carries issuer root/depth, holder flags and issuer list,
 status flags and snapshot root/depth, validity flag/time, and freshness flag/earliest creation.
-`statement::Layout` generates declarations, reconstructs canonical big endian field
-words, and audits the locally compiled ABI. Cells flatten as bound, kind, encoding,
-key class, key, datatype, language and credential scope. SELECT tables flatten
-padded rows before length. `Request::with_signature_mode(SignatureMode::Revealed)`
-adds `signatureMode: "revealed"` to canonical request parameters and changes the request digest.
+`statement::Layout` generates declarations, reconstructs canonical big-endian field words and audits the locally compiled ABI. Cells flatten as bound, kind, encoding, key class, key, datatype, language and credential scope. SELECT and CONSTRUCT tables flatten padded rows before length.
+`Request::with_signature_mode(SignatureMode::Revealed)` adds `signatureMode: "revealed"` to canonical request parameters and changes the request digest.
 Omission selects hidden mode. Both modes share a plan and key, and the verifier uses its stored mode.
 
 Hidden mode verifies signatures privately. Revealed mode discloses the issuer key, signature and signed message per slot for native verification. The circuit binds the key and message to each opening and checks issuer membership in both modes. The dataset commitment binds the ordered messages and presentation salt. Reusing disclosures links presentations.

@@ -32,5 +32,7 @@ serde_json = "1"
 sha2 = "0.10"
 
 [dev-dependencies]
+# The Q1-Q5 credentials and queries shared with the other drivers (measure example).
+sparq-vcq-disclosed = { path = "../disclosed", features = ["fixtures"] }
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["rand_core"] }
 tempfile = "3"

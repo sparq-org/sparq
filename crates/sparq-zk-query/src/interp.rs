@@ -100,12 +100,14 @@ pub enum ResultValue {
         rows: Vec<Row>,
     },
     Ask(bool),
+    Construct(Vec<Row>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Trace {
     pub tables: Vec<Table>,
     pub result: ResultValue,
+    pub(crate) graph_labels: Vec<[u32; 2]>,
 }
 
 impl Trace {
@@ -315,7 +317,11 @@ pub fn evaluate_dataset(
         tables.push(Table { rows });
     }
     let output = tables[plan.result as usize].rows.clone();
+    let mut graph_labels = Vec::new();
     let result = match plan.form {
+        ResultForm::Construct => {
+            crate::construct::evaluate(plan, output, &params, &mut graph_labels)
+        }
         ResultForm::Ask => ResultValue::Ask(!output.is_empty()),
         ResultForm::Select => ResultValue::Select {
             variables: plan
@@ -333,7 +339,11 @@ pub fn evaluate_dataset(
             tables[plan.result as usize].rows = rows;
         }
     }
-    Ok(Trace { tables, result })
+    Ok(Trace {
+        tables,
+        result,
+        graph_labels,
+    })
 }
 
 pub(crate) fn parameter_cells(

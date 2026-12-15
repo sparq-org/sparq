@@ -19,7 +19,10 @@ cargo run --locked --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers 
 See [the lender fixture](../../proof-methods/answers/examples/answers/scenario.rs)
 for issuer setup, synthetic data, a query-specific circuit key, and a test store.
 The example accepts positional paths to the CRS directory, local receipt helper
-and approved guest pin in that order. See the crate README for the toolchains.
+and approved guest pin in that order. Check the [demo pin](../../zk/sparql-evaluator/fixtures/answers-authrdf-pin.json)
+against the approved V5 export after changes to the shared graph encoder,
+including Appendix A escaping. Earlier receipts remain tied to their original
+images. See the crate README for the toolchains.
 
 ## Use the common verifier
 
@@ -68,17 +71,26 @@ evidence hooks on the trait alone do not implement the protocol checks.
 - `FullDisclosure` and `ZkVm::new` read `Wallet::ed25519`. Use `sign_ed25519` on
   RDF triples with a `sparq_vc::SigningKey`. Only the default graph is available
   to the guest. `ZkVm::development()` discloses the full witness for native replay.
+- For the draft `mldsa44-rdfc-2024`, issue with
+  `sign_mldsa44(&triples, method, &key)?` using a `sparq_vc::MlDsa44SigningKey`.
+  Store the split credential in `Wallet::mldsa44`. Authorize its issuer and
+  method with `Key::MlDsa44(Box::new(key.verifying_key()))`. Offer
+  `FullDisclosureMlDsa44` or use `.with_suite(VmSuite::Mldsa44Rdfc2024)`
+  for receipts and replay. The V5 journal names the suite. Approve a new guest
+  pin for this journal format. These methods use bearer credentials.
 - For P-256 `ecdsa-rdfc-2019`, put `sign_p256(&triples, method, &key)?` in
   `Wallet::ecdsa` and pin the compressed SEC1 bytes with `Key::P256Rdfc`.
   Offer `FullDisclosureEcdsa` or configure the receipt or replay adapter with
   `.with_suite(VmSuite::EcdsaRdfc2019)`. The verifier pins the suite per key.
-- Both RDFC signers apply Appendix A for blank-node hashing and signature input.
+- All RDFC signers apply Appendix A for blank-node hashing and signature input.
   Reissue credentials signed with unescaped U+FFFE or U+FFFF literals. Existing
   salted commitments still use the original V5 encoding.
 - For the V5 Merkle suite, use `VmSuite::EddsaSha256Merkle2026`,
   `Key::Ed25519Merkle` and `Wallet::merkle`. Issue with
   `sparq_proved_evaluator_model::merkle_suite::issue` and a fresh tree salt.
 - `Circuit::prepare` takes a compiler, query, bounds and hidden or revealed mode.
+  Use SELECT or ASK. This adapter returns `Rejection::UnsupportedQuery` for
+  CONSTRUCT before compiling a key.
   Put Poseidon2 Merkle credentials in `Wallet::circuit`. For the research-grade,
   externally unaudited P-256 opening, use `Circuit::prepare_ecdsa` with the same
   arguments plus `EcdsaBounds`. Use the same `Wallet::ecdsa` credentials and

@@ -176,6 +176,14 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             .unwrap();
         }
     }
+    if plan.form == ResultForm::Construct {
+        writeln!(
+            inputs,
+            "    graph_labels: [[u32; 2]; {}],",
+            plan.graph_capacity()
+        )
+        .unwrap();
+    }
     for (i, node) in plan.nodes.iter().enumerate() {
         writeln!(
             inputs,
@@ -474,6 +482,14 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     }
     let result = plan.result;
     match plan.form {
+        ResultForm::Construct => {
+            let template = crate::construct::wiring(plan, term);
+            writeln!(
+                source,
+                "    core::ops_construct::construct(t{result}, {template}, graph_labels, result);"
+            )
+            .unwrap();
+        }
         ResultForm::Ask => writeln!(source, "    ops_core::ask(t{result}, result);").unwrap(),
         ResultForm::Select if plan.released_set() => writeln!(
             source,
@@ -484,7 +500,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     }
     let binder = match plan.form {
         ResultForm::Ask => "bind_ask",
-        ResultForm::Select => "bind_select",
+        ResultForm::Select | ResultForm::Construct => "bind_select",
     };
     let binder = if authenticated {
         format!("{binder}_authenticated_modes")
@@ -639,7 +655,7 @@ pub(crate) fn identity_string_reads(expr: &Expr) -> bool {
     }
 }
 
-fn array(items: impl IntoIterator<Item = String>) -> String {
+pub(crate) fn array(items: impl IntoIterator<Item = String>) -> String {
     format!("[{}]", items.into_iter().collect::<Vec<_>>().join(", "))
 }
 

@@ -253,7 +253,7 @@ fn present(nitro: &mut TestNitro, request: &Request, n: usize) -> (Statement, Te
     })
     .unwrap();
     match protocol::handle(&message, nitro) {
-        EnclaveResponse::Presentation { statement, proof } => (statement, proof),
+        EnclaveResponse::Presentation { statement, proof } => (*statement, proof),
         EnclaveResponse::Rejected(reason) => panic!("{reason}"),
     }
 }
