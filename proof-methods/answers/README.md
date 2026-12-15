@@ -25,7 +25,7 @@ and recovers Appendix A signing bytes from the same credential used by full
 disclosure and the guest. Revealed mode exposes unsalted hashes.
 Q1 asks whether **any** payment was returned. It yields false for June–August 2026.
 The bank asserts completeness separately. The numeric ASK yields true and SELECT returns the amount.
-The zkRDF row refuses Q1 with `ZkRdf(FalseAsk)` because a disclosed view cannot
+The zkRDF row refuses Q1 with `ZkRdf(ResultNotProvable)` because a disclosed view cannot
 establish absence. It accepts the positive ASK with the amount hidden.
 
 Each query has one request. The matrix crosses every method IRI with every
@@ -171,6 +171,14 @@ non-mandatory statement. The proof configuration and mandatory statements
 supply the signed header. The presentation header binds the request digest.
 The selective adapter allows at most one BBS credential per authorized
 issuer IRI in each presentation, even when the issuer has several keys.
+The holder presents one credential for each issuer IRI in `Wallet::bbs`,
+used or not, and each counts toward the limit of four. It cannot drop unused
+ones cheaply, since a general SPARQL answer over the disclosed graphs does not
+record which credentials it used. From several of one issuer, the holder
+tries the choices first by issuer IRI, then by the hash of the canonical base
+document. A SELECT takes the first choice. An ASK takes the first under which
+it holds, and a failing choice moves to the next. Beyond
+`sparq_zkrdf::MAX_SELECTIONS` choices it returns `Rejection::SelectionLimit`.
 Variable GRAPH names can identify the resulting credential graphs.
 The anonymous holder-binding and pseudonym extensions are outside this profile.
 

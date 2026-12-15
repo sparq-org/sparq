@@ -72,6 +72,11 @@ pub enum Rejection {
     InvalidProof,
     Capacity,
     BackendUnavailable,
+    /// The holder would need more than `limit` ([`sparq_zkrdf::MAX_SELECTIONS`])
+    /// choices of one BBS credential per issuer.
+    SelectionLimit {
+        limit: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -9,6 +9,7 @@ use oxrdf::{
 };
 use oxttl::NTriplesParser;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 
 const HEADER: &[u8] = b"urn:sparq:vcq:zkrdf:ground-statements:v1";
@@ -62,6 +63,17 @@ pub struct Credential {
     pub(crate) issuer: PublicKey,
     pub(crate) facts: Vec<Fact>,
     pub(crate) signature: Signature,
+}
+
+impl Credential {
+    // Order a holder's credentials by their signed N-Triples.
+    pub(crate) fn document_hash(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        for fact in &self.facts {
+            hash.update(line(fact));
+        }
+        hash.finalize().into()
+    }
 }
 
 /// Issue one credential from ground N-Triples. Statements are sorted and deduplicated.
