@@ -245,6 +245,33 @@ impl EnvelopeFeatures {
     }
 }
 
+/// The hash of the salted dataset commitment. SHA-256 is the registered default.
+/// Poseidon2 reuses the suite's permutation and tag style and needs the direct ACIR
+/// backend. The choice is circuit structure and statement encoding, so it is in the plan.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CommitmentHash {
+    #[default]
+    Sha256,
+    Poseidon2,
+}
+
+impl CommitmentHash {
+    /// The stored request parameter value.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Sha256 => "sha256",
+            Self::Poseidon2 => "poseidon2",
+        }
+    }
+    /// Commit to the ordered message words with the presentation salt.
+    pub fn commit(self, messages: &[[u8; 32]], salt: [u8; 32]) -> Result<[u8; 32], crate::Error> {
+        match self {
+            Self::Sha256 => Ok(crate::credential::commit_messages(messages, salt)),
+            Self::Poseidon2 => crate::credential::poseidon2_commitment(messages, salt),
+        }
+    }
+}
+
 /// A plan is constructed only by lowering, with topologically ordered nodes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
@@ -252,6 +279,7 @@ pub struct Plan {
     pub(crate) capacity: Capacity,
     pub(crate) opening_profile: OpeningProfile,
     pub(crate) envelope_features: EnvelopeFeatures,
+    pub(crate) commitment_hash: CommitmentHash,
     pub(crate) credential_quad_bounds: Vec<u32>,
     pub(crate) nodes: Vec<Node>,
     pub(crate) parameters: Vec<Parameter>,
@@ -279,6 +307,14 @@ impl Plan {
     }
     pub fn opening_profile(&self) -> OpeningProfile {
         self.opening_profile
+    }
+    /// Choose the dataset commitment hash before deriving the plan hash or key.
+    pub fn with_commitment_hash(mut self, hash: CommitmentHash) -> Self {
+        self.commitment_hash = hash;
+        self
+    }
+    pub fn commitment_hash(&self) -> CommitmentHash {
+        self.commitment_hash
     }
     /// Refine public per-credential bounds without using private cardinalities.
     pub fn with_credential_quad_bounds(mut self, bounds: &[u32]) -> Result<Self, crate::Error> {
@@ -427,6 +463,10 @@ impl Plan {
             w.0.extend(b"ecdsa-rdfc-2019");
             w.u32(bytes.document_bytes);
             w.u32(bytes.config_bytes);
+        }
+        // Absent for SHA-256, which keeps the bytes of every earlier plan.
+        if self.commitment_hash == CommitmentHash::Poseidon2 {
+            w.0.extend(b"poseidon2-commitment");
         }
         w.u32(crate::credential::ISSUER_DEPTH);
         w.u8(self.envelope_features.mask());
@@ -656,6 +696,59 @@ mod tests {
             Err(Error::Capacity(reason)) if reason == "per-credential quad count"
         ));
     }
+    #[test]
+    fn poseidon2_commitment_is_a_separate_plan_and_commitment() {
+        use sparq_merkle_suite::{poseidon::field_bytes, Fr};
+        let plan = lower(
+            "ASK { ?s <urn:p> ?o }",
+            Bounds {
+                credentials: 2,
+                quads_per_credential: 4,
+                rows_per_table: 2,
+            },
+        )
+        .unwrap();
+        // The default encoding gains no bytes, so earlier plan hashes stay fixed.
+        let explicit = plan.clone().with_commitment_hash(CommitmentHash::Sha256);
+        assert_eq!(explicit.canonical_bytes(), plan.canonical_bytes());
+        let poseidon2 = plan.clone().with_commitment_hash(CommitmentHash::Poseidon2);
+        assert_ne!(poseidon2.hash(), plan.hash());
+
+        let salt = [9; 32];
+        let messages = [Fr::from(5u64), -Fr::from(1u64)].map(field_bytes);
+        let sha = CommitmentHash::Sha256.commit(&messages, salt).unwrap();
+        assert_eq!(sha, crate::credential::commit_messages(&messages, salt));
+        let p2 = CommitmentHash::Poseidon2.commit(&messages, salt).unwrap();
+        assert_ne!(p2, sha);
+        let salt_word =
+            Fr::from(u128::from_be_bytes([9; 16])) * Fr::from(1u128 << 64) * Fr::from(1u128 << 64)
+                + Fr::from(u128::from_be_bytes([9; 16]));
+        let domain = Fr::from(crate::credential::POSEIDON2_DATASET_DOMAIN);
+        let expected =
+            sparq_zk::poseidon2::hash(&[domain, salt_word, Fr::from(5u64), -Fr::from(1u64)]);
+        assert_eq!(p2, field_bytes(expected));
+        // The leading domain separates the commitment from the suite's own hashes.
+        for other in [
+            sparq_merkle_suite::poseidon::QUAD_DOMAIN,
+            sparq_merkle_suite::poseidon::MESSAGE_DOMAIN,
+            sparq_merkle_suite::poseidon::NODE_DOMAIN,
+        ] {
+            assert_ne!(Fr::from(other), domain);
+        }
+        // Each message count has its own sponge length, and words must be canonical.
+        assert_ne!(
+            CommitmentHash::Poseidon2
+                .commit(&messages[..1], salt)
+                .unwrap(),
+            CommitmentHash::Poseidon2
+                .commit(&[messages[0], field_bytes(Fr::from(0u64))], salt)
+                .unwrap()
+        );
+        assert!(CommitmentHash::Poseidon2
+            .commit(&[[0xff; 32]], salt)
+            .is_err());
+    }
+
     #[test]
     fn supports_bucket_bound_check_requires_an_exact_uniform_bucket() {
         let bounds = |rows_per_table| Bounds {

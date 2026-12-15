@@ -127,3 +127,19 @@ measures the nearest positive ASK form of each query (`equivalent_of`) and
 reports each refusal with `admitted: false` and its reason.
 `bench-methods.sh [reps]` builds and runs both drivers, prints only those
 lines and ends with a `SPARQ-BENCH-DONE ` status line.
+
+The routing set compares the methods on the case each is routed to: a
+driving licence from a licensing authority
+(`disclosed/src/fixtures/licence.rs`, fixed layout, with an issuer-signed
+`ageOver18` variant) and a wine shop's questions about its holder: the age
+test against a cut-off date, a ground ASK of the signed age flag (and the same
+claim with the subject as a variable), the whole credential as `SELECT *` and
+as `CONSTRUCT WHERE`, and the holder's name. `answers`'s `measure_routing`
+example runs them under full disclosure, both selective suites, zkRDF and the
+circuit method (hidden mode; CONSTRUCT through the native method API, since
+the answer envelope has no graph result); `tee`'s `measure_routing_native`
+example runs the TEE relation natively, with a locally signed stand-in for the
+attestation token, so it measures evaluation and verification but not the
+token request. `bench-routing.sh [reps] [circuit-reps]` builds and runs both
+and prints the same marker lines; the circuit rows need the pinned `nargo` and
+`bb` on `PATH`.

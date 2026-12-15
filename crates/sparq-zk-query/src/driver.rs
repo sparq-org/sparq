@@ -8,7 +8,7 @@ use crate::{
     credential::{Credential, SuiteEncoder},
     interp::{self, EncodeTerm},
     lower::lower,
-    plan::{EnvelopeFeatures, Plan},
+    plan::{CommitmentHash, EnvelopeFeatures, Plan},
     request::{self, IssuerPolicy, Request},
     statement::{public_input_bytes, Layout, Statement},
     witness, Error,
@@ -117,6 +117,7 @@ pub struct Compiler {
     backend: Option<Arc<dyn NativeBackend>>,
     crs_path: Option<PathBuf>,
     bucket_policy: BucketPolicy,
+    commitment_hash: CommitmentHash,
     capacity_diagnostic: Option<CapacityDiagnostic>,
     cache: Mutex<BTreeMap<CacheKey, Arc<Compiled>>>,
 }
@@ -135,6 +136,7 @@ impl Compiler {
             zk: zk.into().canonicalize().map_err(infrastructure)?,
             crs_path: None,
             bucket_policy: BucketPolicy::catalogue()?.clone(),
+            commitment_hash: CommitmentHash::default(),
             capacity_diagnostic: None,
             cache: Mutex::new(BTreeMap::new()),
         })
@@ -159,6 +161,13 @@ impl Compiler {
     /// Replace the catalogue defaults with the holder's locally configured allow-list.
     pub fn with_bucket_policy(mut self, policy: BucketPolicy) -> Self {
         self.bucket_policy = policy;
+        self
+    }
+
+    /// Prepare plans with this dataset commitment hash. Proving and verification
+    /// take it from the request, whose descriptor names the prepared plan.
+    pub fn with_commitment_hash(mut self, hash: CommitmentHash) -> Self {
+        self.commitment_hash = hash;
         self
     }
 
@@ -231,9 +240,11 @@ impl Compiler {
             features,
             quad_bounds,
             table_rows,
+            self.commitment_hash,
         )?)
     }
     fn prepare_plan(&self, plan: Plan) -> Result<Prepared, Error> {
+        let plan = plan.with_commitment_hash(self.commitment_hash);
         let compiled = self.compiled(&plan)?;
         Ok(Prepared {
             descriptor: request::descriptor(&plan, &compiled.key)?,
@@ -245,6 +256,11 @@ impl Compiler {
     fn compiled(&self, plan: &Plan) -> Result<Arc<Compiled>, Error> {
         if self.backend.is_some() && plan.opening_profile().ecdsa_bounds().is_some() {
             return Err(Error::Unsupported("ecdsa-rdfc-2019 requires Noir".into()));
+        }
+        if self.backend.is_none() && plan.commitment_hash() != CommitmentHash::Sha256 {
+            return Err(Error::Unsupported(
+                "Poseidon2 commitment requires direct ACIR".into(),
+            ));
         }
         let files = if self.backend.is_some() {
             BTreeMap::new()
@@ -388,7 +404,7 @@ impl Compiler {
                 cells: &cells,
                 issuers: &issuers,
                 vocabulary: &vocabulary,
-                input_commitment: crate::credential::commit_messages(&messages, salt),
+                input_commitment: plan.commitment_hash().commit(&messages, salt)?,
                 revealed_signatures,
             },
             |trace, public, revealed, work| {

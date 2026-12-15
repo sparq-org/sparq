@@ -2,7 +2,7 @@
 <!-- internal-stub -->
 
 Opt-in, unpublished Rust backend for authenticated query plans. Research grade and externally unaudited.
-Use `sparq_zk_acir::compiler(work, crs)?` with a private directory and a local CRS cache. Optional `SPARQ_BB_PROVER` selects a [trusted local binary](../../zk/gpu/README.md) for proving only. It defaults to unset. Prepare a key and verify with pinned stock `bb`. Use `Compiler::verify_with_issuer_decision` for [open issuers](../../skills/zk-query-proofs/references/query-method-contracts.md#issuer-policy) and `Compiler::verify` otherwise. Paired runs also need pinned `nargo`.
+Use `sparq_zk_acir::compiler(work, crs)?` with a private directory and a local CRS cache. Optional `SPARQ_BB_PROVER` selects a [trusted local binary](../../zk/gpu/README.md) for proving only. It defaults to unset. Prepare a key and verify with pinned stock `bb`. Use `Compiler::verify_with_issuer_decision` for [open issuers](../../skills/zk-query-proofs/references/query-method-contracts.md#issuer-policy) and `Compiler::verify` otherwise. Paired runs also need pinned `nargo`. `Compiler::with_commitment_hash(CommitmentHash::Poseidon2)` selects the [Poseidon2 dataset commitment](../../skills/zk-query-proofs/references/query-method-contracts.md#direct-acir) in place of SHA-256.
 Propagate `Unsupported` and `Capacity` outside the [direct profile](../../research/zk-direct-acir.md#limits-and-evidence). Named refusals cover issuer-scoped holder binding, status `allowMissing`, an explicit `statusSize` of integer `1`, open validity intervals and credential graph label release.
 `emit` accepts Merkle openings only. The root needs at least one `cred:credentialSubject` even without holder binding. Omit `vcq:verifiedIssuer` throughout. `emit` preserves holder order and checks every occupied pair for a difference in issuer IRI or canonical quads, regardless of tree salt. It checks subject and predicate IRI length limits and `EnvelopeWitness::check_slots`. Empty presentations require empty evidence.
 Well-typed literals from disjoint supported families compare unequal. Ordering a date against a dateTime gives an expression error. Distinct literal terms give an expression error if either is ill-typed or has an unsupported datatype. Direct ACIR refuses ill-typed private literals at admission. Keyless literal variables need an exact public parameter match.
@@ -11,7 +11,7 @@ Include computed SUM and AVG literals in the [result vocabulary](../../skills/zk
 
 | Noir source or gadget | Direct emitter |
 |---|---|
-| `ops_core_statement`, public envelope | `Public::new`, `envelope::policy`, `crypto::commitment` |
+| `ops_core_statement`, public envelope | `Public::new`, `envelope::policy`, `crypto::commitment`, `poseidon2_commitment` |
 | `term_bytes`, `ops_core_profile`, `term` | `term::Text`, `resource`, `object`, `method` |
 | `term_key`, profiled literal reads | `scalar::Reads::check`, `number`, `calendar` |
 | `suite`, `suite_metadata`, `ops_core_suite` | `suite::dataset`, `root`, `term::multikey` |
