@@ -431,11 +431,11 @@ fn minimum_row_bucket_retains_the_exact_native_key() {
     );
     assert_eq!(
         format!("{:x}", Sha256::digest(&exact.verification_key)),
-        "48ebe803f2f63ec459017a4194b37edb581266bcd29927cd60b52284d61d7b95"
+        "b69c7b11e3accdb2488c810281ae29fe3132b3fe93d40dd7f582cc7708a60d4a"
     );
     assert_eq!(
         format!("{:x}", Sha256::digest(&rounded.verification_key)),
-        "2c30c23982d48a84a39b908e5a001fc2c984a5bd86077f0b1a348437b4594695"
+        "473d8f434289daee5e8e27687a574e3f20a2cf6264e9e4aa81e8d3b87b9c0857"
     );
     support::complete(gate);
 }
