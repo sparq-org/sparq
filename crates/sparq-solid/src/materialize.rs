@@ -472,7 +472,9 @@ pub struct MaterializeStats {
     /// Wall-clock total of the materialization: the sum of the three phases below.
     pub millis: f64,
     /// Wall-clock time to load the rules and assemble the reasoning input from the dataset,
-    /// plus, for a [`crate::PodStore`] method, enumerating the store's resources first.
+    /// plus, for a [`crate::PodStore`] method, enumerating the store's resources first (a
+    /// separate walk that builds every resource's container chain). The free functions do
+    /// no enumeration, so running one on the same dataset separates the two.
     pub assemble_millis: f64,
     /// Wall-clock time of the reasoning fixpoint (every stratum).
     pub reason_millis: f64,
@@ -1327,6 +1329,9 @@ mod tests {
             };
             let mut store =
                 crate::PodStore::new(Graph::load_dataset(&nq, "nquads").expect("fixture loads"));
+            // The delays sleep inside the materialization: without its deadline, a slow
+            // runner cannot turn them into an allowance refusal.
+            store.set_auth_budget(crate::default_auth_budget().without_deadline());
             let mut rebuild = |enumerate: Duration, stratum: Duration| {
                 ENUMERATE_DELAY.with(|d| d.set(enumerate));
                 STRATUM_DELAY.with(|d| d.set(stratum));

@@ -115,10 +115,13 @@ Materialize the authorization view from the access-control documents, then enfor
   `assemble_millis` (rules + reasoning input, and for a `PodStore` method the resource
   enumeration before it), `reason_millis` (the fixpoint) and `install_millis` (filtering and
   installing the view); `index_millis`, outside `millis`, is the time the `PodStore` methods
-  then spend pruning provenance and rebuilding the session index (`0.0` from the free
-  functions). `store.last_rebuild() -> Option<&MaterializeStats>` returns the timings of the
-  last successful WAC/ACP rebuild, including one a `put_acl`/`delete_acl` or a rule-changing
-  update ran; `examples/acl_write_bench.rs` reports that split for a `put_acl`. On
+  then spend pruning provenance, recording static coverage, replaying bridged grants and
+  rebuilding the session index (`0.0` from the free functions). `store.last_rebuild() ->
+  Option<&MaterializeStats>` returns the timings of the last successful WAC/ACP rebuild,
+  including one a `put_acl`/`delete_acl` or an update that rebuilds the view ran. An update
+  that changes rules also materializes them on a fork first; that check is not recorded, so
+  `last_rebuild` shows about half of such an update's reasoning work.
+  `examples/acl_write_bench.rs` reports that split for a `put_acl`. On
   `wasm32-unknown-unknown` every informational timing is reported as `0.0` (no
   `std::time::Instant`); the auth view is identical (sq-7agop).
 - `store.set_auth_limits(ClosureLimits)` / `store.auth_limits() -> ClosureLimits` /

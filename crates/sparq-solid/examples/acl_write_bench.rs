@@ -10,7 +10,7 @@
 //! installing the view, and rebuilding the index (with the per-origin cache diff).
 
 use sparq_core::Graph;
-use sparq_solid::PodStore;
+use sparq_solid::{default_auth_budget, default_auth_limits, PodStore};
 #[path = "support/mod.rs"]
 mod support;
 use support::{report, time};
@@ -50,6 +50,26 @@ fn dataset(pods: usize, docs: usize) -> String {
     nq
 }
 
+/// Lift the store's count and size caps and its deadline: they guard a server against
+/// hostile input, and at their defaults they refuse this harness's own stores at a few
+/// hundred pods, which is the range the profile has to cover. The per-document and
+/// per-IRI caps stay, as no input here comes near them.
+fn lift_auth_caps(store: &mut PodStore) {
+    let mut budget = default_auth_budget();
+    budget.max_input_bytes = usize::MAX;
+    budget.max_generated_bytes = usize::MAX;
+    budget.max_input_facts = usize::MAX;
+    budget.max_decision_join_rows = usize::MAX;
+    budget.max_decision_facts = usize::MAX;
+    budget.max_materialize_time = None;
+    store.set_auth_budget(budget);
+    let mut limits = default_auth_limits();
+    limits.max_join_rows = usize::MAX;
+    limits.max_total_join_rows = usize::MAX;
+    limits.max_facts = usize::MAX;
+    store.set_auth_limits(limits);
+}
+
 fn main() {
     let arg = |i: usize, default: usize| {
         std::env::args()
@@ -60,6 +80,7 @@ fn main() {
     let (pods, docs, runs) = (arg(1, 200), arg(2, 20), arg(3, 30));
     let graph = Graph::load_dataset(&dataset(pods, docs), "nquads").expect("dataset loads");
     let mut store = PodStore::new(graph);
+    lift_auth_caps(&mut store);
     store.materialize_wac().expect("materializes");
     println!("{pods} pods x {docs} documents, {runs} runs");
 

@@ -291,6 +291,18 @@ priority order changes and this design is the wrong first move. Building that pr
 `install_millis`, `index_millis`) and `crates/sparq-solid/examples/acl_write_bench.rs`
 reports them for a `put_acl` over a configurable number of pods.
 
+The fields map onto the terms with two folds, which a reading of the profile must undo:
+
+- `assemble_millis` is term 1 **plus** the store's resource enumeration
+  (`loader::resources`, run before the materialization): a separate `O(all resources)` walk
+  that builds every container chain, and that P2 would not fix. To separate them, time the
+  free `materialize_wac`/`materialize_acp` on the same dataset: it does no enumeration.
+- `index_millis` is term 4 **plus** the store's post-install bookkeeping: provenance
+  pruning, static-coverage recording and bridged-grant replay.
+
+They are folded, not split into more fields, so `millis` stays the sum of the three phases
+the materialization itself runs and the free functions report the same fields as the store.
+
 ### 5.2 The document dependency graph
 
 Maintain, on `PodStore`, `deps: doc IRI → set of doc IRIs it reads`, populated during

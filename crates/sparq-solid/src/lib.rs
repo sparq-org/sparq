@@ -628,8 +628,14 @@ impl PodStore {
 
     /// The timings of the last successful WAC or ACP rebuild of the auth view, including one
     /// an access-control write ([`PodStore::put_acl`], [`PodStore::delete_acl`]) or an update
-    /// to an access-control or group document ran. `None` before the first. A grant installed
+    /// that rebuilds the view (one changing an access-control or group document, or the
+    /// stored provenance an ACP view reads) ran. `None` before the first. A grant installed
     /// on top of the view (a bridged ODRL or trust grant) is not a rebuild and records none.
+    ///
+    /// An update that changes rules first materializes them on a fork of the store, to
+    /// refuse rules that cannot be materialized before anything changes. That check is not
+    /// recorded: `last_rebuild` holds only the rebuild the commit ran, so the update's total
+    /// reasoning work is about twice what it shows.
     pub fn last_rebuild(&self) -> Option<&MaterializeStats> {
         self.last_rebuild.as_ref()
     }
