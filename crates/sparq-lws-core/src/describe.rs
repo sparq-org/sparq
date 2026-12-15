@@ -26,7 +26,8 @@ pub(crate) const LWS_CORE_SPEC: &str = "https://www.w3.org/TR/lws10-core/";
 /// A deployed service and its description properties.
 #[derive(Clone, Debug)]
 pub struct ServiceEntry {
-    /// Stable fragment within the storage description.
+    /// Stable fragment within the storage description. Ignored for
+    /// `ssd:SolidNotificationService` entries, which are identified by their `endpoint`.
     pub fragment: String,
     /// Absolute type IRI, or a standard LWS context term.
     pub type_term: String,

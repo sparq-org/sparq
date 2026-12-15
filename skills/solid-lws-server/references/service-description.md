@@ -3,8 +3,8 @@
 `describe::{ServiceCatalog, ServiceEntry, Capability}` is the shared boot-time
 registration API. `service` and `capability` append entries, `extend` combines
 catalogs, and `services()` / `capabilities()` inspect them. A service carries a
-stable `fragment`, a `type_term`, an absolute `endpoint`, and a JSON object of
-`extras`. A capability carries `type_term` and `extras`. Use absolute IRIs for
+stable `fragment` (ignored for `ssd:SolidNotificationService`, whose node is its
+endpoint), a `type_term`, an absolute `endpoint`, and a JSON object of `extras`. A capability carries `type_term` and `extras`. Use absolute IRIs for
 extension types and properties; the built-in LWS context terms are also accepted.
 The builder is deployment metadata: register an entry when mounting its handler.
 
@@ -70,11 +70,13 @@ data documents and linksets; containers remain server-managed. The data-document
 accepts other media types with a `+json` structured syntax suffix, without listing
 media-type patterns in the catalog.
 `ssd:RecursiveDelete` reflects `DELETE` with `Depth: infinity`.
-NotificationService's `subscriptionType` is currently `["WebhookSubscription"]`.
+NotificationService's `subscriptionType` lists `WebhookSubscription`,
+`SseSubscription` and `WebSocketSubscription`.
 When enabled, versions and trash add `ssd:VersioningService` / `ssd:TrashService`
 and their `ssd:Versioning` / `ssd:Trash` capabilities in either mode. Versioning's
 `serviceEndpoint` is an IRI; its separate literal `ssd:listingTemplate` appends
 `?resource={resource}` to that endpoint. Trash covers data resources and recursive LWS
 container deletes. Each subtree is restored or purged as one member. See [history services](history.md)
 for settings, requests and the draft additions used in their listings.
-Neither mode advertises move, CRDT sync, or unmounted channels.
+Neither mode advertises move or unmounted channels. With `crdt-sync`, both modes add
+`ssd:CrdtSyncService` (see [collaboration](collaboration.md)).

@@ -46,7 +46,10 @@ async fn solid(catalog: ServiceCatalog, public: bool) -> Router {
 }
 
 async fn solid_history(catalog: ServiceCatalog, public: bool, history: HistoryConfig) -> Router {
-    let store = store().with_history(history).unwrap();
+    solid_store(store().with_history(history).unwrap(), catalog, public).await
+}
+
+async fn solid_store(store: Memory, catalog: ServiceCatalog, public: bool) -> Router {
     store
         .write(ROOT, Bytes::new(), "text/turtle")
         .await
@@ -407,14 +410,20 @@ async fn lws_public_catalog_and_shape() {
     );
     shacl(&expanded, &jlws_shape()).unwrap();
     solid_sd_shapes(&expanded).unwrap();
-    // A negative control proves this is a targeted validation, rather than an empty report.
+    // Negative controls prove these are targeted validations, rather than empty reports.
+    // Each relies on entries present in every feature build.
     let invalid = expanded
         .iter()
         .filter(|t| t.predicate.as_str() != "http://purl.org/dc/terms/conformsTo")
         .cloned()
         .collect::<Vec<_>>();
     assert!(shacl(&invalid, &jlws_shape()).is_err());
-    assert!(solid_sd_shapes(&invalid).is_err());
+    let without_source = expanded
+        .iter()
+        .filter(|t| t.predicate.as_str() != format!("{SSD}source"))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(solid_sd_shapes(&without_source).is_err());
     let (status, _, body) = call(
         &app,
         "GET",
@@ -558,15 +567,22 @@ async fn solid_negotiation_graph_and_goldens() {
         == NamedNode::new(format!("{LWS}StorageDescription"))
             .unwrap()
             .into()));
-    // Patch types are a subset of what Accept-Patch announces for Turtle resources.
-    let (_, headers, _) = call(
-        &solid(ServiceCatalog::default(), true).await,
+    // Patch types are a subset of what Accept-Patch announces for a Turtle resource.
+    let turtle = store();
+    turtle
+        .write(&format!("{ROOT}doc.ttl"), Bytes::new(), "text/turtle")
+        .await
+        .unwrap();
+    let (status, headers, _) = call(
+        &solid_store(turtle, ServiceCatalog::default(), true).await,
         "HEAD",
-        "/",
+        "/doc.ttl",
         &[],
         "",
     )
     .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-type"], "text/turtle");
     let accepted = headers["accept-patch"]
         .to_str()
         .unwrap()

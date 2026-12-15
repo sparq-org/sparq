@@ -818,7 +818,7 @@ its verification key and validators. It includes the protocol conformance URI, o
 `PatchSupport` per JSON media type and recursive deletion; `MoveResource`
 is absent; changing `up` through a linkset edit or a content replacement with
 `Prefer: set-linkset` gets `409 Conflict`.
-Notification subscription types come from the catalog (currently webhooks).
+Notification subscription types come from the catalog (webhook, SSE and WebSocket).
 Draft extension terms use the `https://jeswr.org/ns/solid-sd/context/v1` context,
 listed after the CID and LWS contexts. Both modes follow the Solid Storage Service
 Description draft's shapes.
