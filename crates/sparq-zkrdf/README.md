@@ -48,7 +48,10 @@ can omit facts and credentials, so a refusal cannot establish absence.
 
 Each presentation contains one to four contributing credentials. The holder
 and verifier allow at most one per authorized issuer IRI, even when several
-keys belong to that issuer. Unused wallet entries do not count.
+keys belong to that issuer. Unused wallet entries do not count. From several
+credentials of one issuer, `prove` presents the first, in order of document
+hash, under which the ASK holds. Beyond `MAX_SELECTIONS` choices it returns
+`Error::SelectionLimit`.
 
 Use one nonempty basic graph pattern with variable joins and optional conjunctive
 FILTERs comparing

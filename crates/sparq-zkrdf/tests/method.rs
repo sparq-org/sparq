@@ -1,7 +1,7 @@
 use oxrdf::{Literal, NamedNode, Term};
 use sparq_zkrdf::{
     bbs::SecretKey, declaration, iri, issue, prove, verify, Answer, Error, IssuerKey, Presentation,
-    QueryRequest, ResultKind,
+    QueryRequest, ResultKind, MAX_SELECTIONS,
 };
 
 const JOIN: &str = "ASK WHERE {
@@ -156,10 +156,62 @@ fn issuer_identity_is_independent_of_the_verification_method() {
     let second = issue(&b, &document(0, "<urn:b> <urn:role> <urn:editor> .")).unwrap();
     let p = prove(&req, std::slice::from_ref(&first)).unwrap();
     assert_eq!(verify(&req, &p), Ok(ResultKind::Contained));
+    // Both answer the query. The holder presents one of them.
+    for wallet in [[first.clone(), second.clone()], [second, first]] {
+        let p = prove(&req, &wallet).unwrap();
+        assert_eq!(p.view.len(), 1);
+        assert_eq!(verify(&req, &p), Ok(ResultKind::Contained));
+    }
+}
+
+#[test]
+fn holder_chooses_one_credential_per_issuer() {
+    let a = SecretKey::generate();
+    let b = SecretKey::generate();
+    let mut req = request("ASK { ?s <urn:role> <urn:editor> }", &[&a, &b]);
+    req.trusted_issuers[1].issuer = "urn:issuer:0".into();
+    let data = [
+        issue(&a, &document(0, "<urn:a> <urn:role> <urn:editor> .")).unwrap(),
+        issue(&b, &document(0, "<urn:b> <urn:role> <urn:editor> .")).unwrap(),
+        issue(&a, &document(0, "<urn:c> <urn:role> <urn:author> .")).unwrap(),
+    ];
+    // Whichever credential comes first in the holder's order, each one that
+    // alone answers the query is found.
+    for subject in ["urn:a", "urn:b"] {
+        req.query = format!("ASK {{ <{subject}> <urn:role> <urn:editor> }}");
+        let p = prove(&req, &data).unwrap();
+        assert_eq!(p.view.len(), 1);
+        assert_eq!(p.result, Answer::Ask(true));
+        assert_eq!(verify(&req, &p), Ok(ResultKind::Contained));
+    }
+    // No single credential of the issuer answers these.
+    for query in [
+        "ASK { <urn:a> <urn:role> <urn:editor> . <urn:b> <urn:role> <urn:editor> }",
+        "ASK { ?s <urn:role> <urn:owner> }",
+    ] {
+        req.query = query.into();
+        assert_eq!(prove(&req, &data).unwrap_err(), Error::FalseAsk, "{query}");
+    }
+}
+
+#[test]
+fn holder_bounds_its_choices_per_issuer() {
+    let a = SecretKey::generate();
+    let req = request("ASK { ?s <urn:role> <urn:editor> }", &[&a]);
+    let data: Vec<_> = (0..=MAX_SELECTIONS)
+        .map(|i| {
+            let claim = format!("<urn:member:{i}> <urn:role> <urn:editor> .");
+            issue(&a, &document(0, &claim)).unwrap()
+        })
+        .collect();
     assert_eq!(
-        prove(&req, &[first, second]).unwrap_err(),
-        Error::UntrustedIssuer
+        prove(&req, &data).unwrap_err(),
+        Error::SelectionLimit {
+            limit: MAX_SELECTIONS
+        }
     );
+    let p = prove(&req, &data[..MAX_SELECTIONS]).unwrap();
+    assert_eq!(verify(&req, &p), Ok(ResultKind::Contained));
 }
 
 #[test]

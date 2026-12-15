@@ -1317,18 +1317,8 @@ fn selective_filters_require_a_binding_in_every_union_branch() {
 
 fn bbs_member(issuer: &str, method: &str) -> (sd::BaseCredential, IssuerKey) {
     let signing = sparq_zkrdf::bbs::SecretKey::generate();
-    let doc = format!(
-        "<{method}:credential> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
-         <{method}:credential> <https://www.w3.org/2018/credentials#issuer> <{issuer}> .
-         _:member <urn:role> <urn:editor> .
-         _:member <urn:team> <urn:blue> ."
-    );
-    let triples = oxttl::NTriplesParser::new()
-        .for_slice(doc.as_bytes())
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
     (
-        sd::issue_bbs(&triples, method, None, &signing).unwrap(),
+        bbs_credential(issuer, method, &signing, "editor"),
         IssuerKey {
             issuer: issuer.into(),
             verification_method: method.into(),
@@ -1337,25 +1327,125 @@ fn bbs_member(issuer: &str, method: &str) -> (sd::BaseCredential, IssuerKey) {
     )
 }
 
+fn bbs_credential(
+    issuer: &str,
+    method: &str,
+    signing: &sparq_zkrdf::bbs::SecretKey,
+    role: &str,
+) -> sd::BaseCredential {
+    let doc = format!(
+        "<{method}:credential> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
+         <{method}:credential> <https://www.w3.org/2018/credentials#issuer> <{issuer}> .
+         _:member <urn:role> <urn:{role}> .
+         _:member <urn:team> <urn:blue> ."
+    );
+    let triples = oxttl::NTriplesParser::new()
+        .for_slice(doc.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    sd::issue_bbs(&triples, method, None, signing).unwrap()
+}
+
+#[test]
+fn bbs_holder_presents_one_credential_per_issuer_that_answers() {
+    let method = &SelectiveDisclosureBbs;
+    let (editor, key) = bbs_member("urn:issuer", "urn:key:1");
+    let signing = sparq_zkrdf::bbs::SecretKey::generate();
+    let admin = bbs_credential("urn:issuer", "urn:key:2", &signing, "admin");
+    let keys = [
+        key,
+        IssuerKey {
+            issuer: "urn:issuer".into(),
+            verification_method: "urn:key:2".into(),
+            key: Key::Bbs2023(signing.public_key()),
+        },
+    ];
+    let wallet = Wallet {
+        bbs: vec![editor, admin],
+        ..Wallet::default()
+    };
+    // The holder's order puts one of the two first. Each query is answered
+    // only by one of them, so one of the two needs the second choice.
+    for role in ["editor", "admin"] {
+        let req = request(
+            &format!("ASK {{ ?x <urn:role> <urn:{role}> }}"),
+            &keys,
+            &[method],
+        );
+        let p = prove(method, &req, &wallet, &options()).unwrap();
+        assert_eq!(p.result, Answer::Ask(true));
+        assert_eq!(
+            verify(method, &req, &p.encode(), &verifier(&Store::default())),
+            Ok(p)
+        );
+    }
+    // Neither credential answers alone, and a false ASK is refused as for one credential.
+    for query in [
+        "ASK { ?x <urn:role> <urn:owner> }",
+        "ASK { ?x <urn:role> <urn:editor> . ?y <urn:role> <urn:admin> }",
+    ] {
+        let req = request(query, &keys, &[method]);
+        assert_eq!(
+            prove(method, &req, &wallet, &options()),
+            Err(Rejection::RequiresCompleteDataset),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn bbs_holder_bounds_its_choices_per_issuer() {
+    let method = &SelectiveDisclosureBbs;
+    let limit = sparq_zkrdf::MAX_SELECTIONS;
+    let mut keys = Vec::new();
+    let mut wallet = Wallet::default();
+    // Nine and eight credentials from two issuers give 72 choices.
+    for (issuer, count) in [("urn:a", 9), ("urn:b", 8)] {
+        let signing = sparq_zkrdf::bbs::SecretKey::generate();
+        let vm = format!("{issuer}:key");
+        for i in 0..count {
+            let role = format!("role{i}");
+            wallet
+                .bbs
+                .push(bbs_credential(issuer, &vm, &signing, &role));
+        }
+        keys.push(IssuerKey {
+            issuer: issuer.into(),
+            verification_method: vm,
+            key: Key::Bbs2023(signing.public_key()),
+        });
+    }
+    let req = request("ASK { ?x <urn:team> <urn:blue> }", &keys, &[method]);
+    assert_eq!(
+        prove(method, &req, &wallet, &options()),
+        Err(Rejection::SelectionLimit { limit })
+    );
+}
+
 #[test]
 fn bbs_verifier_requires_distinct_issuers_across_disclosed_views() {
     use sha2::{Digest as _, Sha256};
 
     let (base, key) = bbs_member("urn:issuer", "urn:key");
-    let keys = [key];
+    // A second credential of the same issuer, under another key.
+    let (other, other_key) = bbs_member("urn:issuer", "urn:key:2");
+    let keys = [key, other_key];
     let method = &SelectiveDisclosureBbs;
-    for query in [
+    for (query, second) in [
         "PREFIX vcq: <https://w3id.org/sparq/vcq#>
          ASK { GRAPH vcq:verifiedIssuers { ?g1 vcq:verifiedIssuer ?i . ?g2 vcq:verifiedIssuer ?i }
                FILTER(?g1 != ?g2) }",
         "ASK { ?x <urn:role> <urn:editor> . ?y <urn:role> <urn:editor> FILTER(?x != ?y) }",
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|query| [(query, &base), (query, &other)])
+    {
         let req = request(query, &keys, &[method]);
         let digest = req.digest().unwrap();
         let views = [
             base.derive_bbs(&digest, |t| t.predicate.as_str() == "urn:role")
                 .unwrap(),
-            base.derive_bbs(&digest, |_| true).unwrap(),
+            second.derive_bbs(&digest, |_| true).unwrap(),
         ];
         assert_ne!(views[0].document, views[1].document);
         // Commit to the two canonical documents independently of holder admission.
@@ -1412,7 +1502,8 @@ fn bbs_credential_graphs_are_distinct_by_issuer_even_across_keys() {
         );
         let result = prove(method, &req, &wallet, &options());
         if issuer == "urn:a" {
-            assert_eq!(result, Err(Rejection::Credential));
+            // The holder presents one of the two, over which the ASK is false.
+            assert_eq!(result, Err(Rejection::RequiresCompleteDataset));
         } else {
             let p = result.unwrap();
             assert_eq!(p.result, Answer::Ask(true));

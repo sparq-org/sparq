@@ -20,6 +20,11 @@ pub enum Error {
     Capacity,
     Evaluation,
     WrongAnswer,
+    /// The holder would need more than `limit` ([`MAX_SELECTIONS`]) choices of
+    /// one credential per issuer IRI.
+    SelectionLimit {
+        limit: usize,
+    },
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -36,12 +41,15 @@ use query::{Claims, Plan};
 pub use rdf::{issue, Credential, View};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub type Fact = [Term; 3];
 
 // Match the disclosure limit without depending on the detached evaluator.
 const MAX_CREDENTIALS: usize = 4;
+
+/// The most choices of one credential per issuer IRI that [`prove`] tries.
+pub const MAX_SELECTIONS: usize = 64;
 
 fn check_view_count(count: usize) -> Result<()> {
     if count > MAX_CREDENTIALS {
@@ -238,9 +246,81 @@ fn challenge(
     ))
 }
 
+// A view holds at most one credential per issuer IRI. When the wallet has
+// several from one issuer, try each choice in order of issuer IRI and document
+// hash, and use the first under which the ASK holds, or else the first choice.
+fn choose<'a>(
+    request: &QueryRequest,
+    plan: &Plan,
+    credentials: &'a [Credential],
+) -> Result<Vec<&'a Credential>> {
+    let mut groups = BTreeMap::<&str, Vec<_>>::new();
+    for (index, credential) in credentials.iter().enumerate() {
+        if let Some(entry) = request
+            .trusted_issuers
+            .iter()
+            .find(|entry| entry.key == credential.issuer)
+        {
+            let group = groups.entry(&entry.issuer).or_default();
+            group.push((credential.document_hash(), index));
+        }
+    }
+    let groups: Vec<_> = groups
+        .into_values()
+        .filter(|group| group.len() > 1)
+        .map(|mut group| {
+            group.sort();
+            group
+        })
+        .collect();
+    let choices = groups
+        .iter()
+        .try_fold(1usize, |n, group| {
+            n.checked_mul(group.len()).filter(|&n| n <= MAX_SELECTIONS)
+        })
+        .ok_or(Error::SelectionLimit {
+            limit: MAX_SELECTIONS,
+        })?;
+    let subset = |mut choice: usize| {
+        let mut left_out = HashSet::new();
+        for group in groups.iter().rev() {
+            let keep = choice % group.len();
+            choice /= group.len();
+            left_out.extend(
+                group
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j != keep)
+                    .map(|(_, &(_, index))| index),
+            );
+        }
+        credentials
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !left_out.contains(index))
+            .map(|(_, credential)| credential)
+            .collect::<Vec<_>>()
+    };
+    if choices > 1 {
+        for choice in 0..choices {
+            let selection = subset(choice);
+            let facts = selection
+                .iter()
+                .flat_map(|c| c.facts.iter().cloned())
+                .collect();
+            if !plan.evaluate(facts, &Claims::new())?.is_empty() {
+                return Ok(selection);
+            }
+        }
+    }
+    Ok(subset(0))
+}
+
 /// Include the facts supporting the ASK and the root metadata of each contributing credential.
+/// From several credentials of one issuer IRI, the holder presents at most one.
 pub fn prove(request: &QueryRequest, credentials: &[Credential]) -> Result<Presentation> {
     let plan = request.plan()?;
+    let credentials = choose(request, &plan, credentials)?;
     let facts = credentials
         .iter()
         .flat_map(|c| c.facts.iter().cloned())

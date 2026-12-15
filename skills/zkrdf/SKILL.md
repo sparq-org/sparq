@@ -66,6 +66,9 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
 - Present one to four contributing credentials, at most one per issuer IRI
   across all authorized keys. Unused wallet entries do not count. A fifth
   view returns `Error::Capacity` on proof generation, decoding and verification.
+  From several credentials of one issuer, `prove` presents the first, in order
+  of document hash, under which the ASK holds. Beyond `MAX_SELECTIONS` choices
+  it returns `Error::SelectionLimit`.
 - Use a single BGP and conjunctive variable-versus-constant FILTERs. The
   [profile](../../crates/sparq-zkrdf/README.md) lists the exact operators and limits.
   Handle `AbsenceDependent`, `FalseAsk`, `Aggregate`,

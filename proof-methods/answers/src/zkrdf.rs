@@ -18,6 +18,7 @@ fn refusal(error: Error) -> Rejection {
         Error::Capacity => Rejection::Capacity,
         Error::WrongAnswer => Rejection::ResultMismatch,
         Error::InvalidProof | Error::Evaluation => Rejection::InvalidProof,
+        Error::SelectionLimit { limit } => Rejection::SelectionLimit { limit },
     }
 }
 

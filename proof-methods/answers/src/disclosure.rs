@@ -229,6 +229,7 @@ fn decode_disclosed(bytes: &[u8]) -> Outcome<Disclosed> {
     serde_json::from_slice(bytes).map_err(|_| Rejection::Malformed)
 }
 
+#[derive(Clone)]
 struct VerifiedView {
     hash: Digest,
     scoped_key: Option<Vec<u8>>,
@@ -276,31 +277,50 @@ fn evaluate(
             None
         }
     };
-    let mut entries = Vec::new();
-    for credential in &data.credentials {
-        let doc = parse(&credential.document)?;
-        let canonical = sd::canonical(&doc)?;
-        let (_, issuer) = credential_root(&doc)?;
-        let scoped_key = match method {
-            Reevaluation::Full(_) => None,
-            Reevaluation::Selective(suite) => {
-                verify_sd(req, credential, &doc, &issuer, suite, digest)?
-            }
-        };
-        entries.push(VerifiedView {
-            hash: Sha256::digest(&canonical).into(),
-            scoped_key,
-            issuer,
-            canonical,
-        });
-    }
+    let entries = data
+        .credentials
+        .iter()
+        .map(|credential| view(req, credential, digest, method))
+        .collect::<Outcome<_>>()?;
+    answer(req, digest, data.salt, entries, method, full_commitment)
+}
+
+fn view(
+    req: &Request,
+    credential: &SignedCredential,
+    digest: Digest,
+    method: Reevaluation,
+) -> Outcome<VerifiedView> {
+    let doc = parse(&credential.document)?;
+    let canonical = sd::canonical(&doc)?;
+    let (_, issuer) = credential_root(&doc)?;
+    let scoped_key = match method {
+        Reevaluation::Full(_) => None,
+        Reevaluation::Selective(suite) => verify_sd(req, credential, &doc, &issuer, suite, digest)?,
+    };
+    Ok(VerifiedView {
+        hash: Sha256::digest(&canonical).into(),
+        scoped_key,
+        issuer,
+        canonical,
+    })
+}
+
+fn answer(
+    req: &Request,
+    digest: Digest,
+    salt: Digest,
+    mut entries: Vec<VerifiedView>,
+    method: Reevaluation,
+    full_commitment: Option<Digest>,
+) -> Outcome<(Answer, Digest)> {
     order(&mut entries, method)?;
     let commitment = if let Some(full) = full_commitment {
         full
     } else {
         let mut hash = Sha256::new();
         hash.update(b"sparq:selective-disclosure:v1\0");
-        hash.update(data.salt);
+        hash.update(salt);
         for entry in &entries {
             hash.update(entry.hash);
         }
@@ -367,6 +387,80 @@ fn evaluate(
     Ok((answer, commitment))
 }
 
+// Baseline BBS admits one credential per issuer. Of several from one issuer,
+// present the first choice, in order of issuer IRI and document hash, under
+// which the ASK holds over the disclosed views, or else the first choice.
+fn select_bbs(
+    req: &Request,
+    digest: Digest,
+    salt: Digest,
+    bases: &[sd::BaseCredential],
+    select: impl Fn(&Triple) -> bool,
+) -> Outcome<Vec<SignedCredential>> {
+    let mut groups = BTreeMap::<NamedNode, Vec<_>>::new();
+    for base in bases {
+        let (_, issuer) = credential_root(&base.document)?;
+        let hash: Digest = Sha256::digest(sd::canonical(&base.document)?).into();
+        groups.entry(issuer).or_default().push((hash, base));
+    }
+    check_count(groups.len())?;
+    let limit = sparq_zkrdf::MAX_SELECTIONS;
+    let choices = groups
+        .values()
+        .try_fold(1usize, |n, group| {
+            n.checked_mul(group.len()).filter(|&n| n <= limit)
+        })
+        .ok_or(Rejection::SelectionLimit { limit })?;
+    let derived = groups
+        .into_values()
+        .map(|mut group| {
+            group.sort_by_key(|&(hash, _)| hash);
+            group
+                .iter()
+                .map(|(_, base)| base.derive_bbs(&digest, &select))
+                .collect::<Outcome<Vec<_>>>()
+        })
+        .collect::<Outcome<Vec<_>>>()?;
+    let pick = |mut choice: usize| {
+        let mut picks = vec![0; derived.len()];
+        for (k, group) in derived.iter().enumerate().rev() {
+            picks[k] = choice % group.len();
+            choice /= group.len();
+        }
+        picks
+    };
+    let chosen = |choice| {
+        pick(choice)
+            .into_iter()
+            .zip(&derived)
+            .map(|(j, group)| group[j].clone())
+            .collect()
+    };
+    if choices > 1 {
+        let method = SELECTIVE_DISCLOSURE_BBS;
+        let views = derived
+            .iter()
+            .map(|group| {
+                group
+                    .iter()
+                    .map(|credential| view(req, credential, digest, method))
+                    .collect::<Outcome<Vec<_>>>()
+            })
+            .collect::<Outcome<Vec<_>>>()?;
+        for choice in 0..choices {
+            let entries = pick(choice)
+                .into_iter()
+                .zip(&views)
+                .map(|(j, group)| group[j].clone())
+                .collect();
+            if answer(req, digest, salt, entries, method, None)?.0 == Answer::Ask(true) {
+                return Ok(chosen(choice));
+            }
+        }
+    }
+    Ok(chosen(0))
+}
+
 /// Re-evaluate complete signed credentials, or only authenticated disclosed statements.
 #[derive(Clone, Copy)]
 pub enum Reevaluation {
@@ -424,20 +518,19 @@ impl ProofMethod for Reevaluation {
                 credentials.to_vec()
             }
             Self::Selective(suite) => {
-                let bases = match suite {
-                    SdCryptosuite::EcdsaSd2023 => &wallet.selective,
-                    SdCryptosuite::Bbs2023 => &wallet.bbs,
-                };
-                check_count(bases.len())?;
                 let patterns = query::check(req, &self.declaration(), None)?;
                 let select = |t: &Triple| patterns.iter().any(|p| query::matches(p, t));
-                bases
-                    .iter()
-                    .map(|base| match suite {
-                        SdCryptosuite::EcdsaSd2023 => base.derive(select),
-                        SdCryptosuite::Bbs2023 => base.derive_bbs(&digest, select),
-                    })
-                    .collect::<Outcome<_>>()?
+                match suite {
+                    SdCryptosuite::EcdsaSd2023 => {
+                        check_count(wallet.selective.len())?;
+                        wallet
+                            .selective
+                            .iter()
+                            .map(|base| base.derive(select))
+                            .collect::<Outcome<_>>()?
+                    }
+                    SdCryptosuite::Bbs2023 => select_bbs(req, digest, salt, &wallet.bbs, select)?,
+                }
             }
         };
         let disclosed = Disclosed {

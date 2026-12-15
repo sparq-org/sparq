@@ -138,6 +138,9 @@ non-mandatory statement. The proof configuration and mandatory statements
 supply the signed header. The presentation header binds the request digest.
 The holder and verifier allow at most one BBS credential per authorized
 issuer IRI in each presentation, even when the issuer has several keys.
+From several of one issuer, the holder presents the first, in order of document
+hash, under which the ASK holds. Beyond `sparq_zkrdf::MAX_SELECTIONS` choices
+it returns `Rejection::SelectionLimit`.
 Variable GRAPH names can identify the resulting credential graphs.
 The anonymous holder-binding and pseudonym extensions are outside this profile.
 

@@ -114,7 +114,10 @@ evidence hooks on the trait alone do not implement the protocol checks.
   `sd::Bbs2023 { presentation_header: &digest }` and the independently
   authorized compressed G2 key. Obtain the digest from the stored request.
   Present at most one BBS credential per authorized issuer IRI, even across
-  different keys. Both selective suites allow variable GRAPH names.
+  different keys. From several of one issuer, the holder presents the first,
+  in order of document hash, under which the ASK holds. Beyond
+  `sparq_zkrdf::MAX_SELECTIONS` choices it returns `Rejection::SelectionLimit`.
+  Both selective suites allow variable GRAPH names.
 - Full and selective disclosure accept one to four credentials. Both selective
   adapters use bounded RDFC-1.0 for documents and proof configurations.
 - Both adapters compute the proof map using Appendix A identifiers for the
@@ -129,7 +132,7 @@ evidence hooks on the trait alone do not implement the protocol checks.
   offer `ZkRdf.declaration()` and allow `Mode::Disclosed`. Use the same
   `exchange` function with `&ZkRdf`. The adapter passes the request digest as
   the inner challenge. Use distinct keys. Present one to four contributing
-  credentials, at most one per issuer IRI. Each contributing view must show the
+  credentials, at most one per issuer IRI, chosen as for the BBS suite. Each contributing view must show the
   credential type and the authorized issuer IRI on one root. The commitment
   covers only the selected view, including hidden-term placeholders.
   Leave `Options::salt` unset.
