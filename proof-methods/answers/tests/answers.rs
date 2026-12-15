@@ -24,7 +24,7 @@ fn compare(query: &str, wallet: &Wallet, keys: &[IssuerKey], circuit: Option<&Ci
         match method.declaration().profile {
             QueryProfile::PositiveDisclosed if query == Q1 => {
                 let reason = if method.declaration().iri == sparq_zkrdf::iri() {
-                    Rejection::ZkRdf(sparq_zkrdf::Error::FalseAsk)
+                    Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable)
                 } else {
                     Rejection::RequiresCompleteDataset
                 };
@@ -1390,6 +1390,124 @@ fn bbs_holder_presents_one_credential_per_issuer_that_answers() {
             Err(Rejection::RequiresCompleteDataset),
             "{query}"
         );
+    }
+}
+
+#[test]
+fn bbs_holder_presents_the_same_credential_in_either_wallet_order() {
+    let method = &SelectiveDisclosureBbs;
+    let signing = [1, 2].map(|_| sparq_zkrdf::bbs::SecretKey::generate());
+    let keys = [1, 2].map(|i| IssuerKey {
+        issuer: "urn:issuer".into(),
+        verification_method: format!("urn:key:{i}"),
+        key: Key::Bbs2023(signing[i - 1].public_key()),
+    });
+    let member = |i: usize| {
+        bbs_credential(
+            "urn:issuer",
+            &format!("urn:key:{i}"),
+            &signing[i - 1],
+            "editor",
+        )
+    };
+    let req = request("ASK { ?x <urn:role> <urn:editor> }", &keys, &[method]);
+    // Both answer. Report whether the presented credential is the first.
+    let presents_first = |bbs| {
+        let wallet = Wallet {
+            bbs,
+            ..Wallet::default()
+        };
+        let p = prove(method, &req, &wallet, &options()).unwrap();
+        assert_eq!(p.result, Answer::Ask(true));
+        let proof = String::from_utf8(proof_bytes(&p)).unwrap();
+        assert_ne!(proof.contains("urn:key:1"), proof.contains("urn:key:2"));
+        proof.contains("urn:key:1")
+    };
+    assert_eq!(
+        presents_first(vec![member(1), member(2)]),
+        presents_first(vec![member(2), member(1)])
+    );
+}
+
+#[test]
+fn bbs_holder_finds_a_later_choice_across_two_issuers() {
+    let method = &SelectiveDisclosureBbs;
+    let mut keys = Vec::new();
+    let mut wallet = Wallet::default();
+    for issuer in ["urn:a", "urn:b"] {
+        let signing = sparq_zkrdf::bbs::SecretKey::generate();
+        let vm = format!("{issuer}:key");
+        for i in 0..2 {
+            let role = format!("{}{i}", &issuer[4..]);
+            wallet
+                .bbs
+                .push(bbs_credential(issuer, &vm, &signing, &role));
+        }
+        keys.push(IssuerKey {
+            issuer: issuer.into(),
+            verification_method: vm,
+            key: Key::Bbs2023(signing.public_key()),
+        });
+    }
+    // Only the pair (a_i, b_j) answers. One of the four pairs is the last
+    // choice in each group.
+    for (i, j) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        let query = format!("ASK {{ ?x <urn:role> <urn:a{i}> . ?y <urn:role> <urn:b{j}> }}");
+        let req = request(&query, &keys, &[method]);
+        let p = prove(method, &req, &wallet, &options()).unwrap();
+        assert_eq!(p.result, Answer::Ask(true), "{query}");
+        assert_eq!(
+            verify(method, &req, &p.encode(), &verifier(&Store::default())),
+            Ok(p)
+        );
+    }
+}
+
+#[test]
+fn bbs_holder_moves_past_a_choice_over_the_size_limit() {
+    let method = &SelectiveDisclosureBbs;
+    let signing = sparq_zkrdf::bbs::SecretKey::generate();
+    let key = IssuerKey {
+        issuer: "urn:issuer".into(),
+        verification_method: "urn:key".into(),
+        key: Key::Bbs2023(signing.public_key()),
+    };
+    let credential = |note: &str| {
+        let doc = format!(
+            "<urn:key:credential> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
+             <urn:key:credential> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .
+             _:member <urn:role> <urn:editor> .
+             _:member <urn:note> \"{note}\" ."
+        );
+        let triples = oxttl::NTriplesParser::new()
+            .for_slice(doc.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        sd::issue_bbs(&triples, "urn:key", None, &signing).unwrap()
+    };
+    let req = request(
+        "ASK { ?x <urn:role> <urn:editor> . ?x <urn:note> ?n }",
+        std::slice::from_ref(&key),
+        &[method],
+    );
+    // The long note exceeds the disclosed document limit. Whichever of the
+    // two comes first in the holder's order, the short one is presented.
+    let long = || credential(&"x".repeat(9_000));
+    let single = Wallet {
+        bbs: vec![long()],
+        ..Wallet::default()
+    };
+    assert_eq!(
+        prove(method, &req, &single, &options()),
+        Err(Rejection::Capacity)
+    );
+    for k in 0..8 {
+        let wallet = Wallet {
+            bbs: vec![long(), credential(&format!("short {k}"))],
+            ..Wallet::default()
+        };
+        let p = prove(method, &req, &wallet, &options()).unwrap();
+        assert_eq!(p.result, Answer::Ask(true));
     }
 }
 

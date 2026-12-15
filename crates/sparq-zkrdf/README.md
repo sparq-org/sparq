@@ -48,10 +48,13 @@ can omit facts and credentials, so a refusal cannot establish absence.
 
 Each presentation contains one to four contributing credentials. The holder
 and verifier allow at most one per authorized issuer IRI, even when several
-keys belong to that issuer. Unused wallet entries do not count. From several
-credentials of one issuer, `prove` presents the first, in order of document
-hash, under which the ASK holds. Beyond `MAX_SELECTIONS` choices it returns
-`Error::SelectionLimit`.
+keys belong to that issuer. Unused wallet entries do not count. When the
+credentials holding facts of the solutions share an issuer IRI, `prove` keeps
+one of each such issuer. It tries the choices first by issuer IRI, then by the
+hash of the signed N-Triples, and presents the first that proves. A failing
+choice moves to the next. Beyond `MAX_SELECTIONS` choices it returns
+`Error::SelectionLimit`. When no choice makes the ASK true, it returns
+`Error::ResultNotProvable`, the specification's `RESULT_NOT_PROVABLE_ERROR`.
 
 Use one nonempty basic graph pattern with variable joins and optional conjunctive
 FILTERs comparing

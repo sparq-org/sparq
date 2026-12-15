@@ -92,7 +92,7 @@ fn open_world_methods_admit_only_true_positive_asks() {
     );
     assert_eq!(
         outcome(Method::ZkRdf, "Q1", 1),
-        Some(Rejection::ZkRdf(sparq_zkrdf::Error::FalseAsk))
+        Some(Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable))
     );
     assert_eq!(
         outcome(Method::ZkRdf, "Q4-ask", 1),

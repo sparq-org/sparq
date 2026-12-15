@@ -387,9 +387,27 @@ fn answer(
     Ok((answer, commitment))
 }
 
-// Baseline BBS admits one credential per issuer. Of several from one issuer,
-// present the first choice, in order of issuer IRI and document hash, under
-// which the ASK holds over the disclosed views, or else the first choice.
+type Derived = (SignedCredential, VerifiedView);
+
+// The number of choices of one credential per group, if it is at most
+// `sparq_zkrdf::MAX_SELECTIONS`.
+fn selection_count(sizes: impl IntoIterator<Item = usize>) -> Outcome<usize> {
+    let limit = sparq_zkrdf::MAX_SELECTIONS;
+    sizes
+        .into_iter()
+        .try_fold(1usize, |n, size| {
+            n.checked_mul(size).filter(|&n| n <= limit)
+        })
+        .ok_or(Rejection::SelectionLimit { limit })
+}
+
+// Baseline BBS admits one credential per issuer IRI, and the holder presents
+// one for every issuer IRI of the wallet. Group by the issuer IRI of each
+// credential root and check both counts before any hashing. Order a group of
+// several by the hash of its canonical base document. Choices run in order of
+// issuer IRI and then of that hash. A SELECT takes the first choice. An ASK
+// takes the first choice under which it holds over the disclosed views; a
+// choice that fails, including on size, moves to the next.
 fn select_bbs(
     req: &Request,
     digest: Digest,
@@ -397,68 +415,90 @@ fn select_bbs(
     bases: &[sd::BaseCredential],
     select: impl Fn(&Triple) -> bool,
 ) -> Outcome<Vec<SignedCredential>> {
-    let mut groups = BTreeMap::<NamedNode, Vec<_>>::new();
+    let mut groups = BTreeMap::<NamedNode, Vec<&sd::BaseCredential>>::new();
     for base in bases {
         let (_, issuer) = credential_root(&base.document)?;
-        let hash: Digest = Sha256::digest(sd::canonical(&base.document)?).into();
-        groups.entry(issuer).or_default().push((hash, base));
+        groups.entry(issuer).or_default().push(base);
     }
     check_count(groups.len())?;
-    let limit = sparq_zkrdf::MAX_SELECTIONS;
-    let choices = groups
-        .values()
-        .try_fold(1usize, |n, group| {
-            n.checked_mul(group.len()).filter(|&n| n <= limit)
-        })
-        .ok_or(Rejection::SelectionLimit { limit })?;
-    let derived = groups
-        .into_values()
-        .map(|mut group| {
-            group.sort_by_key(|&(hash, _)| hash);
-            group
-                .iter()
-                .map(|(_, base)| base.derive_bbs(&digest, &select))
-                .collect::<Outcome<Vec<_>>>()
-        })
-        .collect::<Outcome<Vec<_>>>()?;
+    let choices = selection_count(groups.values().map(Vec::len))?;
+    let mut groups: Vec<_> = groups.into_values().collect();
+    for group in groups.iter_mut().filter(|group| group.len() > 1) {
+        let mut keyed = group
+            .iter()
+            .map(|&base| {
+                let hash: Digest = Sha256::digest(sd::canonical(&base.document)?).into();
+                Ok((hash, base))
+            })
+            .collect::<Outcome<Vec<_>>>()?;
+        keyed.sort_by_key(|&(hash, _)| hash);
+        *group = keyed.into_iter().map(|(_, base)| base).collect();
+    }
+    // The last group varies fastest.
     let pick = |mut choice: usize| {
-        let mut picks = vec![0; derived.len()];
-        for (k, group) in derived.iter().enumerate().rev() {
+        let mut picks = vec![0; groups.len()];
+        for (k, group) in groups.iter().enumerate().rev() {
             picks[k] = choice % group.len();
             choice /= group.len();
         }
         picks
     };
-    let chosen = |choice| {
-        pick(choice)
-            .into_iter()
-            .zip(&derived)
-            .map(|(j, group)| group[j].clone())
-            .collect()
-    };
-    if choices > 1 {
-        let method = SELECTIVE_DISCLOSURE_BBS;
-        let views = derived
+    let ask = matches!(
+        spargebra::SparqlParser::new().parse_query(&req.query),
+        Ok(spargebra::Query::Ask { .. })
+    );
+    if choices == 1 || !ask {
+        return groups
             .iter()
-            .map(|group| {
-                group
-                    .iter()
-                    .map(|credential| view(req, credential, digest, method))
-                    .collect::<Outcome<Vec<_>>>()
+            .zip(pick(0))
+            .map(|(group, j)| group[j].derive_bbs(&digest, &select))
+            .collect();
+    }
+    let method = SELECTIVE_DISCLOSURE_BBS;
+    // Derive and verify each credential once, when a choice first needs it.
+    let mut derived: Vec<Vec<Option<Outcome<Derived>>>> =
+        groups.iter().map(|group| vec![None; group.len()]).collect();
+    let mut first_false = None;
+    let mut first_error = None;
+    for choice in 0..choices {
+        let candidate = pick(choice)
+            .into_iter()
+            .enumerate()
+            .map(|(k, j)| {
+                derived[k][j]
+                    .get_or_insert_with(|| {
+                        let credential = groups[k][j].derive_bbs(&digest, &select)?;
+                        let view = view(req, &credential, digest, method)?;
+                        Ok((credential, view))
+                    })
+                    .clone()
             })
-            .collect::<Outcome<Vec<_>>>()?;
-        for choice in 0..choices {
-            let entries = pick(choice)
-                .into_iter()
-                .zip(&views)
-                .map(|(j, group)| group[j].clone())
-                .collect();
-            if answer(req, digest, salt, entries, method, None)?.0 == Answer::Ask(true) {
-                return Ok(chosen(choice));
+            .collect::<Outcome<Vec<_>>>();
+        let outcome = candidate.and_then(|candidate| {
+            let (credentials, views): (Vec<_>, Vec<_>) = candidate.into_iter().unzip();
+            auth::check_rdf_sizes(&credentials).map_err(|_| Rejection::Capacity)?;
+            Ok((
+                answer(req, digest, salt, views, method, None)?.0,
+                credentials,
+            ))
+        });
+        match outcome {
+            Ok((Answer::Ask(true), credentials)) => return Ok(credentials),
+            Ok((_, credentials)) => {
+                first_false.get_or_insert(credentials);
+            }
+            Err(error) => {
+                first_error.get_or_insert(error);
             }
         }
     }
-    Ok(chosen(0))
+    // No choice answers. Present the first that evaluates, so that the
+    // exchange refuses the false ASK as for a single credential.
+    match (first_false, first_error) {
+        (Some(credentials), _) => Ok(credentials),
+        (None, Some(error)) => Err(error),
+        (None, None) => Err(Rejection::Credential),
+    }
 }
 
 /// Re-evaluate complete signed credentials, or only authenticated disclosed statements.
@@ -564,6 +604,18 @@ impl ProofMethod for Reevaluation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_count_is_bounded_by_the_product() {
+        let limit = sparq_zkrdf::MAX_SELECTIONS;
+        assert_eq!(selection_count([1, 1, 1, 1]), Ok(1));
+        assert_eq!(selection_count([8, 8]), Ok(limit));
+        assert_eq!(selection_count([4, 4, 4]), Ok(limit));
+        let over = Err(Rejection::SelectionLimit { limit });
+        assert_eq!(selection_count([8, 9]), over);
+        assert_eq!(selection_count([limit + 1]), over);
+        assert_eq!(selection_count([usize::MAX, 2]), over);
+    }
 
     #[test]
     fn view_order_uses_the_hash_before_the_scoped_key() {
