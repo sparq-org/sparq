@@ -197,7 +197,8 @@ impl Credential {
                 if l.value().len() > crate::credential::CREATION_CAPACITY {
                     return Err(Error::Capacity("opening profile metadata bytes".into()));
                 }
-                sparq_vc::validate_created(l.value())
+                // Data Integrity writes `created` as an xsd:dateTimeStamp.
+                sparq_vc::validate_created_zoned(l.value())
                     .map_err(|_| Error::Invalid("RDFC created".into()))?;
                 Some(l.value())
             }

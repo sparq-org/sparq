@@ -277,6 +277,17 @@ fn w3c_rdfc_opening_and_query_controls() {
             .into(),
     );
     reject(render(&data, &trace), "config_and_hint", "RDFC signature");
+    // A configuration and hint without a time zone fail before the signature.
+    let mut local_config = credentials[0].clone();
+    local_config.proof_config = local_config
+        .proof_config
+        .replace("23:36:38Z\"", "23:36:38\"");
+    data.openings[0].credential = &local_config;
+    data.openings[0].created = Some(
+        oxrdf::Literal::new_typed_literal("2023-02-24T23:36:38", oxrdf::vocab::xsd::DATE_TIME)
+            .into(),
+    );
+    reject(render(&data, &trace), "local_created", "RDFC created");
     data.openings[0].created = old_created;
     data.openings[0].credential = &credentials[0];
     data.openings[0].quads.swap(0, 1);
@@ -330,6 +341,11 @@ fn pair_plan() -> crate::plan::Plan {
 }
 
 fn issue(issuer: &str, day: u8, subject: &str, extra: &str) -> (Credential, TrustMember) {
+    let created = format!("2026-01-{day:02}T00:00:00Z");
+    issue_at(issuer, &created, subject, extra)
+}
+
+fn issue_at(issuer: &str, created: &str, subject: &str, extra: &str) -> (Credential, TrustMember) {
     use p256::ecdsa::{signature::Signer, SigningKey};
     let key = SigningKey::from_slice(&[9; 32]).unwrap();
     let member = TrustMember {
@@ -350,10 +366,7 @@ fn issue(issuer: &str, day: u8, subject: &str, extra: &str) -> (Credential, Trus
     ), issuer, subject, extra);
     let quads = sparq_canon::parse_nquads(&text).unwrap();
     let document = sparq_canon::canonicalize_quads_appendix_a_with::<Sha256>(&quads, None).unwrap();
-    let proof_config = configuration(
-        &member.verification_method,
-        Some(&format!("2026-01-{day:02}T00:00:00Z")),
-    );
+    let proof_config = configuration(&member.verification_method, Some(created));
     let signature: Signature = key.sign(&hash_data(&document, &proof_config));
     (
         Credential {
@@ -364,6 +377,34 @@ fn issue(issuer: &str, day: u8, subject: &str, extra: &str) -> (Credential, Trus
         },
         member,
     )
+}
+
+#[test]
+fn rdfc_creation_time_requires_a_time_zone() {
+    for created in [
+        "2026-12-01T12:00:00Z",
+        "2026-12-01T12:00:00+01:00",
+        "2026-12-01T12:00:00-14:00",
+        "2024-02-29T24:00:00Z",
+    ] {
+        let (c, member) = issue_at("urn:i", created, "urn:vc", "urn:claim");
+        c.open(PAIR_BYTES, &[member.digest().unwrap()])
+            .unwrap_or_else(|e| panic!("{created}: {e}"));
+    }
+    for created in [
+        "2026-12-01T12:00:00",
+        "2024-02-29T24:00:00",
+        "2026-12-01T12:00:00.5",
+    ] {
+        let (c, member) = issue_at("urn:i", created, "urn:vc", "urn:claim");
+        assert!(
+            matches!(
+                c.open(PAIR_BYTES, &[member.digest().unwrap()]),
+                Err(Error::Invalid(s)) if s == "RDFC created"
+            ),
+            "{created}"
+        );
+    }
 }
 
 #[test]
