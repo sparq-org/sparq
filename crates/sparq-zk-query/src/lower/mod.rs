@@ -93,6 +93,7 @@ pub(crate) fn lower_with_table_rows(
             opening_profile: crate::capacity::OpeningProfile::default(),
             envelope_features: crate::plan::EnvelopeFeatures::default(),
             issuer_suite: crate::plan::IssuerSuite::default(),
+            commitment_hash: crate::plan::CommitmentHash::default(),
             credential_quad_bounds: vec![],
             nodes: vec![],
             parameters: vec![],

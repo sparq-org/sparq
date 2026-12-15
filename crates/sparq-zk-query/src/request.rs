@@ -13,7 +13,7 @@ use crate::{
     capacity::{Bounds, OpeningProfile},
     envelope_policy::{self, PolicyInput},
     lower::lower_with_table_rows,
-    plan::{EnvelopeFeatures, Plan, ResultForm},
+    plan::{CommitmentHash, EnvelopeFeatures, Plan, ResultForm},
     Error,
 };
 
@@ -63,6 +63,7 @@ pub struct Request {
     table_row_bounds: Option<Vec<u32>>,
     opening_profile: OpeningProfile,
     envelope_features: EnvelopeFeatures,
+    commitment_hash: CommitmentHash,
     signature_mode: SignatureMode,
     issuer_policy: IssuerPolicy,
     issuer_evidence_len: Option<usize>,
@@ -78,6 +79,7 @@ pub(crate) fn shaped_plan(
     features: EnvelopeFeatures,
     quad_bounds: Option<&[u32]>,
     table_rows: Option<&[u32]>,
+    commitment: CommitmentHash,
 ) -> Result<Plan, Error> {
     if let Some(bytes) = profile.ecdsa_bounds() {
         bytes.check(0, 0)?;
@@ -86,10 +88,16 @@ pub(crate) fn shaped_plan(
                 "ecdsa-rdfc-2019 optional envelope".into(),
             ));
         }
+        if commitment != CommitmentHash::Sha256 {
+            return Err(Error::Unsupported(
+                "ecdsa-rdfc-2019 Poseidon2 commitment".into(),
+            ));
+        }
     }
     let mut plan = lower_with_table_rows(query, bounds, table_rows)?
         .with_opening_profile(profile)
-        .with_envelope_features(features);
+        .with_envelope_features(features)
+        .with_commitment_hash(commitment);
     if let Some(quad_bounds) = quad_bounds {
         plan = plan.with_credential_quad_bounds(quad_bounds)?;
     }
@@ -402,14 +410,18 @@ impl Request {
             .as_ref()
             .map(EnvelopeFeatures::from_policy)
             .unwrap_or_default();
-        let plan = shaped_plan(
-            stored.query(),
-            bounds,
-            opening_profile,
-            envelope_features,
-            quad_bounds,
-            table_rows,
-        )?;
+        let shape = |commitment| {
+            shaped_plan(
+                stored.query(),
+                bounds,
+                opening_profile,
+                envelope_features,
+                quad_bounds,
+                table_rows,
+                commitment,
+            )
+        };
+        let mut plan = shape(CommitmentHash::Sha256)?;
         let credential_quad_bounds = plan.credential_quad_bounds();
         let requirements = stored.requirements();
         if stored.base_iri().is_some() {
@@ -475,8 +487,13 @@ impl Request {
         if stored.form() != expected.0 || requirements.contract() != expected.1 {
             return Err(Error::Invalid("query form and result contract".into()));
         }
+        // The verifier's descriptor names the plan hash, which fixes the commitment
+        // hash. SHA-256 is tried first, so earlier requests are reconstructed unchanged.
         if requirements.methods() != [descriptor(&plan, &key)?] {
-            return Err(Error::Invalid("method descriptor".into()));
+            plan = shape(CommitmentHash::Poseidon2)
+                .ok()
+                .filter(|p| descriptor(p, &key).is_ok_and(|d| requirements.methods() == [d]))
+                .ok_or_else(|| Error::Invalid("method descriptor".into()))?;
         }
         let mut request = Self {
             stored,
@@ -490,6 +507,7 @@ impl Request {
             table_row_bounds: table_rows.map(<[u32]>::to_vec),
             opening_profile,
             envelope_features,
+            commitment_hash: plan.commitment_hash(),
             signature_mode: SignatureMode::Hidden,
             issuer_policy: IssuerPolicy::Listed,
             issuer_evidence_len: None,
@@ -642,6 +660,9 @@ impl Request {
     pub fn opening_profile(&self) -> OpeningProfile {
         self.opening_profile
     }
+    pub fn commitment_hash(&self) -> CommitmentHash {
+        self.commitment_hash
+    }
     pub fn key(&self) -> &[u8] {
         &self.key
     }
@@ -661,6 +682,7 @@ impl Request {
             self.envelope_features,
             Some(&self.credential_quad_bounds),
             self.table_row_bounds.as_deref(),
+            self.commitment_hash,
         )
     }
     /// Per-table row capacities stored with the request, if any.
@@ -723,6 +745,10 @@ fn canonical_request(request: &Request, plan: &Plan) -> Result<String, Error> {
             parameters["trustListDigest"] = serde_json::json!(URL_SAFE_NO_PAD.encode(sha256));
         }
         IssuerPolicy::Open => parameters["issuerPolicy"] = serde_json::json!("open"),
+    }
+    // Omission is the canonical encoding of the registered SHA-256 commitment.
+    if plan.commitment_hash() != CommitmentHash::Sha256 {
+        parameters["commitmentHash"] = serde_json::json!(plan.commitment_hash().name());
     }
     // Omission is the canonical encoding of the original hidden mode.
     if request.signature_mode == SignatureMode::Revealed {
