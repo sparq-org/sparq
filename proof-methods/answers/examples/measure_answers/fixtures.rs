@@ -162,7 +162,11 @@ pub struct Dataset {
 
 impl Dataset {
     pub fn new(n: usize, amounts: Amounts) -> Self {
-        let texts: Vec<_> = (0..n).map(|i| document(i, amounts)).collect();
+        Self::from_texts((0..n).map(|i| document(i, amounts)).collect())
+    }
+
+    /// A dataset of the given N-Triples documents, one credential each.
+    pub fn from_texts(texts: Vec<String>) -> Self {
         let triples = texts
             .iter()
             .map(|text| {
@@ -178,19 +182,23 @@ impl Dataset {
 
 /// One signing key per issuer and suite.
 pub struct Issuers {
+    iris: Vec<String>,
     ed25519: Vec<sparq_vc::SigningKey>,
     p256: Vec<p256::ecdsa::SigningKey>,
     bbs2023: Vec<sparq_zkrdf::bbs::SecretKey>,
     zkrdf: Vec<sparq_zkrdf::bbs::SecretKey>,
 }
 
-fn vm(index: usize, suffix: &str) -> String {
-    format!("{}#{suffix}", issuer_iri(index))
-}
-
 impl Issuers {
     pub fn generate(n: usize) -> Self {
+        Self::for_iris((0..n).map(issuer_iri).collect())
+    }
+
+    /// One issuer per IRI; credential `i` is signed by the issuer `iris[i]`.
+    pub fn for_iris(iris: Vec<String>) -> Self {
+        let n = iris.len();
         Self {
+            iris,
             ed25519: (0..n).map(|_| sparq_vc::SigningKey::generate()).collect(),
             p256: (0..n)
                 .map(|_| p256::ecdsa::SigningKey::random(&mut rand_core::OsRng))
@@ -204,11 +212,15 @@ impl Issuers {
         }
     }
 
+    fn vm(&self, index: usize, suffix: &str) -> String {
+        format!("{}#{suffix}", self.iris[index])
+    }
+
     /// The verifier's key table for `method`: one entry per issuer.
     pub fn keys(&self, method: Method) -> Vec<IssuerKey> {
         let entry = |i: usize, suffix: &str, key: Key| IssuerKey {
-            issuer: issuer_iri(i),
-            verification_method: vm(i, suffix),
+            issuer: self.iris[i].clone(),
+            verification_method: self.vm(i, suffix),
             key,
         };
         match method {
@@ -251,12 +263,13 @@ impl Issuers {
             match method {
                 Method::Full => wallet
                     .ed25519
-                    .push(sign_ed25519(doc, &vm(i, "ed"), &self.ed25519[i]).expect("signs")),
+                    .push(sign_ed25519(doc, &self.vm(i, "ed"), &self.ed25519[i]).expect("signs")),
                 Method::EcdsaSd => wallet
                     .selective
-                    .push(sd::issue(doc, &vm(i, "sd"), None, &self.p256[i]).expect("issues")),
+                    .push(sd::issue(doc, &self.vm(i, "sd"), None, &self.p256[i]).expect("issues")),
                 Method::Bbs => wallet.bbs.push(
-                    sd::issue_bbs(doc, &vm(i, "bbs-2023"), None, &self.bbs2023[i]).expect("issues"),
+                    sd::issue_bbs(doc, &self.vm(i, "bbs-2023"), None, &self.bbs2023[i])
+                        .expect("issues"),
                 ),
                 Method::ZkRdf => wallet
                     .zkrdf

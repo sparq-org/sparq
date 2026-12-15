@@ -1,13 +1,17 @@
 //! One issuance of the base licence per suite, reused across methods.
+#[path = "../../../tee/examples/support/local.rs"]
+mod local;
 #[path = "../measure_routing/fixtures.rs"]
 #[allow(dead_code)]
 pub mod routing;
 
 use rand_core::{OsRng, RngCore};
 use routing::{Authority, Method};
-use sparq_proved_evaluator_model::{DatasetAuthority, authenticated_rdf as auth, merkle_suite};
+use sparq_proved_evaluator_model::merkle_suite;
 use sparq_vcq_disclosed::fixtures::licence::{self, Variant};
+use sparq_vcq_tee::{confidential_space as cs, protocol};
 use sparq_zk_answers::*;
+use std::cell::RefCell;
 
 pub const SHARED: [VmSuite; 7] = [
     VmSuite::EddsaRdfc2022,
@@ -122,15 +126,32 @@ impl Issued {
     pub fn request(&self, method: &dyn ProofMethod) -> Request {
         routing::request(age(), &self.keys, method.declaration())
     }
+}
 
-    pub fn v5(&self, suite: VmSuite) -> auth::Request {
-        let req = self.request(full(suite));
-        auth::Request {
-            version: auth::VERSION,
-            nonce: req.challenge,
-            policy: req.issuer_policy(suite),
-            query: req.query,
-            authority: DatasetAuthority::HolderDeclared,
-        }
+/// Run the Confidential Space workload with the routing fixture's local signer.
+struct LocalEnclave(RefCell<cs::TokenAttester<local::LocalSigner>>);
+
+impl Enclave for LocalEnclave {
+    fn run(&self, input: &EnclaveRequest) -> Outcome<EnclaveResponse> {
+        let statement = protocol::evaluate(&input.request, input.credentials.clone(), input.salt)
+            .map_err(|_| Rejection::Credential)?;
+        let proof = protocol::attest(
+            cs::PLATFORM,
+            &input.request,
+            &statement,
+            &mut *self.0.borrow_mut(),
+        )
+        .map_err(|_| Rejection::BackendUnavailable)?;
+        Ok(EnclaveResponse::Presentation {
+            statement: Box::new(statement),
+            proof,
+        })
     }
+}
+
+pub fn tee(suite: VmSuite) -> Outcome<TeeAttestation> {
+    let (policy, attester) = local::setup();
+    Ok(TeeAttestation::confidential_space(policy)?
+        .with_suite(suite)
+        .with_enclave(Box::new(LocalEnclave(RefCell::new(attester)))))
 }

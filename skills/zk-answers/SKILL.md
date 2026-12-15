@@ -22,6 +22,8 @@ Set `SPARQ_RECEIPT_HELPER` for real receipts (unset by default) and
 `SPARQ_GUEST_PIN` for a reviewed pin (default local fixture). `SPARQ_CRS`
 defaults to the temporary directory's `sparq_noir_query_crs`. `SKIP_CIRCUIT=1`
 disables circuit runs. Each marker carries JSON including any refusal.
+Accepted rows include the verified method IRI in `method` and the verified
+`result_kind`. The driver shares one challenge store across the run.
 
 See [the lender fixture](../../proof-methods/answers/examples/answers/scenario.rs)
 for issuer setup, synthetic data, a query-specific circuit key, and a test store.
@@ -79,6 +81,19 @@ evidence hooks on the trait alone do not implement the protocol checks.
 - `FullDisclosure` and `ZkVm::new` read `Wallet::ed25519`. Use `sign_ed25519` on
   RDF triples with a `sparq_vc::SigningKey`. Only the default graph is available
   to the guest. `ZkVm::development()` uses public evidence for replay.
+- `DisclosedReevaluation` (`disclosed-reevaluation:v1`) and `TeeAttestation`
+  (`tee-attestation:v1`) default to `Wallet::ed25519`. Like `ZkVm`, both
+  support all seven V5 suites and use `request.digest()?` as the V5 nonce.
+  Use `DisclosedReevaluation.with_suite(suite)` for public evidence and
+  `TeeAttestation::confidential_space(policy)?.with_suite(suite)` or
+  `TeeAttestation::nitro(root, pcr0, max_age_ms)?.with_suite(suite)` for
+  private evaluation. Both constructors return `Err(Rejection::InvalidRequest)`
+  for a `maxAge` outside `MAX_AGE_RANGE_MS` (1 to 600000 ms). The prover also
+  needs `.with_enclave(Box::new(enclave))`, an `Enclave` that runs one
+  `EnclaveRequest` and returns its `EnclaveResponse`. Without one, `prove`
+  returns `Rejection::BackendUnavailable`. Use the common `verify` above
+  for audience, window and single-use challenge checks. The lower-level TEE
+  and disclosed verifiers only see the V5 request.
 - For the draft `mldsa44-rdfc-2024`, issue with
   `sign_mldsa44(&triples, method, &key)?` using a `sparq_vc::MlDsa44SigningKey`.
   Store the split credential in `Wallet::mldsa44`. Authorize its issuer and
@@ -97,12 +112,15 @@ evidence hooks on the trait alone do not implement the protocol checks.
   absolute IRIs for custom properties. The protected header carries `typ`
   equal to `vc+jwt`, `alg` equal to `ES256` and an authorized IRI `kid`.
 - Offer `FullDisclosureEcdsaSd` or `FullDisclosureBbs` with the same base
-  credentials as the selective adapters. For the TEE or guest use
-  `wallet.private_credentials(suite)` with `VmSuite::EcdsaSd2023` or
-  `VmSuite::Bbs2023`. For disclosed re-evaluation pass
-  `wallet.disclosed_credentials(suite, &nonce)` to select all statements.
-  The verifier checks zero hidden BBS messages and the request nonce.
-  ECDSA SD leaves the optional statement count unsigned.
+  credentials as the selective adapters. Select `VmSuite::EcdsaSd2023` or
+  `VmSuite::Bbs2023` for V5. The TEE and receipt adapters read private base
+  proofs. Disclosed re-evaluation and development replay derive public proofs
+  selecting all statements. The verifier checks zero hidden BBS messages and
+  the request digest in the presentation header. ECDSA SD leaves the optional
+  statement count unsigned.
+- For direct V5 tests, use `wallet.private_credentials(suite)?` inside the
+  private evaluator and `wallet.disclosed_credentials(suite, &request.digest()?)?`
+  for public evidence. Keep base proofs private.
 - All RDFC signers apply Appendix A for blank-node hashing and signature input.
   Reissue credentials signed with unescaped U+FFFE or U+FFFF literals. Existing
   salted commitments still use the original V5 encoding.

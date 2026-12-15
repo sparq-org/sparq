@@ -17,6 +17,8 @@ sparq-canon = { path = "../../crates/sparq-canon" }
 sparq-core = { path = "../../crates/sparq-core", default-features = false }
 sparq-engine = { path = "../../crates/sparq-engine", default-features = false }
 sparq-proved-evaluator-model = { path = "../../zk/sparql-evaluator/model", features = ["authenticated-rdf"] }
+sparq-vcq-disclosed = { path = "../disclosed" }
+sparq-vcq-tee = { path = "../tee" }
 oxrdf = { version = "0.3", features = ["rdf-12"] }
 oxttl = { version = "0.2", features = ["rdf-12"] }
 spargebra = { version = "=0.4.6", features = ["sparql-12", "sep-0006"] }
@@ -31,9 +33,13 @@ serde_json = "1"
 sha2 = "0.10"
 
 [dev-dependencies]
-sparq-vcq-tee = { path = "../tee" }
-ring = "0.17"
 # The Q1-Q5 credentials and queries shared with the other drivers (measure example).
 sparq-vcq-disclosed = { path = "../disclosed", features = ["fixtures"] }
+# The test certificate authority and launcher shared with proof-methods/tee/tests/support.
+der = "0.7"
+p384 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+ring = "0.17.14"
+sha2 = { version = "0.10", features = ["oid"] }
+x509-cert = { version = "0.2.5", features = ["builder", "hazmat"] }
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["rand_core"] }
 tempfile = "3"

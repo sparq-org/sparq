@@ -157,8 +157,13 @@ def derive_supplier($author):
     elif (($ref | test("^path\\+file://.*/zk/sparql-evaluator/(host|model|methods|methods/guest|methods/guest-authrdf)#"))
           and (.name | test("^sparq[-_](proved[-_]evaluator([-_]model|[-_]methods)?|exact[-_]guest|authrdf[-_]guest)$"))) then
       {name: "Jesse Wright", url: ["https://github.com/sparq-org/sparq"]}
-    # The detached proof-methods workspace: its two members and their binary
-    # targets, by exact path and name.
+    elif (($ref | test("^path\\+file://.*/zk/sparql-evaluator/methods/guest-canon#"))
+          and (.name | test("^sparq[-_]canon[-_]check[-_]guest$"))) then
+      {name: "Jesse Wright", url: ["https://github.com/sparq-org/sparq"]}
+    # The detached proof-methods workspace and its binary targets.
+    elif (($ref | test("^path\\+file://.*/proof-methods/aggregate#"))
+          and (.name | test("^sparq[-_]verifiable[-_]aggregate$"))) then
+      {name: "Jesse Wright", url: ["https://github.com/sparq-org/sparq"]}
     elif (($ref | test("^path\\+file://.*/proof-methods/(disclosed|tee)#"))
           and (.name | test("^sparq[-_]vcq[-_](disclosed|tee([-_](enclave|holder|cs))?)$"))) then
       {name: "Jesse Wright", url: ["https://github.com/sparq-org/sparq"]}

@@ -87,6 +87,31 @@ impl Request {
     }
 }
 
+/// The model request of `req` whose nonce is the envelope digest `digest`, so
+/// whatever binds the nonce binds the query, audience, window and challenge.
+pub(crate) fn guest_request(req: &Request, digest: Digest, suite: VmSuite) -> auth::Request {
+    auth::Request {
+        version: auth::VERSION,
+        query: req.query.clone(),
+        nonce: digest,
+        policy: req.issuer_policy(suite),
+        authority: req
+            .commitment
+            .map_or(DatasetAuthority::HolderDeclared, |commitment| {
+                DatasetAuthority::VerifierAgreed { commitment }
+            }),
+    }
+}
+
+/// ECDSA SD authenticates statements without authenticating their total count.
+pub(crate) fn result_kind(suite: VmSuite) -> ResultKind {
+    if suite == VmSuite::EcdsaSd2023 {
+        ResultKind::Contained
+    } else {
+        ResultKind::Exact
+    }
+}
+
 /// The helper is a trusted local binary from the isolated authenticated-rdf host build.
 pub struct ZkVm {
     image_id: [u32; 8],
@@ -120,20 +145,6 @@ impl ZkVm {
         self
     }
 
-    fn expected(&self, req: &Request, digest: Digest) -> auth::Request {
-        auth::Request {
-            version: auth::VERSION,
-            query: req.query.clone(),
-            nonce: digest,
-            policy: req.issuer_policy(self.suite),
-            authority: req
-                .commitment
-                .map_or(DatasetAuthority::HolderDeclared, |commitment| {
-                    DatasetAuthority::VerifierAgreed { commitment }
-                }),
-        }
-    }
-
     fn run(&self, action: &str, input: &impl Serialize) -> Outcome<Vec<u8>> {
         let path = self.runner.as_ref().ok_or(Rejection::BackendUnavailable)?;
         let mut child = Command::new(path)
@@ -160,7 +171,10 @@ impl ZkVm {
     }
 }
 
-fn answer(journal: auth::Journal, expected: &auth::Request) -> Outcome<(Answer, Digest)> {
+pub(crate) fn answer(
+    journal: auth::Journal,
+    expected: &auth::Request,
+) -> Outcome<(Answer, Digest)> {
     auth::bind_journal(&journal, expected).map_err(|_| Rejection::InvalidProof)?;
     let result = match journal.result {
         CanonicalResult::Ask(v) => Answer::Ask(v),
@@ -191,11 +205,7 @@ impl ProofMethod for ZkVm {
             iri,
             mode,
             disclosure,
-            result_kind: if self.suite == VmSuite::EcdsaSd2023 {
-                ResultKind::Contained
-            } else {
-                ResultKind::Exact
-            },
+            result_kind: result_kind(self.suite),
             profile: QueryProfile::DefaultGraph,
             suite: self.suite.name(),
             verification_key: self.image_id.iter().flat_map(|n| n.to_le_bytes()).collect(),
@@ -212,7 +222,7 @@ impl ProofMethod for ZkVm {
         _: &dyn Fn() -> u64,
     ) -> Outcome<Evidence> {
         let witness = auth::Witness {
-            request: self.expected(req, digest),
+            request: guest_request(req, digest, self.suite),
             dataset: auth::PrivateCredentials {
                 credentials: if self.runner.is_some() {
                     wallet.private_credentials(self.suite)?
@@ -248,7 +258,7 @@ impl ProofMethod for ZkVm {
         proof: &[u8],
         _: &dyn Fn() -> u64,
     ) -> Outcome<()> {
-        let expected = self.expected(req, p.request_digest);
+        let expected = guest_request(req, p.request_digest, self.suite);
         let journal = if self.runner.is_some() {
             let receipt = std::str::from_utf8(proof).map_err(|_| Rejection::Malformed)?;
             serde_json::from_slice(&self.run("verify", &(&expected, receipt))?)

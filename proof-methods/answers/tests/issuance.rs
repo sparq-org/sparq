@@ -1,8 +1,6 @@
 //! Cross-method controls over one issuance of the routing licence.
 #[path = "../examples/measure_issuance/fixtures.rs"]
 mod fixtures;
-#[path = "../../tee/examples/support/local.rs"]
-mod local;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use fixtures::{
@@ -10,12 +8,70 @@ use fixtures::{
     routing::{self, Authority, Store},
 };
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
-use sparq_proved_evaluator_model::{authenticated_rdf as auth, v3::CanonicalResult};
+use sparq_proved_evaluator_model::{
+    DatasetAuthority, authenticated_rdf as auth, v3::CanonicalResult,
+};
 use sparq_vcq_disclosed::{self as disclosed, fixtures::licence};
-use sparq_vcq_tee::{confidential_space as cs, protocol};
+use sparq_vcq_tee::protocol;
 use sparq_zk_answers::*;
 
 const SALT: Digest = [17; 32];
+
+// Independently reconstruct the expected model input for the licence fixture.
+fn model_request(request: &Request, suite: VmSuite) -> auth::Request {
+    auth::Request {
+        version: auth::VERSION,
+        nonce: request.digest().unwrap(),
+        policy: request.issuer_policy(suite),
+        query: request.query.clone(),
+        authority: DatasetAuthority::HolderDeclared,
+    }
+}
+
+fn checked_proof(
+    method: &dyn ProofMethod,
+    request: &Request,
+    issued: &Issued,
+    suite: VmSuite,
+    commitment: Digest,
+) -> Vec<u8> {
+    let options = Options {
+        now: &routing::now,
+        salt: Some(SALT),
+    };
+    let p = prove(method, request, &issued.wallet, &options).unwrap();
+    let store = Store::default();
+    let verifier = routing::verifier(&store);
+    let bytes = p.encode();
+    assert_eq!(p.request_digest, request.digest().unwrap());
+    assert_eq!(p.suite, suite.name());
+    assert_eq!(p.result_kind, full(suite).declaration().result_kind);
+    assert_eq!(p.result, Answer::Ask(true));
+    assert_eq!(p.commitment, commitment);
+
+    // Change only the window. Even with the same challenge, a TEE token or
+    // BBS presentation header must still bind the original envelope digest.
+    let mut changed = request.clone();
+    changed.valid_until += 1;
+    let mut moved = p.clone();
+    moved.request_digest = changed.digest().unwrap();
+    assert_eq!(
+        verify(method, &changed, &bytes, &verifier),
+        Err(Rejection::RequestDigest)
+    );
+    if p.mode == Mode::Hidden || suite == VmSuite::Bbs2023 {
+        assert_eq!(
+            verify(method, &changed, &moved.encode(), &verifier),
+            Err(Rejection::InvalidProof)
+        );
+    }
+    assert_eq!(verify(method, request, &bytes, &verifier).unwrap(), p);
+    assert_eq!(
+        verify(method, request, &bytes, &verifier),
+        Err(Rejection::Replay)
+    );
+    B64.decode(p.proof.strip_prefix('u').unwrap()).unwrap()
+}
 
 fn alter_document(credential: &mut SignedCredential, suite: VmSuite) {
     let original = &credential.document;
@@ -46,17 +102,20 @@ fn alter_signature(credential: &mut SignedCredential, suite: VmSuite) {
 fn one_licence_verifies_privately_and_publicly_with_the_same_commitment() {
     let authority = Authority::generate();
     let other = Authority::generate();
-    let (policy, mut attester) = local::setup();
     for suite in SHARED {
         let issued = Issued::shared(&authority, suite);
-        let req = issued.v5(suite);
+        let disclosed = DisclosedReevaluation.with_suite(suite);
+        let tee = fixtures::tee(suite).unwrap();
+        assert_eq!(tee.declaration().parameters["cryptosuite"], suite.name());
+        let mut request = issued.request(&disclosed);
+        request.methods.push(tee.declaration());
+        request.modes.push(Mode::Hidden);
+        let req = model_request(&request, suite);
         let mut wrong = req.clone();
-        wrong.policy = Issued::shared(&other, suite).v5(suite).policy;
+        wrong.policy = Issued::shared(&other, suite)
+            .request(&tee)
+            .issuer_policy(suite);
         let private = issued.wallet.private_credentials(suite).unwrap();
-        let public = issued
-            .wallet
-            .disclosed_credentials(suite, &req.nonce)
-            .unwrap();
         let witness = auth::Witness {
             request: req.clone(),
             dataset: auth::PrivateCredentials {
@@ -67,22 +126,25 @@ fn one_licence_verifies_privately_and_publicly_with_the_same_commitment() {
         let expected = auth::evaluate(&witness).unwrap();
         assert_eq!(expected.result, CanonicalResult::Ask(true));
         assert!(expected.signed_messages.is_empty());
-        let statement = protocol::evaluate(&req, private.clone(), SALT).unwrap();
-        assert_eq!(statement, expected);
-        let proof = protocol::attest(cs::PLATFORM, &req, &statement, &mut attester).unwrap();
-        let (checked, _) =
-            cs::verify_attested(&req, &statement, &proof, &policy, local::now_ms()).unwrap();
-        assert_eq!(checked, expected);
-        assert!(cs::verify_attested(&wrong, &statement, &proof, &policy, local::now_ms()).is_err());
-
-        let (stated, evidence) = disclosed::present(&req, public.clone(), SALT).unwrap();
-        let bytes = serde_json::to_vec(&evidence).unwrap();
-        let decoded = disclosed::decode_proof(&bytes).unwrap();
+        // Each method gets an independent verifier so both can answer the same request.
+        let proof = checked_proof(&tee, &request, &issued, suite, expected.dataset_commitment);
+        let evidence: serde_json::Value = serde_json::from_slice(&proof).unwrap();
         assert_eq!(
-            disclosed::verify(&req, &stated, &decoded).unwrap(),
-            expected
+            evidence["statement"],
+            serde_json::to_value(&expected).unwrap()
         );
-        assert!(disclosed::verify(&wrong, &stated, &decoded).is_err());
+        assert!(auth::bind_journal(&expected, &wrong).is_err());
+
+        let bytes = checked_proof(
+            &disclosed,
+            &request,
+            &issued,
+            suite,
+            expected.dataset_commitment,
+        );
+        let decoded = disclosed::decode_proof(&bytes).unwrap();
+        assert_eq!(disclosed::reevaluate(&req, &decoded).unwrap(), expected);
+        assert!(disclosed::reevaluate(&wrong, &decoded).is_err());
         assert!(protocol::evaluate(&wrong, private.clone(), SALT).is_err());
         assert!(auth::dataset_commitment(&witness.dataset, &wrong.policy).is_err());
 
@@ -93,9 +155,10 @@ fn one_licence_verifies_privately_and_publicly_with_the_same_commitment() {
             assert!(protocol::evaluate(&req, bad.dataset.credentials, SALT).is_err());
             let mut bad = decoded.clone();
             change(&mut bad.credentials[0], suite);
-            assert!(disclosed::verify(&req, &stated, &bad).is_err());
+            assert!(disclosed::reevaluate(&req, &bad).is_err());
             assert!(disclosed::present(&req, bad.credentials, SALT).is_err());
         }
+        let public = decoded.credentials;
         if matches!(suite, VmSuite::EcdsaSd2023 | VmSuite::Bbs2023) {
             assert!(disclosed::present(&req, private, SALT).is_err());
             assert!(protocol::evaluate(&req, public.clone(), SALT).is_err());
@@ -193,7 +256,10 @@ fn full_and_replay_check_the_credential_inside_the_presentation() {
 fn selective_coverage_and_presentation_header_are_enforced() {
     let authority = Authority::generate();
     let bbs = Issued::shared(&authority, VmSuite::Bbs2023);
-    let req = bbs.v5(VmSuite::Bbs2023);
+    let req = model_request(
+        &bbs.request(&DisclosedReevaluation.with_suite(VmSuite::Bbs2023)),
+        VmSuite::Bbs2023,
+    );
     let subset = bbs.wallet.bbs[0]
         .derive_bbs(&req.nonce, |t| t.predicate.as_str().ends_with("birthDate"))
         .unwrap();
@@ -205,7 +271,10 @@ fn selective_coverage_and_presentation_header_are_enforced() {
     assert!(disclosed::present(&req, replay, SALT).is_err());
 
     let sd = Issued::shared(&authority, VmSuite::EcdsaSd2023);
-    let mut req = sd.v5(VmSuite::EcdsaSd2023);
+    let mut req = model_request(
+        &sd.request(&DisclosedReevaluation.with_suite(VmSuite::EcdsaSd2023)),
+        VmSuite::EcdsaSd2023,
+    );
     let public = sd
         .wallet
         .disclosed_credentials(VmSuite::EcdsaSd2023, &req.nonce)

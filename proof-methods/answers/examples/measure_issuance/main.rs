@@ -1,18 +1,12 @@
 //! Run the age ASK for each pair. No receipt row substitutes native replay.
 //! TEE rows use the routing driver's local attestation fixture.
 mod fixtures;
-#[path = "../../../tee/examples/support/local.rs"]
-mod local;
 
 use fixtures::{
     Issued, SHARED, age, full,
     routing::{self, Authority, Method},
 };
-use rand_core::{OsRng, RngCore};
 use serde_json::{Value, json};
-use sparq_proved_evaluator_model::v3::CanonicalResult;
-use sparq_vcq_disclosed as disclosed;
-use sparq_vcq_tee::{confidential_space as cs, protocol};
 use sparq_zk_answers::*;
 use sparq_zk_query::{
     capacity::{Bounds, BucketPolicy, EcdsaBounds, OpeningProfile},
@@ -30,50 +24,24 @@ fn ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
 }
 
-fn answer(issued: &Issued, method: &dyn ProofMethod) -> Row {
+fn answer(issued: &Issued, method: &dyn ProofMethod, state: &Verifier<'_>) -> Row {
     let req = issued.request(method);
     let start = Instant::now();
     let proof = prove(method, &req, &issued.wallet, &routing::options())?.encode();
     let holder = ms(start);
-    let store = routing::Store::default();
     let start = Instant::now();
-    let checked = verify(method, &req, &proof, &routing::verifier(&store))?;
+    let checked = verify(method, &req, &proof, state)?;
     let verifier = ms(start);
     assert_eq!(checked.result, Answer::Ask(true));
-    Ok(json!({"holder":holder, "verifier":verifier, "result_kind":checked.result_kind}))
+    Ok(json!({
+        "holder": holder,
+        "verifier": verifier,
+        "method": checked.method,
+        "result_kind": checked.result_kind,
+    }))
 }
 
-fn native(issued: &Issued, suite: VmSuite, tee: bool) -> Row {
-    let request = issued.v5(suite);
-    let mut salt = [0; 32];
-    OsRng.fill_bytes(&mut salt);
-    let (holder, verifier, result) = if tee {
-        let (policy, mut attester) = local::setup();
-        let start = Instant::now();
-        let credentials = issued.wallet.private_credentials(suite)?;
-        let statement = protocol::evaluate(&request, credentials, salt)?;
-        let proof = protocol::attest(cs::PLATFORM, &request, &statement, &mut attester)?;
-        let holder = ms(start);
-        let start = Instant::now();
-        let (checked, _) =
-            cs::verify_attested(&request, &statement, &proof, &policy, local::now_ms())?;
-        (holder, ms(start), checked.result)
-    } else {
-        let start = Instant::now();
-        let credentials = issued.wallet.disclosed_credentials(suite, &request.nonce)?;
-        let (statement, proof) = disclosed::present(&request, credentials, salt)?;
-        let holder = ms(start);
-        let start = Instant::now();
-        let checked = disclosed::verify(&request, &statement, &proof)?;
-        (holder, ms(start), checked.result)
-    };
-    assert_eq!(result, CanonicalResult::Ask(true));
-    Ok(
-        json!({"holder":holder, "verifier":verifier, "result_kind":full(suite).declaration().result_kind}),
-    )
-}
-
-fn circuit(issued: &Issued, ecdsa: bool) -> Row {
+fn circuit(issued: &Issued, ecdsa: bool, state: &Verifier<'_>) -> Row {
     let start = Instant::now();
     let work = tempfile::tempdir().expect("circuit workspace");
     let crs = std::env::var_os("SPARQ_CRS")
@@ -108,7 +76,7 @@ fn circuit(issued: &Issued, ecdsa: bool) -> Row {
         Circuit::prepare(&compiler, age(), bounds, SignatureMode::Hidden)?
     };
     let prepare = ms(start);
-    let mut row = answer(issued, &method)?;
+    let mut row = answer(issued, &method, state)?;
     row["prepare"] = prepare.into();
     Ok(row)
 }
@@ -127,14 +95,15 @@ const METHODS: [&str; 7] = [
     "circuit",
 ];
 
-fn run(issued: &Issued, method: &str) -> Row {
+fn run(issued: &Issued, method: &str, state: &Verifier<'_>) -> Row {
     let suite = issued.keys[0].key.suite();
     let shared = SHARED.into_iter().find(|s| s.name() == suite);
     let design = |reason| Ok(refusal("by_design", reason));
+    let check = |adapter: &dyn ProofMethod| answer(issued, adapter, state);
     match (method, shared) {
-        ("full", Some(s)) => answer(issued, full(s)),
-        ("disclosed", Some(s)) => native(issued, s, false),
-        ("tee-native", Some(s)) => native(issued, s, true),
+        ("full", Some(s)) => check(full(s)),
+        ("disclosed", Some(s)) => check(&DisclosedReevaluation.with_suite(s)),
+        ("tee-native", Some(s)) => check(&fixtures::tee(s)?),
         ("zkvm", Some(s)) => {
             let Some(helper) = std::env::var_os("SPARQ_RECEIPT_HELPER") else {
                 return Ok(refusal(
@@ -156,18 +125,18 @@ fn run(issued: &Issued, method: &str) -> Row {
                 image_id: [u32; 8],
             }
             let pin: Pin = serde_json::from_str(&pin).expect("guest pin");
-            answer(issued, &ZkVm::new(pin.image_id, helper).with_suite(s))
+            check(&ZkVm::new(pin.image_id, helper).with_suite(s))
         }
-        ("selective", Some(VmSuite::EcdsaSd2023)) => answer(issued, &SelectiveDisclosure),
-        ("selective", Some(VmSuite::Bbs2023)) => answer(issued, &SelectiveDisclosureBbs),
+        ("selective", Some(VmSuite::EcdsaSd2023)) => check(&SelectiveDisclosure),
+        ("selective", Some(VmSuite::Bbs2023)) => check(&SelectiveDisclosureBbs),
         ("selective", _) => design("requires an SD suite with derived proofs"),
-        ("zkrdf", _) if suite == ZkRdf.declaration().suite => answer(issued, &ZkRdf),
+        ("zkrdf", _) if suite == ZkRdf.declaration().suite => check(&ZkRdf),
         ("zkrdf", _) => design("requires zkRDF BBS term slots"),
         ("circuit", _) if matches!(issued.keys[0].key, Key::Schnorr(_) | Key::P256Rdfc(_)) => {
             if std::env::var("SKIP_CIRCUIT").as_deref() == Ok("1") {
                 return Ok(refusal("backend_unavailable", "SKIP_CIRCUIT=1"));
             }
-            circuit(issued, shared.is_some())
+            circuit(issued, shared.is_some(), state)
         }
         ("circuit", _) => Ok(refusal(
             "not_implemented",
@@ -180,6 +149,8 @@ fn run(issued: &Issued, method: &str) -> Row {
 
 fn main() {
     let authority = Authority::generate();
+    let store = routing::Store::default();
+    let state = routing::verifier(&store);
     let mut failed = false;
     let cases = SHARED
         .into_iter()
@@ -188,7 +159,7 @@ fn main() {
     for issued in cases {
         let suite = issued.keys[0].key.suite();
         for method in METHODS {
-            let mut row = match run(&issued, method) {
+            let mut row = match run(&issued, method, &state) {
                 Ok(mut row) => {
                     if row.get("admitted").is_none() {
                         row["admitted"] = true.into();

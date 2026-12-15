@@ -49,6 +49,22 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 | `selective-disclosure:v1` | `SelectiveDisclosure`, `SelectiveDisclosureBbs` | `ecdsa-sd-2023`, `bbs-2023` (baseline) | Disclosed, authenticated subset |
 | `zkrdf:v1` | `ZkRdf` | `zkrdf-bbs-sha256-v1` only | Disclosed, BBS view with hidden terms and range proofs |
 | `development-replay:v5` | `ZkVm::development` | Same as the V5 receipt method | Disclosed, native replay with public evidence, no receipt |
+| `disclosed-reevaluation:v1` | `DisclosedReevaluation` | Same as the V5 receipt method | Disclosed, public credentials and salt, re-evaluated by the verifier |
+| `tee-attestation:v1` | `TeeAttestation::nitro`, `TeeAttestation::confidential_space` | Same as the V5 receipt method | Hidden, enclave journal and attestation, default graph only |
+
+`DisclosedReevaluation`, `TeeAttestation` and `ZkVm` default to `eddsa-rdfc-2022`.
+Use `.with_suite(suite)` on each adapter to select another V5 suite. Both TEE
+constructors return `Outcome<TeeAttestation>`. The prover attaches an `Enclave`
+with `.with_enclave(...)`. The verifier needs only the platform policy. The
+entry's `verificationKey` pins the accepted PCR0 or Confidential Space image digests.
+
+The V5 nonce is the digest of the entire request, including the query,
+audience, validity window and challenge. It also serves as the Nitro document's
+`nonce`, the second `eat_nonce` of a Confidential Space token and the presentation
+header of a disclosed BBS proof. Other disclosed credentials can answer a new
+request. Use `sparq_zk_answers::verify` to check the envelope and consume each
+challenge once across methods. The lower-level verifiers in `sparq-vcq-tee`
+and `sparq-vcq-disclosed` consume no challenges.
 
 For ML-DSA-44, use `sign_mldsa44`, `Wallet::mldsa44` and the issuer's
 `Key::MlDsa44`. Choose `VmSuite::Mldsa44Rdfc2024` for the authenticated guest.
@@ -67,8 +83,8 @@ offline loader names unsupported contexts on import. The profile excludes
 `aud` and `nbf` and checks `iss` when present. V5 does not check credential
 validity against a clock.
 
-For standalone V5 calls use `Wallet::private_credentials(suite)` for the TEE
-or guest and `Wallet::disclosed_credentials(suite, &nonce)` for public evidence.
+For standalone V5 calls use `wallet.private_credentials(suite)?` for the TEE
+or guest and `wallet.disclosed_credentials(suite, &request.digest()?)?` for public evidence.
 The latter derives all available statements from the same `selective` or `bbs`
 wallet entries as the selective adapters. Only the holder and private evaluator
 receive base proofs. For BBS the public verifier requires zero hidden messages.

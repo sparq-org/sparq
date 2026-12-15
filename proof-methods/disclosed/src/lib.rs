@@ -1,4 +1,4 @@
-//! Disclosed-credential re-evaluation: `urn:sparq:vcq:method:disclosed-reevaluation` v1.
+//! Disclosed-credential re-evaluation: `urn:sparq:vcq:method:disclosed-reevaluation:v1`.
 //!
 //! The evidence is the credentials themselves. The holder sends every
 //! credential in the input dataset together with the salt of the dataset
@@ -27,11 +27,14 @@
 //! result that is, so a verifier that needs one particular result writes a
 //! query whose result is unique.
 //!
-//! This crate is an evaluation baseline over the internal v5 [`Request`] and
-//! [`Journal`]. It does not yet implement the full proof-method profile of the
-//! answer specification: the protocol request (audience, acceptance window,
-//! accepted methods, signature mode) is not bound into the statement, and the
-//! canonical statement and proof encodings are not defined.
+//! This crate works over the internal v5 [`Request`] and [`Journal`]. Its
+//! [`present`], [`reevaluate`] and [`verify`] are building blocks: they bind
+//! the model request's nonce and nothing about who asked, when or how often.
+//! The protocol entry point is the `DisclosedReevaluation` method of
+//! `sparq-zk-answers` (`proof-methods/answers`), which sets the nonce to the
+//! digest of the verifier's query request (query, audience, acceptance window,
+//! accepted methods, signature modes and challenge) and accepts each challenge
+//! once.
 //!
 //! Research prototype, not externally audited. The bounded canonical RDF
 //! profile uses [`auth`], including offline JSON-LD for ES256. Credential
@@ -50,8 +53,8 @@ pub mod fixtures;
 
 pub use admission::MAX_PROOF_JSON_BYTES;
 
-/// Proof-method identifier.
-pub const METHOD_ID: &str = "urn:sparq:vcq:method:disclosed-reevaluation";
+/// Proof-method identifier, with its version.
+pub const METHOD_ID: &str = "urn:sparq:vcq:method:disclosed-reevaluation:v1";
 /// Proof-method version.
 pub const METHOD_VERSION: u32 = 1;
 /// Kind of evidence, as named in the answer specification.
@@ -134,24 +137,17 @@ pub fn present(
     Ok((statement, proof))
 }
 
-/// Verifier side: re-evaluates `request` over the disclosed credentials and
-/// checks the presentation's `statement`.
+/// Building block of the verifier: re-evaluates `request` over the disclosed
+/// credentials and returns the verifier's own statement, bound to `request`.
 ///
-/// `request` must be the verifier's own stored request, never one taken from
-/// the presentation. Replay protection (consuming the request's challenge) is
-/// the caller's step after this returns `Ok`.
+/// `request` must be the verifier's own, never one taken from the
+/// presentation. Nothing is consumed: see [`verify`].
 ///
 /// # Errors
 /// Another proof version, a query this method does not admit, a request or
 /// credentials over the relation's capacities (checked before either is
-/// copied), any
-/// rejection of [`auth::evaluate`], or a stated result, commitment, provenance or request digest that differs from the
-/// verifier's own evaluation.
-pub fn verify(
-    request: &Request,
-    statement: &Statement,
-    proof: &DisclosedProof,
-) -> Result<Statement, Rejected> {
+/// copied), or any rejection of [`auth::evaluate`] or [`auth::bind_journal`].
+pub fn reevaluate(request: &Request, proof: &DisclosedProof) -> Result<Statement, Rejected> {
     if proof.version != METHOD_VERSION {
         return Err(Rejected("unsupported disclosed proof version"));
     }
@@ -166,6 +162,28 @@ pub fn verify(
         dataset,
     })?;
     auth::bind_journal(&own, request)?;
+    Ok(own)
+}
+
+/// Building block of the verifier: [`reevaluate`], then a check that the
+/// presentation's `statement` equals the verifier's own.
+///
+/// This is not the protocol entry point. It binds `request.nonce` and nothing
+/// about who asked, when or how often, so a verifier that reuses a nonce
+/// accepts the same presentation again. Verify answers with the
+/// `DisclosedReevaluation` method of `sparq-zk-answers`, whose nonce is the
+/// digest of the query request and whose `verify` consumes the request's
+/// challenge.
+///
+/// # Errors
+/// As [`reevaluate`], or a stated result, commitment, provenance or request
+/// digest that differs from the verifier's own evaluation.
+pub fn verify(
+    request: &Request,
+    statement: &Statement,
+    proof: &DisclosedProof,
+) -> Result<Statement, Rejected> {
+    let own = reevaluate(request, proof)?;
     if own != *statement {
         return Err(Rejected(
             "stated answer differs from the verifier's evaluation",

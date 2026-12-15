@@ -193,7 +193,6 @@ fn run() -> Result<serde_json::Value, String> {
     policy.allow_debug_image = std::env::var("ALLOW_DEBUG_IMAGE").is_ok_and(|v| v == "1");
     let mut attester = TokenAttester::new(audience, LauncherSocket(socket));
 
-    let salt = [0xa5; 32];
     let mut counter = 0u64;
     let mut lines = 0;
     for n in [1, 4] {
@@ -210,6 +209,7 @@ fn run() -> Result<serde_json::Value, String> {
                 let request = fixtures::request(q.text, DatasetAuthority::HolderDeclared, nonce);
                 let credentials = credentials.clone();
 
+                let salt = protocol::draw_salt().map_err(|e| e.to_string())?;
                 let start = Instant::now();
                 let statement = protocol::evaluate(&request, credentials, salt)
                     .map_err(|e| format!("{} n={n}: {e}", q.id))?;
