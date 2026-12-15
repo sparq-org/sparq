@@ -230,7 +230,7 @@ fn eddsa(credentials: &[&Credential]) -> (Policy, Vec<SignedCredential>) {
 }
 
 fn tee(reps: usize, credentials: &[&Credential], text: &str, line: &mut serde_json::Value) -> bool {
-    line["method"] = "urn:sparq:vcq:method:tee-attestation".into();
+    line["method"] = sparq_vcq_tee::METHOD_ID.into();
     line["platform"] = "native, no attestation".into();
     let (policy, signed) = eddsa(credentials);
     let request = |nonce: [u8; 32]| auth::Request {

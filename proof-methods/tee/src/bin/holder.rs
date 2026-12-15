@@ -61,7 +61,6 @@ fn main() {
         max_age_ms: 5 * 60 * 1000,
     };
     drop(connect(cid));
-    let salt = [0xa5; 32];
     let mut counter = 0u64;
     for n in [1, 4] {
         let credentials = fixtures::credentials(n);
@@ -75,7 +74,7 @@ fn main() {
                 let message = serde_json::to_vec(&EnclaveRequest {
                     request: request.clone(),
                     credentials: credentials.clone(),
-                    salt,
+                    salt: protocol::draw_salt().expect("draws a salt"),
                 })
                 .expect("request serializes");
 

@@ -154,7 +154,6 @@ fn main() {
             rng: SystemRandom::new(),
         },
     );
-    let salt = [0xa5; 32];
     let mut counter = 0u64;
     for q in &licence::QUERIES {
         let credentials = vec![licence::credential(q.variant)];
@@ -176,6 +175,7 @@ fn main() {
             "issuers": 1,
         });
         let probe = licence::request(q.query.text, DatasetAuthority::HolderDeclared, [7; 32]);
+        let salt = protocol::draw_salt().expect("draws a salt");
         match protocol::evaluate(&probe, credentials.clone(), salt) {
             Err(e) => {
                 line["admitted"] = false.into();
@@ -191,6 +191,7 @@ fn main() {
                     let request =
                         licence::request(q.query.text, DatasetAuthority::HolderDeclared, nonce);
                     let credentials = credentials.clone();
+                    let salt = protocol::draw_salt().expect("draws a salt");
                     let start = Instant::now();
                     let statement =
                         protocol::evaluate(&request, credentials, salt).expect("evaluates");

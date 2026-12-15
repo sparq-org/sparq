@@ -71,6 +71,15 @@ evidence hooks on the trait alone do not implement the protocol checks.
 - `FullDisclosure` and `ZkVm::new` read `Wallet::ed25519`. Use `sign_ed25519` on
   RDF triples with a `sparq_vc::SigningKey`. Only the default graph is available
   to the guest. `ZkVm::development()` discloses the full witness for native replay.
+- `DisclosedReevaluation` (`disclosed-reevaluation:v1`) and `TeeAttestation`
+  (`tee-attestation:v1`) read `Wallet::ed25519` and bind the request digest as
+  the V5 nonce. Build the TEE verifier with `TeeAttestation::nitro(root, pcr0,
+  max_age_ms)` or `TeeAttestation::confidential_space(policy)`; the prover also
+  needs `.with_enclave(Box::new(enclave))`, an `Enclave` that runs one
+  `EnclaveRequest` and returns its `EnclaveResponse`. Without one, `prove`
+  returns `Rejection::BackendUnavailable`. Do not call `sparq_vcq_tee::verify`
+  or `sparq_vcq_disclosed::verify` as the entry point: they check no audience,
+  window or challenge.
 - For the draft `mldsa44-rdfc-2024`, issue with
   `sign_mldsa44(&triples, method, &key)?` using a `sparq_vc::MlDsa44SigningKey`.
   Store the split credential in `Wallet::mldsa44`. Authorize its issuer and
