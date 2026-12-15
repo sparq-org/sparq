@@ -93,23 +93,29 @@
   execution environment that the hardware of a computing platform isolates from the rest of
   the machine. The program reads the holder's credentials, checks each issuer signature,
   builds the dataset and evaluates the verifier's SELECT, ASK or CONSTRUCT query under the
-  conditions of the zkVM method #cite("ZKSPARQL-ZKVM"). It then obtains from the platform an
+  conditions of the zero-knowledge virtual machine (zkVM) method #cite("ZKSPARQL-ZKVM"). It then obtains from the platform an
   attestation document: a statement, signed with a key of the platform vendor, that names
   the program by a digest and carries a digest of the statement of the presentation. The
   method proof is that document. The verifier receives the result, a commitment to the
-  credentials used and the document, and checks the signature, the program digest, the age
-  of the document and the statement digest. An entry of a query request selects a
-  configuration: the platform, of which this version registers AWS Nitro Enclaves
-  #cite("NITRO-ENCLAVES") and Google Cloud Confidential Space #cite("GCP-CS"), and the
-  cryptosuite of the credentials, which is `eddsa-rdfc-2022` #cite("VC-DI-EDDSA") or
-  `ecdsa-rdfc-2019` #cite("VC-DI-ECDSA") with a P-256 key. The method has listed keys with hidden mode and proves exact answers.
+  credentials used and the document, and checks, among the other steps of its algorithm,
+  the signature, the program digest, the age of the document and the statement digest. An
+  entry of a query request selects a platform, of which this version registers AWS Nitro
+  Enclaves #cite("NITRO-ENCLAVES") and Google Cloud Confidential Space #cite("GCP-CS"), and
+  a cryptosuite of the credentials, which is `eddsa-rdfc-2022` #cite("VC-DI-EDDSA") or
+  `ecdsa-rdfc-2019` #cite("VC-DI-ECDSA") with a P-256 key. In each of the four resulting
+  configurations the holder and verifier services hash the request, the isolated program
+  hashes the credential data to compute the commitment, and the program and the verifier
+  each compute the digest of the statement of the presentation, all with SHA-256. The
+  verifier lists in its request the issuer
+  keys that it accepts, the issuer signatures stay with the holder and the isolated program,
+  and the method proves exact answers.
 ]
 
 #sotd()
 
 This document describes a research prototype. It has had no external security audit.
 
-The text was written against revision `1777000` of the sparq repository, which implements
+The text was written against revision `569345c` of the sparq repository, which implements
 both platforms. @sec-tee-status lists where the code differs from
 this document.
 
@@ -121,64 +127,66 @@ records that the test vectors which #mreq("VCQ-MTH-7") requires are still to be 
 
 This section is non-normative.
 
-A verifier lists this method in a query request when it wants an exact answer to a query
-with aggregates, property paths, subqueries or `ORDER BY`, over credentials whose issuers
-sign RDF, when the holder is to produce the method proof by evaluating the query as an
-ordinary program does, and when the verifier accepts the trust of @sec-tee-trust, at whose
-centre stands the vendor of a computing platform.
+The method serves a verifier that wants an exact answer over credentials whose issuers sign
+RDF, to a query that may use aggregates, property paths, subqueries or `ORDER BY`. The
+holder produces the method proof by evaluating the query with conventional software, run
+in an isolated environment of a computing platform.
 
-A #emph[trusted execution environment] is a facility of a computing platform that runs a
-program in memory which the platform's hardware and its lowest software layer keep apart
-from every other program on the machine, the operating system and the administrator of
-the machine included. One running instance is an #emph[enclave]. The platform computes a
-#emph[measurement], a digest over the software in the file from which it starts the
-enclave. On request of the software inside, a component of the platform signs an
-#emph[attestation document] that carries the measurement together with bytes that the
-software chose. The vendor publishes the public keys under which the signature is
-verified: a root certificate at which the certificate chain of the signing key ends, or
-the signing keys themselves. A party that trusts the vendor and knows which software has a
-given measurement thus learns, from a document alone, that this software produced the
-bytes.
+Such a verifier lists the method when it accepts the trust of @sec-tee-trust, at whose
+centre stands the vendor of a computing platform. In #emph[production mode] the platform
+runs a program apart from every other program on the machine, the operating system and the
+administrator of the machine included, computes a digest of the software from which it starts that program, and
+on request of the program signs a statement that carries the digest together with bytes
+that the program chose (@sec-tee-terms). The vendor publishes the public keys under which
+the signature is verified: a root certificate at which the certificate chain of the signing
+key ends, or the signing keys themselves.
 
 The method uses that mechanism as follows. The holder service evaluates the query on its
-own machine and shows the holder the result. When the holder consents, the service forms
-the input that the zkVM method #cite("ZKSPARQL-ZKVM") gives to its guest program, which
-holds values of the request, the credentials and a salt, and sends it to an enclave on a
-machine that it operates or controls, over a channel that it controls.
+own machine and shows the holder the result. When the holder consents, the prover of the
+holder service forms and checks the input that the zkVM method #cite("ZKSPARQL-ZKVM") gives
+to the program that its virtual machine runs. That input holds values of the request, the
+credentials and the salt, a random value used in the commitment. The prover then repeats
+the evaluation, checks the result that it is to prove and sends the input to an isolated
+running program, an enclave, on a
+machine that the holder service operates or controls, over a channel that it controls.
 The software of the enclave, the #emph[enclave program], enforces the conditions of the
-zkVM method on that input: it verifies each issuer signature against the issuer keys of
-the request, builds the dataset, evaluates the query again and forms the journal, the
-byte sequence that states the request, the dataset commitment and the result. It obtains
-an attestation document whose program-chosen bytes are a digest of the journal and the
-request digest, and answers with the journal and the document. The holder service
-compares the journal with the one that it expects, and sends the verifier the result, the
-commitment and, as the method proof, the document. The verifier service computes the
-journal that it expects, and accepts
-when the signature of the document verifies under the vendor's keys that it holds, the
-measurement equals the `verificationKey` of the entry, the document is recent, and it
-carries the digest of the expected journal. The enclave reads the credentials\; the
-verifier receives the statement and the document alone.
+zkVM method on that input on its own: it verifies each issuer signature against the issuer
+keys of the request, builds the dataset, evaluates the query again and forms the journal,
+the byte sequence that states the request, the dataset commitment and the result. It
+obtains an attestation document whose program-chosen bytes are a digest of the journal and
+the request digest, and answers with the journal and the document. The prover compares
+the journal with the one that it expects, and the holder service sends the verifier the
+result, the commitment and, as the method proof, the document. The verifier service
+computes the journal that it expects. Among the steps of `Verify` (@sec-tee-verify) and of
+Verify Answer Presentation (#msec("sec-alg-verify")), it checks that the signature of the
+document verifies under the vendor's keys that it holds, that the software digest that it
+reports equals the `verificationKey` of the entry, that it reports a launch in production
+mode, that it is recent, and that it carries both digests: the digest of the expected
+journal and the request digest. A verifier that trusts the vendor, knows which software
+has the digest of the entry and accepts the platform properties of @sec-tee-platforms
+concludes from these checks that the platform issued the signed fields of the document in
+answer to a request of that software, run as an enclave in production mode. The enclave
+reads the credentials\; the verifier receives the statement and the document alone.
 
 This version registers two platforms. On AWS Nitro Enclaves the component that signs
-belongs to the hypervisor of AWS, and its key has a certificate chain to a root
-certificate of AWS. On Google Cloud Confidential Space the enclave is a container on a
-virtual machine of the kind that Google Cloud calls a Confidential VM, and the
-attestation document is a signed token that an attestation service of Google issues for
-that container. On both, the enclave program enforces the same conditions and the
-document carries the same two digests. The platforms differ in who signs the document and
-in how a verifier obtains the signer's key.
+belongs to the virtualization layer of AWS, and its key has a certificate chain to a root
+certificate of AWS. On Google Cloud Confidential Space the enclave is an isolated program on
+a protected virtual machine of Google Cloud, and the attestation document is a signed
+token that an attestation service of Google issues for that program.
 
 == Terminology <sec-tee-terms>
 
 This document uses the terms and the prefixes of #cite("ZKSPARQL-ANSWERS"),
-#msec("sec-terminology"). From #cite("ZKSPARQL-ZKVM"), #zsec("sec-zkvm-terms"), it uses
-tag, guest input, guest request with its nonce, journal, credential suite, proof
-configuration, authorization table, document hash, identity value, capacity and evaluation
-limits. CBOR terms, such as
-data item, map, array, byte string, text string and tag number, are those of
-#cite("RFC8949"). Three lists follow: the terms of every platform, the terms of
-`aws-nitro` and the terms of `gcp-confidential-space`. The paragraph after the lists states
-the form that each general term takes on each platform.
+#msec("sec-terminology"). Write $h$ for the request digest, $x$ for the statement and $C$
+for the ordered credentials. From #cite("ZKSPARQL-ZKVM"), #zsec("sec-zkvm-terms"), it uses
+guest program, tag, guest input, guest request with its nonce and its guest request
+digest, credential record, journal, result member, credential suite, proof configuration,
+configuration hash, authorization table, document hash, identity value, capacity,
+evaluation limits, policy digest, round trip, normal form, limit failure, dataset text and
+result table, from #zsec("sec-zkvm-words") the word encoding (#zreq("ZKVM-14")), and from
+#zsec("sec-zkvm-statement") the test of the result limits.
+The terms of the Concise Binary Object Representation (CBOR), such as data item, map,
+array, byte string, text string and tag number, are those of #cite("RFC8949").
 
 / #dfn[trusted execution environment] (TEE): A facility of a computing platform that runs a
   program in memory and processor state which the platform reserves for that program, and
@@ -204,11 +212,15 @@ the form that each general term takes on each platform.
   (@sec-tee-platforms).
 / #dfn[attestation document]: The byte string that an attesting module produces and signs
   in answer to a call of `Attest`. Its #dfn[authenticated fields] are the part that the
-  signature covers. They carry the measurement of the calling enclave, the time, and two
-  byte strings that the caller chose: the #dfn[user data] and the #dfn[document nonce].
+  signature covers. For a call `Attest(u, v)` from an enclave in production mode
+  (#rref("TEE-14")) they carry the measurement of the enclave image, the time of creation,
+  and the two byte strings that the caller chose: the #dfn[user data] $u$ and the
+  #dfn[document nonce] $v$. The functions of @sec-tee-platforms state what other
+  documents carry, such as the values of debug mode and absent fields.
 / #dfn[enclave program]: The measured software of an enclave image, taken as one
   program that receives a guest input and answers with a journal and an attestation
-  document, or with a refusal (@sec-tee-relation). It enforces the conditions that the
+  document, or with a refusal, a reply of a status alone, either rejected or not provable
+  (@sec-tee-relation). It enforces the conditions that the
   guest program of #cite("ZKSPARQL-ZKVM") enforces.
 / #dfn[local channel]: The connection over which a prover sends a guest input to an enclave
   and receives the answer. Its two #dfn[endpoints] are the prover, which hands a message to
@@ -217,13 +229,13 @@ the form that each general term takes on each platform.
   (@sec-tee-platforms) verifies the signature of an attestation document, in the copy that
   a prover or a verifier component holds.
 / #dfn[approved enclave image]: An enclave image, with its measurement, that the operator
-  of a prover or of a verifier component approves under #rref("TEE-11"), and on
-  `gcp-confidential-space` also under #rref("TEE-29") (@sec-tee-key).
+  of a prover or of a verifier component approves under #rref("TEE-11") (@sec-tee-key), and
+  on `gcp-confidential-space` also under #rref("TEE-29") (@sec-tee-gcp).
 / #dfn[statement digest]: The 32 bytes $D(J)$ that this method computes from a journal $J$
   (@sec-tee-digest).
-/ #dfn[configuration]: A pair of a platform and a credential suite that this method
-  registers (@sec-tee-configurations). The platform and the suite of an entry are those
-  that its `parameters` name.
+/ #dfn[configuration]: A selection of a platform, a credential suite and the effective
+  in-proof hash of #msec("sec-in-proof-hash"), which an entry makes through its `parameters`
+  (@sec-tee-configurations).
 
 The terms of `aws-nitro` are the following.
 
@@ -237,24 +249,28 @@ The terms of `aws-nitro` are the following.
   surroundings.
 / #dfn[signer certificate]: The X.509 certificate #cite("RFC5280") that contains the public
   key with which the signature of an attestation document is verified.
-/ #dfn[vendor root certificate]: The self-signed X.509 certificate that AWS publishes as
-  the end of the certificate chain of every attestation document. A verifier component
-  holds its own copy, the #dfn[pinned root].
+/ #dfn[vendor root certificate]: The self-signed X.509 certificate, the AWS Nitro Enclaves
+  root certificate G1, that AWS publishes for its commercial partitions as the root of the
+  certificate chains of attestation documents. A prover and a verifier component each hold
+  their own copy, the #dfn[pinned root] (#rref("TEE-18")), and the row `aws-nitro` accepts
+  chains to that certificate alone.
 
 The terms of `gcp-confidential-space` are the following.
 
+/ #dfn[container image]: Files and settings from which an operating system starts a group
+  of processes, in the form of #cite("OCI-IMAGE"). Its #dfn[image manifest] is a JSON
+  object that names a configuration, which holds the settings of the image such as its
+  command, its environment and its labels, and the layers, which hold its files, each by a
+  descriptor that carries a digest of the referenced content under a digest algorithm that
+  the descriptor names #cite("OCI-IMAGE"). A #dfn[container registry] is a server that
+  stores container images and serves the manifest, the configuration and each layer under
+  its digest.
 / #dfn[container]: A group of processes that the operating system of a machine runs apart
   from its other processes, with files of their own, started from a container image.
-/ #dfn[container image]: The files and the settings from which a container starts, in the
-  form of #cite("OCI-IMAGE"). Its #dfn[image manifest] is a JSON object that names, each
-  by its SHA-256 digest, a configuration, which holds the settings of the image such as
-  its command, its environment and its labels, and the layers, which hold its files. A
-  #dfn[container registry] is a server that stores container images and serves the
-  manifest, the configuration and each layer under its digest.
 / #dfn[JSON Web Signature] (JWS): A signed message of #cite("RFC7515"). In its
   #dfn[compact serialization] it is three strings joined by two periods. The first two are
   the base64url encodings without padding (#cite("RFC7515"), section 2) of the
-  #dfn[JOSE header], a JSON object that names the signature algorithm (`alg`) and, in the
+  #dfn[JOSE header], the header of JSON Object Signing and Encryption (JOSE), a JSON object that names the signature algorithm (`alg`) and, in the
   tokens of this platform, the key (`kid`), and of the signed content, the payload. The
   third is the encoding of the signature, which covers the #dfn[signing input]: the first
   two strings with the period between them. #dfn[RS256] is the signature algorithm
@@ -262,23 +278,29 @@ The terms of `gcp-confidential-space` are the following.
 / #dfn[JSON Web Token] (JWT): A message of #cite("RFC7519") that carries a JSON object, the
   #dfn[claims set]. This document uses the form in which the message is a JWS and the
   claims set its payload. Each member of the claims set is a #dfn[token claim]: a
-  statement of the signer under a name, registered or private, such as the time of issue
-  (`iat`) or the intended recipient (`aud`).
-/ #dfn[JSON Web Key Set] (JWKS): A JSON object whose member `keys` is an array of public
-  keys, each a JSON object with a key type (`kty`) and, where it has one, a key identifier
+  statement of the signer under a name, such as the time of issue
+  (`iat`) or the intended recipient (`aud`). An #dfn[audience] is a string that identifies
+  an intended recipient of a token in `aud`.
+/ #dfn[JSON Web Key Set] (JWKS): A JSON object whose member `keys` is an array of keys,
+  each a JSON object with a key type (`kty`) and, where it has one, a key identifier
   (`kid`) #cite("RFC7517").
-/ #dfn[OpenID Connect] (OIDC): A protocol in which a server, the #dfn[token issuer], signs
-  JWTs #cite("OIDC-CORE"). A token issuer is named by an HTTPS URL. At the path
-  `/.well-known/openid-configuration` below that URL it publishes a JSON object, the
-  #dfn[discovery document], whose member `jwks_uri` is the URL of the token issuer's JWKS
-  #cite("OIDC-DISCOVERY").
+/ #dfn[OpenID Connect] (OIDC): An identity layer over OAuth 2.0 with which a server
+  authenticates end users and asserts that authentication to its clients
+  #cite("OIDC-CORE"). The #dfn[token issuer] of this method is the server, named by an
+  HTTPS URL, that signs the attestation tokens defined below. Under #rref("TEE-26") a
+  product retrieves from the path `/.well-known/openid-configuration` below that URL a JSON
+  object that the token issuer publishes, the #dfn[discovery document], whose member
+  `jwks_uri` is the URL of the JWKS that the token issuer publishes, which holds the public
+  keys for its signatures and no private or symmetric key #cite("OIDC-DISCOVERY").
 / #dfn[Confidential VM]: A virtual machine of Google Cloud whose processor protects it
   from the hypervisor under a hardware model of the processor. The #dfn[hardware models]
   that this method admits are the three of K6 (#rref("TEE-25")) #cite("GCP-CVM-ATTEST"). Under
-  AMD SEV the processor encrypts the memory of the machine with a key of that machine
-  alone, and under AMD SEV-ES it also encrypts the state of its registers when the
-  hypervisor takes over the processor #cite("AMD-SNP-WP"). Under Intel TDX the processor
-  runs the machine as a trust domain #cite("INTEL-TDX").
+  AMD Secure Encrypted Virtualization (SEV) the processor encrypts the memory of the
+  machine with a key of that machine alone, and under its Encrypted State extension
+  (SEV-ES) it also encrypts the state of its registers when the hypervisor takes over the
+  processor #cite("AMD-SNP-WP"). Under Intel Trust Domain Extensions (TDX) the processor
+  runs the machine as a trust domain (TD), a virtual machine that the processor isolates from
+  the hypervisor #cite("INTEL-TDX").
 / #dfn[virtual TPM]: A device that the hypervisor of Google gives a Confidential VM, in the
   manner of a Trusted Platform Module: it records digests of the software that the machine
   starts and signs reports of them #cite("GCP-CVM-ATTEST").
@@ -286,15 +308,16 @@ The terms of `gcp-confidential-space` are the following.
   Confidential VM, the first software of the machine.
 / #dfn[Confidential Space image]: The operating system image of Google with which a
   Confidential VM of this platform starts #cite("GCP-CS"). Its #dfn[launcher] is the
-  program of that image that starts one container on the machine, the workload, and
-  obtains attestation tokens for it.
-/ #dfn[workload]: The container that the launcher starts. The #dfn[workload image] is the
-  container image from which the launcher starts it, and the #dfn[image digest] is the
-  SHA-256 digest of its image manifest.
+  program of that image that starts one container on the machine, the #dfn[workload], and
+  obtains for it signed tokens from an attestation service of Google, the attestation
+  tokens defined below.
+/ #dfn[workload image]: The container image from which the launcher starts the workload.
+  Its #dfn[image digest] is the SHA-256 digest of its image manifest.
 / #dfn[attestation token]: A JWT in JWS compact serialization with an RS256 signature that
   the attestation service of Google issues when the launcher requests a custom token of
   the token type `OIDC` for the workload #cite("GCP-CS-EXTERNAL"). Its authenticated fields
-  are the JOSE header and the claims set.
+  are the JOSE header and the claims set. W1 to W4 (#rref("TEE-23")) specify which
+  encodings this method accepts.
 / #dfn[launch policy]: The settings of a workload image, in labels of its configuration,
   that state which settings of the launcher the party that operates the Confidential VM
   may change, among them whether that party may replace the command of the image and
@@ -317,12 +340,16 @@ The terms of `gcp-confidential-space` are the following.
   #cite("GCP-CS-EXTERNAL") excludes as the audience of a custom token. The two sources name
   different hosts, and this method reserves both.
 / #dfn[release approval]: The approval of the holder at `decide` (#mreq("VCQ-ALG-8")), for
-  the single presentation or as a rule that covers it, read as the values of a token that
-  the holder releases: for each name of a member of the JOSE header or of the claims set,
-  the values that the approval covers (#rref("TEE-32")).
+  the single presentation or as a rule that covers it, which `Prove` takes as Table 7 of
+  #cite("ZKSPARQL-ANSWERS") states, read as a predicate on the member
+  occurrences of a token that the holder releases. The predicate takes a root, which is
+  the JOSE header or the claims set, a path from that root of member names and array
+  positions, the position of the occurrence among the occurrences of its name in its
+  object, and the value, and holds when the approval covers that occurrence
+  (#rref("TEE-32")).
 
-On `aws-nitro` the host is a parent instance and the local channel a socket connection
-between the parent instance and the enclave. The enclave image is an enclave image file,
+On `aws-nitro` the host is a parent instance, and the local channel reaches the enclave
+over a socket connection between the parent instance and the enclave. The enclave image is an enclave image file,
 the measurement PCR0, the trust anchor the pinned root, and the attesting module the
 attestation service of the Nitro Hypervisor, which the software of an enclave reaches
 through the Nitro Secure Module, the enclave's device for requests to that service. The
@@ -333,13 +360,30 @@ measurement the image digest, the trust anchor the pinned key set, the attesting
 attestation service of Google, which the software of a workload reaches through the
 launcher, and the attestation document an attestation token.
 
+The #dfn[trust state] of a prover or a verifier component for a platform is, on
+`aws-nitro`, its pinned root. On `gcp-confidential-space` it is one of two cases: its
+pinned key set together with its decision, taken for a run under #rref("TEE-31"), whether
+it trusts that set\; or, where no run of the steps of #rref("TEE-26") has formed a set,
+the record that it holds none.
+
+A #dfn[verification context] consists of a request, an entry, a statement, the
+configurations that the verifying product implements, an instant `now`, and the trust
+state of the verifying product for the platform of the entry (#rref("TEE-6")). An
+#dfn[accepted issuer] of a request is the issuer of a row of its resolved policy
+(#msec("sec-alg-policy")).
+
 A requirement, table or section of #cite("ZKSPARQL-ZKVM") that this document cites is read
-as follows. The enclave program stands for the guest program: "ends normally and publishes
-$J$" stands for "calls `Attest` and answers with $J$", and "ends abnormally" for "answers
-with a refusal". The entry is the entry of this method, so that the suite of the entry is
-the row which `parameters.cryptosuite` names, and the evaluation limits are
-`parameters.limits` or, without that member, the largest values. The form of issuer policy
-is listed keys, and the signature mode is hidden.
+as follows. The enclave program stands for the guest program. The entry is the entry of
+this method, so that the suite of the entry is the row which `parameters.cryptosuite`
+names, and the evaluation limits are `parameters.limits` or, without that member, the
+largest values. The form of issuer policy is listed keys, and the signature mode is hidden.
+Of three requirements this document takes a part alone: of #zreq("ZKVM-6") the paragraphs
+on ordered SELECT results and on the starting instant of an `xsd:date`, of
+#zreq("ZKVM-7") its numbered cases, and of #zreq("ZKVM-24") the conditions G1 to G12 as
+predicates on a guest input and a journal. #rref("TEE-5"), `Evaluate` (@sec-tee-prove) and
+#rref("TEE-14") alone fix the choice among permitted results, the errors, the order of the
+refusals and the call of `Attest`, in the place of what those requirements say about
+ending normally, ending abnormally, publishing and raising errors.
 
 == Conformance <sec-tee-conformance>
 
@@ -356,30 +400,79 @@ Each requirement is a passage with that key word that begins with its identifier
 form `TEE-<n>`, in brackets. @sec-tee-req-index assigns each identifier to the classes of
 products that it binds. A product conforms when it meets every requirement assigned to its
 class, relative to the method IRI, an entry, a statement and the representation of
-@sec-tee-proof (#mreq("VCQ-MTH-9")).
-
-Demonstration of conformance by test vectors is pending: Issue 2 states which vectors are
-planned. With them, a verifier component returns the stated output for each vector at the
-test clock of the vector, and `Verify` accepts what a prover returns for a positive one.
+@sec-tee-proof (#mreq("VCQ-MTH-9")), and a method proof relative to a verification context
+as well (#rref("TEE-33")).
 
 / Conforming entry (E): A proof method entry of a query request.
-/ Conforming method proof (MP): A byte sequence for which `Verify` (@sec-tee-verify)
-  returns ok, relative to a request, an entry, a statement and a time.
+/ Conforming method proof (MP): A byte sequence that meets #rref("TEE-9") and
+  #rref("TEE-33") in a verification context.
 / Conforming prover (P): Software that implements `Supports`, `EstablishKey`, `ResultKind`,
   `Order`, `GraphName`, `Commit`, `EncodeResult`, `DecodeResult`, `Evaluate` and `Prove`.
 / Conforming verifier component (V): Software that implements `Supports`, `EstablishKey`,
   `ResultKind`, `DecodeTrustList`, `EncodeResult`, `DecodeResult` and `Verify`.
 / Conforming enclave program (EP): The measured software of an enclave image.
 
+Demonstration of conformance by test vectors is pending: Issue 2 states which vectors are
+planned. With them, each vector names the operation that it tests and the configuration and
+approved enclave images that it assumes. A vector of `Run`, the exchange in which a prover sends a guest input to an enclave and
+receives its answer (@sec-tee-prove), tests class P: where an answer arrives within the
+prover's bound on a run, it compares the output of `Run` with the answer that the vector
+supplies or records on the local channel, and otherwise it checks that `Run` fails after
+the number of sends that the vector states. A vector of the
+answer of an enclave program to a guest input (#rref("TEE-14")) tests class EP: it
+compares the answer with the status or the journal bytes that the vector states, checks
+the number of calls of `Attest` that the vector states and the arguments of each call, a
+failed one included, against #rref("TEE-14"), and, for a journal, compares the returned
+document with the output of that call. A
+vector of an algorithm of #cite("ZKSPARQL-ANSWERS") tests the calls of operations of this
+document that the algorithm makes\; its other outcomes, and a vector that ends before any
+such call, test the service that runs the algorithm. A product returns the stated output,
+at the test clock of the vector, for each vector of an operation of its class whose
+configuration it implements with those approved enclave images. For a CONSTRUCT query,
+with the graph $R$ that the vector expects and its canonical N-Quads bytes $r$, a
+test of an output of `Evaluate`, whose `form` is the value of `resultGraph` that
+`Evaluate` returns, accepts any `form` that meets #mreq("VCQ-PRE-3") and the rules for that
+value in an answer presentation, #mreq("VCQ-DOC-1"), #mreq("VCQ-DOC-2") and
+#mreq("VCQ-DOC-4"), whose graph is $R$ up to blank node renaming and whose bytes under
+`CanonicalResult` are $r$. It requires the bytes that `Evaluate` returns to equal $r$,
+checks that $k$ is present exactly where the vector states one, and compares the bytes of
+$k$ where it is. For a successful call of `Prove`, the prover forms the intermediate byte
+strings that the vector states, and the method
+proof that it returns passes `Verify` of a verifier component that implements the
+configuration of the vector, in the verification context of the vector, with the
+clock readings and the trust state that the vector states. The bytes of a method proof are
+compared only in a test that supplies the answer of the enclave program. For a
+configuration that it does not implement, the applicable vectors test the failure of
+`Supports` and the error of `ResultKind`. For any other input each operation returns what
+its own rule gives: for a request that lists hidden and revealed modes and has no
+`inputCommitment`, `Supports` returns ok when the other checks pass, and `ResultKind`
+returns exact answer for hidden mode and an error for revealed mode.
+
 #rid("TEE-1")
-For every input of `Prove`, a prover #strong[MUST] return a method proof that is conforming
-for the given request, entry and statement at the return time, which step 6 of `Prove`
-reads from the prover's clock, or raise the error that @sec-tee-prove names.
+For every input of `Prove`, a prover #strong[MUST] return one of the outputs that `Prove`
+(@sec-tee-prove) defines: a method proof that is conforming in the verification context of
+the given request, entry and statement, the return time, which step 6 of `Prove` reads
+from the prover's clock, the configurations of the prover and the trust state that step 5
+retains\; a refusal, for which Create raises `RESULT_NOT_PROVABLE_ERROR`\; or a failure,
+for which it raises `PROOF_CREATION_ERROR`. Step 3 of `Prove` states which of the two a
+refusal of the enclave program gives.
 
 #rid("TEE-2")
 A product #strong[MUST] return, for every operation of its class and every input, an output
-that the algorithm of this document returns for that input. A verifier component thus
-returns ok from `Verify` for exactly the inputs for which @sec-tee-verify returns ok.
+that the algorithm of this document returns for that input.
+
+#rid("TEE-33")
+A method proof #strong[MUST] be a byte sequence that passes the check of `Verify`
+(@sec-tee-verify) in a given verification context (@sec-tee-terms).
+
+A verification context fixes every input of the check except the method proof under test.
+At the prover, steps 5 and 6 of `Prove` supply it from the statement of the prover, its
+clock readings and the trust state that step 5 retains. At the verifier,
+#rref("TEE-19") supplies it from the stored request, the configurations of the verifier
+component and the verifier environment, whose local state is the trust state of the
+verifier component (@sec-tee-verify). The same bytes can
+conform in one context and fail in another, at a later time, under another key set or
+after the withdrawal of trust in a key set.
 
 #rid("TEE-3")
 A prover or verifier component #strong[MUST] implement at least one configuration.
@@ -393,6 +486,10 @@ implements `aws-nitro`, and #rref("TEE-22") to #rref("TEE-32") a product that im
 #rref("TEE-3") for the entries of the other by the failure of `Supports`.
 
 = Data Model <sec-tee-data>
+
+A verifier selects the image and configuration in a query request. The
+answer presentation carries the method proof in `proofValue`. The journal
+connects the statement in the presentation to the signed document.
 
 == Declaration <sec-tee-declaration>
 
@@ -413,16 +510,27 @@ implements `aws-nitro`, and #rref("TEE-22") to #rref("TEE-32") a product that im
   [#decl("5")], [Result kind], [Exact answer (#rref("TEE-4")).],
   [#decl("6")], [What the verifier has to trust], [@sec-tee-trust and, per configuration,
     @sec-tee-pq],
-  [#decl("7")], [What the verifier learns beyond the statement], [@sec-tee-learns],
-  [#decl("8a")], [Compatibility], [Table 4 (@sec-tee-compat). The set of context copies is
-    empty: the method reads quads.],
+  [#decl("7")], [What the verifier learns beyond the statement], [The entire attestation
+    document, proof length and response behaviour. See @sec-tee-learns and @sec-tee-link
+    for recurring values.],
+  [#decl("8a")], [Compatibility], [Table 4 (@sec-tee-compat). The enclave program reads
+    RDF quads. The holder service obtains each credential graph with the whole
+    of Obtain Credential Graph (#mreq("VCQ-ISS-1")): the profile steps, whose Verify Proof
+    converts the document to RDF, and Convert Payload (#msec("sec-conversion")). Both load
+    every context through the context loader (#msec("sec-issuance-model")), which holds the
+    two protocol contexts with the digests of #mreq("VCQ-DOC-3"), among them
+    `https://www.w3.org/ns/credentials/v2` with the digest that #msec("sec-vocab-defs")
+    gives. This version declares no further context copy, so the first attempt to load any
+    other context, whether the `@context` of the credential, a node object, a scoped
+    context or `@import` names it, fails, and Obtain Credential Graph raises
+    `CREDENTIAL_NOT_ADMITTED_ERROR`.],
   [#decl("8b")], [Dataset], [Whole credentials in ascending order of document hash, with the
     graph names `g0`, `g1` and so on\; a repeated identity value is refused
     (@sec-tee-shared).],
   [#decl("8c")], [Issuer policy and modes], [Listed keys with hidden mode, for each
     registered credential suite (@sec-tee-suites).],
-  [#decl("8d")], [Credential checks, trust lists, status], [Outside the method: `Supports`
-    fails for a request that has one (@sec-tee-supports).],
+  [#decl("8d")], [Credential checks, trust lists, status], [`Supports` fails for a request
+    that has any of them (@sec-tee-supports).],
   [#decl("8e")], [Request limits and capacities], [`maxAge` and the evaluation limits in
     `parameters` (@sec-tee-entry)\; the capacities of Table 9 of #cite("ZKSPARQL-ZKVM"),
     the document limits of Table 6 and the limits of #rref("TEE-23") and #rref("TEE-24"),
@@ -444,14 +552,22 @@ implements `aws-nitro`, and #rref("TEE-22") to #rref("TEE-32") a product that im
   [#decl("13")], [`proofValue`], [The byte-string encoding of an attestation document of at
     most 16384 bytes: at most 21847 characters (@sec-tee-proof).],
   [#decl("14")], [Issuance link], [The enclave program recomputes each signed message from
-    the quads that the query reads (#zsec("sec-zkvm-dataset")).],
+    the quads of the proof configuration and the credential graph it uses, and tests on
+    those quads the conditions that #zreq("ZKVM-21") states for steps 4 to 6 of Convert
+    Payload (@sec-tee-relation). The holder service runs the whole of Obtain Credential
+    Graph on each JSON document, with the context copies of row 8a, and the verifier relies
+    on each accepted issuer for the steps on that document (@sec-tee-trust).],
   [#decl("15")], [Possession], [Shown in part. For an accepted presentation, under the
-    trust of @sec-tee-trust, the measured software of the approved image processed a
-    witness for the request, and the document was created after the request digest
-    existed. The document dates its own creation alone: the claim has no bound on when the
-    program received the credentials or last held them, and it names neither the operator
-    of the enclave nor the presenter, so a presentation can be forwarded
-    (@sec-tee-binding).],
+    trust of @sec-tee-trust, once the request digest was available, barring a guess of it,
+    the measured software of the approved image obtained evidence for a computation on a
+    witness for the request. The document dates its own creation alone and sets no time
+    for the receipt of the credentials or their last possession. It authenticates no party
+    in the role of presenter, so a presentation can be forwarded, although platform
+    metadata in it can identify a party (@sec-tee-binding, @sec-tee-learns). Acceptance
+    entails access to the hidden issuer signatures in this sense: under the same trust, the
+    measured software received each in the guest input and checked it (G6 of
+    #zreq("ZKVM-24")), with the assurance of steps 2 to 5 of @sec-tee-soundness (assumed,
+    Issues 1 and 5).],
   [#decl("16")], [Entry points], [`Evaluate`, `Prove` and `Verify`\; for the
     implementation, @sec-tee-status.],
   [#decl("17")], [Soundness and completeness], [@sec-tee-soundness],
@@ -465,8 +581,10 @@ Table 1: the declaration of this method.
 == Supported queries and results <sec-tee-queries>
 
 The supported queries are those that pass #zreq("ZKVM-4"): the constructs of Table 2 of
-#cite("ZKSPARQL-ZKVM") within its size limits, with the datatypes, the value spaces and the
-number representations that #zsec("sec-zkvm-queries") states.
+#cite("ZKSPARQL-ZKVM") within its size limits, with the operator rules and the number
+representations that #zsec("sec-zkvm-queries") states. The list of the datatypes that the
+evaluation handles, with their value spaces, is open there, and with it whether `sameValue`
+compares two different literals by value or gives a type error (Issue 4).
 
 #rid("TEE-4")
 `ResultKind(request, entry, mode)` #strong[MUST] return exact answer when `mode` is hidden
@@ -482,18 +600,39 @@ choice is thus fixed for every such dataset, also for one whose guest input an e
 program rejects and for one that has no guest input. `Evaluate` runs that procedure on the
 holder service (@sec-tee-prove), and an enclave program #strong[MUST] use it when it
 reaches step 2 of #rref("TEE-14"). Which SELECT results are ordered, and what the order of
-the solutions of the others means, is as #zreq("ZKVM-6") states.
+the solutions of the others means, is as #zreq("ZKVM-6") states. The canonical result of
+the fixed result, with its bytes in normal form, is the one that step 5 of `Evaluate`
+forms.
 
 The closed list of cases that the method refuses (#mreq("VCQ-ANS-6")) is that of
-#zreq("ZKVM-7"). `Evaluate` (@sec-tee-prove) states the error, and the ordered rule of
-#rref("TEE-14") the refusal, for each of them and for a result that has no canonical
-result.
+#zreq("ZKVM-7"), with a result that has no canonical result and one for which step 5 of
+`Evaluate` forms no canonical result in normal form. Step 5 of `Evaluate` applies case 1
+of #zreq("ZKVM-7") to the canonical result before and after its round trip. The method
+tests these cases on its
+one evaluation, by the procedure of #rref("TEE-5"), and refuses when that evaluation meets
+one, also where another evaluation that gives the result would meet none (Issue 6).
+`Evaluate` (@sec-tee-prove) states the error, and the ordered rule of #rref("TEE-14") the
+refusal, for each of them. Step 1 of `Evaluate` tests case 2 of #zreq("ZKVM-7"), the one
+case that depends on the credentials, before it repeats the admission checks, and steps 4
+and 5 test every case of the list, so the method assigns each case to step 8 of Create
+(#mreq("VCQ-STM-2")). Step 1 of `Prove` refuses on case 2 before it repeats those checks. The credentials that `Order`
+refuses (#rref("TEE-21")) end Create in step 6 with `CREDENTIAL_NOT_ADMITTED_ERROR`,
+outside this list. Steps 2 and 3 of `Prove` state when a call refuses and when it fails
+for a result that it supplies (#mreq("VCQ-ANS-6")): before any run, and on a refusal of
+the enclave program with the status not provable.
 
 == Configurations <sec-tee-configurations>
 
-An entry names one platform and one credential suite. Every credential of a presentation
-under that entry is secured with the suite, and the method proof is a document of the
-platform.
+Each platform in Table 2 pairs with either suite in @sec-tee-suites.
+All four configurations use `urn:sparq:vcq:hash:sha-256`. This is the
+default of #mreq("VCQ-HASH-2") and the only hash admitted by the journal
+rules of #zreq("ZKVM-34"). The effective value applies to the policy digest,
+guest request digest, dataset commitment and statement digest
+(#zreq("ZKVM-33"), #mreq("VCQ-HASH-1")). The request digest follows
+#mreq("VCQ-DOC-9"). Issuer proofs and platform measurements retain their
+respective hash rules. A Poseidon2 configuration would change the program
+conditions and verification algorithm and requires a new method IRI
+(zkVM Issue 7 in #zsec("sec-zkvm-hash")).
 
 === Platforms <sec-tee-platforms>
 
@@ -524,7 +663,11 @@ A platform provides the following items.
 / `UserData(doc)`, `Nonce(doc)`: The user data and the document nonce: the two arguments of
   the call of `Attest` that produced `doc`, each a byte string or absent.
 / `Time(doc)`: The time at which the attesting module created `doc`, by the clock of the
-  module, in milliseconds since 1970-01-01T00:00:00Z.
+  module, in whole milliseconds since 1970-01-01T00:00:00Z. The #dfn[tested age] of `doc`
+  at an instant `now`, a clock reading in whole milliseconds since that origin, is the
+  number of milliseconds $floor(#raw("now") \/ g) dot g$ − `Time(doc)`, where $g$ is the
+  time granularity of the platform: `now` is rounded down to a whole unit of $g$
+  milliseconds, and the age stays in milliseconds.
 / `Debug(doc)`: The rejection test of the platform for evidence of a production launch:
   false when the authenticated fields of `doc` show, by the rule of the platform, that the
   platform started the calling enclave in production mode under conditions that the
@@ -535,7 +678,8 @@ A platform provides the following items.
 
 #rid("TEE-6")
 A prover and a verifier component #strong[MUST] use the platform of the entry through these
-functions and conditions, with the trust anchor that Table 2 names for the platform, and
+functions and conditions, with the trust anchor that Table 2 names for the platform as
+their trust state holds it, and
 #strong[MUST] treat an identifier outside Table 2 as a platform that they lack.
 
 A row of Table 2 is registered with the properties A1 to A5 stated, each with its
@@ -572,7 +716,9 @@ assurance (@sec-tee-pq).
   columns: (2.3fr, 2.1fr, 1.3fr, 2fr, 1.6fr),
   table.header[Identifier][Attestation document][Measurement][Trust anchor][Status],
   [`aws-nitro`], [The attestation document of AWS Nitro Enclaves #cite("NITRO-ENCLAVES"): a
-    COSE_Sign1 structure #cite("RFC9052") with an ES384 signature (@sec-tee-nitro).], [PCR0,
+    COSE_Sign1 structure, the single-signer structure of CBOR Object Signing and Encryption
+    (COSE) (#cite("RFC9052"), section 4.2), with an ES384 signature, which is the Elliptic
+    Curve Digital Signature Algorithm (ECDSA) over P-384 with SHA-384 (@sec-tee-nitro).], [PCR0,
     48 bytes (#rref("TEE-7")).], [The pinned root: the AWS Nitro Enclaves root certificate
     G1, with the digest that follows this table (#rref("TEE-18")).], [Specified and
     implemented, with the differences of @sec-tee-status.],
@@ -587,11 +733,11 @@ assurance (@sec-tee-pq).
 
 Table 2: the registered platforms.
 
-The time granularity is 1 on `aws-nitro` and 1000 on `gcp-confidential-space`. The pinned
-root is identified by the SHA-256 digest #cite("FIPS180-4") of the certificate's encoding
-in the Distinguished Encoding Rules (DER). The digest of the DER encoding of the AWS Nitro
-Enclaves root certificate G1, as AWS publishes it #cite("NITRO-ENCLAVES"), is the following
-64 hexadecimal digits, read across the two lines.
+The time granularity is 1 on `aws-nitro` and 1000 on `gcp-confidential-space`. The
+following two lines give the digest that identifies the pinned root: the SHA-256 digest
+#cite("FIPS180-4") of the AWS Nitro Enclaves root certificate G1 encoded under the
+Distinguished Encoding Rules (DER), as AWS publishes it #cite("NITRO-ENCLAVES"). Read the
+hexadecimal digits across both lines.
 
 ```
 641a0321a3e244efe456463195d60631
@@ -609,10 +755,22 @@ takes a new identifier for the row, and a change to an algorithm of @sec-tee-alg
 to #rref("TEE-14") or to #rref("TEE-15") takes a new method IRI (#mreq("VCQ-MTH-1")).
 Table 3 gives partial mappings for platforms that this version leaves unregistered: what
 each platform offers for the items above, and what a row still needs. This document
-states no security property for them. Its rows for Intel TDX and AMD SEV-SNP describe a
-document that the processor's own key signs and that carries no signed time.
-`gcp-confidential-space` runs on processors of both vendors and has A5 from the attestation
-service of Google, which signs the time of issue into its token. Its hardware models
+states no security property for them. Its rows for Intel TDX and for AMD SEV with Secure
+Nested Paging (SEV-SNP), which adds hardware protection of the integrity of the memory
+against changes by the hypervisor #cite("AMD-SNP-WP"), describe documents that carry no
+signed time of their creation. Their signing keys differ: the
+attestation key of the Intel quoting enclave signs a TD quote, and the Provisioning
+Certification Enclave certifies that key: with the Provisioning Certification Key of the
+platform it signs a report of the quoting enclave that contains a hash of the public
+attestation key #cite("INTEL-TDX-GUIDE")\; a key of the
+processor, the Versioned Chip Endorsement Key (VCEK), signs an AMD SEV-SNP report #cite("AMD-SNP"). The row for the Arm
+Confidential Compute Architecture (CCA) is a proposal on a draft token format. Under CCA a
+#dfn[Realm] is an isolated execution environment for a virtual machine, and the Realm token
+is evidence of its state, which a platform token of the platform that hosts the Realm
+binds to the evidence of that platform (#cite("CCA-TOKEN"), sections 2 and 3). The
+hardware models that K6 admits for `gcp-confidential-space` use AMD or Intel processors.
+`gcp-confidential-space` has A5 from the attestation service of Google, which signs the
+time of issue into its token. Its hardware models
 include AMD SEV and AMD SEV-ES, which the row of Table 3 for AMD SEV-SNP does not cover, so
 that row lends `gcp-confidential-space` no property (@sec-tee-gcp).
 
@@ -622,7 +780,7 @@ that row lends `gcp-confidential-space` no property (@sec-tee-gcp).
   columns: (0.9fr, 1.3fr, 1.3fr, 2.4fr, 2fr),
   table.header[Platform][Attestation document][Measurement][Mapping][Outstanding for a row],
   [Intel TDX], [The TD quote, the signed statement of the platform #cite("INTEL-TDX") for
-    a trust domain (TD), the virtual machine that the platform isolates.],
+    a trust domain (TD).],
     [The initial measurement of the TD (MRTD) and its four runtime measurement registers
     (RTMR[0] to RTMR[3]) #cite("INTEL-TDVF").], [The 64 bytes of the field REPORTDATA hold
     the statement digest followed by the nonce of the guest request. `Chain` validates the
@@ -633,16 +791,19 @@ that row lends `gcp-confidential-space` no property (@sec-tee-gcp).
     REPORTDATA. The definitions of the seven functions.],
   [AMD SEV-SNP], [The attestation report #cite("AMD-SNP").], [The field MEASUREMENT of the
     report.], [The mapping covers a report that the guest requests with the message
-    `SNP_MSG_REPORT_REQ` and whose field SIGNING_KEY is 0, the Versioned Chip Endorsement
-    Key (VCEK) in its legacy form. The guest puts the statement digest followed by the
+    `SNP_MSG_REPORT_REQ` and whose field SIGNING_KEY is 0, the VCEK in its legacy form. The guest puts the statement digest followed by the
     nonce into the 64 bytes of the field REPORT_DATA. `Chain` validates the report under
     the certificate of that key and the chain of that certificate to the AMD root.],
     [A5: the report has no signed time of its creation #cite("AMD-SNP"), and the mapping
     fills REPORT_DATA. The other values of SIGNING_KEY, and a report that the host
     requests. The definitions of the seven functions.],
-  [Arm CCA], [The realm token.], [The realm initial measurement.], [The challenge of the
-    token holds the statement digest followed by the nonce.], [A stable verifier library
-    for the token, and on it the definitions of the seven functions.],
+  [Arm CCA], [The CCA attestation token of #cite("CCA-TOKEN"): a bundle of a Realm token,
+    which the Realm requests, and a platform token.], [The Realm initial measurement.],
+    [Proposed: the Realm challenge holds the statement digest followed by the nonce.], [A5:
+    the Realm challenge
+    is a value of the relying party and gives no authenticated time of creation. The
+    attestation model of #cite("CCA-TOKEN") that a row adopts, the trust path from the
+    platform token to a root of the vendor, and the definitions of the seven functions.],
 )
 ]
 
@@ -650,27 +811,27 @@ Table 3: partial mappings for platforms without a row in Table 2.
 
 === Credential suites, issuer policy and signature modes <sec-tee-suites>
 
-The registered credential suites are the rows `eddsa-rdfc-2022` and `ecdsa-rdfc-2019` of
-Table 4 of #cite("ZKSPARQL-ZKVM"), each with the items that #zsec("sec-zkvm-suite-registry")
+The registered credential suites, the #dfn[RDFC suites], are the rows `eddsa-rdfc-2022` and
+`ecdsa-rdfc-2019`, the latter for P-256, of Table 4 of #cite("ZKSPARQL-ZKVM"), each with the items that #zsec("sec-zkvm-suite-registry")
 defines for it: the key of a row, the signed message, the document hash, the identity
 value, the signature rule (#zreq("ZKVM-29") for Ed25519), the string in the policy digest
-(#zreq("ZKVM-15")) and the number in the guest request. For both, this method has one form of issuer policy,
+(#zreq("ZKVM-15")) and the number in the guest request. Every credential uses the one suite named by the
+entry. For both, this method has one form of issuer policy,
 listed keys, with one signature mode, hidden. The authorization table is the one that
 Table 5 of #cite("ZKSPARQL-ZKVM") defines for listed keys, under #zreq("ZKVM-8"). A later
-version registers a further suite of that table by naming it here, on the terms that
-@sec-tee-platforms states for a platform.
+version registers a further suite from Table 4 of #cite("ZKSPARQL-ZKVM") by naming it here,
+on the terms that @sec-tee-platforms states for a platform.
 
-Open issuers and revealed mode are outside this version. A revealed signature record needs
-the checks of #msec("sec-alg-records") on the verifier's side and a journal that lists the
-signed messages. The construction that adds both is the revealed journal of
-#zreq("ZKVM-23") together with those checks.
+Open issuers and revealed mode would add a journal that lists the signed messages, the
+revealed journal of #zreq("ZKVM-23"), together with the checks of
+#msec("sec-alg-records") on the verifier's side.
 
 == Compatibility table <sec-tee-compat>
 
 Table 4 is the compatibility table (#mreq("VCQ-MTH-8")), with one row per identifier of
 each issuance profile of #msec("sec-profile-registry") and per member of
 #cite("ZK-MERKLE-CRYPTOSUITE"). "Specified" gives the forms of issuer policy and the
-signature modes, which hold on both platforms. "Implemented" describes revision `1777000`
+signature modes, which hold on both platforms. "Implemented" describes revision `569345c`
 of the sparq repository and names the entry points (@sec-tee-status). "Fixture tests" names the tests of
 @sec-tee-vectors that exercise the row on the implementation's own structures, and
 "Vector" states whether a published vector on the documents of #cite("ZKSPARQL-ANSWERS")
@@ -687,9 +848,10 @@ and the construction that would support it.
   table.cell(colspan: 6)[#strong[Profile `vcq:DataIntegrityRdfc`]],
   [`eddsa-rdfc-2022`], [yes: listed keys, hidden mode], [`aws-nitro`: yes, `protocol::handle`
     and `verify`. `gcp-confidential-space`: yes,
-    `protocol::evaluate`, `protocol::attest` and #modpath("confidential_space", "verify")],
+    `protocol::evaluate`, `protocol::attest` and #modpath("confidential_space", "verify").
+    Both through `TeeAttestation` of `sparq-zk-answers`],
     [`aws-nitro`: conformance, with a test chain. `gcp-confidential-space`: conformance,
-    with test keys], [none], [],
+    with test keys. Both: the tests of `TeeAttestation`], [none], [],
   [`ecdsa-rdfc-2019`, P-256 key], [yes: listed keys, hidden mode], [in part: the relation
     code that `protocol::handle` calls, which the `gcp-confidential-space` path
     calls as well], [none], [none], [],
@@ -698,7 +860,8 @@ and the construction that would support it.
     registered here, with ECDSA over P-384 and SHA-384 in the enclave program.],
   table.cell(colspan: 6)[#strong[Profile `vcq:DataIntegrityJcs`]],
   [`eddsa-jcs-2022`], [no], [no], [none], [none], [The signed message is two hashes over
-    JCS forms of JSON, and the enclave program reads quads. An enclave program that parses
+    forms of JSON in the JSON Canonicalization Scheme (JCS, #mreq("VCQ-DOC-12")), and the
+    enclave program reads quads. An enclave program that parses
     the JSON document and converts it to RDF with fixed contexts.],
   table.cell(colspan: 6)[#strong[Profile `vcq:DataIntegritySd`]],
   [`ecdsa-sd-2023`], [no], [no], [none], [none], [A derived proof secures a view, and this
@@ -727,12 +890,17 @@ and the construction that would support it.
     has no suite row. A row there with the Poseidon2 hash and the Schnorr verification of
     the member in the enclave program, then registration here.],
   [`mldsa44-sha256-merkle-2026`], [no], [no], [none], [none], [#cite("ZKSPARQL-ZKVM") has
-    no suite row. A row there with the leaves and the root of `eddsa-sha256-merkle-2026`
-    and ML-DSA-44 verification in the enclave program, then registration here.],
+    no suite row. A row there that recomputes the leaves and the root under the original
+    SHA-256 profile of #cite("ZK-MERKLE-CRYPTOSUITE") with the base key profile and
+    timezones read as XML Schema defines them, whose leaves can differ from those of
+    `eddsa-sha256-merkle-2026` where the legacy reading of MRK-11 changes the key of a
+    literal (A.4 of #cite("ZK-MERKLE-CRYPTOSUITE")), and ML-DSA-44 verification in the
+    enclave program, then registration here.],
   [`schnorr-poseidon2-merkle-pos-2026`], [no], [no], [none], [none],
     [#cite("ZKSPARQL-ZKVM") has no suite row, and #cite("ZK-MERKLE-CRYPTOSUITE") marks the
-    member as provisional. A row there that recomputes the roots of the member, its index
-    tree included, from all quads of the credential, then registration here.],
+    member as provisional. A row in the suite registry of #cite("ZKSPARQL-ZKVM") that
+    recomputes the roots of the member, its index tree included, from all quads of the
+    credential, then registration here.],
   table.cell(colspan: 6)[#strong[Reserved profiles]],
   [`vcq:VcSdJwt`], [no], [no], [none], [none], [#cite("ZKSPARQL-ANSWERS") reserves the IRI
     and defines no conversion for it. A profile there first.],
@@ -753,15 +921,16 @@ SHA-256 digest of the image manifest of a workload image, an image manifest of
 
 PCR0 is the measurement that AWS defines for an enclave image file #cite("NITRO-EIF"), and
 the value that the command `nitro-cli build-enclave` reports for the file that it builds.
-It covers the measured sections of the file and leaves out the metadata and the signature
-of the file. A registry can also name a workload image by an image index, a list of
+It covers the measured sections of the file and the header flags that `fold(flags)` of
+#cite("NITRO-EIF") adds, and leaves out the metadata and the signature of the file. A registry can also name a workload image by an image index, a list of
 manifests for several platforms with a digest of its own\; the key is the digest of the
 one manifest from which the Confidential VM starts the workload, and `Verify` accepts a
 token only where its image digest is that manifest's (@sec-tee-gcp). The image digest of
 a token is the string `sha256:` followed by 64 hexadecimal digits, and the key holds the
 32 bytes that the digits encode. The manifest names the configuration and the layers by
-their digests, so the image digest covers the files and the settings of the image, its
-launch policy included\; that the launcher starts the workload from the configuration and
+their digests, which #rref("TEE-29") requires to be SHA-256 digests, so short of a
+SHA-256 collision at either level the image digest covers the files and the settings of
+the image, its launch policy included\; that the launcher starts the workload from the configuration and
 the layers which match those digests is an assumption of @sec-tee-trust. On both
 platforms the key thus identifies the measured software, and `parameters` needs no second
 digest. In a query request the key has the byte-string
@@ -772,15 +941,18 @@ verifier that accepts several measurements sends one request for each.
 #rid("TEE-8")
 The `parameters` of an entry #strong[MUST] be a JSON object with the first three members of
 Table 5, with `audience` exactly when `platform` is `gcp-confidential-space`, with or
-without `limits`, and with no other member.
+without `limits`, and with no other member. Each present value #strong[MUST] meet its row.
+With this closed member set, the effective in-proof hash is always the default in
+@sec-tee-configurations.
 
 #table(
   columns: (1.2fr, 0.8fr, 3.7fr),
   table.header[Member][Type][Value],
   [`platform`], [string], [An identifier of Table 2.],
   [`cryptosuite`], [string], [`eddsa-rdfc-2022` or `ecdsa-rdfc-2019`.],
-  [`maxAge`], [number], [An integer from 1 to 600000: the largest tested age
-    (@sec-tee-verify), in milliseconds, of an attestation document that `Verify` accepts.],
+  [`maxAge`], [number], [An integer from 1 to 600000: the inclusive upper bound, in
+    milliseconds, on the tested age (@sec-tee-platforms) of an attestation document that
+    `Verify` accepts.],
   [`audience`], [string], [A string whose UTF-8 encoding has from 1 to 512 bytes, which the
     verifier proposes to name itself, such as the URL of its service, and which is a URI
     #cite("RFC3986") where it contains the character `:`, as the type StringOrURI of
@@ -809,35 +981,43 @@ tag number 18 (#rref("TEE-16")). On `gcp-confidential-space` it is the character
 attestation token in JWS compact serialization, one byte each (#rref("TEE-23")).
 
 For a method proof of $n$ bytes, `proofValue` has the letter `u` and $ceil(4n \/ 3)$
-further characters (#mreq("VCQ-DOC-8")). A statement can have several method proofs: an
-enclave answers each call of `Attest` with a new document, and on `aws-nitro` the tag
-number 18 is optional. No step of this document relies on a single one.
+further characters (#mreq("VCQ-DOC-8")). A statement can have several method proofs: separate
+calls can give different documents for one statement, and on `aws-nitro` the tag
+number 18 is optional. No step of this document relies on a single one. Whether a method
+proof conforms depends on its verification context (#rref("TEE-33")) as well as on its
+bytes.
 
 == Statement digest <sec-tee-digest>
 
-#rid("TEE-10")
-The statement digest $D(J)$ of a journal $J$ (#zreq("ZKVM-17")) #strong[MUST] be the
-SHA-256 digest #cite("FIPS180-4") of the tag `sparq:vcq:tee-attestation:journal:v1`
-followed by the bytes of $J$.
+#rid("TEE-10") For journal bytes $J$ under #zreq("ZKVM-17"), the prover,
+verifier component and enclave program #strong[MUST] compute $D(J)$ as
+SHA-256 #cite("FIPS180-4") of the concatenation, in order, of
 
-The tag is used for this digest alone, so the preimage of $D$ differs in its first bytes
-from the preimage of every digest of #cite("ZKSPARQL-ZKVM"). The statement enters the
-attestation document through $D$: `Verify` computes the expected journal of the statement
-(#zreq("ZKVM-23")) and compares $D$ of it with the user data (#mreq("VCQ-STM-6")).
++ the ASCII bytes of `sparq:vcq:tee-attestation:journal:v1`,
++ one byte `0x00`, and
++ $J$ in its entirety.
+
+The first two parts form a tag distinct from each zkVM digest tag.
+`Verify` computes this digest on the expected journal of #zreq("ZKVM-23")
+and compares it with the authenticated user data (#mreq("VCQ-STM-6")).
 
 = Algorithms <sec-tee-algorithms>
 
-This section defines the operations of #msec("sec-operations") (#mreq("VCQ-MTH-2")), with
-the conventions of #msec("sec-alg-conventions"). `request` is the request that Validate
-Query Request (#msec("sec-alg-validate")) returns for the stored request, `entry` one of
-its entries and $h$ the request digest. The platform and the suite are those of `entry`. A
-step that fails ends the operation, and the algorithm of #cite("ZKSPARQL-ANSWERS") that
-called it raises the error which that algorithm names.
+These algorithms supply the operations of #msec("sec-operations")
+(#mreq("VCQ-MTH-2")). Each takes `request` from Validate Query Request
+(#msec("sec-alg-validate")) and the selected `entry`. At the verifier
+these come from the stored request. A failure ends the operation at the
+first failing step. The calling algorithm raises the error it assigns to
+that failure unless a step handles the failure here
+(#msec("sec-alg-conventions")). @sec-tee-vectors describes the tests for
+these operations.
 
 == Supports <sec-tee-supports>
 
-Inputs: `request`\; `entry`. Output: ok, or a failure, which is either a failure on a
-credential check or another failure (#msec("sec-alg-admit")).
+Inputs: `request`\; `entry`\; at a prover on `gcp-confidential-space`, the
+authenticated sender of the request and the current audience policy of the holder service
+(#rref("TEE-27")), which are outside the statement. Output: ok, or a failure, which is
+either a failure on a credential check or another failure (#msec("sec-alg-admit")).
 
 + If `request` has `holderBinding`, `statusPolicy`, `validityTime` or `earliestCreated`, fail
   on a credential check.
@@ -853,10 +1033,10 @@ credential check or another failure (#msec("sec-alg-admit")).
 + If `maxPresentationBytes` is 0, or the query is an ASK or CONSTRUCT query and
   `maxResultSize` is 0, fail.
 + If every byte of $h$ is zero, fail.
-+ At a prover, if `platform` is `gcp-confidential-space`, and the holder service has not
-  established that the request comes from the verifier that its `domain` names, or the
-  audience policy of the holder service lacks the pair of that `domain` and
-  `parameters.audience` (#rref("TEE-27")), fail. A verifier component omits this step.
++ Only for a prover on `gcp-confidential-space`, establish from the authenticated sender
+  the verifier's identity under `domain` and check the pair of that identity and the entry
+  audience under #rref("TEE-27"). Fail if either check fails. A verifier component omits
+  this step.
 + Return ok.
 
 Step 12 applies the audience policy at the holder's admission of the entry
@@ -865,9 +1045,9 @@ entry whose verifier the holder service has not identified, or whose audience th
 lacks, ends in `PROOF_METHOD_NOT_ADMITTED_ERROR` and is set
 aside. The admission at the verifier reads no state of the holder service. Of
 `verificationKey`, `Supports` reads the length alone. Which image the bytes name is the
-test of `EstablishKey`, so a well-formed entry with a key outside the approved images of a
-product ends in `VERIFICATION_KEY_MISMATCH_ERROR` at every such product
-(#msec("sec-alg-admit")).
+test of `EstablishKey`, so an entry that passed `Supports` at a product, with a key outside
+the approved images of that product, makes Admit raise `VERIFICATION_KEY_MISMATCH_ERROR`
+(#msec("sec-alg-admit")), and Create sets the entry aside.
 
 == DecodeTrustList <sec-tee-decode>
 
@@ -886,7 +1066,7 @@ Inputs: `request`\; `entry`, which `Supports` accepted. Output: ok, or a failure
 #rid("TEE-11")
 A prover and a verifier component #strong[MUST] treat an enclave image as approved
 only on a decision of their operator that its measured software, in every part, conforms
-to #rref("TEE-14") and #rref("TEE-15"), on `gcp-confidential-space` also to
+to #rref("TEE-5"), #rref("TEE-14") and #rref("TEE-15"), on `gcp-confidential-space` also to
 #rref("TEE-22") and #rref("TEE-28"), and #strong[MUST] take the measurement of an
 approved image from the publication that gave them the image or its source, or from a
 build of that source which the operator made.
@@ -900,7 +1080,21 @@ A prover #strong[MUST] send a guest input to an enclave only when the holder ser
 operates or controls the host and controls the local channel at the layer of its endpoints
 and of its security, and #strong[MUST] establish this before it sends an input. On
 `gcp-confidential-space` the local channel #strong[MUST] also protect the confidentiality
-and the integrity of what it carries and authenticate each endpoint to the other.
+and the integrity of what it carries and authenticate each endpoint to the other. On
+`aws-nitro`, where the prover runs on another machine than the parent instance, the local
+channel #strong[MUST] protect the confidentiality and the integrity of what it carries from
+the prover at least to the parent instance, and authenticate to each other the prover and
+the software at which that protection ends, on the parent instance or in the enclave. On
+either platform the prover #strong[MUST] run the calls of `Order`, `Commit` and `Evaluate`
+that a holder service makes on the machine of that holder service, and keep their
+arguments and outputs on that machine before `decide`. Where the prover runs `Prove` on
+another machine than the holder service that calls it, the part of the prover on the
+machine of the holder service #strong[MUST] run steps 1 and 2 of `Prove` there\; for a
+call that passes them, the arguments of the call, the witness and the release approval
+included, and the guest input and the expected journal of step 2 #strong[MUST] travel over
+a connection that protects their confidentiality and integrity and authenticates the
+holder service and the prover to each other, and that part #strong[MUST] establish the
+connection before it sends any of them and, where it cannot, send none and fail `Prove`.
 
 Control at that layer means that the holder service decides which software holds each
 endpoint and how the channel protects what it carries: for example, a channel that the
@@ -914,19 +1108,25 @@ Confidential VM at which the workload receives it.
 
 An operator bases the decision of #rref("TEE-11") on the source of the measured software
 and on a build that it trusts. The decision covers every part of that software, because
-#rref("TEE-14") binds each call of `Attest`, whichever part makes it. A verifier component
+#rref("TEE-14") binds each call of `Attest`, whichever part makes it, and it covers the
+query evaluation procedure that fixes the choice among permitted results
+(#rref("TEE-5")). A verifier component
 needs the measurement alone\; a prover also needs the image. #rref("TEE-12") and
 #rref("TEE-20") protect the holder. The enclave program reads the witness, so the holder
 relies on that software to keep it inside the enclave: #rref("TEE-12") confines the
 witness to an image that the operator of the prover approved, whichever measurement a
-request names. The documents of an enclave in debug mode fail step 7 of `Verify`, and on
-`aws-nitro` such an enclave shows its parent instance what its program prints to the
-console. This document leaves the form of the protection of the local channel to the
-prover, and no attestation document of this method ties a key of the channel to the
-enclave. On `aws-nitro` the parent instance, which the holder service operates or
-controls, handles every guest input in the clear before the enclave does. On
-`gcp-confidential-space` the protection that the holder service controls under
-#rref("TEE-20") keeps a guest input from the networks between the endpoints\; this
+request names. On `aws-nitro` an enclave in debug mode shows its parent instance what its
+program prints to the console (@sec-tee-nitro). No attestation document of this method
+ties a key of the channel to the enclave. On `aws-nitro` every guest input passes through
+the parent instance, which the holder service operates or controls, and the parent
+instance can read it where it hosts the prover, holds an endpoint at which the channel is
+decrypted, or carries the input unencrypted. On
+`gcp-confidential-space`, and on `aws-nitro` up to the end of the protection, the
+protection that the holder service controls under #rref("TEE-20") keeps a guest input
+from the networks that carry the channel, the protected call of `Prove` keeps the
+witness from the networks between the holder service and a prover on another machine, and
+the credentials, signatures and salt that `Order`, `Commit` and `Evaluate` take before
+`decide` stay on the machine of the holder service, wherever `Prove` runs\; this
 document states no property of a particular transport. A guest input holds the values that #mreq("VCQ-MOD-1") keeps with the holder,
 so an enclave service on a host or a channel of another party is outside this version
 (@sec-tee-third, Issue 3).
@@ -941,28 +1141,34 @@ a result (#zreq("ZKVM-32"))\; the guest request, formed by the three steps of th
 section, with its digest (#zreq("ZKVM-16"))\; and the expected journal
 (#zreq("ZKVM-23")). A prover #strong[MUST] also compute `GraphName`
 (#zreq("ZKVM-20")), the labels of blank nodes (#zreq("ZKVM-30")), the guest input
-(#zreq("ZKVM-18")), and `Order` and `Commit`, which this section defines.
+(#zreq("ZKVM-18")), the test of the result limits of #zsec("sec-zkvm-statement"), and
+`Order` and `Commit`, which this section defines.
 
 A verifier component forms the guest request and the expected journal from the statement,
 which holds the credentials and the salt through the dataset commitment alone. The nonce
 of the guest request is $h$.
 
-`Order`. Inputs: `request`\; `entry`\; `credentials` (the admitted credentials, each with
-its credential graph, its proof configuration and its issuer record). Output: the
+`Order`. Inputs: `request`\; `entry`\; `mode` (the selected signature mode, which step 2
+of #msec("sec-alg-dataset") passes)\; `credentials` (the admitted credentials, each with
+the credential graph and the issuer record that Obtain Credential Graph returns, and with
+the private value that the holder service prepares from the secured credential as
+#zsec("sec-zkvm-order") states, which for the suites of @sec-tee-suites is its proof
+configuration). Output: the
 sequence $C$\; or a failure, for which #msec("sec-alg-dataset") raises
 `CREDENTIAL_NOT_ADMITTED_ERROR` (#mreq("VCQ-MTH-2")).
 
 #rid("TEE-21")
-`Order` #strong[MUST] fail in each case of #zreq("ZKVM-19"), for a credential whose proof
-configuration fails #zreq("ZKVM-9"), and for a credential in a case of #zreq("ZKVM-21").
-In every other case it #strong[MUST] return the credentials in ascending order of their
-document hashes, compared as byte strings.
+`Order` #strong[MUST] apply #zreq("ZKVM-19"), read as @sec-tee-terms states.
 
 The tests of #zreq("ZKVM-9") and #zreq("ZKVM-21") make the eligibility of a credential
 part of `Order`, and with it of the premises of #mreq("VCQ-STM-2"): a credential whose
 `created` value has a fraction of a second, which its cryptosuite accepts, ends in
 `CREDENTIAL_NOT_ADMITTED_ERROR` before `Evaluate` runs. An enclave program tests the same
 conditions on its own, as the conditions G4 and G7 of #zreq("ZKVM-24").
+Rejection of repeated identity values enforces #mreq("VCQ-DAT-5"): `Order` refuses a
+credential whose signed message differs from the one that it computes from the converted
+graph, whose language tags are in lower case, and the enclave program refuses a document
+with an upper-case language tag (G1, #zreq("ZKVM-18")).
 
 `Commit`. Inputs: `request`\; `entry`\; `policy` (the resolved policy of
 #msec("sec-alg-policy"))\; `mode`\; $C$ (the output of `Order`, with the issuer records)\;
@@ -979,65 +1185,124 @@ A prover draws the salt of a presentation as #zreq("ZKVM-28") states, so step 2 
 the salt of an agreed dataset commitment alone, and `Evaluate` then returns the result
 without $k$ (@sec-tee-prove).
 
+The committed data of $C$ (#mreq("VCQ-STM-3")) are those that #zsec("sec-zkvm-commit")
+declares for the suite of the entry: for each credential of $C$ in order, its document and
+its proof configuration as canonical N-Quads. The issuer signatures and the JSON
+documents from which the profile obtained the graphs are outside them. The hashes that
+digest them are SHA-256, as the document hash and the configuration hash of each
+credential (#zsec("sec-zkvm-suite-registry")) and as the in-proof hash of #zreq("ZKVM-22")
+(@sec-tee-configurations).
+
+A failure of `EncodeResult` (#mreq("VCQ-MTH-10")) raises `RESULT_NOT_PROVABLE_ERROR` in
+step 5 of `Evaluate`\; makes `Prove`, in step 2, refuse or fail as that step states for
+such an error of step 5, so that Create raises `RESULT_NOT_PROVABLE_ERROR` or
+`PROOF_CREATION_ERROR`\; and makes `Verify` fail in step 4, so that Verify Answer
+Presentation raises `METHOD_PROOF_ERROR`.
+
 The dataset text and the issuance link are those of #zsec("sec-zkvm-dataset"). For the same
 credentials, salt, suite, authorization table and evaluation limits, the dataset
 commitment of this method equals the hidden-mode commitment of the zkVM method. A request
 with an agreed dataset commitment and the one signature mode hidden can thus list an entry
 of this method beside an entry of the zkVM method. Under the conditions of
-#zsec("sec-zkvm-commit") the commitment also equals the full-disclosure commitment of
+#zsec("sec-zkvm-commit") (including the same effective in-proof hash) the commitment also
+equals the full-disclosure commitment of
 #cite("ZKSPARQL-DISCLOSURE"). Full disclosure takes the signature mode disclosed, which
 step 8 of `Supports` excludes from a request of this method with an agreed commitment, so
-the same commitment serves full disclosure in a request of its own.
+the same commitment serves full disclosure in a request of its own. Equality needs the same
+salt, and a full-disclosure proof gives its recipient that salt and every credential, the
+opening of $k$. A recipient of both presentations can therefore link them by $k$ and holds
+the opening of the commitment of this method: the hiding of @sec-tee-hiding holds only
+against parties without that opening (Issues 7 and 8). A holder service that means two
+releases to stay unlinkable uses independent salts and commitments for them.
 
 #issue(4)[
-  This method inherits two open issues of #cite("ZKSPARQL-ZKVM") through
-  #rref("TEE-13") and #rref("TEE-14"). Issue 1 there: Table 2 of that document describes
-  the admitted queries more coarsely than two implementations need in order to admit the
-  same set. Issue 6 there: the query runs over the union of the credential graphs, so a
-  solution leaves open which accepted issuer signed a given triple. Each closes here when
-  it closes in that document.
+  This method inherits three open issues of #cite("ZKSPARQL-ZKVM") through
+  #rref("TEE-13"), #rref("TEE-14") and #rref("TEE-21"), and one of
+  #cite("ZKSPARQL-ANSWERS"). zkVM Issue 1: Table 2 of #cite("ZKSPARQL-ZKVM") describes the
+  admitted queries more coarsely than two implementations need in order to admit the same
+  set, and the work budgets of the engine, the counts behind `canonHashCalls` and
+  `canonPermutationSteps`, and the blank-node labels with which `canonInputBytes` counts a
+  CONSTRUCT graph that has blank nodes have no definition that two implementations share. zkVM Issue 6: the
+  query runs over the union of the credential graphs, so a solution leaves open which
+  accepted issuer signed a given triple. zkVM Issue 11, with Issue 7 of
+  #cite("ZKSPARQL-ANSWERS"): the datatypes that the evaluation handles, with their value
+  spaces, are unlisted, so whether `sameValue` compares two different literals by value or
+  gives a type error, and with it which solutions a filter keeps, is open.
+
+  zkVM Issues 1 and 6 close here when they close in #cite("ZKSPARQL-ZKVM"). The datatype
+  question closes here when zkVM Issue 11 and Issue 7 of #cite("ZKSPARQL-ANSWERS") both
+  close, with one shared list of the handled datatypes with value spaces and error
+  behaviour, and comparison vectors that include one that tells a false comparison from an
+  error under negation.
 ]
 
 == Evaluate and Prove <sec-tee-prove>
 
 `Evaluate` gives the holder service the result and the dataset commitment. It runs on the
 holder service alone, with no enclave and no call of `Attest`. In Create Answer
-Presentation (#msec("sec-alg-create")) it supplies $R$ in step 8 and $k$ in step 9, and
-this method keeps the order of the two steps: Create applies the tests of step 8 to the
-result, and step 9 then raises `INPUT_COMMITMENT_MISMATCH_ERROR` for a $k$ that is absent
-or differs from an agreed dataset commitment. The holder service obtains the salt of step
-9 before step 8, which #mreq("VCQ-ALG-1") permits for work that returns what the given
-order returns, and uses that one salt in `Evaluate`, in step 9 and in `Prove`. An error
-of `Evaluate` ends Create in step 8, before `decide`\; for `PROOF_CREATION_ERROR`, Table 8
-of #cite("ZKSPARQL-ANSWERS") names step 12 alone (Issue 6). `Prove`, in step 12, is the
-one operation that sends a guest input to an enclave.
+Presentation (#msec("sec-alg-create")) it supplies $R$ and `form` in step 8 and $k$ in
+step 9. Create uses $R$ for the tests of step 8 and for `decide`, and `form` for the
+statement and the presentation. This method keeps the order of the two steps: Create
+applies the tests of step 8 to the result, and step 9 then raises
+`INPUT_COMMITMENT_MISMATCH_ERROR` for a $k$ that differs from an agreed dataset commitment
+and for an absent one, where `Commit` failed on the agreed salt. The holder service obtains
+the salt of step 9 before step 8, as step 8 permits, and uses that one salt in `Evaluate`,
+in step 9 and in `Prove`. An error of `Evaluate` ends Create in step 8, before `decide`:
+a refusal as `RESULT_NOT_PROVABLE_ERROR`, any other error as `PROOF_CREATION_ERROR`.
+`Prove`, in step 12, is the one operation that sends a guest input to an enclave.
 
 `Evaluate`. Inputs: `request`\; `entry`\; `policy` (the resolved policy of step 5 of
 Create)\; `mode`\; the witness, which is the credentials of $C$ with their credential
-graphs, proof configurations, issuer records and issuer signatures, and the salt. Output:
-the bytes of a canonical result, with $k$ or without it\; or an error.
+graphs, proof configurations, issuer records and issuer signatures, and the salt\; on
+`gcp-confidential-space`, the authenticated sender and the current audience policy that
+`Supports` takes. Output: the answer $R$, its canonical form `form` with the bytes $r$ of
+that form, and $k$ or no $k$\; or an error.
 
-+ If `mode` is other than hidden, or `Supports` or `EstablishKey` fails for `request` and
-  `entry`, raise `PROOF_CREATION_ERROR`.
++ If the query of `request` passes #zreq("ZKVM-4") and case 2 of #zreq("ZKVM-7") holds,
+  raise `RESULT_NOT_PROVABLE_ERROR`. If `mode` is other than hidden, or `Supports` or
+  `EstablishKey` fails for `request` and `entry`, with those two further inputs of `Supports` on `gcp-confidential-space`, raise
+  `PROOF_CREATION_ERROR`.
 + For each credential of $C$ in order, form its credential record (Table 10 of
-  #cite("ZKSPARQL-ZKVM")). If the formation fails, raise `PROOF_CREATION_ERROR`.
+  #cite("ZKSPARQL-ZKVM")) with the proof bytes of Table 11 of that document for hidden
+  mode, and with the document and the proof configuration as canonical N-Quads, as step 3
+  of `Evaluate` of #zsec("sec-zkvm-prove") states for the RDFC suites. These strings
+  depend on the credential graph and the proof configuration alone, and the tests of the
+  next step count their UTF-8 bytes and lines. If the formation fails, raise
+  `PROOF_CREATION_ERROR`.
 + Let $T$ be the authorization table that step 3 of `Commit` reads from `policy`, with the
   rows in ascending order of their verification method IRIs. If the credential records
   and $T$ fail one of G3 to G5, G7, G8 and G10 of #zreq("ZKVM-24"), or an issuer
   signature fails the rule of the suite (G6), raise `PROOF_CREATION_ERROR`.
 + Evaluate the query of `request` over the graph of the dataset text of $C$, within the
   evaluation limits of `entry`, with the query evaluation procedure of #rref("TEE-5"), run
-  on the holder service. If a case
+  on the holder service. If one of cases 2 to 9
   of #zreq("ZKVM-7") applies, or the result has no canonical result
   (#msec("sec-alg-create"), step 8), raise `RESULT_NOT_PROVABLE_ERROR`. If the evaluation
   fails for another reason, raise `PROOF_CREATION_ERROR`.
-+ Let $r$ be the canonical result of the answer in normal form (#zreq("ZKVM-32")). Let $k$
-  be `Commit(request, entry, policy, mode, C, salt)`, and absent when `Commit` fails.
-+ Return $r$, with $k$ where there is one.
++ Let $R$ be the result. Let $f_0$ be a canonical form of $R$ (#msec("sec-canonical-result"))
+  that keeps, among solutions that stay tied in its canonical row order, the order in which
+  the procedure of #rref("TEE-5") returns them, and $r_0$ its bytes, the form $f$ of case 1
+  of #zreq("ZKVM-7").
+  Let $r$ be `DecodeResult(request, entry, EncodeResult(request, entry, r_0))`
+  (#zsec("sec-zkvm-statement")). If the test of the result limits
+  (#zsec("sec-zkvm-statement")) on $r_0$ or $r$, or either operation, reports a limit
+  failure, such as an exceeded `canonHashCalls` or `canonPermutationSteps`, which alone is
+  case 1 of #zreq("ZKVM-7"), raise `RESULT_NOT_PROVABLE_ERROR`. If that test or either
+  operation fails otherwise, or $r$ is outside normal form (#zreq("ZKVM-32")), step 5 forms no canonical result in
+  normal form, a case of the closed list of @sec-tee-queries: raise
+  `RESULT_NOT_PROVABLE_ERROR`. For SELECT or ASK, let `form` be the canonical form whose
+  bytes are $r$\; for CONSTRUCT, let `form` be $f_0$, chosen as a value of `resultGraph` that meets
+  #mreq("VCQ-PRE-3") and the rules for that value in an answer presentation,
+  #mreq("VCQ-DOC-1"), #mreq("VCQ-DOC-2") and #mreq("VCQ-DOC-4"), and that represents $R$,
+  whose bytes $r_0$ equal $r$.
++ Let $k$ be `Commit(request, entry, policy, mode, C, salt)`, and absent when `Commit`
+  fails.
++ Return $R$, `form` and $r$, with $k$ where there is one.
 
 `Run`. Inputs: `entry`\; a guest input\; on `gcp-confidential-space`, the `domain` of the
 request and the approved audience (#rref("TEE-27")). Output: a journal with an
-attestation document\; a refusal with its status (#rref("TEE-14"))\; or a failure.
+attestation document\; a refusal with its status, rejected or not provable
+(#rref("TEE-14"))\; or a failure.
 
 + Select an enclave that meets #rref("TEE-12") and #rref("TEE-20") for the approved enclave
   image whose measurement is `entry.verificationKey`, starting one where none runs. If
@@ -1051,39 +1316,88 @@ attestation document\; a refusal with its status (#rref("TEE-14"))\; or a failur
   none arrives, fail.
 + Return the answer.
 
-The encoding of the guest input on the local channel is a matter between a prover and the
-enclave program that it runs, and stays outside this document.
+The framing in which the local channel carries a guest input is a matter between a prover
+and the enclave program that it runs, and stays outside this document. The framing carries
+the word encoding of #zreq("ZKVM-18") unchanged, and the enclave program applies its tests,
+G3 among them, to the strings of that encoding.
 
-`Prove`. Inputs: `request`\; `entry`\; the statement $x$\; the witness of `Evaluate`.
-Output: a method proof\; a refusal, for which #msec("sec-alg-create") raises
-`RESULT_NOT_PROVABLE_ERROR`\; or a failure, for which it raises `PROOF_CREATION_ERROR`.
+`Prove`. Inputs: `request`\; `entry`\; the statement $x$, whose `result`, in a call from
+Create, is the canonical result of the `form` of `Evaluate`\; the witness of `Evaluate`\; and, on
+`gcp-confidential-space`, the release approval of Table 7 of #cite("ZKSPARQL-ANSWERS")
+(#msec("sec-operations")), which Create obtained at `decide` in step 11. Output: a method
+proof\; a refusal, for which #msec("sec-alg-create") raises `RESULT_NOT_PROVABLE_ERROR`\;
+or a failure, for which it raises `PROOF_CREATION_ERROR`. On `gcp-confidential-space` the
+part of the prover on the machine of the holder service also reads two values outside
+these arguments, which stay on that machine: the authenticated sender that the holder
+service associated, on receipt, with the delivery of `request` for which it makes the
+call, and the current audience policy of the holder service (#rref("TEE-27")).
 
-+ If `x.signatureMode` is other than hidden, fail. Apply steps 1 to 3 of `Evaluate` with
-  `x.policy` as the policy. If a step raises an error, fail.
+The prover uses the release approval for that call alone and keeps one approval, unchanged,
+for every token that `Run` returns in step 3, a repeated run included. Where the prover
+runs on another machine than the holder service, its part on the machine of the holder
+service runs steps 1 and 2 (#rref("TEE-20")), and where either step refuses or fails,
+nothing is sent. Otherwise the release approval travels with the other arguments, the
+guest input and the expected journal in the protected call of #rref("TEE-20"), and the
+other part runs steps 3 to 8. On `gcp-confidential-space` that transfer takes place also
+where the audience policy withdraws the pair after steps 1 and 2 pass and before the
+transfer\; where the pair is still absent at the first check of step 2 of `Run`, `Run`
+then fails before anything is sent to the workload, and a withdrawal between two runs
+prevents the second send. Where that prover is reachable and the connection cannot be
+established, `Prove` fails before anything is sent, and Create raises
+`PROOF_CREATION_ERROR` in step 12\; where the prover cannot be reached, Create raises
+`BACKEND_UNAVAILABLE_ERROR` in that step (#msec("sec-alg-create")).
+
++ Apply the first test of step 1 of `Evaluate`, on case 2 of #zreq("ZKVM-7"), and refuse
+  where it holds. If `x.signatureMode` is other than hidden, fail. On
+  `gcp-confidential-space`, if the call has no authenticated delivery of `request`, fail.
+  Apply the rest of step 1 of `Evaluate` and its steps 2 and 3
+  with `x.policy` as the policy and, on `gcp-confidential-space`, with that sender and that
+  audience policy as the further inputs of `Supports`. If a step raises an error, fail.
 + Form the guest input from the guest request of `request`, `entry`, hidden mode and $T$\;
-  the credential records in the order of $C$\; and the salt. If that fails, or the input
-  fails #zreq("ZKVM-18"), fail.
+  the credential records of step 1, which are those of `Evaluate`, in the order of $C$\;
+  and the salt. If that fails, or the input
+  fails #zreq("ZKVM-18"), fail. Apply steps 4 and 5 of `Evaluate` to $C$. If a step raises
+  `PROOF_CREATION_ERROR`, fail. If a step raises `RESULT_NOT_PROVABLE_ERROR`, or
+  `x.result` is other than the canonical result of the `form` of step 5 of `Evaluate`,
+  refuse where an
+  evaluation of the query over the graph of the dataset text of $C$ gives the result of
+  $x$ or every evaluation meets a case of the closed list of @sec-tee-queries, and fail
+  where neither holds (#mreq("VCQ-ANS-6"), Issue 6). Form the expected journal of
+  `request`, `entry` and $x$. If that fails, fail.
 + Call `Run` with `entry`, the guest input and, on `gcp-confidential-space`, the `domain`
-  of `request` and `parameters.audience` as the approved audience. On a refusal of the status not provable, refuse. On a failure or a refusal
+  of `request` and `parameters.audience` as the approved audience. On a refusal of the
+  status not provable, refuse or fail for the result of $x$ by the rule of step 2
+  (#mreq("VCQ-ANS-6")). On a failure or a refusal
   of the status rejected, fail.
-+ If the journal of the answer differs from the expected journal of `request`, `entry` and
-  $x$, fail. On `gcp-confidential-space`, if the document of the answer fails the release
-  test of #rref("TEE-32"), fail.
-+ Read the prover's clock, and let $a$ be the output of `Verify` for `request`, `entry`,
-  $x$ and the document of the answer, with that value as `now`. Where $a$ is ok on
-  `aws-nitro`, retain the path with which C5 held.
++ If the result member of the journal of the answer differs from that of the expected
+  journal of step 2, refuse: by step 2 the evaluation of `Evaluate` gives the result of
+  $x$, for which the approved enclave image has no proof (#mreq("VCQ-ANS-6")). If the
+  journal of the answer differs from the expected journal in another byte, fail.
+  On `gcp-confidential-space`, if `Prove` has no release
+  approval, or the document of the answer fails the release test of #rref("TEE-32") under
+  it, fail.
++ Read the prover's clock, and let $a$ be the output of the check of `Verify`
+  (@sec-tee-verify) for the document of the answer in the verification context of
+  `request`, `entry`, $x$, the configurations of the prover, that value as `now`, and the
+  trust state of the prover for the platform of `entry`, which the prover retains for
+  step 6. Where $a$ is ok on `aws-nitro`,
+  retain, among the paths with which C5 held, the one whose earliest end of validity,
+  over the pinned root and the certificates of the path, is latest, and among several
+  such paths the first in the order of the positions of their certificates in
+  `cabundle`.
 + Where $a$ is ok, read the prover's clock again: its value $n$ is the #emph[return time].
   Let $b$ be ok when the time-dependent checks of `Verify` pass for $n$ as `now`: the
   interval of step 6 of `Verify`, and on `aws-nitro` C2 and C5, which hold when the
   validity periods of the pinned root and of every certificate of the path that step 5
   retained contain $n$, in seconds as #rref("TEE-17") counts them, and on
-  `gcp-confidential-space` K3 and K4 of #rref("TEE-25"), with the pinned key set of step 5
-  (#rref("TEE-31")).
+  `gcp-confidential-space` K3 and K4 of #rref("TEE-25"), with the pinned key set and the
+  decision of step 5 (#rref("TEE-31")).
 + If $a$ and $b$ are ok, return the bytes of the document.
 + For the first answer of this operation, repeat steps 3 to 7 once. For the second, fail.
 
 Step 6 tests the time-dependent checks of `Verify`, so the document that step 7 returns
-passes `Verify` at the return time with the trust anchor of step 5.
+passes the check of `Verify` in the verification context of the return time and the trust
+state of step 5 (#rref("TEE-1"), #rref("TEE-33")).
 
 == The conditions on an enclave program <sec-tee-relation>
 
@@ -1109,49 +1423,46 @@ decide its answer in three steps, in this order.
   and compares $k$ with the agreed dataset commitment where the guest request has one. If
   a test fails or the two differ, it answers with a refusal of the status
   #emph[rejected].
-+ If a case of #zreq("ZKVM-7") applies, or the result of the query has no canonical
-  result, which holds for an empty CONSTRUCT result and for every other CONSTRUCT result
-  that `resultGraph` cannot carry (#msec("sec-alg-create"), step 8), it answers with a
-  refusal of the status #emph[not provable].
-+ In every other case it forms the journal $J$ of G12 with $k$ as the dataset commitment
-  and with an empty list of signed messages, which gives G6 and G9 for $J$. It calls
++ If a case of the closed list of @sec-tee-queries applies to the evaluation of the query,
+  with step 5 of `Evaluate` (@sec-tee-prove) applied to its result, it answers with a refusal of the status #emph[not provable]. An empty CONSTRUCT result,
+  and every other CONSTRUCT result that `resultGraph` cannot carry, has no canonical
+  result (#msec("sec-alg-create"), step 8).
++ In every other case it forms the journal $J$ of G12 with $k$ as the dataset commitment,
+  with `EncodeResult` of the bytes $r$ that step 5 of `Evaluate` forms as the result
+  member, and with an empty list of signed messages, which gives G6 and G9 for $J$. It calls
   `Attest`, and answers with $J$ and the document that the call returns, or with a
   refusal of the status rejected when the call fails.
 
 #rid("TEE-15")
-An enclave program #strong[MUST] keep inside the enclave every value that it derives from
-the credential records or the salt of a guest input, with three exceptions: the journal,
-the user data of the call of `Attest`, and the status of a refusal, which is one of the
-two values of #rref("TEE-14"). Its answer #strong[MUST] consist of the journal and the
-document, or of a refusal with its status alone. On `aws-nitro` the call of `Attest`
-#strong[MUST] leave the field `public_key` absent.
+The enclave program #strong[MUST] keep the credential records, salt and values derived
+from either inside the enclave except for the journal, user data and refusal status. Its
+answer #strong[MUST] be just the journal and document or just the refusal status. On
+`aws-nitro` it #strong[MUST] leave `public_key` absent.
 
 `Prove` and `Verify` test #zreq("ZKVM-4") before they rely on an enclave program, so no
 accepted method proof depends on the answer of an enclave program for another query.
-#rref("TEE-14") gives every document that the measured
-software of a conforming image obtains a user data that is the statement digest of a
-journal for which the conditions held, which is what the soundness argument uses
-(@sec-tee-soundness).
+#rref("TEE-14") requires the user data of every document that the measured software of a
+conforming image obtains to equal the statement digest of a journal for which the
+conditions held, which is what the soundness argument uses (@sec-tee-soundness).
 
 == Platform aws-nitro <sec-tee-nitro>
 
 This section defines the seven functions of @sec-tee-platforms for `aws-nitro`, on the
 attestation document that #cite("NITRO-ENCLAVES") and #cite("NITRO-NSM") describe.
-On AWS Nitro, `Attest` is the Nitro Secure Module's attestation request. The local channel is a
-socket connection between a parent instance and its enclave, which the hypervisor carries
-(a vsock connection). The command `nitro-cli run-enclave` starts an enclave with settings
+On AWS Nitro, `Attest` is the Nitro Secure Module's attestation request. The last segment
+of the local channel is a socket connection between a parent instance and its enclave,
+which the hypervisor carries (a vsock connection). The command `nitro-cli run-enclave` starts an enclave with settings
 that it takes either from the individual options of its command line or from the JSON
 file that its option `--config` names #cite("NITRO-ENCLAVES"). The enclave is in debug
 mode when the effective settings turn on debug mode or the console, by the option
 `--debug-mode` or `--attach-console` or by the member `debug_mode` or `attach_console` of
 the file, and in production mode when both are off. In debug mode the parent instance
-reads the console output of the enclave, which holds what the software of the enclave
-prints, and the documents of the enclave report PCRs of zero bytes in the place of its
-measurements. The authenticated fields are the protected header and the payload.
+can read the console output of the enclave, and the documents of the enclave report
+all-zero PCR values in the place of its measurements. The authenticated fields are the protected header and the payload.
 
 #rid("TEE-16")
-`Parse(bytes)` #strong[MUST] return a document only when all of N1 to N4 hold, and a
-failure otherwise.
+`Parse(bytes)` #strong[MUST] return a document exactly when all of N1 to N4 hold, and a
+failure in every other case.
 
 / N1, size: `bytes` has at most 16384 bytes.
 / N2, COSE_Sign1: `bytes` is one CBOR data item with no further byte, and that item is an
@@ -1167,9 +1478,9 @@ failure otherwise.
 
 N2 and N3 are the header profile of this method. The two map shapes are those of the
 documents that the platform produces #cite("NITRO-VALIDATION"). As a consequence of the
-profile each header map has unique labels, which #cite("RFC9052"), section 3, requires,
-and has no `crit` parameter, so the processing of section 3.1 of that document has no
-case.
+profile each header map has unique labels, which #cite("RFC9052"), section 3, requires.
+N3 places `alg` with value ES384 in the protected header. N2 and N3 exclude `crit`, so the
+`crit` processing rules of section 3.1 of that document do not apply.
 
 #table(
   columns: (1.5fr, 0.9fr, 3.6fr),
@@ -1181,11 +1492,10 @@ case.
   [`pcrs`], [required], [A map of at most 32 entries. Each key is an unsigned integer below
     32, the index of a PCR, and occurs once. Each value is a byte string of 32, 48 or 64
     bytes.],
-  [`certificate`], [required], [A byte string of 1 to 1024 bytes: the DER encoding of the
-    signer certificate, an X.509 certificate.],
-  [`cabundle`], [required], [An array of 1 to 8 byte strings, each of 1 to 1024 bytes: DER
-    encodings of X.509 certificates. The first is a copy of the vendor root certificate,
-    and the others are certificates of the vendor's certification authorities.],
+  [`certificate`], [required], [A byte string of 1 to 1024 bytes that is the DER encoding
+    of an X.509 certificate.],
+  [`cabundle`], [required], [An array of 1 to 8 byte strings, each of 1 to 1024 bytes and
+    each the DER encoding of an X.509 certificate.],
   [`user_data`, `nonce`, `public_key`], [optional], [Null, or a byte string of at most 1024
     bytes. A field that is null counts as absent. `UserData(doc)` is `user_data` and
     `Nonce(doc)` is `nonce`.],
@@ -1193,6 +1503,13 @@ case.
 
 Table 6: the payload of an attestation document of `aws-nitro`, with the limits of this
 method.
+
+In a document of the platform, `certificate` is the signer certificate, the first member
+of `cabundle` is a copy of the vendor root certificate, and the other members are
+certificates of the vendor's certification authorities. `Parse` tests the syntax of these
+fields alone. `Chain` tests their roles: C1 compares the first member with the pinned
+root, C3 tests every member as an authority, and C5 requires a path from the pinned root
+to the signer certificate.
 
 `Measure(doc)` is the value of the entry of `pcrs` with the index 0, and a failure for a
 document without that entry. `Debug(doc)` is true when every byte of that value is zero,
@@ -1202,7 +1519,8 @@ Table 7 lists the PCRs to which the platform gives a meaning.
 #table(
   columns: (0.6fr, 4fr),
   table.header[Index][Digest of],
-  [0], [The measured sections of the enclave image file (#rref("TEE-7")).],
+  [0], [The measured section data and the header flags covered by `fold(flags)` in
+    #cite("NITRO-EIF") (#rref("TEE-7")).],
   [1], [The kernel and the bootstrap of the enclave image file.],
   [2], [The application of the enclave image file.],
   [3], [The IAM role of the parent instance: the AWS identity whose permissions the
@@ -1218,8 +1536,8 @@ Table 7: the PCRs of `aws-nitro` #cite("NITRO-ENCLAVES") #cite("NITRO-EIF"). Thi
 reads PCR0.
 
 #rid("TEE-17")
-`Chain(doc, now)` #strong[MUST] return ok only when all of C1 to C6 hold, and a failure
-otherwise. Let $t$ be `Time(doc)` and $n$ be `now`, each divided by 1000 and rounded down:
+`Chain(doc, now)` #strong[MUST] return ok exactly when all of C1 to C6 hold, and a failure
+in every other case. Let $t$ be `Time(doc)` and $n$ be `now`, each divided by 1000 and rounded down:
 two times in seconds.
 
 / C1, root: The first member of `cabundle`, the copy of the root that the document
@@ -1252,7 +1570,7 @@ settings and departures.
   certificate above it\; and the basic constraints, the path length constraints and the
   name constraints of the certificates above it.
 - Revocation. The validation determines no revocation status and reads no certificate
-  revocation list, a departure from section 6.1.3 of #cite("RFC5280"). The validation
+  revocation list (CRL), a departure from section 6.1.3 of #cite("RFC5280"). The validation
   rules of the platform disable revocation lists for this chain #cite("NITRO-NSM").
 - Certificate policies. The validation processes no certificate policy, a departure from
   the policy steps of section 6.1. A policy extension that is marked critical fails under
@@ -1268,13 +1586,14 @@ settings and departures.
   of the certificates of the path.
 
 #rid("TEE-18")
-A verifier component #strong[MUST] hold the pinned root as part of its own configuration,
-and #strong[MUST] test, when it loads the root, that the SHA-256 digest of the DER encoding
+A prover and a verifier component #strong[MUST] each hold the pinned root as part of their
+own configuration, and #strong[MUST] test, when they load the root, that the SHA-256 digest of the DER encoding
 equals the digest that @sec-tee-platforms gives for the platform.
 
-The limits of Table 6 are limits of this method. A document within them that the platform
-produces passes N1 to N4\; a later version of the platform that exceeds one takes a new
-row of Table 2.
+That every document that the platform
+produces meets N1 to N4, its outer size and its envelope included, is an assumption on the
+format of the platform (T2, Issue 6)\; a later version of the platform that departs from
+them takes a new row of Table 2.
 
 == Platform gcp-confidential-space <sec-tee-gcp>
 
@@ -1286,73 +1605,71 @@ attestation service and about the meaning of a token claim is what Google docume
 and #cite("GCP-CVM-ATTEST"), and, on a point that these leave open, what the
 implementation states (@sec-tee-status).
 
-The attestation token is a custom token of Google that the launcher requests with the
-token type `OIDC`. This method takes from #cite("RFC7515"), #cite("RFC7518") and
+This method takes from #cite("RFC7515"), #cite("RFC7518") and
 #cite("RFC7519") the compact serialization, RS256 and the names of the registered token
 claims, and from #cite("OIDC-DISCOVERY") the members `issuer` and `jwks_uri` of the
-discovery document. A token is checked by W1 to W4, R1, R2, K1 to K8 and steps 6 to 9 of
-`Verify`, and by no validation rule for the ID tokens of #cite("OIDC-CORE").
+discovery document. A token is checked by W1 to W4, R0 to R2, K1 to K8 and steps 6 to 9 of
+`Verify`, and by no validation rule for the ID tokens of #cite("OIDC-CORE"). The bytes
+that W1 to W4 accept, with the null and duplicate rules of the JSON reading rule below,
+form the profile of this method, which can differ from what a generic JWT or JWKS parser
+accepts. Such a parser serves these procedures only where it keeps every member
+occurrence and every null that they read.
 
-A prover starts an enclave by creating a Confidential VM that runs the Confidential Space
-image and that names the workload image by the digest of its image manifest\; the launcher
-then starts the workload from that image. Google publishes production images of
-Confidential Space and a debug image, which has debugging enabled. The enclave is in
-production mode on a production image and in debug mode on the debug image. The token
-claim `dbgstat` reports the debug status of the Confidential Space image that the machine
-runs, and the token claim `support_attributes` its support status #cite("GCP-CS"). A token
-shows an #dfn[eligible production launch] when it states the debug status
-`disabled-since-boot` and the support attribute `STABLE`. The local channel is a connection from the prover to the workload
-(#rref("TEE-20")), whose form this document leaves to the prover, as it does the
-encoding of the guest input (@sec-tee-prove).
+The launcher in the Confidential Space image starts the workload and
+provides a socket for requesting a token. Google's service checks the
+VM's evidence and the measurements recorded as the VM started, then
+signs the token. The workload calls `Attest` with an HTTP `POST` to
+`/v1/token` on `/run/container_launcher/teeserver.sock`
+#cite("GCP-CS-EXTERNAL").
 
-`Attest` is a request of the workload to the launcher for a custom token: an HTTP `POST`
-to the path `/v1/token` on the socket `/run/container_launcher/teeserver.sock` of the
-workload, with the body of #rref("TEE-22") #cite("GCP-CS-EXTERNAL"). The launcher has the
-attestation service of Google issue a token for the workload and answers with it. Google
-describes the token claim `eat_nonce` as the strings of `nonces` of the request
-#cite("GCP-CS"), in a token that states the image digest of the workload that made the
-request. That the service keeps their order is an assumption of @sec-tee-trust, and
-`UserData` and `Nonce` accept the order of #rref("TEE-22") alone. Google admits up to six
-nonces of 10 to 74 bytes each in a request #cite("GCP-CS-EXTERNAL"), and
-#cite("RFC9711"), section 4.1, admits 8 to 88 bytes for a nonce of its JSON form\; each
-string of this method has 64 ASCII characters, within both ranges. The two strings are the
-digits of $D(J)$ and of $h$, which the method computes deterministically.
-#cite("RFC9711"), section 4.1, requires at least 64 bits of entropy in a nonce\; here it
-comes from the challenge of the request, at least 16 bytes that the verifier service draws
-at random for that request (#mreq("VCQ-REQ-17")), which $h$ covers. The randomness is thus
-per request: the repetition in step 8 of `Prove` sends the same two strings. This method
+Google provides production and debug images. The #dfn[eligible production
+launch] for this method has `dbgstat` equal to `disabled-since-boot` for
+the Confidential Space image and `STABLE` among that image's support
+attributes. Support status and debug status are separate claims.
+
+The #dfn[report producers] are the components that measure the launch
+and sign the underlying hardware evidence #cite("GCP-CVM-ATTEST")
+#cite("GCP-CS-SECURITY").
+
+- On `GCP_AMD_SEV` guest firmware and the virtual TPM record the boot measurements
+  and the virtual TPM signs the report.
+- On `GCP_AMD_SEV_ES` this method assumes the same reporting path pending
+  direct confirmation (Issue 1).
+- On `GCP_INTEL_TDX` the TDX module measures the trust domain and the
+  Intel quoting enclave signs the quote.
+
+The trust assumptions on every model include Google's hypervisor, virtual TPM,
+guest firmware and attestation service. SEV and SEV-ES rely on the
+hypervisor for memory integrity. K6 accepts the three listed
+models alike, so a property specific to TDX applies only to evidence from
+that model.
+
+*Requesting a token.*
+
+#rid("TEE-22") For `Attest(userData, nonce)` the enclave program
+#strong[MUST] send a JSON body with exactly these three members after
+#rref("TEE-28") succeeds.
+
+- `audience` is the approved audience.
+- `token_type` is the string `OIDC`.
+- `nonces` is an array of two strings, first the user data and then the
+  nonce, each encoded as 64 lowercase hexadecimal digits in byte order.
+
+The launcher accepts up to six nonces of 10–74 bytes each
+#cite("GCP-CS-EXTERNAL"). Each string here occupies 64 ASCII bytes, also
+within the 8–88 bytes of #cite("RFC9711"), section 4.1. The source of the
+required entropy of at least 64 bits is the request challenge of at least
+16 random bytes (#mreq("VCQ-REQ-17")), through $h$ and the journal.
+Google describes the token claim `eat_nonce` as the strings of `nonces` of
+the request #cite("GCP-CS"), in a token that states the image digest of the
+workload that made the request. That the service keeps their order is an
+assumption of @sec-tee-trust. `UserData` and `Nonce` decode the first and
+the second position, and steps 8 and 9 of `Verify` compare the results
+with $D(J)$ and $h$\; a token with two different strings in the other
+order passes the accessors, and `Verify` fails at step 8. Randomness is per
+request. A second `Run` sends the same two strings. This method
 assigns no identifier unique to an attempt\; the challenge store of the verifier service
 (#msec("sec-sec-replay")) governs single acceptance.
-
-What the attestation service checks before it signs depends on the hardware model that the
-token claim `hwmodel` states. Two groups of components take part. Google counts its
-hypervisor, the virtual TPM of the Confidential VM, the guest firmware and the attestation
-service among the components that Confidential Space trusts #cite("GCP-CS-SECURITY"), and
-this method trusts all four on every model. The #dfn[report producers] of a model are the
-components that produce the report of the start of the machine that the service checks.
-Under `GCP_AMD_SEV` the guest firmware and the virtual TPM record the measured start of
-the machine, and the virtual TPM signs the report #cite("GCP-CVM-ATTEST"). Under
-`GCP_AMD_SEV_ES`, a value of `hwmodel` that the claims reference lists #cite("GCP-CS"),
-this method assumes the same report producers, pending a source that states the report
-that the service checks for that model. Under `GCP_INTEL_TDX` the TDX module of the
-processor measures the trust domain, and the quoting enclave of Intel signs the quote that
-carries those measurements #cite("GCP-CVM-ATTEST"). Under the two AMD models the processor
-encrypts the memory of the machine, under `GCP_AMD_SEV_ES` also the state of its
-registers, and leaves the integrity of that memory against the hypervisor unprotected: AMD
-adds that protection in SEV-SNP #cite("AMD-SNP-WP"). This document states for the platform
-the guarantee that holds for every model of K6: the isolation of the workload rests on the
-hypervisor, the virtual TPM and the guest firmware of Google together with the processor,
-and the protection of the workload inside the machine on the Confidential Space image and
-its launcher (@sec-tee-trust). A property that Intel TDX adds holds for a token with
-`GCP_INTEL_TDX` alone, and `Verify` accepts the three models alike.
-
-#rid("TEE-22")
-On `gcp-confidential-space`, the call `Attest(userData, nonce)` of an enclave program
-#strong[MUST] be a request to the launcher whose body is a JSON object with exactly three
-members: `audience`, the approved audience that the prover sent with the guest input,
-after the test of #rref("TEE-28")\; `token_type`, the string `OIDC`\; and `nonces`, an
-array of exactly two strings, the 64 lowercase hexadecimal digits of `userData` followed by
-the 64 lowercase hexadecimal digits of `nonce`.
 
 #rid("TEE-27")
 On `gcp-confidential-space`, a prover #strong[MUST] hold an audience policy of the holder
@@ -1361,29 +1678,24 @@ through the protocol that carries the request or an equivalent trusted associati
 the request comes from the verifier that its `domain` names, and that policy has the pair
 of that `domain` and `parameters.audience` of the entry (step 12 of `Supports`),
 #strong[MUST] show the holder the approved audience before `decide`
-(#msec("sec-alg-create")), and #strong[MUST], immediately before each send of a guest
-input, a repeated one included, check that the policy still has that pair and fail `Run`
+(#msec("sec-alg-create")), and #strong[MUST], immediately before each send to the workload in step 3 of `Run`, a
+repeated one included, check that the policy still has that pair and fail `Run`
 without sending where it lacks it (step 2 of `Run`).
 
-#rid("TEE-28")
-On `gcp-confidential-space`, an enclave program #strong[MUST] answer with a refusal of the
-status rejected, without a call of `Attest`, unless it received the approved audience
-together with the guest input from its authorized prover, authenticated on the local
-channel (#rref("TEE-20")), the approved audience and the entry audience that it received
-with that input are equal as sequences of Unicode scalar values, of equal length, and the
-approved audience is none of the reserved audiences.
+#rid("TEE-28") The workload #strong[MUST] accept the approved audience only
+with the guest input from the authenticated authorized prover. It
+#strong[MUST] check that the approved and entry audiences have the same
+length and the same Unicode scalar value at each position, and that this string
+is outside the reserved audiences. Any failure #strong[MUST] cause a
+`rejected` refusal before calling `Attest`.
 
-The audience is a value of the platform that the entry of the verifier proposes, and the
-`domain` of the request names the verifier as the request states it. A token is evidence
-for every service that accepts its audience, and a service other than the verifier can
-grant access on the strength of a token of Google #cite("GCP-CS-EXTERNAL"), so the holder
-service decides under its audience policy whether a token for that audience may go to that
-verifier, at the admission of the entry and again before each send of `Run`. That
-decision rests on the identity of the verifier that the holder service establishes under
-`domain`, and the workload takes its authority from the authentication of the authorized
-prover on the local channel (#rref("TEE-20")). The audiences lie outside the guest input, so the conditions of
-#rref("TEE-14") on that input hold or fail whatever their values, and #rref("TEE-28") is a
-further test of step 1 of that requirement.
+Any service accepting the audience can use a token as evidence. The
+request's `domain` identifies the verifier for the holder's decision, while
+`aud` names the token recipient. Both audience strings arrive alongside
+the guest input. The workload relies on the channel for the authority of
+the decision. The request digest covers the entry audience.
+
+*Launch and disclosure.*
 
 #rid("TEE-29")
 On `gcp-confidential-space`, a prover and a verifier component #strong[MUST] treat a
@@ -1391,16 +1703,16 @@ workload image as approved (#rref("TEE-11")) only when its launch policy lets no
 replace its command or set a variable of its environment: the label
 `tee.launch_policy.allow_cmd_override` of its configuration is absent or has a value that
 the launcher reads as false, and the label `tee.launch_policy.allow_env_override` is absent
-or names no variable #cite("GCP-CS-LAUNCH"). The decision of #rref("TEE-11") #strong[MUST]
-cover #rref("TEE-14"), #rref("TEE-15"), #rref("TEE-22") and #rref("TEE-28") for every
+or names no variable #cite("GCP-CS-LAUNCH"), and only when every descriptor of its image
+manifest names its content by a SHA-256 digest #cite("OCI-IMAGE"). The decision of
+#rref("TEE-11") #strong[MUST] cover #rref("TEE-5"), #rref("TEE-14"), #rref("TEE-15"),
+#rref("TEE-22") and #rref("TEE-28") for every
 other setting of the launcher that the launch policy lets the party that operates the
 Confidential VM choose.
 
-The image digest fixes the launch policy (#rref("TEE-7")), so the approval of a digest
-approves the policy with it. A launcher refuses to start a workload with an override that
-the launch policy of its image forbids #cite("GCP-CS-LAUNCH"). A token reports an override
-in the token claims `cmd_override` and `env_override` of `submods.container`
-#cite("GCP-CS"), and K8 refuses a token that reports one.
+The manifest digest fixes the policy. The launcher enforces it
+#cite("GCP-CS-LAUNCH"). The token reports command and environment changes
+in `submods.container`. K8 checks these claims independently.
 
 #rid("TEE-30")
 On `gcp-confidential-space`, a prover #strong[MUST] keep every part of a guest input, and
@@ -1411,211 +1723,192 @@ and the arguments and the environment of the workload included.
 A token can carry the settings of the machine and of the workload (@sec-tee-learns), and
 the verifier receives the token whole.
 
-#rid("TEE-32")
-On `gcp-confidential-space`, a prover #strong[MUST] apply the following #dfn[release test]
-to a token before `Prove` returns it (step 4 of `Prove`), and #strong[MUST] fail without
-returning the token where the test fails or where the prover cannot establish its outcome.
-The test passes when `aud` is the approved audience, as a string or as an array whose one
-member it is, and when every occurrence of every member of the JOSE header and of the
-claims set, at every depth, inside arrays included, and whether or not `Parse` reads its
-name, has a value that the release approval covers. The test reads the header bytes and
-the claims bytes of W2 as decoded, before any member is set aside: a null value is a
-value, and each occurrence of a repeated name is tested. Its strings are sequences of
-Unicode scalar values as the JSON reading rule states.
+The #dfn[JSON decoding] of a UTF-8 JSON text reads
+it under #cite("RFC8259") into objects, arrays, strings, numbers,
+booleans and null, keeping every member occurrence of an object in its
+order and every null as a value. Strings consist of Unicode scalar
+values, and an unpaired surrogate escape fails. Two strings are equal
+when they have the same sequence of scalar values. #rref("TEE-23") to
+#rref("TEE-26") and #rref("TEE-32") use this decoding and this comparison.
 
-The release approval is what the holder approved at `decide`, before the token exists, so
-the test confines the token to that approval. A token that the test refuses ends Create in
-`PROOF_CREATION_ERROR`. #rref("TEE-30") keeps the guest input out of the token, and
-#mreq("VCQ-MOD-1") states what a presentation in hidden mode keeps with the holder whatever
-the approval (Issue 11).
+#rid("TEE-32") Before returning a token, the prover #strong[MUST] perform
+the following #dfn[release test] on the actual token under the release
+approval that `Prove` takes (@sec-tee-prove). On a failure, or where it
+cannot decide, it #strong[MUST] withhold the token, and `Prove` fails in
+its step 4.
 
-#rref("TEE-23") and #rref("TEE-26") read each JSON text by the #dfn[JSON reading rule], in
-the following order. Bytes are a JSON text when they are the UTF-8 encoding of a JSON text
-of #cite("RFC8259"). In each object that a step reads, every occurrence of each name that
-the step reads is counted over the member names after their escapes are decoded, and a
-name that occurs more than once fails the step. Then a member of such a name whose value is
-null counts as absent, a rule
-of this method that applies to `crit` as well, whose form in #cite("RFC7515"), section
-4.1.11, is an array. Then the type of each value is tested, and then a step selects among
-the members, as #rref("TEE-26") selects the candidate keys. A string that a step reads, as
-a name or as a value, is a sequence of Unicode scalar values, and one that holds the escape
-of an unpaired surrogate (#cite("RFC8259"), section 8.2) fails the step. Strings are
-compared as such sequences.
++ Decode the header and claims set from the parts in W2 by the JSON
+  decoding. Require two objects.
++ Require exactly one `aud` member with the approved audience as its
+  sole recipient in a K2 representation.
++ Require the release approval to hold for every member occurrence at
+  every depth of both objects: for its root, its path of names and
+  array positions, its position among the occurrences of its name in
+  its object, and its value. Traverse arrays as well as objects. Apply
+  this test also to repeated names, to nulls and to names that W3 and
+  W4 leave unread.
 
-#rid("TEE-23")
-`Parse(bytes)` #strong[MUST] return a document only when all of W1 to W4 hold under the
-JSON reading rule, and a failure otherwise. A member with a name that this section leaves
-unread has no effect on `Parse`, and the release test of #rref("TEE-32") covers each of
-its occurrences.
+*Reading a document.* The #dfn[JSON reading rule] applies only in W3, W4 and #rref("TEE-26"),
+on the result of the JSON decoding. For each object and each name the
+step reads, count occurrences of the name and fail for more than one,
+even if an occurrence has value null. Then treat null as absence, check
+types and required members, and only then select values. The treatment
+of null, including `crit`, is local to this profile.
 
-/ W1, size: `bytes` has at most 16384 bytes.
-/ W2, compact serialization: `bytes` is the UTF-8 encoding of a string with exactly two
-  periods, which divide it into three strings. Each of the three is the base64url encoding
-  without padding (#cite("RFC7515"), section 2) of a byte sequence: in order, the header
-  bytes, the claims bytes and the signature.
-/ W3, header: The header bytes are a JSON text whose value is a JSON object, the JOSE
-  header. Each of the names `alg`, `kid` and `crit` occurs in it at most once. `alg` is
-  the string `RS256`, `kid` is a string, and `crit` is absent.
-/ W4, claims: The claims bytes are a JSON text whose value is a JSON object, the claims
-  set. Each name of the list below occurs at most once in its object and, where it is
-  present, has a value of the stated type. `iat`, `nbf` and `exp` are present.
+#rid("TEE-23") `Parse(bytes)` #strong[MUST] succeed exactly when W1–W4 hold,
+returning the decoded header and claims, signature bytes and received
+signing input.
 
-The token claims that this method reads are the following. A whole number is a JSON number
-from 0 to $2^64 - 1$ that is written with digits alone.
+- *W1.* The token has at most 16384 bytes.
+- *W2.* The UTF-8 string contains exactly two periods separating three
+  unpadded base64url parts. Decode them as header bytes, claims bytes
+  and signature bytes, in order.
+- *W3.* Read the header as a JSON object. Read `alg`, `kid` and `crit`
+  at most once each. Require `alg` equal to `RS256`, `kid` a string
+  and `crit` absent.
+- *W4.* Read the claims set as a JSON object. Read the following names
+  at most once each at their indicated levels and check the types of
+  present values. Require `iat`, `nbf` and `exp`.
 
-/ `iss`: A string, the token issuer.
-/ `aud`: A string, the form that Google documents #cite("GCP-CS"), or an array of strings,
-  a form that #cite("RFC7519") also admits: the recipients that the token names. K2
-  admits one recipient, so the StringOrURI syntax of Table 5 applies to that one string.
-/ `iat`, `nbf`, `exp`: Whole numbers, each a time in seconds since 1970-01-01T00:00:00Z: the
-  time at which the token issuer issued the token, the time before which a recipient
-  refuses it, and the time from which a recipient refuses it #cite("RFC7519").
-/ `swname`, `hwmodel`: Strings, which name the software of the machine and its hardware
-  model.
-/ `secboot`: A boolean, true for a machine that started with secure boot.
-/ `dbgstat`: A string, the debug status of #cite("RFC9711"), section 4.2.9, that the token
-  states for the Confidential Space image which the machine runs. Its value
-  `disabled-since-boot` states that debugging of that image is disabled and has been since
-  the machine started. What the workload itself opens to inspection is a matter of its
-  image and of the approval of that image (#rref("TEE-11")).
-/ `eat_nonce`: A string, or an array of strings.
-/ `submods`: An object. Its member `container` is an object with three members that this
-  method reads: `image_digest`, a string, the image digest of the workload image\;
-  `cmd_override`, an array of strings, the command with which the party that operates the
-  Confidential VM replaced the command of the image\; and `env_override`, an object, the
-  variables of the environment that that party set #cite("GCP-CS"). Its member
-  `confidential_space` is an object whose member `support_attributes` is an array of
-  strings, the support status of the Confidential Space image\; the string `STABLE` in it
-  marks an image under stable support.
+For W4 a #dfn[whole number] is a JSON number written with digits alone
+and in the range 0 through $2^64 - 1$. These are the claims read by W4.
 
-W1 to W4 decide the form that `Parse` accepts. A token within that form can fail a later
-step: an `eat_nonce` that is one string leaves `UserData` and `Nonce` absent, an
-`image_digest` in another form or a token without one fails `Measure`, and a token without
-`dbgstat` or `support_attributes` has `Debug` true.
+- `iss` is a string. `aud` is a string (Google's documented form) or
+  an array of strings. K2 limits it to the one StringOrURI of Table 5.
+- `iat`, `nbf` and `exp` are whole numbers of seconds since the epoch,
+  for issuance, start of validity and expiration respectively.
+- `swname` and `hwmodel` are strings. `secboot` is a boolean indicating
+  secure boot. `dbgstat` is a string reporting debug status for the
+  Confidential Space image (#cite("RFC9711"), section 4.2.9).
+- `eat_nonce` is a string or an array of strings.
+- `submods` is an object. Its `container` object has `image_digest`
+  (string), `cmd_override` (array of strings) and `env_override` (object).
+  Its `confidential_space` object has `support_attributes` (array of
+  strings).
 
-`Time(doc)` is `iat` multiplied by 1000. `Measure(doc)` is the 32 bytes that 64 lowercase
-hexadecimal digits encode when `image_digest` is the string `sha256:` followed by those
-digits and by no further character, and a failure for every other token. `Debug(doc)` is
-false when the token shows an eligible production launch, and true for every other token,
-one that lacks either token claim and one of a production image that has left stable
-support included. `UserData(doc)` and `Nonce(doc)` are the 32
-bytes that the first and the second member of `eat_nonce` encode, when `eat_nonce` is an
-array of exactly two strings and each is 64 lowercase hexadecimal digits\; for every other
-token both are absent.
+Only the release test examines the other names. An absent claim fails
+any platform check that requires its value. A change to the token algorithm or a token format
+requiring more than the W1 limit takes a new platform row.
 
-#rid("TEE-24")
-`Chain(doc, now)` #strong[MUST] return ok only when R1 and R2 hold, and a failure
-otherwise.
+`Time` returns `iat` multiplied by 1000. `Measure` reads
+`submods.container.image_digest`. It requires the literal prefix `sha256:`
+and exactly 64 lowercase hexadecimal digits after it and returns the
+32 decoded bytes, failing otherwise. `Debug` returns false exactly for an
+eligible production launch. If `eat_nonce` is an array of exactly two strings,
+each of exactly 64 lowercase hexadecimal digits, `UserData` returns the
+decoded first member and `Nonce` the decoded second member. Otherwise
+both are absent.
 
-/ R1, key: One key of the pinned key set has the `kid` of the JOSE header as its `kid`.
-/ R2, signature: The modulus of that key has from 2048 to 8192 bits, and the signature of
-  the token is a valid RS256 signature under that key over the signing input, which is the
-  bytes of the first two of the three strings of W2 as received, with the period between
-  them.
+*Checking the issuer and the claims.*
 
-Neither condition reads `now` or a time of the token\; the conditions on time are K3 and
-K4 and step 6 of `Verify`. R1 selects a key by its identifier alone (#rref("TEE-31")).
+#rid("TEE-24") `Chain(doc, now)` #strong[MUST] succeed exactly when R0, R1
+and R2 hold. These checks use the pinned key set independently of time.
 
-#rid("TEE-25")
-A prover and a verifier component #strong[MUST] take the platform conditions to hold for
-`doc`, `entry` and `now` exactly when all of K1 to K8 hold. Let $n$ be `now` divided by
-1000 and rounded down, a time in seconds.
+- *R0.* The component holds a pinned key set formed by #rref("TEE-26"),
+  and its decision for the run (#rref("TEE-31")) is that it trusts that set.
+- *R1.* A key in the set has the header's `kid` as its identifier.
+- *R2.* That key's RSA modulus has 2048–8192 bits and its RS256
+  verification succeeds on the signature and received signing input
+  #cite("RFC7515") #cite("RFC7518").
 
-/ K1, token issuer: `iss` is the string `https://confidentialcomputing.googleapis.com`.
-/ K2, audience: `aud` is exactly `parameters.audience` of `entry`: that string, or an
-  array whose one member is that string.
-/ K3, end: `exp` is greater than $n$.
-/ K4, start: `nbf` is at most $n + 60$.
-/ K5, software: `swname` is the string `CONFIDENTIAL_SPACE`.
-/ K6, hardware: `hwmodel` is one of the strings `GCP_AMD_SEV`, `GCP_AMD_SEV_ES` and
-  `GCP_INTEL_TDX`, the hardware models AMD SEV, AMD SEV-ES and Intel TDX.
-/ K7, secure boot: `secboot` is true.
-/ K8, no override: `cmd_override` of `submods.container`, where present, is an array with
-  no member, and `env_override` of `submods.container`, where present, is an object with no
-  member.
+#rid("TEE-25") The prover and verifier component #strong[MUST] require
+all of K1–K8. Use the string comparison of the JSON decoding and let
+$n$ be `now` in milliseconds divided by 1000 and rounded down.
 
-The row of the platform fixes the set of K6, and an entry that names the platform selects
-that set. Strings are compared as the JSON reading rule states.
+- *K1.* `iss` equals `https://confidentialcomputing.googleapis.com`.
+- *K2.* `aud` equals the entry audience or is a one-element array whose
+  member equals that audience.
+- *K3.* `exp` is strictly greater than $n$.
+- *K4.* `nbf` is at most $n + 60$.
+- *K5.* `swname` equals `CONFIDENTIAL_SPACE`.
+- *K6.* `hwmodel` is `GCP_AMD_SEV`, `GCP_AMD_SEV_ES` or `GCP_INTEL_TDX`.
+  The platform row fixes this set.
+- *K7.* `secboot` is true.
+- *K8.* Where present under `submods.container` in W4, `cmd_override`
+  is an empty array and `env_override` is an empty object.
 
-#rid("TEE-26")
-A prover and a verifier component #strong[MUST] form the pinned key set from a JWKS that
-they obtained from the URL which the member `jwks_uri` of the discovery document names,
-after they obtained that document from
-`https://confidentialcomputing.googleapis.com/.well-known/openid-configuration`, each over
-HTTPS with the validation of the server certificate chain and of the server identity for
-the host of the URL (#cite("OIDC-DISCOVERY"), section 7.1). The member `issuer` of the
-discovery document #strong[MUST] be the string of K1 and its `jwks_uri` #strong[MUST]
-begin with `https://`. They #strong[MUST] read the discovery document, the JWKS and each
-member of `keys` by the JSON reading rule, so that a name that this requirement reads
-occurs at most once. The pinned key set #strong[MUST] hold exactly the
-#dfn[candidate keys]: the members of `keys` whose `kty` is `RSA`, whose `alg`, where
-present, is `RS256`, and whose `use`, where present, is `sig`. Each candidate key
-#strong[MUST] have a string `kid`, and a modulus `n` and an exponent `e` that are each a
-Base64urlUInt of #cite("RFC7518"), section 2: the base64url encoding without padding of the
-unsigned big-endian integer in the fewest bytes, as section 6.3.1 of that document
-requires for RSA keys. Each member of `keys` #strong[MUST] be a JSON object in which `kty`
-is a string and each of `kid`, `alg`, `use`, `n` and `e`, where present, is a string. A
-discovery document or a JWKS that breaks one of these rules, a
-JWKS in which two candidate keys have one `kid`, and a JWKS with no candidate key
-#strong[MUST] give no new key set. A component #strong[MUST] run `Verify` with a key set
-that it formed by this rule and still trusts (Issue 10), and fails `Chain` for every
-document where it holds none.
+*Obtaining keys.*
 
-The members of `keys` other than the candidate keys leave the key set before the test of
-the identifiers, and have no further effect. A retrieval that fails leaves a key set that
-the component holds as it is.
+#rid("TEE-26") A prover or verifier component #strong[MUST] run the
+following steps, which form its pinned key set, before its first check of
+`Verify`. On each HTTPS
+retrieval validate the server certificate chain and server identity under
+#cite("OIDC-DISCOVERY"), section 7.1.
 
-#rid("TEE-31")
-A prover and a verifier component #strong[MUST] use one pinned key set, unchanged, in every
-step of one run of `Verify`, and a prover #strong[MUST] use the pinned key set of step 5
-of `Prove` in its step 6 as well.
++ Retrieve the discovery document at the K1 issuer followed by
+  `/.well-known/openid-configuration`. Read the JSON object using the
+  JSON reading rule. Require `issuer` equal to K1 and `jwks_uri` a
+  string beginning with `https://`.
++ Retrieve the JWKS at `jwks_uri`. Require a JSON object with a `keys`
+  array. Each element is an object with a string `kty` and, where
+  present, string `kid`, `alg`, `use`, `n` and `e`.
++ Select as #dfn[candidate keys] the keys with `kty` equal to `RSA`,
+  `alg` absent or equal to `RS256`, and `use` absent or equal to `sig`.
++ Require at least one candidate and a string `kid` unique among
+  candidates for each. Require the RSA modulus `n` and public exponent
+  `e` of every candidate in minimal Base64urlUInt form, the unsigned
+  integer in the fewest big-endian octets encoded as base64url
+  (#cite("RFC7518"), sections 2 and 6.3.1).
++ Use the candidates as the new set.
 
-A component obtains the JWKS before it runs `Verify`, which opens no connection. The pinned
-key set is local verification state: the output of `Verify`, and with it the conformance
-of a method proof (#rref("TEE-1"), #rref("TEE-2")), is relative to the key set of the run.
-A token passes R1 and R2 at a component whose key set holds, under the `kid` of the token,
-the key that signed it. It fails R1 where the key set lacks that identifier, and R2 where
-the key set holds other key material under it, as after a token issuer gives the
-identifier of a withdrawn key to a new key (#cite("RFC7517"), section 4.5)\; the same key
-under another identifier fails R1. The token issuer replaces its keys, so the same bytes
-can pass at one component and fail at another, and a token that passed once passes again
-only while R1 and R2 hold for the key set of the later run, its tested age is within
-`maxAge` and the time is before its `exp`. `maxAge` bounds the age of a token, whatever
-the age of the key that signed it. When
-a component obtains a JWKS again, when a copy ceases to be trusted and what a component
-does when it cannot obtain one are policies of the component outside `Verify` (Issue 10).
+Any retrieval or rule failure leaves the held set unchanged, and a
+component whose runs of these steps have all failed holds no set.
+
+#rid("TEE-31") Each component #strong[MUST] use one unchanged trust state
+(@sec-tee-terms) for a run of `Verify`, and #strong[MUST] take its decision
+whether it trusts a held set when the run begins. In `Prove` step 6 the
+prover #strong[MUST] retain the trust state of step 5.
+
+The decision applies to a held set alone. Without a set R0 fails: at the
+prover the check of step 5 of `Prove` fails and step 8 repeats steps 3 to 7
+once, and a reachable verifier component fails `Verify`, so that Verify
+Answer Presentation raises `METHOD_PROOF_ERROR`. A withdrawal of trust takes
+effect at the next run of `Verify`, and at the prover at the next run of
+step 5.
+
+`Verify` operates offline. Its outcome is relative to the run's trust state.
+A `kid` identifies a key within a set (#cite("RFC7517"), section 4.5).
+R1 fails when the identifier of the token is absent from the new set.
+When that identifier selects replacement material, R2 checks the signature
+with the replacement key, and the old signature fails R2, also where the
+new set keeps the old key under a new identifier. `maxAge` bounds token age regardless of the age of the key set.
 That a JWKS is the token issuer's rests on the two HTTPS origins, of the discovery
 document and of the JWKS, which a component authenticates by their server certificates,
 and on the integrity of the copy while the component holds it (@sec-tee-trust).
 
 #issue(10)[
-  A rule for the refresh and the withdrawal of a key set that prover and verifier
-  components share is open (#cite("OIDC-CORE"), section 10.1.1, describes the rollover of
-  signing keys). Its adoption in this document, with the vectors of Issue 2 that change the
-  key set between two runs, closes this issue.
+  Components choose when to refresh a pinned set and when to withdraw
+  trust in a held key. A common policy needs rules for rotation, removal,
+  failed retrieval and the end of trust in cached copies, with tests for
+  each transition.
 ]
-
-A token that the platform issues with more than 16384 bytes or with another signature
-algorithm fails `Parse`, and one with another form of the token claims above fails
-`Parse` or a later step, as W1 to W4 and the functions above state\; a later version of
-the platform that issues such tokens takes a new row of Table 2.
 
 == Verify <sec-tee-verify>
 
-Inputs: `request`\; `entry`\; the statement $x$ that #msec("sec-alg-verify") builds\; the
-method proof, a byte sequence. Output: ok\; or a failure, for which that algorithm raises
+Inputs: `request`\; `entry`\; the statement $x$\; the method proof, a byte sequence\; and
+the verifier environment of Table 7 of #cite("ZKSPARQL-ANSWERS") (#msec("sec-operations")),
+which for this method consists of the reading of `now()` (#msec("sec-alg-verify")) taken
+when step 13 of Verify Answer Presentation calls `Verify`, in whole milliseconds since
+1970-01-01T00:00:00Z, and, as the local state that this method declares, the trust state
+of the product for the platform of `entry` (@sec-tee-terms), under #rref("TEE-31").
+Output: ok\; or a failure, for which Verify Answer Presentation raises
 `METHOD_PROOF_ERROR`.
 
-`Verify` reads the clock once, when it begins. `now` is the value that the function `now`
-of #msec("sec-alg-verify") returns at that moment, in milliseconds since
-1970-01-01T00:00:00Z, and every step uses this one value. Let $g$ be the time granularity
-of the platform. The #dfn[tested age] of a document at `now` is
-$floor(#raw("now") \/ g) dot g$ − `Time(doc)`, in milliseconds.
+`Verify` returns the result of steps 1 to 10 below, the #dfn[check of `Verify`], in the
+verification context (#rref("TEE-33")) of `request`, `entry`, $x$, the configurations of
+the product, the instant of the verifier environment, and that trust state. In the check,
+`now` denotes that instant. Steps 5 and 6 of `Prove` run the check in a context of the
+prover's statement, clock readings and retained trust state. Let $g$ be the time granularity
+of the platform, with which step 6 computes the tested age (@sec-tee-platforms).
 
 + If the method proof has more than 16384 bytes, fail.
 + If the query of `request` fails #zreq("ZKVM-4"), fail.
-+ If `entry` is not well formed (@sec-tee-entry), the product lacks the configuration of
-  `entry`, or `x.signatureMode` is other than hidden, fail.
++ If `entry` is not well formed (@sec-tee-entry) or the product lacks the configuration of
+  `entry`, fail. Fail unless $x$ is consistent with `request` and `entry`: `x.request` has
+  the digest $h$, `x.entry` is `entry`, the one entry of `request` whose `method` is the
+  IRI of this method (#mreq("VCQ-REQ-14")), `x.policy` is the resolved policy of `request`
+  (#msec("sec-alg-policy")), `x.signatureMode` is hidden, `x.resultKind` is
+  `ResultKind(request, entry, x.signatureMode)`, and `x.revealedRecords` is empty.
 + Let $J$ be the expected journal of `request`, `entry` and $x$ (#rref("TEE-13")). If its
   computation fails, fail.
 + Let `doc` be `Parse` of the method proof. If `Parse` or `Chain(doc, now)` fails, or a
@@ -1630,39 +1923,45 @@ $floor(#raw("now") \/ g) dot g$ − `Time(doc)`, in milliseconds.
 
 #rid("TEE-19")
 A verifier component #strong[MUST] run `Verify` with the entry of the stored request, for
-which `EstablishKey` returned ok before the request was sent, and with a time from its own
-clock.
+which `EstablishKey` returned ok before the request was sent, with a reading of its own
+clock taken when the run begins, and with its own trust state for the platform of the
+entry, which it keeps unchanged for the run.
 
 Step 6 compares two clocks: `Time(doc)` comes from the clock of the attesting module (A5),
 and `now` from the clock of the verifier component. The method assumes that both follow
 UTC. The 60000 milliseconds admit a verifier clock that is behind the clock of the module
 by up to that amount\; a verifier clock that is ahead shortens the accepted age by its
 lead. On `aws-nitro` $g$ is 1, and the tested age is `now` − `Time(doc)`. On
-`gcp-confidential-space` $g$ is 1000, so both sides of the comparison are whole seconds:
-the tested age leaves out the fraction of a second of `now`, and can be up to 999
-milliseconds less than `now` − `Time(doc)`.
+`gcp-confidential-space` $g$ is 1000: the tested age rounds `now` down to a whole second,
+can be up to 999 milliseconds less than `now` − `Time(doc)`, and step 6 compares it in
+milliseconds with `maxAge` unchanged.
 
-A failure that depends on `now` is of two kinds. A document with a tested age above
-`maxAge`, with a
-certificate past the end of its validity or, on `gcp-confidential-space`, at or past its
-`exp` fails at every later time. A document dated more than 60000 milliseconds ahead of
-`now`, with a certificate before the start of its validity or with an `nbf` more than 60
-seconds ahead can pass a later run of `Verify` on the same input. Both kinds end in
-`METHOD_PROOF_ERROR`, which the retry rule of #msec("sec-error-types") counts among the
-errors that recur for the same input (Issue 6).
+A failure that depends on `now` is of two kinds. With advancing clocks an over-age
+document, an expired certificate on the only path or a token at or past `exp` stays
+expired. A document dated more than 60000 milliseconds ahead of `now`, a document with a
+certificate of its path that was valid at `Time(doc)` and whose validity starts after
+`now`, or a token with an `nbf` more than 60 seconds ahead of `now` can pass a later run of
+`Verify` on the same request, statement and method proof. A failure at `Time(doc)` alone
+recurs at every later `now`. Both kinds end in `METHOD_PROOF_ERROR`. The retry rule of
+#msec("sec-error-types") counts clock readings and local trust material, such as a pinned
+root or key set, as state, so a run of the second kind, or a run after the trust state
+changes, can succeed for the same request bytes.
 
 A document passes `Verify` again, for the same request, entry and statement, while its
 tested age is within `maxAge` and, on `aws-nitro`, the pinned root and the certificates of
 its path are within their validity periods or, on `gcp-confidential-space`, the time is
-before `exp` and R1 and R2 hold under the pinned key set of the run, whichever ends
+before `exp` and R0 to R2 hold under the pinned key set and the decision of the run, whichever ends
 first. One acceptance per request is the work of the
 challenge store of the verifier service (#msec("sec-sec-replay")), and the document nonce
 ties the document to $h$.
 
 = Security Considerations <sec-tee-security>
 
-This section is non-normative, except for @sec-tee-trust, which is the declaration of row
-6 of Table 1. Each claim carries an assurance word of #mreq("VCQ-MTH-6").
+This section is non-normative.
+
+@sec-tee-trust is the exception. It supplies row 6 of Table 1. The
+assurance words follow #mreq("VCQ-MTH-6"). A conclusion that depends on
+a tested or assumed step is conditional.
 
 == What the verifier has to trust <sec-tee-trust>
 
@@ -1705,13 +2004,20 @@ This section is non-normative, except for @sec-tee-trust, which is the declarati
   of the processor do, and the certification authorities of the HTTPS origins stand behind
   the pinned key set.
 - The operator's approval of the enclave image (#rref("TEE-11")): that the measured
-  software with the measurement of the entry meets #rref("TEE-14") and #rref("TEE-15"),
+  software with the measurement of the entry meets #rref("TEE-5"), #rref("TEE-14") and
+  #rref("TEE-15"),
   and on `gcp-confidential-space` also #rref("TEE-22") and #rref("TEE-28").
   No proof covers the program's code.
 - SHA-256 and the signature scheme of the suite\; on `aws-nitro` also SHA-384 and ECDSA
   over P-384, and on `gcp-confidential-space` RS256.
-- Each issuer, for the conversion of its JSON document to the quads that it signed
-  (#zsec("sec-zkvm-dataset")), and for the content.
+- Each accepted issuer, for the #dfn[issuer premise] of #zsec("sec-zkvm-trust") under
+  the profile of the suite of the entry: it signs a credential graph and a proof
+  configuration only when they come from a secured credential for which Obtain Credential
+  Graph (#mreq("VCQ-ISS-1")) succeeds under that profile, with the key of its row of the
+  authorization table as `keyFor` and the context copies of row 8a of Table 1. The premise
+  supplies, for each authenticated graph and configuration, a secured credential that the
+  profile admits, with its issuer record. Each accepted issuer is also trusted for the
+  content that the verifier uses.
 - Its own verifier service, for the checks of #cite("ZKSPARQL-ANSWERS") that
   @sec-tee-soundness names, and its own clock.
 
@@ -1720,8 +2026,9 @@ This section is non-normative, except for @sec-tee-trust, which is the declarati
 Soundness (#mreq("VCQ-STM-1")) is stated for the classical adversary\; Table 9 gives the
 rows that fail against the quantum adversary. Suppose Verify Answer Presentation
 (#msec("sec-alg-verify")) returns `verified` true with an entry of this method. Suppose
-further that A1, A2, A3 and A5 hold for the platform, and that the measured software with
-the measurement of the entry meets #rref("TEE-14"), the #emph[measurement assumption].
+further that A1, A2, A3 and A5 hold for the platform, that the issuer premise of
+@sec-tee-trust holds, and that the measured software with the measurement of the entry
+meets #rref("TEE-5") and #rref("TEE-14"), the #emph[measurement assumption].
 Then a witness exists for which S1 to S4 of #msec("sec-statement") hold, except where the
 producer forged a signature of the certification path or of the document, broke the
 isolation of an enclave, placed in the pinned key set of `gcp-confidential-space` a key
@@ -1729,7 +2036,8 @@ outside the token issuer's authorized signing keys, found a SHA-256 collision or
 signature. The first three exceptions are those of A1.
 
 + `Verify` returned ok, so the method proof parses to a document for which `Chain` returns
-  ok and the platform conditions hold, whose time lies in the interval of step 6, which
+  ok and the platform conditions hold, whose tested age at `now` lies in the inclusive
+  interval of step 6, which
   has the measurement of the entry and for which `Debug` returns false (step 7), and which
   carries $D(J)$ for the expected journal $J$ and the nonce $h$ (steps 8 and 9).
   Assurance on `aws-nitro`: tested, by conformance tests against a chain made for the
@@ -1739,8 +2047,8 @@ signature. The first three exceptions are those of A1.
   #cite("ZKSPARQL-ANSWERS") (Issue 2). Assurance on `gcp-confidential-space`: assumed
   (Issue 2)\; the fixture tests of @sec-tee-vectors run against keys made for the tests.
 + `UserData` and `Nonce` returned $D(J)$ and $h$ (steps 8 and 9), so A1 applies. Outside
-  its exceptions, the attesting module wrote the document in answer to a call
-  of `Attest` with the user data $D(J)$ and the document nonce $h$, in that order, from an
+  its exceptions, the attesting module issued the authenticated fields of the document
+  in answer to a call of `Attest` with the user data $D(J)$ and the document nonce $h$, in that order, from an
   enclave that the platform started from an enclave image, and the measurement of the
   entry is the value that the platform reports for that enclave. `Debug` returned false,
   so by A3 that enclave was in production mode, and the measurement of the entry is the
@@ -1751,32 +2059,71 @@ signature. The first three exceptions are those of A1.
   short of a collision. Assurance: assumed, on the operator's approval (Issue 1).
 + By G12, $J'$ carries the digest of the guest request of that input, and $J$ carries the
   digest of the guest request that step 4 of `Verify` forms from `request`, `entry` and
-  $x$. The preimage of that digest is injective (#zsec("sec-zkvm-binding")), so the two
-  guest requests are equal short of a collision: the input has the query, the limits, the
-  suite, the authorization table, the mode, the agreed commitment and the nonce of the
-  statement. That query passes #zreq("ZKVM-4") (step 2 of `Verify`), so G11 holds for the
-  input and no case of #zreq("ZKVM-7") applied. Assurance: assumed (Issue 5).
+  $x$. The policy digest of that preimage takes the rows of the authorization table in
+  ascending order of their verification method IRIs, while Table 10 of
+  #cite("ZKSPARQL-ZKVM") lets a guest request hold them in any order. Equal digests thus
+  give, short of a collision (#zsec("sec-zkvm-binding")), guest requests that agree in
+  the query, the limits, the suite, the mode, the agreed commitment and the nonce of the
+  statement, and that hold the same authorization table as a set. The verification method
+  IRIs of the rows are pairwise different (#zreq("ZKVM-8")), so G4 and G6 find the row of
+  a credential by its IRI alone, and G9 reads the table through the policy digest\; these
+  conditions, and with them the steps below, have the same outcome for every order of the
+  rows. The query passes #zreq("ZKVM-4") (step 2 of `Verify`), so G11 holds for the input
+  and no case of #zreq("ZKVM-7") applied. Assurance: assumed (Issue 5).
 + From G1 to G12, steps 2 and 3 of the argument of #zsec("sec-zkvm-soundness") give S1 to
-  S4 for the credentials of that input, in hidden mode under listed keys. Assurance:
-  assumed (Issue 5).
+  S4 for the credentials of that input, in hidden mode under listed keys, with step 6 of
+  `Supports` of this method in the place of step 5 of the zkVM `Supports`, and steps 2
+  and 3 of `Verify` of this method in the place of step 3 of the zkVM `Verify`, in that
+  argument. There the issuer premise (@sec-tee-trust) supplies, for each graph and proof
+  configuration that G5 to G7 authenticate, a secured credential that the profile of the
+  suite admits, with its issuer record, which #mreq("VCQ-AUT-1") requires. G11
+  makes the result an answer, and #rref("TEE-5"), under the measurement assumption, makes
+  it the answer that the method fixes (#mreq("VCQ-ANS-4")). Assurance: assumed (Issue 5).
 
 Every step is assumed in whole or in part, so the property is conditional on each of them
 (#mreq("VCQ-MTH-6")), and no bound on the probability of the exceptions is derived
 (Issue 1).
 
 Completeness (#mreq("VCQ-STM-2")). Take a request and an entry of this method for which
-`Supports` and `EstablishKey` return ok at both parties, hidden mode, and a statement $x$
-and a witness $w$ with $cal(R)(x, w)$ (#msec("sec-statement")), where $C$ is in the order
+`Supports` and `EstablishKey` return ok at the prover and at the verifier component, and
+hidden mode. By step 3 of `Supports` both implement the configuration of the entry, so
+`ResultKind` returns exact answer at both (#rref("TEE-4")), and both implement the one
+combination that the request can select: that configuration, listed keys, hidden mode and
+a query that step 9 admits (#mreq("VCQ-REQ-15")). Take a statement $x$ and a witness $w$
+with $cal(R)(x, w)$ (#msec("sec-statement")), where $C$ is in the order
 of `Order` (#rref("TEE-21")) and within the capacities, `x.result` is the canonical result
-in normal form of the result that #rref("TEE-5") fixes, no case of #zreq("ZKVM-7")
-applies, and `x.inputCommitment` equals the `inputCommitment` of the request where it has
-one. `Prove` calls `Run` once, or twice when its step 8 repeats. The #emph[candidate] of a
-call is the document of the enclave's answer to it, as `Prove` receives it. `doc` is the
-first candidate where steps 5 and 6 of `Prove` return ok for it, and the second
-otherwise. On the premises T1 to T5, `Evaluate` returns `x.result` with
-`x.inputCommitment`, `Prove` returns `doc`, `Verify` accepts it, and Create Answer
-Presentation with these values produces a presentation that Verify Answer Presentation
-accepts on the premises of #mreq("VCQ-STM-2").
+that step 5 of `Evaluate` forms for the result that #rref("TEE-5") fixes, no case of the
+closed list of @sec-tee-queries applies to the evaluation by the procedure of
+#rref("TEE-5") and to that canonical result, and
+`x.inputCommitment` equals the `inputCommitment` of the request where it has one. The
+holder service and the enclave program evaluate with that one procedure, and the verifier
+component evaluates no query, so the premise of #mreq("VCQ-STM-2") on recognized datatypes
+holds within this method. `Prove` calls `Run` once, or twice when its step 8 repeats. The
+#emph[candidate] of a call is the document of the enclave's answer to it, as `Prove`
+receives it. `doc` is the first candidate where steps 5 and 6 of `Prove` return ok for it,
+and the second otherwise. T1 to T5 are the premises on its evidence that this method lists
+under #mreq("VCQ-STM-2"). The argument has the two conclusions of that requirement.
+
+- `Prove`: on the premises T1 to T5, `Prove` returns `doc` and `Verify` accepts it. T2 to
+  T5 concern the format, the clock readings, the age and the validity of the evidence, and
+  T1 the availability of the enclave, of its call of `Attest`, of the local evaluator and
+  of the connection of #rref("TEE-20") to a prover on another machine:
+  kinds of premise that #mreq("VCQ-STM-2") lets a method list. The release approval under
+  which T2 applies the release test is the proviso of this conclusion (Table 7 of
+  #cite("ZKSPARQL-ANSWERS")), and the
+  premise on `x.inputCommitment` is the premise of that requirement on an agreed
+  commitment\; without it the enclave program refuses with the status rejected (G9, step 1
+  of #rref("TEE-14")), and `Prove` fails. Two premises lie outside those kinds: on
+  `gcp-confidential-space`, the audience pair of T1, and the evaluation of #rref("TEE-5")
+  in place of any evaluation that gives the result (Issue 6).
+- Create Answer Presentation: on the same premises, `Evaluate` returns a `form` whose
+  canonical result is `x.result`, with $k$ equal to `x.inputCommitment`, and Create with
+  these values produces a presentation that Verify Answer Presentation accepts on the
+  premises of #mreq("VCQ-STM-2"), which include agreement with the commitment, the
+  holder's approval, an available prover and verifier component, readings of Verify step 5
+  and of Accept within the window, and a confirmed store operation with the challenge
+  unused. A commitment that differs from
+  the agreed one ends Create in step 9 (@sec-tee-prove).
 
 / T1, run: For each call of `Run`, an enclave that meets #rref("TEE-12") and
   #rref("TEE-20") is available, its measured software meets #rref("TEE-5") and
@@ -1786,7 +2133,10 @@ accepts on the premises of #mreq("VCQ-STM-2").
   verifier under `domain`, and the audience policy of the holder service keeps the pair
   that step 12 of `Supports` found from the admission of the entry to the last send of
   `Run` (#rref("TEE-27")). The holder service has a local evaluator that runs the procedure of
-  #rref("TEE-5") to completion within the declared limits.
+  #rref("TEE-5") to completion within the declared limits. Where the prover runs `Prove` on
+  another machine than the holder service, the connection of #rref("TEE-20") to it can be
+  established\; this method counts that connection as part of an available prover
+  (#mreq("VCQ-STM-2")).
 / T2, evidence: A2 and A5 hold for each candidate, so `UserData` and `Nonce` return the
   arguments $D(J)$ and $h$ of the call of `Attest` of #rref("TEE-14") that produced it.
   For each candidate, `Measure` returns `entry.verificationKey` and `Debug` returns false,
@@ -1795,31 +2145,32 @@ accepts on the premises of #mreq("VCQ-STM-2").
   On `gcp-confidential-space` they are W1 to W4, K1, K2 and K5 to K8, and the release
   test of #rref("TEE-32").
 / T3, prover's clock: Each of the two values $n$ that `Prove` reads from its clock for
-  `doc`, in its steps 5 and 6, gives `doc` a tested age (@sec-tee-verify) of at least
+  `doc`, in its steps 5 and 6, gives `doc` a tested age (@sec-tee-platforms) of at least
   −60000 and at most `maxAge`.
 / T4, verifier's clock: The value `now` of the verifier's `Verify` gives `doc` a tested age
-  within the same two bounds. The tested age holds the transport of the presentation, the
-  steps of the verifier service before `Verify` and the lead of one clock over the other,
-  which can make it negative.
+  within the same two bounds. The tested age includes delivery and processing time,
+  adjusted for the difference between the clocks, which can make it negative.
 / T5, validity: On `aws-nitro`, the pinned root and every certificate of one path of `doc`
   that meets T2 are valid at `Time(doc)` and at the first value of T3, and the pinned root
   and every certificate of the path that step 5 of `Prove` retains are valid at the second
   value of T3 and at the `now` of T4. A signer certificate can end its validity while the
   document is within `maxAge`. On `gcp-confidential-space`, K3 and K4 hold for `doc` at
-  the two values of T3 and at the `now` of T4, and R1 and R2 hold for `doc` under the
+  the two values of T3 and at the `now` of T4, and R0 to R2 hold for `doc` under the
   pinned key set that the prover uses in steps 5 and 6 of `Prove` (#rref("TEE-31")) and
   under the one that the verifier component uses in `Verify`\; a token can reach its
   `exp`, and its signing key can leave a JWKS, while the token is within `maxAge`.
 
-`Evaluate` runs the procedure of #rref("TEE-5"), so under T1 each enclave of `Prove` finds
-the conditions of #rref("TEE-14") true and answers with the expected journal of $x$ and
-with a candidate. By T2 the candidate passes step 4 of `Prove`, `Parse` and the checks
+In Create, `x.result` is the canonical result of the `form` of `Evaluate`, and step 2 of
+`Prove` repeats steps 4 and 5 of `Evaluate` on the same input, so step 2 passes. `Evaluate` runs the procedure of #rref("TEE-5"), so under T1 each enclave
+of `Prove` finds the conditions of #rref("TEE-14") true and answers with the expected
+journal of $x$ and with a candidate. By T2 the
+candidate passes step 4 of `Prove`, `Parse` and the checks
 that T2 lists, step 7 of `Verify` passes, and `UserData` and `Nonce` return $D(J)$ and
 $h$, so steps 8 and 9 pass. For
 `doc`, T3 and T5 carry steps 5 and 6 of `Prove`, and T4 and T5 carry steps 5 and 6 of
 `Verify` at the verifier. `Order` excludes a credential that
 its cryptosuite accepts and #zreq("ZKVM-9"), #zreq("ZKVM-21") or #zreq("ZKVM-29") refuses,
-a declared limit of the method. Assurance: assumed, for the argument and for the premises
+which places it outside the premises of #mreq("VCQ-STM-2"). Assurance: assumed, for the argument and for the premises
 T1 and T2 (Issue 6). The conformance tests cover a round trip on the implementation's own
 request structure\; none covers the operations on the documents of
 #cite("ZKSPARQL-ANSWERS") (Issue 2).
@@ -1827,11 +2178,11 @@ request structure\; none covers the operations on the documents of
 #issue(1)[
   Steps 2 and 3 of the soundness argument rest on the platform vendor and on the
   operator's approval. No published proof covers the isolation of an enclave, the vendor's
-  handling of its keys or the absence of side channels, the enclave program has had no
-  audit against #rref("TEE-14") and #rref("TEE-15"), on `gcp-confidential-space` also
-  against #rref("TEE-22") and #rref("TEE-28"), and no error bound is derived
-  (#mreq("VCQ-STM-1")). On `aws-nitro`, A3 rests on the vendor's description of debug
-  mode, since the fixture test with a PCR0 of zero bytes exercises step 7 of `Verify` and
+  handling of its keys or the absence of side channels. The enclave program has had no
+  audit against #rref("TEE-5"), #rref("TEE-14") and #rref("TEE-15"), on
+  `gcp-confidential-space` also against #rref("TEE-22") and #rref("TEE-28"). No error
+  bound is derived (#mreq("VCQ-STM-1")). On `aws-nitro`, A3 rests on the vendor's description of debug
+  mode, since the fixture test with a 48-byte PCR0 with every byte set to zero exercises step 7 of `Verify` and
   no debug launch of the platform, and A4 rests on AWS for the publication of the root and
   for verification without interaction. On `gcp-confidential-space`, A1, A3 and A5 rest on
   the attestation service of Google, on the hypervisor, the virtual TPM and the guest
@@ -1858,59 +2209,76 @@ request structure\; none covers the operations on the documents of
   Steps 4 and 5 of the soundness argument and the binding argument of @sec-tee-binding
   rest on the derivation of S1 to S4 from G1 to G12 and on the injectivity of the
   encodings of #cite("ZKSPARQL-ZKVM"). Issue 2 of that document records that neither has
-  a review outside the project or a machine-checked proof. This issue closes when that
-  one closes and the five steps above have a review as an argument for this method.
+  a review outside the project or a machine-checked proof. The binding argument also
+  reads the entry of this method and the resolved policy as values that the canonical
+  N-Quads of a request determine, by #mreq("VCQ-REQ-14"), #mreq("VCQ-DOC-12") and Resolve
+  Issuer Policy, and that reading has no review either. This issue closes when that one
+  closes and steps 4 and 5 of the soundness argument and the binding argument have a
+  review as arguments for this method.
 ]
 
 #issue(6)[
-  Completeness in the sense of #mreq("VCQ-STM-2") is open, and the argument above has no
-  review. The premises T1 to T5 are outside the list of that requirement. T1 and T2 assume
-  that the holder can complete local evaluation in step 8 of Create, that an enclave is
-  available for each call of `Run`, and that the platform produces documents
-  within the profile of N1 to N4 and of the conditions of `Chain` that are independent of
-  time\; a genuine document outside that profile, such as one with a critical extension
-  that C5 refuses in a certificate of its path, would fail at both parties. The same holds
-  on `gcp-confidential-space` for a genuine token outside W1 to W4 or K8. T2 also assumes
-  that `Measure` returns the key and `Debug` false, which W1 to W4 leave open: a genuine
-  token with an image digest in another form, or of a production image that has left
-  stable support, fails at both parties. For T3 to T5, a request within its validity
-  window can outlive `maxAge` in tested age, a certificate of the path, the `exp` of a
-  token or the presence of its signing key in a JWKS, and a clock can read outside the
-  bounds of T3 or T4. The pinned key sets of the two parties can differ, so the signing
-  key of a token can be in the one and absent from the other (Issue 10). On
-  `gcp-confidential-space` T1 and T2 also assume that the audience policy keeps its pair
-  until the last send of `Run` and that the release approval covers each candidate (#rref("TEE-27"),
-  #rref("TEE-32"))\; a withdrawn pair or a token outside the approval ends `Prove` in
-  `PROOF_CREATION_ERROR`. `Prove` or `Verify` then fails for a presentation that meets
-  every premise of that requirement.
+  The completeness argument above has no review, so its steps are assumed
+  (#mreq("VCQ-MTH-6")). Two of its premises lie outside those that #mreq("VCQ-STM-2")
+  admits. On `gcp-confidential-space`, T1 assumes that the audience policy keeps its pair
+  until the last send of `Run` (#rref("TEE-27")): a pair that the holder service withdraws
+  after the admission makes the first later check of the pair fail, which is step 1 of
+  `Evaluate`, step 1 of `Prove` or step 2 of `Run`, and Create raises
+  `PROOF_CREATION_ERROR`, although every other premise holds. And the closed list of
+  #mreq("VCQ-ANS-6") applies here to the one evaluation by the procedure of #rref("TEE-5"),
+  so `Evaluate` and the enclave program refuse a result whose evaluation by that procedure
+  meets a case of #zreq("ZKVM-7"), such as its work budget, while another evaluation that
+  gives the same result meets none.
 
-  Three rules of #cite("ZKSPARQL-ANSWERS") are in conflict with this method, and each
-  entry proposes a change to that document.
+  For a result that a direct call of `Prove` supplies, step 2 decides whether an evaluation
+  of the query gives that result and whether every evaluation meets a case of the closed
+  list. This document states no procedure for either decision where SPARQL permits several
+  answers, and the procedure of #rref("TEE-5") gives one of them. Two calls with
+  `maxResultSize` 2 and `limits.resultRows` 1 show what the decisions settle:
+  `SELECT ?x WHERE { VALUES ?x { <urn:a> } }` with a statement that holds two copies of
+  `<urn:a>`, which no evaluation gives\; and the `REDUCED` query of Issue 2, under a
+  procedure that keeps both copies of `<urn:a>`, with a statement that holds `<urn:b>`
+  alone, which no evaluation gives while one with a single copy of `<urn:a>` meets no case.
+  Both calls fail under #mreq("VCQ-ANS-6") (Issue 2). zkVM Issue 13 records the same decision problem for
+  steps 2 and 3 of its `Prove`. The related vectors of its Appendix A
+  (#zsec("sec-zkvm-vectors")) are the impossible duplicate and the date cases of its direct
+  `Prove` calls.
 
-  - Step 8 of #msec("sec-alg-create") has no error for a failed evaluation of the method,
-    and Table 8 there names step 12 alone for `PROOF_CREATION_ERROR`, which `Evaluate`
-    raises in step 8. Proposed: a branch of step 8 that raises that error when the
-    evaluation of the method fails, before `decide`, and step 8 in the row of the type.
-    The refusal, the result-size error and the commitment error of steps 8 and 9 stay as
-    they are.
-  - The retry rule of #msec("sec-error-types") lets the same input succeed after two error
-    types alone. A run that passes the prover's bound, and a call of `Attest` that fails,
-    end in `PROOF_CREATION_ERROR` at a prover that can be reached, and a new run of Create
-    with the same request and choices can succeed while the request is valid. Proposed:
-    the rule covers a transient failure of proof generation, with the error type of step
-    12 unchanged.
-  - A document dated ahead of the accepted interval ends in `METHOD_PROOF_ERROR` and can
-    pass a later run of `Verify` on the same input, which the retry rule excludes, and so
-    can a token that fails R1 or R2 once a component obtains a new key set, even at a
-    fixed clock. An expired document fails at every later run, as the rule states\; a new
-    run of Create replaces it with a new document. Proposed: the rule covers a failure
-    that depends on the time of method verification or on the local verification state
-    of the verifier component, such as its pinned key set (#rref("TEE-31")).
+  The premises on the evidence are assumed as well. T1 and T2 take the platform to produce
+  documents within the profile of N1 to N4 and of the conditions of `Chain` that are
+  independent of time: a genuine document outside it, such as one with a critical
+  extension that C5 refuses in a certificate of its path, fails at both parties, and so
+  does on `gcp-confidential-space` a genuine token outside W1 to W4 or K8, with an image
+  digest in another form, or of a production image that has left stable support. For T3
+  to T5, a request within its validity window can outlive `maxAge` in tested age, a
+  certificate of the path, the `exp` of a token or the presence of its signing key in a
+  JWKS, a clock can read outside the bounds of T3 or T4, and the pinned key sets of the two
+  parties can differ (Issue 10). A run past the prover's bound and a failed call of
+  `Attest` end in `PROOF_CREATION_ERROR`, and under the retry rule of
+  #msec("sec-error-types") a new run of Create with the same request bytes can succeed
+  while the request is valid.
 
-  The issue closes when #cite("ZKSPARQL-ANSWERS") admits premises of a method on the
-  availability, the format, the clocks, the age and the validity of its evidence and on
-  the holder's policy and approval for that evidence, adopts
-  the three changes, and the argument has a review.
+  The issue closes when the argument has a review, either #mreq("VCQ-STM-2") admits the
+  two premises above or this method no longer needs them, and one procedure for the two
+  decisions of step 2 of `Prove`, shared with the rule for a supplied result that closes
+  zkVM Issue 13, has vectors for queries with several answers.
+]
+
+#issue(13)[
+  Error precedence. On `gcp-confidential-space`, step 1 of `Prove` repeats the audience
+  check of `Supports` (step 12) before step 2 tests the supplied result, and only case 2 of
+  #zreq("ZKVM-7") comes before that check. Where the audience policy withdraws the pair of
+  `domain` and `parameters.audience` before a direct call whose result #mreq("VCQ-ANS-6")
+  requires `Prove` to refuse, step 1 therefore fails in place of that refusal. The vector is a direct
+  call for `SELECT ?x WHERE { VALUES ?x { <urn:a> <urn:b> } }` with `maxResultSize` 2 and
+  `limits.resultRows` 1 whose statement holds one `<urn:c>`, with an authenticated
+  delivery that passed admission, valid ordered credentials and a valid release approval,
+  and with the pair withdrawn just before the call: every evaluation exceeds `resultRows`,
+  and `Prove` fails in step 1. In both outcomes no argument is sent, `Run` is not called
+  and no method proof is returned. The options are to keep the failure of step 1, or to
+  record the withdrawal in step 1, complete the refusal tests of steps 1 and 2, and fail on
+  the withdrawal only where neither refuses. The choice of one, with this vector and the
+  withdrawal vector for an otherwise provable result in Issue 2, closes this issue.
 ]
 
 Issuer attribution is as #zsec("sec-zkvm-soundness") describes it for listed keys: a
@@ -1920,77 +2288,122 @@ the keys of that issuer alone (Issue 4).
 
 == Binding, freshness and possession <sec-tee-binding>
 
-Binding (#mreq("VCQ-STM-4")) has three links. The expected journal fixes every field of
-the statement (Table 8). The statement digest fixes the journal, by the collision
-resistance of SHA-256. The signature of the document covers the user data, by A2.
+*Binding.* Take one method proof that two calls of `Verify` accept, each
+with its own `request`, `entry` and statement, as #mreq("VCQ-STM-4")
+requires. The two parsers accept disjoint byte strings: a method proof
+of `aws-nitro` begins with the byte of a CBOR array or of the tag number
+18, and one of `gcp-confidential-space` with a base64url character. Both
+entries thus name one platform, `Parse` gives one document, and
+`UserData` and `Nonce` read its authenticated fields, so the bytes give
+one pair of values. Step 9 of each call compares the second value with
+the nonce of its guest request, which is the $h$ of its request
+(@sec-tee-shared), so the two requests have one request digest and,
+short of a SHA-256 collision, the same canonical N-Quads. These
+determine the one entry of the request for this method
+(#mreq("VCQ-REQ-14")), with its `verificationKey` and its `parameters`,
+whose lexical form is their JCS serialization (#mreq("VCQ-DOC-12")), and
+the resolved policy, which Resolve Issuer Policy (#msec("sec-alg-policy"))
+forms under listed keys from the request alone, with the profiles of
+every trust requirement that lists each key. Step 3 of `Verify` then
+gives the two statements the same `request`, `entry`, `policy`,
+`signatureMode`, `resultKind` and `revealedRecords`. Step 8 of each call
+compares the first value with $D(J)$ for the expected journal $J$ of its
+statement, so the two expected journals have one statement digest and,
+short of a SHA-256 collision, are equal\; the journal fixes the remaining
+fields, as Table 8 states (_assumed_, Issue 5). No origin of the
+document enters this argument\; A1 gives the origin in
+@sec-tee-soundness. The word
+encoding and framed digest inputs have the injectivity argument of
+#zsec("sec-zkvm-binding"). In particular, for fixed request and entry,
+decoding a result encoding gives back its normal form byte for byte
+(#zreq("ZKVM-32")). Equal encodings of two accepted results therefore
+give equal canonical results (#mreq("VCQ-MTH-10")).
 
+*Commitment binding.* The journal carries $k$ (Table 8). Two openings
+with one $k$ give, short of a SHA-256 collision, equal inputs of
+#zreq("ZKVM-22"): its tag, the policy digest, the salt, the number of
+credentials and, in the order of $C$, the document hash and the
+configuration hash of each credential. These fix, under the same
+assumption, the authorization table as a set, the mode, the suite
+string and the limits text through the policy digest, and the canonical
+N-Quads of each credential graph and proof configuration through their
+hashes (#zsec("sec-zkvm-suite-registry")). The issuer signature bytes
+and the original JSON spellings of the credentials are outside $k$
+(_assumed_, Issue 5).
+
+#block(breakable: false)[
 #table(
-  columns: (1.1fr, 4.4fr),
-  table.header[Field of the statement][Bound by],
-  [`request`], [The nonce $h$ inside the guest request digest of $J$, and again as the
-    document nonce\; the query text is also a direct input of that digest.],
-  [`entry`], [The measurement, which `Verify` compares with `verificationKey`\; the suite's
-    string and the limits text inside the policy digest of $J$. `platform` decides which
-    documents `Parse` and `Chain` accept, `maxAge` which ages, and `audience` which tokens
-    K2 accepts. A request has one entry
-    of this method (#mreq("VCQ-REQ-14")), which comes from the stored request
-    (#mreq("VCQ-STM-5")), so $h$ fixes all of it.],
-  [`policy`], [The rows inside the policy digest, which are the entries of `x.policy` that
-    the authorization table selects\; $h$ binds the other entries.],
-  [`inputCommitment`], [The dataset commitment member of $J$.],
-  [`result`], [The result member of $J$, for a result in normal form.],
-  [`signatureMode`], [Constant: hidden. The policy digest of $J$ is that of hidden mode.],
-  [`revealedRecords`], [Constant: empty. $J$ lists no signed message.],
-  [`resultKind`], [Constant: exact answer.],
+  columns: (30%, 70%),
+  table.header([*Field*], [*What fixes the value*]),
+  [`request`], [Step 9 of `Verify` compares the document nonce with $h$, so one method proof gives one $h$ and, short of a collision, one request as canonical N-Quads. Step 3 of `Verify` requires the digest $h$. $h$ also enters the guest request digest, and the query text enters that digest directly.],
+  [`entry`], [The request that $h$ fixes has one entry for this method, with its key and its `parameters` in JCS form, and step 3 of `Verify` requires that entry (#mreq("VCQ-REQ-14"), #mreq("VCQ-DOC-12"), #mreq("VCQ-STM-5")). The measurement fixes the approved program. The suite string and limits also enter the policy digest. `platform` selects `Parse` and `Chain`, `maxAge` sets the age test and `audience` sets K2. The program and recomputation use SHA-256.],
+  [`policy`], [Step 3 of `Verify` requires the resolved policy of the request, which the request that $h$ fixes determines, the profiles of each listed key included. The policy digest of the journal also includes the selected rows in sorted order.],
+  [`inputCommitment`], [The journal commitment member, also checked against any agreed value.],
+  [`result`], [The journal result member for the canonical result in normal form.],
+  [`signatureMode`], [Step 3 of `Verify` requires hidden mode.],
+  [`revealedRecords`], [Step 3 of `Verify` requires the empty sequence.],
+  [`resultKind`], [Step 3 of `Verify` requires the value of `ResultKind`, exact answer.],
 )
 
-Table 8: how the expected journal binds each field of the statement (#mreq("VCQ-STM-4"),
-#mreq("VCQ-STM-6")).
+Table 8: the binding of the statement fields (#mreq("VCQ-STM-4")).
+]
 
-Two statements that `Verify` accepts with one document have one user data, hence one
-journal or a SHA-256 collision, and two statements with one journal agree in every field
-of Table 8 by the argument of #zsec("sec-zkvm-binding"). For `result` that argument is the
-round trip of #zreq("ZKVM-32"): `DecodeResult` inverts `EncodeResult` on normal forms, and
-`Verify` fails for a result outside normal form, which gives the injectivity on accepted
-results that #mreq("VCQ-MTH-10") requires. Assurance: for the encodings, assumed
-(Issue 5)\; for the signature link, assumed (Issue 1). The signature covers the
-authenticated fields. The tag number 18 lies outside them, so one statement has several
-method proofs (@sec-tee-proof): the binding runs from the method proof to the statement
-and leaves the converse open.
+Credential reuse mode is fixed to `vcq:freshProof` by
+#msec("sec-reuse") and #mreq("VCQ-PRE-11"). It is outside the statement.
+The request digest covers the request's `reuseMode` list when present.
 
-Freshness has two sources. The challenge of the request, whose single use is a duty of the
-verifier service (#msec("sec-sec-replay")), bounds the number of acceptances. The time of
-the document bounds its age by the interval of step 6 of `Verify`, on A5 and on the
-clocks of @sec-tee-verify, whatever the validity window of the request.
+This argument runs from a given proof to its statement. For example, the
+optional Nitro tag 18 lies outside the authenticated fields, so adding it
+can give another proof of the same statement.
 
-Possession. Take a presentation that Verify Answer Presentation accepts for the stored
+*Freshness.* The challenge store limits the number of acceptances. The
+tested age limits the time since issuance. The request window separately
+limits when the verifier can accept (#msec("sec-sec-replay")). The store
+assumption is discussed in Issue 9.
+
+*Possession.* Take a presentation that Verify Answer Presentation accepts for the stored
 request. Steps 2 to 5 of the soundness argument, with their exceptions, give a guest input
-that has the guest request of the statement and holds a witness for it, credentials and a
-salt for which G1 to G12 hold: the measured software of the approved image processed that
-witness. The document nonce is $h$, so the call of `Attest` came after the request
-existed, short of a guess of $h$. The time of the document dates its creation. The receipt
-of the credentials has no date in the authenticated fields, and #rref("TEE-14") sets no
-time between receipt, evaluation and the call of `Attest`, so the claim has no bound on
-when the program received the credentials or last held them. The party that sent the
-guest input is unnamed in the document, and the document passes `Verify` for anyone who
-presents it, so the method leaves holder identity to `holderBinding` of
-#cite("ZKSPARQL-ANSWERS"), which this version of the method lacks (`Supports`, step 1).
+whose guest request equals that of the statement up to the order of its authorization rows
+and that holds a witness for it, credentials and a salt for which G1 to G12 hold. The
+document nonce is $h$, so once $h$ was available, barring a guess of $h$, the measured
+software of the approved image obtained evidence for a computation on that witness. The
+time of the document dates its creation. The receipt of the credentials has no date in the
+authenticated fields, and #rref("TEE-14") sets no time between receipt, evaluation and the
+call of `Attest`, so the evidence sets no time for the receipt of the credentials or for
+their last possession. The document authenticates no party in the role of presenter and
+passes `Verify` for anyone who presents it, although platform metadata in it, such as a
+project or account claim, can identify a party (@sec-tee-learns). The method leaves holder
+identity to `holderBinding` of #cite("ZKSPARQL-ANSWERS"), which this version of the method
+lacks (`Supports`, step 1).
 
 == Resource exhaustion <sec-tee-limits>
 
-A verifier component tests the length of a method proof before it parses a byte (`Verify`
-step 1), and computes the expected journal before it parses, at a cost that the request,
-the capacities and the two limits of `EncodeResult` bound. On `aws-nitro`, Table 6
-bounds every part of a parsed document: 32 PCRs of at most 64 bytes, 8 certificates of the chain and one of the
-signer, each of at most 1024 bytes, and three fields of at most 1024 bytes. `Chain`
-therefore parses at most 9 certificates and runs two path validations over at most 7
-candidate intermediate certificates and one signature verification. On
-`gcp-confidential-space` a token has at most 16384 bytes, `Chain` selects one key by its
-`kid` and runs one RSA verification under a modulus of at most 8192 bits, and no step of
-`Verify` opens a connection. A component bounds the size of the discovery document and of
-the JWKS when it obtains them, which is outside `Verify`. A prover bounds a run
-by the capacities, by the evaluation limits and by a bound of its own, and tests the size
-of the guest input before it calls `Run`.
+`Verify` limits length before parsing. It forms the expected journal
+before `Parse`, so even malformed evidence can incur work on the
+statement. Check Result (#msec("sec-alg-result")) applies the bounds of
+the verifier service and of the request to the result. The round trip
+with which step 4 of `Verify` forms the expected journal is bounded by
+`canonHashCalls` and `canonPermutationSteps` of #zreq("ZKVM-12"), in the
+encoding of a SELECT result and in the decoding of a CONSTRUCT result.
+The enclave program applies all eight evaluation limits. The test of
+the result limits runs in step 5 of `Evaluate`, at the holder service
+and in the enclave program, and `Verify` omits it.
+
+- Nitro admits up to 32 PCRs of at most 64 bytes, three optional fields
+  of at most 1024 bytes each, and eight bundle certificates plus one signer
+  certificate of at most 1024 bytes each. The verifier parses at most nine
+  certificates. It validates a path at two times with at most seven
+  intermediate candidates, then checks one document signature.
+- Confidential Space uses one local key lookup and one RSA verification
+  with a modulus of at most 8192 bits. Components can bound discovery
+  document and JWKS sizes before parsing during retrieval, outside
+  `Verify`.
+- The prover checks the guest-input size before `Run` and applies its
+  run bound to each of at most two calls.
+
+The scope of conformance testing for these limits is given in
+@sec-tee-vectors. Common work accounting is open in Issue 1 of
+#cite("ZKSPARQL-ZKVM") (#zsec("sec-zkvm-queries")), which Issue 4 carries.
 
 == Key and image handling <sec-tee-keys>
 
@@ -2005,13 +2418,14 @@ of the file alone keeps PCR0, and documents of the old file still pass that step
 pinned root is configuration of the verifier component, checked against its published
 digest (#rref("TEE-18")). The copy of the root that a document carries in `cabundle` is
 compared with the pinned root (C1) and tested as an authority (C3). On
-`gcp-confidential-space` every change of the image manifest changes the image digest, and
-so does every change of the configuration or of a layer, whose digests the manifest names,
-the launch policy included\; a replaced image takes a new entry. A change outside them,
+`gcp-confidential-space` a change of the image manifest changes the image digest, and so
+does a change of the configuration or of a layer, the launch policy included, short of a
+SHA-256 collision at either of the two levels of hashing of #rref("TEE-7") and where every
+descriptor names a SHA-256 digest (#rref("TEE-29"))\; a replaced image takes a new entry. A change outside them,
 such as a new tag of the image in a registry, keeps the digest. The pinned key set has no
 published digest: a component relies on the HTTPS origins of #rref("TEE-26") each time it
 obtains a JWKS. A stale copy can lack a new key and retain an old one. #rref("TEE-26")
-governs which copy the component can use, and `Verify` applies R1, R2 and the time
+governs which copy the component can use, and `Verify` applies R0 to R2 and the time
 checks.
 
 == Cryptographic agility and lifetime <sec-tee-agility>
@@ -2025,155 +2439,126 @@ registered row and takes a new platform identifier. `Chain` reads no revocation 
 stops listing the platform. On `gcp-confidential-space` the row names the token issuer
 and the way to its JWKS, so a replacement of keys by the token issuer leaves the row as it
 is, and a component follows it by obtaining the JWKS again\; a change of the token issuer,
-of the signature algorithm or of the token claims of K1 to K8 is a change to the row. An
-attestation document proves nothing after its tested age passes `maxAge`, so a
-verifier that relies on a method proof later records when it verified it and with which
-result. When an assumption of Table 9 on which soundness rests fails, a document that is
-first verified afterwards is no evidence. When a hiding assumption fails, recorded
-presentations reveal more, and what they proved stands.
+of the signature algorithm or of the token claims of K1 to K8 is a change to the row.
+`Verify` rejects a document once its tested age passes `maxAge`, so a verifier that relies
+on a method proof later records when it verified it and with which result\; a new
+acceptance after that time is a different event from that record. When an assumption of
+Table 9 on which soundness rests fails, the guarantees that depend on it fail for a
+document first verified afterwards. A record of an earlier verification keeps its
+conclusion only where the premises of that conclusion held for the run it concerns\; the
+failure of an isolation assumption that the run shared can remove that confidence as well.
+When a hiding assumption fails, recorded presentations can reveal more: a secret salt that
+becomes known, for example, undoes the hiding of its commitment and leaves the signature
+checks of an earlier verification intact.
 
 == Security against classical and quantum adversaries <sec-tee-pq>
 
-The classical and the quantum adversary are those of #msec("sec-adversaries"). The four
-registered configurations pair each of the two platforms with each of the two credential
-suites. The rows under a platform hold for its two configurations, which differ in the
-row on issuer authenticity alone. Soundness of an answer
-needs the rows on unforgeability, on the integrity of the run, on issuer authenticity and
-on binding, and on `gcp-confidential-space` also the row on the authenticity of the pinned
-key set. #emph[Assumed] is the assurance word of #mreq("VCQ-MTH-6"): the cell rests on
-the named assumption, no analysis covers the platform or the parameters in use, and the
-cell names the issue that records it. #emph[Fails] marks a property that the adversary
-breaks.
+Table 9 uses the classical and quantum adversaries of
+#msec("sec-adversaries"). The quantum adversary can retain today's
+presentations for later analysis. #dfn[Unforgeability] here means that a
+party able to obtain signatures on messages of its choice still cannot
+produce a valid signature on a new message. The failures marked Shor rest on the _proved_ quantum algorithms for
+factoring and discrete logarithms #cite("SHOR"). They permit recovery of
+the signing key for RSA and elliptic curves. BHT denotes the collision
+search of #cite("BHT"), and Grover the search of #cite("GROVER"). They
+reduce the margins for collision resistance and for hiding with a secret
+high-entropy salt, respectively.
+
+In Table 9 each panel fixes
+the platform and SHA-256. The Ed25519 columns use `eddsa-rdfc-2022`
+and the P-256 columns use `ecdsa-rdfc-2019`. An _Assumed_ cell means
+the property holds under the basis in the first column, with the open
+Issue indicated in parentheses. _Fails_ refers to the cited attack.
+_Tested_ covers only the stated conformance test. The conclusions about
+launch mode concern reporting by the platform. Authenticating that report
+also needs attestation unforgeability.
 
 #[
 #set text(size: 8.5pt)
+#set table(inset: 3.5pt)
 #table(
-  columns: (2.2fr, 2.4fr, 2.4fr),
-  table.header[Property, and what it rests on][Classical adversary][Quantum adversary],
-  table.cell(colspan: 3)[#strong[Platform: `aws-nitro`]],
-  [Unforgeability of the authenticated fields of an attestation document (A1, A2, A5):
-    unforgeability of ECDSA over P-384 for every key of the chain, and the secrecy of the
-    vendor's private keys], [Assumed (Issue 1).], [Fails: #cite("SHOR") computes the
-    private key of every certificate of the chain from its public key.],
-  [Debug indicator (A3): the platform reports PCRs of zero bytes for every enclave in
-    debug mode], [Assumed (Issue 1), on the vendor's description of debug mode.], [As for
-    the classical adversary: the property uses no computational assumption.],
-  [Published trust anchor (A4): the vendor's publication of the root certificate and its
-    digest, and verification without interaction and without a secret], [Tested for the
-    comparison of the embedded root with the published digest (@sec-tee-vectors). Assumed
-    (Issue 1) for the publication and for verification without interaction.], [As for the
-    classical adversary. The signatures below the root fail with the first row.],
-  [Integrity of the run, and confidentiality of the memory of the enclave towards the
-    parent instance and the other tenants of the machine: the isolation of the enclave by
-    hardware and hypervisor], [Assumed (Issue 1), side channels included in the
-    assumption.], [Assumed on the same ground (Issue 1): the isolation argument uses no
-    computational assumption.],
-  [Confidentiality of the guest input on the local channel and in the parent instance: the
-    parent instance handles the input in the clear, so the property rests on the holder's
-    operation or control of the parent instance and its control of the channel
-    (#rref("TEE-20"))], [Assumed (Issue 7) for a deployment that meets #rref("TEE-20").
-    Outside #rref("TEE-20") confidentiality is not assured, and whoever controls the
-    parent instance reads the input in the clear (Issue 3).], [As for the classical
-    adversary where the channel uses no cryptography.],
-  table.cell(colspan: 3)[#strong[Platform: `gcp-confidential-space`]],
-  [Unforgeability of the authenticated fields of an attestation token (A1, A2, A5):
-    unforgeability of RS256 for every key of the pinned key set, the secrecy of Google's
-    private keys, the checks that the attestation service makes before it signs on the
-    evidence of the hardware model (@sec-tee-gcp), the report producers of that model, of
-    which those of AMD SEV-ES are assumed, and the hypervisor, the virtual TPM and the
-    guest firmware of Google, which this method trusts on every model],
-    [Assumed (Issue 1).], [Fails: #cite("SHOR") computes the private key of every key of
-    the set from its public key.],
-  [Authenticity of the pinned key set: the validation of the server certificate chains
-    and server identities of the two HTTPS origins from which a component obtained the
-    discovery document and the JWKS (#rref("TEE-26")), the integrity of the copy while the
-    component holds it, and the trust in each of its keys for as long as the component
-    uses it], [Assumed (Issue 1), on the certification authorities that the
-    component accepts.], [Fails for a JWKS that a component obtains while the adversary
-    acts, where those certificates carry RSA or elliptic-curve signatures
-    #cite("SHOR").],
-  [Debug indicator (A3): the attestation service states `dbgstat` and
-    `support_attributes` truly for the Confidential Space image that the machine runs],
-    [Assumed (Issue 1), on Google's description of the two token claims #cite("GCP-CS").],
-    [The reporting by the service holds as for the classical adversary. Once the first row
-    fails, a verifier can no longer authenticate the report: a forged token can state both
-    token claims.],
-  [Published trust anchor (A4): Google's publication of the JWKS at the `jwks_uri` of the
-    discovery document, and verification against a held copy without interaction and
-    without a secret], [Assumed (Issue 1). Fixture tests cover the selection of
-    keys from a JWKS and a token of a key outside the set (@sec-tee-vectors).], [As for
-    the classical adversary. The signatures under the keys fail with the first row.],
-  [Integrity of the run, and confidentiality of the memory of the workload towards the
-    party that operates the Confidential VM and the other tenants of the machine: the
-    isolation of the Confidential VM by the processor under the hardware model of K6,
-    together with the hypervisor, the virtual TPM and the guest firmware of Google\; and a
-    production Confidential Space image, with its launcher, that opens the workload to no
-    party. Under AMD SEV and AMD SEV-ES the processor encrypts the memory without
-    protecting its integrity against the hypervisor (@sec-tee-gcp).], [Assumed (Issue 1),
-    side channels included in the assumption. An entry admits the three hardware models
-    (K6), so the cell holds at the level of AMD SEV, where the integrity of the run rests
-    on the hypervisor of Google.], [Assumed on the same ground (Issue 1).],
-  [Confidentiality of the guest input on the local channel: the prover chooses the form of
-    the channel, and no attestation token of this method ties a key of it to the workload,
-    so the property rests on the holder's operation or control of the Confidential VM and
-    its control of the channel at the layer of its endpoints and of its security
-    (#rref("TEE-20"))], [Assumed (Issue 7) for a deployment that meets #rref("TEE-20"), in
-    which the networks between the endpoints carry the input under the protection that
-    the holder service controls. Outside #rref("TEE-20") this method assures no confidentiality:
-    a party that operates the Confidential VM, or that reads the channel, can read the
-    input where it receives the plaintext or controls an endpoint at which the channel is
-    decrypted (Issue 3).], [As for the classical
-    adversary where the channel uses no cryptography. This document states no property of
-    a cipher that a prover adds to the channel.],
-  table.cell(colspan: 3)[#strong[Credential suite]],
-  [Issuer authenticity (S1): unforgeability of Ed25519 #cite("ED25519-SEC") or of ECDSA
-    over P-256 #cite("VC-DI-ECDSA"), with G6 checked by the enclave program], [Assumed
-    (Issue 1).], [Fails for both registered suites #cite("SHOR").],
-  table.cell(colspan: 3)[#strong[Every configuration]],
-  [Binding of the statement to the authenticated fields of a document: the encodings of
-    @sec-tee-binding and the collision resistance of SHA-256. Binding of the dataset
-    commitment to the canonical documents and proof configurations: the same], [Assumed
-    (Issue 5).], [Assumed (Issue 5), with a lower margin #cite("BHT")\; no bound is
-    derived. The link from the document to its signer fails with the first row.],
-  [Hiding of the credentials from the verifier: the approved enclave program
-    (#rref("TEE-15")), on `gcp-confidential-space` the settings of #rref("TEE-30") and the
-    release test of #rref("TEE-32"), and for the dataset commitment a secret salt drawn as
-    #zreq("ZKVM-28") states, with SHA-256 as a random function], [Assumed (Issue 7) for a
-    salt that the holder draws, and for an agreed salt that its author drew from the same
-    distribution and keeps secret. A party that has an agreed salt, or can guess it,
-    tests candidate credentials.], [As for the classical adversary, with a lower margin
-    #cite("GROVER"), also for a recorded presentation.],
-  [Absence of a link between two presentations of one credential through their dataset
-    commitments, for new secret salts (@sec-tee-link). The result and the fields of the
-    document are disclosed and link as that section states], [Assumed (Issue 8), on the
-    hiding row.], [As for the classical adversary, with the margin of the hiding row.],
-  [Replay resistance, one acceptance per challenge: the binding row, and a challenge store
-    of the verifier service that accepts each challenge once across its instances
-    (#msec("sec-sec-replay"))], [Holds on the two. Assurance for the store: assumed
-    (Issue 9).], [As for the classical adversary, while the binding row holds.],
+  columns: (36%, 16%, 16%, 16%, 16%),
+  table.header(
+    [*Platform `aws-nitro`*], table.cell(colspan: 2)[*Ed25519*], table.cell(colspan: 2)[*P-256*],
+    [*Property and basis*], [*Classical*], [*Quantum*], [*Classical*], [*Quantum*],
+  ),
+  [Attestation, ES384 and AWS key custody (A1, A2, A5)], [Assumed (1)], [Fails, Shor], [Assumed (1)], [Fails, Shor],
+  [Debug reporting, AWS launch rules (A3)], [Assumed (1)], [Assumed (1)], [Assumed (1)], [Assumed (1)],
+  [Public anchor (A4), root digest comparison], [Tested], [Tested comparison], [Tested], [Tested comparison],
+  [Public verification beyond the digest test (A4)], [Assumed (1)], [Assumed (1)], [Assumed (1)], [Assumed (1)],
+  [Run integrity and memory confidentiality, Nitro isolation including side channels], [Assumed (1)], [Assumed (1)], [Assumed (1)], [Assumed (1)],
+  [Witness and guest input under #rref("TEE-20"): `Order`, `Commit` and `Evaluate` on the machine of the holder service, the protected call of `Prove` where the prover runs on another machine than the holder service, a protected network segment to the parent instance where the prover runs elsewhere, and the local socket], [Assumed (7)], [Assumed (7)], [Assumed (7)], [Assumed (7)],
+  [Issuer authenticity, suite signature and G6], [Assumed (1)], [Fails, Shor], [Assumed (1)], [Fails, Shor],
+  [Answer soundness, all steps of @sec-tee-soundness], [Assumed (1, 5)], [Fails, Shor], [Assumed (1, 5)], [Fails, Shor],
+  [Statement binding, one document per method proof, the comparisons of `Verify` steps 8 and 9 and SHA-256 over the journal], [Assumed (5)], [Assumed (5), BHT], [Assumed (5)], [Assumed (5), BHT],
+  [Commitment binding, the framed inputs of #zreq("ZKVM-22") and SHA-256], [Assumed (5)], [Assumed (5), BHT], [Assumed (5)], [Assumed (5), BHT],
+  [Hiding of the credentials from the verifier: the approved enclave program (#rref("TEE-15")) and, for the dataset commitment, a secret salt drawn as #zreq("ZKVM-28") states, with SHA-256 as a random function], [Assumed (7)], [Assumed (7), Grover], [Assumed (7)], [Assumed (7), Grover],
+  [Commitment unlinkability, fresh independent salt], [Assumed (8)], [Assumed (8)], [Assumed (8)], [Assumed (8)],
+  [Replay resistance, one acceptance per challenge: the binding row and a challenge store that accepts each challenge once across its instances (#msec("sec-sec-replay"))], [Holds. Store: Assumed (9)], [Holds while binding holds. Store: Assumed (9)], [Holds. Store: Assumed (9)], [Holds while binding holds. Store: Assumed (9)],
+)
+#table(
+  columns: (36%, 16%, 16%, 16%, 16%),
+  table.header(
+    [*Platform `gcp-confidential-space`*], table.cell(colspan: 2)[*Ed25519*], table.cell(colspan: 2)[*P-256*],
+    [*Property and basis*], [*Classical*], [*Quantum*], [*Classical*], [*Quantum*],
+  ),
+  [Attestation, RS256 and Google key custody (A1, A2, A5)], [Assumed (1)], [Fails, Shor], [Assumed (1)], [Fails, Shor],
+  [Key-set authenticity during retrieval with RSA or elliptic-curve certificates], [Assumed (1, 10)], [Fails, Shor], [Assumed (1, 10)], [Fails, Shor],
+  [Debug and support reporting, trusted launcher (A3)], [Assumed (1)], [Assumed (1)], [Assumed (1)], [Assumed (1)],
+  [Public verification (A4), discovery and key selection], [Assumed (1)], [Assumed (1)], [Assumed (1)], [Assumed (1)],
+  [Run integrity and memory confidentiality, isolation common to K6 models at SEV level], [Assumed (1)], [Assumed (1)], [Assumed (1)], [Assumed (1)],
+  [Witness with `Order`, `Commit` and `Evaluate` on the machine of the holder service and on the protected call of `Prove` where the prover runs on another machine than the holder service, and guest input at controlled endpoints, under #rref("TEE-20"), #rref("TEE-30") and #rref("TEE-32")], [Assumed (7)], [Assumed (7)], [Assumed (7)], [Assumed (7)],
+  [Issuer authenticity, suite signature and G6], [Assumed (1)], [Fails, Shor], [Assumed (1)], [Fails, Shor],
+  [Answer soundness, including key-set authenticity], [Assumed (1, 5)], [Fails, Shor], [Assumed (1, 5)], [Fails, Shor],
+  [Statement binding, one document per method proof, the comparisons of `Verify` steps 8 and 9 and SHA-256 over the journal], [Assumed (5)], [Assumed (5), BHT], [Assumed (5)], [Assumed (5), BHT],
+  [Commitment binding, the framed inputs of #zreq("ZKVM-22") and SHA-256], [Assumed (5)], [Assumed (5), BHT], [Assumed (5)], [Assumed (5), BHT],
+  [Hiding of the credentials from the verifier: the approved enclave program (#rref("TEE-15")), the settings of #rref("TEE-30"), the release test of #rref("TEE-32") and, for the dataset commitment, a secret salt drawn as #zreq("ZKVM-28") states, with SHA-256 as a random function], [Assumed (7)], [Assumed (7), Grover], [Assumed (7)], [Assumed (7), Grover],
+  [Commitment unlinkability, fresh independent salt], [Assumed (8)], [Assumed (8)], [Assumed (8)], [Assumed (8)],
+  [Replay resistance, one acceptance per challenge: the binding row and a challenge store that accepts each challenge once across its instances (#msec("sec-sec-replay"))], [Holds. Store: Assumed (9)], [Holds while binding holds. Store: Assumed (9)], [Holds. Store: Assumed (9)], [Holds while binding holds. Store: Assumed (9)],
 )
 ]
 
-Table 9: the security of the registered configurations against the two adversaries.
+Table 9: security by configuration and adversary.
 
-The method has no configuration that resists a quantum adversary: the attestation
-signature rests on elliptic-curve discrete logarithms on `aws-nitro` and on RSA on
-`gcp-confidential-space`, and both issuer suites rest on elliptic-curve discrete
-logarithms. Such a
-configuration needs a platform whose vendor signs attestation documents with a
-post-quantum signature scheme, and a credential suite with a post-quantum issuer
-signature.
+The issuer rows rely on strict Ed25519 verification #cite("ED25519-SEC")
+#cite("VC-DI-EDDSA") or ECDSA P-256 #cite("VC-DI-ECDSA"). Soundness
+combines issuer authenticity, attestation unforgeability, run integrity
+and binding, plus authenticated keys on Confidential Space. All four
+configurations lose soundness against the quantum adversary. A
+post-quantum version needs both a vendor attestation signature and an
+issuer suite secure against that adversary, with equally protected trust
+anchors.
+
+The reporting and comparison operations themselves are independent of
+the adversary's computing resources. The Google key selection tests use
+fixtures. The quantum retrieval failure concerns keys fetched while that
+adversary acts. The local-channel rows assume the required channel
+properties continue to hold. A party receiving plaintext or controlling
+a decryption endpoint can read the input under either model (Issue 3).
+The Nitro socket uses local access control. Security of a transport
+cipher depends on the transport chosen.
+
+The Grover margin uses the random-oracle model, which treats the hash as a random function
+consistent on repeated inputs. It applies to holder salts and independently
+drawn secret agreed salts of the same distribution, including for recorded
+presentations. A bound for the concrete construction remains open.
 
 #issue(9)[
-  Replay resistance rests on the challenge store, which #cite("ZKSPARQL-ANSWERS") requires
-  of a verifier service (#msec("sec-alg-accept")) and which this method assumes. A
-  conformance test of a verifier service against that section closes the issue for the
+  Replay resistance for a bound request relies on the service's durable,
+  shared challenge store under #mreq("VCQ-ALG-13"). A conformance test of
+  #msec("sec-alg-accept") with competing acceptances across instances and
+  persistence across restarts would establish the tested scope for each
   service.
 ]
 
 = Privacy Considerations <sec-tee-privacy>
 
 This section is non-normative.
+
+In hidden mode the verifier learns the answer about credentials checked
+by the enclave. The attestation also tells the verifier where and under
+which conditions that computation ran. The following disclosures apply
+to both issuer suites on the indicated platform.
 
 == What the verifier learns <sec-tee-learns>
 
@@ -2192,16 +2577,17 @@ holds on both.
   certificate and the vendor's certification authorities between the root and the signer\;
 - `kid`, the identifier of the key of Google that signed the token, with every other
   member of the JOSE header\;
-- the token claims that this method reads (#rref("TEE-23")): the token issuer, the
-  audience, the three times to the second, the names of the software and of the hardware
-  model, the secure boot flag, the debug status, the support attributes, the image digest
-  and the overrides of the launch\;
+- the token claims that W4 reads (#rref("TEE-23")): the token issuer, the audience, the
+  three times to the second, the names of the software and of the hardware model, the
+  secure boot flag, the debug status, the two strings of `eat_nonce`, which carry the
+  statement digest and the request digest, the support attributes, the image digest and
+  the overrides of the launch\;
 - every other token claim, since the verifier receives the claims set whole. Google
   documents token claims that identify the Confidential VM and the Google Cloud project to
   which it belongs, the service accounts of the machine, and the configuration of the
   workload, among it its arguments and the variables of its environment
-  #cite("GCP-CS"), and, where the machine has GPUs attached, the token claim `ueid` of
-  each member of `submods.nvidia_gpu.gpus`, a unique identifier of a device
+  #cite("GCP-CS"), and, where the token reports an attested NVIDIA graphics processing unit (GPU), the token claim
+  `ueid` of each member of `submods.nvidia_gpu.gpus`, a unique identifier of that device
   #cite("GCP-CS")\; a token can carry token claims beyond that documentation. These
   carry whole values, and #rref("TEE-30") keeps the guest input out of them\;
 - the length of the method proof, and whether and when an answer arrives. The time can
@@ -2210,157 +2596,114 @@ holds on both.
 
 == What stays hidden, and on what assumption <sec-tee-hiding>
 
-The method proof is hardware evidence and contains no zero-knowledge proof. What it hides
-follows from what the document is computed from: the statement digest, $h$ and values of
-the platform. The quads of the credentials, the issuer signatures, the number of
-credentials, the row of each credential in the authorization table and the salt stay with
-the holder service, the host and the enclave. This holds under these assumptions (Table
-9): the approved enclave program meets #rref("TEE-15"), the enclave is isolated, the
-holder service operates or controls the host and controls the local channel
-(#rref("TEE-20")), on `gcp-confidential-space` the prover keeps the guest input out of
-the settings of the machine (#rref("TEE-30")) and releases a token only within the
-release approval (#rref("TEE-32")), and the dataset commitment hides its inputs. The exceptions are those
-of #zsec("sec-zkvm-hiding"): the row, when the authorization table has one\; the salt of
-an agreed dataset commitment that the verifier knows\; and, with that salt, whether a
-guessed set of credentials is the committed one. An agreed salt hides as a salt of the
-holder does when it is secret and drawn from the distribution of #zreq("ZKVM-28"): a
-verifier that can guess the salt, such as one of a few known values, tests a guessed set
-of credentials under each guess. The status of a refusal tells the holder service which
-of the two kinds of #rref("TEE-14") applied. The result reveals what the query selects,
-so a verifier who writes the query decides how much it learns
-(#msec("sec-priv-exposed")).
+Subject to the statement and the observations above, the protected values
+are the credential quads, signatures, credential count, each credential's
+authorization row and the salt (#mreq("VCQ-MOD-1")). The basis is
+isolation and control of outputs under #rref("TEE-15"), the protection
+under #rref("TEE-20") of the call of `Prove` where the prover runs on
+another machine than the holder service and of the local channel, with
+`Order`, `Commit` and `Evaluate` on the machine of the holder service, plus
+#rref("TEE-30") and #rref("TEE-32") on Confidential Space, and
+commitment hiding in Table 9. This is an _assumed_
+confidentiality property of the platform and program, and it holds only
+against parties without an opening of the commitment. A full-disclosure
+presentation with the same commitment gives its recipient that opening
+(@sec-tee-shared). A cryptographic
+#dfn[zero-knowledge proof] would provide a simulation guarantee for
+the verifier's observations given the public inputs alone. The assurance
+here rests on the platform's handling of the witness.
+
+The query determines how much the result reveals. With one authorization
+row the verifier already knows the only possible issuer key. An agreed salt hides as a salt of the holder does when it is secret and
+drawn from the distribution of #zreq("ZKVM-28"): a verifier that can guess
+the salt, such as one of a few known values, tests a guessed set of
+credentials under each guess (#zsec("sec-zkvm-hiding")). The holder service learns
+which kind of refusal the program returned.
 
 #issue(7)[
-  The hiding claims are assumed. No audit covers an enclave program against
-  #rref("TEE-15"), no published analysis covers the isolation of an enclave, side channels
-  included, and the hiding of the dataset commitment treats SHA-256 as a random function
-  without an analysis of the commitment. For an agreed salt the claim has a further
-  premise, a secret salt of the distribution of #zreq("ZKVM-28"), of which the method
-  tests the length and the presence of a nonzero byte alone. An audit of the measured
-  software of an approved image, an independent evaluation of the platform and a reviewed
-  argument for the commitment, with a rule for the generation of an agreed salt, close
-  this issue.
+  Hiding needs an audit of program outputs and release controls, analysis
+  of isolation including side channels, and a reviewed commitment-hiding
+  argument. For an agreed salt the claim has a further premise, a secret
+  salt of the distribution of #zreq("ZKVM-28"), of which the method tests
+  the length and the presence of a nonzero byte alone. A rule for generating and protecting agreed salts is needed
+  to extend that argument to agreed inputs generally.
 ]
 
 == Linkability <sec-tee-link>
 
-On `aws-nitro` the fields of the document recur at six levels, whatever the salt.
+A repeated result or agreed commitment can link presentations
+(#msec("sec-priv-correlation")). The unlinkability assumption in Table 9
+concerns only commitments with fresh independent secret salts. The
+following links can persist across salt changes.
 
-- The enclave. `module_id` recurs across the presentations that one enclave produces. The
-  signer certificate recurs across those that fall within the time for which the platform
-  uses one certificate.
-- The parent instance. The part of `module_id` that is the instance ID, and PCR4, recur
-  across the presentations of every enclave of one parent instance, a new enclave
-  included.
-- The role. PCR3 recurs across the parent instances that have one IAM role.
-- The signer of the image. PCR8 recurs across the image files that one certificate signed,
-  whatever software they hold.
-- The image file. PCR6, where a document reports it, recurs across the enclaves of files
-  that agree in the bytes which it covers, and tells apart two files with one PCR0 whose
-  covered bytes differ, as in their metadata.
-- The image. PCR0, PCR1 and PCR2 recur for every holder that uses the approved image.
+- Nitro evidence can recur at six levels. The module identifier and
+  signer certificate link an enclave, the identifier and PCR4 a parent
+  instance, PCR3 an IAM role, PCR8 an image signer, PCR6 where supplied
+  an image file, and PCR0 the measured image. These fields identify
+  infrastructure. An association with the holder can come from an
+  account or other information.
+- Confidential Space tokens can link a machine, project, service account,
+  workload configuration, workload image, combination of Confidential
+  Space support status and hardware model, GPU device where reported,
+  audience, or token signing key. VM, project or account identifiers can
+  name the holder. The operator selects the project, accounts and image.
+  The image author supplies the configuration. A repeated `kid` can
+  also be common to many unrelated workloads.
 
-On `gcp-confidential-space` the signed fields of a token, in its JOSE header and its
-claims set, recur at nine levels, whatever the salt. Google signs each of them.
-
-- The machine. Token claims that identify a Confidential VM recur across the
-  presentations that the workload of one machine produces.
-- The project. Token claims that identify a Google Cloud project recur across the
-  machines of one project.
-- The service account. Token claims that name a service account of the machine recur
-  across the machines that use it, a new machine and another project included.
-- The configuration. Token claims of the arguments and the environment of the workload and
-  of the settings of the machine recur across the machines that start with them\; one
-  project can run several configurations.
-- The workload image. The image digest recurs for every holder that uses the approved
-  image.
-- The Confidential Space image. The name of the software and the support attributes recur
-  across the machines whose Confidential Space image has one support status, and the
-  support attributes change with that status while the image digest stays. The name of
-  the hardware model recurs across the machines of one model.
-- The device. Where a token carries the `ueid` of a GPU, it recurs across the
-  presentations made with that device, a new Confidential VM included, and across the
-  holders that use the device.
-- The audience. The audience recurs across the presentations whose tokens name it. A
-  verifier can propose different audiences, and the audience policy of the holder service
-  decides which it permits.
-- The signing key. `kid` names a key within one key set (#cite("RFC7517"), section 4.5).
-  It recurs across the tokens that the token issuer signs with the key that it names,
-  whoever the holder is, and one identifier in two key sets can name two keys
-  (#rref("TEE-31")).
-
-No field of an `aws-nitro` document names the holder. A token names the holder as far as
-one of its token claims does, which the identifier of a machine, of a project, of a service
-account or of a configuration can do. A holder is told apart from others as far as an
-enclave, a host, a role, a signing certificate, a project, a service account or a
-configuration is its own. Under an agreed dataset
-commitment the commitment recurs as well. Verifiers who compare such values, or results
-that identify a person, correlate the holder (#msec("sec-priv-correlation")). For two
-presentations of one credential with new secret salts (#zreq("ZKVM-28")), the claim of
-this method is confined to the dataset commitments: they carry no link that depends on
-the credential, on the hiding row of Table 9. The results and the fields above are
-disclosed and link the presentations as stated.
-
-On `gcp-confidential-space` Google observes the issuance of each token. At the request of
-the launcher it receives the audience and the two strings of `nonces`, observes the
-context of the workload that the token claims state and assigns `iat`. The operator of
-the Confidential VM selects its project, its service accounts and the workload image, and
-the author of the image supplies the configuration of the image. The two strings are the digits
-of $D(J)$ and of $h$, so Google can match the issuance to a presentation whose statement or
-request it sees, and to the other tokens of the same guest input, such as the second
-answer of step 8 of `Prove`, which carry the same strings\; it receives no credential and
-no salt. The retrieval of the discovery document and of the JWKS (#rref("TEE-26")) is a
-separate exchange: it sends a request for each document and shows the operators of the
-two HTTPS origins the network address of the component and the time of the retrieval. It
-carries no value of a presentation\; where a component retrieves a key set at the time at
-which it verifies, that time can correlate the retrieval with a presentation.
+Google receives the audience and both nonce strings at issuance, observes
+the workload context and assigns `iat`. It can match $D(J)$ and $h$ to a
+presentation it later sees and recognize a repeated request on retry.
+Key retrieval exposes the network address and time of the retrieval to
+the serving origin. Timing can correlate that connection with an exchange.
 
 #issue(8)[
-  The claim on dataset commitments is assumed, on the hiding of the commitment (Issue 7).
-  This document gives no analysis of what the fields of an attestation document reveal in
-  combination, and a platform can add fields, PCRs or token claims. For
-  `gcp-confidential-space` the document names the categories of token claims that Google
-  documents beyond those that it reads, and a token can carry others. A reviewed analysis
-  of each document format against the levels above closes this issue.
+  An analysis of combined links through results, repeated values,
+  platform identifiers and issuance observations is open. Issue 2 of
+  #msec("sec-priv-correlation") records that hidden mode with a new salt
+  does not settle correlation where attestation evidence carries platform
+  identifiers. In that configuration two tokens of this method to
+  different verifiers can carry the same project, machine or service
+  account, which can name the holder. A repeated image digest or root, which many holders share,
+  links infrastructure instead. Closure needs an inventory for each
+  document format, a rule for newly introduced fields, a separation of
+  links to shared infrastructure from links to a holder, and a
+  justification of the evidence that each configuration releases,
+  identifiers across verifiers included, before that configuration
+  enters a claim of conformance to the correlation requirement.
 ]
 
 == The holder's choices <sec-tee-choices>
 
-The holder service shows the holder the result of `Evaluate` and what the document reveals
-before `decide` (#msec("sec-priv-consent")), and `Prove` runs after `decide`. On
-`aws-nitro` a new enclave for each presentation changes the part of `module_id` that is
-particular to the enclave. A new parent instance for each presentation also changes the
-instance ID in `module_id` and PCR4. PCR3 then still links presentations made under one
-IAM role, PCR8 those made with image files of one signing certificate, and PCR0 to PCR2,
-with PCR6 where a document reports it, those made with one image, so new enclaves and new
-parent instances reduce the links and leave those of the role, the signer and the image.
-On `gcp-confidential-space` the holder service tells the holder, before `decide`, that the
-verifier receives the whole token, that the token carries the token claims of
-@sec-tee-learns, among them identifiers of the machine, of the project and of the service
-accounts, the configuration of the workload, where the machine has GPUs the identifier of
-each, and the approved audience, and that it can carry token claims which this document
-does not list. `Prove` returns the token only
-where the release approval covers each of its values (#rref("TEE-32")). A new Confidential VM for
-each presentation changes the token claims of the machine, a Google Cloud project and
-service accounts that have no tie to the holder keep those token claims from naming the
-holder, and presentations made in one project, with one service account or with one
-configuration stay linked through them, and all of them through the image.
+Before `decide`, the holder service shows the result and describes the
+disclosures of the document that @sec-tee-learns lists, along with the
+request details of #mreq("VCQ-ALG-8").
+The holder can weigh those disclosures when choosing an eligible method
+(#msec("sec-method-selection")).
+
+A new Nitro enclave on the same parent instance changes the signer
+certificate and the part of `module_id` that names the enclave\; the
+instance ID in `module_id` and PCR4 still link it to the parent
+instance. A new parent instance changes those as well. Role, image
+signer and image can still recur. On Confidential Space the decision covers the entire token,
+including identifiers, configuration, any reported GPU identifiers, the
+approved audience and possible claims beyond W4. A fresh VM with a project
+and service accounts unlinked to the holder reduces these associations.
 
 #issue(11)[
-  On `gcp-confidential-space` the token that the verifier receives exists only after
-  `decide`, so the holder approves a description of its token claims, and the release
-  test of #rref("TEE-32") confines the token to that approval. A second decision of the
-  holder on the token itself, after it exists, and the place of that decision in Create,
-  consistent with #mreq("VCQ-ALG-1"), are open. A rule for that decision, adopted in this
-  document and in #cite("ZKSPARQL-ANSWERS") where it needs a change there, closes this
-  issue.
+  At `decide` the token has yet to be issued. The release test enforces
+  the decision on the eventual token. Whether to offer a second
+  interactive decision on the actual claims is open. Closure requires
+  a rule for displaying them, obtaining a decision and handling a
+  replacement token if the first expires.
 ]
 
 == The enclave's host and third parties <sec-tee-third>
 
-On `aws-nitro` the parent instance receives the guest input before the enclave does, in
-the clear, so whoever controls the parent instance reads the credentials, the issuer
-signatures and the salt of every call of `Prove`. On `gcp-confidential-space` the guest
+On `aws-nitro` each guest input that the prover sends passes through the parent instance
+before the enclave receives it. Where the parent instance hosts the prover, holds an
+endpoint at which the channel is decrypted, or carries the input unencrypted, whoever
+controls the parent instance reads the credentials, the issuer signatures and the salt of
+each input that `Run` sends\; a `Prove` that fails before `Run` sends none. On `gcp-confidential-space` the guest
 input reaches the workload over a channel whose transport the prover chooses and that no
 attestation token of this method ties to the workload. #rref("TEE-20") therefore has the
 holder service operate or control the host and control the channel at the layer of its
@@ -2374,9 +2717,9 @@ method has a channel that is encrypted to the enclave (Issue 3). Third parties n
 credential are exposed through the result (#msec("sec-priv-third")).
 
 #issue(3)[
-  The method defines no encrypted channel from a holder to an enclave, so
-  #rref("TEE-20") confines it to holder services that operate or control a host and
-  control its channel. A construction that closes this issue is a separate operation before
+  #rref("TEE-20") requires the holder service to operate or control the host and to
+  control the channel. To use the host of another party, the holder needs to bind the key
+  of a channel to the approved enclave. A construction that closes this issue is a separate operation before
   `Prove`, in which an enclave program creates a key pair, attests the public key in a
   document bound to a nonce of the holder, on `aws-nitro` in the field `public_key`, and
   then decrypts a guest input that the holder encrypted to that key. That document belongs
@@ -2386,7 +2729,10 @@ credential are exposed through the result (#msec("sec-priv-third")).
   a token is part of the open work.
 ]
 
-= Appendix A: Test vectors <sec-tee-vectors>
+#counter(heading).update(0)
+#set heading(numbering: "A.", supplement: [Appendix])
+
+= Test vectors <sec-tee-vectors>
 
 This section is non-normative.
 
@@ -2398,16 +2744,73 @@ This section is non-normative.
   `eddsa-rdfc-2022` and P2 for `ecdsa-rdfc-2019`. Each gives, for every operation, the
   inputs, the intermediate byte strings, among them the guest request, the journal and the
   statement digest, and the expected output or error. Each holds, for each platform, an attestation document
-  that an enclave of an approved image produced under the trust anchor of Table 2, with a
-  test clock at which the document verifies, because such a document passes `Verify` for
-  a limited time, and for `gcp-confidential-space` the JWKS under which it verifies. One
+  that an enclave of an approved image produced under the trust anchor of Table 2, as the
+  method proof that its vectors of `Verify` take, with a test clock at which the document
+  verifies, because such a document passes `Verify` for a limited time, and for
+  `gcp-confidential-space` the JWKS under which it verifies and the decision of the
+  component to trust that set (#rref("TEE-31")). On `aws-nitro`, P1 also runs `Prove` in
+  two enclaves started from one approved image on one parent instance: the two documents
+  differ in `module_id` and in the signer certificate, and both pass `Verify`. One
   negative vector is planned per failing step of `Verify`, per
-  condition N1 to N4, C1 to C6, W1 to W4, R1, R2 and K1 to K8, per case of #zreq("ZKVM-7"), per limit of Table 6, and
-  for a call of `Attest` that fails in `Prove`. One covers an evaluation that fails in
-  `Evaluate`, with no call of `Run`. On `gcp-confidential-space`, ten cover the
-  audiences: one that the audience policy refuses at the admission of the entry\; one
-  whose pair the policy withdraws before the first send of `Run`, and one whose pair it
-  withdraws between the two calls of `Run`\; equal approved and entry audiences, none of
+  condition N1 to N4, C1 to C6, W1 to W4, R0 to R2 and K1 to K8, per case of #zreq("ZKVM-7"), per limit of Table 6, and
+  for a call of `Attest` that fails in `Prove` after the evaluation in the enclave program
+  succeeds. One covers an evaluation that fails in `Evaluate`, with no call of `Run`, and
+  one an in-budget CONSTRUCT query whose result is empty, which both `Evaluate` and the
+  enclave program refuse. Each negative vector of `Prove` states the output of `Prove`, a
+  refusal or a failure, and the error of Create apart. Further vectors cover: a guest input
+  whose authorization table holds two rows in the other order, which the enclave program
+  accepts with the same journal (@sec-tee-soundness, step 4)\; two spellings of the same
+  credential graph near a size limit, which give the same credential record
+  (@sec-tee-prove)\; a round trip through step 5 of `Evaluate` of an unordered SELECT result
+  with tied rows that share a blank node, and of the result of
+  `CONSTRUCT { <urn:s> <urn:p> <urn:o> . <urn:t> <urn:p> <urn:o> } WHERE {}`, for which a
+  `form` with either order of its two node objects in `@graph` passes and one with a
+  changed triple and the original $r$ fails, and of the result of
+  `CONSTRUCT { <urn:s> <urn:p> "1.5E0"^^<http://www.w3.org/2001/XMLSchema#double> } WHERE {}`,
+  for which a `form` that writes the object as the JSON number `1.5` fails under
+  #mreq("VCQ-DOC-1"), and one that writes it as a value object with the string `1.5E0` and
+  that datatype passes and goes through Create and Verify Answer Presentation\; a query with
+  several permitted answers, for which `Evaluate` and the enclave program return the same
+  one (#rref("TEE-5"))\; a method proof that conforms in one verification context and
+  fails in another, once at a later time and once under another trust anchor
+  (#rref("TEE-33"))\; a token with two different strings of `eat_nonce` in the other
+  order, for which `UserData` and `Nonce` succeed and `Verify` fails at step 8, and one
+  with the correct first string and another second string, for which it fails at step 9\;
+  one method proof checked against statements that each change one field, `request`,
+  `entry`, `policy`, `resultKind` or `revealedRecords`, each of which step 3 of `Verify`
+  refuses (@sec-tee-binding)\; a request whose `maxAge` is changed to another value that
+  still admits the tested age of the document, with the statement rebuilt for it, for which
+  the original method proof fails at step 8 of `Verify`, because the request digest, and
+  with it the expected journal, changes (@sec-tee-binding)\; a statement whose witness commitment is correct and differs
+  from the agreed commitment of the request, for which the enclave program refuses at G9
+  and `Prove` fails (@sec-tee-soundness)\; and an `aws-nitro` document whose `cabundle`
+  begins with a well-formed certificate other than the pinned root, which `Parse` accepts
+  and C1 refuses. Two cover row 8a of Table 1: a credential whose `@context` lists another
+  context after `https://www.w3.org/ns/credentials/v2`, which the context loader refuses
+  in the Verify Proof of the profile steps, before Convert Payload runs, and a credential
+  with a node object that names another context\; Obtain Credential Graph raises
+  `CREDENTIAL_NOT_ADMITTED_ERROR` for both. Two cover #mreq("VCQ-DAT-5"): a credential
+  signed with an upper-case language tag, whose signature fails in the Verify Proof of the
+  profile steps, which writes the tag in lower case before canonicalization
+  (#msec("sec-profile-rdfc")), so that Obtain Credential Graph raises
+  `CREDENTIAL_NOT_ADMITTED_ERROR`, and a guest input that carries it, which the enclave program refuses at G1. On `gcp-confidential-space`, unless a vector states another
+  delivery or a change of the audience policy, each direct call of `Prove` in this issue is
+  for a request with an authenticated delivery whose pair of `domain` and
+  `parameters.audience` the audience policy has. On `gcp-confidential-space`, thirteen cover the
+  audiences: two for one entry in hidden mode under listed keys from the same authenticated
+  verifier, where the audience policy has the pair of `domain` and `parameters.audience`,
+  which the holder service admits, and where it lacks that pair, which Admit refuses with
+  `PROOF_METHOD_NOT_ADMITTED_ERROR`, so that Create raises
+  `NO_ACCEPTABLE_PROOF_METHOD_ERROR` in step 3, while the admission at the verifier
+  component returns ok in both\; one
+  whose pair the policy withdraws after `decide` and before step 1 of `Prove`, which fails
+  in that step with no call of `Run`, one whose pair it withdraws after step 1 of `Prove`
+  and before the first send to the workload, with the prover on the machine of the holder
+  service, which step 2 of `Run` fails without sending, and one with the prover on another
+  machine, whose other part receives the arguments over the connection of #rref("TEE-20"),
+  checks the current pair of the holder service in step 2 of `Run` and sends nothing to the
+  workload, and one whose
+  pair it withdraws between the two calls of `Run`\; equal approved and entry audiences, none of
   them reserved, from a sender that the workload has not authenticated as its authorized
   prover, which the enclave program refuses (#rref("TEE-28"))\; each of the two reserved
   audiences at the admission of the entry and again at the enclave program\; an approved
@@ -2416,22 +2819,106 @@ This section is non-normative.
   release test of #rref("TEE-32") refuse. Three cover the release test: a token with a value
   outside the release approval, one with an unapproved member whose value is null, and
   one with a name outside the token claims that this method reads that occurs twice with
-  only one value approved (#rref("TEE-32")). Three change the pinned key set between two runs of `Verify` on the
-  same token: one adds its signing key, one removes it, and one replaces it by other key
-  material under the same `kid` (#rref("TEE-31")). One has a tested age at `maxAge` with a
+  only one value approved (#rref("TEE-32")). Four give `Prove` the same request bytes, for
+  a query and credentials that meet no case of #zreq("ZKVM-7"), with
+  the prover on the machine of the holder service and on another machine: after an
+  authenticated delivery of the request whose pair the audience policy has, step 1 passes\;
+  with no authenticated delivery, `Prove` fails in step 1, sends no argument and calls no
+  `Run`. Four change the pinned key set between two runs of `Verify` on the
+  same token: one adds its signing key, one removes it, one replaces it by other key
+  material under the same `kid`, and one does so while it keeps the old key under a new
+  `kid`, which R1 passes and R2 refuses (#rref("TEE-31")). Two cover a component with an
+  approved image whose first run of the steps of #rref("TEE-26") fails, so that it holds no
+  set: a verifier component, whose `Verify` fails R0, so that Verify Answer Presentation
+  raises `METHOD_PROOF_ERROR`\; and a prover, whose check of step 5 of `Prove` fails, with
+  the repetition of step 8. A third has a first run that succeeds and a refresh that
+  fails, which leaves the retained, trusted set, under which `Verify` accepts. One withdraws the component's trust
+  in the key set between two runs of `Verify` with unchanged key bytes, so that the second
+  run fails R0. One has a tested age at `maxAge` with a
   fraction of a second in `now`, and one a duplicate name of which one occurrence is null
   (the JSON reading rule). Two have a test clock that crosses a boundary between
   steps 5 and 6 of `Prove`, the end of `maxAge` in one and the end of validity of a
   certificate of the path in the other, each with the repetition that follows. One has a
-  `cabundle` with two paths to the signer that end their validity at different times. Three more
+  `cabundle` with two paths to the signer that end their validity at different times, for
+  which step 5 of `Prove` retains the path that ends later. Three more
   cover the order of steps 8 and
   9 of Create (@sec-tee-prove): a commitment that differs from the agreed one with a
   result over `maxResultSize`, for which step 8 raises its error\; the same with a result
   within `maxResultSize`, for which step 9 raises its error\; and an agreed salt of 32
-  zero bytes with a query that step 8 refuses.
+  zero bytes with a query that step 8 refuses. A fourth has an agreed salt of 32 zero bytes
+  with a result that passes step 8, for which `Commit` fails and step 9 raises
+  `INPUT_COMMITMENT_MISMATCH_ERROR`. Four cover a result that a call supplies, with
+  `maxResultSize` 2, `limits.resultRows` 1 and the query
+  `SELECT REDUCED ?x WHERE { VALUES (?x ?n) { (<urn:a> 1) (<urn:a> 2) } }`, where the
+  procedure of #rref("TEE-5") returns one solution: a direct call of `Prove` whose statement
+  holds the two equal solutions, which step 2 refuses with no call of `Run`, also where
+  `Attest` would fail\; the same call with `limits.resultRows` 2, which step 2 refuses as
+  well, since an evaluation gives two solutions and the procedure returns one\; the run of
+  Create, in which `Evaluate` supplies the one solution: with successful attestation,
+  `Prove` returns a method proof, and if `Attest` fails, the enclave program answers with
+  the status rejected, `Prove` fails and Create raises `PROOF_CREATION_ERROR` in step 12\;
+  and, under an approved image whose procedure keeps both copies of `<urn:a>`, a direct
+  call whose statement holds `<urn:b>` alone, which step 2 fails, since no evaluation gives
+  that result (Issue 6). Two are direct calls for the `IF` query over two dates under
+  `LIMIT 1` of the direct `Prove` vectors of #zsec("sec-zkvm-vectors"): under an approved
+  image that keeps January 2, a statement that holds `<urn:ex:a>`, which only the
+  evaluation that keeps January 1 gives, under case 6 of #zreq("ZKVM-7"), and which step 2
+  refuses\; under one that keeps January 1, a statement that holds `<urn:ex:c>`, which no
+  evaluation gives, and which step 2 fails. Two are direct calls for `SELECT ?x WHERE { VALUES ?x { <urn:a> } }`
+  whose statement holds two copies of `<urn:a>`, with `limits.resultRows` 1 and 2, which
+  step 2 fails with no call of `Run`. One is a direct call for
+  `SELECT ?x WHERE { VALUES ?x { <urn:a> <urn:b> } }` with `maxResultSize` 2 and
+  `limits.resultRows` 1 whose
+  statement holds one `<urn:c>`, which no evaluation gives while every evaluation exceeds
+  `resultRows`, and which step 2 refuses with no call of `Run`. One is a direct call of `Prove` for
+  `ASK {?s ?p ?o}` over one credential whose statement holds `false`, which step 2 fails,
+  since no evaluation gives that result (#mreq("VCQ-ANS-6")). Two are direct calls for
+  `SELECT ?x ?y WHERE { ?x <urn:p> ?y . FILTER EXISTS { ?x <urn:p> ?y } }` over a
+  credential whose triples with `<urn:p>` are `_:a <urn:p> _:a` and `_:a <urn:p> _:b`,
+  with the two solutions in each of their two canonical orders, which step 1 refuses on
+  case 2 of #zreq("ZKVM-7") with no call of `Run`. On `aws-nitro` a third such call goes to
+  a reachable prover on another machine than the holder service that offers only a
+  connection that leaves the arguments readable: step 1 refuses, no argument is sent and
+  `Run` is not called. On `gcp-confidential-space` two more use that query and credential
+  with an authenticated delivery of the request and a pair that the audience policy
+  withdraws: in a run of Create after step 7, so that step 1 of `Evaluate` raises
+  `RESULT_NOT_PROVABLE_ERROR` and Create raises it in step 8 with no `decide`\; and before
+  a direct call, which step 1 of `Prove` refuses, with no argument sent and no call of
+  `Run`. On `aws-nitro`, one is a call of `Run`
+  from a prover on another machine than the parent instance over a network segment that
+  lacks the protection of #rref("TEE-20"), which fails in step 1 without sending. On each
+  platform, two are runs of Create in which `Order`, `Commit` and `Evaluate` run on the
+  machine of the holder service and `Prove` on another machine, with an onward channel to
+  the enclave that meets every other condition of #rref("TEE-20"): over a connection that
+  authenticates both and leaves the arguments readable, the part of the prover on the
+  machine of the holder service sends no argument and fails `Prove`, and Create raises
+  `PROOF_CREATION_ERROR` in step 12\; with that prover unreachable, Create raises
+  `BACKEND_UNAVAILABLE_ERROR` in step 12. In neither does a byte of the witness leave the
+  machine of the holder service. On each platform, one more is a run of Create with
+  `Prove` on the machine of the holder service, a second machine of the holder service
+  offered to run `Order`, and a holder who declines at step 11: `Order` runs on the machine
+  of the holder service, and no credential, signed message, signature or salt reaches the
+  second machine in step 2 of #msec("sec-alg-dataset"). Two cover a result whose normal form counts more bytes than the evaluation
+  result: an unordered SELECT result with two tied solutions that share a blank node, whose
+  result table built in the order of the procedure of #rref("TEE-5") has as many bytes as
+  `limits.canonInputBytes` and whose normal form two more, for which step 5 of `Evaluate`
+  refuses and Create raises `RESULT_NOT_PROVABLE_ERROR` in step 8, before `decide`\; and the
+  same with `limits.canonInputBytes` two bytes larger, for which `Prove` succeeds. One is
+  `CONSTRUCT { <urn:ex:s> <urn:ex:p> <urn:ex:o> } WHERE {}` with ample other limits: with
+  `limits.canonInputBytes` 34, step 5 of `Evaluate` refuses and Create raises
+  `RESULT_NOT_PROVABLE_ERROR` in step 8, before `decide`\; with 35 the result reaches
+  `decide`. Its variant has the subject `<urn:ex:é>`, spelled `<urn:ex:\u00E9>` in the
+  query, whose line in the dataset text writes the character itself and has 36 bytes with
+  its line feed (#zsec("sec-zkvm-dataset")): step 5 of `Evaluate` refuses with
+  `limits.canonInputBytes` 35, and with 36 the result reaches `decide`. One more is
+  `CONSTRUCT { <urn:ex:s> <urn:ex:p> <https://example.org/é> } WHERE {}`, a vector of
+  #zsec("sec-zkvm-vectors") with ample other limits, whose line in the dataset text, with no
+  `UCHAR` escape in an IRI, has 49 bytes with its line feed: step 5 of `Evaluate` refuses with `limits.canonInputBytes` 48, and Create raises
+  `RESULT_NOT_PROVABLE_ERROR` in step 8, before `decide`\; with 49 the result reaches
+  `decide`.
 ]
 
-The conformance tests of revision `1777000`, for `aws-nitro`, are in
+The conformance tests of revision `569345c`, for `aws-nitro`, are in
 `proof-methods/tee/tests/tee.rs`. They sign documents with a certificate chain that the tests create, under a root of their own
 in the place of the pinned root, and run the enclave handler outside an enclave. They are
 fixture tests on the implementation's own structures, and stand apart from the vectors
@@ -2441,7 +2928,7 @@ that Issue 2 plans.
   each with the statement that the relation code computes without an enclave.
 - Rejected by `Verify`: a changed result\; another request nonce, root or measurement\; a
   document that is too old or dated ahead of the clock\; a changed byte\; another document
-  nonce\; an algorithm other than ES384\; a PCR0 of zero bytes\; a signer certificate
+  nonce\; an algorithm other than ES384\; a 48-byte PCR0 with every byte set to zero\; a signer certificate
   outside the chain\; a document over the size limit\; a signature mode other than hidden.
 - Rejected by `Chain`: an exceeded path length constraint\; a certification authority
   without `keyCertSign`\; a critical extension that the validation leaves unprocessed\; a
@@ -2482,7 +2969,7 @@ signed.
   order\; a single string\; an array of one, of three and of no strings\; a token without
   the claim\; a changed result in the statement.
 - Rejected for the form: a token of two and of four strings\; a token over the size
-  limit\; a header that is no JSON text\; another version or platform of the proof, in
+  limit\; a header that fails JSON parsing\; another version or platform of the proof, in
   both directions between the two platforms\; a signature mode other than hidden.
 - The launcher's stand-in refuses a request, or answers with no token: the attesting step
   reports a failure.
@@ -2492,9 +2979,21 @@ signed.
   `jwks_uri` is taken from a discovery document of the token issuer, and a document of
   another token issuer or with a `jwks_uri` outside HTTPS is refused.
 
-= Appendix B: Implementation status <sec-tee-status>
+The tests of the `TeeAttestation` method of the crate `sparq-zk-answers` are in
+`proof-methods/answers/tests/attested.rs`. They use the test chain and the test keys above
+and the implementation's own request structure.
 
-This section is non-normative. It describes revision `1777000`, which implements both
+- On both platforms, rejected: evidence for one request presented for a request with
+  another challenge\; a document over the journal of the presentation whose nonce is the
+  digest of another request\; evidence older than the largest age within the validity
+  window of the request. Refused before evidence: an entry with a largest age of 0, 600001
+  or $2^64 - 1$ milliseconds, while 1 and 600000 are accepted.
+- On `aws-nitro` fixtures alone, refused before evidence: a prover without an enclave\; a
+  prover whose measurement differs from the one in the request.
+
+= Implementation status <sec-tee-status>
+
+This section is non-normative. It describes revision `569345c`, which implements both
 platforms. The normative text states the
 intended method.
 
@@ -2526,12 +3025,25 @@ intended method.
   [#modpath("confidential_space", "jwks_uri"), `Jwks::from_json`], [The tests on the discovery document
     and the candidate filtering of #rref("TEE-26"), subject to the difference below for
     the shortest encoding.],
-  [`sparq-vcq-tee-cs`], [The program of the workload image. It obtains the JWKS over
-    HTTPS, forms fixture requests, evaluates each, requests a token for it and verifies
-    the token.],
-  [`gcp/build-image.sh`, `gcp/run.sh`], [Build the workload image, push it to a container
+  [`gcp/build-image.sh`, `gcp/run.sh`], [Build the workload image from the crate
+    `sparq-zk-answers`, push it to a container
     registry and print its image digest\; run the image on one Confidential VM and collect
     its output.],
+  table.cell(colspan: 2)[#strong[In the crate `sparq-zk-answers` (`proof-methods/answers`), for both platforms]],
+  [`TeeAttestation`, `Enclave`], [The entry, `Prove` and `Verify` over the
+    implementation's own request structure, for `eddsa-rdfc-2022`. The guest request takes
+    the digest of the request as its nonce, which the attestation document carries as its
+    document nonce. The prover sends the guest input to an `Enclave` and checks the answer
+    as `Verify` does before it returns it. The verifier checks the audience, the validity
+    window and the challenge of the request before the method proof, and accepts each
+    challenge once.],
+  [`sparq-vcq-tee-cs` (feature `confidential-space`)], [The program of the workload image
+    for `gcp-confidential-space`. It obtains the JWKS over HTTPS and runs two entries over
+    fixture queries. Entry `answers` runs `Prove` and `Verify` of `TeeAttestation`, with
+    the program as its `Enclave`, under a fresh request and challenge each time, and
+    reports a refused query with its refusal. Entry `building-block` evaluates a fixture
+    request whose nonce is a counter, requests a token for it and verifies the token with
+    `verify_attested`.],
 )
 
 Table 10: the implementation, a mapping of its parts to this document, subject to the
@@ -2539,15 +3051,22 @@ differences listed below it.
 
 Eight differences from the normative text are recorded here.
 
-- The method proof is a JSON object with the members `version`, `platform` and
-  `attestation`, of which the last holds the attestation document (#rref("TEE-9")).
-- The statement digest is the SHA-256 digest of the tag
-  `sparq:vcq:tee-attestation:statement:v1` followed by a JSON encoding of the journal
-  record (#rref("TEE-10")).
-- The verifier takes a trust policy with a root, a set of PCR0 values and a largest age,
-  in the place of an entry with `parameters` (#rref("TEE-7"), #rref("TEE-8")).
+- The method proof is a JSON object with the members `statement`, which holds the journal
+  record, and `attestation`, an object with the members `version`, `platform` and
+  `attestation`, of which the last holds the attestation document. The verifier checks
+  the journal of the method proof against the request and against the result and the
+  commitment of the presentation, in the place of forming the expected journal from the
+  statement (#rref("TEE-9"), step 4 of `Verify`).
+- The statement digest is the SHA-256 digest of the tag of #rref("TEE-10") followed by a
+  JSON encoding of the journal record, in the place of the journal bytes of
+  #zreq("ZKVM-17").
+- The verifier forms its entry from a trust policy with a root, one PCR0 value and a
+  largest age. The `parameters` of the entry hold `maxAge` as a string of decimal digits
+  in the place of a number, and the age test reads the verifier's clock in whole seconds
+  (#rref("TEE-7"), #rref("TEE-8"), step 6 of `Verify`).
 - The verifier and the enclave handler take the implementation's own request structure, in
-  the place of the documents of #cite("ZKSPARQL-ANSWERS") (#rref("TEE-13")).
+  the place of the documents of #cite("ZKSPARQL-ANSWERS"), and the request digest is that
+  of the canonical form of its RDF (#rref("TEE-13")).
 - The parser of the attestation document reads the first CBOR data item of each of three
   byte sequences, the `attestation` member, the content of the protected header and the
   content of the payload, and accepts bytes after it (#rref("TEE-16")).
@@ -2556,20 +3075,24 @@ Eight differences from the normative text are recorded here.
   (#rref("TEE-16"), N2 and N3).
 - The path validator builds paths with at most six intermediate certificates, where
   #rref("TEE-16") admits a `cabundle` of up to eight certificates (#rref("TEE-17")).
-- The method identifier is the string `urn:sparq:vcq:method:tee-attestation`, with the
-  version as a separate number (row 1 of Table 1).
+- The prover sends the guest input without an evaluation on the holder service before
+  it, so without `Evaluate`, `decide` and step 2 of `Prove`, and checks the answer once,
+  without steps 6 and 8 of `Prove` (#rref("TEE-1"), @sec-tee-prove).
 
 The code for `gcp-confidential-space` shares the first, the second, the fourth
-and the eighth of these differences, with the attestation token in the member
+and the eighth of these differences, with the attestation token in the inner member
 `attestation`. Eleven more are recorded for it.
 
-- The verifier takes a trust policy with a key set, a token issuer, an audience, a set of image
-  digests, a set of hardware models and a largest age, in the place of an entry with
-  `parameters` and of a pinned key set that the component formed (#rref("TEE-7"),
-  #rref("TEE-8"), #rref("TEE-26")). The token issuer and the hardware models have the values of
-  K1 and K6 unless the caller sets others (#rref("TEE-25")).
+- The verifier forms its entry from a trust policy with a key set, a token issuer, an
+  audience, a set of image digests, a set of hardware models and a largest age, in the
+  place of a pinned key set that the component formed. The entry's `verificationKey` is
+  the UTF-8 encoding of the accepted image digests, one per line, and its `parameters`
+  hold `maxAge` as a string of decimal digits and name the audience `tokenAudience` in the
+  place of `audience` (#rref("TEE-7"), #rref("TEE-8"), #rref("TEE-26")). The token issuer
+  and the hardware models have the values of K1 and K6 unless the caller sets others
+  (#rref("TEE-25")).
 - The audience of a token request is a setting of the operator of the workload, and is
-  the unversioned identifier `urn:sparq:vcq:method:tee-attestation` where the operator
+  the method identifier `urn:sparq:vcq:method:tee-attestation:v1` where the operator
   sets none\; the normative text takes the approved audience from `parameters.audience` of
   the entry under the audience policy of the holder service, and the workload compares it
   with the entry audience and the reserved audiences before its token request
@@ -2577,10 +3100,9 @@ and the eighth of these differences, with the attestation token in the member
 - The verifier tests that the audience is a member of `aud`, so it accepts an array that
   names further recipients beside it, where K2 requires the audience as the one recipient
   (#rref("TEE-25")).
-- The code has no holder service, so the identification of the verifier under `domain`,
-  the audience policy at the admission of an entry and before each send, and the release
-  test of a token before its release have no counterpart in it (#rref("TEE-27"),
-  #rref("TEE-32")).
+- The prover omits verifier identification under `domain`, the audience checks of
+  `Supports` and before each send to the workload (#rref("TEE-27")), and the token release test
+  (#rref("TEE-32")).
 - The verifier reads neither `cmd_override` nor `env_override` of `submods.container`,
   which W4 types and K8 tests (#rref("TEE-23"), #rref("TEE-25")).
 - The configuration that `gcp/build-image.sh` writes sets the label
@@ -2609,7 +3131,7 @@ The code does not yet meet every requirement of this draft. The sparq project re
 place where the code differs from this draft as an implementation task, named by the
 requirement identifiers of this document.
 
-= Appendix C: Requirement index <sec-tee-req-index>
+= Requirement index <sec-tee-req-index>
 
 Table 11 assigns each requirement to the classes of products that it binds: E (entry), MP
 (method proof), P (prover), V (verifier component) and EP (enclave program).
@@ -2621,46 +3143,59 @@ each within the classes below (@sec-tee-conformance).
   columns: (1fr, 3.4fr),
   table.header[Classes][Requirements `TEE-<n>`, by $n$],
   [E], [7, 8],
+  [MP], [33],
   [MP, P, V], [9],
   [P], [1, 12, 20, 21, 27, 30, 32],
-  [V], [18, 19],
+  [V], [19],
   [EP], [14, 15, 22, 28],
-  [P, V], [2, 3, 4, 6, 11, 13, 16, 17, 23, 24, 25, 26, 29, 31],
+  [P, V], [2, 3, 4, 6, 11, 13, 16, 17, 18, 23, 24, 25, 26, 29, 31],
   [P, EP], [5],
   [P, V, EP], [10],
 )
 
 Table 11: the requirements by class.
 
-= Appendix D: Revision history <sec-tee-revisions>
+= Revision history <sec-tee-revisions>
 
 This section is non-normative.
 
-- 14 December 2026: first version, written as a proof method specification of
-  #cite("ZKSPARQL-ANSWERS").
-- 14 December 2026: the platform `gcp-confidential-space` is registered, with
-  #rref("TEE-22") to #rref("TEE-26"), the member `audience` of `parameters` and the
-  general terms host, enclave image and trust anchor.
-- 14 December 2026: after a review of the platform `gcp-confidential-space`, the trust of
-  that platform is stated per hardware model, the audience of a token follows an audience
-  policy of the holder service (#rref("TEE-27"), #rref("TEE-28")), the launch policy of an
-  approved workload image forbids overrides (#rref("TEE-29"), K8), a prover keeps guest
-  inputs out of the settings of a machine (#rref("TEE-30")), one pinned key set serves a
-  run (#rref("TEE-31")), the host and the whole local channel are the holder service's
-  (#rref("TEE-20")), the tested age is defined, and Issues 10 and 11 are added.
-- 14 December 2026: after a second review of the platform `gcp-confidential-space`, the
-  holder service applies its audience policy at the admission of an entry, K2 requires
-  the approved audience as the one recipient, both reserved audiences are excluded, a
-  prover releases a token only within the release approval (#rref("TEE-32")), the local
-  channel runs from the prover to the enclave program under the control of the holder
-  service (#rref("TEE-20")), one JSON reading rule serves the token and the key set, and
-  the report producers of each hardware model are named.
-- 14 December 2026: after a third review of the platform `gcp-confidential-space`, the
-  holder service identifies the verifier under `domain` before it admits an entry, the
-  local channel of that platform authenticates both endpoints and the workload accepts
-  the audience from its authorized prover alone (#rref("TEE-20"), #rref("TEE-27"),
-  #rref("TEE-28")), the audience policy is checked before each send of `Run`, and the
-  release test reads the token as decoded (#rref("TEE-32")).
+- *14 December 2026.* First version with the Nitro platform and the
+  zkVM relation.
+- *14 December 2026.* Registered Confidential Space, added TEE-22 through
+  TEE-26 and `audience`, and generalized host, enclave image and trust
+  anchor.
+- *14 December 2026.* Distinguished hardware models, defined audience
+  and launch policies, restricted workload settings and fixed the key
+  set for each verification.
+- *14 December 2026.* Limited the token to one recipient, added the
+  release test and refined key selection and JSON processing.
+- *14 December 2026.* Specified verifier identification, authentication
+  of the prover and authorization before each send. Extended the release
+  test to all occurrences and described GPU identifiers where present.
+- *15 December 2026.* `Prove` takes the release approval and `Verify` the verifier
+  environment of Table 7 of #cite("ZKSPARQL-ANSWERS"). Row 8a declares no context copy
+  beyond the two protocol contexts, which retires Issue 12. #mreq("VCQ-DAT-5") holds without
+  the language-tag exception, since Issue 10 of #cite("ZKSPARQL-ZKVM") closed.
+- *15 December 2026.* `Evaluate` and the enclave program refuse a result whose canonical
+  result in normal form fails the test of the result limits. `Evaluate` and `Prove` test
+  the credential case of the closed list before they repeat the admission checks. Before
+  its first run, `Prove` repeats the evaluation of `Evaluate`,
+  and fails, in place of a refusal, on a supplied result that no evaluation of the query
+  gives where at least one evaluation meets no case of the list\; how it decides that for
+  a query with several answers is open (Issue 6). On `aws-nitro` a network segment to the
+  parent instance is protected, and on both platforms the call of `Prove` to a prover on
+  another machine, which fails `Prove` without sending where the protection cannot be
+  established. `Order`, `Commit` and `Evaluate`, and steps 1 and 2 of `Prove`, run on the
+  machine of the holder service, where on Confidential Space step 1 checks the
+  authenticated sender of the delivery of the request. Row 15 of Table 1
+  answers whether acceptance entails access to hidden issuer signatures. For a CONSTRUCT query, `Evaluate` returns a `form` that meets the document rules of an
+  answer presentation and whose bytes step 5 tests. The audience check of #rref("TEE-27")
+  precedes each send to the workload, and Issue 13
+  records the order of a withdrawal and a refusal in step 1 of `Prove`. No version of this document with the
+  earlier algorithms has been published, so the method IRI stays unchanged
+  (@sec-tee-platforms).
+
+#set heading(numbering: none)
 
 = References <sec-tee-refs>
 
@@ -2690,8 +3225,10 @@ This section is non-normative.
     "Attestation process".
     https://github.com/aws/aws-nitro-enclaves-nsm-api/blob/main/docs/attestation_process.md.]),
   ("OCI-IMAGE", [Open Container Initiative. #emph[OCI Image Format Specification], the
-    image manifest and the image index.
-    https://github.com/opencontainers/image-spec/blob/main/manifest.md.]),
+    image manifest, the image index and the descriptor.
+    https://github.com/opencontainers/image-spec/blob/main/manifest.md,
+    https://github.com/opencontainers/image-spec/blob/main/image-index.md and
+    https://github.com/opencontainers/image-spec/blob/main/descriptor.md.]),
   ("OIDC-CORE", [Sakimura, N.; Bradley, J.; Jones, M.; de Medeiros, B.; Mortimore, C.
     #emph[OpenID Connect Core 1.0 incorporating errata set 2]. OpenID Foundation, 15
     December 2023. https://openid.net/specs/openid-connect-core-1_0.html.]),
@@ -2741,6 +3278,8 @@ This section is non-normative.
 
 == Informative references <sec-tee-refs-informative>
 
+This section is non-normative.
+
 #references((
   ("AMD-SNP", [AMD. #emph[SEV Secure Nested Paging Firmware ABI Specification],
     publication 56860, revision 1.60, Table 27, the attestation report.
@@ -2753,6 +3292,11 @@ This section is non-normative.
     https://docs.aws.amazon.com/kms/latest/developerguide/ct-nitro-enclave.html.]),
   ("BHT", [Brassard, G.; Høyer, P.; Tapp, A. Quantum cryptanalysis of hash and claw-free
     functions. #emph[ACM SIGACT News] 28(2), 1997. https://doi.org/10.1145/261342.261346.]),
+  ("CCA-TOKEN", [Frost, S.; Fossati, T.; Deshpande, Y.; Mandyam, G. #emph[Arm's Confidential
+    Compute Architecture Reference Attestation Token]. Internet-Draft
+    draft-ffm-rats-cca-token-05, independent submission, 26 November 2026, work in
+    progress, sections 2–4.
+    https://datatracker.ietf.org/doc/html/draft-ffm-rats-cca-token-05.]),
   ("ED25519-SEC", [Brendel, J.; Cremers, C.; Jackson, D.; Zhao, M. The Provable Security of
     Ed25519: Theory and Practice. #emph[IEEE Symposium on Security and Privacy], 2021.
     https://doi.org/10.1109/SP40001.2021.00042.]),
@@ -2766,6 +3310,9 @@ This section is non-normative.
   ("INTEL-TDX", [Intel. #emph[TDX Migration TD Design Guide], revision 0.9.2, Figure 4-3,
     the layout of a TD quote.
     https://cdrdv2-public.intel.com/733580/TDX%20Migration%20TD%20Design%20Guide%20Rev%200.9.2.pdf.]),
+  ("INTEL-TDX-GUIDE", [Intel. #emph[Intel TDX Enabling Guide], the attestation key of the
+    quoting enclave and its certification.
+    https://cc-enabling.trustedservices.intel.com/intel-tdx-enabling-guide/print_page/.]),
   ("INTEL-TDVF", [Intel. #emph[TDX Virtual Firmware Design Guide], revision 004, section
     8.1, the measurement of a TD.
     https://cdrdv2-public.intel.com/733585/tdx-virtual-firmware-design-guide-rev-004-20231206.pdf.]),
