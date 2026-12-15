@@ -24,6 +24,9 @@ pub mod fixture;
 // and the `acp:vc` fail-closed matcher semantics it feeds are unconditional. Only the
 // `sparq-vc`-backed verification that populates it is behind the opt-in `acp-vc` feature.
 mod credentials;
+// Consumed by the scoped materializer (#5579); built and tested ahead of it (#5312).
+#[allow(dead_code)]
+mod deps;
 mod lifecycle;
 mod loader;
 mod materialize;
