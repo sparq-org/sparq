@@ -41,6 +41,22 @@ pub(crate) fn policy(req: &Request, suite: VmSuite) -> auth::Policy {
     auth::Policy::new(keys).with_cryptosuite(suite)
 }
 
+/// The model request of `req` whose nonce is the envelope digest `digest`, so
+/// whatever binds the nonce binds the query, audience, window and challenge.
+pub(crate) fn guest_request(req: &Request, digest: Digest, suite: VmSuite) -> auth::Request {
+    auth::Request {
+        version: auth::VERSION,
+        query: req.query.clone(),
+        nonce: digest,
+        policy: policy(req, suite),
+        authority: req
+            .commitment
+            .map_or(DatasetAuthority::HolderDeclared, |commitment| {
+                DatasetAuthority::VerifierAgreed { commitment }
+            }),
+    }
+}
+
 /// The helper is a trusted local binary from the isolated authenticated-rdf host build.
 pub struct ZkVm {
     image_id: [u32; 8],
@@ -75,17 +91,7 @@ impl ZkVm {
     }
 
     fn expected(&self, req: &Request, digest: Digest) -> auth::Request {
-        auth::Request {
-            version: auth::VERSION,
-            query: req.query.clone(),
-            nonce: digest,
-            policy: policy(req, self.suite),
-            authority: req
-                .commitment
-                .map_or(DatasetAuthority::HolderDeclared, |commitment| {
-                    DatasetAuthority::VerifierAgreed { commitment }
-                }),
-        }
+        guest_request(req, digest, self.suite)
     }
 
     fn run(&self, action: &str, input: &impl Serialize) -> Outcome<Vec<u8>> {
@@ -114,7 +120,10 @@ impl ZkVm {
     }
 }
 
-fn answer(journal: auth::Journal, expected: &auth::Request) -> Outcome<(Answer, Digest)> {
+pub(crate) fn answer(
+    journal: auth::Journal,
+    expected: &auth::Request,
+) -> Outcome<(Answer, Digest)> {
     auth::bind_journal(&journal, expected).map_err(|_| Rejection::InvalidProof)?;
     let result = match journal.result {
         CanonicalResult::Ask(v) => Answer::Ask(v),

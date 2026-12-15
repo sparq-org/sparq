@@ -1,6 +1,7 @@
 //! Research-grade, externally unaudited SPARQL answer methods.
 //! Use [`prove`] and [`verify`] for the protocol. A backend checks only its own evidence.
 
+mod attested;
 mod circuit;
 mod disclosure;
 mod query;
@@ -9,6 +10,10 @@ pub mod sd;
 mod vm;
 mod zkrdf;
 
+pub use attested::{
+    DisclosedReevaluation, Enclave, EnclaveRequest, EnclaveResponse, MAX_AGE_RANGE_MS, NitroPolicy,
+    TeeAttestation, TeePlatform, TeeProof,
+};
 pub use circuit::Circuit;
 pub use disclosure::{
     FULL_DISCLOSURE as FullDisclosure, FULL_DISCLOSURE_ECDSA as FullDisclosureEcdsa,

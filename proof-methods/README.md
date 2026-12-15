@@ -7,16 +7,19 @@ compares Ed25519 and P-256 full disclosure, ECDSA and BBS selective disclosure a
 [zkRDF](../crates/sparq-zkrdf/README.md) with the existing circuit and zkVM. It is a
 research-grade, unaudited local profile of the
 [answer specification](../site/specs/zksparql-answers.typ).
-The standalone V5 baselines below take the internal V5 request, which omits the
+The standalone V5 crates below take the internal V5 request, which omits the
 outer audience, validity window, method offers and set of acceptable modes.
+Their verify functions are building blocks: use the `DisclosedReevaluation` and
+`TeeAttestation` adapters of [`answers`](answers/README.md), which bind the
+request digest and consume the challenge.
 
 | Crate | Method | Evidence kind |
 |---|---|---|
 | [`answers`](answers/README.md) | `sparq_zk_answers::ProofMethod` | query proof, receipt or authenticated disclosure |
-| `disclosed` | `urn:sparq:vcq:method:disclosed-reevaluation` v1 | disclosed credentials |
+| `disclosed` | `urn:sparq:vcq:method:disclosed-reevaluation:v1` | disclosed credentials |
 | `vole` (scripts, not a crate) | prototype for `urn:sparq:vcq:method:vole-designated-verifier` | zero-knowledge proof, interactive, designated verifier |
 | [`aggregate`](aggregate/README.md) | joint count, sum and comparison with signed commitments | publicly verifiable release, verdict or refusal |
-| `tee` | `urn:sparq:vcq:method:tee-attestation` v1, platforms `aws-nitro` and `gcp-confidential-space` | attestation |
+| `tee` | `urn:sparq:vcq:method:tee-attestation:v1`, platforms `aws-nitro` and `gcp-confidential-space` | attestation |
 
 `disclosed` runs the relation that the `risc0-authenticated-rdf` v5 guest
 proves (`zk/sparql-evaluator/model`, `authenticated_rdf::evaluate`) natively,
@@ -53,8 +56,9 @@ validates the document's certificate path to the pinned AWS Nitro Enclaves
 root G1 (RFC 5280, at the document's time and at verification time), its
 ES384 COSE signature, its age, the enclave image measurement (PCR0) against
 the ones it accepts, and the binding of statement and nonce. A document
-verifies again until it is too old, so the verifier prevents replay by
-issuing a fresh request nonce and accepting each nonce once. The verifier must
+verifies again until it is too old, so the `TeeAttestation` adapter of
+`answers` makes the request nonce the request digest (query, audience, window
+and challenge) and accepts each challenge once. The verifier must
 trust AWS's attestation keys and hypervisor, the measured program and the
 enclave's isolation; it learns the statement and the attestation document, but
 not the credentials. The evidence is publicly verifiable and transferable.

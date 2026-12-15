@@ -49,6 +49,21 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 | `selective-disclosure:v1` | `SelectiveDisclosure`, `SelectiveDisclosureBbs` | `ecdsa-sd-2023`, `bbs-2023` (baseline) | Disclosed, authenticated subset |
 | `zkrdf:v1` | `ZkRdf` | `zkrdf-bbs-sha256-v1` only | Disclosed, BBS view with hidden terms and range proofs |
 | `development-replay:v5` | `ZkVm::development` | Same as the V5 receipt method | Disclosed, native replay with the entire witness, no receipt |
+| `disclosed-reevaluation:v1` | `DisclosedReevaluation` | `eddsa-rdfc-2022` | Disclosed, complete credentials and salt, re-evaluated by the verifier |
+| `tee-attestation:v1` | `TeeAttestation::nitro`, `TeeAttestation::confidential_space` | `eddsa-rdfc-2022` | Hidden, enclave journal and attestation, default graph only |
+
+`DisclosedReevaluation` and `TeeAttestation` run the V5 relation over a model
+request whose nonce is the request digest, as `ZkVm` does. For TEE attestation
+that digest is also the attestation nonce: the Nitro document's `nonce`, or the
+second `eat_nonce` of a Confidential Space token. Evidence for one request
+therefore fails under any other audience, window, query or challenge, and
+`verify` accepts each challenge once. The prover needs an `Enclave` (see
+`with_enclave`); the verifier needs only the platform policy. The entry's
+`verificationKey` is the accepted PCR0, or the accepted image digests on
+Confidential Space. Disclosed credentials answer any request, so for that
+method single use rests on the challenge alone. The lower-level `verify`
+functions of `sparq-vcq-tee` and `sparq-vcq-disclosed` take the model request
+and consume nothing; they are building blocks, not entry points.
 
 For ML-DSA-44, use `sign_mldsa44`, `Wallet::mldsa44` and the issuer's
 `Key::MlDsa44`. Choose `VmSuite::Mldsa44Rdfc2024` for the authenticated guest.

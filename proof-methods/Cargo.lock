@@ -1912,6 +1912,7 @@ name = "sparq-vcq-disclosed"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "rand_core 0.6.4",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2002,12 +2003,15 @@ dependencies = [
  "bs58",
  "chrono",
  "ciborium",
+ "der 0.7.10",
  "ed25519-dalek",
  "hmac",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
  "p256",
+ "p384",
  "rand_core 0.6.4",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2020,10 +2024,12 @@ dependencies = [
  "sparq-query-protocol",
  "sparq-vc",
  "sparq-vcq-disclosed",
+ "sparq-vcq-tee",
  "sparq-zk",
  "sparq-zk-query",
  "sparq-zkrdf",
  "tempfile",
+ "x509-cert",
 ]
 
 [[package]]
