@@ -178,6 +178,35 @@ Redis URL would otherwise make that image abort at boot instead of enabling shar
 
 ---
 
+## Customer-managed blob encryption keys (AWS KMS)
+
+Build the LWS image with `--features crypt-aws-kms` and set
+`SOLID_SERVER_CRYPT_PROVIDER=aws-kms` plus `SOLID_SERVER_CRYPT_AWS_KMS_KEY_ID`. The server
+signs `GenerateDataKey`/`Decrypt` with the task role's credentials, taken from the ECS /
+EKS Pod Identity container credential endpoint; no static access key belongs in the task
+definition. Every call carries an encryption context of `{pod, scheme}`, so a wrapped data
+key issued for one pod cannot be decrypted under another pod's context.
+
+Two policy snippets accompany the templates. Substitute the placeholders:
+
+| File | Attach to | Grants |
+|---|---|---|
+| `crypt-kms-task-policy.json` | the ECS task role (the workload identity) | `GenerateDataKey`, `Decrypt`, `DescribeKey` on the one key, only with `pod`/`scheme` as the encryption-context keys |
+| `crypt-kms-key-policy.json` | the KMS key itself | key administration for a named admin role, data-plane use for the task role only, and an explicit deny of `Decrypt`/`GenerateDataKey`/`ReEncrypt*`/`CreateGrant` for every other principal |
+
+The key policy's deny statement is what keeps a human principal — including a key
+administrator or an account administrator — from unwrapping a data key. Rotate the role ARN
+in both the deny condition and the allow statement together; a stale ARN in the deny
+statement locks the running service out of its own key.
+
+Enable CloudTrail data events for the key so each `Decrypt` is auditable, and keep the data
+volume and blob bucket reachable only from the task's own identity. **The sparq index
+directory holds the RDF graph in plaintext on disk**, so it must sit on a CMK-encrypted EBS
+volume; byte-plane encryption does not protect against a root administrator on the running
+host.
+
+---
+
 ## Architecture
 
 ```

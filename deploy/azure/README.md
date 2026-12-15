@@ -167,6 +167,42 @@ az deployment group create \
 
 ---
 
+## Customer-managed blob encryption keys (Azure Key Vault)
+
+Build the LWS image with `--features crypt-azure-kv` and set
+`SOLID_SERVER_CRYPT_PROVIDER=azure-kv` plus `SOLID_SERVER_CRYPT_AZURE_KEY_URL` to the
+versionless key URL (`https://<vault>/keys/<name>`). The server calls `wrapKey`/`unwrapKey`
+with a managed identity; `SOLID_SERVER_CRYPT_AZURE_WRAP_ALG` chooses `RSA-OAEP-256`
+(default) or `A256KW`, the latter for an AES key on Managed HSM. Pass the user-assigned
+identity's client id in `AZURE_CLIENT_ID` when the workload has more than one identity.
+
+`crypt-key-vault-access.bicep` grants that identity — and only that identity — the two
+data-plane operations the provider calls:
+
+```bash
+az deployment group create --resource-group sparq-lws-rg \
+  --template-file deploy/azure/crypt-key-vault-access.bicep \
+  --parameters vaultName=<VAULT> keyName=blob-kek \
+               workloadPrincipalId=<IDENTITY_PRINCIPAL_ID> rbacAuthorization=true
+```
+
+On an RBAC vault the assignment is scoped to the single key and uses the built-in Key Vault
+Crypto User role, which grants no key creation, rotation, deletion or export. On a legacy
+access-policy vault the snippet writes a policy listing only `wrapKey` and `unwrapKey`;
+access policies cannot be scoped to one key, which is a reason to prefer an RBAC vault. No
+human principal is granted `unwrapKey` by either path.
+
+Key Vault's wrap operations accept no additional authenticated data, so the server seals a
+commitment to the pod and storage scheme alongside the data key inside the wrapped block and
+checks it after unwrapping; a data key presented under another pod's context fails closed.
+
+Turn on the vault's `AuditEvent` diagnostic setting so each `unwrapKey` is auditable. **The
+sparq index directory holds the RDF graph in plaintext on disk**, so it must sit on a
+CMK-encrypted Azure Disk; byte-plane encryption does not protect against a root
+administrator on the running host.
+
+---
+
 ## Rebuilding the ARM JSON from Bicep
 
 The `azuredeploy.json` files are compiled outputs of the Bicep sources. To rebuild:

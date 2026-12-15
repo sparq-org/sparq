@@ -532,12 +532,29 @@ generation. A later independent request can retry after a failed call.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `SOLID_SERVER_CRYPT_PROVIDER` | `none` | `none` keeps plaintext writes. `local` requires the default-off native `crypt` feature. `aws-kms` and `azure-kv` refuse startup as not built. |
+| `SOLID_SERVER_CRYPT_PROVIDER` | `none` | `none` keeps plaintext writes. `local` requires the default-off native `crypt` feature, `aws-kms` requires `crypt-aws-kms`, `azure-kv` requires `crypt-azure-kv`. A provider this binary was not built with aborts the boot and names the missing feature. |
 | `SOLID_SERVER_CRYPT_LOCAL_KEK_FILE` | unset | Required for `local`: a regular file of exactly 32 raw bytes, with no group/other permissions (for example `0600`). |
+| `SOLID_SERVER_CRYPT_AWS_KMS_KEY_ID` | unset | Required for `aws-kms`: the key ARN, key id or alias. Recorded in each wrapped key, so the spelling must stay stable. |
+| `SOLID_SERVER_CRYPT_AWS_KMS_REGION` | from the key ARN | Signing region. Required when the key id is not an ARN. |
+| `SOLID_SERVER_CRYPT_AWS_KMS_ENDPOINT` | regional KMS endpoint | Override for a VPC interface endpoint or a local test endpoint. |
+| `SOLID_SERVER_CRYPT_AZURE_KEY_URL` | unset | Required for `azure-kv`: `https://<vault-host>/keys/<name>`, optionally versioned. Only the vault host and key name are pinned; the exact version comes from the vault. |
+| `SOLID_SERVER_CRYPT_AZURE_WRAP_ALG` | `RSA-OAEP-256` | `RSA-OAEP-256` or `A256KW`. Any other value aborts the boot. |
 | `SOLID_SERVER_CRYPT_DEK_TTL_SECS` | `600` | Non-negative integer seconds for every unwrapped DEK, including the current write key. `0` expires immediately; expiry re-unwraps and skips the unused reservation. |
 | `SOLID_SERVER_CRYPT_POD_SCOPE` | unset | Non-empty fixed Solid pod identity, otherwise the first path segment. LWS and subscription pools use the storage root and ignore this override. |
 
-The other encryption variables are read only when the provider is `local`.
+Each provider reads only its own variables. `aws-kms` signs `GenerateDataKey`/`Decrypt`
+with SigV4 under a KMS `EncryptionContext` of `{pod, scheme}`, taking the workload
+identity's credentials from `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` or the ECS /
+EKS Pod Identity container credential endpoint; instance-metadata and web-identity
+credentials are not implemented. `azure-kv` calls `wrapKey`/`unwrapKey` with a managed
+identity (`IDENTITY_ENDPOINT`/`IDENTITY_HEADER`, else instance metadata, with
+`AZURE_CLIENT_ID` selecting a user-assigned identity); because those operations take no
+additional authenticated data, the server seals a commitment to the pod and scheme inside
+the wrapped block and refuses a data key presented under another pod's context. Both
+providers hold the configured key reference in every wrapped-key record and refuse a record
+naming a different key before contacting the service. `deploy/aws/crypt-kms-*.json` and
+`deploy/azure/crypt-key-vault-access.bicep` grant those operations to the workload identity
+alone.
 Native boot constructs one decorator per exclusive index, before sharing it with
 the router and reconciler. Boot checks every record's provider and local KEK
 identity, then unwraps one existing DEK plus every current DEK,

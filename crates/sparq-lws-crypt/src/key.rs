@@ -121,3 +121,20 @@ pub trait KeyProvider: Send + Sync {
     /// Unwrap a data key only under the same pod and scheme.
     async fn unwrap(&self, wrapped: &WrappedKey, context: &KeyContext) -> Result<SecretKey>;
 }
+
+/// Shared ownership forwards unchanged, so a runtime can select one of several
+/// compiled-in providers behind `Arc<dyn KeyProvider>` without a wrapper type.
+#[async_trait]
+impl<P: KeyProvider + ?Sized> KeyProvider for std::sync::Arc<P> {
+    fn id(&self) -> &str {
+        (**self).id()
+    }
+
+    async fn generate_data_key(&self, context: &KeyContext) -> Result<(SecretKey, WrappedKey)> {
+        (**self).generate_data_key(context).await
+    }
+
+    async fn unwrap(&self, wrapped: &WrappedKey, context: &KeyContext) -> Result<SecretKey> {
+        (**self).unwrap(wrapped, context).await
+    }
+}

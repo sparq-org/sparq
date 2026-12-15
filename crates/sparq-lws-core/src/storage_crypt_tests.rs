@@ -98,7 +98,7 @@ mod durable {
             EmbeddedSparqClient,
             sparq_lws_core::store::blob_crypt::EncryptingBlobStore<
                 NativeBlobs,
-                sparq_lws_crypt::LocalKeyProvider,
+                super::SelectedKeyProvider,
             >,
         >,
     ) {

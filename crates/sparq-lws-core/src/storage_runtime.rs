@@ -26,14 +26,153 @@ const ENV_CRYPT_KEK: &str = "SOLID_SERVER_CRYPT_LOCAL_KEK_FILE";
 const ENV_CRYPT_TTL: &str = "SOLID_SERVER_CRYPT_DEK_TTL_SECS";
 #[cfg(feature = "crypt")]
 const ENV_CRYPT_SCOPE: &str = "SOLID_SERVER_CRYPT_POD_SCOPE";
+#[cfg(feature = "crypt-aws-kms")]
+const ENV_CRYPT_AWS_KEY_ID: &str = "SOLID_SERVER_CRYPT_AWS_KMS_KEY_ID";
+#[cfg(feature = "crypt-aws-kms")]
+const ENV_CRYPT_AWS_REGION: &str = "SOLID_SERVER_CRYPT_AWS_KMS_REGION";
+#[cfg(feature = "crypt-aws-kms")]
+const ENV_CRYPT_AWS_ENDPOINT: &str = "SOLID_SERVER_CRYPT_AWS_KMS_ENDPOINT";
+#[cfg(feature = "crypt-azure-kv")]
+const ENV_CRYPT_AZURE_KEY_URL: &str = "SOLID_SERVER_CRYPT_AZURE_KEY_URL";
+#[cfg(feature = "crypt-azure-kv")]
+const ENV_CRYPT_AZURE_WRAP_ALG: &str = "SOLID_SERVER_CRYPT_AZURE_WRAP_ALG";
+
+/// The key-encryption key the selected provider will use. Only the variants whose
+/// build feature is enabled exist, so an unbuilt provider cannot be constructed.
+#[cfg(feature = "crypt")]
+#[derive(Debug)]
+enum CryptKeys {
+    Local {
+        kek_file: PathBuf,
+    },
+    #[cfg(feature = "crypt-aws-kms")]
+    AwsKms {
+        key_id: String,
+        region: String,
+        endpoint: Option<String>,
+    },
+    #[cfg(feature = "crypt-azure-kv")]
+    AzureKeyVault {
+        key_url: String,
+        algorithm: sparq_lws_crypt::WrapAlgorithm,
+    },
+}
 
 #[cfg(feature = "crypt")]
 #[derive(Debug)]
 struct CryptConfig {
-    kek_file: PathBuf,
+    keys: CryptKeys,
     ttl: Duration,
     lws: bool,
     pod: Option<String>,
+}
+
+/// The one provider type the encrypted runtime is generic over. Selection is a
+/// runtime choice, so the decorator holds the provider behind a shared trait
+/// object rather than one concrete type per build.
+#[cfg(feature = "crypt")]
+pub(super) type SelectedKeyProvider = std::sync::Arc<dyn sparq_lws_crypt::KeyProvider>;
+
+#[cfg(feature = "crypt")]
+impl CryptKeys {
+    /// Construct the configured provider, validating the local KEK file or the
+    /// cloud key reference before any blob is written.
+    fn provider(&self) -> io::Result<SelectedKeyProvider> {
+        match self {
+            Self::Local { kek_file } => Ok(std::sync::Arc::new(
+                sparq_lws_crypt::LocalKeyProvider::from_file(kek_file)
+                    .map_err(|error| invalid(format!("{ENV_CRYPT_KEK}: {error}")))?,
+            )),
+            #[cfg(feature = "crypt-aws-kms")]
+            Self::AwsKms {
+                key_id,
+                region,
+                endpoint,
+            } => {
+                let mut options = sparq_lws_crypt::AwsKmsOptions::new(key_id, region);
+                if let Some(endpoint) = endpoint {
+                    options.endpoint = endpoint.clone();
+                }
+                Ok(std::sync::Arc::new(
+                    sparq_lws_crypt::AwsKmsKeyProvider::from_env(options).map_err(|error| {
+                        invalid(format!("{ENV_CRYPT_AWS_KEY_ID}: {error}"))
+                    })?,
+                ))
+            }
+            #[cfg(feature = "crypt-azure-kv")]
+            Self::AzureKeyVault { key_url, algorithm } => Ok(std::sync::Arc::new(
+                sparq_lws_crypt::AzureKeyVaultKeyProvider::from_env(
+                    sparq_lws_crypt::AzureKeyVaultOptions::new(key_url, *algorithm),
+                )
+                .map_err(|error| invalid(format!("{ENV_CRYPT_AZURE_KEY_URL}: {error}")))?,
+            )),
+        }
+    }
+}
+
+/// Read the selected provider's key settings. The provider name has already been
+/// checked against the features this binary was built with.
+#[cfg(feature = "crypt")]
+fn crypt_keys(
+    provider: &str,
+    mut var: impl FnMut(&str) -> Option<String>,
+    path: impl Fn(Option<String>) -> Option<PathBuf>,
+) -> io::Result<CryptKeys> {
+    let required = |value: Option<String>, key: &str| {
+        value
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| invalid(format!("{key} is required for provider={provider}")))
+    };
+    #[cfg(not(any(feature = "crypt-aws-kms", feature = "crypt-azure-kv")))]
+    let _ = &required;
+    match provider {
+        #[cfg(feature = "crypt-aws-kms")]
+        "aws-kms" => {
+            let key_id = required(var(ENV_CRYPT_AWS_KEY_ID), ENV_CRYPT_AWS_KEY_ID)?;
+            // A key ARN already names its region; anything else must say so.
+            let region = match var(ENV_CRYPT_AWS_REGION)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+            {
+                Some(region) => region,
+                None => sparq_lws_crypt::AwsKmsOptions::region_from_key_arn(&key_id)
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "{ENV_CRYPT_AWS_REGION} is required unless {ENV_CRYPT_AWS_KEY_ID} is a key ARN"
+                        ))
+                    })?,
+            };
+            Ok(CryptKeys::AwsKms {
+                key_id,
+                region,
+                endpoint: var(ENV_CRYPT_AWS_ENDPOINT)
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty()),
+            })
+        }
+        #[cfg(feature = "crypt-azure-kv")]
+        "azure-kv" => Ok(CryptKeys::AzureKeyVault {
+            key_url: required(var(ENV_CRYPT_AZURE_KEY_URL), ENV_CRYPT_AZURE_KEY_URL)?,
+            algorithm: match var(ENV_CRYPT_AZURE_WRAP_ALG)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+            {
+                None => sparq_lws_crypt::WrapAlgorithm::RsaOaep256,
+                Some(value) => sparq_lws_crypt::WrapAlgorithm::parse(&value).map_err(|_| {
+                    invalid(format!(
+                        "{ENV_CRYPT_AZURE_WRAP_ALG} must be RSA-OAEP-256 or A256KW"
+                    ))
+                })?,
+            },
+        }),
+        _ => Ok(CryptKeys::Local {
+            kek_file: path(var(ENV_CRYPT_KEK)).ok_or_else(|| {
+                invalid(format!("{ENV_CRYPT_KEK} is required for provider=local"))
+            })?,
+        }),
+    }
 }
 
 pub(super) struct StorageConfig {
@@ -162,36 +301,33 @@ impl StorageConfig {
         let _ = wait;
         let allow_inconsistent = var(ENV_ALLOW_INCONSISTENT).as_deref() == Some("1");
         let provider = var(ENV_CRYPT_PROVIDER).unwrap_or_else(|| "none".into());
-        let encrypted = match provider.trim().to_ascii_lowercase().as_str() {
-            "none" => false,
-            "local" => {
-                #[cfg(not(feature = "crypt"))]
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!("{ENV_CRYPT_PROVIDER}=local is not built; enable the `crypt` feature"),
-                ));
-                #[cfg(feature = "crypt")]
-                true
-            }
-            "aws-kms" | "azure-kv" => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!("{ENV_CRYPT_PROVIDER}={provider} is not built"),
-                ))
-            }
+        let provider = provider.trim().to_ascii_lowercase();
+        // Each provider has its own build feature, so a runtime selection the binary
+        // cannot honour aborts the boot instead of falling back to plaintext.
+        let (feature, built) = match provider.as_str() {
+            "none" => ("", true),
+            "local" => ("crypt", cfg!(feature = "crypt")),
+            "aws-kms" => ("crypt-aws-kms", cfg!(feature = "crypt-aws-kms")),
+            "azure-kv" => ("crypt-azure-kv", cfg!(feature = "crypt-azure-kv")),
             _ => {
                 return Err(invalid(format!(
                     "{ENV_CRYPT_PROVIDER} must be none, local, aws-kms or azure-kv"
                 )))
             }
         };
-        #[cfg(not(feature = "crypt"))]
-        let _ = encrypted;
+        if !built {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "{ENV_CRYPT_PROVIDER}={provider} is not built; enable the `{feature}` feature"
+                ),
+            ));
+        }
         #[cfg(feature = "crypt")]
-        let crypt = if encrypted {
-            let kek_file = path(var(ENV_CRYPT_KEK)).ok_or_else(|| {
-                invalid(format!("{ENV_CRYPT_KEK} is required for provider=local"))
-            })?;
+        let crypt = if provider == "none" {
+            None
+        } else {
+            let keys = crypt_keys(&provider, &mut var, path)?;
             let ttl = match var(ENV_CRYPT_TTL) {
                 None => sparq_lws_core::store::blob_crypt::DEFAULT_DEK_TTL,
                 Some(raw) => Duration::from_secs(raw.trim().parse::<u64>().map_err(|_| {
@@ -207,14 +343,12 @@ impl StorageConfig {
                 )));
             }
             Some(CryptConfig {
-                kek_file,
+                keys,
                 ttl,
                 pod,
                 lws: var("SOLID_SERVER_PROTOCOL")
                     .is_some_and(|value| value.trim().eq_ignore_ascii_case("lws")),
             })
-        } else {
-            None
         };
         Ok(Self {
             backend: backend.unwrap_or_else(|| {
@@ -278,19 +412,14 @@ impl StorageConfig {
         &self,
         index: std::sync::Arc<dyn sparq_lws_core::store::SparqClient>,
         blob: B,
-    ) -> io::Result<
-        sparq_lws_core::store::blob_crypt::EncryptingBlobStore<
-            B,
-            sparq_lws_crypt::LocalKeyProvider,
-        >,
-    > {
+    ) -> io::Result<sparq_lws_core::store::blob_crypt::EncryptingBlobStore<B, SelectedKeyProvider>>
+    {
         use sparq_lws_core::store::blob_crypt::{CryptOptions, CryptScheme, EncryptingBlobStore};
         let crypt = self
             .crypt
             .as_ref()
             .ok_or_else(|| invalid("encryption is not configured"))?;
-        let provider = sparq_lws_crypt::LocalKeyProvider::from_file(&crypt.kek_file)
-            .map_err(|error| invalid(format!("{ENV_CRYPT_KEK}: {error}")))?;
+        let provider = crypt.keys.provider()?;
         let mut options = CryptOptions::default();
         options.ttl = crypt.ttl;
         let scheme = if crypt.lws {

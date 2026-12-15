@@ -373,6 +373,12 @@ h3-quinn = "0.0.10"
 [features]
 # Native envelope encryption, like authn-saml: explicitly enabled at build and runtime.
 crypt = ["dep:sparq-lws-crypt", "dep:tracing", "dep:tracing-subscriber"]
+# Customer-managed keys in a cloud KMS (P1-3), one feature per provider so a deployment
+# links only the provider it uses and the default build links neither. Each adds the
+# matching default-off feature on `sparq-lws-crypt`; `SOLID_SERVER_CRYPT_PROVIDER` then
+# selects it at runtime, and a selection this binary was not built with aborts the boot.
+crypt-aws-kms = ["crypt", "sparq-lws-crypt/aws-kms"]
+crypt-azure-kv = ["crypt", "sparq-lws-crypt/azure-kv"]
 # Optional native object-store adapter; provider features are selected on its dependency.
 blob-object = ["dep:sparq-lws-blob-object"]
 # Reusable backend contract suite for downstream adapters.

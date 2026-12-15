@@ -1,0 +1,15 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "SparqLwsBlobEnvelopeKeys",
+      "Effect": "Allow",
+      "Action": ["kms:GenerateDataKey", "kms:Decrypt", "kms:DescribeKey"],
+      "Resource": "arn:aws:kms:<REGION>:<ACCOUNT>:key/<KEY_ID>",
+      "Condition": {
+        "ForAllValues:StringEquals": { "kms:EncryptionContextKeys": ["pod", "scheme"] },
+        "StringEquals": { "kms:EncryptionAlgorithm": "SYMMETRIC_DEFAULT" }
+      }
+    }
+  ]
+}
