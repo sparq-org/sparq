@@ -887,3 +887,93 @@ fn canonical_witness_paths_bind_the_signed_member_and_public_depth() {
         Error::Invalid("issuer membership root".into())
     );
 }
+
+#[test]
+fn issuer_suites_require_a_time_zone_on_the_creation_time() {
+    use sparq_merkle_suite::{hbs, mldsa, Fr};
+    use sparq_zk_query::{capacity::OpeningProfile, credential_pq::PqCredential};
+    let source = "<urn:a> <urn:p> <urn:o> .";
+    let config = |suite: &str, created: &str| {
+        format!("_:proof <https://w3id.org/security#cryptosuite> \"{suite}\" .\n_:proof <https://w3id.org/security#verificationMethod> <urn:method> .\n_:proof <http://purl.org/dc/terms/created> \"{created}\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n")
+    };
+    let mut hbs_key = sparq_zk::hbs::SecretKey::generate(
+        sparq_zk::hbs::Params::SUITE,
+        Fr::from(19u64),
+        17,
+        3,
+        |_, _, _| Ok(()),
+    )
+    .unwrap();
+    let mldsa_key = mldsa::signing_key([23; 32]);
+    for (created, zoned) in [
+        ("2026-12-01T12:00:00Z", true),
+        ("2026-12-01T12:00:00+01:00", true),
+        ("2024-02-29T24:00:00Z", true),
+        ("2026-12-01T12:00:00", false),
+        ("2024-02-29T24:00:00", false),
+    ] {
+        let mut merkle = authenticated::sign(source, 0);
+        merkle.credential = sparq_merkle_suite::poseidon::issue(
+            source,
+            &config("schnorr-poseidon2-merkle-2026", created),
+            &sparq_zk::sig::SecretKey::from_seed(19),
+            Fr::from(101u64),
+        )
+        .unwrap();
+        let public = hbs_key.public_key();
+        let hash_based = PqCredential::hash_based(
+            hbs::issue(
+                source,
+                &config(hbs::LMS_POSEIDON2_MERKLE_2026, created),
+                &mut hbs_key,
+                Fr::from(101u64),
+            )
+            .unwrap(),
+            public,
+        );
+        let ml_dsa = PqCredential::ml_dsa(
+            mldsa::issue(
+                source,
+                &config(mldsa::MLDSA44_POSEIDON2_MERKLE_2026, created),
+                &mldsa_key,
+                Fr::from(101u64),
+            )
+            .unwrap(),
+            mldsa::public_key(&mldsa_key),
+        );
+        let refused =
+            |r: Result<_, Error>| matches!(r, Err(Error::Invalid(s)) if s == "credential created");
+        let results = [
+            refused(merkle.metadata().map(|_| ())),
+            refused(
+                merkle
+                    .cells_with_profile(0, OpeningProfile::Extended)
+                    .map(|_| ()),
+            ),
+            refused(hash_based.metadata().map(|_| ())),
+            refused(
+                hash_based
+                    .cells_with_profile(0, OpeningProfile::Extended)
+                    .map(|_| ()),
+            ),
+            refused(ml_dsa.metadata().map(|_| ())),
+            refused(
+                ml_dsa
+                    .cells_with_profile(0, OpeningProfile::Extended)
+                    .map(|_| ()),
+            ),
+        ];
+        assert_eq!(results, [!zoned; 6], "{created}");
+        if zoned {
+            merkle
+                .cells_with_profile(0, OpeningProfile::Extended)
+                .unwrap();
+            hash_based
+                .cells_with_profile(0, OpeningProfile::Extended)
+                .unwrap();
+            ml_dsa
+                .cells_with_profile(0, OpeningProfile::Extended)
+                .unwrap();
+        }
+    }
+}

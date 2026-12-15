@@ -250,7 +250,9 @@ RDFC-1.0 canonicalization, signing or DID resolution. A rejected option returns
   The signed RDF keeps the original spelling and `xsd:dateTime` datatype.
   Verification, `ProofConfig::validate` and `sparq_vc::validate_created(value)?`
   accept legacy timestamps without an offset. Interpret those as UTC for time
-  comparisons and preserve the original spelling for verification.
+  comparisons and preserve the original spelling for verification. Use
+  `sparq_vc::validate_created_zoned(value)?` where a reader must refuse them, as
+  the circuit query method does for `ecdsa-rdfc-2019` credentials.
 
 ```rust
 use sparq_vc::{ProofConfig, ProofOptionError};
