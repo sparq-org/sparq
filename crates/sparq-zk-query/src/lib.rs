@@ -8,6 +8,7 @@ mod construct;
 pub mod credential;
 mod credential_content;
 pub mod credential_graphs;
+pub mod credential_pq;
 mod disclosure;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod driver;

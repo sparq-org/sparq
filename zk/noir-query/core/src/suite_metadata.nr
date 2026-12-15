@@ -127,6 +127,35 @@ fn finish_opening<let N: u32, let C: u32>(quads: [[TermCell; 4]; N], salts: [Fie
     OpenedCredential { quads, count, root, content, message, created_at, created, verification_key: key, verification_method: method }
 }
 
+/// Digest opening for another suite member: the caller supplies the member's
+/// verification-key cell and suite identifier and verifies its signature on
+/// the returned message.
+pub fn open_digest_credential_keyed<let N: u32, let L: u32, let C: u32, let V: u32, let D: u32, let G: u32>(
+    raw: [DigestQuadOpening<L, D, G>; N], salts: [Field; N], salt: Field, count: u32,
+    configuration: [u128; 2], created_raw: BoundedTermOpening<C, D, G>, method_raw: BoundedTermOpening<V, D, G>,
+    key: TermCell, suite: Field, credential_index: u32,
+) -> OpenedCredential<N> {
+    assert(credential_index < 0xffffffff, "credential scope capacity");
+    let scope = credential_index + 1;
+    let quads = open_credential_digest_quads(raw, scope);
+    for i in 0..N {
+        for j in 0..4 {
+            let cell = quads[i][j];
+            if cell.bound() & (cell.kind() == crate::suite_constants::KIND_BLANK_NODE) {
+                assert(cell.credential() == scope, "credential blank-node scope");
+            }
+        }
+    }
+    let (root, content) = credential_root_and_content(quads, salts, salt, count);
+    let created_at = open_bounded_cell(created_raw, 0);
+    assert(!created_at.bound() | (created_at.kind() == 3), "created must be a literal");
+    let created = open_time(created_at, BoundedVec::from_parts_unchecked(created_raw.lexical, created_raw.lexical_len));
+    let method = open_bounded_cell(method_raw, 0);
+    assert(!method.bound() | (method.kind() == 1), "verification method must be an IRI");
+    let message = crate::suite::signed_message_for_suite(suite, salt, count, root, configuration, metadata_digest(created_at, key, method));
+    OpenedCredential { quads, count, root, content, message, created_at, created, verification_key: key, verification_method: method }
+}
+
 pub fn open_credential_hidden<let N: u32, let L: u32, let C: u32, let V: u32>(
     raw: [[TermOpening<L>;4];N], salts: [Field;N], salt: Field, count: u32,
     configuration: [u128;2], created_raw: TermOpening<C>, method_raw: TermOpening<V>, pk: Point, credential_index: u32,

@@ -5866,6 +5866,7 @@ dependencies = [
  "getrandom 0.3.4",
  "getrandom 0.4.2",
  "hmac",
+ "ml-dsa",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",
  "serde_json",

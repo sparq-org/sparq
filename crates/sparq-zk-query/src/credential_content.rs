@@ -18,13 +18,17 @@ pub(crate) struct ContentValue {
 /// The signed tree requires the signed count and strictly increasing
 /// unsalted quad hashes, so the signed order is the increasing order.
 pub(crate) fn content_value(credential: &Credential) -> Result<ContentValue, Error> {
-    let quads = credential.quads()?;
-    if quads.len() != credential.credential.count as usize {
+    content_value_of(&credential.quads()?, credential.credential.count)
+}
+
+/// The content value of any Poseidon2 Merkle member's signed quads.
+pub(crate) fn content_value_of(quads: &[oxrdf::Quad], count: u32) -> Result<ContentValue, Error> {
+    if quads.len() != count as usize {
         return Err(Error::Invalid("credential quad count".into()));
     }
     let mut quad_hashes = Vec::with_capacity(quads.len());
     let mut previous = None;
-    for quad in &quads {
+    for quad in quads {
         let hash = suite::quad_hash(quad).map_err(|e| Error::Invalid(e.to_string()))?;
         if previous.is_some_and(|prior| prior >= hash) {
             return Err(Error::Invalid("credential quad order".into()));

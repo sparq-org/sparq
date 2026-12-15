@@ -1,6 +1,6 @@
 # sparq-zk-query
 
-Research grade, externally unaudited, unpublished and opt-in. The default compiler uses Noir. [Native ACIR](../sparq-zk-acir) uses `Compiler::native` with its own key cache.
+Research grade, externally unaudited, unpublished and opt-in. The default compiler uses Noir and UltraHonk. [Native ACIR](../sparq-zk-acir) uses `Compiler::native` with its own key cache.
 
 ## ✨ Compiler contracts
 
@@ -45,14 +45,14 @@ path length before bounded padding. The public accepted-snapshot set depth is se
 
 ## 🚀 Host contracts
 
-Run `cargo test -p sparq-zk-query`. The default-off `ordered-json` feature selects
-serde_json's insertion-order map backend for canonicalization regression tests;
-run it with `cargo test -p sparq-zk-query --features ordered-json`.
+Run `cargo test -p sparq-zk-query`. The default-off `ordered-json` feature selects serde_json's
+insertion-order maps for canonicalization tests. Run `cargo test -p sparq-zk-query --features ordered-json`.
 `SPARQ_NOIR_QUERY_SEED` optionally seeds the interpreter differential test; unset, it replays fixed regression seeds. It affects test inputs only.
 
 `method::Compiler` provides `prepare`, `prove` and `verify`. Choose an artifact root outside a Nargo workspace;
 `with_crs_path` selects a writable CRS cache. Set `SPARQ_BB_PROVER` to a [trusted local prover](../../zk/gpu/README.md) for native proof generation only. It defaults to unset. Keep stock bb on PATH for keys and verification.
 Keys are cached by plan hash and trusted source. The holder checks the key before reading private inputs.
+The default-off native `provekit` feature adds `Compiler::provekit(root, zk, cli)` for SHA-256 and hiding witness commitments. Both parties need the [pinned CLI with ordered coefficients](../../skills/zk-query-proofs/references/query-method-contracts.md#provekit).
 
 `Request::new_authenticated` stores the key, issuer-set root, protocol request and bounds.
 `prepare_with_credential_quad_bounds` and `Request::new_authenticated_with_quad_bounds`

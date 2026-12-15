@@ -94,6 +94,45 @@ components whose UTF-8 byte length exceeds `u32::MAX`.
 configuration digest. Keep the unsalted quad digests and derived salts private.
 Guest adoption is tracked by [#7391](https://github.com/sparq-org/sparq/issues/7391).
 
+## Post-quantum issuer members (opt-in)
+
+Two further members share the Schnorr member's quads, salted tree, metadata and
+trust-set layout; only the issuer signature differs. Neither changes the default
+member or its keys.
+
+* `hbs::issue(document, proof_config, &mut sparq_zk::hbs::SecretKey, salt)`
+  (`lms-poseidon2-merkle-2026`) signs with a stateful LMS-shaped hash-based
+  signature over Poseidon2 (`sparq_zk::hbs`: Winternitz one-time keys under a
+  Merkle tree, parameter set `Params::SUITE`). The key is one-time per leaf.
+  `SecretKey::generate(params, seed, id, populated, reserve)` and
+  `SecretKey::restore(.., next, reserve)` take a mandatory counter hook
+  `reserve(id, expected, next)`: every signing call invokes it before computing
+  a signature, and it must atomically compare the issuer's durable,
+  rollback-protected counter with `expected` and advance it to `next`
+  (`HbsError::LeafReused` on mismatch, `HbsError::Persistence` on missing state
+  or an uncertain write). A restore from a stale snapshot therefore fails its
+  first reservation instead of reusing a leaf; a crash after a reservation
+  burns the reserved leaves. An always-`Ok` hook is for tests only.
+  `sign_with_leaf` also refuses a leaf at or below the local counter.
+  `populated` builds `2^populated` one-time keys and is capped at 16, so a
+  `Params::SUITE` key (height 20) signs at most 65,536 messages; the remaining
+  subtrees are pseudorandom roots. `hbs::verify`, `hbs::message`,
+  `hbs::key_word` and `hbs::multikey` mirror the Schnorr API.
+* `mldsa::issue(document, proof_config, &mldsa::SigningKey, salt)`
+  (`mldsa44-poseidon2-merkle-2026`) signs the 64-byte `signing_input(message)`
+  with deterministic ML-DSA-44. `mldsa::signing_key(seed)` derives a key;
+  `mldsa::verify_message` is the verifier's native check of a released message.
+  The Multikey carries the Poseidon2 digest of the encoded public key.
+* `hbs::holder_multikey(key)` renders a hash-preimage holder key
+  (`sparq_zk::hbs::holder_hash_key(secret)`) as the 65-byte `f`-prefixed
+  literal the Noir opening expects.
+
+The Noir side is `zk/compose/compose_core/src/hbs.nr` (in-circuit verifier,
+vectors cross-checked by `crates/sparq-zk/tests/hbs_noir_vectors.rs`) and
+`zk/noir-query/core/src/suite_pq.nr` (member openings and holder binding).
+Poseidon2 is not an approved LMS hash: the construction is LMS-shaped, not a
+conforming RFC 8554 implementation.
+
 ## Comparison keys
 
 `comparison_key(&literal)` returns the Poseidon2 class byte followed by its payload.

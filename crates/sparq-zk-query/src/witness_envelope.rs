@@ -129,7 +129,7 @@ fn empty_status() -> Value {
         "path":{"index":"0","siblings":vec!["0";32]},"purpose":vec![0;16],"purpose_len":0,
         "index":vec![0;20],"index_len":0,"size":vec![0;20],"size_len":0})
 }
-fn raw_credential(
+pub(super) fn raw_credential(
     c: Option<&Credential>,
     e: Option<&CredentialEvidence>,
     capacity: usize,

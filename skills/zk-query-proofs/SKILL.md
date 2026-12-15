@@ -93,6 +93,9 @@ Credential evidence follows presented credentials. Holder slots use the plan's c
 Leave both evidence lists empty when presenting no credentials.
 Leave status lists empty when status is disabled.
 For native `Answer::release`, build the vocabulary with `driver::release_vocabulary(&credentials, &result_terms)?`.
+The default-off native `sparq-zk-query/provekit` feature adds
+`Compiler::provekit(root, zk, cli)?`. Use the [pinned ProveKit build with ordered coefficients](references/query-method-contracts.md#provekit)
+on both sides. This research-grade, externally unaudited experiment keeps the classical issuer signature.
 For the research-grade, externally unaudited Rust alternative, see
 [direct ACIR](references/query-method-contracts.md#direct-acir). Check its resource,
 literal and operand limits before proving. Use `xsd:dateTime` for optional creation
@@ -537,6 +540,48 @@ admission section in the disclosure-planning reference.
 See [manifest recipes](references/manifest-recipes.md) for credential attestation,
 BGP scan and integer-FILTER proofs, full manifest verification, structural
 pre-checks and hidden-index revocation.
+
+## Post-quantum issuer members (opt-in)
+
+`Plan::with_issuer_suite(IssuerSuite::HashBased | IssuerSuite::MlDsa44)` selects
+an opt-in member for a canonical-envelope program. `IssuerSuite::Schnorr` is the
+default and leaves the plan encoding and generated program unchanged; the other
+members add their name to the plan encoding. Status and validity consumers are
+refused with these members; holder binding is a hash-preimage key.
+
+* `credential_pq::PqCredential::{hash_based, ml_dsa}` wrap a member credential;
+  `PqTrustMember` is a trust-set entry by key word; `credential_pq::derive_policy`
+  and `assemble_dataset` replace the Schnorr policy and dataset helpers.
+* `witness::prover_toml_pq(plan, credentials, trace, digest, salt, PqInput { .. })`
+  renders the witness. Holder evidence is `HashHolderWitness { secret }`; the
+  credential carries `credential_pq::holder_key_quads` under its subject.
+* `HashBased` verifies the issuer signature inside the proof (hidden signature
+  mode). `MlDsa44` uses the revealed signature mode: the proof releases each
+  signed message and key encoding, and the verifier calls
+  `credential_pq::verify_released(&released_signatures)` before accepting.
+  Released messages recur across presentations of one credential and link them.
+* Public request path: `credential_pq::PqPolicy { suite, members, envelope }`
+  is the verifier's suite, listed trust set and optional holder or freshness
+  rules (its Schnorr `trust_members` must be empty; status and validity are
+  refused). `Compiler::prepare_pq(query, bounds, &policy, quad_bounds, profile,
+  table_rows)` prepares the key; `Request::new_pq(stored, bounds, key, policy,
+  ..)` stores the suite and trust set, requires the accepted suite
+  `urn:sparq:cryptosuite:<IssuerSuite::name>`, adds `issuerSuite` to the
+  canonical request parameters and fixes the signature mode
+  (`with_signature_mode` to the other mode is refused). `Request::plan()`
+  rebuilds the plan with the stored suite; `Request::issuer_suite()` reads it.
+  `Compiler::prove_pq(&request, &credentials, salt, holders, holder_slots, now)`
+  returns a `credential_pq::Presentation`; `Compiler::verify_pq(&request,
+  &presentation, audience, store, now)` checks, before proof verification and
+  challenge consumption, that each released ML-DSA key is in the stored trust
+  set and that `verify_released` accepts the released message
+  (`Request::revealed_inputs_pq`); hash-based presentations must carry no
+  released signatures. A request without a post-quantum policy keeps the
+  default member and its unchanged plan bytes and canonical request.
+
+Not established: zero knowledge of the whole ProveKit proof, a current
+cryptanalysis of Poseidon2 at these parameters, and simulation extractability
+of the proof system, on which holder binding through the request digest relies.
 
 ## Honest scope (what is and isn't supported)
 

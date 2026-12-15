@@ -313,9 +313,41 @@ pub fn issue(
     key: &sig::SecretKey,
     salt: Fr,
 ) -> Result<Credential, Error> {
+    let tree = prepare(document, proof_config, SCHNORR_POSEIDON2_MERKLE_2026, salt)?;
+    let digest: [u8; 32] = Sha256::digest(tree.proof_config.as_bytes()).into();
+    let metadata = crate::metadata::from_configuration(&tree.proof_config, &key.public_key())?;
+    let signature = sig::sign_deterministic(
+        key,
+        &signed_message(salt, tree.count, tree.root, &digest, metadata.digest),
+    );
+    Ok(Credential {
+        document: tree.document,
+        proof_config: tree.proof_config,
+        salt,
+        count: tree.count,
+        root: tree.root,
+        signature,
+    })
+}
+
+/// Canonical document and configuration with their salted tree, before signing.
+pub(crate) struct Prepared {
+    pub document: String,
+    pub proof_config: String,
+    pub count: u32,
+    pub root: Fr,
+}
+
+/// Canonicalize, order quads by digest and build the salted tree for `suite`.
+pub(crate) fn prepare(
+    document: &str,
+    proof_config: &str,
+    suite: &str,
+    salt: Fr,
+) -> Result<Prepared, Error> {
     let document = sparq_canon::canonicalize_nquads(document)
         .map_err(|_| Error("document canonicalization rejected"))?;
-    let proof_config = crate::canonical_config(proof_config, SCHNORR_POSEIDON2_MERKLE_2026)?;
+    let proof_config = crate::canonical_config(proof_config, suite)?;
     let mut rows = Vec::new();
     for (q, line) in oxttl::NQuadsParser::new()
         .for_slice(document.as_bytes())
@@ -329,53 +361,63 @@ pub fn issue(
     rows.sort_unstable_by_key(|(q, _)| q.into_bigint());
     let count = u32::try_from(rows.len()).map_err(|_| Error("quad count exceeds member range"))?;
     let root = root(&rows.iter().map(|(q, _)| *q).collect::<Vec<_>>(), salt)?;
-    let digest: [u8; 32] = Sha256::digest(proof_config.as_bytes()).into();
-    let metadata = crate::metadata::from_configuration(&proof_config, &key.public_key())?;
-    let signature = sig::sign_deterministic(
-        key,
-        &signed_message(salt, count, root, &digest, metadata.digest),
-    );
-    Ok(Credential {
+    Ok(Prepared {
         document: rows.iter().map(|(_, line)| format!("{line}\n")).collect(),
         proof_config,
-        salt,
         count,
         root,
-        signature,
     })
+}
+
+/// Recheck canonical bytes, count and salted root of a held credential for
+/// `suite`; returns the configuration digest that the signed message binds.
+pub(crate) fn check_tree(
+    document: &str,
+    proof_config: &str,
+    suite: &str,
+    salt: Fr,
+    count: u32,
+    tree_root: Fr,
+) -> Result<[u8; 32], Error> {
+    let canonical_config = crate::canonical_config(proof_config, suite)?;
+    if canonical_config != proof_config {
+        return Err(Error("configuration is not canonical"));
+    }
+    let canonical = sparq_canon::canonicalize_nquads(document)
+        .map_err(|_| Error("document canonicalization rejected"))?;
+    let mut original = document.lines().collect::<Vec<_>>();
+    original.sort_unstable();
+    if original.join("\n") + "\n" != canonical {
+        return Err(Error("document is not canonical"));
+    }
+    let qs = oxttl::NQuadsParser::new()
+        .for_slice(document.as_bytes())
+        .map(|q| quad_hash(&q.map_err(|_| Error("quad parsing rejected"))?))
+        .collect::<Result<Vec<_>, _>>()?;
+    if qs.len() != count as usize || root(&qs, salt)? != tree_root {
+        return Err(Error("count or root differs"));
+    }
+    Ok(Sha256::digest(proof_config.as_bytes()).into())
 }
 
 /// Verify a whole credential held with its private salt, recomputing every quad,
 /// canonical label, key, order, tree, count, configuration, and signed message.
 pub fn verify(credential: &Credential, key: &sig::PublicKey) -> bool {
     let check = || -> Result<Fr, Error> {
-        let salt = credential.salt;
-        let proof_config =
-            crate::canonical_config(&credential.proof_config, SCHNORR_POSEIDON2_MERKLE_2026)?;
-        if proof_config != credential.proof_config {
-            return Err(Error("configuration is not canonical"));
-        }
-        let canonical = sparq_canon::canonicalize_nquads(&credential.document)
-            .map_err(|_| Error("document canonicalization rejected"))?;
-        let mut original = credential.document.lines().collect::<Vec<_>>();
-        original.sort_unstable();
-        if original.join("\n") + "\n" != canonical {
-            return Err(Error("document is not canonical"));
-        }
-        let qs = oxttl::NQuadsParser::new()
-            .for_slice(credential.document.as_bytes())
-            .map(|q| quad_hash(&q.map_err(|_| Error("quad parsing rejected"))?))
-            .collect::<Result<Vec<_>, _>>()?;
-        if qs.len() != credential.count as usize || root(&qs, salt)? != credential.root {
-            return Err(Error("count or root differs"));
-        }
-        let digest: [u8; 32] = Sha256::digest(proof_config.as_bytes()).into();
+        let digest = check_tree(
+            &credential.document,
+            &credential.proof_config,
+            SCHNORR_POSEIDON2_MERKLE_2026,
+            credential.salt,
+            credential.count,
+            credential.root,
+        )?;
         Ok(signed_message(
-            salt,
+            credential.salt,
             credential.count,
             credential.root,
             &digest,
-            crate::metadata::from_configuration(&proof_config, key)?.digest,
+            crate::metadata::from_configuration(&credential.proof_config, key)?.digest,
         ))
     };
     check().is_ok_and(|message| sig::verify(key, &message, &credential.signature))

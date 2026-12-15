@@ -56,7 +56,7 @@ pub(crate) fn cell(c: suite::TermCell) -> Cell {
 fn table_identity(cell: &suite::TermCell) -> Word {
     suite::field_bytes(cell.identity)
 }
-fn suite_error(e: sparq_merkle_suite::Error) -> Error {
+pub(crate) fn suite_error(e: sparq_merkle_suite::Error) -> Error {
     Error::Invalid(e.to_string())
 }
 
@@ -79,31 +79,7 @@ impl Credential {
             return Err(Error::Invalid("credential suite mismatch".into()));
         }
         let cells = self.cells(credential_index)?;
-        let limits = profile.limits();
-        for quad in self.quads()? {
-            if lexical_len(&quad.subject.into())? > limits.resource as usize
-                || quad.predicate.as_str().len() > limits.resource as usize
-                || lexical_len(&quad.object)? > limits.object as usize
-            {
-                return Err(Error::Capacity("opening profile lexical bytes".into()));
-            }
-        }
-        let metadata = self.metadata()?;
-        if metadata
-            .created
-            .as_ref()
-            .map(lexical_len)
-            .transpose()?
-            .is_some_and(|n| n > limits.created as usize)
-            || metadata
-                .verification_method
-                .as_ref()
-                .map(lexical_len)
-                .transpose()?
-                .is_some_and(|n| n > limits.method as usize)
-        {
-            return Err(Error::Capacity("opening profile metadata bytes".into()));
-        }
+        check_profile(&self.quads()?, &self.metadata()?, profile)?;
         Ok(cells)
     }
     /// Verify before generating a witness; the circuit independently checks it.
@@ -118,49 +94,7 @@ impl Credential {
         {
             return Err(Error::Invalid("issuer membership shape".into()));
         }
-        let scope = credential_index
-            .checked_add(1)
-            .ok_or_else(|| Error::Capacity("credential scope".into()))?;
-        let mut quads = vec![];
-        for quad in self.quads()? {
-            if quad.predicate.as_str() == VERIFIED_ISSUER {
-                return Err(Error::Excluded(
-                    "credential verifiedIssuer assertion".into(),
-                ));
-            }
-            if quad.graph_name != GraphName::DefaultGraph {
-                return Err(Error::Unsupported("credential named graph".into()));
-            }
-            let terms = [
-                Term::from(quad.subject.clone()),
-                Term::NamedNode(quad.predicate.clone()),
-                quad.object.clone(),
-            ];
-            for (position, term) in terms.iter().enumerate() {
-                let lexical = match term {
-                    Term::NamedNode(n) => n.as_str(),
-                    Term::BlankNode(n) => n.as_str(),
-                    Term::Literal(l) => l.value(),
-                    Term::Triple(_) => return Err(Error::Excluded("triple term".into())),
-                };
-                let capacity = if position < 2 {
-                    RESOURCE_CAPACITY
-                } else {
-                    LEXICAL_CAPACITY
-                };
-                if lexical.len() > capacity {
-                    return Err(Error::Capacity("opened lexical bytes".into()));
-                }
-            }
-            let encoded = suite::quad_cells(&quad, scope).map_err(suite_error)?;
-            quads.push([
-                cell(encoded[0].clone()),
-                cell(encoded[1].clone()),
-                cell(encoded[2].clone()),
-                Cell::default(),
-            ]);
-        }
-        Ok(CredentialCells { quads })
+        open_cells(self.quads()?, credential_index)
     }
     pub(crate) fn quads(&self) -> Result<Vec<Quad>, Error> {
         oxttl::NQuadsParser::new()
@@ -287,7 +221,90 @@ impl Credential {
     }
 }
 
-fn vc_subject(quads: &[Quad]) -> Result<oxrdf::NamedOrBlankNode, Error> {
+/// Opening-profile lexical bounds, shared by every suite member.
+pub(crate) fn check_profile(
+    quads: &[Quad],
+    metadata: &sparq_merkle_suite::metadata::Metadata,
+    profile: crate::capacity::OpeningProfile,
+) -> Result<(), Error> {
+    let limits = profile.limits();
+    for quad in quads {
+        if lexical_len(&quad.subject.clone().into())? > limits.resource as usize
+            || quad.predicate.as_str().len() > limits.resource as usize
+            || lexical_len(&quad.object)? > limits.object as usize
+        {
+            return Err(Error::Capacity("opening profile lexical bytes".into()));
+        }
+    }
+    if metadata
+        .created
+        .as_ref()
+        .map(lexical_len)
+        .transpose()?
+        .is_some_and(|n| n > limits.created as usize)
+        || metadata
+            .verification_method
+            .as_ref()
+            .map(lexical_len)
+            .transpose()?
+            .is_some_and(|n| n > limits.method as usize)
+    {
+        return Err(Error::Capacity("opening profile metadata bytes".into()));
+    }
+    Ok(())
+}
+
+/// Suite cells of verified credential quads, shared by every suite member.
+pub(crate) fn open_cells(
+    credential_quads: Vec<Quad>,
+    credential_index: u32,
+) -> Result<CredentialCells, Error> {
+    let scope = credential_index
+        .checked_add(1)
+        .ok_or_else(|| Error::Capacity("credential scope".into()))?;
+    let mut quads = vec![];
+    for quad in credential_quads {
+        if quad.predicate.as_str() == VERIFIED_ISSUER {
+            return Err(Error::Excluded(
+                "credential verifiedIssuer assertion".into(),
+            ));
+        }
+        if quad.graph_name != GraphName::DefaultGraph {
+            return Err(Error::Unsupported("credential named graph".into()));
+        }
+        let terms = [
+            Term::from(quad.subject.clone()),
+            Term::NamedNode(quad.predicate.clone()),
+            quad.object.clone(),
+        ];
+        for (position, term) in terms.iter().enumerate() {
+            let lexical = match term {
+                Term::NamedNode(n) => n.as_str(),
+                Term::BlankNode(n) => n.as_str(),
+                Term::Literal(l) => l.value(),
+                Term::Triple(_) => return Err(Error::Excluded("triple term".into())),
+            };
+            let capacity = if position < 2 {
+                RESOURCE_CAPACITY
+            } else {
+                LEXICAL_CAPACITY
+            };
+            if lexical.len() > capacity {
+                return Err(Error::Capacity("opened lexical bytes".into()));
+            }
+        }
+        let encoded = suite::quad_cells(&quad, scope).map_err(suite_error)?;
+        quads.push([
+            cell(encoded[0].clone()),
+            cell(encoded[1].clone()),
+            cell(encoded[2].clone()),
+            Cell::default(),
+        ]);
+    }
+    Ok(CredentialCells { quads })
+}
+
+pub(crate) fn vc_subject(quads: &[Quad]) -> Result<oxrdf::NamedOrBlankNode, Error> {
     let mut roots = quads.iter().filter(|q| {
         q.predicate == oxrdf::vocab::rdf::TYPE
             && q.object
@@ -301,7 +318,7 @@ fn vc_subject(quads: &[Quad]) -> Result<oxrdf::NamedOrBlankNode, Error> {
     }
 }
 
-fn property(
+pub(crate) fn property(
     quads: &[Quad],
     subject: &oxrdf::NamedOrBlankNode,
     predicate: &str,

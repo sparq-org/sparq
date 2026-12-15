@@ -75,6 +75,20 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             return Err(Error::Unsupported("ecdsa-rdfc-2019 opening mode".into()));
         }
     }
+    // Opt-in post-quantum members reuse the canonical envelope with their own
+    // opening, issuer key and hash-preimage holder evidence.
+    let suite = plan.issuer_suite();
+    let pq = suite.post_quantum();
+    if pq {
+        let f = plan.envelope_features();
+        if !canonical_envelope || ecdsa.is_some() || f.status || f.validity {
+            return Err(Error::Unsupported(format!("{} generation", suite.name())));
+        }
+    }
+    let (pq_proof, pq_open) = match suite {
+        crate::plan::IssuerSuite::HashBased => ("HbsCredentialProof", "open_slot_selected"),
+        _ => ("MlDsaCredentialProof", "open_released_slot_selected"),
+    };
     let hash: String = plan
         .hash_for(mode)
         .iter()
@@ -150,6 +164,10 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 writeln!(inputs, "    credential_{c}: [core::rdfc::Quad; {n}],\n    credential_proof_{c}: core::ecdsa::Proof<{}, {}>,", bytes.document_bytes, bytes.config_bytes).unwrap();
                 continue;
             }
+            if pq {
+                writeln!(inputs,"    credential_{c}: [core::ops_core_profile::QuadOpening<{resource}, {lexical}>; {n}],\n    credential_proof_{c}: core::suite_pq::{pq_proof}<{n}>,").unwrap();
+                continue;
+            }
             writeln!(inputs,"    credential_{c}: [core::ops_core_profile::QuadOpening<{resource}, {lexical}>; {n}],\n    credential_proof_{c}: core::ops_core_suite::BoundedCredentialProof<{n}>,").unwrap();
         }
         writeln!(
@@ -162,9 +180,14 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
         writeln!(inputs,"    credentials: [[[TermCell; 4]; {}]; {}],\n    counts: [u32; {}],\n    credential_count: u32,\n    presentation_salt: [u8; 32],",cap.quads_per_credential,cap.credentials,cap.credentials).unwrap();
     }
     if canonical_envelope && ecdsa.is_none() {
+        let evidence = if pq {
+            "core::suite_pq::HashHolderEvidence"
+        } else {
+            "core::envelope::HolderEvidence"
+        };
         writeln!(
             inputs,
-            "    holder_evidence: [core::envelope::HolderEvidence; {}],",
+            "    holder_evidence: [{evidence}; {}],",
             cap.credentials
         )
         .unwrap();
@@ -269,7 +292,11 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             if ecdsa.is_some() {
                 writeln!(source,"    let (opened_{c}, issuer_{c})=core::ecdsa::open_slot(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,revealed_messages[{c}],revealed_keys[{c}],policy);").unwrap();
             } else if canonical_envelope {
+                if pq {
+                    writeln!(source,"    let (opened_{c}, issuer_{c}, used_{c})=core::suite_pq::{pq_open}::<{n},{resource},{lexical},{method},{},{holder},{status},{validity},{freshness}>(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,revealed_messages[{c}],revealed_keys[{c}],policy,envelope_{c},holder_evidence);",cap.credentials).unwrap();
+                } else {
                 writeln!(source,"    let (opened_{c}, issuer_{c}, used_{c})=core::ops_core_envelope::open_slot_selected::<{n},{resource},{lexical},{method},{},{holder},{status},{validity},{freshness}>(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,revealed_messages[{c}],revealed_keys[{c}],policy,envelope_{c},holder_evidence);",cap.credentials).unwrap();
+                }
                 let previous = if c == 0 {
                     "holder_used_start".into()
                 } else {
@@ -303,7 +330,9 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             writeln!(source, "    let {dataset_name} = {assembled};").unwrap();
         }
         if canonical_envelope {
-            if ecdsa.is_none() {
+            if pq {
+                writeln!(source,"    core::suite_pq::check_selected_holders::<{holder},{}>(holder_used_{},holder_evidence);",cap.credentials,capacities.len()-1).unwrap();
+            } else if ecdsa.is_none() {
                 writeln!(source,"    core::ops_core_envelope::check_selected_holders::<{holder},{}>(request_digest,holder_used_{},holder_evidence);",cap.credentials,capacities.len()-1).unwrap();
             }
             if plan.nodes.iter().any(|n| {

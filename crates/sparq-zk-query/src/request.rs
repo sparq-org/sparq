@@ -11,9 +11,10 @@ use sparq_query_protocol::{
 pub use crate::issuer_policy::IssuerPolicy;
 use crate::{
     capacity::{Bounds, OpeningProfile},
+    credential_pq::{self, PqPolicy},
     envelope_policy::{self, PolicyInput},
     lower::lower_with_table_rows,
-    plan::{CommitmentHash, EnvelopeFeatures, Plan, ResultForm},
+    plan::{CommitmentHash, EnvelopeFeatures, IssuerSuite, Plan, ResultForm},
     Error,
 };
 
@@ -41,6 +42,11 @@ impl SignatureMode {
     }
 }
 
+enum Authorization {
+    Envelope(crate::statement::EnvelopeInputs),
+    PostQuantum(PqPolicy),
+}
+
 /// Verifier-owned request. Validating detached issuer evidence leaves its
 /// canonical parameters and request digest unchanged.
 ///
@@ -59,6 +65,7 @@ pub struct Request {
     canonical_rdf: String,
     envelope: Option<crate::statement::EnvelopeInputs>,
     envelope_policy: Option<crate::envelope_policy::PolicyInput>,
+    pq_policy: Option<PqPolicy>,
     credential_quad_bounds: Vec<u32>,
     table_row_bounds: Option<Vec<u32>>,
     opening_profile: OpeningProfile,
@@ -105,6 +112,9 @@ pub(crate) fn shaped_plan(
 }
 
 pub fn descriptor(plan: &Plan, key: &[u8]) -> Result<MethodDescriptor, Error> {
+    let backend = BACKEND;
+    #[cfg(all(feature = "provekit", not(target_arch = "wasm32")))]
+    let backend = crate::driver::provekit::backend_id(key).unwrap_or(backend);
     let mut parameters = plan.hash().to_vec();
     let b = plan.bounds();
     for n in [b.credentials, b.quads_per_credential, b.rows_per_table]
@@ -121,7 +131,7 @@ pub fn descriptor(plan: &Plan, key: &[u8]) -> Result<MethodDescriptor, Error> {
         ArtifactIdentity::VerificationKey {
             vk_digest: Digest32::new(Sha256::digest(key).into()).map_err(Error::Protocol)?,
         },
-        Identifier::new(BACKEND).map_err(Error::Protocol)?,
+        Identifier::new(backend).map_err(Error::Protocol)?,
     )
     .map_err(Error::Protocol)
 }
@@ -296,13 +306,36 @@ impl Request {
             stored,
             bounds,
             key,
-            Some(envelope),
+            Some(Authorization::Envelope(envelope)),
             quad_bounds,
             OpeningProfile::EcdsaRdfc2019(bytes),
             table_rows,
         )?;
         request.ecdsa_members = set.members;
         Ok(request)
+    }
+
+    /// Store the verifier's PQ suite, listed trust set and preparation bounds.
+    /// The accepted suite IRI must be `urn:sparq:cryptosuite:` followed by
+    /// [`IssuerSuite::name`]. The suite fixes the signature mode.
+    pub fn new_pq(
+        stored: StoredRequest,
+        bounds: Bounds,
+        key: Vec<u8>,
+        policy: PqPolicy,
+        quad_bounds: Option<&[u32]>,
+        profile: OpeningProfile,
+        table_rows: Option<&[u32]>,
+    ) -> Result<Self, Error> {
+        Self::new_inner_with_profile(
+            stored,
+            bounds,
+            key,
+            Some(Authorization::PostQuantum(policy)),
+            quad_bounds,
+            profile,
+            table_rows,
+        )
     }
 
     /// Store the same opening profile used to prepare the verification key.
@@ -322,7 +355,9 @@ impl Request {
             stored,
             bounds,
             key,
-            Some(crate::statement::EnvelopeInputs::issuer_only(issuer_root)),
+            Some(Authorization::Envelope(
+                crate::statement::EnvelopeInputs::issuer_only(issuer_root),
+            )),
             quad_bounds,
             profile,
             None,
@@ -366,7 +401,7 @@ impl Request {
             stored,
             bounds,
             key,
-            Some(envelope),
+            Some(Authorization::Envelope(envelope)),
             quad_bounds,
             profile,
             table_rows,
@@ -385,7 +420,7 @@ impl Request {
             stored,
             bounds,
             key,
-            envelope,
+            envelope.map(Authorization::Envelope),
             quad_bounds,
             OpeningProfile::default(),
             None,
@@ -395,7 +430,7 @@ impl Request {
         stored: StoredRequest,
         bounds: Bounds,
         key: Vec<u8>,
-        envelope: Option<crate::statement::EnvelopeInputs>,
+        authorization: Option<Authorization>,
         quad_bounds: Option<&[u32]>,
         opening_profile: OpeningProfile,
         table_rows: Option<&[u32]>,
@@ -403,6 +438,17 @@ impl Request {
         if key.is_empty() {
             return Err(Error::Invalid("verification key".into()));
         }
+        let (envelope, pq_policy) = match authorization {
+            Some(Authorization::PostQuantum(policy)) => {
+                if opening_profile.ecdsa_bounds().is_some() {
+                    return Err(Error::Invalid("credential suite mismatch".into()));
+                }
+                (Some(policy.inputs()?), Some(policy))
+            }
+            Some(Authorization::Envelope(envelope)) => (Some(envelope), None),
+            None => (None, None),
+        };
+        let issuer_suite = pq_policy.as_ref().map(|p| p.suite).unwrap_or_default();
         let envelope_features = envelope
             .as_ref()
             .map(EnvelopeFeatures::from_policy)
@@ -417,6 +463,7 @@ impl Request {
                 table_rows,
                 commitment,
             )
+            .map(|plan| plan.with_issuer_suite(issuer_suite))
         };
         let mut plan = shape(CommitmentHash::Sha256)?;
         let credential_quad_bounds = plan.credential_quad_bounds();
@@ -429,9 +476,9 @@ impl Request {
         }
         if envelope.is_some() {
             let suite = if opening_profile.ecdsa_bounds().is_some() {
-                ECDSA_SUITE
+                ECDSA_SUITE.to_owned()
             } else {
-                SUITE
+                format!("urn:sparq:cryptosuite:{}", issuer_suite.name())
             };
             if requirements.source_evidence() != SourceEvidence::IssuerAuthenticated
                 || !requirements
@@ -487,6 +534,9 @@ impl Request {
         // The verifier's descriptor names the plan hash, which fixes the commitment
         // hash. SHA-256 is tried first, so earlier requests are reconstructed unchanged.
         if requirements.methods() != [descriptor(&plan, &key)?] {
+            if issuer_suite.post_quantum() {
+                return Err(Error::Invalid("method descriptor".into()));
+            }
             plan = shape(CommitmentHash::Poseidon2)
                 .ok()
                 .filter(|p| descriptor(p, &key).is_ok_and(|d| requirements.methods() == [d]))
@@ -500,12 +550,17 @@ impl Request {
             canonical_rdf: String::new(),
             envelope,
             envelope_policy: None,
+            pq_policy,
             credential_quad_bounds,
             table_row_bounds: table_rows.map(<[u32]>::to_vec),
             opening_profile,
             envelope_features,
             commitment_hash: plan.commitment_hash(),
-            signature_mode: SignatureMode::Hidden,
+            signature_mode: if issuer_suite == IssuerSuite::MlDsa44 {
+                SignatureMode::Revealed
+            } else {
+                SignatureMode::Hidden
+            },
             issuer_policy: IssuerPolicy::Listed,
             issuer_evidence_len: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -518,6 +573,9 @@ impl Request {
     /// The plan and key are shared by both modes.
     pub fn with_signature_mode(mut self, mode: SignatureMode) -> Result<Self, Error> {
         if self.signature_mode != mode {
+            if self.pq_policy.is_some() {
+                return Err(Error::Invalid("issuer suite fixes signature mode".into()));
+            }
             if self.issuer_policy == IssuerPolicy::Open {
                 return Err(Error::Invalid(
                     "open issuers require revealed signatures".into(),
@@ -539,11 +597,46 @@ impl Request {
     pub fn signature_mode(&self) -> SignatureMode {
         self.signature_mode
     }
+    /// The Merkle suite selected by the verifier, defaulting to Schnorr.
+    pub fn issuer_suite(&self) -> IssuerSuite {
+        self.pq_policy.as_ref().map(|p| p.suite).unwrap_or_default()
+    }
+    pub(crate) fn pq_policy(&self) -> Result<&PqPolicy, Error> {
+        self.pq_policy
+            .as_ref()
+            .ok_or_else(|| Error::Invalid("credential suite mismatch".into()))
+    }
+    /// Check the fixed disclosure mode and the native ML-DSA evidence before
+    /// rebuilding the proof's public inputs. Hash-based signatures stay private.
+    pub fn revealed_inputs_pq(
+        &self,
+        presentation: &credential_pq::Presentation,
+    ) -> Result<Option<crate::statement::RevealedInputs>, Error> {
+        let policy = self.pq_policy()?;
+        let signatures = &presentation.revealed_signatures;
+        self.check_signature_disclosure(presentation.signature_mode, signatures.len())?;
+        match policy.suite {
+            IssuerSuite::HashBased => Ok(None),
+            IssuerSuite::MlDsa44 => {
+                for signature in signatures {
+                    let key = sparq_merkle_suite::mldsa::key_word(&signature.key);
+                    if !policy.members.iter().any(|m| m.key_word == key) {
+                        return Err(Error::Invalid("revealed issuer key is untrusted".into()));
+                    }
+                }
+                credential_pq::verify_released(signatures).map(Some)
+            }
+            IssuerSuite::Schnorr => Err(Error::Invalid("credential suite mismatch".into())),
+        }
+    }
     /// Collect ordered issuer signatures for the presentation in revealed mode.
     pub fn disclosed_signatures(
         &self,
         credentials: &[crate::credential::Credential],
     ) -> Result<Vec<crate::statement::RevealedSignature>, Error> {
+        if self.pq_policy.is_some() {
+            return Err(Error::Invalid("credential suite mismatch".into()));
+        }
         match self.signature_mode {
             SignatureMode::Hidden => Ok(Vec::new()),
             SignatureMode::Revealed => {
@@ -561,6 +654,9 @@ impl Request {
         &self,
         presentation: &crate::presentation::Presentation,
     ) -> Result<Option<crate::statement::RevealedInputs>, Error> {
+        if self.pq_policy.is_some() {
+            return Err(Error::Invalid("credential suite mismatch".into()));
+        }
         self.require_issuer_evidence()?;
         let signatures = &presentation.revealed_signatures;
         self.check_signature_disclosure(presentation.signature_mode, signatures.len())?;
@@ -683,6 +779,7 @@ impl Request {
             self.table_row_bounds.as_deref(),
             self.commitment_hash,
         )
+        .map(|plan| plan.with_issuer_suite(self.issuer_suite()))
     }
     /// Per-table row capacities stored with the request, if any.
     pub fn table_row_bounds(&self) -> Option<&[u32]> {
@@ -744,6 +841,9 @@ fn canonical_request(request: &Request, plan: &Plan) -> Result<String, Error> {
             parameters["trustListDigest"] = serde_json::json!(URL_SAFE_NO_PAD.encode(sha256));
         }
         IssuerPolicy::Open => parameters["issuerPolicy"] = serde_json::json!("open"),
+    }
+    if plan.issuer_suite().post_quantum() {
+        parameters["issuerSuite"] = serde_json::json!(plan.issuer_suite().name());
     }
     // Omission is the canonical encoding of the registered SHA-256 commitment.
     if plan.commitment_hash() != CommitmentHash::Sha256 {

@@ -65,6 +65,11 @@ pub fn signed_message(salt: Field, count: u32, root: Field, config: [u128; 2], m
     Poseidon2::hash([MESSAGE_DOMAIN, SUITE_ID, salt, count as Field, root, config[0] as Field, config[1] as Field, metadata], 8)
 }
 
+/// The same message under another suite identifier (hash-based member).
+pub fn signed_message_for_suite(suite: Field, salt: Field, count: u32, root: Field, config: [u128; 2], metadata: Field) -> Field {
+    Poseidon2::hash([MESSAGE_DOMAIN, suite, salt, count as Field, root, config[0] as Field, config[1] as Field, metadata], 8)
+}
+
 /// Revealed mode releases only the salted signed message. Configuration is an
 /// agreed public input; salt, terms, count, root and signature remain private.
 pub(crate) fn tree_message<let N: u32>(quads: [[TermCell; 4]; N], salts: [Field; N], salt: Field, count: u32, config: [u128; 2], metadata: Field) -> Field {
