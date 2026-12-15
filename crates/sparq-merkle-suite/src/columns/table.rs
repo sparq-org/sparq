@@ -13,7 +13,7 @@ pub const PAGES: [(&str, usize); 5] = [
     ("urn:payments:returned", 8),
     ("urn:payments:category", 16),
 ];
-pub const TAG: u64 = u64::from_be_bytes(*b"EXACTTB1");
+pub const TAG: u64 = u64::from_be_bytes(*b"EXACTTB2");
 pub const IRI: u64 = 1;
 pub const BLANK: u64 = 2;
 pub const INT: u64 = 3;
@@ -26,7 +26,96 @@ pub const OTHER: u64 = 9;
 pub const DEC_ZERO: u64 = 10;
 pub const LANG_LONG: u64 = 11;
 /// Short language-tagged strings use a comparison family per normalized tag.
-pub const LANG_BASE: u64 = 12;
+pub const LANG_BASE: u64 = 15;
+pub const DATETIME: u64 = 12;
+pub const LOCAL_TIME: u64 = 13;
+pub const DURATION: u64 = 14;
+pub const TEXT_BASE: u128 = 1 << 120;
+pub const TIME_BASE: u128 = 1 << 121;
+pub const DURATION_BASE: u128 = 1 << 122;
+pub fn iri_base() -> Fr {
+    Fr::from(1u128 << 120) * Fr::from(1u128 << 121)
+}
+pub fn text_id(value: Fr, tag: Fr) -> Fr {
+    Fr::from(TEXT_BASE) + value + tag * Fr::from(1u128 << 125)
+}
+/// Canonical XSD duration of a minute offset in the timezone range.
+pub fn duration(minutes: i32) -> Term {
+    let h = minutes.unsigned_abs() / 60;
+    let m = minutes.unsigned_abs() % 60;
+    let mut s = String::from(if minutes < 0 { "-PT" } else { "PT" });
+    if h > 0 {
+        s += &format!("{h}H");
+    }
+    if m > 0 {
+        s += &format!("{m}M");
+    }
+    if minutes == 0 {
+        s += "0S";
+    }
+    Literal::new_typed_literal(s, oxrdf::vocab::xsd::DAY_TIME_DURATION).into()
+}
+fn offset(s: &str) -> Option<i32> {
+    let t = s.strip_prefix('-').unwrap_or(s).strip_prefix("PT")?;
+    let (h, t) = t.split_once('H').unwrap_or(("0", t));
+    let h = h.parse::<i32>().ok()?;
+    let m = if matches!(t, "" | "0S") {
+        0
+    } else {
+        t.strip_suffix('M')?.parse::<i32>().ok()?
+    };
+    ((0..=14).contains(&h) && (0..60).contains(&m))
+        .then(|| (60 * h + m) * if s.starts_with('-') { -1 } else { 1 })
+}
+// Reversible local components alongside the independent instant key. The
+// zone tag distinguishes no zone, Z, positive and negative offsets.
+fn timestamp(l: &Literal) -> Option<(u64, i128, Fr)> {
+    use crate::key_class::*;
+    let s = l.value();
+    let k = crate::comparison_key(l);
+    if !s.is_ascii()
+        || !matches!(s.len(), 19 | 20 | 25)
+        || !matches!(k[0], DATE_TIME | LOCAL_DATE_TIME)
+        || s.as_bytes()[10] != b'T'
+        || s.starts_with("0000")
+    {
+        return None;
+    }
+    let field = |i: usize, n: usize| {
+        let text = &s[i..i + n];
+        if !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        text.parse::<u64>().ok()
+    };
+    let (tag, h, m) = match &s[19..] {
+        "" => (0, 0, 0),
+        "Z" => (1, 0, 0),
+        z if z.len() == 6 && matches!(z.as_bytes()[0], b'+' | b'-') && z.as_bytes()[3] == b':' => (
+            if z.starts_with('+') { 2 } else { 3 },
+            field(20, 2)?,
+            field(23, 2)?,
+        ),
+        _ => return None,
+    };
+    if h > 14 || m > 59 || (h == 14 && m != 0) || field(11, 2)? > 23 {
+        return None;
+    }
+    let code = field(0, 4)?
+        | field(5, 2)? << 14
+        | field(8, 2)? << 18
+        | field(11, 2)? << 23
+        | field(14, 2)? << 28
+        | field(17, 2)? << 34
+        | tag << 40
+        | h << 42
+        | m << 46;
+    Some((
+        if tag == 0 { LOCAL_TIME } else { DATETIME },
+        u64::from_be_bytes(k[1..9].try_into().ok()?) as i128,
+        Fr::from(TIME_BASE) + Fr::from(code),
+    ))
+}
 pub const SCALE: i128 = 1_000_000_000_000_000_000;
 pub const OFFSET: u128 = 1 << 110;
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
@@ -75,7 +164,7 @@ fn numeric(s: &str, decimal: bool) -> Option<i128> {
 
 fn string_key(s: &str) -> i128 {
     (0..12).fold(0, |v, i| {
-        v * 257 + s.as_bytes().get(i).map_or(0, |&b| i128::from(b) + 1)
+        v * 512 + s.as_bytes().get(i).map_or(0, |&b| i128::from(b) + 1)
     })
 }
 
@@ -92,10 +181,20 @@ pub fn encode(t: &Term) -> Result<[Fr; 3], Error> {
         + Fr::from(1u128 << 124) * Fr::from(1u128 << 124);
     let mut value = 0i128;
     let kind = match t {
-        Term::NamedNode(_) => IRI,
+        Term::NamedNode(i) => {
+            if i.as_str().len() <= 30 {
+                let mut bytes = [0u8; 30];
+                bytes[..i.as_str().len()].copy_from_slice(i.as_str().as_bytes());
+                id = iri_base() + Fr::from_be_bytes_mod_order(&bytes);
+            }
+            IRI
+        }
         Term::BlankNode(_) => BLANK,
         Term::Triple(_) => return Err(INVALID),
         Term::Literal(l) => {
+            if l.direction().is_some() {
+                return Err(INVALID);
+            }
             let s = l.value();
             match l.datatype().as_str().strip_prefix(XSD) {
                 Some("integer" | "decimal") => {
@@ -117,6 +216,24 @@ pub fn encode(t: &Term) -> Result<[Fr; 3], Error> {
                         OTHER
                     }
                 }
+                Some("dateTime") => {
+                    if let Some((kind, v, key)) = timestamp(l) {
+                        value = v;
+                        id = key;
+                        kind
+                    } else {
+                        OTHER
+                    }
+                }
+                Some("dayTimeDuration") => {
+                    if let Some(v) = offset(s).filter(|v| duration(*v) == *t) {
+                        value = v.into();
+                        id = Fr::from(DURATION_BASE) + Fr::from(value);
+                        DURATION
+                    } else {
+                        OTHER
+                    }
+                }
                 Some("date") => match date_code(l) {
                     Ok(d) => {
                         value = d.into();
@@ -134,6 +251,7 @@ pub fn encode(t: &Term) -> Result<[Fr; 3], Error> {
                 },
                 Some("string") if s.len() <= 12 => {
                     value = string_key(s);
+                    id = text_id(Fr::from(value), Fr::from(0));
                     STRING
                 }
                 Some("string") => {
@@ -141,15 +259,15 @@ pub fn encode(t: &Term) -> Result<[Fr; 3], Error> {
                     LONG
                 }
                 _ if l.language().is_some() => {
-                    if s.len() > 12 {
+                    let tag = l.language().expect("language").to_ascii_lowercase();
+                    if tag.len() > 12 && s.is_empty() {
+                        OTHER
+                    } else if s.len() > 12 || tag.len() > 12 {
                         LANG_LONG
                     } else {
-                        let tag = l.language().expect("language").to_ascii_lowercase();
-                        let h = Sha256::new_with_prefix(b"EXACTLG1")
-                            .chain_update(tag)
-                            .finalize();
-                        let family = Fr::from_be_bytes_mod_order(&h[..30]) + Fr::from(LANG_BASE);
-                        return Ok([id, family, Fr::from(string_key(s))]);
+                        let family = Fr::from(string_key(&tag)) + Fr::from(LANG_BASE);
+                        let value = Fr::from(string_key(s));
+                        return Ok([text_id(value, family), family, value]);
                     }
                 }
                 _ => OTHER,

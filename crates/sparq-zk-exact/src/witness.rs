@@ -53,6 +53,7 @@ impl Imported {
 pub struct Evidence {
     pub answer: bool,
     pub select: Option<crate::Select>,
+    pub graph: Option<crate::Construct>,
     pub commitment: Digest,
     pub proof: Vec<u8>,
 }
@@ -356,6 +357,7 @@ impl Approved {
         let relation = Relation::select(req, plan, selected, inputs)?;
         let answer = relation.statement.answer;
         let select = relation.statement.release.select.clone();
+        let graph = relation.statement.release.graph.clone();
         let commitment = encode(&relation.statement.commitment)
             .try_into()
             .map_err(|_| Error::Commitment)?;
@@ -371,6 +373,7 @@ impl Approved {
             &assignment,
         )?;
         let evidence = Evidence {
+            graph,
             select,
             answer,
             commitment,
@@ -400,8 +403,8 @@ impl VerifierKey {
             return Err(Error::Proof);
         }
         let release = if let Some(p) = &plan.program {
-            p.release(e.select.clone())?
-        } else if e.select.is_some() {
+            p.checked(e.select.clone(), e.graph.clone())?
+        } else if e.select.is_some() || e.graph.is_some() {
             return Err(Error::Encoding);
         } else {
             Default::default()

@@ -14,6 +14,9 @@ use sparq_merkle_suite::columns::table::{self, PAGES};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod eval;
+mod graph;
+pub use graph::Construct;
+use spargebra::algebra::{Function, OrderExpression, PropertyPathExpression as Path};
 mod release;
 pub(crate) use eval::Database;
 pub(crate) use release::Release;
@@ -37,11 +40,20 @@ enum Comparison {
     Ge,
 }
 #[derive(Debug, Clone, PartialEq)]
+enum Expr {
+    Term(Atom),
+    Truth(Box<Test>),
+    If(Box<Test>, Box<Self>, Box<Self>),
+    Coalesce(Vec<Self>),
+    Call(Function, Vec<Self>),
+    Math(char, Box<Self>, Box<Self>),
+}
+#[derive(Debug, Clone, PartialEq)]
 enum Test {
-    False,
-    Ebv(Atom),
+    In(Expr, Vec<Expr>),
+    Ebv(Expr),
     Bound(Var),
-    Compare(Comparison, Atom, Atom),
+    Compare(Comparison, Expr, Expr),
     Not(Box<Test>),
     And(Box<Test>, Box<Test>),
     Or(Box<Test>, Box<Test>),
@@ -51,7 +63,7 @@ enum Test {
 struct Aggregate {
     out: Var,
     name: F,
-    arg: Option<Atom>,
+    arg: Option<Expr>,
     distinct: bool,
 }
 #[derive(Debug, Clone, PartialEq)]
@@ -68,12 +80,27 @@ enum Op {
     Binary(Binary, Box<Node>, Box<Node>),
     Filter(Test, Box<Node>),
     Project(Box<Node>),
-    Extend(Var, Atom, Box<Node>),
+    Extend(Var, Expr, Box<Node>),
+    Order(Vec<(Expr, bool)>, Box<Node>),
+    Distinct(Box<Node>),
+    Slice(usize, usize, Box<Node>),
+    Hide(Var, Vec<Atom>, Box<Node>),
+    Closure(Atom, Atom, Var, Var, bool, bool, Box<Node>),
+    Construct(Vec<[Template; 3]>, Box<Node>),
     Group(Vec<Var>, Vec<Aggregate>, Box<Node>),
     Graph(Atom, Box<Node>),
 }
 #[derive(Debug, Clone, PartialEq)]
+enum Template {
+    Value(Atom),
+    Fresh(usize),
+}
+#[derive(Debug, Clone, PartialEq)]
 enum Multiplicity {
+    Support,
+    Window,
+    Reachable,
+    Triples,
     Occurrences,
     Cartesian,
     MatchesOrLeft,
@@ -99,6 +126,7 @@ pub(crate) struct Program {
     params: Vec<Term>,
     pub names: Option<Vec<String>>,
     pub source: String,
+    ordered: bool,
     pub limit: usize,
     output: Vec<Var>,
     slots: usize,
@@ -109,6 +137,7 @@ pub(crate) struct Program {
 impl PartialEq for Program {
     fn eq(&self, b: &Self) -> bool {
         self.root == b.root
+            && self.ordered == b.ordered
             && self.output == b.output
             && self.limit == b.limit
             && self.slots == b.slots
@@ -124,6 +153,7 @@ struct Compiler {
     params: Vec<Term>,
     work: usize,
     nodes: usize,
+    named_graphs: bool,
 }
 #[derive(Clone, Default)]
 struct Context {
@@ -174,7 +204,191 @@ impl Compiler {
             Ok(())
         }
     }
-    fn operand(&mut self, e: &E, ordered: bool) -> Result<Atom> {
+    fn expr(&mut self, e: &E, c: &Context, n: usize) -> Result<Expr> {
+        use Function::*;
+        self.charge(n.max(1))?;
+        Ok(match e {
+            E::Variable(_) | E::Literal(_) | E::NamedNode(_) => Expr::Term(self.atom(e)?),
+            E::If(a, b, d) => Expr::If(
+                Box::new(self.test(a, c, n)?),
+                Box::new(self.expr(b, c, n)?),
+                Box::new(self.expr(d, c, n)?),
+            ),
+            E::Coalesce(args) if !args.is_empty() => Expr::Coalesce(
+                args.iter()
+                    .map(|x| self.expr(x, c, n))
+                    .collect::<Result<_>>()?,
+            ),
+            E::UnaryPlus(a) | E::UnaryMinus(a) => {
+                let zero = Expr::Term(self.param(oxrdf::Literal::from(0).into())?);
+                Expr::Math(
+                    if matches!(e, E::UnaryPlus(_)) {
+                        '+'
+                    } else {
+                        '-'
+                    },
+                    Box::new(zero),
+                    Box::new(self.operand(a, false, c, n)?),
+                )
+            }
+            E::Add(a, b) | E::Subtract(a, b) | E::Multiply(a, b) | E::Divide(a, b) => {
+                self.charge(n * 24)?;
+                let op = match e {
+                    E::Add(..) => '+',
+                    E::Subtract(..) => '-',
+                    E::Multiply(..) => '*',
+                    _ => '/',
+                };
+                Expr::Math(
+                    op,
+                    Box::new(self.operand(a, false, c, n)?),
+                    Box::new(self.operand(b, false, c, n)?),
+                )
+            }
+            E::FunctionCall(f, args) => {
+                let literal = |i: usize| match args.get(i) {
+                    Some(E::Literal(l)) if l.datatype() == oxrdf::vocab::xsd::STRING => {
+                        Ok(l.value())
+                    }
+                    _ => Err(NO),
+                };
+                let plain_pattern = |s: &str| {
+                    s.len() <= 12
+                        && s.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || " _-".contains(c))
+                };
+                match (f, args.len()) {
+                    (StrDt, 2) => {
+                        let E::NamedNode(datatype) = &args[1] else {
+                            return Err(NO);
+                        };
+                        if *datatype == oxrdf::vocab::rdf::LANG_STRING {
+                            return Err(NO);
+                        }
+                        let t = oxrdf::Literal::new_typed_literal(literal(0)?, datatype.clone());
+                        return Ok(Expr::Term(self.param(t.into())?));
+                    }
+                    (Iri, 1) => {
+                        let iri = oxrdf::NamedNode::new(literal(0)?).map_err(|_| NO)?;
+                        return Ok(Expr::Term(self.param(iri.into())?));
+                    }
+                    (Sha256 | Sha384 | Sha512, 1) => {
+                        use sha2::Digest;
+                        let s = literal(0)?;
+                        let digest = match f {
+                            Sha256 => format!("{:x}", sha2::Sha256::digest(s)),
+                            Sha384 => format!("{:x}", sha2::Sha384::digest(s)),
+                            _ => format!("{:x}", sha2::Sha512::digest(s)),
+                        };
+                        return Ok(Expr::Term(
+                            self.param(oxrdf::Literal::new_simple_literal(digest).into())?,
+                        ));
+                    }
+                    (StrLang, 2) => {
+                        let tag = literal(1)?;
+                        if tag.len() > 12 {
+                            return Err(NO);
+                        }
+                        let t =
+                            oxrdf::Literal::new_language_tagged_literal("", tag).map_err(|_| NO)?;
+                        return Ok(Expr::Call(
+                            f.clone(),
+                            vec![
+                                self.expr(&args[0], c, n)?,
+                                Expr::Term(self.param(t.into())?),
+                            ],
+                        ));
+                    }
+                    (Regex, 2) => {
+                        let pattern = literal(1)?;
+                        let (op, needle) = if let Some(t) = pattern.strip_prefix('^') {
+                            (StrStarts, t)
+                        } else if let Some(t) = pattern.strip_suffix('$') {
+                            (StrEnds, t)
+                        } else {
+                            (Contains, pattern)
+                        };
+                        if !plain_pattern(needle) {
+                            return Err(NO);
+                        }
+                        self.charge(n * 256)?;
+                        return Ok(Expr::Call(
+                            op,
+                            vec![
+                                self.expr(&args[0], c, n)?,
+                                Expr::Term(
+                                    self.param(oxrdf::Literal::new_simple_literal(needle).into())?,
+                                ),
+                            ],
+                        ));
+                    }
+                    _ => (),
+                }
+                let cost = match (f, args.len()) {
+                    (Custom(dt), 1)
+                        if matches!(
+                            dt.as_str(),
+                            "http://www.w3.org/2001/XMLSchema#integer"
+                                | "http://www.w3.org/2001/XMLSchema#boolean"
+                        ) =>
+                    {
+                        32
+                    }
+                    (Replace, 3)
+                        if literal(1)?.len() == 1
+                            && plain_pattern(literal(1)?)
+                            && literal(2)?.len() == 1
+                            && plain_pattern(literal(2)?) =>
+                    {
+                        96
+                    }
+                    (EncodeForUri, 1) | (LangMatches, 2) => 256,
+                    (IsIri | IsBlank | IsLiteral | IsNumeric, 1) => 1,
+                    (
+                        Abs | Round | Floor | Ceil | Year | Month | Day | Hours | Minutes | Seconds
+                        | Tz | Timezone,
+                        1,
+                    ) => 32,
+                    (StrLen | LCase | UCase | Str | Lang | Datatype, 1)
+                    | (Contains | StrStarts | StrEnds | StrBefore | StrAfter, 2)
+                    | (SubStr, 2 | 3)
+                    | (Concat, 1..=8) => 128 * args.len(),
+                    _ => return Err(NO),
+                };
+                // Reject out-of-profile public operands before compiling
+                // keys. Private lexical bounds are checked on active rows.
+                for arg in args {
+                    if let E::Literal(l) = arg {
+                        let [_, kind, _] = table::encode(&l.clone().into()).map_err(|_| NO)?;
+                        if (matches!(f, UCase | LCase | LangMatches) && !l.value().is_ascii())
+                            || (!matches!(f, IsIri | IsBlank | IsLiteral)
+                                && kind == table::OTHER.into())
+                            || (!matches!(f, IsIri | IsBlank | IsLiteral | IsNumeric | Datatype)
+                                && (kind == table::LONG.into() || kind == table::LANG_LONG.into()))
+                            || (matches!(f, Custom(_)) && kind == table::STRING.into())
+                            || (matches!(f, Str)
+                                && kind != table::STRING.into()
+                                && kind < table::LANG_BASE.into())
+                        {
+                            return Err(NO);
+                        }
+                    }
+                    if matches!(f, Str) && matches!(arg,E::NamedNode(i) if i.as_str().len()>12) {
+                        return Err(NO);
+                    }
+                }
+                self.charge(n * cost)?;
+                Expr::Call(
+                    f.clone(),
+                    args.iter()
+                        .map(|x| self.expr(x, c, n))
+                        .collect::<Result<_>>()?,
+                )
+            }
+            _ => Expr::Truth(Box::new(self.test(e, c, n)?)),
+        })
+    }
+    fn operand(&mut self, e: &E, ordered: bool, c: &Context, n: usize) -> Result<Expr> {
         if let E::Literal(l) = e {
             let [_, kind, _] = table::encode(&l.clone().into()).map_err(|_| NO)?;
             if kind == table::OTHER.into()
@@ -183,7 +397,7 @@ impl Compiler {
                 return Err(NO);
             }
         }
-        self.atom(e)
+        self.expr(e, c, n)
     }
     fn test(&mut self, e: &E, c: &Context, n: usize) -> Result<Test> {
         self.charge(n)?;
@@ -202,13 +416,14 @@ impl Compiler {
                     return Err(Error::Capacity);
                 }
                 self.charge(items.len() * n)?;
-                let left = self.operand(a, false)?;
-                let mut t = Test::False;
-                for b in items {
-                    let cmp = Test::Compare(Comparison::Eq, left.clone(), self.operand(b, false)?);
-                    t = Test::Or(Box::new(t), Box::new(cmp));
-                }
-                t
+                let left = self.operand(a, false, c, n)?;
+                Test::In(
+                    left,
+                    items
+                        .iter()
+                        .map(|b| self.operand(b, false, c, n))
+                        .collect::<Result<_>>()?,
+                )
             }
             E::Bound(v) => Test::Bound(self.var(v)),
             E::SameTerm(a, b)
@@ -230,13 +445,16 @@ impl Compiler {
                 }
                 let ordered = !matches!(cmp, Comparison::Eq);
                 let (lhs, rhs) = if matches!(cmp, Comparison::Same) {
-                    (self.atom(a)?, self.atom(b)?)
+                    (self.expr(a, c, n)?, self.expr(b, c, n)?)
                 } else {
-                    (self.operand(a, ordered)?, self.operand(b, ordered)?)
+                    (
+                        self.operand(a, ordered, c, n)?,
+                        self.operand(b, ordered, c, n)?,
+                    )
                 };
                 Test::Compare(cmp, lhs, rhs)
             }
-            _ => Test::Ebv(self.operand(e, false)?),
+            _ => Test::Ebv(self.operand(e, false, c, n)?),
         })
     }
     fn build(
@@ -278,8 +496,33 @@ impl Compiler {
                 collect(a);
                 t.reads(&mut reads);
             }
-            Op::Graph(_, a) | Op::Project(a) | Op::Extend(_, _, a) | Op::Group(_, _, a) => {
-                collect(a)
+            Op::Graph(_, a)
+            | Op::Project(a)
+            | Op::Distinct(a)
+            | Op::Slice(_, _, a)
+            | Op::Construct(_, a)
+            | Op::Hide(_, _, a) => collect(a),
+            Op::Closure(_, _, _, _, zero, _, a) => {
+                collect(a);
+                if *zero && !matches!(c.graph, Some(Atom::Param(_))) {
+                    reads.insert(0);
+                }
+            }
+            Op::Extend(_, e, a) => {
+                collect(a);
+                e.reads(&mut reads);
+            }
+            Op::Order(keys, a) => {
+                collect(a);
+                for (e, _) in keys {
+                    e.reads(&mut reads);
+                }
+            }
+            Op::Group(_, aggs, a) => {
+                collect(a);
+                for e in aggs.iter().filter_map(|x| x.arg.as_ref()) {
+                    e.reads(&mut reads);
+                }
             }
         }
         Ok(Node {
@@ -454,6 +697,7 @@ impl Compiler {
                 self.filter(c, expr, a)
             }
             G::Graph { name, inner } => {
+                self.named_graphs = true;
                 let atom = self.named(name)?;
                 let start = self.work;
                 let a = self.node(
@@ -474,8 +718,87 @@ impl Compiler {
                 let bound = a.bound * graphs;
                 self.build(c, Op::Graph(atom, Box::new(a)), schema, bound, PerGraph)
             }
+            G::Path {
+                subject,
+                path,
+                object,
+            } => {
+                let start = self.term(subject)?;
+                let end = self.term(object)?;
+                self.path(c, start, path, end)
+            }
+            G::OrderBy { inner, expression } => {
+                let a = self.node(inner, c)?;
+                self.charge(
+                    a.bound
+                        .saturating_mul(a.bound)
+                        .saturating_mul(16 * expression.len()),
+                )?;
+                let ctx = Context {
+                    outer: &c.outer | &a.schema,
+                    ..c.clone()
+                };
+                let mut keys = vec![];
+                for e in expression {
+                    let (expr, desc) = match e {
+                        OrderExpression::Asc(x) => (x, false),
+                        OrderExpression::Desc(x) => (x, true),
+                    };
+                    let key = self.expr(expr, &ctx, a.bound)?;
+                    if let Expr::Term(Atom::Param(i)) = &key {
+                        let t = &self.params[*i];
+                        let [_, kind, _] = table::encode(t).map_err(|_| NO)?;
+                        if matches!(t, Term::NamedNode(iri) if iri.as_str().len() > 30)
+                            || kind >= table::LANG_BASE.into()
+                            || [table::LONG, table::OTHER, table::LANG_LONG, table::DURATION]
+                                .into_iter()
+                                .any(|k| kind == k.into())
+                        {
+                            return Err(NO);
+                        }
+                    }
+                    keys.push((key, desc));
+                }
+                let (schema, bound) = (a.schema.clone(), a.bound);
+                self.build(c, Op::Order(keys, Box::new(a)), schema, bound, Occurrences)
+            }
+            G::Distinct { inner } | G::Reduced { inner } => {
+                let a = self.node(inner, c)?;
+                if let Some(keys) = a.order() {
+                    for (e, _) in keys {
+                        if !matches!(e, Expr::Term(Atom::Param(_)))
+                            && !matches!(e,Expr::Term(Atom::Var(v)) if a.schema.contains(v))
+                        {
+                            return Err(NO);
+                        }
+                    }
+                }
+                self.distinct(c, a)
+            }
+            G::Slice {
+                inner,
+                start,
+                length,
+            } => {
+                let a = self.node(inner, c)?;
+                let (schema, bound) = (a.schema.clone(), a.bound);
+                let end = length.map_or(bound, |len| start.saturating_add(len).min(bound));
+                if a.order().is_some() {
+                    self.charge(bound * bound)?;
+                }
+                self.build(
+                    c,
+                    Op::Slice((*start).min(bound), end, Box::new(a)),
+                    schema,
+                    bound,
+                    Window,
+                )
+            }
             G::Project { inner, variables } => {
                 let schema: Scope = variables.iter().map(|v| self.var(v)).collect();
+                if schema.len() != variables.len() {
+                    return Err(NO);
+                }
                 let a = self.node(
                     inner,
                     &Context {
@@ -497,7 +820,14 @@ impl Compiler {
                 if !schema.insert(var) || c.outer.contains(&var) {
                     return Err(NO);
                 }
-                let arg = self.atom(expression)?;
+                let arg = self.expr(
+                    expression,
+                    &Context {
+                        outer: &c.outer | &a.schema,
+                        ..c.clone()
+                    },
+                    a.bound,
+                )?;
                 let bound = a.bound;
                 self.build(
                     c,
@@ -527,8 +857,24 @@ impl Compiler {
                             name,
                             expr,
                             distinct,
-                        } if matches!(name, F::Count | F::Sum | F::Min | F::Max | F::Avg) => {
-                            (name.clone(), Some(self.atom(expr)?), *distinct)
+                        } if matches!(
+                            name,
+                            F::Count
+                                | F::Sum
+                                | F::Min
+                                | F::Max
+                                | F::Avg
+                                | F::Sample
+                                | F::GroupConcat { .. }
+                        ) =>
+                        {
+                            if let F::GroupConcat { separator } = name {
+                                if separator.as_ref().is_some_and(|s| s.len() > 12) {
+                                    return Err(NO);
+                                }
+                                self.charge(a.bound * bound * 128)?;
+                            }
+                            (name.clone(), Some(self.expr(expr, c, a.bound)?), *distinct)
                         }
                         _ => return Err(NO),
                     };
@@ -572,6 +918,38 @@ impl Atom {
         }
     }
 }
+impl Node {
+    fn order(&self) -> Option<&[(Expr, bool)]> {
+        match &self.op {
+            Op::Order(keys, _) => Some(keys),
+            Op::Project(a) if matches!(a.op, Op::Order(..)) => a.order(),
+            Op::Slice(_, _, a) | Op::Distinct(a) => a.order(),
+            _ => None,
+        }
+    }
+}
+impl Expr {
+    fn reads(&self, set: &mut BTreeSet<usize>) {
+        match self {
+            Self::Truth(t) => t.reads(set),
+            Self::If(t, a, b) => {
+                t.reads(set);
+                a.reads(set);
+                b.reads(set);
+            }
+            Self::Coalesce(args) | Self::Call(_, args) => {
+                for a in args {
+                    a.reads(set);
+                }
+            }
+            Self::Math(_, a, b) => {
+                a.reads(set);
+                b.reads(set);
+            }
+            Self::Term(_) => (),
+        }
+    }
+}
 impl Test {
     fn reads(&self, set: &mut BTreeSet<usize>) {
         match self {
@@ -581,6 +959,17 @@ impl Test {
                 b.reads(set);
             }
             Self::Exists(n) => set.extend(&n.reads),
+            Self::Compare(_, a, b) => {
+                a.reads(set);
+                b.reads(set);
+            }
+            Self::In(a, items) => {
+                a.reads(set);
+                for x in items {
+                    x.reads(set);
+                }
+            }
+            Self::Ebv(a) => a.reads(set),
             _ => (),
         }
     }
@@ -590,22 +979,39 @@ impl Program {
         if source.len() > 16384 || !(1..=4).contains(&slots) || max == 0 {
             return Err(NO);
         }
-        let (pattern, names) = match SparqlParser::new().parse_query(source).map_err(|_| NO)? {
+        let (pattern, names, template) = match SparqlParser::new()
+            .with_preserved_path_sequences()
+            .parse_query(source)
+            .map_err(|_| NO)?
+        {
             Query::Ask {
                 dataset: None,
                 pattern,
                 ..
-            } => (pattern, None),
+            } => (pattern, None, None),
+            Query::Construct {
+                dataset: None,
+                pattern,
+                template,
+                ..
+            } if !template.is_empty() => (pattern, None, Some(template)),
             Query::Select {
                 dataset: None,
                 pattern,
                 ..
             } => {
-                let G::Project { variables, .. } = &pattern else {
+                let mut inner = &pattern;
+                while let G::Slice { inner: a, .. }
+                | G::Distinct { inner: a }
+                | G::Reduced { inner: a } = inner
+                {
+                    inner = a;
+                }
+                let G::Project { variables, .. } = inner else {
                     return Err(NO);
                 };
                 let names = variables.iter().map(|v| v.as_str().to_owned()).collect();
-                (pattern, Some(names))
+                (pattern, Some(names), None)
             }
             _ => return Err(NO),
         };
@@ -615,10 +1021,46 @@ impl Program {
             params: vec![],
             work: 0,
             nodes: 0,
+            named_graphs: false,
         };
-        let root = compiler.node(&pattern, &Context::default())?;
-        let output: Vec<_> = names.iter().flatten().map(|v| compiler.vars[v]).collect();
-        let limit = if names.is_some() {
+        let mut root = compiler.node(&pattern, &Context::default())?;
+        let mut output: Vec<_> = names.iter().flatten().map(|v| compiler.vars[v]).collect();
+        if let Some(triples) = template {
+            let mut ids = BTreeMap::new();
+            let mut items = vec![];
+            for triple in triples {
+                let mut part = |t: &T| -> Result<Template> {
+                    if let T::BlankNode(b) = t {
+                        let i = ids.len();
+                        Ok(Template::Fresh(
+                            *ids.entry(b.as_str().to_owned()).or_insert(i),
+                        ))
+                    } else {
+                        Ok(Template::Value(compiler.term(t)?))
+                    }
+                };
+                items.push([
+                    part(&triple.subject)?,
+                    part(&T::from(triple.predicate))?,
+                    part(&triple.object)?,
+                ]);
+            }
+            let bound = root.bound * items.len();
+            if items.len() > 32 || bound > 256 {
+                return Err(Error::Capacity);
+            }
+            output = vec![0, 1, 2];
+            root = compiler.build(
+                &Context::default(),
+                Op::Construct(items, Box::new(root)),
+                output.iter().copied().collect(),
+                bound,
+                Multiplicity::Triples,
+            )?;
+            root = compiler.distinct(&Context::default(), root)?;
+        }
+        let ordered = names.is_some() && root.order().is_some();
+        let limit = if names.is_some() || !output.is_empty() {
             (max as usize).min(root.bound)
         } else {
             0
@@ -627,7 +1069,8 @@ impl Program {
         if limit > 256 || compiler.params.len() > 256 {
             return Err(Error::Capacity);
         }
-        Ok(Self {
+        let program = Self {
+            ordered,
             root,
             params: compiler.params,
             names,
@@ -635,6 +1078,157 @@ impl Program {
             limit,
             output,
             slots: slots as usize,
-        })
+        };
+        // Constant and VALUES-only queries have no private inputs. Refuse
+        // unrepresentable intermediate values before allocating setup keys.
+        // A named graph can depend on the issuer relation without page reads.
+        if program.root.reads.is_empty() && !compiler.named_graphs {
+            program.evaluate(&[]).map_err(|e| match e {
+                Error::Capacity => Error::Capacity,
+                _ => NO,
+            })?;
+        }
+        Ok(program)
+    }
+}
+
+const VERTICES: usize = 16;
+
+fn nullable(path: &Path) -> bool {
+    match path {
+        Path::NamedNode(_) | Path::NegatedPropertySet(_) => false,
+        Path::ZeroOrMore(_) | Path::ZeroOrOne(_) => true,
+        Path::OneOrMore(p) | Path::Reverse(p) => nullable(p),
+        Path::Sequence(l, r) => nullable(l) && nullable(r),
+        Path::Alternative(l, r) => nullable(l) || nullable(r),
+    }
+}
+
+impl Compiler {
+    fn distinct(&mut self, c: &Context, a: Node) -> Result<Node> {
+        let (schema, bound) = (a.schema.clone(), a.bound);
+        self.charge(bound * bound * schema.len().max(1) / 2)?;
+        self.build(
+            c,
+            Op::Distinct(Box::new(a)),
+            schema,
+            bound,
+            Multiplicity::Support,
+        )
+    }
+    fn fresh(&mut self) -> Var {
+        self.index(format!("#{}", self.vars.len()))
+    }
+    fn path(&mut self, c: &Context, s: Atom, p: &Path, o: Atom) -> Result<Node> {
+        use Multiplicity::*;
+        let schema = [s.variable(), o.variable()].into_iter().flatten().collect();
+        match p {
+            Path::Reverse(inner) => self.path(c, o, inner, s),
+            Path::Alternative(a, b) => {
+                let l = self.path(c, s.clone(), a, o.clone())?;
+                let r = self.path(c, s, b, o)?;
+                self.binary(c, l, r, Binary::Union)
+            }
+            Path::Sequence(a, b) => {
+                let mid = self.fresh();
+                let l = self.path(c, s, a, Atom::Var(mid))?;
+                let r = self.path(c, Atom::Var(mid), b, o)?;
+                let node = self.binary(c, l, r, Binary::Join)?;
+                let bound = node.bound;
+                self.build(
+                    c,
+                    Op::Hide(mid, vec![], Box::new(node)),
+                    schema,
+                    bound,
+                    Occurrences,
+                )
+            }
+            Path::NamedNode(_) | Path::NegatedPropertySet(_) => {
+                let (page, pred, exclude) = if let Path::NamedNode(i) = p {
+                    (
+                        PAGES
+                            .iter()
+                            .position(|(name, _)| *name == i.as_str())
+                            .unwrap_or(0),
+                        self.param(i.clone().into())?,
+                        vec![],
+                    )
+                } else if let Path::NegatedPropertySet(ex) = p {
+                    (
+                        0,
+                        Atom::Var(self.fresh()),
+                        ex.iter()
+                            .map(|i| self.param(i.clone().into()))
+                            .collect::<Result<_>>()?,
+                    )
+                } else {
+                    unreachable!()
+                };
+                let bound = match c.graph {
+                    Some(Atom::Param(_)) => self.slots,
+                    Some(_) => PAGES[page].1,
+                    None => PAGES[page].1 * self.slots,
+                };
+                let hide = pred.variable();
+                let atoms = [s, pred, o];
+                let scan = self.build(
+                    c,
+                    Op::Scan(page, atoms.clone()),
+                    atoms.iter().filter_map(Atom::variable).collect(),
+                    bound,
+                    Occurrences,
+                )?;
+                if let Some(v) = hide {
+                    self.charge(bound * exclude.len())?;
+                    let hidden = self.build(
+                        c,
+                        Op::Hide(v, exclude, Box::new(scan)),
+                        schema,
+                        bound,
+                        Occurrences,
+                    )?;
+                    self.distinct(c, hidden)
+                } else {
+                    Ok(scan)
+                }
+            }
+            Path::OneOrMore(a) | Path::ZeroOrMore(a) | Path::ZeroOrOne(a) => {
+                // The edge table enumerates graph vertices. A nullable edge
+                // inside + could also match a fixed, absent endpoint.
+                if matches!(p, Path::OneOrMore(_)) && nullable(a) {
+                    return Err(NO);
+                }
+                let (x, y) = (self.fresh(), self.fresh());
+                let edge = self.path(
+                    &Context {
+                        outer: Scope::new(),
+                        ..c.clone()
+                    },
+                    Atom::Var(x),
+                    a,
+                    Atom::Var(y),
+                )?;
+                let zero = !matches!(p, Path::OneOrMore(_));
+                let star = !matches!(p, Path::ZeroOrOne(_));
+                let cap = if c.graph.is_some() {
+                    64
+                } else {
+                    64 * self.slots
+                };
+                let bound = VERTICES * VERTICES + if zero { 2 * cap + 1 } else { 0 };
+                self.charge(
+                    edge.bound * VERTICES * 20
+                        + VERTICES.pow(3)
+                        + if zero { 2 * cap * cap } else { 0 },
+                )?;
+                self.build(
+                    c,
+                    Op::Closure(s, o, x, y, zero, star, Box::new(edge)),
+                    schema,
+                    bound,
+                    Reachable,
+                )
+            }
+        }
     }
 }

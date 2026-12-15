@@ -1,0 +1,280 @@
+//! A failed expression is an unbound cell. Unsupported private lexical
+//! ranges instead fail the whole relation, including under negation.
+use super::*;
+use crate::plan::{Expr, Function};
+use ark_ff::{BigInteger, PrimeField};
+use order::small_lt;
+use oxrdf::{Literal, Term};
+pub(super) mod text;
+
+fn fixed(t: Term) -> Cell {
+    let [id, kind, value] = encode(&t).expect("fixed term");
+    Cell {
+        id: Wire::Constant(id),
+        kind: Wire::Constant(kind),
+        value: Wire::Constant(value),
+    }
+}
+fn boolean(t: Truth) -> Result<Cell> {
+    let b = Cell::choose(
+        &t.1,
+        &fixed(Literal::from(true).into()),
+        &fixed(Literal::from(false).into()),
+    )?;
+    Cell::choose(&t.0, &b, &Cell::empty())
+}
+fn integer(n: Wire) -> Result<Cell> {
+    Cell::number(n * Fr::from(SCALE), Bit::FALSE, Bit::FALSE)
+}
+fn magnitude(v: &Wire) -> Result<(Wire, Bit)> {
+    let bits = (v + Fr::from(1u128 << 97)).bounded_bits(98)?;
+    let negative = !&bits[97];
+    Ok((negative.select(&(constant(0) - v), v)?, negative))
+}
+
+// Divide nonnegative n < 2^193 by 0 < d < 2^98. The prover suggests
+// q, but both sides of 0 <= n - qd < d are independently bounded.
+fn divmod(n: &Wire, d: &Wire) -> Result<(Wire, Wire)> {
+    let hint = || {
+        let den = u128::from_le_bytes(
+            d.value()?.into_bigint().to_bytes_le()[..16]
+                .try_into()
+                .unwrap(),
+        )
+        .max(1);
+        let mut q = 0u128;
+        let mut rem = 0u128;
+        for bit in n.value()?.into_bigint().to_bits_be() {
+            rem = rem * 2 + u128::from(bit);
+            q <<= 1;
+            if rem >= den {
+                rem -= den;
+                q += 1;
+            }
+        }
+        Ok(Fr::from(q))
+    };
+    let cs = n.cs().or(d.cs());
+    let q = if cs.is_none() {
+        Wire::Constant(hint()?)
+    } else {
+        Wire::new_witness(cs, hint)?
+    };
+    let r = checked_remainder(n, d, &q)?;
+    Ok((q, r))
+}
+fn checked_remainder(n: &Wire, d: &Wire, q: &Wire) -> Result<Wire> {
+    let _ = q.bounded_bits(98)?;
+    let r = n - q * d;
+    let _ = r.bounded_bits(98)?;
+    let _ = (d - &r - constant(1)).bounded_bits(98)?;
+    Ok(r)
+}
+fn numeric(x: &Cell, live: &Bit) -> Result<Bit> {
+    x.is(OTHER)?.conditional_enforce_equal(&Bit::FALSE, live)?;
+    x.numeric()
+}
+fn math(op: char, x: Cell, y: Cell, live: &Bit) -> Result<Cell> {
+    let mut ok = numeric(&x, live)? & numeric(&y, live)?;
+    if op == '/' {
+        ok &= y.value.is_neq(&constant(0))?;
+    }
+    let a = (&ok & live).select(&x.value, &constant(0))?;
+    let b = (&ok & live).select(&y.value, &constant(1))?;
+    let scale = Wire::Constant(Fr::from(SCALE));
+    let v = match op {
+        '+' => a + b,
+        '-' => a - b,
+        _ => {
+            let (a, na) = magnitude(&a)?;
+            let (b, nb) = magnitude(&b)?;
+            let (q, r) = if op == '*' {
+                divmod(&(&a * &b), &scale)?
+            } else {
+                divmod(&(&a * &scale), &b)?
+            };
+            let q = if op == '*' {
+                r.require_zero()?;
+                q
+            } else {
+                let bits = (&r + &r - &b + Fr::from(1u128 << 99)).bounded_bits(100)?;
+                q + Wire::from(bits[99].clone())
+            };
+            (na ^ nb).select(&(constant(0) - &q), &q)?
+        }
+    };
+    let decimal = x.is(DEC)? | y.is(DEC)? | Bit::constant(op == '/');
+    let integral = !&decimal & (x.is(DEC_ZERO)? | y.is(DEC_ZERO)?);
+    Cell::choose(&ok, &Cell::number(v, decimal, integral)?, &Cell::empty())
+}
+fn unary(f: &Function, x: &Cell, live: &Bit) -> Result<Cell> {
+    let ok = numeric(x, live)?;
+    let (m, neg) = magnitude(&(&ok & live).select(&x.value, &constant(0))?)?;
+    let decimal = x.is(DEC)?;
+    let result = if matches!(f, Function::Abs) {
+        Cell::number(m, decimal, x.is(DEC_ZERO)?)?
+    } else {
+        let scale = Wire::Constant(Fr::from(SCALE));
+        let (q, r) = divmod(&m, &scale)?;
+        let more = match f {
+            Function::Floor => neg.clone() & r.is_neq(&constant(0))?,
+            Function::Ceil => !&neg & r.is_neq(&constant(0))?,
+            _ => {
+                let bits = (&r + &r - &scale + Fr::from(1u128 << 62)).bounded_bits(63)?;
+                &bits[62] & !(&neg & (&r + &r).is_eq(&scale)?)
+            }
+        };
+        let n = (q + Wire::from(more)) * scale;
+        Cell::number(
+            neg.select(&(constant(0) - &n), &n)?,
+            Bit::FALSE,
+            decimal | x.is(DEC_ZERO)?,
+        )?
+    };
+    Cell::choose(&ok, &result, &Cell::empty())
+}
+
+fn temporal(f: &Function, x: &Cell, live: &Bit) -> Result<Cell> {
+    use Function::*;
+    x.is(OTHER)?.conditional_enforce_equal(&Bit::FALSE, live)?;
+    let zoned = x.is(DATETIME)?;
+    let ok = &zoned | x.is(LOCAL_TIME)?;
+    let code = ok.select(&(&x.id - Fr::from(TIME_BASE)), &constant(0))?;
+    let bits = code.bounded_bits(52)?;
+    let field = |a, b| Bit::le_bits_to_fp(&bits[a..b]);
+    let result = match f {
+        Tz | Timezone => {
+            let h = field(42, 46)?;
+            let m = field(46, 52)?;
+            if matches!(f, Timezone) {
+                let unsigned = &h * Fr::from(60) + &m;
+                let value = bits[40].select(&(constant(0) - &unsigned), &unsigned)?;
+                let d = Cell {
+                    id: &value + Fr::from(DURATION_BASE),
+                    kind: constant(DURATION),
+                    value,
+                };
+                Cell::choose(&zoned, &d, &Cell::empty())?
+            } else {
+                let mut bytes = vec![bits[40].select(&constant(46), &constant(44))?];
+                for v in [h, m] {
+                    let (q, r) = divmod(&v, &constant(10))?;
+                    if bytes.len() > 1 {
+                        bytes.push(constant(59));
+                    }
+                    bytes.extend([q + Fr::from(49), r + Fr::from(49)]);
+                }
+                let z = fixed(Literal::new_simple_literal("Z").into());
+                let none = fixed(Literal::new_simple_literal("").into());
+                Cell::choose(
+                    &bits[41],
+                    &text::simple(&bytes),
+                    &Cell::choose(&bits[40], &z, &none)?,
+                )?
+            }
+        }
+        Seconds => Cell::number(field(34, 40)? * Fr::from(SCALE), Bit::FALSE, Bit::TRUE)?,
+        _ => integer(match f {
+            Year => field(0, 14)?,
+            Month => field(14, 18)?,
+            Day => field(18, 23)?,
+            Hours => field(23, 28)?,
+            _ => field(28, 34)?,
+        })?,
+    };
+    Cell::choose(&ok, &result, &Cell::empty())
+}
+impl Database {
+    pub(in crate::plan) fn expr(&self, e: &Expr, row: &Row, graph: Option<usize>) -> Result<Cell> {
+        let get = |x| self.expr(x, row, graph);
+        match e {
+            Expr::Term(a) => Ok(self.atom(a, row)),
+            Expr::Truth(t) => boolean(self.test(t, row, graph)?),
+            Expr::If(t, a, b) => {
+                let cond = self.test(t, row, graph)?;
+                let branch = |e, on: Bit| {
+                    let mut r = row.clone();
+                    r.live &= on;
+                    self.expr(e, &r, graph)
+                };
+                let cell = Cell::choose(&cond.1, &branch(a, cond.yes())?, &branch(b, cond.no())?)?;
+                Cell::choose(&cond.0, &cell, &Cell::empty())
+            }
+            Expr::Coalesce(args) => {
+                let mut x = Cell::empty();
+                let mut r = row.clone();
+                for arg in args {
+                    let bound = x.bound()?;
+                    r.live &= !&bound;
+                    x = Cell::choose(&bound, &x, &self.expr(arg, &r, graph)?)?;
+                }
+                Ok(x)
+            }
+            Expr::Math(op, a, b) => math(*op, get(a)?, get(b)?, &row.live),
+            Expr::Call(f, args) => {
+                use Function::*;
+                let cells = args.iter().map(get).collect::<Result<Vec<_>>>()?;
+                let x = &cells[0];
+                let b = match f {
+                    Custom(dt) => {
+                        (x.is(STRING)? | x.is(LONG)?)
+                            .conditional_enforce_equal(&Bit::FALSE, &row.live)?;
+                        let number = numeric(x, &row.live)?;
+                        let ok = &number | x.is(BOOL)?;
+                        if dt.as_str().ends_with("#boolean") {
+                            return boolean(Truth(ok, x.value.is_neq(&constant(0))?));
+                        }
+                        let (m, neg) = magnitude(&number.select(&x.value, &constant(0))?)?;
+                        let (q, _) = divmod(&m, &Wire::Constant(Fr::from(SCALE)))?;
+                        let signed = neg.select(&(constant(0) - &q), &q)?;
+                        let v = x.is(BOOL)?.select(&x.value, &signed)?;
+                        return Cell::choose(&ok, &integer(v)?, &Cell::empty());
+                    }
+                    IsIri => x.is(IRI)?,
+                    IsBlank => x.is(BLANK)?,
+                    IsLiteral => !x.is(IRI)? & !x.is(BLANK)?,
+                    IsNumeric => numeric(x, &row.live)?,
+                    Abs | Ceil | Round | Floor => return unary(f, x, &row.live),
+                    Year | Month | Day | Hours | Minutes | Seconds | Tz | Timezone => {
+                        return temporal(f, x, &row.live)
+                    }
+                    _ => return text::call(f, &cells, &row.live),
+                };
+                boolean(Truth(x.bound()?, b))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ark_relations::gr1cs::ConstraintSystem;
+
+    #[test]
+    fn quotient_is_unique_and_bounded() {
+        let accepts = |num: u64, den: u64, hint: Fr| {
+            let cs = ConstraintSystem::new_ref();
+            let witness = |v| Wire::new_witness(cs.clone(), || Ok(v)).unwrap();
+            let _ = checked_remainder(
+                &witness(Fr::from(num)),
+                &witness(Fr::from(den)),
+                &witness(hint),
+            )
+            .unwrap();
+            cs.is_satisfied().unwrap()
+        };
+        for n in [15, 16, 17] {
+            assert!(accepts(n, 3, Fr::from(5)));
+            for wrong in [
+                Fr::from(4),
+                Fr::from(6),
+                -Fr::from(1),
+                Fr::from(1u128 << 98),
+            ] {
+                assert!(!accepts(n, 3, wrong));
+            }
+        }
+        assert!(!accepts(0, 0, Fr::from(0)));
+    }
+}

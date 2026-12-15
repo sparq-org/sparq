@@ -61,7 +61,16 @@ fn bag(rows: &[Vec<Option<Term>>]) -> Vec<Vec<Option<String>>> {
     result
 }
 fn compare(r: &Request, graph: &sparq_core::Graph, p: &Relation) {
-    if let Some(s) = &p.statement.release.select {
+    if let Some(g) = &p.statement.release.graph {
+        let plain = sparq_engine::construct(graph, &r.query).unwrap();
+        let expected = sparq_canon::canonicalize_nquads(
+            &plain.iter().map(|t| format!("{t} .\n")).collect::<String>(),
+        )
+        .unwrap();
+        assert_eq!(g.nquads(), expected, "{}", r.query);
+        assert_eq!(Construct::read(&g.json()).unwrap(), *g);
+        assert_eq!(Construct::from_nquads(&expected).unwrap(), *g);
+    } else if let Some(s) = &p.statement.release.select {
         let plain = sparq_engine::query(graph, &r.query).unwrap();
         assert_eq!(
             s.variables,
@@ -287,9 +296,9 @@ fn admission_and_shape() {
         ("SELECT * { ?s ?p ?o }", true),
         ("ASK FROM <urn:x> { ?s ?p ?o }", false),
         ("ASK { SERVICE <urn:x> { ?s ?p ?o } }", false),
-        ("SELECT * { ?s ?p ?o } ORDER BY ?p", false),
-        ("SELECT * { ?s ?p ?o } LIMIT 1", false),
-        ("SELECT DISTINCT ?x { ?s ?p ?x }", false),
+        ("SELECT * { ?s ?p ?o } ORDER BY ?p", true),
+        ("SELECT * { ?s ?p ?o } LIMIT 1", true),
+        ("SELECT DISTINCT ?x { ?s ?p ?x }", true),
         ("ASK { ?s ?p ?x . ?x ?a ?b . ?b ?c ?d }", false),
         ("ASK { ?s ?p ?x FILTER(RAND() > 0.5) }", false),
         ("ASK { ?s ?p ?x FILTER(?x <= 4) }", true),
@@ -383,7 +392,17 @@ fn exchange_and_layout() {
             }
         }
     }
-    let cases = [(B, vec![1, 0]), (C, vec![7, 7]), (D, vec![7, 7])];
+    let cases = [
+        (B, vec![1, 0]),
+        (C, vec![7, 7]),
+        (D, vec![7, 7]),
+        (ORDER, vec![7, 7]),
+        (GRAPH, vec![7, 7]),
+        (MATH, vec![7, 7]),
+        (TEXT, vec![7, 7]),
+        (TIME, vec![7, 7]),
+        (PATH, vec![7, 7]),
+    ];
     for (q, masks) in cases {
         let mut r = req(q, 1);
         let setup = Setup::generate_for(&r).unwrap();
@@ -441,6 +460,23 @@ fn exchange_and_layout() {
                     assert!(positive.answer);
                     assert!(owner.verify(&r, &positive).is_err());
                 }
+                if let Some(g) = &e.graph {
+                    let mut changed = e.clone();
+                    changed.graph =
+                        Some(Construct::from_nquads("<urn:a> <urn:b> <urn:c> .\n").unwrap());
+                    assert!(owner.verify(&r, &changed).is_err());
+                    assert_ne!(changed.graph, e.graph);
+                    assert!(
+                        Construct::from_nquads(&format!("{}{}", g.nquads(), g.nquads())).is_err()
+                    );
+                    for key in ["@id", "urn:payments:copy"] {
+                        let mut bad = doc.clone();
+                        bad["resultGraph"]["@graph"][0][key] = serde_json::Value::Null;
+                        assert!(stored
+                            .verify(&owner, bad.to_string().as_bytes(), &r.domain, &store)
+                            .is_err());
+                    }
+                }
                 if e.select.is_some() {
                     for change in [
                         |s: &mut Select| {
@@ -449,15 +485,23 @@ fn exchange_and_layout() {
                         |s: &mut Select| s.rows.push(s.rows[0].clone()),
                         |s: &mut Select| s.rows[0][0] = None,
                         |s: &mut Select| s.variables[0].push('x'),
-                        |s: &mut Select| s.rows.reverse(),
+                        |s: &mut Select| {
+                            if s.rows.len() > 1 {
+                                s.rows.reverse()
+                            } else {
+                                s.rows.clear()
+                            }
+                        },
                     ] {
                         let mut altered = e.clone();
                         change(altered.select.as_mut().unwrap());
+                        assert_ne!(altered.select, e.select, "{q}");
                         assert!(owner.verify(&r, &altered).is_err());
                     }
                 }
                 let accepted = stored.verify(&owner, &wire, &r.domain, &store).unwrap();
                 assert_eq!(accepted.select, e.select);
+                assert_eq!(accepted.graph, e.graph);
                 assert_eq!(accepted.answer, e.answer);
                 assert_eq!(
                     stored.verify(&owner, &wire, &r.domain, &store),
@@ -478,5 +522,330 @@ fn exchange_and_layout() {
                 assert_eq!(&y[k], v);
             }
         }
+    }
+}
+
+const ORDER: &str = "SELECT DISTINCT ?v { ?s :amount ?v } ORDER BY DESC(?v) LIMIT 2";
+const GRAPH: &str =
+    "CONSTRUCT { _:r :copy ?v . _:r :source ?s . <urn:all> :value ?v } WHERE { ?s :amount ?v }";
+const MATH: &str = "SELECT (ROUND(?v / 2) AS ?n) (ABS(0 - ?v) AS ?a) { ?s :amount ?v } ORDER BY ?v";
+const TEXT: &str = r#"SELECT (UCASE(?s) AS ?u) (STRLEN(?s) AS ?l) { VALUES ?s {"xyz" "xy"} FILTER(CONTAINS(?s,"y")) }"#;
+const TIME: &str = r#"SELECT (YEAR(?d) AS ?y) (HOURS(?d) AS ?h) (TZ(?d) AS ?z) (TIMEZONE(?d) AS ?t) { VALUES ?d {"2024-02-29T11:08:09-05:30"^^<http://www.w3.org/2001/XMLSchema#dateTime>} }"#;
+const PATH: &str = "SELECT ?a { <urn:s0> :account+ ?a }";
+const MORE:&[&str]=&[
+    ORDER,GRAPH,MATH,TEXT,TIME,PATH,
+    r#"SELECT (<http://www.w3.org/2001/XMLSchema#integer>(?x) AS ?n) (<http://www.w3.org/2001/XMLSchema#boolean>(?x) AS ?b) { VALUES ?x {-2.5 0 2 true} }"#,
+    r#"SELECT (STRDT("thing",:kind) AS ?s) (SUBSTR("abc",1.6,1.4) AS ?t) {}"#,
+    r#"SELECT (GROUP_CONCAT(DISTINCT ?s; SEPARATOR=":") AS ?a) {VALUES ?s {"a" "a" "" "b"}}"#,
+    r#"SELECT (REPLACE(?s,"a","b") AS ?r) (ENCODE_FOR_URI(?s) AS ?e) {VALUES ?s {"aa" "a ?" "abb" "xyz"} FILTER(REGEX(?s,"^a"))}"#,
+    r#"SELECT (STRLANG(?s,"en") AS ?t) { VALUES ?s {"a" "b"} BIND(STRLANG(?s,"en-GB") AS ?l) FILTER(LANGMATCHES(LANG(?l),"EN")) }"#,
+    r#"SELECT (SHA256("abc") AS ?x) (SHA384("abc") AS ?y) (SHA512("abc") AS ?z) (IRI("urn:a") AS ?a) {}"#,
+    r#"SELECT (STRLEN(?n) AS ?l) (STRBEFORE(?n," ") AS ?b) { ?s <https://schema.org/name> ?n FILTER(STRSTARTS(?n,"A")) }"#,
+    r#"SELECT (YEAR(?v) AS ?y) (TZ(?v) AS ?z) { ?s <https://www.w3.org/2018/credentials#validFrom> ?v }"#,
+    "SELECT REDUCED ?x { VALUES ?x { 3 3 2 2 } } ORDER BY ?x",
+    "SELECT ?s { ?s :amount ?v } ORDER BY DESC(?v) ASC(?s) OFFSET 1 LIMIT 1",
+    "SELECT ?x { { SELECT ?x { VALUES ?x { 2 3 1 } } ORDER BY ?x LIMIT 2 } }",
+    "SELECT ?x { VALUES ?x { 3 1 2 } } OFFSET 9",
+    "SELECT ?x { VALUES ?x { 1 UNDEF 2 } } ORDER BY ?x LIMIT 2",
+    "ASK { ?s :amount ?v } LIMIT 0",
+    "ASK { ?s :amount ?v } OFFSET 3",
+    "SELECT ?n { VALUES ?n { 3 1 1 2 } } ORDER BY DESC(?n) LIMIT 2 OFFSET 1",
+    "SELECT DISTINCT ?x { VALUES ?x { 1 1 1.0 1.00 UNDEF UNDEF } }",
+    "SELECT (SAMPLE(?x) AS ?s) { VALUES ?x { 3 3 } }",
+    "SELECT ?s { ?s ^:account <urn:s0> }",
+    "SELECT ?v { <urn:a0> ^:account/:amount ?v }",
+    "SELECT ?a { <urn:s0> (:account|:amount) ?a }",
+    "SELECT ?a { <urn:s0> !(:amount|:returned) ?a }",
+    "SELECT ?a { <urn:s0> :account? ?a }",
+    "SELECT ?a { <urn:s0> :account* ?a }",
+    "SELECT ?s { ?s :account+ <urn:a0> }",
+    "SELECT ?x { <urn:absent> :account* ?x }",
+    "SELECT (ABS(?x) AS ?a) (FLOOR(?x) AS ?f) (CEIL(?x) AS ?c) (ROUND(?x) AS ?r) { VALUES ?x { -1.5 2.5 -2 0 } }",
+    "SELECT (-?x AS ?a) (+?x AS ?b) (?x * 3 AS ?m) (?x / 3 AS ?d) { VALUES ?x { -5 4 0 } }",
+    "SELECT (COALESCE(1/?x, 5) AS ?n) (IF(?x>0,?x+1,?x-1) AS ?m) { VALUES ?x { 0 -1 3 } }",
+    "SELECT (isIRI(?x) AS ?i) (isLiteral(?x) AS ?l) (isBlank(?x) AS ?b) (isNumeric(?x) AS ?n) { VALUES ?x { <urn:a> 2 true UNDEF } }",
+    r#"SELECT (STR(?x) AS ?s) (LANG(?x) AS ?l) (DATATYPE(?x) AS ?t) {VALUES ?x { "abc"@en "déjà" <urn:x> }}"#,
+    r#"SELECT (STRLEN(?s) AS ?n) (SUBSTR(?s,2,2) AS ?v) (STRBEFORE(?s,"é") AS ?b) (STRAFTER(?s,"é") AS ?a) {VALUES ?s { "déjà" "aébé" "xyz" }}"#,
+    r#"SELECT (CONCAT(LCASE(?s),"!") AS ?v) {VALUES ?s { "AB" "ABC" "BC" } FILTER(STRSTARTS(?s,"A") && STRENDS(?s,"C"))}"#,
+    r#"SELECT (DAY(?d) AS ?d1) (MONTH(?d) AS ?m) (MINUTES(?d) AS ?n) (SECONDS(?d) AS ?s) (TZ(?d) AS ?z) (TIMEZONE(?d) AS ?t) { VALUES ?d { "2024-02-29T11:08:09Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> "2020-03-01T00:00:00"^^<http://www.w3.org/2001/XMLSchema#dateTime> } }"#,
+    "CONSTRUCT { ?s :copy ?v . ?v :bad ?s . ?s ?v ?s . ?s :bad ?missing } WHERE { ?s :amount ?v }",
+    "CONSTRUCT { <urn:x> :copy ?v } WHERE { ?s :amount ?v } ORDER BY DESC(?v) LIMIT 1",
+];
+
+#[test]
+fn differential_breadth() {
+    let doc = payments(1, 7);
+    let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
+    let c = Imported::import(&doc).unwrap();
+    for q in MORE {
+        let r = req(q, 1);
+        let p = evaluate(&r, &[&c]);
+        // REDUCED allows the engine to keep duplicates. This profile chooses
+        // the fully deduplicated member of that permitted result family.
+        let mut oracle = r.clone();
+        oracle.query = oracle.query.replace("REDUCED", "DISTINCT");
+        compare(&oracle, &graph, &p);
+        if q.contains("ORDER BY") && !q.contains("{ { SELECT") {
+            if let Some(s) = &p.statement.release.select {
+                assert_eq!(
+                    s.rows,
+                    sparq_engine::query(&graph, &oracle.query).unwrap().rows,
+                    "{q}"
+                );
+            }
+        }
+    }
+}
+#[test]
+fn typed_refusals() {
+    for q in [
+        "DESCRIBE <urn:x>",
+        "SELECT * FROM <urn:x> WHERE {?s ?p ?o}",
+        "ASK FROM NAMED <urn:x> { GRAPH ?g {} }",
+        "ASK { SERVICE SILENT <urn:x> { ?s ?p ?o } }",
+        "ASK { SERVICE <urn:x> {} }",
+        "INSERT DATA { <urn:s> :p 3 }",
+        "SELECT DISTINCT ?v { ?s :amount ?v } ORDER BY ?s",
+        "SELECT REDUCED ?v { ?s :amount ?v } ORDER BY ?s",
+        "CONSTRUCT {} WHERE {}",
+        "ASK { <urn:absent> (:account?)+ <urn:absent> }",
+        "SELECT (1.5e2 * 1.5e1 AS ?v) {}",
+        "SELECT (?x * ?x AS ?v) { VALUES ?x {0.000000000000000001} }",
+        "SELECT (UCASE(?s) AS ?v) { VALUES ?s {'straße'} }",
+        "SELECT (CONCAT('abcdefghijkl','m') AS ?v) {}",
+        "SELECT (STR(?s) AS ?v) { VALUES ?s {<urn:longer-than-twelve>} }",
+        "CONSTRUCT { ?s :copy ?v } WHERE { VALUES ?s { 1 } }",
+        "SELECT ?v { ?s :amount ?v } ORDER BY ('abcdefghijklmnop')",
+        "SELECT ?v { ?s :amount ?v } ORDER BY ('a'@fr)",
+    ] {
+        assert_eq!(
+            req(q, 1).shape().unwrap_err(),
+            Error::UnsupportedQuery,
+            "{q}"
+        );
+    }
+    for f in [
+        "RAND()",
+        "NOW()",
+        "UUID()",
+        "STRUUID()",
+        "BNODE()",
+        "<urn:unknown>(1)",
+        "MD5(?x)",
+        "SHA1(?x)",
+        "SHA256(?x)",
+        "SHA384(?x)",
+        "SHA512(?x)",
+        "REGEX(?x,'A.*')",
+        "REPLACE(?x,'a+','b')",
+        "BNODE(?x)",
+        "LANG(''@en-Latn-GB-x-long)",
+        "LANG('x'^^:unknown)",
+        "IRI(?x)",
+        "STRDT(?x,:p)",
+        "STRLANG(?x,?l)",
+        "<http://www.w3.org/2001/XMLSchema#double>(?x)",
+        "GROUP_CONCAT(?x;separator='abcdefghijklmnop')",
+    ] {
+        let q = format!("SELECT ({f} AS ?v) {{?s :amount ?x}}");
+        assert_eq!(
+            req(&q, 1).shape().unwrap_err(),
+            Error::UnsupportedQuery,
+            "{q}"
+        );
+    }
+    let r = req("CONSTRUCT {?s :x ?v} WHERE {?s :missing ?v}", 1);
+    assert!(Relation::prepare(
+        &r,
+        &r.admit(r.verification_key).unwrap(),
+        &imported(1, &[], false)
+    )
+    .is_err());
+}
+
+#[test]
+fn paths_cycles_and_scope() {
+    let mut doc = licence(1, &[], false).document;
+    for (s, p, o) in [
+        ("a", "account", "b"),
+        ("a", "account", "c"),
+        ("c", "account", "d"),
+        ("b", "account", "d"),
+        ("d", "account", "a"),
+        ("a", "category", "b"),
+    ] {
+        doc += &format!("<urn:{s}> <urn:payments:{p}> <urn:{o}> .\n");
+    }
+    let credential = columns::issue(
+        &doc,
+        &issuer(1).method,
+        &keypair_from_seed(&[1; 32]),
+        [3; 32],
+    )
+    .unwrap();
+    let c = Imported::import(&credential).unwrap();
+    let graph = sparq_core::Graph::load_str(&doc, "ntriples").unwrap();
+    for q in [
+        "SELECT ?v { <urn:a> :account/:account ?v }",
+        "SELECT ?v { <urn:a> (:account|:category) ?v }",
+        "SELECT ?v { <urn:a> !:returned ?v }",
+        "SELECT ?v { <urn:a> :account+ ?v }",
+        "SELECT ?v { <urn:d> ^:account* ?v }",
+        "SELECT ?v { ?v :account+ ?v }",
+        "SELECT ?v { ?v :account? <urn:a> }",
+        "ASK { <urn:d> :account+ <urn:d> }",
+        "ASK { <urn:d> :account+ <urn:z> }",
+        "ASK { FILTER NOT EXISTS { <urn:d> :account+ <urn:z> } }",
+        "ASK { <urn:absent> :account* <urn:absent> }",
+    ] {
+        let r = req(q, 1);
+        compare(&r, &graph, &evaluate(&r, &[&c]));
+    }
+    let r = req("SELECT ?o {GRAPH ?g {<urn:a> :account+ ?o}}", 1);
+    let ds = columns::dataset(&[&credential], &[8; 32], METHOD).unwrap();
+    let nq = ds.iter().map(|q| format!("{q} .\n")).collect::<String>();
+    compare(
+        &r,
+        &sparq_core::Graph::load_dataset(&nq, "nquads").unwrap(),
+        &evaluate(&r, &[&c]),
+    );
+}
+
+#[test]
+fn closure_never_drops_excess_vertices() {
+    let mut doc = licence(1, &[], false).document;
+    for i in 0..=8 {
+        doc += &format!(
+            "<urn:s{i}> <urn:payments:category> <urn:o{i}> .
+"
+        );
+        if i < 7 {
+            continue;
+        }
+        let credential = columns::issue(
+            &doc,
+            &issuer(1).method,
+            &keypair_from_seed(&[1; 32]),
+            [3; 32],
+        )
+        .unwrap();
+        let c = Imported::import(&credential).unwrap();
+        let r = req("ASK { <urn:s0> :category+ <urn:o0> }", 1);
+        let plan = r.admit(r.verification_key).unwrap();
+        let result = Relation::prepare(&r, &plan, &c);
+        if i == 7 {
+            assert!(result.unwrap().statement.answer);
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
+#[test]
+#[ignore = "full R1CS checks for the bounded expression and release profiles"]
+fn breadth_constraints() {
+    let c = Imported::import(&payments(1, 7)).unwrap();
+    let d = Imported::import(&payments(2, 7)).unwrap();
+    for q in MORE {
+        let r = req(q, 1);
+        let p = evaluate(&r, &[&c]);
+        let t = local(r.shape().unwrap());
+        assert!(valid(&t, p.clone()), "{q}");
+        let other = evaluate(&r, &[&d]);
+        assert_eq!(
+            p.statement.release.words, other.statement.release.words,
+            "{q}"
+        );
+        assert_eq!(
+            p.statement.release.graph, other.statement.release.graph,
+            "{q}"
+        );
+        assert_eq!(
+            p.statement.release.select, other.statement.release.select,
+            "{q}"
+        );
+        assert!(valid(&t, other), "{q}");
+        let mut flipped = p.clone();
+        flipped.statement.answer = !p.statement.answer;
+        assert!(!valid(&t, flipped), "{q}");
+        let rel = &p.statement.release;
+        let mut substituted = p.clone();
+        if rel.select.is_some() || rel.graph.is_some() {
+            let width = rel.select.as_ref().map_or(3, |s| s.variables.len()) + 1;
+            let start =
+                rel.words.len() - p.statement.shape.program.as_ref().unwrap().limit * width - 1;
+            substituted.statement.release.words[start] += Fr::from(1);
+            assert!(!valid(&t, substituted), "{q}");
+            if p.statement.answer {
+                let mut changed = p.clone();
+                changed.statement.release.words[start + 2] += Fr::from(73);
+                assert!(!valid(&t, changed), "{q}");
+            }
+        }
+        if let Some(j) = rel.positions.iter().position(|v| *v == Fr::from(1)) {
+            let mut changed = p.clone();
+            changed.statement.release.positions[j] = Fr::from(2);
+            assert!(!valid(&t, changed), "{q}");
+            if let Some(k) = rel.positions.iter().position(|v| *v == Fr::from(2)) {
+                let mut reversed = rel.select.clone().unwrap();
+                reversed.rows.swap(0, 1);
+                if reversed != *rel.select.as_ref().unwrap() {
+                    let mut bad = p.clone();
+                    let mut output = p
+                        .statement
+                        .shape
+                        .program
+                        .as_ref()
+                        .unwrap()
+                        .release(Some(reversed))
+                        .unwrap();
+                    output.positions = rel.positions.clone();
+                    output.positions.swap(j, k);
+                    bad.statement.release = output;
+                    assert!(!valid(&t, bad), "{q}");
+                }
+            }
+        }
+        if rel.graph.is_some() {
+            let mut m = p.clone();
+            m.statement.release.labels[0] = m.statement.release.labels[1] + Fr::from(1);
+            assert!(!valid(&t, m), "{q}");
+        }
+    }
+}
+
+#[test]
+fn private_expression_bounds_do_not_truncate() {
+    let mut doc = licence(1, &[], false).document;
+    doc += r#"<urn:test> <urn:label> "thirteenbytes" .
+<urn:test> <urn:unicode> "straße" .
+<urn:test> <urn:small> "0.000000000000000001"^^<http://www.w3.org/2001/XMLSchema#decimal> .
+"#;
+    let signed = columns::issue(
+        &doc,
+        &issuer(1).method,
+        &keypair_from_seed(&[1; 32]),
+        [3; 32],
+    )
+    .unwrap();
+    let c = Imported::import(&signed).unwrap();
+    for q in [
+        "SELECT (STRLEN(?x) AS ?n) { ?s <urn:label> ?x }",
+        "SELECT (UCASE(?x) AS ?n) { ?s <urn:unicode> ?x }",
+        "SELECT (?x * ?x AS ?n) { ?s <urn:small> ?x }",
+        "SELECT ?x { ?s <urn:label> ?x } ORDER BY ?x",
+    ] {
+        let r = req(q, 1);
+        let plan = r.admit(r.verification_key).unwrap();
+        assert!(Relation::prepare(&r, &plan, &c).is_err(), "{q}");
+    }
+    let graph = sparq_core::Graph::load_str(&doc, "ntriples").unwrap();
+    for q in [
+        "SELECT (STRLEN(?x) AS ?n) { ?s <urn:unicode> ?x }",
+        "SELECT ?x { ?s <urn:label> ?x FILTER(?x = 'thirteenbytes') }",
+        "SELECT (IF(false,UCASE(?x),'ok') AS ?n) { ?s <urn:unicode> ?x }",
+    ] {
+        let r = req(q, 1);
+        compare(&r, &graph, &evaluate(&r, &[&c]));
     }
 }

@@ -197,7 +197,11 @@ impl Plan {
     pub fn is_age_profile(&self) -> bool {
         self.program.is_none()
     }
-    fn bounded(text: &str, slots: u8, max: u32) -> Result<Self> {
+    /// Preview admission at the requested credential and result bounds.
+    pub fn bounded(text: &str, slots: u8, max: u32) -> Result<Self> {
+        if !(1..=MAX_SLOTS as u8).contains(&slots) || max == 0 {
+            return Err(Error::Capacity);
+        }
         if let Ok(plan) = Self::age(text) {
             return Ok(plan);
         }

@@ -1,6 +1,9 @@
 //! Run the same program with constant field elements for the holder and with
 //! allocated wires for synthesis. Only shape data controls loop bounds.
-use super::{Aggregate, Atom, Binary, Comparison, Node, Op, Program, Test, Var, F};
+mod expressions;
+pub(super) mod order;
+mod paths;
+use super::{Aggregate, Atom, Binary, Comparison, Node, Op, Program, Template, Test, Var, F};
 use crate::{
     admission::{ISSUERS, VERIFIED},
     r1cs::*,
@@ -12,6 +15,31 @@ use ark_relations::gr1cs::Result;
 use oxrdf::NamedNode;
 use sparq_merkle_suite::columns::table::*;
 use std::collections::BTreeMap;
+
+// The holder also evaluates without a constraint system. Apply the same
+// bounds to constants before proving and to allocated fields during synthesis.
+trait BoundedField {
+    fn require_zero(&self) -> Result<()>;
+    fn bounded_bits(&self, width: usize) -> Result<Vec<Bit>>;
+}
+impl BoundedField for Wire {
+    fn require_zero(&self) -> Result<()> {
+        if let Wire::Constant(v) = self {
+            if *v != Fr::from(0) {
+                return Err(ark_relations::gr1cs::SynthesisError::Unsatisfiable);
+            }
+            return Ok(());
+        }
+        self.enforce_equal(&constant(0))
+    }
+    fn bounded_bits(&self, width: usize) -> Result<Vec<Bit>> {
+        let (bits, rest) = self.to_bits_le_with_top_bits_zero(width)?;
+        if self.is_constant() {
+            rest.require_zero()?;
+        }
+        Ok(bits)
+    }
+}
 
 pub(super) fn alloc(cs: &Cs, v: Fr) -> Result<Wire> {
     if cs.is_none() {
@@ -73,7 +101,7 @@ impl Cell {
     fn number(v: Wire, decimal: Bit, zero_scale: Bit) -> Result<Self> {
         // A bounded integral multiple of the fixed unit, including the
         // rounded quotient for AVG.
-        let _ = (&v + Fr::from(1u128 << 95)).to_bits_le_with_top_bits_zero(96)?;
+        let _ = (&v + Fr::from(1u128 << 95)).bounded_bits(96)?;
         Ok(Self {
             id: &v
                 + Fr::from(OFFSET)
@@ -89,13 +117,18 @@ impl Cell {
     fn comparable(&self, b: &Self) -> Result<Bit> {
         Ok((self.numeric()? & b.numeric()?)
             | (self.kind.is_eq(&b.kind)?
-                & (self.is(DATE)? | self.is(BOOL)? | self.is(STRING)? | self.short_language()?)))
+                & (self.is(DATE)?
+                    | self.is(DATETIME)?
+                    | self.is(LOCAL_TIME)?
+                    | self.is(DURATION)?
+                    | self.is(BOOL)?
+                    | self.is(STRING)?
+                    | self.short_language()?)))
     }
     fn lt(&self, b: &Self) -> Result<Bit> {
-        // Issued comparison keys have magnitude below 2^97.
-        let (bits, _) =
-            (&self.value - &b.value + Fr::from(1u128 << 99)).to_bits_le_with_top_bits_zero(100)?;
-        Ok(!&bits[99])
+        // Issued comparison keys have magnitude below 2^109.
+        let bits = (&self.value - &b.value + Fr::from(1u128 << 110)).bounded_bits(111)?;
+        Ok(!&bits[110])
     }
     fn compare(&self, cmp: &Comparison, b: &Self, live: &Bit) -> Result<Truth> {
         let both = self.bound()? & b.bound()?;
@@ -149,12 +182,14 @@ impl Truth {
 #[derive(Clone)]
 pub(super) struct Row {
     pub live: Bit,
+    pub order: Wire,
     cells: BTreeMap<Var, Cell>,
 }
 impl Row {
     fn unit() -> Self {
         Self {
             live: Bit::TRUE,
+            order: constant(0),
             cells: BTreeMap::new(),
         }
     }
@@ -355,10 +390,21 @@ impl Database {
                     Truth(both | &yes, yes)
                 }
             }
-            Test::False => Truth(Bit::TRUE, Bit::FALSE),
+            Test::In(a, items) => {
+                let x = self.expr(a, row, graph)?;
+                let mut all_defined = Bit::TRUE;
+                let mut hit = Bit::FALSE;
+                for item in items {
+                    let test =
+                        x.compare(&Comparison::Eq, &self.expr(item, row, graph)?, &row.live)?;
+                    hit |= test.yes();
+                    all_defined &= test.0;
+                }
+                Truth(all_defined | &hit, hit)
+            }
             Test::Bound(v) => Truth(Bit::TRUE, row.get(*v).bound()?),
             Test::Ebv(a) => {
-                let x = self.atom(a, row);
+                let x = self.expr(a, row, graph)?;
                 x.is(OTHER)?
                     .conditional_enforce_equal(&Bit::FALSE, &row.live)?;
                 Truth(
@@ -372,30 +418,29 @@ impl Database {
                 )
             }
             Test::Compare(cmp, a, b) => {
-                self.atom(a, row)
-                    .compare(cmp, &self.atom(b, row), &row.live)?
+                self.expr(a, row, graph)?
+                    .compare(cmp, &self.expr(b, row, graph)?, &row.live)?
             }
         })
+    }
+    fn triples(&self, page: usize, graph: Option<usize>) -> impl Iterator<Item = (&Triple, &Bit)> {
+        let triples = if graph == Some(self.issuers.len()) {
+            &self.issuers
+        } else {
+            &self.pages[&page]
+        };
+        triples
+            .iter()
+            .filter(move |t| graph.is_none_or(|i| i >= self.issuers.len() || i == t.slot))
+            .map(move |t| (t, if graph.is_none() { &t.unique } else { &t.live }))
     }
     fn eval(&self, n: &Node, outer: &Row, graph: Option<usize>) -> Result<Vec<Row>> {
         let mut out = vec![];
         match &n.op {
             Op::Scan(page, atoms) => {
-                let triples = if graph == Some(self.issuers.len()) {
-                    &self.issuers
-                } else {
-                    &self.pages[page]
-                };
-                for t in triples {
-                    if graph.is_some_and(|i| i < self.issuers.len() && i != t.slot) {
-                        continue;
-                    }
+                for (t, on) in self.triples(*page, graph) {
                     let mut row = Row::unit();
-                    row.live = if graph.is_none() {
-                        t.unique.clone()
-                    } else {
-                        t.live.clone()
-                    };
+                    row.live = on.clone();
                     for (a, x) in atoms.iter().zip(&t.cells) {
                         self.match_atom(&mut row, a, x, outer)?;
                     }
@@ -462,6 +507,54 @@ impl Database {
                     row.live &= self.test(t, &row.merge(outer)?, graph)?.yes();
                 }
             }
+            Op::Hide(v, excluded, child) => {
+                out = self.eval(child, outer, graph)?;
+                for row in &mut out {
+                    let x = row.get(*v);
+                    for p in excluded {
+                        row.live &= x.id.is_neq(&self.atom(p, outer).id)?;
+                    }
+                    row.cells.remove(v);
+                }
+            }
+            Op::Closure(..) => out = self.closure(n, outer, graph)?,
+            Op::Order(keys, child) => {
+                out = self.eval(child, outer, graph)?;
+                self.order(&mut out, keys, outer, graph)?;
+            }
+            Op::Slice(start, end, child) => {
+                out = self.eval(child, outer, graph)?;
+                order::slice(&mut out, *start, *end, child.order().is_some())?;
+            }
+            Op::Distinct(child) => {
+                for mut row in self.eval(child, outer, graph)? {
+                    for prior in &out {
+                        row.live &= !(&prior.live & row.same(prior, n.schema.iter().copied())?);
+                    }
+                    out.push(row);
+                }
+            }
+            Op::Construct(items, child) => {
+                for (i, r) in self.eval(child, outer, graph)?.iter().enumerate() {
+                    for triple in items {
+                        let mut row = Row::unit();
+                        row.live = r.live.clone();
+                        for (j, part) in triple.iter().enumerate() {
+                            let x = match part {
+                                Template::Value(a) => self.atom(a, r),
+                                Template::Fresh(b) => Cell::graph(32 + i * 128 + b),
+                            };
+                            row.live &= match j {
+                                0 => x.is(IRI)? | x.is(BLANK)?,
+                                1 => x.is(IRI)?,
+                                _ => x.bound()?,
+                            };
+                            row.cells.insert(j, x);
+                        }
+                        out.push(row);
+                    }
+                }
+            }
             Op::Project(child) => {
                 out = self.eval(child, &Row::unit(), graph)?;
                 for row in &mut out {
@@ -472,20 +565,30 @@ impl Database {
             Op::Extend(v, a, child) => {
                 out = self.eval(child, outer, graph)?;
                 for row in &mut out {
-                    row.cells.insert(*v, self.atom(a, &row.merge(outer)?));
+                    row.cells
+                        .insert(*v, self.expr(a, &row.merge(outer)?, graph)?);
                 }
             }
             Op::Group(keys, aggs, child) => {
                 let rows = self.eval(child, outer, graph)?;
                 let mut keep = vec![];
                 for agg in aggs {
+                    let values = agg
+                        .arg
+                        .as_ref()
+                        .map(|arg| {
+                            rows.iter()
+                                .map(|r| self.expr(arg, r, graph))
+                                .collect::<Result<Vec<_>>>()
+                        })
+                        .transpose()?;
                     let mut distinct = vec![];
                     for (i, r) in rows.iter().enumerate() {
                         let mut first = Bit::TRUE;
                         if agg.distinct {
-                            for prior in &rows[..i] {
-                                let same = if let Some(arg) = &agg.arg {
-                                    self.atom(arg, r).id.is_eq(&self.atom(arg, prior).id)?
+                            for (j, prior) in rows[..i].iter().enumerate() {
+                                let same = if let Some(values) = &values {
+                                    values[i].id.is_eq(&values[j].id)?
                                 } else {
                                     r.same(prior, child.schema.iter().copied())?
                                 };
@@ -495,7 +598,7 @@ impl Database {
                         }
                         distinct.push(first);
                     }
-                    keep.push(distinct);
+                    keep.push((distinct, values));
                 }
                 for i in 0..if keys.is_empty() { 1 } else { rows.len() } {
                     let mut row = Row::unit();
@@ -513,8 +616,8 @@ impl Database {
                         }
                         group.push(member);
                     }
-                    for (agg, first) in aggs.iter().zip(&keep) {
-                        let cell = self.aggregate(agg, &rows, &group, first)?;
+                    for (agg, (first, values)) in aggs.iter().zip(&keep) {
+                        let cell = self.aggregate(agg, values.as_deref(), &group, first)?;
                         row.cells.insert(agg.out, cell);
                     }
                     out.push(row);
@@ -527,7 +630,7 @@ impl Database {
     fn aggregate(
         &self,
         agg: &Aggregate,
-        rows: &[Row],
+        values: Option<&[Cell]>,
         group: &[Bit],
         first: &[Bit],
     ) -> Result<Cell> {
@@ -537,12 +640,21 @@ impl Database {
         let mut bad = Bit::FALSE;
         let mut decimal = Bit::FALSE;
         let mut integral_decimal = Bit::FALSE;
-        for ((row, in_group), unique) in rows.iter().zip(group).zip(first) {
+        if let F::GroupConcat { separator } = &agg.name {
+            return expressions::text::group(
+                values.expect("required operand"),
+                group,
+                first,
+                separator.as_deref().unwrap_or(" "),
+            );
+        }
+        for (i, (in_group, unique)) in group.iter().zip(first).enumerate() {
             let mut on = in_group & unique;
-            if let Some(a) = &agg.arg {
-                let x = self.atom(a, row);
+            if let Some(values) = values {
+                let x = values[i].clone();
                 on &= x.bound()?;
                 match agg.name {
+                    F::Sample => best = Cell::choose(&(&on & !best.bound()?), &x, &best)?,
                     F::Max | F::Min => {
                         let have = best.bound()?;
                         let comparable = best.comparable(&x)?;
@@ -568,7 +680,7 @@ impl Database {
         }
         match agg.name {
             F::Count => Cell::number(count * Fr::from(SCALE), Bit::FALSE, Bit::FALSE),
-            F::Min | F::Max => Ok(best),
+            F::Min | F::Max | F::Sample => Ok(best),
             F::Sum | F::Avg => {
                 let mut v = bad.select(&constant(0), &sum)?;
                 if agg.name == F::Avg {
@@ -590,7 +702,7 @@ pub(super) fn any(rows: &[Row]) -> Bit {
 // 0 <= 2m + d - 2qd < 2d, with bounded q and a bounded signed input.
 fn average(sum: &Wire, d: &Wire) -> Result<Wire> {
     use ark_ff::{BigInteger, PrimeField};
-    let (bits, _) = (sum + Fr::from(1u128 << 110)).to_bits_le_with_top_bits_zero(111)?;
+    let bits = (sum + Fr::from(1u128 << 110)).bounded_bits(111)?;
     let positive = &bits[110];
     let m = positive.select(sum, &(constant(0) - sum))?;
     let small =
@@ -606,9 +718,9 @@ fn average(sum: &Wire, d: &Wire) -> Result<Wire> {
     } else {
         Wire::new_witness(cs, quotient)?
     };
-    let _ = q.to_bits_le_with_top_bits_zero(110)?;
+    let _ = q.bounded_bits(110)?;
     let remainder = (&m + &m) + d - (&q + &q) * d;
-    let _ = remainder.to_bits_le_with_top_bits_zero(14)?;
-    let _ = (d + d - constant(1) - remainder).to_bits_le_with_top_bits_zero(14)?;
+    let _ = remainder.bounded_bits(14)?;
+    let _ = (d + d - constant(1) - remainder).bounded_bits(14)?;
     positive.select(&q, &(constant(0) - &q))
 }

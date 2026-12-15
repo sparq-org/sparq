@@ -24,7 +24,7 @@
 //! query's program and key (`prepare_s`) is outside the holder region, and
 //! the row bucket is the smallest one in `CIRCUIT_ROWS` the query fits.
 //!
-//! The answer envelope has no graph result, so [`Circuit`] refuses CONSTRUCT.
+//! The [`Circuit`] comparison adapter refuses CONSTRUCT.
 //! For a CONSTRUCT query the circuit row instead uses the native method API
 //! (`sparq_zk_query::method::Compiler::prove` and `verify` over the same
 //! credential, bounds, key and hidden mode) and is marked `"api": "native"`;
@@ -831,46 +831,57 @@ fn exact_select_adapter() {
     use sparq_zk_exact::{HolderCache, Setup};
     let authority = Authority::generate();
     let keys = authority.keys(Method::ExactG16);
-    let query = "SELECT (COUNT(*) AS ?n) { VALUES ?x { 1 1 2 } }";
-    let mut template = sparq_zk_exact::Request {
-        query: query.into(),
-        domain: fixtures::AUDIENCE.into(),
-        digest: [0; 32],
-        challenge: [1; 32],
-        verification_key: [0; 32],
-        from: 1,
-        until: 2,
-        max_bytes: 65536,
-        max_results: 64,
-        min_credentials: 1,
-        max_credentials: 1,
-        issuers: vec![],
-        checks: Default::default(),
-        allowed_types: vec![],
-        trust_list: None,
-        input_commitment: None,
-    };
-    let setup = Setup::generate_for(&template).unwrap();
-    let owner = setup.verifier().unwrap();
-    template.verification_key = owner.digest();
-    let holder = HolderCache::default()
-        .prefetch(template.verification_key, &setup.encode())
-        .unwrap();
-    let pm = ExactG16::new(owner, holder, fixtures::AUDIENCE, |_| Some(0)).unwrap();
-    let req = request(query, &keys, pm.declaration());
-    let wallet = authority.issue(Method::ExactG16, Variant::Base);
-    let mut p = prove(&pm, &req, &wallet, &options()).unwrap();
-    let store = Store::default();
-    let checked = verify(&pm, &req, &p.encode(), &verifier(&store)).unwrap();
-    let Answer::Select { variables, rows } = &mut p.result else {
-        panic!("expected bag")
-    };
-    assert_eq!(variables, &["n"]);
-    assert_eq!(
-        rows[0][0].as_deref(),
-        Some("\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>")
-    );
-    rows.push(rows[0].clone());
-    assert_ne!(checked.result, p.result);
-    assert!(verify(&pm, &req, &p.encode(), &verifier(&Store::default())).is_err());
+    for query in [
+        "SELECT (COUNT(*) AS ?n) { VALUES ?x { 1 1 2 } }",
+        "SELECT DISTINCT ?n { VALUES ?n { 1 3 3 } } ORDER BY DESC(?n) LIMIT 1",
+        "CONSTRUCT { _:t <urn:p> ?v } WHERE { VALUES ?v { 1 1 } }",
+    ] {
+        let mut template = sparq_zk_exact::Request {
+            query: query.into(),
+            domain: fixtures::AUDIENCE.into(),
+            digest: [0; 32],
+            challenge: [1; 32],
+            verification_key: [0; 32],
+            from: 1,
+            until: 2,
+            max_bytes: 65536,
+            max_results: 64,
+            min_credentials: 1,
+            max_credentials: 1,
+            issuers: vec![],
+            checks: Default::default(),
+            allowed_types: vec![],
+            trust_list: None,
+            input_commitment: None,
+        };
+        let setup = Setup::generate_for(&template).unwrap();
+        let owner = setup.verifier().unwrap();
+        template.verification_key = owner.digest();
+        let holder = HolderCache::default()
+            .prefetch(template.verification_key, &setup.encode())
+            .unwrap();
+        let pm = ExactG16::new(owner, holder, fixtures::AUDIENCE, |_| Some(0)).unwrap();
+        let req = request(query, &keys, pm.declaration());
+        let wallet = authority.issue(Method::ExactG16, Variant::Base);
+        let mut p = prove(&pm, &req, &wallet, &options()).unwrap();
+        let store = Store::default();
+        let checked = verify(&pm, &req, &p.encode(), &verifier(&store)).unwrap();
+        if let Answer::Construct { nquads } = &mut p.result {
+            assert_eq!(nquads.lines().count(), 2);
+            *nquads = nquads.replace("urn:p", "urn:q");
+            assert!(verify(&pm, &req, &p.encode(), &verifier(&Store::default())).is_err());
+            continue;
+        }
+        let Answer::Select { variables, rows } = &mut p.result else {
+            panic!("expected bag")
+        };
+        assert_eq!(variables, &["n"]);
+        assert_eq!(
+            rows[0][0].as_deref(),
+            Some("\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>")
+        );
+        rows.push(rows[0].clone());
+        assert_ne!(checked.result, p.result);
+        assert!(verify(&pm, &req, &p.encode(), &verifier(&Store::default())).is_err());
+    }
 }

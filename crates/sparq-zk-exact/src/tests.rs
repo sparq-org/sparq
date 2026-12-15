@@ -374,6 +374,7 @@ fn draft(approved: &Approved, v: &VerifierKey, c: &Imported) {
         assert_eq!(
             check(&first),
             Ok(Acceptance {
+                graph: None,
                 select: None,
                 session,
                 answer: true
@@ -394,6 +395,7 @@ fn draft(approved: &Approved, v: &VerifierKey, c: &Imported) {
         assert_eq!(
             other.verify(v, &false_bytes, &req.domain, &store),
             Ok(Acceptance {
+                graph: None,
                 select: None,
                 session,
                 answer: false

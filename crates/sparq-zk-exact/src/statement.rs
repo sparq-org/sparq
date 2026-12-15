@@ -104,7 +104,9 @@ impl Statement {
     ) -> Self {
         let mut h = Sha256::new_with_prefix(b"EXACTX02");
         let json;
-        let result = if let Some(s) = &release.select {
+        let result = if let Some(g) = &release.graph {
+            g.nquads()
+        } else if let Some(s) = &release.select {
             json = s.json().to_string();
             &json
         } else if answer {
@@ -120,7 +122,9 @@ impl Statement {
             METHOD,
             SUITE,
             PROFILE,
-            if release.select.is_some() {
+            if release.graph.is_some() {
+                "hidden/freshProof/SHA256/CONSTRUCT/exact/[]"
+            } else if release.select.is_some() {
                 "hidden/freshProof/SHA256/SELECT/exact/[]"
             } else {
                 "hidden/freshProof/SHA256/ASK/exact/[]"

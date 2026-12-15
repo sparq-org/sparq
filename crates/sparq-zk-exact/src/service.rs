@@ -228,6 +228,10 @@ fn presentation(r: &Request, e: &Evidence) -> Vec<u8> {
         "result":{"head":{},"boolean":e.answer},
         "proof":{"type":"QueryAnswerProof","proofPurpose":"queryAnswer","proofMethod":METHOD,
         "challenge":mb(&r.challenge),"domain":r.domain,"proofValue":mb(&e.proof)}});
+    if let Some(g) = &e.graph {
+        doc.as_object_mut().unwrap().remove("result");
+        doc["resultGraph"] = g.json();
+    }
     if let Some(s) = &e.select {
         doc["result"] = s.json();
     }
@@ -243,6 +247,7 @@ pub struct Acceptance {
     pub session: Digest,
     pub answer: bool,
     pub select: Option<crate::Select>,
+    pub graph: Option<crate::Construct>,
 }
 
 pub struct StoredRequest {
@@ -271,6 +276,7 @@ impl StoredRequest {
             &r,
             &Evidence {
                 answer: false,
+                graph: None,
                 select: plan.program.as_ref().and_then(|p| p.blank().select),
                 commitment: [0; 32],
                 proof: vec![0; 128],
@@ -475,13 +481,20 @@ impl StoredRequest {
         } else {
             None
         };
+        let graph = p
+            .get("resultGraph")
+            .map(crate::Construct::read)
+            .transpose()?;
         let e = Evidence {
-            answer: if let Some(s) = &select {
+            answer: if graph.is_some() {
+                true
+            } else if let Some(s) = &select {
                 !s.rows.is_empty()
             } else {
                 p["result"]["boolean"].as_bool().ok_or(Error::Encoding)?
             },
             select,
+            graph,
             proof: raw(&p["proof"]["proofValue"])?,
             commitment: digest(&p["inputCommitment"])?,
         };
@@ -494,6 +507,7 @@ impl StoredRequest {
             session,
             answer: e.answer,
             select: e.select,
+            graph: e.graph,
         })
     }
 }

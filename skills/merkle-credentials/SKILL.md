@@ -353,7 +353,7 @@ materializes the merged default graph, scoped credential graphs and issuer graph
 ## Signed tables
 
 The experimental, externally unaudited columns companion now uses the
-`EXACTMS3` signed message domain. Reissue prior companions and regenerate
+`EXACTMS4` signed message domain and `EXACTTB2` table domain. Reissue prior companions and regenerate
 exact setup artifacts. Keep `Opening::table` and `Opening::date_digest()`
 private. `columns::open` rebuilds the table, dictionary and fixed pages.
 Use `columns::table::PAGES` for the issuance limits. The first page covers
@@ -366,7 +366,11 @@ Every signed page covers its index, length and zero-padded rows. The issuer
 asserts exhaustive coverage, comparison keys, canonical graph identity and
 set semantics. `columns::table::encode` separates RDF identity, type class
 and comparison value. It uses a domain-separated truncated SHA-256 of framed
-N-Triples terms or a reversible identity for canonical fixed-point numerics.
-`columns::table::number` formats computed numeric results. Keep original lexical
+N-Triples terms or reversible identities for canonical fixed-point numbers,
+short text and IRIs, supported dateTimes and canonical timezone durations.
+`iri_base()` starts the short IRI range. `text_id(value, tag)` joins the packed
+text and language fields. Each uses up to twelve nine-bit units, one plus each
+UTF-8 byte with zero padding. Use `duration(minutes)` for the timezone offset
+and `columns::table::number` for computed numeric results. Keep original lexical
 forms for scanned values. Local blank identities receive distinct slot scopes
 during evaluation. See the [query limits](../zk-answers/SKILL.md#exact-bounded-answers).

@@ -154,6 +154,10 @@ pub struct Wallet {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum Answer {
+    /// Canonical RDFC-1.0 default graph in the exact method's versioned carrier.
+    Construct {
+        nquads: String,
+    },
     Ask(bool),
     Select {
         variables: Vec<String>,

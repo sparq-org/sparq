@@ -101,6 +101,7 @@ impl ProofMethod for ExactG16 {
             verification_key: self.owner.digest().to_vec(),
             parameters: BTreeMap::from([
                 ("profile", g16::PROFILE.into()),
+                ("answerCodec", "rdfc-v2".into()),
                 ("schema", columns::LICENCE.into()),
                 (
                     "allowedTypes",
@@ -151,16 +152,22 @@ impl ProofMethod for ExactG16 {
             .map_err(|_| refuse)?;
         r.check_time(now()).map_err(|_| refuse)?;
         Ok(Evidence {
-            result: match e.select {
-                None => Answer::Ask(e.answer),
-                Some(s) => Answer::Select {
-                    variables: s.variables,
-                    rows: s
-                        .rows
-                        .into_iter()
-                        .map(|row| row.into_iter().map(|v| v.map(|t| t.to_string())).collect())
-                        .collect(),
-                },
+            result: if let Some(g) = e.graph {
+                Answer::Construct {
+                    nquads: g.nquads().into(),
+                }
+            } else {
+                match e.select {
+                    None => Answer::Ask(e.answer),
+                    Some(s) => Answer::Select {
+                        variables: s.variables,
+                        rows: s
+                            .rows
+                            .into_iter()
+                            .map(|row| row.into_iter().map(|v| v.map(|t| t.to_string())).collect())
+                            .collect(),
+                    },
+                }
             },
             commitment: e.commitment,
             proof: e.proof,
@@ -173,7 +180,13 @@ impl ProofMethod for ExactG16 {
         proof: &[u8],
         _now: &dyn Fn() -> u64,
     ) -> Outcome<()> {
+        let mut graph = None;
         let (answer, select) = match &p.result {
+            Answer::Construct { nquads } => {
+                graph =
+                    Some(g16::Construct::from_nquads(nquads).map_err(|_| Rejection::ResultForm)?);
+                (true, None)
+            }
             Answer::Ask(b) => (*b, None),
             Answer::Select { variables, rows } => {
                 let rows = rows
@@ -211,6 +224,7 @@ impl ProofMethod for ExactG16 {
                 &g16::Evidence {
                     answer,
                     select,
+                    graph,
                     commitment: p.commitment,
                     proof: proof.to_vec(),
                 },

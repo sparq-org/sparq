@@ -2,7 +2,7 @@
 //! of every distinct released row. No scan rank is part of the answer.
 use super::{
     eval::{alloc, any},
-    Database, Program,
+    Construct, Database, Program,
 };
 use crate::{r1cs::*, relation::Slot, Error, Result};
 use ark_bn254::Fr;
@@ -93,9 +93,9 @@ impl Select {
         }
         Ok(s)
     }
-    // Minimize over result-local bijections. A tie can change the private
-    // opening but never the released bytes.
-    fn canonical(&self) -> Result<(Self, Vec<BlankNode>)> {
+    // Minimize within blank-only ties. Then issue b0, b1, ... by first
+    // occurrence in row/column order. The mapping stays in the witness.
+    fn canonical(&self, ranks: &[Fr]) -> Result<(Self, Vec<BlankNode>, Vec<usize>)> {
         let mut names = vec![];
         for t in self.rows.iter().flatten().flatten() {
             if let Term::BlankNode(b) = t {
@@ -108,26 +108,51 @@ impl Select {
             }
         }
         let mut best = None;
-        let mut order = names.clone();
-        permutations(&mut order, 0, &mut |perm| {
+        permutations(&mut names, 0, &mut |perm| {
+            let mut indices = (0..self.rows.len()).collect::<Vec<_>>();
+            indices.sort_by_cached_key(|&i| {
+                let row = &self.rows[i];
+                let blanks = row
+                    .iter()
+                    .filter_map(|x| match x {
+                        Some(Term::BlankNode(b)) => perm.iter().position(|p| p == b),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                (ranks[i], term_order(row), blanks)
+            });
             let mut candidate = self.clone();
-            for t in candidate.rows.iter_mut().flatten().flatten() {
-                if let Term::BlankNode(b) = t {
-                    let i = perm.iter().position(|x| x == b).expect("complete mapping");
-                    *b = BlankNode::new_unchecked(format!("b{i}"));
+            let mut labels = vec![];
+            for (row, &i) in candidate.rows.iter_mut().zip(&indices) {
+                row.clone_from(&self.rows[i]);
+                for cell in row.iter_mut().flatten() {
+                    if let Term::BlankNode(b) = cell {
+                        if !labels.contains(b) {
+                            labels.push(b.clone());
+                        }
+                        let j = labels.iter().position(|x| x == b).unwrap();
+                        *b = BlankNode::new_unchecked(format!("b{j}"));
+                    }
                 }
             }
-            candidate
-                .rows
-                .sort_by_cached_key(|r| binding(&self.variables, r).to_string());
             let key = candidate.json().to_string();
-            if best.as_ref().is_none_or(|(k, _, _)| &key < k) {
-                best = Some((key, candidate, perm.to_vec()));
+            if best.as_ref().is_none_or(|(k, _, _, _)| &key < k) {
+                best = Some((key, candidate, labels, indices));
             }
         });
-        let (_, s, map) = best.expect("at least one bijection");
-        Ok((s, map))
+        let (_, result, map, indices) = best.unwrap();
+        Ok((result, map, indices))
     }
+}
+fn term_order(row: &[Option<Term>]) -> Vec<(u8, String)> {
+    row.iter()
+        .map(|cell| match cell {
+            None => (0, String::new()),
+            Some(Term::BlankNode(_)) => (1, String::new()),
+            Some(t @ Term::NamedNode(_)) => (2, t.to_string()),
+            Some(t) => (3, t.to_string()),
+        })
+        .collect()
 }
 fn permutations(a: &mut [BlankNode], i: usize, f: &mut impl FnMut(&[BlankNode])) {
     if i == a.len() {
@@ -144,36 +169,85 @@ fn permutations(a: &mut [BlankNode], i: usize, f: &mut impl FnMut(&[BlankNode]))
 #[derive(Clone, Default)]
 pub(crate) struct Release {
     pub select: Option<Select>,
+    pub graph: Option<Construct>,
+    pub positions: Vec<Fr>,
     pub words: Vec<Fr>,
     pub labels: [Fr; LABELS],
 }
 impl Program {
+    pub fn construct(&self) -> bool {
+        self.names.is_none() && !self.output.is_empty()
+    }
     pub fn release(&self, select: Option<Select>) -> Result<Release> {
+        self.checked(select, None)
+    }
+    pub fn checked(&self, select: Option<Select>, graph: Option<Construct>) -> Result<Release> {
+        if graph.is_some() != self.construct() || select.is_some() != self.names.is_some() {
+            return Err(Error::Encoding);
+        }
+        self.pack(select, graph)
+    }
+    fn pack(&self, select: Option<Select>, graph: Option<Construct>) -> Result<Release> {
         let mut words = self
             .params
             .iter()
             .flat_map(|t| encode(t).expect("compiled"))
             .collect::<Vec<_>>();
-        if let Some(names) = &self.names {
-            let s = select.as_ref().ok_or(Error::Encoding)?;
+        let triples = graph.as_ref().map(Construct::rows);
+        if let Some(s) = select.as_ref().or(triples.as_ref()) {
+            let names = self.names.as_ref().unwrap_or(&s.variables);
             if s.variables != *names
                 || s.rows.len() > self.limit
                 || s.rows.iter().any(|r| r.len() != names.len())
             {
                 return Err(Error::Capacity);
             }
-            if s.canonical()?.0 != *s {
+            if !self.ordered
+                && !self.construct()
+                && s.canonical(&vec![Fr::from(0); s.rows.len()])?.0 != *s
+            {
                 return Err(Error::Encoding);
             }
             words.push(Fr::from(s.rows.len() as u64));
             let end = words.len() + self.limit * (1 + names.len());
-            for run in s.rows.chunk_by(|a, b| a == b) {
-                words.push(Fr::from(run.len() as u64));
+            let mut prior = None;
+            let mut blanks = vec![];
+            for run in s.rows.chunk_by(|a, b| !self.ordered && a == b) {
+                if self.ordered {
+                    let key = term_order(&run[0]);
+                    // Public adjacent descent requires a strict hidden key change.
+                    words.push(Fr::from(if prior.is_some_and(|p| p > key) {
+                        2u64
+                    } else {
+                        1
+                    }));
+                    prior = Some(key);
+                } else {
+                    words.push(Fr::from(run.len() as u64));
+                }
                 for cell in &run[0] {
                     words.push(match cell {
                         None => Fr::from(0),
                         Some(Term::BlankNode(b)) => {
-                            Fr::from(1 + u64::from(b.as_str().as_bytes()[1] - b'0'))
+                            let i = if self.construct() {
+                                b.as_str()
+                                    .strip_prefix("c14n")
+                                    .and_then(|v| v.parse().ok())
+                                    .ok_or(Error::Encoding)?
+                            } else {
+                                if !blanks.contains(&b) {
+                                    blanks.push(b);
+                                }
+                                let i = blanks.iter().position(|x| *x == b).unwrap();
+                                if b.as_str() != format!("b{i}") {
+                                    return Err(Error::Encoding);
+                                }
+                                i
+                            };
+                            if i >= LABELS {
+                                return Err(Error::Capacity);
+                            }
+                            Fr::from(1 + i as u64)
                         }
                         Some(t) => {
                             if matches!(t,Term::Literal(l) if l.direction().is_some()) {
@@ -185,25 +259,44 @@ impl Program {
                 }
             }
             words.resize(end, Fr::from(0));
-        } else if select.is_some() {
-            return Err(Error::Encoding);
+        } else if self.construct() {
+            words.resize(words.len() + 1 + self.limit * 4, Fr::from(0));
         }
         Ok(Release {
             select,
+            graph,
+            positions: vec![Fr::from(0); self.root.bound],
             words,
             ..Default::default()
         })
     }
     pub fn blank(&self) -> Release {
-        self.release(self.names.as_ref().map(|variables| Select {
-            variables: variables.clone(),
-            rows: vec![],
-        }))
+        self.pack(
+            self.names.as_ref().map(|variables| Select {
+                variables: variables.clone(),
+                rows: vec![],
+            }),
+            None,
+        )
         .expect("empty bag")
     }
     pub fn evaluate(&self, slots: &[Slot]) -> Result<(bool, Release)> {
         let mut db = Database::default();
         let mut dictionary = BTreeMap::new();
+        use oxrdf::vocab::{rdf, xsd};
+        for dt in [
+            xsd::INTEGER,
+            xsd::DECIMAL,
+            xsd::BOOLEAN,
+            xsd::DATE,
+            xsd::DATE_TIME,
+            xsd::DAY_TIME_DURATION,
+            xsd::STRING,
+            rdf::LANG_STRING,
+        ] {
+            let t = dt.into_owned().into();
+            dictionary.insert(encode(&t).unwrap()[0], t);
+        }
         for iri in [crate::admission::ISSUERS, crate::admission::VERIFIED] {
             let t = NamedNode::new_unchecked(iri).into();
             dictionary.insert(encode(&t).expect("reserved")[0], t);
@@ -226,21 +319,29 @@ impl Program {
         }
         let rows = db.run(&Cs::None, self, &mut vec![])?;
         let answer = any(&rows).value()?;
-        let Some(names) = &self.names else {
+        if self.names.is_none() && !self.construct() {
             return Ok((answer, self.blank()));
         };
         let mut labels = std::collections::HashMap::new();
         let mut result = Select {
-            variables: names.clone(),
+            variables: self.names.clone().unwrap_or_default(),
             rows: vec![],
         };
-        for row in rows {
+        let mut ranks = vec![];
+        let mut live = vec![];
+        for (i, row) in rows.into_iter().enumerate() {
             if !row.live.value()? {
                 continue;
             }
             if result.rows.len() >= self.limit {
                 return Err(Error::Capacity);
             }
+            live.push(i);
+            ranks.push(if self.ordered {
+                row.order.value()?
+            } else {
+                Fr::from(0)
+            });
             let mut binding = vec![];
             for &v in &self.output {
                 let c = row.get(v);
@@ -271,13 +372,24 @@ impl Program {
                     };
                     Some(number(value as i128 - OFFSET as i128, kind))
                 } else {
-                    return Err(Error::Encoding);
+                    Some(computed(k, c.value.value()?)?)
                 });
             }
             result.rows.push(binding);
         }
-        let (select, map) = result.canonical()?;
-        let mut release = self.release(Some(select))?;
+        let (mut release, map) = if self.construct() {
+            let (g, map) = Construct::build(result)?;
+            (self.checked(None, Some(g))?, map)
+        } else {
+            let (select, map, indices) = result.canonical(&ranks)?;
+            let mut release = self.release(Some(select))?;
+            if self.ordered {
+                for (position, index) in indices.into_iter().enumerate() {
+                    release.positions[live[index]] = Fr::from(1 + position as u64);
+                }
+            }
+            (release, map)
+        };
         for (dst, b) in release.labels.iter_mut().zip(map) {
             *dst = labels[&b];
         }
@@ -291,7 +403,7 @@ impl Program {
         words: &mut Vec<Wire>,
     ) -> Synth<Bit> {
         let rows = db.run(cs, self, words)?;
-        if self.names.is_some() {
+        if self.names.is_some() || self.construct() {
             let mut labels: Vec<Wire> = vec![];
             for id in r.labels {
                 let wire = alloc(cs, id)?;
@@ -309,7 +421,20 @@ impl Program {
                 .fold(constant(0), |n, r| n + Wire::from(r.live.clone()));
             total.enforce_equal(&public[0])?;
             let mut used = vec![Bit::FALSE; LABELS];
-            for run in public[1..].chunks_exact(self.output.len() + 1) {
+            let positions = if self.ordered {
+                r.positions
+                    .iter()
+                    .map(|&v| alloc(cs, v))
+                    .collect::<Synth<Vec<_>>>()?
+            } else {
+                vec![]
+            };
+            for (i, pos) in positions.iter().enumerate() {
+                let active = rows.get(i).map_or(Bit::FALSE, |r| r.live.clone());
+                pos.conditional_enforce_equal(&constant(0), &!active)?;
+            }
+            let mut previous = constant(0);
+            for (i, run) in public[1..].chunks_exact(self.output.len() + 1).enumerate() {
                 let mut target = vec![];
                 for id in &run[1..] {
                     let mut expected = id.clone();
@@ -323,16 +448,34 @@ impl Program {
                     target.push((expected, blank));
                 }
                 let mut count = constant(0);
-                for row in &rows {
+                let mut rank = constant(0);
+                for (j, row) in rows.iter().enumerate() {
                     let mut hit = row.live.clone();
+                    if self.ordered {
+                        hit &= positions[j].is_eq(&constant(i as u64 + 1))?;
+                    }
                     for (&v, (expected, blank)) in self.output.iter().zip(&target) {
                         let cell = row.get(v);
                         hit &= cell.id.is_eq(expected)?
                             & cell.kind.is_eq(&constant(BLANK))?.is_eq(blank)?;
                     }
+                    if self.ordered {
+                        rank += hit.select(&row.order, &constant(0))?;
+                    }
                     count += Wire::from(hit);
                 }
-                count.conditional_enforce_equal(&run[0], &run[0].is_neq(&constant(0))?)?;
+                let active = run[0].is_neq(&constant(0))?;
+                if self.ordered {
+                    // Each position has exactly one preimage. A row has one
+                    // position and total cardinality covers the entire input.
+                    count.enforce_equal(&Wire::from(active.clone()))?;
+                    let step = Wire::from(run[0].is_eq(&constant(2))?);
+                    let delta = active.select(&(&rank - previous - step), &constant(0))?;
+                    let _ = delta.to_bits_le_with_top_bits_zero(14)?;
+                    previous = rank;
+                } else {
+                    count.conditional_enforce_equal(&run[0], &active)?;
+                }
             }
             for (on, id) in used.iter().zip(labels) {
                 id.is_neq(&constant(0))?.enforce_equal(on)?;
@@ -341,4 +484,35 @@ impl Program {
         }
         Ok(any(&rows))
     }
+}
+
+fn computed(k: Fr, value: Fr) -> Result<Term> {
+    let small =
+        |v: Fr| u128::from_le_bytes(v.into_bigint().to_bytes_le()[..16].try_into().unwrap());
+    if k == Fr::from(BOOL) {
+        return Ok(Literal::from(value == Fr::from(1)).into());
+    }
+    if k == Fr::from(DURATION) {
+        return Ok(duration(small(value + Fr::from(1000)) as i32 - 1000));
+    }
+    fn unpack(n: u128) -> Result<String> {
+        let bytes = (0..12)
+            .rev()
+            .map(|i| ((n >> (9 * i)) & 511) as u16)
+            .take_while(|x| *x != 0)
+            .map(|v| (v - 1) as u8)
+            .collect();
+        String::from_utf8(bytes).map_err(|_| Error::Encoding)
+    }
+    let s = unpack(small(value))?;
+    if k == Fr::from(STRING) {
+        return Ok(Literal::new_simple_literal(s).into());
+    }
+    if k >= Fr::from(LANG_BASE) {
+        let tag = unpack(small(k - Fr::from(LANG_BASE)))?;
+        return Ok(Literal::new_language_tagged_literal(s, tag)
+            .map_err(|_| Error::Encoding)?
+            .into());
+    }
+    Err(Error::Encoding)
 }

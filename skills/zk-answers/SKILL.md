@@ -236,7 +236,7 @@ See the
 [exact crate](../../crates/sparq-zk-exact/README.md) for designated trust,
 issuer assertions and the unaudited disclosure target.
 
-For checked exact ASK or SELECT use the draft carrier directly. Set the credential
+For checked exact ASK, SELECT or CONSTRUCT use the draft carrier directly. Set the credential
 minimum and maximum (up to four), `checks: Checks::default()` with the
 desired `validity_time`, `earliest_created` (Unix milliseconds),
 `holder_binding` (issuer IRIs, empty means all) and `status` overrides.
@@ -257,7 +257,7 @@ with local `Inputs { keys, snapshots, agreement }` and consent returning
 stored request. Evidence verification alone never consumes a challenge.
 The routing driver records checked draft cases in separate `age-*` rows.
 
-For the experimental, externally unaudited `bag-64-bn254-v3` profile,
+For the experimental, externally unaudited `algebra-64-bn254-v4` profile,
 regenerate keys and reissue [signed tables](../merkle-credentials/SKILL.md#signed-tables).
 `Setup::generate()` still selects the age and issuer template.
 Use `Setup::generate_for(&request)?` for general queries and set the maximum
@@ -283,28 +283,78 @@ SELECT ?g (COUNT(*) AS ?n) { ?s :category ?g } GROUP BY ?g HAVING (COUNT(*) > 1)
 `Evidence::select` and `service::Acceptance::select` contain `Some(Select { variables, rows })`
 for SELECT, including the empty bag. The Boolean `answer` indicates nonemptiness.
 Each cell is an optional RDF term. `Select::json()` omits unbound variables.
-The carrier sorts binding objects by their serialized bytes and minimizes
-over result-local blank labels. The circuit checks the total and each
-distinct released row's frequency. The comparison adapter uses
-`Answer::Select` with N-Triples cells. Run the routing example with
-`ROUTING_QUERIES=join-absence,payment-bag,group-count` and `exact-g16`.
+Use `Plan::bounded(query, slots, max_results)` before setup to check the public
+query and capacity. `Plan::lower` previews one slot and up to 64 results.
+The carrier orders rows by the query keys, then projected RDF terms with
+result-local blank labels. Unordered bags use only that second ordering.
+The circuit checks multiplicity and, when ordered, the mapping to sorted positions.
+Use `Answer::Select` with N-Triples cells in the comparison adapter.
 
-The bounded algebra supports triple patterns, GRAPH, joins, OPTIONAL, MINUS,
-correlated EXISTS and NOT EXISTS, UNION, VALUES with UNDEF, projection,
-subqueries, variable or constant aliases, GROUP BY, COUNT, SUM, MIN, MAX,
-AVG, per-aggregate DISTINCT and HAVING. FILTER supports Boolean combinations,
-BOUND, sameTerm, IN and comparisons on variables or constants.
-Use homogeneous ordered families for MIN and MAX. Numeric inputs use signed
-integer or decimal values scaled by ten to the eighteenth power with magnitude
-below two to the ninety-sixth power after scaling. Computed numbers must fit
-signed 96 bits after scaling. AVG rounds ties away from zero. Other ordered
-keys cover booleans, valid profile dates and strings up to twelve UTF-8
-bytes, including language-tagged strings with the same normalized tag. Longer strings allow equality. Unsupported typed value operations
-can cause a private refusal. Identity and projection retain lexical forms.
+For example, request the two largest distinct payments.
 
-Each node allows up to sixteen columns and 8192 candidate rows. The compiler
-also limits total work, query length, constants and nodes. Use at most 256
-released rows and five distinct released blanks. A bound failure refuses
-the presentation without truncation. ORDER BY, solution DISTINCT, slicing,
-paths, graph results, external services and general function calls are outside
-this profile. The full draft carrier still needs independent review.
+```sparql
+PREFIX : <urn:payments:>
+SELECT DISTINCT ?v { ?s :amount ?v } ORDER BY DESC(?v) LIMIT 2
+```
+
+For CONSTRUCT, read `Evidence::graph` or `service::Acceptance::graph`.
+The carrier uses `resultGraph` with a single `@graph` array. Use `Construct::json()`
+for this object, `len()` for triple count and `nquads()` for canonical RDFC
+Appendix A output. `Construct::from_nquads` requires that exact default graph
+encoding. Only the exact adapter accepts `Answer::Construct { nquads }` with
+its `rdfc-v2` codec. Template blanks are fresh per solution. Invalid or unbound
+triples drop out before deduplication. An empty graph cannot be presented.
+
+### Query profile
+
+Use BGPs, GRAPH, joins, OPTIONAL, MINUS, correlated EXISTS and NOT EXISTS,
+UNION, VALUES with UNDEF, subqueries, FILTER, BIND and projection.
+Path sequences, alternatives and inverses preserve route multiplicity.
+Negated property sets exclude directed predicates. Repetition and optional
+paths compute endpoint sets over at most sixteen matching edge vertices,
+with the zero-length domain taken from the active graph or fixed endpoint.
+A one-or-more path must have a non-nullable inner path.
+
+Use GROUP BY, COUNT, SUM, MIN, MAX, AVG, SAMPLE, GROUP_CONCAT, per-aggregate
+DISTINCT and HAVING. Use homogeneous ordered families for MIN and MAX.
+SAMPLE chooses the first input. GROUP_CONCAT uses input order and the short
+text bound including separators. ORDER BY takes ASC or DESC expressions.
+Use short plain strings, IRIs up to thirty bytes, blanks, numbers, booleans
+or profile dates and dateTimes. Slicing resolves ties by input position.
+REDUCED applies full DISTINCT. With DISTINCT or REDUCED, order only by
+projected variables or constants. LIMIT and OFFSET also apply in subqueries.
+
+- Use Boolean operators, IF, COALESCE, BOUND, sameTerm, IN, NOT IN, comparisons,
+  isIRI or isURI, isBlank, isLiteral and isNumeric. Expression errors leave
+  BIND targets unbound and fail FILTER. Scanned identities retain lexical forms.
+- Integer and decimal inputs use a scale of ten to the eighteenth power with
+  scaled magnitude below two to the ninety-sixth power. Computed scaled
+  values must fit signed 96 bits. Use unary signs, addition, subtraction,
+  exact-scale multiplication, division, ABS, CEIL, FLOOR and ROUND.
+  Division and AVG round ties away from zero. ROUND breaks ties upwards.
+  Cast bounded numbers and booleans with xsd:integer or xsd:boolean.
+- Use YEAR, MONTH, DAY, HOURS, MINUTES, SECONDS, TZ and TIMEZONE on positive
+  four-digit-year whole-second xsd:dateTime values with Z, a numeric offset
+  or no zone. TIMEZONE on a local value yields an expression error.
+- Short strings and normalized tags each fit twelve UTF-8 bytes. Use STRLEN
+  and integer-index SUBSTR on code points, STRSTARTS, STRENDS, CONTAINS,
+  STRBEFORE, STRAFTER, CONCAT with one to eight arguments and ENCODE_FOR_URI.
+  Use ASCII for UCASE, LCASE and LANGMATCHES. Longer strings allow equality.
+- STR accepts short text and short IRIs up to twelve bytes. Use LANG and
+  DATATYPE for recognized types, STRLANG with a fixed valid tag, STRDT with
+  a fixed plain string and datatype, and IRI or URI with an absolute literal.
+  SHA256, SHA384 and SHA512 require public plain string literals.
+- REGEX accepts a fixed short ASCII pattern of letters, digits, space,
+  underscore or hyphen, optionally anchored at one end. REPLACE maps one
+  such fixed character to another. Flags and other patterns are unsupported.
+
+Use up to 16384 query bytes, 96 nodes, 256 parameters, sixteen columns and
+8192 candidate rows per node, subject to a total work bound. Release at
+most 256 rows or triples and five distinct blanks. CONSTRUCT accepts up to
+32 template triples and 256 candidates before deduplication.
+Unsupported syntax and public limits return `Error::UnsupportedQuery` or
+`Error::Capacity`. This includes DESCRIBE, dataset clauses, SERVICE even
+with SILENT, Update, NOW, RAND, UUID, STRUUID, BNODE, MD5, SHA1,
+unregistered calls and other casts. Private value, range or capacity
+failures can refuse a presentation. Results are never truncated to fit.
+The draft carrier still needs independent review.

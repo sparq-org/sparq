@@ -15,16 +15,17 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 ASK { ?driver schema:birthDate ?dob . FILTER(?dob <= "2009-05-23"^^xsd:date) }
 ```
 
-The age path accepts valid timezone-free positive four-digit-year cutoffs.
-Missing dates yield false. It ignores age flags. For a bag, try
+The age path accepts valid timezone-free four-digit positive years. Missing dates give false.
 `PREFIX : <urn:payments:> SELECT ?v { ?s :amount ?v }`.
-`Plan::lower` previews one slot and up to 64 results. Use `Request::admit` for the actual bounds.
+Use `Plan::bounded(query, slots, max_results)` to preview shape and
+`Request::admit` for the full request. Reissue tables and regenerate keys for `algebra-64-bn254-v4`.
 
-The general path supports bounded BGP joins, GRAPH, FILTER, OPTIONAL, MINUS, correlated
-EXISTS and NOT EXISTS, VALUES, UNION, projected subqueries, GROUP BY, COUNT, SUM, MIN,
-MAX, AVG and HAVING. The default merge deduplicates scoped triples. Credential graph
-names are fresh blanks linked to issuer IRIs in `https://w3id.org/sparq/vcq#verifiedIssuers`.
-Read `Acceptance::select` for canonical rows with duplicates and unbound cells.
+The general path supports bounded joins, GRAPH, paths, FILTER, OPTIONAL, MINUS,
+correlated EXISTS, VALUES, UNION, subqueries, grouping, aggregates, HAVING,
+expressions, ORDER BY, DISTINCT, REDUCED and slicing. The default merge deduplicates
+scoped triples. Fresh graph blanks link to issuers in `https://w3id.org/sparq/vcq#verifiedIssuers`.
+Read `Acceptance::select` for SELECT rows or `Acceptance::graph` for a nonempty
+CONSTRUCT result. Use `Construct::nquads()` for canonical bytes. The Boolean
 `answer` reports nonemptiness. See [limits and examples](../../skills/zk-answers/SKILL.md#exact-bounded-answers).
 
 ## ✨ Issuance and checks
@@ -90,8 +91,7 @@ for honest proof bytes relies on fresh randomness and correct implementation.
 
 ## 📚 Exchange and disclosures
 
-Keep the original `StoredRequest::create(template, &owner, session)?`. The holder
-calls `StoredRequest::read(bytes, issuers, &approved)?` or
+Keep the original `StoredRequest::create(template, &owner, session)?`. Read via `StoredRequest::read(bytes, issuers, &approved)?` or
 `StoredRequest::read_pinned(bytes, list_bytes, &approved)?`, then
 `present_many(&approved, origin, &wallet, &inputs, now, consent)`. Supply
 the authenticated transport origin independently. `Inputs` holds only local
