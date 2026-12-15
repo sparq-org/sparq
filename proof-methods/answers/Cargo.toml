@@ -32,6 +32,19 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+# Confidential Space workload: HTTPS fetch of the issuer's signing keys.
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"], optional = true }
+
+[features]
+default = []
+# The Confidential Space workload (`sparq-vcq-tee-cs`): answers Q1-Q5 through
+# the TeeAttestation method, fetching launcher tokens, and measures them.
+confidential-space = ["dep:rustls", "sparq-vcq-disclosed/fixtures"]
+
+[[bin]]
+name = "sparq-vcq-tee-cs"
+path = "src/bin/confidential_space.rs"
+required-features = ["confidential-space"]
 
 [dev-dependencies]
 # The Q1-Q5 credentials and queries shared with the other drivers (measure example).
