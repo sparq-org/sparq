@@ -140,13 +140,15 @@ carries eight open issues, each marked in the text.
 
 The text was written against the sparq repository at commit
 `93c687c67dbbc9d5c9f6a64a86f6c8fbba986375`, the Noir compiler `nargo 1.0.0-beta.21` and the
-Barretenberg prover `bb 5.0.0-nightly.20260324`, with three later changes that the text
+Barretenberg prover `bb 5.0.0-nightly.20260324`, with four later changes that the text
 names: configuration K3, for credentials with an `ecdsa-rdfc-2019` proof and P-256 keys,
 from commit `4ec3a3c5b122` of 14 December 2026; the Poseidon2 dataset commitment of the
 entry point that writes ACIR, the Abstract Circuit Intermediate Representation of
-#cite("NOIR"), directly, at commit `dca91fe4f` of 14 December 2026; and the opened scans,
+#cite("NOIR"), directly, at commit `dca91fe4f` of 14 December 2026; the opened scans,
 scans over authenticated portions of a credential, of a change under review at commit
-`966c30a83` of 14 December 2026. @sec-circ-status describes that code, and the sparq project tracks each place where
+`966c30a83` of 14 December 2026; and the circuit checks for admitting each credential
+(C4) and distinguishing credentials by issuer and content (C5) of @sec-circ-relation, at
+commit `18700d3bb` of 15 December 2026. @sec-circ-status describes that code, and the sparq project tracks each place where
 it differs from this document as an implementation task. The code exchanges a request and
 a presentation format of its own in place of the documents of #cite("ZKSPARQL-ANSWERS").
 
@@ -467,8 +469,9 @@ The components have these interfaces.
   `S.Message` to the `signedMessage` of a revealed record. Under the Merkle suites the
   signed message is the 32 bytes of one word below $r$, and `S.Message` returns that
   word. `S.Content`, a value that identifies the content
-  of a credential and that no salt enters: under the Merkle suites the content value of
-  #mrk("MRK-35"), under `ecdsa-rdfc-2019` the value of Table 2. `S.Holder`, a signature scheme with its key encoding and its
+  of a credential and that no salt enters: under the Merkle suites a digest of the
+  content value of #mrk("MRK-35"), under `ecdsa-rdfc-2019` a hash of the canonical
+  document of @sec-circ-rdfc, each as Table 2 defines it. `S.Holder`, a signature scheme with its key encoding and its
   verification as constraints, for holder binding.
 / Hash component $H$: the prime $r$, above $2^128$, so that each half of a digest and each
   domain value of this document fits in one field element; a function $H$ from two to six field elements to one;
@@ -526,7 +529,7 @@ A component #strong[MUST] have the following properties, and its row in Table 2
   byte strings that their procedures accept are disjoint.
 
 In Table 2 and below, $P$ is the field hash of #mrk("MRK-19"). Each of the labels
-`RDFCMSG1`, `RDFCP256`, `VCQDIGST` and `NQP2DSET` denotes the unsigned big-endian integer
+`RDFCMSG1`, `RDFCP256`, `VCQDIGST`, `NQP2DSET` and `MS26CONT` denotes the unsigned big-endian integer
 of its eight ASCII bytes, as the domain names of #mrk("MRK-19") do.
 
 #table(
@@ -540,6 +543,9 @@ of its eight ASCII bytes, as the domain names of #mrk("MRK-19") do.
     the value `suite` of #mrk("MRK-22") and the coordinates $x$ and $y$ of the key.
     `S.KeyWord` is the term hash of the `xsd:string` literal whose lexical form is the
     Multikey encoding. `S.Holder` is the same Schnorr scheme, with a key in that encoding.
+    `S.Content` is $v_n$ for the content value of #mrk("MRK-35"), the number $n$ followed by
+    the quad hashes $q_1$ to $q_n$ in strictly increasing order, where
+    $v_0 = P(mono("MS26CONT"), n)$ and $v_j = P(v_(j-1), q_j)$ for $j$ from 1 to $n$.
     The cells of the parameters and of computed terms take their comparison keys under the
     extended key profile of the member (#mrk("MRK-9")). The circuit uses the key of a leaf
     literal as a value only after the key check of #mrk("MRK-9"), and evaluates a
@@ -566,7 +572,13 @@ of its eight ASCII bytes, as the domain names of #mrk("MRK-19") do.
     #cite("SEC1"). `S.KeyLeaf` and `S.KeyWord` are both the byte hash of #mrk("MRK-19")
     with the domain `RDFCP256` on $x || y$, for the coordinates $x$ and $y$ of the key, 32
     bytes each, most significant byte first. `S.Content` is the last 32 bytes of
-    `S.Signed`, $"SHA-256"(d)$. The suite has no `S.Holder`. The cells of its terms, of
+    `S.Signed`, $"SHA-256"(d)$. C5 of #rref("CIRC-26") compares it as two words, its first
+    and its last 16 bytes, each read as an unsigned big-endian integer, and compares the
+    field element `S.Content` of a Merkle suite as that element followed by the word 0. C5
+    compares values within the entry's suite. #rref("CIRC-21") limits the holder's
+    selection to that suite. In revealed mode #rref("CIRC-33") requires `Verify` to reject
+    a statement containing a record that names another profile or identifier. The suite has
+    no `S.Holder`. The cells of its terms, of
     the parameters and of computed terms take their comparison keys under the extended key
     profile of #cite("ZK-MERKLE-CRYPTOSUITE") (#mrk("MRK-9"), #mrk("MRK-10")).],
     [Unforgeability: _assumed_ (A2, Issue 6), on the security of ECDSA over P-256. Binding,
@@ -1512,7 +1524,7 @@ One credential per issuer meets #mrk("MRK-35"). The signed issuer digest links C
 The verifier's choice of plan fixes the opening strategy through the plan hash. Work for opened scans grows with run capacity, including paths, range neighbours and selector key checks. Whole openings depend on the quad capacity of every slot. Measurements over the expected credentials guide the choice.
 
 #issue(4)[
-  The method IRI and configuration remain provisional. Decisions are needed on checks, other node kinds, range patterns with a constant subject and a variable elsewhere, and the literals that an ordinary filter can read privately and whose keys a selector check reads. The change under review has gadget tests. The revised C2 to C5, C9 and C10 are _assumed_ (Issue 6), with index ordering and the conditions of #mrk("MRK-58") on the issuer's word (A6). Registration with vectors for each condition would close this issue. Those vectors include the following cases, each with its expected outcome. A refusal by `Order` raises `CREDENTIAL_NOT_ADMITTED_ERROR` in Build Input Dataset.
+  The method IRI and configuration remain provisional. Decisions are needed on checks, other node kinds, range patterns with a constant subject and a variable elsewhere, and the literals that an ordinary filter can read privately and whose keys a selector check reads. The change under review has gadget tests. The revised C2 to C5, C9 and C10 are _assumed_, with index ordering and the conditions of #mrk("MRK-58") on the issuer's word (A6). Registration with vectors for each condition would close this issue. Those vectors include the following cases, each with its expected outcome. A refusal by `Order` raises `CREDENTIAL_NOT_ADMITTED_ERROR` in Build Input Dataset.
 
   - An empty run with neighbours on both sides: at the circuit level, an assignment with an empty scan table that satisfies the relation of #rref("CIRC-41"); at the service level, an exchange that `Verify` and Verify Answer Presentation accept.
   - The query `SELECT ?s WHERE { ?s <urn:p> ?v }` under `indexed` over two credentials of one issuer with different contents, valid signatures, fitting runs and a correct result: refused by `Prove` as _not provable_ at step 2; through Create Answer Presentation, `CONSENT_REFUSED_ERROR` at step 11 when the holder declines and `RESULT_NOT_PROVABLE_ERROR` at step 12 when the holder approves. The query `SELECT (COUNT(*) AS ?c) WHERE { ?s <urn:p> ?v }`, whose aggregate makes the plan open every credential whole, over the same credentials: proved.
@@ -1817,8 +1829,8 @@ query of the request, with the parameters of items 5 and 6 at their positions.
 / C4, issuance: For every occupied slot, `S.KeyValid` accepts the key, and `S.Open` holds
   for $m_i$, the quads, the private proof values and the key. The quads pass steps 4 to 6
   of Convert Payload (#msec("sec-conversion")): the default graph alone, no predicate
-  `vcq:verifiedIssuer`, and one credential root with one `cred:issuer` IRI and a
-  `cred:credentialSubject`.
+  `vcq:verifiedIssuer`, and one credential root with one `cred:issuer` IRI and at least
+  one `cred:credentialSubject`.
 / C5, different credentials: Every two occupied slots differ in the `cred:issuer` IRI of
   the credential's root or in `S.Content`.
 / C6, signatures: Under `ecdsa-rdfc-2019` the signature of an occupied slot has the
@@ -1917,13 +1929,21 @@ the verifier's own decision, which no analysis of this method can settle.
   configuration of the suite's form and the quads of a credential (Issue 3). Under
   `ecdsa-rdfc-2019` the circuit checks the form of the configuration and of each line of
   the document (#rref("CIRC-43")), and an issuer signs $c$ and $d$ as RDFC-1.0 with SHA-256
-  gives them, with canonical blank node labels and lower-case language tags, so that $d$ is
+  gives them, with the blank node labels below and lower-case language tags, so that $d$ is
   the canonical form of the graph that Convert Payload gives, and with contexts under which
   the verification method of $c$ is the `proof.verificationMethod` of the credential and
   $c$ has a creation-time line exactly when the proof has `proof.created`, with its lexical
   form (#rref("CIRC-44"), Issue 6). For opened scans this includes an
   index tree sorted over all quads of the credential and the conditions of
-  #mrk("MRK-58") (Issue 4).
+  #mrk("MRK-58") (Issue 4). Under every input suite the blank node labels that an issuer
+  signs are those that RDFC-1.0 assigns: in the canonical quads of #mrk("MRK-35") under a
+  Merkle suite, and in $d$ under `ecdsa-rdfc-2019`, where the circuit checks the form of
+  each label (#rref("CIRC-43")) and leaves its assignment to this premise. The
+  identification of a credential by `S.Content` in C5 rests on this premise (Issue 6).
+  For the argument at step 13 of Verify Answer Presentation, A6, its label assignment
+  included, is taken over every signer under every key that the holder supplies, open
+  issuers included, independently of the issuer decision of #mreq("VCQ-AUT-5") at step 14
+  (Issue 6).
 / A7: Under a trust-list reference or listed keys, the composer of the authorization set
   listed the right entries.
 
@@ -1941,10 +1961,12 @@ be their statement.
 + Under A3 to A5 the circuit is the one of the request, so by the first property of
   #rref("CIRC-26") the assignment holds private values for which C1 to C11 hold.
   Assurance: below.
-+ C1 to C11 and the service's steps give S1 to S4 of #msec("sec-statement"). S1: C5 gives
-  pairwise different credentials (#mreq("VCQ-DAT-5")), under `ecdsa-rdfc-2019` on the
-  premise of A6 that $d$ is the canonical form of the credential graph, and C4 with A6 a credential for which Obtain Credential
-  Graph succeeds: steps 1 to 3 of Convert Payload by the premise of A6 on context copies,
++ C1 to C11 and the service's steps give S1 to S4 of #msec("sec-statement"). S1: Under A6, with the
+  scope that A6 takes at step 13, isomorphic credential graphs have the same canonical blank node labels and, within the selected
+  suite, the same `S.Content`. Under `ecdsa-rdfc-2019` this uses the premise of A6 that $d$
+  is the canonical form of the graph. C5 therefore establishes pairwise distinctness under
+  #mreq("VCQ-DAT-5"). C4 and A6 establish that Obtain Credential Graph succeeds for each
+  credential: steps 1 to 3 of Convert Payload by the premise of A6 on context copies,
   steps 4 to 6 by C4, and under `ecdsa-rdfc-2019` the test of `proof.created` in step 1 of
   #msec("sec-profile-rdfc") by #rref("CIRC-43") and the premise of A6 on the creation-time
   line. C6 gives an issuer signature on each signed message in hidden mode, which the
@@ -1979,12 +2001,20 @@ or of `D.Digest`, of a commitment collision of `D.Commit`, of $P$ at any number 
 or, under holder binding, of `S.Holder`. The bound is conditional on A1, A3 to A6, A7 under
 a trust-list reference or listed keys, and the derivation above.
 
+*The method claim at step 13.* #mreq("VCQ-MTH-3") asks that `Verify`, with the service
+checks before it, establish the relation at step 13 of Verify Answer Presentation. Under
+open issuers each key at step 13 is one that the holder supplies, and C6, C7 and the
+service's checks of the records hold there. With the scope that A6 takes at step 13, the
+argument above gives S1 to S4 there, the identification of credentials by `S.Content` in
+C5 included. The issuer decision of #mreq("VCQ-AUT-5") is a separate condition of the
+service for accepting an open-issuer presentation, beyond S1 to S4 and what `Verify`
+establishes, and no premise of this argument rests on it.
+
 The assurance of step 2 is as follows.
 
 - C4, C6, C7, and C8 with the in-proof hash SHA-256: _tested_ on the cases of conformance
   tests of the gadgets against the host implementation of the cryptosuite and of runs with
-  one altered input (V2, V5, V10). C8 with Poseidon2-BN254: _assumed_ (Issue 2).
-  The admission conditions of C4 beyond the single credential root are _assumed_ (Issue 6). Under
+  one altered input (V2, V5, V10). C8 with Poseidon2-BN254: _assumed_ (Issue 2). Under
   K3, `S.Open` and `S.SigVerify` are _tested_ at commit `4ec3a3c5b122` by conformance
   tests in the repository's request format, on the cases they contain: a credential of
   #cite("VC-DI-ECDSA") and its openings with altered, added, omitted and reordered lines
@@ -1992,6 +2022,37 @@ The assurance of step 2 is as follows.
   (`crates/sparq-zk-query/src/ecdsa_tests.rs`, `crates/sparq-zk-query/tests/proofs.rs`,
   `zk/noir-query/core/src/rdfc.nr`, `zk/noir-query/core/src/ecdsa.nr`); none is a vector of
   Table 12.
+- Under K1, K2 and K3 the circuit tests cover the ban on `vcq:verifiedIssuer` and the
+  requirement for at least one `cred:credentialSubject` on the root. These conditions are
+  _tested_ at commit `18700d3bb` by conformance tests on circuit inputs, each on a witness
+  that keeps a single root and violates one condition alone, with an expected refusal.
+  Under K1 the admission gadget refuses (`zk/noir-query/envelope_tests/`, V10). Under K2,
+  in both modes, the K2 emitter checks the constraints during witness generation and
+  refuses (`signed_credential_subject_must_belong_to_the_root_even_without_a_scan`, V12). Under K3,
+  in both modes, the generated program refuses
+  (`rdfc_admission_in_generated_program` in `crates/sparq-zk-query/src/ecdsa_tests.rs`),
+  and a gadget test in `zk/noir-query/core/src/ecdsa.nr` covers the subject condition.
+  Under K1 the gadget test `input_named_graph_refused` exercises the graph assertion on a
+  witness whose quads all lie in a named graph, which therefore also has no credential root.
+  Under K1, K2 and K3 the default-graph restriction, under K3 a condition of `S.Open`
+  (#rref("CIRC-43")), and the requirement for exactly one issuer value, an IRI, remain
+  _assumed_. Under K2P every C4 admission condition remains _assumed_ (Issue 6).
+- C5, with `S.Content` of Table 2: _tested_ at commit `18700d3bb` by conformance tests on
+  circuit inputs, in both modes under K1, K2 and K3, on two credentials of one issuer with
+  equal content and different tree salts or creation times, with an expected refusal, and
+  on two that differ in content, with an expected acceptance. Under K1 and K2 a further
+  accepted pair differs in issuer, which also changes the signed content. Under K1 the
+  outcome is that of the generated program
+  (`noir_graph_pair_requires_distinct_issuer_or_content`, V12), under K2 that of the K2
+  emitter, which checks the constraints during witness generation (`graph_pair_requires_distinct_issuer_or_content`
+  and `different_salts_do_not_distinguish_credentials`, V12) and under K3 that of the
+  generated program (`rdfc_admission_in_generated_program`). With the Poseidon2 dataset
+  commitment of the direct ACIR entry point,
+  `poseidon2_commitment_keeps_credential_distinctness` checks the refused case and an
+  accepted case in hidden mode alone. The differential test
+  `noir_digest_matches_the_host_digest` in `crates/sparq-zk-query/src/credential_content.rs`
+  compares the Noir and host digest functions on two synthetic rows and checks that Noir
+  ignores a third row beyond the count.
 - C9 and C10: the operator relations are _proved_ for a model, with the scope below. The
   generated circuits are _tested_ under K1 differentially against the sparq query engine
   on a corpus of queries that covers a part of the fragment (V9, V11), under K2 on the
@@ -2003,7 +2064,7 @@ The assurance of step 2 is as follows.
   on the cases of V10, which executes the circuits of the four checks on honest
   assignments and on assignments with one altered value, without proofs. The other
   conditions of C1, and C2 and C3: _assumed_ (Issue 6).
-- C5, the two further blocks of item 10, the digest words of item 7 and the agreement of a
+- The two further blocks of item 10, the digest words of item 7 and the agreement of a
   release with #rref("CIRC-37"): _assumed_ (Issue 6); they are new in this draft.
 
 The Lean development #cite("ZKSPARQL-LEAN") is a hand-written model of the gadgets in Lean
@@ -2129,13 +2190,18 @@ of them.
   tree salt, and of `D.Commit` under SHA-256 and under Poseidon2-BN254 for a secret,
   uniformly random, once-used salt, the latter on the distribution of the salt after
   reduction modulo $r$; A4 and
-  A5; the premise of A6 on contexts and conversion under every input suite, and its issuer
-  premise under `ecdsa-rdfc-2019`; C2, C3 and the conditions of C1
-  beyond the layout and the binding word; the admission conditions of C4 beyond the single
-  credential root, namely the default graph alone, no predicate `vcq:verifiedIssuer`,
-  exactly one value of `cred:issuer`, which is an IRI, and at least one
-  `cred:credentialSubject`; and C5, the two further blocks of item 10, the digest words of
-  item 7 and the agreement of a release with #rref("CIRC-37"), which are new in this draft.
+  A5; the premise of A6 on contexts and conversion under every input suite, its issuer
+  premise under `ecdsa-rdfc-2019`, and its premise on blank node labels under every input
+  suite, on which the identification of credentials by `S.Content` in C5 rests; the scope
+  of A6 at step 13, over every signer under every key that the holder supplies, open
+  issuers included, independently of the issuer decision; C2, C3 and
+  the conditions of C1 beyond the layout and the binding word; the admission conditions of
+  C4 that the tests of @sec-circ-soundness leave open, namely, beyond the single credential
+  root, exactly one value of `cred:issuer`, which is an IRI, and the default graph alone
+  under K1, K2 and K3, and under K2P every admission condition, the single credential root
+  included; and the two further blocks of item
+  10, the digest words of item 7 and the agreement of a release with #rref("CIRC-37"),
+  which are new in this draft.
   Proofs of the derivations, a published analysis of the Schnorr variant and of Poseidon2,
   a justification of each reduction to a collision assumption that names the primitive
   assumptions on which it still depends, a hiding argument for the signed message and for
@@ -2143,9 +2209,20 @@ of them.
   accepts, evidence that ties the signed quads to steps 1 to 3 of Convert Payload with the
   copies of row 8a of Table 1, among them the rejection of a credential signed with a
   further context that defines a credential attribute and leaves the proof terms unchanged,
-  and tests of these conditions close this issue. For each remaining admission condition of
-  C4, show that the circuit enforces it. Include a negative test that retains a single
-  credential root and violates that condition alone.
+  and tests of these conditions close this issue. A holder that supplies its own key can
+  sign any quads, so the scope of A6 at step 13 closes only with evidence available by
+  step 13 for the configuration (with Issue 3), the conversion and the label assignment of
+  each credential, among them a check of two isomorphic inputs that differ only in blank
+  node labels: a canonical control, whose labels RDFC-1.0 assigns, with an expected
+  acceptance, and a relabelled input with an expected refusal. For each remaining admission condition of
+  C4 beyond the single credential root, show that the circuit enforces it. Include a
+  negative test that retains a single credential root and violates that condition alone.
+  Under K1 and K3, for the default graph, that test signs a document that keeps the root,
+  the issuer and the subject in the default graph and places one unrelated triple in a
+  named graph, and checks its rejection, under K3 in both modes, against the acceptance of
+  a control with every triple in the default graph. Under K2P, show that the circuit enforces every admission condition of C4: for the
+  single credential root, with a case of zero roots and a case of two roots, and for each
+  other condition, with a negative test that retains a single root.
 ]
 
 == Binding, freshness and possession <sec-circ-binding>
@@ -2389,7 +2466,7 @@ alone, and while the holder keeps its key.
 
 This section is non-normative.
 
-Table 11 identifies tests in the repository format at the status commit. Relative paths start at `crates/sparq-zk-query/` unless a repository directory is given. V1, V2, V4 to V6 and V9 are in `tests/proofs.rs`. _Toolchain_ marks tests that require the pinned `nargo` and `bb` and are skipped by default. Each row gives the locations or names first and the coverage below them.
+Table 11 identifies tests in the repository format at the baseline commit and the dated exceptions of @sec-circ-status. Relative paths start at `crates/sparq-zk-query/` unless a repository directory is given. V1, V2, V4 to V6 and V9 are in `tests/proofs.rs`. _Toolchain_ marks tests that require the pinned `nargo` and `bb` and are skipped by default. Each row gives the locations or names first and the coverage below them.
 
 #{
   set text(size: 8.5pt)
@@ -2405,9 +2482,9 @@ Table 11 identifies tests in the repository format at the status commit. Relativ
     [V7], [`tests/plan.rs`: #bid("shape_hash_ignores_constant_values_and_variable_names") \ `tests/codegen.rs`: #bid("constant_classes_and_generation_modes_change_the_plan_hash"), #bid("equal_plan_hashes_generate_identical_programs") \ Plan hashes and generated programs for example pairs.],
     [V8], [`tests/statement.rs`; `zk/noir-query/core/src/ops_core_statement.nr`: #bid("authenticated_ask_vector_matches_the_host") \ Public input layout and binding word over the fields that the code has before item 10: items 1 to 6, the row words of item 7, and items 8 and 9. The code has no result digest in item 7 (Issue 2).],
     [V9], [#bid("n0_native_proof_profile_matches_the_engine_and_refuses_altered_answers") \ Comparison with the engine and changed-result rejection. _Toolchain._],
-    [V10], [`tests/authentication.rs`; `zk/noir-query/envelope_tests/` \ Four checks. _Partly toolchain._],
+    [V10], [`tests/authentication.rs`; `zk/noir-query/envelope_tests/` \ The four credential checks of C11 and the K1 credential admission gadgets, with the C4 coverage of @sec-circ-soundness at `18700d3bb`. _Partly toolchain._],
     [V11], [`tests/coverage.rs`; `zk/noir-query/coverage.json`; `zk/noir-query/fixtures/conformance.json` \ Accepted and refused fragment cases. _Partly toolchain._],
-    [V12], [`crates/sparq-zk-acir/tests/direct.rs` \ Direct ACIR. _Partly toolchain._],
+    [V12], [`crates/sparq-zk-acir/tests/direct.rs` \ Direct ACIR; at `18700d3bb`, the C4 coverage under K2 and the C5 coverage under K2 and, by executing the generated program in #bid("noir_graph_pair_requires_distinct_issuer_or_content"), under K1 (@sec-circ-soundness). _Partly toolchain._],
     [V13], [Withdrawn.],
     [V14], [`js/zk-query/test` \ SHA-256 pins for catalogue programs and keys. `EstablishKey` lookup remains untested.],
     [V15], [`tests/closed_order.rs`: #bid("order_preserves_multiplicity_and_breaks_ties_canonically") \ `tests/disclosure.rs`: #bid("released_order_matches_the_engine_sequence") \ Solution order in the implementation.],
@@ -2438,11 +2515,14 @@ Table 12: vectors needed to demonstrate conformance.
 = Implementation status <sec-circ-status>
 
 This section is non-normative. It describes the sparq repository at the baseline commit
-`93c687c67dbbc9d5c9f6a64a86f6c8fbba986375` of 13 December 2026, with three dated
+`93c687c67dbbc9d5c9f6a64a86f6c8fbba986375` of 13 December 2026, with four dated
 exceptions that the text names where they apply: configuration K3 from commit
 `4ec3a3c5b122` of 14 December 2026, the Poseidon2 dataset commitment of the direct ACIR
-entry point at commit `dca91fe4f` of 14 December 2026, and the opened scans of a change
-under review at commit `966c30a83` of 14 December 2026 (Table 5). The first column of
+entry point at commit `dca91fe4f` of 14 December 2026, the opened scans of a change
+under review at commit `966c30a83` of 14 December 2026 (Table 5), and the identification
+of credentials by issuer and `S.Content` in C5 and the admission conditions of C4 in the
+circuits, at commit `18700d3bb` of 15 December 2026
+(@sec-circ-soundness). The first column of
 Table 13 gives each entry point a code, which Table 5 uses.
 
 #table(
@@ -2559,6 +2639,11 @@ This section is non-normative.
 - Registered K3 with `ecdsa-rdfc-2019` and P-256, and added `S.Signed` to the suite interface.
 - Introduced D, `inProofHash` and #rref("CIRC-45"). SHA-256 preserved K1 to K3. Poseidon2-BN254 appeared in K1P and K2P (Issue 2).
 - Adopted the implemented `NQP2DSET` commitment with salt reduction modulo $r$ under #mreq("VCQ-HASH-1"). Withdrew K1P. Extended cross-key binding to all keys sharing a verifier procedure.
+
+*15 December 2026.* The first registration of `urn:sparq:vcq:method:noir-query:v1` comprises the text of this date. Its definition of `S.Content` for the Merkle suites is the digest $v_n$ of Table 2. The content value of #mrk("MRK-35") that the text of 14 December gave as `S.Content` was provisional. Further changes that day were as follows.
+
+- Under `ecdsa-rdfc-2019`, C5 reads each successive 16-byte half of $"SHA-256"(d)$ as an unsigned big-endian integer and places each integer in one word.
+- Required at least one `cred:credentialSubject` on the credential root in C4, and added to A6 the premise on blank node labels.
 
 #set heading(numbering: none)
 
