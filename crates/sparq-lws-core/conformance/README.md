@@ -179,6 +179,32 @@ commands against a loopback fixture and both complete shell drivers with local p
 fixtures. These checks cover harness orchestration; the real suites against a binary with the
 merged storage dependencies provide the durability evidence.
 
+### Flip drill (single-writer handover)
+
+```sh
+cargo build -p sparq-lws-core
+python3 crates/sparq-lws-core/conformance/flip-drill.py
+```
+
+[`flip-drill.py`](flip-drill.py) rehearses the handover in
+[`deploy/lws-handover.md`](../../../deploy/lws-handover.md) with local processes in LWS open
+mode. A seed boot writes fixtures to a fresh data directory and shuts down. A serves it under
+reader and writer load. B starts with `SOLID_SERVER_WAIT_FOR_LOCK_SECS` and must report waiting
+for the index lock. With one admitted write held open on A, the drill drains A through
+`POST /admin/drain`, sends a new write that must get `503` with `Retry-After: 2`, routes
+clients to B, then lets the held write finish. The rollback flip starts A again, waiting, and
+drains B with `SIGTERM` under `SOLID_SERVER_DRAIN_ON_SIGTERM=1`.
+
+Each flip requires no failed read, every write `2xx` or `503` then retry then `2xx` (a sent write
+with no response fails the drill), a zero exit status from the drained process, `/readyz` 200
+on the new process within `--ready-bound` seconds of that exit (the issue's bound by default),
+and every acknowledged write readable on the new process with the same bytes and ETag, listed in
+its container. Clients retry refused connections across the gap between listeners, as a front
+proxy must. A protocol subset (read, HEAD, create, conditional PUT and DELETE, `304`, container
+listing, delete) runs on A and on each new process. Process logs land in `--out` (default
+`target/lws-flip-drill`). The [`lws-flip-drill`](../../../.github/workflows/lws-flip-drill.yml)
+workflow runs it on changes to this crate, including draft PR heads.
+
 ## LWS.net builtin ratchet
 
 The builtin definitions run with `LWS_NET_EXPECTED_TOTAL=292` and
