@@ -70,6 +70,30 @@ async fn a_ceiling_below_the_live_total_refuses_the_next_request_with_507() {
 }
 
 #[wasm_bindgen_test]
+async fn opaque_entity_tags_reach_the_router_but_carriage_returns_are_rejected() {
+    let server = SolidServer::new(BASE_URL.to_owned(), OWNER.to_owned()).unwrap();
+    assert_eq!(put(&server, "/card", TURTLE).await, 201);
+    let (_, _, etag) = get_with_etag(&server, "/card", OWNER).await;
+    let get = |tag: &str| {
+        server.handle_request(
+            "GET".to_owned(),
+            "/card".to_owned(),
+            vec!["if-none-match".to_owned(), tag.to_owned()],
+            Vec::new(),
+            Some(OWNER.to_owned()),
+        )
+    };
+    let response = get("\"café\"")
+        .await
+        .expect("opaque tag is a valid field value");
+    assert_eq!(response.status(), 200, "the tag does not match the card");
+    // A matching tag in the same field proves the adapter forwarded it.
+    let matched = get(&format!("\"café\", {etag}")).await.unwrap();
+    assert_eq!(matched.status(), 304);
+    assert!(get("\"caf\ré\"").await.is_err());
+}
+
+#[wasm_bindgen_test]
 async fn put_get_round_trip_and_wac_denial_drive_the_real_router() {
     let server = SolidServer::new(BASE_URL.to_owned(), OWNER.to_owned())
         .expect("the in-memory pod must provision its owner ACL");
