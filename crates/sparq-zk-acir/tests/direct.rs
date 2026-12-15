@@ -1027,12 +1027,16 @@ const OTHER: &str = "<urn:s> <urn:p> <urn:other> .";
 // Fixture assembles the raw trace and commitment without host admission.
 // Each slot has its own signed tree salt, even with identical source quads.
 fn graph_claims(sources: &[&str], issuers: &[&str]) -> Fixture {
+    Fixture::new(&graph_pair_case(sources, issuers)).unwrap()
+}
+
+fn graph_pair_case(sources: &[&str], issuers: &[&str]) -> serde_json::Value {
     let mut x = catalogue("bgp");
     x["bounds"]["credentials"] = 2.into();
     x["query"] = GRAPH_PAIR.into();
     x["sources"] = serde_json::json!(sources);
     x["issuers"] = serde_json::json!(issuers);
-    Fixture::new(&x).unwrap()
+    x
 }
 
 fn reissued_pair() -> Fixture {
@@ -1201,6 +1205,31 @@ fn different_salts_do_not_distinguish_credentials() {
     pair.credentials[1] = pair.credentials[0].clone();
     pair.reconstruct().unwrap();
     assert_eq!(emit(&pair.plan, Some(pair.input())).err(), rejected);
+}
+
+#[test]
+fn poseidon2_commitment_keeps_credential_distinctness() {
+    use sparq_zk_query::plan::CommitmentHash;
+    let case = |sources: &[&str]| {
+        let mut x = graph_pair_case(sources, &[]);
+        x["commitmentHash"] = "poseidon2".into();
+        let f = Fixture::new(&x).unwrap();
+        assert_eq!(f.plan.commitment_hash(), CommitmentHash::Poseidon2);
+        f
+    };
+    let valid = case(&[CLAIM, OTHER]);
+    let compiled = emit(&valid.plan, None).unwrap();
+    assert_eq!(
+        compiled.artifact,
+        emit(&valid.plan, Some(valid.input())).unwrap().artifact
+    );
+    let reissued = case(&[CLAIM, CLAIM]);
+    assert_eq!(
+        emit(&reissued.plan, Some(reissued.input())).err(),
+        Some(Error::Invalid(
+            "ACIR constraint in credential distinctness".into()
+        ))
+    );
 }
 
 #[test]
