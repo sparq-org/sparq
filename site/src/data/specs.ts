@@ -66,7 +66,7 @@ export const SPECS: Spec[] = [
     title: "SPARQL Query Answers over Verifiable Credentials",
     shortName: "zksparql-answers",
     status: "unofficial",
-    date: "2026-12-14",
+    date: "2026-12-16",
     editors: "Jesse Wright · the sparq project",
     blurb:
       "A verifier service asks a holder service for the answer to a SPARQL 1.2 query over the holder's verifiable credentials; the holder returns the answer with a proof that it is the exact answer (or a contained result) over credentials from the issuers the request accepts. Defines the query request, the answer presentation, issuance profiles that turn W3C-secured credentials into RDF, the statement and its formal semantics, the verifier's algorithms and the obligations every proof method meets. Proof methods are specified in their own documents.",
@@ -77,7 +77,7 @@ export const SPECS: Spec[] = [
     title: "Disclosure Proof Methods for SPARQL Query Answers",
     shortName: "zksparql-disclosure-methods",
     status: "unofficial",
-    date: "2026-12-14",
+    date: "2026-12-16",
     editors: "Jesse Wright · the sparq project",
     blurb:
       "Two proof methods without zero knowledge: full disclosure, which hands the verifier the credentials, and selective disclosure, which hands over derived ecdsa-sd-2023 or bbs-2023 views; each over a registry of W3C cryptosuites, with its security properties against a classical and a quantum adversary.",
@@ -88,7 +88,7 @@ export const SPECS: Spec[] = [
     title: "Circuit Proof Method for SPARQL Query Answers",
     shortName: "zksparql-circuit-method",
     status: "unofficial",
-    date: "2026-12-14",
+    date: "2026-12-16",
     editors: "Jesse Wright · the sparq project",
     blurb:
       "A zero-knowledge proof method that compiles the query into an arithmetic circuit over Merkle-root credentials; configurable by input cryptosuite, in-circuit hash and proving backend (Noir with UltraHonk, direct ACIR), with a security table per configuration against a classical and a quantum adversary.",
@@ -99,7 +99,7 @@ export const SPECS: Spec[] = [
     title: "zkVM Proof Method for SPARQL Query Answers",
     shortName: "zksparql-zkvm-method",
     status: "unofficial",
-    date: "2026-12-14",
+    date: "2026-12-16",
     editors: "Jesse Wright · the sparq project",
     blurb:
       "A zero-knowledge proof method that evaluates the query inside a RISC-V zkVM guest over Data Integrity or Merkle-root credentials; configurable by credential suite and receipt kind, with a security table per configuration against a classical and a quantum adversary.",
@@ -110,10 +110,21 @@ export const SPECS: Spec[] = [
     title: "Trusted Execution Proof Method for SPARQL Query Answers",
     shortName: "zksparql-tee-method",
     status: "unofficial",
-    date: "2026-12-14",
+    date: "2026-12-16",
     editors: "Jesse Wright · the sparq project",
     blurb:
       "A proof method in which a measured program evaluates the query inside a trusted execution environment and the platform signs an attestation document that binds the statement; runs the zkVM method's relation natively, with AWS Nitro Enclaves as its registered platform, and states what the verifier trusts and its security against a classical and a quantum adversary.",
+  },
+  {
+    slug: "zksparql-implementation-report",
+    source: "zksparql-implementation-report.typ",
+    title: "Implementation Report for SPARQL Query Answers over Verifiable Credentials",
+    shortName: "zksparql-implementation-report",
+    status: "unofficial",
+    date: "2026-12-16",
+    editors: "Jesse Wright · the sparq project",
+    blurb:
+      "A non-normative record of the implementation status, code differences, repository tests and test-vector plans for the SPARQL query answers specification, its Merkle-root cryptosuites and its proof methods.",
   },
   {
     slug: "zksparql-zkrdf-method",
@@ -121,7 +132,7 @@ export const SPECS: Spec[] = [
     title: "zkRDF Proof Method for SPARQL Query Answers",
     shortName: "zksparql-zkrdf-method",
     status: "unofficial",
-    date: "2026-12-14",
+    date: "2026-12-16",
     editors: "Jesse Wright · the sparq project",
     blurb:
       "A zero-knowledge proof method for ASK queries over BBS-signed RDF credentials with hidden terms and range proofs, after the zkRDF construction; with its security properties against a classical and a quantum adversary.",
@@ -154,7 +165,7 @@ export const SPECS: Spec[] = [
     title: "Merkle-Root Cryptosuites for RDF Verifiable Credentials",
     shortName: "zk-merkle-cryptosuite",
     status: "unofficial",
-    date: "2026-12-14",
+    date: "2026-12-16",
     editors: "Jesse Wright · the sparq project",
     blurb:
       "Data Integrity cryptosuites whose issuer signs a salted Merkle root over a credential's typed quad leaves, with order-preserving comparison keys for numeric, date-time and string comparison, so zero-knowledge proofs of SPARQL answers skip in-proof canonicalization; members eddsa-sha256-merkle-2026, eddsa-sha256-merkle-salted-2026, schnorr-poseidon2-merkle-2026, mldsa44-sha256-merkle-2026 (at risk) and the provisional indexed member schnorr-poseidon2-merkle-indexed-2026, with a security table against a classical and a quantum adversary.",
