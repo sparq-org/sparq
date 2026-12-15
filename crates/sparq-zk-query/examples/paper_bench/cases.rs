@@ -905,7 +905,7 @@ fn scaling_fixture(case: &Case, closed: bool) -> AnyResult<Fixture> {
         rows_per_table,
     } = case.bounds;
     case.bounds.capacity()?;
-    if quads_per_credential < 4 {
+    if quads_per_credential < 5 {
         return Err("scaling needs room for the credential root and query facts".into());
     }
     let mut remaining = rows_per_table;
@@ -913,9 +913,11 @@ fn scaling_fixture(case: &Case, closed: bool) -> AnyResult<Fixture> {
     for slot in 0..credentials {
         let vc = format!("urn:vc:scale:{slot}");
         let mut document = root_quads(&vc, "urn:issuer");
-        let count = remaining.min((quads_per_credential - 2) / 2);
+        // Admission requires a credentialSubject on the credential root.
+        document += &format!("<{vc}> <{CRED}credentialSubject> <urn:ex:holder:{slot}> .\n");
+        let count = remaining.min((quads_per_credential - 3) / 2);
         remaining -= count;
-        let mut used = 2;
+        let mut used = 3;
         for i in 0..count {
             let s = format!("urn:ex:subject:{slot}:{i}");
             if closed {
