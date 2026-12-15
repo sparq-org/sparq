@@ -9540,6 +9540,15 @@ thread_local! {
     static BUILD_COMPRESSED_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// TEST hook (debug builds only): the exact-name comparisons made on this thread by the named-graph
+/// index ([`Graph::named_graph_index`] and the lookups built on it) since the previous call, which
+/// it resets. A dependent crate can check that an operation resolves only the graphs it names.
+#[cfg(any(test, debug_assertions))]
+#[doc(hidden)]
+pub fn take_named_lookups() -> usize {
+    named_index::COMPARISONS.with(|count| count.replace(0))
+}
+
 /// sq-vkz7 — TEST/BENCH hook: run `f` with the [`build_compressed_perms`] gate
 /// forced to `on`, on THIS thread only, restoring the previous override afterwards. Used by
 /// the differential build tests so they never touch the global environment.

@@ -36,7 +36,7 @@ impl NamedIndex {
 
     pub fn positions(&self, named: &[(Term, Graph)], name: &Term) -> Option<&Positions> {
         self.table.find(self.hashes.hash_one(name), |p| {
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             COMPARISONS.with(|count| count.set(count.get() + 1));
             named[p.first].0 == *name
         })
@@ -111,7 +111,8 @@ impl NamedIndex {
     }
 }
 
-#[cfg(test)]
+// Debug builds count name lookups, so a dependent crate's tests can bound an operation's work.
+#[cfg(any(test, debug_assertions))]
 thread_local! {
     pub(super) static COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
