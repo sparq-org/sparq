@@ -1,6 +1,9 @@
 # Vocabulary for the query request and answer presentation of the sparq proposal
-# "Zero-Knowledge SPARQL Answers: Request and Presentation Data Model" (site/specs/zksparql-answers.typ).
+# "SPARQL Query Answers over Verifiable Credentials" (site/specs/zksparql-answers.typ).
 # Unofficial Proposal Draft. Intended namespace https://w3id.org/sparq/vcq# (redirect not yet registered).
+# Each term's rdfs:isDefinedBy names the section of the specification that defines it (Table 9 of
+# section sec-vocab-terms lists the terms). This vocabulary and the SHACL shapes in shapes.ttl beside
+# this file are normative for the structure of a query request and an answer presentation.
 PREFIX vcq:  <https://w3id.org/sparq/vcq#>
 PREFIX cred: <https://www.w3.org/2018/credentials#>
 PREFIX sec:  <https://w3id.org/security#>
@@ -9,27 +12,39 @@ PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
 PREFIX owl:  <http://www.w3.org/2002/07/owl#>
 PREFIX xsd:  <http://www.w3.org/2001/XMLSchema#>
 PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX spec: <https://sparq.jeswr.org/specs/zksparql-answers/#>
 
 <https://w3id.org/sparq/vcq#> a owl:Ontology ;
   rdfs:label "Zero-knowledge SPARQL answers vocabulary"@en ;
   dcterms:license <https://www.apache.org/licenses/LICENSE-2.0> ;
   rdfs:seeAlso <https://sparq.jeswr.org/specs/zksparql-answers> .
 
+# ---- Classes ---------------------------------------------------------------------------------
+
 vcq:QueryRequest a rdfs:Class ; rdfs:label "Query request"@en ;
-  rdfs:comment "A SPARQL query a verifier asks a holder to answer, with the conditions an answer must meet."@en .
+  rdfs:comment "A SPARQL query a verifier asks a holder to answer, with the conditions an answer must meet."@en ;
+  rdfs:isDefinedBy spec:sec-request .
 vcq:QueryAnswerPresentation a rdfs:Class ; rdfs:subClassOf cred:VerifiablePresentation ;
   rdfs:label "Query answer presentation"@en ;
-  rdfs:comment "A verifiable presentation carrying the result of a query request and a proof that it is correct."@en .
+  rdfs:comment "A verifiable presentation carrying the result of a query request and a proof that it is correct."@en ;
+  rdfs:isDefinedBy spec:sec-presentation .
 vcq:QueryAnswerProof a rdfs:Class ; rdfs:label "Query answer proof"@en ;
-  rdfs:comment "The proof of a query answer presentation, made by a proof method."@en .
+  rdfs:comment "The proof of a query answer presentation, made by a proof method."@en ;
+  rdfs:isDefinedBy spec:sec-presentation-proof .
 vcq:TrustRequirement a rdfs:Class ; rdfs:label "Trust requirement"@en ;
-  rdfs:comment "A way of identifying the issuers a verifier trusts."@en .
+  rdfs:comment "A way of identifying the issuers a verifier trusts."@en ;
+  rdfs:isDefinedBy spec:sec-trust .
 vcq:IssuerKeys a rdfs:Class ; rdfs:subClassOf vcq:TrustRequirement ; rdfs:label "Issuer keys"@en ;
-  rdfs:comment "An issuer and its verification methods, given with their public keys."@en .
+  rdfs:comment "An issuer and its verification methods, given with their public keys."@en ;
+  rdfs:isDefinedBy spec:sec-trust .
 vcq:TrustListReference a rdfs:Class ; rdfs:subClassOf vcq:TrustRequirement ; rdfs:label "Trust-list reference"@en ;
-  rdfs:comment "A URL and SHA-256 digest identifying one external issuer list snapshot."@en .
+  rdfs:comment "A URL and SHA-256 digest identifying one external issuer list snapshot."@en ;
+  rdfs:isDefinedBy spec:sec-trust .
 vcq:OpenIssuers a rdfs:Class ; rdfs:subClassOf vcq:TrustRequirement ; rdfs:label "Open issuers"@en ;
-  rdfs:comment "Disclose each credential's signing key for the verifier to evaluate after verification."@en .
+  rdfs:comment "Disclose each credential's signing key for the verifier to evaluate after verification."@en ;
+  rdfs:isDefinedBy spec:sec-trust .
+# The four reserved trust-requirement classes below predate the current specification text, which
+# no longer names them (see vocab-notes). They are kept so that their IRIs stay stable.
 vcq:TrustedList a rdfs:Class ; rdfs:subClassOf vcq:TrustRequirement ; rdfs:label "Trusted list (reserved)"@en ;
   rdfs:comment "Reserved: issuers on an ETSI trusted list or list of trusted entities."@en .
 vcq:FederationTrustAnchor a rdfs:Class ; rdfs:subClassOf vcq:TrustRequirement ; rdfs:label "Federation trust anchor (reserved)"@en ;
@@ -39,64 +54,265 @@ vcq:RecognitionCredential a rdfs:Class ; rdfs:subClassOf vcq:TrustRequirement ; 
 vcq:TrustFramework a rdfs:Class ; rdfs:subClassOf vcq:TrustRequirement ; rdfs:label "Trust framework (reserved)"@en ;
   rdfs:comment "Reserved: issuers certified under a named trust framework."@en .
 vcq:SignatureMode a rdfs:Class ; rdfs:label "Signature mode"@en ;
-  rdfs:comment "How the issuers' signatures on the input credentials are shown to the verifier."@en .
+  rdfs:comment "How the issuers' signatures on the input credentials are shown to the verifier."@en ;
+  rdfs:isDefinedBy spec:sec-modes .
+vcq:ReuseMode a rdfs:Class ; rdfs:label "Credential reuse mode"@en ;
+  rdfs:comment "How a presentation proves the credentials that it uses."@en ;
+  rdfs:isDefinedBy spec:sec-reuse .
+vcq:IssuanceProfile a rdfs:Class ; rdfs:label "Issuance profile"@en ;
+  rdfs:comment "For one securing mechanism, the algorithm that checks the issuer proof of a secured credential and returns its credential graph and issuer record."@en ;
+  rdfs:isDefinedBy spec:sec-issuance .
+vcq:ProcessingError a rdfs:Class ; rdfs:label "Processing error"@en ;
+  rdfs:comment "An error type that a service or a proof method raises when its processing ends with an error."@en ;
+  rdfs:isDefinedBy spec:sec-errors .
+
+# ---- Signature modes, reuse modes and proof purpose -------------------------------------------
+
 vcq:hidden a vcq:SignatureMode ; rdfs:label "hidden"@en ;
-  rdfs:comment "The proof shows the credentials are signed without revealing the signatures."@en .
+  rdfs:comment "The proof shows the credentials are signed without revealing the signatures."@en ;
+  rdfs:isDefinedBy spec:sec-modes .
 vcq:revealed a vcq:SignatureMode ; rdfs:label "revealed"@en ;
-  rdfs:comment "The signatures and signed messages are given to the verifier, which checks them itself."@en .
+  rdfs:comment "The signatures and signed messages are given to the verifier, which checks them itself."@en ;
+  rdfs:isDefinedBy spec:sec-modes .
 vcq:disclosed a vcq:SignatureMode ; rdfs:label "disclosed"@en ;
-  rdfs:comment "The credentials, or selectively disclosed presentations of them, are given to the verifier."@en .
+  rdfs:comment "The credentials, or selectively disclosed presentations of them, are given to the verifier."@en ;
+  rdfs:isDefinedBy spec:sec-modes .
+
+vcq:freshProof a vcq:ReuseMode ; rdfs:label "fresh proof"@en ;
+  rdfs:comment "Each presentation performs the checks of its credentials that its signature mode assigns, and no proof cached from another presentation stands in for one of them."@en ;
+  rdfs:isDefinedBy spec:sec-reuse .
+vcq:linkedReuse a vcq:ReuseMode ; rdfs:label "linked reuse (reserved)"@en ;
+  rdfs:comment "Reserved for a later version: a cached proof of each credential is reused, and its values recur across presentations."@en ;
+  rdfs:isDefinedBy spec:sec-reuse .
+vcq:unlinkedReuse a vcq:ReuseMode ; rdfs:label "unlinked reuse (reserved)"@en ;
+  rdfs:comment "Reserved for a later version: the method proof checks cached proofs of the credentials inside it."@en ;
+  rdfs:isDefinedBy spec:sec-reuse .
+
+vcq:queryAnswer rdfs:label "query answer"@en ;
+  rdfs:comment "The proof purpose of a presentation proof, the value of its sec:proofPurpose."@en ;
+  rdfs:isDefinedBy spec:sec-presentation-proof .
+
+# ---- Issuance profiles (Table 4) ---------------------------------------------------------------
+
+vcq:DataIntegrityRdfc a vcq:IssuanceProfile ; rdfs:label "Data Integrity with RDF canonicalization"@en ;
+  rdfs:comment "Data Integrity proof with eddsa-rdfc-2022 or ecdsa-rdfc-2019; signs RDF; whole coverage."@en ;
+  rdfs:isDefinedBy spec:sec-profile-registry ; rdfs:seeAlso spec:sec-profile-rdfc .
+vcq:DataIntegrityJcs a vcq:IssuanceProfile ; rdfs:label "Data Integrity with JSON canonicalization"@en ;
+  rdfs:comment "Data Integrity proof with eddsa-jcs-2022; signs JSON; whole coverage."@en ;
+  rdfs:isDefinedBy spec:sec-profile-registry ; rdfs:seeAlso spec:sec-profile-jcs .
+vcq:DataIntegritySd a vcq:IssuanceProfile ; rdfs:label "Data Integrity with selective disclosure"@en ;
+  rdfs:comment "Derived proof of ecdsa-sd-2023 or bbs-2023; signs RDF; authenticates a view."@en ;
+  rdfs:isDefinedBy spec:sec-profile-registry ; rdfs:seeAlso spec:sec-profile-sd .
+vcq:JoseCose a vcq:IssuanceProfile ; rdfs:label "JOSE and COSE envelopes"@en ;
+  rdfs:comment "application/vc+jwt or application/vc+cose; the identifier is the JOSE algorithm name; signs JSON; whole coverage."@en ;
+  rdfs:isDefinedBy spec:sec-profile-registry ; rdfs:seeAlso spec:sec-profile-jose .
+vcq:MerkleRoot a vcq:IssuanceProfile ; rdfs:label "Merkle-root cryptosuites"@en ;
+  rdfs:comment "Data Integrity proof with a Merkle-root cryptosuite; signs RDF; whole coverage."@en ;
+  rdfs:isDefinedBy spec:sec-profile-registry ; rdfs:seeAlso spec:sec-profile-merkle .
+vcq:VcSdJwt a vcq:IssuanceProfile ; rdfs:label "VC secured as SD-JWT (reserved)"@en ;
+  rdfs:comment "Reserved for credentials secured as application/vc+sd-jwt; a request must not name it."@en ;
+  rdfs:isDefinedBy spec:sec-profile-reserved .
+vcq:SdJwtVc a vcq:IssuanceProfile ; rdfs:label "SD-JWT VC (reserved)"@en ;
+  rdfs:comment "Reserved for the SD-JWT VC format, whose claims are JSON without a JSON-LD context; a request must not name it."@en ;
+  rdfs:isDefinedBy spec:sec-profile-reserved .
+
+# ---- Properties --------------------------------------------------------------------------------
 
 vcq:query a rdf:Property ; rdfs:domain vcq:QueryRequest ; rdfs:range xsd:string ; rdfs:label "query"@en ;
-  rdfs:comment "The SPARQL 1.2 query text."@en .
+  rdfs:comment "The SPARQL 1.2 query text."@en ;
+  rdfs:isDefinedBy spec:sec-query .
 vcq:inputCommitment a rdf:Property ; rdfs:range sec:multibase ; rdfs:label "input commitment"@en ;
-  rdfs:comment "A multibase-encoded dataset commitment."@en .
+  rdfs:comment "A multibase-encoded dataset commitment."@en ;
+  rdfs:isDefinedBy spec:sec-agreed .
 vcq:trustedIssuers a rdf:Property ; rdfs:domain vcq:QueryRequest ; rdfs:range vcq:TrustRequirement ; rdfs:label "trusted issuers"@en ;
-  rdfs:comment "Issuer policy consisting of listed keys, one trust-list reference or one open requirement."@en .
+  rdfs:comment "Issuer policy consisting of listed keys, one trust-list reference or one open requirement."@en ;
+  rdfs:isDefinedBy spec:sec-trust .
+vcq:securingMechanism a rdf:Property ; rdfs:range vcq:IssuanceProfile ; rdfs:label "securing mechanism"@en ;
+  rdfs:comment "On a trust requirement, the accepted issuance profiles; on a revealed signature record, the issuer record's profile."@en ;
+  rdfs:isDefinedBy spec:sec-accepted-securing .
 vcq:trustListUrl a rdf:Property ; rdfs:domain vcq:TrustListReference ; rdfs:label "Trust-list URL"@en ;
-  rdfs:comment "The HTTP or HTTPS URL of an issuer list."@en .
+  rdfs:comment "The HTTP or HTTPS URL of an issuer list."@en ;
+  rdfs:isDefinedBy spec:sec-trust .
 vcq:trustListDigest a rdf:Property ; rdfs:domain vcq:TrustListReference ; rdfs:range sec:multibase ; rdfs:label "Trust-list digest"@en ;
-  rdfs:comment "SHA-256 of the exact list bytes."@en .
+  rdfs:comment "SHA-256 of the exact list bytes."@en ;
+  rdfs:isDefinedBy spec:sec-trust .
 vcq:trustListContent a rdf:Property ; rdfs:domain vcq:QueryAnswerPresentation ; rdfs:range sec:multibase ; rdfs:label "Trust-list content"@en ;
-  rdfs:comment "The bytes of the snapshot identified by the verifier's trust-list reference."@en .
+  rdfs:comment "The bytes of the snapshot identified by the verifier's trust-list reference."@en ;
+  rdfs:isDefinedBy spec:sec-presentation .
 vcq:credentialIndex a rdf:Property ; rdfs:range xsd:nonNegativeInteger ; rdfs:label "Credential index"@en ;
-  rdfs:comment "Zero-based position of an open issuer disclosure in the proof method's credential order."@en .
-vcq:issuer a rdf:Property ; rdfs:domain vcq:TrustRequirement ; rdfs:label "issuer"@en ;
-  rdfs:comment "The issuer a trust requirement names."@en .
+  rdfs:comment "Zero-based position of a revealed signature record's credential in the proof method's credential order."@en ;
+  rdfs:isDefinedBy spec:sec-revealed-records .
+# vcq:issuer is used on listed-keys requirements, revealed signature records and holderBinding,
+# so it states no domain.
+vcq:issuer a rdf:Property ; rdfs:label "issuer"@en ;
+  rdfs:comment "The IRI of an issuer: the issuer a listed-keys requirement names, the issuer of a revealed signature record under open issuers, or an issuer whose credentials a holder-binding check covers."@en ;
+  rdfs:isDefinedBy spec:sec-trust .
 vcq:signatureMode a rdf:Property ; rdfs:range vcq:SignatureMode ; rdfs:label "signature mode"@en ;
-  rdfs:comment "A signature mode the request accepts, or the one the presentation uses."@en .
+  rdfs:comment "A signature mode the request accepts, or the one the presentation uses."@en ;
+  rdfs:isDefinedBy spec:sec-accepted-securing .
+vcq:reuseMode a rdf:Property ; rdfs:range vcq:ReuseMode ; rdfs:label "reuse mode"@en ;
+  rdfs:comment "A credential reuse mode the request accepts, or the one the presentation uses."@en ;
+  rdfs:isDefinedBy spec:sec-reuse .
 vcq:proofMethod a rdf:Property ; rdfs:label "proof method"@en ;
-  rdfs:comment "On a request, an accepted proof method entry with vcq:method, vcq:verificationKey and vcq:parameters; on a proof, the IRI of the method used."@en .
+  rdfs:comment "On a request, an accepted proof method entry with vcq:method, vcq:verificationKey and vcq:parameters; on a proof, the IRI of the method used."@en ;
+  rdfs:isDefinedBy spec:sec-entries .
 vcq:method a rdf:Property ; rdfs:label "method"@en ;
-  rdfs:comment "The IRI of the proof method a request entry accepts."@en .
+  rdfs:comment "The IRI of the proof method a request entry accepts."@en ;
+  rdfs:isDefinedBy spec:sec-entries .
 vcq:verificationKey a rdf:Property ; rdfs:range sec:multibase ; rdfs:label "verification key"@en ;
-  rdfs:comment "The multibase-encoded verification key or image ID of a proof method."@en .
+  rdfs:comment "The multibase-encoded verification key or image ID of a proof method."@en ;
+  rdfs:isDefinedBy spec:sec-entries .
 vcq:parameters a rdf:Property ; rdfs:range rdf:JSON ; rdfs:label "parameters"@en ;
-  rdfs:comment "The parameters of a proof method entry, as a JSON value."@en .
+  rdfs:comment "The parameters of a proof method entry, as a JSON value."@en ;
+  rdfs:isDefinedBy spec:sec-entries .
 vcq:maxPresentationBytes a rdf:Property ; rdfs:range xsd:nonNegativeInteger ; rdfs:label "maximum presentation bytes"@en ;
-  rdfs:comment "The largest encoded presentation the verifier accepts."@en .
+  rdfs:comment "The largest encoded presentation the verifier accepts."@en ;
+  rdfs:isDefinedBy spec:sec-bounds .
 vcq:maxResultSize a rdf:Property ; rdfs:range xsd:nonNegativeInteger ; rdfs:label "maximum result size"@en ;
-  rdfs:comment "The most solutions in a SELECT result, or triples in a CONSTRUCT result, the verifier accepts."@en .
+  rdfs:comment "The most solutions in a SELECT result, or triples in a CONSTRUCT result, the verifier accepts."@en ;
+  rdfs:isDefinedBy spec:sec-bounds .
+vcq:statusPolicy a rdf:Property ; rdfs:domain vcq:QueryRequest ; rdfs:label "status policy"@en ;
+  rdfs:comment "The status check: an object with vcq:acceptedSnapshot and optional vcq:allowMissingStatus."@en ;
+  rdfs:isDefinedBy spec:sec-check-props .
+vcq:acceptedSnapshot a rdf:Property ; rdfs:range sec:multibase ; rdfs:label "accepted snapshot"@en ;
+  rdfs:comment "The digest of a status snapshot that the verifier accepts, as the proof method defines that digest."@en ;
+  rdfs:isDefinedBy spec:sec-check-props .
+vcq:allowMissingStatus a rdf:Property ; rdfs:range xsd:boolean ; rdfs:label "allow missing status"@en ;
+  rdfs:comment "Whether a credential without a credential status entry passes the status check; false when absent."@en ;
+  rdfs:isDefinedBy spec:sec-check-props .
+vcq:validityTime a rdf:Property ; rdfs:domain vcq:QueryRequest ; rdfs:range xsd:dateTime ; rdfs:label "validity time"@en ;
+  rdfs:comment "The instant at which every credential must be within its validity period."@en ;
+  rdfs:isDefinedBy spec:sec-check-props .
 vcq:requestDigest a rdf:Property ; rdfs:domain vcq:QueryAnswerPresentation ; rdfs:range sec:multibase ; rdfs:label "request digest"@en ;
-  rdfs:comment "SHA-256 over the RDFC-1.0 canonical N-Quads of the query request answered."@en .
+  rdfs:comment "SHA-256 over the RDFC-1.0 canonical N-Quads of the query request answered."@en ;
+  rdfs:isDefinedBy spec:sec-presentation .
 vcq:revealedSignature a rdf:Property ; rdfs:domain vcq:QueryAnswerPresentation ; rdfs:label "revealed signature"@en ;
-  rdfs:comment "A revealed signature, with sec:verificationMethod, sec:cryptosuite, vcq:signedMessage and vcq:signatureValue."@en .
+  rdfs:comment "A revealed signature, with sec:verificationMethod, sec:cryptosuite, vcq:signedMessage and vcq:signatureValue."@en ;
+  rdfs:isDefinedBy spec:sec-revealed-records .
 vcq:signedMessage a rdf:Property ; rdfs:range sec:multibase ; rdfs:label "signed message"@en ;
-  rdfs:comment "The message a revealed signature signs."@en .
+  rdfs:comment "The message a revealed signature signs."@en ;
+  rdfs:isDefinedBy spec:sec-revealed-records .
 vcq:signatureValue a rdf:Property ; rdfs:range sec:multibase ; rdfs:label "signature value"@en ;
-  rdfs:comment "The signature bytes alone, without other values the cryptosuite proof value carries."@en .
+  rdfs:comment "The signature bytes alone, without other values the cryptosuite proof value carries."@en ;
+  rdfs:isDefinedBy spec:sec-revealed-records .
 vcq:result a rdf:Property ; rdfs:domain vcq:QueryAnswerPresentation ; rdfs:range rdf:JSON ; rdfs:label "result"@en ;
-  rdfs:comment "A SELECT or ASK result as a SPARQL 1.2 Query Results JSON document."@en .
+  rdfs:comment "A SELECT or ASK result as a SPARQL 1.2 Query Results JSON document."@en ;
+  rdfs:isDefinedBy spec:sec-result .
 vcq:resultGraph a rdf:Property ; rdfs:domain vcq:QueryAnswerPresentation ; rdfs:label "result graph"@en ;
-  rdfs:comment "A CONSTRUCT result, as a named graph."@en .
+  rdfs:comment "A CONSTRUCT result, as a named graph."@en ;
+  rdfs:isDefinedBy spec:sec-result .
 
 # Draft credential statement profile; implementing methods require admission.
 vcq:verifiedIssuer a rdf:Property ; rdfs:range rdfs:Resource ; rdfs:label "verified issuer"@en ;
-  rdfs:comment "Draft: an assertion in vcq:verifiedIssuers from a presentation-local credential graph blank node to the issuer IRI whose trust-set key verified that credential. The issuer spelling matches the trust member and credential exactly. Input credentials using this predicate are refused."@en .
+  rdfs:comment "Draft: an assertion in vcq:verifiedIssuers from a presentation-local credential graph blank node to the issuer IRI whose trust-set key verified that credential. The issuer spelling matches the trust member and credential exactly. Input credentials using this predicate are refused."@en ;
+  rdfs:isDefinedBy spec:sec-input .
 
 vcq:verifiedIssuers rdfs:label "verified issuer graph"@en ;
-  rdfs:comment "Draft: the reserved named graph containing only method-derived vcq:verifiedIssuer assertions."@en .
+  rdfs:comment "Draft: the reserved named graph containing only method-derived vcq:verifiedIssuer assertions."@en ;
+  rdfs:isDefinedBy spec:sec-input .
 vcq:holderBinding a rdf:Property ; rdfs:domain vcq:QueryRequest ; rdfs:label "holder binding"@en ;
-  rdfs:comment "Draft: a holder-key requirement with an optional vcq:issuer RDF list. Omission of the list means all trusted issuers. When present, the list must be non-empty; an empty list is refused. To require no holder keys, omit holderBinding. Exactly one request-digest signature is required per distinct required holder key."@en .
+  rdfs:comment "The holder-binding check: an object with optional vcq:issuer values, one or more issuer IRIs, ignoring order and repeats. With issuer values the check applies to the credentials of those issuers, and without them to every credential. To require no holder keys, omit holderBinding. Exactly one request-digest signature is required per distinct required holder key."@en ;
+  rdfs:isDefinedBy spec:sec-check-props .
 vcq:earliestCreated a rdf:Property ; rdfs:domain vcq:QueryRequest ; rdfs:range xsd:dateTime ; rdfs:label "earliest created"@en ;
-  rdfs:comment "Draft: the inclusive lower bound on every credential's authenticated creation instant, separate from validity. Unknown creation refuses this requirement; absence imposes no freshness condition. The request digest covers the bound."@en .
+  rdfs:comment "Draft: the inclusive lower bound on every credential's authenticated creation instant, separate from validity. Unknown creation refuses this requirement; absence imposes no freshness condition. The request digest covers the bound."@en ;
+  rdfs:isDefinedBy spec:sec-check-props .
+
+# ---- Error types (Table 8; INVALID_CHALLENGE_ERROR and INVALID_DOMAIN_ERROR are sec: types) ----
+# Each comment names the algorithm steps that raise the error, as Table 8 gives them.
+
+vcq:RESOURCE_LIMIT_ERROR a vcq:ProcessingError ; rdfs:label "RESOURCE_LIMIT_ERROR" ;
+  rdfs:comment "Raised by Digest 1, 6, Validate 1, 4, Create 8 and Result 5 (holder and verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:MALFORMED_REQUEST_ERROR a vcq:ProcessingError ; rdfs:label "MALFORMED_REQUEST_ERROR" ;
+  rdfs:comment "Raised by Digest 1-5 and Validate 3, 5 (holder and verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:INVALID_QUERY_ERROR a vcq:ProcessingError ; rdfs:label "INVALID_QUERY_ERROR" ;
+  rdfs:comment "Raised by Validate 4 (holder and verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:UNSUPPORTED_ISSUER_POLICY_ERROR a vcq:ProcessingError ; rdfs:label "UNSUPPORTED_ISSUER_POLICY_ERROR" ;
+  rdfs:comment "Raised by Validate 5 (holder and verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:PROOF_METHOD_NOT_ADMITTED_ERROR a vcq:ProcessingError ; rdfs:label "PROOF_METHOD_NOT_ADMITTED_ERROR" ;
+  rdfs:comment "Raised by Admit 1, 2 (holder and verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:UNSUPPORTED_CREDENTIAL_CHECK_ERROR a vcq:ProcessingError ; rdfs:label "UNSUPPORTED_CREDENTIAL_CHECK_ERROR" ;
+  rdfs:comment "Raised by Admit 2 (holder and verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:VERIFICATION_KEY_MISMATCH_ERROR a vcq:ProcessingError ; rdfs:label "VERIFICATION_KEY_MISMATCH_ERROR" ;
+  rdfs:comment "Raised by Admit 3 (holder and verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:REQUEST_EXPIRED_ERROR a vcq:ProcessingError ; rdfs:label "REQUEST_EXPIRED_ERROR" ;
+  rdfs:comment "Raised by Create 2 (holder)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:NO_ACCEPTABLE_PROOF_METHOD_ERROR a vcq:ProcessingError ; rdfs:label "NO_ACCEPTABLE_PROOF_METHOD_ERROR" ;
+  rdfs:comment "Raised by Create 3, 4 (holder)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:ISSUER_POLICY_ERROR a vcq:ProcessingError ; rdfs:label "ISSUER_POLICY_ERROR" ;
+  rdfs:comment "Raised by Resolve Issuer Policy 1-3 (holder and verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:CREDENTIAL_NOT_ADMITTED_ERROR a vcq:ProcessingError ; rdfs:label "CREDENTIAL_NOT_ADMITTED_ERROR" ;
+  rdfs:comment "Raised by Obtain Credential Graph, Build 1, 2, Derive and Order (holder and verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:CREDENTIAL_CHECK_FAILED_ERROR a vcq:ProcessingError ; rdfs:label "CREDENTIAL_CHECK_FAILED_ERROR" ;
+  rdfs:comment "Raised by Create 7 (holder)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:BOUND_EXCEEDED_ERROR a vcq:ProcessingError ; rdfs:label "BOUND_EXCEEDED_ERROR" ;
+  rdfs:comment "Raised by Build 3, Create 8, 14 (holder)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:RESULT_NOT_PROVABLE_ERROR a vcq:ProcessingError ; rdfs:label "RESULT_NOT_PROVABLE_ERROR" ;
+  rdfs:comment "Raised by Create 6, 8, 12 (holder)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:INPUT_COMMITMENT_MISMATCH_ERROR a vcq:ProcessingError ; rdfs:label "INPUT_COMMITMENT_MISMATCH_ERROR" ;
+  rdfs:comment "Raised by Create 4, 9 and Verify 8 (holder and verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:CONSENT_REFUSED_ERROR a vcq:ProcessingError ; rdfs:label "CONSENT_REFUSED_ERROR" ;
+  rdfs:comment "Raised by Create 11, 14 (holder)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:PROOF_CREATION_ERROR a vcq:ProcessingError ; rdfs:label "PROOF_CREATION_ERROR" ;
+  rdfs:comment "Raised by Create 8, 9, 12 (holder)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:BACKEND_UNAVAILABLE_ERROR a vcq:ProcessingError ; rdfs:label "BACKEND_UNAVAILABLE_ERROR" ;
+  rdfs:comment "Raised by Create 12 and Verify 13 (holder and verifier); a retry can succeed."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:MALFORMED_PRESENTATION_ERROR a vcq:ProcessingError ; rdfs:label "MALFORMED_PRESENTATION_ERROR" ;
+  rdfs:comment "Raised by Verify 1, 3 and Records 2 (verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:PRESENTATION_SIZE_ERROR a vcq:ProcessingError ; rdfs:label "PRESENTATION_SIZE_ERROR" ;
+  rdfs:comment "Raised by Verify 2 (verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:REQUEST_DIGEST_MISMATCH_ERROR a vcq:ProcessingError ; rdfs:label "REQUEST_DIGEST_MISMATCH_ERROR" ;
+  rdfs:comment "Raised by Verify 4 (verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:VALIDITY_WINDOW_ERROR a vcq:ProcessingError ; rdfs:label "VALIDITY_WINDOW_ERROR" ;
+  rdfs:comment "Raised by Verify 5 and Accept 1 (verifier); a retry after an early arrival can succeed."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:PROOF_METHOD_NOT_ACCEPTED_ERROR a vcq:ProcessingError ; rdfs:label "PROOF_METHOD_NOT_ACCEPTED_ERROR" ;
+  rdfs:comment "Raised by Verify 7 (verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:SIGNATURE_MODE_ERROR a vcq:ProcessingError ; rdfs:label "SIGNATURE_MODE_ERROR" ;
+  rdfs:comment "Raised by Verify 10 and Check Result 4 (verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:REVEALED_SIGNATURE_ERROR a vcq:ProcessingError ; rdfs:label "REVEALED_SIGNATURE_ERROR" ;
+  rdfs:comment "Raised by Check Revealed Signature Records 1-3 (verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:RESULT_FORM_ERROR a vcq:ProcessingError ; rdfs:label "RESULT_FORM_ERROR" ;
+  rdfs:comment "Raised by Check Result 1, 2 (verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:RESULT_SIZE_ERROR a vcq:ProcessingError ; rdfs:label "RESULT_SIZE_ERROR" ;
+  rdfs:comment "Raised by Check Result 3 (verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:RESULT_KIND_ERROR a vcq:ProcessingError ; rdfs:label "RESULT_KIND_ERROR" ;
+  rdfs:comment "Raised by Check Result 4 (verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:METHOD_PROOF_ERROR a vcq:ProcessingError ; rdfs:label "METHOD_PROOF_ERROR" ;
+  rdfs:comment "Raised by Verify 13 (verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:ISSUER_DECISION_ERROR a vcq:ProcessingError ; rdfs:label "ISSUER_DECISION_ERROR" ;
+  rdfs:comment "Raised by Verify 14 (verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:CHALLENGE_REPLAY_ERROR a vcq:ProcessingError ; rdfs:label "CHALLENGE_REPLAY_ERROR" ;
+  rdfs:comment "Raised by Accept 2 (verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+vcq:CHALLENGE_STORE_ERROR a vcq:ProcessingError ; rdfs:label "CHALLENGE_STORE_ERROR" ;
+  rdfs:comment "Raised by Accept on a store failure or an uncertain outcome (verifier)."@en ; rdfs:isDefinedBy spec:sec-error-types .
+
+# ---- Proof method IRIs (informative) -----------------------------------------------------------
+# The method IRIs are URNs that the method specifications declare (their Declaration sections); the
+# main specification has no class for proof methods, so these carry no rdf:type.
+
+<urn:sparq:vcq:method:noir-query:v1> rdfs:label "Circuit Proof Method"@en ;
+  rdfs:comment "A zero-knowledge proof of a circuit compiled for one query template from a library of SPARQL operator gadgets."@en ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-circuit-method/#sec-circ-declaration> .
+<urn:sparq:vcq:method:risc0-authenticated-rdf:v5> rdfs:label "zkVM Proof Method"@en ;
+  rdfs:comment "One program, run inside a zero-knowledge virtual machine, authenticates the credentials, builds the dataset and evaluates the query; the verifier checks a receipt."@en ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-zkvm-method/#sec-zkvm-declaration> .
+<urn:sparq:vcq:method:zkrdf:v1> rdfs:label "zkRDF Proof Method"@en ;
+  rdfs:comment "One BBS signature covers every triple and term of a credential; the holder shows chosen triples with chosen terms hidden, and the verifier evaluates the query over them."@en ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-zkrdf-method/#sec-zkrdf-declaration> .
+<urn:sparq:vcq:method:full-disclosure:v1> rdfs:label "Full Disclosure Proof Method"@en ;
+  rdfs:comment "The method proof carries whole credentials; the verifier checks each issuer proof, builds the dataset and evaluates the query."@en ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-declaration> .
+<urn:sparq:vcq:method:selective-disclosure:v1> rdfs:label "Selective Disclosure Proof Method"@en ;
+  rdfs:comment "The method proof carries credentials derived under a selective-disclosure cryptosuite; the verifier checks each issuer proof, builds the dataset and evaluates the query."@en ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-declaration> .
+<urn:sparq:vcq:method:tee-attestation:v1> rdfs:label "Trusted Execution Proof Method"@en ;
+  rdfs:comment "One measured program, run inside an isolated execution environment, obtains a signed attestation document carrying a digest of the statement; the verifier checks that document."@en ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-tee-method/#sec-tee-declaration> .
+
+# ---- In-proof hash identifiers (informative; main specification, In-proof hash functions) ------
+
+<urn:sparq:vcq:hash:sha-256> rdfs:label "SHA-256 in-proof hash"@en ;
+  rdfs:comment "SHA-256 of a byte string; 32 bytes. The default in-proof hash."@en ;
+  rdfs:isDefinedBy spec:sec-in-proof-hash .
+<urn:sparq:vcq:hash:poseidon2-bn254> rdfs:label "Poseidon2-BN254 in-proof hash"@en ;
+  rdfs:comment "B(d, x) of the Poseidon2 profile of the Merkle cryptosuite (MRK-19) with the domain of the label VCQDIGST; 32 bytes."@en ;
+  rdfs:isDefinedBy spec:sec-in-proof-hash .

@@ -108,8 +108,8 @@ The sparq repository holds a prototype under `crates/sparq-zkrdf` and
 
 The BBS operations follow revision 15 of #cite("BBS-SIGNATURES"), an Internet-Draft. A
 query request for this method names the issuance profile of this document in
-`securingMechanism`, a term that the context file of the main specification gains when its
-Issue 3 is closed (#msec("sec-vocab-defs")).
+`securingMechanism`, a term that the context of the main specification defines
+(#msec("sec-vocab-defs")).
 
 = Introduction <sec-zkrdf-intro>
 
@@ -443,13 +443,13 @@ Compute Request Digest (#msec("sec-alg-digest")) covers the entry as received, i
 
 A later version can register a suite under a fresh identifier, keeping existing rows and their checks fixed (#mreq("VCQ-MTH-1")). BLS12-381-SHAKE-256 is a candidate. Admission calls for the following evidence, with an assurance under #mreq("VCQ-MTH-6") for each item.
 
-+ An argument for BBS #dfn[unforgeability under chosen-message attack] as used by Issue Credential. This property bounds the chance that a party obtaining signatures on lists of its choice can produce a valid signature on a new list.
++ An argument for BBS unforgeability under chosen-message attack (EUF-CMA, #msec("sec-premises")) as used by Issue Credential.
 + Arguments for knowledge of the signed messages and signatures in the combined proof, hiding beyond @sec-zkrdf-learns and binding as in @sec-zkrdf-binding.
 + An assessment of the difficulty of finding a #dfn[discrete logarithm], the multiplier relating two points in $G_1$. Check that `BP1`, `P1`, `H` and the generators (@sec-zkrdf-notation) are non-identity suite or hash outputs with no known discrete logarithm relations.
 + A calculation giving $2^66 / r < 2^(-128)$.
 + Columns for both adversaries of Table 13 for each resulting configuration.
 
-For the row of Table 3, @sec-zkrdf-trust and Table 13 assess items 1, 2 and 5. For item 4, the order $r$ of BLS12-381 exceeds $2^254$, so $2^66 / r < 2^(-188)$. For item 3, `BP1` and `P1` are constants of the ciphersuite, and `H` and the generators are outputs of `hash_to_curve_g1` and `create_generators`. That none of them is the identity and that no relation among them is known is _assumed_ (Issue 1).
+For the row of Table 3, @sec-zkrdf-trust and Table 13 assess items 1, 2 and 5. For item 4, the order $r$ of BLS12-381 exceeds $2^254$, so $2^66 / r < 2^(-188)$. For item 3, the premise is the $G_1$ discrete-logarithm part of DL-BLS12 (#msec("sec-premises")). `BP1` and `P1` are constants of the ciphersuite, and `H` and the generators are outputs of `hash_to_curve_g1` and `create_generators`. That none of them is the identity and that no relation among them is known is _assumed_ (Issue 1).
 
 #rid("ZKRDF-30") `Supports` #strong[MUST] fail for a `suite` outside Table 3. The security assessment covers registered values only.
 
@@ -549,6 +549,7 @@ columns "In sparq" and "Test vector" describe the sparq repository at commit `93
     [(d)],
   [`vcq:MerkleRoot`], [`schnorr-poseidon2-merkle-2026`], [No], [], [], [], [No], [None],
     [(d)],
+  [`vcq:MerkleRoot`], [`lms-poseidon2-merkle-2026`], [No], [], [], [], [No], [None], [(d)],
   [`vcq:MerkleRoot`], [`mldsa44-sha256-merkle-2026`], [No], [], [], [], [No], [None], [(d)],
   [`vcq:MerkleRoot`], [`schnorr-poseidon2-merkle-pos-2026` (provisional, at risk)], [No],
     [], [], [], [No], [None], [(d)],
@@ -580,7 +581,7 @@ display.
   proof, in a general-purpose proof system, about a leaf, its Merkle path and the terms of
   its quad by the member's path openings
   (#link("../zk-merkle-cryptosuite/#req-mrk-54")[MRK-54],
-  #link("../zk-merkle-cryptosuite/#req-mrk-56")[MRK-56]). The other four members define no
+  #link("../zk-merkle-cryptosuite/#req-mrk-56")[MRK-56]). The other five members define no
   partial opening. Support for them: a proof that reconstructs the whole tree from all
   quads (#link("../zk-merkle-cryptosuite/#req-mrk-50")[MRK-50]), or a further member that
   defines partial openings (#link("../zk-merkle-cryptosuite/#req-mrk-57")[MRK-57]).
@@ -694,19 +695,18 @@ Table 10: term objects. Literal lexical forms and language tags are strings. The
 
 == Notation and primitives <sec-zkrdf-notation>
 
-Names below refer to the entry's configuration. For `zkrdf-bbs-sha256-v1` the groups are those of BLS12-381 and the operations those of BLS12-381-SHA-256 in #cite("BBS-SIGNATURES"). The lengths, hash to $G_1$ and tag for `H` below apply to that row.
+Names below refer to the entry's configuration. For `zkrdf-bbs-sha256-v1` the groups $G_1$ and $G_2$, the order $r$, the points `BP1`, `BP2` and `P1`, the identities, the serialization and the hash operations are those of the ciphersuite BLS12-381-SHA-256 of #cite("BBS-SIGNATURES") (Section 7.2.2), written in the notation of its Section 1.2: `P + Q`, `P - Q` and `P * s` in a group, and `pair` for its pairing `h`. This document calls these operations of #cite("BBS-SIGNATURES") by name: `hash_to_scalar` (Section 4.2.2), `create_generators` (Section 4.1.1), `calculate_domain` (Section 4.2.3), `CoreSign` (Section 3.6.1), `CoreVerify` (Section 3.6.2) and `hash_to_curve_g1` (Section 1.2, with the suite of #cite("RFC9380") that the ciphersuite names). The value of `hash_to_scalar` is the result of procedure step 2 of Section 4.2.2, zero included, and a calling algorithm rejects zero only where it says so.
 
-Within a group, `P + Q` adds elements, `P - Q` subtracts them and `P * s` multiplies an element by a scalar, as in repeated addition, so `P - P` is the identity. The pairing is bilinear: `pair(P * s, Q) = pair(P, Q * s)`, a check that needs only the multiples.
+The profile calls the core operations through an interface of its own (#cite("BBS-SIGNATURES"), Section 3.8). Its signing and verification take the scalars that Messages (@sec-zkrdf-messages) computes (#cite("BBS-SIGNATURES"), Section 6.9), with two fixed values:
 
-The symbol `‖` concatenates byte strings. In equations written as code, `*` denotes scalar multiplication or multiplication of a group element by a scalar. Quoted text in a byte expression denotes ASCII. A #dfn[frame] prefixes a byte string with its byte count.
+- `API`, the `api_id`: the interface identifier `BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_ZKRDF_V1_` of Table 3, as ASCII bytes.
+- `HEADER`, the `header` of every signature: the profile IRI of Table 3, as ASCII bytes.
 
-- `ser(P)` is the 48-byte compressed encoding of a point. `ser(PK)` is the 96-byte compressed public key. `ser(s)` writes a scalar as a 32-byte unsigned big-endian integer.
-- `I2OSP(n, 8)` writes $n$ as an eight-byte unsigned big-endian integer. For bytes `b`, `frame(b) = I2OSP(length(b), 8) ‖ b`.
-- `hash_to_scalar(m, dst)` expands the bytes `m` with `expand_message_xmd`, SHA-256 and domain separation tag `dst` to 48 bytes, then reduces the unsigned big-endian integer modulo $r$. `hash_to_curve_g1` uses `BLS12381G1_XMD:SHA-256_SSWU_RO_` #cite("RFC9380").
-- Read the interface identifier `BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_ZKRDF_V1_` and the profile IRI of Table 3 as ASCII bytes for `API` and `HEADER` respectively. The second generator for commitments is `H = hash_to_curve_g1("blinding", dst)` with `dst` equal to `"SPARQ_ZKRDF_V1_PEDERSEN_BLS12381G1_XMD:SHA-256_SSWU_RO_"`.
-- `sha256(b)` applies SHA-256. `iph(b)` applies the effective in-proof hash.
+Commitments use `H`, a second generator of $G_1$: `H = hash_to_curve_g1("blinding", dst)` with `dst` equal to `"SPARQ_ZKRDF_V1_PEDERSEN_BLS12381G1_XMD:SHA-256_SSWU_RO_"`.
 
-An #dfn[opening] of a #dfn[Pedersen commitment] `K` is a pair of scalars `(m, s)` such that `K = BP1 * m + H * s`. Two openings to different messages would give the discrete logarithm $x = (m - m') / (s' - s)$ in `H = BP1 * x`. With $s$ drawn as below, $K$ is uniform on all points except `BP1 * m`. For two different messages the resulting distributions differ at the two excluded points. Their #dfn[statistical distance], the largest difference in probability assigned to any event, is $1 / (r - 1)$.
+The symbol `‖` concatenates byte strings. In equations written as code, `*` denotes scalar multiplication or multiplication of a group element by a scalar. Quoted text in a byte expression denotes ASCII. `ser` is the ciphersuite's serialization (Section 4.2.5.1 of the draft): 48 bytes for a point of $G_1$, 96 bytes for a public key and 32 bytes for a scalar. `I2OSP(n, 8)` writes $n$ as an eight-byte unsigned big-endian integer. A #dfn[frame] prefixes a byte string with its byte count: `frame(b) = I2OSP(length(b), 8) ‖ b`. `sha256(b)` applies SHA-256. `iph(b)` applies the effective in-proof hash.
+
+An #dfn[opening] of a #dfn[Pedersen commitment] `K` is a pair of scalars `(m, s)` such that `K = BP1 * m + H * s`. Two openings to different messages give the discrete logarithm of `H` to the base `BP1`, so a commitment binds under the $G_1$ discrete-logarithm part of DL-BLS12 (#msec("sec-premises")). For non-identity `H`, $s$ drawn as below makes `K` uniform over all points except `BP1 * m`, so the distributions of `K` for two different messages have #dfn[statistical distance] $1 / (r - 1)$, the largest difference in probability that they assign to any event.
 
 #rid("ZKRDF-14") For every named random scalar draw the prover #strong[MUST] sample uniformly from 1 through $r - 1$ using a source suitable for key generation, afresh for each draw in each method proof. A step referring to the same named draw uses its saved value.
 
@@ -780,17 +780,16 @@ The first range runs from 1 through $2^64$ and the second from $2^64 + 1$ throug
 For a list `msgs` of $L$ messages and a public key `PK`, the following values
 #strong[MUST] be used.
 
-- `Q_1`, `H_1`, …, `H_L` are the points that `create_generators` of #cite("BBS-SIGNATURES")
-  returns for the count $L + 1$ and the interface identifier `API`. The message at position
-  $i$, counted from 0, belongs to `H_(i+1)`.
-- `dom` is `hash_to_scalar(d, API ‖ "H2S_")`, where `d` is `ser(PK)`
-  `‖ I2OSP(L, 8) ‖ ser(Q_1) ‖ ser(H_1) ‖ … ‖ ser(H_L) ‖ API ‖ I2OSP(length of HEADER, 8) ‖ HEADER`.
-  This is `calculate_domain` of #cite("BBS-SIGNATURES") for the header `HEADER`. The
-  request's `domain` is another value.
-- `B(msgs)` is `P1 + Q_1 * dom + H_1 * msgs[0] + … + H_L * msgs[L-1]`.
+- The generators `Q_1`, `H_1`, …, `H_L` are, in order, the points that
+  `create_generators(L + 1, API)` returns. The message at position $i$, counted from 0,
+  belongs to `H_(i+1)`.
+- `dom` is `calculate_domain(ser(PK), generators, HEADER, API)`. The request's `domain`
+  is another value.
+- `B(msgs)` is the point `B` of procedure step 3 of `CoreSign` for `msgs`, `dom` and
+  these generators.
 - A pair (`A`, `e`) of a point and a scalar is a #dfn[valid signature] on `msgs` under `PK`
-  when `e` lies from 1 to $r - 1$, `A` and `B(msgs) - A * e` are other than the identity,
-  and `pair(A, PK) = pair(B(msgs) - A * e, BP2)`.
+  when `CoreVerify(ser(PK), ser(A) ‖ ser(e), generators, HEADER, msgs, API)` returns
+  `VALID` and `B(msgs) - A * e` is other than the identity.
 
 === Steps of the profile <sec-zkrdf-profile-steps>
 
@@ -832,14 +831,12 @@ triples). Output: a base form, or a failure.
 + If `graph` fails #rref("ZKRDF-15"), fail.
 + Let `triples` be the signed list of `graph` and `msgs` its Messages
   (@sec-zkrdf-messages), with $L$ messages.
-+ Let `e` be `hash_to_scalar(ser(SK) ‖ ser(msgs[0]) ‖ … ‖ ser(msgs[L-1]) ‖ ser(dom), API ‖ "H2S_")`,
-  with `dom` and `B` of #rref("ZKRDF-16"). If `e` or `SK + e` is 0, fail.
-+ Let `A` be `B(msgs) * (1 / (SK + e))`, with the inverse taken modulo $r$. If `A` is the
-  identity, fail.
++ Let `e` be the scalar of procedure steps 1 and 2 of
+  `CoreSign(SK, ser(PK), generators, HEADER, msgs, API)`, with the generators of
+  #rref("ZKRDF-16"). If `e` or `SK + e` is 0, fail.
++ Let `A` be the point of procedure steps 3 and 4 of that call. If `A` is the identity, fail.
 + Return the base form with the lines of `triples`, `verificationMethod` and the encoded
   signature `ser(A) ‖ ser(e)`.
-
-Steps 3 and 4 are the signing operation of #cite("BBS-SIGNATURES") for these messages.
 
 == Supports, EstablishKey, ResultKind, DecodeTrustList <sec-zkrdf-supports>
 
@@ -1286,8 +1283,8 @@ The following assessment uses the assurances of #mreq("VCQ-MTH-6"). An assumed s
 == What the verifier has to trust <sec-zkrdf-trust>
 
 - Each issuer behind a listed key is trusted for the claims it signs, protection of the secret key and compliance with #rref("ZKRDF-29").
-- The argument relies on BBS unforgeability and the difficulty of discrete logarithms in $G_1$ for the adversary in question (Table 13).
-- The analysis models SHA-256 in `hash_to_scalar` and `hash_to_curve_g1` as a #dfn[random oracle], a function that gives an independent uniform output for each new input and repeats that output on subsequent calls. It assumes #dfn[collision resistance], the difficulty of finding two different inputs with the same output, for SHA-256 and the effective in-proof hash. Binding across the Poseidon2-BN254 and SHA-256 choices also assumes the difficulty of finding a cross-hash match.
+- The argument relies on BBS unforgeability (EUF-CMA) and on the $G_1$ discrete-logarithm part of DL-BLS12 for the adversary in question (Table 13). Premise ids refer to the glossary of #msec("sec-premises").
+- The analysis models SHA-256 in `hash_to_scalar` and `hash_to_curve_g1` as a random function (RF-SHA256). It assumes CR-SHA256 and, for the Poseidon2-BN254 choice of the in-proof hash, CR-P2. Binding across the Poseidon2-BN254 and SHA-256 choices also assumes the difficulty of finding a cross-hash match (@sec-zkrdf-config).
 - The signature proofs and range proofs share a challenge and masks. Their joint guarantees depend on Issues 1 and 4.
 - The verifier relies on its own component for every check in @sec-zkrdf-verify, including correct SPARQL basic graph pattern matching.
 
@@ -1318,8 +1315,8 @@ every step marked _assumed_.
   (@sec-zkrdf-config). The signature of step 1 itself can be a new one on that list.
   That issuance gives the non-identity `B(msgs)` of base-form step 3, whatever signature
   step 1 yields: an identity `B(msgs)` gives an identity `A`, which fails step 4 of Issue Credential.
-  #cite("TESSARO-ZHU") proves unforgeability under the $q$-strong Diffie-Hellman
-  assumption for a fixed number of messages, sampled generators and a random `e`. For the
+  #cite("TESSARO-ZHU") proves unforgeability under the two-group $q$-strong Diffie–Hellman
+  assumption of DL-BLS12 for a fixed number of messages, sampled generators and a random `e`. For the
   hash-derived `e` and generators and the varying message counts of this profile it is
   _assumed_. By #rref("ZKRDF-29") the list is the Messages of a graph of the profile, the
   #dfn[graph of step 3]. Equal term messages then mean equal terms, and a message in a
@@ -1331,7 +1328,7 @@ every step marked _assumed_.
 / Step 4, intervals: A verified range proof for a label and a variable means that the
   message behind the label lies from `Encode(kind, lo)` to `Encode(kind, hi)`, given
   openings of the digit commitments and of `V` (@sec-zkrdf-range). A commitment binds if
-  discrete logarithms are infeasible (@sec-zkrdf-notation). #cite("CDS94") gives the
+  discrete logarithms are infeasible (the $G_1$ discrete-logarithm part of DL-BLS12, @sec-zkrdf-notation). #cite("CDS94") gives the
   technique of two branches for an interactive protocol. That an accepted range proof of
   this method implies knowledge of the openings is _assumed_.
 / Step 5, result: Let $sigma$ replace each placeholder by its term, which steps 2 and 3
@@ -1450,18 +1447,18 @@ states no probability bound for binding.
   profile and projects onto issuer, verification method and key. The issuer and
   verification method IRIs, the accepted profiles of each element and the elements that
   the filter drops rest on $h$. For example, a second accepted profile for a listed key
-  changes the policy and leaves the key table unchanged. No argument shows that the
-  canonical RDF of a request determines the whole resolved set as the main specification
-  compares it, which also depends on its Issue 3. That argument with a probability bound,
+  changes the policy and leaves the key table unchanged. It remains to show that the
+  canonical RDF of a request with listed keys determines the entire authorization set that
+  Resolve Issuer Policy (#msec("sec-alg-policy")) returns. That argument with a probability bound,
   or a binding input of a later version that encodes the whole authorization set with its
   elements and their profile IRIs in a deterministic order, closes this part. The filtered
   key table keeps its role of selecting the signing keys. Second, binding between entries with
   different in-proof hashes assumes that a cross-hash match is infeasible to find, which no
   analysis covers. An argument for that assumption, or an input of Compute Challenge that
-  names the effective in-proof hash in a later version, closes this part. The collision
-  resistance of SHA-256 and of Poseidon2 over BN254 behind codes H, Hq, H2 and H2q of
-  Table 13 is likewise assumed, with the generic search costs as the only stated
-  margins.
+  names the effective in-proof hash in a later version, closes this part. The premises
+  CR-SHA256 and CR-P2 (#msec("sec-premises")) behind codes H, Hq, H2 and H2q of
+  Table 13 are likewise assumed, with the generic bounds of the glossary as the only
+  stated margins.
 ]
 
 *Freshness.* `Verify` accepts a method proof any number of times, and the challenge store
@@ -1506,7 +1503,7 @@ depend on the in-proof hash.
 
 Table 13: security properties by configuration and adversary.
 
-/ A1: Holds if BBS signatures as Issue Credential computes them are unforgeable and the
+/ A1: Holds if BBS signatures as Issue Credential computes them are unforgeable (EUF-CMA) and the
   issuers follow #rref("ZKRDF-29"), on steps 1 to 3 and 6 of @sec-zkrdf-soundness: the
   signatures, the labels, the terms, and the label and view checks of `Verify` steps 5 to 8.
   _Assumed_ (Issue 1).
@@ -1515,31 +1512,23 @@ Table 13: security properties by configuration and adversary.
   the request's challenge is unpredictable. _Assumed_ (Issues 1 and 3).
 / A2: Holds on the conditions of A1 and on steps 4 and 5 of @sec-zkrdf-soundness, the
   openings of the digit commitments of an accepted range proof and the substitution of
-  the hidden terms, if discrete logarithms in $G_1$ are infeasible,
-  if SHA-256 behaves as a random function inside `hash_to_scalar`, and if the verifier
+  the hidden terms, under the $G_1$ discrete-logarithm part of DL-BLS12 and RF-SHA256 (SHA-256 inside `hash_to_scalar`), and if the verifier
   component matches patterns as SPARQL 1.2 defines. _Assumed_ (Issue 1).
-/ Q: Does not hold. Shor's algorithm #cite("SHOR-1997") computes discrete logarithms in
-  the groups of the curve, which is _proved_. It gives an issuer's secret key from its
+/ Q: Does not hold. Shor's algorithm #cite("SHOR") computes discrete logarithms in the
+  groups of the curve (#msec("sec-premises")), which is _proved_. It gives an issuer's secret key from its
   public key and opens a commitment to any value. An acceptance recorded before such a
   computer existed keeps its meaning. A presentation verified afterwards, a stored one
   included, establishes nothing about the issuers.
-/ H: Holds if SHA-256 #cite("FIPS180-4") is collision resistant, with a generic search of
-  about $2^128$ evaluations. _Assumed_ (Issue 3).
-/ Hq: As H with a smaller margin. The generic quantum search of #cite("BHT-1997") takes
-  about $2^85$ oracle queries, the cost of one attack and no lower bound. _Assumed_
-  (Issue 3).
-/ B: Holds on the argument of @sec-zkrdf-binding if SHA-256 and `hash_to_scalar` are
-  collision resistant and a cross-hash match is infeasible to find, except for the open
+/ H: Holds under CR-SHA256, with its classical bound. _Assumed_ (Issue 3).
+/ Hq: As H, with the quantum bound of CR-SHA256. _Assumed_ (Issue 3).
+/ B: Holds on the argument of @sec-zkrdf-binding if SHA-256 (CR-SHA256) and
+  `hash_to_scalar` are collision resistant and a cross-hash match is infeasible to find, except for the open
   part of `policy`. _Assumed_ (Issue 3).
 / Bq: As B with the margin of Hq. _Assumed_ (Issue 3). Under Q, acceptance establishes nothing about
   the credentials.
-/ H2: Holds if Poseidon2 over BN254, applied to byte strings as the main specification
-  defines it, is collision resistant. Its output is one field element of about 254 bits,
-  so a generic search takes about $2^127$ evaluations, and the algebraic cryptanalysis of
-  Poseidon2 #cite("POSEIDON2") is younger than that of SHA-256. _Assumed_ (Issue 3).
-/ H2q: As H2 with a smaller margin. The generic quantum search of #cite("BHT-1997") takes
-  about $2^84$ oracle queries, the cost of one attack and no lower bound. _Assumed_
-  (Issue 3).
+/ H2: Holds under CR-P2, for Poseidon2 over BN254 applied to byte strings as the main
+  specification defines it, with its classical bound. _Assumed_ (Issue 3).
+/ H2q: As H2, with the quantum bound of CR-P2. _Assumed_ (Issue 3).
 / B2: As B, with Poseidon2 over BN254 in the place of SHA-256 for the binding digest and
   the dataset commitment, and SHA-256 inside Compute Challenge and for $h$. _Assumed_
   (Issue 3).
@@ -1705,48 +1694,28 @@ The holder chooses among solutions and among credentials containing the same tri
 This section is non-normative.
 
 #issue(7)[
-  Publication of test vectors under #mreq("VCQ-MTH-7") is open. For each configuration the planned set covers every operation and includes the following material.
-
-  - Fixed issuer keys, random draws and labels, signed lists, messages, base forms and view forms.
-  - A JSON-LD request, entry, canonical request N-Quads and request digest. Include cases for both spellings of the SHA-256 choice.
-  - An accepted exchange with every intermediate value, including the selection, key table, input dataset in N-Quads, intervals, canonical result, statement, commitment, binding digest, transcripts, challenge, responses, method proof bytes, presentation and expected service result.
-  - Failing inputs for each fallible step of `Derive`, `Order`, `Prove`, `Verify`, Parse, `Supports` and `EstablishKey`, each limit in Table 8 and each condition of well-formedness. Include witnesses for R1 and R2 and the expected refusal, a method proof that differs from an accepted one only in the Boolean of `result`, and a count of hidden responses that fails only for the last view. For inputs that reach `Prove` and for inputs of Create, record the first error and whether `decide` is called.
-  - For Create, one credential with its root rows on a separate root and the claims `ex:s ex:p 7` and `ex:s ex:q 8`, an ASK with the 17 patterns `ex:s ?p1 ?o1` to `ex:s ?p17 ?o17`, each with fresh variables, followed by `ex:s ex:p ?v` and `FILTER (?v > 3)`, and a plan that fills both claims and the root rows, shows `ex:s`, hides `7` and has no range key. The expected first error is `BOUND_EXCEEDED_ERROR` of Build Input Dataset. With one initial pattern in the place of the 17 it is `RESULT_NOT_PROVABLE_ERROR` of step 8. In neither case is `decide` called.
-  - A direct call of `Prove` with a witness whose labels are shorter than 32 digits, which `Prove` keeps (#rref("ZKRDF-13")), and one with the two labels for one term of Issue 8, for which `Prove` draws two masks.
-  - A view at the key position of a key that the request lists for issuer B alone, whose credential is signed under that key and names issuer A: a direct call of `Prove` fails with `PROOF_CREATION_ERROR` in step 3, and Create fails with `CREDENTIAL_NOT_ADMITTED_ERROR` of Build Input Dataset. With a credential that names issuer B, a direct call of `Prove` returns a method proof.
-  - A direct call of `Prove` for `ASK { ?s <urn:missing> ?o }` with the claimed result `true` over one admitted view that has no predicate `urn:missing`: `PROOF_CREATION_ERROR` in step 3. As control, a true ASK whose view hides a matching object constant: `RESULT_NOT_PROVABLE_ERROR` in step 4 (R2). As R1 controls, `FILTER (?v > 3)` on the sole object `"4.2"^^xsd:decimal`: refusal in step 4; on `"2.2"^^xsd:decimal`: failure in step 3.
-  - A direct call of `Prove` for the mixed view of Issue 8 with the last pattern `ex:s ex:q 7`: one solution per prefix over the masked graph, beyond row 4 of Table 8 at the 17th prefix over the views, a true ASK over the views, and refusal in step 4 (R2).
-  - The integers $-2^63 - 1$ and $2^63$ as a filter constant (`Supports` fails), in a graph for issuance (Issue Credential fails) and in a base form (the base-form steps fail), with $-2^63$ and $2^63 - 1$ as accepted controls.
-  - A signed list with the IRIs `<https://example.org/é>` and `<https://example.org/z>`, in the order of their lines, with base forms shown as JSON source. The base-form steps accept `<https://example.org/é>` and `<https://example.org/\u00E9>` inside `triples` for the same line, since JSON parsing decodes the escape (#cite("RFC8259"), Section 7), and reject `<https://example.org/\\u00E9>`, which leaves an N-Triples escape in the decoded string.
-  - The two orders of the range keys of the two-label example of Issue 8, both accepted, whose method proofs begin `ranges` with different keys.
-  - Two witnesses whose credentials differ in a hidden term and whose masked views, labels included, are equal, with equal dataset commitments and the recomputation of $k$ from the received masked views alone (code N of Table 13).
-  - A differential test comparing matches and answers to SPARQL 1.2 evaluation with the main specification's date comparisons.
+  Publication of test vectors under #mreq("VCQ-MTH-7") is open. For each configuration the
+  planned set covers every operation, and #cite("ZKSPARQL-IMPL") lists it. Two of its
+  vectors settle assurances of this document: an accepted exchange with every intermediate
+  value, which tests `EncodeResult` on its one accepted input (@sec-zkrdf-statement), and
+  two witnesses whose credentials differ in a hidden term and whose masked views, labels
+  included, are equal, with equal dataset commitments and the recomputation of $k$ from
+  the received masked views alone (code N of Table 13).
 
   Publishing the vectors with their expected outcomes and running the tests would support the assurance _tested_ for the covered cases. Issues 1, 3 and 4 require separate arguments.
 ]
 
-The prototype tests at `93c687c` draw keys and scalars at run time. The fixed-input test `draft_sha256_known_answers` exercises the standard BBS byte interface. The profile-specific interface identifier and RDF messages remain to be covered by fixed inputs.
-
 = Implementation status <sec-zkrdf-status>
 
-This section is non-normative. It describes the sparq repository at commit `93c687c` on
-13 December 2026, together with the work that #msec("sec-method-specs") names for all
-sparq implementations. The prototype has two entry points, and both
-use local forms of the request and the presentation. The crate computes the messages, the
-signature parameters, the proofs, the proof challenge and the dataset commitment as this
-document does, and the adapter offers the entry of @sec-zkrdf-entry. The code implements
-only the SHA-256 value of the in-proof hash.
+This section is non-normative. The status of the prototype, its entry points and its tests
+are reported in #cite("ZKSPARQL-IMPL").
 
 #table(
   columns: (1.3fr, 3.6fr),
-  table.header[Entry point][Capabilities],
-  [`crates/sparq-zkrdf`], [`issue`, `prove` and `verify`, with its own request of a query,
-    a list of keys, a domain, a 32-byte challenge and two bounds. Issues over ground graphs
-    whose `xsd:integer` and `xsd:date` literals are comparable, keeps the base form in
-    memory, and proves ranges for compared variables.],
-  [`proof-methods/answers`], [The adapter that offers the crate under the method IRI, with
-    a local RDF form of the request that names a suite for each key and a key table from
-    the keys that its request marks for this method.],
+  table.header[Entry point][Role],
+  [`crates/sparq-zkrdf`], [Issuer, prover and verifier operations, with a request form of
+    its own.],
+  [`proof-methods/answers`], [The adapter that offers the crate under the method IRI.],
 )
 
 Table 14: the two entry points of the prototype.
@@ -1856,16 +1825,10 @@ This section is non-normative.
 == Informative references <sec-zkrdf-refs-informative>
 
 #references((
-  ("BHT-1997", [Brassard, G.; Høyer, P.; Tapp, A. #emph[Quantum Cryptanalysis of Hash and
-    Claw-Free Functions]. ACM SIGACT News 28(2), 1997.
-    https://doi.org/10.1145/261342.261346.]),
   ("CDS94", [Cramer, R.; Damgård, I.; Schoenmakers, B. #emph[Proofs of partial knowledge and
     simplified design of witness hiding protocols]. CRYPTO 1994, LNCS 839, Springer.
     https://doi.org/10.1007/3-540-48658-5_19.]),
-  ("POSEIDON2", [Grassi, L.; Khovratovich, D.; Schofnegger, M. #emph[Poseidon2: A Faster
-    Version of the Poseidon Hash Function]. AFRICACRYPT 2023.
-    https://doi.org/10.1007/978-3-031-37679-5_8.]),
-  ("SHOR-1997", [Shor, P. W. #emph[Polynomial-Time Algorithms for Prime Factorization and
+  ("SHOR", [Shor, P. W. #emph[Polynomial-Time Algorithms for Prime Factorization and
     Discrete Logarithms on a Quantum Computer]. SIAM Journal on Computing 26(5), 1997.
     https://doi.org/10.1137/S0097539795293172.]),
   ("TESSARO-ZHU", [Tessaro, S.; Zhu, C. #emph[Revisiting BBS signatures]. EUROCRYPT 2023,
@@ -1886,4 +1849,8 @@ This section is non-normative.
   ("ZKRDF-SEM", [Braun, C. H.-J.; Käfer, T. #emph[RDF-Based Semantics for Selective
     Disclosure and Zero-Knowledge Proofs on Verifiable Credentials]. ESWC 2025, LNCS 15718,
     Springer, 2025. https://doi.org/10.1007/978-3-031-94575-5_21.]),
+  ("ZKSPARQL-IMPL", [The sparq project. #emph[Implementation Report for SPARQL Query Answers
+    over Verifiable Credentials]. Non-normative report, 2026. Published on this site as
+    `zksparql-implementation-report`.
+    #link("../zksparql-implementation-report/")[../zksparql-implementation-report/]]),
 ))

@@ -1,0 +1,30 @@
+{
+  "@context": "https://w3id.org/sparq/vcq/v1",
+  "type": "QueryRequest",
+  "query": "PREFIX cred: <https://www.w3.org/2018/credentials#>\n… ASK {\n  GRAPH ?licence {\n …",
+  "trustedIssuers": [{
+    "type": "IssuerKeys",
+    "securingMechanism": ["DataIntegrityRdfc"],
+    "issuer": "https://licensing.example/",
+    "verificationMethod": [{
+      "id": "https://licensing.example/keys#2026",
+      "type": "Multikey",
+      "controller": "https://licensing.example/",
+      "publicKeyMultibase": "z6Mk…"
+    }]
+  }],
+  "cryptosuite": ["eddsa-rdfc-2022"],
+  "signatureMode": ["hidden"],
+  "holderBinding": {},
+  "proofMethod": [{
+    "method": "https://method.example/proof/v1",
+    "verificationKey": "uYc9B…",
+    "parameters": { "maxCredentials": 4 }
+  }],
+  "maxPresentationBytes": 2000000,
+  "maxResultSize": 1,
+  "challenge": "u3Jd8…",
+  "domain": "x509_san_dns:venue.example",
+  "validFrom": "2026-12-13T10:00:00Z",
+  "validUntil": "2026-12-13T10:05:00Z"
+}

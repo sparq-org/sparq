@@ -127,10 +127,11 @@
   each credential's signed message and issuer signature.
   The method is parameterised by a configuration, which names the cryptosuite of the input
   credentials, the hash used inside the proof for terms and trees, the in-proof hash of the
-  dataset commitment and the result digest, and the proving backend. Four configurations
+  dataset commitment and the result digest, and the proving backend. Five configurations
   are registered: three over `schnorr-poseidon2-merkle-2026` #cite("ZK-MERKLE-CRYPTOSUITE"),
-  one of them with the Poseidon2 in-proof hash, and one over `ecdsa-rdfc-2019` with P-256
-  keys #cite("VC-DI-ECDSA").
+  one of them with the Poseidon2 in-proof hash, one over `lms-poseidon2-merkle-2026`, whose
+  issuer signature is a stateful hash-based signature, and one over `ecdsa-rdfc-2019` with
+  P-256 keys #cite("VC-DI-ECDSA").
 ]
 
 #sotd()
@@ -138,19 +139,9 @@
 This document describes a research prototype. It has had no external security audit, and it
 carries eight open issues, each marked in the text.
 
-The text was written against the sparq repository at commit
-`93c687c67dbbc9d5c9f6a64a86f6c8fbba986375`, the Noir compiler `nargo 1.0.0-beta.21` and the
-Barretenberg prover `bb 5.0.0-nightly.20260324`, with four later changes that the text
-names: configuration K3, for credentials with an `ecdsa-rdfc-2019` proof and P-256 keys,
-from commit `4ec3a3c5b122` of 14 December 2026; the Poseidon2 dataset commitment of the
-entry point that writes ACIR, the Abstract Circuit Intermediate Representation of
-#cite("NOIR"), directly, at commit `dca91fe4f` of 14 December 2026; the opened scans,
-scans over authenticated portions of a credential, of a change under review at commit
-`966c30a83` of 14 December 2026; and the circuit checks for admitting each credential
-(C4) and distinguishing credentials by issuer and content (C5) of @sec-circ-relation, at
-commit `18700d3bb` of 15 December 2026. @sec-circ-status describes that code, and the sparq project tracks each place where
-it differs from this document as an implementation task. The code exchanges a request and
-a presentation format of its own in place of the documents of #cite("ZKSPARQL-ANSWERS").
+The implementation report #cite("ZKSPARQL-IMPL") names the sparq commits and toolchain
+against which this text was written and describes that code, and the sparq project tracks
+each place where it differs from this document as an implementation task.
 
 = Introduction <sec-circ-intro>
 
@@ -173,9 +164,9 @@ each party establishes it before relying on it (@sec-circ-key).
 Take one credential in hidden mode. The prover supplies its quads, tree salt, signature
 and issuer key as private values, and the circuit recomputes the leaves, the Merkle root
 and the signed message of the cryptosuite and verifies the signature. The request fixes an
-#emph[issuer root], the root of a hash tree with one leaf per authorized triple of issuer,
-verification method and key, and the circuit shows that the credential's triple is a leaf
-of it. Which leaf it is stays private as far as the public inputs leave a choice; a request
+#emph[issuer root], the root of a hash tree whose leaves are #emph[trust leaves], one for
+each authorized triple of issuer, verification method and key, and the circuit shows that
+the trust leaf of the credential's triple is a leaf of it. Which leaf it is stays private as far as the public inputs leave a choice; a request
 with listed keys already publishes every key. For a credential with an `ecdsa-rdfc-2019` proof the
 circuit instead holds the issuer's canonical N-Quads of the credential and of its proof
 configuration, parses the first into quads, and verifies the P-256 signature over the
@@ -207,7 +198,12 @@ named by a #emph[configuration] of four components: the #emph[input suite], whic
 cryptosuite of the credentials, the #emph[hash] that the circuit uses for cells and trees,
 the #emph[in-proof hash] of the dataset commitment and of the result digest, and the
 #emph[backend], which compiles the circuit and runs setup, prover and verifier
-(@sec-circ-config).
+(@sec-circ-config). Table 3 registers five configurations. K1, K2 and K2P take
+credentials under `schnorr-poseidon2-merkle-2026`: K1 with the Noir backend and the
+in-proof hash SHA-256; K2 and K2P with the #emph[direct ACIR backend], which writes Noir's
+circuit format, the Abstract Circuit Intermediate Representation (ACIR), directly, K2 with
+SHA-256 and K2P with Poseidon2-BN254. K3 takes credentials under `ecdsa-rdfc-2019`
+and K4 credentials under `lms-poseidon2-merkle-2026`.
 
 == Terminology <sec-circ-terms>
 
@@ -240,17 +236,15 @@ input dataset of #cite("ZKSPARQL-ANSWERS") is named in words.
   assignment verifies.
 / #dfn[reference string]: Public parameters of a proof system, generated once for all
   circuits up to a size, which the setup reads.
-/ #dfn[knowledge soundness]: The property that an efficient procedure, the extractor,
-  obtains private inputs that satisfy the circuit from every efficient prover that makes
-  the verifier procedure accept with more than a small probability, the soundness error.
-  The extractor exists in the security argument alone.
-/ #dfn[zero knowledge]: The property that an efficient procedure, the simulator, produces
-  proofs for satisfiable public inputs without the private inputs, and that its proofs
-  have the distribution of the prover's (#emph[perfect]), are statistically close to it
-  (#emph[statistical]) or are told apart from it by no efficient observer
-  (#emph[computational]). A proof then tells such an observer nothing about the private
-  inputs beyond what the public inputs imply. This definition and the one before it are
-  informal (Issue 1).
+/ #dfn[knowledge soundness]: KS of #msec("sec-premises") for every efficient prover that
+  makes the verifier procedure accept with more than a small probability, the soundness
+  error, with an efficient extractor and with private inputs that satisfy the circuit as
+  the witness. The extractor exists in the security argument alone.
+/ #dfn[zero knowledge]: ZK of #msec("sec-premises"), perfect, statistical or
+  computational, with an efficient simulator that is given satisfiable public inputs
+  alone. A proof then tells an efficient observer nothing about the private inputs beyond
+  what the public inputs imply. This definition and the one before it are informal
+  (Issue 1).
 / #dfn[catalogue]: A collection of precomputed keys and their SHA-256 digests
   (@sec-circ-key).
 / #dfn[input binding]: The property that, for one verification key, a proof which the
@@ -292,7 +286,8 @@ input dataset of #cite("ZKSPARQL-ANSWERS") is named in words.
   per operator of the compiled query, each with its variables and the row capacity of its
   output table, together with the capacities and the checks of the entry. The operator
   nodes in their fixed order are the #dfn[node order] (#rref("CIRC-20")). A #dfn[scan]
-  matches a pattern against the input dataset. The `plan` that #msec("sec-alg-create")
+  matches a pattern against the input dataset. An opened scan reads an authenticated
+  portion of a credential. The `plan` that #msec("sec-alg-create")
   passes to `Derive` is another value: this method reads whole credentials and defines no
   `Derive`.
 / #dfn[operator gadget]: The constraints, written once in a library, that relate the input
@@ -391,9 +386,13 @@ pairing-friendly elliptic curve.
     from the request digest and the index; #mreq("VCQ-DAT-5") by condition C5 of
     #rref("CIRC-26"), that the credentials differ.],
     [@sec-circ-dataset],
-  [#decl("8c")], [Issuer-policy forms and signature modes], [Trust-list reference and listed
-    keys in hidden and revealed mode; open issuers in revealed mode.], [@sec-circ-suites],
-  [#decl("8d")], [Credential checks], [Holder binding, status, validity, freshness. Trust
+  [#decl("8c")], [Issuer-policy forms and signature modes], [Under K1, K2 and K2P:
+    trust-list reference and listed keys in hidden and revealed mode; open issuers in
+    revealed mode. Under K3: listed keys in hidden and revealed mode (#rref("CIRC-42")).
+    Under K4: listed keys in hidden mode alone (#rref("CIRC-46")).], [@sec-circ-suites],
+  [#decl("8d")], [Credential checks], [Under K1, K2 and K2P: holder binding, status,
+    validity, freshness. Under K3: none (#rref("CIRC-42")). Under K4: freshness alone
+    (#rref("CIRC-46")). Trust
     list and snapshot digest: #rref("CIRC-16"), #rref("CIRC-19").], [@sec-circ-trustenc,
     @sec-circ-checks],
   [#decl("8e")], [Request limits and capacities], [The request limits `bounds`,
@@ -429,11 +428,12 @@ pairing-friendly elliptic curve.
     circuit the request's, private inputs that meet the issuer-signature condition C6 and
     the requested checks C11 can be extracted from the prover of a proof, among them each issuer signature in hidden mode and, under holder
     binding, each holder signature. Under holder binding, in addition, with the random
-    challenge, the binding of the request digest and of the holder message (A2) and the
-    unforgeability of the holder signature scheme `S.Holder`, each holder key of a credential
+    challenge, the binding (A2) of the request digest and of the #emph[holder message],
+    the hash of a domain value and the two halves of the request digest, whose encoding
+    #rref("CIRC-18") gives, and the unforgeability of the holder's signature scheme, each holder key of a credential
     in scope signed after the request was created.],
     [@sec-circ-binding],
-  [#decl("16")], [Capabilities per entry point], [Table 13.], [@sec-circ-status],
+  [#decl("16")], [Capabilities per entry point], [Table 13 and #cite("ZKSPARQL-IMPL").], [@sec-circ-status],
   [#decl("17")], [Soundness and completeness], [Argument from service acceptance, each
     step with its assurance.], [@sec-circ-soundness],
   [#decl("18")], [Limits before expensive work], [#rref("CIRC-31").], [@sec-circ-verify],
@@ -503,10 +503,8 @@ The components have these interfaces.
 A component #strong[MUST] have the following properties, and its row in Table 2
 #strong[MUST] state for each property the assurance (#mreq("VCQ-MTH-6")) and its source.
 
-- Input suite: its signature scheme is unforgeable under chosen-message attack, and so is
-  `S.Holder` where the suite has one: a #dfn[chosen-message forgery], the production of a
-  valid signature on a new message after obtaining signatures on chosen messages, is
-  infeasible. The signed message fixes the quads, the
+- Input suite: its signature scheme is unforgeable under chosen-message attack (EUF-CMA of
+  #msec("sec-premises")), and so is `S.Holder` where the suite has one. The signed message fixes the quads, the
   verification method and the creation time, and the key where the suite's message
   covers it, short of a collision of the suite's hash; where it does not, the trust leaf
   of the authorization condition C7 (#rref("CIRC-26")) binds the key to the verification
@@ -543,9 +541,10 @@ of its eight ASCII bytes, as the domain names of #mrk("MRK-19") do.
     the value `suite` of #mrk("MRK-22") and the coordinates $x$ and $y$ of the key.
     `S.KeyWord` is the term hash of the `xsd:string` literal whose lexical form is the
     Multikey encoding. `S.Holder` is the same Schnorr scheme, with a key in that encoding.
-    `S.Content` is $v_n$ for the content value of #mrk("MRK-35"), the number $n$ followed by
-    the quad hashes $q_1$ to $q_n$ in strictly increasing order, where
-    $v_0 = P(mono("MS26CONT"), n)$ and $v_j = P(v_(j-1), q_j)$ for $j$ from 1 to $n$.
+    For a credential with $k$ quads, whose quad hashes in strictly increasing order are
+    $q_1$ to $q_k$, `S.Content` is $v_k$ for the content value of #mrk("MRK-35"), the number
+    $k$ followed by those quad hashes, where
+    $v_0 = P(mono("MS26CONT"), k)$ and $v_j = P(v_(j-1), q_j)$ for $j$ from 1 to $k$.
     The cells of the parameters and of computed terms take their comparison keys under the
     extended key profile of the member (#mrk("MRK-9")). The circuit uses the key of a leaf
     literal as a value only after the key check of #mrk("MRK-9"), and evaluates a
@@ -553,23 +552,25 @@ of its eight ASCII bytes, as the domain names of #mrk("MRK-19") do.
     #msec("sec-answers") or by a
     case of #rref("CIRC-6"). The legacy timezone reading of #mrk("MRK-11") applies to the
     computation of a leaf alone.],
-    [_Assumed_ (Issue 6), on the hardness of discrete logarithms in Baby Jubjub and on
-    Poseidon2 #cite("POSEIDON2"), with the arguments of the cryptosuite. This Schnorr
+    [_Assumed_ (Issue 6), with the arguments of the cryptosuite, on the premises of
+    #msec("sec-premises"): DL-BJJ for the signature, CR-P2 for the tree and the signed
+    message, CR-SHA256 for the digest of the proof configuration (#mrk("MRK-22")), and RF-P2
+    for the hiding of the quads under a secret, uniformly random tree salt. This Schnorr
     variant and the hiding of its signed message have no published proof (Issues 6 and 7).],
   [Input suite _ECDSA-RDFC_], [`ecdsa-rdfc-2019` with P-256 keys, profile
     `vcq:DataIntegrityRdfc`],
-    [#cite("VC-DI-ECDSA") with RDFC-1.0 #cite("RDF-CANON") and ECDSA over P-256 with
-    SHA-256 #cite("FIPS186-5"), for the canonical configuration $c$ and the canonical
-    document $d$ of @sec-circ-rdfc, which gives `S.Open`. `S.Signed` is the 64 bytes
-    $"SHA-256"(c) || "SHA-256"(d)$. `S.Message` of a signed message of 64 bytes is
+    [#cite("VC-DI-ECDSA") with RDFC-1.0 #cite("RDF-CANON"), for the canonical configuration
+    $c$ and the canonical document $d$ of @sec-circ-rdfc, which gives `S.Open`. `S.Signed` is
+    the 64-byte `signedMessage` of step 4 of #msec("sec-profile-rdfc") for $c$ and $d$, with
+    P-256 and SHA-256. `S.Message` of a signed message of 64 bytes is
     $P(mono("RDFCMSG1"), 64, a_1, a_2, a_3)$, the value of the byte hash of #mrk("MRK-19")
     on those bytes, where $a_1$ and $a_2$ are
     their first two groups of 31 bytes and $a_3$ their last 2 bytes, each read as an unsigned
-    big-endian integer. `S.SigVerify` is ECDSA verification with SHA-256 of a signature
-    $(rho, sigma)$ over `S.Signed`; it accepts $(rho, sigma)$ exactly when it accepts
-    $(rho, N - sigma)$ for the order $N$ of P-256. `S.KeyValid` accepts a point of
-    P-256 other than the point at infinity. `S.KeyBytes` is the 33-byte compressed point of
-    #cite("SEC1"). `S.KeyLeaf` and `S.KeyWord` are both the byte hash of #mrk("MRK-19")
+    big-endian integer. `S.SigVerify` is ECDSA verification #cite("FIPS186-5") over P-256
+    with SHA-256 of a signature $(rho, sigma)$ over `S.Signed`; it accepts $(rho, sigma)$
+    exactly when it accepts $(rho, N - sigma)$ for the order $N$ of P-256. `S.KeyValid`
+    accepts a point of P-256 other than the point at infinity. `S.KeyBytes` is the 33-byte
+    compressed point of #cite("SEC1"). `S.KeyLeaf` and `S.KeyWord` are both the byte hash of #mrk("MRK-19")
     with the domain `RDFCP256` on $x || y$, for the coordinates $x$ and $y$ of the key, 32
     bytes each, most significant byte first. `S.Content` is the last 32 bytes of
     `S.Signed`, $"SHA-256"(d)$. C5 of #rref("CIRC-26") compares it as two words, its first
@@ -581,27 +582,50 @@ of its eight ASCII bytes, as the domain names of #mrk("MRK-19") do.
     no `S.Holder`. The cells of its terms, of
     the parameters and of computed terms take their comparison keys under the extended key
     profile of #cite("ZK-MERKLE-CRYPTOSUITE") (#mrk("MRK-9"), #mrk("MRK-10")).],
-    [Unforgeability: _assumed_ (A2, Issue 6), on the security of ECDSA over P-256. Binding,
+    [Unforgeability: _assumed_ (A2, Issue 6), on DL-P256 (#msec("sec-premises")). Binding,
     _assumed_ (A2, Issue 6): the signed message fixes the quads, the verification method
-    and the creation time under the collision resistance of SHA-256, and the message word
-    fixes the signed message under the collision resistance of $P$, because the three
+    and the creation time under CR-SHA256, and the message word
+    fixes the signed message under CR-P2, because the three
     groups of a 64-byte string are below $r$ and determine it; the same packing applies to
     $x || y$. For one resolved policy, #rref("CIRC-15") hashes the key and verification
     method together in the trust leaf, and C7 requires a membership path for that leaf
     under the resolved policy (#mreq("VCQ-AUT-6")). Hiding: none. The suite has no salt, so a party that holds `S.Signed` tests
     guesses of $c$ and $d$.],
+  [Input suite _HBS-Merkle_], [`lms-poseidon2-merkle-2026`, profile `vcq:MerkleRoot`],
+    [#cite("ZK-MERKLE-CRYPTOSUITE"): the stateful hash-based signature over Poseidon2 of
+    #mrk("MRK-59"); leaves and signed message under Poseidon2 as for Schnorr-Merkle, with
+    the value `suite` of #mrk("MRK-22") for this member. `S.Open`, `S.Signed`, `S.Message`,
+    `S.Content` and the cells are those of Schnorr-Merkle under this member's identifier,
+    key and rules of #mrk("MRK-10") and #mrk("MRK-11"), under which every computation, that
+    of a leaf included, reads timezones as the key check of #mrk("MRK-9") does.
+    `S.SigVerify` is #mrk("MRK-59") on the signature that #mrk("MRK-60") decodes,
+    and `S.KeyValid` the rule of #mrk("MRK-3") for this algorithm. `S.KeyBytes` is the key
+    identifier $I$ and the root $T$, 32 bytes each, most significant byte first.
+    `S.KeyLeaf` is $H(mono("suite"), I, T)$. `S.KeyWord` is the term hash of the
+    `xsd:string` literal whose lexical form is the Multikey encoding. The suite has no
+    `S.Holder` (#rref("CIRC-46")). Signature mode: hidden alone (#rref("CIRC-46")).],
+    [Unforgeability: _assumed_ (A2, Issue 6), on the premise HBP of the cryptosuite
+    (#link("../zk-merkle-cryptosuite/#sec-mrk-pq")[security by member]), with the preimage
+    resistance of $P$ (PRE-P2, #msec("sec-premises")) and its second-preimage resistance as
+    the cryptosuite defines it, both under distinct tweaks, a tweak being the first hash input, which identifies the key, the
+    position and the purpose (#link("../zk-merkle-cryptosuite/#sec-mrk-hbs")[hash-based
+    signature]), and the joint pseudorandomness, against both adversaries, of the
+    derivations of #mrk("MRK-61"), for an issuer that meets every
+    requirement of #mrk("MRK-61"), the generation of its secrets and the one-time use of
+    each leaf under its durable record included (A6). Binding and
+    hiding of the signed message: as for Schnorr-Merkle (Issues 6 and 7).],
   [Hash _Poseidon2 cells_], [#iri("urn:sparq:vcq:noir-query:poseidon2-cells:v1")], [$r$ is the order of the group
     of BN254. $H$ is the restriction of $P$ to two to six inputs, and the cell functions
     are the term functions of the Poseidon2 profile of #cite("ZK-MERKLE-CRYPTOSUITE").],
-    [Collision resistance of $P$ at every number of inputs of A2: _assumed_
-    #cite("POSEIDON2") (Issue 6). Same cell functions as the suite: by definition.],
+    [Collision resistance of $P$ at every number of inputs of A2, CR-P2
+    (#msec("sec-premises")): _assumed_ (Issue 6). Same cell functions as the suite: by definition.],
   [In-proof hash _SHA-256_], [#iri("urn:sparq:vcq:hash:sha-256")], [SHA-256 #cite("FIPS180-4"). `D.Digest`
     of $x$ is the SHA-256 digest of $x$. `D.Commit` of a salt $s$ and message words $m_0$ to
     $m_(n-1)$ is the SHA-256 digest of the concatenation of $t$, $s$ and $m_0$ to
     $m_(n-1)$, where $t$ is the 11 bytes of the ASCII string `NQ/SUITE/V1` followed by 5
     zero bytes.], [Collision resistance of `D.Digest`, and infeasibility of a commitment
-    collision of `D.Commit`: _assumed_ #cite("FIPS180-4") (A2, Issue 6). Hiding of
-    `D.Commit`: _assumed_, with SHA-256 modelled as a random function (Issues 6 and 7).],
+    collision of `D.Commit`: _assumed_, CR-SHA256 (A2, Issue 6). Hiding of
+    `D.Commit`: _assumed_, RF-SHA256 (Issues 6 and 7).],
   [In-proof hash _Poseidon2-BN254_], [#iri("urn:sparq:vcq:hash:poseidon2-bn254")],
     [`D.Digest` of $x$ is the byte hash of #mrk("MRK-19") with the domain `VCQDIGST` on $x$,
     written as a word. `D.Commit` of a salt $s$ and message words $m_0$ to $m_(n-1)$ is the
@@ -618,10 +642,10 @@ of its eight ASCII bytes, as the domain names of #mrk("MRK-19") do.
     `VCQDIGST`, the byte length and the ordered groups of 31 bytes determine the input, so
     two different byte strings give different inputs to $P$.
     Infeasibility of a commitment collision of `D.Commit`, over $s'$ and the message words:
-    _assumed_ #cite("POSEIDON2") (A2, Issue 6), as collision resistance of $P$ for an output of one field
+    _assumed_ (A2, Issue 6), as CR-P2 for an output of one field
     element. Hiding of `D.Commit`:
-    _assumed_, with $P$ modelled as a random function (Issues 6 and 7). `D.Commit` and `D.Digest` have no
-    vector (Issue 2).],
+    _assumed_, RF-P2 on the effective salt (Issues 6 and 7). `D.Commit` and `D.Digest` have no
+    conformance vector of Table 12 (Issue 2).],
   [Backend _Noir_], [#iri("urn:sparq:noir:beta.21:bb:5.0.0-nightly.20260324")], [The release writes Noir
     source #cite("NOIR"), which `nargo 1.0.0-beta.21` compiles to the circuit format ACIR.
     `bb 5.0.0-nightly.20260324` #cite("BARRETENBERG") runs UltraHonk in its zero-knowledge
@@ -655,6 +679,7 @@ column.
   [K2], [Schnorr-Merkle], [Poseidon2 cells], [SHA-256], [ACIR],
   [K3], [ECDSA-RDFC], [Poseidon2 cells], [SHA-256], [Noir],
   [K2P], [Schnorr-Merkle], [Poseidon2 cells], [Poseidon2-BN254], [ACIR],
+  [K4], [HBS-Merkle], [Poseidon2 cells], [SHA-256], [Noir],
 )
 
 Table 3: the registered configurations, each component by its short name in Table 2.
@@ -662,10 +687,11 @@ Table 3: the registered configurations, each component by its short name in Tabl
 #issue(2)[
   The construction of `D.Commit` of `urn:sparq:vcq:hash:poseidon2-bn254` in Table 2 is
   fixed, and a different construction takes a new method IRI (#rref("CIRC-29")).
-  @sec-circ-status describes the implementation of K2P and the public inputs of the code,
-  under which no entry point runs K2P whole. No vector covers `D.Commit` or `D.Digest` of
-  this in-proof hash, so the commitment condition C8 (#rref("CIRC-26")) and the result
-  digest under K2P are _assumed_. The 32 words
+  #cite("ZKSPARQL-IMPL") describes the implementation of K2P and the public inputs of the code,
+  under which no entry point runs K2P whole. No conformance vector of Table 12 covers `D.Commit` or `D.Digest`
+  of this in-proof hash. The result digest under K2P, and the commitment condition C8
+  (#rref("CIRC-26")) beyond the component tests of V12 (@sec-circ-soundness), are
+  _assumed_. The 32 words
   of `D.Digest` of the selected in-proof hash in the public inputs of the host and the
   circuit, and the conformance vector sets R3 and R5 of Table 12 under K2P, among them salts whose integer value is at
   or above $r$, close this issue.
@@ -875,7 +901,7 @@ Where SPARQL permits several results, the result #strong[MUST] meet the followin
 == Issuance profiles, issuer policy, signature modes <sec-circ-suites>
 
 In Table 5, "specified" refers to this document, "implemented" to the sparq repository at
-the commits of the status section, and "vector" to the repository tests, numbered V, of Table 11 (@sec-circ-vectors).
+the commits that #cite("ZKSPARQL-IMPL") names, and "vector" to the repository tests, numbered V, of Table 11 (@sec-circ-vectors).
 #emph[Pending] marks work that was under review at that commit and that neither this
 document nor that code establishes. Policy forms are T (trust-list reference), L (listed
 keys) and O (open issuers); modes are H (hidden) and R (revealed); entry points are the codes
@@ -899,8 +925,12 @@ or the construction that would add support.
       [no], [none], [3],
     [#bid("vcq:MerkleRoot")], [#bid("mldsa44-sha256-merkle-2026")], [no], [—], [—], [—], [no],
       [none], [3],
+    [#bid("vcq:MerkleRoot")], [#bid("lms-poseidon2-merkle-2026")], [yes, K4], [L], [H],
+      [E6], [yes, repository format, from `9e28048d8`], [V16, repository format], [10],
+    [#bid("vcq:MerkleRoot")], [#bid("mldsa44-poseidon2-merkle-2026")], [no], [—], [—], [—],
+      [yes, repository format, from `9e28048d8`], [V16 (shared checks, repository format)], [11],
     [#bid("vcq:DataIntegrityRdfc")], [#bid("ecdsa-rdfc-2019"), P-256], [yes, K3], [L], [H, R],
-      [E2, E4], [yes, repository format, from `4ec3a3c5b122`], [none], [4],
+      [E2, E4], [yes, repository format, from `4ec3a3c5b122`], [V17, repository format], [4],
     [#bid("vcq:DataIntegrityRdfc")], [#bid("ecdsa-rdfc-2019"), P-384], [no], [—], [—], [—],
       [no], [none], [5],
     [#bid("vcq:DataIntegrityRdfc")], [#bid("eddsa-rdfc-2022")], [no], [—], [—], [—], [no],
@@ -923,7 +953,8 @@ Table 5: compatibility with the issuance profiles of #msec("sec-profile-registry
 
 Notes to Table 5:
 
-+ All four credential checks. Table 13 gives the capabilities of each entry point.
++ All four credential checks. #cite("ZKSPARQL-IMPL") gives the capabilities of each entry
+  point of Table 13.
 + Opened scans (@sec-circ-opened): range and path openings of the member's index tree
   authenticate the quads that a scan reads (#mreq("VCQ-DAT-4")). Under this method IRI
   #rref("CIRC-34") refuses the member; the extension needs a method IRI and a registered
@@ -955,11 +986,26 @@ Notes to Table 5:
 + Reserved in #cite("ZKSPARQL-ANSWERS") (#mreq("VCQ-ISS-3")), which defines for these
   profiles neither a conversion to quads nor an issuance link (#mreq("VCQ-ISS-4")). A
   construction needs both, and then an input suite as in note 8.
++ Freshness is the credential check (#rref("CIRC-46")). The issuer
+  key is stateful: each signature uses a one-time key that the issuer records as used
+  (#mrk("MRK-61")).
++ #cite("ZKSPARQL-IMPL") describes how the code pairs the Poseidon2 profile with ML-DSA-44
+  in revealed mode. #cite("ZK-MERKLE-CRYPTOSUITE") registers no such
+  member. A specification needs a key encoding from which Check Revealed Signature Records
+  (#msec("sec-alg-records")) obtains the public key under listed keys.
 
 #rid("CIRC-7")
 The key of every authorization-set entry that the method reads #strong[MUST] pass
 `S.KeyValid`, and its IRIs #strong[MUST] meet the length limit of #mrk("MRK-8"). The entries that enter the issuer root (#rref("CIRC-15")) #strong[MUST]
 number at most 16 and, except under open issuers, at least 1.
+
+#rid("CIRC-46")
+Under K4, `Supports` #strong[MUST] refuse (credential check) a request with
+`holderBinding`, `statusPolicy` or `validityTime`, and #strong[MUST] refuse (other) a
+request whose issuer policy has the trust-list-reference or open-issuers form or whose
+`signatureMode` lacks hidden. `ResultKind` #strong[MUST] return an error for revealed mode
+under K4. Under K4, condition C1 of #rref("CIRC-26") #strong[MUST] require the
+signature-mode word of #rref("CIRC-25") to equal 1.
 
 == Proof method entry <sec-circ-entry>
 
@@ -1087,7 +1133,7 @@ Integers in words are unsigned unless a signed range is stated. Indices start at
 + `lang` is the literal's language identifier, otherwise 0.
 + `scope` is $i + 1$ for a blank node, otherwise 0.
 
-An unbound cell is eight zeros. A term parameter uses scope 0. Policy words use the term hash, which covers the comparison key.
+An unbound cell is eight zeros. A term parameter uses scope 0.
 
 #rid("CIRC-13") A result cell #strong[MUST] use the term parameter encoding with `keyClass` and `key` set to 0. For a public blank-node label consisting of `b` followed by the decimal index $j$, including a graph name from #rref("CIRC-22"), the cell #strong[MUST] have `bound` 1, `kind` 2, `enc` $j + 1$ and all other words zero.
 
@@ -1272,7 +1318,8 @@ Admit Proof Method Entry (#msec("sec-alg-admit")) raises
 
 + If `entry.parameters` names the input suite `ecdsa-rdfc-2019` and the request has a
   credential check, refuse (credential check). If it names that suite and fails
-  #rref("CIRC-42"), refuse (other).
+  #rref("CIRC-42"), refuse (other). If it names `lms-poseidon2-merkle-2026` and the request
+  meets a case of #rref("CIRC-46"), refuse with the reason of that case.
 + If `entry.parameters` fails #rref("CIRC-34") or a rule of #rref("CIRC-9") or
   #rref("CIRC-10") that needs no plan, or names a configuration, a generator release or an opening profile that the implementation
   lacks, refuse (other).
@@ -1298,7 +1345,7 @@ Admit Proof Method Entry (#msec("sec-alg-admit")) raises
 
 `ResultKind` takes the signature mode IRI and determines the result kind for Create and Check Result (R1).
 
-+ Return _exact answer_ for revealed mode, or for hidden mode under a trust-list reference or listed keys.
++ Return _exact answer_ for revealed mode except under K4 (#rref("CIRC-46")), or for hidden mode under a trust-list reference or listed keys.
 + Otherwise return an error. Check Result raises `SIGNATURE_MODE_ERROR`.
 
 == EstablishKey <sec-circ-key>
@@ -1444,11 +1491,14 @@ classified as follows under a Merkle suite.
 
 #issue(3)[
   Under the Merkle suites the circuit leaves the digest of the proof configuration
-  unopened; under `ecdsa-rdfc-2019` it checks the configuration (#rref("CIRC-43")). That it belongs to a
-  configuration with the type, the cryptosuite name and the proof purpose that
-  #cite("ZK-MERKLE-CRYPTOSUITE") requires rests, for the verifier, on assumption A6; the
-  holder's verification (#rref("CIRC-21")) is a duty that the verifier cannot observe. A
-  circuit with a checked configuration (#mrk("MRK-52")) closes this issue.
+  unopened. For the verifier, two things rest on assumption A6: that this digest belongs
+  to a configuration with the type, the cryptosuite name and the proof purpose that
+  #cite("ZK-MERKLE-CRYPTOSUITE") requires, and that the creation time and verification
+  method that the circuit takes as private inputs are those of that configuration. A
+  circuit that checks the configuration as the first means of #mrk("MRK-52") requires,
+  with a test in which a signed configuration of another type, cryptosuite name or proof
+  purpose is refused, closes this issue. Under `ecdsa-rdfc-2019` the circuit already
+  checks the configuration (#rref("CIRC-43")).
 ]
 
 #rid("CIRC-23")
@@ -1574,26 +1624,24 @@ every byte of $d$ or of $c$, the final line feed included.
   of these lines, in their order, and a blank node of slot $i$ has the scope $i + 1$
   (#rref("CIRC-30")).
 - $c$ is a sequence of lines, each the canonical N-Quads form of a triple in the default
-  graph with the subject `_:c14n0`. In this order they are: at most one line with the
-  predicate `http://purl.org/dc/terms/created` and a literal of the datatype
-  `xsd:dateTime`; the line with the predicate `rdf:type` and the object
-  `sec:DataIntegrityProof`; the line with the predicate `sec:cryptosuite` and the object
-  `"ecdsa-rdfc-2019"^^sec:cryptosuiteString`; the line with the predicate
-  `sec:proofPurpose` and the object `sec:assertionMethod`; and the line with the predicate
-  `sec:verificationMethod` and an IRI as object.
+  graph with the subject `_:c14n0`: the lines of the proof configuration of
+  #msec("sec-profile-rdfc") (steps 1 and 3), in this order: at most one line with the predicate
+  `http://purl.org/dc/terms/created` and an `xsd:dateTime` literal; `rdf:type` with
+  `sec:DataIntegrityProof`; `sec:cryptosuite` with
+  `"ecdsa-rdfc-2019"^^sec:cryptosuiteString`; `sec:proofPurpose` with
+  `sec:assertionMethod`; and `sec:verificationMethod` with an IRI.
 - Where $c$ has the line with `http://purl.org/dc/terms/created`, the lexical form of its
-  literal is at most 32 bytes long and is in the lexical space of `xsd:dateTime`, with a
-  date of the proleptic Gregorian calendar, and it ends in a time zone: `Z` or an offset
-  from `-14:00` to `+14:00`.
-- $m$ is the message word of $"SHA-256"(c) || "SHA-256"(d)$.
+  literal is in the lexical space of `xsd:dateTimeStamp` #cite("XMLSCHEMA11-2"), which
+  step 1 of #msec("sec-profile-rdfc") requires of `proof.created`, and is at most 32 bytes
+  long.
+- $m$ is `S.Message` applied to the signed message of Table 2 for $c$ and $d$.
 
 The verification method that $m$ covers is the object of the last line of $c$. The
 creation time that $m$ covers is the exact lexical form of the creation-time line,
 fractional seconds included, and is absent without that line; no check reads it, because
-the entry has no credential checks. The lexical rule is the test that step 1 of
-#msec("sec-profile-rdfc") applies to `proof.created` (the lexical space of
-`xsd:dateTimeStamp`, in which #cite("VC-DATA-INTEGRITY") requires a producer to write it),
-and the circuit hashes the exact signed spelling. The verification method has the capacity of Table 7
+the entry has no credential checks. #cite("VC-DATA-INTEGRITY") requires a producer to
+write `proof.created` in that lexical space, and the circuit hashes the exact signed
+spelling. The verification method has the capacity of Table 7
 under `ecdsa-rdfc-2019`.
 
 #rid("CIRC-44")
@@ -1814,7 +1862,8 @@ evaluation. Here
 $n$ is the number of occupied slots, $m_i$ the message word of slot $i$ and $Q$ the
 query of the request, with the parameters of items 5 and 6 at their positions.
 
-/ C1, statement: The binding word is the fold of all preceding words. The flags of the
+/ C1, statement: The binding word is the fold of all preceding words. Under K4 the
+  signature-mode word is 1 (#rref("CIRC-46")). The flags of the
   policy words are 0 or 1. The listed holder issuers ascend strictly and are followed by
   zeros, their number is the count word, and both are 0 when the flag for `issuer` is 0.
   The words of a check whose flag is 0 are 0.
@@ -1899,26 +1948,28 @@ The following arguments start from what the verifier service accepts. Assurance 
 
 The arguments of this section use these assumptions. Each of A1 to A6 is _assumed_ in the
 sense of #mreq("VCQ-MTH-6") and belongs to the issue that it names. A7 is a policy premise:
-the verifier's own decision, which no analysis of this method can settle.
+the verifier's own decision, which no analysis of this method can settle. Identifiers such
+as CR-SHA256 name shared premises of #msec("sec-premises").
 
-/ A1: The backend has the properties of #rref("CIRC-35"), among them cross-key binding
+/ A1: The backend has the properties of #rref("CIRC-35"), among them KS, ZK and cross-key binding
   across all admitted keys that share its verifier procedure, derived or from a catalogue
-  and under K1, K2, K3 and K2P alike, different keys for different circuits and disjoint
+  and under K1, K2, K3, K2P and K4 alike, different keys for different circuits and disjoint
   keys for different in-proof hashes, and its reference string was generated honestly
   (Issue 1).
-/ A2: SHA-256, BLAKE3 and `D.Digest` are collision resistant, and so is $P$ at every
+/ A2: SHA-256 (CR-SHA256), BLAKE3 and `D.Digest` are collision resistant, and so is $P$ (CR-P2) at every
   number of inputs at which the method or its input suite calls it: as $H$, in the cell
   functions, in the byte hash of #mrk("MRK-19") (among others in `S.Message`, `S.KeyLeaf`
   and `S.KeyWord` under `ecdsa-rdfc-2019` and in `D.Digest` under Poseidon2-BN254), in the
   signed message of the Merkle suite (#mrk("MRK-22")) and in the field construction of
   `D.Commit` under Poseidon2-BN254. Finding a commitment collision of `D.Commit` is
-  infeasible, and the signature scheme of the input suite and, where holder binding is
-  offered, `S.Holder` are unforgeable (Issue 6).
+  infeasible, and the signature scheme of the input suite (DL-BJJ, DL-P256, or under K4 the
+  premise HBP of #cite("ZK-MERKLE-CRYPTOSUITE")) and, where holder binding is
+  offered, `S.Holder` (DL-BJJ) are unforgeable (Issue 6).
 / A3: The generator release named in the entry is conforming (Issues 5 and 8). Assurance per
   condition of the relation: @sec-circ-soundness.
 / A4: The programs that compile circuits, derive keys and verify proofs are those that the
-  backend identifier names and preserve the meaning of the release's output: under K1 and K3
-  the Noir compiler and `bb`, under K2 and K2P `bb` (Issue 6).
+  backend identifier names and preserve the meaning of the release's output: under K1, K3
+  and K4 the Noir compiler and `bb`, under K2 and K2P `bb` (Issue 6).
 / A5: A catalogue from which a key was taken is honest (#rref("CIRC-28"), Issue 6).
 / A6: Under every input suite, an issuer signs only credentials whose `@context` names,
   directly or through another context, only contexts of row 8a of Table 1, and the quads
@@ -1927,6 +1978,7 @@ the verifier's own decision, which no analysis of this method can settle.
   Merkle suite, an issuer signs with a conforming issuing processor of the
   input suite alone (#mrk("MRK-52")), so that every signed message covers a proof
   configuration of the suite's form and the quads of a credential (Issue 3). Under
+  `lms-poseidon2-merkle-2026` that processor meets every requirement of #mrk("MRK-61"). Under
   `ecdsa-rdfc-2019` the circuit checks the form of the configuration and of each line of
   the document (#rref("CIRC-43")), and an issuer signs $c$ and $d$ as RDFC-1.0 with SHA-256
   gives them, with the blank node labels below and lower-case language tags, so that $d$ is
@@ -1956,8 +2008,9 @@ be their statement.
 + `Verify` returned ok, so `B.Verify` accepted the proof for the admitted key and for the
   public inputs of $x$. By knowledge soundness, an assignment that satisfies the circuit
   can be extracted from the prover, except with the soundness error. Assurance: _assumed_
-  (A1). The implementation is _tested_ by conformance runs in which a proof is checked
-  against altered public inputs and rejected (V1, V9).
+  (A1). The implementation is _tested_ under K1 by request conformance runs in which the
+  verifier rejects a presentation with an altered result (V1, V9) or dataset commitment
+  (V1); the tests leave open which check rejects it.
 + Under A3 to A5 the circuit is the one of the request, so by the first property of
   #rref("CIRC-26") the assignment holds private values for which C1 to C11 hold.
   Assurance: below.
@@ -2012,16 +2065,62 @@ establishes, and no premise of this argument rests on it.
 
 The assurance of step 2 is as follows.
 
-- C4, C6, C7, and C8 with the in-proof hash SHA-256: _tested_ on the cases of conformance
-  tests of the gadgets against the host implementation of the cryptosuite and of runs with
-  one altered input (V2, V5, V10). C8 with Poseidon2-BN254: _assumed_ (Issue 2). Under
-  K3, `S.Open` and `S.SigVerify` are _tested_ at commit `4ec3a3c5b122` by conformance
-  tests in the repository's request format, on the cases they contain: a credential of
-  #cite("VC-DI-ECDSA") and its openings with altered, added, omitted and reordered lines
-  and altered signatures, keys and messages, and proofs in both modes
-  (`crates/sparq-zk-query/src/ecdsa_tests.rs`, `crates/sparq-zk-query/tests/proofs.rs`,
-  `zk/noir-query/core/src/rdfc.nr`, `zk/noir-query/core/src/ecdsa.nr`); none is a vector of
-  Table 12.
+- Under K1, C4, C6, C7 and C8: _tested_ for `schnorr-poseidon2-merkle-2026` with the
+  Noir backend and the in-proof hash SHA-256, on the cases the tests contain. V10 executes
+  the suite-opening fixture program of the generator in hidden mode on an honest
+  assignment with a fixed request digest. The program opens the signed quads, checks
+  membership of the key in a set of keys and checks the suite dataset commitment; it
+  omits the verified-issuer triple. V10 refuses one altered field of the issuer proof
+  (signature values and points,
+  tree salt, issuer index, leaf salts, siblings of the issuer path, configuration digest
+  and key), an altered signed quad, altered padding and an altered quad count
+  (conformance tests on circuit inputs); with its circuits of the four credential checks
+  and the admission gadgets of K1 it exercises C4 and C6. `S.KeyValid` under K1 beyond
+  these cases, the refusal of the neutral point and of a curve point outside the
+  prime-order subgroup (#mrk("MRK-3")) included, is _assumed_ (Issue 6). For C7, a revealed-mode control
+  of V10 replaces the issuer root by that of a set with another key and recomputes the
+  binding word while keeping the signed opening, and the generated program refuses it at
+  the authorization check. For C8 the gadget tests
+  `suite_dataset_empty_vector_matches_the_host` and `suite_dataset_commitment_is_bound`
+  in `zk/noir-query/core/src/ops_core_statement.nr` call the commitment gadget of K1 on an
+  empty sequence of message words with a zero salt, which accepts the host's commitment
+  and refuses an all-zero commitment. In a request conformance run, the verifier rejects
+  a presentation of V1 whose dataset commitment has been changed. V2 derives the issuer
+  and snapshot roots and the time words from a request on the host. V1 and V5 create and
+  verify proofs in the repository's request format on honest inputs, V1 with listed keys
+  and V5 under a trust-list reference and under open issuers; V5 also refuses to prove
+  with listed keys and with a trust list that omit one of the two issuers. These tests
+  give no evidence under K2, K3, K2P or K4. Under those configurations `S.KeyValid` and
+  `S.Open` of C4, and C6, C7 and C8, have the coverage that this bullet and those below
+  state and are otherwise _assumed_ (Issue 6). C8
+  with Poseidon2-BN254 is _tested_ by component tests of V12 on the following cases and is
+  otherwise _assumed_ (Issue 2). In `crates/sparq-zk-acir/src/crypto.rs`, the gadget
+  conformance test `poseidon2_commitment_matches_the_host_for_every_active_prefix` accepts the host's
+  commitment for zero to four active message words under the salt `[0xa5; 32]`, whose
+  integer value is above $r$, and refuses the SHA-256 commitment of the same words and a
+  commitment with one bit changed, and `poseidon2_commitment_rejects_the_noncanonical_encoding`
+  refuses a commitment encoded with the modulus added. The direct ACIR backend's
+  #dfn[emitter] writes the constraints and checks them as it generates the witness. In
+  `poseidon2_commitment_is_a_separate_configuration` the emitter refuses at the commitment
+  constraints the public inputs of the SHA-256 configuration and a changed salt. In the
+  request conformance test `poseidon2_commitment_round_trip_through_the_request` the
+  verifier accepts the honest presentation and rejects one whose commitment is replaced by
+  the SHA-256 commitment. Under K3, `S.Open` and `S.SigVerify` are
+  _tested_ at commit `4ec3a3c5b122` on the cases the tests contain, none a vector of Table
+  12. Conformance tests on circuit inputs execute the generated program on an assignment
+  for a credential of #cite("VC-DI-ECDSA") with the fixed request digest `[7; 32]` and
+  refuse an altered document token, signature, key, signed document or configuration,
+  swapped quads, an omitted quad and a quad count above the limit of the generated
+  program (`crates/sparq-zk-query/src/ecdsa_tests.rs`, V17). Gadget conformance tests of the
+  parser refuse an added, omitted or reordered line and an altered term
+  (`zk/noir-query/core/src/rdfc.nr`), and those of the signature gadget an invalid
+  signature and a disclosure with a substituted key or message
+  (`zk/noir-query/core/src/ecdsa.nr`). A
+  request conformance run constructs a request, signs its own credentials, and creates
+  and verifies proofs in both modes (`crates/sparq-zk-query/tests/proofs.rs`, V17). Its
+  first credential carries the creation time `2024-02-29T24:00:00`, without the time zone
+  that #rref("CIRC-43") requires, so that run exercises the query and signature operations
+  that K3 shares and gives no evidence for `S.Open` under K3 (Issue 6).
 - Under K1, K2 and K3 the circuit tests cover the ban on `vcq:verifiedIssuer` and the
   requirement for at least one `cred:credentialSubject` on the root. These conditions are
   _tested_ at commit `18700d3bb` by conformance tests on circuit inputs, each on a witness
@@ -2033,10 +2132,16 @@ The assurance of step 2 is as follows.
   (`rdfc_admission_in_generated_program` in `crates/sparq-zk-query/src/ecdsa_tests.rs`),
   and a gadget test in `zk/noir-query/core/src/ecdsa.nr` covers the subject condition.
   Under K1 the gadget test `input_named_graph_refused` exercises the graph assertion on a
-  witness whose quads all lie in a named graph, which therefore also has no credential root.
-  Under K1, K2 and K3 the default-graph restriction, under K3 a condition of `S.Open`
-  (#rref("CIRC-43")), and the requirement for exactly one issuer value, an IRI, remain
-  _assumed_. Under K2P every C4 admission condition remains _assumed_ (Issue 6).
+  witness whose quads all lie in a named graph, with the refusal of that assertion expected.
+  Under K3 the gadget conformance test `missing_root` in `zk/noir-query/core/src/ecdsa.nr`,
+  present from commit `4ec3a3c5b122`, calls the authorization gadget with no active row and
+  expects the refusal of the credential root check, so the root count, exactly one node of
+  type `cred:VerifiableCredential` in each occupied slot, is _tested_ for that empty input.
+  The root count remains _assumed_ (Issue 6) under K1 and K2 and for every other input
+  under K3. Under all three configurations the default-graph restriction and the
+  requirement for exactly one issuer value, an IRI, also remain _assumed_ (Issue 6). Under
+  K3 the graph restriction is part of `S.Open` (#rref("CIRC-43")). Under K2P every C4 admission
+  condition remains _assumed_ (Issue 6).
 - C5, with `S.Content` of Table 2: _tested_ at commit `18700d3bb` by conformance tests on
   circuit inputs, in both modes under K1, K2 and K3, on two credentials of one issuer with
   equal content and different tree salts or creation times, with an expected refusal, and
@@ -2049,21 +2154,104 @@ The assurance of step 2 is as follows.
   generated program (`rdfc_admission_in_generated_program`). With the Poseidon2 dataset
   commitment of the direct ACIR entry point,
   `poseidon2_commitment_keeps_credential_distinctness` checks the refused case and an
-  accepted case in hidden mode alone. The differential test
+  accepted case in hidden mode alone; under K2P in revealed mode, C5 rests on the
+  distinctness constraints that the emitter shares with K2 and is _assumed_ (Issue 6). The differential test
   `noir_digest_matches_the_host_digest` in `crates/sparq-zk-query/src/credential_content.rs`
   compares the Noir and host digest functions on two synthetic rows and checks that Noir
   ignores a third row beyond the count.
-- C9 and C10: the operator relations are _proved_ for a model, with the scope below. The
-  generated circuits are _tested_ under K1 differentially against the sparq query engine
-  on a corpus of queries that covers a part of the fragment (V9, V11), under K2 on the
-  narrower cases of V12, and by runs with an altered table or result. Such a run shows that the
-  altered values fail and leaves open whether other values satisfy the circuit.
-- The public-input layout and the binding word of C1: _tested_ by V8, a known-answer test
-  that compares them with values that the host implementation computes, over the words
-  that the code has before item 10, which lack the digest words of item 7. C11: _tested_
-  on the cases of V10, which executes the circuits of the four checks on honest
-  assignments and on assignments with one altered value, without proofs. The other
-  conditions of C1, and C2 and C3: _assumed_ (Issue 6).
+- Under K4 the repository tests at commit `9e28048d8` (V16) are separate experiments.
+  The circuit conformance tests build a
+  plan and an assignment with the fixed request digest `[7; 32]`, without a request, and
+  execute the generated program. The programs of six queries under `solid` are executed on
+  honest assignments and with an altered result, each altered result refused. In a
+  separate test an altered randomiser, the signature component `C` of #mrk("MRK-59"), fails
+  the signature assertion of an `ASK {}` program. The assignments of both experiments also
+  carry the repository's holder check, which takes the secret whose Poseidon2 hash is the
+  holder key and which #rref("CIRC-46") excludes from K4 (#cite("ZKSPARQL-IMPL")). The
+  differential test compares the Noir verifier of #mrk("MRK-59") with the native signer
+  through a shared fixture. Among the conformance tests of the Noir verifier, whose inputs
+  are keys, signatures and message words, the positive test `suite_vectors_verify` accepts
+  the signer's signatures at leaf indices 0 and 3 of one key, and six negative tests refuse
+  an altered message, chain value, randomiser, path value, leaf index and key identifier. The request conformance tests
+  are two proof tests skipped by default, `pq_hash_based_request_round_trip` under K4 and
+  `pq_ml_dsa_request_round_trip` under the unregistered member
+  `mldsa44-poseidon2-merkle-2026`. Under K4 one proof of an ASK query over one credential
+  with listed keys and no credential check is created and verified. The verifier rejects
+  the original proof after the test increments the listed entry's `S.KeyLeaf` value and
+  puts the revised request digest in the presentation. Within these inputs C6 is
+  _tested_ under K4. The membership path of C7 is _tested_ under K4 on the honest
+  assignments, and with a reversed path direction under `mldsa44-poseidon2-merkle-2026`
+  (Table 5, note 11), whose circuit shares these constraints. The admission
+  conditions of C4 and condition C5 under K4, which use the constraints of K1, remain
+  _assumed_ (Issue 6).
+- C9 and C10: the operator relations are _proved_ for a model, with the scope below.
+  Under K1, V11 tests the operators of C10 differentially: it executes the operator
+  programs of the generator, which omit the authenticated opening and the verified-issuer
+  triples of C9, for the passing cases of a corpus of queries that covers a part of the
+  fragment, on assignments built without a request, compares the host evaluation with
+  the sparq query engine, and refuses an altered table, result or request digest. V9
+  creates and verifies proofs for its own authenticated cases, compares the host
+  evaluation with the engine except for its `slice` case, and rejects a presentation with
+  an altered result. For C9 under K1, the V10 test
+  `canonical_default_and_issuer_graphs_match_the_engine_and_bind_proof_inputs` executes
+  generated programs over one credential for queries over the default graph, the
+  credential graph and the issuer graph, compares the host evaluation with the engine,
+  and refuses an altered result in every case. In four queries that scan the issuer graph
+  it also refuses a credential graph name derived from another request digest. Under K2, V12 runs conformance tests
+  against fixed expected answers on narrower cases. Under K3, the conformance test on
+  circuit inputs `w3c_rdfc_opening_and_query_controls` (V17) executes the generated program
+  of a pattern over the default graph, `ASK { <did:example:abcdefgh>
+  <https://www.w3.org/ns/credentials/examples#alumniOf> ?school }`, on the credential of
+  #cite("VC-DI-ECDSA"), whose host evaluation gives `true`, and refuses a changed answer at
+  the ASK result check and a changed cell of the first table at the scan; the request
+  conformance test `ecdsa_prepared_shape_and_signed_lexical_forms` (V17) creates in each
+  mode a proof of an ASK query over two credentials that the test signs, which the verifier
+  accepts with the answer `true`; the creation time of the first lacks a time zone, so
+  this input lies outside #rref("CIRC-43"). For K2P, with the Poseidon2 dataset commitment of the
+  direct ACIR entry point, the conformance test on circuit inputs
+  `poseidon2_commitment_is_a_separate_configuration` (V12) runs the emitter in hidden mode
+  for `ASK {}` over one credential and for a SELECT join of two patterns over two
+  credentials: it accepts the honest input, refuses a first table with one row removed, or
+  added where it is empty, at a constraint that the test does not identify, and refuses at
+  the answer constraints a changed result with the public inputs rebuilt. Each negative test
+  establishes rejection of that input alone. C9 and C10 beyond these cases, and under K4 C10
+  beyond the altered results of V16, remain _assumed_ (Issue 6).
+- C1, over the words that the code has before item 10, which lack the digest words of item
+  7 (V8): _tested_ on the host by `tests/statement.rs`, which checks the reconstruction of
+  these words from the plan, the order of the policy words and a change of the binding word
+  with the request digest or the policy. Separately, the Noir conformance test
+  `authenticated_ask_vector_matches_the_host` folds one fixed ASK prefix, whose request
+  digest and commitment are both zero, to a fixed field element, and two tests beside it
+  refuse a changed issuer root and a changed quad limit. That fold is a gadget of the
+  generated programs of K1, K3 and K4. C1 beyond these cases, and under K2
+  and K2P, whose emitter has its own statement constraints, is _assumed_ (Issue 6), and
+  so are C2 and C3.
+- C11 under K1: _tested_ on the cases of V10, in gadget conformance tests of the four
+  checks and in conformance tests on circuit inputs that run the generated K1 program on
+  honest inputs and on controls that alter one check at a time, among them replacement
+  holder evidence and inputs regenerated for changed time thresholds, without proofs.
+  The accepting input of that program writes the holder key as a literal of the datatype
+  `xsd:string`, not `sec:multibase` (#rref("CIRC-18")), and gives its one-bit status list
+  the depth 32, where #rref("CIRC-19") gives the depth 0. C11 under K1 beyond these cases,
+  the holder key datatype and the depth of a status path included, is _assumed_ (Issue 6).
+  Under K2, V12 contains conformance tests on K2 circuit inputs in the repository's
+  format, whose constraints the emitter checks during witness generation.
+  `holder_status_and_time_are_bound_to_one_credential` compiles `ASK {}` over one
+  credential with the four checks of the catalogue example `target-insurance-1a`, accepts
+  the honest input and refuses a changed status path, status root and holder signature;
+  its control with an older creation time is refused in the emitter's section that holds
+  both the validity and the freshness comparison. As under K1, its accepting input writes
+  the holder key as an `xsd:string` literal and gives its one-bit status list the depth 32.
+  `validity_profile_refuses_open_intervals_but_preserves_policy_errors` enables validity
+  alone and refuses five credentials at the validity constraints. The emitter checks each
+  slot before it selects the commitment construction, so K2P shares these constraints,
+  which the tests run with SHA-256 alone. C11 under K2 beyond these cases, freshness, the
+  holder key datatype and the depth of a status path included, under K2P, which rests on that sharing, and under K4 for freshness on the
+  creation time of the hash-based opening: _assumed_ (Issue 6). Under K3 the method offers
+  no check (#rref("CIRC-42")), so every check flag of an accepted statement is 0 and C11
+  asks nothing. Under K4 the holder, status and validity flags of an accepted statement are
+  0 (#rref("CIRC-46")), and the freshness flag is 1 exactly when the request carries
+  `earliestCreated`. These consequences rest on the derivation, _assumed_ (Issue 6).
 - The two further blocks of item 10, the digest words of item 7 and the agreement of a
   release with #rref("CIRC-37"): _assumed_ (Issue 6); they are new in this draft.
 
@@ -2171,23 +2359,51 @@ Assurance: the derivation is _assumed_ (Issue 6), under A1, A3 and A4, and, wher
 components took the key from a catalogue, A5 and A2 for BLAKE3 and SHA-256 (Issues 1, 5
 and 6). Completion of the backend runs is the availability premise of #mreq("VCQ-STM-2"),
 which the derivation takes as given.
-The repository tests exercise completeness on the following inputs, in the repository's
-own request format and not with the vectors of Table 12. Under K1, V11 executes the
-circuits of the passing cases of the query corpus on their assignments and compares the
-results with the sparq query engine (differential tests, without proofs), and V1, V4 and
-V5 generate and verify proofs for a subset (conformance runs). Under K2, V12 executes
-circuits on the narrower inputs of its cases and generates and verifies proofs for a few
-of them.
+The following tests exercise individual steps of the completeness argument, none of them
+a vector of Table 12. Under K1, V11 executes the operator programs of the passing cases of
+the query corpus on assignments built without a request and compares the host evaluation
+with the sparq query engine (differential tests of the operators of C10, without proofs).
+V9 creates and verifies proofs for its own authenticated cases in the repository's request
+format. V1, V4 and V5 are separate request conformance runs on queries of their own: V1
+in hidden mode with listed keys, V4 in revealed mode, and V5 under a trust-list reference
+and under open issuers. Under K2, V12 executes circuits on the narrower inputs of its cases
+and generates and verifies proofs for a few of them in the repository's request format,
+against fixed expected answers. For K2P, with the Poseidon2 dataset commitment of the
+direct ACIR entry point, V12 executes the emitter in hidden mode on the honest inputs of
+two queries (conformance tests on circuit inputs) and creates and
+verifies one proof of `ASK {}` in the repository's request format. Under K3, V17 executes
+the generated program of one ASK query on an honest assignment and, separately, creates
+and verifies proofs of another ASK query in both modes in the repository's request format
+over a credential whose creation time lacks a time zone; that exchange exercises the query
+and signature operations that K3 shares and, being outside the inputs that
+#rref("CIRC-44") admits, is no evidence of completeness under K3.
+Under K4, V16 executes the generated programs of six queries on assignments built without
+a request (conformance tests on circuit inputs); these assignments also carry the
+repository's holder check, which K4 excludes, so these executions exercise the circuit
+components that the programs share with K4. The request conformance test of V16 generates
+and verifies one proof of an ASK query without credential checks, a combination that K4
+permits. The credentials of the request conformance runs of V1, V4, V5 and V9, of those
+of V12 through its helper `round_trip` and of
+`poseidon2_commitment_round_trip_through_the_request`, and of
+`pq_hash_based_request_round_trip` of V16 are signed over a proof configuration of two quads, a `sec:verificationMethod` quad and a `sec:cryptosuite` quad
+whose object is a simple literal, in V12 with an IRI as subject, which #mrk("MRK-29") and
+#mrk("MRK-30") refuse. Build Input Dataset does not admit them, so these runs exercise the
+query, signature, membership, commitment and request checks and are no evidence of
+completeness for credentials that it admits (Issue 6).
 
 #issue(6)[
-  The following arguments and assumptions remain to be established: the derivations of soundness,
+  The following arguments and assumptions remain to be established, with shared premises named by
+  their identifiers in #msec("sec-premises"): the derivations of soundness,
   completeness and binding, which are arguments in prose; the unforgeability of the
-  suite's Schnorr variant, also as `S.Holder`, and of ECDSA over P-256 under K3; the
-  collision resistance of the Poseidon2 instance, of BLAKE3 over canonical plan bytes and
-  of SHA-256 over the inputs of Table 2, Table 8 and `EstablishKey`, and the infeasibility
-  of a commitment collision of `D.Commit` under SHA-256 over the effective salt and the
+  suite's Schnorr variant, also as `S.Holder` (DL-BJJ), of ECDSA over P-256 under K3
+  (DL-P256), and of the hash-based signature under K4 (premise HBP of
+  #cite("ZK-MERKLE-CRYPTOSUITE")) for an issuer that meets every requirement of
+  #mrk("MRK-61"); the
+  collision resistance of the Poseidon2 instance (CR-P2), of BLAKE3 over canonical plan bytes and
+  of SHA-256 over the inputs of Table 2, Table 8 and `EstablishKey` (CR-SHA256), and the infeasibility
+  of a commitment collision of `D.Commit` under SHA-256 (CR-SHA256) over the effective salt and the
   ordered message words; the hiding of the Merkle suite's signed message under a secret
-  tree salt, and of `D.Commit` under SHA-256 and under Poseidon2-BN254 for a secret,
+  tree salt (RF-P2), and of `D.Commit` under SHA-256 (RF-SHA256) and under Poseidon2-BN254 (RF-P2) for a secret,
   uniformly random, once-used salt, the latter on the distribution of the salt after
   reduction modulo $r$; A4 and
   A5; the premise of A6 on contexts and conversion under every input suite, its issuer
@@ -2195,14 +2411,22 @@ of them.
   suite, on which the identification of credentials by `S.Content` in C5 rests; the scope
   of A6 at step 13, over every signer under every key that the holder supplies, open
   issuers included, independently of the issuer decision; C2, C3 and
-  the conditions of C1 beyond the layout and the binding word; the admission conditions of
-  C4 that the tests of @sec-circ-soundness leave open, namely, beyond the single credential
-  root, exactly one value of `cred:issuer`, which is an IRI, and the default graph alone
-  under K1, K2 and K3, and under K2P every admission condition, the single credential root
-  included; and the two further blocks of item
+  condition C1 beyond the cases that @sec-circ-soundness states; the admission conditions of
+  C4 that the tests of @sec-circ-soundness leave open, namely, under K1, K2 and K3, the
+  single credential root beyond the empty input under K3, exactly one value of
+  `cred:issuer`, which is an IRI, and the default graph alone, and under K2P every
+  admission condition, the single credential root included; under K4 the admission conditions of C4, condition C5 and condition C11 for
+  freshness on the creation time of the hash-based opening; under K1 and K2 condition C11 beyond
+  the cases that @sec-circ-soundness states, and under K2P condition C11 and, in revealed
+  mode, condition C5; under K1 `S.KeyValid` beyond the cases that @sec-circ-soundness
+  states; under K2, K3, K2P
+  and K4, `S.KeyValid` and `S.Open` of C4 and conditions C6, C7 and C8 beyond the coverage
+  that @sec-circ-soundness states for each; conditions C9 and C10 beyond the cases that
+  @sec-circ-soundness states; and the two further blocks of item
   10, the digest words of item 7 and the agreement of a release with #rref("CIRC-37"),
   which are new in this draft.
-  Proofs of the derivations, a published analysis of the Schnorr variant and of Poseidon2,
+  Proofs of the derivations, a published analysis of the Schnorr variant, of the
+  hash-based signature with $P$ and of Poseidon2,
   a justification of each reduction to a collision assumption that names the primitive
   assumptions on which it still depends, a hiding argument for the signed message and for
   each construction of `D.Commit`, a reduction for ECDSA over P-256 that the configuration
@@ -2212,17 +2436,60 @@ of them.
   and tests of these conditions close this issue. A holder that supplies its own key can
   sign any quads, so the scope of A6 at step 13 closes only with evidence available by
   step 13 for the configuration (with Issue 3), the conversion and the label assignment of
-  each credential, among them a check of two isomorphic inputs that differ only in blank
-  node labels: a canonical control, whose labels RDFC-1.0 assigns, with an expected
-  acceptance, and a relabelled input with an expected refusal. For each remaining admission condition of
-  C4 beyond the single credential root, show that the circuit enforces it. Include a
+  each credential. Among them, from a canonical graph with one blank node, are a control
+  signed with the label `_:c14n0` that RDFC-1.0 assigns, with an expected acceptance, and a
+  separately signed representation that carries the label `_:c14n7` in its quads or
+  document bytes after canonicalization, with its order, hashes and signature recomputed,
+  with an expected refusal, the evidence available by step 13 distinguishing the two. For each remaining admission condition of
+  C4 other than the root count, show that the circuit enforces it. Include a
   negative test that retains a single credential root and violates that condition alone.
   Under K1 and K3, for the default graph, that test signs a document that keeps the root,
   the issuer and the subject in the default graph and places one unrelated triple in a
   named graph, and checks its rejection, under K3 in both modes, against the acceptance of
-  a control with every triple in the default graph. Under K2P, show that the circuit enforces every admission condition of C4: for the
+  a control with every triple in the default graph. For the root count under K1, K2 and
+  K3, compare a signed control with a single root against a nonempty graph without a node
+  of type `cred:VerifiableCredential` and against a graph with two such nodes, each with its
+  own issuer and subject, and require refusal at the root check in both modes. Under K2P, show that the circuit enforces every admission condition of C4: for the
   single credential root, with a case of zero roots and a case of two roots, and for each
-  other condition, with a negative test that retains a single root.
+  other condition, with a negative test that retains a single root. Under K4, show the
+  same for every admission condition of C4 and for C5. For C11 under K4, add a circuit test
+  with listed keys, hidden mode and freshness alone, over a fixed signed creation time,
+  that accepts when `earliestCreated` equals that time and refuses at the freshness comparison
+  when `earliestCreated` advances by one millisecond, with the request-dependent inputs
+  recomputed for each case. For C11 under K2 and K2P, run the direct emitter under each
+  in-proof hash on an accepting control and on controls that each fail one check alone;
+  for freshness alone, keep validity satisfied, move `earliestCreated` past the signed
+  creation time with the public inputs recomputed, and require refusal at the freshness
+  comparison. For C11 under K1 and K2, compare separately signed holder key literals of one
+  spelling with the datatypes `xsd:string` and `sec:multibase`, accepting the second
+  alone; for a one-bit status list, check the digest against the construction with depth
+  0 and, with that digest fixed, accept all-zero siblings and refuse a changed padding
+  word. For `S.Open` under K3, sign the two credentials of V17's request run again with a
+  creation time that has a time zone, require acceptance in both modes, and keep the
+  original pair as the refusal control. For C5 under K2P, repeat the refused and the accepted pair in revealed mode.
+  For `S.KeyValid` under K1, add gadget conformance tests that accept a valid issuer key
+  and refuse the neutral point and a curve point outside the prime-order subgroup, each at
+  its own assertion. For completeness, sign the credentials of the request conformance runs of V1, V4, V5
+  and V9, of those of V12 through `round_trip` and of
+  `poseidon2_commitment_round_trip_through_the_request`, and of
+  `pq_hash_based_request_round_trip` of V16 again over a configuration that meets #mrk("MRK-29") and #mrk("MRK-30"), require
+  `verified` true from #mrk("MRK-44") and admission by Build Input Dataset before proving,
+  and keep the original credentials as refusal controls at holder admission.
+
+  Holder binding under K4 is refused (#rref("CIRC-46")). Admitting it in a later release
+  needs an amendment of #mreq("VCQ-CHK-3") in #cite("ZKSPARQL-ANSWERS") that admits, for
+  each distinct holder key in scope, method-declared evidence of knowledge of one preimage
+  of that key in a proof bound to the whole request, with the secret input and the witness
+  of Create Answer Presentation, the confidentiality of that evidence under
+  #mreq("VCQ-MOD-1"), including the ability to answer later requests that a prover given
+  the secret keeps, and its error bound. This method would then need a key encoding that
+  identifies such a key under `sec:Multikey`; an extraction premise of the backend for a
+  prover that has seen simulated proofs, stated with freshness of the verification key
+  and the public inputs and with the extraction error, and concluding only about the
+  producer of the first proof for a fresh request; a premise that the holder draws the
+  secret uniformly from the nonzero field elements and keeps it private; and a K4 control
+  pair of holder key literals with one spelling and separately signed datatypes, of which
+  `sec:multibase` alone is accepted.
 ]
 
 == Binding, freshness and possession <sec-circ-binding>
@@ -2246,7 +2513,7 @@ The proof binds the in-proof hash (#mreq("VCQ-HASH-2")) in two ways. The public 
 carry the commitment in item 2, and `Verify` computes the digest words of item 7 with the
 `D.Digest` of the effective in-proof hash, so the words that the proof is checked against
 are those of that hash, and input binding holds the proof to them (A1, Issue 1). That the
-commitment was computed with the entry's `D.Commit` follows from both steps of the
+commitment was computed with the entry's `D.Commit` follows from steps 1 and 2 of the
 soundness argument (@sec-circ-soundness). By step 1 an assignment that satisfies the
 circuit of the admitted key is extracted, and cross-key binding keeps a proof made for the
 key of another configuration from passing under it; no configuration with another in-proof
@@ -2289,10 +2556,11 @@ SHA-256 that identify the plan and the key. Assurance: _assumed_ (A1, A3 to A5; 
 
 Table 8: the binding argument per field of the statement. Assurance: _assumed_ (Issue 6).
 
-With `holderBinding` the circuit verifies, for every distinct key of a credential in
-scope, a signature of `S.Holder` over the holder message, a function of the whole request
+Holder binding is offered under K1, K2 and K2P, and K3 and K4 refuse it
+(#rref("CIRC-42"), #rref("CIRC-46")). With `holderBinding` the circuit verifies, for every
+distinct key of a credential in scope, a signature of `S.Holder` over the holder message, a function of the whole request
 digest. Acceptance entails access to each such signature, and in hidden mode to each issuer
-signature of C6, by both steps of the soundness argument (@sec-circ-soundness): by step 1
+signature of C6, by steps 1 and 2 of the soundness argument (@sec-circ-soundness): by step 1
 the extractor obtains from the prover an assignment that satisfies the circuit of the
 admitted key, and by step 2, under A3, A4 and, for a key from a catalogue, A5, that circuit
 is the request's, so the private values of the assignment meet C6 and C11 and contain
@@ -2311,16 +2579,18 @@ inputs for the statement can be extracted from it.
 
 == Security by configuration <sec-circ-pq>
 
-Tables 9 and 10 use the adversaries of #msec("sec-adversaries"). In the column heads of Table 9, C and Q denote the classical and the quantum adversary, and in its rows “ZK” denotes zero knowledge. The quantum adversary has a large fault-tolerant quantum computer and can keep today's transcripts for later analysis. Every assessment is _assumed_ (Issues 1, 6 and 7, also Issue 2 for K2P). _Holds_ is conditional on the named premises. _No guarantee_ marks a property whose classical argument loses a premise against the cited algorithm, where no analysis of the pinned variant says more. _Fails_ marks a property that the indicated information or attack defeats.
+Tables 9 and 10 use the adversaries of #msec("sec-adversaries") and cite shared premises,
+such as CR-SHA256, by their identifiers in #msec("sec-premises"), which gives the generic classical
+and quantum bound of each; B, D, H and S are the components of Table 2. In the column heads of Table 9, C and Q denote the classical and the quantum adversary, and in its rows “ZK” denotes zero knowledge. Every assessment is _assumed_ (Issues 1, 6 and 7, also Issue 2 for K2P). _Holds_ is conditional on the named premises. _No guarantee_ marks a property whose classical argument loses a premise against the cited algorithm, where no analysis of the pinned variant says more. _Fails_ marks a property that the indicated information or attack defeats.
 
 The following arguments supply the reasons in the tables.
 
-- *Shor.* Shor's algorithm #cite("SHOR") solves the discrete logarithm problem of recovering a secret scalar from its public curve point. This defeats the binding premise of KZG on BN254 #cite("KZG") and permits recovery of signing keys from public keys. The loss of proof soundness affects holder binding even when the holder key stays private.
-- *Hashes.* Generic collision search #cite("BHT") reduces the classical collision security of a 256-bit digest from about 128 bits to about 85 against a quantum adversary. For a field element below $r$ the corresponding estimates are about 127 and 84 bits. They describe generic attacks. Algebraic analysis of Poseidon2 #cite("POSEIDON2") is less mature than that of SHA-256. The quantum hash cells assume resistance at the reduced margin.
-- *Salt.* Model the commitment hash as a random function. Hiding relies on an independent, secret, once-used salt. SHA-256 uses all 256 bits. K2P uses the residue with the min-entropy of Table 2. Grover's algorithm #cite("GROVER") gives a generic 128-bit search estimate for a uniform, independently testable 256-bit salt. The hiding argument for the concrete constructions remains open (Issues 6 and 7).
-- *Proof privacy.* In hidden mode the property concerns the quads, keys, signatures and salts left undetermined by the public inputs. For stored proofs the argument against later quantum analysis requires at least statistical zero knowledge. In revealed mode Merkle quads also rely on hiding of the signed message with a secret tree salt, subject to quantum salt search.
+- *Shor.* Shor's algorithm #cite("SHOR") recovers the secret scalar from a public Schnorr or P-256 key, defeating DL-BJJ and DL-P256. On BN254 it defeats the KZG #cite("KZG") binding premise of DL-BN254. The loss of proof soundness affects holder binding even when the holder key stays private.
+- *Hashes.* Collision resistance of SHA-256 and of $P$ is CR-SHA256 and CR-P2. The quantum hash cells assume resistance at the reduced margin.
+- *Salt.* Hiding takes the commitment hash as a random function, RF-SHA256 or RF-P2, and relies on an independent, secret, once-used salt. SHA-256 uses all 256 bits. K2P uses the residue with the min-entropy of Table 2. Both constructions are assessed in this model against both adversaries. The quantum salt search of RF-SHA256 and RF-P2 is a cost of an attack and no result on the hiding of the concrete constructions. That result remains open (Issues 6 and 7).
+- *Proof privacy.* In hidden mode the property concerns the quads, keys, signatures and salts left undetermined by the public inputs. For stored proofs the argument against later quantum analysis requires at least statistical zero knowledge (ZK). In revealed mode Merkle quads also rely on hiding of the signed message with a secret tree salt, subject to quantum salt search.
 - *Links.* Fresh salts and proof privacy protect against an extra link through the proof and commitment. Revealed messages and agreed commitments recur. The challenge store rejects a second use even if proof binding fails, but the tie to the intended request then loses its guarantee.
-- *Key.* Recomputing the key relies on A3 and A4, with A2 and A5 for BLAKE3, SHA-256 and the catalogue, and stays reproducible against a quantum adversary. That a key identifies one circuit is part of A1, whose binding premise a quantum adversary removes, so it has no quantum guarantee.
+- *Key.* Recomputing the key relies on A3 and A4, with A2 and A5 for BLAKE3, SHA-256 (CR-SHA256) and the catalogue, and stays reproducible against a quantum adversary. That a key identifies one circuit is part of A1, whose binding premise a quantum adversary removes, so it has no quantum guarantee.
 
 #{
   set text(size: 8.5pt)
@@ -2328,23 +2598,23 @@ The following arguments supply the reasons in the tables.
     columns: (2.08fr, 1fr, 1fr, 1fr, 1fr, 1fr, 1fr),
     inset: (x: 2.6pt, y: 3.6pt),
     table.header([*Property and basis*], [*K1 C*], [*K1 Q*], [*K2 C*], [*K2 Q*], [*K2P C*], [*K2P Q*]),
-    [Answer soundness \ B, H, S, service],
-    [Holds under A1–A7], [No guarantee (KZG)], [Holds under A1–A7], [No guarantee (KZG)], [Holds under A1–A7], [No guarantee (KZG)],
-    [Issuer authenticity \ S, H, B in hidden mode, A6, policy],
+    [Answer soundness \ B (KS), H, S, service],
+    [Holds under A1–A7], [No guarantee (KZG, DL-BN254)], [Holds under A1–A7], [No guarantee (KZG, DL-BN254)], [Holds under A1–A7], [No guarantee (KZG, DL-BN254)],
+    [Issuer authenticity \ S (DL-BJJ), H, B, A6, policy],
     [Holds under A1–A6, policy], [Fails for a public key (Shor)], [Holds under A1–A6, policy], [Fails for a public key (Shor)], [Holds under A1–A6, policy], [Fails for a public key (Shor)],
-    [Holder binding \ `S.Holder`, H, B],
+    [Holder binding \ `S.Holder` (DL-BJJ), H, B],
     [Holds under A1–A5], [No guarantee (Shor)], [Holds under A1–A5], [No guarantee (Shor)], [Holds under A1–A5], [No guarantee (Shor)],
-    [Statement binding \ B, SHA-256, H, D],
+    [Statement binding \ B, SHA-256, H, D (CR-SHA256, CR-P2)],
     [Holds under A1, A2], [No guarantee (input binding)], [Holds under A1, A2], [No guarantee (input binding)], [Holds under A1, A2 with P], [No guarantee (input binding)],
     [Replay resistance \ store, binding],
     [Holds for first use], [No guarantee (binding)], [Holds for first use], [No guarantee (binding)], [Holds for first use], [No guarantee (binding)],
-    [Commitment binding \ D, suite hash],
+    [Commitment binding \ D, suite hash (CR-SHA256, CR-P2)],
     [Holds under A2], [Holds at reduced margin], [Holds under A2], [Holds at reduced margin], [Holds for residue under A2], [Holds at reduced margin],
-    [Commitment hiding \ D, secret salt],
-    [Holds in salt model], [No guarantee (salt search)], [Holds in salt model], [No guarantee (salt search)], [Holds in residue model], [Holds in residue model],
-    [Hidden data \ B, commitment],
+    [Commitment hiding \ D, secret salt (RF-SHA256; RF-P2 under K2P)],
+    [Holds in salt model], [Holds in salt model; generic salt search], [Holds in salt model], [Holds in salt model; generic salt search], [Holds in residue model], [Holds in residue model; generic salt search],
+    [Hidden data \ B (ZK), commitment],
     [Holds with ZK, salt], [No guarantee (ZK type)], [Holds with ZK, salt], [No guarantee (ZK type)], [Holds with ZK, salt], [No guarantee (ZK type)],
-    [Quads in revealed mode \ S, B, commitment],
+    [Quads in revealed mode \ S (RF-P2, secret tree salt), B (ZK), commitment],
     [Holds with ZK, salts], [No guarantee (ZK, salts)], [Holds with ZK, salts], [No guarantee (ZK, salts)], [Holds with ZK, salts], [No guarantee (ZK, salts)],
     [Unlinkability in hidden mode \ fresh salts, hiding],
     [Holds under hiding], [No guarantee (hiding)], [Holds under hiding], [No guarantee (hiding)], [Holds under hiding], [No guarantee (hiding)],
@@ -2357,32 +2627,52 @@ The following arguments supply the reasons in the tables.
 
 Table 9: security of the Schnorr-Merkle configurations. K1 uses the Noir toolchain and K2 and K2P use direct ACIR. K2P uses P for D. The first column names the property and its dependencies.
 
-For issuer authenticity the policy premise is A7 or a favourable issuer decision. An issuer key is public under listed keys, in a trust list and in the records of open issuers, so the quantum cells give a failure for it, as for the Merkle suite (#cite("ZK-MERKLE-CRYPTOSUITE")) and Table 10; for an issuer key that stays with the issuer and the holder, the property has no quantum guarantee, because proof soundness has none. For holder binding the limits of @sec-circ-binding apply. Commitment binding covers the effective salt and ordered words via D, and the quads via the suite hash. The K2P result digest depends on collision resistance of the single field element returned by P.
+For issuer authenticity the policy premise is A7 or a favourable issuer decision. B is a premise in both modes: in revealed mode only the verification of the signature moves to the service, and C4, C6 and C7 still link each record's message to a credential, its issuer and the authorization entry for that issuer, verification method and key. An issuer key is public under listed keys, in a trust list and in the records of open issuers. Shor's algorithm recovers the signing key of a public Schnorr or ECDSA key (DL-BJJ, DL-P256), so the quantum cells of Table 9 and of K3 in Table 10 give a failure for it, as for the Schnorr member of #cite("ZK-MERKLE-CRYPTOSUITE"); for such a key that stays with the issuer and the holder, the property has no quantum guarantee, because proof soundness has none. Under K4 the public key, an identifier and a tree root, yields no signing key under the premise HBP of that suite, and the property has no quantum guarantee for the same reason. For holder binding the limits of @sec-circ-binding apply. Commitment binding covers the effective salt and ordered words via D, and the quads via the suite hash. The K2P result digest depends on CR-P2 for the single field element returned by P.
 
-#table(
-  columns: (1.15fr, 2.25fr, 1.55fr),
-  table.header([*Property and basis*], [*K3 classical*], [*K3 quantum*]),
-  [Issuer authenticity \ S, SHA-256, H, B, A6, listed keys],
-  [Holds under ECDSA P-256 unforgeability, message binding and proof soundness for the circuit of the request (A1, A3, A4, and A5 for a catalogued key). C4, C6 and C7 link the issuer and verification method to the listed entry. The circuit verifies in hidden mode and the service in revealed mode.],
-  [Fails for a public key (Shor). Proof soundness has no guarantee.],
-  [Holder binding],
-  [Outside K3 by #rref("CIRC-42").],
-  [Outside K3 by #rref("CIRC-42").],
-  [Commitment binding \ SHA-256, P],
-  [Holds under A2. SHA-256 binds salt and ordered words, P binds each word to the signed bytes, and SHA-256 binds configuration and document.],
-  [Holds under the reduced-margin hash assumptions. Analysis of P is open.],
-  [Revealed quads \ `S.Signed`],
-  [Fails. The final 32 bytes let the verifier test document guesses separately from the configuration.],
-  [Fails by the same public digest test.],
-  [Unlinkability \ document hash],
-  [Hidden as for K1. Fails in revealed mode across all proofs of one canonical document. One issuer proof also repeats the whole message, key and signature.],
-  [Hidden as for K1. Fails in revealed mode by digest equality.],
-)
+#{
+  set text(size: 8.5pt)
+  table(
+    columns: (1.4fr, 1.5fr, 1fr, 1.5fr, 1.2fr),
+    inset: (x: 2.6pt, y: 3.6pt),
+    table.header([*Property and basis*], [*K3 C*], [*K3 Q*], [*K4 C*], [*K4 Q*]),
+    [Issuer authenticity \ S, SHA-256 under K3, H, B, A6, listed keys],
+    [Holds under ECDSA P-256 unforgeability (DL-P256), message binding and proof soundness for the circuit of the request (A1, A3, A4, and A5 for a catalogued key). C4, C6 and C7 link the issuer and verification method to the listed entry. The circuit verifies in hidden mode and the service in revealed mode.],
+    [Fails for a public key (Shor). Proof soundness has no guarantee.],
+    [Holds under the unforgeability of the hash-based signature (premise HBP of #cite("ZK-MERKLE-CRYPTOSUITE")) for an issuer that meets every requirement of #mrk("MRK-61"), the generation of its secrets and the one-time use of each leaf under its durable record included (A6), under the binding of the signed message and of the trust leaf (A2, CR-P2), and under proof soundness for the circuit of the request (A1, A3, A4, and A5 for a catalogued key). C4, C6 and C7 link the issuer and verification method to the listed entry. The circuit verifies the signature.],
+    [No guarantee (KZG, DL-BN254): the proof that verifies the signature has none. The signature keeps its unforgeability under HBP, for an issuer that meets #mrk("MRK-61"), at reduced margin, so the public key yields no signing key.],
+    [Holder binding],
+    [Outside K3 by #rref("CIRC-42").], [Outside K3 by #rref("CIRC-42").],
+    [Outside K4 by #rref("CIRC-46").], [Outside K4 by #rref("CIRC-46").],
+    [Commitment binding \ SHA-256, P],
+    [Holds under A2 (CR-SHA256, CR-P2). SHA-256 binds salt and ordered words, P binds each word to the signed bytes, and SHA-256 binds configuration and document.],
+    [Holds at the reduced margins of CR-SHA256 and CR-P2. Analysis of P is open.],
+    [As K1.], [As K1.],
+    [Revealed quads \ `S.Signed`],
+    [Fails. The final 32 bytes let the verifier test document guesses separately from the configuration.],
+    [Fails by the same public digest test.],
+    [Outside K4 by #rref("CIRC-46").], [Outside K4 by #rref("CIRC-46").],
+    [Unlinkability \ document hash under K3],
+    [Hidden as for K1. Fails in revealed mode across all proofs of one canonical document. One issuer proof also repeats the whole message, key and signature.],
+    [Hidden as for K1. Fails in revealed mode by digest equality.],
+    [As K1 in hidden mode. Revealed mode is outside K4 by #rref("CIRC-46").],
+    [As K1 in hidden mode.],
+  )
+}
 
-Table 10: security properties that differ for K3. K3 uses the K1 assessment for every other property, including hidden-mode proof privacy.
+Table 10: security properties that differ for K3 or for K4, with a classical (C) and a quantum (Q) column for each configuration. A cell "As K1" and every property that the table omits take the K1 assessment of Table 9, among them commitment hiding and hidden-mode proof privacy.
+
+Under K4 the issuer signature rests on hashes, while answer soundness, statement binding,
+replay resistance, hidden data and the identification of one circuit by a key rest on the
+backend as under K1. Against a quantum adversary, knowledge soundness (KS) of a backend would
+support answer soundness and the proof that verifies the issuer signature. Input binding
+and cross-key binding, with distinct keys and disjoint accepted proof encodings, would
+support statement binding, replay resistance and the identification of one circuit per
+key. Statistical zero knowledge (ZK) over the whole proof would protect hidden data in stored
+transcripts, subject to the separate premise of commitment hiding on a secret, uniform,
+once-used salt (Issue 7).
 
 #issue(7)[
-  The quantum estimates use generic algorithms. Closing this issue requires quantum cryptanalysis of the Poseidon2 instance, a lower bound for attacks on its digests, a result establishing the kind of zero knowledge provided by the pinned proof system, and the scope against a quantum adversary of the hiding arguments of Issue 6, as distinct from the generic search for a uniform salt that can be tested independently.
+  The quantum estimates use generic algorithms. Closing this issue requires quantum cryptanalysis of the Poseidon2 instance, a lower bound for attacks on its digests, a result establishing the kind of zero knowledge provided by the pinned proof system, and the scope against a quantum adversary of the hiding arguments of Issue 6, as distinct from the generic search for a uniform salt that can be tested independently. Under K4 it also requires an analysis of the hash-based signature (premise HBP of #cite("ZK-MERKLE-CRYPTOSUITE")) against a quantum adversary. Registering a backend for which the proof-dependent cells of K4 hold against that adversary requires evidence against that adversary of its knowledge soundness, of input binding and cross-key binding with distinct keys for different circuits and disjoint sets of accepted proof encodings across verifier procedures, and of statistical zero knowledge over the whole proof for stored transcripts, a `B.Verify` that takes the verifier data from the entry's key, and proofs within #rref("CIRC-12"). Such a backend leaves the condition of commitment hiding on the salt unchanged.
 ]
 
 == Resource exhaustion <sec-circ-limits>
@@ -2406,12 +2696,14 @@ A key for a different circuit could tie another query's result to the holder's c
 == Agility <sec-circ-agility>
 
 A weakness in a component or in a generator release is handled by verifiers ceasing to
-list entries that name it, and a replacement is registered under #rref("CIRC-36").
+list entries that name it. A replacement component is registered under #rref("CIRC-36"),
+and a replacement generator release takes a new `generator` value under #rref("CIRC-29"),
+which preserves the condition under which `Verify` returns ok.
 Because Table 9 gives answer soundness no guarantee against a quantum adversary, a
-presentation under K1, K2, K3 or K2P is evidence only when it was verified before such an
-adversary exists. A
-change of the in-proof hash alone leaves this unchanged, because the soundness rests on the
-backend.
+presentation under any registered configuration is evidence only when it was verified
+before such an adversary exists. A change of the in-proof hash alone leaves this
+unchanged, because the soundness rests on the backend. All five configurations rely on
+the same proof system for answer soundness, including K4 with its hash-based signatures.
 
 = Privacy Considerations <sec-circ-privacy>
 
@@ -2454,7 +2746,8 @@ The prover is part of the holder service. It receives the quads and, under
 present (#rref("CIRC-43"), step 5 of `Prove`); the issuer signatures, which hidden mode
 withholds and revealed mode discloses (#mreq("VCQ-MOD-1"), #mreq("VCQ-PRE-5")); the
 further values of the issuer proofs, such as tree salts, that #mreq("VCQ-PRE-7") keeps
-with the holder; and the dataset salt (#rref("CIRC-24")). A
+with the holder; the dataset salt (#rref("CIRC-24")); and, under holder binding, the
+holder signatures, each over the holder message of one request. A
 party that runs it for the holder receives these values and can afterwards answer other
 requests over the same credentials. Holder binding limits this for credentials in scope
 alone, and while the holder keeps its key.
@@ -2466,44 +2759,48 @@ alone, and while the holder keeps its key.
 
 This section is non-normative.
 
-Table 11 identifies tests in the repository format at the baseline commit and the dated exceptions of @sec-circ-status. Relative paths start at `crates/sparq-zk-query/` unless a repository directory is given. V1, V2, V4 to V6 and V9 are in `tests/proofs.rs`. _Toolchain_ marks tests that require the pinned `nargo` and `bb` and are skipped by default. Each row gives the locations or names first and the coverage below them.
+Table 11 names the repository tests that @sec-circ-soundness cites as evidence, with the
+operation or condition that each exercises and its coverage in one line. The implementation
+report #cite("ZKSPARQL-IMPL") gives test locations or names and further coverage details.
 
 #{
   set text(size: 8.5pt)
   table(
-    columns: (auto, 1fr),
-    table.header([*Test*], [*Location or name; coverage*]),
-    [V1], [#bid("native_proof_reconstructs_inputs_and_consumes_only_after_acceptance") \ Hidden proof creation and verification, public input reconstruction. _Toolchain._],
-    [V2], [#bid("request_derives_canonical_policy_roots_and_exact_millisecond_words") \ Issuer and snapshot roots, time words.],
-    [V3], [#bid("tests/fixtures/envelope_set_roots.json") \ Set roots.],
-    [V4], [#bid("revealed_signatures_verify_natively_for_catalogued_and_validity_shapes") \ Revealed mode. _Toolchain._],
-    [V5], [#bid("issuer_policies_verify_bound_slots_before_consuming_the_challenge") \ All three issuer-policy forms. _Toolchain._],
-    [V6], [#bid("issuer_policy_binds_reference_and_preserves_listed_bytes") \ Trust-list bytes and digest.],
-    [V7], [`tests/plan.rs`: #bid("shape_hash_ignores_constant_values_and_variable_names") \ `tests/codegen.rs`: #bid("constant_classes_and_generation_modes_change_the_plan_hash"), #bid("equal_plan_hashes_generate_identical_programs") \ Plan hashes and generated programs for example pairs.],
-    [V8], [`tests/statement.rs`; `zk/noir-query/core/src/ops_core_statement.nr`: #bid("authenticated_ask_vector_matches_the_host") \ Public input layout and binding word over the fields that the code has before item 10: items 1 to 6, the row words of item 7, and items 8 and 9. The code has no result digest in item 7 (Issue 2).],
-    [V9], [#bid("n0_native_proof_profile_matches_the_engine_and_refuses_altered_answers") \ Comparison with the engine and changed-result rejection. _Toolchain._],
-    [V10], [`tests/authentication.rs`; `zk/noir-query/envelope_tests/` \ The four credential checks of C11 and the K1 credential admission gadgets, with the C4 coverage of @sec-circ-soundness at `18700d3bb`. _Partly toolchain._],
-    [V11], [`tests/coverage.rs`; `zk/noir-query/coverage.json`; `zk/noir-query/fixtures/conformance.json` \ Accepted and refused fragment cases. _Partly toolchain._],
-    [V12], [`crates/sparq-zk-acir/tests/direct.rs` \ Direct ACIR; at `18700d3bb`, the C4 coverage under K2 and the C5 coverage under K2 and, by executing the generated program in #bid("noir_graph_pair_requires_distinct_issuer_or_content"), under K1 (@sec-circ-soundness). _Partly toolchain._],
-    [V13], [Withdrawn.],
-    [V14], [`js/zk-query/test` \ SHA-256 pins for catalogue programs and keys. `EstablishKey` lookup remains untested.],
-    [V15], [`tests/closed_order.rs`: #bid("order_preserves_multiplicity_and_breaks_ties_canonically") \ `tests/disclosure.rs`: #bid("released_order_matches_the_engine_sequence") \ Solution order in the implementation.],
+    columns: (auto, 1.3fr, 3fr),
+    table.header([*Test*], [*Operation*], [*Coverage*]),
+    [V1], [`Prove`, `Verify` (K1)], [Hidden proof with listed keys and public input reconstruction; a changed dataset commitment rejected.],
+    [V2], [Encode Statement (host)], [Issuer and snapshot roots and time words derived from a request.],
+    [V3], [Canonical set root], [Set roots.],
+    [V4], [`Prove`, `Verify` (K1)], [Revealed mode.],
+    [V5], [`Prove`, `Verify` (K1)], [Proofs under a trust-list reference and under open issuers; proving refused for sets that omit an issuer.],
+    [V6], [`DecodeTrustList`], [Trust-list bytes and digest.],
+    [V7], [Compile Plan], [Plan hashes and generated programs for example pairs.],
+    [V8], [Encode Statement, C1], [Public input layout and binding word before item 10, on the host; one Noir fold of a fixed ASK prefix.],
+    [V9], [`Prove`, `Verify` (K1)], [Host evaluation against the query engine, except for `slice`; a changed result rejected.],
+    [V10], [Relation (K1): C4, C6, C7, C9, C11], [Suite-opening fixture program, revealed-mode C7 control, credential checks and admission gadgets.],
+    [V11], [Relation (K1): C10], [Accepted and refused fragment cases; differential execution of operator programs.],
+    [V12], [Relation (K2, K2P; K1 for C5): C4, C5, C8 to C11], [K2 cases of C4, C5 and C8 to C11; K1 cases of C5; K2P components for C5 in hidden mode (named in @sec-circ-soundness) and for C8 to C10.],
+    [V13], [—], [Withdrawn.],
+    [V14], [`EstablishKey` (catalogue)], [SHA-256 pins for catalogue programs and keys.],
+    [V15], [Solution order], [Order of solutions in the implementation, against the engine sequence.],
+    [V16], [Relation and `Prove`, `Verify` (K4)], [K4 and the unregistered ML-DSA-44 Poseidon2 member, one request each; six programs, each with the repository's holder check; reversed C7 path under ML-DSA-44 alone; #mrk("MRK-59") verifier fixtures.],
+    [V17], [`S.Open`, `S.SigVerify`, relation (K3)], [Generated program on the credential of #cite("VC-DI-ECDSA"); a request run whose creation time lacks a time zone.],
   )
 }
 
-Table 11: existing tests.
+Table 11: repository tests cited as evidence. The runs over Merkle credentials give evidence for the components that they exercise and none of completeness for admitted credentials (Issue 6).
 
-Table 12 specifies the vector plan for #mreq("VCQ-MTH-7"). These conformance vectors are separate from the repository tests of Table 11. Each set uses files in the document formats of #cite("ZKSPARQL-ANSWERS"), with the expected output or error for each input. A randomized proof supplies one accepted example with the inputs needed to reproduce deterministic values.
+Table 12 names the sets of the vector plan for #mreq("VCQ-MTH-7"), each with its operations and one line on its inputs; #cite("ZKSPARQL-IMPL") lists the inputs and expected values of each set. These conformance vectors are separate from the repository tests of Table 11. Each set uses files in the document formats of #cite("ZKSPARQL-ANSWERS"), with the expected output or error for each input. A randomized proof supplies one accepted example with the inputs needed to reproduce deterministic values.
 
 #table(
   columns: (auto, 1.25fr, 3.2fr),
   table.header([*Set*], [*Operations*], [*Inputs and expected values*]),
-  [R1], [`Supports`, `ResultKind`], [Accepted requests and modes and one input for every refusal branch. Include a triple term and a literal with a base direction, each in a `VALUES` block and in a nested expression; a trust requirement that names the profile while `cryptosuite` omits the identifier; holder binding under `solid` and `indexed`; an entry whose `bounds` has a further member such as `extra`, refused under #rref("CIRC-9"); a `VALUES` literal whose lexical form has more than $2^32 - 1$ bytes, refused (other); listed keys and accepted status digests whose canonical set roots fail, with hash outputs supplied by the test; a request without credential checks and with a trust-list reference, ok; under K1 with a simple scan, validity as the only check, `envelopeFeatures` 4 and $n + 1$ entries in `tableRowBounds` for a plan of $n$ nodes, each within the row limits, the `validityTime` `1969-12-31T23:59:59Z`, refused (credential check) at step 6, and the `validityTime` `1970-01-01T00:00:00Z`, refused (other) at step 8; holder binding whose `issuer` set holds two different IRIs with equal term hashes, with hash outputs supplied by the test, refused (credential check) at step 6, and one IRI listed twice, ok; and compiler outputs with a derived index parameter $r - 1$, ok, and with a derived index parameter $r$ and with a derived triple term, each refused (other).],
-  [R2], [Compile Plan, `EstablishKey`], [For each of K1, K2, K3 and K2P: query, `parameters`, plan interface, release function, canonical bytes, plan hash and key, on the derivation route and on the catalogue route. An entry without `inProofHash` and one that names SHA-256, with one plan hash and key and different request digests. A mismatching key, and a key that matches the entry while a catalogue lists it under another configuration. The release functions of the three examples of #rref("CIRC-37"). Two compilations of one query with `bounds.rowsPerTable` 8, first without `tableRowBounds` and then with the limit 2 for one node: the same nodes, wiring, variables and node order, and the capacities 8 and 2 for that node. Compile Plan on compiler outputs with a derived index parameter $r - 1$, which it returns, and with a derived index parameter $r$ and with a derived triple term, which it refuses.],
-  [R3], [`Order`, `GraphName`, `Commit`], [Two credentials, signed messages, request digest, both graph names, salt and commitment. Repeat content under two tree salts for the same issuer, rejected by Build and excluded by C5. `S.Message` on a credential's `S.Signed` and on the same bytes of its revealed record, under each input suite. Include K2P salts at and above $r$. `Order` in each mode with one credential per case of #rref("CIRC-23"), #rref("CIRC-32") and #rref("CIRC-44"), among them a `proof.verificationMethod` spelled otherwise than the last line of $c$ and a document with one blank node labelled `_:c14n7`, which RDFC-1.0 labels `_:c14n0`; under K3, separately signed configurations with no creation-time line, with the creation time `2026-12-01T12:00:00Z` and with `2026-12-01T12:00:00+01:00`, each returned, and with `2026-12-01T12:00:00` on a present line, refused by Build with `CREDENTIAL_NOT_ADMITTED_ERROR`; a direct comparison of a credential literal whose lexical form occupies 33 bytes, `"000000000000000000000000000000001"^^xsd:integer`, once in `FILTER(?n > 0)` with `?s` projected and once in `BIND((?n > 0) AS ?b)` with `?s` and `?b` projected, each refused by `Order`; under open issuers the empty sequence, which `Order` returns, with the issuer root word 1 and depth word 0; under open issuers a credential whose trust leaf is 0, refused by `Order`, and two credentials whose trust leaves have a root of 0, refused by `Prove` (not provable), each with hash outputs supplied by the test; and `Commit` with an absent salt and a salt of 31 bytes. A credential whose `@context` names `https://www.w3.org/ns/credentials/v2` alone, with a copy of the digest of row 8a, which Build admits; the same credential with a copy of another digest, one that names a further context in its `@context` and one that names it in a scoped context, each refused by Build with `CREDENTIAL_NOT_ADMITTED_ERROR`.],
-  [R4], [`DecodeTrustList`], [List bytes and digest, leaves, root and paths. One list per error. Include 8192 and 8193 bytes, a seventeenth entry and a list whose issuer root fails, with hash outputs supplied by the test.],
-  [R5], [`EncodeResult`, Check Released Result, Encode Statement], [ASK and a SELECT with blank nodes, a computed column and `ORDER BY`, among them the three examples of #rref("CIRC-37"), a computed alias that precedes a proved blank-node column, and `SELECT ?x ?b WHERE { VALUES ?x { 10.000000001 } BIND((?x * ?x = 100.00000002) AS ?b) }` with `?b` false, and `SELECT ?x ?b WHERE { VALUES ?x { 1000000000000000.000000001 } BIND((?x * 1.000000001 > 0) AS ?b) }` with `?b` true, whose exact product has a spelling of 35 bytes and is compared as a number. Cells, result digest under each D and public inputs word by word in each mode. One result per failure, among them a result with a triple term and one with a literal with a base direction, each in a proved column of an otherwise canonical result. A snapshot with digest and bit path, a snapshot with two purposes, which has no digest under this method, and a holder message.],
-  [R6], [`Prove`, `Verify`], [For each registered configuration, one complete exchange per supported mode and policy form. Include keys, credentials, request with canonical N-Quads and digest, entry, salt, commitment, dataset, result, encoded statement, proof and presentation. Test that proof with each statement field changed separately, one presentation per rejection branch, a witness per closed-list case, an input above each limit, a 65537-byte proof and a proof with a trailing byte. Give the service error for an unreachable backend, a backend run without output, an oversized proof and a rejected proof. Under open issuers, records with one verification method and two keys, which #mreq("VCQ-PRE-6") rejects, and records with one key under two verification methods, which the method accepts. Validity for a credential with and without `cred:validFrom`, and freshness, each with a `created` literal outside the class `0x03`. `MIN` and `MAX` over literals that SPARQL leaves unordered, such as `1` and `"a"`, and over different terms with equal numeric values. For each of `MIN` and `MAX`, a query in which one choice of the extremum joins to a row whose arithmetic meets a case of #rref("CIRC-6") and the other choice gives the presented result, which `Prove` proves. `COUNT(*)` over a subquery `SELECT REDUCED ?v WHERE { VALUES ?v { 1 1 } }`: the count 1 is proved, and the count 2 is refused (other). A presentation whose result binds a triple term, and one whose result binds a literal with a base direction, each rejected by `Verify` at step 3 with `METHOD_PROOF_ERROR`. The exchanges for the two queries of R5 with `?b` false and with `?b` true, each proved and accepted. For `SELECT (AVG(?v) AS ?a) WHERE { VALUES ?v { 1 0 0 } }`, whose quotient does not terminate: a direct call of `Prove` with a statement whose result binds `?a` to `0.3333333333333333`, refused (not provable) at step 3; separately, Create Answer Presentation, which raises `RESULT_NOT_PROVABLE_ERROR` at step 8. Direct calls of `Prove` with the two credentials and queries of R3 whose direct comparison reads 33 bytes, each refused (not provable) at step 2. For K1 alone under open issuers in revealed mode, a request that names `vcq:MerkleRoot` and lists `schnorr-poseidon2-merkle-2026` and `eddsa-sha256-merkle-salted-2026` in `cryptosuite`: Create Answer Presentation with a valid credential of the second member raises `NO_ACCEPTABLE_PROOF_METHOD_ERROR` at step 4, and with a valid credential of the first proceeds to Build Input Dataset. For K1 under open issuers, Create Answer Presentation with the two credentials of R3 whose trust leaves have a root of 0, with hash outputs supplied by the test: with a declining holder, `CONSENT_REFUSED_ERROR` at step 11; with an approving holder, `RESULT_NOT_PROVABLE_ERROR` at step 12. Under K3, an exchange for each of the three admitted configurations of R3 that differ in the creation-time line, each proved and accepted, and for the configuration whose creation time has no time zone a witness for which `S.Open` fails. Under open issuers in revealed mode, with no credential checks and an accepting issuer decision, an exchange over no credential for `ASK {}`, with the answer `true`, proved and accepted. A `MIN` subquery over `1` and `"a"` joined to credentials in which a later filter reads a literal of 33 bytes as a value only under the choice `1`: that choice is refused (not provable) and the choice `"a"` proved. `ASK { VALUES ?v { 1000000000 } FILTER(?v * ?v > 0) }`, whose product meets the numeric bound of #rref("CIRC-6") in every evaluation: a direct call of `Prove` with the answer `true` and one with the answer `false`, each refused (not provable) at step 3. Under `solid`, `SELECT ?v WHERE { { SELECT (SAMPLE(?n) AS ?v) WHERE { ?s <urn:n> ?n } } FILTER(?v > 0) }` over one credential triple whose object is the 33-byte literal of R3, refused (not provable) at step 3 of `Prove`; and the same query with `VALUES ?n { "000000000000000000000000000000001"^^xsd:integer }` in place of the triple pattern and the declaration `PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>`, which the variants with this block below also carry, proved; and the same query with both the triple pattern and that `VALUES` block, joined in either order, each refused (not provable) at step 3, and with the triple pattern `<urn:s> <urn:n> ?n` and that `VALUES` block as the two branches of a `UNION`, in either order, over one credential whose only match has that literal as its object, each refused (not provable) at step 3. Under `solid`, `ASK {}` over one credential with an `xsd:string` object of 65 bytes of UTF-8, proved, and over the same credential with an object of 66 bytes, which C3 of #rref("CIRC-26") excludes and `Prove` refuses (not provable) at step 2; the capacity 32 of a value read stays with C10. The same for an object IRI of 65 and of 66 bytes, with the same respective outcomes. Under `solid`, `PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT ?n WHERE { { SELECT ?n WHERE { { <urn:s> <urn:n> ?n } UNION { VALUES ?n { "000000000000000000000000000000001"^^xsd:integer } } } LIMIT 1 } FILTER(?n > 0) }` over one credential whose only match of the triple pattern has the 33-byte literal of R3 as its object, with the union in either order and with `OFFSET 1` in place of `LIMIT 1`, each refused (not provable) at step 3; the same query with the `VALUES` block alone, proved. `SELECT (SUM(?n) AS ?t) WHERE { VALUES ?n { -3000000000000000 3000000000000000 3000000000000000 } }` with the result `3000000000000000`: proved when the negative value is not last in cell order, and refused (not provable) at step 3 when it is, because the total of the two positive values meets the numeric bound of #rref("CIRC-6"). `SELECT ?a WHERE { { SELECT * WHERE { VALUES (?z ?a) { (1 2) (2 1) } } LIMIT 1 } }`, with the inner columns in the order `?a`, `?z` and the row whose `?a` cell comes first in cell order. `ASK WHERE { VALUES ?v { 1 2 } } OFFSET 1` with the answer `true`, and with `OFFSET 2` the answer `false`, each proved. `SELECT ?x WHERE { VALUES ?x { "123456789012345678901234567890a" "123456789012345678901234567890b" } } ORDER BY ?x`, whose two strings have keys of the class `0x07`, with the solutions in the order of their last characters, proved; `SELECT (MIN(?x) AS ?m)` over the same `VALUES` block, refused (not provable) at step 3.],
+  [R1], [`Supports`, `ResultKind`], [Accepted requests and modes, and one input for every refusal branch, the refusals under K4 included.],
+  [R2], [Compile Plan, `EstablishKey`], [Plan hash and key for each of K1, K2, K3, K2P and K4 on both routes; a mismatching key and a key catalogued under another configuration.],
+  [R3], [`Order`, `GraphName`, `Commit`], [Credentials, signed messages, graph names, salts and commitments, K2P salts at and above $r$, and one credential per refusal case.],
+  [R4], [`DecodeTrustList`], [List bytes, digest, leaves, root and paths; one list per error and the size limits.],
+  [R5], [`EncodeResult`, Check Released Result, Encode Statement], [Cells, result digest under each D and public inputs word by word in each mode; one result per failure.],
+  [R6], [`Prove`, `Verify`], [One complete exchange per configuration, supported mode and policy form; one presentation per rejection branch, closed-list cases, limits and service errors.],
 )
 
 Table 12: vectors needed to demonstrate conformance.
@@ -2514,62 +2811,22 @@ Table 12: vectors needed to demonstrate conformance.
 
 = Implementation status <sec-circ-status>
 
-This section is non-normative. It describes the sparq repository at the baseline commit
-`93c687c67dbbc9d5c9f6a64a86f6c8fbba986375` of 13 December 2026, with four dated
-exceptions that the text names where they apply: configuration K3 from commit
-`4ec3a3c5b122` of 14 December 2026, the Poseidon2 dataset commitment of the direct ACIR
-entry point at commit `dca91fe4f` of 14 December 2026, the opened scans of a change
-under review at commit `966c30a83` of 14 December 2026 (Table 5), and the identification
-of credentials by issuer and `S.Content` in C5 and the admission conditions of C4 in the
-circuits, at commit `18700d3bb` of 15 December 2026
-(@sec-circ-soundness). The first column of
-Table 13 gives each entry point a code, which Table 5 uses.
+This section is non-normative. The implementation report #cite("ZKSPARQL-IMPL") describes
+the sparq code at the commits that it names and the capabilities of each entry point. Table
+13 gives the codes of the entry points that Table 5 uses.
 
 #table(
-  columns: (1.3fr, 1.1fr, 0.9fr, 1.9fr, 1.7fr),
-  table.header[Entry point][Issuer-policy forms][Modes][Credential checks][Queries],
-  [E1. Rust, K1 (`crates/sparq-zk-query`)], [all three], [hidden, revealed; revealed alone
-    under open issuers], [All four. Holder binding needs the opening profile
-    `long-objects` or `extended`, which the request constructors for a trust-list reference
-    and for open issuers leave at `solid`.], [The fragment of Table 4 within limits of the
-    compiler on the variables of `GROUP BY` and of aggregates and on the outer variables of
-    a correlated pattern. A `SUM` or `AVG` value becomes a result term only when it is a
-    term of the credentials, a parameter, a count or a term of the caller's vocabulary.],
-  [E2. Rust, K3 (`crates/sparq-zk-query`, from commit `4ec3a3c5b122`)], [listed keys],
-    [hidden, revealed], [none], [As Rust with K1.],
-  [E3. Rust, K2 (`crates/sparq-zk-acir`)], [listed keys and open issuers (V12); a trust-list
-    reference through the shared driver, without a test], [hidden,
-    revealed], [Holder binding without `issuer` and with one key for all credentials.
-    Status for a list of one bit, with the depth 32 where #rref("CIRC-19") gives 0, the
-    index `"0"` and the purpose revocation, without `statusSize` and without
-    `allowMissingStatus`. Validity for a credential with both
-    bounds. Freshness. Times are whole seconds ending in `Z`.], [Basic patterns over IRIs
-    and literals of a subset of the datatypes of Table 4; negated property sets in the
-    default graph as the only paths; `COUNT` and `SAMPLE`, and the numeric aggregates over
-    bound numeric operands. Blank nodes in credentials, credential graph names in a SELECT
-    result, correlated patterns and general arithmetic are refused. Commit `dca91fe4f` adds
-    `D.Commit` of K2P as an option of the plan (below).],
-  [E4. Answers adapter (`proof-methods/answers`)], [listed keys], [one, fixed when the method
-    is prepared], [none], [As Rust with K1, and from commit `4ec3a3c5b122` with K3, with an
-    empty caller's vocabulary.],
-  [E5. Node package (`js/zk-query`)], [listed keys], [hidden, revealed], [Those of the plans in
-    its catalogue, `js/zk-query/assets/catalogue.json`, with one holder key.], [The plans
-    of its catalogue, each pinned with its program and key by SHA-256.],
+  columns: (auto, 1fr),
+  table.header[Code][Entry point],
+  [E1], [Rust, K1 (`crates/sparq-zk-query`)],
+  [E2], [Rust, K3 (`crates/sparq-zk-query`)],
+  [E3], [Rust, K2 (`crates/sparq-zk-acir`)],
+  [E4], [Answers adapter, K1 and K3 (`proof-methods/answers`)],
+  [E5], [Node package with a catalogue of plans (`js/zk-query`)],
+  [E6], [Rust, K4 (`crates/sparq-zk-query`)],
 )
 
-Table 13: capabilities per entry point.
-
-At the baseline commit the code implements only the SHA-256 value of the in-proof hash, and
-every entry point of Table 13 runs K1, K2 or, from commit `4ec3a3c5b122`, K3. Commit
-`dca91fe4f` adds `D.Commit` of Poseidon2-BN254 (Table 2) to the direct ACIR entry point as
-an option of the plan, which the Noir compiler and K3 refuse\; it implements K2P's dataset
-commitment alone. Under either in-proof hash
-the public inputs of the code carry no result digest: the policy words follow the row words
-of `EncodeResult` directly, without the 32 words of `D.Digest`. No entry point therefore
-runs K2P whole (Issue 2). The code names the option by the stored request parameter
-`"commitmentHash": "poseidon2"`, omitted for SHA-256, and keeps the identifier of the hash
-component unchanged\; this document selects the option by the member `inProofHash` with
-the identifier of the registry (#mreq("VCQ-HASH-2")).
+Table 13: entry points of the sparq code.
 
 The code does not yet meet every requirement of this draft. The sparq project records each
 place where the code differs from this draft as an implementation task, named by the
@@ -2599,7 +2856,7 @@ This section is non-normative.
   [#rref("CIRC-15")], [@sec-circ-trustenc], [Trust leaf and issuer root],
   [#rref("CIRC-16")], [@sec-circ-trustenc], [Trust-list bytes],
   [#rref("CIRC-17")], [@sec-circ-checks], [Time representation],
-  [#rref("CIRC-18")], [@sec-circ-checks], [Holder key and signature input],
+  [#rref("CIRC-18")], [@sec-circ-checks], [Holder key and signature],
   [#rref("CIRC-19")], [@sec-circ-checks], [Snapshot digest and paths],
   [#rref("CIRC-20")], [@sec-circ-backends], [Determinism and node order],
   [#rref("CIRC-21")], [@sec-circ-dataset], [Credential order and prior verification],
@@ -2627,6 +2884,7 @@ This section is non-normative.
   [#rref("CIRC-43")], [@sec-circ-rdfc], [K3 canonical byte constraints],
   [#rref("CIRC-44")], [@sec-circ-rdfc], [K3 refusals and signature bytes],
   [#rref("CIRC-45")], [@sec-circ-key], [Catalogue separation by configuration],
+  [#rref("CIRC-46")], [@sec-circ-suites], [K4 policy forms, mode and checks],
 )
 
 = Revision history <sec-circ-revisions>
@@ -2640,10 +2898,18 @@ This section is non-normative.
 - Introduced D, `inProofHash` and #rref("CIRC-45"). SHA-256 preserved K1 to K3. Poseidon2-BN254 appeared in K1P and K2P (Issue 2).
 - Adopted the implemented `NQP2DSET` commitment with salt reduction modulo $r$ under #mreq("VCQ-HASH-1"). Withdrew K1P. Extended cross-key binding to all keys sharing a verifier procedure.
 
-*15 December 2026.* The first registration of `urn:sparq:vcq:method:noir-query:v1` comprises the text of this date. Its definition of `S.Content` for the Merkle suites is the digest $v_n$ of Table 2. The content value of #mrk("MRK-35") that the text of 14 December gave as `S.Content` was provisional. Further changes that day were as follows.
+*15 December 2026.* The first registration of `urn:sparq:vcq:method:noir-query:v1` comprises the text of this date. Its definition of `S.Content` for the Merkle suites is the digest $v_k$ of Table 2. The content value of #mrk("MRK-35") that the text of 14 December gave as `S.Content` was provisional. Further changes that day were as follows.
 
 - Under `ecdsa-rdfc-2019`, C5 reads each successive 16-byte half of $"SHA-256"(d)$ as an unsigned big-endian integer and places each integer in one word.
 - Required at least one `cred:credentialSubject` on the credential root in C4, and added to A6 the premise on blank node labels.
+- Registered K4 with `lms-poseidon2-merkle-2026` and #rref("CIRC-46"), with listed keys, hidden mode and freshness alone; holder binding under K4 awaits an amendment of #mreq("VCQ-CHK-3") (Issue 6).
+
+*16 December 2026.* Moved the repository tests of Table 11, the implementation status of
+Table 13 and the account of the code to #cite("ZKSPARQL-IMPL"), leaving short Tables 11 and
+13 under their numbers. Table 2, Tables 9 and 10, the assumptions and Issue 6 cite the shared
+premises of #msec("sec-premises") by identifier. The `ecdsa-rdfc-2019` row of Table 2 and
+#rref("CIRC-43") cite #cite("FIPS186-5"), #msec("sec-profile-rdfc") and
+#cite("XMLSCHEMA11-2") in place of restating them.
 
 #set heading(numbering: none)
 
@@ -2668,7 +2934,8 @@ This section is non-normative.
   ("VC-BITSTRING-STATUS-LIST", [World Wide Web Consortium. #link("https://www.w3.org/TR/2025/REC-vc-bitstring-status-list-20250515/")[Bitstring Status List v1.0]. W3C Recommendation, 15 May 2025.]),
   ("VC-DATA-INTEGRITY", [World Wide Web Consortium. #link("https://www.w3.org/TR/2025/REC-vc-data-integrity-20250515/")[Verifiable Credential Data Integrity 1.0]. W3C Recommendation, 15 May 2025.]),
   ("VC-DI-ECDSA", [World Wide Web Consortium. #link("https://www.w3.org/TR/2025/REC-vc-di-ecdsa-20250515/")[Data Integrity ECDSA Cryptosuites v1.0]. W3C Recommendation, 15 May 2025.]),
-  ("ZK-MERKLE-CRYPTOSUITE", [sparq project. #link("../zk-merkle-cryptosuite/")[Merkle-Root Cryptosuites for RDF Verifiable Credentials]. Unofficial Proposal Draft, 14 December 2026.]),
+  ("XMLSCHEMA11-2", [World Wide Web Consortium. #link("https://www.w3.org/TR/2012/REC-xmlschema11-2-20120405/")[W3C XML Schema Definition Language (XSD) 1.1 Part 2: Datatypes]. W3C Recommendation, 5 April 2012.]),
+  ("ZK-MERKLE-CRYPTOSUITE", [sparq project. #link("../zk-merkle-cryptosuite/")[Merkle-Root Cryptosuites for RDF Verifiable Credentials]. Unofficial Proposal Draft, 14 December 2026, revision of 15 December 2026, which adds MRK-59 to MRK-61.]),
   ("ZKSPARQL-ANSWERS", [sparq project. #link("../zksparql-answers/")[SPARQL Query Answers over Verifiable Credentials]. Unofficial Proposal Draft, 14 December 2026.]),
 ))
 
@@ -2677,13 +2944,11 @@ This section is non-normative.
 This section is non-normative.
 
 #references((
-  ("BHT", [G. Brassard, P. Høyer and A. Tapp. #link("https://doi.org/10.1145/261342.261346")[Quantum Cryptanalysis of Hash and Claw-Free Functions]. ACM SIGACT News 28(2), 1997.]),
-  ("GROVER", [L. K. Grover. #link("https://doi.org/10.1145/237814.237866")[A Fast Quantum Mechanical Algorithm for Database Search]. Proceedings of the 28th ACM Symposium on Theory of Computing, 1996.]),
   ("KZG", [A. Kate, G. M. Zaverucha and I. Goldberg. #link("https://doi.org/10.1007/978-3-642-17373-8_11")[Constant-Size Commitments to Polynomials and Their Applications]. ASIACRYPT 2010, LNCS 6477, Springer, 2010.]),
-  ("POSEIDON2", [L. Grassi, D. Khovratovich and M. Schofnegger. #link("https://eprint.iacr.org/2023/323")[Poseidon2, A Faster Version of the Poseidon Hash Function]. AFRICACRYPT 2023. IACR Cryptology ePrint Archive, Report 2023/323.]),
   ("SHOR", [P. W. Shor. #link("https://doi.org/10.1137/S0097539795293172")[Polynomial-Time Algorithms for Prime Factorization and Discrete Logarithms on a Quantum Computer]. SIAM Journal on Computing 26(5), 1997.]),
   ("VC-DI-BBS", [World Wide Web Consortium. #link("https://www.w3.org/TR/2026/CRD-vc-di-bbs-20260910/")[Data Integrity BBS Cryptosuites v1.0]. W3C Candidate Recommendation Draft, 10 September 2026.]),
   ("VC-DI-EDDSA", [World Wide Web Consortium. #link("https://www.w3.org/TR/2025/REC-vc-di-eddsa-20250515/")[Data Integrity EdDSA Cryptosuites v1.0]. W3C Recommendation, 15 May 2025.]),
   ("VC-JOSE-COSE", [World Wide Web Consortium. #link("https://www.w3.org/TR/2026/REC-vc-jose-cose-20261013/")[Securing Verifiable Credentials using JOSE and COSE]. W3C Recommendation, 13 October 2026.]),
+  ("ZKSPARQL-IMPL", [sparq project. #link("../zksparql-implementation-report/")[Implementation Report for SPARQL Query Answers over Verifiable Credentials]. Non-normative report, 16 December 2026.]),
   ("ZKSPARQL-LEAN", [sparq project. #link("https://github.com/sparq-org/sparq/tree/93c687c67dbbc9d5c9f6a64a86f6c8fbba986375/formal/zk-sparql-lean")[Lean 4 model of the SPARQL operator checks]. `formal/zk-sparql-lean`, commit `93c687c67dbbc9d5c9f6a64a86f6c8fbba986375`, 13 December 2026.]),
 ))

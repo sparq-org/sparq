@@ -190,9 +190,8 @@ entries by the UTF-8 bytes of that IRI in ascending order.
 A #dfn[disclosure frame] is the JSON object carrying the request digest, disclosed
 credentials and salt in the method proof (@sec-disc-proof).
 
-In byte constructions, `a ‖ b` concatenates byte strings. `u32le(n)` and `u64le(n)` encode
-an unsigned integer in four and eight bytes respectively, least significant byte first.
-`lp(b)` is `u64le(len(b)) ‖ b`, with `len` counting bytes. Quoted strings stand for the
+In byte constructions, `a ‖ b` concatenates byte strings. `u32le(n)` encodes
+an unsigned integer in four bytes, least significant byte first. Quoted strings stand for the
 ASCII bytes between the quotes and `0x00` for one zero byte. Byte strings compare at the
 first differing byte as unsigned values. A proper prefix precedes its extensions.
 
@@ -331,9 +330,8 @@ A later version registers a suite row by adding it with a new `suite` value and 
 information above. Registration gives an assurance level under #mreq("VCQ-MTH-6") for
 each of the following properties.
 
-- The signature scheme provides #dfn[unforgeability under chosen-message attack]
-  (EUF-CMA). Even a party that obtains signatures on messages it chooses has only a
-  negligible probability of producing a valid signature on a new message.
+- The signature scheme provides unforgeability under chosen-message attack (EUF-CMA,
+  #msec("sec-premises")).
 - A proof that verifies under this suite row verifies under no other.
 - For selective disclosure, the N-Quads of a verified view are authenticated together
   by one base proof. All derived proofs of that base proof share a base-proof identity,
@@ -515,12 +513,13 @@ the rows below it, and rows of one profile share cells of equal content.
   [`ES384`],
   table.cell(colspan: 8)[Profile `vcq:MerkleRoot` #cite("ZK-MERKLE-CRYPTOSUITE")],
   [`eddsa-sha256-merkle-2026`],
-    table.cell(rowspan: 5)[None], table.cell(rowspan: 5)[—],
-    table.cell(rowspan: 5)[—], table.cell(rowspan: 5)[—],
-    table.cell(rowspan: 5)[No], table.cell(rowspan: 5)[None],
-    table.cell(rowspan: 5)[(d)],
+    table.cell(rowspan: 6)[None], table.cell(rowspan: 6)[—],
+    table.cell(rowspan: 6)[—], table.cell(rowspan: 6)[—],
+    table.cell(rowspan: 6)[No], table.cell(rowspan: 6)[None],
+    table.cell(rowspan: 6)[(d)],
   [`eddsa-sha256-merkle-salted-2026`],
   [`schnorr-poseidon2-merkle-2026`],
+  [`lms-poseidon2-merkle-2026`],
   [`mldsa44-sha256-merkle-2026`],
   [`schnorr-poseidon2-merkle-pos-2026`],
 )]]
@@ -544,7 +543,7 @@ graphs (#mreq("VCQ-DAT-4")), and selective disclosure coverage `view`
   registered profile, of coverage `whole`, does not define: a new issuance profile or
   coverage extension would have to define the view and its coverage rule. For
   `schnorr-poseidon2-merkle-pos-2026` such a view could open leaves by path openings
-  (#mrk("MRK-54"), #mrk("MRK-56")); the other four members would
+  (#mrk("MRK-54"), #mrk("MRK-56")); the other five members would
   need a further member with partial openings (#mrk("MRK-57")).
 
 The issuance link of both methods (#mreq("VCQ-ISS-4")) is recomputation: `Verify` runs
@@ -829,22 +828,13 @@ order. Let $n$ be the length of $C$.
 
 *Full disclosure*
 
-+ Let `policyDigest` be the digest of the following bytes. For each entry of the key
-  table use the UTF-8 bytes of its two IRIs and the key bytes specified by `cfg`.
-
-  #text(size: 9pt)[
-    ```
-    "sparq:proved-evaluator:authenticated-rdf:policy:v5" ‖ 0x00
-    ‖ lp(tag of cfg)
-    ‖ lp("hashed-canonical-default-graph-union:per-credential-blank-scope")
-    ‖ u64le(4) ‖ u64le(16) ‖ u64le(512) ‖ u64le(8192) ‖ u64le(2048) ‖ u64le(32768)
-    ‖ u64le(128) ‖ u64le(8) ‖ u64le(256) ‖ u64le(128) ‖ u64le(16384) ‖ u64le(20480)
-    ‖ u64le(64) ‖ u64le(1048576)
-    ‖ lp(EVALUATION)
-    ‖ u32le(number of entries of the key table)
-    ‖ for each entry of the key table: lp(issuer) ‖ lp(verificationMethod) ‖ keyBytes
-    ```
-  ]
++ Apply the entry's effective in-proof hash to the concatenation specified by
+  #link("../zksparql-zkvm-method/#req-zkvm-15")[ZKVM-15] of #cite("ZKSPARQL-ZKVM"), and
+  let `policyDigest` be the result. Its inputs are the tag of `cfg` (Table 2) as the suite string\; mode
+  `disclosed`, which omits the item of revealed mode\; the fourteen integers that Table 9 of
+  #cite("ZKSPARQL-ZKVM") numbers as capacities\; `EVALUATION` as the limits text\; and the key table,
+  in its order, with the UTF-8 bytes of the two IRIs of each entry and the key bytes
+  specified by `cfg`.
 
 + Return $k$, the digest of the following bytes. Every full disclosure configuration
   uses the first string exactly as written, including when `suite` is `ecdsa-rdfc-2019`.
@@ -857,19 +847,10 @@ order. Let $n$ be the length of $C$.
     ```
   ]
 
-`EVALUATION` is the following ASCII string on one line. Concatenate the displayed
-lines directly, preserving every character between the outer braces and including
-both braces.
+`EVALUATION` is the limits text of #cite("ZKSPARQL-ZKVM") (`sec-zkvm-entry`) with
+every evaluation limit at its largest value.
 
-```
-{"dataset":{"max_dataset_bytes":65536,"max_triples":256,
-"max_rows":4096,"max_named_graphs":16},
-"canonicalization":{"max_quads":32768,"max_input_bytes":1048576,
-"max_output_bytes":1048576,"max_hndq_calls":64,
-"max_permutation_steps":1048576},"describe":"OutgoingBlankNodeClosure"}
-```
-
-The fourteen integers in step 1 are the limits in rows 1 through 9 of Table 6, the
+The fourteen integers of step 1 are the limits in rows 1 through 9 of Table 6, the
 constants 128, 16384 and 20480, then the limits in rows 10 and 11. The three constants
 and `EVALUATION` encode limits of the zkVM method. Here they serve solely as digest
 inputs.
@@ -880,7 +861,7 @@ signature and the JSON spelling of each credential. The canonical documents dete
 ordered credential graphs up to blank-node renaming, and with them the issuer IRIs, as
 #mreq("VCQ-REQ-20") requires of an agreed commitment. Two hashes digest them: SHA-256 gives
 the document hash and the proof-configuration hash, and the effective in-proof hash gives
-$k$. Barring a collision of either, $k$ fixes the committed data, the salt, and the issuer, verification
+$k$. A #dfn[collision] of a hash is a pair of distinct inputs with the same digest. Barring a collision of either, $k$ fixes the committed data, the salt, and the issuer, verification
 method and key bytes of each key-table entry. The sets of profiles accepted by trust
 requirements lie outside it.
 
@@ -1006,7 +987,7 @@ This section is non-normative.
 The verifier chooses which keys to list for each issuer. The inference from a successful
 check to a statement signed by that issuer rests on four conditions.
 
-- The signature scheme is unforgeable for the keys used. The schemes are Ed25519
+- The signature scheme is unforgeable (EUF-CMA) for the keys used. The schemes are Ed25519
   #cite("RFC8032"), ECDSA on P-256 #cite("FIPS186-5") and BBS over BLS12-381
   #cite("CFRG-BBS"). For `ecdsa-sd-2023` this condition covers each proof-scoped key
   pair as well as the issuer key. The issuer destroys the proof-scoped private key after
@@ -1015,8 +996,8 @@ check to a statement signed by that issuer rests on four conditions.
 - The verifier assumes #dfn[BBS proof soundness]: a BBS proof verifies only if its
   producer knew a valid signature and the message scalars of the signed messages. Whether
   the producer knew the withheld messages themselves stays open.
-- SHA-256 and the effective in-proof hash provide #dfn[collision resistance]. Finding two
-  distinct inputs with the same digest is computationally infeasible.
+- SHA-256 and the effective in-proof hash are collision resistant: premises CR-SHA256
+  and, for Poseidon2-BN254, CR-P2 of the glossary of #msec("sec-premises").
 - The verifier's software correctly processes JSON-LD with its fixed context copies,
   canonicalizes RDF with RDFC-1.0, verifies the selected cryptosuite and evaluates SPARQL.
 
@@ -1203,21 +1184,19 @@ require H.
 Table 7: security properties by configuration and adversary. “n/a” marks properties
 that apply only to views, since full disclosure shows whole credentials.
 
-The following assessments give the reason and assurance for each code. The search
-estimates describe the best known generic attacks (#msec("sec-sec-agility")). A query in such
-an estimate is one call to the idealized function used in the analysis.
+The following assessments give the reason and assurance for each code. Premise ids such
+as CR-SHA256 refer to the glossary of #msec("sec-premises"), which states their generic
+classical and quantum bounds.
 
 - *R.* _Assumed_ on the software of Issue 3. Step 8 of `Verify` evaluates the query
   directly, so agreement with the result over the disclosed dataset is independent
   of cryptographic hardness.
-- *Ed.* Ed25519 unforgeability is _proved_ in #cite("BCJZ-2021") under the
-  #dfn[discrete logarithm assumption], which says that recovering the secret scalar
-  from the public point is infeasible. The proof models the hash as a #dfn[random
-  oracle], a public random function that answers consistently on repeated inputs.
-  Application to the verification equation depends on Issue 6.
-- *Ec.* ECDSA unforgeability is _proved_ in the #dfn[generic group model]
-  #cite("BROWN-2005"), in which a party works with group elements through group
-  operations and equality tests. The theorem requires a hash that is collision resistant
+- *Ed.* Under DL-Ed25519, the infeasibility of recovering the secret scalar from the
+  public point, with SHA-512 modeled as a random oracle (#msec("sec-premises")),
+  Brendel et al. _proved_ unforgeability for the Ed25519 variants they analyzed
+  #cite("BCJZ-2021"). Application to the verification equation depends on Issue 6.
+- *Ec.* ECDSA unforgeability is _proved_ in the generic group model of DL-P256
+  #cite("BROWN-2005"). The theorem requires a hash that is collision resistant
   and uniform, conditions on the function converting a curve point to a signature
   integer, and ephemeral private keys from a pseudorandom generator. That the issuer's
   P-256 signing procedure meets these hypotheses, including where it derives the
@@ -1226,7 +1205,7 @@ an estimate is one call to the idealized function used in the analysis.
   key pair (@sec-disc-sec-trust). _Assumed_: the editors know of no analysis of
   `ecdsa-sd-2023` as a whole.
 - *Bb.* BBS signature unforgeability is _proved_ in #cite("TESSARO-ZHU-2023") under the
-  $q$-strong Diffie–Hellman assumption, with $q$ the maximum number of signing queries,
+  two-group $q$-strong Diffie–Hellman assumption of DL-BLS12, with $q$ the maximum number of signing queries,
   for a fixed message count, sampled generators and a random signature exponent. For the
   #dfn[interactive protocol] of that paper, in
   which the verifier supplies a challenge during the exchange, special soundness is
@@ -1241,30 +1220,24 @@ an estimate is one call to the idealized function used in the analysis.
   `bbs-2023`.
 - *I.* The inference to whole credentials is _assumed_ on the four premises and the
   monotonicity argument of @sec-disc-sec-soundness (Issue 2).
-- *Q.* The property fails. A quantum computer can recover the signing key from its
-  public key by solving the discrete logarithm problem, _proved_ in #cite("SHOR-1997").
-- *H, Hq.* SHA-256 collision resistance is _assumed_. Generic collision search takes
-  about $2^128$ classical evaluations (H) or $2^85$ quantum queries (Hq) by the
-  Brassard–Høyer–Tapp algorithm #cite("BHT-1997").
-- *P, Pq.* Collision resistance of Poseidon2-BN254 is _assumed_. The output is one
-  field element of about 254 bits. The corresponding estimates are $2^127$ classical
-  evaluations (P) and $2^84$ quantum queries (Pq) #cite("BHT-1997"). Algebraic
-  cryptanalysis of #cite("POSEIDON2") has a shorter history than that of SHA-256.
-  The quantum assessment covers generic attacks only. The full disclosure cells of
-  panel (b) add H or Hq for the document and proof-configuration hashes inside $k$.
+- *Q.* The property fails. Shor's algorithm solves the discrete logarithm problems in
+  DL-Ed25519, DL-P256 and DL-BLS12, _proved_ in #cite("SHOR"). The recovered scalar
+  suffices to forge signatures.
+- *H, Hq.* CR-SHA256 is _assumed_, with its classical bound (H) or its quantum bound (Hq).
+- *P, Pq.* CR-P2 is _assumed_, with its classical bound (P) or its quantum bound (Pq).
+  The full disclosure cells of panel (b) add H or Hq for the document and proof-configuration hashes inside $k$.
 - *B, Bq.* Direct statement binding is _assumed_ on H or Hq for $h$ and determinism
   of the checks in @sec-disc-sec-binding. Across implementations it also assumes the same
   datatype recognition and comparison rules, and is open for filters over other datatypes
   (Issue 7).
-- *C, Cq.* Computational hiding is _assumed_ with SHA-256 modeled as a random function.
+- *C, Cq.* Computational hiding is _assumed_ under RF-SHA256.
   It requires a secret, independently drawn salt with high entropy, as supplied by
   the random draw in #rref("DISC-15"). An agreement needs to provide the same
   randomness and secrecy. A repeated commitment still links presentations (L).
-  For a uniform 256-bit salt whose guesses the adversary can test independently,
-  quantum search takes about $2^128$ queries #cite("GROVER-1996"), including for
-  a commitment recorded earlier.
-- *Cp, Cpq.* Computational hiding is _assumed_ on the salt conditions of C and Cq,
-  modeling Poseidon2-BN254 as a random function. Analysis of the concrete construction
+  The RF-SHA256 salt-search estimate also applies to a recorded commitment when the salt
+  is uniform, secret, used once and each guess can be tested independently.
+- *Cp, Cpq.* Computational hiding is _assumed_ under RF-P2 with the salt conditions of C
+  and Cq. Analysis of the concrete construction
   remains open (Issue 3).
 - *W, Wq.* The claim concerns an observer that has the presentation and public data but
   neither the base proof nor the label key. The holder and the operator of the holder
@@ -1276,7 +1249,7 @@ an estimate is one call to the idealized function used in the analysis.
   `bbs-2023` the signed N-Quad count, and information about the number of blank nodes
   that shuffled labels can convey #cite("VC-DI-BBS"). A pseudorandom label function alone
   does not exclude inference from labels, disclosed statements and positions. Wq takes
-  account of quantum search for the 256-bit key #cite("GROVER-1996"). The editors know of
+  account of quantum search for the 256-bit key #cite("GROVER"). The editors know of
   no analysis of either cryptosuite.
 // privacy-claims-allow: The interactive theorem and the assumption for a derived proof have separate assurance levels.
 - *Z.* Hiding the undisclosed messages even from an unbounded verifier is _proved_
@@ -1412,88 +1385,46 @@ This section is non-normative.
 #issue(4)[
   Vectors in the form of this specification are still to be published, so
   #mreq("VCQ-MTH-7") is open for both methods, as is the declaration of context copies
-  beyond those of #mreq("VCQ-DOC-3"), with their digests (#mreq("VCQ-MTH-5")). The planned set has, for each configuration: a query
-  request and credentials as JSON-LD\; one accepted exchange with every intermediate value,
-  from the document hashes or view hashes to the method proof\; one rejection for each
-  failing step of each algorithm of @sec-disc-algorithms and each binding row of Table 6\;
-  and, for `bbs-2023`, a derived proof whose presentation header is a request digest.
-  It also includes the queries `ASK {}` and `ASK { ?s ?p ?o }` and a correlated
-  `FILTER EXISTS` for #rref("DISC-3"), two holders that hold only a secured view, one
-  under each selective disclosure suite and the `bbs-2023` view with the header $h$, an
-  agreed commitment with an all-zero salt next to a random draw that needs a second draw,
-  two `bbs-2023` credentials of one issuer with and without a plan, with the first error
-  of Create, a held `bbs-2023` view whose presentation header is the digest of an earlier
-  request, refused with `RESULT_NOT_PROVABLE_ERROR` at Create step 8 and by a direct
-  `Prove`, and, once Issue 7 closes, one frame submitted with both booleans for a
-  `FILTER` over literals of an unrecognized datatype, of which only the specified result
-  is accepted. For codes L and N of Table 7 it includes paired presentations of each
-  configuration showing which values recur, and a test that reuses a full credential or
-  an `ecdsa-sd-2023` view under a second compatible request. For both full disclosure
-  suites it includes a credential whose JSON carries the language tag `en-US`, signed over
-  `@en-US` and refused at step 3 of #msec("sec-profile-rdfc"), and a control with the same
-  JSON signed over `@en-us` and accepted. #rref("DISC-17") is tested by passing `Order`
-  that control with one byte of its issuer record's `signedMessage` changed. `Parse`
-  refuses `1e0`, `1.0` and `-0` in either byte array, with `1` and `0` as controls.
+  beyond those of #mreq("VCQ-DOC-3"), with their digests (#mreq("VCQ-MTH-5")).
+  #cite("ZKSPARQL-IMPL") lists the planned set for each configuration.
 ]
 
-All tests read credentials as N-Quads, and those of `answers.rs` use the implementation's
-local request and presentation.
-
 #table(
-  columns: (1.5fr, 3.2fr),
-  table.header[Test file and subject][What it asserts],
-  [`vectors.rs`, derived proofs], [For two published examples of each of
-    #cite("VC-DI-ECDSA") and #cite("VC-DI-BBS"): the published derived proof verifies, under
-    `bbs-2023` with its published presentation header, and a change to each of its
-    components is rejected.],
-  [`vectors.rs`, signing input], [For both full disclosure suites, the signature
-    verifies over the two hashes, the second taken over canonical N-Quads with the escapes
-    of #cite("RDF-CANON").],
-  [`answers.rs`, exchange], [The four SHA-256 configurations are accepted for a supported
-    query. A
-    changed literal, proof value, commitment or result, and a request with other keys, are
-    rejected. Under `bbs-2023`, a derived proof made for one request is
-    rejected for a request with another challenge.],
-  [`answers.rs`, absence], [Under `ecdsa-sd-2023`, queries with `NOT EXISTS`, `MINUS`,
-    `OPTIONAL` and aggregates, and a query that is false over the views, are refused.],
-  [`answers.rs`, P-256 credential], [A published `ecdsa-rdfc-2019` credential, as N-Quads, is
-    accepted by full disclosure, and its commitment equals the one that the zkVM method's
-    relation computes outside its proof system.],
+  columns: (1.5fr, 1.5fr, 2.4fr),
+  table.header[Test file and subject][Operation][What it exercises],
+  [`vectors.rs`, derived proofs], [Derived-proof verification, `ecdsa-sd-2023` and
+    `bbs-2023`], [Two published examples per suite verify; changed components are rejected.],
+  [`vectors.rs`, signing input], [Signature check of full disclosure], [Both full
+    disclosure suites verify over the two hashes.],
+  [`answers.rs`, exchange], [`Prove` and `Verify`], [The four SHA-256 configurations;
+    changed inputs are rejected.],
+  [`answers.rs`, absence], [Prover refusals and Check Result, `ecdsa-sd-2023`], [The prover
+    refuses unsupported constructs and a query false over the views. The verifier rejects a
+    presented `false`.],
+  [`answers.rs`, P-256 credential], [`Verify` and `Commit`, `ecdsa-rdfc-2019`], [A
+    published credential is accepted; its commitment equals the zkVM relation's.],
 )
 
 Table 8: the tests in `proof-methods/answers/tests` at commit `93c687c`.
+#cite("ZKSPARQL-IMPL") states what each test asserts.
 
 #set heading(supplement: [Appendix B])
 
 = Appendix B: Implementation status <sec-disc-status>
 
-This section is non-normative. It describes `proof-methods/answers` at commit `93c687c` on
-13 December 2026. The work on Compute Request Digest that the sparq implementations share
-is noted in #msec("sec-method-specs").
+This section is non-normative. #cite("ZKSPARQL-IMPL") reports the status of
+`proof-methods/answers` against this specification.
 
 #table(
   columns: (1.4fr, 3.2fr),
   table.header[Part of this specification][In the implementation],
-  [Request, presentation and entry], [A local typed request and presentation. A request can
-    offer one method once per cryptosuite, the presentation names the cryptosuite, and a
-    repeated verification method IRI is refused. The five required members of `parameters`
-    are as specified.],
-  [Disclosed credentials (@sec-disc-proof)], [For every configuration a record of three
-    members: the N-Quads of the credential or view, the N-Quads of the proof configuration,
-    and the bytes of the signature or of the derived proof value. The JSON-LD form and its
-    conversion are pending.],
-  [Disclosure frame (@sec-disc-proof)], [The two outer objects and the two byte arrays, as
-    specified.],
-  [Configurations (Table 2)], [The four SHA-256 configurations. An `ecdsa-rdfc-2019` key
-    is a P-256 key.],
-
-  [In-proof hash (@sec-disc-hash)], [The code implements only the SHA-256 value of the
-    in-proof hash.],
-  [Graph names and labels (@sec-disc-names)], [Other labels than specified: a graph name
-    derived from a hash of the request digest and the index, and blank node labels that
-    count credentials from 1.],
-  [Result comparison], [Typed values, with the rows of a SELECT result sorted by the text
-    form of their terms. The canonical result of the main specification is pending.],
+  [Request, presentation and entry], [A local form],
+  [Disclosed credentials (@sec-disc-proof)], [N-Quads records. JSON-LD pending.],
+  [Disclosure frame (@sec-disc-proof)], [As specified],
+  [Configurations (Table 2)], [The four SHA-256 configurations],
+  [In-proof hash (@sec-disc-hash)], [SHA-256 only],
+  [Graph names and labels (@sec-disc-names)], [Other labels than specified],
+  [Result comparison], [Canonical result pending],
 )
 
 Table 9: the implementation and this specification.
@@ -1618,6 +1549,11 @@ informative implementation companion.
     sparq project. _SPARQL Query Answers over Verifiable Credentials_.
     Unofficial Proposal Draft, 14 December 2026. Published on this site as `zksparql-answers`.
   ]),
+  ("ZKSPARQL-ZKVM", [
+    sparq project. _zkVM Proof Method for SPARQL Query Answers_, the proof method
+    `urn:sparq:vcq:method:risc0-authenticated-rdf:v5`.
+    Unofficial Proposal Draft. Published on this site as `zksparql-zkvm-method`.
+  ]),
 ))
 
 == Informative references <sec-disc-refs-informative>
@@ -1626,18 +1562,15 @@ informative implementation companion.
   ("BCJZ-2021", [Brendel, J.; Cremers, C.; Jackson, D.; Zhao, M. #emph[The Provable Security
     of Ed25519: Theory and Practice]. IEEE Symposium on Security and Privacy, 2021.
     https://doi.org/10.1109/SP40001.2021.00042.]),
-  ("BHT-1997", [Brassard, G.; Høyer, P.; Tapp, A. #emph[Quantum Cryptanalysis of Hash and
-    Claw-Free Functions]. ACM SIGACT News 28(2), 1997.
-    https://doi.org/10.1145/261342.261346.]),
   ("BROWN-2005", [Brown, D. R. L. #emph[Generic Groups, Collision Resistance, and ECDSA].
     Designs, Codes and Cryptography 35, 2005. https://doi.org/10.1007/s10623-003-6154-z.]),
-  ("GROVER-1996", [Grover, L. K. #emph[A Fast Quantum Mechanical Algorithm for Database
+  ("GROVER", [Grover, L. K. #emph[A Fast Quantum Mechanical Algorithm for Database
     Search]. ACM Symposium on Theory of Computing, 1996.
     https://doi.org/10.1145/237814.237866.]),
   ("POSEIDON2", [Grassi, L.; Khovratovich, D.; Schofnegger, M. #emph[Poseidon2: A Faster
     Version of the Poseidon Hash Function]. AFRICACRYPT 2023.
     https://eprint.iacr.org/2023/323.]),
-  ("SHOR-1997", [Shor, P. W. #emph[Polynomial-Time Algorithms for Prime Factorization and
+  ("SHOR", [Shor, P. W. #emph[Polynomial-Time Algorithms for Prime Factorization and
     Discrete Logarithms on a Quantum Computer]. SIAM Journal on Computing 26(5), 1997.
     https://doi.org/10.1137/S0097539795293172.]),
   ("TESSARO-ZHU-2023", [Tessaro, S.; Zhu, C. #emph[Revisiting BBS Signatures].
@@ -1646,7 +1579,9 @@ informative implementation companion.
   ("ZK-MERKLE-CRYPTOSUITE", [The sparq project. #emph[Merkle-Root Cryptosuites for RDF
     Verifiable Credentials]. Unofficial Proposal Draft, 2026. Published on this site as
     `zk-merkle-cryptosuite`.]),
-  ("ZKSPARQL-ZKVM", [The sparq project. #emph[zkVM Proof Method for SPARQL Query Answers].
-    Published on this site as `zksparql-zkvm-method`.]),
+  ("ZKSPARQL-IMPL", [The sparq project. #emph[Implementation Report for SPARQL Query Answers
+    over Verifiable Credentials]. Non-normative report, 2026. Published on this site as
+    `zksparql-implementation-report`.
+    #link("../zksparql-implementation-report/")[../zksparql-implementation-report/]]),
 
 ))

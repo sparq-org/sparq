@@ -94,7 +94,7 @@ This document describes a research prototype. It has had no external security au
 
 The text was written against revision `93c687c` of the sparq repository and version 3.0.6 of
 the RISC Zero zkVM #cite("RISC0-ZKVM"). The code of that revision differs from this
-document in places that the sparq project tracks as implementation tasks (@sec-zkvm-status). Some of the differences concern the program that the
+document in places that the sparq project tracks as implementation tasks (#cite("ZKSPARQL-IMPL")). Some of the differences concern the program that the
 method proves, so no program built from that revision meets the approval condition of this
 document, and the repository holds no proof object for the program of that revision.
 
@@ -532,7 +532,7 @@ therefore precedes `9007199254740993`. A comparison alone, by an operator or und
 
 "Implemented" names the entry points of Table 14 at revision `93c687c` of the sparq
 repository, with their forms of issuer policy and signature modes. "Tests" names the kinds
-of implementation test of @sec-zkvm-vectors that cover the row: _native_ tests run the code
+of implementation test of #cite("ZKSPARQL-IMPL") that cover the row: _native_ tests run the code
 outside the zkVM, and _executor_ tests run the compiled guest program in the zkVM up to the
 journal. "Vector" states whether a published test vector on the documents of the main
 specification covers the row\; none does yet (Issue 4). For a row that the method leaves
@@ -585,6 +585,10 @@ Digital Signature Algorithm (ECDSA) #cite("VC-DI-ECDSA").
   [`vcq:MerkleRoot`], [`schnorr-poseidon2-merkle-2026`], [none], [none], [none], [none],
     [A suite row whose guest program computes the member's Poseidon2 hashes and verifies
     Schnorr signatures over Baby Jubjub would support the row.],
+  [`vcq:MerkleRoot`], [`lms-poseidon2-merkle-2026`], [none], [none], [none], [none],
+    [A suite row whose guest program computes the member's Poseidon2 hashes and verifies
+    its stateful hash-based signatures over Poseidon2 (`sec-mrk-hbs` of
+    #cite("ZK-MERKLE-CRYPTOSUITE")) would support the row.],
   [`vcq:MerkleRoot`], [`mldsa44-sha256-merkle-2026`], [none], [none], [none], [none], [A suite
     row whose guest program recomputes the leaves and root under the original SHA-256
     profile with the base key profile and the timezone reading of #cite("XMLSCHEMA11-2"),
@@ -644,13 +648,12 @@ Check Revealed Signature Records (#msec("sec-alg-records")).
 The key bytes of a row are the bytes of the Multikey of #msec("sec-key-conversion") after
 its two-byte header. Let $c$ be the configuration hash of $P$.
 
-- With `eddsa-rdfc-2022` and `ecdsa-rdfc-2019`, the #dfn[RDFC suites], $d$ is the SHA-256 digest of the canonical
-  N-Quads of $G$, $m$ is $c$ followed by $d$, 64 bytes, which is the hash data of
-  #cite("VC-DI-EDDSA") and #cite("VC-DI-ECDSA"), and $e$ is $d$. The profile's Verify
-  Proof writes every language tag in lower case before canonicalization
-  (#msec("sec-profile-rdfc")), as Convert Payload does for $G$ (#msec("sec-conversion")),
-  so for a credential that Obtain Credential Graph admits this $m$ is the hash data of the
-  issuer, and an issuer signature over a tag in another case fails there.
+- With `eddsa-rdfc-2022` and `ecdsa-rdfc-2019`, the #dfn[RDFC suites], $d$ is the SHA-256
+  digest of the canonical N-Quads of $G$, $m$ is $c$ followed by $d$, 64 bytes, and $e$ is
+  $d$. Because step 3 of #msec("sec-profile-rdfc") and Convert Payload
+  (#msec("sec-conversion")) both write language tags in lower case, $m$ is the
+  `signedMessage` of step 4 of that profile for every credential that Obtain Credential
+  Graph admits.
 - With `eddsa-sha256-merkle-2026`, the #dfn[Merkle suite], $m$ is the suite's signed message for the tree salt, the
   number of quads of $G$, the Merkle root of the leaves of these quads, and $c$, 32 bytes
   #cite("ZK-MERKLE-CRYPTOSUITE"). $d$ is $m$. $e$ is the in-proof digest of the number of
@@ -1790,9 +1793,11 @@ for this revision's program, remain outstanding.
   machine checking. The service-level error bound is open and conformance of
   the guest remains an implementation task. Closing this issue requires a
   reviewed proof for the service with a bound adding the B1 knowledge error
-  to the advantages for SHA-256 collision finding and signature forgery,
-  reviewed proofs for the encodings, reviewed arguments for the two assumed
-  steps of completeness and for commitment hiding, and an audit of a
+  to the advantages against CR-SHA256 and EUF-CMA (#msec("sec-premises")), including
+  EUF-CMA of Ed25519 under the verification that #cite("VC-DI-EDDSA") permits, which
+  revealed mode with `eddsa-rdfc-2022` assumes (Table 13, note (d)), reviewed proofs for the encodings, reviewed arguments for the two assumed
+  steps of completeness and for both hiding claims under RF-SHA256 (Table 13, notes (g), (k)
+  and (l)), and an audit of a
   conforming guest. Replay resistance (Table 13, note (n)) rests on a challenge store
   shared by all instances of the verifier service that performs Accept as one indivisible
   operation (#mreq("VCQ-ALG-13")). A reviewed argument that a store does so under
@@ -1853,7 +1858,7 @@ for this revision's program, remain outstanding.
   decided in the main specification, under which a method that fixes its evaluation
   (#mreq("VCQ-ANS-4")) lists cases of that evaluation and decides a direct call of `Prove`
   by it, together with a statement of the guest's order of evaluation, vectors for the two
-  lists and the direct calls of Appendix A with the outcomes that reading gives, close this
+  lists and the direct calls of `Prove` planned in #cite("ZKSPARQL-IMPL") with the outcomes that reading gives, close this
   issue. Step 2 of `Prove` in #cite("ZKSPARQL-TEE") applies the same rule to a supplied
   result (its Issue 6), so one procedure for those decisions serves both methods.
 ]
@@ -1963,12 +1968,8 @@ claims the property, the assurance word of #mreq("VCQ-MTH-6") with the issue tha
 the step. The analysis of the selected parameters is outstanding (Issue 3), and Issue 2
 covers a bound on the method's error.
 
-A #dfn[random oracle] models a hash as a random function that gives the same
-answer each time it receives the same input. In the quantum version the
-adversary can query it on a superposition of inputs. The #dfn[generic bilinear group model] gives the adversary
-access to group operations and the pairing through abstract interfaces, hiding
-details of the representation of group elements. A #dfn[discrete logarithm]
-is the scalar that generates a given group element from a known base.
+The notes use the premise identifiers, definitions and available generic attack estimates
+in #msec("sec-premises"). B1 and B2 are KS and ZK there for the selected backend.
 
 #[
 #set text(size: 8.5pt)
@@ -2026,7 +2027,7 @@ rows of Table 4, each with the in-proof hash SHA-256 (#rref("ZKVM-34")). A quant
 adversary can defeat issuer authenticity in every registered configuration and hence
 soundness of the answer as a whole.
 
-/ (a): The hash-based argument relies on a random oracle and the conjectures of
+/ (a): The hash-based argument models its hash as a random oracle and relies on the conjectures of
   #cite("RISC0-SECURITY"). #cite("STARK") treats the family, and the pinned parameters
   await analysis. Assurance: assumed (Issue 3).
 / (b): As (a), on weaker grounds: quantum random-oracle techniques #cite("QROM-ARGS")
@@ -2035,30 +2036,30 @@ soundness of the answer as a whole.
 / (c): The publisher describes zero knowledge of succinct receipts as a design goal, and
   no argument covers the recursive proof (Issue 3). Recorded receipts remain available for
   later analysis.
-/ (d): Ed25519 #cite("ED25519-SEC") for suites 0 and 1, and ECDSA over P-256
-  #cite("VC-DI-ECDSA") for suite 2, resist forgery. G6 checks the signature in hidden mode
-  and the verifier service in revealed mode. Assurance: assumed (Issue 2).
-/ (e): A quantum adversary can recover the signing key of every registered suite
-  #cite("SHOR"). The ML-DSA-44 member targets this adversary and would need its own row
+/ (d): EUF-CMA of Ed25519 #cite("ED25519-SEC") under the strict checks of #rref("ZKVM-29")
+  and MRK-31 of #cite("ZK-MERKLE-CRYPTOSUITE") (DL-Ed25519), and of ECDSA over P-256
+  #cite("VC-DI-ECDSA") for suite 2 (DL-P256). G6 checks the signature in hidden mode and the
+  verifier service in revealed mode. In revealed mode with suite 0 the service applies the
+  verification of #cite("VC-DI-EDDSA"), which admits the equation of §5.1.7 of
+  #cite("RFC8032") with the factor 8, and the argument assumes EUF-CMA (#msec("sec-premises"))
+  of Ed25519 under that verification. Assurance: assumed (Issue 2).
+/ (e): A quantum adversary can recover the signing key of every registered suite (quantum
+  bounds of DL-Ed25519 and DL-P256). The ML-DSA-44 member targets this adversary and would need its own row
   of Table 4.
 / (f): The signed message exposes the unsalted document hash $d$, so a verifier can test
   guessed content by direct comparison. The comparison needs no quantum computation.
-/ (g): The argument assumes a fresh, unpredictable tree salt for each credential and
-  models SHA-256 as a random function (MRK-18, MRK-26 of #cite("ZK-MERKLE-CRYPTOSUITE")).
-  Against a quantum adversary the search margin is reduced #cite("GROVER"). Assurance:
-  assumed (Issue 2).
+/ (g): The argument assumes a fresh, unpredictable tree salt for each credential (MRK-18,
+  MRK-26 of #cite("ZK-MERKLE-CRYPTOSUITE")) and RF-SHA256, with its quantum bound in the
+  quantum column. Assurance: assumed (Issue 2).
 / (h): Suite 2 has hidden mode alone.
-/ (i): B3, the injective encodings of @sec-zkvm-binding and the collision resistance of
-  SHA-256. Generic collision search takes about $2^128$ evaluations. Assurance: assumed
+/ (i): B3, the injective encodings of @sec-zkvm-binding and CR-SHA256. Assurance: assumed
   (Issue 2).
-/ (j): As (i). Generic quantum collision finding takes about $2^85$ oracle queries
-  #cite("BHT"). Assurance: assumed (Issue 2).
-/ (k): Random-function model for an independent, secret, high-entropy salt
-  (#rref("ZKVM-28")). For an agreed salt the agreement has to draw and guard the salt in
+/ (j): As (i), with the quantum bound of CR-SHA256. Assurance: assumed (Issue 2).
+/ (k): RF-SHA256 for an independent, secret, high-entropy salt (#rref("ZKVM-28")). For an agreed salt the agreement has to draw and guard the salt in
   the same way. A salt holder can test guesses (@sec-zkvm-hiding), and a repeated $k$
   links presentations. Assurance: assumed (Issue 2).
-/ (l): As (k). For a uniform, independently testable 256-bit salt, generic quantum search
-  takes about $2^128$ queries #cite("GROVER"). Assurance: assumed (Issue 2).
+/ (l): As (k), with the quantum bound of RF-SHA256 for a uniform, independently testable
+  256-bit salt. Assurance: assumed (Issue 2).
 / (m): Unlinkability rests on B2, which is open (c), on commitment hiding and on the
   observations of @sec-zkvm-link.
 / (n): Accept consumes the challenge as one indivisible operation of a store that all
@@ -2067,13 +2068,14 @@ soundness of the answer as a whole.
 / (o): The argument of @sec-zkvm-soundness from B1, issuer authenticity and binding in
   the same column. Assurance: assumed (Issue 2, and Issue 3 for B1).
 / (p): Issuer authenticity fails (e), and with the Groth16 receipt B1 fails too (r).
-/ (q): #cite("GROTH16") uses the generic bilinear group model. The setup (Table 6), the
+/ (q): For the outer proof, #cite("GROTH16") (Theorem 2) establishes knowledge soundness in
+  the generic bilinear group model defined under DL-BN254. The setup (Table 6), the
   correctness of the verification circuit and B1 of the inner succinct receipt are
   separate assumptions. Assurance: assumed (Issue 3).
-/ (r): A quantum adversary can recover discrete logarithms in the pairing groups
-  #cite("SHOR").
-/ (s): Perfect zero knowledge in #cite("GROTH16") means that simulated and real proofs have
-  identical distributions. The claim, the verifier parameters and the metadata outside the
+/ (r): A quantum adversary can recover discrete logarithms in the pairing groups of
+  BN254, which the Groth16 receipt uses #cite("RISC0-SECURITY") (quantum bound of
+  DL-BN254).
+/ (s): #cite("GROTH16") gives perfect ZK for the proof. The claim, the verifier parameters and the metadata outside the
   proof await analysis. Assurance: assumed for the proof (Issue 3).
 / (t): As (s): equality of distributions holds for a quantum observer too, and the
   information outside the proof awaits the same analysis. Assurance: assumed (Issue 3).
@@ -2212,244 +2214,41 @@ This section is non-normative.
   The vectors covering each operation required by #mreq("VCQ-MTH-7") remain
   to be published. The entry points of Table 14 use their own inputs. A
   receipt for the program of that revision is also outstanding. Publishing
-  the following positive, negative and guest approval cases on the main
-  specification's documents would close this issue.
+  the positive, negative and guest approval cases of the plan in
+  #cite("ZKSPARQL-IMPL") on the main specification's documents would close this issue.
 ]
 
-The planned positive cases run SELECT, ASK and CONSTRUCT for each of P1 to P7 on each
-registered backend with SHA-256. Each case with one query form on one backend assumes one
-combination (@sec-zkvm-conformance).
+The positive vectors of that plan, P1 to P7, each run SELECT, ASK and CONSTRUCT on each
+registered backend with SHA-256 and give the inputs and outputs of each operation. The plan
+groups its negative and guest approval cases by operation.
 
-+ *P1.* `eddsa-rdfc-2022`, listed keys, hidden.
-+ *P2.* `eddsa-rdfc-2022`, listed keys, revealed.
-+ *P3.* `eddsa-rdfc-2022`, open issuers, revealed.
-+ *P4.* `ecdsa-rdfc-2019`, P-256, listed keys, hidden.
-+ *P5.* `eddsa-sha256-merkle-2026`, listed keys, hidden.
-+ *P6.* `eddsa-sha256-merkle-2026`, listed keys, revealed.
-+ *P7.* `eddsa-sha256-merkle-2026`, open issuers, revealed.
-
-Each case gives each operation's inputs and outputs, including the request
-bytes, canonical N-Quads and $h$, entry and approval data, credentials and
-keys, ordered graphs, the values $m$, $d$ and $e$ of each credential (G5), salts, policy digest, commitment, guest request and
-input, result before and after encoding, journal, receipt for each registered
-backend, `proofValue`, presentation and verification outcome. The receipt and
-`proofValue` are examples for every backend, and fixed inputs of the vectors of `Verify`
-(@sec-zkvm-conformance).
-
-Negative cases cover every failing step of every operation, each case of
-#rref("ZKVM-7") and each limit in Tables 8 and 9. They give the expected
-error and the first step at which it occurs. They include the following cases, grouped by
-operation.
-
-- *Direct calls of `Prove`.*
-  - `SELECT ?x WHERE { ?x <urn:p> "v" }` over two blank-node subjects with
-    `canonHashCalls` 1, with its result supplied as `x.result`: refusal at step 2.
-  - The same query with `LIMIT 2` over two IRI subjects and two blank-node subjects with
-    `canonHashCalls` 1, whose approved guest keeps the IRIs, with the pair of blank nodes
-    supplied as `x.result`: refusal at step 3.
-  - `SELECT ?x ?y WHERE { ?x <urn:p> ?y } LIMIT 2` over two matches of IRIs alone and the
-    matches $(a, a)$ and $(a, b)$ for distinct blank nodes $a$ and $b$, with `canonQuads` 7
-    and ample other limits, whose approved guest keeps the IRIs, with the blank-node slice
-    supplied as `x.result`: refusal at step 3 in each of its two row orders.
-  - `ASK { ?s ?p ?o }` over one credential with the canonical result of `false` supplied
-    as `x.result`: failure at step 3.
-  - `SELECT ?x WHERE { VALUES ?x { <urn:ex:a> } }` with `limits.resultRows` 1 and two
-    copies of `<urn:ex:a>` supplied as `x.result`, which no evaluation gives: failure at
-    step 3.
-  - The following query, with ample limits.
-    ```sparql
-    PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
-    SELECT (IF(?d = "2025-01-01Z"^^xsd:date, <urn:ex:a>, <urn:ex:b>) AS ?x)
-    WHERE {
-      { SELECT ?d WHERE {
-          VALUES ?d { "2025-01-02Z"^^xsd:date "2025-01-01"^^xsd:date }
-        } LIMIT 1 }
-    }
-    ```
-    Where the approved guest keeps January 2 and `<urn:ex:a>` is supplied, which only the
-    evaluation that keeps January 1 gives, under case 6 of #rref("ZKVM-7"): refusal at
-    step 3. Where it keeps January 1 and `<urn:ex:c>` is supplied, which no evaluation
-    gives: failure at step 2.
-  - The following query, with ample limits, over a credential graph whose only triples
-    with the predicate `<urn:ex:p>` are `_:a <urn:ex:p> _:a .` and `_:a <urn:ex:p> _:b .`
-    for distinct blank nodes, where the approved guest keeps January 2.
-    ```sparql
-    PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
-    SELECT ?x ?y WHERE {
-      { SELECT ?d WHERE {
-          VALUES ?d { "2025-01-02Z"^^xsd:date "2025-01-01"^^xsd:date }
-        } LIMIT 1 }
-      ?x <urn:ex:p> ?y .
-      FILTER (?d = "2025-01-01Z"^^xsd:date)
-    }
-    ```
-    Only the evaluation that keeps January 1 gives the two solutions, under case 6 of
-    #rref("ZKVM-7"). Supplied as `x.result` with the bindings of `?x` and `?y` in the order
-    `(b0, b0), (b0, b1)`, whose round trip returns other bytes: refusal at step 3, at the
-    normal-form test. Supplied in the order `(b0, b1), (b0, b0)`, whose result member
-    differs from that of the journal: refusal at step 3.
-- *`Verify`.*
-  - A direct call with the receipt of a revealed-mode presentation over one credential
-    whose record has `credentialIndex` 1 in place of 0: failure at step 3.
-  - A call with the statement of one request and a second request that differs from it in
-    the challenge alone: failure at step 3.
-- *Build Input Dataset and `Order`.*
-  - A credential whose `created` value has a fraction of a second: `Order` fails at step 2.
-  - A credential whose issuer record has a `signedMessage` other than $m$: `Order` fails
-    at step 3.
-  - Two otherwise identical valid credentials whose source documents spell a language tag
-    `en-US` and `en-us`: `Order` rejects the repeat at step 3.
-  - A credential whose issuer signed N-Quads that keep the tag `@en-US`, whose signature
-    fails in the profile's Verify Proof: Obtain Credential Graph raises
-    `CREDENTIAL_NOT_ADMITTED_ERROR` at step 1 of Build Input Dataset.
-  - A credential that names a context other than the two protocol contexts, which the
-    context loader refuses, so that Obtain Credential Graph raises
-    `CREDENTIAL_NOT_ADMITTED_ERROR`: as a further element of its `@context` after
-    `https://www.w3.org/ns/credentials/v2`, refused at the profile's Verify Proof before
-    Convert Payload runs, and, separately, only in a scoped context.
-  - An `eddsa-sha256-merkle-2026` credential under listed keys, with ample other limits,
-    whose graph has the four triples of `<urn:ex:vc>` with the predicates `rdf:type` (object
-    `VerifiableCredential` of the credentials vocabulary), `issuer` (object
-    `<https://example.org/i>`), `credentialSubject` (object `<https://example.org/é>`) and
-    `<https://example.org/p>` (a string of $n$ characters `a`): with $n$ 7850 its document
-    of #rref("ZKVM-18") takes 8192 bytes and Build Input Dataset succeeds\; with $n$ 7851,
-    `BOUND_EXCEEDED_ERROR` at step 3 of Build Input Dataset.
-- *The guest program.* Each of the following gives no journal: guest inputs that each fail
-  one of G4, G7 and G8 alone\; a hidden-mode guest input whose only defect is a signature
-  that fails the rule of the suite (G6)\; a guest input whose RDFC document has a language
-  tag in mixed case (G1)\; and a guest input with an issuer IRI of 513 bytes and every
-  other value valid (G2).
-- *`DecodeResult`.*
-  - A CONSTRUCT result member whose N-Quads write a language tag as `@en-US` fails. The
-    same member with `@en-us` succeeds.
-  - For the unordered
-    `SELECT ?v WHERE { VALUES ?v { <https://example.org/z> <https://example.org/é> } }`,
-    alternative 0 with the tuples `<https://example.org/z>` then `<https://example.org/é>`
-    succeeds. The same member with a cell that writes `é` as `\u00E9` fails.
-  - For `SELECT ?x WHERE { VALUES ?x { <urn:ex:a> <urn:ex:b> } } ORDER BY ?x`, alternative
-    0 with `vars` `["x"]` and order word 1: with the tuples `<urn:ex:a>` then `<urn:ex:b>`,
-    in ascending order, `DecodeResult` succeeds. With the tuples reversed, it fails at the
-    row-order check.
-- *The test of the result limits.* One canonical SELECT result that binds a blank node,
-  whose result table counts $N$ bytes under Table 8: with `canonInputBytes` $N$ the test
-  succeeds, and with $N - 1$ it gives a limit failure.
-- *Create Answer Presentation.*
-  - A CONSTRUCT whose result has no triple: no guest journal, and
-    `RESULT_NOT_PROVABLE_ERROR` at step 8.
-  - A run of `Evaluate` that exceeds the prover's bound: `PROOF_CREATION_ERROR` at step 8.
-  - A query with `EXISTS` over a credential graph that contains a blank node, whose answer
-    fits every limit: no guest journal, and `RESULT_NOT_PROVABLE_ERROR` at step 8.
-  - `SELECT (1e308 * 1e308 AS ?x) WHERE {}` (case 9 of #rref("ZKVM-7")):
-    `RESULT_NOT_PROVABLE_ERROR` at step 8.
-  - `CONSTRUCT { <urn:ex:s> <urn:ex:p> <urn:ex:o> } WHERE {}`, whose one line
-    `<urn:ex:s> <urn:ex:p> <urn:ex:o> .` with its line feed counts 35 bytes, with ample
-    other limits: with `canonInputBytes` 34, `Evaluate` raises `RESULT_NOT_PROVABLE_ERROR`
-    at its step 5 and Create Answer Presentation at step 8, before consent\; with 35 the
-    result reaches the consent decision.
-  - `CONSTRUCT { <urn:ex:s> <urn:ex:p> <https://example.org/é> } WHERE {}`, whose one triple,
-    written as a line of the dataset text with `é` as itself, counts 49 bytes with its line
-    feed, with ample
-    other limits: with `canonInputBytes` 48, `RESULT_NOT_PROVABLE_ERROR` at step 8, before
-    consent\; with 49 the result reaches the consent decision.
-- *`ResultKind`.* A request for ASK that lists hidden and revealed mode, beside a verifier
-  component that implements revealed ASK and hidden SELECT alone, gives at that component
-  an error of `ResultKind` for hidden mode, so its service may not list the entry
-  (#mreq("VCQ-REQ-15")). With a component that also implements hidden ASK, a prover that
-  implements hidden ASK alone obtains acceptance. For an `eddsa-rdfc-2022` entry under listed
-  keys with no agreed commitment, that prover's `Supports` returns `ok`, its `ResultKind`
-  returns exact answer for hidden mode, and its `ResultKind` returns an error for revealed
-  mode.
-- *Support.* A verifier component that implements, on one backend, the combination of P1
-  for ASK alone, given the request and entry of the positive P7 ASK case on that backend:
-  `Supports` fails at step 3, and `ResultKind` returns an error for revealed mode.
-
-Guest approval cases include the following.
-
-- *`ORDER BY` on `xsd:date`.* Values with equal starting instants, in both input orders and
-  both directions: for `"2025-01-01Z"^^xsd:date` with `"2025-01-01+00:00"^^xsd:date`, and
-  for `"2025-01-01"^^xsd:date` with `"2025-01-01Z"^^xsd:date`, the value order ties and the
-  comparison of terms decides. In each direction the row with `"2025-01-01+00:00"` precedes
-  the row with `"2025-01-01Z"`, and the row with `"2025-01-01"` precedes the row with
-  `"2025-01-01Z"`.
-- *Case 6 in a filter.* A pair of case 6 inside `FILTER`, `IN` and `NOT IN`: no journal,
-  and `Evaluate` raises `RESULT_NOT_PROVABLE_ERROR`.
-- *Numeric order.* `ORDER BY` over `9007199254740993` and `9007199254740992e0`, which `=`
-  finds equal, in both input orders: the row with the double first in ascending direction
-  and last in descending direction. `FILTER(?a = ?b)` over the two keeps the pair.
-- *ASK encoding.* For `ASK {}`, `EncodeResult` maps `{"boolean":true,"head":{}}` to
-  `01 00 00 00 01 00 00 00`. Given those eight bytes, `DecodeResult` returns the original
-  JSON bytes.
-- *Infinite operand.*
-  `PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT ("INF"^^xsd:double * 2e0 AS ?x) WHERE {}`:
-  the result `"INF"^^xsd:double`, outside case 9.
-- *Result table.* An unordered SELECT with one variable and one solution that binds a
-  blank node: the result table `_:row0 t:type t:Row`, `_:value0 t:type t:Value` and
-  `_:row0 t:column0 _:value0`, and the cell `_:c14n1`.
-- *Merkle timezone grammar.* With the Merkle suite, an ASK whose `FILTER` compares a
-  credential value `"2000-02-29T00:00:00+05:30"^^xsd:dateTime` by `=` with the constant
-  `"2000-02-29T00:00:00Z05:30"^^xsd:dateTime`, which is ill-typed under the timezone grammar
-  of #cite("XMLSCHEMA11-2"): the filter drops the solution and ASK returns false.
-- *Merkle integer values.* With the Merkle suite, `"01"^^xsd:integer` and
-  `"1"^^xsd:integer` as two values of one property: `FILTER(?a = ?b)` keeps the pair and
-  `SELECT DISTINCT` returns both.
-- *Ties up to labels.* An unordered SELECT whose solutions tie up to blank-node labels: the
-  accepted bytes (Issue 9).
-- *Dataset choice and row order, ordered.* `SELECT ?x ?y WHERE { ?x <urn:p> ?y } ORDER BY ?x`
-  over two solutions $(a, a)$ and $(a, b)$ for distinct blank nodes $a$ and $b$, run with
-  each dataset choice and with the rows of the authorization table in different orders:
-  result members equal byte for byte.
-- *Row order, slice.* A query with `LIMIT` and no `ORDER BY` that permits more than one
-  slice, run with the rows of the authorization table in different orders: one result.
-- *Agreed commitment.*
-  `SELECT ?x WHERE { VALUES ?x { <https://a.example/> <https://a.example/long> } } LIMIT 1`
-  with `canonOutputBytes` 22, run with each dataset choice and a matching agreed commitment:
-  both runs refuse, or both publish the same result member.
-- *Result limits on $f$ and $r$.* `SELECT ?p ?x WHERE { <urn:ex:s> ?p ?x }` over a
-  credential that gives `<urn:ex:s>` the predicates `urn:ex:p0` to `urn:ex:p8`, each with
-  its own blank node, `urn:ex:p9` with two further blank nodes $a$ and $b$, and `urn:ex:pz`
-  with $a$, where the approved guest lists $a$ before $b$ and the round trip of G12 lists
-  $b$ first, so that the result table of $r$ counts one byte more than that of $f$. With
-  `canonInputBytes` equal to the count for $r$, both dataset choices publish. With one less,
-  both end in `RESULT_NOT_PROVABLE_ERROR` at step 8 of Create Answer Presentation, before
-  consent.
-
-*Implementation tests.* Relative to `zk/sparql-evaluator/`, native tests run
-guest, host and adapter code outside the zkVM (`model/tests/`,
-`host/tests/authenticated_rdf.rs`, `host/src/open_issuers.rs`,
-`../../proof-methods/answers/tests/answers.rs`). The adapter tests use its
-disclosed witness replay, which declares the IRI
-`urn:sparq:vcq:method:development-replay:v5`, serializes the witness and
-evaluates it again, and construct the runner-backed method alongside. The
-opt-in executor tests in `host/tests/actual_authenticated_rdf.rs` run the
-compiled guest in the zkVM up to journal production. Receipt generation and
-verification are outside the default run. The method register records a
-SELECT receipt for an earlier revision with a different image ID.
+#table(
+  columns: (auto, 1fr, auto, auto),
+  table.header([*Vector*], [*Suite*], [*Issuer policy*], [*Mode*]),
+  [P1], [`eddsa-rdfc-2022`], [listed keys], [hidden],
+  [P2], [`eddsa-rdfc-2022`], [listed keys], [revealed],
+  [P3], [`eddsa-rdfc-2022`], [open issuers], [revealed],
+  [P4], [`ecdsa-rdfc-2019`, P-256], [listed keys], [hidden],
+  [P5], [`eddsa-sha256-merkle-2026`], [listed keys], [hidden],
+  [P6], [`eddsa-sha256-merkle-2026`], [listed keys], [revealed],
+  [P7], [`eddsa-sha256-merkle-2026`], [open issuers], [revealed],
+)
 
 = Appendix B: Implementation status <sec-zkvm-status>
 
 This section is non-normative.
 
-Table 14 describes the sparq entry points at revision `93c687c`. The normative text states
-the intended method.
+Table 14 names the sparq entry points at revision `93c687c` that Table 3 cites.
+#cite("ZKSPARQL-IMPL") describes their capabilities and the status of the code.
 
 #table(
   columns: (163pt, 1fr),
-  table.header([*Entry point*], [*Capabilities*]),
-  [Low-level host \ `zk/sparql-evaluator/host`],
-  [All three suites. Listed keys in both modes for Ed25519, hidden only for P-256. Open issuers with a key table and signatures alongside the receipt. Succinct receipts with development mode disabled. Its own request structure and nonce. Member-wise journal comparison.],
-  [Protocol host \ `host/src/vcq_authenticated.rs` under `zk/sparql-evaluator/`],
-  [`eddsa-rdfc-2022` with listed keys and hidden mode. Unordered SELECT, ASK and CONSTRUCT. The nonce hashes the stored-request digest and a descriptor digest.],
-  [Answers adapter \ `proof-methods/answers`],
-  [`eddsa-rdfc-2022` and `ecdsa-rdfc-2019`, with `eddsa-sha256-merkle-2026` selectable. With a configured runner and an image ID: listed keys, hidden mode, SELECT and ASK. Without a runner it performs disclosed witness replay under another method IRI. Uses its own request digest and empty `parameters`.],
+  table.header([*Entry point*], [*Code*]),
+  [Low-level host], [`zk/sparql-evaluator/host`],
+  [Protocol host], [`host/src/vcq_authenticated.rs` under `zk/sparql-evaluator/`],
+  [Answers adapter], [`proof-methods/answers`],
 )
-Table 14: implementation entry points. Their interfaces use local request
-types and operation names. Related methods run the evaluation code natively
-and in a trusted execution environment.
-
-The code implements the in-proof hash SHA-256, the one value of this method IRI. It does
-not yet meet every requirement of this draft. The project
-tracks differences from this specification as implementation tasks keyed by
-requirement identifier.
+Table 14: implementation entry points.
 
 = Appendix C: Requirement index <sec-zkvm-req-index>
 
@@ -2570,7 +2369,7 @@ This section is non-normative.
     W3C Recommendation, 21 March 2017.]),
   ("ZK-MERKLE-CRYPTOSUITE", [sparq project.
     #link("../zk-merkle-cryptosuite/")[_Merkle-Root Cryptosuites for RDF Verifiable Credentials_].
-    Unofficial Proposal Draft, 14 December 2026. `zk-merkle-cryptosuite`.]),
+    Unofficial Proposal Draft, 14 December 2026, revision of 15 December 2026. `zk-merkle-cryptosuite`.]),
   ("ZKSPARQL-ANSWERS", [sparq project.
     #link("../zksparql-answers/")[_SPARQL Query Answers over Verifiable Credentials_].
     Unofficial Proposal Draft, 14 December 2026. `zksparql-answers`.]),
@@ -2590,9 +2389,6 @@ This section is non-normative.
   ("GROTH16", [J. Groth.
     #link("https://eprint.iacr.org/2016/260")[_On the Size of Pairing-Based Non-interactive Arguments_].
     EUROCRYPT 2016. IACR Cryptology ePrint Archive, report 2016/260.]),
-  ("GROVER", [L. K. Grover.
-    #link("https://doi.org/10.1145/237814.237866")[_A Fast Quantum Mechanical Algorithm for Database Search_].
-    Proceedings of the 28th ACM Symposium on Theory of Computing, 1996.]),
   ("POSEIDON2", [L. Grassi, D. Khovratovich and M. Schofnegger.
     #link("https://eprint.iacr.org/2023/323")[_Poseidon2: A Faster Version of the Poseidon Hash Function_].
     AFRICACRYPT 2023. IACR Cryptology ePrint Archive, report 2023/323.]),
@@ -2617,6 +2413,9 @@ This section is non-normative.
   ("ZKSPARQL-DISCLOSURE", [sparq project.
     #link("../zksparql-disclosure-methods/")[_Disclosure Proof Methods for SPARQL Query Answers_].
     Unofficial Proposal Draft, 14 December 2026. `zksparql-disclosure-methods`.]),
+  ("ZKSPARQL-IMPL", [sparq project.
+    #link("../zksparql-implementation-report/")[_Implementation Report for SPARQL Query Answers over Verifiable Credentials_].
+    Unofficial Proposal Draft, 16 December 2026. `zksparql-implementation-report`.]),
   ("ZKSPARQL-TEE", [sparq project.
     #link("../zksparql-tee-method/")[_Trusted Execution Proof Method for SPARQL Query Answers_].
     Unofficial Proposal Draft, 14 December 2026. `zksparql-tee-method`.]),
