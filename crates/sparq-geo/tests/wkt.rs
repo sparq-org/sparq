@@ -96,7 +96,10 @@ fn round_trips_reparse_to_equal_geometry() {
 fn rejects_garbage_and_unterminated_crs() {
     assert!(matches!(parse_wkt_literal("POINT(1)"), Err(GeoError::Parse(_))));
     assert!(matches!(parse_wkt_literal("FOO(1 2)"), Err(GeoError::Parse(_))));
-    assert!(matches!(parse_wkt_literal(""), Err(GeoError::Parse(_))));
+    assert!(matches!(
+        parse_wkt_literal("<http://example.org/crs>"),
+        Err(GeoError::Parse(_))
+    ));
     assert!(matches!(
         parse_wkt_literal("<http://example.org/crs POINT(1 2)"),
         Err(GeoError::Parse(_))
@@ -112,4 +115,23 @@ fn empty_geometries_parse_to_empty_representations() {
     assert_eq!(g.geometry, Geometry::MultiPoint(geo_types::MultiPoint(vec![])));
     let g = parse_wkt_literal("GEOMETRYCOLLECTION EMPTY").unwrap();
     assert!(matches!(g.geometry, Geometry::GeometryCollection(c) if c.is_empty()));
+}
+
+#[test]
+fn empty_wkt_lexical_form_has_no_dimensions() {
+    let collection = parse_wkt_literal("GEOMETRYCOLLECTION EMPTY").unwrap();
+    for lexical in ["", " \t\n"] {
+        let geometry = parse_wkt_literal(lexical).unwrap();
+        assert_eq!(geometry, collection);
+        assert_eq!(geometry.crs, Crs::Crs84);
+    }
+    for lexical in ["", "POINT EMPTY", "LINESTRING EMPTY", "POLYGON EMPTY"] {
+        let metadata = parse_wkt_literal(lexical).unwrap().metadata();
+        assert!(metadata.is_empty, "{lexical:?}");
+        assert_eq!(metadata.dimension, None, "{lexical:?}");
+        assert_eq!(metadata.coordinate_dimension, None, "{lexical:?}");
+        assert_eq!(metadata.spatial_dimension, None, "{lexical:?}");
+    }
+    let mixed = parse_wkt_literal("GEOMETRYCOLLECTION(POINT(1 2),POLYGON EMPTY)").unwrap();
+    assert_eq!(mixed.metadata().dimension, Some(0));
 }

@@ -87,7 +87,7 @@ fn main() {
                 holder.push(start.elapsed().as_secs_f64() * 1e3);
 
                 let (statement, proof) = match serde_json::from_slice(&reply).expect("decodes") {
-                    EnclaveResponse::Presentation { statement, proof } => (statement, proof),
+                    EnclaveResponse::Presentation { statement, proof } => (*statement, proof),
                     EnclaveResponse::Rejected(reason) => panic!("{} n={n}: {reason}", q.id),
                 };
                 attestation_bytes = proof.attestation.len();

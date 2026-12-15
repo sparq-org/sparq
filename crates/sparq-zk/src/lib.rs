@@ -82,6 +82,17 @@ pub mod ingest;
 // INV-VL downgrade + CR-G8 / sq-qhy4 audit obligation as `dual_leaf`).
 #[cfg(feature = "dual-leaf")]
 pub mod dual_leaf_datetime;
+// DualLeafV2 — the versioned dual-leaf scheme: value-lane constants derived in
+// BLAKE3's key-derivation mode over length-framed `(datatype, params)`, and a
+// no-value sentinel asserted outside the reachable value-handle band (the
+// `research/zk-field-native-encoding.md` §14.1 reserved-tag requirement, on the
+// HOST side; the in-circuit half is enforced by the component-witnessed
+// `scan_v2dl_*` / `join_eq_v2dl_*` members selected by dedicated V2 ids).
+// Same
+// OFF-by-default `dual-leaf` gate, same INV-VL downgrade + CR-G8 / sq-qhy4 audit
+// obligation as `dual_leaf`, whose V1 surface is unchanged.
+#[cfg(feature = "dual-leaf")]
+pub mod dual_leaf_v2;
 pub mod poseidon2;
 mod poseidon2_constants;
 pub mod registry;
@@ -114,14 +125,8 @@ pub mod vc_bridge;
 // OFF-by-default `vc-bridge` gate; the RDF-native API is unchanged.
 #[cfg(feature = "vc-bridge")]
 pub mod vc_bridge_json;
-// sq-u5y1f (issue #3235): the SELECTIVE-DISCLOSURE ingest SEAM for
-// `bbs-2023` / `ecdsa-sd-2023` (design §5.3). A real BBS / `ecdsa-sd-2023` verifier
-// is NOT in this repo, so the module is a DELEGATION boundary: the host plugs its
-// own audited verifier into `SelectiveDisclosureVerifier`, sparq does the RDFC10
-// canonicalization + re-commitment + provenance, and with no verifier supplied the
-// ingest FAILS CLOSED. Asserts NO selective-disclosure soundness or unlinkability
-// of its own; research-grade, NOT externally audited (sq-qhy4). Same OFF-by-default
-// `vc-bridge` gate; adds NO dependency.
+// The selective-disclosure bridge delegates to a configured verifier.
+// The detached answers crate provides adapters for bbs-2023 and ecdsa-sd-2023.
 #[cfg(feature = "vc-bridge")]
 pub mod vc_bridge_sd;
 pub mod verify;

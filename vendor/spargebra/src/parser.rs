@@ -14,6 +14,14 @@ use rand::random;
 #[cfg(feature = "standard-unicode-escaping")]
 use std::borrow::Cow;
 use std::char;
+#[cfg(target_os = "zkvm")]
+use std::collections::BTreeMap as HashMap;
+#[cfg(target_os = "zkvm")]
+#[path = "deterministic_collections.rs"]
+mod deterministic_collections;
+#[cfg(target_os = "zkvm")]
+use deterministic_collections::HashSet;
+#[cfg(not(target_os = "zkvm"))]
 use std::collections::{HashMap, HashSet};
 use std::mem::take;
 #[cfg(feature = "standard-unicode-escaping")]
@@ -36,12 +44,20 @@ pub struct SparqlParser {
     base_iri: Option<Iri<String>>,
     prefixes: HashMap<String, String>,
     custom_aggregate_functions: HashSet<NamedNode>,
+    preserve_path_sequences: bool,
 }
 
 impl SparqlParser {
     #[inline]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Retain property path sequences in query algebra for callers that lower
+    /// the sequence themselves. By default, top-level sequences expand into graph patterns.
+    pub fn with_preserved_path_sequences(mut self) -> Self {
+        self.preserve_path_sequences = true;
+        self
     }
 
     /// Provides an IRI that could be used to resolve the operation relative IRIs.
@@ -129,8 +145,13 @@ impl SparqlParser {
             self.prefixes,
             self.custom_aggregate_functions,
         );
+        state.preserve_path_sequences = self.preserve_path_sequences;
         #[cfg(feature = "standard-unicode-escaping")]
         let query = unescape_unicode_codepoints(query);
+        #[cfg(feature = "sparq-deterministic-paths")]
+        {
+            state.path_middle_prefix = unused_blank_prefix(&query, "sparqpath");
+        }
         #[cfg(feature = "sparq-deterministic-blank-nodes")]
         let _anonymous_prefix = AnonymousPrefixGuard::install(&query);
         match parser::QueryUnit(&query, &mut state) {
@@ -167,6 +188,10 @@ impl SparqlParser {
         );
         #[cfg(feature = "standard-unicode-escaping")]
         let update = unescape_unicode_codepoints(update);
+        #[cfg(feature = "sparq-deterministic-paths")]
+        {
+            state.path_middle_prefix = unused_blank_prefix(&update, "sparqpath");
+        }
         #[cfg(feature = "sparq-deterministic-blank-nodes")]
         let _anonymous_prefix = AnonymousPrefixGuard::install(&update);
         let operations = match parser::UpdateInit(&update, &mut state) {
@@ -399,6 +424,7 @@ fn add_to_triple_or_path_patterns(
     predicate: impl Into<VariableOrPropertyPath>,
     object: ReifiedTerm,
     patterns: &mut Vec<TripleOrPathPattern>,
+    state: &ParserState,
 ) -> Result<(), &'static str> {
     match predicate.into() {
         VariableOrPropertyPath::Variable(p) => {
@@ -416,12 +442,13 @@ fn add_to_triple_or_path_patterns(
                     reifiers: object.reifiers,
                 },
                 patterns,
+                state,
             )?,
-            PropertyPathExpression::Sequence(a, b) => {
+            PropertyPathExpression::Sequence(a, b) if !state.preserve_path_sequences => {
                 if !object.reifiers.is_empty() {
                     return Err("Reifiers are not allowed on property paths");
                 }
-                let middle = property_path_middle();
+                let middle = property_path_middle(state);
                 add_to_triple_or_path_patterns(
                     subject,
                     *a,
@@ -430,6 +457,7 @@ fn add_to_triple_or_path_patterns(
                         reifiers: Vec::new(),
                     },
                     patterns,
+                    state,
                 )?;
                 add_to_triple_or_path_patterns(
                     middle.into(),
@@ -439,6 +467,7 @@ fn add_to_triple_or_path_patterns(
                         reifiers: Vec::new(),
                     },
                     patterns,
+                    state,
                 )?;
             }
             path => {
@@ -1045,6 +1074,186 @@ enum Either<L, R> {
 // bounds *total* nesting, which is the quantity that actually consumes stack.
 const MAX_RECURSION_DEPTH: usize = 128;
 
+#[cfg(test)]
+mod arithmetic_tests {
+    use super::SparqlParser;
+
+    #[test]
+    fn signed_primaries_are_single_numeric_tokens() {
+        let parse =
+            |expr: &str| SparqlParser::new().parse_query(&format!("ASK {{ FILTER ({expr}) }}"));
+        for sign in ["+", "-"] {
+            for (number, ty) in [("1", "integer"), ("1.00", "decimal"), ("1e0", "double")] {
+                let signed = format!("{sign}{number}");
+                let typed = format!(r#""{signed}"^^<http://www.w3.org/2001/XMLSchema#{ty}>"#);
+                assert_eq!(parse(&signed).unwrap(), parse(&typed).unwrap());
+                for gap in [" ", "# split\n"] {
+                    // Only a primary can follow the first unary operator.
+                    assert!(parse(&format!("1 - - {sign}{gap}{number}")).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn arithmetic_chains_match_the_left_grouped_tree() {
+        let parse = |expr: &str| {
+            SparqlParser::new()
+                .parse_query(&format!("ASK {{ FILTER ({expr}) }}"))
+                .unwrap()
+        };
+        for (chain, left, right) in [
+            ("5 - 2 - 1", "(5 - 2) - 1", "5 - (2 - 1)"),
+            ("5-2+1", "(5 - 2) + 1", "5 - (2 + 1)"),
+            ("8 / 2 / 2", "(8 / 2) / 2", "8 / (2 / 2)"),
+            ("8/2*2", "(8 / 2) * 2", "8 / (2 * 2)"),
+            ("8 + 2 * 3 - 1", "(8 + (2 * 3)) - 1", "8 + ((2 * 3) - 1)"),
+        ] {
+            assert_eq!(parse(chain), parse(left), "{chain}");
+            assert_ne!(parse(chain), parse(right), "{chain}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod path_sequence_tests {
+    use super::*;
+
+    const QUERY: &str = "CONSTRUCT { ?s <urn:edge> ?o } WHERE { ?s <urn:p>/^<urn:q> ?o }";
+
+    fn without_projection(mut pattern: &GraphPattern) -> &GraphPattern {
+        while let GraphPattern::Project { inner, .. } = pattern {
+            pattern = inner;
+        }
+        pattern
+    }
+
+    #[test]
+    fn positive_numeric_objects_are_not_path_modifiers() {
+        let parse = |pattern: &str| {
+            SparqlParser::new()
+                .with_preserved_path_sequences()
+                .parse_query(&format!("ASK {{ <urn:a> {pattern} }}"))
+                .unwrap()
+        };
+        for (number, datatype) in [
+            ("+1", "integer"),
+            ("+1.00", "decimal"),
+            ("+.5", "decimal"),
+            ("+1e0", "double"),
+            ("+.5e1", "double"),
+        ] {
+            let typed = format!(r#""{number}"^^<http://www.w3.org/2001/XMLSchema#{datatype}>"#);
+            for verb in [
+                "<urn:p> ",
+                "<urn:p>",
+                "<urn:q> ?o ; <urn:p> ",
+                "<urn:p> ?o, ",
+                "<urn:q>/<urn:p> ",
+                "<urn:q>|<urn:p> ",
+                "(<urn:q>|<urn:p>) ",
+                "<urn:p>+ ",
+            ] {
+                let pattern = format!("{verb}{number}");
+                assert_eq!(
+                    parse(&pattern),
+                    parse(&format!("{verb}{typed}")),
+                    "{pattern}"
+                );
+            }
+        }
+
+        for suffix in ["+ 1", "+ ?o", "+ <urn:o>", " + # comment\n1"] {
+            let query = parse(&format!("<urn:p>{suffix}"));
+            let Query::Ask { pattern, .. } = &query else {
+                unreachable!()
+            };
+            assert!(
+                matches!(
+                    without_projection(pattern),
+                    GraphPattern::Path {
+                        path: PropertyPathExpression::OneOrMore(_),
+                        ..
+                    }
+                ),
+                "{suffix}"
+            );
+        }
+        assert_eq!(parse("<urn:p>?1"), parse("<urn:p> $1"));
+        assert_eq!(parse("<urn:p>?.5"), parse("<urn:p>? .5"));
+        assert_eq!(parse("<urn:p>*1"), parse("<urn:p>* 1"));
+    }
+
+    fn construct_body(query: &Query) -> &GraphPattern {
+        let Query::Construct { pattern, .. } = query else {
+            panic!("expected a CONSTRUCT query: {query:?}");
+        };
+        without_projection(pattern)
+    }
+
+    #[test]
+    fn preserved_sequence_round_trips_as_path() {
+        let parser = SparqlParser::new().with_preserved_path_sequences();
+        let parsed = parser.clone().parse_query(QUERY).unwrap();
+        assert!(matches!(construct_body(&parsed), GraphPattern::Path {
+            path: PropertyPathExpression::Sequence(..), ..
+        }));
+        let reparsed = parser.parse_query(&parsed.to_string()).unwrap();
+        assert_eq!(construct_body(&reparsed), construct_body(&parsed));
+    }
+
+    const EXPANDED_BODY: &str =
+        "{ _:sparqpath0 <urn:r> ?s . ?s <urn:p>/^<urn:q>/<urn:p> ?o }";
+
+    fn assert_three_distinct_blank_labels(body: &GraphPattern) {
+        let GraphPattern::Bgp { patterns } = body else {
+            panic!("expected four triples: {body:?}");
+        };
+        assert_eq!(patterns.len(), 4);
+        let blanks: std::collections::BTreeSet<_> = patterns
+            .iter()
+            .flat_map(|p| [&p.subject, &p.object])
+            .filter_map(|term| match term {
+                TermPattern::BlankNode(node) => Some(node.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(blanks.contains("sparqpath0"));
+        assert_eq!(blanks.len(), 3);
+    }
+
+    #[test]
+    fn expanded_sequences_round_trip_in_construct() {
+        let query = format!("CONSTRUCT {{ ?s <urn:edge> ?o }} WHERE {EXPANDED_BODY}");
+        let parsed = SparqlParser::new().parse_query(&query).unwrap();
+        assert_three_distinct_blank_labels(construct_body(&parsed));
+        let rendered = parsed.to_string();
+        let reparsed = SparqlParser::new().parse_query(&rendered).unwrap();
+        assert_three_distinct_blank_labels(construct_body(&reparsed));
+        assert_eq!(
+            construct_body(&reparsed).to_string(),
+            construct_body(&parsed).to_string(),
+        );
+    }
+
+    #[test]
+    fn expanded_sequences_round_trip_in_update() {
+        fn body(update: &Update) -> &GraphPattern {
+            let [GraphUpdateOperation::DeleteInsert { pattern, .. }] = update.operations.as_slice() else {
+                panic!("expected a single INSERT operation: {update:?}");
+            };
+            without_projection(pattern)
+        }
+        let update = format!("INSERT {{ ?s <urn:edge> ?o }} WHERE {EXPANDED_BODY}");
+        let parsed = SparqlParser::new().parse_update(&update).unwrap();
+        assert_three_distinct_blank_labels(body(&parsed));
+        let rendered = parsed.to_string();
+        let reparsed = SparqlParser::new().parse_update(&rendered).unwrap();
+        assert_three_distinct_blank_labels(body(&reparsed));
+        assert_eq!(body(&reparsed).to_string(), body(&parsed).to_string());
+    }
+}
+
 pub struct ParserState {
     versions: Vec<String>,
     base_iri: Option<Iri<String>>,
@@ -1053,6 +1262,9 @@ pub struct ParserState {
     used_bnodes: HashSet<BlankNode>,
     currently_used_bnodes: HashSet<BlankNode>,
     aggregates: Vec<Vec<(Variable, AggregateExpression)>>,
+    preserve_path_sequences: bool,
+    #[cfg(feature = "sparq-deterministic-paths")]
+    path_middle_prefix: String,
     // [OPUS-4.8] Current syntactic nesting depth (see `MAX_RECURSION_DEPTH`).
     // Incremented by `enter_recursion` when a recursive production commits to a
     // nested delimiter and decremented by `leave_recursion` on the way out. Like
@@ -1086,6 +1298,9 @@ impl ParserState {
             used_bnodes: HashSet::new(),
             currently_used_bnodes: HashSet::new(),
             aggregates: Vec::new(),
+            preserve_path_sequences: false,
+            #[cfg(feature = "sparq-deterministic-paths")]
+            path_middle_prefix: String::new(),
             recursion_depth: 0,        // [OPUS-4.8]
             hit_recursion_limit: false, // [OPUS-4.8]
         }
@@ -1212,7 +1427,7 @@ fn read_hex_char<const SIZE: usize>(input: &str) -> Result<(char, &str), &'stati
 }
 
 #[cfg(not(feature = "sparq-deterministic-paths"))]
-fn property_path_middle() -> BlankNode {
+fn property_path_middle(_: &ParserState) -> BlankNode {
     BlankNode::default()
 }
 
@@ -1221,12 +1436,22 @@ fn property_path_middle() -> BlankNode {
 // BLANK_NODE_LABEL, so query text cannot forge this reserved internal namespace.
 // This opt-in namespace is also recognized by the exact-evaluator admission rule.
 #[cfg(feature = "sparq-deterministic-paths")]
-fn property_path_middle() -> BlankNode {
+fn property_path_middle(state: &ParserState) -> BlankNode {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let id = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         .expect("synthetic path namespace exhausted");
-    BlankNode::new_unchecked(format!("#sparq-path#{id}"))
+    BlankNode::new_unchecked(format!("{PATH_MIDDLE_MARKER}{}{id}", state.path_middle_prefix))
+}
+
+#[cfg(any(feature = "sparq-deterministic-blank-nodes", feature = "sparq-deterministic-paths"))]
+fn unused_blank_prefix(text: &str, base: &str) -> String {
+    let extensions = text
+        .match_indices(base)
+        .map(|(i, _)| 1 + text[i + base.len()..].bytes().take_while(|&c| c == b'x').count())
+        .max()
+        .unwrap_or(0);
+    format!("{base}{}", "x".repeat(extensions))
 }
 
 // Anonymous query/list/template nodes have no externally meaningful
@@ -1253,10 +1478,7 @@ impl AnonymousPrefixGuard {
     /// The generated labels stay valid `BLANK_NODE_LABEL`s, so algebra
     /// serialization round-trips.
     fn install(text: &str) -> Self {
-        let mut prefix = String::from("sparqanon");
-        while text.contains(prefix.as_str()) {
-            prefix.push('x');
-        }
+        let prefix = unused_blank_prefix(text, "sparqanon");
         Self(Some(ANONYMOUS_PREFIX.with(|p| p.replace(prefix))))
     }
 }
@@ -1837,7 +2059,7 @@ parser! {
             patterns.extend(s.patterns.into_iter().map(Into::into));
             for (p, os) in po.focus {
                 for o in os {
-                    add_to_triple_or_path_patterns(s.focus.clone(), p.clone(), o, &mut patterns)?;
+                    add_to_triple_or_path_patterns(s.focus.clone(), p.clone(), o, &mut patterns, state)?;
                 }
             }
             Ok(patterns)
@@ -2029,7 +2251,7 @@ parser! {
                 let mut patterns = po.patterns;
                 for (p, os) in po.focus {
                     for o in os {
-                        add_to_triple_or_path_patterns(s.clone(), p.clone(), o, &mut patterns)?;
+                        add_to_triple_or_path_patterns(s.clone(), p.clone(), o, &mut patterns, state)?;
                     }
                 }
                 Ok(patterns)
@@ -2039,7 +2261,7 @@ parser! {
                 patterns.extend(po.patterns);
                 for (p, os) in po.focus {
                     for o in os {
-                        add_to_triple_or_path_patterns(s.focus.clone(), p.clone(), o, &mut patterns)?;
+                        add_to_triple_or_path_patterns(s.focus.clone(), p.clone(), o, &mut patterns, state)?;
                     }
                 }
                 Ok(patterns)
@@ -2125,7 +2347,8 @@ parser! {
         }
         rule PathElt_op() -> char =
             "*" { '*' } /
-            "+" { '+' } /
+            // Longest match: a digit or .digit starts a positive numeric object.
+            "+" !("."? ['0'..='9']) { '+' } /
             "?" !(['0'..='9'] / PN_CHARS_U()) { '?' } // We mandate that this is not a variable
 
         rule PathEltOrInverse() -> PropertyPathExpression =
@@ -2206,7 +2429,7 @@ parser! {
             let mut bnode = TermPattern::from(anonymous_blank_node());
             for (p, os) in po.focus {
                 for o in os {
-                    add_to_triple_or_path_patterns(bnode.clone(), p.clone(), o, &mut patterns)?;
+                    add_to_triple_or_path_patterns(bnode.clone(), p.clone(), o, &mut patterns, state)?;
                 }
             }
             Ok(FocusedTripleOrPathPattern {
@@ -2283,7 +2506,7 @@ parser! {
                 if let Some(annotations) = a {
                     for (p, os) in annotations.focus {
                         for o in os {
-                            add_to_triple_or_path_patterns(output.focus.clone(), p.clone(), o, &mut output.patterns)?;
+                            add_to_triple_or_path_patterns(output.focus.clone(), p.clone(), o, &mut output.patterns, state)?;
                         }
                     }
                     output.patterns.extend(annotations.patterns);
@@ -2294,7 +2517,7 @@ parser! {
                 let mut output: FocusedTripleOrPathPattern<TermPattern> = FocusedTripleOrPathPattern::new(anonymous_blank_node());
                 for (p, os) in a.focus {
                     for o in os {
-                        add_to_triple_or_path_patterns(output.focus.clone(), p.clone(), o, &mut output.patterns)?;
+                        add_to_triple_or_path_patterns(output.focus.clone(), p.clone(), o, &mut output.patterns, state)?;
                     }
                 }
                 output.patterns.extend(a.patterns);
@@ -2488,35 +2711,41 @@ parser! {
 
         rule NumericExpression() -> Expression = AdditiveExpression()
 
-        rule AdditiveExpression() -> Expression = a:MultiplicativeExpression() _ o:AdditiveExpression_inner()? { match o {
-            Some(("+", b)) => Expression::Add(Box::new(a), Box::new(b)),
-            Some(("-", b)) => Expression::Subtract(Box::new(a), Box::new(b)),
-            Some(_) => unreachable!(),
-            None => a,
-        } }
-        rule AdditiveExpression_inner() -> (&'input str, Expression) = s: $("+" / "-") _ e:AdditiveExpression() {
-            (s, e)
-        }
+        // SPARQL [116] and [117] associate to the left within each precedence level.
+        rule AdditiveExpression() -> Expression =
+            first:MultiplicativeExpression() rest:(op:['+' | '-'] _ rhs:MultiplicativeExpression() { (op, rhs) })* {
+                rest.into_iter().fold(first, |lhs, (op, rhs)| {
+                    if op == '+' {
+                        Expression::Add(Box::new(lhs), Box::new(rhs))
+                    } else {
+                        Expression::Subtract(Box::new(lhs), Box::new(rhs))
+                    }
+                })
+            }
 
-        rule MultiplicativeExpression() -> Expression = a:UnaryExpression() _ o: MultiplicativeExpression_inner()? { match o {
-            Some(("*", b)) => Expression::Multiply(Box::new(a), Box::new(b)),
-            Some(("/", b)) => Expression::Divide(Box::new(a), Box::new(b)),
-            Some(_) => unreachable!(),
-            None => a
-        } }
-        rule MultiplicativeExpression_inner() -> (&'input str, Expression) = s: $("*" / "/") _ e:MultiplicativeExpression() {
-            (s, e)
-        }
+        rule MultiplicativeExpression() -> Expression =
+            first:UnaryExpression() _ rest:(op:['*' | '/'] _ rhs:UnaryExpression() _ { (op, rhs) })* {
+                rest.into_iter().fold(first, |lhs, (op, rhs)| {
+                    if op == '*' {
+                        Expression::Multiply(Box::new(lhs), Box::new(rhs))
+                    } else {
+                        Expression::Divide(Box::new(lhs), Box::new(rhs))
+                    }
+                })
+            }
 
         // [OPUS-4.8] The "!" alternative recurses directly into UnaryExpression
         // (`!!!…`), a stack-growth cycle independent of BrackettedExpression;
         // guarded after the leading "!" so a chain of negations cannot overflow
         // the stack (bead sq-v5dg). leave_recursion runs on success below.
+        // At operand start the longest token includes an adjacent numeric sign.
+        // Infix signs have already been consumed by AdditiveExpression.
         rule UnaryExpression() -> Expression = s: "!" RecursionGuard() _ e:UnaryExpression() {?
             state.leave_recursion();
             #[cfg(feature = "sparql-12")]{Ok(Expression::Not(Box::new(e)))}
             #[cfg(not(feature = "sparql-12"))]{Err("Double negation (!!) is only available in SPARQL 1.2")}
-        } / s: $("!" / "+" / "-")? _ e:PrimaryExpression() { match s {
+        } / n:(NumericLiteralPositive() / NumericLiteralNegative()) { n.into() }
+          / s: $("!" / "+" / "-")? _ e:PrimaryExpression() { match s {
             Some("!") => Expression::Not(Box::new(e)),
             Some("+") => Expression::UnaryPlus(Box::new(e)),
             Some("-") => Expression::UnaryMinus(Box::new(e)),
@@ -2857,17 +3086,17 @@ parser! {
 
         rule DOUBLE() = (['0'..='9']+ "." ['0'..='9']* / "." ['0'..='9']+ / ['0'..='9']+) EXPONENT()
 
-        rule INTEGER_POSITIVE() = "+" _ INTEGER()
+        rule INTEGER_POSITIVE() = "+" INTEGER()
 
-        rule DECIMAL_POSITIVE() = "+" _ DECIMAL()
+        rule DECIMAL_POSITIVE() = "+" DECIMAL()
 
-        rule DOUBLE_POSITIVE() = "+" _ DOUBLE()
+        rule DOUBLE_POSITIVE() = "+" DOUBLE()
 
-        rule INTEGER_NEGATIVE() = "-" _ INTEGER()
+        rule INTEGER_NEGATIVE() = "-" INTEGER()
 
-        rule DECIMAL_NEGATIVE() = "-" _ DECIMAL()
+        rule DECIMAL_NEGATIVE() = "-" DECIMAL()
 
-        rule DOUBLE_NEGATIVE() = "-" _ DOUBLE()
+        rule DOUBLE_NEGATIVE() = "-" DOUBLE()
 
         rule EXPONENT() = ['e' | 'E'] ['+' | '-']? ['0'..='9']+
 

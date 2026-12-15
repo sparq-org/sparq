@@ -15,6 +15,11 @@ use crate::dict::Id;
 /// waste per probe but a larger directory; 128 keeps the directory at ~0.16 B/triple.
 pub const BLOCK: usize = 128;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DECODED_BLOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Magic prefix of the COMPRESSED on-disk permutation file format (see
 /// [`CompressedPerm::write_to`]). Distinguishes a compressed `perm{i}.bin` from the raw
 /// little-endian `[u32;3]` format on open: a raw file starts with the FIRST (i.e.
@@ -104,7 +109,7 @@ fn get_varint_checked(buf: &[u8], pos: &mut usize) -> Option<u64> {
 enum Blocks {
     Owned(Vec<u8>),
     #[cfg(feature = "mmap")]
-    Mapped { map: memmap2::Mmap, off: usize },
+    File { backing: crate::backing::Backing, off: usize },
 }
 
 impl Blocks {
@@ -113,7 +118,7 @@ impl Blocks {
         match self {
             Blocks::Owned(v) => v,
             #[cfg(feature = "mmap")]
-            Blocks::Mapped { map, off } => &map[*off..],
+            Blocks::File { backing, off } => &backing[*off..],
         }
     }
 }
@@ -602,8 +607,13 @@ impl CompressedPerm {
     /// the lazy out-of-core mode.
     #[cfg(feature = "mmap")]
     pub fn from_mmap(map: memmap2::Mmap) -> std::io::Result<Self> {
+        Self::from_backing(crate::backing::Backing::Mapped(map))
+    }
+
+    #[cfg(feature = "mmap")]
+    pub(crate) fn from_backing(backing: crate::backing::Backing) -> std::io::Result<Self> {
         let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("compressed perm: {m}"));
-        let b: &[u8] = &map;
+        let b: &[u8] = &backing;
         if b.len() < 32 {
             return Err(bad("missing FILE_MAGIC header"));
         }
@@ -664,7 +674,7 @@ impl CompressedPerm {
         // the mmap scan path byte-identical regardless of the `block-bloom` feature.
         let perm = CompressedPerm {
             dir,
-            blocks: Blocks::Mapped { map, off: dir_end },
+            blocks: Blocks::File { backing, off: dir_end },
             len,
             #[cfg(feature = "block-bloom")]
             bloom: None,
@@ -744,7 +754,7 @@ impl CompressedPerm {
         let stream = match &self.blocks {
             Blocks::Owned(v) => v.capacity(),
             #[cfg(feature = "mmap")]
-            Blocks::Mapped { .. } => 0,
+            Blocks::File { backing, .. } => backing.heap_bytes(),
         };
         // sq-wihld — the OPT-IN per-block Bloom directory (when built) is resident
         // heap; count it so `heap_bytes` stays honest for the memory-budget paths.
@@ -766,6 +776,9 @@ impl CompressedPerm {
     /// Decodes the block starting at byte `off` into `out` (appending).
     #[inline]
     fn decode_block_at(&self, off: usize, out: &mut Vec<[Id; 3]>) {
+        #[cfg(test)]
+        DECODED_BLOCKS.with(|count| count.set(count.get() + 1));
+
         // sq-7d3dj.32.2.6 / sq-7d3dj.32.2.7 — dispatch on the perm's block-stream
         // format. With `mmap` off (the wasm in-RAM path) there is only V1 and this is the
         // original code verbatim; with `mmap` on, a V2-magic file opened by `from_mmap` reads
@@ -879,19 +892,14 @@ impl CompressedPerm {
         first_count + (last - first - 1) * BLOCK + last_count
     }
 
-    /// Returns the rows in `[lo, hi]` (inclusive, comparing full triples) by decoding
-    /// only the blocks that span that key range, then trimming. The result is sorted —
-    /// identical to a binary-search range over the raw permutation.
-    pub fn range(&self, lo: [Id; 3], hi: [Id; 3]) -> Vec<[Id; 3]> {
-        if self.dir.is_empty() || lo > hi {
-            return Vec::new();
-        }
+    /// Candidate block offsets in index order, shared by buffered and lazy scans.
+    fn range_blocks(&self, lo: [Id; 3], hi: [Id; 3]) -> impl Iterator<Item = usize> + '_ {
         // First block whose first-key could contain `lo`: the last block with first-key
         // <= lo (a key in [lo,hi] could start partway into that block).
         let first = self.dir.partition_point(|&(k, _)| k <= lo).saturating_sub(1);
         // Last block whose first-key <= hi (blocks after it are entirely > hi).
         let last = self.dir.partition_point(|&(k, _)| k <= hi).saturating_sub(1);
-        let last = last.max(first);
+        let end = if self.dir.is_empty() || lo > hi { 0 } else { last + 1 };
 
         // sq-wihld — when the LEADING column is equality-bound (`lo[0] == hi[0]`,
         // i.e. a point/prefix lookup on a constant subject/object), an OPT-IN per-block Bloom
@@ -906,15 +914,43 @@ impl CompressedPerm {
             _ => None,
         };
 
-        let mut decoded = Vec::with_capacity((last - first + 1) * BLOCK);
-        for b in first..=last {
-            #[cfg(feature = "block-bloom")]
-            if let (Some(key), Some(bloom)) = (bloom_key, &self.bloom) {
-                if !bloom.maybe_contains(b, key) {
-                    continue; // block provably holds no row with this leading id.
-                }
+        let blocks = first..end;
+        #[cfg(feature = "block-bloom")]
+        let blocks = blocks.filter(move |&b| match (bloom_key, &self.bloom) {
+            (Some(key), Some(bloom)) => bloom.maybe_contains(b, key),
+            _ => true,
+        });
+        blocks.map(|b| self.dir[b].1 as usize)
+    }
+
+    /// Reuse one decode buffer. A break leaves all subsequent blocks untouched.
+    pub(crate) fn visit_range(
+        &self,
+        lo: [Id; 3],
+        hi: [Id; 3],
+        mut visit: impl FnMut(&[[Id; 3]]) -> std::ops::ControlFlow<()>,
+    ) -> std::ops::ControlFlow<()> {
+        let mut rows = Vec::with_capacity(BLOCK);
+        for off in self.range_blocks(lo, hi) {
+            rows.clear();
+            self.decode_block_at(off, &mut rows);
+            let start = rows.partition_point(|r| *r < lo);
+            let end = rows.partition_point(|r| *r <= hi);
+            if start < end {
+                visit(&rows[start..end])?;
             }
-            self.decode_block_at(self.dir[b].1 as usize, &mut decoded);
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+
+    /// Returns the rows in `[lo, hi]` (inclusive, comparing full triples) by decoding
+    /// only the blocks that span that key range, then trimming. The result is sorted —
+    /// identical to a binary-search range over the raw permutation.
+    pub fn range(&self, lo: [Id; 3], hi: [Id; 3]) -> Vec<[Id; 3]> {
+        let blocks = self.range_blocks(lo, hi);
+        let mut decoded = Vec::with_capacity(blocks.size_hint().1.unwrap_or(0) * BLOCK);
+        for off in blocks {
+            self.decode_block_at(off, &mut decoded);
         }
         // Trim to the exact inclusive range.
         let s = decoded.partition_point(|r| *r < lo);
@@ -968,7 +1004,7 @@ impl CompressedPerm {
 /// once the last block is sealed) must physically precede the block stream. We therefore
 /// buffer the SPARSE directory in RAM (one 16-byte entry per [`BLOCK`] rows ≈ 0.13 B/triple
 /// — the same directory the open path already holds resident) and stream the block bytes to
-/// a side file; [`finish`](Self::finish) writes `header | directory` then appends the block
+/// a side file; `finish` (crate-internal: builds write under the directory's lock) writes `header | directory` then appends the block
 /// side file. The block COPY is over the already-compressed stream (~2.5× smaller than raw),
 /// and there is no decode / re-sort — the saving the bead targets.
 #[cfg(feature = "mmap")]
@@ -1000,18 +1036,18 @@ impl CompressedPermWriter {
     /// [`Format`] the build's `emit_format` config gate selects (`SPQCPRM1` by default), staging
     /// the block stream in a sibling temp file `<out>.blocks` (same directory ⇒ same filesystem,
     /// so the final assembly copy never crosses devices). sq-7d3dj.32.2.7
-    pub fn create(out: &std::path::Path) -> std::io::Result<Self> {
+    pub(crate) fn create(out: &std::path::Path) -> std::io::Result<Self> {
         Self::create_with(out, emit_format())
     }
 
     /// sq-7d3dj.32.2.7 — like [`create`](Self::create) but with an explicit emit
     /// [`Format`], bypassing the config gate. Used by the V2 migration differentials to pin a
     /// format without setting the process env / thread override.
-    pub fn create_with(out: &std::path::Path, format: Format) -> std::io::Result<Self> {
+    pub(crate) fn create_with(out: &std::path::Path, format: Format) -> std::io::Result<Self> {
         let mut body_path = out.as_os_str().to_owned();
         body_path.push(".blocks");
         let body_path = std::path::PathBuf::from(body_path);
-        let body = std::io::BufWriter::new(std::fs::File::create(&body_path)?);
+        let body = std::io::BufWriter::new(crate::create_scratch(&body_path)?);
         Ok(CompressedPermWriter {
             format,
             dir: Vec::new(),
@@ -1076,7 +1112,7 @@ impl CompressedPermWriter {
     /// (NOT a bare 32-byte header), matching `TripleStore::save_compressed` which leaves an
     /// unbuilt permutation raw-empty so `open` skips it by size. This keeps the streaming
     /// build byte-identical to a raw build followed by `recompress`.
-    pub fn finish(mut self, out: &std::path::Path) -> std::io::Result<()> {
+    pub(crate) fn finish(mut self, out: &std::path::Path) -> std::io::Result<()> {
         self.seal_block()?;
         // Flush and CLOSE the block write handle before re-opening it for reading (portable;
         // avoids a concurrent write+read handle to the same file). `take()` drops the inner
@@ -1086,13 +1122,13 @@ impl CompressedPermWriter {
         drop(body);
         if self.len == 0 {
             // Unbuilt/empty perm: raw-empty file, like `save_compressed`'s `!rows.is_empty()`.
-            std::fs::File::create(out)?;
+            crate::write_fresh(out, &[])?;
             std::fs::remove_file(&self.body_path).ok();
             return Ok(());
         }
         // Re-open the staged block stream for the assembly copy.
         let mut body_rd = std::io::BufReader::new(std::fs::File::open(&self.body_path)?);
-        let mut w = std::io::BufWriter::new(std::fs::File::create(out)?);
+        let mut w = std::io::BufWriter::new(crate::FreshFile::create(out)?);
         {
             use std::io::Write;
             // sq-7d3dj.32.2.7 — magic matches this writer's emit format (V1 unchanged).
@@ -1112,7 +1148,7 @@ impl CompressedPermWriter {
             }
         }
         std::io::copy(&mut body_rd, &mut w)?;
-        std::io::Write::flush(&mut w)?;
+        crate::commit_fresh(w)?;
         drop(body_rd);
         std::fs::remove_file(&self.body_path).ok();
         Ok(())

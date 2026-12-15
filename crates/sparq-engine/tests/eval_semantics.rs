@@ -259,6 +259,116 @@ mod count_distinct {
         assert_eq!(all, Some(int_lit(2)), "COUNT(*) should be 2 (bag), got {all:?}");
         assert_eq!(dist, Some(int_lit(1)), "COUNT(DISTINCT *) should be 1, got {dist:?}");
     }
+
+    #[test]
+    fn count_star_distinct_projects_sequence_midpoints() {
+        let g = Graph::load_str(
+            "@prefix ex: <urn:> . ex:a ex:p ex:b, ex:c . ex:b ex:q ex:d . ex:c ex:q ex:d .",
+            "turtle",
+        ).unwrap();
+        for path in ["ex:p/ex:q", "(ex:p/ex:q|ex:missing)"] {
+            let r = query(&g, &format!(
+                "PREFIX ex: <urn:> SELECT (COUNT(*) AS ?all) (COUNT(DISTINCT *) AS ?distinct)
+                 WHERE {{ ex:a {path} ex:d }}"
+            )).unwrap();
+            let rows: Vec<Vec<_>> = r.rows.iter().map(|row| {
+                row.iter().map(|cell| cell.as_ref().map(ToString::to_string)).collect()
+            }).collect();
+            assert_eq!(rows, vec![vec![Some(int_lit(2)), Some(int_lit(1))]], "{path}");
+        }
+    }
+
+    fn group_fixture() -> Graph {
+        Graph::load_str(
+            "@prefix : <urn:> . :one :grp :a ; :val 2 . :two :grp :a ; :val 2 .
+             :three :grp :b ; :val 5 .",
+            "turtle",
+        ).unwrap()
+    }
+
+    #[test]
+    fn grouped_aggregates_use_visible_solutions_and_keep_occurrences() {
+        let g = group_fixture();
+        let evaluate = |select: &str| {
+            query(&g, &format!("PREFIX : <urn:> {select}")).unwrap().rows
+                .into_iter().map(|row| row.into_iter().map(|cell| cell.unwrap().to_string())
+                    .collect::<Vec<_>>()).collect::<Vec<_>>()
+        };
+        let counts = |subject| evaluate(&format!(
+            "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT *) AS ?d)
+             {{ {subject} :grp ?g ; :val ?v }} GROUP BY ?g ORDER BY ?g"
+        ));
+        assert_eq!(counts("?s"), [vec![int_lit(2), int_lit(2)], vec![int_lit(1), int_lit(1)]]);
+        assert_eq!(counts("_:s"), [vec![int_lit(2), int_lit(1)], vec![int_lit(1), int_lit(1)]]);
+        assert_eq!(evaluate(
+            "SELECT (SUM(?v) AS ?sum) (MIN(?v) AS ?min) (MAX(?v) AS ?max) (COUNT(DISTINCT ?v) AS ?d)
+             { _:s :grp ?g ; :val ?v } GROUP BY ?g ORDER BY ?g"
+        ), [vec![int_lit(4), int_lit(2), int_lit(2), int_lit(1)],
+            vec![int_lit(5), int_lit(5), int_lit(5), int_lit(1)]]);
+        assert_eq!(evaluate(
+            "SELECT ?g { _:s :grp ?g } GROUP BY ?g HAVING (COUNT(*) > 1)"
+        ), [vec!["<urn:a>".to_owned()]]);
+        assert!(evaluate(
+            "SELECT ?g { _:s :grp ?g } GROUP BY ?g HAVING (COUNT(DISTINCT *) > 1)"
+        ).is_empty());
+        assert_eq!(evaluate(
+            "SELECT (SUM(?n) AS ?total) { { SELECT ?g (COUNT(DISTINCT *) AS ?n)
+             { _:s :grp ?g ; :val ?v } GROUP BY ?g } }"
+        ), [vec![int_lit(2)]]);
+        assert_eq!(evaluate(
+            "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT *) AS ?d)
+             { { SELECT ?g { _:s :grp ?g ; :val ?v } } }"
+        ), [vec![int_lit(3), int_lit(2)]]);
+        assert_eq!(evaluate(
+            "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT *) AS ?d) { _:s :grp :a }"
+        ), [vec![int_lit(2), int_lit(1)]]);
+    }
+
+    #[test]
+    fn grouped_multiplicity_ignores_blank_node_witnesses() {
+        let g = group_fixture();
+        let result = query(&g,
+            "PREFIX : <urn:>
+             SELECT (MAX(MULTIPLICITY()) AS ?m) (SUM(?v * MULTIPLICITY()) AS ?weighted)
+                    (COUNT(*) AS ?n)
+             { _:s :grp ?g ; :val ?v } GROUP BY ?g ORDER BY ?g"
+        ).unwrap();
+        let rows: Vec<Vec<_>> = result.rows.into_iter().map(|row| {
+            row.into_iter().map(|cell| cell.unwrap().to_string()).collect()
+        }).collect();
+        assert_eq!(rows, [
+            vec![int_lit(2), int_lit(4), int_lit(2)],
+            vec![int_lit(1), int_lit(5), int_lit(1)],
+        ]);
+    }
+
+    #[test]
+    fn grouped_aggregates_ignore_triple_term_witnesses() {
+        let g = Graph::load_str(
+            "PREFIX : <urn:>
+             :doc1 :records <<( :one :age 2 )>>, <<( :two :age 2 )>> .
+             :doc2 :records <<( :one :age 2 )>>, <<( :two :age 2 )>> .",
+            "turtle",
+        ).unwrap();
+        let pattern = "_:doc :records <<( _:b :age ?v )>>";
+        for body in [pattern.to_owned(), format!("{{ SELECT ?v {{ {pattern} }} }}")] {
+            let result = query(&g, &format!(
+                "PREFIX : <urn:>
+                 SELECT ?v (COUNT(*) AS ?n) (COUNT(DISTINCT *) AS ?d) (MAX(MULTIPLICITY()) AS ?m)
+                 WHERE {{ {body} }} GROUP BY ?v"
+            )).unwrap();
+            let rows: Vec<Vec<_>> = result.rows.into_iter().map(|row| {
+                row.into_iter().map(|cell| cell.unwrap().to_string()).collect()
+            }).collect();
+            assert_eq!(rows, [vec![int_lit(2), int_lit(4), int_lit(1), int_lit(4)]], "{body}");
+
+            let having = query(&g, &format!(
+                "PREFIX : <urn:> SELECT ?v {{ {body} }} GROUP BY ?v
+                 HAVING (COUNT(DISTINCT *) > 1)"
+            )).unwrap();
+            assert!(having.rows.is_empty(), "{body}");
+        }
+    }
 }
 
 // ─── filter_three_valued_logic ────────────────────────────────────────────────
@@ -1153,7 +1263,7 @@ mod numeric_raw_whitespace_consistency {
 /// (sq-74oy4 + sq-6b1lj) FAST-PATH ⟺ SLOW-PATH numeric agreement.
 ///
 /// The numeric cache / sargable FILTER / `JKey::Num` value-join FAST path and the exact
-/// general evaluator SLOW path (`values_equal`/`value_compare_strict` → `Num::of_literal`)
+/// general evaluator SLOW path (`values_equal`/`value_compare_strict`, including exact lexicals)
 /// must return the SAME answer for `=`, `<`, `>` over padded / per-datatype-ill-formed /
 /// well-formed lexicals across `xsd:integer`/`double`/`decimal`/`float`. The two beads pin:
 ///   * Raw whitespace-PADDED numeric lexicals are invalid on every value
@@ -1164,14 +1274,14 @@ mod numeric_raw_whitespace_consistency {
 ///
 /// Method: each case runs against a graph WITH the fast path (sargable numeric pushdown
 /// enabled) and a graph carrying a high-precision decimal that DISABLES sargable numeric
-/// pushdown (`Graph::has_high_precision_decimal` → the exact general comparison path), and
-/// asserts identical results — AND against the `of_literal` reference expectation.
+/// pushdown (`Graph::has_decimal_needing_exact_comparison` → the exact general comparison path), and
+/// asserts identical results against the validated lexical/value expectations.
 mod numeric_fast_slow_path_agreement {
     use super::*;
 
     /// Build a one-triple graph `ex:s ex:v <object>`; when `force_slow`, also add a
     /// high-precision decimal object on a DIFFERENT subject/predicate so
-    /// `has_high_precision_decimal()` is true (which makes `extract_sargable` decline the
+    /// `has_decimal_needing_exact_comparison()` is true (which makes `extract_sargable` decline the
     /// numeric fast path) WITHOUT changing the `ex:s ex:v ?o` row under test.
     fn graph_with(object: &str, force_slow: bool) -> Graph {
         let mut ttl = String::from(
@@ -1244,24 +1354,22 @@ mod numeric_fast_slow_path_agreement {
     }
 
     #[test]
-    fn invalid_or_out_of_capacity_numerics_are_excluded_by_value_filters() {
-        // Datatype-invalid lexicals and valid out-of-capacity values both
-        // produce native expression errors in this lane. These FILTER results
-        // do not identify representation overflow with normative lexical invalidity.
-        for (obj, why) in [
-            ("\"1.5\"^^xsd:integer", "fraction on an integer"),
-            ("\"1E2\"^^xsd:integer", "exponent on an integer"),
-            ("\"1E2\"^^xsd:decimal", "exponent on a decimal"),
+    fn numeric_validation_and_wide_comparison_agree_on_both_paths() {
+        // Invalid datatype lexicals are expression errors. Valid exact values
+        // beyond the arithmetic tower still compare by their numeric value.
+        for (obj, why, greater_than_lower) in [
+            ("\"1.5\"^^xsd:integer", "fraction on an integer", 0),
+            ("\"1E2\"^^xsd:integer", "exponent on an integer", 0),
+            ("\"1E2\"^^xsd:decimal", "exponent on a decimal", 0),
             // Valid 40-digit integer / decimal: beyond the native i128 lane.
             // This is a representation limit, not an invalid datatype lexical.
-            ("\"9999999999999999999999999999999999999999\"^^xsd:integer", "i128-overflow integer"),
-            ("\"9999999999999999999999999999999999999999.5\"^^xsd:decimal", "i128-overflow decimal"),
+            ("\"9999999999999999999999999999999999999999\"^^xsd:integer", "i128-overflow integer", 1),
+            ("\"9999999999999999999999999999999999999999.5\"^^xsd:decimal", "i128-overflow decimal", 1),
         ] {
             assert_eq!(filter_rows(obj, "?o < 999999"), 0, "{obj} < … excluded ({why})");
-            assert_eq!(filter_rows(obj, "?o > -999999"), 0, "{obj} > … excluded ({why})");
+            assert_eq!(filter_rows(obj, "?o > -999999"), greater_than_lower, "{obj} > lower bound ({why})");
             assert_eq!(filter_rows(obj, "?o = 100"), 0, "{obj} = … excluded ({why})");
-            // BOUND(?o) remains true: neither lexical rejection nor representation
-            // limits erase the original RDF term from the graph.
+            // BOUND(?o) remains true independently of numeric validity or capacity.
             let bound = query(
                 &graph_with(obj, false),
                 "SELECT ?s WHERE { ?s <http://ex/v> ?o FILTER(BOUND(?o)) }",
@@ -1343,6 +1451,102 @@ mod numeric_fast_slow_path_agreement {
             0,
             "datatype-aware cache: \"1.5\"^^xsd:integer is a type error, never = decimal 1.5 \
              (a datatype-agnostic cache would WRONGLY return 1 row here)"
+        );
+    }
+}
+
+#[test]
+fn arithmetic_chains_in_ask_respect_precedence_and_parentheses() {
+    let graph = Graph::load_str("", "ntriples").unwrap();
+    for (expression, expected) in [
+        (r#""5"^^xsd:int - 2 - 1 = 2"#, true),
+        (r#""5"^^xsd:int - (2 - 1) = 2"#, false),
+        ("5 - 2 + 1 = 4", true),
+        ("8 / 2 / 2 = 2", true),
+        ("8 / (2 / 2) = 8", true),
+        ("8 / 2 * 2 = 8", true),
+        ("8 / (2 * 2) = 2", true),
+        ("8 - 2 * 3 - 1 = 1", true),
+    ] {
+        let query = format!(
+            "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ASK {{ FILTER ({expression}) }}"
+        );
+        assert_eq!(
+            sparq_engine::ask(&graph, &query).unwrap(),
+            expected,
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn signed_numeric_tokens_and_unary_operators_in_ask() {
+    let graph = Graph::load_str("", "ntriples").unwrap();
+    for token in ["+1", "-01", "+1.00", "-1.00", "+1e0", "-1e0"] {
+        let query = format!(r#"ASK {{ FILTER (STR({token}) = "{token}") }}"#);
+        assert!(sparq_engine::ask(&graph, &query).unwrap(), "{query}");
+    }
+    for expr in ["1 - - -2 = -1", "1 - # binary\n - # unary\n -2 = -1"] {
+        assert!(sparq_engine::ask(&graph, &format!("ASK {{ FILTER ({expr}) }}")).unwrap());
+    }
+    for sign in ["+", "-"] {
+        for number in ["1", "1.00", "1e0"] {
+            for gap in [" ", "# split\n"] {
+                let query = format!("ASK {{ FILTER (1 - - {sign}{gap}{number} = -1) }}");
+                assert!(sparq_engine::ask(&graph, &query).is_err(), "{query}");
+            }
+        }
+    }
+    assert!(sparq_engine::ask(&graph, "ASK { FILTER (1 - - - 2 = -1) }").is_err());
+}
+
+#[test]
+fn positive_numeric_objects_match_by_term_and_leave_path_modifiers_intact() {
+    for (number, datatype) in [
+        ("1", "integer"),
+        ("1.00", "decimal"),
+        (".5", "decimal"),
+        ("1e0", "double"),
+    ] {
+        let typed = |n: &str| format!(r#""{n}"^^<http://www.w3.org/2001/XMLSchema#{datatype}>"#);
+        let signed = format!("+{number}");
+        for (claim, expected) in [(number, false), (signed.as_str(), true)] {
+            let data = format!("<urn:a> <urn:p> {} .", typed(claim));
+            let graph = Graph::load_str(&data, "ntriples").unwrap();
+            for object in [signed.as_str(), &typed(&signed)] {
+                let query = format!("ASK {{ <urn:a> <urn:p> {object} }}");
+                assert_eq!(
+                    sparq_engine::ask(&graph, &query).unwrap(),
+                    expected,
+                    "{data} {query}"
+                );
+            }
+        }
+    }
+
+    // Only a path with at least two steps can reach either endpoint.
+    let graph = Graph::load_str(
+        r#"<urn:a> <urn:p> <urn:b> .
+           <urn:b> <urn:p> <urn:o> .
+           <urn:b> <urn:p> "1"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
+        "ntriples",
+    )
+    .unwrap();
+    for (suffix, expected) in [
+        ("+1", false),
+        ("+ 1", true),
+        ("+ ?o FILTER (?o = <urn:o>)", true),
+        ("+ <urn:o>", true),
+        (" + # comment\n1", true),
+        ("*1", true),
+        ("? 1", false),
+        ("?1", true),
+    ] {
+        let query = format!("ASK {{ <urn:a> <urn:p>{suffix} }}");
+        assert_eq!(
+            sparq_engine::ask(&graph, &query).unwrap(),
+            expected,
+            "{query}"
         );
     }
 }

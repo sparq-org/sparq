@@ -302,7 +302,7 @@ fn replaced_policies(dataset: Dataset) -> Vec<(&'static str, Policy)> {
         (
             "policy_other_key",
             edit(&|p| {
-                p.authorization[0].public_key = fixture::hex(dataset.other_public_key());
+                p.authorization[0].public_key = fixture::hex::<32>(dataset.other_public_key()).to_vec();
             }),
         ),
         (
@@ -1342,7 +1342,7 @@ fn payment_fixture_answers_the_false_ask_natively_under_both_authorities() {
     }
     // The published key does not authenticate the payment credential.
     let mut wrong = policy;
-    wrong.authorization[0].public_key = fixture::hex(fixture::W3C_PUBLIC_KEY);
+    wrong.authorization[0].public_key = fixture::hex::<32>(fixture::W3C_PUBLIC_KEY).to_vec();
     let rejected = auth::evaluate(&auth::Witness {
         request: auth::Request {
             version: auth::VERSION,

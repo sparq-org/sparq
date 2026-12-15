@@ -59,12 +59,137 @@ cargo build --release -p sparq-lws-core
 Reports land in `conformance/reports/` (`report.html`, `report.ttl` EARL, plus the Karate
 `target/karate-reports/` inside the report dir). The booted server's log is `reports/server.log`.
 
+### Keep the native EARL report
+
+```sh
+CTH_REVISION="$(git -C /path/to/patched/conformance-test-harness rev-parse HEAD)" \
+  bash crates/sparq-lws-core/conformance/run.sh --keep-earl
+```
+
+`--keep-earl [OUT_DIR]` defaults to the workspace's `target/earl`, independently
+of Cargo's build directory. It copies the CTH's Turtle unchanged to
+`sparq-solid-cth-earl.ttl` and writes `sparq-solid-cth-revisions.tsv` with the
+sparq, specification-tests and CTH commits, immutable image ID, backend and
+harness exit status. `CTH_REVISION` defaults to the image's
+`org.opencontainers.image.revision` label; otherwise it is required and must name
+the actual patched source commit used to build that image. This records supplied
+build provenance; it does not verify the image against the source checkout.
+`SPEC_TESTS` must be a Git checkout. Use clean suite and source checkouts for a
+reproducible report. The existing baseline remains enforced; a fresh report is
+kept even when its score fails the ratchet. Old exports are removed before
+preflight, so a startup failure leaves no previous report at the export path.
+Durable runs additionally keep `sparq-solid-cth-post-term-earl.ttl` and
+`sparq-solid-cth-post-kill-earl.ttl`, each with its own revisions file.
+
+### W3C LDP suite
+
+```sh
+LDP_TESTSUITE=/path/to/ldp-testsuite \
+  bash crates/sparq-lws-core/conformance/ldp.sh
+```
+
+`LDP_TESTSUITE` is required and names a `w3c/ldp-testsuite` Git source checkout.
+Use Maven and JDK 8: upstream's POM targets Java 7. The script builds its shaded
+JAR and the `sparq-lws-core` `ldp_conformance` example, starts a disposable
+in-memory fixture on `127.0.0.1:3001`, and runs `--basic` and `--direct` with
+`MUST SHOULD MAY` and non-RDF-source tests. The fixture uses the library's real
+Solid/LDP router. Basic is the implemented container model. Direct is a probe
+with explicit membership triples in the fixture: the current router advertises
+BasicContainer and does not implement Direct membership maintenance. These runs
+do not establish a DirectContainer conformance claim.
+
+`ldp.sh [OUT_DIR]` defaults to `target/earl`. Upstream writes each native report
+under `ldp-{basic,direct}/report/ldp-testsuite-execution-report-earl.ttl`.
+The Basic run's native report is copied unchanged to `sparq-ldp-earl.ttl`.
+The Direct probe's native report is copied unchanged to
+`sparq-ldp-direct-probe-earl.ttl`. **The Direct probe file is not for submission.**
+Both invocations include RDFSource and NonRDFSource tests, so the reports stay
+separate to avoid duplicate test IRIs and unclaimed Direct assertions in the
+submission report.
+`ldp-revisions.tsv` records source commits, groups, probe scope and both exit
+statuses. Logs and individual reports stay alongside it. A missing report fails
+the run, and TestNG's nonzero status is preserved after exporting valid reports.
+Docker, Maven downloads and TCP listeners are required outside restricted build
+containers for the CTH or LDP runs as applicable.
+
 Override knobs (all optional): `CTH_IMAGE`, `SPEC_TESTS`, `SPEC_TESTS_REPO`, `SERVER_BIN`, `ENV_FILE`,
-`CTH_BASELINE`, `CTH_ENFORCE_BASELINE`, `PSS_SPARQ_BACKEND`.
+`CTH_BASELINE`, `CTH_ENFORCE_BASELINE`, `PSS_SPARQ_BACKEND`. `run.sh` accepts no arguments
+or `--keep-earl [OUT_DIR]`; other positional arguments are rejected.
 
 `PSS_SPARQ_BACKEND=embedded` runs the same suite against the in-process engine over an ephemeral
 in-memory graph. Unlike the source repo, no extra `--features` flag is needed — `embedded-sparq` is
 default-on in this workspace (sq-gg0qq.3).
+
+### Durable restart checks
+
+`PSS_SPARQ_BACKEND=durable ./crates/sparq-lws-core/conformance/run.sh` selects the
+data-directory contract: the driver creates a fresh temporary directory under `RUNNER_TEMP`
+(falling back to `TMPDIR`, then `/tmp`) and passes `SOLID_SERVER_DATA_DIR` to the binary.
+It leaves the binary's backend selection unset. This leg needs the filesystem blob and
+data-directory startup changes from #7229 and #7232, including their final wiring; keep its
+PR draft until those dependencies merge and both durable suites pass against the updated main.
+Restart checks need Python 3, `curl` and `openssl` alongside each suite's existing prerequisites.
+
+After the first full suite meets the unchanged `baseline.json`, the driver captures the
+surviving resources under both users' configured `TEST_CONTAINER`, including container listings
+and ACL documents. It also PUTs RDF and binary fixtures outside the suite's cleanup tree,
+including an overwritten binary resource. Every captured readable resource must have an ETag.
+The manifest stores the bytes and ETag returned before shutdown, with no access tokens or
+private signing keys. Missing optional ACLs are recorded as absent.
+
+The driver sends SIGTERM, waits for a successful graceful exit, then restarts on the same directory
+without any seed flag or seed override. It GETs the captured resources and requires identical
+bytes, ETags and absence results **before** another full CTH run can recreate state. That run
+must meet the same baseline. It then captures fresh writes and repeats with SIGKILL while idle,
+followed by another read-only check and full suite. The new writes after SIGTERM exercise recovery
+from journals without depending on shutdown compaction. `SOLID_SERVER_WAIT_FOR_LOCK_SECS=10`
+bounds startup's directory-lock wait. The seed opt-in is used only on the ephemeral first boot.
+Durable mode refuses `CTH_ENFORCE_BASELINE=0`.
+
+The Touchstone driver supports the same mode:
+
+```sh
+PSS_SPARQ_BACKEND=durable TOUCHSTONE=../touchstone \
+  crates/sparq-lws-core/conformance/lws/touchstone.sh all
+```
+
+It uses `SOLID_SERVER_PROTOCOL=lws` and the same temporary-directory lifecycle, with the
+secured storage owner and authorization key file retained across restarts. It reads successful
+PUT targets from the current Touchstone `run.json`; surviving targets must retain their bytes
+and ETags, and targets deleted by the suite must remain absent. The independent RDF and binary
+fixtures ensure that cleanup cannot make the check empty. The unchanged `lws/floor.json` is
+checked before restarting and after each full rerun. Durable mode requires `all`.
+Its tests run serially so other tests cannot keep changing the root during its listing check.
+The durable workflow leg has a separate job budget for its three full suite runs;
+the memory leg retains its single-run budget.
+Independent LWS probes are created by POST to the storage root, using the returned Location,
+before PUT replaces their contents; LWS PUT does not create missing resources.
+Only successful suite PUTs on the storage origin count as persistence evidence; writes to
+the identity and webhook fixture host are excluded before any resources are read.
+
+Initial reports keep their usual location. Restart reports are separated into `post-term/` and
+`post-kill/`, with distinct server logs. The drivers remove their temporary stores on exit and
+only signal their own child process. Touchstone's generated key files and target configurations
+contain private fixture keys and must stay out of uploaded artifacts.
+Normal completion checks the final graceful shutdown explicitly. Its bounded wait allows index
+compaction to finish; a shutdown failure fails the driver instead of being hidden by exit cleanup.
+
+`python3 -B crates/sparq-lws-core/conformance/test-durable.py` exercises the HTTP capture/check
+commands against a loopback fixture and both complete shell drivers with local process and suite
+fixtures. These checks cover harness orchestration; the real suites against a binary with the
+merged storage dependencies provide the durability evidence.
+
+## LWS.net builtin ratchet
+
+The builtin definitions run with `LWS_NET_EXPECTED_TOTAL=292` and
+`LWS_NET_EXPECTED_FAILURES` pointing to
+[`lws/lws-net-expected-failures.json`](lws/lws-net-expected-failures.json).
+Both variables default to unset in the driver, which then uses the harness's exit status.
+Each exact test name has an `intentional` or `runner` category and an evidence-based reason.
+An unlisted failure, a listed pass or missing test, an unexpected total, an inconsistent or
+unreadable TRX report, or a harness infrastructure error fails the step. Remove an entry
+when it starts passing; a new failure cannot replace it. The report reader's `--self-test`
+checks these outcomes. The separate `tests.yaml` step uses the harness's exit status.
 
 ## Auth wiring (Keycloak, the hard part)
 

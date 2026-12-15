@@ -39,6 +39,10 @@ use sparq_substrate::join as sjoin;
 // / FILTER conformance is bit-identical.
 use sparq_substrate::compare::{compare_terms, CompareTerm, LiteralKind, TermClass};
 use rustc_hash::FxHashSet;
+#[cfg(target_os = "zkvm")]
+use std::collections::BTreeSet as WorkSet;
+#[cfg(not(target_os = "zkvm"))]
+use std::collections::HashSet as WorkSet;
 use spargebra::algebra::{
     AggregateExpression, AggregateFunction, Expression, GraphPattern, OrderExpression, PropertyPathExpression,
 };
@@ -55,6 +59,8 @@ use std::cmp::Ordering;
 #[cfg(feature = "value-join")]
 #[path = "eqjoin.rs"]
 mod eqjoin;
+#[cfg(feature = "value-join")]
+pub(crate) use eqjoin::{component_join_plan, literal_seed_plan};
 
 #[path = "numeric_capacity.rs"]
 mod numeric_capacity;
@@ -117,8 +123,8 @@ pub(crate) mod sip;
 //       `=`, `sameTerm`, or a single-variable `?a IN (?b)` membership (sq-3cmr4) — and a
 //       RESIDUAL theta remainder (everything else, e.g. `?yr2 < ?yr`);
 //   (b) for each distinct left correlation tuple, SEEDS the `B` scan sideways with the
-//       outer IRI bound into `?inner`'s position (extending the #1741 SIP machinery to
-//       the anti-join), evaluating a tiny correlated `B'` instead of the cold corpus;
+//       outer term bound into `?inner`'s position (by id for blank nodes and literals
+//       in flat BGPs), evaluating a tiny correlated `B'` instead of the cold corpus;
 //   (c) for each surviving `b ∈ B'` re-checks the FULL residual theta with verbatim
 //       `eval_expr` (3-valued: an error / false does NOT match, so the left row
 //       SURVIVES); the left row is dropped iff some `b` makes the whole condition true.
@@ -382,18 +388,44 @@ pub struct LocalVocab<'dataset> {
     /// Nested GRAPH switches graph dictionaries without losing this borrowed
     /// catalog; it is scoped to this evaluation, with no cloning or global state.
     dataset: Option<&'dataset Graph>,
+    blank_nodes: Option<view::BlankNodes<'dataset>>,
     /// Remove substituted variables before domain-sensitive operators.
     substitute_exists_domains: bool,
+    /// A surrounding projection or OPTIONAL also governs nested tests,
+    /// even if this level has no bound captures to substitute.
+    substitute_nested_exists: bool,
 }
 
 impl<'dataset> LocalVocab<'dataset> {
-    fn for_query() -> Self {
-        Self { ebv_semantics: budget::ebv_semantics(), ..Self::default() }
+    fn for_dataset(dataset: &'dataset Graph) -> Self {
+        Self::for_evaluation(dataset, None)
     }
 
-    fn for_dataset(dataset: &'dataset Graph) -> Self {
-        Self { dataset: Some(dataset), ..Self::for_query() }
+    fn for_evaluation(dataset: &'dataset Graph, destination: Option<&'dataset Graph>) -> Self {
+        // USING and read views only narrow the input. Every blank node
+        // visible to WHERE also occurs in the destination graph store.
+        let blank_nodes = match destination {
+            Some(store) => view::BlankNodes::new(store, view::State::default()),
+            None => view::BlankNodes::new(dataset, view::snapshot()),
+        };
+        Self {
+            ebv_semantics: budget::ebv_semantics(),
+            dataset: Some(dataset),
+            blank_nodes: Some(blank_nodes),
+            ..Self::default()
+        }
     }
+
+    /// A new ID space within the same query.
+    fn nested(&self) -> Self {
+        Self {
+            ebv_semantics: self.ebv_semantics,
+            dataset: self.dataset,
+            blank_nodes: self.blank_nodes.clone(),
+            ..Self::default()
+        }
+    }
+
     /// Interns a term, returning a stable id: equal terms get the same id so
     /// DISTINCT, GROUP BY, joins and equality work on computed values.
     fn intern(&mut self, t: Term) -> Id {
@@ -406,12 +438,7 @@ impl<'dataset> LocalVocab<'dataset> {
         }
         let id = LOCAL_BASE + self.terms.len() as Id;
         self.nums.push(match &t {
-            // sq-74oy4 / sq-6b1lj: cache the DATATYPE-AWARE f64 (`numeric_cache_f64`)
-            // — the SAME acceptance the graph `numeric_value` cache and the lenient `as_num`
-            // seam use — so a computed (BIND/aggregate) numeric term joins/compares identically
-            // to a graph term. It validates raw RDF lexical bytes verbatim and rejects a per-datatype-
-            // ill-formed lexical (`"1.5"^^xsd:integer`); either folds to the NaN cache-miss
-            // sentinel, deferring `=`/`<`/`>` to the exact evaluator (which type-errors it).
+            // A cache miss sends comparisons to the same exact path as stored terms.
             Term::Literal(l) => numeric_cache_f64(l).unwrap_or(f64::NAN),
             _ => f64::NAN,
         });
@@ -471,7 +498,7 @@ fn term_of(graph: &Graph, local: &LocalVocab, id: Id) -> Option<Term> {
     } else if is_local(id) {
         Some(local.term(id).clone())
     } else {
-        Some(graph.dict.term(id))
+        Some(graph.dict().term(id))
     }
 }
 
@@ -482,6 +509,36 @@ struct Bindings {
     vars: Vec<Variable>,
     rows: Vec<Row>,
     sorted_by: Option<Variable>,
+    /// Consecutive BINDs extend the same solutions. A new set of bindings
+    /// gets its own namespace even if it reuses an earlier row allocation.
+    bnode_scope: std::sync::OnceLock<BnodeScope>,
+}
+
+struct BnodeScope {
+    id: u64,
+    // Positions map to themselves until solutions move or some are dropped.
+    // OPTIONAL may examine more candidates than fit in a 32-bit row buffer.
+    original_rows: Vec<u64>,
+}
+
+impl BnodeScope {
+    fn row(&self, index: usize) -> u64 {
+        self.original_rows.get(index).copied().unwrap_or(index as u64)
+    }
+
+    /// Allocate the identity prefix only when the first row moves.
+    fn set_row(&mut self, position: usize, original: u64) {
+        if let Some(slot) = self.original_rows.get_mut(position) {
+            *slot = original;
+        } else if position as u64 != original {
+            self.original_rows.extend(self.original_rows.len() as u64..position as u64);
+            self.original_rows.push(original);
+        }
+    }
+
+    fn remap(&mut self, indices: impl Iterator<Item = usize>) {
+        self.original_rows = indices.map(|i| self.row(i)).collect();
+    }
 }
 
 impl Bindings {
@@ -489,7 +546,38 @@ impl Bindings {
         self.vars.iter().position(|x| x == v)
     }
     fn unsorted(vars: Vec<Variable>, rows: Vec<Row>) -> Self {
-        Bindings { vars, rows, sorted_by: None }
+        Self::new(vars, rows, None)
+    }
+    fn new(vars: Vec<Variable>, rows: Vec<Row>, sorted_by: Option<Variable>) -> Self {
+        Self { vars, rows, sorted_by, bnode_scope: Default::default() }
+    }
+    fn bnode_solution(&self, index: usize) -> (u64, u64) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let scope = self.bnode_scope.get_or_init(|| BnodeScope {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            original_rows: Vec::new(),
+        });
+        (scope.id, scope.row(index))
+    }
+
+    /// Keep each surviving solution's BNODE(str) identity. Compaction only
+    /// writes earlier positions, so it can reuse an existing mapping in place.
+    fn retain_rows(&mut self, mut keep: impl FnMut(&Row) -> bool) {
+        let Some(scope) = self.bnode_scope.get_mut() else {
+            return self.rows.retain(keep);
+        };
+        let mut input = 0;
+        let mut output = 0;
+        self.rows.retain(|row| {
+            let retain = keep(row);
+            if retain {
+                scope.set_row(output, scope.row(input));
+                output += 1;
+            }
+            input += 1;
+            retain
+        });
+        scope.original_rows.truncate(output);
     }
 }
 
@@ -552,10 +640,7 @@ use sjoin::{any_unbound, compatible, merge_rows};
 // hash-join build (native only); the wasm / serial build computes the table without them.
 #[cfg(feature = "parallel")]
 use sjoin::{key_hash, JOIN_PARTS};
-/// Bag equivalence, bounded per-key scans, and real-query reachability for bind-join
-/// grouping. Test-only counters observe the chosen path without depending on hash-map
-/// iteration order; the randomized oracle is independent of either grouping strategy.
-///
+/// Bag equivalence, physical scan counts, and real-query reachability for bind joins.
 #[cfg(test)]
 mod bind_join_run_grouping;
 
@@ -597,6 +682,16 @@ use self::expr::*;
 
 mod compiled;
 pub(crate) use self::compiled::*;
+
+/// Whether a unary call to this IRI is an XSD constructor handled by the
+/// engine before consulting the extension function registry.
+pub fn is_builtin_cast(iri: &str) -> bool {
+    oxrdf::NamedNodeRef::new(iri)
+        .ok()
+        .and_then(XsdCast::from_iri)
+        .is_some()
+}
+
 /// Thread-local PRNG behind `RAND()` (sq-98w7z.1).
 ///
 /// The old arm drew `uuid::Uuid::new_v4()` — an OS-RNG syscall — PER ROW. SPARQL
@@ -849,3 +944,10 @@ mod exact_temporal_sort_cache_tests;
 /// registry back, on normal return and on unwind alike.
 #[cfg(test)]
 mod scoped_registry_tests;
+
+#[cfg(feature = "scalar-program")]
+mod scalar_program;
+#[cfg(feature = "scalar-program")]
+use self::scalar_program::eval_scalar;
+#[cfg(not(feature = "scalar-program"))]
+use self::compiled::eval_compiled as eval_scalar;

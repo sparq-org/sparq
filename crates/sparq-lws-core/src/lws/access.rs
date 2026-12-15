@@ -16,7 +16,7 @@
 //! durable backend, and kept in memory for authorization.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use axum::http::{header, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -419,7 +419,7 @@ pub struct Record {
     pub author: Option<String>,
     pub etag: String,
     /// Stored, but not readable as a record at the start: it grants nothing and is served to
-    /// nobody, but is listed, counted against the request quota, and removed (its place freed)
+    /// nobody, but is listed and removed
     /// by the owner's DELETE of its IRI, as any record is.
     pub quarantined: bool,
 }
@@ -427,6 +427,7 @@ pub struct Record {
 /// The grants and requests of the storage, in memory and in the store.
 pub struct AccessStore {
     grants: RwLock<BTreeMap<String, Record>>,
+    policies: RwLock<Arc<[Policy]>>,
     requests: RwLock<BTreeMap<String, Record>>,
     /// The owner's inbox as last looked up, and when (see [`owner_inbox_cached`]).
     owner_inbox: tokio::sync::Mutex<Option<(std::time::Instant, Option<String>)>>,
@@ -453,18 +454,21 @@ impl AccessStore {
             quarantined: false,
         };
         self.grants.write().expect("lock").insert(id.into(), record);
+        self.bump(true);
     }
 
     /// Revoke the grant `id`, in memory only.
     #[cfg(test)]
     pub fn remove_grant_for_test(&self, id: &str) {
         self.grants.write().expect("lock").remove(id);
+        self.bump(true);
     }
 
     /// Holding no grant or request.
     pub(crate) fn empty() -> Self {
         Self {
             grants: RwLock::new(BTreeMap::new()),
+            policies: RwLock::new(Arc::from([])),
             requests: RwLock::new(BTreeMap::new()),
             owner_inbox: Default::default(),
             grants_etag: RwLock::new(new_etag()),
@@ -563,6 +567,7 @@ impl AccessStore {
                 me.map(grants).write().expect("lock").insert(id, record);
             }
         }
+        me.bump(true);
         // Grants have no quota on their number: only the owner makes them.
         if let Some(past) = me.requests_past_quota() {
             super::report_past_quota("access requests", &cfg.absolute(REQUESTS_PATH), &past);
@@ -575,8 +580,11 @@ impl AccessStore {
     pub(crate) fn requests_past_quota(&self) -> Option<String> {
         let requests = self.requests.read().expect("lock");
         self.request_quota.past(
-            requests.len(),
-            requests.values().map(|r| r.author.as_deref()),
+            requests.values().filter(|r| !r.quarantined).count(),
+            requests
+                .values()
+                .filter(|r| !r.quarantined)
+                .map(|r| r.author.as_deref()),
         )
     }
 
@@ -597,6 +605,14 @@ impl AccessStore {
     }
 
     fn bump(&self, grants: bool) {
+        if grants {
+            // Publish an immutable policy array when grants change, never on a content commit.
+            let grants = self.grants.read().expect("lock");
+            *self.policies.write().expect("lock") = grants
+                .values()
+                .flat_map(|r| r.policies.iter().cloned())
+                .collect();
+        }
         *(if grants {
             &self.grants_etag
         } else {
@@ -619,13 +635,8 @@ impl AccessStore {
     }
 
     /// Every policy of every grant, for an authorization decision.
-    pub fn grant_policies(&self) -> Vec<Policy> {
-        self.grants
-            .read()
-            .expect("lock")
-            .values()
-            .flat_map(|r| r.policies.clone())
-            .collect()
+    pub fn grant_policies(&self) -> Arc<[Policy]> {
+        self.policies.read().expect("lock").clone()
     }
 }
 
@@ -647,11 +658,76 @@ pub async fn allowed<S: Store + 'static>(
     uri: &str,
     agent: &Agent,
 ) -> Result<bool, ServerError> {
+    allowed_inner(state, action, uri, agent, false)
+        .await
+        .map(|(allowed, _)| allowed)
+}
+
+/// The same decision, retaining the metadata already read for authorization. Owner/open-mode
+/// decisions need no metadata and return `None`; the caller must not invent resource metadata.
+pub(crate) async fn allowed_with_meta<S: Store + 'static>(
+    state: &LwsState<S>,
+    action: Action,
+    uri: &str,
+    agent: &Agent,
+) -> Result<(bool, Option<ResourceMeta>), ServerError> {
+    allowed_inner(state, action, uri, agent, true).await
+}
+
+async fn allowed_inner<S: Store + 'static>(
+    state: &LwsState<S>,
+    action: Action,
+    uri: &str,
+    agent: &Agent,
+    retain_meta: bool,
+) -> Result<(bool, Option<ResourceMeta>), ServerError> {
     if state.cfg.open || is_owner(state, agent) {
-        return Ok(true);
+        return Ok((true, None));
+    }
+    let candidates: Vec<Policy> = state
+        .access
+        .grant_policies()
+        .iter()
+        .filter(|p| p.applies(agent.subject.as_deref(), action, uri))
+        .cloned()
+        .collect();
+    if candidates.is_empty() {
+        let Some(subject) = agent.subject.as_deref() else {
+            return Ok((false, None));
+        };
+        #[derive(serde::Deserialize, Default)]
+        struct Creator {
+            #[serde(default)]
+            creator: Option<String>,
+        }
+        let body = match state.store.read(&super::meta_key(uri)).await {
+            Ok(r) => Some(r.body),
+            Err(ServerError::NotFound) => None,
+            Err(e) => return Err(e),
+        };
+        let creator: Creator = match &body {
+            Some(body) => serde_json::from_slice(body).map_err(|e| {
+                ServerError::InvalidMetadata(format!("the metadata of {uri} is malformed: {e}"))
+            })?,
+            None => Creator::default(),
+        };
+        // Pending content remains available to its creator, as in `decide`. Ordinary
+        // authorization still parses only creator. PATCH can retain the same read's
+        // metadata for capture without another store lookup or changing that decision.
+        let allowed = creator.creator.as_deref() == Some(subject);
+        let meta = (allowed && retain_meta).then(|| {
+            body.as_ref()
+                .and_then(|body| super::parse_meta(uri, body).ok())
+                .unwrap_or(ResourceMeta {
+                    pending: true,
+                    ..Default::default()
+                })
+        });
+        return Ok((allowed, meta));
     }
     let meta = state.resource_meta(uri).await?;
-    decide(state, action, uri, agent, &meta, None).await
+    let allowed = decide(state, action, uri, agent, &meta, None).await?;
+    Ok((allowed, Some(meta)))
 }
 
 /// Whether `agent` may learn that the set-aside resource at `uri` is set aside: never whether it
@@ -703,6 +779,74 @@ pub async fn aside<S: Store + 'static>(
     )
 }
 
+/// [`aside`], with the access decided before whether the resource was there is looked at: an
+/// agent that may not take `action` gets [`Aside::Denied`] from the same reads whether it was
+/// there or not; only one that may is told [`Aside::Missing`]. For a decision whose outcome must
+/// not show whether the resource exists (a subscription's topic, say).
+pub async fn aside_read_first<S: Store + 'static>(
+    state: &LwsState<S>,
+    action: Action,
+    uri: &str,
+    agent: &Agent,
+) -> Result<Aside, ServerError> {
+    if state.cfg.open || is_owner(state, agent) {
+        return Ok(Aside::Allowed);
+    }
+    let prior = state.locks.prior(uri);
+    // A change that is creating it: nothing was there, so it is decided as a URI where nothing
+    // is ([`allowed_absent`]), with nothing read of what the change is writing, whatever
+    // metadata the change kept (a create that failed and was set aside keeps the default it
+    // wrote over nothing, with no format, which `decide` would then look up).
+    if prior.existed == Some(false) {
+        return Ok(match allowed_absent(state, action, uri, agent).await? {
+            true => Aside::Missing,
+            false => Aside::Denied,
+        });
+    }
+    // Read as it is stored when the change kept none (a default when absent).
+    let meta = match prior.meta {
+        Some(meta) => meta,
+        None => state.resource_meta(uri).await?,
+    };
+    if !decide(state, action, uri, agent, &meta, prior.format).await? {
+        return Ok(Aside::Denied);
+    }
+    let existed = match prior.existed {
+        Some(existed) => existed,
+        None => state.store.exists(uri).await?,
+    };
+    Ok(if existed {
+        Aside::Allowed
+    } else {
+        Aside::Missing
+    })
+}
+
+/// [`allowed`] as for a URI where nothing is (no metadata, and only a container's format, which is
+/// its listing's): what a caller other than the owner is told about a resource that was not there
+/// before a change in flight began.
+pub async fn allowed_absent<S: Store + 'static>(
+    state: &LwsState<S>,
+    action: Action,
+    uri: &str,
+    agent: &Agent,
+) -> Result<bool, ServerError> {
+    if state.cfg.open || is_owner(state, agent) {
+        return Ok(true);
+    }
+    // A container's format is its listing's, whatever is stored; nothing else has one.
+    let format = uri.ends_with('/').then(|| LWS_JSON.to_string());
+    decide(
+        state,
+        action,
+        uri,
+        agent,
+        &ResourceMeta::default(),
+        Some(format),
+    )
+    .await
+}
+
 /// What a decision about a resource rests on, taken while the resource is there: its metadata
 /// and its format. A Delete is announced once the resource is gone, so each delivery of it is
 /// authorized against this snapshot (and the grants as they stand then).
@@ -713,6 +857,11 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// A snapshot from metadata and format already held by the change, without a store read.
+    pub fn from_parts(meta: ResourceMeta, format: Option<String>) -> Self {
+        Self { meta, format }
+    }
+
     /// The state of the resource at `uri` now.
     pub async fn take<S: Store + 'static>(
         state: &LwsState<S>,
@@ -764,6 +913,27 @@ pub async fn allowed_as<S: Store + 'static>(
     .unwrap_or(false)
 }
 
+/// Whether some grant in force names `agent` itself (its subject, not everyone) for `action`
+/// on `uri`: whether a grant could let it in particular, whatever the resource's metadata says.
+/// Read from the grants alone. A grant to everyone (`foaf:Agent`) does not count: it names no
+/// one, so what turns on this (the type index failing whole for a resource whose access cannot
+/// be decided) never turns on a grant that is not the agent's own.
+pub(crate) fn granted<S: Store + 'static>(
+    state: &LwsState<S>,
+    action: Action,
+    uri: &str,
+    agent: &Agent,
+) -> bool {
+    let Some(subject) = agent.subject.as_deref() else {
+        return false;
+    };
+    state
+        .access
+        .policies_covering(action, uri)
+        .iter()
+        .any(|p| p.assignee != FOAF_AGENT && p.assignee == subject)
+}
+
 pub(crate) fn is_owner<S: Store + 'static>(state: &LwsState<S>, agent: &Agent) -> bool {
     let subject = agent.subject.as_deref();
     subject.is_some() && subject == state.cfg.owner.as_deref()
@@ -791,6 +961,26 @@ async fn decide<S: Store + 'static>(
     format: Option<Option<String>>,
 ) -> Result<bool, ServerError> {
     let subject = agent.subject.as_deref();
+    let candidates: Vec<Policy> = state
+        .access
+        .grant_policies()
+        .iter()
+        .filter(|p| p.applies(subject, action, uri))
+        .cloned()
+        .collect();
+    decide_grants(state, uri, agent, meta, format, &candidates).await
+}
+
+/// Decide against the filtered grants.
+async fn decide_grants<S: Store + 'static>(
+    state: &LwsState<S>,
+    uri: &str,
+    agent: &Agent,
+    meta: &ResourceMeta,
+    format: Option<Option<String>>,
+    candidates: &[Policy],
+) -> Result<bool, ServerError> {
+    let subject = agent.subject.as_deref();
     if subject.is_some() && subject == meta.creator.as_deref() {
         return Ok(true);
     }
@@ -799,12 +989,6 @@ async fn decide<S: Store + 'static>(
     if meta.pending {
         return Ok(false);
     }
-    let candidates: Vec<Policy> = state
-        .access
-        .grant_policies()
-        .into_iter()
-        .filter(|p| p.applies(subject, action, uri))
-        .collect();
     if candidates.is_empty() {
         return Ok(false);
     }
@@ -848,42 +1032,34 @@ fn grants_allow<'p>(
     candidates.any(|p| p.constraints.iter().all(|c| c.satisfied(&ctx)))
 }
 
-/// One resource's access for one action, read once and decided for many agents as [`allowed`]
-/// decides for one: a change's deliveries are each authorized against it, so the resource's
-/// metadata is read, and the grants scanned, once per change rather than once per subscriber.
-/// The grants are those in force when it is taken.
+/// One resource's access for one action, decided for many agents from the resource state and
+/// policies captured at commit. The notification task scans the grants once per change,
+/// without a store read, rather than once per subscriber.
 pub(crate) struct ResourceAccess {
+    meta: ResourceMeta,
     uri: String,
-    /// `None` when the metadata could not be read: past the owner, everyone is refused.
-    meta: Option<ResourceMeta>,
     /// The grant policies covering `uri` for the action, whoever they are assigned to.
     policies: Vec<Policy>,
-    /// The resource's format, looked up only when a policy may apply; `Err` when it could not be.
-    format: Result<Option<String>, ()>,
+    format: Option<String>,
 }
 
 impl ResourceAccess {
-    /// `uri`'s access for `action` as it stands now.
-    pub(crate) async fn take<S: Store + 'static>(
-        state: &LwsState<S>,
+    /// Access at commit, using the policies and resource state captured by the writer.
+    pub(crate) fn from_snapshot(
         action: Action,
         uri: &str,
+        snapshot: &Snapshot,
+        policies: &[Policy],
     ) -> Self {
-        let meta = state.resource_meta(uri).await.ok();
-        let policies = match &meta {
-            Some(m) if !m.pending => state.access.policies_covering(action, uri),
-            _ => Vec::new(),
-        };
-        let format = if policies.is_empty() {
-            Ok(None)
-        } else {
-            format_of(state, uri).await.map_err(|_| ())
-        };
         Self {
             uri: uri.to_string(),
-            meta,
-            policies,
-            format,
+            meta: snapshot.meta.clone(),
+            policies: policies
+                .iter()
+                .filter(|p| p.actions.contains(&action) && p.covers(uri))
+                .cloned()
+                .collect(),
+            format: snapshot.format.clone(),
         }
     }
 
@@ -892,9 +1068,7 @@ impl ResourceAccess {
         if state.cfg.open || is_owner(state, agent) {
             return true;
         }
-        let Some(meta) = &self.meta else {
-            return false;
-        };
+        let meta = &self.meta;
         let subject = agent.subject.as_deref();
         if subject.is_some() && subject == meta.creator.as_deref() {
             return true;
@@ -910,10 +1084,7 @@ impl ResourceAccess {
         if candidates.peek().is_none() {
             return false;
         }
-        let Ok(format) = &self.format else {
-            return false;
-        };
-        grants_allow(candidates, agent, &self.uri, format.as_deref(), meta)
+        grants_allow(candidates, agent, &self.uri, self.format.as_deref(), meta)
     }
 }
 
@@ -1100,16 +1271,23 @@ pub async fn handle<S: Store + 'static>(
                 if let Some(refused) = unavailable() {
                     return refused;
                 }
-                // A conditional create is evaluated against the listing.
-                let held =
-                    match super::records::service_preconditions(state, req, &container, |get| {
-                        listing(state, get, grants)
-                    })
-                    .await
-                    {
-                        Ok(held) => held,
-                        Err(refused) => return refused,
-                    };
+                // A conditional create is evaluated against the listing, which only the owner
+                // may read: anyone else is refused rather than told how it compares.
+                if !owner && super::resources::compares_state(&req.headers, false) {
+                    return state.deny(agent);
+                }
+                let held = match super::records::service_preconditions(
+                    state,
+                    req,
+                    &container,
+                    None,
+                    |get| std::future::ready(listing(state, &get, grants)),
+                )
+                .await
+                {
+                    Ok(held) => held,
+                    Err(refused) => return refused,
+                };
                 create(state, req, agent, grants, held).await
             }
             _ => method_not_allowed("GET, HEAD, POST"),
@@ -1121,6 +1299,7 @@ pub async fn handle<S: Store + 'static>(
         .read()
         .expect("lock")
         .get(id)
+        .filter(|record| owner || (agent.subject.is_some() && agent.subject == record.author))
         .cloned();
     let Some(record) = record else {
         return if state.needs_auth(agent) {
@@ -1129,10 +1308,6 @@ pub async fn handle<S: Store + 'static>(
             problem(StatusCode::NOT_FOUND, None)
         };
     };
-    let mine = owner || (agent.subject.is_some() && agent.subject == record.author);
-    if !mine {
-        return state.deny(agent);
-    }
     if let Some(refused) = unavailable() {
         return refused;
     }
@@ -1208,8 +1383,10 @@ pub async fn handle<S: Store + 'static>(
                 &container,
                 &iri,
                 what,
+                super::records::Listed::InContainer,
+                super::records::Remover::Request(agent.subject.clone()),
                 req.admission.clone(),
-                set_aside,
+                super::records::at_once(set_aside),
                 settle,
             );
             match removed.await {
@@ -1249,7 +1426,7 @@ async fn create<S: Store + 'static>(
     req: &LwsRequest,
     agent: &Agent,
     grants: bool,
-    held: Option<super::resources::IriGuard>,
+    held: Option<super::records::ListingLocks>,
 ) -> Response {
     // Anyone authenticated may ask for access, so a request is held to its size before it is
     // parsed; grants come from the owner and are held to the request body ceiling.
@@ -1323,9 +1500,9 @@ async fn create<S: Store + 'static>(
                 let requests = state.access.requests.read().expect("lock");
                 let mine = requests
                     .values()
-                    .filter(|r| r.author == agent.subject)
+                    .filter(|r| !r.quarantined && r.author == agent.subject)
                     .count();
-                (requests.len(), mine)
+                (requests.values().filter(|r| !r.quarantined).count(), mine)
             });
         match reserved {
             Ok(slot) => Some(slot),
@@ -1377,11 +1554,21 @@ async fn create<S: Store + 'static>(
         &iri,
         Bytes::from(stored.to_string()),
         req.admission.clone(),
+        super::records::Listed::InContainer,
         held,
         agent.subject.clone(),
         register,
+        std::future::ready(Ok(None::<()>)),
     );
     if let Err(refused) = created.await {
+        if !grants
+            && refused
+                .extensions()
+                .get::<super::records::PoolFull>()
+                .is_some()
+        {
+            return super::QuotaFull::Total.response("open access requests");
+        }
         return refused;
     }
     let mut resp = problem(StatusCode::CREATED, None);
@@ -1509,6 +1696,9 @@ pub fn inbox_of(doc: &Value, subject: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    mod capacity {
+        include!("access_capacity_tests.rs");
+    }
     use super::super::test_store;
     use super::super::LD_JSON;
     use super::*;
@@ -1823,13 +2013,28 @@ mod tests {
             .unwrap()
             .to_string();
         // A read that fails stops the start, whichever record it is.
+        drop(state);
+        super::super::test_store::wait_for_stop(
+            &store,
+            "records_that_cannot_be_read_are_quarantined_until_deleted",
+        )
+        .await;
         for iri in [&request, &grant] {
             *store.fail_read_of_any.lock().unwrap() = vec![iri.clone()];
             let mut cfg = LwsConfig::new("http://localhost:3000");
             cfg.open = true;
-            assert!(LwsState::new(store.clone(), cfg).await.is_err(), "{iri}");
+            let Err(why) = LwsState::new(store.clone(), cfg).await else {
+                panic!("{iri}: the injected read failure did not stop the start");
+            };
+            assert!(why.contains("disk on fire"), "{iri}: {why}");
+            super::super::test_store::wait_for_stop(
+                &store,
+                "records_that_cannot_be_read_are_quarantined_until_deleted",
+            )
+            .await;
         }
         store.fail_read_of_any.lock().unwrap().clear();
+        let state = restart(&store).await;
         // Two requests and a grant whose stored bodies are not records.
         let requests = state.cfg.absolute(REQUESTS_PATH);
         let garbled = format!("{requests}garbled");
@@ -1850,6 +2055,7 @@ mod tests {
                 .await
                 .unwrap();
         }
+        drop(state);
         let state = restart(&store).await;
         // A healthy start after it quarantines them again.
         let state = {
@@ -1876,7 +2082,7 @@ mod tests {
             handle(&state, &get, &anyone).await.status(),
             StatusCode::INTERNAL_SERVER_ERROR
         );
-        // Both requests still count: the quota is full two places early.
+        // Quarantined requests take no place from new requests.
         let mut created = 0;
         while post(
             &state,
@@ -1890,8 +2096,8 @@ mod tests {
         {
             created += 1;
         }
-        assert_eq!(created, MAX_REQUESTS - 2);
-        // The owner deletes them by IRI, which frees their places, and revokes the grant.
+        assert_eq!(created, MAX_REQUESTS);
+        // The owner deletes the quarantined records by IRI and revokes the grant.
         for iri in [&request, &garbled, &grant] {
             let delete = test_store::request(Method::DELETE, &path(iri), &[], "");
             assert_eq!(
@@ -1909,13 +2115,11 @@ mod tests {
             "https://late.example/#me".into(),
         )
         .await;
-        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         // And none comes back.
+        drop(state);
         let state = restart(&store).await;
-        assert_eq!(
-            state.access.requests.read().unwrap().len(),
-            MAX_REQUESTS - 1
-        );
+        assert_eq!(state.access.requests.read().unwrap().len(), MAX_REQUESTS);
         assert!(state.access.grants.read().unwrap().is_empty());
     }
 
@@ -2003,6 +2207,84 @@ mod tests {
             d["inbox"] = json!(i);
         }
         d.to_string()
+    }
+
+    /// Only the owner may read the requests listing, so only the owner is told how a tag
+    /// compares with it: anyone else's conditional request naming one is refused, matched or not.
+    #[tokio::test]
+    async fn a_requester_is_not_told_how_the_listing_compares() {
+        let mut cfg = LwsConfig::new("http://localhost:3000");
+        cfg.owner = Some("https://owner.example/#me".into());
+        let state = LwsState::new(test_store::FlakyStore::new(), cfg)
+            .await
+            .unwrap();
+        let as_ = |who: &str| Agent {
+            subject: Some(who.into()),
+            client: None,
+        };
+        let (owner, someone) = (
+            as_("https://owner.example/#me"),
+            as_("https://r.example/#me"),
+        );
+        let tag = handle(
+            &state,
+            &test_store::request(Method::GET, REQUESTS_PATH, &[], ""),
+            &owner,
+        )
+        .await
+        .headers()[header::ETAG]
+            .to_str()
+            .unwrap()
+            .to_string();
+        let post = |who: Agent, h: (&'static str, String)| {
+            let state = state.clone();
+            async move {
+                let req = test_store::request(
+                    Method::POST,
+                    REQUESTS_PATH,
+                    &[("content-type", LWS_JSON), (h.0, &h.1)],
+                    &access_doc("AccessRequest", "https://a/", None),
+                );
+                handle(&state, &req, &who).await.status()
+            }
+        };
+        for h in [
+            ("if-match", tag.clone()),
+            ("if-match", "\"other\"".to_string()),
+            ("if-none-match", tag.clone()),
+        ] {
+            assert_eq!(
+                post(someone.clone(), h.clone()).await,
+                StatusCode::FORBIDDEN,
+                "{h:?}"
+            );
+        }
+        assert_eq!(
+            post(owner.clone(), ("if-match", "\"other\"".into())).await,
+            StatusCode::PRECONDITION_FAILED
+        );
+        // The listing has no `Last-Modified`, so a date compares nothing.
+        let date = crate::http_date::format(std::time::SystemTime::now()).unwrap();
+        assert_eq!(
+            post(someone.clone(), ("if-unmodified-since", date)).await,
+            StatusCode::CREATED
+        );
+        // `*` asks only whether the container exists, so no listing is read: not even a page of
+        // it past the last.
+        let req = test_store::request(
+            Method::POST,
+            &format!("{REQUESTS_PATH}?page=99"),
+            &[("content-type", LWS_JSON), ("if-match", "*")],
+            &access_doc("AccessRequest", "https://b/", None),
+        );
+        assert_eq!(
+            handle(&state, &req, &someone).await.status(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            post(someone, ("if-match", "*".into())).await,
+            StatusCode::CREATED
+        );
     }
 
     #[tokio::test]
@@ -2601,9 +2883,14 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let state = LwsState::new(store.clone(), state.cfg.clone())
-            .await
-            .unwrap();
+        let cfg = state.cfg.clone();
+        drop(state);
+        super::super::test_store::wait_for_stop(
+            &store,
+            "requests_stored_past_their_quota_are_kept_reported_and_admit_no_more",
+        )
+        .await;
+        let state = LwsState::new(store.clone(), cfg).await.unwrap();
         assert_eq!(
             state.access.requests.read().unwrap().len(),
             MAX_REQUESTS_PER_AUTHOR + 1,
@@ -2746,6 +3033,7 @@ mod tests {
 
     /// The server started again over `store`, as after a process stop.
     async fn restart(store: &test_store::FlakyStore) -> LwsState<test_store::FlakyStore> {
+        super::super::test_store::wait_for_stop(store, "restart").await;
         let mut cfg = LwsConfig::new("http://localhost:3000");
         cfg.open = true;
         cfg.allow_insecure_fetch = true;
@@ -2784,8 +3072,8 @@ mod tests {
     /// grant out of force though a restart would put it back, or answered "still in force" though
     /// the record was gone. The answer says only what is confirmed: a removal that reports a
     /// failure but is confirmed by reading the store again revokes; one that cannot be checked is
-    /// answered as not known, with the grant left in force as the store last had it; and a retry
-    /// once the store answers settles it.
+    /// answered as not known, with the grant out of force until the store answers; a restart
+    /// agrees once the outcome is known.
     #[tokio::test]
     async fn a_revocation_answers_only_what_is_confirmed() {
         use std::sync::atomic::Ordering;
@@ -2825,14 +3113,26 @@ mod tests {
         assert!(status.is_server_error());
         assert!(body.contains("not known"), "{body}");
         assert!(!body.contains("still stored"), "{body}");
+        assert!(
+            state.access.grant_policies().is_empty(),
+            "unread revocation in force"
+        );
         store.fail_exists.store(false, Ordering::SeqCst);
         store.fail_list.store(false, Ordering::SeqCst);
         *store.fail_after_delete_of.lock().unwrap() = None;
-        // A retry, the store answering, settles it: the record is gone, so the grant goes too,
-        // and a restart agrees.
+        eventually("the revocation is settled", || {
+            state.settlements.pending() == 0
+        })
+        .await;
+        assert!(
+            state.access.grant_policies().is_empty(),
+            "grant returned to force"
+        );
+        // The background confirmed it gone, so a retry answers absent; a restart agrees.
         let (status, _) = answer(state.clone(), path).await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(state.access.grant_policies().is_empty());
+        drop(state);
         let state = restart(&store).await;
         assert!(state.access.grant_policies().is_empty());
         // The removal does not land and cannot be checked: not known, in force as before, here
@@ -2850,6 +3150,7 @@ mod tests {
         assert!(!state.access.grant_policies().is_empty());
         store.fail_delete.store(false, Ordering::SeqCst);
         store.fail_list.store(false, Ordering::SeqCst);
+        drop(state);
         let state = restart(&store).await;
         assert!(!state.access.grant_policies().is_empty());
     }
@@ -2884,6 +3185,7 @@ mod tests {
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{kind}");
         }
         // Nothing was stored, and the server starts again.
+        drop(state);
         restart(&store).await;
     }
 
@@ -2919,12 +3221,14 @@ mod tests {
         // Still stored as it was: still there, here as at the next start, until a withdrawal
         // lands.
         assert_eq!(state.access.requests.read().unwrap().len(), 1);
+        drop(state);
         let state = restart(&store).await;
         assert_eq!(state.access.requests.read().unwrap().len(), 1);
         store.fail_delete.store(false, Ordering::SeqCst);
         let resp = handle(&state, &delete, &Agent::anonymous()).await;
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
         assert!(!state.store.exists(&location).await.unwrap());
+        drop(state);
         let state = restart(&store).await;
         assert!(state.access.requests.read().unwrap().is_empty());
     }
@@ -2981,13 +3285,16 @@ mod tests {
         .await;
         assert_eq!(stored().await, 2);
         // A start loads what the listing holds, and nothing else.
+        drop(state);
         let state = restart(&store).await;
         assert_eq!(state.access.grant_policies().len(), 2);
     }
 
-    /// Review finding: a create whose outcome was settled later registered it without the
+    /// Review findings: a create whose outcome was settled later registered it without the
     /// container's lock, so the listing could change under a conditional create holding the
-    /// container. It is registered only once it holds the container's lock, shared.
+    /// container; and, the lock given up while the outcome was unknown, a second conditional
+    /// create with the same entity tag could pass and register too. The container's lock is
+    /// held, shared, from the create until it is settled.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_settled_create_registers_under_the_container_lock() {
         use std::sync::atomic::Ordering;
@@ -3003,16 +3310,22 @@ mod tests {
         store.fail_list.store(true, Ordering::SeqCst);
         let r = handle(&state, &post, &Agent::anonymous()).await;
         assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let held = state.locks.lock(&container).await.expect("held");
+        let wait = std::time::Duration::from_millis(500);
+        assert!(
+            tokio::time::timeout(wait, state.locks.lock(&container))
+                .await
+                .is_err(),
+            "the listing was free while the outcome was unknown"
+        );
+        assert!(state.access.grant_policies().is_empty());
         store.fail_after_create.store(false, Ordering::SeqCst);
         store.fail_list.store(false, Ordering::SeqCst);
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        assert!(state.access.grant_policies().is_empty());
-        drop(held);
         eventually("the stored grant is put in force", || {
             state.access.grant_policies().len() == 1
         })
         .await;
+        let held = tokio::time::timeout(wait * 10, state.locks.lock(&container)).await;
+        assert!(held.is_ok_and(|g| g.is_some()), "the listing stayed held");
     }
 
     /// Review finding: a request whose create was not known to be stored gave its place back,
@@ -3158,6 +3471,7 @@ mod tests {
         let r = handle(&state, &post(), &asker).await;
         assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
         // A start loads the same.
+        drop(state);
         let state = restart(&store).await;
         assert_eq!(
             state.access.requests.read().unwrap().len(),
@@ -3199,6 +3513,7 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(state.access.requests.read().unwrap().is_empty());
+        drop(state);
         let state = restart(&store).await;
         assert!(state.access.requests.read().unwrap().is_empty());
     }
@@ -3261,8 +3576,46 @@ mod tests {
             state.access.grants.read().unwrap().is_empty()
         })
         .await;
+        drop(state);
         let state = restart(&store).await;
         assert!(state.access.grants.read().unwrap().is_empty());
+    }
+
+    /// Review of #7183: a revocation whose delete's fence succeeded, but whose outcome could
+    /// not then be read, was answered "left as it was" and the grant put back in force, though
+    /// the delete may have committed. The grant stays out of force until the listing can be
+    /// read, and is then settled from it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fenced_revocation_that_cannot_be_read_stays_out_of_force() {
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+        let (state, store) = test_store::state(100).await;
+        let iri = granted(&state).await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *store.unsettle_next_delete_of.lock().unwrap() = Some((iri.clone(), gate));
+        store.fail_reads_after_fence.store(true, Ordering::SeqCst);
+        let delete = test_store::request(
+            Method::DELETE,
+            iri.strip_prefix(&state.cfg.base_url).unwrap(),
+            &[],
+            "",
+        );
+        let r = handle(&state, &delete, &Agent::anonymous()).await;
+        assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("not known yet"), "{body}");
+        assert!(state.access.grant_policies().is_empty(), "put back in force");
+        store.fail_reads_after_fence.store(false, Ordering::SeqCst);
+        store.fail_exists.store(false, Ordering::SeqCst);
+        store.fail_list.store(false, Ordering::SeqCst);
+        // The delete was fenced before it landed: the grant is still stored, and back in force.
+        eventually("the grant is back in force", || {
+            state.access.grant_policies().len() == 1
+        })
+        .await;
     }
 
     /// Issue #6836, the mirror: a revocation fenced before its delete lands is settled as not
@@ -3319,8 +3672,12 @@ mod tests {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         *store.unsettle_creates.lock().unwrap() = Some(gate.clone());
         store.fail_fence.store(true, Ordering::SeqCst);
-        for _ in 0..super::super::records::MAX_SETTLING {
-            let r = handle(&state, &post(), &Agent::anonymous()).await;
+        for i in 0..super::super::records::MAX_SETTLING {
+            let principal = test_store::agent(&format!(
+                "https://settler{}.example/",
+                i / super::super::records::MAX_SETTLING_PER_PRINCIPAL
+            ));
+            let r = handle(&state, &post(), &principal).await;
             assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
         }
         assert_eq!(
@@ -3475,11 +3832,12 @@ mod tests {
         let delete = test_store::request(Method::DELETE, &path, &[], "");
         let r = handle(&state, &delete, &Agent::anonymous()).await;
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
-        // A conditional create needs the container exclusively, held shared by the removal.
+        // A create whose precondition compares the listing's tag needs the container
+        // exclusively, held shared by the removal.
         let post = test_store::request(
             Method::POST,
             GRANTS_PATH,
-            &[("if-match", "*")],
+            &[("if-match", "\"x\"")],
             &access_doc("AccessGrant", "https://a/", None),
         );
         let r = handle(&state, &post, &Agent::anonymous()).await;
@@ -3488,6 +3846,70 @@ mod tests {
         gate.add_permits(1);
         assert_eq!(first.await.unwrap(), StatusCode::NO_CONTENT);
         assert!(state.access.grant_policies().is_empty());
+    }
+
+    /// Review of #7174: a create whose precondition compares no state (a bare `If-Match: *`,
+    /// the only form anyone but the owner may send) took the container alone, so while a
+    /// removal settled in the background (holding it shared through its fence) each such
+    /// create waited `LOCK_WAIT` and answered `503`, and every other create queued behind it.
+    /// It takes the container shared, as an unconditional create does: neither waits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_create_comparing_no_state_does_not_wait_on_a_settling_removal() {
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+        let (state, store) = test_store::state(100).await;
+        let container = state.cfg.absolute(GRANTS_PATH);
+        let iri = granted(&state).await;
+        // A revocation whose delete failed unsettled, its fence failing: settled in the
+        // background, holding the container shared until then.
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *store.unsettle_next_delete_of.lock().unwrap() = Some((iri.clone(), gate));
+        store.fail_fence.store(true, Ordering::SeqCst);
+        let delete = test_store::request(
+            Method::DELETE,
+            iri.strip_prefix(&state.cfg.base_url).unwrap(),
+            &[],
+            "",
+        );
+        let r = handle(&state, &delete, &Agent::anonymous()).await;
+        assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(state.locks.try_lock(&container).is_none(), "held shared");
+        let post = |headers: &'static [(&'static str, &'static str)]| {
+            let state = state.clone();
+            let req = test_store::request(
+                Method::POST,
+                GRANTS_PATH,
+                headers,
+                &access_doc("AccessGrant", "https://a/", None),
+            );
+            async move { handle(&state, &req, &Agent::anonymous()).await.status() }
+        };
+        let started = std::time::Instant::now();
+        let conditional = tokio::spawn(post(&[("if-match", "*")]));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(post(&[]).await, StatusCode::CREATED);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "an unconditional create queued behind the conditional one"
+        );
+        assert_eq!(conditional.await.unwrap(), StatusCode::CREATED);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        // A tag still compares the listing, held alone: it waits, and answers `503`.
+        let tagged = test_store::request(
+            Method::POST,
+            GRANTS_PATH,
+            &[("if-match", "\"x\"")],
+            &access_doc("AccessGrant", "https://a/", None),
+        );
+        assert_eq!(
+            handle(&state, &tagged, &Agent::anonymous()).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        store.fail_fence.store(false, Ordering::SeqCst);
+        eventually("the removal is settled", || {
+            state.locks.try_lock(&container).is_some()
+        })
+        .await;
     }
 
     /// What a request answered, whether the grant was in force in the process that answered it,
@@ -3626,15 +4048,23 @@ mod tests {
             .write(&d, Bytes::from_static(b"<> a <urn:B> ."), "text/turtle")
             .await
             .unwrap();
-        std::mem::forget(journal);
+        journal.abandon();
         *store.fail_restore_of.lock().unwrap() = Some(d.clone());
         // And the access requests container cannot be looked up.
         let requests = state.cfg.absolute(REQUESTS_PATH);
         *store.fail_exists_of.lock().unwrap() = Some(requests.clone());
         drop(state);
+        super::super::test_store::wait_for_stop(
+            &store,
+            "a_start_that_fails_loading_requests_leaves_nothing_running",
+        )
+        .await;
         let mut cfg = LwsConfig::new("http://localhost:3000");
         cfg.open = true;
-        assert!(LwsState::new(store.clone(), cfg).await.is_err());
+        let Err(why) = LwsState::new(store.clone(), cfg).await else {
+            panic!("the injected existence failure did not stop the start");
+        };
+        assert!(why.contains("disk on fire"), "{why}");
         // Nothing of the failed start keeps trying to put `/d` back.
         let tried = store.restores.load(std::sync::atomic::Ordering::SeqCst);
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -3692,5 +4122,249 @@ mod tests {
         eventually("removed", || state.visible(&location)).await;
         assert!(!state.store.exists(&location).await.unwrap());
         assert!(state.access.grant_policies().is_empty());
+    }
+    #[tokio::test]
+    async fn another_principal_s_record_is_answered_as_an_absent_one() {
+        let (state, store) = test_store::counting_state(100).await;
+        let author = test_store::agent("https://author.example/#me");
+        let stranger = test_store::agent("https://stranger.example/#me");
+        for (container, kind, who) in [
+            (REQUESTS_PATH, "AccessRequest", author),
+            (
+                GRANTS_PATH,
+                "AccessGrant",
+                test_store::agent(test_store::OWNER),
+            ),
+        ] {
+            let created = handle(
+                &state,
+                &test_store::request(
+                    Method::POST,
+                    container,
+                    &[("content-type", LWS_JSON)],
+                    &access_doc(kind, "https://a/", None),
+                ),
+                &who,
+            )
+            .await;
+            assert_eq!(created.status(), StatusCode::CREATED);
+            let iri = created.headers()[header::LOCATION]
+                .to_str()
+                .unwrap()
+                .to_string();
+            let path = iri
+                .strip_prefix(state.cfg.base_url.as_str())
+                .unwrap_or(&iri);
+            let missing = format!("{container}absent");
+            let anonymous = Agent::anonymous();
+            for caller in [&stranger, &anonymous] {
+                for method in [
+                    Method::GET,
+                    Method::HEAD,
+                    Method::POST,
+                    Method::PUT,
+                    Method::PATCH,
+                    Method::DELETE,
+                    Method::OPTIONS,
+                    Method::CONNECT,
+                    Method::TRACE,
+                ] {
+                    let mut answers = Vec::new();
+                    for target in [path, missing.as_str()] {
+                        store.counters.take_methods();
+                        let measured = store.counters.measure();
+                        let response = handle(
+                            &state,
+                            &test_store::request(method.clone(), target, &[], ""),
+                            caller,
+                        )
+                        .await;
+                        let status = response.status();
+                        let headers = response.headers().clone();
+                        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                            .await
+                            .unwrap();
+                        let calls = store.counters.take_methods();
+                        assert!(calls.is_empty(), "{calls:?}");
+                        answers.push((status, headers, body, measured.delta(), calls));
+                    }
+                    assert_eq!(answers[0], answers[1], "{method} {container}");
+                    assert_eq!(
+                        answers[0].0,
+                        if caller.subject.is_none() {
+                            StatusCode::UNAUTHORIZED
+                        } else {
+                            StatusCode::NOT_FOUND
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_grant_revoked_during_the_metadata_read_is_not_used() {
+        let (state, store) = test_store::closed_state(100).await;
+        let uri = test_store::data(&state, "there").await;
+        let caller = test_store::agent("https://reader.example/#me");
+        let grant =
+            test_store::grant_read(&state, caller.subject.as_deref().unwrap(), &[&uri]).await;
+        assert!(allowed(&state, Action::Read, &uri, &caller).await.unwrap());
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        *store.hold_next_read_reply_of.lock().unwrap() =
+            Some((super::super::meta_key(&uri), gate.clone()));
+        let pending = {
+            let (state, uri) = (state.clone(), uri.clone());
+            tokio::spawn(async move { allowed(&state, Action::Read, &uri, &caller).await })
+        };
+        eventually("metadata read reached", || {
+            store.hold_next_read_reply_of.lock().unwrap().is_none()
+        })
+        .await;
+        assert!(!pending.is_finished());
+        state
+            .access
+            .remove_grant_for_test(grant.rsplit('/').next().unwrap());
+        gate.add_permits(1);
+        assert!(!pending.await.unwrap().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_creator_check_classifies_malformed_metadata() {
+        let (state, _) = test_store::closed_state(100).await;
+        let uri = test_store::data(&state, "there").await;
+        let caller = test_store::agent("https://reader.example/#me");
+        assert!(state.access.grant_policies().is_empty());
+        for body in [b"{invalid".as_slice(), br#"{"creator":42}"#] {
+            state
+                .store
+                .write(
+                    &super::super::meta_key(&uri),
+                    Bytes::copy_from_slice(body),
+                    "application/json",
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                allowed(&state, Action::Read, &uri, &caller).await,
+                Err(ServerError::InvalidMetadata(_))
+            ));
+        }
+    }
+
+    /// A cold creator lookup still fetches bytes only when the metadata record exists.
+    #[tokio::test]
+    async fn a_creator_check_reads_meta_only_when_present_residual() {
+        let (state, store) = test_store::counting_state(100).await;
+        let there = test_store::data(&state, "there").await;
+        let missing = state.cfg.absolute("/missing");
+        let caller = test_store::agent("https://stranger.example/#me");
+        // Writes do not populate the body cache; this record has never been read.
+        state
+            .store
+            .write(
+                &super::super::meta_key(&there),
+                Bytes::from_static(br#"{"creator":"https://creator.example/#me"}"#),
+                "application/json",
+            )
+            .await
+            .unwrap();
+        for (uri, blobs) in [(&missing, 0), (&there, 1)] {
+            store.counters.take_methods();
+            let measured = store.counters.measure();
+            assert!(!allowed(&state, Action::Read, uri, &caller).await.unwrap());
+            let delta = measured.delta();
+            assert_eq!(delta.sparql_queries, 1);
+            assert_eq!(delta.blob_gets, blobs);
+            assert_eq!(delta.sparql_updates, 0);
+            assert_eq!(delta.blob_puts, 0);
+            assert_eq!(
+                store.counters.take_methods().get("index.get_meta"),
+                Some(&1)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn no_applicable_grant_is_decided_without_reading_metadata() {
+        let (state, store) = test_store::counting_state(100).await;
+        let there = test_store::data(&state, "there").await;
+        let gone = state.cfg.absolute("/gone");
+        // Invalid full metadata must never be parsed for the anonymous decision.
+        state
+            .store
+            .write(
+                &super::super::meta_key(&there),
+                Bytes::from_static(br#"{"creator":null,"pending":"invalid","links":false}"#),
+                "application/json",
+            )
+            .await
+            .unwrap();
+        for action in [Action::Read, Action::Create, Action::Modify, Action::Delete] {
+            for iri in [&there, &gone] {
+                *store.trace.lock().unwrap() = Some(Vec::new());
+                store.counters.take_methods();
+                assert!(!allowed(&state, action, iri, &Agent::anonymous())
+                    .await
+                    .unwrap());
+                assert!(store.trace.lock().unwrap().take().unwrap().is_empty());
+                assert!(store.counters.take_methods().is_empty());
+            }
+        }
+        // With no applicable policy an authenticated caller needs only creator;
+        // unrelated fields are ignored even when they do not fit ResourceMeta.
+        assert!(!allowed(
+            &state,
+            Action::Read,
+            &there,
+            &test_store::agent("https://other.example/#me")
+        )
+        .await
+        .unwrap());
+    }
+
+    #[tokio::test]
+    async fn creator_authorization_retains_patch_metadata_without_another_read() {
+        let (state, store) = test_store::counting_state(100).await;
+        let uri = test_store::data(&state, "creator").await;
+        let creator = test_store::agent("https://creator.example/");
+        let metadata = ResourceMeta {
+            creator: creator.subject.clone(),
+            types: vec!["https://example.org/Type".into()],
+            ..Default::default()
+        };
+        state.put_resource_meta(&uri, &metadata).await.unwrap();
+        assert!(state.access.grant_policies().is_empty());
+        *store.trace.lock().unwrap() = Some(Vec::new());
+        let (permitted, retained) = allowed_with_meta(&state, Action::Read, &uri, &creator)
+            .await
+            .unwrap();
+        assert!(permitted);
+        assert_eq!(retained.unwrap(), metadata);
+        assert_eq!(
+            store.trace.lock().unwrap().take().unwrap(),
+            [format!("read {uri}.meta")]
+        );
+        // The ordinary creator decision still ignores malformed unrelated fields.
+        state
+            .store
+            .write(
+                &super::super::meta_key(&uri),
+                Bytes::from_static(
+                    br#"{"creator":"https://creator.example/","links":false,"pending":"bad"}"#,
+                ),
+                "application/json",
+            )
+            .await
+            .unwrap();
+        assert!(allowed(&state, Action::Read, &uri, &creator).await.unwrap());
+        let (permitted, retained) = allowed_with_meta(&state, Action::Read, &uri, &creator)
+            .await
+            .unwrap();
+        assert!(permitted);
+        assert!(
+            retained.unwrap().pending,
+            "an unreadable notification snapshot must stay unreadable"
+        );
     }
 }

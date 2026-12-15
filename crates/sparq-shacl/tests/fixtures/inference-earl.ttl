@@ -1,0 +1,12 @@
+@prefix mf: <http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#> .
+@prefix sht: <http://www.w3.org/ns/shacl-test#> .
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+
+<> a mf:Manifest ;
+    mf:entries ( <urn:example:inference-earl> ) .
+
+# The manifest contains no target shapes, so expecting nonconformance records
+# a failing outcome when the processor is enabled and a skip otherwise.
+<urn:example:inference-earl> a sht:Validate ;
+    mf:action [ sht:dataGraph <> ; sht:shapesGraph <> ] ;
+    mf:result [ sh:conforms false ] .

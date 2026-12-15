@@ -39,7 +39,7 @@ impl NumCmp {
     }
 }
 
-/// A comparison operator, for the temporal pushed-down predicate.
+/// A comparison operator for temporal pushdown and numeric vector selections.
 #[derive(Clone, Copy)]
 pub(crate) enum CmpOp {
     Gt,
@@ -51,7 +51,7 @@ pub(crate) enum CmpOp {
 
 impl CmpOp {
     #[inline]
-    pub(super) fn eval(self, o: Ordering) -> bool {
+    pub(crate) fn eval(self, o: Ordering) -> bool {
         match self {
             CmpOp::Gt => o == Ordering::Greater,
             CmpOp::Ge => o != Ordering::Less,
@@ -136,33 +136,54 @@ pub(super) fn inline_pass_values(cmp: ScanCmp) -> Option<(u32, u32)> {
     (lo <= hi).then_some((lo as u32, hi as u32))
 }
 
+/// Share the actual sort and inclusive inline bounds between bindings and JSON.
+/// A sorted batch starting with an inline id is entirely inline, even if an
+/// earlier batch contained dictionary ids. Mixed batches still need the row test.
+pub(super) fn pruned_scan_rows<'a>(
+    scan: &'a sparq_core::store::Scan<'_>,
+    id_pat: &IdPattern,
+    filter: Option<(usize, ScanCmp<'_>)>,
+) -> (Option<usize>, &'a [[Id; 3]]) {
+    // Compact indexes may not provide the requested sort. Only the first
+    // unbound column in the actual permutation can be binary-searched.
+    let order = scan.perm.order();
+    let Some(col) = order.iter().position(|&c| id_pat[c].is_none()) else {
+        return (None, &scan.rows);
+    };
+    let sort = Some(order[col]);
+    let rows = scan.rows.as_ref();
+    let Some((pos, cmp)) = filter else {
+        return (sort, rows);
+    };
+    if sort != Some(pos) || !rows.first().is_some_and(|r| dict::is_inline(r[col])) {
+        return (sort, rows);
+    }
+    let Some((lo, hi)) = inline_pass_values(cmp) else {
+        return (sort, &[]);
+    };
+    let start = rows.partition_point(|r| r[col] < dict::INLINE_BASE + lo);
+    let end = rows.partition_point(|r| r[col] <= dict::INLINE_BASE + hi);
+    (sort, &rows[start..end])
+}
+
 /// Recognises a FILTER of the form `?v OP constant` (or the symmetric
 /// `constant OP ?v`) over a numeric or temporal constant, returning the variable
 /// and the comparison to push down.
 ///
-/// (sq-lr2ii) A NUMERIC comparison is DECLINED (returns `None`) when the graph
-/// holds an f64-inexact decimal ([`Graph::has_high_precision_decimal`]): the f64 `numerics`
-/// cache the scan probes could then decide `=`/`<`/`>`/`<=`/`>=` wrongly for that value (e.g.
-/// `"1.000000000000000001"^^xsd:decimal` collapses onto the f64 `1.0`), so such comparisons
-/// fall back to the exact general evaluator instead. Temporal pushdown is unaffected, and a
-/// graph with no f64-inexact decimal keeps the numeric fast path.
+/// A cache-only scan would drop valid exact numerics that miss the cache.
+/// [`Graph::has_decimal_needing_exact_comparison`] sends those comparisons
+/// to the general evaluator. Temporal pushdown is independent.
 pub(super) fn extract_sargable<'a>(graph: &Graph, e: &'a Expression) -> Option<(Variable, ScanCmp<'a>)> {
     if budget::strict_numeric() { return None; }
     // (threshold, whether the float tier could round it) — see the decline below.
     fn lit_num(e: &Expression) -> Option<(f64, bool)> {
         match e {
             Expression::Literal(l) if is_numeric_dt(l) => {
-                // sq-6b1lj: datatype-aware, verbatim-validated constant (`numeric_cache_f64`).
-                // A datatype-ill-formed threshold (`"1.5"^^xsd:integer`) yields `None`, so
-                // `extract_sargable` DECLINES the numeric fast path and the FILTER takes the
-                // exact general comparison — which type-errors the ill-formed constant,
-                // matching the reference semantics (a sargable f64 threshold would instead
-                // compare against it, over-including).
-                let v: f64 = numeric_cache_f64(l)?;
-                // A threshold f64 can't represent precisely (> 15 significant digits —
-                // large integers or high-precision decimals) makes the sargable f64 scan
-                // unsafe; decline so the filter takes the exact general comparison path.
-                if sig_digits(l.value()) > 15 {
+                // Decimal admission checks the precision and magnitude of the
+                // threshold. Retain the conservative check for other numeric types.
+                let v = numeric_cache_f64(l)?;
+                let dt = l.datatype();
+                if dt != xsd::DECIMAL && sparq_core::decimal_needs_exact_comparison(l.value()) {
                     return None;
                 }
                 // XPath compares an `xs:float` against a non-double operand in the FLOAT tier,
@@ -171,7 +192,6 @@ pub(super) fn extract_sargable<'a>(graph: &Graph, e: &'a Expression) -> Option<(
                 // integer/decimal row would need f32 promotion); an integer/decimal constant
                 // is unsafe only if it is not exactly an `f32`, and only against a float row.
                 // A double constant promotes every row to double: the f64 compare is exact.
-                let dt = l.datatype();
                 if dt == xsd::FLOAT {
                     return None;
                 }
@@ -216,12 +236,8 @@ pub(super) fn extract_sargable<'a>(graph: &Graph, e: &'a Expression) -> Option<(
     for (var, konst, op) in [(l, r, on_left), (r, l, on_right)] {
         let Some(v) = var_of(var) else { continue };
         if let Some((c, float_tier_rounds)) = lit_num(konst) {
-            // sq-lr2ii: decline the f64 numeric fast path when the graph holds an f64-inexact
-            // decimal — the scan's per-row f64 compare could be wrong for it. A numeric
-            // constant is never also a temporal one, so declining here yields `None` for this
-            // orientation; the exact general evaluator handles the residual FILTER correctly.
-            // Likewise when a float row would compare against an `f32`-rounded constant.
-            if !graph.has_high_precision_decimal() && !(float_tier_rounds && graph.has_float_literal()) {
+            // The scan must cover all exact values and respect float promotion.
+            if !graph.has_decimal_needing_exact_comparison() && !(float_tier_rounds && graph.has_float_literal()) {
                 return Some((v, num_cmp(op, c)));
             }
             continue;
@@ -252,6 +268,11 @@ pub(super) fn pattern_var_pos(tp: &TriplePattern, var: &Variable) -> Option<usiz
     None
 }
 
+#[cfg(all(test, feature = "value-join"))]
+thread_local! {
+    pub(super) static SCAN_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Splits FILTERs into per-pattern sargable numeric predicates (pushed into the
 /// scan of the first pattern that binds the variable) and the residual filters
 /// (applied normally afterwards).
@@ -269,7 +290,10 @@ pub(crate) fn split_sargable<'a>(graph: &Graph, patterns: &[TriplePattern], filt
     }
     let mut pat_filters: Vec<Option<(usize, ScanCmp)>> = vec![None; patterns.len()];
     let mut residual = Vec::new();
-    for f in filters {
+    let mut free_slots = patterns.len();
+    for (index, f) in filters.iter().enumerate() {
+        #[cfg(all(test, feature = "value-join"))]
+        SCAN_COMPARISONS.set(SCAN_COMPARISONS.get() + 1);
         if let Some((var, cmp)) = extract_sargable(graph, f) {
             if let Some((i, pos)) = patterns
                 .iter()
@@ -277,6 +301,13 @@ pub(crate) fn split_sargable<'a>(graph: &Graph, patterns: &[TriplePattern], filt
                 .find_map(|(i, tp)| pattern_var_pos(tp, &var).filter(|_| pat_filters[i].is_none()).map(|pos| (i, pos)))
             {
                 pat_filters[i] = Some((pos, cmp));
+                // Once every scan is filtered, later equalities stay residual.
+                // Keep the original capacity checks under an active budget.
+                free_slots -= 1;
+                if cfg!(feature = "value-join") && free_slots == 0 && !budget::active() {
+                    residual.extend_from_slice(&filters[index + 1..]);
+                    break;
+                }
                 continue;
             }
         }

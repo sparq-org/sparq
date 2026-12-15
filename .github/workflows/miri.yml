@@ -203,11 +203,11 @@ jobs:
       # nextest = the process-per-test runner (see THE FIX above). Same pinned installer
       # action + tool the ci.yml test shards use.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@183e4297cca2404691e9380e1307288dced5c82a # v2.87.25
+        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: nextest
       - name: Cache cargo + target
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           # One cache shared by every shard (identical build artifacts — the shards differ
           # only in which tests they EXECUTE); Swatinem races on save are first-wins + benign.
@@ -280,10 +280,23 @@ jobs:
           toolchain: nightly-2026-06-11
           components: miri, rust-src
       - name: Cache cargo + target
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           shared-key: miri
       - name: Build Miri sysroot
         run: cargo +nightly-2026-06-11 miri setup
       - name: cargo miri test --doc
         run: cargo +nightly-2026-06-11 miri test -p sparq-core --doc
+      - name: Owned store-file open under Miri
+        run: >-
+          cargo +nightly-2026-06-11 miri test -p sparq-core
+          --no-default-features --features mmap --lib
+          backing::tests::owned_open_miri -- --exact
+      # Exercise the ordered vector loads and stores without file-backed mappings.
+      # Miri uses target flags for CPU detection. Match the AVX2+FMA dispatcher.
+      - name: Ordered cosine and squared distance under Miri
+        run: >-
+          MIRIFLAGS="$MIRIFLAGS -Ctarget-feature=+avx2,+fma"
+          cargo +nightly-2026-06-11 miri test -p sparq-vectors --lib
+          --target x86_64-unknown-linux-gnu
+          simd::tests::ordered_kernels_preserve_scalar_bits_including_unaligned_tails -- --exact

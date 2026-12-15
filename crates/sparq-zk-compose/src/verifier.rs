@@ -117,26 +117,38 @@ use crate::manifest::{
 use crate::derivation::{regime_admits, COMPLETENESS_UNDER_ENTAILMENT_UNBUILT};
 // sq-3e5 + sq-h2v: hidden-index revocation root derivation.
 use crate::revocation::merkle_root;
+// Verifier-side commitment-method AUTHENTICATION: the candidate-message set, the
+// pure classification rule, and the relying party's policy over the result. The
+// method is recovered from the issuer signature, never read from the manifest.
+use crate::method_auth::{
+    self, AuthenticatedMethod, AuthenticatedMethods, CommitmentMessageInputs, MethodAuthError,
+    MethodPolicy,
+};
 use sparq_zk::encode::encode_term;
-use sparq_zk::field::{field_from_hex_str, field_to_be_bytes_32, field_to_hex, Fr};
+use sparq_zk::field::{
+    field_to_be_bytes_32, field_to_hex, Fr,
+};
 // codex 2221 HIGH: only the SALT-BOUND `commitment_message_with_salt`
 // is used on the scan-verify path; the bare salt-less `commitment_message` is no
 // longer reachable here (a scan-covering attestation must be salt-bound).
 // audit #12: the STATUS-BOUND `commitment_message_with_status` is the
 // scan-verify path's signed message — a scan-covering attestation must bind the
 // status reference (status_ref_digest over the disclosed list/index/version).
-// sq-z8s7 (HolderPoP T3 / B1): the HOLDER-BOUND `commitment_message_with_holder`
-// (ZKSIG_C4) is the signed message for a holder-bound attestation, and `holder_key_digest`
-// recomputes the presented holder key's digest for the clear-key cross-check.
+// The commitment-message shapes themselves are now built by `crate::method_auth`
+// (which owns the candidate set the verifier authenticates a method against), so
+// this module imports only the signature primitives and the digest helpers.
+// `holder_key_digest` recomputes the presented holder key's digest for the
+// clear-key cross-check.
 use sparq_zk::sig::{
-    commitment_message_with_holder, commitment_message_with_status, holder_key_digest,
+    holder_key_digest,
     holder_pop_message, public_key_from_hex, signature_from_hex, status_list_id_to_field,
     status_ref_commit_digest, status_ref_digest, status_ref_fully_committed_digest,
     verify as sig_verify, PublicKey, SignatureScheme,
 };
 use sparq_zk::verify::{
-    fragment_filters, fragment_pattern_consts, fragment_patterns, recheck, variable_slots,
-    FilterCmp, JoinEdge, QueryFilter, VerifyError,
+    fragment_pattern_consts, fragment_patterns, fragment_typed_filters, query_filter_u64, recheck,
+    variable_slots,
+    FilterCmp, JoinEdge, VerifyError,
 };
 // sq-3kd2g.6: the wave-1 extended-fragment query re-derivation the
 // fail-closed `dispatch_fragment` routing gate consumes (never trusting the
@@ -186,6 +198,18 @@ pub struct KeySet {
     /// member the prover used.
     // sq-z9l: opt-in hidden-issuer verification depth.
     hidden_issuer_depth: Option<u32>,
+    /// The relying party's policy over the AUTHENTICATED commitment method of
+    /// each attested commitment (see [`crate::method_auth`]). It rides the
+    /// [`KeySet`] because it is an external relying-party input of exactly the
+    /// same kind as the trusted keys themselves — never read from the manifest —
+    /// and because putting it here keeps every public verifier signature
+    /// unchanged, the same way `hidden_issuer_depth` does.
+    ///
+    /// `None` means the caller expressed no preference and
+    /// [`MethodPolicy::current`] applies, which REFUSES a method-UNBOUND
+    /// attestation; it is stored as an `Option` only so a `Default`/`empty()`
+    /// key set carries no opinion of its own.
+    method_policy: Option<MethodPolicy>,
 }
 
 impl KeySet {
@@ -193,7 +217,7 @@ impl KeySet {
     /// then rejected (fail closed). Useful as the explicit "no source is
     /// authoritative" policy and as a test default.
     pub fn empty() -> Self {
-        KeySet { keys: BTreeSet::new(), hidden_issuer_depth: None }
+        KeySet { keys: BTreeSet::new(), hidden_issuer_depth: None, method_policy: None }
     }
 
     /// Build a trust anchor from the relying party's trusted issuer public keys
@@ -209,9 +233,9 @@ impl KeySet {
     {
         let keys = keys
             .into_iter()
-            .filter_map(|h| public_key_from_hex(h.as_ref()).map(|_| normalize_hex(h.as_ref())))
+            .filter_map(|h| public_key_from_hex(h.as_ref()).map(|_| normalize_key_hex(h.as_ref())))
             .collect();
-        KeySet { keys, hidden_issuer_depth: None }
+        KeySet { keys, hidden_issuer_depth: None, method_policy: None }
     }
 
     /// Enable the HIDDEN-ISSUER attestation path (sq-z9l) at Merkle depth `depth`
@@ -225,6 +249,35 @@ impl KeySet {
     pub fn with_hidden_issuer_depth(mut self, depth: u32) -> Self {
         self.hidden_issuer_depth = Some(depth);
         self
+    }
+
+    /// Set the relying party's [`MethodPolicy`] over the AUTHENTICATED commitment
+    /// method of each attested commitment (builder style, the
+    /// [`Self::with_hidden_issuer_depth`] precedent — so no public verifier
+    /// signature changes).
+    ///
+    /// The verifier does not read a commitment method from the manifest; it
+    /// RECOVERS it from which candidate issuer-signed message the attestation's
+    /// signature verifies over (see [`crate::method_auth`]). This policy decides
+    /// what to do with the answer: whether an attestation that binds NO method is
+    /// accepted ([`MethodPolicy::require_method_bound`] refuses it), and whether
+    /// an attested superseded method is admitted
+    /// ([`MethodPolicy::admit_legacy_dual_leaf_v1`]).
+    ///
+    /// Unset, [`MethodPolicy::current`] applies, which REFUSES a method-UNBOUND
+    /// attestation. A relying party that must keep verifying credentials issued
+    /// before the method-bound message shapes existed states that with
+    /// [`MethodPolicy::admit_unbound`].
+    #[must_use]
+    pub fn with_method_policy(mut self, policy: MethodPolicy) -> Self {
+        self.method_policy = Some(policy);
+        self
+    }
+
+    /// The effective [`MethodPolicy`]: the one set with
+    /// [`Self::with_method_policy`], else [`MethodPolicy::current`].
+    pub fn method_policy(&self) -> MethodPolicy {
+        self.method_policy.unwrap_or_else(MethodPolicy::current)
     }
 
     /// The [`crate::SignatureMode`]s this key set accepts: always `Revealed` (clear
@@ -246,7 +299,7 @@ impl KeySet {
 
     /// Whether `pk_hex` (any case, optional `0x`) is a member of the trusted set.
     fn contains_hex(&self, pk_hex: &str) -> bool {
-        self.keys.contains(&normalize_hex(pk_hex))
+        self.keys.contains(&normalize_key_hex(pk_hex))
     }
 
     /// The trusted set is empty (trusts no issuer).
@@ -336,7 +389,7 @@ impl KeySet {
     /// the verifier never needs the index, which stays private.)
     // sq-z9l.
     pub fn member_index(&self, pk_hex: &str) -> Option<usize> {
-        let target = normalize_hex(pk_hex);
+        let target = normalize_key_hex(pk_hex);
         self.keys.iter().position(|k| *k == target)
     }
 }
@@ -399,7 +452,7 @@ impl HolderRegistry {
     {
         let holders = keys
             .into_iter()
-            .filter_map(|h| public_key_from_hex(h.as_ref()).map(|_| normalize_hex(h.as_ref())))
+            .filter_map(|h| public_key_from_hex(h.as_ref()).map(|_| normalize_key_hex(h.as_ref())))
             .collect();
         HolderRegistry { holders, hidden_holder_set_depth: None }
     }
@@ -455,7 +508,7 @@ impl HolderRegistry {
     /// [`KeySet::member_index`].
     // sq-3c00.
     pub fn member_index(&self, holder_hex: &str) -> Option<usize> {
-        let target = normalize_hex(holder_hex);
+        let target = normalize_key_hex(holder_hex);
         self.holders.iter().position(|h| *h == target)
     }
 
@@ -466,7 +519,7 @@ impl HolderRegistry {
 
     /// Whether `holder_hex` (any case, optional `0x`) is an authorised holder.
     fn contains_hex(&self, holder_hex: &str) -> bool {
-        self.holders.contains(&normalize_hex(holder_hex))
+        self.holders.contains(&normalize_key_hex(holder_hex))
     }
 }
 
@@ -1016,131 +1069,7 @@ impl RevocationPolicy {
     }
 }
 
-/// A verifier-issued freshness nonce (audit #4) — a fresh BN254 field element the
-/// relying party mints out of band and hands to the prover BEFORE proving. The
-/// prover MUST incorporate it as the circuit's `challenge` public input (field 0)
-/// at prove time; [`verify_manifest`] then reconstructs the public-input vector
-/// using THIS nonce (never `manifest.binding`), so the existing audit-#1
-/// byte-compare rejects any proof whose committed challenge ≠ the verifier's
-/// nonce. A captured manifest re-presented under a fresh nonce therefore fails
-/// the byte-compare (replay defence), and the [`SeenNonces`] store below rejects
-/// a nonce presented twice (single-use defence).
-///
-/// Stored as a normalized field element so `0x`-padding differences cannot make
-/// two presentations of the same nonce look distinct to the single-use store.
-// audit #4: verifier-issued freshness nonce.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifierNonce(Fr);
-
-impl VerifierNonce {
-    /// Adopt a caller-chosen field element as the nonce (e.g. from an external
-    /// CSPRNG mapped into the field, or a fresh per-session value). The relying
-    /// party is responsible for unpredictability/uniqueness; this type only
-    /// guarantees a canonical field representation for the binding + single-use
-    /// machinery. `None` if `hex` is not a parseable field element.
-    pub fn from_hex(hex: &str) -> Option<Self> {
-        field_from_hex_str(hex).map(VerifierNonce)
-    }
-
-    /// Adopt a field element directly (e.g. one drawn by the relying party's RNG
-    /// and reduced into the field).
-    pub fn from_field(f: Fr) -> Self {
-        VerifierNonce(f)
-    }
-
-    /// The nonce as the `FieldHex` the circuit challenge / reconstruction uses.
-    pub fn as_field_hex(&self) -> FieldHex {
-        FieldHex(field_to_hex(&self.0))
-    }
-
-    /// Canonical hex key for the single-use store (representation-insensitive).
-    fn canonical_key(&self) -> String {
-        field_to_hex(&self.0)
-    }
-}
-
-/// Single-use nonce store (audit #4): records every verifier nonce a manifest has
-/// already been accepted (or attempted) under, so a captured (nonce, manifest)
-/// pair cannot be replayed. [`verify_manifest`] calls [`SeenNonces::record_fresh`]
-/// BEFORE the cryptographic gate; a nonce already present REJECTS
-/// ([`CheckError::NonceReplay`]).
-///
-/// # Fail-closed contract
-/// `record_fresh` must (a) return `false` (already-seen) if the nonce was ever
-/// previously recorded, and (b) atomically mark it recorded otherwise. The store
-/// is consulted on EVERY `verify_manifest` call with NO opt-out — there is no
-/// "skip when the store is absent" path (the parameter is mandatory), so the
-/// single-use property cannot be bypassed by omitting a field.
-///
-/// # Persistence — pick the right impl, durability is NOT optional in production
-/// This crate ships TWO implementations and the choice is load-bearing for the
-/// audit-#4 single-use guarantee:
-///
-/// - [`FileSeenNonces`] (audit #4 durability fix, sq-aih) — DURABLE. Backed by an
-///   append-only file with an `fsync` + an advisory `flock(LOCK_EX)` around every
-///   check-and-append, so a recorded nonce SURVIVES A RESTART and the
-///   check-and-insert is atomic across concurrent processes sharing the path. THIS
-///   is what a relying party that can be restarted (i.e. every real deployment)
-///   MUST use. See its docs for the exact durability/atomicity contract and the
-///   honest "reference impl vs. a DB UNIQUE constraint" caveats.
-/// - [`InMemorySeenNonces`] — NON-DURABLE, TEST / single-session ONLY. Process-local:
-///   it enforces single-use only WITHIN one verifier process. A replayed proof is
-///   accepted again after a restart because the seen-set is lost. It is deliberately
-///   labelled test-only and MUST NOT be used by a relying party that can restart.
-///
-/// The trait boundary exists so the persistence choice is pluggable; a relying
-/// party with an existing datastore can also back it with a database row carrying a
-/// UNIQUE constraint on the nonce or a KV store with compare-and-set — either gives
-/// the same restart-surviving, atomic semantics as [`FileSeenNonces`].
-// audit #4: single-use nonce store. sq-aih: durability is mandatory —
-// FileSeenNonces is the durable impl; InMemory is test-only.
-pub trait SeenNonces {
-    /// Record `nonce` as used and return `true` iff it was FRESH (not previously
-    /// recorded). Returns `false` if the nonce was already seen — the verifier
-    /// then rejects the manifest as a replay. Implementations MUST be atomic
-    /// (check-and-insert) so concurrent verifiers cannot both observe the same
-    /// nonce as fresh.
-    fn record_fresh(&self, nonce: &VerifierNonce) -> bool;
-}
-
-/// Process-local, thread-safe [`SeenNonces`] (audit #4) — **NON-DURABLE, TEST /
-/// single-session ONLY.**
-///
-/// # ⚠️ NOT durable across restarts — DO NOT use in a restartable relying party.
-/// This enforces single-use only WITHIN one verifier process: the seen-set lives
-/// in memory and is LOST on restart, so a captured (nonce, manifest) pair that was
-/// already rejected once is ACCEPTED AGAIN after the process restarts. That defeats
-/// the audit-#4 single-use guarantee for any deployment that can be restarted (i.e.
-/// every real one). It exists for unit tests and ephemeral single-session tooling
-/// only. A relying party MUST use [`FileSeenNonces`] (durable: survives restart, is
-/// the sq-aih fix) or another durable backing (a DB row with a UNIQUE constraint /
-/// a KV store with compare-and-set).
-// audit #4 / sq-aih: in-memory store is NON-DURABLE, test-only. The
-// durable impl is FileSeenNonces — single-use survives a restart there.
-#[derive(Debug, Default)]
-pub struct InMemorySeenNonces {
-    seen: std::sync::Mutex<BTreeSet<String>>,
-}
-
-impl InMemorySeenNonces {
-    pub fn new() -> Self {
-        InMemorySeenNonces { seen: std::sync::Mutex::new(BTreeSet::new()) }
-    }
-}
-
-impl SeenNonces for InMemorySeenNonces {
-    fn record_fresh(&self, nonce: &VerifierNonce) -> bool {
-        // `.insert` returns true iff the value was NOT already present — exactly
-        // the "was fresh" semantics. A poisoned lock fails closed (treat as
-        // already-seen / reject) rather than panicking on prover-triggerable
-        // input: a poisoned mutex means another verify panicked mid-record, and
-        // we must not optimistically accept a possibly-replayed nonce.
-        match self.seen.lock() {
-            Ok(mut set) => set.insert(nonce.canonical_key()),
-            Err(_) => false,
-        }
-    }
-}
+pub use crate::nonce::{InMemorySeenNonces, SeenNonces, VerifierNonce};
 
 /// DURABLE, restart-surviving, cross-process single-use [`SeenNonces`] — the
 /// audit-#4 durability fix (sq-aih). Backed by an APPEND-ONLY file of canonical
@@ -1304,6 +1233,15 @@ pub enum CheckError {
     /// A binding edge connects proofs whose kinds cannot be bound (e.g. the
     /// source is not a scan or the target is not a filter).
     EdgeKindMismatch { edge: usize },
+    /// Only a V2 value proof may carry an explicit conjunct index.
+    EdgeFilterIndexOnNonValueProof { edge: usize },
+    /// An indexed value edge names no typed query conjunct.
+    EdgeFilterIndexOutOfRange { edge: usize },
+    /// A value edge must explicitly identify its query conjunct.
+    ValueEdgeWithoutConjunct { edge: usize },
+    /// A value edge or proof violates query-derived coverage.
+    #[cfg(feature = "dual-leaf")]
+    ValueObligation(crate::value_obligation::ObligationError),
     /// A binding edge's encodings disagree: the scanned column does not equal
     /// the filter's operand (the join the prover claimed is a lie).
     BindingInconsistent { edge: usize },
@@ -1398,6 +1336,29 @@ pub enum CheckError {
     /// different commitment than declared.
     // audit #3.
     InvalidIssuerSignature { commitment: String },
+    /// More than one commitment method's METHOD-BOUND signed message verified
+    /// for the same attestation, so the authenticated commitment method is not
+    /// unique. Fail-closed: the verifier refuses rather than choosing one.
+    ///
+    /// Reaching this would mean two distinct domain-separated messages verified
+    /// under one signature. The refusal exists so the decision rule is TOTAL
+    /// without resting on that being impossible.
+    AmbiguousMethod { commitment: String },
+    /// The attestation's signature verifies only over a method-UNBOUND message
+    /// (`ZKSIG_C3` / `ZKSIG_C4`), so the issuer attested NO commitment method,
+    /// and the relying party's policy requires an authenticated one
+    /// ([`MethodPolicy::require_method_bound`]).
+    ///
+    /// Under the default [`MethodPolicy::current`] this is NOT raised: an
+    /// unbound attestation is accepted, which is what keeps every
+    /// already-issued credential verifying.
+    MethodNotAuthenticated { commitment: String },
+    /// A commitment method WAS authenticated from the issuer signature, and the
+    /// relying party's [`MethodPolicy`] does not admit it — a superseded
+    /// `DualLeafV1` without
+    /// [`MethodPolicy::admit_legacy_dual_leaf_v1`], or the `value-only`
+    /// research dial, which no policy admits.
+    MethodNotAdmitted { commitment: String, method_iri: String },
     /// An attestation's issuer key is not a member of the EXTERNAL trusted
     /// key-set `K` (audit #3, codex #1): a signature by a key outside the
     /// relying-party-supplied trusted set is rejected. The trust anchor is the
@@ -1463,6 +1424,133 @@ pub enum CheckError {
     /// `CircuitId.k` bits (no default/pad-to-false). `expected` = k.
     // codex 2221 MEDIUM: attribution must be present + exactly k bits.
     AttributionMalformed { proof: usize, expected: usize, got: usize },
+    /// A value-lane sub-proof's `(member, datatype_const)` pairing was refused —
+    /// a lane constant on a member that is not that lane's (e.g. the `DualLeafV2`
+    /// `xsd:boolean` lane constant on the shared integer member, whose relation
+    /// range-decomposes its handle over the whole `u64` domain instead of
+    /// constraining it to `{0, 1}`), a constant NO shipped lane derives, or a
+    /// `FieldHex` whose text is not the canonical rendering of the element it
+    /// decodes to. Refused here because `datatype_const` is a public input no
+    /// member pins to a lane. The refusal is
+    /// `crate::dispatch::check_lane_member_pairing`'s, raised per sub-proof, and
+    /// `reason` carries its `Display`.
+    #[cfg(feature = "dual-leaf")]
+    LaneMemberMismatch { proof: usize, reason: String },
+    /// Extended verification refuses every value member before reading edges.
+    #[cfg(feature = "dual-leaf")]
+    ValueLaneSubProofNotAccepted { proof: usize },
+    /// A V1 value lane is never admitted by the legacy string-lane policy.
+    #[cfg(feature = "dual-leaf")]
+    LegacyV1ValueMember { proof: usize },
+
+    /// sq-j506: a scan sub-proof binds `K` graph commitments whose authenticated
+    /// commitment methods select DIFFERENT pattern-constant encoders. One
+    /// `pattern_const_enc` vector cannot answer two encodings, so the scan is
+    /// refused rather than resolved to either method. See `scan_pattern_method`.
+    ScanPatternMethodsMixed { proof: usize, first: String, second: String },
+
+    /// sq-j506: a scan sub-proof's authenticated commitment method has no
+    /// pattern-constant encoding in this build -- the `commitment-value-only`
+    /// method, which drops term identity entirely, or a dual-leaf method without
+    /// the `dual-leaf` feature. Refused rather than compared under the
+    /// string-canonical encoder it was never derived under.
+    ScanPatternMethodNotEncodable { proof: usize, method: String },
+
+    /// The circuit member a verification key would be selected for is NOT legal,
+    /// under the `crate::dispatch` `(method × circuit)` matrix, for the
+    /// AUTHENTICATED commitment method of a commitment that sub-proof is bound
+    /// to. Raised by `resolve_member_for_sub_proof`, which the per-sub-proof
+    /// verification-key selection site routes its declared id through, so the key
+    /// is selected from the resolved member rather than from the id alone. That is
+    /// the ONE selection site whose id comes from the manifest; the five auxiliary
+    /// gates' members come from the relying party's own policy or registry (see
+    /// `fixed_member`), and `crate::result`'s selected-answer verifier is a
+    /// separate surface this gate does not cover: it selects its key by PACKAGE
+    /// (`CircuitProver::canonical_package_vk`) from a statement it built itself,
+    /// not from a manifest-declared `CircuitId`.
+    ///
+    /// This variant only ADDS a refusal: `crate::dispatch::resolve_circuit` echoes
+    /// the id it is given on success, so a legal pair selects exactly the member it
+    /// selected before.
+    ///
+    /// `proof` names the manifest field and index of the sub-proof that selected
+    /// the member — `"sub_proofs[<i>]"` — as a string so the diagnostic reads the
+    /// same as the companion refusals below.
+    #[cfg(feature = "dual-leaf")]
+    MemberNotLegalForMethod { proof: String, method_iri: String, circuit: String },
+
+    /// No single authenticated commitment method could be derived for a sub-proof,
+    /// so there was nothing to select its member against. Fail-closed: the
+    /// sub-proof is refused rather than verified under a member nothing
+    /// authenticated. `reason` says which case it was — see `fold_bound_methods`,
+    /// which raises them: an unparseable bound commitment, two bound commitments
+    /// authenticating DIFFERENT methods, or a bound commitment authenticating a
+    /// method beside one authenticating none. Under `dual-leaf`,
+    /// `resolve_member_for_sub_proof` also raises it for an ORPHAN sub-proof —
+    /// bound to no committed graph — when its member is not legal under every
+    /// ADMISSIBLE method, so no method-independent member exists to select.
+    ///
+    /// Hardening: method-fold refusals apply in every build. A sub-proof bound
+    /// to commitments authenticating different methods, or a mixture of bound
+    /// and explicitly unbound methods, is refused. Under `dual-leaf`, an orphan
+    /// also requires a member legal under every admissible method. An edge-less
+    /// FILTER over such a member still verifies.
+    SubProofMethodUnresolved { proof: String, reason: String },
+
+    /// A commitment a sub-proof is bound to has NO entry in the
+    /// authenticated-method map, so no attestation gate established anything
+    /// about it — not even that it authenticated no method.
+    ///
+    /// This is NOT the same fact as an explicit [`AuthenticatedMethod::Unbound`]
+    /// entry. An `Unbound` entry means an attestation over that commitment
+    /// verified and attested no method; an ABSENT entry establishes neither a
+    /// method nor an explicit method-unbound attestation. Every bound commitment
+    /// requires an entry, including those inherited through binding edges or
+    /// validated join endpoints, so absence is refused by name.
+    /// `commitment` is the canonical commitment hex.
+    SubProofCommitmentNotAuthenticated { proof: String, commitment: String },
+
+    /// A `JoinEq` sub-proof that NO declared [`crate::manifest::JoinEdge`] names.
+    ///
+    /// A join proof's public `commit_a`/`commit_b` are prover-chosen; the only
+    /// thing that ties them to attested credentials is an edge naming the two
+    /// endpoint scans (`bind_join_endpoints`). A join proof no edge names
+    /// therefore proves an equality between two commitments of the prover's
+    /// choosing, discharges nothing, and is refused fail-closed rather than
+    /// verified beside the manifest's real sub-proofs. `proof` is the sub-proof
+    /// index.
+    JoinProofNotBoundToAnEdge { proof: usize },
+
+    /// A manifest sub-proof whose declared circuit id names a member of one of the
+    /// five AUXILIARY bb gates' families (`RevokeUnset`, `RevokeHiddenRef`,
+    /// `HiddenIssuer`, `HolderPok`, `HolderSet`).
+    ///
+    /// Those members are selected by the relying party's own policy or registry
+    /// and are declared nowhere in the manifest, so a sub-proof carrying one is
+    /// refused rather than having a key selected for it. `derive_id` already
+    /// refuses the pairing (every variant re-derives its OWN family, so a carried
+    /// auxiliary id yields `CircuitIdMismatch`); this is the second, explicit
+    /// barrier at the selection site, so the refusal does not depend on that
+    /// derivation staying exhaustive. `circuit` is the offending member's package
+    /// name.
+    AuxiliaryMemberIdInSubProof { proof: usize, circuit: String },
+
+    /// An AUXILIARY bb gate's verification key would have been selected for a
+    /// member outside that gate's own role. Each of the five auxiliary roles has
+    /// ONE fixed member, chosen by the relying party's own policy or registry and
+    /// never declared by the manifest; `fixed_member` refuses anything else rather
+    /// than selecting a key for another role's member. `role` is the gate
+    /// (e.g. `"holder_set"`), `circuit` the offending member's package name.
+    ///
+    /// HONEST REACH: every one of the five call sites builds its id from the
+    /// relying party's own input, so no manifest can make this fire today. It is a
+    /// standing barrier against a future site that took an id from elsewhere, not
+    /// a refusal a presentation can reach. What DOES keep an auxiliary member out
+    /// of a manifest sub-proof is `derive_id` (each variant re-derives its OWN
+    /// family, so a carried auxiliary id is a `CircuitIdMismatch`) and, at the
+    /// selection site, [`CheckError::AuxiliaryMemberIdInSubProof`].
+    MemberNotForFixedRole { role: String, circuit: String },
+
     /// A scan sub-proof's per-graph `commitments` are NOT strictly increasing on
     /// the field representative (plan S2.5): two adjacent commitments
     /// are equal or out of order. `scan_check` step 1b enforces
@@ -1963,6 +2051,43 @@ pub enum CheckError {
     /// Opt-in (`extended-fragment`).
     #[cfg(feature = "extended-fragment")]
     FragmentJoin(FragmentJoinError),
+
+    /// An extended-fragment presentation carries NO
+    /// [`crate::manifest::BranchWitness`] at all, so it discloses no solution and
+    /// attributes nothing to a branch — refused fail-closed by
+    /// [`verify_fragment_manifest`].
+    ///
+    /// Every branch-local binding layer of that entry point iterates the branch
+    /// witnesses, so an empty vector leaves all of them with nothing to check: the
+    /// routing, the disclosed-term binding, the scan-slot binding and the join
+    /// coherence are each a no-op, and the presentation would be accepted on the
+    /// crypto stage alone — sub-proofs that verify but are tied to no branch of
+    /// the query. [`dispatch_fragment`]'s per-branch ROUTING stays a deliberate
+    /// no-op on such a manifest (it is also callable on its own, over a
+    /// stage-1-style presentation, and its query-hygiene, FILTER and id checks
+    /// still run); this refusal is the end-to-end entry point's, where the claim
+    /// being accepted is a query answer.
+    /// Opt-in (`extended-fragment`).
+    #[cfg(feature = "extended-fragment")]
+    FragmentNoBranchWitness,
+    /// A committed graph this extended-fragment presentation refers to
+    /// authenticated a commitment method the extended binding layers do not have
+    /// ONE encoding policy for, so the presentation is refused BY NAME instead of
+    /// being compared under an encoder parts of it were never derived under.
+    ///
+    /// The extended layers re-encode a disclosed solution term with
+    /// `encode_term` — the STRING-CANONICAL encoding — and compare the result
+    /// against disclosed scan-row slots and `PathReach` endpoint encodings. That
+    /// is coherent exactly while every commitment the presentation refers to
+    /// authenticated `CommitmentMethod::StringCanonicalV1`, or authenticated no
+    /// method at all (whose pattern encoder is the same one). Under any other
+    /// authenticated method the row slots carry a DIFFERENT encoding of the same
+    /// term, so the comparison would fail for an honest presentation and pass for
+    /// nothing: refusing the combination is the honest verdict, and it is the
+    /// bound on the lane rather than a property of the proofs.
+    /// Opt-in (`extended-fragment`).
+    #[cfg(feature = "extended-fragment")]
+    FragmentUnsupportedCommitmentMethod { commitment: String, method_iri: String },
 }
 
 impl std::fmt::Display for CheckError {
@@ -1979,6 +2104,14 @@ impl std::fmt::Display for CheckError {
             CheckError::EdgeKindMismatch { edge } => {
                 write!(f, "binding edge {edge} connects incompatible proof kinds")
             }
+            CheckError::EdgeFilterIndexOnNonValueProof { edge } => write!(
+                f,
+                "binding edge {edge}: FILTER index requires a V2 value proof"
+            ),
+            CheckError::EdgeFilterIndexOutOfRange { edge } => write!(f, "binding edge {edge}: conjunct index out of range"),
+            CheckError::ValueEdgeWithoutConjunct { edge } => write!(f, "binding edge {edge}: value proof requires a conjunct index"),
+            #[cfg(feature = "dual-leaf")]
+            CheckError::ValueObligation(error) => error.fmt(f),
             CheckError::BindingInconsistent { edge } => write!(
                 f,
                 "binding edge {edge}: scanned column does not equal the filter operand"
@@ -2038,6 +2171,18 @@ impl std::fmt::Display for CheckError {
                 f,
                 "commitment {commitment}: issuer signature does not verify under its declared key (forged/tampered signature or wrong commitment)"
             ),
+            CheckError::AmbiguousMethod { commitment } => write!(
+                f,
+                "commitment {commitment}: more than one commitment method's issuer-signed message verified, so the authenticated commitment method is not unique — refused"
+            ),
+            CheckError::MethodNotAuthenticated { commitment } => write!(
+                f,
+                "commitment {commitment}: the issuer signature attests no commitment method, and the relying party's policy requires an authenticated one (KeySet::with_method_policy + MethodPolicy::require_method_bound)"
+            ),
+            CheckError::MethodNotAdmitted { commitment, method_iri } => write!(
+                f,
+                "commitment {commitment}: the authenticated commitment method {method_iri} is not admitted by the relying party's policy"
+            ),
             CheckError::IssuerKeyNotInKeySet { commitment } => write!(
                 f,
                 "commitment {commitment}: attestation key is not a member of the external trusted key-set K (untrusted issuer)"
@@ -2069,6 +2214,75 @@ impl std::fmt::Display for CheckError {
             CheckError::AttributionMalformed { proof, expected, got } => write!(
                 f,
                 "scan sub-proof {proof}: attribution must be present and exactly {expected} bits (CircuitId.k), got {got} (audit #8 / codex 2221 MEDIUM: an omitted/short attribution makes the cross-graph under-declaration check vacuous)"
+            ),
+            #[cfg(feature = "dual-leaf")]
+            CheckError::LaneMemberMismatch { proof, reason } => write!(
+                f,
+                "sub-proof {proof}: {reason}"
+            ),
+            #[cfg(feature = "dual-leaf")]
+            CheckError::LegacyV1ValueMember { proof } => write!(
+                f, "sub_proofs[{proof}] is a legacy V1 value member and is refused"
+            ),
+            #[cfg(feature = "dual-leaf")]
+            CheckError::ValueLaneSubProofNotAccepted { proof } => write!(
+                f,
+                "sub-proof {proof} is a value-lane member refused by extended verification: \
+                 no branch-local value FILTER obligation is discharged"
+            ),
+            CheckError::ScanPatternMethodsMixed { proof, first, second } => write!(
+                f,
+                "scan sub-proof {}: its graph commitments carry different authenticated commitment methods ({} and {}), and one pattern constant cannot match two encodings (sq-j506)",
+                proof, first, second
+            ),
+            CheckError::ScanPatternMethodNotEncodable { proof, method } => write!(
+                f,
+                "scan sub-proof {}: the authenticated commitment method {} has no pattern-constant encoding in this build, so its bound pattern cannot be re-checked (sq-j506)",
+                proof, method
+            ),
+            #[cfg(feature = "dual-leaf")]
+            CheckError::MemberNotLegalForMethod { proof, method_iri, circuit } => write!(
+                f,
+                "{}: the circuit member {} is not legal, under the (commitment-method \
+                 x circuit) dispatch matrix, for the authenticated commitment method \
+                 {} of a commitment this sub-proof is bound to — refused rather than \
+                 verified under a key selected from the declared circuit id alone",
+                proof, circuit, method_iri
+            ),
+            CheckError::SubProofMethodUnresolved { proof, reason } => write!(
+                f,
+                "{}: no single authenticated commitment method could be derived for \
+                 this sub-proof, so its circuit member could not be selected against \
+                 one — {} (refused fail-closed)",
+                proof, reason
+            ),
+            CheckError::SubProofCommitmentNotAuthenticated { proof, commitment } => write!(
+                f,
+                "{}: the commitment {} it is bound to has no entry in the \
+                 authenticated-method map, so no attestation gate established \
+                 anything about it — refused fail-closed (an ABSENT entry is not \
+                 an attestation that attested no method)",
+                proof, commitment
+            ),
+            CheckError::JoinProofNotBoundToAnEdge { proof } => write!(
+                f,
+                "sub_proofs[{}]: a join_eq sub-proof that no declared join edge \
+                 names — its commit_a/commit_b are prover-chosen and nothing ties \
+                 them to an attested credential, so it is refused fail-closed",
+                proof
+            ),
+            CheckError::AuxiliaryMemberIdInSubProof { proof, circuit } => write!(
+                f,
+                "sub_proofs[{}]: the declared circuit id {} names a member of an \
+                 AUXILIARY gate's family, which the relying party selects from its \
+                 own policy or registry and the manifest never declares — refused",
+                proof, circuit
+            ),
+            CheckError::MemberNotForFixedRole { role, circuit } => write!(
+                f,
+                "the {} gate's verification key would have been selected for the \
+                 member {}, which is not that gate's own fixed member — refused",
+                role, circuit
             ),
             CheckError::ScanCommitmentsNotStrictlyIncreasing { proof, at } => write!(
                 f,
@@ -2370,6 +2584,24 @@ impl std::fmt::Display for CheckError {
             CheckError::FragmentJoin(e) => {
                 write!(f, "extended-fragment per-branch join coherence rejected: {}", e)
             }
+            #[cfg(feature = "extended-fragment")]
+            CheckError::FragmentNoBranchWitness => write!(
+                f,
+                "the extended-fragment presentation carries no branch witness, so it \
+                 discloses no solution and every branch-local binding gate would have \
+                 nothing to check (refused fail-closed)"
+            ),
+            #[cfg(feature = "extended-fragment")]
+            CheckError::FragmentUnsupportedCommitmentMethod { commitment, method_iri } => write!(
+                f,
+                "commitment {} authenticated commitment method {}, which the \
+                 extended-fragment binding layers have no single encoding policy for \
+                 (they re-encode a disclosed term string-canonically and compare it \
+                 against the disclosed row slots); the combination is refused \
+                 fail-closed rather than compared under an encoder part of the \
+                 presentation was never derived under",
+                commitment, method_iri
+            ),
         }
     }
 }
@@ -2401,6 +2633,18 @@ fn derive_id(inputs: &ProofInputs) -> Option<CircuitId> {
             let r_bucket = rows.len() as u32;
             // n cannot be derived without the witness; trust the declared n in
             // the id but bind k and r.
+            #[cfg(feature = "dual-leaf")]
+            if let CircuitId::ScanV2Dl { n, .. } = inputs.circuit_id() {
+                // Re-derive k/r from the statement, then restrict the resulting
+                // bucket to the one compiled V2 member. Validate the declaration
+                // too: an uncompiled declared shape never aliases a compiled one.
+                inputs.circuit_id().validate().ok()?;
+                return match derive_scan_id(k, *n, r_bucket.max(*row_count))? {
+                    CircuitId::Scan { k: 1, n: 16, r: 4 } =>
+                        Some(CircuitId::ScanV2Dl { k: 1, n: 16, r: 4 }),
+                    _ => None,
+                };
+            }
             let declared_n = match inputs.circuit_id() {
                 CircuitId::Scan { n, .. } => *n,
                 _ => return None,
@@ -2456,52 +2700,27 @@ fn derive_id(inputs: &ProofInputs) -> Option<CircuitId> {
             };
             derive_filter_decimal_id(id, fd)
         }
-        // sq-xojl: DUAL-LEAF value-lane FILTER. DIGIT-COUNT-FREE — the
-        // member id carries no `d`/`md`/`(id,fd)` parameter (the per-digit family
-        // collapses), so the derive only confirms the declared id is the single
-        // `FilterValueDl` member. The full CircuitId is what the public-input
-        // reconstruction + canonical-vk recompute pin. The fail-closed legality of
-        // this member against the recorded COMMITMENT METHOD (it is LEGAL only for
-        // `DualLeafV1` / the `ValueOnlyV1` research dial, never `string-canonical`)
-        // is the dispatch matrix `crate::dispatch::resolve_circuit` (sq-cfmv) — the
-        // host-encoding wiring that gives the verifier the method is sq-j506, gated
-        // behind sq-qhy4. Here the derive only confirms the member identity.
+        // The DUAL-LEAF value-lane FILTERs (sq-xojl integer, sq-2ezsx double +
+        // decimal, sq-wz99x dateTime/date, and the bit-domain boolean). Each is
+        // DIGIT-COUNT-FREE — a member id with no `d`/`md`/`(id,fd)` parameter
+        // (the decimal scale and the dateTime/date lane live in the public
+        // `datatype_const`, not the id) — so the derivation is the variant→member
+        // table `value_lane::ValueLane::member`, the SAME definition the typed
+        // checked prove entry derives its member from, plus the requirement that
+        // the declared id IS that member. The full CircuitId is what the
+        // public-input reconstruction + canonical-vk recompute pin, so declaring
+        // another member (e.g. the integer member for boolean inputs, which share
+        // a public layout but NOT a relation) cannot byte-match a real proof. The
+        // fail-closed `(method × circuit)` legality is `crate::dispatch` (sq-cfmv);
+        // the host wiring that gives the verifier the method is sq-j506.
         #[cfg(feature = "dual-leaf")]
-        ProofInputs::FilterValueDl { .. } => match inputs.circuit_id() {
-            CircuitId::FilterValueDl => Some(CircuitId::FilterValueDl),
-            _ => None,
-        },
-        // sq-2ezsx: the DUAL-LEAF double + decimal value-lane FILTERs.
-        // Like the integer member they are DIGIT-COUNT-FREE (the per-digit family
-        // collapses; the decimal class is even scale-agnostic — the scale lives in
-        // the public `datatype_const`, not the member id), so the derive only
-        // confirms the declared id is the single member of its datatype class. The
-        // full CircuitId is what the reconstruction + canonical-vk pin. The
-        // fail-closed `(method × circuit)` legality is `crate::dispatch` (sq-cfmv).
-        #[cfg(feature = "dual-leaf")]
-        ProofInputs::FilterValueDlF64 { .. } => match inputs.circuit_id() {
-            CircuitId::FilterValueDlF64 => Some(CircuitId::FilterValueDlF64),
-            _ => None,
-        },
-        #[cfg(feature = "dual-leaf")]
-        ProofInputs::FilterValueDlDecimal { .. } => match inputs.circuit_id() {
-            CircuitId::FilterValueDlDecimal => Some(CircuitId::FilterValueDlDecimal),
-            _ => None,
-        },
-        // sq-wz99x: the DUAL-LEAF dateTime/date value-lane FILTER. Also
-        // DIGIT-COUNT-FREE, and additionally LANE-FREE: ONE member serves BOTH the
-        // `xsd:dateTime` and `xsd:date` classes, because the lane (and the
-        // sub-second scale `FS`) lives in the PUBLIC `datatype_const`, not the
-        // member id. So the derive only confirms the declared id is that single
-        // member; WHICH lane a proof is for is pinned by the public-input
-        // reconstruction below — `datatype_const` is a public input, so a lane swap
-        // changes the reconstructed vector and cannot byte-match the proof. The
-        // fail-closed `(method × circuit)` legality is `crate::dispatch` (sq-cfmv).
-        #[cfg(feature = "dual-leaf")]
-        ProofInputs::FilterValueDlDateTime { .. } => match inputs.circuit_id() {
-            CircuitId::FilterValueDlDateTime => Some(CircuitId::FilterValueDlDateTime),
-            _ => None,
-        },
+        ProofInputs::FilterValueDl { .. }
+        | ProofInputs::FilterValueDlF64 { .. }
+        | ProofInputs::FilterValueDlDecimal { .. }
+        | ProofInputs::FilterValueDlDateTime { .. }
+        | ProofInputs::FilterValueDlBool { .. } => {
+            crate::value_lane::derive_value_lane_member(inputs)
+        }
         // sq-bwwl / sq-fi03 (step 3): hidden cross-credential JOIN. The
         // two graph sizes are PRIVATE (the witnessed graph contents are not public
         // inputs — only the commitments are), so — exactly as scan trusts the
@@ -2511,6 +2730,15 @@ fn derive_id(inputs: &ProofInputs) -> Option<CircuitId> {
         // reconstruction + canonical-vk recompute pin, so a wrong bucket cannot
         // byte-match a real member's proof.
         ProofInputs::JoinEq { .. } => {
+            #[cfg(feature = "dual-leaf")]
+            if let CircuitId::JoinEqV2Dl { n_a, n_b } = inputs.circuit_id() {
+                inputs.circuit_id().validate().ok()?;
+                return match derive_join_eq_id(*n_a, *n_b)? {
+                    CircuitId::JoinEq { n_a: 16, n_b: 16 } =>
+                        Some(CircuitId::JoinEqV2Dl { n_a: 16, n_b: 16 }),
+                    _ => None,
+                };
+            }
             let (n_a, n_b) = match inputs.circuit_id() {
                 CircuitId::JoinEq { n_a, n_b } => (*n_a, *n_b),
                 _ => return None,
@@ -2583,6 +2811,44 @@ pub fn prefilter_manifest_structure(
     // (`skip_query_binding = false`): every stage-1 query-text gate runs, so its
     // behaviour is byte-identical with or without the `extended-fragment` feature.
     prefilter_manifest_structure_impl(manifest, trusted_key_set, revocation_policy, false)
+        .map(|p| p.required)
+}
+
+/// What the structural pre-filter establishes, for the gates that run after it.
+///
+/// `required` is what [`prefilter_manifest_structure`] has always returned (the
+/// cross-graph obligation edges). `methods` is new: the AUTHENTICATED commitment
+/// method of each referenced commitment, which the pre-filter learns while
+/// checking the issuer signatures and which later gates need in order to
+/// recompute the right issuer-signed message.
+///
+/// Crate-private deliberately. The public pre-filter signature is unchanged, so
+/// no caller's types move, and the method map does not become a new public
+/// surface before the gates that consume it exist.
+struct Prefiltered {
+    /// The required cross-graph obligation edges.
+    required: Vec<JoinEdge>,
+    /// Commitment hex (canonical) -> the method its issuer signature attests.
+    ///
+    /// For a HIDDEN-ONLY commitment the entry is the method the bb hidden-issuer
+    /// proof is then REQUIRED to bind, not one already proven bound: it is
+    /// established from the hidden entry's declared message, and the bb stage's
+    /// byte-compare is what holds the proof to it. A consumer must therefore read
+    /// such an entry only after the bb stage has run.
+    ///
+    /// A commitment absent from the map had no method authenticated. That is not
+    /// the same fact as an explicit `Unbound` entry and is not read alike: the
+    /// per-sub-proof member resolution refuses it by name
+    /// ([`CheckError::SubProofCommitmentNotAuthenticated`]), while the
+    /// pattern-constant encoder selection reads it as `Unbound` — the behaviour
+    /// that predates method authentication. Every clear-attested commitment the
+    /// attestation gate accepted carries an explicit entry, and so does every
+    /// hidden-only one whose per-graph salt the manifest resolves. A hidden-only
+    /// commitment with NO resolvable salt gets no entry: its message cannot be
+    /// recomputed, so no candidate set can be built for it, and the bb
+    /// hidden-issuer stage refuses it as unreferenced (fail-closed) before any
+    /// consumer reads the map.
+    methods: AuthenticatedMethods,
 }
 
 /// Shared body of [`prefilter_manifest_structure`]. `skip_query_binding` selects
@@ -2600,12 +2866,14 @@ pub fn prefilter_manifest_structure(
 ///   query-fragment ACCEPTANCE is routed through `fragment_query` (accepts the
 ///   wave-1 `UNION` / `VALUES` / property-path extensions, fail-closed on anything
 ///   outside), and the FLAT cross-graph obligation binding plus the per-branch
-///   term binding (`bind_query_correctness` / `bind_attributions` / `bind_joins`)
-///   are DEFERRED to the structural routing gate + bead sq-1zf94.
+///   term binding (`bind_query_correctness` / `bind_attributions` / the SLOT half
+///   of `bind_joins`) are DEFERRED to the structural routing gate + bead
+///   sq-1zf94.
 ///
 /// The query-INDEPENDENT gates — id hygiene (stage 1b), binding edges (stage 2),
-/// issuer attestation (stage 2d), revocation (stage 2f) — are UNCHANGED in both
-/// regimes. This is the honest scope of the extended-fragment routing: it lets an
+/// issuer attestation (stage 2d), revocation (stage 2f), and the ENDPOINT half of
+/// the hidden-join gate (stage 2g′, [`bind_join_endpoints`]) — are UNCHANGED in
+/// both regimes. This is the honest scope of the extended-fragment routing: it lets an
 /// accepted extended query's sub-proofs verify end-to-end WITHOUT claiming the
 /// disclosed path/`VALUES` terms are bound to the proofs (that binding is
 /// sq-1zf94). NOT externally audited (sq-qhy4).
@@ -2615,7 +2883,68 @@ fn prefilter_manifest_structure_impl(
     trusted_key_set: &KeySet,
     revocation_policy: &RevocationPolicy,
     skip_query_binding: bool,
-) -> Result<Vec<JoinEdge>, CheckError> {
+) -> Result<Prefiltered, CheckError> {
+    // --- Stage 0: the LANE<->MEMBER pairing + the value-lane-sub-proof refusal,
+    // before any other reading of the sub-proofs. A lane constant may only ride
+    // the member that constrains that lane's handle domain; `datatype_const` is a
+    // public input no member pins, so a lane constant on the wrong member, a
+    // constant no shipped lane derives, and a non-canonically spelled `FieldHex`
+    // are all refused here rather than answered under the wrong relation. ---
+    #[cfg(feature = "dual-leaf")]
+    for (i, sp) in manifest.sub_proofs.iter().enumerate() {
+        crate::dispatch::check_lane_member_pairing(&sp.inputs)
+            .map_err(|e| CheckError::LaneMemberMismatch { proof: i, reason: e.to_string() })?;
+        crate::dispatch::refuse_legacy_value_member(&sp.inputs).map_err(|e| match e {
+            crate::dispatch::DispatchError::LegacyV1ValueMember { .. } => {
+                CheckError::LegacyV1ValueMember { proof: i }
+            }
+            other => CheckError::LaneMemberMismatch { proof: i, reason: other.to_string() },
+        })?;
+        // The extended path has no branch-local value obligation model.
+        if skip_query_binding && crate::dispatch::value_lane_fields(&sp.inputs).is_some() {
+            return Err(CheckError::ValueLaneSubProofNotAccepted { proof: i });
+        }
+    }
+
+    // --- Stage 2d: issuer-signature / key-set binding (audit #3 / codex #1). ---
+    // sq-j506: runs HERE, ahead of the stage-1 query-binding gates, because the
+    // authenticated-method map it returns is what selects the pattern-constant
+    // encoder those gates compare under. It reads only the manifest and the
+    // EXTERNAL key set, so it depends on nothing the gates below establish. The
+    // authentication precedes query binding so the gates below consume the
+    // issuer-bound method map, including the flat value-obligation predicate.
+    // Every scan sub-proof's commitments[g] must carry a valid issuer signature
+    // whose key ∈ the EXTERNAL trusted K (the verifier's argument, NOT
+    // manifest.key_set). commitments[g] is byte-bound into the bb public inputs
+    // by the audit #1 reconstruction, so this verifier-side check ties the
+    // attested commitment to the proved statement. The issuer signature ALSO
+    // binds the credential's status-list reference (audit #12), so a scan-covering
+    // attestation that omits/forges the reference is rejected here.
+    //
+    // sq-xxg: a scan commitment may be covered EITHER by a clear
+    // attestation OR by a hidden-issuer proof (when the relying party enabled the
+    // hidden path). Compute the STRUCTURALLY hidden-covered commitments so the
+    // clear attestation is treated as NOT-REQUIRED for them; the fail-closed
+    // either-clear-or-hidden / never-neither rule is enforced inside
+    // `bind_issuer_attestations`. The hidden proof itself is cryptographically
+    // verified by `bind_hidden_issuer_attestations` in the bb stage of
+    // `verify_manifest` (which binds its public `key_set_root` to the relying
+    // party's authoritative KeySet and its `m` to the issuer-signed message), so a
+    // hidden-only commitment is no less attested than a clear one — only WHICH
+    // issuer signed is hidden.
+    // Stage 2d also AUTHENTICATES each commitment's commitment method from the
+    // issuer signature and applies the relying party's `MethodPolicy`; the map it
+    // returns is carried out of the pre-filter for the gates that must recompute
+    // an issuer-signed message later.
+    let methods = authenticated_methods_for(manifest, trusted_key_set)?;
+
+    // --- Stage 2d' (sq-j506): every scan's pattern constants must be encodable
+    // under ONE authenticated commitment method. Runs immediately after stage 2d,
+    // so a scan whose commitments mix encoders, or whose method has no encoder in
+    // this build, is refused BY NAME before any comparison site reads the map.
+    // ADDS two named refusals and opens nothing. ---
+    bind_scan_pattern_methods(manifest, &methods)?;
+
     // --- Stage 1a: query-fragment gate + (flat stage-1 only) cross-graph
     // obligations. ---
     let required = if skip_query_binding {
@@ -2640,7 +2969,7 @@ fn prefilter_manifest_structure_impl(
         // obligation is correctly required, while two scans over the SAME graph
         // still collapse (a same-graph bnode join is legitimate). See
         // `global_attributions` for the fail-closed edge cases.
-        let attributions = global_attributions(manifest);
+        let attributions = global_attributions(manifest, &methods);
         let declared: Vec<JoinEdge> = manifest
             .join_obligations
             .iter()
@@ -2678,6 +3007,8 @@ fn prefilter_manifest_structure_impl(
         if let ProofInputs::Scan { attribution, commitments, .. } = &sp.inputs {
             let k = match &declared {
                 CircuitId::Scan { k, .. } => *k as usize,
+                #[cfg(feature = "dual-leaf")]
+                CircuitId::ScanV2Dl { k, .. } => *k as usize,
                 _ => unreachable!("Scan inputs always carry a Scan circuit id"),
             };
             if attribution.len() != k {
@@ -2723,13 +3054,11 @@ fn prefilter_manifest_structure_impl(
             .sub_proofs
             .get(edge.to_proof)
             .ok_or(CheckError::DanglingEdge { edge: e })?;
-        let scanned = match &from.inputs {
-            ProofInputs::Scan { rows, .. } => rows
-                .get(edge.from_row)
-                .and_then(|r| r.get(edge.from_slot))
-                .ok_or(CheckError::DanglingEdge { edge: e })?,
-            _ => return Err(CheckError::EdgeKindMismatch { edge: e }),
-        };
+        if !matches!(from.inputs, ProofInputs::Scan { .. }) {
+            return Err(CheckError::EdgeKindMismatch { edge: e });
+        }
+        let scanned = scan_binding_cell(&from.inputs, edge.from_row, edge.from_slot)
+            .ok_or(CheckError::DanglingEdge { edge: e })?;
         // sq-q7e + sq-tat: a binding edge may consume the scanned
         // column into EITHER an xsd:integer FILTER (filter_int) or a composable
         // xsd:double FILTER (filter_f64) — both carry `operand_enc` as the
@@ -2738,11 +3067,28 @@ fn prefilter_manifest_structure_impl(
         // into a SIGNED xsd:integer FILTER (filter_signed_int) or an xsd:decimal
         // FILTER (filter_decimal); both carry `operand_enc` as the scan-proof anchor,
         // bound to the committed literal in-circuit (same mechanism as filter_int).
-        let operand = match &to.inputs {
-            ProofInputs::FilterInt { operand_enc, .. } => operand_enc,
-            ProofInputs::FilterF64 { operand_enc, .. } => operand_enc,
-            ProofInputs::FilterSignedInt { operand_enc, .. } => operand_enc,
-            ProofInputs::FilterDecimal { operand_enc, .. } => operand_enc,
+        let operand = match (&edge.filter, &to.inputs) {
+            (None, ProofInputs::FilterInt { operand_enc, .. }
+                | ProofInputs::FilterF64 { operand_enc, .. }
+                | ProofInputs::FilterSignedInt { operand_enc, .. }
+                | ProofInputs::FilterDecimal { operand_enc, .. }) => operand_enc,
+            #[cfg(feature = "dual-leaf")]
+            (filter, ProofInputs::FilterValueDl { operand_enc, .. }
+                | ProofInputs::FilterValueDlF64 { operand_enc, .. }
+                | ProofInputs::FilterValueDlDecimal { operand_enc, .. }
+                | ProofInputs::FilterValueDlDateTime { operand_enc, .. }
+                | ProofInputs::FilterValueDlBool { operand_enc, .. }) => {
+                if filter.is_none() {
+                    return Err(CheckError::ValueEdgeWithoutConjunct { edge: e });
+                }
+                if let ProofInputs::Scan { row_count, .. } = &from.inputs {
+                    if edge.from_row >= *row_count as usize {
+                        return Err(CheckError::ValueObligation(crate::value_obligation::ObligationError::RowOutOfRange));
+                    }
+                }
+                operand_enc
+            }
+            (Some(_), _) => return Err(CheckError::EdgeFilterIndexOnNonValueProof { edge: e }),
             _ => return Err(CheckError::EdgeKindMismatch { edge: e }),
         };
         if scanned != operand {
@@ -2778,10 +3124,14 @@ fn prefilter_manifest_structure_impl(
     // `join_obligations` on the disclosed path, `bind_joins` on the hidden path)
     // works across pattern PAIRS and so cannot see a within-pattern repeat. Placed
     // AFTER the gates above so their (already-pinned) error precedence is unchanged.
+    // sq-j506: these gates compare every pattern constant under the encoder of
+    // the commitment's AUTHENTICATED method, established by stage 2d above. A
+    // method with no pattern-constant encoding in this build was already refused
+    // by name in stage 2d'.
     if !skip_query_binding {
-        check_pattern_scans(manifest)?;
-        bind_query_correctness(manifest)?;
-        bind_repeated_pattern_slots(manifest)?;
+        check_pattern_scans(manifest, &methods)?;
+        bind_query_correctness(manifest, &methods)?;
+        bind_repeated_pattern_slots(manifest, &methods)?;
     }
 
     // --- Stage 2e: cross-graph attribution binding (audit #8). ---
@@ -2797,31 +3147,9 @@ fn prefilter_manifest_structure_impl(
     // patterns->scans, so the extended-fragment regime (`skip_query_binding`)
     // defers it to the per-branch routing (`dispatch_fragment`) + sq-1zf94.
     if !skip_query_binding {
-        bind_attributions(manifest)?;
+        bind_attributions(manifest, &methods)?;
     }
 
-    // --- Stage 2d: issuer-signature / key-set binding (audit #3 / codex #1). ---
-    // Every scan sub-proof's commitments[g] must carry a valid issuer signature
-    // whose key ∈ the EXTERNAL trusted K (the verifier's argument, NOT
-    // manifest.key_set). commitments[g] is byte-bound into the bb public inputs
-    // by the audit #1 reconstruction, so this verifier-side check ties the
-    // attested commitment to the proved statement. The issuer signature ALSO
-    // binds the credential's status-list reference (audit #12), so a scan-covering
-    // attestation that omits/forges the reference is rejected here.
-    //
-    // sq-xxg: a scan commitment may be covered EITHER by a clear
-    // attestation OR by a hidden-issuer proof (when the relying party enabled the
-    // hidden path). Compute the STRUCTURALLY hidden-covered commitments so the
-    // clear attestation is treated as NOT-REQUIRED for them; the fail-closed
-    // either-clear-or-hidden / never-neither rule is enforced inside
-    // `bind_issuer_attestations`. The hidden proof itself is cryptographically
-    // verified by `bind_hidden_issuer_attestations` in the bb stage of
-    // `verify_manifest` (which binds its public `key_set_root` to the relying
-    // party's authoritative KeySet and its `m` to the issuer-signed message), so a
-    // hidden-only commitment is no less attested than a clear one — only WHICH
-    // issuer signed is hidden.
-    let hidden_covered = hidden_issuer_covered_commitments(manifest, trusted_key_set);
-    bind_issuer_attestations(manifest, trusted_key_set, &hidden_covered)?;
 
     // --- Stage 2f: revocation / freshness (audit #12). ---
     // The status reference is now issuer-bound (stage 2d); check the credential's
@@ -2849,13 +3177,22 @@ fn prefilter_manifest_structure_impl(
     //
     // sq-h732x: `bind_joins` re-derives the query-shared join slots via
     // the flat `fragment_patterns`, so the extended-fragment regime
-    // (`skip_query_binding`) defers it — the hidden-join slot binding over a
-    // multi-branch query is part of the per-branch term binding (sq-1zf94).
+    // (`skip_query_binding`) defers THAT half — the hidden-join slot binding over
+    // a multi-branch query is part of the per-branch term binding (sq-1zf94).
+    //
+    // Hardening: the ENDPOINT half reads no query text, so it runs
+    // UNCONDITIONALLY (stage 2g′, `bind_join_endpoints`) rather than being
+    // deferred with the slot binding. In the extended regime a declared hidden
+    // `JoinEdge`'s join proof therefore has its public `commit_a`/`commit_b`
+    // equated to the endpoint scans' `commitments[graph_*]` here, instead of
+    // standing as a prover-declared linkage; and the join arm of
+    // `bound_commitments` reads those validated endpoints.
+    bind_join_endpoints(manifest)?;
     if !skip_query_binding {
-        bind_joins(manifest)?;
+        bind_joins(manifest, &methods)?;
     }
 
-    Ok(required)
+    Ok(Prefiltered { required, methods })
 }
 
 /// Stage 2d: bind every committed graph a verified sub-proof draws triples from to
@@ -2913,11 +3250,211 @@ fn prefilter_manifest_structure_impl(
 /// (c) a signature by a key not in the external K (incl. the prover's own key —
 /// the forge the codex #1 test exercises). The commitment is no longer an
 /// unsigned prover-chosen public input under a prover-chosen trust anchor.
+/// Authenticate the COMMITMENT METHOD one CLEAR attestation's signature attests,
+/// and apply the relying party's [`MethodPolicy`] to the answer.
+///
+/// The single place a clear attestation's signature is turned into an
+/// [`AuthenticatedMethod`], so [`bind_issuer_attestations`] and
+/// [`verify_holder_attestation_signature`] cannot state the rule differently.
+/// It owns the cryptosuite/key/signature parse too: an unknown cryptosuite or
+/// unparseable key or signature makes NO candidate verify, which is reported as
+/// the pre-existing [`CheckError::InvalidIssuerSignature`] — so the error a
+/// manifest with a genuinely bad signature sees is unchanged.
+///
+/// `label` is the commitment hex to name in a refusal (the call sites differ:
+/// one reports the scan's spelling, the other the attestation's).
+fn authenticate_attestation_method(
+    att: &crate::manifest::CommitmentAttestation,
+    inputs: &CommitmentMessageInputs<'_>,
+    policy: &MethodPolicy,
+    label: &str,
+) -> Result<AuthenticatedMethod, CheckError> {
+    let parsed = SignatureScheme::from_cryptosuite_iri(&att.cryptosuite).and_then(|_| {
+        match (
+            public_key_from_hex(&att.issuer_public_key),
+            signature_from_hex(&att.signature),
+        ) {
+            (Some(pk), Some(sig)) => Some((pk, sig)),
+            _ => None,
+        }
+    });
+    let verifies = |m: &Fr| match &parsed {
+        Some((pk, sig)) => sig_verify(pk, m, sig),
+        None => false,
+    };
+    method_auth::authenticate(inputs, policy, verifies).map_err(|e| match e {
+        MethodAuthError::NoCandidateVerified => CheckError::InvalidIssuerSignature {
+            commitment: label.to_string(),
+        },
+        MethodAuthError::AmbiguousMethod => CheckError::AmbiguousMethod {
+            commitment: label.to_string(),
+        },
+        MethodAuthError::MethodNotAuthenticated => CheckError::MethodNotAuthenticated {
+            commitment: label.to_string(),
+        },
+        MethodAuthError::MethodNotAdmitted(m) => CheckError::MethodNotAdmitted {
+            commitment: label.to_string(),
+            method_iri: m.scheme_iri().to_string(),
+        },
+    })
+}
+
+/// Authenticate the COMMITMENT METHOD of a HIDDEN-ONLY commitment — one with no
+/// clear [`crate::manifest::CommitmentAttestation`] — by matching the declared
+/// public `m` of EVERY hidden entry over that commitment against the same
+/// verifier-built candidate set, and requiring them all to select the same one.
+///
+/// The outcomes are kept apart because the caller must treat them differently:
+/// see [`HiddenOnlyMethod`] for the two it must apply the policy to, and the
+/// `Err` arms for the two it must refuse on.
+///
+/// Why matching a prover-declared value is sound here: the candidate set is
+/// computed entirely from verifier-side values (the commitment byte-bound into
+/// the proof's public inputs, the disclosed salt, the issuer-bound status
+/// reference) and the recognised method list. The prover chooses only WHICH
+/// candidate, it must EQUAL one of them, and it must then still exhibit a
+/// key-set-membership proof over that exact message under the relying party's own
+/// root — so selecting a different method does not relax any check, it changes
+/// which signature the issuer must have made.
+///
+/// Only the status-only message family is considered: a hidden-only commitment
+/// carries no attested holder binding, so there is no holder digest to fold.
+fn authenticate_hidden_only_method(
+    manifest: &ProofManifest,
+    c_fr: &Fr,
+    salt_fr: &Fr,
+    label: &str,
+) -> Result<HiddenOnlyMethod, CheckError> {
+    let Some(rev) = manifest.revocation.as_ref() else {
+        return Ok(HiddenOnlyMethod::NoCandidateSet);
+    };
+    let Some(status_ref) = status_ref_from_revocation(rev) else {
+        return Ok(HiddenOnlyMethod::NoCandidateSet);
+    };
+    let inputs = CommitmentMessageInputs {
+        commitment: c_fr,
+        salt: salt_fr,
+        status_ref: &status_ref,
+        holder_digest: None,
+    };
+    let candidates = method_auth::candidate_messages(&inputs);
+    let mismatch = || CheckError::HiddenIssuerMessageMismatch {
+        commitment: label.to_string(),
+    };
+    // EVERY hidden-issuer entry declared over this commitment is checked, not
+    // just the first one found: each must decode and equal a candidate, and all
+    // of them must select the SAME candidate. Checking only one entry would make
+    // this check depend on the order the prover happened to list them in, and
+    // would leave the others' declared `m` unread even though the bb stage
+    // byte-compares each of them against a recomputed message.
+    let mut selected: Option<AuthenticatedMethod> = None;
+    for hi in manifest
+        .hidden_issuer_attestations
+        .iter()
+        .filter(|hi| hi.commitment.to_field() == Some(*c_fr))
+    {
+        // A candidate set exists from here on, so a declared `m` that is absent
+        // or does not decode cannot equal any candidate: refused like any other
+        // unmatched message rather than left to the method-unbound default.
+        let Some(declared) = hi.message.to_field() else {
+            return Err(mismatch());
+        };
+        let authenticated = match method_auth::classify(&candidates, |m| *m == declared) {
+            Ok(authenticated) => authenticated,
+            Err(MethodAuthError::NoCandidateVerified) => return Err(mismatch()),
+            // Unreachable with an equality predicate over pairwise-distinct
+            // candidate messages, but refused rather than resolved so the rule
+            // stays total without resting on that.
+            Err(_) => {
+                return Err(CheckError::AmbiguousMethod {
+                    commitment: label.to_string(),
+                })
+            }
+        };
+        match selected {
+            None => selected = Some(authenticated),
+            // Two entries over one commitment naming different methods leave no
+            // single method for the policy to decide on, so neither is taken.
+            Some(prev) if prev != authenticated => return Err(mismatch()),
+            Some(_) => {}
+        }
+    }
+    // No entry at all over this commitment: the caller only reaches here for a
+    // hidden-COVERED commitment, so this is unreachable, but a candidate set
+    // exists and nothing selected one — refused rather than defaulted.
+    let Some(selected) = selected else {
+        return Err(mismatch());
+    };
+    Ok(HiddenOnlyMethod::Authenticated(selected))
+}
+
+/// What [`authenticate_hidden_only_method`] established about a HIDDEN-ONLY
+/// commitment's method, in the cases the caller must apply the relying party's
+/// [`MethodPolicy`] to.
+///
+/// The two cases are distinct because the method the bb hidden-issuer gate will
+/// BIND differs between them, and the policy has to apply to THAT method:
+///
+/// - [`Self::Authenticated`] — a candidate set existed and the entry's declared
+///   `m` is one of its candidates, so the method it names is the one the bb gate
+///   will bind.
+/// - [`Self::NoCandidateSet`] — no candidate set could be built at all (no
+///   disclosed status reference to derive `status_ref` from). Nothing is authenticated, and
+///   the message that would be bound is the method-UNBOUND one, so the caller
+///   applies the policy to [`AuthenticatedMethod::Unbound`] — which is the method
+///   the bb stage then holds the proof to, so the policy still decides on the
+///   method actually bound. With no disclosed status reference the entry cannot
+///   reach a successful bb byte-compare at all: no message is recomputed for it,
+///   and the hidden-issuer gate refuses it as unreferenced (fail-closed,
+///   unchanged).
+///
+/// A declared `m` that matches NO candidate is not one of these cases: it is the
+/// [`CheckError::HiddenIssuerMessageMismatch`] `Err` arm, the same refusal the bb
+/// stage's own message byte-compare raises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HiddenOnlyMethod {
+    /// The declared `m` matched this candidate.
+    Authenticated(AuthenticatedMethod),
+    /// No candidate set could be built for this commitment.
+    NoCandidateSet,
+}
+
+/// Run stage 2d ALONE — the issuer-attestation + method-authentication gate —
+/// and return the authenticated method of each referenced commitment.
+///
+/// # ⚠️ NOT A VERIFIER
+/// It runs ONE stage. It does not check the query binding, the circuit ids, the
+/// binding edges, the revocation state or any proof. A caller that is not itself
+/// a verifier must not treat its answer as acceptance of anything.
+///
+/// sq-j506: it is how the structural gates that compare pattern constants obtain
+/// the authenticated map — `prefilter_manifest_structure` calls it as its stage
+/// 2d, ahead of the stage-1 query-binding gates, and the `extended-fragment`
+/// routing calls it ahead of `bind_fragment_scans`. The value-lane pin REPORT
+/// ([`crate::value_pin::value_lane_pin_report`]) also uses it, because it needs
+/// the authenticated methods of a manifest the full pre-filter would refuse
+/// outright at stage 0 (a value-lane sub-proof is unconditionally refused there,
+/// and that refusal is unchanged).
+///
+/// In particular, because no proof is verified here, a HIDDEN-ONLY commitment's
+/// entry is the method its declared hidden-issuer message SELECTS — the method a
+/// hidden-issuer proof would then have to bind — and not a method any issuer is
+/// yet shown to have signed. Only the bb hidden-issuer stage establishes that, so
+/// nothing may treat this map as issuer-attested for a hidden-only commitment.
+pub(crate) fn authenticated_methods_for(
+    manifest: &ProofManifest,
+    trusted_key_set: &KeySet,
+) -> Result<AuthenticatedMethods, CheckError> {
+    let hidden_covered = hidden_issuer_covered_commitments(manifest, trusted_key_set);
+    bind_issuer_attestations(manifest, trusted_key_set, &hidden_covered)
+}
+
 fn bind_issuer_attestations(
     manifest: &ProofManifest,
     trusted_key_set: &KeySet,
     hidden_covered: &BTreeSet<String>,
-) -> Result<(), CheckError> {
+) -> Result<AuthenticatedMethods, CheckError> {
+    let mut authenticated_methods: AuthenticatedMethods = AuthenticatedMethods::new();
     // The prover's declared key_set may NARROW but never WIDEN the external trust
     // anchor: every key it lists must already be in the external K. (A
     // declared-but-untrusted key is the codex #1 forge: prover lists its own key.)
@@ -2941,6 +3478,14 @@ fn bind_issuer_attestations(
     // signature valid, salt present + salt-bound), so a recorded salt is always
     // issuer-attested.
     let mut referenced_salt: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+
+    // Method authentication memo for THIS call, keyed by (canonical commitment
+    // hex, attestation index). A commitment a manifest references from many scans
+    // is otherwise trial-verified against the whole candidate set once per
+    // reference, and the inputs — and therefore the answer — are identical each
+    // time. It is a cache of a pure computation; nothing is skipped because of it.
+    let mut method_memo: std::collections::BTreeMap<(String, usize), AuthenticatedMethod> =
         std::collections::BTreeMap::new();
 
     for (pi, sp) in manifest.sub_proofs.iter().enumerate() {
@@ -2969,10 +3514,16 @@ fn bind_issuer_attestations(
             // (compare as field elements, so 0x-padding differences don't slip
             // an unattested commitment past).
             let c_field = c.to_field();
-            let att = manifest.commitment_attestations.iter().find(|a| {
-                a.commitment.to_field().is_some() && a.commitment.to_field() == c_field
-            });
-            let Some(att) = att else {
+            // The index is kept alongside the attestation so the method
+            // authentication below can be memoized per (commitment, attestation).
+            let att_found = manifest
+                .commitment_attestations
+                .iter()
+                .enumerate()
+                .find(|(_, a)| {
+                    a.commitment.to_field().is_some() && a.commitment.to_field() == c_field
+                });
+            let Some((att_i, att)) = att_found else {
                 // sq-xxg: no CLEAR attestation. This is acceptable ONLY
                 // if a hidden-issuer proof covers this commitment (and the relying
                 // party enabled the hidden path) — the fail-closed
@@ -2996,6 +3547,78 @@ fn bind_issuer_attestations(
                         if let Some(salt_fr) = resolve_commitment_salt(manifest, &c_fr) {
                             referenced_salt
                                 .insert(field_to_hex(&c_fr), field_to_hex(&salt_fr));
+                            // A hidden-only commitment has no clear signature to
+                            // authenticate the method from. What it does have is
+                            // the hidden proof's PUBLIC `m`, which the bb gate
+                            // byte-binds. So the method is recovered the same way,
+                            // one step earlier: match that `m` against the SAME
+                            // verifier-built candidate set. The prover only
+                            // SELECTS among messages the verifier computed, so it
+                            // cannot introduce a message of its own — and whichever
+                            // it selects, the bb gate still has to produce a
+                            // membership proof over it under the relying party's
+                            // own key-set root.
+                            //
+                            // The relying party's policy must apply to the method
+                            // the bb gate will actually BIND, so every outcome is
+                            // handled here:
+                            //  - matched   => the policy decides on that method;
+                            //  - unmatched => refused right here, with the SAME
+                            //    `HiddenIssuerMessageMismatch` the bb stage's own
+                            //    byte-compare raises, so a declared `m` outside
+                            //    the candidate set can never carry a manifest
+                            //    past the policy;
+                            //  - no candidate set at all => the message that
+                            //    would be bound is the method-UNBOUND one, so the
+                            //    policy is applied to `Unbound`.
+                            //
+                            // Every hidden-only commitment reaching this point
+                            // therefore gets an EXPLICIT map entry, so the
+                            // `scan_referenced_messages` absent-key default is not
+                            // what decides its bound message.
+                            //
+                            // Trial-verified once per commitment: the same graph
+                            // referenced by several scans re-enters this loop, and
+                            // an entry already in the map was authenticated (and
+                            // admitted) on its first occurrence.
+                            if authenticated_methods.contains_key(&field_to_hex(&c_fr)) {
+                                continue;
+                            }
+                            let policy = trusted_key_set.method_policy();
+                            let to_admit = match authenticate_hidden_only_method(
+                                manifest,
+                                &c_fr,
+                                &salt_fr,
+                                &c.0,
+                            )? {
+                                HiddenOnlyMethod::Authenticated(a) => a,
+                                HiddenOnlyMethod::NoCandidateSet => AuthenticatedMethod::Unbound,
+                            };
+                            let admitted = policy.admit(to_admit).map_err(|e| match e {
+                                MethodAuthError::MethodNotAuthenticated => {
+                                    CheckError::MethodNotAuthenticated {
+                                        commitment: c.0.clone(),
+                                    }
+                                }
+                                MethodAuthError::MethodNotAdmitted(m) => {
+                                    CheckError::MethodNotAdmitted {
+                                        commitment: c.0.clone(),
+                                        method_iri: m.scheme_iri().to_string(),
+                                    }
+                                }
+                                // `admit` returns only the two policy refusals;
+                                // the classification ones were already resolved
+                                // above.
+                                MethodAuthError::AmbiguousMethod => {
+                                    CheckError::AmbiguousMethod { commitment: c.0.clone() }
+                                }
+                                MethodAuthError::NoCandidateVerified => {
+                                    CheckError::InvalidIssuerSignature {
+                                        commitment: c.0.clone(),
+                                    }
+                                }
+                            })?;
+                            authenticated_methods.insert(field_to_hex(&c_fr), admitted);
                         }
                         continue;
                     }
@@ -3027,7 +3650,7 @@ fn bind_issuer_attestations(
                 && !manifest
                     .key_set
                     .iter()
-                    .any(|k| normalize_hex(k) == normalize_hex(&att.issuer_public_key))
+                    .any(|k| normalize_key_hex(k) == normalize_key_hex(&att.issuer_public_key))
             {
                 return Err(CheckError::AttestationKeyNotInDeclaredSet {
                     commitment: c.0.clone(),
@@ -3115,35 +3738,61 @@ fn bind_issuer_attestations(
             // against is the one the ISSUER signed, never a free prover JSON field. A
             // holder-bound attestation whose `holder_pk_digest` hex is malformed has
             // no reconstructable message => InvalidIssuerSignature (fail-closed).
-            let message = match att.holder.as_ref() {
-                Some(binding) => {
-                    let Some(holder_digest) = binding.digest() else {
+            let holder_digest = match att.holder.as_ref() {
+                Some(binding) => match binding.digest() {
+                    Some(d) => Some(d),
+                    None => {
                         return Err(CheckError::InvalidIssuerSignature {
                             commitment: c.0.clone(),
-                        });
-                    };
-                    commitment_message_with_holder(
-                        &commitment_fr,
-                        &salt_fr,
-                        &status_ref,
-                        &holder_digest,
-                    )
-                }
-                None => commitment_message_with_status(&commitment_fr, &salt_fr, &status_ref),
+                        })
+                    }
+                },
+                None => None,
             };
-            let ok = SignatureScheme::from_cryptosuite_iri(&att.cryptosuite).is_some()
-                && match (
-                    public_key_from_hex(&att.issuer_public_key),
-                    signature_from_hex(&att.signature),
-                ) {
-                    (Some(pk), Some(sig)) => sig_verify(&pk, &message, &sig),
-                    _ => false,
-                };
-            if !ok {
-                return Err(CheckError::InvalidIssuerSignature {
-                    commitment: c.0.clone(),
-                });
-            }
+            // The signature now also AUTHENTICATES the commitment method. Instead
+            // of recomputing one expected message, the verifier builds the
+            // candidate set — the method-BOUND message (`ZKSIG_M5`, or `ZKSIG_M4`
+            // when holder-bound) of every recognised method, plus the
+            // method-UNBOUND message this gate used before — and asks which one
+            // the presented signature verifies over. Every candidate is built
+            // from the values established above (`commitment_fr`, the
+            // issuer-attested `salt_fr`, the issuer-bound `status_ref`, the
+            // attested holder digest), so the method is RECOVERED from the
+            // signature and never read from a prover field.
+            //
+            // Back-compat: an existing attestation signs the method-unbound
+            // message, so it authenticates as `Unbound`. The DEFAULT policy
+            // refuses that; under the written-down `admit_unbound()` downgrade it
+            // is accepted exactly as before, with
+            // the same `InvalidIssuerSignature` refusal when nothing verifies.
+            //
+            // Trial-verifying the candidate set is the expensive part of this
+            // gate, so it runs ONCE per (commitment, attestation index): a
+            // commitment referenced by many scans re-enters this loop with the
+            // same attestation and the same verifier-computed inputs, which makes
+            // the answer the same. Everything else in the loop (the key-set
+            // membership, the salt and status cross-checks) still runs on every
+            // occurrence, so no refusal and no ordering changes.
+            let memo_key = (field_to_hex(&commitment_fr), att_i);
+            let authenticated = match method_memo.get(&memo_key) {
+                Some(already) => *already,
+                None => {
+                    let authenticated = authenticate_attestation_method(
+                        att,
+                        &CommitmentMessageInputs {
+                            commitment: &commitment_fr,
+                            salt: &salt_fr,
+                            status_ref: &status_ref,
+                            holder_digest: holder_digest.as_ref(),
+                        },
+                        &trusted_key_set.method_policy(),
+                        &c.0,
+                    )?;
+                    method_memo.insert(memo_key, authenticated);
+                    authenticated
+                }
+            };
+            authenticated_methods.insert(field_to_hex(&commitment_fr), authenticated);
             // codex 2223 LOW / sq-nlulr: record the now-verified salt for
             // this SCAN- or PATH-REFERENCED commitment. Keyed by canonical commitment
             // hex so the same graph referenced by multiple scans/paths records a
@@ -3182,7 +3831,7 @@ fn bind_issuer_attestations(
             }
         }
     }
-    Ok(())
+    Ok(authenticated_methods)
 }
 
 /// The set of commitment-hex keys (canonical `field_to_hex`) for which a CLEAR
@@ -3796,7 +4445,12 @@ fn bind_hidden_revocation(
         return Err(CheckError::HiddenRevocationRootMismatch);
     }
 
-    let id = CircuitId::RevokeUnset { depth };
+    // The hidden-revocation role's ONE fixed member, at the relying party's own
+    // policy depth — see `fixed_member`.
+    let id = fixed_member(
+        FixedMemberRole::HiddenRevocation,
+        CircuitId::RevokeUnset { depth },
+    )?;
     let sub_work = work_dir.join("hidden_revocation");
     let canonical_vk = prover
         .canonical_vk(&id, &sub_work.join("vk"))
@@ -4009,6 +4663,9 @@ fn bind_fully_hidden_revocation(
         return Err(CheckError::FullyHiddenRevocationAnchorMismatch);
     }
 
+    // The fully-hidden-revocation role's ONE fixed member, at the relying party's
+    // own policy depths — see `fixed_member`.
+    let id = fixed_member(FixedMemberRole::FullyHiddenRevocation, id)?;
     let sub_work = work_dir.join("fully_hidden_revocation");
     let canonical_vk = prover
         .canonical_vk(&id, &sub_work.join("vk"))
@@ -4081,6 +4738,7 @@ fn bind_hidden_issuer_attestations(
     prover: &CircuitProver,
     work_dir: &Path,
     challenge: &FieldHex,
+    methods: &AuthenticatedMethods,
 ) -> Result<(), CheckError> {
     if manifest.hidden_issuer_attestations.is_empty() {
         // No hidden-issuer proofs; the clear-key path is the attestation gate.
@@ -4104,10 +4762,34 @@ fn bind_hidden_issuer_attestations(
     // The set of commitments a VERIFIED scan sub-proof references, with the
     // issuer-signed message recomputed for each (commitment hex -> message Fr).
     // Mirrors bind_issuer_attestations' referenced-commitment discipline: the
-    // message is `commitment_message_with_status(C(G), salt, status_ref)`, exactly
-    // the clear path's signed message, recomputed from the disclosed (and, by the
-    // prefilter, issuer-bound) reference + salt.
-    let referenced = scan_referenced_messages(manifest)?;
+    // message is the one the AUTHENTICATED method implies over
+    // `(C(G), salt, status_ref)` — the method-unbound `commitment_message_with_status`
+    // for a commitment that attested no method, exactly the clear path's signed
+    // message — recomputed from the disclosed (and, by the prefilter, issuer-bound)
+    // reference + salt. The pre-filter has already required each hidden entry's
+    // declared `m` to EQUAL one of the candidate messages over those same values,
+    // so the method this reconstruction binds is the method that declaration
+    // selected and was admitted by the relying party's policy.
+    let referenced = scan_referenced_messages(manifest, methods)?;
+
+    // The declared `m` is part of the presented manifest, so it must state the
+    // message its entry's proof is checked against — for EVERY entry, whether the
+    // commitment's method came from a clear attestation or from the hidden-only
+    // declarations, and before any proof is decoded. An entry over a commitment
+    // with no recomputed message is left to the unreferenced refusal below.
+    for hi in &manifest.hidden_issuer_attestations {
+        let expected = hi
+            .commitment
+            .to_field()
+            .and_then(|c_fr| referenced.get(&field_to_hex(&c_fr)));
+        if let Some(expected_m) = expected {
+            if hi.message.to_field() != Some(*expected_m) {
+                return Err(CheckError::HiddenIssuerMessageMismatch {
+                    commitment: hi.commitment.0.clone(),
+                });
+            }
+        }
+    }
 
     for (i, hi) in manifest.hidden_issuer_attestations.iter().enumerate() {
         if hi.depth != depth {
@@ -4116,8 +4798,8 @@ fn bind_hidden_issuer_attestations(
                 policy: depth,
             });
         }
-        // The covered commitment must be referenced by a verified scan, and we use
-        // OUR recomputed message (never the prover's declared `hi.message`).
+        // The covered commitment must be referenced by a verified scan, and we feed
+        // OUR recomputed message to the proof check, never the declared one.
         let Some(c_fr) = hi.commitment.to_field() else {
             return Err(CheckError::HiddenIssuerUnreferencedCommitment {
                 commitment: hi.commitment.0.clone(),
@@ -4160,7 +4842,10 @@ fn bind_hidden_issuer_attestations(
             return Err(CheckError::HiddenIssuerProofRejected);
         }
 
-        let id = CircuitId::HiddenIssuer { depth };
+        // The hidden-issuer role's ONE fixed member, at the relying party's own
+        // depth — see `fixed_member`. Method-INDEPENDENT by construction, and
+        // refusing any id that is not this role's own.
+        let id = fixed_member(FixedMemberRole::HiddenIssuer, CircuitId::HiddenIssuer { depth })?;
         let sub_work = work_dir.join(format!("hidden_issuer_{i}"));
         let canonical_vk = prover
             .canonical_vk(&id, &sub_work.join("vk"))
@@ -4341,7 +5026,8 @@ fn bind_holder_pok(
 
         // (5) Recompute the canonical holder_pok vk verifier-side (audit #2) and bb
         // verify over OUR reconstructed public inputs.
-        let id = CircuitId::HolderPok;
+        // The holder-PoK role's ONE fixed member — see `fixed_member`.
+        let id = fixed_member(FixedMemberRole::HolderPok, CircuitId::HolderPok)?;
         let sub_work = work_dir.join(format!("holder_pok_{i}"));
         let canonical_vk = prover
             .canonical_vk(&id, &sub_work.join("vk"))
@@ -4504,7 +5190,9 @@ fn bind_holder_set(
 
         // Recompute the canonical holder_set_d{depth} vk verifier-side (audit #2)
         // and bb verify over OUR reconstructed public inputs.
-        let id = CircuitId::HolderSet { depth };
+        // The holder-set role's ONE fixed member, at the relying party's own
+        // registry depth — see `fixed_member`.
+        let id = fixed_member(FixedMemberRole::HolderSet, CircuitId::HolderSet { depth })?;
         let sub_work = work_dir.join(format!("holder_set_{i}"));
         let canonical_vk = prover
             .canonical_vk(&id, &sub_work.join("vk"))
@@ -4525,9 +5213,25 @@ fn bind_holder_set(
 /// issuer-signed message, resolved from EITHER a clear [`CommitmentAttestation`]
 /// over `c_fr` OR — for a HIDDEN-ONLY commitment (sq-xxg) — the
 /// [`HiddenIssuerAttestation`]'s own `salt`. The clear attestation's salt is
-/// preferred when present (the additive mode); the hidden entry's salt is the
+/// preferred when present (the additive mode); the hidden entries' salt is the
 /// fallback so a commitment with no clear attestation can still have its `m`
 /// recomputed. `None` if neither source supplies a parseable salt.
+///
+/// # Order-independence of the hidden fallback
+/// The fallback is an AGREEMENT over every [`HiddenIssuerAttestation`] declared
+/// over `c_fr`, not the first one listed: all of them must carry a salt that
+/// decodes to a field element and all must decode to the SAME element. If any
+/// entry's salt is absent or malformed, or two entries disagree, the salt does
+/// not resolve and this returns `None` — the same fail-closed outcome a single
+/// missing salt already produced (the commitment is then skipped in
+/// [`scan_referenced_messages`] and the hidden-issuer gate refuses it as
+/// unreferenced). Two equal salts written with different hex spellings agree,
+/// because agreement is compared on the DECODED field element. This makes the
+/// verdict independent of the order the prover listed the entries in; through
+/// `verify_manifest` it accepts nothing that was refused before (the structural
+/// prefilter alone records no salt for an unresolved commitment, so its
+/// salt-reuse check no longer sees it; the full verifier refuses it as
+/// unreferenced).
 ///
 /// # Disclosure posture (sq-93h, assessed)
 /// Every salt this can return belongs to a commitment the presentation ALREADY
@@ -4552,13 +5256,28 @@ fn resolve_commitment_salt(manifest: &ProofManifest, c_fr: &Fr) -> Option<Fr> {
             }
         }
     }
-    // Fall back to a hidden-issuer entry's salt (the hidden-only case).
-    manifest
+    // Fall back to the hidden-issuer entries' salt (the hidden-only case).
+    // EVERY entry over this commitment must carry a salt that decodes and agrees
+    // on one value, so the resolved salt does not depend on the order the prover
+    // listed the entries in (see the order-independence note above).
+    let mut agreed: Option<Fr> = None;
+    for hi in manifest
         .hidden_issuer_attestations
         .iter()
-        .find(|hi| hi.commitment.to_field() == Some(*c_fr))
-        .and_then(|hi| hi.salt.as_ref())
-        .and_then(|salt_hex| salt_hex.to_field())
+        .filter(|hi| hi.commitment.to_field() == Some(*c_fr))
+    {
+        // Missing or malformed salt on ANY entry over this commitment => the salt
+        // does not resolve (fail closed, exactly as a single missing salt did).
+        let salt_fr = hi.salt.as_ref()?.to_field()?;
+        match agreed {
+            None => agreed = Some(salt_fr),
+            // Two entries declaring different salts: refuse rather than let the
+            // first listed one win.
+            Some(prev) if prev != salt_fr => return None,
+            Some(_) => {}
+        }
+    }
+    agreed
 }
 
 /// The issuer-signed message for every commitment a VERIFIED scan sub-proof
@@ -4571,8 +5290,24 @@ fn resolve_commitment_salt(manifest: &ProofManifest, c_fr: &Fr) -> Option<Fr> {
 /// salt carried on the hidden entry — sq-xxg) is also covered. Used by the
 /// hidden-issuer gate to bind each proof's PUBLIC `m` to a specific committed
 /// graph.
+///
+/// # The AUTHENTICATED message, not a fixed one
+/// `methods` is the commitment-method map the pre-filter authenticated. For a
+/// commitment whose issuer signature attested a method, the recomputed message
+/// is that method's METHOD-BOUND message (`ZKSIG_M5`); for one that attested
+/// none it is the method-UNBOUND `commitment_message_with_status`, i.e.
+/// byte-for-byte what this function returned before method authentication
+/// existed. So an existing manifest's hidden-issuer byte-compare is unchanged,
+/// and an `M5`-attested one becomes expressible.
+///
+/// A commitment ABSENT from the map also takes the method-unbound message, but
+/// that default is not what decides a hidden-only commitment's message: the
+/// attestation gate records an explicit entry for every commitment it accepted,
+/// and a commitment with no resolvable salt — the one case left absent — is
+/// skipped here too, so the hidden-issuer gate refuses it as unreferenced.
 fn scan_referenced_messages(
     manifest: &ProofManifest,
+    methods: &AuthenticatedMethods,
 ) -> Result<std::collections::BTreeMap<String, Fr>, CheckError> {
     let mut out: std::collections::BTreeMap<String, Fr> = std::collections::BTreeMap::new();
     let Some(rev) = &manifest.revocation else {
@@ -4593,8 +5328,21 @@ fn scan_referenced_messages(
         for c in commitments {
             let Some(c_fr) = c.to_field() else { continue };
             let Some(salt_fr) = resolve_commitment_salt(manifest, &c_fr) else { continue };
-            let m = commitment_message_with_status(&c_fr, &salt_fr, &status_ref);
-            out.insert(field_to_hex(&c_fr), m);
+            let key = field_to_hex(&c_fr);
+            let authenticated = methods
+                .get(&key)
+                .copied()
+                .unwrap_or(AuthenticatedMethod::Unbound);
+            let m = method_auth::authenticated_message(
+                &CommitmentMessageInputs {
+                    commitment: &c_fr,
+                    salt: &salt_fr,
+                    status_ref: &status_ref,
+                    holder_digest: None,
+                },
+                authenticated,
+            );
+            out.insert(key, m);
         }
     }
     Ok(out)
@@ -4637,24 +5385,752 @@ fn status_ref_from_revocation(rev: &crate::manifest::RevocationStatus) -> Option
     }
 }
 
-/// Normalize a hex key for set membership: strip an optional `0x` prefix and
-/// lowercase, so K-membership is representation-insensitive.
-// sq-rsd3v.6: `pub(crate)` so `sameas`'s canon-table re-check
-// normalizes encodings through the SAME function `bind_entailment` grounds
-// derivation antecedents with (one source of truth, no drift).
-pub(crate) fn normalize_hex(h: &str) -> String {
+/// Normalize compressed-key bytes without interpreting them as a field integer.
+fn normalize_key_hex(h: &str) -> String {
     h.strip_prefix("0x").unwrap_or(h).to_ascii_lowercase()
 }
 
+pub(crate) use crate::nonce::normalize_hex;
+
 /// Encode a query pattern's constant term to its `pattern_const_enc` field-hex
+/// UNDER THE COMMITMENT METHOD the scan's issuer signature attests
 /// (salt-independent for IRIs/literals — only bnodes use the salt, and query
 /// constants are never bnodes; matches `build::encode_slot` / the in-circuit
 /// `pattern_const_enc`). Variable slots encode as `0x0`.
-fn encode_pattern_slot(c: &Option<oxrdf::Term>) -> Option<FieldHex> {
-    match c {
-        Some(t) => encode_term(t, &Fr::from(0u64)).map(|f| FieldHex(field_to_hex(&f))),
-        None => Some(FieldHex("0x0".to_string())),
+///
+/// # Why the method decides the encoder (sq-j506)
+/// A pattern constant is compared against the scan's bb-bound
+/// `pattern_const_enc`, which the prover computed with the SAME encoder that
+/// built the committed graph. `StringCanonicalV1` folds a term to its lexical
+/// hash; the dual-leaf methods fold it to a `(value, identity, type)` leaf. One
+/// pattern constant therefore has a DIFFERENT encoding under each method, and
+/// encoding it under the wrong one can only mismatch.
+///
+/// # `None` is a REFUSAL, never a fallback
+/// `None` means this method has no pattern-constant encoding available here — the
+/// `commitment-value-only` method, which drops term identity entirely, or a
+/// dual-leaf method in a build without the `dual-leaf` feature. The caller
+/// refuses; nothing falls back to the string-canonical encoder, because a
+/// fallback would compare a constant against an encoding it was never derived
+/// under.
+fn encode_pattern_slot(
+    c: &Option<oxrdf::Term>,
+    method: AuthenticatedMethod,
+) -> Option<FieldHex> {
+    let Some(t) = c else {
+        return Some(FieldHex("0x0".to_string()));
+    };
+    let salt = Fr::from(0u64);
+    let f = match method.method() {
+        // A commitment with no authenticated method takes the string-canonical
+        // encoder — the behaviour that predates method authentication.
+        None | Some(sparq_zk::commit::CommitmentMethod::StringCanonicalV1) => {
+            encode_term(t, &salt)
+        }
+        #[cfg(feature = "dual-leaf")]
+        Some(sparq_zk::commit::CommitmentMethod::DualLeafV1) => {
+            sparq_zk::dual_leaf::encode_term_dual(t, &salt).ok().flatten()
+        }
+        #[cfg(feature = "dual-leaf")]
+        Some(sparq_zk::commit::CommitmentMethod::DualLeafV2) => {
+            sparq_zk::dual_leaf_v2::encode_term(t, &salt).ok().flatten()
+        }
+        #[cfg(not(feature = "dual-leaf"))]
+        Some(sparq_zk::commit::CommitmentMethod::DualLeafV1)
+        | Some(sparq_zk::commit::CommitmentMethod::DualLeafV2) => None,
+        #[cfg(feature = "commitment-value-only")]
+        Some(sparq_zk::commit::CommitmentMethod::ValueOnlyV1) => None,
+    }?;
+    Some(FieldHex(field_to_hex(&f)))
+}
+
+/// The authenticated commitment method a scan sub-proof's pattern constants must
+/// be encoded under, or a named refusal (sq-j506).
+///
+/// A scan binds `K` graph commitments and ONE `pattern_const_enc` vector. A
+/// pattern constant has a different encoding under each commitment method, so a
+/// single constant cannot answer two methods at once. A `K > 1` scan whose
+/// commitments carry DIFFERENT authenticated methods is therefore REFUSED
+/// ([`CheckError::ScanPatternMethodsMixed`]) rather than resolved to either
+/// method: resolving to one would compare the other graph's bound encoding
+/// against a constant it was never derived under, and resolving to "whichever
+/// matches" would let a prover pick the convenient one.
+///
+/// A commitment ABSENT from the map had no method authenticated and reads as
+/// [`AuthenticatedMethod::Unbound`] — the pre-method-authentication behaviour.
+/// `Unbound` and `Bound(StringCanonicalV1)` are DISTINCT map entries but share
+/// one encoder, so a scan mixing those two is not a mixed-ENCODER scan and is
+/// accepted; the comparison below is over the encoder, not the entry.
+fn scan_pattern_method(
+    proof: usize,
+    inputs: &ProofInputs,
+    methods: &AuthenticatedMethods,
+) -> Result<AuthenticatedMethod, CheckError> {
+    scan_pattern_method_inner(inputs, methods).map_err(|(first, second)| {
+        CheckError::ScanPatternMethodsMixed { proof, first, second }
+    })
+}
+
+/// The body of [`scan_pattern_method`], returning the two CONFLICTING method
+/// names on a mixed scan so both the fallible and the infallible wrapper can be
+/// built from one resolution.
+fn scan_pattern_method_inner(
+    inputs: &ProofInputs,
+    methods: &AuthenticatedMethods,
+) -> Result<AuthenticatedMethod, (String, String)> {
+    let ProofInputs::Scan { commitments, .. } = inputs else {
+        return Ok(AuthenticatedMethod::Unbound);
+    };
+    let mut resolved: Option<AuthenticatedMethod> = None;
+    for c in commitments {
+        let authenticated = c
+            .to_field()
+            .and_then(|f| methods.get(&field_to_hex(&f)).copied())
+            .unwrap_or(AuthenticatedMethod::Unbound);
+        match resolved {
+            // Two entries share an encoder exactly when they agree on the method
+            // they bind, with `Unbound` reading as the string-canonical default.
+            Some(prev) if pattern_encoder_of(prev) != pattern_encoder_of(authenticated) => {
+                return Err((format!("{:?}", prev), format!("{:?}", authenticated)));
+            }
+            // Prefer a BOUND entry as the resolved method, so the scan is held to
+            // an attested method rather than to the unbound default.
+            Some(AuthenticatedMethod::Unbound) | None => resolved = Some(authenticated),
+            Some(_) => {}
+        }
     }
+    Ok(resolved.unwrap_or(AuthenticatedMethod::Unbound))
+}
+
+/// [`scan_pattern_method`] without the error: `None` where the scan's
+/// commitments mix pattern-constant encoders.
+///
+/// The 8 pattern-comparison sites sit inside iterator closures that cannot
+/// propagate a `Result`, so the refusal is raised once, up front, by
+/// [`bind_scan_pattern_methods`], and a mixed scan reaching a comparison here
+/// simply matches nothing (fail-closed, never resolved to one of the two).
+fn resolved_method(
+    inputs: &ProofInputs,
+    methods: &AuthenticatedMethods,
+) -> Option<AuthenticatedMethod> {
+    scan_pattern_method_inner(inputs, methods).ok()
+}
+
+/// The commitment method whose ENCODER an authenticated entry selects, with
+/// `Unbound` reading as the string-canonical default. Two entries that agree
+/// here encode every pattern constant identically.
+fn pattern_encoder_of(authenticated: AuthenticatedMethod) -> sparq_zk::commit::CommitmentMethod {
+    authenticated
+        .method()
+        .unwrap_or(sparq_zk::commit::CommitmentMethod::StringCanonicalV1)
+}
+
+/// Stage 2d′ (sq-j506): every scan sub-proof's pattern constants must be
+/// encodable under ONE authenticated commitment method.
+///
+/// Two named refusals, both fail-closed:
+/// - [`CheckError::ScanPatternMethodsMixed`] — a `K > 1` scan whose commitments
+///   carry different methods (see [`scan_pattern_method`]).
+/// - [`CheckError::ScanPatternMethodNotEncodable`] — the resolved method has no
+///   pattern-constant encoding in this build (the `commitment-value-only`
+///   method, which drops term identity, or a dual-leaf method without the
+///   `dual-leaf` feature).
+///
+/// This gate ADDS refusals and opens nothing. It runs AFTER the attestation gate,
+/// so it reads an authenticated map; the stage-1 pattern gates run BEFORE that
+/// map exists and are still held to the string-canonical encoder, which is why
+/// no previously accepted manifest changes verdict here. Making those stage-1
+/// gates method-aware for real needs the attestation gate to move ahead of
+/// stage-1 query binding — a gate-ORDER change, deliberately not taken here.
+fn bind_scan_pattern_methods(
+    manifest: &ProofManifest,
+    methods: &AuthenticatedMethods,
+) -> Result<(), CheckError> {
+    for (i, sp) in manifest.sub_proofs.iter().enumerate() {
+        let ProofInputs::Scan { .. } = &sp.inputs else {
+            continue;
+        };
+        let resolved = scan_pattern_method(i, &sp.inputs, methods)?;
+        // The refusal is unconditional for a non-encodable method: a scan is
+        // refused even when its pattern happens to carry no constant, because
+        // every later pattern comparison on this scan would have no encoder to
+        // compare under. The probe is a representative IRI constant -- the
+        // encoder's AVAILABILITY does not depend on which term it is handed.
+        let probe = Some(oxrdf::Term::NamedNode(
+            oxrdf::NamedNode::new("urn:sparq:pattern-encoder-probe")
+                .expect("a valid probe IRI"),
+        ));
+        if encode_pattern_slot(&probe, resolved).is_none() {
+            return Err(CheckError::ScanPatternMethodNotEncodable {
+                proof: i,
+                method: format!("{:?}", resolved),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The five AUXILIARY verification-key roles: the bb gates whose member is
+/// chosen by the RELYING PARTY (a policy depth, a registry depth, or a single
+/// compiled member), never by anything the manifest declares.
+///
+/// They are listed as a closed enum so each role's member is named in exactly one
+/// place, and so adding a role does not compile until it states which member it
+/// owns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FixedMemberRole {
+    /// `bind_hidden_revocation` — the committed-index revocation gate.
+    HiddenRevocation,
+    /// `bind_fully_hidden_revocation` — the fully-hidden revocation gate.
+    FullyHiddenRevocation,
+    /// `bind_hidden_issuer_attestations` — the hidden-issuer attestation gate.
+    HiddenIssuer,
+    /// `bind_holder_pok` — the in-circuit holder proof-of-possession gate.
+    HolderPok,
+    /// `bind_holder_set` — the hidden-holder set-membership gate.
+    HolderSet,
+}
+
+impl FixedMemberRole {
+    /// The role's name, for the refusal message.
+    fn name(self) -> &'static str {
+        match self {
+            FixedMemberRole::HiddenRevocation => "hidden_revocation",
+            FixedMemberRole::FullyHiddenRevocation => "fully_hidden_revocation",
+            FixedMemberRole::HiddenIssuer => "hidden_issuer",
+            FixedMemberRole::HolderPok => "holder_pok",
+            FixedMemberRole::HolderSet => "holder_set",
+        }
+    }
+
+    /// Whether `id` is THIS role's own member family. Exhaustive on the role so a
+    /// new role must state its family; the `CircuitId` side is a positive match
+    /// per role, so no id is owned by two roles and no family is admitted by
+    /// falling through a wildcard.
+    fn owns(self, id: &CircuitId) -> bool {
+        match self {
+            FixedMemberRole::HiddenRevocation => matches!(id, CircuitId::RevokeUnset { .. }),
+            FixedMemberRole::FullyHiddenRevocation => {
+                matches!(id, CircuitId::RevokeHiddenRef { .. })
+            }
+            FixedMemberRole::HiddenIssuer => matches!(id, CircuitId::HiddenIssuer { .. }),
+            FixedMemberRole::HolderPok => matches!(id, CircuitId::HolderPok),
+            FixedMemberRole::HolderSet => matches!(id, CircuitId::HolderSet { .. }),
+        }
+    }
+
+    /// Every role, so per-sub-proof resolution can quantify over them in every build.
+    const ALL: [FixedMemberRole; 5] = [
+        FixedMemberRole::HiddenRevocation,
+        FixedMemberRole::FullyHiddenRevocation,
+        FixedMemberRole::HiddenIssuer,
+        FixedMemberRole::HolderPok,
+        FixedMemberRole::HolderSet,
+    ];
+
+    /// The role whose family `id` belongs to, if any — the test a sub-proof's
+    /// declared id is held to, since no auxiliary member may ever be selected for
+    /// one.
+    fn owning(id: &CircuitId) -> Option<FixedMemberRole> {
+        FixedMemberRole::ALL.into_iter().find(|r| r.owns(id))
+    }
+}
+
+/// Select an AUXILIARY role's fixed verification-key member.
+///
+/// The five auxiliary bb gates are not query sub-proofs: each has ONE member,
+/// fixed by the relying party's own policy / registry, and the manifest declares
+/// no circuit id for it at all. Their member selection is therefore
+/// method-INDEPENDENT by construction, and the `(commitment-method × circuit)`
+/// dispatch matrix is deliberately NOT consulted for them — it decides which
+/// members may read a committed graph's leaf shape, and these members read
+/// revocation roots, a key-set root, a holder digest and a holder-set root.
+///
+/// What this function adds is the guard that the role's member stays its own: an
+/// `id` outside the role's family is [`CheckError::MemberNotForFixedRole`] rather
+/// than a key selected for another role's member. On the sound path the callers
+/// construct the role's own family inline, so this never fires; it is the
+/// compiled statement of that invariant.
+///
+/// What keeps the auxiliary families out of the manifest is NOT this function:
+/// `derive_id` re-derives every sub-proof's id from its public inputs and
+/// refuses any disagreement, so an auxiliary id declared by a sub-proof is a
+/// `CheckError::CircuitIdMismatch` at stage 1b — pinned over the whole
+/// (auxiliary id × `ProofInputs` variant) cross product by
+/// `no_sub_proof_variant_can_declare_an_auxiliary_member_id`. The per-sub-proof
+/// selection site refuses it a second time, by name
+/// (`CheckError::AuxiliaryMemberIdInSubProof`).
+fn fixed_member(role: FixedMemberRole, id: CircuitId) -> Result<CircuitId, CheckError> {
+    if role.owns(&id) {
+        Ok(id)
+    } else {
+        Err(CheckError::MemberNotForFixedRole {
+            role: role.name().to_string(),
+            circuit: id.label(),
+        })
+    }
+}
+
+/// Which point in the gate order a per-sub-proof method resolution runs at.
+///
+/// It matters for exactly one case: a HIDDEN-ONLY commitment's entry in the
+/// authenticated map is the method its declared hidden-issuer message SELECTS,
+/// and only `bind_hidden_issuer_attestations` byte-binds a proof to it. So before
+/// that gate the entry is a CANDIDATE rather than an authenticated method.
+///
+/// Deferring is DEFENCE IN DEPTH, not a necessity for the verdict: a hidden proof
+/// that does not bind its declared message is refused by that gate anyway, so a
+/// manifest whose candidate differs from what the proof binds never reaches an
+/// accept either way. What the deferral buys is that no member is ever SELECTED
+/// against a method only a prover's declaration asserts — and the post-pass that
+/// re-runs the resolution afterwards checks the member it names equals the one
+/// the verification key was selected for, rather than assuming it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MethodStage {
+    /// Before `bind_hidden_issuer_attestations`: a hidden-only commitment's
+    /// candidate method is NOT read, and the resolution is deferred.
+    BeforeHiddenIssuer,
+    /// After `bind_hidden_issuer_attestations`: every entry the map carries is
+    /// either clear-attested or has had a proof bb-bound to it.
+    AfterHiddenIssuer,
+}
+
+/// What a sub-proof's bound commitments jointly authenticate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubProofMethod {
+    /// One agreed method, or string-canonical for explicitly all-Unbound attestations.
+    One(sparq_zk::commit::CommitmentMethod),
+    /// At least one bound commitment is hidden-only, so its method is still a
+    /// candidate at this stage.
+    Deferred,
+    /// The sub-proof is bound to NO committed graph at all, so no method can be
+    /// derived for it. Without `dual-leaf`, the declared member is retained.
+    /// Under `dual-leaf`, [`resolve_member_for_sub_proof`] admits it only if its
+    /// member is legal under every ADMISSIBLE method — the methods
+    /// `MethodPolicy::widest_admissible` admits, which is narrower than every
+    /// RECOGNISED method (the `value-only` research dial is recognised and
+    /// admissible under no policy).
+    NoCommitment,
+}
+
+/// The VALIDATED endpoint commitments of every declared
+/// [`crate::manifest::JoinEdge`], grouped by the `JoinEq` sub-proof the edge
+/// covers — built ONCE per manifest in one pass over `join_edges`.
+///
+/// `bound_commitments` needs a join proof's endpoints for every `JoinEq`
+/// sub-proof it is asked about, and its caller asks about every sub-proof in
+/// turn. Resolving them per question re-walked the whole `join_edges` vector and
+/// re-validated each matching edge once per sub-proof; both vectors are
+/// prover-controlled, so that product is a cost a presentation can choose. The
+/// index pays it once.
+///
+/// Only edges that VALIDATE ([`validate_join_edge`]) are recorded, which is what
+/// keeps the entry a validated endpoint rather than a prover-declared one: an
+/// edge that does not validate contributes nothing, and a join proof it was the
+/// only edge for ends up with an EMPTY entry — the orphan case. Without
+/// `dual-leaf`, an orphan retains its declared member; with that feature it
+/// requires a method-independent member. Such a manifest is separately refused
+/// by stage 2g′, which runs over the same edges and fails on the first that does
+/// not validate.
+struct JoinEndpointIndex {
+    /// `join_proof` index -> the validated endpoint commitments of every edge
+    /// naming it, in edge order (`(a, b)` per edge).
+    by_join: std::collections::BTreeMap<usize, Vec<FieldHex>>,
+}
+
+impl JoinEndpointIndex {
+    /// One pass over `manifest.join_edges`, validating each edge exactly once.
+    fn build(manifest: &ProofManifest) -> Self {
+        let mut by_join: std::collections::BTreeMap<usize, Vec<FieldHex>> =
+            std::collections::BTreeMap::new();
+        for (e, edge) in manifest.join_edges.iter().enumerate() {
+            if let Ok(v) = validate_join_edge(manifest, e, edge) {
+                let slot = by_join.entry(edge.join_proof).or_default();
+                slot.push(v.endpoints.0);
+                slot.push(v.endpoints.1);
+            }
+        }
+        Self { by_join }
+    }
+
+    /// The validated endpoints recorded for `proof`, empty when no edge that
+    /// validates names it.
+    fn endpoints_of(&self, proof: usize) -> Vec<FieldHex> {
+        self.by_join.get(&proof).cloned().unwrap_or_default()
+    }
+}
+
+/// The commitments a SUB-PROOF's member is run against — the ones whose
+/// authenticated commitment method decides which members may legally be
+/// dispatched for it.
+///
+/// One case per [`ProofInputs`] variant, with the relation each variant has to a
+/// commitment read off its own public inputs:
+///
+/// - `Scan` / `PathReach` — its OWN `commitments` vector. The member recomputes
+///   every one of those commitments in-circuit, so its leaf-shape assumption
+///   applies to each; all `k` are returned.
+/// - `JoinEq` — the ENDPOINT commitments of every declared
+///   [`crate::manifest::JoinEdge`] whose `join_proof` is that sub-proof, i.e.
+///   `sub_proofs[edge.scan_a].commitments[edge.graph_a]` and
+///   `sub_proofs[edge.scan_b].commitments[edge.graph_b]`, taken from
+///   [`validate_join_edge`]. NOT the join's own public `commit_a`/`commit_b`:
+///   those are prover-declared, and [`bind_join_endpoints`] — which runs in BOTH
+///   stage-1 regimes — is what requires them to byte-equal these endpoints. An
+///   edge whose endpoints do not validate contributes nothing (that manifest was
+///   already refused by stage 2g′; if it had not been, the sub-proof falls to the
+///   ORPHAN rule below, which admits only a method-independent member). A join
+///   proof NO edge covers is likewise an orphan: it has no validated endpoint, so
+///   its method is not derived from a prover-declared commitment. The HIDING
+///   `join_commitment` is a per-presentation value commitment, not a committed
+///   graph, so it is never returned.
+/// - the `Filter*` members — NONE of their own. A FILTER binds to committed data
+///   only through a [`crate::manifest::BindingEdge`], whose `from_proof` names
+///   the scan sub-proof whose row/slot supplies its `operand_enc` and whose
+///   operand equality the pre-filter's stage 2 has already validated. So a
+///   FILTER's bound commitments are the union, over every validated edge with
+///   `to_proof == proof`, of that source scan's commitments — the method it
+///   INHERITS from its source edge.
+///
+/// Returning the union (rather than one commitment) is the fail-closed reading: a
+/// binding edge names a disclosed row/slot, not a committed-graph index, so which
+/// of a `k > 1` scan's graphs supplied the row is not determined here, and the
+/// method must be agreed by every graph that could have.
+///
+/// An EMPTY result is an ORPHAN sub-proof — one bound to no committed graph at
+/// all, so no method can be derived for it. [`resolve_member_for_sub_proof`]
+/// retains its declared member without `dual-leaf`; with that feature it admits
+/// the orphan only where the member is legal under every admissible method.
+fn bound_commitments(
+    manifest: &ProofManifest,
+    proof: usize,
+    joins: &JoinEndpointIndex,
+) -> Vec<FieldHex> {
+    let Some(sp) = manifest.sub_proofs.get(proof) else {
+        return Vec::new();
+    };
+    match &sp.inputs {
+        ProofInputs::Scan { commitments, .. } => return commitments.clone(),
+        #[cfg(feature = "extended-fragment")]
+        ProofInputs::PathReach { commitments, .. } => return commitments.clone(),
+        // The VALIDATED endpoints of every edge that covers this join proof —
+        // never its own prover-declared `commit_a`/`commit_b`. Read from the
+        // index, which validated each edge ONCE for the whole manifest.
+        ProofInputs::JoinEq { .. } => return joins.endpoints_of(proof),
+        // Every remaining variant is a FILTER member, which binds to committed
+        // data only through a binding edge. Listed exhaustively rather than with a
+        // wildcard, so a NEW `ProofInputs` variant has to state its own relation
+        // to a commitment here instead of silently inheriting the FILTER rule.
+        ProofInputs::FilterInt { .. }
+        | ProofInputs::FilterF64 { .. }
+        | ProofInputs::FilterSignedInt { .. }
+        | ProofInputs::FilterDecimal { .. } => {}
+        #[cfg(feature = "dual-leaf")]
+        ProofInputs::FilterValueDl { .. }
+        | ProofInputs::FilterValueDlF64 { .. }
+        | ProofInputs::FilterValueDlDecimal { .. }
+        | ProofInputs::FilterValueDlDateTime { .. }
+        | ProofInputs::FilterValueDlBool { .. } => {}
+    }
+    let mut out: Vec<FieldHex> = Vec::new();
+    for edge in &manifest.binding_edges {
+        if edge.to_proof != proof {
+            continue;
+        }
+        let Some(from) = manifest.sub_proofs.get(edge.from_proof) else {
+            continue;
+        };
+        if let ProofInputs::Scan { commitments, .. } = &from.inputs {
+            out.extend(commitments.iter().cloned());
+        }
+    }
+    out
+}
+
+/// The commitments a manifest covers by a HIDDEN-issuer proof and by NO clear
+/// attestation — the ones whose map entry is still a candidate until
+/// `bind_hidden_issuer_attestations` has run.
+fn hidden_only_commitments(
+    manifest: &ProofManifest,
+    trusted_key_set: &KeySet,
+) -> BTreeSet<String> {
+    // The clear-attested commitment hexes, interned ONCE: the filter below used to
+    // re-walk and re-parse every attestation for each covered commitment, which is
+    // quadratic in a prover-controlled pair of vectors.
+    let clear: BTreeSet<String> = manifest
+        .commitment_attestations
+        .iter()
+        .filter_map(|a| a.commitment.to_field().map(|f| field_to_hex(&f)))
+        .collect();
+    hidden_issuer_covered_commitments(manifest, trusted_key_set)
+        .into_iter()
+        .filter(|hex| !clear.contains(hex))
+        .collect()
+}
+
+/// Fold the authenticated methods of every commitment a sub-proof is bound to
+/// into the ONE method its member must be legal for — fail-closed at every step.
+///
+/// An ORPHAN sub-proof — bound to no committed graph — yields
+/// [`SubProofMethod::NoCommitment`]; [`resolve_member_for_sub_proof`] decides it.
+///
+/// Three refusals raised as [`CheckError::SubProofMethodUnresolved`]:
+/// - a bound commitment that is not a parseable field element;
+/// - two bound commitments that authenticated DIFFERENT methods;
+/// - a bound commitment that authenticated a method beside one that authenticated
+///   NONE. `AuthenticatedMethod::Unbound` is compared as its own value, so a
+///   BOUND neighbour cannot mask an UNBOUND one and an unbound neighbour cannot
+///   mask a bound one. This is deliberately STRICTER than
+///   `scan_pattern_method_inner`, which compares the pattern-constant ENCODER and
+///   therefore lets `Unbound` pass beside `Bound(StringCanonicalV1)`: that is
+///   sound for choosing an encoder (the two encode identically) and is not sound
+///   for choosing a member, because `Unbound` attests no leaf shape at all.
+///
+/// And one as [`CheckError::SubProofCommitmentNotAuthenticated`]: a bound
+/// commitment with NO entry in the map. That is not the same fact as an explicit
+/// `Unbound` entry — it means the attestation gate never saw the commitment —
+/// and it is refused rather than read as "attested no method".
+///
+/// Returns [`SubProofMethod::Deferred`] at [`MethodStage::BeforeHiddenIssuer`]
+/// when any bound commitment is hidden-only, so no candidate method is read as
+/// authenticated before the gate that binds a proof to it.
+fn fold_bound_methods(
+    label: &str,
+    bound: &[FieldHex],
+    methods: &AuthenticatedMethods,
+    hidden_only: &BTreeSet<String>,
+    stage: MethodStage,
+) -> Result<SubProofMethod, CheckError> {
+    let unresolved = |reason: String| CheckError::SubProofMethodUnresolved {
+        proof: label.to_string(),
+        reason,
+    };
+    if bound.is_empty() {
+        return Ok(SubProofMethod::NoCommitment);
+    }
+    let mut seen: Option<AuthenticatedMethod> = None;
+    for c in bound {
+        let Some(c_fr) = c.to_field() else {
+            return Err(unresolved(
+                "a commitment it is bound to is not a parseable field element".to_string(),
+            ));
+        };
+        let key = field_to_hex(&c_fr);
+        if stage == MethodStage::BeforeHiddenIssuer && hidden_only.contains(&key) {
+            return Ok(SubProofMethod::Deferred);
+        }
+        // Every bound commitment must retain the map coverage established by the
+        // attestation gate, including inherited FILTER commitments and validated
+        // JOIN endpoints. An ABSENT entry is distinct from an explicit `Unbound`
+        // entry and is refused by name.
+        let Some(&authenticated) = methods.get(&key) else {
+            return Err(CheckError::SubProofCommitmentNotAuthenticated {
+                proof: label.to_string(),
+                commitment: key,
+            });
+        };
+        match seen {
+            None => seen = Some(authenticated),
+            Some(prev) if prev != authenticated => {
+                return Err(unresolved(format!(
+                    "the commitments it is bound to authenticated different \
+                     commitment methods ({:?} and {:?})",
+                    prev, authenticated
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+    match seen.expect("a non-empty bound set always sets `seen`") {
+        AuthenticatedMethod::Bound(m) => Ok(SubProofMethod::One(m)),
+        AuthenticatedMethod::Unbound => Ok(SubProofMethod::One(
+            sparq_zk::commit::CommitmentMethod::StringCanonicalV1,
+        )),
+    }
+}
+
+/// The member to select when the dispatch matrix has NO method input — a
+/// sub-proof bound to no committed graph.
+///
+/// `id` is admitted only where the matrix's answer does not DEPEND on the method:
+/// it must be legal under every method some [`MethodPolicy`] admits
+/// ([`MethodPolicy::widest_admissible`]), so exactly one method-independent member
+/// exists to select. Stage 2d refuses every other method, so no commitment can
+/// authenticate one and none can change the answer. A member whose legality varies
+/// across the admissible methods has no derivable answer here and is refused.
+///
+/// `what` names the case for the refusal's `reason`. Restates no part of the
+/// dispatch table: the quantification is evaluated THROUGH
+/// `crate::dispatch::resolve_circuit`.
+#[cfg(feature = "dual-leaf")]
+fn method_independent_member(
+    label: &str,
+    id: &CircuitId,
+    what: &str,
+) -> Result<CircuitId, CheckError> {
+    for &method in sparq_zk::commit::CommitmentMethod::recognised() {
+        if !MethodPolicy::widest_admissible().admits_method(method) {
+            continue;
+        }
+        if crate::dispatch::resolve_circuit(method, id).as_ref() != Ok(id) {
+            return Err(CheckError::SubProofMethodUnresolved {
+                proof: label.to_string(),
+                reason: format!(
+                    "{}, so no commitment method can be derived for it, and its \
+                     member is not legal under every admissible method (not under \
+                     {})",
+                    what,
+                    method.scheme_iri()
+                ),
+            });
+        }
+    }
+    Ok(id.clone())
+}
+
+/// Fold the authenticated methods of a sub-proof's bound commitments in every
+/// build, then resolve the member its verification key will be selected for.
+/// Under `dual-leaf`, the ONE agreed method selects through the
+/// `(commitment-method × circuit)` dispatch matrix. Without that feature, the
+/// pre-filter has already refused methods without a pattern encoder, and the
+/// declared member is retained after the fold succeeds.
+///
+/// `Ok(Some(member))` is the member to select the key for — the caller uses THAT
+/// and never the declared id. `Ok(None)` is a deferral (see [`MethodStage`]): the
+/// caller must re-run this at [`MethodStage::AfterHiddenIssuer`] and refuse on the
+/// answer.
+///
+/// `crate::dispatch::resolve_circuit` echoes its id on success, so for every legal
+/// pair the returned member equals the declared one. The caller takes that member
+/// rather than re-using the declared id because that is where the member comes
+/// from in this design; it is NOT a claim that a REWRITING resolver would be
+/// honoured end to end — the deferred pass asserts the resolved member EQUALS the
+/// declared one, so a resolver that rewrote an id would be refused there, and
+/// making rewriting work would mean revisiting both sites.
+///
+/// # Explicitly method-unbound attestations
+/// When every bound commitment authenticated as `AuthenticatedMethod::Unbound`,
+/// resolve as `StringCanonicalV1`, matching the pattern encoder's legacy reading.
+/// This is reachable only under the explicit [`MethodPolicy::admit_unbound`]
+/// downgrade: opaque scan/join members remain legal, while V2 members are refused.
+/// A mixture of bound and unbound attestations is refused by [`fold_bound_methods`];
+/// a commitment with no map entry is refused as
+/// [`CheckError::SubProofCommitmentNotAuthenticated`].
+///
+/// # The rule for an ORPHAN sub-proof
+/// Without `dual-leaf`, an orphan retains its declared member. Under `dual-leaf`,
+/// a sub-proof bound to NO committed graph has no method to resolve against. It
+/// is admitted ONLY where the matrix's answer does not depend on the method: the
+/// member must be legal under every ADMISSIBLE method — those some
+/// [`MethodPolicy`] admits ([`MethodPolicy::widest_admissible`]), since stage 2d
+/// refuses the rest, so no commitment can authenticate them — leaving exactly one
+/// method-independent member to select. A member whose legality varies across
+/// those methods has no derivable answer for an orphan and is refused.
+///
+/// This is why an edge-less FILTER over a string-lane member still verifies: that
+/// member is legal under every admissible method, so no method could have changed
+/// its selection. A value-lane member in the same position is refused, because
+/// its legality does vary. Refusing the whole orphan class instead would remove
+/// acceptances nothing about the commitment method justifies removing — an
+/// edge-less FILTER discharges no query FILTER obligation, and the gates that
+/// care about that are unchanged.
+///
+/// Method-independence is about the MATRIX only, so it does not by itself keep an
+/// AUXILIARY gate's member out of a sub-proof: `CircuitId::HolderPok` is legal
+/// under every admissible method too. That is refused separately, up front, as
+/// [`CheckError::AuxiliaryMemberIdInSubProof`].
+fn resolve_member_for_sub_proof(
+    manifest: &ProofManifest,
+    proof: usize,
+    id: &CircuitId,
+    methods: &AuthenticatedMethods,
+    hidden_only: &BTreeSet<String>,
+    stage: MethodStage,
+    joins: &JoinEndpointIndex,
+) -> Result<Option<CircuitId>, CheckError> {
+    let label = format!("sub_proofs[{}]", proof);
+    // An AUXILIARY gate's member can never be selected for a manifest sub-proof,
+    // whatever its commitments authenticated. `derive_id` already refuses the
+    // pairing, so this is a second barrier rather than the only one; it is here
+    // because the method-independence rule below would otherwise admit such an id
+    // for an orphan sub-proof (an auxiliary member is legal under every
+    // admissible method).
+    if let Some(role) = FixedMemberRole::owning(id) {
+        let _ = role;
+        return Err(CheckError::AuxiliaryMemberIdInSubProof {
+            proof,
+            circuit: id.label(),
+        });
+    }
+    let bound = bound_commitments(manifest, proof, joins);
+    match fold_bound_methods(&label, &bound, methods, hidden_only, stage)? {
+        SubProofMethod::Deferred => Ok(None),
+        // An orphan supplies no method input to the matrix.
+        #[cfg(feature = "dual-leaf")]
+        SubProofMethod::NoCommitment => {
+            method_independent_member(&label, id, "it is bound to no committed graph")
+                .map(Some)
+        }
+        #[cfg(feature = "dual-leaf")]
+        SubProofMethod::One(method) => {
+            let resolved = crate::dispatch::resolve_circuit(method, id).map_err(|_| {
+                let method_iri = if bound.iter().any(|c| {
+                    c.to_field().and_then(|c| methods.get(&field_to_hex(&c)))
+                        == Some(&AuthenticatedMethod::Unbound)
+                }) {
+                    format!("unbound, read as string-canonical ({})", method.scheme_iri())
+                } else {
+                    method.scheme_iri().to_string()
+                };
+                CheckError::MemberNotLegalForMethod {
+                    proof: label.clone(),
+                    method_iri,
+                    circuit: id.label(),
+                }
+            })?;
+            Ok(Some(resolved))
+        }
+        #[cfg(not(feature = "dual-leaf"))]
+        SubProofMethod::NoCommitment | SubProofMethod::One(_) => Ok(Some(id.clone())),
+    }
+}
+
+/// Read the scan cell named by a binding edge, without admitting its consumer.
+/// Active-row checks belong to the caller; legacy stage 2 retains its own rules.
+pub(crate) fn scan_binding_cell(inputs: &ProofInputs, row: usize, slot: usize) -> Option<&FieldHex> {
+    match inputs {
+        ProofInputs::Scan { rows, .. } => rows.get(row).and_then(|r| r.get(slot)),
+        _ => None,
+    }
+}
+
+/// Resolve an obligation source scan through the authenticated-method fold used by dispatch.
+#[cfg(feature = "dual-leaf")]
+pub(crate) fn obligation_scan_method(
+    manifest: &ProofManifest,
+    proof: usize,
+    methods: &AuthenticatedMethods,
+) -> Result<sparq_zk::commit::CommitmentMethod, CheckError> {
+    let joins = JoinEndpointIndex::build(manifest);
+    let sp = &manifest.sub_proofs[proof];
+    if derive_id(&sp.inputs).as_ref() != Some(sp.inputs.circuit_id()) {
+        return Err(CheckError::CircuitIdMismatch { proof, declared: sp.inputs.circuit_id().clone(), derived: derive_id(&sp.inputs) });
+    }
+    let bound = bound_commitments(manifest, proof, &joins);
+    let label = format!("sub_proofs[{proof}]");
+    let stage = MethodStage::AfterHiddenIssuer;
+    let hidden = BTreeSet::new();
+    let method = match fold_bound_methods(&label, &bound, methods, &hidden, stage)? {
+        SubProofMethod::One(method) => method,
+        _ => return Err(CheckError::SubProofMethodUnresolved {
+            proof: label,
+            reason: "a value obligation requires an authenticated source scan".into(),
+        }),
+    };
+    resolve_member_for_sub_proof(
+        manifest, proof, sp.inputs.circuit_id(), methods, &hidden, stage, &joins,
+    )?;
+    Ok(method)
 }
 
 /// Whether a scan sub-proof's bound pattern constancy/encoding matches a query
@@ -4662,7 +6138,22 @@ fn encode_pattern_slot(c: &Option<oxrdf::Term>) -> Option<FieldHex> {
 /// bb-bound `pattern_is_const`/`pattern_const_enc` (audit #10): a scan over
 /// `<hasAge>` cannot answer a query pattern over `<hasSalary>` (constant-swap),
 /// and a variable slot must be a variable on both sides.
-fn scan_matches_pattern(inputs: &ProofInputs, consts: &[Option<oxrdf::Term>; 3]) -> bool {
+/// `method` is the scan's authenticated commitment method, which selects the
+/// encoder the query constants are folded with (sq-j506, see
+/// [`encode_pattern_slot`]). A method with no encoder makes every constant slot
+/// mismatch, so this returns `false` -- fail-closed, and already refused up
+/// front by [`bind_scan_pattern_methods`] on the sound path.
+pub(crate) fn scan_matches_pattern(
+    inputs: &ProofInputs,
+    consts: &[Option<oxrdf::Term>; 3],
+    method: Option<AuthenticatedMethod>,
+) -> bool {
+    // `None` is a scan whose commitments mix pattern-constant encoders: there is
+    // no single encoder to compare under, so it matches NO pattern. Fail-closed,
+    // and already refused up front by `bind_scan_pattern_methods`.
+    let Some(method) = method else {
+        return false;
+    };
     let (is_const, const_enc) = match inputs {
         ProofInputs::Scan { pattern_is_const, pattern_const_enc, .. } => {
             (pattern_is_const, pattern_const_enc)
@@ -4676,8 +6167,8 @@ fn scan_matches_pattern(inputs: &ProofInputs, consts: &[Option<oxrdf::Term>; 3])
         }
         // For a constant slot, the bound encoding must equal the query
         // constant's encoding; for a variable slot both carry the `0x0` filler
-        // (still checked, so a non-`0x0` variable slot mismatches).
-        match encode_pattern_slot(&consts[slot]) {
+        // (still checked by field value, so a nonzero variable slot mismatches).
+        match encode_pattern_slot(&consts[slot], method) {
             Some(enc) if enc == const_enc[slot] => {}
             _ => return false,
         }
@@ -4731,7 +6222,10 @@ fn scan_matches_pattern(inputs: &ProofInputs, consts: &[Option<oxrdf::Term>; 3])
 /// is recorded metadata, nothing more.
 // sq-q9r5e follow-up: explicit pattern→scan mapping, validated but
 // deliberately NOT load-bearing. Research-grade, NOT externally audited (sq-qhy4).
-fn check_pattern_scans(manifest: &ProofManifest) -> Result<(), CheckError> {
+pub(crate) fn check_pattern_scans(
+    manifest: &ProofManifest,
+    methods: &AuthenticatedMethods,
+) -> Result<(), CheckError> {
     if manifest.pattern_scans.is_empty() {
         return Ok(());
     }
@@ -4758,7 +6252,13 @@ fn check_pattern_scans(manifest: &ProofManifest) -> Result<(), CheckError> {
             let answers = manifest
                 .sub_proofs
                 .get(spi)
-                .is_some_and(|sp| scan_matches_pattern(&sp.inputs, &consts[pi]));
+                .is_some_and(|sp| {
+                    scan_matches_pattern(
+                        &sp.inputs,
+                        &consts[pi],
+                        resolved_method(&sp.inputs, methods),
+                    )
+                });
             if !answers {
                 return Err(CheckError::PatternScanMismatch { pattern: pi, proof: spi });
             }
@@ -4778,47 +6278,22 @@ fn check_pattern_scans(manifest: &ProofManifest) -> Result<(), CheckError> {
     Ok(())
 }
 
-/// Stage 2b/2c: bind every query BGP pattern's constants to a scan sub-proof
-/// (audit #10) and every query FILTER to a slot-bound, true-verdict
-/// `filter_int` sub-proof reached via a binding edge (audit #5/#6/#7).
+/// Bind query patterns and typed FILTER conjuncts to their answering scans.
 ///
-/// FILTER var→slot mapping: a query FILTER `?v op c` is satisfied iff there is
-/// a binding edge `(from_proof=scan, from_row, from_slot, to_proof=filter)`
-/// such that (1) the scan answers the query pattern in which `?v` binds (its
-/// constants match, `scan_matches_pattern`); (2) `from_slot` is exactly the
-/// slot `?v` occupies in that pattern (audit #6 — closes "point the operand at
-/// the salary slot for an age filter"); (3) the filter's bound `(op, bound)`
-/// EQUAL the query's `(op, c)` (audit #5 — closes the 17-vs-`>=18`
-/// comparison-substitution); and (4) the filter's `expected == true` (audit
-/// #5/#6 — the verdict gates row inclusion; an `expected==false` row may not be
-/// presented as passing).
-///
-/// # EVERY slot, not the first (sq-q9r5e / audit L-1)
-/// A scan is matched to a query pattern by constant MEMBERSHIP, so ONE scan can
-/// answer SEVERAL patterns — and those patterns may place the filtered variable
-/// at DIFFERENT slots. The obligation is therefore per `(scan, row, slot)` over
-/// the FULL set of slots `?v` occupies across the patterns that scan answers,
-/// not the first such slot. Gating only the first accepted a manifest whose
-/// other disclosed ?v column was never proven against the FILTER (confirmed
-/// reachable; witness `filter_reject_ungated_second_slot_within_scan`).
-///
-/// This is deliberately FAIL-CLOSED on the pattern→scan ambiguity: where two
-/// patterns share a constant layout the verifier cannot tell which one a given
-/// scan was meant to answer, so it demands the FILTER be discharged for every
-/// slot that scan could be read at. A manifest that cannot supply those proofs
-/// is REJECTED rather than accepted on the strength of one of them. A prover's
-/// `manifest.pattern_scans` declaration does NOT relax this — see
-/// [`check_pattern_scans`] for why narrowing needs a verified result witness the
-/// flat manifest cannot yet express.
-///
-/// A FILTER with no such edge ⇒ REJECT (audit #10 FILTER-add / a `filter_int`
-/// over the wrong operand). Stage 2 already enforced the edge's scanned-slot
-/// encoding equals the filter `operand_enc` (so #7 operand substitution is
-/// closed by that equality over the now-bb-bound values + this slot check).
-fn bind_query_correctness(manifest: &ProofManifest) -> Result<(), CheckError> {
+/// Each conjunct, matching scan, active row and variable slot needs coverage:
+/// either a `filter_int` on an unindexed edge with the canonical integer view,
+/// or exactly one indexed V2 value edge checked by the shared obligation
+/// predicate. Value and string coverage cannot both claim the same obligation.
+/// Every value edge must answer a real obligation and every value proof needs
+/// an edge. Constant membership determines all answering slots; declared
+/// `pattern_scans` cannot narrow them.
+fn bind_query_correctness(
+    manifest: &ProofManifest,
+    methods: &AuthenticatedMethods,
+) -> Result<(), CheckError> {
     let patterns = fragment_patterns(&manifest.query)?;
     let consts = fragment_pattern_consts(&patterns);
-    let filters = fragment_filters(&manifest.query)?;
+    let filters = fragment_typed_filters(&manifest.query)?;
     let var_slots = variable_slots(&patterns);
 
     // (2b) every query BGP pattern's constants are bound by SOME scan sub-proof.
@@ -4826,7 +6301,7 @@ fn bind_query_correctness(manifest: &ProofManifest) -> Result<(), CheckError> {
         let bound = manifest
             .sub_proofs
             .iter()
-            .any(|sp| scan_matches_pattern(&sp.inputs, c));
+            .any(|sp| scan_matches_pattern(&sp.inputs, c, resolved_method(&sp.inputs, methods)));
         if !bound {
             return Err(CheckError::UnboundPattern { pattern: pi });
         }
@@ -4837,9 +6312,30 @@ fn bind_query_correctness(manifest: &ProofManifest) -> Result<(), CheckError> {
     // Per-row gating is the load-bearing part of #5/#6: the disclosed result is
     // the scans' rows, so a FILTER row whose verdict is false must be EXCLUDED —
     // i.e. every active row of a filtered pattern must carry a true-verdict
-    // filter_int sub-proof over that row's operand slot. A single missing/false
-    // row makes the FILTER unproven for the disclosed set => REJECT.
-    for QueryFilter { variable, op, bound } in &filters {
+    // FILTER sub-proof over that row's operand slot. A single missing/false row
+    // makes the FILTER unproven for the disclosed set => REJECT.
+    #[cfg(feature = "dual-leaf")]
+    let mut used_value_edges = BTreeSet::new();
+    for (e, edge) in manifest.binding_edges.iter().enumerate() {
+        if edge.filter.is_some_and(|i| i >= filters.len()) {
+            return Err(CheckError::EdgeFilterIndexOutOfRange { edge: e });
+        }
+    }
+    #[cfg(feature = "dual-leaf")]
+    for (proof, sp) in manifest.sub_proofs.iter().enumerate() {
+        if crate::dispatch::value_lane_fields(&sp.inputs).is_some()
+            && !manifest.binding_edges.iter().any(|e| e.to_proof == proof)
+        {
+            return Err(CheckError::ValueObligation(
+                crate::value_obligation::ObligationError::OrphanValueProof { proof },
+            ));
+        }
+    }
+    for (filter, typed) in filters.iter().enumerate() {
+        let variable = &typed.variable;
+        let integer = query_filter_u64(typed);
+        // Only value-lane builds consume the conjunct index below.
+        let _ = filter;
         // The (pattern, slot) positions ?variable binds to. A FILTER over a
         // variable that never binds to a scanned column is unmappable.
         let positions: Vec<(usize, usize)> = var_slots
@@ -4891,7 +6387,15 @@ fn bind_query_correctness(manifest: &ProofManifest) -> Result<(), CheckError> {
             let slots: BTreeSet<usize> = positions
                 .iter()
                 .filter(|(pi, _)| {
-                    consts.get(*pi).is_some_and(|c| scan_matches_pattern(&sp.inputs, c))
+                    consts
+                        .get(*pi)
+                        .is_some_and(|c| {
+                            scan_matches_pattern(
+                                &sp.inputs,
+                                c,
+                                resolved_method(&sp.inputs, methods),
+                            )
+                        })
                 })
                 .map(|(_, si)| *si)
                 .collect();
@@ -4899,16 +6403,40 @@ fn bind_query_correctness(manifest: &ProofManifest) -> Result<(), CheckError> {
                 continue;
             }
             any_scan_answered = true;
-            // Every ACTIVE disclosed row must have a true-verdict filter_int
-            // edge at EACH such slot with matching (op, bound).
+            // Every active row and slot needs matching true FILTER coverage.
             for row in 0..row_count.min(rows.len()) {
                 for &slot in &slots {
-                    let gated = manifest.binding_edges.iter().any(|edge| {
-                        edge.from_proof == spi
-                            && edge.from_row == row
-                            && edge.from_slot == slot
-                            && filter_edge_true(manifest, edge.to_proof, *op, *bound)
+                    let string_gated = integer.as_ref().is_some_and(|f| {
+                        manifest.binding_edges.iter().any(|edge| {
+                            edge.filter.is_none() && edge.from_proof == spi
+                                && edge.from_row == row && edge.from_slot == slot
+                                && filter_edge_true(manifest, edge.to_proof, f.op, f.bound)
+                        })
                     });
+                    #[allow(unused_mut)]
+                    let mut gated = string_gated;
+                    #[cfg(feature = "dual-leaf")]
+                    {
+                        let obligation = crate::value_obligation::ValueObligation {
+                            filter, source_proof: spi, row, slot, var: variable.clone(),
+                        };
+                        let mut value_gated = false;
+                        for (e, edge) in manifest.binding_edges.iter().enumerate().filter(|(_, edge)| {
+                            edge.filter == Some(filter) && edge.from_proof == spi
+                                && edge.from_row == row && edge.from_slot == slot
+                        }) {
+                            crate::value_obligation::check_value_edge(manifest, methods, &obligation, typed, edge)
+                                .map_err(CheckError::ValueObligation)?;
+                            if value_gated || string_gated {
+                                return Err(CheckError::ValueObligation(
+                                    crate::value_obligation::ObligationError::DischargedTwice { obligation },
+                                ));
+                            }
+                            value_gated = true;
+                            used_value_edges.insert(e);
+                        }
+                        gated |= value_gated;
+                    }
                     if !gated {
                         return Err(CheckError::UnboundFilter { variable: variable.clone() });
                     }
@@ -4922,6 +6450,13 @@ fn bind_query_correctness(manifest: &ProofManifest) -> Result<(), CheckError> {
             return Err(CheckError::UnboundFilter { variable: variable.clone() });
         }
     }
+    #[cfg(feature = "dual-leaf")]
+    for (e, edge) in manifest.binding_edges.iter().enumerate() {
+        if edge.filter.is_some() && !used_value_edges.contains(&e) {
+            return Err(CheckError::ValueObligation(crate::value_obligation::ObligationError::EdgeMismatch));
+        }
+    }
+
     Ok(())
 }
 
@@ -4979,7 +6514,10 @@ fn bind_query_correctness(manifest: &ProofManifest) -> Result<(), CheckError> {
 /// there by construction.
 // #5240: within-pattern slot equality. Research-grade, NOT externally
 // audited (sq-qhy4).
-fn bind_repeated_pattern_slots(manifest: &ProofManifest) -> Result<(), CheckError> {
+fn bind_repeated_pattern_slots(
+    manifest: &ProofManifest,
+    methods: &AuthenticatedMethods,
+) -> Result<(), CheckError> {
     let patterns = fragment_patterns(&manifest.query)?;
     let consts = fragment_pattern_consts(&patterns);
     let var_slots = variable_slots(&patterns);
@@ -5009,7 +6547,7 @@ fn bind_repeated_pattern_slots(manifest: &ProofManifest) -> Result<(), CheckErro
                 ProofInputs::Scan { rows, row_count, .. } => (rows, *row_count as usize),
                 _ => continue,
             };
-            if !scan_matches_pattern(&sp.inputs, c) {
+            if !scan_matches_pattern(&sp.inputs, c, resolved_method(&sp.inputs, methods)) {
                 continue;
             }
             let active = row_count.min(rows.len());
@@ -5026,6 +6564,162 @@ fn bind_repeated_pattern_slots(manifest: &ProofManifest) -> Result<(), CheckErro
                     }
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// What a declared [`crate::manifest::JoinEdge`] resolves to once its endpoints have been
+/// validated — the output of [`validate_join_edge`].
+struct ValidatedJoinEdge {
+    /// The ENDPOINT scans' committed-graph commitments:
+    /// `sub_proofs[edge.scan_a].commitments[edge.graph_a]` and
+    /// `sub_proofs[edge.scan_b].commitments[edge.graph_b]`.
+    ///
+    /// The join proof's PUBLIC `commit_a`/`commit_b` were required to byte-equal
+    /// these, so a consumer that resolves anything from the join's endpoints reads
+    /// these rather than the prover-declared public inputs.
+    ///
+    /// `JoinEndpointIndex` records these for `bound_commitments`, so method
+    /// folding reads validated endpoints in every build.
+    endpoints: (FieldHex, FieldHex),
+    /// The join proof's hiding `join_commitment` (a per-presentation value
+    /// commitment, NOT a committed graph).
+    join_commitment: FieldHex,
+    /// The join proof's public slots, for the query-dependent slot binding.
+    slot_a: u32,
+    slot_b: u32,
+}
+
+/// Resolve and validate ONE declared [`crate::manifest::JoinEdge`] endpoint pair — the
+/// QUERY-INDEPENDENT half of [`bind_joins`], factored out so it has a single
+/// implementation and can run in BOTH stage-1 regimes (see
+/// [`bind_join_endpoints`]).
+///
+/// It enforces, for edge index `e`:
+/// - the three referenced sub-proofs exist ([`CheckError::JoinDanglingEdge`]);
+/// - `scan_a`/`scan_b` are `Scan` sub-proofs and `join_proof` is a `JoinEq` one
+///   ([`CheckError::JoinEdgeKindMismatch`]);
+/// - `graph_a`/`graph_b` index inside those scans' `commitments`
+///   ([`CheckError::JoinDanglingEdge`]);
+/// - **commitment-matching (anti-A2, design §2.3/§4.2):** the join proof's public
+///   `commit_a`/`commit_b` byte-equal those two scan commitments
+///   ([`CheckError::JoinCommitmentMismatch`]). The comparison is over canonical
+///   big-endian field bytes, so `0x`-padding/case spellings do not spuriously
+///   diverge, and a malformed hex on either side fails closed (the audit-#1
+///   reconstruction also rejects it as `MalformedField` in the bb stage).
+///
+/// It reads NOTHING from the query text, which is why it is mode-independent.
+/// The slot binding (§4.4) and the N-way chain check DO re-derive the query's
+/// patterns and stay in [`bind_joins`].
+fn validate_join_edge(
+    manifest: &ProofManifest,
+    e: usize,
+    edge: &crate::manifest::JoinEdge,
+) -> Result<ValidatedJoinEdge, CheckError> {
+    // Resolve the three referenced sub-proofs (dangling => reject).
+    let scan_a = manifest
+        .sub_proofs
+        .get(edge.scan_a)
+        .ok_or(CheckError::JoinDanglingEdge { edge: e })?;
+    let scan_b = manifest
+        .sub_proofs
+        .get(edge.scan_b)
+        .ok_or(CheckError::JoinDanglingEdge { edge: e })?;
+    let join = manifest
+        .sub_proofs
+        .get(edge.join_proof)
+        .ok_or(CheckError::JoinDanglingEdge { edge: e })?;
+
+    // Kinds: scan_a/scan_b must be scans; join_proof must be a join_eq.
+    let commit_a_scan = match &scan_a.inputs {
+        ProofInputs::Scan { commitments, .. } => commitments
+            .get(edge.graph_a)
+            .ok_or(CheckError::JoinDanglingEdge { edge: e })?,
+        _ => return Err(CheckError::JoinEdgeKindMismatch { edge: e }),
+    };
+    let commit_b_scan = match &scan_b.inputs {
+        ProofInputs::Scan { commitments, .. } => commitments
+            .get(edge.graph_b)
+            .ok_or(CheckError::JoinDanglingEdge { edge: e })?,
+        _ => return Err(CheckError::JoinEdgeKindMismatch { edge: e }),
+    };
+    let (commit_a_join, commit_b_join, join_commitment, slot_a, slot_b) = match &join.inputs {
+        ProofInputs::JoinEq { commit_a, commit_b, join_commitment, slot_a, slot_b, .. } => {
+            // join_eq_v2dl_na16_nb16/src/main.nr uses this declaration order:
+            // challenge, commit_a, commit_b, join_commitment, slot_a, slot_b.
+            (commit_a, commit_b, join_commitment, *slot_a, *slot_b)
+        }
+        _ => return Err(CheckError::JoinEdgeKindMismatch { edge: e }),
+    };
+
+    if !field_hex_eq(commit_a_join, commit_a_scan) || !field_hex_eq(commit_b_join, commit_b_scan) {
+        return Err(CheckError::JoinCommitmentMismatch { edge: e });
+    }
+
+    Ok(ValidatedJoinEdge {
+        endpoints: (commit_a_scan.clone(), commit_b_scan.clone()),
+        join_commitment: join_commitment.clone(),
+        slot_a,
+        slot_b,
+    })
+}
+
+/// Stage 2g′: run [`validate_join_edge`] over every declared [`crate::manifest::JoinEdge`], in
+/// BOTH stage-1 regimes.
+///
+/// [`bind_joins`] as a whole re-derives the query's patterns for its slot binding,
+/// so the extended-fragment regime defers it (sq-1zf94). Its endpoint half needs
+/// no query text, and deferring it too left a declared hidden `JoinEdge` in that
+/// regime with its join proof's public `commit_a`/`commit_b` never equated to the
+/// endpoint scans' commitments — a prover-declared linkage. Running the endpoint
+/// half unconditionally closes that: in either regime a `JoinEdge` whose join
+/// proof names commitments other than its endpoint scans' is refused by name
+/// before any key is selected.
+///
+/// It is also what makes the join arm of [`bound_commitments`] read VALIDATED
+/// endpoints: that arm returns the endpoint scans' commitments, which this gate
+/// has already required the join's public inputs to byte-equal.
+///
+/// It also requires every `JoinEq` sub-proof to be NAMED by one of those edges
+/// ([`CheckError::JoinProofNotBoundToAnEdge`]). Without that, a join proof outside
+/// the edge set kept prover-chosen `commit_a`/`commit_b` that no gate ever looked
+/// at — the gate returned early on an empty `join_edges` vector — so it could
+/// prove an equality between two commitments of the prover's own making and ride
+/// along in an otherwise honest presentation. It discharges no query obligation,
+/// so refusing it removes no acceptance anything else justified.
+///
+/// In the extended regime this additionally refuses — fail-closed, by the
+/// pre-existing [`CheckError::JoinEdgeKindMismatch`] — a hidden join whose
+/// endpoint is a bounded-path (`PathReach`) sub-proof rather than a `Scan`. A
+/// scan↔path hidden join has no endpoint commitment this rule can resolve, so it
+/// is refused rather than admitted unvalidated.
+fn bind_join_endpoints(manifest: &ProofManifest) -> Result<(), CheckError> {
+    // EVERY declared edge is validated — not only the first, and not short-cut
+    // once one has validated. The covered join-proof indices are collected in this
+    // SAME pass, so the coverage rule below is a set lookup per sub-proof rather
+    // than a re-walk of `join_edges` for each one (both vectors are
+    // prover-controlled, so the product of their lengths is not a cost to pay).
+    let mut covered: BTreeSet<usize> = BTreeSet::new();
+    for (e, edge) in manifest.join_edges.iter().enumerate() {
+        validate_join_edge(manifest, e, edge)?;
+        covered.insert(edge.join_proof);
+    }
+    // And every `JoinEq` sub-proof must be NAMED by one of those edges. An edge is
+    // the only thing that ties a join proof's prover-chosen `commit_a`/`commit_b`
+    // to commitments an issuer attested; a join proof no edge names proves an
+    // equality between two commitments of the prover's choosing, discharges no
+    // query obligation, and used to ride along in the manifest unexamined — the
+    // gate above returned early on an empty `join_edges` vector and inspected
+    // nothing else. Refused fail-closed, in BOTH stage-1 regimes and in every
+    // feature state. The loop runs over EVERY sub-proof index, including 0, and is
+    // reached whether or not any edge was declared.
+    for (i, sp) in manifest.sub_proofs.iter().enumerate() {
+        if !matches!(sp.inputs, ProofInputs::JoinEq { .. }) {
+            continue;
+        }
+        if !covered.contains(&i) {
+            return Err(CheckError::JoinProofNotBoundToAnEdge { proof: i });
         }
     }
     Ok(())
@@ -5085,6 +6779,15 @@ fn bind_repeated_pattern_slots(manifest: &ProofManifest) -> Result<(), CheckErro
 ///    against whichever scan the edge names, neither spuriously rejected nor bound
 ///    to the wrong scan via `sub_proofs` ordering. sq-sfsi multi-scan.
 ///
+/// # Which half runs in which stage-1 regime
+/// Properties 1 (endpoint resolution + commitment-matching) and 3 (the slot
+/// binding) have different inputs: 1 reads only the manifest, 3 re-derives the
+/// query's patterns. So 1 is factored into [`validate_join_edge`] and run by
+/// [`bind_join_endpoints`] in BOTH regimes, while this function — 3 plus the
+/// N-way chain check — stays FLAT-only (the extended regime's per-branch term
+/// binding is sq-1zf94). This function re-runs 1 through the same helper, so the
+/// rule has one implementation.
+///
 /// # Scope / honesty boundary (the disclosed-vs-hidden distinction — load-bearing)
 /// `bind_joins` rigorously validates every DECLARED hidden `JoinEdge`. It does NOT
 /// *demand* a hidden join for every query cross-scan shared variable: a
@@ -5136,7 +6839,10 @@ fn bind_repeated_pattern_slots(manifest: &ProofManifest) -> Result<(), CheckErro
 /// on [`ProofManifest::revocation`].
 // sq-sfsi: bind_joins gate (commitment-matching + query slot binding).
 // sq-cuvmj: + the scalar-revocation cross-credential scope constraint.
-fn bind_joins(manifest: &ProofManifest) -> Result<(), CheckError> {
+fn bind_joins(
+    manifest: &ProofManifest,
+    methods: &AuthenticatedMethods,
+) -> Result<(), CheckError> {
     if manifest.join_edges.is_empty() {
         // No hidden joins declared: nothing for this gate to validate. A query
         // cross-scan shared variable WITHOUT a hidden JoinEdge is discharged by the
@@ -5167,7 +6873,9 @@ fn bind_joins(manifest: &ProofManifest) -> Result<(), CheckError> {
         consts
             .get(pi)
             .zip(manifest.sub_proofs.get(scan_idx))
-            .is_some_and(|(c, sp)| scan_matches_pattern(&sp.inputs, c))
+            .is_some_and(|(c, sp)| {
+                scan_matches_pattern(&sp.inputs, c, resolved_method(&sp.inputs, methods))
+            })
     };
 
     // For the N-way chain check (design §2.4): record, per edge that passes the
@@ -5179,49 +6887,12 @@ fn bind_joins(manifest: &ProofManifest) -> Result<(), CheckError> {
 
     // --- (1)+(3a): per-edge commitment-matching + slot binding. ---
     for (e, edge) in manifest.join_edges.iter().enumerate() {
-        // Resolve the three referenced sub-proofs (dangling => reject).
-        let scan_a = manifest
-            .sub_proofs
-            .get(edge.scan_a)
-            .ok_or(CheckError::JoinDanglingEdge { edge: e })?;
-        let scan_b = manifest
-            .sub_proofs
-            .get(edge.scan_b)
-            .ok_or(CheckError::JoinDanglingEdge { edge: e })?;
-        let join = manifest
-            .sub_proofs
-            .get(edge.join_proof)
-            .ok_or(CheckError::JoinDanglingEdge { edge: e })?;
-
-        // Kinds: scan_a/scan_b must be scans; join_proof must be a join_eq.
-        let commit_a_scan = match &scan_a.inputs {
-            ProofInputs::Scan { commitments, .. } => commitments
-                .get(edge.graph_a)
-                .ok_or(CheckError::JoinDanglingEdge { edge: e })?,
-            _ => return Err(CheckError::JoinEdgeKindMismatch { edge: e }),
-        };
-        let commit_b_scan = match &scan_b.inputs {
-            ProofInputs::Scan { commitments, .. } => commitments
-                .get(edge.graph_b)
-                .ok_or(CheckError::JoinDanglingEdge { edge: e })?,
-            _ => return Err(CheckError::JoinEdgeKindMismatch { edge: e }),
-        };
-        let (commit_a_join, commit_b_join, join_commitment, slot_a, slot_b) = match &join.inputs {
-            ProofInputs::JoinEq { commit_a, commit_b, join_commitment, slot_a, slot_b, .. } => {
-                (commit_a, commit_b, join_commitment, *slot_a, *slot_b)
-            }
-            _ => return Err(CheckError::JoinEdgeKindMismatch { edge: e }),
-        };
-
-        // (1) Commitment-matching (anti-A2). Compare on the canonical big-endian
-        // field bytes (so spelling/padding differences do not spuriously diverge);
-        // a malformed commitment hex on EITHER side fails closed (the audit-#1
-        // reconstruction also rejects it as MalformedField in the bb stage).
-        if !field_hex_eq(commit_a_join, commit_a_scan)
-            || !field_hex_eq(commit_b_join, commit_b_scan)
-        {
-            return Err(CheckError::JoinCommitmentMismatch { edge: e });
-        }
+        // (1) Endpoint resolution + commitment-matching (anti-A2). Shared with
+        // `bind_join_endpoints`, which runs this half in BOTH stage-1 regimes, so
+        // the rule has one implementation and re-running it here is idempotent.
+        let validated = validate_join_edge(manifest, e, edge)?;
+        let ValidatedJoinEdge { join_commitment, slot_a, slot_b, .. } = validated;
+        let join_commitment = &join_commitment;
 
         // (3a) Slot binding (§4.4). The edge's two scans answer two query
         // patterns; the shared join variable must occupy slot_a in pattern A and
@@ -5337,7 +7008,10 @@ fn field_hex_eq(a: &FieldHex, b: &FieldHex) -> bool {
 /// stage. A pattern legitimately answered by MORE THAN ONE scan (multi-scan) unions
 /// every matching scan's identity (widening = safe), mirroring the
 /// `scan_matches_pattern` membership test `bind_attributions`/`bind_joins` use.
-fn global_attributions(manifest: &ProofManifest) -> Vec<BTreeSet<usize>> {
+fn global_attributions(
+    manifest: &ProofManifest,
+    methods: &AuthenticatedMethods,
+) -> Vec<BTreeSet<usize>> {
     // The query's per-pattern constant slots identify which scan answers each
     // pattern (the same mapping `bind_attributions` uses). A parse failure leaves
     // `consts` empty; every local index then falls through to a fresh unique id and
@@ -5384,7 +7058,7 @@ fn global_attributions(manifest: &ProofManifest) -> Vec<BTreeSet<usize>> {
                 .enumerate()
                 .filter(|(_, sp)| {
                     matches!(sp.inputs, ProofInputs::Scan { .. })
-                        && scan_matches_pattern(&sp.inputs, c)
+                        && scan_matches_pattern(&sp.inputs, c, resolved_method(&sp.inputs, methods))
                 })
                 .map(|(idx, _)| idx)
                 .collect()
@@ -5457,7 +7131,10 @@ fn global_attributions(manifest: &ProofManifest) -> Vec<BTreeSet<usize>> {
 /// structure-only verify already rejects the forge and the full verify rejects it
 /// twice (structurally + cryptographically).
 // audit #8.
-fn bind_attributions(manifest: &ProofManifest) -> Result<(), CheckError> {
+fn bind_attributions(
+    manifest: &ProofManifest,
+    methods: &AuthenticatedMethods,
+) -> Result<(), CheckError> {
     let patterns = fragment_patterns(&manifest.query)?;
     let consts = fragment_pattern_consts(&patterns);
 
@@ -5475,7 +7152,7 @@ fn bind_attributions(manifest: &ProofManifest) -> Result<(), CheckError> {
             let ProofInputs::Scan { attribution, .. } = &sp.inputs else {
                 continue;
             };
-            if !scan_matches_pattern(&sp.inputs, c) {
+            if !scan_matches_pattern(&sp.inputs, c, resolved_method(&sp.inputs, methods)) {
                 continue;
             }
             matched_a_scan = true;
@@ -5859,21 +7536,23 @@ fn verify_holder_attestation_signature(
         });
     };
 
-    let message =
-        commitment_message_with_holder(&commitment_fr, &salt_fr, &status_ref, &holder_digest);
-    let ok = SignatureScheme::from_cryptosuite_iri(&att.cryptosuite).is_some()
-        && match (
-            public_key_from_hex(&att.issuer_public_key),
-            signature_from_hex(&att.signature),
-        ) {
-            (Some(pk), Some(sig)) => sig_verify(&pk, &message, &sig),
-            _ => false,
-        };
-    if !ok {
-        return Err(CheckError::InvalidIssuerSignature {
-            commitment: commitment_hex,
-        });
-    }
+    // The same candidate set `bind_issuer_attestations` uses, through the same
+    // shared helper, so the holder tier cannot reach a different verdict about
+    // the same attestation's method. A holder-bound attestation's candidates are
+    // the `ZKSIG_M4` message of each recognised method plus the method-UNBOUND
+    // `ZKSIG_C4` one — the latter being exactly the message this check used
+    // before, so an existing holder-bound credential is unaffected.
+    authenticate_attestation_method(
+        att,
+        &CommitmentMessageInputs {
+            commitment: &commitment_fr,
+            salt: &salt_fr,
+            status_ref: &status_ref,
+            holder_digest: Some(&holder_digest),
+        },
+        &trusted_key_set.method_policy(),
+        &commitment_hex,
+    )?;
     Ok(())
 }
 
@@ -5980,9 +7659,9 @@ fn bind_entailment(
         if let ProofInputs::Scan { rows, row_count, .. } = &sp.inputs {
             for row in rows.iter().take(*row_count as usize) {
                 disclosed.insert([
-                    normalize_hex(&row[0].0),
-                    normalize_hex(&row[1].0),
-                    normalize_hex(&row[2].0),
+                    row[0].canonical(),
+                    row[1].canonical(),
+                    row[2].canonical(),
                 ]);
             }
         }
@@ -6037,9 +7716,9 @@ fn bind_entailment(
         // 4b. Every antecedent grounded (disclosed base OR an earlier derived).
         for (ai, ant) in step.antecedents.iter().enumerate() {
             let key = [
-                normalize_hex(&ant[0].0),
-                normalize_hex(&ant[1].0),
-                normalize_hex(&ant[2].0),
+                ant[0].canonical(),
+                ant[1].canonical(),
+                ant[2].canonical(),
             ];
             if !disclosed.contains(&key) && !derived_so_far.contains(&key) {
                 return Err(CheckError::UngroundedDerivationAntecedent {
@@ -6050,9 +7729,9 @@ fn bind_entailment(
         }
         // This step's derived triple is now available to ground later steps.
         derived_so_far.insert([
-            normalize_hex(&step.derived[0].0),
-            normalize_hex(&step.derived[1].0),
-            normalize_hex(&step.derived[2].0),
+            step.derived[0].canonical(),
+            step.derived[1].canonical(),
+            step.derived[2].canonical(),
         ]);
     }
     Ok(())
@@ -6170,7 +7849,7 @@ fn verify_manifest_impl(
     seen: &dyn SeenNonces,
     skip_query_binding: bool,
 ) -> Result<(), CheckError> {
-    prefilter_manifest_structure_impl(
+    let prefiltered = prefilter_manifest_structure_impl(
         manifest,
         trusted_key_set,
         revocation_policy,
@@ -6254,6 +7933,29 @@ fn verify_manifest_impl(
         &challenge,
     )?;
 
+    // The commitments covered by a hidden-issuer proof and by NO clear attestation
+    // — the ones whose authenticated-method entry is still a CANDIDATE until
+    // `bind_hidden_issuer_attestations` has bound a proof to it. Sub-proofs bound
+    // to one of these defer their member resolution to after that gate.
+    let hidden_only = hidden_only_commitments(manifest, trusted_key_set);
+    // The validated join endpoints, resolved ONCE for the whole manifest rather
+    // than per sub-proof asked about (see `JoinEndpointIndex`).
+    let join_endpoints = JoinEndpointIndex::build(manifest);
+    let mut deferred_members: Vec<usize> = Vec::new();
+
+    // Resolve every structural pairing before examining detached proof bytes.
+    // Hidden-only methods still defer until their issuer proof authenticates them.
+    let resolved_members: Vec<Option<CircuitId>> = manifest.sub_proofs.iter().enumerate()
+        .map(|(i, sp)| {
+            let resolved = resolve_member_for_sub_proof(
+                manifest, i, sp.inputs.circuit_id(), &prefiltered.methods,
+                &hidden_only, MethodStage::BeforeHiddenIssuer, &join_endpoints,
+            )?;
+            if resolved.is_none() { deferred_members.push(i); }
+            Ok(resolved)
+        })
+        .collect::<Result<_, CheckError>>()?;
+
     for (i, sp) in manifest.sub_proofs.iter().enumerate() {
         if sp.proof_hex.is_empty() {
             return Err(CheckError::MissingProof { proof: i });
@@ -6275,12 +7977,9 @@ fn verify_manifest_impl(
             return Err(CheckError::PublicInputMismatch { proof: i });
         }
 
-        // (b) Recompute the canonical vk verifier-side from the member named by
-        // the re-derived circuit id — NEVER the prover's art.vk (audit #2).
-        // derive_id already passed in stage 1b, so the declared id is sound to
-        // select the member by; recompute against it (full CircuitId pins the
-        // n/d/r bucket, subsuming audit #11).
+        // Select only the structurally resolved member's canonical VK.
         let id = sp.inputs.circuit_id();
+        let id = resolved_members[i].as_ref().unwrap_or(id);
         let sub_work = work_dir.join(format!("sub{i}"));
         let canonical_vk = prover
             .canonical_vk(id, &sub_work.join("vk"))
@@ -6333,7 +8032,52 @@ fn verify_manifest_impl(
     // UNCHANGED and still runs; this is the additive privacy upgrade that lets the
     // holder NOT disclose WHICH issuer signed. The challenge fed here is the
     // verifier's nonce (audit #4), identical to the sub-proof loop's binding.
-    bind_hidden_issuer_attestations(manifest, trusted_key_set, prover, work_dir, &challenge)?;
+    bind_hidden_issuer_attestations(
+        manifest,
+        trusted_key_set,
+        prover,
+        work_dir,
+        &challenge,
+        &prefiltered.methods,
+    )?;
+
+    // --- The DEFERRED member resolutions (see `MethodStage`). ---
+    // Every sub-proof bound to a hidden-only commitment deferred its member
+    // resolution out of the loop above, because that commitment's map entry was
+    // still a CANDIDATE there. The gate that byte-binds a proof to it has now run,
+    // so re-run the resolution at `AfterHiddenIssuer` and refuse on the answer. A
+    // deferral is never an acceptance: a sub-proof is accepted only once this pass
+    // has resolved its member, and this pass cannot defer (only
+    // `BeforeHiddenIssuer` can).
+    for i in deferred_members {
+        let Some(sp) = manifest.sub_proofs.get(i) else {
+            continue;
+        };
+        let resolved = resolve_member_for_sub_proof(
+            manifest,
+            i,
+            sp.inputs.circuit_id(),
+            &prefiltered.methods,
+            &hidden_only,
+            MethodStage::AfterHiddenIssuer,
+            &join_endpoints,
+        )?;
+        // The key for this sub-proof was selected in the loop above, for its
+        // declared member. `resolve_circuit` echoes a legal pair, so a successful
+        // resolution here names that same member and the key already used was the
+        // resolved one. That equality is what makes deferring sound, so it is
+        // CHECKED rather than assumed: a resolution that named a different member
+        // is refused, not accepted on the strength of the earlier selection.
+        let declared = sp.inputs.circuit_id();
+        if resolved.as_ref() != Some(declared) {
+            return Err(CheckError::SubProofMethodUnresolved {
+                proof: format!("sub_proofs[{}]", i),
+                reason: "its deferred member resolution did not name the member its \
+                         verification key was selected for"
+                    .to_string(),
+            });
+        }
+    }
 
     // --- sq-c2ql: in-circuit holder Proof-of-Possession cryptographic gate (B2). ---
     // If the manifest carries in-circuit holder PoK proofs (or the policy mandates
@@ -6418,6 +8162,25 @@ pub enum FragmentDispatchError {
     PathDepthExceedsClosure { witness: usize, obligation: usize, member_d: u32, fixed: usize },
     /// A VALUES-row index is out of range of the re-derived block's rows.
     ValuesRowOutOfRange { witness: usize, block: usize, row: usize, rows: usize },
+    /// A re-derived branch carries one or more query `FILTER`s, which NO gate on
+    /// the extended-fragment path discharges — refused fail-closed.
+    ///
+    /// The flat path discharges a query FILTER in `bind_query_correctness` (the
+    /// operand/slot binding against a true-verdict `FilterInt` sub-proof through a
+    /// [`crate::manifest::BindingEdge`]). The extended regime skips that gate
+    /// (`skip_query_binding`) and has no branch-local replacement for it, and
+    /// nothing else on this path reads `FragmentBranch::filters`. A FILTER left
+    /// undischarged does not narrow the admitted solutions at all, so a disclosed
+    /// row the FILTER excludes would be accepted. Rather than accept a query whose
+    /// FILTER means nothing, the gate refuses every branch that carries one.
+    ///
+    /// `branch` is the re-derived branch index and `filters` how many it carries.
+    /// This is a WHOLE-QUERY refusal: every branch is checked, not only the ones a
+    /// [`crate::manifest::BranchWitness`] attributes a solution to, so a filtered
+    /// branch cannot be smuggled past by attributing nothing to it. The
+    /// branch-local typed FILTER obligation that would let this be lifted does not
+    /// exist yet.
+    FilterNotDischarged { branch: usize, filters: usize },
 }
 
 #[cfg(feature = "extended-fragment")]
@@ -6483,6 +8246,13 @@ impl std::fmt::Display for FragmentDispatchError {
                 "branch witness {} VALUES block {}: row index {} out of range ({} row(s))",
                 witness, block, row, rows
             ),
+            FragmentDispatchError::FilterNotDischarged { branch, filters } => write!(
+                f,
+                "branch {} carries {} query FILTER(s) that no gate on the \
+                 extended-fragment path discharges, so the query is refused \
+                 fail-closed rather than answered with its FILTER(s) ignored",
+                branch, filters
+            ),
         }
     }
 }
@@ -6511,7 +8281,13 @@ impl std::error::Error for FragmentDispatchError {}
 ///    disclosed `depth_bound` equals its compiled `d` (soundness req 1) and whose
 ///    `allow_zero` matches the closure — a path claimed WITHOUT a bound path
 ///    sub-proof, a `k`/depth mismatch, or a closure mismatch all REJECT;
-/// 4. each disclosed VALUES row-index is in range of the re-derived block.
+/// 4. each disclosed VALUES row-index is in range of the re-derived block;
+/// 5. NO re-derived branch carries a query `FILTER`
+///    ([`FragmentDispatchError::FilterNotDischarged`]). Nothing on the
+///    extended-fragment path discharges one — the flat `bind_query_correctness`
+///    FILTER obligation is skipped in this regime and no branch-local replacement
+///    exists — so a query carrying one is refused rather than answered with the
+///    FILTER ignored. Checked over every branch, attributed or not.
 ///
 /// # Honest scope (load-bearing)
 /// This is the STRUCTURAL ROUTING gate. It binds each construct to a bound
@@ -6536,6 +8312,23 @@ pub fn dispatch_fragment(
     let fq = fragment_query(&manifest.query)
         .map_err(|e| FragmentDispatchError::OutsideFragment(e.to_string()))?;
 
+    // (1b) Hardening: a query FILTER is NOT discharged anywhere on this path, so
+    // refuse every query that carries one. The flat regime discharges a FILTER in
+    // `bind_query_correctness`; the extended regime skips that gate and nothing
+    // here or in layers 2-4 of `verify_fragment_manifest` reads
+    // `FragmentBranch::filters`, so an accepted presentation would answer the
+    // query as though the FILTER were absent. Checked over EVERY re-derived branch
+    // rather than only the attributed ones, so attributing no solution to a
+    // filtered branch does not get past it.
+    for (bi, branch) in fq.branches.iter().enumerate() {
+        if !branch.filters.is_empty() {
+            return Err(FragmentDispatchError::FilterNotDischarged {
+                branch: bi,
+                filters: branch.filters.len(),
+            });
+        }
+    }
+
     // (2) Every embedded sub-proof MUST carry a known, compiled circuit id whose
     // DECLARED value equals the id re-derived from its public inputs — no unknown /
     // uncompiled member, and no claim/member mismatch (e.g. a wrong `k` bucket),
@@ -6555,8 +8348,10 @@ pub fn dispatch_fragment(
     }
 
     // A manifest with no branch attribution carries no extended-fragment claim to
-    // route (a stage-1 presentation): the query-hygiene + id checks above are all
-    // that apply. This keeps the gate a strict no-op on stage-1 manifests.
+    // route (a stage-1 presentation): the query-hygiene, FILTER and id checks
+    // above are all that apply. So the per-branch ROUTING is a no-op on stage-1
+    // manifests — not the whole gate. `verify_fragment_manifest` additionally
+    // refuses such a manifest outright, because an accept there is a query answer.
     if fm.branch_witnesses.is_empty() {
         return Ok(());
     }
@@ -6747,6 +8542,35 @@ pub enum FragmentSolutionError {
     /// non-`PathReach` sub-proof). Kept so this gate is SELF-CONTAINED and never
     /// panics on an index — a fail-closed refusal even if reached directly.
     Structure { witness: usize, what: &'static str },
+    /// The disclosed solution names the SAME variable twice — refused rather than
+    /// resolved to either binding.
+    ///
+    /// The solution is a LIST, so a repeated name used to be last-wins: a
+    /// presentation could carry a binding this gate checks beside another a
+    /// relying party reads, and the two need not agree. Which one a consumer sees
+    /// is then a function of iteration order, so neither is the disclosed answer.
+    /// Refused fail-closed.
+    DuplicateSolutionVariable { witness: usize, var: String },
+    /// The disclosed solution binds a variable the query does NOT project.
+    ///
+    /// A non-projected variable is EXISTENTIAL by design — the prover witnesses
+    /// it without disclosing it — so no gate binds a disclosed value for one, and
+    /// a binding carried for it is a claim nothing checks. Refused fail-closed
+    /// rather than skipped.
+    SolutionVariableNotProjected { witness: usize, var: String },
+    /// The disclosed solution binds a projected variable that the ATTRIBUTED
+    /// branch does not bind.
+    ///
+    /// Under `UNION` semantics a solution answers ONE branch, and only the
+    /// variables that branch binds — its BGP pattern slots, its `PathReach`
+    /// endpoints, and the `VALUES` columns whose SELECTED cell is not `UNDEF` —
+    /// are bound in it. A variable outside that set carries no obligation in the
+    /// attributed branch, so no gate reads the binding and it is a free claim:
+    /// the OTHER branch's variables, a variable whose `VALUES` cell is `UNDEF`,
+    /// or any variable at all for a branch that binds nothing (an empty group).
+    /// Refused fail-closed — which also means a branch that binds NOTHING can
+    /// carry no disclosed binding at all.
+    SolutionVariableNotBoundByBranch { witness: usize, branch: usize, var: String },
 }
 
 #[cfg(feature = "extended-fragment")]
@@ -6796,6 +8620,21 @@ impl std::fmt::Display for FragmentSolutionError {
                 f,
                 "branch witness {} disclosed-solution structure error: {} out of range (fail-closed)",
                 witness, what
+            ),
+            FragmentSolutionError::DuplicateSolutionVariable { witness, var } => write!(
+                f,
+                "branch witness {} discloses ?{} more than once, so which binding is the answer is not determined (fail-closed)",
+                witness, var
+            ),
+            FragmentSolutionError::SolutionVariableNotProjected { witness, var } => write!(
+                f,
+                "branch witness {} discloses a binding for ?{}, which the query does not project, so no gate binds it (fail-closed)",
+                witness, var
+            ),
+            FragmentSolutionError::SolutionVariableNotBoundByBranch { witness, branch, var } => write!(
+                f,
+                "branch witness {} discloses a binding for ?{}, which the attributed branch {} does not bind, so no gate reads it (fail-closed)",
+                witness, var, branch
             ),
         }
     }
@@ -6869,6 +8708,174 @@ fn bind_path_endpoint(
     }
 }
 
+/// The variables the ATTRIBUTED branch actually BINDS, under the row selection
+/// the manifest declares — the only variables a disclosed solution for that
+/// branch may carry a binding for.
+///
+/// A solution answers ONE `UNION` branch (design record §3.2), and a variable is
+/// bound in it only where the branch gives it an obligation:
+///
+/// * a VARIABLE slot of one of the branch's BGP patterns;
+/// * a VARIABLE endpoint (subject / object) of one of its `PathReach`
+///   obligations;
+/// * a `VALUES` column whose SELECTED row's cell is not `UNDEF` (an `UNDEF` cell
+///   is compatible with any binding of that variable, so it binds nothing).
+///
+/// `values_rows` is the manifest's per-block row selection; a block with no
+/// selection, or one whose selection is out of range, contributes nothing (the
+/// arity and range are separately enforced by `dispatch_fragment`, so this is the
+/// safe-narrower reading rather than the only check).
+///
+/// Everything outside this set is EXISTENTIAL or belongs to another branch, so
+/// nothing in the verifier reads a disclosed value for it.
+// sq-1zf94 hardening.
+#[cfg(feature = "extended-fragment")]
+fn branch_bound_variables(
+    branch: &sparq_zk::verify::FragmentBranch,
+    values_rows: &[usize],
+) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    for pattern in &branch.patterns {
+        for slot in &pattern.slots {
+            if let SlotPattern::Var(v) = slot {
+                out.insert(v.clone());
+            }
+        }
+    }
+    for obligation in &branch.path_reach {
+        for slot in [&obligation.subject, &obligation.object] {
+            if let SlotPattern::Var(v) = slot {
+                out.insert(v.clone());
+            }
+        }
+    }
+    for (bi, block) in branch.values.iter().enumerate() {
+        let Some(&row) = values_rows.get(bi) else {
+            continue;
+        };
+        let Some(cells) = block.rows.get(row) else {
+            continue;
+        };
+        for (col, var) in block.variables.iter().enumerate() {
+            // `Some(Some(term))` is a real cell; `Some(None)` is UNDEF and
+            // `None` is a short row — neither binds the variable.
+            if matches!(cells.get(col), Some(Some(_))) {
+                out.insert(var.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Why a disclosed solution is not an admissible answer for its attributed
+/// branch, independent of which gate asked.
+///
+/// Returned by [`re_encode_solution`] so each gate can map it into its own error
+/// type without the rule being written twice.
+// sq-1zf94 hardening.
+#[cfg(feature = "extended-fragment")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SolutionFault {
+    /// The term cannot be re-encoded by the verifier.
+    Malformed,
+    /// The variable is bound twice in the same solution.
+    Duplicate,
+    /// The query does not project the variable (it is existential).
+    NotProjected,
+    /// The attributed branch does not bind the variable.
+    NotBoundByBranch,
+}
+
+/// Re-encode a disclosed solution to `var -> Fr`, VERIFIER-recomputed, after
+/// checking every binding is one this branch could answer with.
+///
+/// Three admissibility rules, all fail-closed, applied before any obligation is
+/// read:
+///
+/// 1. **No duplicate name.** The solution is a list, so a repeated name was
+///    last-wins and no single value was the disclosed answer.
+/// 2. **Projected only.** A non-projected variable is existential, so a
+///    disclosed value for it is bound by nothing.
+/// 3. **Bound by the attributed branch** ([`branch_bound_variables`]). A
+///    projected variable the branch does not bind — the other branch's
+///    variables, a variable whose selected `VALUES` cell is `UNDEF`, or any
+///    variable when the branch binds nothing — likewise has no obligation to be
+///    read against.
+///
+/// Together they make the disclosed solution a map whose EVERY entry some
+/// obligation of the attributed branch then checks, rather than a list that may
+/// also carry free claims.
+///
+/// On the first inadmissible binding it returns that variable's name and the
+/// fault, in the solution's own order, so the caller's refusal names it.
+// sq-1zf94 hardening.
+#[cfg(feature = "extended-fragment")]
+fn re_encode_solution(
+    solution: &[crate::manifest::SolutionBinding],
+    projected: &BTreeSet<String>,
+    bound: &BTreeSet<String>,
+    salt: &Fr,
+) -> Result<std::collections::BTreeMap<String, Fr>, (String, SolutionFault)> {
+    let mut mu: std::collections::BTreeMap<String, Fr> = std::collections::BTreeMap::new();
+    for sb in solution {
+        if mu.contains_key(&sb.var) {
+            return Err((sb.var.clone(), SolutionFault::Duplicate));
+        }
+        if !projected.contains(&sb.var) {
+            return Err((sb.var.clone(), SolutionFault::NotProjected));
+        }
+        if !bound.contains(&sb.var) {
+            return Err((sb.var.clone(), SolutionFault::NotBoundByBranch));
+        }
+        let term = sb
+            .term
+            .to_term()
+            .ok_or_else(|| (sb.var.clone(), SolutionFault::Malformed))?;
+        let enc = encode_term(&term, salt)
+            .ok_or_else(|| (sb.var.clone(), SolutionFault::Malformed))?;
+        mu.insert(sb.var.clone(), enc);
+    }
+    Ok(mu)
+}
+
+/// ONE encoding policy for the extended-fragment binding layers: refuse a
+/// presentation referring to a committed graph whose AUTHENTICATED commitment
+/// method is not the one those layers encode under.
+///
+/// The layers below re-encode a disclosed solution term with [`encode_term`] (the
+/// string-canonical encoding) and compare the result against disclosed scan-row
+/// slots, `PathReach` endpoint encodings and re-encoded `VALUES` cells. Those
+/// four are comparable to each other only while every commitment involved
+/// authenticated [`sparq_zk::commit::CommitmentMethod::StringCanonicalV1`] — or
+/// authenticated nothing ([`AuthenticatedMethod::Unbound`]), whose pattern
+/// encoder is the same one.
+///
+/// Under any other authenticated method the disclosed rows carry a different
+/// encoding of the same term, so comparing them against a string-canonical
+/// re-encoding would REFUSE an honest presentation and admit nothing. Rather than
+/// leave that as a silent false refusal, or encode each surface under its own
+/// method (which would mean one coherent policy across all four surfaces — the
+/// larger change this bound defers), the combination is refused BY NAME. This is
+/// a bound on the lane, not a property established about any proof.
+// sq-ygk6x / sq-j506 follow-up.
+#[cfg(feature = "extended-fragment")]
+fn bind_fragment_encoding_policy(methods: &AuthenticatedMethods) -> Result<(), CheckError> {
+    for (commitment, entry) in methods {
+        let Some(method) = entry.method() else {
+            // `Unbound`: no method was attested, and the pattern encoder for that
+            // case IS the string-canonical one, so the layers stay coherent.
+            continue;
+        };
+        if method != sparq_zk::commit::CommitmentMethod::StringCanonicalV1 {
+            return Err(CheckError::FragmentUnsupportedCommitmentMethod {
+                commitment: commitment.clone(),
+                method_iri: method.scheme_iri().to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// FAIL-CLOSED wave-1 extended-fragment DISCLOSED-SOLUTION term binding
 /// (sq-1zf94): the composition analogue of the flat query-text term binding
 /// (`bind_query_correctness`'s scan-const check + the `bind_joins` slot binding),
@@ -6936,17 +8943,34 @@ pub fn bind_fragment_solution(
         };
 
         // Re-encode the disclosed solution: var -> Fr, VERIFIER-recomputed (never a
-        // prover-supplied encoding).
-        let mut mu: std::collections::BTreeMap<String, Fr> = std::collections::BTreeMap::new();
-        for sb in &bw.solution {
-            let term = sb.term.to_term().ok_or_else(|| {
-                FragmentSolutionError::MalformedSolutionTerm { witness: wi, var: sb.var.clone() }
-            })?;
-            let enc = encode_term(&term, &salt).ok_or_else(|| {
-                FragmentSolutionError::MalformedSolutionTerm { witness: wi, var: sb.var.clone() }
-            })?;
-            mu.insert(sb.var.clone(), enc);
-        }
+        // prover-supplied encoding), after checking every binding is one this
+        // branch could answer with — no duplicate name, nothing unprojected, and
+        // nothing the ATTRIBUTED branch does not bind. Without the last two a
+        // binding could be carried that no obligation of this branch ever reads
+        // (the other UNION branch's variables, a variable whose selected VALUES
+        // cell is UNDEF, or anything at all for a branch that binds nothing), so
+        // it stood as a free claim beside the ones the gates do check.
+        let bound = branch_bound_variables(branch, &bw.values_rows);
+        let mu = re_encode_solution(&bw.solution, &projected, &bound, &salt).map_err(
+            |(var, fault)| match fault {
+                SolutionFault::Malformed => {
+                    FragmentSolutionError::MalformedSolutionTerm { witness: wi, var }
+                }
+                SolutionFault::Duplicate => {
+                    FragmentSolutionError::DuplicateSolutionVariable { witness: wi, var }
+                }
+                SolutionFault::NotProjected => {
+                    FragmentSolutionError::SolutionVariableNotProjected { witness: wi, var }
+                }
+                SolutionFault::NotBoundByBranch => {
+                    FragmentSolutionError::SolutionVariableNotBoundByBranch {
+                        witness: wi,
+                        branch: bw.branch,
+                        var,
+                    }
+                }
+            },
+        )?;
 
         // (1)+(2) Path predicate + endpoint binding.
         for (oi, &pi) in bw.path_proofs.iter().enumerate() {
@@ -6979,7 +9003,11 @@ pub fn bind_fragment_solution(
                 return Err(FragmentSolutionError::Structure { witness: wi, what: "values row" });
             };
             for (col, var) in block.variables.iter().enumerate() {
-                // A non-projected VALUES variable is existential here (not term-bound).
+                // A non-projected VALUES variable has no disclosed term to bind it
+                // to, so THIS gate skips it. It is not unconstrained: the selected
+                // cell is merged into the branch coherence map by
+                // `bind_fragment_join_coherence`, which requires the scan slot /
+                // path endpoint carrying the variable to equal it.
                 if !projected.contains(var) {
                     continue;
                 }
@@ -7053,6 +9081,12 @@ pub enum FragmentScanError {
     /// The selected supporting row index is outside the scan's ACTIVE disclosed
     /// rows (`min(row_count, rows.len())`).
     RowOutOfRange { witness: usize, obligation: usize, row: usize, active: usize },
+    /// A scan attributed to a branch witness discloses NO active row
+    /// (`min(row_count, rows.len()) == 0`). The scan circuit admits an empty
+    /// result, so an empty scan proves only that it ran — not that the pattern has
+    /// a match. A branch whose solution rests on that pattern (including a fully
+    /// ground one, which needs no variable binding) is refused fail-closed.
+    NoActiveRow { witness: usize, obligation: usize },
     /// A PROJECTED (disclosed) variable occupies a scan slot but is absent from the
     /// disclosed solution — omitting it to dodge the binding is refused fail-closed.
     UnboundProjectedScanVar { witness: usize, obligation: usize, slot: usize, var: String },
@@ -7068,6 +9102,15 @@ pub enum FragmentScanError {
     /// A scan pattern slot is an unnamed wildcard (the BGP fragment never produces
     /// one; refused for totality).
     WildcardSlot { witness: usize, obligation: usize, slot: usize },
+    /// The disclosed solution is not an admissible answer for its attributed
+    /// branch: it binds a variable twice, binds one the query does not project,
+    /// or binds a projected one the ATTRIBUTED branch does not bind.
+    ///
+    /// The same rule [`bind_fragment_solution`] enforces by name, restated here
+    /// so this gate is self-contained when called on its own (it runs second in
+    /// [`verify_fragment_manifest`], so in the end-to-end order the sibling gate's
+    /// named refusal is the one reported). `why` says which of the three it was.
+    InadmissibleSolution { witness: usize, var: String, why: &'static str },
 }
 
 #[cfg(feature = "extended-fragment")]
@@ -7104,6 +9147,11 @@ impl std::fmt::Display for FragmentScanError {
                 "branch witness {} BGP obligation {}: selected row {} is outside the {} active disclosed rows (fail-closed)",
                 witness, obligation, row, active
             ),
+            FragmentScanError::NoActiveRow { witness, obligation } => write!(
+                f,
+                "branch witness {} BGP obligation {}: the attributed scan discloses no active row, so the pattern is not shown to match (fail-closed)",
+                witness, obligation
+            ),
             FragmentScanError::UnboundProjectedScanVar { witness, obligation, slot, var } => write!(
                 f,
                 "branch witness {} BGP obligation {} slot {}: projected scan variable ?{} is not disclosed in the solution (fail-closed)",
@@ -7123,6 +9171,11 @@ impl std::fmt::Display for FragmentScanError {
                 f,
                 "branch witness {} BGP obligation {} slot {}: unnamed wildcard slot (fail-closed)",
                 witness, obligation, slot
+            ),
+            FragmentScanError::InadmissibleSolution { witness, var, why } => write!(
+                f,
+                "branch witness {} discloses a binding for ?{} that its attributed branch cannot answer with: {} (fail-closed)",
+                witness, var, why
             ),
         }
     }
@@ -7202,6 +9255,7 @@ fn pattern_slot_consts(slots: &[SlotPattern; 3]) -> [Option<oxrdf::Term>; 3] {
 #[cfg(feature = "extended-fragment")]
 pub fn bind_fragment_scans(
     fm: &crate::manifest::FragmentManifest,
+    methods: &AuthenticatedMethods,
 ) -> Result<(), FragmentScanError> {
     let manifest = &fm.manifest;
     // Re-derive the fragment from the query TEXT alone (never the manifest). An
@@ -7221,17 +9275,33 @@ pub fn bind_fragment_scans(
             return Err(FragmentScanError::Structure { witness: wi, what: "branch" });
         };
 
-        // Re-encode the disclosed solution: var -> Fr, VERIFIER-recomputed.
-        let mut mu: std::collections::BTreeMap<String, Fr> = std::collections::BTreeMap::new();
-        for sb in &bw.solution {
-            let term = sb.term.to_term().ok_or_else(|| {
-                FragmentScanError::MalformedSolutionTerm { witness: wi, var: sb.var.clone() }
-            })?;
-            let enc = encode_term(&term, &salt).ok_or_else(|| {
-                FragmentScanError::MalformedSolutionTerm { witness: wi, var: sb.var.clone() }
-            })?;
-            mu.insert(sb.var.clone(), enc);
-        }
+        // Re-encode the disclosed solution: var -> Fr, VERIFIER-recomputed, held to
+        // the SAME admissibility rule as `bind_fragment_solution` (no duplicate
+        // name, projected only, bound by the attributed branch) so this gate is
+        // self-contained when called directly.
+        let bound = branch_bound_variables(branch, &bw.values_rows);
+        let mu = re_encode_solution(&bw.solution, &projected, &bound, &salt).map_err(
+            |(var, fault)| match fault {
+                SolutionFault::Malformed => {
+                    FragmentScanError::MalformedSolutionTerm { witness: wi, var }
+                }
+                SolutionFault::Duplicate => FragmentScanError::InadmissibleSolution {
+                    witness: wi,
+                    var,
+                    why: "it is disclosed more than once",
+                },
+                SolutionFault::NotProjected => FragmentScanError::InadmissibleSolution {
+                    witness: wi,
+                    var,
+                    why: "the query does not project it",
+                },
+                SolutionFault::NotBoundByBranch => FragmentScanError::InadmissibleSolution {
+                    witness: wi,
+                    var,
+                    why: "the attributed branch does not bind it",
+                },
+            },
+        )?;
 
         // Per-branch coherence map for EXISTENTIAL (non-projected) variables shared
         // across the branch's scans (the disclosed-row join analogue of bind_joins).
@@ -7262,11 +9332,22 @@ pub fn bind_fragment_scans(
             // pattern constants; the scan circuit binds each disclosed row's
             // constant slots to those, so we only bind the VARIABLE slots below.
             let consts = pattern_slot_consts(&pattern.slots);
-            if !scan_matches_pattern(&sp.inputs, &consts) {
+            if !scan_matches_pattern(&sp.inputs, &consts, resolved_method(&sp.inputs, methods)) {
                 return Err(FragmentScanError::ScanPatternMismatch { witness: wi, obligation: oi });
             }
 
-            // A pattern with no variable slot is fully bound by (1); no row needed.
+            // Every pattern a branch's solution rests on must actually match: the
+            // attributed scan has to disclose at least one ACTIVE row. The circuit
+            // admits an empty result, so this is checked here, ahead of the
+            // ground-pattern shortcut below, which would otherwise accept a branch
+            // over a triple the graph lacks.
+            let active = (*row_count as usize).min(rows.len());
+            if active == 0 {
+                return Err(FragmentScanError::NoActiveRow { witness: wi, obligation: oi });
+            }
+
+            // A pattern with no variable slot is fully bound by (1) plus the
+            // non-empty check above; no particular row needs selecting.
             let has_var = pattern.slots.iter().any(|s| matches!(s, SlotPattern::Var(_)));
             if !has_var {
                 continue;
@@ -7277,7 +9358,6 @@ pub fn bind_fragment_scans(
             let Some(&row) = bw.scan_rows.get(oi) else {
                 return Err(FragmentScanError::MissingRowSelection { witness: wi, obligation: oi });
             };
-            let active = (*row_count as usize).min(rows.len());
             if row >= active {
                 return Err(FragmentScanError::RowOutOfRange {
                     witness: wi,
@@ -7392,6 +9472,29 @@ pub enum FragmentJoinError {
     /// obligation, so it is refused fail-closed (the branch-local analogue of the
     /// flat `recheck` MissingObligation rejection).
     UncoveredCrossGraphJoin { witness: usize, variable: String },
+    /// Two `VALUES` blocks of the SAME branch pin the SAME variable to disagreeing
+    /// cells in the rows the manifest selected — there is no single witness for it,
+    /// so the selection is refused fail-closed.
+    ///
+    /// The scan / path side of the same disagreement is
+    /// [`FragmentJoinError::Incoherent`]: the `VALUES` cells are merged into the
+    /// branch's coherence map BEFORE the atoms are read, so an atom that disagrees
+    /// with a selected cell is reported against that atom.
+    ValuesCellIncoherent { witness: usize, block: usize, var: String },
+    /// A selected `VALUES` cell is a term the verifier cannot re-encode under the
+    /// branch's commitment method, so it cannot be compared with the atoms'
+    /// disclosed values — refused fail-closed rather than skipped.
+    ValuesCellUnencodable { witness: usize, block: usize, column: usize },
+    /// The branch selects a `VALUES` row, but the ONE commitment method its
+    /// `VALUES` cells must be encoded under could not be derived: the branch's
+    /// atoms authenticated methods selecting DIFFERENT pattern-constant encoders,
+    /// or a scan the branch names is not resolvable at all.
+    ///
+    /// A cell has a different encoding under each method, so encoding it under
+    /// the wrong one could only mismatch, and resolving to "whichever matches"
+    /// would let the prover pick. Refused fail-closed — the same discipline
+    /// `CheckError::ScanPatternMethodsMixed` applies within one scan.
+    ValuesMethodUnresolved { witness: usize },
 }
 
 #[cfg(feature = "extended-fragment")]
@@ -7423,12 +9526,101 @@ impl std::fmt::Display for FragmentJoinError {
                 "branch witness {}: required cross-graph join on ?{} is not covered by the disclosed data (fail-closed)",
                 witness, variable
             ),
+            FragmentJoinError::ValuesCellIncoherent { witness, block, var } => write!(
+                f,
+                "branch witness {} VALUES block {} (?{}): the selected rows of two VALUES blocks pin this variable to disagreeing cells (join incoherent)",
+                witness, block, var
+            ),
+            FragmentJoinError::ValuesCellUnencodable { witness, block, column } => write!(
+                f,
+                "branch witness {} VALUES block {} column {}: the selected cell cannot be re-encoded under the branch's commitment method, so it cannot be compared with the atoms' disclosed values (fail-closed)",
+                witness, block, column
+            ),
+            FragmentJoinError::ValuesMethodUnresolved { witness } => write!(
+                f,
+                "branch witness {}: the one commitment method its VALUES cells must be encoded under could not be derived (its atoms authenticated methods selecting different pattern-constant encoders, or a named scan is unresolvable) — refused rather than compared under an encoder the cells were never derived under",
+                witness
+            ),
         }
     }
 }
 
 #[cfg(feature = "extended-fragment")]
 impl std::error::Error for FragmentJoinError {}
+
+/// The ONE commitment method a branch's `VALUES` cells must be encoded under, or
+/// `None` fail-closed.
+///
+/// A `VALUES` cell is compared against the disclosed row slots of the branch's
+/// BGP scans, which the prover encoded with the method that built the committed
+/// graph. So the cell must go through the SAME encoder
+/// ([`encode_pattern_slot`]), and every scan the branch names must agree on it —
+/// two scans whose authenticated methods select different pattern-constant
+/// encoders give the cell two encodings, and resolving to "whichever matches"
+/// would let the prover choose. `None` then, and `None` for a scan whose own
+/// commitments mix encoders (`resolved_method` already refuses that by returning
+/// `None`) or that the manifest does not resolve.
+///
+/// A branch naming NO scan has nothing to compare a cell against through a row,
+/// so the method-UNBOUND entry — the string-canonical encoder, the behaviour that
+/// predates method authentication — is the answer; a `PathReach` endpoint
+/// encoding is derived the same way (`resolved_method` reports a non-`Scan`
+/// sub-proof as method-unbound, which is the pre-existing reading of a path
+/// graph's encoder and is not changed here).
+// sq-1zf94 / sq-j506 hardening.
+#[cfg(feature = "extended-fragment")]
+fn branch_cell_encoder(
+    manifest: &ProofManifest,
+    bw: &crate::manifest::BranchWitness,
+    methods: &AuthenticatedMethods,
+) -> Option<AuthenticatedMethod> {
+    let mut resolved: Option<AuthenticatedMethod> = None;
+    for &pi in &bw.scan_proofs {
+        let sp = manifest.sub_proofs.get(pi)?;
+        let m = resolved_method(&sp.inputs, methods)?;
+        match resolved {
+            None => resolved = Some(m),
+            Some(prev) if pattern_encoder_of(prev) == pattern_encoder_of(m) => {
+                // Prefer a BOUND entry, so the cell is held to an attested
+                // method rather than the unbound default — the same preference
+                // `scan_pattern_method_inner` applies within one scan.
+                if prev.method().is_none() {
+                    resolved = Some(m);
+                }
+            }
+            Some(_) => return None,
+        }
+    }
+    Some(resolved.unwrap_or(AuthenticatedMethod::Unbound))
+}
+
+/// Record `var -> val` in a branch coherence map, refusing a DISAGREEING
+/// duplicate rather than overwriting it. Returns `false` when the variable is
+/// already recorded with a different value.
+///
+/// Hardening: every site that fills one of these maps goes through this, because
+/// a plain `insert` silently drops the earlier value and with it the comparison.
+/// The case that made it load-bearing is a variable occurring TWICE in ONE atom —
+/// `ASK { ?x <p>+ ?x }`, where the path obligation's subject and object are the
+/// same variable, so `src_enc` was inserted and then overwritten by `dst_enc` and
+/// `src != dst` was never compared; a proof of a chain from `a` to a DIFFERENT `b`
+/// then answered a query that asks for a cycle. The same shape exists for a BGP
+/// atom (`{ ?x <p> ?x }`), whose two slots land in the same map.
+// sq-ygk6x.
+#[cfg(feature = "extended-fragment")]
+fn insert_coherent(
+    map: &mut std::collections::BTreeMap<String, Fr>,
+    var: &str,
+    val: Fr,
+) -> bool {
+    match map.get(var) {
+        None => {
+            map.insert(var.to_string(), val);
+            true
+        }
+        Some(prev) => *prev == val,
+    }
+}
 
 /// FAIL-CLOSED wave-1 extended-fragment PER-BRANCH JOIN COHERENCE + cross-graph Q6
 /// non-bnode gate (sq-ygk6x): the branch-local analogue of the flat cross-graph
@@ -7457,6 +9649,20 @@ impl std::error::Error for FragmentJoinError {}
 ///    directions. Because `src_enc` / `dst_enc` and the scan `rows` are byte-bound
 ///    into the `bb` public inputs (audit #1), a coherent selection genuinely ties
 ///    the shared existential value across the scan and path sub-proofs.
+///
+///    The map is SEEDED from the selected `VALUES` rows first, so a `VALUES` cell
+///    constrains its variable whether or not that variable is PROJECTED: an
+///    UNPROJECTED `VALUES` variable (which [`bind_fragment_solution`] skips,
+///    because there is no disclosed term to bind it to) must now equal the scan
+///    slot / path endpoint that carries it. Two blocks pinning one variable to
+///    disagreeing cells is [`FragmentJoinError::ValuesCellIncoherent`]; an
+///    atom disagreeing with a seeded cell is reported against that atom.
+///
+///    A variable repeated WITHIN one atom is held to the same rule rather than
+///    overwritten: a path whose subject and object are the same variable
+///    (`ASK { ?x <p>+ ?x }`) claims a cycle, so its `src_enc` must equal its
+///    `dst_enc`, and the two slots of `{ ?x <p> ?x }` must agree in the selected
+///    row.
 /// 2. **Cross-graph Q6 non-bnode obligation (item 1).** Re-derives the branch's Q6
 ///    obligations with [`branch_obligations`] over the PROOF-BOUND per-obligation
 ///    graph attributions (each scan / path sub-proof's `attribution` bits over its
@@ -7508,6 +9714,7 @@ impl std::error::Error for FragmentJoinError {}
 #[cfg(feature = "extended-fragment")]
 pub fn bind_fragment_join_coherence(
     fm: &crate::manifest::FragmentManifest,
+    methods: &AuthenticatedMethods,
 ) -> Result<(), FragmentJoinError> {
     let manifest = &fm.manifest;
     // Re-derive the fragment from the query TEXT alone (never the manifest).
@@ -7532,6 +9739,71 @@ pub fn bind_fragment_join_coherence(
         let mut intern: std::collections::BTreeMap<[u8; 32], usize> =
             std::collections::BTreeMap::new();
         let mut next_id = 0usize;
+
+        // The per-branch coherence map, SEEDED from the selected `VALUES` rows
+        // before any atom is read (below), then extended by each atom.
+        let mut seen: std::collections::BTreeMap<String, Fr> = std::collections::BTreeMap::new();
+
+        // --- VALUES obligations (seeded first). ---
+        //
+        // Hardening: a `VALUES` cell constrains its variable whether or not that
+        // variable is PROJECTED. `bind_fragment_solution` binds the projected cells
+        // to the disclosed solution and SKIPS the rest, so an UNPROJECTED `VALUES`
+        // variable used to enter no map at all and the selected row's cell for it
+        // was never compared with anything — `SELECT ?s { VALUES ?o { <a> } ?s <p>
+        // ?o }` accepted a scan row whose object was some other term. Merging every
+        // selected non-UNDEF cell into the branch coherence map is what makes the
+        // cell a constraint on the atoms: the scan slot / path endpoint that carries
+        // the variable must now equal it. The merge (rather than refusing
+        // unprojected `VALUES` variables outright) keeps the construct usable for
+        // the existential case it exists for, and it is the SAME mechanism the
+        // scan<->path coherence already uses, so it adds no new trusted input: the
+        // cell is a query-text CONSTANT the verifier re-encodes itself.
+        //
+        // A `VALUES` cell is compared against the disclosed row slots / endpoint
+        // encodings of this branch's atoms, so it must be encoded under the SAME
+        // commitment method those were derived under — the method-AWARE
+        // `encode_pattern_slot`, exactly as the flat pattern-constant gates do,
+        // never the string-canonical encoder as a fallback. The branch's atoms
+        // must agree on that encoder; a branch whose atoms disagree, or whose
+        // method has no encoding in this build, is refused BY NAME rather than
+        // compared under an encoder the cell was never derived under. Resolved
+        // only when the branch actually selects a `VALUES` row, so a presentation
+        // without `VALUES` is unaffected.
+        if !bw.values_rows.is_empty() {
+            let cell_method = branch_cell_encoder(manifest, bw, methods)
+                .ok_or(FragmentJoinError::ValuesMethodUnresolved { witness: wi })?;
+            for (bi, &row) in bw.values_rows.iter().enumerate() {
+                let Some(block) = branch.values.get(bi) else {
+                    return Err(FragmentJoinError::Structure { witness: wi, what: "values block" });
+                };
+                let Some(cells) = block.rows.get(row) else {
+                    return Err(FragmentJoinError::Structure { witness: wi, what: "values row" });
+                };
+                for (col, var) in block.variables.iter().enumerate() {
+                    // An UNDEF cell constrains nothing.
+                    let Some(Some(term)) = cells.get(col) else {
+                        continue;
+                    };
+                    let unencodable = || FragmentJoinError::ValuesCellUnencodable {
+                        witness: wi,
+                        block: bi,
+                        column: col,
+                    };
+                    let val = encode_pattern_slot(&Some(term.clone()), cell_method)
+                        .ok_or_else(unencodable)?
+                        .to_field()
+                        .ok_or_else(unencodable)?;
+                    if !insert_coherent(&mut seen, var, val) {
+                        return Err(FragmentJoinError::ValuesCellIncoherent {
+                            witness: wi,
+                            block: bi,
+                            var: var.clone(),
+                        });
+                    }
+                }
+            }
+        }
 
         // --- BGP-scan obligations. ---
         for oi in 0..n_scans {
@@ -7572,7 +9844,15 @@ pub fn bind_fragment_join_coherence(
                                 what: "scan row slot",
                             },
                         )?;
-                        map.insert(v.clone(), val);
+                        // A variable repeated across this pattern's slots must
+                        // resolve to ONE value — never overwritten.
+                        if !insert_coherent(&mut map, v, val) {
+                            return Err(FragmentJoinError::Incoherent {
+                                witness: wi,
+                                obligation: oi,
+                                var: v.clone(),
+                            });
+                        }
                     }
                 }
             }
@@ -7609,7 +9889,13 @@ pub fn bind_fragment_join_coherence(
                     obligation: combined,
                     what: "path src_enc",
                 })?;
-                map.insert(v.clone(), val);
+                if !insert_coherent(&mut map, v, val) {
+                    return Err(FragmentJoinError::Incoherent {
+                        witness: wi,
+                        obligation: combined,
+                        var: v.clone(),
+                    });
+                }
             }
             if let SlotPattern::Var(v) = &obligation.object {
                 let val = dst_enc.to_field().ok_or(FragmentJoinError::MalformedField {
@@ -7617,29 +9903,32 @@ pub fn bind_fragment_join_coherence(
                     obligation: combined,
                     what: "path dst_enc",
                 })?;
-                map.insert(v.clone(), val);
+                // A path whose two endpoints are the SAME variable (`?x <p>+ ?x`)
+                // claims a CYCLE: `src_enc` must equal `dst_enc`. Overwriting here
+                // dropped that comparison entirely.
+                if !insert_coherent(&mut map, v, val) {
+                    return Err(FragmentJoinError::Incoherent {
+                        witness: wi,
+                        obligation: combined,
+                        var: v.clone(),
+                    });
+                }
             }
             per_obl.push(map);
         }
 
         // (1) JOIN COHERENCE (item 2): every shared variable resolves to ONE value
-        // across all atoms (scan↔scan, scan↔path, path↔path). The safe-coarser
-        // direction — it can only reject more.
-        let mut seen: std::collections::BTreeMap<String, Fr> = std::collections::BTreeMap::new();
+        // across all atoms (scan↔scan, scan↔path, path↔path) AND agrees with the
+        // `VALUES` cells `seen` was seeded with above. The safe-coarser direction —
+        // it can only reject more.
         for (idx, map) in per_obl.iter().enumerate() {
             for (v, val) in map {
-                match seen.get(v) {
-                    None => {
-                        seen.insert(v.clone(), *val);
-                    }
-                    Some(prev) if *prev == *val => {}
-                    Some(_) => {
-                        return Err(FragmentJoinError::Incoherent {
-                            witness: wi,
-                            obligation: idx,
-                            var: v.clone(),
-                        })
-                    }
+                if !insert_coherent(&mut seen, v, *val) {
+                    return Err(FragmentJoinError::Incoherent {
+                        witness: wi,
+                        obligation: idx,
+                        var: v.clone(),
+                    });
                 }
             }
         }
@@ -7723,11 +10012,15 @@ fn intern_attribution(
 /// Five layers, all fail-closed:
 /// 1. [`dispatch_fragment`] re-derives the query fragment from the query TEXT
 ///    alone (`fragment_query`, never the manifest), REFUSES anything outside the
-///    wave-1 fragment, and routes each disclosed solution's branch witness to a
-///    bound sub-proof of the correct circuit member — mapped into
+///    wave-1 fragment — including any query carrying a `FILTER`, which nothing on
+///    this path discharges — and routes each disclosed solution's branch witness to
+///    a bound sub-proof of the correct circuit member — mapped into
 ///    [`CheckError::FragmentDispatch`]. It runs FIRST, before the verifier nonce
 ///    is burnt or any `bb` subprocess starts, so an outside-fragment / mis-routed
-///    presentation is refused without side effects.
+///    presentation is refused without side effects. Immediately after it, a
+///    presentation carrying NO branch witness is refused
+///    ([`CheckError::FragmentNoBranchWitness`]): it discloses no solution, so
+///    layers 2-4 would each have nothing to check.
 /// 2. [`bind_fragment_solution`] (sq-1zf94) binds each bound path's
 ///    `pred_enc`/`src_enc`/`dst_enc` and each disclosed `VALUES` cell to the
 ///    encoding the verifier RE-DERIVES from the query text + the disclosed solution
@@ -7754,15 +10047,19 @@ fn intern_attribution(
 ///    attestation, revocation, and the hidden gates), EXCEPT that stage-1a's
 ///    query-fragment acceptance is routed through `fragment_query` (so the
 ///    extended query is not rejected) and the FLAT per-branch term-binding gates
-///    (`bind_query_correctness`/`bind_attributions`/`bind_joins`) are replaced by
-///    layers 2–4's extended analogue.
+///    (`bind_query_correctness`/`bind_attributions`/the SLOT half of `bind_joins`)
+///    are replaced by layers 2–4's extended analogue. The ENDPOINT half of the
+///    hidden-join gate (`bind_join_endpoints`) is query-independent and runs here
+///    exactly as it does on the flat path.
 ///
 /// # Honest scope (LOAD-BEARING — read before relying on this)
 /// Layers 2–4 bind the disclosed path predicate/endpoints, `VALUES` cells, and a
 /// disclosed solution's BGP-scan variables (all via the audit-#1 byte binding of
 /// those public inputs), and layer 4 (sq-ygk6x) additionally enforces the flat
 /// cross-graph Q6 non-bnode obligation PER BRANCH for BGP scans and binds every
-/// existential variable shared across scan↔scan / scan↔path / path↔path atoms. So an
+/// existential variable shared across scan↔scan / scan↔path / path↔path atoms —
+/// including a variable a `VALUES` cell pins (projected or not) and one repeated
+/// within a single atom. So an
 /// accepted proof's disclosed path endpoints, VALUES-constrained variables, and
 /// BGP-scan-bound variables ARE tied to the specific disclosed terms, and its
 /// per-branch cross-graph scan AND single-graph-path joins carry the same non-bnode
@@ -7776,7 +10073,10 @@ fn intern_attribution(
 /// fail-closed. A MULTI-graph path is still refused fail-closed. What remains BY
 /// DESIGN (not a gap): an EXISTENTIAL (non-projected) path endpoint's value stays
 /// hidden. So the extended regime now carries the SAME attestation + salt discipline
-/// as the flat path for scan↔scan / scan↔path / path↔path cross-graph joins. The
+/// as the flat path for scan↔scan / scan↔path / path↔path cross-graph joins.
+/// What this path does NOT discharge is REFUSED rather than ignored: a query
+/// carrying a `FILTER` (there is no branch-local FILTER obligation yet) and a
+/// presentation with no branch witness are both fail-closed refusals. The
 /// whole verifier stack is internally re-audited but **NOT externally audited**
 /// (sq-qhy4). NO soundness / privacy property is asserted as achieved.
 // sq-h732x: extended-fragment end-to-end routing. Opt-in
@@ -7801,6 +10101,26 @@ pub fn verify_fragment_manifest(
     // the correct member.
     dispatch_fragment(fm).map_err(CheckError::FragmentDispatch)?;
 
+    // (1b) Hardening: a presentation with NO branch witness is refused here. Every
+    // layer below iterates `branch_witnesses`, so an empty vector makes all four
+    // of them vacuous and the accept would rest on the crypto stage alone — a set
+    // of sub-proofs that verify while being tied to no branch of the query, which
+    // is not an answer to it. `dispatch_fragment` stays a no-op on such a manifest
+    // because it is also called on its own over stage-1-style presentations; this
+    // entry point accepts a QUERY ANSWER, so it demands at least one disclosed
+    // solution. Placed AFTER the routing gate so an outside-fragment query still
+    // reports the fragment refusal, and still before the nonce is burnt.
+    if fm.branch_witnesses.is_empty() {
+        return Err(CheckError::FragmentNoBranchWitness);
+    }
+
+    // (1c) ONE ENCODING POLICY for every layer below. The authenticated-method
+    // map is read here rather than after layer (2) because layer (2) is the first
+    // gate that re-encodes a disclosed term, and all four layers must agree on the
+    // encoding they compare under. See `bind_fragment_encoding_policy`.
+    let fragment_methods = authenticated_methods_for(&fm.manifest, trusted_key_set)?;
+    bind_fragment_encoding_policy(&fragment_methods)?;
+
     // (2) FAIL-CLOSED DISCLOSED-SOLUTION term binding (sq-1zf94): bind each bound
     // path's pred_enc/src_enc/dst_enc and each disclosed VALUES cell to the encoding
     // the verifier re-derives from the query text + the disclosed solution (never a
@@ -7815,7 +10135,15 @@ pub fn verify_fragment_manifest(
     // value (re-derived from the query text + disclosed solution), and check join
     // coherence across scan atoms sharing a variable. Also before the nonce is burnt
     // or any bb runs.
-    bind_fragment_scans(fm).map_err(CheckError::FragmentScan)?;
+    // sq-j506: the authenticated-method map comes from stage 2d run alone over the
+    // EMBEDDED manifest, so this gate compares each pattern constant under the
+    // encoder of the commitment's attested method rather than string-canonically.
+    // Stage 2d reads only the manifest and the external key set, and the crypto
+    // stage below runs it again as part of the full pre-filter, so nothing is
+    // skipped: a refusal here is a refusal that stage would also raise, reported
+    // before the nonce is burnt.
+    bind_scan_pattern_methods(&fm.manifest, &fragment_methods)?;
+    bind_fragment_scans(fm, &fragment_methods).map_err(CheckError::FragmentScan)?;
 
     // (2c) FAIL-CLOSED PER-BRANCH JOIN COHERENCE + cross-graph Q6 non-bnode
     // (sq-ygk6x): re-derive each branch's Q6 obligations from the proof-bound
@@ -7827,7 +10155,7 @@ pub fn verify_fragment_manifest(
     // non-bnode obligation the verifier cannot discharge. Also before the nonce is
     // burnt or any bb runs. The remaining residual is documented on
     // `bind_fragment_join_coherence`.
-    bind_fragment_join_coherence(fm).map_err(CheckError::FragmentJoin)?;
+    bind_fragment_join_coherence(fm, &fragment_methods).map_err(CheckError::FragmentJoin)?;
 
     // (3) Crypto stage over the EMBEDDED manifest, with stage-1a routed through
     // `fragment_query` (`skip_query_binding = true`) so the extended query is not
@@ -7909,6 +10237,10 @@ fn reconstruct_public_inputs(
             attribution,
             ..
         } => {
+            // scan_v2dl_k1_n16_r4/src/main.nr declares the SAME public
+            // layout as scan: challenge, commitments, pattern flags, pattern
+            // encodings, rows (row-major), row_count, attribution. Only its
+            // component witness and canonical VK differ.
             // commitments[k] — exactly k words (k is the declared CircuitId.k,
             // re-derived from commitments.len() in stage 1b).
             for c in commitments {
@@ -7926,6 +10258,8 @@ fn reconstruct_public_inputs(
             // zero rows (matching the prover's pad_rows / the circuit's R).
             let r = match inputs.circuit_id() {
                 CircuitId::Scan { r, .. } => *r as usize,
+                #[cfg(feature = "dual-leaf")]
+                CircuitId::ScanV2Dl { r, .. } => *r as usize,
                 _ => return Err(CheckError::MalformedField { proof, what: "scan id" }),
             };
             for j in 0..r {
@@ -7957,6 +10291,8 @@ fn reconstruct_public_inputs(
             // shape because the structural gate runs unconditionally before here.
             let k = match inputs.circuit_id() {
                 CircuitId::Scan { k, .. } => *k as usize,
+                #[cfg(feature = "dual-leaf")]
+                CircuitId::ScanV2Dl { k, .. } => *k as usize,
                 _ => return Err(CheckError::MalformedField { proof, what: "scan id" }),
             };
             for g in 0..k {
@@ -8085,10 +10421,28 @@ fn reconstruct_public_inputs(
             push_field(&mut out, datatype_const, proof, "datatype_const")?;
             push_uint(&mut out, u64::from(*expected));
         }
+        // filter_value_dl_bool (DUAL-LEAF BIT-DOMAIN xsd:boolean value lane)
+        // public inputs, in `main` declaration order: challenge (pushed above),
+        // operand_enc, op, bound (the boolean hook {0, 1}), datatype_const,
+        // expected. Cross-reference `zk/compose/filter_value_dl_bool/src/main.nr`.
+        // The layout is byte-for-byte the integer member's — deliberately, since
+        // the dedicated member differs from it only in its RELATION (the {0, 1}
+        // constraints on the handle and the bound). Which MEMBER a proof is for is
+        // pinned by the canonical-vk recompute over the declared CircuitId, not by
+        // this vector.
+        #[cfg(feature = "dual-leaf")]
+        ProofInputs::FilterValueDlBool { operand_enc, op, bound, datatype_const, expected, .. } => {
+            push_field(&mut out, operand_enc, proof, "operand_enc")?;
+            push_uint(&mut out, u64::from(op.code()));
+            push_uint(&mut out, *bound);
+            push_field(&mut out, datatype_const, proof, "datatype_const")?;
+            push_uint(&mut out, u64::from(*expected));
+        }
         // sq-bwwl / sq-fi03 (step 3): hidden cross-credential JOIN
         // public inputs, in the `join_eq` member's `main` declaration order:
         // challenge (pushed above), commit_a, commit_b, join_commitment, slot_a,
-        // slot_b. Cross-reference `zk/compose/join_eq_na16_nb16/src/main.nr`. This
+        // slot_b. Both `join_eq_na16_nb16/src/main.nr` and
+        // `join_eq_v2dl_na16_nb16/src/main.nr` declare exactly this order. This
         // is the pure public-input SERIALIZATION (the audit-#1 byte-layout) — it
         // does NOT perform the `bind_joins` gate (commitment-equality to the scan
         // proofs, the `UnboundJoin` query binding, the slot binding), which is
@@ -8270,7 +10624,19 @@ fn test_attestation_at_index(
     crate::manifest::CommitmentAttestation {
         commitment: FieldHex::from_field(&commitment),
         issuer_public_key: sparq_zk::sig::public_key_to_hex(&sk.public_key()),
-        signature: sk.sign_commitment_with_status(&commitment, &salt, &status_ref),
+        // The fixtures attest the STRING-CANONICAL method (the METHOD-BOUND
+        // `ZKSIG_M5` message), because `MethodPolicy::current` now refuses an
+        // attestation that attests no method. A test whose subject IS legacy
+        // unbound material builds an unbound message directly and states
+        // `MethodPolicy::admit_unbound`.
+        signature: sk.sign_presentation_with_status_and_scheme(
+            &commitment,
+            &salt,
+            &status_ref,
+            &sparq_zk::sig::scheme_iri_to_field(
+                sparq_zk::commit::CommitmentMethod::StringCanonicalV1.scheme_iri(),
+            ),
+        ),
         cryptosuite: sparq_zk::sig::SignatureScheme::Poseidon2SchnorrV1
             .cryptosuite_iri()
             .to_string(),
@@ -8305,6 +10671,187 @@ mod tests {
 
     fn fh(s: &str) -> FieldHex {
         FieldHex(s.to_string())
+    }
+
+    /// The five AUXILIARY bb members (hidden revocation, fully-hidden
+    /// revocation, hidden issuer, holder PoK, holder set) are derived by the
+    /// relying party and are declarable by NO manifest sub-proof.
+    ///
+    /// `fixed_member` is NOT what enforces that — every call site passes an id
+    /// the relying party built itself, so it cannot fire on manifest input. The
+    /// barrier that does is `derive_id`: stage 1b re-derives each sub-proof's id
+    /// from its public inputs and refuses any disagreement
+    /// (`CheckError::CircuitIdMismatch`). This pins that barrier for the cross
+    /// product of every auxiliary id and every `ProofInputs` variant, which is
+    /// the construction the per-sub-proof `AuxiliaryMemberIdInSubProof` refusal
+    /// is the second line of defence against.
+    #[test]
+    fn no_sub_proof_variant_can_declare_an_auxiliary_member_id() {
+        let aux = [
+            CircuitId::RevokeUnset { depth: 10 },
+            CircuitId::RevokeHiddenRef { depth: 10, set_depth: 4 },
+            CircuitId::HiddenIssuer { depth: 8 },
+            CircuitId::HolderPok,
+            CircuitId::HolderSet { depth: 8 },
+        ];
+        for id in aux {
+            // The pushes below are feature-gated; in a build with neither the
+            // vec is complete as written.
+            #[cfg_attr(
+                not(any(feature = "dual-leaf", feature = "extended-fragment")),
+                allow(unused_mut)
+            )]
+            let mut variants: Vec<(&str, ProofInputs)> = vec![
+                (
+                    "scan",
+                    ProofInputs::Scan {
+                        id: id.clone(),
+                        commitments: vec![fh("0x1")],
+                        pattern_is_const: [false, false, false],
+                        pattern_const_enc: [fh("0x0"), fh("0x0"), fh("0x0")],
+                        rows: vec![],
+                        row_count: 0,
+                        attribution: vec![false],
+                    },
+                ),
+                (
+                    "filter_int",
+                    ProofInputs::FilterInt {
+                        id: id.clone(),
+                        operand_enc: fh("0x0"),
+                        op: FilterOp::Gt,
+                        bound: 1,
+                        expected: true,
+                    },
+                ),
+                (
+                    "filter_f64",
+                    ProofInputs::FilterF64 {
+                        id: id.clone(),
+                        operand_enc: fh("0x0"),
+                        op: FilterOp::Gt,
+                        b_bits: 1,
+                        expected: true,
+                    },
+                ),
+                (
+                    "filter_signed_int",
+                    ProofInputs::FilterSignedInt {
+                        id: id.clone(),
+                        operand_enc: fh("0x0"),
+                        op: FilterOp::Gt,
+                        bound_neg: false,
+                        bound: 1,
+                        expected: true,
+                    },
+                ),
+                (
+                    "filter_decimal",
+                    ProofInputs::FilterDecimal {
+                        id: id.clone(),
+                        operand_enc: fh("0x0"),
+                        op: FilterOp::Gt,
+                        bound_neg: false,
+                        bound_scaled: 1,
+                        expected: true,
+                    },
+                ),
+                (
+                    "join_eq",
+                    ProofInputs::JoinEq {
+                        id: id.clone(),
+                        commit_a: fh("0x1"),
+                        commit_b: fh("0x2"),
+                        join_commitment: fh("0x3"),
+                        slot_a: 0,
+                        slot_b: 1,
+                    },
+                ),
+            ];
+            #[cfg(feature = "dual-leaf")]
+            {
+                variants.push((
+                    "filter_value_dl",
+                    ProofInputs::FilterValueDl {
+                        id: id.clone(),
+                        operand_enc: fh("0x0"),
+                        op: FilterOp::Gt,
+                        bound: 1,
+                        datatype_const: fh("0x0"),
+                        expected: true,
+                    },
+                ));
+                variants.push((
+                    "filter_value_dl_f64",
+                    ProofInputs::FilterValueDlF64 {
+                        id: id.clone(),
+                        operand_enc: fh("0x0"),
+                        op: FilterOp::Gt,
+                        b_bits: 1,
+                        datatype_const: fh("0x0"),
+                        expected: true,
+                    },
+                ));
+                variants.push((
+                    "filter_value_dl_decimal",
+                    ProofInputs::FilterValueDlDecimal {
+                        id: id.clone(),
+                        operand_enc: fh("0x0"),
+                        op: FilterOp::Gt,
+                        bound_neg: false,
+                        bound_scaled: 1,
+                        datatype_const: fh("0x0"),
+                        expected: true,
+                    },
+                ));
+                variants.push((
+                    "filter_value_dl_datetime",
+                    ProofInputs::FilterValueDlDateTime {
+                        id: id.clone(),
+                        operand_enc: fh("0x0"),
+                        op: FilterOp::Gt,
+                        bound_neg: false,
+                        bound_scaled_epoch: 1,
+                        datatype_const: fh("0x0"),
+                        expected: true,
+                    },
+                ));
+                variants.push((
+                    "filter_value_dl_bool",
+                    ProofInputs::FilterValueDlBool {
+                        id: id.clone(),
+                        operand_enc: fh("0x0"),
+                        op: FilterOp::Gt,
+                        bound: 1,
+                        datatype_const: fh("0x0"),
+                        expected: true,
+                    },
+                ));
+            }
+            #[cfg(feature = "extended-fragment")]
+            variants.push((
+                "path_reach",
+                ProofInputs::PathReach {
+                    id: id.clone(),
+                    commitments: vec![fh("0x1")],
+                    pred_enc: fh("0x11"),
+                    src_enc: fh("0x22"),
+                    dst_enc: fh("0x33"),
+                    allow_zero: false,
+                    depth_bound: 4,
+                    attribution: vec![true],
+                },
+            ));
+            for (what, inputs) in variants {
+                assert_ne!(
+                    derive_id(&inputs).as_ref(),
+                    Some(&id),
+                    "{} must not re-derive the auxiliary member {}",
+                    what,
+                    id.label()
+                );
+            }
+        }
     }
 
     // sq-r6dq: the hidden-issuer trust-anchor derivation
@@ -8422,7 +10969,7 @@ mod tests {
         // with the declared/policy pair reported.
         for declared in [3u32, 5, 0, 31] {
             m.hidden_issuer_attestations = vec![mk(declared)];
-            match bind_hidden_issuer_attestations(&m, &k, &prover, &work, &fh("0x2a")) {
+            match bind_hidden_issuer_attestations(&m, &k, &prover, &work, &fh("0x2a"), &AuthenticatedMethods::new()) {
                 Err(CheckError::HiddenIssuerDepthMismatch { declared: d, policy: p }) => {
                     assert_eq!(d, declared, "the REJECTED declared depth is reported");
                     assert_eq!(p, policy_depth, "the POLICY depth is reported");
@@ -8438,7 +10985,7 @@ mod tests {
         // commitment check, which rejects for a DIFFERENT (non-depth) reason. This is
         // the half that fails if the gate is inverted (`==` instead of `!=`).
         m.hidden_issuer_attestations = vec![mk(policy_depth)];
-        match bind_hidden_issuer_attestations(&m, &k, &prover, &work, &fh("0x2a")) {
+        match bind_hidden_issuer_attestations(&m, &k, &prover, &work, &fh("0x2a"), &AuthenticatedMethods::new()) {
             Err(CheckError::HiddenIssuerUnreferencedCommitment { .. }) => {}
             other => panic!(
                 "a MATCHING declared depth must pass the depth gate and fail later on \
@@ -8451,12 +10998,80 @@ mod tests {
         m.hidden_issuer_attestations = vec![mk(policy_depth), mk(policy_depth + 1)];
         assert!(
             matches!(
-                bind_hidden_issuer_attestations(&m, &k, &prover, &work, &fh("0x2a")),
+                bind_hidden_issuer_attestations(&m, &k, &prover, &work, &fh("0x2a"), &AuthenticatedMethods::new()),
                 Err(CheckError::HiddenIssuerUnreferencedCommitment { .. })
                     | Err(CheckError::HiddenIssuerDepthMismatch { .. })
             ),
             "a mixed batch must still be rejected fail-closed"
         );
+    }
+
+    /// Every hidden-issuer entry's declared `m` must equal the message its proof
+    /// is checked against, including when a clear attestation over the same
+    /// commitment supplied the method (where the pre-filter does not read the
+    /// hidden declarations), and including a second entry over one commitment.
+    /// The proof bytes are a placeholder: the declared-message check runs before
+    /// any proof is decoded, so an honest declaration reaches the decode instead.
+    #[test]
+    fn every_hidden_issuer_entry_must_declare_the_message_its_proof_is_checked_against() {
+        use crate::manifest::HiddenIssuerAttestation;
+        use sparq_zk::commit::CommitmentMethod;
+        let sk = sparq_zk::sig::SecretKey::from_seed(1);
+        let depth = 4u32;
+        let k = KeySet::from_hex_keys([sparq_zk::sig::public_key_to_hex(&sk.public_key())])
+            .with_hidden_issuer_depth(depth);
+        let c = Fr::from(100u64);
+        let salt = Fr::from(7u64);
+        let status_ref = status_ref_digest(
+            &status_list_id_to_field(TEST_STATUS_LIST),
+            TEST_STATUS_INDEX,
+            TEST_STATUS_VERSION,
+        );
+        let scheme = sparq_zk::sig::scheme_iri_to_field(CommitmentMethod::DualLeafV2.scheme_iri());
+        let honest =
+            sparq_zk::sig::presentation_message_with_status_and_scheme(&c, &salt, &status_ref, &scheme);
+        let entry = |m: &Fr| HiddenIssuerAttestation {
+            commitment: FieldHex::from_field(&c),
+            depth,
+            key_set_root: fh("0x0"),
+            message: fh(&field_to_hex(m)),
+            salt: Some(FieldHex::from_field(&salt)),
+            proof_hex: "00".into(),
+        };
+
+        let mut m = minimal_manifest("SELECT * WHERE { ?s <http://ex/p> ?o }");
+        m.sub_proofs = vec![crate::manifest::SubProof {
+            inputs: flat_scan_with_commit(c),
+            proof_hex: String::new(),
+        }];
+        m.revocation = Some(test_revocation());
+        let mut att = test_attestation(c, salt, &sk);
+        att.signature = sk.sign_presentation_with_status_and_scheme(&c, &salt, &status_ref, &scheme);
+        m.commitment_attestations = vec![att];
+        let methods = bind_issuer_attestations(&m, &k, &std::collections::BTreeSet::new())
+            .expect("the clear attestation authenticates DualLeafV2");
+        let prover = CircuitProver::from_crate_root();
+        let work = std::env::temp_dir().join("sq_hidden_declared_message_gate");
+        let run = |entries: Vec<HiddenIssuerAttestation>| {
+            let mut mm = m.clone();
+            mm.hidden_issuer_attestations = entries;
+            bind_hidden_issuer_attestations(&mm, &k, &prover, &work, &fh("0x2a"), &methods)
+        };
+
+        assert!(
+            matches!(run(vec![entry(&honest)]), Err(CheckError::HiddenIssuerMalformedProof)),
+            "an honest declaration passes the message check and reaches the proof decode"
+        );
+        for entries in [
+            vec![entry(&Fr::from(1u64))],
+            vec![entry(&honest), entry(&Fr::from(1u64))],
+        ] {
+            let r = run(entries);
+            assert!(
+                matches!(r, Err(CheckError::HiddenIssuerMessageMismatch { .. })),
+                "a declared message other than the checked one is refused, got {r:?}"
+            );
+        }
     }
 
     // EMPIRICAL anchor for audit #1: the reconstruction must equal
@@ -8792,6 +11407,77 @@ mod tests {
         assert!(decode_artifacts(&[0, 0, 0, 1, 9]).is_none()); // pi prefix missing
     }
 
+    /// The dedicated BIT-DOMAIN boolean member's public-input vector is
+    /// BYTE-IDENTICAL to the shared integer member's for the same field values —
+    /// the layout claim the `FilterValueDlBool` arm above rests on. Which MEMBER a
+    /// proof is for is pinned by the canonical-vk recompute over the declared
+    /// `CircuitId`, not by this vector, so the two arms must not drift apart.
+    #[cfg(feature = "dual-leaf")]
+    #[test]
+    fn filter_value_dl_bool_reconstruction_matches_the_integer_layout() {
+        let enc = fh("0x1a9c000000000000000000000000000000000000000000000000000000000001");
+        let dt = crate::manifest::boolean_lane_const_v2();
+        let challenge = fh("0x2a");
+        let shared = ProofInputs::FilterValueDl {
+            id: CircuitId::FilterValueDl,
+            operand_enc: enc.clone(),
+            op: FilterOp::Ge,
+            bound: 1,
+            datatype_const: dt.clone(),
+            expected: true,
+        };
+        let dedicated = ProofInputs::FilterValueDlBool {
+            id: CircuitId::FilterValueDlBool,
+            operand_enc: enc.clone(),
+            op: FilterOp::Ge,
+            bound: 1,
+            datatype_const: dt.clone(),
+            expected: true,
+        };
+        let a = reconstruct_public_inputs(&shared, &challenge, 0).unwrap();
+        let b = reconstruct_public_inputs(&dedicated, &challenge, 0).unwrap();
+        // challenge + 5 declared fields.
+        assert_eq!(b.len(), 6 * 32);
+        assert_eq!(a, b, "the bool arm must emit the integer lane's byte layout");
+
+        // ...and it is SENSITIVE to each public field it claims to carry: the lane
+        // constant, the bound and the disclosed verdict all move the vector.
+        for moved in [
+            ProofInputs::FilterValueDlBool {
+                id: CircuitId::FilterValueDlBool,
+                operand_enc: enc.clone(),
+                op: FilterOp::Ge,
+                bound: 0,
+                datatype_const: dt.clone(),
+                expected: true,
+            },
+            ProofInputs::FilterValueDlBool {
+                id: CircuitId::FilterValueDlBool,
+                operand_enc: enc.clone(),
+                op: FilterOp::Ge,
+                bound: 1,
+                datatype_const: fh(
+                    "0x0000000000000000000000000000000000000000000000000000000000000009",
+                ),
+                expected: true,
+            },
+            ProofInputs::FilterValueDlBool {
+                id: CircuitId::FilterValueDlBool,
+                operand_enc: enc.clone(),
+                op: FilterOp::Ge,
+                bound: 1,
+                datatype_const: dt.clone(),
+                expected: false,
+            },
+        ] {
+            assert_ne!(
+                b,
+                reconstruct_public_inputs(&moved, &challenge, 0).unwrap(),
+                "every declared public field must move the reconstructed vector"
+            );
+        }
+    }
+
     /// Audit #4: the in-memory single-use store records a nonce on first sight
     /// (fresh => true) and rejects it on every subsequent sight (=> false).
     #[test]
@@ -8976,6 +11662,191 @@ mod tests {
             holder_pok_proofs: vec![],
             holder_set_proofs: vec![],
             fully_hidden_revocation: None,
+        }
+    }
+
+    /// A hidden-ONLY commitment carries no clear signature, so the commitment
+    /// method is recovered one step earlier: the hidden entry's PUBLIC `m` — the
+    /// value the bb gate byte-binds — is matched against the SAME verifier-built
+    /// candidate set. A method-bound `m` names THAT method, the method-unbound
+    /// `m` every existing manifest carries is `Unbound`, and an `m` matching no
+    /// candidate is REFUSED here (`HiddenIssuerMessageMismatch`) — the policy has
+    /// to apply to the method the bb gate binds, so an unmatched message cannot
+    /// be passed over. With no disclosed status reference there is no candidate
+    /// set at all, and the caller applies the policy to `Unbound`.
+    #[test]
+    fn a_hidden_only_commitment_authenticates_the_method_its_message_names() {
+        use crate::manifest::HiddenIssuerAttestation;
+        use sparq_zk::commit::CommitmentMethod;
+        let c = Fr::from(7u64);
+        let salt = Fr::from(11u64);
+        let status_ref = status_ref_digest(
+            &status_list_id_to_field(TEST_STATUS_LIST),
+            TEST_STATUS_INDEX,
+            TEST_STATUS_VERSION,
+        );
+        let with = |m: &Fr| {
+            let mut mani = minimal_manifest("");
+            mani.revocation = Some(test_revocation());
+            mani.hidden_issuer_attestations = vec![HiddenIssuerAttestation {
+                commitment: fh(&field_to_hex(&c)),
+                depth: 4,
+                key_set_root: fh("0x0"),
+                message: fh(&field_to_hex(m)),
+                salt: Some(fh(&field_to_hex(&salt))),
+                proof_hex: String::new(),
+            }];
+            mani
+        };
+
+        let bound = sparq_zk::sig::presentation_message_with_status_and_scheme(
+            &c,
+            &salt,
+            &status_ref,
+            &sparq_zk::sig::scheme_iri_to_field(CommitmentMethod::DualLeafV2.scheme_iri()),
+        );
+        assert_eq!(
+            authenticate_hidden_only_method(&with(&bound), &c, &salt, "c").ok(),
+            Some(HiddenOnlyMethod::Authenticated(AuthenticatedMethod::Bound(
+                CommitmentMethod::DualLeafV2
+            ))),
+            "a method-bound hidden `m` names its own method"
+        );
+
+        let unbound = sparq_zk::sig::commitment_message_with_status(&c, &salt, &status_ref);
+        assert_eq!(
+            authenticate_hidden_only_method(&with(&unbound), &c, &salt, "c").ok(),
+            Some(HiddenOnlyMethod::Authenticated(AuthenticatedMethod::Unbound)),
+            "the pre-existing method-unbound `m` authenticates no method"
+        );
+
+        assert!(
+            matches!(
+                authenticate_hidden_only_method(&with(&Fr::from(3u64)), &c, &salt, "c"),
+                Err(CheckError::HiddenIssuerMessageMismatch { .. })
+            ),
+            "an `m` matching no verifier-built candidate is refused, not passed over"
+        );
+
+        let mut malformed = with(&bound);
+        malformed.hidden_issuer_attestations[0].message = FieldHex("not-hex".into());
+        assert!(
+            matches!(
+                authenticate_hidden_only_method(&malformed, &c, &salt, "c"),
+                Err(CheckError::HiddenIssuerMessageMismatch { .. })
+            ),
+            "an `m` that does not decode is refused once a candidate set exists"
+        );
+
+        let mut no_rev = with(&bound);
+        no_rev.revocation = None;
+        assert_eq!(
+            authenticate_hidden_only_method(&no_rev, &c, &salt, "c").ok(),
+            Some(HiddenOnlyMethod::NoCandidateSet),
+            "with no disclosed status reference there is no candidate set to match"
+        );
+    }
+
+    /// The hidden-only path applies the relying party's [`MethodPolicy`] to the
+    /// method its `m` names, exactly as the clear path does: an attested V1 `m`
+    /// is refused by default, an unbound `m` is refused under
+    /// `require_method_bound`, and both pass under the matching opt-in.
+    #[test]
+    fn a_hidden_only_commitment_is_held_to_the_method_policy() {
+        use crate::manifest::HiddenIssuerAttestation;
+        use crate::method_auth::MethodPolicy;
+        use sparq_zk::commit::CommitmentMethod;
+        let sk = sparq_zk::sig::SecretKey::from_seed(1);
+        let keys = || KeySet::from_hex_keys([sparq_zk::sig::public_key_to_hex(&sk.public_key())]);
+        let c = Fr::from(100u64);
+        let salt = Fr::from(11u64);
+        let status_ref = status_ref_digest(
+            &status_list_id_to_field(TEST_STATUS_LIST),
+            TEST_STATUS_INDEX,
+            TEST_STATUS_VERSION,
+        );
+        let with = |m: &Fr| {
+            let mut mani = minimal_manifest("SELECT * WHERE { ?s <http://ex/p> ?o }");
+            mani.sub_proofs = vec![crate::manifest::SubProof {
+                inputs: flat_scan_with_commit(c),
+                proof_hex: String::new(),
+            }];
+            mani.revocation = Some(test_revocation());
+            mani.hidden_issuer_attestations = vec![HiddenIssuerAttestation {
+                commitment: FieldHex::from_field(&c),
+                depth: 4,
+                key_set_root: fh("0x0"),
+                message: fh(&field_to_hex(m)),
+                salt: Some(fh(&field_to_hex(&salt))),
+                proof_hex: String::new(),
+            }];
+            mani
+        };
+        let covered: std::collections::BTreeSet<String> = [field_to_hex(&c)].into();
+        let bound = |method: CommitmentMethod| {
+            sparq_zk::sig::presentation_message_with_status_and_scheme(
+                &c,
+                &salt,
+                &status_ref,
+                &sparq_zk::sig::scheme_iri_to_field(method.scheme_iri()),
+            )
+        };
+
+        let v1 = with(&bound(CommitmentMethod::DualLeafV1));
+        let err = bind_issuer_attestations(&v1, &keys(), &covered).unwrap_err();
+        assert!(
+            matches!(err, CheckError::MethodNotAdmitted { .. }),
+            "an attested V1 hidden `m` is refused by the default policy, got {err:?}"
+        );
+        assert!(
+            bind_issuer_attestations(
+                &v1,
+                &keys().with_method_policy(MethodPolicy::current().admit_legacy_dual_leaf_v1()),
+                &covered
+            )
+            .is_ok(),
+            "the V1 opt-in admits it"
+        );
+
+        let unbound =
+            with(&sparq_zk::sig::commitment_message_with_status(&c, &salt, &status_ref));
+        let err = bind_issuer_attestations(&unbound, &keys(), &covered).unwrap_err();
+        assert!(
+            matches!(err, CheckError::MethodNotAuthenticated { .. }),
+            "the default policy refuses an unbound hidden `m`, got {err:?}"
+        );
+        assert!(
+            bind_issuer_attestations(
+                &unbound,
+                &keys().with_method_policy(MethodPolicy::current().admit_unbound()),
+                &covered,
+            )
+            .is_ok(),
+            "the admit_unbound downgrade accepts an unbound hidden `m`"
+        );
+
+        assert!(
+            bind_issuer_attestations(&with(&bound(CommitmentMethod::DualLeafV2)), &keys(), &covered)
+                .is_ok(),
+            "a V2 hidden `m` is admitted by default"
+        );
+
+        // An `m` matching NO candidate is refused under BOTH policies. Under the
+        // strict one the refusal must not depend on the message being read later:
+        // the policy applies to the method the bb gate would bind, and no method
+        // is established here at all.
+        for (label, ks) in [
+            ("default", keys()),
+            (
+                "require_method_bound",
+                keys().with_method_policy(MethodPolicy::current().require_method_bound()),
+            ),
+        ] {
+            let err = bind_issuer_attestations(&with(&Fr::from(1u64)), &ks, &covered).unwrap_err();
+            assert!(
+                matches!(err, CheckError::HiddenIssuerMessageMismatch { .. }),
+                "[{label}] an unmatched hidden `m` is refused in the pre-filter, got {err:?}"
+            );
         }
     }
 
@@ -9309,6 +12180,120 @@ mod tests {
         );
     }
 
+    /// A HIDDEN-ONLY manifest: one scan over `c`, no clear attestation, and one
+    /// hidden-issuer entry per `salts` element — so `resolve_commitment_salt` must
+    /// take the hidden fallback.
+    fn hidden_only_with_salts(c: Fr, salts: &[Option<FieldHex>]) -> ProofManifest {
+        let mut m = minimal_manifest("SELECT * WHERE { ?s <http://ex/p> ?o }");
+        m.sub_proofs = vec![crate::manifest::SubProof {
+            inputs: flat_scan_with_commit(c),
+            proof_hex: String::new(),
+        }];
+        m.hidden_issuer_attestations = salts
+            .iter()
+            .map(|salt| crate::manifest::HiddenIssuerAttestation {
+                commitment: FieldHex::from_field(&c),
+                depth: 4,
+                key_set_root: fh("0x8"),
+                message: fh("0x9"),
+                salt: salt.clone(),
+                proof_hex: String::new(),
+            })
+            .collect();
+        assert!(
+            m.commitment_attestations.is_empty(),
+            "the fixture must be HIDDEN-ONLY — a clear attestation would supply the salt \
+             by the preferred path and the hidden fallback would go untested"
+        );
+        m
+    }
+
+    /// The hidden fallback is an AGREEMENT over every entry over the commitment, so
+    /// one entry omitting its salt refuses in BOTH listing orders. Before the
+    /// agreement rule, `[salt, None]` resolved (the first entry won) while
+    /// `[None, salt]` did not — the verdict depended on prover-chosen order.
+    #[test]
+    fn hidden_only_missing_salt_refuses_in_either_order() {
+        let c = Fr::from(4242u64);
+        let salt = FieldHex::from_field(&Fr::from(1357u64));
+
+        let none_first = hidden_only_with_salts(c, &[None, Some(salt.clone())]);
+        let salt_first = hidden_only_with_salts(c, &[Some(salt.clone()), None]);
+        assert_eq!(
+            resolve_commitment_salt(&none_first, &c),
+            resolve_commitment_salt(&salt_first, &c),
+            "the resolved salt must not depend on the order the entries are listed in"
+        );
+        assert_eq!(
+            resolve_commitment_salt(&salt_first, &c),
+            None,
+            "an entry over this commitment with NO salt must stop the salt resolving \
+             (fail closed), whichever position it is listed in"
+        );
+
+        // CONTROL: the same fixture with the salt-less entry dropped resolves — so the
+        // refusals above are the agreement rule, not a broken fixture.
+        assert_eq!(
+            resolve_commitment_salt(&hidden_only_with_salts(c, &[Some(salt)]), &c),
+            Some(Fr::from(1357u64)),
+            "one entry carrying a decodable salt must still resolve it"
+        );
+    }
+
+    /// Two hidden-issuer entries declaring DIFFERENT salts for one commitment are
+    /// refused in either order, rather than letting the first-listed salt win and
+    /// never reading the second.
+    #[test]
+    fn hidden_only_disagreeing_salts_are_refused_in_either_order() {
+        let c = Fr::from(4242u64);
+        let a = FieldHex::from_field(&Fr::from(1357u64));
+        let b = FieldHex::from_field(&Fr::from(2468u64));
+
+        for (first, second) in [(&a, &b), (&b, &a)] {
+            let m = hidden_only_with_salts(c, &[Some(first.clone()), Some(second.clone())]);
+            assert_eq!(
+                resolve_commitment_salt(&m, &c),
+                None,
+                "two hidden-issuer entries disagreeing on the salt must refuse to resolve \
+                 one, not take the first listed: {:?} then {:?}",
+                first,
+                second
+            );
+        }
+    }
+
+    /// Agreement is on the DECODED field element, not the hex text: two entries
+    /// whose salts are spelled differently but decode to the same element agree, and
+    /// a malformed salt on any entry refuses.
+    #[test]
+    fn hidden_only_equal_salts_agree_across_hex_spellings() {
+        let c = Fr::from(4242u64);
+        let salt = Fr::from(1357u64);
+        // 1357 == 0x54d: the padded 64-nibble spelling, a short one, and an
+        // upper-case one all decode to the same element.
+        let padded = FieldHex::from_field(&salt);
+        assert_ne!(padded.0, "0x54d", "the two spellings must differ as TEXT");
+        for spelling in [fh("0x54d"), fh("0x54D"), padded.clone()] {
+            let m = hidden_only_with_salts(c, &[Some(padded.clone()), Some(spelling.clone())]);
+            assert_eq!(
+                resolve_commitment_salt(&m, &c),
+                Some(salt),
+                "entries agreeing on the decoded salt must resolve it, however it is \
+                 spelled: {:?}",
+                spelling
+            );
+        }
+
+        // A salt that does not decode refuses, so agreement cannot be reached by
+        // two entries that are equal as text but malformed.
+        let bad = hidden_only_with_salts(c, &[Some(fh("0xnope")), Some(fh("0xnope"))]);
+        assert_eq!(
+            resolve_commitment_salt(&bad, &c),
+            None,
+            "a malformed salt must never resolve, even if every entry repeats it"
+        );
+    }
+
     // ---------------------------------------------------------------
     // sq-6qe: the ACCEPTED-SET trust anchor (host side).
     // ---------------------------------------------------------------
@@ -9448,6 +12433,354 @@ mod tests {
             "2 curated entries fit a 2^1 tree"
         );
     }
+
+    // --- sq-j506: the method-aware pattern-constant encoder + the two named
+    // refusals over a scan's authenticated commitment methods. ---
+
+    /// The two-commitment scan the mixed-method tests resolve over.
+    fn scan_over(commitments: &[Fr]) -> ProofInputs {
+        ProofInputs::Scan {
+            id: CircuitId::Scan { k: commitments.len() as u32, n: 16, r: 4 },
+            commitments: commitments.iter().map(FieldHex::from_field).collect(),
+            pattern_is_const: [false, true, false],
+            pattern_const_enc: [fh("0x0"), fh("0x2"), fh("0x0")],
+            rows: vec![],
+            row_count: 0,
+            attribution: vec![false; commitments.len()],
+        }
+    }
+
+    /// THE REASON THE GATE EXISTS: the SAME pattern constant encodes to DIFFERENT
+    /// fields under the string-canonical and the V2 dual-leaf methods, so one
+    /// `pattern_const_enc` vector cannot answer both.
+    #[cfg(feature = "dual-leaf")]
+    #[test]
+    fn a_pattern_constant_encodes_differently_under_each_method() {
+        let c = Some(oxrdf::Term::NamedNode(
+            oxrdf::NamedNode::new("http://ex/p").expect("a valid IRI"),
+        ));
+        let canonical = encode_pattern_slot(
+            &c,
+            AuthenticatedMethod::Bound(sparq_zk::commit::CommitmentMethod::StringCanonicalV1),
+        )
+        .expect("the string-canonical encoder is always available");
+        let v2 = encode_pattern_slot(
+            &c,
+            AuthenticatedMethod::Bound(sparq_zk::commit::CommitmentMethod::DualLeafV2),
+        )
+        .expect("the V2 encoder is available under the dual-leaf feature");
+        assert_ne!(
+            canonical, v2,
+            "if these agreed, encoding a pattern constant under the wrong method would be harmless and this gate would be pointless"
+        );
+        // And the method-UNBOUND default is the string-canonical encoder, so the
+        // empty-map stage-1 behaviour is byte-identical to the old behaviour.
+        assert_eq!(
+            encode_pattern_slot(&c, AuthenticatedMethod::Unbound),
+            Some(canonical),
+            "an unbound commitment must keep the string-canonical encoding"
+        );
+    }
+
+    /// A variable slot encodes to the `0x0` filler under EVERY method: the filler
+    /// is not method-dependent, so a variable slot cannot be made to differ.
+    #[test]
+    fn a_variable_slot_is_the_filler_under_every_method() {
+        for method in [
+            AuthenticatedMethod::Unbound,
+            AuthenticatedMethod::Bound(sparq_zk::commit::CommitmentMethod::StringCanonicalV1),
+        ] {
+            assert_eq!(encode_pattern_slot(&None, method), Some(fh("0x0")));
+        }
+    }
+
+    /// THE HEADLINE REFUSAL: a `K > 1` scan whose two commitments carry different
+    /// authenticated methods is refused by name, not resolved to either.
+    #[cfg(feature = "dual-leaf")]
+    #[test]
+    fn a_scan_mixing_commitment_methods_is_refused_by_name() {
+        let (a, b) = (Fr::from(100u64), Fr::from(200u64));
+        let mut methods = AuthenticatedMethods::new();
+        methods.insert(
+            field_to_hex(&a),
+            AuthenticatedMethod::Bound(sparq_zk::commit::CommitmentMethod::StringCanonicalV1),
+        );
+        methods.insert(
+            field_to_hex(&b),
+            AuthenticatedMethod::Bound(sparq_zk::commit::CommitmentMethod::DualLeafV2),
+        );
+        let mut m = minimal_manifest("SELECT * WHERE { ?s <http://ex/p> ?o }");
+        m.sub_proofs = vec![crate::manifest::SubProof {
+            inputs: scan_over(&[a, b]),
+            proof_hex: String::new(),
+        }];
+        match bind_scan_pattern_methods(&m, &methods) {
+            Err(CheckError::ScanPatternMethodsMixed { proof, .. }) => assert_eq!(proof, 0),
+            other => panic!("a mixed-method scan must be refused by name, got {:?}", other),
+        }
+        // And the infallible resolver used inside the comparison closures reports
+        // no method, so every pattern comparison on this scan matches nothing.
+        assert_eq!(
+            resolved_method(&m.sub_proofs[0].inputs, &methods),
+            None,
+            "a mixed-method scan must resolve to no encoder (fail-closed)"
+        );
+        let consts = [None, None, None];
+        assert!(
+            !scan_matches_pattern(&m.sub_proofs[0].inputs, &consts, None),
+            "a scan with no resolved encoder must match no pattern"
+        );
+    }
+
+    /// The CONTROL for the refusal above: `Unbound` and `Bound(StringCanonicalV1)`
+    /// are distinct map entries that share ONE encoder, so a scan mixing those two
+    /// is NOT a mixed-encoder scan and is accepted -- and it resolves to the BOUND
+    /// entry, so the scan is held to the attested method rather than the default.
+    #[test]
+    fn a_scan_mixing_unbound_with_string_canonical_is_accepted() {
+        let (a, b) = (Fr::from(100u64), Fr::from(200u64));
+        let mut methods = AuthenticatedMethods::new();
+        methods.insert(
+            field_to_hex(&b),
+            AuthenticatedMethod::Bound(sparq_zk::commit::CommitmentMethod::StringCanonicalV1),
+        );
+        // `a` is deliberately absent => Unbound.
+        let mut m = minimal_manifest("SELECT * WHERE { ?s <http://ex/p> ?o }");
+        m.sub_proofs = vec![crate::manifest::SubProof {
+            inputs: scan_over(&[a, b]),
+            proof_hex: String::new(),
+        }];
+        assert!(bind_scan_pattern_methods(&m, &methods).is_ok());
+        assert_eq!(
+            resolved_method(&m.sub_proofs[0].inputs, &methods),
+            Some(AuthenticatedMethod::Bound(
+                sparq_zk::commit::CommitmentMethod::StringCanonicalV1
+            )),
+            "a bound entry must win over the unbound default"
+        );
+    }
+
+    /// An EMPTY map -- what the stage-1 pattern gates are fed -- resolves every
+    /// scan to the unbound default, so those gates keep their old behaviour.
+    #[test]
+    fn an_empty_method_map_resolves_every_scan_to_the_unbound_default() {
+        let mut m = minimal_manifest("SELECT * WHERE { ?s <http://ex/p> ?o }");
+        m.sub_proofs = vec![crate::manifest::SubProof {
+            inputs: scan_over(&[Fr::from(100u64), Fr::from(200u64)]),
+            proof_hex: String::new(),
+        }];
+        let empty = AuthenticatedMethods::new();
+        assert!(bind_scan_pattern_methods(&m, &empty).is_ok());
+        assert_eq!(
+            resolved_method(&m.sub_proofs[0].inputs, &empty),
+            Some(AuthenticatedMethod::Unbound)
+        );
+    }
+
+    /// THE SITE-LEVEL RULE (sq-j506): the query-binding gates compare each pattern
+    /// constant under the encoder of the scan's AUTHENTICATED method.
+    ///
+    /// A dual-leaf-attested scan whose constants are STRING-CANONICAL-encoded
+    /// therefore answers no pattern and is refused, and the same scan with
+    /// V2-encoded constants is accepted — while a string-canonical-attested scan
+    /// with string-canonical constants is still accepted, so the refusal is about
+    /// the method and not about the encoding. Under the empty map these gates
+    /// compared string-canonically whatever the attested method was, so the first
+    /// case was accepted and the second refused: exactly backwards.
+    #[cfg(feature = "dual-leaf")]
+    #[test]
+    fn the_pattern_gates_compare_constants_under_the_authenticated_method() {
+        use sparq_zk::commit::CommitmentMethod;
+        const Q: &str = "SELECT * WHERE { ?s <http://ex/p> ?o }";
+        let commitment = Fr::from(100u64);
+        let predicate = Some(oxrdf::Term::NamedNode(
+            oxrdf::NamedNode::new("http://ex/p").expect("a valid IRI"),
+        ));
+        let encoded = |m: CommitmentMethod| {
+            encode_pattern_slot(&predicate, AuthenticatedMethod::Bound(m))
+                .expect("every method here encodes an IRI")
+        };
+        let scan_with = |enc: FieldHex| ProofInputs::Scan {
+            id: CircuitId::Scan { k: 1, n: 16, r: 4 },
+            commitments: vec![FieldHex::from_field(&commitment)],
+            pattern_is_const: [false, true, false],
+            pattern_const_enc: [fh("0x0"), enc, fh("0x0")],
+            rows: vec![],
+            row_count: 0,
+            attribution: vec![false],
+        };
+        let under = |m: CommitmentMethod| {
+            let mut methods = AuthenticatedMethods::new();
+            methods.insert(field_to_hex(&commitment), AuthenticatedMethod::Bound(m));
+            methods
+        };
+        let manifest_with = |enc: FieldHex| {
+            let mut m = minimal_manifest(Q);
+            m.sub_proofs = vec![crate::manifest::SubProof {
+                inputs: scan_with(enc),
+                proof_hex: String::new(),
+            }];
+            m
+        };
+
+        // A correctly encoded scan passes for EVERY method with an encoder here.
+        for method in [
+            CommitmentMethod::StringCanonicalV1,
+            CommitmentMethod::DualLeafV1,
+            CommitmentMethod::DualLeafV2,
+        ] {
+            let m = manifest_with(encoded(method));
+            assert!(
+                bind_query_correctness(&m, &under(method)).is_ok(),
+                "a correctly encoded scan must pass under {:?}",
+                method
+            );
+        }
+
+        // The SAME scan, string-canonical-encoded, under a dual-leaf-attested
+        // commitment: refused, because it answers no pattern.
+        let canonical = encoded(CommitmentMethod::StringCanonicalV1);
+        let v2 = encoded(CommitmentMethod::DualLeafV2);
+        assert_ne!(canonical, v2, "the two encodings must differ, or this is vacuous");
+        let m = manifest_with(canonical);
+        let v2_methods = under(CommitmentMethod::DualLeafV2);
+        assert!(
+            bind_query_correctness(&m, &v2_methods).is_err(),
+            "a dual-leaf-attested scan with string-canonical constants must be refused"
+        );
+
+        // The DECLARATION gate reads the same map: declaring this scan as the one
+        // answering pattern 0 is consistent only under the attested encoder, so the
+        // string-canonical scan is refused there too, and the V2 one is accepted.
+        let mut declared = m.clone();
+        declared.pattern_scans = vec![vec![0]];
+        assert!(
+            check_pattern_scans(&declared, &v2_methods).is_err(),
+            "a declaration naming a scan whose constants are encoded under another \
+method must be refused"
+        );
+        let mut declared_ok = manifest_with(v2);
+        declared_ok.pattern_scans = vec![vec![0]];
+        assert!(
+            check_pattern_scans(&declared_ok, &v2_methods).is_ok(),
+            "the same declaration under the attested encoder must be accepted"
+        );
+    }
+
+    /// THE WIRING (sq-j506): the same rule through `prefilter_manifest_structure`,
+    /// where the map the gates read is the one stage 2d authenticated.
+    ///
+    /// The scan's commitment is attested under the V2 DUAL-LEAF scheme, so the
+    /// pre-filter must compare its pattern constants under the V2 encoder: the
+    /// string-canonical-encoded scan is refused and the V2-encoded one passes the
+    /// pattern gates. Replacing the map at any comparison site with an empty one
+    /// swaps both verdicts, so this test covers the wiring and not only the gate.
+    #[cfg(feature = "dual-leaf")]
+    #[test]
+    fn the_prefilter_feeds_the_pattern_gates_the_authenticated_map() {
+        use sparq_zk::commit::CommitmentMethod;
+        const Q: &str = "SELECT * WHERE { ?s <http://ex/p> ?o }";
+        let sk = sparq_zk::sig::SecretKey::from_seed(1);
+        let key_set =
+            KeySet::from_hex_keys([sparq_zk::sig::public_key_to_hex(&sk.public_key())]);
+        let commitment = Fr::from(100u64);
+        let salt = Fr::from(7u64);
+        let predicate = Some(oxrdf::Term::NamedNode(
+            oxrdf::NamedNode::new("http://ex/p").expect("a valid IRI"),
+        ));
+        // An attestation over the V2 DUAL-LEAF scheme, so stage 2d authenticates
+        // that method rather than the string-canonical one the other fixtures use.
+        let list_id = sparq_zk::sig::status_list_id_to_field(TEST_STATUS_LIST);
+        let status_ref =
+            sparq_zk::sig::status_ref_digest(&list_id, TEST_STATUS_INDEX, TEST_STATUS_VERSION);
+        let attestation = crate::manifest::CommitmentAttestation {
+            commitment: FieldHex::from_field(&commitment),
+            issuer_public_key: sparq_zk::sig::public_key_to_hex(&sk.public_key()),
+            signature: sk.sign_presentation_with_status_and_scheme(
+                &commitment,
+                &salt,
+                &status_ref,
+                &sparq_zk::sig::scheme_iri_to_field(
+                    CommitmentMethod::DualLeafV2.scheme_iri(),
+                ),
+            ),
+            cryptosuite: sparq_zk::sig::SignatureScheme::Poseidon2SchnorrV1
+                .cryptosuite_iri()
+                .to_string(),
+            salt: Some(FieldHex::from_field(&salt)),
+            status: Some(crate::manifest::AttestedStatusRef {
+                index: Some(TEST_STATUS_INDEX),
+                version: Some(TEST_STATUS_VERSION),
+                index_commitment: None,
+                ref_commitment: None,
+            }),
+            holder: None,
+        };
+        let manifest_with = |method: CommitmentMethod| {
+            let enc = encode_pattern_slot(&predicate, AuthenticatedMethod::Bound(method))
+                .expect("every method here encodes an IRI");
+            let mut m = minimal_manifest(Q);
+            m.revocation = Some(test_revocation());
+            m.commitment_attestations = vec![attestation.clone()];
+            m.attributions = vec![vec![0]];
+            m.sub_proofs = vec![crate::manifest::SubProof {
+                inputs: ProofInputs::Scan {
+                    id: CircuitId::Scan { k: 1, n: 16, r: 4 },
+                    commitments: vec![FieldHex::from_field(&commitment)],
+                    pattern_is_const: [false, true, false],
+                    pattern_const_enc: [fh("0x0"), enc, fh("0x0")],
+                    rows: vec![],
+                    row_count: 0,
+                    attribution: vec![false],
+                },
+                proof_hex: String::new(),
+            }];
+            m
+        };
+        let policy = RevocationPolicy::accept_version(TEST_STATUS_VERSION).with_snapshot(
+            status_snapshot(TEST_STATUS_LIST, TEST_STATUS_VERSION, vec![0u8, 0]),
+        );
+        // Correctly encoded for the ATTESTED method: the pattern gates pass.
+        let good = manifest_with(CommitmentMethod::DualLeafV2);
+        assert!(
+            prefilter_manifest_structure(&good, &key_set, &policy).is_ok(),
+            "a V2-attested scan with V2-encoded constants must pass the pre-filter"
+        );
+        // String-canonical constants under the SAME V2 attestation: refused.
+        let bad = manifest_with(CommitmentMethod::StringCanonicalV1);
+        assert!(
+            prefilter_manifest_structure(&bad, &key_set, &policy).is_err(),
+            "a V2-attested scan with string-canonical constants must be refused"
+        );
+    }
+
+    /// THE SECOND NAMED REFUSAL: a method with no pattern-constant encoding is
+    /// refused rather than compared under an encoder it was never derived under.
+    #[cfg(feature = "commitment-value-only")]
+    #[test]
+    fn a_scan_under_a_non_encodable_method_is_refused_by_name() {
+        let a = Fr::from(100u64);
+        let mut methods = AuthenticatedMethods::new();
+        methods.insert(
+            field_to_hex(&a),
+            AuthenticatedMethod::Bound(sparq_zk::commit::CommitmentMethod::ValueOnlyV1),
+        );
+        let mut m = minimal_manifest("SELECT * WHERE { ?s <http://ex/p> ?o }");
+        m.sub_proofs = vec![crate::manifest::SubProof {
+            inputs: scan_over(&[a]),
+            proof_hex: String::new(),
+        }];
+        match bind_scan_pattern_methods(&m, &methods) {
+            Err(CheckError::ScanPatternMethodNotEncodable { proof, .. }) => {
+                assert_eq!(proof, 0)
+            }
+            other => panic!(
+                "a value-only scan has no pattern-constant encoding and must be refused by name, got {:?}",
+                other
+            ),
+        }
+    }
+
 }
 
 // sq-3kd2g.6: FAIL-CLOSED wave-1 fragment DISPATCH tests — the
@@ -9877,6 +13210,76 @@ mod fragment_dispatch_tests {
     const OUTSIDE: &str =
         "SELECT * WHERE { ?s <http://ex/p> ?o OPTIONAL { ?o <http://ex/q> ?r } }";
 
+    /// sq-j506: honestly attest every committed graph a routing fixture
+    /// references, with a distinct salt each, and return the key set that trusts
+    /// the issuer.
+    ///
+    /// Stage 2d — the issuer-attestation and method-authentication gate — now runs
+    /// ahead of the structural routing gates, because the authenticated method is
+    /// what selects the encoder a pattern constant is compared under. An
+    /// unattested fixture is therefore refused at stage 2d and never reaches the
+    /// gate under test, so these fixtures are attested and the routing forge is
+    /// the only thing wrong with them.
+    fn attest_routing_fixture(m: &mut ProofManifest) -> KeySet {
+        let sk = sparq_zk::sig::SecretKey::from_seed(1);
+        m.revocation = Some(test_revocation());
+        let referenced: Vec<FieldHex> = m
+            .sub_proofs
+            .iter()
+            .flat_map(|sp| match &sp.inputs {
+                ProofInputs::Scan { commitments, .. } => commitments.clone(),
+                ProofInputs::PathReach { commitments, .. } => commitments.clone(),
+                _ => Vec::new(),
+            })
+            .collect();
+        let mut salt = 1_000u64;
+        let mut seen = std::collections::BTreeSet::new();
+        for c in referenced {
+            let Some(f) = c.to_field() else { continue };
+            if seen.insert(field_to_hex(&f)) {
+                m.commitment_attestations.push(test_attestation(f, Fr::from(salt), &sk));
+                salt += 1;
+            }
+        }
+        KeySet::from_hex_keys([sparq_zk::sig::public_key_to_hex(&sk.public_key())])
+    }
+
+    /// [`attest_routing_fixture`] over the embedded manifest of a fragment fixture.
+    fn attest_fragment_fixture(m: &mut crate::manifest::FragmentManifest) -> KeySet {
+        attest_routing_fixture(&mut m.manifest)
+    }
+
+    /// As [`attest_fragment_fixture`], but the issuer attests a CHOSEN commitment
+    /// method rather than the string-canonical one the other fixtures use — so a
+    /// test can build an honestly attested presentation over a method the extended
+    /// lane does not encode under.
+    #[cfg(feature = "dual-leaf")]
+    fn attest_fragment_fixture_with_method(
+        m: &mut crate::manifest::FragmentManifest,
+        method: sparq_zk::commit::CommitmentMethod,
+    ) -> KeySet {
+        let ks = attest_routing_fixture(&mut m.manifest);
+        let sk = sparq_zk::sig::SecretKey::from_seed(1);
+        let list_id = sparq_zk::sig::status_list_id_to_field(TEST_STATUS_LIST);
+        let status_ref =
+            sparq_zk::sig::status_ref_digest(&list_id, TEST_STATUS_INDEX, TEST_STATUS_VERSION);
+        for att in &mut m.manifest.commitment_attestations {
+            let c = att.commitment.to_field().expect("a parseable fixture commitment");
+            let salt = att
+                .salt
+                .as_ref()
+                .and_then(|s| s.to_field())
+                .expect("the fixture attestation carries a salt");
+            att.signature = sk.sign_presentation_with_status_and_scheme(
+                &c,
+                &salt,
+                &status_ref,
+                &sparq_zk::sig::scheme_iri_to_field(method.scheme_iri()),
+            );
+        }
+        ks
+    }
+
     fn dummy_prover() -> CircuitProver {
         // Never invoked in these tests — every case rejects before the sub-proof
         // bb loop, so no nargo/bb toolchain is needed.
@@ -9960,10 +13363,15 @@ mod fragment_dispatch_tests {
             "fragment path must route past stage-1 into the attestation gate, got {frag_err:?}"
         );
         // NON-REGRESSION: the FLAT entry point still rejects the same query at
-        // stage-1 with the same structured error as before this bead.
-        let (p2, w2, ks2, rp2, hr2, hbp2, ep2, n2, seen2) = empty_verify_env();
+        // stage-1 with the same structured error as before this bead. sq-j506: the
+        // attestation gate now runs ahead of stage-1a, so this half is asserted on
+        // an ATTESTED copy — otherwise it would stop at the attestation gate and
+        // say nothing about the UNION refusal.
+        let mut attested = m.clone();
+        let ks_attested = attest_fragment_fixture(&mut attested);
+        let (p2, w2, _ks2, rp2, hr2, hbp2, ep2, n2, seen2) = empty_verify_env();
         let flat_err = verify_manifest(
-            &m.manifest, &p2, &w2, &ks2, &rp2, &hr2, &hbp2, &ep2, &n2, &seen2,
+            &attested.manifest, &p2, &w2, &ks_attested, &rp2, &hr2, &hbp2, &ep2, &n2, &seen2,
         )
         .unwrap_err();
         assert!(
@@ -9983,7 +13391,8 @@ mod fragment_dispatch_tests {
             &KeySet::empty(),
             &RevocationPolicy::accept_version(1),
             false,
-        );
+        )
+        .map(|p| p.required);
         assert!(
             matches!(flat, Err(CheckError::Sparqzk(VerifyError::UnsupportedFragment(_)))),
             "flat regime rejects UNION at stage-1a, got {flat:?}"
@@ -9993,7 +13402,8 @@ mod fragment_dispatch_tests {
             &KeySet::empty(),
             &RevocationPolicy::accept_version(1),
             true,
-        );
+        )
+        .map(|p| p.required);
         assert!(
             matches!(ext, Ok(ref v) if v.is_empty()),
             "extended regime routes the UNION acceptance through fragment_query, got {ext:?}"
@@ -10015,17 +13425,265 @@ mod fragment_dispatch_tests {
             depth_bound: 4,
             attribution: vec![true],
         };
-        let m = base_manifest(PLUS, vec![sub(bad)]);
+        let mut m = base_manifest(PLUS, vec![sub(bad)]);
+        // sq-j506: the attestation gate runs ahead of stage-1b now, so the fixture
+        // is attested and the id forge is the only thing wrong with it.
+        let k = attest_routing_fixture(&mut m);
         let err = prefilter_manifest_structure_impl(
             &m,
-            &KeySet::empty(),
+            &k,
             &RevocationPolicy::accept_version(1),
             true,
         )
+        .map(|p| p.required)
         .unwrap_err();
         assert!(
             matches!(err, CheckError::CircuitIdMismatch { proof: 0, .. }),
             "extended regime must still run stage-1b id hygiene, got {err:?}"
+        );
+    }
+
+    // --- Stage 2g′: a hidden join's ENDPOINTS are bound in BOTH regimes --------
+    //
+    // `bind_joins` as a whole re-derives the query's patterns for its slot
+    // binding, so the extended regime defers it (sq-1zf94). Its ENDPOINT half
+    // needs no query text and so runs in both regimes (`bind_join_endpoints`).
+    // These cases go through the PUBLIC `verify_fragment_manifest` — the only
+    // entry point into the extended regime — and refuse inside the pre-filter, so
+    // no nargo/bb toolchain is involved.
+
+    /// The UNION fixture (two routed BGP scans), plus an unrouted third scan whose
+    /// commitment is a DIFFERENT, equally attested committed graph, plus a
+    /// `JoinEq` sub-proof and a `JoinEdge` naming the two routed scans as its
+    /// endpoints. `declared` is what the join proof declares as its public
+    /// `(commit_a, commit_b)`.
+    ///
+    /// Returns the fragment manifest and the key set that attests every scan
+    /// commitment in it (so the decoy below is attested, not merely present).
+    fn union_with_hidden_join(declared: (FieldHex, FieldHex)) -> (FragmentManifest, KeySet) {
+        let sc0 = scan_real(
+            [None, Some("http://ex/p"), None],
+            vec![[iri("http://ex/s0"), iri("http://ex/p"), iri("http://ex/o0")]],
+        );
+        let sc1 = scan_real(
+            [None, Some("http://ex/q"), None],
+            vec![[iri("http://ex/o1"), iri("http://ex/q"), iri("http://ex/s1")]],
+        );
+        // A third committed graph, attested exactly like the endpoints, so a decoy
+        // drawn from it authenticates the SAME method as the real endpoints.
+        let mut decoy_scan = sc0.clone();
+        if let ProofInputs::Scan { commitments, .. } = &mut decoy_scan {
+            commitments[0] = decoy_commitment();
+        }
+        let join = ProofInputs::JoinEq {
+            id: CircuitId::JoinEq { n_a: 16, n_b: 16 },
+            commit_a: declared.0,
+            commit_b: declared.1,
+            join_commitment: fh("0x12c"),
+            slot_a: 2,
+            slot_b: 2,
+        };
+        let mut m = fm(
+            UNION,
+            vec![sub(sc0), sub(sc1), sub(decoy_scan), sub(join)],
+            vec![
+                bw_scan(0, vec![0], vec![0], vec![], sol(&[("s", "http://ex/s0"), ("o", "http://ex/o0")])),
+                bw_scan(1, vec![1], vec![0], vec![], sol(&[("o", "http://ex/o1"), ("s", "http://ex/s1")])),
+            ],
+        );
+        m.manifest.join_edges = vec![crate::manifest::JoinEdge {
+            scan_a: 0,
+            graph_a: 0,
+            scan_b: 1,
+            graph_b: 0,
+            join_proof: 3,
+        }];
+        let k = attest_fragment_fixture(&mut m);
+        (m, k)
+    }
+
+    /// Stage 2f (`bind_revocation`) runs ahead of 2g′ and reads the RELYING
+    /// PARTY's authoritative snapshot, so the fixtures' policy carries one showing
+    /// the attested status index UNSET.
+    fn join_fixture_policy() -> RevocationPolicy {
+        RevocationPolicy::accept_version(TEST_STATUS_VERSION).with_snapshots([
+            crate::manifest::StatusListSnapshot {
+                status_list: TEST_STATUS_LIST.to_string(),
+                version: TEST_STATUS_VERSION,
+                bits: vec![0u8, 0u8],
+            },
+        ])
+    }
+
+    /// The third committed graph's commitment (see `union_with_hidden_join`).
+    fn decoy_commitment() -> FieldHex {
+        fh("0x7")
+    }
+
+    /// The routed scans' own commitment, as `scan_real` builds it.
+    fn endpoint_commitment() -> FieldHex {
+        fh("0x1")
+    }
+
+    fn run_fragment(m: &FragmentManifest, k: &KeySet) -> Result<(), CheckError> {
+        let (p, w, _ks, _rp, hr, hbp, ep, n, seen) = empty_verify_env();
+        let rp = join_fixture_policy();
+        verify_fragment_manifest(m, &p, &w, k, &rp, &hr, &hbp, &ep, &n, &seen)
+    }
+
+    /// A hidden `JoinEdge` whose join proof declares commitments the edge's two
+    /// endpoint scans do not carry is REFUSED in the extended regime, for both
+    /// constructions that used to pass it:
+    ///
+    /// - **two ABSENT endpoints** — commitments no attestation covers, which the
+    ///   authenticated-method map has no entry for;
+    /// - **two same-method DECOYS** — a different committed graph, attested by the
+    ///   same issuer under the same method, so every method-agreement rule is
+    ///   satisfied and only the endpoint equality separates it from the honest
+    ///   edge.
+    ///
+    /// The honest edge is the control: it passes this gate and the refusal that
+    /// does arrive comes from a LATER stage, so the two refusals above are about
+    /// the endpoint binding and not about the fixture.
+    #[test]
+    fn an_extended_hidden_joins_endpoints_must_equal_its_edges_scans() {
+        let absent = (fh("0xdead"), fh("0xbeef"));
+        let decoy = (decoy_commitment(), decoy_commitment());
+        for (what, declared) in [("two absent endpoints", absent), ("two same-method decoys", decoy)]
+        {
+            let (m, k) = union_with_hidden_join(declared);
+            let err = run_fragment(&m, &k).unwrap_err();
+            assert!(
+                matches!(err, CheckError::JoinCommitmentMismatch { edge: 0 }),
+                "{}: the extended regime must bind the hidden join's endpoints, got {:?}",
+                what,
+                err
+            );
+        }
+
+        // CONTROL: the honest edge passes stage 2g′ AND every later structural
+        // stage, and the refusal that does arrive is the CRYPTO stage's — the
+        // fixture's sub-proofs carry no proof bytes, so `bb` has nothing to
+        // verify. Asserted by name rather than as "not the endpoint error", so a
+        // fixture that started failing some earlier stage could not pass as a
+        // control.
+        let (m, k) = union_with_hidden_join((endpoint_commitment(), endpoint_commitment()));
+        let err = run_fragment(&m, &k).unwrap_err();
+        assert!(
+            matches!(err, CheckError::MissingProof { proof: 0 }),
+            "the honest edge must reach the crypto stage, got {:?}",
+            err
+        );
+    }
+
+    /// The ENDPOINT half runs ahead of the regime switch, so the extended regime
+    /// reaches it on a query the FLAT regime refuses at stage 1a.
+    ///
+    /// The fixture here drops the hidden join ENTIRELY — the `JoinEdge` and the
+    /// `JoinEq` sub-proof it named — so the manifest really does get PAST stage
+    /// 2g′ (nothing for either of that gate's rules to refuse) and the extended
+    /// regime's refusal is the crypto stage's. That is what makes this the
+    /// positive half: the gate the flat regime never reaches is reached, passed,
+    /// and the query carries on.
+    ///
+    /// Dropping only the EDGE is a different case (the `JoinEq` is then covered by
+    /// nothing and 2g′'s coverage rule refuses it by name); that one is
+    /// `dropping_only_the_edge_leaves_the_join_uncovered` below.
+    ///
+    /// The flat counterpart of the endpoint refusals above lives in
+    /// `tests/join_gates.rs`, where the fixture is a flat-fragment join query.
+    #[test]
+    fn the_endpoint_gate_is_reached_on_a_query_only_the_extended_regime_accepts() {
+        let (m, k) = union_with_hidden_join((fh("0xdead"), fh("0xbeef")));
+        // Flat: refused at stage 1a, before stage 2g′ — so this fixture's
+        // endpoint refusal above is the EXTENDED regime's doing.
+        let flat =
+            prefilter_manifest_structure(&m.manifest, &k, &join_fixture_policy()).unwrap_err();
+        assert!(
+            matches!(flat, CheckError::Sparqzk(VerifyError::UnsupportedFragment(_))),
+            "the flat regime refuses this UNION query at stage 1a, got {flat:?}"
+        );
+        // Extended, same fixture with the hidden join dropped ENTIRELY (the edge
+        // AND the `JoinEq` sub-proof it named, index 3): stage 2g′ has nothing to
+        // refuse, so the manifest passes it and every later structural stage, and
+        // the refusal is the crypto stage's missing proof bytes.
+        let (mut ok, k2) = union_with_hidden_join((fh("0xdead"), fh("0xbeef")));
+        ok.manifest.join_edges.clear();
+        ok.manifest.sub_proofs.remove(3);
+        let err = run_fragment(&ok, &k2).unwrap_err();
+        assert!(
+            matches!(err, CheckError::MissingProof { proof: 0 }),
+            "with no hidden join at all the extended regime must get past stage 2g′ \
+             into the crypto stage, got {:?}",
+            err
+        );
+    }
+
+    /// A presentation whose query carries a solution SLICE is refused END TO END,
+    /// not only by the query-side extractor.
+    ///
+    /// The counterexample is a positive OFFSET over a one-solution answer:
+    /// `SELECT ?x WHERE { VALUES ?x { <urn:a> } } OFFSET 1` has the EMPTY answer,
+    /// yet the fixture below — a witness for branch 0, row 0, disclosing
+    /// `?x = <urn:a>`, with NO sub-proofs at all — was accepted while the slice
+    /// was peeled off and the query re-derived without it. The verifier must now
+    /// refuse it at the routing gate, before the nonce is burnt.
+    #[test]
+    fn a_sliced_query_is_refused_end_to_end() {
+        const SLICED: &str = "SELECT ?x WHERE { VALUES ?x { <urn:a> } } OFFSET 1";
+        const UNSLICED: &str = "SELECT ?x WHERE { VALUES ?x { <urn:a> } }";
+        let witness = || {
+            vec![bw_scan(0, vec![], vec![], vec![0], sol(&[("x", "urn:a")]))]
+        };
+
+        let m = fm(SLICED, vec![], witness());
+        let (p, w, ks, rp, hr, hbp, ep, n, seen) = empty_verify_env();
+        let err = verify_fragment_manifest(&m, &p, &w, &ks, &rp, &hr, &hbp, &ep, &n, &seen)
+            .unwrap_err();
+        match err {
+            CheckError::FragmentDispatch(FragmentDispatchError::OutsideFragment(ref msg)) => {
+                assert!(msg.contains("LIMIT / OFFSET"), "got `{}`", msg);
+            }
+            other => panic!("a sliced query must be refused at the routing gate, got {:?}", other),
+        }
+        // The routing gate on its own refuses it too.
+        assert!(matches!(
+            dispatch_fragment(&m),
+            Err(FragmentDispatchError::OutsideFragment(_))
+        ));
+
+        // CONTROL: the SAME presentation WITHOUT the slice is ACCEPTED — and
+        // soundly so, which is exactly what made the sliced case a false accept.
+        // A `VALUES`-only query's answer is fixed by the query TEXT: `?x = <urn:a>`
+        // is its answer whatever the data, so there is nothing for a sub-proof to
+        // establish and a presentation with none is correct. Add `OFFSET 1` and the
+        // answer becomes EMPTY, so the identical presentation is no longer an
+        // answer to anything — hence the refusal above rather than a peel.
+        let ok = fm(UNSLICED, vec![], witness());
+        assert_eq!(dispatch_fragment(&ok), Ok(()));
+        let got = verify_fragment_manifest(&ok, &p, &w, &ks, &rp, &hr, &hbp, &ep, &n, &seen);
+        assert!(
+            got.is_ok(),
+            "a VALUES-only query's own answer needs no sub-proof, got {:?}",
+            got.err()
+        );
+    }
+
+    /// Dropping only the `JoinEdge` is NOT a way to make stage 2g′ silent: the
+    /// `JoinEq` sub-proof it named is then covered by nothing, and the gate's
+    /// coverage rule refuses it BY NAME.
+    ///
+    /// Separated from the positive case above so each assertion has one fixture:
+    /// this one keeps the join sub-proof, that one removes it.
+    #[test]
+    fn dropping_only_the_edge_leaves_the_join_uncovered() {
+        let (mut m, k) = union_with_hidden_join((fh("0xdead"), fh("0xbeef")));
+        m.manifest.join_edges.clear();
+        let err = run_fragment(&m, &k).unwrap_err();
+        assert!(
+            matches!(err, CheckError::JoinProofNotBoundToAnEdge { proof: 3 }),
+            "dropping the edge must leave the join uncovered and refused, got {:?}",
+            err
         );
     }
 
@@ -10325,12 +13983,19 @@ mod fragment_dispatch_tests {
         // End-to-end: a VALUES cell that disagrees with the disclosed solution is
         // refused as a structured CheckError::FragmentSolution — BEFORE the nonce is
         // burnt or any bb subprocess runs.
-        let m = fm(
+        //
+        // The fixture is ATTESTED because the encoding-policy gate (layer 1c) reads
+        // the authenticated-method map ahead of this layer, so an unattested
+        // commitment would be refused there first — a refusal about the fixture, not
+        // about the disclosed solution.
+        let mut m = fm(
             VALUES,
             vec![sub(scan_min())],
             vec![bw_sol(0, vec![0], vec![], vec![1], sol(&[("o", "http://ex/z")]))],
         );
-        let (p, w, ks, rp, hr, hbp, ep, n, seen) = empty_verify_env();
+        let ks = attest_fragment_fixture(&mut m);
+        let m = m;
+        let (p, w, _ks, rp, hr, hbp, ep, n, seen) = empty_verify_env();
         let err = verify_fragment_manifest(&m, &p, &w, &ks, &rp, &hr, &hbp, &ep, &n, &seen)
             .unwrap_err();
         assert!(
@@ -10445,7 +14110,7 @@ mod fragment_dispatch_tests {
             vec![sub(scan_sp_o("http://ex/o1"))],
             vec![bw_scan(0, vec![0], vec![0], vec![], sol(&[("s", "http://ex/s1"), ("o", "http://ex/o1")]))],
         );
-        assert_eq!(bind_fragment_scans(&m), Ok(()));
+        assert_eq!(bind_fragment_scans(&m, &AuthenticatedMethods::new()), Ok(()));
     }
 
     #[test]
@@ -10457,7 +14122,7 @@ mod fragment_dispatch_tests {
             vec![bw_scan(0, vec![0], vec![0], vec![], sol(&[("s", "http://ex/s1"), ("o", "http://ex/o1")]))],
         );
         assert_eq!(
-            bind_fragment_scans(&m),
+            bind_fragment_scans(&m, &AuthenticatedMethods::new()),
             Err(FragmentScanError::ScanSlotMismatch { witness: 0, obligation: 0, slot: 2, var: "o".to_string() })
         );
     }
@@ -10479,7 +14144,7 @@ mod fragment_dispatch_tests {
         );
         // Row 1 slot 0 (?s = <s2>) disagrees with the disclosed ?s = <s1>.
         assert_eq!(
-            bind_fragment_scans(&m),
+            bind_fragment_scans(&m, &AuthenticatedMethods::new()),
             Err(FragmentScanError::ScanSlotMismatch { witness: 0, obligation: 0, slot: 0, var: "s".to_string() })
         );
     }
@@ -10492,7 +14157,7 @@ mod fragment_dispatch_tests {
             vec![bw_scan(0, vec![0], vec![3], vec![], sol(&[("s", "http://ex/s1"), ("o", "http://ex/o1")]))],
         );
         assert_eq!(
-            bind_fragment_scans(&m),
+            bind_fragment_scans(&m, &AuthenticatedMethods::new()),
             Err(FragmentScanError::RowOutOfRange { witness: 0, obligation: 0, row: 3, active: 1 })
         );
     }
@@ -10506,7 +14171,7 @@ mod fragment_dispatch_tests {
             vec![bw_scan(0, vec![0], vec![], vec![], sol(&[("s", "http://ex/s1"), ("o", "http://ex/o1")]))],
         );
         assert_eq!(
-            bind_fragment_scans(&m),
+            bind_fragment_scans(&m, &AuthenticatedMethods::new()),
             Err(FragmentScanError::MissingRowSelection { witness: 0, obligation: 0 })
         );
     }
@@ -10520,7 +14185,7 @@ mod fragment_dispatch_tests {
             vec![bw_scan(0, vec![0], vec![0], vec![], sol(&[("o", "http://ex/o1")]))],
         );
         assert_eq!(
-            bind_fragment_scans(&m),
+            bind_fragment_scans(&m, &AuthenticatedMethods::new()),
             Err(FragmentScanError::UnboundProjectedScanVar { witness: 0, obligation: 0, slot: 0, var: "s".to_string() })
         );
     }
@@ -10538,7 +14203,7 @@ mod fragment_dispatch_tests {
             vec![bw_scan(0, vec![0], vec![0], vec![], sol(&[("s", "http://ex/s1"), ("o", "http://ex/o1")]))],
         );
         assert_eq!(
-            bind_fragment_scans(&m),
+            bind_fragment_scans(&m, &AuthenticatedMethods::new()),
             Err(FragmentScanError::ScanPatternMismatch { witness: 0, obligation: 0 })
         );
     }
@@ -10552,7 +14217,7 @@ mod fragment_dispatch_tests {
             vec![bw_scan(0, vec![0], vec![0], vec![], sol(&[("s", "http://ex/s1"), ("o", "http://ex/o1")]))],
         );
         assert_eq!(
-            bind_fragment_scans(&m),
+            bind_fragment_scans(&m, &AuthenticatedMethods::new()),
             Err(FragmentScanError::NotAScanProof { witness: 0, obligation: 0, proof: 0 })
         );
     }
@@ -10565,7 +14230,7 @@ mod fragment_dispatch_tests {
             vec![bw_scan(0, vec![0], vec![0], vec![], sol(&[("s", "not an iri"), ("o", "http://ex/o1")]))],
         );
         assert_eq!(
-            bind_fragment_scans(&m),
+            bind_fragment_scans(&m, &AuthenticatedMethods::new()),
             Err(FragmentScanError::MalformedSolutionTerm { witness: 0, var: "s".to_string() })
         );
     }
@@ -10586,7 +14251,7 @@ mod fragment_dispatch_tests {
             vec![sub(sc0), sub(sc1)],
             vec![bw_scan(0, vec![0, 1], vec![0, 0], vec![], sol(&[("s", "http://ex/s1"), ("o", "http://ex/o1")]))],
         );
-        assert_eq!(bind_fragment_scans(&m), Ok(()));
+        assert_eq!(bind_fragment_scans(&m, &AuthenticatedMethods::new()), Ok(()));
     }
 
     #[test]
@@ -10606,7 +14271,7 @@ mod fragment_dispatch_tests {
             vec![bw_scan(0, vec![0, 1], vec![0, 0], vec![], sol(&[("s", "http://ex/s1"), ("o", "http://ex/o1")]))],
         );
         assert_eq!(
-            bind_fragment_scans(&m),
+            bind_fragment_scans(&m, &AuthenticatedMethods::new()),
             Err(FragmentScanError::JoinIncoherent { witness: 0, obligation: 1, slot: 0, var: "x".to_string() })
         );
     }
@@ -10620,7 +14285,58 @@ mod fragment_dispatch_tests {
             vec![[iri("http://ex/a"), iri("http://ex/p"), iri("http://ex/b")]],
         );
         let m = fm(GROUND, vec![sub(sc)], vec![bw_scan(0, vec![0], vec![], vec![], vec![])]);
-        assert_eq!(bind_fragment_scans(&m), Ok(()));
+        assert_eq!(bind_fragment_scans(&m, &AuthenticatedMethods::new()), Ok(()));
+    }
+
+    #[test]
+    fn a_ground_pattern_over_an_empty_scan_is_refused() {
+        // The scan proves the ground triple's pattern constants but discloses no
+        // row: the graph lacks the triple, so the ASK answer is false and must not
+        // be accepted as true. Control: the same scan with the row disclosed.
+        const GROUND: &str = "ASK { <http://ex/a> <http://ex/p> <http://ex/b> }";
+        let consts = [Some("http://ex/a"), Some("http://ex/p"), Some("http://ex/b")];
+        let empty = scan_real(consts, vec![]);
+        let m = fm(GROUND, vec![sub(empty)], vec![bw_scan(0, vec![0], vec![], vec![], vec![])]);
+        assert_eq!(
+            bind_fragment_scans(&m, &AuthenticatedMethods::new()),
+            Err(FragmentScanError::NoActiveRow { witness: 0, obligation: 0 })
+        );
+        let full = scan_real(consts, vec![[iri("http://ex/a"), iri("http://ex/p"), iri("http://ex/b")]]);
+        let m = fm(GROUND, vec![sub(full)], vec![bw_scan(0, vec![0], vec![], vec![], vec![])]);
+        assert_eq!(bind_fragment_scans(&m, &AuthenticatedMethods::new()), Ok(()));
+    }
+
+    #[test]
+    fn a_values_answer_beside_an_empty_ground_scan_is_refused_end_to_end() {
+        // The VALUES cell supplies ?x without any scan row; the ground pattern
+        // beside it must still be shown to match. With an empty scan the true
+        // answer is empty, so the disclosed x=<urn:a> is refused before bb.
+        const Q: &str = "SELECT ?x WHERE { VALUES ?x { <urn:a> } <urn:s> <urn:p> <urn:o> . }";
+        let consts = [Some("urn:s"), Some("urn:p"), Some("urn:o")];
+        let empty = scan_real(consts, vec![]);
+        let mut m = fm(Q, vec![sub(empty)], vec![bw_scan(0, vec![0], vec![], vec![0], sol(&[("x", "urn:a")]))]);
+        let ks = attest_fragment_fixture(&mut m);
+        let (p, w, _ks, rp, hr, hbp, ep, n, seen) = empty_verify_env();
+        let err = verify_fragment_manifest(&m, &p, &w, &ks, &rp, &hr, &hbp, &ep, &n, &seen)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CheckError::FragmentScan(FragmentScanError::NoActiveRow { witness: 0, obligation: 0 })
+            ),
+            "an empty ground scan must be refused as NoActiveRow, got {err:?}"
+        );
+        // Control: the triple exists, so every structural gate passes; what is
+        // left is the cryptographic check, which this fixture cannot satisfy.
+        let full = scan_real(consts, vec![[iri("urn:s"), iri("urn:p"), iri("urn:o")]]);
+        let mut m = fm(Q, vec![sub(full)], vec![bw_scan(0, vec![0], vec![], vec![0], sol(&[("x", "urn:a")]))]);
+        let ks = attest_fragment_fixture(&mut m);
+        let err = verify_fragment_manifest(&m, &p, &w, &ks, &rp, &hr, &hbp, &ep, &n, &seen)
+            .unwrap_err();
+        assert!(
+            !matches!(err, CheckError::FragmentScan(_) | CheckError::FragmentDispatch(_) | CheckError::FragmentJoin(_)),
+            "the honest ground-plus-VALUES shape must clear every structural gate, got {err:?}"
+        );
     }
 
     #[test]
@@ -10628,12 +14344,15 @@ mod fragment_dispatch_tests {
         // End-to-end: a scan row inconsistent with the disclosed solution is refused
         // as a structured CheckError::FragmentScan BEFORE the nonce is burnt or any
         // bb subprocess runs.
-        let m = fm(
+        let mut m = fm(
             SCANQ,
             vec![sub(scan_sp_o("http://ex/other"))],
             vec![bw_scan(0, vec![0], vec![0], vec![], sol(&[("s", "http://ex/s1"), ("o", "http://ex/o1")]))],
         );
-        let (p, w, ks, rp, hr, hbp, ep, n, seen) = empty_verify_env();
+        // sq-j506: attested, because the attestation gate now runs ahead of the
+        // structural routing gates; the routing forge is the only thing wrong.
+        let ks = attest_fragment_fixture(&mut m);
+        let (p, w, _ks, rp, hr, hbp, ep, n, seen) = empty_verify_env();
         let err = verify_fragment_manifest(&m, &p, &w, &ks, &rp, &hr, &hbp, &ep, &n, &seen)
             .unwrap_err();
         assert!(
@@ -10651,6 +14370,7 @@ mod fragment_dispatch_tests {
             FragmentScanError::ScanPatternMismatch { witness: 0, obligation: 0 },
             FragmentScanError::MissingRowSelection { witness: 0, obligation: 0 },
             FragmentScanError::RowOutOfRange { witness: 0, obligation: 0, row: 3, active: 1 },
+            FragmentScanError::NoActiveRow { witness: 0, obligation: 0 },
             FragmentScanError::UnboundProjectedScanVar { witness: 0, obligation: 0, slot: 0, var: "s".into() },
             FragmentScanError::ScanSlotMismatch { witness: 0, obligation: 0, slot: 2, var: "o".into() },
             FragmentScanError::JoinIncoherent { witness: 0, obligation: 1, slot: 0, var: "x".into() },
@@ -10729,7 +14449,7 @@ mod fragment_dispatch_tests {
             vec![sub(sc), sub(pa)],
             vec![bw_full(0, vec![0], vec![1], vec![], vec![0], sol(&[("s", "http://ex/s1"), ("o", "http://ex/o1")]))],
         );
-        assert_eq!(bind_fragment_join_coherence(&m), Ok(()));
+        assert_eq!(bind_fragment_join_coherence(&m, &AuthenticatedMethods::new()), Ok(()));
     }
 
     #[test]
@@ -10747,7 +14467,7 @@ mod fragment_dispatch_tests {
             vec![bw_full(0, vec![0], vec![1], vec![], vec![0], sol(&[("s", "http://ex/s1"), ("o", "http://ex/o1")]))],
         );
         assert_eq!(
-            bind_fragment_join_coherence(&m),
+            bind_fragment_join_coherence(&m, &AuthenticatedMethods::new()),
             Err(FragmentJoinError::Incoherent { witness: 0, obligation: 1, var: "x".to_string() })
         );
     }
@@ -10767,7 +14487,7 @@ mod fragment_dispatch_tests {
             vec![bw_full(0, vec![0], vec![1], vec![], vec![0], sol(&[("s", "http://ex/s1"), ("o", "http://ex/o1")]))],
         );
         assert_eq!(
-            bind_fragment_join_coherence(&m),
+            bind_fragment_join_coherence(&m, &AuthenticatedMethods::new()),
             Err(FragmentJoinError::Incoherent { witness: 0, obligation: 1, var: "x".to_string() })
         );
     }
@@ -10783,7 +14503,7 @@ mod fragment_dispatch_tests {
             vec![bw_full(0, vec![], vec![0], vec![], vec![], sol(&[("o", "http://ex/b")]))],
         );
         assert_eq!(
-            bind_fragment_join_coherence(&m),
+            bind_fragment_join_coherence(&m, &AuthenticatedMethods::new()),
             Err(FragmentJoinError::MultiGraphPath { witness: 0, obligation: 0 })
         );
     }
@@ -10809,7 +14529,7 @@ mod fragment_dispatch_tests {
             vec![bw_full(0, vec![0, 1], vec![], vec![], vec![0, 0], sol(&[("s", "http://ex/s1"), ("o", "http://ex/o1")]))],
         );
         assert_eq!(
-            bind_fragment_join_coherence(&m),
+            bind_fragment_join_coherence(&m, &AuthenticatedMethods::new()),
             Err(FragmentJoinError::Incoherent { witness: 0, obligation: 1, var: "x".to_string() })
         );
     }
@@ -10834,7 +14554,7 @@ mod fragment_dispatch_tests {
             vec![sub(sc0), sub(sc1)],
             vec![bw_full(0, vec![0, 1], vec![], vec![], vec![0, 0], sol(&[("s", "http://ex/s1"), ("o", "http://ex/o1")]))],
         );
-        assert_eq!(bind_fragment_join_coherence(&m), Ok(()));
+        assert_eq!(bind_fragment_join_coherence(&m, &AuthenticatedMethods::new()), Ok(()));
     }
 
     #[test]
@@ -10848,12 +14568,15 @@ mod fragment_dispatch_tests {
             vec![[iri("http://ex/s1"), iri("http://ex/p"), iri("http://ex/x1")]],
         );
         let pa = path_real(4, 1, 16, false, "http://ex/q", "http://ex/zzz", "http://ex/o1");
-        let m = fm(
+        let mut m = fm(
             SCANPATH_SRC,
             vec![sub(sc), sub(pa)],
             vec![bw_full(0, vec![0], vec![1], vec![], vec![0], sol(&[("s", "http://ex/s1"), ("o", "http://ex/o1")]))],
         );
-        let (p, w, ks, rp, hr, hbp, ep, n, seen) = empty_verify_env();
+        // sq-j506: attested, because the attestation gate now runs ahead of the
+        // structural routing gates; the routing forge is the only thing wrong.
+        let ks = attest_fragment_fixture(&mut m);
+        let (p, w, _ks, rp, hr, hbp, ep, n, seen) = empty_verify_env();
         let err = verify_fragment_manifest(&m, &p, &w, &ks, &rp, &hr, &hbp, &ep, &n, &seen)
             .unwrap_err();
         assert!(
@@ -10999,5 +14722,2975 @@ mod fragment_dispatch_tests {
             bind_issuer_attestations(&m, &k, &std::collections::BTreeSet::new()).is_ok(),
             "an attested, distinctly-salted scan+path must pass the issuer + salt gate"
         );
+    }
+
+    // --- Hardening: extended-fragment shapes the verifier does NOT discharge ---
+    //
+    // Each case below is an honest-looking presentation of a QUERY SHAPE no gate
+    // on this path answers, and each is paired with a positive control showing
+    // the shape the verifier DOES discharge still gets past the gate under test.
+    // Structural (no nargo/bb): every case refuses before the sub-proof loop.
+
+    /// An `xsd:integer` literal term, for a FILTER-shaped row.
+    fn int_lit(v: u64) -> oxrdf::Term {
+        oxrdf::Term::Literal(oxrdf::Literal::new_typed_literal(
+            v.to_string(),
+            oxrdf::NamedNode::new("http://www.w3.org/2001/XMLSchema#integer").unwrap(),
+        ))
+    }
+
+    /// A single BGP pattern with a FILTER on its (unprojected) object.
+    const FILTERED: &str = "SELECT ?s WHERE { ?s <http://ex/p> ?o FILTER(?o > 5) }";
+    /// The SAME query without the FILTER — the positive control.
+    const UNFILTERED: &str = "SELECT ?s WHERE { ?s <http://ex/p> ?o }";
+    /// A FILTER in only ONE branch of a UNION.
+    const FILTERED_BRANCH: &str = "SELECT ?s WHERE { { ?s <http://ex/p> ?o } UNION \
+                                   { ?s <http://ex/q> ?o FILTER(?o > 5) } }";
+
+    /// A branch carrying a FILTER is refused, whatever the disclosed row says.
+    ///
+    /// The row below discloses `?o = 3`, which the query's `FILTER(?o > 5)`
+    /// excludes. No gate on this path reads `FragmentBranch::filters`: the flat
+    /// FILTER obligation lives in `bind_query_correctness`, which the extended
+    /// regime skips, so the presentation would otherwise be accepted with the
+    /// FILTER ignored — i.e. the query answered as `UNFILTERED`.
+    #[test]
+    fn a_branch_carrying_a_filter_is_refused_before_bb() {
+        let sc = scan_real(
+            [None, Some("http://ex/p"), None],
+            vec![[iri("http://ex/s1"), iri("http://ex/p"), int_lit(3)]],
+        );
+        let mut m = fm(
+            FILTERED,
+            vec![sub(sc)],
+            vec![bw_scan(0, vec![0], vec![0], vec![], sol(&[("s", "http://ex/s1")]))],
+        );
+        let k = attest_fragment_fixture(&mut m);
+        let err = run_fragment(&m, &k).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CheckError::FragmentDispatch(FragmentDispatchError::FilterNotDischarged {
+                    branch: 0,
+                    filters: 1
+                })
+            ),
+            "a FILTER no gate discharges must be refused by name, got {:?}",
+            err
+        );
+        // The routing gate alone refuses it too, so a caller using
+        // `dispatch_fragment` on its own is not left with the acceptance.
+        assert_eq!(
+            dispatch_fragment(&m),
+            Err(FragmentDispatchError::FilterNotDischarged { branch: 0, filters: 1 })
+        );
+
+        // CONTROL: the same fixture under the FILTER-free query passes the routing
+        // gate and is refused later (its sub-proof carries no proof bytes), so the
+        // refusal above is the FILTER and not the fixture.
+        let sc2 = scan_real(
+            [None, Some("http://ex/p"), None],
+            vec![[iri("http://ex/s1"), iri("http://ex/p"), int_lit(3)]],
+        );
+        let mut ok = fm(
+            UNFILTERED,
+            vec![sub(sc2)],
+            vec![bw_scan(0, vec![0], vec![0], vec![], sol(&[("s", "http://ex/s1")]))],
+        );
+        let k2 = attest_fragment_fixture(&mut ok);
+        assert_eq!(dispatch_fragment(&ok), Ok(()));
+        let ok_err = run_fragment(&ok, &k2).unwrap_err();
+        assert!(
+            !matches!(
+                ok_err,
+                CheckError::FragmentDispatch(FragmentDispatchError::FilterNotDischarged { .. })
+            ),
+            "the FILTER-free control must get past the routing gate, got {:?}",
+            ok_err
+        );
+    }
+
+    #[test]
+    fn fragment_binding_edge_filter_indices_are_not_accepted() {
+        let scan = scan_real(
+            [None, Some("http://ex/p"), None],
+            vec![[iri("http://ex/s1"), iri("http://ex/p"), int_lit(3)]],
+        );
+        let operand = match &scan {
+            ProofInputs::Scan { rows, .. } => rows[0][2].clone(),
+            _ => unreachable!(),
+        };
+        let (filter, _) = crate::build::build_filter_int(
+            operand, 3, crate::manifest::FilterOp::Gt, 1, true,
+        ).unwrap();
+        let mut m = fm(
+            UNFILTERED,
+            vec![sub(scan), sub(filter)],
+            vec![bw_scan(0, vec![0], vec![0], vec![], sol(&[("s", "http://ex/s1")]))],
+        );
+        m.manifest.binding_edges = vec![crate::manifest::BindingEdge {
+            filter: None, from_proof: 0, from_row: 0, from_slot: 2, to_proof: 1,
+        }];
+        let k = attest_fragment_fixture(&mut m);
+        assert!(matches!(run_fragment(&m, &k), Err(CheckError::MissingProof { proof: 0 })),
+            "the None control must pass the shared structural prefilter");
+        for index in [0, 99] {
+            m.manifest.binding_edges[0].filter = Some(index);
+            let err = run_fragment(&m, &k).unwrap_err();
+            assert!(matches!(err, CheckError::EdgeFilterIndexOnNonValueProof { edge: 0 }),
+                "FILTER index {index} must be refused by name, got {err:?}");
+        }
+    }
+
+    /// The FILTER refusal is over EVERY re-derived branch, not only the ones a
+    /// branch witness attributes a solution to: attributing everything to the
+    /// unfiltered branch does not get the filtered one past the gate.
+    #[test]
+    fn a_filter_in_an_unattributed_branch_is_refused_too() {
+        let sc = scan_real(
+            [None, Some("http://ex/p"), None],
+            vec![[iri("http://ex/s1"), iri("http://ex/p"), int_lit(3)]],
+        );
+        let m = fm(
+            FILTERED_BRANCH,
+            vec![sub(sc)],
+            // Branch 0 (the FILTER-free one) is the only one attributed.
+            vec![bw_scan(0, vec![0], vec![0], vec![], sol(&[("s", "http://ex/s1")]))],
+        );
+        assert_eq!(
+            dispatch_fragment(&m),
+            Err(FragmentDispatchError::FilterNotDischarged { branch: 1, filters: 1 })
+        );
+    }
+
+    /// A VALUES block over an UNPROJECTED variable constrains that variable: the
+    /// selected cell is merged into the branch coherence map, so the scan row
+    /// bound to the same variable must equal it.
+    ///
+    /// `?o` is not projected, so `bind_fragment_solution` has no disclosed term to
+    /// bind the cell to and skips it; before the merge the cell entered no map at
+    /// all and a scan row naming any other object was accepted.
+    #[test]
+    fn an_unprojected_values_cell_must_agree_with_the_scan_row() {
+        const VALUES_EXISTENTIAL: &str =
+            "SELECT ?s WHERE { VALUES ?o { <http://ex/a> } ?s <http://ex/p> ?o }";
+        // The scan row's object is <b>, the VALUES cell is <a>.
+        let sc = scan_real(
+            [None, Some("http://ex/p"), None],
+            vec![[iri("http://ex/s1"), iri("http://ex/p"), iri("http://ex/b")]],
+        );
+        let mut m = fm(
+            VALUES_EXISTENTIAL,
+            vec![sub(sc)],
+            vec![bw_scan(0, vec![0], vec![0], vec![0], sol(&[("s", "http://ex/s1")]))],
+        );
+        let k = attest_fragment_fixture(&mut m);
+        let err = run_fragment(&m, &k).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CheckError::FragmentJoin(FragmentJoinError::Incoherent { witness: 0, var: ref v, .. })
+                    if v == "o"
+            ),
+            "the VALUES cell must constrain the unprojected variable, got {:?}",
+            err
+        );
+
+        // CONTROL: the same presentation with the row's object EQUAL to the cell
+        // passes the coherence gate and is refused later.
+        let sc_ok = scan_real(
+            [None, Some("http://ex/p"), None],
+            vec![[iri("http://ex/s1"), iri("http://ex/p"), iri("http://ex/a")]],
+        );
+        let mut ok = fm(
+            VALUES_EXISTENTIAL,
+            vec![sub(sc_ok)],
+            vec![bw_scan(0, vec![0], vec![0], vec![0], sol(&[("s", "http://ex/s1")]))],
+        );
+        let k2 = attest_fragment_fixture(&mut ok);
+        let ok_err = run_fragment(&ok, &k2).unwrap_err();
+        assert!(
+            !matches!(ok_err, CheckError::FragmentJoin(_)),
+            "an agreeing VALUES cell must pass the coherence gate, got {:?}",
+            ok_err
+        );
+    }
+
+    /// A path whose two endpoints are the SAME variable claims a CYCLE, so its
+    /// proof-bound `src_enc` must equal its `dst_enc`.
+    ///
+    /// `?x` is existential under `ASK`, so the disclosed-term gate says nothing
+    /// about either endpoint; the branch coherence map is the only place the two
+    /// meet, and a plain insert overwrote `src_enc` with `dst_enc` so they were
+    /// never compared — a reachability proof from `<a>` to a DIFFERENT `<b>`
+    /// answered the query.
+    #[test]
+    fn a_path_claiming_a_cycle_must_have_equal_endpoints() {
+        const CYCLE: &str = "ASK { ?x <http://ex/p>+ ?x }";
+        let mut m = fm(
+            CYCLE,
+            vec![sub(path_real(4, 1, 16, false, "http://ex/p", "http://ex/a", "http://ex/b"))],
+            vec![bw_sol(0, vec![], vec![0], vec![], vec![])],
+        );
+        let k = attest_fragment_fixture(&mut m);
+        let err = run_fragment(&m, &k).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CheckError::FragmentJoin(FragmentJoinError::Incoherent {
+                    witness: 0,
+                    obligation: 0,
+                    var: ref v
+                }) if v == "x"
+            ),
+            "a <a> -> <b> chain must not answer a cycle query, got {:?}",
+            err
+        );
+
+        // CONTROL: the genuine cycle (src == dst) passes the coherence gate.
+        let mut ok = fm(
+            CYCLE,
+            vec![sub(path_real(4, 1, 16, false, "http://ex/p", "http://ex/a", "http://ex/a"))],
+            vec![bw_sol(0, vec![], vec![0], vec![], vec![])],
+        );
+        let k2 = attest_fragment_fixture(&mut ok);
+        let ok_err = run_fragment(&ok, &k2).unwrap_err();
+        assert!(
+            !matches!(ok_err, CheckError::FragmentJoin(_)),
+            "an honest cycle must pass the coherence gate, got {:?}",
+            ok_err
+        );
+    }
+
+    /// The same rule for a BGP atom whose two slots carry ONE variable, asserted
+    /// on the gate directly: `bind_fragment_scans` refuses this shape first in the
+    /// end-to-end order, so the coherence gate's own per-atom rule is pinned here.
+    #[test]
+    fn a_scan_atoms_repeated_variable_must_agree_in_the_selected_row() {
+        const SELF_LOOP: &str = "ASK { ?x <http://ex/p> ?x }";
+        let sc = scan_real(
+            [None, Some("http://ex/p"), None],
+            vec![[iri("http://ex/a"), iri("http://ex/p"), iri("http://ex/b")]],
+        );
+        let m = fm(SELF_LOOP, vec![sub(sc)], vec![bw_scan(0, vec![0], vec![0], vec![], vec![])]);
+        assert_eq!(
+            bind_fragment_join_coherence(&m, &AuthenticatedMethods::new()),
+            Err(FragmentJoinError::Incoherent {
+                witness: 0,
+                obligation: 0,
+                var: "x".to_string()
+            })
+        );
+        // CONTROL: a row whose two slots agree passes.
+        let sc_ok = scan_real(
+            [None, Some("http://ex/p"), None],
+            vec![[iri("http://ex/a"), iri("http://ex/p"), iri("http://ex/a")]],
+        );
+        let ok =
+            fm(SELF_LOOP, vec![sub(sc_ok)], vec![bw_scan(0, vec![0], vec![0], vec![], vec![])]);
+        assert_eq!(bind_fragment_join_coherence(&ok, &AuthenticatedMethods::new()), Ok(()));
+    }
+
+    /// An extended presentation that discloses NO solution is refused: every
+    /// branch-local binding layer iterates the branch witnesses, so an empty
+    /// vector leaves all four with nothing to check and the accept would rest on
+    /// the crypto stage alone.
+    #[test]
+    fn a_presentation_with_no_branch_witness_is_refused() {
+        let sc0 = scan_real(
+            [None, Some("http://ex/p"), None],
+            vec![[iri("http://ex/s0"), iri("http://ex/p"), iri("http://ex/o0")]],
+        );
+        let sc1 = scan_real(
+            [None, Some("http://ex/q"), None],
+            vec![[iri("http://ex/o1"), iri("http://ex/q"), iri("http://ex/s1")]],
+        );
+        let mut m = fm(UNION, vec![sub(sc0.clone()), sub(sc1.clone())], vec![]);
+        let k = attest_fragment_fixture(&mut m);
+        let err = run_fragment(&m, &k).unwrap_err();
+        assert!(
+            matches!(err, CheckError::FragmentNoBranchWitness),
+            "a presentation with no disclosed solution must be refused, got {:?}",
+            err
+        );
+
+        // CONTROL: the SAME manifest with its two branch witnesses restored gets
+        // past this refusal.
+        let mut ok = fm(
+            UNION,
+            vec![sub(sc0), sub(sc1)],
+            vec![
+                bw_scan(0, vec![0], vec![0], vec![], sol(&[("s", "http://ex/s0"), ("o", "http://ex/o0")])),
+                bw_scan(1, vec![1], vec![0], vec![], sol(&[("o", "http://ex/o1"), ("s", "http://ex/s1")])),
+            ],
+        );
+        let k2 = attest_fragment_fixture(&mut ok);
+        let ok_err = run_fragment(&ok, &k2).unwrap_err();
+        assert!(
+            !matches!(ok_err, CheckError::FragmentNoBranchWitness),
+            "a presentation that discloses solutions must get past it, got {:?}",
+            ok_err
+        );
+    }
+
+    // --- Hardening: the VALUES seed reads the WHOLE selected row of EVERY block ---
+    //
+    // The seed is what makes a `VALUES` cell constrain its variable. These cases
+    // pin each dimension of "every cell of the selected row of every block",
+    // because a seed that read only the first block, only the first column, or
+    // only the first row would still pass the single-block single-cell case.
+
+    /// A scan over `<http://ex/p>` whose one disclosed row has `object = <obj>`.
+    fn p_scan_with_object(obj: &str) -> ProofInputs {
+        scan_real(
+            [None, Some("http://ex/p"), None],
+            vec![[iri("http://ex/s1"), iri("http://ex/p"), iri(obj)]],
+        )
+    }
+
+    /// One BGP scan plus `values_rows`, attributed to branch 0, disclosing `?s`.
+    fn values_fixture(query: &str, obj: &str, values_rows: Vec<usize>) -> FragmentManifest {
+        fm(
+            query,
+            vec![sub(p_scan_with_object(obj))],
+            vec![bw_scan(0, vec![0], vec![0], values_rows, sol(&[("s", "http://ex/s1")]))],
+        )
+    }
+
+    fn join_coherence(m: &FragmentManifest) -> Result<(), FragmentJoinError> {
+        bind_fragment_join_coherence(m, &AuthenticatedMethods::new())
+    }
+
+    /// Two `VALUES` blocks pinning the SAME variable to disagreeing cells are
+    /// refused: there is no single witness for it, so no row selection is
+    /// coherent. A seed that overwrote the first cell with the second would
+    /// silently pick one.
+    #[test]
+    fn two_values_blocks_pinning_one_variable_to_different_cells_are_refused() {
+        const Q: &str = "SELECT ?s WHERE { VALUES ?o { <http://ex/a> } \
+                         VALUES ?o { <http://ex/b> } ?s <http://ex/p> ?o }";
+        // The scan row agrees with the SECOND block, so an overwriting seed would
+        // accept; the two blocks still disagree with each other.
+        let m = values_fixture(Q, "http://ex/b", vec![0, 0]);
+        let err = join_coherence(&m).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                FragmentJoinError::ValuesCellIncoherent { witness: 0, block: 1, var: ref v }
+                    if v == "o"
+            ),
+            "two blocks disagreeing on one variable must be refused, got {:?}",
+            err
+        );
+        // CONTROL: two blocks AGREEING, with a row that matches, passes.
+        const Q_OK: &str = "SELECT ?s WHERE { VALUES ?o { <http://ex/a> } \
+                            VALUES ?o { <http://ex/a> } ?s <http://ex/p> ?o }";
+        assert_eq!(join_coherence(&values_fixture(Q_OK, "http://ex/a", vec![0, 0])), Ok(()));
+    }
+
+    /// The SELECTED row is the one that constrains, not the first: with row 1
+    /// selected, a scan row matching row 0's cell is refused.
+    #[test]
+    fn the_selected_values_row_is_the_one_that_constrains() {
+        const Q: &str = "SELECT ?s WHERE { VALUES (?o ?q) \
+                         { (<http://ex/a> <http://ex/x>) (<http://ex/b> <http://ex/y>) } \
+                         ?s <http://ex/p> ?o }";
+        // Row 1 pins ?o = <b>; the scan row says <a>, which is row 0's cell.
+        let m = values_fixture(Q, "http://ex/a", vec![1]);
+        let err = join_coherence(&m).unwrap_err();
+        assert!(
+            matches!(err, FragmentJoinError::Incoherent { witness: 0, var: ref v, .. } if v == "o"),
+            "the selected row must constrain, got {:?}",
+            err
+        );
+        // CONTROLS: row 1 with the matching scan row, and row 0 with its own.
+        assert_eq!(join_coherence(&values_fixture(Q, "http://ex/b", vec![1])), Ok(()));
+        assert_eq!(join_coherence(&values_fixture(Q, "http://ex/a", vec![0])), Ok(()));
+    }
+
+    /// EVERY block is read, not only the first: a second block constraining `?o`
+    /// is enforced.
+    #[test]
+    fn every_values_block_is_read_not_only_the_first() {
+        const Q: &str = "SELECT ?s WHERE { VALUES ?q { <http://ex/x> } \
+                         VALUES ?o { <http://ex/a> } ?s <http://ex/p> ?o }";
+        let m = values_fixture(Q, "http://ex/b", vec![0, 0]);
+        let err = join_coherence(&m).unwrap_err();
+        assert!(
+            matches!(err, FragmentJoinError::Incoherent { witness: 0, var: ref v, .. } if v == "o"),
+            "the SECOND block must constrain too, got {:?}",
+            err
+        );
+        assert_eq!(join_coherence(&values_fixture(Q, "http://ex/a", vec![0, 0])), Ok(()));
+    }
+
+    /// EVERY column of the selected row is read, not only the first: a second
+    /// column constraining `?o` is enforced.
+    #[test]
+    fn every_values_column_is_read_not_only_the_first() {
+        const Q: &str = "SELECT ?s WHERE { VALUES (?q ?o) \
+                         { (<http://ex/x> <http://ex/a>) } ?s <http://ex/p> ?o }";
+        let m = values_fixture(Q, "http://ex/b", vec![0]);
+        let err = join_coherence(&m).unwrap_err();
+        assert!(
+            matches!(err, FragmentJoinError::Incoherent { witness: 0, var: ref v, .. } if v == "o"),
+            "the SECOND column must constrain too, got {:?}",
+            err
+        );
+        assert_eq!(join_coherence(&values_fixture(Q, "http://ex/a", vec![0])), Ok(()));
+    }
+
+    // --- Hardening: the FILTER sweep covers branches with no BGP scan ---
+
+    /// A branch whose only obligations are `VALUES` rows still has its `FILTER`
+    /// refused. Such a branch needs NO sub-proof, so a sweep restricted to
+    /// branches that carry a BGP pattern would let it through with none.
+    #[test]
+    fn a_values_only_branch_carrying_a_filter_is_refused() {
+        const FILTERED: &str = "SELECT ?o WHERE { VALUES ?o { 3 9 } FILTER(?o > 5) }";
+        const UNFILTERED: &str = "SELECT ?o WHERE { VALUES ?o { 3 9 } }";
+        let witness = || {
+            vec![BranchWitness {
+                branch: 0,
+                scan_proofs: vec![],
+                path_proofs: vec![],
+                values_rows: vec![1],
+                scan_rows: vec![],
+                solution: vec![SolutionBinding {
+                    var: "o".to_string(),
+                    term: DisclosedTerm::Literal {
+                        value: "9".to_string(),
+                        datatype: Some(
+                            "http://www.w3.org/2001/XMLSchema#integer".to_string(),
+                        ),
+                        language: None,
+                    },
+                }],
+            }]
+        };
+        let m = fm(FILTERED, vec![], witness());
+        assert_eq!(
+            dispatch_fragment(&m),
+            Err(FragmentDispatchError::FilterNotDischarged { branch: 0, filters: 1 })
+        );
+        // CONTROL: the same presentation under the FILTER-free query passes the
+        // routing gate and all four binding layers — the disclosed `?o = 9` is
+        // row 1's cell, so the honest shape is not refused by this change.
+        let ok = fm(UNFILTERED, vec![], witness());
+        assert_eq!(dispatch_fragment(&ok), Ok(()));
+        assert_eq!(bind_fragment_solution(&ok), Ok(()));
+        assert_eq!(bind_fragment_scans(&ok, &AuthenticatedMethods::new()), Ok(()));
+        assert_eq!(join_coherence(&ok), Ok(()));
+    }
+
+    /// A branch whose only obligation is a bounded PATH still has its `FILTER`
+    /// refused — the sweep is not restricted to BGP-carrying branches either way.
+    #[test]
+    fn a_path_only_branch_carrying_a_filter_is_refused() {
+        const Q: &str = "SELECT ?o WHERE { <http://ex/a> <http://ex/p>+ ?o FILTER(?o > 5) }";
+        let m = fm(
+            Q,
+            vec![sub(path_real(4, 1, 16, false, "http://ex/p", "http://ex/a", "http://ex/b"))],
+            vec![bw_sol(0, vec![], vec![0], vec![], sol(&[("o", "http://ex/b")]))],
+        );
+        assert_eq!(
+            dispatch_fragment(&m),
+            Err(FragmentDispatchError::FilterNotDischarged { branch: 0, filters: 1 })
+        );
+    }
+
+    /// The sweep runs BEFORE the "no branch attribution, nothing to route" early
+    /// return, so `dispatch_fragment` refuses a FILTER query carrying no witness
+    /// at all.
+    #[test]
+    fn the_filter_sweep_runs_even_with_no_branch_witness() {
+        let m = fm("SELECT ?s WHERE { ?s <http://ex/p> ?o FILTER(?o > 5) }", vec![], vec![]);
+        assert_eq!(
+            dispatch_fragment(&m),
+            Err(FragmentDispatchError::FilterNotDischarged { branch: 0, filters: 1 })
+        );
+        // ... and END-TO-END the sweep is reached BEFORE the no-witness refusal,
+        // so the reported reason is the query's, not the presentation's. (Both
+        // refuse, so only the ORDER distinguishes them: a sweep moved after the
+        // early return would report `FragmentNoBranchWitness` here.)
+        let (p, w, ks, rp, hr, hbp, ep, n, seen) = empty_verify_env();
+        let err = verify_fragment_manifest(&m, &p, &w, &ks, &rp, &hr, &hbp, &ep, &n, &seen)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CheckError::FragmentDispatch(FragmentDispatchError::FilterNotDischarged {
+                    branch: 0,
+                    filters: 1
+                })
+            ),
+            "the query-text FILTER sweep must run before the no-witness refusal, got {err:?}"
+        );
+    }
+
+    /// A `VALUES` cell is encoded under the branch's AUTHENTICATED commitment
+    /// method, not string-canonically, and a branch whose atoms disagree on that
+    /// encoder is refused by name rather than compared under either.
+    ///
+    /// `ValuesMethodUnresolved` is also what a branch naming an out-of-range scan
+    /// gets, which is why the dangling case is asserted in every feature state
+    /// below.
+    #[test]
+    fn a_values_cell_needs_one_resolvable_commitment_method() {
+        const Q: &str =
+            "SELECT ?s WHERE { VALUES ?o { <http://ex/a> } ?s <http://ex/p> ?o }";
+        // A branch naming a scan index the manifest does not carry has no method
+        // to resolve, so the cell cannot be encoded for comparison.
+        let dangling = fm(
+            Q,
+            vec![sub(p_scan_with_object("http://ex/a"))],
+            vec![bw_scan(0, vec![9], vec![0], vec![0], sol(&[("s", "http://ex/s1")]))],
+        );
+        assert_eq!(
+            join_coherence(&dangling),
+            Err(FragmentJoinError::ValuesMethodUnresolved { witness: 0 })
+        );
+        // CONTROL: the same branch naming the real scan resolves (every
+        // commitment here is method-unbound, i.e. the string-canonical encoder).
+        assert_eq!(join_coherence(&values_fixture(Q, "http://ex/a", vec![0])), Ok(()));
+    }
+
+    /// The `VALUES` cell really is encoded under the AUTHENTICATED method, as
+    /// `bind_fragment_join_coherence` is called DIRECTLY here: the same
+    /// presentation passes that gate when the branch's scan authenticates
+    /// `DualLeafV2` and its disclosed rows carry dual-leaf encodings, and fails it
+    /// when the map says string-canonical instead.
+    ///
+    /// This gate is therefore method-aware, but the LANE is not: the end-to-end
+    /// entry point refuses a non-string-canonical commitment outright at layer 1c
+    /// (`bind_fragment_encoding_policy`), because the OTHER extended layers
+    /// re-encode a disclosed term string-canonically. That refusal is asserted in
+    /// `an_extended_presentation_over_a_non_string_canonical_commitment_is_refused`.
+    /// This test is about what this one gate compares under; it is NOT a claim
+    /// that a dual-leaf presentation verifies end to end.
+    #[cfg(feature = "dual-leaf")]
+    #[test]
+    fn a_values_cell_is_encoded_under_the_scans_authenticated_method() {
+        const Q: &str =
+            "SELECT ?s WHERE { VALUES ?o { <http://ex/a> } ?s <http://ex/p> ?o }";
+        let salt = Fr::from(0u64);
+        let dl = |t: &oxrdf::Term| {
+            FieldHex(field_to_hex(
+                &sparq_zk::dual_leaf_v2::encode_term(t, &salt).unwrap().unwrap(),
+            ))
+        };
+        let commitment = fh("0x1");
+        // A scan whose pattern constant AND disclosed row slots are DUAL-LEAF
+        // encodings — what a graph committed under `DualLeafV2` discloses.
+        let rows = vec![[
+            dl(&iri("http://ex/s1")),
+            dl(&iri("http://ex/p")),
+            dl(&iri("http://ex/a")),
+        ]];
+        let scan = ProofInputs::Scan {
+            id: crate::build::derive_scan_id(1, 16, 1).expect("scan id in family"),
+            commitments: vec![commitment.clone()],
+            pattern_is_const: [false, true, false],
+            pattern_const_enc: [fh("0x0"), dl(&iri("http://ex/p")), fh("0x0")],
+            rows,
+            row_count: 1,
+            attribution: vec![true],
+        };
+        let m = fm(
+            Q,
+            vec![sub(scan)],
+            vec![bw_scan(0, vec![0], vec![0], vec![0], sol(&[("s", "http://ex/s1")]))],
+        );
+        let key = field_to_hex(&commitment.to_field().expect("a parseable commitment"));
+        let mut dual_leaf_map = AuthenticatedMethods::new();
+        dual_leaf_map.insert(
+            key.clone(),
+            AuthenticatedMethod::Bound(sparq_zk::commit::CommitmentMethod::DualLeafV2),
+        );
+        assert_eq!(
+            bind_fragment_join_coherence(&m, &dual_leaf_map),
+            Ok(()),
+            "the cell must be encoded under the scan's authenticated method"
+        );
+        // Not vacuous: told the commitment is string-canonical instead, the cell
+        // is folded by the other encoder and no longer equals the row slot.
+        let mut canonical_map = AuthenticatedMethods::new();
+        canonical_map.insert(
+            key,
+            AuthenticatedMethod::Bound(sparq_zk::commit::CommitmentMethod::StringCanonicalV1),
+        );
+        let err = bind_fragment_join_coherence(&m, &canonical_map).unwrap_err();
+        assert!(
+            matches!(err, FragmentJoinError::Incoherent { witness: 0, var: ref v, .. } if v == "o"),
+            "under the wrong encoder the cell must not match the row, got {:?}",
+            err
+        );
+    }
+
+    /// The extended lane has ONE encoding policy, and a commitment that
+    /// authenticated any other commitment method is refused BY NAME at layer 1c
+    /// rather than compared under an encoder part of the presentation was never
+    /// derived under (which would be a false refusal of an honest prover).
+    #[cfg(feature = "dual-leaf")]
+    #[test]
+    fn an_extended_presentation_over_a_non_string_canonical_commitment_is_refused() {
+        let mut m = fm(
+            VALUES,
+            vec![sub(scan_min())],
+            vec![bw_sol(0, vec![0], vec![], vec![0], sol(&[("o", "http://ex/x")]))],
+        );
+        // Attest the fixture under DUAL-LEAF-V2 rather than string-canonical.
+        let ks = attest_fragment_fixture_with_method(
+            &mut m,
+            sparq_zk::commit::CommitmentMethod::DualLeafV2,
+        );
+        let (p, w, _ks, rp, hr, hbp, ep, n, seen) = empty_verify_env();
+        let err = verify_fragment_manifest(&m, &p, &w, &ks, &rp, &hr, &hbp, &ep, &n, &seen)
+            .unwrap_err();
+        match err {
+            CheckError::FragmentUnsupportedCommitmentMethod { ref method_iri, .. } => {
+                assert_eq!(
+                    method_iri,
+                    sparq_zk::commit::CommitmentMethod::DualLeafV2.scheme_iri(),
+                    "the refusal must name the method it refused"
+                );
+            }
+            other => panic!(
+                "a non-string-canonical commitment must be refused by name, got {:?}",
+                other
+            ),
+        }
+    }
+
+    #[cfg(feature = "dual-leaf")]
+    #[test]
+    fn a_v2_member_is_refused_by_the_extended_entry_point() {
+        let mut m = fm(
+            VALUES,
+            vec![sub(scan_min())],
+            vec![bw_sol(0, vec![0], vec![], vec![0], sol(&[("o", "http://ex/x")]))],
+        );
+        if let ProofInputs::Scan { id, .. } = &mut m.manifest.sub_proofs[0].inputs {
+            *id = CircuitId::ScanV2Dl { k: 1, n: 16, r: 4 };
+        }
+        // Attest the fixture under DUAL-LEAF-V2 rather than string-canonical.
+        let ks = attest_fragment_fixture_with_method(
+            &mut m,
+            sparq_zk::commit::CommitmentMethod::DualLeafV2,
+        );
+        let (p, w, _ks, rp, hr, hbp, ep, n, seen) = empty_verify_env();
+        let err = verify_fragment_manifest(&m, &p, &w, &ks, &rp, &hr, &hbp, &ep, &n, &seen)
+            .unwrap_err();
+        match err {
+            CheckError::FragmentUnsupportedCommitmentMethod { ref method_iri, .. } => {
+                assert_eq!(
+                    method_iri,
+                    sparq_zk::commit::CommitmentMethod::DualLeafV2.scheme_iri(),
+                    "the refusal must name the method it refused"
+                );
+            }
+            other => panic!(
+                "a non-string-canonical commitment must be refused by name, got {:?}",
+                other
+            ),
+        }
+    }
+
+    #[cfg(feature = "dual-leaf")]
+    #[test]
+    fn every_value_member_is_refused_by_the_extended_entry_point() {
+        use crate::manifest::FilterOp;
+        use sparq_zk::{dual_leaf, dual_leaf_boolean, dual_leaf_datetime, dual_leaf_v2};
+        let hex = |f: Fr| FieldHex(field_to_hex(&f));
+        // Every legacy table row is decided explicitly, including both temporal
+        // types, the shared V1 boolean member and all admitted decimal scales.
+        let mut lanes = vec![
+            (CircuitId::FilterValueDl, dual_leaf_v2::integer_lane_const(), false),
+            (CircuitId::FilterValueDlF64, dual_leaf_v2::double_lane_const(), false),
+            (CircuitId::FilterValueDlDateTime, dual_leaf_v2::datetime_lane_const(), false),
+            (CircuitId::FilterValueDlDateTime, dual_leaf_v2::date_lane_const(), false),
+            (CircuitId::FilterValueDlBool, dual_leaf_v2::boolean_lane_const(), false),
+            (CircuitId::FilterValueDl, dual_leaf::datatype_const(dual_leaf::XSD_INTEGER), true),
+            (CircuitId::FilterValueDl, dual_leaf_boolean::boolean_datatype_const(), true),
+            (CircuitId::FilterValueDlF64, dual_leaf::datatype_const(dual_leaf::XSD_DOUBLE), true),
+            (CircuitId::FilterValueDlDateTime, dual_leaf_datetime::datetime_datatype_const(), true),
+            (CircuitId::FilterValueDlDateTime, dual_leaf_datetime::date_datatype_const(), true),
+        ];
+        for fd in 1..=19 {
+            lanes.push((CircuitId::FilterValueDlDecimal, dual_leaf::decimal_datatype_const(fd), true));
+            lanes.push((CircuitId::FilterValueDlDecimal, dual_leaf_v2::decimal_lane_const(fd), false));
+        }
+        const Q: &str =
+            "SELECT ?s WHERE { VALUES ?o { <http://ex/a> } ?s <http://ex/p> ?o }";
+        let mut base = fm(
+            Q,
+            vec![sub(p_scan_with_object("http://ex/a"))],
+            vec![bw_scan(0, vec![0], vec![0], vec![0], sol(&[("s", "http://ex/s1")]))],
+        );
+        let ks = attest_fragment_fixture(&mut base);
+        let (p, w, _, _, hr, hbp, ep, n, seen) = empty_verify_env();
+        let rp = join_fixture_policy();
+        assert!(matches!(
+            verify_fragment_manifest(&base, &p, &w, &ks, &rp, &hr, &hbp, &ep, &n, &seen),
+            Err(CheckError::MissingProof { .. })
+        ), "the control must reach the crypto stage without a value member");
+        for (id, dt, legacy) in lanes {
+            let mut m = base.clone();
+            let inputs = match id {
+                CircuitId::FilterValueDl => ProofInputs::FilterValueDl { id, operand_enc: hex(Fr::from(1u64)), op: FilterOp::Eq, bound: 1, datatype_const: hex(dt), expected: true },
+                CircuitId::FilterValueDlF64 => ProofInputs::FilterValueDlF64 { id, operand_enc: hex(Fr::from(1u64)), op: FilterOp::Eq, b_bits: 1, datatype_const: hex(dt), expected: true },
+                CircuitId::FilterValueDlDecimal => ProofInputs::FilterValueDlDecimal { id, operand_enc: hex(Fr::from(1u64)), op: FilterOp::Eq, bound_neg: false, bound_scaled: 1, datatype_const: hex(dt), expected: true },
+                CircuitId::FilterValueDlDateTime => ProofInputs::FilterValueDlDateTime { id, operand_enc: hex(Fr::from(1u64)), op: FilterOp::Eq, bound_neg: false, bound_scaled_epoch: 1, datatype_const: hex(dt), expected: true },
+                CircuitId::FilterValueDlBool => ProofInputs::FilterValueDlBool { id, operand_enc: hex(Fr::from(1u64)), op: FilterOp::Eq, bound: 1, datatype_const: hex(dt), expected: true },
+                _ => unreachable!(),
+            };
+            m.manifest.sub_proofs.push(sub(inputs));
+            let (p, w, _, _, hr, hbp, ep, n, seen) = empty_verify_env();
+            let err = verify_fragment_manifest(&m, &p, &w, &ks, &rp, &hr, &hbp, &ep, &n, &seen).unwrap_err();
+            assert!(if legacy { matches!(err, CheckError::LegacyV1ValueMember { proof: 1 }) }
+                else { matches!(err, CheckError::ValueLaneSubProofNotAccepted { proof: 1 }) },
+                "every value member must be refused by name: {err:?}");
+        }
+    }
+
+    #[cfg(feature = "dual-leaf")]
+    #[test]
+    fn a_v2_join_member_is_refused_by_the_extended_entry_point() {
+        let mut m = fm(VALUES, vec![sub(scan_min())],
+            vec![bw_sol(0, vec![0], vec![], vec![0], sol(&[("o", "http://ex/x")]))]);
+        let ks = attest_fragment_fixture_with_method(&mut m, sparq_zk::commit::CommitmentMethod::DualLeafV2);
+        m.manifest.sub_proofs.push(sub(ProofInputs::JoinEq {
+            id: CircuitId::JoinEqV2Dl { n_a: 16, n_b: 16 },
+            commit_a: fh("0x1"), commit_b: fh("0x1"), join_commitment: fh("0x2"), slot_a: 0, slot_b: 0,
+        }));
+        let (p, w, _, rp, hr, hbp, ep, n, seen) = empty_verify_env();
+        assert!(matches!(verify_fragment_manifest(&m, &p, &w, &ks, &rp, &hr, &hbp, &ep, &n, &seen),
+            Err(CheckError::FragmentUnsupportedCommitmentMethod { method_iri, .. })
+                if method_iri == sparq_zk::commit::CommitmentMethod::DualLeafV2.scheme_iri()));
+    }
+
+    /// FULL-STACK positive control: an HONEST string-canonical presentation —
+    /// disclosed solution, a BGP scan with its selected row, and an UNPROJECTED
+    /// `VALUES` cell constraining that row's object — passes layers 1, 1b, 1c, 2,
+    /// 2b and 2c and is refused only by the CRYPTO stage, which has no proof bytes
+    /// to verify in a fixture.
+    ///
+    /// This is the control the per-layer tests cannot give: every layer runs over
+    /// ONE presentation, in order, with the attested method map the real entry
+    /// point builds — so none of the refusals added on this lane refuses an honest
+    /// shape.
+    #[test]
+    fn an_honest_extended_presentation_passes_every_binding_layer() {
+        const Q: &str =
+            "SELECT ?s WHERE { VALUES ?o { <http://ex/a> } ?s <http://ex/p> ?o }";
+        let mut m = fm(
+            Q,
+            vec![sub(p_scan_with_object("http://ex/a"))],
+            vec![bw_scan(0, vec![0], vec![0], vec![0], sol(&[("s", "http://ex/s1")]))],
+        );
+        let ks = attest_fragment_fixture(&mut m);
+        let (p, w, _ks, _rp, hr, hbp, ep, n, seen) = empty_verify_env();
+        // The relying party's own authoritative snapshot, showing the attested
+        // status index UNSET — stage 2f reads this, never the prover's.
+        let rp = join_fixture_policy();
+        let err = verify_fragment_manifest(&m, &p, &w, &ks, &rp, &hr, &hbp, &ep, &n, &seen)
+            .unwrap_err();
+        assert!(
+            matches!(err, CheckError::MissingProof { .. }),
+            "an honest presentation must reach the crypto stage, got {:?}",
+            err
+        );
+    }
+
+    // --- Hardening: a disclosed solution may only bind what its branch binds ---
+    //
+    // Three admissibility rules, enforced before any obligation is read (see
+    // `re_encode_solution`). Without them a presentation could carry bindings no
+    // gate ever reads, beside the ones the gates do check.
+
+    /// `SELECT ?s ?z` over a UNION: branch 0 binds `?s`/`?o`, branch 1 binds
+    /// `?s`/`?z`.
+    const UNION_AZ: &str = "SELECT ?s ?z WHERE \
+                            { { ?s <http://ex/age> ?o } UNION { ?s <http://ex/role> ?z } }";
+
+    /// A disclosed binding the ATTRIBUTED branch does not bind is refused, for
+    /// each shape that produces one.
+    ///
+    /// The shapes differ in WHY the branch does not bind the variable: it belongs
+    /// to the other UNION branch; the branch is an empty group and binds nothing
+    /// at all; or the branch's `VALUES` cell for it is `UNDEF`, which constrains
+    /// no binding. In every one of them no obligation of the attributed branch
+    /// reads the disclosed value, so it stood as a free claim.
+    #[test]
+    fn a_disclosed_binding_the_attributed_branch_does_not_bind_is_refused() {
+        let scan = || {
+            scan_real(
+                [None, Some("http://ex/age"), None],
+                vec![[iri("http://ex/alice"), iri("http://ex/age"), iri("http://ex/o0")]],
+            )
+        };
+        let p_scan = || {
+            scan_real(
+                [None, Some("http://ex/p"), None],
+                vec![[iri("http://ex/s1"), iri("http://ex/p"), iri("http://ex/o1")]],
+            )
+        };
+        let cases: Vec<(&str, FragmentManifest, &str)> = vec![
+            (
+                "the other UNION branch's variable",
+                fm(
+                    UNION_AZ,
+                    vec![sub(scan())],
+                    vec![bw_scan(
+                        0,
+                        vec![0],
+                        vec![0],
+                        vec![],
+                        sol(&[("s", "http://ex/alice"), ("z", "http://ex/root")]),
+                    )],
+                ),
+                "z",
+            ),
+            (
+                "an empty-group branch binds nothing",
+                fm(
+                    "SELECT ?s WHERE { }",
+                    vec![],
+                    vec![bw_scan(0, vec![], vec![], vec![], sol(&[("s", "http://ex/evil")]))],
+                ),
+                "s",
+            ),
+            (
+                "an empty UNION branch binds nothing",
+                fm(
+                    "SELECT ?s WHERE { { } UNION { ?s <http://ex/p> ?o } }",
+                    vec![],
+                    vec![bw_scan(0, vec![], vec![], vec![], sol(&[("s", "http://ex/evil")]))],
+                ),
+                "s",
+            ),
+            (
+                "an UNDEF VALUES cell binds nothing",
+                fm(
+                    "SELECT ?z WHERE { VALUES ?z { UNDEF } }",
+                    vec![],
+                    vec![bw_scan(0, vec![], vec![], vec![0], sol(&[("z", "http://ex/evil")]))],
+                ),
+                "z",
+            ),
+            (
+                "an UNDEF VALUES cell beside a real BGP atom",
+                fm(
+                    "SELECT ?s ?z WHERE { ?s <http://ex/p> ?o VALUES ?z { UNDEF } }",
+                    vec![sub(p_scan())],
+                    vec![bw_scan(
+                        0,
+                        vec![0],
+                        vec![0],
+                        vec![0],
+                        sol(&[("s", "http://ex/s1"), ("z", "http://ex/evil")]),
+                    )],
+                ),
+                "z",
+            ),
+        ];
+        for (what, m, var) in cases {
+            let err = bind_fragment_solution(&m).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    FragmentSolutionError::SolutionVariableNotBoundByBranch {
+                        witness: 0,
+                        var: ref v,
+                        ..
+                    } if v == var
+                ),
+                "{}: a binding the branch does not bind must be refused for ?{}, got {:?}",
+                what,
+                var,
+                err
+            );
+            // The sibling scan-slot gate, reached directly, holds the same rule.
+            let scan_err = bind_fragment_scans(&m, &AuthenticatedMethods::new()).unwrap_err();
+            assert!(
+                matches!(
+                    scan_err,
+                    FragmentScanError::InadmissibleSolution { witness: 0, var: ref v, .. }
+                        if v == var
+                ),
+                "{}: the scan-slot gate must hold the same rule, got {:?}",
+                what,
+                scan_err
+            );
+        }
+
+        // CONTROL: the SAME branch-0 attribution, disclosing only what branch 0
+        // binds, passes both gates.
+        let ok = fm(
+            UNION_AZ,
+            vec![sub(scan())],
+            vec![bw_scan(0, vec![0], vec![0], vec![], sol(&[("s", "http://ex/alice")]))],
+        );
+        assert_eq!(bind_fragment_solution(&ok), Ok(()));
+        assert_eq!(bind_fragment_scans(&ok, &AuthenticatedMethods::new()), Ok(()));
+        // And the SAME solution attributed to branch 1, which does bind ?z, with a
+        // scan answering that branch's pattern.
+        let ok1 = fm(
+            UNION_AZ,
+            vec![sub(scan_real(
+                [None, Some("http://ex/role"), None],
+                vec![[iri("http://ex/alice"), iri("http://ex/role"), iri("http://ex/root")]],
+            ))],
+            vec![bw_scan(
+                1,
+                vec![0],
+                vec![0],
+                vec![],
+                sol(&[("s", "http://ex/alice"), ("z", "http://ex/root")]),
+            )],
+        );
+        assert_eq!(bind_fragment_solution(&ok1), Ok(()));
+        assert_eq!(bind_fragment_scans(&ok1, &AuthenticatedMethods::new()), Ok(()));
+    }
+
+    /// A variable disclosed TWICE is refused rather than resolved to either
+    /// binding: the solution is a list, so a repeated name was last-wins and no
+    /// single value was the disclosed answer.
+    #[test]
+    fn a_duplicate_disclosed_binding_is_refused() {
+        let sc = scan_real(
+            [None, Some("http://ex/p"), None],
+            vec![[iri("http://ex/alice"), iri("http://ex/p"), iri("http://ex/o1")]],
+        );
+        let m = fm(
+            "SELECT ?s WHERE { ?s <http://ex/p> ?o }",
+            vec![sub(sc.clone())],
+            vec![bw_scan(
+                0,
+                vec![0],
+                vec![0],
+                vec![],
+                sol(&[("s", "http://ex/mallory"), ("s", "http://ex/alice")]),
+            )],
+        );
+        let err = bind_fragment_solution(&m).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                FragmentSolutionError::DuplicateSolutionVariable { witness: 0, var: ref v }
+                    if v == "s"
+            ),
+            "a twice-disclosed variable must be refused, got {:?}",
+            err
+        );
+        // BOTH orders: neither of the two bindings is the one that decides.
+        let swapped = fm(
+            "SELECT ?s WHERE { ?s <http://ex/p> ?o }",
+            vec![sub(sc.clone())],
+            vec![bw_scan(
+                0,
+                vec![0],
+                vec![0],
+                vec![],
+                sol(&[("s", "http://ex/alice"), ("s", "http://ex/mallory")]),
+            )],
+        );
+        assert!(matches!(
+            bind_fragment_solution(&swapped),
+            Err(FragmentSolutionError::DuplicateSolutionVariable { .. })
+        ));
+        // CONTROL: the honest single binding passes.
+        let ok = fm(
+            "SELECT ?s WHERE { ?s <http://ex/p> ?o }",
+            vec![sub(sc)],
+            vec![bw_scan(0, vec![0], vec![0], vec![], sol(&[("s", "http://ex/alice")]))],
+        );
+        assert_eq!(bind_fragment_solution(&ok), Ok(()));
+    }
+
+    /// A disclosed binding for a variable the query does NOT project is refused:
+    /// a non-projected variable is existential by design, so no gate binds a
+    /// disclosed value for it and the binding is a claim nothing checks.
+    #[test]
+    fn a_non_projected_disclosed_binding_is_refused() {
+        let sc = scan_real(
+            [None, Some("http://ex/p"), None],
+            vec![[iri("http://ex/s1"), iri("http://ex/p"), iri("http://ex/o1")]],
+        );
+        let m = fm(
+            "SELECT ?s WHERE { ?s <http://ex/p> ?o }",
+            vec![sub(sc)],
+            vec![bw_scan(
+                0,
+                vec![0],
+                vec![0],
+                vec![],
+                sol(&[("s", "http://ex/s1"), ("o", "http://ex/evil")]),
+            )],
+        );
+        let err = bind_fragment_solution(&m).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                FragmentSolutionError::SolutionVariableNotProjected { witness: 0, var: ref v }
+                    if v == "o"
+            ),
+            "a binding for an existential variable must be refused, got {:?}",
+            err
+        );
+    }
+
+    // --- Stage 2g′ in the EXTENDED regime: coverage and per-edge validation ---
+
+    /// An honest covered join beside an UNCOVERED `JoinEq` is refused in the
+    /// EXTENDED regime too, naming the uncovered proof.
+    ///
+    /// The coverage rule reads no query text, so it runs in both regimes; this is
+    /// the extended half (the flat half is in `tests/join_gates.rs`).
+    #[test]
+    fn an_uncovered_join_is_refused_in_the_extended_regime() {
+        let (mut m, k) = union_with_hidden_join((endpoint_commitment(), endpoint_commitment()));
+        // The honest fixture's own join is covered by edge 0; add a SECOND
+        // `JoinEq` at index 4 that no edge names.
+        let extra = ProofInputs::JoinEq {
+            id: CircuitId::JoinEq { n_a: 16, n_b: 16 },
+            commit_a: endpoint_commitment(),
+            commit_b: endpoint_commitment(),
+            join_commitment: fh("0x12d"),
+            slot_a: 2,
+            slot_b: 2,
+        };
+        m.manifest.sub_proofs.push(sub(extra));
+        let err = run_fragment(&m, &k).unwrap_err();
+        assert!(
+            matches!(err, CheckError::JoinProofNotBoundToAnEdge { proof: 4 }),
+            "the extended regime must refuse an uncovered join, got {:?}",
+            err
+        );
+    }
+
+    /// EVERY declared edge is validated in the extended regime: a manifest whose
+    /// FIRST edge is honest and whose SECOND names commitments its endpoint scans
+    /// do not carry is refused as `{ edge: 1 }`.
+    #[test]
+    fn the_extended_regime_validates_every_edge_not_only_the_first() {
+        let (mut m, k) = union_with_hidden_join((endpoint_commitment(), endpoint_commitment()));
+        let second = ProofInputs::JoinEq {
+            id: CircuitId::JoinEq { n_a: 16, n_b: 16 },
+            commit_a: fh("0xdead"),
+            commit_b: endpoint_commitment(),
+            join_commitment: fh("0x12d"),
+            slot_a: 2,
+            slot_b: 2,
+        };
+        m.manifest.sub_proofs.push(sub(second));
+        m.manifest.join_edges.push(crate::manifest::JoinEdge {
+            scan_a: 0,
+            graph_a: 0,
+            scan_b: 1,
+            graph_b: 0,
+            join_proof: 4,
+        });
+        let err = run_fragment(&m, &k).unwrap_err();
+        assert!(
+            matches!(err, CheckError::JoinCommitmentMismatch { edge: 1 }),
+            "the SECOND edge must be validated too, got {:?}",
+            err
+        );
+    }
+
+    /// A hidden `JoinEdge` whose endpoint is a bounded-path sub-proof rather than
+    /// a `Scan` is refused fail-closed: a scan↔path hidden join has no endpoint
+    /// commitment the endpoint rule can resolve.
+    #[test]
+    fn a_path_endpoint_of_a_hidden_join_is_refused_in_the_extended_regime() {
+        const PATH_AND_BGP: &str =
+            "SELECT * WHERE { ?s <http://ex/p>+ ?o . ?o <http://ex/q> ?z }";
+        let path = path_real(4, 1, 16, false, "http://ex/p", "http://ex/a", "http://ex/b");
+        let sc = scan_real(
+            [None, Some("http://ex/q"), None],
+            vec![[iri("http://ex/b"), iri("http://ex/q"), iri("http://ex/z1")]],
+        );
+        let join = ProofInputs::JoinEq {
+            id: CircuitId::JoinEq { n_a: 16, n_b: 16 },
+            commit_a: fh("0x1"),
+            commit_b: fh("0x1"),
+            join_commitment: fh("0x12c"),
+            slot_a: 2,
+            slot_b: 0,
+        };
+        let mut m = fm(
+            PATH_AND_BGP,
+            vec![sub(path), sub(sc), sub(join)],
+            vec![BranchWitness {
+                branch: 0,
+                scan_proofs: vec![1],
+                path_proofs: vec![0],
+                values_rows: vec![],
+                scan_rows: vec![0],
+                solution: sol(&[
+                    ("s", "http://ex/a"),
+                    ("o", "http://ex/b"),
+                    ("z", "http://ex/z1"),
+                ]),
+            }],
+        );
+        // `scan_a` names the PATH sub-proof, which carries no endpoint
+        // commitment this rule can resolve.
+        m.manifest.join_edges = vec![crate::manifest::JoinEdge {
+            scan_a: 0,
+            graph_a: 0,
+            scan_b: 1,
+            graph_b: 0,
+            join_proof: 2,
+        }];
+        let k = attest_fragment_fixture(&mut m);
+        let err = run_fragment(&m, &k).unwrap_err();
+        assert!(
+            matches!(err, CheckError::JoinEdgeKindMismatch { edge: 0 }),
+            "a path endpoint of a hidden join must be refused, got {:?}",
+            err
+        );
+        // CONTROL: with `scan_a` moved to the real scan the edge resolves and the
+        // refusal that arrives is no longer about the endpoint KIND.
+        let mut ok = m.clone();
+        ok.manifest.join_edges[0].scan_a = 1;
+        let ok_err = run_fragment(&ok, &k).unwrap_err();
+        assert!(
+            !matches!(ok_err, CheckError::JoinEdgeKindMismatch { .. }),
+            "a scan↔scan edge must get past the endpoint-kind rule, got {:?}",
+            ok_err
+        );
+    }
+
+}
+
+// Stage 2g′ (`bind_join_endpoints`) — the gate's OWN structure, in EVERY feature
+// state. The gate is unconditional, so these cases are too: they call it directly
+// with hand-built manifests, so no query text, no attestation and no nargo/bb are
+// involved, and each one pins a separate structural rule of the gate.
+#[cfg(test)]
+mod join_endpoint_gate_tests {
+    use super::*;
+    use crate::manifest::{JoinEdge as MJoinEdge, SubProof};
+
+    fn fj(s: &str) -> FieldHex {
+        FieldHex(s.to_string())
+    }
+
+    fn scan_of(commitments: Vec<FieldHex>) -> ProofInputs {
+        let k = commitments.len() as u32;
+        ProofInputs::Scan {
+            id: CircuitId::Scan { k, n: 16, r: 4 },
+            attribution: vec![false; commitments.len()],
+            commitments,
+            pattern_is_const: [false, false, false],
+            pattern_const_enc: [fj("0x0"), fj("0x0"), fj("0x0")],
+            rows: vec![],
+            row_count: 0,
+        }
+    }
+
+    fn join_of(a: &FieldHex, b: &FieldHex) -> ProofInputs {
+        ProofInputs::JoinEq {
+            id: CircuitId::JoinEq { n_a: 16, n_b: 16 },
+            commit_a: a.clone(),
+            commit_b: b.clone(),
+            join_commitment: fj("0x12c"),
+            slot_a: 2,
+            slot_b: 2,
+        }
+    }
+
+    fn manifest(subs: Vec<ProofInputs>, edges: Vec<MJoinEdge>) -> ProofManifest {
+        ProofManifest {
+            r#type: "urn:sparq:zk:ProofManifest".to_string(),
+            query: "SELECT * WHERE { ?s ?p ?o }".to_string(),
+            issuers: vec![],
+            key_set: vec![],
+            commitment_attestations: vec![],
+            attributions: vec![],
+            pattern_scans: vec![],
+            join_obligations: vec![],
+            entailment_regime: EntailmentRegime::Simple,
+            derivation_steps: vec![],
+            binding: BindingMode::Challenge { challenge: fj("0x2a") },
+            revocation: None,
+            status_snapshots: vec![],
+            sub_proofs: subs
+                .into_iter()
+                .map(|inputs| SubProof { inputs, proof_hex: String::new() })
+                .collect(),
+            binding_edges: vec![],
+            join_edges: edges,
+            hidden_revocation: None,
+            hidden_issuer_attestations: vec![],
+            holder_pok_proofs: vec![],
+            holder_set_proofs: vec![],
+            fully_hidden_revocation: None,
+        }
+    }
+
+    fn edge(scan_a: usize, scan_b: usize, join_proof: usize) -> MJoinEdge {
+        MJoinEdge { scan_a, graph_a: 0, scan_b, graph_b: 0, join_proof }
+    }
+
+    /// Two scans over `c1`/`c2` plus one honest `JoinEq` at index 2, covered by
+    /// edge 0. The control every case below is built from.
+    fn honest() -> ProofManifest {
+        let (c1, c2) = (fj("0x64"), fj("0xc8"));
+        manifest(
+            vec![scan_of(vec![c1.clone()]), scan_of(vec![c2.clone()]), join_of(&c1, &c2)],
+            vec![edge(0, 1, 2)],
+        )
+    }
+
+    /// The control: an honest covered edge passes the whole gate.
+    #[test]
+    fn an_honest_covered_edge_passes() {
+        assert!(bind_join_endpoints(&honest()).is_ok());
+    }
+
+    /// The coverage rule is NOT short-cut once an edge exists: an honest covered
+    /// join beside an UNCOVERED one is refused, naming the uncovered proof.
+    ///
+    /// Returning `Ok` as soon as any edge validated would accept this manifest —
+    /// the uncovered join's `commit_a`/`commit_b` are then read by nothing.
+    #[test]
+    fn an_uncovered_join_beside_a_covered_one_is_refused() {
+        let mut m = honest();
+        let (c1, c2) = (fj("0x64"), fj("0xc8"));
+        // A SECOND `JoinEq`, at index 3, that no edge names. Its declared
+        // commitments are the honest ones, so nothing but the coverage rule
+        // separates it from the covered join at index 2.
+        m.sub_proofs.push(SubProof { inputs: join_of(&c1, &c2), proof_hex: String::new() });
+        let err = bind_join_endpoints(&m).unwrap_err();
+        assert!(
+            matches!(err, CheckError::JoinProofNotBoundToAnEdge { proof: 3 }),
+            "the uncovered join at index 3 must be named, got {:?}",
+            err
+        );
+    }
+
+    /// The coverage rule starts at sub-proof index 0: an uncovered `JoinEq` THERE
+    /// is refused as `{ proof: 0 }`.
+    ///
+    /// A loop that skipped the first index would accept this manifest, whose only
+    /// sub-proof is a join no edge names.
+    #[test]
+    fn an_uncovered_join_at_index_zero_is_refused() {
+        let (c1, c2) = (fj("0x64"), fj("0xc8"));
+        let m = manifest(vec![join_of(&c1, &c2)], vec![]);
+        let err = bind_join_endpoints(&m).unwrap_err();
+        assert!(
+            matches!(err, CheckError::JoinProofNotBoundToAnEdge { proof: 0 }),
+            "an uncovered join at index 0 must be named, got {:?}",
+            err
+        );
+    }
+
+    /// EVERY declared edge is validated, not only the first: a manifest whose
+    /// FIRST edge is honest and whose SECOND names commitments its endpoint scans
+    /// do not carry is refused as `{ edge: 1 }`.
+    #[test]
+    fn every_edge_is_validated_not_only_the_first() {
+        let mut m = honest();
+        let (c1, c2) = (fj("0x64"), fj("0xc8"));
+        // A second join proof at index 3 declaring a commitment NEITHER endpoint
+        // scan carries, covered by edge 1 so the coverage rule is satisfied and
+        // only the endpoint equality can refuse it.
+        m.sub_proofs.push(SubProof {
+            inputs: join_of(&fj("0xdead"), &c2),
+            proof_hex: String::new(),
+        });
+        m.join_edges.push(edge(0, 1, 3));
+        let err = bind_join_endpoints(&m).unwrap_err();
+        assert!(
+            matches!(err, CheckError::JoinCommitmentMismatch { edge: 1 }),
+            "the SECOND edge must be validated too, got {:?}",
+            err
+        );
+        // Not vacuous: with that second join declaring the honest endpoints, the
+        // same two-edge manifest passes.
+        let mut ok = honest();
+        ok.sub_proofs.push(SubProof { inputs: join_of(&c1, &c2), proof_hex: String::new() });
+        ok.join_edges.push(edge(0, 1, 3));
+        assert!(bind_join_endpoints(&ok).is_ok());
+    }
+}
+
+/// Every member a MANIFEST sub-proof can select a key for in this build — the
+/// query-member population, as distinct from the five auxiliary roles'.
+#[cfg(test)]
+fn query_members() -> Vec<CircuitId> {
+    // Mutated only in the feature states that ship more members.
+    #[allow(unused_mut)]
+    let mut v = vec![
+        CircuitId::Scan { k: 1, n: 16, r: 4 },
+        CircuitId::FilterInt { d: 1 },
+        CircuitId::FilterF64 { d: 1 },
+        CircuitId::FilterSignedInt { md: 1 },
+        CircuitId::FilterDecimal { id: 1, fd: 1 },
+        CircuitId::JoinEq { n_a: 16, n_b: 16 },
+    ];
+    #[cfg(feature = "dual-leaf")]
+    v.extend([
+        CircuitId::ScanV2Dl { k: 1, n: 16, r: 4 },
+        CircuitId::JoinEqV2Dl { n_a: 16, n_b: 16 },
+        CircuitId::FilterValueDl,
+        CircuitId::FilterValueDlF64,
+        CircuitId::FilterValueDlDecimal,
+        CircuitId::FilterValueDlDateTime,
+        CircuitId::FilterValueDlBool,
+    ]);
+    #[cfg(feature = "extended-fragment")]
+    v.push(CircuitId::PathReach { d: 2, k: 1, n: 16 });
+    v
+}
+
+/// One instance of EVERY `ProofInputs` variant in this build.
+///
+/// The list is kept exhaustive by `assert_proof_inputs_variants_are_covered`,
+/// which `match`es every variant, so a new variant does not compile until it is
+/// added to both.
+#[cfg(test)]
+fn every_proof_inputs_variant() -> Vec<ProofInputs> {
+    let f = |s: &str| FieldHex(s.to_string());
+    let op = crate::manifest::FilterOp::Gt;
+    // Mutated only in the feature states that ship more variants.
+    #[allow(unused_mut)]
+    let mut v = vec![
+        ProofInputs::Scan {
+            id: CircuitId::Scan { k: 1, n: 16, r: 4 },
+            commitments: vec![f("0x64")],
+            pattern_is_const: [false, false, false],
+            pattern_const_enc: [f("0x0"), f("0x0"), f("0x0")],
+            rows: vec![],
+            row_count: 0,
+            attribution: vec![false],
+        },
+        ProofInputs::FilterInt {
+            id: CircuitId::FilterInt { d: 1 },
+            operand_enc: f("0x0"),
+            op,
+            bound: 1,
+            expected: true,
+        },
+        ProofInputs::FilterF64 {
+            id: CircuitId::FilterF64 { d: 1 },
+            operand_enc: f("0x0"),
+            op,
+            b_bits: 1,
+            expected: true,
+        },
+        ProofInputs::FilterSignedInt {
+            id: CircuitId::FilterSignedInt { md: 1 },
+            operand_enc: f("0x0"),
+            op,
+            bound_neg: false,
+            bound: 1,
+            expected: true,
+        },
+        ProofInputs::FilterDecimal {
+            id: CircuitId::FilterDecimal { id: 1, fd: 1 },
+            operand_enc: f("0x0"),
+            op,
+            bound_neg: false,
+            bound_scaled: 1,
+            expected: true,
+        },
+        ProofInputs::JoinEq {
+            id: CircuitId::JoinEq { n_a: 16, n_b: 16 },
+            commit_a: f("0x64"),
+            commit_b: f("0xc8"),
+            join_commitment: f("0x12c"),
+            slot_a: 2,
+            slot_b: 2,
+        },
+    ];
+    #[cfg(feature = "dual-leaf")]
+    v.extend([
+        ProofInputs::FilterValueDl {
+            id: CircuitId::FilterValueDl,
+            operand_enc: f("0x0"),
+            op,
+            bound: 1,
+            datatype_const: f("0x0"),
+            expected: true,
+        },
+        ProofInputs::FilterValueDlF64 {
+            id: CircuitId::FilterValueDlF64,
+            operand_enc: f("0x0"),
+            op,
+            b_bits: 1,
+            datatype_const: f("0x0"),
+            expected: true,
+        },
+        ProofInputs::FilterValueDlDecimal {
+            id: CircuitId::FilterValueDlDecimal,
+            operand_enc: f("0x0"),
+            op,
+            bound_neg: false,
+            bound_scaled: 1,
+            datatype_const: f("0x0"),
+            expected: true,
+        },
+        ProofInputs::FilterValueDlDateTime {
+            id: CircuitId::FilterValueDlDateTime,
+            operand_enc: f("0x0"),
+            op,
+            bound_neg: false,
+            bound_scaled_epoch: 1,
+            datatype_const: f("0x0"),
+            expected: true,
+        },
+        ProofInputs::FilterValueDlBool {
+            id: CircuitId::FilterValueDlBool,
+            operand_enc: f("0x0"),
+            op,
+            bound: 1,
+            datatype_const: f("0x0"),
+            expected: true,
+        },
+    ]);
+    #[cfg(feature = "extended-fragment")]
+    v.push(ProofInputs::PathReach {
+        id: CircuitId::PathReach { d: 2, k: 1, n: 16 },
+        commitments: vec![f("0x64")],
+        pred_enc: f("0x0"),
+        src_enc: f("0x0"),
+        dst_enc: f("0x0"),
+        allow_zero: false,
+        depth_bound: 2,
+        attribution: vec![false],
+    });
+    v
+}
+
+/// Every `ProofInputs` variant appears in [`every_proof_inputs_variant`]: this
+/// `match` is exhaustive, so a new variant forces an arm here, and the arm's
+/// discriminant is then required to be present in the list above.
+#[cfg(test)]
+fn assert_proof_inputs_variants_are_covered() {
+    fn tag(i: &ProofInputs) -> &'static str {
+        match i {
+            ProofInputs::Scan { .. } => "Scan",
+            ProofInputs::FilterInt { .. } => "FilterInt",
+            ProofInputs::FilterF64 { .. } => "FilterF64",
+            ProofInputs::FilterSignedInt { .. } => "FilterSignedInt",
+            ProofInputs::FilterDecimal { .. } => "FilterDecimal",
+            ProofInputs::JoinEq { .. } => "JoinEq",
+            #[cfg(feature = "dual-leaf")]
+            ProofInputs::FilterValueDl { .. } => "FilterValueDl",
+            #[cfg(feature = "dual-leaf")]
+            ProofInputs::FilterValueDlF64 { .. } => "FilterValueDlF64",
+            #[cfg(feature = "dual-leaf")]
+            ProofInputs::FilterValueDlDecimal { .. } => "FilterValueDlDecimal",
+            #[cfg(feature = "dual-leaf")]
+            ProofInputs::FilterValueDlDateTime { .. } => "FilterValueDlDateTime",
+            #[cfg(feature = "dual-leaf")]
+            ProofInputs::FilterValueDlBool { .. } => "FilterValueDlBool",
+            #[cfg(feature = "extended-fragment")]
+            ProofInputs::PathReach { .. } => "PathReach",
+        }
+    }
+    #[allow(unused_mut)]
+    let mut expected = vec![
+        "Scan",
+        "FilterInt",
+        "FilterF64",
+        "FilterSignedInt",
+        "FilterDecimal",
+        "JoinEq",
+    ];
+    #[cfg(feature = "dual-leaf")]
+    expected.extend([
+        "FilterValueDl",
+        "FilterValueDlF64",
+        "FilterValueDlDecimal",
+        "FilterValueDlDateTime",
+        "FilterValueDlBool",
+    ]);
+    #[cfg(feature = "extended-fragment")]
+    expected.push("PathReach");
+    let got: Vec<&'static str> = every_proof_inputs_variant().iter().map(tag).collect();
+    assert_eq!(got, expected, "every ProofInputs variant must be enumerated");
+}
+
+// Each AUXILIARY bb gate selects ONE fixed, named member of its own role, and a
+// manifest-declared circuit id can never select one. Method-independent, so these
+// run in every feature state.
+#[cfg(test)]
+mod fixed_member_role_tests {
+    use super::*;
+
+    /// Every auxiliary role, with the member it owns and one member of each OTHER
+    /// role — so each role is checked to accept its own and refuse the rest.
+    fn roles() -> Vec<(FixedMemberRole, CircuitId)> {
+        vec![
+            (FixedMemberRole::HiddenRevocation, CircuitId::RevokeUnset { depth: 10 }),
+            (
+                FixedMemberRole::FullyHiddenRevocation,
+                CircuitId::RevokeHiddenRef { depth: 10, set_depth: 4 },
+            ),
+            (FixedMemberRole::HiddenIssuer, CircuitId::HiddenIssuer { depth: 4 }),
+            (FixedMemberRole::HolderPok, CircuitId::HolderPok),
+            (FixedMemberRole::HolderSet, CircuitId::HolderSet { depth: 4 }),
+        ]
+    }
+
+    /// Per role: `fixed_member` accepts that role's OWN member and refuses every
+    /// other role's member by name. The cross product is exhaustive over the five
+    /// roles, so no role's key can be selected for another role's member.
+    #[test]
+    fn each_auxiliary_role_accepts_only_its_own_fixed_member() {
+        let all = roles();
+        for (role, own) in &all {
+            assert_eq!(
+                fixed_member(*role, own.clone()).expect("a role must accept its own member"),
+                *own,
+                "{} must accept its own member unchanged",
+                role.name()
+            );
+            for (other_role, other) in &all {
+                if other_role == role {
+                    continue;
+                }
+                match fixed_member(*role, other.clone()) {
+                    Err(CheckError::MemberNotForFixedRole { role: named, circuit }) => {
+                        assert_eq!(named, role.name());
+                        assert_eq!(circuit, other.label());
+                    }
+                    other_result => panic!(
+                        "{} must refuse {}'s member, got {:?}",
+                        role.name(),
+                        other_role.name(),
+                        other_result
+                    ),
+                }
+            }
+        }
+    }
+
+    /// A role also refuses a QUERY member — the population the per-sub-proof
+    /// selection site draws from — so the two member-selection populations cannot
+    /// cross over.
+    #[test]
+    fn each_auxiliary_role_refuses_a_query_member() {
+        for (role, _) in roles() {
+            for member in query_members() {
+                assert!(
+                    matches!(
+                        fixed_member(role, member.clone()),
+                        Err(CheckError::MemberNotForFixedRole { .. })
+                    ),
+                    "{} must refuse the query member {}",
+                    role.name(),
+                    member.label()
+                );
+            }
+        }
+    }
+
+    /// No `ProofInputs` variant's OWN member id is an auxiliary role's member:
+    /// the two member families are disjoint.
+    ///
+    /// This enumerates one instance of EVERY `ProofInputs` variant in this build
+    /// and asserts no auxiliary role owns the id it carries. A new variant has to
+    /// be added here, because the constructor list is exhaustive by a `match` in
+    /// `every_proof_inputs_variant`.
+    ///
+    /// It does NOT show that a manifest cannot CARRY an auxiliary id — a prover
+    /// writes the `id` field itself. That is `derive_id`'s job (stage 1b refuses
+    /// a declared id its public inputs do not re-derive), pinned by
+    /// `no_sub_proof_variant_can_declare_an_auxiliary_member_id`, with the
+    /// per-sub-proof `AuxiliaryMemberIdInSubProof` refusal behind it.
+    #[test]
+    fn no_proof_inputs_variants_own_member_is_an_auxiliary_role_member() {
+        // The enumeration below is only a proof of the claim if it is exhaustive.
+        assert_proof_inputs_variants_are_covered();
+        let variants = every_proof_inputs_variant();
+        assert!(!variants.is_empty());
+        for inputs in &variants {
+            let id = inputs.circuit_id();
+            for (role, _) in roles() {
+                assert!(
+                    !role.owns(id),
+                    "a manifest sub-proof carrying {} would select the {} gate's \
+                     member",
+                    id.label(),
+                    role.name()
+                );
+            }
+        }
+    }
+}
+
+// The per-sub-proof resolution of a query member against the AUTHENTICATED
+// commitment method of the commitments THAT sub-proof is bound to.
+//
+// The `(method x circuit)` legality matrix itself is already covered exhaustively
+// by the tests in `crate::dispatch` (`the_matrix_is_total_and_fail_closed_over_the_build_methods`
+// and its siblings), so these tests do not re-assert it. What they cover is the
+// part that is new here: WHICH method each sub-proof is resolved against, and the
+// fail-closed refusals when that cannot be derived to a single answer.
+#[cfg(all(test, feature = "dual-leaf"))]
+mod member_from_authenticated_method_tests {
+    use super::*;
+    use crate::manifest::{BindingEdge, SubProof};
+    use sparq_zk::commit::CommitmentMethod;
+
+    fn fhx(s: &str) -> FieldHex {
+        FieldHex(s.to_string())
+    }
+
+    fn key_of(c: &FieldHex) -> String {
+        field_to_hex(&c.to_field().expect("a parseable commitment"))
+    }
+
+    /// An authenticated map built from `(commitment, entry)` pairs. A commitment
+    /// given `None` is left ABSENT from the map, which is NOT the same as an
+    /// explicit `Unbound` entry: absence means stage 2d authenticated nothing at
+    /// all for that commitment, and the fold refuses it by name.
+    fn map_of(entries: &[(&FieldHex, Option<AuthenticatedMethod>)]) -> AuthenticatedMethods {
+        let mut m = AuthenticatedMethods::new();
+        for (c, e) in entries {
+            if let Some(e) = e {
+                m.insert(key_of(c), *e);
+            }
+        }
+        m
+    }
+
+    fn no_hidden() -> BTreeSet<String> {
+        BTreeSet::new()
+    }
+
+    fn resolve(
+        manifest: &ProofManifest,
+        proof: usize,
+        methods: &AuthenticatedMethods,
+    ) -> Result<Option<CircuitId>, CheckError> {
+        let id = manifest.sub_proofs[proof].inputs.circuit_id().clone();
+        resolve_member_for_sub_proof(
+            manifest,
+            proof,
+            &id,
+            methods,
+            &no_hidden(),
+            MethodStage::BeforeHiddenIssuer,
+            &JoinEndpointIndex::build(manifest),
+        )
+    }
+
+    fn scan_over(commitments: Vec<FieldHex>) -> ProofInputs {
+        let k = commitments.len() as u32;
+        ProofInputs::Scan {
+            id: CircuitId::Scan { k, n: 16, r: 4 },
+            attribution: vec![false; commitments.len()],
+            commitments,
+            pattern_is_const: [false, false, false],
+            pattern_const_enc: [fhx("0x0"), fhx("0x0"), fhx("0x0")],
+            rows: vec![],
+            row_count: 0,
+        }
+    }
+
+    fn filter_int() -> ProofInputs {
+        ProofInputs::FilterInt {
+            id: CircuitId::FilterInt { d: 1 },
+            operand_enc: fhx("0x0"),
+            op: crate::manifest::FilterOp::Gt,
+            bound: 1,
+            expected: true,
+        }
+    }
+
+    /// A value-lane FILTER — the member whose legality actually DEPENDS on the
+    /// method, so it is the probe that tells the resolution apart from a no-op.
+    fn filter_value_dl() -> ProofInputs {
+        ProofInputs::FilterValueDl {
+            id: CircuitId::FilterValueDl,
+            operand_enc: fhx("0x0"),
+            op: crate::manifest::FilterOp::Gt,
+            bound: 1,
+            datatype_const: fhx("0x0"),
+            expected: true,
+        }
+    }
+
+    fn manifest_of(subs: Vec<ProofInputs>) -> ProofManifest {
+        ProofManifest {
+            r#type: "urn:sparq:zk:ProofManifest".to_string(),
+            query: "SELECT * WHERE { ?s ?p ?o }".to_string(),
+            issuers: vec![],
+            key_set: vec![],
+            commitment_attestations: vec![],
+            attributions: vec![],
+            pattern_scans: vec![],
+            join_obligations: vec![],
+            entailment_regime: EntailmentRegime::Simple,
+            derivation_steps: vec![],
+            binding: BindingMode::Challenge { challenge: fhx("0x2a") },
+            revocation: None,
+            status_snapshots: vec![],
+            sub_proofs: subs
+                .into_iter()
+                .map(|inputs| SubProof { inputs, proof_hex: String::new() })
+                .collect(),
+            binding_edges: vec![],
+            join_edges: vec![],
+            hidden_revocation: None,
+            hidden_issuer_attestations: vec![],
+            holder_pok_proofs: vec![],
+            holder_set_proofs: vec![],
+            fully_hidden_revocation: None,
+        }
+    }
+
+    const V2: AuthenticatedMethod = AuthenticatedMethod::Bound(CommitmentMethod::DualLeafV2);
+    const CANON: AuthenticatedMethod =
+        AuthenticatedMethod::Bound(CommitmentMethod::StringCanonicalV1);
+    const UNBOUND: AuthenticatedMethod = AuthenticatedMethod::Unbound;
+
+    /// The method is resolved PER SUB-PROOF, not once for the manifest: two scans
+    /// over DIFFERENT graphs with different authenticated methods each resolve
+    /// against their OWN graph's method, and the value-lane member is refused for
+    /// exactly the string-canonical one.
+    #[test]
+    fn the_method_is_resolved_per_sub_proof_not_once_per_manifest() {
+        let c_v2 = fhx("0x64");
+        let c_canon = fhx("0xc8");
+        // Two value-lane FILTERs, one bound by an edge to each scan.
+        let mut m = manifest_of(vec![
+            scan_over(vec![c_v2.clone()]),
+            scan_over(vec![c_canon.clone()]),
+            filter_value_dl(),
+            filter_value_dl(),
+        ]);
+        m.binding_edges = vec![
+            BindingEdge { filter: None, from_proof: 0, from_row: 0, from_slot: 2, to_proof: 2 },
+            BindingEdge { filter: None, from_proof: 1, from_row: 0, from_slot: 2, to_proof: 3 },
+        ];
+        let methods = map_of(&[(&c_v2, Some(V2)), (&c_canon, Some(CANON))]);
+
+        // The FILTER inheriting the V2 graph's method: legal, resolved to its own
+        // member.
+        assert_eq!(
+            resolve(&m, 2, &methods).expect("legal under the V2 dual leaf"),
+            Some(CircuitId::FilterValueDl)
+        );
+        // The FILTER inheriting the string-canonical graph's method: refused. A
+        // manifest-wide resolution could not produce these two verdicts at once.
+        match resolve(&m, 3, &methods) {
+            Err(CheckError::MemberNotLegalForMethod { proof, method_iri, circuit }) => {
+                assert_eq!(proof, "sub_proofs[3]");
+                assert_eq!(method_iri, CommitmentMethod::StringCanonicalV1.scheme_iri());
+                assert_eq!(circuit, CircuitId::FilterValueDl.label());
+            }
+            other => panic!("expected the member/method refusal, got {:?}", other),
+        }
+    }
+
+    /// A value-lane FILTER inherits its method from its VALIDATED source edge, so
+    /// moving the edge to the other scan moves the verdict. That is what makes the
+    /// inheritance load-bearing rather than incidental.
+    #[test]
+    fn a_value_filter_inherits_the_method_of_its_source_edge() {
+        let c_v2 = fhx("0x64");
+        let c_canon = fhx("0xc8");
+        let mut m = manifest_of(vec![
+            scan_over(vec![c_v2.clone()]),
+            scan_over(vec![c_canon.clone()]),
+            filter_value_dl(),
+        ]);
+        let methods = map_of(&[(&c_v2, Some(V2)), (&c_canon, Some(CANON))]);
+
+        m.binding_edges = vec![BindingEdge { filter: None, from_proof: 0, from_row: 0, from_slot: 2, to_proof: 2 }];
+        assert!(
+            resolve(&m, 2, &methods).is_ok(),
+            "bound to the V2 scan, the value-lane member is legal"
+        );
+        m.binding_edges = vec![BindingEdge { filter: None, from_proof: 1, from_row: 0, from_slot: 2, to_proof: 2 }];
+        assert!(
+            matches!(
+                resolve(&m, 2, &methods),
+                Err(CheckError::MemberNotLegalForMethod { .. })
+            ),
+            "bound to the string-canonical scan, the same member is refused"
+        );
+    }
+
+    /// A scan resolves EVERY commitment it binds: a `k = 2` scan whose two
+    /// commitments authenticated different methods has no single method to select a
+    /// member against, and is refused rather than resolved to either.
+    #[test]
+    fn a_mixed_scan_has_no_single_method_and_is_refused() {
+        let c1 = fhx("0x64");
+        let c2 = fhx("0xc8");
+        let m = manifest_of(vec![scan_over(vec![c1.clone(), c2.clone()])]);
+        // Both orders of the disagreement, so the verdict is not an artefact of
+        // which commitment is seen first.
+        for entries in [
+            [(&c1, Some(V2)), (&c2, Some(CANON))],
+            [(&c1, Some(CANON)), (&c2, Some(V2))],
+        ] {
+            assert!(
+                matches!(
+                    resolve(&m, 0, &map_of(&entries)),
+                    Err(CheckError::SubProofMethodUnresolved { .. })
+                ),
+                "a scan binding two differently-attested graphs must be refused"
+            );
+        }
+        // Agreeing commitments resolve normally, so the refusal is about the
+        // disagreement and not about `k = 2`.
+        assert!(resolve(&m, 0, &map_of(&[(&c1, Some(CANON)), (&c2, Some(CANON))])).is_ok());
+    }
+
+    fn join_over(a: &FieldHex, b: &FieldHex) -> ProofInputs {
+        ProofInputs::JoinEq {
+            id: CircuitId::JoinEq { n_a: 16, n_b: 16 },
+            commit_a: a.clone(),
+            commit_b: b.clone(),
+            join_commitment: fhx("0x12c"),
+            slot_a: 2,
+            slot_b: 2,
+        }
+    }
+
+    /// `sub_proofs = [scan over `a`, scan over `b`, join]`, with a `JoinEdge`
+    /// naming scan 0 / scan 1 as the join's endpoints.
+    fn join_manifest_of(a: &FieldHex, b: &FieldHex, declared: (&FieldHex, &FieldHex)) -> ProofManifest {
+        let mut m = manifest_of(vec![
+            scan_over(vec![a.clone()]),
+            scan_over(vec![b.clone()]),
+            join_over(declared.0, declared.1),
+        ]);
+        m.join_edges = vec![crate::manifest::JoinEdge {
+            scan_a: 0,
+            graph_a: 0,
+            scan_b: 1,
+            graph_b: 0,
+            join_proof: 2,
+        }];
+        m
+    }
+
+    /// A join resolves BOTH of its edge's endpoint commitments, in either order.
+    #[test]
+    fn a_join_resolves_both_endpoints_in_either_order() {
+        let c1 = fhx("0x64");
+        let c2 = fhx("0xc8");
+        let mixed = map_of(&[(&c1, Some(V2)), (&c2, Some(CANON))]);
+        // BOTH endpoint orders: a disagreement between the two graph commitments is
+        // refused whichever side carries which method.
+        for (a, b) in [(&c1, &c2), (&c2, &c1)] {
+            let m = join_manifest_of(a, b, (a, b));
+            assert!(
+                matches!(
+                    resolve(&m, 2, &mixed),
+                    Err(CheckError::SubProofMethodUnresolved { .. })
+                ),
+                "a join over two differently-attested graphs must be refused in \
+                 either endpoint order"
+            );
+        }
+        // And both orders resolve when the endpoints agree.
+        let agreed = map_of(&[(&c1, Some(CANON)), (&c2, Some(CANON))]);
+        for (a, b) in [(&c1, &c2), (&c2, &c1)] {
+            let m = join_manifest_of(a, b, (a, b));
+            assert!(resolve(&m, 2, &agreed).is_ok());
+        }
+    }
+
+    /// Hardening: a join's bound commitments are its EDGE's validated endpoints,
+    /// never the `commit_a`/`commit_b` the prover declared on the join proof.
+    ///
+    /// The three cases are exactly the ones that separate the two readings:
+    ///
+    /// - the honest edge — the endpoints are returned;
+    /// - a join whose declared commitments are same-method DECOYS drawn from a
+    ///   third attested graph — the edge does not validate, so NOTHING is
+    ///   returned, and in particular not the decoys, whose method a declared-input
+    ///   reading would have resolved against;
+    /// - a join NO edge covers — nothing is returned, so it falls to the orphan
+    ///   rule rather than being resolved against a prover-declared commitment.
+    #[test]
+    fn a_joins_bound_commitments_are_its_edges_endpoints_not_its_declared_inputs() {
+        let c1 = fhx("0x64");
+        let c2 = fhx("0xc8");
+        let decoy = fhx("0x12c8");
+
+        let honest = join_manifest_of(&c1, &c2, (&c1, &c2));
+        assert_eq!(
+            bound_commitments(&honest, 2, &JoinEndpointIndex::build(&honest)),
+            vec![c1.clone(), c2.clone()],
+            "an honest edge binds its two endpoint scans' commitments"
+        );
+
+        let decoys = join_manifest_of(&c1, &c2, (&decoy, &decoy));
+        let bound = bound_commitments(&decoys, 2, &JoinEndpointIndex::build(&decoys));
+        assert!(
+            !bound.contains(&decoy),
+            "a declared commitment that is not an endpoint must never be bound, \
+             got {:?}",
+            bound
+        );
+        assert!(bound.is_empty(), "an edge that does not validate binds nothing");
+
+        let mut uncovered = honest.clone();
+        uncovered.join_edges.clear();
+        assert!(
+            bound_commitments(&uncovered, 2, &JoinEndpointIndex::build(&uncovered)).is_empty(),
+            "a join proof no edge covers has no validated endpoint"
+        );
+    }
+
+    /// A BOUND neighbour must not mask an UNBOUND one, and the reverse: either
+    /// mixture is refused as unresolved.
+    ///
+    /// An ABSENT entry is refused EARLIER and by a DIFFERENT name: absence means
+    /// stage 2d authenticated nothing for that commitment, so there is nothing to
+    /// fold, and the mixture question never arises. Both orders are pinned so the
+    /// two refusals are not conflated.
+    ///
+    /// This is where the resolution is deliberately STRICTER than
+    /// `scan_pattern_method_inner`, which compares the pattern-constant ENCODER and
+    /// so lets `Unbound` pass beside `Bound(StringCanonicalV1)`.
+    #[test]
+    fn a_bound_neighbour_must_not_mask_an_unbound_one_or_the_reverse() {
+        let c1 = fhx("0x64");
+        let c2 = fhx("0xc8");
+        let m = manifest_of(vec![scan_over(vec![c1.clone(), c2.clone()])]);
+        for (what, entries) in [
+            ("bound then explicit unbound", [(&c1, Some(CANON)), (&c2, Some(UNBOUND))]),
+            ("explicit unbound then bound", [(&c1, Some(UNBOUND)), (&c2, Some(CANON))]),
+        ] {
+            assert!(
+                matches!(
+                    resolve(&m, 0, &map_of(&entries)),
+                    Err(CheckError::SubProofMethodUnresolved { .. })
+                ),
+                "{}: a mixture of attested and unattested methods must be refused",
+                what
+            );
+        }
+        for (what, entries) in [
+            ("bound then ABSENT", [(&c1, Some(CANON)), (&c2, None)]),
+            ("ABSENT then bound", [(&c1, None), (&c2, Some(CANON))]),
+            ("explicit unbound then ABSENT", [(&c1, Some(UNBOUND)), (&c2, None)]),
+        ] {
+            assert!(
+                matches!(
+                    resolve(&m, 0, &map_of(&entries)),
+                    Err(CheckError::SubProofCommitmentNotAuthenticated { .. })
+                ),
+                "{}: a commitment absent from the map must be refused by name",
+                what
+            );
+        }
+        // `Bound(StringCanonicalV1)` beside `Unbound` shares ONE pattern-constant
+        // ENCODER, so the encoder-axis resolution accepts exactly the mixture
+        // refused above. Pinned so the two axes are not conflated.
+        assert!(
+            scan_pattern_method_inner(
+                &m.sub_proofs[0].inputs,
+                &map_of(&[(&c1, Some(CANON)), (&c2, Some(UNBOUND))])
+            )
+            .is_ok(),
+            "the ENCODER axis accepts this mixture; the MEMBER axis must not"
+        );
+    }
+
+    /// Explicitly unbound attestations use the string-canonical downgrade;
+    /// missing attestations remain a separate refusal.
+    #[test]
+    fn an_unbound_sub_proof_resolves_as_string_canonical() {
+        let c = fhx("0x64");
+        let edge = vec![BindingEdge { filter: None, from_proof: 0, from_row: 0, from_slot: 2, to_proof: 1 }];
+        let mut value = manifest_of(vec![scan_over(vec![c.clone()]), filter_value_dl()]);
+        value.binding_edges = edge.clone();
+        let mut string_lane = manifest_of(vec![scan_over(vec![c.clone()]), filter_int()]);
+        string_lane.binding_edges = edge;
+
+        // Sanity: string-canonical REFUSES the value-lane member, so the refusal
+        // below is about a real legality difference and not a vacuous assertion.
+        assert!(
+            resolve(&value, 1, &map_of(&[(&c, Some(CANON))])).is_err(),
+            "string-canonical must refuse the value-lane member, or this test is \
+             vacuous"
+        );
+
+        let error = resolve(&value, 1, &map_of(&[(&c, Some(UNBOUND))]))
+            .expect_err("an all-Unbound value-lane member is refused under string-canonical");
+        assert!(matches!(&error, CheckError::MemberNotLegalForMethod { .. }));
+        assert!(error.to_string().contains("unbound, read as string-canonical"));
+        assert_eq!(
+            resolve(&string_lane, 1, &map_of(&[(&c, Some(UNBOUND))]))
+                .expect("a method-independent member resolves"),
+            Some(CircuitId::FilterInt { d: 1 }),
+            "an all-Unbound string-lane member resolves"
+        );
+        let methods = map_of(&[(&c, Some(UNBOUND))]);
+        assert_eq!(resolve(&string_lane, 0, &methods).unwrap(),
+            Some(CircuitId::Scan { k: 1, n: 16, r: 4 }));
+        let joined = join_manifest_of(&c, &c, (&c, &c));
+        assert_eq!(resolve(&joined, 2, &methods).unwrap(),
+            Some(CircuitId::JoinEq { n_a: 16, n_b: 16 }));
+        let mut v2 = scan_over(vec![c.clone()]);
+        if let ProofInputs::Scan { id, .. } = &mut v2 {
+            *id = CircuitId::scan_v2_dl(1, 16, 4).unwrap();
+        }
+        assert!(matches!(resolve(&manifest_of(vec![v2]), 0, &methods),
+            Err(CheckError::MemberNotLegalForMethod { .. })),
+            "Unbound attestations cannot select V2 members");
+        assert!(
+            matches!(
+                resolve(&value, 1, &map_of(&[(&c, None)])),
+                Err(CheckError::SubProofCommitmentNotAuthenticated { .. })
+            ),
+            "a commitment absent from the map is refused before any fold"
+        );
+    }
+
+    /// A manifest sub-proof that declares one of the five AUXILIARY members is
+    /// refused at the per-sub-proof site, before any method is folded.
+    ///
+    /// The construction this closes is an EDGE-LESS `FilterInt` carrying an
+    /// auxiliary id: it is bound to no commitment, so the method-independence
+    /// rule is what would otherwise decide it — and the first assertion shows
+    /// that rule ADMITS every auxiliary member, because the dispatch matrix
+    /// echoes it back under every admissible method. The refusal is therefore
+    /// load-bearing and not a restatement of the rule below it.
+    #[test]
+    fn a_manifest_declared_auxiliary_member_id_is_refused_at_the_sub_proof_site() {
+        // ONE id per role, so the refusal is pinned over the whole auxiliary
+        // population rather than for `HolderPok` alone. The `match` is exhaustive,
+        // so a new role does not compile until it names its own family here.
+        for role in FixedMemberRole::ALL {
+            let aux = match role {
+                FixedMemberRole::HiddenRevocation => CircuitId::RevokeUnset { depth: 10 },
+                FixedMemberRole::FullyHiddenRevocation => {
+                    CircuitId::RevokeHiddenRef { depth: 10, set_depth: 4 }
+                }
+                FixedMemberRole::HiddenIssuer => CircuitId::HiddenIssuer { depth: 4 },
+                FixedMemberRole::HolderPok => CircuitId::HolderPok,
+                FixedMemberRole::HolderSet => CircuitId::HolderSet { depth: 4 },
+            };
+            assert!(role.owns(&aux), "{} must own the id under test", role.name());
+            for method in CommitmentMethod::recognised() {
+                if !MethodPolicy::widest_admissible().admits_method(*method) {
+                    continue;
+                }
+                assert_eq!(
+                    crate::dispatch::resolve_circuit(*method, &aux).as_ref(),
+                    Ok(&aux),
+                    "the matrix echoes {} under {}, so the method-independence \
+                     rule alone would admit it",
+                    aux.label(),
+                    method.scheme_iri()
+                );
+            }
+            let m = manifest_of(vec![ProofInputs::FilterInt {
+                id: aux.clone(),
+                operand_enc: fhx("0x0"),
+                op: crate::manifest::FilterOp::Gt,
+                bound: 1,
+                expected: true,
+            }]);
+            assert!(
+                matches!(
+                    resolve(&m, 0, &AuthenticatedMethods::new()),
+                    Err(CheckError::AuxiliaryMemberIdInSubProof { .. })
+                ),
+                "the {} role's member id, declared by a manifest sub-proof, must \
+                 be refused by name",
+                role.name()
+            );
+        }
+    }
+
+    /// A `JoinEq` sub-proof no `JoinEdge` names is refused.
+    ///
+    /// Its `commit_a`/`commit_b` are then bound by nothing: the endpoint gate
+    /// only validates DECLARED edges, and the member resolution reads the
+    /// validated endpoints, so an uncovered join proof would carry two
+    /// prover-chosen commitments no gate ever looks at.
+    #[test]
+    fn a_join_proof_no_edge_names_is_refused_by_the_endpoint_gate() {
+        let c1 = fhx("0x64");
+        let c2 = fhx("0xc8");
+        let mut m = join_manifest_of(&c1, &c2, (&c1, &c2));
+        // The covered manifest passes, so the refusal below is about coverage.
+        bind_join_endpoints(&m).expect("a covered join proof passes the gate");
+        m.join_edges.clear();
+        assert!(
+            matches!(
+                bind_join_endpoints(&m),
+                Err(CheckError::JoinProofNotBoundToAnEdge { .. })
+            ),
+            "a join proof no edge names must be refused"
+        );
+    }
+
+    /// An ORPHAN sub-proof — one bound to no committed graph — is admitted ONLY
+    /// where its member is legal under every ADMISSIBLE method, so that exactly
+    /// one method-independent member exists to select. Where the member's legality
+    /// varies across those methods, there is no derivable answer and it is
+    /// REFUSED.
+    ///
+    /// Both arms are exercised: an edge-less STRING-LANE FILTER (legal under every
+    /// admissible method) resolves, and an edge-less VALUE-LANE FILTER (legal only
+    /// under the methods that committed a value handle) is refused.
+    #[test]
+    fn an_orphan_sub_proof_is_refused_unless_its_member_is_method_independent() {
+        let c = fhx("0x64");
+        let methods = map_of(&[(&c, Some(CANON))]);
+
+        // An edge-less VALUE-LANE filter: its legality varies, so it is refused.
+        let m = manifest_of(vec![scan_over(vec![c.clone()]), filter_value_dl()]);
+        match resolve(&m, 1, &methods) {
+            Err(CheckError::SubProofMethodUnresolved { proof, reason }) => {
+                assert_eq!(proof, "sub_proofs[1]");
+                assert!(
+                    reason.contains("bound to no committed graph")
+                        && reason.contains("every admissible method"),
+                    "the reason must name the orphan case and the rule, got {:?}",
+                    reason
+                );
+            }
+            other => panic!("an orphan value-lane sub-proof must be refused, got {:?}", other),
+        }
+        // The SAME filter, once an edge binds it to the string-canonical scan, is
+        // refused by the MATRIX instead — a different, named refusal, so the two
+        // rules are distinguishable.
+        let mut bound = m.clone();
+        bound.binding_edges =
+            vec![BindingEdge { filter: None, from_proof: 0, from_row: 0, from_slot: 2, to_proof: 1 }];
+        assert!(matches!(
+            resolve(&bound, 1, &methods),
+            Err(CheckError::MemberNotLegalForMethod { .. })
+        ));
+
+        // An edge-less STRING-LANE filter: legal under every ADMISSIBLE method, so
+        // the member is selected unchanged and the acceptance is preserved.
+        let s = manifest_of(vec![scan_over(vec![c.clone()]), filter_int()]);
+        assert_eq!(
+            resolve(&s, 1, &methods).expect("a method-independent member resolves"),
+            Some(CircuitId::FilterInt { d: 1 })
+        );
+
+        // Neither scan family is method-independent: an empty commitment
+        // vector cannot supply a method for either one.
+        let empty = manifest_of(vec![scan_over(vec![])]);
+        assert!(matches!(resolve(&empty, 0, &methods),
+            Err(CheckError::SubProofMethodUnresolved { .. })));
+    }
+
+    /// Derivation binds the V2 family and public arity to compiled shapes.
+    #[test]
+    fn v2_derivation_refuses_uncompiled_shapes_and_rederives_scan_arity() {
+        let mut scan = scan_over(vec![fhx("0x64")]);
+        if let ProofInputs::Scan { id, .. } = &mut scan {
+            *id = CircuitId::ScanV2Dl { k: 1, n: 16, r: 4 };
+        }
+        assert_eq!(derive_id(&scan), Some(CircuitId::ScanV2Dl { k: 1, n: 16, r: 4 }));
+        let mut invalid = scan.clone();
+        if let ProofInputs::Scan { id, .. } = &mut invalid {
+            *id = CircuitId::ScanV2Dl { k: 2, n: 16, r: 4 };
+        }
+        assert_eq!(derive_id(&invalid), None, "uncompiled V2 scan must not derive an id");
+        let mut too_many_rows = scan.clone();
+        if let ProofInputs::Scan { rows, .. } = &mut too_many_rows {
+            rows.resize(5, [fhx("0x0"), fhx("0x0"), fhx("0x0")]);
+        }
+        assert_eq!(derive_id(&too_many_rows), None, "five public rows exceed V2 capacity");
+        let mut too_large_count = scan.clone();
+        if let ProofInputs::Scan { row_count, .. } = &mut too_large_count {
+            *row_count = 5;
+        }
+        assert_eq!(derive_id(&too_large_count), None, "row_count five exceeds V2 capacity");
+        if let ProofInputs::Scan { commitments, .. } = &mut scan {
+            commitments.push(fhx("0xc8"));
+        }
+        assert_eq!(derive_id(&scan), None, "V2 k is rederived from public commitments");
+        let mut join = join_over(&fhx("0x64"), &fhx("0xc8"));
+        if let ProofInputs::JoinEq { id, .. } = &mut join {
+            *id = CircuitId::JoinEqV2Dl { n_a: 16, n_b: 16 };
+        }
+        assert_eq!(derive_id(&join), Some(CircuitId::JoinEqV2Dl { n_a: 16, n_b: 16 }));
+        if let ProofInputs::JoinEq { id, .. } = &mut join {
+            *id = CircuitId::JoinEqV2Dl { n_a: 8, n_b: 16 };
+        }
+        assert_eq!(derive_id(&join), None, "uncompiled V2 join must not derive an id");
+    }
+
+    /// Dedicated V2 members cannot be selected without a commitment method.
+    #[test]
+    fn an_edge_less_v2_member_is_refused_by_the_orphan_rule() {
+        let methods = AuthenticatedMethods::new();
+        let mut scan = scan_over(vec![]);
+        if let ProofInputs::Scan { id, .. } = &mut scan {
+            *id = CircuitId::ScanV2Dl { k: 1, n: 16, r: 4 };
+        }
+        let mut join = join_over(&fhx("0x64"), &fhx("0xc8"));
+        if let ProofInputs::JoinEq { id, .. } = &mut join {
+            *id = CircuitId::JoinEqV2Dl { n_a: 16, n_b: 16 };
+        }
+        for inputs in [scan, join] {
+            let m = manifest_of(vec![inputs]);
+            assert!(matches!(resolve(&m, 0, &methods),
+                Err(CheckError::SubProofMethodUnresolved { .. })),
+                "a V2 orphan cannot infer its commitment method");
+        }
+        let control = manifest_of(vec![filter_int()]);
+        assert_eq!(resolve(&control, 0, &methods).unwrap(), Some(CircuitId::FilterInt { d: 1 }));
+    }
+
+    /// The ORPHAN guard (`method_independent_member`) ON ITS OWN, with no bound
+    /// sub-proof anywhere in the fixture.
+    ///
+    /// The test above exercises the orphan rule and, in the same body, a BOUND
+    /// control that goes through the matrix. That makes it red for a mutation of
+    /// EITHER site, so it does not witness the orphan guard by itself. This one
+    /// has no bound arm and no binding edge, so only the orphan guard can move it:
+    /// a value-lane member whose legality varies is refused BY THE ORPHAN REASON,
+    /// and a string-lane member is selected unchanged.
+    #[test]
+    fn the_orphan_guard_alone_decides_an_edge_less_sub_proofs_member() {
+        // No commitment is attested at all, and no manifest below binds one, so
+        // the matrix arm (`SubProofMethod::One`) is unreachable in this test.
+        let methods = AuthenticatedMethods::new();
+
+        let varies = manifest_of(vec![filter_value_dl()]);
+        match resolve(&varies, 0, &methods) {
+            Err(CheckError::SubProofMethodUnresolved { proof, reason }) => {
+                assert_eq!(proof, "sub_proofs[0]");
+                assert!(
+                    reason.contains("bound to no committed graph")
+                        && reason.contains("not legal under every admissible method"),
+                    "the orphan guard's own reason must be the one reported, got {:?}",
+                    reason
+                );
+            }
+            other => panic!(
+                "an edge-less value-lane member must be refused by the orphan guard, got {:?}",
+                other
+            ),
+        }
+
+        let independent = manifest_of(vec![filter_int()]);
+        assert_eq!(
+            resolve(&independent, 0, &methods)
+                .expect("a method-independent member resolves for an orphan"),
+            Some(CircuitId::FilterInt { d: 1 })
+        );
+    }
+
+    /// A sub-proof bound to a HIDDEN-ONLY commitment DEFERS before the
+    /// hidden-issuer gate — its candidate method is not read as authenticated —
+    /// and resolves at the later stage.
+    #[test]
+    fn a_hidden_only_commitment_defers_until_its_proof_is_bound() {
+        let c = fhx("0x64");
+        let mut m = manifest_of(vec![scan_over(vec![c.clone()]), filter_value_dl()]);
+        m.binding_edges = vec![BindingEdge { filter: None, from_proof: 0, from_row: 0, from_slot: 2, to_proof: 1 }];
+        // The candidate entry says string-canonical, which would REFUSE the
+        // value-lane member if it were read as authenticated.
+        let methods = map_of(&[(&c, Some(CANON))]);
+        let mut hidden_only = BTreeSet::new();
+        hidden_only.insert(key_of(&c));
+        let id = CircuitId::FilterValueDl;
+
+        assert_eq!(
+            resolve_member_for_sub_proof(
+                &m,
+                1,
+                &id,
+                &methods,
+                &hidden_only,
+                MethodStage::BeforeHiddenIssuer,
+                &JoinEndpointIndex::build(&m)
+            )
+            .expect("a candidate method must not be read as authenticated"),
+            None,
+            "the resolution must DEFER while the commitment is hidden-only"
+        );
+        // After the gate that binds a proof to it, the same entry IS authenticated
+        // and the refusal lands.
+        assert!(
+            matches!(
+                resolve_member_for_sub_proof(
+                    &m,
+                    1,
+                    &id,
+                    &methods,
+                    &hidden_only,
+                    MethodStage::AfterHiddenIssuer,
+                    &JoinEndpointIndex::build(&m)
+                ),
+                Err(CheckError::MemberNotLegalForMethod { .. })
+            ),
+            "at the later stage the entry is authenticated and the member is refused"
+        );
+    }
+
+    /// A hidden-only unbound entry defers before the hidden-issuer gate too.
+    #[test]
+    fn a_hidden_only_unbound_commitment_defers_until_its_proof_is_bound() {
+        let c = fhx("0x64");
+        let m = manifest_of(vec![scan_over(vec![c.clone()])]);
+        let methods = map_of(&[(&c, Some(UNBOUND))]);
+        let hidden_only = BTreeSet::from([key_of(&c)]);
+        let id = CircuitId::Scan { k: 1, n: 16, r: 4 };
+
+        assert_eq!(
+            resolve_member_for_sub_proof(
+                &m,
+                0,
+                &id,
+                &methods,
+                &hidden_only,
+                MethodStage::BeforeHiddenIssuer,
+                &JoinEndpointIndex::build(&m)
+            )
+            .expect("an unbound candidate must defer before the hidden-issuer gate"),
+            None
+        );
+    }
+
+    /// The same two stages for a JOIN: one hidden-only endpoint beside one clear
+    /// endpoint of a DIFFERENT method defers first and is refused after.
+    ///
+    /// This is the case the deferred post-pass exists for. Before the
+    /// hidden-issuer gate the hidden-only endpoint's entry is only a CANDIDATE,
+    /// so no verdict may be read from it; after that gate the two endpoints
+    /// disagree and there is no single method to select a member against.
+    #[test]
+    fn a_joins_hidden_only_endpoint_defers_and_is_then_refused_against_a_clear_one() {
+        let hidden = fhx("0x64");
+        let clear = fhx("0xc8");
+        let m = join_manifest_of(&hidden, &clear, (&hidden, &clear));
+        let methods = map_of(&[(&hidden, Some(CANON)), (&clear, Some(UNBOUND))]);
+        let mut hidden_only = BTreeSet::new();
+        hidden_only.insert(key_of(&hidden));
+        let id = CircuitId::JoinEq { n_a: 16, n_b: 16 };
+
+        assert_eq!(
+            resolve_member_for_sub_proof(
+                &m,
+                2,
+                &id,
+                &methods,
+                &hidden_only,
+                MethodStage::BeforeHiddenIssuer,
+                &JoinEndpointIndex::build(&m)
+            )
+            .expect("a candidate method must not be read as authenticated"),
+            None,
+            "the join's resolution must DEFER while an endpoint is hidden-only"
+        );
+        assert!(
+            matches!(
+                resolve_member_for_sub_proof(
+                    &m,
+                    2,
+                    &id,
+                    &methods,
+                    &hidden_only,
+                    MethodStage::AfterHiddenIssuer,
+                    &JoinEndpointIndex::build(&m)
+                ),
+                Err(CheckError::SubProofMethodUnresolved { .. })
+            ),
+            "after the gate the two endpoints' methods disagree and the join is \
+             refused"
+        );
+        // Not vacuous: with the clear endpoint attesting the SAME method the
+        // later stage resolves.
+        assert_eq!(
+            resolve_member_for_sub_proof(
+                &m,
+                2,
+                &id,
+                &map_of(&[(&hidden, Some(CANON)), (&clear, Some(CANON))]),
+                &hidden_only,
+                MethodStage::AfterHiddenIssuer,
+                &JoinEndpointIndex::build(&m)
+            )
+            .expect("agreeing endpoints resolve"),
+            Some(id.clone())
+        );
+    }
+
+    /// `bound_commitments` reads the relation each `ProofInputs` variant has to a
+    /// commitment, including that a join's HIDING commitment is not one.
+    #[test]
+    fn bound_commitments_follows_each_variants_relation_to_a_commitment() {
+        let c1 = fhx("0x64");
+        let c2 = fhx("0xc8");
+        let join_c = fhx("0x12c");
+        let mut m = manifest_of(vec![
+            scan_over(vec![c1.clone(), c2.clone()]),
+            filter_int(),
+            ProofInputs::JoinEq {
+                id: CircuitId::JoinEq { n_a: 16, n_b: 16 },
+                commit_a: c1.clone(),
+                commit_b: c2.clone(),
+                join_commitment: join_c.clone(),
+                slot_a: 2,
+                slot_b: 2,
+            },
+        ]);
+        m.join_edges = vec![crate::manifest::JoinEdge {
+            scan_a: 0,
+            graph_a: 0,
+            scan_b: 0,
+            graph_b: 1,
+            join_proof: 2,
+        }];
+        assert_eq!(bound_commitments(&m, 0, &JoinEndpointIndex::build(&m)), vec![c1.clone(), c2.clone()]);
+        // The join's two bound commitments are its edge's endpoints — here the
+        // two graphs of scan 0, which its declared inputs also name.
+        let join_bound = bound_commitments(&m, 2, &JoinEndpointIndex::build(&m));
+        assert_eq!(join_bound, vec![c1.clone(), c2.clone()]);
+        assert!(
+            !join_bound.contains(&join_c),
+            "the hiding join commitment is not a committed graph"
+        );
+        assert!(
+            bound_commitments(&m, 1, &JoinEndpointIndex::build(&m)).is_empty(),
+            "a FILTER no binding edge binds is bound to no commitment"
+        );
+        m.binding_edges =
+            vec![BindingEdge { filter: None, from_proof: 0, from_row: 0, from_slot: 2, to_proof: 1 }];
+        assert_eq!(bound_commitments(&m, 1, &JoinEndpointIndex::build(&m)), vec![c1, c2]);
+        // An out-of-range index is bound to nothing (no panic).
+        assert!(bound_commitments(&m, 99, &JoinEndpointIndex::build(&m)).is_empty());
+    }
+
+    /// Scan legality varies by method; the token FILTER remains method-independent.
+    #[test]
+    fn scan_method_refusals_are_reachable_without_opening_a_value_gate() {
+        #[cfg(feature = "commitment-value-only")]
+        for policy in [
+            MethodPolicy::current(),
+            MethodPolicy::current().admit_unbound(),
+            MethodPolicy::current().admit_legacy_dual_leaf_v1(),
+            MethodPolicy::current().admit_unbound().admit_legacy_dual_leaf_v1(),
+        ] {
+            assert!(
+                !policy.admits_method(CommitmentMethod::ValueOnlyV1),
+                "no policy may admit the value-only dial, or an illegal \
+                 (value-only x string-lane) pair becomes reachable"
+            );
+        }
+
+        // The opaque scan refuses V2; the token FILTER keeps its method coverage.
+        let c = fhx("0x64");
+        let scan_only = manifest_of(vec![scan_over(vec![c.clone()])]);
+        let mut with_filter = manifest_of(vec![scan_over(vec![c.clone()]), filter_int()]);
+        with_filter.binding_edges =
+            vec![BindingEdge { filter: None, from_proof: 0, from_row: 0, from_slot: 2, to_proof: 1 }];
+        for &method in CommitmentMethod::recognised() {
+            if !MethodPolicy::widest_admissible().admits_method(method) {
+                continue;
+            }
+            let methods = map_of(&[(&c, Some(AuthenticatedMethod::Bound(method)))]);
+            for (what, m, i) in [
+                ("a scan", &scan_only, 0),
+                ("an edge-bound FILTER", &with_filter, 1),
+            ] {
+                assert_eq!(
+                    resolve(m, i, &methods).is_ok(),
+                    i == 1 || method != CommitmentMethod::DualLeafV2,
+                    "{} under the admissible method {:?} has the wrong verdict",
+                    what,
+                    method
+                );
+            }
+        }
+    }
+}
+
+// Matrix-free method-fold regression tests run in the default build too.
+#[cfg(test)]
+mod unconditional_method_fold_tests {
+    use super::*;
+    use crate::driver::ProofArtifacts;
+    use crate::manifest::{BindingEdge, FilterOp, SubProof};
+    use sparq_zk::commit::CommitmentMethod;
+
+    const CANON: AuthenticatedMethod =
+        AuthenticatedMethod::Bound(CommitmentMethod::StringCanonicalV1);
+
+    fn fh(n: u64) -> FieldHex {
+        FieldHex::from_field(&Fr::from(n))
+    }
+
+    fn methods(entries: &[(u64, AuthenticatedMethod)]) -> AuthenticatedMethods {
+        entries.iter().map(|(n, m)| (fh(*n).0, *m)).collect()
+    }
+
+    fn manifest(commitments: Vec<FieldHex>) -> ProofManifest {
+        let k = commitments.len() as u32;
+        ProofManifest {
+            r#type: "urn:sparq:zk:ProofManifest".into(),
+            query: "SELECT * WHERE { ?s ?p ?o }".into(),
+            issuers: vec![],
+            key_set: vec![],
+            commitment_attestations: vec![],
+            attributions: vec![vec![]],
+            pattern_scans: vec![],
+            join_obligations: vec![],
+            entailment_regime: EntailmentRegime::Simple,
+            derivation_steps: vec![],
+            binding: BindingMode::Challenge { challenge: fh(42) },
+            revocation: None,
+            status_snapshots: vec![],
+            sub_proofs: vec![SubProof {
+                inputs: ProofInputs::Scan {
+                    id: CircuitId::Scan { k, n: 16, r: 4 },
+                    commitments,
+                    attribution: vec![false; k as usize],
+                    pattern_is_const: [false; 3],
+                    pattern_const_enc: std::array::from_fn(|_| FieldHex("0x0".into())),
+                    rows: vec![],
+                    row_count: 0,
+                },
+                proof_hex: String::new(),
+            }],
+            binding_edges: vec![],
+            join_edges: vec![],
+            hidden_revocation: None,
+            hidden_issuer_attestations: vec![],
+            holder_pok_proofs: vec![],
+            holder_set_proofs: vec![],
+            fully_hidden_revocation: None,
+        }
+    }
+
+    fn resolve(
+        m: &ProofManifest,
+        proof: usize,
+        methods: &AuthenticatedMethods,
+        hidden: &BTreeSet<String>,
+        stage: MethodStage,
+    ) -> Result<Option<CircuitId>, CheckError> {
+        resolve_member_for_sub_proof(
+            m, proof, m.sub_proofs[proof].inputs.circuit_id(), methods, hidden, stage,
+            &JoinEndpointIndex::build(m),
+        )
+    }
+
+    #[test]
+    fn binding_and_join_commitments_require_map_entries_in_every_build() {
+        let mut m = manifest(vec![fh(100), fh(200)]);
+        let operand = crate::build::encode_int_literal(5);
+        if let ProofInputs::Scan { rows, row_count, attribution, .. } = &mut m.sub_proofs[0].inputs {
+            *rows = vec![[fh(1), fh(2), operand.clone()]];
+            *row_count = 1;
+            *attribution = vec![true, false];
+        }
+        m.sub_proofs.push(SubProof {
+            inputs: ProofInputs::FilterInt {
+                id: CircuitId::FilterInt { d: 1 },
+                operand_enc: operand.clone(),
+                op: FilterOp::Gt,
+                bound: 1,
+                expected: true,
+            },
+            proof_hex: String::new(),
+        });
+        m.binding_edges.push(BindingEdge {
+            filter: None, from_proof: 0, from_row: 0, from_slot: 2, to_proof: 1,
+        });
+        assert_eq!(scan_binding_cell(&m.sub_proofs[0].inputs, 0, 2), Some(&operand));
+        m.sub_proofs.push(SubProof {
+            inputs: ProofInputs::JoinEq {
+                id: CircuitId::JoinEq { n_a: 16, n_b: 16 },
+                commit_a: fh(100), commit_b: fh(200), join_commitment: fh(300),
+                slot_a: 2, slot_b: 2,
+            },
+            proof_hex: String::new(),
+        });
+        m.join_edges.push(crate::manifest::JoinEdge {
+            scan_a: 0, graph_a: 0, scan_b: 0, graph_b: 1, join_proof: 2,
+        });
+        bind_join_endpoints(&m).expect("the join's endpoint linkage validates");
+        for proof in [0, 1, 2] {
+            for stage in [MethodStage::BeforeHiddenIssuer, MethodStage::AfterHiddenIssuer] {
+                let error = resolve(&m, proof, &methods(&[(100, CANON)]), &BTreeSet::new(), stage)
+                    .expect_err("a bound commitment absent from the map must be refused");
+                assert!(matches!(&error,
+                    CheckError::SubProofCommitmentNotAuthenticated { proof: label, commitment }
+                        if label == &format!("sub_proofs[{proof}]") && commitment == &fh(200).0
+                ), "{error}");
+                assert!(error.to_string().contains("authenticated-method map"));
+                assert_eq!(
+                    resolve(&m, proof, &methods(&[(100, CANON), (200, CANON)]), &BTreeSet::new(), stage)
+                        .expect("attested commitments resolve at the same stage"),
+                    Some(m.sub_proofs[proof].inputs.circuit_id().clone()),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn disagreeing_recognised_methods_are_refused_in_every_build() {
+        // Both methods are recognised in a default build. Construct the map
+        // directly: its pre-filter refuses dual-leaf encoding without dual-leaf.
+        let m = manifest(vec![fh(100), fh(200)]);
+        for entries in [
+            [(100, CANON), (200, AuthenticatedMethod::Bound(CommitmentMethod::DualLeafV2))],
+            [(100, AuthenticatedMethod::Bound(CommitmentMethod::DualLeafV2)), (200, CANON)],
+            [(100, CANON), (200, AuthenticatedMethod::Unbound)],
+            [(100, AuthenticatedMethod::Unbound), (200, CANON)],
+        ] {
+            let error = resolve(&m, 0, &methods(&entries), &BTreeSet::new(), MethodStage::BeforeHiddenIssuer)
+                .expect_err("disagreeing authenticated methods must be refused");
+            assert!(matches!(&error,
+                CheckError::SubProofMethodUnresolved { proof, reason }
+                    if proof == "sub_proofs[0]" && reason.contains("different commitment methods")
+            ), "{error}");
+            assert!(error.to_string().contains("no single authenticated commitment method"));
+        }
+        for agreed in [CANON, AuthenticatedMethod::Unbound] {
+            assert_eq!(
+                resolve(&m, 0, &methods(&[(100, agreed), (200, agreed)]), &BTreeSet::new(), MethodStage::BeforeHiddenIssuer)
+                    .expect("agreeing entries resolve"),
+                Some(m.sub_proofs[0].inputs.circuit_id().clone()),
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_only_commitments_defer_then_resolve_or_refuse_in_every_build() {
+        let m = manifest(vec![fh(100), fh(200)]);
+        let hidden = BTreeSet::from([fh(100).0]);
+        for entries in [
+            methods(&[(100, CANON), (200, CANON)]),
+            methods(&[(100, CANON), (200, AuthenticatedMethod::Unbound)]),
+            methods(&[(200, CANON)]),
+        ] {
+            assert_eq!(resolve(&m, 0, &entries, &hidden, MethodStage::BeforeHiddenIssuer)
+                .expect("hidden-only candidates defer without being read"), None);
+        }
+        assert_eq!(
+            resolve(&m, 0, &methods(&[(100, CANON), (200, CANON)]), &hidden, MethodStage::AfterHiddenIssuer)
+                .expect("agreeing entries resolve after the hidden-issuer gate"),
+            Some(m.sub_proofs[0].inputs.circuit_id().clone()),
+        );
+        assert!(matches!(
+            resolve(&m, 0, &methods(&[(100, CANON), (200, AuthenticatedMethod::Unbound)]), &hidden, MethodStage::AfterHiddenIssuer),
+            Err(CheckError::SubProofMethodUnresolved { proof, reason })
+                if proof == "sub_proofs[0]" && reason.contains("different commitment methods")
+        ));
+        assert!(matches!(
+            resolve(&m, 0, &methods(&[(200, CANON)]), &hidden, MethodStage::AfterHiddenIssuer),
+            Err(CheckError::SubProofCommitmentNotAuthenticated { proof, commitment })
+                if proof == "sub_proofs[0]" && commitment == fh(100).0
+        ));
+    }
+
+    fn attested_manifest(hidden: bool, unbound: bool) -> (ProofManifest, KeySet, RevocationPolicy) {
+        use crate::manifest::{HiddenIssuerAttestation, StatusListSnapshot};
+        use sparq_zk::sig::{SecretKey, public_key_to_hex};
+        let mut m = manifest(vec![fh(100), fh(200)]);
+        m.attributions = vec![vec![0, 1]];
+        m.revocation = Some(test_revocation());
+        let sk = SecretKey::from_seed(1);
+        let keys = KeySet::from_hex_keys([public_key_to_hex(&sk.public_key())])
+            .with_hidden_issuer_depth(4)
+            .with_method_policy(MethodPolicy::current().admit_unbound());
+        let status = status_ref_digest(
+            &status_list_id_to_field(TEST_STATUS_LIST), TEST_STATUS_INDEX, TEST_STATUS_VERSION,
+        );
+        let mut clear = test_attestation(Fr::from(200u64), Fr::from(12u64), &sk);
+        if unbound {
+            clear.signature = sk.sign_commitment_with_status(&Fr::from(200u64), &Fr::from(12u64), &status);
+        }
+        m.commitment_attestations.push(clear);
+        if hidden {
+            let message = sparq_zk::sig::presentation_message_with_status_and_scheme(
+                &Fr::from(100u64), &Fr::from(11u64), &status,
+                &sparq_zk::sig::scheme_iri_to_field(CommitmentMethod::StringCanonicalV1.scheme_iri()),
+            );
+            let root = keys.hidden_issuer_root(4).unwrap();
+            let public_inputs = [Fr::from(42u64), message, root].iter()
+                .flat_map(field_to_be_bytes_32).collect();
+            m.hidden_issuer_attestations.push(HiddenIssuerAttestation {
+                commitment: fh(100), depth: 4, key_set_root: FieldHex::from_field(&root),
+                message: FieldHex::from_field(&message), salt: Some(fh(11)),
+                proof_hex: encode_artifacts(&ProofArtifacts { proof: vec![1], public_inputs, vk: vec![] }),
+            });
+        } else {
+            m.commitment_attestations.push(test_attestation(Fr::from(100u64), Fr::from(11u64), &sk));
+        }
+        let policy = RevocationPolicy::accept_version(TEST_STATUS_VERSION).with_snapshots([
+            StatusListSnapshot {
+                status_list: TEST_STATUS_LIST.into(), version: TEST_STATUS_VERSION, bits: vec![0; 2],
+            },
+        ]);
+        (m, keys, policy)
+    }
+
+    fn verify(m: &ProofManifest, keys: &KeySet, policy: &RevocationPolicy, root: &Path) -> Result<(), CheckError> {
+        verify_with_prover(m, keys, policy, root, &CircuitProver::new(root))
+    }
+
+    fn verify_with_prover(
+        m: &ProofManifest, keys: &KeySet, policy: &RevocationPolicy, root: &Path, prover: &CircuitProver,
+    ) -> Result<(), CheckError> {
+        verify_manifest(
+            m, prover, &root.join("verify"), keys, policy,
+            &HolderRegistry::empty(), &HolderBindingPolicy::allow_bearer(),
+            &EntailmentPolicy::simple_only(), &VerifierNonce::from_hex("0x2a").unwrap(),
+            &InMemorySeenNonces::new(),
+        )
+    }
+
+    #[test]
+    fn the_default_prepass_precedes_proof_bytes_but_follows_structural_errors() {
+        let (mut m, keys, policy) = attested_manifest(false, true);
+        let result = verify(&m, &keys, &policy, Path::new("unused"));
+        assert!(matches!(result, Err(CheckError::SubProofMethodUnresolved { .. })), "{result:?}");
+        let (control, keys, policy) = attested_manifest(false, false);
+        assert!(matches!(verify(&control, &keys, &policy, Path::new("unused")),
+            Err(CheckError::MissingProof { proof: 0 })));
+        if let ProofInputs::Scan { id, .. } = &mut m.sub_proofs[0].inputs {
+            *id = CircuitId::Scan { k: 1, n: 16, r: 4 };
+        }
+        assert!(matches!(verify(&m, &keys, &policy, Path::new("unused")),
+            Err(CheckError::CircuitIdMismatch { proof: 0, .. })));
+    }
+
+    #[test]
+    fn non_fold_refusals_keep_their_existing_order() {
+        let (control, keys, policy) = attested_manifest(false, false);
+        prefilter_manifest_structure_impl(&control, &keys, &policy, false)
+            .expect("the agreeing control passes every pre-filter gate");
+        assert!(matches!(verify(&control, &keys, &policy, Path::new("unused")),
+            Err(CheckError::MissingProof { proof: 0 })));
+
+        let mut absent = control.clone();
+        absent.commitment_attestations.retain(|a| a.commitment != fh(100));
+        assert!(matches!(verify(&absent, &keys, &policy, Path::new("unused")),
+            Err(CheckError::UnattestedCommitment { proof: 0, commitment }) if commitment == fh(100).0));
+
+        let mut wrong_nonce = control.clone();
+        wrong_nonce.binding = BindingMode::Challenge { challenge: fh(43) };
+        assert!(matches!(verify(&wrong_nonce, &keys, &policy, Path::new("unused")),
+            Err(CheckError::NonceBindingMismatch)));
+
+        // The intact artifact decodes and matches the independently declared
+        // statement. Each negative changes only its proof-byte envelope.
+        let public_inputs = reconstruct_public_inputs(&control.sub_proofs[0].inputs, &fh(42), 0).unwrap();
+        let artifact = ProofArtifacts { proof: vec![1], public_inputs, vk: vec![] };
+        let encoded = encode_artifacts(&artifact);
+        let decoded = decode_artifacts(&hex_decode(&encoded).unwrap()).expect("the control artifact decodes");
+        assert_eq!(decoded.public_inputs, artifact.public_inputs);
+        for malformed in ["not-hex", "00"] {
+            let mut m = control.clone();
+            m.sub_proofs[0].proof_hex = malformed.into();
+            assert!(matches!(verify(&m, &keys, &policy, Path::new("unused")),
+                Err(CheckError::MalformedProof { proof: 0 })));
+        }
+        let mut wrong_inputs = control;
+        let mut altered = artifact;
+        altered.public_inputs[31] ^= 1;
+        wrong_inputs.sub_proofs[0].proof_hex = encode_artifacts(&altered);
+        assert!(matches!(verify(&wrong_inputs, &keys, &policy, Path::new("unused")),
+            Err(CheckError::PublicInputMismatch { proof: 0 })));
+    }
+
+    // Only this prover's subprocesses receive the private stub PATH. The test
+    // runs in-process without changing the environment of concurrent tests.
+    // This checks host ordering, not cryptographic evidence.
+    #[cfg(unix)]
+    #[test]
+    fn the_verifier_runs_the_deferred_postpass_in_every_build() {
+        use std::os::unix::fs::PermissionsExt;
+        const ROOT_ENV: &str = "SPARQ_METHOD_FOLD_TEST_ROOT";
+        struct Temp(std::path::PathBuf);
+        impl Drop for Temp {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let temp = Temp(std::env::temp_dir().join(format!("sparq_method_fold_{}", std::process::id())));
+        let bin = temp.0.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let nargo = "#!/bin/sh\n[ \"$#\" = 3 ] && [ \"$1\" = compile ] && [ \"$2\" = --package ] || exit 91\nprintf '{}' > \"target/$3.json\"\n";
+        let bb = r#"#!/bin/sh
+case "$1" in
+  write_vk)
+    [ "$#" = 7 ] && [ "$2" = -b ] && [ "$4" = -o ] && [ "$6" = -t ] || exit 92
+    printf 'test-key' > "$5/vk" ;;
+  verify)
+    [ "$#" = 9 ] && [ "$2" = -p ] && [ "$4" = -i ] && [ "$6" = -k ] && [ "$8" = -t ] || exit 93 ;;
+  *) exit 94 ;;
+esac
+printf '%s\n' "$1" >> "$SPARQ_METHOD_FOLD_TEST_ROOT/calls"
+"#;
+        for (name, script) in [("nargo", nargo), ("bb", bb)] {
+            let path = bin.join(name);
+            std::fs::write(&path, script).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let root = temp.0.clone();
+        let environment = std::collections::BTreeMap::from([
+            (std::ffi::OsString::from("PATH"), bin.clone().into_os_string()),
+            (std::ffi::OsString::from(ROOT_ENV), root.clone().into_os_string()),
+        ]);
+        assert_eq!(environment.get(std::ffi::OsStr::new("PATH")).map(std::ffi::OsString::as_os_str), Some(bin.as_os_str()),
+            "the prover may only run with its private stub PATH");
+        let prover = CircuitProver::new(&root);
+        prover.with_test_command_env(environment, || {
+            let verify = |m: &ProofManifest, keys: &KeySet, policy: &RevocationPolicy, work: &Path| {
+                verify_with_prover(m, keys, policy, work, &prover)
+            };
+            for unbound in [false, true] {
+                let (mut m, keys, policy) = attested_manifest(true, unbound);
+                let pre = prefilter_manifest_structure_impl(&m, &keys, &policy, false)
+                    .expect("both cases pass the existing structural gates");
+                let hidden = hidden_only_commitments(&m, &keys);
+                assert_eq!(hidden, BTreeSet::from([fh(100).0]));
+                assert_eq!(resolve(&m, 0, &pre.methods, &hidden, MethodStage::BeforeHiddenIssuer)
+                    .expect("both cases defer"), None);
+                m.sub_proofs[0].proof_hex = encode_artifacts(&ProofArtifacts {
+                    proof: vec![1], vk: vec![],
+                    public_inputs: reconstruct_public_inputs(&m.sub_proofs[0].inputs, &fh(42), 0).unwrap(),
+                });
+                let mut malformed_hidden = m.clone();
+                malformed_hidden.hidden_issuer_attestations[0].proof_hex.clear();
+                assert!(matches!(verify(&malformed_hidden, &keys, &policy, &root),
+                    Err(CheckError::HiddenIssuerMalformedProof)),
+                    "hidden-issuer proof errors must precede any deferred fold refusal");
+                assert_eq!(std::fs::read_to_string(root.join("calls")).unwrap().lines().collect::<Vec<_>>(),
+                    ["write_vk", "verify"]);
+                std::fs::remove_file(root.join("calls")).unwrap();
+                let result = verify(&m, &keys, &policy, &root);
+                if unbound {
+                    assert!(matches!(&result, Err(CheckError::SubProofMethodUnresolved { proof, reason })
+                        if proof == "sub_proofs[0]" && reason.contains("different commitment methods")),
+                        "the verifier must refuse disagreement after the hidden-issuer gate: {result:?}");
+                } else {
+                    result.expect("agreeing hidden and clear methods pass every host gate with stubbed crypto");
+                }
+                let calls = std::fs::read_to_string(root.join("calls")).unwrap();
+                assert_eq!(calls.lines().collect::<Vec<_>>(), ["write_vk", "verify", "write_vk", "verify"]);
+                std::fs::remove_file(root.join("calls")).unwrap();
+                if !unbound {
+                    let (inputs, _) = crate::build::build_filter_int(
+                        crate::build::encode_int_literal(5), 5, FilterOp::Gt, 1, true,
+                    ).expect("an honest string-canonical FILTER builds");
+                    let public_inputs = reconstruct_public_inputs(&inputs, &fh(42), 1).unwrap();
+                    m.sub_proofs.push(SubProof {
+                        inputs,
+                        proof_hex: encode_artifacts(&ProofArtifacts { proof: vec![1], public_inputs, vk: vec![] }),
+                    });
+                    verify(&m, &keys, &policy, &root)
+                        .expect("an edge-less string-canonical FILTER retains its existing host acceptance");
+                    assert_eq!(std::fs::read_to_string(root.join("calls")).unwrap().lines().collect::<Vec<_>>(),
+                        ["write_vk", "verify", "write_vk", "verify", "write_vk", "verify"]);
+                    std::fs::remove_file(root.join("calls")).unwrap();
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod field_grounding_tests {
+    use super::*;
+    use crate::derivation::{DerivationStep, EntailmentRule};
+
+    #[test]
+    fn method_fold_commitment_spellings_share_authenticated_keys() {
+        use sparq_zk::commit::CommitmentMethod;
+        let canonical = FieldHex::from_field(&Fr::from(0xabcu64));
+        let methods = AuthenticatedMethods::from([(
+            canonical.canonical(),
+            AuthenticatedMethod::Bound(CommitmentMethod::StringCanonicalV1),
+        )]);
+        let hidden = BTreeSet::from([canonical.canonical()]);
+        for text in [canonical.0.as_str(), "abc", "0x000ABC", "0XAbC"] {
+            let bound = [FieldHex(text.into()), canonical.clone()];
+            assert_eq!(fold_bound_methods(
+                "scan", &bound, &methods, &BTreeSet::new(), MethodStage::BeforeHiddenIssuer,
+            ).unwrap(), SubProofMethod::One(CommitmentMethod::StringCanonicalV1));
+            assert_eq!(fold_bound_methods(
+                "scan", &bound, &methods, &hidden, MethodStage::BeforeHiddenIssuer,
+            ).unwrap(), SubProofMethod::Deferred);
+            assert_eq!(fold_bound_methods(
+                "scan", &bound, &methods, &hidden, MethodStage::AfterHiddenIssuer,
+            ).unwrap(), SubProofMethod::One(CommitmentMethod::StringCanonicalV1));
+            assert!(matches!(fold_bound_methods(
+                "scan", &bound, &AuthenticatedMethods::new(), &BTreeSet::new(),
+                MethodStage::AfterHiddenIssuer,
+            ), Err(CheckError::SubProofCommitmentNotAuthenticated { commitment, .. })
+                if commitment == canonical.canonical()));
+        }
+        for text in ["invalid", "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001"] {
+            for stage in [MethodStage::BeforeHiddenIssuer, MethodStage::AfterHiddenIssuer] {
+                assert!(matches!(fold_bound_methods(
+                    "scan", &[FieldHex(text.into())], &methods, &hidden, stage,
+                ), Err(CheckError::SubProofMethodUnresolved { .. })));
+            }
+        }
+    }
+
+    #[test]
+    fn derivation_field_spellings_share_grounding_keys() {
+        let t = encode_iri_hex("http://www.w3.org/1999/02/22-rdf-syntax-ns#type").unwrap();
+        let sc = encode_iri_hex("http://www.w3.org/2000/01/rdf-schema#subClassOf").unwrap();
+        let number = |n| FieldHex::from_field(&Fr::from(n));
+        let text = |s: &str| FieldHex(s.into());
+        let mut m: ProofManifest = serde_json::from_value(serde_json::json!({
+            "query": "SELECT * WHERE { ?s ?p ?o }",
+            "entailment_regime": "rdfs",
+            "attributions": [],
+            "binding": { "mode": "challenge", "challenge": "0x2a" },
+            "sub_proofs": []
+        })).unwrap();
+        m.sub_proofs.push(crate::manifest::SubProof {
+            inputs: ProofInputs::Scan {
+                id: CircuitId::Scan { k: 1, n: 16, r: 4 },
+                commitments: vec![number(9u64)],
+                pattern_is_const: [false; 3],
+                pattern_const_enc: std::array::from_fn(|_| text("0")),
+                rows: vec![
+                    [text("0x0001"), t.clone(), number(2)],
+                    [number(2), sc.clone(), number(3)],
+                    [number(3), sc.clone(), number(4)],
+                ],
+                row_count: 3,
+                attribution: vec![true],
+            },
+            proof_hex: String::new(),
+        });
+        m.derivation_steps = vec![
+            DerivationStep {
+                rule: EntailmentRule::Rdfs9SubClassType,
+                antecedents: vec![
+                    [text("01"), t.clone(), text("0x2")],
+                    [text("0002"), sc.clone(), text("3")],
+                ],
+                derived: [text("0x1"), t.clone(), text("03")],
+            },
+            DerivationStep {
+                rule: EntailmentRule::Rdfs9SubClassType,
+                antecedents: vec![
+                    [text("0001"), t.clone(), text("0x0003")],
+                    [text("0x03"), sc, text("4")],
+                ],
+                derived: [number(1), t, number(4)],
+            },
+        ];
+        let policy = EntailmentPolicy::simple_only().with_rdfs();
+        bind_entailment(&m, &policy).expect("base rows and the earlier step ground the chain");
+        m.sub_proofs.clear();
+        assert!(matches!(bind_entailment(&m, &policy),
+            Err(CheckError::UngroundedDerivationAntecedent { step: 0, .. })));
     }
 }

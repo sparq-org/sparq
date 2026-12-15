@@ -13,6 +13,8 @@ readme = "README.md"
 publish = false
 
 [dependencies]
+sparq-lws-blob-key = { path = "../sparq-lws-blob-key" }
+futures-util = "0.3"
 # HTTP framework: axum on hyper 1.x + tokio (spike §4). The closest structural analogue to the
 # framework-agnostic LDP handler seam in prod-solid-server. The `ws` feature enables the
 # WebSocketChannel2023 notification receive endpoint (axum's WebSocket upgrade); it pulls in
@@ -217,6 +219,16 @@ itoa = "1"
 # Declared for native targets below.
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+sparq-lws-blob-object = { path = "../sparq-lws-blob-object", optional = true }
+sparq-lws-ysync = { path = "../sparq-lws-ysync", optional = true }
+# Name the existing socket error type for capacity classification.
+tokio-tungstenite = { version = "0.29", default-features = false, optional = true }
+sparq-lws-blob-fs = { path = "../sparq-lws-blob-fs", optional = true }
+sparq-lws-crypt = { path = "../sparq-lws-crypt", optional = true }
+tracing = { version = "0.1", optional = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"], optional = true }
+# Existing default-member JSON-LD processor for compact storage-description output.
+sparq-jsonld = { path = "../sparq-jsonld" }
 # Linked Web Storage (`src/lws/`): ES256 access tokens, did:key / CID / OpenID Connect subject
 # tokens and RFC 9421 notification signatures. p256 and reqwest are already in the resolved graph
 # (p256 as a dev-dependency, reqwest via solid-oidc-verifier), so these entries add no new crate.
@@ -265,7 +277,7 @@ sparq-trust = { path = "../sparq-trust", optional = true }
 # already a transitive dep of sparq-trust, so the feature adds no crate; making it an optional
 # normal dep rather than an unconditional dev-dep keeps the research ZK estate out of the
 # default `cargo test` of this core crate. Run with `--features trust-graph`.
-sparq-zk = { path = "../sparq-zk", version = "0.1.6", optional = true }
+sparq-zk = { path = "../sparq-zk", version = "0.1.8", optional = true }
 pin-project-lite = "0.2"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "tokio", "server-auto", "server-graceful"] }
@@ -300,8 +312,14 @@ getrandom03 = { package = "getrandom", version = "0.3", features = ["wasm_js"] }
 # `std::time::SystemTime::now()` traps on wasm32-unknown-unknown. The portable in-memory store still
 # needs HTTP Last-Modified timestamps, so the private clock shim reads the host's epoch milliseconds.
 js-sys = "0.3"
+# The container state ETag (`ldp::handler::container_state_etag`) hashes with SHA-256 on every
+# target, so the wasm tier needs `sha2` as much as the native one.
+sha2 = "0.10"
 
 [dev-dependencies]
+tempfile = "3"
+sparq-shacl = { path = "../sparq-shacl" }
+sparq-core = { path = "../sparq-core" }
 # Mint test JWS access tokens + DPoP proofs for the auth-middleware unit tests (mirrors the
 # verifier crate's own test helpers — ES256 keys + RFC 7638 thumbprint).
 p256 = { version = "0.13", features = ["ecdsa", "jwk", "pem", "std"] }
@@ -311,8 +329,9 @@ rand_core = { version = "0.6", features = ["getrandom"] }
 # dev entry adds nothing to the graph. Same reasoning as `tokio-rustls` below.)
 # The HttpSparqClient unit tests run against an in-process mock SPARQL endpoint (an axum server on a
 # tokio listener) — no live SPARQ. `net` for the listener, `rt-multi-thread` so the client + server
-# run on the same multi-threaded runtime, `time` for the timeout test.
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "time", "io-util"] }
+# run on the same multi-threaded runtime, `time` for the timeout test. `test-util` lets a test
+# run on a paused clock (the expiry sweeper's period); it adds no crate.
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "time", "io-util", "test-util"] }
 http-body-util = "0.1"
 # The (default-`#[ignore]`d) live TLS handshake test drives a rustls client against the axum-server
 # HTTPS listener. tokio-rustls is the canonical rustls+tokio adapter and is ALREADY in the resolved
@@ -327,7 +346,6 @@ http-body-util = "0.1"
 # provides the Sink/Stream combinators (`SinkExt`/`StreamExt`) for the client socket; it too is
 # already transitively present (tokio-tungstenite + axum depend on it).
 tokio-tungstenite = "0.29"
-futures-util = "0.3"
 # The live WS test's HTTP client (subscribe POST + the PUT) AND the round-2 authenticated load client
 # (`examples/auth_load.rs`). reqwest is ALREADY in the resolved tree (the verifier's `network` feature
 # pulls it in for OIDC/JWKS/WebID fetches with `rustls-tls`), so naming these features here adds NO new
@@ -353,6 +371,14 @@ h3-quinn = "0.0.10"
 
 
 [features]
+# Native envelope encryption, like authn-saml: explicitly enabled at build and runtime.
+crypt = ["dep:sparq-lws-crypt", "dep:tracing", "dep:tracing-subscriber"]
+# Optional native object-store adapter; provider features are selected on its dependency.
+blob-object = ["dep:sparq-lws-blob-object"]
+# Reusable backend contract suite for downstream adapters.
+test-support = []
+# Optional Yjs collaboration service in both native protocol modes.
+crdt-sync = ["dep:sparq-lws-ysync", "dep:tokio-tungstenite"]
 # Linked Web Storage authentication suites, each in its own package; the server offers each one
 # compiled in that is configured (and that `SOLID_SERVER_LWS_AUTHN` names, when set). SAML 2.0
 # subject tokens (`sparq-lws-authn-saml`), offered when
@@ -370,7 +396,9 @@ authn-ssi = ["dep:sparq-lws-authn-ssi"]
 # in-workspace builds. Build with `--no-default-features` for the engine-free profile (the
 # in-memory double only — the former default), e.g. for an out-of-workspace consumer that wants
 # no engine dependency.
-default = ["embedded-sparq", "sparql-endpoint", "authn-openid", "authn-ssi"]
+default = ["blob-fs", "embedded-sparq", "sparql-endpoint", "authn-openid", "authn-ssi"]
+# Native filesystem blob adapter; unavailable on wasm32 even with this feature enabled.
+blob-fs = ["dep:sparq-lws-blob-fs"]
 # Opt-in: compile the distributed Redis-backed DPoP-`jti` replay store (`src/redis_replay.rs`) + its
 # `redis`/`r2d2` deps. OFF by default so the standard build, tests, and conformance are byte-identical
 # and carry no extra dependency. Enable for a horizontally-scaled deployment that shares one replay set

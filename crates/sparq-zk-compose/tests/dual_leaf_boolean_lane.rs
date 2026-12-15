@@ -7,8 +7,8 @@
 //! There is **NO boolean Noir relation**. `filter_value_dl_int` already takes
 //! `datatype_const` as a PUBLIC input and compares over `u64`, and the boolean
 //! value hooks are `{0 = false, 1 = true}` — inside that domain. So the boolean
-//! lane is pure WIRING: the host and the verifier pick the domain-tagged boolean
-//! lane constant instead of `datatype_const(xsd:integer)`, and
+//! lane is pure WIRING: the host and the verifier pick the boolean lane
+//! constant instead of `datatype_const(xsd:integer)`, and
 //! everything else — the member, its `main` layout, its compiled artifact, its
 //! gate count — is byte-for-byte the integer lane's. (No new member crate ⇒ no bb
 //! gate re-measure, per the epic-owner design call sq-1s2.1.)
@@ -45,12 +45,15 @@ use sparq_zk::dual_leaf_boolean::{encode_boolean, XSD_BOOLEAN};
 use sparq_zk::encode::TYPE_CODE_LITERAL;
 use sparq_zk::field::{field_from_hash_bytes, field_from_hex_str, field_to_hex, Fr};
 use sparq_zk::poseidon2;
-use sparq_zk_compose::build::{boolean_verdict, build_filter_value_dl_boolean};
+use sparq_zk_compose::build::boolean_verdict;
+use sparq_zk_compose::legacy_v1::{
+    boolean_datatype_const, build_filter_value_dl_boolean, filter_value_dl_boolean_prover_toml,
+    filter_value_dl_prover_toml, BuildValueDlV1Error,
+};
 use sparq_zk_compose::dispatch::{resolve_circuit, DispatchError};
 use sparq_zk_compose::manifest::{
-    boolean_datatype_const, CircuitId, FieldHex, FilterOp, ProofInputs,
+    CircuitId, FieldHex, FilterOp, ProofInputs,
 };
-use sparq_zk_compose::toml::{filter_value_dl_boolean_prover_toml, filter_value_dl_prover_toml};
 
 fn typed(lexical: &str, datatype: &str) -> Literal {
     Literal::new_typed_literal(lexical, NamedNode::new(datatype).unwrap())
@@ -117,11 +120,11 @@ fn unpack(inputs: &ProofInputs) -> Public<'_> {
 // 1. The lane constant — the compose-side pick MUST equal the host encoder's
 // =========================================================================
 
-/// DRIFT GUARD. `manifest::boolean_datatype_const()` is what the compose crate
+/// DRIFT GUARD. `legacy_v1::boolean_datatype_const()` is what the compose crate
 /// puts on the wire; `encode_boolean` is what the COMMITTER folded into the leaf.
 /// If those ever diverge, every boolean proof becomes silently unprovable with no
-/// compile-time signal — so pin them to each other AND to the domain-tagged
-/// BLAKE3 key derivation over the `xsd:boolean` IRI.
+/// compile-time signal — so pin them to each other AND to the BLAKE3
+/// key derivation over the `xsd:boolean` IRI.
 #[test]
 fn lane_constant_equals_the_host_encoders_datatype_const() {
     let committed = encode_boolean(&bool_lit(true)).unwrap().datatype_const;
@@ -154,7 +157,7 @@ fn encode_boolean_witnesses_rebind_to_the_committed_operand_enc() {
 
         // The lane targets the EXISTING integer member — no new circuit exists.
         assert_eq!(id, &CircuitId::FilterValueDl);
-        assert_eq!(id.package(), "filter_value_dl_int");
+        assert_eq!(id.package().unwrap(), "filter_value_dl_int");
 
         // The public anchor is the committed dual leaf.
         assert_eq!(fr(operand_enc), committed.leaf());
@@ -394,27 +397,28 @@ fn non_canonical_and_non_boolean_literals_are_fail_closed_at_the_builder() {
     for lex in ["1", "0", "True", " true"] {
         assert!(matches!(
             build_filter_value_dl_boolean(&typed(lex, XSD_BOOLEAN), FilterOp::Eq, true),
-            Err(DualLeafError::NonCanonicalValue(_)),
+            Err(BuildValueDlV1Error::Encode(DualLeafError::NonCanonicalValue(_))),
         ));
     }
     assert!(matches!(
         build_filter_value_dl_boolean(&typed("1", XSD_INTEGER), FilterOp::Eq, true),
-        Err(DualLeafError::NotValueLane(_)),
+        Err(BuildValueDlV1Error::Encode(DualLeafError::NotValueLane(_))),
     ));
     assert!(matches!(
         build_filter_value_dl_boolean(&Literal::new_simple_literal("true"), FilterOp::Eq, true),
-        Err(DualLeafError::NotValueLane(_)),
+        Err(BuildValueDlV1Error::Encode(DualLeafError::NotValueLane(_))),
     ));
 }
 
 /// The boolean lane inherits the value lane's fail-closed `(method × circuit)`
-/// legality unchanged — it IS the same member, so a `string-canonical` graph
-/// (which committed no value handle) still refuses it.
+/// refusal for V1, while a `string-canonical` graph has no value handle.
 #[test]
 fn boolean_lane_inherits_the_value_lane_dispatch_legality() {
     let built = build_filter_value_dl_boolean(&bool_lit(true), FilterOp::Eq, true).unwrap();
     let id = unpack(&built.inputs).id.clone();
-    assert_eq!(resolve_circuit(CommitmentMethod::DualLeafV1, &id), Ok(id.clone()));
+    assert!(matches!(resolve_circuit(CommitmentMethod::DualLeafV1, &id),
+        Err(DispatchError::LegacyV1ValueMember { .. })));
+    assert_eq!(resolve_circuit(CommitmentMethod::DualLeafV2, &id), Ok(id.clone()));
     assert!(matches!(
         resolve_circuit(CommitmentMethod::StringCanonicalV1, &id),
         Err(DispatchError::IllegalPair { .. }),
@@ -434,7 +438,7 @@ fn boolean_prover_toml_pins_the_lane_constant_and_keeps_the_member_layout() {
     let p = unpack(&built.inputs);
     let (operand_enc, op, bound, dt, expected) =
         (p.operand_enc, p.op, p.bound, p.datatype_const, p.expected);
-    let challenge = FieldHex("0x01".to_string());
+    let challenge = FieldHex(field_to_hex(&Fr::from(1u64)));
 
     let boolean = filter_value_dl_boolean_prover_toml(
         &challenge,
@@ -444,7 +448,8 @@ fn boolean_prover_toml_pins_the_lane_constant_and_keeps_the_member_layout() {
         expected,
         &built.value_hook,
         &built.lexical_component,
-    );
+    )
+    .expect("the V1 boolean constant rides the shared member under the legacy use");
     let shared = filter_value_dl_prover_toml(
         &challenge,
         operand_enc,
@@ -454,8 +459,39 @@ fn boolean_prover_toml_pins_the_lane_constant_and_keeps_the_member_layout() {
         expected,
         &built.value_hook,
         &built.lexical_component,
-    );
+    )
+    .expect("the same values through the shared renderer");
     assert_eq!(boolean, shared);
+    // And the LOCAL renderer the in-circuit vectors use emits those same bytes, so
+    // routing them around the host boundary cannot silently change the witness.
+    assert_eq!(
+        boolean,
+        raw_value_lane_toml(
+            &challenge,
+            operand_enc,
+            op.code(),
+            bound,
+            dt,
+            expected,
+            &built.value_hook,
+            &built.lexical_component,
+        )
+    );
+    // The V1 constant is reachable only through the legacy names: the ORDINARY
+    // renderer of the same member refuses it.
+    assert!(matches!(
+        sparq_zk_compose::toml::filter_value_dl_prover_toml(
+            &challenge,
+            operand_enc,
+            op.code(),
+            bound,
+            dt,
+            expected,
+            &built.value_hook,
+            &built.lexical_component,
+        ),
+        Err(DispatchError::LegacyLaneConstForIssuance { .. })
+    ));
 
     let lines: Vec<&str> = boolean.lines().collect();
     assert!(lines[0].starts_with("challenge = "));
@@ -480,7 +516,8 @@ fn boolean_prover_toml_pins_the_lane_constant_and_keeps_the_member_layout() {
         expected,
         &built.value_hook,
         &built.lexical_component,
-    );
+    )
+    .expect("the V1 integer constant also rides the shared member, legacy use");
     assert_ne!(boolean, integer_lane);
 }
 
@@ -491,14 +528,15 @@ fn boolean_prover_toml_renders_the_true_bound_hook() {
     let p = unpack(&built.inputs);
     let (operand_enc, op, expected) = (p.operand_enc, p.op, p.expected);
     let toml = filter_value_dl_boolean_prover_toml(
-        &FieldHex("0x01".to_string()),
+        &FieldHex(field_to_hex(&Fr::from(1u64))),
         operand_enc,
         op.code(),
         true,
         expected,
         &built.value_hook,
         &built.lexical_component,
-    );
+    )
+    .expect("the V1 boolean constant rides the shared member under the legacy use");
     assert!(toml.contains("bound = \"1\"\n"));
 }
 
@@ -515,21 +553,69 @@ fn boolean_lane_inputs_round_trip_on_the_shared_wire_tag() {
 }
 
 // =========================================================================
-// 7. IN-CIRCUIT vectors — real witness solving. Skip cleanly with no toolchain.
+// 7. IN-CIRCUIT vectors — real witness solving. LIVE: they need `nargo`.
 // =========================================================================
 
-fn toolchain_available() -> bool {
-    std::process::Command::new("nargo")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+mod support;
+
+/// The value-lane `Prover.toml` layout, rendered LOCALLY.
+///
+/// The library renderer now refuses a `(member, datatype_const)` pairing the lane
+/// table does not allow. The IN-CIRCUIT vectors below must be able to hand the
+/// member a pairing that boundary refuses — claim (c) below is exactly such a
+/// vector — so they render the bytes here. The field order is the member `main`'s,
+/// and `boolean_prover_toml_pins_the_lane_constant_and_keeps_the_member_layout`
+/// pins the library renderer's own bytes for an ALLOWED pairing.
+#[allow(clippy::too_many_arguments)]
+fn raw_value_lane_toml(
+    challenge: &FieldHex,
+    operand_enc: &FieldHex,
+    op: u32,
+    bound: u64,
+    datatype_const: &FieldHex,
+    expected: bool,
+    value_hook: &FieldHex,
+    lexical_component: &FieldHex,
+) -> String {
+    format!(
+        "challenge = \"{}\"\noperand_enc = \"{}\"\nop = \"{}\"\nbound = \"{}\"\n\
+         datatype_const = \"{}\"\nexpected = {}\nvalue_hook = \"{}\"\n\
+         lexical_component = \"{}\"\n",
+        challenge.0,
+        operand_enc.0,
+        op,
+        bound,
+        datatype_const.0,
+        expected,
+        value_hook.0,
+        lexical_component.0,
+    )
+}
+
+/// Require the constraint diagnostic for this assignment; process and file errors
+/// remain distinct from a refusal of the witness.
+fn assert_refused(
+    result: Result<std::path::PathBuf, sparq_zk_compose::driver::DriverError>,
+    diagnostic: &str,
+) {
+    match result {
+        Err(sparq_zk_compose::driver::DriverError::Tool { tool, stderr }) => assert!(
+            tool.starts_with("nargo") && stderr.contains(diagnostic),
+            "expected nargo constraint `{diagnostic}`, got `{tool}`:\n{stderr}"
+        ),
+        Err(other) => panic!("expected a constraint refusal, got {other}"),
+        Ok(path) => panic!(
+            "expected a constraint refusal, got witness {}",
+            path.display()
+        ),
+    }
 }
 
 /// Solve `filter_value_dl_int`'s witness for the given public/private assignment.
 /// `Ok` ⇔ the relation is SATISFIABLE ⇔ the member ACCEPTS.
+/// Preserve the driver error so each negative case asserts its own diagnostic.
 #[allow(clippy::too_many_arguments)]
-fn member_accepts(
+fn member_witness(
     tag: &str,
     operand_enc: &FieldHex,
     op: FilterOp,
@@ -538,9 +624,9 @@ fn member_accepts(
     expected: bool,
     value_hook: &FieldHex,
     lexical_component: &FieldHex,
-) -> bool {
-    let toml = filter_value_dl_prover_toml(
-        &FieldHex("0x01".to_string()),
+) -> Result<std::path::PathBuf, sparq_zk_compose::driver::DriverError> {
+    let toml = raw_value_lane_toml(
+        &FieldHex(field_to_hex(&Fr::from(1u64))),
         operand_enc,
         op.code(),
         bound,
@@ -549,9 +635,11 @@ fn member_accepts(
         value_hook,
         lexical_component,
     );
-    sparq_zk_compose::driver::CircuitProver::from_crate_root()
-        .gen_witness_tagged(&CircuitId::FilterValueDl, &toml, tag)
-        .is_ok()
+    sparq_zk_compose::driver::CircuitProver::from_crate_root().gen_witness_tagged(
+        &CircuitId::FilterValueDl,
+        &toml,
+        tag,
+    )
 }
 
 /// The three in-circuit claims, in one toolchain-gated pass:
@@ -561,10 +649,12 @@ fn member_accepts(
 ///       (the `dual-leaf operand encoding mismatch` assert) — the separation.
 #[test]
 fn in_circuit_boolean_lane_accepts_honest_and_rejects_lies() {
-    if !toolchain_available() {
-        eprintln!("nargo absent; skipping sq-5xdlk in-circuit boolean-lane vectors");
+    let Some(live) = support::gate(
+        "in_circuit_boolean_lane_accepts_honest_and_rejects_lies",
+        &["nargo"],
+    ) else {
         return;
-    }
+    };
     let built = build_filter_value_dl_boolean(&bool_lit(true), FilterOp::Gt, false).unwrap();
     let p = unpack(&built.inputs);
     let (operand_enc, op, bound, dt, expected) =
@@ -572,21 +662,31 @@ fn in_circuit_boolean_lane_accepts_honest_and_rejects_lies() {
     assert!(expected, "true > false is the honest verdict");
 
     // (a) honest.
-    assert!(
-        member_accepts(
-            "sq5xdlk_ok", operand_enc, op, bound, dt, expected,
-            &built.value_hook, &built.lexical_component,
-        ),
-        "the honest boolean witness must be provable on filter_value_dl_int"
-    );
+    member_witness(
+        "sq5xdlk_ok",
+        operand_enc,
+        op,
+        bound,
+        dt,
+        expected,
+        &built.value_hook,
+        &built.lexical_component,
+    )
+    .expect("the honest witness must satisfy the relation");
 
     // (b) lying verdict — the ONLY change is `expected`.
-    assert!(
-        !member_accepts(
-            "sq5xdlk_lie", operand_enc, op, bound, dt, !expected,
-            &built.value_hook, &built.lexical_component,
+    assert_refused(
+        member_witness(
+            "sq5xdlk_lie",
+            operand_enc,
+            op,
+            bound,
+            dt,
+            !expected,
+            &built.value_hook,
+            &built.lexical_component,
         ),
-        "a flipped disclosed verdict must be unprovable"
+        "filter verdict mismatch",
     );
 
     // (c) an integer leaf on the boolean lane — the ONLY change is the datatype
@@ -596,30 +696,45 @@ fn in_circuit_boolean_lane_accepts_honest_and_rejects_lies() {
     let int_enc = FieldHex(field_to_hex(&int_c.leaf()));
     let int_hook = FieldHex(field_to_hex(&int_c.value_hook));
     let int_lex = FieldHex(field_to_hex(&int_c.lexical_component));
-    assert!(
-        member_accepts(
-            "sq5xdlk_int_ok", &int_enc, op, bound,
-            &FieldHex(field_to_hex(&datatype_const(XSD_INTEGER))), expected,
-            &int_hook, &int_lex,
+    member_witness(
+        "sq5xdlk_int_ok",
+        &int_enc,
+        op,
+        bound,
+        &FieldHex(field_to_hex(&datatype_const(XSD_INTEGER))),
+        expected,
+        &int_hook,
+        &int_lex,
+    )
+    .expect("the honest witness must satisfy the relation");
+    assert_refused(
+        member_witness(
+            "sq5xdlk_int_on_bool",
+            &int_enc,
+            op,
+            bound,
+            dt,
+            expected,
+            &int_hook,
+            &int_lex,
         ),
-        "control: the integer leaf IS provable on its own lane"
-    );
-    assert!(
-        !member_accepts(
-            "sq5xdlk_int_on_bool", &int_enc, op, bound, dt, expected,
-            &int_hook, &int_lex,
-        ),
-        "an xsd:integer leaf must be unprovable under the boolean datatype_const"
+        "dual-leaf operand encoding mismatch",
     );
     // ...and symmetrically, the boolean leaf on the integer lane.
-    assert!(
-        !member_accepts(
-            "sq5xdlk_bool_on_int", operand_enc, op, bound,
-            &FieldHex(field_to_hex(&datatype_const(XSD_INTEGER))), expected,
-            &built.value_hook, &built.lexical_component,
+    assert_refused(
+        member_witness(
+            "sq5xdlk_bool_on_int",
+            operand_enc,
+            op,
+            bound,
+            &FieldHex(field_to_hex(&datatype_const(XSD_INTEGER))),
+            expected,
+            &built.value_hook,
+            &built.lexical_component,
         ),
-        "an xsd:boolean leaf must be unprovable under the integer datatype_const"
+        "dual-leaf operand encoding mismatch",
     );
+    support::complete(live);
 }
 
 /// In-circuit: the string-lane leaf a whole-graph commitment gives `"true"^^xsd:boolean`
@@ -627,42 +742,84 @@ fn in_circuit_boolean_lane_accepts_honest_and_rejects_lies() {
 /// would hold if that hook were compared as an integer.
 #[test]
 fn in_circuit_string_lane_boolean_leaf_is_rejected() {
-    if !toolchain_available() {
-        eprintln!("nargo absent; skipping the string-lane boolean leaf vector");
+    let Some(live) = support::gate(
+        "in_circuit_string_lane_boolean_leaf_is_rejected",
+        &["nargo"],
+    ) else {
         return;
-    }
+    };
+    let honest = build_filter_value_dl_boolean(&bool_lit(true), FilterOp::Gt, false).unwrap();
+    let hp = unpack(&honest.inputs);
+    member_witness(
+        "in_circuit_string_lane_boolean_leaf_is_rejected_honest",
+        hp.operand_enc,
+        hp.op,
+        hp.bound,
+        hp.datatype_const,
+        hp.expected,
+        &honest.value_hook,
+        &honest.lexical_component,
+    )
+    .expect("the honest boolean witness must satisfy this member");
     let lit = bool_lit(true);
     let leaf = FieldHex(field_to_hex(&sparq_zk::dual_leaf::encode_literal_dual(&lit).unwrap()));
     let lexical = FieldHex(field_to_hex(&encode_boolean(&lit).unwrap().lexical_component));
     let hook = FieldHex(field_to_hex(&Fr::from(sparq_zk::dual_leaf::VALUE_NONE)));
     // `VALUE_NONE > 1` holds over u64, so only the binding can reject this call.
-    assert!(
-        !member_accepts(
-            "bool_string_lane", &leaf, FilterOp::Gt, 1,
-            &boolean_datatype_const(), true, &hook, &lexical,
+    assert_refused(
+        member_witness(
+            "bool_string_lane",
+            &leaf,
+            FilterOp::Gt,
+            1,
+            &boolean_datatype_const(),
+            true,
+            &hook,
+            &lexical,
         ),
-        "a string-lane boolean leaf must be unprovable on the boolean lane"
+        "dual-leaf operand encoding mismatch",
     );
+    support::complete(live);
 }
 
 /// In-circuit: an opaque-datatype literal whose datatype IRI is shaped like a lane
 /// tag is unprovable on the boolean lane with the `VALUE_NONE` hook.
 #[test]
 fn in_circuit_opaque_datatype_leaf_is_rejected() {
-    if !toolchain_available() {
-        eprintln!("nargo absent; skipping the opaque-datatype leaf vector");
+    let Some(live) = support::gate("in_circuit_opaque_datatype_leaf_is_rejected", &["nargo"])
+    else {
         return;
-    }
+    };
+    let honest = build_filter_value_dl_boolean(&bool_lit(true), FilterOp::Gt, false).unwrap();
+    let hp = unpack(&honest.inputs);
+    member_witness(
+        "in_circuit_opaque_datatype_leaf_is_rejected_honest",
+        hp.operand_enc,
+        hp.op,
+        hp.bound,
+        hp.datatype_const,
+        hp.expected,
+        &honest.value_hook,
+        &honest.lexical_component,
+    )
+    .expect("the honest boolean witness must satisfy this member");
     let iri = format!("{XSD_BOOLEAN}@domain=bit");
     let lit = Literal::new_typed_literal("1", NamedNode::new(iri.as_str()).unwrap());
     let leaf = FieldHex(field_to_hex(&sparq_zk::dual_leaf::encode_literal_dual(&lit).unwrap()));
     let lexical = FieldHex(field_to_hex(&lexical_of(&lit)));
     let hook = FieldHex(field_to_hex(&Fr::from(sparq_zk::dual_leaf::VALUE_NONE)));
-    assert!(
-        !member_accepts(
-            "bool_opaque_datatype", &leaf, FilterOp::Gt, 1,
-            &boolean_datatype_const(), true, &hook, &lexical,
+    assert_refused(
+        member_witness(
+            "bool_opaque_datatype",
+            &leaf,
+            FilterOp::Gt,
+            1,
+            &boolean_datatype_const(),
+            true,
+            &hook,
+            &lexical,
         ),
-        "an opaque-datatype leaf must be unprovable on the boolean lane"
+        "dual-leaf operand encoding mismatch",
     );
+    support::complete(live);
 }

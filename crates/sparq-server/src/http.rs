@@ -408,8 +408,10 @@ pub struct ServerConfig {
     /// writing potentially-sensitive query text to disk / a SIEM. Operators who genuinely need the
     /// raw text opt in explicitly. This is **log-CONTENT redaction, not anonymity**: the log still
     /// records method, path/endpoint, status, a size signal and timing (it would not be a request
-    /// log otherwise). It is also NOT the ZK/MPC privacy story. Inert unless `verbose` is also on
-    /// (no request log => nothing to redact). See [`crate::redact`].
+    /// log otherwise). It is also NOT the ZK/MPC privacy story. The request log exists only with
+    /// `verbose`; the same switch also redacts, in the warning that records it, the detail an error
+    /// withholds from its client when that detail is drawn from the request or the data, wherever
+    /// warnings are logged. See [`crate::redact`].
     pub redact_logs: bool,
     /// (sq-0bxp) **Per-query access audit log** runtime switch (CDMC CD-2 / ISO
     /// 27001 A.8.15 / EU CRA logging). When `true`, every query / update / Graph-Store request
@@ -810,6 +812,58 @@ pub struct ServerConfig {
     /// `SPARQ_SOLID_AUTHZ_TRUST=1`.
     #[cfg(feature = "solid-authz-trust")]
     pub solid_authz_trust: bool,
+    /// Maximum combined signature-verification budget in a trust block.
+    ///
+    /// Default: 4096. Counts certifications plus potential rule/credential pairs;
+    /// depth-one certifications each also count as one potential rule in those pairs.
+    /// `SPARQ_SOLID_AUTHZ_TRUST_MAX_PAIRS` overrides it; zero permits neither certifications nor pairs.
+    /// Exceeding it refuses the whole block with 403 before signature verification.
+    #[cfg(feature = "solid-authz-trust")]
+    pub solid_authz_trust_max_pairs: usize,
+    /// Maximum certifications parsed from one trust block.
+    ///
+    /// Default: 2048. `SPARQ_SOLID_AUTHZ_TRUST_MAX_CERTIFICATIONS` overrides it;
+    /// zero permits no certifications. Exceeding it refuses the block with 403.
+    #[cfg(feature = "solid-authz-trust")]
+    pub solid_authz_trust_max_certifications: usize,
+    /// Maximum potential rule/triple validations in a trust block.
+    ///
+    /// Default: 65536. The sum of credential triple counts is multiplied by the
+    /// direct-rule count plus certification count, before derivation or admission.
+    /// `SPARQ_SOLID_AUTHZ_TRUST_MAX_VALIDATION_WORK` overrides it; zero permits no work.
+    /// Exceeding it refuses the block with 403 before signature verification.
+    #[cfg(feature = "solid-authz-trust")]
+    pub solid_authz_trust_max_validation_work: usize,
+    /// How many authorization-view builds may run AT ONCE on the blocking pool, across
+    /// every `/authz/*` lane (the stateless per-request build, the stateful
+    /// cache misses, the ODRL store and policy builds under one claim, and the trust
+    /// lane's whole parse-through-decision pipeline).
+    ///
+    /// Materialising an authorization view is CPU-bound and its cost is set by the request
+    /// (the body dataset) or by the store, so it runs on `spawn_blocking` rather than an
+    /// async worker. That alone bounds nothing: without a cap, N concurrent requests put N
+    /// materialisations on the blocking pool at once and the pool's own queue grows without
+    /// limit. This is that cap; a request that finds every slot taken waits at most
+    /// [`ServerConfig::solid_authz_build_wait`] and is then refused with a retryable `503`
+    /// (fail-closed — no decision is produced from an un-built view).
+    ///
+    /// Default: the machine's available parallelism (CPU count), clamped to at least 1 —
+    /// the authorization build is CPU-bound, so more concurrent builds than cores buys
+    /// queueing rather than throughput. Set by `SPARQ_SOLID_AUTHZ_BUILD_CONCURRENCY`. A
+    /// value of 0 is read as 1.
+    #[cfg(feature = "solid-authz")]
+    pub solid_authz_build_concurrency: usize,
+    /// How long an `/authz/*` request waits for a free
+    /// [`solid_authz_build_concurrency`](Self::solid_authz_build_concurrency) slot before it
+    /// is refused with a retryable `503`.
+    ///
+    /// The point of the bound is that saturation is SHED rather than queued: a client gets a
+    /// prompt, retryable refusal instead of a request that waits behind an unbounded queue
+    /// of other builds. Default: 2 seconds. Set by
+    /// `SPARQ_SOLID_AUTHZ_BUILD_WAIT_MS` (milliseconds; 0 means "do not wait at all", so a
+    /// saturated pool refuses immediately).
+    #[cfg(feature = "solid-authz")]
+    pub solid_authz_build_wait: Duration,
 }
 
 impl Default for ServerConfig {
@@ -969,6 +1023,23 @@ impl Default for ServerConfig {
             // SPARQ_SOLID_AUTHZ_TRUST=1. Fail-closed: trust block is ignored until set.
             #[cfg(feature = "solid-authz-trust")]
             solid_authz_trust: false,
+            // Calibrated against the main trust lane; bound verification and SHACL work
+            // independently because a small pair count can still carry a large graph.
+            #[cfg(feature = "solid-authz-trust")]
+            solid_authz_trust_max_pairs: 4096,
+            #[cfg(feature = "solid-authz-trust")]
+            solid_authz_trust_max_certifications: 2048,
+            #[cfg(feature = "solid-authz-trust")]
+            solid_authz_trust_max_validation_work: 65536,
+            // The authorization build is CPU-bound, so the default cap is the CPU count:
+            // more concurrent builds than cores adds queueing, not throughput. Clamped to
+            // at least 1 on a box that reports no parallelism.
+            #[cfg(feature = "solid-authz")]
+            solid_authz_build_concurrency: std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get),
+            // Shed rather than queue: a saturated pool refuses after this, retryably.
+            #[cfg(feature = "solid-authz")]
+            solid_authz_build_wait: Duration::from_secs(2),
         }
     }
 }
@@ -1292,6 +1363,44 @@ impl ServerConfig {
         if let Ok(v) = std::env::var("SPARQ_SOLID_AUTHZ_TRUST") {
             cfg.solid_authz_trust = env_truthy(&v);
         }
+        #[cfg(feature = "solid-authz-trust")]
+        for (name, limit) in [
+            (
+                "SPARQ_SOLID_AUTHZ_TRUST_MAX_PAIRS",
+                &mut cfg.solid_authz_trust_max_pairs,
+            ),
+            (
+                "SPARQ_SOLID_AUTHZ_TRUST_MAX_CERTIFICATIONS",
+                &mut cfg.solid_authz_trust_max_certifications,
+            ),
+            (
+                "SPARQ_SOLID_AUTHZ_TRUST_MAX_VALIDATION_WORK",
+                &mut cfg.solid_authz_trust_max_validation_work,
+            ),
+        ] {
+            if let Ok(value) = std::env::var(name) {
+                if let Ok(n) = value.trim().parse::<usize>() {
+                    *limit = n;
+                }
+            }
+        }
+        // SPARQ_SOLID_AUTHZ_BUILD_CONCURRENCY caps how many authorization-view builds run at
+        // once on the blocking pool (default: the CPU count); 0 is read as 1. An unparseable
+        // value leaves the default in place, as for the other numeric knobs here.
+        #[cfg(feature = "solid-authz")]
+        if let Ok(v) = std::env::var("SPARQ_SOLID_AUTHZ_BUILD_CONCURRENCY") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                cfg.solid_authz_build_concurrency = n.clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
+            }
+        }
+        // SPARQ_SOLID_AUTHZ_BUILD_WAIT_MS is how long a request waits for a free build slot
+        // before the fail-closed 503 (default 2000 ms; 0 refuses immediately when saturated).
+        #[cfg(feature = "solid-authz")]
+        if let Ok(v) = std::env::var("SPARQ_SOLID_AUTHZ_BUILD_WAIT_MS") {
+            if let Ok(ms) = v.trim().parse::<u64>() {
+                cfg.solid_authz_build_wait = Duration::from_millis(ms);
+            }
+        }
         Ok(cfg)
     }
 }
@@ -1363,7 +1472,7 @@ pub fn bind_posture(addr: &SocketAddr, allow_remote: bool, auth: AuthPosture) ->
                  is not open to anonymous access. NOTE: the token is a single shared secret \
                  (not per-user authz) — deliver it over TLS (terminate at a proxy), and front \
                  it with a real authorization layer (a reverse proxy / gateway or sparq-solid) \
-                 for per-user access control. [OPUS-4.8] sq-cxk5: the /subscriptions WebSocket \
+                 for per-user access control. The /subscriptions WebSocket \
                  AND /subscriptions/sse stream (read surfaces) are gated by --auth-token-read \
                  too — browser WS clients pass the token as a 'Sec-WebSocket-Protocol: \
                  bearer.<token>' subprotocol."
@@ -1904,24 +2013,13 @@ impl TouchedPods {
 /// only an unrelated file) is treated as fresh — we create the store from `seed`. A directory
 /// that holds a store but fails to open (corruption) surfaces the open error rather than
 /// silently clobbering it.
+///
+/// The check, the seed's save and the open happen under one hold of the directory's lock
+/// ([`Graph::open_or_create`]), kept while the returned graph lives: a second server (or any
+/// other writer) over the same directory is refused.
 fn open_or_create_durable(dir: &std::path::Path, seed: Graph) -> Result<Graph, String> {
-    let has_store = dir.join("dict-meta.bin").exists() || dir.join("dict.bin").exists();
-    if has_store {
-        // Existing durable store IS the source of truth: open + WAL-replay, no rebuild.
-        return Graph::open(dir).map_err(|e| format!("opening persist dir {}: {e}", dir.display()));
-    }
-    // Fresh: persist the seed, then open it so the returned graph is directory-backed
-    // (carries its own WAL) and ready for WAL-durable updates.
-    std::fs::create_dir_all(dir)
-        .map_err(|e| format!("creating persist dir {}: {e}", dir.display()))?;
-    seed.save(dir)
-        .map_err(|e| format!("initialising persist dir {}: {e}", dir.display()))?;
-    Graph::open(dir).map_err(|e| {
-        format!(
-            "opening freshly-initialised persist dir {}: {e}",
-            dir.display()
-        )
-    })
+    Graph::open_or_create(dir, &seed)
+        .map_err(|e| format!("opening persist dir {}: {e}", dir.display()))
 }
 
 /// (sq-vpx4) Internal marker prefixed onto the error string of a
@@ -2232,37 +2330,34 @@ impl ApplyUpdates for ServerApplier {
     /// snapshot the ring should publish so reads serve the restored data. Runs on the WRITER THREAD
     /// (the only thread that mutates the durable store), so the on-disk swap never races a commit.
     ///
-    /// Sequence: release the OLD durable graph's WAL handle (close its log), then
-    /// [`Graph::restore_into_durable`] writes `fresh`'s image to a sibling, two-rename-swaps it over
-    /// `dir` (parent fsync'd between the renames), re-opens the new base memory-mapped with a fresh
-    /// WAL, and drops the old base — the EXACT crash-safe protocol the in-process compaction uses,
-    /// healed by `recover_compaction` on the next open if a crash interrupts it. We adopt the
-    /// re-opened directory-backed graph as the new durable store (so subsequent updates WAL-append
-    /// to it), and return an independent in-memory snapshot of it for the ring to publish.
+    /// Sequence: [`Graph::restore_in_place`] on the durable graph, under the lock it holds,
+    /// writes `fresh`'s image to a staging sibling, releases the graph's files, two-rename-swaps
+    /// the staging directory over `dir` (parent fsync'd between the renames) and re-opens the
+    /// durable graph from the new base with a fresh WAL, dropping the old base — the EXACT
+    /// crash-safe protocol the in-process compaction uses, healed by `recover_compaction` on the
+    /// next open if a crash interrupts it. Subsequent updates WAL-append to the restored store;
+    /// an independent in-memory snapshot of it is returned for the ring to publish.
     ///
-    /// FAIL-CLOSED: `fresh` is fully built before this runs; if the swap fails before the first
-    /// rename the OLD durable store is untouched, and a crash mid-swap heals to old-or-new. An
-    /// in-memory applier (no durable store) is a clean `Err` — there is no durable dir to write
-    /// through, so the in-memory restore path (the ring/writer swap) is used instead.
+    /// FAIL-CLOSED: `fresh` is fully built before this runs. A failure part-way through the swap
+    /// is recovered at once: completed (the restore succeeded) or rolled back (an error; the old
+    /// store is intact and the durable graph keeps writing to it). When neither works the
+    /// durable graph is frozen and refuses every later update until the server re-opens the
+    /// directory; a crash mid-swap heals to old-or-new on the next open. An in-memory applier
+    /// (no durable store) is a clean `Err` — there is no durable dir to write through, so the
+    /// in-memory restore path (the ring/writer swap) is used instead.
     fn restore_durable(&mut self, fresh: Graph) -> Result<Graph, String> {
         let durable = self.durable.as_mut().ok_or_else(|| {
             "restore-into-durable requested on an applier with no --persist store".to_string()
         })?;
-        // The directory the OLD durable graph is backed by; the swap targets it.
-        let dir = durable
+        // The swap targets the directory the durable graph is backed by, under the lock it holds:
+        // its WAL handle is released first (its `wal.log` is renamed away with the directory),
+        // and the graph becomes the restored one, so subsequent updates WAL-append to it.
+        durable
             .graph
-            .persist_dir()
-            .ok_or_else(|| "durable graph is not directory-backed".to_string())?;
-        // Release the OLD durable graph's WAL handle before the directory swap (its `wal.log` is
-        // about to be renamed away with `dir`); the crash-safe swap re-opens a fresh handle.
-        durable.graph.close_wal();
-        let restored = Graph::restore_into_durable(&dir, fresh)
+            .restore_in_place(fresh)
             .map_err(|e| format!("restore-into-durable swap failed: {e}"))?;
-        // Adopt the re-opened, directory-backed restored store; subsequent updates WAL-append to it.
         // The published snapshot is an independent in-memory image of the restored content.
-        let published = restored.snapshot().into_graph();
-        durable.graph = restored;
-        Ok(published)
+        Ok(durable.graph.snapshot().into_graph())
     }
 }
 
@@ -2295,9 +2390,9 @@ impl ApplyUpdates for ServerApplier {
 /// byte-identical to `main` and never loads an `ArcSwap` in `AppState` (sq-0g6g resolved in the
 /// lean direction — the cost is paid only when you opt into `backup`).
 #[cfg(feature = "backup")]
-struct ServingCore {
+pub(crate) struct ServingCore {
     /// The generation ring (Wave A1): lock-free `current()`, bounded retention.
-    ring: Arc<GenerationRing<Graph>>,
+    pub(crate) ring: Arc<GenerationRing<Graph>>,
     /// The single sequenced writer (Wave A2): the sole publisher of generations.
     /// `submit` blocks for the group-commit window + batch application, so update
     /// handlers call it on the blocking pool.
@@ -2464,7 +2559,7 @@ pub struct AppState {
     /// pre-#941. Under the `backup` feature the ring (and the writer below) move behind the
     /// swappable [`ServingCore`] so an online restore can atomically install a rehydrated pair.
     #[cfg(not(feature = "backup"))]
-    ring: Arc<GenerationRing<Graph>>,
+    pub(crate) ring: Arc<GenerationRing<Graph>>,
     /// The single sequenced writer (Wave A2): the sole publisher of generations.
     /// `submit` blocks for the group-commit window + batch application, so update
     /// handlers call it on the blocking pool.
@@ -2525,13 +2620,14 @@ pub struct AppState {
     #[cfg(feature = "query-registry")]
     running_queries: Arc<QueryRegistry>,
     /// (sq-snopa.8) `solid-authz`-only: the STATEFUL Solid authorization view over
-    /// the server's OWN loaded store, cached per generation. `None` until the first
+    /// the server's OWN loaded store, with independent single-flight slots per serving
+    /// lineage, generation and requested view kind. `None` until the first
     /// `"source":"server"` `/authz/*` request builds it.
     ///
     /// WHERE THE AUTH VIEW LIVES relative to the ring's immutable generations (the design
     /// question sq-snopa.8 exists to settle): the materialised
     /// [`PodStore`](sparq_solid::PodStore) is a PURE FUNCTION of one published generation, so it
-    /// is cached BESIDE the ring and KEYED BY THE GENERATION NUMBER rather than threaded through
+    /// is cached BESIDE the ring and KEYED BY THE SERVING LINEAGE AND GENERATION NUMBER rather than threaded through
     /// the writer. Every commit — including an `.acl`/`.acr` write — publishes a new generation,
     /// which makes the cached entry stale by construction and forces a re-materialise on the next
     /// request. That is the "re-materialise on ACL change" contract, obtained without any writer
@@ -2539,9 +2635,15 @@ pub struct AppState {
     /// request never decides from an auth view staler than the data it would read.
     #[cfg(feature = "solid-authz")]
     authz_view: Arc<std::sync::RwLock<Option<crate::solid_authz::CachedAuthView>>>,
-    /// Admission control for streamed read bodies (SELECT JSON, CONSTRUCT / DESCRIBE). The
-    /// `concurrency_limit` layer releases its slot as soon as the handler returns the
-    /// `Response`, but a streamed body's worker keeps running on the blocking pool while the
+    /// The BOUNDED blocking pool every `/authz/*` authorization-view build runs on (see
+    /// [`ServerConfig::solid_authz_build_concurrency`]). Shared by all four build lanes, so
+    /// the cap is on authorization builds in flight rather than per lane.
+    #[cfg(feature = "solid-authz")]
+    authz_build_pool: Arc<crate::solid_authz::AuthBuildPool>,
+    /// Admission control for streamed read bodies (SELECT JSON, CONSTRUCT / DESCRIBE)
+    /// and authorization-query workers. The `concurrency_limit` layer releases its slot
+    /// as soon as the handler returns the `Response`, but a streamed body's worker
+    /// keeps running on the blocking pool while the
     /// client reads. Each such worker holds one of these `max_concurrent` permits until it
     /// exits, so a burst of slow or stalled readers is shed with 429 instead of piling up
     /// blocking-pool threads.
@@ -2930,6 +3032,11 @@ impl AppState {
             config.templates_file.as_deref(),
         )?));
         let stream_worker_cap = config.max_concurrent.max(1);
+        // Read before `config` is moved into the state.
+        #[cfg(feature = "solid-authz")]
+        let authz_build_concurrency = config.solid_authz_build_concurrency.max(1);
+        #[cfg(feature = "solid-authz")]
+        let authz_build_wait = config.solid_authz_build_wait;
         Ok(Self {
             #[cfg(feature = "templates")]
             templates,
@@ -2961,13 +3068,18 @@ impl AppState {
             // the first `"source":"server"` request and re-built whenever the generation moves.
             #[cfg(feature = "solid-authz")]
             authz_view: Arc::new(std::sync::RwLock::new(None)),
+            #[cfg(feature = "solid-authz")]
+            authz_build_pool: Arc::new(crate::solid_authz::AuthBuildPool::new(
+                authz_build_concurrency,
+                authz_build_wait,
+            )),
             stream_workers: Arc::new(tokio::sync::Semaphore::new(stream_worker_cap)),
         })
     }
 
-    /// Claims a streamed-body worker slot (see [`AppState::stream_workers`]), or `None` when
-    /// every slot is held by a worker that is still streaming.
-    fn try_stream_worker(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    /// Claims a query-worker slot (see [`AppState::stream_workers`]), or `None` when
+    /// every slot is held by a streamed read or authorization-query worker.
+    pub(crate) fn try_stream_worker(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         Arc::clone(&self.stream_workers).try_acquire_owned().ok()
     }
 
@@ -3081,6 +3193,12 @@ impl AppState {
     /// being produced; `gen.snapshot()` is the immutable [`Graph`] to evaluate against.
     pub fn current(&self) -> PinnedGen {
         self.ring().current()
+    }
+
+    /// Pins the serving lineage and its generation together for authorization caching.
+    #[cfg(all(feature = "solid-authz", feature = "backup"))]
+    pub(crate) fn authz_core(&self) -> Arc<ServingCore> {
+        self.core.load_full()
     }
 
     /// (sq-o5bi) Pins the current generation for an ONLINE backup export: a
@@ -3375,7 +3493,26 @@ impl AppState {
         );
         // Atomic swap: subsequent loads see the new ring+writer; the old core's writer thread
         // joins once its last in-flight reader/Arc drops (Writer's Drop drains + joins).
-        self.core.store(Arc::new(ServingCore { ring, writer }));
+        {
+            // Serialize the lineage swap with auth-view installation. A pre-restore build
+            // holding this lock either installs before the swap or observes the new core.
+            #[cfg(feature = "solid-authz")]
+            let mut cache = self.authz_view.write().unwrap_or_else(|e| e.into_inner());
+            self.core.store(Arc::new(ServingCore { ring, writer }));
+            #[cfg(feature = "solid-authz")]
+            {
+                #[cfg(test)]
+                let clear = !self
+                    .authz_build_pool()
+                    .skip_restore_cache_clear
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                #[cfg(not(test))]
+                let clear = true;
+                if clear {
+                    *cache = None;
+                }
+            }
+        }
         // sq-lsp7k.9.3: a restored ring restarts at generation zero. Clear a cached
         // generation-zero index from the prior lineage so equality on the numeric generation
         // cannot reuse completion data from the replaced graph.
@@ -3440,8 +3577,10 @@ impl AppState {
     /// present (the on-disk base IS the restored image).
     ///
     /// Fail-closed: a corrupt artifact fails the import → the writer is never asked to swap, the
-    /// durable store is untouched. A swap I/O error leaves the OLD durable store intact (the swap
-    /// is rollback-safe) and the writer alive; reads keep flowing from the last published snapshot.
+    /// durable store is untouched. A swap I/O error is recovered at once: rolled back, the OLD
+    /// durable store is intact and the writer alive; if even that fails the durable graph is
+    /// frozen (every later update refused) until a restart re-opens the directory, which heals
+    /// it to old-or-new. Reads keep flowing from the last published snapshot either way.
     /// Returns the artifact's source generation (for operator correlation), as the in-memory path.
     #[cfg(feature = "backup")]
     fn restore_into_durable_through<R: std::io::Read>(&self, input: R) -> Result<u64, String> {
@@ -3462,8 +3601,10 @@ impl AppState {
                 });
                 Ok(meta.generation)
             }
-            // A durable-swap failure: the OLD store is intact, the writer is alive (fail-closed).
-            Ok(Err(e)) => Err(format!("restore-into-durable failed (store unchanged): {}", e)),
+            // A durable-swap failure: rolled back (the old store intact, the writer appending to
+            // it) or, when that failed too, the durable graph frozen until a restart re-opens
+            // the directory. The error says which; never claim more here.
+            Ok(Err(e)) => Err(format!("restore-into-durable failed: {}", e)),
             Err(e) => Err(format!("restore-into-durable: update writer unavailable: {}", e)),
         }
     }
@@ -3486,6 +3627,13 @@ impl AppState {
         &self,
     ) -> &std::sync::RwLock<Option<crate::solid_authz::CachedAuthView>> {
         &self.authz_view
+    }
+
+    /// The bounded blocking pool every authorization-view build runs on (see the
+    /// `authz_build_pool` field).
+    #[cfg(feature = "solid-authz")]
+    pub(crate) fn authz_build_pool(&self) -> &Arc<crate::solid_authz::AuthBuildPool> {
+        &self.authz_build_pool
     }
 
     /// (sq-gos8) The installed structured access-audit sink, if any. `None` short-
@@ -4077,11 +4225,12 @@ async fn facets_endpoint(
     let request = match serde_json::from_slice::<sparq_introspect::FacetRequest>(&body) {
         Ok(request) => request,
         Err(error) => {
-            return sanitized_error(
+            return content_error(
                 StatusCode::BAD_REQUEST,
                 "facet-request-json",
                 "malformed facet request",
                 &error.to_string(),
+                state.config().redact_logs,
             )
         }
     };
@@ -4129,7 +4278,7 @@ fn completion_json(
         .complete(prefix, limit, None)
         .into_iter()
         .map(|candidate| {
-            let term = graph.dict.term(candidate.id);
+            let term = graph.dict().term(candidate.id);
             let iri = match &term {
                 oxrdf::Term::NamedNode(node) => node.as_str().to_string(),
                 _ => term.to_string(),
@@ -4274,11 +4423,12 @@ async fn tpf_endpoint(
     let pattern = match TriplePattern::parse(subject, predicate, object) {
         Ok(p) => p,
         Err(e) => {
-            return sanitized_error(
+            return content_error(
                 StatusCode::BAD_REQUEST,
                 "tpf-term-parse",
                 "malformed triple pattern term",
                 &e.to_string(),
+                state.config().redact_logs,
             )
         }
     };
@@ -4315,11 +4465,12 @@ async fn tpf_endpoint(
         match crate::tpf::parse_bindings_capped(&raw_values, limits) {
             Ok(b) => b,
             Err(crate::tpf::BindingError::Malformed(e)) => {
-                return sanitized_error(
+                return content_error(
                     StatusCode::BAD_REQUEST,
                     "brtpf-bindings-parse",
                     "malformed brTPF binding set",
                     &e.to_string(),
+                    state.config().redact_logs,
                 )
             }
             Err(crate::tpf::BindingError::TooLarge(m)) => {
@@ -4377,7 +4528,7 @@ async fn tpf_endpoint(
     // covered uniformly (and the match stays exhaustive when the `jsonld` feature is on).
     match serialise_graph_triples(&triples, fmt) {
         Ok(body) => text_response(StatusCode::OK, fmt.content_type(), body, head_only),
-        Err(e) => execution_error(&e),
+        Err(e) => execution_error(&e, state.config().redact_logs),
     }
 }
 
@@ -4426,7 +4577,8 @@ async fn shacl_validate_endpoint(
     };
     // Parse the shapes graph from the body, classified by Content-Type (same matrix as a GSP
     // write body). A no/relative base is fine — shapes graphs name shapes by absolute IRI.
-    let shapes = match parse_shapes_graph(&body, &content_type(&headers)) {
+    let redact = state.config().redact_logs;
+    let shapes = match parse_shapes_graph(&body, &content_type(&headers), redact) {
         Ok(g) => g,
         Err(resp) => return resp,
     };
@@ -4463,27 +4615,29 @@ async fn shacl_validate_endpoint(
 /// same info-leak posture the rest of the surface uses (sq-cz89/sq-j9zs).
 #[cfg(feature = "shacl")]
 #[allow(clippy::result_large_err)]
-fn parse_shapes_graph(body: &Bytes, content_type: &str) -> Result<Graph, Response> {
+fn parse_shapes_graph(body: &Bytes, content_type: &str, redact: bool) -> Result<Graph, Response> {
     match rdf_format_for(content_type) {
         Some(BodyFormat::Core(format)) => {
             let text = std::str::from_utf8(body)
                 .map_err(|_| bad_request("shapes body is not valid UTF-8"))?;
             Graph::load_str(text, format).map_err(|e| {
-                sanitized_error(
+                content_error(
                     StatusCode::BAD_REQUEST,
                     "shacl-shapes-parse",
                     "malformed RDF shapes body",
                     &e,
+                    redact,
                 )
             })
         }
         Some(BodyFormat::RdfXml) => {
             let triples = crate::graph::parse_rdfxml(body, None).map_err(|e| {
-                sanitized_error(
+                content_error(
                     StatusCode::BAD_REQUEST,
                     "shacl-shapes-rdfxml-parse",
                     "malformed RDF/XML shapes body",
                     &e,
+                    redact,
                 )
             })?;
             Ok(sparq_shacl::graph_from_triples(triples))
@@ -4509,16 +4663,9 @@ fn negotiate_shacl_report_turtle(accept: Option<&str>) -> bool {
     // Highest-q wins; JSON is the default when nothing (or a wildcard) is preferred over Turtle.
     let mut turtle_q = f32::NEG_INFINITY;
     let mut json_q = 0.0f32; // the default floor — JSON is always acceptable
-    for part in accept.split(',') {
-        let mut it = part.split(';');
-        let media = it.next().unwrap_or("").trim().to_ascii_lowercase();
-        let mut q = 1.0f32;
-        for param in it {
-            if let Some(v) = param.trim().strip_prefix("q=") {
-                q = v.parse().unwrap_or(1.0);
-            }
-        }
-        match media.as_str() {
+    for range in sparq_core::accept::media_ranges(accept) {
+        let q = range.q;
+        match range.essence.as_str() {
             "text/turtle" | "application/x-turtle" => turtle_q = turtle_q.max(q),
             "application/json" | "application/sparql-results+json" => json_q = json_q.max(q),
             _ => {}
@@ -5996,7 +6143,8 @@ async fn handle_post(
             }
             // sq-z33x: §2.2 UPDATE dataset override — for the url-encoded form encoding
             // the `using-*` params are carried in the FORM BODY (`s`), not the URL query string.
-            let resp = match rewrite_update(u, &update_dataset_override(s)) {
+            let over = update_dataset_override(s);
+            let resp = match rewrite_update(u, &over, state.config().redact_logs) {
                 Ok(rewritten) => run_update(state, rewritten).await,
                 Err(resp) => resp,
             };
@@ -6101,7 +6249,7 @@ async fn handle_post(
         let resp = match std::str::from_utf8(body) {
             // sq-z33x: §2.2 UPDATE dataset override — for the `application/sparql-update`
             // body the `using-*` params are carried in the URL query string (`url_using`).
-            Ok(u) => match rewrite_update(u, url_using) {
+            Ok(u) => match rewrite_update(u, url_using, state.config().redact_logs) {
                 Ok(rewritten) => run_update(state, rewritten).await,
                 Err(resp) => resp,
             },
@@ -6191,8 +6339,7 @@ async fn admin_compact(State(state): State<AppState>, headers: HeaderMap) -> Res
             "compaction complete\n".to_string(),
             false,
         ),
-        // A compaction failure (e.g. durable-write I/O error) is retryable: the writer thread
-        // stays alive and reads keep flowing from the last published snapshot.
+        // Compaction errors preserve the published read snapshot. Recovery status is logged.
         // (sq-kfel, ASVS-G3) `e` is the durable-rewrite error string, which carries
         // the server's `--persist` filesystem path (an I/O error embeds the absolute path).
         // Although this route is write/admin-gated, withhold the path from the response body —
@@ -6200,7 +6347,7 @@ async fn admin_compact(State(state): State<AppState>, headers: HeaderMap) -> Res
         Ok(Err(e)) => sanitized_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "compaction",
-            "compaction failed (retryable)",
+            "compaction failed; see server logs for recovery status",
             &e,
         ),
         Err(_) => json_error(
@@ -6342,12 +6489,14 @@ async fn admin_restore(
         ),
         // A fail-closed import error (corrupt / mismatched / non-artifact): the live store is
         // unchanged. It is a client-supplied-body problem, so a 400. The detail is withheld
-        // from the body (it may quote artifact internals); the operator gets it in the log.
-        Ok(Err(e)) => sanitized_error(
+        // from the body (it may quote artifact internals, the uploaded data's terms among them),
+        // and redacted in the log unless the server logs full requests.
+        Ok(Err(e)) => content_error(
             StatusCode::BAD_REQUEST,
             "restore",
             "restore rejected (corrupt or incompatible backup artifact)",
             &e,
+            state.config().redact_logs,
         ),
         Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "restore worker panicked"),
     }
@@ -6490,11 +6639,12 @@ async fn run_query_pinned(
         // withhold it from the body (it is caller input, but an info-leak contract regardless)
         // — the operator gets the full parse error in the server log.
         Err(PrepareError::Malformed(msg)) => {
-            return sanitized_error(
+            return content_error(
                 StatusCode::BAD_REQUEST,
                 "query-parse",
                 "malformed query",
                 &msg,
+                state.config().redact_logs,
             )
         }
         // sq-z33x: a `default-graph-uri` / `named-graph-uri` value that is not a valid
@@ -6756,7 +6906,7 @@ async fn run_query_pinned(
                     Ok(triples) => {
                         match serialise_graph_triples(&triples, gfmt) {
                             Ok(body) => text_response(StatusCode::OK, gfmt.content_type(), body, head_only),
-                            Err(e) => execution_error(&e),
+                            Err(e) => execution_error(&e, cfg.redact_logs),
                         }
                     }
                     // CONSTRUCT/DESCRIBE used `make_budget(_, true)` → max_results applied.
@@ -6871,16 +7021,17 @@ pub(crate) async fn await_worker(task: tokio::task::JoinHandle<Response>, config
         },
         None => task.await,
     };
-    match joined {
-        Ok(resp) => resp,
-        Err(e) if e.is_panic() => {
-            json_error(StatusCode::INTERNAL_SERVER_ERROR, "query worker panicked")
-        }
-        Err(_) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "query worker was cancelled",
-        ),
-    }
+    joined.unwrap_or_else(query_worker_error)
+}
+
+/// Shared response mapping for blocking query workers.
+pub(crate) fn query_worker_error(error: tokio::task::JoinError) -> Response {
+    let message = if error.is_panic() {
+        "query worker panicked"
+    } else {
+        "query worker was cancelled"
+    };
+    json_error(StatusCode::INTERNAL_SERVER_ERROR, message)
 }
 
 /// (sq-ebii) The result of awaiting a SPARQL Update worker under the timeout cap.
@@ -7465,9 +7616,9 @@ struct StreamHeld {
     slot: tokio::sync::OwnedSemaphorePermit,
 }
 
-/// Every streamed-body worker slot is taken by a worker that is still streaming: shed the
-/// request exactly as the `concurrency_limit` layer does.
-fn stream_workers_exhausted() -> Response {
+/// Every query-worker slot is still held: shed the request exactly as the
+/// `concurrency_limit` layer does.
+pub(crate) fn stream_workers_exhausted() -> Response {
     json_error(StatusCode::TOO_MANY_REQUESTS, "server is at its concurrent-request limit, retry later")
 }
 
@@ -7571,7 +7722,7 @@ async fn stream_select_json(
         // The engine reported completion without emitting anything, or the worker died before
         // the first chunk. Nothing is committed, so this is still an honest 500.
         Ok(Some(StreamItem::Done)) | Ok(None) => {
-            return execution_error("query produced no result stream")
+            return stream_ended("query produced no result stream")
         }
         Err(()) => return timeout_response(config),
     };
@@ -7611,7 +7762,7 @@ async fn stream_select_json(
         // 500 rather than a truncated 200.
         None => match outcome.reason() {
             Some(reason) => engine_error_response(reason, config, true),
-            None => execution_error("streaming query worker ended before completing the result"),
+            None => stream_ended("streaming query worker ended before completing the result"),
         },
         Some(StreamItem::Chunk(second)) => {
             if head_only {
@@ -7949,7 +8100,7 @@ async fn graph_stream_response(
         Ok(None) => {
             return match outcome.reason() {
                 Some(reason) => engine_error_response(reason, config, true),
-                None => execution_error("query produced no result stream"),
+                None => stream_ended("query produced no result stream"),
             }
         }
         Err(()) => return timeout_response(config),
@@ -7964,7 +8115,7 @@ async fn graph_stream_response(
         // answer with the recorded reason (cancel / deadline), or an honest 500 for a panic.
         None if !outcome.is_complete() => match outcome.reason() {
             Some(reason) => engine_error_response(reason, config, true),
-            None => execution_error("streaming query worker ended before completing the result"),
+            None => stream_ended("streaming query worker ended before completing the result"),
         },
         // One chunk only: answer exactly as the buffered path did, Content-Length and all.
         None => {
@@ -8594,9 +8745,9 @@ pub(crate) fn engine_error_response(e: &str, config: &ServerConfig, apply_max_re
     // the marker can never appear.
     #[cfg(feature = "service")]
     if e.contains(sparq_engine::SERVICE_EGRESS_REFUSED_MARKER) {
-        return forbidden_egress(e);
+        return forbidden_egress(e, config.redact_logs);
     }
-    execution_error(e)
+    execution_error(e, config.redact_logs)
 }
 
 /// (sq-ebii) Maps a writer-rejected UPDATE onto HTTP status: a cooperative budget
@@ -8643,11 +8794,12 @@ fn update_rejection_response(e: &str, config: &ServerConfig) -> Response {
     // (sq-cz89/sq-j9zs) A parse/semantic rejection echoes the offending UPDATE
     // token (and, for a `DELETE/INSERT … WHERE`, can quote loaded data); withhold it — the
     // full reason is in the server log.
-    sanitized_error(
+    content_error(
         StatusCode::BAD_REQUEST,
         "update-parse",
         "update failed: invalid SPARQL update",
         e,
+        config.redact_logs,
     )
 }
 
@@ -8902,6 +9054,7 @@ fn body_to_ntriples(
     body: &Bytes,
     content_type: &str,
     base: Option<&str>,
+    redact: bool,
 ) -> Result<String, Response> {
     let format = match rdf_format_for(content_type) {
         Some(f) => f,
@@ -8920,16 +9073,17 @@ fn body_to_ntriples(
             // (e.g. an invalid subject quotes the loaded term) — withhold it; the operator
             // gets the full parse error in the server log.
             let graph = Graph::load_str(text, format).map_err(|e| {
-                sanitized_error(
+                content_error(
                     StatusCode::BAD_REQUEST,
                     "rdf-body-parse",
                     "malformed RDF body",
                     &e,
+                    redact,
                 )
             })?;
             // Re-emit as canonical N-Triples via the engine scan — no private store API needed,
             // and the terms are exactly what `INSERT DATA` will re-intern.
-            nt_dump(&graph, &QueryBudget::default()).map_err(|e| execution_error(&e))
+            nt_dump(&graph, &QueryBudget::default()).map_err(|e| execution_error(&e, redact))
         }
         // sq-rt6v: parse RDF/XML to triples and emit canonical N-Triples directly.
         // `oxrdf`'s Display is canonical N-Triples term syntax, exactly what `INSERT DATA`
@@ -8937,15 +9091,16 @@ fn body_to_ntriples(
         BodyFormat::RdfXml => {
             // (sq-cz89/sq-j9zs) `oxrdfxml` echoes the offending body fragment — withhold it.
             let triples = crate::graph::parse_rdfxml(body, base).map_err(|e| {
-                sanitized_error(
+                content_error(
                     StatusCode::BAD_REQUEST,
                     "rdfxml-body-parse",
                     "malformed RDF/XML body",
                     &e,
+                    redact,
                 )
             })?;
             // N-Triples can encode every parsed triple, so this only fails on a writer bug.
-            crate::graph::triples_to_ntriples(&triples).map_err(|e| execution_error(&e))
+            crate::graph::triples_to_ntriples(&triples).map_err(|e| execution_error(&e, redact))
         }
     }
 }
@@ -9025,11 +9180,12 @@ async fn apply_gsp_update(state: &AppState, update: String, success: StatusCode)
                 // engine detail to the server log. The other UPDATE entry points already go
                 // through `update_rejection_response` → `sanitized_error`; this GSP-write minted-
                 // update branch was the one path that echoed `e` verbatim. Stays a 400.
-                sanitized_error(
+                content_error(
                     StatusCode::BAD_REQUEST,
                     "gsp-write",
                     "graph store write failed: invalid RDF body",
                     &e,
+                    state.config().redact_logs,
                 )
             }
         }
@@ -9051,7 +9207,8 @@ async fn gsp_put(state: &AppState, graph: GraphRef, headers: &HeaderMap, body: &
         Ok(b) => b,
         Err(e) => return e.into_response(),
     };
-    let ntriples = match body_to_ntriples(&body, &content_type(headers), base_iri(&graph)) {
+    let redact = state.config().redact_logs;
+    let ntriples = match body_to_ntriples(&body, &content_type(headers), base_iri(&graph), redact) {
         Ok(nt) => nt,
         Err(resp) => return resp,
     };
@@ -9093,7 +9250,8 @@ async fn gsp_post(
         Ok(b) => b,
         Err(e) => return e.into_response(),
     };
-    let ntriples = match body_to_ntriples(&body, &content_type(headers), base_iri(&graph)) {
+    let redact = state.config().redact_logs;
+    let ntriples = match body_to_ntriples(&body, &content_type(headers), base_iri(&graph), redact) {
         Ok(nt) => nt,
         Err(resp) => return resp,
     };
@@ -9218,7 +9376,7 @@ async fn gsp_patch(
                     named: Vec::new(),
                 },
             };
-            match rewrite_update(update, &over) {
+            match rewrite_update(update, &over, state.config().redact_logs) {
                 // Reuse the shared update path: atomic group-commit, 204 on success, the same
                 // budget/timeout/sanitized-rejection discipline as the /sparql update body.
                 Ok(rewritten) => run_update(state, rewritten).await,
@@ -9276,11 +9434,12 @@ async fn gsp_patch_n3(state: &AppState, graph: GraphRef, body: &Bytes) -> Respon
         // withhold it from the client (the operator gets the detail in the server log) via the
         // same sanitized-error discipline the other body-parse paths use.
         Err(e) => {
-            return sanitized_error(
+            return content_error(
                 StatusCode::BAD_REQUEST,
                 "n3-patch-parse",
                 &e.to_string(),
                 &e.detail(),
+                state.config().redact_logs,
             )
         }
     };
@@ -9385,7 +9544,7 @@ async fn serialise_graph(
         match graph_dump_triples(gen.snapshot(), &graph, &budget) {
             Ok(triples) => match serialise_graph_triples(&triples, gfmt) {
                 Ok(body) => text_response(StatusCode::OK, &ct, body, head_only),
-                Err(e) => execution_error(&e),
+                Err(e) => execution_error(&e, cfg.redact_logs),
             },
             // GSP-read used `make_budget(_, false)` → max_results did NOT apply.
             Err(e) => engine_error_response(&e, &cfg, false),
@@ -9569,13 +9728,14 @@ fn update_dataset_override(raw: &str) -> UsingOverride {
 // clippy: Err is axum's `Response` (the idiomatic handler error, as at `resolve_pin`); boxing it
 // would only desync the call sites that already thread `Response` errors.
 #[allow(clippy::result_large_err)]
-fn rewrite_update(update: &str, over: &UsingOverride) -> Result<String, Response> {
+fn rewrite_update(update: &str, over: &UsingOverride, redact: bool) -> Result<String, Response> {
     apply_update_dataset(update, over).map_err(|e| match e {
-        UpdateDatasetError::Malformed(msg) => sanitized_error(
+        UpdateDatasetError::Malformed(msg) => content_error(
             StatusCode::BAD_REQUEST,
             "update-parse",
             "malformed update",
             &msg,
+            redact,
         ),
         UpdateDatasetError::BadGraphUri(msg) => bad_request(&msg),
         UpdateDatasetError::UsingConflict => bad_request(
@@ -9703,7 +9863,14 @@ fn decode_gzip_bounded(body: &Bytes, config: &ServerConfig) -> Result<Bytes, Dec
         .read_to_end(&mut out)
         // (sq-cz89/sq-j9zs) Carry only the raw decoder detail; `into_response`
         // logs it server-side and returns a generic "malformed gzip body" to the client.
-        .map_err(|e| DecodeError::Malformed(e.to_string()))?;
+        .map_err(|e| {
+            let detail = e.to_string();
+            DecodeError::Malformed(if config.redact_logs {
+                crate::redact::placeholder(&detail)
+            } else {
+                detail
+            })
+        })?;
     if out.len() > ceiling {
         return Err(DecodeError::TooLarge(format!(
             "decompressed body exceeds the server's decompression-ratio cap (compressed {} bytes \
@@ -10067,7 +10234,9 @@ async fn cors_layer(
 /// contain any caller-submitted input, loaded-data fragment, or filesystem path.
 ///
 /// `class` names the error category for the log line so an operator can correlate a generic
-/// client-facing message back to its detailed cause.
+/// client-facing message back to its detailed cause. This is for operator detail (a path, an I/O
+/// error); a detail drawn from the request or the data goes through [`content_error`], which
+/// honours `ServerConfig::redact_logs`.
 fn sanitized_error(status: StatusCode, class: &str, safe_msg: &str, detail: &str) -> Response {
     // Detail (the echoed token / path / input) goes ONLY to the server log, gated behind the
     // operator's opt-in subscriber — never into the response body.
@@ -10075,28 +10244,61 @@ fn sanitized_error(status: StatusCode, class: &str, safe_msg: &str, detail: &str
     json_error(status, safe_msg)
 }
 
+/// [`sanitized_error`] for a detail drawn from the request or the data (a query, a term, a body,
+/// an engine message quoting loaded data): with `redact` (`ServerConfig::redact_logs`, on by
+/// default) the log records only its [`crate::redact::placeholder`], the length and fingerprint
+/// the request log uses. Operator detail (a persist path, an I/O error) stays with
+/// [`sanitized_error`], in full.
+fn content_error(
+    status: StatusCode,
+    class: &str,
+    safe_msg: &str,
+    detail: &str,
+    redact: bool,
+) -> Response {
+    if redact {
+        sanitized_error(status, class, safe_msg, &crate::redact::placeholder(detail))
+    } else {
+        sanitized_error(status, class, safe_msg, detail)
+    }
+}
+
 /// (sq-iu0c) A SERVICE egress refusal → HTTP 403 (Forbidden). The engine `msg`
 /// names the refused host (an info-leak / SSRF-probe oracle), so it is SANITIZED: the client
 /// gets only a stable, generic policy-refusal class message; the host detail goes to the
 /// server log via [`sanitized_error`], the same posture as [`execution_error`].
 #[cfg(feature = "service")]
-fn forbidden_egress(msg: &str) -> Response {
-    sanitized_error(
+fn forbidden_egress(msg: &str, redact: bool) -> Response {
+    // The refused host comes from the query.
+    content_error(
         StatusCode::FORBIDDEN,
         "service-egress-refused",
         "SERVICE federation refused: the requested endpoint is not permitted by the server's egress allowlist",
         msg,
+        redact,
     )
 }
 
-fn execution_error(msg: &str) -> Response {
+fn execution_error(msg: &str, redact: bool) -> Response {
     // Engine error strings can embed term text drawn from the loaded graph — withhold them
-    // from the client; the operator sees the full message in the server log.
-    sanitized_error(
+    // from the client; the server log has them in full only with redaction off.
+    content_error(
         StatusCode::INTERNAL_SERVER_ERROR,
         "query-execution",
         "query execution error",
         msg,
+        redact,
+    )
+}
+
+/// A streaming query that ended without its result: the detail is the server's own, logged in
+/// full.
+fn stream_ended(why: &str) -> Response {
+    sanitized_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "query-execution",
+        "query execution error",
+        why,
     )
 }
 
@@ -11204,6 +11406,101 @@ mod json_error_tests {
 }
 
 #[cfg(test)]
+mod error_detail_log_tests {
+    //! The detail an error withholds from its client, when it is drawn from the request or the
+    //! data, is redacted in the warning that records it too, unless the server logs full requests
+    //! (`ServerConfig::redact_logs` false). Operator detail is logged in full either way.
+    use super::{router, AppState, ServerConfig};
+    use sparq_core::Graph;
+    use std::sync::{Arc, Mutex};
+    use tower::ServiceExt;
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What the server logs for a query that does not parse, with redaction on or off.
+    async fn logged(redact_logs: bool) -> String {
+        let out = Captured::default();
+        let writer = out.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let config = ServerConfig { redact_logs, ..ServerConfig::default() };
+        let state = AppState::with_config(Graph::default(), config);
+        let req = axum::http::Request::builder()
+            .uri("/sparql?query=SELECT%20patient_alice_smith%20WHERE")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = router(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+        let log = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("detail withheld from client"), "no error record: {log}");
+        log
+    }
+
+    /// What `f` logs on this thread.
+    fn captured(f: impl FnOnce()) -> String {
+        let out = Captured::default();
+        let writer = out.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let log = out.0.lock().unwrap().clone();
+        String::from_utf8(log).unwrap()
+    }
+
+    /// The engine's errors are raised on a blocking worker, where nothing of the request's
+    /// context but what is passed along survives: the switch is passed with the detail.
+    #[test]
+    fn content_detail_follows_the_switch_and_operator_detail_never_does() {
+        let secret = "patient_alice_smith";
+        let log = captured(|| {
+            super::execution_error(secret, true);
+        });
+        assert!(!log.contains(secret), "{log}");
+        assert!(log.contains("detail=<redacted len=19 fp="), "{log}");
+        let log = captured(|| {
+            super::execution_error(secret, false);
+        });
+        assert!(log.contains(secret), "{log}");
+        let path = "/srv/persist/mirror: No space left on device";
+        let log = captured(|| {
+            super::sanitized_error(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "durable-unavailable",
+                "update not durably committed",
+                path,
+            );
+        });
+        assert!(log.contains(path), "operator detail is logged in full: {log}");
+    }
+
+    #[tokio::test]
+    async fn the_detail_is_redacted_unless_full_requests_are_logged() {
+        // The parser's message names where the query went wrong ("expected …").
+        let log = logged(true).await;
+        assert!(!log.contains("expected"), "the redacted log carries the detail: {log}");
+        assert!(log.contains("detail=<redacted len="), "{log}");
+        let log = logged(false).await;
+        assert!(log.contains("expected"), "the full log withholds the detail: {log}");
+    }
+}
+
+#[cfg(test)]
 mod service_allow_config_tests {
     //! The default posture and the ServerConfig <-> engine-entries plumbing. These are
     //! pure (no process-env mutation) so they parallelise; the env-precedence path
@@ -11447,7 +11744,7 @@ mod gsp_helpers_tests {
     fn body_to_ntriples_rejects_an_unsupported_content_type() {
         // A non-RDF Content-Type → 415 Unsupported Media Type, BEFORE any parse is attempted.
         let body = Bytes::from_static(b"{}");
-        let resp = body_to_ntriples(&body, "application/json", None).unwrap_err();
+        let resp = body_to_ntriples(&body, "application/json", None, true).unwrap_err();
         assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 
@@ -11455,14 +11752,14 @@ mod gsp_helpers_tests {
     fn body_to_ntriples_rejects_a_non_utf8_text_body() {
         // A declared text RDF body that is not valid UTF-8 → 400 (the `from_utf8` guard arm).
         let body = Bytes::from_static(b"\xFF\xFE not utf-8");
-        let resp = body_to_ntriples(&body, "text/turtle", None).unwrap_err();
+        let resp = body_to_ntriples(&body, "text/turtle", None, true).unwrap_err();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
     #[test]
     fn body_to_ntriples_roundtrips_valid_turtle_to_canonical_ntriples() {
         let body = Bytes::from_static(b"@prefix ex: <http://ex/> . ex:a ex:p ex:b .");
-        let nt = body_to_ntriples(&body, "text/turtle", None).expect("valid turtle parses");
+        let nt = body_to_ntriples(&body, "text/turtle", None, true).expect("valid turtle parses");
         assert!(nt.contains("<http://ex/a> <http://ex/p> <http://ex/b> ."), "got: {nt}");
     }
 }
@@ -11491,7 +11788,8 @@ mod dataset_override_tests {
     #[test]
     fn rewrite_update_passes_through_when_no_override_is_present() {
         let over = update_dataset_override(""); // empty => is_empty() => verbatim
-        let rewritten = rewrite_update("INSERT DATA { <http://ex/s> <http://ex/p> <http://ex/o> }", &over).unwrap();
+        let update = "INSERT DATA { <http://ex/s> <http://ex/p> <http://ex/o> }";
+        let rewritten = rewrite_update(update, &over, true).unwrap();
         assert_eq!(rewritten, "INSERT DATA { <http://ex/s> <http://ex/p> <http://ex/o> }");
     }
 
@@ -11501,7 +11799,7 @@ mod dataset_override_tests {
         // USING clause. The wrapper maps the UsingConflict to a 400 with the explanatory message.
         let over = update_dataset_override("using-graph-uri=http://ex/a");
         let update = "DELETE { ?s ?p ?o } USING <http://ex/g> WHERE { ?s ?p ?o }";
-        let resp = rewrite_update(update, &over).unwrap_err();
+        let resp = rewrite_update(update, &over, true).unwrap_err();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
@@ -11510,7 +11808,7 @@ mod dataset_override_tests {
         // A non-empty override forces a parse; a malformed update is a 400 (the Malformed arm),
         // with the offending detail withheld from the body (sanitized_error).
         let over = update_dataset_override("using-graph-uri=http://ex/a");
-        let resp = rewrite_update("DELETE WHERE {", &over).unwrap_err();
+        let resp = rewrite_update("DELETE WHERE {", &over, true).unwrap_err();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
@@ -11552,6 +11850,7 @@ mod dataset_override_tests {
         let resp = rewrite_update(
             "INSERT DATA { <http://ex/s> <http://ex/p> <http://ex/o> }",
             &over,
+            true,
         );
         if let Err(r) = resp {
             assert_eq!(
@@ -11611,7 +11910,7 @@ mod pure_helper_unit_tests {
     async fn execution_error_maps_to_500_with_sanitised_body() {
         // The `execution_error` function is the whole-function unit we pin here.
         // It must return 500 and must NOT echo the engine detail into the body.
-        let resp = execution_error("engine internal detail that must not leak");
+        let resp = execution_error("engine internal detail that must not leak", true);
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let body_str = String::from_utf8(body.to_vec()).unwrap();
@@ -12344,6 +12643,36 @@ mod from_env_tests {
         // Recover from a poisoned lock: a panicking test still leaves the env serialized
         // for the next test, so the poison flag carries no unsound state here.
         ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(feature = "solid-authz-trust")]
+    #[test]
+    fn trust_work_limit_environment_overrides_are_counts() {
+        let _env = env_guard();
+        for name in [
+            "SPARQ_SOLID_AUTHZ_TRUST_MAX_PAIRS",
+            "SPARQ_SOLID_AUTHZ_TRUST_MAX_CERTIFICATIONS",
+            "SPARQ_SOLID_AUTHZ_TRUST_MAX_VALIDATION_WORK",
+        ] {
+            let limit = |cfg: &ServerConfig| match name {
+                "SPARQ_SOLID_AUTHZ_TRUST_MAX_PAIRS" => cfg.solid_authz_trust_max_pairs,
+                "SPARQ_SOLID_AUTHZ_TRUST_MAX_CERTIFICATIONS" => {
+                    cfg.solid_authz_trust_max_certifications
+                }
+                _ => cfg.solid_authz_trust_max_validation_work,
+            };
+            for (value, expected) in [
+                (" 17 ", 17),
+                ("0", 0),
+                ("invalid", limit(&ServerConfig::default())),
+                ("-1", limit(&ServerConfig::default())),
+            ] {
+                std::env::set_var(name, value);
+                let result = ServerConfig::from_env();
+                std::env::remove_var(name);
+                assert_eq!(limit(&result.unwrap()), expected, "{name}={value}");
+            }
+        }
     }
 
     #[test]

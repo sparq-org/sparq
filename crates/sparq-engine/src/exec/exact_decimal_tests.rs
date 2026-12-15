@@ -1,5 +1,272 @@
 use super::*;
 
+fn decimal_term(lexical: &str) -> Term {
+    Term::Literal(Literal::new_typed_literal(lexical, xsd::DECIMAL))
+}
+
+fn decimal_graph(lexical: &str) -> Graph {
+    Graph::load_str(
+        &format!("<urn:s> <urn:v> \"{lexical}\"^^<http://www.w3.org/2001/XMLSchema#decimal> ."),
+        "ntriples",
+    )
+    .unwrap()
+}
+
+fn assert_decimal_filter_bind(graph: &Graph, expression: &str, expected: bool) {
+    let bound = crate::query(
+        graph,
+        &format!("SELECT ?b WHERE {{ ?s <urn:v> ?v BIND({expression} AS ?b) }}"),
+    )
+    .unwrap();
+    assert_eq!(
+        bound.rows,
+        vec![vec![Some(Term::Literal(Literal::from(expected)))]],
+        "BIND {expression}"
+    );
+    let query = format!("SELECT ?s WHERE {{ ?s <urn:v> ?v FILTER({expression}) }}");
+    let rows = usize::from(expected);
+    assert_eq!(
+        crate::query(graph, &query).unwrap().rows.len(),
+        rows,
+        "FILTER {expression}"
+    );
+    assert_eq!(
+        crate::count(graph, &query).unwrap(),
+        rows,
+        "count FILTER {expression}"
+    );
+}
+
+#[test]
+fn decimal_underflow_filter_agrees_with_bind() {
+    let tiny = format!("0.{}1", "0".repeat(324));
+    let graph = decimal_graph(&tiny);
+    assert_decimal_filter_bind(&graph, "?v > 0", true);
+    assert_decimal_filter_bind(&graph, "?v > 0.0", true);
+    assert_decimal_filter_bind(&graph, "?v > 0e0", false);
+    assert_decimal_filter_bind(
+        &graph,
+        r#"?v > "0"^^<http://www.w3.org/2001/XMLSchema#float>"#,
+        false,
+    );
+    assert_decimal_filter_bind(&graph, "?v = 0", false);
+    // Computed terms have their own cache, independent of the graph dictionary.
+    let mut local = LocalVocab::default();
+    let id = local.intern(decimal_term(&tiny));
+    assert_eq!(local.numeric(id), None);
+    assert_decimal_filter_bind(&decimal_graph(&format!("-{tiny}")), "?v < 0", true);
+}
+
+#[test]
+fn signed_minimum_negation_matches_bound_comparisons() {
+    for (min, max) in [
+        (i128::from(i64::MIN), i128::from(i64::MAX)),
+        (i128::MIN, i128::MAX),
+    ] {
+        let graph = Graph::load_str(&format!("<urn:s> <urn:v> {min} ."), "turtle").unwrap();
+        for threshold in [
+            max.to_string(),
+            format!(r#""{max}"^^<http://www.w3.org/2001/XMLSchema#decimal>"#),
+        ] {
+            // Negating either minimum promotes to double, where the maximum
+            // rounds to the same value. Adding zero also exercises eval_dec.
+            for (op, expected) in [("=", 1), (">", 0)] {
+                let run = |lhs: &str| {
+                    let q = format!(
+                        "SELECT ?n WHERE {{ ?s <urn:v> ?v BIND(-?v AS ?n) FILTER({lhs} {op} {threshold}) }}"
+                    );
+                    crate::query(&graph, &q).unwrap().rows
+                };
+                let bound = run("?n");
+                assert_eq!(bound.len(), expected, "{min}, ?n {op} {threshold}");
+                for lhs in ["-?v", "(-?v + 0)"] {
+                    assert_eq!(run(lhs), bound, "{min}, {lhs} {op} {threshold}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn interpreted_negation_respects_the_operand_tier() {
+    let graph = Graph::load_str("", "turtle").unwrap();
+    let local = LocalVocab::default();
+    let bindings = Bindings::unsorted(Vec::new(), Vec::new());
+    for (min, datatype, equal) in [
+        (i128::MIN, xsd::INTEGER, true),
+        (i128::from(i64::MIN), xsd::INTEGER, true),
+        // The same digits as an xsd:decimal fit after negation.
+        (i128::from(i64::MIN), xsd::DECIMAL, false),
+        // A nearby integer shares the minimum's image but negates exactly.
+        (i128::MIN + 2, xsd::INTEGER, false),
+    ] {
+        let literal =
+            |n: i128, dt| Expression::Literal(Literal::new_typed_literal(n.to_string(), dt));
+        let neg = Box::new(Expression::UnaryMinus(Box::new(literal(min, datatype))));
+        let rhs = Box::new(literal(-(min + 1), xsd::INTEGER));
+        let sum = Expression::Add(neg.clone(), Box::new(literal(0, xsd::INTEGER)));
+        for (expr, expected) in [
+            (Expression::Equal(neg.clone(), rhs.clone()), equal),
+            (Expression::Greater(neg, rhs.clone()), !equal),
+            (Expression::Equal(Box::new(sum), rhs), equal),
+        ] {
+            let value = eval_expr(&graph, &local, &bindings, &[], &expr).unwrap();
+            assert!(
+                matches!(value, Value::Bool(b) if b == expected),
+                "{expr:?}: {value:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn decimal_underflow_constant_agrees_with_bind() {
+    let graph = decimal_graph("0.0");
+    for sign in ["", "-"] {
+        let tiny = format!("{sign}0.{}1", "0".repeat(324));
+        let constant = format!("\"{tiny}\"^^<http://www.w3.org/2001/XMLSchema#decimal>");
+        assert_decimal_filter_bind(&graph, &format!("?v = {constant}"), false);
+        assert_decimal_filter_bind(&graph, &format!("?v < {constant}"), sign.is_empty());
+        assert_decimal_filter_bind(&graph, &format!("{constant} < ?v"), !sign.is_empty());
+    }
+}
+
+#[test]
+fn decimal_gate_remains_correct_after_fork_and_update() {
+    let parent = decimal_graph("0.0");
+    assert!(!parent.has_decimal_needing_exact_comparison());
+    let fork = parent.fork();
+    assert!(!fork.has_decimal_needing_exact_comparison());
+    let tiny = format!("0.{}1", "0".repeat(324));
+    let updated = crate::update(
+        &fork,
+        &format!("INSERT DATA {{ <urn:tiny> <urn:v> \"{tiny}\"^^<http://www.w3.org/2001/XMLSchema#decimal> }}"),
+    )
+    .unwrap();
+    assert!(updated.has_decimal_needing_exact_comparison());
+    assert!(!parent.has_decimal_needing_exact_comparison());
+    assert!(!fork.has_decimal_needing_exact_comparison());
+    let query = "SELECT ?v WHERE { ?s <urn:v> ?v FILTER(?v > 0) }";
+    assert_eq!(
+        crate::query(&updated, query).unwrap().rows,
+        vec![vec![Some(decimal_term(&tiny))]]
+    );
+    assert_eq!(crate::count(&updated, query).unwrap(), 1);
+}
+
+#[test]
+fn decimal_subnormal_collision_agrees_with_bind() {
+    let low = format!("0.{}10", "0".repeat(322));
+    let high = format!("0.{}11", "0".repeat(322));
+    assert_eq!(low.parse::<f64>().unwrap(), high.parse::<f64>().unwrap());
+    let graph = decimal_graph(&low);
+    let constant = format!("\"{high}\"^^<http://www.w3.org/2001/XMLSchema#decimal>");
+    assert_decimal_filter_bind(&graph, &format!("?v = {constant}"), false);
+    assert_decimal_filter_bind(&graph, &format!("?v < {constant}"), true);
+}
+
+#[test]
+fn distinct_underflow_decimals_compare_and_sort_exactly() {
+    let low = format!("0.{}1", "0".repeat(324));
+    let high = format!("0.{}2", "0".repeat(324));
+    let graph = decimal_graph(&low);
+    let constant = format!("\"{high}\"^^<http://www.w3.org/2001/XMLSchema#decimal>");
+    assert_decimal_filter_bind(&graph, &format!("?v = {constant}"), false);
+    assert_decimal_filter_bind(&graph, &format!("?v < {constant}"), true);
+    assert_decimal_filter_bind(&graph, &format!("?v > {constant}"), false);
+    // Both variable operands must survive a cache miss.
+    let graph = Graph::load_str(
+        &format!("<urn:b> <urn:v> {constant} .\n<urn:a> <urn:v> \"{low}\"^^<http://www.w3.org/2001/XMLSchema#decimal> ."),
+        "ntriples",
+    )
+    .unwrap();
+    let pair = crate::query(
+        &graph,
+        "SELECT ?x ?y WHERE { ?s <urn:v> ?x . ?t <urn:v> ?y FILTER(?x < ?y) }",
+    )
+    .unwrap();
+    assert_eq!(
+        pair.rows,
+        vec![vec![Some(decimal_term(&low)), Some(decimal_term(&high))]]
+    );
+    let equal = crate::query(
+        &graph,
+        "SELECT ?x ?y WHERE { ?s <urn:v> ?x . ?t <urn:v> ?y FILTER(?x = ?y) }",
+    )
+    .unwrap();
+    assert_eq!(equal.rows.len(), 2);
+    let sorted = crate::query(&graph, "SELECT ?v WHERE { ?s <urn:v> ?v } ORDER BY ?v").unwrap();
+    assert_eq!(
+        sorted.rows,
+        vec![
+            vec![Some(decimal_term(&low))],
+            vec![Some(decimal_term(&high))]
+        ]
+    );
+    let extrema = crate::query(
+        &graph,
+        "SELECT (MIN(?v) AS ?lo) (MAX(?v) AS ?hi) WHERE { ?s <urn:v> ?v }",
+    )
+    .unwrap();
+    assert_eq!(
+        extrema.rows,
+        vec![vec![Some(decimal_term(&low)), Some(decimal_term(&high))]]
+    );
+}
+
+// A plain decimal coefficient times 10^exponent, without exponent notation.
+fn scaled_decimal(coefficient: u64, exponent: i32, negative: bool) -> String {
+    let digits = coefficient.to_string();
+    let magnitude = if exponent >= 0 {
+        format!("{digits}{}", "0".repeat(exponent as usize))
+    } else {
+        let scale = (-exponent) as usize;
+        if scale < digits.len() {
+            format!(
+                "{}.{}",
+                &digits[..digits.len() - scale],
+                &digits[digits.len() - scale..]
+            )
+        } else {
+            format!("0.{}{digits}", "0".repeat(scale - digits.len()))
+        }
+    };
+    format!("{}{magnitude}", if negative { "-" } else { "" })
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config { cases: 256, failure_persistence: None, ..Default::default() })]
+    #[test]
+    fn decimal_filter_matches_exact_across_exponents(
+        coefficient in 1_u64..1_000_000_000_000_000,
+        exponent in -1100_i32..=310,
+        negative in proptest::bool::ANY,
+    ) {
+        let lexical = scaled_decimal(coefficient, exponent, negative);
+        let neighbor = scaled_decimal(coefficient + 1, exponent, negative);
+        let graph = decimal_graph(&lexical);
+        // Scaling by a positive power of ten preserves the coefficient order.
+        // Negating both operands reverses it, even outside arithmetic capacity.
+        for (rhs, order) in [
+            ("0", Ordering::Greater),
+            (lexical.as_str(), Ordering::Equal),
+            (neighbor.as_str(), Ordering::Less),
+        ] {
+            let order = if negative { order.reverse() } else { order };
+            let constant = format!("\"{rhs}\"^^<http://www.w3.org/2001/XMLSchema#decimal>");
+            for (op, expected) in [
+                ("=", order == Ordering::Equal),
+                ("<", order == Ordering::Less),
+                (">", order == Ordering::Greater),
+                ("<=", order != Ordering::Greater),
+                (">=", order != Ordering::Less),
+            ] {
+                assert_decimal_filter_bind(&graph, &format!("?v {op} {constant}"), expected);
+            }
+        }
+    }
+}
+
 #[test]
 fn dec_arithmetic_is_exact() {
     use std::cmp::Ordering::*;
@@ -47,11 +314,39 @@ fn cmp_decimal_str_is_exact() {
 }
 
 #[test]
-fn sig_digits_counts() {
-    assert_eq!(sig_digits("120"), 3);
-    assert_eq!(sig_digits("0.5"), 1);
-    assert_eq!(sig_digits("9007199254740992"), 16);
-    assert_eq!(sig_digits("0.123456789012345679"), 18);
-    assert_eq!(sig_digits("0.00123"), 3); // leading fraction zeros are not significant
-    assert_eq!(sig_digits("100.0"), 3);
+fn interpreted_comparisons_keep_exact_values_beyond_the_tower() {
+    let graph = Graph::load_str("", "n-triples").unwrap();
+    let local = LocalVocab::default();
+    let bindings = Bindings::unsorted(Vec::new(), Vec::new());
+    let literal =
+        |value: &str, datatype| Expression::Literal(Literal::new_typed_literal(value, datatype));
+    let low = literal("340282366920938463463374607431768211456000", xsd::DECIMAL);
+    let high = literal("340282366920938463463374607431768211456001", xsd::INTEGER);
+    let two = Expression::Add(
+        Box::new(literal("1", xsd::INTEGER)),
+        Box::new(literal("1", xsd::INTEGER)),
+    );
+    let expressions = [
+        Expression::Greater(Box::new(high.clone()), Box::new(low.clone())),
+        Expression::Less(Box::new(low), Box::new(high.clone())),
+        Expression::Greater(Box::new(high), Box::new(two.clone())),
+        Expression::Equal(Box::new(two), Box::new(literal("2", xsd::INTEGER))),
+        Expression::Less(
+            Box::new(literal("1E0", xsd::DOUBLE)),
+            Box::new(literal("2", xsd::INTEGER)),
+        ),
+    ];
+    for strict in [false, true] {
+        let limits = crate::QueryBudget {
+            strict_numeric_capacity: strict,
+            ..crate::QueryBudget::unlimited()
+        };
+        budget::with_budget(&limits, || {
+            for expr in &expressions {
+                let result = eval_expr(&graph, &local, &bindings, &[], expr).unwrap();
+                assert!(matches!(result, Value::Bool(true)), "{expr:?}: {result:?}");
+                assert!(budget::check(0).is_ok());
+            }
+        });
+    }
 }
