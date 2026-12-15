@@ -248,18 +248,16 @@ the guest executed the case or aborted with an admission error, with credential
 data that contains a blank node and, where it differs, without one. Blank nodes
 in credential data are supported. `FILTER EXISTS` and `FILTER NOT EXISTS` are
 admitted only when no presented credential contains a blank node. The
-credentials form the default graph and there are no named graphs, so `GRAPH`
-matches nothing and `FROM` selects an empty default graph. `SERVICE`, `BNODE()`,
+records predate the credential graphs: their datasets had no named graphs.
+`SERVICE`, `BNODE()`,
 `NOW()`, `RAND()`, nested `EXISTS`, triple terms and custom functions are
 rejected. The manifest records executions, not proofs.
 
-The low-level host also supports the opt-in `Mapping::VerifiedIssuerGraphs`
-[credential mapping](authenticated-rdf-model.md#relation) with `GRAPH`.
-The host rejects `GRAPH` under the default mapping. It always rejects
-`DESCRIBE`, `FROM`, and `FROM NAMED` through
+The low-level host admits `GRAPH` over the
+[credential graphs and issuer graph](authenticated-rdf-model.md#relation). It
+rejects `DESCRIBE`, `FROM`, and `FROM NAMED` through
 `authenticated_rdf::check_query_profile` before proving and in both verification
-paths. The host check covers nested graph patterns, including patterns inside
-expressions.
+paths.
 
 A receipt shows that the pinned evaluator produced the journal's result. Where
 SPARQL 1.1 leaves a choice open, the result is the evaluator's choice, and no

@@ -133,3 +133,134 @@ fn evaluate_inner<E: From<Rejected>>(
         result,
     })
 }
+
+// Everything below is compiled only for the V5 relation. It is appended here, and
+// `evaluate_inner` is left unchanged, so that the exact guest, which compiles this
+// file without `authenticated-rdf`, keeps its code and source positions.
+
+/// [`evaluate`] over a dataset whose default graph is the RDF merge of every
+/// named graph except `excluded`. The named graphs are unchanged.
+///
+/// The source must have no default-graph statement. Source capacities count
+/// each source quad once, as in [`evaluate`].
+///
+/// # Errors
+/// As [`evaluate`], and rejects a source with a default-graph statement.
+#[cfg(feature = "authenticated-rdf")]
+pub(crate) fn evaluate_merged_default(witness: &Witness, excluded: &str) -> Result<Journal, Rejected> {
+    let request = &witness.request;
+    validate_request(request)?;
+    let commitment = dataset_commitment(&witness.dataset, &request.policy)?;
+    let provenance = match request.authority {
+        DatasetAuthority::VerifierAgreed {
+            commitment: expected,
+        } => {
+            if commitment != expected {
+                return Err(Rejected("V3 complete dataset anchor mismatch"));
+            }
+            Provenance::VerifierAcceptedCommitment
+        }
+        DatasetAuthority::HolderDeclared => Provenance::HolderDeclaredOnly,
+    };
+    let prepared =
+        PreparedQuery::parse(&request.query).map_err(|_| Rejected("SPARQL parse rejected"))?;
+    admit_query(prepared.query(), DatasetProfile::GraphResultsBlankFree)?;
+    let graph = merge_default(
+        v2::evaluate::build_dataset(&witness.dataset, &request.policy.dataset, true)?,
+        excluded,
+    )?;
+    // As in `evaluate_inner`: any source blank node selects the stricter profile.
+    if std::iter::once(&graph)
+        .chain(graph.named().iter().map(|(_, graph)| graph))
+        .any(|graph| {
+            graph
+                .dict()
+                .iter()
+                .any(|(_, term)| matches!(term, sparq_core::dict::TermParts::Blank(_)))
+        })
+    {
+        admit_query(prepared.query(), DatasetProfile::GraphResults)?;
+    }
+    let max_rows = request.policy.dataset.max_rows;
+    let budget = query_budget(max_rows);
+    let canonical = &request.policy.canonicalization;
+    let rejected = |message| move |_: QueryFailure| Rejected(message);
+    let result = match prepared.query() {
+        spargebra::Query::Select { pattern, .. } => {
+            let table = query_prepared_with_budget_detailed(&graph, &prepared, &budget)
+                .map_err(rejected("V3 query evaluation or resource budget rejected"))?;
+            if table.rows.len() > max_rows as usize {
+                return Err(Rejected("V3 result row capacity"));
+            }
+            result::select(
+                table,
+                if ordered(pattern) {
+                    RowOrder::Sequence
+                } else {
+                    RowOrder::Bag
+                },
+                canonical,
+            )?
+        }
+        spargebra::Query::Ask { .. } => {
+            let table = query_prepared_with_budget_detailed(&graph, &prepared, &budget)
+                .map_err(rejected("V3 query evaluation or resource budget rejected"))?;
+            CanonicalResult::Ask(!table.rows.is_empty())
+        }
+        spargebra::Query::Construct { .. } => {
+            let triples = construct_prepared_with_budget_detailed(&graph, &prepared, &budget)
+                .map_err(rejected("V3 graph evaluation or resource budget rejected"))?;
+            result::graph(triples, canonical)?
+        }
+        spargebra::Query::Describe { .. } => {
+            let triples = match &request.policy.describe {
+                DescribePolicy::OutgoingBlankNodeClosure => {
+                    describe_prepared_with_budget_detailed(&graph, &prepared, &budget)
+                }
+            }
+            .map_err(rejected("V3 graph evaluation or resource budget rejected"))?;
+            result::graph(triples, canonical)?
+        }
+    };
+    result::check_output(&result, canonical)?;
+    Ok(Journal {
+        version: VERSION,
+        request_digest: request_digest(request)?,
+        dataset_commitment: commitment,
+        provenance,
+        result,
+    })
+}
+
+// The merge interns every term again, so a blank node of one named graph is the
+// same node in the default graph and distinct from the nodes of other graphs
+// exactly when its label is.
+#[cfg(feature = "authenticated-rdf")]
+fn merge_default(mut graph: sparq_core::Graph, excluded: &str) -> Result<sparq_core::Graph, Rejected> {
+    if !graph.is_empty() {
+        return Err(Rejected("V5 default graph must come from the credential graphs"));
+    }
+    let named = graph
+        .take_named()
+        .map_err(|_| Rejected("V5 named graph construction"))?;
+    let mut dict = sparq_core::dict::Dict::new();
+    let mut triples = Vec::new();
+    for (name, source) in &named {
+        if matches!(name, oxrdf::Term::NamedNode(node) if node.as_str() == excluded) {
+            continue;
+        }
+        for [s, p, o] in source.iter_ids() {
+            let d = source.dict();
+            triples.push([
+                dict.intern(&d.term(s)),
+                dict.intern(&d.term(p)),
+                dict.intern(&d.term(o)),
+            ]);
+        }
+    }
+    let mut merged = sparq_core::Graph::from_parts(dict, triples);
+    merged
+        .extend_named(named)
+        .map_err(|_| Rejected("V5 named graph construction"))?;
+    Ok(merged)
+}

@@ -298,7 +298,7 @@ fn descriptor_and_capabilities_pin_the_separate_v5_method() {
     assert_eq!(capabilities.disclosure().to_vec(), vec![id(vcq5::DISCLOSURE)]);
     let relation = Enforcer::Relation(id(vcq5::RELATION));
     let tuples = capabilities.tuples();
-    assert_eq!(tuples.len(), 6);
+    assert_eq!(tuples.len(), 12);
     let mut seen = BTreeSet::new();
     for tuple in tuples {
         assert!(matches!(
@@ -310,7 +310,10 @@ fn descriptor_and_capabilities_pin_the_separate_v5_method() {
         assert_eq!(tuple.suite, Some(id(vcq5::SUITE)));
         assert_eq!(tuple.status, StatusPolicy::NotRequested);
         assert_eq!(tuple.holder, HolderPolicy::BearerAccepted);
-        assert_eq!(tuple.assembly, DatasetAssembly::UnionDefaultGraph);
+        assert!(matches!(
+            tuple.assembly,
+            DatasetAssembly::UnionDefaultGraph | DatasetAssembly::CredentialNamedGraphs
+        ));
         assert_eq!(tuple.mapping, id(vcq5::MAPPING_PROFILE));
         assert_eq!(tuple.linking, vec![id(vcq5::LINKING_PROFILE)]);
         assert_eq!(
@@ -336,9 +339,9 @@ fn descriptor_and_capabilities_pin_the_separate_v5_method() {
             ScopeAuthority::HolderDeclared => Enforcer::Absent,
         };
         assert_eq!(tuple.enforcement.anchor, anchor);
-        seen.insert(format!("{:?}/{:?}", tuple.contract, tuple.authority));
+        seen.insert(format!("{:?}/{:?}/{:?}", tuple.contract, tuple.authority, tuple.assembly));
     }
-    assert_eq!(seen.len(), 6, "whole, distinct contract/authority tuples");
+    assert_eq!(seen.len(), 12, "whole, distinct contract/authority/assembly tuples");
 }
 
 #[test]
@@ -364,7 +367,7 @@ fn policy_and_parameter_digests_follow_the_documented_composition() {
     hash.update(policy_digest);
     for id in [
         "urn:sparq:vcq:suite:di-eddsa-rdfc-2022:v5-bounded-canonical-rdf",
-        "urn:sparq:vcq:map:v5-scoped-canonical-union",
+        "urn:sparq:vcq:map:v5-verified-issuer-graphs",
         "urn:sparq:vcq:link:authenticated-dataset-evaluation",
         "urn:sparq:vcq:relation:risc0-authenticated-rdf-v5-guest",
     ] {
@@ -1076,7 +1079,7 @@ fn mldsa44_policy_offers_only_its_own_bounded_suite() {
     let method =
         Risc0AuthenticatedRdfV5::new(&embedded_authrdf_pin(), v5_guest(), policy.clone()).unwrap();
     let tuples = method.capabilities().tuples();
-    assert_eq!(tuples.len(), 6);
+    assert_eq!(tuples.len(), 12);
     for tuple in tuples {
         assert_eq!(
             tuple.suite,
@@ -1085,6 +1088,6 @@ fn mldsa44_policy_offers_only_its_own_bounded_suite() {
             ))
         );
     }
-    policy.mapping = auth::Mapping::VerifiedIssuerGraphs;
+    policy = policy.with_signature_mode(auth::SignatureMode::Revealed);
     assert!(vcq5::policy_digest(&policy).is_err());
 }

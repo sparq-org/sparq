@@ -31,10 +31,13 @@
 //! source `7fe88955` produced one verified genuine V5 receipt with the same
 //! approved guest `c35f5e4b`. It covers only one public synthetic
 //! verifier-agreed SELECT bag case. It shows neither that every valid witness
-//! fits the ceiling nor that the other five declared tuples have retained
+//! fits the ceiling nor that the other declared tuples have retained
 //! proofs.
 //!
-//! [`check_query_profile`] rejects `GRAPH` under the default mapping, `DESCRIBE`, and dataset clauses (`FROM`,
+//! The guest evaluates every query over the relation's input dataset: one named
+//! graph per credential, the `vcq:verifiedIssuers` graph and a default graph that
+//! is the merge of the credential graphs. `GRAPH` is admitted.
+//! [`check_query_profile`] rejects `DESCRIBE` and dataset clauses (`FROM`,
 //! `FROM NAMED`). Proving and both verification paths apply it to the request.
 //!
 //! Experimental, not externally audited. Neither provenance establishes
@@ -91,21 +94,23 @@ pub fn prove_with_artifact(
 
 pub(crate) const GRAPH_REFUSAL: &str = "GRAPH is outside the V5 query profile";
 
-/// Checks the query against the verifier-selected mapping.
+/// Checks the query against the V5 query profile.
+///
+/// The relation always builds the credential graphs and the issuer graph, so
+/// `GRAPH` is admitted.
 ///
 /// # Errors
-/// Rejects an unparsable query, `DESCRIBE`, dataset clauses and unmapped `GRAPH`.
+/// Rejects an unparsable query, `DESCRIBE` and dataset clauses.
 pub fn check_query_profile(request: &Request) -> Result<(), Error> {
-    check_mapping(
-        &request.query,
-        request.policy.mapping
-            == sparq_proved_evaluator_model::authenticated_rdf::Mapping::VerifiedIssuerGraphs,
-    )
+    let sparq_proved_evaluator_model::authenticated_rdf::Mapping::VerifiedIssuerGraphs =
+        request.policy.mapping;
+    check_mapping(&request.query, true)
 }
 
+/// As [`check_query_profile`], refusing `GRAPH` unless `graphs` is set.
 #[cfg(feature = "vcq-authenticated")]
-pub(crate) fn check_query_text_profile(query: &str) -> Result<(), Error> {
-    check_mapping(query, false)
+pub(crate) fn check_query_text_profile(query: &str, graphs: bool) -> Result<(), Error> {
+    check_mapping(query, graphs)
 }
 
 fn check_mapping(query: &str, named: bool) -> Result<(), Error> {

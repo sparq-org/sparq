@@ -37,12 +37,26 @@
 //!    publish that signed message in the journal instead (see below).
 //!
 //! Verified credentials are sorted by document hash (for the Merkle suite, by the
-//! salted signed message), and duplicates reject. The
-//! exact hashed canonical document quads are unioned into one default graph by default,
-//! or placed in separate graphs under [`Mapping::VerifiedIssuerGraphs`],
-//! with blank nodes renamed `k{index}_{label}` so that credentials never share a
-//! blank node. Literal lexical forms are copied unchanged. V3 then evaluates that
-//! graph under an internal `HolderDeclared` authority; only its result is kept.
+//! salted signed message), and duplicates reject. The relation then builds the
+//! input dataset ([`Mapping::VerifiedIssuerGraphs`]) from the exact hashed
+//! canonical document quads, with blank nodes renamed `k{index}_{label}` so that
+//! credentials never share a blank node:
+//!
+//! - the credential at sorted index `i` is the named graph
+//!   `urn:sparq:vcq:credential:{i}`;
+//! - the named graph `vcq:verifiedIssuers` holds exactly one
+//!   `(graph name, vcq:verifiedIssuer, issuer)` triple per credential, where the
+//!   issuer is that of the table entry whose key authenticated the credential;
+//! - the default graph is the RDF merge of the credential graphs.
+//!
+//! V3 source capacities count each credential quad once and each issuer-graph
+//! quad once, so the issuer graph adds one quad per credential to `max_triples`.
+//!
+//! A pattern outside `GRAPH` therefore reads all credentials together and does
+//! not attribute a claim to an issuer; a query does that by joining `GRAPH ?g`
+//! with the issuer graph. Literal lexical forms are copied unchanged. V3 then
+//! evaluates the dataset under an internal `HolderDeclared` authority; only its
+//! result is kept.
 //!
 //! # Merkle suite
 //!
@@ -166,6 +180,7 @@ const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const VC_TYPE: &str = "https://www.w3.org/2018/credentials#VerifiableCredential";
 const VC_ISSUER: &str = "https://www.w3.org/2018/credentials#issuer";
 const VERIFIED_ISSUER: &str = "https://w3id.org/sparq/vcq#verifiedIssuer";
+const VERIFIED_ISSUERS: &str = "https://w3id.org/sparq/vcq#verifiedIssuers";
 const SEC_PROOF: &str = "https://w3id.org/security#proof";
 const SEC_PROOF_VALUE: &str = "https://w3id.org/security#proofValue";
 const SEC_DATA_INTEGRITY_PROOF: &str = "https://w3id.org/security#DataIntegrityProof";
@@ -213,12 +228,13 @@ impl SignatureMode {
 }
 
 /// Fixed mapping from verified credentials to the private V3 dataset.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mapping {
-    /// Default-graph union of hashed canonical documents, blank nodes scoped per credential.
-    ScopedCanonicalUnion,
-    /// One named graph per sorted credential and a guest-generated
-    /// `vcq:verifiedIssuers` graph linking graph names to authorized issuers.
+    /// One named graph per sorted credential, a relation-written
+    /// `vcq:verifiedIssuers` graph linking each graph name to the issuer of the
+    /// table entry that authenticated it, and a default graph that is the RDF
+    /// merge of the credential graphs. Blank nodes are scoped per credential.
+    #[default]
     VerifiedIssuerGraphs,
 }
 
@@ -256,7 +272,7 @@ impl Policy {
             evaluation: v3::Policy::default(),
             authorization,
             cryptosuite: Cryptosuite::EddsaRdfc2022,
-            mapping: Mapping::ScopedCanonicalUnion,
+            mapping: Mapping::VerifiedIssuerGraphs,
             signature_mode: SignatureMode::Hidden,
         }
     }
@@ -435,8 +451,9 @@ impl Cryptosuite {
 impl Mapping {
     fn profile(self) -> &'static str {
         match self {
-            Self::VerifiedIssuerGraphs => "verified-issuer-graphs:sorted-credential-index:v1",
-            Self::ScopedCanonicalUnion => "hashed-canonical-default-graph-union:per-credential-blank-scope",
+            Self::VerifiedIssuerGraphs => {
+                "verified-issuer-graphs:sorted-credential-index:default-graph-merge:v2"
+            }
         }
     }
 }
@@ -624,7 +641,7 @@ pub fn dataset_commitment(dataset: &PrivateCredentials, policy: &Policy) -> Resu
     authenticate(dataset, policy, &mut |_| {}).map(|authenticated| authenticated.commitment)
 }
 
-/// Authenticates the credentials and evaluates the V3 query on their mapped union.
+/// Authenticates the credentials and evaluates the V3 query on their input dataset.
 ///
 /// # Errors
 /// Rejects invalid requests, any authentication failure, an unequal
@@ -647,7 +664,7 @@ pub enum Phase {
     Document,
     /// One in-proof Ed25519 verification (hidden mode only).
     Signature,
-    /// Sorting, the dataset commitment and the scoped union.
+    /// Sorting, the dataset commitment and the credential and issuer graphs.
     Mapping,
     /// V3 evaluation of the query over the mapped dataset.
     Query,
@@ -676,14 +693,17 @@ pub fn evaluate_observed(witness: &Witness, observe: &mut dyn FnMut(Phase)) -> R
     };
     // The inner V3 journal's request digest and source commitment are discarded;
     // only this outer journal binds the request and authenticated commitment.
-    let inner = v3::evaluate(&v3::Witness {
-        request: inner_request(request),
-        dataset: v3::PrivateDataset {
-            nquads: authenticated.nquads,
-            named_graphs: authenticated.named_graphs,
-            salt: witness.dataset.salt,
+    let inner = v3::evaluate_merged_default(
+        &v3::Witness {
+            request: inner_request(request),
+            dataset: v3::PrivateDataset {
+                nquads: authenticated.nquads,
+                named_graphs: authenticated.named_graphs,
+                salt: witness.dataset.salt,
+            },
         },
-    })?;
+        VERIFIED_ISSUERS,
+    )?;
     if inner.version != v3::VERSION || inner.provenance != crate::Provenance::HolderDeclaredOnly {
         return Err(Rejected("internal V3 provenance mismatch"));
     }
@@ -826,29 +846,25 @@ fn authenticate(
     hash.update(policy_digest);
     hash.update(dataset.salt);
     hash.update((verified.len() as u32).to_le_bytes());
-    const ISSUERS: &str = "https://w3id.org/sparq/vcq#verifiedIssuers";
-    let mut named_graphs = Vec::new();
-    if policy.mapping == Mapping::VerifiedIssuerGraphs {
-        named_graphs.push(ISSUERS.to_owned());
-    }
+    // Only the relation writes the issuer graph, after the checks above; a
+    // credential that uses the reserved predicate has been refused. The default
+    // graph is not written here: V3 builds it as the merge of the credential graphs.
+    let Mapping::VerifiedIssuerGraphs = policy.mapping;
+    let mut named_graphs = vec![VERIFIED_ISSUERS.to_owned()];
     let mut nquads = String::new();
     let mut signed_messages = Vec::new();
     for (scope, credential) in verified.iter().enumerate() {
         hash.update(credential.document_hash);
         hash.update(credential.config_hash);
-        let graph = if policy.mapping == Mapping::VerifiedIssuerGraphs {
-            let issuer = &lookup(&table, &credential.method)?.0.issuer;
-            let name = format!("urn:sparq:vcq:credential:{scope}");
-            writeln!(
-                nquads,
-                "<{name}> <{VERIFIED_ISSUER}> <{issuer}> <{ISSUERS}> ."
-            )
-            .map_err(|_| Rejected("issuer mapping serialization"))?;
-            named_graphs.push(name.clone());
-            format!(" <{name}>")
-        } else {
-            String::new()
-        };
+        let issuer = &lookup(&table, &credential.method)?.0.issuer;
+        let name = format!("urn:sparq:vcq:credential:{scope}");
+        writeln!(
+            nquads,
+            "<{name}> <{VERIFIED_ISSUER}> <{issuer}> <{VERIFIED_ISSUERS}> ."
+        )
+        .map_err(|_| Rejected("issuer mapping serialization"))?;
+        let graph = format!(" <{name}>");
+        named_graphs.push(name);
         map_scoped(&mut nquads, scope, &credential.quads, &graph)?;
         if policy.signature_mode == SignatureMode::Revealed {
             signed_messages.push(SignedMessage {
