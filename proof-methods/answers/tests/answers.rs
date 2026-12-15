@@ -24,7 +24,7 @@ fn compare(query: &str, wallet: &Wallet, keys: &[IssuerKey], circuit: Option<&Ci
         match method.declaration().profile {
             QueryProfile::PositiveDisclosed if query == Q1 => {
                 let reason = if method.declaration().iri == sparq_zkrdf::iri() {
-                    Rejection::ZkRdf(sparq_zkrdf::Error::FalseAsk)
+                    Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable)
                 } else {
                     Rejection::RequiresCompleteDataset
                 };
@@ -65,6 +65,23 @@ fn lender_and_positive_query() {
     );
     for q in [Q1, POSITIVE] {
         compare(q, &wallet, &keys, None);
+    }
+}
+
+#[test]
+fn circuit_refuses_graph_answers_before_compilation() {
+    let dir = tempfile::tempdir().unwrap();
+    let compiler = sparq_zk_query::method::Compiler::new(dir.path(), dir.path()).unwrap();
+    let query = "CONSTRUCT { ?s <urn:p> ?o } WHERE { ?s <urn:p> ?o }";
+    for mode in [SignatureMode::Hidden, SignatureMode::Revealed] {
+        assert!(matches!(
+            Circuit::prepare(&compiler, query, BOUNDS, mode),
+            Err(Rejection::UnsupportedQuery)
+        ));
+        assert!(matches!(
+            Circuit::prepare_ecdsa(&compiler, query, BOUNDS, mode, BYTES),
+            Err(Rejection::UnsupportedQuery)
+        ));
     }
 }
 
@@ -1300,18 +1317,8 @@ fn selective_filters_require_a_binding_in_every_union_branch() {
 
 fn bbs_member(issuer: &str, method: &str) -> (sd::BaseCredential, IssuerKey) {
     let signing = sparq_zkrdf::bbs::SecretKey::generate();
-    let doc = format!(
-        "<{method}:credential> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
-         <{method}:credential> <https://www.w3.org/2018/credentials#issuer> <{issuer}> .
-         _:member <urn:role> <urn:editor> .
-         _:member <urn:team> <urn:blue> ."
-    );
-    let triples = oxttl::NTriplesParser::new()
-        .for_slice(doc.as_bytes())
-        .collect::<Result<Vec<_>, _>>()
-        .unwrap();
     (
-        sd::issue_bbs(&triples, method, None, &signing).unwrap(),
+        bbs_credential(issuer, method, &signing, "editor"),
         IssuerKey {
             issuer: issuer.into(),
             verification_method: method.into(),
@@ -1320,25 +1327,243 @@ fn bbs_member(issuer: &str, method: &str) -> (sd::BaseCredential, IssuerKey) {
     )
 }
 
+fn bbs_credential(
+    issuer: &str,
+    method: &str,
+    signing: &sparq_zkrdf::bbs::SecretKey,
+    role: &str,
+) -> sd::BaseCredential {
+    let doc = format!(
+        "<{method}:credential> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
+         <{method}:credential> <https://www.w3.org/2018/credentials#issuer> <{issuer}> .
+         _:member <urn:role> <urn:{role}> .
+         _:member <urn:team> <urn:blue> ."
+    );
+    let triples = oxttl::NTriplesParser::new()
+        .for_slice(doc.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    sd::issue_bbs(&triples, method, None, signing).unwrap()
+}
+
+#[test]
+fn bbs_holder_presents_one_credential_per_issuer_that_answers() {
+    let method = &SelectiveDisclosureBbs;
+    let (editor, key) = bbs_member("urn:issuer", "urn:key:1");
+    let signing = sparq_zkrdf::bbs::SecretKey::generate();
+    let admin = bbs_credential("urn:issuer", "urn:key:2", &signing, "admin");
+    let keys = [
+        key,
+        IssuerKey {
+            issuer: "urn:issuer".into(),
+            verification_method: "urn:key:2".into(),
+            key: Key::Bbs2023(signing.public_key()),
+        },
+    ];
+    let wallet = Wallet {
+        bbs: vec![editor, admin],
+        ..Wallet::default()
+    };
+    // The holder's order puts one of the two first. Each query is answered
+    // only by one of them, so one of the two needs the second choice.
+    for role in ["editor", "admin"] {
+        let req = request(
+            &format!("ASK {{ ?x <urn:role> <urn:{role}> }}"),
+            &keys,
+            &[method],
+        );
+        let p = prove(method, &req, &wallet, &options()).unwrap();
+        assert_eq!(p.result, Answer::Ask(true));
+        assert_eq!(
+            verify(method, &req, &p.encode(), &verifier(&Store::default())),
+            Ok(p)
+        );
+    }
+    // Neither credential answers alone, and a false ASK is refused as for one credential.
+    for query in [
+        "ASK { ?x <urn:role> <urn:owner> }",
+        "ASK { ?x <urn:role> <urn:editor> . ?y <urn:role> <urn:admin> }",
+    ] {
+        let req = request(query, &keys, &[method]);
+        assert_eq!(
+            prove(method, &req, &wallet, &options()),
+            Err(Rejection::RequiresCompleteDataset),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn bbs_holder_presents_the_same_credential_in_either_wallet_order() {
+    let method = &SelectiveDisclosureBbs;
+    let signing = [1, 2].map(|_| sparq_zkrdf::bbs::SecretKey::generate());
+    let keys = [1, 2].map(|i| IssuerKey {
+        issuer: "urn:issuer".into(),
+        verification_method: format!("urn:key:{i}"),
+        key: Key::Bbs2023(signing[i - 1].public_key()),
+    });
+    let member = |i: usize| {
+        bbs_credential(
+            "urn:issuer",
+            &format!("urn:key:{i}"),
+            &signing[i - 1],
+            "editor",
+        )
+    };
+    let req = request("ASK { ?x <urn:role> <urn:editor> }", &keys, &[method]);
+    // Both answer. Report whether the presented credential is the first.
+    let presents_first = |bbs| {
+        let wallet = Wallet {
+            bbs,
+            ..Wallet::default()
+        };
+        let p = prove(method, &req, &wallet, &options()).unwrap();
+        assert_eq!(p.result, Answer::Ask(true));
+        let proof = String::from_utf8(proof_bytes(&p)).unwrap();
+        assert_ne!(proof.contains("urn:key:1"), proof.contains("urn:key:2"));
+        proof.contains("urn:key:1")
+    };
+    assert_eq!(
+        presents_first(vec![member(1), member(2)]),
+        presents_first(vec![member(2), member(1)])
+    );
+}
+
+#[test]
+fn bbs_holder_finds_a_later_choice_across_two_issuers() {
+    let method = &SelectiveDisclosureBbs;
+    let mut keys = Vec::new();
+    let mut wallet = Wallet::default();
+    for issuer in ["urn:a", "urn:b"] {
+        let signing = sparq_zkrdf::bbs::SecretKey::generate();
+        let vm = format!("{issuer}:key");
+        for i in 0..2 {
+            let role = format!("{}{i}", &issuer[4..]);
+            wallet
+                .bbs
+                .push(bbs_credential(issuer, &vm, &signing, &role));
+        }
+        keys.push(IssuerKey {
+            issuer: issuer.into(),
+            verification_method: vm,
+            key: Key::Bbs2023(signing.public_key()),
+        });
+    }
+    // Only the pair (a_i, b_j) answers. One of the four pairs is the last
+    // choice in each group.
+    for (i, j) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        let query = format!("ASK {{ ?x <urn:role> <urn:a{i}> . ?y <urn:role> <urn:b{j}> }}");
+        let req = request(&query, &keys, &[method]);
+        let p = prove(method, &req, &wallet, &options()).unwrap();
+        assert_eq!(p.result, Answer::Ask(true), "{query}");
+        assert_eq!(
+            verify(method, &req, &p.encode(), &verifier(&Store::default())),
+            Ok(p)
+        );
+    }
+}
+
+#[test]
+fn bbs_holder_moves_past_a_choice_over_the_size_limit() {
+    let method = &SelectiveDisclosureBbs;
+    let signing = sparq_zkrdf::bbs::SecretKey::generate();
+    let key = IssuerKey {
+        issuer: "urn:issuer".into(),
+        verification_method: "urn:key".into(),
+        key: Key::Bbs2023(signing.public_key()),
+    };
+    let credential = |note: &str| {
+        let doc = format!(
+            "<urn:key:credential> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
+             <urn:key:credential> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .
+             _:member <urn:role> <urn:editor> .
+             _:member <urn:note> \"{note}\" ."
+        );
+        let triples = oxttl::NTriplesParser::new()
+            .for_slice(doc.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        sd::issue_bbs(&triples, "urn:key", None, &signing).unwrap()
+    };
+    let req = request(
+        "ASK { ?x <urn:role> <urn:editor> . ?x <urn:note> ?n }",
+        std::slice::from_ref(&key),
+        &[method],
+    );
+    // The long note exceeds the disclosed document limit. Whichever of the
+    // two comes first in the holder's order, the short one is presented.
+    let long = || credential(&"x".repeat(9_000));
+    let single = Wallet {
+        bbs: vec![long()],
+        ..Wallet::default()
+    };
+    assert_eq!(
+        prove(method, &req, &single, &options()),
+        Err(Rejection::Capacity)
+    );
+    for k in 0..8 {
+        let wallet = Wallet {
+            bbs: vec![long(), credential(&format!("short {k}"))],
+            ..Wallet::default()
+        };
+        let p = prove(method, &req, &wallet, &options()).unwrap();
+        assert_eq!(p.result, Answer::Ask(true));
+    }
+}
+
+#[test]
+fn bbs_holder_bounds_its_choices_per_issuer() {
+    let method = &SelectiveDisclosureBbs;
+    let limit = sparq_zkrdf::MAX_SELECTIONS;
+    let mut keys = Vec::new();
+    let mut wallet = Wallet::default();
+    // Nine and eight credentials from two issuers give 72 choices.
+    for (issuer, count) in [("urn:a", 9), ("urn:b", 8)] {
+        let signing = sparq_zkrdf::bbs::SecretKey::generate();
+        let vm = format!("{issuer}:key");
+        for i in 0..count {
+            let role = format!("role{i}");
+            wallet
+                .bbs
+                .push(bbs_credential(issuer, &vm, &signing, &role));
+        }
+        keys.push(IssuerKey {
+            issuer: issuer.into(),
+            verification_method: vm,
+            key: Key::Bbs2023(signing.public_key()),
+        });
+    }
+    let req = request("ASK { ?x <urn:team> <urn:blue> }", &keys, &[method]);
+    assert_eq!(
+        prove(method, &req, &wallet, &options()),
+        Err(Rejection::SelectionLimit { limit })
+    );
+}
+
 #[test]
 fn bbs_verifier_requires_distinct_issuers_across_disclosed_views() {
     use sha2::{Digest as _, Sha256};
 
     let (base, key) = bbs_member("urn:issuer", "urn:key");
-    let keys = [key];
+    // A second credential of the same issuer, under another key.
+    let (other, other_key) = bbs_member("urn:issuer", "urn:key:2");
+    let keys = [key, other_key];
     let method = &SelectiveDisclosureBbs;
-    for query in [
+    for (query, second) in [
         "PREFIX vcq: <https://w3id.org/sparq/vcq#>
          ASK { GRAPH vcq:verifiedIssuers { ?g1 vcq:verifiedIssuer ?i . ?g2 vcq:verifiedIssuer ?i }
                FILTER(?g1 != ?g2) }",
         "ASK { ?x <urn:role> <urn:editor> . ?y <urn:role> <urn:editor> FILTER(?x != ?y) }",
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|query| [(query, &base), (query, &other)])
+    {
         let req = request(query, &keys, &[method]);
         let digest = req.digest().unwrap();
         let views = [
             base.derive_bbs(&digest, |t| t.predicate.as_str() == "urn:role")
                 .unwrap(),
-            base.derive_bbs(&digest, |_| true).unwrap(),
+            second.derive_bbs(&digest, |_| true).unwrap(),
         ];
         assert_ne!(views[0].document, views[1].document);
         // Commit to the two canonical documents independently of holder admission.
@@ -1395,7 +1620,8 @@ fn bbs_credential_graphs_are_distinct_by_issuer_even_across_keys() {
         );
         let result = prove(method, &req, &wallet, &options());
         if issuer == "urn:a" {
-            assert_eq!(result, Err(Rejection::Credential));
+            // The holder presents one of the two, over which the ASK is false.
+            assert_eq!(result, Err(Rejection::RequiresCompleteDataset));
         } else {
             let p = result.unwrap();
             assert_eq!(p.result, Answer::Ask(true));

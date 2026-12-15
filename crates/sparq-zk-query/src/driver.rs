@@ -8,7 +8,7 @@ use crate::{
     credential::{Credential, SuiteEncoder},
     interp::{self, EncodeTerm},
     lower::lower,
-    plan::{EnvelopeFeatures, Plan},
+    plan::{CommitmentHash, EnvelopeFeatures, Plan},
     request::{self, IssuerPolicy, Request},
     statement::{public_input_bytes, Layout, Statement},
     witness, Error,
@@ -117,6 +117,7 @@ pub struct Compiler {
     backend: Option<Arc<dyn NativeBackend>>,
     crs_path: Option<PathBuf>,
     bucket_policy: BucketPolicy,
+    commitment_hash: CommitmentHash,
     capacity_diagnostic: Option<CapacityDiagnostic>,
     cache: Mutex<BTreeMap<CacheKey, Arc<Compiled>>>,
 }
@@ -135,6 +136,7 @@ impl Compiler {
             zk: zk.into().canonicalize().map_err(infrastructure)?,
             crs_path: None,
             bucket_policy: BucketPolicy::catalogue()?.clone(),
+            commitment_hash: CommitmentHash::default(),
             capacity_diagnostic: None,
             cache: Mutex::new(BTreeMap::new()),
         })
@@ -159,6 +161,13 @@ impl Compiler {
     /// Replace the catalogue defaults with the holder's locally configured allow-list.
     pub fn with_bucket_policy(mut self, policy: BucketPolicy) -> Self {
         self.bucket_policy = policy;
+        self
+    }
+
+    /// Prepare plans with this dataset commitment hash. Proving and verification
+    /// take it from the request, whose descriptor names the prepared plan.
+    pub fn with_commitment_hash(mut self, hash: CommitmentHash) -> Self {
+        self.commitment_hash = hash;
         self
     }
 
@@ -231,9 +240,11 @@ impl Compiler {
             features,
             quad_bounds,
             table_rows,
+            self.commitment_hash,
         )?)
     }
     fn prepare_plan(&self, plan: Plan) -> Result<Prepared, Error> {
+        let plan = plan.with_commitment_hash(self.commitment_hash);
         let compiled = self.compiled(&plan)?;
         Ok(Prepared {
             descriptor: request::descriptor(&plan, &compiled.key)?,
@@ -245,6 +256,11 @@ impl Compiler {
     fn compiled(&self, plan: &Plan) -> Result<Arc<Compiled>, Error> {
         if self.backend.is_some() && plan.opening_profile().ecdsa_bounds().is_some() {
             return Err(Error::Unsupported("ecdsa-rdfc-2019 requires Noir".into()));
+        }
+        if self.backend.is_none() && plan.commitment_hash() != CommitmentHash::Sha256 {
+            return Err(Error::Unsupported(
+                "Poseidon2 commitment requires direct ACIR".into(),
+            ));
         }
         let files = if self.backend.is_some() {
             BTreeMap::new()
@@ -380,7 +396,7 @@ impl Compiler {
                 cells: &cells,
                 issuers: &issuers,
                 vocabulary: &vocabulary,
-                input_commitment: crate::credential::commit_messages(&messages, salt),
+                input_commitment: plan.commitment_hash().commit(&messages, salt)?,
                 revealed_signatures,
             },
             |trace, public, revealed, work| {
@@ -494,12 +510,13 @@ impl Compiler {
         } = data;
         let encoder = &SuiteEncoder;
         let dataset = crate::credential::assemble_dataset(cells, issuers, request.digest())?;
-        let trace = interp::evaluate_for_holder(plan, &dataset, encoder, |reason| {
+        let mut trace = interp::evaluate_for_holder(plan, &dataset, encoder, |reason| {
             if let Some(diagnostic) = &self.capacity_diagnostic {
                 diagnostic(reason);
             }
         })?;
-        let result = Answer::release(&trace.result, plan, vocabulary, encoder)?;
+        let result = trace.release(plan, vocabulary, encoder)?;
+        check_result_bound(request, &result)?;
         agreement(request, input_commitment)?;
         let mut presentation = Presentation {
             request_digest: request.digest(),
@@ -707,16 +724,23 @@ fn agreement(request: &Request, commitment: [u8; 32]) -> Result<(), Error> {
     }
     Ok(())
 }
+fn check_result_bound(request: &Request, result: &Answer) -> Result<(), Error> {
+    let count = match result {
+        Answer::Select { rows, .. } => rows.len(),
+        Answer::Construct { ntriples } => ntriples.lines().count(),
+        Answer::Ask(_) => 0,
+    };
+    if count > request.stored().requirements().resources().released_rows() as usize {
+        return Err(Error::Capacity("released result".into()));
+    }
+    Ok(())
+}
 fn resource_bounds<S>(request: &Request, presentation: &Presentation<S>) -> Result<(), Error>
 where
     for<'a> serde_json::Value: From<&'a S>,
 {
     let bounds = request.stored().requirements().resources();
-    if let Answer::Select { rows, .. } = &presentation.result {
-        if rows.len() > bounds.released_rows() as usize {
-            return Err(Error::Capacity("released result".into()));
-        }
-    }
+    check_result_bound(request, &presentation.result)?;
     if presentation
         .encoded()?
         .len()

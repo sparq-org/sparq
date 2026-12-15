@@ -25,7 +25,7 @@ and recovers Appendix A signing bytes from the same credential used by full
 disclosure and the guest. Revealed mode exposes unsalted hashes.
 Q1 asks whether **any** payment was returned. It yields false for June–August 2026.
 The bank asserts completeness separately. The numeric ASK yields true and SELECT returns the amount.
-The zkRDF row refuses Q1 with `ZkRdf(FalseAsk)` because a disclosed view cannot
+The zkRDF row refuses Q1 with `ZkRdf(ResultNotProvable)` because a disclosed view cannot
 establish absence. It accepts the positive ASK with the amount hidden.
 
 Each query has one request. The matrix crosses every method IRI with every
@@ -49,6 +49,21 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 | `selective-disclosure:v1` | `SelectiveDisclosure`, `SelectiveDisclosureBbs` | `ecdsa-sd-2023`, `bbs-2023` (baseline) | Disclosed, authenticated subset |
 | `zkrdf:v1` | `ZkRdf` | `zkrdf-bbs-sha256-v1` only | Disclosed, BBS view with hidden terms and range proofs |
 | `development-replay:v5` | `ZkVm::development` | Same as the V5 receipt method | Disclosed, native replay with the entire witness, no receipt |
+| `disclosed-reevaluation:v1` | `DisclosedReevaluation` | `eddsa-rdfc-2022` | Disclosed, complete credentials and salt, re-evaluated by the verifier |
+| `tee-attestation:v1` | `TeeAttestation::nitro`, `TeeAttestation::confidential_space` | `eddsa-rdfc-2022` | Hidden, enclave journal and attestation, default graph only |
+
+`DisclosedReevaluation` and `TeeAttestation` run the V5 relation over a model
+request whose nonce is the request digest, as `ZkVm` does. For TEE attestation
+that digest is also the attestation nonce: the Nitro document's `nonce`, or the
+second `eat_nonce` of a Confidential Space token. Evidence for one request
+therefore fails under any other audience, window, query or challenge, and
+`verify` accepts each challenge once. The prover needs an `Enclave` (see
+`with_enclave`); the verifier needs only the platform policy. The entry's
+`verificationKey` is the accepted PCR0, or the accepted image digests on
+Confidential Space. Disclosed credentials answer any request, so for that
+method single use rests on the challenge alone. The lower-level `verify`
+functions of `sparq-vcq-tee` and `sparq-vcq-disclosed` take the model request
+and consume nothing; they are building blocks, not entry points.
 
 For ML-DSA-44, use `sign_mldsa44`, `Wallet::mldsa44` and the issuer's
 `Key::MlDsa44`. Choose `VmSuite::Mldsa44Rdfc2024` for the authenticated guest.
@@ -100,6 +115,9 @@ The profile takes issuer keys directly. It supports bearer credentials and
 rejects additional required checks. ASK and unordered SELECT use a restricted
 SPARQL fragment with basic patterns, joins, unions and comparisons. SELECT cells
 are RDF term strings or null. Backend admission and capacity limits also apply.
+The shared answer format has no graph variant. Both `Circuit::prepare` and
+`Circuit::prepare_ecdsa` return `Rejection::UnsupportedQuery` for CONSTRUCT
+before compiling a key.
 
 ### Full and selective disclosure
 
@@ -135,6 +153,14 @@ non-mandatory statement. The proof configuration and mandatory statements
 supply the signed header. The presentation header binds the request digest.
 The holder and verifier allow at most one BBS credential per authorized
 issuer IRI in each presentation, even when the issuer has several keys.
+The holder presents one credential for each issuer IRI in `Wallet::bbs`,
+used or not, and each counts toward the limit of four. It cannot drop unused
+ones cheaply, since a general SPARQL answer over the disclosed graphs does not
+record which credentials it used. From several of one issuer, the holder
+tries the choices first by issuer IRI, then by the hash of the canonical base
+document. A SELECT takes the first choice. An ASK takes the first under which
+it holds, and a failing choice moves to the next. Beyond
+`sparq_zkrdf::MAX_SELECTIONS` choices it returns `Rejection::SelectionLimit`.
 Variable GRAPH names can identify the resulting credential graphs.
 The anonymous holder-binding and pseudonym extensions are outside this profile.
 

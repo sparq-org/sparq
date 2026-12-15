@@ -154,6 +154,40 @@ audited. Its canonical plan and opening profile are reconstructed from the
 verifier's stored request. Credential-slot, quad and table limits select compiled
 capacities; overflow refuses independently of final result limits.
 
+### CONSTRUCT graphs
+
+Native Noir accepts `QueryForm::Construct` with `ResultContract::GraphRdfc10`.
+Approve the prepared plan with `BucketPolicy::allow_plan` and supply it to
+`Compiler::with_bucket_policy`. The Node catalogue and the direct ACIR backend
+do not provide graph proofs. The existing WHERE operator limits apply.
+
+`Plan::result_schema()` describes the projected WHERE bag. The canonical plan
+binds ordered template slots by column, public parameter or first occurrence
+of a template blank. The stored query and reconstructed parameters bind
+constant values. With per-table bounds the final projection bucket replaces
+the global row ceiling for this check. Its product with the template length
+must fit 64 pairs, or lowering returns `Error::Capacity("CONSTRUCT row-template pairs")`.
+Each valid pair produces a triple. An unbound term, literal subject or non-IRI
+predicate skips that pair. Repeated solutions retain distinct template blanks.
+The proof checks set equality with the strictly ordered three-column result.
+The request's released-row limit counts distinct triples.
+
+`Trace::release` returns `Answer::Construct { ntriples }` and updates
+`ResultValue::Construct` and the private blank labels for witness generation.
+Each fresh blank uses the canonical solution occurrence and template blank
+index. Scoped input blanks retain their identity. The circuit checks a
+bijection to the graph labels, including across subject and object positions.
+The host canonicalizes the default graph with RDFC-1.0 Appendix A and SHA-256,
+as in the zkVM method. Both methods escape U+FFFE and U+FFFF in literal values
+when hashing blank nodes and serializing triples. The presentation carries only
+`resultGraph` for the answer.
+`Answer::encode_for_plan` requires byte-identical canonical N-Triples, maps
+`_:c14nN` to the positive label `N + 1` and sorts triples by encoded term
+identity for the public table. Canonicalization exceeding its work or byte
+budget returns a capacity error.
+
+### Operator tables
+
 Generated core SCAN calls take private `target[D]` and `source[R]` arrays after
 the output table. The witness renderers index the physical credential slots,
 including padding. Canonical-envelope SCAN preserves the reserved issuer slots
@@ -749,6 +783,18 @@ holder bucket policy, authenticated request and verification steps described abo
 Generate the verification key with this compiler and bind it to the request.
 A Noir key and a direct key for the same plan are different. Backend selection
 is a local decision made before accepting a presentation.
+
+The direct compiler also offers a Poseidon2 dataset commitment. The verifier prepares
+with `compiler.with_commitment_hash(plan::CommitmentHash::Poseidon2)`, which changes the
+plan hash and key. `Request` then finds the configuration from the stored descriptor
+(SHA-256 first), records `commitmentHash` in the request parameters and reports it with
+`Request::commitment_hash`. Holders approve the new plan hash in their bucket policy. The
+commitment is `P(POSEIDON2_DATASET_DOMAIN, salt, m_0, ..., m_(n-1))`: the suite's Poseidon2
+hash, the salt read big-endian and reduced into the field, and the canonical message words,
+written as 32 big-endian bytes. Compute it with
+`credential::dataset_commitment_with(&credentials, salt, hash)`. Issuer signatures and
+the cells are unchanged. The Noir compiler and `ecdsa-rdfc-2019` refuse this choice with
+`Unsupported`. SHA-256 stays the default, with unchanged plan hashes, keys and statements.
 
 `sparq_zk_query::driver::Compiler::native` accepts a trusted `NativeBackend`.
 Its compile step receives only the plan. Its prover receives `BackendWitness`

@@ -19,7 +19,10 @@ cargo run --locked --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers 
 See [the lender fixture](../../proof-methods/answers/examples/answers/scenario.rs)
 for issuer setup, synthetic data, a query-specific circuit key, and a test store.
 The example accepts positional paths to the CRS directory, local receipt helper
-and approved guest pin in that order. See the crate README for the toolchains.
+and approved guest pin in that order. Check the [demo pin](../../zk/sparql-evaluator/fixtures/answers-authrdf-pin.json)
+against the approved V5 export after changes to the shared graph encoder,
+including Appendix A escaping. Earlier receipts remain tied to their original
+images. See the crate README for the toolchains.
 
 ## Use the common verifier
 
@@ -68,6 +71,17 @@ evidence hooks on the trait alone do not implement the protocol checks.
 - `FullDisclosure` and `ZkVm::new` read `Wallet::ed25519`. Use `sign_ed25519` on
   RDF triples with a `sparq_vc::SigningKey`. Only the default graph is available
   to the guest. `ZkVm::development()` discloses the full witness for native replay.
+- `DisclosedReevaluation` (`disclosed-reevaluation:v1`) and `TeeAttestation`
+  (`tee-attestation:v1`) read `Wallet::ed25519` and bind the request digest as
+  the V5 nonce. Build the TEE verifier with `TeeAttestation::nitro(root, pcr0,
+  max_age_ms)` or `TeeAttestation::confidential_space(policy)`; both return
+  `Err(Rejection::InvalidRequest)` for a `maxAge` outside `MAX_AGE_RANGE_MS`
+  (1 to 600000 ms). The prover also
+  needs `.with_enclave(Box::new(enclave))`, an `Enclave` that runs one
+  `EnclaveRequest` and returns its `EnclaveResponse`. Without one, `prove`
+  returns `Rejection::BackendUnavailable`. Do not call `sparq_vcq_tee::verify`
+  or `sparq_vcq_disclosed::verify` as the entry point: they check no audience,
+  window or challenge.
 - For the draft `mldsa44-rdfc-2024`, issue with
   `sign_mldsa44(&triples, method, &key)?` using a `sparq_vc::MlDsa44SigningKey`.
   Store the split credential in `Wallet::mldsa44`. Authorize its issuer and
@@ -86,6 +100,8 @@ evidence hooks on the trait alone do not implement the protocol checks.
   `Key::Ed25519Merkle` and `Wallet::merkle`. Issue with
   `sparq_proved_evaluator_model::merkle_suite::issue` and a fresh tree salt.
 - `Circuit::prepare` takes a compiler, query, bounds and hidden or revealed mode.
+  Use SELECT or ASK. This adapter returns `Rejection::UnsupportedQuery` for
+  CONSTRUCT before compiling a key.
   Put Poseidon2 Merkle credentials in `Wallet::circuit`. For the research-grade,
   externally unaudited P-256 opening, use `Circuit::prepare_ecdsa` with the same
   arguments plus `EcdsaBounds`. Use the same `Wallet::ecdsa` credentials and
@@ -109,7 +125,14 @@ evidence hooks on the trait alone do not implement the protocol checks.
   `sd::Bbs2023 { presentation_header: &digest }` and the independently
   authorized compressed G2 key. Obtain the digest from the stored request.
   Present at most one BBS credential per authorized issuer IRI, even across
-  different keys. Both selective suites allow variable GRAPH names.
+  different keys. The holder presents one for each issuer IRI in
+  `Wallet::bbs`, used or not, and each counts toward four: the SPARQL answer
+  does not record which credentials it used. From several of one issuer, it
+  tries the choices first by issuer IRI, then by the hash of the canonical base
+  document. A SELECT takes the first choice. An ASK takes the first under which
+  it holds, and a failing choice moves to the next. Beyond
+  `sparq_zkrdf::MAX_SELECTIONS` choices it returns `Rejection::SelectionLimit`.
+  Both selective suites allow variable GRAPH names.
 - Full and selective disclosure accept one to four credentials. Both selective
   adapters use bounded RDFC-1.0 for documents and proof configurations.
 - Both adapters compute the proof map using Appendix A identifiers for the
@@ -124,7 +147,12 @@ evidence hooks on the trait alone do not implement the protocol checks.
   offer `ZkRdf.declaration()` and allow `Mode::Disclosed`. Use the same
   `exchange` function with `&ZkRdf`. The adapter passes the request digest as
   the inner challenge. Use distinct keys. Present one to four contributing
-  credentials, at most one per issuer IRI. Each contributing view must show the
+  credentials, at most one per issuer IRI. Unused wallet entries do not count.
+  When contributing credentials share an issuer IRI, the holder tries the
+  choices first by issuer IRI, then by the hash of the signed N-Triples, and
+  presents the first that proves. More than 64 choices give
+  `Rejection::SelectionLimit`; no proving choice gives
+  `Rejection::ZkRdf(ResultNotProvable)`. Each contributing view must show the
   credential type and the authorized issuer IRI on one root. The commitment
   covers only the selected view, including hidden-term placeholders.
   Leave `Options::salt` unset.
@@ -135,8 +163,9 @@ information and statements matching any triple pattern before joins and filters.
 In a selective FILTER, use only variables bound in every input solution.
 For a UNION, both branches must bind each variable used by an outer FILTER.
 A false ASK yields `Rejection::RequiresCompleteDataset` for selective disclosure
-and `Rejection::ZkRdf(sparq_zkrdf::Error::FalseAsk)` for zkRDF. Treat each
-refusal as a failure to establish the answer.
+and `Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable)` for zkRDF, the
+specification's `RESULT_NOT_PROVABLE_ERROR`. Treat each refusal as a failure
+to establish the answer.
 
 `ZkRdf` accepts one basic graph pattern with optional integer or date bounds.
 The verifier sees the masked statements and tested bounds. The lender demo's

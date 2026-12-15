@@ -206,11 +206,14 @@ stand in for hidden terms, and the proof of an interval in the place of a filter
 This document uses the terms of the main specification (#msec("sec-terminology"),
 #msec("sec-method-conformance")) with their meaning there, among them credential graph,
 credential root, issuer record, authorization set, view, input dataset, contained result,
-proof method entry (shortened to _entry_), request digest, dataset commitment, statement
-and witness, and the prefixes `cred:`, `vcq:`, `rdf:` and `xsd:`.
+proof method entry (shortened to _entry_), request digest, dataset commitment, statement,
+witness and in-proof hash (#msec("sec-in-proof-hash")), and the prefixes `cred:`, `vcq:`,
+`rdf:` and `xsd:`.
 
-/ #dfn[configuration]: The BBS ciphersuite under which the credentials of a method proof
-  are signed, with the values that this method derives from it (@sec-zkrdf-config).
+/ #dfn[configuration]: The pair of a row of the suite table, Table 3, which gives the BBS
+  ciphersuite under which the credentials of a method proof are signed with the values that
+  this method derives from it, and an in-proof hash that @sec-zkrdf-config lists. The entry
+  names both (#rref("ZKRDF-10")).
 / #dfn[ground triple]: An RDF triple #cite("RDF12-CONCEPTS") whose subject is an IRI, whose
   predicate is an IRI and whose object is an IRI or a literal without a base direction. A
   #dfn[ground graph] is a set of ground triples.
@@ -262,8 +265,8 @@ and witness, and the prefixes `cred:`, `vcq:`, `rdf:` and `xsd:`.
   the interval's kind with a value from `lo` to `hi` (@sec-zkrdf-range).
 / #dfn[transcript]: The byte string that one signature proof or one range proof contributes
   to the proof challenge.
-/ #dfn[binding digest]: The SHA-256 digest that ties a method proof to the request digest
-  and to the values of the request that this method reads (@sec-zkrdf-statement).
+/ #dfn[binding digest]: The digest under the in-proof hash that ties a method proof to the
+  request digest and to the values of the request that this method reads (@sec-zkrdf-statement).
 
 == Conformance <sec-zkrdf-conformance>
 
@@ -357,8 +360,8 @@ Items 1 to 17 of #mreq("VCQ-MTH-5") are, in order, rows 1 and 2, 3, 4, 5, 6, 7, 
   [#decl("11")], [Public inputs and binding], [The inputs of Compute Challenge, in its
     order: the transcripts, then the binding digest, the dataset commitment, the result
     constant and the range keys. Table 12.], [@sec-zkrdf-statement],
-  [#decl("12")], [Dataset commitment], [SHA-256 over the serialization of the masked views,
-    without a salt. It covers views and fixes what the verifier receives (Issue 3).],
+  [#decl("12")], [Dataset commitment], [The in-proof hash over the serialization of the
+    masked views, without a salt. It covers views and fixes what the verifier receives (Issue 3).],
     [@sec-zkrdf-commit],
   [#decl("13")], [`proofValue`], [A JSON text with seven members, of at most
     `maxPresentationBytes` bytes], [@sec-zkrdf-proof],
@@ -381,9 +384,10 @@ Table 2: the declaration of the method.
 
 == Configurations <sec-zkrdf-config>
 
-An entry names its configuration in the
-member `suite` of its `parameters` (#rref("ZKRDF-10")), and every credential of a method
-proof is signed under that configuration.
+An entry names its configuration in its `parameters` (#rref("ZKRDF-10")): a row of the
+suite table, Table 3, by the member `suite`, and its effective in-proof hash
+(#mreq("VCQ-HASH-2")) by the member `inProofHash`. Every credential of a method proof is
+signed under the ciphersuite of that row.
 
 #compact[#table(
   columns: (1.1fr, 1.2fr, 1.3fr, 1.7fr, 1.5fr, 0.9fr),
@@ -397,7 +401,7 @@ proof is signed under that configuration.
     [An element of $bb(G)_2$ under the Multikey header `0xeb 0x01` (#rref("ZKRDF-7"))],
 )]
 
-Table 3: the registered configurations.
+Table 3: the suite table, with the registered values of `suite`.
 
 The algorithms of @sec-zkrdf-algorithms read a configuration through the names of
 @sec-zkrdf-notation alone. A configuration supplies:
@@ -409,10 +413,45 @@ The algorithms of @sec-zkrdf-algorithms read a configuration through the names o
 - `hash_to_scalar`, with the length to which it expands, `hash_to_curve_g1` and
   `create_generators`, over its hash;
 - the strings `API` and `HEADER`, the IRI of its issuance profile, which selects the row
-  for a credential, and the domain separation tag of the point `H`.
+  for a credential, and the domain separation tag of the point `H`;
+- the in-proof hash, through the name `iph`.
 
-SHA-256 for the binding digest, for the dataset commitment and inside Compute Challenge,
-and every other encoding, are constants of the method version. A later version of this
+The in-proof hash is one of these two values of the registry of the main specification
+(#msec("sec-in-proof-hash")), with SHA-256 as the default:
+
+/ `urn:sparq:vcq:hash:sha-256`: SHA-256 #cite("FIPS180-4"). The member `inProofHash` holds this
+  identifier or is absent from `parameters`.
+/ `urn:sparq:vcq:hash:poseidon2-bn254`: Poseidon2 over the scalar field of the curve BN254,
+  applied to a byte string as the main specification defines it, with an output of 32
+  bytes. The member `inProofHash` holds this identifier.
+
+#rid("ZKRDF-33")
+The in-proof hash computes two digests, the dataset commitment (`Commit`,
+#rref("ZKRDF-23")) and the binding digest (#rref("ZKRDF-24")), each with the same input
+under either value (#mreq("VCQ-HASH-1")). A prover and a verifier component #strong[MUST]
+compute both with the effective in-proof hash of the entry.
+
+The other hashes are fixed elsewhere. The SHA-256 digest of `public` in Compute Challenge
+is part of the transcript of #rref("ZKRDF-25"), which the method version fixes.
+`hash_to_scalar`, which maps the transcripts and that digest to the proof challenge, the
+Messages (@sec-zkrdf-messages), the generators of #rref("ZKRDF-16") and the point `H`
+belong to the ciphersuite of the row of Table 3 #cite("BBS-SIGNATURES"). The request digest
+$h$ is SHA-256 by #mreq("VCQ-DOC-9"). Poseidon2 over
+BN254 serves a deployment that checks the dataset commitment or the binding digest later
+inside a circuit over BN254, where Poseidon2 is the cheaper hash. A verifier component
+computes both digests natively, which costs little under either value.
+
+The proof binds the in-proof hash through the request digest (#mreq("VCQ-HASH-2")). The
+entry, with the member `inProofHash` or its absence, is part of the request, so the
+request digest $h$ covers it (#msec("sec-alg-digest")). $h$ is a member of the input of the binding digest, and the
+binding digest is the first element of `public` in Compute Challenge, so it enters the
+proof challenge (#rref("ZKRDF-25")). The verifier computes the binding digest and the
+dataset commitment with the effective in-proof hash of the entry, and a method proof
+computed under the other value fails the comparisons of steps 3 and 4 of `Verify`, unless
+it carries a #dfn[cross-hash match] for each of the two digests: byte strings $x$ and $y$ for
+which SHA-256 of $x$ equals Poseidon2-BN254 of $y$ (@sec-zkrdf-binding).
+
+Every other encoding is a constant of the method version. A later version of this
 specification adds a row with a new `suite` value once the following is shown for it,
 each point with an assurance of #mreq("VCQ-MTH-6"). Existing rows, and what a verifier
 checks under them, stay unchanged (#mreq("VCQ-MTH-1")).
@@ -616,8 +655,9 @@ pairwise different keys, a key position fixes the issuer and the verification me
 #rid("ZKRDF-9")
 The `verificationKey` of an entry #strong[MUST] be the empty byte string, whose encoding is
 `u`. #rid("ZKRDF-10")
-The `parameters` of an entry #strong[MUST] be a JSON object with exactly the five members
-of Table 7 and their values.
+The `parameters` of an entry #strong[MUST] be a JSON object with exactly the members of
+Table 7 and their values: the five members other than `inProofHash` always, and
+`inProofHash` optionally, with an identifier of @sec-zkrdf-config.
 
 #table(
   columns: (1fr, 1.6fr, 2.6fr),
@@ -626,7 +666,9 @@ of Table 7 and their values.
   [`mode`], [`"disclosed"`], [The signature mode],
   [`parameters`], [`{}`], [An empty object, reserved],
   [`profile`], [`"positiveDisclosed"`], [A label of the query fragment of Table 4],
-  [`suite`], [A `suite` value of Table 3], [The configuration],
+  [`suite`], [A `suite` value of Table 3], [The ciphersuite of the configuration],
+  [`inProofHash`], [An identifier of @sec-zkrdf-config], [The effective in-proof hash of
+    the configuration, SHA-256 without the member (#mreq("VCQ-HASH-2"))],
 )
 
 Table 7: the members of `parameters`.
@@ -748,6 +790,8 @@ configuration.
 / `H`: The point
   `hash_to_curve_g1("blinding", "SPARQ_ZKRDF_V1_PEDERSEN_BLS12381G1_XMD:SHA-256_SSWU_RO_")`.
 / `sha256(b)`: The SHA-256 digest #cite("FIPS180-4") of a byte string.
+/ `iph(b)`: The 32-byte output of the effective in-proof hash of the entry for a byte
+  string `b` (@sec-zkrdf-config).
 
 A #dfn[commitment] to a scalar `m` with the random scalar `s` is the point
 `BP1 * m + H * s`. Two openings of one commitment to different scalars give the scalar
@@ -904,16 +948,16 @@ A failing step raises `CREDENTIAL_NOT_ADMITTED_ERROR`, as Obtain Credential Grap
 
 This section defines the operations of #msec("sec-operations") and the issuer's algorithm
 of the profile. Every operation of that section takes `request` and `entry`, and the
-names of @sec-zkrdf-notation refer to the configuration that `entry.parameters.suite`
-names. Each such operation names the step of the main specification that calls it, and that step gives the
-error type for a failure. `h` is the request digest of `request`
+names of @sec-zkrdf-notation refer to the configuration that `entry.parameters` names: the
+row of Table 3 of its `suite` and its effective in-proof hash. Each such operation names
+the step of the main specification that calls it, and that step gives the error type for a failure. `h` is the request digest of `request`
 (#msec("sec-alg-digest")), and `query` is its query. Every "require" fails when its
 condition is false.
 
 == Issue Credential <sec-zkrdf-issue>
 
-The issuer runs this algorithm. Inputs: a configuration of Table 3, to which the names
-of @sec-zkrdf-notation refer\; `SK` (the issuer's secret key, a scalar from 1 to
+The issuer runs this algorithm. Inputs: a suite row of Table 3, to which the names of
+@sec-zkrdf-notation refer\; `SK` (the issuer's secret key, a scalar from 1 to
 $r - 1$ that the key generation of #cite("BBS-SIGNATURES") produced); `verificationMethod`
 (the IRI under which the issuer publishes `PK`, which is `BP2 * SK`); `graph` (a set of
 triples). Output: a base form, or a failure.
@@ -933,10 +977,10 @@ Steps 3 and 4 are the signing operation of #cite("BBS-SIGNATURES") for these mes
 == Supports, EstablishKey, ResultKind, DecodeTrustList <sec-zkrdf-supports>
 
 *Supports.* Called from step 2 of #msec("sec-alg-admit"). Output: ok, or a failure, which
-is "on a credential check" where step 2 says so.
+is "on a credential check" where step 3 says so.
 
-+ If `entry.parameters.suite` names no configuration of Table 3, fail
-  (#rref("ZKRDF-30")).
++ If `entry.parameters.suite` names no row of Table 3, fail (#rref("ZKRDF-30")).
++ If the implementation lacks the configuration that `entry.parameters` names, fail.
 + If `request` has `holderBinding`, `statusPolicy`, `validityTime` or `earliestCreated`,
   fail on a credential check.
 + If the issuer policy has another form than listed keys, `signatureMode` lacks
@@ -952,8 +996,7 @@ is "on a credential check" where step 2 says so.
 *EstablishKey.* Called from step 3 of #msec("sec-alg-admit"). Output: ok, or a failure.
 
 + If `entry.verificationKey` is another value than the empty byte string, fail.
-+ If `entry.parameters` and the object of Table 7 for its `suite` value differ as JSON
-  values, fail.
++ If `entry.parameters` fails #rref("ZKRDF-10"), fail.
 + Return ok.
 
 *ResultKind.* Called from #msec("sec-alg-create") and #msec("sec-alg-result"). Inputs:
@@ -1080,13 +1123,13 @@ profile's (#mreq("VCQ-ISS-5")).
 
 + Let `views` be the array of the masked views of $C$ in order, each as Table 9 describes
   it.
-+ Return `sha256(json(views))`.
++ Return `iph(json(views))`.
 
 #rid("ZKRDF-23")
 The dataset commitment #strong[MUST] be the output of this algorithm. It covers the masked
 views in the order of $C$: each key position, every row with its index, and the labels. It
-is a function of the masked views alone, the same for every policy and every signature
-mode, and its salt is absent (#mreq("VCQ-STM-3")).
+is, for a fixed in-proof hash, a function of the masked views alone, the same for every
+policy and every signature mode, and its salt is absent (#mreq("VCQ-STM-3")).
 
 == Binding digest, EncodeResult and proof challenge <sec-zkrdf-statement>
 
@@ -1102,7 +1145,7 @@ mode, and its salt is absent (#mreq("VCQ-STM-3")).
   request's `domain`; `challenge`, an array of the 32 bytes of `h` as integers;
   `max_result_size`, the request's `maxResultSize`; `max_presentation_bytes`, the
   request's `maxPresentationBytes`.
-+ Return `sha256(json([declaration, binding]))`.
++ Return `iph(json([declaration, binding]))`.
 
 #rid("ZKRDF-24")
 A verifier component #strong[MUST] compute the binding digest from the `request` that it
@@ -1330,7 +1373,7 @@ the stored request and the presentation); `methodProof`. Output: ok, or a failur
 + Let `keyTable` be the key table of `statement.policy` (#rref("ZKRDF-8")). Let `b` be the
   Binding Digest of `request`, `entry`, `h` and `keyTable`. Require that
   `v.request_digest` is `b`.
-+ Let `k` be `sha256(json(v.view))`. Require that `v.input_commitment` and
++ Let `k` be `iph(json(v.view))`. Require that `v.input_commitment` and
   `statement.inputCommitment` both equal `k`.
 + For each masked view, in order:
   + Let (`issuer`, `verificationMethod`, `PK`) be the key record at the view's key
@@ -1395,7 +1438,8 @@ This section is non-normative.
   logarithms in $bb(G)_1$ is infeasible. Table 13 states both for each adversary.
 - That SHA-256, inside `hash_to_scalar` and `hash_to_curve_g1`, behaves as a random
   function, on which the use of a hash as the proof challenge rests, and is collision
-  resistant.
+  resistant\; that the in-proof hash of the entry is collision resistant\; and, under
+  Poseidon2-BN254, that a cross-hash match is infeasible to find (@sec-zkrdf-binding).
 - The composition of this document, whose security argument is incomplete (Issues 1
   and 4).
 - Its own verifier component: the checks of @sec-zkrdf-verify and the matching of basic
@@ -1495,19 +1539,24 @@ equations were checked by hand, and no test covers them in the form of this docu
 + Input binding. `Verify` accepts a method proof only when Compute Challenge returns its
   `challenge` for the values that `Verify` recomputed. `frame` prefixes a length, and
   `json` writes each value in one way. Two different inputs with one proof challenge
-  therefore give a collision of `hash_to_scalar` or of SHA-256.
+  therefore give a collision of `hash_to_scalar`, of SHA-256 or of the in-proof hash, or,
+  between entries with different in-proof hashes, a cross-hash match
+  (#msec("sec-in-proof-hash")). Two requests with different $h$ can give equal binding
+  digests and dataset commitments under the two functions, so a cross-hash match is no
+  collision of either. Its infeasibility is a separate assumption (Issue 3).
 + Injective encoding. The input of the binding digest determines the method IRI, the
   mode, the `suite` value, the query, the keys of the key table, the domain, the two
   bounds and $h$. `Verify` admits one value each of `result`, `signatureMode`,
   `revealedRecords` and `resultKind`, and it compares `inputCommitment` with $k$.
 + Collision resistance. Short of a collision of SHA-256, $h$ determines the canonical RDF
-  of the request (#msec("sec-sec-replay")), and with it the entry.
+  of the request (#msec("sec-sec-replay")), and with it the entry and its in-proof hash
+  (@sec-zkrdf-config).
 
 For `policy` the argument is incomplete (Issue 3). Assurance: _assumed_, and this document
 states no probability bound for binding.
 
 #issue(3)[
-  Two parts of binding are open. First, the dataset commitment fixes the masked views,
+  Three parts of binding are open. First, the dataset commitment fixes the masked views,
   which the verifier receives. Sequences of credentials whose serialized masked views
   coincide give one dataset commitment, also when they differ in a hidden term or a withheld
   triple, whereas the main specification defines a dataset commitment as fixing $C$. A
@@ -1517,7 +1566,10 @@ states no probability bound for binding.
   that the canonical RDF of a request determines the IRIs of the issuers and of the
   verification methods as the main specification compares them, which also depends on
   its Issue 3. Members of `binding` for the two IRIs of each key record, or that argument
-  with a probability bound, close this part.
+  with a probability bound, close this part. Third, binding between entries with
+  different in-proof hashes assumes that a cross-hash match is infeasible to find, which no
+  analysis covers. An argument for that assumption, or an input of Compute Challenge that
+  names the effective in-proof hash in a later version, closes this part.
 ]
 
 *Freshness.* `Verify` accepts a method proof any number of times, and the challenge store
@@ -1532,26 +1584,28 @@ forward the bytes, and the method binds no holder key.
 
 == Security by configuration, classical and quantum <sec-zkrdf-table>
 
-Table 13 states, for the registered configuration, whether each property holds against
-the classical and the quantum adversary of the main specification
-(#msec("sec-adversaries")).
+Table 13 states, for each registered configuration (the row of Table 3 with each in-proof
+hash of @sec-zkrdf-config), whether each property holds against the classical and the quantum adversary of the
+main specification (#msec("sec-adversaries")). Only the rows of statement binding and of
+the dataset commitment depend on the in-proof hash.
 
-#table(
-  columns: (3.2fr, 0.8fr, 0.8fr),
+#compact[#table(
+  columns: (3fr, 0.7fr, 0.7fr, 0.7fr, 0.7fr),
   table.header(
-    [Property], table.cell(colspan: 2)[`zkrdf-bbs-sha256-v1`],
-    [], [Classical], [Quantum],
+    [Property], table.cell(colspan: 4)[`zkrdf-bbs-sha256-v1`, in-proof hash],
+    [], table.cell(colspan: 2)[`sha-256`], table.cell(colspan: 2)[`poseidon2-bn254`],
+    [], [Classical], [Quantum], [Classical], [Quantum],
   ),
-  [Issuer authenticity of every filled row (S1)], [A1], [Q],
-  [`true` holds over the views: equal labels and intervals (S3)], [A2], [Q],
-  [Statement binding], [B], [Bq],
-  [The dataset commitment fixes the masked views (S2)], [H], [Hq],
-  [The dataset commitment fixes the hidden terms, or hides the views], [N], [N],
-  [Hiding of the withheld triples and the hidden terms], [Z], [Zq],
-  [Unlinkable presentations], [L], [L],
+  [Issuer authenticity of every filled row (S1)], [A1], [Q], [A1], [Q],
+  [`true` holds over the views: equal labels and intervals (S3)], [A2], [Q], [A2], [Q],
+  [Statement binding], [B], [Bq], [B2], [B2q],
+  [The dataset commitment fixes the masked views (S2)], [H], [Hq], [H2], [H2q],
+  [The dataset commitment fixes the hidden terms, or hides the views], [N], [N], [N], [N],
+  [Hiding of the withheld triples and the hidden terms], [Z], [Zq], [Z], [Zq],
+  [Unlinkable presentations], [L], [L], [L], [L],
   [The party that computed the method proof knew issuer signatures, once it had the
-    request's challenge (@sec-zkrdf-binding)], [A1], [Q],
-)
+    request's challenge (@sec-zkrdf-binding)], [A1], [Q], [A1], [Q],
+)]
 
 Table 13: security properties by configuration and adversary.
 
@@ -1566,14 +1620,26 @@ Table 13: security properties by configuration and adversary.
   public key and opens a commitment to any value. An acceptance recorded before such a
   computer existed keeps its meaning. A presentation verified afterwards, a stored one
   included, establishes nothing about the issuers.
-/ H: Holds if SHA-256 is collision resistant, with a generic search of about $2^128$
-  evaluations. _Assumed_.
+/ H: Holds if SHA-256 #cite("FIPS180-4") is collision resistant, with a generic search of
+  about $2^128$ evaluations. _Assumed_.
 / Hq: As H with a smaller margin. The generic quantum search of #cite("BHT-1997") takes
-  about $2^85$ evaluations, the cost of one attack and no lower bound. _Assumed_.
+  about $2^85$ oracle queries, the cost of one attack and no lower bound. _Assumed_.
 / B: Holds on the argument of @sec-zkrdf-binding if SHA-256 and `hash_to_scalar` are
-  collision resistant, except for the open part of `policy`. _Assumed_ (Issue 3).
+  collision resistant and a cross-hash match is infeasible to find, except for the open
+  part of `policy`. _Assumed_ (Issue 3).
 / Bq: As B with the margin of Hq. _Assumed_. Under Q, acceptance establishes nothing about
   the credentials.
+/ H2: Holds if Poseidon2 over BN254, applied to byte strings as the main specification
+  defines it, is collision resistant. Its output is one field element of about 254 bits,
+  so a generic search takes about $2^127$ evaluations, and the algebraic cryptanalysis of
+  Poseidon2 #cite("POSEIDON2") is younger than that of SHA-256. _Assumed_.
+/ H2q: As H2 with a smaller margin. The generic quantum search of #cite("BHT-1997") takes
+  about $2^84$ oracle queries, the cost of one attack and no lower bound. _Assumed_.
+/ B2: As B, with Poseidon2 over BN254 in the place of SHA-256 for the binding digest and
+  the dataset commitment, and SHA-256 inside Compute Challenge and for $h$, and if a
+  cross-hash match is infeasible to find (@sec-zkrdf-binding). _Assumed_ (Issue 3).
+/ B2q: As B2 with the margins of Hq and H2q. _Assumed_. Under Q, acceptance establishes
+  nothing about the credentials.
 / N: Does not hold, by the construction of `Commit`: an unsalted digest of values that
   the verifier receives (Issue 3).
 / Z: Expected to hold. _Assumed_ (Issue 4). Published simulators exist for the proof of
@@ -1622,10 +1688,15 @@ signature proof names its key by position, and the key table gives that position
 issuer and the verification method IRI under which the request lists the key
 (#rref("ZKRDF-28")). No signature covers that IRI.
 
-A verifier withdraws a configuration by leaving its `suite` value out of its requests
-(#msec("sec-sec-agility")). Another curve or hash is a new row of Table 3, and a credential
-moves to it through a new signature. The properties with the code Q in Table 13 take a
-signature scheme with proofs of this kind that is designed for the quantum adversary, and
+A verifier withdraws a ciphersuite, with every configuration over it, by leaving its
+`suite` value out of its requests (#msec("sec-sec-agility")), and a single configuration
+by leaving out the entries that pair that `suite` value with its in-proof hash. Another
+curve or ciphersuite hash is a new row of Table 3, and a credential moves to it through a
+new signature. The in-proof hash changes no signature: a verifier chooses it for each
+entry, and a later version of this document admits a
+further value of the registry of the main specification by adding it to
+@sec-zkrdf-config with its columns of Table 13. The properties with the code Q in Table 13
+take a signature scheme with proofs of this kind that is designed for the quantum adversary, and
 none is registered.
 
 #issue(5)[
@@ -1738,7 +1809,8 @@ This section is non-normative. It describes the sparq repository at commit `93c6
 implementations (#msec("sec-method-specs")). The prototype has two entry points, and both
 use local forms of the request and the presentation. The crate computes the messages, the
 signature parameters, the proofs, the proof challenge and the dataset commitment as this
-document does, and the adapter offers the entry of @sec-zkrdf-entry.
+document does, and the adapter offers the entry of @sec-zkrdf-entry. The code implements
+only the SHA-256 value of the in-proof hash.
 
 #table(
   columns: (1.3fr, 3.6fr),
@@ -1799,6 +1871,7 @@ to the first draft and are retired.
   [ZKRDF-30], [Registered configurations], [V], [@sec-zkrdf-config],
   [ZKRDF-31], [Refused cases], [P], [@sec-zkrdf-intervals],
   [ZKRDF-32], [One view per issuer], [P, V], [@sec-zkrdf-dataset],
+  [ZKRDF-33], [The in-proof hash of the entry], [P, V], [@sec-zkrdf-config],
 )
 
 Table 15: the requirements of this specification.
@@ -1860,6 +1933,9 @@ This section is non-normative.
   ("CDS94", [Cramer, R.; Damgård, I.; Schoenmakers, B. #emph[Proofs of partial knowledge and
     simplified design of witness hiding protocols]. CRYPTO 1994, LNCS 839, Springer.
     https://doi.org/10.1007/3-540-48658-5_19.]),
+  ("POSEIDON2", [Grassi, L.; Khovratovich, D.; Schofnegger, M. #emph[Poseidon2: A Faster
+    Version of the Poseidon Hash Function]. AFRICACRYPT 2023.
+    https://doi.org/10.1007/978-3-031-37679-5_8.]),
   ("SHOR-1997", [Shor, P. W. #emph[Polynomial-Time Algorithms for Prime Factorization and
     Discrete Logarithms on a Quantum Computer]. SIAM Journal on Computing 26(5), 1997.
     https://doi.org/10.1137/S0097539795293172.]),

@@ -1,7 +1,7 @@
 use oxrdf::{Literal, NamedNode, Term};
 use sparq_zkrdf::{
     bbs::SecretKey, declaration, iri, issue, prove, verify, Answer, Error, IssuerKey, Presentation,
-    QueryRequest, ResultKind,
+    QueryRequest, ResultKind, MAX_SELECTIONS,
 };
 
 const JOIN: &str = "ASK WHERE {
@@ -139,7 +139,7 @@ fn range_limits_are_inclusive_after_strict_comparison_conversion() {
     for x in [17, 65] {
         assert_eq!(
             prove(&req, &[org.clone(), issue(&a, &record(x)).unwrap()]).unwrap_err(),
-            Error::FalseAsk
+            Error::ResultNotProvable
         );
     }
     let p = prove(&req, &[org, issue(&a, &record(64)).unwrap()]).unwrap();
@@ -156,10 +156,146 @@ fn issuer_identity_is_independent_of_the_verification_method() {
     let second = issue(&b, &document(0, "<urn:b> <urn:role> <urn:editor> .")).unwrap();
     let p = prove(&req, std::slice::from_ref(&first)).unwrap();
     assert_eq!(verify(&req, &p), Ok(ResultKind::Contained));
-    assert_eq!(
-        prove(&req, &[first, second]).unwrap_err(),
-        Error::UntrustedIssuer
+    // Both answer the query. The holder presents one of them.
+    for wallet in [[first.clone(), second.clone()], [second, first]] {
+        let p = prove(&req, &wallet).unwrap();
+        assert_eq!(p.view.len(), 1);
+        assert_eq!(verify(&req, &p), Ok(ResultKind::Contained));
+    }
+}
+
+#[test]
+fn holder_chooses_one_credential_per_issuer() {
+    let a = SecretKey::generate();
+    let b = SecretKey::generate();
+    let mut req = request("ASK { ?s <urn:role> <urn:editor> }", &[&a, &b]);
+    req.trusted_issuers[1].issuer = "urn:issuer:0".into();
+    let data = [
+        issue(&a, &document(0, "<urn:a> <urn:role> <urn:editor> .")).unwrap(),
+        issue(&b, &document(0, "<urn:b> <urn:role> <urn:editor> .")).unwrap(),
+        issue(&a, &document(0, "<urn:c> <urn:role> <urn:author> .")).unwrap(),
+    ];
+    // Whichever credential comes first in the holder's order, each one that
+    // alone answers the query is found.
+    for subject in ["urn:a", "urn:b"] {
+        req.query = format!("ASK {{ <{subject}> <urn:role> <urn:editor> }}");
+        let p = prove(&req, &data).unwrap();
+        assert_eq!(p.view.len(), 1);
+        assert_eq!(p.result, Answer::Ask(true));
+        assert_eq!(verify(&req, &p), Ok(ResultKind::Contained));
+    }
+    // No single credential of the issuer answers these.
+    for query in [
+        "ASK { <urn:a> <urn:role> <urn:editor> . <urn:b> <urn:role> <urn:editor> }",
+        "ASK { ?s <urn:role> <urn:owner> }",
+    ] {
+        req.query = query.into();
+        assert_eq!(
+            prove(&req, &data).unwrap_err(),
+            Error::ResultNotProvable,
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn holder_chooses_the_same_credential_in_either_wallet_order() {
+    let a = SecretKey::generate();
+    let req = request("ASK { ?s <urn:role> <urn:editor> }", &[&a]);
+    // Both answer. The second has one more statement, so its view is longer.
+    let short = issue(&a, &document(0, "<urn:a> <urn:role> <urn:editor> .")).unwrap();
+    let long = issue(
+        &a,
+        &document(
+            0,
+            "<urn:b> <urn:role> <urn:editor> .\n<urn:b> <urn:team> <urn:blue> .",
+        ),
+    )
+    .unwrap();
+    let shape = |wallet: &[_]| {
+        let p = prove(&req, wallet).unwrap();
+        assert_eq!(verify(&req, &p), Ok(ResultKind::Contained));
+        assert_eq!(p.view.len(), 1);
+        p.view[0]
+            .statements
+            .iter()
+            .map(Option::is_some)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shape(&[short.clone(), long.clone()]), shape(&[long, short]));
+}
+
+#[test]
+fn holder_finds_a_later_choice_across_two_issuers() {
+    let a = SecretKey::generate();
+    let b = SecretKey::generate();
+    let mut req = request("ASK { ?s ?p ?o }", &[&a, &b]);
+    let fact =
+        |s: &str, o: &str| [s, "urn:in", o].map(|iri| Term::from(NamedNode::new(iri).unwrap()));
+    let data = [
+        issue(&a, &document(0, "<urn:a0> <urn:in> <urn:A> .")).unwrap(),
+        issue(&a, &document(0, "<urn:a1> <urn:in> <urn:A> .")).unwrap(),
+        issue(&b, &document(1, "<urn:b0> <urn:in> <urn:B> .")).unwrap(),
+        issue(&b, &document(1, "<urn:b1> <urn:in> <urn:B> .")).unwrap(),
+    ];
+    // Every credential holds a fact of some solution over the wallet, but only
+    // the pair (a_i, b_j) answers with one credential per issuer. One of the
+    // four pairs is the last choice in each group.
+    for (i, j) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        req.query = format!(
+            "ASK {{ <urn:a{i}> <urn:in> <urn:A> . <urn:b{j}> <urn:in> <urn:B> . ?x <urn:in> ?g }}"
+        );
+        let p = prove(&req, &data).unwrap();
+        assert_eq!(verify(&req, &p), Ok(ResultKind::Contained));
+        assert_eq!(p.view.len(), 2);
+        let shown: Vec<_> = p
+            .view
+            .iter()
+            .flat_map(|v| v.statements.iter().flatten())
+            .collect();
+        assert!(shown.contains(&&fact(&format!("urn:a{i}"), "urn:A")));
+        assert!(shown.contains(&&fact(&format!("urn:b{j}"), "urn:B")));
+    }
+}
+
+#[test]
+fn unused_credentials_of_one_issuer_do_not_count() {
+    let a = SecretKey::generate();
+    let req = request("ASK { ?s <urn:role> <urn:editor> }", &[&a]);
+    let mut data: Vec<_> = (0..MAX_SELECTIONS)
+        .map(|i| {
+            let claim = format!("<urn:member:{i}> <urn:role> <urn:author> .");
+            issue(&a, &document(0, &claim)).unwrap()
+        })
+        .collect();
+    data.insert(
+        MAX_SELECTIONS / 2,
+        issue(&a, &document(0, "<urn:editor> <urn:role> <urn:editor> .")).unwrap(),
     );
+    assert_eq!(data.len(), MAX_SELECTIONS + 1);
+    let p = prove(&req, &data).unwrap();
+    assert_eq!(p.view.len(), 1);
+    assert_eq!(verify(&req, &p), Ok(ResultKind::Contained));
+}
+
+#[test]
+fn holder_bounds_its_choices_per_issuer() {
+    let a = SecretKey::generate();
+    let req = request("ASK { ?s <urn:role> <urn:editor> }", &[&a]);
+    let data: Vec<_> = (0..=MAX_SELECTIONS)
+        .map(|i| {
+            let claim = format!("<urn:member:{i}> <urn:role> <urn:editor> .");
+            issue(&a, &document(0, &claim)).unwrap()
+        })
+        .collect();
+    assert_eq!(
+        prove(&req, &data).unwrap_err(),
+        Error::SelectionLimit {
+            limit: MAX_SELECTIONS
+        }
+    );
+    let p = prove(&req, &data[..MAX_SELECTIONS]).unwrap();
+    assert_eq!(verify(&req, &p), Ok(ResultKind::Contained));
 }
 
 #[test]
@@ -317,7 +453,7 @@ fn named_refusals_and_true_ask_only() {
     p.result = Answer::Ask(false);
     assert_eq!(verify(&req, &p), Err(Error::FalseAsk));
     let absent = request("ASK { <urn:other> <urn:score> ?x }", &[&a]);
-    assert_eq!(prove(&absent, &data).unwrap_err(), Error::FalseAsk);
+    assert_eq!(prove(&absent, &data).unwrap_err(), Error::ResultNotProvable);
 }
 
 #[test]

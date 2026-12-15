@@ -14,12 +14,23 @@ pub enum Error {
     UnsupportedComparison,
     AbsenceDependent,
     Aggregate,
+    /// A false ASK answer, which positive evidence cannot attest.
     FalseAsk,
     NoSolutions,
     InvalidRequest,
     Capacity,
     Evaluation,
     WrongAnswer,
+    /// No choice of the holder's credentials makes the ASK true, as `prove`
+    /// reports it. The specification names this `RESULT_NOT_PROVABLE_ERROR`
+    /// (Choose Selection). [`Error::FalseAsk`] stays the refusal of a false ASK
+    /// answer by the declaration and the verifier.
+    ResultNotProvable,
+    /// The holder would need more than `limit` ([`MAX_SELECTIONS`]) choices of
+    /// one credential per issuer IRI.
+    SelectionLimit {
+        limit: usize,
+    },
 }
 
 type Result<T> = std::result::Result<T, Error>;
@@ -32,16 +43,19 @@ use bbs::{Proof, PublicKey};
 use bls12_381_plus::Scalar;
 use elliptic_curve::hash2curve::ExpandMsgXmd;
 use oxrdf::{BlankNode, Term, Variable};
-use query::{Claims, Plan};
+use query::{Claims, Plan, Row};
 pub use rdf::{issue, Credential, View};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub type Fact = [Term; 3];
 
 // Match the disclosure limit without depending on the detached evaluator.
 const MAX_CREDENTIALS: usize = 4;
+
+/// The most choices of one credential per issuer IRI that [`prove`] tries.
+pub const MAX_SELECTIONS: usize = 64;
 
 fn check_view_count(count: usize) -> Result<()> {
     if count > MAX_CREDENTIALS {
@@ -238,14 +252,143 @@ fn challenge(
     ))
 }
 
-/// Include the facts supporting the ASK and the root metadata of each contributing credential.
-pub fn prove(request: &QueryRequest, credentials: &[Credential]) -> Result<Presentation> {
-    let plan = request.plan()?;
-    let facts = credentials
+fn facts(selection: &[&Credential]) -> Vec<Fact> {
+    selection
         .iter()
         .flat_map(|c| c.facts.iter().cloned())
-        .collect();
-    let rows = plan.evaluate(facts, &Claims::new())?;
+        .collect()
+}
+
+// The credentials that `build` presents: those holding a fact of some
+// solution, in wallet order. A fact held by several counts for the first.
+fn contributors<'a>(
+    plan: &Plan,
+    selection: &[&'a Credential],
+    rows: &[Row],
+) -> Vec<&'a Credential> {
+    let (mut used, _) = plan.origins(rows);
+    selection
+        .iter()
+        .filter(|c| c.facts.iter().fold(false, |hit, f| used.remove(f) | hit))
+        .copied()
+        .collect()
+}
+
+fn issuer_iri<'a>(request: &'a QueryRequest, credential: &Credential) -> Option<&'a str> {
+    request
+        .trusted_issuers
+        .iter()
+        .find(|entry| entry.key == credential.issuer)
+        .map(|entry| entry.issuer.as_str())
+}
+
+// Contributing credentials of an authorized issuer IRI that has several, in
+// order of issuer IRI and then of the hash of the signed N-Triples.
+fn conflicts<'a>(
+    request: &QueryRequest,
+    contributing: &[&'a Credential],
+) -> Vec<Vec<&'a Credential>> {
+    let mut groups = BTreeMap::<&str, Vec<_>>::new();
+    for &credential in contributing {
+        if let Some(issuer) = issuer_iri(request, credential) {
+            groups.entry(issuer).or_default().push(credential);
+        }
+    }
+    groups
+        .into_values()
+        .filter(|group| group.len() > 1)
+        .map(|mut group| {
+            group.sort_by_cached_key(|c| c.document_hash());
+            group
+        })
+        .collect()
+}
+
+/// Include the facts supporting the ASK and the root metadata of each contributing credential.
+///
+/// A view holds at most one credential per issuer IRI. Only contributing
+/// credentials count: when those of the whole wallet have distinct issuer IRIs,
+/// `prove` presents them. Otherwise it keeps one contributing credential of
+/// each such issuer and tries the choices in order of issuer IRI and then of
+/// the hash of the signed N-Triples, at most [`MAX_SELECTIONS`] of them. It
+/// presents the first choice under which the ASK holds with one credential per
+/// issuer IRI and the proof succeeds. A choice that fails moves to the next.
+/// When none makes the ASK true, it returns [`Error::ResultNotProvable`].
+pub fn prove(request: &QueryRequest, credentials: &[Credential]) -> Result<Presentation> {
+    let plan = request.plan()?;
+    let wallet: Vec<_> = credentials.iter().collect();
+    let rows = plan.evaluate(facts(&wallet), &Claims::new())?;
+    if rows.is_empty() {
+        return Err(Error::ResultNotProvable);
+    }
+    let groups = conflicts(request, &contributors(&plan, &wallet, &rows));
+    if groups.is_empty() {
+        return build(request, &plan, wallet, rows);
+    }
+    let choices = selection_count(groups.iter().map(Vec::len))?;
+    let mut first_error = None;
+    for choice in 0..choices {
+        // The last group varies fastest.
+        let mut left_out = Vec::new();
+        let mut rest = choice;
+        for group in groups.iter().rev() {
+            let keep = rest % group.len();
+            rest /= group.len();
+            left_out.extend(
+                group
+                    .iter()
+                    .enumerate()
+                    .filter(|&(j, _)| j != keep)
+                    .map(|(_, &c)| c),
+            );
+        }
+        let selection: Vec<_> = wallet
+            .iter()
+            .copied()
+            .filter(|&c| !left_out.iter().any(|&o| std::ptr::eq(o, c)))
+            .collect();
+        let outcome = plan
+            .evaluate(facts(&selection), &Claims::new())
+            .and_then(|rows| {
+                let mut seen = HashSet::new();
+                let distinct = contributors(&plan, &selection, &rows)
+                    .iter()
+                    .filter_map(|&c| issuer_iri(request, c))
+                    .all(|issuer| seen.insert(issuer));
+                if rows.is_empty() || !distinct {
+                    return Ok(None);
+                }
+                build(request, &plan, selection, rows).map(Some)
+            });
+        match outcome {
+            Ok(Some(presentation)) => return Ok(presentation),
+            Ok(None) => (),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    Err(first_error.unwrap_or(Error::ResultNotProvable))
+}
+
+// The product of the group sizes, if it is at most `MAX_SELECTIONS`.
+fn selection_count(sizes: impl IntoIterator<Item = usize>) -> Result<usize> {
+    sizes
+        .into_iter()
+        .try_fold(1usize, |n, size| {
+            n.checked_mul(size).filter(|&n| n <= MAX_SELECTIONS)
+        })
+        .ok_or(Error::SelectionLimit {
+            limit: MAX_SELECTIONS,
+        })
+}
+
+fn build(
+    request: &QueryRequest,
+    plan: &Plan,
+    credentials: Vec<&Credential>,
+    rows: Vec<Row>,
+) -> Result<Presentation> {
     let result = plan.answer(&rows)?;
     let (mut used, mut visible) = plan.origins(&rows);
     // Select credentials before adding mandatory statements. A shared root
