@@ -43,6 +43,8 @@ assert_eq!(restored.rows, result.rows);
 Add the feature with `cargo add sparq-arrow --git https://github.com/sparq-org/sparq --features arrow`. Take `sparq-core` and `sparq-engine` from the same git source
 (`cargo add sparq-core sparq-engine --git https://github.com/sparq-org/sparq`): a crates.io
 engine's `QueryResult` is a different type from the one `sparq-arrow` accepts.
+If you use Arrow types directly, depend on `arrow-array = "60"` and
+`arrow-schema = "60"` so your `RecordBatch` and `Schema` types match.
 
 ## Use Parquet bytes
 

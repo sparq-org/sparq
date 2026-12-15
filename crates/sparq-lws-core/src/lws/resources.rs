@@ -5921,7 +5921,8 @@ mod tests {
         for (k, v) in headers {
             h.append(
                 header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
-                v.parse().unwrap(),
+                // Preserve obs-text in conditional headers as received on the wire.
+                header::HeaderValue::from_bytes(v.as_bytes()).unwrap(),
             );
         }
         let (path, query) = match path.split_once('?') {
@@ -8724,6 +8725,16 @@ mod tests {
         assert_eq!(r.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
         let h = [text, ("content-encoding", "identity")];
         assert!(call(&st, "PUT", "/x", &h, "c").await.status().is_success());
+    }
+
+    #[test]
+    fn conditional_read_compares_opaque_tag_bytes() {
+        let req = request("GET", "/x", &[("if-none-match", "\"caf\u{e9}\"")], "");
+        assert_eq!(
+            read_refusal(&req, "\"caf\u{e9}\""),
+            Some(StatusCode::NOT_MODIFIED)
+        );
+        assert_eq!(read_refusal(&req, "\"cafe\""), None);
     }
 
     /// Review finding: only the first field line of a conditional header was read, so a second
