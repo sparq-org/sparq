@@ -30,7 +30,9 @@ pub(super) fn request(key: Digest) -> Request {
         verification_key: key,
         allowed_types: vec![columns::LICENCE.into()],
         issuers: vec![issuer(1), issuer(2)],
-        checks: vec![],
+        checks: Checks::default(),
+        trust_list: None,
+        input_commitment: None,
         query: QUERY.into(),
     }
 }
@@ -76,7 +78,7 @@ fn exact_bit() {
     let req = request([1; 32]);
     let mut r = Relation::prepare(
         &req,
-        req.admit([1; 32]).unwrap(),
+        &req.admit([1; 32]).unwrap(),
         &imported(2, &["2009-05-23"], true),
     )
     .unwrap();
@@ -159,7 +161,7 @@ fn e2e() {
         |r: &mut Request| r.issuers[0].key = issuer(3).key,
         |r: &mut Request| r.issuers[1] = issuer(3),
         |r: &mut Request| r.issuers.truncate(1),
-        |r: &mut Request| r.checks.push("holderBinding".into()),
+        |r: &mut Request| r.checks.holder_binding = Some(vec![]),
         |r: &mut Request| r.query.push(' '),
         |r: &mut Request| r.query = QUERY.replace("2009", "2008"),
     ] {
@@ -171,7 +173,7 @@ fn e2e() {
     let k =
         ark_ed_on_bn254::EdwardsAffine::deserialize_compressed(e.commitment.as_slice()).unwrap();
     let u =
-        statement::Statement::new(&req, req.admit(verifier.digest()).unwrap(), true, k).public();
+        statement::Statement::new(&req, &req.admit(verifier.digest()).unwrap(), true, k).public();
     assert!(
         !Groth16::<Bn254>::verify_proof(&verifier.prepared, &proof, &[u + Fr::from(1)]).unwrap()
     );
@@ -308,9 +310,31 @@ fn draft(approved: &Approved, v: &VerifierKey, c: &Imported) {
     ));
     doc.as_object_mut().unwrap().remove("holderBinding");
     let original = doc.clone();
+    let mut optional = original.clone();
+    optional["proofMethod"][0]["parameters"]["minCredentials"] = 0.into();
+    let optional = StoredRequest::read(
+        optional.to_string().as_bytes(),
+        req.issuers.clone(),
+        approved,
+    )
+    .unwrap();
+    assert_ne!(stored.request().digest, optional.request().digest);
+    let empty = approved
+        .prove_many(
+            optional.request(),
+            &req.domain,
+            &[],
+            &Inputs::default(),
+            |_| Some(vec![]),
+        )
+        .unwrap();
+    assert!(!empty.answer);
+    v.verify(optional.request(), &empty).unwrap();
+    assert!(v.verify(stored.request(), &empty).is_err());
     for field in ["minCredentials", "maxCredentials", "schema", "allowedTypes"] {
         let mut changed = original.clone();
-        changed["proofMethod"][0]["parameters"][field] = 0.into();
+        let invalid = if field == "minCredentials" { 2 } else { 0 };
+        changed["proofMethod"][0]["parameters"][field] = invalid.into();
         assert!(StoredRequest::read(
             changed.to_string().as_bytes(),
             req.issuers.clone(),
@@ -430,7 +454,10 @@ fn admission_and_import() {
             "{text}"
         );
     }
-    req.checks.push("validityTime".into());
+    req.checks.status = Some(StatusPolicy {
+        accepted: vec![],
+        allow_missing: false,
+    });
     assert!(matches!(req.admit([1; 32]), Err(Error::UnsupportedChecks)));
     let c = licence(1, &["2000-02-29"], false);
     for change in [
@@ -456,23 +483,23 @@ fn complete_columns_and_signature_wires() {
     let req = request([1; 32]);
     let plan = req.admit([1; 32]).unwrap();
     let c = imported(2, &["2009-05-24", "2000-02-29"], true);
-    let r = Relation::prepare(&req, plan, &c).unwrap();
+    let r = Relation::prepare(&req, &plan, &c).unwrap();
     assert!(satisfied(r.clone()));
     for change in [
-        |r: &mut Relation| r.dates.fill(0),
-        |r: &mut Relation| r.count += 1,
-        |r: &mut Relation| r.header[1] += Fr::from(1),
-        |r: &mut Relation| r.salt[0] += Fr::from(1),
-        |r: &mut Relation| r.nonce = -r.nonce,
-        |r: &mut Relation| r.response += ark_ed_on_bn254::Fr::from(1),
-        |r: &mut Relation| r.second = false,
+        |r: &mut Relation| r.slots[0].dates.fill(0),
+        |r: &mut Relation| r.slots[0].count += 1,
+        |r: &mut Relation| r.slots[0].header[1] += Fr::from(1),
+        |r: &mut Relation| r.slots[0].salt[0] += Fr::from(1),
+        |r: &mut Relation| r.slots[0].signature.nonce = -r.slots[0].signature.nonce,
+        |r: &mut Relation| r.slots[0].signature.response += ark_ed_on_bn254::Fr::from(1),
+        |r: &mut Relation| r.slots[0].index = 0,
         |r: &mut Relation| r.blinder += ark_ed_on_bn254::Fr::from(1),
     ] {
         let mut changed = r.clone();
         change(&mut changed);
         assert!(!satisfied(changed));
     }
-    let false_case = Relation::prepare(&req, plan, &imported(1, &[], true)).unwrap();
+    let false_case = Relation::prepare(&req, &plan, &imported(1, &[], true)).unwrap();
     assert!(!false_case.statement.answer);
     assert!(satisfied(false_case));
 }
@@ -510,7 +537,7 @@ fn differential_date_subsets() {
         let graph = sparq_core::Graph::load_str(&c.document, "ntriples").unwrap();
         let c = Imported::import(&c).unwrap();
         let expected = sparq_engine::ask(&graph, QUERY).unwrap();
-        let r = Relation::prepare(&req, plan, &c).unwrap();
+        let r = Relation::prepare(&req, &plan, &c).unwrap();
         assert_eq!(r.statement.answer, expected);
         assert!(satisfied(r));
     }
@@ -562,7 +589,7 @@ fn differential_cutoff_policy() {
             match req.admit([1; 32]) {
                 Ok(plan) => {
                     assert!(admitted, "{query}");
-                    let r = Relation::prepare(&req, plan, &c).unwrap();
+                    let r = Relation::prepare(&req, &plan, &c).unwrap();
                     assert_eq!(r.statement.answer, expected, "{query} {date:?}");
                     assert!(satisfied(r));
                 }
@@ -578,7 +605,7 @@ fn signed_schema_and_required_slot() {
     let req = request([1; 32]);
     let c = licence(1, &[], false);
     let plan = req.admit([1; 32]).unwrap();
-    let r = Relation::prepare(&req, plan, &Imported::import(&c).unwrap()).unwrap();
+    let r = Relation::prepare(&req, &plan, &Imported::import(&c).unwrap()).unwrap();
     for types in [
         vec![],
         vec!["urn:other".into()],
@@ -591,27 +618,27 @@ fn signed_schema_and_required_slot() {
     let mut other = req.clone();
     other.allowed_types[0] = "urn:other".into();
     let changed =
-        statement::Statement::new(&other, plan, r.statement.answer, r.statement.commitment);
+        statement::Statement::new(&other, &plan, r.statement.answer, r.statement.commitment);
     assert_ne!(changed.public(), r.statement.public());
     let mut opening = columns::open(&c).unwrap();
     let signed = opening.message(&c.method, c.key, &c.salt).unwrap();
     opening.schema ^= 1;
     assert_ne!(signed, opening.message(&c.method, c.key, &c.salt).unwrap());
     for change in [
-        |r: &mut Relation| r.selected = false,
-        |r: &mut Relation| r.schema ^= 1,
+        |r: &mut Relation| r.slots[0].selected = false,
+        |r: &mut Relation| r.slots[0].schema ^= 1,
         |r: &mut Relation| r.statement.schema_digest[0] += Fr::from(1),
         |r: &mut Relation| r.statement.schema_digest[1] += Fr::from(1),
         |r: &mut Relation| r.statement.keys[0][4] += Fr::from(1),
-        |r: &mut Relation| r.count = 0,
+        |r: &mut Relation| r.slots[0].count = 0,
     ] {
         let mut bad = r.clone();
         change(&mut bad);
         assert!(!satisfied(bad));
     }
     for change in [
-        |r: &mut Request| r.min_credentials = 0,
-        |r: &mut Request| r.max_credentials = 2,
+        |r: &mut Request| r.min_credentials = 2,
+        |r: &mut Request| r.max_credentials = 5,
         |r: &mut Request| r.max_credentials = 0,
     ] {
         let mut bad = req.clone();
@@ -622,16 +649,6 @@ fn signed_schema_and_required_slot() {
         let mut bad = req.clone();
         bad.issuers[i].schema ^= 1;
         assert!(matches!(bad.admit([1; 32]), Err(Error::Issuer)));
-    }
-    for check in [
-        "validityTime",
-        "earliestCreated",
-        "statusPolicy",
-        "holderBinding",
-    ] {
-        let mut bad = req.clone();
-        bad.checks.push(check.into());
-        assert!(matches!(bad.admit([1; 32]), Err(Error::UnsupportedChecks)));
     }
 }
 
@@ -650,20 +667,26 @@ fn issuer_membership_and_padding() {
             bad.issuers[i].key = PublicKey(point);
             assert!(matches!(bad.admit([1; 32]), Err(Error::Issuer)));
         }
-        let mut r = Relation::prepare(&req, req.admit([1; 32]).unwrap(), &c).unwrap();
-        r.issuer = point;
+        let mut r = Relation::prepare(&req, &req.admit([1; 32]).unwrap(), &c).unwrap();
+        r.slots[0].issuer = point;
         r.statement.keys[0][2] = point.x;
         r.statement.keys[0][3] = point.y;
         assert!(!satisfied(r));
     }
+    let base = Relation::prepare(&req, &req.admit([1; 32]).unwrap(), &c).unwrap();
+    for i in 0..8 {
+        let mut changed = base.clone();
+        changed.slots[0].authorization[i] += Fr::from(1);
+        assert!(!satisfied(changed));
+    }
     req.issuers.truncate(1);
-    let mut r = Relation::prepare(&req, req.admit([1; 32]).unwrap(), &c).unwrap();
-    assert!(!r.statement.has_second);
-    assert_eq!(r.statement.keys[1], [Fr::from(0); 5]);
+    let mut r = Relation::prepare(&req, &req.admit([1; 32]).unwrap(), &c).unwrap();
+
+    assert_eq!(r.statement.keys[1], [Fr::from(0); 8]);
     assert!(satisfied(r.clone()));
     // Even an otherwise usable tuple cannot be selected in an inactive slot.
     r.statement.keys[1] = r.statement.keys[0];
-    r.second = true;
+    r.slots[0].index = 1;
     assert!(!satisfied(r));
     let mut off_curve = req;
     off_curve.issuers[0].key.0.y += Fr::from(1);
@@ -809,3 +832,5 @@ fn calendar_agreement() {
         }
     }
 }
+
+mod checks;

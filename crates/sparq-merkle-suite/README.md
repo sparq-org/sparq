@@ -104,6 +104,8 @@ openers return opaque cells, the derived root and exact timestamp information;
 status and validity policy remain the envelope lane's responsibility. The private
 Multikey codec is documented in the usage skill and design record.
 
+The [column companion](../sparq-zk-exact/README.md) signs the licence graph digest, complete date column and check fields. Use `columns::issue_with_times` for proof instants.
+
 ## 📚 Learn more
 
 See [suite usage](../../skills/merkle-credentials/SKILL.md),

@@ -1,63 +1,121 @@
 use crate::{
+    admission::Shape,
     r1cs::*,
-    statement::{Statement, BASES, DATASET, STATEMENT},
+    statement::{Statement, AUTH, BASES, DATASET, HOLDER, STATEMENT},
+    status::{self, Path},
 };
 use ark_bn254::Fr;
-use ark_ec::PrimeGroup;
+use ark_ec::{AffineRepr, PrimeGroup};
 use ark_ed_on_bn254::{EdwardsAffine, EdwardsProjective, Fr as Scalar};
 use ark_r1cs_std::prelude::*;
 use ark_relations::gr1cs::{ConstraintSynthesizer, Result};
-use sparq_merkle_suite::columns::{schema_digest, CAPACITY, COLUMN, LICENCE, MESSAGE, SCHEMA};
+use sparq_merkle_suite::columns::{
+    schema_digest, Entry, CAPACITY, COLUMN, LICENCE, MAX_ENTRIES, MESSAGE, SCHEMA,
+};
 
-#[derive(Clone)]
-pub struct Relation {
-    pub statement: Statement,
-    pub selected: bool,
-    pub schema: u64,
+#[derive(Clone, Default)]
+pub struct Signature {
     pub e: Fr,
     pub quotient: Fr,
-    pub second: bool,
+    pub nonce: EdwardsAffine,
+    pub response: Scalar,
+}
+
+impl Signature {
+    fn verify(
+        &self,
+        cs: Cs,
+        active: &Bit,
+        coords: &[Wire; 2],
+        point: EdwardsAffine,
+        message: &Wire,
+    ) -> Result<()> {
+        // For an unused signature use a fixed generator and zero responses.
+        // Active keys and nonces must both be nonidentity subgroup members.
+        let dummy = EdwardsAffine::generator();
+        let key = Point::new_witness(cs.clone(), || Ok(point))?;
+        key.enforce_not_equal(&Point::zero())?;
+        key.x
+            .enforce_equal(&active.select(&coords[0], &Wire::Constant(dummy.x))?)?;
+        key.y
+            .enforce_equal(&active.select(&coords[1], &Wire::Constant(dummy.y))?)?;
+        let r = Point::new_witness(cs.clone(), || Ok(self.nonce))?;
+        r.is_neq(&Point::zero())?.enforce_equal(active)?;
+        let challenge = sponge(&[
+            constant(sparq_zk::sig::columns::CHALLENGE),
+            r.x.clone(),
+            r.y.clone(),
+            key.x.clone(),
+            key.y.clone(),
+            message.clone(),
+        ]);
+        let e = challenge_scalar(
+            &active.select(&challenge, &constant(0))?,
+            &private(&cs, self.e)?,
+            &private(&cs, self.quotient)?,
+        )?;
+        let lhs = fixed(EdwardsProjective::generator(), &scalar(cs, self.response)?)?;
+        lhs.enforce_equal(&(r + key.scalar_mul_le(e.iter())?))
+    }
+}
+
+#[derive(Clone)]
+pub struct Slot {
+    pub selected: bool,
+    pub index: usize,
+    pub authorization: [Fr; 8],
+    pub schema: u64,
     pub salt: [Fr; 2],
     pub header: [Fr; 2],
+    pub graph: [Fr; 2],
     pub count: usize,
     pub dates: [u32; CAPACITY],
     pub issuer: EdwardsAffine,
-    pub nonce: EdwardsAffine,
-    pub response: Scalar,
-    pub blinder: Scalar,
+    pub signature: Signature,
+    pub times: [Fr; 4],
+    pub holder: [Fr; 2],
+    pub signer: EdwardsAffine,
+    pub binding: Signature,
+    pub entries: [Option<Entry>; MAX_ENTRIES],
+    pub status_digest: Fr,
+    pub paths: [Path; MAX_ENTRIES],
 }
 
-impl Relation {
-    pub fn template() -> Self {
+impl Slot {
+    pub fn blank() -> Self {
         Self {
-            statement: Statement::default(),
             selected: false,
-            schema: SCHEMA,
-            e: Default::default(),
-            quotient: Default::default(),
-            second: false,
+            index: 0,
+            authorization: Default::default(),
+            schema: 0,
             salt: Default::default(),
             header: Default::default(),
+            graph: Default::default(),
             count: 0,
             dates: [0; CAPACITY],
-            issuer: Default::default(),
-            nonce: Default::default(),
-            response: Default::default(),
-            blinder: Default::default(),
+            issuer: EdwardsAffine::generator(),
+            signature: Default::default(),
+            times: Default::default(),
+            holder: Default::default(),
+            signer: EdwardsAffine::generator(),
+            binding: Default::default(),
+            entries: [None; MAX_ENTRIES],
+            status_digest: Default::default(),
+            paths: Default::default(),
         }
     }
 
-    fn scan(&self, cs: Cs, cutoff: &Wire) -> Result<(Wire, Wire, Bit)> {
+    fn scan(&self, cs: Cs, cutoff: &Wire, selected: &Bit) -> Result<(Wire, Wire, Bit)> {
         let mut count = constant(0);
-        let mut prev = Bit::TRUE;
+        let mut prev = selected.clone();
         let mut any = Bit::FALSE;
         let mut packed = vec![constant(COLUMN)];
         let mut dates = Vec::with_capacity(CAPACITY);
         for (i, &code) in self.dates.iter().enumerate() {
             let live = Bit::new_witness(cs.clone(), || Ok(i < self.count))?;
-            live.conditional_enforce_equal(&Bit::FALSE, &!prev)?;
+            live.conditional_enforce_equal(&Bit::FALSE, &!&prev)?;
             if i == 0 {
-                live.enforce_equal(&Bit::TRUE)?
+                live.enforce_equal(selected)?
             }
             count += Wire::from(live.clone());
             let (date, hit) = date(cs.clone(), code, &live, cutoff)?;
@@ -72,88 +130,252 @@ impl Relation {
     }
 }
 
+#[derive(Clone)]
+pub struct Relation {
+    pub statement: Statement,
+    pub slots: Vec<Slot>,
+    pub blinder: Scalar,
+}
+
+impl Relation {
+    pub fn template(shape: Shape) -> Self {
+        Self {
+            statement: Statement::blank(shape),
+            slots: vec![Slot::blank(); shape.slots as usize],
+            blinder: Default::default(),
+        }
+    }
+}
+
+fn private(cs: &Cs, v: Fr) -> Result<Wire> {
+    Wire::new_witness(cs.clone(), || Ok(v))
+}
+
+fn check_times(values: &[Wire], requested: &[Wire], live: &Bit) -> Result<()> {
+    let [from, until, created, expires] = values else {
+        unreachable!()
+    };
+    let [at, earliest] = requested else {
+        unreachable!()
+    };
+    let zero = constant(0);
+    for w in values {
+        let present = w.is_neq(&zero)?;
+        let _ = (w - Wire::from(present)).to_bits_le_with_top_bits_zero(64)?;
+    }
+    // Nonzero codes lie in 1..=2^64. A negative difference cannot
+    // decompose into 64 bits, including at either signed endpoint.
+    let ge = |a: &Wire, b: &Wire, strict: bool, on: &Bit| -> Result<()> {
+        let delta = a - b - constant(u64::from(strict));
+        let _ = on
+            .select(&delta, &zero)?
+            .to_bits_le_with_top_bits_zero(64)?;
+        Ok(())
+    };
+    let validity = live & at.is_neq(&zero)?;
+    let start = from.is_eq(&zero)?.select(created, from)?;
+    start
+        .is_neq(&zero)?
+        .conditional_enforce_equal(&Bit::TRUE, &validity)?;
+    ge(at, &start, false, &validity)?;
+    ge(until, at, false, &(&validity & until.is_neq(&zero)?))?;
+    ge(expires, at, true, &(validity & expires.is_neq(&zero)?))?;
+    ge(created, earliest, false, &(live & earliest.is_neq(&zero)?))
+}
+
+struct Prior {
+    live: Bit,
+    class: Wire,
+    graph: [Wire; 2],
+    bound: Bit,
+    holder: [Wire; 2],
+}
+
 impl ConstraintSynthesizer<Fr> for Relation {
     fn generate_constraints(self, cs: Cs) -> Result<()> {
         let x = &self.statement;
         let input = Wire::new_input(cs.clone(), || Ok(x.public()))?;
-        let private = |v: Fr| Wire::new_witness(cs.clone(), || Ok(v));
+        let alloc = |v| private(&cs, v);
+        let pair =
+            |[a, b]: [Fr; 2]| Ok::<_, ark_relations::gr1cs::SynthesisError>([alloc(a)?, alloc(b)?]);
+        let boolean = |v| Bit::new_witness(cs.clone(), || Ok(v));
         let mut words = vec![constant(STATEMENT)];
-        for v in x.context.into_iter().chain(x.keys.into_iter().flatten()) {
-            words.push(private(v)?)
+        words.extend(pair(x.context)?);
+        let digest = pair(x.digest)?;
+        words.extend(digest.clone());
+        let mut keys = vec![];
+        let key_count = alloc(Fr::from(x.key_count as u64))?;
+        words.push(key_count.clone());
+        let mut size = constant(0);
+        let mut previous = Bit::TRUE;
+        for (i, digest) in x.authorizations().into_iter().enumerate() {
+            let enabled = boolean(i < x.key_count)?;
+            enabled.conditional_enforce_equal(&Bit::FALSE, &!previous)?;
+            previous = enabled.clone();
+            size += Wire::from(enabled.clone());
+            let row = alloc(digest)?;
+            words.push(row.clone());
+            row.conditional_enforce_equal(&constant(0), &!&enabled)?;
+            keys.push((row, enabled));
         }
-        // Exactly one live credential slot. There are no distinctness
-        // comparisons with inactive slots in this template.
-        let selected = Bit::new_witness(cs.clone(), || Ok(self.selected))?;
-        selected.enforce_equal(&Bit::TRUE)?;
-        let has_second = Bit::new_witness(cs.clone(), || Ok(x.has_second))?;
-        let second = Bit::new_witness(cs.clone(), || Ok(self.second))?;
-        second.conditional_enforce_equal(&Bit::FALSE, &!&has_second)?;
-        let tuples = &words[3..];
-        let select = |i: usize| second.select(&tuples[5 + i], &tuples[i]);
-        let (id1, id2) = (select(0)?, select(1)?);
-        let schema = private(self.schema.into())?;
-        schema.enforce_equal(&constant(SCHEMA))?;
-        schema.enforce_equal(&select(4)?)?;
-        // Witness allocation checks the curve and prime subgroup. Bind the
-        // resulting point back to both coordinates of the selected tuple.
-        let key = Point::new_witness(cs.clone(), || Ok(self.issuer))?;
-        key.enforce_not_equal(&Point::zero())?;
-        key.x.enforce_equal(&select(2)?)?;
-        key.y.enforce_equal(&select(3)?)?;
-        let cutoff = private(x.cutoff.into())?;
-        let (count, column, answer) = self.scan(cs.clone(), &cutoff)?;
-        let [hi, lo] = x.schema_digest;
-        let digest = [private(hi)?, private(lo)?];
-        for (word, expected) in digest.iter().zip(schema_digest(LICENCE)) {
+        key_count.enforce_equal(&size)?;
+        let types = pair(x.schema_digest)?;
+        for (word, expected) in types.iter().zip(schema_digest(LICENCE)) {
             word.enforce_equal(&Wire::Constant(expected))?;
         }
-        words.extend(digest.iter().cloned());
-        let [type_hi, type_lo] = digest;
-        let message = sponge(&[
-            constant(MESSAGE),
-            schema,
-            type_hi,
-            type_lo,
-            id1,
-            id2,
-            key.x.clone(),
-            key.y.clone(),
-            private(self.salt[0])?,
-            private(self.salt[1])?,
-            private(self.header[0])?,
-            private(self.header[1])?,
-            count,
-            column,
+        words.extend(types.clone());
+        let times = pair(x.times)?;
+        words.extend(times.clone());
+        let minimum = alloc(x.minimum.into())?;
+        let cutoff = alloc(x.cutoff.into())?;
+        let issuer_only = boolean(x.issuer_only)?;
+        words.extend([
+            minimum.clone(),
+            cutoff.clone(),
+            Wire::from(issuer_only.clone()),
         ]);
-
-        let r = Point::new_witness(cs.clone(), || Ok(self.nonce))?;
-        r.enforce_not_equal(&Point::zero())?;
-        let challenge = sponge(&[
-            constant(sparq_zk::sig::columns::CHALLENGE),
-            r.x.clone(),
-            r.y.clone(),
-            key.x.clone(),
-            key.y.clone(),
-            message.clone(),
-        ]);
-        let e = challenge_scalar(&challenge, &private(self.e)?, &private(self.quotient)?)?;
-        let lhs = fixed(
-            EdwardsProjective::generator(),
-            &scalar(cs.clone(), self.response)?,
-        )?;
-        lhs.enforce_equal(&(r + key.scalar_mul_le(e.iter())?))?;
-
-        let d = sponge(&[
-            constant(DATASET),
-            constant(MESSAGE),
-            Wire::from(selected),
-            message,
-        ])
-        .to_bits_le()?;
+        let mut allow = Bit::FALSE;
+        let mut accepted = vec![];
+        if x.shape.status {
+            allow = boolean(x.allow_missing)?;
+            words.push(Wire::from(allow.clone()));
+            for d in x.snapshots {
+                let value = alloc(d.unwrap_or_default())?;
+                let present = boolean(d.is_some())?;
+                words.extend([value.clone(), Wire::from(present.clone())]);
+                accepted.push((value, present));
+            }
+        }
+        let holder_message = x
+            .shape
+            .holder
+            .then(|| sponge(&[constant(HOLDER), digest[0].clone(), digest[1].clone()]));
+        let mut prior: Vec<Prior> = vec![];
+        let mut messages = vec![];
+        let mut n = constant(0);
+        let mut answer = Bit::FALSE;
+        let zero = constant(0);
+        for slot in &self.slots {
+            let live = boolean(slot.selected)?;
+            let off = !&live;
+            if let Some(prev) = prior.last() {
+                live.conditional_enforce_equal(&Bit::FALSE, &!&prev.live)?;
+            }
+            n += Wire::from(live.clone());
+            // Exactly one real tuple per live slot. No selection for padding.
+            let mut chosen = constant(0);
+            let mut choices = constant(0);
+            for (i, (row, enabled)) in keys.iter().enumerate() {
+                let pick = boolean(slot.selected && slot.index == i)?;
+                pick.conditional_enforce_equal(&Bit::FALSE, &!enabled)?;
+                let weight = Wire::from(pick);
+                choices += &weight;
+                chosen += weight * row;
+            }
+            choices.enforce_equal(&Wire::from(live.clone()))?;
+            let mut tuple = vec![constant(AUTH)];
+            for v in slot.authorization {
+                let w = alloc(v)?;
+                w.conditional_enforce_equal(&zero, &off)?;
+                tuple.push(w);
+            }
+            sponge(&tuple).conditional_enforce_equal(&chosen, &live)?;
+            let [_, id1, id2, kx, ky, profile, class, scope, eligible]: [Wire; 9] =
+                tuple.try_into().expect("fixed authorization layout");
+            let schema = alloc(slot.schema.into())?;
+            schema.enforce_equal(&profile)?;
+            schema.enforce_equal(&(Wire::from(live.clone()) * Fr::from(SCHEMA)))?;
+            let (count, column, hit) = slot.scan(cs.clone(), &cutoff, &live)?;
+            answer |= eligible.is_eq(&constant(1))? & (&issuer_only | hit);
+            let salt = pair(slot.salt)?;
+            let header = pair(slot.header)?;
+            let graph = pair(slot.graph)?;
+            let stamps = slot
+                .times
+                .into_iter()
+                .map(alloc)
+                .collect::<Result<Vec<_>>>()?;
+            let holder = pair(slot.holder)?;
+            for w in salt
+                .iter()
+                .chain(&header)
+                .chain(&graph)
+                .chain(&stamps)
+                .chain(&holder)
+            {
+                w.conditional_enforce_equal(&zero, &off)?;
+            }
+            check_times(&stamps, &times, &live)?;
+            let status = if x.shape.status {
+                status::check(
+                    cs.clone(),
+                    &slot.entries,
+                    &slot.paths,
+                    &live,
+                    &allow,
+                    &accepted,
+                )?
+            } else {
+                let d = alloc(slot.status_digest)?;
+                d.conditional_enforce_equal(&zero, &off)?;
+                d
+            };
+            let mut signed = vec![
+                constant(MESSAGE),
+                schema,
+                types[0].clone(),
+                types[1].clone(),
+                id1,
+                id2,
+                kx.clone(),
+                ky.clone(),
+            ];
+            signed.extend(salt);
+            signed.extend(header);
+            signed.extend([count, column]);
+            signed.extend(graph.clone());
+            signed.extend(stamps);
+            signed.extend(holder.clone());
+            signed.push(status);
+            let message = sponge(&signed);
+            slot.signature
+                .verify(cs.clone(), &live, &[kx, ky], slot.issuer, &message)?;
+            messages.push(message);
+            let bound = scope.is_eq(&constant(1))?;
+            let mut first = bound.clone();
+            for prev in &prior {
+                let both = &live & &prev.live;
+                let same = class.is_eq(&prev.class)? & graph.is_eq(&prev.graph)?;
+                same.conditional_enforce_equal(&Bit::FALSE, &both)?;
+                if x.shape.holder {
+                    first &= !(&prev.bound & holder.is_eq(&prev.holder)?);
+                }
+            }
+            if let Some(h) = &holder_message {
+                slot.binding
+                    .verify(cs.clone(), &first, &holder, slot.signer, h)?;
+            }
+            prior.push(Prior {
+                live,
+                class,
+                graph,
+                bound,
+                holder,
+            });
+        }
+        let _ = (&n - minimum).to_bits_le_with_top_bits_zero(3)?;
+        // Select the exact-length domain, including the empty selection.
+        let mut data = vec![constant(DATASET), constant(MESSAGE), n];
+        let mut d = sponge(&data);
+        for (slot, message) in prior.iter().zip(messages) {
+            data.push(message);
+            d = slot.live.select(&sponge(&data), &d)?;
+        }
+        let bits = d.to_bits_le()?;
         let k = fixed(BASES[0], &scalar(cs, self.blinder)?)?
-            + fixed(BASES[1], &d[128..])?
-            + fixed(BASES[2], &d[..128])?;
-        words.extend([Wire::from(has_second), cutoff, Wire::from(answer)]);
+            + fixed(BASES[1], &bits[128..])?
+            + fixed(BASES[2], &bits[..128])?;
+        words.push(Wire::from(answer));
         words.extend(compressed(&k)?);
         sponge(&words).enforce_equal(&input)
     }

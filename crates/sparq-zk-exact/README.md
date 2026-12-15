@@ -4,9 +4,11 @@ Experimental, externally unaudited, unpublished and opt-in. The engine stays ind
 
 ## 🚀 Quickstart
 
-`urn:sparq:vcq:method:exact-g16:v1` admits one entry and one or two listed keys.
-Set both credential bounds to one, every `Issuer::schema` to `columns::SCHEMA`
-and `Request::allowed_types` to `vec![columns::LICENCE.into()]` (`allowedTypes`).
+Use `urn:sparq:vcq:method:exact-g16:v1` with `Request::allowed_types` set to
+`vec![columns::LICENCE.into()]` and one to sixteen `columns::SCHEMA` issuers.
+Choose a maximum of one to four credentials and a minimum from zero to that
+maximum. Use `Checks::default()`, `trust_list: None` and `input_commitment: None`
+for bearer use with listed keys and a fresh commitment.
 
 ```sparql
 PREFIX schema: <https://schema.org/>
@@ -14,61 +16,60 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 ASK { ?driver schema:birthDate ?dob . FILTER(?dob <= "2009-05-23"^^xsd:date) }
 ```
 
-`Plan::lower` accepts renamed variables and a valid timezone-free positive
-four-digit-year cutoff. Other operators, datatypes and predicate IRIs refuse.
-Any qualifying date in the default graph suffices. Missing dates yield false.
-This bearer profile ignores age flags. Validity, freshness, status and holder
-checks fail admission with `UnsupportedChecks`. The adapter refuses mixed suites.
+`Plan::lower` accepts renamed variables and valid timezone-free positive
+four-digit-year cutoffs. Missing dates yield false. Age flags have no effect.
+The same scan works inside `GRAPH ?g`, optionally joined on that graph name to
+`GRAPH <https://w3id.org/sparq/vcq#verifiedIssuers> { ?g <https://w3id.org/sparq/vcq#verifiedIssuer> <urn:issuer> }`.
+The issuer object can be a fresh variable. The issuer pattern also works alone.
+The credential graph names are fresh blanks, so a constant graph IRI cannot
+match a date. The default merge uses idempotent OR. General joins and bag
+results are outside this profile.
 
-## ✨ Issuance and coverage
+## ✨ Issuance and checks
 
-Call `sparq_merkle_suite::columns::issue` with the default graph, method IRI,
-dedicated Baby Jubjub key and fresh random salt. The unique VC root needs type
-`columns::LICENCE`, one issuer and a subject. Pack up to 64 YYYYMMDD or zero
-words into fields, seven each, high first with literal zero suffix padding.
-The signature binds issuer, schema, salt, count, column and a header covering
-graph, dictionary, residual partition, root, configuration and SHA-256 type digest.
-Both digest limbs enter the public statement and signature check. Column signatures
-use dedicated nonce and challenge tags. Reissue earlier companions and regenerate keys.
+Call `columns::issue_with_times` with a default graph, assertion method IRI,
+dedicated Baby Jubjub key, fresh issuance salt and optional instants in `ProofTimes`.
+The unique VC root needs the licence type, one issuer and a subject. Up to 64
+triples supply YYYYMMDD or zero words packed seven per field. The signature
+binds schema, column, dictionary and residual header, graph digest and checks.
+Call `Imported::import` once. The issuer asserts complete projection. Existing
+signatures cover different messages. Reissue companions and regenerate keys.
 
-Use `Imported::import(&credential)?` once to check the graph and signature and
-retain an immutable private projection. Each proof checks signature, authorization,
-type, required slot, dates and exact ASK. The issuer asserts exhaustive projection.
-Independent derivation requires a separate full-opening profile. This method
-cannot prove wallet completeness. Only the issuer can issue a companion.
+Every selected credential must pass, even if it contributes no match. The
+circuit checks the minimum and compares every live pair by issuer IRI and
+canonical graph SHA-256. Reissuance leaves this identity unchanged.
 
-| Existing issuance | Why a fresh companion signature is required |
-|---|---|
-| Schnorr/Poseidon2 Merkle or graph commitment | Even the same key signed a different root and message domain. |
-| Ed25519/SHA-256 Merkle, salted or original | Neither root authenticates the column message. |
-| LMS or ML-DSA Poseidon2 Merkle | The tree and signature scheme differ. |
-| Ed25519, ECDSA or ML-DSA RDFC | The signature covers configuration and canonical RDF hashes. |
-| Ed25519 JCS | The signature covers canonical JSON hashes. |
-| ECDSA-SD or BBS | Base signatures cover other messages and derived views can omit dates. |
-| zkRDF | BBS term slots and view proofs do not authenticate the complete column. |
-| JWT or COSE | The envelope authenticates its encoded payload under a different algorithm. |
+- `TrustList::pin(url, &issuers)` encodes a compact JSON array of arrays
+  containing suite, issuer, method and canonical Multikey strings. Preload
+  the exact bytes (up to 64 KiB). Check SHA-256 before decoding.
+- `validity_time` and `earliest_created` take signed Unix milliseconds.
+  Start at validFrom or proof creation, include validUntil and exclude proof
+  expiry. Freshness requires creation at or after the threshold.
+- `StatusPolicy` accepts one to sixteen snapshot digests. Validate the list,
+  minimum length and recency before pinning. `Snapshot::new` binds URL, purposes,
+  uncompressed bytes and bit length. Up to four root entries each require an
+  in-range zero bit from the left. Only `allow_missing` permits no entries.
+- `holder_binding: Some(vec![])` covers all issuers. A nonempty list narrows
+  scope by issuer IRI. Require one subject and one Multikey confidence method.
+  Sign the request digest once per distinct in-scope key. Signing can be delegated.
+- `Agreement::create(&[&first, &second])` fixes ordered signed messages.
+  Put its commitment in the request. Keep its opening private. Selection
+  never establishes wallet coverage.
 
 ## Setup and trust model
 
-Generate a template with `Setup::generate` and retain `setup.verifier()?`.
-Publish only `setup.encode()`. For restoration, `VerifierKey::register_own`
-requires an independently recorded SHA-256 digest of the complete artifact.
-Use only your own setup or a registry under exclusive trust outside other
-relying parties' control. Never reuse another verifier's key. Destroy setup
-secrets after generation. The implementation persists none and zeroizes
-owned secret buffers. Isolate setup to cover temporary copies and crash dumps.
-Local test keys are test-only. Soundness assumes honest generation and
-destruction. The generator could simulate proofs, giving deniability and
-limiting third-party evidence to parties trusting that generator.
+Use `Setup::generate_for(&request)` and retain `setup.verifier()?`.
+Publish only `setup.encode()`. For `VerifierKey::register_own`, keep a separate
+SHA-256 pin of the entire artifact. Only use your own setup or an exclusively
+trusted registry. Never reuse another verifier's key. Isolate setup and destroy
+secrets including temporary copies and crash dumps. Soundness assumes honest
+generation and destruction. The generator could simulate proofs, limiting
+third-party evidence to parties trusting that generator.
 
-On request arrival, unconditionally prefetch the artifact before wallet access.
-Call `HolderCache::prefetch(vk_digest, &bytes)` even on cache hits. This checks
-the request pin and caches one complete artifact by digest. A verifier can
-assign a unique key per holder and recognize a returning cache by fetches,
-latency or refusal on a miss. Fetch on every request with identical network
-behavior, or require a common public key publication log. For randomized
-setup, EstablishKey and CIRC-28 need a route where the key passes the holder
-check against the compiled plan. Catalogue equality alone is insufficient.
+Fetch before wallet access, even on cache hits. Use `HolderCache::prefetch(vk_digest, &bytes)`.
+A unique verifier key can identify a returning cache by latency or refusal.
+Use identical fetch behavior or a common public key log. Randomized setup needs
+a holder validation route in EstablishKey and CIRC-28.
 The holder checks canonical group membership, power and quotient relations
 and query vectors against its own Libsnark reduction using fresh independent
 random batches. This adaptation of [Fuchsbauer](https://iacr.org/archive/pkc2018/10770155/10770155.pdf)
@@ -77,7 +78,7 @@ The holder self-verifies under the pinned key before returning evidence.
 Only plain arkworks Groth16 and its strict three-point codec are supported.
 
 The public input binds the request digest, domain, challenge, window, entry,
-key digest, policy, bounds, cutoff, answer and compressed fresh commitment.
+key digest, policy, bounds, cutoff, answer and compressed commitment.
 Derive independent bases by SHA-256 of ASCII `sparq/exact-g16/commit/v1`,
 a byte index (blinder, high, low starting at zero) and big-endian u32 counter
 from zero. Accept canonical big-endian y, choose smaller x, clear the cofactor
@@ -89,31 +90,30 @@ for honest proof bytes relies on fresh randomness and correct implementation.
 ## 📚 Exchange and disclosures
 
 Keep the original `StoredRequest::create(template, &owner, session)?`. The holder
-calls `StoredRequest::read(bytes, issuers, &approved)?`, then
-`present(&approved, origin, &wallet, now, consent)`. Supply the authenticated
-transport origin independently to prevent relay. After exact origin and public
-size checks, consent receives only the request. Return `Some(index)` to authorize
-either answer from one entry or `None` to decline before wallet lookup.
+calls `StoredRequest::read(bytes, issuers, &approved)?` or
+`StoredRequest::read_pinned(bytes, list_bytes, &approved)?`, then
+`present_many(&approved, origin, &wallet, &inputs, now, consent)`. Supply
+the authenticated transport origin independently. `Inputs` holds only local
+holder keys, snapshots and any agreement. Consent returns `Some(indices)` for
+either answer or `None` to decline before wallet lookup.
 Call `verify` on the original with the owner key, domain and durable shared
 `AcceptOnce` store. Credit only `Acceptance::session`. The Unix store requires
 private storage, flock, directory sync and an authoritative monotone clock.
-Draft UTC seconds are inclusive. The answers adapter uses half-open windows.
+Draft UTC seconds are inclusive. The comparison adapter retains one listed-key
+credential, no requested checks and half-open windows.
 Companion registration under VCQ-AUT-1 remains open.
 
 The target disclosure is request, answer, result kind and fact of presentation.
+The presentation carries the full pinned list. Agreed commitments link exchanges.
 Silence or diagnostics may disclose unsupported query, checks, suite or plan,
 bad encoding, request, key or policy, unavailable or invalid credentials,
 capacity, commitment or proof failure, withheld consent, time window or
 deadline, origin mismatch, replay or store failure. Holder read, presentation
 and proving return only `Error::Refused`. Keep local diagnostics private.
-Arkworks proving is variable-time. Its multiscalar multiplications skip zero
-scalars and group by bit length. Never transmit completion times. Schedule
-release at a fixed public slot allowing for cold setup validation, refuse a
-missed slot, and use local proving and unlinkable transport. The library
-does not schedule transmission or hide local timing, network identity,
-wallet search, silence or cross-query inference.
-
-Run `cargo test --release -p sparq-zk-exact -- --include-ignored` and `proof-methods/bench-routing.sh`.
+Arkworks proving is variable-time. Schedule release at a fixed public slot
+allowing for cold validation. Refuse missed deadlines. Use local proving and
+unlinkable transport. The library does not schedule release or hide timing,
+network identity, wallet search, silence or cross-query inference.
 
 ## License
 

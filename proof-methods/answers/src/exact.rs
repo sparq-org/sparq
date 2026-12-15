@@ -42,6 +42,9 @@ impl ExactG16 {
         if r.methods.as_slice() != [self.declaration()] {
             return Err(Rejection::Method);
         }
+        if !r.required_checks.is_empty() {
+            return Err(Rejection::UnsupportedChecks);
+        }
         if r.commitment.is_some() {
             return Err(Rejection::Commitment);
         }
@@ -71,7 +74,9 @@ impl ExactG16 {
             max_credentials: 1,
             verification_key: self.owner.digest(),
             issuers,
-            checks: r.required_checks.clone(),
+            checks: g16::Checks::default(),
+            trust_list: None,
+            input_commitment: None,
             query: r.query.clone(),
         })
     }

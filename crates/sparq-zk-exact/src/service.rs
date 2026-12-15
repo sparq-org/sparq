@@ -1,11 +1,11 @@
 //! Closed draft carrier. Only the canonical JSON subset produced here is
 //! accepted. Appendix A is compiled into the RDF mapping, with no context I/O.
 use crate::{
-    Approved, Digest, Error, Evidence, Imported, Issuer, Request, Result, VerifierKey, METHOD,
-    PROFILE,
+    Approved, Checks, Digest, Error, Evidence, Imported, Inputs, Issuer, Request, Result,
+    StatusPolicy, TrustList, VerifierKey, METHOD, PROFILE,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use chrono::{DateTime, SecondsFormat};
+use chrono::{DateTime, Datelike, SecondsFormat};
 use oxrdf::{Literal, NamedNode};
 use rand::{rngs::OsRng, RngCore};
 use serde_json::{json, Value};
@@ -120,26 +120,90 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
         typed(&params.to_string(), RDF, "JSON"),
     );
     let mut trusted = vec![];
-    for (i, k) in r.issuers.iter().enumerate() {
-        let node = format!("_:i{i}");
-        let vm = format!("<{}>", k.method);
-        let pk = multikey(&k.key).map_err(|_| Error::Issuer)?;
-        emit("_:r", VCQ, "trustedIssuers", node.clone());
-        emit(&node, RDF, "type", format!("<{VCQ}IssuerKeys>"));
-        emit(&node, VCQ, "securingMechanism", format!("<{ISSUANCE}>"));
-        emit(&node, VCQ, "issuer", format!("<{}>", k.iri));
-        emit(&node, SEC, "verificationMethod", vm.clone());
-        emit(&vm, RDF, "type", format!("<{SEC}Multikey>"));
-        emit(&vm, SEC, "controller", format!("<{}>", k.iri));
-        emit(&vm, SEC, "publicKeyMultibase", typed(&pk, SEC, "multibase"));
-        trusted.push(json!({"type":"IssuerKeys","issuer":k.iri,"securingMechanism":[ISSUANCE],
+    if let Some(t) = &r.trust_list {
+        emit("_:r", VCQ, "trustedIssuers", "_:list".into());
+        emit("_:list", RDF, "type", format!("<{VCQ}TrustListReference>"));
+        emit("_:list", VCQ, "securingMechanism", format!("<{ISSUANCE}>"));
+        emit("_:list", VCQ, "trustListUrl", format!("<{}>", t.url));
+        emit(
+            "_:list",
+            VCQ,
+            "trustListDigest",
+            typed(&mb(&t.digest), SEC, "multibase"),
+        );
+        trusted.push(json!({"type":"TrustListReference","securingMechanism":[ISSUANCE],"trustListUrl":t.url,"trustListDigest":mb(&t.digest)}));
+    } else {
+        for (i, k) in r.issuers.iter().enumerate() {
+            let node = format!("_:i{i}");
+            let vm = format!("<{}>", k.method);
+            let pk = multikey(&k.key).map_err(|_| Error::Issuer)?;
+            emit("_:r", VCQ, "trustedIssuers", node.clone());
+            emit(&node, RDF, "type", format!("<{VCQ}IssuerKeys>"));
+            emit(&node, VCQ, "securingMechanism", format!("<{ISSUANCE}>"));
+            emit(&node, VCQ, "issuer", format!("<{}>", k.iri));
+            emit(&node, SEC, "verificationMethod", vm.clone());
+            emit(&vm, RDF, "type", format!("<{SEC}Multikey>"));
+            emit(&vm, SEC, "controller", format!("<{}>", k.iri));
+            emit(&vm, SEC, "publicKeyMultibase", typed(&pk, SEC, "multibase"));
+            trusted.push(json!({"type":"IssuerKeys","issuer":k.iri,"securingMechanism":[ISSUANCE],
             "verificationMethod":[{"id":k.method,"type":"Multikey","controller":k.iri,"publicKeyMultibase":pk}]}));
+        }
     }
-    let bytes=json!({"@context":CTX,"type":"QueryRequest","query":r.query,"trustedIssuers":trusted,
+    let mut doc = json!({"@context":CTX,"type":"QueryRequest","query":r.query,"trustedIssuers":trusted,
         "cryptosuite":[SUITE],"signatureMode":["hidden"],"proofMethod":[{"method":METHOD,
         "parameters":params,"verificationKey":mb(&r.verification_key)}],"challenge":mb(&r.challenge),
         "domain":r.domain,"validFrom":from,"validUntil":until,"maxPresentationBytes":r.max_bytes,
-        "maxResultSize":r.max_results}).to_string().into_bytes();
+        "maxResultSize":r.max_results});
+    for (name, stamp) in [
+        ("validityTime", r.checks.validity_time),
+        ("earliestCreated", r.checks.earliest_created),
+    ] {
+        if let Some(ms) = stamp {
+            let dt = DateTime::from_timestamp_millis(ms).ok_or(Error::Window)?;
+            if !(1..=9999).contains(&dt.year()) {
+                return Err(Error::Window);
+            }
+            let text = dt.to_rfc3339_opts(SecondsFormat::AutoSi, true);
+            emit("_:r", VCQ, name, typed(&text, XSD, "dateTime"));
+            doc[name] = text.into();
+        }
+    }
+    if let Some(scope) = &r.checks.holder_binding {
+        emit("_:r", VCQ, "holderBinding", "_:h".into());
+        doc["holderBinding"] = json!({});
+        if !scope.is_empty() {
+            doc["holderBinding"]["issuer"] = json!(scope);
+            for issuer in scope {
+                emit("_:h", VCQ, "issuer", format!("<{issuer}>"));
+            }
+        }
+    }
+    if let Some(s) = &r.checks.status {
+        emit("_:r", VCQ, "statusPolicy", "_:s".into());
+        let digests = s.accepted.iter().map(|d| mb(d)).collect::<Vec<_>>();
+        for d in &digests {
+            emit("_:s", VCQ, "acceptedSnapshot", typed(d, SEC, "multibase"));
+        }
+        emit(
+            "_:s",
+            VCQ,
+            "allowMissingStatus",
+            typed(&s.allow_missing.to_string(), XSD, "boolean"),
+        );
+        doc["statusPolicy"] =
+            json!({"acceptedSnapshot":digests,"allowMissingStatus":s.allow_missing});
+    }
+    if let Some(k) = r.input_commitment {
+        emit(
+            "_:r",
+            VCQ,
+            "inputCommitment",
+            typed(&mb(&k), SEC, "multibase"),
+        );
+        doc["inputCommitment"] = mb(&k).into();
+    }
+    let bytes = doc.to_string().into_bytes();
+
     if bytes.len() > MAX_REQUEST {
         return Err(Error::Capacity);
     }
@@ -148,7 +212,7 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
         &CanonicalizationLimits {
             max_input_bytes: 4 * MAX_REQUEST,
             max_output_bytes: 4 * MAX_REQUEST,
-            max_quads: 64,
+            max_quads: 256,
             max_hndq_calls: 4000,
             max_permutation_steps: 20000,
         },
@@ -158,14 +222,16 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
 }
 
 fn presentation(r: &Request, e: &Evidence) -> Vec<u8> {
-    json!({"@context":["https://www.w3.org/ns/credentials/v2",CTX],
+    let mut doc = json!({"@context":["https://www.w3.org/ns/credentials/v2",CTX],
         "type":["VerifiablePresentation","QueryAnswerPresentation"],
         "requestDigest":mb(&r.digest),"inputCommitment":mb(&e.commitment),"signatureMode":"hidden",
         "result":{"head":{},"boolean":e.answer},
         "proof":{"type":"QueryAnswerProof","proofPurpose":"queryAnswer","proofMethod":METHOD,
-        "challenge":mb(&r.challenge),"domain":r.domain,"proofValue":mb(&e.proof)}})
-    .to_string()
-    .into_bytes()
+        "challenge":mb(&r.challenge),"domain":r.domain,"proofValue":mb(&e.proof)}});
+    if let Some(list) = &r.trust_list {
+        doc["trustListContent"] = mb(&list.content).into();
+    }
+    doc.to_string().into_bytes()
 }
 
 /// Credit only the local session that created the challenge.
@@ -184,6 +250,9 @@ pub struct StoredRequest {
 impl StoredRequest {
     /// Replace the template's digest, challenge and verifier pin.
     pub fn create(mut r: Request, v: &VerifierKey, session: Digest) -> Result<Self> {
+        if r.shape() != v.shape {
+            return Err(Error::Plan);
+        }
         OsRng.fill_bytes(&mut r.challenge);
         r.verification_key = v.digest();
         Self::build(r, v.digest(), Some(session))
@@ -217,25 +286,72 @@ impl StoredRequest {
     /// tuples and the approved verifier key. Exact re-encoding rejects unknown,
     /// duplicate, omitted or noncanonical members, including nested ones.
     pub fn read(bytes: &[u8], issuers: Vec<Issuer>, holder: &Approved) -> Result<Self> {
-        Self::parse(bytes, issuers, holder).map_err(|_| Error::Refused)
+        Self::parse(bytes, issuers, None, holder).map_err(|_| Error::Refused)
     }
 
-    fn parse(bytes: &[u8], issuers: Vec<Issuer>, holder: &Approved) -> Result<Self> {
+    /// Supply the preloaded exact list bytes. No URL is dereferenced.
+    pub fn read_pinned(bytes: &[u8], content: Vec<u8>, holder: &Approved) -> Result<Self> {
+        Self::parse(bytes, vec![], Some(content), holder).map_err(|_| Error::Refused)
+    }
+    fn parse(
+        bytes: &[u8],
+        mut issuers: Vec<Issuer>,
+        content: Option<Vec<u8>>,
+        holder: &Approved,
+    ) -> Result<Self> {
         if bytes.len() > MAX_REQUEST {
             return Err(Error::Capacity);
         }
         let doc: Value = serde_json::from_slice(bytes).map_err(|_| Error::Encoding)?;
-        if [
-            "validityTime",
-            "earliestCreated",
-            "statusPolicy",
-            "holderBinding",
-        ]
-        .iter()
-        .any(|k| doc.get(k).is_some())
-        {
-            return Err(Error::UnsupportedChecks);
-        }
+        let stamp = |name: &str| {
+            doc.get(name)
+                .map(|v| {
+                    DateTime::parse_from_rfc3339(text(v)?)
+                        .map(|t| t.timestamp_millis())
+                        .map_err(|_| Error::Window)
+                })
+                .transpose()
+        };
+        let holder_binding = if let Some(h) = doc.get("holderBinding") {
+            Some(match h.get("issuer") {
+                None => vec![],
+                Some(v) => serde_json::from_value(v.clone()).map_err(|_| Error::Encoding)?,
+            })
+        } else {
+            None
+        };
+        let status = if let Some(s) = doc.get("statusPolicy") {
+            Some(StatusPolicy {
+                allow_missing: s["allowMissingStatus"].as_bool().ok_or(Error::Encoding)?,
+                accepted: s["acceptedSnapshot"]
+                    .as_array()
+                    .ok_or(Error::Encoding)?
+                    .iter()
+                    .map(digest)
+                    .collect::<Result<Vec<_>>>()?,
+            })
+        } else {
+            None
+        };
+        let checks = Checks {
+            validity_time: stamp("validityTime")?,
+            earliest_created: stamp("earliestCreated")?,
+            holder_binding,
+            status,
+        };
+        let trust_list = if let Some(content) = content {
+            let reference = &doc["trustedIssuers"][0];
+            let list = TrustList {
+                url: text(&reference["trustListUrl"])?.into(),
+                digest: digest(&reference["trustListDigest"])?,
+                content,
+            };
+            issuers = list.resolve()?;
+            Some(list)
+        } else {
+            None
+        };
+        let input_commitment = doc.get("inputCommitment").map(digest).transpose()?;
         let bound = |k: &str| {
             doc[k]
                 .as_u64()
@@ -263,9 +379,14 @@ impl StoredRequest {
             max_results: bound("maxResultSize")?,
             verification_key: digest(&doc["proofMethod"][0]["verificationKey"])?,
             issuers,
-            checks: vec![],
+            checks,
+            trust_list,
+            input_commitment,
             query: text(&doc["query"])?.into(),
         };
+        if r.shape() != holder.verifier.shape {
+            return Err(Error::Plan);
+        }
         let stored = Self::build(r, holder.digest(), None)?;
         if stored.bytes != bytes {
             return Err(Error::Encoding);
@@ -289,12 +410,26 @@ impl StoredRequest {
         now: impl Fn() -> u64,
         consent: impl FnOnce(&Request) -> Option<usize>,
     ) -> Result<Vec<u8>> {
+        self.present_many(holder, origin, wallet, &Inputs::default(), now, |r| {
+            consent(r).map(|i| vec![i])
+        })
+    }
+
+    pub fn present_many(
+        &self,
+        holder: &Approved,
+        origin: &str,
+        wallet: &[Imported],
+        inputs: &Inputs<'_>,
+        now: impl Fn() -> u64,
+        consent: impl FnOnce(&Request) -> Option<Vec<usize>>,
+    ) -> Result<Vec<u8>> {
         let r = &self.request;
         let window = r.from..=r.until;
         if !window.contains(&now()) {
             return Err(Error::Refused);
         }
-        let e = holder.prove(r, origin, wallet, consent)?;
+        let e = holder.prove_many(r, origin, wallet, inputs, consent)?;
         let bytes = presentation(r, &e);
         if bytes.len() > r.max_bytes as usize || !window.contains(&now()) {
             return Err(Error::Refused);
@@ -318,6 +453,14 @@ impl StoredRequest {
             return Err(Error::InvalidRequest);
         }
         let p: Value = serde_json::from_slice(bytes).map_err(|_| Error::Encoding)?;
+        // The original request holds the prevalidated policy. Compare exact
+        // carried bytes and pin before any policy decoding.
+        if let Some(list) = &r.trust_list {
+            let content = raw(&p["trustListContent"])?;
+            if content != list.content || Sha256::digest(&content).as_slice() != list.digest {
+                return Err(Error::Issuer);
+            }
+        }
         let e = Evidence {
             answer: p["result"]["boolean"].as_bool().ok_or(Error::Encoding)?,
             proof: raw(&p["proof"]["proofValue"])?,

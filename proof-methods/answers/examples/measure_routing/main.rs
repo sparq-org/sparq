@@ -31,7 +31,8 @@
 //! its bytes are the native presentation encoding, without the answer
 //! envelope.
 //!
-//! The exact-g16 row separates template generation and holder key validation.
+//! The exact-g16 rows separate template generation and holder key validation.
+//! Additional age-* rows use the stored draft carrier for requested checks.
 //! Its nested draft measurement uses a fresh stored request for each sample.
 //!
 //! A query a method refuses is reported with `admitted: false` and the
@@ -39,6 +40,7 @@
 
 #[path = "../measure_answers/bench.rs"]
 mod bench;
+mod checked;
 mod fixtures;
 
 use bench::{RESULT_MARKER, arg_or_env, is_refusal, stats, time};
@@ -426,15 +428,23 @@ fn measure_draft(
     wallet: &Wallet,
     reps: usize,
 ) -> serde_json::Value {
-    use sparq_zk_exact::{Issuer, Request as Draft, service::StoredRequest};
-    let holder = method.approved();
-    let v = method.verifier();
-    let template = Draft {
+    measure_selection(
+        method.verifier(),
+        method.approved(),
+        &draft_request(method, req),
+        wallet,
+        &sparq_zk_exact::Inputs::default(),
+        reps,
+    )
+}
+fn draft_request(method: &ExactG16, req: &Request) -> sparq_zk_exact::Request {
+    use sparq_zk_exact::{Issuer, Request as Draft};
+    Draft {
         domain: req.audience.clone(),
         query: req.query.clone(),
         digest: [0; 32],
         challenge: [0; 32],
-        verification_key: v.digest(),
+        verification_key: method.verifier().digest(),
         from: req.valid_from,
         until: req.valid_until,
         max_bytes: req.max_presentation_bytes,
@@ -442,7 +452,9 @@ fn measure_draft(
         allowed_types: vec![sparq_merkle_suite::columns::LICENCE.into()],
         min_credentials: 1,
         max_credentials: 1,
-        checks: vec![],
+        checks: Default::default(),
+        trust_list: None,
+        input_commitment: None,
         issuers: req
             .keys
             .iter()
@@ -458,37 +470,63 @@ fn measure_draft(
                 }
             })
             .collect(),
-    };
+    }
+}
+fn measure_selection(
+    v: &sparq_zk_exact::VerifierKey,
+    holder: &sparq_zk_exact::Approved,
+    template: &sparq_zk_exact::Request,
+    wallet: &Wallet,
+    inputs: &sparq_zk_exact::Inputs<'_>,
+    reps: usize,
+) -> serde_json::Value {
+    use sparq_zk_exact::service::StoredRequest;
+    let mut proof_bytes = 0;
     let mut proving = Vec::new();
     let mut verifying = Vec::new();
     let mut size = 0;
     let store = Store::default();
     for _ in 0..reps {
         let stored =
-            StoredRequest::create(template.clone(), v, req.challenge).expect("stored request");
+            StoredRequest::create(template.clone(), v, template.challenge).expect("stored request");
         let start = Instant::now();
-        let local = StoredRequest::read(stored.bytes(), template.issuers.clone(), holder)
-            .expect("read request");
+        let local = match &template.trust_list {
+            Some(t) => StoredRequest::read_pinned(stored.bytes(), t.content.clone(), holder),
+            None => StoredRequest::read(stored.bytes(), template.issuers.clone(), holder),
+        }
+        .expect("read request");
         let bytes = local
-            .present(
+            .present_many(
                 holder,
                 fixtures::AUDIENCE,
                 &wallet.columns,
+                inputs,
                 fixtures::now,
-                |_| Some(0),
+                |_| Some((0..wallet.columns.len()).collect()),
             )
             .expect("presentation");
         proving.push(start.elapsed().as_secs_f64() * 1e3);
         let start = Instant::now();
         let answer = stored
-            .verify(v, &bytes, &req.audience, &store)
+            .verify(v, &bytes, &template.domain, &store)
             .expect("verified");
         verifying.push(start.elapsed().as_secs_f64() * 1e3);
         assert!(answer.answer);
-        assert_eq!(answer.session, req.challenge);
+        assert_eq!(answer.session, template.challenge);
+        use base64::Engine;
+        let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let proof = wire["proof"]["proofValue"]
+            .as_str()
+            .unwrap()
+            .strip_prefix('u')
+            .unwrap();
+        proof_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(proof)
+            .unwrap()
+            .len();
         size = bytes.len();
     }
-    serde_json::json!({"api":"draft","presentation_bytes":size,"holder":stats(proving),"verifier":stats(verifying)})
+    serde_json::json!({"api":"draft","proof_bytes":proof_bytes,"presentation_bytes":size,"holder":stats(proving),"verifier":stats(verifying)})
 }
 
 fn main() {
@@ -553,6 +591,9 @@ fn main() {
                 bytes.len(),
             )
         });
+        if let Some((base, ..)) = &exact {
+            checked::rows(&authority, base, reps, only.as_deref(), label.as_deref());
+        }
         let issued = [Variant::Base, Variant::AgeFlag].map(|variant| {
             let cost = if method == Method::ExactG16 {
                 time(reps, || (), |()| authority.issue_columns(variant))

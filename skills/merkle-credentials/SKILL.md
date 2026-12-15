@@ -335,3 +335,17 @@ nonce tag `EXACTSN1` and challenge tag `EXACTSC1`. Reissue earlier experimental
 column signatures. Other suites keep their original domains. The issuer asserts exhaustive partitioning of one default graph into
 timezone-free positive four-digit xsd:date birth dates and residual claims.
 See [the exact method](../../crates/sparq-zk-exact/README.md) for trust assumptions.
+
+Use `columns::issue_with_times(nquads, method, &secret, salt, times)` to sign
+`ProofTimes { created, expires }` as optional signed Unix milliseconds.
+The projection also signs a separate unsalted graph digest, root validity
+endpoints, the usable holder key or absence, and every status entry. Use
+zoned `xsd:dateTime` endpoints with exact millisecond representation.
+For binding, give the sole subject one `cred:confidenceMethod` of type
+`sec:Multikey` with one `sec:publicKeyMultibase` typed `sec:multibase`.
+Use `metadata::multikey` and `columns::parse_multikey` for the canonical codec.
+Use at most four BitstringStatusListEntry nodes on the root. Each needs
+an HTTP(S) list IRI, a decimal string index fitting u32, a revocation or
+suspension string and optional integer size one. Reissue prior column credentials.
+For local comparisons `columns::dataset(&[&credential], &request_digest, entry_iri)`
+materializes the merged default graph, scoped credential graphs and issuer graph.

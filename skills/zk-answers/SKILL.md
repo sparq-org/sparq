@@ -228,10 +228,31 @@ public send slot because proving time can depend on the witness.
 Keep the challenge tied to the originating session and credit only that session.
 Offer the method's own declaration and use `AnswerPresentation::encode`
 for its fixed-width multibase fields. The exact ASK can return false.
-Only listed issuer policy is available. The comparison uses the local
+The comparison adapter supports listed keys and one bearer credential. It uses the local
 half-open window. The nested draft measurement uses a separate stored
 request with `allowed_types: vec![columns::LICENCE.into()]` and inclusive
 clock checks. Call `stored.present(&approved, origin, &wallet.columns, now, consent)`.
 See the
 [exact crate](../../crates/sparq-zk-exact/README.md) for designated trust,
 issuer assertions and the unaudited disclosure target.
+
+For checked exact ASK use the draft carrier directly. Set the credential
+minimum and maximum (up to four), `checks: Checks::default()` with the
+desired `validity_time`, `earliest_created` (Unix milliseconds),
+`holder_binding` (issuer IRIs, empty means all) and `status` overrides.
+Construct a `StatusPolicy` with the digests of independently validated
+`Snapshot` values and explicitly set `allow_missing`. Keep `trust_list` and
+`input_commitment` absent unless requested. For a pinned list use
+`TrustList::pin(url, &issuers)?` and preload its exact bytes. For agreement
+use `Agreement::create` on the ordered imported entries and send only the
+commitment to the requester. Reuse of that commitment is linkable.
+
+Generate `Setup::generate_for(&request)?`, retain its owner key and validate
+the full artifact as above. Call `StoredRequest::create(request, &owner, session)?`.
+Read with `StoredRequest::read_pinned(bytes, list_bytes, &approved)?` or
+`StoredRequest::read(bytes, issuers, &approved)?`. Call
+`present_many(&approved, origin, &wallet.columns, &inputs, now, consent)`
+with local `Inputs { keys, snapshots, agreement }` and consent returning
+`Some(vec![0, 1])` for two entries, or `None` to refuse. Verify on the original
+stored request. Evidence verification alone never consumes a challenge.
+The routing driver records checked draft cases in separate `age-*` rows.

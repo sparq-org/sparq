@@ -7,13 +7,19 @@ use sha2::{Digest, Sha256};
 use sparq_canon::{canonicalize_nquads_bounded, CanonicalizationLimits};
 use sparq_zk::{poseidon2::hash, sig};
 
+mod checks;
+pub use checks::{
+    entries_digest, parse_multikey, time_code, url_id, Entry, ProofTimes, Purpose, MAX_ENTRIES,
+    STATUS_DOMAIN,
+};
+
 pub const SUITE: &str = "schnorr-poseidon2-columns-v1";
 /// Fixed schema for the complete licence projection, separate from the suite.
 pub const SCHEMA: u64 = u64::from_be_bytes(*b"LICENCE1");
 pub const LICENCE: &str = "https://licensing.example/vocab#DrivingLicence";
 pub const DATE: &str = "https://schema.org/birthDate";
 pub const CAPACITY: usize = 64;
-pub const MESSAGE: u64 = u64::from_be_bytes(*b"EXACTMS1");
+pub const MESSAGE: u64 = u64::from_be_bytes(*b"EXACTMS2");
 pub const COLUMN: u64 = u64::from_be_bytes(*b"EXACTBD1");
 const INVALID: Error = Error("outside column credential profile");
 const LIMITS: CanonicalizationLimits = CanonicalizationLimits {
@@ -33,6 +39,7 @@ pub struct Credential {
     pub method: String,
     pub key: sig::PublicKey,
     pub salt: [u8; 32],
+    pub times: ProofTimes,
     pub signature: sig::Signature,
 }
 
@@ -44,6 +51,11 @@ pub struct Opening {
     pub issuer: String,
     pub count: usize,
     pub header: [Fr; 2],
+    pub graph_digest: [Fr; 2],
+    /// validFrom, validUntil, proof created, proof expires.
+    pub times: [Option<i64>; 4],
+    pub holder: Option<sig::PublicKey>,
+    pub entries: Vec<Entry>,
     pub dates: [u32; CAPACITY],
 }
 
@@ -101,7 +113,7 @@ pub fn date_code(l: &Literal) -> Result<u32, Error> {
         .fold(0, |v, c| v * 10 + u32::from(c - b'0')))
 }
 
-fn project(document: &str) -> Result<Opening, Error> {
+fn project(document: &str, times: ProofTimes) -> Result<Opening, Error> {
     let rows = oxttl::NQuadsParser::new()
         .for_slice(document.as_bytes())
         .collect::<Result<Vec<_>, _>>()
@@ -168,20 +180,26 @@ fn project(document: &str) -> Result<Opening, Error> {
     let mut h = Sha256::new_with_prefix(b"EXACTHD1");
     frame(&mut h, SUITE.as_bytes());
     h.update(type_hash(LICENCE));
-    frame(&mut h, b"assertionMethod/no-created/no-expires/no-checks");
+    frame(&mut h, b"assertionMethod/checked-envelope");
     frame(&mut h, root.to_string().as_bytes());
     h.update(Sha256::digest(document));
     h.update(residual.finalize());
     for term in dictionary {
         frame(&mut h, term.as_bytes())
     }
-    Ok(Opening {
+    let mut opening = Opening {
+        graph_digest: limbs(&Sha256::digest(document).into()),
+        times: [None; 4],
+        holder: None,
+        entries: vec![],
         schema: SCHEMA,
         issuer: issuer.ok_or(INVALID)?,
         count: rows.len(),
         header: limbs(&h.finalize().into()),
         dates,
-    })
+    };
+    checks::project(&rows, root, times, &mut opening)?;
+    Ok(opening)
 }
 
 impl Opening {
@@ -196,6 +214,8 @@ impl Opening {
         let [s, t] = limbs(salt);
         let [d, e] = self.header;
         let [type_hi, type_lo] = schema_digest(LICENCE);
+        let [x, y] = self.holder.map_or([Fr::from(0); 2], |k| [k.0.x, k.0.y]);
+        let [from, until, created, expires] = self.times.map(time_code);
         Ok(hash(&[
             Fr::from(MESSAGE),
             Fr::from(self.schema),
@@ -211,6 +231,15 @@ impl Opening {
             e,
             Fr::from(self.count as u64),
             hash(&column),
+            self.graph_digest[0],
+            self.graph_digest[1],
+            from,
+            until,
+            created,
+            expires,
+            x,
+            y,
+            entries_digest(&self.entries),
         ]))
     }
 }
@@ -222,18 +251,29 @@ pub fn issue(
     key: &sig::SecretKey,
     salt: [u8; 32],
 ) -> Result<Credential, Error> {
+    issue_with_times(input, method, key, salt, ProofTimes::default())
+}
+
+pub fn issue_with_times(
+    input: &str,
+    method: &str,
+    key: &sig::SecretKey,
+    salt: [u8; 32],
+    times: ProofTimes,
+) -> Result<Credential, Error> {
     let document = canonicalize_nquads_bounded(input, &LIMITS).map_err(|_| INVALID)?;
     let pk = key.public_key();
     if !pk.is_prime_order() {
         return Err(INVALID);
     }
-    let message = project(&document)?.message(method, pk, &salt)?;
+    let message = project(&document, times)?.message(method, pk, &salt)?;
     Ok(Credential {
         schema: SCHEMA,
         document,
         method: method.into(),
         key: pk,
         salt,
+        times,
         signature: sig::columns::sign(key, &message),
     })
 }
@@ -245,10 +285,58 @@ pub fn open(c: &Credential) -> Result<Opening, Error> {
     {
         return Err(INVALID);
     }
-    let o = project(&c.document)?;
+    let o = project(&c.document, c.times)?;
     let m = o.message(&c.method, c.key, &c.salt)?;
     if !sig::columns::verify(&c.key, &m, &c.signature) {
         return Err(INVALID);
     }
     Ok(o)
+}
+
+/// Materialize Definition 1 locally, for general evaluation and comparison.
+/// The exact ASK circuit fuses this merge with existential reduction. It can
+/// ignore copies of an equal triple because OR is idempotent.
+pub fn dataset(
+    credentials: &[&Credential],
+    request: &[u8; 32],
+    entry: &str,
+) -> Result<oxrdf::Dataset, Error> {
+    use oxrdf::{BlankNode, GraphName, NamedOrBlankNode, Quad};
+    let mut dataset = oxrdf::Dataset::new();
+    let mut ids = vec![];
+    let mut scope = Sha256::new_with_prefix(b"EXACTGN1");
+    scope.update(request);
+    frame(&mut scope, entry.as_bytes());
+    let prefix = format!("{:x}", scope.finalize());
+    for (i, c) in credentials.iter().enumerate() {
+        let o = open(c)?;
+        let id = (o.issuer.clone(), o.graph_digest);
+        if ids.contains(&id) {
+            return Err(INVALID);
+        }
+        ids.push(id);
+        let graph = BlankNode::new(format!("g{prefix}_{i}")).map_err(|_| INVALID)?;
+        let scoped = |b: &BlankNode| {
+            BlankNode::new(format!("b{prefix}_{i}_{}", b.as_str())).map_err(|_| INVALID)
+        };
+        for q in oxttl::NQuadsParser::new().for_slice(c.document.as_bytes()) {
+            let mut q = q.map_err(|_| INVALID)?;
+            if let NamedOrBlankNode::BlankNode(b) = &q.subject {
+                q.subject = scoped(b)?.into();
+            }
+            if let Term::BlankNode(b) = &q.object {
+                q.object = scoped(b)?.into();
+            }
+            dataset.insert(&q);
+            q.graph_name = GraphName::BlankNode(graph.clone());
+            dataset.insert(&q);
+        }
+        dataset.insert(&Quad::new(
+            graph,
+            NamedNode::new_unchecked("https://w3id.org/sparq/vcq#verifiedIssuer"),
+            NamedNode::new_unchecked(o.issuer),
+            NamedNode::new_unchecked("https://w3id.org/sparq/vcq#verifiedIssuers"),
+        ));
+    }
+    Ok(dataset)
 }

@@ -144,6 +144,23 @@ impl Authority {
         .expect("column credential")
     }
 
+    pub fn checked_columns(
+        &self,
+        doc: &str,
+        times: sparq_merkle_suite::columns::ProofTimes,
+    ) -> sparq_merkle_suite::columns::Credential {
+        let mut salt = [0; 32];
+        OsRng.fill_bytes(&mut salt);
+        sparq_merkle_suite::columns::issue_with_times(
+            doc,
+            &vm("columns"),
+            &self.columns,
+            salt,
+            times,
+        )
+        .expect("checked columns")
+    }
+
     /// Issuer step: the authority signs the licence under `method`'s suite.
     pub fn issue(&self, method: Method, variant: Variant) -> Wallet {
         let text = licence::document(variant);

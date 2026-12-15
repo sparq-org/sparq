@@ -1,5 +1,5 @@
 //! Verifier setup, independent holder compilation and CRS validation.
-use crate::{relation::Relation, Digest, Error};
+use crate::{admission::Shape, relation::Relation, Digest, Error, Request};
 use ark_bn254::{Bn254, Fr, G1Affine, G1Projective as G1, G2Affine, G2Projective as G2};
 use ark_ec::{
     pairing::Pairing, scalar_mul::BatchMulPreprocessing, AffineRepr, PrimeGroup, VariableBaseMSM,
@@ -27,10 +27,10 @@ pub(crate) struct Template {
     pub domain: Domain<Fr>,
 }
 
-fn compile() -> ConstraintSystemRef<Fr> {
+fn compile(shape: Shape) -> ConstraintSystemRef<Fr> {
     let cs = ConstraintSystem::new_ref();
     cs.set_mode(SynthesisMode::Setup);
-    Relation::template()
+    Relation::template(shape)
         .generate_constraints(cs.clone())
         .expect("static relation");
     cs.finalize();
@@ -51,7 +51,15 @@ fn template(cs: ConstraintSystemRef<Fr>) -> Template {
 }
 
 // Only locally compiled matrices and the local reduction determine this template.
-pub(crate) static TEMPLATE: LazyLock<Template> = LazyLock::new(|| template(compile()));
+pub(crate) static TEMPLATE: LazyLock<Arc<Template>> =
+    LazyLock::new(|| Arc::new(template(compile(Shape::BASE))));
+pub(crate) fn local(shape: Shape) -> Arc<Template> {
+    if shape == Shape::BASE {
+        TEMPLATE.clone()
+    } else {
+        Arc::new(template(compile(shape)))
+    }
+}
 
 #[derive(Clone, CanonicalSerialize, CanonicalDeserialize)]
 struct Artifact {
@@ -62,11 +70,12 @@ struct Artifact {
 }
 
 /// Generated locally. Only the public artifact has a wire encoding.
-pub struct Setup(Artifact);
+pub struct Setup(Artifact, Shape);
 
 /// Checked holder material cannot be used as a verifier's trust anchor.
 #[derive(Clone)]
 pub struct Approved {
+    pub(crate) template: Arc<Template>,
     pub(crate) pk: Arc<ProvingKey<Bn254>>,
     pub(crate) verifier: VerifierKey,
 }
@@ -93,13 +102,15 @@ impl HolderCache {
                     .ok_or(Error::Key);
             }
         }
-        let artifact = Artifact::decode(bytes)?;
+        let Setup(artifact, shape) = Setup::decode(bytes)?;
         if vk_digest(&artifact.pk.vk) != pin {
             return Err(Error::Key);
         }
-        artifact.validate_queries(&TEMPLATE)?;
+        let template = local(shape);
+        artifact.validate_queries(&template)?;
         let approved = Approved {
-            verifier: VerifierKey::new(&artifact.pk.vk)?,
+            template,
+            verifier: VerifierKey::new(&artifact.pk.vk, shape)?,
             pk: Arc::new(artifact.pk),
         };
         self.0 = Some((digest, approved.clone()));
@@ -108,7 +119,7 @@ impl HolderCache {
 }
 
 fn artifact_digest(bytes: &[u8]) -> crate::Result<Digest> {
-    if bytes.len() > 8 * 1024 * 1024 {
+    if bytes.len() > 128 * 1024 * 1024 {
         return Err(Error::Capacity);
     }
     Ok(Sha256::digest(bytes).into())
@@ -121,16 +132,18 @@ fn vk_digest(vk: &VerifyingKey<Bn254>) -> Digest {
 /// A locally owned verification key. No conversion from holder material.
 #[derive(Clone)]
 pub struct VerifierKey {
+    pub(crate) shape: Shape,
     pub(crate) prepared: PreparedVerifyingKey<Bn254>,
     pub(crate) digest: Digest,
 }
 impl VerifierKey {
-    fn new(vk: &VerifyingKey<Bn254>) -> crate::Result<Self> {
+    fn new(vk: &VerifyingKey<Bn254>, shape: Shape) -> crate::Result<Self> {
         if vk.gamma_g2.is_zero() || vk.gamma_abc_g1.len() != 2 || vk.gamma_abc_g1[1].is_zero() {
             return Err(Error::Key);
         }
         Ok(Self {
             // Recompute e(alpha, beta) locally. Never decode prepared pairings.
+            shape,
             prepared: prepare_verifying_key(vk),
             digest: vk_digest(vk),
         })
@@ -142,9 +155,10 @@ impl VerifierKey {
         if artifact_digest(bytes)? != owner_pin {
             return Err(Error::Key);
         }
-        let artifact = Artifact::decode(bytes)?;
-        artifact.validate_queries(&TEMPLATE)?;
-        Self::new(&artifact.pk.vk)
+        let Setup(artifact, shape) = Setup::decode(bytes)?;
+        let template = local(shape);
+        artifact.validate_queries(&template)?;
+        Self::new(&artifact.pk.vk, shape)
     }
 
     pub fn digest(&self) -> Digest {
@@ -154,16 +168,38 @@ impl VerifierKey {
 
 impl Setup {
     pub fn encode(&self) -> Vec<u8> {
-        crate::witness::encode(&self.0)
+        let mut bytes = vec![self.1.slots, self.1.holder as u8, self.1.status as u8];
+        bytes.extend(crate::witness::encode(&self.0));
+        bytes
+    }
+    fn decode(bytes: &[u8]) -> crate::Result<Self> {
+        let &[slots, holder @ 0..=1, status @ 0..=1, ref rest @ ..] = bytes else {
+            return Err(Error::Key);
+        };
+        let shape = Shape {
+            slots,
+            holder: holder != 0,
+            status: status != 0,
+        }
+        .check()?;
+        Ok(Self(Artifact::decode(rest)?, shape))
     }
     pub fn verifier(&self) -> crate::Result<VerifierKey> {
-        VerifierKey::new(&self.0.pk.vk)
+        VerifierKey::new(&self.0.pk.vk, self.1)
     }
     pub fn generate() -> crate::Result<Self> {
-        let cs = compile();
+        Self::generate_shape(Shape::BASE)
+    }
+    /// Only the request capacity and the presence of status and holder
+    /// obligations determine the matrix. Public constants can vary per use.
+    pub fn generate_for(req: &Request) -> crate::Result<Self> {
+        Self::generate_shape(req.shape().check()?)
+    }
+    fn generate_shape(shape: Shape) -> crate::Result<Self> {
+        let cs = compile(shape);
         let artifact = Artifact::generate(cs.clone())?;
         artifact.check_shape(&template(cs))?;
-        Ok(Self(artifact))
+        Ok(Self(artifact, shape))
     }
 }
 
@@ -503,7 +539,7 @@ mod tests {
         ] {
             let mut bad = key.clone();
             clear(&mut bad);
-            assert!(VerifierKey::new(&bad.pk.vk).is_err());
+            assert!(VerifierKey::new(&bad.pk.vk, Shape::BASE).is_err());
             assert_eq!(bad.check_shape(&t), Err(Error::Key));
         }
         for clear in [
@@ -543,7 +579,7 @@ mod tests {
         let req = request(pin);
         let plan = req.admit(pin).unwrap();
         let assignment = |dates: &[&str]| {
-            Relation::prepare(&req, plan, &imported(1, dates, false))
+            Relation::prepare(&req, &plan, &imported(1, dates, false))
                 .unwrap()
                 .assignment()
                 .unwrap()
