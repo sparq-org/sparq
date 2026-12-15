@@ -228,6 +228,9 @@ fn presentation(r: &Request, e: &Evidence) -> Vec<u8> {
         "result":{"head":{},"boolean":e.answer},
         "proof":{"type":"QueryAnswerProof","proofPurpose":"queryAnswer","proofMethod":METHOD,
         "challenge":mb(&r.challenge),"domain":r.domain,"proofValue":mb(&e.proof)}});
+    if let Some(s) = &e.select {
+        doc["result"] = s.json();
+    }
     if let Some(list) = &r.trust_list {
         doc["trustListContent"] = mb(&list.content).into();
     }
@@ -239,6 +242,7 @@ fn presentation(r: &Request, e: &Evidence) -> Vec<u8> {
 pub struct Acceptance {
     pub session: Digest,
     pub answer: bool,
+    pub select: Option<crate::Select>,
 }
 
 pub struct StoredRequest {
@@ -250,7 +254,7 @@ pub struct StoredRequest {
 impl StoredRequest {
     /// Replace the template's digest, challenge and verifier pin.
     pub fn create(mut r: Request, v: &VerifierKey, session: Digest) -> Result<Self> {
-        if r.shape() != v.shape {
+        if r.shape()? != v.shape {
             return Err(Error::Plan);
         }
         OsRng.fill_bytes(&mut r.challenge);
@@ -258,14 +262,16 @@ impl StoredRequest {
         Self::build(r, v.digest(), Some(session))
     }
     fn build(mut r: Request, pin: Digest, session: Option<Digest>) -> Result<Self> {
-        r.admit(pin)?;
+        let plan = r.admit(pin)?;
         let (bytes, h) = request_bytes(&r)?;
         r.digest = h;
-        // Bound both answers without inspecting a wallet.
+        // Reserve the larger ASK encoding or the empty SELECT envelope.
+        // Recheck the actual result before release.
         if presentation(
             &r,
             &Evidence {
                 answer: false,
+                select: plan.program.as_ref().and_then(|p| p.blank().select),
                 commitment: [0; 32],
                 proof: vec![0; 128],
             },
@@ -384,7 +390,7 @@ impl StoredRequest {
             input_commitment,
             query: text(&doc["query"])?.into(),
         };
-        if r.shape() != holder.verifier.shape {
+        if r.shape()? != holder.verifier.shape {
             return Err(Error::Plan);
         }
         let stored = Self::build(r, holder.digest(), None)?;
@@ -431,7 +437,10 @@ impl StoredRequest {
         }
         let e = holder.prove_many(r, origin, wallet, inputs, consent)?;
         let bytes = presentation(r, &e);
-        if bytes.len() > r.max_bytes as usize || !window.contains(&now()) {
+        if bytes.len() > r.max_bytes as usize
+            || bytes.len() > 2 * MAX_REQUEST
+            || !window.contains(&now())
+        {
             return Err(Error::Refused);
         }
         Ok(bytes)
@@ -461,8 +470,18 @@ impl StoredRequest {
                 return Err(Error::Issuer);
             }
         }
+        let select = if p["result"].get("results").is_some() {
+            Some(crate::Select::read(&p["result"])?)
+        } else {
+            None
+        };
         let e = Evidence {
-            answer: p["result"]["boolean"].as_bool().ok_or(Error::Encoding)?,
+            answer: if let Some(s) = &select {
+                !s.rows.is_empty()
+            } else {
+                p["result"]["boolean"].as_bool().ok_or(Error::Encoding)?
+            },
+            select,
             proof: raw(&p["proof"]["proofValue"])?,
             commitment: digest(&p["inputCommitment"])?,
         };
@@ -474,6 +493,7 @@ impl StoredRequest {
         Ok(Acceptance {
             session,
             answer: e.answer,
+            select: e.select,
         })
     }
 }

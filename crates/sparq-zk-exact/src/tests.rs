@@ -172,8 +172,14 @@ fn e2e() {
     let proof = Proof::<Bn254>::deserialize_compressed(e.proof.as_slice()).unwrap();
     let k =
         ark_ed_on_bn254::EdwardsAffine::deserialize_compressed(e.commitment.as_slice()).unwrap();
-    let u =
-        statement::Statement::new(&req, &req.admit(verifier.digest()).unwrap(), true, k).public();
+    let u = statement::Statement::new(
+        &req,
+        &req.admit(verifier.digest()).unwrap(),
+        true,
+        k,
+        Default::default(),
+    )
+    .public();
     assert!(
         !Groth16::<Bn254>::verify_proof(&verifier.prepared, &proof, &[u + Fr::from(1)]).unwrap()
     );
@@ -368,6 +374,7 @@ fn draft(approved: &Approved, v: &VerifierKey, c: &Imported) {
         assert_eq!(
             check(&first),
             Ok(Acceptance {
+                select: None,
                 session,
                 answer: true
             })
@@ -387,6 +394,7 @@ fn draft(approved: &Approved, v: &VerifierKey, c: &Imported) {
         assert_eq!(
             other.verify(v, &false_bytes, &req.domain, &store),
             Ok(Acceptance {
+                select: None,
                 session,
                 answer: false
             })
@@ -450,7 +458,7 @@ fn admission_and_import() {
         format!("{QUERY} LIMIT 0"),
     ] {
         assert!(
-            matches!(Plan::lower(&text), Err(Error::UnsupportedQuery)),
+            matches!(Plan::age(&text), Err(Error::UnsupportedQuery)),
             "{text}"
         );
     }
@@ -545,7 +553,8 @@ fn differential_date_subsets() {
 
 #[test]
 fn differential_cutoff_policy() {
-    // The only admitted comparison is a plain, valid date with <=.
+    // Only a plain, valid date with <= uses the packed age specialization.
+    // Differentially check general plans chosen for other comparisons too.
     let mut cases = vec![];
     for op in ["<", "<=", "=", ">=", ">", "!="] {
         let query = QUERY.replace("<=", op);
@@ -582,18 +591,20 @@ fn differential_cutoff_policy() {
         let c = licence(1, &date.into_iter().collect::<Vec<_>>(), false);
         let graph = sparq_core::Graph::load_str(&c.document, "ntriples").unwrap();
         let c = Imported::import(&c).unwrap();
-        for (query, admitted) in &cases {
+        for (query, packed) in &cases {
             let mut req = request([1; 32]);
             req.query.clone_from(query);
             let expected = sparq_engine::ask(&graph, query).unwrap();
             match req.admit([1; 32]) {
                 Ok(plan) => {
-                    assert!(admitted, "{query}");
+                    assert_eq!(plan.is_age_profile(), *packed, "{query}");
                     let r = Relation::prepare(&req, &plan, &c).unwrap();
                     assert_eq!(r.statement.answer, expected, "{query} {date:?}");
-                    assert!(satisfied(r));
+                    if *packed {
+                        assert!(satisfied(r));
+                    }
                 }
-                Err(Error::UnsupportedQuery) => assert!(!admitted, "{query}"),
+                Err(Error::UnsupportedQuery) => assert!(!packed, "{query}"),
                 other => panic!("unexpected admission {other:?}"),
             }
         }
@@ -617,8 +628,13 @@ fn signed_schema_and_required_slot() {
     }
     let mut other = req.clone();
     other.allowed_types[0] = "urn:other".into();
-    let changed =
-        statement::Statement::new(&other, &plan, r.statement.answer, r.statement.commitment);
+    let changed = statement::Statement::new(
+        &other,
+        &plan,
+        r.statement.answer,
+        r.statement.commitment,
+        Default::default(),
+    );
     assert_ne!(changed.public(), r.statement.public());
     let mut opening = columns::open(&c).unwrap();
     let signed = opening.message(&c.method, c.key, &c.salt).unwrap();
@@ -833,4 +849,5 @@ fn calendar_agreement() {
     }
 }
 
+mod bags;
 mod checks;

@@ -1,3 +1,4 @@
+use crate::plan::Program;
 use crate::{Digest, Error, Result};
 use oxrdf::NamedNode;
 use sha2::{Digest as _, Sha256};
@@ -8,6 +9,7 @@ use spargebra::{
 };
 use sparq_merkle_suite::{columns, metadata::multikey};
 use sparq_zk::sig::PublicKey;
+use std::sync::Arc;
 
 pub const MAX_KEYS: usize = 16;
 pub const MAX_SLOTS: usize = 4;
@@ -140,8 +142,9 @@ pub struct Request {
     pub query: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Shape {
+    pub program: Option<Arc<Program>>,
     pub slots: u8,
     pub holder: bool,
     pub status: bool,
@@ -149,6 +152,7 @@ pub(crate) struct Shape {
 impl Shape {
     pub const BASE: Self = Self {
         slots: 1,
+        program: None,
         holder: false,
         status: false,
     };
@@ -163,6 +167,7 @@ impl Shape {
 
 #[derive(Clone, Debug)]
 pub struct Plan {
+    pub(crate) program: Option<Arc<Program>>,
     pub(crate) cutoff: u32,
     pub(crate) view: View,
 }
@@ -187,6 +192,22 @@ impl Plan {
     }
 
     pub fn lower(text: &str) -> Result<Self> {
+        Self::bounded(text, 1, 64)
+    }
+    pub fn is_age_profile(&self) -> bool {
+        self.program.is_none()
+    }
+    fn bounded(text: &str, slots: u8, max: u32) -> Result<Self> {
+        if let Ok(plan) = Self::age(text) {
+            return Ok(plan);
+        }
+        Ok(Self {
+            program: Some(Arc::new(Program::compile(text, slots, max)?)),
+            cutoff: 10101,
+            view: View::Default,
+        })
+    }
+    pub(crate) fn age(text: &str) -> Result<Self> {
         use Error::UnsupportedQuery as Refuse;
         if text.len() > 16384 {
             return Err(Refuse);
@@ -233,6 +254,7 @@ impl Plan {
                 return Err(Refuse);
             }
             return Ok(Self {
+                program: None,
                 cutoff: 10101,
                 view: if empty {
                     View::Empty
@@ -296,6 +318,7 @@ impl Plan {
             _ => return Err(Refuse),
         };
         Ok(Self {
+            program: None,
             cutoff: columns::date_code(l).map_err(|_| Refuse)?,
             view: if empty { View::Empty } else { view },
         })
@@ -335,8 +358,13 @@ fn issuer_pattern(
 }
 
 impl Request {
-    pub(crate) fn shape(&self) -> Shape {
+    pub(crate) fn shape(&self) -> Result<Shape> {
+        let plan = Plan::bounded(&self.query, self.max_credentials, self.max_results)?;
+        self.shape_for(&plan).check()
+    }
+    pub(crate) fn shape_for(&self, plan: &Plan) -> Shape {
         Shape {
+            program: plan.program.clone(),
             slots: self.max_credentials,
             holder: self.checks.holder_binding.is_some(),
             status: self.checks.status.is_some(),
@@ -354,7 +382,9 @@ impl Request {
         {
             return Err(Error::InvalidRequest);
         }
-        self.shape().check()?;
+        if !(1..=MAX_SLOTS as u8).contains(&self.max_credentials) {
+            return Err(Error::Capacity);
+        }
         if self.min_credentials > self.max_credentials {
             return Err(Error::Capacity);
         }
@@ -385,6 +415,6 @@ impl Request {
         if let Some(k) = self.input_commitment {
             let _ = crate::witness::decode::<ark_ed_on_bn254::EdwardsAffine>(&k)?;
         }
-        Plan::lower(&self.query)
+        Plan::bounded(&self.query, self.max_credentials, self.max_results)
     }
 }

@@ -6,9 +6,8 @@ Experimental, externally unaudited, unpublished and opt-in. The engine stays ind
 
 Use `urn:sparq:vcq:method:exact-g16:v1` with `Request::allowed_types` set to
 `vec![columns::LICENCE.into()]` and one to sixteen `columns::SCHEMA` issuers.
-Choose a maximum of one to four credentials and a minimum from zero to that
-maximum. Use `Checks::default()`, `trust_list: None` and `input_commitment: None`
-for bearer use with listed keys and a fresh commitment.
+Choose a maximum of one to four credentials and a minimum from zero to that maximum.
+For bearer use set `Checks::default()`, `trust_list: None` and `input_commitment: None`.
 
 ```sparql
 PREFIX schema: <https://schema.org/>
@@ -16,28 +15,30 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 ASK { ?driver schema:birthDate ?dob . FILTER(?dob <= "2009-05-23"^^xsd:date) }
 ```
 
-`Plan::lower` accepts renamed variables and valid timezone-free positive
-four-digit-year cutoffs. Missing dates yield false. Age flags have no effect.
-The same scan works inside `GRAPH ?g`, optionally joined on that graph name to
-`GRAPH <https://w3id.org/sparq/vcq#verifiedIssuers> { ?g <https://w3id.org/sparq/vcq#verifiedIssuer> <urn:issuer> }`.
-The issuer object can be a fresh variable. The issuer pattern also works alone.
-The credential graph names are fresh blanks, so a constant graph IRI cannot
-match a date. The default merge uses idempotent OR. General joins and bag
-results are outside this profile.
+The age path accepts valid timezone-free positive four-digit-year cutoffs.
+Missing dates yield false. It ignores age flags. For a bag, try
+`PREFIX : <urn:payments:> SELECT ?v { ?s :amount ?v }`.
+`Plan::lower` previews one slot and up to 64 results. Use `Request::admit` for the actual bounds.
+
+The general path supports bounded BGP joins, GRAPH, FILTER, OPTIONAL, MINUS, correlated
+EXISTS and NOT EXISTS, VALUES, UNION, projected subqueries, GROUP BY, COUNT, SUM, MIN,
+MAX, AVG and HAVING. The default merge deduplicates scoped triples. Credential graph
+names are fresh blanks linked to issuer IRIs in `https://w3id.org/sparq/vcq#verifiedIssuers`.
+Read `Acceptance::select` for canonical rows with duplicates and unbound cells.
+`answer` reports nonemptiness. See [limits and examples](../../skills/zk-answers/SKILL.md#exact-bounded-answers).
 
 ## ✨ Issuance and checks
 
 Call `columns::issue_with_times` with a default graph, assertion method IRI,
 dedicated Baby Jubjub key, fresh issuance salt and optional instants in `ProofTimes`.
 The unique VC root needs the licence type, one issuer and a subject. Up to 64
-triples supply YYYYMMDD or zero words packed seven per field. The signature
-binds schema, column, dictionary and residual header, graph digest and checks.
+triples supply the signed table, packed dates and [fixed predicate pages](../../skills/merkle-credentials/SKILL.md#signed-tables).
+The signature also binds schema, dictionary, residual header, graph digest and checks.
 Call `Imported::import` once. The issuer asserts complete projection. Existing
 signatures cover different messages. Reissue companions and regenerate keys.
 
-Every selected credential must pass, even if it contributes no match. The
-circuit checks the minimum and compares every live pair by issuer IRI and
-canonical graph SHA-256. Reissuance leaves this identity unchanged.
+The circuit checks every selected credential, the minimum count and every live pair
+by issuer IRI and canonical graph SHA-256, including credentials contributing no match.
 
 - `TrustList::pin(url, &issuers)` encodes a compact JSON array of arrays
   containing suite, issuer, method and canonical Multikey strings. Preload
@@ -58,7 +59,8 @@ canonical graph SHA-256. Reissuance leaves this identity unchanged.
 
 ## Setup and trust model
 
-Use `Setup::generate_for(&request)` and retain `setup.verifier()?`.
+Use `Setup::generate_for(&request)` per shape and retain `setup.verifier()?`.
+The artifact contains the public template query. Vary constants only within the same access plan.
 Publish only `setup.encode()`. For `VerifierKey::register_own`, keep a separate
 SHA-256 pin of the entire artifact. Only use your own setup or an exclusively
 trusted registry. Never reuse another verifier's key. Isolate setup and destroy
@@ -74,11 +76,10 @@ The holder checks canonical group membership, power and quotient relations
 and query vectors against its own Libsnark reduction using fresh independent
 random batches. This adaptation of [Fuchsbauer](https://iacr.org/archive/pkc2018/10770155/10770155.pdf)
 and [Abdolmaleki et al.](https://eprint.iacr.org/2017/599) requires review.
-The holder self-verifies under the pinned key before returning evidence.
-Only plain arkworks Groth16 and its strict three-point codec are supported.
+The holder self-verifies plain arkworks Groth16 proofs under the pinned key with a strict three-point codec.
 
 The public input binds the request digest, domain, challenge, window, entry,
-key digest, policy, bounds, cutoff, answer and compressed commitment.
+key digest, policy, bounds, query constants, canonical answer, decoded rows and compressed commitment.
 Derive independent bases by SHA-256 of ASCII `sparq/exact-g16/commit/v1`,
 a byte index (blinder, high, low starting at zero) and big-endian u32 counter
 from zero. Accept canonical big-endian y, choose smaller x, clear the cofactor
@@ -95,12 +96,11 @@ calls `StoredRequest::read(bytes, issuers, &approved)?` or
 `present_many(&approved, origin, &wallet, &inputs, now, consent)`. Supply
 the authenticated transport origin independently. `Inputs` holds only local
 holder keys, snapshots and any agreement. Consent returns `Some(indices)` for
-either answer or `None` to decline before wallet lookup.
+the requested result or `None` to decline before wallet lookup.
 Call `verify` on the original with the owner key, domain and durable shared
 `AcceptOnce` store. Credit only `Acceptance::session`. The Unix store requires
 private storage, flock, directory sync and an authoritative monotone clock.
-Draft UTC seconds are inclusive. The comparison adapter retains one listed-key
-credential, no requested checks and half-open windows.
+Draft UTC seconds are inclusive. The comparison adapter uses one bearer and half-open windows.
 Companion registration under VCQ-AUT-1 remains open.
 
 The target disclosure is request, answer, result kind and fact of presentation.

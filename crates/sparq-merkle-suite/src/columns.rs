@@ -1,5 +1,5 @@
-//! Issuer-asserted complete birth-date and residual partitions for exact ASK.
-//! The canonical graph is private. Always reconstruct both partitions on import.
+//! Issuer-asserted complete date column, table and predicate pages.
+//! The canonical graph is private. Always reconstruct all projections on import.
 use crate::{comparison_key, key_class, Error, Fr};
 use ark_ff::PrimeField;
 use oxrdf::{Literal, NamedNode, Term};
@@ -8,6 +8,7 @@ use sparq_canon::{canonicalize_nquads_bounded, CanonicalizationLimits};
 use sparq_zk::{poseidon2::hash, sig};
 
 mod checks;
+pub mod table;
 pub use checks::{
     entries_digest, parse_multikey, time_code, url_id, Entry, ProofTimes, Purpose, MAX_ENTRIES,
     STATUS_DOMAIN,
@@ -19,7 +20,7 @@ pub const SCHEMA: u64 = u64::from_be_bytes(*b"LICENCE1");
 pub const LICENCE: &str = "https://licensing.example/vocab#DrivingLicence";
 pub const DATE: &str = "https://schema.org/birthDate";
 pub const CAPACITY: usize = 64;
-pub const MESSAGE: u64 = u64::from_be_bytes(*b"EXACTMS2");
+pub const MESSAGE: u64 = u64::from_be_bytes(*b"EXACTMS3");
 pub const COLUMN: u64 = u64::from_be_bytes(*b"EXACTBD1");
 const INVALID: Error = Error("outside column credential profile");
 const LIMITS: CanonicalizationLimits = CanonicalizationLimits {
@@ -47,6 +48,7 @@ pub struct Credential {
 /// assertion configuration, graph, dictionary, residual partition and root.
 #[derive(Clone)]
 pub struct Opening {
+    pub table: table::Table,
     pub schema: u64,
     pub issuer: String,
     pub count: usize,
@@ -188,6 +190,7 @@ fn project(document: &str, times: ProofTimes) -> Result<Opening, Error> {
         frame(&mut h, term.as_bytes())
     }
     let mut opening = Opening {
+        table: table::Table::new(&rows)?,
         graph_digest: limbs(&Sha256::digest(document).into()),
         times: [None; 4],
         holder: None,
@@ -203,13 +206,17 @@ fn project(document: &str, times: ProofTimes) -> Result<Opening, Error> {
 }
 
 impl Opening {
-    pub fn message(&self, method: &str, key: sig::PublicKey, salt: &[u8; 32]) -> Result<Fr, Error> {
+    /// The opaque signed digest when the plan reads RDF pages.
+    pub fn date_digest(&self) -> Fr {
         let mut column = vec![Fr::from(COLUMN)];
         for block in self.dates.chunks(7) {
             column.push((0..7).fold(Fr::from(0), |v, i| {
                 v * Fr::from(1u64 << 32) + Fr::from(block.get(i).copied().unwrap_or(0))
             }));
         }
+        hash(&column)
+    }
+    pub fn message(&self, method: &str, key: sig::PublicKey, salt: &[u8; 32]) -> Result<Fr, Error> {
         let [a, b] = identity(&self.issuer, method)?;
         let [s, t] = limbs(salt);
         let [d, e] = self.header;
@@ -230,7 +237,7 @@ impl Opening {
             d,
             e,
             Fr::from(self.count as u64),
-            hash(&column),
+            self.date_digest(),
             self.graph_digest[0],
             self.graph_digest[1],
             from,
@@ -240,6 +247,11 @@ impl Opening {
             x,
             y,
             entries_digest(&self.entries),
+            self.table.roots[0],
+            self.table.roots[1],
+            self.table.roots[2],
+            self.table.roots[3],
+            self.table.roots[4],
         ]))
     }
 }

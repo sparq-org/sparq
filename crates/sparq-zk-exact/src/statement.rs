@@ -57,6 +57,7 @@ pub const HOLDER: u64 = u64::from_be_bytes(*b"EXACTHL1");
 #[derive(Clone)]
 pub struct Statement {
     pub shape: Shape,
+    pub release: crate::plan::Release,
     pub context: [Fr; 2],
     pub digest: [Fr; 2],
     pub key_count: usize,
@@ -74,6 +75,10 @@ pub struct Statement {
 impl Statement {
     pub fn blank(shape: Shape) -> Self {
         Self {
+            release: shape
+                .program
+                .as_ref()
+                .map_or_else(Default::default, |p| p.blank()),
             shape,
             context: Default::default(),
             digest: Default::default(),
@@ -90,9 +95,19 @@ impl Statement {
             commitment: Default::default(),
         }
     }
-    pub fn new(req: &Request, plan: &Plan, answer: bool, commitment: Point) -> Self {
+    pub fn new(
+        req: &Request,
+        plan: &Plan,
+        answer: bool,
+        commitment: Point,
+        release: crate::plan::Release,
+    ) -> Self {
         let mut h = Sha256::new_with_prefix(b"EXACTX02");
-        let result = if answer {
+        let json;
+        let result = if let Some(s) = &release.select {
+            json = s.json().to_string();
+            &json
+        } else if answer {
             r#"{"boolean":true,"head":{}}"#
         } else {
             r#"{"boolean":false,"head":{}}"#
@@ -105,7 +120,11 @@ impl Statement {
             METHOD,
             SUITE,
             PROFILE,
-            "hidden/freshProof/SHA256/ASK/exact/[]",
+            if release.select.is_some() {
+                "hidden/freshProof/SHA256/SELECT/exact/[]"
+            } else {
+                "hidden/freshProof/SHA256/ASK/exact/[]"
+            },
             &req.domain,
             &req.query,
             result,
@@ -157,12 +176,17 @@ impl Statement {
                 k.schema.into(),
                 Fr::from(class as u64),
                 req.checks.binds(&k.iri).into(),
-                plan.accepts(&k.iri).into(),
+                if plan.program.is_some() {
+                    issuer_id(&k.iri)
+                } else {
+                    plan.accepts(&k.iri).into()
+                },
             ]
         });
         let status = req.checks.status.as_ref();
         Self {
-            shape: req.shape(),
+            shape: req.shape_for(plan),
+            release,
             context: limbs(&h.finalize().into()),
             digest: limbs(&req.digest),
             key_count: req.issuers.len(),
@@ -215,6 +239,7 @@ impl Statement {
                 words.extend([d.unwrap_or_default(), d.is_some().into()]);
             }
         }
+        words.extend(&self.release.words);
         words.extend([
             Fr::from(self.answer),
             self.commitment.y,
@@ -222,4 +247,9 @@ impl Statement {
         ]);
         hash(&words)
     }
+}
+
+pub(crate) fn issuer_id(iri: &str) -> Fr {
+    sparq_merkle_suite::columns::table::encode(&oxrdf::NamedNode::new_unchecked(iri).into())
+        .expect("issuer")[0]
 }

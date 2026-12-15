@@ -15,7 +15,7 @@ pub struct ExactG16 {
 impl ExactG16 {
     /// Accept only holder-validated artifacts, pinned in the stored declaration.
     /// Bind the authenticated origin independently of the request. Consent
-    /// selects a local index and authorizes disclosure of either ASK result.
+    /// selects a local index and authorizes disclosure of the requested result.
     pub fn new(
         owner: g16::VerifierKey,
         holder: g16::Approved,
@@ -109,7 +109,7 @@ impl ProofMethod for ExactG16 {
                 ("minCredentials", "1".into()),
                 ("maxCredentials", "1".into()),
             ]),
-            profile: QueryProfile::DefaultGraph,
+            profile: QueryProfile::CredentialGraphs,
             result_kind: ResultKind::Exact,
             suite: columns::SUITE,
             mode: Mode::Hidden,
@@ -130,8 +130,8 @@ impl ProofMethod for ExactG16 {
             return Err(refuse);
         }
         r.check_time(now()).map_err(|_| refuse)?;
-        // The false result is the larger encoding. Reserve it regardless of
-        // the credential or which answer the holder will eventually compute.
+        // Reserve the false ASK envelope before selection. The common carrier
+        // checks the final size including any SELECT cells.
         let bound = presentation(
             r,
             &self.declaration(),
@@ -151,7 +151,17 @@ impl ProofMethod for ExactG16 {
             .map_err(|_| refuse)?;
         r.check_time(now()).map_err(|_| refuse)?;
         Ok(Evidence {
-            result: Answer::Ask(e.answer),
+            result: match e.select {
+                None => Answer::Ask(e.answer),
+                Some(s) => Answer::Select {
+                    variables: s.variables,
+                    rows: s
+                        .rows
+                        .into_iter()
+                        .map(|row| row.into_iter().map(|v| v.map(|t| t.to_string())).collect())
+                        .collect(),
+                },
+            },
             commitment: e.commitment,
             proof: e.proof,
         })
@@ -163,14 +173,44 @@ impl ProofMethod for ExactG16 {
         proof: &[u8],
         _now: &dyn Fn() -> u64,
     ) -> Outcome<()> {
-        let Answer::Ask(answer) = p.result else {
-            return Err(Rejection::ResultForm);
+        let (answer, select) = match &p.result {
+            Answer::Ask(b) => (*b, None),
+            Answer::Select { variables, rows } => {
+                let rows = rows
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .map(|cell| {
+                                cell.as_ref()
+                                    .map(|s| {
+                                        let t = s
+                                            .parse::<oxrdf::Term>()
+                                            .map_err(|_| Rejection::ResultForm)?;
+                                        if t.to_string() != *s {
+                                            return Err(Rejection::ResultForm);
+                                        }
+                                        Ok(t)
+                                    })
+                                    .transpose()
+                            })
+                            .collect()
+                    })
+                    .collect::<Outcome<Vec<_>>>()?;
+                (
+                    !rows.is_empty(),
+                    Some(g16::Select {
+                        variables: variables.clone(),
+                        rows,
+                    }),
+                )
+            }
         };
         self.owner
             .verify(
                 &self.request(r, p.request_digest)?,
                 &g16::Evidence {
                     answer,
+                    select,
                     commitment: p.commitment,
                     proof: proof.to_vec(),
                 },

@@ -3,6 +3,8 @@
 
 mod admission;
 mod artifacts;
+mod plan;
+pub use plan::Select;
 mod r1cs;
 mod relation;
 pub mod service;
@@ -16,7 +18,7 @@ pub use status::Snapshot;
 pub use witness::{Agreement, Evidence, Imported, Inputs};
 
 pub const METHOD: &str = "urn:sparq:vcq:method:exact-g16:v1";
-pub const PROFILE: &str = "age-64-bn254-v2";
+pub const PROFILE: &str = "bag-64-bn254-v3";
 pub type Digest = [u8; 32];
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Error {

@@ -23,6 +23,7 @@ pub struct Imported {
     key: sig::PublicKey,
     salt: [Fr; 2],
     message: Fr,
+    date_digest: Fr,
     signature: sig::Signature,
     challenge: sig::InCircuitSchnorrWitness,
 }
@@ -36,6 +37,7 @@ impl Imported {
         let challenge =
             sig::columns::witness(&c.key, &message, &c.signature).ok_or(Error::Credential)?;
         Ok(Self {
+            date_digest: opening.date_digest(),
             opening,
             method: c.method.clone(),
             key: c.key,
@@ -50,6 +52,7 @@ impl Imported {
 #[derive(Clone, Debug)]
 pub struct Evidence {
     pub answer: bool,
+    pub select: Option<crate::Select>,
     pub commitment: Digest,
     pub proof: Vec<u8>,
 }
@@ -163,18 +166,25 @@ impl Relation {
                         && k.key == c.key
                 })
                 .ok_or(Error::Issuer)?;
-            let hit = o
-                .dates
-                .iter()
-                .fold(false, |acc, &d| acc | ((d != 0) & (d <= plan.cutoff)));
-            answer |= plan.accepts(&o.issuer) & (plan.issuer_only() | hit);
             messages.push(c.message);
+            if plan.program.is_some() {
+                slot.table = o.table.clone();
+                slot.date_digest = c.date_digest;
+                slot.authorization[7] = crate::statement::issuer_id(&o.issuer);
+            } else {
+                let hit = o
+                    .dates
+                    .iter()
+                    .fold(false, |acc, &d| acc | ((d != 0) & (d <= plan.cutoff)));
+                answer |= plan.accepts(&o.issuer) & (plan.issuer_only() | hit);
+                slot.table.roots = o.table.roots;
+                slot.dates = o.dates;
+            }
             slot.schema = o.schema;
             slot.salt = c.salt;
             slot.header = o.header;
             slot.graph = o.graph_digest;
             slot.count = o.count;
-            slot.dates = o.dates;
             slot.issuer = c.key.0;
             slot.signature = Signature {
                 e: c.challenge.e,
@@ -233,7 +243,14 @@ impl Relation {
         {
             return Err(Error::Commitment);
         }
-        let statement = Statement::new(req, plan, answer, commitment);
+        let release = if let Some(p) = &plan.program {
+            let (value, release) = p.evaluate(&slots)?;
+            answer = value;
+            release
+        } else {
+            Default::default()
+        };
+        let statement = Statement::new(req, plan, answer, commitment, release);
         for slot in &mut slots[..selected.len()] {
             slot.authorization = statement.keys[slot.index];
         }
@@ -286,7 +303,7 @@ impl Approved {
         inputs: &Inputs<'_>,
         consent: impl FnOnce(&Request) -> Option<Vec<usize>>,
     ) -> Result<Evidence> {
-        if origin != req.domain || req.shape() != self.verifier.shape {
+        if origin != req.domain || req.shape().map_err(|_| Error::Refused)? != self.verifier.shape {
             return Err(Error::Refused);
         }
         let plan = req.admit(self.digest()).map_err(|_| Error::Refused)?;
@@ -338,6 +355,7 @@ impl Approved {
         }
         let relation = Relation::select(req, plan, selected, inputs)?;
         let answer = relation.statement.answer;
+        let select = relation.statement.release.select.clone();
         let commitment = encode(&relation.statement.commitment)
             .try_into()
             .map_err(|_| Error::Commitment)?;
@@ -353,6 +371,7 @@ impl Approved {
             &assignment,
         )?;
         let evidence = Evidence {
+            select,
             answer,
             commitment,
             proof: encode(&proof),
@@ -366,7 +385,7 @@ impl VerifierKey {
     /// Validate a canonical three-point proof against the stored statement.
     pub fn verify(&self, req: &Request, e: &Evidence) -> Result<()> {
         let plan = req.admit(self.digest)?;
-        if req.shape() != self.shape {
+        if req.shape_for(&plan) != self.shape {
             return Err(Error::Plan);
         }
         if req.input_commitment.is_some_and(|k| e.commitment != k) {
@@ -380,7 +399,14 @@ impl VerifierKey {
         if proof.a.is_zero() || proof.b.is_zero() || proof.c.is_zero() {
             return Err(Error::Proof);
         }
-        let u = Statement::new(req, &plan, e.answer, k).public();
+        let release = if let Some(p) = &plan.program {
+            p.release(e.select.clone())?
+        } else if e.select.is_some() {
+            return Err(Error::Encoding);
+        } else {
+            Default::default()
+        };
+        let u = Statement::new(req, &plan, e.answer, k, release).public();
         if !Groth16::<Bn254>::verify_proof(&self.prepared, &proof, &[u])? {
             return Err(Error::Proof);
         }

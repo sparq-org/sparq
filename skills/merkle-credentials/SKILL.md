@@ -323,7 +323,7 @@ canonical backing padding. Term identifiers and the byte encoding remain pinned.
 
 ## Experimental column companion
 
-For the fixed exact age profile call `columns::issue(nquads, method_iri,
+For the experimental exact profile call `columns::issue(nquads, method_iri,
 &issuer_secret, salt)` with a dedicated issuer key and fresh random 32-byte
 salt. Keep the entire `columns::Credential` private. For exact proving use
 `sparq_zk_exact::Imported::import(&credential)?` once at wallet import. This
@@ -349,3 +349,24 @@ an HTTP(S) list IRI, a decimal string index fitting u32, a revocation or
 suspension string and optional integer size one. Reissue prior column credentials.
 For local comparisons `columns::dataset(&[&credential], &request_digest, entry_iri)`
 materializes the merged default graph, scoped credential graphs and issuer graph.
+
+## Signed tables
+
+The experimental, externally unaudited columns companion now uses the
+`EXACTMS3` signed message domain. Reissue prior companions and regenerate
+exact setup artifacts. Keep `Opening::table` and `Opening::date_digest()`
+private. `columns::open` rebuilds the table, dictionary and fixed pages.
+Use `columns::table::PAGES` for the issuance limits. The first page covers
+all 64 positions. Under `urn:payments:`, the account, amount and returned
+predicates each allow eight triples and category allows sixteen. Issuance
+refuses overflow. Other predicates use the full table. These are schema
+restrictions independent of the query.
+
+Every signed page covers its index, length and zero-padded rows. The issuer
+asserts exhaustive coverage, comparison keys, canonical graph identity and
+set semantics. `columns::table::encode` separates RDF identity, type class
+and comparison value. It uses a domain-separated truncated SHA-256 of framed
+N-Triples terms or a reversible identity for canonical fixed-point numerics.
+`columns::table::number` formats computed numeric results. Keep original lexical
+forms for scanned values. Local blank identities receive distinct slot scopes
+during evaluation. See the [query limits](../zk-answers/SKILL.md#exact-bounded-answers).

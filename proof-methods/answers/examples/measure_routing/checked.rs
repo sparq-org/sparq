@@ -17,6 +17,9 @@ pub(super) fn rows(
     label: Option<&str>,
 ) {
     for (id, checks, count) in [
+        ("join-absence", &[][..], 1),
+        ("payment-bag", &[], 1),
+        ("group-count", &[], 4),
         ("age-trust", &["trustList"][..], 1),
         ("age-validity", &["validityTime"], 1),
         ("age-freshness", &["earliestCreated"], 1),
@@ -43,9 +46,21 @@ pub(super) fn rows(
         if only.is_some_and(|v| !v.iter().any(|q| q == id)) {
             continue;
         }
-        let query = licence::QUERIES[0].query.text;
+        let (query, limit) = match id {
+            "join-absence" => (
+                "PREFIX : <urn:payments:> ASK { ?s :account ?a . ?s :amount ?v . FILTER NOT EXISTS { ?s :returned true } }",
+                1,
+            ),
+            "payment-bag" => ("PREFIX : <urn:payments:> SELECT ?v { ?s :amount ?v }", 3),
+            "group-count" => (
+                "PREFIX : <urn:payments:> SELECT ?g (COUNT(*) AS ?n) { ?s :category ?g } GROUP BY ?g",
+                4,
+            ),
+            _ => (licence::QUERIES[0].query.text, 1),
+        };
         let req = request(query, &authority.keys(Method::ExactG16), base.declaration());
         let mut template = draft_request(base, &req);
+        template.max_results = limit;
         template.max_credentials = count;
         template.min_credentials = count;
         let mut doc = licence::document(Variant::Base);
@@ -112,7 +127,9 @@ _:s <https://www.w3.org/ns/credentials/status#statusPurpose> "revocation" .
             (0..count)
                 .map(|i| {
                     let mut text = doc.clone();
-                    if count > 1 {
+                    if checks.is_empty() {
+                        payments(&mut text, id, i);
+                    } else if count > 1 {
                         text += &format!("\n<{}> <urn:serial> \"{i}\" .\n", licence::CREDENTIAL);
                     }
                     authority.checked_columns(&text, times)
@@ -147,18 +164,67 @@ _:s <https://www.w3.org/ns/credentials/status#statusPurpose> "revocation" .
         cache.prefetch(owner.digest(), &bytes).unwrap();
         let cached = start.elapsed().as_secs_f64();
         let mut result = measure_selection(&owner, &approved, &template, &wallet, &inputs, reps);
+        if checks.is_empty() {
+            let text = credentials
+                .iter()
+                .map(|c| c.document.as_str())
+                .collect::<String>();
+            let graph = sparq_core::Graph::load_str(&text, "ntriples").unwrap();
+            if id == "join-absence" {
+                assert!(sparq_engine::ask(&graph, query).unwrap());
+                assert_eq!(result["result"]["Ask"], true);
+            } else {
+                let expected = sparq_engine::query(&graph, query).unwrap();
+                let actual = &result["result"]["results"]["bindings"];
+                assert_eq!(expected.rows.len(), limit as usize);
+                assert_eq!(actual.as_array().unwrap().len(), limit as usize);
+                let mut values = actual
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| {
+                        expected
+                            .vars
+                            .iter()
+                            .map(|v| row[v.as_str()]["value"].as_str().unwrap().to_owned())
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>();
+                let mut plain = expected
+                    .rows
+                    .into_iter()
+                    .map(|r| {
+                        r.into_iter()
+                            .map(|t| match t.unwrap() {
+                                oxrdf::Term::Literal(l) => l.value().to_string(),
+                                oxrdf::Term::NamedNode(n) => n.as_str().into(),
+                                _ => unreachable!(),
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>();
+                values.sort();
+                plain.sort();
+                assert_eq!(values, plain);
+                if id == "payment-bag" {
+                    assert_eq!(values, [["1250.00"], ["1250.00"], ["1310.50"]]);
+                } else {
+                    assert!(values.iter().all(|r| r[1] == "16"));
+                }
+            }
+        }
         let digests = credentials
             .iter()
             .map(|c| format!("{:x}", Sha256::digest(&c.document)))
             .collect::<Vec<_>>();
         let info = serde_json::json!({
             "set":"routing","method_name":"exact-g16","method":g16::METHOD,"suite":columns::SUITE,
-            "shape":g16::PROFILE,"query":id,"question":"age","variant":id,"query_text":query,
-            "credentials":count,"issuers":template.issuers.len(),"bounds":{"credentials":count,"quads_per_credential":64},
+            "shape":g16::PROFILE,"query":id,"question":if checks.is_empty(){id}else{"age"},"variant":id,"query_text":query,
+            "credentials":count,"issuers":template.issuers.len(),"bounds":{"credentials":count,"quads_per_credential":64,"results":limit},
             "checks":checks,"fixture_graph_sha256":digests,"reps":reps,"unit":"milliseconds",
             "issuer":issuer,"setup_s":generation,"key_generation_s":generation,"key_check_cold_s":cold,
             "key_validation_s":cold,"key_check_cached_s":cached,"prepare_s":generation+cold,
-            "key_bytes":bytes.len(),"admitted":true,"result":{"Ask":true},"result_kind":"exact"
+            "key_bytes":bytes.len(),"admitted":true,"result_kind":"exact"
         });
         result
             .as_object_mut()
@@ -169,4 +235,37 @@ _:s <https://www.w3.org/ns/credentials/status#statusPurpose> "revocation" .
         }
         println!("{RESULT_MARKER}{result}");
     }
+}
+
+fn payments(text: &mut String, id: &str, slot: u8) {
+    use std::fmt::Write;
+    match id {
+        "join-absence" => {
+            for i in 0..6 {
+                writeln!(text, "<urn:s{i}> <urn:payments:account> <urn:a{i}> .").unwrap();
+                writeln!(text,r#"<urn:s{i}> <urn:payments:amount> "10"^^<http://www.w3.org/2001/XMLSchema#integer> ."#).unwrap();
+            }
+            writeln!(text,r#"<urn:s0> <urn:payments:returned> "true"^^<http://www.w3.org/2001/XMLSchema#boolean> ."#).unwrap();
+        }
+        "payment-bag" => {
+            for (i, v) in ["1250.00", "1250.00", "1310.50"].iter().enumerate() {
+                writeln!(text,r#"<urn:s{i}> <urn:payments:amount> "{v}"^^<http://www.w3.org/2001/XMLSchema#decimal> ."#).unwrap();
+            }
+        }
+        "group-count" => {
+            for i in 0..16 {
+                writeln!(
+                    text,
+                    "<urn:s{slot}-{i}> <urn:payments:category> <urn:g{}> .",
+                    i % 4
+                )
+                .unwrap();
+            }
+        }
+        _ => unreachable!(),
+    }
+    for i in text.lines().count()..64 {
+        writeln!(text, "<urn:extra{slot}-{i}> <urn:note> <urn:value> .").unwrap();
+    }
+    assert_eq!(text.lines().count(), 64);
 }

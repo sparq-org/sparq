@@ -106,7 +106,7 @@ impl HolderCache {
         if vk_digest(&artifact.pk.vk) != pin {
             return Err(Error::Key);
         }
-        let template = local(shape);
+        let template = local(shape.clone());
         artifact.validate_queries(&template)?;
         let approved = Approved {
             template,
@@ -156,7 +156,7 @@ impl VerifierKey {
             return Err(Error::Key);
         }
         let Setup(artifact, shape) = Setup::decode(bytes)?;
-        let template = local(shape);
+        let template = local(shape.clone());
         artifact.validate_queries(&template)?;
         Self::new(&artifact.pk.vk, shape)
     }
@@ -169,6 +169,14 @@ impl VerifierKey {
 impl Setup {
     pub fn encode(&self) -> Vec<u8> {
         let mut bytes = vec![self.1.slots, self.1.holder as u8, self.1.status as u8];
+        let (query, limit) = self
+            .1
+            .program
+            .as_ref()
+            .map_or(("", 0), |p| (p.source.as_str(), p.limit.max(1)));
+        bytes.extend((query.len() as u16).to_be_bytes());
+        bytes.extend((limit as u16).to_be_bytes());
+        bytes.extend(query.as_bytes());
         bytes.extend(crate::witness::encode(&self.0));
         bytes
     }
@@ -176,27 +184,47 @@ impl Setup {
         let &[slots, holder @ 0..=1, status @ 0..=1, ref rest @ ..] = bytes else {
             return Err(Error::Key);
         };
+        let &[a, b, c, d, ref payload @ ..] = rest else {
+            return Err(Error::Key);
+        };
+        let (query, rest) = payload
+            .split_at_checked(u16::from_be_bytes([a, b]) as usize)
+            .ok_or(Error::Key)?;
+        let program = if query.is_empty() {
+            None
+        } else {
+            Some(Arc::new(crate::plan::Program::compile(
+                std::str::from_utf8(query).map_err(|_| Error::Key)?,
+                slots,
+                u16::from_be_bytes([c, d]).into(),
+            )?))
+        };
         let shape = Shape {
+            program,
             slots,
             holder: holder != 0,
             status: status != 0,
         }
         .check()?;
-        Ok(Self(Artifact::decode(rest)?, shape))
+        let setup = Self(Artifact::decode(rest)?, shape);
+        if setup.encode() != bytes {
+            return Err(Error::Key);
+        }
+        Ok(setup)
     }
     pub fn verifier(&self) -> crate::Result<VerifierKey> {
-        VerifierKey::new(&self.0.pk.vk, self.1)
+        VerifierKey::new(&self.0.pk.vk, self.1.clone())
     }
     pub fn generate() -> crate::Result<Self> {
         Self::generate_shape(Shape::BASE)
     }
-    /// Only the request capacity and the presence of status and holder
-    /// obligations determine the matrix. Public constants can vary per use.
+    /// Compile the public algebra, page selection, capacities and check flags.
+    /// Constants can vary when the structural plan is unchanged.
     pub fn generate_for(req: &Request) -> crate::Result<Self> {
-        Self::generate_shape(req.shape().check()?)
+        Self::generate_shape(req.shape()?)
     }
     fn generate_shape(shape: Shape) -> crate::Result<Self> {
-        let cs = compile(shape);
+        let cs = compile(shape.clone());
         let artifact = Artifact::generate(cs.clone())?;
         artifact.check_shape(&template(cs))?;
         Ok(Self(artifact, shape))

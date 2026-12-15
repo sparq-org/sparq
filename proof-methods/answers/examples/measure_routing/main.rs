@@ -33,6 +33,8 @@
 //!
 //! The exact-g16 rows separate template generation and holder key validation.
 //! Additional age-* rows use the stored draft carrier for requested checks.
+//! join-absence, payment-bag and group-count use independently compiled
+//! draft plans with signed payment pages and a plain engine comparison.
 //! Its nested draft measurement uses a fresh stored request for each sample.
 //!
 //! A query a method refuses is reported with `admitted: false` and the
@@ -481,6 +483,7 @@ fn measure_selection(
     reps: usize,
 ) -> serde_json::Value {
     use sparq_zk_exact::service::StoredRequest;
+    let mut result = serde_json::Value::Null;
     let mut proof_bytes = 0;
     let mut proving = Vec::new();
     let mut verifying = Vec::new();
@@ -512,6 +515,10 @@ fn measure_selection(
             .expect("verified");
         verifying.push(start.elapsed().as_secs_f64() * 1e3);
         assert!(answer.answer);
+        result = answer
+            .select
+            .as_ref()
+            .map_or_else(|| serde_json::json!({"Ask":answer.answer}), |s| s.json());
         assert_eq!(answer.session, template.challenge);
         use base64::Engine;
         let wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -526,7 +533,7 @@ fn measure_selection(
             .len();
         size = bytes.len();
     }
-    serde_json::json!({"api":"draft","proof_bytes":proof_bytes,"presentation_bytes":size,"holder":stats(proving),"verifier":stats(verifying)})
+    serde_json::json!({"api":"draft","result":result,"proof_bytes":proof_bytes,"presentation_bytes":size,"holder":stats(proving),"verifier":stats(verifying)})
 }
 
 fn main() {
@@ -697,7 +704,8 @@ fn main() {
                         is_refusal(&e)
                             || (method == Method::ExactG16
                                 && e == Rejection::Refused
-                                && sparq_zk_exact::Plan::lower(q.query.text).is_err()),
+                                && !sparq_zk_exact::Plan::lower(q.query.text)
+                                    .is_ok_and(|p| p.is_age_profile())),
                         "{} {}: holder fails: {e:?} {}",
                         method.name(),
                         q.query.id,
@@ -815,4 +823,54 @@ fn exact_adapter() {
         prove(&method, &req, &wallet, &options()),
         Err(Rejection::Refused)
     );
+}
+
+#[test]
+#[ignore = "local Groth16 setup and SELECT carrier, run with --release"]
+fn exact_select_adapter() {
+    use sparq_zk_exact::{HolderCache, Setup};
+    let authority = Authority::generate();
+    let keys = authority.keys(Method::ExactG16);
+    let query = "SELECT (COUNT(*) AS ?n) { VALUES ?x { 1 1 2 } }";
+    let mut template = sparq_zk_exact::Request {
+        query: query.into(),
+        domain: fixtures::AUDIENCE.into(),
+        digest: [0; 32],
+        challenge: [1; 32],
+        verification_key: [0; 32],
+        from: 1,
+        until: 2,
+        max_bytes: 65536,
+        max_results: 64,
+        min_credentials: 1,
+        max_credentials: 1,
+        issuers: vec![],
+        checks: Default::default(),
+        allowed_types: vec![],
+        trust_list: None,
+        input_commitment: None,
+    };
+    let setup = Setup::generate_for(&template).unwrap();
+    let owner = setup.verifier().unwrap();
+    template.verification_key = owner.digest();
+    let holder = HolderCache::default()
+        .prefetch(template.verification_key, &setup.encode())
+        .unwrap();
+    let pm = ExactG16::new(owner, holder, fixtures::AUDIENCE, |_| Some(0)).unwrap();
+    let req = request(query, &keys, pm.declaration());
+    let wallet = authority.issue(Method::ExactG16, Variant::Base);
+    let mut p = prove(&pm, &req, &wallet, &options()).unwrap();
+    let store = Store::default();
+    let checked = verify(&pm, &req, &p.encode(), &verifier(&store)).unwrap();
+    let Answer::Select { variables, rows } = &mut p.result else {
+        panic!("expected bag")
+    };
+    assert_eq!(variables, &["n"]);
+    assert_eq!(
+        rows[0][0].as_deref(),
+        Some("\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>")
+    );
+    rows.push(rows[0].clone());
+    assert_ne!(checked.result, p.result);
+    assert!(verify(&pm, &req, &p.encode(), &verifier(&Store::default())).is_err());
 }

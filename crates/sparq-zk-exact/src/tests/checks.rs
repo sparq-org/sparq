@@ -82,7 +82,7 @@ fn policy(s: &Snapshot) -> Request {
 fn relation(r: &Request, w: &[&Imported], inputs: &Inputs<'_>) -> Relation {
     Relation::select(r, &r.admit(r.verification_key).unwrap(), w, inputs).unwrap()
 }
-fn valid(t: &Template, r: Relation) -> bool {
+pub(super) fn valid(t: &Template, r: Relation) -> bool {
     let Ok(a) = r.assign(t.variables) else {
         return false;
     };
@@ -226,7 +226,7 @@ fn status_bits_and_holder_signature() {
         proof.statement.answer,
         sparq_engine::ask(&graph, &r.query).unwrap()
     );
-    let t = local(r.shape());
+    let t = local(r.shape().unwrap());
     assert!(valid(&t, proof.clone()));
     for change in [
         |p: &mut Relation| p.slots[0].entries.swap(0, 1),
@@ -291,7 +291,7 @@ fn all_pairs_selection_and_graph_views() {
     let mut r = request([1; 32]);
     r.min_credentials = 0;
     r.max_credentials = 4;
-    let t = local(r.shape());
+    let t = local(r.shape().unwrap());
     let docs = [
         licence(1, &["2010-04-01"], false),
         licence(2, &["1999-04-01"], false),
@@ -351,7 +351,7 @@ fn all_pairs_selection_and_graph_views() {
     let nested = named
         .replace("GRAPH ?g", "GRAPH ?outer { GRAPH ?g")
         .replace(" FILTER", " } FILTER");
-    assert!(Plan::lower(&nested.replace("?outer", "?driver")).is_err());
+    assert!(Plan::age(&nested.replace("?outer", "?driver")).is_err());
     let by_issuer = |i| {
         let g = crate::admission::ISSUERS;
         let pred = crate::admission::VERIFIED;
@@ -407,7 +407,7 @@ fn scoped_shared_keys_and_complete_entries() {
     let b = Imported::import(&checked(1, Some(9), 2)).unwrap();
     let c = Imported::import(&checked(2, None, 3)).unwrap();
     let d = Imported::import(&checked(1, Some(10), 4)).unwrap();
-    let t = local(r.shape());
+    let t = local(r.shape().unwrap());
     let proof = relation(&r, &[&c, &a, &b, &d], &inputs);
     assert!(valid(&t, proof.clone()));
     for i in [0, 2] {
@@ -642,7 +642,7 @@ fn differential_checked_age() {
         snapshots: std::slice::from_ref(&s),
         agreement: None,
     };
-    let matrix = local(req.shape());
+    let matrix = local(req.shape().unwrap());
     let policy_query = format!(
         r#"
         PREFIX vc: <https://www.w3.org/2018/credentials#>

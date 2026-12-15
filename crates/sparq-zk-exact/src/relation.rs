@@ -61,6 +61,7 @@ impl Signature {
 
 #[derive(Clone)]
 pub struct Slot {
+    pub table: sparq_merkle_suite::columns::table::Table,
     pub selected: bool,
     pub index: usize,
     pub authorization: [Fr; 8],
@@ -69,6 +70,7 @@ pub struct Slot {
     pub header: [Fr; 2],
     pub graph: [Fr; 2],
     pub count: usize,
+    pub date_digest: Fr,
     pub dates: [u32; CAPACITY],
     pub issuer: EdwardsAffine,
     pub signature: Signature,
@@ -84,6 +86,7 @@ pub struct Slot {
 impl Slot {
     pub fn blank() -> Self {
         Self {
+            table: Default::default(),
             selected: false,
             index: 0,
             authorization: Default::default(),
@@ -92,6 +95,7 @@ impl Slot {
             header: Default::default(),
             graph: Default::default(),
             count: 0,
+            date_digest: Default::default(),
             dates: [0; CAPACITY],
             issuer: EdwardsAffine::generator(),
             signature: Default::default(),
@@ -140,7 +144,7 @@ pub struct Relation {
 impl Relation {
     pub fn template(shape: Shape) -> Self {
         Self {
-            statement: Statement::blank(shape),
+            statement: Statement::blank(shape.clone()),
             slots: vec![Slot::blank(); shape.slots as usize],
             blinder: Default::default(),
         }
@@ -250,6 +254,7 @@ impl ConstraintSynthesizer<Fr> for Relation {
             .shape
             .holder
             .then(|| sponge(&[constant(HOLDER), digest[0].clone(), digest[1].clone()]));
+        let mut db = crate::plan::Database::default();
         let mut prior: Vec<Prior> = vec![];
         let mut messages = vec![];
         let mut n = constant(0);
@@ -285,8 +290,30 @@ impl ConstraintSynthesizer<Fr> for Relation {
             let schema = alloc(slot.schema.into())?;
             schema.enforce_equal(&profile)?;
             schema.enforce_equal(&(Wire::from(live.clone()) * Fr::from(SCHEMA)))?;
-            let (count, column, hit) = slot.scan(cs.clone(), &cutoff, &live)?;
-            answer |= eligible.is_eq(&constant(1))? & (&issuer_only | hit);
+            let (count, column, roots) = if let Some(plan) = &x.shape.program {
+                // The age-only projection has no consumer in the algebra.
+                // Open the signed table count and carry the digest unchanged.
+                let count = alloc(Fr::from(slot.count as u64))?;
+                let column = alloc(slot.date_digest)?;
+                column.conditional_enforce_equal(&zero, &off)?;
+                count.conditional_enforce_equal(&zero, &off)?;
+                let _ = (&count - Wire::from(live.clone())).to_bits_le_with_top_bits_zero(6)?;
+                let roots = db.open(&cs, plan, slot, &live, eligible, &count)?;
+                (count, column, roots)
+            } else {
+                let (count, column, hit) = slot.scan(cs.clone(), &cutoff, &live)?;
+                answer |= eligible.is_eq(&constant(1))? & (&issuer_only | hit);
+                let roots = slot
+                    .table
+                    .roots
+                    .into_iter()
+                    .map(alloc)
+                    .collect::<Result<Vec<_>>>()?;
+                for root in &roots {
+                    root.conditional_enforce_equal(&zero, &off)?;
+                }
+                (count, column, roots)
+            };
             let salt = pair(slot.salt)?;
             let header = pair(slot.header)?;
             let graph = pair(slot.graph)?;
@@ -337,6 +364,7 @@ impl ConstraintSynthesizer<Fr> for Relation {
             signed.extend(stamps);
             signed.extend(holder.clone());
             signed.push(status);
+            signed.extend(roots);
             let message = sponge(&signed);
             slot.signature
                 .verify(cs.clone(), &live, &[kx, ky], slot.issuer, &message)?;
@@ -362,6 +390,9 @@ impl ConstraintSynthesizer<Fr> for Relation {
                 bound,
                 holder,
             });
+        }
+        if let Some(plan) = &x.shape.program {
+            answer = plan.enforce(&cs, &mut db, &x.release, &mut words)?;
         }
         let _ = (&n - minimum).to_bits_le_with_top_bits_zero(3)?;
         // Select the exact-length domain, including the empty selection.

@@ -25,7 +25,13 @@ pub(crate) fn check(
     let query = parse(&req.query)?;
     let pattern = admitted_pattern(method, &query)?;
     let mut patterns = Vec::new();
-    collect(pattern, method, &mut patterns)?;
+    if method.iri == sparq_zk_exact::METHOD && method.suite == sparq_merkle_suite::columns::SUITE {
+        // The exact method opens entire signed pages. It needs no list of
+        // statements to disclose. Both endpoints also check the key shape.
+        sparq_zk_exact::Plan::lower(&req.query).map_err(|_| Rejection::UnsupportedQuery)?;
+    } else {
+        collect(pattern, method, &mut patterns)?;
+    }
     if let Some(answer) = result {
         match (&query, answer) {
             (Query::Ask { .. }, Answer::Ask(value)) => {

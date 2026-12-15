@@ -210,7 +210,7 @@ to establish the answer.
 The verifier sees the masked statements and tested bounds. The lender demo's
 positive ASK hides the amount.
 
-## Exact age comparison
+## Exact bounded answers
 
 For the experimental `exact-g16` row, generate the verifier's own
 `sparq_zk_exact::Setup`, obtain `owner = setup.verifier()?` and call
@@ -236,7 +236,7 @@ See the
 [exact crate](../../crates/sparq-zk-exact/README.md) for designated trust,
 issuer assertions and the unaudited disclosure target.
 
-For checked exact ASK use the draft carrier directly. Set the credential
+For checked exact ASK or SELECT use the draft carrier directly. Set the credential
 minimum and maximum (up to four), `checks: Checks::default()` with the
 desired `validity_time`, `earliest_created` (Unix milliseconds),
 `holder_binding` (issuer IRIs, empty means all) and `status` overrides.
@@ -256,3 +256,55 @@ with local `Inputs { keys, snapshots, agreement }` and consent returning
 `Some(vec![0, 1])` for two entries, or `None` to refuse. Verify on the original
 stored request. Evidence verification alone never consumes a challenge.
 The routing driver records checked draft cases in separate `age-*` rows.
+
+For the experimental, externally unaudited `bag-64-bn254-v3` profile,
+regenerate keys and reissue [signed tables](../merkle-credentials/SKILL.md#signed-tables).
+`Setup::generate()` still selects the age and issuer template.
+Use `Setup::generate_for(&request)?` for general queries and set the maximum
+credential count, check flags and `max_results` before setup. The public
+template query travels in the artifact. Use public example constants.
+The holder recompiles this query and compares the actual request's algebra,
+page selection, variable wiring and bounds with the validated template.
+A new challenge, policy values or different scalar constants can reuse
+a key if the shape matches. Never select a plan from wallet contents.
+
+For example, try these queries with the draft carrier.
+
+```sparql
+PREFIX : <urn:payments:>
+ASK { ?s :account ?a . ?s :amount ?v . FILTER NOT EXISTS { ?s :returned true } }
+```
+
+```sparql
+PREFIX : <urn:payments:>
+SELECT ?g (COUNT(*) AS ?n) { ?s :category ?g } GROUP BY ?g HAVING (COUNT(*) > 1)
+```
+
+`Evidence::select` and `service::Acceptance::select` contain `Some(Select { variables, rows })`
+for SELECT, including the empty bag. The Boolean `answer` indicates nonemptiness.
+Each cell is an optional RDF term. `Select::json()` omits unbound variables.
+The carrier sorts binding objects by their serialized bytes and minimizes
+over result-local blank labels. The circuit checks the total and each
+distinct released row's frequency. The comparison adapter uses
+`Answer::Select` with N-Triples cells. Run the routing example with
+`ROUTING_QUERIES=join-absence,payment-bag,group-count` and `exact-g16`.
+
+The bounded algebra supports triple patterns, GRAPH, joins, OPTIONAL, MINUS,
+correlated EXISTS and NOT EXISTS, UNION, VALUES with UNDEF, projection,
+subqueries, variable or constant aliases, GROUP BY, COUNT, SUM, MIN, MAX,
+AVG, per-aggregate DISTINCT and HAVING. FILTER supports Boolean combinations,
+BOUND, sameTerm, IN and comparisons on variables or constants.
+Use homogeneous ordered families for MIN and MAX. Numeric inputs use signed
+integer or decimal values scaled by ten to the eighteenth power with magnitude
+below two to the ninety-sixth power after scaling. Computed numbers must fit
+signed 96 bits after scaling. AVG rounds ties away from zero. Other ordered
+keys cover booleans, valid profile dates and strings up to twelve UTF-8
+bytes, including language-tagged strings with the same normalized tag. Longer strings allow equality. Unsupported typed value operations
+can cause a private refusal. Identity and projection retain lexical forms.
+
+Each node allows up to sixteen columns and 8192 candidate rows. The compiler
+also limits total work, query length, constants and nodes. Use at most 256
+released rows and five distinct released blanks. A bound failure refuses
+the presentation without truncation. ORDER BY, solution DISTINCT, slicing,
+paths, graph results, external services and general function calls are outside
+this profile. The full draft carrier still needs independent review.
