@@ -1383,18 +1383,7 @@ where
         let graph = load_body_graph_in(&owned.dataset, &mut ledger)?;
         #[cfg(feature = "odrl-authz")]
         let policy_graph = if owned.carries_odrl {
-            Some(
-                ledger
-                    .with_dataset_bytes(|core| graph.union_metered(core))
-                    .map_err(|error| match error {
-                        sparq_core::meter::LoadError::Ledger(error) => body_budget_response(
-                            materialize_refusal_kind(&ledger.input_refusal(error)),
-                        ),
-                        sparq_core::meter::LoadError::Parse(_) => {
-                            json_error(StatusCode::BAD_REQUEST, "'dataset' is not valid N-Quads")
-                        }
-                    })?,
-            )
+            Some(odrl_policy_graph_in(&graph, &mut ledger)?)
         } else {
             None
         };
@@ -2711,24 +2700,33 @@ pub(crate) fn read_scoped_wac_allow(value: &str) -> String {
 /// a named graph would otherwise be INVISIBLE, silently dropping its prohibitions
 /// (fail-OPEN); the union projection makes it visible. Blank-node labels are
 /// document-scoped in N-Quads, so the projection preserves node identity across graph
-/// boundaries. Directly unit-tested. sq-lrtc3.1.
-#[cfg(all(test, feature = "odrl-authz"))]
-fn union_policy_graph_in(
-    dataset: &str,
+/// boundaries. Projects the already admitted dataset graph on the request ledger, so the
+/// dataset is parsed once. Directly unit-tested. sq-lrtc3.1.
+#[cfg(feature = "odrl-authz")]
+#[allow(clippy::result_large_err)]
+fn odrl_policy_graph_in(
+    graph: &sparq_core::Graph,
     ledger: &mut AuthLedger,
-) -> Result<sparq_core::Graph, sparq_core::meter::LoadError> {
-    ledger.with_dataset_bytes(|core| {
-        sparq_core::Graph::load_metered_with_base(dataset, "nquads", "urn:sparq:policy", core)
-    })
+) -> Result<sparq_core::Graph, Response> {
+    ledger
+        .with_dataset_bytes(|core| graph.union_metered(core))
+        .map_err(|error| match error {
+            sparq_core::meter::LoadError::Ledger(error) => {
+                body_budget_response(materialize_refusal_kind(&ledger.input_refusal(error)))
+            }
+            sparq_core::meter::LoadError::Parse(_) => {
+                json_error(StatusCode::BAD_REQUEST, "'dataset' is not valid N-Quads")
+            }
+        })
 }
 
+/// The request lane's own load-then-project sequence, for direct projection tests.
 #[cfg(all(test, feature = "odrl-authz"))]
-fn union_policy_graph(dataset: &str) -> Result<sparq_core::Graph, String> {
-    union_policy_graph_in(
-        dataset,
-        &mut AuthLedger::new(sparq_solid::default_auth_budget()),
-    )
-    .map_err(|e| e.to_string())
+#[allow(clippy::result_large_err)]
+fn union_policy_graph(dataset: &str) -> Result<sparq_core::Graph, Response> {
+    let mut ledger = AuthLedger::new(sparq_solid::default_auth_budget());
+    let graph = load_body_graph_in(dataset, &mut ledger)?;
+    odrl_policy_graph_in(&graph, &mut ledger)
 }
 
 /// The most (rule, evaluated target) pairs one ODRL lane request may evaluate, where the
@@ -2768,16 +2766,11 @@ fn apply_odrl_lane_in(
     mode: Mode,
     ledger: &mut AuthLedger,
 ) -> Result<(), Response> {
+    // The request lane's sequence (`body_store`): the policy comes from the admitted
+    // dataset graph's union projection, not a second parse of the body.
     odrl_request_context(req, mode)?;
-    let policy_graph =
-        union_policy_graph_in(&req.dataset, ledger).map_err(|error| match error {
-            sparq_core::meter::LoadError::Parse(_) => {
-                json_error(StatusCode::BAD_REQUEST, "'dataset' is not valid N-Quads")
-            }
-            sparq_core::meter::LoadError::Ledger(error) => {
-                body_budget_response(materialize_refusal_kind(&ledger.input_refusal(error)))
-            }
-        })?;
+    let graph = load_body_graph_in(&req.dataset, ledger)?;
+    let policy_graph = odrl_policy_graph_in(&graph, ledger)?;
     apply_odrl_graph_in(store, req, mode, &policy_graph, ledger)
 }
 
@@ -3871,6 +3864,25 @@ mod odrl_tests {
         let req = authz_req(format!("{wac}{}", prohibit_nq(ALICE)), Some(ALICE));
         let store = lane(&req, Mode::Read).expect("lane applies");
         assert!(!reads_n1(&store, ALICE), "ODRL prohibition must beat the WAC grant");
+        // The same prohibition split across two named graphs: its blank node is one node
+        // (document-scoped labels), so the projected rule still denies.
+        let split = prohibit_nq(ALICE)
+            .lines()
+            .enumerate()
+            .map(|(i, line)| {
+                let graph = if i == 0 { "a" } else { "b" };
+                format!(
+                    "{} <https://pod.ex/policies/{graph}> .\n",
+                    &line[..line.len() - 2]
+                )
+            })
+            .collect::<String>();
+        let req = authz_req(format!("{wac}{split}"), Some(ALICE));
+        let store = lane(&req, Mode::Read).expect("lane applies");
+        assert!(
+            !reads_n1(&store, ALICE),
+            "a split prohibition must still deny"
+        );
     }
 
     #[test]

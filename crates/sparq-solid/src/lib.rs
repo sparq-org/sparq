@@ -631,17 +631,7 @@ impl PodStore {
         &mut self,
         ledger: &mut AuthLedger,
     ) -> Result<MaterializeStats, String> {
-        let resources = self.enumerate_resources(ledger.materialize_deadline())?;
-        let stats = materialize::materialize_wac_in(&mut self.graph, self.auth_limits, ledger)?;
-        let provenance = std::mem::take(&mut self.acp_context.0);
-        self.acp_context.0 = self.existing_provenance(&provenance, false, &resources);
-        self.record_static_coverage();
-        self.view_dropped = false;
-        self.acp_uses_provenance = false;
-        self.installed_acp = Some(false);
-        self.reconcile_bridged_after_static()?;
-        self.reindex_with(ReindexScope::Full);
-        Ok(stats)
+        self.materialize_wac_ledger(ReindexScope::Full, ledger)
     }
 
     /// Materialize ACP using its stored context and the request's remaining ledger.
@@ -651,26 +641,7 @@ impl PodStore {
     ) -> Result<MaterializeStats, String> {
         self.usable_acp_context()?;
         let (provenance, credentials) = self.acp_context.clone();
-        let resources = self.enumerate_resources(ledger.materialize_deadline())?;
-        let stats = materialize::materialize_acp_in(
-            &mut self.graph,
-            &provenance,
-            &credentials,
-            self.auth_limits,
-            ledger,
-        )?;
-        self.acp_context = (
-            self.existing_provenance(&provenance, false, &resources),
-            credentials,
-        );
-        self.acp_uses_provenance = loader::control_documents_name_provenance(&self.graph);
-        self.acp_context_stale = false;
-        self.installed_acp = Some(true);
-        self.record_static_coverage();
-        self.view_dropped = false;
-        self.reconcile_bridged_after_static()?;
-        self.reindex_with(ReindexScope::Full);
-        Ok(stats)
+        self.materialize_acp_ledger(&provenance, &credentials, ReindexScope::Full, false, ledger)
     }
 
     /// [`PodStore::materialize_wac`] re-materializing the whole WAC view but invalidating the
@@ -679,18 +650,22 @@ impl PodStore {
     /// other pod's cached view (issue #1571). The public method keeps the full-clear default.
     /// sq-b7k7u.
     fn materialize_wac_scoped(&mut self, scope: ReindexScope) -> Result<MaterializeStats, String> {
+        self.materialize_wac_ledger(scope, &mut AuthLedger::new(self.auth_budget))
+    }
+
+    /// The one WAC install path: the store's own rebuilds and request-ledger builds
+    /// ([`PodStore::materialize_wac_in`]) differ only in the ledger they spend.
+    fn materialize_wac_ledger(
+        &mut self,
+        scope: ReindexScope,
+        ledger: &mut AuthLedger,
+    ) -> Result<MaterializeStats, String> {
         // The provenance pruning below enumerates this store's resources, which BUILDS their
         // container chains — so it is charged against the store's budget, and before the
         // materialization installs anything: a stored name past the enumeration caps refuses
         // the whole rebuild, fail-closed, with the view in force untouched.
-        let deadline = budget::MaterializeDeadline::new(self.auth_budget);
-        let resources = self.enumerate_resources(deadline)?;
-        let stats = materialize::materialize_wac_with_deadline(
-            &mut self.graph,
-            self.auth_limits,
-            self.auth_budget,
-            deadline,
-        )?;
+        let resources = self.enumerate_resources(ledger.materialize_deadline())?;
+        let stats = materialize::materialize_wac_in(&mut self.graph, self.auth_limits, ledger)?;
         // Stored creator and owner facts of resources gone with their access control resource
         // go at any rebuild, so an ACP view built later never revives them.
         let provenance = std::mem::take(&mut self.acp_context.0);
@@ -1155,16 +1130,32 @@ impl PodStore {
         scope: ReindexScope,
         supplied: bool,
     ) -> Result<MaterializeStats, String> {
-        // Metered, and before anything is installed — see [`PodStore::materialize_wac_scoped`].
-        let deadline = budget::MaterializeDeadline::new(self.auth_budget);
-        let resources = self.enumerate_resources(deadline)?;
-        let stats = materialize::materialize_acp_with_deadline(
+        self.materialize_acp_ledger(
+            provenance,
+            credentials,
+            scope,
+            supplied,
+            &mut AuthLedger::new(self.auth_budget),
+        )
+    }
+
+    /// The one ACP install path, shared with [`PodStore::materialize_acp_in`].
+    fn materialize_acp_ledger(
+        &mut self,
+        provenance: &AccessProvenance,
+        credentials: &VerifiedCredentials,
+        scope: ReindexScope,
+        supplied: bool,
+        ledger: &mut AuthLedger,
+    ) -> Result<MaterializeStats, String> {
+        // Metered, and before anything is installed — see [`PodStore::materialize_wac_ledger`].
+        let resources = self.enumerate_resources(ledger.materialize_deadline())?;
+        let stats = materialize::materialize_acp_in(
             &mut self.graph,
             provenance,
             credentials,
             self.auth_limits,
-            self.auth_budget,
-            deadline,
+            ledger,
         )?;
         // Kept for exactly the resources the view was built over (see [`loader::resources`]).
         self.acp_context = (
