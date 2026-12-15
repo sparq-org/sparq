@@ -57,6 +57,7 @@ fn nitro() -> (TeeAttestation, Rc<RefCell<TestNitro>>) {
     let module = Rc::new(RefCell::new(TestNitro::new()));
     let root = module.borrow().root.clone();
     let method = TeeAttestation::nitro(root, PCR0, MAX_AGE_MS)
+        .unwrap()
         .with_enclave(Box::new(NitroEnclave(module.clone())));
     (method, module)
 }
@@ -64,6 +65,7 @@ fn nitro() -> (TeeAttestation, Rc<RefCell<TestNitro>>) {
 fn confidential_space() -> TeeAttestation {
     let launcher = TokenAttester::new(cs_support::AUDIENCE, cs_support::FakeLauncher::default());
     TeeAttestation::confidential_space(cs_support::policy())
+        .unwrap()
         .with_enclave(Box::new(CsWorkload(RefCell::new(launcher))))
 }
 
@@ -120,7 +122,10 @@ fn envelope_binds(method: &dyn ProofMethod) -> (Request, AnswerPresentation, Wal
     );
     let mut tampered = p.clone();
     tampered.result = Answer::Ask(false);
-    assert!(verify(method, &req, &tampered.encode(), &verifier(&store)).is_err());
+    assert_eq!(
+        verify(method, &req, &tampered.encode(), &verifier(&store)),
+        Err(Rejection::ResultMismatch)
+    );
 
     // None of the refusals consumed the challenge; the first acceptance does.
     let accepted = verify(method, &req, &bytes, &verifier(&store)).unwrap();
@@ -219,7 +224,7 @@ fn confidential_space_token_is_bound_to_the_request_envelope() {
 #[test]
 fn tee_prover_without_an_enclave_is_unavailable() {
     let module = TestNitro::new();
-    let method = TeeAttestation::nitro(module.root.clone(), PCR0, MAX_AGE_MS);
+    let method = TeeAttestation::nitro(module.root.clone(), PCR0, MAX_AGE_MS).unwrap();
     let (wallet, keys) = bank();
     let req = request(POSITIVE, &keys, &[&method]);
     assert_eq!(
@@ -233,11 +238,63 @@ fn tee_entry_pins_the_measurement_in_the_request() {
     let (method, _) = nitro();
     let (wallet, keys) = bank();
     let req = request(POSITIVE, &keys, &[&method]);
-    let other = TeeAttestation::nitro(TestNitro::new().root, [0x43; 48], MAX_AGE_MS);
+    let other = TeeAttestation::nitro(TestNitro::new().root, [0x43; 48], MAX_AGE_MS).unwrap();
     assert_eq!(
         prove(&other, &req, &wallet, &options()),
         Err(Rejection::Pin)
     );
+}
+
+#[test]
+fn tee_entry_refuses_a_max_age_outside_its_range() {
+    let root = TestNitro::new().root;
+    for refused in [0, 600_001, u64::MAX] {
+        assert!(matches!(
+            TeeAttestation::nitro(root.clone(), PCR0, refused),
+            Err(Rejection::InvalidRequest)
+        ));
+        let mut policy = cs_support::policy();
+        policy.max_age_ms = refused;
+        assert!(matches!(
+            TeeAttestation::confidential_space(policy),
+            Err(Rejection::InvalidRequest)
+        ));
+    }
+    for accepted in [1, 600_000] {
+        let method = TeeAttestation::nitro(root.clone(), PCR0, accepted).unwrap();
+        assert_eq!(
+            method.declaration().parameters["maxAge"],
+            accepted.to_string()
+        );
+        let mut policy = cs_support::policy();
+        policy.max_age_ms = accepted;
+        TeeAttestation::confidential_space(policy).unwrap();
+    }
+}
+
+/// Inside the request window, evidence older than the entry's `maxAge` is
+/// refused, and the refusal leaves the challenge for a timely verification.
+#[test]
+fn tee_evidence_older_than_max_age_is_refused() {
+    for method in [nitro().0, confidential_space()] {
+        let (wallet, keys) = bank();
+        let req = request(POSITIVE, &keys, &[&method]);
+        let bytes = prove(&method, &req, &wallet, &options()).unwrap().encode();
+        let store = Store::default();
+        // Ten minutes on: inside the hour-long window, past the five-minute age.
+        let later = || now() + 600;
+        assert!(later() < req.valid_until);
+        let stale = Verifier {
+            audience: AUDIENCE,
+            now: &later,
+            challenges: &store,
+        };
+        assert_eq!(
+            verify(&method, &req, &bytes, &stale),
+            Err(Rejection::InvalidProof)
+        );
+        verify(&method, &req, &bytes, &verifier(&store)).unwrap();
+    }
 }
 
 #[test]

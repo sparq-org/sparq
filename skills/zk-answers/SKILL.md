@@ -74,7 +74,9 @@ evidence hooks on the trait alone do not implement the protocol checks.
 - `DisclosedReevaluation` (`disclosed-reevaluation:v1`) and `TeeAttestation`
   (`tee-attestation:v1`) read `Wallet::ed25519` and bind the request digest as
   the V5 nonce. Build the TEE verifier with `TeeAttestation::nitro(root, pcr0,
-  max_age_ms)` or `TeeAttestation::confidential_space(policy)`; the prover also
+  max_age_ms)` or `TeeAttestation::confidential_space(policy)`; both return
+  `Err(Rejection::InvalidRequest)` for a `maxAge` outside `MAX_AGE_RANGE_MS`
+  (1 to 600000 ms). The prover also
   needs `.with_enclave(Box::new(enclave))`, an `Enclave` that runs one
   `EnclaveRequest` and returns its `EnclaveResponse`. Without one, `prove`
   returns `Rejection::BackendUnavailable`. Do not call `sparq_vcq_tee::verify`

@@ -11,8 +11,8 @@ mod vm;
 mod zkrdf;
 
 pub use attested::{
-    DisclosedReevaluation, Enclave, EnclaveRequest, EnclaveResponse, NitroPolicy, TeeAttestation,
-    TeePlatform, TeeProof,
+    DisclosedReevaluation, Enclave, EnclaveRequest, EnclaveResponse, MAX_AGE_RANGE_MS, NitroPolicy,
+    TeeAttestation, TeePlatform, TeeProof,
 };
 pub use circuit::Circuit;
 pub use disclosure::{

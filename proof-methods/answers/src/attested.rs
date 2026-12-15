@@ -116,25 +116,46 @@ struct TeeEvidence {
     attestation: TeeProof,
 }
 
+/// The `maxAge` values an entry may declare, in milliseconds (TEE-8).
+pub const MAX_AGE_RANGE_MS: std::ops::RangeInclusive<u64> = 1..=600_000;
+
+fn checked_max_age(max_age_ms: u64) -> Outcome<()> {
+    if MAX_AGE_RANGE_MS.contains(&max_age_ms) {
+        Ok(())
+    } else {
+        Err(Rejection::InvalidRequest)
+    }
+}
+
 impl TeeAttestation {
     /// An `aws-nitro` entry for one enclave image measurement.
-    pub fn nitro(root: Vec<u8>, pcr0: [u8; 48], max_age_ms: u64) -> Self {
-        Self {
+    ///
+    /// # Errors
+    /// [`Rejection::InvalidRequest`] when `max_age_ms` is outside
+    /// [`MAX_AGE_RANGE_MS`].
+    pub fn nitro(root: Vec<u8>, pcr0: [u8; 48], max_age_ms: u64) -> Outcome<Self> {
+        checked_max_age(max_age_ms)?;
+        Ok(Self {
             platform: TeePlatform::Nitro(NitroPolicy {
                 root,
                 pcr0: vec![pcr0],
                 max_age_ms,
             }),
             enclave: None,
-        }
+        })
     }
 
     /// A `gcp-confidential-space` entry for `policy`.
-    pub fn confidential_space(policy: cs::TrustPolicy) -> Self {
-        Self {
+    ///
+    /// # Errors
+    /// [`Rejection::InvalidRequest`] when `policy.max_age_ms` is outside
+    /// [`MAX_AGE_RANGE_MS`].
+    pub fn confidential_space(policy: cs::TrustPolicy) -> Outcome<Self> {
+        checked_max_age(policy.max_age_ms)?;
+        Ok(Self {
             platform: TeePlatform::ConfidentialSpace(policy),
             enclave: None,
-        }
+        })
     }
 
     /// The enclave the prover sends guest inputs to.
