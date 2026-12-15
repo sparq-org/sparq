@@ -44,7 +44,7 @@ fn seed(dir: &Path) -> (Graph, Model) {
         model.insert(i, BTreeSet::from([0]));
     }
     graph.save(dir).unwrap();
-    (Graph::open(dir).unwrap(), model)
+    (Graph::open_with_slots(dir).unwrap(), model)
 }
 fn state(graph: &Graph) -> BTreeMap<String, BTreeSet<String>> {
     fn triples(g: &Graph) -> BTreeSet<String> {
@@ -695,7 +695,7 @@ fn compact_child_logs_require_write_access_at_writable_open() {
             let cut = path.clone();
             fault::deny_when(move |step, p| step == "replay-log-open-write" && p == cut);
             assert_eq!(state(&Graph::open_read_only(dir).unwrap()), before);
-            let result = Graph::open(dir);
+            let result = Graph::open_with_slots(dir);
             assert_eq!(
                 fault::disarm(),
                 1,
@@ -703,7 +703,7 @@ fn compact_child_logs_require_write_access_at_writable_open() {
             );
             assert!(matches!(result, Err(e) if e.kind() == PermissionDenied), "{path:?}");
             if std::fs::OpenOptions::new().write(true).open(&path).is_err() {
-                assert!(matches!(Graph::open(dir), Err(e) if e.kind() == PermissionDenied));
+                assert!(matches!(Graph::open_with_slots(dir), Err(e) if e.kind() == PermissionDenied));
             }
             assert_eq!(std::fs::read(&path).unwrap(), contents);
             assert_eq!(std::fs::read(TxnJournal::path(dir)).unwrap(), redo);
@@ -769,9 +769,9 @@ fn missing_compact_child_logs_require_a_writable_directory() {
             };
             let path = absent.clone();
             fault::deny_when(move |step, p| step == "replay-log-create-probe" && p == path);
-            let injected = Graph::open(dir);
+            let injected = Graph::open_with_slots(dir);
             let fired = fault::disarm();
-            let actual = real_denial.then(|| Graph::open(dir));
+            let actual = real_denial.then(|| Graph::open_with_slots(dir));
             mode(0o700);
             assert!(
                 matches!(injected, Err(e) if e.kind() == PermissionDenied),

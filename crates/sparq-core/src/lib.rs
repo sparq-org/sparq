@@ -53,6 +53,10 @@ pub mod meter;
 mod named_index;
 #[cfg(test)]
 mod named_index_tests;
+mod named_slot;
+pub use named_slot::NamedGraph;
+#[cfg(all(test, feature = "mmap"))]
+mod named_slot_tests;
 pub mod net;
 mod nt;
 pub mod percent;
@@ -163,7 +167,7 @@ pub struct Graph {
     /// graph's are added, replaced and removed with [`add_named`](Self::add_named),
     /// [`set_named`](Self::set_named), [`remove_named`](Self::remove_named) and the like, which
     /// refuse a directory-backed graph on either side.
-    named: Vec<(Term, Graph)>,
+    named: Vec<(Term, NamedGraph)>,
     /// Exact term identity to Vec positions; independent of the prefix index and durable slots.
     named_index: named_index::NamedIndex,
     /// (sq-zz8z, gh-51) Lazily-built sorted permutation of `named` indices, ordered by
@@ -207,6 +211,41 @@ pub struct Graph {
     /// a log it can trust (see [`restore_in_place`](Self::restore_in_place)). `None` normally.
     #[cfg(feature = "mmap")]
     detached: Option<Detached>,
+}
+
+/// The slot id of `dir` when it is a slot directory directly under `named_dir`.
+#[cfg(feature = "mmap")]
+fn slot_of(dir: &std::path::Path, named_dir: &std::path::Path) -> Option<u32> {
+    if dir.parent() != Some(named_dir) {
+        return None;
+    }
+    parse_slot_name(dir.file_name()?.to_str()?)
+}
+
+#[cfg(feature = "mmap")]
+impl NamedGraph {
+    /// [`Graph::named_slot_in`], answered without opening an unopened slot.
+    fn slot_in(&self, named_dir: &std::path::Path) -> Option<u32> {
+        match self.pending() {
+            Some(slot) => slot_of(&slot.dir, named_dir),
+            None => self.named_slot_in(named_dir),
+        }
+    }
+
+    /// Whether this open handle's slot `path` was replaced or removed since it opened. An
+    /// unopened slot opens from the current layout, so it is never stale.
+    fn replaced_since_open(&self, path: &std::path::Path) -> bool {
+        self.opened()
+            .is_some_and(|g| g.tree.replaced_since(path, g.generation).is_some())
+    }
+}
+
+/// Named graphs that are already open, as stored in [`Graph::named`].
+fn wrap_named(graphs: impl IntoIterator<Item = (Term, Graph)>) -> Vec<(Term, NamedGraph)> {
+    graphs
+        .into_iter()
+        .map(|(name, g)| (name, NamedGraph::new(g)))
+        .collect()
 }
 
 /// Why a graph refuses every write ([`Graph::check_writable`]).
@@ -1377,7 +1416,7 @@ impl Graph {
             }
         }
         let mut g = g.unwrap_or_else(|| build_terms(&[]));
-        g.named = named;
+        g.named = wrap_named(named);
         g.named_changed();
         Ok(g)
     }
@@ -1437,7 +1476,7 @@ impl Graph {
             }
         }
         let mut g = main.unwrap_or_else(|| Self::build(Dict::new(), Vec::new()));
-        g.named = named;
+        g.named = wrap_named(named);
         g.named_changed();
         Ok(g)
     }
@@ -1513,7 +1552,7 @@ impl Graph {
             }
         }
         let mut g = main.unwrap_or_else(|| Self::build(Dict::new(), Vec::new()));
-        g.named = named;
+        g.named = wrap_named(named);
         g.named_changed();
         Ok(g)
     }
@@ -1668,7 +1707,7 @@ impl Graph {
     /// pass `&graph` directly to scope introspect/sim/vectors to the default graph.
     #[inline]
     pub fn named_graph(&self, name: &Term) -> Option<&Graph> {
-        self.named_graph_index(name).map(|i| &self.named[i].1)
+        self.named_graph_index(name).map(|i| &*self.named[i].1)
     }
 
     /// The first position of the exact name term in [`named`](Self::named), or `None`.
@@ -1679,10 +1718,11 @@ impl Graph {
         self.named_index.positions(&self.named, name).map(|p| p.first)
     }
 
-    /// The named graphs, in their (positional) order: each a self-contained `Graph`, keyed by
-    /// its name term.
+    /// The named graphs, in their (positional) order: each a self-contained graph (read
+    /// through [`NamedGraph`]'s `Deref`), keyed by its name term. A store's named graph opens
+    /// its slot the first time it is read; names never open a slot.
     #[inline]
-    pub fn named(&self) -> &[(Term, Graph)] {
+    pub fn named(&self) -> &[(Term, NamedGraph)] {
         &self.named
     }
 
@@ -1740,12 +1780,12 @@ impl Graph {
     }
 
     fn push_named(&mut self, name: Term, graph: Graph) {
-        self.named.push((name, graph));
+        self.named.push((name, NamedGraph::new(graph)));
         self.named_index.append(&self.named);
         *self.graph_prefix_index.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    fn remove_named_at(&mut self, i: usize) -> (Term, Graph) {
+    fn remove_named_at(&mut self, i: usize) -> (Term, NamedGraph) {
         self.named_index.remove(&self.named, i);
         let removed = self.named.remove(i);
         *self.graph_prefix_index.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1753,7 +1793,7 @@ impl Graph {
     }
 
     #[cfg(all(test, feature = "mmap"))]
-    fn pop_named(&mut self) -> Option<(Term, Graph)> {
+    fn pop_named(&mut self) -> Option<(Term, NamedGraph)> {
         let i = self.named.len().checked_sub(1)?;
         Some(self.remove_named_at(i))
     }
@@ -1779,7 +1819,7 @@ impl Graph {
         for (_, g) in &graphs {
             self.check_named_insertable(g)?;
         }
-        self.named.extend(graphs);
+        self.named.extend(wrap_named(graphs));
         self.named_changed();
         Ok(())
     }
@@ -1801,7 +1841,8 @@ impl Graph {
                          the durable methods"
                     ));
                 }
-                Some(std::mem::replace(&mut self.named[i].1, g))
+                let old = std::mem::replace(&mut self.named[i].1, NamedGraph::new(g));
+                Some(old.try_into_graph().map_err(|e| e.to_string())?)
             }
             None => {
                 self.push_named(name, g);
@@ -1822,7 +1863,7 @@ impl Graph {
         };
         self.check_named_movable_from(i)?;
         let removed = self.remove_named_at(i).1;
-        Ok(Some(removed))
+        removed.try_into_graph().map(Some).map_err(|e| e.to_string())
     }
 
     /// Keeps only the named graphs for which `keep(name, graph)` is true, in order. Refused,
@@ -1847,7 +1888,10 @@ impl Graph {
         self.check_named_movable_from(0)?;
         let taken = std::mem::take(&mut self.named);
         self.named_changed();
-        Ok(taken)
+        taken
+            .into_iter()
+            .map(|(name, g)| Ok((name, g.try_into_graph().map_err(|e| e.to_string())?)))
+            .collect()
     }
 
     /// Applies a delta to the named graph at position `i` (in [`named`](Self::named)): logged
@@ -1865,7 +1909,14 @@ impl Graph {
             .named
             .get_mut(i)
             .ok_or_else(|| format!("no named graph at position {i} (there are {n})"))?;
-        g.apply_delta(inserts, deletes)
+        g.try_graph_mut()
+            .map_err(|e| e.to_string())?
+            .apply_delta(inserts, deletes)
+    }
+
+    /// The named graph at position `i`, its slot opened for writing when needed.
+    fn named_mut(&mut self, i: usize) -> Result<&mut Graph, String> {
+        self.named[i].1.try_graph_mut().map_err(|e| e.to_string())
     }
 
     /// Replaces this graph's default graph with the one `rebuild` makes from its dictionary and
@@ -2179,6 +2230,7 @@ impl Graph {
     #[cfg(feature = "mmap")]
     pub fn save(&self, dir: &std::path::Path) -> std::io::Result<()> {
         let owned = self.lock_to_write(dir)?;
+        self.open_all_named()?;
         self.tree.checkpoint()?;
         self.save_unlocked(&owned.dir, Role::Root)
     }
@@ -2324,30 +2376,89 @@ impl Graph {
         publish_named_manifest(dir, &[&named_dir], &entries, next_slot)
     }
 
-    /// Opens manifest-declared named slots with their per-graph WALs and returns the next
+    /// Declares the manifest's named slots, each opened on first access, and returns the next
     /// allocation id. A missing manifest denotes a default-only store. Malformed or
-    /// unsupported manifests are refused.
+    /// unsupported manifests are refused. No slot directory is read here: a slot's layout
+    /// check, swap recovery and log replay run when it opens ([`Graph::open_deferred_slot`]).
     #[cfg(feature = "mmap")]
     fn open_named(
         dir: &std::path::Path,
         lock: &Option<std::sync::Arc<dir_lock::DirLock>>,
         writable: bool,
-    ) -> std::io::Result<(Vec<(Term, Graph)>, u32)> {
+    ) -> std::io::Result<(Vec<(Term, NamedGraph)>, u32)> {
         let named_dir = dir.join(NAMED_SUBDIR);
         check_named_container(&named_dir)?;
         let manifest = read_named_manifest_inner(&dir.join(NAMED_MANIFEST), writable)?
             .unwrap_or(NamedManifest { entries: Vec::new(), next_slot: 0 });
-        // open_dir validated the declared tree before recovery. Each child's
-        // open recovers its swap and checks the restored directory.
         let mut out = Vec::new();
         out.try_reserve(manifest.entries.len())
             .map_err(std::io::Error::other)?;
         for (slot, name) in manifest.entries {
             let sub_dir = named_dir.join(slot.to_string());
-            let sub = Graph::open_dir_unswept(&sub_dir, lock.clone(), writable, Role::Child)?;
-            out.push((name, sub));
+            out.push((name, NamedGraph::deferred(sub_dir, lock.clone(), writable)));
         }
         Ok((out, manifest.next_slot))
+    }
+
+    /// Opens every named slot of this tree that is not open yet, so a whole-tree operation
+    /// reports a slot that cannot be opened as an error before it changes anything.
+    #[cfg(feature = "mmap")]
+    fn open_all_named(&self) -> std::io::Result<()> {
+        for (_, sub) in &self.named {
+            sub.try_graph()?.open_all_named()?;
+        }
+        Ok(())
+    }
+
+    /// TEST: [`open`](Self::open), then open every named slot and sweep the undeclared
+    /// residue that a store sweeps once all its declared slots are open.
+    #[cfg(all(test, feature = "mmap"))]
+    fn open_with_slots(dir: &std::path::Path) -> std::io::Result<Graph> {
+        let graph = Self::open(dir)?;
+        graph.open_all_named()?;
+        let dir = graph.persist_dir().expect("a directory-backed graph");
+        graph.sweep_undeclared_named(&dir)?;
+        Ok(graph)
+    }
+
+    /// Opens one declared slot on its first access, as an eager open of the store would have:
+    /// its declared layout is checked, a swap or drop a crash interrupted is recovered, its
+    /// logs are replayed (on disk when writable, in memory otherwise), its own undeclared
+    /// residue is swept, and it joins the store's durable tree.
+    #[cfg(feature = "mmap")]
+    fn open_deferred_slot(slot: &named_slot::PendingSlot) -> std::io::Result<Graph> {
+        let source = named_slot_source(&slot.dir)?;
+        validate_named_container(&source)?;
+        // A frozen store opens a slot without writing to it, its logs replayed in memory, as a
+        // frozen store re-opened read-only would be. A poisoned tree still recovers the slot's
+        // own logs, as the store's open would have; the slot then refuses writes with the tree.
+        let writable = slot.writable && slot.frozen.is_none();
+        if !slot.writable {
+            if let Some(why) = needs_writable_open(&slot.dir)? {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "{} cannot be opened read-only: {why}. Open the store writable once to \
+                         recover it",
+                        slot.dir.display()
+                    ),
+                ));
+            }
+        }
+        let mut g = Self::open_dir_unswept(&slot.dir, slot.lock.clone(), writable, Role::Child)?;
+        if writable {
+            g.sweep_undeclared_named(&slot.dir)?;
+        } else {
+            g.replay_logs_in_memory(&slot.dir)?;
+        }
+        if let Some(tree) = &slot.tree {
+            g.tree = std::sync::Arc::clone(tree);
+            g.share_tree();
+        }
+        if let Some(why) = &slot.frozen {
+            g.detach(why);
+        }
+        Ok(g)
     }
 
     /// Decodes any block-compressed permutation indexes into raw RAM (the load-time
@@ -2375,6 +2486,11 @@ impl Graph {
     /// refused (`InvalidInput`): open its root.
     /// Writable open checks that existing logs can be written and that missing logs can be
     /// created. Missing logs in compact children remain absent until their first append.
+    ///
+    /// Named graphs open on first access ([`NamedGraph`]): this open reads the manifest and
+    /// replays the root's logs (opening only the named graphs its journal names), so its cost
+    /// does not grow with the number of named graphs. Each named graph's slot is checked,
+    /// recovered and replayed as above when it is first read or written.
     #[cfg(feature = "mmap")]
     pub fn open(dir: &std::path::Path) -> std::io::Result<Graph> {
         let owned = claim_store(dir, Claim::Open, |_, _| Ok(()))?;
@@ -2451,7 +2567,7 @@ impl Graph {
         writable: bool,
         role: Role,
     ) -> std::io::Result<Graph> {
-        validate_declared_named_layout(dir)?;
+        validate_named_container(dir)?;
         let graph = Self::open_dir_unswept(dir, lock, writable, role)?;
         if writable {
             graph.sweep_undeclared_named(dir)?;
@@ -2459,19 +2575,20 @@ impl Graph {
         Ok(graph)
     }
 
-    /// Cleans residue only after every declared descendant has opened successfully.
+    /// Cleans undeclared slot residue once every declared slot has opened (and so passed its
+    /// layout check); until then a damaged layout leaves every slot as it is. Residue left in
+    /// place is harmless: new slots skip existing directories, and a compaction writes a fresh
+    /// tree. Each declared slot sweeps its own residue when it opens.
     #[cfg(feature = "mmap")]
     fn sweep_undeclared_named(&self, dir: &std::path::Path) -> std::io::Result<()> {
         debug_assert!(self.lock.is_some());
-        let named_dir = dir.join(NAMED_SUBDIR);
+        if !self.named.iter().all(|(_, g)| g.is_open()) {
+            return Ok(());
+        }
         let entries = read_named_manifest(dir)?
             .map(|m| m.entries)
             .unwrap_or_default();
-        sweep_named_slots(&named_dir, &entries)?;
-        for ((_, child), (slot, _)) in self.named.iter().zip(entries) {
-            child.sweep_undeclared_named(&named_dir.join(slot.to_string()))?;
-        }
-        Ok(())
+        sweep_named_slots(&dir.join(NAMED_SUBDIR), &entries)
     }
 
     /// Opens and replays the complete declared tree before the caller starts its sweep.
@@ -2482,6 +2599,10 @@ impl Graph {
         writable: bool,
         role: Role,
     ) -> std::io::Result<Graph> {
+        #[cfg(test)]
+        if role == Role::Child {
+            named_slot::slot_visits::record();
+        }
         // The internals are checked before recovery touches anything (no link is followed),
         // and again on what recovery put back.
         check_store_internals(dir)?;
@@ -2686,9 +2807,9 @@ impl Graph {
                 };
                 if let Some(i) = idx {
                     if insert {
-                        self.named[i].1.apply_delta(&[t], &[])?;
+                        self.named_mut(i)?.apply_delta(&[t], &[])?;
                     } else {
-                        self.named[i].1.apply_delta(&[], &[t])?;
+                        self.named_mut(i)?.apply_delta(&[], &[t])?;
                     }
                 }
             }
@@ -3680,11 +3801,12 @@ impl Graph {
         self.fork_with_named(selected.into_iter().map(|i| &self.named[i]))
     }
 
-    fn fork_with_named<'a>(&self, named: impl Iterator<Item = &'a (Term, Graph)>) -> Graph {
+    fn fork_with_named<'a>(&self, named: impl Iterator<Item = &'a (Term, NamedGraph)>) -> Graph {
+        // A fork reads its named graphs as they are now, so an unopened slot opens first.
         let named: Vec<_> = named.map(|(name, g)| {
             #[cfg(test)]
             scoped_fork_cost::NAMED_FORKS.with(|count| count.set(count.get() + 1));
-            (name.clone(), g.fork())
+            (name.clone(), NamedGraph::new(g.fork()))
         }).collect();
         Graph {
             dict: self.dict.fork(),
@@ -4025,9 +4147,11 @@ impl Graph {
         if self.txn_poisoned() {
             return Err("the txn journal keeps a failed commit; reopen the graph first".to_owned());
         }
+        // An unopened slot has no journal attached; the shared tree flag is checked above.
         self.named
             .iter()
-            .try_for_each(|(_, g)| g.refuse_while_txn_poisoned())
+            .filter_map(|(_, g)| g.opened())
+            .try_for_each(Graph::refuse_while_txn_poisoned)
     }
 
     /// Whether the shared tree or this journal currently refuses durable writes.
@@ -4082,6 +4206,11 @@ impl Graph {
         let generation = tree.generation();
         self.generation = generation;
         for (_, sub) in &mut self.named {
+            // An unopened slot joins the tree when it opens.
+            if let Some(slot) = sub.pending_mut() {
+                slot.tree = Some(std::sync::Arc::clone(&tree));
+                continue;
+            }
             sub.tree = std::sync::Arc::clone(&tree);
             sub.generation = generation;
             sub.share_tree();
@@ -4156,7 +4285,7 @@ impl Graph {
         match self.named_graph_index(name) {
             Some(i) => {
                 self.refuse_while_txn_poisoned()?;
-                self.named[i].1.clear_default_durable()?;
+                self.named_mut(i)?.clear_default_durable()?;
                 Ok(true)
             }
             None => Ok(false),
@@ -4204,6 +4333,8 @@ impl Graph {
         dir: &std::path::Path,
     ) -> Result<bool, String> {
         self.begin_durable_write()?;
+        // Recover and replay the slot before it is dropped, as an eager open would have.
+        self.named_mut(idx)?;
         let named_dir = dir.join(NAMED_SUBDIR);
         let child = &self.named[idx].1;
         if child
@@ -4375,10 +4506,10 @@ impl Graph {
                 None => self.apply_delta(&ins, &del)?,
                 Some(name) => {
                     if let Some(i) = self.named_graph_index(&name) {
-                        self.named[i].1.apply_delta(&ins, &del)?;
+                        self.named_mut(i)?.apply_delta(&ins, &del)?;
                     } else if !ins.is_empty() {
                         let i = self.ensure_named(&name)?;
-                        self.named[i].1.apply_delta(&ins, &[])?;
+                        self.named_mut(i)?.apply_delta(&ins, &[])?;
                     } // deletes against an absent graph: no-op
                 }
             }
@@ -4436,14 +4567,14 @@ impl Graph {
             );
         let mut removed_slot = None;
         for (i, (name, sub)) in self.named.iter().enumerate() {
-            let slot = sub.named_slot_in(named_dir).ok_or_else(|| {
+            let slot = sub.slot_in(named_dir).ok_or_else(|| {
                 format!(
                     "the named graph {name} does not live in a slot of its own under {}",
                     named_dir.display()
                 )
             })?;
             let path = named_dir.join(slot.to_string());
-            if sub.tree.replaced_since(&path, sub.generation).is_some() {
+            if sub.replaced_since_open(&path) {
                 return Err(format!(
                     "the named graph {name} refers to a replaced directory {}",
                     path.display()
@@ -4473,11 +4604,7 @@ impl Graph {
 
     #[cfg(feature = "mmap")]
     fn named_slot_in(&self, named_dir: &std::path::Path) -> Option<u32> {
-        let dir = self.wal.dir()?;
-        if dir.parent() != Some(named_dir) {
-            return None;
-        }
-        parse_slot_name(dir.file_name()?.to_str()?)
+        slot_of(&self.wal.dir()?, named_dir)
     }
 
     #[cfg(feature = "mmap")]
@@ -4637,6 +4764,9 @@ impl Graph {
         self.wal.refuse_if_poisoned("a compaction")?;
         #[cfg(feature = "mmap")]
         self.begin_durable_write()?;
+        // A compaction rewrites the whole tree, so every slot is opened (and recovered) first.
+        #[cfg(feature = "mmap")]
+        self.open_all_named().map_err(|e| e.to_string())?;
         // A directory-backed graph compacts its complete tree in one image swap.
         #[cfg(feature = "mmap")]
         if self.wal.is_durable() {
@@ -5054,11 +5184,8 @@ impl Graph {
     #[cfg(feature = "mmap")]
     fn replay_logs_in_memory(&mut self, dir: &std::path::Path) -> std::io::Result<()> {
         self.replay_wal_in_memory(dir)?;
-        if let Some(manifest) = read_named_manifest(dir)? {
-            for ((_, sub), (slot, _)) in self.named.iter_mut().zip(manifest.entries) {
-                sub.replay_logs_in_memory(&dir.join(NAMED_SUBDIR).join(slot.to_string()))?;
-            }
-        }
+        // Declared named graphs replay their own logs when their slots open, before any
+        // journal record below is applied to them.
         for op in TxnJournal::read(dir, LogReplay::ReadOnly)?.0 {
             let (insert, slot, triple) = match op {
                 TxnOp::Insert { slot, triple } => (true, slot, Some(triple)),
@@ -5073,7 +5200,7 @@ impl Graph {
             let target = match slot {
                 None => &mut *self,
                 Some(name) => match self.named_graph_index(&name) {
-                    Some(i) => &mut self.named[i].1,
+                    Some(i) => self.named[i].1.try_graph_mut()?,
                     None if insert => {
                         let mut sub = Graph::new();
                         sub.detached = self.detached.clone();
@@ -5116,7 +5243,10 @@ impl Graph {
             frozen: true,
         });
         for (_, sub) in &mut self.named {
-            sub.detach(why);
+            match sub.pending_mut() {
+                Some(slot) => slot.frozen = Some(why.to_owned()),
+                None => sub.detach(why),
+            }
         }
     }
 
@@ -5268,6 +5398,9 @@ impl Graph {
         self.wal.refuse_if_poisoned("a vacuum")?;
         #[cfg(feature = "mmap")]
         self.begin_durable_write()?;
+        // A vacuum re-interns the whole tree, so every slot is opened (and recovered) first.
+        #[cfg(feature = "mmap")]
+        self.open_all_named().map_err(|e| e.to_string())?;
         #[cfg(feature = "mmap")]
         self.checkpoint_before_base_rewrite().map_err(|e| e.to_string())?;
         // Re-intern the whole live dataset into a fresh graph with an EMPTY dictionary, so any
@@ -6026,6 +6159,19 @@ fn check_named_container(path: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
+/// Checks the declared layout of `dir` itself without recovering or removing anything and
+/// without reading any declared slot: each slot is checked when it opens. An interrupted drop
+/// still has its whole recorded layout checked, as its recovery rewrites the slot set.
+#[cfg(feature = "mmap")]
+fn validate_named_container(dir: &std::path::Path) -> std::io::Result<()> {
+    check_store_internals(dir)?;
+    if let Some(plan) = plan_named_drop(dir)? {
+        return validate_declared_named_slots(&plan.agreeing, &plan.entries);
+    }
+    read_named_manifest(dir)?;
+    check_named_container(&dir.join(NAMED_SUBDIR))
+}
+
 /// Checks the effective declared layout without recovering or removing any directory.
 #[cfg(feature = "mmap")]
 fn validate_declared_named_layout(dir: &std::path::Path) -> std::io::Result<()> {
@@ -6056,6 +6202,8 @@ fn validate_declared_named_slots(
 /// The live child, or the recorded image that a missing child's swap would recover.
 #[cfg(feature = "mmap")]
 fn named_slot_source(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    #[cfg(test)]
+    named_slot::slot_visits::record();
     let missing = match check_named_slot(path) {
         Ok(()) => return Ok(path.to_path_buf()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => e,
@@ -6886,8 +7034,9 @@ fn hard_links(_path: &std::path::Path, _meta: &std::fs::Metadata) -> std::io::Re
     Ok(1)
 }
 
-/// What in the resolved graph directory `dir` (or a named graph in it) only a writable open
-/// may touch, if anything: the residue of an interrupted directory swap or drop.
+/// What in the resolved graph directory `dir` (or its named-graph container) only a writable
+/// open may touch, if anything: the residue of an interrupted directory swap or drop. A named
+/// graph's own directory is checked when its slot opens read-only.
 #[cfg(feature = "mmap")]
 fn needs_writable_open(dir: &std::path::Path) -> std::io::Result<Option<String>> {
     // Links first: past this, nothing in `dir` or its `named/` is a symbolic link, so the walk
@@ -6919,7 +7068,6 @@ fn needs_writable_open(dir: &std::path::Path) -> std::io::Result<Option<String>>
         }
     }
     if named.is_dir() {
-        let mut children = Vec::new();
         for entry in std::fs::read_dir(&named)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -6935,17 +7083,8 @@ fn needs_writable_open(dir: &std::path::Path) -> std::io::Result<Option<String>>
                     entry.path().display()
                 )));
             }
-            if entry.file_type()?.is_dir() {
-                children.push(entry.path());
-            }
         }
-        // Classify staging before descending into live children, so a sibling found
-        // through case-insensitive lookup gets the same named-swap diagnostic.
-        for child in children {
-            if let Some(why) = needs_writable_open(&child)? {
-                return Ok(Some(why));
-            }
-        }
+        // Each named graph's own directory is checked when its slot opens read-only.
     }
     Ok(None)
 }
@@ -16113,7 +16252,7 @@ mod tests {
         .unwrap();
         let slot = dir.join(NAMED_SUBDIR).join("0");
         write_store_marker(&slot, Role::Root).unwrap();
-        match Graph::open(&dir) {
+        match Graph::open_with_slots(&dir) {
             Ok(_) => panic!("a root-marked slot must not be adopted as a named graph"),
             Err(e) => assert!(
                 e.to_string().contains("not a named graph directory"),
@@ -18616,7 +18755,7 @@ mod tests {
             let mut root = Graph::open(&dir).unwrap();
             let mut foreign = Graph::open(&other).unwrap();
             let (_, foreign_child) = foreign.pop_named().expect("the other store's named graph");
-            root.push_named(named("foreign"), foreign_child);
+            root.push_named(named("foreign"), foreign_child.try_into_graph().unwrap());
             let err = root
                 .drop_named_durable(&named("foreign"))
                 .expect_err("a graph that is not in a slot of this store cannot be dropped by it");
@@ -18739,7 +18878,7 @@ mod tests {
                 None,
                 "and no slot at all of this one"
             );
-            root.push_named(named("foreign"), foreign_child);
+            root.push_named(named("foreign"), foreign_child.try_into_graph().unwrap());
             let err = root
                 .ensure_named(&named("fresh"))
                 .expect_err("the set cannot be recorded in this store's manifest");
@@ -18983,7 +19122,7 @@ mod tests {
         let named_dir = dir.join(NAMED_SUBDIR);
         copy_tree(&named_dir.join("1"), &named_dir.join("9")).unwrap();
         let before = tree_image(&named_dir.join("1"));
-        let g = Graph::open(&dir).unwrap();
+        let g = Graph::open_with_slots(&dir).unwrap();
         assert_eq!(g.named.len(), 2);
         assert!(!named_dir.join("9").exists());
         // A writable open may create empty log files in a declared child.
@@ -20069,7 +20208,7 @@ mod tests {
     fn read_only_journal_operations_roundtrip() {
         let dir = txn_tmp_dir("read-only-journal-operations");
         save_named_store(&dir, &["g0", "g1"]);
-        let default = dump_terms(&Graph::open(&dir).unwrap());
+        let default = dump_terms(&Graph::open_with_slots(&dir).unwrap());
         let updated = [named("updated"), named("p"), named("o")];
         let inserted = one_triple();
         {

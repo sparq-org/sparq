@@ -50,7 +50,8 @@ explicit contradictions reject evaluation; this is not full 1.2 conformance.
 With your own `SparqlParser`, keep them via
 `parse_versioned_query`/`parse_versioned_update` (stable upstream parser API).
 
-Read named members through `Graph::named()` or indexed `named_graph(&name)`;
+Read named members through `Graph::named()` (pairs of name and `NamedGraph`, which
+derefs to `Graph` and opens a store slot on first access) or indexed `named_graph(&name)`;
 `named_graph_index(&name)` returns the first matching Vec position for
 `apply_delta_to_named` (re-resolve it after membership changes; it is not a durable slot ID). Direct field access is unavailable. Build in-memory datasets with the fallible named graph
 methods documented in [data formats](../data-formats/named-accessors.md).

@@ -63,7 +63,7 @@ fn assert_state(graph: &Graph, expected: &Model) {
         );
         assert_eq!(
             graph.named_graph(&n).map(|sub| sub as *const Graph),
-            oracle.map(|i| &graph.named()[i].1 as *const Graph),
+            oracle.map(|i| &*graph.named()[i].1 as *const Graph),
             "first exact graph for {n}"
         );
     }

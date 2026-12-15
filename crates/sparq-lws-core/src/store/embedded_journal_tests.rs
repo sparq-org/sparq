@@ -427,6 +427,49 @@ async fn acknowledged_writes_survive_repeated_recovery() {
     }
 }
 
+/// Named graphs of the reopened store that have opened their slot so far.
+async fn opened_slots(c: &EmbeddedSparqClient) -> (usize, usize) {
+    c.dispatch(|g| {
+        let named = g.graph.named();
+        Ok((named.iter().filter(|(_, sub)| sub.is_open()).count(), named.len()))
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_reopen_opens_only_the_named_graphs_it_serves() {
+    let dir = Directory::empty();
+    let c = dir.open();
+    c.put_meta(PARENT, meta("parent")).await.unwrap();
+    let items: Vec<String> = (0..48).map(|i| format!("{PARENT}item-{i}")).collect();
+    for (i, item) in items.iter().enumerate() {
+        c.create_child(PARENT, item, meta(&format!("item-{i}")))
+            .await
+            .unwrap();
+    }
+    drop(c);
+
+    let c = dir.open();
+    let (opened, total) = opened_slots(&c).await;
+    assert!(total > items.len(), "each resource has its own named graph");
+    assert_eq!(opened, 0, "the reopen opens no named graph");
+    assert_eq!(c.get_meta(&items[7]).await.unwrap(), meta("item-7"));
+    let (one_read, _) = opened_slots(&c).await;
+    assert!(
+        (1..=2).contains(&one_read),
+        "one read opens only the graphs it reads: {one_read} of {total}"
+    );
+    for (i, item) in items.iter().enumerate() {
+        assert_eq!(c.get_meta(item).await.unwrap(), meta(&format!("item-{i}")));
+    }
+    let mut children = c.list_children(PARENT).await.unwrap();
+    children.sort();
+    let mut expected = items.clone();
+    expected.sort();
+    assert_eq!(children, expected);
+}
+
 #[tokio::test]
 async fn every_index_mutator_survives_a_reopen() {
     let dir = Directory::empty();
@@ -496,7 +539,7 @@ async fn leave_frame(c: &EmbeddedSparqClient, update: String, partial: bool) {
         fn quads(g: &Graph) -> std::collections::HashSet<(Option<oxrdf::Term>, [oxrdf::Term; 3])> {
             let mut quads = std::collections::HashSet::new();
             for (slot, graph) in std::iter::once((None, g))
-                .chain(g.named().iter().map(|(name, sub)| (Some(name.clone()), sub)))
+                .chain(g.named().iter().map(|(name, sub)| (Some(name.clone()), &**sub)))
             {
                 for ids in graph.iter_ids() {
                     quads.insert((slot.clone(), ids.map(|id| graph.dict().term(id))));

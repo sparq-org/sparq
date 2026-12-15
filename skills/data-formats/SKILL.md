@@ -75,8 +75,17 @@ bytes or change the existing trusted-storage assumption.
 
 ## Named graph access
 
-`Graph::named` is private. Read `graph.named()` (an ordered slice) or
-`graph.named_graph(&name)`. Exact lookups use an in-memory side index;
+`Graph::named` is private. Read `graph.named()` (an ordered slice of
+`(Term, NamedGraph)`; `NamedGraph` derefs to `Graph`, so write `&**g` where a
+`&Graph` value is needed) or `graph.named_graph(&name)`. A store's named graph opens
+its slot (layout check, swap recovery, log replay) on first access, so `Graph::open`
+reads only the manifest and its cost does not grow with the number of named graphs.
+Names and `named_graph_index` never open a slot. Dereferencing a slot that cannot open
+panics and stops durable writes until reopen; `NamedGraph::try_graph()` returns that
+error instead, and `is_open()` reports whether a slot has opened. `compact`, `vacuum`,
+`save` and a full `fork` open every slot first. Undeclared slot residue is removed by an
+open only when no declared slot is still unopened, and by a compaction rewrite.
+Exact lookups use an in-memory side index;
 `graph.named_graph_index(&name)` returns the first matching Vec position for
 `apply_delta_to_named`. Positions can change after removal and are not durable slot IDs.
 Duplicate names retain their original order and resolve to the first member. Use `add_named`, `extend_named`, `set_named`,
@@ -139,7 +148,7 @@ bases that stay full. For downgrade,
 open the store with the current build and call `save` into a fresh directory.
 Base rewrites and saves checkpoint first and refuse unfinished materialization;
 writable open checks access to existing logs, checks that missing logs can be created,
-and checkpoints after ordered replay. Missing logs for compact child bases are retained
+and checkpoints after ordered replay; a named graph's slot does this when it first opens. Missing logs for compact child bases are retained
 from the first append. Switching between parent and child
 journals checkpoints the earlier completed transaction to preserve their recovery order.
 `close(self)` consumes the handle, refuses unfinished materialization and reports checkpoint errors;

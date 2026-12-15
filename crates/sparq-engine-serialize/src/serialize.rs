@@ -4473,7 +4473,7 @@ ex:bob
     /// Distinct blank nodes across the dataset (graph names and every graph's terms).
     fn blank_count(g: &Graph) -> usize {
         let mut v: Vec<String> = g.named().iter().map(|(n, _)| n.to_string()).collect();
-        for graph in std::iter::once(g).chain(g.named().iter().map(|(_, ng)| ng)) {
+        for graph in std::iter::once(g).chain(g.named().iter().map(|(_, ng)| &**ng)) {
             v.extend(nt_sorted(graph).iter().flat_map(|t| t.split(' ').map(str::to_string)));
         }
         v.retain(|t| t.starts_with("_:"));

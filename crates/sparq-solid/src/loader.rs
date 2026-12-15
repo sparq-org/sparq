@@ -230,7 +230,7 @@ impl<'g> ControlWrites<'g> {
         self.graph.named().iter().filter_map(move |(n, g)| {
             graph_iri(n)
                 .filter(|iri| Some(*iri) != replaced && reads_as_control(iri, ACR_SUFFIX))
-                .map(|iri| (iri, g))
+                .map(|iri| (iri, &**g))
         })
     }
 
