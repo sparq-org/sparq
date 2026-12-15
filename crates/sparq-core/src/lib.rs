@@ -16104,8 +16104,9 @@ mod tests {
         .save(&dir)
         .unwrap();
         // Small files are read into owned memory and closed at open; force the mapped
-        // backing so the open files this scenario depends on stay open on Windows.
-        let mut parent = backing::with_threshold(0, || Graph::open(&dir)).unwrap();
+        // backing so the open files this scenario depends on stay open on Windows. The named
+        // slot opens on first access, so it is opened inside the forced backing too.
+        let mut parent = backing::with_threshold(0, || Graph::open_with_slots(&dir)).unwrap();
         let (_, mut child) = parent.pop_named().expect("one named graph");
         let t = [term_iri(8, "s"), term_iri(8, "p"), term_iri(8, "o")];
         child
