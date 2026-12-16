@@ -22,11 +22,14 @@ the holder service calls `decide`.
   covers the returned maps for accepted base and view forms. Media type, JSON
   and payload conversion failures return `verified` false, an empty map,
   `application/json` and `CREDENTIAL_NOT_ADMITTED_ERROR`.
-- *Selection and limits.* The ASK size examples use `FILTER (?v > 3)`.
-  With 17 initial patterns and two matches per pattern, $2^17$ prefix
-  solutions exceed the Table 8 bound. Expect `BOUND_EXCEEDED_ERROR` in
-  Build Input Dataset. The single-pattern control covers an unprovable
-  comparison at Create step 8 (`RESULT_NOT_PROVABLE_ERROR`).
+- *Selection and limits.* The ASK size examples use `FILTER (?v > 3)` and
+  #link("../zksparql-zkrdf-method/#req-zkrdf-20")[selections] that pass `Derive` and `Order`.
+  On the masked graph, 17 independent initial triple patterns with two matches
+  each give $2^17$ prefix solutions before filtering. This exceeds the Table 8
+  bound, so Build Input Dataset raises `BOUND_EXCEEDED_ERROR`. The single-pattern
+  control reaches Create step 8 with a true ASK and no
+  #link("../zksparql-zkrdf-method/#sec-zkrdf-intervals")[counted solution].
+  Expect `RESULT_NOT_PROVABLE_ERROR` at that step.
   In #link("../zksparql-zkrdf-method/#sec-zkrdf-choices")[Example 2 of The holder’s choices],
   Choose Selection gives `RESULT_NOT_PROVABLE_ERROR` at Create step 6.
   The alternative selection under #link("../zksparql-zkrdf-method/#req-zkrdf-20")[ZKRDF-20]
@@ -42,11 +45,13 @@ the holder service calls `decide`.
 - *Authorization and result integrity.* Expect a method proof in the authorized
   ASK control. Issuer authorization failures give `CREDENTIAL_NOT_ADMITTED_ERROR`
   in Build and `PROOF_CREATION_ERROR` at direct `Prove` step 3. That step also
-  rejects a claimed match when ASK is false. The #link("../zksparql-zkrdf-method/#sec-zkrdf-queries")[R1 and R2]
-  exclusions give `RESULT_NOT_PROVABLE_ERROR` at step 4. Verification cases cover
-  result integrity, masked views and response counts.
-- *Term encodings.* For filter constants, issuance and base forms, expect acceptance
-  at $-2^63$ and $2^63 - 1$ and refusal just outside those limits. The base-form
+  rejects a claimed match when ASK is false. After steps 1–3 pass for a true ASK,
+  expect direct `Prove` to refuse at step 4 with `RESULT_NOT_PROVABLE_ERROR` exactly when every
+  solution falls under #link("../zksparql-zkrdf-method/#sec-zkrdf-intervals")[R1 or R2].
+  Verification cases cover result integrity, masked views and response counts.
+- *Term encodings.* The integer tests cover constants in equality filters,
+  issuance and base forms. Expect acceptance at $-2^63$ and $2^63 - 1$ and
+  refusal just outside those limits. The base-form
   cases cover Unicode order and acceptance of equivalent JSON spellings
   (#link("https://www.rfc-editor.org/rfc/rfc8259#section-7")[RFC 8259, Section 7]).
   Expect rejection of noncanonical N-Triples.

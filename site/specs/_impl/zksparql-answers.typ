@@ -34,9 +34,11 @@ which the `prefixes` member of each published vector of such a query gives.
     `SELECT DISTINCT * WHERE { ?s ?p ?o } ORDER BY ?s` and
     `SELECT DISTINCT (STR(?x) AS ?k) WHERE { ?x <urn:p> ?y } ORDER BY ?k`, valid\; the latter
     with `ORDER BY ?x`, refused], [groups DOC and REQ],
-  [Entry listing], [For an ASK request listing hidden and revealed modes, expect a
-    verifier service to withhold the entry if either ASK mode lacks support. A
-    verifier supporting both may list the admitted entry],
+  [Entry listing], [The ASK request for #link("../zksparql-zkvm-method/#sec-zkvm-suite-registry")[zkVM suite 0]
+    (`eddsa-rdfc-2022`) uses listed keys and offers hidden and revealed modes
+    without `inputCommitment`. Expect the verifier service to withhold the entry
+    if its verifier component lacks support for either mode. With support for
+    both, the service may list the admitted entry],
     [#link("../zksparql-answers/#req-vcq-req-15")[VCQ-REQ-15]],
   [Evaluation], [Valid requests with their answers over given credentials, among them an
     `IRI` call on a relative string without `BASE`, which leaves its variable unbound.
@@ -110,8 +112,9 @@ which the `prefixes` member of each published vector of such a query gives.
     For methods with procedure cases, expect `PROOF_CREATION_ERROR` for a result
     mismatch and `RESULT_NOT_PROVABLE_ERROR` for a listed exclusion. Build rejects
     duplicate credentials across P-256 and P-384 issuance with
-    `CREDENTIAL_NOT_ADMITTED_ERROR`. With a minimum of one credential the plan
-    covers counts of zero and one. Zero gives `BOUND_EXCEEDED_ERROR` before
+    `CREDENTIAL_NOT_ADMITTED_ERROR`. For #link("../zksparql-disclosure-methods/#tab-limits")[full disclosure]
+    in `disclosed` mode, one credential passes the count check. With zero
+    credentials, Build step 3 raises `BOUND_EXCEEDED_ERROR` before
     `decide`], [#link("../zksparql-answers/#req-vcq-alg-5")[VCQ-ALG-5], #link("../zksparql-answers/#req-vcq-alg-6")[VCQ-ALG-6], #link("../zksparql-answers/#req-vcq-ans-6")[VCQ-ANS-6], #link("../zksparql-answers/#req-vcq-dat-5")[VCQ-DAT-5]],
   [Acceptance], [Sequences of Accept calls with clock readings and outcomes, among them a
     window that ends between step 5 of Verify and Accept],

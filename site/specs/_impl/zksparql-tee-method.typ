@@ -29,18 +29,22 @@ one an in-budget CONSTRUCT query whose result is empty, which both `Evaluate` an
 enclave program refuse. Each negative vector of `Prove` states the output of `Prove`, a
 refusal or a failure, and the error of Create separately.
 
-*Evaluation.* Expect the same journal across authorization table orders
-(#link("../zksparql-tee-method/#sec-tee-soundness")[Soundness and completeness], step 4)
-and the same credential record for equivalent graph spellings near the size limit.
+*Evaluation.* With other inputs fixed, expect the same journal for every ordering
+of the authorization rows (#link("../zksparql-tee-method/#sec-tee-binding")[Table 8, `policy`] and
+#link("../zksparql-zkvm-method/#req-zkvm-15")[ZKVM-15]). Equivalent graph spellings
+near the size limit give the same credential record.
 Round trips at #link("../zksparql-tee-method/#sec-tee-prove")[`Evaluate` step 5] cover
 an unordered SELECT with tied rows sharing a blank node and two CONSTRUCT queries.
 
 - `CONSTRUCT { <urn:s> <urn:p> <urn:o> . <urn:t> <urn:p> <urn:o> } WHERE {}`
   covers acceptance of either node order in `@graph` and rejection of a graph mismatch.
-- `CONSTRUCT { <urn:s> <urn:p> "1.5E0"^^<http://www.w3.org/2001/XMLSchema#double> } WHERE {}`
-  covers the representation of a double. Expect Create and Verify Answer Presentation
-  to accept the typed value object and `Evaluate` to reject the JSON number `1.5` under
-  #link("../zksparql-answers/#req-vcq-doc-1")[VCQ-DOC-1].
+- For `CONSTRUCT { <urn:s> <urn:p> "1.5E0"^^<http://www.w3.org/2001/XMLSchema#double> } WHERE {}`,
+  expect `Evaluate` to return a valid `resultGraph` containing the typed double.
+  With the typed value object, expect Create to succeed and
+  #link("../zksparql-answers/#sec-alg-verify")[Verify Answer Presentation] to accept
+  the presentation. For the JSON number `1.5`, expect `MALFORMED_PRESENTATION_ERROR`
+  at step 3 of Verify Answer Presentation (#link("../zksparql-answers/#sec-alg-digest")[Digest step 1],
+  #link("../zksparql-answers/#req-vcq-doc-1")[VCQ-DOC-1]).
 
 For queries with several permitted answers, expect `Evaluate` and the enclave program
 to return the same one (#link("../zksparql-tee-method/#req-tee-5")[TEE-5]).

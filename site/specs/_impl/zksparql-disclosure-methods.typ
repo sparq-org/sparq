@@ -40,9 +40,9 @@ to the method proof, and a rejection for each failing step of the
   #link("../zksparql-disclosure-methods/#req-disc-10")[DISC-10] expect the same
   reference labeling, traversal and counts for rows 10 and 11 across internal
   blank node labels and member orders.
-- *Derived proofs.* For the `ecdsa-sd-2023` proof-scoped key component, expect
-  acceptance at 35 bytes and rejection at 36 bytes
-  (#link("../zksparql-disclosure-methods/#req-disc-21")[DISC-21]).
+- *Derived proofs.* The #link("../zksparql-disclosure-methods/#req-disc-21")[DISC-21]
+  vectors include the #link("../zksparql-answers/#sec-profile-sd")[`ecdsa-sd-2023` proof-scoped key]
+  cases from the Issuance row in the Answers chapter.
   The label map in Examples 25 and 26 of
   #link("../zksparql-disclosure-methods/#ref-VC-DI-BBS")[\[VC-DI-BBS\]] has
   Concise Binary Object Representation (CBOR) bytes `a2 00 00 01 02`. It maps `c14n0` to `b0` and `c14n1` to `b2`.
