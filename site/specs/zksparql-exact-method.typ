@@ -417,6 +417,7 @@ Reject nullable children of `+` and nullable repetitions with outer endpoints. E
 
 #table(columns: (27%,1fr),
   table.header([SIG-1 step],[Value]),
+  [Message],[`M=P(EXACTHL1,h_hi,h_lo)`, the halves of the request digest h],
   [Nonce],[`z=P(EXACTHN1,a,M)`, `kₙ=z mod L`],
   [Retry on zero],[Use `kₙ=P(EXACTHN1,z,M) mod L` with unreduced z. A second zero precludes signing. The failure interface remains PROVISIONAL.],
   [Challenge],[`R=kₙG`, `e=P(EXACTHC1,R_x,R_y,A_x,A_y,M) mod L`],
@@ -444,7 +445,7 @@ With status enabled, authenticate all entries and padding (#col("COL-14")). Enfo
 #rid("EXACT-28") Commit MUST bind exactly the n ordered #col("COL-16") messages mᵢ of C. It omits signatures, padding, wallet indices, policy rows, the result and all request data. Store a fresh uniform scalar `0≤s<L` in 32 canonical big-endian bytes. For an agreed k reuse the saved order and opening and require identical bytes.
 
 + For i=0,1,2 try u32 j from zero. Set `y=SHA("sparq/exact-g16/commit/v1"‖u8(i)‖u32(j))`. Skip j if y≥r or no curve point has that y. Choose the smaller x, multiply the point by eight and retain the first valid nonidentity subgroup point Bᵢ.
-+ Split the #col("COL-32") hidden digest d (`EXACTDS1`, `EXACTMS4`) into `(d_hi,d_lo)`, even for n=0. Compute `K=sB₀+d_hi·B₁+d_lo·B₂`.
++ Compute the dataset digest `d=P(EXACTDS1,EXACTMS4,n,m₀,…,mₙ₋₁)`, with no messages when n=0; the linkable suites put `LINKMSG1` in place of `EXACTMS4` (#col("COL-32")). Split d into `(d_hi,d_lo)` and compute `K=sB₀+d_hi·B₁+d_lo·B₂`.
 + Encode k as K.y in 32 little-endian bytes with high bit `[K.x>−K.x]`. Require subgroup membership and exact round trip, allowing identity.
 
 == The proof relation <sec-exact-relation>

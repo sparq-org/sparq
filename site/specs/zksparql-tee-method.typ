@@ -1431,8 +1431,8 @@ The table lists planned sets under #mreq("VCQ-MTH-7") and #cite("ZKSPARQL-IMPL")
 #table(
   columns: (auto, auto, auto, 1fr),
   table.header([*Set*], [*Suite*], [*Platforms*], [*Operations*]),
-  [TEE-P1], [`eddsa-rdfc-2022`], [Both], [TEE-P1 will test every operation and its intermediate bytes, including Nitro `Prove` in two enclaves of one approved image.],
-  [TEE-P2], [`ecdsa-rdfc-2019`], [Both], [TEE-P2 will test every operation and its intermediate bytes.],
+  [P1], [`eddsa-rdfc-2022`], [Both], [P1 will test every operation and its intermediate bytes, including Nitro `Prove` in two enclaves of one approved image.],
+  [P2], [`ecdsa-rdfc-2019`], [Both], [P2 will test every operation and its intermediate bytes.],
   [Negative], [Per vector], [Both], [These vectors will test failure at each `Verify` check, N1–N4, C1–C6, W1–W4, R0–R2, K1–K8, each Table 6 limit and each #zreq("ZKVM-7") case. They will cover `Attest` failure after successful evaluation in `Prove`, `Evaluate` failure before `Run` and in-budget empty CONSTRUCT in `Evaluate` and EP.],
   [Further], [Per vector], [Per vector], [Additional vectors will test `Evaluate`, `Prove`, `Verify`, EP, Create and Verify Answer Presentation.],
 )

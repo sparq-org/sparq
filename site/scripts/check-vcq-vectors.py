@@ -54,7 +54,7 @@ def err(msg):
 FIELD_BYTES = {"treeSalt": 32, "configurationDigest": 32, "comparisonKey": 31}
 RESULT_TYPES = {"answer": bool, "rowOrderByRank": int, "vars": str}
 TABLE = re.compile(r"Table \d+")
-BYTE = re.compile(r"`?0x([0-9a-f]{2})`?")
+BYTE = re.compile(r"0x([0-9a-f]{2})(?![0-9a-f])")
 
 
 def render(value):
@@ -79,14 +79,84 @@ def cited_text(f, label):
     if TABLE.fullmatch(label):
         end = raw.find(f"\n{label}:")
         start = raw.rfind("#table(", 0, end) if end >= 0 else -1
-        return raw[start:end] if start >= 0 else None
+        close = raw.rfind("\n)", start, end) if start >= 0 else -1
+        return raw[start:close] if close >= 0 else None
     return None
+
+
+# Values that Merkle Appendix A states in words: each must be cited with its own repeated byte,
+# whatever the vector file says. Positions 1 and 2 of A.4 are computed keys.
+STATED_BYTES = {
+    ("zk-merkle-cryptosuite-appendix-a.json", "A.1", "input.treeSalt"): ("07", 32),
+    ("zk-merkle-cryptosuite-appendix-a.json", "A.1", "input.configurationDigest"): ("09", 32),
+    ("zk-merkle-cryptosuite-appendix-a.json", "A.2", "input.treeSalt"): ("07", 32),
+    ("zk-merkle-cryptosuite-appendix-a.json", "A.3", "input.configurationDigest"): ("09", 32),
+    ("zk-merkle-cryptosuite-appendix-a.json", "A.4", "input.configurationDigest"): ("09", 32),
+    **{("zk-merkle-cryptosuite-appendix-a.json", "A.4", f"expected.indexKeys[{i}].comparisonKey"): ("00", 31)
+       for i in (0, 3, 4)},
+}
+
+
+def select_vars(query):
+    """The projected variables of SELECT ?a ?b ... WHERE, each once, in order of first occurrence."""
+    m = re.match(r"\s*SELECT\s+(.*?)\s+WHERE\b", query, re.S | re.I)
+    seen = []
+    for name in re.findall(r"\?(\w+)", m.group(1)) if m else []:
+        if name not in seen:
+            seen.append(name)
+    return seen
+
+
+def values_rows(query):
+    m = re.search(r"VALUES\s*\([^)]*\)\s*\{(.*)\}", query, re.S)
+    return len(re.findall(r"\(", m.group(1))) if m else None
+
+
+def fixed_rule_errors(name, v, prov):
+    out = []
+    for (fname, vid, key), (byte, count) in STATED_BYTES.items():
+        if fname != name or v.get("id") != vid:
+            continue
+        spec = (prov.get(key) or {}).get("spec") or {}
+        rep = spec.get("repeat") or {}
+        if not spec.get("statedAs") or rep.get("byte") != byte or rep.get("count") != count:
+            out.append(f"{key} must cite its words with repeat {count} bytes of 0x{byte}")
+        try:
+            value = get_path(v, key)
+        except (KeyError, IndexError, TypeError):
+            value = None
+        if value != byte * count:
+            out.append(f"{key} is not {count} bytes of 0x{byte}")
+    if name.startswith("zksparql-answers-"):
+        query = (v.get("input") or {}).get("query", "")
+        for field, value in (v.get("expected") or {}).items():
+            want = RESULT_TYPES.get(field)
+            if want is None:
+                out.append(f"expected.{field} is not a known result field")
+                continue
+            ok_type = isinstance(value, bool) if want is bool else (
+                isinstance(value, list) and value and all(isinstance(x, want) and not isinstance(x, bool) for x in value))
+            if not ok_type:
+                out.append(f"expected.{field} has the wrong type")
+            spec = (prov.get(f"expected.{field}") or {}).get("spec") or {}
+            if not spec.get("statedAs") or "repeat" in spec:
+                out.append(f"expected.{field} must cite the report's words for the result, without repeat")
+            if field == "vars" and value != select_vars(query):
+                out.append(f"expected.vars is not {select_vars(query)}, the projection of the query")
+            if field == "rowOrderByRank" and isinstance(value, list) and (
+                    sorted(value) != list(range(values_rows(query) or 0))):
+                out.append("expected.rowOrderByRank is not a permutation of the query's VALUES rows")
+    return out
 
 
 def spec_errors(specs, spec, key, value, leaves, vector):
     f = spec_file(specs, spec)
     if not f.exists():
         return [f"cited specification source {f} does not exist"]
+    if spec.get("part"):
+        report = specs / f"{spec.get('document')}.typ"
+        if not report.exists() or f"_impl/{spec['part']}.typ" not in report.read_text(encoding="utf-8"):
+            return [f"{key}: report {spec.get('document')!r} does not include part {spec['part']!r}"]
     label = spec.get("section", "")
     body = cited_text(f, label)
     if body is None:
@@ -98,6 +168,8 @@ def spec_errors(specs, spec, key, value, leaves, vector):
         out.append(f"{key} statedAs {stated!r} not found in {label} of {f.name}")
     if stated is not None and "repeat" not in spec and field not in RESULT_TYPES:
         return out + [f"{key} is stated in words but carries no repeat"]
+    if "repeat" in spec and field in RESULT_TYPES:
+        return out + [f"{key} is a result and cannot carry repeat"]
     if "repeat" in spec:
         rep = spec.get("repeat") or {}
         byte, count = rep.get("byte"), rep.get("count")
@@ -127,6 +199,8 @@ def spec_errors(specs, spec, key, value, leaves, vector):
             out.append(f"{key} statedAs must pair the vector's query with its whole result {render(value)}")
         return out
     if stated is None:
+        if not leaves:
+            out.append(f"{key} has no string to find; cite it with statedAs")
         for s in leaves:
             if squash(s) not in text:
                 out.append(f"{key} value {s[:40]!r} not found in {label} of {f.name}")
@@ -238,6 +312,8 @@ def main():
                 if extra:
                     err(f"{where}: requirements {sorted(extra)} missing from the file's list")
             prov = v.get("provenance", {})
+            for e in fixed_rule_errors(name, v, prov):
+                err(f"{where}: {e}")
             for key, src in prov.items():
                 try:
                     get_path(v, key)

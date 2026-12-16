@@ -55,8 +55,6 @@ and commitment bases (§4).
 
 This draft follows engine revision `e0f7e5a8c` (`schnorr-poseidon2-columns-v2`,
 `LICENCE2`). Main lists v2 for `vcq:Columns` (#msec("sec-profile-registry")).
-EXACT distinguishes this pair from its v1 target. The v1 and v2 identifiers
-are never aliases.
 
 #show figure.where(kind:table): set block(breakable:true)
 #show table: set text(size:9pt)
