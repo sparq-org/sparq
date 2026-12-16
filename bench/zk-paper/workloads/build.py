@@ -5,22 +5,26 @@ usage: build.py <out-dir> [--families watdiv,lubm,bsbm,sp2b,credentials]
 
 For every family it writes
 
-  <out>/<family>/credentials/cred-<i>.nt   four credentials, at most 256 triples each
-  <out>/<family>/dataset.nq                 the credentials as named graphs plus the
-                                            verified-issuer graph, as a verifier sees them
   <out>/<family>/queries/<id>.rq            the family's adapted standard queries
                                             (std-*) and one realisation of every
                                             wanted feature probe (probe-*)
+  <out>/<family>/cases/<id>/cred-<i>.nt     the credentials the holder presents for
+                                            that query: at most four, each at most
+                                            64 statements including its envelope
+  <out>/<family>/cases/<id>/dataset.trig    the same credentials as a verifier sees
+                                            them (merge, one graph per credential,
+                                            verified-issuer graph)
   <out>/<family>/manifest.tsv               id, kind, probe, class, source
 
 Data. Each family's data uses that benchmark's own vocabulary. It is
 generated here, deterministically, rather than sliced from the official
-generator's output: (1) every standard query is instantiated twice, with its
-constants kept and fresh entities or literals for its variables, so each one
-has matches; (2) eight "role" entities carry the datatypes the feature probes
-need (see probes.py), bound to the family's own predicates where its schema
-has one of that datatype and to an `ext:` predicate otherwise. The triples are
-packed by subject into four credentials of at most 256 triples.
+generator's output. A standard query's case holds two matches of it (its
+constants kept, fresh entities or literals for its variables). A probe's case
+holds eight "role" entities carrying the datatypes the feature probes need
+(see probes.py), bound to the family's own predicates where its schema has one
+of that datatype and to an `ext:` predicate otherwise. Every case is filled
+with further matches of the family's standard queries up to the common
+envelope that all proof methods admit, and packed by subject into credentials.
 """
 
 import hashlib
@@ -39,7 +43,6 @@ XSD = "http://www.w3.org/2001/XMLSchema#"
 RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
 RDF_TYPE = RDF + "type"
 VCQ = "https://w3id.org/sparq/vcq#"
-CRED_TRIPLES = 256
 CREDS = 4
 
 # ---------------------------------------------------------------- tokenizer
@@ -336,6 +339,27 @@ def realise(family, template):
 
 # ------------------------------------------------------------------ packing
 
+# The common envelope every proof method admits: four credentials of at most
+# 64 statements each (the circuit's largest per-credential bucket; the shared
+# authenticated-RDF layer allows 128 per credential and 256 in total) and at
+# most 8 KiB of canonical N-Quads per credential. Each credential spends five
+# statements on its envelope (VC root, profile type, subject, issuer, date).
+CRED_STATEMENTS = 64
+ENVELOPE = 5
+CRED_BYTES = 7800
+# filler stops here, leaving slack for packing whole subjects
+CASE_BYTES = CREDS * (CRED_BYTES - 600) - 4000
+ISSUER = "https://licensing.example/issuers/1"
+CRED_NS = "https://www.w3.org/2018/credentials#"
+PROFILE_TYPE = "https://licensing.example/vocab#DrivingLicence"
+# Probes whose realisation needs blank nodes in the data. Only their cases
+# carry them, because a blank node is outside some methods' credential profile.
+BLANK_PROBES = {"collection", "isBlank"}
+
+
+def line_bytes(t):
+    return len(f"{term_nt(t[0])} {term_nt(t[1])} {term_nt(t[2])} .\n".encode())
+
 
 def pack(triples):
     by_subject = {}
@@ -343,15 +367,43 @@ def pack(triples):
         by_subject.setdefault(t[0], []).append(t)
     groups = sorted(by_subject.values(), key=lambda g: (-len(g), term_nt(g[0][0])))
     creds = [[] for _ in range(CREDS)]
+    size = [0] * CREDS
+    room_n = CRED_STATEMENTS - ENVELOPE
+    # Blank nodes are local to a credential: every statement that mentions
+    # one goes into the first credential, so a blank node (an RDF list, say)
+    # is one node to every method.
+    blank = [t for t in triples if t[0][0] == "bnode" or t[2][0] == "bnode"]
+    blank_subjects = {t[0] for t in blank}
+    for t in blank + [t for t in triples if t[0] in blank_subjects and t not in blank]:
+        creds[0].append(t)
+        size[0] += line_bytes(t)
+    groups = [[t for t in g if t not in creds[0]] for g in groups]
+    groups = [g for g in groups if g]
     for g in groups:
-        while g:
-            target = min(range(CREDS), key=lambda c: len(creds[c]))
-            room = CRED_TRIPLES - len(creds[target])
-            if room <= 0:
-                raise SystemExit("workload exceeds 4 x 256 triples")
-            creds[target].extend(g[:room])
-            g = g[room:]
-    return creds
+        for t in g:
+            # keep a subject's statements together where they fit
+            order = sorted(range(CREDS), key=lambda c: (len(creds[c]), c))
+            same = [c for c in order if creds[c] and creds[c][-1][0] == t[0]]
+            for c in same + order:
+                if len(creds[c]) < room_n and size[c] + line_bytes(t) <= CRED_BYTES - 600:
+                    creds[c].append(t)
+                    size[c] += line_bytes(t)
+                    break
+            else:
+                raise SystemExit(f"case exceeds the common credential envelope: {len(triples)} statements, {sum(map(line_bytes, triples))} bytes")
+    return [c for c in creds if c]
+
+
+def envelope(family, i, cred):
+    node = ("iri", f"{family['inst']}credential/{i}")
+    subject = next((s for s, _p, _o in cred if s[0] == "iri"), cred[0][0])
+    return [
+        (node, ("iri", RDF_TYPE), ("iri", CRED_NS + "VerifiableCredential")),
+        (node, ("iri", RDF_TYPE), ("iri", PROFILE_TYPE)),
+        (node, ("iri", CRED_NS + "credentialSubject"), subject),
+        (node, ("iri", CRED_NS + "issuer"), ("iri", ISSUER)),
+        (node, ("iri", CRED_NS + "validFrom"), lit("2026-01-01T00:00:00Z", "dateTime")),
+    ]
 
 
 def dedupe(triples):
@@ -365,60 +417,75 @@ def dedupe(triples):
     return out
 
 
+def fill(family, triples, budget, texts):
+    """Adds further matches of the family's standard queries (variable
+    subjects only) until the case holds `budget` statements."""
+    k = 2
+    while len(triples) < budget and k < 200:
+        grew = False
+        for qid, text in texts:
+            more = dedupe(triples + instantiate(family, qid, text, k))
+            if len(more) > budget or sum(map(line_bytes, more)) > CASE_BYTES:
+                return triples
+            grew |= len(more) > len(triples)
+            triples = more
+        if not grew:
+            break
+        k += 1
+    return triples
+
+
+def write_case(root, family, cid, triples):
+    case = root / "cases" / cid
+    case.mkdir(parents=True, exist_ok=True)
+    creds = pack(triples)
+    full = [envelope(family, i, c) + c for i, c in enumerate(creds, 1)]
+    for i, cred in enumerate(full, 1):
+        lines = sorted(f"{term_nt(s)} {term_nt(p)} {term_nt(o)} ." for s, p, o in cred)
+        (case / f"cred-{i}.nt").write_text("\n".join(lines) + "\n")
+    # As every method's verifier sees it: the default graph is the merge of
+    # the presented credentials, each credential is also a named graph (a
+    # blank node: its name is not chosen by the holder), and the
+    # verified-issuer graph names each credential's issuer.
+    trig = [f"{term_nt(s)} {term_nt(p)} {term_nt(o)} ." for cred in full for s, p, o in cred]
+    for i, cred in enumerate(full, 1):
+        trig.append(f"_:cred{i} {{")
+        trig += [f"  {term_nt(s)} {term_nt(p)} {term_nt(o)} ." for s, p, o in cred]
+        trig.append("}")
+    trig.append(f"<{VCQ}verifiedIssuers> {{")
+    trig += [f"  _:cred{i} <{VCQ}verifiedIssuer> <{ISSUER}> ." for i in range(1, len(full) + 1)]
+    trig.append("}")
+    (case / "dataset.trig").write_text("\n".join(trig) + "\n")
+    return [len(c) for c in full]
+
+
 # -------------------------------------------------------------------- main
 
 
 def build(out, name):
     fam = FAMILIES[name]
     root = out / name
-    (root / "credentials").mkdir(parents=True, exist_ok=True)
     (root / "queries").mkdir(parents=True, exist_ok=True)
     manifest = [("id", "kind", "probe", "class", "source")]
-    triples = []
-    for qid, src, text in fam["standard"]():
+    budget = int(os.environ.get("CASE_TRIPLES", CREDS * (CRED_STATEMENTS - ENVELOPE) - 16))
+    std = list(fam["standard"]())
+    texts = [(qid, text) for qid, _src, text in std]
+    sizes = []
+    # Per-case caps (written by check.py --fit) keep every reference answer
+    # within the request profile's 64 rows: a smaller fill budget, or a single
+    # match when the query's own two matches already multiply past it.
+    limits = json.loads(Path(os.environ.get("CASE_LIMITS", HERE / "limits.json")).read_text())
+    for qid, src, text in std:
         (root / "queries" / f"std-{qid}.rq").write_text(text)
         manifest.append((f"std-{qid}", "standard", "", "", src))
-        for k in range(2):
-            triples += instantiate(fam, qid, text, k)
-    triples += fam.get("extra", lambda: [])()
-    triples += role_triples(fam)
-    triples = dedupe(triples)
-    # Fill towards the realistic profile (4 credentials x 256 triples) with
-    # further matches of the standard queries.
-    target = int(os.environ.get("WORKLOAD_TRIPLES", CREDS * CRED_TRIPLES - 24))
-    texts = [(qid, text) for qid, _src, text in fam["standard"]()]
-    k = 2
-    while len(triples) < target and texts and k < 1000:
-        for qid, text in texts:
-            more = dedupe(triples + instantiate(fam, qid, text, k))
-            if len(more) > target:
-                break
-            triples = more
-        else:
-            k += 1
-            continue
-        break
-    creds = pack(triples)
-    issuer = fam.get("issuer", "did:example:issuer")
-    nq = []
-    for i, cred in enumerate(creds, 1):
-        g = f"{fam['inst']}credential/{i}"
-        lines = [f"{term_nt(s)} {term_nt(p)} {term_nt(o)} ." for s, p, o in cred]
-        (root / "credentials" / f"cred-{i}.nt").write_text("\n".join(lines) + "\n")
-        nq += [f"{l[:-2]} <{g}> ." for l in lines]
-        nq.append(f"<{g}> <{VCQ}verifiedIssuer> <{issuer}> <{VCQ}verifiedIssuers> .")
-    (root / "dataset.nq").write_text("\n".join(nq) + "\n")
-    # default graph: the merge of the presented credentials; named graphs: one
-    # per credential plus the verified-issuer graph
-    trig = [f"{term_nt(s)} {term_nt(p)} {term_nt(o)} ." for cred in creds for s, p, o in cred]
-    for i, cred in enumerate(creds, 1):
-        trig.append(f"<{fam['inst']}credential/{i}> {{")
-        trig += [f"  {term_nt(s)} {term_nt(p)} {term_nt(o)} ." for s, p, o in cred]
-        trig.append("}")
-    trig.append(f"<{VCQ}verifiedIssuers> {{")
-    trig += [f"  <{fam['inst']}credential/{i}> <{VCQ}verifiedIssuer> <{issuer}> ." for i in range(1, len(creds) + 1)]
-    trig.append("}")
-    (root / "dataset.trig").write_text("\n".join(trig) + "\n")
+        cap = limits.get(f"{name}/std-{qid}", budget)
+        own = []
+        for k in range(1 if cap == 0 else 2):
+            own += instantiate(fam, qid, text, k)
+        own += fam.get("extra", lambda: [])()
+        sizes.append(write_case(root, fam, f"std-{qid}", fill(fam, dedupe(own), cap, texts)))
+    plain = [t for t in role_triples(fam) if t[0][0] != "bnode" and t[2][0] != "bnode"]
+    blank = role_triples(fam)
     for probe, cls, sig, template in PROBES:
         q = realise(fam, template)
         if not re.search(sig, q, re.M):
@@ -426,9 +493,13 @@ def build(out, name):
         fid = "probe-" + slug(probe)
         (root / "queries" / f"{fid}.rq").write_text(q + "\n")
         manifest.append((fid, "probe", probe, cls, "probes.py"))
+        base = dedupe(blank if probe in BLANK_PROBES else plain)
+        sizes.append(write_case(root, fam, fid, fill(fam, base, limits.get(f"{name}/{fid}", budget), texts)))
     (root / "manifest.tsv").write_text("\n".join("\t".join(r) for r in manifest) + "\n")
-    sizes = [len(c) for c in creds]
-    return {"family": name, "credential_triples": sizes, "queries": len(manifest) - 1}
+    flat = [n for s in sizes for n in s]
+    return {"family": name, "queries": len(manifest) - 1, "cases": len(sizes),
+            "statements_per_credential": [min(flat), max(flat)],
+            "statements_per_case": [min(map(sum, sizes)), max(map(sum, sizes))]}
 
 
 def slug(probe):

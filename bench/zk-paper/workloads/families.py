@@ -13,6 +13,7 @@ list), and OFFSETs sized for millions of triples are scaled to credential
 size.
 """
 
+import datetime
 import re
 from pathlib import Path
 
@@ -49,13 +50,21 @@ DEC_WORDS = ("price", "amount", "fraction", "mass")
 DT_WORDS = ("date", "validfrom", "validthrough", "validto", "pricevaliduntil", "until", "created")
 
 
+def when(k):
+    """A valid xsd:dateTime for match k (k = 0, 1 are the queries' witnesses)."""
+    if k < 2:
+        return f"202{4 - k}-0{k + 3}-1{k}T1{k}:30:00Z"
+    t = datetime.datetime(2022, 5, 12, 12, 30) + datetime.timedelta(days=37 * k, hours=k % 12)
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def generic_literal(lang_preds=()):
     def make(pred, var, k):
         name = local(pred or "").lower()
         if pred in lang_preds:
             return lit(f"{var} text {k}", lang="en")
         if name in DT_WORDS or any(w in name for w in ("date",)):
-            return lit(f"202{4 - k}-0{k + 3}-1{k}T1{k}:30:00Z", "dateTime")
+            return lit(when(k), "dateTime")
         if any(w in name for w in DEC_WORDS):
             return lit(f"{19 + k}.{k}5", "decimal")
         if name in INT_WORDS or any(w in name for w in INT_WORDS[:-3]):
@@ -187,7 +196,7 @@ CREDENTIALS = {
     "literal": generic_literal(),
     "overrides": {
         "integer-range": {"x": lambda k: lit(1, "integer")},
-        "date-range": {"x": lambda k: lit(f"2024-01-1{k}", "date")},
+        "date-range": {"x": lambda k: lit((datetime.date(2024, 1, 10) + datetime.timedelta(days=k)).isoformat(), "date")},
         "membership": {"x": lambda k: lit(1 + 2 * k, "integer")},
         "values": {"x": lambda k: lit(1, "integer")},
         "ask-false": {"_no_witness": True},
