@@ -1,22 +1,22 @@
 == Circuit Proof Method for SPARQL Query Answers
 
-In the extracts below, "this document" and the numbers of tables and Issues refer to the
+In the extracts below, "this document" and the numbers of tables refer to the
 #link("../zksparql-circuit-method/")[circuit method] from which each extract was moved.
 
 === From the Status of This Document of the circuit method
 
 The text was written against the sparq repository at commit
 `93c687c67dbbc9d5c9f6a64a86f6c8fbba986375`, the Noir compiler `nargo 1.0.0-beta.21` and the
-Barretenberg prover `bb 5.0.0-nightly.20260324`, with five later changes that the text
+Barretenberg prover `bb 5.0.0-nightly.20260324`, with six later changes that the text
 names: configuration K3, for credentials with an `ecdsa-rdfc-2019` proof and P-256 keys,
 from commit `4ec3a3c5b122` of 14 December 2026; the Poseidon2 dataset commitment of the
 entry point that writes ACIR, the Abstract Circuit Intermediate Representation of
 #link("../zksparql-circuit-method/#ref-NOIR")[\[NOIR\]], directly, at commit `dca91fe4f` of 14 December 2026; the opened scans,
 scans over authenticated portions of a credential, of a change under review at commit
-`966c30a83` of 14 December 2026; the circuit checks for admitting each credential
+`966c30a83` of 14 December 2026 (now specified in #link("../zksparql-circuit-opened-scans/")[ZKSPARQL-CIRCUIT-OPENED-SCANS]); the circuit checks for admitting each credential
 (C4) and distinguishing credentials by issuer and content (C5) of #link("../zksparql-circuit-method/#sec-circ-relation")[The relation of the circuit], at
 commit `18700d3bb` of 15 December 2026; and configuration K4, for credentials under
-`lms-poseidon2-merkle-2026`, at commit `9e28048d8` of 15 December 2026. #link(<impl-circ-status>)[Implementation status] describes that code, and the sparq project tracks each place where
+`lms-poseidon2-merkle-2026`, at commit `9e28048d8` of 15 December 2026; and the refusal of creation times without a time zone under K3 (V17), at commit `f500b53e5` of 15 December 2026. #link(<impl-circ-status>)[Implementation status] describes that code, and the sparq project tracks each place where
 it differs from this document as an implementation task. The code exchanges a request and
 a presentation format of its own in place of the documents of #link("../zksparql-circuit-method/#ref-ZKSPARQL-ANSWERS")[\[ZKSPARQL-ANSWERS\]].
 
@@ -42,7 +42,7 @@ Table 11 identifies tests in the repository format at the baseline commit and th
   [V5], [`issuer_policies_verify_bound_slots_before_consuming_the_challenge` \ Proof creation and verification under a trust-list reference and under open issuers; proving refused with listed keys and with a trust list that omit one of the two issuers. _Toolchain._],
   [V6], [`issuer_policy_binds_reference_and_preserves_listed_bytes` \ Trust-list bytes and digest.],
   [V7], [`tests/plan.rs`: `shape_hash_ignores_constant_values_and_variable_names` \ `tests/codegen.rs`: `constant_classes_and_generation_modes_change_the_plan_hash`, `equal_plan_hashes_generate_identical_programs` \ Plan hashes and generated programs for example pairs.],
-  [V8], [`tests/statement.rs`; `zk/noir-query/core/src/ops_core_statement.nr`: `authenticated_ask_vector_matches_the_host` \ Host tests of the public input layout and binding word over the fields that the code has before item 10: items 1 to 6, the row words of item 7, and items 8 and 9; separately, a Noir conformance test that folds one fixed ASK prefix to a fixed value. The code has no result digest in item 7 (Issue 2).],
+  [V8], [`tests/statement.rs`; `zk/noir-query/core/src/ops_core_statement.nr`: `authenticated_ask_vector_matches_the_host` \ Host tests of the public input layout and binding word over the fields that the code has before item 10: items 1 to 6, the row words of item 7, and items 8 and 9; separately, a Noir conformance test that folds one fixed ASK prefix to a fixed value. The code has no result digest in item 7 of #link("../zksparql-circuit-method/#req-circ-25")[CIRC-25] (#link("../zksparql-circuit-method/#sec-circ-statement")[Encode Statement]), which EncodeResult step 3 appends (#link("../zksparql-circuit-method/#sec-circ-result")[EncodeResult]).],
   [V9], [`n0_native_proof_profile_matches_the_engine_and_refuses_altered_answers` \ Proofs for its own authenticated cases: comparison of the host evaluation with the engine except for the `slice` case, a presentation with a changed result rejected and the honest presentation accepted. _Toolchain._],
   [V10], [`tests/authentication.rs`; `zk/noir-query/envelope_tests/` \ The suite-opening fixture program, the revealed-mode C7 control, the four credential checks of C11 under K1, the K1 credential admission gadgets with the C4 coverage of #link("../zksparql-circuit-method/#sec-circ-soundness")[Soundness and completeness] at `18700d3bb`, and the C9 test of #link("../zksparql-circuit-method/#sec-circ-soundness")[Soundness and completeness]. _Partly toolchain._],
   [V11], [`tests/coverage.rs`; `zk/noir-query/coverage.json`; `zk/noir-query/fixtures/conformance.json` \ Accepted and refused fragment cases; differential execution of operator programs without credential authentication. _Partly toolchain._],
@@ -50,8 +50,8 @@ Table 11 identifies tests in the repository format at the baseline commit and th
   [V13], [Withdrawn.],
   [V14], [`js/zk-query/test` \ SHA-256 pins for catalogue programs and keys.],
   [V15], [`tests/closed_order.rs`: `order_preserves_multiplicity_and_breaks_ties_canonically` \ `tests/disclosure.rs`: `released_order_matches_the_engine_sequence` \ Solution order in the implementation.],
-  [V16], [`tests/solid_paths.rs`: `hash_based_member_executes_all_six_solid_targets`, `pq_checks_issuer_signature`, `ml_dsa_member_executes_all_six_solid_targets`, `pq_checks_issuer_membership`, `pq_checks_signed_holder_literal` \ `tests/proofs.rs`: `pq_hash_based_request_round_trip`, `pq_ml_dsa_request_round_trip` \ `crates/sparq-zk/tests/hbs_noir_vectors.rs`; `zk/compose/compose_core/src/hbs.nr` \ Separate experiments at `9e28048d8`. Both generated-program experiments use the fixed request digest `[7; 32]` without a request. Both enable the repository's holder check, which takes the secret whose Poseidon2 hash is the holder key and which #link("../zksparql-circuit-method/#req-circ-46")[CIRC-46] excludes (#link(<impl-circ-status>)[Implementation status]). Six generated programs under `solid` are each executed on an honest input, with an altered result and with a wrong holder secret, the altered inputs refused. One generated `ASK {}` program with an altered randomiser `C` (#link("../zk-merkle-cryptosuite/#req-mrk-59")[MRK-59]) of the issuer signature is refused at the signature assertion. Under K4 the request test `pq_hash_based_request_round_trip` uses listed keys, hidden mode and no credential checks: one proof of an ASK query over one credential is created and verified, rejected by the verifier after the test increments the listed entry's `S.KeyLeaf` value and puts the revised request digest in the presentation, and refused on a second use of the challenge. The Rust test checks that the Noir fixture holds the native signatures at leaf indices 0 and 3; the positive Noir test `suite_vectors_verify` accepts them, and six negative Noir tests refuse an altered message, chain value, randomiser, path value, leaf index and key identifier. Under `mldsa44-poseidon2-merkle-2026` (Table 5, note 11): programs generated separately for the same six queries and one proof in `pq_ml_dsa_request_round_trip`, and, on constraints shared with K4, a reversed direction of the membership path and a holder key replaced together with its secret while the signed literal stays, each refused. _Partly toolchain._],
-  [V17], [`src/ecdsa_tests.rs`: `w3c_rdfc_opening_and_query_controls` \ `tests/proofs.rs`: `ecdsa_prepared_shape_and_signed_lexical_forms` \ Under K3, from commit `4ec3a3c5b122`: the generated program of a default-graph ASK pattern over the credential of #link("../zksparql-circuit-method/#ref-VC-DI-ECDSA")[\[VC-DI-ECDSA\]] in hidden mode, executed on the honest input and refused with a changed answer, a changed cell of the first table and the altered opening and signature inputs of #link("../zksparql-circuit-method/#sec-circ-soundness")[Soundness and completeness]; a request conformance run that creates and verifies proofs of an ASK query over two credentials signed by the test in both modes, with the answer `true`, the first credential with the creation time `2024-02-29T24:00:00`, outside #link("../zksparql-circuit-method/#req-circ-43")[CIRC-43] for lack of a time zone, so that the run covers the shared query and signature operations alone. _Toolchain._],
+  [V16], [`tests/solid_paths.rs`: `hash_based_member_executes_all_six_solid_targets`, `pq_checks_issuer_signature`, `ml_dsa_member_executes_all_six_solid_targets`, `pq_checks_issuer_membership`, `pq_checks_signed_holder_literal` \ `tests/proofs.rs`: `pq_hash_based_request_round_trip`, `pq_ml_dsa_request_round_trip` \ `crates/sparq-zk/tests/hbs_noir_vectors.rs`; `zk/compose/compose_core/src/hbs.nr` \ Separate experiments at `9e28048d8`. Both generated-program experiments use the fixed request digest `[7; 32]` without a request. Both enable the repository's holder check, which takes the secret whose Poseidon2 hash is the holder key and which #link("../zksparql-circuit-method/#req-circ-46")[CIRC-46] excludes (#link(<impl-circ-status>)[Implementation status]). Six generated programs under `solid` are each executed on an honest input, with an altered result and with a wrong holder secret, the altered inputs refused. One generated `ASK {}` program with an altered randomiser `C` (#link("../zk-signature-algorithms/#req-sig-3")[SIG-3]) of the issuer signature is refused at the signature assertion. Under K4 the request test `pq_hash_based_request_round_trip` uses listed keys, hidden mode and no credential checks: one proof of an ASK query over one credential is created and verified, rejected by the verifier after the test increments the listed entry's `S.KeyLeaf` value and puts the revised request digest in the presentation, and refused on a second use of the challenge. The Rust test checks that the Noir fixture holds the native signatures at leaf indices 0 and 3; the positive Noir test `suite_vectors_verify` accepts them, and six negative Noir tests refuse an altered message, chain value, randomiser, path value, leaf index and key identifier. Under `mldsa44-poseidon2-merkle-2026` (Table 5, note 11): programs generated separately for the same six queries and one proof in `pq_ml_dsa_request_round_trip`, and, on constraints shared with K4, a reversed direction of the membership path and a holder key replaced together with its secret while the signed literal stays, each refused. _Partly toolchain._],
+  [V17], [`src/ecdsa_tests.rs`: `w3c_rdfc_opening_and_query_controls` \ `tests/proofs.rs`: `ecdsa_prepared_shape_and_signed_lexical_forms` \ Under K3, from commit `4ec3a3c5b122`: the generated program of a default-graph ASK pattern over the credential of #link("../zksparql-circuit-method/#ref-VC-DI-ECDSA")[\[VC-DI-ECDSA\]] in hidden mode, executed on the honest input and refused with a changed answer, a changed cell of the first table and the altered opening and signature inputs of #link("../zksparql-circuit-method/#sec-circ-soundness")[Soundness and completeness]; from commit `f500b53e5`, a request conformance run in both modes that refuses a credential whose creation time `2024-02-29T24:00:00` has no time zone and a credential whose creation date `2026-02-29` does not exist, each with the Rust diagnostic `RDFC created` for a violation of #link("../zksparql-circuit-method/#req-circ-43")[CIRC-43] (refusal under #link("../zksparql-circuit-method/#req-circ-44")[CIRC-44]), then creates and verifies proofs of an ASK query over two credentials signed by the test, the first created at `2024-02-29T24:00:00Z`, with the answer `true`. _Toolchain._],
 )
 
 Table 11: existing tests.
@@ -61,7 +61,7 @@ Table 11: existing tests.
 #table(
   columns: (auto, 1.25fr, 3.2fr),
   table.header([*Set*], [*Operations*], [*Inputs and expected values*]),
-  [R1], [`Supports`, `ResultKind`], [Accepted requests and modes and one input for every refusal branch. Include a triple term and a literal with a base direction, each in a `VALUES` block and in a nested expression; a trust requirement that names the profile while `cryptosuite` omits the identifier; holder binding under `solid` and `indexed`; an entry whose `bounds` has a further member such as `extra`, refused under #link("../zksparql-circuit-method/#req-circ-9")[CIRC-9]; a `VALUES` literal whose lexical form has more than $2^32 - 1$ bytes, refused (other); listed keys and accepted status digests whose canonical set roots fail, with hash outputs supplied by the test; a request without credential checks and with a trust-list reference, ok; under K1 with a simple scan, validity as the only check, `envelopeFeatures` 4 and $n + 1$ entries in `tableRowBounds` for a plan of $n$ nodes, each within the row limits, the `validityTime` `1969-12-31T23:59:59Z`, refused (credential check) at step 6, and the `validityTime` `1970-01-01T00:00:00Z`, refused (other) at step 8; holder binding whose `issuer` set holds two different IRIs with equal term hashes, with hash outputs supplied by the test, refused (credential check) at step 6, and one IRI listed twice, ok; and compiler outputs with a derived index parameter $r - 1$, ok, and with a derived index parameter $r$ and with a derived triple term, each refused (other). Under K4, `holderBinding`, `statusPolicy` and `validityTime`, each refused (credential check), and freshness, ok; a trust-list reference, open issuers and a `signatureMode` of revealed alone, each refused (other); and `ResultKind` for revealed mode, an error.],
+  [R1], [`Supports`, `ResultKind`], [Accepted requests and modes and one input for every refusal branch. Include a triple term and a literal with a base direction, each in a `VALUES` block and in a nested expression; a trust requirement that names the profile while `cryptosuite` omits the identifier; holder binding under `solid`; an entry whose `bounds` has a further member such as `extra`, refused under #link("../zksparql-circuit-method/#req-circ-9")[CIRC-9]; a `VALUES` literal whose lexical form has more than $2^32 - 1$ bytes, refused (other); listed keys and accepted status digests whose canonical set roots fail, with hash outputs supplied by the test; a request without credential checks and with a trust-list reference, ok; under K1 with a simple scan, validity as the only check, `envelopeFeatures` 4 and $n + 1$ entries in `tableRowBounds` for a plan of $n$ nodes, each within the row limits, the `validityTime` `1969-12-31T23:59:59Z`, refused (credential check) at step 6, and the `validityTime` `1970-01-01T00:00:00Z`, refused (other) at step 8; holder binding whose `issuer` set holds two different IRIs with equal term hashes, with hash outputs supplied by the test, refused (credential check) at step 6, and one IRI listed twice, ok; and compiler outputs with a derived index parameter $r - 1$, ok, and with a derived index parameter $r$ and with a derived triple term, each refused (other); a subquery that reads a variable bound outside it in a form for which the pinned release returns no plan, refused (other) at step 8 under #link("../zksparql-circuit-method/#req-circ-4")[CIRC-4], for which Admit Proof Method Entry raises `PROOF_METHOD_NOT_ADMITTED_ERROR`. Under K4, `holderBinding`, `statusPolicy` and `validityTime`, each refused (credential check), and freshness, ok; a trust-list reference, open issuers and a `signatureMode` of revealed alone, each refused (other); and `ResultKind` for revealed mode, an error.],
   [R2], [Compile Plan, `EstablishKey`], [For each of K1, K2, K3, K2P and K4: query, `parameters`, plan interface, release function, canonical bytes, plan hash and key, on the derivation route and on the catalogue route. An entry without `inProofHash` and one that names SHA-256, with one plan hash and key and different request digests. A mismatching key, and a key that matches the entry while a catalogue lists it under another configuration. The release functions of the three examples of #link("../zksparql-circuit-method/#req-circ-37")[CIRC-37]. Two compilations of one query with `bounds.rowsPerTable` 8, first without `tableRowBounds` and then with the limit 2 for one node: the same nodes, wiring, variables and node order, and the capacities 8 and 2 for that node. Compile Plan on compiler outputs with a derived index parameter $r - 1$, which it returns, and with a derived index parameter $r$ and with a derived triple term, which it refuses.],
   [R3], [`Order`, `GraphName`, `Commit`], [Two credentials, signed messages, request digest, both graph names, salt and commitment. Repeat content under two tree salts for the same issuer, rejected by Build and excluded by C5. `S.Message` on a credential's `S.Signed` under each input suite, and on the same bytes of its revealed record under each input suite whose configuration supports revealed mode. Under K1 and K4, a credential whose object is `"2000-02-29T00:00:00Z05:30"^^xsd:dateTime`: its key class `0x03` under K1 and `0x00` under K4, with the leaf, root and signed message of each. Include K2P salts at and above $r$. `Order` in each supported mode with one credential per case of #link("../zksparql-circuit-method/#req-circ-23")[CIRC-23], #link("../zksparql-circuit-method/#req-circ-32")[CIRC-32] and #link("../zksparql-circuit-method/#req-circ-44")[CIRC-44], among them a `proof.verificationMethod` spelled otherwise than the last line of $c$ and a document with one blank node labelled `_:c14n7`, which RDFC-1.0 labels `_:c14n0`; under K3, separately signed configurations with no creation-time line, with the creation time `2026-12-01T12:00:00Z` and with `2026-12-01T12:00:00+01:00`, each returned, and with `2026-12-01T12:00:00` on a present line, refused by Build with `CREDENTIAL_NOT_ADMITTED_ERROR`; a direct comparison of a credential literal whose lexical form occupies 33 bytes, `"000000000000000000000000000000001"^^xsd:integer`, once in `FILTER(?n > 0)` with `?s` projected and once in `BIND((?n > 0) AS ?b)` with `?s` and `?b` projected, each refused by `Order`; under open issuers the empty sequence, which `Order` returns, with the issuer root word 1 and depth word 0; under open issuers a credential whose trust leaf is 0, refused by `Order`, and two credentials whose trust leaves have a root of 0, refused by `Prove` (not provable), each with hash outputs supplied by the test; and `Commit` with an absent salt and a salt of 31 bytes. A credential whose `@context` names `https://www.w3.org/ns/credentials/v2` alone, with a copy of the digest of row 8a, which Build admits; the same credential with a copy of another digest, one that names a further context in its `@context` and one that names it in a scoped context, each refused by Build with `CREDENTIAL_NOT_ADMITTED_ERROR`.],
   [R4], [`DecodeTrustList`], [List bytes and digest, leaves, root and paths. One list per error. Include 8192 and 8193 bytes, a seventeenth entry and a list whose issuer root fails, with hash outputs supplied by the test.],
@@ -74,15 +74,16 @@ Table 12: vectors needed to demonstrate conformance.
 === From Appendix B (Implementation status) of the circuit method <impl-circ-status>
 
 This section describes the sparq repository at the baseline commit
-`93c687c67dbbc9d5c9f6a64a86f6c8fbba986375` of 13 December 2026, with five dated
+`93c687c67dbbc9d5c9f6a64a86f6c8fbba986375` of 13 December 2026, with six dated
 exceptions that the text names where they apply: configuration K3 from commit
 `4ec3a3c5b122` of 14 December 2026, the Poseidon2 dataset commitment of the direct ACIR
 entry point at commit `dca91fe4f` of 14 December 2026, the opened scans of a change
-under review at commit `966c30a83` of 14 December 2026 (Table 5), and the identification
+under review at commit `966c30a83` of 14 December 2026 (Table 5, now specified in
+#link("../zksparql-circuit-opened-scans/")[ZKSPARQL-CIRCUIT-OPENED-SCANS]), and the identification
 of credentials by issuer and `S.Content` in C5 and the admission conditions of C4 in the
 circuits, at commit `18700d3bb` of 15 December 2026
-(#link("../zksparql-circuit-method/#sec-circ-soundness")[Soundness and completeness]), and configuration K4 at commit `9e28048d8` of 15 December 2026
-(Table 5). The first column of
+(#link("../zksparql-circuit-method/#sec-circ-soundness")[Soundness and completeness]), configuration K4 at commit `9e28048d8` of 15 December 2026
+(Table 5), and the refusal of creation times without a time zone under K3 at commit `f500b53e5` of 15 December 2026 (V17). The first column of
 Table 13 gives each entry point a code, which Table 5 uses.
 
 #table(
@@ -129,7 +130,7 @@ an option of the plan, which the Noir compiler and K3 refuse\; it implements K2P
 commitment alone. Under either in-proof hash
 the public inputs of the code carry no result digest: the policy words follow the row words
 of `EncodeResult` directly, without the 32 words of `D.Digest`. No entry point therefore
-runs K2P whole (Issue 2). The code names the option by the stored request parameter
+runs K2P whole (#link("../zksparql-circuit-method/#sec-circ-config")[Configurations], Table 2). The code names the option by the stored request parameter
 `"commitmentHash": "poseidon2"`, omitted for SHA-256, and keeps the identifier of the hash
 component unchanged\; this document selects the option by the member `inProofHash` with
 the identifier of the registry (#link("../zksparql-answers/#req-vcq-hash-2")[VCQ-HASH-2]).
@@ -139,18 +140,112 @@ stored request parameter `issuerSuite` with the member identifier, omitted for
 `schnorr-poseidon2-merkle-2026`\; this document names the suite by the member
 `inputSuite` (Table 6). The caller of the code's signer supplies a function
 `reserve(id, expected, next)` that atomically compares and durably advances the next
-usable leaf index that #link("../zk-merkle-cryptosuite/#req-mrk-61")[MRK-61] requires. The function selects that index in the
+usable leaf index that #link("../zk-signature-algorithms/#req-sig-5")[SIG-5] requires. The function selects that index in the
 caller's store by the key identifier, and the interface requires a distinct identifier for
-each key\; drawing the identifier uniformly under #link("../zk-merkle-cryptosuite/#req-mrk-61")[MRK-61] does not check that the
+each key\; drawing the identifier uniformly under #link("../zk-signature-algorithms/#req-sig-5")[SIG-5] does not check that the
 store holds no index for it. The code computes the leaves of `lms-poseidon2-merkle-2026`
-with the legacy timezone reading that #link("../zk-merkle-cryptosuite/#req-mrk-11")[MRK-11] reserves for two older members, where
+with the legacy timezone reading that #link("../zk-term-encodings/#req-enc-4")[ENC-4] reserves for two older members, where
 this document applies the member's own reading (Table 2). The code also offers holder binding under K4
 with evidence outside this document, knowledge of a secret whose Poseidon2 hash is the
-holder key, which #link("../zksparql-circuit-method/#req-circ-46")[CIRC-46] refuses (Issue 6). The same commit adds a proving
+holder key, which #link("../zksparql-circuit-method/#req-circ-46")[CIRC-46] refuses. The same commit adds a proving
 route behind the code's `provekit` feature, off by default, which needs no reference
 string and selects a hiding witness commitment. The live ProveKit test uses Schnorr
 credentials. Zero knowledge for the whole proof and post-quantum credential authentication
 remain unestablished for this route. Its verifier reads a verifier file that
 the entry's key identifies by digest alone, so the route lacks the `B.Verify` of
 #link("../zksparql-circuit-method/#sec-circ-config")[Configurations], and no measurement places its proofs within #link("../zksparql-circuit-method/#req-circ-12")[CIRC-12]. This
-document registers no backend for it (Issue 7).
+document registers no backend for it (#link("../zksparql-circuit-method/#req-circ-47")[CIRC-47]).
+
+=== Code status and open evidence of the circuit method <impl-circ-open>
+
+At sparq revision `941bc2de2`:
+
+- The repository holds no record of how the BN254 reference string that the pinned `bb`
+  retrieves was generated and pins no digest of it\; A1 of
+  #link("../zksparql-circuit-method/#sec-circ-trust")[the circuit method's assumptions]
+  assumes its honest generation.
+- The public inputs carry no result digest under either in-proof hash, and no entry point
+  runs K2P whole. The vectors R3 and R5 under K2P, salts at and above $r$ included, are not
+  published.
+- No generator release that conforms to the circuit method, no published vector of Table
+  12, no digest of the reference string and no measurement that admitted plans fit
+  #link("../zksparql-circuit-method/#req-circ-12")[CIRC-12] exist. The proof format is that
+  of the `bb` release named in Table 2. The vectors, once published, are at the vector
+  location of the vocabulary (`site/public/ns/vcq/vectors/`), which this revision does not
+  have. The file `index.json` at that location, added after this revision, lists R1 to R6
+  of Table 12, each with the status "not yet published".
+
+The following evidence for the arguments of
+#link("../zksparql-circuit-method/#sec-circ-soundness")[Soundness and completeness] is open:
+proofs of the derivations, a published analysis of the Schnorr variant, of the hash-based
+signature with $P$ and of Poseidon2, a justification of each reduction to a collision
+assumption that names the primitive assumptions on which it still depends, a hiding
+argument for the signed message and for each construction of `D.Commit`, a reduction for
+ECDSA over P-256 that the configuration accepts, evidence that ties the signed quads to
+steps 1 to 3 of Convert Payload with the copies of row 8a of Table 1, among them the
+rejection of a credential signed with a further context that defines a credential
+attribute and leaves the proof terms unchanged, and tests of these conditions. A holder
+that supplies its own key under open issuers can sign any quads, and A6 assumes the
+configuration, the conversion and the label assignment of such a signer as well; the
+issuer decision at step 14 accepts or rejects that signer. The following pair tests issuer
+behaviour and is evidence needed to remove A6 for such a signer. It sets no required
+outcome of `Verify` or of Verify Answer Presentation and is separate from the decision at
+step 14: from a canonical graph with one blank node, a control signed with the label
+`_:c14n0` that RDFC-1.0 assigns, and a separately signed representation that carries the
+label `_:c14n7` in its quads or document bytes after canonicalization, with its order,
+hashes and signature recomputed, the evidence distinguishing the two.
+
+- For each remaining admission condition of C4 other than the root count, show that the
+  circuit enforces it, with a negative test that retains a single credential root and
+  violates that condition alone. Under K1 and K3, for the default graph, that test signs a
+  document that keeps the root, the issuer and the subject in the default graph and places
+  one unrelated triple in a named graph, and checks its rejection, under K3 in both modes,
+  against the acceptance of a control with every triple in the default graph.
+- For the root count under K1, K2 and K3, compare a signed control with a single root
+  against a nonempty graph without a node of type `cred:VerifiableCredential` and against a
+  graph with two such nodes, each with its own issuer and subject, and require refusal at
+  the root check in both modes.
+- Under K2P, show that the circuit enforces every admission condition of C4: for the single
+  credential root, with a case of zero roots and a case of two roots, and for each other
+  condition, with a negative test that retains a single root. Under K4, show the same for
+  every admission condition of C4 and for C5.
+- For C11 under K4, a circuit test with listed keys, hidden mode and freshness alone, over a
+  fixed signed creation time, that accepts when `earliestCreated` equals that time and
+  refuses at the freshness comparison when `earliestCreated` advances by one millisecond,
+  with the request-dependent inputs recomputed for each case.
+- For C11 under K2 and K2P, run the direct emitter under each in-proof hash on an
+  accepting control and on controls that each fail one check alone\; for freshness alone,
+  keep validity satisfied, move `earliestCreated` past the signed creation time with the
+  public inputs recomputed, and require refusal at the freshness comparison.
+- For C11 under K1 and K2, compare separately signed holder key literals of one spelling
+  with the datatypes `xsd:string` and `sec:multibase`, accepting the second alone\; for a
+  one-bit status list, check the digest against the construction with depth 0 and, with
+  that digest fixed, accept all-zero siblings and refuse a changed padding word.
+- For C5 under K2P, repeat the refused and the accepted pair in revealed mode.
+- For `S.KeyValid` under K1, gadget conformance tests that accept a valid issuer key and
+  refuse the neutral point and a curve point outside the prime-order subgroup, each at its
+  own assertion.
+- For completeness, sign the credentials of the request conformance runs of V1, V4, V5 and
+  V9, of those of V12 through `round_trip` and of
+  `poseidon2_commitment_round_trip_through_the_request`, and of
+  `pq_hash_based_request_round_trip` of V16 again over a configuration that meets
+  #link("../zk-merkle-cryptosuite/#req-mrk-29")[MRK-29] and
+  #link("../zk-merkle-cryptosuite/#req-mrk-30")[MRK-30], require `verified` true from
+  #link("../zk-merkle-cryptosuite/#req-mrk-44")[MRK-44] and admission by Build Input Dataset
+  before proving, and keep the original credentials as refusal controls at holder admission.
+
+Holder binding under K4 is refused
+(#link("../zksparql-circuit-method/#req-circ-46")[CIRC-46]). Admitting it in a later release
+needs an amendment of #link("../zksparql-answers/#req-vcq-chk-3")[VCQ-CHK-3] in the main
+specification that admits, for each distinct holder key in scope, method-declared evidence
+of knowledge of one preimage of that key in a proof bound to the whole request, with the
+secret input and the witness of Create Answer Presentation, the confidentiality of that
+evidence under #link("../zksparql-answers/#req-vcq-mod-1")[VCQ-MOD-1], including the
+ability to answer later requests that a prover given the secret keeps, and its error bound.
+The circuit method would then need a key encoding that identifies such a key under
+`sec:Multikey`\; an extraction premise of the backend for a prover that has seen simulated
+proofs, stated with freshness of the verification key and the public inputs and with the
+extraction error, and concluding only about the producer of the first proof for a fresh
+request\; a premise that the holder draws the secret uniformly from the nonzero field
+elements and keeps it private\; and a K4 control pair of holder key literals with one
+spelling and separately signed datatypes, of which `sec:multibase` alone is accepted.

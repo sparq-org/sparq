@@ -171,6 +171,7 @@
     "DataIntegritySd": "vcq:DataIntegritySd",
     "JoseCose": "vcq:JoseCose",
     "MerkleRoot": "vcq:MerkleRoot",
+    "Columns": "vcq:Columns",
     "VcSdJwt": "vcq:VcSdJwt",
     "SdJwtVc": "vcq:SdJwtVc",
     "securingMechanism": {

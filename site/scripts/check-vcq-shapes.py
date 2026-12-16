@@ -112,7 +112,6 @@ REUSED |= {RDF + "type", RDF + "JSON"}
 FIXTURES = [
     "ex1-request.json",
     "ex1-presentation.json",
-    "ex3-open-issuers-request-fragment.json",
     "ex3-open-issuers-record-fragment.json",
     "ex4-trust-list-checks-request-fragment.json",
 ]
@@ -238,7 +237,8 @@ if not failures:
 
 # ---- fixtures and cases ---------------------------------------------------------------------------
 
-ex = {n: json.loads((EX / n).read_text()) for n in FIXTURES}
+# FIXTURES are the published examples, in document order; the other files are test inputs.
+ex = {p.name: json.loads(p.read_text()) for p in sorted(EX.glob("*.json"))}
 if "--spec" in sys.argv:
     src = Path(sys.argv[sys.argv.index("--spec") + 1]).read_text()
     blocks = re.findall(r"```json\n(.*?)```", src, re.DOTALL)
@@ -315,7 +315,7 @@ POSITIVE = {
                 verificationMethod=[
                     dict(
                         req["trustedIssuers"][0]["verificationMethod"][0],
-                        controller="https://licensing.example/other",
+                        controller="https://www.mcw.gov.cy/mcw/rtd/other",
                     )
                 ],
             ),
@@ -324,7 +324,7 @@ POSITIVE = {
     "derived: holderBinding with repeated issuers": merged(
         req,
         holderBinding={
-            "issuer": ["https://licensing.example/", "https://licensing.example/"]
+            "issuer": ["https://www.mcw.gov.cy/mcw/rtd/", "https://www.mcw.gov.cy/mcw/rtd/"]
         },
     ),
     "derived: request whose id is the IRI of its Multikey": merged(
@@ -374,7 +374,7 @@ NEGATIVE = {
         trustedIssuers=[
             dict(
                 ex["ex4-trust-list-checks-request-fragment.json"]["trustedIssuers"][0],
-                issuer="https://licensing.example/",
+                issuer="https://www.mcw.gov.cy/mcw/rtd/",
             )
         ],
     ),
@@ -926,7 +926,7 @@ JSON_POSITIVE = {
             revealedSignature=[
                 dict(
                     {k: v for k, v in record.items() if k != "issuer"},
-                    verificationMethod="https://licensing.example/keys#2026",
+                    verificationMethod="https://www.mcw.gov.cy/mcw/rtd/keys#2026",
                 )
             ],
         ),
@@ -972,7 +972,7 @@ JSON_NEGATIVE = {
                 dict(
                     req["trustedIssuers"][0],
                     verificationMethod=[
-                        dict(mk, controller=[mk["controller"], "https://licensing.example/x"])
+                        dict(mk, controller=[mk["controller"], "https://www.mcw.gov.cy/mcw/rtd/x"])
                     ],
                 )
             ],
@@ -1220,7 +1220,7 @@ RECORDS = {
 # Under an authorization set (listed keys or a trust-list reference) a record has the IRI of its
 # key and no `issuer`; an added `issuer` is a member outside the record's members (m6 M1).
 listed_rec = dict({k: v for k, v in record.items() if k != "issuer"},
-                  verificationMethod="https://licensing.example/keys#2026")
+                  verificationMethod="https://www.mcw.gov.cy/mcw/rtd/keys#2026")
 listed_pres = merged(open_pres, revealedSignature=[listed_rec])
 RECORDS.update({
     "open issuers: record without issuer": (
@@ -1228,10 +1228,10 @@ RECORDS.update({
         REVEALED),
     "listed keys: record with the IRI of a listed key": (listed_pres, None, req),
     "listed keys: record with an extra issuer": (
-        merged(listed_pres, revealedSignature=[dict(listed_rec, issuer="https://licensing.example/")]),
+        merged(listed_pres, revealedSignature=[dict(listed_rec, issuer="https://www.mcw.gov.cy/mcw/rtd/")]),
         MALFORMED_P, req),
     "trust-list reference: record with an extra issuer": (
-        merged(listed_pres, revealedSignature=[dict(listed_rec, issuer="https://licensing.example/")]),
+        merged(listed_pres, revealedSignature=[dict(listed_rec, issuer="https://www.mcw.gov.cy/mcw/rtd/")]),
         MALFORMED_P, checks_req),
 })
 for name, (doc, want, *request) in RECORDS.items():

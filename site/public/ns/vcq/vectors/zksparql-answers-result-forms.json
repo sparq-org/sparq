@@ -1,0 +1,81 @@
+{
+  "set": "Result forms",
+  "document": "zksparql-answers",
+  "requirements": [
+    "VCQ-ALG-10"
+  ],
+  "description": "Canonical results (sec-canonical-result): the two cases of the implementation report's description of this set (Table 12) whose input and expected outcome the report states in full. The query text is as the report writes it; the prefix xsd is that of the namespace table of the main specification. The other vectors of this set are not yet published.",
+  "coverage": "partial",
+  "vectors": [
+    {
+      "id": "result-forms-1",
+      "requirements": [
+        "VCQ-ALG-10"
+      ],
+      "description": "Value order of numeric literals by exact value under ORDER BY: in every input order of the three rows, the canonical row order is the rows of rank 1, 2 and 0.",
+      "input": {
+        "query": "SELECT ?rank ?x WHERE { VALUES (?rank ?x) { (2 \"1.00000001\"^^xsd:decimal) (0 \"+1.00000002\"^^xsd:decimal) (1 \"1.0\"^^xsd:float) } } ORDER BY ?x",
+        "prefixes": {
+          "xsd": "http://www.w3.org/2001/XMLSchema#"
+        }
+      },
+      "expected": {
+        "rowOrderByRank": [
+          1,
+          2,
+          0
+        ]
+      },
+      "provenance": {
+        "input.query": {
+          "spec": {
+            "document": "zksparql-implementation-report",
+            "section": "Table 12",
+            "part": "zksparql-answers"
+          }
+        },
+        "expected.rowOrderByRank": {
+          "spec": {
+            "document": "zksparql-implementation-report",
+            "section": "Table 12",
+            "part": "zksparql-answers",
+            "statedAs": "`SELECT ?rank ?x WHERE { VALUES (?rank ?x) { (2 \"1.00000001\"^^xsd:decimal) (0 \"+1.00000002\"^^xsd:decimal) (1 \"1.0\"^^xsd:float) } } ORDER BY ?x` in the order of the ranks 1, 2 and 0"
+          }
+        }
+      }
+    },
+    {
+      "id": "result-forms-2",
+      "requirements": [
+        "VCQ-ALG-10"
+      ],
+      "description": "A variable repeated in the SELECT clause is listed once in head.vars, in the order of first occurrence; the report states the case over one triple, and vars does not depend on that triple.",
+      "input": {
+        "query": "SELECT ?x ?y ?x WHERE { ?x <urn:p> ?y }"
+      },
+      "expected": {
+        "vars": [
+          "x",
+          "y"
+        ]
+      },
+      "provenance": {
+        "input.query": {
+          "spec": {
+            "document": "zksparql-implementation-report",
+            "section": "Table 12",
+            "part": "zksparql-answers"
+          }
+        },
+        "expected.vars": {
+          "spec": {
+            "document": "zksparql-implementation-report",
+            "section": "Table 12",
+            "part": "zksparql-answers",
+            "statedAs": "`SELECT ?x ?y ?x WHERE { ?x <urn:p> ?y }` over one triple with `vars` `[\"x\",\"y\"]`"
+          }
+        }
+      }
+    }
+  ]
+}
