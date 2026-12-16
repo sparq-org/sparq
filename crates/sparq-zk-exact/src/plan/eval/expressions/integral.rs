@@ -48,7 +48,10 @@ impl Integral {
     fn operand(x: &Cell, active: &Bit) -> Result<(Self, Bit, Bit)> {
         let int = active & x.is(INT)?;
         let double = active & x.is(promotion::DOUBLE)?;
-        let n = (&int | &double).select(&x.value, &constant(0))?
+        // Whole decimals carry the same exact scale. They contribute to
+        // a promoted peer but never cause integer overflow themselves.
+        let whole = active & x.is(DEC_ZERO)?;
+        let n = (&int | &double | whole).select(&x.value, &constant(0))?
             * Fr::from(SCALE).inverse().expect("nonzero scale");
         let value = Self::new(n)?;
         let wide = int & !value.fits()?;
@@ -90,7 +93,7 @@ pub(super) fn unary(x: &Cell, active: &Bit, v: Wire, abs: bool) -> Result<Cell> 
     let fractional = x.is(DEC)? & Bit::constant(abs);
     let whole = !&fractional & (x.is(DEC)? | x.is(DEC_ZERO)? | wide);
     let min = operand.n.is_eq(&Wire::Constant(Fr::from(i64::MIN)))?;
-    let promote = double | (min & Bit::constant(abs));
+    let promote = double | (min & x.is(INT)? & Bit::constant(abs));
     let ordinary = Cell::number(v.clone(), fractional, whole)?;
     Cell::choose(&promote, &promoted(v), &ordinary)
 }

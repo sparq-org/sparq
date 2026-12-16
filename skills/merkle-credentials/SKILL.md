@@ -416,11 +416,22 @@ The issuer must enforce UTF-8 byte limits in every triple position and the
 timestamp profile before signing. For the wide schemas run the shared
 boundary fixtures with `cargo test -p sparq-zk-exact wide_issuers_and_importers`.
 
-Two further issuer schemas retain the wide table and lexical capacities.
+Three further issuer schemas retain the wide table and lexical capacities.
 Pass the chosen schema word to `issue_for` and require that exact word
 in the request. Use direct hidden keys. A credential issued for one
 profile cannot be opened as another.
 
+- `TEXT_SCHEMA` (`TEXTMAP1`) signs complete private name views in
+  `Table::text`. Use `columns::issue_for` and reissue to opt in.
+  `columns::text::VIEWS` gives the order of the additional roots.
+  Each `View::map` unary result binds its complete RDF spelling through
+  `text::identity`. A failed cast or an invalid absolute IRI yields zero.
+  The other two views use `text::pack` with right and left padding to
+  `WIDE_TEXT_BYTES`. The issuer attests the correspondence of every
+  entry to the original page in canonical triple order. Both issuer
+  and importer must use the same Unicode mappings and cast semantics.
+  Keep the data, counts, roots and any intermediate results private.
+  See [query limits](../zk-answers/references/exact-order.md#signed-name-views).
 - `NUMERIC_SCHEMA` (`NUMERIC4`) admits two rows each on the account,
   amount, p and q payment pages. Each needs an IRI subject. Accounts
   have IRI objects. The other three have integer or decimal objects.

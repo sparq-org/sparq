@@ -71,7 +71,7 @@ fn checked_remainder(n: &Wire, d: &Wire, q: &Wire) -> Result<Wire> {
     let _ = (d - &r - constant(1)).bounded_bits(125)?;
     Ok(r)
 }
-fn math(op: char, x: Cell, y: Cell, live: &Bit) -> Result<Cell> {
+fn math(fixed: bool, op: char, x: Cell, y: Cell, live: &Bit) -> Result<Cell> {
     let mut ok = x.numeric()? & y.numeric()?;
     if op == '/' {
         ok &= y.value.is_neq(&constant(0))?;
@@ -102,6 +102,12 @@ fn math(op: char, x: Cell, y: Cell, live: &Bit) -> Result<Cell> {
     };
     let result = if op == '/' {
         Cell::number(v, Bit::TRUE, Bit::FALSE)?
+    } else if fixed {
+        // Both integer intervals and their result fit i64. No conversion
+        // to the decimal or binary64 tier can occur on this path.
+        let decimal = x.is(DEC)? | y.is(DEC)?;
+        let whole = !&decimal & (x.is(DEC_ZERO)? | y.is(DEC_ZERO)?);
+        Cell::number(v, decimal, whole)?
     } else {
         integral::binary(op, &x, &y, v, &(&ok & live))?
     };
@@ -233,7 +239,13 @@ impl Database {
                 }
                 Ok(x)
             }
-            Expr::Math(op, a, b) => math(*op, get(a)?, get(b)?, &row.live),
+            Expr::Math(op, a, b, fixed) => math(
+                fixed.get().copied().unwrap_or(false),
+                *op,
+                get(a)?,
+                get(b)?,
+                &row.live,
+            ),
             Expr::Call(f, args) => {
                 use Function::*;
                 let cells = args.iter().map(get).collect::<Result<Vec<_>>>()?;
@@ -319,7 +331,12 @@ mod masking {
         row.bind(0, tiny).unwrap();
         row.bind(1, fixed(Literal::from(false).into())).unwrap();
         let arg = Expr::Term(Atom::Var(0));
-        let product = Expr::Math('*', Box::new(arg.clone()), Box::new(arg.clone()));
+        let product = Expr::Math(
+            '*',
+            Box::new(arg.clone()),
+            Box::new(arg.clone()),
+            Default::default(),
+        );
         let rhs = Test::Ebv(product.clone());
         let yes = Test::Ebv(arg.clone());
         let no = Test::Ebv(Expr::Term(Atom::Var(1)));

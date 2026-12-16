@@ -238,3 +238,38 @@ fn exhausted_coalesce_retains_errors_in_aggregates_and_having() {
         );
     }
 }
+
+#[test]
+fn sum_and_avg_follow_the_engines_missing_variable_rule() {
+    // Match the engine's explicit OPTIONAL compatibility behavior. A
+    // missing variable and a failed expression differ in this mode.
+    let doc = issue(1, &[("a", "0", "integer"), ("b", "1", "integer")]);
+    let int = |v: i64| Some(oxrdf::Literal::from(v).into());
+    let one = Some(oxrdf::Literal::new_typed_literal("1.0", oxrdf::vocab::xsd::DECIMAL).into());
+    for (body, expected, wrapped) in [
+        (
+            "?s :p ?v OPTIONAL { VALUES (?v ?x) { (1 1) } }",
+            vec![int(1), one, int(1)],
+            vec![None, None, int(1)],
+        ),
+        (
+            "?s :p ?v OPTIONAL { VALUES (?v ?x) { (10 1) } }",
+            vec![int(0), int(0), int(0)],
+            vec![None, int(0), int(0)],
+        ),
+        (
+            "?s :p ?v FILTER(?v > 10) BIND(1 AS ?x)",
+            vec![int(0), int(0), int(0)],
+            vec![int(0), int(0), int(0)],
+        ),
+    ] {
+        for (expr, expected) in [("?x", expected), ("COALESCE(?x)", wrapped)] {
+            let (_,p)=check(&format!("SELECT (SUM({expr}) AS ?s1) (AVG({expr}) AS ?a) (COUNT(?x) AS ?n) {{ {body} }}"),&doc);
+            assert_eq!(
+                p.statement.release.select.unwrap().rows,
+                [expected],
+                "{expr} {body}"
+            );
+        }
+    }
+}

@@ -132,13 +132,27 @@ impl ResourceReport {
         // literals have a bounded language tag or a known datatype. The
         // only longer literal is a canonical ASCII holder key. Legal IRIs
         // contain neither JSON escapes nor control characters.
-        let term = 1152.max(
+        let mut term = 1152.max(
             p.params
                 .iter()
                 .map(|v| 128 + 6 * v.to_string().len())
                 .max()
                 .unwrap_or(0),
         );
+        if let Some(text) = &p.text {
+            let lexical_bytes = text.bytes();
+            self.expressions.push(Width {
+                magnitude_scaled: 0,
+                fractional_digits: 0,
+                lexical_bytes,
+                iri_bytes: if matches!(text, text::Transform::Unary(columns::text::View::Iri)) {
+                    lexical_bytes
+                } else {
+                    0
+                },
+            });
+            term = term.max(128 + 6 * lexical_bytes);
+        }
         if let Some(projection) = &p.projection {
             let lexical_bytes = projection.bytes();
             self.expressions.push(Width {

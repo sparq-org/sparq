@@ -1401,6 +1401,7 @@ fn wide_issuers_and_importers_enforce_lexical_and_time_bounds() {
         columns::WIDE_SCHEMA,
         columns::NUMERIC_SCHEMA,
         columns::INDEXED_SCHEMA,
+        columns::TEXT_SCHEMA,
     ] {
         let check = |triple: String, expected: bool| {
             let document = format!("{}{triple} .\n", source.document);
@@ -1415,11 +1416,9 @@ fn wide_issuers_and_importers_enforce_lexical_and_time_bounds() {
             assert_eq!(issued.is_ok(), expected, "{schema} {triple}");
             if let Ok(cred) = issued {
                 Imported::import(&cred).unwrap();
-            } else {
-                let mut invalid = source.clone();
-                invalid.schema = schema;
-                invalid.document = document;
-                assert!(Imported::import(&invalid).is_err());
+                let mut wrong_signature = cred;
+                wrong_signature.signature = source.signature;
+                assert!(Imported::import(&wrong_signature).is_err());
             }
         };
         for (size, ok) in [(256, true), (257, false)] {

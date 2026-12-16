@@ -20,6 +20,7 @@ mod projection;
 mod promotion;
 mod public;
 mod resources;
+mod text;
 pub use graph::Construct;
 pub use resources::{Intermediate, ResourceReport, Width};
 use spargebra::algebra::{Function, OrderExpression, PropertyPathExpression as Path};
@@ -53,7 +54,9 @@ enum Expr {
     Coalesce(Vec<Self>),
     Call(Function, Vec<Self>),
     Plus(Box<Self>),
-    Math(char, Box<Self>, Box<Self>),
+    // Filled by public domain analysis before the program is shared.
+    // The flag participates in structural equality and selects the matrix.
+    Math(char, Box<Self>, Box<Self>, std::sync::OnceLock<bool>),
 }
 #[derive(Debug, Clone, PartialEq)]
 enum Test {
@@ -143,6 +146,7 @@ pub(crate) struct Program {
     ordered: bool,
     public_order: Option<bool>,
     projection: Option<projection::Projection>,
+    text: Option<text::Transform>,
     pub limit: usize,
     label_capacity: usize,
     output: Vec<Var>,
@@ -158,6 +162,7 @@ impl PartialEq for Program {
             && self.ordered == b.ordered
             && self.public_order == b.public_order
             && self.private == b.private
+            && self.text == b.text
             && self.projection.as_ref().map(std::mem::discriminant)
                 == b.projection.as_ref().map(std::mem::discriminant)
             && self.output == b.output
@@ -259,6 +264,12 @@ impl Compiler<'_> {
         self.report.check("work", self.work, 100_000)?;
         self.report.check("nodes", self.nodes, 96)
     }
+    fn arithmetic(&mut self, n: usize) -> Result<()> {
+        // One physical invocation can need two operand decompositions,
+        // an exact result and a rounded result, including unary subtraction.
+        self.report.comparisons(n, 4 * 67)?;
+        self.charge(n * 24)
+    }
     fn expr(&mut self, e: &E, c: &Context, n: usize) -> Result<Expr> {
         use Function::*;
         self.charge(n.max(1))?;
@@ -287,11 +298,17 @@ impl Compiler<'_> {
             ),
             E::UnaryPlus(a) => Expr::Plus(Box::new(self.operand(a, false, c, n)?)),
             E::UnaryMinus(a) => {
+                self.arithmetic(n)?;
                 let zero = Expr::Term(self.param(oxrdf::Literal::from(0).into())?);
-                Expr::Math('-', Box::new(zero), Box::new(self.operand(a, false, c, n)?))
+                Expr::Math(
+                    '-',
+                    Box::new(zero),
+                    Box::new(self.operand(a, false, c, n)?),
+                    Default::default(),
+                )
             }
             E::Add(a, b) | E::Subtract(a, b) | E::Multiply(a, b) | E::Divide(a, b) => {
-                self.charge(n * 24)?;
+                self.arithmetic(n)?;
                 let op = match e {
                     E::Add(..) => '+',
                     E::Subtract(..) => '-',
@@ -302,6 +319,7 @@ impl Compiler<'_> {
                     op,
                     Box::new(self.operand(a, false, c, n)?),
                     Box::new(self.operand(b, false, c, n)?),
+                    Default::default(),
                 )
             }
             E::FunctionCall(f, args) => {
@@ -1338,7 +1356,7 @@ impl Expr {
                     a.reads(set);
                 }
             }
-            Self::Math(_, a, b) => {
+            Self::Math(_, a, b, _) => {
                 a.reads(set);
                 b.reads(set);
             }
@@ -1444,6 +1462,7 @@ impl Program {
         } else {
             None
         };
+        let base = query.base_iri().is_some();
         let folded = if wide {
             public::fold(query, &mut compiler)?
         } else {
@@ -1456,7 +1475,14 @@ impl Program {
         } else {
             None
         };
-        let projection = if wide && !is_folded && names.is_some() {
+        let text =
+            if profile == sparq_merkle_suite::columns::TEXT_SCHEMA && !is_folded && names.is_some()
+            {
+                text::lower(&mut pattern, base)
+            } else {
+                None
+            };
+        let projection = if wide && !is_folded && names.is_some() && text.is_none() {
             projection::lower(&mut pattern, profile)
         } else {
             None
@@ -1563,7 +1589,27 @@ impl Program {
         if compiler.variable_predicate && compiler.ordered_comparison {
             return Err(NO);
         }
+        if let Some(op) = &text {
+            use sparq_merkle_suite::columns::text::{PAGE, ROWS};
+            if root.reads != BTreeSet::from([PAGE])
+                || root.bound != ROWS * compiler.slots
+                || output.len() != 1
+                || ordered
+            {
+                return Err(NO);
+            }
+            // Unary columns authenticate one field per occurrence. Byte
+            // views unpack the entire signed UTF-8 range, including padding.
+            let width = if op.view().width() == 1 {
+                1
+            } else {
+                sparq_merkle_suite::columns::WIDE_TEXT_BYTES
+            };
+            compiler.charge(root.bound * width)?;
+            compiler.report.comparisons(root.bound, 8 * width)?;
+        }
         let mut program = Self {
+            text,
             profile,
             private: !public,
             public_order,
@@ -1591,7 +1637,11 @@ impl Program {
                         .report
                         .check("interacting blank labels", labels, 5)?;
                 }
-                program.label_capacity = labels.max(5);
+                program.label_capacity = if program.text.is_some() {
+                    0
+                } else {
+                    labels.max(5)
+                };
             }
         }
         let public_answer = if public {

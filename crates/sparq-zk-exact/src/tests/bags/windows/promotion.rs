@@ -45,7 +45,7 @@ fn integer_tiers_on_private_rows() {
 #[test]
 fn double_conversion_precedes_the_operation() {
     // The sum of the exact operands rounds differently from the sum of
-    // the rounded operands. The latter is the XPath overflow result.
+    // the rounded operands. The latter is the default engine's overflow result.
     let r = request_for("(?v + 1025 AS ?n) (?v - 1025 AS ?m)");
     let doc = issue(
         1,
@@ -164,4 +164,109 @@ fn private_numeric_proof_binds_truncation_error_and_promoted_result() {
         altered.proof[0] ^= 1;
         assert!(owner.verify(&r, &altered).is_err());
     }
+}
+
+#[test]
+fn promoted_peers_retain_whole_decimals_in_both_orders() {
+    let mut r = request_for(
+        r#"
+        ((?v + 1) + "4096"^^xsd:decimal AS ?right)
+        ("4096"^^xsd:decimal + (?v + 1) AS ?left)
+        ((?v + 1) - FLOOR(2048.5) AS ?below)
+        ("4096"^^xsd:decimal - (?v + 1) AS ?negative)
+        (xsd:integer((?v + 1) - FLOOR(2048.5)) AS ?n)
+        (BOUND(?n) AS ?ok)"#,
+    );
+    let setup = Setup::generate_for(&r).unwrap();
+    let owner = setup.verifier().unwrap();
+    r.verification_key = owner.digest();
+    let approved = HolderCache::default()
+        .prefetch(owner.digest(), &setup.encode())
+        .unwrap();
+    let t = local(r.shape().unwrap());
+    let double = |s| Some(Literal::new_typed_literal(s, xsd::DOUBLE).into());
+    let decimal = |s| Some(Literal::new_typed_literal(s, xsd::DECIMAL).into());
+    for (value, expected) in [
+        (
+            "9223372036854775807",
+            vec![
+                double("9.22337203685478E18"),
+                double("9.22337203685478E18"),
+                double("9.223372036854774E18"),
+                double("-9.223372036854772E18"),
+                Some(Literal::from(9223372036854773760i64).into()),
+                Some(Literal::from(true).into()),
+            ],
+        ),
+        (
+            "0",
+            vec![
+                decimal("4097"),
+                decimal("4097"),
+                decimal("-2047"),
+                decimal("4095"),
+                Some(Literal::from(-2047).into()),
+                Some(Literal::from(true).into()),
+            ],
+        ),
+    ] {
+        let doc = issue(1, &[("a", value, "integer")]);
+        let imported = Imported::import(&doc).unwrap();
+        let p = evaluate(&r, &[&imported]);
+        compare(&r, &reference(&[&doc]), &p);
+        let s = p.statement.release.select.as_ref().unwrap();
+        assert_eq!(s.rows, [expected]);
+        assert!(valid(&t, p.clone()));
+        let ev = approved
+            .prove(&r, &r.domain, &[imported], |_| Some(0), |_, _| true)
+            .unwrap();
+        owner.verify(&r, &ev).unwrap();
+        assert_eq!(ev.select.as_ref(), Some(s));
+        for i in 0..6 {
+            let mut altered = ev.clone();
+            let select = altered.select.as_mut().unwrap();
+            select.rows[0][i] = match i {
+                0..=2 => double("9.223372036854776E18"),
+                3 => double("-9.223372036854776E18"),
+                4 => None,
+                _ => Some(Literal::from(false).into()),
+            };
+            assert!(!valid(&t, repack(&p, select.clone())));
+            assert!(owner.verify(&r, &altered).is_err());
+        }
+    }
+}
+
+#[test]
+fn arithmetic_cost_includes_negation_and_repetition() {
+    let preview = |q: &str| Plan::explain(&format!("{PREFIX}{q}"), 1, 64, columns::SCHEMA);
+    for q in [
+        "SELECT (COUNT(-?v) AS ?n) WHERE { ?a :category ?v . ?b :category ?w . ?c :category ?z }",
+        "SELECT (COUNT(0 - ?v) AS ?n) WHERE { ?a :category ?v . ?b :category ?w . ?c :category ?z }",
+        "ASK { ?a :category ?v FILTER EXISTS { ?b :category ?w . ?c :category ?z FILTER(-?w) } }",
+    ] {
+        let r=preview(q);
+        assert!(r.comparison_bits >= 4096 * 4 * 67,"{q} {r:?}");
+        assert_eq!(r.setup_bytes,0);
+        assert!(r.first_failure.unwrap().starts_with("comparison key bytes"));
+    }
+    let r = preview("SELECT (COUNT(-?v) AS ?n) WHERE { ?a :category ?v }");
+    assert_eq!(r.first_failure, None);
+    assert_eq!(r.comparison_bits, 16 * 4 * 67);
+    // Source parameters alone may turn promotion on. Their templates
+    // must differ even if the syntax has the same operators.
+    let a = req("SELECT (?v + 1 AS ?n) { ?a :category ?v }", 1);
+    let b = req(
+        "SELECT (?v + 9223372036854775807 AS ?n) { ?a :category ?v }",
+        1,
+    );
+    assert_ne!(a.shape().unwrap(), b.shape().unwrap());
+    let doc = payments(1, 1);
+    let p = evaluate(&a, &[&Imported::import(&doc).unwrap()]);
+    compare(
+        &a,
+        &sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap(),
+        &p,
+    );
+    assert!(valid(&local(a.shape().unwrap()), p));
 }

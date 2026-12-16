@@ -390,6 +390,7 @@ pub fn encode(t: &Term) -> Result<[Fr; 3], Error> {
 #[derive(Clone, Default)]
 pub struct Table {
     pub roots: [Fr; PAGES.len()],
+    pub text: super::text::Columns,
     pub directories: [super::directory::Directory; 2],
     pub subject_keys: [Vec<[Fr; IRI_WORDS]>; PAGES.len()],
     pub quantity_keys: [Vec<[Fr; QUANTITY_WORDS]>; PAGES.len()],
@@ -398,16 +399,29 @@ pub struct Table {
 }
 impl Table {
     pub fn signed_roots(&self, schema: u64) -> impl Iterator<Item = Fr> + '_ {
-        self.roots.into_iter().chain(
-            self.directories
-                .iter()
-                .take(if schema == super::INDEXED_SCHEMA {
-                    2
-                } else {
-                    0
-                })
-                .map(|d| d.root),
-        )
+        self.roots
+            .into_iter()
+            .chain(
+                self.directories
+                    .iter()
+                    .take(if schema == super::INDEXED_SCHEMA {
+                        2
+                    } else {
+                        0
+                    })
+                    .map(|d| d.root),
+            )
+            .chain(
+                self.text
+                    .roots
+                    .iter()
+                    .copied()
+                    .take(if schema == super::TEXT_SCHEMA {
+                        super::text::VIEWS.len()
+                    } else {
+                        0
+                    }),
+            )
     }
     pub(super) fn new(rows: &[Quad], schema: u64) -> Result<Self, Error> {
         let wide = schema != super::SCHEMA;
@@ -466,6 +480,12 @@ impl Table {
             if wide && predicate == NAME && t != Fr::from(STRING) && t != Fr::from(LONG) {
                 return Err(INVALID);
             }
+            if schema == super::TEXT_SCHEMA && predicate == NAME {
+                let Term::Literal(l) = &q.object else {
+                    return Err(INVALID);
+                };
+                table.text.push(l.value());
+            }
             if !wide && text_limit(predicate).is_some() {
                 if predicate == NAME {
                     if t != Fr::from(STRING) {
@@ -503,6 +523,9 @@ impl Table {
                     }
                 }
             }
+        }
+        if schema == super::TEXT_SCHEMA {
+            table.text.finish();
         }
         if schema == super::INDEXED_SCHEMA {
             let skip = PAGES[1..]

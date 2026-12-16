@@ -144,13 +144,21 @@ fn e2e() {
     let hit = cache.prefetch(pin, &bytes).unwrap();
     assert!(std::sync::Arc::ptr_eq(&plan, &hit.validated(&req).unwrap()));
     assert!(wrong_template.validated(&req).is_err());
+    let comparisons = || {
+        approved
+            .comparisons
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let before = comparisons();
     let mut changed = req.clone();
     changed.query.push_str(" # same digest and shape");
     let other = approved.validated(&changed).unwrap();
     assert!(!std::sync::Arc::ptr_eq(&plan, &other));
+    assert_eq!(comparisons(), before + 1);
     changed.challenge[0] ^= 1;
     let fresh = hit.validated(&changed).unwrap();
     assert!(!std::sync::Arc::ptr_eq(&fresh, &other));
+    assert_eq!(comparisons(), before + 1);
     changed.max_bytes = 0;
     assert!(hit.validated(&changed).is_err());
     assert!(!std::sync::Arc::ptr_eq(
@@ -185,6 +193,18 @@ fn e2e() {
     let e = prove(&req, &c).unwrap();
     assert!(e.answer);
     verifier.verify(&req, &e).unwrap();
+    let before = comparisons();
+    for i in [1, 2] {
+        let mut fresh = req.clone();
+        fresh.challenge[0] = i;
+        let evidence = prove(&fresh, &c).unwrap();
+        verifier.verify(&fresh, &evidence).unwrap();
+        assert!(verifier.verify(&req, &evidence).is_err());
+    }
+    let mut policy = req.clone();
+    policy.issuers = vec![issuer(2)];
+    assert!(matches!(prove(&policy, &c), Err(Error::Refused)));
+    assert_eq!(comparisons(), before);
     let mut damaged = approved.clone();
     std::sync::Arc::make_mut(&mut damaged.pk).delta_g1 = Default::default();
     assert!(matches!(
@@ -308,9 +328,17 @@ fn incoming(v: &VerifierKey, artifact: &[u8], c: &Imported) {
     }
     let req = request(v.digest());
     let stored = StoredRequest::create(req.clone(), v, [23; 32]).unwrap();
+    let mut expired = req.clone();
+    expired.until = 10;
+    let expired = StoredRequest::create(expired, v, [23; 32]).unwrap();
+    let mut malformed: serde_json::Value = serde_json::from_slice(stored.bytes()).unwrap();
+    malformed["query"] = "invalid query".into();
+    let malformed = serde_json::to_vec(&malformed).unwrap();
     for case in [
-        "late", "fetch", "artifact", "pin", "request", "decline", "ok",
+        "late", "fetch", "artifact", "pin", "request", "expired", "origin", "syntax", "decline",
+        "ok",
     ] {
+        let fetched = std::cell::Cell::new(false);
         let clock = Clock::new(if case == "late" { 66 } else { 2 });
         let called = std::cell::Cell::new(false);
         let slot = ReleaseSlot {
@@ -324,18 +352,24 @@ fn incoming(v: &VerifierKey, artifact: &[u8], c: &Imported) {
             },
         };
         let incoming = Incoming {
-            request: if case == "request" {
-                b"{}"
-            } else {
-                stored.bytes()
+            request: match case {
+                "request" => b"{}",
+                "expired" => expired.bytes(),
+                "syntax" => &malformed,
+                _ => stored.bytes(),
             },
-            origin: &req.domain,
+            origin: if case == "origin" {
+                "https://different.example"
+            } else {
+                &req.domain
+            },
             pin: if case == "pin" { [0; 32] } else { v.digest() },
             issuers: IssuerSource::Resolved(req.issuers.clone()),
         };
         let result = slot.receive(
             incoming,
             || {
+                assert!(!fetched.replace(true));
                 assert_eq!(clock.0.replace(4), 2);
                 match case {
                     "fetch" => Err(Error::Store),
@@ -352,6 +386,11 @@ fn incoming(v: &VerifierKey, artifact: &[u8], c: &Imported) {
             },
         );
         assert_eq!(clock.0.get(), 66);
+        assert_eq!(
+            fetched.get(),
+            matches!(case, "ok" | "decline" | "artifact" | "fetch"),
+            "{case}"
+        );
         assert_eq!(called.get(), matches!(case, "ok" | "decline"));
         if case == "ok" {
             assert!(
@@ -534,6 +573,9 @@ fn draft(approved: &Approved, v: &VerifierKey, c: &Imported) {
         .unwrap();
     assert!(!empty.answer);
     v.verify(optional.request(), &empty).unwrap();
+    let mut wrong_empty = empty.clone();
+    wrong_empty.commitment[0] ^= 1;
+    assert!(v.verify(optional.request(), &wrong_empty).is_err());
     assert!(v.verify(stored.request(), &empty).is_err());
     for field in ["minCredentials", "maxCredentials", "schema", "allowedTypes"] {
         let mut changed = original.clone();

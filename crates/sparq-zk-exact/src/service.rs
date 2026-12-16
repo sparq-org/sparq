@@ -327,19 +327,34 @@ impl ReleaseSlot<'_> {
         select: impl FnOnce(&Request) -> Option<Vec<usize>>,
     ) -> Result<Vec<u8>> {
         self.run(|| {
+            // These checks depend only on the request and local public
+            // policy. No wallet or artifact cache is consulted. The proof
+            // path still repeats admission against the validated artifact.
+            let (issuers, content) = match incoming.issuers {
+                IssuerSource::Resolved(keys) => (keys, None),
+                IssuerSource::Pinned(list) => (vec![], Some(list)),
+            };
+            let stored = StoredRequest::parse(incoming.request, issuers, content, incoming.pin)?;
+            let r = &stored.request;
+            if r.domain != incoming.origin || (r.link_key().is_some() && !inputs.allow_linkable) {
+                return Err(Error::Refused);
+            }
+            r.shape_for_generation()?.check()?;
+            self.window(r)?;
             let artifact = fetch()?;
             let holder = crate::HolderCache::with_capacity(0).prefetch(incoming.pin, &artifact)?;
             drop(artifact);
-            let stored = match incoming.issuers {
-                IssuerSource::Resolved(issuers) => {
-                    StoredRequest::read(incoming.request, issuers, &holder)?
-                }
-                IssuerSource::Pinned(content) => {
-                    StoredRequest::read_pinned(incoming.request, content, &holder)?
-                }
-            };
             stored.candidate(&holder, incoming.origin, wallet, inputs, &self, select)
         })
+    }
+
+    fn window(&self, request: &Request) -> Result<()> {
+        let window = request.from..=request.until;
+        let start = self.clock.now();
+        if !window.contains(&self.at) || !window.contains(&start) || start >= self.at {
+            return Err(Error::Refused);
+        }
+        Ok(())
     }
 
     fn run(&self, prepare: impl FnOnce() -> Result<Vec<u8>>) -> Result<Vec<u8>> {
@@ -397,18 +412,26 @@ impl StoredRequest {
     /// tuples and the approved verifier key. Exact re-encoding rejects unknown,
     /// duplicate, omitted or noncanonical members, including nested ones.
     pub fn read(bytes: &[u8], issuers: Vec<Issuer>, holder: &Approved) -> Result<Self> {
-        Self::parse(bytes, issuers, None, holder).map_err(|_| Error::Refused)
+        Self::parse(bytes, issuers, None, holder.digest())
+            .and_then(|s| s.admitted(holder))
+            .map_err(|_| Error::Refused)
     }
 
     /// Supply the preloaded exact list bytes. No URL is dereferenced.
     pub fn read_pinned(bytes: &[u8], content: Vec<u8>, holder: &Approved) -> Result<Self> {
-        Self::parse(bytes, vec![], Some(content), holder).map_err(|_| Error::Refused)
+        Self::parse(bytes, vec![], Some(content), holder.digest())
+            .and_then(|s| s.admitted(holder))
+            .map_err(|_| Error::Refused)
+    }
+    fn admitted(self, holder: &Approved) -> Result<Self> {
+        self.request.admit_for(&holder.verifier)?;
+        Ok(self)
     }
     fn parse(
         bytes: &[u8],
         mut issuers: Vec<Issuer>,
         content: Option<Vec<u8>>,
-        holder: &Approved,
+        pin: Digest,
     ) -> Result<Self> {
         if bytes.len() > MAX_REQUEST {
             return Err(Error::Capacity);
@@ -479,7 +502,7 @@ impl StoredRequest {
                 .and_then(|n| u8::try_from(n).ok())
                 .ok_or(Error::Capacity)
         };
-        let r = Request {
+        let mut r = Request {
             allowed_types: serde_json::from_value(params["allowedTypes"].clone())
                 .map_err(|_| Error::Encoding)?,
             min_credentials: count("minCredentials")?,
@@ -498,11 +521,17 @@ impl StoredRequest {
             input_commitment,
             query: text(&doc["query"])?.into(),
         };
-        let stored = Self::build(r, &holder.verifier, None)?;
-        if stored.bytes != bytes {
+        r.check_fields(pin)?;
+        let (canonical, digest) = request_bytes(&r)?;
+        if canonical != bytes {
             return Err(Error::Encoding);
         }
-        Ok(stored)
+        r.digest = digest;
+        Ok(Self {
+            session: None,
+            bytes: canonical,
+            request: r,
+        })
     }
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
@@ -550,11 +579,7 @@ impl StoredRequest {
         select: impl FnOnce(&Request) -> Option<Vec<usize>>,
     ) -> Result<Vec<u8>> {
         let r = &self.request;
-        let window = r.from..=r.until;
-        let start = slot.clock.now();
-        if !window.contains(&slot.at) || !window.contains(&start) || start >= slot.at {
-            return Err(Error::Refused);
-        }
+        slot.window(r)?;
         let evidence = holder.prepare_many(r, origin, wallet, inputs, select)?;
         let bytes = presentation(r, &evidence);
         if bytes.len() > r.max_bytes as usize

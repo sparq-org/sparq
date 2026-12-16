@@ -309,6 +309,10 @@ impl Program {
                     words.push(Fr::from(run.len() as u64));
                 }
                 for cell in &run[0] {
+                    if let Some(text) = &self.text {
+                        words.push(text.identity(cell.as_ref())?);
+                        continue;
+                    }
                     if let Some(projection) = &self.projection {
                         let source = projection.recover(cell.as_ref().ok_or(Error::Encoding)?)?;
                         words.push(encode(&source).map_err(|_| Error::Encoding)?[0]);
@@ -473,6 +477,17 @@ impl Program {
                 };
                 *cell = Some(projection.apply(cell.as_ref().ok_or(Error::Encoding)?)?);
             }
+            if let Some(text) = &self.text {
+                let [cell] = binding.as_mut_slice() else {
+                    return Err(Error::Encoding);
+                };
+                *cell = text.apply(cell.as_ref().ok_or(Error::Encoding)?)?;
+                if text.identity(cell.as_ref())?
+                    != db.images.get(i).ok_or(Error::Encoding)?.value()?
+                {
+                    return Err(Error::Encoding);
+                }
+            }
             result.rows.push(binding);
         }
         let (mut release, map) = if self.construct() {
@@ -504,6 +519,9 @@ impl Program {
     ) -> Synth<Bit> {
         db.samples.get_mut().extend(r.samples.iter().rev().copied());
         let rows = db.run(cs, self, words)?;
+        if self.text.is_some() && db.images.len() != rows.len() {
+            return Err(ark_relations::gr1cs::SynthesisError::Unsatisfiable);
+        }
         if self.names.is_some() || self.construct() {
             let mut labels: Vec<Wire> = vec![];
             if r.labels.len() != self.label_capacity {
@@ -559,6 +577,10 @@ impl Program {
                         hit &= positions[j].is_eq(&constant(i as u64 + 1))?;
                     }
                     for (&v, (expected, blank)) in self.output.iter().zip(&target) {
+                        if self.text.is_some() {
+                            hit &= db.images[j].is_eq(expected)?;
+                            continue;
+                        }
                         let cell = row.get(v);
                         hit &= cell.id.is_eq(expected)?
                             & cell.kind.is_eq(&constant(BLANK))?.is_eq(blank)?;

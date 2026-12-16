@@ -444,8 +444,15 @@ impl ConstraintSynthesizer<Fr> for Relation {
         }
         let _ = (&n - minimum).to_bits_le_with_top_bits_zero(3)?;
         // Select the exact-length domain, including the empty selection.
-        let mut data = vec![constant(DATASET), constant(x.shape.message_domain()), n];
+        // The empty digest survives only when every slot is inactive.
+        // Each nonempty prefix still hashes the constrained total count.
+        let mut data = vec![
+            constant(DATASET),
+            constant(x.shape.message_domain()),
+            constant(0),
+        ];
         let mut d = sponge(&data);
+        data[2] = n;
         for (slot, message) in prior.iter().zip(messages) {
             data.push(message);
             d = slot.live.select(&sponge(&data), &d)?;

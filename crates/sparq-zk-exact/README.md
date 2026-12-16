@@ -21,7 +21,7 @@ ASK { ?driver schema:birthDate ?dob . FILTER(?dob <= "2009-05-23"^^xsd:date) }
 ```
 
 Use timezone-free, positive four-digit years. Missing dates give false. Regenerate setup and update verifier pins
-for `algebra-bn254-v8`. The signed credential format is unchanged from v7.
+for `algebra-bn254-v9`. Existing credential schemas retain their signed encodings.
 Preview the compact shape with `Plan::bounded(query, slots, max_results)`. `Plan::explain(query, slots, max_results, schema)`
 reports operator bounds. Admission charges for key bits and field equalities, including repeated groups and DISTINCT width.
 `Request::explain()` includes carrier bytes, a separate 128 MiB serialized setup cap and the first failure.
@@ -40,10 +40,13 @@ extends the presentation draft. The Boolean `answer` reports nonemptiness.
 
 Reissue compact `LICENCE3` credentials with `columns::issue_with_times` using a dedicated Baby Jubjub key and fresh salt.
 For `LICWIDE3` use `columns::issue_for(columns::WIDE_SCHEMA, input, method, &key, salt, times)`. Call `Imported::import` once.
+Use `TEXT_SCHEMA` for [signed name views](../../skills/zk-answers/references/exact-order.md#signed-name-views), including
+Unicode case conversion and casts. Reissue to add these private issuer assertions.
 Use `NUMERIC_SCHEMA` for bounded payment joins or `INDEXED_SCHEMA` for fixed subject and predicate lookup.
 For a window projecting a single scanned quantity, `NUMERIC4` authenticates the projected literal's
 [compact index order](../../skills/zk-answers/SKILL.md#query-profile). An explicit ORDER BY ranks rows first.
 The signed key breaks ties across ordered release, DISTINCT and each cut. Private SAMPLE proves membership of a holder draw.
+The holder can influence dependent predicates, cuts and outer counts through that choice.
 Other ordered cuts and releases break ties by projected term identities.
 The ordinary six-index engine can select different rows. Use unique order keys for portable membership.
 The issuer asserts [complete projections](../../skills/merkle-credentials/SKILL.md#signed-tables) of the signed graph.
@@ -92,9 +95,10 @@ key. Isolate setup and destroy secrets including temporary copies and crash dump
 destruction. The generator could simulate proofs, limiting third-party evidence to parties trusting that generator.
 
 For incoming artifacts use [ReleaseSlot::receive](../../skills/zk-answers/SKILL.md#exact-bounded-answers).
-It fetches and validates from scratch inside the agreed interval. Budget for cold validation.
+It checks public eligibility before fetching and validating inside the agreed interval. Budget for cold validation.
 For local reuse `HolderCache::prefetch(vk_digest, &bytes)` keys approvals by the entire artifact digest.
-Each approval remembers the last complete public request and validated plan. The default capacity is eight artifacts. `HolderCache::with_capacity(n)` sets a
+Each approval remembers the last complete public request and validated plan. A fresh challenge with unchanged source,
+capacities and shape reuses the local matrix comparison after request admission. The default capacity is eight artifacts. `HolderCache::with_capacity(n)` sets a
 different bound with least recently used eviction. Zero disables retention. `evict(pin)` removes all approvals under that verifier
 pin. Existing clones remain live. The holder checks group membership, powers, quotient relations and query vectors using its own
 Libsnark reduction and independent random batches. It compares the request's local matrix digest, checks the assignment against

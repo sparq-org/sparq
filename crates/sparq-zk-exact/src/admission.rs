@@ -606,6 +606,11 @@ impl Request {
         expected: Option<(&Shape, usize)>,
         report: &mut ResourceReport,
     ) -> Result<Plan> {
+        self.check_fields(key)?;
+        self.analyse(expected, report)
+    }
+    /// Check public policy and encoding constraints before acquiring a key.
+    pub(crate) fn check_fields(&self, key: Digest) -> Result<()> {
         if self.verification_key != key {
             return Err(Error::Key);
         }
@@ -650,7 +655,7 @@ impl Request {
         if let Some(k) = self.input_commitment {
             let _ = crate::witness::decode::<ark_ed_on_bn254::EdwardsAffine>(&k)?;
         }
-        self.analyse(expected, report)
+        Ok(())
     }
     // Generation checks the actual finalized constraint system before key
     // generation. It does not need a second blank synthesis for a preview.

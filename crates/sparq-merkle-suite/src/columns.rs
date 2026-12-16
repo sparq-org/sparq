@@ -11,6 +11,7 @@ mod checks;
 pub mod directory;
 pub mod link;
 pub mod table;
+pub mod text;
 pub use checks::{
     entries_digest, parse_multikey, time_code, url_id, Entry, ProofTimes, Purpose, MAX_ENTRIES,
     STATUS_DOMAIN,
@@ -24,6 +25,8 @@ pub const DATE: &str = "https://schema.org/birthDate";
 pub const CAPACITY: usize = 64;
 /// Larger issuer-enforced profile, selected independently of the wallet.
 pub const WIDE_SCHEMA: u64 = u64::from_be_bytes(*b"LICWIDE3");
+/// Wide credentials with complete, position-aligned UTF-8 and unary name columns.
+pub const TEXT_SCHEMA: u64 = u64::from_be_bytes(*b"TEXTMAP1");
 /// Wide credentials with two ground payment observations per indexed
 /// account, amount, p and q predicate. Quantities have fixed-point
 /// values and signed dictionary order keys.
@@ -38,7 +41,7 @@ pub const COLUMN: u64 = u64::from_be_bytes(*b"EXACTBD1");
 pub fn capacity(schema: u64) -> Option<usize> {
     match schema {
         SCHEMA => Some(CAPACITY),
-        WIDE_SCHEMA | NUMERIC_SCHEMA | INDEXED_SCHEMA => Some(WIDE_CAPACITY),
+        WIDE_SCHEMA | NUMERIC_SCHEMA | INDEXED_SCHEMA | TEXT_SCHEMA => Some(WIDE_CAPACITY),
         _ => None,
     }
 }
@@ -416,4 +419,51 @@ pub fn dataset(
         ));
     }
     Ok(dataset)
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+
+    #[test]
+    fn canonical_projection_checks_wide_terms_before_signature_verification() {
+        let vc = "https://www.w3.org/2018/credentials#";
+        let rdf_type = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+        let header=format!("<urn:c> <{rdf_type}> <{vc}VerifiableCredential> .\n<urn:c> <{rdf_type}> <{LICENCE}> .\n<urn:c> <{vc}issuer> <urn:i> .\n<urn:c> <{vc}credentialSubject> <urn:s> .\n");
+        for schema in [WIDE_SCHEMA, NUMERIC_SCHEMA, INDEXED_SCHEMA, TEXT_SCHEMA] {
+            let check = |triple: String, accept: bool| {
+                let doc =
+                    canonicalize_nquads_bounded(&format!("{header}{triple} .\n"), &LIMITS).unwrap();
+                assert_eq!(
+                    project(&doc, ProofTimes::default(), SUITE, schema).is_ok(),
+                    accept,
+                    "{schema} {triple}"
+                );
+            };
+            for (n, ok) in [(256, true), (257, false)] {
+                let iri = format!("<urn:{}>", "x".repeat(n - 4));
+                for pos in 0..3 {
+                    let mut triple = ["<urn:a>", "<urn:predicate>", "<urn:b>"];
+                    triple[pos] = &iri;
+                    check(triple.join(" "), ok);
+                }
+            }
+            for (last, ok) in [("", true), ("!", false)] {
+                check(
+                    format!("<urn:a> <{}> \"{}{last}\"", table::NAME, "é".repeat(64)),
+                    ok,
+                );
+            }
+            for (end, ok) in [
+                (".999+14:00", true),
+                (".001-14:00", true),
+                (".000", true),
+                (".0001Z", false),
+                (".000-14:01", false),
+                (".999+14:01", false),
+            ] {
+                check(format!("<urn:s> <urn:when> \"2024-01-01T00:00:00{end}\"^^<http://www.w3.org/2001/XMLSchema#dateTime>"),ok);
+            }
+        }
+    }
 }

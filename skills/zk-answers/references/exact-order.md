@@ -1,9 +1,9 @@
 # Exact ordering and projection rules
 
-These rules apply to the experimental, externally unaudited `algebra-bn254-v8` request profile.
+These rules apply to the experimental, externally unaudited `algebra-bn254-v9` request profile.
 They affect unsliced orders and DISTINCT as well as pages. Regenerate setup and refresh pins
 when migrating, including for in-circuit dateTime comparisons, graph paths, direct compact
-birth-date sorts, repeated path endpoints and aggregates. Existing v7 credential bytes still work.
+birth-date sorts, repeated path endpoints and aggregates. Existing signed schemas still work.
 
 ## Ordering and aggregates
 
@@ -16,7 +16,9 @@ ORDER BY all rows share a rank at the cut.
 For a request reading private data, the holder draws a random eligible occurrence
 for SAMPLE. The proof checks membership and requires a choice when one exists.
 It certifies neither randomness nor the rank of the member. An empty group
-has no sample. Repeated draws can reveal additional members or frequencies.
+has no sample. A holder can choose which groups pass HAVING or a later FILTER,
+which rows survive a cut and hence an outer COUNT. Rely only on the existence of
+an eligible choice. Repeated draws can reveal additional members or frequencies.
 A closed public SAMPLE uses the least term identity.
 
 To reproduce the window in the plain engine, use
@@ -38,7 +40,10 @@ projection, including when a key is hidden. REDUCED preserves duplicates.
 Inner ranks can determine a cut. Only outer ORDER BY controls release order.
 
 `COUNT(*)` preserves pattern occurrences. `COUNT(DISTINCT *)` compares the visible
-bindings and ignores internal pattern witnesses. SUM and AVG skip unbound inputs.
+bindings and ignores internal pattern witnesses. The default engine and the exact
+profile both skip missing variable bindings in SUM and AVG, including from OPTIONAL.
+This compatibility rule diverges from [SPARQL ListEval](https://www.w3.org/TR/sparql11-query/#aggregateAlgebra),
+which retains a missing operand as an error.
 An exhausted COALESCE is an expression error. IF uses the selected branch.
 For SUM or AVG an active error makes the aggregate unbound even with DISTINCT,
 except that AVG returns integer zero when COUNT is zero. DISTINCT uses RDF
@@ -48,12 +53,13 @@ operands for SAMPLE, MIN and MAX. These choices can differ from engine input ord
 
 ## Numeric expressions
 
-For overflow of signed 64-bit arithmetic, convert both operands to binary64
+To match the default engine on signed 64-bit overflow, convert both operands to binary64
 before the operation and round the result to nearest with ties to even.
 Negating the minimum signed integer and applying ABS to it also produce doubles.
+This fallback is engine-specific. Its strict numeric mode can report a capacity error.
 The supported promotion range contains only finite, integral results.
 A subsequent addition, subtraction or comparison requires an integral peer
-of magnitude at most `2^53`. Permit up to 31 further additions or subtractions.
+of magnitude at most `2^53`, including scale-zero decimals. Permit up to 31 further additions or subtractions.
 Admission refuses multiplication, division, SUM, AVG, MIN or MAX of a possibly
 promoted value. Decimal precision and scaled magnitude limits still apply.
 Casting to integer truncates toward zero. A result outside signed 64-bit
@@ -82,3 +88,36 @@ the answer, checks the complete forward image and binds its source identity
 to the proof. The presentation contains no additional lexical input.
 These limits apply only to the final output. Nested expressions, private filters,
 grouping and hidden ordering keys still use the ordinary expression bounds.
+
+## Signed name views
+
+For a fresh `TEXTMAP1` credential set the issuer schema to `columns::TEXT_SCHEMA`.
+Use a single projection over the default name page with two distinct variables.
+
+```sparql
+SELECT (UCASE(?name) AS ?upper) WHERE { ?s <https://schema.org/name> ?name }
+```
+
+The issuer derives complete columns of Unicode upper and lower case, scalar
+length, absolute IRI and the xsd:integer, boolean, decimal, float, double and
+dateTime constructors. Import reconstructs those columns. The circuit opens
+the selected signed column alongside the original triples. The issuer attests
+their correspondence. Duplicate triples across credentials merge before the
+operation. Distinct inputs can produce repeated outputs. A failed cast or
+invalid absolute IRI leaves the cell unbound and retains its row. IRI and URI
+here require no BASE declaration and reject a relative value as an expression error.
+
+The circuit also uses fixed-width private UTF-8 columns for STRSTARTS, STRENDS,
+STRBEFORE, STRAFTER, CONTAINS and LANGMATCHES with a fixed plain second operand.
+SUBSTR accepts a start of one and a fixed nonnegative integer length in code points.
+REGEX accepts a literal pattern without metacharacters, optionally anchored at
+one end, or a quoted pattern with flag `q`. Flag `i` accepts a single ASCII
+letter other than K or S, optionally followed by `+`. REPLACE substitutes one
+ASCII alphanumeric with a single ASCII byte other than the dollar sign.
+
+Each input string and pattern fits 128 UTF-8 bytes. The output of case conversion
+can be longer. Use `Request::explain()` to check the public bounds. An outer
+ORDER BY on the entire released column is allowed. These views cannot feed
+hidden filters, joins, grouping, DISTINCT or a cut. Varying the view or a
+fixed pattern can require a different setup. The proof carries only the
+requested answer and the usual presentation fields.

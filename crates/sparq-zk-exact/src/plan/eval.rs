@@ -6,6 +6,7 @@ pub(super) mod order;
 mod paths;
 mod sample;
 mod schema;
+mod text;
 use super::promotion;
 use super::{Aggregate, Atom, Binary, Comparison, Node, Op, Program, Template, Test, Var, F};
 use crate::{
@@ -267,6 +268,7 @@ pub(crate) struct Database {
     issuers: Vec<Triple>,
     params: Vec<Cell>,
     lookup_keys: Vec<(usize, Wire)>,
+    pub(super) images: Vec<Wire>,
 }
 // Append the complete issuer projection to this page's preimage. Even
 // empty slots occupy their full number of rows and key words.
@@ -390,6 +392,16 @@ impl Database {
             }
             if page == 0 {
                 n.enforce_equal(count)?;
+            }
+            if let Some(op) = &plan.text {
+                self.images.extend(text::open(
+                    cs,
+                    op,
+                    &slot.table.text,
+                    live,
+                    &roots,
+                    &rows[prior..],
+                )?);
             }
             words[2] = n;
             if ordered_subject(page, plan.profile) {

@@ -262,14 +262,15 @@ the full artifact as above. Call `StoredRequest::create(request, &owner, session
 For an incoming artifact use `slot.receive(incoming, fetch, &wallet.columns, &inputs, select)`.
 Build `service::Incoming { request: bytes, origin, pin: owner.digest(), issuers }`
 with `service::IssuerSource::Resolved(issuers)` or `service::IssuerSource::Pinned(list_bytes)`.
-The local `fetch` closure returns `Result<Vec<u8>>`. This path fetches and validates
-from scratch within the release interval, including on repeat requests.
+Public checks on the request, origin, pin and release window precede retrieval.
+The `fetch` closure returns `Result<Vec<u8>>`. Budget for cold validation on each call.
 For previously approved local keys use `StoredRequest::read_pinned(bytes, list_bytes, &approved)?` or
 `StoredRequest::read(bytes, issuers, &approved)?`. Call
 `present_many(&approved, origin, &wallet.columns, &inputs, slot, select)`
 with local `Inputs { keys, snapshots, agreement, allow_linkable: false }`.
 Each approval retains at most the last complete public request, validated plan
-and matrix digest. Every proof still checks the private assignment and verifies locally.
+and matrix digest. A fresh challenge can reuse the matrix comparison for the same
+query, bounds and shape. Each proof checks the assignment and verifies locally.
 Selection returns `Some(vec![0, 1])` for two entries or `None` to decline.
 Before fetching the artifact choose `at`, an absolute UTC second inside
 the window. Allow time for cold validation, proof creation, approval and delivery.
@@ -313,11 +314,11 @@ the matrix size. Linkable proof bytes include all digest and signature pairs.
 
 ### General exact queries
 
-For experimental, externally unaudited `algebra-bn254-v8`, regenerate setup,
+For experimental, externally unaudited `algebra-bn254-v9`, regenerate setup,
 refresh verifier pins and recreate requests, including unsliced and DISTINCT
 orders. Both endpoints must agree on the profile before selection. The
-[signed tables](../merkle-credentials/SKILL.md#signed-tables) are unchanged
-from v7.
+[existing schemas](../merkle-credentials/SKILL.md#signed-tables) retain their encodings.
+Use fresh issuance for `columns::TEXT_SCHEMA` and its [name views](references/exact-order.md#signed-name-views).
 `Setup::generate()` still selects the age and issuer template.
 Use `Setup::generate_for(&request)?` for general queries and set the maximum
 credential count, check flags and `max_results` before setup. The public
@@ -360,7 +361,7 @@ query and capacity. `Plan::lower` previews one slot and up to 64 results.
 `Plan::with_schema` takes a fourth argument, the signed schema. Set the
 same `Issuer::schema` on each issuer. Use `columns::SCHEMA` for compact
 credentials or `columns::WIDE_SCHEMA` for wide hidden credentials with
-direct issuer keys. Two additional wide issuer profiles are available
+direct issuer keys. Two other wide profiles are available
 with `columns::NUMERIC_SCHEMA` and `columns::INDEXED_SCHEMA`. The former
 bounds payment fanout and authenticates full-length IRI order keys
 for direct default-graph subject scans on the four numeric-profile
@@ -427,8 +428,9 @@ fourteen hours inclusive. Ordering uses the instant, then timezone presence.
 
 For direct `NUMERIC4` quantity projections, the signed object key breaks
 ties across full orders, DISTINCT and windows. For private SAMPLE the holder
-draws a member and proves eligibility. Other ordered cuts and releases use projected term
-identities. For reproducible membership use unique ORDER BY keys.
+proves eligibility of a chosen member. Treat dependent HAVING, FILTER,
+cuts and outer aggregates as holder choices too. Other ordered cuts and releases use
+projected term identities. For reproducible membership use unique ORDER BY keys.
 See [ordering, aggregates and wide string projections](references/exact-order.md)
 for the compact index configuration, aggregate rules and output limits.
 
@@ -456,15 +458,14 @@ this path. The following limits apply to expressions on private data.
   and ABS promotes to integral binary64. Larger integer spellings use scale-zero
   decimals. See [composition limits](references/exact-order.md#numeric-expressions).
   AVG with zero counted operands and empty SUM give integer zero.
-  A bare ABS order key uses only magnitude. xsd:boolean accepts the full
-  numeric payment range and tests for a nonzero value.
+  xsd:boolean accepts the full numeric payment range and tests for a nonzero value.
 - Use YEAR, MONTH, DAY, HOURS, MINUTES, SECONDS, TZ and TIMEZONE on positive
   four-digit-year xsd:dateTime values with up to three fractional digits,
   Z, an offset up to fourteen hours or no zone. TIMEZONE on a local value yields an expression error.
 - Short strings and normalized tags each fit twelve UTF-8 bytes. Use STRLEN
   and integer-index SUBSTR on code points, STRSTARTS, STRENDS, CONTAINS,
   STRBEFORE, STRAFTER, CONCAT with one to eight arguments and ENCODE_FOR_URI.
-  Use ASCII for UCASE and LCASE. LANGMATCHES accepts tagged strings and
+  Use ASCII for compact UCASE and LCASE. LANGMATCHES accepts tagged strings and
   folds ASCII case. Wide schema:name projections also allow STR, LANG,
   STRDT to xsd:string, xsd:string, STRLANG, CONCAT and ENCODE_FOR_URI
   under the [final projection limits](references/exact-order.md#final-projections).
@@ -477,7 +478,8 @@ this path. The following limits apply to expressions on private data.
   SHA256, SHA384 and SHA512 require public plain string literals.
 - REGEX accepts a fixed short ASCII pattern of letters, digits, space,
   underscore or hyphen, optionally anchored at one end. REPLACE maps one
-  such fixed character to another. Flags and other patterns are unsupported.
+  such fixed character to another. For Unicode, casts and additional patterns
+  see [signed name views](references/exact-order.md#signed-name-views).
 
 Use up to 16384 query bytes, 96 nodes, 256 parameters, sixteen columns and
 8192 candidate rows per node, subject to a total work bound. Release at

@@ -167,6 +167,8 @@ struct Validated {
 #[derive(Clone)]
 pub struct Approved {
     last: Arc<Mutex<Option<Validated>>>,
+    #[cfg(test)]
+    pub(crate) comparisons: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) template: Arc<Template>,
     pub(crate) matrix_digest: Digest,
     pub(crate) pk: Arc<ProvingKey<Bn254>>,
@@ -184,11 +186,29 @@ impl Approved {
             }
         }
         let plan = Arc::new(req.admit_for(&self.verifier).map_err(|_| Error::Refused)?);
-        // Shape equality permits different parameters. Every miss still
-        // requires independent compilation before touching the wallet.
-        let matrix = local(req.shape_for(&plan)).digest();
-        if matrix != self.matrix_digest {
-            return Err(Error::Refused);
+        // Admission above rechecks the new policy and challenge. Reuse
+        // only a matrix comparison for the identical query source, public
+        // capacities and complete circuit shape under this approval.
+        let shape = req.shape_for(&plan);
+        let matched = self
+            .last
+            .lock()
+            .map_err(|_| Error::Refused)?
+            .as_ref()
+            .is_some_and(|entry| {
+                entry.matrix == self.matrix_digest
+                    && entry.request.query == req.query
+                    && entry.request.max_results == req.max_results
+                    && entry.request.shape_for(&entry.plan) == shape
+            });
+        let matrix = self.matrix_digest;
+        if !matched {
+            #[cfg(test)]
+            self.comparisons
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if local(shape).digest() != matrix {
+                return Err(Error::Refused);
+            }
         }
         *self.last.lock().map_err(|_| Error::Refused)? = Some(Validated {
             request: req.clone(),
@@ -248,6 +268,8 @@ impl HolderCache {
         artifact.validate_queries(&template)?;
         let approved = Approved {
             last: Arc::default(),
+            #[cfg(test)]
+            comparisons: Arc::default(),
             matrix_digest: template.digest(),
             template,
             verifier: VerifierKey::new(&artifact, shape)?,
@@ -327,6 +349,7 @@ impl Setup {
                     sparq_merkle_suite::columns::WIDE_SCHEMA => 4,
                     sparq_merkle_suite::columns::NUMERIC_SCHEMA => 16,
                     sparq_merkle_suite::columns::INDEXED_SCHEMA => 32,
+                    sparq_merkle_suite::columns::TEXT_SCHEMA => 64,
                     _ => 0,
                 }
                 | ((self.1.subject as u8) << 3),
@@ -343,7 +366,7 @@ impl Setup {
         bytes
     }
     fn decode(bytes: &[u8]) -> crate::Result<Self> {
-        let &[slots, holder @ 0..=1, flags @ 0..=63, ref rest @ ..] = bytes else {
+        let &[slots, holder @ 0..=1, flags @ 0..=127, ref rest @ ..] = bytes else {
             return Err(Error::Key);
         };
         let &[a, b, c, d, ref payload @ ..] = rest else {
@@ -352,11 +375,12 @@ impl Setup {
         let (query, rest) = payload
             .split_at_checked(u16::from_be_bytes([a, b]) as usize)
             .ok_or(Error::Key)?;
-        let schema = match flags & 52 {
+        let schema = match flags & 116 {
             0 => sparq_merkle_suite::columns::SCHEMA,
             4 => sparq_merkle_suite::columns::WIDE_SCHEMA,
             16 => sparq_merkle_suite::columns::NUMERIC_SCHEMA,
             32 => sparq_merkle_suite::columns::INDEXED_SCHEMA,
+            64 => sparq_merkle_suite::columns::TEXT_SCHEMA,
             _ => return Err(Error::Key),
         };
         let program = if query.is_empty() {

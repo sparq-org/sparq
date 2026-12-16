@@ -450,7 +450,7 @@ impl Analysis<'_> {
                 Ok(eval(a)?.union(eval(b)?))
             }
             Expr::Plus(a) => eval(a),
-            Expr::Math(op, a, b) => {
+            Expr::Math(op, a, b, fixed) => {
                 let (x, y) = (eval(a)?, eval(b)?);
                 let mut promoted = x.promoted.max(y.promoted);
                 if promoted != 0 {
@@ -489,6 +489,10 @@ impl Analysis<'_> {
                     .result(&format!("{op} result"), m, scale, integer)?
                     .with_decimal(*op == '/' || x.decimal_tier() || y.decimal_tier());
                 d.promoted = promoted;
+                let in_range = promoted == 0
+                    && !x.integer.is_some_and(Integers::outside)
+                    && !y.integer.is_some_and(Integers::outside);
+                require(*fixed.get_or_init(|| in_range) == in_range)?;
                 Ok(d)
             }
             Expr::Coalesce(args) => args
