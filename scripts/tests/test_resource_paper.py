@@ -4,12 +4,16 @@ import csv
 import hashlib
 import io
 import json
+import os
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -126,6 +130,211 @@ class ResultTest(unittest.TestCase):
         self.assertFalse(results[1]["reused"])
         self.assertTrue(results[2]["reused"])
         self.assertIn("bad query", results[3]["message"])
+
+
+class MemoryTest(unittest.TestCase):
+    def test_memory_max(self):
+        with patch.dict(os.environ, {}, clear=True):
+            with patch.object(Path, "read_text", return_value="MemTotal:       12345 kB\n"):
+                self.assertEqual(gather.memory_max(), 12345 * 1024 * 3 // 4)
+            for value, expected in [("123", 123), ("2K", 2048), ("3m", 3 << 20), ("1G", 1 << 30)]:
+                os.environ["RESOURCE_PAPER_MEMORY_MAX"] = value
+                self.assertEqual(gather.memory_max(), expected)
+            for value in ("0", "0M", "-1", "2GB", "1.5G", "75%"):
+                os.environ["RESOURCE_PAPER_MEMORY_MAX"] = value
+                with self.assertRaisesRegex(ValueError, "RESOURCE_PAPER_MEMORY_MAX"):
+                    gather.memory_max()
+
+    def test_native_scope_and_fallback(self):
+        path = Path("data.ttl")
+        with (
+            patch.dict(os.environ, RESOURCE_PAPER_MEMORY_MAX="1K"),
+            patch.object(os, "geteuid", return_value=0) as uid,
+            patch.object(gather.shutil, "which", return_value="/bin/systemd-run") as binary,
+            patch.object(Path, "is_dir", return_value=True) as manager,
+        ):
+            for engine in ("sparq", "oxigraph", "fuseki"):
+                config, env = gather.configuration(engine, 10)
+                cmd = gather.recipe_command(engine, path, config, env)
+                scope = ["systemd-run", "--scope", "--quiet", "-p", "MemoryMax=1024", "-p", "MemorySwapMax=0"]
+                self.assertEqual(cmd, scope + gather.command(engine, path))
+                self.assertEqual(config["memory_limit"], "systemd")
+                self.assertEqual(config["memory_max_bytes"], 1024)
+            for mock, value in [(uid, 1000), (binary, None), (manager, False)]:
+                old, mock.return_value = mock.return_value, value
+                config, env = gather.configuration("sparq", 10)
+                cmd = gather.recipe_command("sparq", path, config, env)
+                self.assertEqual(cmd, gather.command("sparq", path))
+                self.assertEqual(config["memory_limit"], "uncapped")
+                self.assertIsNone(config["memory_max_bytes"])
+                mock.return_value = old
+
+    def test_docker_recipe_limits_are_opt_in(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "data.ttl"
+            path.touch()
+            docker = Path(tmp) / "docker"
+            docker.write_text('#!/bin/sh\ncase "$1" in run) echo "$*" >> "$LOG";; ps) echo running;; esac\n')
+            docker.chmod(0o755)
+            log = Path(tmp) / "calls"
+            for engine, runs in [("qlever", 2), ("virtuoso", 1)]:
+                for capped in (False, True):
+                    log.write_text("")
+                    env = {
+                        "PATH": tmp + os.pathsep + os.environ["PATH"],
+                        "LOG": str(log),
+                        "SAME_BOX_PREPULLED": "1",
+                        "SAME_BOX_CLIENT": "true",
+                        "QLEVER_MIN_FREE_GB": "0",
+                        "VIRTUOSO_MIN_FREE_GB": "0",
+                    }
+                    cmd = gather.command(engine, path)
+                    if capped:
+                        config = {"memory_requested_bytes": 12345678}
+                        cmd = gather.recipe_command(engine, path, config, env)
+                        self.assertEqual(config["memory_limit"], "docker")
+                        self.assertEqual(config["memory_max_bytes"], 12345678)
+                    subprocess.run(cmd, env=env, check=True, capture_output=True, timeout=10)
+                    calls = log.read_text().splitlines()
+                    self.assertEqual(len(calls), runs)
+                    for call in calls:
+                        flags = [arg for arg in call.split() if arg.startswith("--memory")]
+                        self.assertEqual(
+                            flags, ["--memory=12345678", "--memory-swap=12345678"] if capped else []
+                        )
+
+    def test_oom_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(gather, "output", return_value=""):
+            group = Path(tmp)
+            events = group / "memory.events"
+            events.write_text("oom_kill 2\n")
+            (group / "memory.max").write_text("4096\n")
+            server = gather.Server("sparq", "123")
+            config = {"memory_limit": "systemd", "memory_max_bytes": 4097}
+            with patch.object(gather, "cgroup", return_value=group):
+                server.watch_memory(config)
+            self.assertEqual(config["memory_max_bytes"], 4096)
+            self.assertFalse(server.oom_killed())
+            events.write_text("oom_kill 3\n")
+            self.assertTrue(server.oom_killed())
+        with patch.object(gather, "output", return_value="Out of memory: Killed process 123 (test)"):
+            self.assertTrue(gather.kernel_oom(123, "now"))
+            self.assertFalse(gather.kernel_oom(12, "now"))
+
+
+class RecoveryTest(unittest.TestCase):
+    def test_container_exit_after_disconnect(self):
+        doc = {
+            "suite": "sp2b",
+            "engine": "qlever",
+            "deadline_s": 1,
+            "config": {"timed_trials": 3, "params": {}},
+            "trials": [],
+        }
+        query = {"id": "q", "text": "ASK {}", "kind": "ASK"}
+        server = gather.Server("qlever", "container")
+        # A live timeout and a live HTTP error precede a dropped connection.
+        responses = [
+            {"status": "timeout"},
+            {"status": "error", "http_status": 400},
+            {"status": "error"},
+            {"status": "ok"},
+        ]
+        with (
+            patch.object(client, "request", side_effect=responses),
+            patch.object(gather, "output", side_effect=["true false 123"] * 3 + ["false true 0"]),
+            patch.object(gather, "step"),
+            patch.object(gather, "save"),
+            patch.object(time, "sleep"),
+        ):
+            self.assertFalse(gather.run_instance(doc, query, "http://localhost", server, None))
+        statuses = [t["status"] for t in doc["trials"]]
+        self.assertEqual(statuses, ["timeout", "error", "crashed", "crashed-not-run"])
+        self.assertTrue(doc["trials"][2]["oom"])
+
+    def test_mid_query_exit_restart_limit_and_coverage(self):
+        # Use the actual recipe and its blocking callback. Only the server
+        # exits mid-request, so watching the recipe PID would miss the crash.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            server = root / "server"
+            server.write_text("""#!/usr/bin/env python3
+import os, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        data = self.rfile.read(int(self.headers["Content-Length"]))
+        if b"die" in data or (b"timed" in data and self.server.warmed):
+            os._exit(1)
+        self.server.warmed = b"timed" in data
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"results":{"bindings":[{}]}}')
+
+HTTPServer(("127.0.0.1", int(sys.argv[2].split(":")[1])), Handler).serve_forever()
+""")
+            server.chmod(0o755)
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = str(sock.getsockname()[1])
+
+            def workload(suite, work):
+                path = work / suite / "data.ttl"
+                path.parent.mkdir()
+                path.touch()
+                names = ["timed", "next"]
+                if suite == "sp2b":
+                    names += ["die1", "die2", "die3", "skip1", "skip2"]
+                queries = [
+                    {"id": k, "text": k, "kind": "SELECT", "template": k, "reference": 1} for k in names
+                ]
+                return path, {"suite": suite, "scale": 1, "corpus": {}, "queries": queries, "deadline_s": 2}
+
+            setup = {"SPARQ_SERVER_BIN": str(server), "SPARQ_HTTP_PORT": port, "OXIGRAPH_BIN": "/bin/false"}
+            self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+            with (
+                patch.dict(os.environ, GATHER_DIR=tmp, HOST_LABEL="local", ENGINES="sparq oxigraph"),
+                patch.object(gather, "OUT", root),
+                patch.object(gather, "workload", workload),
+                patch.object(gather, "prepare", return_value=({}, setup)),
+                patch.object(os, "geteuid", return_value=1000),
+                patch.object(gather, "kernel_oom", side_effect=[False, True, False, False, False]),
+                patch.object(gather, "vm_hwm", side_effect=range(1, 7)),
+                redirect_stdout(io.StringIO()),
+                self.assertLogs(level="ERROR"),
+            ):
+                gather.main()
+
+            doc = json.loads((root / "sp2b-sparq.json").read_text())
+            trials = doc["trials"]
+            self.assertEqual(
+                [t["status"] for t in trials[:8]],
+                ["ok", "crashed", "crashed-not-run", "crashed-not-run"] + ["ok"] * 4,
+            )
+            crashes = [(t["instance"], t["trial"], t.get("oom")) for t in trials if t["status"] == "crashed"]
+            self.assertEqual(
+                crashes, [("timed", 1, False), ("die1", 0, True), ("die2", 0, False), ("die3", 0, False)]
+            )
+            self.assertTrue(doc["checks"]["next"]["validated"])
+            self.assertEqual(doc["load"]["peak_bytes"], 1)
+            loads = doc["restart_loads"]
+            self.assertEqual([r["before_instance"] for r in loads], ["next", "die2", "die3"])
+            self.assertTrue(all(r["seconds"] is not None for r in [doc["load"], *loads]))
+            skipped = [t["instance"] for t in trials if t["status"] == "skipped-after-crashes"]
+            self.assertEqual(skipped, ["skip1"] * 4 + ["skip2"] * 4)
+            self.assertEqual(doc["status"], "error")
+            # A subsequent recipe failure must not prevent a fresh restart budget in the next suite.
+            self.assertIn("recipe exited", json.loads((root / "sp2b-oxigraph.json").read_text())["message"])
+            following = json.loads((root / "watdiv-sparq.json").read_text())
+            self.assertEqual(following["status"], "ok")
+            self.assertTrue(following["checks"]["next"]["validated"])
+            report = (root / "summary.md").read_text()
+            self.assertIn("| Errors | Timeouts | Crashed | OOM | Skipped after crashes |", report)
+            self.assertIn("| sp2b (1) | sparq | error | 1/7 | 1/7 | 0 | 0 | 0 | 4 | 1 | 2 | 0 |", report)
+            with (root / "trials.csv").open() as f:
+                flagged = [t["instance"] for t in csv.DictReader(f) if t["oom"] == "True"]
+            self.assertEqual(flagged, ["die1"])
 
 
 def votes(letter="a"):

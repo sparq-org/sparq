@@ -39,6 +39,7 @@
 #   QLEVER_JOBS         ServerMain worker threads    (default 4)
 #   QLEVER_MIN_FREE_GB  abort index if free disk <   (default 10)
 #   QLEVER_NAME         container name               (default qlever-srv-$$)
+#   SAME_BOX_MEMORY_MAX Docker memory limit for index and server, no swap (default unset)
 #
 # OUTPUT TSV FORMAT (matches the harness's <name>\t<rows>\t<best_us>):
 #   q01<TAB>123<TAB>4567.8        — rows + best wall micros over <iters> runs
@@ -154,7 +155,11 @@ CORPUS_FILE="$(basename "$CORPUS")"
 # index dir Just Work regardless of the host uid. The binaries live in /qlever (already on PATH).
 #   qlever-index -i <base> -F <fmt> -f <file>   (writes <base>.index.* files)
 log "building index (<= ${QLEVER_INDEX_TIMEOUT}s) from $CORPUS_FILE [$FORMAT]"
-index_args=()
+memory_args=()
+if [ -n "${SAME_BOX_MEMORY_MAX:-}" ]; then
+  memory_args+=("--memory=$SAME_BOX_MEMORY_MAX" "--memory-swap=$SAME_BOX_MEMORY_MAX")
+fi
+index_args=("${memory_args[@]}")
 if [ -n "${QLEVER_INDEX_NAME:-}" ]; then index_args+=(--name "$QLEVER_INDEX_NAME"); fi
 if timeout ${SAME_BOX_CLIENT:+--foreground} "$QLEVER_INDEX_TIMEOUT" docker run --rm "${index_args[@]}" -u 0:0 --entrypoint qlever-index \
       -v "$CORPUS_DIR":/in:ro -v "$INDEX_DIR":/data \
@@ -183,7 +188,7 @@ server_args=()
 if [ -n "${QLEVER_SERVER_TIMEOUT:-}" ]; then
   server_args+=(--default-query-timeout "${QLEVER_SERVER_TIMEOUT}s")
 fi
-docker run -d --name "$QLEVER_NAME" -u 0:0 --entrypoint qlever-server \
+docker run -d --name "$QLEVER_NAME" "${memory_args[@]}" -u 0:0 --entrypoint qlever-server \
   -p "${QLEVER_PORT}:${QLEVER_PORT}" \
   -v "$INDEX_DIR":/data "$QLEVER_IMAGE" \
   -i /data/idx -p "$QLEVER_PORT" -j "$QLEVER_JOBS" "${server_args[@]}" >/dev/null \

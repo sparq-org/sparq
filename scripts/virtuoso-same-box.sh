@@ -42,6 +42,7 @@
 #   VIRTUOSO_QUERY_TIMEOUT per-HTTP-query cap, s       (default 60)
 #   VIRTUOSO_MIN_FREE_GB  abort load if free disk <    (default 10)
 #   VIRTUOSO_NAME         container name               (default virtuoso-srv-$$)
+#   SAME_BOX_MEMORY_MAX   Docker memory limit, no swap (default unset)
 #
 # OUTPUT TSV FORMAT (matches the harness's <name>\t<rows>\t<best_us>, like sparq/oxigraph):
 #   q01<TAB>1<TAB>4567.8          — rows + best wall micros over <iters> runs
@@ -122,12 +123,15 @@ fi
 # DirsAllowed must include /data for the isql bulk loader (ld_dir) to read the corpus.
 log "starting Virtuoso container '$VIRTUOSO_NAME' (HTTP :$VIRTUOSO_HTTP_PORT, isql :$VIRTUOSO_ISQL_PORT)"
 docker rm -f "$VIRTUOSO_NAME" >/dev/null 2>&1 || true
-server_env=()
-if [ -n "${VIRTUOSO_SERVER_TIMEOUT:-}" ]; then
-  server_env+=(-e "VIRT_SPARQL_MaxQueryExecutionTime=$VIRTUOSO_SERVER_TIMEOUT"
-               -e VIRT_SPARQL_ResultSetMaxRows=0 -e VIRT_SPARQL_HTTPAnytimeStatus=206)
+server_options=()
+if [ -n "${SAME_BOX_MEMORY_MAX:-}" ]; then
+  server_options+=("--memory=$SAME_BOX_MEMORY_MAX" "--memory-swap=$SAME_BOX_MEMORY_MAX")
 fi
-docker run -d --name "$VIRTUOSO_NAME" "${server_env[@]}" \
+if [ -n "${VIRTUOSO_SERVER_TIMEOUT:-}" ]; then
+  server_options+=(-e "VIRT_SPARQL_MaxQueryExecutionTime=$VIRTUOSO_SERVER_TIMEOUT"
+                   -e VIRT_SPARQL_ResultSetMaxRows=0 -e VIRT_SPARQL_HTTPAnytimeStatus=206)
+fi
+docker run -d --name "$VIRTUOSO_NAME" "${server_options[@]}" \
   -p "${VIRTUOSO_HTTP_PORT}:8890" -p "${VIRTUOSO_ISQL_PORT}:1111" \
   -e "DBA_PASSWORD=$VIRTUOSO_PASSWORD" \
   -e "VIRT_Parameters_DirsAllowed=., /data, /opt/virtuoso-opensource/vad, /database" \

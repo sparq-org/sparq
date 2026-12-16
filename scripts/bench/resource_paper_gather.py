@@ -3,15 +3,17 @@
 import datetime
 import hashlib
 import json
+import logging
 import os
 import platform
 import random
 import re
+import shutil
 import signal
 import subprocess
 import tempfile
 import time
-from contextlib import redirect_stdout
+from contextlib import closing, contextmanager, redirect_stdout
 from pathlib import Path
 
 import tomllib
@@ -30,6 +32,7 @@ OXI_SHA256 = "4be355715ba3945e8fb8c94a06662a29808683bf2ec355894dba9e82762e7cc7"
 OUT = Path(os.getenv("RESULTS_DIR", "bench/competitor-results/resource-paper"))
 SEED = 1
 LOAD_LIMIT = 720
+MAX_RESTARTS = 3
 PROBE = {"text": "SELECT * WHERE { ?s ?p ?o } LIMIT 1", "kind": "SELECT"}
 
 
@@ -188,6 +191,36 @@ def command(engine, path):
     ]
 
 
+def memory_max():
+    value = os.getenv("RESOURCE_PAPER_MEMORY_MAX", "").strip().upper()
+    if not value:
+        kb = re.search(r"(?m)^MemTotal:\s+(\d+)\s+kB", Path("/proc/meminfo").read_text())
+        if not kb:
+            raise ValueError("missing MemTotal in /proc/meminfo")
+        return int(kb[1]) * 1024 * 3 // 4
+    match = re.fullmatch(r"([0-9]+)([KMG]?)", value)
+    if not match or not int(match[1]):
+        raise ValueError("RESOURCE_PAPER_MEMORY_MAX must be positive bytes or a K/M/G size")
+    return int(match[1]) * {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3}[match[2]]
+
+
+def recipe_command(engine, path, config, env):
+    cmd = command(engine, path)
+    cap = config["memory_requested_bytes"]
+    if engine in IMAGES:
+        env["SAME_BOX_MEMORY_MAX"] = str(cap)
+        config.update(memory_limit="docker", memory_max_bytes=cap)
+    elif os.geteuid() == 0 and shutil.which("systemd-run") and Path("/run/systemd/system").is_dir():
+        # Scope the whole recipe, including offline loaders. The gather and
+        # its HTTP client stay in the parent service.
+        scope = ["systemd-run", "--scope", "--quiet", "-p", f"MemoryMax={cap}", "-p", "MemorySwapMax=0"]
+        cmd = scope + cmd
+        config.update(memory_limit="systemd", memory_max_bytes=cap)
+    else:
+        config.update(memory_limit="uncapped", memory_max_bytes=None)
+    return cmd
+
+
 def prepare(engine, path):
     """Resolve dependencies outside the load clock. Reuse exact bits across suites."""
     if engine == "sparq":
@@ -241,6 +274,9 @@ def prepare(engine, path):
 
 def configuration(engine, seconds):
     config = {
+        "memory_requested_bytes": memory_max(),
+        "memory_max_bytes": None,
+        "memory_limit": "not started",
         "connection": "HTTP/1.1 keep-alive",
         "warmups": 1,
         "timed_trials": 3,
@@ -314,15 +350,97 @@ def loader_peak(pid):
         return None
 
 
+def cgroup(pid):
+    try:
+        for entry in Path(f"/proc/{pid}/cgroup").read_text().splitlines():
+            if entry.startswith("0::"):
+                return Path("/sys/fs/cgroup") / entry[3:].lstrip("/")
+    except OSError:
+        pass
+    return None
+
+
 def docker_peak(name):
     try:
         pid = output("docker", "inspect", "-f", "{{.State.Pid}}", name, stderr=subprocess.DEVNULL, timeout=3)
-        for entry in Path(f"/proc/{pid}/cgroup").read_text().splitlines():
-            if entry.startswith("0::"):
-                return int((Path("/sys/fs/cgroup") / entry[3:].lstrip("/") / "memory.peak").read_text())
+        if group := cgroup(pid):
+            return int((group / "memory.peak").read_text())
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
     return None
+
+
+def oom_kills(group):
+    if group:
+        try:
+            for line in (group / "memory.events").read_text().splitlines():
+                if line.startswith("oom_kill "):
+                    return int(line.split()[1])
+        except (OSError, ValueError, IndexError):
+            pass
+    return None
+
+
+def kernel_oom(pid, since):
+    try:
+        log = output("dmesg", "--since", since, timeout=3, stderr=subprocess.DEVNULL)
+        return bool(re.search(rf"(?:Killed process |oom-kill:.*\bpid=){pid}\b", log))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+class Server:
+    """Watch the server itself. The recipe can survive a dead child until stdin closes."""
+
+    def __init__(self, engine, name):
+        self.container = name if engine in IMAGES else None
+        self.pid = None if self.container else int(name)
+        self.since = time.strftime("%Y-%m-%d %H:%M:%S")
+        self.docker_oom = False
+        self.group = self.initial_kills = None
+
+    def alive(self):
+        if self.container:
+            try:
+                fields = "{{.State.Running}} {{.State.OOMKilled}} {{.State.Pid}}"
+                state = output(
+                    "docker", "inspect", "-f", fields, self.container, timeout=3, stderr=subprocess.PIPE
+                )
+                running, oom, pid = state.split()
+                self.pid = int(pid) or self.pid
+                self.docker_oom = oom == "true"
+                return running == "true"
+            except subprocess.CalledProcessError as exc:
+                return "No such" not in (exc.stderr or "")
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                return True  # A failed inspection alone does not establish a crash.
+        try:
+            # A zombie still has a /proc entry until the recipe reaps it.
+            return Path(f"/proc/{self.pid}/stat").read_text().rpartition(") ")[2][:1] not in ("Z", "X")
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+
+    def watch_memory(self, config):
+        # Snapshot the isolated cgroup while the PID still exists. Never use
+        # the gather's own (possibly shared) counters for an uncapped recipe.
+        if not self.pid or config["memory_limit"] == "uncapped":
+            return
+        self.group = cgroup(self.pid)
+        self.initial_kills = oom_kills(self.group)
+        if self.group:
+            try:
+                limit = (self.group / "memory.max").read_text().strip()
+                config["memory_max_bytes"] = None if limit == "max" else int(limit)
+            except (OSError, ValueError):
+                pass
+
+    def oom_killed(self):
+        after = oom_kills(self.group)
+        return (
+            self.docker_oom
+            or (self.initial_kills is not None and after is not None and after > self.initial_kills)
+            or (self.pid is not None and kernel_oom(self.pid, self.since))
+        )
 
 
 def docker_settings(engine, server, endpoint):
@@ -355,7 +473,7 @@ def docker_settings(engine, server, endpoint):
         return None
 
 
-def wait_ready(proc, ready, env, doc, start):
+def wait_ready(proc, ready, env, doc, start, load):
     engine = doc["engine"]
     peak = None
     last = "recipe did not reach server start"
@@ -363,24 +481,26 @@ def wait_ready(proc, ready, env, doc, start):
         if proc.poll() is not None:
             raise RuntimeError(f"recipe exited during load ({proc.returncode})")
         if ready.exists():
-            endpoint, server = ready.read_text().splitlines()
-            if engine not in IMAGES and not Path(f"/proc/{server}").exists():
+            endpoint, name = ready.read_text().splitlines()
+            server = Server(engine, name)
+            if not server.alive():
                 raise RuntimeError("server exited before probe")
             (probe,) = trials(
                 endpoint, PROBE, min(remaining, doc["deadline_s"]), doc["config"]["params"], count=1
             )
             elapsed = time.monotonic() - start
             if probe["status"] == "ok" and probe["rows"] == 1:
-                server_peak = docker_peak(server) if engine in IMAGES else vm_hwm(server)
-                doc["load"].update(
+                server.watch_memory(doc["config"])
+                server_peak = docker_peak(name) if engine in IMAGES else vm_hwm(name)
+                load.update(
                     seconds=elapsed,
                     peak_bytes=max(peak or 0, server_peak or 0) or None,
                     offline_peak_bytes=peak,
                     server_peak_bytes=server_peak,
                 )
                 if engine in IMAGES:
-                    doc["config"]["observed"] = docker_settings(engine, server, endpoint)
-                return endpoint
+                    doc["config"]["observed"] = docker_settings(engine, name, endpoint)
+                return endpoint, server
             last = probe.get("message", "probe did not return a triple")
         elif engine in ("fuseki", "oxigraph"):
             peak = max(peak or 0, loader_peak(proc.pid) or 0) or None
@@ -396,29 +516,11 @@ def save(doc, dest):
     tmp.replace(dest)
 
 
-def run_engine(doc, path, env, dest):
-    engine = doc["engine"]
-    ready = path.parent.parent / f"{doc['suite']}-{engine}.ready"
-    env.update(
-        SAME_BOX_CLIENT=str(Path("scripts/bench/resource-paper-gather-instance.sh").resolve()),
-        RESOURCE_PAPER_READY=str(ready),
-    )
-    step(f"{doc['suite']} {engine} loading")
-    start = time.monotonic()
-    proc = subprocess.Popen(
-        command(engine, path), env={**os.environ, **env}, stdin=subprocess.PIPE, start_new_session=True
-    )
+@contextmanager
+def recipe(cmd, env):
+    proc = subprocess.Popen(cmd, env={**os.environ, **env}, stdin=subprocess.PIPE, start_new_session=True)
     try:
-        endpoint = wait_ready(proc, ready, env, doc, start)
-        save(doc, dest)
-        step(f"{doc['suite']} {engine} ready after {doc['load']['seconds']:.3f}s")
-        for q in doc["queries"]:
-            step(f"{doc['suite']} {engine} {q['id']}")
-            for trial in trials(endpoint, q, doc["deadline_s"], doc["config"]["params"]):
-                doc["trials"].append(dict(trial, instance=q["id"]))
-                save(doc, dest)
-                if trial["status"] != "ok":
-                    step(f"{engine} {q['id']} trial {trial['trial']} {trial['status']}")
+        yield proc
     finally:
         proc.stdin.close()
         try:
@@ -435,8 +537,76 @@ def run_engine(doc, path, env, dest):
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-    if proc.returncode:
-        raise RuntimeError(f"recipe failed ({proc.returncode})")
+
+
+def not_run(doc, query, status, start=0):
+    for index in range(start, doc["config"]["timed_trials"] + 1):
+        phase = "timed" if index else "warmup"
+        doc["trials"].append({"instance": query["id"], "phase": phase, "trial": index, "status": status})
+
+
+def run_instance(doc, query, endpoint, server, dest):
+    label = f"{doc['suite']} {doc['engine']} {query['id']}"
+    step(label)
+    with closing(trials(endpoint, query, doc["deadline_s"], doc["config"]["params"])) as requests:
+        for trial in requests:
+            crashed = not server.alive()
+            # A dropped connection can precede the PID or container state
+            # change. Recheck before attributing the failure to this request.
+            if not crashed and trial["status"] == "error" and trial.get("http_status") in (None, 200):
+                time.sleep(0.2)
+                crashed = not server.alive()
+            trial["instance"] = query["id"]
+            doc["trials"].append(trial)
+            if crashed:
+                trial.update(status="crashed", oom=server.oom_killed())
+                not_run(doc, query, "crashed-not-run", trial["trial"] + 1)
+            save(doc, dest)
+            if trial["status"] != "ok":
+                reason = " (oom)" if trial.get("oom") else ""
+                step(f"{label} trial {trial['trial']} {trial['status']}{reason}")
+            if crashed:
+                return False
+    return True
+
+
+def run_engine(doc, path, env, dest):
+    engine = doc["engine"]
+    label = f"{doc['suite']} {engine}"
+    ready = path.parent.parent / f"{doc['suite']}-{engine}.ready"
+    env.update(
+        SAME_BOX_CLIENT=str(Path("scripts/bench/resource-paper-gather-instance.sh").resolve()),
+        RESOURCE_PAPER_READY=str(ready),
+    )
+    cmd = recipe_command(engine, path, doc["config"], env)
+    queries = doc["queries"]
+    doc["restart_loads"] = []
+    pos = 0
+    for attempt in range(MAX_RESTARTS + 1):
+        ready.unlink(missing_ok=True)
+        load = doc["load"]
+        if attempt:
+            load = {"before_instance": queries[pos]["id"], "seconds": None}
+            doc["restart_loads"].append(load)
+        step(f"{label} loading" + (f" (restart {attempt}/{MAX_RESTARTS})" if attempt else ""))
+        save(doc, dest)
+        start = time.monotonic()
+        with recipe(cmd, env) as proc:
+            endpoint, server = wait_ready(proc, ready, env, doc, start, load)
+            save(doc, dest)
+            step(f"{label} ready after {load['seconds']:.3f}s")
+            while pos < len(queries):
+                query = queries[pos]
+                pos += 1
+                if not run_instance(doc, query, endpoint, server, dest):
+                    break
+        if pos == len(queries):
+            if proc.returncode:
+                raise RuntimeError(f"recipe failed ({proc.returncode})")
+            return
+    for query in queries[pos:]:
+        not_run(doc, query, "skipped-after-crashes")
+    raise RuntimeError(f"server crashed after {MAX_RESTARTS} restarts")
 
 
 def stop(*_):
@@ -466,7 +636,7 @@ def main():
                     step(f"preparing {engine}")
                     try:
                         prepared[engine] = prepare(engine, path)
-                    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    except (OSError, ValueError, LookupError, subprocess.SubprocessError) as exc:
                         prepared[engine] = str(exc)
                 dest = OUT / f"{suite}-{engine}.json"
                 config, env = configuration(engine, workload_info["deadline_s"])
@@ -498,8 +668,11 @@ def main():
                         doc.update(status="interrupted")
                         save(doc, dest)
                         raise
-                    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
-                        doc.update(status="error", message=str(exc))
+                    except Exception as exc:
+                        # Isolate recipe failures, including malformed callback
+                        # data, while still honoring interrupts and the budget.
+                        logging.getLogger(__name__).exception("%s %s recipe failed", suite, engine)
+                        doc.update(status="error", message=f"{type(exc).__name__}: {exc}")
                 docs[engine] = doc
                 save(doc, dest)
                 step(f"{dest} {doc['status']} {doc.get('message', '')}")

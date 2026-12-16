@@ -34,6 +34,9 @@ def compare(query, trials, voters):
         checks[engine] = {
             "error": any(t["status"] == "error" for t in timed),
             "timeout": any(t["status"] == "timeout" for t in timed),
+            "crashed": any(t["status"] in ("crashed", "crashed-not-run") for t in records),
+            "oom": any(t.get("oom") for t in records),
+            "skipped-after-crashes": any(t["status"] == "skipped-after-crashes" for t in records),
             "reference_match": match,
             "disagreement": len(answers) > 1,
             "validated": False,
@@ -165,6 +168,7 @@ def summarize(directory, csv_path):
         "disagreement",
         "validated",
         "median_ms",
+        "oom",
     ]
     with csv_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
@@ -181,7 +185,15 @@ def summarize(directory, csv_path):
             for engine, by_id in checks.items():
                 doc = docs.get(engine, {})
                 valid = {k: c["median_ms"] for k, c in by_id.items() if c["validated"]}
-                names = ["disagreement", "error", "timeout", "unverified"]
+                names = [
+                    "disagreement",
+                    "error",
+                    "timeout",
+                    "crashed",
+                    "oom",
+                    "skipped-after-crashes",
+                    "unverified",
+                ]
                 counts = {name: [k for k, c in by_id.items() if c[name]] for name in names}
                 matched = sum(c["reference_match"] for c in by_id.values())
                 label = f"{suite} ({first['scale']})"
@@ -218,8 +230,8 @@ def summarize(directory, csv_path):
                     q = queries[key]
                     writer.writerow(
                         dict(
-                            t,
-                            **by_id[key],
+                            {**by_id[key], **t},
+                            oom=t.get("oom"),  # Evidence belongs to the individual trial.
                             run=doc["run"],
                             suite=suite,
                             scale=doc["scale"],
@@ -241,13 +253,17 @@ def summarize(directory, csv_path):
             "Disagreements",
             "Errors",
             "Timeouts",
+            "Crashed",
+            "OOM",
+            "Skipped after crashes",
             "Unverified",
         ],
         coverage,
     )
     print(
-        "\nCounts are instances. Errors and timeouts cover any timed trial and can overlap. "
-        "Warm-ups are excluded. Validation requires three identical successes and a reference "
+        "\nCounts are instances. Failures can overlap. Errors and timeouts cover timed trials. "
+        "Crashes include warm-ups. OOM counts crashes with evidence of an out-of-memory kill. "
+        "Validation requires three identical timed successes and a reference "
         "match or a strict majority of participating engines (at least two). Conflicting hashes "
         "for a reference count require a majority. A dash means unavailable."
     )
