@@ -142,7 +142,7 @@ pub(super) fn evaluate(
                 schema(*input),
                 keys,
                 aggregates,
-                plan.bounds().rows_per_table as usize,
+                node.output.capacity as usize,
             )?
             .rows
         }

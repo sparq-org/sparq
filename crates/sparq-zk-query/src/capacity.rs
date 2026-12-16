@@ -130,14 +130,14 @@ impl OpeningProfile {
             object,
             scalar: 32,
             datatype: match self {
-                Self::Wide => 64,
+                Self::Wide => crate::credential::RESOURCE_CAPACITY as u32,
                 Self::EcdsaRdfc2019(_) => 53,
                 _ => 41,
             },
-            language: if matches!(self, Self::Wide | Self::EcdsaRdfc2019(_)) {
-                16
-            } else {
-                1
+            language: match self {
+                Self::Wide => 128,
+                Self::EcdsaRdfc2019(_) => 16,
+                _ => 1,
             },
             created: 32,
             method,

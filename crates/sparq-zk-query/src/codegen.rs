@@ -378,6 +378,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
         "core::ops_closed_common"
     };
     let reads = plan.read_capacities()?;
+    let (datatype, language) = plan.read_metadata();
     for (i, node) in plan.nodes.iter().enumerate() {
         let schema = &node.output.variables;
         let columns = |id: NodeId| -> String {
@@ -432,7 +433,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 let width = src.abi_width();
                 let read = reads[i];
                 writeln!(wiring.inputs, "    permutation_{i}: [u32; {n}],").unwrap();
-                writeln!(wiring.inputs, "    keys_{i}: [[core::suite_entry::BoundedTermOpening<{read}, 64, 16>; {}]; {n}],", keys.len()).unwrap();
+                writeln!(wiring.inputs, "    keys_{i}: [[core::suite_entry::BoundedTermOpening<{read}, {datatype}, {language}>; {}]; {n}],", keys.len()).unwrap();
                 let specs =
                     array(keys.iter().map(|key| {
                         format!(
@@ -440,10 +441,28 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                     key.column.unwrap_or(width), key.absolute, key.descending
                 )
                     }));
+                // ABS promotes a minimum decimal mantissa to binary64. Its
+                // magnitude depends solely on scale. The circuit rechecks
+                // the selected candidate against both rounding midpoints.
+                let minima = if keys.iter().any(|k| k.absolute) {
+                    // At scale 362 even 2^127 rounds to zero (Dec::f64).
+                    array((0..=read.min(362)).map(|scale| {
+                        sparq_substrate::numeric::Dec {
+                            mant: i128::MIN,
+                            scale: scale as u32,
+                        }
+                        .f64()
+                        .abs()
+                        .to_bits()
+                        .to_string()
+                    }))
+                } else {
+                    "[0]".to_owned()
+                };
                 let sequence = node.output.order == CanonicalOrder::Sequence;
                 let offset = index(*offset);
                 let limit = limit.map(&index).unwrap_or_else(|| "4294967295".into());
-                writeln!(source, "    core::ops_sequence::ordered(t{input}, permutation_{i}, keys_{i}, {specs}, {}, {distinct}, {offset}, {limit}, {sequence}, t{i});", columns(*input)).unwrap();
+                writeln!(source, "    core::ops_sequence::ordered(t{input}, permutation_{i}, keys_{i}, {specs}, {minima}, {}, {distinct}, {offset}, {limit}, {sequence}, t{i});", columns(*input)).unwrap();
             }
             Operator::Project(a) => writeln!(
                 source,
@@ -559,8 +578,10 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 let read = reads[i];
                 let keys = array(keys.iter().map(usize::to_string));
                 let sep = array(separator.bytes().map(|byte| byte.to_string()));
-                writeln!(wiring.inputs, "    members_{i}: [core::suite_entry::BoundedTermOpening<{read}, 64, 16>; {n}],").unwrap();
-                writeln!(source, "    core::ops_concat::concat({members}, t{groups}, {keys}, {column}, {distinct}, {sep}, members_{i}, t{i});").unwrap();
+                let inline = src.concat_bindings().is_some();
+                writeln!(wiring.inputs, "    permutation_{i}: [u32; {n}],").unwrap();
+                writeln!(wiring.inputs, "    members_{i}: [core::suite_entry::BoundedTermOpening<{read}, {datatype}, {language}>; {n}],").unwrap();
+                writeln!(source, "    core::ops_concat::concat({members}, t{groups}, {keys}, {column}, {distinct}, {sep}, {inline}, permutation_{i}, members_{i}, t{i});").unwrap();
             }
         }
         let ceiling = match plan.member_scans.get(&i) {

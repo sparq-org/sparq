@@ -23,18 +23,23 @@ pub type Word = [u8; 32];
 /// by RDF identity across projections, aliases and subquery boundaries.
 pub(crate) type DerivedTerms = BTreeMap<Word, Term>;
 
+const WIDE: crate::capacity::OpeningLimits = crate::capacity::OpeningProfile::Wide.limits();
+const LEXICAL_BYTES: usize = WIDE.object as usize;
+const DATATYPE_BYTES: usize = WIDE.datatype as usize;
+const OPENING_BYTES: usize = LEXICAL_BYTES + DATATYPE_BYTES + WIDE.language as usize;
+
 /// A bounded holder-side copy of the spelling used to produce an RDF identity.
 /// The proof checks the preimage independently at each lexical read.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Lexical {
-    bytes: [u8; 336],
+    bytes: [u8; OPENING_BYTES],
     lengths: [u16; 3],
 }
 
 impl Default for Lexical {
     fn default() -> Self {
         Self {
-            bytes: [0; 336],
+            bytes: [0; OPENING_BYTES],
             lengths: [0; 3],
         }
     }
@@ -56,7 +61,11 @@ impl Lexical {
         }
     }
 
-    const LAYOUT: [(usize, usize); 3] = [(0, 256), (256, 64), (320, 16)];
+    const LAYOUT: [(usize, usize); 3] = [
+        (0, LEXICAL_BYTES),
+        (LEXICAL_BYTES, DATATYPE_BYTES),
+        (LEXICAL_BYTES + DATATYPE_BYTES, WIDE.language as usize),
+    ];
 
     pub(crate) fn fits(term: &Term) -> bool {
         Self::spellings(term)
@@ -134,7 +143,7 @@ impl Cell {
         }
     }
 
-    fn identity(self) -> (bool, Word, u8, u32) {
+    pub(crate) fn identity(self) -> (bool, Word, u8, u32) {
         (self.bound, self.enc, self.kind, self.scope)
     }
     pub fn validate(self) -> Result<(), Error> {
@@ -366,7 +375,14 @@ pub fn evaluate_dataset(
                     Parameter::Index(n) => n as usize,
                     _ => unreachable!("index parameter"),
                 };
-                crate::answer::permutation(input(*a), keys, &computed)
+                let order = crate::answer::permutation(
+                    input(*a),
+                    schema(*a),
+                    &node.output.variables,
+                    keys,
+                    &computed,
+                );
+                order
                     .into_iter()
                     .map(|i| {
                         node.output
@@ -413,12 +429,14 @@ pub fn evaluate_dataset(
                 distinct,
                 separator,
             } => {
-                let members = concat_members(plan, *a, input(*a), &params);
+                let (members, order) =
+                    concat_members(plan, *a, input(*a), &params, *column, &computed);
                 let mut result = Vec::new();
                 for group in input(*groups) {
                     let mut seen = BTreeSet::new();
                     let mut strings = Vec::new();
-                    for row in members.iter() {
+                    for &i in &order {
+                        let row = &members[i];
                         let cell = &row[*column];
                         if cell.bound
                             && keys
@@ -500,17 +518,22 @@ fn values(rows: &[Vec<Option<ParameterId>>], params: &[Option<Cell>]) -> Vec<Row
         .collect()
 }
 
-/// The engine visits inline bindings in source order. Other input bags use
-/// the plan's canonical occurrence order where SPARQL leaves order unspecified.
+/// Preserve direct public VALUES order. In a private bag, equal lexical
+/// forms contribute identical bytes regardless of their relative order.
 pub(crate) fn concat_members<'a>(
     plan: &Plan,
     input: NodeId,
     rows: &'a [Row],
     params: &[Option<Cell>],
-) -> std::borrow::Cow<'a, [Row]> {
-    match &plan.nodes[input as usize].operator {
-        Operator::Values(bindings) => values(bindings, params).into(),
-        _ => rows.into(),
+    column: usize,
+    derived: &DerivedTerms,
+) -> (std::borrow::Cow<'a, [Row]>, Vec<usize>) {
+    let mut order: Vec<_> = (0..rows.len()).collect();
+    if let Operator::Values(bindings) = &plan.nodes[input as usize].operator {
+        (values(bindings, params).into(), order)
+    } else {
+        order.sort_by_key(|&i| rows[i][column].lexical(derived));
+        (rows.into(), order)
     }
 }
 

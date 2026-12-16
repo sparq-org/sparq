@@ -21,15 +21,36 @@ impl Builder {
             .iter()
             .map(|v| self.variable(v.as_str()))
             .collect();
-        if keys.iter().any(|v| !self.schema(input).contains(v)) {
-            return Err(Error::Unsupported(
-                "GROUP BY variable outside input schema".into(),
-            ));
+        // Variables absent from every mapping still name legal group
+        // keys and aggregate arguments. Project once to add the checked
+        // unbound columns, exactly as for an absent SELECT variable.
+        let mut schema = self.schema(input);
+        let width = schema.len();
+        for &key in &keys {
+            if !schema.contains(&key) {
+                schema.push(key);
+            }
         }
+        for (_, aggregate) in aggregates {
+            if let AggregateExpression::FunctionCall {
+                expr: Expression::Variable(arg),
+                ..
+            } = aggregate
+            {
+                let variable = self.variable(arg.as_str());
+                if !schema.contains(&variable) {
+                    schema.push(variable);
+                }
+            }
+        }
+        let input = if schema.len() == width {
+            input
+        } else {
+            self.push(Operator::Project(input), schema.clone())?
+        };
         let mut output = keys.clone();
         let mut specs = vec![];
         let mut concatenations = vec![];
-        let schema = self.schema(input);
         for (v, agg) in aggregates {
             let (kind, operand, distinct) = match agg {
                 AggregateExpression::CountSolutions { distinct } => (K::CountAll, None, *distinct),
@@ -50,12 +71,10 @@ impl Builder {
                                 return Err(Error::Unsupported("GROUP_CONCAT operand".into()));
                             };
                             let var = self.variable(arg.as_str());
-                            let column =
-                                schema.iter().position(|v| *v == var).ok_or_else(|| {
-                                    Error::Unsupported(
-                                        "aggregate operand outside input schema".into(),
-                                    )
-                                })?;
+                            let column = schema
+                                .iter()
+                                .position(|v| *v == var)
+                                .expect("projected aggregate operand");
                             concatenations.push((
                                 self.variable(v.as_str()),
                                 column,
@@ -74,11 +93,6 @@ impl Builder {
                     (kind, Some(self.variable(arg.as_str())), *distinct)
                 }
             };
-            if operand.is_some_and(|v| !self.schema(input).contains(&v)) {
-                return Err(Error::Unsupported(
-                    "aggregate operand outside input schema".into(),
-                ));
-            }
             let variable = self.variable(v.as_str());
             output.push(variable);
             specs.push(GroupAggregate {

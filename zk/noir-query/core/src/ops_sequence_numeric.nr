@@ -127,7 +127,7 @@ fn finite(negative: bool, zero: bool, infinite: bool, magnitude: Magnitude) -> N
 
 // ABS has the engine's arithmetic domain. Raw ordering also admits valid
 // decimal/integer values whose written mantissa exceeds that domain.
-fn arithmetic<let L: u32>(p: Parts<L>) -> bool {
+fn arithmetic<let L: u32>(p: Parts<L>) -> (bool, bool) {
     let mut mantissa: u128 = 0;
     let limit: u128 = (1_u128 << 127) - (!p.negative) as u128;
     let mut fits = true;
@@ -138,12 +138,27 @@ fn arithmetic<let L: u32>(p: Parts<L>) -> bool {
             if fits { mantissa = mantissa * 10 + digit; }
         }
     }
-    fits
+    (fits, fits & (mantissa == (1_u128 << 127)))
 }
 
-pub(crate) fn exact<let L: u32>(p: Parts<L>, absolute: bool) -> (bool, Number) {
-    let valid = if absolute { arithmetic(p) } else { true };
-    (valid, finite(p.negative & !absolute, p.significant == 0, false, lexical(p, p.effective)))
+pub(crate) fn exact<let L: u32, let M: u32>(
+    p: Parts<L>, absolute: bool, minima: [u64; M],
+) -> (bool, Number) {
+    let (valid, overflow) = if absolute { arithmetic(p) } else { (true, false) };
+    let magnitude = lexical(p, p.effective);
+    let mut number = finite(p.negative & !absolute, p.significant == 0, false, magnitude);
+    if overflow {
+        // abs(i128::MIN) promotes to double. The last table entry
+        // includes all remaining scales if they round to zero.
+        assert(p.effective <= 0, "decimal scale");
+        let scale = (-p.effective) as u32;
+        let index = if scale < M { scale } else { M - 1 };
+        assert(index < M, "decimal ABS index");
+        let bits = minima[index];
+        let (rounded_abs, infinite) = rounded(magnitude, bits, false);
+        number = finite(false, bits == 0, infinite, rounded_abs);
+    }
+    (valid, number)
 }
 
 pub(crate) fn ieee<let L: u32>(

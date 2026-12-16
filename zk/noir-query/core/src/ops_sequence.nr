@@ -15,7 +15,7 @@ pub struct Key {
     pub descending: bool,
 }
 
-pub(crate) fn check_read<let L: u32>(c: TermCell, raw: BoundedTermOpening<L, 64, 16>) {
+pub(crate) fn check_read<let L: u32, let D: u32, let G: u32>(c: TermCell, raw: BoundedTermOpening<L, D, G>) {
     let opened = table_cell(crate::suite_entry::open_bounded_cell(raw, c.scope));
     assert(equal_cell(c, opened), "sequence lexical opening");
 }
@@ -26,23 +26,41 @@ struct Scalar {
     rank: u8,
     value: Field,
     local: bool,
+    fraction: u32,
+    digits: u32,
     lexical: bool,
     number: numeric::Number,
 }
 
-fn scalar<let L: u32>(c: TermCell, raw: BoundedTermOpening<L, 64, 16>, absolute: bool) -> Scalar {
+fn scalar<let L: u32, let D: u32, let G: u32, let M: u32>(
+    c: TermCell, raw: BoundedTermOpening<L, D, G>, absolute: bool, minima: [u64; M],
+) -> Scalar {
     check_read(c, raw);
     let text = BoundedVec::from_parts_unchecked(raw.lexical, raw.lexical_len);
     let integer = crate::term_key::integer_datatype(c.dt);
     let decimal = integer | (c.dt == DT_DECIMAL);
-    let temporal = (c.dt == DT_DATE) | (c.dt == DT_DATETIME);
+    let stamp = crate::term_key::equals(
+        BoundedVec::from_parts_unchecked(raw.datatype, raw.datatype_len),
+        "http://www.w3.org/2001/XMLSchema#dateTimeStamp".as_bytes(),
+    );
+    let date = c.dt == DT_DATE;
+    let temporal = date | (c.dt == DT_DATETIME) | stamp;
+    let mut local = false;
+    let mut fraction = 0;
+    let mut digits = 0;
+    let mut valid_time = false;
     let mut class: u8 = 0;
     let mut value: Field = 0;
-    if decimal | temporal | (c.dt == DT_BOOLEAN) {
+    if temporal {
+        let time = crate::term_key::timeline(text, date, stamp);
+        valid_time = time.valid;
+        value = time.seconds;
+        local = !time.zoned;
+        fraction = time.fraction;
+        digits = time.digits;
+    } else if decimal | (c.dt == DT_BOOLEAN) {
         let (tag, key) = if decimal {
             crate::term_key::decimal(text, c.dt, integer)
-        } else if temporal {
-            crate::term_key::temporal(text, c.dt == DT_DATE)
         } else {
             crate::term_key::recompute(text, DT_BOOLEAN)
         };
@@ -55,20 +73,62 @@ fn scalar<let L: u32>(c: TermCell, raw: BoundedTermOpening<L, 64, 16>, absolute:
         if floating {
             numeric::ieee(parts, c.dt == DT_FLOAT, absolute, c.key_class, c.key)
         } else {
-            numeric::exact(parts, absolute)
+            numeric::exact(parts, absolute, minima)
         }
     } else { (false, numeric::empty()) };
     let rank: u8 = if !c.bound | (absolute & !is_numeric) { 0 } else if c.kind == 2 { 1 }
         else if c.kind == 1 { 2 } else if is_numeric { 3 }
-        else if c.dt == DT_BOOLEAN { 4 } else if (class == 3) | (class == 4) { 5 }
-        else if class == 8 { 6 } else if c.dt == DT_STRING { 7 }
+        else if (c.dt == DT_BOOLEAN) & (class != CLASS_NONE) { 4 }
+        else if valid_time & !date { 5 }
+        else if valid_time { 6 } else if c.dt == DT_STRING { 7 }
         else if c.dt == DT_LANGSTRING { 8 } else { 9 };
-    Scalar { rank, value, number, local: class == 4,
-        lexical: (rank == 1) | (rank == 2) | (rank >= 7) | ((rank == 4) & (class == 0)) }
+    Scalar { rank, value, number, local, fraction, digits,
+        lexical: (rank == 1) | (rank == 2) | (rank >= 7) }
 }
 
-fn compare<let L: u32>(a: Scalar, b: Scalar, x: BoundedTermOpening<L, 64, 16>,
-    y: BoundedTermOpening<L, 64, 16>) -> (bool, bool) {
+fn fractional_digit<let L: u32, let D: u32, let G: u32>(s: Scalar, raw: BoundedTermOpening<L, D, G>, i: u32) -> u8 {
+    if i < s.digits {
+        let index = s.fraction + i;
+        assert((index < raw.lexical_len) & (index < L), "fraction index");
+        raw.lexical[index]
+    } else { 48 }
+}
+
+pub(crate) fn lexical_order<let L: u32, let D: u32, let G: u32>(
+    x: BoundedTermOpening<L,D,G>, y: BoundedTermOpening<L,D,G>,
+) -> (bool, bool) {
+    let mut before = false;
+    let mut tied = true;
+    // Zero padding is constrained in open_bounded_cell. Length
+    // distinguishes a prefix from that prefix followed by NUL.
+    for j in 0..L {
+        before = before | (tied & (x.lexical[j] < y.lexical[j]));
+        tied = tied & (x.lexical[j] == y.lexical[j]);
+    }
+    before = before | (tied & (x.lexical_len < y.lexical_len));
+    tied = tied & (x.lexical_len == y.lexical_len);
+    (before, tied)
+}
+
+// Bind each active occurrence exactly once, with identity on the padding.
+pub(crate) fn permuted<let A: u32, let V: u32>(
+    input: Table<A,V>, permutation: [u32; A],
+) -> Table<A,V> {
+    let mut seen = [false; A];
+    let mut result = input;
+    for i in 0..A {
+        let index = permutation[i];
+        assert(index < A, "sequence index");
+        assert(if i < input.len { index < input.len } else { index == i }, "sequence domain");
+        assert(!seen[index], "sequence duplicate index");
+        seen[index] = true;
+        result.rows[i] = input.rows[index];
+    }
+    result
+}
+
+fn compare<let L: u32, let D: u32, let G: u32>(a: Scalar, b: Scalar, x: BoundedTermOpening<L, D, G>,
+    y: BoundedTermOpening<L, D, G>) -> (bool, bool) {
     let mut before = a.rank < b.rank;
     let mut tied = a.rank == b.rank;
     if tied & (a.rank != 0) {
@@ -77,47 +137,50 @@ fn compare<let L: u32>(a: Scalar, b: Scalar, x: BoundedTermOpening<L, 64, 16>,
             before = lt;
             tied = eq;
         } else if a.lexical | b.lexical {
-            // Zero padding is constrained in open_bounded_cell. Length
-            // distinguishes a prefix from that prefix followed by NUL.
-            for j in 0..L {
-                before = before | (tied & (x.lexical[j] < y.lexical[j]));
-                tied = tied & (x.lexical[j] == y.lexical[j]);
-            }
-            before = before | (tied & (x.lexical_len < y.lexical_len));
-            tied = tied & (x.lexical_len == y.lexical_len);
+            let (lt, eq) = lexical_order(x, y);
+            before = lt;
+            tied = eq;
         } else {
-            before = a.value.lt(b.value) | ((a.value == b.value) & a.local & !b.local);
-            tied = (a.value == b.value) & (a.local == b.local);
+            before = a.value.lt(b.value);
+            tied = a.value == b.value;
+            if a.rank == 5 {
+                // Compare decimal fractions padded on the right with zeroes.
+                for i in 0..L {
+                    let u = fractional_digit(a, x, i);
+                    let v = fractional_digit(b, y, i);
+                    before = before | (tied & (u < v));
+                    tied = tied & (u == v);
+                }
+            }
+            before = before | (tied & a.local & !b.local);
+            tied = tied & (a.local == b.local);
         }
     }
     (before, tied)
 }
 
-pub fn ordered<let A: u32, let V: u32, let R: u32, let W: u32, let L: u32, let K: u32>(
-    input: Table<A,V>, permutation: [u32; A], reads: [[BoundedTermOpening<L,64,16>; K]; A],
-    keys: [Key; K], columns: [u32; W], distinct: bool, offset: u32, limit: u32,
+pub fn ordered<let A: u32, let V: u32, let R: u32, let W: u32, let L: u32, let K: u32,
+    let D: u32, let G: u32, let M: u32>(
+    input: Table<A,V>, permutation: [u32; A], reads: [[BoundedTermOpening<L,D,G>; K]; A],
+    keys: [Key; K], minima: [u64; M], columns: [u32; W], distinct: bool, offset: u32, limit: u32,
     sequence: bool, out: Table<R,W>,
 ) {
     check_table(input);
-    let mut seen = [false; A];
-    let mut previous = [Scalar { rank: 0, value: 0, local: false, lexical: false, number: numeric::empty() }; K];
+    let sorted = permuted(input, permutation);
+    let mut previous = [Scalar { rank: 0, value: 0, local: false, fraction: 0, digits: 0, lexical: false, number: numeric::empty() }; K];
     let mut projected = [[unbound(); W]; A];
     let mut position: u32 = 0;
     let mut expected: Table<R,W> = empty();
     for i in 0..A {
         let index = permutation[i];
         let active = i < input.len;
-        assert(index < A, "sequence index");
-        assert(if active { index < input.len } else { index == i }, "sequence domain");
-        assert(!seen[index], "sequence duplicate index");
-        seen[index] = true;
-        let row = input.rows[index];
+        let row = sorted.rows[i];
         let mut tied = true;
         let mut before = false;
         for k in 0..K {
             let key = keys[k];
             let c = crate::ops_closed_common::get(row, key.column);
-            let current = scalar(c, reads[i][k], key.absolute);
+            let current = scalar(c, reads[i][k], key.absolute, minima);
             if i > 0 {
                 let (lt, eq) = compare(previous[k], current, reads[i-1][k], reads[i][k]);
                 before = before | (tied & if key.descending { !lt & !eq } else { lt });
@@ -125,10 +188,12 @@ pub fn ordered<let A: u32, let V: u32, let R: u32, let W: u32, let L: u32, let K
             }
             previous[k] = current;
         }
-        if i > 0 {
-            assert(!active | before | (tied & (permutation[i-1] < index)), "sequence inversion");
-        }
         projected[i] = crate::ops_closed_common::project_row(row, columns);
+        if i > 0 {
+            let canonical = crate::table::row_less(projected[i-1], projected[i])
+                | (same_row(projected[i-1], projected[i]) & (permutation[i-1] < index));
+            assert(!active | before | (tied & canonical), "sequence inversion");
+        }
         let mut keep = active;
         if distinct {
             for j in 0..A {
@@ -179,7 +244,7 @@ fn order_profile_hidden_iri_slice() {
         if (i > 0) & (i < 63) { out = append(out, [id(permutation[i]+1)], true); }
     }
     ordered(input, permutation, reads, [Key { column: 1, absolute: false, descending: true }],
-        [0], false, 1, 62, true, out);
+        [0], [0], false, 1, 62, true, out);
 }
 
 fn private_pair(order: [u32;2], bytes: [u8;2]) {
@@ -188,7 +253,7 @@ fn private_pair(order: [u32;2], bytes: [u8;2]) {
     let input = Table { len: 2, rows: [[id(1), first], [id(2), last]] };
     let out = Table { len: 2, rows: [[id(order[0]+1)], [id(order[1]+1)]] };
     ordered(input, order, [[iri_opening(bytes[0])], [iri_opening(bytes[1])]],
-        [Key { column: 1, absolute: false, descending: false }], [0], false, 0, 2, true, out);
+        [Key { column: 1, absolute: false, descending: false }], [0], [0], false, 0, 2, true, out);
 }
 
 #[test(should_fail_with = "sequence inversion")]
@@ -200,33 +265,96 @@ fn order_profile_reject_duplicate() { private_pair([0,0], [97,97]); }
 #[test(should_fail_with = "sequence lexical opening")]
 fn order_profile_reject_substituted_key() { private_pair([1,0], [97,98]); }
 
-fn typed<let L: u32, let D: u32>(lexical: [u8; L], datatype: [u8; D], dt: Field, absolute: bool) -> Scalar {
-    let (_, key) = crate::term_key::recompute(BoundedVec::from_parts_unchecked(lexical, L), dt);
+fn test_opening<let L: u32, let D: u32>(
+    lexical: [u8; L], len: u32, datatype: [u8; D], dt: Field,
+) -> BoundedTermOpening<L, 64, 16> {
+    let (_, key) = crate::term_key::recompute(BoundedVec::from_parts_unchecked(lexical, len), dt);
     let be = key.to_be_bytes::<32>();
     let mut raw = BoundedTermOpening {
-        bound: true, kind: 3, lexical, lexical_len: L, datatype: [0; 64],
+        bound: true, kind: 3, lexical, lexical_len: len, datatype: [0; 64],
         datatype_len: D, language: [0; 16], language_len: 0, key: [0; 31],
     };
     for i in 0..D { raw.datatype[i] = datatype[i]; }
     for i in 0..31 { raw.key[i] = be[i+1]; }
-    scalar(table_cell(crate::suite_entry::open_bounded_cell(raw, 0)), raw, absolute)
+    raw
+}
+
+#[test(should_fail_with = "sequence inversion")]
+fn order_review_reject_rotated_booleans() {
+    let dt = "http://www.w3.org/2001/XMLSchema#boolean".as_bytes();
+    let reads = [
+        [test_opening([102,0,0,0,0], 1, dt, DT_BOOLEAN)],
+        [test_opening("false".as_bytes(), 5, dt, DT_BOOLEAN)],
+        [test_opening([49,0,0,0,0], 1, dt, DT_BOOLEAN)],
+    ];
+    let mut input = empty::<3,2>();
+    for i in 0..3 {
+        let cell = table_cell(crate::suite_entry::open_bounded_cell(reads[i][0], 0));
+        input = append(input, [id(i+1), cell], true);
+    }
+    // "f" < "false" < "1" was locally sorted under the mixed rule.
+    ordered(input, [0,1,2], reads, [Key { column: 1, absolute: false, descending: false }],
+        [0], [0], false, 0, 1, true, Table { len: 1, rows: [[id(1)]] });
+}
+
+#[test(should_fail_with = "sequence inversion")]
+fn order_review_reject_hidden_tie_break() {
+    let input = Table { len: 2, rows: [[id(1),id(4)], [id(2),id(3)]] };
+    let reads: [[BoundedTermOpening<1,1,1>;1];2] = std::mem::zeroed();
+    // An absent key ties. The unprojected first column cannot pick id(4).
+    ordered(input, [0,1], reads, [Key { column: 2, absolute: false, descending: false }],
+        [0], [1], false, 0, 1, true, Table { len: 1, rows: [[id(4)]] });
+}
+
+#[test(should_fail_with = "concat member order")]
+fn order_review_reject_hidden_member_order() {
+    let dt = "http://www.w3.org/2001/XMLSchema#string".as_bytes();
+    let z = test_opening([122], 1, dt, DT_STRING);
+    let a = test_opening([97], 1, dt, DT_STRING);
+    let first = table_cell(crate::suite_entry::open_bounded_cell(z, 0));
+    let last = table_cell(crate::suite_entry::open_bounded_cell(a, 0));
+    let input = Table { len: 2, rows: [[id(1),first], [id(2),last]] };
+    let unit = Table { len: 1, rows: [[unbound()]] };
+    crate::ops_concat::concat(input, unit, [], 1, false, [32], false, [0,1], [z,a], unit);
+}
+
+fn typed<let L: u32, let D: u32>(lexical: [u8; L], datatype: [u8; D], dt: Field, absolute: bool) -> (Scalar, BoundedTermOpening<L, 64, 16>) {
+    let raw = test_opening(lexical, L, datatype, dt);
+    (scalar(table_cell(crate::suite_entry::open_bounded_cell(raw, 0)), raw, absolute, [0]), raw)
 }
 
 #[test]
 fn order_profile_numeric_and_time() {
-    let minimum = typed("-9223372036854775808".as_bytes(), "http://www.w3.org/2001/XMLSchema#integer".as_bytes(),
+    let (minimum, _) = typed("-9223372036854775808".as_bytes(), "http://www.w3.org/2001/XMLSchema#integer".as_bytes(),
         crate::suite_constants::DT_INTEGER, true);
-    let fraction = typed("123456789.123456789".as_bytes(), "http://www.w3.org/2001/XMLSchema#decimal".as_bytes(),
+    let (fraction, _) = typed("123456789.123456789".as_bytes(), "http://www.w3.org/2001/XMLSchema#decimal".as_bytes(),
         DT_DECIMAL, false);
-    let neighbour = typed("123456789.123456788".as_bytes(), "http://www.w3.org/2001/XMLSchema#decimal".as_bytes(),
+    let (neighbour, _) = typed("123456789.123456788".as_bytes(), "http://www.w3.org/2001/XMLSchema#decimal".as_bytes(),
         DT_DECIMAL, false);
     assert((minimum.rank == 3) & (fraction.rank == 3) & (neighbour.rank == 3));
     assert(numeric::compare(fraction.number, minimum.number).0);
     assert(numeric::compare(neighbour.number, fraction.number).0);
     let dt = "http://www.w3.org/2001/XMLSchema#dateTime".as_bytes();
-    let zoned = typed("2024-01-02T05:45:00.001+05:45".as_bytes(), dt, DT_DATETIME, false);
-    let utc = typed("2024-01-02T00:00:00.002Z".as_bytes(), dt, DT_DATETIME, false);
-    let local = typed("2024-01-02T00:00:00.001".as_bytes(), dt, DT_DATETIME, false);
+    let (zoned, a) = typed("2024-01-02T05:45:00.001+05:45".as_bytes(), dt, DT_DATETIME, false);
+    let (utc, b) = typed("2024-01-02T00:00:00.002+00:00".as_bytes(), dt, DT_DATETIME, false);
+    let (local, _) = typed("2024-01-02T00:00:00.001".as_bytes(), dt, DT_DATETIME, false);
     assert((zoned.rank == 5) & !zoned.local & local.local);
-    assert((local.value == zoned.value) & zoned.value.lt(utc.value));
+    assert((local.value == zoned.value) & (zoned.value == utc.value));
+    assert(compare(zoned, utc, a, b).0, "fractional time order");
+}
+
+#[test]
+fn order_profile_time_boundaries() {
+    let instant = |s: [u8; 28]| crate::term_key::timeline(BoundedVec::<u8, 64>::from_array(s), false, false);
+    let last = instant("292277026596-12-04T15:30:07Z".as_bytes());
+    assert(last.valid & (last.seconds == 0xffffffffffffffff));
+    assert(!instant("292277026596-12-04T15:30:08Z".as_bytes()).valid);
+    // Whole seconds must fit before AND after applying the timezone.
+    let overflow = "292277026596-12-04T15:30:07-00:01".as_bytes();
+    assert(!crate::term_key::timeline(BoundedVec::<u8, 64>::from_array(overflow), false, false).valid);
+    let early = "-292277022657-01-27T08:29:52Z".as_bytes();
+    assert(!crate::term_key::timeline(BoundedVec::<u8, 64>::from_array(early), false, false).valid);
+    let first = "-292277022657-01-28T00:00:00Z".as_bytes();
+    let next = crate::term_key::timeline(BoundedVec::<u8, 64>::from_array(first), false, false);
+    assert(next.valid & (next.seconds == 55808));
 }

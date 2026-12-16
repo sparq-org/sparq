@@ -5,8 +5,8 @@ Research grade, externally unaudited, unpublished and opt-in. The default compil
 ## ✨ Compiler contracts
 
 Public bounds select the smallest fitting credential, quad and table buckets. The key reveals capacities and query structure. Private counts cannot change buckets. Overflow stops proof preparation.
-Separate public quad limits select the ordered credential-slot buckets. The largest bounds allow four credentials, 256 quads per credential and 64 result rows. A direct scan feeding a private sort, GROUP_CONCAT or keyed GROUP BY defaults to the complete public dataset capacity when it exceeds the row limit. Explicit table buckets override this default.
-`OpeningProfile` selects compact `Solid` bounds, `LongObjects` for holder Multikey lexicals, `Extended` for larger resource identifiers or `Wide` for 256-byte IRIs and objects. The plan hash binds these limits and envelope consumers.
+Separate public quad limits select the ordered credential-slot buckets. The largest bounds allow four credentials, 256 quads per credential and 64 result rows. A direct scan feeding a private sort, GROUP_CONCAT or keyed GROUP BY reserves the complete public dataset capacity even with smaller explicit table buckets.
+`OpeningProfile` selects compact `Solid` bounds, `LongObjects` for holder Multikey lexicals, `Extended` for larger resource identifiers or `Wide` for 256-byte IRIs (including datatypes), 256-byte objects and 128-byte language tags. The plan hash binds these limits and envelope consumers.
 
 Constants are public parameters. The plan hash commits to wiring, schemas, row buckets,
 bound-check selection, the generation mode and expression constant datatype classes.
@@ -14,7 +14,7 @@ Rows sort lexicographically by term encoding in schema order. Core SCAN uses pri
 `source[R]` indices to check completeness, uniqueness and the first matching source payload.
 Repeated variables match by RDF term identity and keep the first position's payload.
 Default scans mask reserved issuer slots. Closed graph scans match graph terms. Subqueries keep the active graph. REDUCED preserves duplicates through release.
-For a hidden ORDER BY key or sorted slice, the circuit checks the full permutation before projection, DISTINCT and slicing. The circuit checks IEEE rounding against the spelling and compares float and double values exactly with integers and decimals. Ties retain canonical input order and occurrence ordinal. Unsliced order by disclosed columns breaks ties on the canonical projected row. GROUP_CONCAT preserves inline VALUES order and otherwise uses canonical bag order. Use `trace.release` to include derived strings.
+For a hidden ORDER BY key or sorted slice, the circuit checks the full permutation before projection, DISTINCT and slicing. The circuit checks IEEE rounding against the spelling and compares float and double values exactly with integers and decimals. Dates and dateTimes sort by family, then exact instant and timezone presence. Complete ties use projected RDF identities in column order (template columns for CONSTRUCT), then occurrence index for identical projections. GROUP_CONCAT preserves direct inline VALUES order and otherwise sorts by the operand’s UTF-8 bytes. Use `trace.release` to include derived strings.
 Joins consume one output occurrence per compatible pair. FILTER checks its complete stable subsequence by destination rank. Leading projections preserve row order.
 `Answer::encode_for_plan` checks uniqueness, engine term order with canonical ties and computed columns.
 Use `Trace::witness_result` for [proved columns](../../research/zk-minimal-disclosure.md) and `driver::release_vocabulary(&credentials, &result_terms)?` for `Answer::release`.
@@ -23,7 +23,7 @@ Native Noir proves ASK, SELECT and [CONSTRUCT](../../skills/zk-query-proofs/refe
 Use `trace.release(&plan, &vocabulary, &SuiteEncoder)?` before rendering a graph witness. It returns `Answer::Construct { ntriples }` in RDFC-1.0 Appendix A form and prepares the blank labels with the same literal escapes. The plan binds template wiring. The final row bucket times template length must fit 128 pairs. Approve the plan with a custom bucket policy.
 
 OPTIONAL with EXISTS or NOT EXISTS keeps every passing merge or falls back once. BIND preserves signed numeric terms and leaves errors unbound.
-Comparisons recompute keys from authenticated integer, decimal, date, dateTime, boolean and string lexicals. Temporal ordering checks both date and dateTime keys and returns an expression error for mixed pairs. Identity uses RDF term encoding.
+Comparisons recompute keys from authenticated integer, decimal, date, dateTime, boolean and string lexicals. Relational comparisons between dates and dateTimes return an expression error. Identity uses RDF term encoding.
 Equality promotes numbers and compares language strings by text and tag. Well-typed literals from disjoint supported families compare false in FILTER, IN and released expressions.
 For two distinct literal terms, an ill-typed literal or an unsupported datatype causes an expression error. The engine still reports errors for some plain-string comparisons with numbers, dates or booleans.
 [Arithmetic filters](../../skills/zk-query-proofs/references/query-method-contracts.md#closed-graph-fixtures) accept exact XSD integer subtypes in public parameters. Private reads require a supported datatype and lexical length unless the entire cell matches a public parameter. Out-of-range values refuse.

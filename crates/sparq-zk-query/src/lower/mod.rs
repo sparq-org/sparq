@@ -96,6 +96,7 @@ pub(crate) fn lower_with_table_rows(
             issuer_suite: crate::plan::IssuerSuite::default(),
             commitment_hash: crate::plan::CommitmentHash::default(),
             credential_quad_bounds: vec![],
+            member_domains: Default::default(),
             member_scans: Default::default(),
             nodes: vec![],
             parameters: vec![],
@@ -143,10 +144,6 @@ pub(crate) fn lower_with_table_rows(
     {
         return Err(Error::Capacity("public lexical operand".into()));
     }
-    // The ceiling is provisional until the verifier's table buckets are installed.
-    if let Some(rows) = table_rows {
-        return crate::plan_closed::with_row_bounds(builder.plan, bounds, rows);
-    }
     // Existential variables can disappear from the answer even when many
     // distinct source triples match. Their private scans cover the dataset.
     if !builder.blanks.is_empty() {
@@ -161,6 +158,10 @@ pub(crate) fn lower_with_table_rows(
                 builder.plan.reserve_members(i as NodeId);
             }
         }
+    }
+    // The ceiling is provisional until the verifier's table buckets are installed.
+    if let Some(rows) = table_rows {
+        return crate::plan_closed::with_row_bounds(builder.plan, bounds, rows);
     }
     builder.plan.size_member_scans();
     builder.plan.read_capacities()?;

@@ -5,12 +5,13 @@ use crate::{
     interp::{self, released_cell, row_key, Cell, EncodeTerm, ResultValue, Row},
     interp_closed_group::AggregateKind,
     interp_closed_order::OrderKey,
-    plan::{Operator, Plan},
+    plan::{Operator, Plan, Var},
     plan_closed::ClosedOperator,
     statement::number,
     Error,
 };
 use oxrdf::{BlankNode, Term};
+use sparq_core::temporal::{ExactTemporal, TemporalKind};
 use sparq_merkle_suite::key_class;
 use sparq_substrate::compare::{compare_terms, CompareTerm, LiteralKind, TermClass};
 use sparq_substrate::numeric::{cmp_plain_decimal, f64_exact_decimal, parse_xsd_f64, Num};
@@ -290,6 +291,7 @@ struct ReleasedKey<'a> {
     lexical: &'a str,
     absolute: bool,
     number: Option<Num>,
+    temporal: Option<ExactTemporal<'a>>,
 }
 
 impl<'a> ReleasedKey<'a> {
@@ -297,6 +299,9 @@ impl<'a> ReleasedKey<'a> {
         use key_class::*;
         let dt = cell.opening.parts()[1];
         let number = Num::of_parts(lexical, dt).map(|n| if absolute { n.abs() } else { n });
+        // The suite comparison payload can omit valid instants, including
+        // timezone-bearing dates and the end-of-day spelling of midnight.
+        let temporal = ExactTemporal::of_lit(lexical, dt);
         let kind = match cell.key_class {
             _ if number.is_some() => LiteralKind::Numeric,
             // A valid exact lexical may exceed the arithmetic tower or the
@@ -311,12 +316,13 @@ impl<'a> ReleasedKey<'a> {
                 LiteralKind::Numeric
             }
             BOOLEAN => LiteralKind::Boolean,
-            DATE_TIME | LOCAL_DATE_TIME => LiteralKind::DateTime,
-            DATE => LiteralKind::Date,
+            _ if matches!(temporal, Some(t) if t.kind == TemporalKind::DateTime) => {
+                LiteralKind::DateTime
+            }
+            _ if temporal.is_some() => LiteralKind::Date,
             STRING | STRING_PREFIX => LiteralKind::String,
             _ => match dt {
                 "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString" => LiteralKind::Lang,
-                "http://www.w3.org/2001/XMLSchema#boolean" => LiteralKind::Boolean,
                 _ => LiteralKind::Other,
             },
         };
@@ -326,6 +332,7 @@ impl<'a> ReleasedKey<'a> {
             lexical,
             absolute,
             number,
+            temporal,
         }
     }
 
@@ -338,13 +345,22 @@ impl<'a> ReleasedKey<'a> {
     }
 }
 
-/// The input is canonical. Stable sorting retains its ordinal for complete ties.
+/// Stable sorts put the projected RDF identities after all explicit keys.
+/// Ordinals can only distinguish occurrences with identical projections.
 pub(crate) fn permutation(
     rows: &[Row],
+    schema: &[Var],
+    projection: &[Var],
     keys: &[crate::plan::SortKey],
     derived: &interp::DerivedTerms,
 ) -> Vec<usize> {
     let mut order: Vec<_> = (0..rows.len()).collect();
+    order.sort_by_cached_key(|&i| {
+        projection
+            .iter()
+            .map(|&v| interp::lookup(schema, &rows[i], v).identity())
+            .collect::<Vec<_>>()
+    });
     for key in keys.iter().rev() {
         let Some(column) = key.column else { continue };
         let values: Vec<_> = rows
@@ -403,12 +419,9 @@ impl CompareTerm for ReleasedKey<'_> {
     }
     fn strict_cmp(&self, other: &Self) -> Option<Ordering> {
         match self.kind {
-            LiteralKind::DateTime => Some(
-                self.cell.key[2..]
-                    .cmp(&other.cell.key[2..])
-                    .then(other.cell.key_class.cmp(&self.cell.key_class)),
-            ),
-            LiteralKind::Boolean if self.cell.key_class == 0 || other.cell.key_class == 0 => None,
+            LiteralKind::DateTime | LiteralKind::Date => {
+                Some(self.temporal?.compare_total(other.temporal?))
+            }
             LiteralKind::String | LiteralKind::Lang | LiteralKind::Other => {
                 Some(self.lexical.cmp(other.lexical))
             }

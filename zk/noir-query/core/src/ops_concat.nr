@@ -11,9 +11,10 @@ fn string_cell<let L: u32>(text: BoundedVec<u8,L>) -> TermCell {
     crate::ops_core_suite::table_cell(term)
 }
 
-fn collect<let A: u32, let V: u32, let G: u32, let W: u32, let L: u32, let S: u32>(
+fn collect<let A: u32, let V: u32, let G: u32, let W: u32, let L: u32, let S: u32,
+    let D: u32, let T: u32>(
     input: Table<A,V>, group: [TermCell;W], keys: [u32;G], column: u32, distinct: bool,
-    separator: [u8;S], reads: [BoundedTermOpening<L,64,16>;A],
+    separator: [u8;S], reads: [BoundedTermOpening<L,D,T>;A],
 ) -> TermCell {
     let mut text: BoundedVec<u8, A * (L + S)> = BoundedVec::new();
     let mut included = [false; A];
@@ -44,9 +45,11 @@ fn collect<let A: u32, let V: u32, let G: u32, let W: u32, let L: u32, let S: u3
 }
 
 pub fn concat<let A: u32, let V: u32, let G: u32, let B: u32, let W: u32,
-    let R: u32, let O: u32, let L: u32, let S: u32>(
+    let R: u32, let O: u32, let L: u32, let S: u32,
+    let D: u32, let T: u32>(
     input: Table<A,V>, groups: Table<B,W>, keys: [u32;G], column: u32, distinct: bool,
-    separator: [u8;S], reads: [BoundedTermOpening<L,64,16>;A], out: Table<R,O>,
+    separator: [u8;S], inline: bool, permutation: [u32; A],
+    reads: [BoundedTermOpening<L,D,T>;A], out: Table<R,O>,
 ) {
     // VALUES uses its public source sequence. All other input tables have
     // already been checked by the producer. The unit table has a dummy column.
@@ -54,7 +57,16 @@ pub fn concat<let A: u32, let V: u32, let G: u32, let B: u32, let W: u32,
     std::static_assert(G <= W, "concat keys");
     assert(column < V, "concat column");
     for key in keys { assert(key < V, "concat key"); }
-    for i in 0..A { crate::ops_sequence::check_read(input.rows[i][column], reads[i]); }
+    let members = crate::ops_sequence::permuted(input, permutation);
+    for i in 0..A {
+        crate::ops_sequence::check_read(members.rows[i][column], reads[i]);
+        if inline {
+            assert(permutation[i] == i, "concat public sequence");
+        } else if i > 0 {
+            let (before, tied) = crate::ops_sequence::lexical_order(reads[i-1], reads[i]);
+            assert((i >= members.len) | before | tied, "concat member order");
+        }
+    }
     check_table(groups);
     check_table(out);
     assert(out.len == groups.len, "concat group count");
@@ -65,7 +77,7 @@ pub fn concat<let A: u32, let V: u32, let G: u32, let B: u32, let W: u32,
                 for j in 0..O-1 {
                     assert(equal_cell(groups.rows[i][j], out.rows[i][j]), "concat group");
                 }
-                let literal = collect(input, groups.rows[i], keys, column, distinct, separator, reads);
+                let literal = collect(members, groups.rows[i], keys, column, distinct, separator, reads);
                 assert(equal_cell(literal, out.rows[i][O-1]), "concat text");
             }
         }
@@ -99,6 +111,6 @@ fn order_concat_profile_wide_language() {
     let cell = crate::ops_core_suite::table_cell(crate::suite_entry::open_bounded_cell(raw, 0));
     let result = string_cell(BoundedVec::from_parts_unchecked(expected, 257));
     let unit = Table { len: 1, rows: [[crate::table::unbound()]] };
-    concat(Table { len: 2, rows: [[cell]; 2] }, unit, [], 0, false, [44],
+    concat(Table { len: 2, rows: [[cell]; 2] }, unit, [], 0, false, [44], false, [0,1],
         [raw; 2], Table { len: 1, rows: [[result]] });
 }

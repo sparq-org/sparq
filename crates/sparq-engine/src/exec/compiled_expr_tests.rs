@@ -225,6 +225,18 @@ fn compiled_bind_is_byte_identical() {
     assert_eq!(reference.len(), 2, "expected exactly 2 output rows");
 }
 
+#[test]
+fn boolean_order_is_transitive_across_invalid_spellings() {
+    let terms = ["false", "1", "f"].map(|text| {
+        Value::Term(oxrdf::Literal::new_typed_literal(text, xsd::BOOLEAN).into())
+    });
+    for (i, a) in terms.iter().enumerate() {
+        for (j, b) in terms.iter().enumerate() {
+            assert_eq!(compare_values(a, b), Some(i.cmp(&j)));
+        }
+    }
+}
+
 /// ORDER BY parity: order_bindings (which uses eval_compiled internally) produces the
 /// same row ordering as a reference sort that uses eval_expr to compute sort keys.
 /// sq-7d3dj.4

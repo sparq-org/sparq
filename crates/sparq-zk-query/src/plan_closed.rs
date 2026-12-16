@@ -640,10 +640,9 @@ pub fn exists_row_bounds(plan: &crate::plan::Plan, outer: u32, body: u32) -> Vec
     rows
 }
 
-/// Apply verifier-selected row limits to a closed plan. Both evaluators check
-/// every node against its own limit, so an overflow refuses. Every node has one
-/// limit; private row counts never choose a capacity. The resulting schema
-/// capacities already belong to the canonical plan encoding.
+/// Apply verifier-selected row buckets. Private reduction inputs always
+/// reserve their complete public dataset domains, including when a bucket
+/// is smaller. The final capacities belong to the canonical plan encoding.
 pub fn with_row_bounds(
     mut plan: crate::plan::Plan,
     bounds: crate::capacity::Bounds,
@@ -688,6 +687,9 @@ pub fn with_row_bounds(
         }
         node.output.capacity = rounded;
     }
+    // Reserve complete private inputs before checking capture cardinalities.
+    plan.bounds = bounds;
+    plan.size_member_scans();
     fn predicate(p: &Predicate, bound: u32, nodes: &[crate::plan::Node]) -> Result<(), Error> {
         match p {
             Predicate::Exists(rights) => {
@@ -742,9 +744,6 @@ pub fn with_row_bounds(
             }
         }
     }
-    // An explicit table policy replaces automatic scan sizing.
-    plan.member_scans.clear();
-    plan.bounds = bounds;
     // The shared public result ABI uses this bucket. Other tables carry their
     // own capacities above; the request ceiling remains in plan.bounds.
     plan.capacity = crate::capacity::Capacity {

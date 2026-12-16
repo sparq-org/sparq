@@ -13,6 +13,7 @@ ordered-json = ["serde_json/preserve_order"]
 provekit = []
 
 [dependencies]
+sparq-core = { path = "../sparq-core", default-features = false }
 sparq-substrate = { path = "../sparq-substrate", features = ["compare", "numeric"] }
 sparq-merkle-suite = { path = "../sparq-merkle-suite" }
 oxttl = { workspace = true }
@@ -41,7 +42,6 @@ getrandom_latest = { package = "getrandom", version = "0.4", features = ["wasm_j
 
 [dev-dependencies]
 oxttl = { workspace = true }
-sparq-core = { path = "../sparq-core" }
 sparq-engine = { path = "../sparq-engine" }
 num-bigint = "0.4"
 num-traits = "0.2"

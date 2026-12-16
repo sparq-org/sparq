@@ -2476,7 +2476,6 @@ fn wide_private_order_checks_signed_language_and_permutation() {
     };
     let prefix = "é".repeat(63);
     let rdf = format!("<urn:a> <urn:p> \"{prefix}zz\"@fr .\n<urn:b> <urn:p> \"{prefix}aa\"@fr .");
-    let credentials = [authenticated::sign(&rdf, 0)];
     let query = "SELECT ?s { ?s <urn:p> ?v } ORDER BY ?v LIMIT 1";
     let plan = lower(
         query,
@@ -2488,22 +2487,26 @@ fn wide_private_order_checks_signed_language_and_permutation() {
     )
     .unwrap()
     .with_opening_profile(OpeningProfile::Wide);
-    let cells = [credentials[0]
-        .cells_with_profile(0, plan.opening_profile())
-        .unwrap()];
-    let mut trace = evaluate(&plan, &cells, &SuiteEncoder).unwrap();
-    let (_, terms) = fixture_support::dataset(&rdf);
-    let answer = trace.release(&plan, &terms, &SuiteEncoder).unwrap();
-    fixture_support::assert_engine_sequence(query, &rdf, &answer);
-    let input = prover_toml_authenticated(
-        &plan,
-        &credentials,
-        &trace,
-        [7; 32],
-        [3; 32],
-        authenticated::issuer_root(),
-    )
-    .unwrap();
+    let render_case = |rdf: &str| {
+        let credentials = [authenticated::sign(rdf, 0)];
+        let cells = [credentials[0]
+            .cells_with_profile(0, plan.opening_profile())
+            .unwrap()];
+        let mut trace = evaluate(&plan, &cells, &SuiteEncoder).unwrap();
+        let (_, terms) = fixture_support::dataset(rdf);
+        let answer = trace.release(&plan, &terms, &SuiteEncoder).unwrap();
+        fixture_support::assert_engine_sequence(query, rdf, &answer);
+        prover_toml_authenticated(
+            &plan,
+            &credentials,
+            &trace,
+            [7; 32],
+            [3; 32],
+            authenticated::issuer_root(),
+        )
+        .unwrap()
+    };
+    let input = render_case(&rdf);
     let package = sparq_zk_query::codegen::generate_suite_fixture(&plan).unwrap();
     let workspace = fixture_support::Workspace::new(&package);
     let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
@@ -2523,6 +2526,25 @@ fn wide_private_order_checks_signed_language_and_permutation() {
         &driver,
         &render(&altered),
         "changed_key",
+        "sequence lexical opening",
+    );
+
+    // The same public program reads a full-width datatype IRI and an
+    // end-of-day instant. The custom literal sorts after the instant.
+    let dt = format!("urn:{}", "x".repeat(252));
+    let other = render_case(&format!(
+        r#"<urn:a> <urn:p> "a"^^<{dt}> .
+           <urn:b> <urn:p> "2024-01-31T24:00:00.000+00:00"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> ."#
+    ));
+    driver.execute(&other, "full_datatype").unwrap();
+    let mut changed = parse(&other);
+    let opening = &mut changed[&format!("keys_{}", plan.result_node())][1][0];
+    assert_eq!(opening["datatype_len"], json!(256));
+    opening["datatype"][255] = json!(121);
+    fixture_support::assert_execution_refused(
+        &driver,
+        &render(&changed),
+        "changed_datatype",
         "sequence lexical opening",
     );
     support::complete(gate);

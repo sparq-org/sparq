@@ -35,7 +35,14 @@ impl Builder {
             .into_iter()
             .map(|t| Ok([slot(t.subject)?, slot(t.predicate.into())?, slot(t.object)?]))
             .collect::<Result<_, Error>>()?;
-        self.plan.result = self.push(Operator::Project(input), variables)?;
+        // A sorted slice must break complete ties on the columns that
+        // actually reach the template, excluding hidden WHERE bindings.
+        let source = &mut self.plan.nodes[input as usize];
+        if matches!(source.operator, Operator::Ordered { .. }) {
+            source.output.variables = variables;
+        } else {
+            self.plan.result = self.push(Operator::Project(input), variables)?;
+        }
         Ok(())
     }
 }

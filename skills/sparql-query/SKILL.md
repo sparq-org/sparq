@@ -17,6 +17,10 @@ permutation-indexed in-memory RDF store). You load RDF into a `Graph`, then call
 `sparq_engine` to run SELECT/ASK/CONSTRUCT/DESCRIBE and SPARQL Update. Results come back either as a
 typed `QueryResult` (rows of `Option<oxrdf::Term>`) or directly as a SPARQL-1.1-JSON string.
 
+ORDER BY compares well-formed booleans by value. Malformed `xsd:boolean`
+literals sort with other ill-typed literals by spelling, preserving a
+transitive order even for mixed forms such as `"false"`, `"1"` and `"f"`.
+
 Arithmetic groups left to right within each precedence level. For example,
 `8 / 2 * 2` evaluates to 8 and `8 / (2 * 2)` evaluates to 2. Multiplication
 and division bind more tightly than addition and subtraction.

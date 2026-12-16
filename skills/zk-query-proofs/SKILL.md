@@ -78,6 +78,9 @@ cover portable planning, canonical envelope policy, [issuer policy](references/q
 private holder/status evidence, indexed core SCAN hints and native proof lifecycle.
 ORDER BY compares integer, decimal, float and double keys by value. Numeric
 ties use exact values, including the rounded value of an IEEE literal.
+ORDER BY retains all fractional digits of dateTime and dateTimeStamp keys.
+It compares dates as a separate family at midnight. Equal instants place an
+absent timezone before an explicit zone in ascending order.
 A GROUP_CONCAT string can feed another GROUP_CONCAT or a private ORDER BY.
 These consumers use the complete string even when it exceeds a single input slot.
 Use `evidence.check_slots(&plan, &credentials)?` to check the envelope counts before proving.
@@ -126,16 +129,23 @@ the candidate `?y`. It can combine these tests with other supported filters.
 Subqueries under GRAPH keep the active graph. REDUCED keeps duplicate
 occurrences through release. An ordered slice or a hidden ORDER BY column
 uses private key openings and a checked permutation before projection,
-DISTINCT and slicing. Complete ties retain canonical input order. Use
+DISTINCT and slicing. Complete ties use the projected row in canonical
+term order, then occurrence index for identical projections. GROUP_CONCAT
+sorts private members by the operand’s UTF-8 bytes. Direct inline VALUES
+keep their public source order. Use
 `trace.release(&plan, &vocabulary, &SuiteEncoder)?` to resolve GROUP_CONCAT
-literals. The public `OpeningProfile::Wide` allows 256-byte IRIs and objects
-with up to 16 language-tag bytes. Request bounds can select up to four
+literals. An absent grouping variable gives one unbound key on nonempty input.
+COUNT and GROUP_CONCAT skip absent arguments.
+The public `OpeningProfile::Wide` allows 256-byte object spellings and IRIs
+(including datatype IRIs) with up to 128 language-tag bytes. Request bounds can select up to four
 credentials, 256 quads per credential and 64 result rows. A direct scan
-feeding a private sort, GROUP_CONCAT or keyed GROUP BY defaults to enough
-slots for all requested quads. The same sizing applies to direct path steps
-and existential scans. A bare ASK over an acyclic basic graph pattern with
-query blank nodes uses semijoins to check for a common solution. Explicit
-table sizes override this default.
+feeding a private sort, GROUP_CONCAT or keyed GROUP BY reserves enough
+slots for all requested quads. This also covers intervening projections,
+filters, aliases and groups. Private slices over a fixed-start path reserve
+both endpoints per quad. Direct path steps and existential scans also use
+the dataset bound. A bare ASK over an acyclic basic graph pattern with
+query blank nodes uses semijoins to check for a common solution. Smaller
+explicit table buckets preserve the full private scan capacity.
 `BIND(- 1 AS ?n)` binds the integer −1, so EXISTS
 can match that RDF term. Expression errors leave the target unbound.
 For arithmetic comparisons such as `?n + 1 != ?y`, use exact integers

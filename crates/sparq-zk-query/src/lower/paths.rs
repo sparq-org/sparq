@@ -108,26 +108,25 @@ impl Builder {
                 let right = self.path(b, ends.clone(), scope)?;
                 self.push(Operator::Closed(C::Union { left, right }), variables(&ends))
             }
-            P::OneOrMore(inner) | P::ZeroOrMore(inner) | P::ZeroOrOne(inner) => {
-                // Taking a positive closure of an optional edge is exactly
-                // reflexive transitive closure, even for an absent fixed seed.
-                let mut inner = inner.as_ref();
+            P::OneOrMore(_) | P::ZeroOrMore(_) | P::ZeroOrOne(_) => {
+                // Nested quantifiers admit zero steps if any is nullable,
+                // and arbitrary length if any can repeat. In particular both
+                // (p+)? and (p?)+ are p*, including for an absent fixed seed.
+                let mut inner = path;
                 let mut reflexive = false;
+                let mut repeat = false;
                 while let P::ZeroOrOne(step) | P::ZeroOrMore(step) | P::OneOrMore(step) = inner {
-                    if matches!(path, P::ZeroOrOne(_)) {
-                        return self.path(inner, ends, scope);
-                    }
                     reflexive |= !matches!(inner, P::OneOrMore(_));
+                    repeat |= !matches!(inner, P::ZeroOrOne(_));
                     inner = step;
                 }
                 if contains_nullable(inner) {
                     return Err(nullable_composition());
                 }
-                let quantifier = match path {
-                    P::OneOrMore(_) if !reflexive => PathQuantifier::OneOrMore,
-                    P::OneOrMore(_) => PathQuantifier::ZeroOrMore,
-                    P::ZeroOrMore(_) => PathQuantifier::ZeroOrMore,
-                    _ => PathQuantifier::ZeroOrOne,
+                let quantifier = match (reflexive, repeat) {
+                    (false, _) => PathQuantifier::OneOrMore,
+                    (true, true) => PathQuantifier::ZeroOrMore,
+                    (true, false) => PathQuantifier::ZeroOrOne,
                 };
                 if quantifier != PathQuantifier::OneOrMore && scope.is_none() {
                     if let [Slot::Parameter(a), Slot::Parameter(b)] = &ends {

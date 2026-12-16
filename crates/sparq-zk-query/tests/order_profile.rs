@@ -186,7 +186,7 @@ fn private_concat_order_uses_the_full_result_and_public_member_bound() {
         .with_opening_profile(OpeningProfile::Wide);
     assert!(plan
         .canonical_bytes()
-        .starts_with(b"sparq.noir-query.plan\0\x0d"));
+        .starts_with(b"sparq.noir-query.plan\0\x0f"));
     for (prefix, expected) in [("a", 2), ("z", 0)] {
         let part = prefix.repeat(128);
         let rdf = format!("<urn:a> <urn:p> \"{part}\" .\n<urn:b> <urn:p> \"{part}\" .\n");
@@ -223,4 +223,25 @@ fn nested_concat_checks_framed_lengths_before_reading_credentials() {
     ));
     // Same query, smaller public member bucket.
     assert!(lower(&query, SMALL).is_ok());
+}
+
+#[test]
+fn private_read_metadata_width_is_public_and_part_of_the_plan_hash() {
+    let query = |size: usize, ch: &str| {
+        let dt = ch.repeat(size - 4);
+        format!(
+            r#"SELECT ?s {{ VALUES (?s ?k) {{ (1 "z"^^<urn:{dt}>) (2 "a") }} }} ORDER BY ?k"#
+        )
+    };
+    let wide = lower(&query(256, "a"), SMALL).unwrap();
+    let same_shape = lower(&query(256, "b"), SMALL).unwrap();
+    let narrow = lower(&query(64, "b"), SMALL).unwrap();
+    assert_eq!(wide.hash(), same_shape.hash());
+    assert_eq!(generate(&wide).unwrap(), generate(&same_shape).unwrap());
+    assert_ne!(wide.hash(), narrow.hash());
+    assert_ne!(generate(&wide).unwrap(), generate(&narrow).unwrap());
+    assert!(matches!(
+        lower(&query(257, "a"), SMALL),
+        Err(sparq_zk_query::Error::Capacity(reason)) if reason == "public lexical operand"
+    ));
 }

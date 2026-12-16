@@ -230,7 +230,7 @@ fn hidden_numeric_keys_bind_the_private_comparator() {
     for plan in [&direct, &absolute, &inline] {
         assert!(plan
             .canonical_bytes()
-            .starts_with(b"sparq.noir-query.plan\0\x0c"));
+            .starts_with(b"sparq.noir-query.plan\0\x0f"));
     }
     assert_ne!(direct.canonical_bytes(), absolute.canonical_bytes());
 }
@@ -298,6 +298,32 @@ fn check_release() {
 }
 
 #[test]
+fn hidden_columns_do_not_break_ties_or_order_concat_members() {
+    for query in [
+        "SELECT ?x { ?hidden <urn:p> ?x } ORDER BY ('a'@fr)",
+        "SELECT ?x { ?hidden <urn:p> ?x } ORDER BY ('a'@fr) LIMIT 1 OFFSET 1",
+        "SELECT DISTINCT ?x { ?hidden <urn:p> ?x } ORDER BY ('a'@fr) LIMIT 1",
+        "CONSTRUCT { <urn:s> <urn:q> ?x } WHERE { ?hidden <urn:p> ?x } ORDER BY ('a'@fr) LIMIT 1",
+        "SELECT (GROUP_CONCAT(?x) AS ?v) { ?hidden <urn:p> ?x }",
+    ] {
+        let plan = lower(query, B).unwrap();
+        let answers = [["a", "b"], ["b", "a"]].map(|[a, b]| {
+            let rdf = format!("<urn:{a}> <urn:p> \"z\" .\n<urn:{b}> <urn:p> \"a\" .\n");
+            let (data, terms) = fixture::dataset(&rdf);
+            let mut trace = evaluate(&plan, &data, &SuiteEncoder).unwrap();
+            trace.release(&plan, &terms, &SuiteEncoder).unwrap()
+        });
+        assert_eq!(answers[0], answers[1], "{query}");
+        if query.contains("GROUP_CONCAT") {
+            assert_eq!(
+                rows(&mut answers[0].clone())[0][0],
+                Some(Literal::new_simple_literal("a z").into())
+            );
+        }
+    }
+}
+
+#[test]
 fn private_scan_size_is_independent_of_the_released_window() {
     let query = "SELECT ?s WHERE { ?s <urn:p> ?k } ORDER BY ?k LIMIT 2 OFFSET 2";
     let rdf = (0..6)
@@ -311,8 +337,38 @@ fn private_scan_size_is_independent_of_the_released_window() {
         &vec![B.rows_per_table; plan.nodes().len()],
     )
     .unwrap();
-    assert_ne!(plan.hash(), explicit.hash());
-    assert_ne!(generate(&plan).unwrap(), generate(&explicit).unwrap());
+    // The policy already covers the released window. It cannot shrink
+    // the hidden scan or choose a different program from the same shape.
+    assert_eq!(plan.hash(), explicit.hash());
+    assert_eq!(generate(&plan).unwrap(), generate(&explicit).unwrap());
+}
+
+#[test]
+fn explicit_buckets_preserve_private_reduction_inputs() {
+    let rdf = (0..6)
+        .map(|i| format!("<urn:s{i}> <urn:p> \"k\" .\n"))
+        .collect::<String>();
+    let (data, _) = fixture::dataset(&rdf);
+    for query in [
+        "SELECT ?s { ?s <urn:p> ?k } ORDER BY ?k LIMIT 1",
+        "SELECT (GROUP_CONCAT(?k) AS ?out) { ?s <urn:p> ?k }",
+        "ASK { _:blank <urn:p> ?k }",
+        "ASK { <urn:s0> <urn:p>+ ?o }",
+    ] {
+        for ceiling in [4, 16] {
+            let bounds = Bounds { rows_per_table: ceiling, ..B };
+            let plan = lower(query, bounds).unwrap();
+            let buckets = vec![2; plan.nodes().len()];
+            let explicit =
+                sparq_zk_query::plan_closed::with_row_bounds(plan, bounds, &buckets).unwrap();
+            let trace = evaluate(&explicit, &data, &SuiteEncoder).unwrap();
+            assert_eq!(trace.tables[0].rows.len(), 6, "{query}");
+            assert_eq!(explicit.nodes()[0].output.capacity, 8);
+            if matches!(trace.result, ResultValue::Select { .. }) {
+                assert_eq!(explicit.result_schema().capacity, 2);
+            }
+        }
+    }
 }
 
 #[test]
@@ -501,4 +557,26 @@ fn released_comparisons_use_lexical_fallback_for_opaque_terms() {
     let plan = lower(query, B).unwrap();
     assert!(matches!(evaluate(&plan, &[], &SuiteEncoder),
         Err(Error::Unsupported(reason)) if reason.contains("language-tagged")));
+}
+
+#[test]
+fn disclosed_temporal_order_rechecks_offsets_and_complete_fractions() {
+    let query = r#"PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+        SELECT ?v { VALUES ?v {
+            "2000-01-01T00:00:00.0010000000000000001Z"^^xsd:dateTime
+            "1999-12-31T20:30:00.001-03:30"^^xsd:dateTimeStamp
+            "2000-01-01T00:00:00.001"^^xsd:dateTime
+            "1999-12-31T24:00:00Z"^^xsd:dateTime
+        } } ORDER BY ?v"#;
+    let (plan, mut answer) = release(query, "");
+    fixture::assert_engine_sequence(query, "", &answer);
+    // Swaps distinguish midnight, presence of a zone and the final nonzero digit.
+    for i in 0..3 {
+        rows(&mut answer).swap(i, i + 1);
+        assert_eq!(
+            answer.encode_for_plan(&plan),
+            Err(Error::Invalid("result order".into()))
+        );
+        rows(&mut answer).swap(i, i + 1);
+    }
 }

@@ -174,32 +174,43 @@ fn prover_toml_with_scan_dataset(
     )
     .unwrap();
     let widths = plan.read_capacities()?;
+    let metadata = plan.read_metadata();
     for (i, (t, node)) in trace.tables.iter().zip(plan.nodes()).enumerate() {
         writeln!(out, "t{i} = {}", table(&t.rows, &node.output)?).unwrap();
         if let Operator::Concat { input, column, .. } = &node.operator {
             let params = crate::interp::parameter_cells(plan.parameters(), encoder)?;
-            let members = crate::interp::concat_members(
+            let (members, mut order) = crate::interp::concat_members(
                 plan,
                 *input,
                 &trace.tables[*input as usize].rows,
                 &params,
+                *column,
+                &trace.computed,
             );
             let src = &plan.nodes()[*input as usize];
             let n = src.concat_capacity();
-            let reads = array((0..n).map(|index| {
+            order.extend(members.len()..n);
+            writeln!(out, "permutation_{i} = {order:?}").unwrap();
+            let reads = array(order.into_iter().map(|index| {
                 let c = members
                     .get(index)
                     .and_then(|row| row.get(*column))
                     .copied()
                     .unwrap_or_default();
-                lexical_read(c, widths[i], &trace.computed)
+                lexical_read(c, widths[i], metadata, &trace.computed)
             }));
             writeln!(out, "members_{i} = {reads}").unwrap();
         }
         if let Operator::Ordered { input, keys, .. } = &node.operator {
             let rows = &trace.tables[*input as usize].rows;
             let n = plan.nodes()[*input as usize].output.capacity as usize;
-            let mut permutation = crate::answer::permutation(rows, keys, &trace.computed);
+            let mut permutation = crate::answer::permutation(
+                rows,
+                &plan.nodes()[*input as usize].output.variables,
+                &node.output.variables,
+                keys,
+                &trace.computed,
+            );
             permutation.extend(rows.len()..n);
             writeln!(out, "permutation_{i} = {permutation:?}").unwrap();
             let reads = array(permutation.iter().map(|&index| {
@@ -209,7 +220,7 @@ fn prover_toml_with_scan_dataset(
                         .and_then(|col| rows.get(index)?.get(col))
                         .copied()
                         .unwrap_or_default();
-                    lexical_read(c, widths[i], &trace.computed)
+                    lexical_read(c, widths[i], metadata, &trace.computed)
                 }))
             }));
             writeln!(out, "keys_{i} = {reads}").unwrap();
@@ -911,7 +922,12 @@ fn metadata_opening(
     }
     Ok(opening)
 }
-fn lexical_read(cell: Cell, capacity: usize, derived: &crate::interp::DerivedTerms) -> String {
+fn lexical_read(
+    cell: Cell,
+    capacity: usize,
+    (datatype, language): (usize, usize),
+    derived: &crate::interp::DerivedTerms,
+) -> String {
     let [_, dt, lang] = cell.opening.parts();
     let text = cell.lexical(derived);
     let pad = |s: &str, n| {
@@ -922,8 +938,8 @@ fn lexical_read(cell: Cell, capacity: usize, derived: &crate::interp::DerivedTer
     json_toml(&serde_json::json!({
         "bound": cell.bound, "kind": cell.kind, "key": &cell.key[1..],
         "lexical": pad(text, capacity), "lexical_len": text.len(),
-        "datatype": pad(dt, 64), "datatype_len": dt.len(),
-        "language": pad(lang, 16), "language_len": lang.len(),
+        "datatype": pad(dt, datatype), "datatype_len": dt.len(),
+        "language": pad(lang, language), "language_len": lang.len(),
     }))
 }
 

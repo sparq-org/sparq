@@ -211,6 +211,41 @@
       }
     },
     {
+      "id": "seq-ieee-min-abs",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?s { ?s <urn:amount> ?v } ORDER BY ABS(?v)",
+        "dataset": "<urn:c> <urn:amount> \"-17014118346046923173168730371588410572.8\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n<urn:b> <urn:amount> \"17014118346046923173168730371588410573\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n<urn:a> <urn:amount> \"NaN\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n",
+        "rows": 3,
+        "quads": 3,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "<urn:a>"
+                ],
+                [
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:c>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
       "id": "seq-constant-lang",
       "status": "passing",
       "fixture": {
@@ -317,6 +352,44 @@
                 ],
                 [
                   "<urn:e>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-invalid-boolean",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?s { ?s <urn:amount> ?v } ORDER BY ?v",
+        "dataset": "<urn:b> <urn:amount> \"1\"^^<http://www.w3.org/2001/XMLSchema#boolean> .\n<urn:c> <urn:amount> \"f\"^^<http://www.w3.org/2001/XMLSchema#boolean> .\n<urn:a> <urn:amount> \"false\"^^<http://www.w3.org/2001/XMLSchema#boolean> .\n<urn:d> <urn:amount> \"ff\"^^<http://www.w3.org/2001/XMLSchema#boolean> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "<urn:a>"
+                ],
+                [
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:c>"
+                ],
+                [
+                  "<urn:d>"
                 ]
               ]
             }
@@ -1179,6 +1252,100 @@
       }
     },
     {
+      "id": "struct-group-absent",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates"
+        ],
+        "query": "SELECT ?missing (COUNT(*) AS ?n) (COUNT(?x) AS ?z) (GROUP_CONCAT(DISTINCT ?x; SEPARATOR=\",\") AS ?v) { ?s <urn:p> ?k } GROUP BY ?missing",
+        "dataset": "<urn:a> <urn:p> \"a\" .\n<urn:b> <urn:p> \"b\" .\n<urn:c> <urn:p> \"c\" .\n<urn:d> <urn:p> \"b\" .\n",
+        "rows": 2,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "missing",
+                "n",
+                "z",
+                "v"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  null,
+                  "\"4\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"\""
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "struct-group-slice",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates",
+          "order_slice"
+        ],
+        "query": "SELECT ?v { ?s <urn:p> ?v } GROUP BY ?v ORDER BY DESC(COUNT(*)) LIMIT 1",
+        "dataset": "<urn:a> <urn:p> \"a\" .\n<urn:b> <urn:p> \"b\" .\n<urn:c> <urn:p> \"c\" .\n<urn:d> <urn:p> \"b\" .\n",
+        "rows": 2,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "v"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "\"b\""
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "struct-path-slice",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?v { <urn:a> <urn:p>+ ?v } ORDER BY DESC(?v) LIMIT 1",
+        "dataset": "<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:p> <urn:c> .\n<urn:c> <urn:p> <urn:d> .\n<urn:d> <urn:p> <urn:e> .\n",
+        "rows": 2,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "v"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "<urn:e>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
       "id": "struct-reduced",
       "status": "passing",
       "fixture": {
@@ -1306,6 +1473,41 @@
           "nullable_path_composition"
         ],
         "query": "SELECT ?v { <urn:s> (<urn:account>?)+ ?v }",
+        "dataset": "<urn:s> <urn:account> <urn:a> .\n<urn:a> <urn:account> <urn:b> .\n<urn:y> <urn:account> <urn:z> .\n<urn:z> <urn:account> <urn:y> .\n",
+        "rows": 3,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "v"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "<urn:a>"
+                ],
+                [
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:s>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "struct-optional-plus",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "nullable_path_composition"
+        ],
+        "query": "SELECT ?v { <urn:s> ((<urn:account>+)?)? ?v }",
         "dataset": "<urn:s> <urn:account> <urn:a> .\n<urn:a> <urn:account> <urn:b> .\n<urn:y> <urn:account> <urn:z> .\n<urn:z> <urn:account> <urn:y> .\n",
         "rows": 3,
         "quads": 4,
@@ -1644,6 +1846,35 @@
       }
     },
     {
+      "id": "concat-operand",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates"
+        ],
+        "query": "SELECT (GROUP_CONCAT(DISTINCT ?x; SEPARATOR=\"|\") AS ?v) { { SELECT ?s ?x { ?s <urn:p> ?x } ORDER BY ?x } }",
+        "dataset": "<urn:a> <urn:p> \"a\" .\n<urn:b> <urn:p> \"z\" .\n<urn:c> <urn:p> \"a\" .\n",
+        "rows": 3,
+        "quads": 3,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "v"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "\"a|z\""
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
       "id": "concat-group",
       "status": "passing",
       "fixture": {
@@ -1694,11 +1925,14 @@
         "exists-joined-group-key",
         "struct-group",
         "struct-group-keys",
+        "struct-group-absent",
+        "struct-group-slice",
         "aggregate-group-concat-unambiguous",
         "concat-default",
         "concat-separator",
         "concat-empty",
         "concat-private",
+        "concat-operand",
         "concat-group",
         "concat-hidden-slice",
         "concat-nested-distinct"
@@ -1757,6 +1991,7 @@
         "seq-slice",
         "seq-desc-slice",
         "seq-abs",
+        "seq-ieee-min-abs",
         "seq-constant-lang",
         "seq-mixed",
         "seq-language",
@@ -1766,12 +2001,15 @@
         "seq-asc",
         "seq-short",
         "seq-mixed-errors",
+        "seq-invalid-boolean",
         "seq-temporal",
         "seq-time-midnight",
         "seq-time-fraction",
         "seq-time-calendar",
         "seq-time-dates",
         "seq-time-disclosed",
+        "struct-path-slice",
+        "struct-group-slice",
         "seq-precision",
         "seq-ieee-mixed",
         "seq-ieee-asc",
@@ -1850,6 +2088,7 @@
         "reject-nullable-path-nested-quantifier",
         "struct-nullable",
         "struct-nullable-chain",
+        "struct-optional-plus",
         "struct-fixed-endpoint"
       ],
       "rejection_cases": [
@@ -1864,11 +2103,13 @@
       "group": "aggregates",
       "status": "partial_fixture_coverage",
       "positive_cases": [
+        "struct-group-absent",
         "aggregate-group-concat-unambiguous",
         "concat-default",
         "concat-separator",
         "concat-empty",
         "concat-private",
+        "concat-operand",
         "concat-group",
         "concat-hidden-slice",
         "concat-nested-distinct"

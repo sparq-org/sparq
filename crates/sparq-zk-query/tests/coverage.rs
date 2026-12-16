@@ -510,7 +510,7 @@ fn assert_expected(trace: &Trace, fixture: &Value) {
                 actual.sort();
                 expected_rows.sort();
             }
-            assert_eq!(actual, expected_rows);
+            assert_eq!(actual, expected_rows, "{}", fixture["id"]);
         }
     }
 }
@@ -570,7 +570,10 @@ fn order_lane_numeric_controls() {
     let Some(gate) = support::gate("order_lane_numeric_controls", &["nargo", "bb"]) else {
         return;
     };
-    execute_corpus_cases(|fixture| fixture["id"].as_str().unwrap().starts_with("seq-ieee-"));
+    execute_corpus_cases(|fixture| {
+        let id = fixture["id"].as_str().unwrap();
+        id.starts_with("seq-ieee-") || id.starts_with("seq-time-")
+    });
     support::complete(gate);
 }
 
@@ -585,6 +588,7 @@ fn order_lane_term_controls() {
             fixture["id"].as_str().unwrap(),
             "seq-mixed"
                 | "seq-mixed-errors"
+                | "seq-invalid-boolean"
                 | "seq-temporal"
                 | "seq-precision"
                 | "seq-unbound"

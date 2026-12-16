@@ -751,19 +751,35 @@ would exceed the node budget, public VALUES counts can bound the number
 of captures in GRAPH. Oversized plans refuse with `plan structure`.
 An independent subquery applies ORDER BY before OFFSET and LIMIT. Its outer
 consumer sees the selected multiset. A hidden key is opened privately against
-the whole input. For private ordering, plan v12 records the scan list and
-multiplicities even for a single contributing scan. Float and double keys
+the whole input. Plan v15 records the scan list and multiplicities, lexical
+width, datatype and language bounds for private ordering and GROUP_CONCAT.
+The wide profile admits datatype IRIs of up to 256 bytes and language tags
+of up to 128 bytes. The request and public constants determine these widths.
+For ORDER BY, the verifier uses `sparq_core::temporal::ExactTemporal` for
+disclosed keys. Private keys use the same calendar validation as suite
+openings with a separate checked seconds calculation, complete fractional
+digits and timezone presence. A timezone is required for dateTimeStamp.
+Invalid values sort with other unrecognized literals. A missing timezone
+sorts first when instants coincide in ascending order. Float and double keys
 are checked against the spelling with round-to-nearest, ties-to-even.
 NaN sorts before negative infinity. Decimal and integer comparisons retain
 all digits, including when distinct values round to the same double.
 An ill-typed numeric term sorts with other literals and produces an error
-as an ABS argument. Full key ties preserve canonical input order and occurrence
-ordinal. Unsliced ordering by disclosed columns breaks ties on the canonical
-projected row. GROUP_CONCAT visits inline VALUES in source order and other
-unordered bags in canonical input order. Its DISTINCT test uses RDF identity
-and unbound arguments contribute neither text nor a separator. Plan v13
-covers multiple concatenations and plans that combine a private sort with
-GROUP_CONCAT. A later sort or concatenation reads the full string. For a
+as an ABS argument. At the minimum signed decimal mantissa, ABS promotes to
+binary64. The circuit checks the selected value against both rounding midpoints.
+
+Full key ties use the projected row in column order. Compare each column
+by bound flag, term encoding, kind and credential scope, all ascending.
+The occurrence index breaks ties between identical projections. A sorted
+CONSTRUCT uses template variables in order of first appearance. GROUP_CONCAT
+visits direct inline VALUES in source order. For other inputs it checks a
+permutation sorted by the operand's UTF-8 bytes. Its DISTINCT test uses RDF
+identity and unbound arguments contribute neither text nor a separator.
+SPARQL leaves member order unspecified, so scan order in another evaluation
+can give a different concatenation.
+A variable absent from all solutions is an unbound group key or argument.
+On nonempty input this key produces a single group. COUNT of an absent
+variable is zero and GROUP_CONCAT of that variable returns the empty string. A later sort or concatenation reads the full string. For a
 group with at most N members, L bytes per member and S bytes per separator,
 the output needs at most `N * L + (N - 1) * S` bytes. The compiler propagates
 this bound through aliases and takes the larger width at a union. The request
@@ -773,7 +789,11 @@ For a direct default-graph scan feeding a private sort, GROUP_CONCAT or keyed
 GROUP BY, the default planner reserves space for every possible member even
 when the result table is smaller. Plan v10 identifies these scans and checks
 their lengths against the product of the two public credential bounds.
-Explicit per-table buckets retain the limits chosen by the requester.
+Before a private sort, filters, projections, aliases and groups keep this
+capacity. A fixed-start path can reach at most two endpoints per quad.
+Even with explicit per-table buckets the planner reserves these private
+domains before checking the capture layout. The plan hash binds the final
+capacities. The result bucket still bounds a released slice.
 
 A signed literal keeps its spelling in BIND. A separate unary plus preserves
 the operand and a separate unary minus computes a numeric RDF term.

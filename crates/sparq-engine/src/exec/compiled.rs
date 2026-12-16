@@ -1361,7 +1361,7 @@ impl CompareTerm for Value {
         // A computed boolean (whose f64 view is 0.0/1.0) classifies as Boolean, keeping it in
         // one kind with boolean LITERALS (both order `false < true` via `strict_cmp`).
         match lit_kind(self) {
-            LitKind::Bool(_) => LiteralKind::Boolean,
+            LitKind::Bool(Some(_)) => LiteralKind::Boolean,
             LitKind::Num(_) if as_num(self).is_some() || beyond_tower_lexical(self).is_some() => {
                 LiteralKind::Numeric
             }

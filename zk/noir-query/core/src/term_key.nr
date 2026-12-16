@@ -162,7 +162,15 @@ pub(crate) fn date_time_zone<let L: u32>(text: BoundedVec<u8, L>) -> (u8, bool) 
     (class, zoned)
 }
 
-fn temporal_zone<let L: u32>(text: BoundedVec<u8, L>, date: bool) -> (u8, Field, bool) {
+struct Calendar {
+    valid: bool, negative: bool, year_len: u32, year: u32,
+    month: u32, day: u32, hour: u32, minute: u32, second: u32,
+    millis: u32, precise: bool, fraction_digits: u32, zoned: bool, offset: i64,
+}
+
+// The suite's compact payload and ORDER BY share all lexical checks.
+// Retain the fraction span even when the suite key cannot store the value.
+fn calendar<let L: u32>(text: BoundedVec<u8, L>, date: bool) -> Calendar {
     let negative = at(text, 0) == 45;
     let start = if negative { 1 } else { 0 };
     let mut year_end = L;
@@ -242,14 +250,57 @@ fn temporal_zone<let L: u32>(text: BoundedVec<u8, L>, date: bool) -> (u8, Field,
             offset = (h as i64 * 60 + m as i64) * if at(text, zone) == 45 { -1 } else { 1 };
         }
     } else { valid = valid & (zone == text.len()); }
-    let representable = !negative & (year_len == 4) & (year > 0) & (hour != 24) & precise & !(date & zoned);
-    let y = year as i64 - if month <= 2 { 1 } else { 0 };
-    // The representable year is positive; the sole negative intermediate is
-    // the refused year-zero January/February case. Euclidean era is explicit.
+    Calendar { valid, negative, year_len, year, month, day, hour, minute, second,
+        millis, precise, fraction_digits, zoned, offset }
+}
+
+fn civil_days(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    // Hinnant civil-date conversion with Euclidean division for BCE years.
     let era = if y < 0 { (y - 399) / 400 } else { y / 400 };
     let yoe = y - era * 400;
     let mp = (month as i64 + 9) % 12;
-    let civil = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + day as i64 - 1 - 719468;
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + day as i64 - 1 - 719468
+}
+
+pub(crate) struct Timeline {
+    pub(crate) valid: bool,
+    pub(crate) seconds: Field,
+    pub(crate) zoned: bool,
+    pub(crate) fraction: u32,
+    pub(crate) digits: u32,
+}
+
+// ExactTimeline uses checked i64 seconds. Every representable instant
+// has at most twelve year digits. Even a malformed twelve-digit calendar
+// fits the i64 day conversion. In the field the three biased second counts
+// are far below the modulus, and underflow wraps above the allowed range.
+pub(crate) fn timeline<let L: u32>(text: BoundedVec<u8, L>, date: bool, stamp: bool) -> Timeline {
+    let c = calendar(text, date);
+    let mut year: i64 = 0;
+    for i in 0..12 {
+        let b = at(text, i + c.negative as u32);
+        if (i < c.year_len) & digit(b) { year = year * 10 + (b - 48) as i64; }
+    }
+    let civil = civil_days(if c.negative { -year } else { year }, c.month, c.day);
+    let bias: Field = 0x8000000000000000;
+    let days = (((civil as u64) ^ 0x8000000000000000) as Field) - bias;
+    let midnight = days * 86400 + bias;
+    let wall = midnight + (c.hour * 3600 + c.minute * 60 + c.second) as Field;
+    let offset = (((c.offset as u64) ^ 0x8000000000000000) as Field) - bias;
+    let seconds = wall - offset * 60;
+    let limit = bias * 2;
+    let valid = c.valid & (c.year_len <= 12) & (!stamp | c.zoned)
+        & midnight.lt(limit) & wall.lt(limit) & seconds.lt(limit);
+    Timeline { valid, seconds, zoned: c.zoned, digits: c.fraction_digits,
+        fraction: c.negative as u32 + c.year_len + 16 }
+}
+
+fn temporal_zone<let L: u32>(text: BoundedVec<u8, L>, date: bool) -> (u8, Field, bool) {
+    let Calendar { valid, negative, year_len, year, month, day, hour, minute, second,
+        millis, precise, fraction_digits: _, zoned, offset } = calendar(text, date);
+    let representable = !negative & (year_len == 4) & (year > 0) & (hour != 24) & precise & !(date & zoned);
+    let civil = civil_days(year as i64, month, day);
     let value = if date { civil } else { (civil * 86400 + hour as i64 * 3600 + minute as i64 * 60 + second as i64 - offset * 60) * 1000 + millis as i64 };
     let biased = (value as u64) ^ 0x8000000000000000;
     let (class, key) = if !valid { class_key(CLASS_NONE, 0) }

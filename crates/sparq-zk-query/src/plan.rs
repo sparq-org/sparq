@@ -354,7 +354,10 @@ pub struct Plan {
     pub(crate) issuer_suite: IssuerSuite,
     pub(crate) commitment_hash: CommitmentHash,
     pub(crate) credential_quad_bounds: Vec<u32>,
-    // Multiples of the public dataset size reserved for private relations.
+    // Retain the required domains even if the current buckets cover them.
+    // A later verifier policy can narrow any bucket independently.
+    pub(crate) member_domains: std::collections::BTreeMap<usize, u32>,
+    // Domains exceeding a requested bucket use a dataset bound check.
     // Ordered indices make this part of the program identity deterministic.
     pub(crate) member_scans: std::collections::BTreeMap<usize, u32>,
     pub(crate) nodes: Vec<Node>,
@@ -476,11 +479,25 @@ impl Plan {
         let index = input as usize;
         let scans = match self.nodes[index].operator {
             Operator::Scan(_) | Operator::Closed(C::PathNegated { scope: None, .. }) => 1,
-            Operator::Closed(C::Filter {
-                input,
-                predicate: crate::plan_closed::Predicate::SemiJoin(_),
-                context: None,
-            }) => self.reserve_members(input),
+            // A private reduction can see any of the original occurrences,
+            // even through aliases or a grouping before a sorted slice.
+            Operator::Project(input)
+            | Operator::Distinct(input)
+            | Operator::Filter(input, _)
+            | Operator::Closed(
+                C::Filter { input, context: None, .. }
+                | C::Extend { input, context: None, .. }
+                | C::Group { input, .. }
+                | C::PathMatch { input, .. },
+            ) => self.reserve_members(input),
+            Operator::Concat { groups, .. } => self.reserve_members(groups),
+            // A fixed start can reach either endpoint of each source quad.
+            // If the seed is absent the entire relation is at most one row.
+            Operator::Closed(C::PathReach {
+                seed: Some(_),
+                scope: None,
+                ..
+            }) => 2,
             Operator::Closed(C::Union { left, right }) => {
                 let a = self.reserve_members(left);
                 let b = self.reserve_members(right);
@@ -491,15 +508,15 @@ impl Plan {
             }
             _ => return 0,
         };
-        self.reserve_dataset_rows(input, scans);
+        if scans != 0 {
+            self.reserve_dataset_rows(input, scans);
+        }
         scans
     }
 
     pub(crate) fn reserve_dataset_rows(&mut self, id: NodeId, multiplier: u32) {
-        let domain = self.bounds.credentials * self.bounds.quads_per_credential * multiplier;
-        if domain > self.bounds.rows_per_table {
-            self.member_scans.insert(id as usize, multiplier);
-        }
+        let required = self.member_domains.entry(id as usize).or_default();
+        *required = (*required).max(multiplier);
     }
 
     pub(crate) fn size_member_scans(&mut self) {
@@ -513,10 +530,30 @@ impl Plan {
             };
             self.reserve_members(input);
         }
-        for (&index, &scans) in &self.member_scans {
+        self.member_scans.clear();
+        for (&index, &scans) in &self.member_domains {
             let domain = self.bounds.credentials * self.bounds.quads_per_credential * scans;
-            self.nodes[index].output.capacity = domain.next_power_of_two();
+            let bucket = &mut self.nodes[index].output.capacity;
+            if domain > self.bounds.rows_per_table.min(*bucket) {
+                *bucket = domain.next_power_of_two();
+                self.member_scans.insert(index, scans);
+            }
         }
+    }
+
+    // All sort and concatenation reads can come from the credential
+    // profile, a query constant, or a computed xsd:string.
+    pub(crate) fn read_metadata(&self) -> (usize, usize) {
+        let limits = self.opening_profile.limits();
+        let mut datatype = 64.max(limits.datatype as usize);
+        let mut language = 16.max(limits.language as usize);
+        for parameter in &self.parameters {
+            if let Parameter::Term(Term::Literal(l)) = parameter {
+                datatype = datatype.max(l.datatype().as_str().len());
+                language = language.max(l.language().map_or(0, str::len));
+            }
+        }
+        (datatype, language)
     }
 
     fn read_capacity(&self) -> usize {
@@ -547,6 +584,7 @@ impl Plan {
         {
             return Ok(reads);
         }
+        let (datatype, language) = self.read_metadata();
         let mut widths: Vec<BTreeMap<Var, usize>> = Vec::with_capacity(self.nodes.len());
         for (i, node) in self.nodes.iter().enumerate() {
             let mut output = BTreeMap::new();
@@ -575,11 +613,11 @@ impl Plan {
                     // literal. The last member never needs a trailing separator.
                     // Framing adds datatype, language, length prefixes and
                     // rounding to the next 31-byte Poseidon word.
-                    const FRAMING: usize = 64 + 16 + 13 + 30;
+                    let framing = datatype + language + 13 + 30;
                     let size = reads[i]
                         .checked_add(separator.len())
                         .and_then(|stride| stride.checked_mul(n))
-                        .filter(|&size| size <= u32::MAX as usize - FRAMING)
+                        .filter(|&size| size <= u32::MAX as usize - framing)
                         .ok_or_else(|| {
                             crate::Error::Capacity("GROUP_CONCAT lexical bytes".into())
                         })?;
@@ -650,46 +688,40 @@ impl Plan {
             .nodes
             .iter()
             .any(|node| matches!(node.operator, Operator::Ordered { .. }));
-        let concatenations = self
+        let concat = self
             .nodes
             .iter()
-            .filter(|node| matches!(node.operator, Operator::Concat { .. }))
-            .count();
-        let concat = concatenations != 0;
-        let composed = concat && (sequence || concatenations > 1);
+            .any(|node| matches!(node.operator, Operator::Concat { .. }));
         let dataset_bound = !self.member_scans.is_empty();
         if !sequence && !concat && !dataset_bound && *d == Default::default() {
             w.u8(6);
         } else {
             let alternatives = self.member_scans.values().any(|&scans| scans > 1);
-            // Version 12 binds the exact mixed-numeric private comparator.
-            // Ordered plans always encode the scan list, including an empty list.
-            // Version 13 derives each subsequent lexical read from the
-            // encoded input shapes, column mappings and separator lengths.
-            w.u8(if composed {
-                13
-            } else if sequence {
-                12
+            // Version 15 binds exact scalar order, projected ties, private
+            // member permutations and the metadata widths of lexical reads.
+            w.u8(if sequence || concat {
+                15
             } else if alternatives {
                 11
             } else if dataset_bound {
                 10
-            } else if concat {
-                9
             } else {
                 7
             });
-            if composed || sequence || dataset_bound {
+            if concat || sequence || dataset_bound {
                 w.len(self.member_scans.len());
                 for (&index, &scans) in &self.member_scans {
                     w.len(index);
-                    if composed || sequence || alternatives {
+                    if concat || sequence || alternatives {
                         w.u32(scans);
                     }
                 }
-            }
-            if sequence || concat || dataset_bound {
                 w.len(self.read_capacity());
+            }
+            if sequence || concat {
+                let (datatype, language) = self.read_metadata();
+                w.len(datatype);
+                w.len(language);
             }
             w.u8(u8::from(d.distinct));
             w.u8(u8::from(d.folded));

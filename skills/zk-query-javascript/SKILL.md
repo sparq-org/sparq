@@ -118,16 +118,21 @@ REDUCED keeps duplicate rows through release. A private sort key or a sorted
 slice requires a catalogue entry with the corresponding circuit. Numeric keys
 compare exact decimals with the rounded values of float and double literals.
 NaN precedes negative infinity in ascending numeric order. Complete ties
-retain canonical input order. For GROUP_CONCAT the compiler preserves inline
-VALUES order and otherwise uses canonical bag order. When a concatenation
+use the canonical projected row, then occurrence index for identical rows.
+GROUP_CONCAT preserves direct inline VALUES order and otherwise sorts by
+the UTF-8 bytes of the operand. When a concatenation
 feeds another concatenation or a private sort, the compiler sizes the read
 from the public member count, spelling bound and UTF-8 separator length.
-The public `openingProfile` option accepts `'wide'` for resource and object
-spellings up to 256 UTF-8 bytes and language tags up to 16 bytes. A matching
+ORDER BY separates dates and dateTimes, using the full fractional part and
+timezone offset. A local time precedes a zoned time at the same instant in
+ascending order.
+The public `openingProfile` option accepts `'wide'` for resource, datatype IRI
+and object spellings up to 256 UTF-8 bytes and language tags up to 128 bytes. A matching
 catalogue entry is required. The compiler supports bounds up to four
 credentials, 256 quads per credential and 64 result rows. A direct scan
 feeding a private sort, GROUP_CONCAT or keyed GROUP BY reserves enough
-space for all requested quads unless you set explicit `tableRowBounds`.
+space for all requested quads even with smaller `tableRowBounds`.
+This includes intervening projections, aliases, groups and filters.
 Direct path steps and scans with query blank nodes use this same rule.
 For a bare ASK over acyclic triple patterns with query blank nodes, the
 compiler tests compatibility without enumerating all combinations.
