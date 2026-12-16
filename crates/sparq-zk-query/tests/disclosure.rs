@@ -283,14 +283,20 @@ fn check_release() {
         renamed.encode_for_plan(&plan),
         Err(Error::Invalid("result variables".into()))
     );
-    let (data, _) = fixture::dataset(
-        "<urn:a> <urn:p> <urn:x> .\n<urn:b> <urn:p> <urn:x> .\n<urn:c> <urn:p> <urn:x> .\n<urn:d> <urn:p> <urn:x> .\n<urn:e> <urn:p> <urn:x> .",
-    );
-    let plan = lower(
-        "SELECT DISTINCT ?x (?x AS ?copy) WHERE { ?s <urn:p> ?x }",
-        B,
-    )
-    .unwrap();
+    // Five private matches fit the scan. Only distinct released bindings
+    // count against the four-row result bound.
+    let facts = |objects: &str| {
+        objects
+            .chars()
+            .enumerate()
+            .map(|(i, o)| format!("<urn:{i}> <urn:p> <urn:{o}> .\n"))
+            .collect::<String>()
+    };
+    let query = "SELECT DISTINCT ?x (?x AS ?copy) WHERE { ?s <urn:p> ?x }";
+    let (plan, mut answer) = release(query, &facts("xxxxx"));
+    let x = Some(fixture::iri("urn:x"));
+    assert_eq!(*rows(&mut answer), vec![vec![x.clone(), x]]);
+    let (data, _) = fixture::dataset(&facts("abcde"));
     assert!(matches!(
         evaluate(&plan, &data, &SuiteEncoder),
         Err(Error::Capacity(_))

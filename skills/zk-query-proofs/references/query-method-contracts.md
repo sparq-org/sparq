@@ -786,14 +786,19 @@ the output needs at most `N * L + (N - 1) * S` bytes. The compiler propagates
 this bound through aliases and takes the larger width at a union. The request
 must fit the circuit's 32-bit framed array lengths.
 
-For a direct default-graph scan feeding a private sort, GROUP_CONCAT or keyed
-GROUP BY, the default planner reserves space for every possible member even
+For a direct default-graph scan feeding a private sort, DISTINCT or an
+aggregate, the planner reserves space for every possible member even
 when the result table is smaller. Plan v10 identifies these scans and checks
 their lengths against the product of the two public credential bounds.
 Before a private sort, filters, projections, aliases and groups keep this
-capacity. This applies to global COUNT and the groups consumed by HAVING.
+capacity. This applies to every global aggregate and the groups consumed by HAVING.
 An inner join before a private reduction reserves the product of the
-operand bounds. A UNION reserves their sum. Public VALUES contributes
+operand bounds. When two direct scans have different fixed predicates,
+each quad can match at most one scan. For a budget of `n` quads the
+largest product is `floor(n/2) × ceil(n/2)`. The planner rounds up to
+cover that product. A grouping key supplied entirely by one scan can
+produce at most `n` groups, even when a join repeats the members.
+A UNION reserves the sum of the operand bounds. Public VALUES contributes
 its row count. An ordered subquery inside ASK keeps its private window
 even when the outer statement has only one Boolean slot.
 The compiler rejects bounds that overflow the row counter

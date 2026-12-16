@@ -246,26 +246,19 @@ fn private_read_metadata_width_is_public_and_part_of_the_plan_hash() {
     ));
 }
 
-#[test]
-fn private_reductions_cover_the_rows_discarded_before_release() {
+// Each query has a deterministic release of at most two rows even
+// when all four quads match. Exercise both public bucket policies.
+fn check_private_reductions(rdf: &str, queries: &[&str]) {
     use sparq_zk_query::{
         credential::SuiteEncoder, interp::evaluate, plan_closed::with_row_bounds,
     };
-    let rdf = "<urn:a> <urn:p> <urn:one> .\n<urn:b> <urn:p> <urn:one> .\n\
-               <urn:c> <urn:p> <urn:two> .\n<urn:d> <urn:p> <urn:three> .\n";
     let (data, terms) = fixture::dataset(rdf);
     let bounds = Bounds {
         credentials: 1,
         quads_per_credential: 4,
         rows_per_table: 2,
     };
-    for query in [
-        "SELECT ?v (COUNT(*) AS ?n) { ?s <urn:p> ?v } GROUP BY ?v HAVING(COUNT(*) > 1)",
-        "SELECT (COUNT(*) AS ?n) { ?s <urn:p> ?v }",
-        "SELECT ?s { ?s <urn:p> ?v . ?t <urn:p> ?v } ORDER BY ?s ?t LIMIT 1 OFFSET 2",
-        "SELECT ?s { { ?s <urn:p> ?v } UNION { VALUES ?s { <urn:e> } } } ORDER BY ?s LIMIT 1",
-        "SELECT (GROUP_CONCAT(?v) AS ?x) { { SELECT ?v { ?s <urn:p> ?v } ORDER BY ?v } }",
-    ] {
+    for &query in queries {
         let plan = lower(query, bounds).unwrap();
         let rows = vec![2; plan.nodes().len()];
         for p in [plan.clone(), with_row_bounds(plan, bounds, &rows).unwrap()] {
@@ -273,6 +266,7 @@ fn private_reductions_cover_the_rows_discarded_before_release() {
                 evaluate(&p, &data, &SuiteEncoder).unwrap_or_else(|e| panic!("{query}: {e}"));
             fixture::assert_engine(query, rdf, &trace.result);
             let answer = trace.release(&p, &terms, &SuiteEncoder).unwrap();
+            fixture::assert_engine_sequence(query, rdf, &answer);
             assert_eq!(
                 answer.encode_for_plan(&p).unwrap(),
                 trace.witness_result(&p).unwrap()
@@ -281,6 +275,42 @@ fn private_reductions_cover_the_rows_discarded_before_release() {
             assert!(trace.tables.iter().any(|t| t.rows.len() > 2));
         }
     }
+}
+
+#[test]
+fn private_reductions_cover_the_rows_discarded_before_release() {
+    let rdf = "<urn:a> <urn:p> <urn:one> .\n<urn:b> <urn:p> <urn:one> .\n\
+               <urn:c> <urn:p> <urn:two> .\n<urn:d> <urn:p> <urn:three> .\n";
+    check_private_reductions(
+        rdf,
+        &[
+            "SELECT ?v (COUNT(*) AS ?n) { ?s <urn:p> ?v } GROUP BY ?v HAVING(COUNT(*) > 1)",
+            "SELECT (COUNT(*) AS ?n) { ?s <urn:p> ?v }",
+            "SELECT ?s { ?s <urn:p> ?v . ?t <urn:p> ?v } ORDER BY ?s ?t LIMIT 1 OFFSET 2",
+            "SELECT ?s { { ?s <urn:p> ?v } UNION { VALUES ?s { <urn:e> } } } ORDER BY ?s LIMIT 1",
+            "SELECT (GROUP_CONCAT(?v) AS ?x) { { SELECT ?v { ?s <urn:p> ?v } ORDER BY ?v } }",
+        ],
+    );
+}
+
+#[test]
+fn reduced_members_before_set_or_global_group_release() {
+    let rdf = [2, 4, 2, 4]
+        .into_iter()
+        .enumerate()
+        .map(|(i, n)| {
+            format!("<urn:{i}> <urn:p> \"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n")
+        })
+        .collect::<String>();
+    check_private_reductions(
+        &rdf,
+        &[
+            "SELECT DISTINCT ?v { ?s <urn:p> ?v } ORDER BY DESC(?v)",
+            "SELECT DISTINCT ?v { ?s <urn:p> ?v } ORDER BY ?s",
+            "SELECT (SUM(?v) AS ?s) (AVG(?v) AS ?a) (MIN(?v) AS ?lo) (MAX(?v) AS ?hi)
+             { ?t <urn:p> ?v } ORDER BY ?s",
+        ],
+    );
 }
 
 #[test]
@@ -339,6 +369,63 @@ fn ordered_subquery_members_are_private_even_with_one_ask_slot() {
             let trace = evaluate(&plan, &data, &SuiteEncoder).unwrap();
             fixture::assert_engine(&query, rdf, &trace.result);
         }
+    }
+}
+
+#[test]
+fn public_predicates_bound_private_join_members_and_group_keys() {
+    use sparq_zk_query::{
+        credential::SuiteEncoder, interp::evaluate, plan::Operator, plan_closed::ClosedOperator,
+    };
+    let bounds = Bounds {
+        rows_per_table: 2,
+        ..SMALL
+    };
+    // Disjoint predicates can split eight triples four and four. A self
+    // join can use all eight on both sides. HAVING sees every group even
+    // when the released table is empty.
+    for (left, right, keys, members, groups) in [
+        ("<urn:p>", "<urn:q>", "?g", 16, 4),
+        ("<urn:p>", "<urn:q>", "?x", 16, 4),
+        ("<urn:p>", "<urn:q>", "?g ?x", 16, 16),
+        ("<urn:p>", "<urn:p>", "?g", 64, 8),
+        ("?a", "?b", "?g ?x", 64, 64),
+    ] {
+        let query = format!(
+            "SELECT {keys} (COUNT(*) AS ?n) {{ ?s {left} ?g . ?s {right} ?x }}
+             GROUP BY {keys} HAVING (COUNT(*) > 8)"
+        );
+        let rdf = (0..8)
+            .map(|i| {
+                let p = if left != right && i >= 4 { "q" } else { "p" };
+                format!("<urn:s> <urn:{p}> <urn:o{i}> .\n")
+            })
+            .collect::<String>();
+        let plan = lower(&query, bounds).unwrap();
+        let (data, _) = fixture::dataset(&rdf);
+        let trace = evaluate(&plan, &data, &SuiteEncoder).unwrap();
+        fixture::assert_engine(&query, &rdf, &trace.result);
+        let (index, input) = plan
+            .nodes()
+            .iter()
+            .enumerate()
+            .find_map(|(i, n)| match n.operator {
+                Operator::Closed(ClosedOperator::Group { input, .. }) => Some((i, input as usize)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(trace.tables[input].rows.len(), members, "{query}");
+        assert_eq!(trace.tables[index].rows.len(), groups, "{query}");
+        assert_eq!(
+            plan.nodes()[input].output.capacity as usize,
+            members,
+            "{query}"
+        );
+        assert_eq!(
+            plan.nodes()[index].output.capacity as usize,
+            groups.max(8),
+            "{query}"
+        );
     }
 }
 

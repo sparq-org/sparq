@@ -2,7 +2,7 @@
 //! Inputs start at the canonical RDF boundary, after context processing.
 use crate::{
     capacity::EcdsaBounds,
-    credential::{cell, commit_messages, CredentialIdentities, SuiteEncoder},
+    credential::{commit_messages, opened_row, quad_terms, CredentialIdentities, SuiteEncoder},
     envelope_policy::{canonical_set_membership, trust_leaf},
     interp::{Cell, CredentialCells, EncodeTerm, Word},
     request::{Request, SignatureMode},
@@ -266,14 +266,9 @@ pub(crate) fn open<'a>(
         messages.push(opening.disclosure.message());
         let mut quads = vec![];
         for q in &opening.quads {
-            let [s, p, o, _] =
-                suite::quad_cells(q, slot as u32 + 1).map_err(|e| Error::Invalid(e.to_string()))?;
-            quads.push([cell(s), cell(p), cell(o), Cell::default()]);
-            dataset.vocabulary.extend([
-                q.subject.clone().into(),
-                q.predicate.clone().into(),
-                q.object.clone(),
-            ]);
+            let terms = quad_terms(q);
+            quads.push(opened_row(&terms, slot as u32 + 1)?);
+            dataset.vocabulary.extend(terms);
         }
         dataset
             .issuers

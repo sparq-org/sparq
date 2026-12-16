@@ -141,10 +141,12 @@ COUNT and GROUP_CONCAT skip absent arguments.
 The public `OpeningProfile::Wide` allows 256-byte object spellings and IRIs
 (including datatype IRIs) with up to 128 language-tag bytes. Request bounds can select up to four
 credentials, 256 quads per credential and 64 result rows. A direct scan
-feeding a private sort, GROUP_CONCAT or keyed GROUP BY reserves enough
-slots for all requested quads. This also covers intervening projections,
-filters, aliases and groups. A private inner join reserves the product of
-its input bounds. A UNION adds its input bounds, including public VALUES.
+feeding a private sort, DISTINCT or an aggregate reserves enough slots
+for all requested quads. This includes a single implicit group and a
+DISTINCT whose ORDER BY uses only released columns. It covers intervening projections,
+filters, aliases and groups. A private inner join uses the product of its
+input bounds. Scans with different fixed predicates split the quad budget.
+A UNION adds its input bounds, including public VALUES.
 HAVING checks the full group table before filtering. An ordered subquery
 inside ASK retains the window even when the Boolean answer has one slot.
 Private slices over a fixed-start path reserve both endpoints per quad.

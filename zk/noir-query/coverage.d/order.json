@@ -1913,6 +1913,105 @@
       }
     },
     {
+      "id": "reduction-extrema",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates"
+        ],
+        "query": "SELECT (MIN(?v) AS ?lo) (MAX(?v) AS ?hi) { ?s <urn:p> ?v }",
+        "dataset": "<urn:0> <urn:p> \"999999999999999999.0\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n<urn:1> <urn:p> \"9223372036854775807\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:2> <urn:p> \"-9223372036854775808\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:3> <urn:p> \"0\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        "rows": 1,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "lo",
+                "hi"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "\"-9223372036854775808\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"9223372036854775807\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "reduction-global",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates",
+          "order_slice"
+        ],
+        "query": "SELECT (SUM(?v) AS ?s) (AVG(?v) AS ?a) (MIN(?v) AS ?lo) (MAX(?v) AS ?hi) { ?t <urn:p> ?v } ORDER BY ?s",
+        "dataset": "<urn:0> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:1> <urn:p> \"4\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:2> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:3> <urn:p> \"4\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        "rows": 2,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s",
+                "a",
+                "lo",
+                "hi"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "\"12\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"3.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                  "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"4\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "reduction-projected-distinct",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT DISTINCT ?v { ?s <urn:p> ?v } ORDER BY DESC(?v)",
+        "dataset": "<urn:0> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:1> <urn:p> \"4\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:2> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:3> <urn:p> \"4\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        "rows": 2,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "v"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "\"4\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ],
+                [
+                  "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
       "id": "reduction-having",
       "status": "passing",
       "fixture": {
@@ -1936,6 +2035,45 @@
                 [
                   "<urn:one>",
                   "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "reduction-split-join",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates",
+          "order_slice"
+        ],
+        "query": "SELECT ?g (COUNT(*) AS ?n) (SUM(?score) AS ?total) { ?s <urn:group> ?g . ?s <urn:score> ?score } GROUP BY ?g HAVING (COUNT(*) > 1) ORDER BY DESC(?g)",
+        "dataset": "<urn:s> <urn:group> <urn:a> .\n<urn:s> <urn:group> <urn:b> .\n<urn:s> <urn:score> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:s> <urn:score> \"3\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        "rows": 2,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "g",
+                "n",
+                "total"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "<urn:b>",
+                  "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"5\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ],
+                [
+                  "<urn:a>",
+                  "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"5\"^^<http://www.w3.org/2001/XMLSchema#integer>"
                 ]
               ]
             }
@@ -2137,8 +2275,11 @@
         "concat-group",
         "concat-hidden-slice",
         "concat-nested-distinct",
+        "reduction-extrema",
+        "reduction-global",
         "reduction-having",
         "reduction-join-count",
+        "reduction-split-join",
         "reduction-arithmetic"
       ],
       "rejection_cases": [
@@ -2222,6 +2363,8 @@
         "seq-ieee-slice",
         "concat-hidden-slice",
         "reduction-arithmetic",
+        "reduction-global",
+        "reduction-projected-distinct",
         "reduction-ask-nested"
       ],
       "rejection_cases": [

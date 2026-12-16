@@ -216,6 +216,16 @@ pub struct Node {
 }
 
 impl Node {
+    fn dataset_pattern(&self) -> Option<&[Slot; 3]> {
+        match &self.operator {
+            Operator::Scan(pattern)
+            | Operator::Closed(crate::plan_closed::ClosedOperator::DatasetScan { pattern }) => {
+                Some(pattern)
+            }
+            _ => None,
+        }
+    }
+
     /// Direct VALUES operands retain their original public order and shape.
     pub(crate) fn concat_bindings(&self) -> Option<usize> {
         match &self.operator {
@@ -472,6 +482,33 @@ impl Plan {
     pub fn form(&self) -> ResultForm {
         self.form
     }
+
+    fn fixed_predicate(&self, id: NodeId) -> Option<&Term> {
+        let Slot::Parameter(p) = self.nodes[id as usize].dataset_pattern()?[1] else {
+            return None;
+        };
+        match &self.parameters[p as usize] {
+            Parameter::Term(term) => Some(term),
+            Parameter::Index(_) => None,
+        }
+    }
+
+    // A direct scan always binds all its variables. An inner join can
+    // duplicate a scan's key tuple but cannot introduce another one.
+    fn keys_from_one_scan(&self, id: NodeId, keys: &[Var]) -> bool {
+        use crate::plan_closed::ClosedOperator as C;
+        let node = &self.nodes[id as usize];
+        match node.operator {
+            Operator::Join(left, right) | Operator::Closed(C::Join { left, right }) => {
+                self.keys_from_one_scan(left, keys) || self.keys_from_one_scan(right, keys)
+            }
+            _ => {
+                node.dataset_pattern().is_some()
+                    && keys.iter().all(|k| node.output.variables.contains(k))
+            }
+        }
+    }
+
     /// Reserve every occurrence before a private reduction. Track the
     /// absolute row bound as well as whether it depends on the dataset.
     /// A VALUES arm contributes its public length, even in a mixed UNION.
@@ -486,6 +523,13 @@ impl Plan {
             Operator::Unit => (1, false),
             Operator::Values(ref rows) => (rows.len() as u32, false),
             Operator::Closed(C::Group { ref keys, .. }) if keys.is_empty() => (1, false),
+            Operator::Closed(C::Group {
+                input, ref keys, ..
+            }) => {
+                let single = self.keys_from_one_scan(input, keys);
+                let (members, private) = self.reserve_members(input);
+                (if single { members.min(domain) } else { members }, private)
+            }
             Operator::Project(input)
             | Operator::Distinct(input)
             | Operator::Filter(input, _)
@@ -505,7 +549,6 @@ impl Plan {
                     context: None,
                     ..
                 }
-                | C::Group { input, .. }
                 | C::PathMatch { input, .. },
             ) => self.reserve_members(input),
             Operator::Concat { groups, .. } => self.reserve_members(groups),
@@ -532,7 +575,14 @@ impl Plan {
             Operator::Join(left, right) | Operator::Closed(C::Join { left, right }) => {
                 let (a, lhs) = self.reserve_members(left);
                 let (b, rhs) = self.reserve_members(right);
-                (a.saturating_mul(b), lhs || rhs)
+                // Two scans with different fixed predicates consume
+                // disjoint subsets of the public quad budget. Their
+                // product is maximal at the most even split.
+                let rows = match (self.fixed_predicate(left), self.fixed_predicate(right)) {
+                    (Some(p), Some(q)) if p != q => (domain / 2) * domain.div_ceil(2),
+                    _ => a.saturating_mul(b),
+                };
+                (rows, lhs || rhs)
             }
             _ => (self.nodes[input as usize].output.capacity, false),
         };
@@ -554,22 +604,16 @@ impl Plan {
     }
 
     pub(crate) fn size_member_scans(&mut self) -> Result<(), crate::Error> {
-        use crate::interp_closed_group::AggregateKind as K;
         use crate::plan_closed::ClosedOperator as C;
         for i in 0..self.nodes.len() {
             let input = match &self.nodes[i].operator {
-                Operator::Ordered { input, .. } | Operator::Concat { input, .. } => *input,
-                Operator::Closed(C::Group {
-                    input,
-                    keys,
-                    aggregates,
-                }) if !keys.is_empty()
-                    || aggregates
-                        .iter()
-                        .any(|a| matches!(a.kind, K::Count | K::CountAll)) =>
-                {
-                    *input
-                }
+                // Every aggregate consumes the complete bag, including a
+                // single implicit group. A terminal DISTINCT can also lose
+                // many duplicates before the verifier sorts released keys.
+                Operator::Ordered { input, .. }
+                | Operator::Concat { input, .. }
+                | Operator::Distinct(input)
+                | Operator::Closed(C::Group { input, .. }) => *input,
                 // HAVING can discard every group except one. Check the entire
                 // grouping relation even when the answer has a tiny bucket.
                 Operator::Filter(input, _) | Operator::Closed(C::Filter { input, .. })
@@ -746,7 +790,8 @@ impl Plan {
     /// Parameter kinds, occurrence positions, the generation mode and the class of every
     /// constant an expression reads are encoded; parameter values are not, and neither are
     /// the classes of public list members or pattern constants, which the generator never
-    /// reads.
+    /// reads. When the planner uses distinct public predicates to tighten
+    /// a join, the resulting capacities and scan multipliers are encoded.
     pub fn canonical_bytes_for(&self, mode: GenerationMode) -> Vec<u8> {
         let d = &self.disclosure;
         // Preserve the exact version-six bytes for unaffected requests.

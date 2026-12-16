@@ -150,6 +150,36 @@ fn signed_string_uses_the_shared_equality_rule() {
 }
 
 #[test]
+fn signed_hidden_iris_order_the_released_predicates() {
+    let (credential, member) = vector();
+    let credentials = [credential];
+    let leaves = [member.digest().unwrap()];
+    let plan = lower("SELECT ?p { ?s ?p ?v } ORDER BY ?v LIMIT 2", BOUNDS)
+        .unwrap()
+        .with_opening_profile(OpeningProfile::EcdsaRdfc2019(BYTES));
+    let data = open(&plan, &leaves, &credentials, [3; 32]).unwrap();
+    let dataset = assemble_dataset(&data.cells, &data.issuers, [7; 32]).unwrap();
+    let mut trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+    let answer = trace
+        .release(&plan, &data.vocabulary, &SuiteEncoder)
+        .unwrap();
+    // The subject's did: IRI precedes the issuer's https://vc.example IRI,
+    // then the two rdf:type objects and the literals.
+    let predicates = ["credentialSubject", "issuer"].map(|name| {
+        let iri = NamedNode::new(format!("https://www.w3.org/2018/credentials#{name}")).unwrap();
+        vec![Some(Term::NamedNode(iri))]
+    });
+    assert_eq!(
+        answer,
+        crate::answer::Answer::Select {
+            variables: vec!["p".into()],
+            rows: predicates.into(),
+        }
+    );
+    assert_eq!(answer.encode_for_plan(&plan).unwrap(), trace.result);
+}
+
+#[test]
 fn construct_releases_the_signed_literal_and_renders_its_blank_label() {
     let (credential, member) = vector();
     let credentials = [credential];

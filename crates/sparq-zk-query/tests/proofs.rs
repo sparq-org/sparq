@@ -1684,7 +1684,10 @@ fn construct_preparation_and_request_use_the_final_projection_bucket() {
     struct Admission;
     impl NativeBackend for Admission {
         fn compile(&self, plan: &Plan, _: &Path) -> Result<(serde_json::Value, Vec<u8>), Error> {
-            assert_eq!(Layout::new(plan).rows, 6);
+            assert_eq!(
+                Layout::new(plan).rows,
+                3 * plan.result_schema().capacity as usize
+            );
             Ok((serde_json::Value::Null, plan.hash().to_vec()))
         }
         fn prove(
@@ -1704,7 +1707,7 @@ fn construct_preparation_and_request_use_the_final_projection_bucket() {
     let query = "CONSTRUCT { <urn:a> <urn:p> ?v . <urn:b> <urn:p> ?v . <urn:c> <urn:p> ?v }
                  WHERE { VALUES ?v { 1 } }";
     let bounds = Bounds {
-        rows_per_table: 32,
+        rows_per_table: 64,
         ..B
     };
     let prepare = |rows: Option<&[u32]>| {
@@ -1717,27 +1720,30 @@ fn construct_preparation_and_request_use_the_final_projection_bucket() {
             rows,
         )
     };
-    let narrow = [32, 32, 2];
-    let prepared = prepare(Some(&narrow)).unwrap();
-    let stored = authenticated_stored(&stored(&prepared, query, 9, "urn:verifier", None));
-    let request = |rows: Option<&[u32]>| {
-        Request::new_authenticated_with_envelope_profile_and_table_rows(
-            stored.clone(),
-            bounds,
-            prepared.verification_key.clone(),
-            canonical_policy(),
-            None,
-            Default::default(),
-            rows,
-        )
-    };
-    let plan = request(Some(&narrow)).unwrap().plan().unwrap();
-    assert_eq!(plan.hash(), prepared.plan.hash());
-    assert_eq!(Layout::new(&plan).rows, 6);
-    for rows in [None, Some([2, 2, 32].as_slice()), Some([32; 3].as_slice())] {
-        let expected = Error::Capacity("CONSTRUCT row-template pairs".into());
-        assert_eq!(prepare(rows).unwrap_err(), expected);
-        assert_eq!(request(rows).unwrap_err(), expected);
+    // With three template triples the 32-row projection fits the 128-pair
+    // limit. A 64-row projection exceeds it even with small input tables.
+    for (projection, pairs) in [([64, 64, 2], 6), ([2, 2, 32], 96)] {
+        let prepared = prepare(Some(&projection)).unwrap();
+        let stored = authenticated_stored(&stored(&prepared, query, 9, "urn:verifier", None));
+        let request = |rows: Option<&[u32]>| {
+            Request::new_authenticated_with_envelope_profile_and_table_rows(
+                stored.clone(),
+                bounds,
+                prepared.verification_key.clone(),
+                canonical_policy(),
+                None,
+                Default::default(),
+                rows,
+            )
+        };
+        let plan = request(Some(&projection)).unwrap().plan().unwrap();
+        assert_eq!(plan.hash(), prepared.plan.hash());
+        assert_eq!(Layout::new(&plan).rows, pairs);
+        for rows in [None, Some([2, 2, 64].as_slice()), Some([64; 3].as_slice())] {
+            let expected = Error::Capacity("CONSTRUCT row-template pairs".into());
+            assert_eq!(prepare(rows).unwrap_err(), expected);
+            assert_eq!(request(rows).unwrap_err(), expected);
+        }
     }
 }
 

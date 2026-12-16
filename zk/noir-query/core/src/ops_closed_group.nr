@@ -42,54 +42,6 @@ struct Prepared<let A: u32> {
     errors: [bool; A], extremum: [bool; A],
 }
 
-fn prepare<let A: u32, let V: u32, let G: u32>(
-    input: Table<A, V>, columns: [u32; G], errors: [bool; A], spec: Aggregate, types: NumericTypes,
-) -> Prepared<A> {
-    let mut data = Prepared { values: [unbound(); A], selected: [false; A], numbers: [(crate::expr_core::lane(crate::expr_core::zero_numeric()),false); A],
-        errors: [false; A], extremum: [false; A] };
-    for i in 0..A { for v in 0..V { if v == spec.column { data.values[i] = input.rows[i][v]; } } }
-    for i in 0..A {
-        let mut duplicate = false;
-        for j in 0..A {
-            let same = if spec.kind == 0 { same_row(input.rows[i], input.rows[j]) }
-                else { same_term(data.values[i], data.values[j]) & (errors[i] == errors[j]) };
-            duplicate = duplicate | ((j < i) & (j < input.len) & same_group(input.rows[i], input.rows[j], columns) & same);
-        }
-        data.selected[i] = (i < input.len) & (!spec.distinct | !duplicate);
-        let present = data.selected[i] & data.values[i].bound & !errors[i];
-        // Evaluating an unbound aggregate operand is an error, not SQL NULL.
-        data.errors[i] = data.selected[i] & (errors[i] | !data.values[i].bound)
-            & (spec.kind >= 2) & (spec.kind <= 5);
-        if ((spec.kind == 2) | (spec.kind == 5)) & present {
-            let numeric_type = (data.values[i].kind == 3) & ((data.values[i].key_class == 1)
-                | (data.values[i].key_class == 2) | (data.values[i].key_class == 127));
-            if numeric_type { data.numbers[i] = numeric_key(data.values[i], types); }
-            else { data.errors[i] = true; }
-        }
-        if ((spec.kind == 3) | (spec.kind == 4)) & present { check_order_cell(data.values[i]); }
-    }
-    // Compute extrema against complete groups once, before emitting any group.
-    for i in 0..A {
-        let present = data.selected[i] & data.values[i].bound & !errors[i];
-        let mut blocked = false;
-        if ((spec.kind == 3) | (spec.kind == 4)) & present {
-            for j in 0..A {
-                if data.selected[j] & data.values[j].bound & !errors[j] & same_group(input.rows[i], input.rows[j], columns) {
-                    let x=data.values[j];let y=data.values[i];
-                    let (lt,gt)=if (x.kind==3)&(y.kind==3)&(x.key_class==1)&(y.key_class==1){
-                        let a=numeric_key(x,types);let b=numeric_key(y,types);
-                        let (l,_)=crate::ops_closed_numeric::compare(a,b,1);let (g,_)=crate::ops_closed_numeric::compare(a,b,3);
-                        assert(!l.capacity & !g.capacity,"aggregate numeric capacity");(l.value,g.value)
-                    }else{let (lt,_,gt)=term_relation(x,y);(lt,gt)};
-                    blocked = blocked | if spec.kind == 3 { lt } else { gt };
-                }
-            }
-        }
-        data.extremum[i] = present & !blocked;
-    }
-    data
-}
-
 fn aggregate<Env, let A: u32>(
     members: [bool; A], data: Prepared<A>, spec: Aggregate, types: NumericTypes,
     encode: fn[Env](Field, bool) -> TermCell,
@@ -193,10 +145,54 @@ pub fn group<Env, let A: u32, let R: u32, let V: u32, let G: u32, let M: u32, le
     }
     let mut prepared = [Prepared { values: [unbound(); A], selected: [false; A], numbers: [(crate::expr_core::lane(crate::expr_core::zero_numeric()),false); A],
         errors: [false; A], extremum: [false; A] }; M];
+    // Keep the pair loops in the plan's aggregate loop. Otherwise Noir
+    // expands them in isolation before it knows the public kind and
+    // DISTINCT flag, even for COUNT(*) with no operand.
     for m in 0..M {
-        let mut errs = [false; A];
-        for j in 0..A { errs[j] = errors[j][m]; }
-        prepared[m] = prepare(input, columns, errs, specs[m], types);
+        let mut data = prepared[m];
+        let spec = specs[m];
+        for i in 0..A { for v in 0..V {
+            if v == spec.column { data.values[i] = input.rows[i][v]; }
+        } }
+        for i in 0..A {
+            let mut duplicate = false;
+            if spec.distinct {
+                for j in 0..i {
+                    let same = if spec.kind == 0 { same_row(input.rows[i], input.rows[j]) }
+                        else { same_term(data.values[i], data.values[j]) & (errors[i][m] == errors[j][m]) };
+                    duplicate = duplicate | (same_group(input.rows[i], input.rows[j], columns) & same);
+                }
+            }
+            data.selected[i] = (i < input.len) & !duplicate;
+            let present = data.selected[i] & data.values[i].bound & !errors[i][m];
+            // Evaluating an unbound aggregate operand is an error, not SQL NULL.
+            data.errors[i] = data.selected[i] & !present & (spec.kind >= 2) & (spec.kind <= 5);
+            if ((spec.kind == 2) | (spec.kind == 5)) & present {
+                let numeric_type = (data.values[i].kind == 3) & ((data.values[i].key_class == 1)
+                    | (data.values[i].key_class == 2) | (data.values[i].key_class == 127));
+                if numeric_type { data.numbers[i] = numeric_key(data.values[i], types); }
+                else { data.errors[i] = true; }
+            }
+            if ((spec.kind == 3) | (spec.kind == 4)) & present { check_order_cell(data.values[i]); }
+            data.extremum[i] = present;
+        }
+        // Exact keys share a scale and offset, including values beyond
+        // the SUM/AVG range. Compare each pair once, even if one member
+        // is already blocked, since other pairs can be unordered.
+        if (spec.kind == 3) | (spec.kind == 4) {
+            let present = data.extremum;
+            let minimum = spec.kind == 3;
+            for i in 0..A {
+                for j in 0..i {
+                    if present[i] & present[j] & same_group(input.rows[i], input.rows[j], columns) {
+                        let (lt, _, gt) = term_relation(data.values[i], data.values[j]);
+                        data.extremum[i] = data.extremum[i] & !(if minimum { gt } else { lt });
+                        data.extremum[j] = data.extremum[j] & !(if minimum { lt } else { gt });
+                    }
+                }
+            }
+        }
+        prepared[m] = data;
     }
     let mut count: u32 = 0;
     for i in 0..A + 1 {

@@ -27,6 +27,23 @@ fn run(kind: u8, out: Table<4, 2>) {
     group(input(), out, [0], [spec(kind)], [[false]; 4], types(), no_having(), encode);
 }
 
+fn signed_extrema(replace_min: bool) {
+    let low = num(0 - 9223372036854775808);
+    let high = num(9223372036854775807);
+    let decimal = dec(999999999999999999);
+    let rows = [[iri(1), decimal], [iri(2), high], [iri(3), low], [iri(4), num(0)]];
+    let minimum = if replace_min { num(0) } else { low };
+    let out = Table { len: 1, rows: [[minimum, high]] };
+    group(Table { len: 4, rows }, out, [], [spec(3), spec(4)], [[false; 2]; 4],
+        types(), no_having(), encode);
+}
+
+#[test]
+fn order_profile_global_extrema() { signed_extrema(false); }
+
+#[test(should_fail_with = "operator rows")]
+fn order_profile_global_extrema_reject_substitute() { signed_extrema(true); }
+
 #[test]
 fn count_star_honest() { run(0, output(num(3), num(1))); }
 #[test(should_fail_with = "operator length")]

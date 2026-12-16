@@ -37,12 +37,15 @@ pub(crate) const DATASET_DOMAIN: &[u8; 16] = b"NQ/SUITE/V1\0\0\0\0\0";
 pub struct SuiteEncoder;
 impl EncodeTerm for SuiteEncoder {
     fn encode(&self, term: &Term) -> Result<Cell, Error> {
-        let mut c = cell(suite::term_cell(term, 0).map_err(suite_error)?);
-        c.opening = crate::interp::Lexical::new(term);
-        Ok(c)
+        opened_term(term, 0)
     }
 }
-pub(crate) fn cell(c: suite::TermCell) -> Cell {
+fn opened_term(term: &Term, scope: u32) -> Result<Cell, Error> {
+    let mut c = cell(suite::term_cell(term, scope).map_err(suite_error)?);
+    c.opening = crate::interp::Lexical::new(term);
+    Ok(c)
+}
+fn cell(c: suite::TermCell) -> Cell {
     Cell {
         bound: c.bound,
         kind: c.kind,
@@ -282,6 +285,24 @@ pub(crate) fn check_profile(
     Ok(())
 }
 
+pub(crate) fn quad_terms(quad: &Quad) -> [Term; 3] {
+    [
+        quad.subject.clone().into(),
+        quad.predicate.clone().into(),
+        quad.object.clone(),
+    ]
+}
+
+// All suites use a default graph and keep the signed spellings for
+// private lexical reads and RDF result resolution.
+pub(crate) fn opened_row(terms: &[Term; 3], scope: u32) -> Result<[Cell; 4], Error> {
+    let mut row = [Cell::default(); 4];
+    for (i, term) in terms.iter().enumerate() {
+        row[i] = opened_term(term, scope)?;
+    }
+    Ok(row)
+}
+
 /// Suite cells of verified credential quads, shared by every suite member.
 pub(crate) fn open_cells(
     credential_quads: Vec<Quad>,
@@ -300,34 +321,18 @@ pub(crate) fn open_cells(
         if quad.graph_name != GraphName::DefaultGraph {
             return Err(Error::Unsupported("credential named graph".into()));
         }
-        let terms = [
-            Term::from(quad.subject.clone()),
-            Term::NamedNode(quad.predicate.clone()),
-            quad.object.clone(),
-        ];
+        let terms = quad_terms(&quad);
         for (position, term) in terms.iter().enumerate() {
-            let lexical = match term {
-                Term::NamedNode(n) => n.as_str(),
-                Term::BlankNode(n) => n.as_str(),
-                Term::Literal(l) => l.value(),
-                Term::Triple(_) => return Err(Error::Excluded("triple term".into())),
-            };
             let capacity = if position < 2 {
                 RESOURCE_CAPACITY
             } else {
                 LEXICAL_CAPACITY
             };
-            if lexical.len() > capacity {
+            if lexical_len(term)? > capacity {
                 return Err(Error::Capacity("opened lexical bytes".into()));
             }
         }
-        let encoded = suite::quad_cells(&quad, scope).map_err(suite_error)?;
-        let mut row = [Cell::default(); 4];
-        for (i, term) in terms.iter().enumerate() {
-            row[i] = cell(encoded[i].clone());
-            row[i].opening = crate::interp::Lexical::new(term);
-        }
-        quads.push(row);
+        quads.push(opened_row(&terms, scope)?);
     }
     Ok(CredentialCells { quads })
 }
