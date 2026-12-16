@@ -1,9 +1,9 @@
 # Exact ordering and projection rules
 
-These rules apply to the experimental, externally unaudited `algebra-bn254-v7` request profile.
+These rules apply to the experimental, externally unaudited `algebra-bn254-v8` request profile.
 They affect unsliced orders and DISTINCT as well as pages. Regenerate setup and refresh pins
 when migrating, including for in-circuit dateTime comparisons, graph paths, direct compact
-birth-date sorts, repeated path endpoints and aggregates. Existing v6 credential bytes still work.
+birth-date sorts, repeated path endpoints and aggregates. Existing v7 credential bytes still work.
 
 ## Ordering and aggregates
 
@@ -13,8 +13,11 @@ OFFSET boundary. The plan reports `quantity slice`. An explicit ORDER BY
 sets the primary ranks. The signed key chooses among equal ranks even
 for DESC. Filters, DISTINCT and ordered release use the same tie rule. With no
 ORDER BY all rows share a rank at the cut.
-A direct SAMPLE of the same scanned quantity uses the first active key in each group,
-including when a filter removes rows. An empty group has no sample.
+For a request reading private data, the holder draws a random eligible occurrence
+for SAMPLE. The proof checks membership and requires a choice when one exists.
+It certifies neither randomness nor the rank of the member. An empty group
+has no sample. Repeated draws can reveal additional members or frequencies.
+A closed public SAMPLE uses the least term identity.
 
 To reproduce the window in the plain engine, use
 `sparq-core/compact-index`. Sort the
@@ -36,17 +39,33 @@ Inner ranks can determine a cut. Only outer ORDER BY controls release order.
 
 `COUNT(*)` preserves pattern occurrences. `COUNT(DISTINCT *)` compares the visible
 bindings and ignores internal pattern witnesses. SUM and AVG skip unbound inputs.
-An expression error from an active group member makes the aggregate unbound,
-even with DISTINCT. IF evaluates only the selected branch for this purpose.
-The engine treats a COALESCE with no successful operand as unbound.
-Other SAMPLE operands use the least term identity. GROUP_CONCAT sorts by identity
+An exhausted COALESCE is an expression error. IF uses the selected branch.
+For SUM or AVG an active error makes the aggregate unbound even with DISTINCT,
+except that AVG returns integer zero when COUNT is zero. DISTINCT uses RDF
+term identity across stored and computed values. GROUP_CONCAT sorts by identity
 before joining. MIN and MAX break equal-value ties by identity. Use ground
 operands for SAMPLE, MIN and MAX. These choices can differ from engine input order.
+
+## Numeric expressions
+
+For overflow of signed 64-bit arithmetic, convert both operands to binary64
+before the operation and round the result to nearest with ties to even.
+Negating the minimum signed integer and applying ABS to it also produce doubles.
+The supported promotion range contains only finite, integral results.
+A subsequent addition, subtraction or comparison requires an integral peer
+of magnitude at most `2^53`. Permit up to 31 further additions or subtractions.
+Admission refuses multiplication, division, SUM, AVG, MIN or MAX of a possibly
+promoted value. Decimal precision and scaled magnitude limits still apply.
+Casting to integer truncates toward zero. A result outside signed 64-bit
+range is an expression error, which COALESCE can recover from.
 
 ## Final projections
 
 For a wide SELECT over a single required default-graph triple pattern,
 project one expression of its bound variable. Filters may precede the projection.
+The byte preview includes actual JSON framing and worst-case escaping for this
+column. Fixed affixes or language tags can vary within the same setup layout.
+The statement binds each request and its exact output.
 The plain `https://schema.org/name` object accepts up to 128 UTF-8 bytes.
 
 - STR, xsd:string and STRDT to xsd:string preserve that plain literal.

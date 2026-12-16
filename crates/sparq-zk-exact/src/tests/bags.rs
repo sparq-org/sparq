@@ -58,6 +58,7 @@ fn repack(p: &Relation, select: Select) -> Relation {
     let program = p.statement.shape.program.as_ref().unwrap();
     let mut release = program.release(Some(select)).unwrap();
     release.positions.clone_from(&p.statement.release.positions);
+    release.samples.clone_from(&p.statement.release.samples);
     release.labels.clone_from(&p.statement.release.labels);
     changed.statement.release = release;
     changed

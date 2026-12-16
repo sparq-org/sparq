@@ -17,6 +17,7 @@ mod bounds;
 mod eval;
 mod graph;
 mod projection;
+mod promotion;
 mod public;
 mod resources;
 pub use graph::Construct;
@@ -69,7 +70,6 @@ enum Test {
 struct Aggregate {
     out: Var,
     name: F,
-    sample_page: Option<usize>,
     solution: Scope,
     arg: Option<Expr>,
     distinct: bool,
@@ -134,6 +134,7 @@ struct Node {
 #[derive(Debug, Clone)]
 pub(crate) struct Program {
     pub profile: u64,
+    private: bool,
     root: Node,
     params: Vec<Term>,
     pub names: Option<Vec<String>>,
@@ -156,7 +157,9 @@ impl PartialEq for Program {
             && self.root == b.root
             && self.ordered == b.ordered
             && self.public_order == b.public_order
-            && self.projection == b.projection
+            && self.private == b.private
+            && self.projection.as_ref().map(std::mem::discriminant)
+                == b.projection.as_ref().map(std::mem::discriminant)
             && self.output == b.output
             && self.limit == b.limit
             && self.label_capacity == b.label_capacity
@@ -833,18 +836,20 @@ impl Compiler<'_> {
     fn aggregate_cost(
         &mut self,
         name: &F,
-        sample_page: Option<usize>,
+        public_source: bool,
         rows: usize,
         groups: usize,
         distinct: bool,
     ) -> Result<()> {
         let candidates = rows * groups;
         let work = match name {
-            F::Sample => {
-                let words = sample_page.map_or(1, |_| table::QUANTITY_WORDS);
-                self.report.comparisons(candidates, words * 250)?;
-                words + 1
+            // Closed expressions may still compare public term keys.
+            // A private draw checks eligibility and selects a complete cell.
+            F::Sample if public_source => {
+                self.report.comparisons(candidates, 250)?;
+                8
             }
+            F::Sample => 8,
             F::Min | F::Max => {
                 self.report.comparisons(candidates, 2 * 250)?;
                 32
@@ -1182,6 +1187,7 @@ impl Compiler<'_> {
                 };
                 let mut aggs = vec![];
                 let bound = group_rows(&keys, a.bound);
+                self.report.comparisons(a.bound * bound, 2 * keys.len())?;
                 self.charge(a.bound * bound)?;
                 for (v, agg) in aggregates {
                     let out = self.var(v);
@@ -1217,15 +1223,6 @@ impl Compiler<'_> {
                         _ => return Err(NO),
                     };
                     self.ordered_comparison |= matches!(name, F::Min | F::Max);
-                    // Use the authenticated object order for direct quantity
-                    // samples, even alongside other aggregates in the group.
-                    let sample_page = match (&name, &arg) {
-                        (F::Sample, Some(Expr::Term(Atom::Var(v)))) => {
-                            a.quantity_column(*v, self.profile)
-                        }
-                        _ => None,
-                    };
-                    self.aggregate_cost(&name, sample_page, a.bound, bound, distinct)?;
                     // Retain pattern witnesses for matching. COUNT(DISTINCT *)
                     // compares only the visible solution mapping.
                     let solution = if distinct && arg.is_none() {
@@ -1233,10 +1230,14 @@ impl Compiler<'_> {
                     } else {
                         Scope::new()
                     };
+                    if distinct {
+                        let width = if arg.is_some() { 1 } else { solution.len() };
+                        self.pair_cost(a.bound, width + keys.len())?;
+                    }
+                    self.aggregate_cost(&name, a.reads.is_empty(), a.bound, bound, distinct)?;
                     aggs.push(Aggregate {
                         out,
                         solution,
-                        sample_page,
                         name,
                         arg,
                         distinct,
@@ -1564,6 +1565,7 @@ impl Program {
         }
         let mut program = Self {
             profile,
+            private: !public,
             public_order,
             projection,
             label_capacity: 5,
@@ -1629,8 +1631,14 @@ fn nullable(path: &Path) -> bool {
 }
 
 impl Compiler<'_> {
+    // Each field equality in Row::same allocates two witness variables.
+    fn pair_cost(&mut self, rows: usize, width: usize) -> Result<()> {
+        self.report
+            .comparisons(rows * rows.saturating_sub(1) / 2, 2 * width)
+    }
     fn distinct(&mut self, c: &Context, a: Node) -> Result<Node> {
         let (schema, bound) = (a.schema.clone(), a.bound);
+        self.pair_cost(bound, schema.len())?;
         self.charge(bound * bound * schema.len().max(1) / 2)?;
         self.build(
             c,

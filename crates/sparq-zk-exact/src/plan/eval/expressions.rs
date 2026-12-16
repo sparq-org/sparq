@@ -5,6 +5,7 @@ use crate::plan::{Expr, Function};
 use ark_ff::{BigInteger, PrimeField};
 use order::small_lt;
 use oxrdf::{Literal, Term};
+mod integral;
 pub(super) mod text;
 
 fn fixed(t: Term) -> Cell {
@@ -99,16 +100,19 @@ fn math(op: char, x: Cell, y: Cell, live: &Bit) -> Result<Cell> {
             (na ^ nb).select(&(constant(0) - &q), &q)?
         }
     };
-    let decimal = x.is(DEC)? | y.is(DEC)? | Bit::constant(op == '/');
-    let integral = !&decimal & (x.is(DEC_ZERO)? | y.is(DEC_ZERO)?);
-    Cell::choose(&ok, &Cell::number(v, decimal, integral)?, &Cell::empty())
+    let result = if op == '/' {
+        Cell::number(v, Bit::TRUE, Bit::FALSE)?
+    } else {
+        integral::binary(op, &x, &y, v, &(&ok & live))?
+    };
+    Cell::choose(&ok, &result, &Cell::empty())
 }
 fn unary(f: &Function, x: &Cell, live: &Bit) -> Result<Cell> {
     let ok = x.numeric()?;
     let (m, neg) = magnitude(&(&ok & live).select(&x.value, &constant(0))?)?;
-    let decimal = x.is(DEC)?;
-    let result = if matches!(f, Function::Abs) {
-        Cell::number(m, decimal, x.is(DEC_ZERO)?)?
+    let abs = matches!(f, Function::Abs);
+    let value = if abs {
+        m
     } else {
         let scale = Wire::Constant(Fr::from(SCALE));
         let (q, r) = divmod(&m, &scale)?;
@@ -121,12 +125,9 @@ fn unary(f: &Function, x: &Cell, live: &Bit) -> Result<Cell> {
             }
         };
         let n = (q + Wire::from(more)) * scale;
-        Cell::number(
-            neg.select(&(constant(0) - &n), &n)?,
-            Bit::FALSE,
-            decimal | x.is(DEC_ZERO)?,
-        )?
+        neg.select(&(constant(0) - &n), &n)?
     };
+    let result = integral::unary(x, &(&ok & live), value, abs)?;
     Cell::choose(&ok, &result, &Cell::empty())
 }
 
@@ -184,9 +185,8 @@ fn temporal(f: &Function, x: &Cell, live: &Bit) -> Result<Cell> {
     Cell::choose(&ok, &result, &Cell::empty())
 }
 impl Database {
-    // Only SUM and AVG observe the difference between an unbound
-    // variable and an expression error. As in eval_expr, COALESCE with
-    // no successful operand is unbound, and IF returns its chosen arm.
+    // A missing variable is skipped. An exhausted COALESCE raises an
+    // error. IF retains only the status of the branch it selected.
     pub(super) fn aggregate_operand(
         &self,
         e: &Expr,
@@ -208,7 +208,7 @@ impl Database {
         }
         let cell = self.expr(e, row, graph)?;
         let error = match e {
-            Expr::Term(_) | Expr::Coalesce(_) => Bit::FALSE,
+            Expr::Term(_) => Bit::FALSE,
             _ => !cell.bound()?,
         };
         Ok((cell, error))
@@ -252,7 +252,8 @@ impl Database {
                         let (q, _) = divmod(&m, &Wire::Constant(Fr::from(SCALE)))?;
                         let signed = neg.select(&(constant(0) - &q), &q)?;
                         let v = x.is(BOOL)?.select(&x.value, &signed)?;
-                        return Cell::choose(&ok, &integer(v)?, &Cell::empty());
+                        let fits = integral::Integral::new(v.clone())?.fits()?;
+                        return Cell::choose(&(ok & fits), &integer(v)?, &Cell::empty());
                     }
                     IsIri => x.is(IRI)?,
                     IsBlank => x.is(BLANK)?,

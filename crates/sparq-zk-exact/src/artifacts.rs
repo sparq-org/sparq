@@ -18,7 +18,7 @@ use ark_relations::gr1cs::{
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest as _, Sha256};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use zeroize::Zeroizing;
 
 pub(crate) const MAX_ARTIFACT: usize = 128 * 1024 * 1024;
@@ -154,9 +154,19 @@ struct Artifact {
 /// Generated locally. Only the public artifact has a wire encoding.
 pub struct Setup(Artifact, Shape);
 
+// Per validated artifact. Only public inputs and the result of local
+// compilation are reusable. A request digest supplied by the caller alone
+// cannot identify an admitted plan.
+struct Validated {
+    request: Request,
+    matrix: Digest,
+    plan: Arc<crate::Plan>,
+}
+
 /// Checked holder material cannot be used as a verifier's trust anchor.
 #[derive(Clone)]
 pub struct Approved {
+    last: Arc<Mutex<Option<Validated>>>,
     pub(crate) template: Arc<Template>,
     pub(crate) matrix_digest: Digest,
     pub(crate) pk: Arc<ProvingKey<Bn254>>,
@@ -164,6 +174,30 @@ pub struct Approved {
 }
 
 impl Approved {
+    pub(crate) fn validated(&self, req: &Request) -> crate::Result<Arc<crate::Plan>> {
+        {
+            let last = self.last.lock().map_err(|_| Error::Refused)?;
+            if let Some(entry) = last.as_ref() {
+                if entry.request == *req && entry.matrix == self.matrix_digest {
+                    return Ok(entry.plan.clone());
+                }
+            }
+        }
+        let plan = Arc::new(req.admit_for(&self.verifier).map_err(|_| Error::Refused)?);
+        // Shape equality permits different parameters. Every miss still
+        // requires independent compilation before touching the wallet.
+        let matrix = local(req.shape_for(&plan)).digest();
+        if matrix != self.matrix_digest {
+            return Err(Error::Refused);
+        }
+        *self.last.lock().map_err(|_| Error::Refused)? = Some(Validated {
+            request: req.clone(),
+            matrix,
+            plan: plan.clone(),
+        });
+        Ok(plan)
+    }
+
     /// Number of constraints in the independently compiled matrix.
     pub fn constraints(&self) -> usize {
         self.template.matrices[0].len()
@@ -213,6 +247,7 @@ impl HolderCache {
         let template = local(shape.clone());
         artifact.validate_queries(&template)?;
         let approved = Approved {
+            last: Arc::default(),
             matrix_digest: template.digest(),
             template,
             verifier: VerifierKey::new(&artifact, shape)?,

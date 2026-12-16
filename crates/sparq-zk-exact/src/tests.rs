@@ -139,6 +139,24 @@ fn e2e() {
         ),
         Err(Error::Refused)
     ));
+    // Reuse the checked plan only for the complete public request.
+    let plan = approved.validated(&req).unwrap();
+    let hit = cache.prefetch(pin, &bytes).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&plan, &hit.validated(&req).unwrap()));
+    assert!(wrong_template.validated(&req).is_err());
+    let mut changed = req.clone();
+    changed.query.push_str(" # same digest and shape");
+    let other = approved.validated(&changed).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&plan, &other));
+    changed.challenge[0] ^= 1;
+    let fresh = hit.validated(&changed).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&fresh, &other));
+    changed.max_bytes = 0;
+    assert!(hit.validated(&changed).is_err());
+    assert!(!std::sync::Arc::ptr_eq(
+        &plan,
+        &approved.validated(&req).unwrap()
+    ));
     let mut unpinned = req.clone();
     unpinned.verification_key = [0; 32];
     assert!(matches!(
@@ -275,7 +293,82 @@ fn e2e() {
     assert!(!prove(&req, &c).unwrap().answer);
     req.issuers[0] = issuer(3);
     assert!(matches!(prove(&req, &c), Err(Error::Refused)));
+    incoming(&verifier, &bytes, &c);
     draft(&approved, &verifier, &c);
+}
+
+fn incoming(v: &VerifierKey, artifact: &[u8], c: &Imported) {
+    use service::{Incoming, IssuerSource, ReleaseSlot, StoredRequest};
+    struct Once(std::cell::Cell<bool>);
+    impl service::AcceptOnce for Once {
+        fn accept_once(&self, _: Digest, _: u64, _: u64) -> Result<()> {
+            assert!(!self.0.replace(true));
+            Ok(())
+        }
+    }
+    let req = request(v.digest());
+    let stored = StoredRequest::create(req.clone(), v, [23; 32]).unwrap();
+    for case in [
+        "late", "fetch", "artifact", "pin", "request", "decline", "ok",
+    ] {
+        let clock = Clock::new(if case == "late" { 66 } else { 2 });
+        let called = std::cell::Cell::new(false);
+        let slot = ReleaseSlot {
+            at: 66,
+            clock: &clock,
+            consent: &|_, e| {
+                assert!(e.answer);
+                assert!(called.get());
+                assert_eq!(clock.0.get(), 4);
+                case != "decline"
+            },
+        };
+        let incoming = Incoming {
+            request: if case == "request" {
+                b"{}"
+            } else {
+                stored.bytes()
+            },
+            origin: &req.domain,
+            pin: if case == "pin" { [0; 32] } else { v.digest() },
+            issuers: IssuerSource::Resolved(req.issuers.clone()),
+        };
+        let result = slot.receive(
+            incoming,
+            || {
+                assert_eq!(clock.0.replace(4), 2);
+                match case {
+                    "fetch" => Err(Error::Store),
+                    "artifact" => Ok(artifact[..8].to_vec()),
+                    _ => Ok(artifact.to_vec()),
+                }
+            },
+            std::slice::from_ref(c),
+            &Inputs::default(),
+            |_| {
+                assert_eq!(clock.0.get(), 4);
+                called.set(true);
+                Some(vec![0])
+            },
+        );
+        assert_eq!(clock.0.get(), 66);
+        assert_eq!(called.get(), matches!(case, "ok" | "decline"));
+        if case == "ok" {
+            assert!(
+                stored
+                    .verify(
+                        v,
+                        &result.unwrap(),
+                        &req.domain,
+                        &Once(std::cell::Cell::new(false))
+                    )
+                    .unwrap()
+                    .answer
+            );
+        } else {
+            assert_eq!(result.unwrap_err(), Error::Refused);
+        }
+    }
 }
 
 fn draft(approved: &Approved, v: &VerifierKey, c: &Imported) {

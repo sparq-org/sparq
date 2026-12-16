@@ -259,10 +259,17 @@ commitment to the requester. Reuse of that commitment is linkable.
 
 Generate `Setup::generate_for(&request)?`, retain its owner key and validate
 the full artifact as above. Call `StoredRequest::create(request, &owner, session)?`.
-Read with `StoredRequest::read_pinned(bytes, list_bytes, &approved)?` or
+For an incoming artifact use `slot.receive(incoming, fetch, &wallet.columns, &inputs, select)`.
+Build `service::Incoming { request: bytes, origin, pin: owner.digest(), issuers }`
+with `service::IssuerSource::Resolved(issuers)` or `service::IssuerSource::Pinned(list_bytes)`.
+The local `fetch` closure returns `Result<Vec<u8>>`. This path fetches and validates
+from scratch within the release interval, including on repeat requests.
+For previously approved local keys use `StoredRequest::read_pinned(bytes, list_bytes, &approved)?` or
 `StoredRequest::read(bytes, issuers, &approved)?`. Call
 `present_many(&approved, origin, &wallet.columns, &inputs, slot, select)`
 with local `Inputs { keys, snapshots, agreement, allow_linkable: false }`.
+Each approval retains at most the last complete public request, validated plan
+and matrix digest. Every proof still checks the private assignment and verifies locally.
 Selection returns `Some(vec![0, 1])` for two entries or `None` to decline.
 Before fetching the artifact choose `at`, an absolute UTC second inside
 the window. Allow time for cold validation, proof creation, approval and delivery.
@@ -306,11 +313,11 @@ the matrix size. Linkable proof bytes include all digest and signature pairs.
 
 ### General exact queries
 
-For experimental, externally unaudited `algebra-bn254-v7`, regenerate setup,
+For experimental, externally unaudited `algebra-bn254-v8`, regenerate setup,
 refresh verifier pins and recreate requests, including unsliced and DISTINCT
 orders. Both endpoints must agree on the profile before selection. The
 [signed tables](../merkle-credentials/SKILL.md#signed-tables) are unchanged
-from v6.
+from v7.
 `Setup::generate()` still selects the age and issuer template.
 Use `Setup::generate_for(&request)?` for general queries and set the maximum
 credential count, check flags and `max_results` before setup. The public
@@ -419,8 +426,8 @@ For mixed-zone dateTimes, relational comparison is indeterminate within
 fourteen hours inclusive. Ordering uses the instant, then timezone presence.
 
 For direct `NUMERIC4` quantity projections, the signed object key breaks
-ties across full orders, DISTINCT and windows. Direct quantity SAMPLE
-uses the same key. Other ordered cuts and releases use projected term
+ties across full orders, DISTINCT and windows. For private SAMPLE the holder
+draws a member and proves eligibility. Other ordered cuts and releases use projected term
 identities. For reproducible membership use unique ORDER BY keys.
 See [ordering, aggregates and wide string projections](references/exact-order.md)
 for the compact index configuration, aggregate rules and output limits.
@@ -444,12 +451,11 @@ this path. The following limits apply to expressions on private data.
   Unary plus preserves numeric spelling. Cast bounded numbers and booleans
   with xsd:integer or xsd:boolean. Admission checks worst-case magnitudes
   and scales, including sums, products and divisors. Division by zero
-  produces an expression error. Integer results and the integer operands
-  of addition, subtraction and multiplication must fit signed 64-bit
-  bounds to avoid promotion to double. All wide profiles admit larger
-  integers at issuance. This rules out private integer arithmetic, SUM,
-  AVG, ABS, rounding and integer casts on unrestricted wide scan columns.
-  An empty SUM or AVG contributes integer zero even for decimal arguments.
+  produces an expression error, as does casting outside signed 64-bit range.
+  Overflow in bounded integer addition, subtraction, multiplication, negation
+  and ABS promotes to integral binary64. Larger integer spellings use scale-zero
+  decimals. See [composition limits](references/exact-order.md#numeric-expressions).
+  AVG with zero counted operands and empty SUM give integer zero.
   A bare ABS order key uses only magnitude. xsd:boolean accepts the full
   numeric payment range and tests for a nonzero value.
 - Use YEAR, MONTH, DAY, HOURS, MINUTES, SECONDS, TZ and TIMEZONE on positive

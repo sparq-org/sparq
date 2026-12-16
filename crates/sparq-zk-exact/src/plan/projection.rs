@@ -130,6 +130,16 @@ impl Projection {
         }
     }
 
+    // Frame exactly one maximal cell with the ordinary answer serializer.
+    // IRIs and percent escapes contain no JSON metacharacters. For raw
+    // literal bytes use a control character with a six-byte JSON escape.
+    pub(super) fn largest_cell(&self) -> Result<Term> {
+        if matches!(self, Self::IriText | Self::Escaped) {
+            return Ok(Literal::new_simple_literal("A".repeat(self.bytes())).into());
+        }
+        self.apply(&Literal::new_simple_literal("\0".repeat(WIDE_TEXT_BYTES)).into())
+    }
+
     pub(super) fn apply(&self, source: &Term) -> Result<Term> {
         let simple = |s: &str| Literal::new_simple_literal(s).into();
         if let (Self::IriText, Term::NamedNode(iri)) = (self, source) {

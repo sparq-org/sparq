@@ -412,6 +412,9 @@ checks the numeric range and type restrictions on opened predicate pages.
 The issuer still attests the RDF spellings behind hashed terms, the
 correspondence between identifiers and values, and completeness of all
 projections. Rebuild them from the document when importing a credential.
+The issuer must enforce UTF-8 byte limits in every triple position and the
+timestamp profile before signing. For the wide schemas run the shared
+boundary fixtures with `cargo test -p sparq-zk-exact wide_issuers_and_importers`.
 
 Two further issuer schemas retain the wide table and lexical capacities.
 Pass the chosen schema word to `issue_for` and require that exact word

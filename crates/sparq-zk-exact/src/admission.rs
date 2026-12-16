@@ -38,7 +38,7 @@ pub struct Issuer {
 
 /// Canonical UTF-8 JSON array of `[suite, issuer, method, Multikey]` tuples.
 /// Content is preloaded locally and carried verbatim in a presentation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrustList {
     pub url: String,
     pub digest: Digest,
@@ -118,13 +118,13 @@ fn validate_keys(keys: &[Issuer]) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatusPolicy {
     pub accepted: Vec<Digest>,
     pub allow_missing: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Checks {
     /// Unix milliseconds. Independent of the service's seconds-based replay window.
     pub validity_time: Option<i64>,
@@ -142,7 +142,7 @@ impl Checks {
 }
 
 /// Inputs from a stored carrier. The digest must be recomputed by that carrier.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub digest: Digest,
     pub domain: String,

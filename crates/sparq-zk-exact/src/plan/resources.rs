@@ -40,7 +40,7 @@ pub struct ResourceReport {
     /// Serialized setup size for a checked request, including the source.
     /// Zero means unmeasured in a plan preview or after an earlier failure.
     pub setup_bytes: usize,
-    /// Comparison key bits across orders and cuts, including repetitions.
+    /// Comparison key bits and equality variables, including repetitions.
     /// The early guard charges 160 bytes per bit, independently of setup sizing.
     pub comparison_bits: usize,
     pub first_failure: Option<String>,
@@ -132,7 +132,7 @@ impl ResourceReport {
         // literals have a bounded language tag or a known datatype. The
         // only longer literal is a canonical ASCII holder key. Legal IRIs
         // contain neither JSON escapes nor control characters.
-        let mut term = 1152.max(
+        let term = 1152.max(
             p.params
                 .iter()
                 .map(|v| 128 + 6 * v.to_string().len())
@@ -147,7 +147,12 @@ impl ResourceReport {
                 lexical_bytes,
                 iri_bytes: 0,
             });
-            term = term.max(128 + 6 * lexical_bytes + columns::WIDE_TEXT_BYTES);
+            let mut select = p.blank().select.expect("single projected column");
+            let head = select.json().to_string().len();
+            select.rows.push(vec![Some(projection.largest_cell()?)]);
+            let row = select.json().to_string().len() - head;
+            self.encoded_bytes = head + row * self.result_rows + self.result_rows.saturating_sub(1);
+            return Ok(());
         }
         if let Some(names) = &p.names {
             let head = p.blank().select.unwrap().json().to_string().len();

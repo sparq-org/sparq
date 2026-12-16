@@ -257,10 +257,96 @@ fn endpoint_proof_binds_projected_answer_and_query() {
             assert!(owner.verify(&r, &wrong).is_err());
         }
         let mut changed = r.clone();
+        changed.query.push_str(" # same layout");
+        assert_eq!(changed.shape().unwrap(), r.shape().unwrap());
+        assert!(owner.verify(&changed, &ev).is_err());
         changed.query = changed.query.replace("ENCODE_FOR_URI", "STR");
         assert!(owner.verify(&changed, &ev).is_err());
         let mut broken = ev.clone();
         broken.proof[0] ^= 1;
         assert!(owner.verify(&r, &broken).is_err());
     }
+}
+
+#[test]
+fn computed_text_budget_and_order_use_the_escaped_image() {
+    let mut r = projected("ENCODE_FOR_URI(?x)");
+    r.max_credentials = 4;
+    r.max_bytes = 32 * 1024;
+    let report = r.explain();
+    assert_eq!(report.first_failure, None);
+    assert_eq!(report.result_rows, 64);
+    let full = Select {
+        variables: vec!["out".into()],
+        rows: vec![vec![literal(&"%00".repeat(128))]; 64],
+    };
+    assert_eq!(
+        report.encoded_bytes,
+        full.json().to_string().len() + crate::service::envelope_bytes(&r) - 27
+    );
+    r.max_bytes = report.encoded_bytes as u32;
+    assert_eq!(r.explain().first_failure, None);
+    r.max_bytes -= 1;
+    let under = r.explain();
+    assert!(under
+        .first_failure
+        .unwrap()
+        .starts_with("presentation bytes"));
+    assert_eq!(under.setup_bytes, 0);
+    let doc = issue("A", "<urn:a> <https://schema.org/name> \"é\" .\n<urn:b> <https://schema.org/name> \"A\" .\n<urn:c> <https://schema.org/name> \"é\" .\n", columns::WIDE_SCHEMA);
+    let mut r = projected("ENCODE_FOR_URI(?x)");
+    r.query.push_str(" ORDER BY ?out");
+    let p = evaluate(&r, &[&Imported::import(&doc).unwrap()]);
+    compare(
+        &r,
+        &sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap(),
+        &p,
+    );
+    let mut result = p.statement.release.select.clone().unwrap();
+    assert_eq!(
+        result.rows,
+        ["%C3%A9", "%C3%A9", "A", "A"].map(|s| vec![literal(s)])
+    );
+    assert!(valid(&local(r.shape().unwrap()), p.clone()));
+    result.rows.swap(0, 2);
+    assert!(p
+        .statement
+        .shape
+        .program
+        .as_ref()
+        .unwrap()
+        .release(Some(result))
+        .is_err());
+}
+
+#[test]
+fn fixed_text_is_bound_per_request_while_reusing_setup() {
+    let a = projected("STRLANG(?x,'fr')");
+    let b = projected("STRLANG(?x,'en-us')");
+    assert_eq!(a.shape().unwrap(), b.shape().unwrap());
+    let mut r = projected("CONCAT('x',?x)");
+    assert_ne!(a.shape().unwrap(), r.shape().unwrap());
+    let setup = Setup::generate_for(&r).unwrap();
+    let owner = setup.verifier().unwrap();
+    r.verification_key = owner.digest();
+    let approved = HolderCache::default()
+        .prefetch(owner.digest(), &setup.encode())
+        .unwrap();
+    let doc = issue("a", "", columns::WIDE_SCHEMA);
+    let wallet = [Imported::import(&doc).unwrap()];
+    let first = approved
+        .prove(&r, &r.domain, &wallet, |_| Some(0), |_, _| true)
+        .unwrap();
+    owner.verify(&r, &first).unwrap();
+    assert_eq!(first.select.as_ref().unwrap().rows, [vec![literal("xa")]]);
+    r.query = r.query.replace("'x'", "'y'");
+    assert!(owner.verify(&r, &first).is_err());
+    let second = approved
+        .prove(&r, &r.domain, &wallet, |_| Some(0), |_, _| true)
+        .unwrap();
+    owner.verify(&r, &second).unwrap();
+    assert_eq!(second.select.as_ref().unwrap().rows, [vec![literal("ya")]]);
+    let mut forged = first;
+    forged.select = second.select;
+    assert!(owner.verify(&r, &forged).is_err());
 }

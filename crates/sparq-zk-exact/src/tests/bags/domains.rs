@@ -271,7 +271,6 @@ fn changing_hidden_subjects_preserves_canonical_choices() {
     for query in [
         "SELECT ?v { ?s :category ?v } ORDER BY (1) LIMIT 1",
         "SELECT ?v { ?s :category ?v } LIMIT 1",
-        "SELECT (SAMPLE(?v) AS ?v1) { ?s :category ?v }",
         "CONSTRUCT { <urn:out> :copy ?v } WHERE { ?s :category ?v } LIMIT 1",
     ] {
         let r = req(query, 1);
@@ -1006,12 +1005,7 @@ fn public_promotion_widths_and_setup_budget() {
         "ASK {{ ?s :p ?v FILTER(DATATYPE(?v+1)=<{XSD}integer>) }}"
     ));
     for r in [&sum, &abs, &ty] {
-        assert!(r
-            .explain()
-            .first_failure
-            .unwrap()
-            .contains("integer magnitude"));
-        assert!(r.admit(r.verification_key).is_err());
+        assert_eq!(r.explain().first_failure, None);
     }
     for (n, col) in [(i64::MIN, 1), (i64::MAX, 0)] {
         let data = licence(1, &[], false).document
@@ -1031,6 +1025,10 @@ fn public_promotion_widths_and_setup_budget() {
             matches!(&expected.rows[0][col],Some(Term::Literal(l)) if l.datatype()==oxrdf::vocab::xsd::DOUBLE)
         );
         assert_eq!(sparq_engine::ask(&graph, &ty.query).unwrap(), n == i64::MIN);
+        for r in [&sum, &abs, &ty] {
+            let p = check_result(r, &doc);
+            constrained(r, &p);
+        }
         let r = wide("SELECT ?v { ?s :p ?v } ORDER BY ABS(?v)");
         check_result(&r, &doc);
     }
@@ -1209,12 +1207,7 @@ fn empty_aggregates_retain_the_integer_zero_case() {
     let docs = [payments(1, 0), payments(1, 1)];
     for agg in ["AVG(?v)", "SUM(1.0)"] {
         let r = req(&format!("SELECT (DATATYPE(({agg} + 9223372036854775807) + 1) AS ?t) WHERE {{ ?s :amount ?v }}"), 1);
-        let reason = r.explain().first_failure.unwrap();
-        assert!(
-            reason.contains("integer magnitude 9223372036854775808 > 9223372036854775807"),
-            "{agg} {reason}"
-        );
-        assert!(r.admit(r.verification_key).is_err());
+        assert_eq!(r.explain().first_failure, None);
         let safe = req(
             &format!("SELECT (DATATYPE({agg} + 1) AS ?t) WHERE {{ ?s :amount ?v }}"),
             1,
@@ -1228,6 +1221,8 @@ fn empty_aggregates_retain_the_integer_zero_case() {
                 sparq_engine::query(&graph, &r.query).unwrap().rows,
                 [vec![Some(dt.into_owned().into())]]
             );
+            let promoted = check_result(&r, doc);
+            constrained(&r, &promoted);
             let p = check_result(&safe, doc);
             constrained(&safe, &p);
         }
@@ -1271,12 +1266,8 @@ fn integer_endpoints_and_safe_boolean_cast() {
         assert_eq!(p.statement.answer, truth);
         constrained(&r, &p);
         r.query=format!("{PREFIX}ASK {{ <urn:s> :p+ ?v FILTER(DATATYPE(ABS(<{XSD}integer>(?v))) = <{XSD}integer>) }}");
-        assert!(r
-            .explain()
-            .first_failure
-            .unwrap()
-            .contains("integer magnitude"));
-        assert!(r.admit(r.verification_key).is_err());
+        let cast = check_result(&r, &doc);
+        constrained(&r, &cast);
         let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
         assert_eq!(
             sparq_engine::ask(&graph, &r.query).unwrap(),
@@ -1303,7 +1294,8 @@ fn comparison_cost_covers_nested_execution_and_key_words() {
     assert_eq!(r.comparison_bits, 28 * columns::table::IRI_WORDS * 247);
     let r = n("CONSTRUCT { ?s :amount ?v } WHERE { ?s :amount ?v } LIMIT 1");
     assert_eq!(r.first_failure, None);
-    assert_eq!(r.comparison_bits, 8 * 3 * 250);
+    // After the cut, graph DISTINCT compares all three RDF positions.
+    assert_eq!(r.comparison_bits, 8 * 3 * 250 + 28 * 3 * 2);
     let r = n("SELECT ?v { GRAPH ?g { SELECT ?v { ?s :amount ?v } ORDER BY ?v LIMIT 1 } }");
     assert_eq!(r.first_failure, None);
     assert_eq!(r.comparison_bits, 5 * (6 * 247 + 4 * 251));
@@ -1324,10 +1316,15 @@ fn aggregates_charge_each_masked_comparison_before_setup() {
         let r = preview(&format!("{agg}(?v)"), join);
         assert_eq!(
             r.comparison_bits,
-            128 * 128 * if agg == "SAMPLE" { 250 } else { 500 }
+            128 * 128 * if agg == "SAMPLE" { 2 } else { 502 }
         );
         assert_eq!(r.setup_bytes, 0);
-        assert!(r.first_failure.unwrap().starts_with("comparison key bytes"));
+        let reason = if agg == "SAMPLE" {
+            "work"
+        } else {
+            "comparison key bytes"
+        };
+        assert!(r.first_failure.unwrap().starts_with(reason));
     }
     let r = preview(
         "GROUP_CONCAT(?v; separator='')",
@@ -1338,7 +1335,7 @@ fn aggregates_charge_each_masked_comparison_before_setup() {
     assert_eq!(r.setup_bytes, 0);
     let r = preview("SAMPLE(?v)", "?g :amount ?v");
     assert_eq!(r.first_failure, None);
-    assert_eq!(r.comparison_bits, 8 * 8 * 250 + 8 * 251);
+    assert_eq!(r.comparison_bits, 8 * 8 * 2 + 8 * 251);
 }
 
 #[test]
@@ -1353,7 +1350,7 @@ fn construct_cuts_charge_the_final_template_once() {
     };
     let body="?s :amount ?v . VALUES (?a ?b ?c ?d ?e) { (1 1 1 1 1) (2 2 2 2 2) (3 3 3 3 3) (4 4 4 4 4) }";
     let r = cut("<urn:out> :copy ?v", body);
-    assert_eq!(r.comparison_bits, 496 * 2 * 250);
+    assert_eq!(r.comparison_bits, 496 * (2 * 250 + 3 * 2));
     assert_eq!(r.first_failure, None);
     let r = cut(
         "?s :copy ?v . ?s :tag ?v . ?s :again ?v",
@@ -1365,6 +1362,92 @@ fn construct_cuts_charge_the_final_template_once() {
         "?s :copy ?v",
         "{ SELECT ?s ?v WHERE { ?s :amount ?v } LIMIT 2 }",
     );
-    assert_eq!(r.comparison_bits, 28 * (2 * 251 + 3 * 250));
+    assert_eq!(r.comparison_bits, 28 * (2 * 251 + 3 * 250 + 3 * 2));
     assert_eq!(r.first_failure, None);
+}
+
+#[test]
+fn distinct_costs_every_visible_field_and_group_key_before_setup() {
+    let explain = |aliases: usize, group: &str| {
+        let binds = (1..=aliases)
+            .map(|i| format!("BIND(?s AS ?b{i}) "))
+            .collect::<String>();
+        Plan::explain(&format!("{PREFIX}SELECT (COUNT(DISTINCT *) AS ?n) {{ ?s :category ?v . ?t :category ?w . {binds} }} {group}"), 1, 64, columns::SCHEMA)
+    };
+    let narrow = explain(0, "");
+    assert_eq!(narrow.first_failure, None);
+    assert_eq!(narrow.comparison_bits, 256 * 255 * 4);
+    let wide = explain(10, "");
+    assert_eq!(wide.setup_bytes, 0);
+    assert_eq!(wide.comparison_bits, 256 * 255 * 14);
+    assert!(wide
+        .first_failure
+        .unwrap()
+        .starts_with("comparison key bytes"));
+    let grouped = Plan::explain(
+        &format!("{PREFIX}SELECT ?s (COUNT(DISTINCT *) AS ?n) {{ ?s :category ?v }} GROUP BY ?s"),
+        1,
+        64,
+        columns::SCHEMA,
+    );
+    assert_eq!(grouped.first_failure, None);
+    assert!(grouped.comparison_bits >= 16 * 15 * 3 + 16 * 16 * 2);
+}
+
+#[test]
+fn wide_issuers_and_importers_enforce_lexical_and_time_bounds() {
+    let source = licence(1, &[], false);
+    for schema in [
+        columns::WIDE_SCHEMA,
+        columns::NUMERIC_SCHEMA,
+        columns::INDEXED_SCHEMA,
+    ] {
+        let check = |triple: String, expected: bool| {
+            let document = format!("{}{triple} .\n", source.document);
+            let issued = columns::issue_for(
+                schema,
+                &document,
+                &issuer(1).method,
+                &keypair_from_seed(&[1; 32]),
+                [5; 32],
+                Default::default(),
+            );
+            assert_eq!(issued.is_ok(), expected, "{schema} {triple}");
+            if let Ok(cred) = issued {
+                Imported::import(&cred).unwrap();
+            } else {
+                let mut invalid = source.clone();
+                invalid.schema = schema;
+                invalid.document = document;
+                assert!(Imported::import(&invalid).is_err());
+            }
+        };
+        for (size, ok) in [(256, true), (257, false)] {
+            let iri = format!("<urn:{}>", "a".repeat(size - 4));
+            for index in 0..3 {
+                let mut terms = ["<urn:s>", "<urn:residual>", "<urn:o>"];
+                terms[index] = &iri;
+                check(terms.join(" "), ok);
+            }
+        }
+        for (suffix, ok) in [("", true), ("x", false)] {
+            check(
+                format!(
+                    "<urn:a> <https://schema.org/name> \"{}{suffix}\"",
+                    "é".repeat(64)
+                ),
+                ok,
+            );
+        }
+        for (v, ok) in [
+            (".999+14:00", true),
+            (".001-14:00", true),
+            (".001", true),
+            (".0001Z", false),
+            (".000+14:01", false),
+            (".000-14:01", false),
+        ] {
+            check(format!("<urn:a> <urn:when> \"2024-01-01T12:00:00{v}\"^^<http://www.w3.org/2001/XMLSchema#dateTime>"),ok);
+        }
+    }
 }

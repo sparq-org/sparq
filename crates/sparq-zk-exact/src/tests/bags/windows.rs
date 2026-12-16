@@ -1,5 +1,6 @@
 //! Quantity windows use a public dictionary order within each rank.
 mod aggregates;
+mod promotion;
 use super::*;
 
 fn issue(salt: u8, facts: &[(&str, &str, &str)]) -> Credential {
@@ -294,12 +295,14 @@ fn prove_window(suffix: &str, other: &str, alternate: i64) {
     let original = StoredRequest::create(r.clone(), &owner, [3; 32]).unwrap();
     let local = StoredRequest::read(original.bytes(), r.issuers.clone(), &approved).unwrap();
     let current = std::str::from_utf8(original.bytes()).unwrap();
-    let legacy = current.replace(crate::PROFILE, "algebra-bn254-v6");
-    assert_ne!(legacy, current);
-    assert!(matches!(
-        StoredRequest::read(legacy.as_bytes(), r.issuers.clone(), &approved),
-        Err(Error::Refused)
-    ));
+    for old in ["algebra-bn254-v6", "algebra-bn254-v7"] {
+        let legacy = current.replace(crate::PROFILE, old);
+        assert_ne!(legacy, current);
+        assert!(matches!(
+            StoredRequest::read(legacy.as_bytes(), r.issuers.clone(), &approved),
+            Err(Error::Refused)
+        ));
+    }
     let mut first = None;
     for document in [
         issue(1, &[("a", "01", "integer")]),
@@ -546,7 +549,7 @@ fn graph_fanout_distinguishes_issuer_padding() {
 }
 
 #[test]
-fn quantity_sample_tracks_the_same_occurrence_as_the_first_cut() {
+fn private_sample_accepts_each_member_without_ranking_the_others() {
     // Lexical order, arithmetic order and the inline integer range disagree.
     let a = issue(
         1,
@@ -560,25 +563,35 @@ fn quantity_sample_tracks_the_same_occurrence_as_the_first_cut() {
     let docs = [&a, &b].map(|doc| Imported::import(doc).unwrap());
     let mut r = window("", 2);
     r.query = format!("{PREFIX}SELECT (SAMPLE(?x) AS ?v) {{ ?s :p ?x }}");
-    let report = r.explain();
-    assert_eq!(
-        report.comparison_bits,
-        4 * columns::table::QUANTITY_WORDS * 250
-    );
+    assert_eq!(r.explain().comparison_bits, 0);
     let t = local(r.shape().unwrap());
+    let members = sparq_engine::query(&plain, &format!("{PREFIX}SELECT ?x {{ ?s :p ?x }}"))
+        .unwrap()
+        .rows;
+    assert_eq!(members.len(), 4);
     for selected in [[&docs[0], &docs[1]], [&docs[1], &docs[0]]] {
         let p = evaluate(&r, &selected);
         let select = p.statement.release.select.as_ref().unwrap();
-        assert_eq!(select.rows, [vec![Some(oxrdf::Literal::from(-1).into())]]);
-        compare(&r, &plain, &p);
-        let first = evaluate(&window("LIMIT 1", 2), &selected);
-        assert_eq!(
-            first.statement.release.select.as_ref().unwrap().rows,
-            select.rows
-        );
+        assert!(members.contains(&select.rows[0]));
         assert!(valid(&t, p.clone()));
+        for row in &members {
+            let id = columns::table::encode(row[0].as_ref().unwrap()).unwrap()[0];
+            let i = p
+                .slots
+                .iter()
+                .flat_map(|slot| &slot.table.pages[6])
+                .position(|x| x[3] == id)
+                .unwrap();
+            let mut chosen = select.clone();
+            chosen.rows[0] = row.clone();
+            let mut q = repack(&p, chosen);
+            q.statement.release.samples[0] = i;
+            assert!(valid(&t, q.clone()));
+            q.statement.release.samples[0] = (i + 1) % 4;
+            assert!(!valid(&t, q));
+        }
         let mut wrong = select.clone();
-        wrong.rows[0][0] = Some(oxrdf::Literal::from(i64::MIN).into());
+        wrong.rows[0][0] = Some(oxrdf::Literal::from(7).into());
         assert!(!valid(&t, repack(&p, wrong)));
         let mut altered = p.clone();
         altered.slots[0].table.quantity_keys[6].swap(0, 1);
@@ -588,7 +601,22 @@ fn quantity_sample_tracks_the_same_occurrence_as_the_first_cut() {
         r.query =
             format!("{PREFIX}SELECT (SAMPLE(?x) AS ?v) (COUNT(*) AS ?n) {{ ?s :p ?x {suffix} }}");
         let p = evaluate(&r, &[&docs[0], &docs[1]]);
-        compare(&r, &plain, &p);
+        let members = sparq_engine::query(
+            &plain,
+            &format!("{PREFIX}SELECT ?x {{ ?s :p ?x {suffix} }}"),
+        )
+        .unwrap()
+        .rows;
+        let row = &p.statement.release.select.as_ref().unwrap().rows[0];
+        assert_eq!(
+            row[1],
+            Some(oxrdf::Literal::from(members.len() as i64).into())
+        );
+        if members.is_empty() {
+            assert_eq!(row[0], None);
+        } else {
+            assert!(members.contains(&vec![row[0].clone()]));
+        }
         assert!(valid(&local(r.shape().unwrap()), p));
     }
 }

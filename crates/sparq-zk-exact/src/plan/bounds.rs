@@ -32,6 +32,14 @@ impl Integers {
             hi: self.hi.max(other.hi),
         }
     }
+    fn signed(self) -> Option<Self> {
+        let lo = self.lo.max(i128::from(i64::MIN));
+        let hi = self.hi.min(i128::from(i64::MAX));
+        (lo <= hi).then_some(Self { lo, hi })
+    }
+    fn outside(self) -> bool {
+        self.lo < i128::from(i64::MIN) || self.hi > i128::from(i64::MAX)
+    }
     fn arithmetic(self, op: char, other: Self) -> Self {
         match op {
             '+' => Self {
@@ -68,6 +76,9 @@ struct Domain {
     // Keep decimal truncation separate from the signed integer interval.
     // Otherwise casting i64::MIN invents a positive endpoint of 2^63.
     decimal: Option<u128>,
+    // Nonzero if this expression can return an integral binary64. Track
+    // the longest chain of operations since integer overflow.
+    promoted: u8,
     boolean: bool,
     scale: u32,
     text: usize,
@@ -97,6 +108,7 @@ impl Domain {
                 (a, b) => a.or(b),
             },
             decimal: self.decimal.max(b.decimal),
+            promoted: self.promoted.max(b.promoted),
             boolean: self.boolean || b.boolean,
             scale: self.scale.max(b.scale),
             text: self.text.max(b.text),
@@ -126,15 +138,26 @@ impl Domain {
         self.decimal = possible.then_some(self.magnitude);
         self
     }
+    fn in_tier(self) -> Option<Integers> {
+        self.integer.and_then(Integers::signed)
+    }
+    fn decimal_tier(self) -> bool {
+        self.decimal.is_some() || self.integer.is_some_and(Integers::outside)
+    }
+    fn exact_binary64(self) -> bool {
+        self.scale == 0 && self.magnitude <= (1 << 53) * UNIT
+    }
     fn cast_range(self) -> Option<Integers> {
         [
             self.integer,
             self.decimal.map(Integers::bounded),
+            (self.promoted != 0).then(|| Integers::bounded(self.magnitude)),
             self.boolean.then_some(Integers { lo: 0, hi: 1 }),
         ]
         .into_iter()
         .flatten()
         .reduce(Integers::union)
+        .and_then(Integers::signed)
     }
     fn numeric(magnitude: u128, scale: u32) -> Result<Self> {
         require(magnitude <= OUTPUT && scale <= 18)?;
@@ -165,6 +188,7 @@ impl Domain {
             magnitude: INPUT,
             integer: Some(Integers::bounded(INPUT)),
             decimal: Some(INPUT),
+            promoted: 0,
             boolean: true,
             scale: 18,
             text: usize::MAX,
@@ -357,6 +381,13 @@ impl Analysis<'_> {
             Atom::Param(i) => Domain::term(&self.0[*i]),
         }
     }
+    fn compatible(&self, left: Domain, right: Domain) -> Result<()> {
+        self.guard(
+            (left.promoted == 0 || right.exact_binary64())
+                && (right.promoted == 0 || left.exact_binary64()),
+            "binary64 promotion requires an exactly representable integral peer",
+        )
+    }
     fn test(&self, t: &Test, vars: &Domains) -> Result<()> {
         match t {
             Test::Not(t) => self.test(t, vars)?,
@@ -369,6 +400,9 @@ impl Analysis<'_> {
             }
             Test::Compare(c, a, b) => {
                 let (left, right) = (self.expr(a, vars)?, self.expr(b, vars)?);
+                if !matches!(c, Comparison::Same) {
+                    self.compatible(left, right)?;
+                }
                 if !matches!(c, Comparison::Same | Comparison::Eq) {
                     if left.string && right.string {
                         self.short("comparison left text bytes", left)?;
@@ -384,9 +418,9 @@ impl Analysis<'_> {
                 self.expr(x, vars)?;
             }
             Test::In(x, items) => {
-                self.expr(x, vars)?;
+                let left = self.expr(x, vars)?;
                 for item in items {
-                    self.expr(item, vars)?;
+                    self.compatible(left, self.expr(item, vars)?)?;
                 }
             }
             Test::Bound(_) => (),
@@ -418,21 +452,44 @@ impl Analysis<'_> {
             Expr::Plus(a) => eval(a),
             Expr::Math(op, a, b) => {
                 let (x, y) = (eval(a)?, eval(b)?);
-                let (m, scale) = x.math(*op, y);
-                let integer = match (op, x.integer, y.integer) {
+                let mut promoted = x.promoted.max(y.promoted);
+                if promoted != 0 {
+                    self.guard(
+                        matches!(op, '+' | '-') && promoted < 32,
+                        "unsupported arithmetic on a promoted binary64",
+                    )?;
+                    self.compatible(x, y)?;
+                    promoted += 1;
+                }
+                // The engine parses integer spellings outside i64 into
+                // scale-zero decimals. Only pairs inside i64 can overflow
+                // to a double. Each such endpoint product fits i128.
+                let integer = match (op, x.in_tier(), y.in_tier()) {
                     ('/', _, _) => None,
                     (_, Some(a), Some(b)) => {
-                        // Both endpoints fit i64 before multiplication,
-                        // so every intermediate fits i128.
-                        self.signed(&format!("{op} left"), a)?;
-                        self.signed(&format!("{op} right"), b)?;
-                        Some(a.arithmetic(*op, b))
+                        let range = a.arithmetic(*op, b);
+                        if range.outside() {
+                            promoted = promoted.max(1);
+                        }
+                        range.signed()
                     }
                     _ => None,
                 };
-                Ok(self
+                let (mut m, scale) = x.math(*op, y);
+                if promoted != 0 {
+                    // Each of the two integral conversions and one binary
+                    // operation incurs relative error <= 2^-53. For sums
+                    // use the sum of magnitudes, including cancellation.
+                    // Even 2^-50 of OUTPUT / UNIT is below 65536. Overflow
+                    // starts near 2^63. At most 31 additions of at most
+                    // 2^53 cannot reach zero (including negative zero).
+                    m = m.saturating_add(65536 * UNIT);
+                }
+                let mut d = self
                     .result(&format!("{op} result"), m, scale, integer)?
-                    .with_decimal(*op == '/' || x.decimal.is_some() || y.decimal.is_some()))
+                    .with_decimal(*op == '/' || x.decimal_tier() || y.decimal_tier());
+                d.promoted = promoted;
+                Ok(d)
             }
             Expr::Coalesce(args) => args
                 .iter()
@@ -443,20 +500,29 @@ impl Analysis<'_> {
                 let x = ds[0];
                 match f {
                     IsIri | IsLiteral | IsNumeric | IsBlank => Ok(Domain::boolean()),
-                    Abs => Ok(self
-                        .result(
-                            "ABS",
-                            x.magnitude,
-                            x.scale,
-                            x.integer.map(|range| Integers {
-                                lo: 0,
-                                hi: range.lo.abs().max(range.hi.abs()),
-                            }),
-                        )?
-                        .with_decimal(x.decimal.is_some())),
-                    Round | Ceil | Floor => Ok(self
-                        .result("rounding", x.magnitude.div_ceil(UNIT) * UNIT, 0, x.integer)?
-                        .with_decimal(x.decimal.is_some())),
+                    Abs | Round | Ceil | Floor => {
+                        let mut d = if *f == Abs {
+                            let range = x.in_tier().and_then(|r| {
+                                Integers {
+                                    lo: 0,
+                                    hi: r.lo.abs().max(r.hi.abs()),
+                                }
+                                .signed()
+                            });
+                            self.result("ABS", x.magnitude, x.scale, range)?
+                        } else {
+                            self.result(
+                                "rounding",
+                                x.magnitude.div_ceil(UNIT) * UNIT,
+                                0,
+                                x.in_tier(),
+                            )?
+                        }
+                        .with_decimal(x.decimal_tier());
+                        let min = x.in_tier().is_some_and(|r| r.lo == i128::from(i64::MIN));
+                        d.promoted = x.promoted.max(u8::from(*f == Abs && min));
+                        Ok(d)
+                    }
                     Custom(dt) => {
                         self.guard(
                             !x.opaque && !x.string,
@@ -611,15 +677,7 @@ impl Analysis<'_> {
                 out = child(a)?;
                 let vars = merge(out.clone(), outer);
                 for (e, _) in keys {
-                    // ABS(i64::MIN) promotes to exactly 2^63 in binary64.
-                    // Total numeric order compares its exact rational value.
-                    // Only a bare rank can discard that datatype distinction.
-                    let value = if let Expr::Call(Function::Abs, args) = e {
-                        let x = self.expr(&args[0], &vars)?;
-                        self.result("ABS order key", x.magnitude, x.scale, None)?
-                    } else {
-                        self.expr(e, &vars)?
-                    };
+                    let value = self.expr(e, &vars)?;
                     if a.subject_page(e)
                         .is_some_and(|page| table::ordered_subject(page, self.2))
                     {
@@ -718,6 +776,10 @@ impl Analysis<'_> {
                     let d = match &agg.name {
                         F::Count => Domain::numeric(count as u128 * UNIT, 0)?,
                         F::Sum | F::Avg => {
+                            self.guard(
+                                x.promoted == 0,
+                                "aggregate may consume a promoted binary64",
+                            )?;
                             // An empty (or wholly unbound) group contributes
                             // integer zero, even for decimal inputs. All
                             // intermediate integer sums must fit as well.
@@ -739,6 +801,10 @@ impl Analysis<'_> {
                             }
                         }
                         F::Min | F::Max => {
+                            self.guard(
+                                x.promoted == 0,
+                                "aggregate may consume a promoted binary64",
+                            )?;
                             self.order(x)?;
                             self.guard(!x.blank, "aggregate choice may contain a blank node")?;
                             x

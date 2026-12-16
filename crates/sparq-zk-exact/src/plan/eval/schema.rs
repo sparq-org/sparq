@@ -12,6 +12,7 @@ pub(super) fn row(profile: u64, page: usize, w: &[Wire], on: &Bit) -> Result<()>
     let kind = |k| w[4].is_eq(&constant(k));
     let numeric = kind(INT)? | kind(DEC)? | kind(DEC_ZERO)?;
     let compact = profile == SCHEMA;
+    require(on, !kind(promotion::DOUBLE)?)?;
     require(on, &subject_iri | w[1].is_eq(&constant(BLANK))?)?;
     for field in &w[2..5] {
         require(on, field.is_neq(&constant(0))?)?;

@@ -299,6 +299,67 @@ pub struct ReleaseSlot<'a> {
     pub consent: &'a dyn Fn(&Request, &Evidence) -> bool,
 }
 
+/// Local issuer policy for an incoming canonical request.
+pub enum IssuerSource {
+    Resolved(Vec<Issuer>),
+    Pinned(Vec<u8>),
+}
+
+/// Public inputs known before requesting an untrusted setup artifact.
+pub struct Incoming<'a> {
+    pub request: &'a [u8],
+    pub origin: &'a str,
+    pub pin: Digest,
+    pub issuers: IssuerSource,
+}
+
+impl ReleaseSlot<'_> {
+    /// Fetch and check a fresh artifact inside the agreed interval. This path
+    /// has no cross-request approval cache. Use it when another party can
+    /// choose the artifact or observe whether a fetch takes place.
+    /// Budget for a cold check, proof and user decision on every invocation.
+    pub fn receive(
+        self,
+        incoming: Incoming<'_>,
+        fetch: impl FnOnce() -> Result<Vec<u8>>,
+        wallet: &[Imported],
+        inputs: &Inputs<'_>,
+        select: impl FnOnce(&Request) -> Option<Vec<usize>>,
+    ) -> Result<Vec<u8>> {
+        self.run(|| {
+            let artifact = fetch()?;
+            let holder = crate::HolderCache::with_capacity(0).prefetch(incoming.pin, &artifact)?;
+            drop(artifact);
+            let stored = match incoming.issuers {
+                IssuerSource::Resolved(issuers) => {
+                    StoredRequest::read(incoming.request, issuers, &holder)?
+                }
+                IssuerSource::Pinned(content) => {
+                    StoredRequest::read_pinned(incoming.request, content, &holder)?
+                }
+            };
+            stored.candidate(&holder, incoming.origin, wallet, inputs, &self, select)
+        })
+    }
+
+    fn run(&self, prepare: impl FnOnce() -> Result<Vec<u8>>) -> Result<Vec<u8>> {
+        if self.clock.now() >= self.at {
+            return Err(Error::Refused);
+        }
+        let result = prepare().map_err(|_| Error::Refused);
+        // All local work, including dropping a declined candidate, finishes
+        // before sleeping. A missed second or early wakeup fails closed.
+        if self.clock.now() >= self.at {
+            return Err(Error::Refused);
+        }
+        self.clock.wait_until(self.at);
+        if self.clock.now() != self.at {
+            return Err(Error::Refused);
+        }
+        result
+    }
+}
+
 /// Credit only the local session that created the challenge.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Acceptance {
@@ -465,8 +526,8 @@ impl StoredRequest {
         })
     }
 
-    /// Transport-facing presentation. Wait for the agreed release slot on
-    /// success, rejection or a declined request. A missed slot fails locally.
+    /// Present with an already approved local key. For an incoming artifact
+    /// use [ReleaseSlot::receive] to include fetching and validation.
     pub fn present_many(
         &self,
         holder: &Approved,
@@ -476,35 +537,34 @@ impl StoredRequest {
         slot: ReleaseSlot<'_>,
         select: impl FnOnce(&Request) -> Option<Vec<usize>>,
     ) -> Result<Vec<u8>> {
+        slot.run(|| self.candidate(holder, origin, wallet, inputs, &slot, select))
+    }
+
+    fn candidate(
+        &self,
+        holder: &Approved,
+        origin: &str,
+        wallet: &[Imported],
+        inputs: &Inputs<'_>,
+        slot: &ReleaseSlot<'_>,
+        select: impl FnOnce(&Request) -> Option<Vec<usize>>,
+    ) -> Result<Vec<u8>> {
         let r = &self.request;
         let window = r.from..=r.until;
         let start = slot.clock.now();
         if !window.contains(&slot.at) || !window.contains(&start) || start >= slot.at {
             return Err(Error::Refused);
         }
-        let result = holder
-            .prepare_many(r, origin, wallet, inputs, select)
-            .and_then(|e| {
-                let bytes = presentation(r, &e);
-                if bytes.len() > r.max_bytes as usize
-                    || bytes.len() > MAX_PRESENTATION
-                    || slot.clock.now() >= slot.at
-                    || !(slot.consent)(r, &e)
-                {
-                    return Err(Error::Refused);
-                }
-                Ok(bytes)
-            });
-        // All work on private material, including dropping the candidate,
-        // is complete. No result can be returned before the agreed second.
-        if slot.clock.now() >= slot.at {
+        let evidence = holder.prepare_many(r, origin, wallet, inputs, select)?;
+        let bytes = presentation(r, &evidence);
+        if bytes.len() > r.max_bytes as usize
+            || bytes.len() > MAX_PRESENTATION
+            || slot.clock.now() >= slot.at
+            || !(slot.consent)(r, &evidence)
+        {
             return Err(Error::Refused);
         }
-        slot.clock.wait_until(slot.at);
-        if slot.clock.now() != slot.at {
-            return Err(Error::Refused);
-        }
-        result
+        Ok(bytes)
     }
 
     pub fn verify(

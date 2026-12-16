@@ -1,5 +1,6 @@
 //! Bind a canonical public bag by total cardinality and the occurrence count
 //! of every distinct released row. No scan rank is part of the answer.
+use super::promotion;
 use super::{
     eval::{alloc, any},
     Construct, Database, Program,
@@ -207,7 +208,7 @@ fn term_order(row: &[Option<Term>], tie: Tie) -> Vec<OrderKey> {
                 // pack checks the encoding of every term separately.
                 OrderKey::Identity(
                     t.is_literal(),
-                    encode(t).map_or(Fr::from(0), |words| words[0]),
+                    promotion::encode(t).map_or(Fr::from(0), |words| words[0]),
                 )
             }
             Some(t @ Term::NamedNode(_)) => OrderKey::Iri(t.to_string()),
@@ -237,6 +238,8 @@ pub(crate) struct Release {
     pub positions: Vec<Fr>,
     pub words: Vec<Fr>,
     pub labels: Vec<Fr>,
+    // Holder-only witness, never part of the statement words.
+    pub samples: Vec<usize>,
 }
 impl Program {
     fn tie(&self) -> Tie {
@@ -268,7 +271,7 @@ impl Program {
         let mut words = self
             .params
             .iter()
-            .flat_map(|t| encode(t).expect("compiled"))
+            .flat_map(|t| promotion::encode(t).expect("compiled"))
             .collect::<Vec<_>>();
         let triples = graph.as_ref().map(Construct::rows);
         if let Some(s) = select.as_ref().or(triples.as_ref()) {
@@ -338,7 +341,7 @@ impl Program {
                             if matches!(t,Term::Literal(l) if l.direction().is_some()) {
                                 return Err(Error::Encoding);
                             }
-                            encode(t).map_err(|_| Error::Encoding)?[0]
+                            promotion::encode(t).map_err(|_| Error::Encoding)?[0]
                         }
                     });
                 }
@@ -353,6 +356,7 @@ impl Program {
             positions: vec![Fr::from(0); self.root.bound],
             words,
             labels: vec![Fr::from(0); self.label_capacity],
+            samples: Vec::new(),
         })
     }
     pub fn blank(&self) -> Release {
@@ -371,6 +375,7 @@ impl Program {
         use oxrdf::vocab::{rdf, xsd};
         for dt in [
             xsd::INTEGER,
+            xsd::DOUBLE,
             xsd::DECIMAL,
             xsd::BOOLEAN,
             xsd::DATE,
@@ -387,7 +392,7 @@ impl Program {
             dictionary.insert(encode(&t).expect("reserved")[0], t);
         }
         for t in &self.params {
-            dictionary.insert(encode(t).expect("parameter")[0], t.clone());
+            dictionary.insert(promotion::encode(t).expect("parameter")[0], t.clone());
         }
         for slot in slots {
             let _ = db.open(
@@ -405,7 +410,9 @@ impl Program {
         let rows = db.run(&Cs::None, self, &mut vec![])?;
         let answer = any(&rows).value()?;
         if self.names.is_none() && !self.construct() {
-            return Ok((answer, self.blank()));
+            let mut release = self.blank();
+            release.samples = db.samples.into_inner();
+            return Ok((answer, release));
         };
         let mut labels = std::collections::HashMap::new();
         let mut result = Select {
@@ -485,6 +492,7 @@ impl Program {
         for (dst, b) in release.labels.iter_mut().zip(map) {
             *dst = labels[&b];
         }
+        release.samples = db.samples.into_inner();
         Ok((answer, release))
     }
     pub fn enforce(
@@ -494,6 +502,7 @@ impl Program {
         r: &Release,
         words: &mut Vec<Wire>,
     ) -> Synth<Bit> {
+        db.samples.get_mut().extend(r.samples.iter().rev().copied());
         let rows = db.run(cs, self, words)?;
         if self.names.is_some() || self.construct() {
             let mut labels: Vec<Wire> = vec![];
@@ -582,6 +591,16 @@ impl Program {
 }
 
 fn computed(k: Fr, value: Fr) -> Result<Term> {
+    if k == Fr::from(promotion::DOUBLE) {
+        let bytes = (value + Fr::from(OFFSET)).into_bigint().to_bytes_le();
+        let biased = u128::from_le_bytes(bytes[..16].try_into().unwrap());
+        if biased >= 2 * OFFSET {
+            return Err(Error::Capacity);
+        }
+        return Ok(promotion::literal(
+            (biased as i128 - OFFSET as i128) / SCALE,
+        ));
+    }
     let small =
         |v: Fr| u128::from_le_bytes(v.into_bigint().to_bytes_le()[..16].try_into().unwrap());
     if k == Fr::from(BOOL) {

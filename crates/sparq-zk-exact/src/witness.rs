@@ -383,12 +383,7 @@ impl Approved {
         if (req.link_key().is_some() && !inputs.allow_linkable) || origin != req.domain {
             return Err(Error::Refused);
         }
-        let plan = req.admit_for(&self.verifier).map_err(|_| Error::Refused)?;
-        // Compile the request independently. Structural equality omits
-        // term values and cannot by itself establish matrix equality.
-        if crate::artifacts::local(req.shape_for(&plan)).digest() != self.matrix_digest {
-            return Err(Error::Refused);
-        }
+        let plan = self.validated(req)?;
         let indices = select(req).ok_or(Error::Refused)?;
         if indices.len() < req.min_credentials as usize
             || indices.len() > req.max_credentials as usize

@@ -352,7 +352,7 @@ pub(super) fn eval_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[
                     return Ok(v);
                 }
             }
-            Ok(Value::Unbound)
+            Ok(Value::Error)
         }
         In(a, list) => {
             // `?x IN (..)` is the disjunction of `?x = e` under SPARQL `=` semantics:
@@ -2238,7 +2238,7 @@ pub(super) fn eval_compiled(
                     return Ok(v);
                 }
             }
-            Ok(Value::Unbound)
+            Ok(Value::Error)
         }
         In(a, list) => {
             let x = eval_compiled(graph, local, b, row, a)?;

@@ -4,7 +4,9 @@ mod directory;
 mod expressions;
 pub(super) mod order;
 mod paths;
+mod sample;
 mod schema;
+use super::promotion;
 use super::{Aggregate, Atom, Binary, Comparison, Node, Op, Program, Template, Test, Var, F};
 use crate::{
     admission::{ISSUERS, VERIFIED},
@@ -85,11 +87,11 @@ impl Cell {
         self.kind.is_eq(&constant(kind))
     }
     fn numeric(&self) -> Result<Bit> {
-        Ok(self.is(INT)? | self.is(DEC)? | self.is(DEC_ZERO)?)
+        Ok(self.is(INT)? | self.is(DEC)? | self.is(DEC_ZERO)? | self.is(promotion::DOUBLE)?)
     }
     fn short_language(&self) -> Result<Bit> {
         // All other families (including unbound) have consecutive codes.
-        (0..LANG_BASE)
+        (0..=promotion::DOUBLE)
             .fold(constant(1), |p, i| p * (&self.kind - constant(i)))
             .is_neq(&constant(0))
     }
@@ -257,6 +259,8 @@ struct Triple {
 }
 #[derive(Default)]
 pub(crate) struct Database {
+    sample_cs: Option<Cs>,
+    pub(super) samples: std::cell::RefCell<Vec<usize>>,
     pages: BTreeMap<usize, Vec<Triple>>,
     subject_keys: BTreeMap<usize, Vec<Vec<Wire>>>,
     quantity_keys: BTreeMap<usize, Vec<Vec<Wire>>>,
@@ -426,8 +430,9 @@ impl Database {
         Ok(roots)
     }
     pub(super) fn run(&mut self, cs: &Cs, p: &Program, words: &mut Vec<Wire>) -> Result<Vec<Row>> {
+        self.sample_cs = p.private.then(|| cs.clone());
         for t in &p.params {
-            let [i, k, v] = encode(t).expect("admitted");
+            let [i, k, v] = promotion::encode(t).expect("admitted");
             let x = Cell {
                 id: alloc(cs, i)?,
                 kind: alloc(cs, k)?,
@@ -815,26 +820,10 @@ impl Database {
             .fold(Bit::FALSE, |bad, (error, member)| bad | (member & error));
         let mut decimal = Bit::FALSE;
         let mut integral_decimal = Bit::FALSE;
-        if let Some(page) = agg.sample_page {
-            let values = values.expect("sample operand");
-            let keys = &self.quantity_keys[&page];
-            if values.len() != keys.len() {
-                return Err(ark_relations::gr1cs::SynthesisError::Unsatisfiable);
+        if agg.name == F::Sample {
+            if let Some(cs) = &self.sample_cs {
+                return self.sample(cs, group, first, values.expect("sample operand"));
             }
-            // Reuse the top-one comparison, including ties and padding.
-            // An empty group leaves the sample unbound.
-            let mut candidates = Vec::with_capacity(values.len());
-            for ((member, unique), value) in group.iter().zip(first).zip(values) {
-                candidates.push(Row {
-                    live: member & unique & value.bound()?,
-                    ..Row::unit()
-                });
-            }
-            order::slice(&mut candidates, 0, 1, false, keys, 250)?;
-            for (pick, value) in candidates.iter().zip(values) {
-                best = Cell::choose(&pick.live, value, &best)?;
-            }
-            return Ok(best);
         }
         if let F::GroupConcat { separator } = &agg.name {
             return expressions::text::group(
@@ -885,6 +874,9 @@ impl Database {
                 let mut v = bad.select(&constant(0), &sum)?;
                 if agg.name == F::Avg {
                     decimal = count.is_neq(&constant(0))?;
+                    // AVG checks COUNT first. Even an all-error group
+                    // contributes integer zero when no operand succeeded.
+                    bad &= &decimal;
                     v = average(&v, &decimal.select(&count, &constant(1))?)?;
                 }
                 let zero_scale = integral_decimal & !&decimal;

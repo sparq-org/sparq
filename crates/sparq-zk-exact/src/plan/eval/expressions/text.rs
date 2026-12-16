@@ -55,6 +55,7 @@ fn datatype(x: &Cell, live: &Bit) -> Result<Cell> {
     for (cond, iri) in [
         (x.numeric()?, xsd::DECIMAL),
         (x.is(INT)?, xsd::INTEGER),
+        (x.is(promotion::DOUBLE)?, xsd::DOUBLE),
         (x.is(DATE)?, xsd::DATE),
         (x.is(DATETIME)? | x.is(LOCAL_TIME)?, xsd::DATE_TIME),
         (x.is(DURATION)?, xsd::DAY_TIME_DURATION),

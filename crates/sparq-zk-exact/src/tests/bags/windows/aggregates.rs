@@ -38,8 +38,12 @@ fn errors_precede_distinct_and_only_poison_active_members() {
         let answer = &p.statement.release.select.as_ref().unwrap().rows;
         assert_eq!(answer.len(), 1);
         for (i, cell) in answer[0].iter().enumerate() {
-            assert_eq!(cell.is_none(), error);
-            disagree(&r, &p, i, error.then_some(i64::from(facts.contains(&one))));
+            let failed = error && (i == 0 || facts.contains(&one));
+            assert_eq!(cell.is_none(), failed);
+            if i == 1 && !facts.contains(&one) {
+                assert_eq!(*cell, Some(oxrdf::Literal::from(0).into()));
+            }
+            disagree(&r, &p, i, failed.then_some(i64::from(facts.contains(&one))));
         }
         let (_, h) = check(
             &format!("SELECT (COUNT(*) AS ?n) {{ ?s :p ?v }} HAVING (SUM({expr}) > 0)"),
@@ -48,12 +52,17 @@ fn errors_precede_distinct_and_only_poison_active_members() {
         assert_eq!(h.statement.answer, facts == [one]);
     }
     let doc = issue(2, &[zero, one]);
-    for (operand, bound) in [
-        ("IF(xsd:boolean(?v), ?missing, 1 / 0)", false),
-        ("IF(xsd:boolean(?v), 1, ?missing)", true),
-        ("COALESCE(1 / 0, ?missing)", true),
-        ("IF(1 / 0, 1, 2)", false),
-        ("COALESCE(IF(xsd:boolean(?v), 1, 1 / 0), 2)", true),
+    for (operand, sum, avg) in [
+        ("IF(xsd:boolean(?v), ?missing, 1 / 0)", false, true),
+        ("IF(xsd:boolean(?v), 1, ?missing)", true, true),
+        ("COALESCE(1 / 0, ?missing)", false, true),
+        ("IF(1 / 0, 1, 2)", false, true),
+        ("COALESCE(IF(xsd:boolean(?v), 1, 1 / 0), 2)", true, true),
+        (
+            "COALESCE(IF(xsd:boolean(?v), 1, 1 / 0), 1 / 0)",
+            false,
+            false,
+        ),
     ] {
         let (r, p) = check(
             &format!(
@@ -61,10 +70,13 @@ fn errors_precede_distinct_and_only_poison_active_members() {
             ),
             &doc,
         );
-        assert!(p.statement.release.select.as_ref().unwrap().rows[0]
-            .iter()
-            .all(|c| c.is_some() == bound));
-        disagree(&r, &p, 0, (!bound).then_some(0));
+        let row = &p.statement.release.select.as_ref().unwrap().rows[0];
+        assert_eq!([row[0].is_some(), row[1].is_some()], [sum, avg]);
+        if !sum && avg {
+            assert_eq!(row[1], Some(oxrdf::Literal::from(0).into()));
+        }
+        disagree(&r, &p, 0, (!sum).then_some(0));
+        disagree(&r, &p, 1, (!avg).then_some(0));
     }
     let (_, filtered) = check(
         &format!("SELECT (SUM({expr}) AS ?n) {{ ?s :p ?v FILTER(?v != 0) }}"),
@@ -151,5 +163,78 @@ fn verified_aggregates_bind_errors_and_visible_counts() {
         let mut altered = proof;
         altered.proof[0] ^= 1;
         assert!(owner.verify(&r, &altered).is_err());
+    }
+}
+
+#[test]
+fn distinct_uses_the_same_typed_identity_for_stored_and_computed_terms() {
+    let doc = issue(1, &[("a", "0", "integer"), ("b", "1", "integer")]);
+    for (k, dt, n) in [
+        ("-9223372036854775808", "integer", 1),
+        ("1", "integer", 1),
+        ("true", "boolean", 1),
+        ("\"01\"^^xsd:integer", "integer", 2),
+    ] {
+        let expr = format!("IF(?v = 0, ?k, xsd:{dt}(?k))");
+        let count = format!("COUNT(DISTINCT {expr})");
+        for (body, folded) in [
+            (format!("?s :p ?v . VALUES ?k {{ {k} }}"), false),
+            (format!("VALUES (?v ?k) {{ (0 {k}) (1 {k}) }}"), true),
+        ] {
+            let (r, p) = check(&format!("SELECT ({count} AS ?n) {{ {body} }}"), &doc);
+            let preview = Plan::explain(&r.query, 1, 64, columns::NUMERIC_SCHEMA);
+            assert_eq!(preview.public_projection, folded);
+            assert_eq!(
+                p.statement.release.select.as_ref().unwrap().rows,
+                [vec![Some(oxrdf::Literal::from(n).into())]]
+            );
+            disagree(&r, &p, 0, Some(3 - n));
+            let (_, h) = check(
+                &format!("SELECT ({count} AS ?n) {{ {body} }} HAVING ({count} > 1)"),
+                &doc,
+            );
+            assert_eq!(h.statement.answer, n == 2);
+            if k == "1" {
+                let (r, p) = check(
+                    &format!("SELECT (SUM(DISTINCT {expr}) AS ?n) {{ {body} }}"),
+                    &doc,
+                );
+                assert_eq!(
+                    p.statement.release.select.as_ref().unwrap().rows,
+                    [vec![Some(oxrdf::Literal::from(1).into())]]
+                );
+                disagree(&r, &p, 0, Some(2));
+            }
+        }
+    }
+}
+
+#[test]
+fn exhausted_coalesce_retains_errors_in_aggregates_and_having() {
+    let doc = issue(1, &[("a", "0", "integer"), ("b", "1", "integer")]);
+    for body in ["?s :p ?v", "VALUES ?v { 0 1 }"] {
+        let expr = "COALESCE(IF(?v = 0, 1 / 0, 1), 1 / 0)";
+        let (r, p) = check(
+            &format!("SELECT (SUM({expr}) AS ?s) (AVG({expr}) AS ?a) {{ {body} }}"),
+            &doc,
+        );
+        assert_eq!(
+            p.statement.release.select.as_ref().unwrap().rows,
+            [vec![None, None]]
+        );
+        disagree(&r, &p, 0, Some(1));
+        let (_, h) = check(
+            &format!("SELECT (COUNT(*) AS ?n) {{ {body} }} HAVING (SUM({expr}) > 0)"),
+            &doc,
+        );
+        assert!(!h.statement.answer);
+        let (_, ok) = check(
+            &format!("SELECT (SUM(COALESCE({expr}, 2)) AS ?s) {{ {body} }}"),
+            &doc,
+        );
+        assert_eq!(
+            ok.statement.release.select.unwrap().rows,
+            [vec![Some(oxrdf::Literal::from(3).into())]]
+        );
     }
 }
