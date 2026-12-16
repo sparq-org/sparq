@@ -430,6 +430,50 @@ fn public_predicates_bound_private_join_members_and_group_keys() {
 }
 
 #[test]
+fn a_scan_key_bound_by_the_other_side_keeps_each_matching_row_once() {
+    use sparq_zk_query::{credential::SuiteEncoder, interp::evaluate};
+    let bounds = Bounds {
+        credentials: 4,
+        quads_per_credential: 256,
+        rows_per_table: 64,
+    };
+    let query = "SELECT (COUNT(*) AS ?n) {
+        ?s <urn:p> <urn:0> . ?s <urn:p> <urn:1> .
+        ?s <urn:p> <urn:2> . ?s <urn:p> <urn:3>
+    }";
+    let plan = lower(query, bounds)
+        .unwrap()
+        .with_opening_profile(OpeningProfile::Wide);
+    let mut rdf = String::new();
+    let mut credentials = Vec::new();
+    for i in 0..bounds.credentials {
+        let graph = (0..bounds.quads_per_credential)
+            .map(|s| format!("<urn:s{s}> <urn:p> <urn:{i}> .\n"))
+            .collect::<String>();
+        rdf.push_str(&graph);
+        credentials.extend(fixture::dataset(&graph).0);
+    }
+    let trace = evaluate(&plan, &credentials, &SuiteEncoder).unwrap();
+    fixture::assert_engine(query, &rdf, &trace.result);
+    generate(&plan).unwrap();
+
+    // A single filter triple joins every value for the matching subject.
+    // The other subject shares a value but fails the filter.
+    let data = "<urn:a> <urn:p> <urn:1> .\n<urn:a> <urn:p> <urn:2> .\n\
+                <urn:b> <urn:p> <urn:1> .\n<urn:a> <urn:ok> <urn:yes> .\n";
+    check_private_reductions(
+        data,
+        &[
+            "SELECT (COUNT(*) AS ?n) { ?s <urn:p> ?v . ?s <urn:ok> <urn:yes> }",
+            "SELECT (COUNT(*) AS ?n) { ?s <urn:ok> <urn:yes> . ?s <urn:p> ?v }",
+            // Dropping a column or matching UNDEF can multiply the left rows.
+            "SELECT (COUNT(*) AS ?n) { ?s <urn:p> ?v . { SELECT ?s { ?s <urn:p> ?other } } }",
+            "SELECT (COUNT(*) AS ?n) { ?s <urn:p> ?v . VALUES ?s { UNDEF UNDEF } }",
+        ],
+    );
+}
+
+#[test]
 fn unrepresentable_join_bags_are_rejected_from_the_public_request() {
     let query = "SELECT (COUNT(*) AS ?n) {
         ?a <urn:p> ?v . ?b <urn:p> ?v . ?c <urn:p> ?v . ?d <urn:p> ?v

@@ -1447,6 +1447,90 @@
       }
     },
     {
+      "id": "struct-graph-projection",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "graph_outputs"
+        ],
+        "query": "CONSTRUCT { <urn:s> <urn:q> ?o } WHERE { ?s <urn:p> ?o }",
+        "dataset": "<urn:a> <urn:p> <urn:x> .\n<urn:b> <urn:p> <urn:x> .\n<urn:c> <urn:p> <urn:y> .\n<urn:d> <urn:p> <urn:y> .\n",
+        "rows": 2,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Graph": {
+              "ntriples": "<urn:s> <urn:q> <urn:x> .\n<urn:s> <urn:q> <urn:y> .\n"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "struct-graph-window",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "graph_outputs"
+        ],
+        "query": "CONSTRUCT { <urn:s> <urn:q> ?o } WHERE { ?s <urn:p> ?o } ORDER BY ?s LIMIT 3 OFFSET 1",
+        "dataset": "<urn:a> <urn:p> <urn:x> .\n<urn:b> <urn:p> <urn:x> .\n<urn:c> <urn:p> <urn:y> .\n<urn:d> <urn:p> <urn:y> .\n",
+        "rows": 2,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Graph": {
+              "ntriples": "<urn:s> <urn:q> <urn:x> .\n<urn:s> <urn:q> <urn:y> .\n"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "struct-graph-fresh",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "graph_outputs"
+        ],
+        "query": "CONSTRUCT { _:b <urn:q> ?o } WHERE { ?s <urn:p> ?o }",
+        "dataset": "<urn:a> <urn:p> <urn:x> .\n<urn:b> <urn:p> <urn:x> .\n",
+        "rows": 2,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Graph": {
+              "ntriples": "_:c14n0 <urn:q> <urn:x> .\n_:c14n1 <urn:q> <urn:x> .\n"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "struct-empty-matches",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "graph_outputs"
+        ],
+        "query": "CONSTRUCT {} WHERE { ?s <urn:p> ?o }",
+        "dataset": "<urn:a> <urn:p> <urn:x> .\n<urn:b> <urn:p> <urn:x> .\n<urn:c> <urn:p> <urn:y> .\n<urn:d> <urn:p> <urn:y> .\n",
+        "rows": 2,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Graph": {
+              "ntriples": ""
+            }
+          }
+        }
+      }
+    },
+    {
       "id": "struct-nullable",
       "status": "passing",
       "fixture": {
@@ -2043,6 +2127,37 @@
       }
     },
     {
+      "id": "reduction-joined-filter",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates"
+        ],
+        "query": "SELECT ?s (COUNT(*) AS ?n) { ?s <urn:p> ?v . ?s <urn:ok> <urn:yes> . ?s <urn:p> <urn:1> . ?s <urn:p> <urn:2> } GROUP BY ?s",
+        "dataset": "<urn:a> <urn:p> <urn:1> .\n<urn:a> <urn:p> <urn:2> .\n<urn:a> <urn:p> <urn:3> .\n<urn:a> <urn:ok> <urn:yes> .\n<urn:b> <urn:p> <urn:1> .\n<urn:b> <urn:ok> <urn:yes> .\n<urn:c> <urn:p> <urn:1> .\n<urn:c> <urn:p> <urn:2> .\n",
+        "rows": 2,
+        "quads": 8,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s",
+                "n"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "<urn:a>",
+                  "\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
       "id": "reduction-split-join",
       "status": "passing",
       "fixture": {
@@ -2171,6 +2286,135 @@
       }
     },
     {
+      "id": "path-window-cycle",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "paths_transitive",
+          "order_slice"
+        ],
+        "query": "SELECT ?o { ?s <urn:p>+ ?o } ORDER BY ?s ?o LIMIT 2 OFFSET 2",
+        "dataset": "<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:p> <urn:a> .\n",
+        "rows": 2,
+        "quads": 2,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "o"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "<urn:a>"
+                ],
+                [
+                  "<urn:b>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "path-window-nullable",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "nullable_path_composition",
+          "order_slice"
+        ],
+        "query": "SELECT ?o { ?s (<urn:p>?)+ ?o } ORDER BY ?s ?o LIMIT 2 OFFSET 2",
+        "dataset": "<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:p> <urn:c> .\n",
+        "rows": 2,
+        "quads": 2,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "o"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "<urn:c>"
+                ],
+                [
+                  "<urn:b>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "path-window-optional",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "paths_zero",
+          "order_slice"
+        ],
+        "query": "SELECT ?o { ?s <urn:p>? ?o } ORDER BY ?s ?o LIMIT 2 OFFSET 2",
+        "dataset": "<urn:a> <urn:p> <urn:b> .\n<urn:c> <urn:p> <urn:d> .\n",
+        "rows": 2,
+        "quads": 2,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "o"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:c>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "path-window-inverse",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "paths_transitive",
+          "aggregates"
+        ],
+        "query": "SELECT (COUNT(*) AS ?n) { ?s (<urn:p>|^<urn:p>)+ ?o }",
+        "dataset": "<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:p> <urn:c> .\n",
+        "rows": 2,
+        "quads": 2,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "n"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "\"9\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
       "id": "chain-depth-eight",
       "status": "passing",
       "fixture": {
@@ -2279,8 +2523,10 @@
         "reduction-global",
         "reduction-having",
         "reduction-join-count",
+        "reduction-joined-filter",
         "reduction-split-join",
-        "reduction-arithmetic"
+        "reduction-arithmetic",
+        "path-window-inverse"
       ],
       "rejection_cases": [
         "reject-exists-aggregate-capture"
@@ -2311,7 +2557,11 @@
         "seq-construct-limit",
         "struct-explicit",
         "struct-shorthand",
-        "struct-empty-template"
+        "struct-empty-template",
+        "struct-graph-projection",
+        "struct-graph-window",
+        "struct-graph-fresh",
+        "struct-empty-matches"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -2365,7 +2615,10 @@
         "reduction-arithmetic",
         "reduction-global",
         "reduction-projected-distinct",
-        "reduction-ask-nested"
+        "reduction-ask-nested",
+        "path-window-cycle",
+        "path-window-nullable",
+        "path-window-optional"
       ],
       "rejection_cases": [
         "reject-exists-capture-limit-observed",
@@ -2420,13 +2673,27 @@
       "guest_proof_evidence": "not_asserted"
     },
     {
+      "id": "paths_zero",
+      "spec": "https://www.w3.org/TR/sparql11-query/#PropertyPathPatterns",
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "path-zero-length",
+        "path-zero-or-one",
+        "path-window-optional"
+      ],
+      "rejection_cases": [],
+      "guest_proof_evidence": "not_asserted"
+    },
+    {
       "id": "paths_transitive",
       "spec": "https://www.w3.org/TR/sparql11-query/#PropertyPathPatterns",
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "path-transitive-deduplicates",
         "struct-paren",
-        "struct-cycle-endpoint"
+        "struct-cycle-endpoint",
+        "path-window-cycle",
+        "path-window-inverse"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -2453,7 +2720,8 @@
         "struct-nullable",
         "struct-nullable-chain",
         "struct-optional-plus",
-        "struct-fixed-endpoint"
+        "struct-fixed-endpoint",
+        "path-window-nullable"
       ],
       "rejection_cases": [
         "reject-nullable-path-lowered-sequence"

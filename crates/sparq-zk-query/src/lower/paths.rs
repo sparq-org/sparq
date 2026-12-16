@@ -230,23 +230,13 @@ impl Builder {
                     }),
                     vec![source, target],
                 )?;
-                // A fixed target or repeated variable filters the closure. Its
-                // private rows can exceed the final endpoint count. A seeded
-                // search needs at most the two endpoints per input quad. A
-                // single forward predicate has at most D starts and D ends.
-                if scope.is_none() {
-                    if matches!(ends, [Slot::Parameter(_), Slot::Parameter(_)]) {
-                        self.plan.reserve_dataset_rows(reach, 2);
-                    } else if ends[0] == ends[1] {
-                        let bounds = self.plan.bounds;
-                        let domain = bounds.credentials * bounds.quads_per_credential;
-                        let directed = quantifier == PathQuantifier::OneOrMore
-                            && matches!(inner, P::NamedNode(_));
-                        self.plan.reserve_dataset_rows(
-                            reach,
-                            if directed { domain } else { 4 * domain },
-                        );
-                    }
+                // Endpoint filtering can hide most of the closure, just
+                // like a subsequent ORDER window or aggregate.
+                if scope.is_none()
+                    && (matches!(ends, [Slot::Parameter(_), Slot::Parameter(_)])
+                        || ends[0] == ends[1])
+                {
+                    self.plan.reserve_members(reach);
                 }
                 let vars = variables(&ends);
                 self.push(Operator::Closed(C::PathMatch { input: reach, ends }), vars)

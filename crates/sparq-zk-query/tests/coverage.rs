@@ -609,7 +609,14 @@ fn order_lane_reduction_controls() {
     let Some(gate) = support::gate("order_lane_reduction_controls", &["nargo", "bb"]) else {
         return;
     };
-    execute_corpus_cases(|fixture| fixture["id"].as_str().unwrap().starts_with("reduction-"));
+    execute_corpus_cases(|fixture| {
+        let id = fixture["id"].as_str().unwrap();
+        id.starts_with("reduction-")
+            || matches!(
+                id,
+                "path-sequence-aggregate-bag" | "path-alternative-aggregate-bag"
+            )
+    });
     support::complete(gate);
 }
 
@@ -782,12 +789,13 @@ fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
                 prover_toml(p, &data, &FixtureEncoder, t, [7; 32], [3; 32])
             };
             let altered = render(&plan, changed);
-            if fixture["id"] == "struct-empty-template" {
+            if let Some(body) = query.strip_prefix("CONSTRUCT {}") {
                 // The host correctly rejects a nonempty result before rendering it.
                 // A one-slot template with an absent variable has the identical ABI
                 // and witness. Rebind the extra row and run the ORIGINAL circuit.
                 assert!(matches!(altered, Err(sparq_zk_query::Error::Capacity(_))));
-                let slot = lower("CONSTRUCT { ?x ?x ?x } WHERE {}", bounds(fixture)).unwrap();
+                let query = format!("CONSTRUCT {{ ?absent ?absent ?absent }}{body}");
+                let slot = lower(&query, bounds(fixture)).unwrap();
                 let mut substitute = evaluate(&slot, &data, &FixtureEncoder).unwrap();
                 assert_eq!(render(&slot, &substitute).unwrap(), input);
                 substitute.result = changed.result.clone();

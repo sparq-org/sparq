@@ -464,6 +464,9 @@ impl Plan {
     pub fn bounds(&self) -> Bounds {
         self.bounds
     }
+    pub(crate) fn quad_bound(&self) -> u32 {
+        self.bounds.credentials * self.bounds.quads_per_credential
+    }
     pub fn capacity(&self) -> Capacity {
         self.capacity
     }
@@ -509,16 +512,52 @@ impl Plan {
         }
     }
 
+    // SCAN proves distinct mappings. If the other input binds every
+    // column of this scan, each of its rows matches at most one scan row.
+    // A projection or UNION in place of a scan can retain duplicates.
+    fn unique_scan_match(&self, scan: NodeId, other: NodeId) -> bool {
+        let node = &self.nodes[scan as usize];
+        node.dataset_pattern().is_some() && self.keys_from_one_scan(other, &node.output.variables)
+    }
+
+    fn join_member_bound(&self, left: NodeId, right: NodeId, a: u32, b: u32) -> u32 {
+        let left_unique = self.unique_scan_match(left, right);
+        let right_unique = self.unique_scan_match(right, left);
+        let rows = match (left_unique, right_unique) {
+            (true, true) => a.min(b),
+            (true, false) => b,
+            (false, true) => a,
+            (false, false) => a.saturating_mul(b),
+        };
+        // Unequal predicates consume disjoint subsets of the quad budget.
+        // A one-to-one join spends two quads per pair. Otherwise the
+        // largest product occurs at the most even split.
+        match (self.fixed_predicate(left), self.fixed_predicate(right)) {
+            (Some(p), Some(q)) if p != q => {
+                let domain = self.quad_bound();
+                let half = domain / 2;
+                if left_unique && right_unique {
+                    rows.min(half)
+                } else {
+                    rows.min(half * domain.div_ceil(2))
+                }
+            }
+            _ => rows,
+        }
+    }
+
     /// Reserve every occurrence before a private reduction. Track the
     /// absolute row bound as well as whether it depends on the dataset.
     /// A VALUES arm contributes its public length, even in a mixed UNION.
     pub(crate) fn reserve_members(&mut self, input: NodeId) -> (u32, bool) {
-        use crate::plan_closed::ClosedOperator as C;
-        let domain = self.bounds.credentials * self.bounds.quads_per_credential;
+        use crate::plan_closed::{ClosedOperator as C, PathQuantifier};
+        let domain = self.quad_bound();
         let (rows, private) = match self.nodes[input as usize].operator {
             Operator::Scan(_)
             | Operator::Closed(C::DatasetScan { .. } | C::PathNegated { scope: None, .. }) => {
-                (domain, true)
+                // With no variables every match is the same empty mapping.
+                let ground = self.nodes[input as usize].output.variables.is_empty();
+                (if ground { 1 } else { domain }, true)
             }
             Operator::Unit => (1, false),
             Operator::Values(ref rows) => (rows.len() as u32, false),
@@ -548,9 +587,19 @@ impl Plan {
                     input,
                     context: None,
                     ..
-                }
-                | C::PathMatch { input, .. },
+                },
             ) => self.reserve_members(input),
+            Operator::Closed(C::PathMatch { input, ref ends }) => {
+                // A repeated variable keeps only the diagonal of the closure.
+                let diagonal = ends[0] == ends[1];
+                let (pairs, private) = self.reserve_members(input);
+                let rows = if diagonal {
+                    pairs.min(2 * domain)
+                } else {
+                    pairs
+                };
+                (rows, private)
+            }
             Operator::Concat { groups, .. } => self.reserve_members(groups),
             Operator::Ordered { input, limit, .. } | Operator::Slice { input, limit, .. } => {
                 let (rows, private) = self.reserve_members(input);
@@ -567,6 +616,26 @@ impl Plan {
                 scope: None,
                 ..
             }) => (2 * domain, true),
+            Operator::Closed(C::PathReach {
+                edges,
+                seed: None,
+                quantifier,
+                scope: None,
+            }) => {
+                // Without a fixed seed each positive walk starts and ends on
+                // a step. A nullable path also includes every graph node,
+                // even when that node is absent from the step relation.
+                let (steps, _) = self.reserve_members(edges);
+                let nodes = 2 * domain;
+                let endpoints = steps.min(nodes);
+                let positive = endpoints * endpoints;
+                let pairs = match quantifier {
+                    PathQuantifier::OneOrMore => positive,
+                    PathQuantifier::ZeroOrMore => positive + nodes,
+                    PathQuantifier::ZeroOrOne => steps.saturating_add(nodes),
+                };
+                (pairs.min(nodes * nodes), true)
+            }
             Operator::Closed(C::Union { left, right }) => {
                 let (a, lhs) = self.reserve_members(left);
                 let (b, rhs) = self.reserve_members(right);
@@ -575,14 +644,7 @@ impl Plan {
             Operator::Join(left, right) | Operator::Closed(C::Join { left, right }) => {
                 let (a, lhs) = self.reserve_members(left);
                 let (b, rhs) = self.reserve_members(right);
-                // Two scans with different fixed predicates consume
-                // disjoint subsets of the public quad budget. Their
-                // product is maximal at the most even split.
-                let rows = match (self.fixed_predicate(left), self.fixed_predicate(right)) {
-                    (Some(p), Some(q)) if p != q => (domain / 2) * domain.div_ceil(2),
-                    _ => a.saturating_mul(b),
-                };
-                (rows, lhs || rhs)
+                (self.join_member_bound(left, right, a, b), lhs || rhs)
             }
             _ => (self.nodes[input as usize].output.capacity, false),
         };
@@ -593,14 +655,10 @@ impl Plan {
             .rows_per_table
             .min(self.nodes[input as usize].output.capacity);
         if private && (rows >= domain || rows > current) {
-            self.reserve_dataset_rows(input, rows.div_ceil(domain));
+            let required = self.member_domains.entry(input as usize).or_default();
+            *required = (*required).max(rows.div_ceil(domain));
         }
         (rows, private)
-    }
-
-    pub(crate) fn reserve_dataset_rows(&mut self, id: NodeId, multiplier: u32) {
-        let required = self.member_domains.entry(id as usize).or_default();
-        *required = (*required).max(multiplier);
     }
 
     pub(crate) fn size_member_scans(&mut self) -> Result<(), crate::Error> {
@@ -639,7 +697,7 @@ impl Plan {
             self.reserve_members(self.result);
         }
         self.member_scans.clear();
-        let dataset = self.bounds.credentials * self.bounds.quads_per_credential;
+        let dataset = self.quad_bound();
         for (&index, &scans) in &self.member_domains {
             let overflow = || crate::Error::Capacity("private member rows".into());
             let domain = dataset.checked_mul(scans).ok_or_else(overflow)?;

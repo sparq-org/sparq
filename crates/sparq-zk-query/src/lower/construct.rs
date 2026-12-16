@@ -38,10 +38,22 @@ impl Builder {
         // A sorted slice must break complete ties on the columns that
         // actually reach the template, excluding hidden WHERE bindings.
         let source = &mut self.plan.nodes[input as usize];
+        let hides_bindings = source
+            .output
+            .variables
+            .iter()
+            .any(|v| !variables.contains(v));
         if matches!(source.operator, Operator::Ordered { .. }) {
             source.output.variables = variables;
         } else {
             self.plan.result = self.push(Operator::Project(input), variables)?;
+        }
+        // Different hidden bindings can produce the same graph. Keep the
+        // complete private bag through any window, then collapse equal
+        // projections unless each occurrence creates fresh template blanks.
+        if hides_bindings && blanks.is_empty() {
+            let projected = self.plan.result;
+            self.plan.result = self.push(Operator::Distinct(projected), self.schema(projected))?;
         }
         Ok(())
     }

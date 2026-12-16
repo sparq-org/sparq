@@ -313,7 +313,7 @@ pub fn evaluate_dataset(
         let input = |id: NodeId| &tables[id as usize].rows;
         let schema = |id: NodeId| &plan.nodes[id as usize].output.variables;
         let ceiling = if let Some(scans) = plan.member_scans.get(&index) {
-            plan.bounds.credentials * plan.bounds.quads_per_credential * scans
+            plan.quad_bound() * scans
         } else {
             plan.bounds.rows_per_table
         };

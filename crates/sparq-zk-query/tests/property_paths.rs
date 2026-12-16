@@ -131,6 +131,42 @@ fn endpoint_filtering_checks_the_full_private_closure() {
 }
 
 #[test]
+fn unseeded_paths_keep_all_pairs_before_a_private_slice() {
+    let chain = "<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:p> <urn:c> .\n";
+    let separate = "<urn:a> <urn:p> <urn:b> .\n<urn:c> <urn:p> <urn:d> .\n";
+    let bounds = Bounds {
+        rows_per_table: 2,
+        quads_per_credential: 2,
+        ..B
+    };
+    for (path, rdf, pairs) in [
+        ("<urn:p>+", CYCLE, 4),
+        ("<urn:p>*", chain, 6),
+        ("(<urn:p>?)+", chain, 6),
+        ("<urn:p>?", separate, 6),
+        ("(<urn:p>|^<urn:p>)+", chain, 9),
+    ] {
+        let query = format!("SELECT ?o {{ ?s {path} ?o }} ORDER BY ?s ?o LIMIT 2 OFFSET 2");
+        let (data, vocabulary) = dataset(rdf);
+        let plan = lower(&query, bounds).unwrap();
+        let buckets = vec![2; plan.nodes().len()];
+        let explicit = with_row_bounds(plan.clone(), bounds, &buckets).unwrap();
+        for p in [&plan, &explicit] {
+            let mut trace =
+                evaluate(p, &data, &FixtureEncoder).unwrap_or_else(|e| panic!("{query}: {e}"));
+            let answer = trace.release(p, &vocabulary, &FixtureEncoder).unwrap();
+            fixtures::assert_engine_sequence(&query, rdf, &answer);
+            assert_eq!(p.result_schema().capacity, 2);
+            assert!(trace.tables.iter().any(|t| t.rows.len() == pairs));
+        }
+        let ask = format!("ASK {{ ?s {path} ?o }}");
+        let plan = lower(&ask, bounds).unwrap();
+        let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
+        assert_engine(&ask, rdf, &trace.result);
+    }
+}
+
+#[test]
 fn property_path_wiring_is_committed_by_the_plan_hash() {
     for (original, renamed) in [
         (

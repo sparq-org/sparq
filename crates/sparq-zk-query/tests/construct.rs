@@ -245,5 +245,46 @@ fn graph_oracle_preserves_shared_input_blanks_and_template_scope() {
     }
 }
 
+#[test]
+fn template_projection_keeps_private_matches_until_after_the_window() {
+    let rdf = "<urn:a> <urn:p> <urn:x> .\n<urn:b> <urn:p> <urn:x> .\n\
+               <urn:c> <urn:p> <urn:y> .\n<urn:d> <urn:p> <urn:y> .\n";
+    let (data, vocabulary) = fixture_support::dataset(rdf);
+    for query in [
+        "CONSTRUCT { <urn:s> <urn:q> ?o } WHERE { ?s <urn:p> ?o }",
+        "CONSTRUCT { <urn:s> <urn:q> ?o } WHERE { ?s <urn:p> ?o } ORDER BY ?s LIMIT 3 OFFSET 1",
+        "CONSTRUCT { <urn:s> <urn:q> <urn:o> } WHERE { ?s <urn:p> ?o }",
+        "CONSTRUCT {} WHERE { ?s <urn:p> ?o }",
+    ] {
+        let plan = lower(query, B).unwrap();
+        let rows = vec![B.rows_per_table; plan.nodes().len()];
+        let explicit =
+            sparq_zk_query::plan_closed::with_row_bounds(plan.clone(), B, &rows).unwrap();
+        for p in [&plan, &explicit] {
+            assert_eq!(p.result_schema().capacity, B.rows_per_table);
+            let mut trace =
+                evaluate(p, &data, &SuiteEncoder).unwrap_or_else(|e| panic!("{query}: {e}"));
+            let answer = trace.release(p, &vocabulary, &SuiteEncoder).unwrap();
+            fixture_support::assert_engine_graph(query, rdf, &answer);
+            assert_eq!(
+                answer.encode_for_plan(p).unwrap(),
+                trace.witness_result(p).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn hidden_matches_create_separate_template_blanks() {
+    let rdf = "<urn:a> <urn:p> <urn:x> .\n<urn:b> <urn:p> <urn:x> .\n";
+    let (data, vocabulary) = fixture_support::dataset(rdf);
+    let query = "CONSTRUCT { _:b <urn:q> ?o } WHERE { ?s <urn:p> ?o }";
+    let plan = lower(query, B).unwrap();
+    let mut trace = evaluate(&plan, &data, &SuiteEncoder).unwrap();
+    let answer = trace.release(&plan, &vocabulary, &SuiteEncoder).unwrap();
+    fixture_support::assert_engine_graph(query, rdf, &answer);
+    assert!(matches!(trace.result, ResultValue::Construct(rows) if rows.len() == 2));
+}
+
 #[path = "support/fixture.rs"]
 mod fixture_support;

@@ -145,11 +145,20 @@ feeding a private sort, DISTINCT or an aggregate reserves enough slots
 for all requested quads. This includes a single implicit group and a
 DISTINCT whose ORDER BY uses only released columns. It covers intervening projections,
 filters, aliases and groups. A private inner join uses the product of its
-input bounds. Scans with different fixed predicates split the quad budget.
+input bounds unless the query gives a tighter limit. A direct scan contributes
+at most one match per row when the other input binds its entire variable
+tuple. Scans with different fixed predicates split the quad budget.
 A UNION adds its input bounds, including public VALUES.
 HAVING checks the full group table before filtering. An ordered subquery
 inside ASK retains the window even when the Boolean answer has one slot.
 Private slices over a fixed-start path reserve both endpoints per quad.
+With two variable endpoints, a private window or aggregate reserves
+space for all reachable pairs. Each positive walk starts and ends on
+a matched step. A nullable path also includes the identity pair for
+every subject and object in the graph.
+When a CONSTRUCT template omits WHERE bindings, the planner keeps
+matching rows through any ordered window and then removes duplicate
+template bindings. Templates with fresh blank nodes keep each occurrence.
 Direct path steps and existential scans also use the dataset bound.
 For longer fixed paths, backwards semijoins discard dead ends before
 forward joins enumerate each complete route with its multiplicity. A bare ASK over an acyclic basic graph pattern with
