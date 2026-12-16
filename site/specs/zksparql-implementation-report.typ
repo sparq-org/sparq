@@ -34,6 +34,7 @@ where the two differ.
 #include "_impl/zksparql-answers.typ"
 #include "_impl/zk-merkle-cryptosuite.typ"
 #include "_impl/zksparql-circuit-method.typ"
+#include "_impl/zksparql-circuit-opened-scans.typ"
 #include "_impl/zksparql-zkvm-method.typ"
 #include "_impl/zksparql-zkrdf-method.typ"
 #include "_impl/zksparql-disclosure-methods.typ"

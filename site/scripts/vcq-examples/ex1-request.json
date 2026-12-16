@@ -1,15 +1,15 @@
 {
   "@context": "https://w3id.org/sparq/vcq/v1",
   "type": "QueryRequest",
-  "query": "PREFIX cred: <https://www.w3.org/2018/credentials#>\n… ASK {\n  GRAPH ?licence {\n …",
+  "query": "PREFIX cred: <https://www.w3.org/2018/credentials#>\nPREFIX vdl: <https://w3id.org/vdl#>\n… ASK {\n  GRAPH ?credential {\n …",
   "trustedIssuers": [{
     "type": "IssuerKeys",
     "securingMechanism": ["DataIntegrityRdfc"],
-    "issuer": "https://licensing.example/",
+    "issuer": "https://www.mcw.gov.cy/mcw/rtd/",
     "verificationMethod": [{
-      "id": "https://licensing.example/keys#2026",
+      "id": "https://www.mcw.gov.cy/mcw/rtd/keys#2026",
       "type": "Multikey",
-      "controller": "https://licensing.example/",
+      "controller": "https://www.mcw.gov.cy/mcw/rtd/",
       "publicKeyMultibase": "z6Mk…"
     }]
   }],

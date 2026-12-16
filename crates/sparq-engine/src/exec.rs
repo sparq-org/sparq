@@ -248,7 +248,7 @@ pub(crate) mod multiplicity;
 // `Copy`) and re-install it around each item exactly like the `functions` / `view`
 // / `spatial` registries above, restoring the previous value on drop (rayon runs
 // some items on the installing thread itself).
-#[cfg(all(not(target_arch = "wasm32"), not(target_os = "zkvm")))]
+#[cfg(all(not(target_os = "zkvm"), any(not(target_arch = "wasm32"), feature = "wasm-volatile-builtins")))]
 pub(crate) mod query_now;
 
 // ---- Spatial index (sq-mg9) ----------------------------------------------------
@@ -702,7 +702,10 @@ pub fn is_builtin_cast(iri: &str) -> bool {
 /// per thread per process), rayon workers get independent streams, and `EXISTS`
 /// re-entry merely draws the next value — there is no layout- or query-dependent
 /// state to leak. Deliberately NOT deterministic or query-constant.
-#[cfg(all(not(target_arch = "wasm32"), not(target_os = "zkvm")))]
+///
+/// The module also generates the UUID()/STRUUID() values. On wasm32 (feature
+/// `wasm-volatile-builtins`) both draw entropy from getrandom's `wasm_js` backend.
+#[cfg(all(not(target_os = "zkvm"), any(not(target_arch = "wasm32"), feature = "wasm-volatile-builtins")))]
 mod rand_unit;
 /// Per-thread `REGEX()`/`REPLACE()` compile memo (sq-98w7z.1).
 ///

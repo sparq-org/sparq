@@ -52,7 +52,7 @@ required-features = ["server"]
 # binary planned joins with greedy GOO while every CLI-measured build planned them with the
 # cost-optimal DP — the two shipped surfaces disagreed on join order. See the feature's own
 # comment below.
-default = ["server", "jsonld", "algebra-rewrite", "explain-json", "dp-planner"]
+default = ["server", "jsonld", "algebra-rewrite", "explain-json", "dp-planner", "value-join"]
 # (sq-ixc3.19) `explain-json` (default ON): the STRUCTURED explain response —
 # `Accept: application/x-sparq-explain+json` on `/sparql` answers with sparq-engine's typed
 # plan tree (`explain_json::PlanNode`, sq-u4lgr/#902) as camelCase JSON
@@ -99,6 +99,11 @@ algebra-rewrite = ["sparq-engine/algebra-rewrite"]
 # the default set keeps it lit. The pure serialiser library build (`--no-default-features`) is
 # unaffected either way — this only changes which sparq-engine the QUERY path compiles against.
 dp-planner = ["sparq-engine/dp-planner"]
+# `value-join` (default ON): forwards sparq-engine's equality-FILTER value join, so
+# `FILTER(?a = ?b)` across otherwise disconnected pattern groups runs as a hash join
+# instead of a cross product. The engine library default stays OFF. It runs under the
+# server's query deadline and declines under `--max-query-rows` / `--max-query-bytes`.
+value-join = ["sparq-engine/value-join"]
 # (sq-vpx4) Compiles internal TEST SEAMS — currently the durable-write
 # failure-injection hook on the `--persist` seal path, exposed via
 # `AppState::with_config_inject_durable_failure` for the graceful-degradation
