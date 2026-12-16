@@ -355,6 +355,9 @@ PROFILE_TYPE = "https://licensing.example/vocab#DrivingLicence"
 # Probes whose realisation needs blank nodes in the data. Only their cases
 # carry them, because a blank node is outside some methods' credential profile.
 BLANK_PROBES = {"collection", "isBlank"}
+# SCALE=small fill per standard query (default 16 statements): queries whose
+# matches come from joins across fill matches need more.
+SMALL_FILL = {"sp2b/std-q05a": 48, "sp2b/std-q12a": 48}
 
 
 def line_bytes(t):
@@ -459,6 +462,22 @@ def write_case(root, family, cid, triples):
     return [len(c) for c in full]
 
 
+def trim(triples, query, family):
+    """The statements a probe query can touch: those whose predicate it names
+    (rdf:type also for `a`), or two role entities' statements when it has a
+    variable predicate. List and blank-node statements stay."""
+    named = set(re.findall(r"<([^<>\s]+)>", query))
+    if re.search(r"\ba\b", query):
+        named.add(RDF_TYPE)
+    keep_list = {RDF + "first", RDF + "rest"}
+    variable_predicate = re.search(r"[?$]\w+\s+[?$]\w+\s+[?$]\w+|[?$]p\b|!\s*[<(^]", query) is not None
+    two = {("iri", f"{family['inst']}role/{i}") for i in range(2)}
+    out = [t for t in triples
+           if t[1][1] in named or t[1][1] in keep_list or t[0][0] == "bnode"
+           or (variable_predicate and t[0] in two)]
+    return out or triples[:8]
+
+
 # -------------------------------------------------------------------- main
 
 
@@ -468,6 +487,11 @@ def build(out, name):
     (root / "queries").mkdir(parents=True, exist_ok=True)
     manifest = [("id", "kind", "probe", "class", "source")]
     budget = int(os.environ.get("CASE_TRIPLES", CREDS * (CRED_STATEMENTS - ENVELOPE) - 16))
+    # SCALE=small: no fill, and a probe's case keeps only the role statements
+    # whose predicate the query names (two role entities when the query has a
+    # variable predicate), for provers whose per-table row bucket is smaller
+    # than the common envelope's intermediate results.
+    small = os.environ.get("SCALE") == "small"
     std = list(fam["standard"]())
     texts = [(qid, text) for qid, _src, text in std]
     sizes = []
@@ -483,7 +507,8 @@ def build(out, name):
         for k in range(1 if cap == 0 else 2):
             own += instantiate(fam, qid, text, k)
         own += fam.get("extra", lambda: [])()
-        sizes.append(write_case(root, fam, f"std-{qid}", fill(fam, dedupe(own), cap, texts)))
+        own = dedupe(own)
+        sizes.append(write_case(root, fam, f"std-{qid}", fill(fam, own, min(cap, len(own) + SMALL_FILL.get(f"{name}/std-{qid}", 16)) if small else cap, texts)))
     plain = [t for t in role_triples(fam) if t[0][0] != "bnode" and t[2][0] != "bnode"]
     blank = role_triples(fam)
     for probe, cls, sig, template in PROBES:
@@ -494,7 +519,11 @@ def build(out, name):
         (root / "queries" / f"{fid}.rq").write_text(q + "\n")
         manifest.append((fid, "probe", probe, cls, "probes.py"))
         base = dedupe(blank if probe in BLANK_PROBES else plain)
-        sizes.append(write_case(root, fam, fid, fill(fam, base, limits.get(f"{name}/{fid}", budget), texts)))
+        if small:
+            base = trim(base, q, fam)
+            sizes.append(write_case(root, fam, fid, base))
+        else:
+            sizes.append(write_case(root, fam, fid, fill(fam, base, limits.get(f"{name}/{fid}", budget), texts)))
     (root / "manifest.tsv").write_text("\n".join("\t".join(r) for r in manifest) + "\n")
     flat = [n for s in sizes for n in s]
     return {"family": name, "queries": len(manifest) - 1, "cases": len(sizes),

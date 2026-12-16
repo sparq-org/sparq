@@ -7,8 +7,12 @@
 #   fast     every method's protocol layer (full, ecdsa-sd, bbs, zkrdf,
 #            zkvm-replay), the engine layer (full-reeval, zkvm-eval,
 #            tee-relation), circuit admission, then exact Groth16 proving
-#   circuit  Noir circuit proving (compile, prove, verify) of every admitted
-#            query, credential catalogue first
+#   circuit  the small-scale build (built-small/<family>-small, SCALE=small:
+#            no fill, a probe's case holds only the statements its predicates
+#            name): every method but exact once, then Noir circuit proving
+#            (compile, prove, verify) of every admitted query, credential
+#            catalogue first. The circuit's largest row bucket (32 rows per
+#            table) refuses most queries of the common envelope.
 set -uo pipefail
 PART=${1:?part}
 REPS=${2:-5}
@@ -40,7 +44,10 @@ case $PART in
     done ;;
   circuit)
     for fam in "${FAMILIES[@]}"; do
-      run "$fam" "$CIRCUIT_REPS" circuit CIRCUIT_PROVE=1
+      BUILT=$ROOT/bench/zk-paper/workloads/built-small run "$fam-small" "$REPS" full,ecdsa-sd,bbs,zkrdf,zkvm-replay,full-reeval,zkvm-eval,tee-relation CIRCUIT_PROVE=0
+    done
+    for fam in "${FAMILIES[@]}"; do
+      BUILT=$ROOT/bench/zk-paper/workloads/built-small run "$fam-small" "$CIRCUIT_REPS" circuit CIRCUIT_PROVE=1
     done ;;
   *) done_line error part; exit 0 ;;
 esac
