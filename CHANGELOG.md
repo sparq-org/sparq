@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-16
+
+A patch release that makes the published `@sparq-org/sparq` wasm and wasm-node bundles
+evaluate REGEX/REPLACE, the hash builtins, NOW/RAND/UUID/STRUUID and the `xsd:date` cast. It
+also carries every change merged since 0.1.8, listed below. This entry does not mean the
+release is published: verify the tagged run and every registry and release artifact.
+crates.io publication still waits on the bootstrap.
+
 ### Added
 
 - **@sparq-org/sparq (wasm, wasm-node):** the published bundles now evaluate
@@ -2221,7 +2229,8 @@ reproduce):
   single-pattern/FILTER comparisons short-circuit via index range-counting and are excluded
   from the claims above.
 
-[Unreleased]: https://github.com/sparq-org/sparq/compare/v0.1.8...HEAD
+[Unreleased]: https://github.com/sparq-org/sparq/compare/v0.1.9...HEAD
+[0.1.9]: https://github.com/sparq-org/sparq/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/sparq-org/sparq/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/sparq-org/sparq/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/sparq-org/sparq/compare/v0.1.5...v0.1.6
