@@ -58,7 +58,13 @@ fn eval_modifiers(
             // fully-FILTERed rows (`try_capped`, sq-7d3dj.30.8; ASK evaluates as
             // LIMIT 1 through here). LIMIT-without-ORDER-BY is order-insensitive so
             // any rows are valid.
-            if let Some(len) = length {
+            // A value join's cost is linear in its inputs and output, whereas the
+            // capped path probes seed blocks against the whole cross product.
+            #[cfg(feature = "value-join")]
+            let value_join = eq_component_join_shape(local, inner);
+            #[cfg(not(feature = "value-join"))]
+            let value_join = false;
+            if let (Some(len), false) = (length, value_join) {
                 if let Some(cap) = start.checked_add(*len) {
                     let mut capped = try_capped(graph, local, inner, cap, CapUse::Slice)?;
                     if root && capped.is_none() {
@@ -116,6 +122,22 @@ fn eval_modifiers(
         }
         other => eval_graph_pattern(graph, local, other),
     }
+}
+
+/// Whether a LIMIT's inner pattern (through a projection) is a conjunctive group
+/// that the equality value join will evaluate.
+#[cfg(feature = "value-join")]
+fn eq_component_join_shape(local: &LocalVocab, p: &GraphPattern) -> bool {
+    let p = match p {
+        GraphPattern::Project { inner, .. } => inner.as_ref(),
+        other => other,
+    };
+    if local.substitute_exists_domains || !is_conjunctive(p) {
+        return false;
+    }
+    let (mut patterns, mut filters) = (Vec::new(), Vec::new());
+    flatten_conjunction(p, &mut patterns, &mut filters);
+    eqjoin::component_join_plan(&patterns, &filters).is_some()
 }
 
 /// Attempts the bounded-heap ORDER BY optimisation for a `Slice` with a known
