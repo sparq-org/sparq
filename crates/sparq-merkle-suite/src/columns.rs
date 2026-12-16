@@ -15,9 +15,9 @@ pub use checks::{
     STATUS_DOMAIN,
 };
 
-pub const SUITE: &str = "schnorr-poseidon2-columns-v1";
+pub const SUITE: &str = "schnorr-poseidon2-columns-v2";
 /// Fixed schema for the complete licence projection, separate from the suite.
-pub const SCHEMA: u64 = u64::from_be_bytes(*b"LICENCE1");
+pub const SCHEMA: u64 = u64::from_be_bytes(*b"LICENCE2");
 pub const LICENCE: &str = "https://licensing.example/vocab#DrivingLicence";
 pub const DATE: &str = "https://schema.org/birthDate";
 pub const CAPACITY: usize = 64;

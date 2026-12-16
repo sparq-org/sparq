@@ -144,8 +144,8 @@ rejects additional required checks. ASK and unordered SELECT use a restricted
 SPARQL fragment with basic patterns, joins, unions and comparisons. SELECT cells
 are RDF term strings or null. Backend admission and capacity limits also apply.
 Only the exact adapter extends this fragment to bounded expressions, paths,
-ordering, slicing and nonempty CONSTRUCT via `Answer::Construct { nquads }`
-with canonical default-graph N-Quads. See its [query limits](../../skills/zk-answers/SKILL.md#exact-bounded-answers).
+ordering, slicing and CONSTRUCT via `Answer::Construct { nquads }`
+with canonical default-graph N-Quads. The empty string represents an empty graph. See its [query limits](../../skills/zk-answers/SKILL.md#exact-bounded-answers).
 Both `Circuit::prepare` and
 `Circuit::prepare_ecdsa` return `Rejection::UnsupportedQuery` for CONSTRUCT
 before compiling a key.

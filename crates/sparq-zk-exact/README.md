@@ -10,7 +10,7 @@ credentials and a minimum up to that maximum. For bearer use set `Checks::defaul
 `trust_list: None` and `input_commitment: None`.
 
 **Exact answers cover only the credentials the holder presents.** Omitted eligible credentials can change absence, counts and
-rankings. Require `min_credentials >= 1` for negation, OPTIONAL, MINUS, groups, aggregates, slices and conditional or
+rankings. Require `min_credentials >= 1` for negation, OPTIONAL, MINUS, groups, aggregates, slices including ORDER BY with LIMIT, and conditional or
 existence-valued expressions. A positive minimum still permits selection. For completeness require an issuer-certified collection
 or an agreed dataset. Use a query-visible credential count when the number matters.
 
@@ -22,14 +22,14 @@ ASK { ?driver schema:birthDate ?dob . FILTER(?dob <= "2009-05-23"^^xsd:date) }
 
 The age path accepts valid timezone-free four-digit positive years. Missing dates give false.
 Use `Plan::bounded(query, slots, max_results)` to preview shape and `Request::admit` for the full request.
-Reissue tables and regenerate keys for `algebra-64-bn254-v4`.
+Reissue tables under `LICENCE2` and regenerate keys for `algebra-64-bn254-v5`. Admission checks numeric, text and path bounds against the public schema.
 
 Admission refuses subqueries in EXISTS or NOT EXISTS that mention outer variables, including unprojected ones. Plans with variable
 predicates cannot use ordered comparisons, ORDER BY, MIN or MAX. Issuance rejects XSD literals outside the [table
 profile](../../skills/merkle-credentials/SKILL.md#signed-tables). The default merge deduplicates scoped triples.
-Fresh graph blanks link to issuers in
-`https://w3id.org/sparq/vcq#verifiedIssuers`. Read `Acceptance::select` for SELECT rows or `Acceptance::graph` for a nonempty
-CONSTRUCT result. Use `Construct::nquads()` for canonical bytes. The Boolean `answer` reports nonemptiness. See [limits and
+Slices break ties by projected term identity, which can differ from engine input order. Fresh graph blanks link to issuers in
+`https://w3id.org/sparq/vcq#verifiedIssuers`. Read `Acceptance::select` for SELECT rows or `Acceptance::graph` for a
+CONSTRUCT result, including an empty graph. Use `Construct::nquads()` for canonical bytes. The Boolean `answer` reports nonemptiness. See [limits and
 examples](../../skills/zk-answers/SKILL.md#exact-bounded-answers).
 
 ## ✨ Issuance and checks

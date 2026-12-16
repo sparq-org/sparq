@@ -836,6 +836,7 @@ fn exact_select_adapter() {
         "SELECT (COUNT(*) AS ?n) { VALUES ?x { 1 1 2 } }",
         "SELECT DISTINCT ?n { VALUES ?n { 1 3 3 } } ORDER BY DESC(?n) LIMIT 1",
         "CONSTRUCT { _:t <urn:p> ?v } WHERE { VALUES ?v { 1 1 } }",
+        "CONSTRUCT { <urn:s> <urn:p> ?v } WHERE { VALUES ?v {} }",
     ] {
         let mut template = sparq_zk_exact::Request {
             query: query.into(),
@@ -868,8 +869,13 @@ fn exact_select_adapter() {
         let store = Store::default();
         let checked = verify(&pm, &req, &p.encode(), &verifier(&store)).unwrap();
         if let Answer::Construct { nquads } = &mut p.result {
-            assert_eq!(nquads.lines().count(), 2);
-            *nquads = nquads.replace("urn:p", "urn:q");
+            if query.contains("VALUES ?v {}") {
+                assert!(nquads.is_empty());
+                *nquads = "<urn:s> <urn:p> <urn:t> .\n".into();
+            } else {
+                assert_eq!(nquads.lines().count(), 2);
+                *nquads = nquads.replace("urn:p", "urn:q");
+            }
             assert!(verify(&pm, &req, &p.encode(), &verifier(&Store::default())).is_err());
             continue;
         }

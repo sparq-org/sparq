@@ -13,6 +13,21 @@ pub const PAGES: [(&str, usize); 5] = [
     ("urn:payments:returned", 8),
     ("urn:payments:category", 16),
 ];
+/// Public lexical limits for the signed schema. Absence means the
+/// predicate provides no short-text guarantee.
+pub const TEXT_BYTES: usize = 12;
+pub const NAME: &str = "https://schema.org/name";
+pub fn text_limit(predicate: &str) -> Option<usize> {
+    (predicate == NAME || PAGES[1..].iter().any(|(name, _)| *name == predicate))
+        .then_some(TEXT_BYTES)
+}
+
+/// Ground payment facts can participate in canonical cuts even when
+/// several projected rows share the same ordered value.
+pub fn ground(predicate: &str) -> bool {
+    PAGES[2..].iter().any(|(name, _)| *name == predicate)
+}
+
 pub const TAG: u64 = u64::from_be_bytes(*b"EXACTTB2");
 pub const IRI: u64 = 1;
 pub const BLANK: u64 = 2;
@@ -152,14 +167,14 @@ fn numeric(s: &str, decimal: bool) -> Option<i128> {
         return None;
     }
     let fraction = b.trim_end_matches('0');
-    if fraction.len() > 18 {
+    if b.len() > 18 {
         return None;
     }
     let mut v = format!("{a}{fraction:0<18}").parse::<i128>().ok()?;
     if s.starts_with('-') {
         v = -v;
     }
-    (v.unsigned_abs() < (1 << 96)).then_some(v)
+    (v.unsigned_abs() < (1 << 109)).then_some(v)
 }
 
 fn string_key(s: &str) -> i128 {
@@ -300,6 +315,33 @@ impl Table {
                 && matches!(&q.object, Term::Literal(l) if l.datatype().as_str().starts_with(XSD))
             {
                 return Err(INVALID);
+            }
+            // Computed results have a wider reversible interval. The
+            // smaller input bound leaves headroom for a full sum.
+            if [INT, DEC, DEC_ZERO].iter().any(|&kind| t == Fr::from(kind)) {
+                let bound = Fr::from(1u128 << 96);
+                if v >= bound && -v >= bound {
+                    return Err(INVALID);
+                }
+            }
+            let predicate = q.predicate.as_str();
+            if ground(predicate) && (k == Fr::from(BLANK) || t == Fr::from(BLANK)) {
+                return Err(INVALID);
+            }
+            if text_limit(predicate).is_some() {
+                if predicate == NAME {
+                    if t != Fr::from(STRING) {
+                        return Err(INVALID);
+                    }
+                } else if terms
+                    .iter()
+                    .any(|x| matches!(x, Term::NamedNode(i) if i.as_str().len() > 30))
+                    || [LONG, LANG_LONG, OTHER, DURATION]
+                        .iter()
+                        .any(|&kind| t == Fr::from(kind))
+                {
+                    return Err(INVALID);
+                }
             }
             table.dictionary.extend(terms);
             for (i, (name, cap)) in PAGES.iter().enumerate() {

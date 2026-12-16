@@ -1,6 +1,6 @@
 use super::*;
 
-const N: usize = 12;
+const N: usize = TEXT_BYTES;
 fn pack(bytes: &[Wire]) -> Wire {
     (0..N).fold(constant(0), |v, i| {
         v * Fr::from(512) + bytes.get(i).cloned().unwrap_or_else(|| constant(0))
@@ -82,9 +82,9 @@ pub(super) fn call(f: &Function, args: &[Cell], live: &Bit) -> Result<Cell> {
         return Cell::choose(&literal, &string(value, constant(0))?, &Cell::empty());
     }
     let mut ok = string_arg(x, live)?;
-    let value = ok.select(&x.value, &constant(0))?;
-    let a = unpack(&value)?;
     let active = live & &ok;
+    let value = active.select(&x.value, &constant(0))?;
+    let a = unpack(&value)?;
     let result = match f {
         StrLang => {
             ok &= x.is(STRING)?;
@@ -93,10 +93,8 @@ pub(super) fn call(f: &Function, args: &[Cell], live: &Bit) -> Result<Cell> {
         LangMatches => {
             let y = &args[1];
             let valid = string_arg(y, live)?;
-            ok &= x.is(STRING)? & y.is(STRING)?;
-            let b = unpack(&valid.select(&y.value, &constant(0))?)?;
-            ascii(&a, &active)?;
-            ascii(&b, &active)?;
+            ok &= &valid;
+            let b = unpack(&(live & &valid).select(&y.value, &constant(0))?)?;
             let mut matched = Bit::TRUE;
             let lower = |b: &Wire| -> Result<Wire> {
                 Ok(
@@ -173,10 +171,8 @@ pub(super) fn call(f: &Function, args: &[Cell], live: &Bit) -> Result<Cell> {
             let mut selected = Bit::FALSE;
             let mut bounds = vec![];
             for arg in &args[1..] {
-                arg.is(OTHER)?
-                    .conditional_enforce_equal(&Bit::FALSE, live)?;
                 ok &= arg.is(INT)?;
-                bounds.push(arg.is(INT)?.select(&arg.value, &constant(0))?);
+                bounds.push((&active & arg.is(INT)?).select(&arg.value, &constant(0))?);
             }
             for b in &a {
                 let present = b.is_neq(&constant(0))?;
@@ -186,7 +182,7 @@ pub(super) fn call(f: &Function, args: &[Cell], live: &Bit) -> Result<Cell> {
                 if !bounds.is_empty() {
                     let delta = &position * Fr::from(SCALE) - &bounds[0];
                     let ge = |w: Wire| -> Result<Bit> {
-                        Ok((w + Fr::from(1u128 << 100)).bounded_bits(101)?[100].clone())
+                        Ok((w + Fr::from(1u128 << 111)).bounded_bits(112)?[111].clone())
                     };
                     let mut within = ge(delta.clone())?;
                     if bounds.len() > 1 {
@@ -223,7 +219,7 @@ pub(super) fn call(f: &Function, args: &[Cell], live: &Bit) -> Result<Cell> {
                 let valid = string_arg(arg, live)?;
                 ok &= &valid;
                 same &= tag(arg)?.is_eq(&lang)?;
-                for b in unpack(&valid.select(&arg.value, &constant(0))?)? {
+                for b in unpack(&(live & &valid).select(&arg.value, &constant(0))?)? {
                     all.push((b.is_neq(&constant(0))?, b));
                 }
             }
@@ -236,7 +232,7 @@ pub(super) fn call(f: &Function, args: &[Cell], live: &Bit) -> Result<Cell> {
             let y = &args[1];
             let valid = string_arg(y, live)?;
             ok &= &valid & (y.is(STRING)? | y.kind.is_eq(&x.kind)?);
-            let b = unpack(&valid.select(&y.value, &constant(0))?)?;
+            let b = unpack(&(live & &valid).select(&y.value, &constant(0))?)?;
             let mut found = Bit::FALSE;
             let mut first = constant(0);
             let mut size = constant(0);
@@ -278,7 +274,7 @@ pub(super) fn call(f: &Function, args: &[Cell], live: &Bit) -> Result<Cell> {
     Cell::choose(&ok, &result, &Cell::empty())
 }
 
-// Ascending physical input order is the profile choice. Separate occurrence
+// Sort the contributing arguments by their term keys. Separate occurrence
 // presence from string length so empty strings still introduce separators.
 pub(in crate::plan::eval) fn group(
     values: &[Cell],
@@ -286,12 +282,23 @@ pub(in crate::plan::eval) fn group(
     first: &[Bit],
     separator: &str,
 ) -> Result<Cell> {
-    let mut bytes = vec![];
-    let mut seen = Bit::FALSE;
+    let mut sorted: Vec<Cell> = Vec::new();
     for ((x, member), unique) in values.iter().zip(group).zip(first) {
         let on = member & unique & x.bound()?;
-        let ok = string_arg(x, &on)?;
-        ok.conditional_enforce_equal(&Bit::TRUE, &on)?;
+        string_arg(x, &on)?.conditional_enforce_equal(&Bit::TRUE, &on)?;
+        let mut next = Cell::choose(&on, x, &Cell::empty())?;
+        for prior in &mut sorted {
+            let swap = order::before(&next.id, &prior.id)?;
+            let lower = Cell::choose(&swap, &next, prior)?;
+            next = Cell::choose(&swap, prior, &next)?;
+            *prior = lower;
+        }
+        sorted.push(next);
+    }
+    let mut bytes = vec![];
+    let mut seen = Bit::FALSE;
+    for x in sorted {
+        let on = x.bound()?;
         for byte in separator.bytes() {
             bytes.push((&seen & &on, constant(u64::from(byte) + 1)));
         }

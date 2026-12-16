@@ -9,7 +9,7 @@ pub(crate) fn small_lt(x: &Wire, y: &Wire) -> Result<Bit> {
 
 // An injective interval per ordered family. Reversible IRI encodings
 // preserve byte order. Numeric promotion and error/unbound precede sorting.
-fn key(x: Cell, live: &Bit) -> Result<Wire> {
+pub(super) fn key(x: &Cell, live: &Bit) -> Result<Wire> {
     let iri = x.is(IRI)?;
     let payload = (live & &iri).select(&(&x.id - iri_base()), &constant(0))?;
     let _ = payload.bounded_bits(240)?;
@@ -19,10 +19,11 @@ fn key(x: Cell, live: &Bit) -> Result<Wire> {
     let mut ok = !x.bound()? | x.is(BLANK)? | iri;
     for (i, mode) in [
         x.numeric()?,
-        x.is(STRING)?,
         x.is(BOOL)?,
         x.is(DATETIME)? | x.is(LOCAL_TIME)?,
         x.is(DATE)?,
+        x.is(STRING)?,
+        x.short_language()?,
     ]
     .into_iter()
     .enumerate()
@@ -33,6 +34,8 @@ fn key(x: Cell, live: &Bit) -> Result<Wire> {
         )?;
         ok |= mode;
     }
+    // Equal nominal instants put the local value first.
+    v += Wire::from(x.is(DATETIME)?);
     ok.conditional_enforce_equal(&Bit::TRUE, live)?;
     live.select(&v, &constant(0))
 }
@@ -50,12 +53,12 @@ impl Database {
             let r = row.merge(outer)?;
             data.push(
                 keys.iter()
-                    .map(|(e, _)| key(self.expr(e, &r, graph)?, &r.live))
+                    .map(|(e, _)| key(&self.expr(e, &r, graph)?, &r.live))
                     .collect::<Result<Vec<_>>>()?,
             );
         }
         // Rank is the number strictly before this row. Ties remain tied
-        // for canonical release and are resolved by input position for Slice.
+        // until projection determines the canonical secondary key.
         for i in 0..rows.len() {
             for j in 0..i {
                 let mut eq = Bit::TRUE;
@@ -79,31 +82,67 @@ impl Database {
     }
 }
 
-pub(super) fn slice(rows: &mut [Row], start: usize, end: usize, ordered: bool) -> Result<()> {
-    let mut next = constant(0);
-    let mut keep = vec![];
-    for (i, r) in rows.iter().enumerate() {
-        let rank = if ordered {
-            let mut rank = constant(0);
-            for (j, other) in rows.iter().enumerate() {
-                let first = if j < i {
-                    !small_lt(&r.order, &other.order)?
-                } else {
-                    small_lt(&other.order, &r.order)?
-                };
-                rank += Wire::from(first & &other.live);
+// Canonical secondary order is over released term identities. Blank
+// labels are private, so only their presence contributes a key. All
+// encoded ids (including scoped ones) are below 2^249.
+pub(super) fn identity(x: &Cell) -> Result<Wire> {
+    x.is(BLANK)?.select(&constant(1), &x.id)
+}
+pub(super) fn before(a: &Wire, b: &Wire) -> Result<Bit> {
+    Ok(!(a - b + Fr::from(2).pow([249])).bounded_bits(250)?[249].clone())
+}
+
+pub(super) fn projected(rows: &[Row], projection: &[Var]) -> Result<Vec<Vec<Wire>>> {
+    rows.iter()
+        .map(|r| {
+            let mut tuple = Vec::with_capacity(projection.len());
+            for (i, &v) in projection.iter().enumerate() {
+                let cell = r.get(v);
+                let mut label = constant(i as u64 + 1);
+                for (j, &prior) in projection[..i].iter().enumerate().rev() {
+                    label = cell
+                        .id
+                        .is_eq(&r.get(prior).id)?
+                        .select(&constant(j as u64 + 1), &label)?;
+                }
+                tuple.push(cell.is(BLANK)?.select(&label, &cell.id)?);
             }
-            rank
-        } else {
-            next.clone()
-        };
-        next += Wire::from(r.live.clone());
-        keep.push(
-            !small_lt(&rank, &constant(start as u64))? & small_lt(&rank, &constant(end as u64))?,
-        );
+            Ok(tuple)
+        })
+        .collect()
+}
+
+// Count strictly preceding rows. Equal projected tuples have interchangeable
+// occurrences, but exactly the requested multiplicity must survive.
+pub(super) fn slice(
+    rows: &mut [Row],
+    start: usize,
+    end: usize,
+    ordered: bool,
+    keys: &[Vec<Wire>],
+) -> Result<()> {
+    let mut ranks = vec![constant(0); rows.len()];
+    for (i, r) in rows.iter().enumerate() {
+        for (j, other) in rows[..i].iter().enumerate() {
+            let (mut less, mut eq) = if ordered {
+                (
+                    small_lt(&r.order, &other.order)?,
+                    r.order.is_eq(&other.order)?,
+                )
+            } else {
+                (Bit::FALSE, Bit::TRUE)
+            };
+            for (x, y) in keys[i].iter().zip(&keys[j]) {
+                less |= &eq & before(x, y)?;
+                eq &= x.is_eq(y)?;
+            }
+            ranks[j] += Wire::from(&r.live & &less);
+            ranks[i] += Wire::from(&other.live & !less);
+        }
     }
-    for (r, on) in rows.iter_mut().zip(keep) {
-        r.live &= on;
+    for (r, rank) in rows.iter_mut().zip(ranks) {
+        r.live &=
+            !small_lt(&rank, &constant(start as u64))? & small_lt(&rank, &constant(end as u64))?;
     }
     Ok(())
 }

@@ -101,7 +101,7 @@ impl Cell {
     fn number(v: Wire, decimal: Bit, zero_scale: Bit) -> Result<Self> {
         // A bounded integral multiple of the fixed unit, including the
         // rounded quotient for AVG.
-        let _ = (&v + Fr::from(1u128 << 95)).bounded_bits(96)?;
+        let _ = (&v + Fr::from(1u128 << 109)).bounded_bits(110)?;
         Ok(Self {
             id: &v
                 + Fr::from(OFFSET)
@@ -114,20 +114,30 @@ impl Cell {
             value: v,
         })
     }
-    fn comparable(&self, b: &Self) -> Result<Bit> {
-        Ok((self.numeric()? & b.numeric()?)
+    fn comparable(&self, b: &Self, live: &Bit) -> Result<Bit> {
+        // The two signed instant keys share the same millisecond bias.
+        // With one missing zone both endpoints of the uncertainty
+        // interval are indeterminate, including for equality.
+        let mixed =
+            (self.is(DATETIME)? & b.is(LOCAL_TIME)?) | (self.is(LOCAL_TIME)? & b.is(DATETIME)?);
+        let delta = (live & &mixed).select(&(&self.value - &b.value), &constant(0))?;
+        let sign = (&delta + Fr::from(1u128 << 64)).bounded_bits(65)?;
+        let distance = sign[64].select(&delta, &(constant(0) - &delta))?;
+        let outside = (distance + Fr::from((1u128 << 64) - 50_400_001)).bounded_bits(65)?;
+        Ok((&mixed & &outside[64])
+            | (self.numeric()? & b.numeric()?)
             | (self.kind.is_eq(&b.kind)?
                 & (self.is(DATE)?
                     | self.is(DATETIME)?
                     | self.is(LOCAL_TIME)?
-                    | self.is(DURATION)?
                     | self.is(BOOL)?
                     | self.is(STRING)?
                     | self.short_language()?)))
     }
-    fn lt(&self, b: &Self) -> Result<Bit> {
+    fn lt(&self, b: &Self, live: &Bit) -> Result<Bit> {
         // Issued comparison keys have magnitude below 2^109.
-        let bits = (&self.value - &b.value + Fr::from(1u128 << 110)).bounded_bits(111)?;
+        let bits = (live.select(&(&self.value - &b.value), &constant(0))? + Fr::from(1u128 << 110))
+            .bounded_bits(111)?;
         Ok(!&bits[110])
     }
     fn compare(&self, cmp: &Comparison, b: &Self, live: &Bit) -> Result<Truth> {
@@ -136,11 +146,8 @@ impl Cell {
         if matches!(cmp, Comparison::Same) {
             return Ok(Truth(both, same));
         }
-        let valid = self.comparable(b)?;
-        let special = self.is(OTHER)? | b.is(OTHER)?;
-        let long = self.is(LONG)? | b.is(LONG)? | self.is(LANG_LONG)? | b.is(LANG_LONG)?;
+        let valid = self.comparable(b, live)?;
         let active = live & &both;
-        special.conditional_enforce_equal(&Bit::FALSE, &active)?;
         if matches!(cmp, Comparison::Eq) {
             let resource = self.is(IRI)? | self.is(BLANK)? | b.is(IRI)? | b.is(BLANK)?;
             let text = ((self.is(STRING)? | self.is(LONG)?) & (b.is(STRING)? | b.is(LONG)?))
@@ -148,13 +155,17 @@ impl Cell {
                 | self.short_language()?
                 | b.is(LANG_LONG)?
                 | b.short_language()?;
+            let disjoint = (self.is(DATE)? & (b.is(DATETIME)? | b.is(LOCAL_TIME)?))
+                | (b.is(DATE)? & (self.is(DATETIME)? | self.is(LOCAL_TIME)?));
+            let durations = self.is(DURATION)? & b.is(DURATION)?;
             return Ok(Truth(
-                both & (&valid | resource | text),
+                both & (&valid | resource | text | disjoint | durations | &same),
                 same | (valid & self.value.is_eq(&b.value)?),
             ));
         }
+        let long = self.is(LONG)? | b.is(LONG)? | self.is(LANG_LONG)? | b.is(LANG_LONG)?;
         long.conditional_enforce_equal(&Bit::FALSE, &active)?;
-        let lt = self.lt(b)?;
+        let lt = self.lt(b, &active)?;
         let eq = self.value.is_eq(&b.value)?;
         Ok(Truth(
             both & valid,
@@ -381,7 +392,13 @@ impl Database {
             }
             Test::And(a, b) | Test::Or(a, b) => {
                 let x = self.test(a, row, graph)?;
-                let y = self.test(b, row, graph)?;
+                let mut rhs = row.clone();
+                rhs.live &= if matches!(t, Test::And(..)) {
+                    !x.no()
+                } else {
+                    !x.yes()
+                };
+                let y = self.test(b, &rhs, graph)?;
                 let both = &x.0 & &y.0;
                 if matches!(t, Test::And(..)) {
                     Truth(both | x.no() | y.no(), x.yes() & y.yes())
@@ -395,8 +412,10 @@ impl Database {
                 let mut all_defined = Bit::TRUE;
                 let mut hit = Bit::FALSE;
                 for item in items {
+                    let mut rhs = row.clone();
+                    rhs.live &= !&hit & x.bound()?;
                     let test =
-                        x.compare(&Comparison::Eq, &self.expr(item, row, graph)?, &row.live)?;
+                        x.compare(&Comparison::Eq, &self.expr(item, &rhs, graph)?, &rhs.live)?;
                     hit |= test.yes();
                     all_defined &= test.0;
                 }
@@ -405,8 +424,6 @@ impl Database {
             Test::Bound(v) => Truth(Bit::TRUE, row.get(*v).bound()?),
             Test::Ebv(a) => {
                 let x = self.expr(a, row, graph)?;
-                x.is(OTHER)?
-                    .conditional_enforce_equal(&Bit::FALSE, &row.live)?;
                 Truth(
                     x.numeric()?
                         | x.is(BOOL)?
@@ -524,7 +541,8 @@ impl Database {
             }
             Op::Slice(start, end, child) => {
                 out = self.eval(child, outer, graph)?;
-                order::slice(&mut out, *start, *end, child.order().is_some())?;
+                let keys = order::projected(&out, &n.projection)?;
+                order::slice(&mut out, *start, *end, child.order().is_some(), &keys)?;
             }
             Op::Distinct(child) => {
                 for mut row in self.eval(child, outer, graph)? {
@@ -535,7 +553,17 @@ impl Database {
                 }
             }
             Op::Construct(items, child) => {
-                for (i, r) in self.eval(child, outer, graph)?.iter().enumerate() {
+                // Slice solutions before deduplication. Only successful
+                // template triples contribute tie keys. Fresh blank labels
+                // are template constants here, never physical row indices.
+                let (source, window) = match &child.op {
+                    Op::Slice(start, end, a) => (a, Some((*start, *end))),
+                    _ => (child, None),
+                };
+                let mut solutions = self.eval(source, outer, graph)?;
+                let mut keys = vec![];
+                for (i, r) in solutions.iter().enumerate() {
+                    let mut tuple = vec![];
                     for triple in items {
                         let mut row = Row::unit();
                         row.live = r.live.clone();
@@ -551,12 +579,29 @@ impl Database {
                             };
                             row.cells.insert(j, x);
                         }
+                        if window.is_some() {
+                            tuple.push(Wire::from(row.live.clone()));
+                            for (j, part) in triple.iter().enumerate() {
+                                if matches!(part, Template::Value(Atom::Var(_))) {
+                                    tuple.push(row.live.select(&row.get(j).id, &constant(0))?);
+                                }
+                            }
+                        }
                         out.push(row);
+                    }
+                    keys.push(tuple);
+                }
+                if let Some((start, end)) = window {
+                    order::slice(&mut solutions, start, end, source.order().is_some(), &keys)?;
+                    for (i, row) in out.iter_mut().enumerate() {
+                        row.live &= &solutions[i / items.len()].live;
                     }
                 }
             }
             Op::Project(child) => {
-                out = self.eval(child, &Row::unit(), graph)?;
+                let mut local = Row::unit();
+                local.live = outer.live.clone();
+                out = self.eval(child, &local, graph)?;
                 for row in &mut out {
                     row.cells.retain(|v, _| n.schema.contains(v));
                     row.live = row.merge(outer)?.live;
@@ -624,6 +669,10 @@ impl Database {
                 }
             }
         }
+        // Propagate the evaluation mask through nested EXISTS plans.
+        for row in &mut out {
+            row.live &= &outer.live;
+        }
         debug_assert!(out.len() <= n.bound);
         Ok(out)
     }
@@ -654,24 +703,28 @@ impl Database {
                 let x = values[i].clone();
                 on &= x.bound()?;
                 match agg.name {
-                    F::Sample => best = Cell::choose(&(&on & !best.bound()?), &x, &best)?,
-                    F::Max | F::Min => {
+                    F::Sample | F::Max | F::Min => {
                         let have = best.bound()?;
-                        let comparable = best.comparable(&x)?;
-                        comparable.conditional_enforce_equal(&Bit::TRUE, &(&on & &have))?;
-                        let better = if agg.name == F::Min {
-                            x.lt(&best)?
+                        let better = if agg.name == F::Sample {
+                            order::before(&order::identity(&x)?, &order::identity(&best)?)?
                         } else {
-                            !x.lt(&best)?
+                            let a = order::key(&x, &on)?;
+                            let b = order::key(&best, &have)?;
+                            let less = order::before(&a, &b)?
+                                | (a.is_eq(&b)? & order::before(&x.id, &best.id)?);
+                            if agg.name == F::Min {
+                                less
+                            } else {
+                                !less
+                            }
                         };
                         best = Cell::choose(&(&on & (!have | better)), &x, &best)?;
                     }
                     F::Sum | F::Avg => {
-                        x.is(OTHER)?.conditional_enforce_equal(&Bit::FALSE, &on)?;
                         bad |= &on & !x.numeric()?;
                         decimal |= &on & x.is(DEC)?;
                         integral_decimal |= &on & x.is(DEC_ZERO)?;
-                        sum += on.select(&x.value, &constant(0))?;
+                        sum += (&on & x.numeric()?).select(&x.value, &constant(0))?;
                     }
                     _ => (),
                 }

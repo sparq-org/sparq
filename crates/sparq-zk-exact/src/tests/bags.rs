@@ -1,3 +1,4 @@
+mod domains;
 use super::*;
 use crate::artifacts::local;
 use checks::valid;
@@ -420,6 +421,7 @@ fn exchange_and_layout() {
         (D, vec![7, 7]),
         (ORDER, vec![7, 7]),
         (GRAPH, vec![7, 7]),
+        (EMPTY_GRAPH, vec![7, 0]),
         (MATH, vec![7, 7]),
         (TEXT, vec![7, 7]),
         (TIME, vec![7, 7]),
@@ -488,12 +490,22 @@ fn exchange_and_layout() {
                         Some(Construct::from_nquads("<urn:a> <urn:b> <urn:c> .\n").unwrap());
                     assert!(owner.verify(&r, &changed).is_err());
                     assert_ne!(changed.graph, e.graph);
-                    assert!(
-                        Construct::from_nquads(&format!("{}{}", g.nquads(), g.nquads())).is_err()
-                    );
+                    if g.is_empty() {
+                        assert!(!e.answer);
+                        assert_eq!(doc["resultGraph"]["@graph"], serde_json::json!([]));
+                    } else {
+                        assert!(
+                            Construct::from_nquads(&format!("{}{}", g.nquads(), g.nquads()))
+                                .is_err()
+                        );
+                    }
                     for key in ["@id", "urn:payments:copy"] {
                         let mut bad = doc.clone();
-                        bad["resultGraph"]["@graph"][0][key] = serde_json::Value::Null;
+                        if g.is_empty() {
+                            bad["resultGraph"]["@graph"] = serde_json::json!([{}]);
+                        } else {
+                            bad["resultGraph"]["@graph"][0][key] = serde_json::Value::Null;
+                        }
                         assert!(stored
                             .verify(&owner, bad.to_string().as_bytes(), &r.domain, &store)
                             .is_err());
@@ -548,6 +560,7 @@ fn exchange_and_layout() {
 }
 
 const ORDER: &str = "SELECT DISTINCT ?v { ?s :amount ?v } ORDER BY DESC(?v) LIMIT 2";
+const EMPTY_GRAPH: &str = "CONSTRUCT { ?s :copy ?v } WHERE { ?s :amount ?v FILTER(?v < 0) }";
 const GRAPH: &str =
     "CONSTRUCT { _:r :copy ?v . _:r :source ?s . <urn:all> :value ?v } WHERE { ?s :amount ?v }";
 const MATH: &str = "SELECT (ROUND(?v / 2) AS ?n) (ABS(0 - ?v) AS ?a) { ?s :amount ?v } ORDER BY ?v";
@@ -555,10 +568,21 @@ const TEXT: &str = r#"SELECT (UCASE(?s) AS ?u) (STRLEN(?s) AS ?l) { VALUES ?s {"
 const TIME: &str = r#"SELECT (YEAR(?d) AS ?y) (HOURS(?d) AS ?h) (TZ(?d) AS ?z) (TIMEZONE(?d) AS ?t) { VALUES ?d {"2024-02-29T11:08:09-05:30"^^<http://www.w3.org/2001/XMLSchema#dateTime>} }"#;
 const PATH: &str = "SELECT ?a { <urn:s0> :account+ ?a }";
 const MORE:&[&str]=&[
-    ORDER,GRAPH,MATH,TEXT,TIME,PATH,
+    ORDER,GRAPH,MATH,TEXT,TIME,PATH,EMPTY_GRAPH,
+    "CONSTRUCT {} WHERE {}",
+    "CONSTRUCT { ?s :copy ?v } WHERE { VALUES ?s { 1 } }",
+    "SELECT ?x {{SELECT ?x {VALUES ?x {3 1 2}} ORDER BY ?x}} LIMIT 1",
+    r#"SELECT ?x { VALUES ?x { false true "b" "a" } } ORDER BY ?x"#,
+    r#"SELECT ?x { VALUES ?x { "a" true "b" false 5 } } ORDER BY ?x LIMIT 3"#,
+    r#"SELECT ?x { VALUES ?x { "a"@fr "b" "2024-01-01"^^<http://www.w3.org/2001/XMLSchema#date> "2024-01-01T00:00:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> true false 1 } } ORDER BY ?x"#,
+    r#"SELECT (LANGMATCHES("EN"@fr, "en") AS ?a) (LANGMATCHES("en","*"@fr) AS ?b) {}"#,
+    r#"SELECT (+?x AS ?p) { VALUES ?x { 1.50 "01"^^<http://www.w3.org/2001/XMLSchema#integer> "a" } }"#,
+    r#"SELECT ((?x = ?y) AS ?e) ((?y != ?x) AS ?n) { VALUES (?x ?y) { ("2024-01-01"^^<http://www.w3.org/2001/XMLSchema#date> "2024-01-01T00:00:00"^^<http://www.w3.org/2001/XMLSchema#dateTime>) } }"#,
+    "SELECT ?x { VALUES ?x {1 2 3} FILTER(?x IN (1,2,3,1/0)) }",
+    "SELECT (IF(?x=0,0,1/?x) AS ?n) { VALUES ?x {0 1} }",
     r#"SELECT (<http://www.w3.org/2001/XMLSchema#integer>(?x) AS ?n) (<http://www.w3.org/2001/XMLSchema#boolean>(?x) AS ?b) { VALUES ?x {-2.5 0 2 true} }"#,
     r#"SELECT (STRDT("thing",:kind) AS ?s) (SUBSTR("abc",1.6,1.4) AS ?t) {}"#,
-    r#"SELECT (GROUP_CONCAT(DISTINCT ?s; SEPARATOR=":") AS ?a) {VALUES ?s {"a" "a" "" "b"}}"#,
+    r#"SELECT (GROUP_CONCAT(DISTINCT ?s; SEPARATOR=":") AS ?a) {VALUES ?s {"" "a" "a" "b"}}"#,
     r#"SELECT (REPLACE(?s,"a","b") AS ?r) (ENCODE_FOR_URI(?s) AS ?e) {VALUES ?s {"aa" "a ?" "abb" "xyz"} FILTER(REGEX(?s,"^a"))}"#,
     r#"SELECT (STRLANG(?s,"en") AS ?t) { VALUES ?s {"a" "b"} BIND(STRLANG(?s,"en-GB") AS ?l) FILTER(LANGMATCHES(LANG(?l),"EN")) }"#,
     r#"SELECT (SHA256("abc") AS ?x) (SHA384("abc") AS ?y) (SHA512("abc") AS ?z) (IRI("urn:a") AS ?a) {}"#,
@@ -629,16 +653,13 @@ fn typed_refusals() {
         "INSERT DATA { <urn:s> :p 3 }",
         "SELECT DISTINCT ?v { ?s :amount ?v } ORDER BY ?s",
         "SELECT REDUCED ?v { ?s :amount ?v } ORDER BY ?s",
-        "CONSTRUCT {} WHERE {}",
         "ASK { <urn:absent> (:account?)+ <urn:absent> }",
         "SELECT (1.5e2 * 1.5e1 AS ?v) {}",
         "SELECT (?x * ?x AS ?v) { VALUES ?x {0.000000000000000001} }",
         "SELECT (UCASE(?s) AS ?v) { VALUES ?s {'straße'} }",
         "SELECT (CONCAT('abcdefghijkl','m') AS ?v) {}",
         "SELECT (STR(?s) AS ?v) { VALUES ?s {<urn:longer-than-twelve>} }",
-        "CONSTRUCT { ?s :copy ?v } WHERE { VALUES ?s { 1 } }",
         "SELECT ?v { ?s :amount ?v } ORDER BY ('abcdefghijklmnop')",
-        "SELECT ?v { ?s :amount ?v } ORDER BY ('a'@fr)",
     ] {
         assert_eq!(
             req(q, 1).shape().unwrap_err(),
@@ -677,12 +698,9 @@ fn typed_refusals() {
         );
     }
     let r = req("CONSTRUCT {?s :x ?v} WHERE {?s :missing ?v}", 1);
-    assert!(Relation::prepare(
-        &r,
-        &r.admit(r.verification_key).unwrap(),
-        &imported(1, &[], false)
-    )
-    .is_err());
+    let result = evaluate(&r, &[&imported(1, &[], false)]);
+    assert!(!result.statement.answer);
+    assert!(result.statement.release.graph.unwrap().is_empty());
 }
 
 #[test]
@@ -751,15 +769,10 @@ fn closure_never_drops_excess_vertices() {
             [3; 32],
         )
         .unwrap();
-        let c = Imported::import(&credential).unwrap();
+        let graph = sparq_core::Graph::load_str(&credential.document, "ntriples").unwrap();
         let r = req("ASK { <urn:s0> :category+ <urn:o0> }", 1);
-        let plan = r.admit(r.verification_key).unwrap();
-        let result = Relation::prepare(&r, &plan, &c);
-        if i == 7 {
-            assert!(result.unwrap().statement.answer);
-        } else {
-            assert!(result.is_err());
-        }
+        assert!(sparq_engine::ask(&graph, &r.query).unwrap());
+        assert!(matches!(r.admit(r.verification_key), Err(Error::Capacity)));
     }
 }
 
@@ -858,12 +871,14 @@ fn private_expression_bounds_do_not_truncate() {
         "SELECT ?x { ?s <urn:label> ?x } ORDER BY ?x",
     ] {
         let r = req(q, 1);
-        let plan = r.admit(r.verification_key).unwrap();
-        assert!(Relation::prepare(&r, &plan, &c).is_err(), "{q}");
+        assert!(
+            matches!(r.admit(r.verification_key), Err(Error::UnsupportedQuery)),
+            "{q}"
+        );
     }
     let graph = sparq_core::Graph::load_str(&doc, "ntriples").unwrap();
     for q in [
-        "SELECT (STRLEN(?x) AS ?n) { ?s <urn:unicode> ?x }",
+        "SELECT (STRLEN(?x) AS ?n) { ?s <https://schema.org/name> ?x }",
         "SELECT ?x { ?s <urn:label> ?x FILTER(?x = 'thirteenbytes') }",
         "SELECT (IF(false,UCASE(?x),'ok') AS ?n) { ?s <urn:unicode> ?x }",
     ] {
@@ -882,6 +897,9 @@ fn selection_and_comparison_admission() {
         "SELECT (AVG(?v) AS ?n) { ?s :amount ?v }",
         "ASK { OPTIONAL { ?s :account ?a } FILTER(!BOUND(?a)) }",
         "ASK { { SELECT ?s { ?s :amount ?v } LIMIT 1 } }",
+        ORDER,
+        "SELECT ?s { ?s :amount ?v } ORDER BY ?v LIMIT 1",
+        "CONSTRUCT { ?s :x ?v } WHERE { ?s :amount ?v } ORDER BY ?v LIMIT 1",
         "SELECT (EXISTS { ?s :amount ?v } AS ?hit) WHERE {}",
     ] {
         let mut r = req(q, 1);

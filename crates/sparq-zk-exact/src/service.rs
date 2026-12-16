@@ -496,8 +496,8 @@ impl StoredRequest {
             .map(crate::Construct::read)
             .transpose()?;
         let e = Evidence {
-            answer: if graph.is_some() {
-                true
+            answer: if let Some(g) = &graph {
+                !g.is_empty()
             } else if let Some(s) = &select {
                 !s.rows.is_empty()
             } else {

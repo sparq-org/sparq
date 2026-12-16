@@ -22,7 +22,9 @@ impl Database {
         };
         let mut nodes = vec![Cell::empty(); VERTICES];
         let mut reach = vec![vec![Bit::FALSE; VERTICES]; VERTICES];
-        for r in self.eval(edge, &Row::unit(), graph)? {
+        let mut local = Row::unit();
+        local.live = outer.live.clone();
+        for r in self.eval(edge, &local, graph)? {
             let from = intern(&mut nodes, &r.get(*x), &r.live)?;
             let to = intern(&mut nodes, &r.get(*y), &r.live)?;
             for (line, a) in reach.iter_mut().zip(from) {

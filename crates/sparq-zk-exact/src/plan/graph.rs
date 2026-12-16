@@ -34,7 +34,7 @@ fn resource(s: &str) -> Result<NamedOrBlankNode> {
     }
 }
 fn canonical(q: &[Quad]) -> Result<String> {
-    if q.is_empty() || q.iter().any(|t| t.graph_name != GraphName::DefaultGraph) {
+    if q.iter().any(|t| t.graph_name != GraphName::DefaultGraph) {
         return Err(Error::Encoding);
     }
     canonicalize_quads_appendix_a_with::<Sha256>(q, Some(&LIMITS)).map_err(|_| Error::Capacity)

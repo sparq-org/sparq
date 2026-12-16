@@ -19,7 +19,7 @@ pub use witness::{Agreement, Evidence, Imported, Inputs};
 
 pub const METHOD: &str = "urn:sparq:vcq:method:exact-g16:v1";
 pub const LINKABLE_METHOD: &str = "urn:sparq:vcq:method:exact-g16-linkable:v1";
-pub const PROFILE: &str = "algebra-64-bn254-v4";
+pub const PROFILE: &str = "algebra-64-bn254-v5";
 pub type Digest = [u8; 32];
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Error {

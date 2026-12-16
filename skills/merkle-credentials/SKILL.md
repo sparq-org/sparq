@@ -375,8 +375,10 @@ ML-DSA-44 issuer signature is post-quantum. Groth16 soundness remains classical.
 
 ## Signed tables
 
-The experimental, externally unaudited columns companion now uses the
-`EXACTMS4` signed message domain and `EXACTTB2` table domain. Reissue prior companions and regenerate
+Use the experimental, externally unaudited `LICENCE2` schema with
+`schnorr-poseidon2-columns-v2`, `ed25519-columns-link-v2` or
+`mldsa44-columns-link-v2`. The hidden signed message domain remains
+`EXACTMS4` and the table domain remains `EXACTTB2`. Reissue companions and regenerate
 exact setup artifacts. Keep `Opening::table` and `Opening::date_digest()`
 private. `columns::open` rebuilds the table, dictionary and fixed pages.
 Use `columns::table::PAGES` for the issuance limits. The first page covers
@@ -384,6 +386,19 @@ all 64 positions. Under `urn:payments:`, the account, amount and returned
 predicates each allow eight triples and category allows sixteen. Issuance
 refuses overflow. Other predicates use the full table. These are schema
 restrictions independent of the query. Issuance refuses opaque XSD values.
+Integer and decimal inputs need scaled magnitude below two to the ninety-sixth
+power at scale eighteen and at most eighteen written fractional digits.
+
+`columns::table::text_limit(predicate)` returns `Some(TEXT_BYTES)` for these
+four payment predicates and `columns::table::NAME` (schema.org name).
+Use plain strings of up to twelve UTF-8 bytes for that name predicate.
+Payment pages allow strings and language tags up to twelve bytes each, IRIs
+up to thirty bytes, numbers, booleans, dates and dateTimes. Use ground
+subjects and objects when `columns::table::ground(predicate)` is true
+(amount, returned and category). Account permits blanks. Other predicates
+give no short-text guarantee. They can still carry long strings and
+opaque non-XSD datatypes. Use term identity for opaque values. Admission
+refuses lexical operations requiring an unavailable key.
 Use strings, booleans, profile dates, whole-second dateTimes, canonical
 timezone durations, integers and decimals within the fixed-point bounds.
 Unsupported XSD datatypes and invalid lexical forms are outside this profile.

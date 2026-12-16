@@ -1,0 +1,440 @@
+//! Public range analysis. Join alternatives by union, including through
+//! aliases and correlated expressions. Filters never narrow a private domain.
+//! Any expression outside the guaranteed representation fails admission.
+use super::*;
+use ark_bn254::Fr;
+use ark_ff::{BigInteger, PrimeField};
+use table::{SCALE, TEXT_BYTES};
+
+type Domains = BTreeMap<Var, Domain>;
+const UNIT: u128 = SCALE as u128;
+const INPUT: u128 = (1 << 96) - 1;
+const OUTPUT: u128 = (1 << 109) - 1;
+
+#[derive(Clone, Copy, Default)]
+struct Domain {
+    // Maximum scaled magnitude and maximum written fractional digits.
+    magnitude: u128,
+    scale: u32,
+    text: usize,
+    string: bool,
+    iri: usize,
+    blank: bool,
+    unicode: bool,
+    tagged: bool,
+    opaque: bool,
+    duration: bool,
+    // Can be a literal whose lexical form isn't a string key.
+    typed: bool,
+}
+
+fn require(ok: bool) -> Result<()> {
+    ok.then_some(()).ok_or(NO)
+}
+impl Domain {
+    fn union(self, b: Self) -> Self {
+        Self {
+            magnitude: self.magnitude.max(b.magnitude),
+            scale: self.scale.max(b.scale),
+            text: self.text.max(b.text),
+            string: self.string || b.string,
+            iri: self.iri.max(b.iri),
+            blank: self.blank || b.blank,
+            unicode: self.unicode || b.unicode,
+            tagged: self.tagged || b.tagged,
+            opaque: self.opaque || b.opaque,
+            duration: self.duration || b.duration,
+            typed: self.typed || b.typed,
+        }
+    }
+    fn typed() -> Self {
+        Self {
+            typed: true,
+            ..Self::default()
+        }
+    }
+    fn numeric(magnitude: u128, scale: u32) -> Result<Self> {
+        require(magnitude <= OUTPUT && scale <= 18)?;
+        Ok(Self {
+            magnitude,
+            scale,
+            ..Self::typed()
+        })
+    }
+    fn text(text: usize, unicode: bool) -> Self {
+        Self {
+            text,
+            unicode,
+            string: true,
+            ..Self::default()
+        }
+    }
+    fn iri(iri: usize) -> Self {
+        Self {
+            iri,
+            ..Self::default()
+        }
+    }
+    fn any() -> Self {
+        Self {
+            magnitude: INPUT,
+            scale: 18,
+            text: usize::MAX,
+            string: true,
+            iri: usize::MAX,
+            blank: true,
+            unicode: true,
+            tagged: true,
+            opaque: true,
+            duration: true,
+            typed: true,
+        }
+    }
+    fn short(self) -> Result<()> {
+        require(self.text <= TEXT_BYTES && !self.opaque)
+    }
+    fn order(self) -> Result<()> {
+        self.short()?;
+        require(self.iri <= 30 && !self.duration)
+    }
+    fn term(t: &Term) -> Result<Self> {
+        let [_, k, v] = table::encode(t).map_err(|_| NO)?;
+        Ok(match t {
+            Term::NamedNode(i) => Self::iri(i.as_str().len()),
+            Term::Literal(l)
+                if l.language().is_some() || l.datatype() == oxrdf::vocab::xsd::STRING =>
+            {
+                let len = l.value().len().max(l.language().map_or(0, str::len));
+                Self {
+                    tagged: l.language().is_some(),
+                    ..Self::text(len, !l.value().is_ascii())
+                }
+            }
+            Term::Literal(l)
+                if [table::INT, table::DEC, table::DEC_ZERO]
+                    .iter()
+                    .any(|&i| k == Fr::from(i)) =>
+            {
+                let m = v.min(-v).into_bigint().to_bytes_le();
+                Self::numeric(
+                    u128::from_le_bytes(m[..16].try_into().unwrap()),
+                    l.value().split_once('.').map_or(0, |(_, f)| f.len() as u32),
+                )?
+            }
+            Term::Literal(l) => {
+                let opaque = k == Fr::from(table::OTHER);
+                require(
+                    !opaque
+                        || !l
+                            .datatype()
+                            .as_str()
+                            .starts_with("http://www.w3.org/2001/XMLSchema#"),
+                )?;
+                Self {
+                    opaque,
+                    duration: k == Fr::from(table::DURATION),
+                    ..Self::typed()
+                }
+            }
+            _ => Self::default(),
+        })
+    }
+    fn math(self, op: char, b: Self) -> Result<Self> {
+        let a = self.magnitude;
+        let scale = self.scale.max(b.scale);
+        match op {
+            '+' | '-' => Self::numeric(a + b.magnitude, scale),
+            '*' => {
+                // Bound the product using a rounded-up whole factor. The
+                // sum of written scales also bounds the engine mantissa.
+                let m = a
+                    .saturating_mul(b.magnitude.div_ceil(UNIT))
+                    .min(b.magnitude.saturating_mul(a.div_ceil(UNIT)));
+                Self::numeric(m, self.scale + b.scale)
+            }
+            '/' => {
+                // The smallest nonzero divisor is 10^-scale. This also
+                // bounds the shifted dividend for the engine's division.
+                Self::numeric(a.saturating_mul(10u128.pow(b.scale)), 18)
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+fn merge(mut a: Domains, b: &Domains) -> Domains {
+    for (&v, &d) in b {
+        let old = a.entry(v).or_default();
+        *old = old.union(d);
+    }
+    a
+}
+struct Analysis<'a>(&'a [Term], &'a Node);
+pub(super) fn check(program: &Program) -> Result<()> {
+    Analysis(&program.params, &program.root).node(&program.root, &Domains::new())?;
+    Ok(())
+}
+impl Analysis<'_> {
+    fn atom(&self, a: &Atom, vars: &Domains) -> Result<Domain> {
+        match a {
+            Atom::Var(v) => Ok(vars.get(v).copied().unwrap_or_default()),
+            Atom::Param(i) => Domain::term(&self.0[*i]),
+        }
+    }
+    fn test(&self, t: &Test, vars: &Domains) -> Result<()> {
+        match t {
+            Test::Not(t) => self.test(t, vars)?,
+            Test::And(a, b) | Test::Or(a, b) => {
+                self.test(a, vars)?;
+                self.test(b, vars)?;
+            }
+            Test::Exists(n) => {
+                self.node(n, vars)?;
+            }
+            Test::Compare(c, a, b) => {
+                for x in [a, b] {
+                    let d = self.expr(x, vars)?;
+                    if !matches!(c, Comparison::Same | Comparison::Eq) {
+                        d.short()?;
+                        require(!d.duration)?;
+                    }
+                }
+            }
+            Test::Ebv(x) => {
+                self.expr(x, vars)?;
+            }
+            Test::In(x, items) => {
+                self.expr(x, vars)?;
+                for item in items {
+                    self.expr(item, vars)?;
+                }
+            }
+            Test::Bound(_) => (),
+        }
+        Ok(())
+    }
+    fn expr(&self, e: &Expr, vars: &Domains) -> Result<Domain> {
+        let eval = |x| self.expr(x, vars);
+        match e {
+            Expr::Term(a) => self.atom(a, vars),
+            Expr::Truth(t) => {
+                self.test(t, vars)?;
+                Ok(Domain::typed())
+            }
+            Expr::If(t, a, b) => {
+                self.test(t, vars)?;
+                Ok(eval(a)?.union(eval(b)?))
+            }
+            Expr::Plus(a) => eval(a),
+            Expr::Math(op, a, b) => eval(a)?.math(*op, eval(b)?),
+            Expr::Coalesce(args) => args
+                .iter()
+                .try_fold(Domain::default(), |d, a| Ok(d.union(eval(a)?))),
+            Expr::Call(f, args) => {
+                use Function::*;
+                let ds = args.iter().map(eval).collect::<Result<Vec<_>>>()?;
+                let x = ds[0];
+                match f {
+                    IsIri | IsLiteral | IsNumeric | IsBlank => Ok(Domain::typed()),
+                    Abs => Domain::numeric(x.magnitude, x.scale),
+                    Round | Ceil | Floor => Domain::numeric(x.magnitude.div_ceil(UNIT) * UNIT, 0),
+                    Custom(_) => {
+                        require(!x.opaque && !x.string)?;
+                        Domain::numeric(x.magnitude.max(UNIT), 0)
+                    }
+                    Year | Month | Day | Hours | Minutes | Seconds => {
+                        Domain::numeric(9999 * UNIT, 0)
+                    }
+                    Timezone => Ok(Domain {
+                        duration: true,
+                        ..Domain::typed()
+                    }),
+                    Tz => Ok(Domain::text(6, false)),
+                    Datatype => {
+                        require(!x.opaque)?;
+                        Ok(Domain::iri(usize::MAX))
+                    }
+                    Lang => {
+                        x.short()?;
+                        Ok(Domain::text(if x.tagged { TEXT_BYTES } else { 0 }, false))
+                    }
+                    _ => {
+                        for d in &ds {
+                            d.short()?;
+                        }
+                        let mut text = Domain {
+                            tagged: x.tagged,
+                            ..Domain::text(x.text, x.unicode)
+                        };
+                        match f {
+                            StrLen => return Domain::numeric(TEXT_BYTES as u128 * UNIT, 0),
+                            LangMatches | Contains | StrStarts | StrEnds => {
+                                return Ok(Domain::typed())
+                            }
+                            UCase | LCase => require(!x.unicode)?,
+                            Str => {
+                                require(!x.typed)?;
+                                text = Domain::text(x.text.max(x.iri), x.unicode || x.iri > 0);
+                            }
+                            StrLang => text.tagged = true,
+                            EncodeForUri => text = Domain::text(x.text * 3, false),
+                            Concat => {
+                                text.text = ds.iter().map(|d| d.text).sum();
+                                text.unicode = ds.iter().any(|d| d.unicode);
+                            }
+                            Replace | SubStr | StrBefore | StrAfter => (),
+                            _ => return Err(NO),
+                        }
+                        text.short()?;
+                        Ok(text)
+                    }
+                }
+            }
+        }
+    }
+    fn node(&self, n: &Node, outer: &Domains) -> Result<Domains> {
+        let child = |a| self.node(a, outer);
+        let mut out = Domains::new();
+        match &n.op {
+            Op::Scan(page, atoms) => {
+                let name = match atoms[1] {
+                    Atom::Param(i) => match &self.0[i] {
+                        Term::NamedNode(i) => i.as_str(),
+                        _ => return Err(NO),
+                    },
+                    _ => "",
+                };
+                let (mut subject, mut object) = match table::text_limit(name) {
+                    Some(len) if *page != 0 => (
+                        Domain::iri(30),
+                        Domain {
+                            text: len,
+                            iri: 30,
+                            opaque: false,
+                            duration: false,
+                            ..Domain::any()
+                        },
+                    ),
+                    Some(len) => (Domain::iri(usize::MAX), Domain::text(len, true)),
+                    None => (Domain::iri(usize::MAX), Domain::any()),
+                };
+                subject.blank = !table::ground(name);
+                object.blank = subject.blank && name != table::NAME;
+                for (a, d) in atoms.iter().zip([subject, Domain::iri(usize::MAX), object]) {
+                    if let Atom::Var(v) = a {
+                        out.insert(*v, d);
+                    }
+                }
+            }
+            Op::Values(rows) => {
+                for (v, a) in rows.iter().flatten() {
+                    let d = out.entry(*v).or_default();
+                    *d = d.union(self.atom(a, outer)?);
+                }
+            }
+            Op::Binary(op, a, b) => {
+                out = merge(child(a)?, &child(b)?);
+                if let Binary::Optional(Some(t)) = op {
+                    self.test(t, &merge(out.clone(), outer))?;
+                }
+            }
+            Op::Filter(t, a) => {
+                out = child(a)?;
+                self.test(t, &merge(out.clone(), outer))?;
+            }
+            Op::Order(keys, a) => {
+                out = child(a)?;
+                let vars = merge(out.clone(), outer);
+                for (e, _) in keys {
+                    self.expr(e, &vars)?.order()?;
+                }
+            }
+            Op::Graph(atom, a) => {
+                out = child(a)?;
+                if let Atom::Var(v) = atom {
+                    out.insert(
+                        *v,
+                        Domain {
+                            blank: true,
+                            ..Domain::iri(usize::MAX)
+                        },
+                    );
+                }
+            }
+            Op::Project(a) => out = self.node(a, &Domains::new())?,
+            Op::Slice(start, end, a) => {
+                out = child(a)?;
+                // A single final tuple can label blanks by first occurrence
+                // within that tuple. For larger cuts, or a subquery reused in
+                // a join, require ground keys to avoid private label choices.
+                if end > start
+                    && (*start != 0 || *end < a.bound)
+                    && !(std::ptr::eq(n, self.1) && end - start == 1)
+                {
+                    require(
+                        n.projection
+                            .iter()
+                            .all(|v| !out.get(v).is_some_and(|d| d.blank)),
+                    )?;
+                }
+            }
+            Op::Distinct(a) | Op::Hide(_, _, a) | Op::Construct(_, a) => out = child(a)?,
+            Op::Extend(v, e, a) => {
+                out = child(a)?;
+                out.insert(*v, self.expr(e, &merge(out.clone(), outer))?);
+            }
+            Op::Closure(_, _, _, _, _, _, edge) => {
+                self.node(edge, &Domains::new())?;
+                for v in &n.schema {
+                    out.insert(*v, Domain::any());
+                }
+            }
+            Op::Group(keys, aggs, a) => {
+                let vars = child(a)?;
+                for v in keys {
+                    out.insert(*v, vars.get(v).copied().unwrap_or_default());
+                }
+                let count = a.bound;
+                for agg in aggs {
+                    let x = agg
+                        .arg
+                        .as_ref()
+                        .map(|e| self.expr(e, &vars))
+                        .transpose()?
+                        .unwrap_or_default();
+                    let d = match &agg.name {
+                        F::Count => Domain::numeric(count as u128 * UNIT, 0)?,
+                        F::Sum | F::Avg => {
+                            let sum = Domain::numeric(x.magnitude * count as u128, x.scale)?;
+                            if agg.name == F::Avg {
+                                Domain::numeric(x.magnitude, 18)?
+                            } else {
+                                sum
+                            }
+                        }
+                        F::Min | F::Max => {
+                            x.order()?;
+                            require(!x.blank)?;
+                            x
+                        }
+                        F::Sample => {
+                            require(!x.blank)?;
+                            x
+                        }
+                        F::GroupConcat { separator } => {
+                            x.short()?;
+                            require(!x.typed && x.iri == 0)?;
+                            let sep = separator.as_deref().unwrap_or(" ");
+                            let size = count * x.text + count.saturating_sub(1) * sep.len();
+                            require(size <= TEXT_BYTES)?;
+                            Domain::text(size, x.unicode || !sep.is_ascii())
+                        }
+                        _ => return Err(NO),
+                    };
+                    out.insert(agg.out, d);
+                }
+            }
+        }
+        out.retain(|v, _| n.schema.contains(v));
+        Ok(out)
+    }
+}

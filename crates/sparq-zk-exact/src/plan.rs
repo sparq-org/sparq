@@ -13,6 +13,7 @@ use spargebra::{
 use sparq_merkle_suite::columns::table::{self, PAGES};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod bounds;
 mod eval;
 mod graph;
 pub use graph::Construct;
@@ -46,6 +47,7 @@ enum Expr {
     If(Box<Test>, Box<Self>, Box<Self>),
     Coalesce(Vec<Self>),
     Call(Function, Vec<Self>),
+    Plus(Box<Self>),
     Math(char, Box<Self>, Box<Self>),
 }
 #[derive(Debug, Clone, PartialEq)]
@@ -118,6 +120,7 @@ struct Node {
     correlation: Scope,
     reads: BTreeSet<usize>,
     multiplicity: Multiplicity,
+    projection: Vec<Var>,
     op: Op,
 }
 #[derive(Debug, Clone)]
@@ -165,6 +168,18 @@ struct Context {
     graph: Option<Atom>,
     outer: Scope,
 }
+fn boolean_literal(e: &E) -> Option<bool> {
+    let E::Literal(l) = e else { return None };
+    if l.datatype() != oxrdf::vocab::xsd::BOOLEAN {
+        return None;
+    }
+    match l.value() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 impl Compiler {
     fn var(&mut self, v: &Variable) -> Var {
         let id = self.index(v.as_str().into());
@@ -218,6 +233,15 @@ impl Compiler {
         self.requires_selection |= matches!(e, E::Exists(..) | E::If(..) | E::And(..) | E::Or(..));
         Ok(match e {
             E::Variable(_) | E::Literal(_) | E::NamedNode(_) => Expr::Term(self.atom(e)?),
+            E::If(a, b, d) if boolean_literal(a).is_some() => self.expr(
+                if boolean_literal(a) == Some(true) {
+                    b
+                } else {
+                    d
+                },
+                c,
+                n,
+            )?,
             E::If(a, b, d) => Expr::If(
                 Box::new(self.test(a, c, n)?),
                 Box::new(self.expr(b, c, n)?),
@@ -228,17 +252,10 @@ impl Compiler {
                     .map(|x| self.expr(x, c, n))
                     .collect::<Result<_>>()?,
             ),
-            E::UnaryPlus(a) | E::UnaryMinus(a) => {
+            E::UnaryPlus(a) => Expr::Plus(Box::new(self.operand(a, false, c, n)?)),
+            E::UnaryMinus(a) => {
                 let zero = Expr::Term(self.param(oxrdf::Literal::from(0).into())?);
-                Expr::Math(
-                    if matches!(e, E::UnaryPlus(_)) {
-                        '+'
-                    } else {
-                        '-'
-                    },
-                    Box::new(zero),
-                    Box::new(self.operand(a, false, c, n)?),
-                )
+                Expr::Math('-', Box::new(zero), Box::new(self.operand(a, false, c, n)?))
             }
             E::Add(a, b) | E::Subtract(a, b) | E::Multiply(a, b) | E::Divide(a, b) => {
                 self.charge(n * 24)?;
@@ -365,11 +382,11 @@ impl Compiler {
                     _ => return Err(NO),
                 };
                 // Reject out-of-profile public operands before compiling
-                // keys. Private lexical bounds are checked on active rows.
+                // keys. The domain pass also checks derived operands.
                 for arg in args {
                     if let E::Literal(l) = arg {
                         let [_, kind, _] = table::encode(&l.clone().into()).map_err(|_| NO)?;
-                        if (matches!(f, UCase | LCase | LangMatches) && !l.value().is_ascii())
+                        if (matches!(f, UCase | LCase) && !l.value().is_ascii())
                             || (!matches!(f, IsIri | IsBlank | IsLiteral)
                                 && kind == table::OTHER.into())
                             || (!matches!(f, IsIri | IsBlank | IsLiteral | IsNumeric | Datatype)
@@ -421,6 +438,8 @@ impl Compiler {
                 self.requires_selection = true;
                 Test::Not(Box::new(self.test(a, c, n)?))
             }
+            E::And(a, _) if boolean_literal(a) == Some(false) => self.test(a, c, n)?,
+            E::Or(a, _) if boolean_literal(a) == Some(true) => self.test(a, c, n)?,
             E::And(a, b) => Test::And(Box::new(self.test(a, c, n)?), Box::new(self.test(b, c, n)?)),
             E::Or(a, b) => Test::Or(Box::new(self.test(a, c, n)?), Box::new(self.test(b, c, n)?)),
             E::In(a, items) => {
@@ -546,7 +565,12 @@ impl Compiler {
                 }
             }
         }
+        let projection = match &op {
+            Op::Distinct(a) | Op::Slice(_, _, a) => a.projection.clone(),
+            _ => schema.iter().copied().collect(),
+        };
         Ok(Node {
+            projection,
             op,
             schema,
             bound,
@@ -770,7 +794,6 @@ impl Compiler {
                         let t = &self.params[*i];
                         let [_, kind, _] = table::encode(t).map_err(|_| NO)?;
                         if matches!(t, Term::NamedNode(iri) if iri.as_str().len() > 30)
-                            || kind >= table::LANG_BASE.into()
                             || [table::LONG, table::OTHER, table::LANG_LONG, table::DURATION]
                                 .into_iter()
                                 .any(|k| kind == k.into())
@@ -804,9 +827,7 @@ impl Compiler {
                 let a = self.node(inner, c)?;
                 let (schema, bound) = (a.schema.clone(), a.bound);
                 let end = length.map_or(bound, |len| start.saturating_add(len).min(bound));
-                if a.order().is_some() {
-                    self.charge(bound * bound)?;
-                }
+                self.charge(bound * bound * (1 + schema.len()))?;
                 self.build(
                     c,
                     Op::Slice((*start).min(bound), end, Box::new(a)),
@@ -834,7 +855,10 @@ impl Compiler {
                     return Err(NO);
                 }
                 let bound = a.bound;
-                self.build(c, Op::Project(Box::new(a)), schema, bound, Occurrences)
+                let mut node =
+                    self.build(c, Op::Project(Box::new(a)), schema, bound, Occurrences)?;
+                node.projection = variables.iter().map(|v| self.vars[v.as_str()]).collect();
+                Ok(node)
             }
             G::Extend {
                 inner,
@@ -903,7 +927,7 @@ impl Compiler {
                                 if separator.as_ref().is_some_and(|s| s.len() > 12) {
                                     return Err(NO);
                                 }
-                                self.charge(a.bound * bound * 128)?;
+                                self.charge(a.bound * bound * (128 + a.bound * 8))?;
                             }
                             (
                                 name.clone(),
@@ -958,7 +982,7 @@ impl Node {
     fn order(&self) -> Option<&[(Expr, bool)]> {
         match &self.op {
             Op::Order(keys, _) => Some(keys),
-            Op::Project(a) if matches!(a.op, Op::Order(..)) => a.order(),
+            Op::Project(a) | Op::Filter(_, a) | Op::Extend(_, _, a) => a.order(),
             Op::Slice(_, _, a) | Op::Distinct(a) => a.order(),
             _ => None,
         }
@@ -968,6 +992,7 @@ impl Expr {
     fn reads(&self, set: &mut BTreeSet<usize>) {
         match self {
             Self::Truth(t) => t.reads(set),
+            Self::Plus(a) => a.reads(set),
             Self::If(t, a, b) => {
                 t.reads(set);
                 a.reads(set);
@@ -1030,7 +1055,7 @@ impl Program {
                 pattern,
                 template,
                 ..
-            } if !template.is_empty() => (pattern, None, Some(template)),
+            } => (pattern, None, Some(template)),
             Query::Select {
                 dataset: None,
                 pattern,
@@ -1085,6 +1110,18 @@ impl Program {
                     part(&triple.object)?,
                 ]);
             }
+            // A graph slice only observes variables used by its template.
+            if matches!(root.op, Op::Slice(..)) {
+                compiler.charge(root.bound * root.bound * items.len() * 4)?;
+                root.projection.clear();
+                for part in items.iter().flatten() {
+                    if let Template::Value(Atom::Var(v)) = part {
+                        if !root.projection.contains(v) {
+                            root.projection.push(*v);
+                        }
+                    }
+                }
+            }
             let bound = root.bound * items.len();
             if items.len() > 32 || bound > 256 {
                 return Err(Error::Capacity);
@@ -1123,6 +1160,7 @@ impl Program {
             output,
             slots: slots as usize,
         };
+        bounds::check(&program)?;
         // Constant and VALUES-only queries have no private inputs. Refuse
         // unrepresentable intermediate values before allocating setup keys.
         // A named graph can depend on the issuer relation without page reads.
@@ -1237,6 +1275,17 @@ impl Compiler {
                 }
             }
             Path::OneOrMore(a) | Path::ZeroOrMore(a) | Path::ZeroOrOne(a) => {
+                // Nullable edges use the active graph's identity domain.
+                // A correlated endpoint would also require agreement on
+                // whether a substituted, absent endpoint enters that domain.
+                if nullable(p)
+                    && [s.variable(), o.variable()]
+                        .into_iter()
+                        .flatten()
+                        .any(|v| c.outer.contains(&v))
+                {
+                    return Err(NO);
+                }
                 // The edge table enumerates graph vertices. A nullable edge
                 // inside + could also match a fixed, absent endpoint.
                 if matches!(p, Path::OneOrMore(_)) && nullable(a) {
@@ -1252,6 +1301,10 @@ impl Compiler {
                     a,
                     Atom::Var(y),
                 )?;
+                // Every solution introduces at most two endpoints.
+                if edge.bound * 2 > VERTICES {
+                    return Err(Error::Capacity);
+                }
                 let zero = !matches!(p, Path::OneOrMore(_));
                 let star = !matches!(p, Path::ZeroOrOne(_));
                 let cap = if c.graph.is_some() {

@@ -95,7 +95,7 @@ impl Select {
     }
     // Minimize within blank-only ties. Then issue b0, b1, ... by first
     // occurrence in row/column order. The mapping stays in the witness.
-    fn canonical(&self, ranks: &[Fr]) -> Result<(Self, Vec<BlankNode>, Vec<usize>)> {
+    fn canonical(&self, ranks: &[Fr], ordered: bool) -> Result<(Self, Vec<BlankNode>, Vec<usize>)> {
         let mut names = vec![];
         for t in self.rows.iter().flatten().flatten() {
             if let Term::BlankNode(b) = t {
@@ -119,7 +119,7 @@ impl Select {
                         _ => None,
                     })
                     .collect::<Vec<_>>();
-                (ranks[i], term_order(row), blanks)
+                (ranks[i], term_order(row, ordered), blanks)
             });
             let mut candidate = self.clone();
             let mut labels = vec![];
@@ -144,13 +144,18 @@ impl Select {
         Ok((result, map, indices))
     }
 }
-fn term_order(row: &[Option<Term>]) -> Vec<(u8, String)> {
+fn term_order(row: &[Option<Term>], ordered: bool) -> Vec<(u8, Fr, String)> {
     row.iter()
         .map(|cell| match cell {
-            None => (0, String::new()),
-            Some(Term::BlankNode(_)) => (1, String::new()),
-            Some(t @ Term::NamedNode(_)) => (2, t.to_string()),
-            Some(t) => (3, t.to_string()),
+            None => (0, Fr::from(0), String::new()),
+            Some(Term::BlankNode(_)) => (1, Fr::from(0), String::new()),
+            Some(t) if ordered => (
+                2,
+                encode(t).map_or(Fr::from(0), |triple| triple[0]),
+                String::new(),
+            ),
+            Some(t @ Term::NamedNode(_)) => (2, Fr::from(0), t.to_string()),
+            Some(t) => (3, Fr::from(0), t.to_string()),
         })
         .collect()
 }
@@ -204,7 +209,7 @@ impl Program {
             }
             if !self.ordered
                 && !self.construct()
-                && s.canonical(&vec![Fr::from(0); s.rows.len()])?.0 != *s
+                && s.canonical(&vec![Fr::from(0); s.rows.len()], false)?.0 != *s
             {
                 return Err(Error::Encoding);
             }
@@ -214,7 +219,7 @@ impl Program {
             let mut blanks = vec![];
             for run in s.rows.chunk_by(|a, b| !self.ordered && a == b) {
                 if self.ordered {
-                    let key = term_order(&run[0]);
+                    let key = term_order(&run[0], true);
                     // Public adjacent descent requires a strict hidden key change.
                     words.push(Fr::from(if prior.is_some_and(|p| p > key) {
                         2u64
@@ -381,7 +386,7 @@ impl Program {
             let (g, map) = Construct::build(result)?;
             (self.checked(None, Some(g))?, map)
         } else {
-            let (select, map, indices) = result.canonical(&ranks)?;
+            let (select, map, indices) = result.canonical(&ranks, self.ordered)?;
             let mut release = self.release(Some(select))?;
             if self.ordered {
                 for (position, index) in indices.into_iter().enumerate() {

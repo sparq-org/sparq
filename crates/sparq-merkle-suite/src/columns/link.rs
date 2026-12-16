@@ -53,8 +53,8 @@ impl SigningKey {
 impl Key {
     pub fn suite(&self) -> &'static str {
         match self {
-            Self::Ed25519(_) => "ed25519-columns-link-v1",
-            Self::MlDsa44(_) => "mldsa44-columns-link-v1",
+            Self::Ed25519(_) => "ed25519-columns-link-v2",
+            Self::MlDsa44(_) => "mldsa44-columns-link-v2",
         }
     }
     pub fn signature_bytes(&self) -> usize {

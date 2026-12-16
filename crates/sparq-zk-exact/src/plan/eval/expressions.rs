@@ -1,5 +1,5 @@
-//! A failed expression is an unbound cell. Unsupported private lexical
-//! ranges instead fail the whole relation, including under negation.
+//! Expression errors produce an unbound cell. The compiler validates
+//! representable intervals before any wallet input is read.
 use super::*;
 use crate::plan::{Expr, Function};
 use ark_ff::{BigInteger, PrimeField};
@@ -27,12 +27,12 @@ fn integer(n: Wire) -> Result<Cell> {
     Cell::number(n * Fr::from(SCALE), Bit::FALSE, Bit::FALSE)
 }
 fn magnitude(v: &Wire) -> Result<(Wire, Bit)> {
-    let bits = (v + Fr::from(1u128 << 97)).bounded_bits(98)?;
-    let negative = !&bits[97];
+    let bits = (v + Fr::from(1u128 << 109)).bounded_bits(110)?;
+    let negative = !&bits[109];
     Ok((negative.select(&(constant(0) - v), v)?, negative))
 }
 
-// Divide nonnegative n < 2^193 by 0 < d < 2^98. The prover suggests
+// Divide nonnegative n < 2^218 by 0 < d < 2^109. The prover suggests
 // q, but both sides of 0 <= n - qd < d are independently bounded.
 fn divmod(n: &Wire, d: &Wire) -> Result<(Wire, Wire)> {
     let hint = || {
@@ -64,18 +64,14 @@ fn divmod(n: &Wire, d: &Wire) -> Result<(Wire, Wire)> {
     Ok((q, r))
 }
 fn checked_remainder(n: &Wire, d: &Wire, q: &Wire) -> Result<Wire> {
-    let _ = q.bounded_bits(98)?;
+    let _ = q.bounded_bits(109)?;
     let r = n - q * d;
-    let _ = r.bounded_bits(98)?;
-    let _ = (d - &r - constant(1)).bounded_bits(98)?;
+    let _ = r.bounded_bits(109)?;
+    let _ = (d - &r - constant(1)).bounded_bits(109)?;
     Ok(r)
 }
-fn numeric(x: &Cell, live: &Bit) -> Result<Bit> {
-    x.is(OTHER)?.conditional_enforce_equal(&Bit::FALSE, live)?;
-    x.numeric()
-}
 fn math(op: char, x: Cell, y: Cell, live: &Bit) -> Result<Cell> {
-    let mut ok = numeric(&x, live)? & numeric(&y, live)?;
+    let mut ok = x.numeric()? & y.numeric()?;
     if op == '/' {
         ok &= y.value.is_neq(&constant(0))?;
     }
@@ -97,8 +93,8 @@ fn math(op: char, x: Cell, y: Cell, live: &Bit) -> Result<Cell> {
                 r.require_zero()?;
                 q
             } else {
-                let bits = (&r + &r - &b + Fr::from(1u128 << 99)).bounded_bits(100)?;
-                q + Wire::from(bits[99].clone())
+                let bits = (&r + &r - &b + Fr::from(1u128 << 110)).bounded_bits(111)?;
+                q + Wire::from(bits[110].clone())
             };
             (na ^ nb).select(&(constant(0) - &q), &q)?
         }
@@ -108,7 +104,7 @@ fn math(op: char, x: Cell, y: Cell, live: &Bit) -> Result<Cell> {
     Cell::choose(&ok, &Cell::number(v, decimal, integral)?, &Cell::empty())
 }
 fn unary(f: &Function, x: &Cell, live: &Bit) -> Result<Cell> {
-    let ok = numeric(x, live)?;
+    let ok = x.numeric()?;
     let (m, neg) = magnitude(&(&ok & live).select(&x.value, &constant(0))?)?;
     let decimal = x.is(DEC)?;
     let result = if matches!(f, Function::Abs) {
@@ -136,9 +132,8 @@ fn unary(f: &Function, x: &Cell, live: &Bit) -> Result<Cell> {
 
 fn temporal(f: &Function, x: &Cell, live: &Bit) -> Result<Cell> {
     use Function::*;
-    x.is(OTHER)?.conditional_enforce_equal(&Bit::FALSE, live)?;
     let zoned = x.is(DATETIME)?;
-    let ok = &zoned | x.is(LOCAL_TIME)?;
+    let ok = live & (&zoned | x.is(LOCAL_TIME)?);
     let code = ok.select(&(&x.id - Fr::from(TIME_BASE)), &constant(0))?;
     let bits = code.bounded_bits(52)?;
     let field = |a, b| Bit::le_bits_to_fp(&bits[a..b]);
@@ -189,6 +184,10 @@ impl Database {
         let get = |x| self.expr(x, row, graph);
         match e {
             Expr::Term(a) => Ok(self.atom(a, row)),
+            Expr::Plus(a) => {
+                let x = get(a)?;
+                Cell::choose(&x.numeric()?, &x, &Cell::empty())
+            }
             Expr::Truth(t) => boolean(self.test(t, row, graph)?),
             Expr::If(t, a, b) => {
                 let cond = self.test(t, row, graph)?;
@@ -219,12 +218,13 @@ impl Database {
                     Custom(dt) => {
                         (x.is(STRING)? | x.is(LONG)?)
                             .conditional_enforce_equal(&Bit::FALSE, &row.live)?;
-                        let number = numeric(x, &row.live)?;
+                        let number = x.numeric()?;
                         let ok = &number | x.is(BOOL)?;
                         if dt.as_str().ends_with("#boolean") {
                             return boolean(Truth(ok, x.value.is_neq(&constant(0))?));
                         }
-                        let (m, neg) = magnitude(&number.select(&x.value, &constant(0))?)?;
+                        let (m, neg) =
+                            magnitude(&(&number & &row.live).select(&x.value, &constant(0))?)?;
                         let (q, _) = divmod(&m, &Wire::Constant(Fr::from(SCALE)))?;
                         let signed = neg.select(&(constant(0) - &q), &q)?;
                         let v = x.is(BOOL)?.select(&x.value, &signed)?;
@@ -233,7 +233,7 @@ impl Database {
                     IsIri => x.is(IRI)?,
                     IsBlank => x.is(BLANK)?,
                     IsLiteral => !x.is(IRI)? & !x.is(BLANK)?,
-                    IsNumeric => numeric(x, &row.live)?,
+                    IsNumeric => x.numeric()?,
                     Abs | Ceil | Round | Floor => return unary(f, x, &row.live),
                     Year | Month | Day | Hours | Minutes | Seconds | Tz | Timezone => {
                         return temporal(f, x, &row.live)
@@ -270,11 +270,67 @@ mod tests {
                 Fr::from(4),
                 Fr::from(6),
                 -Fr::from(1),
-                Fr::from(1u128 << 98),
+                Fr::from(1u128 << 109),
             ] {
                 assert!(!accepts(n, 3, wrong));
             }
         }
         assert!(!accepts(0, 0, Fr::from(0)));
+    }
+}
+
+#[cfg(test)]
+mod masking {
+    use super::*;
+    use crate::plan::Atom;
+
+    // Exercise lazy evaluation below admission, even with a non-representable
+    // RHS. The compiler would otherwise reject this product before synthesis.
+    #[test]
+    fn skipped_products_never_require_exact_rescaling() {
+        let db = Database::default();
+        let mut row = Row::unit();
+        let tiny = Cell::number(constant(1), Bit::TRUE, Bit::FALSE).unwrap();
+        row.bind(0, tiny).unwrap();
+        row.bind(1, fixed(Literal::from(false).into())).unwrap();
+        let arg = Expr::Term(Atom::Var(0));
+        let product = Expr::Math('*', Box::new(arg.clone()), Box::new(arg.clone()));
+        let rhs = Test::Ebv(product.clone());
+        let yes = Test::Ebv(arg.clone());
+        let no = Test::Ebv(Expr::Term(Atom::Var(1)));
+        let and = Test::And(Box::new(no.clone()), Box::new(rhs.clone()));
+        let or = Test::Or(Box::new(yes.clone()), Box::new(rhs.clone()));
+        let list = Test::In(arg.clone(), vec![arg.clone(), product.clone()]);
+        let branch = Expr::If(
+            Box::new(no),
+            Box::new(product.clone()),
+            Box::new(arg.clone()),
+        );
+        let fallback = Expr::Coalesce(vec![arg, product]);
+        for cs in [Cs::None, ark_relations::gr1cs::ConstraintSystem::new_ref()] {
+            let mut r = row.clone();
+            for cell in r.cells.values_mut() {
+                for field in [&mut cell.id, &mut cell.kind, &mut cell.value] {
+                    *field = alloc(&cs, field.value().unwrap()).unwrap();
+                }
+            }
+            assert!(db.test(&and, &r, None).unwrap().no().value().unwrap());
+            for t in [&or, &list] {
+                assert!(db.test(t, &r, None).unwrap().yes().value().unwrap());
+            }
+            for e in [&branch, &fallback] {
+                assert_eq!(
+                    db.expr(e, &r, None).unwrap().value.value().unwrap(),
+                    Fr::from(1)
+                );
+            }
+            if cs.is_none() {
+                assert!(db.test(&rhs, &r, None).is_err());
+            } else {
+                assert!(cs.is_satisfied().unwrap());
+                db.test(&rhs, &r, None).unwrap();
+                assert!(!cs.is_satisfied().unwrap());
+            }
+        }
     }
 }

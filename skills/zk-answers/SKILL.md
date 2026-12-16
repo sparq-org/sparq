@@ -216,7 +216,7 @@ positive ASK hides the amount.
 omit other eligible credentials, changing counts, rankings and absence.
 Set `min_credentials` to at least one for non-monotone plans. Admission
 conservatively requires this for negation, MINUS, OPTIONAL, groups, aggregates,
-slicing, IF and existence or compound Boolean values. For completeness use
+slicing (including ORDER BY with LIMIT), IF and existence or compound Boolean values. For completeness use
 an issuer-certified collection or an agreed dataset. Include a credential
 count in the query if the verifier needs to see it.
 
@@ -293,7 +293,7 @@ the matrix size. Linkable proof bytes include all digest and signature pairs.
 
 ### General exact queries
 
-For the experimental, externally unaudited `algebra-64-bn254-v4` profile,
+For the experimental, externally unaudited `algebra-64-bn254-v5` profile,
 regenerate keys and reissue [signed tables](../merkle-credentials/SKILL.md#signed-tables).
 `Setup::generate()` still selects the age and issuer template.
 Use `Setup::generate_for(&request)?` for general queries and set the maximum
@@ -339,7 +339,8 @@ for this object, `len()` for triple count and `nquads()` for canonical RDFC
 Appendix A output. `Construct::from_nquads` requires that exact default graph
 encoding. Only the exact adapter accepts `Answer::Construct { nquads }` with
 its `rdfc-v2` codec. Template blanks are fresh per solution. Invalid or unbound
-triples drop out before deduplication. An empty graph cannot be presented.
+triples drop out before deduplication. An empty graph uses an empty array,
+the empty N-Quads string and a false nonemptiness bit.
 
 ### Query profile
 
@@ -350,16 +351,28 @@ in unprojected expressions. Use fixed predicates for ordered comparisons,
 ORDER BY, MIN and MAX. Admission checks the whole plan.
 Path sequences, alternatives and inverses preserve route multiplicity.
 Negated property sets exclude directed predicates. Repetition and optional
-paths compute endpoint sets over at most sixteen matching edge vertices,
-with the zero-length domain taken from the active graph or fixed endpoint.
-A one-or-more path must have a non-nullable inner path.
+paths require a public edge bound of at most eight occurrences so all
+endpoints fit sixteen slots. Zero-length results use the active graph or fixed endpoint.
+A one-or-more path must have a non-nullable inner path. Inside EXISTS or
+NOT EXISTS, keep outer variables out of nullable path endpoints.
 
 Use GROUP BY, COUNT, SUM, MIN, MAX, AVG, SAMPLE, GROUP_CONCAT, per-aggregate
-DISTINCT and HAVING. Use homogeneous ordered families for MIN and MAX.
-SAMPLE chooses the first input. GROUP_CONCAT uses input order and the short
-text bound including separators. ORDER BY takes ASC or DESC expressions.
-Use short plain strings, IRIs up to thirty bytes, blanks, numbers, booleans
-or profile dates and dateTimes. Slicing resolves ties by input position.
+DISTINCT and HAVING. ORDER BY accepts ASC or DESC expressions. Supported
+literal families sort as numbers, booleans, dateTimes, dates, short plain
+strings and short tagged strings, in that order. IRIs must fit thirty bytes.
+For mixed-zone dateTimes, relational comparison is indeterminate within
+fourteen hours inclusive. Ordering uses the instant, then timezone presence.
+
+LIMIT and OFFSET break ties by projected term identities in column order,
+including without ORDER BY. CONSTRUCT uses template variable order. An inner
+order survives projection, filters and extensions. SAMPLE picks the least
+argument identity and GROUP_CONCAT sorts by argument identity before joining.
+MIN and MAX break equal-value ties by identity. These choices can differ from
+the engine's input order, including for distinct numeric spellings. Identities
+use the signed table encoding, so their order need not be lexical. Use unique
+ORDER BY keys to fix a specific slice across implementations. Use ground
+operands for SAMPLE, MIN and MAX and ground projections for cuts. A single
+final SELECT row can also contain blanks, labeled by first occurrence.
 REDUCED applies full DISTINCT. With DISTINCT or REDUCED, order only by
 projected variables or constants. LIMIT and OFFSET also apply in subqueries.
 
@@ -367,18 +380,25 @@ projected variables or constants. LIMIT and OFFSET also apply in subqueries.
   isIRI or isURI, isBlank, isLiteral and isNumeric. Expression errors leave
   BIND targets unbound and fail FILTER. Scanned identities retain lexical forms.
 - Integer and decimal inputs use a scale of ten to the eighteenth power with
-  scaled magnitude below two to the ninety-sixth power. Computed scaled
-  values must fit signed 96 bits. Use unary signs, addition, subtraction,
+  up to eighteen fractional digits. Signed inputs have scaled magnitude
+  below two to the ninety-sixth power. Computed magnitudes must stay below
+  two to the hundred and ninth power. Use unary signs, addition, subtraction,
   exact-scale multiplication, division, ABS, CEIL, FLOOR and ROUND.
   Division and AVG round ties away from zero. ROUND breaks ties upwards.
-  Cast bounded numbers and booleans with xsd:integer or xsd:boolean.
+  Unary plus preserves numeric spelling. Cast bounded numbers and booleans
+  with xsd:integer or xsd:boolean. Admission checks worst-case magnitudes
+  and scales, including sums, products and divisors. Division by zero
+  produces an expression error.
 - Use YEAR, MONTH, DAY, HOURS, MINUTES, SECONDS, TZ and TIMEZONE on positive
   four-digit-year whole-second xsd:dateTime values with Z, a numeric offset
   or no zone. TIMEZONE on a local value yields an expression error.
 - Short strings and normalized tags each fit twelve UTF-8 bytes. Use STRLEN
   and integer-index SUBSTR on code points, STRSTARTS, STRENDS, CONTAINS,
   STRBEFORE, STRAFTER, CONCAT with one to eight arguments and ENCODE_FOR_URI.
-  Use ASCII for UCASE, LCASE and LANGMATCHES. Longer strings allow equality.
+  Use ASCII for UCASE and LCASE. LANGMATCHES accepts tagged strings and
+  folds ASCII case. Longer strings allow equality. The compiler checks
+  predicate bounds and derived lengths, including concatenation separators,
+  against the [signed schema](../merkle-credentials/SKILL.md#signed-tables).
 - STR accepts short text and short IRIs up to twelve bytes. Use LANG and
   DATATYPE for recognized types, STRLANG with a fixed valid tag, STRDT with
   a fixed plain string and datatype, and IRI or URI with an absolute literal.
@@ -394,6 +414,8 @@ most 256 rows or triples and five distinct blanks. CONSTRUCT accepts up to
 Unsupported syntax and public limits return `Error::UnsupportedQuery` or
 `Error::Capacity`. This includes DESCRIBE, dataset clauses, SERVICE even
 with SILENT, Update, NOW, RAND, UUID, STRUUID, BNODE, MD5, SHA1,
-unregistered calls and other casts. Private value, range or capacity
-failures can refuse a presentation. Results are never truncated to fit.
+unregistered calls and other casts. Domain checks are conservative even
+when a filter could narrow the domain. The released answer must fit the
+requested result count, byte limits and blank-label budget. Results are
+never truncated to fit.
 The draft carrier still needs independent review.

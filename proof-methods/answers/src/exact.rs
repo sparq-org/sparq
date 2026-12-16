@@ -185,7 +185,7 @@ impl ProofMethod for ExactG16 {
             Answer::Construct { nquads } => {
                 graph =
                     Some(g16::Construct::from_nquads(nquads).map_err(|_| Rejection::ResultForm)?);
-                (true, None)
+                (!nquads.is_empty(), None)
             }
             Answer::Ask(b) => (*b, None),
             Answer::Select { variables, rows } => {
