@@ -38,7 +38,8 @@
           "spec": {
             "document": "zksparql-implementation-report",
             "section": "Table 12",
-            "part": "zksparql-answers"
+            "part": "zksparql-answers",
+            "statedAs": "`SELECT ?rank ?x WHERE { VALUES (?rank ?x) { (2 \"1.00000001\"^^xsd:decimal) (0 \"+1.00000002\"^^xsd:decimal) (1 \"1.0\"^^xsd:float) } } ORDER BY ?x` in the order of the ranks 1, 2 and 0"
           }
         }
       }
@@ -70,7 +71,8 @@
           "spec": {
             "document": "zksparql-implementation-report",
             "section": "Table 12",
-            "part": "zksparql-answers"
+            "part": "zksparql-answers",
+            "statedAs": "`SELECT ?x ?y ?x WHERE { ?x <urn:p> ?y }` over one triple with `vars` `[\"x\",\"y\"]`"
           }
         }
       }

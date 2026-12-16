@@ -34,7 +34,8 @@
           "spec": {
             "document": "zksparql-implementation-report",
             "section": "Table 12",
-            "part": "zksparql-answers"
+            "part": "zksparql-answers",
+            "statedAs": "`ASK { FILTER(!(\"A\"^^<urn:example:t> = \"B\"^^<urn:example:t>)) }`, `false`"
           }
         }
       }
@@ -66,7 +67,8 @@
           "spec": {
             "document": "zksparql-implementation-report",
             "section": "Table 12",
-            "part": "zksparql-answers"
+            "part": "zksparql-answers",
+            "statedAs": "`ASK { FILTER(\"A\"^^<urn:example:t> = \"A\"^^<urn:example:t>) }`, `true`"
           }
         }
       }
@@ -98,7 +100,8 @@
           "spec": {
             "document": "zksparql-implementation-report",
             "section": "Table 12",
-            "part": "zksparql-answers"
+            "part": "zksparql-answers",
+            "statedAs": "`ASK { FILTER(!(\"1\"^^xsd:integer = \"a\")) }`, `true`"
           }
         }
       }
@@ -130,7 +133,8 @@
           "spec": {
             "document": "zksparql-implementation-report",
             "section": "Table 12",
-            "part": "zksparql-answers"
+            "part": "zksparql-answers",
+            "statedAs": "`ASK { FILTER(!(\"x\"^^xsd:integer = \"1\"^^xsd:integer)) }`, `false`"
           }
         }
       }
@@ -162,7 +166,8 @@
           "spec": {
             "document": "zksparql-implementation-report",
             "section": "Table 12",
-            "part": "zksparql-answers"
+            "part": "zksparql-answers",
+            "statedAs": "`ASK { FILTER(\"1\"^^xsd:int = \"1.0\"^^xsd:decimal) }`, `true`"
           }
         }
       }
@@ -194,7 +199,8 @@
           "spec": {
             "document": "zksparql-implementation-report",
             "section": "Table 12",
-            "part": "zksparql-answers"
+            "part": "zksparql-answers",
+            "statedAs": "`ASK { FILTER(\"NaN\"^^xsd:double = \"NaN\"^^xsd:double) }`, `false`"
           }
         }
       }
@@ -226,7 +232,8 @@
           "spec": {
             "document": "zksparql-implementation-report",
             "section": "Table 12",
-            "part": "zksparql-answers"
+            "part": "zksparql-answers",
+            "statedAs": "`ASK { FILTER(\"NaN\"^^xsd:double != \"NaN\"^^xsd:double) }` and `ASK { FILTER(sameTerm(\"NaN\"^^xsd:double, \"NaN\"^^xsd:double)) }`, both `true`"
           }
         }
       }
@@ -258,7 +265,8 @@
           "spec": {
             "document": "zksparql-implementation-report",
             "section": "Table 12",
-            "part": "zksparql-answers"
+            "part": "zksparql-answers",
+            "statedAs": "`ASK { FILTER(\"NaN\"^^xsd:double != \"NaN\"^^xsd:double) }` and `ASK { FILTER(sameTerm(\"NaN\"^^xsd:double, \"NaN\"^^xsd:double)) }`, both `true`"
           }
         }
       }
@@ -290,7 +298,8 @@
           "spec": {
             "document": "zksparql-implementation-report",
             "section": "Table 12",
-            "part": "zksparql-answers"
+            "part": "zksparql-answers",
+            "statedAs": "`ASK { FILTER(!(\"a\"@en < \"b\"@en)) }`, `false`"
           }
         }
       }

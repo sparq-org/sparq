@@ -48,6 +48,21 @@ def err(msg):
     errors.append(msg)
 
 
+# Byte lengths of the fields whose values a specification states in words (Merkle Appendix A).
+FIELD_BYTES = {"treeSalt": 32, "configurationDigest": 32, "comparisonKey": 31}
+TABLE = re.compile(r"Table \d+")
+
+
+def render(value):
+    """A value as the specification's prose writes it: `true`, `["x","y"]`, or 1, 2 and 0."""
+    if isinstance(value, bool):
+        return f"`{str(value).lower()}`"
+    if isinstance(value, list) and value and all(isinstance(x, int) for x in value):
+        items = [str(x) for x in value]
+        return ", ".join(items[:-1]) + " and " + items[-1] if len(items) > 1 else items[0]
+    return "`" + json.dumps(value, separators=(",", ":"), ensure_ascii=False) + "`"
+
+
 def squash(text):
     return re.sub(r"\s+", "", text)
 
@@ -105,7 +120,6 @@ def main():
     for f in typ:
         rids.update(RID.findall(f.read_text(encoding="utf-8")))
     slugs = {f.stem for f in typ}
-    spec_text = {}
     gen = json.loads(a.generated.read_text(encoding="utf-8")) if a.generated else None
 
     def check_rids(where, ids):
@@ -173,38 +187,63 @@ def main():
                 leaves = [s for _, s in strings(value)]
                 if src.get("spec"):
                     f = spec_file(a.specs, src["spec"])
+                    label = src["spec"].get("section", "")
                     if not f.exists():
                         err(f"{where}: cited specification source {f} does not exist")
+                    elif not (label.startswith("sec-") or TABLE.fullmatch(label)):
+                        err(f"{where}: {key} cites no section label or table ({label!r})")
                     else:
-                        text = spec_text.setdefault(f, squash(f.read_text(encoding="utf-8")))
-                        label = src["spec"].get("section", "")
+                        raw = f.read_text(encoding="utf-8")
+                        text = squash(raw)
                         if label.startswith("sec-"):
                             # Restrict the lookup to the declared section: from its label to
                             # the next heading of the same or a higher level.
-                            raw = f.read_text(encoding="utf-8")
                             at = raw.find(f"<{label}>")
-                            if at < 0:
-                                err(f"{where}: {key} section {label} not found in {f.name}")
-                            else:
-                                start = raw.rfind("\n", 0, at) + 1
-                                level = len(raw[start:].split(" ", 1)[0])
-                                nxt = re.search(r"^={1,%d} " % level, raw[at:], re.M)
-                                text = squash(raw[start : at + nxt.start()] if nxt else raw[start:])
+                            start = raw.rfind("\n", 0, at) + 1
+                            if at < 0 or not raw.startswith("=", start):
+                                err(f"{where}: {key} heading {label} not found in {f.name}")
+                                continue
+                            level = len(raw[start:].split(" ", 1)[0])
+                            nxt = re.search(r"^={1,%d} " % level, raw[at:], re.M)
+                            text = squash(raw[start : at + nxt.start()] if nxt else raw[start:])
                         stated = src["spec"].get("statedAs")
+                        spec_leaves = leaves
+                        if not leaves and stated is None:
+                            err(f"{where}: {key} has no string to find; cite it with statedAs")
+                        if stated is not None and not isinstance(value, str):
+                            # A boolean, number or list: the quotation must pair the vector's
+                            # query with the value as the specification writes it.
+                            words = squash(stated)
+                            if squash(render(value)) not in words:
+                                err(f"{where}: {key} statedAs does not state {render(value)}")
+                            query = (v.get("input") or {}).get("query")
+                            if query and squash(f"`{query}`") not in words:
+                                err(f"{where}: {key} statedAs does not name the vector's query")
                         if stated is not None:
                             # The specification states the value in words, such as
-                            # "32 bytes of `0x07`": the words must occur, and a repeated byte
-                            # (`repeat`, or read from those words) must expand to the value.
+                            # "32 bytes of `0x07`": the words must occur, and the value must
+                            # be the repeated byte that the words name, at the field's length.
                             if squash(stated) not in text:
                                 err(f"{where}: {key} statedAs {stated!r} not found in {f.name}")
                             rep = src["spec"].get("repeat")
                             if rep is None:
                                 m = re.fullmatch(r"(\d+) bytes of `?0x([0-9a-f]{2})`?", stated)
                                 rep = m and {"count": int(m.group(1)), "byte": m.group(2)}
-                            if rep and value != rep["byte"] * rep["count"]:
-                                err(f"{where}: {key} is not {rep['count']} bytes of 0x{rep['byte']}")
-                            leaves = []
-                        for s in leaves:
+                            field = re.split(r"[.\]]", key.rstrip("]"))[-1]
+                            if field in FIELD_BYTES and not rep:
+                                err(f"{where}: {key} is stated in words but names no repeated byte")
+                            if rep:
+                                named = f"0x{rep['byte']}" in stated or (
+                                    rep["byte"] == "00" and re.search(r"\bzero\b", stated)
+                                )
+                                if not named:
+                                    err(f"{where}: {key} repeat 0x{rep['byte']} is not the byte of {stated!r}")
+                                if field in FIELD_BYTES and rep["count"] != FIELD_BYTES[field]:
+                                    err(f"{where}: {key} has {FIELD_BYTES[field]} bytes, not {rep['count']}")
+                                if value != rep["byte"] * rep["count"]:
+                                    err(f"{where}: {key} is not {rep['count']} bytes of 0x{rep['byte']}")
+                            spec_leaves = []
+                        for s in spec_leaves:
                             if squash(s) not in text:
                                 err(f"{where}: {key} value {s[:40]!r} not found in {f.name}")
                 for fx in src.get("fixtures", []):

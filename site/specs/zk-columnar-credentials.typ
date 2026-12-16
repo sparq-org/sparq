@@ -45,9 +45,10 @@
 #sotd()
 
 This research prototype has had no external security audit. It depends on
-three drafts — #cite("ZKSPARQL-ANSWERS") (“main”) for `vcq:Columns`, modes
+four drafts — #cite("ZKSPARQL-ANSWERS") (“main”) for `vcq:Columns`, modes
 and premises, #cite("ZK-TERM-ENCODINGS") (“ENC”) for keys, Poseidon2 and
-labels, and #cite("ZK-SIGNATURE-ALGORITHMS") (“SIG”) for signatures.
+labels, #cite("ZK-SIGNATURE-ALGORITHMS") (“SIG”) for signatures, and
+#cite("ZKSPARQL-EXACT-METHOD") for the commitment bases.
 #cite("RDF12-CONCEPTS") is a Candidate Recommendation.
 
 #show figure.where(kind:table): set block(breakable:true)

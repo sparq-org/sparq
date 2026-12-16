@@ -441,6 +441,12 @@
       "document": "zk-columnar-credentials",
       "section": "sec-col-vectors",
       "requirements": [
+        "COL-9",
+        "COL-10",
+        "COL-11",
+        "COL-12",
+        "COL-13",
+        "COL-14",
         "COL-15",
         "COL-16",
         "COL-17"
@@ -454,7 +460,12 @@
       "document": "zksparql-exact-method",
       "section": "sec-exact-vectors",
       "requirements": [
-        "VCQ-MTH-7"
+        "VCQ-MTH-7",
+        "EXACT-6",
+        "EXACT-28",
+        "EXACT-40",
+        "EXACT-41",
+        "EXACT-42"
       ],
       "files": [],
       "status": "not yet published",

@@ -7,7 +7,7 @@ In the extracts below, "this document" and the numbers of tables refer to the
 
 The text was written against the sparq repository at commit
 `93c687c67dbbc9d5c9f6a64a86f6c8fbba986375`, the Noir compiler `nargo 1.0.0-beta.21` and the
-Barretenberg prover `bb 5.0.0-nightly.20260324`, with five later changes that the text
+Barretenberg prover `bb 5.0.0-nightly.20260324`, with six later changes that the text
 names: configuration K3, for credentials with an `ecdsa-rdfc-2019` proof and P-256 keys,
 from commit `4ec3a3c5b122` of 14 December 2026; the Poseidon2 dataset commitment of the
 entry point that writes ACIR, the Abstract Circuit Intermediate Representation of
@@ -16,7 +16,7 @@ scans over authenticated portions of a credential, of a change under review at c
 `966c30a83` of 14 December 2026 (now specified in #link("../zksparql-circuit-opened-scans/")[ZKSPARQL-CIRCUIT-OPENED-SCANS]); the circuit checks for admitting each credential
 (C4) and distinguishing credentials by issuer and content (C5) of #link("../zksparql-circuit-method/#sec-circ-relation")[The relation of the circuit], at
 commit `18700d3bb` of 15 December 2026; and configuration K4, for credentials under
-`lms-poseidon2-merkle-2026`, at commit `9e28048d8` of 15 December 2026. #link(<impl-circ-status>)[Implementation status] describes that code, and the sparq project tracks each place where
+`lms-poseidon2-merkle-2026`, at commit `9e28048d8` of 15 December 2026; and the refusal of creation times without a time zone under K3 (V17), at commit `f500b53e5` of 15 December 2026. #link(<impl-circ-status>)[Implementation status] describes that code, and the sparq project tracks each place where
 it differs from this document as an implementation task. The code exchanges a request and
 a presentation format of its own in place of the documents of #link("../zksparql-circuit-method/#ref-ZKSPARQL-ANSWERS")[\[ZKSPARQL-ANSWERS\]].
 
@@ -74,7 +74,7 @@ Table 12: vectors needed to demonstrate conformance.
 === From Appendix B (Implementation status) of the circuit method <impl-circ-status>
 
 This section describes the sparq repository at the baseline commit
-`93c687c67dbbc9d5c9f6a64a86f6c8fbba986375` of 13 December 2026, with five dated
+`93c687c67dbbc9d5c9f6a64a86f6c8fbba986375` of 13 December 2026, with six dated
 exceptions that the text names where they apply: configuration K3 from commit
 `4ec3a3c5b122` of 14 December 2026, the Poseidon2 dataset commitment of the direct ACIR
 entry point at commit `dca91fe4f` of 14 December 2026, the opened scans of a change
@@ -82,8 +82,8 @@ under review at commit `966c30a83` of 14 December 2026 (Table 5, now specified i
 #link("../zksparql-circuit-opened-scans/")[ZKSPARQL-CIRCUIT-OPENED-SCANS]), and the identification
 of credentials by issuer and `S.Content` in C5 and the admission conditions of C4 in the
 circuits, at commit `18700d3bb` of 15 December 2026
-(#link("../zksparql-circuit-method/#sec-circ-soundness")[Soundness and completeness]), and configuration K4 at commit `9e28048d8` of 15 December 2026
-(Table 5). The first column of
+(#link("../zksparql-circuit-method/#sec-circ-soundness")[Soundness and completeness]), configuration K4 at commit `9e28048d8` of 15 December 2026
+(Table 5), and the refusal of creation times without a time zone under K3 at commit `f500b53e5` of 15 December 2026 (V17). The first column of
 Table 13 gives each entry point a code, which Table 5 uses.
 
 #table(
