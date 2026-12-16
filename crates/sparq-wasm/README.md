@@ -42,14 +42,11 @@ const n = store.count("SELECT ?s WHERE { ?s a <http://ex/Person> }"); // lazy, n
   DESCRIBE via `queryQuads` / `queryQuadsChunks` (N-Triples out). The non-regex
   string functions (`CONTAINS`, `STRSTARTS`, `LCASE`, …) share one
   `sparq-engine`/`sparq-core` with native, so they behave identically.
-- **Three builtin groups are compiled OUT of the lean default bundle**: `REGEX` /
-  `REPLACE` (`--features regex`), the `MD5` / `SHA1` / `SHA256` / `SHA384` / `SHA512`
-  hashes (`--features digest`), and `NOW` / `RAND` / `UUID` / `STRUUID`
-  (`--features volatile-builtins`, which reads the clock from the host's `Date` and
-  entropy from `crypto.getRandomValues`). On a build without the feature such a
-  query is **rejected** (an `"unsupported SPARQL function"` `JsError`, not a
-  silently-empty result). The published npm bundles (`js` `build:wasm` and
-  `build:wasm:node`) enable all three.
+- **Opt-in builtins.** `REGEX`/`REPLACE` (`regex`), `MD5`/`SHA*` (`digest`) and
+  `NOW`/`RAND`/`UUID`/`STRUUID` (`volatile-builtins`: host `Date` clock,
+  `crypto.getRandomValues` entropy) are compiled OUT of the lean default bundle,
+  where they fail with an `"unsupported SPARQL function"` `JsError`. The published
+  npm bundles enable all three.
 - **Opt-in JSON-LD, SHACL, lazy counts.** `"jsonld"` parsing links `oxjsonld` and is **OFF by default** to keep the
   lean bundle small (`--features jsonld`). The `shacl` feature (also OFF) exposes the stateless
   `Store.validate(data, shapes, format)` (a drop-in for `rdf-validate-shacl`) and the store-backed
