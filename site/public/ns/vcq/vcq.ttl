@@ -109,6 +109,9 @@ vcq:JoseCose a vcq:IssuanceProfile ; rdfs:label "JOSE and COSE envelopes"@en ;
 vcq:MerkleRoot a vcq:IssuanceProfile ; rdfs:label "Merkle-root cryptosuites"@en ;
   rdfs:comment "Data Integrity proof with a Merkle-root cryptosuite; signs RDF; whole coverage."@en ;
   rdfs:isDefinedBy spec:sec-profile-registry ; rdfs:seeAlso spec:sec-profile-merkle .
+vcq:Columns a vcq:IssuanceProfile ; rdfs:label "Columnar credentials"@en ;
+  rdfs:comment "Data Integrity proof with the cryptosuite schnorr-poseidon2-columns-v1; signs RDF; whole coverage."@en ;
+  rdfs:isDefinedBy spec:sec-profile-registry ; rdfs:seeAlso spec:sec-profile-columns .
 vcq:VcSdJwt a vcq:IssuanceProfile ; rdfs:label "VC secured as SD-JWT (reserved)"@en ;
   rdfs:comment "Reserved for credentials secured as application/vc+sd-jwt; a request must not name it."@en ;
   rdfs:isDefinedBy spec:sec-profile-reserved .
@@ -292,16 +295,19 @@ vcq:CHALLENGE_STORE_ERROR a vcq:ProcessingError ; rdfs:label "CHALLENGE_STORE_ER
 <urn:sparq:vcq:method:noir-query:v1> rdfs:label "Circuit Proof Method"@en ;
   rdfs:comment "A zero-knowledge proof of a circuit compiled for one query template from a library of SPARQL operator gadgets."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-circuit-method/#sec-circ-declaration> .
+<urn:sparq:vcq:method:noir-query-pos:v1> rdfs:label "Circuit Proof Method with Opened Scans"@en ;
+  rdfs:comment "The circuit proof method extended for indexed Merkle-root credentials: the prover opens only the quads each scan needs, by authentication paths or a complete sorted interval. Provisional identifier."@en ;
+  rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-circuit-opened-scans/#sec-os-opened> .
 <urn:sparq:vcq:method:risc0-authenticated-rdf:v5> rdfs:label "zkVM Proof Method"@en ;
   rdfs:comment "One program, run inside a zero-knowledge virtual machine, authenticates the credentials, builds the dataset and evaluates the query; the verifier checks a receipt."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-zkvm-method/#sec-zkvm-declaration> .
-<urn:sparq:vcq:method:zkrdf:v1> rdfs:label "zkRDF Proof Method"@en ;
+<urn:sparq:vcq:method:zkrdf:v2> rdfs:label "zkRDF Proof Method"@en ;
   rdfs:comment "One BBS signature covers every triple and term of a credential; the holder shows chosen triples with chosen terms hidden, and the verifier evaluates the query over them."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-zkrdf-method/#sec-zkrdf-declaration> .
-<urn:sparq:vcq:method:full-disclosure:v1> rdfs:label "Full Disclosure Proof Method"@en ;
+<urn:sparq:vcq:method:full-disclosure:v2> rdfs:label "Full Disclosure Proof Method"@en ;
   rdfs:comment "The method proof carries whole credentials; the verifier checks each issuer proof, builds the dataset and evaluates the query."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-declaration> .
-<urn:sparq:vcq:method:selective-disclosure:v1> rdfs:label "Selective Disclosure Proof Method"@en ;
+<urn:sparq:vcq:method:selective-disclosure:v2> rdfs:label "Selective Disclosure Proof Method"@en ;
   rdfs:comment "The method proof carries credentials derived under a selective-disclosure cryptosuite; the verifier checks each issuer proof, builds the dataset and evaluates the query."@en ;
   rdfs:isDefinedBy <https://sparq.jeswr.org/specs/zksparql-disclosure-methods/#sec-disc-declaration> .
 <urn:sparq:vcq:method:tee-attestation:v1> rdfs:label "Trusted Execution Proof Method"@en ;

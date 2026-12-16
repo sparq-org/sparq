@@ -3,15 +3,15 @@
   "sources": {
     "shapes": {
       "path": "site/public/ns/vcq/shapes.ttl",
-      "sha256": "0bd24a3de64d6b06dc38295ad147d1c9d3ec39089e313cd7297c8314e7448bd7"
+      "sha256": "b694782d9b7426053a432ff52c28e65a5e3ebc58d51cc76e0c246833e3ba2988"
     },
     "vocabulary": {
       "path": "site/public/ns/vcq/vcq.ttl",
-      "sha256": "61a5336b6bfe30259a26d8a58586da5ca25deaa556641ffd70cb7f21b251e333"
+      "sha256": "51e174ea081ffe0e3e17a102fdd8f9d66945f3138ac9c6b4cf621a3d2a2826e2"
     },
     "context": {
       "path": "site/public/ns/vcq/v1.jsonld",
-      "sha256": "7930fe6cf640bf7507fac259a1358a47c9588d13934914433b7484a80a73a41f"
+      "sha256": "debf0e2a82fe600f46245905b4cd52a7ca583d545c1cee6826783711ef5888c0"
     }
   },
   "shapes": [

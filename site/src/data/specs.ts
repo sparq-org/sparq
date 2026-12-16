@@ -105,6 +105,17 @@ export const SPECS: Spec[] = [
       "A zero-knowledge proof method that evaluates the query inside a RISC-V zkVM guest over Data Integrity or Merkle-root credentials; configurable by credential suite and receipt kind, with a security table per configuration against a classical and a quantum adversary.",
   },
   {
+    slug: "zksparql-circuit-opened-scans",
+    source: "zksparql-circuit-opened-scans.typ",
+    title: "Opened Scans: an Extension of the Circuit Proof Method for Indexed Merkle-Root Credentials",
+    shortName: "zksparql-circuit-opened-scans",
+    status: "unofficial",
+    date: "2026-12-16",
+    editors: "Jesse Wright · the sparq project",
+    blurb:
+      "An extension of the circuit proof method for the indexed Merkle-root member: the prover opens only the quads a scan needs, by authentication paths or by a complete sorted interval, instead of the whole credential, under a provisional method identifier.",
+  },
+  {
     slug: "zksparql-tee-method",
     source: "zksparql-tee-method.typ",
     title: "Trusted Execution Proof Method for SPARQL Query Answers",
@@ -168,7 +179,62 @@ export const SPECS: Spec[] = [
     date: "2026-12-16",
     editors: "Jesse Wright · the sparq project",
     blurb:
-      "Data Integrity cryptosuites whose issuer signs a salted Merkle root over a credential's typed quad leaves, with order-preserving comparison keys for numeric, date-time and string comparison, so zero-knowledge proofs of SPARQL answers skip in-proof canonicalization; members eddsa-sha256-merkle-2026, eddsa-sha256-merkle-salted-2026, schnorr-poseidon2-merkle-2026, mldsa44-sha256-merkle-2026 (at risk) and the provisional indexed member schnorr-poseidon2-merkle-indexed-2026, with a security table against a classical and a quantum adversary.",
+      "Data Integrity cryptosuites whose issuer signs a salted Merkle root over a credential's typed quad leaves, so zero-knowledge proofs of SPARQL answers skip in-proof canonicalization; members combine SHA-256 or Poseidon2 trees with Ed25519, ML-DSA-44 or the Poseidon2 signature algorithms, plus a provisional indexed member, with a security table against a classical and a quantum adversary.",
+  },
+  {
+    slug: "zk-term-encodings",
+    source: "zk-term-encodings.typ",
+    title: "RDF Term Encodings and Primitive Profiles for Zero-Knowledge Proofs",
+    shortName: "zk-term-encodings",
+    status: "unofficial",
+    date: "2026-12-16",
+    editors: "Jesse Wright · the sparq project",
+    blurb:
+      "The encodings that the Merkle-root cryptosuites and the proof methods share: the byte encoding of an RDF term, order-preserving comparison keys for numbers, date-times and strings, hashing to the BN254 field with Poseidon2, one registry of domain-separation labels, and strict profiles of Ed25519 and ECDSA P-256 verification.",
+  },
+  {
+    slug: "zk-columnar-credentials",
+    source: "zk-columnar-credentials.typ",
+    title: "Columnar Credentials for Zero-Knowledge Proofs over RDF",
+    shortName: "zk-columnar-credentials",
+    status: "unofficial",
+    date: "2026-12-16",
+    editors: "Jesse Wright · the sparq project",
+    blurb:
+      "A companion credential that an issuer signs over a fixed columnar projection of an RDF credential, so a proof reads the columns a query needs instead of opening and decoding individual triples.",
+  },
+  {
+    slug: "zksparql-exact-method",
+    source: "zksparql-exact-method.typ",
+    title: "ZK-SPARQL Exact Proof Method",
+    shortName: "zksparql-exact-method",
+    status: "unofficial",
+    date: "2026-12-16",
+    editors: "Jesse Wright · the sparq project",
+    blurb:
+      "A proof method that compiles a bounded SPARQL query over columnar credentials into one Groth16 statement, proving the exact answer while keeping the credentials hidden.",
+  },
+  {
+    slug: "zksparql-security",
+    source: "zksparql-security.typ",
+    title: "Security Analysis of the ZK-SPARQL Specifications",
+    shortName: "zksparql-security",
+    status: "unofficial",
+    date: "2026-12-16",
+    editors: "Jesse Wright · the sparq project",
+    blurb:
+      "The informative security and privacy analysis behind the ZK-SPARQL specifications: premises, adversaries, and the per-configuration arguments for soundness, binding, zero knowledge and unlinkability, before and after quantum computers.",
+  },
+  {
+    slug: "zk-signature-algorithms",
+    source: "zk-signature-algorithms.typ",
+    title: "Poseidon2 Signature Algorithms for Verifiable Credentials",
+    shortName: "zk-signature-algorithms",
+    status: "unofficial",
+    date: "2026-12-16",
+    editors: "Jesse Wright · the sparq project",
+    blurb:
+      "Two signature algorithms that are cheap to verify inside a zero-knowledge proof: a Schnorr signature over Baby Jubjub with a Poseidon2 challenge and a stateful hash-based signature built from Poseidon2, with their key encodings, Multikey codes and security against a classical and a quantum adversary.",
   },
   {
     slug: "mpc-sparql",

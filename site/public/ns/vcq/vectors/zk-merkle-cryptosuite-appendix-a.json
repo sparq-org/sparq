@@ -1,0 +1,597 @@
+{
+  "set": "Appendix A: component vectors (A.1 to A.4)",
+  "document": "zk-merkle-cryptosuite",
+  "requirements": [
+    "MRK-15",
+    "MRK-16",
+    "MRK-17",
+    "MRK-18",
+    "MRK-21",
+    "MRK-22",
+    "MRK-43",
+    "MRK-46",
+    "MRK-48",
+    "MRK-53",
+    "MRK-58",
+    "ENC-10"
+  ],
+  "description": "Component vectors of Hashing and Proof Serialization for the four members that Table 6 of Merkle-Root Cryptosuites for RDF Verifiable Credentials lists. Digests are lower-case hexadecimal; field elements are 0x-prefixed big-endian hexadecimal; byte strings written as a repeated byte are given in full.",
+  "generator": "cargo run --release --manifest-path site/scripts/vcq-vectors-gen/Cargo.toml",
+  "vectors": [
+    {
+      "id": "A.1",
+      "description": "eddsa-sha256-merkle-2026: quad hash of the first quad, root over both quads, signed message with a tree salt of 32 bytes of 0x07, n = 2 and 32 bytes of 0x09 in place of the configuration digest, Ed25519 signature and proofValue (signature followed by the tree salt, base58-btc multibase).",
+      "requirements": [
+        "MRK-15",
+        "MRK-17",
+        "MRK-18",
+        "MRK-43",
+        "MRK-46",
+        "MRK-48"
+      ],
+      "input": {
+        "signingKey": {
+          "description": "RFC 8032 section 7.1 TEST 1",
+          "secretKey": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+        },
+        "publicKey": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        "publicKeyMultibase": "z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw",
+        "member": "eddsa-sha256-merkle-2026",
+        "quads": [
+          "_:c14n0 <http://ex/balance> \"1250.50\"^^<http://www.w3.org/2001/XMLSchema#decimal> .",
+          "<urn:vc:1> <http://ex/name> \"Alice\"@en ."
+        ],
+        "treeSalt": "0707070707070707070707070707070707070707070707070707070707070707",
+        "n": 2,
+        "configurationDigest": "0909090909090909090909090909090909090909090909090909090909090909"
+      },
+      "expected": {
+        "quadHash": "8c4a491021d82e07c77c748df8c123d9721163cb8da614c7d21a4aef901c1146",
+        "root": "311072a0f565868c243e392ea085e4c2fe752b39751e0707bcd7e42c78683682",
+        "signedMessage": "d79eb8afe1cbb6c7c146089a2522aa54a6a875176585d135a39d129d50be81a8",
+        "signature": "82f02d82b9845d064bae00df4668950cc03007af33ca6e9970ea0f5514b62eca4af505ea8ada76d779bcfc7fa06dcafd997be37abedb75ff6a5ea2ef0bf33501",
+        "proofValue": "zn75wbUCpUDjHW9DZ7oNVpDhnFvsfTYbGnoHDKa5DinfiAjT3J9GcGWcDfuCFP2YwZvtMeAxpKsF4MVU2wuxq82uq9j9eghmmBKsx4QjRzW42BXRxQhQ7wECxyWy3BUSBgza"
+      },
+      "provenance": {
+        "input.signingKey.secretKey": {
+          "fixtures": [
+            "crates/sparq-merkle-suite/tests/sha_parity.rs",
+            "crates/sparq-merkle-suite/tests/sha_salted.rs"
+          ]
+        },
+        "input.publicKey": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vectors"
+          },
+          "fixtures": [
+            "crates/sparq-merkle-suite/tests/sha_parity.rs",
+            "zk/sparql-evaluator/model/tests/merkle_suite.rs"
+          ],
+          "generated": "ed25519_public_key"
+        },
+        "input.publicKeyMultibase": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vectors"
+          },
+          "generated": "ed25519_multikey"
+        },
+        "input.quads": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-sha"
+          },
+          "fixtures": [
+            "crates/sparq-merkle-suite/tests/suites.rs",
+            "crates/sparq-merkle-suite/tests/sha_parity.rs"
+          ]
+        },
+        "input.treeSalt": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-sha",
+            "statedAs": "32-byte strings of `0x07`"
+          }
+        },
+        "input.configurationDigest": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-sha",
+            "statedAs": "32 bytes of `0x09`"
+          }
+        },
+        "expected.quadHash": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-sha"
+          },
+          "fixtures": [
+            "crates/sparq-merkle-suite/tests/suites.rs",
+            "crates/sparq-merkle-suite/tests/sha_parity.rs",
+            "zk/sparql-evaluator/model/tests/merkle_suite.rs"
+          ],
+          "generated": "mrk_a1_quad_hash"
+        },
+        "expected.root": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-sha"
+          },
+          "fixtures": [
+            "crates/sparq-merkle-suite/tests/suites.rs",
+            "crates/sparq-merkle-suite/tests/sha_parity.rs",
+            "zk/sparql-evaluator/model/tests/merkle_suite.rs"
+          ],
+          "generated": "mrk_a1_root"
+        },
+        "expected.signedMessage": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-sha"
+          },
+          "fixtures": [
+            "crates/sparq-merkle-suite/tests/suites.rs",
+            "crates/sparq-merkle-suite/tests/sha_parity.rs",
+            "zk/sparql-evaluator/model/tests/merkle_suite.rs"
+          ],
+          "generated": "mrk_a1_signed_message"
+        },
+        "expected.signature": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-sha"
+          },
+          "fixtures": [
+            "crates/sparq-merkle-suite/tests/sha_parity.rs",
+            "zk/sparql-evaluator/model/tests/merkle_suite.rs"
+          ],
+          "generated": "mrk_a1_signature"
+        },
+        "expected.proofValue": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-sha"
+          },
+          "generated": "mrk_a1_proof_value"
+        }
+      }
+    },
+    {
+      "id": "A.2",
+      "description": "eddsa-sha256-merkle-salted-2026: three quads in quad-hash order, a tree salt of 32 bytes of 0x07; quad hashes, the leaf salt at position 0, the leaves before padding, the root, the SHA-256 of the given configuration line (used for this hash input only; a configuration under MRK-30 has more quads), the signed message and the Ed25519 signature.",
+      "requirements": [
+        "MRK-16",
+        "MRK-17",
+        "MRK-18",
+        "MRK-46",
+        "MRK-48"
+      ],
+      "input": {
+        "signingKey": {
+          "description": "RFC 8032 section 7.1 TEST 1",
+          "secretKey": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+        },
+        "publicKey": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        "publicKeyMultibase": "z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw",
+        "member": "eddsa-sha256-merkle-salted-2026",
+        "quads": [
+          "<urn:s> <urn:p> \"2000-02-29\"^^<http://www.w3.org/2001/XMLSchema#date> .",
+          "<urn:s> <urn:p> \"café\"@fr .",
+          "<urn:s> <urn:p> \"+0255\"^^<http://www.w3.org/2001/XMLSchema#unsignedByte> <urn:g> ."
+        ],
+        "treeSalt": "0707070707070707070707070707070707070707070707070707070707070707",
+        "configurationLine": "<urn:p> <https://w3id.org/security#cryptosuite> \"eddsa-sha256-merkle-salted-2026\" .\n"
+      },
+      "expected": {
+        "quadHashes": [
+          "134823ee4a3e5be57e9e691bb473c26e3acb3e8010e1e1ef70e0bbae74f203e4",
+          "5bc85d70b5b815b7dccd37680ffb5aea52d752ab2136147f53f95d77d529b57f",
+          "d6f4489e0f3e5567fd518d19af26266090afeb03805c66ae3d0f4030de02bf91"
+        ],
+        "leafSalt0": "6e131a1aa2cc94415b81ff499a4f5c1009aee64b931f95739333943ae5d9efda",
+        "leaves": [
+          "a6d469f15e349d40c6d2356e4794ecf10857fee03835bcd9aa8e9fee7189fba7",
+          "415a80b73c3851ac7e798f07120b1130bce018c8d1dfc9be2b244882f7236aac",
+          "0fe3809b47e290217e53b3df5771d49b20efbc87cc5f418a7f8bb8d578e47aa2"
+        ],
+        "root": "fc4a4ce8668698ac3b558df26d761d77fbf270ae1b510a0dd111d60c33324fbe",
+        "configurationDigest": "e288615f086849a7af1ccf66fa6c282e66d6fa5230d34713ad98505e7a21cd19",
+        "signedMessage": "7ada8086e99b1c2fabeffd699576cde588612b558f875b6eb707965f1f31e326",
+        "signature": "e9306fc81e70d844b766670b7b213ced2ee477eea991a04f45bcc704b47d28fc191f5756e91f0db8f9d1b3030136d3d2dc7abf9208cee6ae2086802a6f8da600"
+      },
+      "provenance": {
+        "input.signingKey.secretKey": {
+          "fixtures": [
+            "crates/sparq-merkle-suite/tests/sha_parity.rs",
+            "crates/sparq-merkle-suite/tests/sha_salted.rs"
+          ]
+        },
+        "input.publicKey": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vectors"
+          },
+          "fixtures": [
+            "crates/sparq-merkle-suite/tests/sha_parity.rs",
+            "zk/sparql-evaluator/model/tests/merkle_suite.rs"
+          ],
+          "generated": "ed25519_public_key"
+        },
+        "input.publicKeyMultibase": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vectors"
+          },
+          "generated": "ed25519_multikey"
+        },
+        "input.quads": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-salted"
+          },
+          "fixtures": [
+            "crates/sparq-merkle-suite/tests/sha_salted.rs"
+          ]
+        },
+        "input.configurationLine": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-salted"
+          }
+        },
+        "input.treeSalt": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-salted",
+            "statedAs": "32 salt bytes of `0x07`"
+          }
+        },
+        "expected.quadHashes": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-salted"
+          },
+          "fixtures": [
+            "crates/sparq-merkle-suite/tests/sha_salted.rs"
+          ],
+          "generated": "mrk_a2_quad_hashes"
+        },
+        "expected.leafSalt0": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-salted"
+          },
+          "fixtures": [
+            "crates/sparq-merkle-suite/tests/sha_salted.rs"
+          ],
+          "generated": "mrk_a2_leaf_salt_0"
+        },
+        "expected.leaves": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-salted"
+          },
+          "fixtures": [
+            "crates/sparq-merkle-suite/tests/sha_salted.rs"
+          ],
+          "generated": "mrk_a2_leaves"
+        },
+        "expected.root": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-salted"
+          },
+          "fixtures": [
+            "crates/sparq-merkle-suite/tests/sha_salted.rs"
+          ],
+          "generated": "mrk_a2_root"
+        },
+        "expected.configurationDigest": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-salted"
+          },
+          "fixtures": [
+            "crates/sparq-merkle-suite/tests/sha_salted.rs"
+          ],
+          "generated": "mrk_a2_config_line_sha256"
+        },
+        "expected.signedMessage": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-salted"
+          },
+          "fixtures": [
+            "crates/sparq-merkle-suite/tests/sha_salted.rs"
+          ],
+          "generated": "mrk_a2_signed_message"
+        },
+        "expected.signature": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-salted"
+          },
+          "fixtures": [
+            "crates/sparq-merkle-suite/tests/sha_salted.rs"
+          ],
+          "generated": "mrk_a2_signature"
+        }
+      }
+    },
+    {
+      "id": "A.3",
+      "description": "schnorr-poseidon2-merkle-2026: the decimal quad of A.1 alone, sigma = 7, n = 1, 32 bytes of 0x09 for the configuration digest and meta = 0; suite value, quad hash, root and signed message. Vector A.1 of RDF Term Encodings (zk-term-encodings-appendix-a.json) gives pi on the zero state and the default-graph term hash.",
+      "requirements": [
+        "MRK-21",
+        "MRK-22",
+        "MRK-46"
+      ],
+      "input": {
+        "member": "schnorr-poseidon2-merkle-2026",
+        "quads": [
+          "_:c14n0 <http://ex/balance> \"1250.50\"^^<http://www.w3.org/2001/XMLSchema#decimal> ."
+        ],
+        "sigma": 7,
+        "n": 1,
+        "configurationDigest": "0909090909090909090909090909090909090909090909090909090909090909",
+        "meta": 0
+      },
+      "expected": {
+        "suiteValue": "0x28bc522d9aa85e85e67d0a3b45124f91251266934bd325a9aa440043e74f16ff",
+        "quadHash": "0x18b29490f68c4af6b3b2d96e0824344927f4f541e6dec5bb2802f3e288c5c1a2",
+        "root": "0x0a6bb130a5e4691b0f13a1abe83604e81f62a55e3c0f91ef15c859dee31c83ff",
+        "signedMessage": "0x11d3772b6e07a2d71fb63ccef479fc94c43e6c8837cf7e387737043504aed322"
+      },
+      "provenance": {
+        "input.quads": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-sha"
+          },
+          "fixtures": [
+            "crates/sparq-merkle-suite/tests/suites.rs"
+          ]
+        },
+        "input.configurationDigest": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-poseidon",
+            "statedAs": "32 bytes of `0x09`"
+          }
+        },
+        "expected.suiteValue": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-poseidon"
+          },
+          "fixtures": [
+            "zk/noir-query/core/src/suite_constants.nr"
+          ],
+          "generated": "mrk_a3_suite_value"
+        },
+        "expected.quadHash": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-poseidon"
+          },
+          "fixtures": [
+            "crates/sparq-merkle-suite/tests/suites.rs",
+            "zk/noir-query/core/src/suite_tests.nr"
+          ],
+          "generated": "mrk_a3_quad_hash"
+        },
+        "expected.root": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-poseidon"
+          },
+          "fixtures": [
+            "crates/sparq-merkle-suite/tests/suites.rs",
+            "zk/noir-query/core/src/suite_tests.nr"
+          ],
+          "generated": "mrk_a3_root"
+        },
+        "expected.signedMessage": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-poseidon"
+          },
+          "fixtures": [
+            "crates/sparq-merkle-suite/tests/suites.rs",
+            "zk/noir-query/core/src/suite_tests.nr"
+          ],
+          "generated": "mrk_a3_signed_message"
+        }
+      }
+    },
+    {
+      "id": "A.4",
+      "description": "schnorr-poseidon2-merkle-pos-2026 (MRK-53): five canonical quads in the order of the index tree (positions 0 to 4) that meet MRK-58 with issuer <urn:I>, sigma = 7, n = 5, 32 bytes of 0x09 for the configuration digest and meta = 0; the first two index-key components id(p) and k(o) (31 bytes, zero for an IRI object) at each index position, the index positions in the order of the primary tree, the quad hashes in that order, the suite value, the primary root root_0, the index root root_1, the issuer digest iota, the unlabelled inner digest P(root_0, root_1, iota) and the signed message. Term hashes and term identities are those of ENC-10 under the extended key profile. No repository fixture holds these values; they were recomputed by composing the Poseidon2 functions of sparq-merkle-suite and sparq-zk and agree with the specification.",
+      "requirements": [
+        "MRK-21",
+        "MRK-53",
+        "MRK-58",
+        "ENC-10"
+      ],
+      "input": {
+        "member": "schnorr-poseidon2-merkle-pos-2026",
+        "quads": [
+          "<urn:vc:1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .",
+          "<urn:s> <urn:p> \"18\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+          "<urn:s> <urn:p> \"19\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+          "<urn:vc:1> <https://www.w3.org/2018/credentials#issuer> <urn:I> .",
+          "<urn:vc:1> <https://www.w3.org/2018/credentials#credentialSubject> <urn:s> ."
+        ],
+        "sigma": 7,
+        "n": 5,
+        "configurationDigest": "0909090909090909090909090909090909090909090909090909090909090909",
+        "meta": 0
+      },
+      "expected": {
+        "indexKeys": [
+          {
+            "predicateIdentity": "0x0ddc8aaca054f528a636a368070df3b8f242ee3a45d8ae1f6298ed7efc0ab3e0",
+            "comparisonKey": "00000000000000000000000000000000000000000000000000000000000000"
+          },
+          {
+            "predicateIdentity": "0x1891a27e325d279386a710d8bda3b8ef53c6453f8d8657662f6fd631a19c403d",
+            "comparisonKey": "0180000000000000000000000000000000000000000000f9ccd8a1c5080000"
+          },
+          {
+            "predicateIdentity": "0x1891a27e325d279386a710d8bda3b8ef53c6453f8d8657662f6fd631a19c403d",
+            "comparisonKey": "018000000000000000000000000000000000000000000107ad8f556c6c0000"
+          },
+          {
+            "predicateIdentity": "0x23ee37548d6dae7c1fb1f94bad62ae8cd0bafa375c37224f8786515d1ac3aece",
+            "comparisonKey": "00000000000000000000000000000000000000000000000000000000000000"
+          },
+          {
+            "predicateIdentity": "0x2b7f414db1dc5e7b649022fd83c7e88d8b404a4e2045a858219084477ec25efe",
+            "comparisonKey": "00000000000000000000000000000000000000000000000000000000000000"
+          }
+        ],
+        "primaryOrder": [
+          2,
+          1,
+          0,
+          3,
+          4
+        ],
+        "quadHashes": [
+          "0x0e227d5d18f1cb7063df4244889ca1aff07fc6a77d050fa721b8790592ae1569",
+          "0x0fe7f0e402139df68cf5ada594b208d40ea67c743854f19ecd102dd99d785cbb",
+          "0x179c0fb5536f53374393a16a907c1d44085872d1339105730b9f3c9654efba73",
+          "0x1c70999d0ec94bcdf9f7c5ffbf4e4b0585abe8637a05e8c468f0d4e69c682ccf",
+          "0x255061784da2ff7f7a9b011564dac7b925f314b341f191109f45e269347b768c"
+        ],
+        "suiteValue": "0x2649621dd24dd49c1e8131166b5457bb5d46ec7285b38c44c199936ad9c705c6",
+        "root0": "0x260ce120da40bfdf459d87d8a058e230f33835864873f7a193caed1ee16408ce",
+        "root1": "0x22f9907073044a9a21379806da00e73c24890f070593077d2ec7964e62150b1c",
+        "issuerDigest": "0x2219d74fedea3a482097f08123b4ce5c35fa98aa4107cfc4f356c637416fd1b3",
+        "innerDigest": "0x1614cf4029051112ee55cb235a5b5eb114117b0da173d713cc5d1ddda322ba73",
+        "signedMessage": "0x0ef9e6b00ac052aeb6646aca7956da5996056a639f58ca7a24630b87d3124c99"
+      },
+      "provenance": {
+        "input.quads": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-indexed"
+          }
+        },
+        "input.configurationDigest": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-indexed",
+            "statedAs": "32 bytes of `0x09`"
+          }
+        },
+        "expected.indexKeys[0].predicateIdentity": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-indexed"
+          }
+        },
+        "expected.indexKeys[0].comparisonKey": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-indexed",
+            "statedAs": "IRI objects have key zero"
+          }
+        },
+        "expected.indexKeys[1].predicateIdentity": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-indexed"
+          }
+        },
+        "expected.indexKeys[1].comparisonKey": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-indexed"
+          }
+        },
+        "expected.indexKeys[2].predicateIdentity": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-indexed"
+          }
+        },
+        "expected.indexKeys[2].comparisonKey": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-indexed"
+          }
+        },
+        "expected.indexKeys[3].predicateIdentity": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-indexed"
+          }
+        },
+        "expected.indexKeys[3].comparisonKey": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-indexed",
+            "statedAs": "IRI objects have key zero"
+          }
+        },
+        "expected.indexKeys[4].predicateIdentity": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-indexed"
+          }
+        },
+        "expected.indexKeys[4].comparisonKey": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-indexed",
+            "statedAs": "IRI objects have key zero"
+          }
+        },
+        "expected.quadHashes": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-indexed"
+          }
+        },
+        "expected.suiteValue": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-indexed"
+          }
+        },
+        "expected.root0": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-indexed"
+          }
+        },
+        "expected.root1": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-indexed"
+          }
+        },
+        "expected.issuerDigest": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-indexed"
+          }
+        },
+        "expected.innerDigest": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-indexed"
+          }
+        },
+        "expected.signedMessage": {
+          "spec": {
+            "document": "zk-merkle-cryptosuite",
+            "section": "sec-mrk-vec-indexed"
+          }
+        }
+      }
+    }
+  ]
+}

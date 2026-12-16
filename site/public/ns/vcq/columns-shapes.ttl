@@ -1,0 +1,143 @@
+# SHACL shapes for a columnar credential of "Columnar Credentials for Zero-Knowledge Proofs over RDF"
+# (zk-columnar-credentials), over the RDF that the credential's JSON-LD yields. Normative for the
+# structure of a columnar credential (COL-4): the closed member set of its proof, the credential
+# root, the issuer, the reserved predicate vcq:verifiedIssuer, the objects of the schema's date
+# predicate and the status entries.
+# Check Shapes (sec-col-companion) validates, without inference, either the credential graph
+# alone (Create Proof, before signing: vcqsh:ColumnsProofShape then has no focus node) or the
+# union of the credential graph and the proof graph, the graph that JSON-LD conversion yields for
+# the proof map with the document's @context, after the algorithm has required exactly one node
+# of type sec:DataIntegrityProof in the proof graph (Create Proof after signing, Verify Proof).
+# The specification's algorithms govern what these shapes cannot express: the JSON members of the
+# proof map, the number of proof nodes, the number of triples and of rows per page (COL-8), the
+# default graph and the refusals of ENC-2, the canonical form, the index range of a status entry,
+# the holder key (COL-13), the column key classes of validity endpoints and proof instants
+# (COL-5, COL-13), the status sizes that a status check accepts (COL-37) and every cryptographic
+# check.
+# The shapes vcqsh:ColumnsCredentialShape and vcqsh:ColumnsDateShape are those of the column
+# schema LICENCE1 (Table 3), the only schema of schnorr-poseidon2-columns-v1 (COL-2).
+PREFIX vcq:    <https://w3id.org/sparq/vcq#>
+PREFIX vcqsh:  <https://w3id.org/sparq/vcq/shapes#>
+PREFIX cred:   <https://www.w3.org/2018/credentials#>
+PREFIX sec:    <https://w3id.org/security#>
+PREFIX status: <https://www.w3.org/ns/credentials/status#>
+PREFIX schema: <https://schema.org/>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+PREFIX rdf:    <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs:   <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd:    <http://www.w3.org/2001/XMLSchema#>
+PREFIX sh:     <http://www.w3.org/ns/shacl#>
+PREFIX spec:   <https://sparq.jeswr.org/specs/zk-columnar-credentials/#>
+
+# ---- Proof (COL-5, COL-6) ---------------------------------------------------------------------
+
+vcqsh:ColumnsProofShape a sh:NodeShape ;
+  rdfs:label "Columnar issuer proof"@en ;
+  rdfs:isDefinedBy spec:sec-col-proof ;
+  sh:targetClass sec:DataIntegrityProof ;
+  sh:closed true ;
+  sh:property
+    [ sh:path rdf:type ; sh:minCount 1 ; sh:maxCount 1 ; sh:hasValue sec:DataIntegrityProof ;
+      sh:order 1 ; sh:description "The type."@en ] ,
+    [ sh:path sec:cryptosuite ; sh:minCount 1 ; sh:maxCount 1 ;
+      sh:hasValue "schnorr-poseidon2-columns-v1"^^sec:cryptosuiteString ;
+      sh:order 2 ; sh:description "The cryptosuite identifier."@en ] ,
+    [ sh:path sec:verificationMethod ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ;
+      sh:order 3 ; sh:description "The issuer's Multikey (COL-7)."@en ] ,
+    [ sh:path sec:proofPurpose ; sh:minCount 1 ; sh:maxCount 1 ; sh:hasValue sec:assertionMethod ;
+      sh:order 4 ; sh:description "The proof purpose."@en ] ,
+    [ sh:path sec:proofValue ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype sec:multibase ;
+      sh:pattern "^z[1-9A-HJ-NP-Za-km-z]+$" ;
+      sh:order 5 ; sh:description "The base58-btc encoding of the signature bytes and the issuance salt (COL-6)."@en ] ,
+    [ sh:path dcterms:created ; sh:maxCount 1 ; sh:datatype xsd:dateTime ;
+      sh:pattern "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,3})?(Z|[+-][0-9]{2}:[0-9]{2})$" ;
+      sh:order 6 ; sh:description "The creation instant, with a timezone and at most three fractional digits."@en ] ,
+    [ sh:path sec:expiration ; sh:maxCount 1 ; sh:datatype xsd:dateTime ;
+      sh:pattern "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,3})?(Z|[+-][0-9]{2}:[0-9]{2})$" ;
+      sh:order 7 ; sh:description "The expiry instant (JSON-LD term `expires`), with a timezone and at most three fractional digits."@en ] .
+
+# ---- Credential root (COL-4, COL-13) ----------------------------------------------------------
+
+# Exactly one node of the graph has the type cred:VerifiableCredential.
+vcqsh:ColumnsRootShape a sh:NodeShape ;
+  rdfs:label "One credential root"@en ;
+  rdfs:isDefinedBy spec:sec-col-companion ;
+  sh:targetNode cred:VerifiableCredential ;
+  sh:property
+    [ sh:path [ sh:inversePath rdf:type ] ; sh:minCount 1 ; sh:maxCount 1 ;
+      sh:nodeKind sh:BlankNodeOrIRI ;
+      sh:description "The credential root."@en ] .
+
+# Schema LICENCE1: the root has the schema's type, one issuer IRI, at least one subject, at most
+# one validity endpoint of each kind and at most four status entries.
+vcqsh:ColumnsCredentialShape a sh:NodeShape ;
+  rdfs:label "Credential root under LICENCE1"@en ;
+  rdfs:isDefinedBy spec:sec-col-companion ;
+  sh:targetClass cred:VerifiableCredential ;
+  sh:property
+    [ sh:path rdf:type ; sh:hasValue <https://licensing.example/vocab#DrivingLicence> ;
+      sh:order 1 ; sh:description "The credential type of the schema."@en ] ,
+    [ sh:path cred:issuer ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ;
+      sh:order 2 ; sh:description "The issuer."@en ] ,
+    [ sh:path cred:credentialSubject ; sh:minCount 1 ; sh:nodeKind sh:BlankNodeOrIRI ;
+      sh:order 3 ; sh:description "The credential subjects."@en ] ,
+    [ sh:path cred:validFrom ; sh:maxCount 1 ; sh:datatype xsd:dateTime ;
+      sh:pattern "(Z|[+-][0-9]{2}:[0-9]{2})$" ;
+      sh:order 4 ; sh:description "The start of validity, with a timezone."@en ] ,
+    [ sh:path cred:validUntil ; sh:maxCount 1 ; sh:datatype xsd:dateTime ;
+      sh:pattern "(Z|[+-][0-9]{2}:[0-9]{2})$" ;
+      sh:order 5 ; sh:description "The end of validity, with a timezone."@en ] ,
+    [ sh:path cred:credentialStatus ; sh:maxCount 4 ; sh:nodeKind sh:BlankNodeOrIRI ;
+      sh:node vcqsh:ColumnsStatusEntryShape ;
+      sh:order 6 ; sh:description "The status entries."@en ] .
+
+# cred:issuer occurs only on the credential root.
+vcqsh:ColumnsIssuerShape a sh:NodeShape ;
+  rdfs:label "Issuer only on the root"@en ;
+  rdfs:isDefinedBy spec:sec-col-companion ;
+  sh:targetSubjectsOf cred:issuer ;
+  sh:property
+    [ sh:path rdf:type ; sh:hasValue cred:VerifiableCredential ;
+      sh:description "A node with an issuer is the credential root."@en ] .
+
+# No triple has the predicate vcq:verifiedIssuer, which the input dataset reserves.
+vcqsh:ColumnsReservedShape a sh:NodeShape ;
+  rdfs:label "No verified-issuer triple"@en ;
+  rdfs:isDefinedBy spec:sec-col-companion ;
+  sh:targetSubjectsOf vcq:verifiedIssuer ;
+  sh:property
+    [ sh:path vcq:verifiedIssuer ; sh:maxCount 0 ;
+      sh:description "The reserved predicate does not occur."@en ] .
+
+# Schema LICENCE1: every object of schema:birthDate, whatever its subject, is a timezone-free
+# xsd:date with a four-digit year other than 0000 (family 5 of Table 4). Ill-typed literals, such as
+# 2000-02-30, fail sh:datatype.
+vcqsh:ColumnsDateShape a sh:NodeShape ;
+  rdfs:label "Date-predicate objects under LICENCE1"@en ;
+  rdfs:isDefinedBy spec:sec-col-date ;
+  sh:targetSubjectsOf schema:birthDate ;
+  sh:property
+    [ sh:path schema:birthDate ; sh:datatype xsd:date ;
+      sh:pattern "^(000[1-9]|00[1-9][0-9]|0[1-9][0-9]{2}|[1-9][0-9]{3})-[0-9]{2}-[0-9]{2}$" ;
+      sh:description "A date code source."@en ] .
+
+# ---- Status entry (COL-13) --------------------------------------------------------------------
+
+vcqsh:ColumnsStatusEntryShape a sh:NodeShape ;
+  rdfs:label "Status entry"@en ;
+  rdfs:isDefinedBy spec:sec-col-checks ;
+  sh:property
+    [ sh:path rdf:type ; sh:hasValue status:BitstringStatusListEntry ;
+      sh:order 1 ; sh:description "The entry type."@en ] ,
+    [ sh:path status:statusListCredential ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ;
+      sh:pattern "^https?://[^/?#@]+([/?#].*)?$" ;
+      sh:order 2 ; sh:description "The status list credential, an http or https URL with a host and no user information."@en ] ,
+    [ sh:path status:statusListIndex ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ;
+      sh:pattern "^[0-9]+$" ;
+      sh:order 3 ; sh:description "The index, decimal digits; its value is below 2^32 (COL-13)."@en ] ,
+    [ sh:path status:statusPurpose ; sh:minCount 1 ; sh:maxCount 1 ;
+      sh:in ( "revocation" "suspension" ) ;
+      sh:order 4 ; sh:description "The purpose."@en ] ,
+    [ sh:path status:statusSize ; sh:maxCount 1 ;
+      sh:in ( "1"^^xsd:integer "1"^^xsd:nonNegativeInteger ) ;
+      sh:order 5 ; sh:description "The entry size, one bit, in the spellings that issuance accepts; the status check of VCQ-CHK-4 accepts a different set (Table 5, COL-37)."@en ] .

@@ -1,10 +1,11 @@
 == Trusted Execution Proof Method for SPARQL Query Answers
 
 The passages below come from the #link("../zksparql-tee-method/")[TEE method]. In them, "this
-issue" is Issue 2 of the TEE method, "this document" and "this draft" are the TEE method,
-and a table, Issue, step or condition named by its number alone is that of the TEE method.
+plan" is the test-vector plan of the TEE method, "this document" and "this draft" are the
+TEE method, and a table, step or condition named by its number alone is that of the TEE
+method.
 
-=== From Issue 2 of the TEE method: test-vector plan
+=== From the test-vector appendix of the TEE method (#link("../zksparql-tee-method/#sec-tee-vectors")[Test vectors]): test-vector plan
 
 Two sets of positive vectors are planned, P1 for
 `eddsa-rdfc-2022` and P2 for `ecdsa-rdfc-2019`. Each gives, for every operation, the
@@ -13,8 +14,10 @@ statement digest, and the expected output or error. Each holds, for each platfor
 that an enclave of an approved image produced under the trust anchor of Table 2, as the
 method proof that its vectors of `Verify` take, with a test clock at which the document
 verifies, because such a document passes `Verify` for a limited time, and for
-`gcp-confidential-space` the JWKS under which it verifies and the decision of the
-component to trust that set (#link("../zksparql-tee-method/#req-tee-31")[TEE-31]). On `aws-nitro`, P1 also runs `Prove` in
+`gcp-confidential-space` the JWKS under which it verifies, with the freshness lifetime
+and the current age at receipt of its response and so the expiry of the set
+(#link("../zksparql-tee-method/#sec-tee-terms")[Terminology]), and the decision of the component to trust that set
+(#link("../zksparql-tee-method/#req-tee-31")[TEE-31]). On `aws-nitro`, P1 also runs `Prove` in
 two enclaves started from one approved image on one parent instance: the two documents
 differ in `module_id` and in the signer certificate, and both pass `Verify`. One
 negative vector is planned per failing step of `Verify`, per
@@ -60,7 +63,7 @@ signed with an upper-case language tag, whose signature fails in the Verify Proo
 profile steps, which writes the tag in lower case before canonicalization
 (#link("../zksparql-answers/#sec-profile-rdfc")[`sec-profile-rdfc`]), so that Obtain Credential Graph raises
 `CREDENTIAL_NOT_ADMITTED_ERROR`, and a guest input that carries it, which the enclave program refuses at G1. On `gcp-confidential-space`, unless a vector states another
-delivery or a change of the audience policy, each direct call of `Prove` in this issue is
+delivery or a change of the audience policy, each direct call of `Prove` in this plan is
 for a request with an authenticated delivery whose pair of `domain` and
 `parameters.audience` the audience policy has. On `gcp-confidential-space`, thirteen cover the
 audiences: two for one entry in hidden mode under listed keys from the same authenticated
@@ -85,7 +88,22 @@ audience that differs from the entry audience, which the enclave program refuses
 release test of #link("../zksparql-tee-method/#req-tee-32")[TEE-32] refuse. Three cover the release test: a token with a value
 outside the release approval, one with an unapproved member whose value is null, and
 one with a name outside the token claims that this method reads that occurs twice with
-only one value approved (#link("../zksparql-tee-method/#req-tee-32")[TEE-32]). Four give `Prove` the same request bytes, for
+only one value approved (#link("../zksparql-tee-method/#req-tee-32")[TEE-32]). Seven cover the disclosure inventory
+(#link("../zksparql-tee-method/#req-tee-35")[TEE-35], #link("../zksparql-tee-method/#req-tee-37")[TEE-37]): a token with a JOSE header member outside the inventory under an
+approval given as a rule that covers every value but names no path, which the release
+test withholds, and the same token under an approval that names that path, which `Prove`
+returns\; a token, otherwise valid, whose only paths outside the inventory are `submods.gce`
+and `submods.gce.project_id`, the project of the Confidential VM that #link("../zksparql-tee-method/#sec-tee-learns")[What the verifier learns]
+describes, which the release test withholds under an approval that covers every value and
+names only the header path of the previous pair, only `submods.gce.project_id` or only
+`submods.gce`, and
+which `Prove` returns under one that names both paths in the claims set and covers every
+value\; and on `aws-nitro` a document whose `pcrs` holds an index outside Table 7, which `Prove`
+withholds under an approval that names no path for it. One more, on `aws-nitro`, repeats
+the run of Create that replaces an expired presentation with an enclave whose `module_id`
+differs from that of the first document, under an approval given as a rule that admits
+the first `module_id` value alone: `Prove` fails in step 4, and Create raises
+`PROOF_CREATION_ERROR`. Four give `Prove` the same request bytes, for
 a query and credentials that meet no case of #link("../zksparql-zkvm-method/#req-zkvm-7")[ZKVM-7], with
 the prover on the machine of the holder service and on another machine: after an
 authenticated delivery of the request whose pair the audience policy has, step 1 passes\;
@@ -97,8 +115,22 @@ material under the same `kid`, and one does so while it keeps the old key under 
 approved image whose first run of the steps of #link("../zksparql-tee-method/#req-tee-26")[TEE-26] fails, so that it holds no
 set: a verifier component, whose `Verify` fails R0, so that Verify Answer Presentation
 raises `METHOD_PROOF_ERROR`\; and a prover, whose check of step 5 of `Prove` fails, with
-the repetition of step 8. A third has a first run that succeeds and a refresh that
-fails, which leaves the retained, trusted set, under which `Verify` accepts. One withdraws the component's trust
+the repetition of step 8. Each of the following states the freshness lifetime and the
+current age at receipt of every JWKS response, and the test clock. A third has a first run
+that succeeds and, before the expiry of that set, a run of the steps of #link("../zksparql-tee-method/#req-tee-26")[TEE-26] that
+fails, which leaves the retained, trusted set, under which `Verify` accepts\; a fourth
+has the same failed run with a preparation time at the expiry of the set and a fifth after it, so that
+#link("../zksparql-tee-method/#req-tee-34")[TEE-34] discards the set, the component is in the empty state and `Verify` fails R0.
+One has a JWKS response that states no freshness lifetime, which forms no set, so that
+`Verify` fails R0. One has a token whose `kid` the usable held set lacks: the one optional
+run of the steps of #link("../zksparql-tee-method/#req-tee-26")[TEE-26] before the run forms a set with that key, and `Verify`
+accepts\; in its variant that run fails, the held set stays and R1 fails. One has the
+expiry of the set of the prover fall between steps 5 and 6 of `Prove`: step 6 fails R0,
+and step 8 repeats steps 3 to 7, whose step 5 forms a new set. Two have a token valid at
+the preparation time of #link("../zksparql-tee-method/#req-tee-34")[TEE-34] and a required retrieval: in one the
+retrieval ends after the `exp` of the token, for which `Verify` fails K3\; in the other its
+response is fresh at its receipt and the later `now` is at or after the expiry of the set
+that it forms, for which `Verify` fails R0. One withdraws the component's trust
 in the key set between two runs of `Verify` with unchanged key bytes, so that the second
 run fails R0. One has a tested age at `maxAge` with a
 fraction of a second in `now`, and one a duplicate name of which one occurrence is null
@@ -117,28 +149,36 @@ with a result that passes step 8, for which `Commit` fails and step 9 raises
 `maxResultSize` 2, `limits.resultRows` 1 and the query
 `SELECT REDUCED ?x WHERE { VALUES (?x ?n) { (<urn:a> 1) (<urn:a> 2) } }`, where the
 procedure of #link("../zksparql-tee-method/#req-tee-5")[TEE-5] returns one solution: a direct call of `Prove` whose statement
-holds the two equal solutions, which step 2 refuses with no call of `Run`, also where
-`Attest` would fail\; the same call with `limits.resultRows` 2, which step 2 refuses as
-well, since an evaluation gives two solutions and the procedure returns one\; the run of
+holds the two equal solutions, which step 2 fails with no call of `Run`, also where
+`Attest` would fail, since the procedure gives another result\; the same call with
+`limits.resultRows` 2, which step 2 fails as well, since the procedure returns one
+solution\; the run of
 Create, in which `Evaluate` supplies the one solution: with successful attestation,
 `Prove` returns a method proof, and if `Attest` fails, the enclave program answers with
 the status rejected, `Prove` fails and Create raises `PROOF_CREATION_ERROR` in step 12\;
 and, under an approved image whose procedure keeps both copies of `<urn:a>`, a direct
-call whose statement holds `<urn:b>` alone, which step 2 fails, since no evaluation gives
-that result (Issue 6). Two are direct calls for the `IF` query over two dates under
-`LIMIT 1` of the direct `Prove` vectors of @impl-zkvm-vectors: under an approved
-image that keeps January 2, a statement that holds `<urn:ex:a>`, which only the
-evaluation that keeps January 1 gives, under case 6 of #link("../zksparql-zkvm-method/#req-zkvm-7")[ZKVM-7], and which step 2
-refuses\; under one that keeps January 1, a statement that holds `<urn:ex:c>`, which no
-evaluation gives, and which step 2 fails. Two are direct calls for `SELECT ?x WHERE { VALUES ?x { <urn:a> } }`
+call whose statement holds `<urn:b>` alone, which step 2 refuses, since the procedure
+meets case 1 of #link("../zksparql-zkvm-method/#req-zkvm-7")[ZKVM-7] with two solutions
+over `limits.resultRows` (#link("../zksparql-tee-method/#sec-tee-prove")[Evaluate and Prove], step 2). Two are
+direct calls for the `IF` query over two dates under `LIMIT 1` of the direct `Prove`
+vectors of @impl-zkvm-vectors: under an approved image that keeps January 2, a statement
+that holds `<urn:ex:a>`, which step 2 fails, since the procedure compares two dates with
+time zones, meets no case and gives `<urn:ex:b>`\; under one that keeps January 1, a
+statement that holds `<urn:ex:c>`, which step 2 refuses, since the procedure meets case 6
+of #link("../zksparql-zkvm-method/#req-zkvm-7")[ZKVM-7]. Two are direct calls for `SELECT ?x WHERE { VALUES ?x { <urn:a> } }`
 whose statement holds two copies of `<urn:a>`, with `limits.resultRows` 1 and 2, which
 step 2 fails with no call of `Run`. One is a direct call for
 `SELECT ?x WHERE { VALUES ?x { <urn:a> <urn:b> } }` with `maxResultSize` 2 and
 `limits.resultRows` 1 whose
-statement holds one `<urn:c>`, which no evaluation gives while every evaluation exceeds
-`resultRows`, and which step 2 refuses with no call of `Run`. One is a direct call of `Prove` for
+statement holds one `<urn:c>`, which step 2 refuses with no call of `Run`, since the
+procedure of #link("../zksparql-tee-method/#req-tee-5")[TEE-5] meets case 1 of #link("../zksparql-zkvm-method/#req-zkvm-7")[ZKVM-7] with two solutions
+over `limits.resultRows`. One is a direct call of `Prove` for
 `ASK {?s ?p ?o}` over one credential whose statement holds `false`, which step 2 fails,
-since no evaluation gives that result (#link("../zksparql-answers/#req-vcq-ans-6")[VCQ-ANS-6]). Two are direct calls for
+since the procedure completes with `true` (#link("../zksparql-answers/#req-vcq-ans-6")[VCQ-ANS-6]). One is
+`ASK { FILTER("NaN"^^<http://www.w3.org/2001/XMLSchema#double> = "NaN"^^<http://www.w3.org/2001/XMLSchema#double>) }`,
+whose answer is `false` under numeric equality (#link("../zksparql-zkvm-method/#req-zkvm-36")[ZKVM-36]): `Evaluate` and
+the enclave program return `false`, and a direct call of `Prove` whose statement holds
+`true` fails in step 2. Two are direct calls for
 `SELECT ?x ?y WHERE { ?x <urn:p> ?y . FILTER EXISTS { ?x <urn:p> ?y } }` over a
 credential whose triples with `<urn:p>` are `_:a <urn:p> _:a` and `_:a <urn:p> _:b`,
 with the two solutions in each of their two canonical orders, which step 1 refuses on
@@ -189,7 +229,7 @@ The conformance tests of revision `569345c`, for `aws-nitro`, are in
 `proof-methods/tee/tests/tee.rs`. They sign documents with a certificate chain that the tests create, under a root of their own
 in the place of the pinned root, and run the enclave handler outside an enclave. They are
 fixture tests on the implementation's own structures, and stand apart from the vectors
-that Issue 2 plans.
+that the test-vector appendix lists.
 
 - Accepted: five fixture queries over one and over four `eddsa-rdfc-2022` credentials,
   each with the statement that the relation code computes without an enclave.
@@ -397,3 +437,29 @@ and the eighth of these differences, with the attestation token in the inner mem
 The code does not yet meet every requirement of this draft. The sparq project records each
 place where the code differs from this draft as an implementation task, named by the
 requirement identifiers of this document.
+
+At sparq revision `941bc2de2`:
+
+- #link("../zksparql-tee-method/#req-tee-34")[TEE-34] is not implemented: the verifier library takes a key set from its
+  caller and has no rule for refreshing it. Vectors for the transitions of a key set
+  (rotation, removal, failed retrieval, end of the freshness lifetime) are not published.
+- The prover returns the token of the launcher after a size check alone: no code performs
+  the release test of #link("../zksparql-tee-method/#req-tee-32")[TEE-32], and #link("../zksparql-tee-method/#req-tee-35")[TEE-35] and
+  #link("../zksparql-tee-method/#req-tee-36")[TEE-36] are not implemented. No code tests a method proof of either
+  platform against the release approval and the disclosure inventory
+  (#link("../zksparql-tee-method/#req-tee-37")[TEE-37]).
+- No audit has examined the measured software of an approved enclave image against
+  #link("../zksparql-tee-method/#req-tee-5")[TEE-5], #link("../zksparql-tee-method/#req-tee-14")[TEE-14], #link("../zksparql-tee-method/#req-tee-15")[TEE-15],
+  #link("../zksparql-tee-method/#req-tee-22")[TEE-22] and #link("../zksparql-tee-method/#req-tee-28")[TEE-28], nor the outputs and release
+  controls of the enclave program.
+- No conformance test covers Accept with competing acceptances across instances or the
+  persistence of the challenge store across restarts (STORE,
+  #link("../zksparql-answers/#prem-store")[premises of the main specification]).
+- No entry point takes the documents of the main specification, and the repository holds no
+  attestation document of a registered platform\; vectors P1 and P2 and the negative sets
+  are not published.
+- The error-precedence vectors are planned and not published: the direct call for
+  `SELECT ?x WHERE { VALUES ?x { <urn:a> <urn:b> } }` with `maxResultSize` 2,
+  `limits.resultRows` 1, a statement with one `<urn:c>` and the pair of `domain` and
+  `parameters.audience` withdrawn just before the call, which fails in step 1 with no call
+  of `Run`\; and the same withdrawal for an otherwise provable result.

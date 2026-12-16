@@ -1,5 +1,5 @@
 // zkRDF proof method for SPARQL query answers: the proof method
-// urn:sparq:vcq:method:zkrdf:v1 and the issuance profile through which its credentials are
+// urn:sparq:vcq:method:zkrdf:v2 and the issuance profile through which its credentials are
 // read. One BBS signature covers every triple and every term of a credential. The holder
 // shows chosen triples with chosen terms hidden, and the verifier evaluates the query over
 // what it receives. This document fills the declaration that the main specification
@@ -46,6 +46,20 @@
   } else { text(id) }
 }
 
+// A reference to a requirement of the term-encodings specification, by its identifier.
+#let enc(id) = context {
+  if target() == "html" {
+    html.elem("a", attrs: (class: "main-ref", href: "../zk-term-encodings/#req-" + lower(id)))[#id]
+  } else { text(id) }
+}
+
+// A premise of the glossary of the main specification (sec-premises), by its identifier.
+#let mprem(id) = context {
+  if target() == "html" {
+    html.elem("a", attrs: (class: "main-ref", href: "../zksparql-answers/#prem-" + lower(id)))[#id]
+  } else [#id (#cite("ZKSPARQL-ANSWERS") #raw("<sec-premises>"))]
+}
+
 // A row number of the declaration, with the anchor decl-<n> in HTML.
 #let decl(n) = context {
   if target() == "html" {
@@ -53,19 +67,17 @@
   } else { text(n) }
 }
 
-// An open issue (W3C style), in the form of the main specification. Local fallback with the
-// look of `note`, until `_lib/spec.typ` provides `issue`.
-#let issue(n, body) = context {
+// A stated assumption of @sec-zkrdf-assumptions: `sadef` at its definition, with the anchor
+// sa-<n> in HTML, and `sa` for a reference to it.
+#let sadef(id) = context {
   if target() == "html" {
-    html.elem("aside", attrs: (class: "note issue", id: "issue-" + str(n)))[
-      #html.elem("span", attrs: (class: "note-title"))[Issue #n]
-      #body
-    ]
-  } else {
-    block(width: 100%, inset: 8pt, radius: 3pt, stroke: (left: 3pt + rgb("#c80")), fill: rgb("#fff8ec"))[
-      #strong[Issue #n.] #body
-    ]
-  }
+    html.elem("span", attrs: (id: lower(id)))[#id]
+  } else { text(id) }
+}
+#let sa(id) = context {
+  if target() == "html" {
+    html.elem("a", attrs: (class: "req-ref", href: "#" + lower(id)))[#id]
+  } else { text(id) }
 }
 
 // A line break inside an identifier, for display in the PDF only, so that the HTML text
@@ -80,36 +92,23 @@
 #spec-head()
 
 #intro-section("abstract", "Abstract")[
-  This specification defines the proof method `urn:sparq:vcq:method:zkrdf:v1` for the answer
-  presentations of #cite("ZKSPARQL-ANSWERS"), and the issuance profile through which the
-  method reads credentials. An issuer signs an RDF graph with one BBS signature that covers
-  every triple and, as separate messages, the subject, the predicate and the object of every
-  triple. For each credential that a holder uses, the holder sends chosen triples of it,
-  with chosen subjects and objects replaced by blank nodes, and a proof. The proof is
-  designed to show three things: the issuer signed triples that agree with what is shown,
-  blank nodes with one label stand for one term, across credentials, and a hidden integer
-  or date lies in an interval that the query's filters give. The verifier evaluates an ASK
-  query over the triples it received. Its conclusion, that the query is true over the
-  holder's credentials, is conditional on a security argument whose open parts the issues
-  of this document name.
+  The zkRDF method `urn:sparq:vcq:method:zkrdf:v2` for #cite("ZKSPARQL-ANSWERS")
+  and its issuance profile use one BBS signature per graph with separate messages
+  for each line, subject, predicate and object. The verifier evaluates ASK on
+  selected rows where blank nodes hide terms. Under @sec-zkrdf-assumptions and
+  @sec-zkrdf-soundness, acceptance establishes agreement with signed data, equality
+  across credentials for matching labels, filter bounds on hidden integers or dates
+  and ASK truth over the views.
 ]
 
 #sotd()
 
-#cite("ZKSPARQL-ANSWERS") is called the main specification below. This document describes
-a research prototype that has had no external security audit. The composition of proofs
-that it defines has no published security proof, and nine open issues are marked in the
-text as "Issue" with a number.
-
-The sparq repository holds a prototype under `crates/sparq-zkrdf` and
-`proof-methods/answers` that uses the method IRI of this document and predates this text.
-@sec-zkrdf-status describes it and how its differences from this document are tracked
-(Issue 5).
-
-The BBS operations follow revision 15 of #cite("BBS-SIGNATURES"), an Internet-Draft. A
-query request for this method names the issuance profile of this document in
-`securingMechanism`, a term that the context of the main specification defines
-(#msec("sec-vocab-defs")).
+This research prototype has no external security audit or published composition proof.
+#cite("ZKSPARQL-IMPL") describes the earlier sparq prototype (Table 14).
+Its identifiers `urn:sparq:vcq:method:zkrdf:v1` and
+`urn:sparq:vcq:zkrdf:ground-statements:v1` fall outside this specification.
+BBS follows revision 15 of the Internet-Draft #cite("BBS-SIGNATURES").
+Requests name the profile in `securingMechanism` (#msec("sec-vocab-defs")).
 
 = Introduction <sec-zkrdf-intro>
 
@@ -117,1666 +116,1432 @@ query request for this method names the issuance profile of this document in
 
 This section is non-normative.
 
-Example 1: a query over two credentials.
+Following #cite("ZKRDF"), which builds on #cite("ZKRDF-SEM"), the method signs terms
+separately, substitutes blank nodes for hidden terms and proves interval membership
+(@sec-zkrdf-terms).
+
+*Example 1. Licence and employment*
 
 ```sparql
-PREFIX ex:  <https://vocab.example/>
+PREFIX ex: <https://vocab.example/>
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 ASK { ?p ex:born ?d ; ex:employer <https://acme.example/> .
       FILTER (?d < "2008-12-13"^^xsd:date) }
 ```
 
-The holder has a licence that states its subject's date of birth and an employment
-credential about the same subject. The lists below are the triples of each that the
-verifier receives, with chosen subjects and objects replaced by blank nodes; the first two
-name the credential and its issuer. Withheld triples, among them each
-`cred:credentialSubject` triple, and the index of the issuer's key are left out. The
-prefixes are those of @sec-zkrdf-terms, and short labels stand for the 32 hexadecimal
-digits that a prover writes when the holder chooses what to show (#rref("ZKRDF-13")).
+Each masked view contributes three filled rows, starting with the licence.
 
 ```
 _:a rdf:type cred:VerifiableCredential .
 _:a cred:issuer <https://dmv.example/> .
 _:b ex:born _:c .
-```
-
-```
 _:e rdf:type cred:VerifiableCredential .
 _:e cred:issuer <https://acme.example/> .
 _:b ex:employer <https://acme.example/> .
 ```
 
-The holder assigns labels to the blank nodes in the method proof. In both lists, `_:b`
-denotes the same blank node. The proof is designed to show that
-one term, hidden behind `_:b`, is the subject of both claims, and that the date behind
-`_:c` lies before 13 December 2008. For the date the holder sends the range key that pairs
-the label `c` with the variable `?d`. The verifier sees neither that term nor the date.
-In the terms of @sec-zkrdf-terms the lists are masked views and the received triples
-their filled rows; the first two are the root rows of @sec-zkrdf-profile.
+`_:b` joins the credentials. The range proof for range key `(c,?d)` places the
+hidden birth date before 2008-12-13. The listing abbreviates labels and omits key
+positions and withheld rows, including `cred:credentialSubject`.
 
-*One signed number per term.* A BBS signature #cite("BBS-SIGNATURES") is one short
-signature over an ordered list of numbers, called messages. Whoever has the signature and
-all its messages can compute a _signature proof_, which discloses chosen messages and is
-designed to convince a verifier that the issuer's key signed a list with these messages at
-these positions. The holder computes it anew for each presentation, from a re-randomized
-form of the signature. With one message for a triple and one for each of its terms, a
-triple can be shown whole, be withheld, or be shown with its subject or object hidden.
+*Table 1. Proofs of an exchange*
 
-*A hash in the place of the verifier's question.* Numbers below are added, multiplied and
-divided modulo the prime number of elements of the group in which the proofs compute. To
-prove knowledge of a secret number $m$, the prover first sends a value that fixes a random
-number $t$, the mask. The verifier asks a random number $c$, and the prover answers with
-the response $t + m c$, which the verifier checks against the first value. A uniform $t$
-makes the response uniform whatever $m$ is. This method draws its masks from the nonzero
-numbers (#rref("ZKRDF-14")) and draws again when a tested value is zero, so its hiding
-needs an argument of its own (Issue 4). For knowledge, whoever could run the prover twice
-from one first value, with two different numbers $c$ and $c'$, could compute $m$ from the
-two responses $z$ and $z'$ as $(z - z') slash (c - c')$. In this method $c$ is a hash of
-the first values of all proofs, of the request and of the public values of
-@sec-zkrdf-challenge, so the holder computes it alone. Whether this thought experiment
-carries over to all proofs under one hash is Issue 1.
-
-*Equal hidden terms.* The holder uses a private mask to compute each hidden message's
-response. The signature proof carries those responses, three further responses and three
-points, elements of that group. The verifier uses them and $c$ to reconstruct the first
-values, one of which combines the masks of all hidden messages of the credential, and
-requires that the hash gives $c$ again. A holder that
-uses one mask for two hidden messages with equal values sends equal responses, and the
-verifier requires equal responses for equal labels, as for `_:b` in Example 1. That equal
-responses under one challenge establish equal messages is the aim of the design (Issue 1).
-
-*Range proofs for hidden numbers.* The issuer signs an integer or a date as a number that
-grows with its value, shifted by a constant so that it is positive. To show that a hidden
-number $m$ lies between two limits, the holder shows that $m$ minus the lower limit and the
-upper limit minus $m$ can each be written with $w$ binary digits, where $w$ is the number
-of digits of the difference of the limits. For each digit the holder sends a commitment, a
-point that fixes the digit and hides it, and a proof that the point opens as 0 or as 1.
-That proof has two branches, one for each value, and the holder can prepare only one of
-them backwards, from a challenge of its choice (@sec-zkrdf-range). The weighted sum of the
-digit commitments is a commitment to the difference, and one further response ties it to
-the mask of $m$ in the signature proof.
-
-#table(
-  columns: (1.3fr, 1.6fr, 1.6fr),
-  table.header[Proof][Made by, from][Verified by],
-  [The BBS signature of a credential], [The issuer, from the graph], [The holder service,
-    with the profile of @sec-zkrdf-profile],
-  [Method proof: the ordered masked views, one signature proof for each credential and
-    the range proofs], [The holder, from the signatures and their messages], [`Verify` of
-    this method (@sec-zkrdf-verify)],
-  [Presentation proof], [The holder service, around the method proof], [The verifier service,
-    with the algorithm of #msec("sec-alg-verify")],
+#table(columns: (1.6fr,1.2fr,1fr),
+  table.header([Proof],[Producer and input],[Verifier]),
+  [BBS signature],[Issuer from graph],[Holder service via profile],
+  [Method proof (ordered masked views, one signature proof each, range proofs)],[Holder from signatures and messages],[`Verify`],
+  [Presentation proof],[Holder service around method proof],[Verifier service (#msec("sec-alg-verify"))],
 )
-
-Table 1: the proofs of an exchange.
-
-The approach is that of zkRDF #cite("ZKRDF"), which builds on an RDF-based semantics of
-selective disclosure #cite("ZKRDF-SEM"). This
-method takes from zkRDF the signing of terms as separate messages, the blank nodes that
-stand in for hidden terms, and the proof of an interval in the place of a filter.
 
 == Terminology <sec-zkrdf-terms>
 
-This document uses the terms of the main specification (#msec("sec-terminology"),
-#msec("sec-method-conformance")) with their meaning there, among them credential graph,
-issuer record, authorization set, view, input dataset, contained result,
-proof method entry (#msec("sec-entries"), shortened to _entry_), request digest, configuration, dataset
-commitment, committed data, statement, witness, in-proof hash
-(#msec("sec-in-proof-hash")), credential root (#msec("sec-conversion")), plan and verifier
-environment (#msec("sec-operations")), and the prefixes `cred:`, `vcq:`, `rdf:` and `xsd:`.
+The main specification #cite("ZKSPARQL-ANSWERS") defines `cred:`, `vcq:`, `rdf:`,
+`xsd:`, credential graph, issuer record, authorization set, view, input dataset,
+contained result, request digest, configuration, dataset commitment, committed data,
+statement and witness (#msec("sec-terminology"), #msec("sec-method-conformance")).
+See #msec("sec-entries") for proof method entry (entry), #msec("sec-in-proof-hash")
+for in-proof hash, #msec("sec-conversion") for credential root and
+#msec("sec-operations") for plan and verifier environment.
+A number after an operation name identifies its step. Create abbreviates
+Create Answer Presentation (#msec("sec-alg-create")) and Build abbreviates
+Build Input Dataset (#msec("sec-alg-dataset")).
 
-/ configuration: For this method, the pair of a row of the suite table, Table 3, and the
-  effective in-proof hash (@sec-zkrdf-config). The row gives the BBS ciphersuite of the credentials of
-  a method proof. The entry names both (#rref("ZKRDF-10")).
-/ #dfn[ground triple]: An RDF triple #cite("RDF12-CONCEPTS") whose subject is an IRI, whose
-  predicate is an IRI and whose object is an IRI or a literal without a base direction. A
-  #dfn[ground term] is a term of one of these forms, and a #dfn[ground graph] is a set of
-  ground triples.
-/ #dfn[line]: The text of one ground triple in the N-Triples form of
-  @sec-zkrdf-messages, ending in a line feed.
-/ #dfn[signed list]: The triples of a ground graph in ascending order of their lines. The
-  #dfn[index] of a triple is its position in the signed list, counted from 0.
-/ #dfn[comparable literal]: A literal that meets the datatype, the lexical form and the
-  value range of one row of Table 5 (@sec-zkrdf-numeric). Its #dfn[kind] is that row,
-  integer or date, and its #dfn[value] is an integer.
-/ #dfn[scalar]: An integer from 0 to $r - 1$, where $r$ is the prime order of the groups
-  of the configuration. Scalars are added and multiplied modulo $r$.
-/ #dfn[point]: An element of $G_1$, the first of the two groups of the configuration.
-  A public key is an element of the second group, $G_2$.
-/ #dfn[message]: A scalar in the list that a BBS signature covers. The triple with index
-  $j$ has four messages at the positions $4j$ to $4j + 3$: its #dfn[line message], then the
-  #dfn[term messages] of its subject, predicate and object.
-/ #dfn[base form]: A credential of the profile as the issuer hands it to the holder: the
-  lines of the signed list, the IRI of the issuer's verification method and the BBS
-  signature (@sec-zkrdf-profile).
-/ #dfn[placeholder]: A blank node that stands for one term of a credential that the holder
-  hides. Its label has the method proof as its scope.
-/ #dfn[masked triple]: A triple made from a ground triple by putting a placeholder in the
-  place of its subject, of its object, or of both.
-/ #dfn[key record], #dfn[key table], #dfn[key position]: An issuer's IRI, the IRI of a
-  verification method and its BBS public key; the ordered list of the key records that a
-  request admits for this method; and the place of a key record in that list, counted
-  from 0 (@sec-zkrdf-suites).
-/ #dfn[masked view]: For one credential, the key position of its issuer's key and a list
-  with one #dfn[row] for each triple of the signed list. A row is #dfn[shown] (it is the
-  triple), #dfn[masked] (it is a masked triple made from the triple) or #dfn[withheld] (it
-  is empty). A row that is shown or masked is #dfn[filled].
-/ #dfn[interval]: For a variable of the query, a kind and two integers `lo` and `hi`,
-  computed from the filters (@sec-zkrdf-intervals). A variable with an interval is a
-  #dfn[compared variable].
-/ #dfn[range key], #dfn[range proof]: A pair of a placeholder's label and a compared
-  variable, and the proof that the term behind the placeholder is a comparable literal of
-  the interval's kind with a value from `lo` to `hi` (@sec-zkrdf-range).
-/ #dfn[view form]: A base form together with a masked view of it and the range keys of
-  that view's labels, which the holder keeps (@sec-zkrdf-profile). The
-  #dfn[range keys of $C$], for a sequence $C$ of view forms, are the range keys of its view
-  forms, each once, in the order of their first occurrence.
-/ #dfn[masked graph]: The RDF graph of all filled rows of the masked views of one method
-  proof. Its blank nodes are the placeholders.
-/ #dfn[mask]: A random scalar that the holder draws for a scalar that it hides.
-/ #dfn[proof challenge]: The scalar $c$ of a method proof, a hash over the values that the
-  proofs fix first and over the public values of the presentation (@sec-zkrdf-challenge).
-/ #dfn[response]: The scalar $t + m c$ for a hidden scalar $m$ and its mask $t$, or a
-  scalar of the same linear form that an algorithm names.
-/ #dfn[signature proof]: For one masked view, three points, one response for each message
-  that the masked view hides and three further responses (@sec-zkrdf-sigproof).
-/ #dfn[transcript]: The byte contribution of one signature proof or one range proof to
-  Compute Challenge (@sec-zkrdf-challenge).
-/ #dfn[binding digest]: The digest under the in-proof hash that ties a method proof to the
-  request digest and to the values of the request that this method reads (@sec-zkrdf-statement).
+A #dfn[ground triple] has an IRI as its subject, an IRI as its predicate and
+either an IRI or a literal without base direction as its object
+#cite("RDF12-CONCEPTS"). Each such IRI or literal is a
+#dfn[ground term]. A #dfn[ground graph] is a set of ground triples.
+Its #dfn[signed list] sorts the triples by ascending #dfn[line], the output
+of Line (@sec-zkrdf-messages) including its final line feed (LF).
+A triple's #dfn[index] j is its zero-based position in the signed list.
+A #dfn[message] is a scalar (@sec-zkrdf-config) in the ordered list a BBS signature covers.
+Positions `4j…4j+3` hold the triple's #dfn[line message] followed by the
+#dfn[term messages] of its subject, predicate and object, in order.
+
+A #dfn[placeholder] is a blank node that stands for one hidden term.
+Its label has meaning within one method proof only.
+A #dfn[masked triple] replaces a ground triple's subject, object or both with placeholders.
+A #dfn[key record] contains an issuer IRI, a verification method IRI and a BBS
+public key. The #dfn[key table] lists the records admitted for a request and
+entry (#rref("ZKRDF-8")).
+A #dfn[masked view] pairs the #dfn[key position] of the credential issuer's key
+(its zero-based table index) with one #dfn[row] per signed triple.
+A #dfn[filled] row contains the original triple (#dfn[shown]) or a masked triple
+made from it (#dfn[masked]). A #dfn[withheld] row is empty.
+The #dfn[masked graph] is the RDF graph of all filled rows across a method proof's
+views, with placeholders as blank nodes. @sec-zkrdf-profile defines the holder's
+base and view forms.
+
+A #dfn[compared variable] is a variable for which the filters define an
+#dfn[interval] `(kind,lo,hi)` with a Table 5 kind and inclusive integer bounds `lo` and `hi`.
+A #dfn[range key] pairs a placeholder label with a compared variable.
+A #dfn[range proof] shows that the hidden term is a comparable literal of the
+required kind whose value lies in the inclusive interval (@sec-zkrdf-numeric).
+For a sequence C of view forms, concatenate the forms' range keys in order.
+Keep the first occurrence of each key to obtain the #dfn[range keys of $C$].
+
+A random scalar #dfn[mask] t hides scalar m. The #dfn[proof challenge] c hashes
+initial proof values and public inputs to a scalar (@sec-zkrdf-challenge).
+A #dfn[response] is `t+m*c` or a specified linear variant. For one masked view,
+a #dfn[signature proof] contains three points, one response per hidden message
+and three further responses (Table 9).
+A #dfn[transcript] comprises the bytes one signature or range proof supplies to
+Compute Challenge. The #dfn[binding digest] hashes the request digest and method
+inputs (@sec-zkrdf-statement).
 
 == Conformance <sec-zkrdf-conformance>
 
-The Abstract, the Status of This Document, the sections marked as non-normative, and all
-examples, notes and issues in this specification are non-normative. Everything else is
-normative.
+All provisions are normative except the abstract, status, examples, notes and
+sections opening with “This section is non-normative.” BCP 14 applies only to
+uppercase MUST, SHOULD and MAY (#cite("RFC2119"), #cite("RFC8174")).
+A bracketed `ZKRDF-<n>` starts a requirement anchored at `req-zkrdf-<n>`.
+Conformance per method IRI and configuration requires all applicable Table 15
+requirements (#mreq("VCQ-MTH-9")).
 
-The key words #strong[MAY], #strong[MUST] and #strong[SHOULD] in this document are to be
-interpreted as described in BCP 14 #cite("RFC2119") #cite("RFC8174") when, and only when,
-they appear in all capitals, as shown here.
+E denotes an entry with `method` from Table 2 row 1. MP denotes bytes `Verify`
+accepts for a request, entry and statement. Prover P implements the profile steps,
+`Derive`, `Order`, `GraphName`, `Commit` and `Prove`. Verifier component V implements
+`Supports`, `EstablishKey`, `ResultKind`, `DecodeTrustList`, `EncodeResult` and `Verify`.
+The holder service uses P and V's first three operations. Issuer component I
+implements Issue Credential. The issuer is the party that controls the signing
+key (#rref("ZKRDF-29"), #rref("ZKRDF-37")).
 
-Each requirement is a passage with BCP 14 key words that begins with its identifier, of the
-form `ZKRDF-<n>`, in brackets. @sec-zkrdf-req-index assigns each identifier to the classes
-of products that it binds. A product conforms relative to the method IRI and one
-configuration when it meets every requirement assigned to its class
-(#mreq("VCQ-MTH-9")).
+#rid("ZKRDF-1") For each input to a prover operation, P MUST produce an outcome
+of the profile steps or algorithm for that input under permitted draws and choices,
+including failure only as those steps specify. Each method proof P returns MUST
+conform for the given request, entry and statement.
 
-/ Conforming entry (E): A proof method entry whose `method` is the method IRI.
-/ Conforming method proof (MP): A byte sequence for which `Verify` (@sec-zkrdf-verify)
-  returns ok, relative to a request, an entry and a statement.
-/ Conforming prover (P): Software that implements the steps of the profile
-  (@sec-zkrdf-profile-steps), `Derive`, `Order`, `GraphName`, `Commit` and `Prove`.
-/ Conforming verifier component (V): Software that implements `Supports`, `EstablishKey`,
-  `ResultKind`, `DecodeTrustList`, `EncodeResult` and `Verify`.
-/ Conforming issuer component (I): Software that implements Issue Credential
-  (@sec-zkrdf-issue).
+#rid("ZKRDF-2") For each input to a verifier operation, V MUST return the specified output
+and MUST fail exactly when and how the algorithm fails.
 
-A holder service uses a prover together with `Supports`, `EstablishKey` and `ResultKind`
-of a verifier component.
+#rid("ZKRDF-3") On every input, I MUST return the base form that Issue Credential
+returns and MUST fail exactly when Issue Credential fails.
 
-#rid("ZKRDF-1")
-For every input of an operation of its class, a prover #strong[MUST] return an output that
-the steps of the profile (@sec-zkrdf-profile-steps) or the algorithm of
-@sec-zkrdf-algorithms return for that input under some permitted draw or choice, or fail
-as they fail. A method proof that it returns #strong[MUST] be
-conforming for the given request, entry and statement.
-
-#rid("ZKRDF-2")
-For every input of an operation of its class, a verifier component #strong[MUST] return
-the output of the algorithm of @sec-zkrdf-algorithms, and #strong[MUST] fail exactly when
-the algorithm fails, in the way that the algorithm names.
-
-#rid("ZKRDF-3")
-For every input of Issue Credential, an issuer component #strong[MUST] return the base
-form that the algorithm returns, and #strong[MUST] fail exactly when the algorithm fails.
-
-#rref("ZKRDF-29") binds an issuer, the party that controls a key, and the soundness
-argument takes it as a premise.
-
-= Data Model <sec-zkrdf-data>
+= Data model <sec-zkrdf-data>
 
 == Declaration <sec-zkrdf-declaration>
 
-Items 1 to 17 of #mreq("VCQ-MTH-5") are, in order, rows 1 and 2, 3, 4, 5, 6, 7, 8a and 14,
-8b, 8c and 8d, 9 and 8e, 10, 11, 12, 13, 15, 17 and 18 of Table 2.
+#mreq("VCQ-MTH-5") items 1–17 map respectively to rows (1,2), 3, 4, 5, 6, 7,
+(8a,14), 8b, (8c,8d), (9,8e), 10, 11, 12, 13, 15, 17 and 18.
+Row anchors use `decl-<n>`.
 
-#table(
-  columns: (0.45fr, 1.5fr, 3.2fr, 1fr),
-  table.header[\#][Item][Value][Section],
-  [#decl("1")], [IRI], [`urn:sparq:vcq:method:zkrdf:v1`], [this row],
-  [#decl("2")], [Kind of proof], [For each credential a masked view with a signature proof,
-    and range proofs for hidden numbers. `Verify` evaluates the query over the masked
-    graph.], [@sec-zkrdf-prove, @sec-zkrdf-verify],
-  [#decl("3")], [Who can verify], [Anyone who has the stored request, the statement and the
-    method proof. The holder produces the method proof alone.], [@sec-zkrdf-verify],
-  [#decl("4")], [Queries], [Table 4: ASK over one basic graph pattern with comparisons of
-    variables with integer and date constants, in SPARQL 1.2. Refused cases: R1 and R2.],
-    [@sec-zkrdf-queries],
-  [#decl("5")], [Result kind], [Contained result in disclosed mode, with the result `true`],
-    [@sec-zkrdf-queries],
-  [#decl("6")], [What the verifier has to trust], [@sec-zkrdf-trust and Table 13],
-    [@sec-zkrdf-trust],
-  [#decl("7")], [What the verifier learns], [The ordered array `view`, every label string
-    included, and the range key objects in the order of `ranges`],
-    [@sec-zkrdf-learns, @sec-zkrdf-correlation],
-  [#decl("8a")], [Compatibility table], [Table 6. Base forms and view forms supply quads directly.
-    The set of context URLs and digests is empty.], [@sec-zkrdf-suites],
-  [#decl("8b")], [Dataset], [Views, in the holder's order. Graph names are `g0`, `g1` and so
-    on. A query reads the default graph. At most one view per issuer, on both sides
-    (#rref("ZKRDF-32")).], [@sec-zkrdf-dataset],
-  [#decl("8c")], [Issuer policy and signature mode], [Listed keys, disclosed mode.
-    `DecodeTrustList` fails for every input.], [@sec-zkrdf-suites, @sec-zkrdf-supports],
-  [#decl("8d")], [Credential checks, status snapshot], [`Supports` fails for a request with
-    a credential check, so the method defines no snapshot digest.], [@sec-zkrdf-supports],
-  [#decl("8e")], [Request limits], [Table 8, fixed by the method version],
-    [@sec-zkrdf-entry],
-  [#decl("9")], [`verificationKey` and `parameters`], [Empty `verificationKey`, `parameters` object of Table 7 naming the configuration, checked by `EstablishKey`],
-    [@sec-zkrdf-entry],
-  [#decl("10")], [Fixed choices among permitted results], [The supported queries permit one
-    result that the method proves, `true`.], [@sec-zkrdf-queries],
-  [#decl("11")], [Public inputs and binding], [The inputs of Compute Challenge, in its
-    order: the transcripts, then the binding digest, the dataset commitment, the result
-    constant and the range keys. Table 12.], [@sec-zkrdf-statement],
-  [#decl("12")], [Dataset commitment], [The in-proof hash over the serialization of the
-    masked views, without a salt. #rref("ZKRDF-23") states the committed data.],
-    [@sec-zkrdf-commit],
-  [#decl("13")], [`proofValue`], [A JSON text with seven members, of at most
-    `maxPresentationBytes` bytes], [@sec-zkrdf-proof],
-  [#decl("14")], [Issuance link], [The signature proof ties the messages of every filled
-    row to the issuer's signature at the row's positions.], [@sec-zkrdf-link],
-  [#decl("15")], [Possession after the request was created; access to hidden issuer
-    signatures], [The method proof carries a signature proof for each view.
-    Under soundness step 1 (_assumed_, Issue 1), the producer knew a valid signature and its
-    messages for each view. @sec-zkrdf-binding gives the conditions tying that knowledge to
-    the fresh request. Possession of the original base forms remains open.],
-    [@sec-zkrdf-binding],
-  [#decl("16")], [Entry points], [One: `Verify` with the stored request. Table 14 describes
-    the prototype.], [@sec-zkrdf-verify, @sec-zkrdf-status],
-  [#decl("17")], [Soundness, completeness and binding], [Written arguments with an assurance
-    for each step. Every step is _assumed_ (Issues 1, 3 and 8).],
-    [@sec-zkrdf-soundness, @sec-zkrdf-binding],
-  [#decl("18")], [Limits before expensive work], [Table 8, with the place of each test],
-    [@sec-zkrdf-limits],
-  [], [Test vectors], [None yet (Issue 7)], [@sec-zkrdf-vectors],
+*Table 2. Method declaration*
+
+#compact[
+#table(columns: (auto,1.1fr,3.2fr,1fr),
+  table.header([Row],[Item],[Value],[Section]),
+  [#decl("1")],[IRI],[`urn:sparq:vcq:method:zkrdf:v2`],[Here],
+  [#decl("2")],[Proof],[Each credential contributes a masked view and a signature proof. Range proofs cover hidden numbers. `Verify` evaluates the query over the masked graph.],[@sec-zkrdf-prove, @sec-zkrdf-verify],
+  [#decl("3")],[Verification],[Anyone with the stored request, statement and proof can verify. The holder proves alone.],[@sec-zkrdf-verify],
+  [#decl("4")],[Queries],[SPARQL 1.2 ASK, one basic graph pattern, integer/date comparisons, refusals R1/R2],[@sec-zkrdf-queries],
+  [#decl("5")],[Result],[Contained, disclosed `true`],[@sec-zkrdf-queries],
+  [#decl("6")],[Trust],[Issuer and verifier conditions, Table 13],[@sec-zkrdf-trust],
+  [#decl("7")],[Disclosures],[The verifier receives `view` in order with all labels, range key objects in `ranges` order and one point pair `(a,b)` per signature proof, where `b=a*SK` for the issuer's secret key SK.],[@sec-zkrdf-learns, @sec-zkrdf-correlation],
+  [#decl("8a")],[Compatibility],[Table 6. Both forms supply quads directly without context URLs or digests.],[@sec-zkrdf-suites],
+  [#decl("8b")],[Dataset],[Views receive graph names `g0`, `g1`, … in the holder's order. The query reads the default graph. #rref("ZKRDF-32") applies to both prover and verifier.],[@sec-zkrdf-dataset],
+  [#decl("8c")],[Policy and mode],[Listed keys, disclosed. `DecodeTrustList` always fails.],[@sec-zkrdf-suites, @sec-zkrdf-supports],
+  [#decl("8d")],[Checks],[`Supports` rejects credential checks. There is no snapshot digest.],[@sec-zkrdf-supports],
+  [#decl("8e")],[Limits],[Version constants in Table 8],[@sec-zkrdf-entry],
+  [#decl("9")],[Entry],[Empty `verificationKey`, Table 7 `parameters`, `EstablishKey`],[@sec-zkrdf-entry],
+  [#decl("10")],[Choices],[Only row 5 is provable.],[@sec-zkrdf-queries],
+  [#decl("11")],[Binding],[The challenge binds the transcripts, binding digest, dataset commitment, result constant and range keys in that order (Table 12).],[@sec-zkrdf-statement],
+  [#decl("12")],[Commitment],[Unsalted in-proof hash of serialized masked views per #rref("ZKRDF-23")],[@sec-zkrdf-commit],
+  [#decl("13")],[`proofValue`],[The sole size limit on the Table 9 JSON text is `maxPresentationBytes` bytes.],[@sec-zkrdf-proof],
+  [#decl("14")],[Issuance link],[Signature proof per view at filled positions],[@sec-zkrdf-link],
+  [#decl("15")],[Possession],[Under #sa("SA1"), the producer knew a valid signature and its messages for each view. The freshness conditions place that knowledge during proof creation after the request without identifying the holder of the base forms.],[@sec-zkrdf-binding],
+  [#decl("16")],[Entry points],[Only `Verify` with the stored request (prototype in Table 14)],[@sec-zkrdf-verify, #link(<sec-zkrdf-status>)[Appendix B]],
+  [#decl("17")],[Soundness, completeness, binding],[Written arguments, every step assumed],[@sec-zkrdf-assumptions, @sec-zkrdf-soundness, @sec-zkrdf-binding],
+  [#decl("18")],[Resource bounds],[Table 8 limits and test sites before expensive operations],[@sec-zkrdf-limits],
+  [],[Vectors],[Planned per configuration (report and vector index)],[#link(<sec-zkrdf-vectors>)[Appendix A]],
 )
-
-Table 2: the declaration of the method.
+]
 
 == Configurations <sec-zkrdf-config>
 
-`parameters.suite` selects one row of Table 3 for all the credentials of a method proof. `parameters.inProofHash` selects the other component of the configuration (#mreq("VCQ-HASH-2")). Issuance uses the suite alone. Proving and verification use the pair.
+For proving and verification, a configuration pairs a suite from Table 3 with
+the effective `parameters.inProofHash` (#mreq("VCQ-HASH-2")). The entry's
+`parameters.suite` selects one suite for all credentials. Issuance uses only
+the suite. When reading a credential, the holder service selects the suite by
+the profile IRI.
 
-#block(breakable: false)[
+*Table 3. Suite registry*
+
 #compact[
-  #table(
-    columns: (10.4em, 1fr, 6.9em, 9.8em, 9.5em, 6em), inset: 2.5pt,
-    table.header([*`suite`*], [*Curve*], [*Hash*], [*Interface identifier `API`*], [*Issuance profile and `HEADER`*], [*Issuer key as Multikey*]),
-    [`zkrdf-bbs-sha256-v1`],
-    [BLS12-381. Groups, pairing and encodings of BLS12-381-SHA-256],
-    [SHA-256 with `expand_`#dbr`message_xmd`],
-    [`BBS_BLS12381G1_`#dbr`XMD:SHA-256_SSWU_`#dbr`RO_ZKRDF_V1_`],
-    [`urn:sparq:vcq:`#dbr`zkrdf:ground-`#dbr`statements:v1`, in ASCII for `HEADER`],
-    [$G_2$ under header `0xeb 0x01`],
-  )
-]
-Table 3: the suite table, with the registered values of `suite`. Line breaks inside identifiers are for display.
+#table(columns: (1fr,3fr),
+  table.header([Field],[Registered value]),
+  [`suite`],[`zkrdf-bbs-sha256-v1`],
+  [Curve],[BLS12-381 with the groups, pairing and encodings of BLS12-381-SHA-256],
+  [Hash],[SHA-256 with `expand_message_xmd`],
+  [Interface identifier `API`],[`BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_ZKRDF_V1_`],
+  [Profile and `HEADER`],[`urn:sparq:vcq:zkrdf:ground-statements:v2`],
+  [Multikey],[G2 under `0xeb 0x01`],
+)
 ]
 
-The operations of @sec-zkrdf-notation use the following interface.
+Each suite supplies groups G1 and G2 of prime order r. Each has an additive
+#dfn[identity] and a #dfn[generator] whose multiples exhaust the group.
+BP1 generates G1 and BP2 generates G2.
+The #dfn[pairing] `pair` maps G1 × G2 into a third group. A #dfn[point] belongs
+to G1 and a public key to G2. P1 is a fixed point of G1.
+A #dfn[scalar] is an integer from 0 to r−1 with arithmetic modulo r.
+Suites provide unique fixed-length encodings `ser` for points, public keys and
+scalars, a Multikey header, the Table 3 identifiers, `hash_to_scalar` with
+its expansion length, `hash_to_curve_g1`, `create_generators` and a
+#dfn[domain separation tag] (bytes identifying a hash use) for the second
+commitment generator H (@sec-zkrdf-notation).
 
-- Two groups $G_1$ and $G_2$ of prime order $r$, each with its #dfn[identity], the element whose addition leaves every element unchanged, and a #dfn[generator] `BP1` or `BP2`, an element that has every element of its group among its multiples; their #dfn[pairing] `pair`, which combines an element of $G_1$ and one of $G_2$ in a third group; and the ciphersuite's fixed point `P1` in $G_1$.
-- A unique fixed-length encoding `ser` for each of scalars, points and public keys, and the Multikey header for public keys.
-- `hash_to_scalar` and its expansion length, `hash_to_curve_g1` and `create_generators`.
-- `API`, `HEADER`, the profile IRI that selects the row for a credential, and the #dfn[domain separation tag] for `H`, the second generator of $G_1$ for commitments. A domain separation tag is a byte string identifying a particular use of a hash function.
-- `iph`, the byte-string function for the effective in-proof hash.
+The byte hash `iph` returns 32 bytes per #msec("sec-in-proof-hash").
+Omission or `urn:sparq:vcq:hash:sha-256` selects SHA-256 #cite("FIPS180-4").
+Explicit `urn:sparq:vcq:hash:poseidon2-bn254` selects Poseidon2 over the BN254
+scalar field. For bytes x, the output encodes `B(d,x)` as an unsigned big-endian
+integer with d the `VCQDIGST` domain (#cite("ZK-TERM-ENCODINGS"), Table 4,
+#link("../zk-term-encodings/#sec-enc-poseidon")[Poseidon2 profile], #enc("ENC-9")).
 
-The two choices from #msec("sec-in-proof-hash") both return 32 bytes.
+#rid("ZKRDF-33") P and V MUST use the entry's effective `iph` for exactly two
+digests, the dataset commitment (#rref("ZKRDF-23")) and the binding digest
+(#rref("ZKRDF-24")). The input bytes for each digest are the same under either
+hash (#mreq("VCQ-HASH-1")). The method version fixes SHA-256 for the `public`
+prehash (@sec-zkrdf-challenge), and #mreq("VCQ-DOC-9") fixes SHA-256 for the
+request digest h. The suite fixes the hash operations for converting transcripts
+and prehash to a scalar, for Messages, for the generators in #rref("ZKRDF-16")
+and for H.
 
-/ `urn:sparq:vcq:hash:sha-256`: SHA-256 #cite("FIPS180-4"). This is the effective value both for an absent member and for this explicit identifier.
-/ `urn:sparq:vcq:hash:poseidon2-bn254`: Poseidon2 over the BN254 scalar field. For bytes $x$ use `B(d, x)` of #link("../zk-merkle-cryptosuite/#req-mrk-19")[MRK-19] (#link("../zk-merkle-cryptosuite/#sec-mrk-poseidon")[Poseidon2 profile]) of #cite("ZK-MERKLE-CRYPTOSUITE"), with $d$ the domain of `VCQDIGST`. Write the resulting field element as an unsigned big-endian integer. The entry names this choice explicitly.
+Compute Request Digest (#msec("sec-alg-digest")) covers the received entry,
+including `inProofHash` presence. A #dfn[cross-hash match] is a pair of byte
+strings x and y satisfying `SHA-256(x)=Poseidon2-BN254(y)`.
 
-#rid("ZKRDF-33") The prover and verifier component #strong[MUST] use the entry's effective in-proof hash for exactly the dataset commitment (#rref("ZKRDF-23")) and the binding digest (#rref("ZKRDF-24")), applying either function to the same respective byte constructions (#mreq("VCQ-HASH-1")).
+A new suite enters Table 3 under a fresh identifier. Existing rows and checks
+stay fixed (#mreq("VCQ-MTH-1")). Admission requires the following evidence
+with an assurance under #mreq("VCQ-MTH-6") for each item.
 
-The method version fixes SHA-256 for the prehash of the array `public` of public inputs in Compute Challenge (@sec-zkrdf-challenge). The suite fixes the hash operations for converting that prehash and the transcripts to a scalar, for Messages, for the generators in #rref("ZKRDF-16") and for `H`. #mreq("VCQ-DOC-9") fixes SHA-256 for the request digest $h$.
++ Give an argument for the unforgeability of BBS under chosen-message attack
+  (#mprem("EUF-CMA")) as used by Issue Credential.
++ Give arguments for knowledge of signatures and messages in the combined proof,
+  hiding beyond @sec-zkrdf-learns and binding as in @sec-zkrdf-binding.
++ Assess the difficulty of finding a #dfn[discrete logarithm], the multiplier
+  between two G1 points. Check that BP1, P1, H and the generators are non-identity
+  suite or hash outputs with no known discrete-logarithm relation.
++ Supply a calculation establishing `2^66/r<2^−128`.
++ Supply Table 13 columns for both adversaries for each configuration.
 
-Compute Request Digest (#msec("sec-alg-digest")) covers the entry as received, including the presence or absence of `inProofHash`. The binding input includes $h$, and the binding digest comes first in `public`. A #dfn[cross-hash match] is a pair of byte strings $x,y$ with `SHA-256(x) = Poseidon2-BN254(y)`. Reusing a proof across these choices requires such a match for each digest to pass steps 3 and 4 of `Verify`.
+For Table 3, `r>2^254` and `2^66/r<2^−188`, with remaining evidence conditional
+on @sec-zkrdf-trust and Table 13 #cite("ZKSPARQL-SECURITY").
 
-A later version can register a suite under a fresh identifier, keeping existing rows and their checks fixed (#mreq("VCQ-MTH-1")). BLS12-381-SHAKE-256 is a candidate. Admission calls for the following evidence, with an assurance under #mreq("VCQ-MTH-6") for each item.
-
-+ An argument for BBS unforgeability under chosen-message attack (EUF-CMA, #msec("sec-premises")) as used by Issue Credential.
-+ Arguments for knowledge of the signed messages and signatures in the combined proof, hiding beyond @sec-zkrdf-learns and binding as in @sec-zkrdf-binding.
-+ An assessment of the difficulty of finding a #dfn[discrete logarithm], the multiplier relating two points in $G_1$. Check that `BP1`, `P1`, `H` and the generators (@sec-zkrdf-notation) are non-identity suite or hash outputs with no known discrete logarithm relations.
-+ A calculation giving $2^66 / r < 2^(-128)$.
-+ Columns for both adversaries of Table 13 for each resulting configuration.
-
-For the row of Table 3, @sec-zkrdf-trust and Table 13 assess items 1, 2 and 5. For item 4, the order $r$ of BLS12-381 exceeds $2^254$, so $2^66 / r < 2^(-188)$. For item 3, the premise is the $G_1$ discrete-logarithm part of DL-BLS12 (#msec("sec-premises")). `BP1` and `P1` are constants of the ciphersuite, and `H` and the generators are outputs of `hash_to_curve_g1` and `create_generators`. That none of them is the identity and that no relation among them is known is _assumed_ (Issue 1).
-
-#rid("ZKRDF-30") `Supports` #strong[MUST] fail for a `suite` outside Table 3. The security assessment covers registered values only.
+#rid("ZKRDF-30") `Supports` MUST fail for any suite that Table 3 does not register.
+The security assessment (@sec-zkrdf-security) covers registered values only.
 
 == Supported queries and results <sec-zkrdf-queries>
 
-#rid("ZKRDF-4") `Supports` #strong[MUST] return ok only for a query built entirely from Table 4 for which Compute Intervals succeeds.
+#rid("ZKRDF-4") `Supports` MUST return ok only for queries using exclusively
+Table 4 constructs and passing Compute Intervals (@sec-zkrdf-intervals).
+`Supports` rejects every `GRAPH` pattern, including one that names
+`vcq:verifiedIssuers`. Read triple patterns in text order after expanding
+predicate and object lists. Match by RDF term equality.
 
-#block(breakable: false)[
-#table(
-  columns: (1fr, 3.6fr),
-  table.header([*Construct*], [*Permitted form*]),
-  [Query], [ASK, optionally preceded by `BASE` and `PREFIX` declarations, with the graph pattern as its final clause],
-  [`WHERE`], [One group matching the default graph. It contains one or more triple patterns and any number of `FILTER`s.],
-  [Triple pattern], [An IRI, literal without base direction, or variable in each position that admits it. Resolve prefixed names, relative IRIs under `BASE`, and `a` to IRIs.],
-  [`FILTER`], [One comparison or a conjunction using `&&`, with optional parentheses. Each comparison has a variable on one side and a constant on the other. Operators are `<`, `<=`, `=`, `>=` and `>`. Each filter variable occurs in a triple pattern.],
-  [Filter constant], [A comparable literal in short integer syntax (such as `18` or `-5`) or typed literal syntax (such as `"18"^^xsd:integer` or `"2008-12-13"^^xsd:date`)],
-  [Entailment], [Simple (#mreq("VCQ-REQ-4"))],
+*Table 4. Supported SPARQL 1.2 constructs #cite("SPARQL12-QUERY")*
+
+#table(columns: (1fr,4fr),
+  table.header([Construct],[Permitted form]),
+  [Query],[ASK with optional preceding `BASE` and `PREFIX` declarations and a final graph pattern],
+  [`WHERE`],[One default-graph group with one or more triple patterns and any number of filters],
+  [Triple pattern],[IRIs, literals without base direction and variables where grammatical. Resolve prefixed names, relative IRIs under `BASE` and `a` to IRIs.],
+  [`FILTER`],[Comparison or `&&` conjunction with optional parentheses. Compare a triple-pattern variable and a constant in either order using `<`, `<=`, `=`, `>=` or `>`.],
+  [Filter constant],[Table 5 literal in short integer or typed literal syntax],
+  [Entailment],[Simple (#mreq("VCQ-REQ-4"))],
 )
-Table 4: supported constructs of SPARQL 1.2 #cite("SPARQL12-QUERY").
-]
-
-Read triple patterns after expansion of predicate and object lists, retaining their order in the text. Match terms by RDF term equality. Only the default graph participates, so `Supports` fails for every `GRAPH` pattern, including one reading `vcq:verifiedIssuers`.
 
 === Comparable literals <sec-zkrdf-numeric>
 
-#block(breakable: false)[
-#table(
-  columns: (1fr, 2.5fr, 1.6fr),
-  table.header([*Kind*], [*Datatype and lexical form*], [*Value*]),
-  [Integer], [`xsd:integer` in canonical form #cite("XMLSCHEMA11-2"). Either `0` or a sequence of digits beginning with a nonzero digit, optionally preceded by `-` in the latter case.], [The integer, from $-2^63$ through $2^63 - 1$],
-  [Date], [`xsd:date` in exactly ten characters `YYYY-MM-DD`, a proleptic Gregorian date in years 0001 through 9999 with absent time zone.], [Signed count of days from 1970-01-01, which has value 0],
-)
-Table 5: comparable literals.
-]
+*Table 5. Comparable literals*
 
-Integers compare as SPARQL 1.2 numeric values. Definition 2 of #msec("sec-answers") governs dates. Two dates of Table 5 compare in the order of their day counts.
+A #dfn[comparable literal] satisfies one entire row, which gives its #dfn[kind]
+and integer #dfn[value].
+
+#table(columns: (auto,3fr,1.5fr),
+  table.header([Kind],[Datatype and lexical form],[Integer value]),
+  [Integer],[Canonical `xsd:integer` #cite("XMLSCHEMA11-2"). Use `0` for zero. Otherwise use digits starting nonzero with an optional leading `-`.],[Integer in `[−2^63,2^63−1]`],
+  [Date],[`xsd:date`, exactly ten characters `YYYY-MM-DD`, valid proleptic Gregorian date in years 0001–9999 without time zone],[Signed days from 1970-01-01 (zero)],
+)
+
+Compare integers numerically under SPARQL 1.2 and dates by day count under
+Definition 2 of #msec("sec-answers").
 
 === Intervals <sec-zkrdf-intervals>
 
-*Compute Intervals* takes the parsed `query` and returns a map from compared variables to triples `(kind, lo, hi)`, or fails. `Supports`, `Order`, `Prove` and `Verify` use this map. Perform the following steps with unbounded integer arithmetic.
+`Supports`, `Order`, `Prove` and `Verify` call *Compute Intervals* on the parsed
+query. It uses unbounded integer arithmetic. Let `min64=−2^63` and `max64=2^63−1`.
 
-+ Start with the empty map.
-+ Take the next comparison in the filters. If none remains, go to step 6. Fail if the constant is not a comparable literal, an integer outside the range of Table 5 included. Put the variable $v$ on the left. When swapping the operands interchange `<` and `>`, and `<=` and `>=`. Keep `=`. Let $x$ be the constant's value.
-+ On the first occurrence of $v$ enter the constant's kind and limits $-2^63$ and $2^63-1$. On later occurrences require the same kind.
-+ Intersect the current limits with the condition on $x$.
-  - For `>` fail if $x = 2^63 - 1$. Otherwise raise `lo` to $max("lo",x+1)$.
-  - For `<` fail if $x = -2^63$. Otherwise lower `hi` to $min("hi",x-1)$.
-  - For `>=` set `lo` to $max("lo",x)$. For `<=` set `hi` to $min("hi",x)$. For `=` perform both updates.
-+ Fail if $"lo" > "hi"$. Return to step 2.
-+ Return the map. Intersection gives the same limits in every comparison order.
++ Start with an empty map.
++ Take the next comparison or go to step 6 if none remains. Require a comparable
+  constant and let x be its value. If the variable v is on the right, move it
+  to the left, reversing `<` and `>`, `<=` and `>=`, but preserving `=`.
++ For a new variable v, store `(constant kind,min64,max64)`.
+  Otherwise require the constant's kind to match the kind stored for v.
++ For `>` or `<`, fail at `x=max64` or `x=min64` respectively. Otherwise apply
+  the corresponding update.
+  - For `>` or `>=`, set `lo=max(lo,x+1)` or `lo=max(lo,x)` respectively.
+  - For `<` or `<=`, set `hi=min(hi,x−1)` or `hi=min(hi,x)` respectively.
+  - For `=`, apply both inclusive updates.
++ Fail if `lo>hi`. Resume at step 2.
++ Return the order-independent map from variables to intervals.
 
-A #dfn[provable solution] matches the triple patterns and binds every compared variable to a comparable literal of the interval's kind whose value lies between its limits, inclusive. Such a solution satisfies every filter.
+A #dfn[provable solution] matches the triple patterns and binds each compared variable
+to a comparable literal of its kind within bounds.
 
-#rid("ZKRDF-5") `ResultKind` #strong[MUST] return contained result for disclosed mode.
+#rid("ZKRDF-5") `ResultKind(disclosed)` MUST return contained result.
 
-#rid("ZKRDF-6") `Verify` #strong[MUST] preserve placeholder labels during evaluation. It #strong[MUST] count a solution of the triple patterns over the masked graph exactly when each compared variable is bound to one of the following.
+#rid("ZKRDF-6") `Verify` MUST preserve placeholder labels during evaluation.
+It MUST count a triple-pattern match on the masked graph exactly when each
+compared variable satisfies one of the following conditions.
 
-- A comparable literal of the required kind within the variable's interval.
-- A placeholder whose label paired with that variable occurs among the range keys.
+- The binding is a comparable literal of the required kind within the variable's interval.
+- The binding is a placeholder whose label paired with that variable is a supplied range key.
 
-Call such a match a #dfn[counted solution]. For a witness $C$ with ASK `true` over its views, the following cases of a solution of the query over the views form the closed list of #mreq("VCQ-ANS-6").
+Such a match is a #dfn[counted solution]. When ASK is true over the views of
+witness C, this method declares the following closed list of query cases per
+solution under #mreq("VCQ-ANS-6").
 
-/ *R1*: The solution binds at least one compared variable outside its required kind or interval. For example, `"4.2"^^xsd:decimal` satisfies `?v > 3` by numeric comparison, but Table 5 admits only integers and dates.
-/ *R2*: The solution is provable, but no counted solution of the masked graph for the range keys of $C$ becomes it when each placeholder is replaced by its term. For example, the views might hide a constant needed for a match, break a join or omit a required range key.
+- *R1.* A compared binding fails the kind or interval test. For example,
+  `"4.2"^^xsd:decimal` satisfies `?v > 3` yet fails Table 5.
+- *R2.* The solution is provable, but no counted solution for C's range keys
+  yields it after replacing each placeholder by its term.
 
-Every counted solution becomes a provable solution over the views under that replacement, since `Order` admits only range keys whose terms lie in their intervals. The masked graph therefore has no counted solution exactly when every solution of the query over the views meets R1 or R2.
+#rid("ZKRDF-31") After `Prove` steps 1–3 succeed, `Prove` step 4 MUST refuse
+with `RESULT_NOT_PROVABLE_ERROR` exactly when C's range keys give no counted
+solution on the masked graph. Create applies this test at Create 8 before
+`decide` (#mreq("VCQ-STM-2")).
 
-#rid("ZKRDF-31") For a witness that passes steps 1 to 3 of `Prove`, `Prove` #strong[MUST] refuse with `RESULT_NOT_PROVABLE_ERROR` exactly when the witness's masked graph has no counted solution for the range keys of $C$.
+For an admitted witness C with a true ASK result, refusal occurs exactly when
+every solution falls under R1 or R2 #cite("ZKSPARQL-SECURITY").
 
-The method assigns R1 and R2 to step 8 of #msec("sec-alg-create") (#mreq("VCQ-STM-2")), whose evaluation is this test on $C$, before `decide`; step 4 of `Prove` applies it to a direct call.
+== Issuance profiles, issuer policy and signature modes <sec-zkrdf-suites>
 
-== Issuance profiles, issuer policy, signature modes <sec-zkrdf-suites>
+*Table 6. Compatibility under #mreq("VCQ-MTH-8")* (#msec("sec-profile-registry")
+and Table 11). The “In sparq” and “Vector” columns describe sparq commit
+`93c687c` of 13 December 2026. Only the first row is specified, with listed
+keys, disclosed mode and `Verify` with the stored request.
 
-Table 6 is the compatibility table (#mreq("VCQ-MTH-8")) over the profile registry of the
-main specification (#msec("sec-profile-registry")) and the profile of this document. The
-columns "In sparq" and "Test vector" describe the sparq repository at commit `93c687c` on
-13 December 2026.
+#compact[
+#table(columns: (1.4fr,1.8fr,1fr,0.6fr,auto),
+  table.header([Profile],[Identifier],[In sparq],[Vector],[Note]),
+  [`urn:sparq:vcq:zkrdf:`#dbr`ground-statements:v2`],[`zkrdf-bbs-sha256-v1`],[Predecessor `urn:sparq:vcq:`#dbr`method:zkrdf:v1` (#link(<sec-zkrdf-status>)[Appendix B])],[None, planned (#link(<sec-zkrdf-vectors>)[Appendix A])],[],
+  [`vcq:DataIntegrityRdfc`],[`eddsa-rdfc-2022`],[No],[None],[a],
+  [`vcq:DataIntegrityRdfc`],[`ecdsa-rdfc-2019` P-256 or P-384],[No],[None],[a],
+  [`vcq:DataIntegrityJcs`],[`eddsa-jcs-2022`],[No],[None],[a],
+  [`vcq:DataIntegritySd`],[`ecdsa-sd-2023`],[No],[None],[b],
+  [`vcq:DataIntegritySd`],[`bbs-2023`],[No],[None],[c],
+  [`vcq:JoseCose`],[`EdDSA`, either envelope],[No],[None],[a],
+  [`vcq:JoseCose`],[`ES256`, either envelope],[No],[None],[a],
+  [`vcq:JoseCose`],[`ES384`, either envelope],[No],[None],[a],
+  [`vcq:MerkleRoot`],[`eddsa-sha256-merkle-2026`],[No],[None],[d],
+  [`vcq:MerkleRoot`],[`eddsa-sha256-merkle-`#dbr`salted-2026`],[No],[None],[d],
+  [`vcq:MerkleRoot`],[`schnorr-poseidon2-merkle-`#dbr`2026`],[No],[None],[d],
+  [`vcq:MerkleRoot`],[`lms-poseidon2-merkle-2026`],[No],[None],[d],
+  [`vcq:MerkleRoot`],[`mldsa44-sha256-merkle-`#dbr`2026`],[No],[None],[d],
+  [`vcq:MerkleRoot`],[`schnorr-poseidon2-merkle-`#dbr`pos-2026`],[No],[None],[d],
+  [`vcq:Columns`],[`schnorr-poseidon2-`#dbr`columns-v1`],[No],[None],[e],
+)
+]
 
-#compact[#table(
-  columns: (2.1fr, 2fr, 0.85fr, 0.8fr, 0.9fr, 1fr, 1.05fr, 0.75fr, 0.5fr), inset: 3pt,
-  table.header[Profile][Identifier][Specified][Issuer policy][Signature mode][Entry
-    point][In sparq][Test vector][Note],
-  [`urn:sparq:vcq:`#dbr`zkrdf:ground-`#dbr`statements:v1` (@sec-zkrdf-profile)],
-    [`zkrdf-bbs-sha256-v1`], [Yes], [Listed keys], [Disclosed], [`Verify` with the stored
-    request], [A prototype that differs (@sec-zkrdf-status)], [None (Issue 7)], [],
-  [`vcq:DataIntegrityRdfc`], [`eddsa-rdfc-2022`], [No], [], [], [], [No], [None], [(a)],
-  [`vcq:DataIntegrityRdfc`], [`ecdsa-rdfc-2019`, with a P-256 or a P-384 key], [No], [], [],
-    [], [No], [None], [(a)],
-  [`vcq:DataIntegrityJcs`], [`eddsa-jcs-2022`], [No], [], [], [], [No], [None], [(a)],
-  [`vcq:DataIntegritySd`], [`ecdsa-sd-2023`], [No], [], [], [], [No], [None], [(b)],
-  [`vcq:DataIntegritySd`], [`bbs-2023`], [No], [], [], [], [No], [None], [(c)],
-  [`vcq:JoseCose`], [`EdDSA`, in either envelope], [No], [], [], [], [No], [None], [(a)],
-  [`vcq:JoseCose`], [`ES256`, in either envelope], [No], [], [], [], [No], [None], [(a)],
-  [`vcq:JoseCose`], [`ES384`, in either envelope], [No], [], [], [], [No], [None], [(a)],
-  [`vcq:MerkleRoot`], [`eddsa-sha256-merkle-2026`], [No], [], [], [], [No], [None], [(d)],
-  [`vcq:MerkleRoot`], [`eddsa-sha256-merkle-salted-2026`], [No], [], [], [], [No], [None],
-    [(d)],
-  [`vcq:MerkleRoot`], [`schnorr-poseidon2-merkle-2026`], [No], [], [], [], [No], [None],
-    [(d)],
-  [`vcq:MerkleRoot`], [`lms-poseidon2-merkle-2026`], [No], [], [], [], [No], [None], [(d)],
-  [`vcq:MerkleRoot`], [`mldsa44-sha256-merkle-2026`], [No], [], [], [], [No], [None], [(d)],
-  [`vcq:MerkleRoot`], [`schnorr-poseidon2-merkle-pos-2026` (provisional, at risk)], [No],
-    [], [], [], [No], [None], [(d)],
-)]
+#note[
+  *a.* Signatures cover configuration and credential hashes or envelope input.
+  A general proof could check hidden bytes against the signed hash, verify the
+  signature and convert to shown triples.
 
-Table 6: compatibility with the issuance profiles. This method takes each term as a
-signed message of its own. Each note names what the issuer signature of its rows covers
-and one construction that would support them. Line breaks inside identifiers are for
-display.
+  *b.* In #cite("VC-DI-ECDSA") the issuer signs
+  `proofHash ‖ publicKey ‖ mandatoryHash` (configuration hash, proof-scoped key,
+  mandatory statements hash). The corresponding private key signs further statements
+  whole for statement disclosure. Term hiding could use (a).
 
-/ (a): The hash of the proof configuration with the hash of the whole credential, or the
-  signing input of an envelope around the credential. Support: a proof, in a
-  general-purpose proof system, that hidden bytes hash to the signed value, that the
-  signature verifies and that the bytes convert to the shown triples.
-/ (b): Under the issuer's key, `proofHash ‖ publicKey ‖ mandatoryHash`: the hash of the
-  proof configuration, the proof-scoped public key and the hash of the mandatory
-  statements #cite("VC-DI-ECDSA"). The proof-scoped private key signs each further
-  statement as a whole. A statement is the unit that is shown. Support for hidden terms:
-  the construction of (a).
-/ (c): A BBS header with the hashes of the proof configuration and of the mandatory
-  statements, and each further statement as one BBS message #cite("VC-DI-BBS"). A
-  statement is the unit that is shown. Support: a configuration whose rows are whole
-  statements, which reads such a credential with neither hidden terms nor intervals.
-/ (d): A salted message that commits to the roots of hash trees over the quads and to the
-  number of quads (#msec("sec-profile-merkle")). For the indexed member the message
-  commits to the roots of both of its trees and to the issuer's IRI
-  (#link("../zk-merkle-cryptosuite/#sec-mrk-index")[indexed member] of
-  #cite("ZK-MERKLE-CRYPTOSUITE")). Support for `schnorr-poseidon2-merkle-pos-2026`: a
-  proof, in a general-purpose proof system, about a leaf, its Merkle path and the terms of
-  its quad by the member's path openings
+  *c.* #cite("VC-DI-BBS") puts both hashes in the header and assigns one message
+  per further statement, permitting whole rows without term hiding or intervals.
+
+  *d.* The salted message commits to quad tree roots and count (#msec("sec-profile-merkle")).
+  The indexed member includes both roots and issuer IRI
+  (#cite("ZK-MERKLE-CRYPTOSUITE"), #link("../zk-merkle-cryptosuite/#sec-mrk-index")[indexed member]).
+  A proof could open a leaf, its path and its quad's terms
   (#link("../zk-merkle-cryptosuite/#req-mrk-54")[MRK-54],
-  #link("../zk-merkle-cryptosuite/#req-mrk-56")[MRK-56]). The other five members define no
-  partial opening. Support for them: a proof that reconstructs the whole tree from all
-  quads (#link("../zk-merkle-cryptosuite/#req-mrk-50")[MRK-50]), or a further member that
-  defines partial openings (#link("../zk-merkle-cryptosuite/#req-mrk-57")[MRK-57]).
+  #link("../zk-merkle-cryptosuite/#req-mrk-56")[MRK-56]).
+  The five other members lack partial openings. They need full reconstruction
+  (#link("../zk-merkle-cryptosuite/#req-mrk-50")[MRK-50]) or another member
+  (#link("../zk-merkle-cryptosuite/#req-mrk-57")[MRK-57]).
 
-A trust requirement names the profile of this document by its absolute IRI in
-`securingMechanism` (#mreq("VCQ-REQ-11")). The profile's identifiers are the `suite`
-values of Table 3, which the entry names, and the request's `cryptosuite` list concerns
-the names of Data Integrity (#mreq("VCQ-REQ-12")).
+  *e.* One message commits to column page roots (#cite("ZK-COLUMNAR-CREDENTIALS"),
+  #link("../zk-columnar-credentials/#req-col-16")[COL-16],
+  #link("../zk-columnar-credentials/#req-col-17")[COL-17]).
+  A proof could link authenticated rows to shown terms via the opening and signature
+  (#link("../zk-columnar-credentials/#req-col-25")[COL-25],
+  #link("../zk-columnar-credentials/#req-col-26")[COL-26]).
+]
 
-#rid("ZKRDF-7")
-A public key of the suite `zkrdf-bbs-sha256-v1` #strong[MUST] be an element of
-$G_2$, the second group of BLS12-381, other than the identity, in the 96-byte
-compressed encoding of #cite("BBS-SIGNATURES"). Its Multikey encoding #cite("CID") is the
-letter `z` followed by the base58-btc encoding of the two bytes `0xeb 0x01` and the 96
-bytes.
+A trust requirement names the zkRDF profile in `securingMechanism` by its
+absolute IRI (Table 11) and a profile from Table 4 of the main specification
+by its term. Both forms can share a list. The context expands each term to its
+profile IRI.
+Validate Query Request (#msec("sec-alg-validate"), step 5) checks
+spellings (#mreq("VCQ-DOC-13"), #mreq("VCQ-REQ-11")). The entry names the
+suite identifier from Table 3. The request's `cryptosuite` list concerns
+only Data Integrity (#mreq("VCQ-REQ-12")).
 
-#rid("ZKRDF-8")
-The key table of a request and an entry #strong[MUST] be computed from the resolved policy
-as follows. The set has one element for each verification method IRI
-(#msec("sec-alg-policy")). Take each element whose issuance profiles include the profile
-of the configuration and whose key, as a Multikey, decodes to the Multikey header of the
-selected suite followed by a key of the suite's length. Order them by ascending
-verification method IRI, compared as #mreq("VCQ-DOC-11") says, and keep of each its
-issuer, verification method and key as its key record.
+For a trust requirement's `issuer` or verification method `id`, the #dfn[expanded form]
+is the IRI after RDF conversion under the main context. For example,
+`sec:k` expands to `https://w3id.org/security#k`. Compute Request Digest 3 covers
+only those expansions. Resolve Issuer Policy and `keyFor` compare received strings
+(#mreq("VCQ-DOC-11")).
 
-#rid("ZKRDF-28")
-`Supports` #strong[MUST] fail when the key table is empty or exceeds row 3 of Table 8,
-when a key fails #rref("ZKRDF-7"), or when two key records have the same key. With
-pairwise different keys, a key position fixes the issuer and the verification method.
+#rid("ZKRDF-36") `Supports`, `Prove` and `Verify` MUST fail for any such string
+differing from its expansion.
+
+#rid("ZKRDF-7") A public key for `zkrdf-bbs-sha256-v1` MUST be a non-identity
+BLS12-381 G2 element in the 96-byte compressed encoding of #cite("BBS-SIGNATURES").
+Its Multikey encoding #cite("CID") is `z` followed by
+`base58-btc(0xeb 0x01 ‖ key bytes)`.
+
+#rid("ZKRDF-8") P and V MUST build the key table from the resolved policy
+(#msec("sec-alg-policy"), one element per verification method IRI).
+Keep one key record for each element that lists the configuration's profile
+and whose Multikey decodes to the suite's Multikey header followed by a key
+of exactly the length the suite specifies. Drop every other element.
+Sort the records by ascending verification method IRI (#mreq("VCQ-DOC-11")).
+
+#rid("ZKRDF-28") `Supports` MUST fail if the number of records in the key table
+falls outside the limits in Table 8 row 3, if two records hold the same key or
+if a retained key violates #rref("ZKRDF-7").
 
 == Proof method entry <sec-zkrdf-entry>
 
-#rid("ZKRDF-9") The entry's `verificationKey` #strong[MUST] be the empty byte string, encoded as `u` under #mreq("VCQ-DOC-8").
+#rid("ZKRDF-9") The entry's `verificationKey` MUST encode the empty byte string as
+`u` (#mreq("VCQ-DOC-8")).
 
-#rid("ZKRDF-10") The entry's `parameters` #strong[MUST] be a JSON object with exactly the members and values of Table 7. The first five members #strong[MUST] occur. The member `inProofHash` #strong[MAY] occur.
+#rid("ZKRDF-10") The entry's `parameters` MUST be a JSON object with only the
+members and values in Table 7. The first five members of Table 7 MUST occur.
+The `inProofHash` member MAY occur.
 
-#block(breakable: false)[
-#compact[
-  #table(
-    columns: (1fr, 1.6fr, 1.65fr),
-    table.header([*Member*], [*Value*], [*Meaning*]),
-    [`disclosure`], [`"maskedStatements"`], [Send masked views],
-    [`mode`], [`"disclosed"`], [Signature mode],
-    [`parameters`], [`{}`], [Reserved empty object],
-    [`profile`], [`"positiveDisclosed"`], [Label of the Table 4 fragment],
-    [`suite`], [A `suite` string of Table 3], [Ciphersuite for all credentials],
-    [`inProofHash`], [An identifier string of @sec-zkrdf-config], [Effective in-proof hash, default SHA-256],
-  )
-]
-Table 7: members of `parameters`.
-]
+*Table 7. Parameters*
 
-This version fixes every method request limit (#msec("sec-entries")), leaving the configuration and four constants in `parameters`.
-
-#block(breakable: false)[
-#table(
-  columns: (auto, 1fr, auto),
-  table.header([*\#*], [*Quantity*], [*Limit*]),
-  [1], [Triples per signed list and rows per masked view], [1 to 256],
-  [2], [Masked views per method proof], [1 to 4],
-  [3], [Key records per key table], [1 to 64],
-  [4], [Solutions for each prefix of the triple patterns], [100,000],
+#table(columns: (auto,auto,1fr),
+  table.header([Member],[Value],[Meaning]),
+  [`disclosure`],[`"maskedStatements"`],[Send masked views],
+  [`mode`],[`"disclosed"`],[Signature mode],
+  [`parameters`],[`{}`],[Reserved],
+  [`profile`],[`"positiveDisclosed"`],[Table 4 fragment],
+  [`suite`],[Table 3 suite string],[All credentials],
+  [`inProofHash`],[@sec-zkrdf-config identifier string],[Defaults to SHA-256],
 )
-Table 8: request limits.
-]
 
-For triple patterns $p_1, …, p_m$ in query-text order, the #dfn[prefix bound] in row 4 applies to the number of solutions of $p_1, …, p_j$ over the masked graph for every $j$ from 1 to $m$, before filtering.
+*Table 8. Fixed request limits and test sites*
 
-#rid("ZKRDF-11") Each limit of Table 8 #strong[MUST] be tested by the operations named here, and each of them #strong[MUST] fail for an input above a limit that it tests: row 1 by the steps of the profile (@sec-zkrdf-profile-steps) and by Parse; rows 2 and 4 by Build Input Dataset (#msec("sec-alg-dataset")) after `Order`, and by Parse (row 2) and step 8 of `Verify` (row 4); row 3 by `Supports` (#rref("ZKRDF-28")); and rows 1, 2 and 4 by step 3 of `Prove`. In Build Input Dataset, $C$ exceeds a request limit if its number of view forms exceeds row 2 or its masked graph exceeds row 4 for the query. `Order` and `Commit` fail only as their steps say.
+#table(columns: (auto,2fr,auto,1.4fr),
+  table.header([Row],[Quantity],[Limit],[Test sites]),
+  [1],[Triples per signed list and rows per masked view],[1–256],[Profile steps, Parse, `Prove` step 3],
+  [2],[Masked views per proof],[1–4],[Parse, Build after `Order` on C's view forms, `Prove` step 3],
+  [3],[Key records per table],[1–64],[`Supports`],
+  [4],[#dfn[Prefix bound] on solutions per nonempty prefix `p1…pj` of the expanded triple patterns in query-text order, evaluated on the masked graph before filtering],[≤100,000],[`Verify` step 8, Build after `Order` on C's masked graph, `Prove` step 3],
+)
+
+#rid("ZKRDF-11") Each operation in Table 8 MUST test its listed limits at the
+indicated steps and MUST fail if the input exceeds any of them.
+`Order` and `Commit` fail only as their steps specify.
 
 == Proof representation <sec-zkrdf-proof>
 
-The function #dfn[`json(v)`] produces the UTF-8 bytes of one JSON text #cite("RFC8259"). Write only the members specified, in the order given by Tables 9 and 10 and @sec-zkrdf-statement, with no whitespace between tokens. Serialize strings as in #cite("RFC8785") and integers as unsigned decimal, using `0` for zero and starting positive integers with a nonzero digit. Serialize a scalar or point $x$ as the string `hex(ser(x))`. The function #dfn[`hex`] writes two lower-case hexadecimal digits per byte, high digit first.
+#dfn[`json(v)`] encodes one JSON text #cite("RFC8259") in UTF-8 with only specified
+members in listed order (Tables 9–10, @sec-zkrdf-statement), no inter-token
+whitespace, #cite("RFC8785") strings and unsigned decimal integers without leading
+zeroes. Encode points and scalars as strings `hex(ser(x))` (@sec-zkrdf-notation).
+#dfn[`hex`] writes two lowercase hexadecimal digits per byte, high digit first.
 
-#rid("ZKRDF-12") The method proof #strong[MUST] be `json(v)` for an object `v` with exactly the seven members of Table 9. `Verify` #strong[MUST] reject input bytes that differ from `json` of the parsed value. The presentation carries these bytes as `proofValue` under #mreq("VCQ-DOC-8").
+#rid("ZKRDF-12") MP MUST equal `json(v)` for exactly Table 9's seven members.
+`Verify` MUST reject bytes that differ from their reserialization. Presentation
+`proofValue` carries MP per #mreq("VCQ-DOC-8").
 
-#block(breakable: false)[
+*Table 9. Proof members in serialization order*
+
 #compact[
-  #table(
-    columns: (11em, 1fr),
-    table.header([*Member*], [*Value, with nested members in order*]),
-    [`request_digest`], [Binding digest, an array of 32 integers from 0 through 255],
-    [`input_commitment`], [Dataset commitment in the same form],
-    [`view`], [Array of masked views in credential order. Each object contains `issuer` (key position, an unsigned integer) and `statements` (array of rows). A withheld row is `null`. A filled row is an array of three term objects in subject, predicate, object order (Table 10).],
-    [`result`], [`{"Ask":true}`],
-    [`signatures`], [An array with one signature proof for each masked view, in the same order. Members `a`, `b`, `d` are points. Members `e`, `r1`, `r3` are scalar responses. Member `hidden` is an array of scalar responses in hidden position order.],
-    [`ranges`], [Array of two-element arrays. First comes a range key, an object with `node` (an object with `value` equal to the label) and `variable` (the variable name string after removing its leading `?` or `$`). Second comes an array of two sides, lower then upper. A side has `bits` (an array in increasing digit order) and `response` (a scalar). Each digit object has `commitment` (a point), `c0` (a scalar) and `z` (an array of two scalars, branch 0 then branch 1).],
-    [`challenge`], [Proof challenge, a scalar],
-  )
-]
-Table 9: method proof members in serialization order.
-]
-
-In the binding input of @sec-zkrdf-statement, `challenge` carries the request digest $h$ and `cryptosuite` carries `suite`, whereas Table 9's `challenge` is the proof challenge.
-
-In disclosed mode (#msec("sec-modes")), the masked views are the representation that this method defines in the place of the credentials or secured views, also when a masked view shows every term, and `Verify` runs the check that #mreq("VCQ-MOD-3") lets a method define in the place of Obtain Credential Graph and the evaluation. The base forms and view forms stay with the holder.
-
-#block(breakable: false)[
-#table(
-  columns: (1.2fr, 2.8fr),
-  table.header([*Term*], [*Members in order*]),
-  [IRI], [`type` = `"uri"`, `value` = absolute IRI string],
-  [Placeholder], [`type` = `"bnode"`, `value` = label string without `_:`],
-  [Language-tagged literal], [`type` = `"literal"`, `value` = lexical form, `language` = lower-case language tag],
-  [Other literal], [`type` = `"literal"`, `value` = lexical form, then `datatype` = datatype IRI string exactly when the datatype differs from `xsd:string`],
+#table(columns: (auto,1fr),
+  table.header([Member],[Value and nested members in order]),
+  [`request_digest`],[Binding digest as array of 32 integers in 0…255],
+  [`input_commitment`],[Dataset commitment in the same representation],
+  [`view`],[Array of masked views in credential order. Each object contains `issuer` (the key position as an unsigned integer) and `statements` (the row array). A withheld row is `null`. A filled row is an array of three Table 10 objects in subject, predicate, object order.],
+  [`result`],[`{"Ask":true}`],
+  [`signatures`],[Array with one object per view in order. Each object contains the points `a`, `b`, `d`, the scalar responses `e`, `r1`, `r3` and the `hidden` array of scalar responses in ascending order of hidden position.],
+  [`ranges`],[Array of `[key,[lower,upper]]` pairs. Each key object contains `node` (an object whose only member `value` gives the label string) and `variable` (the name string without the initial `?` or `$`). Each side object contains `bits` (an array of digits in increasing position order) and a scalar `response`. Each digit object contains the point `commitment`, the scalar `c0` and `z` (an array of two scalars in branch order 0, 1).],
+  [`challenge`],[Proof challenge scalar],
 )
-Table 10: term objects. Literal lexical forms and language tags are strings. The four forms are exclusive.
 ]
 
-#rid("ZKRDF-13") A placeholder label #strong[MUST] contain 1 to 32 lower-case hexadecimal digits. When a prover assigns the labels of a new selection, the holder's plan of what to disclose (@sec-zkrdf-dataset), by Choose Selection or under #rref("ZKRDF-20"), it #strong[MUST] draw 128 uniform random bits for each distinct term to hide, write all 32 hexadecimal digits and redraw on a clash with a label already assigned in this selection. `Prove` #strong[MUST] keep the labels of the witness that it receives.
+In disclosed mode (#msec("sec-modes")), masked views replace credentials or
+secured views even for full disclosure. The holder retains the base and view
+forms (@sec-zkrdf-profile).
+`Verify` steps 5–11 replace Obtain Credential Graph and the evaluation of the
+query (#mreq("VCQ-MOD-3")).
+
+*Table 10. Exclusive term objects*
+
+#compact[
+#table(columns: (auto,1fr),
+  table.header([Term],[String members in order]),
+  [IRI],[`type="uri"`, `value` absolute IRI],
+  [Placeholder],[`type="bnode"`, `value` label without `_:`],
+  [Language-tagged literal],[`type="literal"`, `value` lexical form, `language` lowercase tag],
+  [Other literal],[`type="literal"`, `value` lexical form, `datatype` IRI exactly when different from `xsd:string`],
+)
+]
+
+#rid("ZKRDF-13") Each placeholder label MUST consist of 1–32 lowercase hexadecimal digits.
+When assigning labels for a new selection by Choose Selection (@sec-zkrdf-dataset)
+or under #rref("ZKRDF-20"), P MUST draw 128 uniform random bits per distinct
+hidden term, write all 32 hexadecimal digits and redraw on any clash within
+that selection. `Prove` MUST retain the witness labels.
 
 == Notation and primitives <sec-zkrdf-notation>
 
-Names below refer to the entry's configuration. For `zkrdf-bbs-sha256-v1` the groups $G_1$ and $G_2$, the order $r$, the points `BP1`, `BP2` and `P1`, the identities, the serialization and the hash operations are those of the ciphersuite BLS12-381-SHA-256 of #cite("BBS-SIGNATURES") (Section 7.2.2), written in the notation of its Section 1.2: `P + Q`, `P - Q` and `P * s` in a group, and `pair` for its pairing `h`. This document calls these operations of #cite("BBS-SIGNATURES") by name: `hash_to_scalar` (Section 4.2.2), `create_generators` (Section 4.1.1), `calculate_domain` (Section 4.2.3), `CoreSign` (Section 3.6.1), `CoreVerify` (Section 3.6.2) and `hash_to_curve_g1` (Section 1.2, with the suite of #cite("RFC9380") that the ciphersuite names). The value of `hash_to_scalar` is the result of procedure step 2 of Section 4.2.2, zero included, and a calling algorithm rejects zero only where it says so.
+Section numbers here refer to #cite("BBS-SIGNATURES"). For `zkrdf-bbs-sha256-v1`,
+§7.2.2 defines the groups, order, identities, BP1, BP2, P1, serialization
+and hash operations. Use §1.2 for group addition, subtraction, scaling, pairing h
+(`pair`) and `hash_to_curve_g1` via the designated #cite("RFC9380") suite.
+`hash_to_scalar` returns the result of step 2 of the §4.2.2 procedure, including
+zero. Reject zero only where the calling algorithm specifies.
+Use `create_generators` (§4.1.1), `calculate_domain` (§4.2.3), `CoreSign` (§3.6.1)
+and `CoreVerify` (§3.6.2). The profile's interface (§3.8) takes Messages scalars
+(§6.9), ASCII `API` as `api_id` and the ASCII profile IRI as every signature's
+`header` (`HEADER`).
 
-The profile calls the core operations through an interface of its own (#cite("BBS-SIGNATURES"), Section 3.8). Its signing and verification take the scalars that Messages (@sec-zkrdf-messages) computes (#cite("BBS-SIGNATURES"), Section 6.9), with two fixed values:
+The second G1 commitment generator is `H=hash_to_curve_g1("blinding",dst)`
+with `dst="SPARQ_ZKRDF_V1_PEDERSEN_BLS12381G1_XMD:SHA-256_SSWU_RO_"`.
+Quoted text in byte expressions denotes ASCII. `*` multiplies scalars or scales
+a group element by a scalar.
+`‖` concatenates bytes. `ser` (§4.2.5.1) uses 48, 96 and 32 bytes for G1,
+G2 and scalars respectively. `I2OSP(n,8)` encodes unsigned n in eight big-endian
+bytes. A #dfn[frame] is `frame(b)=I2OSP(length(b),8) ‖ b`, where `length(b)` is the
+number of bytes in b. The function `sha256` denotes SHA-256.
 
-- `API`, the `api_id`: the interface identifier `BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_ZKRDF_V1_` of Table 3, as ASCII bytes.
-- `HEADER`, the `header` of every signature: the profile IRI of Table 3, as ASCII bytes.
+An #dfn[opening] of a #dfn[Pedersen commitment] K is a scalar pair (m,s) satisfying
+`K=BP1*m+H*s`. The #dfn[statistical distance] between two distributions is the
+largest difference between the probabilities they assign to the same event.
+For non-identity H, binding assumes G1 #mprem("DL-BLS12") and distinct messages
+give commitment distributions at distance `1/(r−1)` #cite("ZKSPARQL-SECURITY").
 
-Commitments use `H`, a second generator of $G_1$: `H = hash_to_curve_g1("blinding", dst)` with `dst` equal to `"SPARQ_ZKRDF_V1_PEDERSEN_BLS12381G1_XMD:SHA-256_SSWU_RO_"`.
-
-The symbol `‖` concatenates byte strings. In equations written as code, `*` denotes scalar multiplication or multiplication of a group element by a scalar. Quoted text in a byte expression denotes ASCII. `ser` is the ciphersuite's serialization (Section 4.2.5.1 of the draft): 48 bytes for a point of $G_1$, 96 bytes for a public key and 32 bytes for a scalar. `I2OSP(n, 8)` writes $n$ as an eight-byte unsigned big-endian integer. A #dfn[frame] prefixes a byte string with its byte count: `frame(b) = I2OSP(length(b), 8) ‖ b`. `sha256(b)` applies SHA-256. `iph(b)` applies the effective in-proof hash.
-
-An #dfn[opening] of a #dfn[Pedersen commitment] `K` is a pair of scalars `(m, s)` such that `K = BP1 * m + H * s`. Two openings to different messages give the discrete logarithm of `H` to the base `BP1`, so a commitment binds under the $G_1$ discrete-logarithm part of DL-BLS12 (#msec("sec-premises")). For non-identity `H`, $s$ drawn as below makes `K` uniform over all points except `BP1 * m`, so the distributions of `K` for two different messages have #dfn[statistical distance] $1 / (r - 1)$, the largest difference in probability that they assign to any event.
-
-#rid("ZKRDF-14") For every named random scalar draw the prover #strong[MUST] sample uniformly from 1 through $r - 1$ using a source suitable for key generation, afresh for each draw in each method proof. A step referring to the same named draw uses its saved value.
+#rid("ZKRDF-14") P MUST sample each named scalar draw uniformly from 1…r−1 using
+fresh randomness suitable for key generation for each draw and each proof.
+A later reference to a named draw uses the saved value.
 
 == The zkRDF issuance profile <sec-zkrdf-profile>
 
-A #dfn[zkRDF credential] consists of a ground graph and one BBS signature on the graph's messages. The signature is the profile's issuer proof. The base form is the profile's serialization of that credential.
+A #dfn[zkRDF credential] consists of a ground graph from an issuer-chosen source
+and its BBS signature (issuer proof). The base form serializes both.
 
-The issuer chooses how to obtain the graph. For example, starting with a verifiable credential, the issuer can run steps 1 through 3 of Convert Payload (#msec("sec-conversion")) and replace each blank node consistently with a fresh IRI used for that node alone across all credentials.
+*Table 11. Profile registry entry (#mreq("VCQ-ISS-2"))*
 
-#block(breakable: false)[
 #compact[
-  #table(
-    columns: (9.4em, 1fr, 4em, 6em, 8.5em, 5.8em), inset: 2.8pt,
-    table.header([*Profile*], [*Mechanism and identifier*], [*Signs*], [*Signed message*], [*Coverage*], [*Mode*]),
-    [`urn:sparq:vcq:`#dbr`zkrdf:ground-`#dbr`statements:v1`],
-    [One BBS signature over a ground graph’s messages, identified by a Table 3 `suite`], [RDF], [Undefined], [`whole` for a base form, `view` for a view form], [Disclosed],
-  )
-]
-Table 11: issuance profile registry row under #mreq("VCQ-ISS-2"). The signed message column concerns the issuer record for revealed mode.
+#table(columns: (1fr,1.6fr,auto,1fr,1fr,auto),
+  table.header([Profile],[Mechanism and identifier],[Signs],[Revealed-mode message],[Coverage],[Mode]),
+  [Table 3 profile IRI],[One BBS signature on graph messages, Table 3 `suite`],[RDF],[Undefined],[`whole` for the base form, `view` for the view form],[Disclosed],
+)
 ]
 
-#rid("ZKRDF-15") An issuer component #strong[MUST] accept for signing only a graph of 1 through 256 ground triples that passes steps 4 through 6 of Convert Payload with coverage `whole`, has exactly one triple with predicate `cred:issuer` in the graph, and has comparable literals at every occurrence of `xsd:integer` or `xsd:date` literals.
+#rid("ZKRDF-15") I MUST accept for signing only a graph of 1–256 ground triples
+that passes Convert Payload 4–6 (#msec("sec-conversion")) with `whole` coverage,
+contains exactly one triple with predicate `cred:issuer` and meets Table 5 for
+every `xsd:integer` or `xsd:date` literal. Coverage `whole` includes the root's
+`cred:credentialSubject` triple.
 
-#rid("ZKRDF-29") Under `API` and `HEADER`, an issuer using a key it publishes for this profile #strong[MUST] sign only lists of messages computed by Issue Credential. Step 3 of the soundness argument relies on the four messages at an index belonging to one triple.
+#rid("ZKRDF-37") The issuer SHOULD use the same line count for all its profile
+credentials with identical sets of root `rdf:type` objects. Issue Credential
+does not test this recommendation. Different counts cause no step to fail.
 
-The base form is a JSON object with exactly three string members.
+#rid("ZKRDF-29") With a key it publishes for this profile, the issuer MUST sign
+under `API` and `HEADER` only message lists computed by Issue Credential.
 
-- `triples` contains the lines of the signed list concatenated in order.
-- `verificationMethod` contains the absolute IRI of the issuer's verification method.
-- `signature` is `ser(A) ‖ ser(e)`, for the point `A` and the scalar `e` of the BBS
-  signature, encoded as a multibase string under #mreq("VCQ-DOC-8").
+The holder reads both forms as JSON objects with exactly the following members.
 
-The view form is a JSON object with exactly `base` (a base form), `maskedView` (a masked view as in Table 9) and `rangeKeys` (an array of range key objects as in Table 9). The profile reads JSON text for both forms on the holder side.
+- The issuer supplies the #dfn[base form] with three strings. `triples` concatenates the lines of the signed list in order.
+  `verificationMethod` is the issuer verification method's absolute IRI.
+  `signature` encodes `ser(A) ‖ ser(e)` (point, scalar) in #mreq("VCQ-DOC-8") multibase.
+- The #dfn[view form] contains `base` (the base form), `maskedView` (the masked
+  view in Table 9) and `rangeKeys` (an array of Table 9 range keys for its labels).
 
-The #dfn[root rows] are the rows for the credential root's `rdf:type cred:VerifiableCredential` triple and its `cred:issuer` triple. A masked view is #dfn[well formed] for a base form exactly when all these conditions hold.
+The #dfn[root rows] give the credential root's `rdf:type cred:VerifiableCredential`
+and `cred:issuer` triples. These two rows suffice for the root tests under
+`view` coverage. A masked view is #dfn[well formed] for its base form exactly
+when all these conditions hold.
 
-- There is one row per signed index, in order.
-- At each filled index the row keeps the predicate. At subject and object it gives the original term or a placeholder for that term.
-- Each label stands for one term throughout the view.
-- Both root rows are filled and show their objects. Their subjects are both the root IRI or both placeholders with the same label.
-- Every filled row with predicate `rdf:type` shows its object.
-
-The issuer's graph contains a `cred:credentialSubject` triple on the root under `whole` coverage. The two root rows suffice for the root tests under `view` coverage.
+- Rows correspond one-to-one to signed indices in order.
+- Each filled row retains its predicate. Each subject and object is the original
+  term or a placeholder for that term, with one term per label throughout the view.
+- Both root rows are filled with visible objects. Both subjects are the root IRI
+  or both are placeholders with the same label.
+- Every filled `rdf:type` object is visible.
 
 === Lines and messages <sec-zkrdf-messages>
 
-The #dfn[term form] of a ground term is its canonical N-Triples form #cite("RDF12-N-TRIPLES") with one choice that the draft leaves open: an IRI, a datatype IRI included, is written as its own Unicode code points, without escapes, between `<` and `>`. A literal is its lexical form, quoted and escaped as Canonical N-Triples requires within `STRING_LITERAL_QUOTE`, followed by `@` and a lower-case tag for a language-tagged literal, and for the remaining literals by `^^` and the datatype IRI exactly when the datatype differs from `xsd:string`.
+The #dfn[term form] of a ground term follows canonical N-Triples
+#cite("RDF12-N-TRIPLES"). Write each IRI, including
+a datatype IRI, as unescaped Unicode code points between `<` and `>`.
+Quote literal lexical forms with canonical
+`STRING_LITERAL_QUOTE` escapes. For a language-tagged literal, append `@` and
+the lowercase language tag. For any other literal, append `^^` and the datatype
+IRI exactly when the datatype differs from `xsd:string`.
+*Line* concatenates the subject, predicate and object forms, each followed by U+0020,
+then `.` and LF (U+000A). Compare lines by #mreq("VCQ-DOC-11").
 
-*Line* takes a ground triple and returns the term forms of subject, predicate and object, each followed by one space (U+0020), then `.` and LF (U+000A). Compare lines by #mreq("VCQ-DOC-11").
+For a signed 64-bit integer x, including an interval endpoint, define
+`Encode(integer,x)=x+2^63+1` and `Encode(date,x)=x+2^63+1+2^64`.
+These functions preserve order within the disjoint ranges
+`1…2^64` and `2^64+1…2^65`.
 
-*Encode* shifts the value $x$ in the signed 64-bit interval into a range specific to the kind.
+*Term Message* takes a ground term. Let
+`f(u)=hash_to_scalar(UTF8(u), API ‖ "MAP_MSG_TO_SCALAR_AS_HASH_")`.
 
-$ "Encode"("integer", x) &= x + 2^63 + 1 \
-  "Encode"("date", x) &= x + 2^63 + 1 + 2^64 $
++ For an `xsd:integer` or `xsd:date` literal require comparability and return
+  `Encode(kind,value)`.
++ Otherwise return `f(term form)`.
 
-The first range runs from 1 through $2^64$ and the second from $2^64 + 1$ through $2^65$. The ranges are disjoint and each preserves order. The formulas also encode interval endpoints.
+*Messages* builds the array `msgs` in the order of the signed list.
+For each index j, perform both steps and propagate any failure.
 
-*Term Message* takes a ground term and returns a scalar or fails.
-
-+ For a literal with datatype `xsd:integer` or `xsd:date`, require that it is comparable, so that an integer outside the range of Table 5 fails before `Encode`. Return `Encode(kind, x)` for its kind and value.
-+ Otherwise let `u` be the UTF-8 bytes of its term form. Return `hash_to_scalar(u, API ‖ "MAP_MSG_TO_SCALAR_AS_HASH_")`.
-
-*Messages* takes a signed list and returns an array `msgs` of four scalars per index. For each index $j$ in order, perform these steps, propagating any failure.
-
-+ Let `u` be the UTF-8 bytes of the entire line including LF. Append `hash_to_scalar(u, API ‖ "MAP_MSG_TO_SCALAR_AS_HASH_")` at position $4j$.
-+ Append the Term Messages of subject, predicate and object in that order.
++ Append `f(line)` at position `4j`, including the final LF in the input to `f`.
++ Append the outputs of Term Message for the subject, predicate and object in order.
 
 === Signature parameters <sec-zkrdf-bbs>
 
-#rid("ZKRDF-16")
-For a list `msgs` of $L$ messages and a public key `PK`, the following values
-#strong[MUST] be used.
+#rid("ZKRDF-16") For a public key PK and L messages `msgs`, I, P and V MUST use
+the following parameters and validity test.
 
-- The generators `Q_1`, `H_1`, …, `H_L` are, in order, the points that
-  `create_generators(L + 1, API)` returns. The message at position $i$, counted from 0,
-  belongs to `H_(i+1)`.
-- `dom` is `calculate_domain(ser(PK), generators, HEADER, API)`. The request's `domain`
-  is another value.
-- `B(msgs)` is the point `B` of procedure step 3 of `CoreSign` for `msgs`, `dom` and
-  these generators.
-- A pair (`A`, `e`) of a point and a scalar is a #dfn[valid signature] on `msgs` under `PK`
-  when `CoreVerify(ser(PK), ser(A) ‖ ser(e), generators, HEADER, msgs, API)` returns
-  `VALID` and `B(msgs) - A * e` is other than the identity.
+- Set `generators=(Q_1,H_1,…,H_L)=create_generators(L+1,API)`.
+  The message at zero-based position i uses `H_(i+1)`.
+- Set `dom=calculate_domain(ser(PK),generators,HEADER,API)` independently of
+  the request's `domain`.
+- The value `B(msgs)` is the point B from step 3 of the `CoreSign` procedure
+  for `msgs`, `dom` and `generators`.
+- A point A and scalar e form a #dfn[valid signature] on `msgs` under PK exactly when
+  `CoreVerify(ser(PK),ser(A) ‖ ser(e),generators,HEADER,msgs,API)`
+  returns `VALID` and `B(msgs)−A*e` is non-identity.
 
 === Steps of the profile <sec-zkrdf-profile-steps>
 
-#rid("ZKRDF-17") A prover #strong[MUST] use the steps below as the profile steps of Obtain Credential Graph (#msec("sec-issuance-model")). An issuer component #strong[MUST] return only base forms passing the base-form steps and steps 4 through 6 of Convert Payload.
+#rid("ZKRDF-17") P MUST apply these Obtain Credential Graph steps
+(#msec("sec-issuance-model")). I MUST return only base forms that pass the
+base steps and Convert Payload 4–6.
 
-The inputs are the parsed `securedCredential` and the function `keyFor` from verification method IRIs to keys. Obtain Credential Graph checks JSON under #mreq("VCQ-DOC-1") before these steps. On any failure raise `CREDENTIAL_NOT_ADMITTED_ERROR`. The output supplies default-graph quads and issuer record items to Obtain Credential Graph, which runs Convert Payload from step 4 for the returned coverage and records the issuer and profile IRIs.
+Obtain Credential Graph checks the JSON under #mreq("VCQ-DOC-1") first.
+The inputs are the parsed `securedCredential` and `keyFor`, which maps
+verification method IRIs to keys. Use the view steps for an object with a
+`maskedView` member. Otherwise use the base steps. Any failure
+raises `CREDENTIAL_NOT_ADMITTED_ERROR`. Obtain Credential Graph continues
+Convert Payload at step 4 with the returned coverage and records the issuer
+and profile IRIs.
 
-*Base-form steps*
+*Base steps*
 
-+ Require exactly the base-form members and types. Select the Table 3 row by profile IRI. Split `triples` at line feeds, retaining each terminator. Require 1 to 256 strictly ascending lines, each equal to Line of the ground triple it expresses. Decode `signature` under #mreq("VCQ-DOC-8") as exactly a non-identity point $A$ and a scalar $e$ from 1 through $r-1$.
-+ Let `publicKey = keyFor(verificationMethod)`. Require that the key exists and meets #rref("ZKRDF-7").
-+ Compute Messages on the lines. Require a valid signature under `publicKey`, a `B(msgs)` other than the identity, and exactly one triple with predicate `cred:issuer`.
-+ Return all the triples as default-graph quads. Supply `verificationMethod`, `publicKey`, the profile IRI, `identifier` equal to the suite string and `coverage` equal to `whole`.
++ Require exactly the members and types of a base form. Select the suite in Table 3 by
+  the profile IRI. Split `triples` at each LF, retaining the terminators.
+  Require 1–256 lines in strictly ascending order, each identical to the output
+  of Line for its ground triple. Decode `signature` per #mreq("VCQ-DOC-8") into
+  exactly one non-identity point A and one scalar e in 1…r−1.
++ Require that `publicKey=keyFor(verificationMethod)` exists and satisfies
+  #rref("ZKRDF-7").
++ Compute Messages on the signed list. Require a valid signature under `publicKey`,
+  a non-identity `B(msgs)` and exactly one triple with predicate `cred:issuer`.
++ Return all triples as default-graph quads, `verificationMethod`, `publicKey`,
+  the profile IRI, `identifier` equal to the suite string and `coverage=whole`.
 
-*View-form steps*
+*View steps*
 
-+ Require exactly the view-form members and their specified types. Run the base-form steps on `base` with `keyFor`, then steps 4 through 6 of Convert Payload on all the returned quads with coverage `whole`.
-+ Require `maskedView` to be well formed for `base` and every label of `rangeKeys` to occur in `maskedView`.
-+ Return the original triples at the filled indices as default-graph quads. Keep the base record items with `coverage` changed to `view`.
++ Require exactly the members and types of a view form. Run the base steps on `base`
+  with `keyFor`, then Convert Payload 4–6 on all quads of the base form with
+  `whole` coverage.
++ Require the masked view to be well formed and each label in `rangeKeys` to
+  occur in `maskedView`.
++ Return the *original* triples at filled indices as default-graph quads and
+  the record items from the base steps with `coverage=view`.
+
+#rid("ZKRDF-35") P MUST provide *Verify Credential* as the profile's verification
+algorithm (#cite("VC-DATA-MODEL-2.0") §5.13) and MUST use it whenever it verifies
+either form as a credential. V uses `Verify` for method proofs.
+
+Verify Credential takes `inputMediaType`, the JSON bytes of the form
+(`inputBytes`) and `keyFor`.
+
++ Unless `inputMediaType` is `application/json`, go to step 4.
++ Run Obtain Credential Graph (#mreq("VCQ-ISS-1")) with the profile IRI from
+  Table 11, `inputBytes` as `securedCredential` and `keyFor`. On error go to step 4.
++ Return `verified=true`, the map `verifiedDocument` and `mediaType=application/json`.
+  The map's only member is `triples`, which concatenates the
+  lines of the returned graph in ascending order.
++ Return `verified=false`, `verifiedDocument={}`, `mediaType=application/json` and
+  the error list `[CREDENTIAL_NOT_ADMITTED_ERROR]`.
+
+`triples` also supplies default-graph N-Quads for `application/n-quads`.
+The profile defines no media type.
 
 = Algorithms <sec-zkrdf-algorithms>
 
-This section defines the operations of #msec("sec-operations") and the issuer's algorithm
-of the profile. Every operation of that section takes `request` and `entry`, and the
-names of @sec-zkrdf-notation refer to the configuration that `entry.parameters` names: the
-row of Table 3 of its `suite` and its effective in-proof hash. Each such operation names
-the step of the main specification that calls it, and that step gives the error type for a failure. `h` is the request digest of `request`
-(#msec("sec-alg-digest")), and `query` is its query. Every "require" fails when its
-condition is false.
+Operations under #msec("sec-operations") also take `request` and `entry`.
+They use the entry's configuration, the request digest h and `query=request.query`.
+The calling step specifies the error for each failure. Every “require” fails
+when its condition is false.
 
 == Issue Credential <sec-zkrdf-issue>
 
-The issuer runs this algorithm. Inputs: a suite row of Table 3, to which the names of
-@sec-zkrdf-notation refer\; `SK` (the issuer's secret key, a scalar from 1 to
-$r - 1$ that the key generation of #cite("BBS-SIGNATURES") produced); `verificationMethod`
-(the IRI under which the issuer publishes `PK`, which is `BP2 * SK`); `graph` (a set of
-triples). Output: a base form, or a failure.
+The issuer uses the primitives of the input suite from Table 3. The other
+inputs are the issuer's secret key SK generated by #cite("BBS-SIGNATURES")
+in 1…r−1, the `verificationMethod` IRI under which the issuer publishes
+`PK=BP2*SK` and the set of triples `graph`.
 
-+ If `graph` fails #rref("ZKRDF-15"), fail.
-+ Let `triples` be the signed list of `graph` and `msgs` its Messages
-  (@sec-zkrdf-messages), with $L$ messages.
-+ Let `e` be the scalar of procedure steps 1 and 2 of
-  `CoreSign(SK, ser(PK), generators, HEADER, msgs, API)`, with the generators of
-  #rref("ZKRDF-16"). If `e` or `SK + e` is 0, fail.
-+ Let `A` be the point of procedure steps 3 and 4 of that call. If `A` is the identity, fail.
-+ Return the base form with the lines of `triples`, `verificationMethod` and the encoded
-  signature `ser(A) ‖ ser(e)`.
++ Fail if `graph` violates #rref("ZKRDF-15").
++ Set `triples` to the signed list of `graph`. Run Messages on `triples` to obtain
+  `msgs` of length L.
++ Compute e by steps 1–2 of `CoreSign(SK,ser(PK),generators,HEADER,msgs,API)`
+  per #rref("ZKRDF-16"). Fail if `e=0` or `SK+e=0`.
++ Compute A by steps 3–4 of that call. Fail if A is the identity.
++ Return the base form with signed lines, `verificationMethod` and encoded (A,e).
 
 == Supports, EstablishKey, ResultKind, DecodeTrustList <sec-zkrdf-supports>
 
-*Supports.* Called from step 2 of #msec("sec-alg-admit"). Output: ok, or a failure, which
-is "on a credential check" where step 3 says so.
+*`Supports`* (#msec("sec-alg-admit") step 2) stops at the first failure.
 
-+ If `entry.parameters.suite` names no row of Table 3, fail (#rref("ZKRDF-30")).
-+ If the implementation lacks the configuration that `entry.parameters` names, fail.
-+ If `request` has `holderBinding`, `statusPolicy`, `validityTime` or `earliestCreated`,
-  fail on a credential check.
-+ If the issuer policy has another form than listed keys, `signatureMode` lacks
-  `disclosed`, or `maxResultSize` is 0, which is below the size of the result `true`,
-  fail.
-+ If `request` has `inputCommitment`, fail (#mreq("VCQ-ANS-3")).
-+ Compute the key table (#rref("ZKRDF-8")) from the authorization set of the listed keys.
-  If it fails #rref("ZKRDF-28"), fail.
-+ If the query has a construct outside Table 4, or Compute Intervals fails for it, fail
-  (#rref("ZKRDF-4")).
++ Apply #rref("ZKRDF-30").
++ Require the implementation to support the configuration named by `entry.parameters`.
++ Fail if `holderBinding`, `statusPolicy`, `validityTime` or `earliestCreated`
+  occurs. This is the method's only failure “on a credential check”.
++ Require listed keys, `disclosed` in `signatureMode` and nonzero `maxResultSize`
+  (true has size one).
++ Reject `inputCommitment` (#mreq("VCQ-ANS-3")).
++ Apply #rref("ZKRDF-36").
++ Apply #rref("ZKRDF-8") to the listed-keys authorization set, then #rref("ZKRDF-28").
++ Apply #rref("ZKRDF-4").
 + Return ok.
 
-*EstablishKey.* Called from step 3 of #msec("sec-alg-admit"). Output: ok, or a failure.
+Step 3 of #msec("sec-alg-admit") calls *`EstablishKey`*.
 
-+ If `entry.verificationKey` is nonempty, fail.
-+ If `entry.parameters` fails #rref("ZKRDF-10"), fail.
++ Fail if `entry.verificationKey` is nonempty.
++ Fail if the parameters violate #rref("ZKRDF-10").
 + Return ok.
 
-*ResultKind.* Called from #msec("sec-alg-create") and #msec("sec-alg-result"). Inputs:
-`mode`. Output: a result kind, or a failure.
+Create and #msec("sec-alg-result") call `ResultKind(mode)`.
 
-+ If `mode` is `disclosed`, return _contained result_. Otherwise fail.
++ For `disclosed`, return the result kind in #rref("ZKRDF-5"). Otherwise fail.
 
-*DecodeTrustList.* Called from #msec("sec-alg-policy"). Inputs: `bytes`. Output: a failure,
-for every input, since `Supports` admits listed keys alone.
+`DecodeTrustList(bytes)` (#msec("sec-alg-policy")) always fails.
 
 == Selection, Derive, Order and GraphName <sec-zkrdf-dataset>
 
-For a presentation the holder service fixes a #dfn[selection]: the credentials that it
-uses and, for each of them, the set `filled` of indices\; one map `labels` from terms to
-labels, shared by all credentials, which names the terms to hide and gives different
-terms different labels (#rref("ZKRDF-13"))\; and the list `rangeKeys`. The selection is the
-plan (#msec("sec-operations")) that step 4 of #msec("sec-alg-create") keeps for the pair of
-an entry of this method and the mode `disclosed`, and `Derive` receives it in step 6, after
-step 5 has resolved the policy. Planning has two outcomes: a selection, or a failed search
-for one. For this method step 6 of Create raises `RESULT_NOT_PROVABLE_ERROR` exactly when
-the search finds no selection for the selected pair. A selection that the holder service
-fixes, by Choose Selection or under #rref("ZKRDF-20"), goes to `Derive`. Build Input
-Dataset receives the resulting views and can raise `BOUND_EXCEEDED_ERROR`
-(#rref("ZKRDF-11")). If Build succeeds, step 8 tests R1 and R2 on its output
-(#rref("ZKRDF-31")).
+A #dfn[selection] is the holder service's plan for an (entry, `disclosed`) pair
+at Create 4. It contains the credentials, their `filled` index sets, one shared
+map `labels` from hidden terms to labels (#rref("ZKRDF-13")) and the list
+`rangeKeys`. A function is #dfn[injective] on a set if distinct inputs in the
+set have distinct outputs. The `labels` map is injective.
+The holder service resolves the policy at Create 5. At Create 6 it raises
+`RESULT_NOT_PROVABLE_ERROR` exactly when the chosen search finds no selection
+for the selected pair. Choose Selection searches for a counted solution within
+the prefix bound. On success the service passes the plan to `Derive`.
+Build takes the resulting views and can raise `BOUND_EXCEEDED_ERROR`
+(#rref("ZKRDF-11")). Success leads to Create 8 (#rref("ZKRDF-31")).
+Policy resolution, `Derive` and Build remain authoritative (#mreq("VCQ-ALG-1")).
 
-*Derive.* Called from step 6 of #msec("sec-alg-create"). Inputs: `mode`; `policy`;
-`credential` (a base form, since this method admits no held view form in its place);
-`plan` (a selection that uses the credential). Output: a view form. Error:
-`CREDENTIAL_NOT_ADMITTED_ERROR`.
+*`Derive`* (Create 6) takes `mode`, `policy`, one `credential` and the `plan`
+that uses this credential. Only a base form is eligible as `credential`.
+Failure raises `CREDENTIAL_NOT_ADMITTED_ERROR`.
 
-+ If `mode` is other than `disclosed`, raise the error.
-+ Let `position` be the key position, in the key table of `policy` (#rref("ZKRDF-8")), of
-  the key record whose verification method is `credential.verificationMethod`. If there is
-  none, raise the error.
-+ Take `filled` of `plan` for the credential, and its `labels` and `rangeKeys`. For each
-  index $j$ of the signed list: if $j$ is outside `filled`, the row is withheld.
-  Otherwise the row is the triple with index $j$, in which the subject and the object are
-  each replaced by the placeholder with the label `labels[t]` when `labels` has the term
-  `t`.
-+ If the masked view of `position` and these rows fails to be well formed
-  (@sec-zkrdf-profile), raise the error.
-+ Return the view form of the base form, the masked view and the range keys whose label
-  occurs in the masked view.
++ Require `mode` to be `disclosed`.
++ Set `position` to the key position of `credential.verificationMethod` in the
+  policy's key table. Raise the error if it is absent.
++ Use the plan's `filled` set for this credential. Withhold each signed index
+  outside `filled`. For each index inside `filled`,
+  copy the original triple and replace each mapped subject or object t with
+  the placeholder `labels[t]`.
++ Require the masked view (`position` and rows) to be well formed.
++ Return the view form with the plan's range keys restricted to labels that
+  occur in this masked view.
 
-#rid("ZKRDF-21")
-Every masked view of a method proof that a prover returns #strong[MUST] be well formed for
-the signed list of its credential.
+#rid("ZKRDF-21") P MUST return only proofs with each masked view well formed for
+its signed list.
 
-#rid("ZKRDF-20")
-A prover #strong[MAY] use any selection for which `Derive` and `Order` succeed, for
-example one that fills more rows than Choose Selection, or one that shows a term at all of
-that term's positions.
+#rid("ZKRDF-20") P MAY use any selection that passes `Derive` and `Order`,
+including one that fills extra rows or shows a term at every occurrence.
 
-#rid("ZKRDF-22")
-A prover #strong[SHOULD] use the selection of Choose Selection, which fills the rows of one
-solution and the root rows alone.
+#rid("ZKRDF-22") P SHOULD use the selection returned by Choose Selection.
 
-*Choose Selection.* The holder service runs it in step 4 of #msec("sec-alg-create") to
-compute the plan for a candidate entry with the mode `disclosed`. Inputs: `request`; the
-key table that `Supports` computed from the listed keys of the request; the holder's
-credentials of this profile for which Obtain Credential Graph (#mreq("VCQ-ISS-1")) succeeds
-on the base form with `keyFor` read from that table, with the graphs that it returns.
-Output: a selection, or a failure, which step 6 of Create reports
-(#mreq("VCQ-ALG-1")). Policy resolution, `Derive` and Build Input Dataset remain the
-checks of record.
+At Create 4, the holder service can run *Choose Selection* for a candidate
+(entry, `disclosed`) pair.
+Its inputs are the request, the key table from `Supports` for the entry, the
+holder's base forms for the profile that pass Obtain Credential Graph with
+`keyFor` from that table, and the graphs those calls return.
 
-+ Let `patterns` be the triple patterns of the query. Find a provable solution $mu$
-  (@sec-zkrdf-intervals) of `patterns` over the union of the credential graphs and, for
-  each pattern, one credential that holds the triple that $mu$ makes of the pattern, with
-  no more credentials in all than row 2 of Table 8 allows and at most one credential per
-  issuer (#rref("ZKRDF-32")). If the search finds none, fail.
-+ Use the picked credentials. For each of them, `filled` has the indices of the triples
-  picked for it, of its type triple and of its issuer triple.
-+ Let `visible` be the set of these terms: every IRI and literal that occurs in
-  `patterns`; the predicate of every triple with an index in `filled`; the object of every
-  such triple whose predicate is `rdf:type`; and the issuer's IRI of each credential used.
-+ Let `labels` map each subject and object of a triple with an index in `filled` that is
-  outside `visible` to a new label.
-+ Let `rangeKeys` hold the pair (`labels[t]`, `v`) for each compared variable `v` that
-  $mu$ binds to a term `t` of `labels`.
++ Let `patterns` be the query's triple patterns. Find a provable solution μ
+  of `patterns` over the union of the graphs. For each triple
+  pattern choose one credential containing its triple under μ. Respect Table 8
+  row 2, #rref("ZKRDF-32") and the prefix bound on the masked graph from steps
+  2–5. If the search finds no such choice, fail.
++ Use the chosen credentials. For each one, fill only the chosen triples and
+  the root rows.
++ Set `visible` to the set of IRIs and literals in `patterns`, filled predicates,
+  filled `rdf:type` objects and chosen credentials' issuer IRIs.
++ Assign a new label to each distinct filled subject or object outside `visible`.
++ Form `rangeKeys` from the pairs `(labels[t],v)` for compared variables v
+  whose binding `μ(v)=t` has an assigned label.
 + Return the selection.
 
-The masked views of this selection are well formed, and a term that they hide is shown
-at none of its subject and object positions. Their masked graph has the solution that
-binds each variable to the term of $mu$ or to its placeholder, and #rref("ZKRDF-6")
-counts it for `rangeKeys`.
+Choose Selection yields well-formed views with a counted solution #cite("ZKSPARQL-SECURITY").
 
-*Order.* Called from step 2 of #msec("sec-alg-dataset"). Inputs: `mode`; `credentials`
-(the admitted view forms with their issuer records). Output: the sequence $C$. Error:
-`CREDENTIAL_NOT_ADMITTED_ERROR`.
+*`Order`* (Build 2) takes `mode` and admitted view forms `credentials` with issuer
+records. Failed tests raise `CREDENTIAL_NOT_ADMITTED_ERROR`.
 
-+ If `mode != disclosed`, or if an issuer record has a profile other than that of the
-  configuration or has `coverage != view`, raise the error.
-+ If the key position of a masked view differs from the key position of the key record
-  whose verification method is that of its base form, raise the error.
-+ If, over all masked views, a label stands for two terms, raise the error.
-+ Let `intervals` be Compute Intervals of the query. If a range key has a variable
-  outside `intervals`, or a label behind which the term is other than a comparable
-  literal of the kind of its variable's interval with a value from `lo` to `hi`, or if
-  two different range keys have one variable, raise the error.
-+ If two view forms have issuer records with equal `issuer` values, raise the error
-  (#rref("ZKRDF-32")).
-+ Return the view forms in the sequence in which the holder service supplied them.
++ Require `mode` to be `disclosed`. Require each record to have the configuration's
+  profile and `coverage=view`.
++ Require each key position to select the record for the verification method
+  in the corresponding base form.
++ Apply the masking test of #rref("ZKRDF-34") across views.
++ Set `intervals` to the output of Compute Intervals. Require the variable in
+  each range key to occur in `intervals`. Require the underlying term to be a
+  comparable literal of the required kind within the variable's interval.
+  Allow at most one distinct range key per variable.
++ Apply #rref("ZKRDF-32").
++ Return the sequence C of view forms in the order the holder service supplied them.
 
-#rid("ZKRDF-19")
-The masked views in the member `view` of a method proof, and its signature proofs,
-#strong[MUST] be in the order of $C$.
+The #dfn[ordering rule] of `Order` 6 indexes the view forms in C by their supplied
+positions. Definition 1 (#msec("sec-input")) and the relation (#msec("sec-statement"))
+use this rule even if the holder service's admission tests in steps 1–5 fail.
 
-#rid("ZKRDF-32")
-`Order` #strong[MUST] raise `CREDENTIAL_NOT_ADMITTED_ERROR` for two view forms whose issuer
-records have equal `issuer` values, and `Verify` #strong[MUST] reject two masked views
-whose key records have equal `issuer` values, also at different key positions. The root of
-a view can be hidden, and the points and responses of a signature proof are computed anew
-for each proof, so a masked view carries no reliable identifier of its credential: two
-masked views with compatible disclosures can come from one credential or from two
-credentials of one issuer. One view
-per issuer makes the views pairwise different credentials, as #mreq("VCQ-DAT-5") requires,
-with no premise about the issuer, since two issuances of one credential share the issuer
-IRI.
+#rid("ZKRDF-19") P MUST use the order of C for both the `view` array and the
+signature proofs.
 
-*GraphName.* Called from step 3 of #msec("sec-alg-dataset"). Input: `i`. Output: the blank
-node with the label `g` followed by the decimal digits of `i`. The initial `g`
-distinguishes graph names from hexadecimal placeholder labels (#rref("ZKRDF-13")).
+#rid("ZKRDF-32") `Order` MUST raise `CREDENTIAL_NOT_ADMITTED_ERROR` for equal
+`issuer` values in two issuer records. `Verify` MUST reject repeated issuers in
+selected key records even at different positions.
+
+This enforces #mreq("VCQ-DAT-5") and excludes answers requiring two credentials
+from one issuer #cite("ZKSPARQL-SECURITY").
+
+#rid("ZKRDF-34") Unless all masked views of C use one injective map as in
+`Derive`, `Order` MUST raise `CREDENTIAL_NOT_ADMITTED_ERROR` and `Prove` MUST
+fail at step 3. The map replaces every filled subject or object occurrence of
+each hidden term with the same labelled placeholder for that term.
+Choose Selection MUST return only plans whose masked graph
+meets the prefix bound tested at `Verify` 8.
+
+`GraphName(i)` (Build 3) returns a blank node labelled `g` followed by decimal i,
+disjoint from hexadecimal placeholder labels.
 
 === Issuance link <sec-zkrdf-link>
 
-The signature proof is the issuance link of #mreq("VCQ-ISS-4"). For each view it is designed to show knowledge of a valid signature under the key at the view's position, on a message list that holds, at the positions of each filled row, the term message of every shown term and, for a shown row, its line message. @sec-zkrdf-soundness gives the conditional argument that restoring the hidden terms yields a view of a credential with the RDF conversion of @sec-zkrdf-profile-steps (#mreq("VCQ-ISS-5")).
+The issuance link (#mreq("VCQ-ISS-4")) is the signature proof for the key at
+the view's position. It targets knowledge of a valid signature on a list containing
+each visible term message at its filled position and each shown row's line message.
+Under @sec-zkrdf-soundness, restoring hidden terms yields a credential view
+with the RDF conversion of @sec-zkrdf-profile-steps (#mreq("VCQ-ISS-5"),
+#cite("ZKSPARQL-SECURITY")).
 
 == Commit <sec-zkrdf-commit>
 
-Step 9 of #msec("sec-alg-create") calls `Commit` with the resolved `policy`, `mode`, $C$ and `salt`, which is absent because `Supports` refuses a request with `inputCommitment`. It returns 32 bytes, or a failure.
+`Commit` (Create 9) takes resolved `policy`, `mode`, C and `salt` (absent per `Supports` 5).
 
-+ If `salt` is present, fail.
-+ Let `views` be the array of masked views of $C$ in order, as for `view` in Table 9.
-+ Return `iph(json(views))`.
++ Fail if `salt` is present.
++ Set `views` to the Table 9 `view` array for the masked views of C in order.
++ Return `iph(json(views))` (32 bytes).
 
-#rid("ZKRDF-23") The prover and verifier component #strong[MUST] use that output as the dataset commitment $k$. The committed data (#mreq("VCQ-STM-3")) are the masked views of $C$ in order, with their key positions, the row indices implicit in the arrays and the placeholder labels. They omit the base forms, and so the withheld triples, the terms behind placeholders, the BBS signatures and the verification method IRIs, which the key positions fix through the key table; the range keys, which the proof challenge covers (@sec-zkrdf-challenge); and the JSON spelling of the view forms. For a fixed in-proof hash the computation is unsalted and independent of policy and mode. The one hash that digests the committed data is the effective in-proof hash, and `json` writes each masked view in one way, so two different committed data with one $k$ give a collision of that hash.
+#rid("ZKRDF-23") P and V MUST use this output as the dataset commitment k.
+Committed data (#mreq("VCQ-STM-3")) comprises ordered masked views including key
+positions, implicit row indices and labels. It excludes base forms, withheld triples,
+hidden terms, BBS signatures, verification method IRIs (resolved by position),
+range keys (bound by the challenge) and view-form JSON spelling.
+For a fixed hash, k is independent of mode and policy.
+
+If the effective in-proof hash is collision resistant, k fixes only the ordered
+masked views #cite("ZKSPARQL-SECURITY").
 
 == Binding digest, EncodeResult and proof challenge <sec-zkrdf-statement>
 
-*Binding Digest* takes `request`, `entry`, $h$ and `keyTable` and returns 32 bytes. `Prove` and `Verify` use it to bring the request and the issuer keys into the proof challenge.
+*Binding Digest* takes `request`, `entry`, h and `keyTable`. Both objects below
+use exactly the member order shown.
 
-+ Form `declaration` with these members in order, substituting the string `entry.parameters.suite` for `suite`.
++ Set `declaration` to this object with `suite=entry.parameters.suite`.
+  The declaration claims only that a solution exists.
   ```
-  {
-    "method": "urn:sparq:vcq:method:zkrdf:v1",
-    "signature_mode": "disclosed",
-    "cryptosuite": suite,
-    "evidence": "selectively disclosed credentials",
-    "publicly_verifiable": true,
-    "complete": false
-  }
+  {"method":"urn:sparq:vcq:method:zkrdf:v2","signature_mode":"disclosed","cryptosuite":suite,"evidence":"selectively disclosed credentials","publicly_verifiable":true,"complete":false}
   ```
-+ Form `binding` with these members in order. Let `keys` be the array of `hex(ser(PK))` strings for the public keys in key-table order. Let `digestBytes` be the 32 integers of $h$ in byte order.
++ Set `keys` to the array of `hex(ser(PK))` strings in key table order.
+  Set `digestBytes` to the array of h's 32 integers in byte order.
+  Construct `binding` by substitution.
   ```
-  {
-    "query": request.query,
-    "trusted_issuers": keys,
-    "domain": request.domain,
-    "challenge": digestBytes,
-    "max_result_size": request.maxResultSize,
-    "max_presentation_bytes": request.maxPresentationBytes
-  }
+  {"query":request.query,"trusted_issuers":keys,"domain":request.domain,"challenge":digestBytes,"max_result_size":request.maxResultSize,"max_presentation_bytes":request.maxPresentationBytes}
   ```
-+ Return `iph(json([declaration, binding]))`.
++ Return `b=iph(json([declaration,binding]))` (32 bytes).
 
-The flag `complete` is false because the result asserts only the existence of a match in the selected views.
+#rid("ZKRDF-24") V MUST compute the binding digest from the request the verifier
+service supplies from storage. P MUST compute it from the request it answers.
 
-#rid("ZKRDF-24") The verifier component #strong[MUST] compute the binding digest from the request supplied by the verifier service from storage. The prover #strong[MUST] compute it from the request it answers.
+`EncodeResult` (#msec("sec-canonical-result")) maps UTF-8 `{"boolean":true,"head":{}}`
+to the object `{"Ask":true}`. Every other input fails at `Prove` 1 or `Verify` 2
+with that operation's error. Create 8 does not call `EncodeResult`.
+Injectivity on accepted results is assumed under
+#sa("SA3") (#mreq("VCQ-MTH-10"), #cite("ZKSPARQL-SECURITY")).
 
-*`EncodeResult`* takes the canonical result of #msec("sec-canonical-result") in `Prove` and step 2 of `Verify`. For the UTF-8 bytes of `{"boolean":true,"head":{}}` return the JSON object `{"Ask":true}`. Fail for every other input. The method's evaluation in step 8 of Create does not call it. A failure fails step 1 of `Prove`, with `PROOF_CREATION_ERROR`, or step 2 of `Verify`, for which step 13 of #msec("sec-alg-verify") raises `METHOD_PROOF_ERROR`. A function is #dfn[injective] on a set when different inputs in that set have different outputs. The accepted set here has one element, so `EncodeResult` is injective on it (#mreq("VCQ-MTH-10")). Assurance: _assumed_, with this written argument as its rationale, until the vectors of Issue 7 test the one accepted input, which makes it _tested_ (exhaustive).
+*Table 12. Statement binding paths (#msec("sec-binding"))*
 
-#block(breakable: false)[
 #compact[
-  #table(
-    columns: (11em, 1fr),
-    table.header([*Statement field*], [*Bound through*]),
-    [`request`], [$h$ in `binding`, together with the query, domain and both bounds. The binding digest enters the proof challenge.],
-    [`entry`], [$h$ covers the entry, `EstablishKey` checks its contents and `declaration` includes the method IRI and `suite`.],
-    [`policy`], [`trusted_issuers` gives the keys of the key table in order. The other components of the authorization set rest on $h$: the issuer and verification method IRIs, the accepted profiles of each element, and the elements that #rref("ZKRDF-8") drops. Their binding is open (Issue 3).],
-    [`inputCommitment`], [Recomputation and comparison of $k$, which enters the challenge],
-    [`result`], [`EncodeResult` supplies the result constant in the challenge.],
-    [`signatureMode`], [Required to be `disclosed` and included in `declaration`],
-    [`revealedRecords`], [Required to be empty],
-    [`resultKind`], [Required to be contained result],
-  )
-]
-Table 12: how `Verify` checks the fields of the statement (#msec("sec-binding")). @sec-zkrdf-binding assesses the argument for each path.
+#table(columns: (auto,1fr),
+  table.header([Field],[Bound through]),
+  [`request`],[h, query, domain and both bounds in `binding`, then b in challenge],
+  [`entry`],[h, `EstablishKey`, method and suite in `declaration`],
+  [`policy`],[Ordered `trusted_issuers`, h with #rref("ZKRDF-36") for issuer and verification method IRIs, profiles and #rref("ZKRDF-8") omissions],
+  [`inputCommitment`],[Recomputed k compared and challenged],
+  [`result`],[`EncodeResult` constant in challenge],
+  [`signatureMode`],[Required `disclosed` in statement and `declaration`],
+  [`revealedRecords`],[Required empty],
+  [`resultKind`],[Required contained result],
+)
 ]
 
 === Proof challenge <sec-zkrdf-challenge>
 
-*Compute Challenge* takes binding digest $b$, dataset commitment $k$, `transcripts` and `keys`. List the signature proof transcripts in view order, then the range proof transcripts in `ranges` order. List the range key objects of Table 9 in that same `ranges` order in `keys`. The output is a scalar.
+#rid("ZKRDF-25") A method proof MUST have one proof challenge. P and V MUST
+compute it by *Compute Challenge* with b, k, all `transcripts` and `keys`.
+List the signature transcripts in view order, then the range transcripts in
+`ranges` order. List the Table 9 range key objects in `keys` in that same
+`ranges` order.
 
-+ Form the JSON array `public = [b, k, {"Ask":true}, keys]`, representing $b$ and $k$ as arrays of 32 integers each.
-+ Concatenate `frame(t)` for every transcript `t` in order, then append `sha256(json(public))`. Let `m` be the resulting bytes.
-+ Return `hash_to_scalar(m, "SPARQ_ZKRDF_COMPOSITE_V1_")`.
-
-#rid("ZKRDF-25") A method proof #strong[MUST] have one proof challenge. The prover and verifier component #strong[MUST] compute it by Compute Challenge over all the signature and range proof transcripts.
++ Set `public=[b,k,{"Ask":true},keys]` with b and k as 32-integer arrays.
++ Concatenate `frame(t)` for each transcript t in order and append
+  `sha256(json(public))` to form m.
++ Return `hash_to_scalar(m,"SPARQ_ZKRDF_COMPOSITE_V1_")`.
 
 == Signature proof <sec-zkrdf-sigproof>
 
-Each signature proof has a first step that produces a transcript and private state, and a final step that uses the common proof challenge. The verifier reconstructs the transcript from the disclosed messages, the three transmitted points and the responses. It also recovers the responses attached to placeholders.
+*Layout* takes n rows of one masked view.
 
-*Layout* takes the $n$ rows of one masked view. It returns, for each position from 0 through $4n-1$, either a disclosed scalar or a hidden position with at most one label.
++ Require `1≤n≤256` and at least one filled row.
++ Assign the four positions of @sec-zkrdf-terms at each index j.
+  - For a withheld row, hide all four messages without labels.
+  - For a shown row, require a ground triple and disclose all four messages.
+  - For a masked row, require an IRI predicate. Require each subject and object
+    to be a placeholder or a ground term valid in that position. Hide the line without
+    a label and each placeholder message with its label. Disclose the other term messages.
++ Fail on message errors. Return positions `0…4n−1`, each a disclosed scalar
+  or hidden with at most one label.
 
-+ Require $1 <= n <= 256$ and at least one filled row.
-+ For each index $j$ assign its four positions, line first and then subject, predicate and object.
-  - For a withheld row mark all four hidden and unlabelled.
-  - For a shown row require a ground triple. Disclose its line message and all three term messages.
-  - For a masked row require an IRI predicate and at subject and object either a placeholder or a term allowed there in a ground triple. Mark the line message hidden and unlabelled. Mark each placeholder position hidden with its label. Disclose the Term Message at every other term position.
-+ Fail on any message computation failure. Return the layout.
+To form the *signature transcript*, use the layout, `dom` and the points below.
 
-*Signature transcript.* Let $R$ be the number of disclosed positions. Given the layout and the values below, concatenate in order
++ Start with `I2OSP(R,8)`, where R counts disclosed positions.
++ Append `I2OSP(i,8) ‖ ser(msgs[i])` for each disclosed position i in ascending order.
++ Append `ser(Abar) ‖ ser(Bbar) ‖ ser(D) ‖ ser(T1) ‖ ser(T2) ‖ ser(dom)`.
 
-+ `I2OSP(R, 8)`,
-+ `I2OSP(i, 8) ‖ ser(msgs[i])` for each disclosed $i$ in ascending order, and
-+ `ser(Abar) ‖ ser(Bbar) ‖ ser(D) ‖ ser(T1) ‖ ser(T2) ‖ ser(dom)`.
+*Init Signature Proof* takes PK, valid (A,e) on `msgs`, layout and shared
+label-to-scalar map `masks`.
 
-*Init Signature Proof* takes `PK`, a valid signature $(A,e)$ on `msgs`, the layout and a map `masks` from labels to scalars shared across the method proof. It returns the signature transcript and state for Finish Signature Proof.
-
-+ Compute `B = B(msgs)` and `dom` by #rref("ZKRDF-16"). Draw `r1`, `r2`, `eT`, `r1T` and `r3T`.
-+ For each hidden $i$ set `mT[i]` to `masks[label]` if the position has a label, and to a new draw otherwise.
-+ Compute the following, summing over hidden positions.
++ Compute `B=B(msgs)` and `dom` per #rref("ZKRDF-16"). Draw `r1,r2,eT,r1T,r3T`.
++ At each hidden i set `mT[i]=masks[label]` if labelled, otherwise draw `mT[i]`.
++ Compute the points.
   ```
-  D    = B * r2
-  Abar = A * (r1 * r2)
-  Bbar = D * r1 - Abar * e
-  T1   = Abar * eT + D * r1T
-  T2   = D * r3T + Σ H_(i+1) * mT[i]
+  D=B*r2
+  Abar=A*(r1*r2)
+  Bbar=D*r1−Abar*e
+  T1=Abar*eT+D*r1T
+  T2=D*r3T+Σ_hidden H_(i+1)*mT[i]
   ```
-+ Return the transcript and retain `Abar`, `Bbar`, `D`, `e`, `r1`, `r3` (the scalar inverse of `r2`), `eT`, `r1T`, `r3T` and the pairs `(mT[i], msgs[i])` in ascending hidden position order.
++ Return the transcript. Retain `Abar,Bbar,D,e,r1,r3=1/r2,eT,r1T,r3T` and
+  `(mT[i],msgs[i])` in ascending hidden order.
 
-*Finish Signature Proof* takes that state and the proof challenge `c`. Return the signature object of Table 9.
+*Finish Signature Proof* takes retained state and c to produce a Table 9 object.
 
-+ Set `a = Abar`, `b = Bbar` and `d = D`.
-+ Set the wire members `e`, `r1` and `r3` to the respective responses
-  ```
-  eHat  = eT  + e  * c
-  r1Hat = r1T - r1 * c
-  r3Hat = r3T - r3 * c
-  ```
-+ Set `hidden` to the array of `mT[i] + msgs[i] * c` for the retained pairs in order.
++ Set `a=Abar,b=Bbar,d=D`.
++ Write `eHat=eT+e*c`, `r1Hat=r1T−r1*c`, `r3Hat=r3T−r3*c` as `e,r1,r3` respectively.
++ Write `mT[i]+msgs[i]*c` for each retained pair in order as `hidden`.
 
-*Verify Signature Proof* takes `PK`, the rows, the signature proof and `c`. Read its first three scalar responses as `eHat`, `r1Hat` and `r3Hat`. It returns a transcript and `links`, or fails.
+*Verify Signature Proof* takes PK, the rows, the signature proof and c.
+Read `e`, `r1` and `r3` as `eHat`, `r1Hat` and `r3Hat` respectively.
 
-+ Compute Layout. Require the length of `hidden` to equal the number of hidden positions. Associate its elements in order to those positions, writing `z[i]` for the response at hidden position $i$.
-+ Compute the generators and `dom` for `PK` and $L = 4n$.
-+ Require `a`, `b` and `d` to be non-identity and `c`, `eHat`, `r1Hat`, `r3Hat` and every `z[i]` to be nonzero.
-+ Require `pair(a, PK) = pair(b, BP2)`.
-+ Compute `T1 = b * c + a * eHat + d * r1Hat`.
-+ Compute `Bv` using the disclosed positions and `T2` using the hidden positions.
-  ```
-  Bv = P1 + Q_1 * dom + Σ H_(i+1) * msgs[i]
-  T2 = Bv * c + d * r3Hat + Σ H_(i+1) * z[i]
-  ```
-+ Return the signature transcript with `a`, `b` and `d` in the places of `Abar`, `Bbar` and `D`, and `links` containing `(label, z[i])` for every labelled position.
++ Compute Layout. Require `hidden` length equal to hidden count.
+  Assign responses in order as `z[i]` at hidden i.
++ Compute generators and `dom` for PK and `L=4n`.
++ Require non-identity `a,b,d` and nonzero `c,eHat,r1Hat,r3Hat` and every `z[i]`.
++ Require `pair(a,PK)=pair(b,BP2)`.
++ Compute `T1=b*c+a*eHat+d*r1Hat`.
++ Compute `Bv=P1+Q_1*dom+Σ_disclosed H_(i+1)*msgs[i]` and
+  `T2=Bv*c+d*r3Hat+Σ_hidden H_(i+1)*z[i]`.
++ Return the transcript substituting `a,b,d` for `Abar,Bbar,D` and
+  `links` containing `(label,z[i])` for every labelled position.
 
-#note[
-  Substitution into `T1` cancels the terms in `c` because `Bbar = D * r1 - Abar * e`. In `T2` the disclosed and hidden contributions in `c` sum to `B * c` and cancel against `D * r3 * c`. The pairing holds since `Abar * SK = Bbar`. The points and first three responses follow the BBS proof protocol with its challenge replaced by the common proof challenge.
-]
+Under #sa("SA3"), honest signatures pass the pairing test and verification
+recovers both initial points #cite("ZKSPARQL-SECURITY").
 
 == Range proof <sec-zkrdf-range>
 
-A range proof concerns a hidden message `m`, which is `Encode(kind, x)` for a comparable
-literal of value `x`, and an interval (`kind`, `lo`, `hi`). Its #dfn[width] $w$ is the
-number of binary digits of `hi - lo`, and 1 when `hi` equals `lo`; it is at most 64. The
-lower side shows that `m - Encode(kind, lo)` has a binary representation in at most $w$
-digits, padded to $w$ digits for the proof, and the upper side shows the same for
-`Encode(kind, hi) - m`.
+For a comparable literal of value x and an interval `(kind,lo,hi)` of its kind,
+the hidden message is `m=Encode(kind,x)`. The interval's #dfn[width] w is the
+number of binary digits of `hi−lo`, counting zero as one digit. Pad each side
+with zeroes to w digits (at most 64). The lower side represents `m−Encode(kind,lo)`
+and the upper side `Encode(kind,hi)−m`.
 
-*Init Range Proof* (prover). Inputs: the interval; `x`; `mask` (the mask of the
-placeholder). Output: a state and a transcript, or a failure.
+*Init Range Proof* takes an interval, x and the placeholder's `mask`.
 
-+ If `x` is outside `lo` to `hi`, fail.
-+ For the lower side let `delta` be `x - lo`, and for the upper side `hi - x`. For each
-  side, lower first, with an empty byte string `t`:
-  + For each digit position $i$ from 0 to $w - 1$, with the digit `v` of `delta` at $2^i$:
-    + Draw the random scalars `s`, `q`, `cs` and `zs`. Let `K` be `H * s + BP1 * v`.
-    + Let `Y_0` be `K` and `Y_1` be `K - BP1`. Let `t_v` be `H * q`, and let the other of
-      `t_0` and `t_1`, with the index `u = 1 - v`, be `H * zs - Y_u * cs`.
-    + Append `ser(K) ‖ ser(t_0) ‖ ser(t_1)` to `t`.
-  + Let `S` be the sum of `s_i * 2^i` over the digits. Draw the random scalar `N`. Append
-    `ser(BP1 * mask + H * N)` to `t`.
-+ Return the state (for each side its digits with `K`, `v`, `s`, `q`, `cs`, `zs`, and `N`
-  and `S`) and the transcript: `t` of the lower side followed by `t` of the upper side.
++ Require `lo≤x≤hi`.
++ Process the lower side with `delta=x−lo`, then the upper with `delta=hi−x`.
+  Start each side with an empty byte string t.
+  + For `i=0…w−1`, take bit v of `delta` at `2^i`.
+    + Draw `s,q,cs,zs`. Compute `K=H*s+BP1*v`.
+    + Set `Y_0=K`, `Y_1=K−BP1`, `t_v=H*q`, `u=1−v` and `t_u=H*zs−Y_u*cs`.
+    + Append `ser(K) ‖ ser(t_0) ‖ ser(t_1)` to t.
+  + Set `S=Σ s_i*2^i`. Draw N. Append `ser(BP1*mask+H*N)` to t.
++ Return the state and the transcript `t_lower ‖ t_upper`. The state contains
+  each side's N and S and each digit's `K,v,s,q,cs,zs`.
 
-*Finish Range Proof* (prover). Inputs: a state; $c$. Output: the two sides, lower then
-upper.
+*Finish Range Proof* takes state and c.
 
-+ For each digit: let `cr` be `c - cs`. Let `z_v` be `q + s * cr` and the other of `z_0`
-  and `z_1` be `zs`. Let `c0` be `cr` when `v` is 0, and `cs` when `v` is 1. The digit's
-  object has `commitment` = `K`, `c0` and `z` = (`z_0`, `z_1`).
-+ Return the lower side, with its digit objects in order and the `response` `N + c * S`,
-  and the upper side, with its digit objects and the `response` `N - c * S`.
++ For each digit set `cr=c−cs`, `z_v=q+s*cr` and `z_u=zs` with `u=1−v`.
+  Set `c0=cr` if `v=0`, otherwise `c0=cs`. Emit `commitment=K`, `c0`, `z=[z_0,z_1]`.
++ Return the lower side with `response=N+c*S`, then the upper side with
+  `response=N−c*S`. Include each side's digits in order.
 
-*Verify Range Proof.* Inputs: the interval; the two sides; `resp` (the response linked to
-the placeholder); $c$. Output: a transcript, or a failure.
+*Verify Range Proof* takes the interval, both sides, the linked placeholder response `resp` and c.
 
-+ If `length(bits) != w` for a side, fail.
-+ For each side, lower first, with an empty byte string `t`:
-  + For each digit in order, with `K`, `c0`, `z_0` and `z_1`: let `t_0` be
-    `H * z_0 - K * c0` and `t_1` be `H * z_1 - (K - BP1) * (c - c0)`. Append
-    `ser(K) ‖ ser(t_0) ‖ ser(t_1)` to `t`.
-  + Let `Sum` be the sum of `K_i * 2^i` over the digits. For the lower side let `V` be
-    `BP1 * Encode(kind, lo) + Sum`, and for the upper side `BP1 * Encode(kind, hi) - Sum`.
-  + Append `ser(BP1 * resp + H * response - V * c)` to `t`.
-+ Return `t` of the lower side followed by `t` of the upper side.
++ Require w digits on each side.
++ Process the lower side first. Start each side with an empty byte string t.
+  + For each digit in order compute `t_0=H*z_0−K*c0`
+    and `t_1=H*z_1−(K−BP1)*(c−c0)`. Append `ser(K) ‖ ser(t_0) ‖ ser(t_1)` to t.
+  + Set `Sum=Σ K_i*2^i`. For the lower side set `V=BP1*Encode(kind,lo)+Sum`.
+    For the upper side set `V=BP1*Encode(kind,hi)−Sum`.
+  + Append `ser(BP1*resp+H*response−V*c)` to t.
++ Return `t_lower ‖ t_upper`.
 
-`Verify` tests a range proof through the proof challenge: Verify Range Proof recomputes
-the first values from the responses, and Compute Challenge has to return $c$ for them.
-Each digit carries a proof with two branches, in the manner of #cite("CDS94"), for the
-statements `K = H * s` and `K - BP1 = H * s`, under which `K` is a commitment to 0 or to 1.
-The prover computes the branch of its digit `v` forwards, from `q`, and the other
-branch backwards, from `cs` and `zs`. The branch challenges `c0` and `c - c0` add up to
-$c$, so one of them is outside the prover's choice. In the last element of a side's
-transcript, `S` cancels when `V` is a commitment to `m` with the random scalar `S` on the
-lower side and `-S` on the upper side, and `resp` is the response of `m` in the signature
-proof. That an accepted range proof implies knowledge of such openings is _assumed_
-(@sec-zkrdf-soundness, step 4). Given the openings, both differences lie below
-$2^w$, and their sum is `hi - lo` modulo $r$. Since $2^65$ is far below $r$, the sum is `hi - lo` as an integer, and `m` lies from
-`Encode(kind, lo)` to `Encode(kind, hi)`.
+The common challenge tests both sides with soundness conditional on #sa("SA1")
+and G1 #mprem("DL-BLS12") #cite("ZKSPARQL-SECURITY").
 
 == Prove <sec-zkrdf-prove>
 
-Step 12 of #msec("sec-alg-create") calls `Prove(request, entry, statement, witness)`. The witness is $C$, the view forms with their base forms and range keys. The output is the method proof bytes. The first failing step determines the outcome: a refusal gives `RESULT_NOT_PROVABLE_ERROR`, any other failure `PROOF_CREATION_ERROR`. Within Create, `Supports` has tested row 3 of Table 8, Build Input Dataset has admitted each view form and tested rows 1, 2 and 4, and step 8 of Create has established the answer `true` with a counted solution, so steps 3 and 4 of `Prove` fail only for a direct call.
+Create 12 calls `Prove(request,entry,statement,witness)`. Witness C includes
+bases and range keys. The first failing step governs. Refusal raises
+`RESULT_NOT_PROVABLE_ERROR` and other failures raise `PROOF_CREATION_ERROR`.
 
-+ Require the statement to pass step 2 of `Verify`, including `EncodeResult`.
-+ Construct the key table from `statement.policy`. Compute the binding digest $b$ and the ordered array `views` of masked views. Compute $k$ by `Commit` with that policy, `statement.signatureMode`, $C$ and absent salt. Require it to equal `statement.inputCommitment`.
-+ Compute Intervals and take the range keys of $C$. For each view form, run Obtain Credential Graph (#mreq("VCQ-ISS-1")) with the profile of Table 11 and `keyFor` read from `statement.policy`, or, called from Create, reuse the result of Build Input Dataset for the same inputs. Require that each completed issuer record meets #mreq("VCQ-AUT-1") under `statement.policy`, as in step 1 of Build. An error that Obtain Credential Graph raises is a failure of this step. Apply the tests of `Order` to the view forms with these completed records, and the tests of rows 1, 2 and 4 of Table 8 (#rref("ZKRDF-11")), row 4 only on the masked graph. Fail on any violation. Fail also if the query over the views, with their terms, gives `false` under Definition 2 of #msec("sec-answers"), since no evaluation then gives the result of the statement (#mreq("VCQ-ANS-6")).
-+ Refuse if the masked graph has no counted solution for these keys (#rref("ZKRDF-31")).
-+ Draw one mask for each distinct placeholder label across `views`.
-+ For each view form in order run Init Signature Proof with the selected public key, the base signature and messages, Layout of the rows and the shared map of masks.
-+ For each range key of $C$ in order run Init Range Proof with its variable's interval, the value behind the label and that label's mask.
-+ Compute the proof challenge $c$ from $b$, $k$, the transcripts and the range keys by @sec-zkrdf-challenge.
-+ Run Finish Signature Proof and Finish Range Proof on their respective states with $c$. If $c$ or any response tested in step 3 of Verify Signature Proof is zero, discard all proof states and go back to step 5.
-+ Return `json` of the Table 9 object with $b$, $k$, `views`, the encoded result, the signature proofs, the range keys paired with their two sides, and $c$, in that order.
++ Require `Verify` step 2 including `EncodeResult`, and #rref("ZKRDF-36").
++ Build the key table from `policy=statement.policy`. Compute b with Binding
+  Digest on request, entry, h and that table. Compute ordered `views` and
+  `k=Commit(policy,statement.signatureMode,C,absent)`. Require `k=statement.inputCommitment`.
++ Compute Intervals and C's range keys. For each view form run Obtain Credential Graph
+  (#mreq("VCQ-ISS-1")) with Table 11 profile and `keyFor` from `statement.policy`,
+  or reuse Build's identical-input result in Create. Require success and each
+  completed issuer record authorized under that policy per #mreq("VCQ-AUT-1")
+  (Build 1). Apply the `Order` tests with those records. Test Table 8 rows 1
+  and 2 and apply row 4 only to the masked graph. Fail on any violation.
+  Require a true ASK result on the views with their actual terms under
+  Definition 2 of #msec("sec-answers") (#mreq("VCQ-ANS-6")).
++ Apply #rref("ZKRDF-31"). Only direct calls can fail at 3–4. In Create,
+  `Supports` and Build have checked admission and limits and Create 8 has found a
+  counted solution.
++ Draw one mask per distinct placeholder label across `views` (#rref("ZKRDF-14")).
++ For each view form in order, run Init Signature Proof with the selected public
+  key, the base signature and messages, Layout of the rows and the shared masks.
++ For each range key of C in order, run Init Range Proof with the variable's
+  interval, the value behind the label and the label's mask.
++ Compute Challenge on b, k, transcripts and range keys to obtain c.
++ Run Finish Signature Proof and Finish Range Proof on their respective states
+  with c. If c or any response tested by
+  Verify Signature Proof 3 is zero, discard *all* proof states and restart at 5.
++ Return Table 9 `json` with b, k, views, encoded result, signatures, each key
+  paired with its sides, and c.
 
 == Verify <sec-zkrdf-verify>
 
-*Verify.* Called from step 13 of #msec("sec-alg-verify"), which raises
-`METHOD_PROOF_ERROR` for a failure. Inputs: `statement` (as that algorithm builds it from
-the stored request and the presentation); `methodProof`. `Verify` reads neither the time
-nor local trust material, so it takes no verifier environment. Output: ok, or a failure.
+#msec("sec-alg-verify") step 13 calls `Verify(request,entry,statement,methodProof)`.
+It builds `statement` from the stored request and presentation.
+Verification uses no verifier environment,
+time or local trust. Failure raises `METHOD_PROOF_ERROR` in the caller.
 
-+ Let `intervals` be Compute Intervals of the query. Run Parse on `methodProof` and the
-  number of compared variables. Let `v` be its value.
-+ Require that `statement.signatureMode` is `disclosed`, that `statement.revealedRecords`
-  is empty, that `statement.resultKind` is contained result, that `statement.policy` is an
-  authorization set, and that `EncodeResult` of `statement.result` returns a value.
-+ Let `keyTable` be the key table of `statement.policy` (#rref("ZKRDF-8")). Let `b` be the
-  Binding Digest of `request`, `entry`, `h` and `keyTable`. Require that
-  `v.request_digest` is `b`.
-+ Let `k` be `iph(json(v.view))`. Require that `v.input_commitment` and
-  `statement.inputCommitment` both equal `k`.
-+ For each masked view, in order:
-  + Let (`issuer`, `verificationMethod`, `PK`) be the key record at the view's key
-    position. Require that it exists, and that Layout of the view's rows returns.
-  + Require that exactly one filled row has the predicate `rdf:type` and the object
-    `cred:VerifiableCredential`, and that no filled row with the predicate `rdf:type`
-    has a placeholder as its object. Let `root` be the subject of that row.
-  + Require that exactly one filled row has the predicate `cred:issuer`, that its
-    subject is `root`, the same IRI or the placeholder with the same label, and that its
-    object is the IRI `issuer`, code point for code point.
-  + Require that no filled row has the predicate `vcq:verifiedIssuer`.
-+ Require that no two masked views have key records with equal `issuer` values
-  (#rref("ZKRDF-32")).
-+ Require that the range keys of
-  `v.ranges` have pairwise different variables, that each variable is a compared variable,
-  and that each label is the label of a hidden position of a layout. Require that the
-  `hidden` array of each signature proof has as many elements as its view's layout has
-  hidden positions, and that each side of each range proof has as many digits as the width
-  of its variable's interval.
-+ Build the masked graph. Require that it is within row 4 of Table 8, and that the triple
-  patterns have a solution over it that #rref("ZKRDF-6") counts for the range keys of
-  `v.ranges`.
-+ Let $c$ be `v.challenge`. For each masked view, in order, run Verify Signature Proof on
-  the `PK` of its key record, the view's rows, its signature proof and $c$. Require that it returns a transcript
-  and links. Require that all links with one label, over all masked views, have the same
-  response.
-+ For each range proof, in order, run Verify Range Proof on the interval of its variable,
-  its two sides, the response linked to its label and $c$. Require that it returns a
-  transcript.
-+ Require that Compute Challenge of `b`, `k`, the transcripts and the range keys of
-  `v.ranges` returns $c$.
++ Set `intervals` to the output of Compute Intervals.
+  Set `v=Parse(methodProof,number of compared variables)`.
++ Require statement `signatureMode=disclosed`, empty `revealedRecords`, contained
+  `resultKind`, authorization set `policy` and successful `EncodeResult(statement.result)`.
++ Apply #rref("ZKRDF-36"). Construct `keyTable` from `statement.policy` per #rref("ZKRDF-8").
+  Compute b by Binding Digest with `request`, `entry`, h and `keyTable`. Require `v.request_digest=b`.
++ Set `k=iph(json(v.view))`. Require both `v.input_commitment` and
+  `statement.inputCommitment` to equal k.
++ For each masked view in order require all four conditions.
+  + A key record (`issuer`, `verificationMethod`, PK) exists at the position and
+    Layout succeeds.
+  + Exactly one filled row has predicate `rdf:type` and object `cred:VerifiableCredential`.
+    Every filled `rdf:type` object is visible. Let `root` be the subject of the unique row.
+  + Exactly one filled row has predicate `cred:issuer`. Its subject equals `root`
+    (the same IRI or the same placeholder label). Its object equals the record's issuer IRI
+    code point for code point.
+  + No filled predicate is `vcq:verifiedIssuer`.
++ Apply #rref("ZKRDF-32").
++ Require pairwise distinct variables in `v.ranges`. Require each key to name
+  a compared variable and a label present at a hidden layout position.
+  Require each signature's `hidden` length equal to its
+  layout's hidden count and each side's digit count equal to its interval width.
++ Build the masked graph. Require Table 8 row 4 and at least one solution counted
+  per #rref("ZKRDF-6") for `v.ranges` keys.
++ Set `c=v.challenge`. Run Verify Signature Proof per view in order with the
+  record's PK, rows, corresponding proof and c. Require each call to return a
+  transcript and links. Require equal responses for all links sharing a label
+  within and across views.
++ Run Verify Range Proof per range in order with the variable's interval, sides,
+  linked response and c. Require each call to return a transcript.
++ Require Compute Challenge on b, k, transcripts and `v.ranges` keys to equal c.
 + Return ok.
 
-In step 5, the last test is that of step 4 of Convert Payload (#msec("sec-conversion")),
-and the root and issuer tests are those of its step 5 for the coverage `view`; steps 5 to
-11 together are the check of #mreq("VCQ-MOD-3") that @sec-zkrdf-proof names. The key record at the view's position and the
-signature proof of step 9 serve #mreq("VCQ-AUT-1"). The evaluation of step 8 reads the
-default graph alone (#mreq("VCQ-DAT-1")); the issuer graph of #mreq("VCQ-DAT-3") is the
-one that Build Input Dataset assembles on the holder's side.
+`Verify` step 5 implements Convert Payload step 4 and the `view` root and issuer
+tests of Convert Payload step 5. Key positions and `Verify` 9 serve #mreq("VCQ-AUT-1").
+`Verify` 8 reads only the default graph (#mreq("VCQ-DAT-1")).
+Build assembles the issuer graph (#mreq("VCQ-DAT-3")).
 
-*Parse.* Inputs: a byte string; `maxRanges`. Output: a value `v`, or a failure.
+*Parse* takes bytes and `maxRanges`.
 
-+ Require that the bytes are the UTF-8 encoding of one JSON text whose value is an object
-  with exactly the seven members of Table 9, in which, recursively, every object has
-  exactly the members, every member the type, value and bounds, and every array the form
-  that Tables 9 and 10 and #rref("ZKRDF-13") give, constants such as `result` included.
-  Require the limits of rows 1 and 2 of Table 8, as many signature proofs as masked views,
-  at most four times as many elements in each `hidden` array as rows in its view, at most
-  `maxRanges` range proofs, and at most 64 digits in a side.
-+ Require that every scalar is below $r$, that every point decodes to an element of
-  $G_1$, that every integer is a JSON number without fraction and exponent, that every
-  IRI is absolute, and that every literal is a literal of RDF 1.2 without a base direction
-  whose language tag is in lower case.
-+ Require that `json(v)` equals the bytes (#rref("ZKRDF-12")).
-+ Return `v`.
++ Require one UTF-8 JSON object v. Enforce Tables 9–10 and #rref("ZKRDF-13")
+  recursively with exact members, types, constants, bounds and array forms.
+  Require the limits in Table 8 rows 1–2, one signature proof per view, each `hidden`
+  length at most four times the row count of its view, at most `maxRanges` ranges and at most
+  64 digits per side.
++ Require scalars below r, points decoding into G1, JSON integers without
+  fractions or exponents, absolute IRIs and RDF 1.2 literals without base
+  direction and with lowercase tags if present.
++ Require #rref("ZKRDF-12") byte equality.
++ Return v. Together with `Verify` step 2, this ensures `v.result=EncodeResult(statement.result)`.
 
-With step 2 of `Verify`, step 1 makes `v.result` equal to `EncodeResult(statement.result)`.
-
-= Security Considerations <sec-zkrdf-security>
+= Security considerations <sec-zkrdf-security>
 
 This section is non-normative.
 
-The following assessment uses the assurances of #mreq("VCQ-MTH-6"). An assumed step makes the conclusion conditional. The issues identify what evidence would settle each open claim.
+Under #mreq("VCQ-MTH-6"), the assurance level is “assumed” for results conditional
+on the cited premises. #cite("ZKSPARQL-SECURITY") gives the arguments.
 
 == What the verifier has to trust <sec-zkrdf-trust>
 
-- Each issuer behind a listed key is trusted for the claims it signs, protection of the secret key and compliance with #rref("ZKRDF-29").
-- The argument relies on BBS unforgeability (EUF-CMA) and on the $G_1$ discrete-logarithm part of DL-BLS12 for the adversary in question (Table 13). Premise ids refer to the glossary of #msec("sec-premises").
-- The analysis models SHA-256 in `hash_to_scalar` and `hash_to_curve_g1` as a random function (RF-SHA256). It assumes CR-SHA256 and, for the Poseidon2-BN254 choice of the in-proof hash, CR-P2. Binding across the Poseidon2-BN254 and SHA-256 choices also assumes the difficulty of finding a cross-hash match (@sec-zkrdf-config).
-- The signature proofs and range proofs share a challenge and masks. Their joint guarantees depend on Issues 1 and 4.
-- The verifier relies on its own component for every check in @sec-zkrdf-verify, including correct SPARQL basic graph pattern matching.
+The verifier relies on listed issuers for claims, secret key protection and
+#rref("ZKRDF-29"), and on V for every `Verify` check including SPARQL 1.2 matching.
+Default-graph evaluation requires trusting each listed issuer for every pattern
+#cite("ZKSPARQL-SECURITY").
 
-In the default graph, any admitted issuer may supply a matching triple for a given pattern. A verifier using this fragment therefore lists only issuers it trusts for every pattern.
+=== Shared premises <sec-premises>
+
+#msec("sec-premises") defines #mprem("KS"), #mprem("EUF-CMA"), #mprem("DL-BLS12")
+(G1 and two-group q-SDH), #mprem("ZK"), #mprem("RF-SHA256") (SHA-256 in
+`hash_to_scalar` and `hash_to_curve_g1`), #mprem("CR-SHA256"), #mprem("CR-P2")
+(for Poseidon2-BN254) and #mprem("STORE"). The classical and quantum models
+of #msec("sec-adversaries") include later quantum inspection for privacy.
+
+== Stated assumptions <sec-zkrdf-assumptions>
+
+Table 13 codes identify applicable method assumptions #cite("ZKSPARQL-SECURITY").
+
+- #sadef("SA1") assumes an extractor jointly recovers valid signatures, consistent
+  messages, bit openings and linked openings of both sides with negligible error ε1.
+- #sadef("SA2") assumes single-key EUF-CMA for Issue Credential under two-group
+  q-strong Diffie–Hellman (DL-BLS12), with negligible forgery probability ε2.
+- #sadef("SA3") assumes the result and witness arguments, completeness, both binding
+  bounds including policy, result injectivity and correlation classification.
+- #sadef("SA4") assumes efficient adversaries cannot find a cross-hash match.
+- #sadef("SA5") assumes statistical simulation given the statement and
+  @sec-zkrdf-learns disclosures including each point pair, for classical, live
+  quantum and later quantum inspection.
+- #sadef("SA6") models `hash_to_scalar` as an independent uniform 48-byte integer
+  reduced modulo r for each (bytes, tag) input. Counting bounds apply only to
+  classical queries.
+
+In both bounds qH counts distinct `hash_to_scalar` inputs from the adversary.
+For soundness it also includes inputs from issuers and the extractor.
 
 == Soundness and completeness <sec-zkrdf-soundness>
 
-*Soundness* (#mreq("VCQ-STM-1")). Let #msec("sec-alg-verify") return `verified` true for a
-stored request and a presentation that selects an entry of this method, and let $x$ be
-their statement. The claim is that a witness exists: view forms $C$, one for each masked
-view, with $cal(R)(x, w)$. The argument covers a classical adversary
-(#msec("sec-adversaries")) that knows no issuer's secret key, and it is conditional on
-every step marked _assumed_.
+Let n count key records and εDL denote the probability of finding H's logarithm
+to base BP1. For a classical adversary that can obtain credentials for graphs
+of its choice but knows no issuer secret keys, #sadef("SA7")
+bounds false acceptance by `ε1+n·ε2+εDL+qH²/r+qH·2^66/r`, with no quantum
+#mreq("VCQ-STM-1") guarantee
+#cite("ZKSPARQL-SECURITY").
 
-/ Step 1, signatures: For each masked view, the party that computed the method proof knew
-  a valid signature under the key at the view's key position, on messages that agree with
-  every disclosed scalar, and knew for each hidden position a message that explains its
-  response. #cite("TESSARO-ZHU") proves the property behind the thought experiment of
-  @sec-zkrdf-overview for the interactive proof protocol of BBS with sampled generators.
-  For this method, with generators from a hash, one hash as the challenge of several
-  proofs and the draws of #rref("ZKRDF-14"), the step is _assumed_.
-/ Step 2, labels: Hidden positions with one label have equal messages, within a view and
-  across views. The verifier sees equal responses. That they come from equal messages
-  needs an extractor that obtains every message from the responses to two challenges for
-  the same first values. _Assumed_.
-/ Step 3, terms: The issuer previously signed the message list of step 1, if BBS
-  signatures as Issue Credential computes them are unforgeable under chosen-message attack
-  (@sec-zkrdf-config). The signature of step 1 itself can be a new one on that list.
-  That issuance gives the non-identity `B(msgs)` of base-form step 3, whatever signature
-  step 1 yields: an identity `B(msgs)` gives an identity `A`, which fails step 4 of Issue Credential.
-  #cite("TESSARO-ZHU") proves unforgeability under the two-group $q$-strong Diffie–Hellman
-  assumption of DL-BLS12 for a fixed number of messages, sampled generators and a random `e`. For the
-  hash-derived `e` and generators and the varying message counts of this profile it is
-  _assumed_. By #rref("ZKRDF-29") the list is the Messages of a graph of the profile, the
-  #dfn[graph of step 3]. Equal term messages then mean equal terms, and a message in a
-  range of `Encode` means a comparable literal of that kind, unless two inputs of
-  `hash_to_scalar` collide or a hash value falls into such a range. For a random function,
-  $q$ evaluations reach the two ranges with a probability below $q dot 2^66 slash r$,
-  which for Table 3 is below $q dot 2^(-188)$. This bound covers only the second event and
-  is informal. _Assumed_ (Issue 1).
-/ Step 4, intervals: A verified range proof for a label and a variable means that the
-  message behind the label lies from `Encode(kind, lo)` to `Encode(kind, hi)`, given
-  openings of the digit commitments and of `V` (@sec-zkrdf-range). A commitment binds if
-  discrete logarithms are infeasible (the $G_1$ discrete-logarithm part of DL-BLS12, @sec-zkrdf-notation). #cite("CDS94") gives the
-  technique of two branches for an interactive protocol. That an accepted range proof of
-  this method implies knowledge of the openings is _assumed_.
-/ Step 5, result: Let $sigma$ replace each placeholder by its term, which steps 2 and 3
-  make well defined. It maps the masked graph onto the union of the views. A solution that
-  #rref("ZKRDF-6") counts becomes, under $sigma$, a provable solution over the default
-  graph of the input dataset of the views, so `true` is an answer for the query over that
-  dataset. The query is in the monotone fragment and has the form of #mreq("VCQ-ANS-2"),
-  so `true` is a contained result (S3). The lemma is the main specification's
-  (#msec("sec-lemma-proof")). That a verifier component matches basic graph patterns as
-  SPARQL 1.2 defines is _assumed_.
-/ Step 6, the other conditions: Build $C$ in received order. For each masked view, the
-  view form consists of the graph of step 3 with the valid signature of soundness step 1 as
-  its base form, the received masked view, whose labels soundness step 2 makes consistent,
-  and the received range keys whose labels occur in it. With these soundness steps, the
-  public checks of `Verify` steps 5 to 8 make each masked view well formed for its signed
-  list, so the steps of the profile accept each view form, and the issuer, the
-  verification method and the key are those of one element of the authorization set that
-  names the profile. `Verify` step 6 makes the issuers pairwise different, so the views are
-  pairwise different credentials (S1). `Verify` step 4 recomputes $k$ from these masked
-  views, the committed data of $C$ (#rref("ZKRDF-23")), so S2 holds. The result has
-  the size 1, Parse and `Verify` steps 7 and 8 keep the limits, and the request has no
-  credential check (S4). _Assumed_ (Issue 1), with this written argument as its rationale.
+Except for this bounded error, acceptance under these premises implies a witness C
+with one view form per received masked view, authorized credentials (S1), matching commitment (S2),
+contained true result (S3) and satisfied limits (S4) #cite("ZKSPARQL-SECURITY").
 
-#issue(1)[
-  Steps 1 to 4 have no proof for this composition: several signature proofs and range
-  proofs under one proof challenge, with one mask for each distinct label, shared by all
-  occurrences of the label and by its range proofs (a witness of a direct call can give
-  one term two labels, and so two masks), over signatures with a hash-derived `e`. This
-  document therefore
-  states no bound on the probability that an accepted presentation lacks a witness
-  (#mreq("VCQ-STM-1")). A written proof with a bound, in the random-oracle model under the
-  assumptions of @sec-zkrdf-trust, or a mechanised one, closes this issue, with a proof of
-  steps 5 and 6 and of completeness, and with the check of item 3 of suite admission for
-  the points of Table 3 (@sec-zkrdf-config).
-]
-
-#issue(2)[
-  #rref("ZKRDF-32") establishes #mreq("VCQ-DAT-5") by admitting one view per issuer, which
-  rules out a query over two credentials of one issuer. A proof that the signed lists of
-  two views of one issuer differ, under one key or under different keys of that issuer,
-  analysed with Issue 1, would let a later version admit such queries.
-]
-
-*Completeness* (#mreq("VCQ-STM-2")). Let a request and an entry meet the premises of
-#mreq("VCQ-STM-2") at the prover and at the verifier component with the mode `disclosed`,
-for which `ResultKind` returns contained result at both (#rref("ZKRDF-5")), and let $C$ be
-view forms that `Order` returns, within Table 8, such that the query has a
-solution over their views that meets neither R1 nor R2. Then the masked graph has a solution
-that #rref("ZKRDF-6") counts for the range keys of $C$, `Prove` returns a method proof,
-and `Verify` returns ok for it: each value that the verifier recomputes equals the
-prover's (@sec-zkrdf-sigproof, @sec-zkrdf-range), a well-formed masked view passes step 5
-of `Verify`, and step 9 of `Prove` removes the zero values that `Verify` rejects. The
-points `a` and `b` are non-identity, since a valid signature has non-identity `A` and
-`B(msgs) - A * e` and the draws `r1` and `r2` are nonzero (#rref("ZKRDF-14")), and so is
-`d = B(msgs) * r2`, since step 3 of the base-form steps requires a non-identity `B(msgs)`.
-Among those premises is evaluation with the same recognized
-datatypes (Issue 7 of the main specification). With term equality of
-@sec-zkrdf-queries and the tests of #rref("ZKRDF-6"), a counted solution becomes a
-provable solution over the views by substitution, so the ASK of `Prove` step 3 is true. The method lists no premises of its own, and a method proof has no size limit other than
-`maxPresentationBytes`. Assurance: _assumed_ (Issue 1). The
-equations were checked by hand, and no test covers them in the form of this document
-(@sec-zkrdf-vectors). This is the first conclusion of #mreq("VCQ-STM-2"). The second, that
-Create Answer Presentation yields an accepted presentation, holds for a $C$ whose masked
-views `Derive` produces from a selection (Issue 8).
-
-#issue(8)[
-  `Order` and `Prove` admit a masked view that shows a term at some of its subject and
-  object positions and hides it at others (@sec-zkrdf-profile), whereas `Derive` replaces
-  every subject and object occurrence of a term that `labels` maps. Create therefore cannot
-  produce every witness that `Prove` accepts, and the difference can decide whether any
-  selection succeeds. Take one credential with its root rows on a separate root and the
-  claims `ex:s ex:p 7` and `ex:s ex:q 7`, with the prefix of Example 1, and an ASK with the
-  17 patterns `ex:s ?p1 ?o1` to `ex:s ?p17 ?o17`, each with fresh variables, followed by
-  `?x ex:p 7` and `?y ex:q 7`. Showing `ex:s` in the first claim and hiding it in the
-  second gives one solution for every prefix and a counted solution. Hiding it in both
-  claims leaves the first pattern without a match, and showing it in both gives two
-  matches for each of the 17 patterns, so that a prefix exceeds row 4 of Table 8. The
-  search of Choose Selection also leaves the prefix bound out. `Order` and `Prove` also
-  admit two labels for one term, which `Derive` never produces: with the same claims, the
-  labels `a` and `b` for the two objects, the query
-  `ASK { ex:s ex:p ?u . ex:s ex:q ?v . FILTER (?u > 3 && ?v > 3) }` and the range keys
-  (`a`, `?u`) and (`b`, `?v`) give a counted solution. Closing this issue needs a
-  decision on how a selection relates to what `Order` admits, including whether one term
-  can have two labels, for example a selection
-  that names the subject and object positions to hide, with one label for repeated hidden
-  occurrences and term-wide replacement as the recommended default, together with a
-  search that respects the prefix bound, a vector for this case, and a restatement of
-  both conclusions of #mreq("VCQ-STM-2").
-]
+Under #mreq("VCQ-STM-2"), the datatype rules of #mreq("VCQ-ANS-7") and #sa("SA3"),
+every in-bounds C returned by `Order` with a solution outside R1 and R2 yields
+an accepted proof, and Create yields an accepted presentation when the holder
+service can and does make the required choices in steps 4–9 #cite("ZKSPARQL-SECURITY").
 
 == Binding, freshness and possession <sec-zkrdf-binding>
 
-*Binding* (#mreq("VCQ-STM-4")), in the three parts of the main specification.
+For one proof accepted against different statements (#mreq("VCQ-STM-4")), let
+εSHA and εIPH denote collision probabilities for SHA-256 and `iph`, εX the
+match probability across different hashes. The assumed classical bound is
+`εSHA+εIPH+qH²/r+εX` #cite("ZKSPARQL-SECURITY").
+Under CR-SHA256 and #sa("SA3"), h binds the entire authorization set, including
+records omitted from the key table #cite("ZKSPARQL-SECURITY").
+The assumed quantum bound `εSHA+εIPH+εX` uses quantum event probabilities
+and gives no issuer authenticity #cite("ZKSPARQL-SECURITY").
 
-+ Input binding. `Verify` accepts a method proof only when Compute Challenge returns its
-  `challenge` for the values that `Verify` recomputed. `frame` prefixes a length, and
-  `json` writes each value in one way. Two different inputs with one proof challenge
-  therefore give a collision of `hash_to_scalar`, of SHA-256 or of the in-proof hash, or,
-  between entries with different in-proof hashes, a cross-hash match
-  (#msec("sec-in-proof-hash"), Issue 3).
-+ Injective encoding. The input of the binding digest determines the method IRI, the
-  mode, the `suite` value, the query, the keys of the key table, the domain, the two
-  bounds and $h$. `Verify` admits one value each of `result`, `signatureMode`,
-  `revealedRecords` and `resultKind`, and it compares `inputCommitment` with $k$.
-+ Collision resistance. Short of a collision of SHA-256, $h$ determines the canonical RDF
-  of the request (#msec("sec-sec-replay")), and with it the entry and its in-proof hash
-  (@sec-zkrdf-config).
-
-For `policy` the argument is incomplete (Issue 3). Assurance: _assumed_, and this document
-states no probability bound for binding.
-
-#issue(3)[
-  Two parts of binding are open. First, #mreq("VCQ-AUT-3") requires binding of the whole
-  authorization set, and the
-  binding digest covers only the keys of the key table, which #rref("ZKRDF-8") filters by
-  profile and projects onto issuer, verification method and key. The issuer and
-  verification method IRIs, the accepted profiles of each element and the elements that
-  the filter drops rest on $h$. For example, a second accepted profile for a listed key
-  changes the policy and leaves the key table unchanged. It remains to show that the
-  canonical RDF of a request with listed keys determines the entire authorization set that
-  Resolve Issuer Policy (#msec("sec-alg-policy")) returns. That argument with a probability bound,
-  or a binding input of a later version that encodes the whole authorization set with its
-  elements and their profile IRIs in a deterministic order, closes this part. The filtered
-  key table keeps its role of selecting the signing keys. Second, binding between entries with
-  different in-proof hashes assumes that a cross-hash match is infeasible to find, which no
-  analysis covers. An argument for that assumption, or an input of Compute Challenge that
-  names the effective in-proof hash in a later version, closes this part. The premises
-  CR-SHA256 and CR-P2 (#msec("sec-premises")) behind codes H, Hq, H2 and H2q of
-  Table 13 are likewise assumed, with the generic bounds of the glossary as the only
-  stated margins.
-]
-
-*Freshness.* `Verify` accepts a method proof any number of times, and the challenge store
-of the main specification admits at most one acceptance (#msec("sec-alg-accept")).
-
-*Possession.* Item 15 of #mreq("VCQ-MTH-5") has a conditional answer. The verifier service
-draws the request's challenge at random, $h$ covers it, and the binding digest in the
-proof challenge covers $h$. If that challenge is unpredictable, binding holds (Issue 3)
-and soundness steps 1 and 3 hold (Issue 1), then whoever produced an accepted method proof
-knew, for each masked view, a valid issuer signature and its messages while producing a
-proof tied to this request. The method does not show which party received the challenge:
-a helper given $h$ or the binding digest computes the proof challenge without the
-challenge bytes. Who holds the base forms stays open as well: the producer can act with a
-holder's help, a later presenter can forward the bytes, and the method binds no holder
-key.
+`Verify` is repeatable. Under STORE, the service accepts at most once #cite("ZKSPARQL-SECURITY").
+Under Table 13 code P with an unpredictable request challenge, the proof establishes
+producer knowledge of signatures and messages during proof creation for that request
+without identifying the challenge recipient or base-form holder #cite("ZKSPARQL-SECURITY").
 
 == Security by configuration, classical and quantum <sec-zkrdf-table>
 
-Table 13 states, for each registered configuration (the row of Table 3 with each in-proof
-hash of @sec-zkrdf-config), whether each property holds against the classical and the quantum adversary of the
-main specification (#msec("sec-adversaries")). Only the rows of statement binding, of
-the dataset commitment and of knowledge of issuer signatures, which rests on binding,
-depend on the in-proof hash.
+*Table 13. `zkrdf-bbs-sha256-v1` by hash and adversary* (C classical, Q quantum)
 
-#compact[#table(
-  columns: (3fr, 0.7fr, 0.7fr, 0.7fr, 0.7fr),
-  table.header(
-    [Property], table.cell(colspan: 4)[`zkrdf-bbs-sha256-v1`, in-proof hash],
-    [], table.cell(colspan: 2)[`sha-256`], table.cell(colspan: 2)[`poseidon2-bn254`],
-    [], [Classical], [Quantum], [Classical], [Quantum],
-  ),
-  [Issuer authenticity of every filled row (S1)], [A1], [Q], [A1], [Q],
-  [`true` holds over the views: equal labels and intervals (S3)], [A2], [Q], [A2], [Q],
-  [Statement binding], [B], [Bq], [B2], [B2q],
-  [The dataset commitment fixes the masked views (S2)], [H], [Hq], [H2], [H2q],
-  [The dataset commitment fixes the hidden terms, or hides the views], [N], [N], [N], [N],
-  [Hiding of the withheld triples and the hidden terms], [Z], [Zq], [Z], [Zq],
-  [Unlinkable presentations], [L], [L], [L], [L],
-  [Knowledge of issuer signatures while a proof tied to the fresh request is produced
-    (@sec-zkrdf-binding)], [P], [Q], [P], [Q],
-)]
-
-Table 13: security properties by configuration and adversary.
-
-/ A1: Holds if BBS signatures as Issue Credential computes them are unforgeable (EUF-CMA) and the
-  issuers follow #rref("ZKRDF-29"), on steps 1 to 3 and 6 of @sec-zkrdf-soundness: the
-  signatures, the labels, the terms, and the label and view checks of `Verify` steps 5 to 8.
-  _Assumed_ (Issue 1).
-/ P: Holds on steps 1 and 3 of @sec-zkrdf-soundness, with the unforgeability and the
-  issuer premise of A1, on the conditions of the column's binding code, B or B2, and if
-  the request's challenge is unpredictable. _Assumed_ (Issues 1 and 3).
-/ A2: Holds on the conditions of A1 and on steps 4 and 5 of @sec-zkrdf-soundness, the
-  openings of the digit commitments of an accepted range proof and the substitution of
-  the hidden terms, under the $G_1$ discrete-logarithm part of DL-BLS12 and RF-SHA256 (SHA-256 inside `hash_to_scalar`), and if the verifier
-  component matches patterns as SPARQL 1.2 defines. _Assumed_ (Issue 1).
-/ Q: Does not hold. Shor's algorithm #cite("SHOR") computes discrete logarithms in the
-  groups of the curve (#msec("sec-premises")), which is _proved_. It gives an issuer's secret key from its
-  public key and opens a commitment to any value. An acceptance recorded before such a
-  computer existed keeps its meaning. A presentation verified afterwards, a stored one
-  included, establishes nothing about the issuers.
-/ H: Holds under CR-SHA256, with its classical bound. _Assumed_ (Issue 3).
-/ Hq: As H, with the quantum bound of CR-SHA256. _Assumed_ (Issue 3).
-/ B: Holds on the argument of @sec-zkrdf-binding if SHA-256 (CR-SHA256) and
-  `hash_to_scalar` are collision resistant and a cross-hash match is infeasible to find, except for the open
-  part of `policy`. _Assumed_ (Issue 3).
-/ Bq: As B with the margin of Hq. _Assumed_ (Issue 3). Under Q, acceptance establishes nothing about
-  the credentials.
-/ H2: Holds under CR-P2, for Poseidon2 over BN254 applied to byte strings as the main
-  specification defines it, with its classical bound. _Assumed_ (Issue 3).
-/ H2q: As H2, with the quantum bound of CR-P2. _Assumed_ (Issue 3).
-/ B2: As B, with Poseidon2 over BN254 in the place of SHA-256 for the binding digest and
-  the dataset commitment, and SHA-256 inside Compute Challenge and for $h$. _Assumed_
-  (Issue 3).
-/ B2q: As B2 with the margins of Hq and H2q. _Assumed_ (Issue 3). Under Q, acceptance establishes
-  nothing about the credentials.
-/ N: Does not hold: `Commit` is an unsalted digest of values that the verifier receives,
-  and its committed data leave out the hidden terms (#rref("ZKRDF-23")). _Assumed_
-  (Issue 7), with this written argument as its rationale, until the vector of Issue 7 for
-  two witnesses with equal committed data makes it _tested_.
-/ Z: Expected to hold. _Assumed_ (Issue 4). A #dfn[simulator] reproduces the distribution of a proof from the statement and the disclosures of @sec-zkrdf-learns, the ordered array `view` with its label strings and the range key objects in `ranges` order. Published simulators exist for the proof of
-  one BBS signature (#cite("TESSARO-ZHU"), Appendix B of the full version) and for the
-  prepared branch of a digit proof #cite("CDS94"), each with a challenge and draws of its
-  own, and none for the draws and the joint transcript of this method. The simulator for
-  BBS also receives a random point with its multiple by the issuer's secret key. A valid
-  signature `(A, e)` together with its message list `msgs` gives such a pair,
-  `(A, B(msgs) - A * e)`, under the public parameters (#cite("BBS-SIGNATURES"), Section
-  3.3.7), and multiplying both points by one fresh uniform nonzero scalar makes it a
-  random sample. Neither the statement nor @sec-zkrdf-learns supplies it.
-/ Zq: As Z, also for a stored method proof, since the expected hiding is statistical. The
-  literature has no result for this construction against an adversary with quantum access
-  to the hash. _Assumed_ (Issue 4).
-/ L: Does not hold: values recur across presentations (@sec-zkrdf-correlation).
-  _Assumed_ (Issue 6), with these values as the rationale.
-
-#issue(4)[
-  No simulator is written for a method proof. The published arguments behind code Z take
-  an independent, uniform mask for each hidden value. This method shares one mask among
-  the occurrences of a label and its range proofs, also where two labels hide one term,
-  draws scalars from 1 to $r - 1$, draws
-  again when a tested value is 0, and releases values of a prepared branch, which are
-  never 0, beside values that can be 0. The simulator of #cite("TESSARO-ZHU") for one
-  signature proof also takes a random point `U` with `U * SK`, for the issuer's secret key
-  `SK`. The points `a` and `b` of every accepted signature proof satisfy the same
-  relation, and the public key, an element of $G_2$, does not give such a pair. Simulation with that input is weaker than
-  simulation from the statement and the disclosures of @sec-zkrdf-learns alone. A simulator for
-  the whole method proof, with a bound on its statistical distance from a prover's output,
-  closes this issue, together with either an argument that derives the pair from the
-  declared disclosures or an account of the pair as leakage of each signature proof in
-  @sec-zkrdf-learns and in code Z.
+#compact[
+#table(columns: (2.6fr,1fr,1fr,1fr,1fr),
+  table.header([Property],[`sha-256` C],[`sha-256` Q],[`poseidon2-`#dbr`bn254` C],[`poseidon2-`#dbr`bn254` Q]),
+  [Issuer authenticity of every filled row (S1)],[A1],[Q],[A1],[Q],
+  [True over views, equal labels and intervals (S3)],[A2],[Q],[A2],[Q],
+  [Statement binding],[B],[Bq],[B2],[B2q],
+  [Commitment fixes masked views (S2)],[H],[Hq],[H2],[H2q],
+  [Commitment fixes hidden terms or hides views],[N],[N],[N],[N],
+  [Hiding withheld triples and hidden terms],[Z],[Zq],[Z],[Zq],
+  [Unlinkable presentations],[L],[L],[L],[L],
+  [Signature knowledge during proof tied to fresh request],[P],[Q],[P],[Q],
+)
 ]
+
+Soundness step numbers refer to #cite("ZKSPARQL-SECURITY").
+
+- *A1* assumes EUF-CMA, #rref("ZKRDF-29"), steps 1–3 and 6
+  (#sa("SA1")–#sa("SA3"), #sa("SA6"), #sa("SA7") bound).
+- *A2* adds steps 4–5, G1 DL-BLS12 and correct matching under the same bound.
+- *P* assumes steps 1 and 3, A1 issuer and unforgeability premises, B or B2
+  and unpredictable challenge (#sa("SA1")–#sa("SA4"), #sa("SA6")).
+- *Q* marks a proved failure. Shor proved that a quantum algorithm can compute
+  discrete logarithms #cite("SHOR").
+  Earlier recorded acceptance retains its meaning, but verification after a
+  quantum break establishes no issuer authenticity even for stored proofs #cite("ZKSPARQL-SECURITY").
+
+Suffix *q* selects quantum margins.
+
+- *H/Hq* assume CR-SHA256 and *H2/H2q* assume CR-P2 for the byte hash.
+- *B/Bq* assume H/Hq respectively plus #sa("SA3") and #sa("SA4").
+  *B2/B2q* additionally require H2/H2q respectively. SHA-256 remains for h
+  and the public prehash. Classical B and B2 also require #sa("SA6").
+- *N* fails by construction (#rref("ZKRDF-23")). *Z/Zq* assume #sa("SA5")
+  relative to @sec-zkrdf-learns. *L* fails on recurring values (@sec-zkrdf-correlation).
 
 == Resource exhaustion <sec-zkrdf-limits>
 
-A verifier component meets its bounds in this order, with the pairings last:
-
-- the key table (`Supports`, before the request is sent);
-- the bytes of the presentation, and so of the method proof (#msec("sec-alg-verify"),
-  step 2, before `Verify`);
-- the form of the method proof and the numbers of masked views, rows, hidden responses,
-  range proofs and digits, before the decoding of points and the comparison of the
-  canonical bytes (Parse);
-- the root tests, the issuer test, the range keys and the exact numbers of hidden
-  responses and digits for every view and range proof (`Verify`, steps 5 to 7);
-- the prefix bound (`Verify`, step 8, and on the holder's side Build Input Dataset before
-  a proof is computed).
-
-The prefix bound limits every intermediate result of an evaluation over the masked graph
-that joins the patterns in the order of the query text. A holder service bounds its search for a selection with
-limits of its own.
+Verifier bounds and structural checks precede pairings, and holder services
+set their own search limits #cite("ZKSPARQL-SECURITY").
 
 == Keys, parameters and agility <sec-zkrdf-keys>
 
-The policy of the stored request supplies the keys (#mreq("VCQ-STM-5")). A signature proof uses the key at the view's position, and the key table assigns that key its issuer and verification method IRI (#rref("ZKRDF-28")), from policy alone.
+Key positions select exclusively from stored-request policy (#mreq("VCQ-STM-5")).
+Omit a suite or one configuration pair from requests to withdraw it
+(#msec("sec-sec-agility")). A new curve or ciphersuite hash needs a new row and
+signatures. Either in-proof hash accepts the same credentials.
 
-A verifier can withdraw a suite and all its configurations by omitting its `suite` value from requests (#msec("sec-sec-agility")). To withdraw a single configuration it omits entries pairing that suite with the particular in-proof hash. Changing the curve or ciphersuite hash takes a new suite row and new signatures. The in-proof hash is chosen per entry, so the same credentials serve either choice. Restoring the Q-coded properties requires a quantum-resistant signature scheme supporting the proofs, an open choice for a future suite.
+The v1 and v2 profile headers prevent signature interchange, and restoring Q properties
+requires a quantum-resistant signature suite supporting these proofs #cite("ZKSPARQL-SECURITY").
 
-#issue(5)[
-  The prototype and this document use the same method IRI and parameters with different verifier behaviour (#mreq("VCQ-MTH-1")). @sec-zkrdf-status says how the differences are tracked. Before release the maintainer can bring the prototype into conformance or assign this specification `urn:sparq:vcq:method:zkrdf:v2`.
-]
-
-= Privacy Considerations <sec-zkrdf-privacy>
+= Privacy considerations <sec-zkrdf-privacy>
 
 This section is non-normative.
-
-The disclosures below apply to both in-proof hashes, with listed keys and disclosed mode. Table 13 assesses hiding and correlation against both adversaries.
 
 == What the verifier learns <sec-zkrdf-learns>
 
-Beyond the statement, a method proof discloses the ordered array `view`, every label string
-included, and the range key objects in the order of `ranges`. From them the verifier
-learns:
+With listed keys and disclosed mode, both configurations disclose Table 2 row 7
+beyond the statement.
 
-- every shown triple, and of every masked row the predicate and each shown term;
-- of every credential used, its type triple and its issuer, with the root shown or
-  hidden;
-- the number of triples of each credential and the index of every filled row, which is
-  the rank of its line among the lines of the credential;
-- each key position, and so the issuer and the verification method;
-- which placeholders have one label, and so which hidden terms are equal. Different
-  labels mean different terms only in a selection whose labels `Derive` took from one map
-  `labels` (@sec-zkrdf-dataset), and acceptance does not show that a prover used such a
-  map;
-- for each range key, that a hidden term is an integer or a date within the interval of a
-  variable. With `=`, or an interval of one value, this is the value itself.
+- The verifier sees shown triples, each masked row's predicate and visible terms,
+  and each credential's type, issuer and root visibility.
+- Row counts reveal signed lengths. Filled indices give line ranks and key
+  positions identify issuers and verification methods.
+- Matching labels reveal equality. Each range key reveals kind and interval,
+  including exact values for equality or singleton intervals.
+- Pairing tests the issuer-key relation on `(a,b)`. Honest a is freshly uniform
+  among non-identity points.
 
-Under Choose Selection, a constant of a triple pattern, a predicate and a type of a filled
-row are shown wherever they occur in a filled row, and a term that only a filter names
-can stay hidden.
+Choose Selection exposes pattern constants, filled predicates and filled type
+objects wherever they occur in filled rows. Filter-only terms can stay hidden.
+Different labels imply different hidden terms only under a single injective map,
+which acceptance alone cannot establish #cite("ZKSPARQL-SECURITY").
 
 == What stays hidden <sec-zkrdf-hiding>
 
-The aim is to hide the contents of withheld rows and the terms behind placeholders beyond the information in @sec-zkrdf-learns. In particular Layout hides the line message of each masked triple. With that message a verifier could fill in a guess, hash the completed line and test for equality. Issue 4 covers what the combined transcript might disclose.
+Hiding beyond @sec-zkrdf-learns depends on #sa("SA5"), and Layout hides each
+masked triple's line message #cite("ZKSPARQL-SECURITY").
 
 == Correlation <sec-zkrdf-correlation>
 
-In each method proof the points and responses of the proofs are computed anew. For a
-newly generated selection the labels are drawn anew as well, and so, for a view with a
-label, is the dataset commitment. Other values can
-recur when the same credential is used, and two verifiers, or one verifier at two times,
-can compare them:
+For Table 3 of the main specification (#msec("sec-presentation")) and Table 9
+inside `proof.proofValue`,
+unlinkability requires every non-result observation to be request-determined or
+fresh (#mreq("VCQ-MTH-11"), #msec("sec-priv-correlation")). Other observations
+recur and can identify credentials or holders. Classification assumes #sa("SA3")
+and fresh distributions assume #sa("SA5").
 
-- the length of the signed list, in every presentation of the credential;
-- the indices of the filled rows, where two selections fill the same rows, which this
-  mechanism adds to what the claims themselves disclose;
-- the issuer and every shown term, among them the root's IRI, which a query that names
-  it forces into view;
-- the dataset commitment, when no filled row of any view has a placeholder and the views
-  agree in rows, order, key positions and in-proof hash, withheld rows included.
+*Request-determined* values depend only on configuration and request. These
+include the true result in the presentation, the statement and the proof,
+the types, `proof.proofPurpose`, `requestDigest`,
+`proof.challenge`, `proof.domain`, `reuseMode` present exactly when requested,
+`request_digest` from request, entry and table, and compared-variable widths.
+`proof.proofMethod` and `signatureMode` are request-determined when fixed and
+recurring when alternatives exist.
 
-The method therefore offers no unlinkability across presentations of one credential, also
-with a hidden root: a credential with an unusual length or an unusual set of predicates
-can be recognised. Such a value does not by itself show that one holder made the
-presentations, since a presentation can be forwarded. An issuer
-reduces the signal by issuing credentials of one type with one length.
+*Fresh* values are drawn anew per presentation with a stated distribution.
+They include `signatures` points and
+responses, `ranges` commitments and scalars, and their proof `challenge` hash.
+The pair relation remains tied to the positioned key. Labels in `view` and
+`ranges` are fresh per new selection (#rref("ZKRDF-13")) and recur on reuse.
 
-#issue(6)[
-  #link("https://www.w3.org/TR/2025/REC-vc-data-model-2.0-20250515/#zero-knowledge-proofs")[Section 5.7]
-  of #cite("VC-DATA-MODEL-2.0") forbids authors of securing mechanisms to design them so
-  that they leak information that would enable the verifier to correlate a holder across
-  multiple presentations to different verifiers (#msec("sec-priv-correlation")). The
-  length of a signed list, the indices of its filled rows and, for views without
-  placeholders, the dataset commitment recur in presentations of one credential, so
-  verifiers can link those presentations (@sec-zkrdf-correlation). Padding every list to one length removes the first value. A permutation fixed at
-  issuance leaves the indices recurring, and hiding which positions a signature proof
-  opens leaves the length and the commitment. A profile version that addresses each of
-  these values, with a test of every recurring value of @sec-zkrdf-correlation, closes
-  this issue.
-]
+*Recurring* observations include
 
-#issue(9)[
-  #link("https://www.w3.org/TR/2025/REC-vc-data-model-2.0-20250515/#securing-mechanism-specifications")[Section 5.13]
-  of #cite("VC-DATA-MODEL-2.0") asks a securing mechanism specification for a verification
-  algorithm whose interface receives a media type and input data and whose result has at
-  least the items `verified`, `verifiedDocument` and `mediaType`. The profile of
-  @sec-zkrdf-profile defines no media type for its base form and view form and no such
-  algorithm. Both, with the steps of @sec-zkrdf-profile-steps as the basis of the
-  algorithm, close this issue.
-]
+- `view` positions, resolved issuer, verification method and key even after
+  repositioning, each `statements` length and non-null indices for repeated rows,
+- all visible terms, including query-forced root IRIs identifying credentials
+  and personal identifiers identifying holders,
+- equality patterns across rows and views for the same filled and masked
+  positions regardless of label strings,
+- `ranges` count and order, variables linked to positions and corresponding
+  digit counts for the same hidden positions and compared variables.
 
-== The holder's choices <sec-zkrdf-choices>
+`inputCommitment` equals `input_commitment`, changes with labels, repeats for
+identical unlabelled views and identifies ordered masked views under H/H2.
+Observable values determine unpadded method proof and `proof.proofValue` lengths.
+Both configurations are linkable under #mreq("VCQ-MTH-11"), and #rref("ZKRDF-37")
+removes only length differences within issuer and type #cite("ZKSPARQL-SECURITY").
 
-The holder chooses among solutions and among credentials containing the same triple in step 4 of #msec("sec-alg-create"), and the holder service derives the selected views in step 6. The filled rows expose that choice. For the release decision under #mreq("VCQ-ALG-8"), the holder service shows the holder the actual masked views and the range keys with their intervals. The holder can then see, for example, when an interval identifies a single date. The choice among eligible methods also affects exposure (#mreq("VCQ-ALG-15")).
+== The holder’s choices <sec-zkrdf-choices>
+
+At Create 4 the holder chooses a solution and sources for shared triples, visible
+through rows filled at 6. Eligible method choice affects disclosure (#mreq("VCQ-ALG-15")).
+For approval at 11 (#mreq("VCQ-ALG-8")), the holder service shows the holder the
+actual masked views and range keys with their intervals and announces one
+issuer-linked point pair per view drawn afresh at 12.
+
+*Example 2.* A credential whose root differs from `ex:s` contains `ex:s ex:p 7`
+and `ex:s ex:q 7`. ASK matches `ex:s ?p1 ?o1` through `ex:s ?p17 ?o17` with fresh
+variables, then `?x ex:p 7` and `?y ex:q 7`. Hiding `ex:s` loses the first match.
+Showing both rows gives `2^17` prefix solutions, which exceeds the prefix bound
+(Table 8 row 4).
+Choose Selection finds nothing, causing `RESULT_NOT_PROVABLE_ERROR` at Create 6.
+Showing both under #rref("ZKRDF-20") passes `Derive` and `Order` but Build raises
+`BOUND_EXCEEDED_ERROR`. Neither reaches `decide`.
 
 == Third parties <sec-zkrdf-third>
 
-`Verify` uses the keys in the stored request and performs all checks locally. An operator running the holder service for the holder sees the base forms. Filled rows can also disclose claims about other people (#msec("sec-priv-third")).
-
-#counter(heading).update(0)
-#set heading(numbering: "A.", supplement: [Appendix])
-
-= Test vectors <sec-zkrdf-vectors>
-
-This section is non-normative.
-
-#issue(7)[
-  Publication of test vectors under #mreq("VCQ-MTH-7") is open. For each configuration the
-  planned set covers every operation, and #cite("ZKSPARQL-IMPL") lists it. Two of its
-  vectors settle assurances of this document: an accepted exchange with every intermediate
-  value, which tests `EncodeResult` on its one accepted input (@sec-zkrdf-statement), and
-  two witnesses whose credentials differ in a hidden term and whose masked views, labels
-  included, are equal, with equal dataset commitments and the recomputation of $k$ from
-  the received masked views alone (code N of Table 13).
-
-  Publishing the vectors with their expected outcomes and running the tests would support the assurance _tested_ for the covered cases. Issues 1, 3 and 4 require separate arguments.
-]
-
-= Implementation status <sec-zkrdf-status>
-
-This section is non-normative. The status of the prototype, its entry points and its tests
-are reported in #cite("ZKSPARQL-IMPL").
-
-#table(
-  columns: (1.3fr, 3.6fr),
-  table.header[Entry point][Role],
-  [`crates/sparq-zkrdf`], [Issuer, prover and verifier operations, with a request form of
-    its own.],
-  [`proof-methods/answers`], [The adapter that offers the crate under the method IRI.],
-)
-
-Table 14: the two entry points of the prototype.
-
-The code does not yet meet every requirement of this draft. The sparq project records each
-place where the code differs from this draft as an implementation task, named by the
-requirement identifiers of this document.
-
-= Requirement index <sec-zkrdf-req-index>
-
-The classes are those of @sec-zkrdf-conformance, and "the issuer" is the party of
-#rref("ZKRDF-29"). ZKRDF-18, ZKRDF-26 and ZKRDF-27 belonged
-to the first draft and are retired.
-
-#table(
-  columns: (0.8fr, 3.4fr, 0.7fr, 1.3fr),
-  table.header[Identifier][Subject][Binds][Section],
-  [ZKRDF-1], [Permitted prover outputs and failures], [P], [@sec-zkrdf-conformance],
-  [ZKRDF-2], [Verifier outputs and failures], [V],
-    [@sec-zkrdf-conformance],
-  [ZKRDF-3], [Issuer component output and failure], [I],
-    [@sec-zkrdf-conformance],
-  [ZKRDF-4], [Query fragment and interval computation], [V], [@sec-zkrdf-queries],
-  [ZKRDF-5], [Result kind for disclosed mode], [V], [@sec-zkrdf-intervals],
-  [ZKRDF-6], [Counted solutions and label preservation], [V], [@sec-zkrdf-intervals],
-  [ZKRDF-7], [Issuer public key and Multikey encoding], [I, P, V], [@sec-zkrdf-suites],
-  [ZKRDF-8], [Key table selection and order], [P, V], [@sec-zkrdf-suites],
-  [ZKRDF-9], [Empty verification key], [E], [@sec-zkrdf-entry],
-  [ZKRDF-10], [Parameter object and hash default], [E], [@sec-zkrdf-entry],
-  [ZKRDF-11], [Request limits], [P, V], [@sec-zkrdf-entry],
-  [ZKRDF-12], [Canonical method proof bytes], [MP, V], [@sec-zkrdf-proof],
-  [ZKRDF-13], [Label syntax and random assignment], [MP, P], [@sec-zkrdf-proof],
-  [ZKRDF-14], [Random scalar draws], [P], [@sec-zkrdf-notation],
-  [ZKRDF-15], [Graph admitted for issuance], [I], [@sec-zkrdf-profile],
-  [ZKRDF-16], [BBS parameters and validity equation], [I, P, V], [@sec-zkrdf-bbs],
-  [ZKRDF-17], [Reading the base and view forms], [I, P], [@sec-zkrdf-profile-steps],
-  [ZKRDF-19], [Order of views and signature proofs], [P], [@sec-zkrdf-dataset],
-  [ZKRDF-20], [Permitted selections], [P], [@sec-zkrdf-dataset],
-  [ZKRDF-21], [Well-formedness of returned masked views], [P], [@sec-zkrdf-dataset],
-  [ZKRDF-22], [Recommended selection], [P], [@sec-zkrdf-dataset],
-  [ZKRDF-23], [Dataset commitment], [P, V], [@sec-zkrdf-commit],
-  [ZKRDF-24], [Source of binding digest inputs], [P, V], [@sec-zkrdf-statement],
-  [ZKRDF-25], [Common proof challenge], [MP, P, V], [@sec-zkrdf-challenge],
-  [ZKRDF-28], [Key table size, validity and distinctness], [V], [@sec-zkrdf-suites],
-  [ZKRDF-29], [Lists signed under the profile], [The issuer],
-    [@sec-zkrdf-profile],
-  [ZKRDF-30], [Refusal of unregistered suites], [V], [@sec-zkrdf-config],
-  [ZKRDF-31], [Refusal in the absence of a counted solution], [P], [@sec-zkrdf-intervals],
-  [ZKRDF-32], [One view at most per issuer], [P, V], [@sec-zkrdf-dataset],
-  [ZKRDF-33], [Effective hash for the two digests], [P, V], [@sec-zkrdf-config],
-)
-
-Table 15: the requirements of this specification.
-
-= Revision history <sec-zkrdf-revisions>
-
-This section is non-normative.
-
-*14 December 2026.* First version as a proof method specification for #cite("ZKSPARQL-ANSWERS"). The method previously appeared as a row in an informative implementation companion.
+Verification is local, while the holder-service operator sees base forms and
+filled rows may reveal claims about others #cite("ZKSPARQL-SECURITY").
 
 #set heading(numbering: none)
+
+= Appendix A. Test vectors <sec-zkrdf-vectors>
+
+This section is non-normative.
+
+#cite("ZKSPARQL-IMPL") plans “Per configuration, every operation” by requirement
+(#mreq("VCQ-MTH-7")). The vocabulary's
+#link("https://w3id.org/sparq/vcq/vectors/index.json")[vector index] tracks status.
+
++ An accepted exchange with intermediates exercises the sole `EncodeResult` success.
++ Two witnesses differing in a hidden term with identical masked views and labels
+  give equal k, recomputed solely from received views (N).
+
+No assurance rests on vectors.
+
+= Appendix B. Implementation status <sec-zkrdf-status>
+
+This section is non-normative.
+
+Only the predecessor has a prototype. #cite("ZKSPARQL-IMPL") records status,
+entry points and tests and tracks each difference from this specification as
+a task under its requirement identifier.
+
+*Table 14. Prototype entry points*
+
+#compact[
+#table(columns: (auto,1fr),
+  table.header([Entry point],[Role]),
+  [`crates/sparq-zkrdf`],[Issuer, prover and verifier operations with custom request format],
+  [`proof-methods/answers`],[Adapter offering the crate as `urn:sparq:vcq:method:zkrdf:v1`],
+)
+]
+
+= Appendix C. Requirement index <sec-zkrdf-req-index>
+
+*Table 15. Normative product assignments* (@sec-zkrdf-conformance)
+
+#compact[
+#table(columns: (auto,1fr,auto,auto),
+  table.header([Identifier],[Subject],[Binds],[Section]),
+  [#rref("ZKRDF-1")],[Permitted prover outputs and failures],[P],[@sec-zkrdf-conformance],
+  [#rref("ZKRDF-2")],[Verifier outputs and failures],[V],[@sec-zkrdf-conformance],
+  [#rref("ZKRDF-3")],[Issuer component output and failure],[I],[@sec-zkrdf-conformance],
+  [#rref("ZKRDF-4")],[Query fragment and interval computation],[V],[@sec-zkrdf-queries],
+  [#rref("ZKRDF-5")],[Result kind for disclosed mode],[V],[@sec-zkrdf-intervals],
+  [#rref("ZKRDF-6")],[Counted solutions and label preservation],[V],[@sec-zkrdf-intervals],
+  [#rref("ZKRDF-7")],[Issuer public key and Multikey encoding],[I, P, V],[@sec-zkrdf-suites],
+  [#rref("ZKRDF-8")],[Key table selection and order],[P, V],[@sec-zkrdf-suites],
+  [#rref("ZKRDF-9")],[Empty verification key],[E],[@sec-zkrdf-entry],
+  [#rref("ZKRDF-10")],[Parameter object and hash default],[E],[@sec-zkrdf-entry],
+  [#rref("ZKRDF-11")],[Request limits],[P, V],[@sec-zkrdf-entry],
+  [#rref("ZKRDF-12")],[Canonical method proof bytes],[MP, V],[@sec-zkrdf-proof],
+  [#rref("ZKRDF-13")],[Label syntax and random assignment],[MP, P],[@sec-zkrdf-proof],
+  [#rref("ZKRDF-14")],[Random scalar draws],[P],[@sec-zkrdf-notation],
+  [#rref("ZKRDF-15")],[Graph admitted for issuance],[I],[@sec-zkrdf-profile],
+  [#rref("ZKRDF-16")],[BBS parameters and validity equation],[I, P, V],[@sec-zkrdf-bbs],
+  [#rref("ZKRDF-17")],[Reading the base and view forms],[I, P],[@sec-zkrdf-profile-steps],
+  [#rref("ZKRDF-19")],[Order of views and signature proofs],[P],[@sec-zkrdf-dataset],
+  [#rref("ZKRDF-20")],[Permitted selections],[P],[@sec-zkrdf-dataset],
+  [#rref("ZKRDF-21")],[Well-formedness of returned masked views],[P],[@sec-zkrdf-dataset],
+  [#rref("ZKRDF-22")],[Recommended selection],[P],[@sec-zkrdf-dataset],
+  [#rref("ZKRDF-23")],[Dataset commitment],[P, V],[@sec-zkrdf-commit],
+  [#rref("ZKRDF-24")],[Source of binding digest inputs],[P, V],[@sec-zkrdf-statement],
+  [#rref("ZKRDF-25")],[Common proof challenge],[MP, P, V],[@sec-zkrdf-challenge],
+  [#rref("ZKRDF-28")],[Key table size, validity and distinctness],[V],[@sec-zkrdf-suites],
+  [#rref("ZKRDF-29")],[Lists signed under the profile],[The issuer],[@sec-zkrdf-profile],
+  [#rref("ZKRDF-30")],[Refusal of unregistered suites],[V],[@sec-zkrdf-config],
+  [#rref("ZKRDF-31")],[Refusal without a counted solution],[P],[@sec-zkrdf-intervals],
+  [#rref("ZKRDF-32")],[At most one view per issuer],[P, V],[@sec-zkrdf-dataset],
+  [#rref("ZKRDF-33")],[Effective hash for the two digests],[P, V],[@sec-zkrdf-config],
+  [#rref("ZKRDF-34")],[One map across views and prefix bound in Choose Selection],[P],[@sec-zkrdf-dataset],
+  [#rref("ZKRDF-35")],[Providing and using Verify Credential],[P],[@sec-zkrdf-profile-steps],
+  [#rref("ZKRDF-36")],[Expanded forms of issuer and verification method IRIs],[P, V],[@sec-zkrdf-suites],
+  [#rref("ZKRDF-37")],[One length per credential type],[The issuer],[@sec-zkrdf-profile],
+  [ZKRDF-18],[Retired. First-draft requirement absent from the current model.],[—],[—],
+  [ZKRDF-26],[Retired. First-draft requirement absent from the current model.],[—],[—],
+  [ZKRDF-27],[Retired. First-draft requirement absent from the current model.],[—],[—],
+)
+]
+
+= Appendix D. Revision history <sec-zkrdf-revisions>
+
+This section is non-normative.
+
+*14 December 2026.* The informative companion entry became a standalone proof
+method specification.
+
+*16 December 2026.* Decisions covered #enc("ENC-9"), v2 identifiers,
+#sa("SA1")–#sa("SA7") and bounds, #rref("ZKRDF-32"), #rref("ZKRDF-34") and
+completeness, #rref("ZKRDF-36") and policy, point-pair disclosure, correlation
+and #rref("ZKRDF-37"), #rref("ZKRDF-35") and planning errors, vectors and N,
+the indexed member, #mreq("VCQ-ANS-7"), R1/R2, #mprem("STORE"), ordering,
+mixed profile spellings, quantum binding and simulation, normative
+#cite("VC-DATA-MODEL-2.0"), Columns and presentation values.
+
+#show heading: it => {
+  if it.has("label") { it }
+  else if it.body == [References] { [#it <sec-zkrdf-refs>] }
+  else if it.body == [Normative references] { [#it <sec-zkrdf-refs-normative>] }
+  else if it.body == [Informative references] { [#it <sec-zkrdf-refs-informative>] }
+  else { it }
+}
 
 = References <sec-zkrdf-refs>
 
@@ -1810,6 +1575,9 @@ This section is non-normative.
   ("SPARQL12-QUERY", [Hartig, O.; Seaborne, A.; Taelman, R.; Williams, G.; Pellissier Tanon, T.
     (eds). #emph[SPARQL 1.2 Query Language]. W3C Working Draft, 8 October 2026.
     https://www.w3.org/TR/2026/WD-sparql12-query-20261008/.]),
+  ("VC-DATA-MODEL-2.0", [Sporny, M.; Thibodeau Jr, T.; Herman, I.; Cohen, G.; Jones, M. B.
+    (eds). #emph[Verifiable Credentials Data Model v2.0]. W3C Recommendation, 15 May 2025.
+    https://www.w3.org/TR/2025/REC-vc-data-model-2.0-20250515/.]),
   ("XMLSCHEMA11-2", [Peterson, D.; Gao, S.; Malhotra, A.; Sperberg-McQueen, C. M.;
     Thompson, H. S. (eds). #emph[W3C XML Schema Definition Language (XSD) 1.1 Part 2:
     Datatypes]. W3C Recommendation, 5 April 2012.
@@ -1817,6 +1585,9 @@ This section is non-normative.
   ("ZK-MERKLE-CRYPTOSUITE", [The sparq project. #emph[Merkle-Root Cryptosuites for RDF
     Verifiable Credentials]. Unofficial Proposal Draft, 2026. Published on this site as
     `zk-merkle-cryptosuite`.]),
+  ("ZK-TERM-ENCODINGS", [The sparq project. #emph[RDF Term Encodings and Primitive Profiles
+    for Zero-Knowledge Proofs]. Unofficial Proposal Draft, 16 December 2026. Published on
+    this site as `zk-term-encodings`.]),
   ("ZKSPARQL-ANSWERS", [The sparq project. #emph[SPARQL Query Answers over Verifiable
     Credentials]. Unofficial Proposal Draft, 14 December 2026. Published on this site as
     `zksparql-answers`.]),
@@ -1825,24 +1596,21 @@ This section is non-normative.
 == Informative references <sec-zkrdf-refs-informative>
 
 #references((
-  ("CDS94", [Cramer, R.; Damgård, I.; Schoenmakers, B. #emph[Proofs of partial knowledge and
-    simplified design of witness hiding protocols]. CRYPTO 1994, LNCS 839, Springer.
-    https://doi.org/10.1007/3-540-48658-5_19.]),
+  ("ZKSPARQL-SECURITY", [The sparq project. #emph[Security Analysis of the ZK-SPARQL
+    Specifications]. Informative. Published on this site as `zksparql-security`,
+    #link("../zksparql-security/").]),
   ("SHOR", [Shor, P. W. #emph[Polynomial-Time Algorithms for Prime Factorization and
     Discrete Logarithms on a Quantum Computer]. SIAM Journal on Computing 26(5), 1997.
     https://doi.org/10.1137/S0097539795293172.]),
-  ("TESSARO-ZHU", [Tessaro, S.; Zhu, C. #emph[Revisiting BBS signatures]. EUROCRYPT 2023,
-    LNCS 14008, Springer. https://doi.org/10.1007/978-3-031-30589-4_24. Full version:
-    Cryptology ePrint Archive, Paper 2023/275. https://eprint.iacr.org/2023/275.]),
-  ("VC-DATA-MODEL-2.0", [Sporny, M.; Thibodeau Jr, T.; Herman, I.; Cohen, G.; Jones, M. B.
-    (eds). #emph[Verifiable Credentials Data Model v2.0]. W3C Recommendation, 15 May 2025.
-    https://www.w3.org/TR/2025/REC-vc-data-model-2.0-20250515/.]),
   ("VC-DI-BBS", [Bernstein, G.; Sporny, M. (eds). #emph[Data Integrity BBS Cryptosuites
     v1.0]. W3C Candidate Recommendation Draft, 10 September 2026.
     https://www.w3.org/TR/2026/CRD-vc-di-bbs-20260910/.]),
   ("VC-DI-ECDSA", [Sporny, M.; Longley, D.; Bernstein, G. (eds). #emph[Data Integrity ECDSA
     Cryptosuites v1.0]. W3C Recommendation, 15 May 2025.
     https://www.w3.org/TR/2025/REC-vc-di-ecdsa-20250515/.]),
+  ("ZK-COLUMNAR-CREDENTIALS", [The sparq project. #link("../zk-columnar-credentials/")[#emph[Columnar
+    Credentials for Zero-Knowledge Proofs over RDF]]. Unofficial Proposal Draft, 16 December 2026.
+    Published on this site as `zk-columnar-credentials`.]),
   ("ZKRDF", [Braun, C. H.-J.; Wright, J.; Käfer, T. #emph[Proving Soundness of SPARQL Query
     Results Using Selective Disclosure of RDF Datasets and Zero-Knowledge Proofs]. ESWC 2026,
     LNCS 16549, pp. 297–318, Springer, 2026. https://doi.org/10.1007/978-3-032-25156-5_16.]),

@@ -1,8 +1,3 @@
-// Disclosure proof methods for SPARQL query answers over verifiable credentials: the proof
-// methods full-disclosure:v1 and selective-disclosure:v1 of the main specification
-// (zksparql-answers). The method proof carries credentials, or credentials derived from them,
-// and the verifier checks each issuer proof, builds the dataset and evaluates the query.
-
 #import "_lib/spec.typ": spec-head, sotd, intro-section, references, dfn, note, cite, heading-anchor
 
 #set document(title: "Disclosure Proof Methods for SPARQL Query Answers")
@@ -13,7 +8,6 @@
 #show table: set par(justify: false)
 #set table(align: left)
 
-// A stable requirement identifier, rendered at the normative statement that carries it.
 #let rid(id) = context {
   let label-text = "[" + id + "]"
   if target() == "html" {
@@ -23,15 +17,12 @@
   }
 }
 
-// A reference to a requirement identifier of this specification.
 #let rref(id) = context {
   if target() == "html" {
     html.elem("a", attrs: (class: "req-ref", href: "#req-" + lower(id)))[#id]
   } else { text(id) }
 }
 
-// A section of the main specification, cited by its stable label, and a requirement of the
-// main specification, cited by its identifier. All method specifications share this form.
 #let msec(name) = context {
   if target() == "html" {
     html.elem("a", attrs: (class: "main-ref", href: "../zksparql-answers/#" + name))[#raw(name)]
@@ -42,37 +33,23 @@
     html.elem("a", attrs: (class: "main-ref", href: "../zksparql-answers/#req-" + lower(id)))[#id]
   } else { text(id) }
 }
-// A requirement of the Merkle cryptosuite specification: a link in HTML, the identifier
-// with the citation in PDF.
 #let mrk(id) = context {
   if target() == "html" {
     html.elem("a", attrs: (class: "main-ref", href: "../zk-merkle-cryptosuite/#req-" + lower(id)))[#id]
   } else [#id #cite("ZK-MERKLE-CRYPTOSUITE")]
 }
+#let enc(id) = context {
+  if target() == "html" {
+    html.elem("a", attrs: (class: "main-ref", href: "../zk-term-encodings/#req-" + lower(id)))[#id]
+  } else [#id #cite("ZK-TERM-ENCODINGS")]
+}
 
-// A row number of the declaration table, with a stable anchor.
 #let decl(n) = context {
   if target() == "html" {
     html.elem("span", attrs: (id: "decl-" + n))[#n]
   } else { text(n) }
 }
 
-// An open issue (W3C style), in the form of the main specification. Local fallback with the
-// look of `note`, until `_lib/spec.typ` provides `issue`.
-#let issue(n, body) = context {
-  if target() == "html" {
-    html.elem("aside", attrs: (class: "note issue", id: "issue-" + str(n)))[
-      #html.elem("span", attrs: (class: "note-title"))[Issue #n]
-      #body
-    ]
-  } else {
-    block(width: 100%, inset: 8pt, radius: 3pt, stroke: (left: 3pt + rgb("#c80")), fill: rgb("#fff8ec"))[
-      #strong[Issue #n.] #body
-    ]
-  }
-}
-
-// Smaller type for the two wide tables in the PDF.
 #let compact(body) = context {
   if target() == "html" { body } else { text(size: 8.5pt, body) }
 }
@@ -80,1401 +57,706 @@
 #spec-head()
 
 #intro-section("abstract", "Abstract")[
-  This specification defines two proof methods for the answer presentations of
-  #cite("ZKSPARQL-ANSWERS"). In both, the method proof carries the holder's credentials, whole or as
-  secured views, and the verifier checks each issuer proof, builds the dataset and evaluates
-  the query itself.
-  `urn:sparq:vcq:method:full-disclosure:v1` carries whole credentials secured with
-  `eddsa-rdfc-2022` or `ecdsa-rdfc-2019` and establishes an exact answer to an ASK or SELECT
-  query, also over a dataset that the verifier and the holder agreed beforehand.
-  `urn:sparq:vcq:method:selective-disclosure:v1` carries credentials derived under
-  `ecdsa-sd-2023` or `bbs-2023`. Each shows the statements that the issuer made mandatory
-  and those selected at derivation, and the method establishes that an ASK query over
-  positive patterns is true. Both methods answer requests that list the issuers' keys, in
-  the disclosed signature mode. Each configuration pairs a cryptosuite with a hash
-  function, and a table states which security properties hold for each configuration
-  against a classical and against a quantum adversary.
+  This section is non-normative.
+
+  Both methods answer #cite("ZKSPARQL-ANSWERS") requests with listed issuer keys in `disclosed` mode.
+  Full disclosure proves exact ASK or SELECT answers over whole credentials, including datasets the holder and verifier agreed on beforehand.
+  Selective disclosure establishes `true` for positive ASK queries over mandatory and selected statements.
+  Classical and quantum assurances depend on the cryptosuite and hash.
 ]
 
 #sotd()
+This section is non-normative.
 
-#cite("ZKSPARQL-ANSWERS") is called the main specification below. The two methods are
-implemented in the sparq repository, in `proof-methods/answers`, as a research prototype
-without an external audit (@sec-disc-status).
+#cite("ZKSPARQL-ANSWERS") is the main specification. Both methods have an unaudited research prototype in sparq’s `proof-methods/answers` (@sec-disc-status, #cite("ZKSPARQL-IMPL")).
 
 = Introduction <sec-disc-intro>
 
 == Overview <sec-disc-overview>
-
 This section is non-normative.
 
-A #dfn[disclosure proof method] proves an answer (#msec("sec-statement")) by handing the
-verifier the credentials: `Verify` checks each issuer proof, builds the input dataset and
-evaluates the query.
-
-*Full disclosure* (FD), short for `urn:sparq:vcq:method:full-disclosure:v1`, carries each
-credential whole, so its result is an exact answer over the selected credentials, including
-about data absent from them.
-
-*Selective disclosure* (SD), short for `urn:sparq:vcq:method:selective-disclosure:v1`, carries
-views. Under `ecdsa-sd-2023` #cite("VC-DI-ECDSA") and `bbs-2023` #cite("VC-DI-BBS") an
-issuer signs the N-Quads of a credential so that a view can show some of them: those that
-the issuer requires in every presentation and those selected at derivation. For the
-queries of its column of Table 3, `true` over the views is `true` over every dataset that
-contains them (#msec("sec-answers")), which @sec-disc-sec-soundness relates to the whole
-credentials.
+A #dfn[disclosure proof method] gives `Verify` whole credentials for full disclosure (FD) or secured views for selective disclosure (SD). `Verify` checks each issuer proof, builds the dataset and evaluates the query (@sec-disc-verify, #msec("sec-statement")). FD can establish the absence of matches in the selected credentials.
 
 == Terminology <sec-disc-terminology>
 
-This document uses the terms and prefixes of #msec("sec-terminology"), the credential graphs
-of #msec("sec-conversion") and the canonical results of #msec("sec-canonical-result"),
-including the symbols $h$ and $k$. A #dfn[JSON pointer] identifies a value in a JSON
-document as specified in #cite("RFC6901"). The entry is the proof method entry
-(#msec("sec-entries")) of the request for the method.
+Both methods use the main specification’s prefixes and terms (#msec("sec-terminology")), credential graphs (#msec("sec-conversion")) and canonical results (#msec("sec-canonical-result")).
+The request’s proof method #dfn[entry] (#msec("sec-entries")) identifies the method by its IRI in @tab-declaration. The symbol `h` denotes the request digest and `k` denotes the dataset commitment. A #dfn[JSON pointer] locates a JSON value #cite("RFC6901").
 
-A #dfn[suite row] is a row of Table 2. It gives the method IRI, issuance profile,
-cryptosuite identifier and issuer key type. A #dfn[configuration] is a pair of a suite row
-and an effective in-proof hash (@sec-disc-hash). The entry selects the row and the hash
-separately, so the four suite rows give eight configurations.
+A #dfn[suite row] specifies the method IRI, issuance profile, cryptosuite identifier, issuer key type and method inputs (@tab-suites).
+A #dfn[configuration] (`cfg`) pairs the row selected by `entry.parameters.suite` with an independently chosen effective hash (@sec-disc-hash). Four rows and two hashes yield eight configurations. Each entry uses one configuration for all credentials.
 
-A #dfn[disclosed credential] is a whole credential or a secured view carried in the method
-proof, including its `proof`.
+A #dfn[disclosed credential] is a whole credential or secured view carried in the method proof with its `proof`.
 
-The #dfn[canonical document] is the UTF-8 encoding of the canonical N-Quads of the credential
-graph. Its #dfn[canonical labels] are the blank node labels assigned by RDFC-1.0
-#cite("RDF-CANON"). The #dfn[canonical proof configuration] is the same encoding for the
-proof options that the cryptosuite canonicalizes.
+#table(columns:(1fr,1fr,1.2fr),
+  [Form],[Source],[SHA-256 digest],
+  [#dfn[Canonical document]],[Credential graph],[#dfn[Document hash] (`documentHash`)],
+  [#dfn[Canonical proof configuration]],[Proof options canonicalized by the suite],[#dfn[Proof-configuration hash] (`proofConfigurationHash`)],
+)
 
-The #dfn[document hash] and the #dfn[proof-configuration hash] are the SHA-256 digests of
-the canonical document and the canonical proof configuration, respectively. Full
-disclosure admits a credential only if its issuer record's `signedMessage` is its
-proof-configuration hash followed by its document hash (#rref("DISC-17")).
+Both forms are canonical N-Quads in UTF-8 with RDFC-1.0 blank node labels (#dfn[canonical labels], #cite("RDF-CANON")).
+The #dfn[view hash] (`viewHash`) is the effective hash of a view’s canonical document.
 
-The #dfn[view hash] is the digest of a view's canonical document under the entry's effective
-in-proof hash.
+In SD a #dfn[base proof] secures a whole credential. Its mandatory pointers select the #dfn[mandatory N-Quads] that every view contains.
+Add Derived Proof (@sec-disc-derive) combines them with N-Quads selected by the holder service’s JSON pointers to form a #dfn[derived credential]. Its #dfn[derived proof] shows that the issuer authenticated the disclosed N-Quads.
+The base proof gives the holder a secret #dfn[label key]. The suite uses this hash-based message authentication code (HMAC) key to label blank nodes in views.
+Where defined, a #dfn[base-proof identity] is a value the verifier can compare across all derivations to recognize a common base proof.
 
-In selective disclosure a #dfn[base proof] secures the whole credential. Its mandatory
-pointers select the #dfn[mandatory N-Quads] that appear in every view. Add Derived Proof
-takes the credential, its base proof and a list of JSON pointers that the holder service
-chooses. It produces a #dfn[derived credential] showing the mandatory and selected N-Quads,
-with a #dfn[derived proof] that lets the verifier check that the issuer authenticated them.
-The #dfn[label key] is the secret key of a hash-based message authentication code (HMAC)
-with which the cryptosuite assigns blank node labels in views. The base proof carries it to the holder.
+For `ecdsa-sd-2023`, the issuer generates a P-256 #dfn[proof-scoped key pair] per base proof #cite("FIPS186-5") #cite("VC-DI-ECDSA"). The private key signs each non-mandatory N-Quad. The #dfn[proof-scoped public key] appears in the base proof and every derived proof. The issuer’s #dfn[base signature] authenticates the proof configuration, that public key and the mandatory N-Quads (#rref("DISC-21")).
 
-For `ecdsa-sd-2023`, the issuer generates a P-256 #dfn[proof-scoped key pair] per base
-proof. Its private key signs each non-mandatory N-Quad. Its #dfn[proof-scoped public key]
-appears in the base proof and every derived proof. The issuer's #dfn[base signature] authenticates that public key,
-the proof configuration and the mandatory N-Quads #cite("VC-DI-ECDSA").
+For `bbs-2023`, the issuer signs a sequence of messages, one per non-mandatory N-Quad, together with the #dfn[BBS header] (`bbsHeader`). The header concatenates the hash of the canonical proof configuration and the hash of the mandatory N-Quads.
+Signature points belong to group G1 and public keys to group G2. The two groups have the same prime order.
+Before proving, the generator maps messages to #dfn[message scalars], one integer modulo that order per message (#cite("CFRG-BBS") §3.5.3).
+The #dfn[BBS proof] (`bbsProof`) shows knowledge of the signature and scalars while revealing selected messages.
 
-For `bbs-2023`, the issuer signs a sequence of messages, one per non-mandatory N-Quad,
-together with a #dfn[BBS header]
-(`bbsHeader`), the hash of the canonical proof configuration followed by the hash of the
-mandatory N-Quads. G1 holds signature points and G2 public keys, groups of equal prime
-order. Before it generates a proof, #cite("CFRG-BBS") (Section 3.5.3) maps
-the messages to #dfn[message scalars], one integer modulo the group order per message.
-A #dfn[BBS proof] shows knowledge of the signature and the message
-scalars while revealing selected messages. The #dfn[presentation header]
-(`presentationHeader`) is a byte string bound into this proof at derivation.
-The #dfn[proof value header] is the first three bytes of the decoded `proofValue`,
-`d9 5d 02` in a baseline base proof and `d9 5d 03` in a baseline derived proof
-(#cite("VC-DI-BBS"), Tables 2 and 4).
+Derivation binds the BBS proof to the bytes of the #dfn[presentation header] (`presentationHeader`). The #dfn[proof value header] consists of the first three bytes of the decoded `proofValue`. For the baseline feature option, these bytes are `d9 5d 02` for a base proof and `d9 5d 03` for a derived proof (#cite("VC-DI-BBS") Tables 2 and 4).
 
-Where the suite row defines one, a #dfn[base-proof identity] lets the verifier
-recognize a common base proof by comparing a value carried through every derivation.
+The FD #dfn[key table] contains all keys of the type specified by `cfg` from trust requirements that name its profile. It lists one tuple (issuer, verification method IRI, public key) per verification method IRI (#mreq("VCQ-AUT-6")). The tuples sort by the UTF-8 bytes of that IRI in ascending order.
 
-To form the #dfn[key table] for full disclosure, take the trust requirements naming the
-configuration's profile and select their keys of its key type. Include one entry per
-verification method IRI, with its issuer and public key (#mreq("VCQ-AUT-6")). Sort the
-entries by the UTF-8 bytes of that IRI in ascending order.
-
-A #dfn[disclosure frame] is the JSON object carrying the request digest, disclosed
-credentials and salt in the method proof (@sec-disc-proof).
-
-In byte constructions, `a ‖ b` concatenates byte strings. `u32le(n)` encodes
-an unsigned integer in four bytes, least significant byte first. Quoted strings stand for the
-ASCII bytes between the quotes and `0x00` for one zero byte. Byte strings compare at the
-first differing byte as unsigned values. A proper prefix precedes its extensions.
+In byte layouts, `a ‖ b` concatenates byte strings. The function `u32le(n)` encodes an unsigned integer in four bytes, least significant first. Quoted strings denote the enclosed ASCII bytes. The value `0x00` denotes one zero byte. Byte strings sort by their first differing byte, compared as an unsigned integer. A proper prefix sorts first.
 
 == Conformance <sec-disc-conformance>
 
-The Abstract, the Status of This Document, sections marked non-normative, examples, notes
-and issues are non-normative. All other material is normative. The key word #strong[MUST]
-in this document is to be interpreted as described in BCP 14 #cite("RFC2119")
-#cite("RFC8174") when, and only when, it appears in all capitals, as shown here.
+All material is normative except the abstract, document status, sections marked non-normative, examples, notes and explicitly informative cells.
+Only the uppercase keyword MUST carries the force defined in BCP 14 #cite("RFC2119") #cite("RFC8174").
+Each requirement starts with `[DISC-<n>]`. Each MUST governs its paragraph and the rules and data it incorporates.
+Conformance for a method IRI and configuration requires both the condition below and all requirements in @tab-index for the applicable class (#mreq("VCQ-MTH-9")).
 
-Conformance is relative to a method IRI and a configuration, which includes the effective
-in-proof hash (#mreq("VCQ-MTH-9")). A requirement begins with its identifier `DISC-<n>` in brackets.
-@sec-disc-req-index assigns each requirement to one or more of the following classes.
-A product conforms when it meets all requirements for its class.
+#table(columns:(auto,1fr),
+  [Class],[Condition for conformance],
+  [#dfn[Conforming entry] (E)],[The entry meets #rref("DISC-8") and #rref("DISC-9").],
+  [#dfn[Conforming method proof] (MP)],[The bytes satisfy #rref("DISC-11") and `Verify` returns `ok` for those bytes with the given request, entry and statement.],
+  [Prover (P)],[The main specification’s prover implements every method operation.],
+  [Verifier component (V)],[The main specification’s verifier component implements `Verify` and every operation it calls.],
+)
 
-- *E.* A #dfn[conforming entry] is a proof method entry meeting #rref("DISC-8") and
-  #rref("DISC-9").
-- *MP.* A #dfn[conforming method proof] for a request, entry and statement is a byte
-  sequence meeting #rref("DISC-11") for which `Verify` returns `ok` on those inputs.
-- *P.* A prover (#msec("sec-terminology")) that also implements every other
-  operation of @sec-disc-algorithms for the method.
-- *V.* A verifier component (#msec("sec-terminology")) that also implements the
-  operations that `Verify` calls.
+#rid("DISC-1") For every input to each operation, P MUST return a permitted output or, if the algorithm fails, signal the specified failure or raise the specified error.
 
-#rid("DISC-1") For every input of each operation, a prover #strong[MUST] return an output
-the specified algorithm permits or, where the algorithm fails, signal the specified
-failure or raise the specified error.
+#rid("DISC-2") For every input that step 13 of Verify Answer Presentation (#msec("sec-alg-verify")) can supply, V MUST return `ok` exactly when the `Verify` algorithm (@sec-disc-verify) returns `ok`.
 
-#rid("DISC-2") For every input that step 13 of Verify Answer Presentation
-(#msec("sec-alg-verify")) can supply, a verifier component #strong[MUST] return `ok`
-exactly when `Verify` returns `ok`.
-
-= Data Model <sec-disc-data-model>
+= Data model <sec-disc-data-model>
 
 == Declaration <sec-disc-declaration>
 
-Items 1 to 17 of #mreq("VCQ-MTH-5") are, in order, rows 1 and 2, 3, 4, 5, 6, 7, 8a and 14,
-8b, 8c and 8d, 9 and 8e, 10, 11, 12, 13, 15, 17 and 18 of Table 1.
+#mreq("VCQ-MTH-5") items 1–17 map in order to @tab-declaration rows
+(1,2), 3, 4, 5, 6, 7, (8a,14), 8b, (8c,8d), (9,8e), 10, 11, 12, 13, 15, 17 and 18.
 
-#table(
-  columns: (0.45fr, 1.3fr, 2fr, 2fr),
-  table.header[\#][Item][Full disclosure][Selective disclosure],
-  [#decl("1")], [IRI], [`urn:sparq:vcq:method:full-disclosure:v1`],
-    [`urn:sparq:vcq:method:selective-disclosure:v1`],
-  [#decl("2")], [Kind of proof], [The whole credentials and a salt, from which `Verify`
-    recomputes the statement], [The derived credentials and a salt],
-  [#decl("3")], [Who can verify], table.cell(colspan: 2)[Anyone who has the stored request,
-    the statement, the method proof and the fixed copies of the contexts],
-  [#decl("4")], [Queries], table.cell(colspan: 2)[Table 3, SPARQL 1.2. Refused cases of
-    #mreq("VCQ-ANS-6"): none for full disclosure, two for selective disclosure
-    (@sec-disc-queries)],
-  [#decl("5")], [Result kind], [Exact answer, in disclosed mode], [Contained result, in
-    disclosed mode: `true` for an ASK query],
-  [#decl("6")], [What the verifier has to trust], table.cell(colspan: 2)[@sec-disc-sec-trust
-    and Table 7],
-  [#decl("7")], [What the verifier learns], [The whole credentials and the salt], [The views, the
-    derived proofs and the salt (@sec-disc-priv-learns)],
-  [#decl("8a")], [Compatibility], table.cell(colspan: 2)[Table 4 (@sec-disc-suites). The
-    conversion loads contexts through the context loader (#msec("sec-issuance-model")).
-    This version declares no copy beyond the protocol contexts of #mreq("VCQ-DOC-3"), so
-    Obtain Credential Graph refuses a credential that names another context anywhere.
-    Further copies are part of Issue 4.],
-  [#decl("8b")], [Dataset], [Whole credentials, in ascending order of document hash], [Views,
-    in ascending order of view hash, at most one per base proof (@sec-disc-order,
-    @sec-disc-names)],
-  [#decl("8c")], [Issuer policy and modes], table.cell(colspan: 2)[Listed keys, disclosed
-    mode. `Supports` fails for every other form of issuer policy.],
-  [#decl("8d")], [Credential checks], table.cell(colspan: 2)[`Supports` fails for a request
-    with a credential check (@sec-disc-suites).],
-  [#decl("8e")], [Request limits], table.cell(colspan: 2)[Table 6, fixed by the method
-    version (@sec-disc-entry)],
-  [#decl("9")], [Entry], table.cell(colspan: 2)[An empty `verificationKey` and the
-    `parameters` of Table 5, which name the suite row and the in-proof hash and so the
-    configuration. `EstablishKey` compares both
-    (@sec-disc-establish).],
-  [#decl("10")], [Fixed choices among permitted results], [The order of the solutions
-    (#rref("DISC-5")) and the implicit timezone (#rref("DISC-19"))], [The implicit timezone],
-  [#decl("11")], [Public inputs and binding], table.cell(colspan: 2)[@sec-disc-verify, steps 3, 7 and
-    8, and @sec-disc-sec-binding],
-  [#decl("12")], [Dataset commitment], table.cell(colspan: 2)[@sec-disc-commit, under the
-    in-proof hash (@sec-disc-hash)],
-  [#decl("13")], [`proofValue`], table.cell(colspan: 2)[The disclosure frame as JSON,
-    without a size limit of its own (@sec-disc-proof)],
-  [#decl("14")], [Issuance link], table.cell(colspan: 2)[Recomputation by the verifier
-    (@sec-disc-suites)],
-  [#decl("15")], [Possession after the request was created], table.cell(colspan: 2)[Stays
-    open for whoever assembled the frame. Only `bbs-2023` hides the issuer signature. Under
-    the assumptions of @sec-disc-sec-binding, whoever generated the derived proof for $h$
-    knew that signature and its message scalars.],
-  [#decl("16")], [Entry points], table.cell(colspan: 2)[One: `Verify` with the stored
-    request. @sec-disc-status describes the implementation.],
-  [#decl("17")], [Soundness and completeness], table.cell(colspan: 2)[@sec-disc-sec-soundness],
-  [#decl("18")], [Limits before expensive work], table.cell(colspan: 2)[Table 6 and
-    @sec-disc-sec-resources],
-  [], [Test vectors], table.cell(colspan: 2)[@sec-disc-vectors],
-)
-
-Table 1: the declaration of the two methods.
+#let both = table.cell.with(colspan:2)
+#show figure.where(kind:table): set block(breakable:true)
+#figure(table(columns:(auto,auto,1fr,1fr),
+  table.header([Row],[Item],[FD],[SD]),
+  [#decl("1")],[Method IRI],both[FD `urn:sparq:vcq:method:full-disclosure:v2` \
+    SD `urn:sparq:vcq:method:selective-disclosure:v2`],
+  [#decl("2")],[Proof],[`Verify` recomputes the statement from whole credentials and a salt.],[Derived credentials and a salt],
+  [#decl("3")],[Verifier],both[Anyone with the stored request, the statement, the method proof and the fixed context copies],
+  [#decl("4")],[Queries],both[For SPARQL 1.2 (@sec-disc-queries), FD declares no exceptions and SD declares two under #mreq("VCQ-ANS-6"). Datatypes and value spaces follow #mreq("VCQ-ANS-7").],
+  [#decl("5")],[Result in `disclosed`],[Exact answer],[Contained result, ASK `true`],
+  [#decl("6")],[Trust],both[@sec-disc-sec-trust and @tab-security],
+  [#decl("7")],[Disclosure],[Whole credentials and salt],[Views, derived proofs and salt (@sec-disc-priv-learns)],
+  [#decl("8a")],[Compatibility],both[@tab-compat. Conversion uses the context loader (#msec("sec-issuance-model")) with only the protocol copies in #mreq("VCQ-DOC-3"). Obtain Credential Graph refuses any credential naming another context anywhere. Adding a copy requires a new method IRI.],
+  [#decl("8b")],[Dataset \ (@sec-disc-order, @sec-disc-names)],[Whole credentials by ascending document hash],[At most one view per base proof, by ascending view hash],
+  [#decl("8c")],[Policy and mode],both[Listed keys only, `disclosed` (@sec-disc-supports)],
+  [#decl("8d")],[Credential checks],both[`Supports` fails if the request includes any credential check (@sec-disc-supports).],
+  [#decl("8e")],[Request limits],both[This version fixes the limits in @tab-limits.],
+  [#decl("9")],[Entry],both[@sec-disc-entry, checked by @sec-disc-establish],
+  [#decl("10")],[Fixed choices],[#rref("DISC-5"), #rref("DISC-19")],[#rref("DISC-19")],
+  [#decl("11")],[Public inputs],both[Steps 3, 7 and 8 of `Verify` (@sec-disc-verify) bind the public inputs (@sec-disc-sec-binding).],
+  [#decl("12")],[Commitment],both[@sec-disc-commit with the effective hash],
+  [#decl("13")],[`proofValue`],both[@sec-disc-proof within @tab-limits row 12],
+  [#decl("14")],[Issuance link],both[Recomputation (@sec-disc-suites)],
+  [#decl("15")],[Post-request possession],both[Possession by the frame assembler remains open (@sec-disc-proof). Only `bbs-2023` hides the issuer signature. Under @tab-security code G, the generator of each derived proof for `h` knew that signature and its message scalars.],
+  [#decl("16")],[Entry point],both[Only `Verify` with the stored request (@sec-disc-status)],
+  [#decl("17")],[Soundness, completeness],both[@sec-disc-sec-soundness],
+  [#decl("18")],[Before expensive work],both[@tab-limits and @sec-disc-sec-resources],
+  [—],[Test vectors],both[@sec-disc-vectors],
+),caption:[Method declaration]) <tab-declaration>
 
 == Configurations <sec-disc-configurations>
 
-The `suite` member of `entry.parameters` selects one suite row of Table 2 for all
-credentials in the frame. Each full disclosure row supplies a profile of coverage `whole`, a tag and a
-fixed-length encoding of the issuer key. Each selective disclosure row supplies a profile
-of coverage `view`, a test for repeated use of a base proof, and a rule for binding a
-derived proof to a request.
+#compact[
+#figure(table(columns:(auto,auto,1fr,1fr),
+  table.header([`suite` (cryptosuite identifier)],[Method],[Profile and issuer Multikey],[Method inputs]),
+  [`eddsa-rdfc-2022` \
+    #cite("VC-DI-EDDSA")],[FD],[`vcq:DataIntegrityRdfc` Ed25519 `z6Mk…`],[32-byte public key],
+  table.cell(colspan:4)[ASCII tag A `eddsa-rdfc-2022:rdfc-1.0:sha-256:ed25519-strict:assertionMethod`],
+  [`ecdsa-rdfc-2019` \
+    #cite("VC-DI-ECDSA")],[FD],[`vcq:DataIntegrityRdfc` P-256 `zDna…`],[33-byte compressed point],
+  table.cell(colspan:4)[ASCII tag B `ecdsa-rdfc-2019:rdfc-1.0:sha-256:p256:assertionMethod`],
+  [`ecdsa-sd-2023` \
+    #cite("VC-DI-ECDSA")],[SD],[`vcq:DataIntegritySd` P-256 `zDna…`],[The 35 bytes of the proof-scoped public key in the derived proof value (`0x8024` followed by the compressed point) identify the base proof. The proof lacks request binding.],
+  [`bbs-2023` \
+    #cite("VC-DI-BBS")],[SD],[`vcq:DataIntegritySd` BLS12-381 G2 header `0xeb01`],[This row supports only the baseline feature option with the BLS12-381-SHA-256 ciphersuite #cite("CFRG-BBS"). The row defines no base-proof identity, so #rref("DISC-12") allows one credential per issuer. The presentation header binds `h` (#rref("DISC-18")).],
+),caption:[Registered suites with FD `whole` coverage (#mreq("VCQ-DAT-4")) and SD `view` coverage (#mreq("VCQ-ANS-3"))]) <tab-suites>
+]
 
-#table(
-  columns: (1.12fr, 0.75fr, 1.95fr, 1.1fr, 2.06fr), inset: 3pt,
-  table.header([*`suite`*], [*Method*], [*Profile and identifier*],
-    [*Issuer key as a Multikey*], [*What the row supplies*]),
-  [`eddsa-rdfc-2022`], [FD],
-    [`vcq:DataIntegrityRdfc` \ `eddsa-rdfc-2022` #cite("VC-DI-EDDSA")],
-    [Ed25519 \ `z6Mk…`], [Tag A. Key bytes are the 32-byte public key.],
-  [`ecdsa-rdfc-2019`], [FD],
-    [`vcq:DataIntegrityRdfc` \ `ecdsa-rdfc-2019` #cite("VC-DI-ECDSA")],
-    [P-256 \ `zDna…`], [Tag B. Key bytes are the 33-byte compressed point.],
-  [`ecdsa-sd-2023`], [SD],
-    [`vcq:DataIntegritySd` \ `ecdsa-sd-2023` #cite("VC-DI-ECDSA")],
-    [P-256 \ `zDna…`],
-    [Base-proof identity is the 35 bytes of the proof-scoped public key in the derived proof value
-     (Multikey header `0x8024` followed by the compressed point). Request binding is _none_.],
-  table.cell(breakable: false)[`bbs-2023`], [SD],
-    table.cell(breakable: false)[`vcq:DataIntegritySd` \ `bbs-2023` #cite("VC-DI-BBS"), baseline feature option,
-     BLS12-381-SHA-256 ciphersuite #cite("CFRG-BBS")],
-    [BLS12-381 G2, header `0xeb01`],
-    table.cell(breakable: false)[Base-proof identity is _none_. One credential per issuer (#rref("DISC-12")). Request
-     binding is _presentation header_, with value $h$ (#rref("DISC-18")).],
-)
-Table 2: registered suite rows. `Commit` uses the following ASCII tags.
+A registration adds a complete row with a new `suite` value to @tab-suites. It gives an assurance level under #mreq("VCQ-MTH-6") for each applicable property.
 
-- *Tag A* `eddsa-rdfc-2022:rdfc-1.0:sha-256:ed25519-strict:assertionMethod`
-- *Tag B* `ecdsa-rdfc-2019:rdfc-1.0:sha-256:p256:assertionMethod`
++ Signatures resist forgery under a chosen-message attack (EUF-CMA, #msec("sec-premises")).
++ A proof verifies only under its own suite row.
++ For SD, one base proof authenticates all N-Quads of a verified view together.
++ For SD, all derivations of a base proof share a base-proof identity or the row limits each issuer to one credential.
 
-A later version registers a suite row by adding it with a new `suite` value and the
-information above. Registration gives an assurance level under #mreq("VCQ-MTH-6") for
-each of the following properties.
-
-- The signature scheme provides unforgeability under chosen-message attack (EUF-CMA,
-  #msec("sec-premises")).
-- A proof that verifies under this suite row verifies under no other.
-- For selective disclosure, the N-Quads of a verified view are authenticated together
-  by one base proof. All derived proofs of that base proof share a base-proof identity,
-  or the suite row admits at most one credential per issuer.
-
-The registration also gives, for each in-proof hash, the two adversary columns of
-Table 7 with the grounds and assurance for each assessment. The security claims apply only to registered
-configurations.
+For each hash and property in @tab-security, registration gives the assessment, grounds and assurance for each adversary. Claims cover only registered configurations.
 
 == In-proof hash <sec-disc-hash>
 
-An entry names its effective in-proof hash (#mreq("VCQ-HASH-2")) in the member
-`inProofHash` of its `parameters` (Table 5), by an identifier of the registry of the main
-specification (#msec("sec-in-proof-hash")). Two values are registered, each with an output
-of 32 bytes:
+The registered `inProofHash` identifiers in @tab-parameters select functions that map byte strings to 32-byte digests (#msec("sec-in-proof-hash"), #mreq("VCQ-HASH-2")). Admit Proof Method Entry refuses unregistered values (#mreq("VCQ-HASH-3")).
+The #dfn[effective hash] is the function named by `entry.parameters.inProofHash`, or SHA-256 #cite("FIPS180-4") when that member is absent. The main specification defines how Poseidon2 #cite("POSEIDON2") takes byte inputs over the BN254 scalar field.
 
-/ `urn:sparq:vcq:hash:sha-256`: SHA-256 #cite("FIPS180-4"), the effective in-proof hash of
-  an entry without the member `inProofHash`.
-/ `urn:sparq:vcq:hash:poseidon2-bn254`: The Poseidon2 hash over the scalar field of BN254
-  #cite("POSEIDON2") that the main specification defines for a byte string.
-
-Under both values the in-proof hash computes these digests from the same inputs:
-
-- full disclosure: `policyDigest`, the digest of the suite tag, dataset rule, limits and key
-  table, and the dataset commitment $k$ (@sec-disc-commit)\;
-- selective disclosure: the view hash, which also begins the key by which `Order` sorts views
-  (@sec-disc-order), and the dataset commitment $k$ (@sec-disc-commit).
-
-Every other hash is fixed. The document hash and the proof-configuration hash are SHA-256,
-because they are the two halves of the signed message of `eddsa-rdfc-2022` and
-`ecdsa-rdfc-2019`\; full disclosure sorts by the document hash and commits to both
-hashes. `ecdsa-sd-2023`, `bbs-2023` and every other issuer cryptosuite fix the hashes
-inside them. The request digest $h$ and the other digests of the main specification are
-SHA-256 (#mreq("VCQ-DOC-9")).
-
-#rid("DISC-20")
-A prover and a verifier component #strong[MUST] compute every digest of the list above with
-the effective in-proof hash of the entry, and every other digest with the function that this
-specification, the main specification or the cryptosuite fixes for it.
-
-The verifier binds the hash choice: `Verify` requires that the statement's entry has the
-`parameters` of the entry and computes the listed digests with the value that they name
-(@sec-disc-verify, steps 3, 5 and 7). Admit Proof Method Entry refuses an unregistered
-value (#mreq("VCQ-HASH-3")).
+#rid("DISC-20") P and V MUST use the effective hash on unchanged inputs for `k`, FD `policyDigest` (@sec-disc-commit) and SD `viewHash`. Use the function fixed by this specification, the main specification or the cryptosuite for every other digest. Retain the suite’s internal hashes and SHA-256 for `documentHash`, `proofConfigurationHash`, `h` and the other main specification digests (#mreq("VCQ-DOC-9")). Steps 3, 5 and 7 of `Verify` bind the choice.
 
 == Supported queries and results <sec-disc-queries>
 
-The SPARQL 1.2 translation of a group starts from the expression `ContextSolution`
-#cite("SPARQL12-QUERY"), which evaluates to the one contextual solution mapping. That
-mapping is empty except inside the pattern of an `EXISTS` or `NOT EXISTS`. Here the
-#dfn[normalized translation] of a query is that of Definition 5 in #msec("sec-answers"),
-except that it keeps `ContextSolution` inside `EXISTS` and `NOT EXISTS`, so that their
-contextual bindings remain. Thus `ASK { ?s ?p ?o }` normalizes to one basic graph pattern
-(BGP).
+The #dfn[normalized translation] follows #msec("sec-answers") Definition 5 but retains `ContextSolution` inside `EXISTS` and `NOT EXISTS`.
+Each SPARQL 1.2 group starts with `ContextSolution`. Its single mapping holds the contextual bindings inside these forms and is empty elsewhere.
+@tab-grammar identifies algebra expressions by the syntax that produces them. Paths that translate to triple patterns qualify as triple patterns.
 
-#rid("DISC-3") The prover and verifier component #strong[MUST] test the normalized
-translation of the query against the method's column of Table 3 and fail `Supports`
-if it falls outside that column. The table names constructs by the syntax that produces them. For example,
-a property path that translates to triple patterns is admitted as those patterns.
-For selective disclosure, `FILTER` is admitted only over #dfn[certainly bound variables],
-the members of the set `cb(P)` that the rules below compute for the filtered pattern `P`.
+#rid("DISC-3") P and V MUST test the normalized translation against the method’s column in @tab-grammar and, for SD, the grammar and rules for #dfn[certainly bound variables] (`cb`) below it. `Supports` fails on any violation.
 
-#table(
-  columns: (1fr, 2.25fr, 1.85fr), inset: 4pt,
-  table.header([*Part of the query*], [*Full disclosure* \ `credentialGraphs`],
-    [*Selective disclosure* \ `positiveDisclosed`]),
-  [Query form], [ASK or SELECT of variables or `*`, with or without `DISTINCT` on SELECT], [ASK],
-  [Triple patterns], table.cell(colspan: 2)[IRIs, literals, blank nodes and variables],
-  [Graph patterns],
-    [Basic graph patterns (BGPs), groups, `UNION`, `MINUS`, `GRAPH` with an IRI or variable,
-     `FILTER` and subqueries of this column's SELECT form],
-    [BGPs, groups, `UNION`, `GRAPH` with an IRI or variable and `FILTER` over certainly bound variables],
-  [Filter expressions],
-    [Variables, IRIs, literals, `=`, `!=`, `<`, `>`, `<=`, `>=`, `&&`, `||`, `!`,
-     `EXISTS` and `NOT EXISTS` over this column's graph patterns],
-    [Variables, IRIs, literals, `=`, `!=`, `<`, `>`, `<=`, `>=`, `&&`, `||` and `!`],
-  [Solution modifiers], [Projection and `DISTINCT`], [None],
+#figure(table(columns:(auto,1fr,1fr),
+  [Syntax],[FD `credentialGraphs`],[SD `positiveDisclosed`],
+  [Query],[ASK or SELECT with a variable list or `*`],[ASK],
+  [Triple patterns],both[IRIs, literals, blank nodes, variables],
+  [Patterns],[Basic graph patterns (BGPs), groups, UNION, GRAPH (IRI or variable), FILTER, MINUS and subqueries of this SELECT form],[BGPs, groups, UNION, GRAPH (IRI or variable), FILTER on certainly bound variables],
+  [Filter expressions],[SD expressions plus EXISTS and NOT EXISTS over FD patterns],[Variables, IRIs, literals, `= != < > <= >= && || !`],
+  [Modifiers],[Projection, optional SELECT DISTINCT],[None],
+),caption:[Admitted SPARQL 1.2 syntax #cite("SPARQL12-QUERY")]) <tab-grammar>
+
+An SD pattern `P` has exactly one of the following forms. Here `P1` and `P2` are SD patterns, `t` is an IRI or a variable, and `vars(e)` is the set of variables in the SD filter expression `e`.
+
+#table(columns:(auto,1fr),
+  [SD pattern `P`],[Certainly bound variables `cb(P)`],
+  [`BGP`],[Exactly the variables in the triple patterns],
+  [`Join(P1,P2)`],[The union of `cb(P1)` and `cb(P2)`],
+  [`Union(P1,P2)`],[The intersection of `cb(P1)` and `cb(P2)`],
+  [`Graph(t,P1)`],[`cb(P1)` with `t` added if it is a variable],
+  [`Filter(e,P1)`],[`cb(P1)`. The filter is allowed exactly when `vars(e) ⊆ cb(P1)`.],
 )
-Table 3: supported queries after translation by #cite("SPARQL12-QUERY").
 
-Both methods evaluate every admitted query under simple entailment (#mreq("VCQ-REQ-4"))
-as in Definition 2 of #msec("sec-answers"). That definition adopts the operators of
-SPARQL 1.2 with one extension, comparisons of `xsd:date` values. Triple patterns admit
-literals of every datatype. The datatypes whose values the operators compare are open
-(Issue 7). `GRAPH ?g` ranges over the credential
-graphs and the issuer graph `vcq:verifiedIssuers` (#mreq("VCQ-DAT-1")).
+Every solution of `P` binds every variable in `cb(P)`. These patterns belong to the monotone fragment of Definition 5. An SD ASK query true on the views stays true in every containing dataset, even with filters (#msec("sec-lemma-proof"), #cite("ZKSPARQL-SECURITY")).
 
-The pattern of a selective disclosure query has the following grammar, where `t` is an
-IRI or a variable and `e` is a filter expression from its column of Table 3.
+Evaluate every admitted query under simple entailment (#mreq("VCQ-REQ-4")), Definition 2 of the main specification and SPARQL 1.2 extended only by `xsd:date` comparisons. Triple patterns admit any literal datatype. #mreq("VCQ-ANS-7") fixes the recognized datatypes, their value spaces and comparisons. `GRAPH ?g` ranges over credential graphs and `vcq:verifiedIssuers` (#mreq("VCQ-DAT-1")).
 
-```
-P ::= BGP | Join(P1,P2) | Union(P1,P2) | Graph(t,P1) | Filter(e,P1)
-```
+#rid("DISC-19") P and V MUST use the implicit timezone `Z` for every date and time comparison.
 
-For a pattern `P` of the normalized translation, compute its set of certainly bound
-variables `cb(P)` by the following rules.
+#rid("DISC-4") In P and V, `ResultKind` MUST return the method’s result kind from row 5 of @tab-declaration for mode `disclosed` and signal failure for any other mode.
 
-- `cb(BGP)` contains exactly the variables in the triple patterns.
-- `cb(Join(P1,P2))` is the union of `cb(P1)` and `cb(P2)`.
-- `cb(Union(P1,P2))` is the intersection of `cb(P1)` and `cb(P2)`.
-- `cb(Graph(t,P1))` is `cb(P1)` with `t` added if `t` is a variable.
-- `cb(Filter(e,P1))` is `cb(P1)`. A filter is admitted only if every variable of `e`
-  belongs to `cb(P1)`.
+#rid("DISC-5") P and V MUST put FD SELECT solutions in canonical row order (#msec("sec-canonical-result")). Break ties at the first differing cell in result variable order, comparing blank nodes by the Unicode code points of their dataset labels. Each dataset yields one canonical encoding.
 
-Every solution of `P` binds every member of `cb(P)`. These patterns belong to the monotone
-fragment of Definition 5 in #msec("sec-answers").
+For a fixed witness, each SD query exception in @tab-declaration row 4 applies to every evaluation or to none (#mreq("VCQ-STM-2")). Outside Create Answer Presentation (Create, #msec("sec-alg-create")), a direct call to `Prove` tests both at step 1.
 
-#issue(7)[
-  Definition 2 of #msec("sec-answers") leaves open which datatypes an evaluator
-  recognizes (Issue 7 of the main specification), so a prover and a verifier component
-  that recognize different datatypes can disagree on the solutions of a `FILTER`, and two
-  verifier components can accept one frame for different results. Statement binding
-  (@sec-disc-sec-binding, B and Bq in Table 7) is thus limited as the main specification's
-  Issue 7 states, and open for filters that compare literals of other datatypes (Issue 3).
-  The declaration of datatypes and value spaces under #mreq("VCQ-MTH-5") is open for both
-  methods. This issue closes with that issue of
-  the main specification, when both methods adopt its set of recognized datatypes.
-]
-
-#rid("DISC-19") The prover and verifier component #strong[MUST] use the implicit timezone
-`Z` in every comparison of date and time values.
-
-#rid("DISC-4") For mode `disclosed` the prover and verifier component #strong[MUST] return
-_exact answer_ from `ResultKind` for full disclosure and _contained result_ for selective
-disclosure. For every other mode they #strong[MUST] signal failure.
-
-#rid("DISC-5") For a full disclosure SELECT the prover and verifier component #strong[MUST]
-order solutions by the canonical row order of #msec("sec-canonical-result"). For rows still
-tied they #strong[MUST] compare cells in result variable order, comparing two blank nodes
-by the Unicode code point sequences of their dataset labels (@sec-disc-names) and taking
-the first difference. The result then has one canonical encoding per dataset.
-
-The closed list under #mreq("VCQ-ANS-6") is empty for full disclosure. Selective disclosure
-excludes exactly two witness cases.
-
-- Two derived credentials count as views of one base proof under #rref("DISC-12").
-- A derived proof for which the configuration requires a presentation header carries a
-  header different from $h$.
-
-If either condition holds for a witness, it holds for every evaluation over that witness.
-Under the assignment of #mreq("VCQ-STM-2"), the first case
-ends step 6 of Create Answer Presentation (#msec("sec-alg-create")), where
-`Order` raises `CREDENTIAL_NOT_ADMITTED_ERROR`. Step 8 raises `RESULT_NOT_PROVABLE_ERROR`,
-before the holder's consent, for the second case and for an answer other than `true`
-(#mreq("VCQ-ANS-2")). On a direct call `Prove` raises it for both cases
-(@sec-disc-prove).
++ If a pair violates #rref("DISC-12"), `Order` raises `CREDENTIAL_NOT_ADMITTED_ERROR` at step 6 of Create.
++ If a required presentation header differs from `h`, step 8 of Create raises `RESULT_NOT_PROVABLE_ERROR` before consent. That step also raises this error before consent for SD answers other than `true` (#mreq("VCQ-ANS-2")).
 
 == Compatibility, issuance link and credential checks <sec-disc-suites>
 
-In Table 4 (#mreq("VCQ-MTH-8")) the columns "In sparq" and "Test vector" are
-informative. "Entry point" names the entry point of Table 1, row 16, and "—" marks a
-column that does not apply to an unsupported row. A spanning row names the profile of
-the rows below it, and rows of one profile share cells of equal content.
-
-#compact[#block(breakable: false)[#table(
-  columns: (1.7fr, 0.95fr, 0.75fr, 0.8fr, 0.7fr, 0.95fr, 1.45fr, 0.45fr),
-  table.header[Identifier and key][Method][Issuer policy][Signature mode][Entry
-    point][In sparq][Test vector][Note],
-  table.cell(colspan: 8)[Profile `vcq:DataIntegrityRdfc`],
-  [`eddsa-rdfc-2022`, Ed25519], [Full disclosure], [Listed keys], [Disclosed], [`Verify`],
-    [In RDF form (@sec-disc-status)], [None yet (Issue 4)], [],
-  [`ecdsa-rdfc-2019`, P-256], [Full disclosure], [Listed keys], [Disclosed], [`Verify`],
-    [In RDF form], [One published credential, in RDF form], [],
-  [`ecdsa-rdfc-2019`, P-384], [None], [—], [—], [—], [No], [None], [(a)],
-  table.cell(colspan: 8)[Profile `vcq:DataIntegrityJcs`],
-  [`eddsa-jcs-2022`], [None], [—], [—], [—], [No], [None], [(b)],
-  table.cell(colspan: 8)[Profile `vcq:DataIntegritySd`],
-  [`ecdsa-sd-2023`, P-256], [Selective disclosure], [Listed keys], [Disclosed], [`Verify`],
-    [In RDF form], [Two published derived proofs, profile step, in RDF form], [],
-  [`bbs-2023`, baseline], [Selective disclosure], [Listed keys], [Disclosed], [`Verify`],
-    [In RDF form], [Two published derived proofs, profile step, in RDF form], [],
-  table.cell(colspan: 8)[Profile `vcq:JoseCose`],
-  [`EdDSA`],
-    table.cell(rowspan: 3)[None], table.cell(rowspan: 3)[—],
-    table.cell(rowspan: 3)[—], table.cell(rowspan: 3)[—],
-    table.cell(rowspan: 3)[No], table.cell(rowspan: 3)[None],
-    table.cell(rowspan: 3)[(c)],
+#compact[
+#let span(n,body) = table.cell(rowspan:n,body)
+#let unsupported(n) = (
+  span(n,[None]),table.cell(colspan:3,rowspan:n)[—],span(n,[No]),span(n,[None]))
+#let supported(method) = (
+  span(2,method),span(2,[Listed \ keys]),span(2,[`disclosed`]),span(2,[`Verify`]),span(2,[RDF \ form]))
+#figure(table(columns:(auto,auto,auto,auto,auto,auto,auto,1fr),inset:2pt,
+  table.header([Profile],[Identifier and key],[Method],[Policy],[Mode],[Entry \ point],[In \ sparq],[Test vector]),
+  span(3,[`vcq:DataIntegrityRdfc`]),[`eddsa-rdfc-2022` Ed25519],..supported([FD]),[None],
+  [`ecdsa-rdfc-2019` P-256],[One published credential],
+  [`ecdsa-rdfc-2019` P-384 (a)],..unsupported(2),
+  [`vcq:DataIntegrityJcs`],[`eddsa-jcs-2022` (b)],
+  span(2,[`vcq:DataIntegritySd`]),[`ecdsa-sd-2023` P-256],..supported([SD]),
+  span(2,[The profile check (#msec("sec-profile-sd")) verifies two published derived proofs per suite.]),
+  [`bbs-2023` (baseline)],
+  span(3,[`vcq:JoseCose` (c)]),[`EdDSA`],..unsupported(10),
   [`ES256`],
   [`ES384`],
-  table.cell(colspan: 8)[Profile `vcq:MerkleRoot` #cite("ZK-MERKLE-CRYPTOSUITE")],
-  [`eddsa-sha256-merkle-2026`],
-    table.cell(rowspan: 6)[None], table.cell(rowspan: 6)[—],
-    table.cell(rowspan: 6)[—], table.cell(rowspan: 6)[—],
-    table.cell(rowspan: 6)[No], table.cell(rowspan: 6)[None],
-    table.cell(rowspan: 6)[(d)],
+  span(6,[`vcq:MerkleRoot` (d)]),[`eddsa-sha256-merkle-2026`],
   [`eddsa-sha256-merkle-salted-2026`],
   [`schnorr-poseidon2-merkle-2026`],
   [`lms-poseidon2-merkle-2026`],
   [`mldsa44-sha256-merkle-2026`],
   [`schnorr-poseidon2-merkle-pos-2026`],
-)]]
+  [`vcq:Columns` (e)],[`schnorr-poseidon2-columns-v1`],
+),caption:[Compatibility (#mreq("VCQ-MTH-8")). Dashes mean inapplicable. The last two columns are informative (`proof-methods/answers` at `93c687c`, RDF vectors).]) <tab-compat>
+]
 
-Table 4: compatibility, one row per identifier. "In sparq" and "Test vector" describe
-`proof-methods/answers` at commit `93c687c`.
+#table(columns:(auto,1fr),
+  [Case],[Conditions for support],
+  [(a)],[P-384 needs an FD row for two signed SHA-384 digests and a 49-byte key.],
+  [(b)],[Both signed hashes cover JSON Canonicalization Scheme (JCS) forms. An FD row specifies its own tag, the signed JCS inputs, their binding to the converted graph and the hashes for ordering and commitment.],
+  [(c)],[Issuer records omit the JOSE or COSE envelope’s signing input. An FD row hashes that input into the commitment.],
+  [(d)],[An FD row hashes the signed salted message into the commitment. The Merkle profile has `whole` coverage #cite("ZK-MERKLE-CRYPTOSUITE"). SD requires a new issuance profile or coverage extension defining a derived view and its coverage. The `schnorr-poseidon2-merkle-pos-2026` suite supports path openings (#mrk("MRK-54"), #mrk("MRK-56")). The other five need a new member supporting partial openings (#mrk("MRK-57")).],
+  [(e)],[A columnar FD row specifies its own tag, a Baby Jubjub key encoding and a commitment hashing the signed columnar message. SD needs a profile defining authenticated views and their coverage #cite("ZK-COLUMNAR-CREDENTIALS").],
+)
 
-Full disclosure takes coverage `whole` because an exact answer needs whole credential
-graphs (#mreq("VCQ-DAT-4")), and selective disclosure coverage `view`
-(#mreq("VCQ-ANS-3")).
+To establish the issuance link required by #mreq("VCQ-ISS-4"), `Verify` calls Build Input Dataset (Build, #msec("sec-alg-dataset")). Build runs Obtain Credential Graph for each disclosed credential with keys from the authorization set and constructs the dataset from all returned graphs.
 
-/ (a): Two SHA-384 digests are signed, under a key of 49 bytes. Support is a suite row
-  of full disclosure with those lengths.
-/ (b): The two signed hashes are over forms in the JSON Canonicalization Scheme (JCS). Support is a suite row of full
-  disclosure that specifies the signed JCS inputs, how they bind the converted credential
-  graph, which hashes enter the order key and the commitment, and a tag of its own.
-/ (c): The issuer record omits the signing input of the JOSE or COSE envelope. Support is
-  a suite row of full disclosure whose commitment hashes it.
-/ (d): The suite's salted message is signed. Support for full disclosure is a suite row
-  whose commitment hashes it. Selective disclosure needs a derived view, which the
-  registered profile, of coverage `whole`, does not define: a new issuance profile or
-  coverage extension would have to define the view and its coverage rule. For
-  `schnorr-poseidon2-merkle-pos-2026` such a view could open leaves by path openings
-  (#mrk("MRK-54"), #mrk("MRK-56")); the other five members would
-  need a further member with partial openings (#mrk("MRK-57")).
-
-The issuance link of both methods (#mreq("VCQ-ISS-4")) is recomputation: `Verify` runs
-Obtain Credential Graph (#msec("sec-issuance-model")) on every disclosed credential, with
-keys from the authorization set, and builds the dataset from the graphs that it returns.
-
-`Supports` fails for a request with a credential check. A status entry, a validity period
-or a holder's identifier in a disclosed credential is signed data that a query can read.
-The verifier separately checks whether the credential has been revoked, whether it is
-valid at the relevant time and whether the presenter is its subject
-(#msec("sec-profile-establishes")).
+The status, validity period and holder identifier are signed data that a query can access. The verifier separately checks revocation, validity at the relevant time and whether the presenter is the subject (#msec("sec-profile-establishes")).
 
 == Proof method entry <sec-disc-entry>
 
-The entry of #msec("sec-entries") identifies the method by its IRI from Table 1.
+#rid("DISC-8") For either method IRI in @tab-declaration, `entry.verificationKey` MUST be the empty byte string, whose multibase encoding is `u`.
 
-#rid("DISC-8") The entry's `verificationKey` #strong[MUST] be the empty byte string,
-encoded as `u`.
+#rid("DISC-9") `entry.parameters` MUST be a JSON object containing only the five required members in @tab-parameters and the optional `inProofHash`, with the values listed there. The `suite` member names a row in @tab-suites for the entry’s method. Explicit `inProofHash` values are registered (@sec-disc-hash).
 
-#rid("DISC-9") The entry's `parameters` #strong[MUST] be a JSON object containing the
-five required members of Table 5 and, optionally, `inProofHash`, with exactly the values
-allowed by the table and no additional members. The `suite` value #strong[MUST] name a
-row of Table 2 for the entry's method. An explicit `inProofHash` #strong[MUST] be a
-registered value of @sec-disc-hash.
+#figure(table(columns:(auto,1fr,1fr,1fr),
+  [Member],[FD],[SD],[Meaning],
+  [`disclosure`],[`"credentials"`],[`"matchingStatements"`],[Whole or mandatory plus selected],
+  [`inProofHash`],both[`"urn:sparq:vcq:hash:sha-256"` or `"urn:sparq:vcq:hash:poseidon2-bn254"`],[SHA-256 or Poseidon2 over BN254, respectively],
+  [`mode`],both[`"disclosed"`],[Signature mode],
+  [`parameters`],both[`{}`],[Fixed limits],
+  [`profile`],[`"credentialGraphs"`],[`"positiveDisclosed"`],[@tab-grammar column],
+  [`suite`],[FD suite string],[SD suite string],[@tab-suites identifier],
+),caption:[Entry parameters]) <tab-parameters>
 
-#table(
-  columns: (1.16fr, 1.46fr, 1.62fr, 2.03fr), inset: 3pt,
-  table.header([*Member*], [*FD*], [*SD*], [*Meaning*]),
-  [`disclosure`], [`"credentials"`], [`"matchingStatements"`],
-    [Whole credentials or views showing mandatory and selected statements.],
-  [`inProofHash`], table.cell(colspan: 2)[`"urn:sparq:vcq:hash:sha-256"` or
-    `"urn:sparq:vcq:hash:poseidon2-bn254"`],
-    [In-proof hash. The default is SHA-256.],
-  [`mode`], [`"disclosed"`], [`"disclosed"`], [Signature mode.],
-  [`parameters`], [`{}`], [`{}`], [The version fixes every request limit (Table 6).],
-  [`profile`], [`"credentialGraphs"`], [`"positiveDisclosed"`], [Token under the heading of the method's column of Table 3.],
-  [`suite`], [FD `suite` in Table 2], [SD `suite` in Table 2], [The string in the first cell of the selected row of Table 2.],
+#figure(table(columns:(auto,1fr,auto),
+  table.header([Row],[Quantity per method proof unless stated],[Limit]),
+  [1],[Disclosed credentials],[1–4],
+  [2],[FD key-table entries],[1–16],
+  [3],[UTF-8 bytes per issuer or verification method IRI in FD key table],[512],
+  [4],[Bytes per canonical document],[8,192],
+  [5],[Bytes per canonical proof configuration],[2,048],
+  [6],[Total bytes of all canonical documents and canonical proof configurations],[32,768],
+  [7],[N-Quads per canonical document],[128],
+  [8],[N-Quads per canonical proof configuration],[8],
+  [9],[N-Quads across canonical documents],[256],
+  [10],[Hash N-Degree Quads invocations per run],[64],
+  [11],[Total permutations taken up at step 5.4 of Hash N-Degree Quads per run],[1,048,576],
+  [12],[Method proof bytes after multibase decoding],[462,848],
+  [13],[Solutions per operator (#rref("DISC-23"))],[4,096],
+),caption:[Inclusive limits. Measure rows 4–9 after JSON-LD conversion and proof decoding. A run is one RDFC-1.0 canonicalization of a credential graph or its proof options in Obtain Credential Graph.]) <tab-limits>
+
+A #dfn[reference run] uses the #dfn[reference labeling] that `toRdf` assigns to blank nodes in the converted JSON-LD dataset. Apply #cite("JSON-LD11-API") §9.1 with that conversion’s options (for credentials, Convert Payload step 2 in #msec("sec-conversion")), modified as follows.
+
++ In step 2 of `toRdf`, expand with `ordered` set to `true`.
++ In Node Map Generation (§7.2.2), visit the reverse map in step 6.9.3 and every other map whose traversal can issue an identifier in ascending key code point order.
++ Traverse arrays in array order.
++ Use Generate Blank Node Identifier (§7.4) for every blank node identifier, including those of anonymous and list nodes. Append a decimal counter to `_:b`. Node Map Generation and List to RDF Conversion (§8.3) share the counter. Start each conversion at zero and increment once per identifier issued.
+
+#rid("DISC-10") P MUST refuse and V MUST reject inputs outside the applicable limits in @tab-limits. Count rows 10–11 on the reference run. In that run, sort the keys of the blank node to quads map (#cite("RDF-CANON") §4.4.3 step 3) and the blank node list in Hash N-Degree Quads step 5.4 by ascending identifier code points. Enumerate permutations lexicographically by position. If the reference run would exceed either limit, stop the run and fail the initiating Obtain Credential Graph step regardless of internal labels or traversal.
+
+#rid("DISC-23") P and V MUST enforce row 13 on each algebra operator in the normalized translation (#cite("SPARQL12-QUERY") §§18.3, 18.4, 18.6). Count each operator’s defined output multiset or sequence with multiplicity over the complete outputs of its operands, before optimization or early exit. Include ASK patterns and operands of projection and DISTINCT. Inside EXISTS or NOT EXISTS, count separately for each solution for which the expression is evaluated. Any count above the cap triggers a limit failure. Other plans MUST fail for this limit on exactly the same inputs.
+
+#note[A default graph holds 65 `<urn:p>` triples with distinct subjects.
+`ASK { ?s <urn:p> ?x . ?t <urn:p> ?y . FILTER(?s = ?t) }`
+yields 4,225 BGP solutions before filtering, exceeding row 13 despite the single boolean result.]
+
+#table(columns:(auto,auto,1fr),
+  [Rows],[Check],[Outcome],
+  [2–3],[`Supports` step 6],[`Supports` fails.],
+  [12],[`Verify` step 2 before `Parse`],[`Verify` fails.],
+  [1],[`Verify` step 4 before Build],[`Verify` fails.],
+  [10–11],[Build step 1],[Build raises `CREDENTIAL_NOT_ADMITTED_ERROR`.],
+  [1, 4–9],[Build step 3],[Build raises `BOUND_EXCEEDED_ERROR`.],
+  [13],[Every evaluation],[Create raises `PROOF_CREATION_ERROR` at step 8 or `Verify` fails at step 8.],
 )
-Table 5: members of `entry.parameters`.
-
-#table(
-  columns: (auto, 1fr, auto), inset: 3pt,
-  table.header([*Row*], [*Quantity*], [*Limit*]),
-  [1], [Disclosed credentials per method proof, at least one], [4],
-  [2], [Key-table entries, at least one], [16],
-  [3], [UTF-8 bytes of a key-table entry's issuer IRI and verification method IRI, each], [512],
-  [4], [Bytes of one canonical document], [8,192],
-  [5], [Bytes of one canonical proof configuration], [2,048],
-  [6], [Bytes of all canonical documents and canonical proof configurations in a method proof], [32,768],
-  [7], [N-Quads of one canonical document], [128],
-  [8], [N-Quads of one canonical proof configuration], [8],
-  [9], [N-Quads of all canonical documents in a method proof], [256],
-  [10], [Invocations of Hash N-Degree Quads in one RDFC-1.0 run], [64],
-  [11], [Permutations taken up at step 5.4 of Hash N-Degree Quads, summed over one run], [1,048,576],
-)
-Table 6: request limits, inclusive. Rows 2 and 3 apply to full disclosure alone.
-All other rows apply to both methods. A run is one canonicalization of a credential
-graph or of proof options within Obtain Credential Graph.
-
-#rid("DISC-10") The prover #strong[MUST] refuse and the verifier component #strong[MUST]
-reject an input outside an applicable limit of Table 6. If the next invocation or
-permutation would exceed row 10 or 11, the executing component #strong[MUST] stop the
-run and fail the step of Obtain Credential Graph that started it.
-
-`Supports` tests rows 2 and 3. `Verify` step 4 tests row 1 before building the dataset.
-In Build Input Dataset (#msec("sec-alg-dataset")), exceeding row 10 or 11 in step 1
-raises `CREDENTIAL_NOT_ADMITTED_ERROR`. Step 3 tests rows 1 and 4 through 9 and raises
-`BOUND_EXCEEDED_ERROR` on failure.
-
-#issue(1)[
-  #cite("RDF-CANON") leaves the order of permutations open. With a list of more than
-  one element, different traversals can reach different counts in rows 10 and 11 and
-  hence different admission decisions. Rows 4 through 9 bound canonical forms obtained
-  after JSON-LD conversion and proof decoding. Each service sets its own limits on
-  intermediate query results. Closing this issue requires a common traversal order and
-  limits on bytes received and on evaluation.
-]
+Verify Answer Presentation checks `maxResultSize` separately before `Verify`. SELECT size counts the outer sequence after projection and any DISTINCT.
 
 == Proof representation <sec-disc-proof>
 
-#rid("DISC-11") The method proof, before multibase encoding as `proofValue`,
-#strong[MUST] be one UTF-8 JSON text #cite("RFC8259") whose value is a disclosure frame
-with exactly the members `request_digest` and `dataset`.
+#rid("DISC-11") Before multibase encoding as `proofValue`, a method proof MUST be one UTF-8 JSON text #cite("RFC8259") whose value is a #dfn[disclosure frame]. This object contains exactly `request_digest` and `dataset`. The `dataset` object contains exactly `credentials` and `salt`. The members `request_digest` and `salt` encode `h` and the salt respectively as arrays of 32 numbers in byte order. Each number uses only decimal digits and lies in 0–255. The `credentials` member is a nonempty array of objects with the selected suite’s `proof`. FD supplies whole credentials and SD supplies derived credentials.
 
-- `request_digest` is an array of 32 numbers representing the bytes of $h$ in order.
-  Each byte, from 0 through 255, is written in decimal digits alone.
-- `dataset` is an object with exactly the members `credentials` and `salt`.
-  - `credentials` is an array of one or more JSON objects. Each is a whole credential
-    with a `proof` of the selected cryptosuite for full disclosure, or a derived
-    credential of that cryptosuite for selective disclosure.
-  - `salt` represents the 32 salt bytes in the same form as `request_digest`.
-
-#block(breakable: false)[
-Example 1: full disclosure frame. Each `…` stands for omitted members or bytes.
-
+*Example 1.* In this FD fragment, `…` marks omissions.
 ```json
-{
-  "request_digest": [94, 6, 211, …],
-  "dataset": {
-    "credentials": [{
-      "@context": ["https://www.w3.org/ns/credentials/v2"],
-      "type": ["VerifiableCredential"],
-      "issuer": "https://licensing.example/",
-      "credentialSubject": { "id": "https://example.org/people/1", … },
-      "proof": { "type": "DataIntegrityProof",
-                 "cryptosuite": "eddsa-rdfc-2022", … }
-    }],
-    "salt": [27, 243, 8, …]
-  }
-}
+{"request_digest":[94,6,211,…],"dataset":{"credentials":[{
+ "@context":["https://www.w3.org/ns/credentials/v2"],"type":["VerifiableCredential"],
+ "issuer":"https://www.mcw.gov.cy/mcw/rtd/",
+ "credentialSubject":{"id":"https://example.org/people/1",…},
+ "proof":{"type":"DataIntegrityProof","cryptosuite":"eddsa-rdfc-2022",…}
+}],"salt":[27,243,8,…]}}
 ```
-]
 
-A statement can have several conforming method proofs. `Verify` accepts variations
-in credential order, object member order and insignificant white space.
+A statement can have multiple conforming proofs. `Verify` accepts any credential order, any object member order and any insignificant whitespace.
 
 = Algorithms <sec-disc-algorithms>
 
-The algorithms follow the conventions of the main specification
-(#msec("sec-alg-conventions")) and define the operations (#msec("sec-operations")) that the
-two methods have. The stored request is a byte string. `request` is the map that Compute
-Request Digest (#msec("sec-alg-digest")) returns for it, and $h$ is the digest returned
-with that map. Two requests are equal when their digests are (#msec("sec-statement")).
-`entry` is an entry of `request`, and `cfg` is the configuration that
-`entry.parameters.suite` and the effective in-proof hash of `entry` select.
+Apply #msec("sec-alg-conventions") and #msec("sec-operations").
+Compute Request Digest (#msec("sec-alg-digest")) converts the stored request bytes to the `request` map and `h`. Two requests are equal exactly when their digests match. The `entry` belongs to `request`.
 
-`Supports`, `EstablishKey`, `ResultKind` and `Commit` return a value or fail, and the
-algorithm of the main specification that runs them names the error. `Derive` and `Order` raise
-`CREDENTIAL_NOT_ADMITTED_ERROR`. `Prove` raises `RESULT_NOT_PROVABLE_ERROR` in the cases of
-#mreq("VCQ-ANS-6") and `PROOF_CREATION_ERROR` otherwise. On a failed `Verify` step, Verify
-Answer Presentation raises `METHOD_PROOF_ERROR` and `Prove` raises `PROOF_CREATION_ERROR`.
+#table(columns:(1fr,1fr),
+  [Operation failing],[Error],
+  [`Supports`, `EstablishKey`, `ResultKind`, `Commit`],[The main specification defines the error for each caller.],
+  [`Derive`, `Order`],[`CREDENTIAL_NOT_ADMITTED_ERROR`],
+  [`Prove` step 1],[`RESULT_NOT_PROVABLE_ERROR`],
+  [Other failures in `Prove`, including failure of `Verify`],[`PROOF_CREATION_ERROR`],
+  [Any failed step of `Verify` in Verify Answer Presentation],[`METHOD_PROOF_ERROR`],
+)
 
 == Supports <sec-disc-supports>
 
-Inputs: `request`; `entry`. Output: ok, or a failure.
+`Supports(request, entry)` fails at the first unmet condition.
 
-+ If `request` has `holderBinding`, `statusPolicy`, `validityTime` or `earliestCreated`, fail
-  on a credential check.
-+ If `entry.parameters.suite` names no row of the method in Table 2, fail.
-+ Fail unless the implementation supports `cfg`, this exact pair of suite row and hash.
-+ If the issuer policy has another form than listed keys, or `signatureMode` lacks
-  `disclosed`, fail.
-+ If no trust requirement names the profile of `cfg` and lists a key of its key type, or
-  `cryptosuite` lacks the identifier of `cfg`, fail.
-+ For full disclosure: if the key table exceeds row 2 or row 3 of Table 6, or one of its
-  keys fails the key checks of the profile (#msec("sec-profile-rdfc")), fail.
-+ If the query is outside the method's column of Table 3 (#rref("DISC-3")), or
-  `maxPresentationBytes` is 0, or the query is ASK and `maxResultSize` is 0, fail.
-
-+ For selective disclosure: if `request` has `inputCommitment`, fail (#mreq("VCQ-ANS-3")).
-+ Return ok.
++ Require the request to omit all credential checks (`holderBinding`, `statusPolicy`, `validityTime`, `earliestCreated`).
++ Require `entry.parameters.suite` to name a row for this method in @tab-suites.
++ Require the implementation to support this exact configuration.
++ Require the listed-keys form of issuer policy and a `signatureMode` that includes `disclosed`.
++ Require a trust requirement naming the profile in `cfg` and listing a key of its type. Require `cryptosuite` to include the identifier in `cfg`.
++ For FD, enforce rows 2–3 of @tab-limits and require every key in the FD key table to pass the key checks in #msec("sec-profile-rdfc").
++ Apply #rref("DISC-3"). Fail if `maxPresentationBytes` is zero or if an ASK query has a `maxResultSize` of zero.
++ For SD, fail if `request.inputCommitment` is present (#mreq("VCQ-ANS-3")).
++ Return `ok`.
 
 == ResultKind <sec-disc-resultkind>
 
-`ResultKind(request, entry, mode)` determines the result kind for method selection and
-result checking.
+Method selection and result checking call `ResultKind(request, entry, mode)`.
 
-+ If `mode` is `disclosed`, return the kind for `entry.method` in #rref("DISC-4").
++ For `disclosed`, return the #rref("DISC-4") kind for `entry.method`.
 + Fail.
 
 == EstablishKey <sec-disc-establish>
 
-`EstablishKey(request, entry)` checks the entry against the method version at admission
-and verification.
+Admission and verification call `EstablishKey(request, entry)`.
 
-+ If `entry.verificationKey` contains any bytes, fail.
-+ If `entry.parameters` fails #rref("DISC-9"), fail.
++ Fail if `entry.verificationKey` contains any bytes.
++ Fail if `entry.parameters` violates #rref("DISC-9").
 + Return `ok`.
 
 == Derive <sec-disc-derive>
 
-In Create step 6 (#msec("sec-alg-create")), selective disclosure runs
-`Derive(request, entry, mode, policy, credential, plan)` for each chosen credential before
-Build Input Dataset, with `policy` the authorization set of Create step 5. `credential` is
-a held credential with its base proof or a held secured view, with the profile and issuer
-key that `held` gives for it. Both selective disclosure suite rows admit a held view,
-which the holder service selects as a whole. A `plan`, where the holder service made one
-in Create step 4, gives a list of JSON pointers for each chosen credential with a base
-proof. It is a completed selection, made without a search, so Create step 6 raises no
-`RESULT_NOT_PROVABLE_ERROR` for it: `Derive` validates it, `Order` tests distinctness
-(#rref("DISC-12")) and Create step 8 tests the presentation header and the answer.
+Before Build, step 6 of Create calls `Derive(request, entry, mode, policy, credential, plan)` for each selected SD credential.
+The parameter `policy` is the authorization set from step 5 of Create. The input `credential` is a held credential with a base proof or a held secured view. Its profile and issuer key come from `held`. Both SD suites accept held views selected whole by the holder service.
+The optional `plan` is a selection the holder service completes without search in step 4. It lists JSON pointers for each chosen credential with a base proof. In step 6 `Derive` validates the plan and `Order` checks distinctness. Create raises no `RESULT_NOT_PROVABLE_ERROR` for the plan at that step.
 
-+ Require `mode` to be `disclosed` and `credential` to carry exactly one proof, either
-  a base proof or a derived proof of the cryptosuite of `cfg`. Under `bbs-2023`, require
-  that the proof value header identifies the feature option `baseline` #cite("VC-DI-BBS").
-+ If the input carries a base proof, take its list of JSON pointers from `plan`, or let
-  the holder service choose one where there is no plan. Run Add
-  Derived Proof of the selected cryptosuite (#cite("VC-DI-ECDSA") or #cite("VC-DI-BBS"))
-  with the document obtained by removing `proof` from `credential`, the base proof as the
-  proof, the list as the selective pointers and the context loader
-  (#msec("sec-issuance-model")) as the document loader. Its conversion to RDF follows
-  step 3 of #msec("sec-profile-rdfc"): JCS lexical forms for `@json` values, lower-case
-  language tags.
-  Under `bbs-2023`, also supply `featureOption` with the value `"baseline"`.
-  If the request binding of `cfg` is _presentation header_, supply $h$ as that header.
-  Require success and replace `credential` with the returned derived credential.
-+ Run Obtain Credential Graph with the profile of `cfg` (#msec("sec-profile-sd")),
-  `credential` as a JSON text and `keyFor` mapping each verification method IRI to
-  its key in `policy`. Require success.
-+ Return `credential`.
++ Require `disclosed` mode and exactly one proof on `credential`. Require a base or derived proof of the suite in `cfg` and, for BBS, a `baseline` proof value header.
++ For a base proof, take the credential’s JSON pointer list from `plan` or, without a plan, let the holder service choose it.
+  Run the suite’s Add Derived Proof (#cite("VC-DI-ECDSA") or #cite("VC-DI-BBS")). Supply `credential` minus `proof` as the document, the base proof as the proof, the list as the selective pointers and the context loader as the document loader.
+  Convert to RDF per #msec("sec-profile-rdfc") step 3 with JCS lexical forms for `@json` and lowercase language tags.
+  For BBS, set `featureOption` to `"baseline"`. If `cfg` binds by presentation header, supply `h` as `presentationHeader` (#rref("DISC-18")).
+  Require success and replace the credential with the derived credential.
++ Run Obtain Credential Graph (#msec("sec-profile-sd")) with the profile in `cfg`, the credential’s JSON text and a function `keyFor` that maps each verification method IRI to its key in `policy`. Require success.
++ Return the credential, preserving held views unchanged.
 
-#issue(6)[
-  The imported algorithms leave choices that can make verifiers disagree about the
-  same proof. #cite("VC-DI-ECDSA") parses a 36-byte proof-scoped public key where its
-  examples carry 35 bytes, and permits two readings of the input to the signature check.
-  #cite("VC-DI-BBS") cites a superseded draft of #cite("CFRG-BBS") and leaves open how
-  to compress the blank node label map and pass the presentation header. For full
-  disclosure, #cite("RFC8032") permits two Ed25519 verification equations.
-  Profiles that fix the bytes, algorithms and equation, together with the vectors of
-  Issue 4, would resolve these differences.
-]
+== Readings of the imported algorithms <sec-disc-readings>
+
+#rid("DISC-21") P and V MUST apply the following readings. For baseline `bbs-2023`, use the derived-proof format of #cite("VC-DI-BBS") (10 September 2026) and the operations of #cite("CFRG-BBS") draft 15.
+
+- For `ecdsa-sd-2023`, step 4 of `parseDerivedProofValue` (#cite("VC-DI-ECDSA") §3.5.8) requires exactly 35 bytes for component two, replacing 36 per #msec("sec-profile-sd"). Retain all other checks.
+  This component (`proofScopedPublicKey`) is the P-256 Multikey encoding of the proof-scoped public key (`0x80 0x24` followed by the 33-byte compressed point).
+  Verify the base signature under the issuer key over `proofConfigurationHash ‖ proofScopedPublicKey ‖ SHA-256(concatenated mandatory N-Quads)`.
+  Verify each other disclosed N-Quad under the proof-scoped key over its UTF-8 bytes.
+- The label map in a derived `bbs-2023` proof value is an injective Concise Binary Object Representation (CBOR) map with unsigned integer keys `i` and unsigned integer values `n` (#cite("VC-DI-BBS") §§3.2.3–3.2.4).
+  Decompression expands each pair to `c14n<i> → b<n>` in shortest decimal notation. Compression reverses this mapping. The expanded keys are exactly the view’s canonical labels.
+- BBS ProofVerify (#cite("CFRG-BBS") §3.5.4) receives the derived proof’s presentation header unchanged. For held views, check #rref("DISC-18") at step 8 of Create, step 1 of a direct call to `Prove` and step 6 of `Verify`.
+- FD Ed25519 #cite("RFC8032") uses strict verification per #enc("ENC-13"). Omit multiplication by cofactor eight and reduce the challenge modulo the Ed25519 base point order.
 
 == Order <sec-disc-order>
 
-`Order` admits each credential to the configuration and fixes the sequence $C$
-(#msec("sec-alg-dataset"), step 2). Inputs: `request`; `entry`; `mode`; `credentials` (the
-admitted credentials, each with its credential graph, its issuer record and, for selective
-disclosure, its derived proof). Output: $C$. Error:
-`CREDENTIAL_NOT_ADMITTED_ERROR`.
+Step 2 of Build calls `Order(request, entry, mode, credentials)` on admitted credentials. Each credential comes with its graph, its issuer record and, for SD, its derived proof.
+#mreq("VCQ-DAT-5") distinguishes credentials by issuer and converted quads independently of salt. Build checks whole credentials and applies #rref("DISC-12") to views at step 2.
 
-#rid("DISC-17")
-A prover #strong[MUST] refuse, and a verifier component #strong[MUST] reject, a credential
-whose issuer record has another profile or identifier than `cfg`, or a key of another type.
-Under `bbs-2023` they #strong[MUST] also refuse or reject a derived proof whose proof value
-header identifies a feature option other than `baseline` #cite("VC-DI-BBS"). For full
-disclosure they #strong[MUST] also refuse or reject a credential whose issuer record's
-`signedMessage` differs from its proof-configuration hash followed by its document hash.
+#rid("DISC-17") P MUST refuse and V MUST reject a credential if any of these conditions holds.
 
-#rid("DISC-12")
-For selective disclosure, a prover #strong[MUST] refuse, and a verifier component
-#strong[MUST] reject, two derived credentials that can be views of one base proof. Under
-`ecdsa-sd-2023` these are two credentials whose derived proofs have equal base-proof
-identities (Table 2). Under `bbs-2023` they are two credentials whose issuer records have
-equal `issuer` values. A new `bbs-2023` derivation randomizes `bbsProof`, and no value of
-the derived proof identifies its base proof uniquely.
+- The issuer record differs from `cfg` in profile, identifier or key type.
+- A derived BBS proof lacks the `baseline` proof value header.
+- For FD, the issuer record’s `signedMessage` differs from `proofConfigurationHash ‖ documentHash`.
 
-For selective disclosure, Build step 2 uses #rref("DISC-12") to establish
-#mreq("VCQ-DAT-5"). Under `bbs-2023` views from different issuers come from different
-credentials. Under `ecdsa-sd-2023` views with different base-proof identities come from
-different credentials on the premise that each issuer creates one base proof per credential
-graph (Issue 2). This is the issuer premise of #mreq("VCQ-DAT-5"), on which credential
-authenticity (S1 in @sec-disc-sec-soundness) depends.
+#rid("DISC-12") P MUST refuse and V MUST reject SD pairs possibly sharing a base proof. This condition holds exactly when base-proof identities match (`ecdsa-sd-2023`) or issuer records have equal `issuer` values (`bbs-2023`).
 
-+ If `mode` is other than `disclosed`, raise the error.
-+ If a credential fails #rref("DISC-17"), raise the error.
-+ For selective disclosure, if two credentials fail #rref("DISC-12"), raise the error.
-+ For full disclosure, let the `orderKey` of a credential be its document hash. For selective
-  disclosure, let it be the view hash followed by the base-proof identity, which Table 2
-  locates in the derived proof, or the view hash alone under `bbs-2023`.
-+ Return the credentials in ascending order of `orderKey`.
++ Fail unless `mode` is `disclosed`.
++ Fail on any violation of #rref("DISC-17").
++ For SD, fail if any pair violates #rref("DISC-12").
++ For FD, set `orderKey` to `documentHash`. For SD, use `viewHash` followed by the base-proof identity where defined, or `viewHash` alone for `bbs-2023` (@tab-suites).
++ Return the credential sequence `C` in ascending byte order of `orderKey`.
 
 == GraphName and blank node labels <sec-disc-names>
 
-`GraphName(request, entry, i)` supplies the name of the credential graph at zero-based
-index $i$ in $C$ to Build Input Dataset. Indices use decimal digits with the shortest
-spelling.
+`GraphName(request, entry, i)` returns to Build a blank node labeled `g` followed by the shortest decimal spelling of the zero-based index `i` in `C`.
 
-+ Return the blank node with label `g` followed by the decimal representation of $i$.
-
-
-#rid("DISC-13") In Build step 3 the prover and verifier component #strong[MUST] replace
-each canonical blank node label $ell$ in credential graph $G_i$ by `c` followed by the
-decimal representation of $i$, `_` and $ell$, in that order. For example, `c14n0` in
-$G_0$ becomes `c0_c14n0`.
+#rid("DISC-13") At step 3 of Build, P and V MUST replace each canonical blank node label `ℓ` in the graph at index `i` with the string formed by `c`, the shortest decimal spelling of `i`, `_` and `ℓ` in that order.
 
 == Commit <sec-disc-commit>
 
-`Commit(request, entry, policy, mode, C, salt)` returns the dataset commitment $k$ for
-Create step 9 and `Verify` step 7, or fails. `policy` is the authorization set determined
-by the listed keys of `request` (#msec("sec-alg-policy"), step 3), $C$ is the ordered
-sequence with issuer records, and the admissible salts are the 32-byte strings with at
-least one nonzero byte. `Commit` fails if `mode` is other than `disclosed` or `salt` is
-not admissible.
+`Commit(request, entry, policy, mode, C, salt)` returns `k` to step 9 of Create and step 7 of `Verify`.
+Step 3 of Resolve Issuer Policy (#msec("sec-alg-policy")) computes the authorization set `policy` from the stored request’s listed keys. The sequence `C` has length `n` and includes the ordered issuer records.
+Fail unless `mode` is `disclosed` and the salt contains exactly 32 bytes with at least one nonzero byte.
+In the layouts below, `H` denotes the effective hash. A `for each` clause concatenates its items in the order of `C`.
 
-#rid("DISC-15") For an agreed commitment the prover #strong[MUST] use the agreed salt.
-Otherwise the prover #strong[MUST] draw 32 bytes uniformly at random from a source
-suitable for key generation, drawing again on an all-zero value.
+#rid("DISC-15") P MUST use the agreed salt for an agreed commitment. Otherwise draw 32 bytes uniformly at random from a source suitable for key generation and retry on all zeros.
 
-In each construction below, hash the indicated bytes with the entry's effective
-in-proof hash. A repetition contributes the concatenation of its items in the specified
-order. Let $n$ be the length of $C$.
+*FD*
 
-*Full disclosure*
++ Compute `policyDigest` by applying `H` to the concatenation in #link("../zksparql-zkvm-method/#req-zkvm-15")[ZKVM-15] of the zkVM specification #cite("ZKSPARQL-ZKVM").
+  Use the tag for `cfg` in @tab-suites as the suite string. Mode `disclosed` omits the revealed item. Include the zkVM dataset rule, the fourteen capacities from Table 9 of that specification, `EVALUATION` and the ordered FD key table. Encode issuer and verification method IRIs in UTF-8 and keys as in @tab-suites.
 
-+ Apply the entry's effective in-proof hash to the concatenation specified by
-  #link("../zksparql-zkvm-method/#req-zkvm-15")[ZKVM-15] of #cite("ZKSPARQL-ZKVM"), and
-  let `policyDigest` be the result. Its inputs are the tag of `cfg` (Table 2) as the suite string\; mode
-  `disclosed`, which omits the item of revealed mode\; the fourteen integers that Table 9 of
-  #cite("ZKSPARQL-ZKVM") numbers as capacities\; `EVALUATION` as the limits text\; and the key table,
-  in its order, with the UTF-8 bytes of the two IRIs of each entry and the key bytes
-  specified by `cfg`.
+  For the capacities, use the maxima in rows 1–9 of @tab-limits, then `128, 16384, 20480`, then the maxima in rows 10–11.
+  `EVALUATION` is the #link("../zksparql-zkvm-method/#sec-zkvm-entry")[zkVM limits text] with every evaluation limit at its maximum. Only this digest uses the three extra constants and the text.
++ Return the following digest as `k`, retaining the literal domain even for `ecdsa-rdfc-2019`.
 
-+ Return $k$, the digest of the following bytes. Every full disclosure configuration
-  uses the first string exactly as written, including when `suite` is `ecdsa-rdfc-2019`.
-
-  #text(size: 9pt)[
-    ```
-    "sparq:proved-evaluator:authenticated-rdf:eddsa-rdfc-2022:scoped-union:v5" ‖ 0x00
+  ```
+  H("sparq:proved-evaluator:authenticated-rdf:eddsa-rdfc-2022:scoped-union:v5" ‖ 0x00
     ‖ policyDigest ‖ salt ‖ u32le(n)
-    ‖ for each credential of C: documentHash ‖ proofConfigurationHash
-    ```
-  ]
+    ‖ for each credential of C: documentHash ‖ proofConfigurationHash)
+  ```
 
-`EVALUATION` is the limits text of #cite("ZKSPARQL-ZKVM") (`sec-zkvm-entry`) with
-every evaluation limit at its largest value.
+FD commits to ordered canonical documents and canonical proof configurations (#mreq("VCQ-STM-3")), excluding signatures, JSON spelling and accepted profile sets in trust requirements.
+Two distinct inputs with the same digest under one hash constitute a #dfn[collision].
 
-The fourteen integers of step 1 are the limits in rows 1 through 9 of Table 6, the
-constants 128, 16384 and 20480, then the limits in rows 10 and 11. The three constants
-and `EVALUATION` encode limits of the zkVM method. Here they serve solely as digest
-inputs.
+For inputs that both methods admit, FD and zkVM produce byte-identical values of `policyDigest` (#link("../zksparql-zkvm-method/#sec-zkvm-guest-request")[ZKVM-15]) and `k` (#link("../zksparql-zkvm-method/#sec-zkvm-commit")[ZKVM-22]) under these conditions. An agreed commitment remains subject to the request’s signature mode (#mreq("VCQ-REQ-20")).
 
-The committed data (#mreq("VCQ-STM-3")) of full disclosure are, for each credential of $C$
-in order, its canonical document and canonical proof configuration. They omit the issuer
-signature and the JSON spelling of each credential. The canonical documents determine the
-ordered credential graphs up to blank-node renaming, and with them the issuer IRIs, as
-#mreq("VCQ-REQ-20") requires of an agreed commitment. Two hashes digest them: SHA-256 gives
-the document hash and the proof-configuration hash, and the effective in-proof hash gives
-$k$. A #dfn[collision] of a hash is a pair of distinct inputs with the same digest. Barring a collision of either, $k$ fixes the committed data, the salt, and the issuer, verification
-method and key bytes of each key-table entry. The sets of profiles accepted by trust
-requirements lie outside it.
-
-*Agreement with the zkVM method.* In #cite("ZKSPARQL-ZKVM") a program evaluates the
-query on credentials kept by the holder, and the verifier checks evidence of that
-execution. For inputs both methods admit, its `policyDigest` (ZKVM-15,
-`sec-zkvm-guest-request`) and $k$ (ZKVM-22, `sec-zkvm-commit`) equal the full disclosure
-values byte for byte under all six conditions below.
-
-- Both entries have the same effective in-proof hash, SHA-256 for zkVM version 5
-  (ZKVM-34, `sec-zkvm-hash`).
-- The zkVM entry names the cryptosuite of `cfg`.
+- The effective hashes match. Version 5 of zkVM fixes SHA-256 (#link("../zksparql-zkvm-method/#sec-zkvm-hash")[ZKVM-34]).
+- The zkVM entry names the `cfg` suite.
 - The zkVM presentation uses hidden mode.
-- The zkVM limits have the values of the fourteen integers and `EVALUATION` above.
-- The two methods derive the same key table. In particular this holds when every trust
-  requirement listing a key of the type of `cfg` names `vcq:DataIntegrityRdfc`.
-- Both computations use the same salt and the same ordered canonical documents and
-  canonical proof configurations.
+- The zkVM limits equal the capacities and `EVALUATION` above.
+- The derived key tables match. It suffices that every trust requirement listing a key of the `cfg` type names `vcq:DataIntegrityRdfc`.
+- The salt, ordered canonical documents and canonical proof configurations match.
 
-An agreed commitment remains subject to #mreq("VCQ-REQ-20") for the signature mode of
-its request.
+*SD*
 
-*Selective disclosure*
-
-+ Return $k$, the digest of the following bytes.
++ Return the following digest as `k` with the literal domain unchanged.
 
   ```
-  "sparq:selective-disclosure:v1" ‖ 0x00 ‖ salt
-  ‖ for each credential of C: viewHash
+  H("sparq:selective-disclosure:v1" ‖ 0x00 ‖ salt
+    ‖ for each credential of C: viewHash)
   ```
 
-The committed data of selective disclosure are the canonical documents of the views in
-the order of $C$. They omit the derived proofs, the base-proof identities, the JSON
-spellings and the underlying credentials. The effective in-proof hash alone digests them,
-in the view hashes and in $k$. Barring a collision of it, $k$ fixes the committed data and
-the salt: views of two different credentials that show the
-same graph give the same $k$ for the same salt.
+SD commits to ordered canonical view documents (#mreq("VCQ-STM-3")), excluding derived proofs, base-proof identities, JSON spelling and underlying credentials.
+Identical visible graphs and salt give identical `k` across source credentials.
 
+Absent collisions in @tab-security’s commitment hashes, `k` fixes ordered committed data, salt and, for FD, all key-table issuers, verification methods and key bytes #cite("ZKSPARQL-SECURITY").
 
 == Prove <sec-disc-prove>
 
-Create step 12 calls `Prove(request, entry, statement, witness)` to produce the method
-proof bytes, and takes no release approval (#msec("sec-operations")). The witness consists
-of the disclosed credentials in $C$ and the salt.
-For selective disclosure the credentials are the outputs of `Derive`.
+Step 12 of Create calls `Prove(request, entry, statement, witness)`. Release approval is not an input.
+The witness consists of the salt and the disclosed credentials in `C`. For SD, these credentials are the outputs of `Derive`.
 
-+ For selective disclosure, if the witness is in either case of the closed list in
-  @sec-disc-queries, raise `RESULT_NOT_PROVABLE_ERROR`.
-
-+ Form a disclosure frame as in #rref("DISC-11") with $h$, the disclosed credentials
-  in any order and the salt.
-+ Serialize the frame as a UTF-8 JSON text. Let `proofBytes` be the resulting bytes.
-+ Run `Verify(request, entry, statement, proofBytes)`. On failure raise
-  `PROOF_CREATION_ERROR`.
++ If either SD exception in @sec-disc-queries applies, raise `RESULT_NOT_PROVABLE_ERROR`.
++ Form the frame specified by #rref("DISC-11") with `h`, the credentials in any order and the salt.
++ Serialize the frame as UTF-8 JSON to obtain `proofBytes`.
++ Require `ok` from `Verify(request, entry, statement, proofBytes)`.
 + Return `proofBytes`.
 
 == Verify <sec-disc-verify>
 
-`Verify(request, entry, statement, proofBytes)` checks a method proof against the
-statement in Verify Answer Presentation step 13 and in `Prove` step 4. It reads neither
-the time nor local trust material, so it takes no verifier environment
-(#msec("sec-operations")). Its keys come from the stored request.
+`Verify(request, entry, statement, proofBytes)` takes its keys from the stored request. It takes no verifier environment and reads neither the time nor local trust material.
 
-#rid("DISC-18") When the request binding of `cfg` is _presentation header_, the prover
-#strong[MUST] use the 32 bytes of $h$ as the presentation header of every derived proof
-and the verifier component #strong[MUST] reject any derived proof whose presentation
-header differs from $h$.
+#rid("DISC-18") Where `cfg` requires header binding, P MUST set every derived proof’s presentation header to the 32 bytes of `h`. V MUST reject mismatches.
 
-+ Run `Supports(request, entry)` and `EstablishKey(request, entry)`, in order.
-  Require `ok` from both.
-+ Run `Parse(proofBytes)` to obtain `frameDigest`, `credentials` and `salt`.
-+ Let `policy` be the authorization set computed from the stored request's listed keys
-  by step 3 of Resolve Issuer Policy (#msec("sec-alg-policy")). Require all of the
-  following.
-  - `statement.request` equals `request`.
-  - `statement.entry` has the same `method`, `verificationKey` and `parameters` as
-    `entry`. For this comparison an absent `inProofHash` equals explicit SHA-256
-    (#mreq("VCQ-HASH-2")). The request digest covers the entry as received.
-  - `frameDigest` equals $h$.
-  - `statement.policy` and `policy` have the same entries.
-  - `statement.signatureMode` is `disclosed`.
-  - `statement.revealedRecords` is the empty sequence.
-  - `statement.resultKind` equals `ResultKind(request, entry, disclosed)`.
-+ Require the credential count to be at most the limit in row 1 of Table 6 and `salt`
-  to contain at least one nonzero byte.
-+ Run Build Input Dataset with `request`, `entry`, `policy`, mode `disclosed` and each
-  member of `credentials` as a JSON text with the profile of `cfg`. Let $C$, $D$ and
-  the ordered issuer records be the returned sequence, input dataset and records.
-+ If `cfg` requires a presentation header, check #rref("DISC-18") for every derived
-  proof.
-+ Require that `Commit(request, entry, policy, disclosed, C, salt)` succeeds and equals
-  `statement.inputCommitment` byte for byte.
-+ Evaluate `request.query` over $D$ as in @sec-disc-queries. Apply the following case
-  and require `statement.result` to equal the resulting `CanonicalResult` bytes.
-  - For full disclosure ASK, use the canonical result of the returned boolean.
-  - For full disclosure SELECT, order the solutions by #rref("DISC-5") and use the
-    canonical result of that sequence, assigning result blank node labels by first
-    occurrence.
-  - For selective disclosure, require the boolean `true` and use the canonical result
-    of `true`.
+#rid("DISC-22") `Verify` MUST read from `request` only values determined by the stored request’s canonical N-Quads.
+
++ Require `ok` from `Supports(request, entry)` and then from `EstablishKey(request, entry)`.
++ Enforce @tab-limits row 12 on `proofBytes`. Obtain `frameDigest`, `credentials` and `salt` from `Parse(proofBytes)`.
++ Resolve `policy` per @sec-disc-commit. Require every comparison below.
+
+  #table(columns:(auto,1fr),
+    [Value],[Required match],
+    [`statement.request`],[`request` by digest],
+    [`statement.entry`],[`entry` in `method`, `verificationKey` and `parameters`. Only this comparison equates absent `inProofHash` with explicit SHA-256 (#mreq("VCQ-HASH-2")). The request digest covers the entry as received.],
+    [`frameDigest`],[`h`],
+    [`statement.policy`],[Same entries as `policy`],
+    [`statement.signatureMode`],[`disclosed`],
+    [`statement.revealedRecords`],[Empty sequence],
+    [`statement.resultKind`],[`ResultKind(request, entry, disclosed)`],
+  )
++ Check @tab-limits row 1 and require a nonzero salt byte.
++ Run Build on `request`, `entry`, `policy`, `disclosed` and each credential’s JSON text with the profile in `cfg`. Obtain `C`, the dataset `D` and the ordered issuer records.
++ Check #rref("DISC-18") for each applicable derived proof.
++ Require `Commit(request, entry, policy, disclosed, C, salt)` to succeed and equal `statement.inputCommitment` bytewise.
++ Evaluate `request.query` over `D` per @sec-disc-queries with #rref("DISC-19") and #rref("DISC-23"). Require `statement.result` to equal the following `CanonicalResult` bytes.
+
+  #table(columns:(auto,1fr),
+    [FD ASK],[Use the canonical encoding of the returned boolean.],
+    [FD SELECT],[Use the canonical sequence from #rref("DISC-5"). Assign result blank node labels at the first occurrence of each blank node.],
+    [SD ASK],[Require the boolean `true` and use its canonical encoding.],
+  )
 + Return `ok`.
 
 == Parse <sec-disc-parsing>
 
-`Parse(proofBytes)` decodes the frame for `Verify`. Failure of any test fails `Verify`.
+Any failed test in `Parse(proofBytes)` fails `Verify`.
 
-+ Parse the entire byte sequence as one UTF-8 JSON text meeting #mreq("VCQ-DOC-1"),
-  including inside each credential.
-+ Require a top-level object and a `dataset` object with exactly their respective
-  member sets from #rref("DISC-11").
-+ Require `request_digest` and `dataset.salt` each to be an array of exactly 32 numbers
-  whose original tokens have the form and range of #rref("DISC-11"). Decode the arrays in order to
-  byte strings `frameDigest` and `salt`, respectively.
-+ Let `credentials` be `dataset.credentials`. Require an array of one or more objects.
++ Parse all bytes as one UTF-8 JSON text under #mreq("VCQ-DOC-1") at every depth including credentials.
++ Require top-level and `dataset` objects with exactly the #rref("DISC-11") members.
++ Require `request_digest` and `dataset.salt` to be arrays of 32 numbers. Check the original tokens and ranges per #rref("DISC-11"). Decode the arrays in order into the byte strings `frameDigest` and `salt`, respectively.
++ Require a nonempty array of objects in `dataset.credentials` and call it `credentials`.
 + Return `frameDigest`, `credentials` and `salt`.
 
-= Security Considerations <sec-disc-security>
-
+= Security considerations <sec-disc-security>
 This section is non-normative.
 
-== What the verifier has to trust <sec-disc-sec-trust>
+== Trust assumptions <sec-disc-sec-trust>
 
-The verifier chooses which keys to list for each issuer. The inference from a successful
-check to a statement signed by that issuer rests on four conditions.
+Inferring that the issuer signed the data requires correctly listed keys, correct verification, EUF-CMA for issuer and proof-scoped keys, destruction of proof-scoped private keys after signing, BBS proof soundness where applicable and collision resistance for SHA-256 and the selected hash #cite("ZKSPARQL-SECURITY").
 
-- The signature scheme is unforgeable (EUF-CMA) for the keys used. The schemes are Ed25519
-  #cite("RFC8032"), ECDSA on P-256 #cite("FIPS186-5") and BBS over BLS12-381
-  #cite("CFRG-BBS"). For `ecdsa-sd-2023` this condition covers each proof-scoped key
-  pair as well as the issuer key. The issuer destroys the proof-scoped private key after
-  signing. Anyone retaining it could add signed N-Quads to a view.
-// privacy-claims-allow: BBS proof soundness is a trust assumption qualified by Bb and Issue 3.
-- The verifier assumes #dfn[BBS proof soundness]: a BBS proof verifies only if its
-  producer knew a valid signature and the message scalars of the signed messages. Whether
-  the producer knew the withheld messages themselves stays open.
-- SHA-256 and the effective in-proof hash are collision resistant: premises CR-SHA256
-  and, for Poseidon2-BN254, CR-P2 of the glossary of #msec("sec-premises").
-- The verifier's software correctly processes JSON-LD with its fixed context copies,
-  canonicalizes RDF with RDFC-1.0, verifies the selected cryptosuite and evaluates SPARQL.
-
-A verifier that lists an `ecdsa-sd-2023` key also relies on its issuer to create one base
-proof per credential graph, the premise of credential authenticity for views under that
-suite (@sec-disc-order).
+DA4 assumes correct software. DA5 assumes the cryptographic claims in @tab-security under their stated conditions. DA6 assumes conforming holder output and independent randomness for the salt and BBS proofs #cite("ZKSPARQL-SECURITY").
 
 == Soundness and completeness <sec-disc-sec-soundness>
 
-*Soundness.* An accepted frame supplies a witness directly. Let $C$ be the sequence
-recovered in `Verify` step 5 and $s$ the salt read in step 2. Subject to the premises
-below, the probability of acceptance in the absence of a witness $(C, s)$ for the
-relation of #mreq("VCQ-STM-1") is zero. The checks establish
-the four conditions of Definition 6 (#msec("sec-statement")).
+For each stored request and entry with one to four credentials, the probability of acceptance without a witness satisfying S1–S4 (#msec("sec-statement"), Definition 6) is zero under DA4 and, for `ecdsa-sd-2023`, DA2 (@tab-security, #mreq("VCQ-STM-1"), #cite("ZKSPARQL-SECURITY")).
 
-- *S1, authentic.* In step 5, Build Input Dataset ran Obtain Credential Graph with
-  authorization-set keys for each credential, including any that contributed no match.
-  It checked #mreq("VCQ-AUT-1") and #rref("DISC-17"), and #mreq("VCQ-DAT-5") for whole
-  credentials. For views, #rref("DISC-12") establishes #mreq("VCQ-DAT-5") as
-  @sec-disc-order states (Issue 2).
-- *S2, committed.* Step 7 computed $k$ from $C$ and $s$. Its binding covers the values
-  that @sec-disc-commit lists, subject to collision resistance of the effective in-proof
-  hash and, for full disclosure, SHA-256.
-- *S3, answered.* Step 8 compared the presented bytes with the one canonical result
-  over the whole graphs for full disclosure. For selective disclosure it found a
-  solution on the dataset $V$ of views. The query belongs to the monotone fragment,
-  so under the monotonicity lemma `true` is a contained result meeting
-  #mreq("VCQ-ANS-2").
-- *S4, within bounds and checked.* Steps 1, 4 and 5 enforced the request limits.
-  Verify Answer Presentation checked `maxResultSize` before calling `Verify`.
-  Step 1 admits only requests free of credential checks.
-
-Concluding that the issuer signed the data also rests on the conditions of
-@sec-disc-sec-trust. S3 is independent of the base-proof premise of S1, since the result
-is evaluated over the disclosed graphs.
-
-*From views to whole credentials.* For a selective disclosure result, consider the
-following four premises.
-
-+ Each view embeds in the graph secured by its base proof by an injective renaming of
-  blank nodes, a map that keeps distinct blank nodes distinct.
-+ Different views in $C$ come from different base proofs.
-+ Each issuer makes one base proof per credential, with identity as in
-  #mreq("VCQ-DAT-5").
-+ Each whole credential graph passes #msec("sec-conversion") with the issuer of its view.
-
-Build the whole dataset in the order of the views. The separate blank node scopes let
-the individual maps combine into one injective map. It preserves each graph name.
-Because the issuers agree, it also preserves the triples of `vcq:verifiedIssuers`.
-Thus the whole dataset contains $V$, and the lemma carries the ASK solution to it.
-
-#issue(2)[
-  The first premise needs an analysis of how the cryptosuites' label maps preserve
-  the embedding. The second relies on the proof-scoped public key for `ecdsa-sd-2023`
-  and on one credential per issuer for `bbs-2023`. Relaxing the latter rule requires an
-  identity that survives derivation. The last two premises depend on issuer conduct.
-  Two base proofs of one graph could count twice, and a second credential root in a
-  whole graph could prevent construction of the dataset; the first would also void S1
-  under `ecdsa-sd-2023`. For `FILTER`, Issue 1 of
-  #msec("sec-lemma-proof") also leaves open whether every comparison in Table 3 preserves
-  its value or error under injective blank node renaming. Closing this issue requires
-  the label and filter analyses and an identity the verifier can compare, such as a
-  required IRI for the credential root.
-]
-
-*Assurance.* The monotonicity lemma is _proved_ for patterns without `FILTER` in
-#msec("sec-lemma-proof"). Verification of derived proofs is _tested_ for conformance
-against two published examples per cryptosuite, using the published presentation
-headers for BBS. Verification of `ecdsa-rdfc-2019` is _tested_ against one published
-credential. These tests use the implementation's RDF form (Table 8). The remaining
-steps, including the verifier's recomputation, are _assumed_.
-
-#issue(3)[
-  The argument assumes correct conversion from JSON-LD to the credential graph,
-  `eddsa-rdfc-2022` verification, dataset construction, commitments, agreement of query
-  evaluation with Definition 2, and comparison of canonical results. It also depends
-  on the claims marked _assumed_ in Table 7, among them the ECDSA signing assumptions
-  (code Ec), on the agreement of evaluators on datatypes (Issue 7), and on the premise
-  that every value that `Verify` reads from `request` is determined by the canonical
-  N-Quads of the stored request. The evidence needed comprises the vectors of Issue 4, differential tests
-  against a second SPARQL 1.2 implementation and an analysis of each cryptosuite as a
-  whole under the assumptions of Table 7.
-]
-
-*Completeness.* Take the premises of #mreq("VCQ-STM-2") and a witness of the entry's
-configuration (#rref("DISC-17")) outside the two selective disclosure exceptions of
-@sec-disc-queries. Both services also count rows 10 and 11 of Table 6 alike (Issue 1) and
-interpret the cryptosuite algorithms alike (Issue 6).
-
-For an already derived credential `Derive` checks and returns the same credential.
-A holder with the base proof can instead derive a fresh proof for $h$ to satisfy the
-header condition. Given the request and entry, $C$ and $s$ determine the dataset,
-commitment and result by Build, `Commit`, #rref("DISC-5") and #rref("DISC-19").
-Consequently `Prove` can serialize the witness and pass its own `Verify` check, and
-the verifier service obtains the same result. This argument is _assumed_ (Issue 3).
+Completeness assumes #mreq("VCQ-STM-2") and DA4. A witness meeting the configuration and limits yields an accepted proof outside the two SD exceptions (@sec-disc-queries, #cite("ZKSPARQL-SECURITY")).
 
 == Binding and possession <sec-disc-sec-binding>
 
-*Binding* (#mreq("VCQ-STM-4")). The methods bind each field directly
-(#mreq("VCQ-STM-6")): `Verify` recomputes it from the request and the frame (@sec-disc-verify). For
-one request and entry, a frame determines the commitment and the canonical result, the
-policy follows from the request, and the other three fields are constants. A request has
-one entry per method (#mreq("VCQ-REQ-14")), and the two methods accept different issuer
-proofs, so verifier components with the same datatype recognition and comparison rules
-accept a frame for one statement of a request (Issue 7). Two stored requests count
-as one request when their canonical N-Quads are equal, since $h$ is the SHA-256 digest of
-those bytes. Acceptance for two requests with different canonical N-Quads needs a
-SHA-256 collision. Assurance: _assumed_, on the determinism of the algorithms and on
-`Verify` reading from `request` only values that the canonical N-Quads determine
-(Issue 3).
-
-*Possession.* Under full disclosure and `ecdsa-sd-2023`, no value of a method proof depends
-on both the request and a secret of its producer: whoever has the disclosed credentials, a
-verifier that received them included, can form a method proof for another request that they
-satisfy. Under `bbs-2023` a derived proof verifies for one presentation header. Assuming
-BBS proof soundness, a derived proof for $h$ was generated by a party that knew a valid
-BBS signature and its message scalars, after the request was created if its challenge was
-unpredictable until then. Whether that party knew the withheld messages or held the
-serialized base proof stays unknown, and so does who assembled the frame. A recipient of the derived proof can still
-assemble a frame of its own, for that request alone.
-
+Binding a frame directly to one statement assumes DA4 and SHA-256 collision resistance for `h` (#mreq("VCQ-STM-4"), #mreq("VCQ-STM-6"), #cite("ZKSPARQL-SECURITY")).
+Only BBS offers conditional evidence of post-request possession (@tab-declaration row 15, @tab-security code G).
 
 == Security by configuration, classical and quantum <sec-disc-sec-table>
 
-Table 7 uses the adversaries of #msec("sec-adversaries"). The left column of each pair
-is classical (Cl.) and the right quantum (Qu.). A quantum adversary can also keep
-today's presentations for later analysis. Panel (a) gives the four configurations whose
-in-proof hash is SHA-256 and panel (b) the four whose in-proof hash is Poseidon2-BN254.
-The panels differ in the two commitment rows alone. Commitment binding covers the values
-that @sec-disc-commit lists. Codes joined by a comma require both conditions. Ed, Ec, Sd and Bb each also
-require H.
-
-(a) In-proof hash `urn:sparq:vcq:hash:sha-256`
+In @tab-security each pair gives classical then quantum assurance (#msec("sec-adversaries")). A comma requires both conditions. Ed, Ec, Sd and Bb also require H.
 
 #compact[
-  #table(
-    columns: (3.8fr,) + (1fr,) * 8, inset: 2.7pt,
-    table.header(
-      table.cell(rowspan: 2)[*Property*],
-      table.cell(colspan: 2)[*`eddsa-rdfc-2022`*],
-      table.cell(colspan: 2)[*`ecdsa-rdfc-2019`*],
-      table.cell(colspan: 2)[*`ecdsa-sd-2023`*],
-      table.cell(colspan: 2)[*`bbs-2023`*],
-      [*Cl.*], [*Qu.*], [*Cl.*], [*Qu.*], [*Cl.*], [*Qu.*], [*Cl.*], [*Qu.*],
-    ),
-    [Issuer authenticity], [Ed], [Q], [Ec], [Q], [Sd], [Q], [Bb], [Q],
-    [Result is an answer over the disclosed dataset], [R], [R], [R], [R], [R], [R], [R], [R],
-    [`true` extends to whole credentials], [n/a], [n/a], [n/a], [n/a], [Sd, I], [Q], [Bb, I], [Q],
-    [Statement binding], [B], [Bq], [B], [Bq], [B], [Bq], [B], [Bq],
-    [Commitment binding], [H], [Hq], [H], [Hq], [H], [Hq], [H], [Hq],
-    [Commitment hiding from a party without the method proof], [C], [Cq], [C], [Cq], [C], [Cq], [C], [Cq],
-    [Hiding of withheld N-Quad content], [n/a], [n/a], [n/a], [n/a], [W], [Wq], [Z, W], [Z, Wq],
-    [Unlinkable presentations], [L], [L], [L], [L], [L], [L], [L], [L],
-    [Evidence of possession after request creation], [N], [N], [N], [N], [N], [N], [G], [Q],
-    [Acceptance at most once per challenge], [M], [M], [M], [M], [M], [M], [M], [M],
-  )
+#figure(table(columns:(1fr,auto,auto,auto,auto),
+  table.header([Property],[`eddsa-rdfc-2022`],[`ecdsa-rdfc-2019`],[`ecdsa-sd-2023`],[`bbs-2023`]),
+  [Issuer authenticity],[Ed/Q],[Ec/Q],[Sd/Q],[Bb/Q],
+  [Witness on acceptance],[A/A],[A/A],[A/A],[A/A],
+  [Answer over disclosed dataset],[R/R],[R/R],[R/R],[R/R],
+  [`true` extends to whole credentials],[n/a],[n/a],[Sd,I/Q],[Bb,I/Q],
+  [Statement binding],[B/Bq],[B/Bq],[B/Bq],[B/Bq],
+  [Withheld N-Quad hiding],[n/a],[n/a],[W/Wq],[Z,W/Z,Wq],
+  [Unlinkability],[L/L],[L/L],[L/L],[L/L],
+  [Post-request possession],[N/N],[N/N],[N/N],[G/Q],
+  [Single acceptance per challenge],[M/M],[M/M],[M/M],[M/M],
+  [SHA-256 commitment binding],[H/Hq],[H/Hq],[H/Hq],[H/Hq],
+  [SHA-256 commitment hiding],[C/Cq],[C/Cq],[C/Cq],[C/Cq],
+  [Poseidon2 commitment binding],[P,H/Pq,Hq],[P,H/Pq,Hq],[P/Pq],[P/Pq],
+  [Poseidon2 commitment hiding],[Cp/Cpq],[Cp/Cpq],[Cp/Cpq],[Cp/Cpq],
+),caption:[Assurances for both hashes except where specified. View properties apply only to SD.]) <tab-security>
 ]
 
-(b) In-proof hash `urn:sparq:vcq:hash:poseidon2-bn254`
+DL, CR and RF denote discrete logarithm hardness, collision resistance and random function assumptions (#msec("sec-premises")). DLE and MA1 concern Ed25519 applicability #cite("ZK-MERKLE-CRYPTOSUITE").
 
-#compact[
-  #table(
-    columns: (3.8fr,) + (1fr,) * 8, inset: 2.7pt,
-    table.header(
-      table.cell(rowspan: 2)[*Property*],
-      table.cell(colspan: 2)[*`eddsa-rdfc-2022`*],
-      table.cell(colspan: 2)[*`ecdsa-rdfc-2019`*],
-      table.cell(colspan: 2)[*`ecdsa-sd-2023`*],
-      table.cell(colspan: 2)[*`bbs-2023`*],
-      [*Cl.*], [*Qu.*], [*Cl.*], [*Qu.*], [*Cl.*], [*Qu.*], [*Cl.*], [*Qu.*],
-    ),
-    [Issuer authenticity], [Ed], [Q], [Ec], [Q], [Sd], [Q], [Bb], [Q],
-    [Result is an answer over the disclosed dataset], [R], [R], [R], [R], [R], [R], [R], [R],
-    [`true` extends to whole credentials], [n/a], [n/a], [n/a], [n/a], [Sd, I], [Q], [Bb, I], [Q],
-    [Statement binding], [B], [Bq], [B], [Bq], [B], [Bq], [B], [Bq],
-    [Commitment binding], [P, H], [Pq, Hq], [P, H], [Pq, Hq], [P], [Pq], [P], [Pq],
-    [Commitment hiding from a party without the method proof], [Cp], [Cpq], [Cp], [Cpq], [Cp], [Cpq], [Cp], [Cpq],
-    [Hiding of withheld N-Quad content], [n/a], [n/a], [n/a], [n/a], [W], [Wq], [Z, W], [Z, Wq],
-    [Unlinkable presentations], [L], [L], [L], [L], [L], [L], [L], [L],
-    [Evidence of possession after request creation], [N], [N], [N], [N], [N], [N], [G], [Q],
-    [Acceptance at most once per challenge], [M], [M], [M], [M], [M], [M], [M], [M],
-  )
-]
-Table 7: security properties by configuration and adversary. “n/a” marks properties
-that apply only to views, since full disclosure shows whole credentials.
+#table(columns:(auto,1fr),
+  table.header([Code],[Conclusion and dependencies #cite("ZKSPARQL-SECURITY")]),
+  [I],[Extension to whole credentials assumes an injective embedding of each view (DA1), distinct credentials under #rref("DISC-12") with one `ecdsa-sd-2023` base proof per issuer and graph (DA2), and admissible whole graphs with matching issuers (DA3).],
+  [A],[See @sec-disc-sec-soundness.],
+  [R],[Answer agreement assumes DA4 independently of signature hardness and DA2.],
+  [B/Bq],[See @sec-disc-sec-binding with H/Hq respectively.],
+  [Ed],[Strict Ed25519 unforgeability assumes DL-Ed25519, SHA-512 as a random oracle and the applicability of DLE and MA1 (DA5).],
+  [Ec, Sd],[P-256 unforgeability assumes DL-P256 and the signing hypotheses for issuer and proof-scoped keys, with the entire SD suite assumed for Sd (DA5).],
+  [Bb],[For the specified BBS suite, signature unforgeability and non-interactive proof soundness assume DL-BLS12 and DA5.],
+  [Q],[Quantum key recovery defeats each indicated property.],
+  [H/Hq, P/Pq],[The binding claims assume CR-SHA256 and CR-P2 respectively at the classical and quantum bounds in #msec("sec-premises").],
+  [C/Cq, Cp/Cpq],[Computational hiding from parties without the proof assumes RF-SHA256 or RF-P2 respectively, the concrete Poseidon2 construction where applicable and a secret, independent, high-entropy salt even for agreed commitments (DA5, DA6).],
+  [W/Wq],[Beyond the disclosures in @sec-disc-priv-learns, hiding assumes HMAC-SHA-256 pseudorandomness for observers with the presentation and public data but neither the base proof nor the label key, allowing quantum search for Wq.],
+  [Z],[Non-interactive BBS proofs are assumed to hide undisclosed messages even from unbounded verifiers (DA5).],
+  [L],[See @sec-disc-priv-link.],
+  [N],[Recipients can reframe disclosures for compatible requests without evidence of post-request possession.],
+  [G],[Given Bb, header binding and an unpredictable challenge, each BBS proof generator is assumed to have known a valid signature and its message scalars after request creation. The withheld messages, the serialized base proof and the frame assembler’s identity remain undetermined.],
+  [M],[Enforcing at most one acceptance per challenge relies entirely on the main specification’s atomic challenge store (assumption STORE, #msec("sec-alg-accept"), #mreq("VCQ-ALG-13")).],
+)
 
-The following assessments give the reason and assurance for each code. Premise ids such
-as CR-SHA256 refer to the glossary of #msec("sec-premises"), which states their generic
-classical and quantum bounds.
+== Resource limits <sec-disc-sec-resources>
 
-- *R.* _Assumed_ on the software of Issue 3. Step 8 of `Verify` evaluates the query
-  directly, so agreement with the result over the disclosed dataset is independent
-  of cryptographic hardness.
-- *Ed.* Under DL-Ed25519, the infeasibility of recovering the secret scalar from the
-  public point, with SHA-512 modeled as a random oracle (#msec("sec-premises")),
-  Brendel et al. _proved_ unforgeability for the Ed25519 variants they analyzed
-  #cite("BCJZ-2021"). Application to the verification equation depends on Issue 6.
-- *Ec.* ECDSA unforgeability is _proved_ in the generic group model of DL-P256
-  #cite("BROWN-2005"). The theorem requires a hash that is collision resistant
-  and uniform, conditions on the function converting a curve point to a signature
-  integer, and ephemeral private keys from a pseudorandom generator. That the issuer's
-  P-256 signing procedure meets these hypotheses, including where it derives the
-  ephemeral key deterministically, is _assumed_ (Issue 3).
-- *Sd.* As Ec, with the same qualification, for the issuer's key and each proof-scoped
-  key pair (@sec-disc-sec-trust). _Assumed_: the editors know of no analysis of
-  `ecdsa-sd-2023` as a whole.
-- *Bb.* BBS signature unforgeability is _proved_ in #cite("TESSARO-ZHU-2023") under the
-  two-group $q$-strong Diffie–Hellman assumption of DL-BLS12, with $q$ the maximum number of signing queries,
-  for a fixed message count, sampled generators and a random signature exponent. For the
-  #dfn[interactive protocol] of that paper, in
-  which the verifier supplies a challenge during the exchange, special soundness is
-  _proved_ in Appendix B of the full version on a different assumption: that finding a
-  nontrivial relation among the generators is infeasible. Fix the parameters,
-  verification key, disclosed positions and values. From two accepting exchanges
-  with the same first message and different challenges, an extractor recovers a valid
-  signature and message scalars consistent with the disclosed messages. In
-  #cite("CFRG-BBS"), a hash supplies the challenge, and CoreSign (Section 3.6.1) derives
-  the signature exponent from a hash. Unforgeability with that exponent is _assumed_
-  (Issue 3), and so is soundness of these #dfn[non-interactive proofs] and their use in
-  `bbs-2023`.
-- *I.* The inference to whole credentials is _assumed_ on the four premises and the
-  monotonicity argument of @sec-disc-sec-soundness (Issue 2).
-- *Q.* The property fails. Shor's algorithm solves the discrete logarithm problems in
-  DL-Ed25519, DL-P256 and DL-BLS12, _proved_ in #cite("SHOR"). The recovered scalar
-  suffices to forge signatures.
-- *H, Hq.* CR-SHA256 is _assumed_, with its classical bound (H) or its quantum bound (Hq).
-- *P, Pq.* CR-P2 is _assumed_, with its classical bound (P) or its quantum bound (Pq).
-  The full disclosure cells of panel (b) add H or Hq for the document and proof-configuration hashes inside $k$.
-- *B, Bq.* Direct statement binding is _assumed_ on H or Hq for $h$ and determinism
-  of the checks in @sec-disc-sec-binding. Across implementations it also assumes the same
-  datatype recognition and comparison rules, and is open for filters over other datatypes
-  (Issue 7).
-- *C, Cq.* Computational hiding is _assumed_ under RF-SHA256.
-  It requires a secret, independently drawn salt with high entropy, as supplied by
-  the random draw in #rref("DISC-15"). An agreement needs to provide the same
-  randomness and secrecy. A repeated commitment still links presentations (L).
-  The RF-SHA256 salt-search estimate also applies to a recorded commitment when the salt
-  is uniform, secret, used once and each guess can be tested independently.
-- *Cp, Cpq.* Computational hiding is _assumed_ under RF-P2 with the salt conditions of C
-  and Cq. Analysis of the concrete construction
-  remains open (Issue 3).
-- *W, Wq.* The claim concerns an observer that has the presentation and public data but
-  neither the base proof nor the label key. The holder and the operator of the holder
-  service are outside it. When deriving from a base proof, the holder receives the label
-  key in it and the operator sees the whole credential. Hiding of withheld content from such an observer is _assumed_ if
-  HMAC-SHA-256 under the label key acts as a #dfn[pseudorandom function], one whose
-  outputs are computationally indistinguishable from those of a random function, and
-  subject to the leakage listed in @sec-disc-priv-learns: labels, positions, for
-  `bbs-2023` the signed N-Quad count, and information about the number of blank nodes
-  that shuffled labels can convey #cite("VC-DI-BBS"). A pseudorandom label function alone
-  does not exclude inference from labels, disclosed statements and positions. Wq takes
-  account of quantum search for the 256-bit key #cite("GROVER"). The editors know of
-  no analysis of either cryptosuite.
-// privacy-claims-allow: The interactive theorem and the assumption for a derived proof have separate assurance levels.
-- *Z.* Hiding the undisclosed messages even from an unbounded verifier is _proved_
-  for the interactive protocol of #cite("TESSARO-ZHU-2023") (Definition 3, Section 5.2
-  and Appendix B of the full version) as #dfn[perfect honest-verifier zero knowledge]
-  with an auxiliary input. A simulator that receives the public information and also a
-  random point $U$ of G1 with its multiple $x U$, for the issuer's secret
-  scalar $x$, reproduces with the same distribution the observations of a verifier that
-  follows the protocol. The public key, an element of G2, does not supply
-  that pair. A signature $(A, e)$ with its signed message scalars and BBS header does: with the
-  public key they give the point $B$, and $x A = B - e A$ (#cite("CFRG-BBS"), Section 3.6.1). For a fresh
-  uniform nonzero scalar $r$, the pair is $(U, x U) = (r A, r(B - e A))$.
-  Simulation from the public information alone, and the property for the
-  non-interactive BBS proof, are _assumed_ (Issue 3).
-- *L.* Recurring values allow correlation (@sec-disc-priv-link), so the methods give
-  no guarantee of unlinkability. _Assumed_ (Issue 3).
-- *N.* No value depends on both the request and a secret (@sec-disc-sec-binding), so the
-  methods give no guarantee of possession. _Assumed_ (Issue 3).
-- *G.* _Assumed_ on Bb, the binding of the presentation header and an unpredictable
-  challenge. For each derived proof, a party that knew a valid BBS signature and its
-  message scalars generated it for $h$ (#rref("DISC-18")). Whether that party knew the
-  withheld messages or held the serialized base proof stays open, and the frame can have
-  another assembler.
-
-- *M.* Holds through the challenge store of the main specification
-  (#msec("sec-alg-accept"), #mreq("VCQ-ALG-13")), against both adversaries. A method proof
-  can be sent again unchanged, so the methods add nothing. _Assumed_, on the store.
-
-== Resource exhaustion <sec-disc-sec-resources>
-
-The main specification applies `maxPresentationBytes` before a method proof is parsed,
-which bounds the frame, its nesting depth and every proof value. `Verify` tests the number
-of credentials before it runs an issuance profile. Rows 4 to 9 of Table 6 bound the dataset
-to 256 triples in the default graph, and rows 10 and 11 the work of RDFC-1.0 on a credential
-graph whose blank nodes are hard to tell apart #cite("RDF-CANON"). Each service bounds the
-query at validation (#msec("sec-alg-validate")) and the evaluation by limits of its own
-(Issue 1).
-
-On the holder's side, `Derive`, the checks of Create and the `Verify` inside `Prove` run on
-the holder's own credentials before Create tests `maxPresentationBytes`, under limits of the
-holder service.
+Both services bound the query at validation (#msec("sec-alg-validate")). The verifier checks `maxPresentationBytes` before parsing the method proof. Holder limits govern `Derive`, Create checks and `Verify` within `Prove` before Create tests `maxPresentationBytes` #cite("ZKSPARQL-SECURITY").
 
 == Cryptographic agility and lifetime <sec-disc-sec-agility>
 
-A verifier withdraws a suite row, and so both of its configurations, by omitting its
-`suite` from future requests. To withdraw an in-proof hash, it selects a different
-effective value in every entry. To withdraw one configuration alone, it names the other
-in-proof hash in every entry with that `suite`.
+#table(columns:(auto,1fr),
+  [Withdrawal],[Change to future requests],
+  [Suite],[Omit the suite.],
+  [Hash],[Choose the other hash in every entry.],
+  [Configuration],[Choose the other hash in every entry for that suite.],
+)
+Post-quantum `mldsa44-sha256-merkle-2026` needs its own row and analysis (@tab-compat, d).
 
-Every registered configuration loses issuer authenticity against the quantum adversary
-(Q in Table 7). A post-quantum suite such as `mldsa44-sha256-merkle-2026` needs its own
-suite row and analysis (Table 4, note d). Recovery of a signing key can occur at any
-time after publication of the public key. A record of earlier acceptance documents
-the decision at that time. Later verification of a stored presentation under a
-recoverable key gives no assurance of its origin.
+Recorded acceptance documents the earlier decision, but later verification under a recoverable signing key cannot establish origin #cite("ZKSPARQL-SECURITY").
 
-= Privacy Considerations <sec-disc-privacy>
-
+= Privacy considerations <sec-disc-privacy>
 This section is non-normative.
 
 == What the verifier learns <sec-disc-priv-learns>
 
-Both methods show the verifier the number of credentials and the salt.
+With listed keys, `disclosed` mode and either hash, verifiers see the credential count, salt and each verification method IRI.
 
-Full disclosure shows every triple of every credential used and each issuer proof,
-including its verification method, signature and `created` value when present.
-
-Selective disclosure shows each view and its derived proof with the proof options.
-The view contains the mandatory N-Quads and everything the selective pointers bring
-into the selection. This can include statements beyond those that match the query.
-The derived proof values reveal further information.
-
-- For `ecdsa-sd-2023` the verifier receives the base signature, the proof-scoped
-  public key, a signature for each shown non-mandatory N-Quad, labels for the shown
-  blank nodes and the positions of mandatory N-Quads.
-- For `bbs-2023` the verifier receives the randomized BBS proof, blank node labels,
-  positions of shown N-Quads and the presentation header. The proof length together
-  with the disclosures reveals the number of signed N-Quads, and the shuffled labels can
-  convey information about the number of blank nodes #cite("VC-DI-BBS").
+#table(columns:(auto,1fr),
+  [FD],[FD reveals every triple and issuer proof, including the signature and optional `created`.],
+  [SD],[SD reveals each view and its derived proof, including the proof options and any `created` value. Mandatory and pointer-selected statements can extend beyond the query matches.],
+  [`ecdsa-sd-2023`],[The proof reveals the base signature, proof-scoped public key, signatures on shown non-mandatory N-Quads, blank node labels and mandatory positions.],
+  [`bbs-2023`],[The randomized proof exposes labels, shown positions and the presentation header. Proof length and disclosures reveal the signed N-Quad count. Shuffled labels can indicate the blank node count #cite("VC-DI-BBS").],
+)
 
 == Linkability <sec-disc-priv-link>
 
-*Credentials.* A verifier comparing presentations can recognize repeated values.
+Under #mreq("VCQ-MTH-11") (#msec("sec-priv-correlation")), unlinkability requires every non-result observation to be request-determined (fixed by the request and configuration alone) or fresh (sampled anew per presentation from a stated distribution). All other observations are recurring and can identify credentials or holders.
+All eight configurations are linkable even with fresh challenges, distinct request digests and randomized BBS proofs #cite("ZKSPARQL-SECURITY").
 
-- Under both full disclosure suites the credential content and issuer
-  signature can recur.
-- Under `ecdsa-sd-2023` the base signature and proof-scoped public key recur across
-  derivations. Shown N-Quads can recur with the same labels and signatures.
-- Under `bbs-2023` a new derivation randomizes `bbsProof`. `Derive` returns a held
-  derived credential unchanged, so its proof can recur. Shown N-Quads, proof options
-  including the verification method, blank node labels and positions can still recur.
+#table(columns:(auto,1fr),
+  [Request-determined],[`requestDigest`, `request_digest` and BBS presentation headers all equal `h`. The request also fixes `proof.challenge`, `proof.domain`, `@context` (#mreq("VCQ-DOC-2")) and `type`. The `reuseMode` member appears exactly when requested and then equals `freshProof` (#mreq("VCQ-PRE-11")). Steps 3, 4 and 6 of Verify Answer Presentation and steps 3 and 6 of `Verify` enforce these rules. DA6 assumes fixed `proof.type` and `proof.proofPurpose` (#mreq("VCQ-PRE-1")).],
+  [Choices],[Each of `proof.proofMethod` and `signatureMode` is request-determined when the request allows one option and recurring otherwise.],
+  [Commitment],[For an agreed commitment, `inputCommitment` and `dataset.salt` recur and identify the agreed credentials. Otherwise the salt is fresh (#rref("DISC-15"), DA6) and the commitment remains recurring.],
+  [Recurring],[Recurring observations include `dataset.credentials` with proofs, the credential count, the frame length, each proof value’s length, the designated key when the request lists several and the verification method IRIs. Issuers can vary IRIs per key (#mreq("VCQ-AUT-6")). The label key fixes the disclosed blank node labels per base proof.],
+  [BBS exception],[Only `bbsProof` is fresh in a new derivation (DA6). Options, disclosures, labels, positions and counts recur. A held view binds one request, so a different request requires a fresh derivation.],
+  [`result`],[The SD result `true` is request-determined (DA4). FD answers recur for the same data and query and can name a credential, subject or holder.],
+)
 
-A match can suggest a common base proof. An issuer can also sign the same data again,
-and several credentials can share mandatory N-Quads. Issue 2 of
-#msec("sec-priv-correlation") discusses the consequence for
-the VC Data Model's correlation requirement.
-
-*Holders and subjects.* A recurring credential links the presentations that carry it.
-A claim may identify its subject, who can be someone other than the holder.
-
-*Commitments.* Repeating the commitment inputs and salt repeats $k$, as happens with an
-agreed commitment. A fresh salt for each presentation (#mreq("VCQ-ALG-9")) breaks this
-link.
+Forwarding exposes all observations. Recurring credentials can link presentations. A link does not identify the presenter, and equal labels alone do not establish a common base proof #cite("ZKSPARQL-SECURITY").
 
 == The holder's choices <sec-disc-priv-choices>
 
-The holder service chooses the credentials, unless a dataset commitment was agreed. With
-selective disclosure it chooses the pointers when it derives from a base proof, and
-selects a held view as a whole when it reuses one.
-Under `bbs-2023` a held view passes only if its presentation header is $h$
-(#rref("DISC-18")). In deciding what to show, the service can compare the actual views and proof values of eligible choices as described
-in #msec("sec-method-selection").
-
-Consent under #mreq("VCQ-ALG-8") covers the whole credentials or the views with their
-derived proof values, and the salt. After consent, `Prove` chooses a credential order
-and a JSON spelling. The verifier sees both. A fixed rule based on the disclosed values
-keeps these choices from conveying additional information.
+The holder service selects credentials unless a commitment was agreed. For SD it can compare eligible views and proof values (#msec("sec-method-selection")).
+Consent under #mreq("VCQ-ALG-8") covers the salt and either whole credentials or views with their derived proofs.
+A fixed rule using disclosed values can prevent subsequent credential ordering and JSON spelling from signaling extra information #cite("ZKSPARQL-SECURITY").
 
 == Third parties <sec-disc-priv-third>
 
-`Verify` takes keys from the stored request and contexts from fixed copies, so it makes
-no network request observable by the issuer.
-An operator running the holder service sees the credentials and proofs it processes,
-including whole credentials used for derivation. Both methods disclose to the verifier
-any claims about third parties present in the supplied credentials or views.
+The holder-service operator sees credentials, proofs and whole derivation inputs. Verifiers see disclosed third-party claims.
+`Verify` generates no issuer-observable network request #cite("ZKSPARQL-SECURITY").
 
-#set heading(numbering: (n) => context if target() != "html" { h(-0.25em) }, supplement: [Appendix A])
+#counter(heading).update(0)
+#set heading(numbering:"A.",supplement:[Appendix])
 
-= Appendix A: Test vectors <sec-disc-vectors>
-
+= Test vectors <sec-disc-vectors>
 This section is non-normative.
 
-#issue(4)[
-  Vectors in the form of this specification are still to be published, so
-  #mreq("VCQ-MTH-7") is open for both methods, as is the declaration of context copies
-  beyond those of #mreq("VCQ-DOC-3"), with their digests (#mreq("VCQ-MTH-5")).
-  #cite("ZKSPARQL-IMPL") lists the planned set for each configuration.
-]
+#cite("ZKSPARQL-IMPL") gives per-configuration plans, publication status (#mreq("VCQ-MTH-7")) and detailed assertions.
 
-#table(
-  columns: (1.5fr, 1.5fr, 2.4fr),
-  table.header[Test file and subject][Operation][What it exercises],
-  [`vectors.rs`, derived proofs], [Derived-proof verification, `ecdsa-sd-2023` and
-    `bbs-2023`], [Two published examples per suite verify; changed components are rejected.],
-  [`vectors.rs`, signing input], [Signature check of full disclosure], [Both full
-    disclosure suites verify over the two hashes.],
-  [`answers.rs`, exchange], [`Prove` and `Verify`], [The four SHA-256 configurations;
-    changed inputs are rejected.],
-  [`answers.rs`, absence], [Prover refusals and Check Result, `ecdsa-sd-2023`], [The prover
-    refuses unsupported constructs and a query false over the views. The verifier rejects a
-    presented `false`.],
-  [`answers.rs`, P-256 credential], [`Verify` and `Commit`, `ecdsa-rdfc-2019`], [A
-    published credential is accepted; its commitment equals the zkVM relation's.],
-)
+#figure(table(columns:(auto,1fr,2fr),
+  [File],[Operation],[Coverage],
+  [`vectors.rs`],[SD derived proofs],[Two published examples per suite verify. Changed components fail. BBS uses published headers.],
+  [`vectors.rs`],[FD signatures],[Both suites verify over two hashes.],
+  [`answers.rs`],[`Prove`, `Verify`],[The exchange succeeds in all four SHA-256 configurations. Verification fails when the inputs change.],
+  [`answers.rs`],[`ecdsa-sd-2023` refusals],[The prover refuses unsupported constructs and queries false on views. Check Result rejects presented `false`.],
+  [`answers.rs`],[P-256 FD Verify, Commit],[The published credential passes. Its commitment matches the zkVM commitment.],
+),caption:[RDF tests in `proof-methods/answers/tests` at `93c687c`]) <tab-vectors>
 
-Table 8: the tests in `proof-methods/answers/tests` at commit `93c687c`.
-#cite("ZKSPARQL-IMPL") states what each test asserts.
-
-#set heading(supplement: [Appendix B])
-
-= Appendix B: Implementation status <sec-disc-status>
-
-This section is non-normative. #cite("ZKSPARQL-IMPL") reports the status of
-`proof-methods/answers` against this specification.
-
-#table(
-  columns: (1.4fr, 3.2fr),
-  table.header[Part of this specification][In the implementation],
-  [Request, presentation and entry], [A local form],
-  [Disclosed credentials (@sec-disc-proof)], [N-Quads records. JSON-LD pending.],
-  [Disclosure frame (@sec-disc-proof)], [As specified],
-  [Configurations (Table 2)], [The four SHA-256 configurations],
-  [In-proof hash (@sec-disc-hash)], [SHA-256 only],
-  [Graph names and labels (@sec-disc-names)], [Other labels than specified],
-  [Result comparison], [Canonical result pending],
-)
-
-Table 9: the implementation and this specification.
-
-The code does not yet meet every requirement of this draft. The sparq project records each
-place where the code differs from this draft as an implementation task, named by the
-requirement identifiers of this document.
-
-#set heading(supplement: [Appendix C])
-
-= Appendix C: Requirement index <sec-disc-req-index>
-
-The class letters are those of @sec-disc-conformance. DISC-6, DISC-7 and DISC-14 are
-retired. The rule formerly identified by DISC-16 is in #msec("sec-profile-sd").
-These identifiers remain reserved.
-
-#table(
-  columns: (auto, 1fr, auto, auto), inset: 4pt,
-  table.header([*Identifier*], [*Subject*], [*Binds*], [*Section*]),
-  [#rref("DISC-1")], [Permitted outputs and failures of each operation], [P], [@sec-disc-conformance],
-  [#rref("DISC-2")], [Agreement with `Verify`], [V], [@sec-disc-conformance],
-  [#rref("DISC-3")], [Query admission by algebra translation], [P, V], [@sec-disc-queries],
-  [#rref("DISC-4")], [Result kind for the method and mode], [P, V], [@sec-disc-queries],
-  [#rref("DISC-5")], [Full disclosure SELECT order and tie breaking], [P, V], [@sec-disc-queries],
-  [#rref("DISC-8")], [Empty verification key], [E], [@sec-disc-entry],
-  [#rref("DISC-9")], [Table 5 members, registered `suite` and in-proof hash], [E], [@sec-disc-entry],
-  [#rref("DISC-10")], [Request limits and stopping a canonicalization run], [P, V], [@sec-disc-entry],
-  [#rref("DISC-11")], [Disclosure frame and byte representation], [MP], [@sec-disc-proof],
-  [#rref("DISC-12")], [Two views that can come from one base proof], [P, V], [@sec-disc-order],
-  [#rref("DISC-13")], [Blank node labels per credential graph], [P, V], [@sec-disc-names],
-  [#rref("DISC-15")], [Agreed or randomly drawn nonzero salt], [P], [@sec-disc-commit],
-  [#rref("DISC-17")], [Profile, identifier, key type, BBS feature option and full disclosure signed message], [P, V], [@sec-disc-order],
-  [#rref("DISC-18")], [Request digest as presentation header], [P, V], [@sec-disc-verify],
-  [#rref("DISC-19")], [Implicit timezone for comparisons], [P, V], [@sec-disc-queries],
-  [#rref("DISC-20")], [Digest functions for the selected entry], [P, V], [@sec-disc-hash],
-)
-Table 10: requirements by identifier and class of product.
-
-#set heading(supplement: [Appendix D])
-
-= Appendix D: Revision history <sec-disc-revisions>
-
+= Implementation status <sec-disc-status>
 This section is non-normative.
 
-*14 December 2026.* First version as a proof method specification of
-#cite("ZKSPARQL-ANSWERS"). The two methods previously appeared as rows in an
-informative implementation companion.
+sparq tracks outstanding conformance tasks by requirement identifier #cite("ZKSPARQL-IMPL").
 
+#figure(table(columns:(1fr,1fr),
+  [Part],[Implementation],
+  [Request, presentation, entry],[Local form],
+  [Disclosed credentials],[N-Quads records, JSON-LD pending],
+  [Disclosure frame],[As specified],
+  [Configurations],[Four SHA-256 configurations],
+  [In-proof hash],[SHA-256 only],
+  [Graph names and labels],[Different labels],
+  [Result comparison],[Canonical result pending],
+),caption:[`proof-methods/answers`]) <tab-implementation>
 
-#set heading(numbering: none, supplement: auto)
+= Requirement index <sec-disc-req-index>
+
+#figure(table(columns:(auto,1fr,auto,auto),
+  table.header([Identifier],[Subject],[Binds],[Section]),
+  [#rref("DISC-1")],[Outputs and failures],[P],[@sec-disc-conformance],
+  [#rref("DISC-2")],[Verify agreement],[V],[@sec-disc-conformance],
+  [#rref("DISC-3")],[Algebra admission],[P,V],[@sec-disc-queries],
+  [#rref("DISC-4")],[Result kind by method and mode],[P,V],[@sec-disc-queries],
+  [#rref("DISC-5")],[FD SELECT order and ties],[P,V],[@sec-disc-queries],
+  [#rref("DISC-8")],[Empty verification key],[E],[@sec-disc-entry],
+  [#rref("DISC-9")],[Parameters, suite and hash],[E],[@sec-disc-entry],
+  [#rref("DISC-10")],[Limits and reference run],[P,V],[@sec-disc-entry],
+  [#rref("DISC-11")],[Frame encoding],[MP],[@sec-disc-proof],
+  [#rref("DISC-12")],[Possible common base proof],[P,V],[@sec-disc-order],
+  [#rref("DISC-13")],[Per-graph labels],[P,V],[@sec-disc-names],
+  [#rref("DISC-15")],[Agreed or random salt],[P],[@sec-disc-commit],
+  [#rref("DISC-17")],[Issuer record, BBS option and FD signed message],[P,V],[@sec-disc-order],
+  [#rref("DISC-18")],[Request digest as presentation header],[P,V],[@sec-disc-verify],
+  [#rref("DISC-19")],[Implicit timezone],[P,V],[@sec-disc-queries],
+  [#rref("DISC-20")],[Digest functions],[P,V],[@sec-disc-hash],
+  [#rref("DISC-21")],[Imported algorithms],[P,V],[@sec-disc-readings],
+  [#rref("DISC-22")],[Canonical request inputs],[V],[@sec-disc-verify],
+  [#rref("DISC-23")],[Per-operator count],[P,V],[@sec-disc-entry],
+),caption:[Requirements by conformance class (@sec-disc-conformance)]) <tab-index>
+
+The retired identifiers DISC-6 and DISC-7 (ZDM-31) and DISC-14 (ZDM-28) remain reserved. DISC-16 also remains reserved after its rule moved to #msec("sec-profile-sd").
+
+= Revision history <sec-disc-revisions>
+This section is non-normative.
+
+The first standalone draft appeared on 14 December 2026. On 16 December 2026 `v2` replaced `urn:sparq:vcq:method:full-disclosure:v1` and `urn:sparq:vcq:method:selective-disclosure:v1` because verifier checks changed (#mreq("VCQ-MTH-1"), @tab-limits rows 12–13, #rref("DISC-21")–#rref("DISC-23")).
+
+Decisions cover reference counts (#rref("DISC-10")), #mreq("VCQ-ANS-7") and SD exceptions (@sec-disc-queries), #enc("ENC-13"), contexts (@tab-declaration row 8a), vectors (@sec-disc-vectors), columns (@tab-compat e), DA1–DA6 (@sec-disc-security), #mreq("VCQ-MTH-11") (@sec-disc-priv-link) and @tab-security.
+
+#set heading(numbering:none)
 
 = References <sec-disc-refs>
 
@@ -1483,8 +765,8 @@ informative implementation companion.
 #references((
   ("CFRG-BBS", [
     T. Looker, V. Kalos, A. Whitehead, M. Lodder and G. M. Bernstein.
-    #link("https://datatracker.ietf.org/doc/draft-irtf-cfrg-bbs-signatures/")[_The BBS Signature Scheme_].
-    IRTF Crypto Forum Research Group, Internet-Draft `draft-irtf-cfrg-bbs-signatures`.
+    #link("https://datatracker.ietf.org/doc/draft-irtf-cfrg-bbs-signatures/15/")[_The BBS Signature Scheme_].
+    IRTF Crypto Forum Research Group, Internet-Draft `draft-irtf-cfrg-bbs-signatures-15`.
     Work in progress.
   ]),
   ("FIPS180-4", [
@@ -1496,6 +778,11 @@ informative implementation companion.
     National Institute of Standards and Technology.
     #link("https://doi.org/10.6028/NIST.FIPS.186-5")[_Digital Signature Standard (DSS)_].
     Federal Information Processing Standards Publication 186-5, February 2023.
+  ]),
+  ("JSON-LD11-API", [
+    World Wide Web Consortium.
+    #link("https://www.w3.org/TR/2020/REC-json-ld11-api-20200716/")[_JSON-LD 1.1 Processing Algorithms and API_].
+    W3C Recommendation, 16 July 2020.
   ]),
   ("RDF-CANON", [
     World Wide Web Consortium.
@@ -1545,6 +832,10 @@ informative implementation companion.
     #link("https://www.w3.org/TR/2025/REC-vc-di-eddsa-20250515/")[_Data Integrity EdDSA Cryptosuites v1.0_].
     W3C Recommendation, 15 May 2025.
   ]),
+  ("ZK-TERM-ENCODINGS", [The sparq project. #emph[RDF Term Encodings and Primitive Profiles
+    for Zero-Knowledge Proofs]. Unofficial Proposal Draft, 16 December 2026. Published on
+    this site as `zk-term-encodings`.
+    #link("../zk-term-encodings/")[../zk-term-encodings/]]),
   ("ZKSPARQL-ANSWERS", [
     sparq project. _SPARQL Query Answers over Verifiable Credentials_.
     Unofficial Proposal Draft, 14 December 2026. Published on this site as `zksparql-answers`.
@@ -1557,25 +848,16 @@ informative implementation companion.
 ))
 
 == Informative references <sec-disc-refs-informative>
+This section is non-normative.
 
 #references((
-  ("BCJZ-2021", [Brendel, J.; Cremers, C.; Jackson, D.; Zhao, M. #emph[The Provable Security
-    of Ed25519: Theory and Practice]. IEEE Symposium on Security and Privacy, 2021.
-    https://doi.org/10.1109/SP40001.2021.00042.]),
-  ("BROWN-2005", [Brown, D. R. L. #emph[Generic Groups, Collision Resistance, and ECDSA].
-    Designs, Codes and Cryptography 35, 2005. https://doi.org/10.1007/s10623-003-6154-z.]),
-  ("GROVER", [Grover, L. K. #emph[A Fast Quantum Mechanical Algorithm for Database
-    Search]. ACM Symposium on Theory of Computing, 1996.
-    https://doi.org/10.1145/237814.237866.]),
+  ("ZKSPARQL-SECURITY", [The sparq project. #emph[Security Analysis of the ZK-SPARQL Specifications]. Informative. `zksparql-security`.]),
   ("POSEIDON2", [Grassi, L.; Khovratovich, D.; Schofnegger, M. #emph[Poseidon2: A Faster
     Version of the Poseidon Hash Function]. AFRICACRYPT 2023.
     https://eprint.iacr.org/2023/323.]),
-  ("SHOR", [Shor, P. W. #emph[Polynomial-Time Algorithms for Prime Factorization and
-    Discrete Logarithms on a Quantum Computer]. SIAM Journal on Computing 26(5), 1997.
-    https://doi.org/10.1137/S0097539795293172.]),
-  ("TESSARO-ZHU-2023", [Tessaro, S.; Zhu, C. #emph[Revisiting BBS Signatures].
-    EUROCRYPT 2023. https://doi.org/10.1007/978-3-031-30589-4_24. Full version:
-    Cryptology ePrint Archive, Paper 2023/275. https://eprint.iacr.org/2023/275.]),
+  ("ZK-COLUMNAR-CREDENTIALS", [The sparq project. #link("../zk-columnar-credentials/")[#emph[Columnar
+    Credentials for Zero-Knowledge Proofs over RDF]]. Unofficial Proposal Draft, 16 December 2026.
+    Published on this site as `zk-columnar-credentials`.]),
   ("ZK-MERKLE-CRYPTOSUITE", [The sparq project. #emph[Merkle-Root Cryptosuites for RDF
     Verifiable Credentials]. Unofficial Proposal Draft, 2026. Published on this site as
     `zk-merkle-cryptosuite`.]),
