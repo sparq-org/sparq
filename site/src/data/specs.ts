@@ -206,7 +206,7 @@ export const SPECS: Spec[] = [
   {
     slug: "zksparql-exact-method",
     source: "zksparql-exact-method.typ",
-    title: "ZK-SPARQL Exact Proof Method",
+    title: "Exact Proof Method for SPARQL Query Answers",
     shortName: "zksparql-exact-method",
     status: "unofficial",
     date: "2026-12-16",

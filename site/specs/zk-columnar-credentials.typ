@@ -678,7 +678,7 @@ In the type digest and `m`, `schema` follows the label. Both methods commit to
 `P(EXACTDS1,messageDomain,count,m_0,…)` with `EXACTMS4` for hidden
 `urn:sparq:vcq:method:exact-g16:v1` and `LINKMSG1` for §3.8.
 The separate 25-byte SHA-256 prefix for deriving the commitment bases
-is specified in #cross("ZKSPARQL-EXACT-METHOD","EXACT-28").
+is specified in #cross("ZKSPARQL-EXACT-METHOD","EXACT-28") of #cite("ZKSPARQL-EXACT-METHOD").
 
 = Security considerations <sec-col-security>
 
@@ -1012,6 +1012,9 @@ The first release dates from 16 December 2026. Decisions appear in #rref("COL-2"
   ("ZK-TERM-ENCODINGS", [The sparq project. #emph[RDF Term Encodings and Primitive Profiles
     for Zero-Knowledge Proofs]. Unofficial Proposal Draft, 16 December 2026. Published on this
     site as `zk-term-encodings`, #link("../zk-term-encodings/").]),
+  ("ZKSPARQL-EXACT-METHOD", [The sparq project. #emph[Exact Proof Method for SPARQL Query
+    Answers]. Unofficial draft. Published on this site as `zksparql-exact-method`,
+    #link("../zksparql-exact-method/").]),
   ("ZKSPARQL-ANSWERS", [The sparq project. #emph[SPARQL Query Answers over Verifiable
     Credentials]. Unofficial Proposal Draft, 16 December 2026. Published on this site as
     `zksparql-answers`, #link("../zksparql-answers/").]),

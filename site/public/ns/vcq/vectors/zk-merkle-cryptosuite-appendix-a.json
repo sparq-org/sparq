@@ -91,14 +91,22 @@
           "spec": {
             "document": "zk-merkle-cryptosuite",
             "section": "sec-mrk-vec-sha",
-            "statedAs": "32-byte strings of `0x07`"
+            "statedAs": "32-byte strings of `0x07` for the salt",
+            "repeat": {
+              "count": 32,
+              "byte": "07"
+            }
           }
         },
         "input.configurationDigest": {
           "spec": {
             "document": "zk-merkle-cryptosuite",
             "section": "sec-mrk-vec-sha",
-            "statedAs": "32 bytes of `0x09`"
+            "statedAs": "`0x09` for the substitute digest `c`",
+            "repeat": {
+              "count": 32,
+              "byte": "09"
+            }
           }
         },
         "expected.quadHash": {
@@ -244,7 +252,11 @@
           "spec": {
             "document": "zk-merkle-cryptosuite",
             "section": "sec-mrk-vec-salted",
-            "statedAs": "32 salt bytes of `0x07`"
+            "statedAs": "32 salt bytes of `0x07`",
+            "repeat": {
+              "count": 32,
+              "byte": "07"
+            }
           }
         },
         "expected.quadHashes": {
@@ -357,7 +369,11 @@
           "spec": {
             "document": "zk-merkle-cryptosuite",
             "section": "sec-mrk-vec-poseidon",
-            "statedAs": "32 bytes of `0x09`"
+            "statedAs": "32 bytes of `0x09` for `c`",
+            "repeat": {
+              "count": 32,
+              "byte": "09"
+            }
           }
         },
         "expected.suiteValue": {
@@ -482,8 +498,12 @@
         "input.configurationDigest": {
           "spec": {
             "document": "zk-merkle-cryptosuite",
-            "section": "sec-mrk-vec-indexed",
-            "statedAs": "32 bytes of `0x09`"
+            "section": "sec-mrk-vec-poseidon",
+            "statedAs": "32 bytes of `0x09` for `c`",
+            "repeat": {
+              "count": 32,
+              "byte": "09"
+            }
           }
         },
         "expected.indexKeys[0].predicateIdentity": {
@@ -496,7 +516,11 @@
           "spec": {
             "document": "zk-merkle-cryptosuite",
             "section": "sec-mrk-vec-indexed",
-            "statedAs": "IRI objects have key zero"
+            "statedAs": "IRI objects have key zero",
+            "repeat": {
+              "count": 31,
+              "byte": "00"
+            }
           }
         },
         "expected.indexKeys[1].predicateIdentity": {
@@ -533,7 +557,11 @@
           "spec": {
             "document": "zk-merkle-cryptosuite",
             "section": "sec-mrk-vec-indexed",
-            "statedAs": "IRI objects have key zero"
+            "statedAs": "IRI objects have key zero",
+            "repeat": {
+              "count": 31,
+              "byte": "00"
+            }
           }
         },
         "expected.indexKeys[4].predicateIdentity": {
@@ -546,7 +574,11 @@
           "spec": {
             "document": "zk-merkle-cryptosuite",
             "section": "sec-mrk-vec-indexed",
-            "statedAs": "IRI objects have key zero"
+            "statedAs": "IRI objects have key zero",
+            "repeat": {
+              "count": 31,
+              "byte": "00"
+            }
           }
         },
         "expected.quadHashes": {

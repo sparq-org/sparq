@@ -110,7 +110,7 @@ vcq:MerkleRoot a vcq:IssuanceProfile ; rdfs:label "Merkle-root cryptosuites"@en 
   rdfs:comment "Data Integrity proof with a Merkle-root cryptosuite; signs RDF; whole coverage."@en ;
   rdfs:isDefinedBy spec:sec-profile-registry ; rdfs:seeAlso spec:sec-profile-merkle .
 vcq:Columns a vcq:IssuanceProfile ; rdfs:label "Columnar credentials"@en ;
-  rdfs:comment "Data Integrity proof with the cryptosuite schnorr-poseidon2-columns-v1; signs RDF; whole coverage."@en ;
+  rdfs:comment "Data Integrity proof with the cryptosuite schnorr-poseidon2-columns-v2; signs RDF; whole coverage."@en ;
   rdfs:isDefinedBy spec:sec-profile-registry ; rdfs:seeAlso spec:sec-profile-columns .
 vcq:VcSdJwt a vcq:IssuanceProfile ; rdfs:label "VC secured as SD-JWT (reserved)"@en ;
   rdfs:comment "Reserved for credentials secured as application/vc+sd-jwt; a request must not name it."@en ;

@@ -177,16 +177,32 @@ def main():
                         err(f"{where}: cited specification source {f} does not exist")
                     else:
                         text = spec_text.setdefault(f, squash(f.read_text(encoding="utf-8")))
+                        label = src["spec"].get("section", "")
+                        if label.startswith("sec-"):
+                            # Restrict the lookup to the declared section: from its label to
+                            # the next heading of the same or a higher level.
+                            raw = f.read_text(encoding="utf-8")
+                            at = raw.find(f"<{label}>")
+                            if at < 0:
+                                err(f"{where}: {key} section {label} not found in {f.name}")
+                            else:
+                                start = raw.rfind("\n", 0, at) + 1
+                                level = len(raw[start:].split(" ", 1)[0])
+                                nxt = re.search(r"^={1,%d} " % level, raw[at:], re.M)
+                                text = squash(raw[start : at + nxt.start()] if nxt else raw[start:])
                         stated = src["spec"].get("statedAs")
                         if stated is not None:
                             # The specification states the value in words, such as
-                            # "32 bytes of `0x07`": the words must occur, and a repeated
-                            # byte must expand to the value.
+                            # "32 bytes of `0x07`": the words must occur, and a repeated byte
+                            # (`repeat`, or read from those words) must expand to the value.
                             if squash(stated) not in text:
                                 err(f"{where}: {key} statedAs {stated!r} not found in {f.name}")
-                            rep = re.fullmatch(r"(\d+) bytes of `?0x([0-9a-f]{2})`?", stated)
-                            if rep and value != rep.group(2) * int(rep.group(1)):
-                                err(f"{where}: {key} is not {stated}")
+                            rep = src["spec"].get("repeat")
+                            if rep is None:
+                                m = re.fullmatch(r"(\d+) bytes of `?0x([0-9a-f]{2})`?", stated)
+                                rep = m and {"count": int(m.group(1)), "byte": m.group(2)}
+                            if rep and value != rep["byte"] * rep["count"]:
+                                err(f"{where}: {key} is not {rep['count']} bytes of 0x{rep['byte']}")
                             leaves = []
                         for s in leaves:
                             if squash(s) not in text:

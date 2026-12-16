@@ -117,8 +117,8 @@ set: a verifier component, whose `Verify` fails R0, so that Verify Answer Presen
 raises `METHOD_PROOF_ERROR`\; and a prover, whose check of step 5 of `Prove` fails, with
 the repetition of step 8. Each of the following states the freshness lifetime and the
 current age at receipt of every JWKS response, and the test clock. A third has a first run
-that succeeds and, before the expiry of that set, a run of the steps of #link("../zksparql-tee-method/#req-tee-26")[TEE-26] that
-fails, which leaves the retained, trusted set, under which `Verify` accepts\; a fourth
+that succeeds and, before the expiry of that set, a token whose `kid` the set lacks, whose run of the steps of #link("../zksparql-tee-method/#req-tee-26")[TEE-26]
+fails, so that R1 fails for that token and the retained, trusted set stays, under which `Verify` then accepts a second token whose key the set holds\; a fourth
 has the same failed run with a preparation time at the expiry of the set and a fifth after it, so that
 #link("../zksparql-tee-method/#req-tee-34")[TEE-34] discards the set, the component is in the empty state and `Verify` fails R0.
 One has a JWKS response that states no freshness lifetime, which forms no set, so that

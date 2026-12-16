@@ -276,7 +276,7 @@ ECDSA means Elliptic Curve Digital Signature Algorithm #cite("VC-DI-ECDSA"). JCS
   [`vcq:MerkleRoot` `lms-poseidon2-merkle-2026`],[—],[—],[—],[Poseidon2 hashes and verification of stateful signatures over Poseidon2 (#ssec("sec-sig-hbs"))],
   [`vcq:MerkleRoot` `mldsa44-sha256-merkle-2026`],[—],[—],[—],[Original SHA-256 leaves and root, base key profile with #cite("XMLSCHEMA11-2") timezones, ML-DSA-44 verification. #enc("ENC-4") legacy reading can change leaves (#esec("sec-enc-vec-keys"), first contrasting date-time).],
   [`vcq:MerkleRoot` `schnorr-poseidon2-merkle-pos-2026`],[—],[—],[—],[The guest would compute indexed Poseidon2 hashes, verify Schnorr over Baby Jubjub (#sig("SIG-1")), rebuild both roots from all credential quads and check MRK-53 (`sec-mrk-index`)],
-  [`vcq:Columns` `schnorr-poseidon2-columns-v1`],[—],[—],[—],[Column suite deriving projection and page roots from whole credential, recomputing #link("../zk-columnar-credentials/#req-col-16")[COL-16] message and verifying with #link("../zk-columnar-credentials/#req-col-17")[COL-17] challenge under #link("../zk-columnar-credentials/#req-col-24")[COL-24] #cite("ZK-COLUMNAR-CREDENTIALS")],
+  [`vcq:Columns` `schnorr-poseidon2-columns-v2`],[—],[—],[—],[Column suite deriving projection and page roots from whole credential, recomputing #link("../zk-columnar-credentials/#req-col-16")[COL-16] message and verifying with #link("../zk-columnar-credentials/#req-col-17")[COL-17] challenge under #link("../zk-columnar-credentials/#req-col-24")[COL-24] #cite("ZK-COLUMNAR-CREDENTIALS")],
   [`vcq:VcSdJwt` reserved],[—],[—],[—],[Main profile converting authenticated claims to credential graph],
   [`vcq:SdJwtVc` reserved],[—],[—],[—],[Same claims conversion],
 )

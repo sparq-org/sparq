@@ -465,7 +465,7 @@ Obtain and profile steps MUST use the #dfn[context loader] for every context, in
     [`vcq:DataIntegritySd`],[Derived `ecdsa-sd-2023` or `bbs-2023`],[RDF],[Undefined],[`view`],[hidden, disclosed],
     [`vcq:JoseCose`],[`application/vc+jwt` or `application/vc+cose`, JOSE algorithm name],[JSON],[Undefined],[`whole`],[hidden, disclosed],
     [`vcq:MerkleRoot`],[Merkle-root suites],[RDF],[Suite message],[`whole`],[All],
-    [`vcq:Columns`],[`schnorr-poseidon2-columns-v1`],[RDF],[Suite message],[`whole`],[All],
+    [`vcq:Columns`],[`schnorr-poseidon2-columns-v2`],[RDF],[Suite message],[`whole`],[All],
   )
 }
 

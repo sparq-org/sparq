@@ -608,7 +608,7 @@ A dash marks unsupported combinations.
     [#bid("vcq:DataIntegrityRdfc") #bid("ecdsa-rdfc-2019") P-384], [No —], [No], [None], [5],
     [#bid("vcq:DataIntegrityRdfc") #bid("eddsa-rdfc-2022")], [No —], [No], [None], [5],
     [#bid("vcq:DataIntegrityJcs") #bid("eddsa-jcs-2022")], [No —], [No], [None], [6],
-    [#bid("vcq:Columns") #bid("schnorr-poseidon2-columns-v1")], [No —], [No], [None], [12],
+    [#bid("vcq:Columns") #bid("schnorr-poseidon2-columns-v2")], [No —], [No], [None], [12],
     [#bid("vcq:DataIntegritySd") #bid("ecdsa-sd-2023")], [No —], [No], [None], [7],
     [#bid("vcq:DataIntegritySd") #bid("bbs-2023")], [No —], [No], [None], [7],
     [#bid("vcq:JoseCose") `EdDSA`], [No —], [No], [None], [8],

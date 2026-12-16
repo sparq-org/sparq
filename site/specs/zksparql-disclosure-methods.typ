@@ -273,7 +273,7 @@ For a fixed witness, each SD query exception in @tab-declaration row 4 applies t
   [`lms-poseidon2-merkle-2026`],
   [`mldsa44-sha256-merkle-2026`],
   [`schnorr-poseidon2-merkle-pos-2026`],
-  [`vcq:Columns` (e)],[`schnorr-poseidon2-columns-v1`],
+  [`vcq:Columns` (e)],[`schnorr-poseidon2-columns-v2`],
 ),caption:[Compatibility (#mreq("VCQ-MTH-8")). Dashes mean inapplicable. The last two columns are informative (`proof-methods/answers` at `93c687c`, RDF vectors).]) <tab-compat>
 ]
 

@@ -435,6 +435,30 @@
       ],
       "files": [],
       "status": "not yet published"
+    },
+    {
+      "set": "A",
+      "document": "zk-columnar-credentials",
+      "section": "sec-col-vectors",
+      "requirements": [
+        "COL-15",
+        "COL-16",
+        "COL-17"
+      ],
+      "files": [],
+      "status": "not yet published",
+      "note": "The appendix states its vectors inline; no JSON file yet."
+    },
+    {
+      "set": "A",
+      "document": "zksparql-exact-method",
+      "section": "sec-exact-vectors",
+      "requirements": [
+        "VCQ-MTH-7"
+      ],
+      "files": [],
+      "status": "not yet published",
+      "note": "The appendix states its vectors inline; no JSON file yet."
     }
   ]
 }

@@ -237,7 +237,8 @@ if not failures:
 
 # ---- fixtures and cases ---------------------------------------------------------------------------
 
-ex = {n: json.loads((EX / n).read_text()) for n in FIXTURES}
+# FIXTURES are the published examples, in document order; the other files are test inputs.
+ex = {p.name: json.loads(p.read_text()) for p in sorted(EX.glob("*.json"))}
 if "--spec" in sys.argv:
     src = Path(sys.argv[sys.argv.index("--spec") + 1]).read_text()
     blocks = re.findall(r"```json\n(.*?)```", src, re.DOTALL)

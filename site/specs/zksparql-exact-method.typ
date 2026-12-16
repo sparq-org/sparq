@@ -161,7 +161,7 @@ H's proofs MUST pass method Verify for the same x. V MUST match its decision for
   [G,L],[Baby Jubjub generator and order under SIG],
 )
 
-SHA inputs begin with a label's eight ASCII bytes and P takes their big-endian integer. ENC #link("../zk-term-encodings/#tab-domains")[Table 4] registers every label (#enc("ENC-11")). Keep `EXACTSN2` distinct from the issuer nonce label `EXACTSN1`.
+Where a construction names a label, its SHA input begins with the label's eight ASCII bytes and P takes their big-endian integer; the commitment prefix of #rref("EXACT-28") and unlabelled hashes such as `SHA(suite)` keep their own inputs. ENC #link("../zk-term-encodings/#tab-domains")[Table 4] registers every label (#enc("ENC-11")). Keep `EXACTSN2` distinct from the issuer nonce label `EXACTSN1`.
 
 #table(columns: (28%,1fr),
   table.header([Input],[Limits]),
@@ -776,7 +776,7 @@ This section is non-normative.
 
 #table(columns: (36%,21%,1fr),
   table.header([Main Table 4 identifier],[Status],[Coverage or missing checks (#mreq("VCQ-MTH-8"))]),
-  [`schnorr-poseidon2-columns-v1`],[Specified],[Listed keys or pinned list, hidden whole credentials, fresh or agreed k],
+  [`schnorr-poseidon2-columns-v2`],[Specified],[Listed keys or pinned list, hidden whole credentials, fresh or agreed k],
   [`eddsa-rdfc-2022`],[Unsupported],[Signature and canonical RDF projection],
   [`ecdsa-rdfc-2019`],[Unsupported],[ECDSA and canonical RDF projection],
   [`eddsa-jcs-2022`],[Unsupported],[Signature and authenticated JCS conversion to RDF],

@@ -458,7 +458,7 @@ keys, disclosed mode and `Verify` with the stored request.
   [`vcq:MerkleRoot`],[`lms-poseidon2-merkle-2026`],[No],[None],[d],
   [`vcq:MerkleRoot`],[`mldsa44-sha256-merkle-`#dbr`2026`],[No],[None],[d],
   [`vcq:MerkleRoot`],[`schnorr-poseidon2-merkle-`#dbr`pos-2026`],[No],[None],[d],
-  [`vcq:Columns`],[`schnorr-poseidon2-`#dbr`columns-v1`],[No],[None],[e],
+  [`vcq:Columns`],[`schnorr-poseidon2-`#dbr`columns-v2`],[No],[None],[e],
 )
 ]
 
