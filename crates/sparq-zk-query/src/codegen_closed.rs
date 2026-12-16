@@ -167,6 +167,18 @@ pub(super) fn generate(
             columns(schema(*right), schema(*left))
         )
         .unwrap(),
+        C::Compute { input, bindings } => {
+            let mut targets = Vec::new();
+            let mut values = Vec::new();
+            for (v, expr) in bindings {
+                let target = vars.iter().position(|x| x == v).expect("computed column");
+                targets.push(target.to_string());
+                let program = steps(expr, schema(*input), ids, plan);
+                values.push(format!("ops_core_expr::terms(t{input}, parameters, indices, {program})"));
+            }
+            writeln!(out, "    core::ops_closed_extend::computed(t{input}, {}, {}, {}, t{i});",
+                cols(*input), array(targets), array(values)).unwrap();
+        }
         C::Extend {
             input,
             variable,

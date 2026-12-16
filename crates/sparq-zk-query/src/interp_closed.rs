@@ -217,6 +217,19 @@ pub(super) fn evaluate(
             }
             output
         }
+        C::Compute { input, bindings } => {
+            let source = schema(*input);
+            let mut output = vec![];
+            for row in rows(*input) {
+                let mut result: Row = vars.iter().map(|v| lookup(source, row, *v)).collect();
+                for (var, expr) in bindings {
+                    let column = vars.iter().position(|v| v == var).expect("computed column");
+                    result[column] = eval::<false>(expr, source, row, params, &plan.parameters)?.cell()?;
+                }
+                output.push(result);
+            }
+            output
+        }
         C::Extend {
             input,
             variable,

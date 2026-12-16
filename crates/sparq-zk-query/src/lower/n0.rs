@@ -111,19 +111,48 @@ impl Builder {
                     )
                 }
             }
-            E::FunctionCall(f, _) => return Err(Error::Unsupported(f.to_string())),
+            E::Bound(v) => {
+                let var = self.variable(v.as_str());
+                self.call(TermOp::Bound, vec![Expr::Term(Slot::Variable(var))])
+            }
+            E::SameTerm(a, b) => {
+                let args = vec![self.expression(a)?, self.expression(b)?];
+                self.call(TermOp::SameTerm, args)
+            }
+            E::FunctionCall(f, args) => {
+                let op = match f {
+                    Function::IsIri => TermOp::Iri,
+                    Function::IsBlank => TermOp::Blank,
+                    Function::IsLiteral => TermOp::Literal,
+                    Function::IsNumeric => TermOp::Numeric,
+                    _ => return self.constant_scalar(e)?
+                        .ok_or_else(|| Error::Unsupported(f.to_string())),
+                };
+                let arg = self.expression(&args[0])?;
+                self.call(op, vec![arg])
+            }
             E::Exists(_) => return Err(Error::Unsupported("EXISTS / NOT EXISTS".into())),
-            E::SameTerm(_, _) => return Err(Error::Unsupported("sameTerm".into())),
-            E::Bound(_) => return Err(Error::Unsupported("BOUND".into())),
-            E::If(_, _, _) => return Err(Error::Unsupported("IF".into())),
-            E::Coalesce(_) => return Err(Error::Unsupported("COALESCE".into())),
+            E::If(c, yes, no) => {
+                let args = vec![self.expression(c)?, self.expression(yes)?, self.expression(no)?];
+                self.call(TermOp::If, args)
+            }
+            E::Coalesce(args) => {
+                let mut args = args.iter().rev();
+                let mut value = self.expression(args.next().ok_or_else(|| Error::Unsupported("empty COALESCE".into()))?)?;
+                for arg in args {
+                    let first = self.expression(arg)?;
+                    value = self.call(TermOp::Coalesce, vec![first, value]);
+                }
+                value
+            }
             E::Add(_, _)
             | E::Subtract(_, _)
             | E::Multiply(_, _)
             | E::Divide(_, _)
             | E::UnaryPlus(_)
             | E::UnaryMinus(_) => {
-                return Err(Error::Unsupported(format!("arithmetic expression {e}")))
+                return self.constant_scalar(e)?
+                    .ok_or_else(|| Error::Unsupported(format!("arithmetic expression {e}")))
             }
         })
     }

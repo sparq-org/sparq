@@ -16,6 +16,7 @@ mod expr_target_tests;
 mod expr_test_support;
 #[cfg(test)]
 mod expr_tests;
+mod scalar;
 mod n0;
 mod construct;
 mod closed;
@@ -59,6 +60,11 @@ pub(crate) fn lower_with_table_rows(
             "FROM".into()
         }));
     }
+    let scalar_query = spargebra::Query::Select {
+        dataset: None,
+        pattern: GraphPattern::default(),
+        base_iri: parsed.base_iri().cloned(),
+    };
     let mut template = Vec::new();
     let (mut pattern, form) = match parsed {
         spargebra::Query::Select { pattern, .. } => (pattern, ResultForm::Select),
@@ -87,6 +93,7 @@ pub(crate) fn lower_with_table_rows(
         crate::disclosure::order(&mut pattern)?;
     }
     let mut builder = Builder {
+        scalar_query,
         plan: Plan {
             bounds,
             capacity,
@@ -101,6 +108,8 @@ pub(crate) fn lower_with_table_rows(
             result: 0,
             form,
             template: Vec::new(),
+            scalar_program: false,
+            folded_terms: vec![],
             disclosure,
         },
     };
@@ -118,6 +127,7 @@ pub(crate) fn lower_with_table_rows(
 }
 
 struct Builder {
+    scalar_query: spargebra::Query,
     plan: Plan,
 }
 impl Builder {
@@ -215,7 +225,7 @@ impl Builder {
             }
             G::Filter { expr, inner } => {
                 let input = self.pattern(inner, false)?;
-                let expression = self.expression(expr)?;
+                let expression = self.filter_expression(expr, input)?;
                 self.push(Operator::Filter(input, expression), self.schema(input))
             }
             G::Project { inner, variables } => {

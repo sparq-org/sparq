@@ -279,6 +279,7 @@ impl Builder {
             _ if super::closed_arith::has_arithmetic(e) => {
                 Predicate::Arithmetic(self.closed_arithmetic(e)?)
             }
+            _ if context.is_none() => Predicate::Expression(self.filter_expression(e, input)?),
             _ => Predicate::Expression(self.expression(e)?),
         })
     }
@@ -463,6 +464,9 @@ impl Builder {
                     return Err(Error::Unsupported(
                         "EXISTS substitution into BIND target".into(),
                     ));
+                }
+                if context.is_none() && super::scalar::computed(expression) && !has_exists(expression) {
+                    return self.compute(input, var, expression);
                 }
                 let mut vars = self.schema(input);
                 vars.push(var);

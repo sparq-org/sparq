@@ -46,3 +46,24 @@ pub fn boolean<let A:u32,let VA:u32,let R:u32,let V:u32>(input:Table<A,VA>,colum
     }}
     assert_table(canonicalize(expected),out);
 }
+
+/// Each result column is produced by the expression program on the same input
+/// occurrence. Sort only after extension, retaining duplicates and errors.
+pub fn computed<let A:u32, let VA:u32, let R:u32, let V:u32, let K:u32>(
+    input: Table<A, VA>, columns: [u32; V], targets: [u32; K],
+    cells: [[TermCell; A]; K], out: Table<R, V>,
+) {
+    check_table(input);
+    let mut expected = empty();
+    for i in 0..A {
+        let mut row = project_row(input.rows[i], columns);
+        for k in 0..K {
+            let target = targets[k];
+            assert(target < V, "computed column");
+            assert(!row[target].bound, "computed column already bound");
+            row[target] = cells[k][i];
+        }
+        expected = append(expected, row, i < input.len);
+    }
+    assert_table(canonicalize(expected), out);
+}

@@ -590,14 +590,9 @@ fn source_key_checks() -> bool {
 /// Static variable columns consumed by an expression, checked on its entire input.
 /// Parameter cells are public and reconstructed by the verifier from the request.
 pub(crate) fn read_columns(expr: &Expr, schema: &[Var]) -> Vec<usize> {
-    let mut columns = std::collections::BTreeSet::new();
-    expr.visit_variables(&mut |v| {
-        // An absent variable remains unbound in the expression VM.
-        if let Some(column) = schema.iter().position(|&a| a == v) {
-            columns.insert(column);
-        }
-    });
-    columns.into_iter().collect()
+    let mut typed = BTreeMap::new();
+    read_profiles(expr, &[], &mut typed);
+    schema.iter().enumerate().filter_map(|(i, v)| typed.contains_key(v).then_some(i)).collect()
 }
 
 /// Value-read datatype profile bits, equal to `ops_core_suite::READ_*` in the Noir core.
@@ -628,6 +623,15 @@ pub(crate) fn read_profiles(expr: &Expr, parameters: &[Parameter], out: &mut BTr
         out.insert(v, READ_ALL);
     };
     match expr {
+        // These read authenticated term identity or boundness only. A
+        // nested expression can itself consume a value, e.g. IF's condition.
+        Expr::Call(op, args) if *op != TermOp::Numeric => {
+            for (i, arg) in args.iter().enumerate() {
+                if (*op == TermOp::If && i == 0) || !matches!(arg, Expr::Term(_)) {
+                    read_profiles(arg, parameters, out);
+                }
+            }
+        }
         Expr::Compare(op, a, b) if *op != Compare::Equal => match (&**a, &**b) {
             (Expr::Term(Slot::Variable(v)), Expr::Term(Slot::Parameter(p)))
             | (Expr::Term(Slot::Parameter(p)), Expr::Term(Slot::Variable(v))) => {
@@ -713,6 +717,17 @@ fn expression(
     steps: &mut Vec<Step>,
 ) -> usize {
     let step = match e {
+        Expr::Call(op, args) => {
+            let mut arg = args.iter().map(|e| expression(e, schema, parameters, indices, steps));
+            let a = arg.next().expect("nonempty term instruction");
+            Step {
+                op: *op as u8,
+                a,
+                b: arg.next().unwrap_or(a),
+                parameter: arg.next().unwrap_or(0),
+                ..Step::default()
+            }
+        }
         Expr::Term(Slot::Variable(v)) => Step {
             op: 0,
             parameter: schema.iter().position(|a| a == v).unwrap_or(schema.len()),

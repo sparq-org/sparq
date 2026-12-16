@@ -101,6 +101,11 @@ pub enum ClosedOperator {
         left: NodeId,
         right: NodeId,
     },
+    /// Independently computed columns over one input, preserving multiplicity.
+    Compute {
+        input: NodeId,
+        bindings: Vec<(Var, Expr)>,
+    },
     Extend {
         input: NodeId,
         variable: Var,
@@ -176,6 +181,7 @@ impl ClosedOperator {
             Self::Join { left, right }
             | Self::Minus { left, right }
             | Self::Union { left, right } => vec![*left, *right],
+            Self::Compute { input, .. } => vec![*input],
             Self::Extend { input, context, .. } => {
                 let mut ids = vec![*input];
                 ids.extend(context);
@@ -336,6 +342,15 @@ impl ClosedOperator {
                 w.id(*left);
                 w.id(*right);
             }
+            Self::Compute { input, bindings } => {
+                w.byte(20);
+                w.id(*input);
+                w.id(bindings.len() as u32);
+                for (target, expr) in bindings {
+                    w.id(*target);
+                    w.expr(expr);
+                }
+            }
             Self::Extend {
                 input,
                 variable,
@@ -492,6 +507,14 @@ impl Writer<'_> {
     fn expr(&mut self, e: &Expr) {
         use crate::plan::Compare;
         match e {
+            Expr::Call(op, args) => {
+                self.byte(7);
+                self.byte(*op as u8);
+                self.id(args.len() as u32);
+                for arg in args {
+                    self.expr(arg);
+                }
+            }
             Expr::Term(s) => {
                 self.byte(0);
                 self.slot(s);

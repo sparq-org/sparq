@@ -146,9 +146,56 @@ fn equality_view(mut cell:TermCell) -> TermCell {
     cell
 }
 
+fn as_cell(v: Value) -> TermCell {
+    if v.is_boolean {
+        let (cell, _) = crate::expr_to_term::boolean::<crate::ops_closed_extend::SuiteEncoder>(v.boolean);
+        assert(!cell.capacity, "computed Boolean capacity");
+        crate::ops_closed_extend::table_cell(cell.value)
+    } else { v.term }
+}
+
+fn alternative(v: Value) -> (Lane<TermCell>, bool) {
+    let c = as_cell(v);
+    (expr_core::lane(c), !c.bound)
+}
+
+// TermOp in plan.rs. Identity and boundness never inspect a comparison key.
+fn call(op: u8, a: Value, b: Value, other: Value) -> Value {
+    if op == 15 {
+        let (v, err) = expr_core::choose(ebv(a), alternative(b), alternative(other));
+        assert(!v.capacity, "conditional capacity");
+        term(if err { unbound() } else { v.value })
+    } else if op == 16 {
+        let (v, _) = expr_core::coalesce([alternative(a), alternative(b)], unbound());
+        term(v.value)
+    } else {
+        let c = as_cell(a);
+        if op == 9 {
+            boolean(expr_core::bound(term_contract(c)))
+        } else if op <= 12 {
+            boolean(truth(c.kind == op - 9, !c.bound))
+        } else if op == 13 {
+            boolean(truth((c.kind == 3) & numeric_or_boolean(c.dt) & (c.dt != DT_BOOLEAN)
+                & (c.key_class != 0), !c.bound))
+        } else if op == 14 {
+            let d = as_cell(b);
+            boolean(expr_compare::same_term(
+                (expr_core::lane(term_contract(c)), !c.bound),
+                (expr_core::lane(term_contract(d)), !d.bound),
+            ))
+        } else {
+            // Public table lookup has an explicit entry for UNDEF.
+            boolean(truth(crate::table::same_term(c, as_cell(b)), false))
+        }
+    }
+}
+
 fn compare(op: u8, a: Value, b: Value, membership: bool) -> (Lane<bool>, bool) {
     assert(op <= 4, "comparison instruction");
     assert(!membership | (op == 0), "membership comparison instruction");
+    let mixed = a.is_boolean != b.is_boolean;
+    let a = if mixed { term(as_cell(a)) } else { a };
+    let b = if mixed { term(as_cell(b)) } else { b };
     if a.is_boolean & b.is_boolean {
         let (av, ae) = a.boolean; let (bv, be) = b.boolean;
         let mut left = scalar(unbound(), false, false);
@@ -235,7 +282,8 @@ fn check_steps<let P:u32,let I:u32,let E:u32>(steps:[Step;E],indices:[u32;I]) {
             assert(count <= 16, "IN list capacity");
         } else if (step.op != 0) & (step.op != 7) {
             assert((step.a < s) & (step.b < s), "expression topology");
-            assert((step.op >= 2) & (step.op <= 6), "expression opcode");
+            assert(((step.op >= 2) & (step.op <= 6)) | ((step.op >= 9) & (step.op <= 17)), "expression opcode");
+            if step.op == 15 { assert(step.parameter < s, "conditional topology"); }
             if (step.op == 2) | (step.op == 6) {
                 assert(step.comparison <= 4, "comparison instruction");
                 assert((step.op != 6) | (step.comparison == 0), "membership comparison instruction");
@@ -246,11 +294,32 @@ fn check_steps<let P:u32,let I:u32,let E:u32>(steps:[Step;E],indices:[u32;I]) {
 pub fn evaluate_indexed<let R:u32, let V:u32, let P:u32, let I:u32, let E:u32>(
     input:Table<R,V>, parameters:[TermCell;P], indices:[u32;I], steps:[Step;E],
 ) -> [Boolean;R] {
-    std::static_assert(E > 0, "expression root");
-    check_steps::<P,I,E>(steps,indices);
+    let values = evaluate_rows(input, parameters, indices, steps);
     let mut results = [Boolean {value: false, is_error: true}; R];
     for r in 0..R {
-        let mut result=Boolean {value:false,is_error:true};
+        let root = ebv(values[r]);
+        let (_, is_error) = root;
+        results[r] = Boolean { value: expr_core::filter_accept(root), is_error };
+    }
+    results
+}
+
+pub fn terms<let R:u32, let V:u32, let P:u32, let I:u32, let E:u32>(
+    input:Table<R,V>, parameters:[TermCell;P], indices:[u32;I], steps:[Step;E],
+) -> [TermCell;R] {
+    let values = evaluate_rows(input, parameters, indices, steps);
+    let mut cells = [unbound(); R];
+    for r in 0..R { cells[r] = as_cell(values[r]); }
+    cells
+}
+
+fn evaluate_rows<let R:u32, let V:u32, let P:u32, let I:u32, let E:u32>(
+    input:Table<R,V>, parameters:[TermCell;P], indices:[u32;I], steps:[Step;E],
+) -> [Value;R] {
+    std::static_assert(E > 0, "expression root");
+    check_steps::<P,I,E>(steps,indices);
+    let mut results = [error(); R];
+    for r in 0..R {
         if r < input.len {
         let mut values = [error(); E];
         for s in 0..E {
@@ -275,7 +344,10 @@ pub fn evaluate_indexed<let R:u32, let V:u32, let P:u32, let I:u32, let E:u32>(
                 values[s] = boolean(result);
             } else {
                 let a = values[step.a]; let b = values[step.b];
-                if (step.op == 2) | (step.op == 6) {
+                if step.op >= 9 {
+                    let other = if step.op == 15 { values[step.parameter] } else { error() };
+                    values[s] = call(step.op, a, b, other);
+                } else if (step.op == 2) | (step.op == 6) {
                     values[s] = boolean(compare(step.comparison, a, b, step.op == 6));
                 } else if step.op == 3 {
                     values[s] = boolean(expr_core::logical_and(ebv(a), ebv(b)));
@@ -286,11 +358,8 @@ pub fn evaluate_indexed<let R:u32, let V:u32, let P:u32, let I:u32, let E:u32>(
                 }
             }
         }
-        let root = ebv(values[E - 1]);
-        let (_, is_error) = root;
-        result = Boolean { value: expr_core::filter_accept(root), is_error };
+        results[r] = values[E - 1];
         }
-        results[r]=result;
     }
     results
 }

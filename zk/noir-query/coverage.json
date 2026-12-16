@@ -1939,6 +1939,102 @@
     {
       "id": "path-negated-both-orientations",
       "status": "passing"
+    },
+    {
+      "id": "expr-kinds",
+      "status": "passing"
+    },
+    {
+      "id": "expr-test-filter",
+      "status": "passing"
+    },
+    {
+      "id": "expr-identity",
+      "status": "passing"
+    },
+    {
+      "id": "expr-branch",
+      "status": "passing"
+    },
+    {
+      "id": "expr-in",
+      "status": "passing"
+    },
+    {
+      "id": "expr-arithmetic",
+      "status": "passing"
+    },
+    {
+      "id": "expr-rounding",
+      "status": "passing"
+    },
+    {
+      "id": "expr-fixed",
+      "status": "passing"
+    },
+    {
+      "id": "expr-hashes",
+      "status": "passing"
+    },
+    {
+      "id": "expr-bind-error",
+      "status": "passing"
+    },
+    {
+      "id": "expr-arithmetic-filter",
+      "status": "passing"
+    },
+    {
+      "id": "expr-divide-filter",
+      "status": "passing"
+    },
+    {
+      "id": "expr-precision",
+      "status": "passing"
+    },
+    {
+      "id": "expr-group",
+      "status": "passing"
+    },
+    {
+      "id": "expr-group-key",
+      "status": "passing"
+    },
+    {
+      "id": "expr-calendar",
+      "status": "passing"
+    },
+    {
+      "id": "expr-casts",
+      "status": "passing"
+    },
+    {
+      "id": "expr-timestamp",
+      "status": "passing"
+    },
+    {
+      "id": "expr-constructors",
+      "status": "passing"
+    },
+    {
+      "id": "expr-lexical",
+      "status": "passing"
+    },
+    {
+      "id": "expr-case",
+      "status": "passing"
+    },
+    {
+      "id": "expr-parts",
+      "status": "passing"
+    },
+    {
+      "id": "expr-search",
+      "status": "passing"
+    },
+    {
+      "id": "expr-private-selection",
+      "status": "passing"
     }
   ],
   "isolated_extensions": [

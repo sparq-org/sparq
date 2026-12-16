@@ -89,6 +89,12 @@ pub(crate) fn sites(plan: &Plan, node: usize) -> Vec<ReadSite> {
             inputs.extend([*left, *right]);
             inputs.extend(context);
         }
+        Operator::Closed(C::Compute { input, bindings }) => {
+            for (_, expr) in bindings {
+                crate::codegen::read_profiles(expr, plan.parameters(), &mut typed);
+            }
+            inputs.push(*input);
+        }
         Operator::Closed(C::Group {
             input, aggregates, ..
         }) => {

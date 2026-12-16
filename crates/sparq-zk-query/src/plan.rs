@@ -29,10 +29,27 @@ pub enum Compare {
     GreaterOrEqual,
 }
 
+/// Term instructions shared with the Noir expression evaluator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TermOp {
+    Bound = 9,
+    Iri,
+    Blank,
+    Literal,
+    Numeric,
+    SameTerm,
+    If,
+    Coalesce,
+    /// Internal domain lookup, including the unbound entry.
+    Matches,
+}
+
 /// Initial expression contract. Evaluation has an explicit error lane.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Expr {
     Term(Slot),
+    Call(TermOp, Vec<Expr>),
     Compare(Compare, Box<Expr>, Box<Expr>),
     And(Box<Expr>, Box<Expr>),
     Or(Box<Expr>, Box<Expr>),
@@ -48,6 +65,11 @@ pub enum Expr {
 impl Expr {
     pub(crate) fn visit_variables(&self, visit: &mut impl FnMut(Var)) {
         match self {
+            Self::Call(_, args) => {
+                for arg in args {
+                    arg.visit_variables(visit);
+                }
+            }
             Self::Term(Slot::Variable(v)) => visit(*v),
             Self::Term(Slot::Parameter(_)) => (),
             Self::Compare(_, a, b) | Self::And(a, b) | Self::Or(a, b) => {
@@ -318,6 +340,8 @@ pub struct Plan {
     pub(crate) result: NodeId,
     pub(crate) form: ResultForm,
     pub(crate) template: Vec<[crate::construct::Slot; 3]>,
+    pub(crate) scalar_program: bool,
+    pub(crate) folded_terms: Vec<ParameterId>,
     pub(crate) disclosure: crate::disclosure::Disclosure,
 }
 
@@ -454,10 +478,27 @@ impl Plan {
         let d = &self.disclosure;
         // Preserve the exact version-six bytes for unaffected requests.
         let mut w = Encoding(b"sparq.noir-query.plan\0".to_vec(), &self.parameters);
-        if *d == Default::default() {
+        if self.scalar_program {
+            w.u8(8);
+            // In addition to statement binding, pin the exact RDF constants
+            // produced by public scalar specialization, including datatype.
+            w.len(self.folded_terms.len());
+            for &id in &self.folded_terms {
+                let Parameter::Term(term) = &self.parameters[id as usize] else {
+                    unreachable!("folded term parameter")
+                };
+                let text = term.to_string();
+                w.u32(id);
+                w.len(text.len());
+                w.0.extend(text.as_bytes());
+            }
+        }
+        if *d == Default::default() && !self.scalar_program {
             w.u8(6);
         } else {
-            w.u8(7);
+            if !self.scalar_program {
+                w.u8(7);
+            }
             w.u8(u8::from(d.distinct));
             w.u8(u8::from(d.folded));
             w.len(d.order.len());
@@ -660,6 +701,14 @@ impl Encoding<'_> {
     }
     fn expr(&mut self, e: &Expr) {
         match e {
+            Expr::Call(op, args) => {
+                self.u8(7);
+                self.u8(*op as u8);
+                self.len(args.len());
+                for arg in args {
+                    self.expr(arg);
+                }
+            }
             Expr::Term(s) => {
                 self.u8(0);
                 self.slot(s);

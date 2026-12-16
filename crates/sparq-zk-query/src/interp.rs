@@ -465,6 +465,15 @@ enum Value {
     Boolean(bool, bool),
 }
 impl Value {
+    fn cell(self) -> Result<Cell, Error> {
+        match self {
+            Self::Term(c) => Ok(c),
+            Self::Boolean(_, true) => Ok(Cell::default()),
+            Self::Boolean(value, false) => crate::credential::SuiteEncoder
+                .encode(&oxrdf::Literal::from(value).into()),
+        }
+    }
+
     fn ebv(self) -> Result<(bool, bool), Error> {
         Ok(match self {
             Self::Boolean(v, e) => (v, e),
@@ -577,11 +586,7 @@ fn compare<const RELEASED: bool>(op: Compare, a: Value, b: Value) -> Result<Valu
                 ae || be,
             ))
         }
-        _ => {
-            return Err(Error::Unsupported(
-                "comparison of boolean expression and term".into(),
-            ))
-        }
+        _ => (a.cell()?, b.cell()?),
     };
     if !a.bound || !b.bound {
         return Ok(Value::Boolean(false, true));
@@ -682,6 +687,37 @@ fn eval<const RELEASED: bool>(
             Slot::Variable(v) => lookup(schema, row, *v),
             Slot::Parameter(p) => params[*p as usize].expect("term parameter"),
         }),
+        Expr::Call(op, args) => {
+            let a = operand(&args[0])?;
+            let b = || operand(&args[1])?.cell();
+            if *op == TermOp::If {
+                let (yes, error) = a.ebv()?;
+                Value::Term(if error {
+                    Cell::default()
+                } else {
+                    operand(&args[if yes { 1 } else { 2 }])?.cell()?
+                })
+            } else {
+                let c = a.cell()?;
+                match op {
+                    TermOp::Bound => Value::Boolean(c.bound, false),
+                    TermOp::Iri => Value::Boolean(c.kind == 1, !c.bound),
+                    TermOp::Blank => Value::Boolean(c.kind == 2, !c.bound),
+                    TermOp::Literal => Value::Boolean(c.kind == 3, !c.bound),
+                    TermOp::Numeric => Value::Boolean(
+                        c.kind == 3 && c.key_class != 0 && (INTEGER_DATATYPES.contains(&c.dt)
+                            || c.dt == *DECIMAL_DATATYPE || FLOAT_BOOLEAN_DATATYPES[..2].contains(&c.dt)),
+                        !c.bound,
+                    ),
+                    TermOp::SameTerm | TermOp::Matches => {
+                        let d = b()?;
+                        Value::Boolean(c.same_term(d), *op == TermOp::SameTerm && !(c.bound && d.bound))
+                    }
+                    TermOp::Coalesce => Value::Term(if c.bound { c } else { b()? }),
+                    TermOp::If => unreachable!(),
+                }
+            }
+        }
         Expr::Compare(op, a, b) => compare(*op, operand(a)?, operand(b)?)?,
         Expr::Not(a) => {
             let (v, e) = operand(a)?.ebv()?;

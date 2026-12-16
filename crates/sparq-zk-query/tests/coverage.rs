@@ -43,6 +43,12 @@ fn corpus() -> Value {
         serde_json::from_str(include_str!("../../../zk/noir-query/fixtures/conformance.json"))
             .unwrap();
     corpus["cases"].as_array_mut().unwrap().extend(local);
+    let expressions: Value = serde_json::from_str(include_str!(
+        "../../../zk/noir-query/coverage.d/expr.json"
+    )).unwrap();
+    corpus["cases"].as_array_mut().unwrap().extend(
+        expressions["fixtures"].as_array().unwrap().iter().cloned()
+    );
     corpus
 }
 fn merged_manifest() -> Value {
@@ -491,7 +497,9 @@ fn corpus_cases_execute_with_engine_expected_result_and_altered_witness_controls
     ) else {
         return;
     };
-    execute_corpus_cases(|fixture| !is_property_path_case(fixture) && !is_construct(fixture));
+    execute_corpus_cases(|fixture| {
+        !is_property_path_case(fixture) && !is_construct(fixture) && !is_expression_case(fixture)
+    });
     support::complete(gate);
 }
 
@@ -505,6 +513,23 @@ fn property_path_corpus_executes_with_altered_witness_controls() {
         return;
     };
     execute_corpus_cases(is_property_path_case);
+    support::complete(gate);
+}
+
+fn is_expression_case(fixture: &Value) -> bool {
+    fixture["id"].as_str().unwrap().starts_with("expr-")
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_executes_with_altered_witness_controls() {
+    let Some(gate) = support::gate(
+        "expression_corpus_executes_with_altered_witness_controls",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    execute_corpus_cases(is_expression_case);
     support::complete(gate);
 }
 
@@ -565,6 +590,7 @@ fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
             Err(e) => panic!("{}: {e}", fixture["id"]),
         };
         let (data, trace) = host_fixture(fixture, &plan);
+        eprintln!("Executing {}", fixture["id"]);
         let package = sparq_zk_query::codegen::generate_operator_fixture(&plan).unwrap();
         let workspace = workspaces
             .entry(plan.hash())
@@ -730,6 +756,11 @@ fn host_fixture(
         );
         fixture_support::assert_engine_graph(query, &rdf, &answer);
         return (cells, trace);
+    }
+    if is_expression_case(fixture) {
+        let (_, vocabulary) = dataset(&rdf);
+        let answer = trace.release(plan, &vocabulary, &FixtureEncoder).unwrap();
+        assert_eq!(answer.encode_for_plan(plan).unwrap(), trace.witness_result(plan).unwrap(), "{query}");
     }
     if fixture["expected"]["result"]["Select"]["order"] == "Sequence" {
         // IRIs have no lexical order key in the proof table. Check the

@@ -188,10 +188,29 @@ impl Trace {
         encoder: &impl EncodeTerm,
     ) -> Result<Answer, Error> {
         let mut labels = self.graph_labels.clone();
+        // SUM and AVG can create RDF terms absent from both the request
+        // and the graph. Recover their lexical forms before private keys
+        // are discarded. Only identities present in the result are released.
+        let mut vocabulary = vocabulary.to_vec();
+        for (node, table) in plan.nodes().iter().zip(&self.tables) {
+            use crate::{interp_closed_group::AggregateKind, plan::Operator, plan_closed::ClosedOperator};
+            if let Operator::Closed(ClosedOperator::Group { keys, aggregates, .. }) = &node.operator {
+                for (i, agg) in aggregates.iter().enumerate() {
+                    if matches!(agg.kind, AggregateKind::Sum | AggregateKind::Avg) {
+                        for row in &table.rows {
+                            let cell = row[keys.len() + i];
+                            if cell.bound {
+                                vocabulary.push(crate::witness_closed::computed(cell)?);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let answer = Answer::release_with_labels(
             &self.result,
             plan,
-            vocabulary,
+            &vocabulary,
             encoder,
             Some(&mut labels),
         )?;

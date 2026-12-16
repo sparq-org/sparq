@@ -13,7 +13,7 @@ use spargebra::{
 impl Builder {
     pub(super) fn closed_group(
         &mut self,
-        input: NodeId,
+        mut input: NodeId,
         variables: &[Variable],
         aggregates: &[(Variable, AggregateExpression)],
     ) -> Result<NodeId, Error> {
@@ -50,12 +50,14 @@ impl Builder {
                         }
                         _ => return Err(Error::Unsupported(format!("aggregate {name}"))),
                     };
-                    let Expression::Variable(arg) = expr else {
-                        return Err(Error::Unsupported(
-                            "aggregate expression operand (lane D)".into(),
-                        ));
+                    let operand = if let Expression::Variable(arg) = expr {
+                        self.variable(arg.as_str())
+                    } else {
+                        let var = self.variable(&format!("#operand-{}-{}", input, specs.len()));
+                        input = self.compute(input, var, expr)?;
+                        var
                     };
-                    (kind, Some(self.variable(arg.as_str())), *distinct)
+                    (kind, Some(operand), *distinct)
                 }
             };
             if operand.is_some_and(|v| !self.schema(input).contains(&v)) {
