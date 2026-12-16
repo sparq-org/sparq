@@ -5419,6 +5419,8 @@ dependencies = [
 name = "sparq-engine"
 version = "0.1.8"
 dependencies = [
+ "getrandom 0.3.4",
+ "js-sys",
  "md-5 0.11.0",
  "oxiri",
  "oxrdf 0.3.3",

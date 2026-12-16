@@ -4074,7 +4074,7 @@ mod tests {
     #[test]
     fn function_registry_xsd_cast_precedence_and_uninstall() {
         for name in [
-            "boolean", "dateTime", "decimal", "double", "float", "integer", "string",
+            "boolean", "date", "dateTime", "decimal", "double", "float", "integer", "string",
         ] {
             assert!(is_builtin_cast(&format!(
                 "http://www.w3.org/2001/XMLSchema#{name}"

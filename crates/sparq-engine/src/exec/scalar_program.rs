@@ -273,7 +273,7 @@ fn eager_args_safe(f: &Function, args: &[C]) -> bool {
     use C::*;
     let strict = match f {
         F::Custom(_) => args.len(),
-        #[cfg(not(any(target_arch = "wasm32", target_os = "zkvm")))]
+        #[cfg(all(not(target_os = "zkvm"), any(not(target_arch = "wasm32"), feature = "wasm-volatile-builtins")))]
         F::Now | F::Rand | F::Uuid | F::StrUuid => 0,
         F::Md5 | F::Sha1 | F::Sha256 | F::Sha384 | F::Sha512 if cfg!(feature = "digest") => 1,
         F::Str | F::Lang | F::Datatype | F::Iri | F::BNode => 1,

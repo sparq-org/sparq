@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **@sparq-org/sparq (wasm, wasm-node):** the published bundles now evaluate
+  `REGEX`/`REPLACE`, `MD5`/`SHA1`/`SHA256`/`SHA384`/`SHA512` and
+  `NOW`/`RAND`/`UUID`/`STRUUID`. New opt-in features: `sparq-wasm` `digest` and
+  `volatile-builtins`, and `sparq-engine` `wasm-volatile-builtins`, which reads
+  the clock from the host `Date` and entropy from `crypto.getRandomValues`. The
+  lean bundle is unchanged.
+
+- **sparq-engine:** the `xsd:date` constructor cast. A string must be a valid
+  date lexical; a dateTime keeps its local date and timezone.
+
 - **sparq-core:** `decimal_needs_exact_comparison` checks decimal precision and
   magnitude. `numeric_literal_f64` converts validated literals for approximate summaries.
 

@@ -20,7 +20,7 @@ fn eval_modifiers(
     // the clock once; the recursive / EXISTS re-entries see it active and keep the
     // outer instant (a Cell read). sq-98w7z.1
     // A proof guest has no wall clock; its wrapper rejects NOW().
-    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "zkvm")))]
+    #[cfg(all(not(target_os = "zkvm"), any(not(target_arch = "wasm32"), feature = "wasm-volatile-builtins")))]
     let _query_now = query_now::scope();
     match p {
         GraphPattern::Project { inner, variables } => {
