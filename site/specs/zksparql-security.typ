@@ -358,7 +358,7 @@ The following tables describe test coverage and expected decisions. Positive cas
   columns: (1fr,4fr),
   table.header([Constraints], [Evaluation and checks]),
   [C9–10, K1/K2], [K1 V11 compares operator assignments with sparq and expects rejection in negative cases. V9 omits slicing from that comparison. V10 covers three graph types and four issuer scans. K2 V12 covers a smaller set of answers.],
-  [C9–10, K3/K2P/K4], [K3 V17 covers ASK and scans. K2P V12 covers empty-pattern ASK and a SELECT join. K4 V16 covers result checks. Negative cases expect rejection.],
+  [C9–10, K3/K2P/K4], [K3 V17 covers ASK and scans. K2P V12 covers empty-pattern ASK and a SELECT join. K4 V16 covers result checks.],
   [C11], [K1 V10 covers four gadgets without proofs. K2 V12 expects refusal for invalid holder, status and validity evidence. Full profile coverage, K2 freshness, K2P and CIRC-37 remain assumed. K4 freshness evidence remains open.],
 )
 

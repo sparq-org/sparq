@@ -29,21 +29,19 @@ operation.
 
 - *Direct calls of `Prove`.*
   - `SELECT ?x WHERE { ?x <urn:p> "v" }` over two blank-node subjects with
-    `canonHashCalls` 1, with its result supplied as `x.result`: refusal at step 2.
-  - The same query with `LIMIT 2` over two IRI subjects and two blank-node subjects with
-    `canonHashCalls` 1, whose approved guest keeps the IRIs, with the pair of blank nodes
-    supplied as `x.result`: failure at step 3, `PROOF_CREATION_ERROR`.
-  - `SELECT ?x ?y WHERE { ?x <urn:p> ?y } LIMIT 2` over two matches of IRIs alone and the
-    matches $(a, a)$ and $(a, b)$ for distinct blank nodes $a$ and $b$, with `canonQuads` 7
-    and ample other limits, whose approved guest keeps the IRIs, with the blank-node slice
-    supplied as `x.result`: failure at step 3, `PROOF_CREATION_ERROR`, in each of its two
-    row orders.
-  - `ASK { ?s ?p ?o }` over one credential with the canonical result of `false` supplied
-    as `x.result`: failure at step 3.
-  - `SELECT ?x WHERE { VALUES ?x { <urn:ex:a> } }` with `limits.resultRows` 1 and two
-    copies of `<urn:ex:a>` supplied as `x.result`, which no evaluation gives: failure at
-    step 3.
-  - The following query, with ample limits.
+    `canonHashCalls` 1 covers refusal at step 2. The `LIMIT 2` case over two
+    IRI subjects and two blank-node subjects covers step 3 result checks at
+    the same limit.
+  - `SELECT ?x ?y WHERE { ?x <urn:p> ?y } LIMIT 2` covers both row orders
+    with `canonQuads` 7. The matches are two IRI pairs and $(a, a)$ and $(a, b)$
+    for distinct blank nodes $a$ and $b$. In both `LIMIT` cases the approved
+    guest selects the IRIs. Expect `PROOF_CREATION_ERROR` for inconsistent
+    results at step 3.
+  - `ASK { ?s ?p ?o }` over one credential and
+    `SELECT ?x WHERE { VALUES ?x { <urn:ex:a> } }` with `limits.resultRows` 1
+    cover the Boolean and row multiplicity checks. Expect failure at step 3
+    for incorrect results.
+  - The following query covers date comparison with ample limits.
     ```sparql
     PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
     SELECT (IF(?d = "2025-01-01Z"^^xsd:date, <urn:ex:a>, <urn:ex:b>) AS ?x)
@@ -53,13 +51,12 @@ operation.
         } LIMIT 1 }
     }
     ```
-    Where the approved guest keeps January 2, it compares two dates with timezones and
-    returns `<urn:ex:b>` normally, so a supplied `<urn:ex:a>` fails at step 3,
-    `PROOF_CREATION_ERROR`. Where it keeps January 1, the comparison meets case 6 of
-    #link("../zksparql-zkvm-method/#req-zkvm-7")[ZKVM-7] and the guest ends abnormally, so
-    with `<urn:ex:c>` supplied `Prove` refuses at step 2, `RESULT_NOT_PROVABLE_ERROR`,
-    before any comparison with the supplied result.
-  - The following query, with ample limits, over a credential graph whose only triples
+    Where the approved guest keeps January 2, it compares two zoned dates and
+    returns `<urn:ex:b>`. A result mismatch gives `PROOF_CREATION_ERROR` at
+    step 3. Where it keeps January 1, case 6 of
+    #link("../zksparql-zkvm-method/#req-zkvm-7")[ZKVM-7] applies. Expect refusal
+    at step 2 with `RESULT_NOT_PROVABLE_ERROR` before result comparison.
+  - The next query runs with ample limits over a credential graph whose only triples
     with the predicate `<urn:ex:p>` are `_:a <urn:ex:p> _:a .` and `_:a <urn:ex:p> _:b .`
     for distinct blank nodes, where the approved guest keeps January 2.
     ```sparql
@@ -72,32 +69,19 @@ operation.
       FILTER (?d = "2025-01-01Z"^^xsd:date)
     }
     ```
-    The approved guest compares two dates with timezones, keeps no solution and ends
-    normally. The two solutions would follow from keeping January 1, which meets case 6 of
-    #link("../zksparql-zkvm-method/#req-zkvm-7")[ZKVM-7]. Supplied as `x.result` with the
-    bindings of `?x` and `?y` in the order `(b0, b0), (b0, b1)`, whose round trip returns
-    other bytes: failure at step 3, at the normal-form test, `PROOF_CREATION_ERROR`.
-    Supplied in the order `(b0, b1), (b0, b0)`, whose result member differs from that of
-    the journal: failure at step 3, `PROOF_CREATION_ERROR`.
-- *`Verify`.*
-  - A direct call with the receipt of a revealed-mode presentation over one credential
-    whose record has `credentialIndex` 1 in place of 0: failure at step 3.
-  - A call with the statement of one request and a second request that differs from it in
-    the challenge alone: failure at step 3.
+    The approved guest compares two zoned dates and returns no solutions.
+    The January 1 choice falls under case 6. The negative cases cover both row
+    orders, normal form and journal agreement. Expect `PROOF_CREATION_ERROR`
+    at step 3 for either a normal-form failure or a journal mismatch.
+- *`Verify`.* Expect rejection at step 3 for invalid revealed record indices
+  and request mismatches.
 - *Build Input Dataset and `Order`.*
-  - A credential whose `created` value has a fraction of a second: `Order` fails at step 2.
-  - A credential whose issuer record has a `signedMessage` other than $m$: `Order` fails
-    at step 3.
-  - Two otherwise identical valid credentials whose source documents spell a language tag
-    `en-US` and `en-us`: `Order` rejects the repeat at step 3.
-  - A credential whose issuer signed N-Quads that keep the tag `@en-US`, whose signature
-    fails in the profile's Verify Proof: Obtain Credential Graph raises
-    `CREDENTIAL_NOT_ADMITTED_ERROR` at step 1 of Build Input Dataset.
-  - A credential that names a context other than the two protocol contexts, which the
-    context loader refuses, so that Obtain Credential Graph raises
-    `CREDENTIAL_NOT_ADMITTED_ERROR`: as a further element of its `@context` after
-    `https://www.w3.org/ns/credentials/v2`, refused at the profile's Verify Proof before
-    Convert Payload runs, and, separately, only in a scoped context.
+  - Expect `Order` to reject fractional seconds in `created` at step 2 and
+    inconsistent signed messages or duplicate credentials at step 3.
+    The duplicate cases cover language-tag normalization.
+  - Expect `CREDENTIAL_NOT_ADMITTED_ERROR` at Build step 1 for failed signature
+    verification under the language-tag rules and for unsupported contexts.
+    Context cases cover document and scoped contexts.
   - For `eddsa-sha256-merkle-2026`, expect admission and ordering of conforming
     credentials. Negative cases expect `CREDENTIAL_NOT_ADMITTED_ERROR` at Build
     step 1 (MRK-62) and refusal at direct `Order` step 2
@@ -114,16 +98,14 @@ operation.
   hidden signatures (G6), profile conditions (G7) and distinctness and order
   (G8) expect no journal.
 - *`DecodeResult`.*
-  - A CONSTRUCT result member whose N-Quads write a language tag as `@en-US` fails. The
-    same member with `@en-us` succeeds.
+  - Expect acceptance of canonical language tags in CONSTRUCT results and
+    rejection of noncanonical tags.
   - For the unordered
     `SELECT ?v WHERE { VALUES ?v { <https://example.org/z> <https://example.org/é> } }`,
-    alternative 0 with the tuples `<https://example.org/z>` then `<https://example.org/é>`
-    succeeds. The same member with a cell that writes `é` as `\u00E9` fails.
-  - For `SELECT ?x WHERE { VALUES ?x { <urn:ex:a> <urn:ex:b> } } ORDER BY ?x`, alternative
-    0 with `vars` `["x"]` and order word 1: with the tuples `<urn:ex:a>` then `<urn:ex:b>`,
-    in ascending order, `DecodeResult` succeeds. With the tuples reversed, it fails at the
-    row-order check.
+    expect alternative 0 to accept the tuple for `<https://example.org/z>`
+    before that for `<https://example.org/é>`. Noncanonical IRI spellings fail.
+  - For `SELECT ?x WHERE { VALUES ?x { <urn:ex:a> <urn:ex:b> } } ORDER BY ?x`,
+    expect alternative 0 to accept ascending order and reject incorrect row order.
 - *The test of the result limits.* One canonical SELECT result that binds a blank node,
   whose result table counts $N$ bytes under Table 8: with `canonInputBytes` $N$ the test
   succeeds, and with $N - 1$ it gives a limit failure.
@@ -194,12 +176,11 @@ Guest approval cases include the following.
   `SELECT DISTINCT` returns both.
 - *Ties up to labels.* An unordered SELECT whose solutions tie up to blank-node labels: the
   accepted bytes (#link("../zksparql-zkvm-method/#req-zkvm-32")[ZKVM-32]).
-- *Dataset choice and row order, ordered.* `SELECT ?x ?y WHERE { ?x <urn:p> ?y } ORDER BY ?x`
-  over two solutions $(a, a)$ and $(a, b)$ for distinct blank nodes $a$ and $b$, run with
-  each dataset choice and with the rows of the authorization table in different orders:
-  result members equal byte for byte.
-- *Row order, slice.* A query with `LIMIT` and no `ORDER BY` that permits more than one
-  slice, run with the rows of the authorization table in different orders: one result.
+- *Dataset choice and row order.* For `SELECT ?x ?y WHERE { ?x <urn:p> ?y } ORDER BY ?x`
+  over two solutions $(a, a)$ and $(a, b)$ for distinct blank nodes $a$ and $b$,
+  expect byte-identical result members across dataset choices and authorization
+  table orders. For `LIMIT` without `ORDER BY`, expect the same slice across
+  authorization table orders even when several slices are possible.
 - *Agreed commitment.*
   `SELECT ?x WHERE { VALUES ?x { <https://a.example/> <https://a.example/long> } } LIMIT 1`
   with `canonOutputBytes` 22, run with each dataset choice and a matching agreed commitment:

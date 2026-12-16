@@ -505,10 +505,9 @@ The five local additions need TEE registration under @sec-tee-suites. Only the
 Merkle addition already has a zkVM Table 4 row. For the other four, see
 #link("../zksparql-zkvm-method/#sec-zkvm-suites")[zkVM Table 3, L1–L4] for the
 issuance profiles, encodings and guest checks. EP uses #zreq("ZKVM-24") under
-#rref("TEE-14"). Changes to the guest relation follow
-#link("../zksparql-zkvm-method/#sec-zkvm-suite-registry")[zkVM versioning].
-Changes to TEE algorithms, #rref("TEE-14") or #rref("TEE-15") require a new
-method IRI (@sec-tee-platforms).]
+#rref("TEE-14"). See
+#link("../zksparql-zkvm-method/#sec-zkvm-suite-registry")[zkVM versioning] and
+#link(<sec-tee-platforms>)[TEE versioning].]
 
 #[
 #set text(size: 7.5pt)
