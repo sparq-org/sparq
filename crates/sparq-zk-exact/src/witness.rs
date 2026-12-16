@@ -380,13 +380,10 @@ impl Approved {
         inputs: &Inputs<'_>,
         select: impl FnOnce(&Request) -> Option<Vec<usize>>,
     ) -> Result<Evidence> {
-        if (req.link_key().is_some() && !inputs.allow_linkable)
-            || origin != req.domain
-            || req.shape().map_err(|_| Error::Refused)? != self.verifier.shape
-        {
+        if (req.link_key().is_some() && !inputs.allow_linkable) || origin != req.domain {
             return Err(Error::Refused);
         }
-        let plan = req.admit(self.digest()).map_err(|_| Error::Refused)?;
+        let plan = req.admit_for(&self.verifier).map_err(|_| Error::Refused)?;
         // Compile the request independently. Structural equality omits
         // term values and cannot by itself establish matrix equality.
         if crate::artifacts::local(req.shape_for(&plan)).digest() != self.matrix_digest {
@@ -479,10 +476,7 @@ impl Approved {
 impl VerifierKey {
     /// Validate a canonical three-point proof against the stored statement.
     pub fn verify(&self, req: &Request, e: &Evidence) -> Result<()> {
-        let plan = req.admit(self.digest)?;
-        if req.shape_for(&plan) != self.shape {
-            return Err(Error::Plan);
-        }
+        let plan = req.admit_for(self)?;
         if req.input_commitment.is_some_and(|k| e.commitment != k) {
             return Err(Error::Commitment);
         }

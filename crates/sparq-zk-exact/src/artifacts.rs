@@ -50,14 +50,12 @@ pub(crate) fn setup_bytes(shape: Shape) -> crate::Result<usize> {
         }) {
             return Ok(*bytes);
         }
-        // Count a blank assignment with exactly the same public shape.
-        // No wallet entries, matrices, proving key or randomness are needed.
+        // Use setup synthesis. The assignment-only prover mode omits the
+        // constraint rows and would undercount the evaluation domain.
         let cs = ConstraintSystem::new_ref();
-        cs.set_mode(SynthesisMode::Prove {
-            construct_matrices: false,
-            generate_lc_assignments: true,
-        });
+        cs.set_mode(SynthesisMode::Setup);
         Relation::template(shape.clone()).generate_constraints(cs.clone())?;
+        cs.finalize();
         let bytes = encoded_bytes(&shape, cs.num_witness_variables() + 2, cs.num_constraints())?;
         if cache.len() == 8 {
             cache.remove(0);
@@ -217,7 +215,7 @@ impl HolderCache {
         let approved = Approved {
             matrix_digest: template.digest(),
             template,
-            verifier: VerifierKey::new(&artifact.pk.vk, shape)?,
+            verifier: VerifierKey::new(&artifact, shape)?,
             pk: Arc::new(artifact.pk),
         };
         if self.1 != 0 {
@@ -245,17 +243,22 @@ fn vk_digest(vk: &VerifyingKey<Bn254>) -> Digest {
 #[derive(Clone)]
 pub struct VerifierKey {
     pub(crate) shape: Shape,
+    // Locally generated or independently validated. Never take dimensions
+    // from unverified header fields or an incoming presentation.
+    pub(crate) fixed_setup_bytes: usize,
     pub(crate) prepared: PreparedVerifyingKey<Bn254>,
     pub(crate) digest: Digest,
 }
 impl VerifierKey {
-    fn new(vk: &VerifyingKey<Bn254>, shape: Shape) -> crate::Result<Self> {
+    fn new(artifact: &Artifact, shape: Shape) -> crate::Result<Self> {
+        let vk = &artifact.pk.vk;
         if vk.gamma_g2.is_zero() || vk.gamma_abc_g1.len() != 2 || vk.gamma_abc_g1[1].is_zero() {
             return Err(Error::Key);
         }
         Ok(Self {
             // Recompute e(alpha, beta) locally. Never decode prepared pairings.
             shape,
+            fixed_setup_bytes: 7 + artifact.compressed_size(),
             prepared: prepare_verifying_key(vk),
             digest: vk_digest(vk),
         })
@@ -270,7 +273,7 @@ impl VerifierKey {
         let Setup(artifact, shape) = Setup::decode(bytes)?;
         let template = local(shape.clone());
         artifact.validate_queries(&template)?;
-        Self::new(&artifact.pk.vk, shape)
+        Self::new(&artifact, shape)
     }
 
     pub fn digest(&self) -> Digest {
@@ -349,7 +352,7 @@ impl Setup {
         Ok(setup)
     }
     pub fn verifier(&self) -> crate::Result<VerifierKey> {
-        VerifierKey::new(&self.0.pk.vk, self.1.clone())
+        VerifierKey::new(&self.0, self.1.clone())
     }
     pub fn generate() -> crate::Result<Self> {
         Self::generate_shape(Shape::BASE)
@@ -357,7 +360,7 @@ impl Setup {
     /// Compile the public algebra, page selection, capacities and check flags.
     /// Constants can vary when the structural plan is unchanged.
     pub fn generate_for(req: &Request) -> crate::Result<Self> {
-        Self::generate_shape(req.shape()?)
+        Self::generate_shape(req.shape_for_generation()?)
     }
     fn generate_shape(shape: Shape) -> crate::Result<Self> {
         let cs = compile(shape.clone());
@@ -569,6 +572,14 @@ mod tests {
     use crate::witness::encode;
     use ark_relations::lc;
 
+    #[test]
+    fn setup_domain_rounding_crosses_the_budget() {
+        let before = encoded_bytes(&Shape::BASE, 500_000, (1 << 19) - 2).unwrap();
+        let after = encoded_bytes(&Shape::BASE, 500_000, (1 << 19) - 1).unwrap();
+        assert_eq!(after - before, 64 * (1 << 19));
+        assert!(before <= MAX_ARTIFACT && after > MAX_ARTIFACT);
+    }
+
     // Use the production generator and checker on a small matrix so every
     // index of every vector can be checked independently.
     fn fixture() -> (Artifact, Template) {
@@ -731,7 +742,7 @@ mod tests {
         ] {
             let mut bad = key.clone();
             clear(&mut bad);
-            assert!(VerifierKey::new(&bad.pk.vk, Shape::BASE).is_err());
+            assert!(VerifierKey::new(&bad, Shape::BASE).is_err());
             assert_eq!(bad.check_shape(&t), Err(Error::Key));
         }
         for clear in [

@@ -62,17 +62,23 @@ fn subject_key(iri: &str) -> [Fr; IRI_WORDS] {
 pub fn quantity(predicate: &str, schema: u64) -> bool {
     schema == super::NUMERIC_SCHEMA && [2, 6, 7].iter().any(|&i| predicate == PAGES[i].0)
 }
-/// Private sort key for the compact index over object-sorted N-Quads.
-/// One tag byte, the full lexical form and a datatype discriminator.
+/// Width of the fixed NUMERIC4 quantity order key.
 pub const QUANTITY_WORDS: usize = (super::WIDE_TEXT_BYTES + 2).div_ceil(30);
 
-// The dictionary assigns ordinary literals by first appearance. The
-// engine reserves the following interval for canonical nonnegative
-// integers under 2^30, in value order. Preserve noncanonical spellings.
-fn quantity_key(l: &Literal) -> [Fr; QUANTITY_WORDS] {
+/// Stable NUMERIC4 tie order, independent of graph loading and dictionary IDs.
+/// Compare fields lexicographically. Nonnegative canonical integers below
+/// 2^30 follow all remaining quantities and are compared by value. The first
+/// class uses the original RDF spelling. Both classes are fixed by the schema.
+pub fn quantity_key(l: &Literal) -> Option<[Fr; QUANTITY_WORDS]> {
     let mut bytes = [0u8; QUANTITY_WORDS * 30];
     let integer = l.datatype() == oxrdf::vocab::xsd::INTEGER;
     let text = l.value();
+    if (!integer && l.datatype() != oxrdf::vocab::xsd::DECIMAL)
+        || text.len() > super::WIDE_TEXT_BYTES
+        || numeric(text, !integer)?.unsigned_abs() >= 1 << 123
+    {
+        return None;
+    }
     let inline = text
         .parse::<u32>()
         .ok()
@@ -87,7 +93,9 @@ fn quantity_key(l: &Literal) -> [Fr; QUANTITY_WORDS] {
         // For equal text the decimal datatype precedes integer.
         bytes[1 + super::WIDE_TEXT_BYTES] = u8::from(integer);
     }
-    std::array::from_fn(|i| Fr::from_be_bytes_mod_order(&bytes[30 * i..30 * (i + 1)]))
+    Some(std::array::from_fn(|i| {
+        Fr::from_be_bytes_mod_order(&bytes[30 * i..30 * (i + 1)])
+    }))
 }
 pub fn account_iri(predicate: &str, schema: u64) -> bool {
     schema == super::NUMERIC_SCHEMA && predicate == PAGES[1].0
@@ -491,7 +499,7 @@ impl Table {
                         let Term::Literal(l) = &q.object else {
                             return Err(INVALID);
                         };
-                        table.quantity_keys[i].push(quantity_key(l));
+                        table.quantity_keys[i].push(quantity_key(l).ok_or(INVALID)?);
                     }
                 }
             }

@@ -7,6 +7,7 @@ name: ci-fast
 #   * lint        — clippy -D warnings + path-filtered unsafe register/count checks
 #                   (fmt is informational: see below)
 #   * test        — nextest + doctests on the core crates, default features
+#   * test-exact — the native exact proof suite, including key validation
 #   * test-reason — nextest + doctests on sparq-reason, default features
 #   * conformance — the W3C SPARQL conformance ratchet, the same command + floor as ci.yml
 #   * evaluator-docs — strict detached evaluator rustdoc and HTML links on relevant diffs
@@ -146,6 +147,29 @@ jobs:
         run: cargo test $CORE_CRATES --doc
       - name: Frozen SHA Merkle suite compatibility
         run: cargo test -p sparq-merkle-suite --locked --test sha_parity
+
+  # Keep the native proof suite independent of core feature resolution.
+  # The test profile retains overflow and debug checks. Optimize the
+  # arithmetic and bound concurrent proof work on the hosted runner.
+  test-exact:
+    name: test (sparq-zk-exact, default features)
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      CARGO_PROFILE_TEST_OPT_LEVEL: "2"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      RAYON_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Free runner disk
+        run: ./scripts/ci-free-disk.sh
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Native exact proofs and key validation
+        run: cargo test --locked -p sparq-zk-exact -- --test-threads=2
 
   test-backing:
     name: storage backing (${{ matrix.backing }})
@@ -311,7 +335,7 @@ jobs:
     # need failed or was cancelled (a skipped required check would otherwise read as
     # "pending" forever, or worse, as satisfied).
     name: ci-fast
-    needs: [lint, test, test-reason, conformance, evaluator-docs]
+    needs: [lint, test, test-exact, test-reason, conformance, evaluator-docs]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

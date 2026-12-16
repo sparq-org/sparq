@@ -143,7 +143,7 @@ pub(super) fn fold(query: Query, compiler: &mut Compiler) -> Result<Option<Node>
 // A final, unsliced ORDER BY on the sole released variable needs no
 // private ordering witness. Check the complete public bag in canonical
 // tie order on both sides. Never move an order across a slice or a group.
-pub(super) fn take_order(pattern: &mut G) -> Option<bool> {
+pub(super) fn take_order(pattern: &mut G, wide: bool) -> Option<bool> {
     let G::Project { inner, variables } = pattern else {
         return None;
     };
@@ -165,6 +165,21 @@ pub(super) fn take_order(pattern: &mut G) -> Option<bool> {
     };
     if v != projected {
         return None;
+    }
+    // A compact birth-date scan otherwise ranks every row in the
+    // complete table even though all matching dates are disclosed.
+    if !wide {
+        let G::Bgp { patterns } = child.as_ref() else {
+            return None;
+        };
+        let [triple] = patterns.as_slice() else {
+            return None;
+        };
+        if !matches!(&triple.predicate, N::NamedNode(p) if p.as_str() == sparq_merkle_suite::columns::DATE)
+            || !matches!(&triple.object, T::Variable(object) if object == projected)
+        {
+            return None;
+        }
     }
     let desc = matches!(key, OrderExpression::Desc(_));
     *inner = child.clone();

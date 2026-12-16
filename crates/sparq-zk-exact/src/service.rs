@@ -317,15 +317,12 @@ pub struct StoredRequest {
 impl StoredRequest {
     /// Replace the template's digest, challenge and verifier pin.
     pub fn create(mut r: Request, v: &VerifierKey, session: Digest) -> Result<Self> {
-        if r.shape()? != v.shape {
-            return Err(Error::Plan);
-        }
         OsRng.fill_bytes(&mut r.challenge);
         r.verification_key = v.digest();
-        Self::build(r, v.digest(), Some(session))
+        Self::build(r, v, Some(session))
     }
-    fn build(mut r: Request, pin: Digest, session: Option<Digest>) -> Result<Self> {
-        r.admit(pin)?;
+    fn build(mut r: Request, verifier: &VerifierKey, session: Option<Digest>) -> Result<Self> {
+        r.admit_for(verifier)?;
         let (bytes, h) = request_bytes(&r)?;
         r.digest = h;
         Ok(Self {
@@ -437,10 +434,7 @@ impl StoredRequest {
             input_commitment,
             query: text(&doc["query"])?.into(),
         };
-        if r.shape()? != holder.verifier.shape {
-            return Err(Error::Plan);
-        }
-        let stored = Self::build(r, holder.digest(), None)?;
+        let stored = Self::build(r, &holder.verifier, None)?;
         if stored.bytes != bytes {
             return Err(Error::Encoding);
         }

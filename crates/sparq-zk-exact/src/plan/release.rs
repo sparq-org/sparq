@@ -95,7 +95,11 @@ impl Select {
     }
     // Minimize within blank-only ties. Then issue b0, b1, ... by first
     // occurrence in row/column order. The mapping stays in the witness.
-    fn canonical(&self, ranks: &[Fr]) -> Result<(Self, Vec<BlankNode>, Vec<usize>)> {
+    fn canonical(
+        &self,
+        ranks: &[Fr],
+        quantity: bool,
+    ) -> Result<(Self, Vec<BlankNode>, Vec<usize>)> {
         let mut names = vec![];
         for t in self.rows.iter().flatten().flatten() {
             if let Term::BlankNode(b) = t {
@@ -130,7 +134,7 @@ impl Select {
                             .flatten()
                             .any(|t| matches!(t,Term::BlankNode(v) if v==b))
                     })
-                    .map(|(r, k)| (*k, term_order(r)))
+                    .map(|(r, k)| (*k, term_order(r, quantity)))
                     .collect::<Vec<_>>();
                 key.sort();
                 key
@@ -148,7 +152,7 @@ impl Select {
                         _ => None,
                     })
                     .collect::<Vec<_>>();
-                (ranks[i], term_order(row), blanks)
+                (ranks[i], term_order(row, quantity), blanks)
             });
             let mut candidate = self.clone();
             let mut labels = vec![];
@@ -173,13 +177,17 @@ impl Select {
         Ok((result, map, indices))
     }
 }
-fn term_order(row: &[Option<Term>]) -> Vec<(u8, String)> {
+fn term_order(
+    row: &[Option<Term>],
+    quantity: bool,
+) -> Vec<(u8, Option<[Fr; QUANTITY_WORDS]>, String)> {
     row.iter()
         .map(|cell| match cell {
-            None => (0, String::new()),
-            Some(Term::BlankNode(_)) => (1, String::new()),
-            Some(t @ Term::NamedNode(_)) => (2, t.to_string()),
-            Some(t) => (3, t.to_string()),
+            None => (0, None, String::new()),
+            Some(Term::BlankNode(_)) => (1, None, String::new()),
+            Some(t @ Term::NamedNode(_)) => (2, None, t.to_string()),
+            Some(Term::Literal(l)) if quantity => (3, quantity_key(l), l.to_string()),
+            Some(t) => (3, None, t.to_string()),
         })
         .collect()
 }
@@ -204,6 +212,14 @@ pub(crate) struct Release {
     pub labels: Vec<Fr>,
 }
 impl Program {
+    fn quantity_order(&self) -> bool {
+        let source = match &self.root.op {
+            super::Op::Slice(_, _, _, inner) => inner.as_ref(),
+            _ => &self.root,
+        };
+        (self.ordered || self.public_order.is_some())
+            && source.projected_quantity(self.profile).is_some()
+    }
     pub fn construct(&self) -> bool {
         self.names.is_none() && !self.output.is_empty()
     }
@@ -234,7 +250,8 @@ impl Program {
             if !self.ordered
                 && !self.construct()
                 && super::public::sort(
-                    s.canonical(&vec![Fr::from(0); s.rows.len()])?.0,
+                    s.canonical(&vec![Fr::from(0); s.rows.len()], self.quantity_order())?
+                        .0,
                     self.public_order,
                 )? != *s
             {
@@ -246,7 +263,7 @@ impl Program {
             let mut blanks = vec![];
             for run in s.rows.chunk_by(|a, b| !self.ordered && a == b) {
                 if self.ordered {
-                    let key = term_order(&run[0]);
+                    let key = term_order(&run[0], self.quantity_order());
                     // Public adjacent descent requires a strict hidden key change.
                     words.push(Fr::from(if prior.is_some_and(|p| p > key) {
                         2u64
@@ -413,7 +430,7 @@ impl Program {
             let (g, map) = Construct::build(result)?;
             (self.checked(None, Some(g))?, map)
         } else {
-            let (select, map, indices) = result.canonical(&ranks)?;
+            let (select, map, indices) = result.canonical(&ranks, self.quantity_order())?;
             let select = super::public::sort(select, self.public_order)?;
             let mut release = self.release(Some(select))?;
             if self.ordered {

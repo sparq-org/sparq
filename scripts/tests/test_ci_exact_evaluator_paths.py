@@ -222,20 +222,22 @@ esac
                                         env=dict(os.environ, DOCS_REQUIRED=output))
                 self.assertEqual(result.returncode, 0 if accepted else 1)
 
-    def test_documentation_result_controls_required_check(self):
+    def test_exact_and_documentation_results_control_required_check(self):
         aggregate = workflow_jobs(CI_FAST)["ci-fast"]
         self.assertIn("    name: ci-fast\n", aggregate)
         self.assertEqual(re.findall(r"^    if: .+$", aggregate, re.M), ["    if: always()"])
         self.assertIn("          NEEDS: ${{ toJSON(needs) }}\n", aggregate)
         needs = re.search(r"^    needs: \[(.+)\]$", aggregate, re.M).group(1).split(", ")
         script = textwrap.dedent(aggregate.split("        run: |\n", 1)[1])
-        for status in ("success", "failure", "cancelled", "skipped"):
-            with self.subTest(status=status):
-                results = {job: {"result": status if job == "evaluator-docs" else "success"} for job in needs}
-                result = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True,
-                                        env=dict(os.environ, NEEDS=json.dumps(results)))
-                self.assertEqual(result.returncode, 0 if status == "success" else 1, result.stderr)
-                self.assertIn(f"evaluator-docs: {status}", result.stdout)
+        for required in ("test-exact", "evaluator-docs"):
+            self.assertIn(required, needs)
+            for status in ("success", "failure", "cancelled", "skipped"):
+                with self.subTest(job=required, status=status):
+                    results = {job: {"result": status if job == required else "success"} for job in needs}
+                    result = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True,
+                                            env=dict(os.environ, NEEDS=json.dumps(results)))
+                    self.assertEqual(result.returncode, 0 if status == "success" else 1, result.stderr)
+                    self.assertIn(f"{required}: {status}", result.stdout)
 
 
 class ExactEvaluatorSelection(unittest.TestCase):

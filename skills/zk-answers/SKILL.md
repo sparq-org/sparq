@@ -359,8 +359,13 @@ Check the [issuance restrictions](../merkle-credentials/SKILL.md#signed-tables)
 before choosing either. `Plan::explain(query, slots, max_results, schema)`
 reports physical and live rows, expression widths, result rows, answer bytes
 and the first failure. `Request::explain()` includes the full envelope in
-`encoded_bytes`. Set `max_bytes` before setup. Admission rejects worst-case
-overflows even if a particular selection would yield fewer rows.
+`encoded_bytes` and the serialized holder artifact in `setup_bytes`.
+A zero `setup_bytes` means sizing has not run, as in a plan preview or an
+early failure. Set `max_bytes` for the presentation. Admission charges 160 bytes
+per key bit in `comparison_bits`, including repeated orders and cuts. This
+early budget and the separate serialized setup cap each allow 128 MiB.
+A registered key supplies the fixed size. Add the current query's source
+bytes. The holder still checks the independently compiled request matrix.
 The carrier orders rows by the query keys, then projected RDF terms with
 result-local blank labels. Unordered bags use only that second ordering.
 The circuit checks multiplicity and, when ordered, the mapping to sorted positions.
@@ -403,9 +408,10 @@ Use GROUP BY, COUNT, SUM, MIN, MAX, AVG, SAMPLE, GROUP_CONCAT, per-aggregate
 DISTINCT and HAVING. ORDER BY accepts ASC or DESC expressions. Supported
 literal families sort as numbers, booleans, dateTimes, dates, short plain
 strings and short tagged strings, in that order. Private IRI order keys
-must fit thirty bytes. Wide SELECT can also order the complete unsliced
-bag by its single output variable. Both endpoints reconstruct that order
-with the engine from the released terms, including long IRIs and strings.
+must fit thirty bytes. Wide SELECT and direct compact birth-date scans can
+order the complete unsliced bag by its single output variable. Both endpoints
+reconstruct that order with the engine from the released terms, including long
+IRIs and strings.
 For mixed-zone dateTimes, relational comparison is indeterminate within
 fourteen hours inclusive. Ordering uses the instant, then timezone presence.
 
@@ -413,9 +419,11 @@ For a SELECT projecting just the object of a direct amount, p or q scan
 in the default graph, `NUMERIC4` uses signed object keys at a LIMIT or
 OFFSET boundary. The plan reports `quantity slice`. An explicit ORDER BY
 sets the primary ranks. The signed key chooses among equal ranks even
-for DESC. With no ORDER BY all rows share a rank. Regenerate setup for
-ordered quantity cuts made with the previous rule. The same issued
-`NUMERIC4` credentials work with either setup.
+for DESC. Filters, DISTINCT and ordered release use the same tie rule. With no
+ORDER BY all rows share a rank at the cut. Regenerate setup for ordered
+quantity cuts, direct compact birth-date sorts, GRAPH variable paths,
+repeated-variable path endpoints and in-circuit ORDER BY, MIN or MAX using
+the updated dateTime comparator. Existing `NUMERIC4` credentials still work.
 
 To reproduce the window in the plain engine, use
 `sparq-core/compact-index`. Sort the
@@ -437,8 +445,9 @@ operands for SAMPLE, MIN and MAX and ground projections for cuts. A single
 final SELECT row can also contain blanks, labeled by first occurrence.
 REDUCED preserves duplicates. DISTINCT keeps the best rank for a repeated
 projection, including when a key is hidden. Inner ranks can determine a cut.
-Only outer ORDER BY controls release order. Projected ties use unbound,
-blank, IRI, then literal, with lexical RDF spelling within a family.
+Only outer ORDER BY controls release order. Outside the quantity case above,
+projected ties use unbound, blank, IRI, then literal, with lexical RDF
+spelling within a family.
 
 On wide requests both endpoints can evaluate a closed deterministic
 SELECT over public VALUES or the unit pattern using `sparq_engine` before
@@ -459,7 +468,14 @@ this path. The following limits apply to expressions on private data.
   Unary plus preserves numeric spelling. Cast bounded numbers and booleans
   with xsd:integer or xsd:boolean. Admission checks worst-case magnitudes
   and scales, including sums, products and divisors. Division by zero
-  produces an expression error.
+  produces an expression error. Integer results and the integer operands
+  of addition, subtraction and multiplication must fit signed 64-bit
+  bounds to avoid promotion to double. All wide profiles admit larger
+  integers at issuance. This rules out private integer arithmetic, SUM,
+  AVG, ABS, rounding and integer casts on unrestricted wide scan columns.
+  An empty SUM or AVG contributes integer zero even for decimal arguments.
+  A bare ABS order key uses only magnitude. xsd:boolean accepts the full
+  numeric payment range and tests for a nonzero value.
 - Use YEAR, MONTH, DAY, HOURS, MINUTES, SECONDS, TZ and TIMEZONE on positive
   four-digit-year xsd:dateTime values with up to three fractional digits,
   Z, an offset up to fourteen hours or no zone. TIMEZONE on a local value yields an expression error.

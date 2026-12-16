@@ -929,6 +929,18 @@ fn zoned_milliseconds_preserve_order() {
             let r = req(q, 1);
             let p = check_result(&r, &doc);
             constrained(&r, &p);
+            if q.starts_with("SELECT ?s ") {
+                let t = local(r.shape().unwrap());
+                let mut select = p.statement.release.select.clone().unwrap();
+                assert!(valid(&t, repack(&p, select.clone())));
+                let other = if select.rows[0][0].as_ref().unwrap().to_string() == "<urn:a>" {
+                    "urn:b"
+                } else {
+                    "urn:a"
+                };
+                select.rows[0][0] = Some(oxrdf::NamedNode::new(other).unwrap().into());
+                assert!(!valid(&t, repack(&p, select)));
+            }
         }
     }
 }
@@ -1022,4 +1034,263 @@ fn setup_budget_matches_serialization() {
     let mut longer = r.clone();
     longer.query.push_str(" # same shape");
     assert_eq!(longer.explain().setup_bytes, report.setup_bytes + 13);
+    let mut key = setup.verifier().unwrap();
+    longer.verification_key = key.digest();
+    // On a fresh worker the registered key supplies the validated dimensions.
+    std::thread::spawn(move || {
+        assert!(longer.admit_for(&key).is_ok());
+        let source = key.shape.program.as_ref().unwrap().source.len();
+        assert_eq!(key.fixed_setup_bytes + source, report.setup_bytes);
+        key.fixed_setup_bytes = crate::artifacts::MAX_ARTIFACT - source - 13;
+        assert!(longer.admit_for(&key).is_ok());
+        longer.query.push(' ');
+        assert!(matches!(longer.admit_for(&key), Err(Error::Capacity)));
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn complete_date_order_uses_only_released_values() {
+    let doc = licence(1, &["2001-01-02", "1990-08-03", "1987-04-03"], false);
+    for dir in ["ASC", "DESC"] {
+        let r = req(
+            &format!("SELECT ?d {{?s <https://schema.org/birthDate> ?d}} ORDER BY {dir}(?d)"),
+            1,
+        );
+        let report = r.explain();
+        assert_eq!(report.first_failure, None);
+        assert_eq!(report.comparison_bits, 0);
+        let p = check_result(&r, &doc);
+        let mut wrong = p.statement.release.select.clone().unwrap();
+        wrong.rows.swap(0, 1);
+        assert!(r
+            .shape()
+            .unwrap()
+            .program
+            .unwrap()
+            .release(Some(wrong))
+            .is_err());
+        constrained(&r, &p);
+    }
+}
+
+#[test]
+fn absolute_order_at_signed_limits() {
+    let mut data = licence(1, &[], false).document;
+    for (i, n) in [i64::MIN, i64::MAX, 1].into_iter().enumerate() {
+        data += &format!("<urn:s{i}> <urn:payments:p> \"{n}\"^^<{XSD}integer> .\n");
+    }
+    let doc = columns::issue_for(
+        columns::WIDE_SCHEMA,
+        &data,
+        &issuer(1).method,
+        &keypair_from_seed(&[1; 32]),
+        [9; 32],
+        Default::default(),
+    )
+    .unwrap();
+    for dir in ["ASC", "DESC"] {
+        let mut r = req(
+            &format!("SELECT ?v {{?s :p ?v}} ORDER BY {dir}(ABS(?v))"),
+            1,
+        );
+        for issuer in &mut r.issuers {
+            issuer.schema = columns::WIDE_SCHEMA;
+        }
+        let p = check_result(&r, &doc);
+        constrained(&r, &p);
+        reject_reversed_pair(&r, &p);
+        let mut expected =
+            [1, i64::MAX, i64::MIN].map(|n| vec![Some(oxrdf::Literal::from(n).into())]);
+        if dir == "DESC" {
+            expected.reverse();
+        }
+        assert_eq!(p.statement.release.select.as_ref().unwrap().rows, expected);
+        if dir == "ASC" {
+            r.query.push_str(" LIMIT 1 OFFSET 1");
+            let cut = check_result(&r, &doc);
+            constrained(&r, &cut);
+            let setup = Setup::generate_for(&r).unwrap();
+            let owner = setup.verifier().unwrap();
+            r.verification_key = owner.digest();
+            let approved = HolderCache::default()
+                .prefetch(owner.digest(), &setup.encode())
+                .unwrap();
+            let wallet = [Imported::import(&doc).unwrap()];
+            let mut evidence = approved
+                .prove(&r, &r.domain, &wallet, |_| Some(0), |_, _| true)
+                .unwrap();
+            owner.verify(&r, &evidence).unwrap();
+            let rows = &mut evidence.select.as_mut().unwrap().rows;
+            assert_eq!(rows, &expected[1..2]);
+            rows[0] = expected[2].clone();
+            assert!(owner.verify(&r, &evidence).is_err());
+        }
+    }
+}
+
+#[test]
+fn public_domain_refusals_identify_the_operand() {
+    for (q, reason) in [
+        (
+            "SELECT (SAMPLE(?v) AS ?x) { ?s :account ?v }",
+            "aggregate choice may contain a blank node",
+        ),
+        (
+            "SELECT ?v { ?s :account ?v } LIMIT 2",
+            "slice key may contain a blank node",
+        ),
+        (
+            "SELECT (DATATYPE(?v) AS ?x) { ?s :p ?v }",
+            "DATATYPE input may contain an opaque literal",
+        ),
+        (
+            "SELECT (UCASE(?v) AS ?x) { ?s <https://schema.org/name> ?v }",
+            "private case mapping may require Unicode",
+        ),
+        (
+            "SELECT (MIN(?v) AS ?x) { ?s :p ?v }",
+            "private IRI order bytes 256 > 30",
+        ),
+    ] {
+        let r = req(q, 1);
+        assert_eq!(r.explain().first_failure.as_deref(), Some(reason), "{q}");
+        assert!(r.admit(r.verification_key).is_err());
+    }
+}
+
+#[test]
+fn repeated_path_endpoint_keeps_only_cycles() {
+    let r = req("SELECT ?v { ?v :account+ ?v }", 1);
+    let report = r.explain();
+    assert_eq!(report.first_failure, None);
+    assert_eq!(report.result_rows, 8);
+    let t = local(r.shape().unwrap());
+    let mut sizes = vec![];
+    for (end, count) in [(8, 0), (7, 1), (0, 8)] {
+        let facts = (0..8)
+            .map(|i| {
+                let next = if i == 7 { end } else { i + 1 };
+                format!("<urn:s{i}> <urn:payments:account> <urn:s{next}> .\n")
+            })
+            .collect::<String>();
+        let p = check_result(&r, &signed(&facts));
+        let mut select = p.statement.release.select.clone().unwrap();
+        assert_eq!(select.rows.len(), count);
+        assert!(valid(&t, p.clone()));
+        sizes.push((
+            p.statement.release.words.len(),
+            p.clone().assign(t.variables).unwrap().len(),
+        ));
+        if count == 1 {
+            assert!(valid(&t, repack(&p, select.clone())));
+            select.rows[0][0] = Some(oxrdf::NamedNode::new("urn:s0").unwrap().into());
+            assert!(!valid(&t, repack(&p, select)));
+        }
+    }
+    assert!(sizes.windows(2).all(|w| w[0] == w[1]));
+}
+
+#[test]
+fn empty_aggregates_retain_the_integer_zero_case() {
+    let docs = [payments(1, 0), payments(1, 1)];
+    for agg in ["AVG(?v)", "SUM(1.0)"] {
+        let r = req(&format!("SELECT (DATATYPE(({agg} + 9223372036854775807) + 1) AS ?t) WHERE {{ ?s :amount ?v }}"), 1);
+        let reason = r.explain().first_failure.unwrap();
+        assert!(
+            reason.contains("integer magnitude 9223372036854775808 > 9223372036854775807"),
+            "{agg} {reason}"
+        );
+        assert!(r.admit(r.verification_key).is_err());
+        let safe = req(
+            &format!("SELECT (DATATYPE({agg} + 1) AS ?t) WHERE {{ ?s :amount ?v }}"),
+            1,
+        );
+        for (doc, dt) in docs
+            .iter()
+            .zip([oxrdf::vocab::xsd::DOUBLE, oxrdf::vocab::xsd::DECIMAL])
+        {
+            let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
+            assert_eq!(
+                sparq_engine::query(&graph, &r.query).unwrap().rows,
+                [vec![Some(dt.into_owned().into())]]
+            );
+            let p = check_result(&safe, doc);
+            constrained(&safe, &p);
+        }
+    }
+}
+
+#[test]
+fn integer_endpoints_and_safe_boolean_cast() {
+    for v in [i64::MIN, i64::MIN + 1, i64::MAX] {
+        let r = req(
+            &format!("SELECT (ROUND(?x) AS ?r) {{VALUES ?x {{ {v} }} }}"),
+            1,
+        );
+        let p = check_result(&r, &licence(1, &[], false));
+        constrained(&r, &p);
+    }
+    for (s, ty, truth) in [
+        ("0", "integer", false),
+        ("0.001", "decimal", true),
+        ("-9223372036854775808", "integer", true),
+        ("9223372036854775807", "integer", true),
+    ] {
+        let document = licence(1, &[], false).document
+            + &format!("<urn:s> <urn:payments:p> \"{s}\"^^<{XSD}{ty}> .\n");
+        let doc = columns::issue_for(
+            columns::NUMERIC_SCHEMA,
+            &document,
+            &issuer(1).method,
+            &keypair_from_seed(&[1; 32]),
+            [3; 32],
+            Default::default(),
+        )
+        .unwrap();
+        let mut r = req(&format!("ASK {{ ?s :p ?v FILTER(<{XSD}boolean>(?v)) }}"), 1);
+        for k in &mut r.issuers {
+            k.schema = columns::NUMERIC_SCHEMA;
+        }
+        let p = check_result(&r, &doc);
+        assert_eq!(p.statement.answer, truth);
+        constrained(&r, &p);
+        r.query=format!("{PREFIX}ASK {{ <urn:s> :p+ ?v FILTER(DATATYPE(ABS(<{XSD}integer>(?v))) = <{XSD}integer>) }}");
+        assert!(r
+            .explain()
+            .first_failure
+            .unwrap()
+            .contains("integer magnitude"));
+        assert!(r.admit(r.verification_key).is_err());
+        let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
+        assert_eq!(
+            sparq_engine::ask(&graph, &r.query).unwrap(),
+            s != "-9223372036854775808"
+        );
+    }
+}
+
+#[test]
+fn comparison_cost_covers_nested_execution_and_key_words() {
+    let wide = |q: &str| Plan::explain(&format!("{PREFIX}{q}"), 4, 64, columns::WIDE_SCHEMA);
+    let r=wide("SELECT ?v WHERE { ?s :amount ?v FILTER EXISTS { SELECT ?x WHERE { ?t :amount ?x } LIMIT 2 } }");
+    assert_eq!(r.comparison_bits, 32 * 496 * 250);
+    assert_eq!(r.setup_bytes, 0);
+    assert!(r.first_failure.unwrap().starts_with("comparison key bytes"));
+    let s = wide("SELECT ?v { ?s :p ?v FILTER(?v < 'abcdefghijklm') }");
+    assert_eq!(
+        s.first_failure.as_deref(),
+        Some("comparison literal text bytes 13 > 12")
+    );
+    let n = |q: &str| Plan::explain(&format!("{PREFIX}{q}"), 4, 64, columns::NUMERIC_SCHEMA);
+    let r = n("SELECT ?v { ?s :amount ?v } ORDER BY ?s");
+    assert_eq!(r.first_failure, None);
+    assert_eq!(r.comparison_bits, 28 * columns::table::IRI_WORDS * 247);
+    let r = n("CONSTRUCT { ?s :amount ?v } WHERE { ?s :amount ?v } LIMIT 1");
+    assert_eq!(r.first_failure, None);
+    assert_eq!(r.comparison_bits, 8 * 3 * 250);
+    let r = n("SELECT ?v { GRAPH ?g { SELECT ?v { ?s :amount ?v } ORDER BY ?v LIMIT 1 } }");
+    assert_eq!(r.first_failure, None);
+    assert_eq!(r.comparison_bits, 5 * (6 * 247 + 4 * 250));
 }

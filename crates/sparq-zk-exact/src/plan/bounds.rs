@@ -9,15 +9,62 @@ use table::{SCALE, TEXT_BYTES};
 type Domains = BTreeMap<Var, Domain>;
 const UNIT: u128 = SCALE as u128;
 const INPUT: u128 = (1 << 96) - 1;
-const INTEGER: u128 = i64::MAX as u128 * UNIT;
 const OUTPUT: u128 = (1 << 125) - 1;
+
+// Possible integer values in unscaled units. Decimal magnitude and
+// precision remain independent, including for a decimal aggregate
+// whose empty case is the integer zero.
+#[derive(Clone, Copy)]
+struct Integers {
+    lo: i128,
+    hi: i128,
+}
+impl Integers {
+    const ZERO: Self = Self { lo: 0, hi: 0 };
+
+    fn bounded(magnitude: u128) -> Self {
+        let hi = (magnitude / UNIT) as i128;
+        Self { lo: -hi, hi }
+    }
+    fn union(self, other: Self) -> Self {
+        Self {
+            lo: self.lo.min(other.lo),
+            hi: self.hi.max(other.hi),
+        }
+    }
+    fn arithmetic(self, op: char, other: Self) -> Self {
+        match op {
+            '+' => Self {
+                lo: self.lo + other.lo,
+                hi: self.hi + other.hi,
+            },
+            '-' => Self {
+                lo: self.lo - other.hi,
+                hi: self.hi - other.lo,
+            },
+            '*' => {
+                let ends = [
+                    self.lo * other.lo,
+                    self.lo * other.hi,
+                    self.hi * other.lo,
+                    self.hi * other.hi,
+                ];
+                Self {
+                    lo: *ends.iter().min().unwrap(),
+                    hi: *ends.iter().max().unwrap(),
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 struct Domain {
     // Maximum scaled magnitude and maximum written fractional digits.
     magnitude: u128,
     // An integer operand may trigger promotion on signed overflow.
-    integer: bool,
+    integer: Option<Integers>,
     scale: u32,
     text: usize,
     string: bool,
@@ -33,9 +80,7 @@ struct Domain {
 
 // The rounded AVG remainder is strictly below twice the divisor.
 // Both it and its complement use fourteen bits in eval::average.
-fn average_divisor(count: usize) -> Result<()> {
-    require(count <= 1 << 13)
-}
+const MAX_AVG_COUNT: usize = 1 << 13;
 fn require(ok: bool) -> Result<()> {
     ok.then_some(()).ok_or(NO)
 }
@@ -43,7 +88,10 @@ impl Domain {
     fn union(self, b: Self) -> Self {
         Self {
             magnitude: self.magnitude.max(b.magnitude),
-            integer: self.integer || b.integer,
+            integer: match (self.integer, b.integer) {
+                (Some(x), Some(y)) => Some(x.union(y)),
+                (a, b) => a.or(b),
+            },
             scale: self.scale.max(b.scale),
             text: self.text.max(b.text),
             string: self.string || b.string,
@@ -66,7 +114,7 @@ impl Domain {
         require(magnitude <= OUTPUT && scale <= 18)?;
         Ok(Self {
             magnitude,
-            integer: true,
+            integer: Some(Integers::bounded(magnitude)),
             scale,
             ..Self::typed()
         })
@@ -88,7 +136,7 @@ impl Domain {
     fn any() -> Self {
         Self {
             magnitude: INPUT,
-            integer: true,
+            integer: Some(Integers::bounded(INPUT)),
             scale: 18,
             text: usize::MAX,
             string: true,
@@ -100,13 +148,6 @@ impl Domain {
             duration: true,
             typed: true,
         }
-    }
-    fn short(self) -> Result<()> {
-        require(self.text <= TEXT_BYTES && !self.opaque)
-    }
-    fn order(self) -> Result<()> {
-        self.short()?;
-        require(self.iri <= 30 && !self.duration)
     }
     fn term(t: &Term) -> Result<Self> {
         let [_, k, v] = table::encode(t).map_err(|_| NO)?;
@@ -131,7 +172,11 @@ impl Domain {
                     u128::from_le_bytes(m[..16].try_into().unwrap()),
                     l.value().split_once('.').map_or(0, |(_, f)| f.len() as u32),
                 )?;
-                number.integer = k == Fr::from(table::INT);
+                number.integer = (k == Fr::from(table::INT)).then(|| {
+                    let n = (number.magnitude / UNIT) as i128;
+                    let n = if v > -v { -n } else { n };
+                    Integers { lo: n, hi: n }
+                });
                 number
             }
             Term::Literal(l) => {
@@ -212,20 +257,51 @@ impl Analysis<'_> {
         }
         Ok(())
     }
+    fn guard(&self, allowed: bool, reason: &str) -> Result<()> {
+        if !allowed {
+            self.3
+                .borrow_mut()
+                .first_failure
+                .get_or_insert_with(|| reason.to_owned());
+            return Err(NO);
+        }
+        Ok(())
+    }
+    fn order(&self, x: Domain) -> Result<()> {
+        let len = if x.iri == usize::MAX {
+            sparq_merkle_suite::columns::WIDE_IRI_BYTES
+        } else {
+            x.iri
+        };
+        self.bound("private IRI order bytes", len as u128, 30)?;
+        self.short("private text order bytes", x)?;
+        self.guard(!x.duration, "private order key may contain a duration")
+    }
+    fn average_divisor(&self, count: usize) -> Result<()> {
+        self.bound("AVG divisor", count as u128, MAX_AVG_COUNT as u128)
+    }
     fn short(&self, operand: &str, x: Domain) -> Result<()> {
         let bytes = if x.text == usize::MAX { 128 } else { x.text };
         self.bound(operand, bytes as u128, TEXT_BYTES as u128)?;
-        x.short()
+        self.guard(!x.opaque, "text operand may contain an opaque literal")
     }
-    fn result(&self, name: &str, m: u128, scale: u32, integer: bool) -> Result<Domain> {
+    fn signed(&self, name: &str, x: Integers) -> Result<()> {
+        self.bound(
+            &format!("{name} positive integer magnitude"),
+            x.hi.max(0) as u128,
+            i64::MAX as u128,
+        )?;
+        self.bound(
+            &format!("{name} negative integer magnitude"),
+            x.lo.min(0).unsigned_abs(),
+            i64::MIN.unsigned_abs() as u128,
+        )
+    }
+    fn result(&self, name: &str, m: u128, scale: u32, integer: Option<Integers>) -> Result<Domain> {
         self.bound(&format!("{name} scaled magnitude"), m, OUTPUT)?;
         self.bound(&format!("{name} fractional digits"), scale as u128, 18)?;
-        if integer {
-            self.bound(
-                &format!("{name} signed integer magnitude"),
-                m.div_ceil(UNIT),
-                i64::MAX as u128,
-            )?;
+        if let Some(range) = integer {
+            self.signed(name, range)?;
         }
         let mut d = Domain::numeric(m, scale)?;
         d.integer = integer;
@@ -237,6 +313,7 @@ impl Analysis<'_> {
         } else {
             Domain {
                 magnitude: (1 << 123) - 1,
+                integer: Some(Integers::bounded((1 << 123) - 1)),
                 text: 128,
                 iri: 256,
                 ..Domain::any()
@@ -266,7 +343,10 @@ impl Analysis<'_> {
                         self.short("comparison left text bytes", left)?;
                         self.short("comparison right text bytes", right)?;
                     }
-                    require(!left.duration || !right.duration)?;
+                    self.guard(
+                        !left.duration || !right.duration,
+                        "comparison may order two durations",
+                    )?;
                 }
             }
             Test::Ebv(x) => {
@@ -308,19 +388,17 @@ impl Analysis<'_> {
             Expr::Math(op, a, b) => {
                 let (x, y) = (eval(a)?, eval(b)?);
                 let (m, scale) = x.math(*op, y);
-                let integer = *op != '/' && x.integer && y.integer;
-                if integer {
-                    self.bound(
-                        &format!("{op} left integer magnitude"),
-                        x.magnitude.div_ceil(UNIT),
-                        INTEGER / UNIT,
-                    )?;
-                    self.bound(
-                        &format!("{op} right integer magnitude"),
-                        y.magnitude.div_ceil(UNIT),
-                        INTEGER / UNIT,
-                    )?;
-                }
+                let integer = match (op, x.integer, y.integer) {
+                    ('/', _, _) => None,
+                    (_, Some(a), Some(b)) => {
+                        // Both endpoints fit i64 before multiplication,
+                        // so every intermediate fits i128.
+                        self.signed(&format!("{op} left"), a)?;
+                        self.signed(&format!("{op} right"), b)?;
+                        Some(a.arithmetic(*op, b))
+                    }
+                    _ => None,
+                };
                 self.result(&format!("{op} result"), m, scale, integer)
             }
             Expr::Coalesce(args) => args
@@ -332,15 +410,34 @@ impl Analysis<'_> {
                 let x = ds[0];
                 match f {
                     IsIri | IsLiteral | IsNumeric | IsBlank => Ok(Domain::typed()),
-                    Abs => self.result("ABS", x.magnitude, x.scale, x.integer),
+                    Abs => self.result(
+                        "ABS",
+                        x.magnitude,
+                        x.scale,
+                        x.integer.map(|range| Integers {
+                            lo: 0,
+                            hi: range.lo.abs().max(range.hi.abs()),
+                        }),
+                    ),
                     Round | Ceil | Floor => {
                         self.result("rounding", x.magnitude.div_ceil(UNIT) * UNIT, 0, x.integer)
                     }
-                    Custom(_) => {
-                        require(!x.opaque && !x.string)?;
-                        self.result("integer cast", x.magnitude.max(UNIT), 0, true)
+                    Custom(dt) => {
+                        self.guard(
+                            !x.opaque && !x.string,
+                            "numeric cast input may be a string or opaque literal",
+                        )?;
+                        if dt.as_str().ends_with("#boolean") {
+                            return Ok(Domain::typed());
+                        }
+                        self.result(
+                            "integer cast",
+                            x.magnitude.max(UNIT),
+                            0,
+                            Some(Integers::bounded(x.magnitude.max(UNIT))),
+                        )
                     }
-                    Seconds => self.result("SECONDS", 60 * UNIT, 3, false),
+                    Seconds => self.result("SECONDS", 60 * UNIT, 3, None),
                     Year | Month | Day | Hours | Minutes => Domain::numeric(9999 * UNIT, 0),
                     Timezone => Ok(Domain {
                         duration: true,
@@ -348,7 +445,7 @@ impl Analysis<'_> {
                     }),
                     Tz => Ok(Domain::text(6, false)),
                     Datatype => {
-                        require(!x.opaque)?;
+                        self.guard(!x.opaque, "DATATYPE input may contain an opaque literal")?;
                         Ok(Domain::iri(usize::MAX))
                     }
                     Lang => {
@@ -368,9 +465,11 @@ impl Analysis<'_> {
                             LangMatches | Contains | StrStarts | StrEnds => {
                                 return Ok(Domain::typed())
                             }
-                            UCase | LCase => require(!x.unicode)?,
+                            UCase | LCase => {
+                                self.guard(!x.unicode, "private case mapping may require Unicode")?
+                            }
                             Str => {
-                                require(!x.typed)?;
+                                self.guard(!x.typed, "STR input may contain a typed literal")?;
                                 text = Domain::text(x.text.max(x.iri), x.unicode || x.iri > 0);
                             }
                             StrLang => text.tagged = true,
@@ -459,10 +558,11 @@ impl Analysis<'_> {
                         .intersection(&b.schema)
                         .any(|v| outer.contains_key(v))
                 {
-                    require(
+                    self.guard(
                         a.schema
                             .union(&b.schema)
                             .all(|v| !outer.get(v).is_some_and(|d| d.blank)),
+                        "correlated MINUS may capture a blank node",
                     )?;
                 }
                 out = merge(child(a)?, &child(b)?);
@@ -483,7 +583,7 @@ impl Analysis<'_> {
                     // Only a bare rank can discard that datatype distinction.
                     let value = if let Expr::Call(Function::Abs, args) = e {
                         let x = self.expr(&args[0], &vars)?;
-                        Domain::numeric(x.magnitude, x.scale)?
+                        self.result("ABS order key", x.magnitude, x.scale, None)?
                     } else {
                         self.expr(e, &vars)?
                     };
@@ -492,20 +592,7 @@ impl Analysis<'_> {
                     {
                         continue;
                     }
-                    if value.iri > 30 {
-                        self.3.borrow_mut().first_failure.get_or_insert_with(|| {
-                            format!("private IRI order bytes {} > 30", value.iri.min(256))
-                        });
-                    } else if value.text > TEXT_BYTES {
-                        self.3.borrow_mut().first_failure.get_or_insert_with(|| {
-                            format!(
-                                "private text order bytes {} > {}",
-                                value.text.min(128),
-                                TEXT_BYTES
-                            )
-                        });
-                    }
-                    value.order()?;
+                    self.order(value)?;
                 }
             }
             Op::Graph(atom, a) => {
@@ -530,10 +617,11 @@ impl Analysis<'_> {
                     && (*start != 0 || *end < a.bound)
                     && !(std::ptr::eq(n, self.1) && end - start == 1)
                 {
-                    require(
+                    self.guard(
                         n.projection
                             .iter()
                             .all(|v| !out.get(v).is_some_and(|d| d.blank)),
+                        "slice key may contain a blank node",
                     )?;
                 }
             }
@@ -597,31 +685,41 @@ impl Analysis<'_> {
                     let d = match &agg.name {
                         F::Count => Domain::numeric(count as u128 * UNIT, 0)?,
                         F::Sum | F::Avg => {
+                            // An empty (or wholly unbound) group contributes
+                            // integer zero, even for decimal inputs. All
+                            // intermediate integer sums must fit as well.
+                            let range = x.integer.unwrap_or(Integers::ZERO).union(Integers::ZERO);
                             let sum = self.result(
-                                "aggregate sum",
+                                &format!("{:?} sum ({} rows × {})", agg.name, count, x.magnitude),
                                 x.magnitude.saturating_mul(count as u128),
                                 x.scale,
-                                x.integer,
+                                Some(Integers {
+                                    lo: range.lo * count as i128,
+                                    hi: range.hi * count as i128,
+                                }),
                             )?;
                             if agg.name == F::Avg {
-                                average_divisor(count)?;
-                                self.result("AVG", x.magnitude, 18, false)?
+                                self.average_divisor(count)?;
+                                self.result("AVG", x.magnitude, 18, Some(Integers::ZERO))?
                             } else {
                                 sum
                             }
                         }
                         F::Min | F::Max => {
-                            x.order()?;
-                            require(!x.blank)?;
+                            self.order(x)?;
+                            self.guard(!x.blank, "aggregate choice may contain a blank node")?;
                             x
                         }
                         F::Sample => {
-                            require(!x.blank)?;
+                            self.guard(!x.blank, "aggregate choice may contain a blank node")?;
                             x
                         }
                         F::GroupConcat { separator } => {
                             self.short("GROUP_CONCAT input bytes", x)?;
-                            require(!x.typed && x.iri == 0)?;
+                            self.guard(
+                                !x.typed && x.iri == 0,
+                                "GROUP_CONCAT requires string arguments",
+                            )?;
                             let sep = separator.as_deref().unwrap_or(" ");
                             let size = count * x.text + count.saturating_sub(1) * sep.len();
                             self.bound(
@@ -644,6 +742,25 @@ impl Analysis<'_> {
 
 #[test]
 fn divisor_at_the_remainder_boundary() {
-    assert!(average_divisor(8192).is_ok());
-    assert!(average_divisor(8193).is_err());
+    let mut report = ResourceReport::default();
+    let program = Program::compile(
+        "SELECT ?x { VALUES ?x { 1 } }",
+        1,
+        1,
+        sparq_merkle_suite::columns::SCHEMA,
+        &mut report,
+    )
+    .unwrap();
+    let analysis = Analysis(
+        &program.params,
+        &program.root,
+        program.profile,
+        std::cell::RefCell::new(&mut report),
+    );
+    assert!(analysis.average_divisor(8192).is_ok());
+    assert!(analysis.average_divisor(8193).is_err());
+    assert_eq!(
+        report.first_failure.as_deref(),
+        Some("AVG divisor 8193 > 8192")
+    );
 }

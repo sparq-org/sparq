@@ -112,7 +112,10 @@ impl Database {
         let mut out = vec![];
         for (i, line) in reach.into_iter().enumerate() {
             for (j, live) in line.into_iter().enumerate() {
-                if i != j || !zero {
+                // Interning guarantees that different slots contain
+                // different live nodes. A repeated variable can only
+                // match the diagonal. Zero length handles it below.
+                if (s != o || i == j) && (i != j || !zero) {
                     out.push(emit(&nodes[i], &nodes[j], live)?);
                 }
             }

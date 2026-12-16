@@ -38,8 +38,10 @@ pub struct ResourceReport {
     pub work: usize,
     pub encoded_bytes: usize,
     /// Serialized setup size for a checked request, including the source.
+    /// Zero means unmeasured in a plan preview or after an earlier failure.
     pub setup_bytes: usize,
-    /// Public budget for pairwise comparison bits across orders and cuts.
+    /// Comparison key bits across orders and cuts, including repetitions.
+    /// The early guard charges 160 bytes per bit, independently of setup sizing.
     pub comparison_bits: usize,
     pub first_failure: Option<String>,
 }

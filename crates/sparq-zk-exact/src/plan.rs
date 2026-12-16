@@ -429,9 +429,13 @@ impl Compiler<'_> {
     fn operand(&mut self, e: &E, ordered: bool, c: &Context, n: usize) -> Result<Expr> {
         if let E::Literal(l) = e {
             let [_, kind, _] = table::encode(&l.clone().into()).map_err(|_| NO)?;
-            if kind == table::OTHER.into()
-                || (ordered && (kind == table::LONG.into() || kind == table::LANG_LONG.into()))
-            {
+            if ordered && (kind == table::LONG.into() || kind == table::LANG_LONG.into()) {
+                let bytes = l.value().len().max(l.language().map_or(0, str::len));
+                self.report
+                    .check("comparison literal text bytes", bytes, table::TEXT_BYTES)?;
+                return Err(NO);
+            }
+            if kind == table::OTHER.into() {
                 return Err(NO);
             }
         }
@@ -442,6 +446,7 @@ impl Compiler<'_> {
         Ok(match e {
             E::Exists(g) => {
                 let before = self.work;
+                let bits = self.report.comparison_bits;
                 let basic_minus = matches!(g.as_ref(),G::Minus{left,right}
                     if matches!(left.as_ref(),G::Bgp{..})&&matches!(right.as_ref(),G::Bgp{..}));
                 let node = self.node(
@@ -451,6 +456,8 @@ impl Compiler<'_> {
                         ..c.clone()
                     },
                 )?;
+                self.report
+                    .comparisons(n.saturating_sub(1), self.report.comparison_bits - bits)?;
                 self.charge((self.work - before).saturating_mul(n.saturating_sub(1)))?;
                 Test::Exists(Box::new(node))
             }
@@ -611,12 +618,12 @@ impl Compiler<'_> {
                 }
             }
             Op::Graph(atom, a) => {
-                a.live
-                    * if atom.variable().is_some() {
-                        self.slots + 1
-                    } else {
-                        1
-                    }
+                let issuers = self.named_rows(a, true);
+                if atom.variable().is_some() {
+                    issuers + self.slots * self.named_rows(a, false)
+                } else {
+                    issuers
+                }
             }
             Op::Construct(items, a) => items.len() * a.live,
             Op::Closure(s, o, _, _, zero, _, edge)
@@ -628,6 +635,9 @@ impl Compiler<'_> {
                     edge.live + usize::from(*zero)
                 }
             }
+            // A nonempty cycle consumes at least one outgoing edge
+            // per distinct starting node.
+            Op::Closure(s, o, _, _, false, _, edge) if s == o => edge.live,
             _ => bound,
         };
         self.report.step(&op, bound, live, schema.len());
@@ -753,6 +763,48 @@ impl Compiler<'_> {
         }
         page
     }
+    // GRAPH uses a shared physical layout. The issuer graph can match
+    // only its fixed predicate, and each credential opens just one page.
+    // Preserve that distinction through a join before adding graph totals.
+    fn named_rows(&self, n: &Node, issuer: bool) -> usize {
+        let rows = |child| self.named_rows(child, issuer);
+        let live = match &n.op {
+            Op::Scan(page, [_, predicate, _]) => {
+                if issuer {
+                    match predicate {
+                        Atom::Param(i) if !matches!(&self.params[*i], Term::NamedNode(p) if p.as_str() == crate::admission::VERIFIED) => {
+                            0
+                        }
+                        _ => self.slots,
+                    }
+                } else {
+                    table::page_capacity(*page, self.profile)
+                }
+            }
+            Op::Binary(kind, a, b) => match kind {
+                Binary::Join => rows(a) * rows(b),
+                Binary::Optional(_) => rows(a) * rows(b).max(1),
+                Binary::Minus | Binary::Semi => rows(a),
+                Binary::Union => rows(a) + rows(b),
+            },
+            Op::Project(a)
+            | Op::Filter(_, a)
+            | Op::Distinct(a)
+            | Op::Extend(_, _, a)
+            | Op::Hide(_, _, a)
+            | Op::Order(_, a) => rows(a),
+            Op::Slice(start, end, _, a) => rows(a).min(*end).saturating_sub(*start),
+            Op::Closure(s, o, _, _, zero, _, edge)
+                if s.variable().is_none() || o.variable().is_none() =>
+            {
+                rows(edge) + usize::from(*zero)
+            }
+            Op::Closure(s, o, _, _, false, _, edge) if s == o => rows(edge),
+            _ => n.live,
+        };
+        live.min(n.live)
+    }
+
     // GRAPH ?g also evaluates the issuer graph, including its masked
     // rows. Its width is the slot count even on a narrower payment page.
     fn scan_bound(&self, c: &Context, page: usize) -> usize {
@@ -890,6 +942,7 @@ impl Compiler<'_> {
                 self.named_graphs = true;
                 let atom = self.named(name)?;
                 let start = self.work;
+                let bits = self.report.comparison_bits;
                 let a = self.node(
                     inner,
                     &Context {
@@ -902,6 +955,8 @@ impl Compiler<'_> {
                 } else {
                     self.slots + 1
                 };
+                self.report
+                    .comparisons(graphs - 1, self.report.comparison_bits - bits)?;
                 self.charge((self.work - start) * (graphs - 1))?;
                 let mut schema = a.schema.clone();
                 schema.extend(atom.variable());
@@ -949,8 +1004,20 @@ impl Compiler<'_> {
                     keys.push((key, desc));
                 }
                 let (schema, bound) = (a.schema.clone(), a.bound);
+                let words: usize = keys
+                    .iter()
+                    .map(|(e, _)| {
+                        if a.subject_page(e)
+                            .is_some_and(|p| table::ordered_subject(p, self.profile))
+                        {
+                            table::IRI_WORDS
+                        } else {
+                            1
+                        }
+                    })
+                    .sum();
                 self.report
-                    .comparisons(bound * bound.saturating_sub(1) / 2, keys.len() * 247)?;
+                    .comparisons(bound * bound.saturating_sub(1) / 2, words * 247)?;
                 self.build(c, Op::Order(keys, Box::new(a)), schema, bound, Occurrences)
             }
             // The engine elects to preserve duplicate occurrences.
@@ -1151,13 +1218,17 @@ impl Node {
     // physical scan indices. At equal ranks only the projected object
     // may break the tie, regardless of subject or wallet position.
     fn projected_quantity(&self, profile: u64) -> Option<usize> {
+        if let Op::Distinct(child) | Op::Filter(_, child) = &self.op {
+            // These operators only mask physical rows in place.
+            return child.projected_quantity(profile);
+        }
         let Op::Project(source) = &self.op else {
             return None;
         };
-        let scan = match &source.op {
-            Op::Order(_, scan) => scan,
-            _ => source,
-        };
+        let mut scan = source.as_ref();
+        while let Op::Order(_, child) | Op::Filter(_, child) = &scan.op {
+            scan = child;
+        }
         let Op::Scan(page, [_, Atom::Param(_), Atom::Var(object)]) = &scan.op else {
             return None;
         };
@@ -1293,8 +1364,8 @@ impl Program {
         // both parties before setup. Its typed rows become statement
         // parameters, with the usual exact multiplicity constraints.
         let wide = profile != sparq_merkle_suite::columns::SCHEMA;
-        let public_order = if wide && names.is_some() {
-            public::take_order(&mut pattern)
+        let public_order = if names.is_some() {
+            public::take_order(&mut pattern, wide)
         } else {
             None
         };
@@ -1336,7 +1407,26 @@ impl Program {
                 ]);
             }
             // A graph slice only observes variables used by its template.
-            if matches!(root.op, Op::Slice(..)) {
+            if let Op::Slice(start, end, quantity, source) = &root.op {
+                // The graph cut compares one success bit per template triple
+                // and every variable occurrence in successful triples. Replace
+                // the projected tuple width charged by the generic slice.
+                if start < end && (*start != 0 || *end < root.bound) {
+                    let old = quantity.map_or(source.schema.len(), |_| table::QUANTITY_WORDS);
+                    let width = items.len()
+                        + items
+                            .iter()
+                            .flatten()
+                            .filter(|t| matches!(t, Template::Value(Atom::Var(_))))
+                            .count();
+                    let comparisons = if *start == 0 && *end == 1 {
+                        root.bound
+                    } else {
+                        root.bound * root.bound.saturating_sub(1) / 2
+                    };
+                    compiler.report.comparison_bits -= comparisons * old * 250;
+                    compiler.report.comparisons(comparisons, width * 250)?;
+                }
                 compiler.charge(root.bound * root.bound * items.len() * 4)?;
                 root.projection.clear();
                 for part in items.iter().flatten() {
@@ -1598,7 +1688,19 @@ impl Compiler<'_> {
                             + VERTICES.pow(3)
                             + if scan_nodes { 2 * cap * cap } else { 0 },
                     )?;
-                    VERTICES * VERTICES + usize::from(zero) + if scan_nodes { 2 * cap } else { 0 }
+                    // Only the diagonal can bind a repeated variable.
+                    // For a nullable path the graph identity scan below
+                    // already accounts for every diagonal entry.
+                    let pairs = if s == o {
+                        if zero {
+                            0
+                        } else {
+                            VERTICES
+                        }
+                    } else {
+                        VERTICES * VERTICES
+                    };
+                    pairs + usize::from(zero) + if scan_nodes { 2 * cap } else { 0 }
                 };
                 self.build(
                     c,

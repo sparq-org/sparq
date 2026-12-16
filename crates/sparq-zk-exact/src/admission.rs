@@ -570,7 +570,7 @@ impl Request {
     }
 
     pub(crate) fn shape(&self) -> Result<Shape> {
-        let plan = self.plan()?;
+        let plan = self.analyse(None, &mut ResourceReport::default())?;
         self.shape_for(&plan).check()
     }
     pub(crate) fn shape_for(&self, plan: &Plan) -> Shape {
@@ -587,13 +587,25 @@ impl Request {
     /// Analyse the entire request, including the carried presentation budget.
     pub fn explain(&self) -> ResourceReport {
         let mut report = ResourceReport::default();
-        let result = self.validate(self.verification_key, &mut report);
+        let result = self.validate(self.verification_key, None, &mut report);
         report.finish(result)
     }
     pub fn admit(&self, key: Digest) -> Result<Plan> {
-        self.validate(key, &mut ResourceReport::default())
+        self.validate(key, None, &mut ResourceReport::default())
     }
-    fn validate(&self, key: Digest, report: &mut ResourceReport) -> Result<Plan> {
+    pub(crate) fn admit_for(&self, verifier: &crate::VerifierKey) -> Result<Plan> {
+        self.validate(
+            verifier.digest(),
+            Some((&verifier.shape, verifier.fixed_setup_bytes)),
+            &mut ResourceReport::default(),
+        )
+    }
+    fn validate(
+        &self,
+        key: Digest,
+        expected: Option<(&Shape, usize)>,
+        report: &mut ResourceReport,
+    ) -> Result<Plan> {
         if self.verification_key != key {
             return Err(Error::Key);
         }
@@ -638,12 +650,38 @@ impl Request {
         if let Some(k) = self.input_commitment {
             let _ = crate::witness::decode::<ark_ed_on_bn254::EdwardsAffine>(&k)?;
         }
-        self.analyse(report)
+        self.analyse(expected, report)
     }
-    fn plan(&self) -> Result<Plan> {
-        self.analyse(&mut ResourceReport::default())
+    // Generation checks the actual finalized constraint system before key
+    // generation. It does not need a second blank synthesis for a preview.
+    pub(crate) fn shape_for_generation(&self) -> Result<Shape> {
+        self.compile_plan(&mut ResourceReport::default())
+            .map(|(_, shape)| shape)
     }
-    fn analyse(&self, report: &mut ResourceReport) -> Result<Plan> {
+    fn analyse(
+        &self,
+        expected: Option<(&Shape, usize)>,
+        report: &mut ResourceReport,
+    ) -> Result<Plan> {
+        let (plan, shape) = self.compile_plan(report)?;
+        // The registered dimensions are fixed by the validated artifact.
+        // Source spelling can change independently of structural equality.
+        report.setup_bytes = if let Some((registered, fixed)) = expected {
+            if registered != &shape {
+                return Err(Error::Plan);
+            }
+            fixed + shape.program.as_ref().map_or(0, |p| p.source.len())
+        } else {
+            crate::artifacts::setup_bytes(shape)?
+        };
+        report.check(
+            "setup bytes",
+            report.setup_bytes,
+            crate::artifacts::MAX_ARTIFACT,
+        )?;
+        Ok(plan)
+    }
+    fn compile_plan(&self, report: &mut ResourceReport) -> Result<(Plan, Shape)> {
         // Signature testing identifies the key and the number of live slots.
         // Both must already be fixed by the request.
         if self
@@ -691,12 +729,33 @@ impl Request {
             report.encoded_bytes,
             (self.max_bytes as usize).min(crate::service::MAX_PRESENTATION),
         )?;
-        report.setup_bytes = crate::artifacts::setup_bytes(self.shape_for(&plan).check()?)?;
-        report.check(
-            "setup bytes",
-            report.setup_bytes,
-            crate::artifacts::MAX_ARTIFACT,
-        )?;
-        Ok(plan)
+        let shape = self.shape_for(&plan).check()?;
+        Ok((plan, shape))
     }
+}
+
+#[test]
+fn mismatch_precedes_setup_sizing() {
+    let r = crate::tests::request([1; 32]);
+    let wrong = Shape {
+        status: true,
+        ..Shape::BASE
+    };
+    let mut report = ResourceReport::default();
+    assert!(matches!(
+        r.validate(r.verification_key, Some((&wrong, usize::MAX)), &mut report),
+        Err(Error::Plan)
+    ));
+    assert!(report.encoded_bytes > 0);
+    assert_eq!(report.setup_bytes, 0);
+    let mut matched = ResourceReport::default();
+    r.validate(
+        r.verification_key,
+        Some((&Shape::BASE, r.explain().setup_bytes)),
+        &mut matched,
+    )
+    .unwrap();
+    assert_eq!(matched.encoded_bytes, report.encoded_bytes);
+    assert_eq!(matched.setup_bytes, r.explain().setup_bytes);
+    assert!(matched.setup_bytes > 0);
 }

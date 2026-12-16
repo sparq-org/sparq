@@ -30,19 +30,29 @@ fn numeric_ranks_precede_dictionary_ties_at_every_cut() {
     for page in ["p", "q", "amount"] {
         let a = issue_page(page, 1, &[("s", "1", "integer"), ("s", "01", "integer")]);
         let b = issue_page(page, 2, &[("s", "1.0", "decimal"), ("s", "1", "decimal")]);
-        let c = issue_page(page, 3, &[("s", "2", "integer"), ("s", "10", "integer")]);
+        let c = issue_page(page, 3, &[("s", "2", "integer"), ("s", "02", "integer")]);
         let d = issue_page(page, 4, &[("s", "-0", "integer"), ("s", "0", "integer")]);
         let docs = [&a, &b, &c, &d];
         let graph = reference(&docs);
         let wallet = docs.map(|c| Imported::import(c).unwrap());
         let mut entries = wallet.iter().collect::<Vec<_>>();
         for dir in ["ASC", "DESC"] {
+            let mut full = window(&format!("ORDER BY {dir}(?x)"), 4);
+            full.query = full.query.replace(" :p ", &format!(" :{page} "));
+            let all = evaluate(&full, &entries);
+            compare(&full, &graph, &all);
+            let sequence = &all.statement.release.select.as_ref().unwrap().rows;
+            assert_eq!(sequence.len(), 8);
             for start in 0..8 {
                 let mut r = window(&format!("ORDER BY {dir}(?x) OFFSET {start} LIMIT 1"), 4);
                 r.query = r.query.replace(" :p ", &format!(" :{page} "));
                 assert_eq!(r.explain().steps.last().unwrap().operator, "quantity slice");
                 let p = evaluate(&r, &entries);
                 compare(&r, &graph, &p);
+                assert_eq!(
+                    p.statement.release.select.as_ref().unwrap().rows,
+                    sequence[start..=start]
+                );
                 assert!(p.statement.answer);
                 let t = local(r.shape().unwrap());
                 assert!(valid(&t, p.clone()));
@@ -53,9 +63,11 @@ fn numeric_ranks_precede_dictionary_ties_at_every_cut() {
                 let mut changed = p.clone();
                 changed.slots[0].table.quantity_keys[index].swap(0, 1);
                 assert!(!valid(&t, changed));
-                let mut wrong = p;
-                let mut select = wrong.statement.release.select.clone().unwrap();
+                let mut select = p.statement.release.select.clone().unwrap();
+                assert!(valid(&t, repack(&p, select.clone())));
                 let alternate = match &select.rows[0][0] {
+                    Some(Term::Literal(l)) if l.value() == "2" => "02",
+                    Some(Term::Literal(l)) if l.value() == "02" => "2",
                     Some(Term::Literal(l)) if matches!(l.value(), "0" | "-0") => {
                         if l.value() == "0" {
                             "-0"
@@ -73,15 +85,7 @@ fn numeric_ranks_precede_dictionary_ties_at_every_cut() {
                 select.rows[0][0] = Some(
                     oxrdf::Literal::new_typed_literal(alternate, oxrdf::vocab::xsd::INTEGER).into(),
                 );
-                wrong.statement.release = wrong
-                    .statement
-                    .shape
-                    .program
-                    .as_ref()
-                    .unwrap()
-                    .release(Some(select))
-                    .unwrap();
-                assert!(!valid(&t, wrong));
+                assert!(!valid(&t, repack(&p, select)));
                 entries.rotate_left(1);
             }
         }
@@ -109,19 +113,11 @@ fn ordered_quantity_cut_binds_the_winning_spelling() {
     let mut changed = first.clone();
     changed.slots[0].table.quantity_keys[6].swap(0, 1);
     assert!(!valid(&t, changed));
-    let mut wrong = first;
-    let mut select = wrong.statement.release.select.clone().unwrap();
+    let mut select = first.statement.release.select.clone().unwrap();
+    assert!(valid(&t, repack(&first, select.clone())));
     select.rows[0][0] =
         Some(oxrdf::Literal::new_typed_literal("01", oxrdf::vocab::xsd::INTEGER).into());
-    wrong.statement.release = wrong
-        .statement
-        .shape
-        .program
-        .as_ref()
-        .unwrap()
-        .release(Some(select))
-        .unwrap();
-    assert!(!valid(&t, wrong));
+    assert!(!valid(&t, repack(&first, select)));
 }
 
 fn window(suffix: &str, slots: u8) -> Request {
@@ -368,4 +364,153 @@ fn named_path_includes_the_issuer_scan() {
     let p = evaluate(&r, &[&Imported::import(&doc).unwrap()]);
     compare(&r, &reference(&[&doc]), &p);
     assert!(valid(&local(r.shape().unwrap()), p));
+}
+
+#[test]
+fn quantity_pages_are_intervals_across_masks() {
+    use oxrdf::{vocab::xsd, Literal};
+    let a = issue(1, &[("a", "1", "integer"), ("z", "1.0", "decimal")]);
+    let b = issue(2, &[("b", "2", "integer"), ("y", "02", "integer")]);
+    let c = issue(3, &[("c", "2", "integer")]);
+    // Independent typed sequence. At each numeric rank, ordinary
+    // literals precede the canonical unsigned integer, even on DESC.
+    let row = |s, ty| vec![Some(Term::from(Literal::new_typed_literal(s, ty)))];
+    let ones = [row("1.0", xsd::DECIMAL), row("1", xsd::INTEGER)];
+    let twos = [row("02", xsd::INTEGER), row("2", xsd::INTEGER)];
+    for (modifier, filter, docs) in [
+        ("", "", vec![&a, &b]),
+        ("", "FILTER(true)", vec![&b, &a]),
+        ("DISTINCT", "", vec![&c, &b, &a]),
+    ] {
+        let graph = reference(&docs);
+        let wallet = docs
+            .iter()
+            .map(|d| Imported::import(d).unwrap())
+            .collect::<Vec<_>>();
+        let entries = wallet.iter().collect::<Vec<_>>();
+        for (dir, groups) in [("ASC", [&ones, &twos]), ("DESC", [&twos, &ones])] {
+            let expected = groups.into_iter().flatten().cloned().collect::<Vec<_>>();
+            let mut r = window("", docs.len() as u8);
+            let full =
+                format!("{PREFIX}SELECT {modifier} ?x {{ ?s :p ?x {filter} }} ORDER BY {dir}(?x)");
+            // The raw index can permute ties. Check the primary rank at
+            // each position and all typed occurrences independently.
+            let plain = sparq_engine::query(&graph, &full).unwrap();
+            assert_eq!(bag(&plain.rows), bag(&expected));
+            for (i, actual) in plain.rows.iter().enumerate() {
+                assert!(groups[i / 2].contains(actual));
+            }
+            for (start, len, suffix) in [
+                (0, 4, ""),
+                (0, 1, " LIMIT 1"),
+                (0, 2, " LIMIT 2"),
+                (1, 1, " OFFSET 1 LIMIT 1"),
+                (1, 2, " OFFSET 1 LIMIT 2"),
+                (2, 2, " OFFSET 2 LIMIT 2"),
+            ] {
+                r.query = format!("{full}{suffix}");
+                let p = evaluate(&r, &entries);
+                let answer = p.statement.release.select.as_ref().unwrap();
+                assert_eq!(answer.variables, ["x"]);
+                assert_eq!(answer.rows, expected[start..start + len], "{}", r.query);
+                if len == 2 {
+                    assert_eq!(r.explain().steps.last().unwrap().operator, "quantity slice");
+                    reject_reversed_pair(&r, &p);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn owner_checks_unequal_ranks_and_the_tied_boundary() {
+    let mut r = window("ORDER BY DESC(?x) LIMIT 2", 2);
+    let a = issue(1, &[("s", "2", "integer"), ("s", "1", "integer")]);
+    let b = issue(2, &[("s", "1.0", "decimal")]);
+    let expected = sparq_engine::query(&reference(&[&a, &b]), &r.query).unwrap();
+    let setup = Setup::generate_for(&r).unwrap();
+    let owner = setup.verifier().unwrap();
+    r.verification_key = owner.digest();
+    let approved = HolderCache::default()
+        .prefetch(owner.digest(), &setup.encode())
+        .unwrap();
+    let wallet = [&a, &b].map(|doc| Imported::import(doc).unwrap());
+    let evidence = approved
+        .prove_many(
+            &r,
+            &r.domain,
+            &wallet,
+            &Inputs::default(),
+            |_| Some(vec![1, 0]),
+            |_, _| true,
+        )
+        .unwrap();
+    owner.verify(&r, &evidence).unwrap();
+    let rows = &evidence.select.as_ref().unwrap().rows;
+    assert_eq!(rows, &expected.rows);
+    assert_eq!(
+        rows,
+        &[
+            vec![Some(oxrdf::Literal::from(2).into())],
+            vec![Some(
+                oxrdf::Literal::new_typed_literal("1.0", oxrdf::vocab::xsd::DECIMAL).into()
+            )],
+        ]
+    );
+    let mut swapped = evidence.clone();
+    swapped.select.as_mut().unwrap().rows.swap(0, 1);
+    assert!(owner.verify(&r, &swapped).is_err());
+    let mut alternate = evidence;
+    alternate.select.as_mut().unwrap().rows[1][0] = Some(oxrdf::Literal::from(1).into());
+    assert!(owner.verify(&r, &alternate).is_err());
+}
+
+#[test]
+fn graph_fanout_distinguishes_issuer_padding() {
+    let mut r = window("", 4);
+    r.query = format!("{PREFIX}SELECT ?x ?y {{ GRAPH ?g {{ <urn:s> :p+ ?x . <urn:s> :q+ ?y }} }}");
+    let mut docs = vec![];
+    for slot in 0..4 {
+        let mut data = licence(1, &[], false).document;
+        for key in ["p", "q"] {
+            for i in 0..2 {
+                data+=&format!("<urn:s> <urn:payments:{key}> \"{}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",2*slot+i);
+            }
+        }
+        for i in data.lines().count()..columns::WIDE_CAPACITY {
+            data += &format!("<urn:extra{slot}-{i}> <urn:tag> <urn:item> .\n");
+        }
+        docs.push(
+            columns::issue_for(
+                columns::NUMERIC_SCHEMA,
+                &data,
+                &issuer(1).method,
+                &keypair_from_seed(&[1; 32]),
+                [slot + 1; 32],
+                Default::default(),
+            )
+            .unwrap(),
+        );
+    }
+    let graph = reference(&docs.iter().collect::<Vec<_>>());
+    let wallet = docs
+        .iter()
+        .map(|d| Imported::import(d).unwrap())
+        .collect::<Vec<_>>();
+    r.max_results = 15;
+    assert_eq!(
+        r.explain().first_failure.as_deref(),
+        Some("result rows 16 > 15")
+    );
+    assert!(matches!(r.admit(r.verification_key), Err(Error::Capacity)));
+    for limit in [16, 64] {
+        r.max_results = limit;
+        let report = r.explain();
+        assert_eq!(report.first_failure, None);
+        assert_eq!(report.result_rows, 16);
+        let p = evaluate(&r, &wallet.iter().collect::<Vec<_>>());
+        compare(&r, &graph, &p);
+        assert_eq!(p.statement.release.select.as_ref().unwrap().rows.len(), 16);
+        assert!(valid(&local(r.shape().unwrap()), p));
+    }
 }

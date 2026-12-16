@@ -425,9 +425,10 @@ profile cannot be opened as another.
   `table::ordered_subject` identifies pages whose roots also bind full
   IRI sort keys. Amount, p and q also bind `Table::quantity_keys` for
   [numeric windows and tied ranks](../zk-answers/SKILL.md#query-profile).
-  Keep both arrays private. The issuer derives each quantity key from
-  the full RDF spelling, with a separate range for canonical inline
-  integers. Each key occupies `table::QUANTITY_WORDS` fields. Reissue
+  Keep both arrays private. `table::quantity_key(&literal)` returns the
+  fixed `NUMERIC4` spelling key, or `None` outside the quantity domain.
+  Canonical integers from zero to 1073741823 follow every other spelling
+  in value order. Each key occupies `table::QUANTITY_WORDS` fields. Reissue
   earlier numeric companions and regenerate their setup artifacts.
 - `INDEXED_SCHEMA` (`INDEXED3`) admits up to eight rows per subject
   and eight per predicate outside the fixed pages. `Table::signed_roots`

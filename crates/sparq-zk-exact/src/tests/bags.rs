@@ -50,6 +50,18 @@ fn evaluate(r: &Request, w: &[&Imported]) -> Relation {
     Relation::select(r, &plan, w, &Inputs::default())
         .unwrap_or_else(|e| panic!("{e:?} {}", r.query))
 }
+// Packing a public answer deliberately initializes fresh witness slots.
+// Keep the original assignment so a changed term is the only difference.
+fn repack(p: &Relation, select: Select) -> Relation {
+    let mut changed = p.clone();
+    let program = p.statement.shape.program.as_ref().unwrap();
+    let mut release = program.release(Some(select)).unwrap();
+    release.positions.clone_from(&p.statement.release.positions);
+    release.labels.clone_from(&p.statement.release.labels);
+    changed.statement.release = release;
+    changed
+}
+
 fn bag(rows: &[Vec<Option<Term>>]) -> Vec<Vec<Option<String>>> {
     let mut result = rows
         .iter()
@@ -78,12 +90,26 @@ fn compare(r: &Request, graph: &sparq_core::Graph, p: &Relation) {
             s.variables,
             plain.vars.iter().map(|v| v.as_str()).collect::<Vec<_>>()
         );
-        if p.statement
-            .shape
-            .program
-            .as_ref()
-            .is_some_and(|p| p.ordered_result())
-        {
+        // The query decides whether the differential is sequence sensitive.
+        // A dropped plan flag must never turn this into a bag comparison.
+        use spargebra::{algebra::GraphPattern as G, Query, SparqlParser};
+        let Query::Select { pattern, .. } = SparqlParser::new().parse_query(&r.query).unwrap()
+        else {
+            panic!("expected a SELECT query")
+        };
+        let mut outer = &pattern;
+        while let G::Slice { inner, .. } | G::Distinct { inner } | G::Reduced { inner } = outer {
+            outer = inner;
+        }
+        let ordered =
+            matches!(outer, G::Project { inner, .. } if matches!(**inner, G::OrderBy { .. }));
+        assert_eq!(
+            p.statement.shape.program.as_ref().unwrap().ordered_result(),
+            ordered,
+            "{}",
+            r.query
+        );
+        if ordered {
             assert_eq!(s.rows, plain.rows, "{}", r.query);
         } else {
             assert_eq!(bag(&s.rows), bag(&plain.rows), "{}", r.query);
@@ -1005,4 +1031,24 @@ fn selection_and_comparison_admission() {
             "{dt}"
         );
     }
+}
+
+// Give each physical row its new position as well. The permutation still
+// proves membership, leaving rank and adjacent tie order to reject it.
+fn reject_reversed_pair(r: &Request, p: &Relation) {
+    let t = local(r.shape().unwrap());
+    let mut select = p.statement.release.select.clone().unwrap();
+    assert_ne!(select.rows[0], select.rows[1]);
+    assert!(valid(&t, repack(p, select.clone())));
+    select.rows.swap(0, 1);
+    let mut wrong = repack(p, select);
+    let [one, two] = [1u64, 2].map(Fr::from);
+    for pos in &mut wrong.statement.release.positions {
+        if *pos == one {
+            *pos = two;
+        } else if *pos == two {
+            *pos = one;
+        }
+    }
+    assert!(!valid(&t, wrong), "{}", r.query);
 }
