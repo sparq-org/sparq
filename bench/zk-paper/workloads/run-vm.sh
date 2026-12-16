@@ -15,6 +15,10 @@
 #          (exact Groth16 and Noir circuit proving) on the same cases: the
 #          credential catalogue first, then exact on the other families, then
 #          circuit proving on the other families until the VM's time cap.
+#   se-FAM[-FAM...], sc-FAM[-FAM...], fe-FAM[-FAM...]
+#          one shard of the provers on identical machines: small-scale exact
+#          (se), small-scale circuit proving (sc) or full-scale exact (fe) on
+#          the named families only (credentials, watdiv, lubm, bsbm, sp2b).
 #
 # REPS (default 5) timed repetitions for every method but the provers,
 # PROVER_REPS (default 1) for exact and circuit proving; each after one
@@ -65,6 +69,16 @@ case $PART in
     run "$S/credentials-small" "$PROVER_REPS" circuit CIRCUIT_PROVE=1
     for fam in watdiv lubm bsbm sp2b; do run "$S/$fam-small" "$PROVER_REPS" exact-g16; done
     for fam in watdiv lubm sp2b bsbm; do run "$S/$fam-small" "$PROVER_REPS" circuit CIRCUIT_PROVE=1; done ;;
+  se-*|sc-*|fe-*)
+    IFS=- read -r -a SHARD <<< "${PART#*-}"
+    for fam in "${SHARD[@]}"; do
+      [ -f "$WL/built/$fam/manifest.tsv" ] || { done_line error "unknown family $fam"; exit 0; }
+      case $PART in
+        se-*) run "$WL/built-small/$fam-small" "$PROVER_REPS" exact-g16 ;;
+        sc-*) run "$WL/built-small/$fam-small" "$PROVER_REPS" circuit CIRCUIT_PROVE=1 ;;
+        fe-*) run "$WL/built/$fam" "$PROVER_REPS" exact-g16 ;;
+      esac
+    done ;;
   *) done_line error part; exit 0 ;;
 esac
 done_line "$STATUS" "$PART"
