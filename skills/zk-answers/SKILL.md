@@ -306,8 +306,11 @@ the matrix size. Linkable proof bytes include all digest and signature pairs.
 
 ### General exact queries
 
-For the experimental, externally unaudited `algebra-bn254-v6` profile,
-regenerate keys and reissue [signed tables](../merkle-credentials/SKILL.md#signed-tables).
+For experimental, externally unaudited `algebra-bn254-v7`, regenerate setup,
+refresh verifier pins and recreate requests, including unsliced and DISTINCT
+orders. Both endpoints must agree on the profile before selection. The
+[signed tables](../merkle-credentials/SKILL.md#signed-tables) are unchanged
+from v6.
 `Setup::generate()` still selects the age and issuer template.
 Use `Setup::generate_for(&request)?` for general queries and set the maximum
 credential count, check flags and `max_results` before setup. The public
@@ -362,12 +365,12 @@ and the first failure. `Request::explain()` includes the full envelope in
 `encoded_bytes` and the serialized holder artifact in `setup_bytes`.
 A zero `setup_bytes` means sizing has not run, as in a plan preview or an
 early failure. Set `max_bytes` for the presentation. Admission charges 160 bytes
-per key bit in `comparison_bits`, including repeated orders and cuts. This
+per key bit in `comparison_bits`, including repeated orders, cuts and aggregate comparisons. This
 early budget and the separate serialized setup cap each allow 128 MiB.
 A registered key supplies the fixed size. Add the current query's source
 bytes. The holder still checks the independently compiled request matrix.
-The carrier orders rows by the query keys, then projected RDF terms with
-result-local blank labels. Unordered bags use only that second ordering.
+Ordered rows use query keys then the projected tie keys below.
+Unordered bags use RDF spelling and result-local blank labels.
 The circuit checks multiplicity and, when ordered, the mapping to sorted positions.
 Use `Answer::Select` with N-Triples cells in the comparison adapter.
 
@@ -415,39 +418,12 @@ IRIs and strings.
 For mixed-zone dateTimes, relational comparison is indeterminate within
 fourteen hours inclusive. Ordering uses the instant, then timezone presence.
 
-For a SELECT projecting just the object of a direct amount, p or q scan
-in the default graph, `NUMERIC4` uses signed object keys at a LIMIT or
-OFFSET boundary. The plan reports `quantity slice`. An explicit ORDER BY
-sets the primary ranks. The signed key chooses among equal ranks even
-for DESC. Filters, DISTINCT and ordered release use the same tie rule. With no
-ORDER BY all rows share a rank at the cut. Regenerate setup for ordered
-quantity cuts, direct compact birth-date sorts, GRAPH variable paths,
-repeated-variable path endpoints and in-circuit ORDER BY, MIN or MAX using
-the updated dateTime comparator. Existing `NUMERIC4` credentials still work.
-
-To reproduce the window in the plain engine, use
-`sparq-core/compact-index`. Sort the
-dataset by N-Triples object spelling, then the full N-Quads line and load
-serially with `Graph::load_dataset_with_base`. The predicate index visits
-ordinary literals in dictionary order, then canonical integer literals
-from zero through 1073741823 in numeric order. Other index sets or load
-orders can choose different members when the ordering is incomplete.
-
-Other LIMIT and OFFSET boundaries break ties by projected term identities
-in column order. CONSTRUCT uses template variable order. An inner
-order survives projection, filters and extensions. SAMPLE picks the least
-argument identity and GROUP_CONCAT sorts by argument identity before joining.
-MIN and MAX break equal-value ties by identity. These choices can differ from
-the engine's input order, including for distinct numeric spellings. Identities
-use the signed table encoding, so their order need not be lexical. Use unique
-ORDER BY keys to fix a specific slice across implementations. Use ground
-operands for SAMPLE, MIN and MAX and ground projections for cuts. A single
-final SELECT row can also contain blanks, labeled by first occurrence.
-REDUCED preserves duplicates. DISTINCT keeps the best rank for a repeated
-projection, including when a key is hidden. Inner ranks can determine a cut.
-Only outer ORDER BY controls release order. Outside the quantity case above,
-projected ties use unbound, blank, IRI, then literal, with lexical RDF
-spelling within a family.
+For direct `NUMERIC4` quantity projections, the signed object key breaks
+ties across full orders, DISTINCT and windows. Direct quantity SAMPLE
+uses the same key. Other ordered cuts and releases use projected term
+identities. For reproducible membership use unique ORDER BY keys.
+See [ordering, aggregates and wide string projections](references/exact-order.md)
+for the compact index configuration, aggregate rules and output limits.
 
 On wide requests both endpoints can evaluate a closed deterministic
 SELECT over public VALUES or the unit pattern using `sparq_engine` before
@@ -483,7 +459,10 @@ this path. The following limits apply to expressions on private data.
   and integer-index SUBSTR on code points, STRSTARTS, STRENDS, CONTAINS,
   STRBEFORE, STRAFTER, CONCAT with one to eight arguments and ENCODE_FOR_URI.
   Use ASCII for UCASE and LCASE. LANGMATCHES accepts tagged strings and
-  folds ASCII case. Longer strings allow equality. The compiler checks
+  folds ASCII case. Wide schema:name projections also allow STR, LANG,
+  STRDT to xsd:string, xsd:string, STRLANG, CONCAT and ENCODE_FOR_URI
+  under the [final projection limits](references/exact-order.md#final-projections).
+  Longer strings allow equality. The compiler checks
   predicate bounds and derived lengths, including concatenation separators,
   against the [signed schema](../merkle-credentials/SKILL.md#signed-tables).
 - STR accepts short text and short IRIs up to twelve bytes. Use LANG and

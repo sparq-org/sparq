@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod bounds;
 mod eval;
 mod graph;
+mod projection;
 mod public;
 mod resources;
 pub use graph::Construct;
@@ -68,6 +69,8 @@ enum Test {
 struct Aggregate {
     out: Var,
     name: F,
+    sample_page: Option<usize>,
+    solution: Scope,
     arg: Option<Expr>,
     distinct: bool,
 }
@@ -138,6 +141,7 @@ pub(crate) struct Program {
     pub requires_selection: bool,
     ordered: bool,
     public_order: Option<bool>,
+    projection: Option<projection::Projection>,
     pub limit: usize,
     label_capacity: usize,
     output: Vec<Var>,
@@ -152,6 +156,7 @@ impl PartialEq for Program {
             && self.root == b.root
             && self.ordered == b.ordered
             && self.public_order == b.public_order
+            && self.projection == b.projection
             && self.output == b.output
             && self.limit == b.limit
             && self.label_capacity == b.label_capacity
@@ -167,6 +172,7 @@ struct Compiler<'a> {
     profile: u64,
     slots: usize,
     vars: BTreeMap<String, Var>,
+    hidden: Scope,
     mentions: Vec<Var>,
     params: Vec<Term>,
     work: usize,
@@ -194,6 +200,14 @@ fn boolean_literal(e: &E) -> Option<bool> {
     }
 }
 
+// A keyless aggregate emits one row even on an empty graph.
+fn group_rows(keys: &[Var], live: usize) -> usize {
+    if keys.is_empty() {
+        1
+    } else {
+        live
+    }
+}
 impl Compiler<'_> {
     fn var(&mut self, v: &Variable) -> Var {
         let id = self.index(v.as_str().into());
@@ -214,7 +228,11 @@ impl Compiler<'_> {
             T::Variable(v) => Ok(Atom::Var(self.var(v))),
             T::NamedNode(i) => self.param(i.clone().into()),
             T::Literal(l) => self.param(l.clone().into()),
-            T::BlankNode(b) => Ok(Atom::Var(self.index(format!("_:{}", b.as_str())))),
+            T::BlankNode(b) => {
+                let witness = self.index(format!("_:{}", b.as_str()));
+                self.hidden.insert(witness);
+                Ok(Atom::Var(witness))
+            }
             _ => Err(NO),
         }
     }
@@ -610,13 +628,7 @@ impl Compiler<'_> {
             | Op::Hide(_, _, a)
             | Op::Extend(_, _, a) => a.live,
             Op::Slice(start, end, _, a) => a.live.min(*end).saturating_sub(*start),
-            Op::Group(keys, _, a) => {
-                if keys.is_empty() {
-                    1
-                } else {
-                    a.live
-                }
-            }
+            Op::Group(keys, _, a) => group_rows(keys, a.live),
             Op::Graph(atom, a) => {
                 let issuers = self.named_rows(a, true);
                 if atom.variable().is_some() {
@@ -794,6 +806,7 @@ impl Compiler<'_> {
             | Op::Hide(_, _, a)
             | Op::Order(_, a) => rows(a),
             Op::Slice(start, end, _, a) => rows(a).min(*end).saturating_sub(*start),
+            Op::Group(keys, _, a) => group_rows(keys, rows(a)),
             Op::Closure(s, o, _, _, zero, _, edge)
                 if s.variable().is_none() || o.variable().is_none() =>
             {
@@ -815,7 +828,44 @@ impl Compiler<'_> {
             None => capacity * self.slots,
         }
     }
+    // Every candidate in every physical group runs the same comparisons,
+    // including dead rows and duplicate groups.
+    fn aggregate_cost(
+        &mut self,
+        name: &F,
+        sample_page: Option<usize>,
+        rows: usize,
+        groups: usize,
+        distinct: bool,
+    ) -> Result<()> {
+        let candidates = rows * groups;
+        let work = match name {
+            F::Sample => {
+                let words = sample_page.map_or(1, |_| table::QUANTITY_WORDS);
+                self.report.comparisons(candidates, words * 250)?;
+                words + 1
+            }
+            F::Min | F::Max => {
+                self.report.comparisons(candidates, 2 * 250)?;
+                32
+            }
+            F::GroupConcat { .. } => {
+                self.report
+                    .comparisons(candidates * rows.saturating_sub(1) / 2, 250)?;
+                129 + rows * 8
+            }
+            _ => 1,
+        };
+        self.charge(candidates * work)?;
+        if distinct {
+            self.charge(rows * rows)?;
+        }
+        Ok(())
+    }
     fn node(&mut self, g: &G, c: &Context) -> Result<Node> {
+        self.lower_node(g, c, None)
+    }
+    fn lower_node(&mut self, g: &G, c: &Context, template_width: Option<usize>) -> Result<Node> {
         use Multiplicity::*;
         match g {
             G::Bgp { patterns } => {
@@ -1042,13 +1092,20 @@ impl Compiler<'_> {
                         bound * bound
                     };
                     quantity_page = a.projected_quantity(self.profile);
-                    let width = quantity_page.map_or(schema.len(), |_| table::QUANTITY_WORDS);
+                    let width = template_width.unwrap_or_else(|| {
+                        quantity_page.map_or(schema.len(), |_| table::QUANTITY_WORDS)
+                    });
                     let comparisons = if *start == 0 && end == 1 {
                         bound
                     } else {
                         bound * bound.saturating_sub(1) / 2
                     };
-                    self.report.comparisons(comparisons, width * 250)?;
+                    let bits = if template_width.is_some() || quantity_page.is_some() {
+                        250
+                    } else {
+                        eval::order::PROJECTED_BITS
+                    };
+                    self.report.comparisons(comparisons, width * bits)?;
                     self.charge(pairs * (1 + width))?;
                 }
                 self.build(
@@ -1124,7 +1181,7 @@ impl Compiler<'_> {
                     ..c.clone()
                 };
                 let mut aggs = vec![];
-                let bound = if keys.is_empty() { 1 } else { a.bound };
+                let bound = group_rows(&keys, a.bound);
                 self.charge(a.bound * bound)?;
                 for (v, agg) in aggregates {
                     let out = self.var(v);
@@ -1150,7 +1207,6 @@ impl Compiler<'_> {
                                 if separator.as_ref().is_some_and(|s| s.len() > 12) {
                                     return Err(NO);
                                 }
-                                self.charge(a.bound * bound * (128 + a.bound * 8))?;
                             }
                             (
                                 name.clone(),
@@ -1161,20 +1217,26 @@ impl Compiler<'_> {
                         _ => return Err(NO),
                     };
                     self.ordered_comparison |= matches!(name, F::Min | F::Max);
-                    self.charge(
-                        a.bound
-                            * bound
-                            * if matches!(name, F::Min | F::Max) {
-                                32
-                            } else {
-                                1
-                            },
-                    )?;
-                    if distinct {
-                        self.charge(a.bound * a.bound)?;
-                    }
+                    // Use the authenticated object order for direct quantity
+                    // samples, even alongside other aggregates in the group.
+                    let sample_page = match (&name, &arg) {
+                        (F::Sample, Some(Expr::Term(Atom::Var(v)))) => {
+                            a.quantity_column(*v, self.profile)
+                        }
+                        _ => None,
+                    };
+                    self.aggregate_cost(&name, sample_page, a.bound, bound, distinct)?;
+                    // Retain pattern witnesses for matching. COUNT(DISTINCT *)
+                    // compares only the visible solution mapping.
+                    let solution = if distinct && arg.is_none() {
+                        &a.schema - &self.hidden
+                    } else {
+                        Scope::new()
+                    };
                     aggs.push(Aggregate {
                         out,
+                        solution,
+                        sample_page,
                         name,
                         arg,
                         distinct,
@@ -1225,15 +1287,27 @@ impl Node {
         let Op::Project(source) = &self.op else {
             return None;
         };
-        let mut scan = source.as_ref();
-        while let Op::Order(_, child) | Op::Filter(_, child) = &scan.op {
+        let [projected] = self.projection.as_slice() else {
+            return None;
+        };
+        let mut child = source.as_ref();
+        while let Op::Order(_, inner) | Op::Filter(_, inner) = &child.op {
+            child = inner;
+        }
+        child.quantity_column(*projected, profile)
+    }
+    // Filters mask rows in place. All other plans except the direct scan
+    // must use their own ordering, as their physical row indices can differ.
+    fn quantity_column(&self, variable: Var, profile: u64) -> Option<usize> {
+        let mut scan = self;
+        while let Op::Filter(_, child) = &scan.op {
             scan = child;
         }
         let Op::Scan(page, [_, Atom::Param(_), Atom::Var(object)]) = &scan.op else {
             return None;
         };
         (scan.graph.is_none()
-            && self.projection == [*object]
+            && variable == *object
             && PAGES
                 .get(*page)
                 .is_some_and(|(name, _)| table::quantity(name, profile)))
@@ -1296,7 +1370,6 @@ impl Test {
     }
 }
 impl Program {
-    #[cfg(test)]
     pub(crate) fn ordered_result(&self) -> bool {
         self.ordered || self.public_order.is_some()
     }
@@ -1351,6 +1424,7 @@ impl Program {
             report,
             slots: slots as usize,
             vars: BTreeMap::new(),
+            hidden: Scope::new(),
             mentions: vec![],
             params: vec![],
             work: 0,
@@ -1381,9 +1455,29 @@ impl Program {
         } else {
             None
         };
+        let projection = if wide && !is_folded && names.is_some() {
+            projection::lower(&mut pattern, profile)
+        } else {
+            None
+        };
         let mut root = match folded.or(existence) {
             Some(leaf) => leaf,
-            None => compiler.node(&pattern, &Context::default())?,
+            None => {
+                // Only the outer graph cut uses the template. Each item
+                // contributes a success bit and each variable occurrence
+                // contributes one identity, even for repeated variables.
+                let width = template.as_ref().map(|triples| {
+                    triples
+                        .iter()
+                        .map(|t| {
+                            1 + usize::from(matches!(t.subject, T::Variable(_)))
+                                + usize::from(matches!(t.predicate, N::Variable(_)))
+                                + usize::from(matches!(t.object, T::Variable(_)))
+                        })
+                        .sum()
+                });
+                compiler.lower_node(&pattern, &Context::default(), width)?
+            }
         };
         let mut output: Vec<_> = names.iter().flatten().map(|v| compiler.vars[v]).collect();
         if let Some(triples) = template {
@@ -1407,26 +1501,7 @@ impl Program {
                 ]);
             }
             // A graph slice only observes variables used by its template.
-            if let Op::Slice(start, end, quantity, source) = &root.op {
-                // The graph cut compares one success bit per template triple
-                // and every variable occurrence in successful triples. Replace
-                // the projected tuple width charged by the generic slice.
-                if start < end && (*start != 0 || *end < root.bound) {
-                    let old = quantity.map_or(source.schema.len(), |_| table::QUANTITY_WORDS);
-                    let width = items.len()
-                        + items
-                            .iter()
-                            .flatten()
-                            .filter(|t| matches!(t, Template::Value(Atom::Var(_))))
-                            .count();
-                    let comparisons = if *start == 0 && *end == 1 {
-                        root.bound
-                    } else {
-                        root.bound * root.bound.saturating_sub(1) / 2
-                    };
-                    compiler.report.comparison_bits -= comparisons * old * 250;
-                    compiler.report.comparisons(comparisons, width * 250)?;
-                }
+            if matches!(root.op, Op::Slice(..)) {
                 compiler.charge(root.bound * root.bound * items.len() * 4)?;
                 root.projection.clear();
                 for part in items.iter().flatten() {
@@ -1490,6 +1565,7 @@ impl Program {
         let mut program = Self {
             profile,
             public_order,
+            projection,
             label_capacity: 5,
             requires_selection: compiler.requires_selection,
             ordered,
@@ -1565,7 +1641,9 @@ impl Compiler<'_> {
         )
     }
     fn fresh(&mut self) -> Var {
-        self.index(format!("#{}", self.vars.len()))
+        let witness = self.index(format!("#{}", self.vars.len()));
+        self.hidden.insert(witness);
+        witness
     }
     fn path(&mut self, c: &Context, s: Atom, p: &Path, o: Atom) -> Result<Node> {
         use Multiplicity::*;

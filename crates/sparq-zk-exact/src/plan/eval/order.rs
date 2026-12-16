@@ -102,8 +102,16 @@ pub(super) fn identity(x: &Cell) -> Result<Wire> {
     x.is(BLANK)?.select(&constant(1), &x.id)
 }
 pub(super) fn before(a: &Wire, b: &Wire) -> Result<Bit> {
-    Ok(!(a - b + Fr::from(2).pow([249])).bounded_bits(250)?[249].clone())
+    less_at_width(a, b, 250)
 }
+fn less_at_width(a: &Wire, b: &Wire, bits: usize) -> Result<Bit> {
+    let sign = bits - 1;
+    Ok(!(a - b + Fr::from(2).pow([sign as u64])).bounded_bits(bits)?[sign].clone())
+}
+
+// A SELECT tuple reserves a family bit above every possible identity.
+// The additional bit in the difference is the comparison sign.
+pub(in crate::plan) const PROJECTED_BITS: usize = 251;
 
 pub(super) fn projected(rows: &[Row], projection: &[Var]) -> Result<Vec<Vec<Wire>>> {
     rows.iter()
@@ -118,7 +126,10 @@ pub(super) fn projected(rows: &[Row], projection: &[Var]) -> Result<Vec<Vec<Wire
                         .is_eq(&r.get(prior).id)?
                         .select(&constant(j as u64 + 1), &label)?;
                 }
-                tuple.push(cell.is(BLANK)?.select(&label, &cell.id)?);
+                let blank = cell.is(BLANK)?;
+                let literal = cell.bound()? & !&blank & !cell.is(IRI)?;
+                let key = blank.select(&label, &cell.id)?;
+                tuple.push(key + Wire::from(literal) * Fr::from(2).pow([249]));
             }
             Ok(tuple)
         })
@@ -133,6 +144,7 @@ pub(super) fn slice(
     end: usize,
     ordered: bool,
     keys: &[Vec<Wire>],
+    bits: usize,
 ) -> Result<()> {
     if start >= end {
         for row in rows {
@@ -158,7 +170,7 @@ pub(super) fn slice(
                 (Bit::FALSE, Bit::TRUE)
             };
             for (v, b) in tuple.iter().zip(&best) {
-                less |= &equal & before(v, b)?;
+                less |= &equal & less_at_width(v, b, bits)?;
                 equal &= v.is_eq(b)?;
             }
             let replace = &row.live & (!&any | less);
@@ -188,7 +200,7 @@ pub(super) fn slice(
                 (Bit::FALSE, Bit::TRUE)
             };
             for (x, y) in keys[i].iter().zip(&keys[j]) {
-                less |= &eq & before(x, y)?;
+                less |= &eq & less_at_width(x, y, bits)?;
                 eq &= x.is_eq(y)?;
             }
             ranks[j] += Wire::from(&r.live & &less);

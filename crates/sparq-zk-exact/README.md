@@ -20,15 +20,19 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 ASK { ?driver schema:birthDate ?dob . FILTER(?dob <= "2009-05-23"^^xsd:date) }
 ```
 
-Use timezone-free, positive four-digit years. Missing dates give false. Regenerate keys for `algebra-bn254-v6`.
+Use timezone-free, positive four-digit years. Missing dates give false. Regenerate setup and update verifier pins
+for `algebra-bn254-v7`, including unsliced and DISTINCT orders. The signed credential format is unchanged from v6.
 Preview the compact shape with `Plan::bounded(query, slots, max_results)`. `Plan::explain(query, slots, max_results, schema)`
-reports operator bounds. Admission charges 160 bytes per comparison key bit, counting repeated execution.
+reports operator bounds. Admission charges 160 bytes per comparison key bit, including repeated orders, windows and aggregates.
 `Request::explain()` includes carrier bytes, a separate 128 MiB serialized setup cap and the first failure.
 A zero `setup_bytes` means sizing has not run. A registered key provides the fixed size plus the request's source length.
 `Request::admit` rejects possible integer promotion to double before selection. This limits private arithmetic,
 SUM, AVG, rounding, ABS and integer casts over unrestricted wide columns. A bare ABS order key uses magnitude.
 Numeric-to-Boolean casts accept the full payment range. Both sides can compute closed public SELECTs with `sparq_engine`.
-The default graph merges scoped triples. See [query limits and tie rules](../../skills/zk-answers/SKILL.md#exact-bounded-answers).
+Wide final [string projections](../../skills/zk-answers/references/exact-order.md#final-projections) accept a single bound
+name of up to 128 UTF-8 bytes or STR on a guaranteed IRI up to 256 bytes. Reversible functions use only the released term
+to reconstruct and check the source identity. SUM and AVG skip unbound inputs and propagate active expression errors.
+`COUNT(DISTINCT *)` compares visible bindings. The default graph merges scoped triples. See [query limits and tie rules](../../skills/zk-answers/SKILL.md#exact-bounded-answers).
 Use `Acceptance::select` for rows or `Acceptance::graph` and `Construct::nquads()` for graphs. An empty `@graph` array
 extends the presentation draft. The Boolean `answer` reports nonemptiness.
 
@@ -39,7 +43,8 @@ For `LICWIDE3` use `columns::issue_for(columns::WIDE_SCHEMA, input, method, &key
 Use `NUMERIC_SCHEMA` for bounded payment joins or `INDEXED_SCHEMA` for fixed subject and predicate lookup.
 For a window projecting a single scanned quantity, `NUMERIC4` authenticates the projected literal's
 [compact index order](../../skills/zk-answers/SKILL.md#query-profile). An explicit ORDER BY ranks rows first.
-The signed key breaks ties consistently across the ordered sequence, DISTINCT and each cut.
+The signed key breaks ties across ordered release, DISTINCT and each cut. Direct quantity SAMPLE uses the same key.
+Other ordered cuts and releases break ties by projected term identities.
 The ordinary six-index engine can select different rows. Use unique order keys for portable membership.
 The issuer asserts [complete projections](../../skills/merkle-credentials/SKILL.md#signed-tables) of the signed graph.
 `request.subject_age(cutoff, validity_ms, accepted_snapshot_digests)?` requires one licence, one subject, one date

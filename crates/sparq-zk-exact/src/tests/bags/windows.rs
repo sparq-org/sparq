@@ -1,4 +1,5 @@
 //! Quantity windows use a public dictionary order within each rank.
+mod aggregates;
 use super::*;
 
 fn issue(salt: u8, facts: &[(&str, &str, &str)]) -> Credential {
@@ -292,6 +293,13 @@ fn prove_window(suffix: &str, other: &str, alternate: i64) {
         .unwrap();
     let original = StoredRequest::create(r.clone(), &owner, [3; 32]).unwrap();
     let local = StoredRequest::read(original.bytes(), r.issuers.clone(), &approved).unwrap();
+    let current = std::str::from_utf8(original.bytes()).unwrap();
+    let legacy = current.replace(crate::PROFILE, "algebra-bn254-v6");
+    assert_ne!(legacy, current);
+    assert!(matches!(
+        StoredRequest::read(legacy.as_bytes(), r.issuers.clone(), &approved),
+        Err(Error::Refused)
+    ));
     let mut first = None;
     for document in [
         issue(1, &[("a", "01", "integer")]),
@@ -413,6 +421,13 @@ fn quantity_pages_are_intervals_across_masks() {
                 let answer = p.statement.release.select.as_ref().unwrap();
                 assert_eq!(answer.variables, ["x"]);
                 assert_eq!(answer.rows, expected[start..start + len], "{}", r.query);
+                if len == 1 {
+                    let t = local(r.shape().unwrap());
+                    assert!(valid(&t, p.clone()));
+                    let mut other = answer.clone();
+                    other.rows[0] = expected[1 - start].clone();
+                    assert!(!valid(&t, repack(&p, other)), "{}", r.query);
+                }
                 if len == 2 {
                     assert_eq!(r.explain().steps.last().unwrap().operator, "quantity slice");
                     reject_reversed_pair(&r, &p);
@@ -468,7 +483,6 @@ fn owner_checks_unequal_ranks_and_the_tied_boundary() {
 #[test]
 fn graph_fanout_distinguishes_issuer_padding() {
     let mut r = window("", 4);
-    r.query = format!("{PREFIX}SELECT ?x ?y {{ GRAPH ?g {{ <urn:s> :p+ ?x . <urn:s> :q+ ?y }} }}");
     let mut docs = vec![];
     for slot in 0..4 {
         let mut data = licence(1, &[], false).document;
@@ -497,20 +511,142 @@ fn graph_fanout_distinguishes_issuer_padding() {
         .iter()
         .map(|d| Imported::import(d).unwrap())
         .collect::<Vec<_>>();
-    r.max_results = 15;
-    assert_eq!(
-        r.explain().first_failure.as_deref(),
-        Some("result rows 16 > 15")
+    for body in [
+        "<urn:s> :p+ ?x . <urn:s> :q+ ?y",
+        "SELECT ?x ?y WHERE { <urn:s> :p+ ?x . <urn:s> :q+ ?y } GROUP BY ?x ?y",
+    ] {
+        r.query = format!("{PREFIX}SELECT ?x ?y {{ GRAPH ?g {{ {body} }} }}");
+        r.max_results = 15;
+        assert_eq!(
+            r.explain().first_failure.as_deref(),
+            Some("result rows 16 > 15")
+        );
+        assert!(matches!(r.admit(r.verification_key), Err(Error::Capacity)));
+        for limit in [16, 64] {
+            r.max_results = limit;
+            let report = r.explain();
+            assert_eq!(report.first_failure, None);
+            assert_eq!(report.result_rows, 16);
+            let p = evaluate(&r, &wallet.iter().collect::<Vec<_>>());
+            compare(&r, &graph, &p);
+            assert_eq!(p.statement.release.select.as_ref().unwrap().rows.len(), 16);
+            assert!(valid(&local(r.shape().unwrap()), p));
+        }
+    }
+    let every = Plan::explain(
+        &format!(
+            "{PREFIX}SELECT ?g ?n {{ GRAPH ?g {{ SELECT (COUNT(*) AS ?n) {{ ?s :p ?v }} }} }}"
+        ),
+        4,
+        64,
+        columns::NUMERIC_SCHEMA,
     );
-    assert!(matches!(r.admit(r.verification_key), Err(Error::Capacity)));
-    for limit in [16, 64] {
-        r.max_results = limit;
-        let report = r.explain();
-        assert_eq!(report.first_failure, None);
-        assert_eq!(report.result_rows, 16);
-        let p = evaluate(&r, &wallet.iter().collect::<Vec<_>>());
-        compare(&r, &graph, &p);
-        assert_eq!(p.statement.release.select.as_ref().unwrap().rows.len(), 16);
+    assert_eq!(every.first_failure, None);
+    assert_eq!(every.result_rows, 5);
+}
+
+#[test]
+fn quantity_sample_tracks_the_same_occurrence_as_the_first_cut() {
+    // Lexical order, arithmetic order and the inline integer range disagree.
+    let a = issue(
+        1,
+        &[
+            ("s", "-9223372036854775808", "integer"),
+            ("s", "1", "integer"),
+        ],
+    );
+    let b = issue(2, &[("s", "-1", "integer"), ("s", "2", "integer")]);
+    let plain = reference(&[&a, &b]);
+    let docs = [&a, &b].map(|doc| Imported::import(doc).unwrap());
+    let mut r = window("", 2);
+    r.query = format!("{PREFIX}SELECT (SAMPLE(?x) AS ?v) {{ ?s :p ?x }}");
+    let report = r.explain();
+    assert_eq!(
+        report.comparison_bits,
+        4 * columns::table::QUANTITY_WORDS * 250
+    );
+    let t = local(r.shape().unwrap());
+    for selected in [[&docs[0], &docs[1]], [&docs[1], &docs[0]]] {
+        let p = evaluate(&r, &selected);
+        let select = p.statement.release.select.as_ref().unwrap();
+        assert_eq!(select.rows, [vec![Some(oxrdf::Literal::from(-1).into())]]);
+        compare(&r, &plain, &p);
+        let first = evaluate(&window("LIMIT 1", 2), &selected);
+        assert_eq!(
+            first.statement.release.select.as_ref().unwrap().rows,
+            select.rows
+        );
+        assert!(valid(&t, p.clone()));
+        let mut wrong = select.clone();
+        wrong.rows[0][0] = Some(oxrdf::Literal::from(i64::MIN).into());
+        assert!(!valid(&t, repack(&p, wrong)));
+        let mut altered = p.clone();
+        altered.slots[0].table.quantity_keys[6].swap(0, 1);
+        assert!(!valid(&t, altered));
+    }
+    for suffix in ["", "FILTER(?x > 0)", "FILTER(false)"] {
+        r.query =
+            format!("{PREFIX}SELECT (SAMPLE(?x) AS ?v) (COUNT(*) AS ?n) {{ ?s :p ?x {suffix} }}");
+        let p = evaluate(&r, &[&docs[0], &docs[1]]);
+        compare(&r, &plain, &p);
         assert!(valid(&local(r.shape().unwrap()), p));
+    }
+}
+
+#[test]
+fn wide_amount_pages_use_the_same_tie_after_filtering() {
+    use oxrdf::{vocab::xsd, Literal};
+    let mut data = licence(1, &[], false).document;
+    for (subject, value) in [("a", "01"), ("b", "1"), ("c", "2")] {
+        data+=&format!("<urn:{subject}> <urn:payments:amount> \"{value}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n");
+    }
+    let doc = columns::issue_for(
+        columns::WIDE_SCHEMA,
+        &data,
+        &issuer(1).method,
+        &keypair_from_seed(&[1; 32]),
+        [2; 32],
+        Default::default(),
+    )
+    .unwrap();
+    let plain = reference(&[&doc]);
+    let entry = Imported::import(&doc).unwrap();
+    let row = |v| {
+        vec![Some(Term::from(Literal::new_typed_literal(
+            v,
+            xsd::INTEGER,
+        )))]
+    };
+    // The canonical integer is encoded before the hashed spelling.
+    let expected = [row("1"), row("01")];
+    for modifier in ["", "DISTINCT"] {
+        let query = format!(
+            "SELECT {modifier} ?v {{ ?s :amount ?v FILTER(?v < 2) }} ORDER BY DESC(ABS(?v))"
+        );
+        let full = sparq_engine::query(&plain, &format!("{PREFIX}{query}")).unwrap();
+        assert_eq!(bag(&full.rows), bag(&expected));
+        for (start, len, suffix) in [
+            (0, 2, ""),
+            (0, 2, " LIMIT 2"),
+            (0, 1, " LIMIT 1"),
+            (1, 1, " OFFSET 1 LIMIT 1"),
+        ] {
+            let mut r = req(&format!("{query}{suffix}"), 1);
+            for issuer in &mut r.issuers {
+                issuer.schema = columns::WIDE_SCHEMA;
+            }
+            let p = evaluate(&r, &[&entry]);
+            let answer = p.statement.release.select.as_ref().unwrap();
+            assert_eq!(answer.rows, expected[start..start + len]);
+            let t = local(r.shape().unwrap());
+            assert!(valid(&t, p.clone()));
+            let mut other = answer.clone();
+            if len == 1 {
+                other.rows[0] = expected[1 - start].clone();
+            } else {
+                other.rows.swap(0, 1);
+            }
+            assert!(!valid(&t, repack(&p, other)));
+        }
     }
 }

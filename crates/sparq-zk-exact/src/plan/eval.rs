@@ -629,13 +629,13 @@ impl Database {
             Op::Slice(start, end, quantity_page, child) => {
                 out = self.eval(child, outer, graph)?;
                 let projected;
-                let keys = if let Some(page) = quantity_page {
-                    &self.quantity_keys[page]
+                let (keys, bits) = if let Some(page) = quantity_page {
+                    (&self.quantity_keys[page], 250)
                 } else {
                     projected = order::projected(&out, &n.projection)?;
-                    &projected
+                    (&projected, order::PROJECTED_BITS)
                 };
-                order::slice(&mut out, *start, *end, child.order().is_some(), keys)?;
+                order::slice(&mut out, *start, *end, child.order().is_some(), keys, bits)?;
             }
             Op::Distinct(child) => {
                 // DISTINCT follows ORDER BY. A projected tuple inherits
@@ -695,7 +695,14 @@ impl Database {
                     keys.push(tuple);
                 }
                 if let Some((start, end)) = window {
-                    order::slice(&mut solutions, start, end, source.order().is_some(), &keys)?;
+                    order::slice(
+                        &mut solutions,
+                        start,
+                        end,
+                        source.order().is_some(),
+                        &keys,
+                        250,
+                    )?;
                     for (i, row) in out.iter_mut().enumerate() {
                         row.live &= &solutions[i / items.len()].live;
                     }
@@ -721,12 +728,22 @@ impl Database {
                 let rows = self.eval(child, outer, graph)?;
                 let mut keep = vec![];
                 for agg in aggs {
+                    let mut errors = Vec::new();
                     let values = agg
                         .arg
                         .as_ref()
                         .map(|arg| {
                             rows.iter()
-                                .map(|r| self.expr(arg, r, graph))
+                                .map(|r| {
+                                    if matches!(agg.name, F::Sum | F::Avg) {
+                                        let (cell, error) =
+                                            self.aggregate_operand(arg, r, graph)?;
+                                        errors.push(error);
+                                        Ok(cell)
+                                    } else {
+                                        self.expr(arg, r, graph)
+                                    }
+                                })
                                 .collect::<Result<Vec<_>>>()
                         })
                         .transpose()?;
@@ -738,7 +755,7 @@ impl Database {
                                 let same = if let Some(values) = &values {
                                     values[i].id.is_eq(&values[j].id)?
                                 } else {
-                                    r.same(prior, child.schema.iter().copied())?
+                                    r.same(prior, agg.solution.iter().copied())?
                                 };
                                 first &=
                                     !(&prior.live & same & r.same(prior, keys.iter().copied())?);
@@ -746,7 +763,7 @@ impl Database {
                         }
                         distinct.push(first);
                     }
-                    keep.push((distinct, values));
+                    keep.push((distinct, values, errors));
                 }
                 for i in 0..if keys.is_empty() { 1 } else { rows.len() } {
                     let mut row = Row::unit();
@@ -764,8 +781,8 @@ impl Database {
                         }
                         group.push(member);
                     }
-                    for (agg, (first, values)) in aggs.iter().zip(&keep) {
-                        let cell = self.aggregate(agg, values.as_deref(), &group, first)?;
+                    for (agg, (first, values, errors)) in aggs.iter().zip(&keep) {
+                        let cell = self.aggregate(agg, values.as_deref(), &group, first, errors)?;
                         row.cells.insert(agg.out, cell);
                     }
                     out.push(row);
@@ -785,13 +802,40 @@ impl Database {
         values: Option<&[Cell]>,
         group: &[Bit],
         first: &[Bit],
+        errors: &[Bit],
     ) -> Result<Cell> {
         let mut count = constant(0);
         let mut sum = constant(0);
         let mut best = Cell::empty();
-        let mut bad = Bit::FALSE;
+        // Errors are fatal for SUM/AVG even when a preceding unbound
+        // cell has the same empty identity under DISTINCT.
+        let mut bad = errors
+            .iter()
+            .zip(group)
+            .fold(Bit::FALSE, |bad, (error, member)| bad | (member & error));
         let mut decimal = Bit::FALSE;
         let mut integral_decimal = Bit::FALSE;
+        if let Some(page) = agg.sample_page {
+            let values = values.expect("sample operand");
+            let keys = &self.quantity_keys[&page];
+            if values.len() != keys.len() {
+                return Err(ark_relations::gr1cs::SynthesisError::Unsatisfiable);
+            }
+            // Reuse the top-one comparison, including ties and padding.
+            // An empty group leaves the sample unbound.
+            let mut candidates = Vec::with_capacity(values.len());
+            for ((member, unique), value) in group.iter().zip(first).zip(values) {
+                candidates.push(Row {
+                    live: member & unique & value.bound()?,
+                    ..Row::unit()
+                });
+            }
+            order::slice(&mut candidates, 0, 1, false, keys, 250)?;
+            for (pick, value) in candidates.iter().zip(values) {
+                best = Cell::choose(&pick.live, value, &best)?;
+            }
+            return Ok(best);
+        }
         if let F::GroupConcat { separator } = &agg.name {
             return expressions::text::group(
                 values.expect("required operand"),

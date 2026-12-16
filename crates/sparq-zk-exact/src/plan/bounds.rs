@@ -65,6 +65,10 @@ struct Domain {
     magnitude: u128,
     // An integer operand may trigger promotion on signed overflow.
     integer: Option<Integers>,
+    // Keep decimal truncation separate from the signed integer interval.
+    // Otherwise casting i64::MIN invents a positive endpoint of 2^63.
+    decimal: Option<u128>,
+    boolean: bool,
     scale: u32,
     text: usize,
     string: bool,
@@ -92,6 +96,8 @@ impl Domain {
                 (Some(x), Some(y)) => Some(x.union(y)),
                 (a, b) => a.or(b),
             },
+            decimal: self.decimal.max(b.decimal),
+            boolean: self.boolean || b.boolean,
             scale: self.scale.max(b.scale),
             text: self.text.max(b.text),
             string: self.string || b.string,
@@ -110,11 +116,32 @@ impl Domain {
             ..Self::default()
         }
     }
+    fn boolean() -> Self {
+        Self {
+            boolean: true,
+            ..Self::typed()
+        }
+    }
+    fn with_decimal(mut self, possible: bool) -> Self {
+        self.decimal = possible.then_some(self.magnitude);
+        self
+    }
+    fn cast_range(self) -> Option<Integers> {
+        [
+            self.integer,
+            self.decimal.map(Integers::bounded),
+            self.boolean.then_some(Integers { lo: 0, hi: 1 }),
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(Integers::union)
+    }
     fn numeric(magnitude: u128, scale: u32) -> Result<Self> {
         require(magnitude <= OUTPUT && scale <= 18)?;
         Ok(Self {
             magnitude,
             integer: Some(Integers::bounded(magnitude)),
+            decimal: (scale != 0).then_some(magnitude),
             scale,
             ..Self::typed()
         })
@@ -137,6 +164,8 @@ impl Domain {
         Self {
             magnitude: INPUT,
             integer: Some(Integers::bounded(INPUT)),
+            decimal: Some(INPUT),
+            boolean: true,
             scale: 18,
             text: usize::MAX,
             string: true,
@@ -177,7 +206,7 @@ impl Domain {
                     let n = if v > -v { -n } else { n };
                     Integers { lo: n, hi: n }
                 });
-                number
+                number.with_decimal(k != Fr::from(table::INT))
             }
             Term::Literal(l) => {
                 let opaque = k == Fr::from(table::OTHER);
@@ -190,6 +219,7 @@ impl Domain {
                 )?;
                 Self {
                     opaque,
+                    boolean: k == Fr::from(table::BOOL),
                     duration: k == Fr::from(table::DURATION),
                     ..Self::typed()
                 }
@@ -314,6 +344,7 @@ impl Analysis<'_> {
             Domain {
                 magnitude: (1 << 123) - 1,
                 integer: Some(Integers::bounded((1 << 123) - 1)),
+                decimal: Some((1 << 123) - 1),
                 text: 128,
                 iri: 256,
                 ..Domain::any()
@@ -378,7 +409,7 @@ impl Analysis<'_> {
             Expr::Term(a) => self.atom(a, vars),
             Expr::Truth(t) => {
                 self.test(t, vars)?;
-                Ok(Domain::typed())
+                Ok(Domain::boolean())
             }
             Expr::If(t, a, b) => {
                 self.test(t, vars)?;
@@ -399,7 +430,9 @@ impl Analysis<'_> {
                     }
                     _ => None,
                 };
-                self.result(&format!("{op} result"), m, scale, integer)
+                Ok(self
+                    .result(&format!("{op} result"), m, scale, integer)?
+                    .with_decimal(*op == '/' || x.decimal.is_some() || y.decimal.is_some()))
             }
             Expr::Coalesce(args) => args
                 .iter()
@@ -409,33 +442,33 @@ impl Analysis<'_> {
                 let ds = args.iter().map(eval).collect::<Result<Vec<_>>>()?;
                 let x = ds[0];
                 match f {
-                    IsIri | IsLiteral | IsNumeric | IsBlank => Ok(Domain::typed()),
-                    Abs => self.result(
-                        "ABS",
-                        x.magnitude,
-                        x.scale,
-                        x.integer.map(|range| Integers {
-                            lo: 0,
-                            hi: range.lo.abs().max(range.hi.abs()),
-                        }),
-                    ),
-                    Round | Ceil | Floor => {
-                        self.result("rounding", x.magnitude.div_ceil(UNIT) * UNIT, 0, x.integer)
-                    }
+                    IsIri | IsLiteral | IsNumeric | IsBlank => Ok(Domain::boolean()),
+                    Abs => Ok(self
+                        .result(
+                            "ABS",
+                            x.magnitude,
+                            x.scale,
+                            x.integer.map(|range| Integers {
+                                lo: 0,
+                                hi: range.lo.abs().max(range.hi.abs()),
+                            }),
+                        )?
+                        .with_decimal(x.decimal.is_some())),
+                    Round | Ceil | Floor => Ok(self
+                        .result("rounding", x.magnitude.div_ceil(UNIT) * UNIT, 0, x.integer)?
+                        .with_decimal(x.decimal.is_some())),
                     Custom(dt) => {
                         self.guard(
                             !x.opaque && !x.string,
                             "numeric cast input may be a string or opaque literal",
                         )?;
                         if dt.as_str().ends_with("#boolean") {
-                            return Ok(Domain::typed());
+                            return Ok(Domain::boolean());
                         }
-                        self.result(
-                            "integer cast",
-                            x.magnitude.max(UNIT),
-                            0,
-                            Some(Integers::bounded(x.magnitude.max(UNIT))),
-                        )
+                        let range = x.cast_range();
+                        let magnitude = range
+                            .map_or(0, |r| r.lo.unsigned_abs().max(r.hi.unsigned_abs()) * UNIT);
+                        self.result("integer cast", magnitude, 0, range)
                     }
                     Seconds => self.result("SECONDS", 60 * UNIT, 3, None),
                     Year | Month | Day | Hours | Minutes => Domain::numeric(9999 * UNIT, 0),
@@ -463,7 +496,7 @@ impl Analysis<'_> {
                         match f {
                             StrLen => return Domain::numeric(TEXT_BYTES as u128 * UNIT, 0),
                             LangMatches | Contains | StrStarts | StrEnds => {
-                                return Ok(Domain::typed())
+                                return Ok(Domain::boolean())
                             }
                             UCase | LCase => {
                                 self.guard(!x.unicode, "private case mapping may require Unicode")?
@@ -702,7 +735,7 @@ impl Analysis<'_> {
                                 self.average_divisor(count)?;
                                 self.result("AVG", x.magnitude, 18, Some(Integers::ZERO))?
                             } else {
-                                sum
+                                sum.with_decimal(x.decimal.is_some())
                             }
                         }
                         F::Min | F::Max => {

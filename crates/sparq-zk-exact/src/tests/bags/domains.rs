@@ -496,6 +496,18 @@ fn projected_order_and_rebinding() {
         "urn:a"
     );
     constrained(&r, &p);
+    let full = p.statement.release.select.as_ref().unwrap();
+    for start in 0..2 {
+        let mut cut = r.clone();
+        cut.query += &format!(" OFFSET {start} LIMIT 1");
+        let page = check_result(&cut, &docs[0]);
+        let mut answer = page.statement.release.select.clone().unwrap();
+        assert_eq!(answer.rows, full.rows[start..=start]);
+        let t = local(cut.shape().unwrap());
+        assert!(valid(&t, page.clone()));
+        answer.rows[0] = full.rows[1 - start].clone();
+        assert!(!valid(&t, repack(&page, answer)));
+    }
 }
 
 #[test]
@@ -1225,12 +1237,14 @@ fn empty_aggregates_retain_the_integer_zero_case() {
 #[test]
 fn integer_endpoints_and_safe_boolean_cast() {
     for v in [i64::MIN, i64::MIN + 1, i64::MAX] {
-        let r = req(
-            &format!("SELECT (ROUND(?x) AS ?r) {{VALUES ?x {{ {v} }} }}"),
-            1,
-        );
-        let p = check_result(&r, &licence(1, &[], false));
-        constrained(&r, &p);
+        for op in ["ROUND".to_owned(), format!("<{XSD}integer>")] {
+            let r = req(
+                &format!("SELECT ({op}(?x) AS ?r) {{VALUES ?x {{ {v} }} }}"),
+                1,
+            );
+            let p = check_result(&r, &licence(1, &[], false));
+            constrained(&r, &p);
+        }
     }
     for (s, ty, truth) in [
         ("0", "integer", false),
@@ -1275,7 +1289,7 @@ fn integer_endpoints_and_safe_boolean_cast() {
 fn comparison_cost_covers_nested_execution_and_key_words() {
     let wide = |q: &str| Plan::explain(&format!("{PREFIX}{q}"), 4, 64, columns::WIDE_SCHEMA);
     let r=wide("SELECT ?v WHERE { ?s :amount ?v FILTER EXISTS { SELECT ?x WHERE { ?t :amount ?x } LIMIT 2 } }");
-    assert_eq!(r.comparison_bits, 32 * 496 * 250);
+    assert_eq!(r.comparison_bits, 32 * 496 * 251);
     assert_eq!(r.setup_bytes, 0);
     assert!(r.first_failure.unwrap().starts_with("comparison key bytes"));
     let s = wide("SELECT ?v { ?s :p ?v FILTER(?v < 'abcdefghijklm') }");
@@ -1292,5 +1306,65 @@ fn comparison_cost_covers_nested_execution_and_key_words() {
     assert_eq!(r.comparison_bits, 8 * 3 * 250);
     let r = n("SELECT ?v { GRAPH ?g { SELECT ?v { ?s :amount ?v } ORDER BY ?v LIMIT 1 } }");
     assert_eq!(r.first_failure, None);
-    assert_eq!(r.comparison_bits, 5 * (6 * 247 + 4 * 250));
+    assert_eq!(r.comparison_bits, 5 * (6 * 247 + 4 * 251));
+}
+
+#[test]
+fn aggregates_charge_each_masked_comparison_before_setup() {
+    let preview = |agg: &str, body: &str| {
+        Plan::explain(
+            &format!("{PREFIX}SELECT ({agg} AS ?x) {{ {body} }} GROUP BY ?g LIMIT 1"),
+            1,
+            64,
+            columns::SCHEMA,
+        )
+    };
+    let join = "?g :category ?v . ?g :amount ?a";
+    for agg in ["SAMPLE", "MIN", "MAX"] {
+        let r = preview(&format!("{agg}(?v)"), join);
+        assert_eq!(
+            r.comparison_bits,
+            128 * 128 * if agg == "SAMPLE" { 250 } else { 500 }
+        );
+        assert_eq!(r.setup_bytes, 0);
+        assert!(r.first_failure.unwrap().starts_with("comparison key bytes"));
+    }
+    let r = preview(
+        "GROUP_CONCAT(?v; separator='')",
+        "?g <https://schema.org/name> ?v",
+    );
+    // The early guard still counts an insertion for each pair in every group.
+    assert!(r.comparison_bits >= 16 * 120 * 250);
+    assert_eq!(r.setup_bytes, 0);
+    let r = preview("SAMPLE(?v)", "?g :amount ?v");
+    assert_eq!(r.first_failure, None);
+    assert_eq!(r.comparison_bits, 8 * 8 * 250 + 8 * 251);
+}
+
+#[test]
+fn construct_cuts_charge_the_final_template_once() {
+    let cut = |template: &str, body: &str| {
+        Plan::explain(
+            &format!("{PREFIX}CONSTRUCT {{ {template} }} WHERE {{ {body} }} LIMIT 2"),
+            1,
+            64,
+            columns::SCHEMA,
+        )
+    };
+    let body="?s :amount ?v . VALUES (?a ?b ?c ?d ?e) { (1 1 1 1 1) (2 2 2 2 2) (3 3 3 3 3) (4 4 4 4 4) }";
+    let r = cut("<urn:out> :copy ?v", body);
+    assert_eq!(r.comparison_bits, 496 * 2 * 250);
+    assert_eq!(r.first_failure, None);
+    let r = cut(
+        "?s :copy ?v . ?s :tag ?v . ?s :again ?v",
+        "?s :amount ?v . VALUES ?a { 1 2 3 4 }",
+    );
+    assert_eq!(r.comparison_bits, 496 * 9 * 250);
+    assert!(r.first_failure.unwrap().starts_with("comparison key bytes"));
+    let r = cut(
+        "?s :copy ?v",
+        "{ SELECT ?s ?v WHERE { ?s :amount ?v } LIMIT 2 }",
+    );
+    assert_eq!(r.comparison_bits, 28 * (2 * 251 + 3 * 250));
+    assert_eq!(r.first_failure, None);
 }

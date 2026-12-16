@@ -409,6 +409,9 @@ impl StoredRequest {
                 .ok_or(Error::Encoding)
         };
         let params = &doc["proofMethod"][0]["parameters"];
+        if params["profile"] != PROFILE {
+            return Err(Error::Encoding);
+        }
         let count = |k: &str| {
             params[k]
                 .as_u64()

@@ -184,6 +184,35 @@ fn temporal(f: &Function, x: &Cell, live: &Bit) -> Result<Cell> {
     Cell::choose(&ok, &result, &Cell::empty())
 }
 impl Database {
+    // Only SUM and AVG observe the difference between an unbound
+    // variable and an expression error. As in eval_expr, COALESCE with
+    // no successful operand is unbound, and IF returns its chosen arm.
+    pub(super) fn aggregate_operand(
+        &self,
+        e: &Expr,
+        row: &Row,
+        graph: Option<usize>,
+    ) -> Result<(Cell, Bit)> {
+        if let Expr::If(t, a, b) = e {
+            let cond = self.test(t, row, graph)?;
+            let branch = |expr, on: Bit| {
+                let mut r = row.clone();
+                r.live &= on;
+                self.aggregate_operand(expr, &r, graph)
+            };
+            let (yes, error_yes) = branch(a, cond.yes())?;
+            let (no, error_no) = branch(b, cond.no())?;
+            let chosen = Cell::choose(&cond.1, &yes, &no)?;
+            let error = !&cond.0 | cond.1.select(&error_yes, &error_no)?;
+            return Ok((Cell::choose(&cond.0, &chosen, &Cell::empty())?, error));
+        }
+        let cell = self.expr(e, row, graph)?;
+        let error = match e {
+            Expr::Term(_) | Expr::Coalesce(_) => Bit::FALSE,
+            _ => !cell.bound()?,
+        };
+        Ok((cell, error))
+    }
     pub(in crate::plan) fn expr(&self, e: &Expr, row: &Row, graph: Option<usize>) -> Result<Cell> {
         let get = |x| self.expr(x, row, graph);
         match e {
@@ -193,16 +222,7 @@ impl Database {
                 Cell::choose(&x.numeric()?, &x, &Cell::empty())
             }
             Expr::Truth(t) => boolean(self.test(t, row, graph)?),
-            Expr::If(t, a, b) => {
-                let cond = self.test(t, row, graph)?;
-                let branch = |e, on: Bit| {
-                    let mut r = row.clone();
-                    r.live &= on;
-                    self.expr(e, &r, graph)
-                };
-                let cell = Cell::choose(&cond.1, &branch(a, cond.yes())?, &branch(b, cond.no())?)?;
-                Cell::choose(&cond.0, &cell, &Cell::empty())
-            }
+            Expr::If(..) => Ok(self.aggregate_operand(e, row, graph)?.0),
             Expr::Coalesce(args) => {
                 let mut x = Cell::empty();
                 let mut r = row.clone();
