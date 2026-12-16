@@ -32,6 +32,11 @@ pub(super) fn rows(
         ("join-absence", &[][..], 1),
         ("payment-bag", &[], 1),
         ("group-count", &[], 4),
+        (
+            "age-subject",
+            &["validityTime", "holderBinding", "statusPolicy"],
+            1,
+        ),
         ("age-trust", &["trustList"][..], 1),
         ("age-validity", &["validityTime"], 1),
         ("age-freshness", &["earliestCreated"], 1),
@@ -63,16 +68,19 @@ pub(super) fn rows(
                 "PREFIX : <urn:payments:> ASK { ?s :account ?a . ?s :amount ?v . FILTER NOT EXISTS { ?s :returned true } }",
                 1,
             ),
-            "payment-bag" => ("PREFIX : <urn:payments:> SELECT ?v { ?s :amount ?v }", 3),
+            "payment-bag" => ("PREFIX : <urn:payments:> SELECT ?v { ?s :amount ?v }", 8),
             "group-count" => (
                 "PREFIX : <urn:payments:> SELECT ?g (COUNT(*) AS ?n) { ?s :category ?g } GROUP BY ?g",
-                4,
+                64,
             ),
             _ => (licence::QUERIES[0].query.text, 1),
         };
         let req = request(query, &authority.keys(Method::ExactG16), base.declaration());
         let mut template = draft_request(base, &req);
         template.max_results = limit;
+        if limit > 1 {
+            template.max_bytes = 262144;
+        }
         template.max_credentials = count;
         template.min_credentials = count;
         let mut doc = licence::document(Variant::Base);
@@ -138,6 +146,16 @@ _:s <https://www.w3.org/ns/credentials/status#statusPurpose> "revocation" .
                 licence::CREDENTIAL
             );
         }
+        if id == "age-subject" {
+            template = template
+                .subject_age("2009-05-23", t, vec![snapshots[0].digest()])
+                .unwrap();
+            doc = doc.replace(licence::BIRTH_DATE, "2015-12-31");
+            doc += "\n<urn:other> <https://schema.org/birthDate> \"1980-01-01\"^^<http://www.w3.org/2001/XMLSchema#date> .\n";
+            let graph = sparq_core::Graph::load_str(&doc, "ntriples").unwrap();
+            assert!(sparq_engine::ask(&graph, query).unwrap());
+            assert!(!sparq_engine::ask(&graph, &template.query).unwrap());
+        }
         let issue = || {
             (0..count)
                 .map(|i| {
@@ -179,54 +197,32 @@ _:s <https://www.w3.org/ns/credentials/status#statusPurpose> "revocation" .
         let start = Instant::now();
         cache.prefetch(owner.digest(), &bytes).unwrap();
         let cached = start.elapsed().as_secs_f64();
-        let mut result = measure_selection(&owner, &approved, &template, &wallet, &inputs, reps);
-        if checks.is_empty() {
-            let text = credentials
-                .iter()
-                .map(|c| c.document.as_str())
-                .collect::<String>();
-            let graph = sparq_core::Graph::load_str(&text, "ntriples").unwrap();
-            if id == "join-absence" {
-                assert!(sparq_engine::ask(&graph, query).unwrap());
-                assert_eq!(result["result"]["Ask"], true);
+        let text = credentials
+            .iter()
+            .map(|c| c.document.as_str())
+            .collect::<String>();
+        let graph = sparq_core::Graph::load_str(&text, "ntriples").unwrap();
+        let mut result = measure_selection(
+            &owner,
+            &approved,
+            &template,
+            &wallet,
+            &inputs,
+            Some(&graph),
+            reps,
+        );
+        if id == "payment-bag" || id == "group-count" {
+            let rows = result["result"]["results"]["bindings"].as_array().unwrap();
+            assert_eq!(rows.len(), if id == "payment-bag" { 3 } else { 4 });
+            if id == "group-count" {
+                assert!(rows.iter().all(|row| row["n"]["value"] == "16"));
             } else {
-                let expected = sparq_engine::query(&graph, query).unwrap();
-                let actual = &result["result"]["results"]["bindings"];
-                assert_eq!(expected.rows.len(), limit as usize);
-                assert_eq!(actual.as_array().unwrap().len(), limit as usize);
-                let mut values = actual
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|row| {
-                        expected
-                            .vars
-                            .iter()
-                            .map(|v| row[v.as_str()]["value"].as_str().unwrap().to_owned())
-                            .collect::<Vec<_>>()
-                    })
-                    .collect::<Vec<_>>();
-                let mut plain = expected
-                    .rows
-                    .into_iter()
-                    .map(|r| {
-                        r.into_iter()
-                            .map(|t| match t.unwrap() {
-                                oxrdf::Term::Literal(l) => l.value().to_string(),
-                                oxrdf::Term::NamedNode(n) => n.as_str().into(),
-                                _ => unreachable!(),
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .collect::<Vec<_>>();
-                values.sort();
-                plain.sort();
-                assert_eq!(values, plain);
-                if id == "payment-bag" {
-                    assert_eq!(values, [["1250.00"], ["1250.00"], ["1310.50"]]);
-                } else {
-                    assert!(values.iter().all(|r| r[1] == "16"));
-                }
+                assert_eq!(
+                    rows.iter()
+                        .map(|row| row["v"]["value"].as_str().unwrap())
+                        .collect::<Vec<_>>(),
+                    ["1250.00", "1250.00", "1310.50"]
+                );
             }
         }
         if checks.is_empty() {
@@ -244,7 +240,7 @@ _:s <https://www.w3.org/ns/credentials/status#statusPurpose> "revocation" .
             .collect::<Vec<_>>();
         let info = serde_json::json!({
             "set":"routing","method_name":"exact-g16","method":g16::METHOD,"suite":columns::SUITE,
-            "shape":g16::PROFILE,"query":id,"question":if checks.is_empty(){id}else{"age"},"variant":id,"query_text":query,
+            "shape":g16::PROFILE,"query":id,"question":if checks.is_empty(){id}else{"age"},"variant":id,"query_text":template.query,
             "credentials":count,"issuers":template.issuers.len(),"bounds":{"credentials":count,"quads_per_credential":64,"results":limit},
             "checks":checks,"fixture_graph_sha256":digests,"reps":reps,"unit":"milliseconds",
             "issuer":issuer,"setup_s":generation,"key_generation_s":generation,"key_check_cold_s":cold,
@@ -361,7 +357,16 @@ fn linkable_rows(
                 .push(g16::Imported::import_linkable(&c).unwrap());
             digests.push(format!("{:x}", Sha256::digest(&c.document)));
         }
-        let mut result = measure_selection(&owner, &approved, &template, &wallet, &inputs, reps);
+        let graph = sparq_core::Graph::load_str(&docs.concat(), "ntriples").unwrap();
+        let mut result = measure_selection(
+            &owner,
+            &approved,
+            &template,
+            &wallet,
+            &inputs,
+            Some(&graph),
+            reps,
+        );
         assert_eq!(&result["result"], expected);
         let info = serde_json::json!({
             "set":"routing","method_name":name,"method":template.method(),"suite":template.suite(),

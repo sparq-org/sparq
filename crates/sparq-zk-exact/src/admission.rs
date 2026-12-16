@@ -1,4 +1,4 @@
-use crate::plan::Program;
+use crate::plan::{Program, ResourceReport};
 use crate::{Digest, Error, Result};
 use oxrdf::NamedNode;
 use sha2::{Digest as _, Sha256};
@@ -102,7 +102,9 @@ fn validate_keys(keys: &[Issuer]) -> Result<()> {
         return Err(Error::Issuer);
     }
     for (i, k) in keys.iter().enumerate() {
-        if k.schema != columns::SCHEMA
+        if columns::capacity(k.schema).is_none()
+            || k.schema != keys[0].schema
+            || (k.schema != columns::SCHEMA && matches!(k.key, IssuerKey::Linkable(_)))
             || !match &k.key {
                 IssuerKey::Hidden(pk) => pk.is_prime_order(),
                 IssuerKey::Linkable(pk) => keys.len() == 1 && pk.valid(),
@@ -164,6 +166,8 @@ pub struct Request {
 pub(crate) struct Shape {
     pub program: Option<Arc<Program>>,
     pub slots: u8,
+    pub schema: u64,
+    pub subject: bool,
     pub linkable: bool,
     pub holder: bool,
     pub status: bool,
@@ -186,13 +190,24 @@ impl Shape {
 
     pub const BASE: Self = Self {
         slots: 1,
+        schema: columns::SCHEMA,
+        subject: false,
         linkable: false,
         program: None,
         holder: false,
         status: false,
     };
     pub fn check(self) -> Result<Self> {
-        if (1..=MAX_SLOTS as u8).contains(&self.slots) {
+        if (1..=MAX_SLOTS as u8).contains(&self.slots)
+            && columns::capacity(self.schema).is_some()
+            && !(self.schema != columns::SCHEMA && self.linkable)
+            && self
+                .program
+                .as_ref()
+                .is_none_or(|p| p.profile == self.schema)
+            && (!self.subject
+                || (self.program.is_none() && self.holder && self.status && self.slots == 1))
+        {
             Ok(self)
         } else {
             Err(Error::Capacity)
@@ -210,6 +225,7 @@ pub struct Plan {
 pub(crate) enum View {
     Default,
     Named,
+    Subject,
     Empty,
     ByIssuer(Option<String>),
     Issuers(Option<String>),
@@ -234,6 +250,29 @@ impl Plan {
     }
     /// Preview admission at the requested credential and result bounds.
     pub fn bounded(text: &str, slots: u8, max: u32) -> Result<Self> {
+        Self::with_schema(text, slots, max, columns::SCHEMA)
+    }
+    /// Preview the public bounds for a particular issuer profile.
+    pub fn with_schema(text: &str, slots: u8, max: u32, schema: u64) -> Result<Self> {
+        Self::compile(text, slots, max, schema, &mut ResourceReport::default())
+    }
+    /// Run the same public analysis as admission, retaining the first failure.
+    pub fn explain(text: &str, slots: u8, max: u32, schema: u64) -> ResourceReport {
+        let mut report = ResourceReport::default();
+        let result = Self::compile(text, slots, max, schema, &mut report);
+        report.finish(result)
+    }
+    fn compile(
+        text: &str,
+        slots: u8,
+        max: u32,
+        schema: u64,
+        report: &mut ResourceReport,
+    ) -> Result<Self> {
+        report.profile(schema, slots)?;
+        report.result_rows = 1;
+        report.encoded_bytes = 27;
+        report.check("credential slots", slots as usize, MAX_SLOTS)?;
         if !(1..=MAX_SLOTS as u8).contains(&slots) || max == 0 {
             return Err(Error::Capacity);
         }
@@ -241,7 +280,9 @@ impl Plan {
             return Ok(plan);
         }
         Ok(Self {
-            program: Some(Arc::new(Program::compile(text, slots, max)?)),
+            program: Some(Arc::new(Program::compile(
+                text, slots, max, schema, report,
+            )?)),
             cutoff: 10101,
             view: View::Default,
         })
@@ -263,6 +304,53 @@ impl Plan {
             G::Project { inner, .. } => inner.as_ref(),
             other => other,
         };
+        // Every issued credential contains a VC type, a licence type and
+        // an issuer triple. The merged default graph is therefore nonempty
+        // exactly when the issuer graph has a row. Repeated variables are
+        // equality tests and do not qualify for this reduction.
+        if let G::Bgp { patterns } = body {
+            if let [p] = patterns.as_slice() {
+                if let (T::Variable(s), N::Variable(pred), T::Variable(o)) =
+                    (&p.subject, &p.predicate, &p.object)
+                {
+                    if s != pred && s != o && pred != o {
+                        return Ok(Self {
+                            program: None,
+                            cutoff: 10101,
+                            view: View::Issuers(None),
+                        });
+                    }
+                }
+            }
+        }
+        // A union of directed property exclusions can also witness
+        // nonemptiness through any mandatory predicate left in the set.
+        // A fixed endpoint or repeated variable would add a join condition.
+        fn guaranteed(g: &G) -> bool {
+            use spargebra::algebra::PropertyPathExpression as Path;
+            fn mandatory(path: &Path) -> bool {
+                match path {
+                    Path::Alternative(l, r) => mandatory(l) && mandatory(r),
+                    Path::Reverse(inner) => mandatory(inner),
+                    Path::NegatedPropertySet(excluded) => [
+                        oxrdf::vocab::rdf::TYPE.as_str(),
+                        "https://www.w3.org/2018/credentials#issuer",
+                        "https://www.w3.org/2018/credentials#credentialSubject",
+                    ]
+                    .iter()
+                    .any(|name| !excluded.iter().any(|n| n.as_str() == *name)),
+                    _ => false,
+                }
+            }
+            matches!(g,G::Path{subject:T::Variable(s),path,object:T::Variable(o)} if s!=o && mandatory(path))
+        }
+        if guaranteed(body) {
+            return Ok(Self {
+                program: None,
+                cutoff: 10101,
+                view: View::Issuers(None),
+            });
+        }
         let mut filter = None;
         if let G::Filter { inner, expr } = body {
             filter = Some(expr);
@@ -329,6 +417,31 @@ impl Plan {
         let G::Bgp { patterns } = body else {
             return Err(Refuse);
         };
+        if graph.is_none() && join.is_none() && !empty {
+            if let [vc, subject, birth] = patterns.as_slice() {
+                if let (T::Variable(root), T::Variable(driver), T::Variable(dob), E::Literal(l)) =
+                    (&vc.subject, &subject.object, &birth.object, rhs.as_ref())
+                {
+                    if root != driver
+                        && driver != dob
+                        && root != dob
+                        && subject.subject == vc.subject
+                        && birth.subject == subject.object
+                        && matches!(lhs.as_ref(),E::Variable(v) if v==dob)
+                        && matches!(&vc.predicate, N::NamedNode(n) if *n == oxrdf::vocab::rdf::TYPE)
+                        && matches!(&vc.object,T::NamedNode(n) if n.as_str()=="https://www.w3.org/2018/credentials#VerifiableCredential")
+                        && matches!(&subject.predicate,N::NamedNode(n) if n.as_str()=="https://www.w3.org/2018/credentials#credentialSubject")
+                        && matches!(&birth.predicate,N::NamedNode(n) if n.as_str()==columns::DATE)
+                    {
+                        return Ok(Self {
+                            program: None,
+                            cutoff: columns::date_code(l).map_err(|_| Refuse)?,
+                            view: View::Subject,
+                        });
+                    }
+                }
+            }
+        }
         let [p] = patterns.as_slice() else {
             return Err(Refuse);
         };
@@ -397,6 +510,34 @@ fn issuer_pattern(
 }
 
 impl Request {
+    /// A single checked licence with one credential subject and one date on that subject.
+    /// The issuer attests this association. Key possession can be delegated.
+    pub fn subject_age(
+        mut self,
+        cutoff: &str,
+        validity_time: i64,
+        accepted: Vec<Digest>,
+    ) -> Result<Self> {
+        let literal = oxrdf::Literal::new_typed_literal(cutoff, oxrdf::vocab::xsd::DATE);
+        columns::date_code(&literal).map_err(|_| Error::InvalidRequest)?;
+        self.query=format!("PREFIX cred: <https://www.w3.org/2018/credentials#> PREFIX schema: <https://schema.org/> ASK {{ ?vc a cred:VerifiableCredential . ?vc cred:credentialSubject ?driver . ?driver schema:birthDate ?dob . FILTER(?dob <= {literal}) }}");
+        self.min_credentials = 1;
+        self.max_credentials = 1;
+        self.max_results = 1;
+        self.checks.validity_time = Some(validity_time);
+        self.checks.status = Some(StatusPolicy {
+            accepted,
+            allow_missing: false,
+        });
+        self.checks.holder_binding = Some(vec![]);
+        validate_keys(&self.issuers)?;
+        self.shape()?;
+        Ok(self)
+    }
+    pub(crate) fn schema(&self) -> u64 {
+        self.issuers.first().map_or(columns::SCHEMA, |i| i.schema)
+    }
+
     /// A single native issuer explicitly selects the revealed-signature method.
     pub fn link_key(&self) -> Option<&columns::link::Key> {
         match &self.issuers.first()?.key {
@@ -436,12 +577,23 @@ impl Request {
         Shape {
             program: plan.program.clone(),
             slots: self.max_credentials,
+            subject: matches!(plan.view, View::Subject),
+            schema: self.schema(),
             linkable: self.link_key().is_some(),
             holder: self.checks.holder_binding.is_some(),
             status: self.checks.status.is_some(),
         }
     }
+    /// Analyse the entire request, including the carried presentation budget.
+    pub fn explain(&self) -> ResourceReport {
+        let mut report = ResourceReport::default();
+        let result = self.validate(self.verification_key, &mut report);
+        report.finish(result)
+    }
     pub fn admit(&self, key: Digest) -> Result<Plan> {
+        self.validate(key, &mut ResourceReport::default())
+    }
+    fn validate(&self, key: Digest, report: &mut ResourceReport) -> Result<Plan> {
         if self.verification_key != key {
             return Err(Error::Key);
         }
@@ -486,9 +638,12 @@ impl Request {
         if let Some(k) = self.input_commitment {
             let _ = crate::witness::decode::<ark_ed_on_bn254::EdwardsAffine>(&k)?;
         }
-        self.plan()
+        self.analyse(report)
     }
     fn plan(&self) -> Result<Plan> {
+        self.analyse(&mut ResourceReport::default())
+    }
+    fn analyse(&self, report: &mut ResourceReport) -> Result<Plan> {
         // Signature testing identifies the key and the number of live slots.
         // Both must already be fixed by the request.
         if self
@@ -501,11 +656,41 @@ impl Request {
         {
             return Err(Error::InvalidRequest);
         }
-        let plan = Plan::bounded(&self.query, self.max_credentials, self.max_results)?;
+        let plan = Plan::compile(
+            &self.query,
+            self.max_credentials,
+            self.max_results,
+            self.schema(),
+            report,
+        )?;
+        if matches!(plan.view, View::Subject)
+            && (self.min_credentials != 1
+                || self.max_credentials != 1
+                || self.checks.validity_time.is_none()
+                || self.checks.status.as_ref().is_none_or(|s| s.allow_missing)
+                || self.checks.holder_binding.as_deref() != Some(&[]))
+        {
+            return Err(Error::UnsupportedChecks);
+        }
         if self.min_credentials == 0 && plan.program.as_ref().is_some_and(|p| p.requires_selection)
         {
             return Err(Error::InvalidRequest);
         }
+        let envelope = crate::service::envelope_bytes(self);
+        if let Some(p) = &plan.program {
+            if p.names.is_some() || p.construct() {
+                report.encoded_bytes += envelope - 27 + if p.construct() { 5 } else { 0 };
+            } else {
+                report.encoded_bytes = envelope;
+            }
+        } else {
+            report.encoded_bytes = envelope;
+        }
+        report.check(
+            "presentation bytes",
+            report.encoded_bytes,
+            (self.max_bytes as usize).min(crate::service::MAX_PRESENTATION),
+        )?;
         Ok(plan)
     }
 }

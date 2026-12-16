@@ -8,6 +8,7 @@ use sparq_canon::{canonicalize_nquads_bounded, CanonicalizationLimits};
 use sparq_zk::{poseidon2::hash, sig};
 
 mod checks;
+pub mod directory;
 pub mod link;
 pub mod table;
 pub use checks::{
@@ -15,19 +16,37 @@ pub use checks::{
     STATUS_DOMAIN,
 };
 
-pub const SUITE: &str = "schnorr-poseidon2-columns-v2";
+pub const SUITE: &str = "schnorr-poseidon2-columns-v3";
 /// Fixed schema for the complete licence projection, separate from the suite.
-pub const SCHEMA: u64 = u64::from_be_bytes(*b"LICENCE2");
+pub const SCHEMA: u64 = u64::from_be_bytes(*b"LICENCE3");
 pub const LICENCE: &str = "https://licensing.example/vocab#DrivingLicence";
 pub const DATE: &str = "https://schema.org/birthDate";
 pub const CAPACITY: usize = 64;
-pub const MESSAGE: u64 = u64::from_be_bytes(*b"EXACTMS4");
+/// Larger issuer-enforced profile, selected independently of the wallet.
+pub const WIDE_SCHEMA: u64 = u64::from_be_bytes(*b"LICWIDE3");
+/// Wide credentials with two ground payment observations per indexed
+/// account, amount, p and q predicate. Quantities have fixed-point
+/// values and signed dictionary order keys.
+pub const NUMERIC_SCHEMA: u64 = u64::from_be_bytes(*b"NUMERIC4");
+/// Wide profile with bounded subject groups and residual predicate groups.
+pub const INDEXED_SCHEMA: u64 = u64::from_be_bytes(*b"INDEXED3");
+pub const WIDE_CAPACITY: usize = 256;
+pub const WIDE_TEXT_BYTES: usize = 128;
+pub const WIDE_IRI_BYTES: usize = 256;
+pub const MESSAGE: u64 = u64::from_be_bytes(*b"EXACTMS5");
 pub const COLUMN: u64 = u64::from_be_bytes(*b"EXACTBD1");
+pub fn capacity(schema: u64) -> Option<usize> {
+    match schema {
+        SCHEMA => Some(CAPACITY),
+        WIDE_SCHEMA | NUMERIC_SCHEMA | INDEXED_SCHEMA => Some(WIDE_CAPACITY),
+        _ => None,
+    }
+}
 const INVALID: Error = Error("outside column credential profile");
 const LIMITS: CanonicalizationLimits = CanonicalizationLimits {
-    max_quads: CAPACITY,
-    max_input_bytes: 65536,
-    max_output_bytes: 65536,
+    max_quads: WIDE_CAPACITY,
+    max_input_bytes: 524288,
+    max_output_bytes: 524288,
     max_hndq_calls: 4000,
     max_permutation_steps: 20000,
 };
@@ -59,7 +78,9 @@ pub struct Opening {
     pub times: [Option<i64>; 4],
     pub holder: Option<sig::PublicKey>,
     pub entries: Vec<Entry>,
-    pub dates: [u32; CAPACITY],
+    pub dates: [u32; WIDE_CAPACITY],
+    /// Unique date on the sole credential subject, zero if either is ambiguous or absent.
+    pub subject_date: u32,
 }
 
 pub fn limbs(bytes: &[u8; 32]) -> [Fr; 2] {
@@ -116,7 +137,8 @@ pub fn date_code(l: &Literal) -> Result<u32, Error> {
         .fold(0, |v, c| v * 10 + u32::from(c - b'0')))
 }
 
-fn project(document: &str, times: ProofTimes, suite: &str) -> Result<Opening, Error> {
+fn project(document: &str, times: ProofTimes, suite: &str, schema: u64) -> Result<Opening, Error> {
+    let cap = capacity(schema).ok_or(INVALID)?;
     let rows = oxttl::NQuadsParser::new()
         .for_slice(document.as_bytes())
         .collect::<Result<Vec<_>, _>>()
@@ -129,12 +151,12 @@ fn project(document: &str, times: ProofTimes, suite: &str) -> Result<Opening, Er
             && q.predicate.as_str() == "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
             && matches!(&q.object,Term::NamedNode(n) if n.as_str()==LICENCE)
     });
-    if !licence || roots.next().is_some() || rows.len() > CAPACITY {
+    if !licence || roots.next().is_some() || rows.len() > cap {
         return Err(INVALID);
     }
     let mut issuer = None;
     let mut subject = false;
-    let mut dates = [0; CAPACITY];
+    let mut dates = [0; WIDE_CAPACITY];
     let mut residual = Sha256::new_with_prefix(b"EXACTRS1");
     let mut dictionary = std::collections::BTreeSet::new();
     for (i, q) in rows.iter().enumerate() {
@@ -180,6 +202,23 @@ fn project(document: &str, times: ProofTimes, suite: &str) -> Result<Opening, Er
     if !subject {
         return Err(INVALID);
     }
+    // This is a separate issuer assertion. The general date column
+    // continues to include unrelated people in the same document.
+    let mut subjects = rows.iter().filter(|q| {
+        &q.subject == root
+            && q.predicate.as_str() == "https://www.w3.org/2018/credentials#credentialSubject"
+    });
+    let driver = &subjects.next().ok_or(INVALID)?.object;
+    let mut births = rows
+        .iter()
+        .zip(dates)
+        .filter_map(|(q, d)| (d != 0 && Term::from(q.subject.clone()) == *driver).then_some(d));
+    let first = births.next().unwrap_or_default();
+    let subject_date = if subjects.next().is_none() && births.next().is_none() {
+        first
+    } else {
+        0
+    };
     let mut h = Sha256::new_with_prefix(if suite == SUITE {
         b"EXACTHD1"
     } else {
@@ -195,16 +234,17 @@ fn project(document: &str, times: ProofTimes, suite: &str) -> Result<Opening, Er
         frame(&mut h, term.as_bytes())
     }
     let mut opening = Opening {
-        table: table::Table::new(&rows)?,
+        table: table::Table::new(&rows, schema)?,
         graph_digest: limbs(&Sha256::digest(document).into()),
         times: [None; 4],
         holder: None,
         entries: vec![],
-        schema: SCHEMA,
+        schema,
         issuer: issuer.ok_or(INVALID)?,
         count: rows.len(),
         header: limbs(&h.finalize().into()),
         dates,
+        subject_date,
     };
     checks::project(&rows, root, times, &mut opening)?;
     Ok(opening)
@@ -214,7 +254,7 @@ impl Opening {
     /// The opaque signed digest when the plan reads RDF pages.
     pub fn date_digest(&self) -> Fr {
         let mut column = vec![Fr::from(COLUMN)];
-        for block in self.dates.chunks(7) {
+        for block in self.dates[..capacity(self.schema).unwrap_or(0)].chunks(7) {
             column.push((0..7).fold(Fr::from(0), |v, i| {
                 v * Fr::from(1u64 << 32) + Fr::from(block.get(i).copied().unwrap_or(0))
             }));
@@ -237,7 +277,7 @@ impl Opening {
         let [type_hi, type_lo] = schema_digest(LICENCE);
         let [x, y] = self.holder.map_or([Fr::from(0); 2], |k| [k.0.x, k.0.y]);
         let [from, until, created, expires] = self.times.map(time_code);
-        Ok(hash(&[
+        let mut message = vec![
             Fr::from(domain),
             Fr::from(self.schema),
             type_hi,
@@ -261,12 +301,10 @@ impl Opening {
             x,
             y,
             entries_digest(&self.entries),
-            self.table.roots[0],
-            self.table.roots[1],
-            self.table.roots[2],
-            self.table.roots[3],
-            self.table.roots[4],
-        ]))
+            Fr::from(self.subject_date),
+        ];
+        message.extend(self.table.signed_roots(self.schema));
+        Ok(hash(&message))
     }
 }
 
@@ -287,14 +325,27 @@ pub fn issue_with_times(
     salt: [u8; 32],
     times: ProofTimes,
 ) -> Result<Credential, Error> {
+    issue_for(SCHEMA, input, method, key, salt, times)
+}
+
+/// Select the issuer profile explicitly. Neither issuance nor opening
+/// infers a larger profile by inspecting document size.
+pub fn issue_for(
+    schema: u64,
+    input: &str,
+    method: &str,
+    key: &sig::SecretKey,
+    salt: [u8; 32],
+    times: ProofTimes,
+) -> Result<Credential, Error> {
     let document = canonicalize_nquads_bounded(input, &LIMITS).map_err(|_| INVALID)?;
     let pk = key.public_key();
     if !pk.is_prime_order() {
         return Err(INVALID);
     }
-    let message = project(&document, times, SUITE)?.message(method, pk, &salt)?;
+    let message = project(&document, times, SUITE, schema)?.message(method, pk, &salt)?;
     Ok(Credential {
-        schema: SCHEMA,
+        schema,
         document,
         method: method.into(),
         key: pk,
@@ -305,13 +356,13 @@ pub fn issue_with_times(
 }
 
 pub fn open(c: &Credential) -> Result<Opening, Error> {
-    if c.schema != SCHEMA
+    if capacity(c.schema).is_none()
         || !c.key.is_prime_order()
         || canonicalize_nquads_bounded(&c.document, &LIMITS).map_err(|_| INVALID)? != c.document
     {
         return Err(INVALID);
     }
-    let o = project(&c.document, c.times, SUITE)?;
+    let o = project(&c.document, c.times, SUITE, c.schema)?;
     let m = o.message(&c.method, c.key, &c.salt)?;
     if !sig::columns::verify(&c.key, &m, &c.signature) {
         return Err(INVALID);

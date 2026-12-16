@@ -125,7 +125,7 @@ fn public_domains_and_lazy_branches() {
         }
     }
     for q in [
-        "ASK { ?s :amount ?v BIND(?v * 10000 AS ?z) FILTER(false) }",
+        "ASK { ?s :amount ?v BIND(?v * 10000000000 AS ?z) FILTER(false) }",
         "ASK { ?s :amount ?v FILTER(?v * 0.0000000001 > 0) }",
         "ASK { ?s :amount ?v FILTER(?v / 0.000000000000000001 > 0) }",
         "ASK { ?s :amount ?v FILTER(?v IN (1,?v * ?v)) }",
@@ -179,6 +179,32 @@ fn canonical_choices_ignore_input_permutations() {
         constrained(&r, &p);
     }
 }
+#[test]
+fn unsorted_concat_uses_canonical_argument_order() {
+    let r = req(
+        "SELECT (GROUP_CONCAT(?x;SEPARATOR=',') AS ?s) { VALUES ?x { 'c' 'a' 'b' 'a' } }",
+        1,
+    );
+    let doc = payments(1, 7);
+    let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
+    let p = evaluate(&r, &[&Imported::import(&doc).unwrap()]);
+    let plain = sparq_engine::query(&graph, &r.query).unwrap();
+    let result = p.statement.release.select.as_ref().unwrap();
+    let row = |s: &str| {
+        vec![vec![Some(Term::Literal(
+            oxrdf::Literal::new_simple_literal(s),
+        ))]]
+    };
+    assert_eq!(plain.rows, row("c,a,b,a"));
+    assert_eq!(result.rows, row("a,a,b,c"));
+    let sorted = req(
+        "SELECT (GROUP_CONCAT(?x;SEPARATOR=',') AS ?s) { VALUES ?x { 'a' 'a' 'b' 'c' } }",
+        1,
+    );
+    compare(&sorted, &graph, &p);
+    constrained(&r, &p);
+}
+
 #[test]
 fn correlated_nullable_endpoints_are_publicly_refused() {
     let doc = payments(1, 7);
@@ -277,5 +303,612 @@ fn changing_hidden_subjects_preserves_canonical_choices() {
         release.positions = b.statement.release.positions.clone();
         changed.statement.release = release;
         assert!(!valid(&t, changed), "{query}");
+    }
+}
+
+#[test]
+fn captured_endpoints_and_minus() {
+    let doc = signed(
+        "<urn:s1> <urn:payments:next> <urn:s2> .\n<urn:s1> <urn:payments:account> <urn:s2> .\n",
+    );
+    let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
+    for (q, expected) in [
+        ("SELECT ?x { VALUES ?x { <urn:nowhere> } FILTER EXISTS { ?x :next* ?y } }", false),
+        ("SELECT ?x { VALUES ?x { <urn:nowhere> } FILTER NOT EXISTS { ?x :next? ?y } }", true),
+        ("ASK { VALUES ?x { <urn:nowhere> } FILTER EXISTS { ?y :next* ?x } }", false),
+        ("ASK { VALUES ?x { 1 } FILTER EXISTS { VALUES ?x { 1 } MINUS { VALUES ?x { 1 } } } }", false),
+        ("ASK { VALUES ?x { 1 } FILTER NOT EXISTS { VALUES ?x { 1 } MINUS { VALUES ?x { 1 } } } }", true),
+    ] {
+        let r=req(q,1);
+        let actual=if q.starts_with("ASK"){sparq_engine::ask(&graph,&r.query).unwrap()}
+            else{!sparq_engine::query(&graph,&r.query).unwrap().rows.is_empty()};
+        assert_eq!(actual,expected);
+        assert!(matches!(r.admit(r.verification_key),Err(Error::UnsupportedQuery)), "{q}");
+    }
+    for q in [
+        "ASK { VALUES ?x { 1 } FILTER EXISTS { VALUES ?x { 1 } MINUS { VALUES ?y { 1 } } } }",
+        "ASK { VALUES ?x { <urn:s1> } FILTER EXISTS { ?x :account+ ?y } }",
+        "ASK { FILTER EXISTS { <urn:absent> :account* ?y } }",
+    ] {
+        let r = req(q, 1);
+        let p = check_result(&r, &doc);
+        assert!(p.statement.answer);
+        constrained(&r, &p);
+    }
+}
+
+#[test]
+fn fractional_instants_retain_lexical_identity() {
+    let mut facts = String::new();
+    for (i, t) in [
+        "00.001Z",
+        "00.1+14:00",
+        "00.100+14:00",
+        "00.000Z",
+        "00.999-14:00",
+        "00.001",
+        "00Z",
+    ]
+    .iter()
+    .enumerate()
+    {
+        facts += &format!(
+            "<urn:{i}> <urn:payments:category> \"2026-01-01T00:00:{t}\"^^<{XSD}dateTime> .\n"
+        );
+    }
+    let doc = signed(&facts);
+    for q in [
+        "SELECT DISTINCT ?d (SECONDS(?d) AS ?s) (TZ(?d) AS ?z) { ?p :category ?d }",
+        "SELECT ?p { ?p :category ?d FILTER(?d < '2026-01-01T14:00:00.002Z'^^<http://www.w3.org/2001/XMLSchema#dateTime>) }",
+    ] {
+        let r=req(q,1);
+        let p=check_result(&r,&doc);
+        constrained(&r,&p);
+    }
+    let time = doc.document.replace("00:00:00Z", "00:00:00.001Z");
+    let c = columns::issue(
+        &time,
+        &issuer(1).method,
+        &keypair_from_seed(&[1; 32]),
+        [2; 32],
+    )
+    .unwrap();
+    assert_eq!(columns::open(&c).unwrap().times[0], Some(1767225600001));
+}
+
+#[test]
+fn issuance_requires_encodable_terms() {
+    let native = columns::link::SigningKey::ed25519([8; 32]);
+    for dt in [
+        "urn:unregistered",
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#XMLLiteral",
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON",
+        "https://w3id.org/security#multibase",
+    ] {
+        let doc = licence(1, &[], false).document + &format!("<urn:s> <urn:p> \"123\"^^<{dt}> .\n");
+        assert!(columns::issue(
+            &doc,
+            &issuer(1).method,
+            &keypair_from_seed(&[1; 32]),
+            [1; 32]
+        )
+        .is_err());
+        assert!(columns::link::issue(
+            &doc,
+            &issuer(1).method,
+            &native,
+            [1; 32],
+            Default::default()
+        )
+        .is_err());
+    }
+    for q in [
+        "ASK { ?s ?p ?o FILTER (?o = <urn:driver>) }",
+        "ASK { ?s ?p ?o FILTER (isNumeric(?o)) }",
+    ] {
+        for extra in [String::new(), checks::binding(9)] {
+            let doc = signed(&extra);
+            let mut r = req(q, 1);
+            let p = check_result(&r, &doc);
+            constrained(&r, &p);
+            let c = columns::link::issue(
+                &doc.document,
+                &issuer(1).method,
+                &native,
+                [1; 32],
+                Default::default(),
+            )
+            .unwrap();
+            r.issuers.truncate(1);
+            r.issuers[0].key = IssuerKey::Linkable(native.public_key());
+            let alt = evaluate(&r, &[&Imported::import_linkable(&c).unwrap()]);
+            assert_eq!(p.statement.answer, alt.statement.answer);
+            constrained(&r, &alt);
+        }
+    }
+}
+
+#[test]
+fn language_emptiness_and_datatype_are_independent() {
+    let native = columns::link::SigningKey::ed25519([9; 32]);
+    for n in [1, 2] {
+        let doc = signed(&format!(
+            r#"<urn:k> <urn:payments:amount> "{n}"^^<{XSD}integer> .
+<urn:k> <urn:p> ""@en-us-x-abcdef .
+"#
+        ));
+        let other = columns::link::issue(
+            &doc.document,
+            &issuer(1).method,
+            &native,
+            [5; 32],
+            Default::default(),
+        )
+        .unwrap();
+        for q in [
+            r#"ASK { ?s :amount ?v BIND(DATATYPE(IF(?v = 1, ""@en-us-x-abcdef, "x"@en)) AS ?t) FILTER(BOUND(?t)) }"#,
+            "ASK { ?s <urn:p> ?x FILTER(!?x) }",
+            r#"ASK { ?s <urn:p> ?x FILTER(?x != "a") }"#,
+        ] {
+            let mut r = req(q, 1);
+            let p = check_result(&r, &doc);
+            assert!(p.statement.answer);
+            constrained(&r, &p);
+            r.issuers.truncate(1);
+            r.issuers[0].key = IssuerKey::Linkable(native.public_key());
+            let alt = evaluate(&r, &[&Imported::import_linkable(&other).unwrap()]);
+            assert!(alt.statement.answer);
+            constrained(&r, &alt);
+        }
+    }
+}
+#[test]
+fn projected_order_and_rebinding() {
+    let docs = [[3, 2, 1], [1, 2, 3]].map(|nums| {
+        signed(
+            &['a', 'b', 'c']
+                .iter()
+                .zip(nums)
+                .map(|(s, x)| {
+                    format!("<urn:{s}> <urn:payments:amount> \"{x}\"^^<{XSD}integer> .\n")
+                })
+                .collect::<String>(),
+        )
+    });
+    for (q,same) in [
+        ("SELECT DISTINCT ?x ?k { { SELECT ?x { ?s :amount ?k BIND(IF(?k=2,2,1) AS ?x) } ORDER BY ?k } BIND(0 AS ?k) } LIMIT 1",true),
+        ("SELECT DISTINCT ?x { { SELECT ?x { ?s :amount ?k BIND(IF(?k=2,2,1) AS ?x) } ORDER BY ?k } } LIMIT 1",true),
+        ("SELECT ?s { { SELECT ?s { ?s :amount ?k } ORDER BY ?k } }",true),
+        ("SELECT ?s { { SELECT ?s { ?s :amount ?k } ORDER BY ?k } } LIMIT 1",false),
+    ]{
+        let r=req(q,1);
+        let [a,b]=docs.each_ref().map(|doc|{
+            let p=check_result(&r,doc);
+            constrained(&r,&p);
+            p.statement.release.words
+        });
+        assert_eq!(a==b,same,"{q}");
+    }
+    let r = req(r#"SELECT ?x { VALUES ?x { <urn:a> "z" } } ORDER BY (1)"#, 1);
+    let p = check_result(&r, &docs[0]);
+    assert_eq!(
+        p.statement.release.select.as_ref().unwrap().json()["results"]["bindings"][0]["x"]["value"],
+        "urn:a"
+    );
+    constrained(&r, &p);
+}
+
+#[test]
+fn written_decimal_scale() {
+    for n in ["1", "1.", "1.0"] {
+        let doc = signed(&format!(
+            "<urn:s1> <urn:payments:amount> \"{n}\"^^<{XSD}decimal> .\n"
+        ));
+        for q in [
+            "SELECT (+?v AS ?a) (ABS(?v) AS ?b) (?v + 1 AS ?c) { ?s :amount ?v }",
+            "SELECT (SUM(?v) AS ?s) { ?s :amount ?v }",
+            "ASK { <urn:s1> :amount ?v FILTER(sameTerm(?v + 1, '2'^^<http://www.w3.org/2001/XMLSchema#decimal>)) }",
+        ] {
+            let r=req(q,1);
+            let p=check_result(&r,&doc);
+            constrained(&r,&p);
+        }
+    }
+}
+
+#[test]
+fn equal_shapes_have_identical_local_matrices() {
+    for profile in [columns::SCHEMA, columns::WIDE_SCHEMA] {
+        let shape = |n: i64| {
+            let mut r = req(&format!("SELECT ?v {{?s :amount ?v FILTER(?v > {n})}}"), 1);
+            for i in &mut r.issuers {
+                i.schema = profile;
+            }
+            r.shape().unwrap()
+        };
+        let reference = shape(0);
+        let digest = local(reference.clone()).digest();
+        for n in [-12345, -1, 1, 99, 4000] {
+            let other = shape(n);
+            assert!(reference == other);
+            assert_eq!(digest, local(other).digest());
+        }
+    }
+}
+
+#[test]
+fn admission_precedes_selection() {
+    let mut r = req("SELECT ?v { ?s :amount ?v }", 1);
+    r.max_results = 1;
+    assert_eq!(
+        r.explain().first_failure.as_deref(),
+        Some("result rows 8 > 1")
+    );
+    assert!(matches!(r.admit(r.verification_key), Err(Error::Capacity)));
+    r.max_results = 8;
+    let report = r.explain();
+    assert!(report.first_failure.is_none());
+    assert_eq!(report.steps.last().unwrap().live_rows, 8);
+    r.max_bytes = report.encoded_bytes as u32;
+    assert!(r.admit(r.verification_key).is_ok());
+    r.max_bytes -= 1;
+    assert!(matches!(r.admit(r.verification_key), Err(Error::Capacity)));
+    assert!(r
+        .explain()
+        .first_failure
+        .unwrap()
+        .starts_with("presentation bytes"));
+    for q in [
+        "SELECT ?d { ?s <https://schema.org/birthDate> ?d } ORDER BY ?d",
+        "SELECT (GROUP_CONCAT(?n) AS ?v) { { SELECT ?n { ?s <https://schema.org/name> ?n } LIMIT 1 } }",
+    ]{
+        let r=req(q,1);
+        assert!(r.admit(r.verification_key).is_ok(),"{q} {:?}",r.explain());
+    }
+    let r = req("SELECT ?x { ?s :account ?x }", 1);
+    let mut words = Vec::new();
+    for suffix in ['a', 'b'] {
+        let doc = signed(
+            &(0..8)
+                .map(|i| format!("<urn:{i}> <urn:payments:account> _:{suffix}{i} .\n"))
+                .collect::<String>(),
+        );
+        let p = evaluate(&r, &[&Imported::import(&doc).unwrap()]);
+        assert_eq!(p.statement.release.select.as_ref().unwrap().rows.len(), 8);
+        constrained(&r, &p);
+        words.push(p.statement.release.words);
+    }
+    assert_eq!(words[0], words[1]);
+}
+
+#[test]
+fn closed_expressions_and_public_profile() {
+    let mut r = req("", 4);
+    for k in &mut r.issuers {
+        k.schema = columns::WIDE_SCHEMA;
+    }
+    let mut facts = licence(1, &[], false).document;
+    let name = "ß".repeat(64);
+    facts = facts.replace("Alex Example", &name);
+    for i in 0..15 {
+        facts += &format!("<urn:{i}> <https://schema.org/name> \"{name}\" .\n");
+    }
+    let iri = "urn:".to_string() + &"a".repeat(252);
+    facts += &format!("<{iri}> <urn:test> \"{}\"^^<{XSD}integer> .\n", i64::MIN);
+    for i in facts.lines().count()..256 {
+        facts += &format!("<urn:{i}> <urn:test> <urn:a> .\n");
+    }
+    let issue = |s: &str| {
+        columns::issue_for(
+            columns::WIDE_SCHEMA,
+            s,
+            &issuer(1).method,
+            &keypair_from_seed(&[1; 32]),
+            [2; 32],
+            Default::default(),
+        )
+    };
+    let doc = issue(&facts).unwrap();
+    assert!(issue(&(facts.clone() + "<urn:s> <urn:p> <urn:a> .\n")).is_err());
+    assert!(issue(&facts.replace(&name, &format!("{name}a"))).is_err());
+    assert!(issue(&facts.replace(&iri, &format!("{iri}a"))).is_err());
+    r.max_results = 64;
+    r.query = "SELECT ?n { ?s <https://schema.org/name> ?n }".into();
+    let report = r.explain();
+    assert_eq!(
+        (
+            report.triples_per_slot,
+            report.result_rows,
+            report.iri_bytes,
+            report.lexical_bytes
+        ),
+        (256, 64, 256, 128)
+    );
+    assert!(report.first_failure.is_none());
+    let p = check_result(&r, &doc);
+    assert_eq!(p.statement.release.select.unwrap().rows.len(), 16);
+    for q in [
+        "SELECT (UCASE(?s) AS ?r) (STRLEN(?s) AS ?n) { VALUES ?s {'straße Σ'} }",
+        "SELECT (REPLACE(?s,'(ab)+','q','i') AS ?r) { VALUES ?s {'ABab!'} }",
+        "SELECT (1.5e2 * 1.5e1 AS ?v) (1 / 0 AS ?u) {}",
+        "BASE <https://example.org/> SELECT (IRI('path') AS ?i) {}",
+    ] {
+        r.query = q.into();
+        assert!(r.explain().public_projection);
+        let p = check_result(&r, &doc);
+        constrained(&r, &p);
+    }
+    for q in [
+        "SELECT (RAND() AS ?r) {}",
+        "SELECT (NOW() AS ?r) {}",
+        "SELECT (IF(true,'a',STRUUID()) AS ?r) {}",
+        "SELECT (UCASE(?s) AS ?r) { ?x <urn:p> ?s }",
+        "SELECT ?s { SERVICE <urn:x> { ?s <urn:p> ?o } }",
+    ] {
+        r.query = q.into();
+        assert!(!r.explain().public_projection);
+    }
+}
+
+#[test]
+fn existential_join_tree_preserves_connectivity() {
+    let rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+    let extra = format!(
+        r#"<urn:x> <urn:payments:p> _:first .
+_:first <{rdf}first> "1"^^<{XSD}integer> .
+_:first <{rdf}rest> _:second .
+_:second <{rdf}first> "2"^^<{XSD}integer> .
+_:second <{rdf}rest> <{rdf}nil> .
+<urn:s> <urn:payments:account> <urn:x> .
+<urn:s> <urn:payments:amount> "2"^^<{XSD}integer> .
+"#
+    );
+    for (q, change) in [
+        (
+            "ASK { ?x :p (1 2) }",
+            extra.replace(
+                "_:first <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> _:second",
+                "_:first <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> _:wrong",
+            ),
+        ),
+        (
+            "ASK { ?x :account ?y, ?z ; :amount ?v }",
+            extra.replace(
+                "<urn:s> <urn:payments:amount>",
+                "<urn:y> <urn:payments:amount>",
+            ),
+        ),
+    ] {
+        let mut r = req(q, 1);
+        for k in &mut r.issuers {
+            k.schema = columns::WIDE_SCHEMA;
+        }
+        assert!(r.explain().steps.iter().any(|v| v.operator == "semijoin"));
+        let mut lens = Vec::new();
+        for (facts, answer) in [(&extra, true), (&change, false)] {
+            let doc = columns::issue_for(
+                columns::WIDE_SCHEMA,
+                &(licence(1, &[], false).document + facts),
+                &issuer(1).method,
+                &keypair_from_seed(&[1; 32]),
+                [7; 32],
+                Default::default(),
+            )
+            .unwrap();
+            let p = check_result(&r, &doc);
+            assert_eq!(p.statement.answer, answer);
+            lens.push(
+                p.clone()
+                    .assign(local(r.shape().unwrap()).variables)
+                    .unwrap()
+                    .len(),
+            );
+            constrained(&r, &p);
+        }
+        assert_eq!(lens[0], lens[1]);
+    }
+}
+
+#[test]
+fn mandatory_facts_only_witness_unrestricted_endpoints() {
+    let doc = signed("");
+    for q in [
+        "ASK { ?x ?p ?y }",
+        "ASK { ?x !(:account|^:amount) ?y }",
+        "ASK { ?x !:account ?x }",
+        "ASK { <urn:absent> !:account ?y }",
+    ] {
+        let r = req(q, 1);
+        let p = check_result(&r, &doc);
+        assert_eq!(
+            p.statement.answer,
+            q.starts_with("ASK { ?x ") && !q.ends_with("?x }")
+        );
+        constrained(&r, &p);
+    }
+}
+
+#[test]
+fn released_order_is_checked_from_the_complete_bag() {
+    let mut facts = licence(1, &[], false).document;
+    for (i, obj) in [
+        format!("\"2\"^^<{XSD}integer>"),
+        format!("\"10\"^^<{XSD}integer>"),
+        "\"aa string longer than twelve\"".into(),
+        "\"λ\"@el".into(),
+        format!("<urn:{}>", "b".repeat(240)),
+    ]
+    .iter()
+    .enumerate()
+    {
+        facts += &format!("<urn:{i}> <urn:payments:amount> {obj} .\n");
+    }
+    let doc = columns::issue_for(
+        columns::WIDE_SCHEMA,
+        &facts,
+        &issuer(1).method,
+        &keypair_from_seed(&[1; 32]),
+        [7; 32],
+        Default::default(),
+    )
+    .unwrap();
+    for dir in ["ASC", "DESC"] {
+        let mut r = req(
+            &format!("SELECT ?v {{ ?s :amount ?v }} ORDER BY {dir}(?v)"),
+            1,
+        );
+        for k in &mut r.issuers {
+            k.schema = columns::WIDE_SCHEMA;
+        }
+        let p = check_result(&r, &doc);
+        let mut answer = p.statement.release.select.clone().unwrap();
+        let graph = sparq_core::Graph::load_str(&facts, "ntriples").unwrap();
+        assert_eq!(
+            answer.rows,
+            sparq_engine::query(&graph, &r.query).unwrap().rows
+        );
+        answer.rows.swap(0, 1);
+        assert!(r
+            .shape()
+            .unwrap()
+            .program
+            .unwrap()
+            .release(Some(answer))
+            .is_err());
+        constrained(&r, &p);
+    }
+}
+
+#[test]
+fn numeric_schema_is_signed_and_bounded() {
+    let issue = |facts: &str| {
+        columns::issue_for(
+            columns::NUMERIC_SCHEMA,
+            &(licence(1, &[], false).document + facts),
+            &issuer(1).method,
+            &keypair_from_seed(&[1; 32]),
+            [4; 32],
+            Default::default(),
+        )
+    };
+    let observations = format!(
+        r#"<urn:s> <urn:payments:p> "2"^^<{XSD}integer> .
+<urn:s> <urn:payments:p> "1"^^<{XSD}integer> .
+<urn:s> <urn:payments:q> "3"^^<{XSD}integer> .
+<urn:s> <urn:payments:q> "4"^^<{XSD}integer> .
+"#
+    );
+    let doc = issue(&observations).unwrap();
+    assert!(issue(
+        &(observations + &format!("<urn:t> <urn:payments:p> \"5\"^^<{XSD}integer> .\n"))
+    )
+    .is_err());
+    for extra in [
+        "<urn:s> <urn:payments:p> \"2\" .\n",
+        "_:s <urn:payments:account> <urn:v> .\n",
+        "<urn:s> <urn:payments:account> _:v .\n",
+        "<urn:s> <urn:payments:amount> \"text\" .\n",
+    ] {
+        assert!(issue(extra).is_err());
+    }
+    let mut changed = doc.clone();
+    changed.schema = columns::WIDE_SCHEMA;
+    assert!(columns::open(&changed).is_err());
+    for q in [
+        "SELECT ?s ?v {?s :p ?x OPTIONAL {?s :q ?v FILTER (?v>2)}}",
+        "SELECT ?s {?s :p ?x} ORDER BY ?x",
+        "SELECT ?x {?s :p ?x} ORDER BY ?x LIMIT 1 OFFSET 1",
+    ] {
+        let mut r = req(q, 1);
+        for k in &mut r.issuers {
+            k.schema = columns::NUMERIC_SCHEMA;
+        }
+        let p = check_result(&r, &doc);
+        constrained(&r, &p);
+        let mut wrong = p.clone();
+        wrong.slots[0].schema = columns::WIDE_SCHEMA;
+        assert!(!valid(&local(r.shape().unwrap()), wrong));
+        r.max_results = 64;
+        r.max_credentials = 4;
+        assert!(r.explain().first_failure.is_none());
+        if q.contains("OPTIONAL") {
+            assert_eq!(r.explain().result_rows, 64);
+            r.max_results = 63;
+            assert!(matches!(r.admit(r.verification_key), Err(Error::Capacity)));
+        }
+    }
+}
+
+#[test]
+fn ordered_subject_suffix_is_authenticated() {
+    let stem = format!("urn:{}", "a".repeat(251));
+    for (a, b) in [(1, 2), (2, 1)] {
+        let extra=format!("<{stem}0> <urn:payments:amount> \"{a}\"^^<{XSD}integer> .\n<{stem}1> <urn:payments:amount> \"{b}\"^^<{XSD}integer> .\n");
+        let doc = columns::issue_for(
+            columns::NUMERIC_SCHEMA,
+            &(licence(1, &[], false).document + &extra),
+            &issuer(1).method,
+            &keypair_from_seed(&[1; 32]),
+            [4; 32],
+            Default::default(),
+        )
+        .unwrap();
+        let mut r = req("SELECT DISTINCT ?v { ?s :amount ?v } ORDER BY ?s", 1);
+        for k in &mut r.issuers {
+            k.schema = columns::NUMERIC_SCHEMA;
+        }
+        let p = check_result(&r, &doc);
+        let rows = &p.statement.release.select.as_ref().unwrap().rows;
+        assert_eq!(rows[0][0], Some(oxrdf::Literal::from(a).into()));
+        constrained(&r, &p);
+        let mut bad = p.clone();
+        bad.slots[0].table.subject_keys[2].swap(0, 1);
+        assert!(!valid(&local(r.shape().unwrap()), bad));
+    }
+}
+
+#[test]
+fn directory_lookup_covers_absent_and_present_groups() {
+    let issue = |facts: &str| {
+        columns::issue_for(
+            columns::INDEXED_SCHEMA,
+            &(licence(1, &[], false).document + facts),
+            &issuer(1).method,
+            &keypair_from_seed(&[1; 32]),
+            [3; 32],
+            Default::default(),
+        )
+    };
+    let mut facts = String::new();
+    let mut docs = vec![issue("").unwrap()];
+    for i in 0..8 {
+        facts += &format!("<urn:s> <urn:extra> <urn:value{i}> .\n");
+    }
+    docs.push(issue(&facts).unwrap());
+    assert!(issue(&(facts.clone() + "<urn:s> <urn:new> <urn:o> .\n")).is_err());
+    assert!(issue(&(facts + "<urn:t> <urn:extra> <urn:o> .\n")).is_err());
+    for (query, which) in [
+        ("SELECT ?v { <urn:s> !:returned ?v }", 0),
+        ("SELECT (COUNT(*) AS ?v) { ?s <urn:extra> ?x }", 1),
+    ] {
+        let mut r = req(query, 1);
+        for k in &mut r.issuers {
+            k.schema = columns::INDEXED_SCHEMA;
+        }
+        let shape = r.shape().unwrap();
+        let t = local(shape);
+        let mut lens = vec![];
+        for doc in &docs {
+            let p = check_result(&r, doc);
+            assert!(valid(&t, p.clone()));
+            lens.push((
+                p.statement.release.words.len(),
+                p.clone().assign(t.variables).unwrap().len(),
+            ));
+            let mut wrong = p;
+            wrong.slots[0].table.directories[which].root += Fr::from(1);
+            assert!(!valid(&t, wrong));
+        }
+        assert_eq!(lens[0], lens[1]);
     }
 }

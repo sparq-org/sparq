@@ -20,6 +20,7 @@ const SEC: &str = "https://w3id.org/security#";
 const VC: &str = "https://www.w3.org/2018/credentials#";
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+pub(crate) const MAX_PRESENTATION: usize = 1 << 20;
 const MAX_REQUEST: usize = 65536;
 
 fn mb(b: &[u8]) -> String {
@@ -61,7 +62,7 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
     };
     let from = instant(r.from)?;
     let until = instant(r.until)?;
-    let params = json!({"profile":PROFILE,"schema":LICENCE,"allowedTypes":r.allowed_types,"minCredentials":r.min_credentials,"maxCredentials":r.max_credentials});
+    let params = json!({"profile":PROFILE,"schema":LICENCE,"columnSchema":r.schema().to_be_bytes(),"allowedTypes":r.allowed_types,"minCredentials":r.min_credentials,"maxCredentials":r.max_credentials});
     emit("_:r", RDF, "type", format!("<{VCQ}QueryRequest>"));
     emit(
         "_:r",
@@ -231,6 +232,19 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
     Ok((bytes, Sha256::digest(canonical).into()))
 }
 
+pub(crate) fn envelope_bytes(r: &Request) -> usize {
+    presentation(
+        r,
+        &Evidence {
+            answer: false,
+            graph: None,
+            select: None,
+            commitment: [0; 32],
+            proof: vec![0; r.proof_len()],
+        },
+    )
+    .len()
+}
 fn presentation(r: &Request, e: &Evidence) -> Vec<u8> {
     let mut doc = json!({"@context":["https://www.w3.org/ns/credentials/v2",CTX],
         "type":["VerifiablePresentation","QueryAnswerPresentation"],
@@ -249,6 +263,40 @@ fn presentation(r: &Request, e: &Evidence) -> Vec<u8> {
         doc["trustListContent"] = mb(&list.content).into();
     }
     doc.to_string().into_bytes()
+}
+
+/// Trusted holder clock. Use the same absolute UTC second for all outcomes
+/// of a request. A transport must not expose preparation or cache progress.
+pub trait ReleaseClock {
+    fn now(&self) -> u64;
+    fn wait_until(&self, second: u64);
+}
+
+/// Blocking wall clock for a native holder.
+pub struct UtcClock;
+impl ReleaseClock for UtcClock {
+    fn now(&self) -> u64 {
+        std::time::SystemTime::UNIX_EPOCH
+            .elapsed()
+            .map_or(u64::MAX, |d| d.as_secs())
+    }
+    fn wait_until(&self, second: u64) {
+        use std::time::{Duration, SystemTime};
+        if let Some(target) = SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(second)) {
+            if let Ok(delay) = target.duration_since(SystemTime::now()) {
+                std::thread::sleep(delay);
+            }
+        }
+    }
+}
+
+/// Fix the public release second before fetching the artifact, with room
+/// for validation on a cold device, proving, local approval and transport.
+/// Only a fully checked candidate reaches the disclosure callback.
+pub struct ReleaseSlot<'a> {
+    pub at: u64,
+    pub clock: &'a dyn ReleaseClock,
+    pub consent: &'a dyn Fn(&Request, &Evidence) -> bool,
 }
 
 /// Credit only the local session that created the challenge.
@@ -277,26 +325,9 @@ impl StoredRequest {
         Self::build(r, v.digest(), Some(session))
     }
     fn build(mut r: Request, pin: Digest, session: Option<Digest>) -> Result<Self> {
-        let plan = r.admit(pin)?;
+        r.admit(pin)?;
         let (bytes, h) = request_bytes(&r)?;
         r.digest = h;
-        // Reserve the larger ASK encoding or the empty SELECT envelope.
-        // Recheck the actual result before release.
-        if presentation(
-            &r,
-            &Evidence {
-                answer: false,
-                graph: None,
-                select: plan.program.as_ref().and_then(|p| p.blank().select),
-                commitment: [0; 32],
-                proof: vec![0; r.proof_len()],
-            },
-        )
-        .len()
-            > r.max_bytes as usize
-        {
-            return Err(Error::Capacity);
-        }
         Ok(Self {
             session,
             bytes,
@@ -422,44 +453,61 @@ impl StoredRequest {
         &self.request
     }
 
-    /// Use the origin authenticated by the transport. Consent runs before
-    /// wallet lookup and selects one credential for either possible answer.
+    /// Selection authorizes private processing. Only the slot's separate
+    /// consent callback can authorize disclosure.
     pub fn present(
         &self,
         holder: &Approved,
         origin: &str,
         wallet: &[Imported],
-        now: impl Fn() -> u64,
-        consent: impl FnOnce(&Request) -> Option<usize>,
+        slot: ReleaseSlot<'_>,
+        select: impl FnOnce(&Request) -> Option<usize>,
     ) -> Result<Vec<u8>> {
-        self.present_many(holder, origin, wallet, &Inputs::default(), now, |r| {
-            consent(r).map(|i| vec![i])
+        self.present_many(holder, origin, wallet, &Inputs::default(), slot, |r| {
+            select(r).map(|i| vec![i])
         })
     }
 
+    /// Transport-facing presentation. Wait for the agreed release slot on
+    /// success, rejection or a declined request. A missed slot fails locally.
     pub fn present_many(
         &self,
         holder: &Approved,
         origin: &str,
         wallet: &[Imported],
         inputs: &Inputs<'_>,
-        now: impl Fn() -> u64,
-        consent: impl FnOnce(&Request) -> Option<Vec<usize>>,
+        slot: ReleaseSlot<'_>,
+        select: impl FnOnce(&Request) -> Option<Vec<usize>>,
     ) -> Result<Vec<u8>> {
         let r = &self.request;
         let window = r.from..=r.until;
-        if !window.contains(&now()) {
+        let start = slot.clock.now();
+        if !window.contains(&slot.at) || !window.contains(&start) || start >= slot.at {
             return Err(Error::Refused);
         }
-        let e = holder.prove_many(r, origin, wallet, inputs, consent)?;
-        let bytes = presentation(r, &e);
-        if bytes.len() > r.max_bytes as usize
-            || bytes.len() > 2 * MAX_REQUEST
-            || !window.contains(&now())
-        {
+        let result = holder
+            .prepare_many(r, origin, wallet, inputs, select)
+            .and_then(|e| {
+                let bytes = presentation(r, &e);
+                if bytes.len() > r.max_bytes as usize
+                    || bytes.len() > MAX_PRESENTATION
+                    || slot.clock.now() >= slot.at
+                    || !(slot.consent)(r, &e)
+                {
+                    return Err(Error::Refused);
+                }
+                Ok(bytes)
+            });
+        // All work on private material, including dropping the candidate,
+        // is complete. No result can be returned before the agreed second.
+        if slot.clock.now() >= slot.at {
             return Err(Error::Refused);
         }
-        Ok(bytes)
+        slot.clock.wait_until(slot.at);
+        if slot.clock.now() != slot.at {
+            return Err(Error::Refused);
+        }
+        result
     }
 
     pub fn verify(
@@ -471,7 +519,7 @@ impl StoredRequest {
     ) -> Result<Acceptance> {
         let session = self.session.ok_or(Error::InvalidRequest)?;
         let r = &self.request;
-        if bytes.len() > r.max_bytes as usize || bytes.len() > 2 * MAX_REQUEST {
+        if bytes.len() > r.max_bytes as usize || bytes.len() > MAX_PRESENTATION {
             return Err(Error::Capacity);
         }
         if r.domain != domain {

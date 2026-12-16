@@ -95,20 +95,49 @@ impl Select {
     }
     // Minimize within blank-only ties. Then issue b0, b1, ... by first
     // occurrence in row/column order. The mapping stays in the witness.
-    fn canonical(&self, ranks: &[Fr], ordered: bool) -> Result<(Self, Vec<BlankNode>, Vec<usize>)> {
+    fn canonical(&self, ranks: &[Fr]) -> Result<(Self, Vec<BlankNode>, Vec<usize>)> {
         let mut names = vec![];
         for t in self.rows.iter().flatten().flatten() {
             if let Term::BlankNode(b) = t {
                 if !names.contains(b) {
                     names.push(b.clone());
                 }
-                if names.len() > LABELS {
-                    return Err(Error::Capacity);
-                }
             }
         }
         let mut best = None;
-        permutations(&mut names, 0, &mut |perm| {
+        // With at most one blank per row, each label is completely
+        // characterized by the multiset of its remaining cells and ranks.
+        // Equal signatures are interchangeable. This avoids factorial work
+        // for a projected column of pairwise distinct blank nodes.
+        let independent = names.len() > LABELS;
+        if independent {
+            if self.rows.iter().any(|row| {
+                row.iter()
+                    .flatten()
+                    .filter(|t| matches!(t, Term::BlankNode(_)))
+                    .count()
+                    > 1
+            }) {
+                return Err(Error::Capacity);
+            }
+            names.sort_by_cached_key(|b| {
+                let mut key = self
+                    .rows
+                    .iter()
+                    .zip(ranks)
+                    .filter(|(r, _)| {
+                        r.iter()
+                            .flatten()
+                            .any(|t| matches!(t,Term::BlankNode(v) if v==b))
+                    })
+                    .map(|(r, k)| (*k, term_order(r)))
+                    .collect::<Vec<_>>();
+                key.sort();
+                key
+            });
+        }
+        let start = if independent { names.len() } else { 0 };
+        permutations(&mut names, start, &mut |perm| {
             let mut indices = (0..self.rows.len()).collect::<Vec<_>>();
             indices.sort_by_cached_key(|&i| {
                 let row = &self.rows[i];
@@ -119,7 +148,7 @@ impl Select {
                         _ => None,
                     })
                     .collect::<Vec<_>>();
-                (ranks[i], term_order(row, ordered), blanks)
+                (ranks[i], term_order(row), blanks)
             });
             let mut candidate = self.clone();
             let mut labels = vec![];
@@ -144,18 +173,13 @@ impl Select {
         Ok((result, map, indices))
     }
 }
-fn term_order(row: &[Option<Term>], ordered: bool) -> Vec<(u8, Fr, String)> {
+fn term_order(row: &[Option<Term>]) -> Vec<(u8, String)> {
     row.iter()
         .map(|cell| match cell {
-            None => (0, Fr::from(0), String::new()),
-            Some(Term::BlankNode(_)) => (1, Fr::from(0), String::new()),
-            Some(t) if ordered => (
-                2,
-                encode(t).map_or(Fr::from(0), |triple| triple[0]),
-                String::new(),
-            ),
-            Some(t @ Term::NamedNode(_)) => (2, Fr::from(0), t.to_string()),
-            Some(t) => (3, Fr::from(0), t.to_string()),
+            None => (0, String::new()),
+            Some(Term::BlankNode(_)) => (1, String::new()),
+            Some(t @ Term::NamedNode(_)) => (2, t.to_string()),
+            Some(t) => (3, t.to_string()),
         })
         .collect()
 }
@@ -177,7 +201,7 @@ pub(crate) struct Release {
     pub graph: Option<Construct>,
     pub positions: Vec<Fr>,
     pub words: Vec<Fr>,
-    pub labels: [Fr; LABELS],
+    pub labels: Vec<Fr>,
 }
 impl Program {
     pub fn construct(&self) -> bool {
@@ -209,7 +233,10 @@ impl Program {
             }
             if !self.ordered
                 && !self.construct()
-                && s.canonical(&vec![Fr::from(0); s.rows.len()], false)?.0 != *s
+                && super::public::sort(
+                    s.canonical(&vec![Fr::from(0); s.rows.len()])?.0,
+                    self.public_order,
+                )? != *s
             {
                 return Err(Error::Encoding);
             }
@@ -219,7 +246,7 @@ impl Program {
             let mut blanks = vec![];
             for run in s.rows.chunk_by(|a, b| !self.ordered && a == b) {
                 if self.ordered {
-                    let key = term_order(&run[0], true);
+                    let key = term_order(&run[0]);
                     // Public adjacent descent requires a strict hidden key change.
                     words.push(Fr::from(if prior.is_some_and(|p| p > key) {
                         2u64
@@ -249,7 +276,7 @@ impl Program {
                                 }
                                 i
                             };
-                            if i >= LABELS {
+                            if i >= self.label_capacity {
                                 return Err(Error::Capacity);
                             }
                             Fr::from(1 + i as u64)
@@ -272,7 +299,7 @@ impl Program {
             graph,
             positions: vec![Fr::from(0); self.root.bound],
             words,
-            ..Default::default()
+            labels: vec![Fr::from(0); self.label_capacity],
         })
     }
     pub fn blank(&self) -> Release {
@@ -386,7 +413,8 @@ impl Program {
             let (g, map) = Construct::build(result)?;
             (self.checked(None, Some(g))?, map)
         } else {
-            let (select, map, indices) = result.canonical(&ranks, self.ordered)?;
+            let (select, map, indices) = result.canonical(&ranks)?;
+            let select = super::public::sort(select, self.public_order)?;
             let mut release = self.release(Some(select))?;
             if self.ordered {
                 for (position, index) in indices.into_iter().enumerate() {
@@ -410,7 +438,10 @@ impl Program {
         let rows = db.run(cs, self, words)?;
         if self.names.is_some() || self.construct() {
             let mut labels: Vec<Wire> = vec![];
-            for id in r.labels {
+            if r.labels.len() != self.label_capacity {
+                return Err(ark_relations::gr1cs::SynthesisError::Unsatisfiable);
+            }
+            for &id in &r.labels {
                 let wire = alloc(cs, id)?;
                 for prior in &labels {
                     wire.conditional_enforce_not_equal(prior, &wire.is_neq(&constant(0))?)?;
@@ -425,7 +456,7 @@ impl Program {
                 .iter()
                 .fold(constant(0), |n, r| n + Wire::from(r.live.clone()));
             total.enforce_equal(&public[0])?;
-            let mut used = vec![Bit::FALSE; LABELS];
+            let mut used = vec![Bit::FALSE; self.label_capacity];
             let positions = if self.ordered {
                 r.positions
                     .iter()

@@ -27,6 +27,42 @@ pub(crate) struct Template {
     pub domain: Domain<Fr>,
 }
 
+impl Template {
+    // Canonical serialization frames every matrix and every sparse row,
+    // including its coefficient and column index in the local field.
+    pub(crate) fn digest(&self) -> Digest {
+        let mut h = Sha256::new_with_prefix(b"sparq/exact-g16/matrices/v1");
+        h.update((self.variables as u64).to_be_bytes());
+        h.update((self.domain.size() as u64).to_be_bytes());
+        self.matrices
+            .serialize_compressed(&mut h)
+            .expect("digest writer");
+        h.finalize().into()
+    }
+
+    pub(crate) fn check(&self, z: &[Fr]) -> crate::Result<()> {
+        if z.len() != self.variables || z.first() != Some(&Fr::from(1)) {
+            return Err(Error::Plan);
+        }
+        let [a, b, c] = self.matrices.as_slice() else {
+            return Err(Error::Plan);
+        };
+        if a.len() != b.len() || a.len() != c.len() {
+            return Err(Error::Plan);
+        }
+        let mut satisfied = true;
+        for ((left, right), out) in a.iter().zip(b).zip(c) {
+            let dot = |row: &[(Fr, usize)]| row.iter().map(|(v, j)| *v * z[*j]).sum::<Fr>();
+            satisfied &= dot(left) * dot(right) == dot(out);
+        }
+        if satisfied {
+            Ok(())
+        } else {
+            Err(Error::Proof)
+        }
+    }
+}
+
 fn compile(shape: Shape) -> ConstraintSystemRef<Fr> {
     let cs = ConstraintSystem::new_ref();
     cs.set_mode(SynthesisMode::Setup);
@@ -43,6 +79,8 @@ fn template(cs: ConstraintSystemRef<Fr>) -> Template {
     let mut all = cs.to_matrices().expect("R1CS");
     assert_eq!(all.len(), 1);
     let matrices = all.remove(R1CS_PREDICATE_LABEL).expect("R1CS");
+    assert_eq!(matrices.len(), 3);
+    assert!(matrices.iter().all(|m| m.len() == cs.num_constraints()));
     Template {
         matrices,
         variables: cs.num_witness_variables() + 2,
@@ -76,6 +114,7 @@ pub struct Setup(Artifact, Shape);
 #[derive(Clone)]
 pub struct Approved {
     pub(crate) template: Arc<Template>,
+    pub(crate) matrix_digest: Digest,
     pub(crate) pk: Arc<ProvingKey<Bn254>>,
     pub(crate) verifier: VerifierKey,
 }
@@ -91,21 +130,37 @@ impl Approved {
     }
 }
 
-/// One checked artifact per structural shape. Key on the entire artifact, including
+/// Least recently used eviction. Key on the entire artifact, including
 /// the prover queries and auxiliary material, even when the VK is unchanged.
-#[derive(Default)]
-pub struct HolderCache(Vec<(Digest, Approved)>);
+pub struct HolderCache(Vec<(Digest, Approved)>, usize);
+impl Default for HolderCache {
+    fn default() -> Self {
+        Self::with_capacity(8)
+    }
+}
 
 impl HolderCache {
+    /// Retain approvals for at most this many artifacts. Zero disables retention.
+    pub fn with_capacity(artifacts: usize) -> Self {
+        Self(Vec::new(), artifacts)
+    }
+    /// Remove a local approval by verifier pin. Outstanding clones remain valid.
+    pub fn evict(&mut self, pin: Digest) -> bool {
+        let n = self.0.len();
+        self.0.retain(|(_, a)| a.digest() != pin);
+        self.0.len() != n
+    }
     /// Call on arrival, before wallet inspection. Supply the VK digest in X.
     pub fn prefetch(&mut self, pin: Digest, bytes: &[u8]) -> crate::Result<Approved> {
         let digest = artifact_digest(bytes)?;
-        for (cached, approved) in &self.0 {
-            if *cached == digest {
-                return (approved.digest() == pin)
-                    .then(|| approved.clone())
-                    .ok_or(Error::Key);
+        if let Some(i) = self.0.iter().position(|(cached, _)| *cached == digest) {
+            if self.0[i].1.digest() != pin {
+                return Err(Error::Key);
             }
+            let entry = self.0.remove(i);
+            let approved = entry.1.clone();
+            self.0.push(entry);
+            return Ok(approved);
         }
         let Setup(artifact, shape) = Setup::decode(bytes)?;
         if vk_digest(&artifact.pk.vk) != pin {
@@ -114,19 +169,15 @@ impl HolderCache {
         let template = local(shape.clone());
         artifact.validate_queries(&template)?;
         let approved = Approved {
+            matrix_digest: template.digest(),
             template,
             verifier: VerifierKey::new(&artifact.pk.vk, shape)?,
             pk: Arc::new(artifact.pk),
         };
-        // Never let a request for a different shape evict an approval.
-        // At capacity, validate new shapes without retaining them.
-        if let Some(entry) = self
-            .0
-            .iter_mut()
-            .find(|(_, a)| a.verifier.shape == approved.verifier.shape)
-        {
-            *entry = (digest, approved.clone());
-        } else if self.0.len() < 8 {
+        if self.1 != 0 {
+            if self.0.len() == self.1 {
+                self.0.remove(0);
+            }
             self.0.push((digest, approved.clone()));
         }
         Ok(approved)
@@ -186,7 +237,15 @@ impl Setup {
         let mut bytes = vec![
             self.1.slots,
             self.1.holder as u8,
-            self.1.status as u8 | ((self.1.linkable as u8) << 1),
+            self.1.status as u8
+                | ((self.1.linkable as u8) << 1)
+                | match self.1.schema {
+                    sparq_merkle_suite::columns::WIDE_SCHEMA => 4,
+                    sparq_merkle_suite::columns::NUMERIC_SCHEMA => 16,
+                    sparq_merkle_suite::columns::INDEXED_SCHEMA => 32,
+                    _ => 0,
+                }
+                | ((self.1.subject as u8) << 3),
         ];
         let (query, limit) = self
             .1
@@ -200,7 +259,7 @@ impl Setup {
         bytes
     }
     fn decode(bytes: &[u8]) -> crate::Result<Self> {
-        let &[slots, holder @ 0..=1, flags @ 0..=3, ref rest @ ..] = bytes else {
+        let &[slots, holder @ 0..=1, flags @ 0..=63, ref rest @ ..] = bytes else {
             return Err(Error::Key);
         };
         let &[a, b, c, d, ref payload @ ..] = rest else {
@@ -209,6 +268,13 @@ impl Setup {
         let (query, rest) = payload
             .split_at_checked(u16::from_be_bytes([a, b]) as usize)
             .ok_or(Error::Key)?;
+        let schema = match flags & 52 {
+            0 => sparq_merkle_suite::columns::SCHEMA,
+            4 => sparq_merkle_suite::columns::WIDE_SCHEMA,
+            16 => sparq_merkle_suite::columns::NUMERIC_SCHEMA,
+            32 => sparq_merkle_suite::columns::INDEXED_SCHEMA,
+            _ => return Err(Error::Key),
+        };
         let program = if query.is_empty() {
             None
         } else {
@@ -216,10 +282,14 @@ impl Setup {
                 std::str::from_utf8(query).map_err(|_| Error::Key)?,
                 slots,
                 u16::from_be_bytes([c, d]).into(),
+                schema,
+                &mut Default::default(),
             )?))
         };
         let shape = Shape {
             program,
+            schema,
+            subject: flags & 8 != 0,
             slots,
             holder: holder != 0,
             status: flags & 1 != 0,
@@ -460,7 +530,27 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "exhaustive pairing checks, run with --release"]
+    fn local_coefficients_and_assignment() {
+        let (_, mut t) = fixture();
+        let z = [1, 6, 2, 3].map(Fr::from);
+        t.check(&z).unwrap();
+        for j in 0..z.len() {
+            let mut other = z;
+            other[j] += Fr::from(1);
+            assert!(t.check(&other).is_err());
+        }
+        assert!(t.check(&z[1..]).is_err());
+        let original = t.digest();
+        for j in 0..3 {
+            t.matrices[j][0][0].0 += Fr::from(1);
+            assert_ne!(original, t.digest());
+            assert!(t.check(&z).is_err());
+            t.matrices[j][0][0].0 -= Fr::from(1);
+        }
+        assert_eq!(original, t.digest());
+    }
+
+    #[test]
     fn every_extended_key_element() {
         let (key, mut t) = fixture();
         key.validate_queries(&t).unwrap();
@@ -508,7 +598,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "production key pairing checks, run with --release"]
     fn production_key_perturbations() {
         let key = Setup::generate().unwrap().0;
         key.validate_queries(&TEMPLATE).unwrap();
@@ -607,7 +696,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "production template setup and validation, run with --release"]
     fn owner_registration_and_witness_independent_prefetch() {
         use crate::tests::{imported, request};
         let mut setup = Setup::generate().unwrap();
@@ -624,6 +712,34 @@ mod tests {
         );
         let mut cache = HolderCache::default();
         let key = cache.prefetch(pin, &bytes).unwrap();
+        assert!(!cache.evict([0; 32]));
+        assert!(cache.evict(pin));
+        assert!(!cache.evict(pin));
+        assert_eq!(key.digest(), pin);
+        let replacement = cache.prefetch(pin, &bytes).unwrap();
+        assert_eq!(replacement.digest(), pin);
+        assert!(!Arc::ptr_eq(&key.pk, &replacement.pk));
+        // Different owners of the same shape can coexist. A hit refreshes
+        // only that artifact. A wrong pin must not change the eviction order.
+        let other = Setup::generate().unwrap();
+        let other_pin = other.verifier().unwrap().digest();
+        let mut lru = HolderCache::with_capacity(2);
+        let first = lru.prefetch(pin, &bytes).unwrap();
+        lru.prefetch(other_pin, &other.encode()).unwrap();
+        assert!(Arc::ptr_eq(
+            &first.pk,
+            &lru.prefetch(pin, &bytes).unwrap().pk
+        ));
+        assert!(lru.prefetch(pin, &other.encode()).is_err());
+        let third = Setup::generate().unwrap();
+        let third_pin = third.verifier().unwrap().digest();
+        lru.prefetch(third_pin, &third.encode()).unwrap();
+        assert!(!lru.evict(other_pin));
+        assert!(lru.evict(third_pin));
+        assert!(lru.evict(pin));
+        let mut once = HolderCache::with_capacity(0);
+        assert_eq!(once.prefetch(pin, &bytes).unwrap().digest(), pin);
+        assert!(!once.evict(pin));
         let req = request(pin);
         let plan = req.admit(pin).unwrap();
         let assignment = |dates: &[&str]| {
@@ -645,7 +761,7 @@ mod tests {
         assert_eq!(setup.verifier().unwrap().digest(), pin);
         assert!(matches!(cache.prefetch(pin, &changed), Err(Error::Key)));
         assert!(Arc::ptr_eq(
-            &key.pk,
+            &replacement.pk,
             &cache.prefetch(pin, &bytes).unwrap().pk
         ));
         assert!(VerifierKey::register_own(&changed, record).is_err());
@@ -653,7 +769,8 @@ mod tests {
         restored
             .verify(
                 &req,
-                &key.prove(&req, &req.domain, &[c], |_| Some(0)).unwrap(),
+                &key.prove(&req, &req.domain, &[c], |_| Some(0), |_, _| true)
+                    .unwrap(),
             )
             .unwrap();
     }

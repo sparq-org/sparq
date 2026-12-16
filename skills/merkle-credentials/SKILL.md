@@ -329,7 +329,7 @@ salt. Keep the entire `columns::Credential` private. For exact proving use
 `sparq_zk_exact::Imported::import(&credential)?` once at wallet import. This
 calls `columns::open` and retains the checked projection and signature inputs.
 The VC root must also have type `columns::LICENCE`. The issuer signs
-`columns::SCHEMA` and both limbs of `columns::schema_digest(columns::LICENCE)`.
+the selected schema and both limbs of `columns::schema_digest(columns::LICENCE)`.
 The column suite uses `sparq_zk::sig::columns::{sign, verify, witness}` with
 nonce tag `EXACTSN1` and challenge tag `EXACTSC1`. Reissue earlier experimental
 column signatures. Other suites keep their original domains. The issuer asserts exhaustive partitioning of one default graph into
@@ -340,7 +340,7 @@ Use `columns::issue_with_times(nquads, method, &secret, salt, times)` to sign
 `ProofTimes { created, expires }` as optional signed Unix milliseconds.
 The projection also signs a separate unsalted graph digest, root validity
 endpoints, the usable holder key or absence, and every status entry. Use
-zoned whole-second `xsd:dateTime` endpoints.
+zoned `xsd:dateTime` endpoints with up to three fractional digits.
 For binding, give the sole subject one `cred:confidenceMethod` of type
 `sec:Multikey` with one `sec:publicKeyMultibase` typed `sec:multibase`.
 Use `metadata::multikey` and `columns::parse_multikey` for the canonical codec.
@@ -375,33 +375,67 @@ ML-DSA-44 issuer signature is post-quantum. Groth16 soundness remains classical.
 
 ## Signed tables
 
-Use the experimental, externally unaudited `LICENCE2` schema with
-`schnorr-poseidon2-columns-v2`, `ed25519-columns-link-v2` or
-`mldsa44-columns-link-v2`. The hidden signed message domain remains
-`EXACTMS4` and the table domain remains `EXACTTB2`. Reissue companions and regenerate
-exact setup artifacts. Keep `Opening::table` and `Opening::date_digest()`
-private. `columns::open` rebuilds the table, dictionary and fixed pages.
-Use `columns::table::PAGES` for the issuance limits. The first page covers
-all 64 positions. Under `urn:payments:`, the account, amount and returned
-predicates each allow eight triples and category allows sixteen. Issuance
-refuses overflow. Other predicates use the full table. These are schema
-restrictions independent of the query. Issuance refuses opaque XSD values.
-Integer and decimal inputs need scaled magnitude below two to the ninety-sixth
-power at scale eighteen and at most eighteen written fractional digits.
+Use the experimental, externally unaudited `LICENCE3` schema with
+`schnorr-poseidon2-columns-v3`, `ed25519-columns-link-v3` or
+`mldsa44-columns-link-v3`. The hidden and native message domains are
+`EXACTMS5` and `LINKMSG2`. The table domain remains `EXACTTB2`.
+Reissue companions and regenerate exact setup artifacts. Use
+`columns::issue_for(columns::WIDE_SCHEMA, input, method, &key, salt, times)?`
+for the larger `LICWIDE3` hidden profile. Keep `Opening::table`, `dates`,
+`date_digest()` and `subject_date` private. `columns::open` rebuilds each
+projection. The signed `subject_date` is zero unless there is exactly one
+root subject and that subject has exactly one date. All birth dates
+remain in the general date column.
 
-`columns::table::text_limit(predicate)` returns `Some(TEXT_BYTES)` for these
-four payment predicates and `columns::table::NAME` (schema.org name).
-Use plain strings of up to twelve UTF-8 bytes for that name predicate.
-Payment pages allow strings and language tags up to twelve bytes each, IRIs
-up to thirty bytes, numbers, booleans, dates and dateTimes. Use ground
-subjects and objects when `columns::table::ground(predicate)` is true
-(amount, returned and category). Account permits blanks. Other predicates
-give no short-text guarantee. They can still carry long strings and
-opaque non-XSD datatypes. Use term identity for opaque values. Admission
-refuses lexical operations requiring an unavailable key.
-Use strings, booleans, profile dates, whole-second dateTimes, canonical
-timezone durations, integers and decimals within the fixed-point bounds.
-Unsupported XSD datatypes and invalid lexical forms are outside this profile.
+`columns::capacity(schema)` gives 64 triples for compact and 256 for wide.
+Use `columns::table::page_capacity(index, schema)` with `PAGES` for per-page
+bounds. Under `urn:payments:`, account, amount, returned, p, q and next
+allow eight triples each. Category and `https://schema.org/name` allow
+sixteen each. RDF first and rest each allow eight. All triples appear on
+page zero. The issuer rejects overflow and opaque literals including
+custom, RDF XMLLiteral and RDF JSON datatypes. A canonical holder key on
+the public key predicate has a dedicated exception.
+
+Allow 256 bytes per IRI and 128 UTF-8 bytes each for text and language
+tags. Use plain strings for the name predicate. For compact credentials
+`text_limit(predicate)` further limits names and the original four
+payment pages to twelve bytes. These payment pages also require IRIs of
+at most thirty bytes and exclude durations. Use ground subjects and
+objects for amount, returned and category under either schema.
+Integers and decimals at scale eighteen must have magnitude below
+`2^96` for compact or `2^123` for wide. Use at most eighteen written
+fractional digits. DateTimes allow up to three fractional digits and
+timezones through fourteen hours in either direction.
+
+Every issuer must validate these rules before signing. The exact circuit
+checks the numeric range and type restrictions on opened predicate pages.
+The issuer still attests the RDF spellings behind hashed terms, the
+correspondence between identifiers and values, and completeness of all
+projections. Rebuild them from the document when importing a credential.
+
+Two further issuer schemas retain the wide table and lexical capacities.
+Pass the chosen schema word to `issue_for` and require that exact word
+in the request. Use direct hidden keys. A credential issued for one
+profile cannot be opened as another.
+
+- `NUMERIC_SCHEMA` (`NUMERIC4`) admits two rows each on the account,
+  amount, p and q payment pages. Each needs an IRI subject. Accounts
+  have IRI objects. The other three have integer or decimal objects.
+  `table::quantity` and `table::account_iri` expose these guarantees.
+  `table::ordered_subject` identifies pages whose roots also bind full
+  IRI sort keys. Amount, p and q also bind `Table::quantity_keys` for
+  [unordered numeric windows](../zk-answers/SKILL.md#query-profile).
+  Keep both arrays private. The issuer derives each quantity key from
+  the full RDF spelling, with a separate range for canonical inline
+  integers. Each key occupies `table::QUANTITY_WORDS` fields. Reissue
+  earlier numeric companions and regenerate their setup artifacts.
+- `INDEXED_SCHEMA` (`INDEXED3`) admits up to eight rows per subject
+  and eight per predicate outside the fixed pages. `Table::signed_roots`
+  appends two directory roots. The issuer attests complete consecutive
+  key intervals in both indexes. A private `Directory::lookup` returns
+  a `Window` with the whole predecessor group and authentication path.
+  The caller proves interval containment and checks the original scan
+  against every row. Keep these openings and paths private.
 
 Every signed page covers its index, length and zero-padded rows. The issuer
 asserts exhaustive coverage, comparison keys, canonical graph identity and

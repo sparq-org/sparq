@@ -3,10 +3,12 @@ use super::*;
 use sparq_merkle_suite::columns;
 use sparq_zk_exact as g16;
 
-type Consent = dyn Fn(&g16::Request) -> Option<usize> + Send + Sync;
+type Selection = dyn Fn(&g16::Request) -> Option<usize> + Send + Sync;
+type Consent = dyn Fn(&g16::Request, &g16::Evidence) -> bool + Send + Sync;
 
 pub struct ExactG16 {
     origin: String,
+    select: Box<Selection>,
     consent: Box<Consent>,
     owner: g16::VerifierKey,
     holder: g16::Approved,
@@ -14,13 +16,14 @@ pub struct ExactG16 {
 
 impl ExactG16 {
     /// Accept only holder-validated artifacts, pinned in the stored declaration.
-    /// Bind the authenticated origin independently of the request. Consent
-    /// selects a local index and authorizes disclosure of the requested result.
+    /// Bind the authenticated origin independently of the request. Selection
+    /// authorizes local work. Consent sees only complete self-verified evidence.
     pub fn new(
         owner: g16::VerifierKey,
         holder: g16::Approved,
         origin: impl Into<String>,
-        consent: impl Fn(&g16::Request) -> Option<usize> + Send + Sync + 'static,
+        select: impl Fn(&g16::Request) -> Option<usize> + Send + Sync + 'static,
+        consent: impl Fn(&g16::Request, &g16::Evidence) -> bool + Send + Sync + 'static,
     ) -> Outcome<Self> {
         if owner.digest() != holder.digest() {
             return Err(Rejection::Pin);
@@ -29,6 +32,7 @@ impl ExactG16 {
             owner,
             holder,
             origin: origin.into(),
+            select: Box::new(select),
             consent: Box::new(consent),
         })
     }
@@ -148,7 +152,13 @@ impl ProofMethod for ExactG16 {
         }
         let e = self
             .holder
-            .prove(&req, &self.origin, &wallet.columns, &self.consent)
+            .prove(
+                &req,
+                &self.origin,
+                &wallet.columns,
+                &self.select,
+                &self.consent,
+            )
             .map_err(|_| refuse)?;
         r.check_time(now()).map_err(|_| refuse)?;
         Ok(Evidence {

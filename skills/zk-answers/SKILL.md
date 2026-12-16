@@ -224,22 +224,24 @@ For the experimental `exact-g16` row, generate the verifier's own
 `sparq_zk_exact::Setup`, obtain `owner = setup.verifier()?` and call
 `HolderCache::prefetch` with the requested VK digest and encoded setup before
 accessing the wallet. Fetch unconditionally, including on cache hits.
-Use `ExactG16::new(owner, approved, origin, consent)?` with an independently
+Use `ExactG16::new(owner, approved, origin, select, consent)?` with an independently
 authenticated peer origin. At wallet import push the result of
 `sparq_zk_exact::Imported::import(&credential)?` into `Wallet::columns`.
 Use only the method declaration and `Key::Columns` issuers sharing the driving
 licence schema. The declaration pins the singleton allowed type list.
-Consent receives `&sparq_zk_exact::Request` before wallet lookup and evaluation.
-Return `Some(index)` to select one entry and authorize either answer or
-`None` to decline. Holder failures give `Rejection::Refused`. Use a fixed
-public send slot because proving time can depend on the witness.
+Selection receives `&sparq_zk_exact::Request` before wallet access.
+Return `Some(index)` for local processing or `None` to decline. Consent
+receives `(&Request, &Evidence)` from `sparq_zk_exact` after self-verification.
+Return true only to authorize the actual disclosure. The comparison
+adapter returns `Rejection::Refused` on failure and has no send scheduler.
+Use the scheduled draft carrier for exchanges.
 Keep the challenge tied to the originating session and credit only that session.
 Offer the method's own declaration and use `AnswerPresentation::encode`
 for its fixed-width multibase fields. The exact ASK can return false.
 The comparison adapter supports listed keys and one bearer credential. It uses the local
 half-open window. The nested draft measurement uses a separate stored
 request with `allowed_types: vec![columns::LICENCE.into()]` and inclusive
-clock checks. Call `stored.present(&approved, origin, &wallet.columns, now, consent)`.
+clock checks. Call `stored.present(&approved, origin, &wallet.columns, slot, select)`.
 See the
 [exact crate](../../crates/sparq-zk-exact/README.md) for designated trust,
 issuer assertions and the unaudited disclosure target.
@@ -259,9 +261,20 @@ Generate `Setup::generate_for(&request)?`, retain its owner key and validate
 the full artifact as above. Call `StoredRequest::create(request, &owner, session)?`.
 Read with `StoredRequest::read_pinned(bytes, list_bytes, &approved)?` or
 `StoredRequest::read(bytes, issuers, &approved)?`. Call
-`present_many(&approved, origin, &wallet.columns, &inputs, now, consent)`
-with local `Inputs { keys, snapshots, agreement, allow_linkable: false }` and consent returning
-`Some(vec![0, 1])` for two entries, or `None` to refuse. Verify on the original
+`present_many(&approved, origin, &wallet.columns, &inputs, slot, select)`
+with local `Inputs { keys, snapshots, agreement, allow_linkable: false }`.
+Selection returns `Some(vec![0, 1])` for two entries or `None` to decline.
+Before fetching the artifact choose `at`, an absolute UTC second inside
+the window. Allow time for cold validation, proof creation, approval and delivery.
+Use `service::ReleaseSlot { at, clock: &service::UtcClock, consent: &confirm }`.
+For another trusted clock implement `service::ReleaseClock` with `now()` and
+`wait_until(second)` in Unix seconds. The blocking service calls `confirm`
+only after validating the candidate and checking the encoded size. Finish
+approval before `at`. The service waits for the agreed second even after a
+local decline. An early wakeup or missed second refuses. Do not send local
+errors or progress. For local evidence only use `approved.prove(&request,
+origin, &wallet.columns, select, confirm)` or `prove_many` with `&inputs`
+before the selection callback. Verify on the original
 stored request. Evidence verification alone never consumes a challenge.
 Use `IssuerKey::Hidden(public_key)` for this method. Regenerate artifacts for
 holder binding. `Snapshot::new` accepts up to `Snapshot::MAX_BITS` bits.
@@ -269,7 +282,7 @@ The routing driver records checked draft cases in separate `age-*` rows.
 
 ### Linkable exact answers
 
-Only use the experimental draft method `urn:sparq:vcq:method:exact-g16-linkable:v1`
+Only use the experimental draft method `urn:sparq:vcq:method:exact-g16-linkable:compact:v2`
 with explicit consent. The sole additional disclosures are each credential's
 stable digest and signature. **Any verifier, observer or the issuer can link
 all presentations of that credential.** ML-DSA-44 makes only the issuer
@@ -293,7 +306,7 @@ the matrix size. Linkable proof bytes include all digest and signature pairs.
 
 ### General exact queries
 
-For the experimental, externally unaudited `algebra-64-bn254-v5` profile,
+For the experimental, externally unaudited `algebra-bn254-v6` profile,
 regenerate keys and reissue [signed tables](../merkle-credentials/SKILL.md#signed-tables).
 `Setup::generate()` still selects the age and issuer template.
 Use `Setup::generate_for(&request)?` for general queries and set the maximum
@@ -303,6 +316,19 @@ The holder recompiles this query and compares the actual request's algebra,
 page selection, variable wiring and bounds with the validated template.
 A new challenge, policy values or different scalar constants can reuse
 a key if the shape matches. Never select a plan from wallet contents.
+`HolderCache::with_capacity(n)` retains the `n` most recently used valid
+artifacts by full digest. The default is eight. Zero disables retention.
+`evict(pin)` removes all matching entries and leaves existing handles valid.
+The holder independently compiles the request, compares the matrix digest
+with the approval and checks every constraint before producing the proof.
+
+For a single licence with a linked birth date, call
+`request.subject_age("2009-05-23", validity_ms, accepted_digests)?`.
+Pin authorised issuers and provide current snapshots and the holder key.
+The issuer signs the date only when the root has one subject and that
+subject has exactly one birth date. A missing or ambiguous association
+fails the check. An older person elsewhere can satisfy the general
+age ASK. Holder key possession alone cannot identify the driver.
 
 For example, try these queries with the draft carrier.
 
@@ -321,6 +347,20 @@ for SELECT, including the empty bag. The Boolean `answer` indicates nonemptiness
 Each cell is an optional RDF term. `Select::json()` omits unbound variables.
 Use `Plan::bounded(query, slots, max_results)` before setup to check the public
 query and capacity. `Plan::lower` previews one slot and up to 64 results.
+`Plan::with_schema` takes a fourth argument, the signed schema. Set the
+same `Issuer::schema` on each issuer. Use `columns::SCHEMA` for compact
+credentials or `columns::WIDE_SCHEMA` for wide hidden credentials with
+direct issuer keys. Two additional wide issuer profiles are available
+with `columns::NUMERIC_SCHEMA` and `columns::INDEXED_SCHEMA`. The former
+bounds payment fanout and authenticates full-length IRI order keys
+for direct default-graph subject scans on the four numeric-profile
+pages. The latter bounds fixed subject and residual predicate lookups.
+Check the [issuance restrictions](../merkle-credentials/SKILL.md#signed-tables)
+before choosing either. `Plan::explain(query, slots, max_results, schema)`
+reports physical and live rows, expression widths, result rows, answer bytes
+and the first failure. `Request::explain()` includes the full envelope in
+`encoded_bytes`. Set `max_bytes` before setup. Admission rejects worst-case
+overflows even if a particular selection would yield fewer rows.
 The carrier orders rows by the query keys, then projected RDF terms with
 result-local blank labels. Unordered bags use only that second ordering.
 The circuit checks multiplicity and, when ordered, the mapping to sorted positions.
@@ -340,7 +380,8 @@ Appendix A output. `Construct::from_nquads` requires that exact default graph
 encoding. Only the exact adapter accepts `Answer::Construct { nquads }` with
 its `rdfc-v2` codec. Template blanks are fresh per solution. Invalid or unbound
 triples drop out before deduplication. An empty graph uses an empty array,
-the empty N-Quads string and a false nonemptiness bit.
+the empty N-Quads string and a false nonemptiness bit. The empty `@graph`
+array extends the current presentation draft.
 
 ### Query profile
 
@@ -350,21 +391,36 @@ Subqueries in EXISTS or NOT EXISTS must not reference outer variables, even
 in unprojected expressions. Use fixed predicates for ordered comparisons,
 ORDER BY, MIN and MAX. Admission checks the whole plan.
 Path sequences, alternatives and inverses preserve route multiplicity.
-Negated property sets exclude directed predicates. Repetition and optional
-paths require a public edge bound of at most eight occurrences so all
-endpoints fit sixteen slots. Zero-length results use the active graph or fixed endpoint.
-A one-or-more path must have a non-nullable inner path. Inside EXISTS or
+Negated property sets exclude directed predicates. With a fixed endpoint
+the circuit follows all reachable edges up to a public capacity of 32.
+For two variable endpoints the limit is eight edges and sixteen incident
+vertices, plus the active graph domain for zero steps. Larger bounds
+fail before selection. There is no path truncation. A repeated optional
+or reflexive edge has reflexive transitive closure. Inside EXISTS or
 NOT EXISTS, keep outer variables out of nullable path endpoints.
 
 Use GROUP BY, COUNT, SUM, MIN, MAX, AVG, SAMPLE, GROUP_CONCAT, per-aggregate
 DISTINCT and HAVING. ORDER BY accepts ASC or DESC expressions. Supported
 literal families sort as numbers, booleans, dateTimes, dates, short plain
-strings and short tagged strings, in that order. IRIs must fit thirty bytes.
+strings and short tagged strings, in that order. Private IRI order keys
+must fit thirty bytes. Wide SELECT can also order the complete unsliced
+bag by its single output variable. Both endpoints reconstruct that order
+with the engine from the released terms, including long IRIs and strings.
 For mixed-zone dateTimes, relational comparison is indeterminate within
 fourteen hours inclusive. Ordering uses the instant, then timezone presence.
 
-LIMIT and OFFSET break ties by projected term identities in column order,
-including without ORDER BY. CONSTRUCT uses template variable order. An inner
+For an unordered SELECT projecting just the object of a direct amount, p
+or q scan in the default graph, `NUMERIC4` uses signed object keys at a
+LIMIT or OFFSET boundary. The plan reports `quantity slice`. To reproduce
+the window in the plain engine, use `sparq-core/compact-index`. Sort the
+dataset by N-Triples object spelling, then the full N-Quads line and load
+serially with `Graph::load_dataset_with_base`. The predicate index visits
+ordinary literals in dictionary order, then canonical integer literals
+from zero through 1073741823 in numeric order. Other index sets or load
+orders can choose different members. An explicit ORDER BY takes precedence.
+
+Other LIMIT and OFFSET boundaries break ties by projected term identities
+in column order. CONSTRUCT uses template variable order. An inner
 order survives projection, filters and extensions. SAMPLE picks the least
 argument identity and GROUP_CONCAT sorts by argument identity before joining.
 MIN and MAX break equal-value ties by identity. These choices can differ from
@@ -373,16 +429,25 @@ use the signed table encoding, so their order need not be lexical. Use unique
 ORDER BY keys to fix a specific slice across implementations. Use ground
 operands for SAMPLE, MIN and MAX and ground projections for cuts. A single
 final SELECT row can also contain blanks, labeled by first occurrence.
-REDUCED applies full DISTINCT. With DISTINCT or REDUCED, order only by
-projected variables or constants. LIMIT and OFFSET also apply in subqueries.
+REDUCED preserves duplicates. DISTINCT keeps the best rank for a repeated
+projection, including when a key is hidden. Inner ranks can determine a cut.
+Only outer ORDER BY controls release order. Projected ties use unbound,
+blank, IRI, then literal, with lexical RDF spelling within a family.
+
+On wide requests both endpoints can evaluate a closed deterministic
+SELECT over public VALUES or the unit pattern using `sparq_engine` before
+setup. The verifier reconstructs the typed terms from the inspected query.
+This supports public Unicode case mapping, regex flags, numeric casts,
+floating-point expressions and relative IRIs. `public_projection` identifies
+this path. The following limits apply to expressions on private data.
 
 - Use Boolean operators, IF, COALESCE, BOUND, sameTerm, IN, NOT IN, comparisons,
   isIRI or isURI, isBlank, isLiteral and isNumeric. Expression errors leave
   BIND targets unbound and fail FILTER. Scanned identities retain lexical forms.
 - Integer and decimal inputs use a scale of ten to the eighteenth power with
   up to eighteen fractional digits. Signed inputs have scaled magnitude
-  below two to the ninety-sixth power. Computed magnitudes must stay below
-  two to the hundred and ninth power. Use unary signs, addition, subtraction,
+  below `2^96` for compact and `2^123` for wide. Computed magnitudes
+  must stay below `2^125`. Use unary signs, addition, subtraction,
   exact-scale multiplication, division, ABS, CEIL, FLOOR and ROUND.
   Division and AVG round ties away from zero. ROUND breaks ties upwards.
   Unary plus preserves numeric spelling. Cast bounded numbers and booleans
@@ -390,8 +455,8 @@ projected variables or constants. LIMIT and OFFSET also apply in subqueries.
   and scales, including sums, products and divisors. Division by zero
   produces an expression error.
 - Use YEAR, MONTH, DAY, HOURS, MINUTES, SECONDS, TZ and TIMEZONE on positive
-  four-digit-year whole-second xsd:dateTime values with Z, a numeric offset
-  or no zone. TIMEZONE on a local value yields an expression error.
+  four-digit-year xsd:dateTime values with up to three fractional digits,
+  Z, an offset up to fourteen hours or no zone. TIMEZONE on a local value yields an expression error.
 - Short strings and normalized tags each fit twelve UTF-8 bytes. Use STRLEN
   and integer-index SUBSTR on code points, STRSTARTS, STRENDS, CONTAINS,
   STRBEFORE, STRAFTER, CONCAT with one to eight arguments and ENCODE_FOR_URI.
@@ -409,7 +474,9 @@ projected variables or constants. LIMIT and OFFSET also apply in subqueries.
 
 Use up to 16384 query bytes, 96 nodes, 256 parameters, sixteen columns and
 8192 candidate rows per node, subject to a total work bound. Release at
-most 256 rows or triples and five distinct blanks. CONSTRUCT accepts up to
+most 256 rows or triples within a one MiB carrier. A single possible
+blank column can use one label per row. Multiple interacting SELECT
+columns and interacting graph blanks allow up to five distinct labels. CONSTRUCT accepts up to
 32 template triples and 256 candidates before deduplication.
 Unsupported syntax and public limits return `Error::UnsupportedQuery` or
 `Error::Capacity`. This includes DESCRIBE, dataset clauses, SERVICE even

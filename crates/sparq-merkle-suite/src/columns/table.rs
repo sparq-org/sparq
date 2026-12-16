@@ -6,28 +6,92 @@ use oxrdf::{Literal, NamedNode, Quad};
 use sha2::{Digest, Sha256};
 use sparq_zk::poseidon2::hash;
 
-pub const PAGES: [(&str, usize); 5] = [
+pub const PAGES: [(&str, usize); 11] = [
     ("", super::CAPACITY),
     ("urn:payments:account", 8),
     ("urn:payments:amount", 8),
     ("urn:payments:returned", 8),
     ("urn:payments:category", 16),
+    (NAME, 16),
+    ("urn:payments:p", 8),
+    ("urn:payments:q", 8),
+    ("urn:payments:next", 8),
+    ("http://www.w3.org/1999/02/22-rdf-syntax-ns#first", 8),
+    ("http://www.w3.org/1999/02/22-rdf-syntax-ns#rest", 8),
 ];
 /// Public lexical limits for the signed schema. Absence means the
 /// predicate provides no short-text guarantee.
 pub const TEXT_BYTES: usize = 12;
 pub const NAME: &str = "https://schema.org/name";
 pub fn text_limit(predicate: &str) -> Option<usize> {
-    (predicate == NAME || PAGES[1..].iter().any(|(name, _)| *name == predicate))
+    (predicate == NAME || PAGES[1..5].iter().any(|(name, _)| *name == predicate))
         .then_some(TEXT_BYTES)
 }
 
 /// Ground payment facts can participate in canonical cuts even when
 /// several projected rows share the same ordered value.
 pub fn ground(predicate: &str) -> bool {
-    PAGES[2..].iter().any(|(name, _)| *name == predicate)
+    PAGES[2..5].iter().any(|(name, _)| *name == predicate)
 }
 
+/// Page sizes are signed schema properties. They never depend on occupancy.
+pub fn page_capacity(page: usize, schema: u64) -> usize {
+    if schema == super::INDEXED_SCHEMA && page >= PAGES.len() {
+        return super::directory::GROUP;
+    }
+    if page == 0 {
+        super::capacity(schema).unwrap_or_default()
+    } else if schema == super::NUMERIC_SCHEMA && matches!(page, 1 | 2 | 6 | 7) {
+        2
+    } else {
+        PAGES[page].1
+    }
+}
+/// An IRI key is a sequence of big-endian 240-bit words. NUL is
+/// forbidden in a validated IRI, so trailing zero padding sorts first.
+pub const IRI_WORDS: usize = super::WIDE_IRI_BYTES.div_ceil(30);
+pub fn ordered_subject(page: usize, schema: u64) -> bool {
+    schema == super::NUMERIC_SCHEMA && matches!(page, 1 | 2 | 6 | 7)
+}
+fn subject_key(iri: &str) -> [Fr; IRI_WORDS] {
+    let mut bytes = [0u8; IRI_WORDS * 30];
+    bytes[..iri.len()].copy_from_slice(iri.as_bytes());
+    std::array::from_fn(|i| Fr::from_be_bytes_mod_order(&bytes[30 * i..30 * (i + 1)]))
+}
+/// Object type guaranteed by the issuer under the numeric profile.
+pub fn quantity(predicate: &str, schema: u64) -> bool {
+    schema == super::NUMERIC_SCHEMA && [2, 6, 7].iter().any(|&i| predicate == PAGES[i].0)
+}
+/// Private sort key for the compact index over object-sorted N-Quads.
+/// One tag byte, the full lexical form and a datatype discriminator.
+pub const QUANTITY_WORDS: usize = (super::WIDE_TEXT_BYTES + 2).div_ceil(30);
+
+// The dictionary assigns ordinary literals by first appearance. The
+// engine reserves the following interval for canonical nonnegative
+// integers under 2^30, in value order. Preserve noncanonical spellings.
+fn quantity_key(l: &Literal) -> [Fr; QUANTITY_WORDS] {
+    let mut bytes = [0u8; QUANTITY_WORDS * 30];
+    let integer = l.datatype() == oxrdf::vocab::xsd::INTEGER;
+    let text = l.value();
+    let inline = text
+        .parse::<u32>()
+        .ok()
+        .filter(|&v| integer && v < 1 << 30 && v.to_string() == text);
+    if let Some(v) = inline {
+        bytes[0] = 2;
+        bytes[1..5].copy_from_slice(&v.to_be_bytes());
+    } else {
+        bytes[0] = 1;
+        bytes[1..1 + text.len()].copy_from_slice(text.as_bytes());
+        // The closing quote sorts before any numeric lexical byte.
+        // For equal text the decimal datatype precedes integer.
+        bytes[1 + super::WIDE_TEXT_BYTES] = u8::from(integer);
+    }
+    std::array::from_fn(|i| Fr::from_be_bytes_mod_order(&bytes[30 * i..30 * (i + 1)]))
+}
+pub fn account_iri(predicate: &str, schema: u64) -> bool {
+    schema == super::NUMERIC_SCHEMA && predicate == PAGES[1].0
+}
 pub const TAG: u64 = u64::from_be_bytes(*b"EXACTTB2");
 pub const IRI: u64 = 1;
 pub const BLANK: u64 = 2;
@@ -89,7 +153,7 @@ fn timestamp(l: &Literal) -> Option<(u64, i128, Fr)> {
     let s = l.value();
     let k = crate::comparison_key(l);
     if !s.is_ascii()
-        || !matches!(s.len(), 19 | 20 | 25)
+        || !(19..=29).contains(&s.len())
         || !matches!(k[0], DATE_TIME | LOCAL_DATE_TIME)
         || s.as_bytes()[10] != b'T'
         || s.starts_with("0000")
@@ -103,13 +167,28 @@ fn timestamp(l: &Literal) -> Option<(u64, i128, Fr)> {
         }
         text.parse::<u64>().ok()
     };
-    let (tag, h, m) = match &s[19..] {
+    // Retain both the value and the written precision so, for
+    // example, .1 and .100 compare equal but remain distinct RDF terms.
+    let end = s[19..].find(['Z', '+', '-']).map_or(s.len(), |i| i + 19);
+    let (millis, precision) = if end == 19 {
+        (0, 0)
+    } else {
+        let digits = s[19..end].strip_prefix('.')?;
+        if !(1..=3).contains(&digits.len()) {
+            return None;
+        }
+        (
+            field(20, digits.len())? * 10u64.pow(3 - digits.len() as u32),
+            digits.len() as u64,
+        )
+    };
+    let (tag, h, m) = match &s[end..] {
         "" => (0, 0, 0),
         "Z" => (1, 0, 0),
         z if z.len() == 6 && matches!(z.as_bytes()[0], b'+' | b'-') && z.as_bytes()[3] == b':' => (
             if z.starts_with('+') { 2 } else { 3 },
-            field(20, 2)?,
-            field(23, 2)?,
+            field(end + 1, 2)?,
+            field(end + 4, 2)?,
         ),
         _ => return None,
     };
@@ -124,7 +203,9 @@ fn timestamp(l: &Literal) -> Option<(u64, i128, Fr)> {
         | field(17, 2)? << 34
         | tag << 40
         | h << 42
-        | m << 46;
+        | m << 46
+        | millis << 52
+        | precision << 62;
     Some((
         if tag == 0 { LOCAL_TIME } else { DATETIME },
         u64::from_be_bytes(k[1..9].try_into().ok()?) as i128,
@@ -132,7 +213,12 @@ fn timestamp(l: &Literal) -> Option<(u64, i128, Fr)> {
     ))
 }
 pub const SCALE: i128 = 1_000_000_000_000_000_000;
-pub const OFFSET: u128 = 1 << 110;
+pub const OFFSET: u128 = 1 << 126;
+/// Text identities end below this interval. Even the largest numeric
+/// identity stays below the short IRI range.
+pub fn numeric_base() -> Fr {
+    Fr::from(1u128 << 118) * Fr::from(1u128 << 118)
+}
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 
 /// Canonical lexical form of a computed fixed-point value.
@@ -174,7 +260,7 @@ fn numeric(s: &str, decimal: bool) -> Option<i128> {
     if s.starts_with('-') {
         v = -v;
     }
-    (v.unsigned_abs() < (1 << 109)).then_some(v)
+    (v.unsigned_abs() < (1 << 125)).then_some(v)
 }
 
 fn string_key(s: &str) -> i128 {
@@ -218,13 +304,15 @@ pub fn encode(t: &Term) -> Result<[Fr; 3], Error> {
                         value = v;
                         let (kind, base) = if !decimal {
                             (INT, 1)
-                        } else if s.contains('.') {
+                        } else if s.split_once('.').is_some_and(|(_, frac)| !frac.is_empty()) {
                             (DEC, 3)
                         } else {
                             (DEC_ZERO, 5)
                         };
                         if &number(v, kind) == t {
-                            id = Fr::from(OFFSET * base) + Fr::from(v);
+                            id = numeric_base()
+                                + Fr::from(OFFSET) * Fr::from(base as u64)
+                                + Fr::from(v);
                         }
                         kind
                     } else {
@@ -275,9 +363,8 @@ pub fn encode(t: &Term) -> Result<[Fr; 3], Error> {
                 }
                 _ if l.language().is_some() => {
                     let tag = l.language().expect("language").to_ascii_lowercase();
-                    if tag.len() > 12 && s.is_empty() {
-                        OTHER
-                    } else if s.len() > 12 || tag.len() > 12 {
+                    if s.len() > 12 || tag.len() > 12 {
+                        value = i128::from(!s.is_empty());
                         LANG_LONG
                     } else {
                         let family = Fr::from(string_key(&tag)) + Fr::from(LANG_BASE);
@@ -295,11 +382,27 @@ pub fn encode(t: &Term) -> Result<[Fr; 3], Error> {
 #[derive(Clone, Default)]
 pub struct Table {
     pub roots: [Fr; PAGES.len()],
+    pub directories: [super::directory::Directory; 2],
+    pub subject_keys: [Vec<[Fr; IRI_WORDS]>; PAGES.len()],
+    pub quantity_keys: [Vec<[Fr; QUANTITY_WORDS]>; PAGES.len()],
     pub pages: [Vec<[Fr; 6]>; PAGES.len()],
     pub dictionary: Vec<Term>,
 }
 impl Table {
-    pub(super) fn new(rows: &[Quad]) -> Result<Self, Error> {
+    pub fn signed_roots(&self, schema: u64) -> impl Iterator<Item = Fr> + '_ {
+        self.roots.into_iter().chain(
+            self.directories
+                .iter()
+                .take(if schema == super::INDEXED_SCHEMA {
+                    2
+                } else {
+                    0
+                })
+                .map(|d| d.root),
+        )
+    }
+    pub(super) fn new(rows: &[Quad], schema: u64) -> Result<Self, Error> {
+        let wide = schema != super::SCHEMA;
         let mut table = Self::default();
         for q in rows {
             let terms = [
@@ -307,28 +410,55 @@ impl Table {
                 Term::from(q.predicate.clone()),
                 q.object.clone(),
             ];
+            if terms.iter().any(|t| match t {
+                Term::NamedNode(i) => i.as_str().len() > super::WIDE_IRI_BYTES,
+                Term::Literal(l) => {
+                    (l.value().len() > super::WIDE_TEXT_BYTES
+                        && l.datatype().as_str() != "https://w3id.org/security#multibase")
+                        || l.language()
+                            .is_some_and(|tag| tag.len() > super::WIDE_TEXT_BYTES)
+                }
+                _ => false,
+            }) {
+                return Err(INVALID);
+            }
             let [s, k, _] = encode(&terms[0])?;
             let [p, _, _] = encode(&terms[1])?;
             let [o, t, v] = encode(&terms[2])?;
-            // Do not sign an opaque fallback for an out-of-profile XSD value.
+            // The holder key is an identity-only literal. Reject all
+            // other opaque types, including custom and RDF datatypes.
             if t == Fr::from(OTHER)
-                && matches!(&q.object, Term::Literal(l) if l.datatype().as_str().starts_with(XSD))
+                && !matches!(&q.object, Term::Literal(l)
+                    if l.datatype().as_str() == "https://w3id.org/security#multibase"
+                    && q.predicate.as_str() == "https://w3id.org/security#publicKeyMultibase"
+                    && super::parse_multikey(l.value()).is_ok())
             {
                 return Err(INVALID);
             }
             // Computed results have a wider reversible interval. The
             // smaller input bound leaves headroom for a full sum.
             if [INT, DEC, DEC_ZERO].iter().any(|&kind| t == Fr::from(kind)) {
-                let bound = Fr::from(1u128 << 96);
+                let bound = Fr::from(1u128 << if wide { 123 } else { 96 });
                 if v >= bound && -v >= bound {
                     return Err(INVALID);
                 }
             }
             let predicate = q.predicate.as_str();
+            if quantity(predicate, schema)
+                && (k != Fr::from(IRI) || ![INT, DEC, DEC_ZERO].iter().any(|&v| t == Fr::from(v)))
+            {
+                return Err(INVALID);
+            }
+            if account_iri(predicate, schema) && (k != Fr::from(IRI) || t != Fr::from(IRI)) {
+                return Err(INVALID);
+            }
             if ground(predicate) && (k == Fr::from(BLANK) || t == Fr::from(BLANK)) {
                 return Err(INVALID);
             }
-            if text_limit(predicate).is_some() {
+            if wide && predicate == NAME && t != Fr::from(STRING) && t != Fr::from(LONG) {
+                return Err(INVALID);
+            }
+            if !wide && text_limit(predicate).is_some() {
                 if predicate == NAME {
                     if t != Fr::from(STRING) {
                         return Err(INVALID);
@@ -344,21 +474,55 @@ impl Table {
                 }
             }
             table.dictionary.extend(terms);
-            for (i, (name, cap)) in PAGES.iter().enumerate() {
+            for (i, (name, _)) in PAGES.iter().enumerate() {
                 if i == 0 || *name == q.predicate.as_str() {
                     let page = &mut table.pages[i];
-                    if page.len() == *cap {
+                    if page.len() == page_capacity(i, schema) {
                         return Err(INVALID);
                     }
                     page.push([s, k, p, o, t, v]);
+                    if ordered_subject(i, schema) {
+                        let oxrdf::NamedOrBlankNode::NamedNode(iri) = &q.subject else {
+                            return Err(INVALID);
+                        };
+                        table.subject_keys[i].push(subject_key(iri.as_str()));
+                    }
+                    if quantity(name, schema) {
+                        let Term::Literal(l) = &q.object else {
+                            return Err(INVALID);
+                        };
+                        table.quantity_keys[i].push(quantity_key(l));
+                    }
                 }
             }
         }
-        for (i, (_, cap)) in PAGES.into_iter().enumerate() {
+        if schema == super::INDEXED_SCHEMA {
+            let skip = PAGES[1..]
+                .iter()
+                .map(|(name, _)| {
+                    let t = Term::NamedNode(NamedNode::new_unchecked(*name));
+                    encode(&t).map(|encoded| encoded[0])
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            table.directories = [
+                super::directory::Directory::build(0, &table.pages[0], &[])?,
+                super::directory::Directory::build(1, &table.pages[0], &skip)?,
+            ];
+        }
+        for (i, (name, _)) in PAGES.iter().enumerate() {
+            let cap = page_capacity(i, schema);
             let page = &mut table.pages[i];
             let mut words = vec![TAG.into(), Fr::from(i as u64), Fr::from(page.len() as u64)];
             page.resize(cap, Default::default());
             words.extend(page.iter().flatten());
+            if ordered_subject(i, schema) {
+                table.subject_keys[i].resize(cap, Default::default());
+                words.extend(table.subject_keys[i].iter().flatten());
+            }
+            if quantity(name, schema) {
+                table.quantity_keys[i].resize(cap, Default::default());
+                words.extend(table.quantity_keys[i].iter().flatten());
+            }
             table.roots[i] = hash(&words);
         }
         Ok(table)

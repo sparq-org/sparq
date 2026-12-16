@@ -16,7 +16,7 @@ _:{name} <https://www.w3.org/ns/credentials/status#statusSize> "1"^^<http://www.
 "#
     )
 }
-fn binding(seed: u8) -> String {
+pub(super) fn binding(seed: u8) -> String {
     let pk = multikey(&keypair_from_seed(&[seed; 32]).public_key()).unwrap();
     format!(
         r#"<urn:driver> <https://www.w3.org/2018/credentials#confidenceMethod> _:method .
@@ -41,7 +41,7 @@ fn issue(i: u8, doc: &str, t: ProofTimes) -> Credential {
     )
     .unwrap()
 }
-fn checked(i: u8, key: Option<u8>, index: u32) -> Credential {
+pub(super) fn checked(i: u8, key: Option<u8>, index: u32) -> Credential {
     let mut doc = licence(
         i,
         &[if i == 1 { "1990-01-01" } else { "2010-01-01" }],
@@ -55,7 +55,7 @@ fn checked(i: u8, key: Option<u8>, index: u32) -> Credential {
     }
     issue(i, &doc, times())
 }
-fn snapshot() -> Snapshot {
+pub(super) fn snapshot() -> Snapshot {
     Snapshot::new(
         URL,
         &[Purpose::Revocation, Purpose::Suspension],
@@ -64,7 +64,7 @@ fn snapshot() -> Snapshot {
     )
     .unwrap()
 }
-fn policy(s: &Snapshot) -> Request {
+pub(super) fn policy(s: &Snapshot) -> Request {
     let mut r = request([1; 32]);
     r.checks = Checks {
         validity_time: Some(INSTANT),
@@ -132,7 +132,7 @@ fn policy_pins_and_issuer_projection() {
         doc.replace("revocation", "other"),
         doc.replace("\"1\"^^", "\"2\"^^"),
         doc.replace("00:00:00Z", "00:00:00.0001Z"),
-        doc.replace("00:00:00Z", "00:00:00.001Z"),
+        doc.replace("00:00:00Z", "00:00:00.001+14:01"),
         format!("{doc}<urn:vc> <https://www.w3.org/2018/credentials#validFrom> \"other\" .\n"),
     ] {
         assert!(
@@ -148,8 +148,18 @@ fn policy_pins_and_issuer_projection() {
     }
     for invalid in [
         doc.replace("#multibase", "#string"),
-        doc.replace("#Multikey", "#Other"),
         doc.replace("f8180", "f8181"),
+    ] {
+        assert!(columns::issue(
+            &invalid,
+            &issuer(1).method,
+            &keypair_from_seed(&[1; 32]),
+            [1; 32]
+        )
+        .is_err());
+    }
+    for invalid in [
+        doc.replace("#Multikey", "#Other"),
         doc.replace("#confidenceMethod", "#unknown"),
         format!(
             "{doc}<urn:vc> <https://www.w3.org/2018/credentials#credentialSubject> <urn:other> .\n"
@@ -568,7 +578,14 @@ fn checked_exchange() {
     assert!(StoredRequest::read_pinned(stored.bytes(), corrupt, &holder).is_err());
     assert!(StoredRequest::read(stored.bytes(), r.issuers.clone(), &holder).is_err());
     let present = |req: &StoredRequest, selection: Vec<usize>, ins: &Inputs<'_>| {
-        req.present_many(&holder, &r.domain, &w, ins, || r.until, |_| Some(selection))
+        req.present_many(
+            &holder,
+            &r.domain,
+            &w,
+            ins,
+            crate::tests::Clock::new(r.until - 1).slot(),
+            |_| Some(selection),
+        )
     };
     let first = present(&local, vec![0], &inputs).unwrap();
     let decode = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap();
@@ -603,7 +620,14 @@ fn checked_exchange() {
     assert!(stored.verify(&v, &first, &r.domain, &store).is_err());
     let req = stored.request();
     let e = holder
-        .prove_many(req, &req.domain, &w, &inputs, |_| Some(vec![1]))
+        .prove_many(
+            req,
+            &req.domain,
+            &w,
+            &inputs,
+            |_| Some(vec![1]),
+            |_, _| true,
+        )
         .unwrap();
     assert!(!e.answer);
     for change in [
@@ -741,4 +765,67 @@ fn snapshot_limit_and_separate_signature_roles() {
     assert!(holder::witness(&pk, &m, &bound).is_some());
     assert!(!holder::verify(&pk, &m, &issued));
     assert!(!issuer::verify(&pk, &m, &bound));
+}
+
+#[test]
+fn one_subject_one_date() {
+    let s = snapshot();
+    let r = request([1; 32])
+        .subject_age("2009-05-23", INSTANT, vec![s.digest()])
+        .unwrap();
+    let t = local(r.shape().unwrap());
+    let keys = [keypair_from_seed(&[9; 32])];
+    let inputs = Inputs {
+        keys: &keys,
+        snapshots: std::slice::from_ref(&s),
+        ..Default::default()
+    };
+    let document=checked(1,Some(9),8).document+
+        "<urn:other> <https://schema.org/birthDate> \"1980-01-01\"^^<http://www.w3.org/2001/XMLSchema#date> .\n";
+    let driver = |d: &str| document.replace("1990-01-01", d);
+    for (dob, expected) in [
+        ("2015-12-31", false),
+        ("2009-05-23", true),
+        ("1988-01-02", true),
+    ] {
+        let doc = driver(dob);
+        let graph = sparq_core::Graph::load_str(&doc, "ntriples").unwrap();
+        assert!(sparq_engine::ask(&graph, QUERY).unwrap());
+        assert_eq!(sparq_engine::ask(&graph, &r.query).unwrap(), expected);
+        let c = Imported::import(&issue(1, &doc, times())).unwrap();
+        let p = relation(&r, &[&c], &inputs);
+        assert_eq!(p.statement.answer, expected);
+        assert!(valid(&t, p.clone()));
+        for change in [
+            |p: &mut Relation| p.slots[0].subject_date = 19800101,
+            |p: &mut Relation| p.slots[0].subject_date = 0,
+            |p: &mut Relation| p.statement.answer = !p.statement.answer,
+            |p: &mut Relation| p.slots[0].binding = Default::default(),
+            |p: &mut Relation| p.slots[0].date_digest = Fr::from(1),
+        ] {
+            let mut bad = p.clone();
+            change(&mut bad);
+            assert!(!valid(&t, bad));
+        }
+    }
+    for doc in [
+        format!("{document}<urn:driver> <https://schema.org/birthDate> \"2001-01-01\"^^<http://www.w3.org/2001/XMLSchema#date> .\n"),
+        format!("{document}<urn:vc> <https://www.w3.org/2018/credentials#credentialSubject> <urn:other> .\n"),
+        document.replace("<urn:driver> <https://schema.org/birthDate>", "<urn:stranger> <https://schema.org/birthDate>"),
+    ] {
+        let c=Imported::import(&issue(1,&doc,times())).unwrap();
+        assert!(Relation::select(&r,&r.admit(r.verification_key).unwrap(),&[&c],&inputs).is_err());
+    }
+    for change in [
+        |r: &mut Request| r.max_credentials = 2,
+        |r: &mut Request| r.min_credentials = 0,
+        |r: &mut Request| r.checks.holder_binding = None,
+        |r: &mut Request| r.checks.validity_time = None,
+        |r: &mut Request| r.checks.status = None,
+        |r: &mut Request| r.checks.status.as_mut().unwrap().allow_missing = true,
+    ] {
+        let mut bad = r.clone();
+        change(&mut bad);
+        assert!(bad.admit(bad.verification_key).is_err());
+    }
 }

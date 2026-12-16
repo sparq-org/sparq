@@ -2531,6 +2531,8 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "sparq-canon",
+ "sparq-core",
+ "sparq-engine",
  "sparq-merkle-suite",
  "sparq-spargebra",
  "sparq-zk",

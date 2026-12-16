@@ -16,7 +16,10 @@ use std::collections::{BTreeMap, BTreeSet};
 mod bounds;
 mod eval;
 mod graph;
+mod public;
+mod resources;
 pub use graph::Construct;
+pub use resources::{Intermediate, ResourceReport, Width};
 use spargebra::algebra::{Function, OrderExpression, PropertyPathExpression as Path};
 mod release;
 pub(crate) use eval::Database;
@@ -71,6 +74,7 @@ struct Aggregate {
 #[derive(Debug, Clone, PartialEq)]
 enum Binary {
     Join,
+    Semi,
     Optional(Option<Test>),
     Minus,
     Union,
@@ -85,7 +89,7 @@ enum Op {
     Extend(Var, Expr, Box<Node>),
     Order(Vec<(Expr, bool)>, Box<Node>),
     Distinct(Box<Node>),
-    Slice(usize, usize, Box<Node>),
+    Slice(usize, usize, Option<usize>, Box<Node>),
     Hide(Var, Vec<Atom>, Box<Node>),
     Closure(Atom, Atom, Var, Var, bool, bool, Box<Node>),
     Construct(Vec<[Template; 3]>, Box<Node>),
@@ -116,6 +120,7 @@ struct Node {
     inputs: Vec<Scope>,
     schema: Scope,
     bound: usize,
+    live: usize,
     graph: Option<Atom>,
     correlation: Scope,
     reads: BTreeSet<usize>,
@@ -125,13 +130,16 @@ struct Node {
 }
 #[derive(Debug, Clone)]
 pub(crate) struct Program {
+    pub profile: u64,
     root: Node,
     params: Vec<Term>,
     pub names: Option<Vec<String>>,
     pub source: String,
     pub requires_selection: bool,
     ordered: bool,
+    public_order: Option<bool>,
     pub limit: usize,
+    label_capacity: usize,
     output: Vec<Var>,
     slots: usize,
 }
@@ -140,10 +148,13 @@ pub(crate) struct Program {
 // All control flow, including UNDEF positions, is structural.
 impl PartialEq for Program {
     fn eq(&self, b: &Self) -> bool {
-        self.root == b.root
+        self.profile == b.profile
+            && self.root == b.root
             && self.ordered == b.ordered
+            && self.public_order == b.public_order
             && self.output == b.output
             && self.limit == b.limit
+            && self.label_capacity == b.label_capacity
             && self.slots == b.slots
             && self.names.is_some() == b.names.is_some()
             && self.params.len() == b.params.len()
@@ -151,7 +162,9 @@ impl PartialEq for Program {
 }
 impl Eq for Program {}
 
-struct Compiler {
+struct Compiler<'a> {
+    report: &'a mut ResourceReport,
+    profile: u64,
     slots: usize,
     vars: BTreeMap<String, Var>,
     mentions: Vec<Var>,
@@ -167,6 +180,7 @@ struct Compiler {
 struct Context {
     graph: Option<Atom>,
     outer: Scope,
+    basic_minus: bool,
 }
 fn boolean_literal(e: &E) -> Option<bool> {
     let E::Literal(l) = e else { return None };
@@ -180,7 +194,7 @@ fn boolean_literal(e: &E) -> Option<bool> {
     }
 }
 
-impl Compiler {
+impl Compiler<'_> {
     fn var(&mut self, v: &Variable) -> Var {
         let id = self.index(v.as_str().into());
         self.mentions.push(id);
@@ -220,11 +234,9 @@ impl Compiler {
     }
     fn charge(&mut self, n: usize) -> Result<()> {
         self.work = self.work.saturating_add(n);
-        if self.work > 100_000 || self.nodes > 96 {
-            Err(Error::Capacity)
-        } else {
-            Ok(())
-        }
+        self.report.work = self.work;
+        self.report.check("work", self.work, 100_000)?;
+        self.report.check("nodes", self.nodes, 96)
     }
     fn expr(&mut self, e: &E, c: &Context, n: usize) -> Result<Expr> {
         use Function::*;
@@ -430,7 +442,15 @@ impl Compiler {
         Ok(match e {
             E::Exists(g) => {
                 let before = self.work;
-                let node = self.node(g, c)?;
+                let basic_minus = matches!(g.as_ref(),G::Minus{left,right}
+                    if matches!(left.as_ref(),G::Bgp{..})&&matches!(right.as_ref(),G::Bgp{..}));
+                let node = self.node(
+                    g,
+                    &Context {
+                        basic_minus,
+                        ..c.clone()
+                    },
+                )?;
                 self.charge((self.work - before).saturating_mul(n.saturating_sub(1)))?;
                 Test::Exists(Box::new(node))
             }
@@ -507,9 +527,8 @@ impl Compiler {
             Op::Binary(Binary::Optional(_) | Binary::Minus, ..) | Op::Group(..) | Op::Slice(..)
         );
         self.charge(bound)?;
-        if bound > 8192 || schema.len() > 16 {
-            return Err(Error::Capacity);
-        }
+        self.report.check("physical rows", bound, 8192)?;
+        self.report.check("variables", schema.len(), 16)?;
         let mut inputs = vec![];
         let mut reads = BTreeSet::new();
         let mut collect = |child: &Node| {
@@ -539,12 +558,15 @@ impl Compiler {
             Op::Graph(_, a)
             | Op::Project(a)
             | Op::Distinct(a)
-            | Op::Slice(_, _, a)
+            | Op::Slice(_, _, _, a)
             | Op::Construct(_, a)
             | Op::Hide(_, _, a) => collect(a),
             Op::Closure(_, _, _, _, zero, _, a) => {
                 collect(a);
-                if *zero && !matches!(c.graph, Some(Atom::Param(_))) {
+                if *zero
+                    && matches!(&op, Op::Closure(Atom::Var(_), Atom::Var(_), ..))
+                    && !matches!(c.graph, Some(Atom::Param(_)))
+                {
                     reads.insert(0);
                 }
             }
@@ -566,10 +588,51 @@ impl Compiler {
             }
         }
         let projection = match &op {
-            Op::Distinct(a) | Op::Slice(_, _, a) => a.projection.clone(),
+            Op::Distinct(a) | Op::Slice(_, _, _, a) => a.projection.clone(),
             _ => schema.iter().copied().collect(),
         };
+        let live = match &op {
+            Op::Binary(Binary::Join, a, b) => a.live * b.live,
+            Op::Binary(Binary::Optional(_), a, b) => a.live * b.live.max(1),
+            Op::Binary(Binary::Minus | Binary::Semi, a, _) => a.live,
+            Op::Binary(Binary::Union, a, b) => a.live + b.live,
+            Op::Project(a)
+            | Op::Filter(_, a)
+            | Op::Order(_, a)
+            | Op::Distinct(a)
+            | Op::Hide(_, _, a)
+            | Op::Extend(_, _, a) => a.live,
+            Op::Slice(start, end, _, a) => a.live.min(*end).saturating_sub(*start),
+            Op::Group(keys, _, a) => {
+                if keys.is_empty() {
+                    1
+                } else {
+                    a.live
+                }
+            }
+            Op::Graph(atom, a) => {
+                a.live
+                    * if atom.variable().is_some() {
+                        self.slots + 1
+                    } else {
+                        1
+                    }
+            }
+            Op::Construct(items, a) => items.len() * a.live,
+            Op::Closure(s, o, _, _, zero, _, edge)
+                if s.variable().is_none() || o.variable().is_none() =>
+            {
+                if s.variable().is_none() && o.variable().is_none() {
+                    1
+                } else {
+                    edge.live + usize::from(*zero)
+                }
+            }
+            _ => bound,
+        };
+        self.report.step(&op, bound, live, schema.len());
         Ok(Node {
+            live,
             projection,
             op,
             schema,
@@ -585,14 +648,14 @@ impl Compiler {
         let pairs = l.bound * r.bound;
         let (bound, m) = match &kind {
             Binary::Union => (l.bound + r.bound, Multiplicity::Sum),
-            Binary::Minus => {
+            Binary::Minus | Binary::Semi => {
                 self.charge(pairs)?;
                 (l.bound, Multiplicity::SurvivingLeft)
             }
             Binary::Join => (pairs, Multiplicity::Cartesian),
             Binary::Optional(_) => (pairs + l.bound, Multiplicity::MatchesOrLeft),
         };
-        let schema = if matches!(kind, Binary::Minus) {
+        let schema = if matches!(kind, Binary::Minus | Binary::Semi) {
             l.schema.clone()
         } else {
             &l.schema | &r.schema
@@ -621,6 +684,75 @@ impl Compiler {
             Multiplicity::Occurrences,
         )
     }
+    // ASK observes only nonemptiness. Remove a leaf only if a single
+    // remaining relation contains every variable shared with the rest.
+    // A witness in the leaf then extends the joined mapping independently
+    // of all other relations. Keep a full join for a cyclic remainder.
+    fn existence(&mut self, g: &G) -> Result<Option<Node>> {
+        let body = match g {
+            G::Project { inner, .. } => inner.as_ref(),
+            other => other,
+        };
+        let G::Bgp { patterns } = body else {
+            return Ok(None);
+        };
+        if patterns.len() < 2 {
+            return Ok(None);
+        }
+        let c = Context::default();
+        let mut parts = patterns
+            .iter()
+            .map(|p| {
+                self.node(
+                    &G::Bgp {
+                        patterns: vec![p.clone()],
+                    },
+                    &c,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        while parts.len() > 1 {
+            let leaf = parts.iter().enumerate().find_map(|(i, a)| {
+                let shared = a
+                    .schema
+                    .iter()
+                    .copied()
+                    .filter(|v| {
+                        parts
+                            .iter()
+                            .enumerate()
+                            .any(|(j, b)| i != j && b.schema.contains(v))
+                    })
+                    .collect::<Scope>();
+                parts
+                    .iter()
+                    .enumerate()
+                    .find(|(j, b)| i != *j && shared.is_subset(&b.schema))
+                    .map(|(j, _)| (i, j))
+            });
+            let (i, j, op) = leaf.map_or((1, 0, Binary::Join), |(i, j)| (i, j, Binary::Semi));
+            let child = parts.remove(i);
+            let parent = parts.remove(j - usize::from(i < j));
+            parts.push(self.binary(&c, parent, child, op)?);
+        }
+        Ok(parts.pop())
+    }
+    // Virtual page numbers encode a public parameter slot and an
+    // index kind. No credential position enters the plan or setup.
+    fn access(&self, page: usize, c: &Context, s: &Atom, p: &Atom) -> usize {
+        if page == 0
+            && self.profile == sparq_merkle_suite::columns::INDEXED_SCHEMA
+            && c.graph.is_none()
+        {
+            if let Atom::Param(i) = p {
+                return PAGES.len() + 2 * i + 1;
+            }
+            if let Atom::Param(i) = s {
+                return PAGES.len() + 2 * i;
+            }
+        }
+        page
+    }
     fn node(&mut self, g: &G, c: &Context) -> Result<Node> {
         use Multiplicity::*;
         match g {
@@ -639,11 +771,12 @@ impl Compiler {
                         self.named(&p.predicate)?,
                         self.term(&p.object)?,
                     ];
+                    let page = self.access(page, c, &atoms[0], &atoms[1]);
                     let schema = atoms.iter().filter_map(Atom::variable).collect();
                     let bound = match c.graph {
                         Some(Atom::Param(_)) => self.slots,
-                        Some(Atom::Var(_)) => PAGES[page].1,
-                        None => PAGES[page].1 * self.slots,
+                        Some(Atom::Var(_)) => table::page_capacity(page, self.profile),
+                        None => table::page_capacity(page, self.profile) * self.slots,
                     };
                     let scan = self.build(
                         c,
@@ -693,7 +826,19 @@ impl Compiler {
                 let r = self.node(right, c)?;
                 let op = match g {
                     G::Union { .. } => Binary::Union,
-                    G::Minus { .. } => Binary::Minus,
+                    G::Minus { .. } => {
+                        // A captured variable can disappear from the domain
+                        // intersection after substitution, including through
+                        // VALUES and nested optional patterns.
+                        if !c.basic_minus
+                            && l.schema
+                                .intersection(&r.schema)
+                                .any(|v| c.outer.contains(v))
+                        {
+                            return Err(NO);
+                        }
+                        Binary::Minus
+                    }
                     G::LeftJoin { expression, .. } => {
                         let ctx = Context {
                             outer: &(&l.schema | &r.schema) | &c.outer,
@@ -806,17 +951,10 @@ impl Compiler {
                 let (schema, bound) = (a.schema.clone(), a.bound);
                 self.build(c, Op::Order(keys, Box::new(a)), schema, bound, Occurrences)
             }
-            G::Distinct { inner } | G::Reduced { inner } => {
+            // The engine elects to preserve duplicate occurrences.
+            G::Reduced { inner } => self.node(inner, c),
+            G::Distinct { inner } => {
                 let a = self.node(inner, c)?;
-                if let Some(keys) = a.order() {
-                    for (e, _) in keys {
-                        if !matches!(e, Expr::Term(Atom::Param(_)))
-                            && !matches!(e,Expr::Term(Atom::Var(v)) if a.schema.contains(v))
-                        {
-                            return Err(NO);
-                        }
-                    }
-                }
                 self.distinct(c, a)
             }
             G::Slice {
@@ -827,10 +965,20 @@ impl Compiler {
                 let a = self.node(inner, c)?;
                 let (schema, bound) = (a.schema.clone(), a.bound);
                 let end = length.map_or(bound, |len| start.saturating_add(len).min(bound));
-                self.charge(bound * bound * (1 + schema.len()))?;
+                let mut quantity_page = None;
+                if *start < end && (*start != 0 || end < bound) {
+                    let pairs = if *start == 0 && end == 1 {
+                        bound
+                    } else {
+                        bound * bound
+                    };
+                    quantity_page = a.projected_quantity(self.profile);
+                    let width = quantity_page.map_or(schema.len(), |_| table::QUANTITY_WORDS);
+                    self.charge(pairs * (1 + width))?;
+                }
                 self.build(
                     c,
-                    Op::Slice((*start).min(bound), end, Box::new(a)),
+                    Op::Slice((*start).min(bound), end, quantity_page, Box::new(a)),
                     schema,
                     bound,
                     Window,
@@ -979,11 +1127,40 @@ impl Atom {
     }
 }
 impl Node {
+    // The row at index i of a direct default-graph scan opens the
+    // subject key at exactly i. A join or permutation loses that fact.
+    fn subject_page(&self, e: &Expr) -> Option<usize> {
+        match (&self.op, e) {
+            (Op::Scan(page, [Atom::Var(s), _, _]), Expr::Term(Atom::Var(v)))
+                if s == v && self.graph.is_none() =>
+            {
+                Some(*page)
+            }
+            _ => None,
+        }
+    }
+    // Only a direct projection preserves the opening indices and has
+    // no explicit or inherited ORDER BY. The key depends solely on the
+    // projected object, never the hidden subject or source position.
+    fn projected_quantity(&self, profile: u64) -> Option<usize> {
+        let Op::Project(scan) = &self.op else {
+            return None;
+        };
+        let Op::Scan(page, [_, Atom::Param(_), Atom::Var(object)]) = &scan.op else {
+            return None;
+        };
+        (scan.graph.is_none()
+            && self.projection == [*object]
+            && PAGES
+                .get(*page)
+                .is_some_and(|(name, _)| table::quantity(name, profile)))
+        .then_some(*page)
+    }
     fn order(&self) -> Option<&[(Expr, bool)]> {
         match &self.op {
             Op::Order(keys, _) => Some(keys),
             Op::Project(a) | Op::Filter(_, a) | Op::Extend(_, _, a) => a.order(),
-            Op::Slice(_, _, a) | Op::Distinct(a) => a.order(),
+            Op::Slice(_, _, _, a) | Op::Distinct(a) => a.order(),
             _ => None,
         }
     }
@@ -1036,15 +1213,21 @@ impl Test {
     }
 }
 impl Program {
-    pub fn compile(source: &str, slots: u8, max: u32) -> Result<Self> {
+    pub fn compile(
+        source: &str,
+        slots: u8,
+        max: u32,
+        profile: u64,
+        report: &mut ResourceReport,
+    ) -> Result<Self> {
         if source.len() > 16384 || !(1..=4).contains(&slots) || max == 0 {
             return Err(NO);
         }
-        let (pattern, names, template) = match SparqlParser::new()
+        let query = SparqlParser::new()
             .with_preserved_path_sequences()
             .parse_query(source)
-            .map_err(|_| NO)?
-        {
+            .map_err(|_| NO)?;
+        let (mut pattern, names, template) = match query.clone() {
             Query::Ask {
                 dataset: None,
                 pattern,
@@ -1077,6 +1260,8 @@ impl Program {
             _ => return Err(NO),
         };
         let mut compiler = Compiler {
+            profile,
+            report,
             slots: slots as usize,
             vars: BTreeMap::new(),
             mentions: vec![],
@@ -1088,7 +1273,31 @@ impl Program {
             variable_predicate: false,
             ordered_comparison: false,
         };
-        let mut root = compiler.node(&pattern, &Context::default())?;
+        // A whole, deterministic public projection can be evaluated by
+        // both parties before setup. Its typed rows become statement
+        // parameters, with the usual exact multiplicity constraints.
+        let wide = profile != sparq_merkle_suite::columns::SCHEMA;
+        let public_order = if wide && names.is_some() {
+            public::take_order(&mut pattern)
+        } else {
+            None
+        };
+        let folded = if wide {
+            public::fold(query, &mut compiler)?
+        } else {
+            None
+        };
+        let is_folded = folded.is_some();
+        compiler.report.public_projection = is_folded;
+        let existence = if wide && names.is_none() && template.is_none() {
+            compiler.existence(&pattern)?
+        } else {
+            None
+        };
+        let mut root = match folded.or(existence) {
+            Some(leaf) => leaf,
+            None => compiler.node(&pattern, &Context::default())?,
+        };
         let mut output: Vec<_> = names.iter().flatten().map(|v| compiler.vars[v]).collect();
         if let Some(triples) = template {
             let mut ids = BTreeMap::new();
@@ -1136,12 +1345,35 @@ impl Program {
             )?;
             root = compiler.distinct(&Context::default(), root)?;
         }
-        let ordered = names.is_some() && root.order().is_some();
+        // A subquery order may determine a following slice. Only the
+        // outer SELECT's own ordering is part of the released sequence.
+        let mut result = &root;
+        while let Op::Slice(_, _, _, child) | Op::Distinct(child) = &result.op {
+            result = child;
+        }
+        let ordered = names.is_some()
+            && matches!(&result.op, Op::Project(child) if matches!(child.op,Op::Order(..)));
         let limit = if names.is_some() || !output.is_empty() {
-            (max as usize).min(root.bound)
+            root.live
         } else {
             0
         };
+        let public = root.reads.is_empty() && !compiler.named_graphs;
+        compiler.report.result_rows = limit;
+        if names.is_none() && output.is_empty() {
+            compiler.report.result_rows = 1;
+        }
+        if !public && limit > 0 {
+            compiler.report.check("result rows", limit, max as usize)?;
+        }
+        if root.reads.contains(&0) {
+            let size = table::page_capacity(0, profile);
+            compiler.report.check(
+                "merge comparisons",
+                size * size * compiler.slots * (compiler.slots - 1) / 2,
+                100_000,
+            )?;
+        }
         compiler.charge(root.bound * limit * output.len().max(1))?;
         if limit > 256 || compiler.params.len() > 256 {
             return Err(Error::Capacity);
@@ -1149,7 +1381,10 @@ impl Program {
         if compiler.variable_predicate && compiler.ordered_comparison {
             return Err(NO);
         }
-        let program = Self {
+        let mut program = Self {
+            profile,
+            public_order,
+            label_capacity: 5,
             requires_selection: compiler.requires_selection,
             ordered,
             root,
@@ -1160,21 +1395,46 @@ impl Program {
             output,
             slots: slots as usize,
         };
-        bounds::check(&program)?;
-        // Constant and VALUES-only queries have no private inputs. Refuse
-        // unrepresentable intermediate values before allocating setup keys.
-        // A named graph can depend on the issuer relation without page reads.
-        if program.root.reads.is_empty() && !compiler.named_graphs {
-            program.evaluate(&[]).map_err(|e| match e {
-                Error::Capacity => Error::Capacity,
-                _ => NO,
-            })?;
+        if !is_folded {
+            let blank_columns = bounds::check(&program, compiler.report)?;
+            if !public {
+                let labels = blank_columns * program.limit;
+                compiler.report.blank_labels = labels;
+                // More than one possible blank per triple can form
+                // arbitrary incident blank graphs during canonicalization.
+                if blank_columns > 1 {
+                    compiler
+                        .report
+                        .check("interacting blank labels", labels, 5)?;
+                }
+                program.label_capacity = labels.max(5);
+            }
+        }
+        let public_answer = if public {
+            Some(
+                program
+                    .evaluate(&[])
+                    .map_err(|e| match e {
+                        Error::Capacity => Error::Capacity,
+                        _ => NO,
+                    })?
+                    .1,
+            )
+        } else {
+            None
+        };
+        compiler.report.answer(&program, public_answer.as_ref())?;
+        if program.limit > 0 {
+            compiler
+                .report
+                .check("result rows", compiler.report.result_rows, max as usize)?;
         }
         Ok(program)
     }
 }
 
 const VERTICES: usize = 16;
+const ANCHORED_EDGES: usize = 32;
 
 fn nullable(path: &Path) -> bool {
     match path {
@@ -1186,7 +1446,7 @@ fn nullable(path: &Path) -> bool {
     }
 }
 
-impl Compiler {
+impl Compiler<'_> {
     fn distinct(&mut self, c: &Context, a: Node) -> Result<Node> {
         let (schema, bound) = (a.schema.clone(), a.bound);
         self.charge(bound * bound * schema.len().max(1) / 2)?;
@@ -1246,10 +1506,11 @@ impl Compiler {
                 } else {
                     unreachable!()
                 };
+                let page = self.access(page, c, &s, &pred);
                 let bound = match c.graph {
                     Some(Atom::Param(_)) => self.slots,
-                    Some(_) => PAGES[page].1,
-                    None => PAGES[page].1 * self.slots,
+                    Some(_) => table::page_capacity(page, self.profile),
+                    None => table::page_capacity(page, self.profile) * self.slots,
                 };
                 let hide = pred.variable();
                 let atoms = [s, pred, o];
@@ -1286,10 +1547,16 @@ impl Compiler {
                 {
                     return Err(NO);
                 }
-                // The edge table enumerates graph vertices. A nullable edge
-                // inside + could also match a fixed, absent endpoint.
+                // Repeating an optional or reflexive edge at least once
+                // yields its reflexive transitive closure. Normalize before
+                // constructing the graph domain (incl. absent fixed ends).
                 if matches!(p, Path::OneOrMore(_)) && nullable(a) {
-                    return Err(NO);
+                    return match &**a {
+                        Path::ZeroOrOne(inner) | Path::ZeroOrMore(inner) => {
+                            self.path(c, s, &Path::ZeroOrMore(inner.clone()), o)
+                        }
+                        _ => Err(NO),
+                    };
                 }
                 let (x, y) = (self.fresh(), self.fresh());
                 let edge = self.path(
@@ -1301,23 +1568,26 @@ impl Compiler {
                     a,
                     Atom::Var(y),
                 )?;
-                // Every solution introduces at most two endpoints.
-                if edge.bound * 2 > VERTICES {
-                    return Err(Error::Capacity);
-                }
+                let fixed = s.variable().is_none() || o.variable().is_none();
+                let max_edges = if fixed { ANCHORED_EDGES } else { VERTICES / 2 };
+                self.report.path_edges = max_edges;
+                self.report.check("closure edges", edge.bound, max_edges)?;
                 let zero = !matches!(p, Path::OneOrMore(_));
                 let star = !matches!(p, Path::ZeroOrOne(_));
-                let cap = if c.graph.is_some() {
-                    64
+                let cap = table::page_capacity(0, self.profile)
+                    * if c.graph.is_some() { 1 } else { self.slots };
+                let scan_nodes = zero && s.variable().is_some() && o.variable().is_some();
+                let bound = if fixed {
+                    self.charge(edge.bound.pow(2) * (if star { edge.bound + 2 } else { 2 }))?;
+                    edge.bound + usize::from(zero)
                 } else {
-                    64 * self.slots
+                    self.charge(
+                        edge.bound * VERTICES * 20
+                            + VERTICES.pow(3)
+                            + if scan_nodes { 2 * cap * cap } else { 0 },
+                    )?;
+                    VERTICES * VERTICES + usize::from(zero) + if scan_nodes { 2 * cap } else { 0 }
                 };
-                let bound = VERTICES * VERTICES + if zero { 2 * cap + 1 } else { 0 };
-                self.charge(
-                    edge.bound * VERTICES * 20
-                        + VERTICES.pow(3)
-                        + if zero { 2 * cap * cap } else { 0 },
-                )?;
                 self.build(
                     c,
                     Op::Closure(s, o, x, y, zero, star, Box::new(edge)),

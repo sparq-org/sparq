@@ -98,7 +98,13 @@ fn exchange() {
     let hp = cache.prefetch(hv.digest(), &hidden.encode()).unwrap();
     let hr = request(hv.digest());
     let he = hp
-        .prove(&hr, &hr.domain, &[imported(1, &[], false)], |_| Some(0))
+        .prove(
+            &hr,
+            &hr.domain,
+            &[imported(1, &[], false)],
+            |_| Some(0),
+            |_, _| true,
+        )
         .unwrap();
     let setup = Setup::generate_for(&template(&SigningKey::ed25519([7; 32]))).unwrap();
     let v = setup.verifier().unwrap();
@@ -125,19 +131,37 @@ fn exchange() {
         let other = native(&key, 2, &["2009-05-23", "2010-01-01"]);
         let wallet = [Imported::import_linkable(&doc).unwrap()];
         assert!(matches!(
-            local.present(&approved, &r.domain, &wallet, || 5, |_| Some(0)),
+            local.present(
+                &approved,
+                &r.domain,
+                &wallet,
+                crate::tests::Clock::new(5).slot(),
+                |_| Some(0)
+            ),
             Err(Error::Refused)
         ));
         assert!(approved
-            .prove_many(req, &r.domain, &wallet, &inputs, |_| None)
+            .prove_many(req, &r.domain, &wallet, &inputs, |_| None, |_, _| true)
             .is_err());
         assert!(approved
-            .prove_many(req, &r.domain, &[imported(1, &[], false)], &inputs, |_| {
-                Some(vec![0])
-            })
+            .prove_many(
+                req,
+                &r.domain,
+                &[imported(1, &[], false)],
+                &inputs,
+                |_| { Some(vec![0]) },
+                |_, _| true
+            )
             .is_err());
         let e = approved
-            .prove_many(req, &r.domain, &wallet, &inputs, |_| Some(vec![0]))
+            .prove_many(
+                req,
+                &r.domain,
+                &wallet,
+                &inputs,
+                |_| Some(vec![0]),
+                |_, _| true,
+            )
             .unwrap();
         assert!(e.answer);
         assert_eq!(e.proof.len(), req.proof_len());
@@ -175,7 +199,14 @@ fn exchange() {
         for c in [&doc, &other, &native(&key, 3, &[])] {
             let w = [Imported::import_linkable(c).unwrap()];
             let wire = local
-                .present_many(&approved, &r.domain, &w, &inputs, || 5, |_| Some(vec![0]))
+                .present_many(
+                    &approved,
+                    &r.domain,
+                    &w,
+                    &inputs,
+                    crate::tests::Clock::new(5).slot(),
+                    |_| Some(vec![0]),
+                )
                 .unwrap();
             let store = Once::default();
             assert!(fresh.verify(&v, &wire, &r.domain, &store).is_err());
@@ -203,5 +234,132 @@ fn exchange() {
         }
         assert_eq!(sizes.len(), 2);
         assert_eq!(sizes[0], sizes[1]);
+    }
+}
+
+#[test]
+#[ignore = "two-slot checked setup and proofs, run with --release"]
+fn canonical_pair_order_and_all_slot_checks() {
+    let snapshot = checks::snapshot();
+    let mut req = checks::policy(&snapshot);
+    req.trust_list = None;
+    req.issuers.truncate(1);
+    req.min_credentials = 2;
+    req.max_credentials = 2;
+    req.max_bytes = 16384;
+    req.issuers[0].key = IssuerKey::Linkable(SigningKey::ed25519([8; 32]).public_key());
+    let setup = Setup::generate_for(&req).unwrap();
+    let owner = setup.verifier().unwrap();
+    req.verification_key = owner.digest();
+    let approved = HolderCache::default()
+        .prefetch(owner.digest(), &setup.encode())
+        .unwrap();
+    let keys = [keypair_from_seed(&[9; 32])];
+    for sign in [SigningKey::ed25519, SigningKey::ml_dsa44] {
+        let secret = sign([8; 32]);
+        let key = secret.public_key();
+        req.issuers[0].key = IssuerKey::Linkable(key.clone());
+        let source = checks::checked(1, Some(9), 8);
+        let second = source.document.replace("1990-01-01", "2015-12-31");
+        let issue = |doc: &str, salt: u8| {
+            link::issue(doc, &issuer(1).method, &secret, [salt; 32], source.times).unwrap()
+        };
+        let docs = [issue(&source.document, 10), issue(&second, 11)];
+        let wallet = docs
+            .each_ref()
+            .map(|d| Imported::import_linkable(d).unwrap());
+        let messages = docs.each_ref().map(|d| link::open(d).unwrap().1);
+        let hi = usize::from(messages[0] < messages[1]);
+        let order = vec![hi, 1 - hi];
+        let agreement = Agreement::create(&[&wallet[hi], &wallet[1 - hi]]).unwrap();
+        req.input_commitment = Some(agreement.commitment);
+        let inputs = Inputs {
+            allow_linkable: true,
+            keys: &keys,
+            snapshots: std::slice::from_ref(&snapshot),
+            agreement: Some(&agreement),
+        };
+        let stored = StoredRequest::create(req.clone(), &owner, [7; 32]).unwrap();
+        let local = StoredRequest::read(stored.bytes(), req.issuers.clone(), &approved).unwrap();
+        let r = local.request();
+        let evidence = approved
+            .prove_many(
+                r,
+                &r.domain,
+                &wallet,
+                &inputs,
+                |_| Some(order.clone()),
+                |_, _| true,
+            )
+            .unwrap();
+        owner.verify(r, &evidence).unwrap();
+        assert_eq!(evidence.commitment, agreement.commitment);
+        let len = 32 + key.signature_bytes();
+        assert_eq!(evidence.proof.len(), 128 + 2 * len);
+        for (pair, i) in evidence.proof[128..].chunks_exact(len).zip([1 - hi, hi]) {
+            assert_eq!(
+                pair[..32],
+                sparq_merkle_suite::poseidon::field_bytes(messages[i])
+            );
+            assert_eq!(pair[32..], docs[i].signature);
+        }
+        for swap in [true, false] {
+            let mut bad = evidence.clone();
+            let (first, last) = bad.proof[128..].split_at_mut(len);
+            if swap {
+                first.swap_with_slice(last);
+            } else {
+                last.copy_from_slice(first);
+            }
+            assert_eq!(owner.verify(r, &bad), Err(Error::Credential));
+        }
+        let wire = local
+            .present_many(
+                &approved,
+                &r.domain,
+                &wallet,
+                &inputs,
+                crate::tests::Clock::new(5).slot(),
+                |_| Some(vec![1 - hi, hi]),
+            )
+            .unwrap();
+        let a = stored
+            .verify(&owner, &wire, &r.domain, &Once::default())
+            .unwrap();
+        let merged =
+            sparq_core::Graph::load_str(&(source.document.clone() + &second), "ntriples").unwrap();
+        assert_eq!(a.answer, sparq_engine::ask(&merged, &r.query).unwrap());
+        assert!(a.answer);
+        // The other credential has no qualifying date. Its status still matters.
+        let mut revoked = checks::checked(1, Some(9), 0);
+        revoked.document = revoked.document.replace("1990-01-01", "2015-12-31");
+        let invalid = Imported::import_linkable(&issue(&revoked.document, 12)).unwrap();
+        let w = [wallet[0].clone(), invalid];
+        let mut no_agreement = r.clone();
+        no_agreement.input_commitment = None;
+        let unpinned = Inputs {
+            agreement: None,
+            ..inputs
+        };
+        assert!(approved
+            .prove_many(
+                &no_agreement,
+                &r.domain,
+                &w,
+                &unpinned,
+                |_| Some(vec![0, 1]),
+                |_, _| true
+            )
+            .is_err());
+        assert!(approved
+            .prove_many(
+                &no_agreement,
+                &r.domain,
+                &wallet,
+                &unpinned,
+                |_| Some(vec![0, 0]),
+                |_, _| true
+            )
+            .is_err());
     }
 }

@@ -23,7 +23,7 @@ fn method(m: Method) -> &'static dyn ProofMethod {
                 let key = sparq_zk_exact::HolderCache::default()
                     .prefetch(owner.digest(), &setup.encode())
                     .unwrap();
-                ExactG16::new(owner, key, fixtures::AUDIENCE, |_| Some(0)).unwrap()
+                ExactG16::new(owner, key, fixtures::AUDIENCE, |_| Some(0), |_, _| true).unwrap()
             })
         }
         Method::Circuit => unreachable!("needs nargo and bb"),

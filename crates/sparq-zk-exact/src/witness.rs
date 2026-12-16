@@ -199,7 +199,18 @@ impl Relation {
                 })
                 .ok_or(Error::Issuer)?;
             messages.push(c.message);
-            if plan.program.is_some() {
+            slot.subject_date = o.subject_date;
+            if matches!(plan.view, crate::admission::View::Subject) {
+                if o.subject_date == 0 {
+                    return Err(Error::Credential);
+                }
+                answer = o.subject_date <= plan.cutoff;
+                slot.date_digest = c.date_digest;
+                slot.table.roots = o.table.roots;
+                for (dst, src) in slot.table.directories.iter_mut().zip(&o.table.directories) {
+                    dst.root = src.root;
+                }
+            } else if plan.program.is_some() {
                 slot.table = o.table.clone();
                 slot.date_digest = c.date_digest;
                 slot.authorization[7] = crate::statement::issuer_id(&o.issuer);
@@ -210,6 +221,9 @@ impl Relation {
                     .fold(false, |acc, &d| acc | ((d != 0) & (d <= plan.cutoff)));
                 answer |= plan.accepts(&o.issuer) & (plan.issuer_only() | hit);
                 slot.table.roots = o.table.roots;
+                for (dst, src) in slot.table.directories.iter_mut().zip(&o.table.directories) {
+                    dst.root = src.root;
+                }
                 slot.dates = o.dates;
             }
             slot.schema = o.schema;
@@ -321,19 +335,25 @@ fn revealed_pairs(selected: &[&Imported]) -> Vec<u8> {
 }
 
 impl Approved {
-    /// Evidence only. Supply the authenticated peer origin independently.
-    /// Consent authorizes either answer and selects one local wallet index.
-    /// The carrier enforces time, byte bounds and replay protection.
+    /// Local evidence only. Selection permits wallet access. Consent
+    /// follows successful proving and self-verification. Use the scheduled
+    /// presentation service for transport, time, size and replay checks.
     pub fn prove(
         &self,
         req: &Request,
         origin: &str,
         wallet: &[Imported],
-        consent: impl FnOnce(&Request) -> Option<usize>,
+        select: impl FnOnce(&Request) -> Option<usize>,
+        consent: impl FnOnce(&Request, &Evidence) -> bool,
     ) -> Result<Evidence> {
-        self.prove_many(req, origin, wallet, &Inputs::default(), |r| {
-            consent(r).map(|i| vec![i])
-        })
+        self.prove_many(
+            req,
+            origin,
+            wallet,
+            &Inputs::default(),
+            |r| select(r).map(|i| vec![i]),
+            consent,
+        )
     }
 
     pub fn prove_many(
@@ -342,7 +362,23 @@ impl Approved {
         origin: &str,
         wallet: &[Imported],
         inputs: &Inputs<'_>,
-        consent: impl FnOnce(&Request) -> Option<Vec<usize>>,
+        select: impl FnOnce(&Request) -> Option<Vec<usize>>,
+        consent: impl FnOnce(&Request, &Evidence) -> bool,
+    ) -> Result<Evidence> {
+        let evidence = self.prepare_many(req, origin, wallet, inputs, select)?;
+        if !consent(req, &evidence) {
+            return Err(Error::Refused);
+        }
+        Ok(evidence)
+    }
+
+    pub(crate) fn prepare_many(
+        &self,
+        req: &Request,
+        origin: &str,
+        wallet: &[Imported],
+        inputs: &Inputs<'_>,
+        select: impl FnOnce(&Request) -> Option<Vec<usize>>,
     ) -> Result<Evidence> {
         if (req.link_key().is_some() && !inputs.allow_linkable)
             || origin != req.domain
@@ -351,7 +387,12 @@ impl Approved {
             return Err(Error::Refused);
         }
         let plan = req.admit(self.digest()).map_err(|_| Error::Refused)?;
-        let indices = consent(req).ok_or(Error::Refused)?;
+        // Compile the request independently. Structural equality omits
+        // term values and cannot by itself establish matrix equality.
+        if crate::artifacts::local(req.shape_for(&plan)).digest() != self.matrix_digest {
+            return Err(Error::Refused);
+        }
+        let indices = select(req).ok_or(Error::Refused)?;
         if indices.len() < req.min_credentials as usize
             || indices.len() > req.max_credentials as usize
         {
@@ -408,6 +449,7 @@ impl Approved {
             .try_into()
             .map_err(|_| Error::Commitment)?;
         let assignment = relation.assign(self.template.variables)?;
+        self.template.check(&assignment)?;
         let m = &self.template.matrices;
         let proof = Groth16::<Bn254>::create_proof_with_reduction_and_matrices(
             &self.pk,

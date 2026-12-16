@@ -4,7 +4,7 @@
 mod admission;
 mod artifacts;
 mod plan;
-pub use plan::{Construct, Select};
+pub use plan::{Construct, Intermediate, ResourceReport, Select, Width};
 mod r1cs;
 mod relation;
 pub mod service;
@@ -18,8 +18,8 @@ pub use status::Snapshot;
 pub use witness::{Agreement, Evidence, Imported, Inputs};
 
 pub const METHOD: &str = "urn:sparq:vcq:method:exact-g16:v1";
-pub const LINKABLE_METHOD: &str = "urn:sparq:vcq:method:exact-g16-linkable:v1";
-pub const PROFILE: &str = "algebra-64-bn254-v5";
+pub const LINKABLE_METHOD: &str = "urn:sparq:vcq:method:exact-g16-linkable:compact:v2";
+pub const PROFILE: &str = "algebra-bn254-v6";
 pub type Digest = [u8; 32];
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Error {

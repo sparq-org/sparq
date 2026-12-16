@@ -27,12 +27,12 @@ fn integer(n: Wire) -> Result<Cell> {
     Cell::number(n * Fr::from(SCALE), Bit::FALSE, Bit::FALSE)
 }
 fn magnitude(v: &Wire) -> Result<(Wire, Bit)> {
-    let bits = (v + Fr::from(1u128 << 109)).bounded_bits(110)?;
-    let negative = !&bits[109];
+    let bits = (v + Fr::from(1u128 << 125)).bounded_bits(126)?;
+    let negative = !&bits[125];
     Ok((negative.select(&(constant(0) - v), v)?, negative))
 }
 
-// Divide nonnegative n < 2^218 by 0 < d < 2^109. The prover suggests
+// Divide nonnegative n < 2^250 by 0 < d < 2^125. The prover suggests
 // q, but both sides of 0 <= n - qd < d are independently bounded.
 fn divmod(n: &Wire, d: &Wire) -> Result<(Wire, Wire)> {
     let hint = || {
@@ -64,10 +64,10 @@ fn divmod(n: &Wire, d: &Wire) -> Result<(Wire, Wire)> {
     Ok((q, r))
 }
 fn checked_remainder(n: &Wire, d: &Wire, q: &Wire) -> Result<Wire> {
-    let _ = q.bounded_bits(109)?;
+    let _ = q.bounded_bits(125)?;
     let r = n - q * d;
-    let _ = r.bounded_bits(109)?;
-    let _ = (d - &r - constant(1)).bounded_bits(109)?;
+    let _ = r.bounded_bits(125)?;
+    let _ = (d - &r - constant(1)).bounded_bits(125)?;
     Ok(r)
 }
 fn math(op: char, x: Cell, y: Cell, live: &Bit) -> Result<Cell> {
@@ -93,8 +93,8 @@ fn math(op: char, x: Cell, y: Cell, live: &Bit) -> Result<Cell> {
                 r.require_zero()?;
                 q
             } else {
-                let bits = (&r + &r - &b + Fr::from(1u128 << 110)).bounded_bits(111)?;
-                q + Wire::from(bits[110].clone())
+                let bits = (&r + &r - &b + Fr::from(1u128 << 126)).bounded_bits(127)?;
+                q + Wire::from(bits[126].clone())
             };
             (na ^ nb).select(&(constant(0) - &q), &q)?
         }
@@ -135,7 +135,7 @@ fn temporal(f: &Function, x: &Cell, live: &Bit) -> Result<Cell> {
     let zoned = x.is(DATETIME)?;
     let ok = live & (&zoned | x.is(LOCAL_TIME)?);
     let code = ok.select(&(&x.id - Fr::from(TIME_BASE)), &constant(0))?;
-    let bits = code.bounded_bits(52)?;
+    let bits = code.bounded_bits(64)?;
     let field = |a, b| Bit::le_bits_to_fp(&bits[a..b]);
     let result = match f {
         Tz | Timezone => {
@@ -168,7 +168,11 @@ fn temporal(f: &Function, x: &Cell, live: &Bit) -> Result<Cell> {
                 )?
             }
         }
-        Seconds => Cell::number(field(34, 40)? * Fr::from(SCALE), Bit::FALSE, Bit::TRUE)?,
+        Seconds => {
+            let fractional = &bits[62] | &bits[63];
+            let v = field(34, 40)? * Fr::from(SCALE) + field(52, 62)? * Fr::from(SCALE / 1000);
+            Cell::number(v, fractional.clone(), !fractional)?
+        }
         _ => integer(match f {
             Year => field(0, 14)?,
             Month => field(14, 18)?,
@@ -270,7 +274,7 @@ mod tests {
                 Fr::from(4),
                 Fr::from(6),
                 -Fr::from(1),
-                Fr::from(1u128 << 109),
+                Fr::from(1u128 << 125),
             ] {
                 assert!(!accepts(n, 3, wrong));
             }

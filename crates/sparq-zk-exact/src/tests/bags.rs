@@ -1,4 +1,5 @@
 mod domains;
+mod windows;
 use super::*;
 use crate::artifacts::local;
 use checks::valid;
@@ -37,9 +38,9 @@ _:b <urn:local> "01"^^<http://www.w3.org/2001/XMLSchema#integer> .
 fn req(q: &str, slots: u8) -> Request {
     let mut r = request([1; 32]);
     r.query = format!("{PREFIX}{q}");
-    r.max_results = 8;
+    r.max_results = 256;
     r.max_credentials = slots;
-    r.max_bytes = 65536;
+    r.max_bytes = 1 << 20;
     r
 }
 fn evaluate(r: &Request, w: &[&Imported]) -> Relation {
@@ -307,7 +308,7 @@ fn table_and_multiplicity() {
     let mut small = r.clone();
     small.max_results = 2;
     assert!(matches!(
-        Relation::prepare(&small, &small.admit(small.verification_key).unwrap(), &c),
+        small.admit(small.verification_key),
         Err(Error::Capacity)
     ));
 }
@@ -316,7 +317,8 @@ fn table_and_multiplicity() {
 fn admission_and_shape() {
     for (q, ok) in [
         ("ASK { ?s ?p ?o }", true),
-        ("SELECT * { ?s ?p ?o }", true),
+        ("SELECT ?s ?p { ?s ?p ?o }", true),
+        ("SELECT * { ?s ?p ?o }", false),
         ("ASK FROM <urn:x> { ?s ?p ?o }", false),
         ("ASK { SERVICE <urn:x> { ?s ?p ?o } }", false),
         ("SELECT * { ?s ?p ?o } ORDER BY ?p", false),
@@ -443,7 +445,13 @@ fn exchange_and_layout() {
             let credential = payments(i as u8 + 1, mask);
             let wallet = [Imported::import(&credential).unwrap()];
             let wire = local
-                .present(&key, &r.domain, &wallet, || 4, |_| Some(0))
+                .present(
+                    &key,
+                    &r.domain,
+                    &wallet,
+                    crate::tests::Clock::new(4).slot(),
+                    |_| Some(0),
+                )
                 .unwrap();
             let doc: serde_json::Value = serde_json::from_slice(&wire).unwrap();
             if q == B {
@@ -457,7 +465,9 @@ fn exchange_and_layout() {
                     .is_err());
             }
             if i == 0 {
-                let e = key.prove(&r, &r.domain, &wallet, |_| Some(0)).unwrap();
+                let e = key
+                    .prove(&r, &r.domain, &wallet, |_| Some(0), |_, _| true)
+                    .unwrap();
                 owner.verify(&r, &e).unwrap();
                 for offset in [0, 32, 96] {
                     let mut altered = e.clone();
@@ -471,15 +481,19 @@ fn exchange_and_layout() {
                 wrong.query = req(if q == C { D } else { C }, 1).query;
                 assert!(owner.verify(&wrong, &e).is_err());
                 assert!(key
-                    .prove(&wrong, &r.domain, &wallet, |_| panic!(
-                        "shape before selection"
-                    ))
+                    .prove(
+                        &wrong,
+                        &r.domain,
+                        &wallet,
+                        |_| panic!("shape before selection"),
+                        |_, _| true
+                    )
                     .is_err());
                 if q == B {
                     let mut alternate = r.clone();
                     alternate.query = alternate.query.replace("true", "false");
                     let positive = key
-                        .prove(&alternate, &r.domain, &wallet, |_| Some(0))
+                        .prove(&alternate, &r.domain, &wallet, |_| Some(0), |_, _| true)
                         .unwrap();
                     assert!(positive.answer);
                     assert!(owner.verify(&r, &positive).is_err());
@@ -626,16 +640,12 @@ fn differential_breadth() {
     for q in MORE {
         let r = req(q, 1);
         let p = evaluate(&r, &[&c]);
-        // REDUCED allows the engine to keep duplicates. This profile chooses
-        // the fully deduplicated member of that permitted result family.
-        let mut oracle = r.clone();
-        oracle.query = oracle.query.replace("REDUCED", "DISTINCT");
-        compare(&oracle, &graph, &p);
+        compare(&r, &graph, &p);
         if q.contains("ORDER BY") && !q.contains("{ { SELECT") {
             if let Some(s) = &p.statement.release.select {
                 assert_eq!(
                     s.rows,
-                    sparq_engine::query(&graph, &oracle.query).unwrap().rows,
+                    sparq_engine::query(&graph, &r.query).unwrap().rows,
                     "{q}"
                 );
             }
@@ -644,6 +654,39 @@ fn differential_breadth() {
 }
 #[test]
 fn typed_refusals() {
+    {
+        let r = req("ASK { <urn:absent> (:account?)+ <urn:absent> }", 1);
+        let doc = payments(1, 7);
+        let p = evaluate(&r, &[&Imported::import(&doc).unwrap()]);
+        compare(
+            &r,
+            &sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap(),
+            &p,
+        );
+        assert!(valid(&local(r.shape().unwrap()), p));
+    }
+    {
+        let r = req("SELECT REDUCED ?v { ?s :amount ?v } ORDER BY ?s", 1);
+        let doc = payments(1, 7);
+        let p = evaluate(&r, &[&Imported::import(&doc).unwrap()]);
+        compare(
+            &r,
+            &sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap(),
+            &p,
+        );
+        assert!(valid(&local(r.shape().unwrap()), p));
+    }
+    {
+        let r = req("SELECT DISTINCT ?v { ?s :amount ?v } ORDER BY ?s", 1);
+        let doc = payments(1, 7);
+        let p = evaluate(&r, &[&Imported::import(&doc).unwrap()]);
+        compare(
+            &r,
+            &sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap(),
+            &p,
+        );
+        assert!(valid(&local(r.shape().unwrap()), p));
+    }
     for q in [
         "DESCRIBE <urn:x>",
         "SELECT * FROM <urn:x> WHERE {?s ?p ?o}",
@@ -651,9 +694,6 @@ fn typed_refusals() {
         "ASK { SERVICE SILENT <urn:x> { ?s ?p ?o } }",
         "ASK { SERVICE <urn:x> {} }",
         "INSERT DATA { <urn:s> :p 3 }",
-        "SELECT DISTINCT ?v { ?s :amount ?v } ORDER BY ?s",
-        "SELECT REDUCED ?v { ?s :amount ?v } ORDER BY ?s",
-        "ASK { <urn:absent> (:account?)+ <urn:absent> }",
         "SELECT (1.5e2 * 1.5e1 AS ?v) {}",
         "SELECT (?x * ?x AS ?v) { VALUES ?x {0.000000000000000001} }",
         "SELECT (UCASE(?s) AS ?v) { VALUES ?s {'straße'} }",
@@ -697,7 +737,12 @@ fn typed_refusals() {
             "{q}"
         );
     }
-    let r = req("CONSTRUCT {?s :x ?v} WHERE {?s :missing ?v}", 1);
+    let connected = req("CONSTRUCT {?s :x ?v} WHERE {?s :missing ?v}", 1);
+    assert!(matches!(
+        connected.admit(connected.verification_key),
+        Err(Error::Capacity)
+    ));
+    let r = req("CONSTRUCT {<urn:out> :x ?v} WHERE {?s :missing ?v}", 1);
     let result = evaluate(&r, &[&imported(1, &[], false)]);
     assert!(!result.statement.answer);
     assert!(result.statement.release.graph.unwrap().is_empty());
@@ -772,7 +817,14 @@ fn closure_never_drops_excess_vertices() {
         let graph = sparq_core::Graph::load_str(&credential.document, "ntriples").unwrap();
         let r = req("ASK { <urn:s0> :category+ <urn:o0> }", 1);
         assert!(sparq_engine::ask(&graph, &r.query).unwrap());
-        assert!(matches!(r.admit(r.verification_key), Err(Error::Capacity)));
+        let actual = evaluate(&r, &[&Imported::import(&credential).unwrap()]);
+        assert!(actual.statement.answer);
+        assert!(valid(&local(r.shape().unwrap()), actual));
+        let unanchored = req("ASK { ?s :category+ ?o }", 1);
+        assert!(matches!(
+            unanchored.admit(unanchored.verification_key),
+            Err(Error::Capacity)
+        ));
     }
 }
 

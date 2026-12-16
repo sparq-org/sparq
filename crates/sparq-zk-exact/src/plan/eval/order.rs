@@ -44,16 +44,25 @@ impl Database {
         &self,
         rows: &mut [Row],
         keys: &[(Expr, bool)],
+        source: &Node,
         outer: &Row,
         graph: Option<usize>,
     ) -> Result<()> {
         let mut data = vec![];
-        for row in rows.iter_mut() {
+        for (i, row) in rows.iter_mut().enumerate() {
             row.order = constant(0);
             let r = row.merge(outer)?;
             data.push(
                 keys.iter()
-                    .map(|(e, _)| key(&self.expr(e, &r, graph)?, &r.live))
+                    .map(|(e, _)| {
+                        if let Some(all) = source
+                            .subject_page(e)
+                            .and_then(|p| self.subject_keys.get(&p))
+                        {
+                            return Ok(all[i].clone());
+                        }
+                        Ok(vec![key(&self.expr(e, &r, graph)?, &r.live)?])
+                    })
                     .collect::<Result<Vec<_>>>()?,
             );
         }
@@ -69,9 +78,11 @@ impl Database {
                     } else {
                         (&data[i][k], &data[j][k])
                     };
-                    let bits = (a - b + Fr::from(2).pow([246])).bounded_bits(247)?;
-                    before |= &eq & !&bits[246];
-                    eq &= a.is_eq(b)?;
+                    for (x, y) in a.iter().zip(b) {
+                        let bits = (x - y + Fr::from(2).pow([246])).bounded_bits(247)?;
+                        before |= &eq & !&bits[246];
+                        eq &= x.is_eq(y)?;
+                    }
                 }
                 let both = &rows[i].live & &rows[j].live;
                 rows[j].order += Wire::from(&both & &before);
@@ -121,6 +132,48 @@ pub(super) fn slice(
     ordered: bool,
     keys: &[Vec<Wire>],
 ) -> Result<()> {
+    if start >= end {
+        for row in rows {
+            row.live = Bit::FALSE;
+        }
+        return Ok(());
+    }
+    if start == 0 && end >= rows.len() {
+        return Ok(());
+    }
+    // For a top-one window track the current minimum, then walk the
+    // replacement bits backwards to select just its last update. On
+    // equality the first occurrence survives, as in the full rank pass.
+    if start == 0 && end == 1 && !rows.is_empty() {
+        let mut any = Bit::FALSE;
+        let mut best = vec![constant(0); keys[0].len()];
+        let mut rank = constant(0);
+        let mut updates = vec![];
+        for (row, tuple) in rows.iter().zip(keys) {
+            let (mut less, mut equal) = if ordered {
+                (small_lt(&row.order, &rank)?, row.order.is_eq(&rank)?)
+            } else {
+                (Bit::FALSE, Bit::TRUE)
+            };
+            for (v, b) in tuple.iter().zip(&best) {
+                less |= &equal & before(v, b)?;
+                equal &= v.is_eq(b)?;
+            }
+            let replace = &row.live & (!&any | less);
+            any |= &row.live;
+            rank = replace.select(&row.order, &rank)?;
+            for (v, b) in tuple.iter().zip(&mut best) {
+                *b = replace.select(v, b)?;
+            }
+            updates.push(replace);
+        }
+        let mut earlier = Bit::TRUE;
+        for (row, pick) in rows.iter_mut().zip(updates).rev() {
+            row.live = &earlier & &pick;
+            earlier &= !pick;
+        }
+        return Ok(());
+    }
     let mut ranks = vec![constant(0); rows.len()];
     for (i, r) in rows.iter().enumerate() {
         for (j, other) in rows[..i].iter().enumerate() {

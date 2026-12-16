@@ -1,0 +1,140 @@
+//! The bounds below are accumulated during lowering, before wallet access.
+use super::*;
+use sparq_merkle_suite::columns;
+
+/// Physical storage and maximum live occurrences, in lowering order.
+#[derive(Debug, Clone)]
+pub struct Intermediate {
+    pub operator: &'static str,
+    pub physical_rows: usize,
+    pub live_rows: usize,
+    pub variables: usize,
+}
+
+/// Upper bounds for an expression that can depend on a credential.
+#[derive(Debug, Clone)]
+pub struct Width {
+    pub magnitude_scaled: u128,
+    pub fractional_digits: u32,
+    pub lexical_bytes: usize,
+    pub iri_bytes: usize,
+}
+
+/// The query preview counts encoded answer bytes. Request previews include
+/// the carrier, proof and any pinned trust-list content as well.
+#[derive(Default, Debug, Clone)]
+pub struct ResourceReport {
+    pub schema: u64,
+    pub slots: u8,
+    pub triples_per_slot: usize,
+    pub lexical_bytes: usize,
+    pub iri_bytes: usize,
+    pub path_edges: usize,
+    pub steps: Vec<Intermediate>,
+    pub expressions: Vec<Width>,
+    pub public_projection: bool,
+    pub result_rows: usize,
+    pub blank_labels: usize,
+    pub work: usize,
+    pub encoded_bytes: usize,
+    pub first_failure: Option<String>,
+}
+impl ResourceReport {
+    pub(crate) fn profile(&mut self, schema: u64, slots: u8) -> Result<()> {
+        self.schema = schema;
+        self.slots = slots;
+        self.triples_per_slot = columns::capacity(schema).ok_or(Error::Issuer)?;
+        self.lexical_bytes = columns::WIDE_TEXT_BYTES;
+        self.iri_bytes = columns::WIDE_IRI_BYTES;
+        self.path_edges = VERTICES / 2;
+        Ok(())
+    }
+    pub(crate) fn check(&mut self, name: &str, n: usize, max: usize) -> Result<()> {
+        if n > max {
+            self.first_failure
+                .get_or_insert_with(|| format!("{name} {n} > {max}"));
+            return Err(Error::Capacity);
+        }
+        Ok(())
+    }
+    pub(crate) fn finish(mut self, r: Result<crate::Plan>) -> Self {
+        if let Err(e) = r {
+            self.first_failure.get_or_insert_with(|| format!("{e:?}"));
+        }
+        self
+    }
+    pub(super) fn step(
+        &mut self,
+        op: &Op,
+        physical_rows: usize,
+        live_rows: usize,
+        variables: usize,
+    ) {
+        let operator = match op {
+            Op::Scan(..) => "scan",
+            Op::Values(..) => "values",
+            Op::Filter(..) => "filter",
+            Op::Project(..) => "project",
+            Op::Extend(..) => "extend",
+            Op::Order(..) => "order",
+            Op::Distinct(..) => "distinct",
+            Op::Slice(_, _, Some(_), _) => "quantity slice",
+            Op::Slice(..) => "slice",
+            Op::Hide(..) => "hide",
+            Op::Closure(..) => "closure",
+            Op::Construct(..) => "construct",
+            Op::Group(..) => "group",
+            Op::Graph(..) => "graph",
+            Op::Binary(t, ..) => match t {
+                Binary::Join => "join",
+                Binary::Semi => "semijoin",
+                Binary::Minus => "minus",
+                Binary::Union => "union",
+                Binary::Optional(_) => "left join",
+            },
+        };
+        self.steps.push(Intermediate {
+            operator,
+            physical_rows,
+            live_rows,
+            variables,
+        });
+    }
+
+    pub(super) fn answer(&mut self, p: &Program, public: Option<&Release>) -> Result<()> {
+        if let Some(r) = public {
+            if let Some(s) = &r.select {
+                self.result_rows = s.rows.len();
+                self.encoded_bytes = s.json().to_string().len();
+            } else if let Some(g) = &r.graph {
+                self.result_rows = g.len();
+                self.encoded_bytes = g.json().to_string().len();
+            }
+            return Ok(());
+        }
+        // A JSON escape takes at most six bytes per input byte. Issued
+        // literals have a bounded language tag or a known datatype. The
+        // only longer literal is a canonical ASCII holder key. Legal IRIs
+        // contain neither JSON escapes nor control characters.
+        let term = 1152.max(
+            p.params
+                .iter()
+                .map(|v| 128 + 6 * v.to_string().len())
+                .max()
+                .unwrap_or(0),
+        );
+        if let Some(names) = &p.names {
+            let head = p.blank().select.unwrap().json().to_string().len();
+            let row = 3 + names
+                .iter()
+                .map(|name| term + 4 + 6 * name.len())
+                .sum::<usize>();
+            self.encoded_bytes = head + row * self.result_rows;
+        } else if p.construct() {
+            let row = term + 2 * columns::WIDE_IRI_BYTES + 64;
+            self.check("canonical graph bytes", row * self.result_rows, 131072)?;
+            self.encoded_bytes = 16 + row * self.result_rows;
+        }
+        Ok(())
+    }
+}

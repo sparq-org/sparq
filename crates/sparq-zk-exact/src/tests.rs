@@ -8,6 +8,27 @@ use sparq_merkle_suite::{
 
 const QUERY: &str = r#"PREFIX schema: <https://schema.org/> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 ASK { ?driver schema:birthDate ?dob . FILTER(?dob <= "2009-05-23"^^xsd:date) }"#;
+struct Clock(std::cell::Cell<u64>);
+impl service::ReleaseClock for Clock {
+    fn now(&self) -> u64 {
+        self.0.get()
+    }
+    fn wait_until(&self, second: u64) {
+        self.0.set(second);
+    }
+}
+impl Clock {
+    fn new(time: u64) -> Self {
+        Self(std::cell::Cell::new(time))
+    }
+    fn slot(&self) -> service::ReleaseSlot<'_> {
+        service::ReleaseSlot {
+            at: self.0.get() + 1,
+            clock: self,
+            consent: &|_, _| true,
+        }
+    }
+}
 fn issuer(i: u8) -> Issuer {
     Issuer {
         schema: columns::SCHEMA,
@@ -88,7 +109,6 @@ fn exact_bit() {
     assert!(!satisfied(r));
 }
 #[test]
-#[ignore = "local template setup and proofs, run with --release"]
 fn e2e() {
     use crate::witness::encode;
     use ark_bn254::{Bn254, Fq2, G2Affine};
@@ -107,10 +127,28 @@ fn e2e() {
     ));
     assert!(matches!(cache.prefetch([0; 32], &bytes), Err(Error::Key)));
     let mut req = request(verifier.digest());
+    let mut wrong_template = approved.clone();
+    wrong_template.matrix_digest[0] ^= 1;
+    assert!(matches!(
+        wrong_template.prove(
+            &req,
+            &req.domain,
+            &[],
+            |_| panic!("matrix before selection"),
+            |_, _| panic!("unexpected release")
+        ),
+        Err(Error::Refused)
+    ));
     let mut unpinned = req.clone();
     unpinned.verification_key = [0; 32];
     assert!(matches!(
-        approved.prove(&unpinned, &req.domain, &[], |_| panic!("before consent")),
+        approved.prove(
+            &unpinned,
+            &req.domain,
+            &[],
+            |_| panic!("before consent"),
+            |_, _| true
+        ),
         Err(Error::Refused)
     ));
     let mut source = licence(1, &["1990-04-12"], false);
@@ -118,7 +156,13 @@ fn e2e() {
     source.document.clear();
     assert!(Imported::import(&source).is_err());
     let prove = |r: &Request, c: &Imported| {
-        approved.prove(r, &r.domain, std::slice::from_ref(c), |_| Some(0))
+        approved.prove(
+            r,
+            &r.domain,
+            std::slice::from_ref(c),
+            |_| Some(0),
+            |_, _| true,
+        )
     };
     let e = prove(&req, &c).unwrap();
     assert!(e.answer);
@@ -126,7 +170,13 @@ fn e2e() {
     let mut damaged = approved.clone();
     std::sync::Arc::make_mut(&mut damaged.pk).delta_g1 = Default::default();
     assert!(matches!(
-        damaged.prove(&req, &req.domain, std::slice::from_ref(&c), |_| Some(0)),
+        damaged.prove(
+            &req,
+            &req.domain,
+            std::slice::from_ref(&c),
+            |_| Some(0),
+            |_, _| true
+        ),
         Err(Error::Refused)
     ));
     for (i, dates, flag, expected) in [
@@ -240,11 +290,59 @@ fn draft(approved: &Approved, v: &VerifierKey, c: &Imported) {
                 approved,
                 &req.domain,
                 std::slice::from_ref(c),
-                || req.from,
+                crate::tests::Clock::new(req.from).slot(),
                 |_| Some(0),
             )
             .unwrap()
     };
+    // Enter preparation at different times, but do not expose the
+    // candidate or a decline until the same wall-clock second.
+    for (start, available, allow) in [
+        (2, true, true),
+        (44, true, true),
+        (3, false, true),
+        (4, true, false),
+    ] {
+        let clock = Clock::new(start);
+        let approved_result = std::cell::Cell::new(false);
+        let slot = service::ReleaseSlot {
+            at: 66,
+            clock: &clock,
+            consent: &|_, e| {
+                assert!(e.answer);
+                approved_result.set(true);
+                allow
+            },
+        };
+        let wallet = if available {
+            std::slice::from_ref(c)
+        } else {
+            &[]
+        };
+        let out = holder.present(approved, &req.domain, wallet, slot, |_| Some(0));
+        assert_eq!(approved_result.get(), available);
+        assert_eq!(out.is_ok(), available && allow);
+        assert_eq!(clock.0.get(), 66);
+    }
+    // Even a valid proof cannot escape through an early wakeup.
+    struct Early;
+    impl service::ReleaseClock for Early {
+        fn now(&self) -> u64 {
+            2
+        }
+        fn wait_until(&self, _: u64) {}
+    }
+    let slot = service::ReleaseSlot {
+        at: 66,
+        clock: &Early,
+        consent: &|_, _| true,
+    };
+    assert_eq!(
+        holder.present(approved, &req.domain, std::slice::from_ref(c), slot, |_| {
+            Some(0)
+        }),
+        Err(Error::Refused)
+    );
     let first = present(c);
     for other in [
         present(c),
@@ -270,7 +368,7 @@ fn draft(approved: &Approved, v: &VerifierKey, c: &Imported) {
                 approved,
                 origin,
                 wallet,
-                || now,
+                crate::tests::Clock::new(now).slot(),
                 |_| panic!("invalid request")
             ),
             Err(Error::Refused)
@@ -283,7 +381,7 @@ fn draft(approved: &Approved, v: &VerifierKey, c: &Imported) {
                 approved,
                 &req.domain,
                 entries,
-                || req.until,
+                crate::tests::Clock::new(req.until - 1).slot(),
                 |r| {
                     assert_eq!(r.domain, req.domain);
                     called.set(true);
@@ -294,7 +392,13 @@ fn draft(approved: &Approved, v: &VerifierKey, c: &Imported) {
         );
         assert!(called.get());
         assert_eq!(
-            holder.present(approved, &req.domain, entries, || req.until, |_| Some(1)),
+            holder.present(
+                approved,
+                &req.domain,
+                entries,
+                crate::tests::Clock::new(req.until - 1).slot(),
+                |_| Some(1)
+            ),
             Err(Error::Refused)
         );
     }
@@ -303,7 +407,7 @@ fn draft(approved: &Approved, v: &VerifierKey, c: &Imported) {
             approved,
             &req.domain,
             &[imported(3, &[], false)],
-            || req.from,
+            crate::tests::Clock::new(req.from).slot(),
             |_| Some(0)
         ),
         Err(Error::Refused)
@@ -332,6 +436,7 @@ fn draft(approved: &Approved, v: &VerifierKey, c: &Imported) {
             &[],
             &Inputs::default(),
             |_| Some(vec![]),
+            |_, _| true,
         )
         .unwrap();
     assert!(!empty.answer);
@@ -387,7 +492,7 @@ fn draft(approved: &Approved, v: &VerifierKey, c: &Imported) {
                 approved,
                 &req.domain,
                 &[c.clone(), imported(1, &[], false)],
-                || req.from,
+                crate::tests::Clock::new(req.from).slot(),
                 |_| Some(1),
             )
             .unwrap();

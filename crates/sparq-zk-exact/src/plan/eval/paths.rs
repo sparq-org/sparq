@@ -24,7 +24,63 @@ impl Database {
         let mut reach = vec![vec![Bit::FALSE; VERTICES]; VERTICES];
         let mut local = Row::unit();
         local.live = outer.live.clone();
-        for r in self.eval(edge, &local, graph)? {
+        let edges = self.eval(edge, &local, graph)?;
+        if s.variable().is_none() || o.variable().is_none() {
+            // An anchored path only needs one reachability vector. Every
+            // reachable node has a shortest nonempty path using each edge
+            // at most once, including a cycle returning to the anchor.
+            let forward = s.variable().is_none();
+            let fixed = self.atom(if forward { s } else { o }, outer);
+            let (src, dst) = if forward { (*x, *y) } else { (*y, *x) };
+            let from = edges.iter().map(|r| r.get(src)).collect::<Vec<_>>();
+            let to = edges.iter().map(|r| r.get(dst)).collect::<Vec<_>>();
+            let mut reached = vec![];
+            let mut adjacent = vec![];
+            for (e, node) in edges.iter().zip(&from) {
+                reached.push(&e.live & node.id.is_eq(&fixed.id)?);
+                if *star {
+                    adjacent.push(
+                        to.iter()
+                            .map(|end| Ok(&e.live & node.id.is_eq(&end.id)?))
+                            .collect::<Result<Vec<_>>>()?,
+                    );
+                }
+            }
+            if *star {
+                for _ in 1..edges.len() {
+                    let prev = reached.clone();
+                    for (bit, adj) in reached.iter_mut().zip(&adjacent) {
+                        for (used, joins) in prev.iter().zip(adj) {
+                            *bit |= used & joins;
+                        }
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            let mut emit = |node: &Cell, live: Bit| -> Result<()> {
+                let mut row = Row::unit();
+                row.live = live;
+                self.match_atom(&mut row, s, if forward { &fixed } else { node }, outer)?;
+                self.match_atom(&mut row, o, if forward { node } else { &fixed }, outer)?;
+                out.push(row);
+                Ok(())
+            };
+            if *zero {
+                emit(&fixed, outer.live.clone())?;
+            }
+            for (i, node) in to.iter().enumerate() {
+                let mut first = reached[i].clone();
+                if *zero {
+                    first &= node.id.is_neq(&fixed.id)?;
+                }
+                for (prior, seen) in to[..i].iter().zip(&reached) {
+                    first &= !seen | prior.id.is_neq(&node.id)?;
+                }
+                emit(node, first)?;
+            }
+            return Ok(out);
+        }
+        for r in edges {
             let from = intern(&mut nodes, &r.get(*x), &r.live)?;
             let to = intern(&mut nodes, &r.get(*y), &r.live)?;
             for (line, a) in reach.iter_mut().zip(from) {

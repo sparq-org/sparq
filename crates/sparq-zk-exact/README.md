@@ -5,7 +5,7 @@ Experimental, externally unaudited, unpublished and opt-in. The engine stays ind
 ## 🚀 Quickstart
 
 Use `urn:sparq:vcq:method:exact-g16:v1` with `Request::allowed_types` set to `vec![columns::LICENCE.into()]` and one to sixteen
-`columns::SCHEMA` issuers. Use `IssuerKey::Hidden(public_key)` for the default hidden method. Choose a maximum of one to four
+issuers sharing one signed schema. Use `IssuerKey::Hidden(public_key)` for the default hidden method. Choose a maximum of one to four
 credentials and a minimum up to that maximum. For bearer use set `Checks::default()`,
 `trust_list: None` and `input_commitment: None`.
 
@@ -20,25 +20,25 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 ASK { ?driver schema:birthDate ?dob . FILTER(?dob <= "2009-05-23"^^xsd:date) }
 ```
 
-The age path accepts valid timezone-free four-digit positive years. Missing dates give false.
-Use `Plan::bounded(query, slots, max_results)` to preview shape and `Request::admit` for the full request.
-Reissue tables under `LICENCE2` and regenerate keys for `algebra-64-bn254-v5`. Admission checks numeric, text and path bounds against the public schema.
-
-Admission refuses subqueries in EXISTS or NOT EXISTS that mention outer variables, including unprojected ones. Plans with variable
-predicates cannot use ordered comparisons, ORDER BY, MIN or MAX. Issuance rejects XSD literals outside the [table
-profile](../../skills/merkle-credentials/SKILL.md#signed-tables). The default merge deduplicates scoped triples.
-Slices break ties by projected term identity, which can differ from engine input order. Fresh graph blanks link to issuers in
-`https://w3id.org/sparq/vcq#verifiedIssuers`. Read `Acceptance::select` for SELECT rows or `Acceptance::graph` for a
-CONSTRUCT result, including an empty graph. Use `Construct::nquads()` for canonical bytes. The Boolean `answer` reports nonemptiness. See [limits and
-examples](../../skills/zk-answers/SKILL.md#exact-bounded-answers).
+Use timezone-free, positive four-digit years. Missing dates give false. Regenerate keys for `algebra-bn254-v6`.
+Preview the compact shape with `Plan::bounded(query, slots, max_results)`. `Plan::explain(query, slots, max_results, schema)`
+reports operator bounds. `Request::explain()` includes the carrier and first failure. `Request::admit` checks them before selection.
+Wide requests can derive public projections with `sparq_engine` on both sides. Private expression limits still apply.
+The default graph merges scoped triples. See [query limits and tie rules](../../skills/zk-answers/SKILL.md#exact-bounded-answers).
+Use `Acceptance::select` for rows or `Acceptance::graph` and `Construct::nquads()` for graphs. An empty `@graph` array
+extends the presentation draft. The Boolean `answer` reports nonemptiness.
 
 ## ✨ Issuance and checks
 
-Call `columns::issue_with_times` with a default graph, assertion method IRI, dedicated Baby Jubjub key, fresh issuance salt and
-optional instants in `ProofTimes`. The unique VC root needs the licence type, one issuer and a subject. Up to 64 triples supply
-the signed table, packed dates and [fixed predicate pages](../../skills/merkle-credentials/SKILL.md#signed-tables). The signature
-also binds schema, dictionary, residual header, graph digest and checks. Call `Imported::import` once. The issuer asserts complete
-projection. Existing signatures cover different messages. Reissue companions and regenerate keys.
+Reissue compact `LICENCE3` credentials with `columns::issue_with_times` using a dedicated Baby Jubjub key and fresh salt.
+For `LICWIDE3` use `columns::issue_for(columns::WIDE_SCHEMA, input, method, &key, salt, times)`. Call `Imported::import` once.
+Use `NUMERIC_SCHEMA` for bounded payment joins or `INDEXED_SCHEMA` for fixed subject and predicate lookup.
+For unordered windows on a single scanned quantity, `NUMERIC4` authenticates the projected literal's
+[compact index order](../../skills/zk-answers/SKILL.md#query-profile). The ordinary six-index engine can select
+different rows without ORDER BY. A unique explicit order makes the selection portable.
+The issuer asserts [complete projections](../../skills/merkle-credentials/SKILL.md#signed-tables) of the signed graph.
+`request.subject_age(cutoff, validity_ms, accepted_snapshot_digests)?` requires one licence, one subject, one date
+on that subject, validity, status and holder binding. The general age ASK considers every date.
 
 The circuit checks every selected credential, the minimum count and every live pair by issuer IRI and canonical graph SHA-256,
 including credentials contributing no match.
@@ -58,7 +58,7 @@ including credentials contributing no match.
 
 ## Opt-in linkable method
 
-`urn:sparq:vcq:method:exact-g16-linkable:v1` adds the salted digest and native issuer signature per credential to the hidden
+`urn:sparq:vcq:method:exact-g16-linkable:compact:v2` adds the salted digest and native issuer signature per credential to the hidden
 method's disclosure target. **Every presentation of that credential is linkable by any verifier, observer or the issuer.** The
 pair is stable and transferable. Keep the salt private. ML-DSA-44 makes only the issuer signature post-quantum. Groth16 soundness
 remains classical, as do the commitment and holder binding assumptions.
@@ -81,13 +81,12 @@ SHA-256 pin of the entire artifact. Only use your own setup or an exclusively tr
 key. Isolate setup and destroy secrets including temporary copies and crash dumps. Soundness assumes honest generation and
 destruction. The generator could simulate proofs, limiting third-party evidence to parties trusting that generator.
 
-Fetch before wallet access, even on cache hits. Use `HolderCache::prefetch(vk_digest, &bytes)`. The cache keeps one validated
-artifact for each of up to eight shapes. Further shapes are validated without retention. A unique verifier key can identify a
-returning cache by latency or refusal. Use identical fetch behavior or a common public key log. Randomized setup needs a holder
-validation route in EstablishKey and CIRC-28. The holder checks canonical group membership, power and quotient relations and query
-vectors against its own Libsnark reduction using fresh independent random batches. This adaptation of
-[Fuchsbauer](https://iacr.org/archive/pkc2018/10770155/10770155.pdf) and [Abdolmaleki et al.](https://eprint.iacr.org/2017/599)
-requires review. The holder self-verifies plain arkworks Groth16 proofs under the pinned key with a strict three-point codec.
+Choose a public release second before fetching any artifact. Fetch even on cache hits. `HolderCache::prefetch(vk_digest, &bytes)`
+keys approvals by the entire artifact digest. The default capacity is eight artifacts. `HolderCache::with_capacity(n)` sets a
+different bound with least recently used eviction. Zero disables retention. `evict(pin)` removes all approvals under that verifier
+pin. Existing clones remain live. The holder checks group membership, powers, quotient relations and query vectors using its own
+Libsnark reduction and independent random batches. It compares the request's local matrix digest, checks the assignment against
+each row and self-verifies the three-point Groth16 proof. The extended setup and these checks require independent review.
 
 The public input binds the request digest, domain, challenge, window, entry, key digest, policy, bounds, query constants,
 canonical answer, decoded rows and compressed commitment. Derive independent bases by SHA-256 of ASCII
@@ -99,9 +98,10 @@ soundness. The passive hiding target for honest proof bytes relies on fresh rand
 ## 📚 Exchange and disclosures
 
 Keep the original `StoredRequest::create(template, &owner, session)?`. Read via `StoredRequest::read(bytes, issuers, &approved)?`
-or `StoredRequest::read_pinned(bytes, list_bytes, &approved)?`, then `present_many(&approved, origin, &wallet, &inputs, now,
-consent)`. Supply the authenticated transport origin independently. `Inputs` holds only local holder keys, snapshots, any
-agreement and local disclosure policy. Consent returns `Some(indices)` for the requested result or `None` to decline before wallet
+or `StoredRequest::read_pinned(bytes, list_bytes, &approved)?`, then `present_many(&approved, origin, &wallet, &inputs, slot,
+select)`. Authenticate the origin independently. Selection authorizes local processing. Use
+`service::ReleaseSlot { at, clock: &service::UtcClock, consent: &confirm }` with an absolute Unix second. Only a complete,
+self-verified candidate reaches `confirm(request, evidence)`. Return true to allow disclosure. Decline with `None` before wallet
 lookup. Call `verify` on the original with the owner key, domain and durable shared `AcceptOnce` store. Credit only
 `Acceptance::session`. The Unix store requires private storage, flock, directory sync and an authoritative monotone clock. Draft
 UTC seconds are inclusive. The comparison adapter uses one bearer and half-open windows. Companion registration under VCQ-AUT-1
@@ -112,8 +112,8 @@ pinned list. Agreed commitments link exchanges. Silence or diagnostics may discl
 encoding, request, key or policy, unavailable or invalid credentials, capacity, commitment or proof failure, withheld consent,
 time window or deadline, origin mismatch, replay or store failure. Holder read, presentation and proving return only
 `Error::Refused`. Keep local diagnostics private. Arkworks proving is variable-time. Schedule release at a fixed public slot
-allowing for cold validation. Refuse missed deadlines. Use local proving and unlinkable transport. The library does not schedule
-release or hide timing, network identity, wallet search, silence or cross-query inference.
+allowing for cold validation. Refuse missed deadlines. Use local proving and unlinkable transport. The service gates release on its trusted clock.
+It cannot hide missed slots, external transport timing, network identity, wallet search, silence or cross-query inference.
 
 ## License
 

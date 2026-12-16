@@ -182,7 +182,7 @@ pub(super) fn call(f: &Function, args: &[Cell], live: &Bit) -> Result<Cell> {
                 if !bounds.is_empty() {
                     let delta = &position * Fr::from(SCALE) - &bounds[0];
                     let ge = |w: Wire| -> Result<Bit> {
-                        Ok((w + Fr::from(1u128 << 111)).bounded_bits(112)?[111].clone())
+                        Ok((w + Fr::from(1u128 << 127)).bounded_bits(128)?[127].clone())
                     };
                     let mut within = ge(delta.clone())?;
                     if bounds.len() > 1 {

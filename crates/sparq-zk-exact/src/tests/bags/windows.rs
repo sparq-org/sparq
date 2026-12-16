@@ -1,0 +1,239 @@
+//! Unordered quantity windows use a public, repeatable dictionary order.
+use super::*;
+
+fn issue(salt: u8, facts: &[(&str, &str, &str)]) -> Credential {
+    let mut doc = licence(1, &[], false).document;
+    for (subject, value, ty) in facts {
+        doc += &format!(
+            "<urn:{subject}> <urn:payments:p> \"{value}\"^^<http://www.w3.org/2001/XMLSchema#{ty}> .\n"
+        );
+    }
+    columns::issue_for(
+        columns::NUMERIC_SCHEMA,
+        &doc,
+        &issuer(1).method,
+        &keypair_from_seed(&[1; 32]),
+        [salt; 32],
+        Default::default(),
+    )
+    .unwrap()
+}
+
+fn window(suffix: &str, slots: u8) -> Request {
+    let mut r = req(&format!("SELECT ?x {{ ?s :p ?x }} {suffix}"), slots);
+    for k in &mut r.issuers {
+        k.schema = columns::NUMERIC_SCHEMA;
+    }
+    r.max_results = 64;
+    r
+}
+
+// Build the reference independently of the signed index and proof.
+// Numeric literals can only occur as objects. The serial loader interns
+// ordinary literals in first-occurrence order and assigns inline IDs itself.
+fn reference(docs: &[&Credential]) -> sparq_core::Graph {
+    let data = columns::dataset(docs, &[3; 32], METHOD).unwrap();
+    let mut lines = data
+        .iter()
+        .map(|q| (q.object.to_string(), format!("{q} .\n")))
+        .collect::<Vec<_>>();
+    lines.sort_unstable();
+    let input = lines.into_iter().map(|(_, line)| line).collect::<String>();
+    sparq_core::Graph::load_dataset_with_base(&input, "nquads", "urn:dataset").unwrap()
+}
+
+#[test]
+fn every_quantity_boundary_matches_the_dictionary() {
+    // A single subject exercises the same object order under both the
+    // full PSO and compact POS index sets. Include a last-byte difference,
+    // equal lexical forms with different types and both inline endpoints.
+    let stem = "0".repeat(127);
+    let a = issue(
+        1,
+        &[
+            ("s", "1073741823", "integer"),
+            ("s", "1073741824", "integer"),
+        ],
+    );
+    let b = issue(2, &[("s", "01", "integer"), ("s", "01", "decimal")]);
+    let c = issue(3, &[("s", "0", "integer"), ("s", "-3", "integer")]);
+    let d = issue(
+        4,
+        &[
+            ("s", &format!("{stem}9"), "integer"),
+            ("s", &format!("{stem}8"), "integer"),
+        ],
+    );
+    let docs = [&a, &b, &c, &d];
+    let graph = reference(&docs);
+    let wallet = docs.map(|c| Imported::import(c).unwrap());
+    let mut entries = wallet.iter().collect::<Vec<_>>();
+    for index in 0..=8 {
+        let r = window(&format!("OFFSET {index} LIMIT 1"), 4);
+        let p = evaluate(&r, &entries);
+        compare(&r, &graph, &p);
+        assert_eq!(p.statement.answer, index != 8);
+        entries.rotate_left(1);
+    }
+    for suffix in [
+        "LIMIT 0",
+        "LIMIT 8",
+        "OFFSET 1",
+        "OFFSET 4 LIMIT 3",
+        "ORDER BY DESC(?x) LIMIT 1",
+    ] {
+        let r = window(suffix, 4);
+        let plan = r.explain();
+        assert!(plan.first_failure.is_none());
+        assert_eq!(
+            plan.steps.last().unwrap().operator == "quantity slice",
+            suffix.starts_with("OFFSET")
+        );
+        let p = evaluate(&r, &entries);
+        compare(&r, &graph, &p);
+    }
+}
+
+#[test]
+fn signed_quantity_order_survives_reissue_and_hidden_subject_changes() {
+    let a = issue(1, &[("a", "0", "integer"), ("z", "01", "integer")]);
+    let b = issue(2, &[("z", "0", "integer"), ("a", "01", "integer")]);
+    let c = issue(3, &[("y", "01", "integer")]);
+    let d = issue(4, &[("a", "0", "integer"), ("z", "01", "integer")]);
+    let mut previous = a.clone();
+    previous.schema = u64::from_be_bytes(*b"NUMERIC3");
+    assert!(Imported::import(&previous).is_err());
+    let inputs = [&a, &b, &c, &d].map(|c| Imported::import(c).unwrap());
+    let r = window("LIMIT 1", 1);
+    let t = local(r.shape().unwrap());
+    let original = evaluate(&r, &[&inputs[0]]);
+    let expected: Term = oxrdf::Literal::new_typed_literal("01", oxrdf::vocab::xsd::INTEGER).into();
+    assert_eq!(
+        original.statement.release.select.as_ref().unwrap().rows,
+        [vec![Some(expected)]]
+    );
+    for entry in &inputs {
+        let p = evaluate(&r, &[entry]);
+        assert_eq!(p.statement.release.words, original.statement.release.words);
+        assert_eq!(p.clone().assign(t.variables).unwrap().len(), t.variables);
+        assert!(valid(&t, p));
+    }
+    for i in 0..columns::table::QUANTITY_WORDS {
+        let mut changed = original.clone();
+        changed.slots[0].table.quantity_keys[6][0][i] += Fr::from(1);
+        assert!(!valid(&t, changed));
+    }
+    let mut swapped = original.clone();
+    swapped.slots[0].table.quantity_keys[6].swap(0, 1);
+    assert!(!valid(&t, swapped));
+    let mut padded = evaluate(&r, &[&inputs[2]]);
+    padded.slots[0].table.quantity_keys[6][1][0] = Fr::from(1);
+    assert!(!valid(&t, padded));
+    // Even a well-formed release of another live object must fail.
+    let mut wrong = original;
+    let mut select = wrong.statement.release.select.clone().unwrap();
+    select.rows[0][0] = Some(oxrdf::Literal::from(0).into());
+    wrong.statement.release = wrong
+        .statement
+        .shape
+        .program
+        .as_ref()
+        .unwrap()
+        .release(Some(select))
+        .unwrap();
+    assert!(!valid(&t, wrong));
+
+    let r = window("OFFSET 1", 2);
+    let both = evaluate(&r, &[&inputs[0], &inputs[1]]);
+    let reversed = evaluate(&r, &[&inputs[1], &inputs[0]]);
+    assert_eq!(
+        both.statement.release.words,
+        reversed.statement.release.words
+    );
+    let released = both.statement.release.select.as_ref().unwrap();
+    assert_eq!(released.rows.len(), 3);
+    assert_eq!(
+        released
+            .rows
+            .iter()
+            .filter(|x| x[0] == Some(oxrdf::Literal::from(0).into()))
+            .count(),
+        2
+    );
+    let t = local(r.shape().unwrap());
+    assert!(valid(&t, both.clone()));
+    assert!(valid(&t, reversed));
+    let mut wrong = both;
+    wrong.statement.release.words[0] += Fr::from(1);
+    assert!(!valid(&t, wrong));
+    if !sparq_core::store::BUILT.contains(&sparq_core::store::Perm::Pso) {
+        compare(
+            &r,
+            &reference(&[&a, &b]),
+            &evaluate(&r, &[&inputs[0], &inputs[1]]),
+        );
+    }
+}
+
+#[test]
+fn quantity_proofs_bind_the_window_and_hide_discarded_values() {
+    use crate::service::StoredRequest;
+    let r = window("LIMIT 1", 1);
+    let setup = Setup::generate_for(&r).unwrap();
+    let owner = setup.verifier().unwrap();
+    let approved = HolderCache::default()
+        .prefetch(owner.digest(), &setup.encode())
+        .unwrap();
+    let original = StoredRequest::create(r.clone(), &owner, [3; 32]).unwrap();
+    let local = StoredRequest::read(original.bytes(), r.issuers.clone(), &approved).unwrap();
+    let mut first = None;
+    for document in [
+        issue(1, &[("a", "01", "integer")]),
+        issue(2, &[("b", "0", "integer"), ("b", "01", "integer")]),
+    ] {
+        let graph = reference(&[&document]);
+        let expected = sparq_engine::query(&graph, &r.query).unwrap();
+        let clock = crate::tests::Clock::new(1);
+        let slot = service::ReleaseSlot {
+            at: 5,
+            clock: &clock,
+            consent: &|req, evidence| {
+                assert_eq!(evidence.select.as_ref().unwrap().rows, expected.rows);
+                owner.verify(req, evidence).unwrap();
+                let mut altered = evidence.clone();
+                altered.select.as_mut().unwrap().rows[0][0] = Some(oxrdf::Literal::from(0).into());
+                assert!(owner.verify(req, &altered).is_err());
+                for i in [0, 32, 96] {
+                    let mut altered = evidence.clone();
+                    altered.proof[i] ^= 1;
+                    assert!(owner.verify(req, &altered).is_err());
+                }
+                let mut changed = req.clone();
+                changed.query = window("OFFSET 1", 1).query;
+                assert!(owner.verify(&changed, evidence).is_err());
+                true
+            },
+        };
+        let bytes = local
+            .present(
+                &approved,
+                &r.domain,
+                &[Imported::import(&document).unwrap()],
+                slot,
+                |_| Some(0),
+            )
+            .unwrap();
+        assert_eq!(clock.0.get(), 5);
+        let mut wire: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let commitment = wire["inputCommitment"].take();
+        let proof = wire["proof"]["proofValue"].take();
+        if let Some((len, ref layout, ref k, ref previous)) = first {
+            assert_eq!(bytes.len(), len);
+            assert_eq!(&wire, layout);
+            assert_ne!(&commitment, k);
+            assert_ne!(&proof, previous);
+        } else {
+            first = Some((bytes.len(), wire, commitment, proof));
+        }
+    }
+}

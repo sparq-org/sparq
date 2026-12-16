@@ -9,7 +9,7 @@ use table::{SCALE, TEXT_BYTES};
 type Domains = BTreeMap<Var, Domain>;
 const UNIT: u128 = SCALE as u128;
 const INPUT: u128 = (1 << 96) - 1;
-const OUTPUT: u128 = (1 << 109) - 1;
+const OUTPUT: u128 = (1 << 125) - 1;
 
 #[derive(Clone, Copy, Default)]
 struct Domain {
@@ -28,6 +28,11 @@ struct Domain {
     typed: bool,
 }
 
+// The rounded AVG remainder is strictly below twice the divisor.
+// Both it and its complement use fourteen bits in eval::average.
+fn average_divisor(count: usize) -> Result<()> {
+    require(count <= 1 << 13)
+}
 fn require(ok: bool) -> Result<()> {
     ok.then_some(()).ok_or(NO)
 }
@@ -168,10 +173,25 @@ fn merge(mut a: Domains, b: &Domains) -> Domains {
     }
     a
 }
-struct Analysis<'a>(&'a [Term], &'a Node);
-pub(super) fn check(program: &Program) -> Result<()> {
-    Analysis(&program.params, &program.root).node(&program.root, &Domains::new())?;
-    Ok(())
+struct Analysis<'a>(
+    &'a [Term],
+    &'a Node,
+    u64,
+    std::cell::RefCell<&'a mut ResourceReport>,
+);
+pub(super) fn check(program: &Program, report: &mut ResourceReport) -> Result<usize> {
+    let vars = Analysis(
+        &program.params,
+        &program.root,
+        program.profile,
+        std::cell::RefCell::new(report),
+    )
+    .node(&program.root, &Domains::new())?;
+    Ok(program
+        .output
+        .iter()
+        .filter(|v| vars.get(v).is_some_and(|d| d.blank))
+        .count())
 }
 impl Analysis<'_> {
     fn atom(&self, a: &Atom, vars: &Domains) -> Result<Domain> {
@@ -191,12 +211,13 @@ impl Analysis<'_> {
                 self.node(n, vars)?;
             }
             Test::Compare(c, a, b) => {
-                for x in [a, b] {
-                    let d = self.expr(x, vars)?;
-                    if !matches!(c, Comparison::Same | Comparison::Eq) {
-                        d.short()?;
-                        require(!d.duration)?;
+                let (left, right) = (self.expr(a, vars)?, self.expr(b, vars)?);
+                if !matches!(c, Comparison::Same | Comparison::Eq) {
+                    if left.string && right.string {
+                        left.short()?;
+                        right.short()?;
                     }
+                    require(!left.duration || !right.duration)?;
                 }
             }
             Test::Ebv(x) => {
@@ -213,6 +234,16 @@ impl Analysis<'_> {
         Ok(())
     }
     fn expr(&self, e: &Expr, vars: &Domains) -> Result<Domain> {
+        let d = self.domain(e, vars)?;
+        self.3.borrow_mut().expressions.push(Width {
+            magnitude_scaled: d.magnitude,
+            fractional_digits: d.scale,
+            lexical_bytes: if d.text == usize::MAX { 128 } else { d.text },
+            iri_bytes: if d.iri == usize::MAX { 256 } else { d.iri },
+        });
+        Ok(d)
+    }
+    fn domain(&self, e: &Expr, vars: &Domains) -> Result<Domain> {
         let eval = |x| self.expr(x, vars);
         match e {
             Expr::Term(a) => self.atom(a, vars),
@@ -241,9 +272,8 @@ impl Analysis<'_> {
                         require(!x.opaque && !x.string)?;
                         Domain::numeric(x.magnitude.max(UNIT), 0)
                     }
-                    Year | Month | Day | Hours | Minutes | Seconds => {
-                        Domain::numeric(9999 * UNIT, 0)
-                    }
+                    Seconds => Domain::numeric(60 * UNIT, 3),
+                    Year | Month | Day | Hours | Minutes => Domain::numeric(9999 * UNIT, 0),
                     Timezone => Ok(Domain {
                         duration: true,
                         ..Domain::typed()
@@ -303,22 +333,51 @@ impl Analysis<'_> {
                     },
                     _ => "",
                 };
-                let (mut subject, mut object) = match table::text_limit(name) {
-                    Some(len) if *page != 0 => (
-                        Domain::iri(30),
-                        Domain {
-                            text: len,
-                            iri: 30,
-                            opaque: false,
-                            duration: false,
-                            ..Domain::any()
+                let (mut subject, mut object) = if self.2 != sparq_merkle_suite::columns::SCHEMA {
+                    (
+                        Domain::iri(256),
+                        if name == table::NAME {
+                            Domain::text(128, true)
+                        } else {
+                            Domain {
+                                magnitude: (1 << 123) - 1,
+                                text: 128,
+                                iri: 256,
+                                ..Domain::any()
+                            }
                         },
-                    ),
-                    Some(len) => (Domain::iri(usize::MAX), Domain::text(len, true)),
-                    None => (Domain::iri(usize::MAX), Domain::any()),
+                    )
+                } else {
+                    match table::text_limit(name) {
+                        Some(len) if *page != 0 && name != table::NAME => (
+                            Domain::iri(30),
+                            Domain {
+                                text: len,
+                                iri: 30,
+                                opaque: false,
+                                duration: false,
+                                ..Domain::any()
+                            },
+                        ),
+                        Some(len) => (Domain::iri(usize::MAX), Domain::text(len, true)),
+                        None => (Domain::iri(usize::MAX), Domain::any()),
+                    }
                 };
-                subject.blank = !table::ground(name);
-                object.blank = subject.blank && name != table::NAME;
+                if name == sparq_merkle_suite::columns::DATE {
+                    object = Domain::typed();
+                }
+                if table::quantity(name, self.2) {
+                    object = Domain::numeric((1 << 123) - 1, 18)?;
+                }
+                if table::account_iri(name, self.2) {
+                    object = Domain::iri(256);
+                }
+                subject.blank = !table::ground(name)
+                    && !table::quantity(name, self.2)
+                    && !table::account_iri(name, self.2);
+                object.blank = subject.blank
+                    && name != table::NAME
+                    && name != sparq_merkle_suite::columns::DATE;
                 for (a, d) in atoms.iter().zip([subject, Domain::iri(usize::MAX), object]) {
                     if let Atom::Var(v) = a {
                         out.insert(*v, d);
@@ -332,6 +391,17 @@ impl Analysis<'_> {
                 }
             }
             Op::Binary(op, a, b) => {
+                if matches!(op, Binary::Minus)
+                    && a.schema
+                        .intersection(&b.schema)
+                        .any(|v| outer.contains_key(v))
+                {
+                    require(
+                        a.schema
+                            .union(&b.schema)
+                            .all(|v| !outer.get(v).is_some_and(|d| d.blank)),
+                    )?;
+                }
                 out = merge(child(a)?, &child(b)?);
                 if let Binary::Optional(Some(t)) = op {
                     self.test(t, &merge(out.clone(), outer))?;
@@ -345,7 +415,26 @@ impl Analysis<'_> {
                 out = child(a)?;
                 let vars = merge(out.clone(), outer);
                 for (e, _) in keys {
-                    self.expr(e, &vars)?.order()?;
+                    let value = self.expr(e, &vars)?;
+                    if a.subject_page(e)
+                        .is_some_and(|page| table::ordered_subject(page, self.2))
+                    {
+                        continue;
+                    }
+                    if value.iri > 30 {
+                        self.3.borrow_mut().first_failure.get_or_insert_with(|| {
+                            format!("private IRI order bytes {} > 30", value.iri.min(256))
+                        });
+                    } else if value.text > TEXT_BYTES {
+                        self.3.borrow_mut().first_failure.get_or_insert_with(|| {
+                            format!(
+                                "private text order bytes {} > {}",
+                                value.text.min(128),
+                                TEXT_BYTES
+                            )
+                        });
+                    }
+                    value.order()?;
                 }
             }
             Op::Graph(atom, a) => {
@@ -361,7 +450,7 @@ impl Analysis<'_> {
                 }
             }
             Op::Project(a) => out = self.node(a, &Domains::new())?,
-            Op::Slice(start, end, a) => {
+            Op::Slice(start, end, _, a) => {
                 out = child(a)?;
                 // A single final tuple can label blanks by first occurrence
                 // within that tuple. For larger cuts, or a subquery reused in
@@ -377,7 +466,19 @@ impl Analysis<'_> {
                     )?;
                 }
             }
-            Op::Distinct(a) | Op::Hide(_, _, a) | Op::Construct(_, a) => out = child(a)?,
+            Op::Distinct(a) | Op::Hide(_, _, a) => out = child(a)?,
+            Op::Construct(items, a) => {
+                let vars = child(a)?;
+                for item in items {
+                    for (i, part) in item.iter().enumerate() {
+                        let blank = match part {
+                            Template::Fresh(_) => true,
+                            Template::Value(x) => self.atom(x, &vars)?.blank,
+                        };
+                        out.entry(i).or_default().blank |= blank;
+                    }
+                }
+            }
             Op::Extend(v, e, a) => {
                 out = child(a)?;
                 out.insert(*v, self.expr(e, &merge(out.clone(), outer))?);
@@ -393,7 +494,7 @@ impl Analysis<'_> {
                 for v in keys {
                     out.insert(*v, vars.get(v).copied().unwrap_or_default());
                 }
-                let count = a.bound;
+                let count = a.live;
                 for agg in aggs {
                     let x = agg
                         .arg
@@ -404,8 +505,12 @@ impl Analysis<'_> {
                     let d = match &agg.name {
                         F::Count => Domain::numeric(count as u128 * UNIT, 0)?,
                         F::Sum | F::Avg => {
-                            let sum = Domain::numeric(x.magnitude * count as u128, x.scale)?;
+                            let sum = Domain::numeric(
+                                x.magnitude.saturating_mul(count as u128),
+                                x.scale,
+                            )?;
                             if agg.name == F::Avg {
+                                average_divisor(count)?;
                                 Domain::numeric(x.magnitude, 18)?
                             } else {
                                 sum
@@ -437,4 +542,10 @@ impl Analysis<'_> {
         out.retain(|v, _| n.schema.contains(v));
         Ok(out)
     }
+}
+
+#[test]
+fn divisor_at_the_remainder_boundary() {
+    assert!(average_divisor(8192).is_ok());
+    assert!(average_divisor(8193).is_err());
 }

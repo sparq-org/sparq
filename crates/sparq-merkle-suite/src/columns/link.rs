@@ -8,7 +8,7 @@ use ml_dsa::{
 use sha2::{Digest, Sha256};
 use sparq_canon::canonicalize_nquads_bounded;
 
-pub const MESSAGE: u64 = u64::from_be_bytes(*b"LINKMSG1");
+pub const MESSAGE: u64 = u64::from_be_bytes(*b"LINKMSG2");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -53,8 +53,8 @@ impl SigningKey {
 impl Key {
     pub fn suite(&self) -> &'static str {
         match self {
-            Self::Ed25519(_) => "ed25519-columns-link-v2",
-            Self::MlDsa44(_) => "mldsa44-columns-link-v2",
+            Self::Ed25519(_) => "ed25519-columns-link-v3",
+            Self::MlDsa44(_) => "mldsa44-columns-link-v3",
         }
     }
     pub fn signature_bytes(&self) -> usize {
@@ -127,7 +127,7 @@ pub fn issue(
 ) -> Result<Credential, Error> {
     let document = canonicalize_nquads_bounded(input, &LIMITS).map_err(|_| INVALID)?;
     let key = secret.public_key();
-    let opening = project(&document, times, key.suite())?;
+    let opening = project(&document, times, key.suite(), super::SCHEMA)?;
     let message = opening.digest(method, key.words(), &salt, MESSAGE)?;
     Ok(Credential {
         document,
@@ -144,7 +144,7 @@ pub fn open(c: &Credential) -> Result<(Opening, Fr), Error> {
     if canonicalize_nquads_bounded(&c.document, &LIMITS).map_err(|_| INVALID)? != c.document {
         return Err(INVALID);
     }
-    let opening = project(&c.document, c.times, c.key.suite())?;
+    let opening = project(&c.document, c.times, c.key.suite(), super::SCHEMA)?;
     let message = opening.digest(&c.method, c.key.words(), &c.salt, MESSAGE)?;
     if !c.key.verify(message, &c.signature) {
         return Err(INVALID);

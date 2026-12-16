@@ -1,8 +1,10 @@
 //! Run the same program with constant field elements for the holder and with
 //! allocated wires for synthesis. Only shape data controls loop bounds.
+mod directory;
 mod expressions;
 pub(super) mod order;
 mod paths;
+mod schema;
 use super::{Aggregate, Atom, Binary, Comparison, Node, Op, Program, Template, Test, Var, F};
 use crate::{
     admission::{ISSUERS, VERIFIED},
@@ -101,12 +103,13 @@ impl Cell {
     fn number(v: Wire, decimal: Bit, zero_scale: Bit) -> Result<Self> {
         // A bounded integral multiple of the fixed unit, including the
         // rounded quotient for AVG.
-        let _ = (&v + Fr::from(1u128 << 109)).bounded_bits(110)?;
+        let _ = (&v + Fr::from(1u128 << 125)).bounded_bits(126)?;
         Ok(Self {
             id: &v
+                + numeric_base()
                 + Fr::from(OFFSET)
                 + Wire::from(decimal.clone()) * Fr::from(2 * OFFSET)
-                + Wire::from(zero_scale.clone()) * Fr::from(4 * OFFSET),
+                + Wire::from(zero_scale.clone()) * (Fr::from(OFFSET) * Fr::from(4)),
             kind: zero_scale.select(
                 &constant(DEC_ZERO),
                 &decimal.select(&constant(DEC), &constant(INT))?,
@@ -135,10 +138,10 @@ impl Cell {
                     | self.short_language()?)))
     }
     fn lt(&self, b: &Self, live: &Bit) -> Result<Bit> {
-        // Issued comparison keys have magnitude below 2^109.
-        let bits = (live.select(&(&self.value - &b.value), &constant(0))? + Fr::from(1u128 << 110))
-            .bounded_bits(111)?;
-        Ok(!&bits[110])
+        // Issued comparison keys have magnitude below 2^125.
+        let bits = (live.select(&(&self.value - &b.value), &constant(0))? + Fr::from(1u128 << 126))
+            .bounded_bits(127)?;
+        Ok(!&bits[126])
     }
     fn compare(&self, cmp: &Comparison, b: &Self, live: &Bit) -> Result<Truth> {
         let both = self.bound()? & b.bound()?;
@@ -164,7 +167,9 @@ impl Cell {
             ));
         }
         let long = self.is(LONG)? | b.is(LONG)? | self.is(LANG_LONG)? | b.is(LANG_LONG)?;
-        long.conditional_enforce_equal(&Bit::FALSE, &active)?;
+        // A long string opposite a numeric literal is an expression
+        // error. Only string-to-string order needs a lexical key.
+        long.conditional_enforce_equal(&Bit::FALSE, &(&active & &valid))?;
         let lt = self.lt(b, &active)?;
         let eq = self.value.is_eq(&b.value)?;
         Ok(Truth(
@@ -253,8 +258,33 @@ struct Triple {
 #[derive(Default)]
 pub(crate) struct Database {
     pages: BTreeMap<usize, Vec<Triple>>,
+    subject_keys: BTreeMap<usize, Vec<Vec<Wire>>>,
+    quantity_keys: BTreeMap<usize, Vec<Vec<Wire>>>,
     issuers: Vec<Triple>,
     params: Vec<Cell>,
+    lookup_keys: Vec<(usize, Wire)>,
+}
+// Append the complete issuer projection to this page's preimage. Even
+// empty slots occupy their full number of rows and key words.
+fn open_keys<const N: usize>(
+    cs: &Cs,
+    raw: &[[Fr; N]],
+    rows: &[Triple],
+    words: &mut Vec<Wire>,
+    keys: &mut Vec<Vec<Wire>>,
+) -> Result<()> {
+    for (i, row) in rows.iter().enumerate() {
+        let values = raw.get(i).copied().unwrap_or([Fr::from(0); N]);
+        let mut key = Vec::with_capacity(N);
+        for v in values {
+            let word = alloc(cs, v)?;
+            word.conditional_enforce_equal(&constant(0), &!&row.live)?;
+            words.push(word.clone());
+            key.push(word);
+        }
+        keys.push(key);
+    }
+    Ok(())
 }
 fn iri(s: &str) -> Cell {
     Cell::iri(Wire::Constant(
@@ -278,74 +308,120 @@ impl Database {
             cells: [Cell::graph(index), iri(VERIFIED), Cell::iri(issuer)],
             slot: index,
         });
-        let mut roots = vec![];
-        for (page, (_, capacity)) in PAGES.into_iter().enumerate() {
-            let root = alloc(cs, slot.table.roots[page])?;
+        let roots = slot
+            .table
+            .signed_roots(plan.profile)
+            .map(|r| alloc(cs, r))
+            .collect::<Result<Vec<_>>>()?;
+        for root in &roots {
             root.conditional_enforce_equal(&constant(0), &!live)?;
-            if plan.root.reads.contains(&page) {
-                let rows = self.pages.entry(page).or_default();
-                let prior = rows.len();
-                let mut prev = live.clone();
-                let mut n = constant(0);
-                let mut words = vec![constant(TAG), constant(page as u64), constant(0)];
-                for i in 0..capacity {
-                    let raw = slot.table.pages[page].get(i).copied().unwrap_or_default();
-                    let w = raw
-                        .into_iter()
-                        .map(|x| alloc(cs, x))
-                        .collect::<Result<Vec<_>>>()?;
-                    words.extend(w.iter().cloned());
-                    let on = w[0].is_neq(&constant(0))?;
-                    on.conditional_enforce_equal(&Bit::FALSE, &!prev)?;
-                    for field in &w[1..] {
-                        field.conditional_enforce_equal(&constant(0), &!&on)?;
+        }
+        for &page in &plan.root.reads {
+            let capacity = page_capacity(page, plan.profile);
+            let window = if let Some(code) = page.checked_sub(PAGES.len()) {
+                let (param, which) = (code / 2, code % 2);
+                let id = encode(&plan.params[param]).expect("checked lookup key")[0];
+                let key = alloc(cs, id)?;
+                self.lookup_keys.push((param, key.clone()));
+                Some((which, slot.table.directories[which].lookup(id), key))
+            } else {
+                None
+            };
+            let rows = self.pages.entry(page).or_default();
+            let prior = rows.len();
+            let mut prev = live.clone();
+            let mut n = constant(0);
+            let mut words = vec![constant(TAG), constant(page as u64), constant(0)];
+            for i in 0..capacity {
+                let group = match &window {
+                    Some((_, w, _)) => &w.rows,
+                    None => &slot.table.pages[page],
+                };
+                let raw = group.get(i).copied().unwrap_or_default();
+                let w = raw
+                    .into_iter()
+                    .map(|x| alloc(cs, x))
+                    .collect::<Result<Vec<_>>>()?;
+                words.extend(w.iter().cloned());
+                let on = w[0].is_neq(&constant(0))?;
+                on.conditional_enforce_equal(&Bit::FALSE, &!prev)?;
+                for field in &w[1..] {
+                    field.conditional_enforce_equal(&constant(0), &!&on)?;
+                }
+                schema::row(plan.profile, page, &w, &on)?;
+                prev = on.clone();
+                n += Wire::from(on.clone());
+                let scoped = |id: &Wire, kind: &Wire| -> Result<Wire> {
+                    Ok(id + Wire::from(kind.is_eq(&constant(BLANK))?) * Fr::from(index as u64 + 1))
+                };
+                let cells = [
+                    Cell {
+                        id: scoped(&w[0], &w[1])?,
+                        kind: w[1].clone(),
+                        value: constant(0),
+                    },
+                    Cell::iri(w[2].clone()),
+                    Cell {
+                        id: scoped(&w[3], &w[4])?,
+                        kind: w[4].clone(),
+                        value: w[5].clone(),
+                    },
+                ];
+                let mut unique = on.clone();
+                // Each canonical credential is already a set. Only earlier
+                // credentials can duplicate a triple in the default merge.
+                for other in &rows[..prior] {
+                    let mut same = other.live.clone();
+                    for (a, b) in other.cells.iter().zip(&cells) {
+                        same &= a.id.is_eq(&b.id)?;
                     }
-                    prev = on.clone();
-                    n += Wire::from(on.clone());
-                    let scoped = |id: &Wire, kind: &Wire| -> Result<Wire> {
-                        Ok(id
-                            + Wire::from(kind.is_eq(&constant(BLANK))?)
-                                * Fr::from(index as u64 + 1))
-                    };
-                    let cells = [
-                        Cell {
-                            id: scoped(&w[0], &w[1])?,
-                            kind: w[1].clone(),
-                            value: constant(0),
-                        },
-                        Cell::iri(w[2].clone()),
-                        Cell {
-                            id: scoped(&w[3], &w[4])?,
-                            kind: w[4].clone(),
-                            value: w[5].clone(),
-                        },
-                    ];
-                    let mut unique = on.clone();
-                    // Each canonical credential is already a set. Only earlier
-                    // credentials can duplicate a triple in the default merge.
-                    for other in &rows[..prior] {
-                        let mut same = other.live.clone();
-                        for (a, b) in other.cells.iter().zip(&cells) {
-                            same &= a.id.is_eq(&b.id)?;
-                        }
-                        unique &= !same;
-                    }
-                    rows.push(Triple {
-                        live: on,
-                        unique,
-                        cells,
-                        slot: index,
-                    });
+                    unique &= !same;
                 }
-                if page == 0 {
-                    n.enforce_equal(count)?;
-                }
-                words[2] = n;
-                if !cs.is_none() {
-                    sponge(&words).conditional_enforce_equal(&root, live)?;
-                }
+                rows.push(Triple {
+                    live: on,
+                    unique,
+                    cells,
+                    slot: index,
+                });
             }
-            roots.push(root);
+            if page == 0 {
+                n.enforce_equal(count)?;
+            }
+            words[2] = n;
+            if ordered_subject(page, plan.profile) {
+                open_keys(
+                    cs,
+                    &slot.table.subject_keys[page],
+                    &rows[prior..],
+                    &mut words,
+                    self.subject_keys.entry(page).or_default(),
+                )?;
+            }
+            if PAGES
+                .get(page)
+                .is_some_and(|(name, _)| quantity(name, plan.profile))
+            {
+                open_keys(
+                    cs,
+                    &slot.table.quantity_keys[page],
+                    &rows[prior..],
+                    &mut words,
+                    self.quantity_keys.entry(page).or_default(),
+                )?;
+            }
+            if let Some((which, w, key)) = window {
+                directory::authenticate(
+                    cs,
+                    &roots[PAGES.len() + which],
+                    live,
+                    which,
+                    &w,
+                    &key,
+                    words,
+                )?;
+            } else if !cs.is_none() {
+                sponge(&words).conditional_enforce_equal(&roots[page], live)?;
+            }
         }
         Ok(roots)
     }
@@ -359,6 +435,9 @@ impl Database {
             };
             words.extend([x.id.clone(), x.kind.clone(), x.value.clone()]);
             self.params.push(x);
+        }
+        for (i, key) in &self.lookup_keys {
+            key.enforce_equal(&self.params[*i].id)?;
         }
         self.eval(&p.root, &Row::unit(), None)
     }
@@ -431,7 +510,7 @@ impl Database {
                         | x.is(LONG)?
                         | x.short_language()?
                         | x.is(LANG_LONG)?,
-                    x.value.is_neq(&constant(0))? | x.is(LANG_LONG)?,
+                    x.value.is_neq(&constant(0))?,
                 )
             }
             Test::Compare(cmp, a, b) => {
@@ -502,6 +581,10 @@ impl Database {
                     let mut found = Bit::FALSE;
                     for r in &right {
                         let mut merged = l.merge(r)?;
+                        if matches!(op, Binary::Semi) {
+                            found |= &merged.live;
+                            continue;
+                        }
                         if matches!(op, Binary::Minus) {
                             found |= &merged.live & l.overlap(r, outer)?;
                             continue;
@@ -513,7 +596,11 @@ impl Database {
                         out.push(merged);
                     }
                     if !matches!(op, Binary::Join) {
-                        l.live &= !found;
+                        l.live &= if matches!(op, Binary::Semi) {
+                            found
+                        } else {
+                            !found
+                        };
                         out.push(l);
                     }
                 }
@@ -537,17 +624,31 @@ impl Database {
             Op::Closure(..) => out = self.closure(n, outer, graph)?,
             Op::Order(keys, child) => {
                 out = self.eval(child, outer, graph)?;
-                self.order(&mut out, keys, outer, graph)?;
+                self.order(&mut out, keys, child, outer, graph)?;
             }
-            Op::Slice(start, end, child) => {
+            Op::Slice(start, end, quantity_page, child) => {
                 out = self.eval(child, outer, graph)?;
-                let keys = order::projected(&out, &n.projection)?;
-                order::slice(&mut out, *start, *end, child.order().is_some(), &keys)?;
+                if let Some(page) = quantity_page {
+                    order::slice(&mut out, *start, *end, false, &self.quantity_keys[page])?;
+                } else {
+                    let keys = order::projected(&out, &n.projection)?;
+                    order::slice(&mut out, *start, *end, child.order().is_some(), &keys)?;
+                }
             }
             Op::Distinct(child) => {
+                // DISTINCT follows ORDER BY. A projected tuple inherits
+                // its best rank even if a later projection dropped or
+                // rebound the variable supplying the original key.
+                let ordered = child.order().is_some();
                 for mut row in self.eval(child, outer, graph)? {
-                    for prior in &out {
-                        row.live &= !(&prior.live & row.same(prior, n.schema.iter().copied())?);
+                    for prior in &mut out {
+                        let duplicate =
+                            &row.live & &prior.live & row.same(prior, n.schema.iter().copied())?;
+                        if ordered {
+                            let earlier = &duplicate & order::small_lt(&row.order, &prior.order)?;
+                            prior.order = earlier.select(&row.order, &prior.order)?;
+                        }
+                        row.live &= !duplicate;
                     }
                     out.push(row);
                 }
@@ -557,7 +658,7 @@ impl Database {
                 // template triples contribute tie keys. Fresh blank labels
                 // are template constants here, never physical row indices.
                 let (source, window) = match &child.op {
-                    Op::Slice(start, end, a) => (a, Some((*start, *end))),
+                    Op::Slice(start, end, _, a) => (a, Some((*start, *end))),
                     _ => (child, None),
                 };
                 let mut solutions = self.eval(source, outer, graph)?;
@@ -755,8 +856,8 @@ pub(super) fn any(rows: &[Row]) -> Bit {
 // 0 <= 2m + d - 2qd < 2d, with bounded q and a bounded signed input.
 fn average(sum: &Wire, d: &Wire) -> Result<Wire> {
     use ark_ff::{BigInteger, PrimeField};
-    let bits = (sum + Fr::from(1u128 << 110)).bounded_bits(111)?;
-    let positive = &bits[110];
+    let bits = (sum + Fr::from(1u128 << 126)).bounded_bits(127)?;
+    let positive = &bits[126];
     let m = positive.select(sum, &(constant(0) - sum))?;
     let small =
         |v: Fr| u128::from_le_bytes(v.into_bigint().to_bytes_le()[..16].try_into().unwrap());
@@ -771,7 +872,7 @@ fn average(sum: &Wire, d: &Wire) -> Result<Wire> {
     } else {
         Wire::new_witness(cs, quotient)?
     };
-    let _ = q.bounded_bits(110)?;
+    let _ = q.bounded_bits(126)?;
     let remainder = (&m + &m) + d - (&q + &q) * d;
     let _ = remainder.bounded_bits(14)?;
     let _ = (d + d - constant(1) - remainder).bounded_bits(14)?;

@@ -437,6 +437,7 @@ fn measure_draft(
         &draft_request(method, req),
         wallet,
         &sparq_zk_exact::Inputs::default(),
+        None,
         reps,
     )
 }
@@ -481,6 +482,7 @@ fn measure_selection(
     template: &sparq_zk_exact::Request,
     wallet: &Wallet,
     inputs: &sparq_zk_exact::Inputs<'_>,
+    oracle: Option<&sparq_core::Graph>,
     reps: usize,
 ) -> serde_json::Value {
     use sparq_zk_exact::service::StoredRequest;
@@ -505,7 +507,11 @@ fn measure_selection(
                 fixtures::AUDIENCE,
                 &wallet.columns,
                 inputs,
-                fixtures::now,
+                sparq_zk_exact::service::ReleaseSlot {
+                    at: fixtures::now() + 1,
+                    clock: &FixtureClock(std::cell::Cell::new(fixtures::now())),
+                    consent: &|_, _| true,
+                },
                 |_| Some((0..wallet.columns.len()).collect()),
             )
             .expect("presentation");
@@ -515,7 +521,34 @@ fn measure_selection(
             .verify(v, &bytes, &template.domain, &store)
             .expect("verified");
         verifying.push(start.elapsed().as_secs_f64() * 1e3);
-        assert!(answer.answer);
+        if let Some(graph) = oracle {
+            if let Some(rows) = &answer.select {
+                let expected = sparq_engine::query(graph, &template.query).unwrap();
+                assert_eq!(
+                    rows.variables,
+                    expected.vars.iter().map(|v| v.as_str()).collect::<Vec<_>>()
+                );
+                let normalize = |mut rows: Vec<Vec<Option<oxrdf::Term>>>| {
+                    if !template.query.to_ascii_uppercase().contains("ORDER BY") {
+                        rows.sort_by_cached_key(|row| {
+                            row.iter()
+                                .map(|v| v.as_ref().map(ToString::to_string))
+                                .collect::<Vec<_>>()
+                        });
+                    }
+                    rows
+                };
+                assert_eq!(answer.answer, !expected.rows.is_empty());
+                assert_eq!(normalize(rows.rows.clone()), normalize(expected.rows));
+            } else {
+                assert_eq!(
+                    answer.answer,
+                    sparq_engine::ask(graph, &template.query).unwrap()
+                );
+            }
+        } else {
+            assert!(answer.answer);
+        }
         result = answer
             .select
             .as_ref()
@@ -591,8 +624,14 @@ fn main() {
                 .expect("cached validation");
             let cached_s = start.elapsed().as_secs_f64();
             (
-                ExactG16::new(owner, approved, fixtures::AUDIENCE, |_| Some(0))
-                    .expect("matching keys"),
+                ExactG16::new(
+                    owner,
+                    approved,
+                    fixtures::AUDIENCE,
+                    |_| Some(0),
+                    |_, _| true,
+                )
+                .expect("matching keys"),
                 setup_s,
                 cold_s,
                 cached_s,
@@ -733,7 +772,7 @@ fn exact_adapter() {
     let key = sparq_zk_exact::HolderCache::default()
         .prefetch(owner.digest(), &setup.encode())
         .unwrap();
-    let method = ExactG16::new(owner, key, fixtures::AUDIENCE, |_| Some(0)).unwrap();
+    let method = ExactG16::new(owner, key, fixtures::AUDIENCE, |_| Some(0), |_, _| true).unwrap();
     let declaration = method.declaration();
     assert_eq!(declaration.mode, Mode::Hidden);
     assert_eq!(declaration.result_kind, ResultKind::Exact);
@@ -749,6 +788,7 @@ fn exact_adapter() {
         method.approved().clone(),
         fixtures::AUDIENCE,
         |_| None,
+        |_, _| true,
     )
     .unwrap();
     let relay = ExactG16::new(
@@ -756,6 +796,7 @@ fn exact_adapter() {
         method.approved().clone(),
         "https://relay.example/",
         |_| panic!("origin before consent"),
+        |_, _| true,
     )
     .unwrap();
     for m in [&deny, &relay] {
@@ -770,6 +811,7 @@ fn exact_adapter() {
         method.approved().clone(),
         fixtures::AUDIENCE,
         |_| panic!("public checks before consent"),
+        |_, _| true,
     )
     .unwrap();
     let mut short = req.clone();
@@ -862,7 +904,8 @@ fn exact_select_adapter() {
         let holder = HolderCache::default()
             .prefetch(template.verification_key, &setup.encode())
             .unwrap();
-        let pm = ExactG16::new(owner, holder, fixtures::AUDIENCE, |_| Some(0)).unwrap();
+        let pm =
+            ExactG16::new(owner, holder, fixtures::AUDIENCE, |_| Some(0), |_, _| true).unwrap();
         let req = request(query, &keys, pm.declaration());
         let wallet = authority.issue(Method::ExactG16, Variant::Base);
         let mut p = prove(&pm, &req, &wallet, &options()).unwrap();
@@ -890,5 +933,16 @@ fn exact_select_adapter() {
         rows.push(rows[0].clone());
         assert_ne!(checked.result, p.result);
         assert!(verify(&pm, &req, &p.encode(), &verifier(&Store::default())).is_err());
+    }
+}
+
+// Advance the public clock without charging intentional waiting to proving.
+struct FixtureClock(std::cell::Cell<u64>);
+impl sparq_zk_exact::service::ReleaseClock for FixtureClock {
+    fn now(&self) -> u64 {
+        self.0.get()
+    }
+    fn wait_until(&self, second: u64) {
+        self.0.set(second);
     }
 }

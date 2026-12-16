@@ -10,7 +10,7 @@ use ark_ed_on_bn254::{EdwardsAffine, EdwardsProjective, Fr as Scalar};
 use ark_r1cs_std::prelude::*;
 use ark_relations::gr1cs::{ConstraintSynthesizer, Result};
 use sparq_merkle_suite::columns::{
-    schema_digest, Entry, CAPACITY, COLUMN, LICENCE, MAX_ENTRIES, SCHEMA,
+    schema_digest, Entry, CAPACITY, COLUMN, LICENCE, MAX_ENTRIES, SCHEMA, WIDE_CAPACITY,
 };
 
 #[derive(Clone, Default)]
@@ -72,7 +72,8 @@ pub struct Slot {
     pub graph: [Fr; 2],
     pub count: usize,
     pub date_digest: Fr,
-    pub dates: [u32; CAPACITY],
+    pub dates: [u32; WIDE_CAPACITY],
+    pub subject_date: u32,
     pub issuer: EdwardsAffine,
     pub signature: Signature,
     pub times: [Fr; 4],
@@ -97,7 +98,8 @@ impl Slot {
             graph: Default::default(),
             count: 0,
             date_digest: Default::default(),
-            dates: [0; CAPACITY],
+            dates: [0; WIDE_CAPACITY],
+            subject_date: 0,
             issuer: EdwardsAffine::generator(),
             signature: Default::default(),
             times: Default::default(),
@@ -110,13 +112,13 @@ impl Slot {
         }
     }
 
-    fn scan(&self, cs: Cs, cutoff: &Wire, selected: &Bit) -> Result<(Wire, Wire, Bit)> {
+    fn scan(&self, cs: Cs, cutoff: &Wire, selected: &Bit, cap: usize) -> Result<(Wire, Wire, Bit)> {
         let mut count = constant(0);
         let mut prev = selected.clone();
         let mut any = Bit::FALSE;
         let mut packed = vec![constant(COLUMN)];
-        let mut dates = Vec::with_capacity(CAPACITY);
-        for (i, &code) in self.dates.iter().enumerate() {
+        let mut dates = Vec::with_capacity(cap);
+        for (i, &code) in self.dates[..cap].iter().enumerate() {
             let live = Bit::new_witness(cs.clone(), || Ok(i < self.count))?;
             live.conditional_enforce_equal(&Bit::FALSE, &!&prev)?;
             if i == 0 {
@@ -290,24 +292,50 @@ impl ConstraintSynthesizer<Fr> for Relation {
                 tuple.try_into().expect("fixed authorization layout");
             let schema = alloc(slot.schema.into())?;
             schema.enforce_equal(&profile)?;
-            schema.enforce_equal(&(Wire::from(live.clone()) * Fr::from(SCHEMA)))?;
-            let (count, column, roots) = if let Some(plan) = &x.shape.program {
+            schema.enforce_equal(&(Wire::from(live.clone()) * Fr::from(x.shape.schema)))?;
+            let subject_date = if x.shape.subject {
+                let (code, hit) = date(cs.clone(), slot.subject_date, &live, &cutoff)?;
+                code.enforce_not_equal(&zero)?;
+                answer |= hit;
+                code
+            } else {
+                let code = alloc(slot.subject_date.into())?;
+                code.conditional_enforce_equal(&zero, &off)?;
+                code
+            };
+            let (count, column, roots) = if x.shape.program.is_some() || x.shape.subject {
                 // The age-only projection has no consumer in the algebra.
                 // Open the signed table count and carry the digest unchanged.
                 let count = alloc(Fr::from(slot.count as u64))?;
                 let column = alloc(slot.date_digest)?;
                 column.conditional_enforce_equal(&zero, &off)?;
                 count.conditional_enforce_equal(&zero, &off)?;
-                let _ = (&count - Wire::from(live.clone())).to_bits_le_with_top_bits_zero(6)?;
-                let roots = db.open(&cs, plan, slot, &live, eligible, &count)?;
+                let _ = (&count - Wire::from(live.clone()))
+                    .to_bits_le_with_top_bits_zero(if x.shape.schema != SCHEMA { 8 } else { 6 })?;
+                let roots = if let Some(plan) = &x.shape.program {
+                    db.open(&cs, plan, slot, &live, eligible, &count)?
+                } else {
+                    slot.table
+                        .signed_roots(x.shape.schema)
+                        .map(alloc)
+                        .collect::<Result<Vec<_>>>()?
+                };
                 (count, column, roots)
             } else {
-                let (count, column, hit) = slot.scan(cs.clone(), &cutoff, &live)?;
+                let (count, column, hit) = slot.scan(
+                    cs.clone(),
+                    &cutoff,
+                    &live,
+                    if x.shape.schema != SCHEMA {
+                        WIDE_CAPACITY
+                    } else {
+                        CAPACITY
+                    },
+                )?;
                 answer |= eligible.is_eq(&constant(1))? & (&issuer_only | hit);
                 let roots = slot
                     .table
-                    .roots
-                    .into_iter()
+                    .signed_roots(x.shape.schema)
                     .map(alloc)
                     .collect::<Result<Vec<_>>>()?;
                 for root in &roots {
@@ -365,6 +393,7 @@ impl ConstraintSynthesizer<Fr> for Relation {
             signed.extend(stamps);
             signed.extend(holder.clone());
             signed.push(status);
+            signed.push(subject_date);
             signed.extend(roots);
             let message = sponge(&signed);
             if x.shape.linkable {
