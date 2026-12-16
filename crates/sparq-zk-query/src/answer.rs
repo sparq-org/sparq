@@ -13,6 +13,7 @@ use crate::{
 use oxrdf::{BlankNode, Term};
 use sparq_merkle_suite::key_class;
 use sparq_substrate::compare::{compare_terms, CompareTerm, LiteralKind, TermClass};
+use sparq_substrate::numeric::{cmp_plain_decimal, f64_exact_decimal, parse_xsd_f64, Num};
 use std::cmp::Ordering;
 
 /// Released RDF terms, preserving row order, duplicates and unbound columns.
@@ -288,18 +289,32 @@ struct ReleasedKey<'a> {
     kind: LiteralKind,
     lexical: &'a str,
     absolute: bool,
+    number: Option<Num>,
 }
 
 impl<'a> ReleasedKey<'a> {
     fn new(cell: &'a Cell, lexical: &'a str, absolute: bool) -> Self {
         use key_class::*;
+        let dt = cell.opening.parts()[1];
+        let number = Num::of_parts(lexical, dt).map(|n| if absolute { n.abs() } else { n });
         let kind = match cell.key_class {
-            DECIMAL | DOUBLE => LiteralKind::Numeric,
+            _ if number.is_some() => LiteralKind::Numeric,
+            // A valid exact lexical may exceed the arithmetic tower or the
+            // comparison key scale. ORDER BY still compares its full value.
+            DECIMAL => LiteralKind::Numeric,
+            UNREPRESENTABLE
+                if dt == oxrdf::vocab::xsd::DECIMAL.as_str()
+                    || dt
+                        .strip_prefix("http://www.w3.org/2001/XMLSchema#")
+                        .is_some_and(sparq_merkle_suite::keys::integer_type) =>
+            {
+                LiteralKind::Numeric
+            }
             BOOLEAN => LiteralKind::Boolean,
             DATE_TIME | LOCAL_DATE_TIME => LiteralKind::DateTime,
             DATE => LiteralKind::Date,
             STRING | STRING_PREFIX => LiteralKind::String,
-            _ => match cell.opening.parts()[1] {
+            _ => match dt {
                 "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString" => LiteralKind::Lang,
                 "http://www.w3.org/2001/XMLSchema#boolean" => LiteralKind::Boolean,
                 _ => LiteralKind::Other,
@@ -310,21 +325,37 @@ impl<'a> ReleasedKey<'a> {
             kind,
             lexical,
             absolute,
+            number,
+        }
+    }
+
+    fn exact_lexical(&self) -> Option<String> {
+        match self.number {
+            Some(n) if n.to_dec().is_some() => Some(n.lexical()),
+            Some(n) => f64_exact_decimal(n.f64()),
+            None => Some(self.lexical.to_owned()),
         }
     }
 }
 
 /// The input is canonical. Stable sorting retains its ordinal for complete ties.
-pub(crate) fn permutation(rows: &[Row], keys: &[crate::plan::SortKey]) -> Vec<usize> {
+pub(crate) fn permutation(
+    rows: &[Row],
+    keys: &[crate::plan::SortKey],
+    derived: &interp::DerivedTerms,
+) -> Vec<usize> {
     let mut order: Vec<_> = (0..rows.len()).collect();
     for key in keys.iter().rev() {
         let Some(column) = key.column else { continue };
-        let value = |i: usize| {
-            let cell = &rows[i][column];
-            ReleasedKey::new(cell, cell.opening.parts()[0], key.absolute)
-        };
+        let values: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                let cell = &row[column];
+                ReleasedKey::new(cell, cell.lexical(derived), key.absolute)
+            })
+            .collect();
         order.sort_by(|&a, &b| {
-            let cmp = compare_terms(&value(a), &value(b)).expect("scalar keys");
+            let cmp = compare_terms(&values[a], &values[b]).expect("scalar keys");
             if key.descending {
                 cmp.reverse()
             } else {
@@ -337,7 +368,7 @@ pub(crate) fn permutation(rows: &[Row], keys: &[crate::plan::SortKey]) -> Vec<us
 
 impl CompareTerm for ReleasedKey<'_> {
     fn term_class(&self) -> TermClass {
-        if self.absolute && self.kind != LiteralKind::Numeric {
+        if self.absolute && self.number.is_none() {
             return TermClass::ErrorOrUnbound;
         }
         match self.cell.kind {
@@ -354,24 +385,21 @@ impl CompareTerm for ReleasedKey<'_> {
         Some(self.lexical.to_owned())
     }
     fn as_f64(&self) -> Option<f64> {
-        self.lexical
-            .parse::<f64>()
-            .ok()
-            .map(|x| if self.absolute { x.abs() } else { x })
+        self.number
+            .map(Num::f64)
+            .or_else(|| parse_xsd_f64(self.lexical))
     }
     fn exact_cmp(&self, other: &Self) -> Option<Ordering> {
-        let magnitude = |c: &Cell| {
-            let mut key = c.key;
-            if self.absolute && key[2] < 128 {
-                // Reflect a negative scaled decimal about the suite bias.
-                let mut carry = true;
-                for b in key[2..].iter_mut().rev() {
-                    (*b, carry) = (!*b).overflowing_add(u8::from(carry));
+        if let (Some(a), Some(b)) = (self.number, other.number) {
+            if let (Some(x), Some(y)) = (a.to_dec(), b.to_dec()) {
+                if let Some(cmp) = x.cmp(y) {
+                    return Some(cmp);
                 }
+            } else {
+                return Some(a.cmp_total(b));
             }
-            key
-        };
-        Some(magnitude(self.cell).cmp(&magnitude(other.cell)))
+        }
+        cmp_plain_decimal(&self.exact_lexical()?, &other.exact_lexical()?)
     }
     fn strict_cmp(&self, other: &Self) -> Option<Ordering> {
         match self.kind {
@@ -384,7 +412,7 @@ impl CompareTerm for ReleasedKey<'_> {
             LiteralKind::String | LiteralKind::Lang | LiteralKind::Other => {
                 Some(self.lexical.cmp(other.lexical))
             }
-            _ => self.exact_cmp(other),
+            _ => Some(self.cell.key.cmp(&other.cell.key)),
         }
     }
     fn triple_parts(&self) -> Option<[Self; 3]> {

@@ -163,6 +163,7 @@ pub(crate) fn lower_with_table_rows(
         }
     }
     builder.plan.size_member_scans();
+    builder.plan.read_capacities()?;
     builder.plan.check_graph_capacity()?;
     Ok(builder.plan)
 }

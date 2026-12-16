@@ -377,6 +377,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     } else {
         "core::ops_closed_common"
     };
+    let reads = plan.read_capacities()?;
     for (i, node) in plan.nodes.iter().enumerate() {
         let schema = &node.output.variables;
         let columns = |id: NodeId| -> String {
@@ -429,7 +430,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 let src = &plan.nodes[*input as usize].output;
                 let n = src.capacity;
                 let width = src.abi_width();
-                let read = plan.read_capacity();
+                let read = reads[i];
                 writeln!(wiring.inputs, "    permutation_{i}: [u32; {n}],").unwrap();
                 writeln!(wiring.inputs, "    keys_{i}: [[core::suite_entry::BoundedTermOpening<{read}, 64, 16>; {}]; {n}],", keys.len()).unwrap();
                 let specs =
@@ -555,7 +556,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 } else {
                     format!("t{input}")
                 };
-                let read = plan.read_capacity();
+                let read = reads[i];
                 let keys = array(keys.iter().map(usize::to_string));
                 let sep = array(separator.bytes().map(|byte| byte.to_string()));
                 writeln!(wiring.inputs, "    members_{i}: [core::suite_entry::BoundedTermOpening<{read}, 64, 16>; {n}],").unwrap();

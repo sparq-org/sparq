@@ -751,11 +751,23 @@ would exceed the node budget, public VALUES counts can bound the number
 of captures in GRAPH. Oversized plans refuse with `plan structure`.
 An independent subquery applies ORDER BY before OFFSET and LIMIT. Its outer
 consumer sees the selected multiset. A hidden key is opened privately against
-the whole input. Full key ties preserve canonical input order and occurrence
+the whole input. For private ordering, plan v12 records the scan list and
+multiplicities even for a single contributing scan. Float and double keys
+are checked against the spelling with round-to-nearest, ties-to-even.
+NaN sorts before negative infinity. Decimal and integer comparisons retain
+all digits, including when distinct values round to the same double.
+An ill-typed numeric term sorts with other literals and produces an error
+as an ABS argument. Full key ties preserve canonical input order and occurrence
 ordinal. Unsliced ordering by disclosed columns breaks ties on the canonical
 projected row. GROUP_CONCAT visits inline VALUES in source order and other
 unordered bags in canonical input order. Its DISTINCT test uses RDF identity
-and unbound arguments contribute neither text nor a separator.
+and unbound arguments contribute neither text nor a separator. Plan v13
+covers multiple concatenations and plans that combine a private sort with
+GROUP_CONCAT. A later sort or concatenation reads the full string. For a
+group with at most N members, L bytes per member and S bytes per separator,
+the output needs at most `N * L + (N - 1) * S` bytes. The compiler propagates
+this bound through aliases and takes the larger width at a union. The request
+must fit the circuit's 32-bit framed array lengths.
 
 For a direct default-graph scan feeding a private sort, GROUP_CONCAT or keyed
 GROUP BY, the default planner reserves space for every possible member even

@@ -1,4 +1,6 @@
 //! Probe the exact request shapes independently of the execution fixtures.
+#[path = "support/fixture.rs"]
+mod fixture;
 use sparq_zk_query::{
     capacity::{Bounds, OpeningProfile},
     codegen::generate,
@@ -170,4 +172,55 @@ fn private_order_width_is_selected_from_the_public_request() {
         lower(&query(257), SMALL),
         Err(sparq_zk_query::Error::Capacity(reason)) if reason == "public lexical operand"
     ));
+}
+
+#[test]
+fn private_concat_order_uses_the_full_result_and_public_member_bound() {
+    use sparq_zk_query::{answer::Answer, credential::SuiteEncoder, interp::evaluate};
+    let query = r#"SELECT ?id {
+        { SELECT (GROUP_CONCAT(?part) AS ?key) (COUNT(*) AS ?id) { ?s <urn:p> ?part } }
+        UNION { VALUES (?id ?key) { (0 "m") } }
+    } ORDER BY ?key LIMIT 1"#;
+    let plan = lower(query, SMALL)
+        .unwrap()
+        .with_opening_profile(OpeningProfile::Wide);
+    assert!(plan
+        .canonical_bytes()
+        .starts_with(b"sparq.noir-query.plan\0\x0d"));
+    for (prefix, expected) in [("a", 2), ("z", 0)] {
+        let part = prefix.repeat(128);
+        let rdf = format!("<urn:a> <urn:p> \"{part}\" .\n<urn:b> <urn:p> \"{part}\" .\n");
+        let (data, terms) = fixture::dataset(&rdf);
+        let mut trace = evaluate(&plan, &data, &SuiteEncoder).unwrap();
+        let answer = trace.release(&plan, &terms, &SuiteEncoder).unwrap();
+        let Answer::Select { rows, .. } = answer else {
+            panic!("SELECT")
+        };
+        assert_eq!(rows, vec![vec![Some(fixture::integer(expected))]]);
+        fixture::assert_engine(query, &rdf, &trace.result);
+    }
+}
+
+#[test]
+fn nested_concat_checks_framed_lengths_before_reading_credentials() {
+    let bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 64,
+        rows_per_table: 64,
+    };
+    let mut query = "SELECT (GROUP_CONCAT(?x) AS ?s0) { ?a <urn:p> ?x }".to_owned();
+    // A join can replicate the previous string once per matching triple.
+    for i in 1..=4 {
+        assert!(lower(&query, bounds).is_ok());
+        query = format!(
+            "SELECT (GROUP_CONCAT(?s{}) AS ?s{i}) {{ {{ {query} }} ?a <urn:p> ?x }}",
+            i - 1
+        );
+    }
+    assert!(matches!(
+        lower(&query, bounds),
+        Err(sparq_zk_query::Error::Capacity(reason)) if reason == "GROUP_CONCAT lexical bytes"
+    ));
+    // Same query, smaller public member bucket.
+    assert!(lower(&query, SMALL).is_ok());
 }

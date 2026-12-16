@@ -566,6 +566,16 @@ fn order_lane_sequence_controls() {
 
 #[test]
 #[ignore = "requires the pinned native query toolchain"]
+fn order_lane_numeric_controls() {
+    let Some(gate) = support::gate("order_lane_numeric_controls", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_corpus_cases(|fixture| fixture["id"].as_str().unwrap().starts_with("seq-ieee-"));
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
 fn order_lane_term_controls() {
     let Some(gate) = support::gate("order_lane_term_controls", &["nargo", "bb"]) else {
         return;
@@ -895,27 +905,27 @@ fn host_fixture(
         fixture_support::assert_engine_graph(query, &rdf, &answer);
         return (cells, trace);
     }
-    if query.contains("GROUP_CONCAT") || fixture["id"] == "struct-group" {
+    let sequence = fixture["expected"]["result"]["Select"]["order"] == "Sequence";
+    let grouped = query.contains("GROUP_CONCAT")
+        || fixture["id"].as_str().unwrap().starts_with("struct-group");
+    if sequence || grouped {
+        // Include computed terms even when a group feeds an ordered subquery.
         let (_, vocabulary) = dataset(&rdf);
         let answer = trace.release(plan, &vocabulary, &FixtureEncoder).unwrap();
-        assert_eq!(
-            answer.encode_for_plan(plan).unwrap(),
-            trace.witness_result(plan).unwrap()
-        );
+        let encoded = answer.encode_for_plan(plan).unwrap();
+        if grouped {
+            assert_eq!(encoded, trace.witness_result(plan).unwrap());
+        }
+        if sequence {
+            // The complete RDF release also checks lexical order of IRIs.
+            assert_eq!(encoded, trace.result);
+            let mut released = trace.clone();
+            released.result = answer.encode(&FixtureEncoder).unwrap();
+            assert_expected(&released, fixture);
+            fixture_support::assert_engine_sequence(query, &rdf, &answer);
+        }
     }
-    if fixture["expected"]["result"]["Select"]["order"] == "Sequence" {
-        // IRIs have no lexical order key in the proof table. Check the
-        // complete ordered RDF release against the sequence oracle.
-        let (_, vocabulary) = dataset(&rdf);
-        let answer = sparq_zk_query::answer::Answer::release(
-            &trace.result, plan, &vocabulary, &FixtureEncoder,
-        ).unwrap();
-        assert_eq!(answer.encode_for_plan(plan).unwrap(), trace.result);
-        let mut released = trace.clone();
-        released.result = answer.encode(&FixtureEncoder).unwrap();
-        assert_expected(&released, fixture);
-        fixture_support::assert_engine_sequence(query, &rdf, &answer);
-    } else {
+    if !sequence {
         assert_expected(&trace, fixture);
     }
     fixture_support::assert_engine(query, &rdf, &trace.result);

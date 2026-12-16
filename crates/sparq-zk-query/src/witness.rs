@@ -173,6 +173,7 @@ fn prover_toml_with_scan_dataset(
         credentials.len()
     )
     .unwrap();
+    let widths = plan.read_capacities()?;
     for (i, (t, node)) in trace.tables.iter().zip(plan.nodes()).enumerate() {
         writeln!(out, "t{i} = {}", table(&t.rows, &node.output)?).unwrap();
         if let Operator::Concat { input, column, .. } = &node.operator {
@@ -191,14 +192,14 @@ fn prover_toml_with_scan_dataset(
                     .and_then(|row| row.get(*column))
                     .copied()
                     .unwrap_or_default();
-                lexical_read(c, plan.read_capacity())
+                lexical_read(c, widths[i], &trace.computed)
             }));
             writeln!(out, "members_{i} = {reads}").unwrap();
         }
         if let Operator::Ordered { input, keys, .. } = &node.operator {
             let rows = &trace.tables[*input as usize].rows;
             let n = plan.nodes()[*input as usize].output.capacity as usize;
-            let mut permutation = crate::answer::permutation(rows, keys);
+            let mut permutation = crate::answer::permutation(rows, keys, &trace.computed);
             permutation.extend(rows.len()..n);
             writeln!(out, "permutation_{i} = {permutation:?}").unwrap();
             let reads = array(permutation.iter().map(|&index| {
@@ -208,7 +209,7 @@ fn prover_toml_with_scan_dataset(
                         .and_then(|col| rows.get(index)?.get(col))
                         .copied()
                         .unwrap_or_default();
-                    lexical_read(c, plan.read_capacity())
+                    lexical_read(c, widths[i], &trace.computed)
                 }))
             }));
             writeln!(out, "keys_{i} = {reads}").unwrap();
@@ -910,8 +911,9 @@ fn metadata_opening(
     }
     Ok(opening)
 }
-fn lexical_read(cell: Cell, capacity: usize) -> String {
-    let [text, dt, lang] = cell.opening.parts();
+fn lexical_read(cell: Cell, capacity: usize, derived: &crate::interp::DerivedTerms) -> String {
+    let [_, dt, lang] = cell.opening.parts();
+    let text = cell.lexical(derived);
     let pad = |s: &str, n| {
         let mut bytes = s.as_bytes().to_vec();
         bytes.resize(n, 0);

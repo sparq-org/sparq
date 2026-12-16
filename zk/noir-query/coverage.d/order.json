@@ -363,6 +363,196 @@
       }
     },
     {
+      "id": "seq-time-midnight",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?s { ?s <urn:amount> ?v } ORDER BY ?v",
+        "dataset": "<urn:a> <urn:amount> \"2024-02-01T00:00:00.001Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n<urn:b> <urn:amount> \"2024-01-31T24:00:00.000+00:00\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n<urn:c> <urn:amount> \"2024-01-31T23:59:59.999\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n<urn:d> <urn:amount> \"2024-01-31T24:00:00.001Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "<urn:c>"
+                ],
+                [
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:a>"
+                ],
+                [
+                  "<urn:d>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-time-fraction",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?s { ?s <urn:amount> ?v } ORDER BY ?v",
+        "dataset": "<urn:a> <urn:amount> \"2024-02-01T13:45:00.123456789+13:45\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n<urn:b> <urn:amount> \"2024-02-01T00:00:00.1234567890\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n<urn:c> <urn:amount> \"2024-01-31T20:30:00.12345678899-03:30\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .\n<urn:d> <urn:amount> \"0001-02-01T00:00:00.12345678\"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "<urn:c>"
+                ],
+                [
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:a>"
+                ],
+                [
+                  "<urn:d>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-time-calendar",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?s { ?s <urn:amount> ?v } ORDER BY ?v",
+        "dataset": "<urn:a> <urn:amount> \"0000-02-29T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n<urn:b> <urn:amount> \"-0001-12-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n<urn:c> <urn:amount> \"10000-12-31T23:59:59-14:00\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n<urn:d> <urn:amount> \"9999999999999999999999-12-31T23:59:59-14:00\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:a>"
+                ],
+                [
+                  "<urn:c>"
+                ],
+                [
+                  "<urn:d>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-time-dates",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?s { ?s <urn:amount> ?v } ORDER BY ?v",
+        "dataset": "<urn:a> <urn:amount> \"2024-01-01-14:00\"^^<http://www.w3.org/2001/XMLSchema#date> .\n<urn:b> <urn:amount> \"2024-01-02+14:00\"^^<http://www.w3.org/2001/XMLSchema#date> .\n<urn:c> <urn:amount> \"2024-01-01\"^^<http://www.w3.org/2001/XMLSchema#date> .\n<urn:d> <urn:amount> \"2024-01-01Z\"^^<http://www.w3.org/2001/XMLSchema#date> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "<urn:c>"
+                ],
+                [
+                  "<urn:d>"
+                ],
+                [
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:a>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-time-disclosed",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?v { ?s <urn:amount> ?v } ORDER BY ?v",
+        "dataset": "<urn:a> <urn:amount> \"2024-01-01-14:00\"^^<http://www.w3.org/2001/XMLSchema#date> .\n<urn:b> <urn:amount> \"2024-01-02+14:00\"^^<http://www.w3.org/2001/XMLSchema#date> .\n<urn:c> <urn:amount> \"2024-01-01\"^^<http://www.w3.org/2001/XMLSchema#date> .\n<urn:d> <urn:amount> \"2024-01-01Z\"^^<http://www.w3.org/2001/XMLSchema#date> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "v"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "\"2024-01-01\"^^<http://www.w3.org/2001/XMLSchema#date>"
+                ],
+                [
+                  "\"2024-01-01Z\"^^<http://www.w3.org/2001/XMLSchema#date>"
+                ],
+                [
+                  "\"2024-01-02+14:00\"^^<http://www.w3.org/2001/XMLSchema#date>"
+                ],
+                [
+                  "\"2024-01-01-14:00\"^^<http://www.w3.org/2001/XMLSchema#date>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
       "id": "seq-precision",
       "status": "passing",
       "fixture": {
@@ -390,6 +580,190 @@
                 ],
                 [
                   "<urn:a>"
+                ],
+                [
+                  "<urn:b>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-ieee-mixed",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?s { ?s <urn:amount> ?v } ORDER BY ?v",
+        "dataset": "<urn:a> <urn:amount> \"0.1\"^^<http://www.w3.org/2001/XMLSchema#float> .\n<urn:b> <urn:amount> \"0.1\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n<urn:c> <urn:amount> \"0.1\"^^<http://www.w3.org/2001/XMLSchema#double> .\n<urn:d> <urn:amount> \"0.100000002\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:c>"
+                ],
+                [
+                  "<urn:a>"
+                ],
+                [
+                  "<urn:d>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-ieee-asc",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?v { ?s <urn:amount> ?v } ORDER BY ASC(?v)",
+        "dataset": "<urn:a> <urn:amount> \"0.1\"^^<http://www.w3.org/2001/XMLSchema#float> .\n<urn:b> <urn:amount> \"0.1\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n<urn:c> <urn:amount> \"0.1\"^^<http://www.w3.org/2001/XMLSchema#double> .\n<urn:d> <urn:amount> \"0.100000002\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "v"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "\"0.1\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+                ],
+                [
+                  "\"0.1\"^^<http://www.w3.org/2001/XMLSchema#double>"
+                ],
+                [
+                  "\"0.1\"^^<http://www.w3.org/2001/XMLSchema#float>"
+                ],
+                [
+                  "\"0.100000002\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-ieee-special",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?s { ?s <urn:amount> ?v } ORDER BY ?v",
+        "dataset": "<urn:a> <urn:amount> \"INF\"^^<http://www.w3.org/2001/XMLSchema#double> .\n<urn:b> <urn:amount> \"0.000000000000000000001\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n<urn:c> <urn:amount> \"-INF\"^^<http://www.w3.org/2001/XMLSchema#float> .\n<urn:d> <urn:amount> \"NaN\"^^<http://www.w3.org/2001/XMLSchema#double> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "<urn:d>"
+                ],
+                [
+                  "<urn:c>"
+                ],
+                [
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:a>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-ieee-abs",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?v { ?s <urn:amount> ?v } ORDER BY DESC(ABS(?v))",
+        "dataset": "<urn:a> <urn:amount> \"oops\"^^<http://www.w3.org/2001/XMLSchema#double> .\n<urn:b> <urn:amount> \"-4.9406564584124654e-324\"^^<http://www.w3.org/2001/XMLSchema#double> .\n<urn:c> <urn:amount> \"-12.5\"^^<http://www.w3.org/2001/XMLSchema#float> .\n<urn:d> <urn:amount> \"-0\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "v"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "\"-12.5\"^^<http://www.w3.org/2001/XMLSchema#float>"
+                ],
+                [
+                  "\"-4.9406564584124654e-324\"^^<http://www.w3.org/2001/XMLSchema#double>"
+                ],
+                [
+                  "\"-0\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ],
+                [
+                  "\"oops\"^^<http://www.w3.org/2001/XMLSchema#double>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-ieee-slice",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?s { ?s <urn:amount> ?v } ORDER BY ?v LIMIT 2 OFFSET 1",
+        "dataset": "<urn:a> <urn:amount> \"4611686293305294849\"^^<http://www.w3.org/2001/XMLSchema#float> .\n<urn:b> <urn:amount> \"4611686293305294850\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:c> <urn:amount> \"-0.0000000000000000001\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n<urn:d> <urn:amount> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "<urn:d>"
                 ],
                 [
                   "<urn:b>"
@@ -761,6 +1135,50 @@
       }
     },
     {
+      "id": "struct-group-keys",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates"
+        ],
+        "query": "SELECT ?g ?k (COUNT(*) AS ?n) (COUNT(?v) AS ?bound) (COUNT(DISTINCT ?v) AS ?different) { VALUES (?g ?k ?v) { (\"x\" 1 3) (\"x\" 1 3) (\"x\" UNDEF UNDEF) (\"x\" UNDEF 2) } } GROUP BY ?g ?k",
+        "dataset": "",
+        "rows": 4,
+        "quads": 1,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "g",
+                "k",
+                "n",
+                "bound",
+                "different"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "\"x\"",
+                  "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ],
+                [
+                  "\"x\"",
+                  null,
+                  "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
       "id": "struct-reduced",
       "status": "passing",
       "fixture": {
@@ -1080,6 +1498,65 @@
       }
     },
     {
+      "id": "concat-hidden-slice",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates",
+          "order_slice"
+        ],
+        "query": "SELECT ?id { { SELECT (GROUP_CONCAT(?p; SEPARATOR=\"|||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||\") AS ?key) (COUNT(*) AS ?id) { ?s <urn:p> ?p } } UNION { VALUES (?key ?id) { (\"a\" 1) } } } ORDER BY ?key LIMIT 1",
+        "dataset": "<urn:a> <urn:p> \"ééééééééééééééééééééééééééééééééz\" .\n<urn:b> <urn:p> \"ééééééééééééééééééééééééééééééééz\" .\n",
+        "rows": 2,
+        "quads": 2,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "id"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "concat-nested-distinct",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates"
+        ],
+        "query": "SELECT (GROUP_CONCAT(DISTINCT ?key; SEPARATOR=\",\") AS ?v) { { SELECT (GROUP_CONCAT(?p; SEPARATOR=\"!\") AS ?key) { VALUES ?p { \"éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé\" \"ßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßß\" } } } VALUES ?n { 1 2 } }",
+        "dataset": "",
+        "rows": 2,
+        "quads": 2,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "v"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "\"éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé!ßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßßß\""
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
       "id": "concat-separator",
       "status": "passing",
       "fixture": {
@@ -1216,12 +1693,15 @@
         "aggregate-sample-unambiguous",
         "exists-joined-group-key",
         "struct-group",
+        "struct-group-keys",
         "aggregate-group-concat-unambiguous",
         "concat-default",
         "concat-separator",
         "concat-empty",
         "concat-private",
-        "concat-group"
+        "concat-group",
+        "concat-hidden-slice",
+        "concat-nested-distinct"
       ],
       "rejection_cases": [
         "reject-exists-aggregate-capture"
@@ -1287,7 +1767,18 @@
         "seq-short",
         "seq-mixed-errors",
         "seq-temporal",
-        "seq-precision"
+        "seq-time-midnight",
+        "seq-time-fraction",
+        "seq-time-calendar",
+        "seq-time-dates",
+        "seq-time-disclosed",
+        "seq-precision",
+        "seq-ieee-mixed",
+        "seq-ieee-asc",
+        "seq-ieee-special",
+        "seq-ieee-abs",
+        "seq-ieee-slice",
+        "concat-hidden-slice"
       ],
       "rejection_cases": [
         "reject-exists-capture-limit-observed",
@@ -1378,7 +1869,9 @@
         "concat-separator",
         "concat-empty",
         "concat-private",
-        "concat-group"
+        "concat-group",
+        "concat-hidden-slice",
+        "concat-nested-distinct"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"

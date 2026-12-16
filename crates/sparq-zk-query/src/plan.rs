@@ -519,7 +519,7 @@ impl Plan {
         }
     }
 
-    pub(crate) fn read_capacity(&self) -> usize {
+    fn read_capacity(&self) -> usize {
         let limits = self.opening_profile.limits();
         self.parameters
             .iter()
@@ -530,6 +530,90 @@ impl Plan {
                     _ => 0,
                 })
             })
+    }
+
+    /// Upper bounds for the private preimages read at each operator. Only
+    /// GROUP_CONCAT can produce a spelling wider than the base term bucket.
+    /// Compute widths from the public shape even for empty and DISTINCT groups.
+    pub(crate) fn read_capacities(&self) -> Result<Vec<usize>, crate::Error> {
+        use crate::plan_closed::ClosedOperator as C;
+        use std::collections::BTreeMap;
+        let base = self.read_capacity();
+        let mut reads = vec![base; self.nodes.len()];
+        if !self
+            .nodes
+            .iter()
+            .any(|n| matches!(n.operator, Operator::Concat { .. }))
+        {
+            return Ok(reads);
+        }
+        let mut widths: Vec<BTreeMap<Var, usize>> = Vec::with_capacity(self.nodes.len());
+        for (i, node) in self.nodes.iter().enumerate() {
+            let mut output = BTreeMap::new();
+            // Keep the widest possible source of a variable across unions
+            // and joins. An Extend can also rename a computed term.
+            for input in node.operator.inputs() {
+                for (&var, &width) in &widths[input as usize] {
+                    let slot = output.entry(var).or_insert(base);
+                    *slot = (*slot).max(width);
+                }
+            }
+            let column_width = |id: NodeId, col: usize| {
+                let var = self.nodes[id as usize].output.variables[col];
+                widths[id as usize].get(&var).copied().unwrap_or(base)
+            };
+            match &node.operator {
+                Operator::Concat {
+                    input,
+                    column,
+                    separator,
+                    ..
+                } => {
+                    let n = self.nodes[*input as usize].concat_capacity();
+                    reads[i] = column_width(*input, *column);
+                    // Noir allocates n * (L + S) bytes and frames the resulting
+                    // literal. The last member never needs a trailing separator.
+                    // Framing adds datatype, language, length prefixes and
+                    // rounding to the next 31-byte Poseidon word.
+                    const FRAMING: usize = 64 + 16 + 13 + 30;
+                    let size = reads[i]
+                        .checked_add(separator.len())
+                        .and_then(|stride| stride.checked_mul(n))
+                        .filter(|&size| size <= u32::MAX as usize - FRAMING)
+                        .ok_or_else(|| {
+                            crate::Error::Capacity("GROUP_CONCAT lexical bytes".into())
+                        })?;
+                    let result = *node.output.variables.last().expect("concat output");
+                    output.insert(result, size - separator.len());
+                }
+                Operator::Ordered { input, keys, .. } => {
+                    for column in keys.iter().filter_map(|key| key.column) {
+                        reads[i] = reads[i].max(column_width(*input, column));
+                    }
+                }
+                Operator::Closed(C::Extend {
+                    variable,
+                    value: Slot::Variable(src),
+                    ..
+                }) => {
+                    if let Some(width) = output.get(src).copied() {
+                        output.insert(*variable, width);
+                    }
+                }
+                Operator::Closed(C::Group { aggregates, .. }) => {
+                    for aggregate in aggregates {
+                        if let Some(width) = aggregate.operand.and_then(|v| output.get(&v)).copied()
+                        {
+                            output.insert(aggregate.variable, width);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            output.retain(|var, width| *width > base && node.output.variables.contains(var));
+            widths.push(output);
+        }
+        Ok(reads)
     }
 
     pub fn result_schema(&self) -> &Schema {
@@ -566,31 +650,40 @@ impl Plan {
             .nodes
             .iter()
             .any(|node| matches!(node.operator, Operator::Ordered { .. }));
-        let concat = self
+        let concatenations = self
             .nodes
             .iter()
-            .any(|node| matches!(node.operator, Operator::Concat { .. }));
+            .filter(|node| matches!(node.operator, Operator::Concat { .. }))
+            .count();
+        let concat = concatenations != 0;
+        let composed = concat && (sequence || concatenations > 1);
         let dataset_bound = !self.member_scans.is_empty();
         if !sequence && !concat && !dataset_bound && *d == Default::default() {
             w.u8(6);
         } else {
             let alternatives = self.member_scans.values().any(|&scans| scans > 1);
-            w.u8(if alternatives {
+            // Version 12 binds the exact mixed-numeric private comparator.
+            // Ordered plans always encode the scan list, including an empty list.
+            // Version 13 derives each subsequent lexical read from the
+            // encoded input shapes, column mappings and separator lengths.
+            w.u8(if composed {
+                13
+            } else if sequence {
+                12
+            } else if alternatives {
                 11
             } else if dataset_bound {
                 10
             } else if concat {
                 9
-            } else if sequence {
-                8
             } else {
                 7
             });
-            if dataset_bound {
+            if composed || sequence || dataset_bound {
                 w.len(self.member_scans.len());
                 for (&index, &scans) in &self.member_scans {
                     w.len(index);
-                    if alternatives {
+                    if composed || sequence || alternatives {
                         w.u32(scans);
                     }
                 }

@@ -146,17 +146,7 @@ where
                     0x7ff8000000000000
                 };
             } else if class == CLASS_DOUBLE {
-                let order = word(payload);
-                let mut wide = if order >> 63 == 1 {
-                    order ^ 0x8000000000000000
-                } else {
-                    !order
-                };
-                assert(
-                    ((wide & 0x7ff0000000000000) != 0x7ff0000000000000)
-                        | ((wide & 0xfffffffffffff) == 0),
-                    "NaN key class",
-                );
+                let mut wide = ieee_bits(payload);
                 if wide == 0 {
                     let mut negative = false;
                     for i in 0..L {
@@ -199,6 +189,22 @@ where
     (Lane { value: s, capacity }, !cell.bound())
 }
 
+// Decode the suite ordering transform. Callers check the lexical relation.
+pub(crate) fn ieee_bits(payload: Field) -> u64 {
+    let order = word(payload);
+    let wide = if order >> 63 == 1 {
+        order ^ 0x8000000000000000
+    } else {
+        !order
+    };
+    assert(
+        ((wide & 0x7ff0000000000000) != 0x7ff0000000000000)
+            | ((wide & 0xfffffffffffff) == 0),
+        "NaN key class",
+    );
+    wide
+}
+
 fn word(payload: Field) -> u64 {
     let b = payload.to_be_bytes::<30>();
     let mut out: u64 = 0;
@@ -213,7 +219,7 @@ fn word(payload: Field) -> u64 {
 }
 // Inverse of the suite's exact binary32-to-binary64 key widening. The pinned
 // IEEE library has no cross-format conversion API. This is bit decoding only.
-fn single_bits(wide: u64) -> u32 {
+pub(crate) fn single_bits(wide: u64) -> u32 {
     let sign = (wide >> 63) as u32 * 0x80000000;
     let e = (wide >> 52) & 2047;
     let m = wide & 0xfffffffffffff;

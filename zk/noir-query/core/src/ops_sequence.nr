@@ -4,7 +4,9 @@ use crate::table::{TermCell, Table, check_table, equal_cell, equal_row, same_row
 use crate::suite_entry::BoundedTermOpening;
 use crate::ops_core_suite::table_cell;
 use crate::suite_constants::{DT_DECIMAL, DT_DATE, DT_DATETIME, DT_BOOLEAN, DT_STRING, DT_LANGSTRING};
-use crate::ops_closed_numeric::{PREFIX, OFFSET};
+use crate::suite_constants::{DT_FLOAT, DT_DOUBLE, CLASS_NONE};
+use crate::ops_closed_numeric::PREFIX;
+use crate::ops_sequence_numeric as numeric;
 use std::collections::bounded_vec::BoundedVec;
 
 pub struct Key {
@@ -20,7 +22,13 @@ pub(crate) fn check_read<let L: u32>(c: TermCell, raw: BoundedTermOpening<L, 64,
 
 // Kind-first literal order as in sparq-substrate. Scalar keys are derived from
 // lexical preimages. No ordering decision trusts an issuer-supplied key alone.
-struct Scalar { rank: u8, value: Field, local: bool, lexical: bool }
+struct Scalar {
+    rank: u8,
+    value: Field,
+    local: bool,
+    lexical: bool,
+    number: numeric::Number,
+}
 
 fn scalar<let L: u32>(c: TermCell, raw: BoundedTermOpening<L, 64, 16>, absolute: bool) -> Scalar {
     check_read(c, raw);
@@ -41,21 +49,21 @@ fn scalar<let L: u32>(c: TermCell, raw: BoundedTermOpening<L, 64, 16>, absolute:
         class = tag;
         value = key - tag as Field * PREFIX;
     }
-    let mut rank: u8 = if !c.bound { 0 } else if c.kind == 2 { 1 }
-        else if c.kind == 1 { 2 } else if class == 1 { 3 }
+    let floating = (c.dt == DT_FLOAT) | (c.dt == DT_DOUBLE);
+    let (is_numeric, number) = if floating | (decimal & (class != CLASS_NONE)) {
+        let parts = crate::term_float::parts(text);
+        if floating {
+            numeric::ieee(parts, c.dt == DT_FLOAT, absolute, c.key_class, c.key)
+        } else {
+            numeric::exact(parts, absolute)
+        }
+    } else { (false, numeric::empty()) };
+    let rank: u8 = if !c.bound | (absolute & !is_numeric) { 0 } else if c.kind == 2 { 1 }
+        else if c.kind == 1 { 2 } else if is_numeric { 3 }
         else if c.dt == DT_BOOLEAN { 4 } else if (class == 3) | (class == 4) { 5 }
         else if class == 8 { 6 } else if c.dt == DT_STRING { 7 }
         else if c.dt == DT_LANGSTRING { 8 } else { 9 };
-    if absolute {
-        // The suite encodes exact keys at scale 10^18 with a 2^239 bias.
-        // Reflecting around it also handles i64::MIN without signed overflow.
-        if rank == 3 {
-            if value.lt(OFFSET) { value = OFFSET + (OFFSET - value); }
-        } else {
-            rank = 0;
-        }
-    }
-    Scalar { rank, value, local: class == 4,
+    Scalar { rank, value, number, local: class == 4,
         lexical: (rank == 1) | (rank == 2) | (rank >= 7) | ((rank == 4) & (class == 0)) }
 }
 
@@ -64,7 +72,11 @@ fn compare<let L: u32>(a: Scalar, b: Scalar, x: BoundedTermOpening<L, 64, 16>,
     let mut before = a.rank < b.rank;
     let mut tied = a.rank == b.rank;
     if tied & (a.rank != 0) {
-        if a.lexical | b.lexical {
+        if a.rank == 3 {
+            let (lt, eq) = numeric::compare(a.number, b.number);
+            before = lt;
+            tied = eq;
+        } else if a.lexical | b.lexical {
             // Zero padding is constrained in open_bounded_cell. Length
             // distinguishes a prefix from that prefix followed by NUL.
             for j in 0..L {
@@ -88,7 +100,7 @@ pub fn ordered<let A: u32, let V: u32, let R: u32, let W: u32, let L: u32, let K
 ) {
     check_table(input);
     let mut seen = [false; A];
-    let mut previous = [Scalar { rank: 0, value: 0, local: false, lexical: false }; K];
+    let mut previous = [Scalar { rank: 0, value: 0, local: false, lexical: false, number: numeric::empty() }; K];
     let mut projected = [[unbound(); W]; A];
     let mut position: u32 = 0;
     let mut expected: Table<R,W> = empty();
@@ -206,8 +218,11 @@ fn order_profile_numeric_and_time() {
         crate::suite_constants::DT_INTEGER, true);
     let fraction = typed("123456789.123456789".as_bytes(), "http://www.w3.org/2001/XMLSchema#decimal".as_bytes(),
         DT_DECIMAL, false);
-    assert((minimum.rank == 3) & (minimum.value == OFFSET + 9223372036854775808000000000000000000));
-    assert((fraction.rank == 3) & (fraction.value == OFFSET + 123456789123456789000000000));
+    let neighbour = typed("123456789.123456788".as_bytes(), "http://www.w3.org/2001/XMLSchema#decimal".as_bytes(),
+        DT_DECIMAL, false);
+    assert((minimum.rank == 3) & (fraction.rank == 3) & (neighbour.rank == 3));
+    assert(numeric::compare(fraction.number, minimum.number).0);
+    assert(numeric::compare(neighbour.number, fraction.number).0);
     let dt = "http://www.w3.org/2001/XMLSchema#dateTime".as_bytes();
     let zoned = typed("2024-01-02T05:45:00.001+05:45".as_bytes(), dt, DT_DATETIME, false);
     let utc = typed("2024-01-02T00:00:00.002Z".as_bytes(), dt, DT_DATETIME, false);

@@ -76,6 +76,10 @@ The research-grade, externally unaudited [Noir query compiler contracts](referen
 cover portable planning, canonical envelope policy, [issuer policy](references/query-method-contracts.md#issuer-policy)
 (`IssuerPolicy::Listed` by default, `TrustList` or `Open`), verifier-selected capacities,
 private holder/status evidence, indexed core SCAN hints and native proof lifecycle.
+ORDER BY compares integer, decimal, float and double keys by value. Numeric
+ties use exact values, including the rounded value of an IEEE literal.
+A GROUP_CONCAT string can feed another GROUP_CONCAT or a private ORDER BY.
+These consumers use the complete string even when it exceeds a single input slot.
 Use `evidence.check_slots(&plan, &credentials)?` to check the envelope counts before proving.
 Present credentials in holder order. Use a default graph with one VerifiableCredential
 root, one issuer IRI on that root and at least one `cred:credentialSubject` on it.

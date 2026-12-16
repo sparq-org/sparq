@@ -115,9 +115,13 @@ OPTIONAL that supplies only unrelated columns can preserve the captured
 bindings and row count. The compiler checks the condition and later captures
 together. A join on a captured group key can return an unrelated MAX.
 REDUCED keeps duplicate rows through release. A private sort key or a sorted
-slice requires a catalogue entry with the corresponding circuit. Complete ties
+slice requires a catalogue entry with the corresponding circuit. Numeric keys
+compare exact decimals with the rounded values of float and double literals.
+NaN precedes negative infinity in ascending numeric order. Complete ties
 retain canonical input order. For GROUP_CONCAT the compiler preserves inline
-VALUES order and otherwise uses canonical bag order.
+VALUES order and otherwise uses canonical bag order. When a concatenation
+feeds another concatenation or a private sort, the compiler sizes the read
+from the public member count, spelling bound and UTF-8 separator length.
 The public `openingProfile` option accepts `'wide'` for resource and object
 spellings up to 256 UTF-8 bytes and language tags up to 16 bytes. A matching
 catalogue entry is required. The compiler supports bounds up to four

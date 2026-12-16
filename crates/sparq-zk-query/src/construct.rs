@@ -191,7 +191,7 @@ impl Trace {
         let answer = Answer::release_with_labels(
             &self.result,
             plan,
-            vocabulary.iter().chain(&self.computed),
+            vocabulary.iter().chain(self.computed.values()),
             encoder,
             Some(&mut labels),
         )?;

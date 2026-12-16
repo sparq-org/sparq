@@ -99,7 +99,20 @@ fn widen(bits: u32) -> u64 {
     else { sign | ((high as u64 + 874) << 52) | ((mantissa as u64 - (1_u64 << high as u64)) << (52 - high) as u64) }
 }
 
-pub(crate) fn parse<let L: u32>(text: BoundedVec<u8, L>, single: bool) -> (bool, bool, u64) {
+// Share one spelling check between the direct parser and the ORDER BY
+// rounding-interval proof. Digits exclude the sign, decimal point and exponent.
+pub(crate) struct Parts<let L: u32> {
+    pub negative: bool,
+    pub valid: bool,
+    pub digits: [u8; L],
+    pub count: u32,
+    pub significant: u32,
+    pub effective: i32,
+    pub inf: bool,
+    pub nan: bool,
+}
+
+pub(crate) fn parts<let L: u32>(text: BoundedVec<u8, L>) -> Parts<L> {
     let negative = at(text, 0) == 45;
     let start = if negative | (at(text, 0) == 43) { 1 } else { 0 };
     let mut valid = text.len() > start;
@@ -113,7 +126,7 @@ pub(crate) fn parse<let L: u32>(text: BoundedVec<u8, L>, single: bool) -> (bool,
     let mut mantissa_digits: u32 = 0;
     let mut significant: u32 = 0;
     let mut nonzero = false;
-    let mut n: [u32; (4 * L + 2048) / 32] = [0; (4 * L + 2048) / 32];
+    let mut digits: [u8; L] = [0; L];
     for i in 0..L {
         if (i >= start) & (i < text.len()) {
             let b = at(text, i);
@@ -130,7 +143,8 @@ pub(crate) fn parse<let L: u32>(text: BoundedVec<u8, L>, single: bool) -> (bool,
             else {
                 valid = valid & digit(b);
                 let d = if digit(b) { (b - 48) as u32 } else { 0 };
-                n = mul10(n, d);
+                assert(mantissa_digits < L);
+                digits[mantissa_digits] = d as u8;
                 mantissa_digits = mantissa_digits + 1;
                 if dot { fraction = fraction + 1; }
                 nonzero = nonzero | (d != 0);
@@ -140,10 +154,22 @@ pub(crate) fn parse<let L: u32>(text: BoundedVec<u8, L>, single: bool) -> (bool,
     }
     valid = valid & (mantissa_digits > 0) & (!in_exp | (exp_digits > 0));
     let effective = (if exp_negative { -(exp as i32) } else { exp as i32 }) - fraction as i32;
-    let order = effective + significant as i32;
+    let inf = equals(text, "INF".as_bytes()) | equals(text, "+INF".as_bytes()) | equals(text, "-INF".as_bytes());
+    let nan = equals(text, "NaN".as_bytes());
+    Parts { negative, valid, digits, count: mantissa_digits, significant, effective, inf, nan }
+}
+
+pub(crate) fn parse<let L: u32>(text: BoundedVec<u8, L>, single: bool) -> (bool, bool, u64) {
+    let p = parts(text);
+    let mut n: [u32; (4 * L + 2048) / 32] = [0; (4 * L + 2048) / 32];
+    for i in 0..L {
+        if i < p.count { n = mul10(n, p.digits[i] as u32); }
+    }
+    let nonzero = p.significant != 0;
+    let order = p.effective + p.significant as i32;
     let too_large = order > 309;
     let too_small = order < -325;
-    let effective = if valid & nonzero & !too_large & !too_small { effective } else { 0 };
+    let effective = if p.valid & nonzero & !too_large & !too_small { p.effective } else { 0 };
     let mut denominator: [u32; (4 * L + 2048) / 32] = [0; (4 * L + 2048) / 32];
     denominator[0] = 1;
     for i in 0..L + 400 {
@@ -154,8 +180,6 @@ pub(crate) fn parse<let L: u32>(text: BoundedVec<u8, L>, single: bool) -> (bool,
     let raw = if too_large & nonzero { if single { 0x7f800000 } else { 0x7ff0000000000000 } }
         else if too_small | !nonzero { 0 } else { raw };
     let raw = if single { widen(raw as u32) } else { raw };
-    let raw = raw | if negative { 0x8000000000000000 } else { 0 };
-    let inf = equals(text, "INF".as_bytes()) | equals(text, "+INF".as_bytes()) | equals(text, "-INF".as_bytes());
-    let nan = equals(text, "NaN".as_bytes());
-    (valid | inf | nan, nan, if inf { 0x7ff0000000000000 | if negative { 0x8000000000000000 } else { 0 } } else { raw })
+    let sign: u64 = if p.negative { 0x8000000000000000 } else { 0 };
+    (p.valid | p.inf | p.nan, p.nan, sign | if p.inf { 0x7ff0000000000000 } else { raw })
 }

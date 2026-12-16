@@ -223,6 +223,19 @@ fn hashes_commit_to_residuals_even_when_the_proved_columns_match() {
 }
 
 #[test]
+fn hidden_numeric_keys_bind_the_private_comparator() {
+    let direct = lower("SELECT ?s {?s <urn:p> ?v} ORDER BY ?v", B).unwrap();
+    let absolute = lower("SELECT ?s {?s <urn:p> ?v} ORDER BY ABS(?v)", B).unwrap();
+    let inline = lower("SELECT ?s {VALUES (?s ?v) {(1 2) (2 1)}} ORDER BY ?v", B).unwrap();
+    for plan in [&direct, &absolute, &inline] {
+        assert!(plan
+            .canonical_bytes()
+            .starts_with(b"sparq.noir-query.plan\0\x0c"));
+    }
+    assert_ne!(direct.canonical_bytes(), absolute.canonical_bytes());
+}
+
+#[test]
 fn released_boolean_connectives_preserve_sparql_errors() {
     let (plan, mut answer) = release(
         "SELECT ?x (?x >= 18 || true AS ?yes) (?x >= 18 && false AS ?no)

@@ -11,10 +11,17 @@ mod path;
 
 use crate::{plan::*, Error};
 use oxrdf::Term;
-use std::{collections::BTreeSet, sync::LazyLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
 
 /// Canonical field word, big endian. The suite adapter owns its derivation.
 pub type Word = [u8; 32];
+
+/// GROUP_CONCAT output may be longer than any individual input. Retain it
+/// by RDF identity across projections, aliases and subquery boundaries.
+pub(crate) type DerivedTerms = BTreeMap<Word, Term>;
 
 /// A bounded holder-side copy of the spelling used to produce an RDF identity.
 /// The proof checks the preimage independently at each lexical read.
@@ -102,6 +109,13 @@ thread_local! {
 }
 
 impl Cell {
+    pub(crate) fn lexical<'a>(&'a self, derived: &'a DerivedTerms) -> &'a str {
+        match derived.get(&self.enc) {
+            Some(Term::Literal(l)) => l.value(),
+            _ => self.opening.parts()[0],
+        }
+    }
+
     pub fn same_term(self, other: Self) -> bool {
         #[cfg(test)]
         SAME_TERM_CHECKS.set(SAME_TERM_CHECKS.get() + 1);
@@ -173,7 +187,7 @@ pub enum ResultValue {
 pub struct Trace {
     pub tables: Vec<Table>,
     pub result: ResultValue,
-    pub(crate) computed: Vec<Term>,
+    pub(crate) computed: DerivedTerms,
     pub(crate) graph_labels: Vec<[u32; 2]>,
 }
 
@@ -284,7 +298,7 @@ pub fn evaluate_dataset(
         }
         dataset.push(*quad);
     }
-    let mut computed = vec![];
+    let mut computed = DerivedTerms::new();
     let mut tables: Vec<Table> = vec![];
     for (index, node) in plan.nodes.iter().enumerate() {
         let input = |id: NodeId| &tables[id as usize].rows;
@@ -352,7 +366,7 @@ pub fn evaluate_dataset(
                     Parameter::Index(n) => n as usize,
                     _ => unreachable!("index parameter"),
                 };
-                crate::answer::permutation(input(*a), keys)
+                crate::answer::permutation(input(*a), keys, &computed)
                     .into_iter()
                     .map(|i| {
                         node.output
@@ -413,14 +427,15 @@ pub fn evaluate_dataset(
                                 .all(|(i, &k)| row[k].same_term(group[i]))
                             && (!distinct || seen.insert((cell.enc, cell.kind, cell.scope)))
                         {
-                            strings.push(cell.opening.parts()[0]);
+                            strings.push(cell.lexical(&computed));
                         }
                     }
                     let term: Term =
                         oxrdf::Literal::new_simple_literal(strings.join(separator)).into();
                     let mut row = group.clone();
-                    row.push(encoder.encode(&term)?);
-                    computed.push(term);
+                    let cell = encoder.encode(&term)?;
+                    computed.insert(cell.enc, term);
+                    row.push(cell);
                     result.push(row);
                 }
                 result
