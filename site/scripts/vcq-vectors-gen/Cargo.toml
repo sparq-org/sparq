@@ -19,5 +19,6 @@ sparq-zk = { path = "../../../crates/sparq-zk" }
 oxrdf = { version = "0.3", features = ["rdf-12"] }
 oxttl = { version = "0.2", features = ["rdf-12"] }
 ed25519-dalek = "2"
+serde_json = "1"
 sha2 = "0.10"
 sparq-core = { path = "../../../crates/sparq-core", default-features = false }

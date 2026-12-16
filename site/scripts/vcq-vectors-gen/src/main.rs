@@ -1,10 +1,11 @@
 //! Computes, with the repository's own code, the values that the vector files in
-//! site/public/ns/vcq/vectors/ publish for Appendix A of zk-merkle-cryptosuite (A.1 to A.3)
+//! site/public/ns/vcq/vectors/ publish for Appendix A of zk-merkle-cryptosuite (A.1 to A.4)
 //! and Appendix A of zk-term-encodings (A.1 Poseidon2, A.2 comparison keys).
 //! Inputs are the ones the specifications state; nothing here is a fixture of its own.
-//! Prints one JSON object (keys sorted as written) on standard output.
+//! Emits the inputs alongside the computed values so the checker can compare both.
 use ed25519_dalek::{Signer, SigningKey};
 use oxrdf::{Literal, NamedNode, Quad};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sparq_merkle_suite::{comparison_key, poseidon as p, sha256 as s, sha256_salted as salted, Fr};
 use sparq_zk::{field::field_to_hex, poseidon2};
@@ -33,93 +34,116 @@ fn typed(text: &str, dt: &str) -> Literal {
 fn multibase_z(bytes: &[u8]) -> String {
     format!("z{}", sparq_core::baseenc::base58btc_encode(bytes))
 }
-fn q(text: &str) -> String {
-    format!("{text:?}")
-}
-fn list(items: &[String]) -> String {
-    format!("[{}]", items.join(", "))
-}
 
 fn main() {
     let key = SigningKey::from_bytes(&unhex::<32>(TEST1_SECRET));
     let public = key.verifying_key().to_bytes();
     let mut multikey = vec![0xed, 0x01];
     multikey.extend_from_slice(&public);
-    let mut out: Vec<(String, String)> = Vec::new();
-    let mut put = |k: &str, v: String| out.push((k.to_string(), v));
-
-    put("ed25519_public_key", q(&hex(&public)));
-    put("ed25519_multikey", q(&multibase_z(&multikey)));
-    put("multibase_00_00_01", q(&multibase_z(&[0, 0, 1])));
+    let salt = [7u8; 32];
+    let config = [9u8; 32];
+    let mut out = json!({
+        "ed25519_public_key": hex(&public),
+        "ed25519_multikey": multibase_z(&multikey),
+        "multibase_00_00_01": multibase_z(&[0, 0, 1]),
+    });
+    let signing_inputs = json!({
+        "signingKey": {"description": "RFC 8032 section 7.1 TEST 1", "secretKey": TEST1_SECRET},
+        "publicKey": out["ed25519_public_key"],
+        "publicKeyMultibase": out["ed25519_multikey"],
+        "treeSalt": hex(&salt),
+    });
 
     // MRK A.1, eddsa-sha256-merkle-2026.
-    let a = quad("_:c14n0 <http://ex/balance> \"1250.50\"^^<http://www.w3.org/2001/XMLSchema#decimal> .");
-    let b = quad("<urn:vc:1> <http://ex/name> \"Alice\"@en .");
+    let decimal =
+        r#"_:c14n0 <http://ex/balance> "1250.50"^^<http://www.w3.org/2001/XMLSchema#decimal> ."#;
+    let name = r#"<urn:vc:1> <http://ex/name> "Alice"@en ."#;
+    let a = quad(decimal);
     let leaf_a = s::leaf(&a).unwrap();
-    let mut leaves = [leaf_a, s::leaf(&b).unwrap()];
+    let mut leaves = [leaf_a, s::leaf(&quad(name)).unwrap()];
     leaves.sort();
     let root = s::root(&leaves).unwrap();
-    let message = s::signed_message(&[7; 32], 2, &root, &[9; 32]);
+    let n = leaves.len() as u32;
+    let message = s::signed_message(&salt, n, &root, &config);
     let signature = key.sign(&message).to_bytes();
     let mut proof = signature.to_vec();
-    proof.extend_from_slice(&[7; 32]);
-    put("mrk_a1_quad_hash", q(&hex(&leaf_a)));
-    put("mrk_a1_root", q(&hex(&root)));
-    put("mrk_a1_signed_message", q(&hex(&message)));
-    put("mrk_a1_signature", q(&hex(&signature)));
-    put("mrk_a1_proof_value", q(&multibase_z(&proof)));
+    proof.extend_from_slice(&salt);
+    let mut input = signing_inputs.clone();
+    input["member"] = json!(s::EDDSA_SHA256_MERKLE_2026);
+    input["quads"] = json!([decimal, name]);
+    input["n"] = json!(n);
+    input["configurationDigest"] = json!(hex(&config));
+    out["mrk_a1_input"] = input;
+    out["mrk_a1_quad_hash"] = json!(hex(&leaf_a));
+    out["mrk_a1_root"] = json!(hex(&root));
+    out["mrk_a1_signed_message"] = json!(hex(&message));
+    out["mrk_a1_signature"] = json!(hex(&signature));
+    out["mrk_a1_proof_value"] = json!(multibase_z(&proof));
 
     // MRK A.2, eddsa-sha256-merkle-salted-2026.
     let lines = [
-        "<urn:s> <urn:p> \"2000-02-29\"^^<http://www.w3.org/2001/XMLSchema#date> .",
-        "<urn:s> <urn:p> \"café\"@fr .",
-        "<urn:s> <urn:p> \"+0255\"^^<http://www.w3.org/2001/XMLSchema#unsignedByte> <urn:g> .",
+        r#"<urn:s> <urn:p> "2000-02-29"^^<http://www.w3.org/2001/XMLSchema#date> ."#,
+        r#"<urn:s> <urn:p> "café"@fr ."#,
+        r#"<urn:s> <urn:p> "+0255"^^<http://www.w3.org/2001/XMLSchema#unsignedByte> <urn:g> ."#,
     ];
-    let hashes: Vec<[u8; 32]> = lines.iter().map(|l| salted::quad_hash(&quad(l)).unwrap()).collect();
-    let mut sorted = hashes.clone();
-    sorted.sort();
-    let salt = [7u8; 32];
+    let hashes = lines.map(|l| salted::quad_hash(&quad(l)).unwrap());
     let salted_root = salted::root(&hashes, &salt).expect("listed lines are in quad-hash order");
-    let line = "<urn:p> <https://w3id.org/security#cryptosuite> \"eddsa-sha256-merkle-salted-2026\" .\n";
+    let line =
+        "<urn:p> <https://w3id.org/security#cryptosuite> \"eddsa-sha256-merkle-salted-2026\" .\n";
     let digest: [u8; 32] = Sha256::digest(line.as_bytes()).into();
-    let salted_message = salted::signed_message(&salt, 3, &salted_root, &digest);
-    put("mrk_a2_listed_order_is_quad_hash_order", (hashes == sorted).to_string());
-    put("mrk_a2_quad_hashes", list(&hashes.iter().map(|h| q(&hex(h))).collect::<Vec<_>>()));
-    put("mrk_a2_leaf_salt_0", q(&hex(&salted::leaf_salt(&salt, 0))));
-    put(
-        "mrk_a2_leaves",
-        list(&hashes
-            .iter()
-            .enumerate()
-            .map(|(i, h)| q(&hex(&salted::leaf(h, &salt, i as u32))))
-            .collect::<Vec<_>>()),
-    );
-    put("mrk_a2_root", q(&hex(&salted_root)));
-    put("mrk_a2_config_line_sha256", q(&hex(&digest)));
-    put("mrk_a2_signed_message", q(&hex(&salted_message)));
-    put("mrk_a2_signature", q(&hex(&key.sign(&salted_message).to_bytes())));
+    let salted_message = salted::signed_message(&salt, hashes.len() as u32, &salted_root, &digest);
+    let mut input = signing_inputs;
+    input["member"] = json!(salted::EDDSA_SHA256_MERKLE_SALTED_2026);
+    input["quads"] = json!(lines);
+    input["configurationLine"] = json!(line);
+    out["mrk_a2_input"] = input;
+    out["mrk_a2_listed_order_is_quad_hash_order"] = json!(hashes.is_sorted());
+    out["mrk_a2_quad_hashes"] = json!(hashes.map(|h| hex(&h)));
+    out["mrk_a2_leaf_salt_0"] = json!(hex(&salted::leaf_salt(&salt, 0)));
+    out["mrk_a2_leaves"] = hashes
+        .iter()
+        .enumerate()
+        .map(|(i, h)| json!(hex(&salted::leaf(h, &salt, i as u32))))
+        .collect();
+    out["mrk_a2_root"] = json!(hex(&salted_root));
+    out["mrk_a2_config_line_sha256"] = json!(hex(&digest));
+    out["mrk_a2_signed_message"] = json!(hex(&salted_message));
+    out["mrk_a2_signature"] = json!(hex(&key.sign(&salted_message).to_bytes()));
 
-    // MRK A.3, schnorr-poseidon2-merkle-2026.
+    // MRK A.3 and A.4 share all scalar inputs except the quad count.
+    let sigma = 7u64;
+    let meta = 0u64;
     let pq = p::quad_hash(&a).unwrap();
-    let proot = p::root(&[pq], Fr::from(7u64)).unwrap();
-    put("mrk_a3_suite_value", q(&field_to_hex(&p::suite_id())));
-    put("mrk_a3_quad_hash", q(&field_to_hex(&pq)));
-    put("mrk_a3_root", q(&field_to_hex(&proot)));
-    put(
-        "mrk_a3_signed_message",
-        q(&field_to_hex(&p::signed_message(Fr::from(7u64), 1, proot, &[9; 32], Fr::from(0u64)))),
-    );
+    let proot = p::root(&[pq], Fr::from(sigma)).unwrap();
+    let n = 1;
+    out["mrk_a3_input"] = json!({
+        "member": p::SCHNORR_POSEIDON2_MERKLE_2026, "quads": [decimal],
+        "sigma": sigma, "n": n, "configurationDigest": hex(&config), "meta": meta,
+    });
+    out["mrk_a3_suite_value"] = json!(field_to_hex(&p::suite_id()));
+    out["mrk_a3_quad_hash"] = json!(field_to_hex(&pq));
+    out["mrk_a3_root"] = json!(field_to_hex(&proot));
+    out["mrk_a3_signed_message"] = json!(field_to_hex(&p::signed_message(
+        Fr::from(sigma),
+        n,
+        proot,
+        &config,
+        Fr::from(meta)
+    )));
+    indexed_vector(&mut out, sigma, &config, meta);
 
     // ENC A.1, Poseidon2.
-    let zero = poseidon2::permutation(&[Fr::from(0u64); 4]);
-    put("enc_a1_pi_zero", list(&zero.iter().map(|f| q(&field_to_hex(f))).collect::<Vec<_>>()));
+    let state = [0u64; 4];
+    let zero = poseidon2::permutation(&state.map(Fr::from));
     let dg = p::default_graph();
-    put("enc_a1_default_graph_identity", q(&field_to_hex(&dg.identity)));
-    put("enc_a1_default_graph_enc", q(&field_to_hex(&dg.enc)));
+    out["enc_a1_input"] = json!({
+        "permutationInput": state.map(|x| format!("{x:#x}")), "term": "default-graph marker",
+    });
+    out["enc_a1_pi_zero"] = json!(zero.map(|f| field_to_hex(&f)));
+    out["enc_a1_default_graph_identity"] = json!(field_to_hex(&dg.identity));
+    out["enc_a1_default_graph_enc"] = json!(field_to_hex(&dg.enc));
 
-    // ENC A.2, comparison keys. `base` is the eddsa-sha256-merkle-2026 dispatch
-    // (sha256::comparison_key); `extended_legacy` is keys::comparison_key, the extended
-    // profile with the legacy timezone reading (schnorr-poseidon2-merkle-2026).
+    // ENC A.2, base profile and extended profile with the legacy timezone reading.
     let literals = [
         ("1970-01-01", "date"),
         ("1970-01-01Z", "date"),
@@ -129,25 +153,75 @@ fn main() {
         ("2001-02-29T00:00:00Z05:30", "dateTime"),
         ("1970-01-01Z05:30", "date"),
     ];
-    let keys: Vec<String> = literals
+    out["enc_a2_keys"] = literals
         .iter()
         .map(|(text, dt)| {
             let l = typed(text, dt);
-            format!(
-                "{{\"literal\": {}, \"datatype\": {}, \"base\": {}, \"extended_legacy\": {}}}",
-                q(text),
-                q(&format!("{XSD}{dt}")),
-                q(&hex(&s::comparison_key(&l))),
-                q(&hex(&comparison_key(&l)))
-            )
+            json!({
+                "literal": text, "datatype": l.datatype().as_str(),
+                "base": hex(&s::comparison_key(&l)), "extended_legacy": hex(&comparison_key(&l)),
+            })
         })
         .collect();
-    put("enc_a2_keys", list(&keys));
+    println!("{out:#}");
+}
 
-    println!("{{");
-    let n = out.len();
-    for (i, (k, v)) in out.into_iter().enumerate() {
-        println!("  {}: {}{}", q(&k), v, if i + 1 < n { "," } else { "" });
+fn indexed_vector(out: &mut Value, sigma: u64, config: &[u8; 32], meta: u64) {
+    let member = "schnorr-poseidon2-merkle-pos-2026";
+    let lines = [
+        "<urn:vc:1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .",
+        r#"<urn:s> <urn:p> "18"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
+        r#"<urn:s> <urn:p> "19"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
+        "<urn:vc:1> <https://www.w3.org/2018/credentials#issuer> <urn:I> .",
+        "<urn:vc:1> <https://www.w3.org/2018/credentials#credentialSubject> <urn:s> .",
+    ];
+    let n = lines.len() as u32;
+    out["mrk_a4_input"] = json!({
+        "member": member, "quads": lines, "sigma": sigma, "n": n,
+        "configurationDigest": hex(config), "meta": meta,
+    });
+    let quads = lines.map(quad);
+    let keys = quads.each_ref().map(|q| {
+        let [s, p, o, g] = p::quad_cells(q, 0).unwrap();
+        (p.identity, o.key, o.identity, s.identity, g.identity)
+    });
+    assert!(keys.windows(2).all(|pair| pair[0] < pair[1]));
+    let hashes = quads.each_ref().map(|q| p::quad_hash(q).unwrap());
+    let mut order: Vec<_> = (0..hashes.len()).collect();
+    order.sort_by_key(|&i| hashes[i]);
+    let primary: Vec<_> = order.iter().map(|&i| hashes[i]).collect();
+    let salt = Fr::from(sigma);
+    let root0 = p::root(&primary, salt).unwrap();
+
+    // MRK-53 applies MRK-21 padding and parents in index order. p::root
+    // requires increasing quad hashes, which only holds in primary order.
+    let mut row: Vec<_> = hashes
+        .iter()
+        .enumerate()
+        .map(|(j, &h)| p::leaf(h, salt, j as u32))
+        .collect();
+    row.resize(row.len().next_power_of_two(), Fr::from(0u64));
+    while row.len() > 1 {
+        row = row
+            .chunks_exact(2)
+            .map(|pair| poseidon2::hash(&[Fr::from(p::NODE_DOMAIN), pair[0], pair[1]]))
+            .collect();
     }
-    println!("}}");
+    let root1 = row[0];
+    let issuer = p::resource_digest(&quads[3].object).unwrap();
+    let inner = poseidon2::hash(&[root0, root1, issuer]);
+    let suite = p::hash_bytes(p::SUITE_DOMAIN, member.as_bytes());
+    let message = p::message_for_suite(suite, salt, n, inner, config, Fr::from(meta));
+    let index_keys = keys.map(|(id, key, ..)| {
+        json!({
+            "predicateIdentity": field_to_hex(&id), "comparisonKey": hex(&p::field_bytes(key)[1..]),
+        })
+    });
+    out["mrk_a4_expected"] = json!({
+        "indexKeys": index_keys, "primaryOrder": order,
+        "quadHashes": primary.iter().map(field_to_hex).collect::<Vec<_>>(),
+        "suiteValue": field_to_hex(&suite), "root0": field_to_hex(&root0),
+        "root1": field_to_hex(&root1), "issuerDigest": field_to_hex(&issuer),
+        "innerDigest": field_to_hex(&inner), "signedMessage": field_to_hex(&message),
+    });
 }
