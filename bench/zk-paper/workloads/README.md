@@ -11,6 +11,7 @@ method admits), with every reference answer within 64 rows.
 
 ```sh
 python3 bench/zk-paper/workloads/build.py <out>                     # data, queries, manifests
+SCALE=small python3 bench/zk-paper/workloads/build.py <out-small>   # <family>-small: no fill
 python3 bench/zk-paper/workloads/check.py <out> <sparq-cli> --strict  # coverage + reference answers
 ```
 
@@ -24,19 +25,30 @@ python3 bench/zk-paper/workloads/check.py <out> <sparq-cli> --strict  # coverage
   with the probe datatypes (blank nodes only for the probes that need them).
   Each case is filled with further matches of the family's standard queries
   and packed by subject into credentials, each with a credential envelope
-  (VC root and profile type, subject, issuer, validFrom). The data is
+  (VC root and profile type, subject, issuer, validFrom); credential i is
+  signed by issuer i, so every case has as many issuers as credentials.
+  Generated IRIs and strings fit the circuit's default opening profile (64-
+  byte IRIs, 65-byte lexical forms); some BSBM and LUBM vocabulary IRIs do
+  not, and those cases are refused by that profile. The data is
   generated here, deterministically, in each benchmark's vocabulary; it is
   not a slice of the official generators' output. `cases/<id>/dataset.trig`
   is the verifier's view: the credential merge as the default graph, one
   blank-named graph per credential, and the verified-issuer graph.
+  Answers that are empty or false by design keep the query's own predicates
+  out of their filler. `SCALE=small` writes `<family>-small`: no filler, and a
+  probe's case keeps only the role statements its predicates name.
 - `limits.json`: per-case fill budgets that keep answers within 64 rows
   (`check.py --fit` writes it; 0 means one match and no fill).
 - `check.py`: fails if any family lacks a query for a wanted probe, if the
   reference engine errors on any query, if a standard query has no matches,
-  or if an answer exceeds 64 rows; records every answer (answers SPARQL leaves
-  open, such as SAMPLE or LIMIT without ORDER BY, are marked to be compared by
-  size only) and `coverage.tsv` (probe x family).
+  if an answer exceeds 64 rows, or if an answer that is empty by design is
+  not; records every answer with its projected variables and whether the
+  outermost query orders it (answers SPARQL leaves open, such as SAMPLE or
+  LIMIT without ORDER BY, are marked and left unchecked by the runner) and
+  `coverage.tsv` (probe x family).
 - `run-vm.sh`: runs the `measure_workload` driver of `proof-methods/answers`
-  over a built tree in `built/`, one part per machine (`fast`: every method's
-  protocol and engine layers, then exact Groth16 proving; `circuit`: Noir
-  circuit proving).
+  over `built/` and `built-small/`, one part per machine (`full`: every
+  method's protocol and engine layers and circuit admission, then exact
+  Groth16 proving; `small`: the same, then exact and Noir circuit proving on
+  the same small cases), with one step record per driver run (expected and
+  written records, exit status).

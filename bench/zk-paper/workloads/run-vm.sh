@@ -1,26 +1,35 @@
 #!/usr/bin/env bash
-# Measures the built workloads (bench/zk-paper/workloads/built/<family>/) with
-# the measure_workload driver, one part per VM. Prints only the driver's
-# SPARQ-BENCH-RESULT lines and one final SPARQ-BENCH-DONE line.
+# Measures the built workloads with the measure_workload driver, one part per
+# VM. Prints only the driver's SPARQ-BENCH-RESULT lines, one SPARQ-BENCH-STEP
+# line per driver run (expected and written record counts, driver exit status)
+# and one final SPARQ-BENCH-DONE line ("ok" only if every step wrote every
+# record and exited 0).
 #
-# usage: run-vm.sh PART REPS CIRCUIT_REPS
-#   fast     every method's protocol layer (full, ecdsa-sd, bbs, zkrdf,
-#            zkvm-replay), the engine layer (full-reeval, zkvm-eval,
-#            tee-relation), circuit admission, then exact Groth16 proving
-#   circuit  the small-scale build (built-small/<family>-small, SCALE=small:
-#            no fill, a probe's case holds only the statements its predicates
-#            name): every method but exact once, then Noir circuit proving
-#            (compile, prove, verify) of every admitted query, credential
-#            catalogue first. The circuit's largest row bucket (32 rows per
-#            table) refuses most queries of the common envelope.
+# usage: run-vm.sh PART [REPS] [PROVER_REPS]
+#   full   the full-scale build (built/<family>): every method's protocol
+#          layer (full, ecdsa-sd, bbs, zkrdf, zkvm-replay), the engine layer
+#          (full-reeval, zkvm-eval, tee-relation), circuit admission
+#          (lowering only), then exact Groth16 proving.
+#   small  the small-scale build (built-small/<family>-small): the same
+#          methods and circuit admission on every family, then both provers
+#          (exact Groth16 and Noir circuit proving) on the same cases: the
+#          credential catalogue first, then exact on the other families, then
+#          circuit proving on the other families until the VM's time cap.
+#
+# REPS (default 5) timed repetitions for every method but the provers,
+# PROVER_REPS (default 1) for exact and circuit proving; each after one
+# untimed warm-up exchange.
 set -uo pipefail
 PART=${1:?part}
 REPS=${2:-5}
-CIRCUIT_REPS=${3:-3}
+PROVER_REPS=${3:-1}
 ROOT=$(git rev-parse --show-toplevel)
-BUILT=$ROOT/bench/zk-paper/workloads/built
+WL=$ROOT/bench/zk-paper/workloads
 LOG=/root/bench-features-build.log
 FAMILIES=(credentials watdiv lubm bsbm sp2b)
+FAST=full,ecdsa-sd,bbs,zkrdf,zkvm-replay,full-reeval,zkvm-eval,tee-relation,circuit
+export SPARQ_BENCH_LABEL=${SPARQ_BENCH_LABEL:-bench-features-$PART-$(git -C "$ROOT" rev-parse --short=9 HEAD)}
+STATUS=ok
 
 done_line() { printf 'SPARQ-BENCH-DONE {"status":"%s","step":"%s","log":"%s"}\n' "$1" "$2" "$LOG"; }
 
@@ -28,27 +37,34 @@ done_line() { printf 'SPARQ-BENCH-DONE {"status":"%s","step":"%s","log":"%s"}\n'
   > "$LOG" 2>&1 || { done_line error build; exit 0; }
 BIN=$ROOT/proof-methods/target/release/examples/measure_workload
 
-run() { # run FAMILY REPS METHODS [ENV...]
-  local fam=$1 reps=$2 methods=$3; shift 3
-  env "$@" "$BIN" "$BUILT/$fam" "$reps" "$methods" 2>> /root/bench-features-driver.log \
-    | grep --line-buffered '^SPARQ-BENCH-RESULT '
+run() { # run DIR REPS METHODS [ENV...]
+  local dir=$1 reps=$2 methods=$3; shift 3
+  local queries methods_n expected written status tmp
+  queries=$(($(wc -l < "$dir/manifest.tsv") - 1))
+  methods_n=$(tr ',' '\n' <<< "$methods" | wc -l)
+  expected=$((queries * methods_n))
+  tmp=$(mktemp)
+  env "$@" "$BIN" "$dir" "$reps" "$methods" 2>> /root/bench-features-driver.log \
+    | grep --line-buffered '^SPARQ-BENCH-RESULT ' | tee "$tmp"
+  status=${PIPESTATUS[0]}
+  written=$(wc -l < "$tmp")
+  rm -f "$tmp"
+  printf 'SPARQ-BENCH-STEP {"dir":"%s","methods":"%s","expected":%d,"written":%d,"exit":%d}\n' \
+    "${dir#"$WL"/}" "$methods" "$expected" "$written" "$status"
+  if [ "$written" -ne "$expected" ] || [ "$status" -ne 0 ]; then STATUS=partial; fi
 }
 
 case $PART in
-  fast)
-    for fam in "${FAMILIES[@]}"; do
-      run "$fam" "$REPS" full,ecdsa-sd,bbs,zkrdf,zkvm-replay,full-reeval,zkvm-eval,tee-relation,circuit CIRCUIT_PROVE=0
-    done
-    for fam in "${FAMILIES[@]}"; do
-      run "$fam" "$CIRCUIT_REPS" exact-g16
-    done ;;
-  circuit)
-    for fam in "${FAMILIES[@]}"; do
-      BUILT=$ROOT/bench/zk-paper/workloads/built-small run "$fam-small" "$REPS" full,ecdsa-sd,bbs,zkrdf,zkvm-replay,full-reeval,zkvm-eval,tee-relation CIRCUIT_PROVE=0
-    done
-    for fam in "${FAMILIES[@]}"; do
-      BUILT=$ROOT/bench/zk-paper/workloads/built-small run "$fam-small" "$CIRCUIT_REPS" circuit CIRCUIT_PROVE=1
-    done ;;
+  full)
+    for fam in "${FAMILIES[@]}"; do run "$WL/built/$fam" "$REPS" "$FAST" CIRCUIT_PROVE=0; done
+    for fam in "${FAMILIES[@]}"; do run "$WL/built/$fam" "$PROVER_REPS" exact-g16; done ;;
+  small)
+    S=$WL/built-small
+    for fam in "${FAMILIES[@]}"; do run "$S/$fam-small" "$REPS" "$FAST" CIRCUIT_PROVE=0; done
+    run "$S/credentials-small" "$PROVER_REPS" exact-g16
+    run "$S/credentials-small" "$PROVER_REPS" circuit CIRCUIT_PROVE=1
+    for fam in watdiv lubm bsbm sp2b; do run "$S/$fam-small" "$PROVER_REPS" exact-g16; done
+    for fam in watdiv lubm sp2b bsbm; do run "$S/$fam-small" "$PROVER_REPS" circuit CIRCUIT_PROVE=1; done ;;
   *) done_line error part; exit 0 ;;
 esac
-done_line ok "$PART"
+done_line "$STATUS" "$PART"

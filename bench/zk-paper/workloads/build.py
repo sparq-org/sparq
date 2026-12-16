@@ -268,7 +268,7 @@ ROLE_STRINGS = [
     "Abel Tasman Ågren",
     "carlos núñez",
     "Ἀριστοτέλης",
-    "a" + "x" * 120 + " end",
+    "a" + "x" * 55 + " end",  # 60 bytes: the circuit's default opening admits 65
     "émile durkheim",
     "Ana ß",
 ]
@@ -349,7 +349,12 @@ ENVELOPE = 5
 CRED_BYTES = 7800
 # filler stops here, leaving slack for packing whole subjects
 CASE_BYTES = CREDS * (CRED_BYTES - 600) - 4000
-ISSUER = "https://licensing.example/issuers/1"
+# Each credential has its own issuer, so methods that select credentials by
+# issuer have more than one to choose from.
+def issuer(i):
+    return f"https://licensing.example/issuers/{i}"
+
+
 CRED_NS = "https://www.w3.org/2018/credentials#"
 PROFILE_TYPE = "https://licensing.example/vocab#DrivingLicence"
 # Probes whose realisation needs blank nodes in the data. Only their cases
@@ -357,6 +362,11 @@ PROFILE_TYPE = "https://licensing.example/vocab#DrivingLicence"
 BLANK_PROBES = {"collection", "isBlank"}
 # SCALE=small fill per standard query (default 16 statements): queries whose
 # matches come from joins across fill matches need more.
+# Queries whose answer is empty or false by design. Their filler leaves out
+# every predicate the query names, so it cannot add a match.
+EMPTY_STANDARD = {"credentials/std-ask-false", "sp2b/std-q12c"}
+EMPTY_BY_DESIGN = {"empty-global", "empty-template", "empty-graph", "ask-offset", "absent-star", "nullable",
+                   "in-list", "not-exists", "minus"}
 SMALL_FILL = {"sp2b/std-q05a": 48, "sp2b/std-q12a": 48}
 
 
@@ -398,13 +408,13 @@ def pack(triples):
 
 
 def envelope(family, i, cred):
-    node = ("iri", f"{family['inst']}credential/{i}")
+    node = ("iri", f"urn:vc:{i}")  # short: the circuit's default opening admits 64-byte IRIs
     subject = next((s for s, _p, _o in cred if s[0] == "iri"), cred[0][0])
     return [
         (node, ("iri", RDF_TYPE), ("iri", CRED_NS + "VerifiableCredential")),
         (node, ("iri", RDF_TYPE), ("iri", PROFILE_TYPE)),
         (node, ("iri", CRED_NS + "credentialSubject"), subject),
-        (node, ("iri", CRED_NS + "issuer"), ("iri", ISSUER)),
+        (node, ("iri", CRED_NS + "issuer"), ("iri", issuer(i))),
         (node, ("iri", CRED_NS + "validFrom"), lit("2026-01-01T00:00:00Z", "dateTime")),
     ]
 
@@ -420,14 +430,18 @@ def dedupe(triples):
     return out
 
 
-def fill(family, triples, budget, texts):
+def fill(family, triples, budget, texts, avoid=None):
     """Adds further matches of the family's standard queries (variable
-    subjects only) until the case holds `budget` statements."""
+    subjects only) until the case holds `budget` statements, leaving out
+    statements whose predicate is named by `avoid` (a query text)."""
+    named = set(re.findall(r"<([^<>\s]+)>", avoid)) if avoid else set()
+    named |= {p + l for p, l in ((prologue(avoid).get(a), b) for a, b in re.findall(r"\b([A-Za-z][\w-]*):([\w-]+)", avoid or "")) if p}
     k = 2
     while len(triples) < budget and k < 200:
         grew = False
         for qid, text in texts:
-            more = dedupe(triples + instantiate(family, qid, text, k))
+            extra = [t for t in instantiate(family, qid, text, k) if t[1][1] not in named]
+            more = dedupe(triples + extra)
             if len(more) > budget or sum(map(line_bytes, more)) > CASE_BYTES:
                 return triples
             grew |= len(more) > len(triples)
@@ -456,7 +470,7 @@ def write_case(root, family, cid, triples):
         trig += [f"  {term_nt(s)} {term_nt(p)} {term_nt(o)} ." for s, p, o in cred]
         trig.append("}")
     trig.append(f"<{VCQ}verifiedIssuers> {{")
-    trig += [f"  _:cred{i} <{VCQ}verifiedIssuer> <{ISSUER}> ." for i in range(1, len(full) + 1)]
+    trig += [f"  _:cred{i} <{VCQ}verifiedIssuer> <{issuer(i)}> ." for i in range(1, len(full) + 1)]
     trig.append("}")
     (case / "dataset.trig").write_text("\n".join(trig) + "\n")
     return [len(c) for c in full]
@@ -483,15 +497,15 @@ def trim(triples, query, family):
 
 def build(out, name):
     fam = FAMILIES[name]
-    root = out / name
-    (root / "queries").mkdir(parents=True, exist_ok=True)
-    manifest = [("id", "kind", "probe", "class", "source")]
-    budget = int(os.environ.get("CASE_TRIPLES", CREDS * (CRED_STATEMENTS - ENVELOPE) - 16))
     # SCALE=small: no fill, and a probe's case keeps only the role statements
     # whose predicate the query names (two role entities when the query has a
     # variable predicate), for provers whose per-table row bucket is smaller
     # than the common envelope's intermediate results.
     small = os.environ.get("SCALE") == "small"
+    root = out / (f"{name}-small" if small else name)
+    (root / "queries").mkdir(parents=True, exist_ok=True)
+    manifest = [("id", "kind", "probe", "class", "source")]
+    budget = int(os.environ.get("CASE_TRIPLES", CREDS * (CRED_STATEMENTS - ENVELOPE) - 16))
     std = list(fam["standard"]())
     texts = [(qid, text) for qid, _src, text in std]
     sizes = []
@@ -508,7 +522,8 @@ def build(out, name):
             own += instantiate(fam, qid, text, k)
         own += fam.get("extra", lambda: [])()
         own = dedupe(own)
-        sizes.append(write_case(root, fam, f"std-{qid}", fill(fam, own, min(cap, len(own) + SMALL_FILL.get(f"{name}/std-{qid}", 16)) if small else cap, texts)))
+        avoid = text if f"{name}/std-{qid}" in EMPTY_STANDARD else None
+        sizes.append(write_case(root, fam, f"std-{qid}", fill(fam, own, min(cap, len(own) + SMALL_FILL.get(f"{name}/std-{qid}", 16)) if small else cap, texts, avoid)))
     plain = [t for t in role_triples(fam) if t[0][0] != "bnode" and t[2][0] != "bnode"]
     blank = role_triples(fam)
     for probe, cls, sig, template in PROBES:
@@ -523,7 +538,8 @@ def build(out, name):
             base = trim(base, q, fam)
             sizes.append(write_case(root, fam, fid, base))
         else:
-            sizes.append(write_case(root, fam, fid, fill(fam, base, limits.get(f"{name}/{fid}", budget), texts)))
+            avoid = q if probe in EMPTY_BY_DESIGN else None
+            sizes.append(write_case(root, fam, fid, fill(fam, base, limits.get(f"{name}/{fid}", budget), texts, avoid)))
     (root / "manifest.tsv").write_text("\n".join("\t".join(r) for r in manifest) + "\n")
     flat = [n for s in sizes for n in s]
     return {"family": name, "queries": len(manifest) - 1, "cases": len(sizes),
@@ -544,6 +560,8 @@ def main(argv):
     if len(argv) < 2:
         raise SystemExit(__doc__)
     out = Path(argv[1])
+    if out.exists() and any(out.iterdir()):
+        raise SystemExit(f"{out}: output directory is not empty")
     names = list(FAMILIES)
     if len(argv) > 3 and argv[2] == "--families":
         names = argv[3].split(",")

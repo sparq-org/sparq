@@ -24,25 +24,25 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from probes import PROBES  # noqa: E402
-
-# Probes whose answer is empty or false by design.
-EMPTY_BY_DESIGN = {"empty-global", "empty-template", "empty-graph", "ask-offset", "absent-star", "nullable",
-                   "in-list", "not-exists", "minus"}
+from build import EMPTY_BY_DESIGN, EMPTY_STANDARD  # noqa: E402
 
 
 MAX_ROWS = 64
 
-# Standard queries whose answer is empty or false by design.
-EMPTY_STANDARD = {"credentials/std-ask-false", "sp2b/std-q12c"}
-
 
 def nondeterministic(query):
     """Whether SPARQL leaves the exact answer open: SAMPLE, the order inside
-    GROUP_CONCAT, or LIMIT/OFFSET without ORDER BY. Such answers are compared
-    by size only."""
+    GROUP_CONCAT, or LIMIT/OFFSET without ORDER BY. Such answers are left
+    unchecked by the runner."""
     q = query.upper()
     return ("SAMPLE(" in q or "GROUP_CONCAT(" in q
             or (re.search(r"\b(LIMIT|OFFSET)\b", q) is not None and "ORDER BY" not in q))
+
+
+def ordered(query):
+    """Whether the outermost query orders its solutions: an ORDER BY after the
+    last closing brace (solution modifiers follow the WHERE clause)."""
+    return re.search(r"\bORDER\s+BY\b", query[query.rfind("}") + 1:], re.I) is not None
 
 
 def run(cli, data, query):
@@ -60,7 +60,8 @@ def run(cli, data, query):
     if "boolean" in doc:
         return {"status": "ok", "rows": int(bool(doc["boolean"])), "boolean": doc["boolean"]}
     rows = doc.get("results", {}).get("bindings", [])
-    return {"status": "ok", "rows": len(rows), "bindings": rows}
+    return {"status": "ok", "rows": len(rows), "vars": doc.get("head", {}).get("vars", []),
+            "bindings": rows, "ordered": ordered(query)}
 
 
 def main(argv):
@@ -72,6 +73,7 @@ def main(argv):
     per_family = {}
     for fam in families:
         root = built / fam
+        base = fam.removesuffix("-small")
         rows = [l.split("\t") for l in (root / "manifest.tsv").read_text().splitlines()[1:]]
         (root / "answers").mkdir(exist_ok=True)
         results = {}
@@ -84,8 +86,10 @@ def main(argv):
             results[qid] = (kind, probe, r)
             if r["status"] != "ok":
                 problems.append(f"{fam}/{qid}: reference engine error: {r['error']}")
-            elif r["rows"] == 0 and kind == "standard" and f"{fam}/{qid}" not in EMPTY_STANDARD:
+            elif r["rows"] == 0 and kind == "standard" and f"{base}/{qid}" not in EMPTY_STANDARD:
                 problems.append(f"{fam}/{qid}: standard query has no matches")
+            elif r["rows"] > 0 and kind == "standard" and f"{base}/{qid}" in EMPTY_STANDARD:
+                problems.append(f"{fam}/{qid}: answer is empty or false by design but has matches")
             elif r["rows"] == 0 and kind == "probe" and probe not in EMPTY_BY_DESIGN and strict:
                 problems.append(f"{fam}/{qid}: vacuous probe query")
         per_family[fam] = results
@@ -123,7 +127,7 @@ def main(argv):
                 s["errors"] += 1
             elif r["rows"] == 0 and kind == "probe" and probe not in EMPTY_BY_DESIGN:
                 s["vacuous_probes"].append(probe)
-            elif r["rows"] == 0 and kind == "standard" and f"{fam}/{qid}" not in EMPTY_STANDARD:
+            elif r["rows"] == 0 and kind == "standard" and f"{fam.removesuffix('-small')}/{qid}" not in EMPTY_STANDARD:
                 s["empty_standard"].append(qid)
     (built / "check.json").write_text(json.dumps({"summary": summary, "problems": problems}, indent=1) + "\n")
     print(json.dumps(summary, indent=1))
