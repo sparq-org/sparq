@@ -1,7 +1,7 @@
 use crate::{
     relation::{Relation, Signature, Slot},
     statement::{commit, Statement},
-    Approved, Digest, Error, Plan, Request, Result, VerifierKey,
+    Approved, Digest, Error, IssuerKey, Plan, Request, Result, VerifierKey,
 };
 use ark_bn254::{Bn254, Fr};
 use ark_ec::AffineRepr;
@@ -20,12 +20,12 @@ use sparq_zk::sig;
 pub struct Imported {
     opening: columns::Opening,
     method: String,
-    key: sig::PublicKey,
+    key: IssuerKey,
     salt: [Fr; 2],
     message: Fr,
     date_digest: Fr,
-    signature: sig::Signature,
-    challenge: sig::InCircuitSchnorrWitness,
+    signature: Signature,
+    native: Vec<u8>,
 }
 
 impl Imported {
@@ -40,11 +40,31 @@ impl Imported {
             date_digest: opening.date_digest(),
             opening,
             method: c.method.clone(),
-            key: c.key,
+            key: c.key.into(),
             salt: columns::limbs(&c.salt),
             message,
-            signature: c.signature,
-            challenge,
+            signature: Signature {
+                e: challenge.e,
+                quotient: challenge.e_k,
+                nonce: c.signature.r,
+                response: c.signature.s,
+            },
+            native: vec![],
+        })
+    }
+
+    /// Importing a native credential grants no permission to disclose it.
+    pub fn import_linkable(c: &columns::link::Credential) -> Result<Self> {
+        let (opening, message) = columns::link::open(c).map_err(|_| Error::Credential)?;
+        Ok(Self {
+            date_digest: opening.date_digest(),
+            opening,
+            method: c.method.clone(),
+            key: IssuerKey::Linkable(c.key.clone()),
+            salt: columns::limbs(&c.salt),
+            message,
+            signature: Signature::default(),
+            native: c.signature.clone(),
         })
     }
 }
@@ -93,8 +113,17 @@ impl Agreement {
             }
         }
         let r = Scalar::rand(&mut OsRng);
-        let messages = selection.iter().map(|c| c.message).collect::<Vec<_>>();
-        let commitment = encode(&commit(&messages, r))
+        let mut messages = selection.iter().map(|c| c.message).collect::<Vec<_>>();
+        let domain = if selection.iter().any(|c| !c.native.is_empty()) {
+            if selection.iter().any(|c| c.key != selection[0].key) {
+                return Err(Error::Credential);
+            }
+            messages.sort_unstable();
+            columns::link::MESSAGE
+        } else {
+            columns::MESSAGE
+        };
+        let commitment = encode(&commit(&messages, r, domain))
             .try_into()
             .map_err(|_| Error::Commitment)?;
         Ok(Self {
@@ -128,6 +157,8 @@ impl Agreement {
 /// Local-only proof inputs. No key or snapshot lookup by the verifier.
 #[derive(Default)]
 pub struct Inputs<'a> {
+    /// Allow revealing stable issuer signatures and digests for this request.
+    pub allow_linkable: bool,
     pub keys: &'a [sig::SecretKey],
     pub snapshots: &'a [crate::Snapshot],
     pub agreement: Option<&'a Agreement>,
@@ -186,13 +217,10 @@ impl Relation {
             slot.header = o.header;
             slot.graph = o.graph_digest;
             slot.count = o.count;
-            slot.issuer = c.key.0;
-            slot.signature = Signature {
-                e: c.challenge.e,
-                quotient: c.challenge.e_k,
-                nonce: c.signature.r,
-                response: c.signature.s,
-            };
+            if let IssuerKey::Hidden(pk) = &c.key {
+                slot.issuer = pk.0;
+                slot.signature = c.signature.clone();
+            }
             slot.times = o.times.map(columns::time_code);
             if let Some(k) = o.holder {
                 slot.holder = [k.0.x, k.0.y];
@@ -205,8 +233,8 @@ impl Relation {
                         .iter()
                         .find(|k| k.public_key() == pk)
                         .ok_or(Error::Credential)?;
-                    let sig = sig::columns::sign(key, &holder_message);
-                    let challenge = sig::columns::witness(&pk, &holder_message, &sig)
+                    let sig = sig::columns_holder::sign(key, &holder_message);
+                    let challenge = sig::columns_holder::witness(&pk, &holder_message, &sig)
                         .ok_or(Error::Credential)?;
                     slot.signer = pk.0;
                     slot.binding = Signature {
@@ -237,7 +265,7 @@ impl Relation {
             (Some(k), Some(a)) if k == a.commitment => a.scalar()?,
             _ => return Err(Error::Commitment),
         };
-        let commitment = commit(&messages, blinder);
+        let commitment = commit(&messages, blinder, req.shape_for(plan).message_domain());
         if req
             .input_commitment
             .is_some_and(|k| encode(&commitment) != k)
@@ -251,7 +279,10 @@ impl Relation {
         } else {
             Default::default()
         };
-        let statement = Statement::new(req, plan, answer, commitment, release);
+        let mut statement = Statement::new(req, plan, answer, commitment, release);
+        if statement.shape.linkable {
+            statement.bind_revealed(messages, &revealed_pairs(selected));
+        }
         for slot in &mut slots[..selected.len()] {
             slot.authorization = statement.keys[slot.index];
         }
@@ -280,6 +311,15 @@ impl Relation {
     }
 }
 
+fn revealed_pairs(selected: &[&Imported]) -> Vec<u8> {
+    let mut bytes = vec![];
+    for c in selected {
+        bytes.extend(sparq_merkle_suite::poseidon::field_bytes(c.message));
+        bytes.extend(&c.native);
+    }
+    bytes
+}
+
 impl Approved {
     /// Evidence only. Supply the authenticated peer origin independently.
     /// Consent authorizes either answer and selects one local wallet index.
@@ -304,7 +344,10 @@ impl Approved {
         inputs: &Inputs<'_>,
         consent: impl FnOnce(&Request) -> Option<Vec<usize>>,
     ) -> Result<Evidence> {
-        if origin != req.domain || req.shape().map_err(|_| Error::Refused)? != self.verifier.shape {
+        if (req.link_key().is_some() && !inputs.allow_linkable)
+            || origin != req.domain
+            || req.shape().map_err(|_| Error::Refused)? != self.verifier.shape
+        {
             return Err(Error::Refused);
         }
         let plan = req.admit(self.digest()).map_err(|_| Error::Refused)?;
@@ -314,10 +357,13 @@ impl Approved {
         {
             return Err(Error::Refused);
         }
-        let selected = indices
+        let mut selected = indices
             .iter()
             .map(|&i| wallet.get(i).ok_or(Error::Refused))
             .collect::<Result<Vec<_>>>()?;
+        if req.link_key().is_some() {
+            selected.sort_unstable_by_key(|c| c.message);
+        }
         self.prove_selected(req, &plan, &selected, inputs)
             .map_err(|_| Error::Refused)
     }
@@ -372,12 +418,16 @@ impl Approved {
             m[0].len(),
             &assignment,
         )?;
+        let mut proof = encode(&proof);
+        if req.link_key().is_some() {
+            proof.extend(revealed_pairs(selected));
+        }
         let evidence = Evidence {
             graph,
             select,
             answer,
             commitment,
-            proof: encode(&proof),
+            proof,
         };
         self.verifier.verify(req, &evidence)?;
         Ok(evidence)
@@ -394,11 +444,12 @@ impl VerifierKey {
         if req.input_commitment.is_some_and(|k| e.commitment != k) {
             return Err(Error::Commitment);
         }
-        if e.proof.len() != 128 {
+        if e.proof.len() != req.proof_len() {
             return Err(Error::Encoding);
         }
         let k: EdwardsAffine = decode(&e.commitment)?;
-        let proof: Proof<Bn254> = decode(&e.proof)?;
+        let (proof, pairs) = e.proof.split_at(128);
+        let proof: Proof<Bn254> = decode(proof)?;
         if proof.a.is_zero() || proof.b.is_zero() || proof.c.is_zero() {
             return Err(Error::Proof);
         }
@@ -409,7 +460,23 @@ impl VerifierKey {
         } else {
             Default::default()
         };
-        let u = Statement::new(req, &plan, e.answer, k, release).public();
+        let mut statement = Statement::new(req, &plan, e.answer, k, release);
+        if let Some(pk) = req.link_key() {
+            let mut messages = vec![];
+            for pair in pairs.chunks_exact(32 + pk.signature_bytes()) {
+                let (digest, signature) = pair.split_at(32);
+                let message = crate::status::field(digest.try_into().expect("digest width"))
+                    .ok_or(Error::Encoding)?;
+                if messages.last().is_some_and(|prev| *prev >= message)
+                    || !pk.verify(message, signature)
+                {
+                    return Err(Error::Credential);
+                }
+                messages.push(message);
+            }
+            statement.bind_revealed(messages, pairs);
+        }
+        let u = statement.public();
         if !Groth16::<Bn254>::verify_proof(&self.prepared, &proof, &[u])? {
             return Err(Error::Proof);
         }

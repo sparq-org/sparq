@@ -97,8 +97,7 @@ const CASES: &[&str] = &[
     "SELECT (AVG(?n) AS ?c) { VALUES ?n { 0.000000000000000001 0 } }",
     r#"SELECT ?x { VALUES ?x { "2000-02-29"^^<http://www.w3.org/2001/XMLSchema#date> } FILTER (?x < "2001-02-28"^^<http://www.w3.org/2001/XMLSchema#date>) }"#,
     "SELECT ?s { ?s :amount ?v FILTER EXISTS { ?s :account ?a MINUS { ?s :returned ?r } } }",
-    "SELECT ?s { ?s :amount ?v FILTER EXISTS { { SELECT ?a WHERE { ?s :account ?a } } } }",
-    "SELECT ?s { ?s :amount ?v FILTER EXISTS { { SELECT ?s WHERE { ?s :returned ?a } } } }",
+    "SELECT ?s { ?s :amount ?v FILTER EXISTS { { SELECT ?a WHERE { ?other :account ?a } } } }",
     "SELECT ?n (COUNT(*) AS ?c) { VALUES ?n { 1 1.0 1.00 } } GROUP BY ?n",
     "SELECT (SUM(?n) AS ?c) { VALUES ?n { 1.00 1.00 } }",
     "SELECT (SUM(?n) AS ?c) { VALUES ?n { \"1\"^^<http://www.w3.org/2001/XMLSchema#decimal> } }",
@@ -158,6 +157,29 @@ const CASES: &[&str] = &[
     "SELECT (AVG(?v) AS ?avg) (COUNT(*) AS ?n) { VALUES ?v {} }",
     "SELECT ?x { VALUES ?x { 1 2 } FILTER EXISTS { VALUES ?y { 1 } FILTER (?x = ?y) } }",
 ];
+
+#[test]
+fn correlated_subqueries_require_substitution() {
+    let mut doc = payments(1, 7).document;
+    doc += "<urn:s3> <urn:payments:amount> \"5\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n";
+    let graph = sparq_core::Graph::load_str(&doc, "ntriples").unwrap();
+    let ask = req("ASK { ?s :amount ?v FILTER(?s = <urn:s1>) FILTER EXISTS { SELECT ?a { ?s :returned ?a } } }", 1);
+    assert!(!sparq_engine::ask(&graph, &ask.query).unwrap());
+    assert!(matches!(
+        ask.admit(ask.verification_key),
+        Err(Error::UnsupportedQuery)
+    ));
+    for (q, expected) in [
+        ("SELECT ?s { ?s :amount ?v FILTER EXISTS { { SELECT ?s WHERE { ?s :returned ?a } } } }", 1),
+        ("SELECT ?s { ?s :amount ?v FILTER NOT EXISTS { SELECT ?a { ?s :returned ?a } } }", 3),
+        ("SELECT ?x { VALUES ?x {1 2} FILTER EXISTS { {SELECT ?y { VALUES ?y {1} FILTER(?y = ?x)}} } }", 1),
+        ("SELECT ?s { ?s :amount ?v FILTER EXISTS { { SELECT ?a WHERE { ?s :account ?a } } } }", 3),
+    ] {
+        let r = req(q, 1);
+        assert_eq!(sparq_engine::query(&graph, &r.query).unwrap().rows.len(), expected, "{q}");
+        assert!(matches!(r.admit(r.verification_key), Err(Error::UnsupportedQuery)), "{q}");
+    }
+}
 
 #[test]
 fn differential_algebra() {
@@ -296,12 +318,12 @@ fn admission_and_shape() {
         ("SELECT * { ?s ?p ?o }", true),
         ("ASK FROM <urn:x> { ?s ?p ?o }", false),
         ("ASK { SERVICE <urn:x> { ?s ?p ?o } }", false),
-        ("SELECT * { ?s ?p ?o } ORDER BY ?p", true),
+        ("SELECT * { ?s ?p ?o } ORDER BY ?p", false),
         ("SELECT * { ?s ?p ?o } LIMIT 1", true),
         ("SELECT DISTINCT ?x { ?s ?p ?x }", true),
         ("ASK { ?s ?p ?x . ?x ?a ?b . ?b ?c ?d }", false),
         ("ASK { ?s ?p ?x FILTER(RAND() > 0.5) }", false),
-        ("ASK { ?s ?p ?x FILTER(?x <= 4) }", true),
+        ("ASK { ?s ?p ?x FILTER(?x <= 4) }", false),
         (
             r#"ASK { ?s ?p ?x FILTER(?x <= "invalid"^^<http://www.w3.org/2001/XMLSchema#date>) }"#,
             false,
@@ -847,5 +869,65 @@ fn private_expression_bounds_do_not_truncate() {
     ] {
         let r = req(q, 1);
         compare(&r, &graph, &evaluate(&r, &[&c]));
+    }
+}
+
+#[test]
+fn selection_and_comparison_admission() {
+    for q in [
+        B,
+        D,
+        "ASK { ?s :account ?a MINUS { ?s :returned true } }",
+        "SELECT (SUM(?v) AS ?n) { ?s :amount ?v }",
+        "SELECT (AVG(?v) AS ?n) { ?s :amount ?v }",
+        "ASK { OPTIONAL { ?s :account ?a } FILTER(!BOUND(?a)) }",
+        "ASK { { SELECT ?s { ?s :amount ?v } LIMIT 1 } }",
+        "SELECT (EXISTS { ?s :amount ?v } AS ?hit) WHERE {}",
+    ] {
+        let mut r = req(q, 1);
+        assert!(r.admit(r.verification_key).is_ok(), "{q}");
+        r.min_credentials = 0;
+        assert!(
+            matches!(r.admit(r.verification_key), Err(Error::InvalidRequest)),
+            "{q}"
+        );
+    }
+    let mut simple = req(C, 1);
+    simple.min_credentials = 0;
+    assert!(simple.admit(simple.verification_key).is_ok());
+    for q in [
+        "ASK { ?s ?p ?o FILTER (?o < 2) }",
+        "ASK { ?s ?p ?o BIND(?o AS ?v) FILTER (?v >= 2) }",
+        "SELECT (MIN(?o) AS ?m) { ?s ?p ?o }",
+        "SELECT ?o { ?s ?p ?o } ORDER BY ?o",
+    ] {
+        assert!(
+            matches!(Plan::lower(q), Err(Error::UnsupportedQuery)),
+            "{q}"
+        );
+    }
+    assert!(Plan::lower("ASK { ?s ?p ?o FILTER (sameTerm(?o, 2)) }").is_ok());
+    for (lex, dt) in [
+        ("100000000000", "integer"),
+        ("nan", "decimal"),
+        ("invalid", "boolean"),
+        ("2024-02-30", "date"),
+        ("NaN", "float"),
+        ("12", "int"),
+        ("bad", "dateTime"),
+        ("P1D", "dayTimeDuration"),
+    ] {
+        let mut doc = licence(1, &[], false).document;
+        doc += &format!("<urn:s> <urn:p> \"{lex}\"^^<http://www.w3.org/2001/XMLSchema#{dt}> .\n");
+        assert!(
+            columns::issue(
+                &doc,
+                &issuer(1).method,
+                &keypair_from_seed(&[1; 32]),
+                [2; 32]
+            )
+            .is_err(),
+            "{dt}"
+        );
     }
 }

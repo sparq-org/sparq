@@ -212,6 +212,14 @@ positive ASK hides the amount.
 
 ## Exact bounded answers
 
+**Answers cover only the credentials the holder presents.** The holder can
+omit other eligible credentials, changing counts, rankings and absence.
+Set `min_credentials` to at least one for non-monotone plans. Admission
+conservatively requires this for negation, MINUS, OPTIONAL, groups, aggregates,
+slicing, IF and existence or compound Boolean values. For completeness use
+an issuer-certified collection or an agreed dataset. Include a credential
+count in the query if the verifier needs to see it.
+
 For the experimental `exact-g16` row, generate the verifier's own
 `sparq_zk_exact::Setup`, obtain `owner = setup.verifier()?` and call
 `HolderCache::prefetch` with the requested VK digest and encoded setup before
@@ -252,10 +260,38 @@ the full artifact as above. Call `StoredRequest::create(request, &owner, session
 Read with `StoredRequest::read_pinned(bytes, list_bytes, &approved)?` or
 `StoredRequest::read(bytes, issuers, &approved)?`. Call
 `present_many(&approved, origin, &wallet.columns, &inputs, now, consent)`
-with local `Inputs { keys, snapshots, agreement }` and consent returning
+with local `Inputs { keys, snapshots, agreement, allow_linkable: false }` and consent returning
 `Some(vec![0, 1])` for two entries, or `None` to refuse. Verify on the original
 stored request. Evidence verification alone never consumes a challenge.
+Use `IssuerKey::Hidden(public_key)` for this method. Regenerate artifacts for
+holder binding. `Snapshot::new` accepts up to `Snapshot::MAX_BITS` bits.
 The routing driver records checked draft cases in separate `age-*` rows.
+
+### Linkable exact answers
+
+Only use the experimental draft method `urn:sparq:vcq:method:exact-g16-linkable:v1`
+with explicit consent. The sole additional disclosures are each credential's
+stable digest and signature. **Any verifier, observer or the issuer can link
+all presentations of that credential.** ML-DSA-44 makes only the issuer
+signature post-quantum. Groth16 soundness remains classical.
+
+1. Use [native column issuance](../merkle-credentials/SKILL.md#revealed-column-signatures).
+   Pin exactly one issuer with `IssuerKey::Linkable(key)`, no trust list and
+   equal positive minimum and maximum. Inspect `request.method()`, `request.suite()`
+   and `request.link_key()`. The wire mode is `revealed`.
+2. Use `Setup::generate_for` and the full holder check for this shape. The
+   two native schemes share the matrix. Read with `StoredRequest::read` and
+   your independently resolved issuer. Call `Imported::import_linkable(&credential)?`.
+3. Use `Inputs { allow_linkable: true, ..Default::default() }` with `present_many`
+   or `prove_many` only after authorizing this disclosure. Default inputs
+   refuse it. Agreements and presentations sort the slots by digest. Verification
+   uses the original stored request. There is no fallback between methods.
+
+The routing driver includes both native schemes alongside hidden age,
+join-absence, payment-bag and group-count. `Approved::constraints()` reports
+the matrix size. Linkable proof bytes include all digest and signature pairs.
+
+### General exact queries
 
 For the experimental, externally unaudited `algebra-64-bn254-v4` profile,
 regenerate keys and reissue [signed tables](../merkle-credentials/SKILL.md#signed-tables).
@@ -309,6 +345,9 @@ triples drop out before deduplication. An empty graph cannot be presented.
 
 Use BGPs, GRAPH, joins, OPTIONAL, MINUS, correlated EXISTS and NOT EXISTS,
 UNION, VALUES with UNDEF, subqueries, FILTER, BIND and projection.
+Subqueries in EXISTS or NOT EXISTS must not reference outer variables, even
+in unprojected expressions. Use fixed predicates for ordered comparisons,
+ORDER BY, MIN and MAX. Admission checks the whole plan.
 Path sequences, alternatives and inverses preserve route multiplicity.
 Negated property sets exclude directed predicates. Repetition and optional
 paths compute endpoint sets over at most sixteen matching edge vertices,

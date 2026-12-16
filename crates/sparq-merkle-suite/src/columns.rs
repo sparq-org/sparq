@@ -8,6 +8,7 @@ use sparq_canon::{canonicalize_nquads_bounded, CanonicalizationLimits};
 use sparq_zk::{poseidon2::hash, sig};
 
 mod checks;
+pub mod link;
 pub mod table;
 pub use checks::{
     entries_digest, parse_multikey, time_code, url_id, Entry, ProofTimes, Purpose, MAX_ENTRIES,
@@ -115,7 +116,7 @@ pub fn date_code(l: &Literal) -> Result<u32, Error> {
         .fold(0, |v, c| v * 10 + u32::from(c - b'0')))
 }
 
-fn project(document: &str, times: ProofTimes) -> Result<Opening, Error> {
+fn project(document: &str, times: ProofTimes, suite: &str) -> Result<Opening, Error> {
     let rows = oxttl::NQuadsParser::new()
         .for_slice(document.as_bytes())
         .collect::<Result<Vec<_>, _>>()
@@ -179,8 +180,12 @@ fn project(document: &str, times: ProofTimes) -> Result<Opening, Error> {
     if !subject {
         return Err(INVALID);
     }
-    let mut h = Sha256::new_with_prefix(b"EXACTHD1");
-    frame(&mut h, SUITE.as_bytes());
+    let mut h = Sha256::new_with_prefix(if suite == SUITE {
+        b"EXACTHD1"
+    } else {
+        b"LINKHDR1"
+    });
+    frame(&mut h, suite.as_bytes());
     h.update(type_hash(LICENCE));
     frame(&mut h, b"assertionMethod/checked-envelope");
     frame(&mut h, root.to_string().as_bytes());
@@ -217,6 +222,15 @@ impl Opening {
         hash(&column)
     }
     pub fn message(&self, method: &str, key: sig::PublicKey, salt: &[u8; 32]) -> Result<Fr, Error> {
+        self.digest(method, [key.0.x, key.0.y], salt, MESSAGE)
+    }
+    fn digest(
+        &self,
+        method: &str,
+        key: [Fr; 2],
+        salt: &[u8; 32],
+        domain: u64,
+    ) -> Result<Fr, Error> {
         let [a, b] = identity(&self.issuer, method)?;
         let [s, t] = limbs(salt);
         let [d, e] = self.header;
@@ -224,14 +238,14 @@ impl Opening {
         let [x, y] = self.holder.map_or([Fr::from(0); 2], |k| [k.0.x, k.0.y]);
         let [from, until, created, expires] = self.times.map(time_code);
         Ok(hash(&[
-            Fr::from(MESSAGE),
+            Fr::from(domain),
             Fr::from(self.schema),
             type_hi,
             type_lo,
             a,
             b,
-            key.0.x,
-            key.0.y,
+            key[0],
+            key[1],
             s,
             t,
             d,
@@ -278,7 +292,7 @@ pub fn issue_with_times(
     if !pk.is_prime_order() {
         return Err(INVALID);
     }
-    let message = project(&document, times)?.message(method, pk, &salt)?;
+    let message = project(&document, times, SUITE)?.message(method, pk, &salt)?;
     Ok(Credential {
         schema: SCHEMA,
         document,
@@ -297,7 +311,7 @@ pub fn open(c: &Credential) -> Result<Opening, Error> {
     {
         return Err(INVALID);
     }
-    let o = project(&c.document, c.times)?;
+    let o = project(&c.document, c.times, SUITE)?;
     let m = o.message(&c.method, c.key, &c.salt)?;
     if !sig::columns::verify(&c.key, &m, &c.signature) {
         return Err(INVALID);

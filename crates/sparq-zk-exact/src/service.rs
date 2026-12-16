@@ -2,7 +2,7 @@
 //! accepted. Appendix A is compiled into the RDF mapping, with no context I/O.
 use crate::{
     Approved, Checks, Digest, Error, Evidence, Imported, Inputs, Issuer, Request, Result,
-    StatusPolicy, TrustList, VerifierKey, METHOD, PROFILE,
+    StatusPolicy, TrustList, VerifierKey, PROFILE,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{DateTime, Datelike, SecondsFormat};
@@ -11,10 +11,7 @@ use rand::{rngs::OsRng, RngCore};
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use sparq_canon::{canonicalize_nquads_bounded, CanonicalizationLimits};
-use sparq_merkle_suite::{
-    columns::{LICENCE, SUITE},
-    metadata::multikey,
-};
+use sparq_merkle_suite::{columns::LICENCE, metadata::multikey};
 
 const CTX: &str = "https://w3id.org/sparq/vcq/v1";
 const ISSUANCE: &str = "urn:sparq:vcq:issuance:columns:v1";
@@ -102,11 +99,11 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
         "_:r",
         SEC,
         "cryptosuite",
-        typed(SUITE, SEC, "cryptosuiteString"),
+        typed(r.suite(), SEC, "cryptosuiteString"),
     );
-    emit("_:r", VCQ, "signatureMode", format!("<{VCQ}hidden>"));
+    emit("_:r", VCQ, "signatureMode", format!("<{VCQ}{}>", r.mode()));
     emit("_:r", VCQ, "proofMethod", "_:m".into());
-    emit("_:m", VCQ, "method", format!("<{METHOD}>"));
+    emit("_:m", VCQ, "method", format!("<{}>", r.method()));
     emit(
         "_:m",
         VCQ,
@@ -136,21 +133,34 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
         for (i, k) in r.issuers.iter().enumerate() {
             let node = format!("_:i{i}");
             let vm = format!("<{}>", k.method);
-            let pk = multikey(&k.key).map_err(|_| Error::Issuer)?;
+            let (pk, key_type) = match &k.key {
+                crate::IssuerKey::Hidden(pk) => {
+                    (multikey(pk).map_err(|_| Error::Issuer)?, "Multikey")
+                }
+                crate::IssuerKey::Linkable(pk) => (mb(pk.bytes()), "NativeIssuerKey"),
+            };
             emit("_:r", VCQ, "trustedIssuers", node.clone());
             emit(&node, RDF, "type", format!("<{VCQ}IssuerKeys>"));
             emit(&node, VCQ, "securingMechanism", format!("<{ISSUANCE}>"));
             emit(&node, VCQ, "issuer", format!("<{}>", k.iri));
             emit(&node, SEC, "verificationMethod", vm.clone());
-            emit(&vm, RDF, "type", format!("<{SEC}Multikey>"));
+            emit(
+                &vm,
+                RDF,
+                "type",
+                format!(
+                    "<{}{key_type}>",
+                    if r.link_key().is_some() { VCQ } else { SEC }
+                ),
+            );
             emit(&vm, SEC, "controller", format!("<{}>", k.iri));
             emit(&vm, SEC, "publicKeyMultibase", typed(&pk, SEC, "multibase"));
             trusted.push(json!({"type":"IssuerKeys","issuer":k.iri,"securingMechanism":[ISSUANCE],
-            "verificationMethod":[{"id":k.method,"type":"Multikey","controller":k.iri,"publicKeyMultibase":pk}]}));
+            "verificationMethod":[{"id":k.method,"type":key_type,"controller":k.iri,"publicKeyMultibase":pk}]}));
         }
     }
     let mut doc = json!({"@context":CTX,"type":"QueryRequest","query":r.query,"trustedIssuers":trusted,
-        "cryptosuite":[SUITE],"signatureMode":["hidden"],"proofMethod":[{"method":METHOD,
+        "cryptosuite":[r.suite()],"signatureMode":[r.mode()],"proofMethod":[{"method":r.method(),
         "parameters":params,"verificationKey":mb(&r.verification_key)}],"challenge":mb(&r.challenge),
         "domain":r.domain,"validFrom":from,"validUntil":until,"maxPresentationBytes":r.max_bytes,
         "maxResultSize":r.max_results});
@@ -224,9 +234,9 @@ fn request_bytes(r: &Request) -> Result<(Vec<u8>, Digest)> {
 fn presentation(r: &Request, e: &Evidence) -> Vec<u8> {
     let mut doc = json!({"@context":["https://www.w3.org/ns/credentials/v2",CTX],
         "type":["VerifiablePresentation","QueryAnswerPresentation"],
-        "requestDigest":mb(&r.digest),"inputCommitment":mb(&e.commitment),"signatureMode":"hidden",
+        "requestDigest":mb(&r.digest),"inputCommitment":mb(&e.commitment),"signatureMode":r.mode(),
         "result":{"head":{},"boolean":e.answer},
-        "proof":{"type":"QueryAnswerProof","proofPurpose":"queryAnswer","proofMethod":METHOD,
+        "proof":{"type":"QueryAnswerProof","proofPurpose":"queryAnswer","proofMethod":r.method(),
         "challenge":mb(&r.challenge),"domain":r.domain,"proofValue":mb(&e.proof)}});
     if let Some(g) = &e.graph {
         doc.as_object_mut().unwrap().remove("result");
@@ -279,7 +289,7 @@ impl StoredRequest {
                 graph: None,
                 select: plan.program.as_ref().and_then(|p| p.blank().select),
                 commitment: [0; 32],
-                proof: vec![0; 128],
+                proof: vec![0; r.proof_len()],
             },
         )
         .len()

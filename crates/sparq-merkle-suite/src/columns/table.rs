@@ -295,6 +295,12 @@ impl Table {
             let [s, k, _] = encode(&terms[0])?;
             let [p, _, _] = encode(&terms[1])?;
             let [o, t, v] = encode(&terms[2])?;
+            // Do not sign an opaque fallback for an out-of-profile XSD value.
+            if t == Fr::from(OTHER)
+                && matches!(&q.object, Term::Literal(l) if l.datatype().as_str().starts_with(XSD))
+            {
+                return Err(INVALID);
+            }
             table.dictionary.extend(terms);
             for (i, (name, cap)) in PAGES.iter().enumerate() {
                 if i == 0 || *name == q.predicate.as_str() {

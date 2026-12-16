@@ -56,7 +56,7 @@ impl ExactG16 {
                     schema: columns::SCHEMA,
                     iri: k.issuer.clone(),
                     method: k.verification_method.clone(),
-                    key,
+                    key: key.into(),
                 }),
                 _ => Err(Rejection::Issuer),
             })

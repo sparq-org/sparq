@@ -13,7 +13,7 @@ fn issuer(i: u8) -> Issuer {
         schema: columns::SCHEMA,
         iri: format!("urn:authority:{i}"),
         method: format!("urn:key:{i}"),
-        key: keypair_from_seed(&[i; 32]).public_key(),
+        key: keypair_from_seed(&[i; 32]).public_key().into(),
     }
 }
 pub(super) fn request(key: Digest) -> Request {
@@ -476,7 +476,7 @@ fn admission_and_import() {
         |c: &mut Credential| c.schema ^= 1,
         |c: &mut Credential| c.salt[0] ^= 1,
         |c: &mut Credential| c.method.push('x'),
-        |c: &mut Credential| c.key = issuer(2).key,
+        |c: &mut Credential| c.key = keypair_from_seed(&[2; 32]).public_key(),
         |c: &mut Credential| c.signature.s += ark_ed_on_bn254::Fr::from(1),
         |c: &mut Credential| c.signature.r = -c.signature.r,
         |c: &mut Credential| c.signature.r.x += Fr::from(1),
@@ -682,7 +682,7 @@ fn issuer_membership_and_padding() {
     for point in [EdwardsAffine::default(), torsion, (key.0 + torsion).into()] {
         for i in 0..2 {
             let mut bad = req.clone();
-            bad.issuers[i].key = PublicKey(point);
+            bad.issuers[i].key = PublicKey(point).into();
             assert!(matches!(bad.admit([1; 32]), Err(Error::Issuer)));
         }
         let mut r = Relation::prepare(&req, &req.admit([1; 32]).unwrap(), &c).unwrap();
@@ -707,7 +707,9 @@ fn issuer_membership_and_padding() {
     r.slots[0].index = 1;
     assert!(!satisfied(r));
     let mut off_curve = req;
-    off_curve.issuers[0].key.0.y += Fr::from(1);
+    let mut invalid = key;
+    invalid.0.y += Fr::from(1);
+    off_curve.issuers[0].key = invalid.into();
     assert!(matches!(off_curve.admit([1; 32]), Err(Error::Issuer)));
 }
 
@@ -853,3 +855,5 @@ fn calendar_agreement() {
 
 mod bags;
 mod checks;
+
+mod linkable;

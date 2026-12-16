@@ -132,6 +132,7 @@ fn policy_pins_and_issuer_projection() {
         doc.replace("revocation", "other"),
         doc.replace("\"1\"^^", "\"2\"^^"),
         doc.replace("00:00:00Z", "00:00:00.0001Z"),
+        doc.replace("00:00:00Z", "00:00:00.001Z"),
         format!("{doc}<urn:vc> <https://www.w3.org/2018/credentials#validFrom> \"other\" .\n"),
     ] {
         assert!(
@@ -215,6 +216,7 @@ fn status_bits_and_holder_signature() {
     let r = policy(&s);
     let keys = [keypair_from_seed(&[9; 32])];
     let inputs = Inputs {
+        allow_linkable: false,
         keys: &keys,
         snapshots: std::slice::from_ref(&s),
         agreement: None,
@@ -266,6 +268,22 @@ fn status_bits_and_holder_signature() {
         bad.statement.snapshots[0] = crate::status::field(&changed.unwrap().digest());
         assert!(!valid(&t, bad));
     }
+    // Sign the higher index and supply its authentic opening against
+    // a larger list, then try the shorter list's matching low bits.
+    let high = Imported::import(&checked(1, Some(9), 24)).unwrap();
+    let big = Snapshot::new(URL, both, &[0x81, 0, 0, 0], 25).unwrap();
+    let mut alias = relation(
+        &policy(&big),
+        &[&high],
+        &Inputs {
+            snapshots: std::slice::from_ref(&big),
+            ..inputs
+        },
+    );
+    assert!(valid(&t, alias.clone()));
+    alias.statement.snapshots = proof.statement.snapshots;
+    alias.slots[0].paths = proof.slots[0].paths.clone();
+    assert!(!valid(&t, alias));
     let mut alternate = proof.clone();
     alternate.statement.snapshots.swap(0, 15);
     alternate.statement.snapshots[0] = Some(Fr::from(0));
@@ -396,6 +414,7 @@ fn scoped_shared_keys_and_complete_entries() {
     r.min_credentials = 2;
     let keys = [keypair_from_seed(&[9; 32]), keypair_from_seed(&[10; 32])];
     let inputs = Inputs {
+        allow_linkable: false,
         keys: &keys,
         snapshots: std::slice::from_ref(&s),
         agreement: None,
@@ -408,6 +427,12 @@ fn scoped_shared_keys_and_complete_entries() {
     let c = Imported::import(&checked(2, None, 3)).unwrap();
     let d = Imported::import(&checked(1, Some(10), 4)).unwrap();
     let t = local(r.shape().unwrap());
+    let shared = Imported::import(&checked(2, Some(9), 3)).unwrap();
+    let mut mixed = relation(&r, &[&shared, &a], &inputs);
+    assert!(valid(&t, mixed.clone()));
+    mixed.slots[1].binding = Default::default();
+    mixed.slots[1].signer = mixed.slots[0].signer;
+    assert!(!valid(&t, mixed));
     let proof = relation(&r, &[&c, &a, &b, &d], &inputs);
     assert!(valid(&t, proof.clone()));
     for i in [0, 2] {
@@ -522,6 +547,7 @@ fn checked_exchange() {
     drop((bytes, setup));
     let keys = [keypair_from_seed(&[9; 32]), keypair_from_seed(&[10; 32])];
     let mut inputs = Inputs {
+        allow_linkable: false,
         keys: &keys,
         snapshots: std::slice::from_ref(&s),
         agreement: None,
@@ -638,6 +664,7 @@ fn differential_checked_age() {
     let keys = [keypair_from_seed(&[9; 32])];
     let key = multikey(&keys[0].public_key()).unwrap();
     let inputs = Inputs {
+        allow_linkable: false,
         keys: &keys,
         snapshots: std::slice::from_ref(&s),
         agreement: None,
@@ -674,11 +701,7 @@ fn differential_checked_age() {
     ] {
         let mut doc = checked(i, seed, index);
         if late {
-            doc = issue(
-                i,
-                &doc.document.replace("00:00:00Z", "00:00:00.001Z"),
-                times(),
-            );
+            doc = issue(i, &doc.document.replace("00:00:00Z", "00:00:01Z"), times());
         }
         let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
         let allowed = sparq_engine::ask(&graph, &policy_query).unwrap();
@@ -696,4 +719,26 @@ fn differential_checked_age() {
         });
         assert_eq!(actual, allowed, "{i} {seed:?} {index} {late}");
     }
+}
+
+#[test]
+fn snapshot_limit_and_separate_signature_roles() {
+    let n = Snapshot::MAX_BITS + 1;
+    assert!(Snapshot::new(
+        URL,
+        &[Purpose::Revocation],
+        &vec![0; n.div_ceil(8) as usize],
+        n
+    )
+    .is_err());
+    use sparq_zk::sig::{columns as issuer, columns_holder as holder};
+    let key = keypair_from_seed(&[9; 32]);
+    let pk = key.public_key();
+    let m = Fr::from(1);
+    let issued = issuer::sign(&key, &m);
+    let bound = holder::sign(&key, &m);
+    assert_ne!(issued.r, bound.r);
+    assert!(holder::witness(&pk, &m, &bound).is_some());
+    assert!(!holder::verify(&pk, &m, &issued));
+    assert!(!issuer::verify(&pk, &m, &bound));
 }

@@ -1711,6 +1711,26 @@ pub mod columns {
     }
 }
 
+/// Request-bound holder signatures in the experimental columns profile.
+pub mod columns_holder {
+    use super::*;
+
+    pub const CHALLENGE: u64 = u64::from_be_bytes(*b"EXACTHC1");
+    const NONCE: u64 = u64::from_be_bytes(*b"EXACTHN1");
+
+    pub fn sign(sk: &SecretKey, m: &Fr) -> Signature {
+        sign_message(sk, m, nonce_with_domain(sk, m, NONCE), CHALLENGE)
+    }
+
+    pub fn verify(pk: &PublicKey, m: &Fr, sig: &Signature) -> bool {
+        !sig.r.is_zero() && verify_in(CHALLENGE, pk, m, sig)
+    }
+
+    pub fn witness(pk: &PublicKey, m: &Fr, sig: &Signature) -> Option<InCircuitSchnorrWitness> {
+        witness_in(CHALLENGE, pk, m, sig)
+    }
+}
+
 /// The in-circuit witness for a HOLDER Proof-of-Possession (sq-xqfg, HolderPoP
 /// T5 / design §2.B/B2): the holder secret `hsk` mapped into the base field, the
 /// holder public key `hpk = hsk·G` affine coordinates, and the issuer-attested

@@ -32,9 +32,12 @@ pub(crate) struct Path {
 }
 
 impl Snapshot {
+    /// Bound local tree allocation independently of the signed index width.
+    pub const MAX_BITS: u64 = 1 << 20;
+
     /// Use the exact uncompressed bit length. Unused low bits must be zero.
     pub fn new(url: &str, purposes: &[Purpose], bytes: &[u8], len: u64) -> Result<Self> {
-        if !(1..=1 << 32).contains(&len)
+        if !(1..=Self::MAX_BITS).contains(&len)
             || len.div_ceil(8) != bytes.len() as u64
             || (!len.is_multiple_of(8) && bytes[bytes.len() - 1] & ((1 << (8 - len % 8)) - 1) != 0)
             || purposes.is_empty()

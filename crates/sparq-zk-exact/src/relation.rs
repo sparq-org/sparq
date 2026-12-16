@@ -1,7 +1,7 @@
 use crate::{
     admission::Shape,
     r1cs::*,
-    statement::{Statement, AUTH, BASES, DATASET, HOLDER, STATEMENT},
+    statement::{Statement, AUTH, BASES, DATASET, HOLDER},
     status::{self, Path},
 };
 use ark_bn254::Fr;
@@ -10,7 +10,7 @@ use ark_ed_on_bn254::{EdwardsAffine, EdwardsProjective, Fr as Scalar};
 use ark_r1cs_std::prelude::*;
 use ark_relations::gr1cs::{ConstraintSynthesizer, Result};
 use sparq_merkle_suite::columns::{
-    schema_digest, Entry, CAPACITY, COLUMN, LICENCE, MAX_ENTRIES, MESSAGE, SCHEMA,
+    schema_digest, Entry, CAPACITY, COLUMN, LICENCE, MAX_ENTRIES, SCHEMA,
 };
 
 #[derive(Clone, Default)]
@@ -29,6 +29,7 @@ impl Signature {
         coords: &[Wire; 2],
         point: EdwardsAffine,
         message: &Wire,
+        challenge_domain: u64,
     ) -> Result<()> {
         // For an unused signature use a fixed generator and zero responses.
         // Active keys and nonces must both be nonidentity subgroup members.
@@ -42,7 +43,7 @@ impl Signature {
         let r = Point::new_witness(cs.clone(), || Ok(self.nonce))?;
         r.is_neq(&Point::zero())?.enforce_equal(active)?;
         let challenge = sponge(&[
-            constant(sparq_zk::sig::columns::CHALLENGE),
+            constant(challenge_domain),
             r.x.clone(),
             r.y.clone(),
             key.x.clone(),
@@ -203,7 +204,7 @@ impl ConstraintSynthesizer<Fr> for Relation {
         let pair =
             |[a, b]: [Fr; 2]| Ok::<_, ark_relations::gr1cs::SynthesisError>([alloc(a)?, alloc(b)?]);
         let boolean = |v| Bit::new_witness(cs.clone(), || Ok(v));
-        let mut words = vec![constant(STATEMENT)];
+        let mut words = vec![constant(x.shape.statement_domain())];
         words.extend(pair(x.context)?);
         let digest = pair(x.digest)?;
         words.extend(digest.clone());
@@ -348,7 +349,7 @@ impl ConstraintSynthesizer<Fr> for Relation {
                 d
             };
             let mut signed = vec![
-                constant(MESSAGE),
+                constant(x.shape.message_domain()),
                 schema,
                 types[0].clone(),
                 types[1].clone(),
@@ -366,8 +367,20 @@ impl ConstraintSynthesizer<Fr> for Relation {
             signed.push(status);
             signed.extend(roots);
             let message = sponge(&signed);
-            slot.signature
-                .verify(cs.clone(), &live, &[kx, ky], slot.issuer, &message)?;
+            if x.shape.linkable {
+                live.enforce_equal(&Bit::TRUE)?;
+                // Fold the same signed digest used by the dataset commitment.
+                words.push(message.clone());
+            } else {
+                slot.signature.verify(
+                    cs.clone(),
+                    &live,
+                    &[kx, ky],
+                    slot.issuer,
+                    &message,
+                    sparq_zk::sig::columns::CHALLENGE,
+                )?;
+            }
             messages.push(message);
             let bound = scope.is_eq(&constant(1))?;
             let mut first = bound.clone();
@@ -380,8 +393,14 @@ impl ConstraintSynthesizer<Fr> for Relation {
                 }
             }
             if let Some(h) = &holder_message {
-                slot.binding
-                    .verify(cs.clone(), &first, &holder, slot.signer, h)?;
+                slot.binding.verify(
+                    cs.clone(),
+                    &first,
+                    &holder,
+                    slot.signer,
+                    h,
+                    sparq_zk::sig::columns_holder::CHALLENGE,
+                )?;
             }
             prior.push(Prior {
                 live,
@@ -396,7 +415,7 @@ impl ConstraintSynthesizer<Fr> for Relation {
         }
         let _ = (&n - minimum).to_bits_le_with_top_bits_zero(3)?;
         // Select the exact-length domain, including the empty selection.
-        let mut data = vec![constant(DATASET), constant(MESSAGE), n];
+        let mut data = vec![constant(DATASET), constant(x.shape.message_domain()), n];
         let mut d = sponge(&data);
         for (slot, message) in prior.iter().zip(messages) {
             data.push(message);

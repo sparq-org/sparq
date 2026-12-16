@@ -340,7 +340,7 @@ Use `columns::issue_with_times(nquads, method, &secret, salt, times)` to sign
 `ProofTimes { created, expires }` as optional signed Unix milliseconds.
 The projection also signs a separate unsalted graph digest, root validity
 endpoints, the usable holder key or absence, and every status entry. Use
-zoned `xsd:dateTime` endpoints with exact millisecond representation.
+zoned whole-second `xsd:dateTime` endpoints.
 For binding, give the sole subject one `cred:confidenceMethod` of type
 `sec:Multikey` with one `sec:publicKeyMultibase` typed `sec:multibase`.
 Use `metadata::multikey` and `columns::parse_multikey` for the canonical codec.
@@ -349,6 +349,29 @@ an HTTP(S) list IRI, a decimal string index fitting u32, a revocation or
 suspension string and optional integer size one. Reissue prior column credentials.
 For local comparisons `columns::dataset(&[&credential], &request_digest, entry_iri)`
 materializes the merged default graph, scoped credential graphs and issuer graph.
+
+For the experimental exact profile use `sparq_zk::sig::columns_holder::{sign,
+verify, witness}` only for holder binding. The nonce and challenge domains
+are `EXACTHN1` and `EXACTHC1`. The witness helper computes challenge inputs.
+Check the signature separately. Regenerate holder-binding setup artifacts.
+
+## Revealed column signatures
+
+For the experimental, externally unaudited linkable method use
+`columns::link::SigningKey::ed25519(seed)` or `SigningKey::ml_dsa44(seed)`
+with an independent random secret seed. Pin `key.public_key()` separately.
+Call `columns::link::issue(nquads, method, &key, salt, times)?` with fresh
+secret random salt. `link::open(&credential)?` verifies and returns the
+rebuilt opening and digest. Keep both private until consent.
+
+The key words hash framed suite and raw key bytes with SHA-256. The native
+signature covers SHA-256 of the suite name followed by the canonical
+big-endian digest under `LINKMSG1`. Use strict Ed25519 or pure ML-DSA-44
+with empty context. Each signature and digest is a stable handle. Every
+presentation from that credential is linkable by any verifier and the
+issuer. These are the only additional disclosures intended beyond the
+[hidden method](../zk-answers/SKILL.md#exact-bounded-answers). Only the
+ML-DSA-44 issuer signature is post-quantum. Groth16 soundness remains classical.
 
 ## Signed tables
 
@@ -360,7 +383,10 @@ Use `columns::table::PAGES` for the issuance limits. The first page covers
 all 64 positions. Under `urn:payments:`, the account, amount and returned
 predicates each allow eight triples and category allows sixteen. Issuance
 refuses overflow. Other predicates use the full table. These are schema
-restrictions independent of the query.
+restrictions independent of the query. Issuance refuses opaque XSD values.
+Use strings, booleans, profile dates, whole-second dateTimes, canonical
+timezone durations, integers and decimals within the fixed-point bounds.
+Unsupported XSD datatypes and invalid lexical forms are outside this profile.
 
 Every signed page covers its index, length and zero-padded rows. The issuer
 asserts exhaustive coverage, comparison keys, canonical graph identity and

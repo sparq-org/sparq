@@ -16,6 +16,18 @@ pub(super) fn rows(
     only: Option<&[String]>,
     label: Option<&str>,
 ) {
+    if only.is_none_or(|ids| ids.iter().any(|id| id == "age")) {
+        let q = licence::QUERIES[0].query.text;
+        let req = request(q, &authority.keys(Method::ExactG16), base.declaration());
+        linkable_rows(
+            "age",
+            draft_request(base, &req),
+            &[licence::document(Variant::Base)],
+            reps,
+            label,
+            &serde_json::json!({"Ask": true}),
+        );
+    }
     for (id, checks, count) in [
         ("join-absence", &[][..], 1),
         ("payment-bag", &[], 1),
@@ -74,7 +86,10 @@ pub(super) fn rows(
                     schema: columns::SCHEMA,
                     iri: "https://second.example/".into(),
                     method: "https://second.example/#columns".into(),
-                    key: sparq_zk::sig::SecretKey::generate().unwrap().public_key(),
+                    key: sparq_zk::sig::SecretKey::generate()
+                        .unwrap()
+                        .public_key()
+                        .into(),
                 },
             );
             template.trust_list = Some(
@@ -147,6 +162,7 @@ _:s <https://www.w3.org/ns/credentials/status#statusPurpose> "revocation" .
             .then(|| g16::Agreement::create(&[&wallet.columns[0]]).unwrap());
         template.input_commitment = agreement.as_ref().map(|a| a.commitment);
         let inputs = Inputs {
+            allow_linkable: false,
             keys: &keys,
             snapshots: &snapshots,
             agreement: agreement.as_ref(),
@@ -213,6 +229,15 @@ _:s <https://www.w3.org/ns/credentials/status#statusPurpose> "revocation" .
                 }
             }
         }
+        if checks.is_empty() {
+            let mut docs = vec![];
+            for i in 0..count {
+                let mut text = doc.clone();
+                payments(&mut text, id, i);
+                docs.push(text);
+            }
+            linkable_rows(id, template.clone(), &docs, reps, label, &result["result"]);
+        }
         let digests = credentials
             .iter()
             .map(|c| format!("{:x}", Sha256::digest(&c.document)))
@@ -268,4 +293,92 @@ fn payments(text: &mut String, id: &str, slot: u8) {
         writeln!(text, "<urn:extra{slot}-{i}> <urn:note> <urn:value> .").unwrap();
     }
     assert_eq!(text.lines().count(), 64);
+}
+
+fn linkable_rows(
+    id: &str,
+    mut template: g16::Request,
+    docs: &[String],
+    reps: usize,
+    label: Option<&str>,
+    expected: &serde_json::Value,
+) {
+    use columns::link::{SigningKey, issue};
+    use rand_core::{OsRng, RngCore};
+    // The native algorithms share one public matrix. Only the signature
+    // verifier and public suite/key values vary.
+    let seed = || {
+        let mut bytes = [0; 32];
+        OsRng.fill_bytes(&mut bytes);
+        bytes
+    };
+    let keys = [
+        ("exact-g16-linkable-ed25519", SigningKey::ed25519(seed())),
+        ("exact-g16-linkable-mldsa44", SigningKey::ml_dsa44(seed())),
+    ];
+    template.issuers[0].key = g16::IssuerKey::Linkable(keys[0].1.public_key());
+    let start = Instant::now();
+    let setup = g16::Setup::generate_for(&template).unwrap();
+    let owner = setup.verifier().unwrap();
+    let generation = start.elapsed().as_secs_f64();
+    let bytes = setup.encode();
+    let mut cache = g16::HolderCache::default();
+    let start = Instant::now();
+    let approved = cache.prefetch(owner.digest(), &bytes).unwrap();
+    let cold = start.elapsed().as_secs_f64();
+    let start = Instant::now();
+    cache.prefetch(owner.digest(), &bytes).unwrap();
+    let cached = start.elapsed().as_secs_f64();
+    let inputs = Inputs {
+        allow_linkable: true,
+        ..Default::default()
+    };
+    for (name, secret) in keys {
+        let key = secret.public_key();
+        template.issuers[0].method = fixtures::vm(key.suite());
+        template.issuers[0].key = g16::IssuerKey::Linkable(key);
+        let issue_all = || {
+            docs.iter()
+                .map(|doc| {
+                    issue(
+                        doc,
+                        &template.issuers[0].method,
+                        &secret,
+                        seed(),
+                        ProofTimes::default(),
+                    )
+                    .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let issuer = time(reps, || (), |()| issue_all());
+        let credentials = issue_all();
+        let mut wallet = Wallet::default();
+        let mut digests = vec![];
+        for c in credentials {
+            wallet
+                .columns
+                .push(g16::Imported::import_linkable(&c).unwrap());
+            digests.push(format!("{:x}", Sha256::digest(&c.document)));
+        }
+        let mut result = measure_selection(&owner, &approved, &template, &wallet, &inputs, reps);
+        assert_eq!(&result["result"], expected);
+        let info = serde_json::json!({
+            "set":"routing","method_name":name,"method":template.method(),"suite":template.suite(),
+            "shape":g16::PROFILE,"query":id,"question":id,"variant":if id=="age" {"base"} else {id},"query_text":template.query,
+            "credentials":docs.len(),"issuers":1,"bounds":{"credentials":docs.len(),"quads_per_credential":64,"results":template.max_results},
+            "checks":[],"fixture_graph_sha256":digests,"reps":reps,"unit":"milliseconds",
+            "issuer":issuer,"setup_s":generation,"key_generation_s":generation,"key_check_cold_s":cold,
+            "key_validation_s":cold,"key_check_cached_s":cached,"prepare_s":generation+cold,
+            "key_bytes":bytes.len(),"admitted":true,"result_kind":"exact"
+        });
+        result
+            .as_object_mut()
+            .unwrap()
+            .extend(info.as_object().unwrap().clone());
+        if let Some(label) = label {
+            result["label"] = label.into();
+        }
+        println!("{RESULT_MARKER}{result}");
+    }
 }

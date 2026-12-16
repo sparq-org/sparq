@@ -12,12 +12,13 @@ mod statement;
 mod status;
 mod witness;
 
-pub use admission::{Checks, Issuer, Plan, Request, StatusPolicy, TrustList};
+pub use admission::{Checks, Issuer, IssuerKey, Plan, Request, StatusPolicy, TrustList};
 pub use artifacts::{Approved, HolderCache, Setup, VerifierKey};
 pub use status::Snapshot;
 pub use witness::{Agreement, Evidence, Imported, Inputs};
 
 pub const METHOD: &str = "urn:sparq:vcq:method:exact-g16:v1";
+pub const LINKABLE_METHOD: &str = "urn:sparq:vcq:method:exact-g16-linkable:v1";
 pub const PROFILE: &str = "algebra-64-bn254-v4";
 pub type Digest = [u8; 32];
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]

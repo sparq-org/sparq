@@ -17,11 +17,23 @@ pub const ISSUERS: &str = "https://w3id.org/sparq/vcq#verifiedIssuers";
 pub const VERIFIED: &str = "https://w3id.org/sparq/vcq#verifiedIssuer";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IssuerKey {
+    Hidden(PublicKey),
+    Linkable(columns::link::Key),
+}
+
+impl From<PublicKey> for IssuerKey {
+    fn from(key: PublicKey) -> Self {
+        Self::Hidden(key)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Issuer {
     pub schema: u64,
     pub iri: String,
     pub method: String,
-    pub key: PublicKey,
+    pub key: IssuerKey,
 }
 
 /// Canonical UTF-8 JSON array of `[suite, issuer, method, Multikey]` tuples.
@@ -36,11 +48,14 @@ impl TrustList {
     pub fn pin(url: String, issuers: &[Issuer]) -> Result<Self> {
         let mut rows = vec![];
         for k in issuers {
+            let IssuerKey::Hidden(pk) = &k.key else {
+                return Err(Error::Issuer);
+            };
             rows.push([
                 columns::SUITE.to_owned(),
                 k.iri.clone(),
                 k.method.clone(),
-                multikey(&k.key).map_err(|_| Error::Issuer)?,
+                multikey(pk).map_err(|_| Error::Issuer)?,
             ]);
         }
         let content = serde_json::to_vec(&rows).map_err(|_| Error::Encoding)?;
@@ -74,7 +89,7 @@ impl TrustList {
                 schema: columns::SCHEMA,
                 iri,
                 method,
-                key,
+                key: key.into(),
             });
         }
         validate_keys(&keys)?;
@@ -88,7 +103,10 @@ fn validate_keys(keys: &[Issuer]) -> Result<()> {
     }
     for (i, k) in keys.iter().enumerate() {
         if k.schema != columns::SCHEMA
-            || !k.key.is_prime_order()
+            || !match &k.key {
+                IssuerKey::Hidden(pk) => pk.is_prime_order(),
+                IssuerKey::Linkable(pk) => keys.len() == 1 && pk.valid(),
+            }
             || keys[..i].iter().any(|x| x.method == k.method)
         {
             return Err(Error::Issuer);
@@ -146,12 +164,29 @@ pub struct Request {
 pub(crate) struct Shape {
     pub program: Option<Arc<Program>>,
     pub slots: u8,
+    pub linkable: bool,
     pub holder: bool,
     pub status: bool,
 }
 impl Shape {
+    pub fn message_domain(&self) -> u64 {
+        if self.linkable {
+            columns::link::MESSAGE
+        } else {
+            columns::MESSAGE
+        }
+    }
+    pub fn statement_domain(&self) -> u64 {
+        if self.linkable {
+            u64::from_be_bytes(*b"LINKSTM1")
+        } else {
+            crate::statement::STATEMENT
+        }
+    }
+
     pub const BASE: Self = Self {
         slots: 1,
+        linkable: false,
         program: None,
         holder: false,
         status: false,
@@ -362,14 +397,46 @@ fn issuer_pattern(
 }
 
 impl Request {
+    /// A single native issuer explicitly selects the revealed-signature method.
+    pub fn link_key(&self) -> Option<&columns::link::Key> {
+        match &self.issuers.first()?.key {
+            IssuerKey::Linkable(k) => Some(k),
+            IssuerKey::Hidden(_) => None,
+        }
+    }
+    pub fn method(&self) -> &'static str {
+        if self.link_key().is_some() {
+            crate::LINKABLE_METHOD
+        } else {
+            crate::METHOD
+        }
+    }
+    pub fn suite(&self) -> &'static str {
+        self.link_key()
+            .map_or(columns::SUITE, columns::link::Key::suite)
+    }
+    pub(crate) fn mode(&self) -> &'static str {
+        if self.link_key().is_some() {
+            "revealed"
+        } else {
+            "hidden"
+        }
+    }
+    pub(crate) fn proof_len(&self) -> usize {
+        128 + self.link_key().map_or(0, |k| {
+            (32 + k.signature_bytes()) * self.max_credentials as usize
+        })
+    }
+
     pub(crate) fn shape(&self) -> Result<Shape> {
-        let plan = Plan::bounded(&self.query, self.max_credentials, self.max_results)?;
+        let plan = self.plan()?;
         self.shape_for(&plan).check()
     }
     pub(crate) fn shape_for(&self, plan: &Plan) -> Shape {
         Shape {
             program: plan.program.clone(),
             slots: self.max_credentials,
+            linkable: self.link_key().is_some(),
             holder: self.checks.holder_binding.is_some(),
             status: self.checks.status.is_some(),
         }
@@ -419,6 +486,26 @@ impl Request {
         if let Some(k) = self.input_commitment {
             let _ = crate::witness::decode::<ark_ed_on_bn254::EdwardsAffine>(&k)?;
         }
-        Plan::bounded(&self.query, self.max_credentials, self.max_results)
+        self.plan()
+    }
+    fn plan(&self) -> Result<Plan> {
+        // Signature testing identifies the key and the number of live slots.
+        // Both must already be fixed by the request.
+        if self
+            .issuers
+            .iter()
+            .any(|i| matches!(i.key, IssuerKey::Linkable(_)))
+            && (self.issuers.len() != 1
+                || self.min_credentials != self.max_credentials
+                || self.trust_list.is_some())
+        {
+            return Err(Error::InvalidRequest);
+        }
+        let plan = Plan::bounded(&self.query, self.max_credentials, self.max_results)?;
+        if self.min_credentials == 0 && plan.program.as_ref().is_some_and(|p| p.requires_selection)
+        {
+            return Err(Error::InvalidRequest);
+        }
+        Ok(plan)
     }
 }

@@ -35,6 +35,7 @@
 //! Additional age-* rows use the stored draft carrier for requested checks.
 //! join-absence, payment-bag and group-count use independently compiled
 //! draft plans with signed payment pages and a plain engine comparison.
+//! The age and payment workloads also emit linkable Ed25519 and ML-DSA-44 rows.
 //! Its nested draft measurement uses a fresh stored request for each sample.
 //!
 //! A query a method refuses is reported with `admitted: false` and the
@@ -468,7 +469,7 @@ fn draft_request(method: &ExactG16, req: &Request) -> sparq_zk_exact::Request {
                     schema: sparq_merkle_suite::columns::SCHEMA,
                     iri: k.issuer.clone(),
                     method: k.verification_method.clone(),
-                    key,
+                    key: key.into(),
                 }
             })
             .collect(),
@@ -533,7 +534,7 @@ fn measure_selection(
             .len();
         size = bytes.len();
     }
-    serde_json::json!({"api":"draft","result":result,"proof_bytes":proof_bytes,"presentation_bytes":size,"holder":stats(proving),"verifier":stats(verifying)})
+    serde_json::json!({"api":"draft","constraints":holder.constraints(),"result":result,"proof_bytes":proof_bytes,"presentation_bytes":size,"holder":stats(proving),"verifier":stats(verifying)})
 }
 
 fn main() {

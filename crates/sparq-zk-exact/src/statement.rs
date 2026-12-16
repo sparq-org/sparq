@@ -1,10 +1,10 @@
-use crate::{Plan, Request, METHOD, PROFILE};
+use crate::{Plan, Request, PROFILE};
 use ark_bn254::Fr;
 use ark_ec::{AffineRepr, CurveGroup};
 use ark_ed_on_bn254::{EdwardsAffine as Point, EdwardsProjective, Fr as Scalar};
 use ark_ff::{BigInteger, PrimeField};
 use sha2::{Digest as _, Sha256};
-use sparq_merkle_suite::columns::{identity, limbs, schema_digest, MESSAGE, SUITE};
+use sparq_merkle_suite::columns::{identity, limbs, schema_digest};
 use sparq_zk::poseidon2::hash;
 use std::sync::LazyLock;
 
@@ -33,10 +33,10 @@ pub static BASES: LazyLock<[EdwardsProjective; 3]> = LazyLock::new(|| {
     })
 });
 
-pub fn commit(messages: &[Fr], r: Scalar) -> Point {
+pub fn commit(messages: &[Fr], r: Scalar, domain: u64) -> Point {
     let mut data = vec![
         DATASET.into(),
-        MESSAGE.into(),
+        domain.into(),
         Fr::from(messages.len() as u64),
     ];
     data.extend(messages);
@@ -60,6 +60,7 @@ pub struct Statement {
     pub release: crate::plan::Release,
     pub context: [Fr; 2],
     pub digest: [Fr; 2],
+    pub revealed: Vec<Fr>,
     pub key_count: usize,
     pub keys: [[Fr; 8]; MAX_KEYS],
     pub schema_digest: [Fr; 2],
@@ -82,6 +83,7 @@ impl Statement {
             shape,
             context: Default::default(),
             digest: Default::default(),
+            revealed: vec![],
             key_count: 0,
             keys: Default::default(),
             schema_digest: Default::default(),
@@ -118,17 +120,19 @@ impl Statement {
             h.update((s.len() as u64).to_be_bytes());
             h.update(s.as_bytes());
         };
+        let kind = if release.graph.is_some() {
+            "CONSTRUCT"
+        } else if release.select.is_some() {
+            "SELECT"
+        } else {
+            "ASK"
+        };
+        let presentation = format!("{}/freshProof/SHA256/{kind}/exact/[]", req.mode());
         for s in [
-            METHOD,
-            SUITE,
+            req.method(),
+            req.suite(),
             PROFILE,
-            if release.graph.is_some() {
-                "hidden/freshProof/SHA256/CONSTRUCT/exact/[]"
-            } else if release.select.is_some() {
-                "hidden/freshProof/SHA256/SELECT/exact/[]"
-            } else {
-                "hidden/freshProof/SHA256/ASK/exact/[]"
-            },
+            &presentation,
             &req.domain,
             &req.query,
             result,
@@ -166,6 +170,10 @@ impl Statement {
                 return [Fr::from(0); 8];
             };
             let [a, b] = identity(&k.iri, &k.method).expect("admitted");
+            let [x, y] = match &k.key {
+                crate::IssuerKey::Hidden(pk) => [pk.0.x, pk.0.y],
+                crate::IssuerKey::Linkable(pk) => pk.words(),
+            };
             let class = req
                 .issuers
                 .iter()
@@ -175,8 +183,8 @@ impl Statement {
             [
                 a,
                 b,
-                k.key.0.x,
-                k.key.0.y,
+                x,
+                y,
                 k.schema.into(),
                 Fr::from(class as u64),
                 req.checks.binds(&k.iri).into(),
@@ -193,6 +201,7 @@ impl Statement {
             release,
             context: limbs(&h.finalize().into()),
             digest: limbs(&req.digest),
+            revealed: vec![],
             key_count: req.issuers.len(),
             keys,
             schema_digest: schema_digest(&req.allowed_types[0]),
@@ -224,8 +233,21 @@ impl Statement {
         })
     }
 
+    /// Bind the exact ordered native signature bytes, including any signing
+    /// randomness. The circuit independently derives the digest words.
+    pub fn bind_revealed(&mut self, messages: Vec<Fr>, pairs: &[u8]) {
+        let mut h = Sha256::new_with_prefix(b"LINKCTX1");
+        for word in self.context {
+            h.update(sparq_merkle_suite::poseidon::field_bytes(word));
+        }
+        h.update((pairs.len() as u64).to_be_bytes());
+        h.update(pairs);
+        self.context = limbs(&h.finalize().into());
+        self.revealed = messages;
+    }
+
     pub fn public(&self) -> Fr {
-        let mut words = vec![STATEMENT.into()];
+        let mut words = vec![self.shape.statement_domain().into()];
         words.extend(self.context);
         words.extend(self.digest);
         words.push(Fr::from(self.key_count as u64));
@@ -243,6 +265,7 @@ impl Statement {
                 words.extend([d.unwrap_or_default(), d.is_some().into()]);
             }
         }
+        words.extend(&self.revealed);
         words.extend(&self.release.words);
         words.extend([
             Fr::from(self.answer),

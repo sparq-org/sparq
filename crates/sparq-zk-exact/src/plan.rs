@@ -126,6 +126,7 @@ pub(crate) struct Program {
     params: Vec<Term>,
     pub names: Option<Vec<String>>,
     pub source: String,
+    pub requires_selection: bool,
     ordered: bool,
     pub limit: usize,
     output: Vec<Var>,
@@ -150,10 +151,14 @@ impl Eq for Program {}
 struct Compiler {
     slots: usize,
     vars: BTreeMap<String, Var>,
+    mentions: Vec<Var>,
     params: Vec<Term>,
     work: usize,
     nodes: usize,
     named_graphs: bool,
+    requires_selection: bool,
+    variable_predicate: bool,
+    ordered_comparison: bool,
 }
 #[derive(Clone, Default)]
 struct Context {
@@ -162,7 +167,9 @@ struct Context {
 }
 impl Compiler {
     fn var(&mut self, v: &Variable) -> Var {
-        self.index(v.as_str().into())
+        let id = self.index(v.as_str().into());
+        self.mentions.push(id);
+        id
     }
     fn index(&mut self, s: String) -> Var {
         let next = self.vars.len();
@@ -207,6 +214,8 @@ impl Compiler {
     fn expr(&mut self, e: &E, c: &Context, n: usize) -> Result<Expr> {
         use Function::*;
         self.charge(n.max(1))?;
+        // An existence bit used as a value can change an existing row.
+        self.requires_selection |= matches!(e, E::Exists(..) | E::If(..) | E::And(..) | E::Or(..));
         Ok(match e {
             E::Variable(_) | E::Literal(_) | E::NamedNode(_) => Expr::Term(self.atom(e)?),
             E::If(a, b, d) => Expr::If(
@@ -408,7 +417,10 @@ impl Compiler {
                 self.charge((self.work - before).saturating_mul(n.saturating_sub(1)))?;
                 Test::Exists(Box::new(node))
             }
-            E::Not(a) => Test::Not(Box::new(self.test(a, c, n)?)),
+            E::Not(a) => {
+                self.requires_selection = true;
+                Test::Not(Box::new(self.test(a, c, n)?))
+            }
             E::And(a, b) => Test::And(Box::new(self.test(a, c, n)?), Box::new(self.test(b, c, n)?)),
             E::Or(a, b) => Test::Or(Box::new(self.test(a, c, n)?), Box::new(self.test(b, c, n)?)),
             E::In(a, items) => {
@@ -441,6 +453,7 @@ impl Compiler {
                     _ => Comparison::Ge,
                 };
                 if !matches!(cmp, Comparison::Same | Comparison::Eq) {
+                    self.ordered_comparison = true;
                     self.charge(40 * n)?;
                 }
                 let ordered = !matches!(cmp, Comparison::Eq);
@@ -466,6 +479,14 @@ impl Compiler {
         multiplicity: Multiplicity,
     ) -> Result<Node> {
         self.nodes += 1;
+        // Conservative public admission, including nested plans and
+        // comparisons on aliases of unconstrained predicate scans.
+        self.variable_predicate |= matches!(op, Op::Scan(_, [_, Atom::Var(_), _]));
+        self.ordered_comparison |= matches!(op, Op::Order(..));
+        self.requires_selection |= matches!(
+            op,
+            Op::Binary(Binary::Optional(_) | Binary::Minus, ..) | Op::Group(..) | Op::Slice(..)
+        );
         self.charge(bound)?;
         if bound > 8192 || schema.len() > 16 {
             return Err(Error::Capacity);
@@ -795,6 +816,7 @@ impl Compiler {
                 )
             }
             G::Project { inner, variables } => {
+                let start = self.mentions.len();
                 let schema: Scope = variables.iter().map(|v| self.var(v)).collect();
                 if schema.len() != variables.len() {
                     return Err(NO);
@@ -806,6 +828,11 @@ impl Compiler {
                         ..c.clone()
                     },
                 )?;
+                // A subquery is evaluated independently. Inside EXISTS,
+                // substitution can reach even unprojected expressions.
+                if self.mentions[start..].iter().any(|v| c.outer.contains(v)) {
+                    return Err(NO);
+                }
                 let bound = a.bound;
                 self.build(c, Op::Project(Box::new(a)), schema, bound, Occurrences)
             }
@@ -845,6 +872,10 @@ impl Compiler {
                 let a = self.node(inner, c)?;
                 let keys: Vec<_> = variables.iter().map(|v| self.var(v)).collect();
                 let mut schema: Scope = keys.iter().copied().collect();
+                let ctx = Context {
+                    outer: &a.schema | &c.outer,
+                    ..c.clone()
+                };
                 let mut aggs = vec![];
                 let bound = if keys.is_empty() { 1 } else { a.bound };
                 self.charge(a.bound * bound)?;
@@ -874,10 +905,15 @@ impl Compiler {
                                 }
                                 self.charge(a.bound * bound * 128)?;
                             }
-                            (name.clone(), Some(self.expr(expr, c, a.bound)?), *distinct)
+                            (
+                                name.clone(),
+                                Some(self.expr(expr, &ctx, a.bound)?),
+                                *distinct,
+                            )
                         }
                         _ => return Err(NO),
                     };
+                    self.ordered_comparison |= matches!(name, F::Min | F::Max);
                     self.charge(
                         a.bound
                             * bound
@@ -1018,10 +1054,14 @@ impl Program {
         let mut compiler = Compiler {
             slots: slots as usize,
             vars: BTreeMap::new(),
+            mentions: vec![],
             params: vec![],
             work: 0,
             nodes: 0,
             named_graphs: false,
+            requires_selection: false,
+            variable_predicate: false,
+            ordered_comparison: false,
         };
         let mut root = compiler.node(&pattern, &Context::default())?;
         let mut output: Vec<_> = names.iter().flatten().map(|v| compiler.vars[v]).collect();
@@ -1069,7 +1109,11 @@ impl Program {
         if limit > 256 || compiler.params.len() > 256 {
             return Err(Error::Capacity);
         }
+        if compiler.variable_predicate && compiler.ordered_comparison {
+            return Err(NO);
+        }
         let program = Self {
+            requires_selection: compiler.requires_selection,
             ordered,
             root,
             params: compiler.params,

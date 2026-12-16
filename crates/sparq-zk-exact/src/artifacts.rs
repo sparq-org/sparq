@@ -81,21 +81,26 @@ pub struct Approved {
 }
 
 impl Approved {
+    /// Number of constraints in the independently compiled matrix.
+    pub fn constraints(&self) -> usize {
+        self.template.matrices[0].len()
+    }
+
     pub fn digest(&self) -> Digest {
         self.verifier.digest()
     }
 }
 
-/// One immutable template per cache. Key on the entire artifact, including
+/// One checked artifact per structural shape. Key on the entire artifact, including
 /// the prover queries and auxiliary material, even when the VK is unchanged.
 #[derive(Default)]
-pub struct HolderCache(Option<(Digest, Approved)>);
+pub struct HolderCache(Vec<(Digest, Approved)>);
 
 impl HolderCache {
     /// Call on arrival, before wallet inspection. Supply the VK digest in X.
     pub fn prefetch(&mut self, pin: Digest, bytes: &[u8]) -> crate::Result<Approved> {
         let digest = artifact_digest(bytes)?;
-        if let Some((cached, approved)) = &self.0 {
+        for (cached, approved) in &self.0 {
             if *cached == digest {
                 return (approved.digest() == pin)
                     .then(|| approved.clone())
@@ -113,7 +118,17 @@ impl HolderCache {
             verifier: VerifierKey::new(&artifact.pk.vk, shape)?,
             pk: Arc::new(artifact.pk),
         };
-        self.0 = Some((digest, approved.clone()));
+        // Never let a request for a different shape evict an approval.
+        // At capacity, validate new shapes without retaining them.
+        if let Some(entry) = self
+            .0
+            .iter_mut()
+            .find(|(_, a)| a.verifier.shape == approved.verifier.shape)
+        {
+            *entry = (digest, approved.clone());
+        } else if self.0.len() < 8 {
+            self.0.push((digest, approved.clone()));
+        }
         Ok(approved)
     }
 }
@@ -168,7 +183,11 @@ impl VerifierKey {
 
 impl Setup {
     pub fn encode(&self) -> Vec<u8> {
-        let mut bytes = vec![self.1.slots, self.1.holder as u8, self.1.status as u8];
+        let mut bytes = vec![
+            self.1.slots,
+            self.1.holder as u8,
+            self.1.status as u8 | ((self.1.linkable as u8) << 1),
+        ];
         let (query, limit) = self
             .1
             .program
@@ -181,7 +200,7 @@ impl Setup {
         bytes
     }
     fn decode(bytes: &[u8]) -> crate::Result<Self> {
-        let &[slots, holder @ 0..=1, status @ 0..=1, ref rest @ ..] = bytes else {
+        let &[slots, holder @ 0..=1, flags @ 0..=3, ref rest @ ..] = bytes else {
             return Err(Error::Key);
         };
         let &[a, b, c, d, ref payload @ ..] = rest else {
@@ -203,7 +222,8 @@ impl Setup {
             program,
             slots,
             holder: holder != 0,
-            status: status != 0,
+            status: flags & 1 != 0,
+            linkable: flags & 2 != 0,
         }
         .check()?;
         let setup = Self(Artifact::decode(rest)?, shape);
