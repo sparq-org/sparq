@@ -29,6 +29,8 @@
 #   MACHINE_TYPE   default c3-standard-8.   ZONE  default europe-west2-a (London).
 #   CAP_HOURS      default 24. Hard wall-clock cap; Compute Engine deletes the VM at the cap.
 #   ISSUER_GRAPH   auto (default) | default | <IRI>, as in the Azure wrapper.
+#   PHASES         optional run-campaign.sh --phases selection (comma- or space-separated phase
+#                  names, campaign order). Empty (default) runs the whole campaign.
 #   DRY_RUN_ONLY=1 stop after step 1.      ASSUME_YES=1  skip the LAUNCH prompt.
 #   WORK_DIR       default ~/sparq-zk-paper-gcp.   RESULTS_DIR  default ~/sparq-zk-paper-results.
 #   RESULTS_BUCKET use this existing bucket (objects under <launch id>/, kept after the run)
@@ -47,6 +49,7 @@ ZONE=${ZONE:-europe-west2-a}
 REGION=${ZONE%-*}
 CAP_HOURS=${CAP_HOURS:-24}
 ISSUER_GRAPH=${ISSUER_GRAPH:-auto}
+PHASES=${PHASES:-}
 WORK_DIR=${WORK_DIR:-$HOME/sparq-zk-paper-gcp}
 RESULTS_DIR=${RESULTS_DIR:-$HOME/sparq-zk-paper-results}
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/sparq-zk-paper-bench-gcp"
@@ -64,6 +67,7 @@ json() { python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))[sys.argv
 [[ -n $PROJECT ]] || die 'set PROJECT to the Google Cloud project id'
 [[ $FREEZE_COMMIT =~ ^[0-9a-fA-F]{40}$ ]] || die 'FREEZE_COMMIT must be a full 40-character commit'
 FREEZE_COMMIT=$(printf '%s' "$FREEZE_COMMIT" | tr '[:upper:]' '[:lower:]')
+[[ $PHASES =~ ^[a-z0-9,\ -]*$ ]] || die 'PHASES may hold only phase names, commas and spaces'
 [[ $CAP_HOURS =~ ^[0-9]+$ && $CAP_HOURS -ge 2 && $CAP_HOURS -le 48 ]] || die 'CAP_HOURS must be 2..48'
 mkdir -p "$STATE_DIR" "$WORK_DIR"
 
@@ -227,7 +231,7 @@ if [[ -n $graph ]]; then echo "reserved graph: $graph"; else echo 'default graph
 render_payload() { # launch_id bucket deadline -> stdout
 cat <<'STARTUP' | sed -e "s|@FREEZE_COMMIT@|$FREEZE_COMMIT|g" -e "s|@LAUNCH_ID@|$1|g" -e "s|@BUCKET@|$2|g" \
   -e "s|@DEADLINE@|$3|g" -e "s|@MACHINE_TYPE@|$MACHINE_TYPE|g" -e "s|@ZONE@|$ZONE|g" \
-  -e "s|@ISSUER_GRAPH@|$graph|g" -e "s|@EXPECTED_IMAGE_ID@|${SPARQ_BENCH_EXPECTED_IMAGE_ID:-}|g"
+  -e "s|@ISSUER_GRAPH@|$graph|g" -e "s|@PHASES@|$PHASES|g" -e "s|@EXPECTED_IMAGE_ID@|${SPARQ_BENCH_EXPECTED_IMAGE_ID:-}|g"
 #!/bin/bash
 # Startup script: runs once per boot as root. The campaign starts only on the first boot.
 set -euo pipefail
@@ -344,8 +348,10 @@ printf '{"status":"running","environment":"canonical","commit":"%s","launch_id":
 publish_main
 # The whole measurement campaign lives at the freeze commit; one phase at a time.
 SPARQ_BENCH_MACHINE_NOTE='GCP @MACHINE_TYPE@ @ZONE@, dedicated VM, campaign alone on the box' \
+phases='@PHASES@'
 SPARQ_BENCH_TOOLS=/root/sparq-zk-paper-tools SPARQ_BENCH_ISSUER_GRAPH='@ISSUER_GRAPH@' \
   bash bench/zk-paper/run-campaign.sh --out "$out/bench" --deadline "$deadline" --install-toolchains \
+  ${phases:+--phases "$phases"} \
   --provider GCP --vm-size @MACHINE_TYPE@ \
   --checkpoint 'bash /root/publish-paper.sh' --expected-image-id '@EXPECTED_IMAGE_ID@'
 printf '{"status":"finished","environment":"canonical","commit":"%s","launch_id":"@LAUNCH_ID@"}\n' "$freeze" > "$out/plan.json"
@@ -362,7 +368,7 @@ bash -n "$WORK_DIR/startup-preview.sh" || die 'the rendered VM payload does not 
 ! grep -q '@[A-Z_]*@' "$WORK_DIR/startup-preview.sh" || die 'the VM payload has an unfilled placeholder'
 echo "ok: payload parses ($WORK_DIR/startup-preview.sh)"
 cat <<PLAN
-Plan: $MACHINE_TYPE in $ZONE, $IMAGE_FAMILY, ${DISK_GB} GB pd-balanced boot disk, label purpose=sparq-bench.
+Plan: $MACHINE_TYPE in $ZONE, $IMAGE_FAMILY, ${DISK_GB} GB pd-balanced boot disk, label purpose=sparq-bench. Phases: ${PHASES:-all}.
       Compute Engine deletes the VM at launch + ${CAP_HOURS} h (--termination-time, action DELETE).
       Results: $results_plan;
       the VM's service account needs object access to that bucket only.
