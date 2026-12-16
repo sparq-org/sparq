@@ -1386,8 +1386,9 @@ SPARQL Update `USING` identity behavior.
   The owning `rewrite::rewrite_query(Query) -> Query` remains available as a convenience wrapper.
   When off, zero rewrite code compiles, the
   default native + wasm builds are byte-identical, and no new dependencies are added (no `unsafe`).
-- **Equality-FILTER → value join** is the non-default `value-join` cargo feature (bead
-  `sq-7d3dj.30.7`; the SP2Bench q05a/q12a star-intersection shape). With it ON, a conjunctive group
+- **Equality-FILTER → value join** is the `value-join` cargo feature (bead
+  `sq-7d3dj.30.7`; the SP2Bench q05a/q12a star-intersection shape). It is off in the
+  sparq-engine library default and on in the sparq-server default build. With it ON, a conjunctive group
   whose triple patterns form variable-DISJOINT connected components glued only by a top-level
   `FILTER(?a = ?b)` conjunct evaluates each component separately and joins them with a hash join
   keyed on the equality, instead of materialising the cross product and evaluating `=` per row.
@@ -1408,7 +1409,10 @@ SPARQL Update `USING` identity behavior.
   value stay distinct. A projected variable retains its stored term, e.g.
   `"1"^^xsd:boolean` when the constant was `true`. The algebra rewrite remains IRI-only.
   Both optimizations require mandatory equality conjuncts, filters without function calls or
-  EXISTS, no triple-term patterns, and no active budget or proof trace. Literal seeding also
+  EXISTS, no triple-term patterns, no row or byte budget, no strict numeric capacity or
+  temporal year range, and no proof trace. A deadline or cancellation flag alone keeps the
+  join, and the join polls it. ASK and LIMIT over such a group use the join instead of the
+  capped seed-block path. Literal seeding also
   declines correlated evaluation and constants without a safe key, including floats and dates.
   The `value-join` test suite compares result bags with these optimizations disabled.
 - **Materialised-view / query-result cache** is the non-default `result-cache` cargo feature (bead
