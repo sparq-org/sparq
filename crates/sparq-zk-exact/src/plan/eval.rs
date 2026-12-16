@@ -628,12 +628,14 @@ impl Database {
             }
             Op::Slice(start, end, quantity_page, child) => {
                 out = self.eval(child, outer, graph)?;
-                if let Some(page) = quantity_page {
-                    order::slice(&mut out, *start, *end, false, &self.quantity_keys[page])?;
+                let projected;
+                let keys = if let Some(page) = quantity_page {
+                    &self.quantity_keys[page]
                 } else {
-                    let keys = order::projected(&out, &n.projection)?;
-                    order::slice(&mut out, *start, *end, child.order().is_some(), &keys)?;
-                }
+                    projected = order::projected(&out, &n.projection)?;
+                    &projected
+                };
+                order::slice(&mut out, *start, *end, child.order().is_some(), keys)?;
             }
             Op::Distinct(child) => {
                 // DISTINCT follows ORDER BY. A projected tuple inherits

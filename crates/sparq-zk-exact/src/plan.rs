@@ -1139,12 +1139,16 @@ impl Node {
             _ => None,
         }
     }
-    // Only a direct projection preserves the opening indices and has
-    // no explicit or inherited ORDER BY. The key depends solely on the
-    // projected object, never the hidden subject or source position.
+    // A direct projection and an optional rank annotation preserve the
+    // physical scan indices. At equal ranks only the projected object
+    // may break the tie, regardless of subject or wallet position.
     fn projected_quantity(&self, profile: u64) -> Option<usize> {
-        let Op::Project(scan) = &self.op else {
+        let Op::Project(source) = &self.op else {
             return None;
+        };
+        let scan = match &source.op {
+            Op::Order(_, scan) => scan,
+            _ => source,
         };
         let Op::Scan(page, [_, Atom::Param(_), Atom::Var(object)]) = &scan.op else {
             return None;

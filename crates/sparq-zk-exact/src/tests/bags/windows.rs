@@ -1,11 +1,15 @@
-//! Unordered quantity windows use a public, repeatable dictionary order.
+//! Quantity windows use a public dictionary order within each rank.
 use super::*;
 
 fn issue(salt: u8, facts: &[(&str, &str, &str)]) -> Credential {
+    issue_page("p", salt, facts)
+}
+
+fn issue_page(page: &str, salt: u8, facts: &[(&str, &str, &str)]) -> Credential {
     let mut doc = licence(1, &[], false).document;
     for (subject, value, ty) in facts {
         doc += &format!(
-            "<urn:{subject}> <urn:payments:p> \"{value}\"^^<http://www.w3.org/2001/XMLSchema#{ty}> .\n"
+            "<urn:{subject}> <urn:payments:{page}> \"{value}\"^^<http://www.w3.org/2001/XMLSchema#{ty}> .\n"
         );
     }
     columns::issue_for(
@@ -17,6 +21,69 @@ fn issue(salt: u8, facts: &[(&str, &str, &str)]) -> Credential {
         Default::default(),
     )
     .unwrap()
+}
+
+#[test]
+fn numeric_ranks_precede_dictionary_ties_at_every_cut() {
+    // The lexical, inline and value orders all differ. A single subject
+    // allows both index sets to visit the same object sequence.
+    for page in ["p", "q", "amount"] {
+        let a = issue_page(page, 1, &[("s", "1", "integer"), ("s", "01", "integer")]);
+        let b = issue_page(page, 2, &[("s", "1.0", "decimal"), ("s", "1", "decimal")]);
+        let c = issue_page(page, 3, &[("s", "2", "integer"), ("s", "10", "integer")]);
+        let d = issue_page(page, 4, &[("s", "-0", "integer"), ("s", "0", "integer")]);
+        let docs = [&a, &b, &c, &d];
+        let graph = reference(&docs);
+        let wallet = docs.map(|c| Imported::import(c).unwrap());
+        let mut entries = wallet.iter().collect::<Vec<_>>();
+        for dir in ["ASC", "DESC"] {
+            for start in 0..8 {
+                let mut r = window(&format!("ORDER BY {dir}(?x) OFFSET {start} LIMIT 1"), 4);
+                r.query = r.query.replace(" :p ", &format!(" :{page} "));
+                assert_eq!(r.explain().steps.last().unwrap().operator, "quantity slice");
+                let p = evaluate(&r, &entries);
+                compare(&r, &graph, &p);
+                assert!(p.statement.answer);
+                entries.rotate_left(1);
+            }
+        }
+    }
+}
+
+#[test]
+fn ordered_quantity_cut_binds_the_winning_spelling() {
+    let r = window("ORDER BY ?x OFFSET 1 LIMIT 1", 1);
+    let t = local(r.shape().unwrap());
+    let a = issue(1, &[("a", "1", "integer"), ("z", "01", "integer")]);
+    let b = issue(2, &[("z", "1", "integer"), ("a", "01", "integer")]);
+    let first = evaluate(&r, &[&Imported::import(&a).unwrap()]);
+    let swapped = evaluate(&r, &[&Imported::import(&b).unwrap()]);
+    assert_eq!(
+        first.statement.release.words,
+        swapped.statement.release.words
+    );
+    assert_eq!(
+        first.statement.release.select.as_ref().unwrap().rows,
+        [vec![Some(oxrdf::Literal::from(1).into())]]
+    );
+    assert!(valid(&t, first.clone()));
+    assert!(valid(&t, swapped));
+    let mut changed = first.clone();
+    changed.slots[0].table.quantity_keys[6].swap(0, 1);
+    assert!(!valid(&t, changed));
+    let mut wrong = first;
+    let mut select = wrong.statement.release.select.clone().unwrap();
+    select.rows[0][0] =
+        Some(oxrdf::Literal::new_typed_literal("01", oxrdf::vocab::xsd::INTEGER).into());
+    wrong.statement.release = wrong
+        .statement
+        .shape
+        .program
+        .as_ref()
+        .unwrap()
+        .release(Some(select))
+        .unwrap();
+    assert!(!valid(&t, wrong));
 }
 
 fn window(suffix: &str, slots: u8) -> Request {
@@ -87,7 +154,7 @@ fn every_quantity_boundary_matches_the_dictionary() {
         assert!(plan.first_failure.is_none());
         assert_eq!(
             plan.steps.last().unwrap().operator == "quantity slice",
-            suffix.starts_with("OFFSET")
+            suffix.starts_with("OFFSET") || suffix.starts_with("ORDER BY")
         );
         let p = evaluate(&r, &entries);
         compare(&r, &graph, &p);
@@ -177,8 +244,13 @@ fn signed_quantity_order_survives_reissue_and_hidden_subject_changes() {
 
 #[test]
 fn quantity_proofs_bind_the_window_and_hide_discarded_values() {
+    prove_window("LIMIT 1", "0", 0);
+    prove_window("ORDER BY DESC(?x) LIMIT 1", "1", 1);
+}
+
+fn prove_window(suffix: &str, other: &str, alternate: i64) {
     use crate::service::StoredRequest;
-    let r = window("LIMIT 1", 1);
+    let r = window(suffix, 1);
     let setup = Setup::generate_for(&r).unwrap();
     let owner = setup.verifier().unwrap();
     let approved = HolderCache::default()
@@ -189,7 +261,7 @@ fn quantity_proofs_bind_the_window_and_hide_discarded_values() {
     let mut first = None;
     for document in [
         issue(1, &[("a", "01", "integer")]),
-        issue(2, &[("b", "0", "integer"), ("b", "01", "integer")]),
+        issue(2, &[("b", other, "integer"), ("b", "01", "integer")]),
     ] {
         let graph = reference(&[&document]);
         let expected = sparq_engine::query(&graph, &r.query).unwrap();
@@ -201,7 +273,8 @@ fn quantity_proofs_bind_the_window_and_hide_discarded_values() {
                 assert_eq!(evidence.select.as_ref().unwrap().rows, expected.rows);
                 owner.verify(req, evidence).unwrap();
                 let mut altered = evidence.clone();
-                altered.select.as_mut().unwrap().rows[0][0] = Some(oxrdf::Literal::from(0).into());
+                altered.select.as_mut().unwrap().rows[0][0] =
+                    Some(oxrdf::Literal::from(alternate).into());
                 assert!(owner.verify(req, &altered).is_err());
                 for i in [0, 32, 96] {
                     let mut altered = evidence.clone();
