@@ -79,7 +79,7 @@ pub use decide::{is_control_document_name, AclScope, AclStatus, EffectiveAcl, Wa
 // /report vocabulary is the shared `conformance::{Decision, Expect, ScenarioReport}`).
 pub use wac_conformance::{AclBuilder, AuthBuilder, WacScenario};
 pub use fixture::{acp_fixture, wac_fixture};
-pub use budget::{default_auth_budget, AuthBudget};
+pub use budget::{default_auth_budget, AuthBudget, AuthLedger};
 pub use materialize::{
     auth_allowance_refusal, default_auth_limits, is_auth_allowance_refusal, materialize_acp,
     materialize_acp_with, materialize_acp_with_credentials, materialize_wac, AuthAllowance,
@@ -276,6 +276,7 @@ pub struct PodStore {
     // can never be more stale than the auth view it guards, and a read-only workload never
     // pays for it.
     group_docs: OnceLock<FxHashSet<String>>,
+    input_group_docs: OnceLock<FxHashSet<String>>,
     // sq-3jtd.6: the cache key ([`SessionKey`]) spans all three session
     // dimensions — agent, client, AND issuer — so two sessions differing only by issuer
     // (e.g. the same WebID vouched for by a trusted vs an untrusted IdP) never collide on
@@ -519,6 +520,7 @@ impl PodStore {
             epoch: 0,
             acl_index: OnceLock::new(), // sq-j8qtt: built lazily on first decide
             group_docs: OnceLock::new(), // #55: built lazily on first update
+            input_group_docs: OnceLock::new(),
             cache: session_cache::SessionCache::new(), // sq-cnuqd: bounded + sharded
             #[cfg(feature = "odrl-bridge")]
             bridge_ledger: odrl_bridge::BridgeLedger::new(),
@@ -623,24 +625,47 @@ impl PodStore {
         self.materialize_wac_scoped(ReindexScope::Full)
     }
 
+    /// Materialize WAC on the request ledger already used for ingestion.
+    /// Input enumeration and closure work consume its remaining allowances.
+    pub fn materialize_wac_in(
+        &mut self,
+        ledger: &mut AuthLedger,
+    ) -> Result<MaterializeStats, String> {
+        self.materialize_wac_ledger(ReindexScope::Full, ledger)
+    }
+
+    /// Materialize ACP using its stored context and the request's remaining ledger.
+    pub fn materialize_acp_in(
+        &mut self,
+        ledger: &mut AuthLedger,
+    ) -> Result<MaterializeStats, String> {
+        self.usable_acp_context()?;
+        let (provenance, credentials) = self.acp_context.clone();
+        self.materialize_acp_ledger(&provenance, &credentials, ReindexScope::Full, false, ledger)
+    }
+
     /// [`PodStore::materialize_wac`] re-materializing the whole WAC view but invalidating the
     /// session cache only at `scope` — the internal seam an atomic single-`.acl` `put_acl`
     /// uses with [`ReindexScope::Origin`] so an ACL write to one pod does not cold-start every
     /// other pod's cached view (issue #1571). The public method keeps the full-clear default.
     /// sq-b7k7u.
     fn materialize_wac_scoped(&mut self, scope: ReindexScope) -> Result<MaterializeStats, String> {
+        self.materialize_wac_ledger(scope, &mut AuthLedger::new(self.auth_budget))
+    }
+
+    /// The one WAC install path: the store's own rebuilds and request-ledger builds
+    /// ([`PodStore::materialize_wac_in`]) differ only in the ledger they spend.
+    fn materialize_wac_ledger(
+        &mut self,
+        scope: ReindexScope,
+        ledger: &mut AuthLedger,
+    ) -> Result<MaterializeStats, String> {
         // The provenance pruning below enumerates this store's resources, which BUILDS their
         // container chains — so it is charged against the store's budget, and before the
         // materialization installs anything: a stored name past the enumeration caps refuses
         // the whole rebuild, fail-closed, with the view in force untouched.
-        let deadline = budget::MaterializeDeadline::new(self.auth_budget);
-        let resources = self.enumerate_resources(deadline)?;
-        let stats = materialize::materialize_wac_with_deadline(
-            &mut self.graph,
-            self.auth_limits,
-            self.auth_budget,
-            deadline,
-        )?;
+        let resources = self.enumerate_resources(ledger.materialize_deadline())?;
+        let stats = materialize::materialize_wac_in(&mut self.graph, self.auth_limits, ledger)?;
         // Stored creator and owner facts of resources gone with their access control resource
         // go at any rebuild, so an ACP view built later never revives them.
         let provenance = std::mem::take(&mut self.acp_context.0);
@@ -1105,16 +1130,32 @@ impl PodStore {
         scope: ReindexScope,
         supplied: bool,
     ) -> Result<MaterializeStats, String> {
-        // Metered, and before anything is installed — see [`PodStore::materialize_wac_scoped`].
-        let deadline = budget::MaterializeDeadline::new(self.auth_budget);
-        let resources = self.enumerate_resources(deadline)?;
-        let stats = materialize::materialize_acp_with_deadline(
+        self.materialize_acp_ledger(
+            provenance,
+            credentials,
+            scope,
+            supplied,
+            &mut AuthLedger::new(self.auth_budget),
+        )
+    }
+
+    /// The one ACP install path, shared with [`PodStore::materialize_acp_in`].
+    fn materialize_acp_ledger(
+        &mut self,
+        provenance: &AccessProvenance,
+        credentials: &VerifiedCredentials,
+        scope: ReindexScope,
+        supplied: bool,
+        ledger: &mut AuthLedger,
+    ) -> Result<MaterializeStats, String> {
+        // Metered, and before anything is installed — see [`PodStore::materialize_wac_ledger`].
+        let resources = self.enumerate_resources(ledger.materialize_deadline())?;
+        let stats = materialize::materialize_acp_in(
             &mut self.graph,
             provenance,
             credentials,
             self.auth_limits,
-            self.auth_budget,
-            deadline,
+            ledger,
         )?;
         // Kept for exactly the resources the view was built over (see [`loader::resources`]).
         self.acp_context = (
@@ -1197,14 +1238,27 @@ impl PodStore {
         // `.acl` write that starts (or stops) referencing a group document is reflected on
         // the next update's re-materialization decision.
         self.group_docs.take();
+        self.input_group_docs.take();
+    }
+
+    /// Group documents read by the installed WAC model, from accepted controls only.
+    /// ACP and stores without an installed WAC view return an empty set.
+    pub fn input_group_docs(&self) -> &FxHashSet<String> {
+        self.input_group_docs.get_or_init(|| {
+            if self.installed_acp == Some(false) {
+                loader::accepted_group_docs(&self.graph)
+            } else {
+                FxHashSet::default()
+            }
+        })
     }
 
     /// The graphs the current access-control documents reference via `acl:agentGroup`,
     /// built lazily on the first update of a generation and reused across it
     /// (issue #55). `reindex` empties the cell, so this can never outlive an
-    /// ACL change. See [`loader::referenced_group_docs`] for why it is an
-    /// over-approximation and why that is the safe direction.
-    fn group_docs(&self) -> &FxHashSet<String> {
+    /// ACL change. The set includes references from incomplete grants too, so a
+    /// document can be included even when that reference contributes no grant.
+    pub fn group_docs(&self) -> &FxHashSet<String> {
         self.group_docs.get_or_init(|| loader::referenced_group_docs(&self.graph))
     }
 

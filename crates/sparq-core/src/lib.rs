@@ -50,6 +50,7 @@ pub mod extsort;
 pub mod iri;
 pub mod json;
 pub mod meter;
+mod metered;
 mod named_index;
 #[cfg(test)]
 mod named_index_tests;
@@ -1401,15 +1402,41 @@ impl Graph {
     /// differential tests can force small documents to fan out across many ranges.
     #[cfg(feature = "parallel")]
     fn load_nquads_chunked(bytes: &[u8], target: usize) -> Result<Graph, String> {
+        #[cfg(test)]
+        crate::metered::note_parallel_dataset_parse();
         use rayon::prelude::*;
-        use std::collections::HashMap;
+        let chunks = newline_chunk_bounds(bytes, target)
+            .par_iter()
+            .map(|&(start, end)| nt::parse_quads_chunk(&bytes[start..end]))
+            .collect::<Result<Vec<_>, String>>()?;
+        Ok(Self::from_nquads_chunks(chunks))
+    }
+
+    #[cfg(feature = "parallel")]
+    fn parse_nquads_chunks_report(bytes: &[u8], target: usize) -> Vec<(usize, nt::QuadChunk)> {
+        #[cfg(test)]
+        crate::metered::note_parallel_dataset_parse();
+        use rayon::prelude::*;
         // Split into newline-aligned ranges and parse each into per-graph buckets in parallel.
         let bounds = newline_chunk_bounds(bytes, target);
-        type ChunkBuckets = Vec<(Option<nt::GraphKey>, Dict, Vec<[Id; 3]>)>;
-        let per_chunk: Vec<ChunkBuckets> = bounds
+        bounds
             .par_iter()
-            .map(|&(s, e)| nt::parse_quads_chunk(&bytes[s..e]))
-            .collect::<Result<Vec<_>, String>>()?;
+            .map(|&(s, e)| {
+                let mut chunk = nt::parse_quads_chunk_report(&bytes[s..e]);
+                // Completed partials remain live for occurrence accounting and error
+                // reconciliation; release their spare parser capacity before retaining them.
+                for (_, dict, rows) in &mut chunk.buckets {
+                    dict.shrink_term_capacity();
+                    rows.shrink_to_fit();
+                }
+                (s, chunk)
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "parallel")]
+    fn from_nquads_chunks(per_chunk: impl IntoIterator<Item = nt::QuadBuckets>) -> Graph {
+        use std::collections::HashMap;
         // Regroup the per-chunk buckets BY GRAPH, in first-occurrence document order (chunks are in
         // document order, and within a chunk buckets are already first-occurrence). For each graph
         // we accumulate its (Dict, triples) partials across all chunks — the exact input shape the
@@ -1439,7 +1466,7 @@ impl Graph {
         let mut g = main.unwrap_or_else(|| Self::build(Dict::new(), Vec::new()));
         g.named = named;
         g.named_changed();
-        Ok(g)
+        g
     }
 
     /// (sq-ev37) Chunk-parallel TriG dataset loader. Splits the document with the
