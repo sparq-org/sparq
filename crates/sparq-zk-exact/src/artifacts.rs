@@ -21,6 +21,52 @@ use sha2::{Digest as _, Sha256};
 use std::sync::{Arc, LazyLock};
 use zeroize::Zeroizing;
 
+pub(crate) const MAX_ARTIFACT: usize = 128 * 1024 * 1024;
+
+// Compressed BN254: A, B in G1 and G2 and L use 160 bytes per
+// variable, H and the powers use 64 per domain element. The fixed
+// fields include the seven-byte header, length prefixes, verification
+// key, tau points and the constant offsets of H, L and the powers.
+fn encoded_bytes(shape: &Shape, variables: usize, constraints: usize) -> crate::Result<usize> {
+    let n = Domain::<Fr>::new(constraints + 2)
+        .ok_or(Error::Capacity)?
+        .size();
+    let source = shape.program.as_ref().map_or(0, |p| p.source.len());
+    Ok(479 + source + 160 * variables + 64 * n)
+}
+
+// Only cache public dimensions. Query text matters because structural
+// shape equality alone intentionally ignores statement parameters.
+pub(crate) fn setup_bytes(shape: Shape) -> crate::Result<usize> {
+    thread_local! {
+        static SIZES: std::cell::RefCell<Vec<(Shape, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SIZES.with(|sizes| {
+        let mut cache = sizes.borrow_mut();
+        if let Some((_, bytes)) = cache.iter().find(|(s, _)| {
+            *s == shape
+                && s.program.as_ref().map(|p| &p.source)
+                    == shape.program.as_ref().map(|p| &p.source)
+        }) {
+            return Ok(*bytes);
+        }
+        // Count a blank assignment with exactly the same public shape.
+        // No wallet entries, matrices, proving key or randomness are needed.
+        let cs = ConstraintSystem::new_ref();
+        cs.set_mode(SynthesisMode::Prove {
+            construct_matrices: false,
+            generate_lc_assignments: true,
+        });
+        Relation::template(shape.clone()).generate_constraints(cs.clone())?;
+        let bytes = encoded_bytes(&shape, cs.num_witness_variables() + 2, cs.num_constraints())?;
+        if cache.len() == 8 {
+            cache.remove(0);
+        }
+        cache.push((shape, bytes));
+        Ok(bytes)
+    })
+}
+
 pub(crate) struct Template {
     pub matrices: Vec<Matrix<Fr>>,
     pub variables: usize,
@@ -185,7 +231,7 @@ impl HolderCache {
 }
 
 fn artifact_digest(bytes: &[u8]) -> crate::Result<Digest> {
-    if bytes.len() > 128 * 1024 * 1024 {
+    if bytes.len() > MAX_ARTIFACT {
         return Err(Error::Capacity);
     }
     Ok(Sha256::digest(bytes).into())
@@ -315,8 +361,17 @@ impl Setup {
     }
     fn generate_shape(shape: Shape) -> crate::Result<Self> {
         let cs = compile(shape.clone());
+        let bytes = encoded_bytes(&shape, cs.num_witness_variables() + 2, cs.num_constraints())?;
+        if bytes > MAX_ARTIFACT {
+            return Err(Error::Capacity);
+        }
         let artifact = Artifact::generate(cs.clone())?;
         artifact.check_shape(&template(cs))?;
+        if artifact.compressed_size() + 7 + shape.program.as_ref().map_or(0, |p| p.source.len())
+            != bytes
+        {
+            return Err(Error::Plan);
+        }
         Ok(Self(artifact, shape))
     }
 }

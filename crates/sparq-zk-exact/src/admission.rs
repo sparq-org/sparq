@@ -691,6 +691,12 @@ impl Request {
             report.encoded_bytes,
             (self.max_bytes as usize).min(crate::service::MAX_PRESENTATION),
         )?;
+        report.setup_bytes = crate::artifacts::setup_bytes(self.shape_for(&plan).check()?)?;
+        report.check(
+            "setup bytes",
+            report.setup_bytes,
+            crate::artifacts::MAX_ARTIFACT,
+        )?;
         Ok(plan)
     }
 }

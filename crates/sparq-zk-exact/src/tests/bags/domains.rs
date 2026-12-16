@@ -953,3 +953,73 @@ fn wide_path_values_have_wide_bounds() {
         assert!(r.admit(r.verification_key).is_err());
     }
 }
+
+#[test]
+fn public_promotion_widths_and_setup_budget() {
+    let wide = |q: &str| {
+        let mut r = req(q, 4);
+        for issuer in &mut r.issuers {
+            issuer.schema = columns::WIDE_SCHEMA;
+        }
+        r
+    };
+    let strings = wide("SELECT ?x {?s :p ?x FILTER(?x < 'a')}");
+    assert_eq!(
+        strings.explain().first_failure.as_deref(),
+        Some("comparison left text bytes 128 > 12")
+    );
+    let sort = wide("SELECT ?v { ?s :category ?v } ORDER BY ABS(?v) LIMIT 2");
+    assert!(sort
+        .explain()
+        .first_failure
+        .unwrap()
+        .starts_with("comparison key bytes "));
+    assert!(matches!(Setup::generate_for(&sort), Err(Error::Capacity)));
+
+    let sum = wide("SELECT (?v + 1 AS ?y) (ABS(?v) AS ?m) { ?s :p ?v }");
+    let abs = wide("SELECT (ABS(?v) AS ?m) { ?s :p ?v }");
+    let ty = wide(&format!(
+        "ASK {{ ?s :p ?v FILTER(DATATYPE(?v+1)=<{XSD}integer>) }}"
+    ));
+    for r in [&sum, &abs, &ty] {
+        assert!(r
+            .explain()
+            .first_failure
+            .unwrap()
+            .contains("integer magnitude"));
+        assert!(r.admit(r.verification_key).is_err());
+    }
+    for (n, col) in [(i64::MIN, 1), (i64::MAX, 0)] {
+        let data = licence(1, &[], false).document
+            + &format!("<urn:a> <urn:payments:p> \"{n}\"^^<{XSD}integer> .\n");
+        let doc = columns::issue_for(
+            columns::WIDE_SCHEMA,
+            &data,
+            &issuer(1).method,
+            &keypair_from_seed(&[1; 32]),
+            [9; 32],
+            Default::default(),
+        )
+        .unwrap();
+        let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
+        let expected = sparq_engine::query(&graph, &sum.query).unwrap();
+        assert!(
+            matches!(&expected.rows[0][col],Some(Term::Literal(l)) if l.datatype()==oxrdf::vocab::xsd::DOUBLE)
+        );
+        assert_eq!(sparq_engine::ask(&graph, &ty.query).unwrap(), n == i64::MIN);
+        let r = wide("SELECT ?v { ?s :p ?v } ORDER BY ABS(?v)");
+        check_result(&r, &doc);
+    }
+}
+
+#[test]
+fn setup_budget_matches_serialization() {
+    let r = req("SELECT ?x { ?s :amount ?x } LIMIT 1", 1);
+    let report = r.explain();
+    assert_eq!(report.first_failure, None);
+    let setup = Setup::generate_for(&r).unwrap();
+    assert_eq!(report.setup_bytes, setup.encode().len());
+    let mut longer = r.clone();
+    longer.query.push_str(" # same shape");
+    assert_eq!(longer.explain().setup_bytes, report.setup_bytes + 13);
+}

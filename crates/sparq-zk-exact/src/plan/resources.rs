@@ -37,9 +37,23 @@ pub struct ResourceReport {
     pub blank_labels: usize,
     pub work: usize,
     pub encoded_bytes: usize,
+    /// Serialized setup size for a checked request, including the source.
+    pub setup_bytes: usize,
+    /// Public budget for pairwise comparison bits across orders and cuts.
+    pub comparison_bits: usize,
     pub first_failure: Option<String>,
 }
 impl ResourceReport {
+    pub(super) fn comparisons(&mut self, pairs: usize, width: usize) -> Result<()> {
+        self.comparison_bits = self
+            .comparison_bits
+            .saturating_add(pairs.saturating_mul(width));
+        self.check(
+            "comparison key bytes",
+            self.comparison_bits.saturating_mul(160),
+            crate::artifacts::MAX_ARTIFACT,
+        )
+    }
     pub(crate) fn profile(&mut self, schema: u64, slots: u8) -> Result<()> {
         self.schema = schema;
         self.slots = slots;

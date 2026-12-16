@@ -949,6 +949,8 @@ impl Compiler<'_> {
                     keys.push((key, desc));
                 }
                 let (schema, bound) = (a.schema.clone(), a.bound);
+                self.report
+                    .comparisons(bound * bound.saturating_sub(1) / 2, keys.len() * 247)?;
                 self.build(c, Op::Order(keys, Box::new(a)), schema, bound, Occurrences)
             }
             // The engine elects to preserve duplicate occurrences.
@@ -974,6 +976,12 @@ impl Compiler<'_> {
                     };
                     quantity_page = a.projected_quantity(self.profile);
                     let width = quantity_page.map_or(schema.len(), |_| table::QUANTITY_WORDS);
+                    let comparisons = if *start == 0 && end == 1 {
+                        bound
+                    } else {
+                        bound * bound.saturating_sub(1) / 2
+                    };
+                    self.report.comparisons(comparisons, width * 250)?;
                     self.charge(pairs * (1 + width))?;
                 }
                 self.build(
