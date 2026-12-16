@@ -279,18 +279,18 @@ A6 trusts issuer conversion, canonical labels, purpose, exclusions and unopened 
 
 == From circuit acceptance to a witness <sec-sec-circuit-soundness>
 
-Acceptance requires backend verification with the admitted key. A1 and A3–A5 yield the requested assignment except for KS error. Under A2, A6, applicable A7 and A8, CIRC-26 yields private quads and openings. C1 checks the statement fold, C2 enforces limits and C3 checks layout and padding. Item numbers refer to CIRC-25.
+The argument, error bound and verdicts cover the registered CIRC-26 relation. Acceptance requires backend verification with the admitted key. A1 and A3–A5 yield the requested assignment except for KS error. Under A2, A6, applicable A7 and A8, CIRC-26 yields private quads and openings. C1 checks the statement fold, C2 enforces limits and C3 checks layout and padding. Item numbers refer to CIRC-25.
 
-+ For S1, A6 and C4 cover issuance and conversion including CIRC-43 creation checks. C5 rejects duplicates using canonical content within each suite, including K3’s document digest. C6 checks hidden signatures or matches four fields in item 10’s revealed records. C7 checks authorization against the L/T policy trusted under A7. For O, item 10 determines the issuer root in item 8. Slot, membership and CIRC-33 record checks precede the issuer decision in @sec-sec-attribution.
-+ C8 checks the commitment for S2. For S3, C9 builds the dataset with graph names distinct from credential blanks. C10 checks ASK or the result multiset. CIRC-37, Check Released Result and the service cover computed columns and ordering. C2, C11 credential checks, K3 time checks and service limits give S4.
++ For S1, A6 and C4 cover issuance and conversion including CIRC-43 creation checks. C5 distinguishes credentials by root issuer and canonical content, using the document digest for K3. C6 checks hidden signatures or matches the four item 10 fields in credential order. C7 checks authorization against the L/T policy trusted under A7. For O, item 10 determines the issuer root in item 8. Slot, membership and CIRC-33 record checks precede the issuer decision in @sec-sec-attribution.
++ C8 checks the commitment for S2. For S3, C9 builds the dataset with graph names distinct from credential blanks. C10 checks the ASK boolean or the SELECT multiset projected onto proved columns. CIRC-37, Check Released Result and the service cover computed columns and ordering. C2, C11 credential checks, K3 time checks and service limits give S4.
 
 For classical chosen issuance, `Pr[E] ≤ εKS + εCR + εcom + εiss + εH`. The terms cover extraction, adversary or extractor collisions (including BLAKE3 catalogue and K4 input coincidences), effective-salt commitment collisions, issuer forgery and requested scoped holder forgery. For n fixed L/T keys, `εiss ≤ n·εSIG`. O assumes an aggregate bound for adaptively approved keys. Known holder keys with extracted C11 or absent checks contribute zero.
 
 == Statement binding and access <sec-sec-circuit-binding>
 
-Under A1, A2 and A8, a proof and key fix the accepted words. Table 8 maps fields to injective encodings modulo hashes. Item 1 binds the request. Item 10 distinguishes issuers and methods sharing keys. A1 separates plans, keys and procedures.
+Under A1, A2 and A8, a proof and key fix the accepted words. Table 8 maps fields to injective encodings modulo hashes. Item 1 binds the request. Item 10 binds each revealed record’s identity in index order. A1 separates plans, keys and procedures.
 
-Recomputing item 7’s result digest and checking item 2’s commitment under C8 enforce D. Changing D changes the circuit and key even at equal plan hash. Extraction adds catalogue SHA-256 and BLAKE3 terms to the soundness error. Under BLAKE3 collision resistance, the release, configuration and hash determine one key. Holders establish it independently before selection. Catalogue checks cover the full configuration.
+The argument assumes the complete item 7 encoding for the selected hash. Recomputing the result digest and checking item 2’s commitment under C8 enforce D. In the draft, changing D changes the circuit and key even at equal plan hash. Extraction adds catalogue SHA-256 and BLAKE3 terms to the soundness error. Under BLAKE3 collision resistance, the release, configuration and hash determine one key. Holders establish it independently before selection. Catalogue checks cover the full configuration.
 
 C6 yields hidden signatures. Only K1/K2/K2P support C11 signing for each distinct scoped key. Digest halves, H and SHA-256 bind the challenge. Under DLB or direct known-key signing, @sec-sec-acceptance applies. Otherwise extraction establishes private inputs alone.
 
@@ -332,22 +332,24 @@ Verification compiles or caches by h, builds roots, checks cells and columns, so
 
 == Circuit evidence <sec-sec-circuit-evidence>
 
-Beyond the tests in Table 11, circuit correctness rests on A3 and A8. V8 host tests covered policy order and changes to request and policy folds before item 10 without item 7’s digest. Noir rejected changed issuer roots or quad limits for a shared K1/K3/K4 ASK prefix with zero h and k. Full C1–C3 remain assumed.
+Beyond the tests in Table 11, circuit correctness rests on A3 and A8. V8 covers host policy ordering, the request and policy folds and a fixed ASK prefix in Noir. Full C1–C3 remain assumed.
+
+The following tables describe test coverage and expected decisions. Positive cases expect acceptance and negative controls expect refusal. #link("../zksparql-circuit-method/#decl-8d")[Table 1, row 8d of the circuit method] identifies the credential checks for each configuration.
 
 #table(
   columns: (1fr,4fr),
   table.header([Configuration], [Opening and signature evidence]),
-  [K1 V10], [On a fixture without an issuer triple, hidden C4/C6–8 rejected changes to signature, point, salts, issuer index, sibling, configuration, key, quad, padding and count. Revealed checks rejected root substitution after refolding. Neutral point and subgroup rejection remain assumed. V5 rejected incomplete issuer sets. Empty words with zero salt matched the host.],
-  [K2P V12], [C8 matched host prefixes of zero through four words with repeated `0xa5` salt bytes above r. Tests rejected SHA substitution, bit changes and noncanonical modulus addition. The emitter rejected wrong hashes and salts.],
-  [K3 V17], [C4/C6 rejected token, signature, key, document and configuration changes, reordered or omitted quads and excessive counts. Noir rejected line edits and disclosure substitutions.],
-  [K4 V16], [Six generated queries rejected changed results with an extra holder check. Vectors covered leaves 0 and 3 and changed messages, chains, randomizers, paths, indices and identifiers. The listed hidden round trip, skipped by default, rejected a changed KeyLeaf with updated digest. Reversed membership paths exercised only shared unregistered constraints.],
+  [K1 V10], [Hidden C4 and C6–C8 cover credential opening, signature verification, membership and commitment. Revealed controls cover C7. Neutral point and subgroup rejection remain assumed. V5 expects prover refusal for incomplete issuer sets.],
+  [K2P V12], [C8 covers host agreement across active prefixes and rejection of invalid commitment encodings and inputs.],
+  [K3 V17], [The opt-in K3 controls cover credential opening, signature verification and disclosure under C4 and C6.],
+  [K4 V16], [The signature fixtures cover verification under SIG-3. The opt-in hidden request test with listed keys expects verification of the first presentation and refusal of replay. The six generated queries include a local holder check outside K4.],
 )
 
 #table(
   columns: (1fr,4fr),
   table.header([sparq commit `18700d3bb`], [Admission and distinctness]),
-  [C4], [K1 V10, K2 V12 and K3 (both modes) rejected root predicate or subject violations. K1 separately tested named graph rejection. K3’s missing-root test used empty input. Other root counts, default-only graphs, a sole issuer and K2P/K4 remain assumed.],
-  [C5], [K1 V12, K2 and K3 (both modes) rejected duplicates despite changed salts or creation times and accepted changed content. K1/K2 issuer changes also changed content. Only hidden K2P was tested. Revealed K2P and K4 remain assumed.],
+  [C4], [K1 V10 and K2 V12 cover credential root restrictions, as does the opt-in K3 test `rdfc_admission_in_generated_program` in both modes. K1 also expects rejection of named graphs. The remaining C4 cases rest on assumptions.],
+  [C5], [K1 and K2 V12 and the K3 controls expect rejection of duplicate credentials and acceptance of distinct content in both modes. The K1 and K2 issuer cases also vary content. K2P coverage is limited to hidden mode. Revealed K2P and K4 remain assumed.],
 )
 
 #cite("ZKSPARQL-LEAN") establishes exact scan, pair, unary and binary tables. Unary and binary checks require sorting networks or ordered input. `Network.sound` gives permutation alone. `Query.checked_answer` composes table checks. Lowering covers default and GRAPH patterns, joins, local filters, MINUS and independent `FILTER NOT EXISTS`. It assumes exact slots, injective codes, faithful class order including ENC-7 ties, columns, capacities and flags. Parsing, correlation, paths, slicing, general expressions and aggregation lie outside lowering. Noir and Rust correspondence rests on inspection.
@@ -355,12 +357,12 @@ Beyond the tests in Table 11, circuit correctness rests on A3 and A8. V8 host te
 #table(
   columns: (1fr,4fr),
   table.header([Constraints], [Evaluation and checks]),
-  [C9–10, K1/K2], [K1 V11 compared operator assignments against sparq and rejected table, result and digest changes. V9 excluded slicing. V10 checked three graph types and four issuer scans with wrong graph digests. K2 V12 covered fewer answers.],
-  [C9–10, K3/K2P/K4], [K3 V17 localized altered ASK outputs and cells to result and scan. K2P V12 tested empty-pattern ASK and a SELECT join. Answer checks rejected changed results. The failing table constraint remains unidentified. K4 tested result changes only.],
-  [C11], [K1 V10 exercised four gadgets without proofs. K2 V12 rejected holder, status and combined time changes. Both used `xsd:string` instead of `sec:multibase` and one-bit status depth 32 instead of zero. Profile differences, K2 freshness, K2P, CIRC-37 and K4 creation checks remain assumed. K3 disabled checks. K4 tested the creation flag alone.],
+  [C9–10, K1/K2], [K1 V11 compares operator assignments with sparq and expects rejection in negative cases. V9 omits slicing from that comparison. V10 covers three graph types and four issuer scans. K2 V12 covers a smaller set of answers.],
+  [C9–10, K3/K2P/K4], [K3 V17 covers ASK and scans. K2P V12 covers empty-pattern ASK and a SELECT join. K4 V16 covers result checks. Negative cases expect rejection.],
+  [C11], [K1 V10 covers four gadgets without proofs. K2 V12 expects refusal for invalid holder, status and validity evidence. Full profile coverage, K2 freshness, K2P and CIRC-37 remain assumed. K4 freshness evidence remains open.],
 )
 
-No cited run establishes completeness under the Table 12 vector plan. K1, K2, K2P and K4 round trips signed inadmissible two-quad configurations. Generated K4 tests added checks. The V17 K3 round trip omitted the creation time zone. This component test establishes neither opening nor completeness end to end.
+The opt-in K3 V17 test at `f500b53e5` expects ASK `true` for a zoned pair and prover refusal for an unzoned time or an invalid leap day in both modes. Table 12 completeness remains open.
 
 = Opened scans <sec-sec-opened-scans>
 
@@ -433,7 +435,7 @@ Verify limits length before parsing and checks at most one receipt. Capacities b
   columns: (2fr,1fr,1fr),
   table.header([Both backends], [C], [Q]),
   [Issuer, suites 0/1 hidden or revealed], [`+` (d) DLE], [− (e)],
-  [Issuer, suite 2 hidden only], [`+` (d) DL-P256], [− (e)],
+  [Issuer, suite 2 registered hidden mode], [`+` (d) DL-P256], [− (e)],
   [Answers in admitted modes], [`+` (o) B1, B3, authentication (d), binding (i), the key bound n and query bound q], [− (p) Issuer authentication fails even with succinct B1.],
 )
 
@@ -449,7 +451,7 @@ Revealed suite 0 needs SA2 for verification with a factor of eight (#cite("RFC80
   [Hidden unlinkability with fresh salts, succinct / Groth16], [open (m) / open (u)], [open (m) / open (u)],
 )
 
-Suite 0 exposes testable unsalted digests. Suite 1 needs SA4 RF-SHA256 with fresh secret tree salts per credential. Succinct proof freshness, external fields and length lack guarantees. Groth16 leaves prover freshness unspecified and decimal length proof-dependent.
+Suite 0 exposes testable unsalted digests. The low-level host’s revealed P-256 extension also exposes the document digest and lies outside the registered modes assessed in (h). Suite 1 needs SA4 RF-SHA256 with fresh secret tree salts per credential. Succinct proof freshness, external fields and length lack guarantees. Groth16 leaves prover freshness unspecified and decimal length proof-dependent.
 
 The open verdicts give no guarantee. Even under SA9, results, k, records and open policy affect the claim digest. Its recurring classification makes every configuration linkable under #mreq("VCQ-MTH-11").
 

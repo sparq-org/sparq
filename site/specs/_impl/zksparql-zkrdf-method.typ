@@ -30,38 +30,35 @@ The prototype tests at `93c687c` draw keys and scalars at run time. The fixed-in
 
 === From Appendix B (Implementation status)
 
-This section is non-normative. It describes the sparq repository at commit `93c687c` on
-13 December 2026, together with the work that the subsection #link(<impl-answers-method-specs>)[From Appendix F, Proof method specifications] of the main specification's part of this report names for all
-sparq implementations. The prototype has two entry points, and both
-use local forms of the request and the presentation. The crate computes the messages, the
-signature parameters, the proofs, the proof challenge and the dataset commitment as the zkRDF method
-specifies, and the adapter offers the entry of #link("../zksparql-zkrdf-method/#sec-zkrdf-entry")[Proof method entry]. The code implements
-only the SHA-256 value of the in-proof hash.
+This non-normative section covers two local entry points at `4b18f3d58`.
+In v1, SHA-256 of the JSON pair of declaration and request gives the request digest
+supplied to the composite challenge. The declaration includes `"result_kind":"contained"`.
+The request contains ordered issuer records. The #link("../zksparql-zkrdf-method/#sec-zkrdf-statement")[v2 binding digest]
+hashes the declaration in Binding Digest step 1 and a binding object containing ordered
+hexadecimal public keys.
+See #link(<impl-answers-method-specs>)[Appendix F] for shared request processing.
 
 #table(
   columns: (1.3fr, 3.6fr),
   table.header[Entry point][Capabilities],
-  [`crates/sparq-zkrdf`], [`issue`, `prove` and `verify`, with its own request of a query,
-    a list of keys, a domain, a 32-byte challenge and two bounds. Issues over ground graphs
-    whose `xsd:integer` and `xsd:date` literals are comparable, keeps the base form in
-    memory, and proves ranges for compared variables.],
-  [`proof-methods/answers`], [The adapter that offers the crate under the method IRI
-    `urn:sparq:vcq:method:zkrdf:v1`, with
-    a local RDF form of the request that names a suite for each key and a key table from
-    the keys that its request marks for this method.],
+  [`crates/sparq-zkrdf`], [`issue`, `prove` and `verify` use ground graphs, with range proofs
+    for comparable `xsd:integer` and `xsd:date` values. The request carries a query, domain,
+    32-byte challenge, two bounds and `trusted_issuers`. Each record holds an issuer,
+    verification method and BBS public key. Records have distinct keys and follow
+    verification method IRI order. The crate admits only positive ASK answered `true` (contained).],
+  [`proof-methods/answers`], [The adapter selects the request’s zkRDF keys, orders the records,
+    uses the audience as domain and passes the outer request digest as the inner challenge.],
 )
 
-Table 14 of the zkRDF document (long form): the two entry points of the prototype.
+Table 14. Prototype entry points on 16 December 2026 (long form).
 
-At sparq revision `941bc2de2`:
+The prototype implements `urn:sparq:vcq:method:zkrdf:v1` and the profile
+`urn:sparq:vcq:zkrdf:ground-statements:v1`. The #link("../zksparql-zkrdf-method/#sec-zkrdf-entry")[v2 method entry] and profile remain pending.
 
-- The prototype implements a predecessor under `urn:sparq:vcq:method:zkrdf:v1` and the
-  profile IRI `urn:sparq:vcq:zkrdf:ground-statements:v1`\; `zkrdf:v2` and
-  `ground-statements:v2` are not implemented. Its issuance keeps a credential as an
-  in-memory value, without the serialized base form and view form of
-  #link("../zksparql-zkrdf-method/#req-zkrdf-17")[ZKRDF-17], and does not apply the admission of #link("../zksparql-zkrdf-method/#req-zkrdf-15")[ZKRDF-15].
-- The check of item 3 of suite admission (#link("../zksparql-zkrdf-method/#sec-zkrdf-config")[Configurations], stated
-  in SA1) for the points of Table 3 has not been performed.
-- No vector of the planned set above has a file. The vector index `index.json` at
+- Issuance keeps credentials in memory. The serialized base and view forms of
+  #link("../zksparql-zkrdf-method/#req-zkrdf-17")[ZKRDF-17] and admission under #link("../zksparql-zkrdf-method/#req-zkrdf-15")[ZKRDF-15] remain pending.
+- Evidence for suite admission under #link("../zksparql-zkrdf-method/#sec-zkrdf-config")[Configurations]
+  remains open under SA1.
+- The vector index `index.json` at
   `https://w3id.org/sparq/vcq/vectors/` lists this method's set "Per configuration, every
   operation" with the status "not yet published".

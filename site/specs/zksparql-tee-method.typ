@@ -95,14 +95,14 @@
 #intro-section("abstract", "Abstract")[
   This section is non-normative.
 
-  `urn:sparq:vcq:method:tee-attestation:v1` proves exact SELECT, ASK and CONSTRUCT answers
-  in #cite("ZKSPARQL-ANSWERS") presentations. Hardware isolates a program that runs the
+  For its registered suites, `urn:sparq:vcq:method:tee-attestation:v1` proves exact SELECT,
+  ASK and CONSTRUCT answers in #cite("ZKSPARQL-ANSWERS") presentations. Hardware isolates a program that runs the
   zero-knowledge virtual machine (zkVM) checks #cite("ZKSPARQL-ZKVM") natively.
   The verifier receives the result, a credential commitment and an attestation binding the
   program measurement to the statement digest under the vendor’s signature.
-  AWS Nitro Enclaves #cite("NITRO-ENCLAVES") and Google Cloud Confidential Space #cite("GCP-CS")
-  support `eddsa-rdfc-2022` #cite("VC-DI-EDDSA") and P-256 `ecdsa-rdfc-2019` #cite("VC-DI-ECDSA")
-  with SHA-256, listed keys and hidden issuer signatures.
+  This draft registers `eddsa-rdfc-2022` #cite("VC-DI-EDDSA") and P-256 `ecdsa-rdfc-2019`
+  #cite("VC-DI-ECDSA") for AWS Nitro Enclaves #cite("NITRO-ENCLAVES") and Google Cloud
+  Confidential Space #cite("GCP-CS") with SHA-256, listed keys and hidden signatures.
 ]
 
 #sotd()
@@ -110,8 +110,8 @@
 This section is non-normative.
 
 This Unofficial Proposal Draft covers a research prototype without an external security audit.
-This method’s implementation snapshot, sparq `569345c`, covers both platforms.
-The zkVM method uses sparq `93c687c` (#zsec("sec-zkvm-status")).
+The implementation snapshot at sparq `4b18f3d58` covers both platforms and the shared
+zkVM evaluation code (#zsec("sec-zkvm-status")).
 See #cite("ZKSPARQL-IMPL") for differences and plans, `https://w3id.org/sparq/vcq/vectors/index.json`
 for vector status and Appendices A and B for coverage.
 
@@ -358,7 +358,7 @@ and main Definition 2, so `FILTER("NaN"^^xsd:double = "NaN"^^xsd:double)` is fal
 The image declaration sets the work budgets for #zreq("ZKVM-7") case 7 (#zreq("ZKVM-35")).
 
 #rid("TEE-4") For `ResultKind(request, entry, mode)`, P and V MUST return *exact answer*
-for hidden mode with an implemented entry configuration and MUST return *error* otherwise.
+for hidden mode with an implemented configuration from @sec-tee-configurations and MUST return *error* otherwise.
 Without `inputCommitment`, `Supports` can admit a request offering both hidden and
 revealed modes, but `ResultKind` returns an error for revealed mode.
 
@@ -476,7 +476,7 @@ K6 admits SEV and SEV-ES separately from the SEV-SNP proposal.]
 
 === Credential suites, issuer policy and signature modes <sec-tee-suites>
 
-This method registers the two RDFC suites from zkVM Table 4 (rows 0 and 2).
+This method uses the two registered RDFC suites in zkVM Table 4 (rows 0 and 2).
 Use the entry suite throughout. #zsec("sec-zkvm-suite-registry") supplies the
 row key, signed message, document hash, identity, signature rule (#zreq("ZKVM-29")
 for Ed25519), policy string (#zreq("ZKVM-15")) and guest request number.
@@ -489,27 +489,48 @@ Registering another zkVM Table 4 suite follows the row rules in @sec-tee-platfor
 
 *Table 4. Credential profiles on both platforms* (#mreq("VCQ-MTH-8"),
 #msec("sec-profile-registry"), #cite("ZK-MERKLE-CRYPTOSUITE")).
-In the Specified column, LH pairs listed keys (L) with hidden mode (H) as in zkVM Table 3.
-The Code column names sparq entry points (Table 10). Support indicates implementation
-status. Vector indicates coverage by published main-specification vectors.
-A suite without a zkVM Table 4 row needs that row before registration here.
+Specified, Policy and Mode describe the draft. L denotes listed keys and H hidden mode.
+The remaining columns are informative. LH in the Local column means the Answers adapter supports
+that combination at `4b18f3d58`. The Vectors column covers published conformance cases.
+
+#note[Both `TeeAttestation` constructors default to `eddsa-rdfc-2022`. The `with_suite`
+method selects one of seven suites for the enclave and verifier. The adapter accepts
+SELECT and ASK on the default graph subject to the suite’s result kind. For
+`ecdsa-sd-2023` and baseline `bbs-2023`, the private evaluator checks the issuer’s
+original proof (the base proof, #mreq("VCQ-ISS-1")). The `vcq:DataIntegritySd` rows
+cover derived views. For envelopes, `EdDSA` uses Ed25519 and `ES256` uses ECDSA
+with P-256 and SHA-256 (#msec("sec-key-conversion")).
+
+The five local additions need TEE registration under @sec-tee-suites. Only the
+Merkle addition already has a zkVM Table 4 row. For the other four, see
+#link("../zksparql-zkvm-method/#sec-zkvm-suites")[zkVM Table 3, L1–L4] for the
+issuance profiles, encodings and guest checks. EP uses #zreq("ZKVM-24") under
+#rref("TEE-14"). Changes to the guest relation follow
+#link("../zksparql-zkvm-method/#sec-zkvm-suite-registry")[zkVM versioning].
+Changes to TEE algorithms, #rref("TEE-14") or #rref("TEE-15") require a new
+method IRI (@sec-tee-platforms).]
 
 #[
 #set text(size: 7.5pt)
 #let unsupported = ([No], [—], [—], [—], [No], [None])
+#let local = ([No], [—], [—], [`TeeAttestation`], [LH], [None])
 #table(
   columns: (32%, 9%, 6%, 6%, 14%, 8%, 7%, 18%), inset: 1.5pt,
-  table.header([*Profile / identifier*], [*Specified*], [*Policy*], [*Mode*], [*Code*], [*Support*], [*Vector*], [*Fixtures or required changes*]),
-  [`vcq:DataIntegrityRdfc`\ `eddsa-rdfc-2022`], [LH], [L], [H], [`TeeAttestation`], [Yes], [None], [Nitro fixtures use a test chain and Google fixtures use test keys. Both test `TeeAttestation`.],
-  [`vcq:DataIntegrityRdfc`\ `ecdsa-rdfc-2019` P-256], [LH], [L], [H], [#modpath("protocol", "handle")], [Partial], [None], [Google shares the Nitro handler’s relation. Neither has fixtures for this suite.],
+  table.header([*Profile / identifier*], [*Specified*], [*Policy*], [*Mode*], [*Entry point*], [*Local*], [*Vectors*], [*Local evidence or required changes*]),
+  [`vcq:DataIntegrityRdfc`\ `eddsa-rdfc-2022`], [Yes], [L], [H], [`TeeAttestation`], [LH], [None], [Nitro fixtures use a test chain and Google fixtures use test keys. Both test `TeeAttestation`.],
+  [`vcq:DataIntegrityRdfc`\ `ecdsa-rdfc-2019` P-256], [Yes], [L], [H], [`TeeAttestation`], [LH], [None], [Local Confidential Space fixture with a stand-in signer.],
+  [Local RDFC\ `mldsa44-rdfc-2024`], ..local, [Exact. Needs a whole-credential profile and EP support for ML-DSA-44 proof lengths and verification (L1).],
   [`vcq:DataIntegrityRdfc`\ `ecdsa-rdfc-2019` P-384], ..unsupported, [The curve needs a separate zkVM row and EP support for ECDSA P-384/SHA-384.],
   [`vcq:DataIntegrityJcs`\ `eddsa-jcs-2022`], ..unsupported, [The suite uses two JSON Canonicalization Scheme (JCS) hashes (#msec("sec-profile-jcs")). EP would parse JSON with fixed contexts to obtain quads.],
-  [`vcq:DataIntegritySd`\ `ecdsa-sd-2023`], ..unsupported, [A derived view replaces whole credentials. EP would verify the derived proof under a contained-result relation.],
-  [`vcq:DataIntegritySd`\ `bbs-2023`], ..unsupported, [The same view and relation require BBS proof verification.],
-  [`vcq:JoseCose`\ `EdDSA`], ..unsupported, [EP would verify Ed25519 over the JWS signing input or COSE signature structure, parse the JSON payload and convert it to RDF with fixed contexts.],
-  [`vcq:JoseCose`\ `ES256`], ..unsupported, [Use the EdDSA construction with ECDSA P-256/SHA-256.],
-  [`vcq:JoseCose`\ `ES384`], ..unsupported, [Use the EdDSA construction with ECDSA P-384/SHA-384.],
-  [`vcq:MerkleRoot`\ `eddsa-sha256-merkle-2026`], ..unsupported, [Register the existing zkVM row here with zkVM Table 11 proof bytes. The tree salt accompanies the signature.],
+  [`vcq:DataIntegritySd`\ derived `ecdsa-sd-2023`], ..unsupported, [The draft uses whole credentials and exact answers. EP needs a zkVM view row, derived-proof verification and a contained-result relation (#mreq("VCQ-ANS-3")).],
+  [`vcq:DataIntegritySd`\ derived `bbs-2023` baseline], ..unsupported, [The same view construction needs a separate zkVM row and baseline BBS derived-proof verification.],
+  [Local `ecdsa-sd-2023`\ base proof], ..local, [Evidence covers contained positive ASK answered `true`. EP needs base-proof encoding and verification and a contained-result rule (L2).],
+  [Local baseline `bbs-2023`\ base proof], ..local, [Exact. EP needs base-proof encoding and verification (L3).],
+  [`vcq:JoseCose`\ `EdDSA`], ..unsupported, [Each envelope needs a zkVM row. EP would verify Ed25519 over the JWS signing input or COSE signature structure, parse the JSON payload and convert it to RDF with fixed contexts.],
+  [`vcq:JoseCose`\ `ES256`], ..unsupported, [Each envelope needs the same construction with ECDSA P-256/SHA-256.],
+  [`vcq:JoseCose`\ `ES384`], ..unsupported, [Each envelope needs the same construction with ECDSA P-384/SHA-384.],
+  [Local `vc+jwt`\ `ES256`], ..local, [Exact. Compact JWS with a JSON-LD payload (L4).],
+  [`vcq:MerkleRoot`\ `eddsa-sha256-merkle-2026`], ..local, [Tree salt with signature (zkVM Table 11).],
   [`vcq:MerkleRoot`\ `eddsa-sha256-merkle-salted-2026`], ..unsupported, [Add a zkVM row that rebuilds leaves with salts derived from the tree salt (MRK-16).],
   [`vcq:MerkleRoot`\ `schnorr-poseidon2-merkle-2026`], ..unsupported, [Add a zkVM row, Poseidon2 and EP verification of Schnorr signatures under #sig("SIG-1") #cite("ZK-SIGNATURE-ALGORITHMS").],
   [`vcq:MerkleRoot`\ `lms-poseidon2-merkle-2026`], ..unsupported, [Add a zkVM row, Poseidon2 and EP verification of stateful hash signatures (#cite("ZK-SIGNATURE-ALGORITHMS") #ssec("sec-sig-hbs")).],
@@ -543,7 +564,7 @@ its key has the Table 2 measurement length. `EstablishKey` checks approval separ
   columns: (auto, auto, 1fr),
   table.header([*Member*], [*Type*], [*Presence and value*]),
   [`platform`], [String], [This required member names a Table 2 platform.],
-  [`cryptosuite`], [String], [This required member names `eddsa-rdfc-2022` or `ecdsa-rdfc-2019`.],
+  [`cryptosuite`], [String], [This required member names one of the two registered suites in @sec-tee-suites. Table 4 distinguishes the local choices.],
   [`maxAge`], [Number], [This required integer (1–600000) sets the inclusive ceiling on tested age in milliseconds.],
   [`audience`], [String], [Google requires this member. Other platforms forbid it. The verifier names itself in 1–512 UTF-8 bytes, excluding both reserved audiences. A value containing a colon is a URI under #cite("RFC3986") (StringOrURI, #cite("RFC7519") §2).],
   [`limits`], [Object], [This optional member sets evaluation limits under #zreq("ZKVM-12"). If omitted, each limit takes its zkVM Table 8 maximum.],
@@ -1162,10 +1183,10 @@ Nitro adds CR-SHA384 for PCR0 and DL-P384. Google adds unforgeable RS256 signatu
 - *A9 (tested in part, otherwise assumed).* The seven functions, platform
   conditions, expected journal from main-specification documents and comparisons
   in outer verification steps 4 and 6 (#msec("sec-alg-verify")) are correct.
-  Testing covers only the Nitro `eddsa-rdfc-2022` test chain checks in Appendix A.
-  Assume the remainder, including N2, N3, N4’s `digest` check, untested C5 paths,
-  digest and journal comparisons for main-specification documents, all P-256
-  checks and all genuine Google tokens.
+  Appendix A covers a Nitro Ed25519 test chain and local Confidential Space
+  checks including P-256. Assume the remaining checks, including N2, N3,
+  N4’s `digest` check, untested C5 paths, comparisons for main-specification
+  documents, Nitro P-256 and genuine Google tokens.
 - *A10 (assumed).* T1–T5 in @sec-tee-soundness and the completeness argument in
   #cite("ZKSPARQL-SECURITY") (TEE proof method) hold for each covered run.
 - *A11 (assumed).* For #mreq("VCQ-STM-1"), fix a Table 9 configuration, an adversary
@@ -1437,16 +1458,14 @@ The table lists planned sets under #mreq("VCQ-MTH-7") and #cite("ZKSPARQL-IMPL")
   [Further], [Per vector], [Per vector], [Additional vectors will test `Evaluate`, `Prove`, `Verify`, EP, Create and Verify Answer Presentation.],
 )
 
-The fixtures at `569345c` test implementation structures. Main-specification
-documents remain outside their scope.
+The fixtures at `4b18f3d58` use local structures. Main-specification documents
+remain outside their scope.
 
-*J03.* `proof-methods/tee/tests/tee.rs` exercises a test root chain and handler
-outside the enclave. Five queries pass. `Verify` rejects changes to result, request
-nonce, root, measurement, a document byte or document nonce. It rejects evidence that is too old or
-too far in the future, non-ES384 signatures, an all-zero 48-byte PCR0,
-a signer outside the chain, oversized documents and nonhidden mode. `Chain` rejects
-excessive path length, a CA without `keyCertSign`, an unprocessed critical extension
-and a certificate valid at only one checked time. Tests check the embedded root digest.
+*J03.* `proof-methods/tee/tests/tee.rs` exercises the Nitro handler outside
+the enclave with a test root and chain. It expects acceptance for five fixture
+queries and rejection in negative cases covering request and journal binding,
+document format, age, measurement, certificate validation and signature mode.
+It also checks the embedded root digest.
 
 *J04.* `proof-methods/tee/tests/confidential_space.rs` uses test RSA keys and a
 stand-in launcher. The relation runs outside a Confidential VM. Tests cover acceptance, #rref("TEE-22")
@@ -1454,22 +1473,24 @@ serialization and #rref("TEE-26") discovery and key set rules. Rejection tests c
 the header, signature, K1–K7 claims, debug, support, image digest, `eat_nonce` and form.
 
 *J05.* `proof-methods/answers/tests/attested.rs` exercises `TeeAttestation` on both
-platforms, rejects a different challenge, request digest or age and tests entry age bounds.
+platforms. It covers challenge and request binding, evidence age and entry age bounds.
+In the same directory, `issuance.rs` checks all seven suites locally with a stand-in
+Confidential Space signer. Live attestation remains outside this test.
 
 = Appendix B. Implementation status <sec-tee-status>
 
 This section is non-normative.
 
-*Table 10. TEE components at `569345c`.* #cite("ZKSPARQL-IMPL") records differences.
+*Table 10. TEE components at `4b18f3d58`.* #cite("ZKSPARQL-IMPL") records differences.
 
 #table(
   columns: (auto, 1fr),
   table.header([*Part*], [*Role*]),
-  [#modpath("protocol", "handle")], [On Nitro, EP handles one input.],
-  [`verify`], [On Nitro, this function runs `Parse`, `Chain` and the age check (`Verify` 5).],
-  [#modpath("protocol", "evaluate"), #modpath("protocol", "attest")], [On Google, these functions evaluate the relation and request a token, respectively.],
-  [#modpath("confidential_space", "verify")], [On Google, this function runs `Parse`, `Chain`, K1–K7, the age check (`Verify` 5) and `Debug`.],
-  [`TeeAttestation` of `sparq-zk-answers`], [On both platforms, this component handles the entry, `Prove` and `Verify` using the implementation’s request structure.],
+  [#modpath("protocol", "handle")], [Decodes a local request, evaluates private credentials and requests Nitro attestation.],
+  [`verify`], [Validates the Nitro document and age under the configured trust policy. Checks PCR0, debug state, the journal and the request nonce.],
+  [#modpath("protocol", "evaluate"), #modpath("protocol", "attest")], [Evaluate private credentials and request attestation over the journal digest and request nonce. Google uses a token attester.],
+  [#modpath("confidential_space", "verify")], [Validates the token and age under the configured trust policy and checks the journal and request nonce.],
+  [`TeeAttestation` of `sparq-zk-answers`], [On both platforms the Answers adapter derives the guest nonce from its RDF request digest and wraps the journal and platform evidence in a local JSON proof.],
 )
 
 = Appendix C. Requirement index <sec-tee-req-index>
