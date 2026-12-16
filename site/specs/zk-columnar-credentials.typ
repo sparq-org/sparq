@@ -30,26 +30,33 @@
 #let esec=enc.with(kind:"")
 #let sig=cross.with("ZK-SIGNATURE-ALGORITHMS")
 #let ssec=sig.with(kind:"")
+#let exact=cross.with("ZKSPARQL-EXACT-METHOD")
 
 #spec-head()
 
 #intro-section("abstract", "Abstract")[
-  A #dfn[columnar credential] is an RDF verifiable credential secured by one
+  A #dfn[columnar credential] is an RDF verifiable credential with one
   `schnorr-poseidon2-columns-v2` Data Integrity proof. The issuer signs a
-  salted, fixed projection of the credential's graph (§3.3) and issues the
-  credential alongside one under another profile. SPARQL proofs authenticate
-  selected pages of triples (§2.5), dates (§2.6) and check fields (§2.8)
-  against the signature. Section 3.8 adds PROVISIONAL native signatures.
+  fixed, salted projection of the graph (§3.3) and issues the credential
+  alongside a base credential (§2.1). SPARQL proofs authenticate selected
+  pages, dates and check fields against the signature. Section 3.8 adds
+  two PROVISIONAL native suites.
 ]
 
 #sotd()
 
 This research prototype has had no external security audit. It depends on
-four drafts — #cite("ZKSPARQL-ANSWERS") (“main”) for `vcq:Columns`, modes
-and premises, #cite("ZK-TERM-ENCODINGS") (“ENC”) for keys, Poseidon2 and
-labels, #cite("ZK-SIGNATURE-ALGORITHMS") (“SIG”) for signatures, and
-#cite("ZKSPARQL-EXACT-METHOD") for the commitment bases.
+four drafts — #cite("ZKSPARQL-ANSWERS") (“main”) for profiles, modes and
+premises, #cite("ZK-TERM-ENCODINGS") (“ENC”) for keys, Poseidon2 and labels,
+#cite("ZK-SIGNATURE-ALGORITHMS") (“SIG”) for signatures and
+#cite("ZKSPARQL-EXACT-METHOD") (“EXACT”) for proof methods (§§3.7–3.8)
+and commitment bases (§4).
 #cite("RDF12-CONCEPTS") is a Candidate Recommendation.
+
+This draft follows engine revision `e0f7e5a8c` (`schnorr-poseidon2-columns-v2`,
+`LICENCE2`). Main lists v2 for `vcq:Columns` (#msec("sec-profile-registry")).
+EXACT distinguishes this pair from its v1 target. The v1 and v2 identifiers
+are never aliases.
 
 #show figure.where(kind:table): set block(breakable:true)
 #show table: set text(size:9pt)
@@ -61,11 +68,11 @@ labels, #cite("ZK-SIGNATURE-ALGORITHMS") (“SIG”) for signatures, and
 
 = Introduction <sec-col-intro>
 
-This section is non-normative. Subsections 1.1–1.3 are normative.
+This section is non-normative except for §§1.1–1.3.
 The `vcq:Columns` issuance profile signs RDF with `whole` coverage.
 Issuer policy (#msec("sec-issuer-auth")) admits the signing key.
 
-#tab((1fr,4fr),[Schnorr calls in main],([Role],[Operation]),
+#tab((1fr,4fr),[Where main calls this suite's algorithms],([Role],[Operation]),
   [Issuer],[Create Proof],
   [Holder service],[Verify Proof during Obtain Credential Graph #msec("sec-profile-columns"), then #rref("COL-33")],
   [Proof method],[Column opening (§3.7) in hidden and revealed modes],
@@ -73,43 +80,40 @@ Issuer policy (#msec("sec-issuer-auth")) admits the signing key.
 
 == Terminology <sec-col-terminology>
 
-#cite("VC-DATA-MODEL-2.0") defines verifiable credential (credential), issuer,
-holder and verifier. #cite("VC-DATA-INTEGRITY") defines data integrity proof,
-cryptosuite, proof options, verification method and unsecured and secured data
-documents. #cite("CID") defines Multikey. #cite("RDF12-CONCEPTS") defines triples, quads,
-IRIs, literals, blank nodes, lexical forms, datatypes, language tags,
-triple terms and base direction. #cite("RDF-CANON") defines canonical
-N-Quads and #cite("SHACL") defines shapes graphs, data graphs, focus nodes
-and validation reports. Main defines issuance profile, issuer proof, signed message,
-proof method, method proof, witness, holder service, credential graph,
-credential root, credential check and shape (#msec("sec-terminology"), #msec("sec-conversion")), context
-loader (#msec("sec-issuance-model")) and the hidden, revealed and disclosed
-modes (#msec("sec-modes")).
+#table(columns:(2fr,5fr),
+  table.header([*Source*],[*Terms*]),
+  [#cite("VC-DATA-MODEL-2.0")],[Verifiable credential, issuer, holder, verifier],
+  [#cite("VC-DATA-INTEGRITY")],[Data integrity proof, cryptosuite, proof options, verification method, unsecured and secured data documents],
+  [#cite("CID")],[Multikey, multibase],
+  [#cite("RDF12-CONCEPTS")],[Triple, quad, IRI, literal, blank node, lexical form, datatype, language tag, triple term, base direction, default graph],
+  [#cite("RDF-CANON")],[Canonical N-Quads],
+  [#cite("SHACL")],[Shapes graph, data graph, focus node, validation report],
+  [#msec("sec-terminology")],[Issuance profile, issuer proof, issuer record, signed message, authorization set and entry, trust requirement, proof method, method proof, witness, holder service, credential graph, credential check],
+  [#msec("sec-conversion"), #msec("sec-issuance-model")],[Credential root, context loader],
+  [#msec("sec-shapes"), #msec("sec-modes")],[Shape, hidden, revealed and disclosed modes],
+  [#msec("sec-trust"), #mreq("VCQ-DAT-3"), #mreq("VCQ-REQ-22")],[Open issuers, issuer graph, `statusPolicy`],
+  [SIG],[Baby Jubjub Schnorr, subgroup order `L`, signature bytes, Multikey encoding])
 
-#esec("sec-enc-poseidon") defines the field order `r`, Poseidon2 `P` and
-32-byte field encoding `fieldBytes`. Read the first and last 16 bytes of a 32-byte digest
-or salt `x` as unsigned big-endian integers `x_hi` and `x_lo`, respectively.
-#esec("sec-enc-keys") defines comparison key, key class, extended key profile
-and legacy timezone reading. A #dfn[column key] is a literal's comparison key
-under that profile and reading (#enc("ENC-4")), as in
-`schnorr-poseidon2-merkle-2026` #cite("ZK-MERKLE-CRYPTOSUITE").
-SIG defines Baby Jubjub Schnorr, subgroup order `L`, signature bytes
-and Multikey encoding.
+#esec("sec-enc-poseidon") defines the field order `r`, Poseidon2 `P`, the
+32-byte big-endian field encoding (here `fieldBytes(x)`) and the halves
+`x_hi`, `x_lo` of a 32-byte digest. A salt splits the same way.
+A #dfn[column key] is a literal's comparison key under the extended key
+profile (#esec("sec-enc-keys"), #enc("ENC-3")).
 
 `||` concatenates bytes. `u8(x)` and `u64(x)` encode unsigned big-endian
 integers in one and eight bytes. Define `frame(b)=u64(byteLength(b))||b`.
-Positions start at zero. ENC #esec("tab-domains") assigns the domain labels used in this specification (#enc("ENC-11")).
+Positions start at zero.
 Prefixes follow #msec("sec-terminology") plus `status:` for
 `https://www.w3.org/ns/credentials/status#` and `schema:` for `https://schema.org/`.
 
 == Conformance <sec-col-conformance>
 
-This #cite("VC-DATA-INTEGRITY") §3 cryptosuite specification is normative
-except for the abstract, status, diagrams, examples, notes and sections
-marked non-normative. The keywords MUST and MUST NOT have their BCP 14
-meanings only in uppercase (#cite("RFC2119"), #cite("RFC8174")).
-Each bracketed requirement identifier applies to every sentence, step,
-formula and table up to the next requirement identifier or heading.
+This #cite("VC-DATA-INTEGRITY") §3 specification is normative except for
+the abstract, status, diagrams, examples, notes and sections marked non-normative.
+PROVISIONAL marks rules subject to revision in later drafts.
+Only uppercase MUST and MUST NOT carry BCP 14 force (#cite("RFC2119"), #cite("RFC8174")).
+Each bracketed requirement identifier covers all text, steps, formulas
+and tables up to the next requirement identifier or heading.
 #rref("COL-19") also covers Transformation (§3.2) and Projection (§3.3).
 
 #tab((auto,5fr,4fr),[Product classes],([Class],[Product],[Counterexample (informative)]),
@@ -120,25 +124,23 @@ formula and table up to the next requirement identifier or heading.
   [O],[#dfn[Column opening], a method component authenticating one credential's data against its signed message],[Attributes a birth date to the credential subject from dates alone #rref("COL-36")],
   [M],[Method specification defining such an opening],[Omits the access plan #rref("COL-30")])
 
-A slash separates classes that each have the stated duty. A product conforms
-when it satisfies all the requirements assigned to its class in Table 12.
+Each class in a slash-separated list shares the stated duty.
+A product conforms when it meets all requirements for its class in Table 12.
 
-#rid("COL-1") Each conformance claim MUST name the class and column schema (§1.3) used or
-implemented and, for I/V, the #rref("COL-20") limits.
+#rid("COL-1") Claims MUST name the class, column schema (§1.3) and, for I/V,
+the #rref("COL-20") limits.
 
 == Identifiers <sec-col-registry>
 
-A #dfn[column schema] fixes a query-independent layout (Table 3). Read the
-eight ASCII bytes of its identifier as an unsigned big-endian integer `schema`.
-A capacity is the maximum number of triples in a credential or rows in a
-page (§2.3).
+A #dfn[column schema] fixes a query-independent layout (Table 3).
+Read its eight ASCII identifier bytes as an unsigned big-endian integer `schema`.
+Capacity is the maximum number of triples per credential or rows per page (§2.3).
 
 #rid("COL-2") I/V MUST process `schnorr-poseidon2-columns-v2` proofs using
-§§3.1–3.6. The schema identifier fixes the ordered page list
-and capacities without a separate page-list hash.
-I/V/O MUST NOT use an unlisted schema or change the cell encoding (§2.4),
-page list, digests, message layout or challenge under this cryptosuite
-identifier. Any such change requires a new cryptosuite identifier.
+§§3.1–3.6. The schema identifier fixes the ordered page list and capacities without
+a separate page-list hash. I/V/O MUST NOT use an unlisted schema or
+change cell encodings (§2.4), pages, digests, message layout or challenge
+without a new cryptosuite identifier.
 
 #tab((auto,3fr,2fr,auto,2fr),[Closed schema registry. Page predicates use the prefix `urn:payments:`.],
   ([Identifier],[Credential type],[Date predicate],[Capacity],[Pages 1–4 (capacity)]),
@@ -149,45 +151,40 @@ identifier. Any such change requires a new cryptosuite identifier.
 
 == Companion credential <sec-col-companion>
 
-A #dfn[base credential] is a credential that the issuer of a columnar
-credential issued under another issuance profile. Transformation (§3.2)
-supplies the columnar credential's graph. The two credentials are
-#dfn[companions] when their issuer IRIs are equal and the canonical N-Quads
-of their graphs are byte-identical (RDFC-1.0 #cite("RDF-CANON") with
-SHA-256 #cite("FIPS180-4"), #mreq("VCQ-DAT-5")).
+A #dfn[base credential] comes from the same issuer under another profile.
+It and the columnar credential are #dfn[companions] if their issuer IRIs
+match and their canonical N-Quads are byte-identical (#mreq("VCQ-DAT-5")).
+Transformation (§3.2) supplies the columnar graph.
 
-#rid("COL-3") I MUST issue only a base credential's unsecured document
-with this suite's single proof added, yielding its companion.
+#rid("COL-3") I MUST issue the companion by adding only this suite's
+single proof to the base credential's unsecured document.
 
-#rid("COL-33") H MUST recognize companions only after Verify Proof returns
-`verified=true` for the columnar credential, Obtain Credential Graph
-(#mreq("VCQ-ISS-1")) returns the base graph and issuer record, the issuer
-IRIs match and the projected graph digest (§2.9) equals SHA-256 of the base
-graph's canonical N-Quads.
+#rid("COL-33") H MUST recognize companions only when Verify Proof returns
+`verified=true` for the columnar credential,
+Obtain Credential Graph (#mreq("VCQ-ISS-1")) returns the base graph and
+issuer record, the issuer IRIs match and the projected graph digest (§2.9)
+equals SHA-256 of the base graph's canonical N-Quads.
 
 #rid("COL-4") D MUST pass Check Shapes with its graph, proof and document
-`@context`. I/V MUST run it as prescribed using the SHACL graph
-`https://w3id.org/sparq/vcq/columns-shapes`.
-`vcqsh:ColumnsCredentialShape` and `vcqsh:ColumnsDateShape` require one
-`rdf:type cred:VerifiableCredential` root bearing the schema type, exactly
-one `cred:issuer` triple (root to IRI), one or more nonliteral root
-`cred:credentialSubject` values and no `vcq:verifiedIssuer` predicate.
-Shapes govern proof closure, dates, validity and status structure.
-Algorithms govern sizes, canonical form and cryptography.
+`@context`. I/V MUST run it as prescribed
+with the SHACL graph `https://w3id.org/sparq/vcq/columns-shapes`.
+`vcqsh:ColumnsCredentialShape` and `vcqsh:ColumnsDateShape` require
+one `rdf:type cred:VerifiableCredential` root bearing the schema type, exactly one
+`cred:issuer` triple (root to IRI), one or more nonliteral
+`cred:credentialSubject` values on the root and no `vcq:verifiedIssuer` predicate.
 
 Check Shapes takes `credentialGraph` and optionally `proof` with the document's
 `@context`. It returns nothing or raises the caller's error.
 
-+ If `proof` is supplied, add the document's `@context` to it and apply
-  steps 2–3 of Convert Payload (#msec("sec-conversion")) to the resulting map
-  to obtain the proof graph. Require exactly one node of type
-  `sec:DataIntegrityProof` in that graph. Rename the proof graph's blank
-  nodes to keep them distinct from those of `credentialGraph`, then merge
-  the two graphs.
-+ Validate the resulting graph without inference (#cite("SHACL") §§3.4, 3.6).
-  Require completion without failure and `sh:conforms` true. Without `proof`,
-  the closed shape `vcqsh:ColumnsProofShape` has a focus node only if
-  `credentialGraph` types a node `sec:DataIntegrityProof`. Validation then fails.
++ With `proof`, add the document's `@context` to the proof map.
+  Run Convert Payload steps 2–3 (#msec("sec-conversion")) on it.
+  Require exactly one node typed `sec:DataIntegrityProof` in the resulting
+  graph. Rename its blank nodes apart from those in `credentialGraph`
+  and merge the graphs.
++ Validate without inference (#cite("SHACL") §§3.4, 3.6).
+  Require completion without failure and `sh:conforms` true.
+  Without `proof`, any `sec:DataIntegrityProof` node in `credentialGraph`
+  fails the closed `vcqsh:ColumnsProofShape`.
 
 == Proof representation <sec-col-proof>
 
@@ -195,12 +192,10 @@ Check Shapes takes `credentialGraph` and optionally `proof` with the document's
 `type=DataIntegrityProof`, `cryptosuite=schnorr-poseidon2-columns-v2`,
 an absolute IRI `verificationMethod`, `proofPurpose=assertionMethod`,
 `proofValue` and optional `created` and `expires` (#cite("VC-DATA-INTEGRITY") §2.1).
-Each time that is present MUST be in the lexical space of `xsd:dateTimeStamp`
-(#cite("XMLSCHEMA11-2")) and, read as `xsd:dateTime`, have a column key
-of class `0x03` (#enc("ENC-3"), at most three fractional digits).
-To obtain the instant in signed milliseconds since `1970-01-01T00:00:00Z`,
-read the first eight payload bytes of that key as an unsigned big-endian
-integer and subtract `2^63`.
+Each supplied time MUST lie in the lexical space of `xsd:dateTimeStamp` (#cite("XMLSCHEMA11-2"))
+and yield column key class `0x03` as an `xsd:dateTime` (#enc("ENC-3")).
+Read the first eight payload bytes as an unsigned big-endian integer.
+Subtract `2^63` to obtain signed milliseconds since `1970-01-01T00:00:00Z`.
 
 #rid("COL-6") `proofValue` MUST encode 96 bytes in base58-btc multibase
 (#cite("CID") §2.4), with 64 #sig("SIG-2") signature bytes `compressed(R)||s`
@@ -212,36 +207,33 @@ encodes a prime-order Baby Jubjub key passing #sig("SIG-6")
 
 == Column schema <sec-col-schema>
 
-A #dfn[page] contains a fixed number of rows (§2.5). Page 0 has the schema
-capacity and holds all triples. For `i≥1`, page `i` holds every triple whose
-predicate is the `i`-th page predicate in Table 3, in the order of page 0.
-`n` counts distinct canonical quads.
+A #dfn[page] has fixed capacity (§2.5). Page 0 holds all `n` distinct
+canonical quads at schema capacity. Page `i≥1` holds every triple with
+predicate `i` from Table 3 in page-0 order.
 
-#rid("COL-8") D MUST match exactly one Table 3 schema by root type, with
-`n` ≤ schema capacity and each listed predicate's triple count ≤ its page
-capacity. I MUST refuse violations.
+#rid("COL-8") D MUST match exactly one Table 3 schema by root type and
+keep `n` and each listed predicate's triple count within their respective
+page capacities. I MUST refuse violations.
 
 == Cells <sec-col-cells>
 
-A #dfn[cell] encodes one term as three field elements, its identity, family
-`F` and value `V`. Joins and term equality use the identity. A reversible
-identity alone determines the term. The family determines how to interpret
-`V` for comparison and arithmetic.
+A #dfn[cell] encodes a term in three field elements. Its identity
+determines joins and term equality. A reversible identity determines the
+term. The family `F` governs comparisons and arithmetic on the value `V`.
 
-#rid("COL-9") I/V MUST apply Table 4 to every term. O MUST apply it to each
-request term it encodes. First reject triple terms and literals with
-base direction (#enc("ENC-2")). Take the first match. The digits and signs
-in Table 4 are ASCII characters. Represent a negative value `V` by the field
-element `r−abs(V)`. Use the reversible identity when available. Otherwise,
-use `2^248+16h`. For a term `t` in canonical N-Quads syntax, `h` is the
-unsigned big-endian integer formed by the first 30 bytes of
-`SHA-256("EXACTTM1"||frame(t))`.
+#rid("COL-9") I/V MUST apply Table 4 to every term. O MUST apply it to
+each request term it encodes. Reject triple terms and literals with base
+direction (#enc("ENC-2")). Use the first match, ASCII digits and signs,
+and `r−abs(V)` for negative `V`. Use the reversible identity if available.
+Otherwise use `2^248+16h`, where `h` is the first 30 bytes of
+`SHA-256("EXACTTM1"||frame(t))` as an unsigned big-endian integer.
+Write `t` in canonical N-Quads syntax.
 
 Lengths count UTF-8 bytes. For a string `s` of at most 12 bytes,
 `pack(s)=Σ(i=0..11) c_i·512^(11−i)`. Each `c_i` equals byte `i` plus one
 or zero beyond the end of `s`.
 `datecode` reads `YYYY-MM-DD` as decimal `YYYYMMDD` for any predicate.
-For numeric value `v`, `B` means `abs(v)·10^18<2^109`.
+For a number `v`, `B` means `abs(v)·10^18<2^109`.
 
 #tab((1fr,4fr,2fr,2.6fr),[Cells. Unprefixed datatypes use `xsd:`. A dash denotes a hashed identity.],
   ([F],[Term],[V],[Reversible identity]),
@@ -264,20 +256,17 @@ Canonical forms in families 3 and 10 use `-` only for negative numbers
 and omit leading zeros. Family 4 appends a point and a fraction without
 trailing zeros, using `.0` for integers. For families 12 and 13, use
 `c=year+2^14·month+2^18·day+2^23·hour+2^28·minute+2^34·second+2^40·z+2^42·oh+2^46·om`.
-`z=0,1,2,3` for absent, `Z`, `+`, `-` respectively.
-Offset hours `oh` and minutes `om` are zero for absent suffix or `Z`.
+Set `z` to 0, 1, 2 or 3 for no suffix, `Z`, `+` or `-`, respectively.
+Offset hours `oh` and minutes `om` are zero for no suffix or `Z`.
 
-#rid("COL-39") If the credential graph contains a family 9 literal whose
-datatype IRI starts with the XML Schema (XSD) namespace
-`http://www.w3.org/2001/XMLSchema#`, I MUST
-refuse issuance and V/H MUST refuse import. Verify Proof returns failure.
-Examples include unsupported XSD datatypes and `xsd:dateTime` with
-fractional seconds. Family 9 remains available outside that namespace (#rref("COL-40")).
+#rid("COL-39") For any family 9 literal in the graph with a datatype IRI
+starting with `http://www.w3.org/2001/XMLSchema#` (XSD), I MUST refuse
+issuance and V/H MUST refuse import. Verify Proof returns failure.
+Other family 9 literals are admitted subject to #rref("COL-40").
 
-#note[Comparison support never depends on opaque private XSD values.
-Reissue earlier companions and regenerate setup artifacts for the exact profile
-`algebra-64-bn254-v5`.
-Encodings of admitted terms remain byte-identical.]
+#note[Comparisons never depend on XSD literals that Table 4 cannot interpret,
+including fractional-second `xsd:dateTime` values. Admitted terms retain
+their v1 encodings.]
 
 #rid("COL-40") I/V/H MUST enforce these `LICENCE2` limits at issuance and import.
 
@@ -292,82 +281,77 @@ Encodings of admitted terms remain byte-identical.]
 
 #rid("COL-10") I/V MUST encode each triple `(s,p,o)` as the #dfn[row]
 `(id(s),F(s),id(p),id(o),F(o),V(o))`, where `id` denotes identity.
-Place the rows in canonical N-Quads line order. Fill the page to its
-capacity with all-zero rows.
+Use canonical N-Quads line order and pad with all-zero rows to capacity.
 
 #rid("COL-11") Page `i` with `k` triples and capacity `c` MUST have root
 `P(EXACTTB2,i,k,row_0,…,row_(c−1))` with rows flattened in order.
 
 == Date column <sec-col-date>
 
-#rid("COL-12") Objects of the date predicate MUST have family 5.
-The #dfn[date column] has one code per page-0 position (`c` codes for
-capacity `c`). If `j<n` and row `j` has the date predicate, `code_j` is the
-object's `datecode`. Elsewhere, including beyond capacity, it is zero.
-Pack seven codes per word, highest bits first, using
-`w_i=Σ(k=0..6) code_(7i+k)·2^(32(6−k))`.
-The date digest is `P(EXACTBD1,w_0,…,w_(ceil(c/7)−1))`
-(64 positions, ten words).
+#rid("COL-12") Date predicate objects MUST have family 5.
+The #dfn[date column] holds `c` codes at page-0 capacity `c`.
+Set `code_j` to the object's `datecode` for each date predicate row `j<n`
+and to zero elsewhere, including beyond capacity.
+Pack seven codes per word, `w_i=Σ(k=0..6) code_(7i+k)·2^(32(6−k))`.
+The date digest is `P(EXACTBD1,w_0,…,w_(ceil(c/7)−1))` (ten words).
 
 == What the columns bind <sec-col-binding>
 
-The signature asserts that the signed values equal the Projection (§3.3)
-of the credential graph. Cells encode terms, rows encode whole triples,
-predicate pages cover complete predicate partitions and check fields (§2.8)
-encode root and proof data. The date column covers every subject.
-A nonzero code binds date, position and predicate without identifying
-the triple's subject or the credential subject #cite("ZKSPARQL-SECURITY").
+The signature asserts that the signed values match Projection (§3.3).
+The date column includes dates for every subject, including nodes other
+than the credential subject. A nonzero code binds the date, position
+and predicate without identifying the subject #cite("ZKSPARQL-SECURITY").
 
-#rid("COL-36") When O reads the date column, it MUST also read page 0
-unless all three conditions hold.
+#rid("COL-36") O MUST read page 0 with the date column unless all three
+conditions hold.
 
-+ The codes alone determine the answer for each credential.
-+ Exactly one triple pattern in the query uses the date predicate.
-+ Its subject is a variable that occurs in no other pattern and in no
-  expression or projection.
++ The codes alone determine each credential's answer.
++ Exactly one triple pattern uses the date predicate.
++ Its subject is a variable absent from every other pattern and from
+  all expressions and projections.
 
-For a named, constrained or joined subject (including a
-`cred:credentialSubject` object), O MUST read page 0 and evaluate its
-rows using family 5 values, or the method MUST refuse the query.
-M MUST justify why each plan's pages and fields suffice to answer the query
+For a named, constrained or joined subject (including a `cred:credentialSubject`
+object), O MUST evaluate page 0 using family 5 values or the method MUST
+refuse the query. M MUST justify why each plan's pages and fields suffice
 (#mreq("VCQ-DAT-4")).
 
 == Check fields <sec-col-checks>
 
-#rid("COL-13") I/V MUST derive the #dfn[check fields] (four time codes, the
-holder key and the status entries) from the graph and proof options for the
-credential checks in #msec("sec-credential-checks"). Projection fails if
-any required condition below is unmet.
+#rid("COL-13") I/V MUST derive the #dfn[check fields] (four time codes,
+holder key and status entries) from the graph and proof options
+(#msec("sec-credential-checks")). Any failed condition aborts Projection.
 
-+ For each of `cred:validFrom` and `cred:validUntil`, the root has at most
-  one value. Each value is a whole-second `xsd:dateTime` of family 12 matching
-  the lexical pattern of `vcqsh:ColumnsCredentialShape`.
-  The #dfn[time code] for each validity or #rref("COL-5") proof instant `t`
-  is `t+2^63+1`, or zero if absent. Decode nonzero codes by subtracting `2^63+1`.
-+ Extract the holder key `(h_x,h_y)` exactly when the root's sole
-  `cred:credentialSubject` has exactly one `cred:confidenceMethod` typed
-  `sec:Multikey` with exactly one `sec:publicKeyMultibase`, a
-  `sec:multibase` literal that canonically encodes a Baby Jubjub key
-  passing #sig("SIG-6") (#ssec("sec-sig-keys")). Otherwise the credential
-  is a bearer credential. Encode the absent holder key as `(0,0)`.
++ The root permits at most one `cred:validFrom` and one `cred:validUntil`.
+  Require family 12 (zoned, whole seconds) and the lexical pattern of
+  `vcqsh:ColumnsCredentialShape` for both.
+  Read validity values and proof times in milliseconds per #rref("COL-5").
+  Each instant `t` has #dfn[time code] `t+2^63+1`. Zero denotes absence.
+  Decode nonzero codes by subtracting `2^63+1`.
++ Extract the holder key `(h_x,h_y)` exactly when the root has exactly one
+  `cred:credentialSubject` and that node has exactly one `cred:confidenceMethod`
+  typed `sec:Multikey` with exactly one `sec:publicKeyMultibase`,
+  a `sec:multibase` literal canonically encoding a Baby Jubjub key
+  passing #sig("SIG-6") (#ssec("sec-sig-keys")). Otherwise encode `(0,0)`
+  for a bearer credential.
 + Require at most four root `cred:credentialStatus` values, each matching
-  `vcqsh:ColumnsStatusEntryShape`. In canonical triple order, encode each
-  as the #dfn[status entry] `(u_hi,u_lo,purpose,index)`.
-  Set `u=SHA-256("EXACTUR1"||url)`, where `url` is the UTF-8 encoding of
-  the `status:statusListCredential` IRI (HTTP or HTTPS, nonempty host
-  without `@`). Encode `revocation` as 1, `suspension` as 2 and the index
-  as an unsigned integer below `2^32`. Exact status snapshots cover 1–`2^20` bits.
+  `vcqsh:ColumnsStatusEntryShape`. For an explicit `status:statusSize`,
+  require one of the two `http:` spellings in Table 5. #rref("COL-39") applies first.
+  In canonical triple order encode each #dfn[status entry] as
+  `(u_hi,u_lo,purpose,index)`. Set `u=SHA-256("EXACTUR1"||url)` for
+  the UTF-8 `status:statusListCredential` IRI `url` (HTTP or HTTPS,
+  nonempty host without `@`). Encode `revocation` as 1, `suspension`
+  as 2 and the index as an unsigned integer below `2^32`.
 
-#rid("COL-14") For `k` entries the status digest MUST equal
-`P(EXACTSE1,k,e_0,…,e_3)`. Each `e_i` supplies the four elements of entry
-`i` or four zeros for an unused slot.
-
-#tab((5fr,1.2fr,1.5fr),[Acceptance of `status:statusSize` at issuance and under #mreq("VCQ-CHK-4"). The #rref("COL-13") entries omit it. The #cite("VC-DATA-MODEL-2.0") context emits the last spelling for explicit sizes, preventing issuance.],
+#tab((5fr,1.6fr,1.5fr),[The entries omit `status:statusSize`. The #cite("VC-DATA-MODEL-2.0") context emits the last spelling for explicit sizes.],
   ([`status:statusSize`],[Issuance],[#mreq("VCQ-CHK-4")]),
   [Absent],[Accepted],[Accepted],
   [`"1"^^<http://www.w3.org/2001/XMLSchema#integer>`],[Accepted],[Accepted],
   [`"1"^^<http://www.w3.org/2001/XMLSchema#nonNegativeInteger>`],[Refused #rref("COL-39")],[Refused],
-  [`"1"^^<https://www.w3.org/2001/XMLSchema#integer>`],[Refused],[Accepted])
+  [`"1"^^<https://www.w3.org/2001/XMLSchema#integer>`],[Refused #rref("COL-13")],[Accepted])
+
+#rid("COL-14") For `k` entries the status digest MUST equal
+`P(EXACTSE1,k,e_0,…,e_3)`. Each `e_i` supplies entry `i`'s four elements
+or four zeros for an unused slot.
 
 #rid("COL-37") For #mreq("VCQ-CHK-4"), O MUST recompute the #rref("COL-14")
 digest from read entries, read page 0 and require every `status:statusSize`
@@ -376,18 +360,16 @@ The method MUST refuse requests with `statusPolicy` unless O does all three.
 
 == Digests and signed message <sec-col-message>
 
-#rid("COL-15") I/V MUST compute these SHA-256 digests.
-Encode `suite` (the cryptosuite identifier), `config` (`assertionMethod/checked-envelope`),
-`credentialType` (the credential type IRI), `issuer` (the issuer IRI) and
-`vm` (`verificationMethod`) as raw UTF-8. Let `doc` be the canonical N-Quads
-from Transformation (§3.2). Write `root` (the credential root) and each
-`term` in the canonical term syntax of `doc`.
+#rid("COL-15") I/V MUST compute the following SHA-256 digests (#cite("FIPS180-4")).
+Use UTF-8 for `suite` (cryptosuite identifier), `config` (`assertionMethod/checked-envelope`),
+`credentialType` (the Table 3 type IRI), `issuer` (issuer IRI) and `vm` (`verificationMethod`).
+Use canonical N-Quads `doc` (§3.2) and its term syntax for the credential
+root `root` and each `term`.
 
-For `residual`, visit the lines of `doc` in order and skip each line whose
-predicate is the date predicate. For each remaining line, use its original
-position `j` in `doc` and strip the final space, full stop and line feed to
-obtain `line_j`. For `header`, the `term` sequence contains every distinct
-subject, predicate and object of `doc` once, in increasing byte order.
+For `residual`, skip date predicate lines in `doc`. Retain each remaining
+line's position `j` and order. Strip the final space, full stop and line
+feed to obtain `line_j`. For `header`, include all distinct subjects,
+predicates and objects once in increasing byte order.
 
 ```
 type=SHA-256("EXACTTY1"||u64(schema)||frame(credentialType))
@@ -398,9 +380,9 @@ header=SHA-256("EXACTHD1"||frame(suite)||type||frame(config)
                ||frame(root)||graph||residual||frame(term)||…)
 ```
 
-#rid("COL-16") The signed message MUST be the field element `m` with
-28 arguments including the issuer key `(A_x,A_y)`. The #dfn[message bytes] used in external
-calls are the 32-byte encoding of `m`.
+#rid("COL-16") The signed message MUST be the field element `m` computed
+from these 28 arguments.
+`A_x,A_y` are the issuer key coordinates. The #dfn[message bytes] are `fieldBytes(m)`.
 
 ```
 m=P(EXACTMS4,schema,type_hi,type_lo,identity_hi,identity_lo,
@@ -409,25 +391,26 @@ m=P(EXACTMS4,schema,type_hi,type_lo,identity_hi,identity_lo,
     h_x,h_y,status digest,root_0,root_1,root_2,root_3,root_4)
 ```
 
-#rid("COL-17") Signing and verification MUST follow #sig("SIG-1")
-Schnorr rules on `m` with nonce domain `EXACTSN1` and challenge
-`P(EXACTSC1,R_x,R_y,A_x,A_y,m) mod L`.
+#rid("COL-17") Signing and verification MUST follow #sig("SIG-1") on `m`
+with challenge `P(EXACTSC1,R_x,R_y,A_x,A_y,m) mod L`.
+#sig("SIG-1") permits fresh draws. A signer deriving the nonce MUST set
+`k'=P(EXACTSN1,a,m)` and `k=k' mod L`. On zero, retry with `P(EXACTSN1,k',m) mod L`.
 
-#rid("COL-18") I MUST sample a fresh issuance salt uniformly from all 32-byte strings
-with a cryptographically secure generator and use it for one credential only.
+#rid("COL-18") I MUST draw a fresh, single-use salt uniformly from all
+32-byte strings with a cryptographically secure generator. // privacy-claims-allow: a requirement on the random source, not a privacy or soundness claim
 
 = Algorithms <sec-col-algorithms>
 
-Native suites (§3.8) share §§2.3–2.8, Projection and column opening (#cite("ZKSPARQL-IMPL")).
+Native suites (§3.8) share §§2.3–2.8, Projection and column opening.
+Only Schnorr uses the proof map (#rref("COL-5")), Multikey issuer key
+(#rref("COL-7")) and 96-byte `proofValue` (#rref("COL-6")).
 
-#rid("COL-19") I/V MUST produce only the prescribed result or error for the
-given inputs, loader and #rref("COL-20") limits. The #dfn[instance loader]
-is a context loader that returns fixed copies of contexts and retrieves
-nothing. For `vcq:Columns`, use the loader in #msec("sec-issuance-model")
-with its digest check for each copy.
-If a required condition fails or a limit is exceeded, terminate the
-algorithm with its named error (#cite("VC-DATA-INTEGRITY") §4.7).
-A caller propagates a callee's error unless its own algorithm says otherwise.
+#rid("COL-19") I/V MUST return the prescribed result or error for the
+inputs, loader and #rref("COL-20") limits. The #dfn[instance loader]
+uses fixed local contexts without retrieval. For `vcq:Columns`, apply
+#msec("sec-issuance-model"), including each digest check.
+On unmet conditions or exceeded limits, terminate with the named error
+(#cite("VC-DATA-INTEGRITY") §4.7). Propagate callee errors unless otherwise specified.
 
 == Instantiate Cryptosuite <sec-col-instantiate>
 
@@ -446,17 +429,16 @@ structure from the map `options`.
 
 == Transformation <sec-col-transformation>
 
-Transformation takes the map `unsecuredDocument` without `proof` and proof
-options `options`. Failure raises `PROOF_TRANSFORMATION_ERROR`.
+Transformation takes `unsecuredDocument` (a map without `proof`) and
+proof options `options`. Failure raises `PROOF_TRANSFORMATION_ERROR`.
 
-+ Require `options.type=DataIntegrityProof` and `options.cryptosuite` equal to this suite's identifier.
-+ Run Convert Payload (#msec("sec-conversion")) steps 1–6 on
-  `unsecuredDocument` with `whole` coverage and the instance loader,
-  obtaining `credentialGraph` with lowercase language tags.
++ Require `options.type=DataIntegrityProof` and this suite's identifier in `options.cryptosuite`.
++ Run Convert Payload steps 1–6 (#msec("sec-conversion")) on
+  `unsecuredDocument` with `whole` coverage and the instance loader to
+  obtain `credentialGraph`.
 + Require #enc("ENC-2") for each quad.
-+ Canonicalize `credentialGraph` by RDFC-1.0 with SHA-256 into canonical
-  N-Quads `doc` (#cite("RDF-CANON") Appendix A). Require `doc` to be at
-  most 65,536 bytes.
++ Canonicalize `credentialGraph` using RDFC-1.0 with SHA-256
+  (#cite("RDF-CANON") Appendix A). Limit the canonical N-Quads `doc` to 65,536 bytes.
 + Return `doc,credentialGraph`.
 
 #rid("COL-20") I/V MUST set and declare limits on context count and total
@@ -467,15 +449,12 @@ and attempted permutations.
 
 Projection takes `doc,credentialGraph,options` and uses the caller's error.
 
-+ Require every quad of `doc` to be in the default graph. Determine the
-  schema and `n` from `credentialGraph` and `doc`. Require the credential to
-  satisfy #rref("COL-8").
-+ Compute each term's cell (#rref("COL-9")) and require the graph to pass
-  #rref("COL-39") and #rref("COL-40"). Compute the rows, the page roots, the date column and
-  its digest, the check fields using the instants from `options`, then the
-  status digest (#rref("COL-10")–#rref("COL-14")).
-+ Compute the #rref("COL-15") digests. Return them with `n` and the
-  outputs of step 2 except the standalone cells.
++ Require only default-graph quads in `doc`. Determine the schema and `n`
+  from `credentialGraph` and `doc`. Require #rref("COL-8").
++ Compute cells (#rref("COL-9")), then enforce #rref("COL-39") and
+  #rref("COL-40"). Compute rows, page roots, the date column and digest,
+  check fields using `options` and the status digest (#rref("COL-10")–#rref("COL-14")).
++ Return the #rref("COL-15") digests, `n` and step 2 outputs except standalone cells.
 
 == Create Proof <sec-col-create>
 
@@ -483,19 +462,16 @@ Projection takes `doc,credentialGraph,options` and uses the caller's error.
 Propagate `PROOF_TRANSFORMATION_ERROR` from Transformation. Every other
 failure raises `PROOF_GENERATION_ERROR`.
 
-+ Require `options` to contain exactly the members specified by
-  #rref("COL-5") other than `proofValue`.
-+ Obtain `keyPair` for `options.verificationMethod`. Require that it contains
-  a private key and that its public key satisfies #rref("COL-7").
-+ Transform both inputs into `doc,credentialGraph`.
++ Require `options` to satisfy #rref("COL-5") with `proofValue` omitted.
++ Obtain `keyPair` for `options.verificationMethod`. Require a private key
+  and a public key satisfying #rref("COL-7").
++ Run Transformation on `unsecuredDocument,options`, obtaining `doc,credentialGraph`.
   Run Check Shapes on `credentialGraph`.
 + Run Projection on `doc,credentialGraph,options`.
-+ Require the random source to supply a fresh issuance salt `salt`
-  (#rref("COL-18")).
++ Require a fresh `salt` from the generator (#rref("COL-18")).
 + Compute `m` (#rref("COL-16")) and sign it (#rref("COL-17")).
-+ Copy `options` to `proof`, adding `proofValue` from the signature and salt
-  (#rref("COL-6")). Run Check Shapes on `credentialGraph,proof` and
-  `unsecuredDocument`'s `@context`.
++ Copy `options` to `proof` and add `proofValue` (#rref("COL-6")).
+  Run Check Shapes on `credentialGraph,proof` and `unsecuredDocument`'s `@context`.
 + Return `proof`.
 
 == Verify Proof <sec-col-verify>
@@ -517,7 +493,7 @@ two byte strings `signedMessage` and `signatureValue`. The last three allow null
   Require a Multikey. Decode `publicKeyMultibase` into `publicKey`
   (#ssec("sec-sig-keys")).
 + Require `publicKey` to satisfy #rref("COL-7").
-+ Transform `unsecuredDocument,proofOptions` into `doc,credentialGraph`.
++ Run Transformation on `unsecuredDocument,proofOptions`, obtaining `doc,credentialGraph`.
 + Run Check Shapes on `credentialGraph,proof` and `unsecuredDocument`'s `@context`.
 + Run Projection on `doc,credentialGraph,proofOptions`.
 + Compute the message bytes `message` from the projection, `salt` and
@@ -529,23 +505,24 @@ two byte strings `signedMessage` and `signatureValue`. The last three allow null
 
 == Signature Verification <sec-col-verification>
 
-#rid("COL-24") For arbitrary byte strings V MUST return true exactly when
-`message` encodes unsigned big-endian `m<r` in 32 bytes, `signature`
-decodes under #sig("SIG-2") in 64 bytes, the public key passes
-#rref("COL-7") and #rref("COL-17") accepts `m`. Return false on any failure.
+Signature Verification takes byte strings `message` and `signature` and a public key.
+
+#rid("COL-24") V MUST return true exactly when `message=fieldBytes(m)` for
+`0≤m<r`, `signature` decodes under #sig("SIG-2") in 64 bytes, the key
+passes #rref("COL-7") and #rref("COL-17") accepts the signature on `m`.
+Return false on any failure.
 
 == Column opening <sec-col-opening>
 
-In a method proof, “require” excludes witnesses that violate the condition.
-A #dfn[read page] is a page whose rows O hashes. An #dfn[opaque input] is
-one that O accepts without checking how it was derived. Recomputing roots
-or digests authenticates rows, codes or entries.
+In a method proof, “require” excludes witnesses violating the condition.
+O hashes every row of a #dfn[read page] and accepts an #dfn[opaque input]
+without checking its derivation. Recomputed roots and digests authenticate
+rows, codes and entries.
 
-#rid("COL-35") O MUST fill each `m` position with its Table 6 input or recomputation.
-The rest of the method proof MUST use only the authenticated outputs
-(rows of read pages, codes of the read column, `n`, time codes, the holder
-key, read entries, the graph digest, the authorization entry or issuer
-record and, in revealed mode, `m`).
+#rid("COL-35") O MUST fill each `m` position from Table 6.
+The method proof MUST otherwise use only authenticated outputs.
+These are the rows, codes and entries read, `n`, time codes, holder key,
+graph digest, authorization entry or issuer record and, in revealed mode, `m`.
 
 #tab((2fr,3fr),[Opening inputs including both halves of split values],
   ([Input],[Source]),
@@ -561,143 +538,161 @@ record and, in revealed mode, `m`).
 
 #rid("COL-25") For each selected credential O MUST require
 `1≤n≤schema capacity` and recompute `m` (#rref("COL-16"), #rref("COL-35")).
-Bind the issuer key and the #rref("COL-15") identity digest of the issuer and
-verification method IRIs to one source. For a trust-list reference or listed keys
-(#mreq("VCQ-AUT-1"), #mreq("VCQ-AUT-3")), use one authorization entry
-requiring `vcq:Columns`. For open issuers (#mreq("VCQ-AUT-4")), use that
-credential's proof-bound issuer record. Use the same issuer IRI for the
-issuer graph (#mreq("VCQ-DAT-3")) and #rref("COL-31").
-In hidden mode O MUST check the #rref("COL-17") signature on `m` under the
-bound key. For revealed Schnorr signatures O MUST bind the corresponding
-`credentialIndex` record's `signedMessage` and verification method to
-the message bytes and that source (#mreq("VCQ-MOD-2")).
+Bind the issuer key and #rref("COL-15") identity digest to one source.
+For a trust list or listed keys, use an authorization entry covering
+`vcq:Columns` (#mreq("VCQ-AUT-1"), #mreq("VCQ-AUT-3")). For open issuers
+use the credential's proof-bound issuer record (#mreq("VCQ-AUT-4")).
+Use the same issuer IRI for the issuer graph and #rref("COL-31").
+In hidden mode O MUST verify the signature on `m` under that key (#rref("COL-17")).
+In revealed Schnorr mode O MUST require the message bytes to equal
+`signedMessage` in the record whose `credentialIndex` matches the credential's
+index and bind that record's verification method to the same source
+(#mreq("VCQ-MOD-2")).
 
-#rid("COL-26") O MUST take every row of each read page, including padding.
-Require the live rows (those with a nonzero subject identity) to form a
-prefix followed by all-zero rows. Recompute the #rref("COL-11") root with
-`k` equal to the number of live rows. Require `k=n` on page 0.
+#rid("COL-26") O MUST take each read page at full capacity.
+Require `k` live rows (nonzero subject identity) followed by all-zero rows.
+Recompute the #rref("COL-11") root and require `k=n` on page 0.
 
-#rid("COL-27") When O reads the date column, it MUST take one code for
-every position up to the page capacity, including padding.
-Require every nonzero code to occur before position `n` and represent a
-valid proleptic Gregorian `YYYYMMDD` with year 1–9999. Recompute the
-#rref("COL-12") digest.
+#rid("COL-27") When O reads the date column, it MUST take one code per
+position up to the page-0 capacity, including padding.
+Require each nonzero code to precede position
+`n` and represent a valid proleptic Gregorian `YYYYMMDD` with year 1–9999.
+Recompute the #rref("COL-12") digest.
 
 #rid("COL-28") O combining rows across credentials MUST hash signed rows
 before adding `j+1` to every blank-node identity in credential slot `j`
 (#enc("ENC-8")). O MUST NOT admit more than 15 slots.
 
-#rid("COL-29") O MUST use the identities after the #rref("COL-28") slot
-addition (scoped identities) for term equality (#enc("ENC-8")) and read
-values only as Table 7 permits. When a #mreq("VCQ-ANS-7") value comparison
-relies on identity alone, term equality and value equality must coincide
-for the operands. Otherwise the method MUST refuse the comparison and M
-MUST list the case under #mreq("VCQ-ANS-6"). Compare and add families
-3, 4 and 10 as signed integers `v·10^18`. Computed results satisfy `B`.
-Test `x<y` by `x−y+2^110<2^110`.
+#rid("COL-29") O MUST use identities after the #rref("COL-28") slot
+addition for term equality (#enc("ENC-8")) and read values only as Table 7 permits.
+O MUST decide a #mreq("VCQ-ANS-7") value comparison by identity alone
+only when term and value equality coincide for the operands.
+If neither values nor identities suffice, the method MUST refuse the
+comparison and M MUST list the exclusion (#mreq("VCQ-ANS-6")).
+Compare and add families 3, 4 and 10 as signed integers `v·10^18`.
+Computed results satisfy `B`. A comparison can test `x<y` as
+`x−y+2^110<2^110` on unsigned field representatives.
 
 #tab((1.5fr,2.3fr,2.8fr),[Permitted operations],([Operation],[Value families],[Identity alone]),
   [Term equality, joins, `DISTINCT`],[None],[Always],
-  [`=`, `!=`],[Compare within `{3,4,10}`, `{5}`, `{6}`, `{7}`, `{12,13}` or each packed language family. Across families 12 and 13, comparisons with `abs(V_1−V_2)≤50,400,000` milliseconds are indeterminate.],[IRIs, blank nodes, operands of different kinds, pairs of `xsd:string` or language-tagged literals. For unrecognized datatypes, identical terms compare equal and other comparisons yield an error.],
+  [`=`, `!=`],[Within `{3,4,10}`, `{5}`, `{6}`, `{7}`, `{12,13}` or one packed language family. At Create step 8, #exact("EXACT-39") treats comparisons between families 12 and 13 as query exclusions.],[IRIs, blank nodes, different term kinds, pairs of `xsd:string` or language-tagged literals. For unrecognized datatypes, identical terms compare equal and other comparisons yield an error.],
   [`<,>,<=,>=`],[As for `=`],[Never],
-  [Exact `ORDER BY`],[`(3,4,10)<6<(12,13)<5<7`, then packed language families. Local times precede zoned ties.],[Projected identities break slice ties.],
+  [Exact `ORDER BY`],[`(3,4,10)<6<(12,13)<5<7`, then packed language families. At equal keys a family 13 value precedes a family 12 value.],[Projected identities break slice ties.],
   [Arithmetic],[3, 4 and 10],[Never],
   [Effective Boolean value],[3, 4, 6, 7 and 10. Family 8 is always true.],[Never])
 
-Family 9 supports only identity even when #mreq("VCQ-ANS-7") recognizes
-the datatype (`xsd:double` or `xsd:int` in request terms). Family 14 uses
-its value only for reversibility. #mreq("VCQ-ANS-7") treats
-`xsd:dayTimeDuration` as unrecognized.
+#note[The engine treats mixed 12/13 comparisons as indeterminate when
+`abs(V_1−V_2)≤50,400,000` milliseconds and compares keys otherwise.]
 
-#rid("COL-30") In hidden mode O MUST NOT expose `m`, its inputs, the signature,
-rows, cells, date codes, entries, check fields or anything derived from
-them beyond what the request, the result and acceptance of the presentation
-imply (#mreq("VCQ-MOD-1")). For revealed Schnorr signatures O MUST expose only `m` in the
-#mreq("VCQ-PRE-5") record. For each admitted query M MUST specify an access
-plan (pages, date column and check fields read) determined by the request alone.
+Family 9 supports only identity, even for recognized request datatypes
+such as `xsd:double` and `xsd:int`. Family 14 uses its value only for
+reversibility. #mreq("VCQ-ANS-7") treats `xsd:dayTimeDuration` as unrecognized.
+
+#rid("COL-30") In hidden mode O MUST NOT disclose `m`, its inputs, the
+signature, rows, cells, date codes, check fields or derivatives beyond
+what the request, result and acceptance imply (#mreq("VCQ-MOD-1")).
+For revealed Schnorr signatures O MUST expose only `m` in the
+#mreq("VCQ-PRE-5") record. For each admitted query M MUST specify an
+access plan (pages, date column and check fields read) determined by the request alone.
 
 #rid("COL-31") O combining credentials MUST exclude pairs matching in
 both issuer IRI and graph digest.
 
-CA1 is the assumption that the issuer derived every projected value
-by applying Projection (§3.3) to the graph it signs #cite("ZKSPARQL-SECURITY").
+#dfn[CA1] assumes that the issuer derived every projected value by applying
+Projection (§3.3) to the graph it signs.
 
-#rid("COL-38") M MUST specify how the opening tests issuer IRI equality for
-#rref("COL-31"). M MUST state that statement S1 (#msec("sec-statement"))
-holds only under CA1 where it relies on graph digest comparison
-(#mreq("VCQ-DAT-5")).
+#rid("COL-38") M MUST specify the issuer IRI equality test for
+#rref("COL-31") and make S1 (#msec("sec-statement")) conditional on CA1
+where it relies on graph digest comparison (#mreq("VCQ-DAT-5")).
 
-#rid("COL-41") For exact holder binding H MUST sign and O MUST verify
-`P(EXACTHL1,requestDigest_hi,requestDigest_lo)` once per distinct in-scope
-key using #rref("COL-17") with `EXACTHN1` and `EXACTHC1`.
+#rid("COL-41") For either EXACT method with holder binding,
+H MUST sign and O MUST verify
+the #exact("EXACT-26") holder message once per distinct in-scope Baby
+Jubjub holder key. Use the holder domains there, never the issuer domains
+of #rref("COL-17").
 
 == PROVISIONAL revealed signature suites <sec-col-link>
 
-#rid("COL-42") I/V/H MUST use native companions with canonical default-graph
-N-Quads, a method IRI, a typed public key (`rawKey`), a secret #rref("COL-18")
-salt, optional proof instants and a signature. Check canonical form,
-repeat Projection and verify the signature before import.
+A #dfn[native credential] consists of canonical default-graph N-Quads,
+a verification method IRI, a typed public key `rawKey`, a secret 32-byte
+salt (#rref("COL-18")), optional proof instants and a signature under
+one of these suites.
+
+#rid("COL-42") I MUST issue and V/H MUST import native credentials only
+in this form. Before import V/H MUST check canonical N-Quads, repeat
+Projection and verify the signature.
 
 #table(columns:(auto,1fr,auto),
   table.header([*Suite*],[*Verification*],[*Public key/signature bytes*]),
-  [`ed25519-columns-link-v2`],[#link("https://docs.rs/ed25519-dalek/2.2.0/ed25519_dalek/struct.VerifyingKey.html#method.verify_strict")[Strict Ed25519] without weak keys],[32/64],
-  [`mldsa44-columns-link-v2`],[#link("https://doi.org/10.6028/NIST.FIPS.204")[Pure ML-DSA-44], empty context],[1312/2420])
+  [`ed25519-columns-link-v2`],[Strict Ed25519 (#enc("ENC-13")) with #enc("ENC-12") keys],[32/64],
+  [`mldsa44-columns-link-v2`],[Pure ML-DSA-44, `ML-DSA.Verify` with an empty context string #cite("FIPS204")],[1312/2420])
 
-#rid("COL-43") I/V/O MUST apply these substitutions for the key's suite.
+#rid("COL-43") The typed key selects the suite. I/V/O MUST use its
+identifier as `suite` in #rref("COL-15") and below.
 
-+ Replace `EXACTHD1` with `LINKHDR1` in #rref("COL-15") and `EXACTMS4`
-  with `LINKMSG1` in #rref("COL-16").
-+ Replace `A_x,A_y` in the message and authorization entry with the halves of
-  `SHA-256("LINKKEY1"||frame(suite)||frame(rawKey))`.
++ Replace `EXACTHD1` with `LINKHDR1` in the header and `EXACTMS4` with
+  `LINKMSG1` in #rref("COL-16").
++ Replace `A_x,A_y` in the message and authorization row (#exact("EXACT-41"))
+  with the halves of `SHA-256("LINKKEY1"||frame(suite)||frame(rawKey))`.
 + I MUST sign and V MUST verify `SHA-256(suite)||fieldBytes(m)`.
 
-#rid("COL-44") H/V MUST require that suite,
-`urn:sparq:vcq:method:exact-g16-linkable:v1`,
-`revealed` mode, one pinned issuer, key and method, no trust list or fallback and
-`1≤min_credentials=max_credentials≤4`. The `vcq:NativeIssuerKey` uses
-`publicKeyMultibase="u"||base64url(rawKey)` without padding.
+#rid("COL-44") H/V MUST accept a request for a native suite only under
+all three conditions. H/V MUST NOT fall back to the hidden method.
 
-#rid("COL-45") H MUST refuse disclosure without explicit consent per request.
++ The request names `urn:sparq:vcq:method:exact-g16-linkable:v1` and mode `revealed`.
++ It pins one issuer, one verification method IRI and one valid
+  `vcq:NativeIssuerKey` for that suite. The key uses
+  `publicKeyMultibase="u"||base64url(rawKey)` without padding.
++ It omits trust lists and sets the #exact("EXACT-3") parameters to
+  satisfy `1≤minCredentials=maxCredentials≤4`.
 
-#rid("COL-46") The presentation's `proofValue` MUST encode the 128-byte Groth16
-proof followed by exactly one `fieldBytes(m)||signature` pair per credential
-using #rref("COL-44") multibase. Agreements and proofs use strictly increasing
-`m`. V checks canonical encodings and each signature against the pinned key
-before Groth16 verification.
+#rid("COL-45") H MUST refuse a native-suite presentation unless the user
+explicitly consents to that request.
 
-#rid("COL-47") O/V MUST bind the ordered pairs to the `LINKSTM1` statement.
+#rid("COL-46") H MUST encode the presentation's `proofValue` in the
+#rref("COL-44") multibase. The 128-byte Groth16 proof precedes exactly one
+`fieldBytes(m)||signature` pair per slot. Every slot is live.
+The pairs replace the #mreq("VCQ-PRE-5") records. Order slots by strictly
+increasing `m`, including for agreed commitments (#exact("EXACT-28")).
+Before Groth16 verification V MUST check the total length, each field
+encoding, the order and each signature under the pinned key.
 
-+ Replace the `EXACTX02` context digest `C` with the halves of
-  `SHA-256("LINKCTX1"||fieldBytes(C_hi)||fieldBytes(C_lo)||frame(pairs))`.
-+ Insert the recomputed digests in order before the result words.
+#rid("COL-47") O/V MUST bind the ordered pairs to the statement.
+Let `pairs` be their concatenation.
+
++ Compute the #exact("EXACT-40") context digest `Ctx` with the selected
+  method, suite, profile and `revealed` mode. Replace it with
+  `SHA-256("LINKCTX1"||fieldBytes(Ctx_hi)||fieldBytes(Ctx_lo)||frame(pairs))`.
++ In the #exact("EXACT-42") public input, use the new digest halves,
+  replace `EXACTST2` with `LINKSTM1` and insert each recomputed `m` in
+  order before the release words.
 
 = Domain labels <sec-col-labels>
 
-#rid("COL-32") I/V/O MUST use the eight-byte domain labels and encodings
-in ENC #esec("tab-domains") (#enc("ENC-11")) for SHA-256 and `P`.
-In the type digest and `m`, `schema` follows the label. Both methods commit to
-`P(EXACTDS1,messageDomain,count,m_0,…)` with `EXACTMS4` for hidden
-`urn:sparq:vcq:method:exact-g16:v1` and `LINKMSG1` for §3.8.
-The separate 25-byte SHA-256 prefix for deriving the commitment bases
-is specified in #cross("ZKSPARQL-EXACT-METHOD","EXACT-28") of #cite("ZKSPARQL-EXACT-METHOD").
+#rid("COL-32") I/V/O MUST use the labels and encodings in #esec("tab-domains")
+(#enc("ENC-11")). #exact("EXACT-28") defines the commitment bases and
+dataset digest. The digest takes `EXACTMS4` for Schnorr or `LINKMSG1`
+for §3.8 as its second argument.
 
 = Security considerations <sec-col-security>
 
 This section is non-normative.
 
-Under the stated assumptions, verification authenticates the recomputed
-message and issuer policy determines signer acceptability. All premises and inferences for Schnorr are assumptions (#mreq("VCQ-MTH-6")).
-#cite("ZKSPARQL-SECURITY") defines CA1–CA7 and #msec("sec-premises")
-defines shared premises. Only the ML-DSA-44 issuer signature is
-post-quantum. Groth16 soundness, commitments and holder binding remain classical.
+Verification authenticates the recomputed message under the stated
+assumptions. Issuer policy determines signer acceptability.
+All Schnorr premises and inferences are assumed (#mreq("VCQ-MTH-6")).
+#cite("ZKSPARQL-SECURITY") defines CA2–CA7 and analyses CA1.
+#msec("sec-premises") defines shared premises.
+Only the ML-DSA-44 issuer signature is post-quantum. Groth16 soundness,
+commitments and holder binding remain classical.
 
-#tab((1.7fr,1.7fr,1.6fr,3fr),[Classical (C) and quantum (Q) Schnorr verdicts (#msec("sec-adversaries")). \+ means the property holds under the listed conditions and − means it fails. Every Q success assumes CA5 and quantum bounds.],
+#tab((1.7fr,1.7fr,1.6fr,3fr),[Classical (C) and quantum (Q) Schnorr verdicts (#msec("sec-adversaries")). \+ denotes conditional success and − failure. Q successes assume CA5 and quantum bounds.],
   ([Property],[C],[Q],[Consequence]),
-  [New message authenticity],[\+ CA6 (#prem("DL-BJJ"), #prem("RF-P2"))],[− #cite("SHOR")],[Only the classical model excludes forgery of messages the key holder never signed.],
-  [Fixed message binding],[\+ #prem("CR-P2"), #prem("CR-SHA256")],[\+ Same],[`m` binds inputs, digest preimages, rows and date codes.],
-  [Term identity and scoping],[\+ Reversible, CA2 for hashes],[\+ Same],[Equal identities imply equal terms within credentials and after scoping across credentials.],
-  [Opening soundness],[\+ #prem("KS"), authenticity, binding, #rref("COL-25")],[− Authenticity fails],[Only in the classical model does an opening tie its authenticated outputs to a message signed by an admitted key.],
-  [Graph agreement],[\+ Opening soundness, CA1],[− Authenticity fails],[Agreement and S1 duplicate detection require classical opening soundness and correct issuer projection (CA1).],
+  [New message authenticity],[\+ CA6 (#prem("DL-BJJ"), #prem("RF-P2"))],[− #cite("SHOR")],[Only the classical model excludes forgery of new messages.],
+  [Fixed message binding],[\+ #prem("CR-P2"), #prem("CR-SHA256")],[\+ Same],[`m` binds inputs, digest preimages, rows and dates.],
+  [Term identity and scoping],[\+ Reversible, CA2 for hashes],[\+ Same],[Equal identities imply equal terms within a credential and after scoping across credentials.],
+  [Opening soundness],[\+ #prem("KS"), authenticity, binding, #rref("COL-25")],[− Authenticity fails],[A classical opening ties outputs to a message signed by an admitted key.],
+  [Graph agreement],[\+ Opening soundness, CA1],[− Authenticity fails],[S1 duplicate detection depends on correct projection.],
   [Date completeness],[\+ CA7],[\+ CA7],[Issued dates pass the calendar check.],
   [Input separation],[\+ CA3, CR-P2],[\+ Same],[CA3 separates inputs and #prem("CR-P2") separates outputs.],
   [Key validity],[\+ #rref("COL-7")],[\+ #rref("COL-7")],[Acceptance always requires a valid Baby Jubjub key.],
@@ -705,20 +700,21 @@ post-quantum. Groth16 soundness, commitments and holder binding remain classical
   [Graph hiding given unsalted data],[− Recomputation],[− Same],[Digests and roots confirm guesses, and some cells reveal terms.],
   [Hidden input privacy],[\+ Method #prem("ZK"), #rref("COL-30")],[\+ Perfect or statistical ZK],[Stored proofs need perfect or statistical zero knowledge against quantum adversaries.])
 
-Sharing issuer keys across suites relies on domain separation and collision
-resistance #cite("ZKSPARQL-SECURITY"). Canonicalization needs separate
-#rref("COL-20") limits even with fixed page capacities #cite("ZKSPARQL-SECURITY").
+Sharing Schnorr keys across suites such as #cite("ZK-MERKLE-CRYPTOSUITE")
+relies on domain separation and collision resistance #cite("ZKSPARQL-SECURITY").
+Canonicalization needs separate #rref("COL-20") limits even with fixed
+capacities #cite("ZKSPARQL-SECURITY").
 
 = Privacy considerations <sec-col-privacy>
 
 This section is non-normative.
 
-With page lengths and `n` private in openings, hidden mode exposes only results
-and public method data, revealed records leave salt with the holder
-(#mreq("VCQ-PRE-7")) and disclosed credentials expose the projection
+Openings hide page lengths and `n`. Hidden mode reveals only results
+and public method data. Revealed records keep salts private
+(#mreq("VCQ-PRE-7")). Disclosed credentials expose the projection
 #cite("ZKSPARQL-SECURITY").
 
-#tab((2fr,1.4fr,2fr,1.8fr),[Schnorr observations under #mreq("VCQ-MTH-11"). The configuration and request fix each request-determined value for every holder. A fresh value is sampled anew for each presentation under a stated distribution. Every other observation recurs and is treated as identifying by default.],
+#tab((2fr,1.4fr,2fr,1.8fr),[Schnorr observations classified under #mreq("VCQ-MTH-11").],
   ([Observation],[Mode],[Carrier or source],[Classification]),
   [Suite, schema, capacities, page list, type digest],[All],[Request profile],[Request-determined, single schema],
   [Credential count],[All],[Method proof or record count],[Recurring unless fixed by request],
@@ -732,13 +728,12 @@ and public method data, revealed records leave salt with the holder
   [`m`, digests, roots, rows, codes, `n`],[Disclosed],[Projection],[Recurring],
   [Holder's entry and mode selections],[All],[Presentation],[Recurring])
 
-Both §3.8 suites are linkable by design. Any verifier, issuer or observer
-can link every presentation through the only extra disclosures,
-the credential's stable digest and signature.
-Revealed and disclosed modes are linkable, and hidden unlinkability requires
-every observation except the result (#mreq("VCQ-MOD-1")), including the
-method's #mreq("VCQ-MTH-11") list, to be request-determined or fresh
-#cite("ZKSPARQL-SECURITY").
+In §3.8 the only extra disclosures are `m` and the issuer signature,
+both stable per credential. Any verifier, issuer or observer can link
+presentations of that credential. The salt stays private.
+Revealed and disclosed modes are linkable. Hidden unlinkability requires
+request-determined or fresh observations apart from the result
+(#mreq("VCQ-MOD-1"), #mreq("VCQ-MTH-11")) #cite("ZKSPARQL-SECURITY").
 
 #set heading(numbering:none)
 #show raw.where(block:true): it=>{
@@ -758,11 +753,10 @@ using `sparq-merkle-suite` operations
 digests, roots and `m` use 32-byte big-endian hex. Families, `n`, instants
 and time codes use decimal.
 
-#rref("COL-18") and #sig("SIG-1") forbid these test keys, salts and nonces
-for issuance. The verification method is `urn:key:1`. Its key pair comes
-from `keypair_from_seed` with 32 bytes of `0x01` as input.
-The issuer scalar `a` (32 bytes little-endian) precedes the Multikey below.
-The vector signer uses `k=k' mod L` for `k'=P(EXACTSN1,a,m)`. If `k=0`, use `P(EXACTSN1,k',m) mod L`.
+#rref("COL-18") and #sig("SIG-1") exclude these test keys, salts and nonces
+from issuance. The key pair for `urn:key:1` comes from `keypair_from_seed`
+with 32 bytes of `0x01`. The issuer scalar `a` (32 bytes little-endian)
+precedes the Multikey. The signer derives `k` by #rref("COL-17").
 
 ```
 20ded7bb9f76468b0a6ea615f7d7065d9258606beb4885843ba988ac373b0f00
@@ -793,9 +787,8 @@ respectively. `"chat"@FR` and `"chat"@fr` yield identical cells.
 
 == A.2 One birth date <sec-col-vec-one>
 
-`licence(1, ["1990-01-01"], false)` in `crates/sparq-zk-exact/src/tests.rs`
-uses 32 salt bytes `0x05`, no proof instants, holder key or status entries.
-`n=8` leaves 56 zero rows. Position 1 holds `19900101`.
+Use 32 salt bytes of `0x05` and omit proof instants, the holder key and
+status entries. With `n=8`, page 0 has 56 zero rows. Position 1 holds `19900101`.
 
 ```
 <urn:driver> <https://licensing.example/vocab#licenceNumber> "EXAMP904120AB9" .
@@ -847,9 +840,8 @@ m               2eb4caf8800761cee67c4175e9a53a50ca4e9f64c405d5b72a2716ef685e3f74
 
 == A.4 Predicate pages <sec-col-vec-pages>
 
-Remove A.2's birth date and add ten triples from
-`crates/sparq-zk-exact/src/tests/bags.rs`, excluding `urn:equal` and
-`urn:local`. Use 32 salt bytes of `0x01` and no proof instants (`n=17`).
+Remove A.2's birth date and add the ten triples below.
+Use 32 salt bytes of `0x01` and no proof instants (`n=17`).
 
 ```
 <urn:s0> <urn:payments:account> <urn:a0> .
@@ -874,9 +866,8 @@ m               23a589c6ca3acf4dd663b36d39c3536ea264f6a6c50060b18a13f0599e2ba349
 
 == A.5 Holder key and status entries <sec-col-vec-checks>
 
-`checked(1, Some(2), 7)` in `crates/sparq-zk-exact/src/tests/checks.rs`
-adds fifteen triples to A.2 (`n=23`). Use A.3 proof instants, 32 holder
-seed bytes `0x02` and 32 salt bytes `0x01`.
+Add the fifteen triples below to A.2 (`n=23`). Use the proof instants
+from A.3, 32 holder seed bytes of `0x02` and 32 salt bytes of `0x01`.
 
 ```
 <urn:driver> <https://www.w3.org/2018/credentials#confidenceMethod> _:c14n1 .
@@ -973,9 +964,10 @@ No computed vector covers the JSON document or `proofValue`.
 
 This section is non-normative.
 
-The first release dates from 16 December 2026. Decisions appear in #rref("COL-2"),
-#rref("COL-4"), #rref("COL-9"), #rref("COL-22")–#rref("COL-25"),
-#rref("COL-29"), #rref("COL-31")–#rref("COL-47") and Tables 8–11.
+Revision `e0f7e5a8c` of the 16 December 2026 release replaces
+`schnorr-poseidon2-columns-v1` and `LICENCE1` with
+`schnorr-poseidon2-columns-v2` and `LICENCE2`, adds #rref("COL-39")–#rref("COL-47")
+and recomputes Appendix A. Issuers need to reissue v1 credentials.
 
 = References <sec-col-refs>
 
@@ -985,6 +977,8 @@ The first release dates from 16 December 2026. Decisions appear in #rref("COL-2"
   ("CID", [Sporny, M.; Jones, M. B. (eds). #emph[Controlled Identifiers v1.0]. W3C
     Recommendation, 15 May 2025. https://www.w3.org/TR/2025/REC-cid-1.0-20250515/.]),
   ("FIPS180-4", [NIST. #emph[Secure Hash Standard (SHS)]. FIPS PUB 180-4, August 2015.]),
+  ("FIPS204", [NIST. #emph[Module-Lattice-Based Digital Signature Standard]. FIPS 204,
+    August 2024. https://csrc.nist.gov/pubs/fips/204/final.]),
   ("RDF-CANON", [Longley, D.; Kellogg, G.; Yamamoto, D. (eds). #emph[RDF Dataset
     Canonicalization]. W3C Recommendation, 21 May 2024.
     https://www.w3.org/TR/2024/REC-rdf-canon-20240521/.]),

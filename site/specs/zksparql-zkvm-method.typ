@@ -13,7 +13,6 @@
 #show table: set par(justify: false)
 #set table(align: left)
 
-// A stable requirement identifier, rendered at the normative statement that carries it.
 #let rid(id) = context {
   let label-text = "[" + id + "]"
   if target() == "html" {
@@ -23,55 +22,36 @@
   }
 }
 
-// A reference to a requirement identifier of this specification.
-#let rref(id) = context {
+#let requirement(path, id) = context {
   if target() == "html" {
-    html.elem("a", attrs: (class: "req-ref", href: "#req-" + lower(id)))[#id]
+    let css-class = if path == "" { "req-ref" } else { "main-ref" }
+    html.elem("a", attrs: (class: css-class, href: path + "#req-" + lower(id)))[#id]
   } else { text(id) }
 }
+#let rref = requirement.with("")
+#let mreq = requirement.with("../zksparql-answers/")
+#let enc = requirement.with("../zk-term-encodings/")
+#let sig = requirement.with("../zk-signature-algorithms/")
+#let mrk = requirement.with("../zk-merkle-cryptosuite/")
 
-// A section of the main specification, cited by its stable label, and a requirement of the
-// main specification, cited by its identifier. All method specifications share this form.
-#let msec(name) = context {
+#let section-ref(path, name) = context {
   if target() == "html" {
-    html.elem("a", attrs: (class: "main-ref", href: "../zksparql-answers/#" + name))[#raw(name)]
-  } else [#cite("ZKSPARQL-ANSWERS") #raw("<" + name + ">")]
+    html.elem("a", attrs: (class: "main-ref", href: path + "#" + name))[#raw(name)]
+  } else {
+    if path == "../zksparql-answers/" { [#cite("ZKSPARQL-ANSWERS") ] }
+    raw("<" + name + ">")
+  }
 }
-#let mreq(id) = context {
-  if target() == "html" {
-    html.elem("a", attrs: (class: "main-ref", href: "../zksparql-answers/#req-" + lower(id)))[#id]
-  } else { text(id) }
-}
+#let msec = section-ref.with("../zksparql-answers/")
+#let esec = section-ref.with("../zk-term-encodings/")
+#let ssec = section-ref.with("../zk-signature-algorithms/")
+#let mrksec = section-ref.with("../zk-merkle-cryptosuite/")
+#let analysis = section-ref.with("../zksparql-security/")
 
-// A requirement and a section of the term-encodings specification, and a requirement and a
-// section of the signature-algorithms specification, cited by identifier or stable label.
-#let enc(id) = context {
-  if target() == "html" {
-    html.elem("a", attrs: (class: "main-ref", href: "../zk-term-encodings/#req-" + lower(id)))[#id]
-  } else { text(id) }
-}
-#let esec(name) = context {
-  if target() == "html" {
-    html.elem("a", attrs: (class: "main-ref", href: "../zk-term-encodings/#" + name))[#raw(name)]
-  } else [#raw("<" + name + ">")]
-}
-#let sig(id) = context {
-  if target() == "html" {
-    html.elem("a", attrs: (class: "main-ref", href: "../zk-signature-algorithms/#req-" + lower(id)))[#id]
-  } else { text(id) }
-}
-#let ssec(name) = context {
-  if target() == "html" {
-    html.elem("a", attrs: (class: "main-ref", href: "../zk-signature-algorithms/#" + name))[#raw(name)]
-  } else [#raw("<" + name + ">")]
-}
-
-// A citation that only the HTML form prints, next to a `msec` that prints it in PDF.
 #let hcite(key) = context {
   if target() == "html" { cite(key) }
 }
 
-// A row number of the declaration table, with a stable anchor.
 #let decl(n) = context {
   if target() == "html" {
     html.elem("span", attrs: (id: "decl-" + n))[#n]
@@ -81,42 +61,44 @@
 #spec-head()
 
 #intro-section("abstract", "Abstract")[
-  The method `urn:sparq:vcq:method:risc0-authenticated-rdf:v5` #cite("ZKSPARQL-ANSWERS") proves exact SELECT, ASK and CONSTRUCT answers. A fixed program in a zero-knowledge virtual machine (zkVM) recomputes issuer messages from the holder's credentials, builds the dataset and evaluates the verifier's query. The verifier receives the result, credential commitment and proof. Revealed mode adds each signed message and issuer signature for service verification. The entry selects the receipt kind, method hash and credential suite (`eddsa-rdfc-2022`, `ecdsa-rdfc-2019` with P-256 or `eddsa-sha256-merkle-2026`).
+  The method `urn:sparq:vcq:method:risc0-authenticated-rdf:v5` #cite("ZKSPARQL-ANSWERS") proves exact SELECT, ASK and CONSTRUCT answers. A fixed program in a zero-knowledge virtual machine (zkVM) recomputes issuer messages from the holder's credentials, builds the dataset and evaluates the verifier's query. The verifier receives the result, credential commitment and proof. Revealed mode adds each signed message and issuer signature for service verification. The entry selects the receipt kind, in-proof hash and credential suite (`eddsa-rdfc-2022`, `ecdsa-rdfc-2019` with P-256 or `eddsa-sha256-merkle-2026`).
 ]
 
 #sotd()
 
-This research prototype has had no external security audit. It targets sparq `93c687c` and RISC Zero zkVM 3.0.6 #cite("RISC0-ZKVM"). Tracked differences from this specification include guest behaviour, so no build of that revision qualifies for approval. The repository contains no proof object for its program. #cite("ZKSPARQL-IMPL") tracks tasks and the publication status of @sec-zkvm-vectors.
+This research prototype has had no external security audit. It targets sparq `93c687c` and RISC Zero zkVM 3.0.6 #cite("RISC0-ZKVM"). Differences in guest behaviour preclude approval of any build from that revision. The repository lacks a proof object for its program. #cite("ZKSPARQL-IMPL") tracks tasks and publication of @sec-zkvm-vectors.
 
 = Introduction <sec-zkvm-intro>
 
 This section is non-normative.
 
-Subject to @sec-zkvm-trust, the method supports RDF-signing issuers and queries with aggregates, paths, subqueries or ordering. A zkVM applies a proof system (a prover and a checker for statements) to program execution. The goal is to verify published output while keeping the remaining execution private. The program's input combines request values the verifier knows with the private credential data and a dataset salt.
+Subject to @sec-zkvm-trust, the method supports RDF-signing issuers and queries with aggregates, paths, subqueries or ordering. A zkVM applies a proof system (a prover and a checker) to program execution. Its goal is to verify published output while keeping the remaining execution private. The program takes request values the verifier knows, private credential data and a dataset salt.
 
 == Terminology <sec-zkvm-terms>
 
-The main specification #hcite("ZKSPARQL-ANSWERS") #msec("sec-terminology") supplies terms and `cred:`, `sec:`, `vcq:`, `rdf:` and `xsd:`.
+The main specification #hcite("ZKSPARQL-ANSWERS") #msec("sec-terminology") supplies terms and the prefixes `cred:`, `sec:`, `vcq:`, `rdf:` and `xsd:`. It defines public inputs (#msec("sec-binding")), in-proof hash and effective in-proof hash (#msec("sec-in-proof-hash")) and collision resistance (#msec("sec-premises")).
 `dcterms:` denotes `http://purl.org/dc/terms/` and `t:` denotes `urn:sparq:result-table:v3:`.
 #cite("ZK-MERKLE-CRYPTOSUITE") (MRK) defines leaf, Merkle root and tree salt.
 #cite("ZK-TERM-ENCODINGS") (ENC) defines comparison key and key profile.
 #cite("RDF-CANON") defines canonical N-Quads and the canonicalization algorithm RDFC-1.0. The RDFC suites are suites 0 and 2 in Table~4. Suite 1 is the Merkle suite.
 
-A #dfn[word] is an unsigned 32-bit integer. `u32le` encodes a word in four little-endian bytes. `u64le` encodes an unsigned 64-bit integer in eight little-endian bytes. Strings use UTF-8. ∥ concatenates bytes. `tag(s)` appends a zero byte to the ASCII string s. `frame(b)` is `u64le(byteLength(b)) ∥ b`. A #dfn[hash collision] occurs when one hash maps unequal inputs to the same digest. Collision resistance makes finding such a pair infeasible for the stated adversary.
+P, V and G denote the classes in @sec-zkvm-conformance. Verify denotes the method operation. The holder service and verifier service correspond to H and V respectively in the main specification.
 
-A #dfn[guest program] (guest) is a program for the RISC Zero 3.0.6 zkVM processor. The #dfn[guest program file] is its compiled byte sequence in loadable form. Its artifact digest locates it among approved files. The zkVM computes an eight-word #dfn[image ID] from the file. The #dfn[guest input] is the sequence of words the guest reads. Its #dfn[journal] is the byte sequence it publishes. Both parties compute the #dfn[expected journal] J for comparison (#rref("ZKVM-23")).
+A #dfn[word] is an unsigned 32-bit integer. `u32le` encodes a word in four little-endian bytes. `u64le` encodes an unsigned 64-bit integer in eight little-endian bytes. Strings use UTF-8. ∥ concatenates bytes. `tag(s)` appends a zero byte to the ASCII string s. `frame(b)` is `u64le(byteLength(b)) ∥ b`.
 
-A #dfn[claim] contains the image ID, the exit status and the SHA-256 digest of the journal. A #dfn[receipt] contains an inner receipt (a proof with the claim or its digest), the journal and unprotected metadata. The #dfn[public inputs] are the values checked against a proof. For receipts they are the verifier-supplied image ID and the journal. The receipt verifies when the proof establishes that this image exited normally with code 0 and published those bytes. Development mode substitutes a placeholder inner receipt.
+A #dfn[guest program] (guest) runs on the RISC Zero 3.0.6 zkVM processor. Its #dfn[guest program file] contains the compiled, loadable bytes. The artifact digest locates the approved file. The zkVM derives an eight-word #dfn[image ID] from it. The guest reads a word sequence (the #dfn[guest input]) and publishes bytes (the #dfn[journal]). Both parties compute the #dfn[expected journal] J (#rref("ZKVM-23")).
+
+A #dfn[claim] contains the image ID, exit status and SHA-256 digest of the journal. A #dfn[receipt] contains an inner receipt (a proof with the claim or its digest), the journal and unprotected metadata. Its public inputs are the verifier-supplied image ID and journal. Verification establishes that this image exited normally with code 0 and published those bytes. Development mode substitutes a placeholder inner receipt.
 
 A #dfn[succinct receipt] contains one execution proof obtained by recursively verifying proofs of parts. The control identifier names the final combining program. A #dfn[Groth16 receipt] proves succinct verification #cite("GROTH16") using pairings (maps from two groups to a third preserving scalar multiplication in either argument). Setup generates public parameters with temporary secrets. The receipt verifier holds parameters, accepted combining program identifiers and, for Groth16, the setup verification key. #dfn[Soundness] means accepted statements are true up to a stated error probability.
 
-A #dfn[credential suite] is a row of Table~4. A #dfn[backend] is a row of Table~6. The #dfn[in-proof hash] H is the hash the method selects for its own digests. Its 32-byte output on a byte string is an #dfn[in-proof digest]. The entry suite, entry backend and entry H are the effective `parameters` values including defaults. Together they form the #dfn[configuration]. An #dfn[approved guest] is a guest program file accepted as implementing #rref("ZKVM-24"), with its artifact digest, image ID and sole H.
+Each row of Table~4 defines a #dfn[credential suite]. Each row of Table~6 defines a #dfn[backend]. H denotes the entry’s effective in-proof hash. Its 32-byte output is an #dfn[in-proof digest]. The #dfn[configuration] comprises the entry suite, entry backend and entry H after applying `parameters` defaults. An #dfn[approved guest] is a guest program file accepted as implementing #rref("ZKVM-24"), with its artifact digest, image ID and sole H.
 
-To obtain the RDF dataset called the #dfn[proof configuration], remove the proof value from the issuer proof, include the credential's `@context` and convert to RDF under the suite. The #dfn[configuration hash] c is SHA-256 of its canonical N-Quads #cite("FIPS180-4"). The #dfn[document hash] d determines credential order. The #dfn[identity value] e detects repeats. Both are 32 bytes long. A credential record holds the graph, proof configuration and proof bytes. The #dfn[authorization table] is the set of rows the guest accepts for one presentation. Each row gives an issuer IRI, verification method IRI and public key. The #dfn[row of a credential] matches the verification method in its proof configuration.
+The #dfn[proof configuration] is the RDF dataset the suite derives from the issuer proof without its proof value and with the credential’s `@context`. The #dfn[configuration hash] c is SHA-256 of its canonical N-Quads #cite("FIPS180-4"). The 32-byte #dfn[document hash] d determines credential order. The 32-byte #dfn[identity value] e detects repeats. A credential record holds the graph, proof configuration and proof bytes. The #dfn[authorization table] is the set of issuer rows accepted for one presentation. Each row gives an issuer IRI, verification method IRI and public key. The #dfn[row of a credential] matches the verification method in its proof configuration.
 
-#dfn[Capacities] are guest maxima fixed across requests (Table~9). The #dfn[evaluation limits] are the eight request bounds in Table~8, grouped into dataset, result and work limits. A #dfn[limit failure] reports an exceeded Table~8 bound. The #dfn[dataset text] supplies the triples for evaluation (@sec-zkvm-dataset). The #dfn[guest request] is the request record read by the guest. It includes a 32-byte nonce derived from the request digest. #rref("ZKVM-15") and #rref("ZKVM-16") define the policy and guest request digests.
+#dfn[Capacities] are guest maxima fixed across requests (Table~9). The #dfn[evaluation limits] are the eight request bounds in Table~8, grouped into dataset, result and work limits. A #dfn[limit failure] reports an exceeded Table~8 bound. The #dfn[dataset text] supplies the triples for evaluation (@sec-zkvm-dataset). The #dfn[guest request] is the request record G reads (Table~10). It includes a 32-byte nonce derived from the request digest. #rref("ZKVM-15") and #rref("ZKVM-16") define the policy and guest request digests.
 
-The #dfn[result member] encodes the journal answer. A SELECT tuple represents one solution with one optional string per variable. A #dfn[cell] is the string for a bound variable. The #dfn[result table] is an RDF graph that records which bindings share a blank node. For a fixed request and entry, canonical bytes (@sec-zkvm-statement) have #dfn[normal form] exactly when the #dfn[round trip] (EncodeResult, then DecodeResult) succeeds and returns identical bytes.
+The #dfn[result member] encodes the journal answer. A SELECT tuple represents one solution with one optional string per variable. A #dfn[cell] is the string for a bound variable. The #dfn[result table] is an RDF graph recording which bindings share a blank node. For a fixed request and entry, canonical bytes (@sec-zkvm-statement) have #dfn[normal form] exactly when the #dfn[round trip] (EncodeResult, then DecodeResult) succeeds and returns identical bytes.
 
 == Conformance <sec-zkvm-conformance>
 
@@ -129,71 +111,73 @@ A product conforms in a class if it meets every requirement Table~15 assigns to 
   [E],[E is a proof method entry in the request.],
   [MP],[MP comprises the method proof bytes for which Verify returns `ok` given the request, entry and statement.],
   [G],[G is a guest program file.],
-  [P and V],[Both components implement Supports, EstablishKey, ResultKind, EncodeResult and DecodeResult.],
-  [P (prover)],[P also implements Order, GraphName, Commit, Evaluate and Prove.],
-  [V (verifier component)],[V also implements DecodeTrustList and Verify.],
+  [P (prover)],[P implements Order, GraphName, Commit, Evaluate and Prove.],
+  [V (verifier component)],[V implements DecodeTrustList and Verify.],
+  [P and V],[Both also implement Supports, EstablishKey, ResultKind, EncodeResult and DecodeResult.],
 )
 
 #rid("ZKVM-1") For each Prove input, P MUST produce a conforming MP for that request, entry and statement or the specified refusal or failure.
 
-#rid("ZKVM-2") For every input to each operation of its class, a product MUST return an output that the algorithm allows for that input.
+#rid("ZKVM-2") For each input to an operation of its class, a product MUST return an output the algorithm permits for that input.
 
 A #dfn[combination] comprises a configuration, an issuer policy form, a signature mode the suite permits for that form (Table~4) and a query form.
 
 #rid("ZKVM-3") P and V MUST each implement at least one combination with listed keys and hidden signatures. Supports MUST fail unless the product implements a combination matching the entry configuration, the request’s policy and query forms and a listed mode.
 
-Products demonstrate conformance on the vectors of @sec-zkvm-vectors. Each names an operation, combination and approval data (#rref("ZKVM-26"), #rref("ZKVM-35")). Guest vectors test G. Main specification vectors test the method operations called. Products match the stated outputs for operations of their class with combinations and approvals they implement, subject to the positive Prove rule below. Refusals and failures match exactly.
+Each conformance vector names an operation, a combination and approval data (#rref("ZKVM-26"), #rref("ZKVM-35")). Guest vectors test G. Main specification vectors test the method operations they call. For supported combinations and approvals, products match the stated outputs for their class, subject to the Prove rule below. Refusals and failures match exactly.
 
-For each listed mode whose combination the product lacks, vectors test for a ResultKind error. If all other checks pass, Supports returns `ok` if any listed mode passes #rref("ZKVM-3") and fails at step 3 otherwise.
+ResultKind fails for each unsupported listed mode. If other checks pass, Supports succeeds when any listed mode passes #rref("ZKVM-3") and fails at step 3 otherwise.
 
-For a positive Prove vector, P reproduces all intermediate values including the expected journal. The generated bytes pass Verify with the vector inputs and approvals across implementations of that combination. The recorded receipt and `proofValue` illustrate Prove and are fixed Verify inputs.
+For positive Prove vectors, P reproduces all intermediate values including the expected journal. Verify accepts the generated proof across implementations of that combination with the vector inputs and approvals. The recorded receipt and `proofValue` illustrate Prove and are fixed Verify inputs.
 
 = Data Model <sec-zkvm-data>
 
 == Declaration <sec-zkvm-declaration>
 
-*Table 1. Method declaration*
+*Table 1. Method declaration (#mreq("VCQ-MTH-5"))*
+
+Brackets give the main specification’s item numbers. A dash marks a supplementary row.
 
 #table(columns:(auto,1fr,3fr),
   table.header([Row],[Item],[Value]),
-  [#decl("1")],[IRI],[`urn:sparq:vcq:method:risc0-authenticated-rdf:v5`],
-  [#decl("2")],[Proof],[The backend selects the receipt kind.],
-  [#decl("3")],[Verifiers],[The holder produces MP alone. Anyone with the request, statement and MP can verify.],
-  [#decl("4")],[Queries],[SPARQL 1.2 SELECT, ASK and CONSTRUCT, default graph, simple entailment (#rref("ZKVM-4"), #rref("ZKVM-7"), Table~2)],
-  [#decl("5")],[Result kind],[Exact answer (#rref("ZKVM-5"))],
-  [#decl("6")],[Trust],[@sec-zkvm-trust and, by configuration, @sec-zkvm-pq],
-  [#decl("7")],[Beyond statement],[@sec-zkvm-learns],
-  [#decl("8a")],[Compatibility],[The guest reads RDF quads (Table~3). The holder service runs all of Obtain Credential Graph (#mreq("VCQ-ISS-1")). Both Verify Proof RDF conversion and Convert Payload use the #msec("sec-issuance-model") loader. Allow only the two protocol contexts with #mreq("VCQ-DOC-3") digests including `https://www.w3.org/ns/credentials/v2` per #msec("sec-vocab-defs"). On the first attempt to load another context via a credential or node `@context`, a scoped context, `@import` or otherwise, Obtain Credential Graph raises `CREDENTIAL_NOT_ADMITTED_ERROR`.],
-  [#decl("8b")],[Dataset],[Whole credentials in ascending d order with distinct e and d (#rref("ZKVM-19")), named `g0`, `g1`, … (#rref("ZKVM-20"))],
-  [#decl("8c")],[Issuer policy and modes],[Tables 4–5],
-  [#decl("8d")],[Credential checks, trust lists and status],[Supports steps 1 and 4 reject these requests.],
-  [#decl("8e")],[Limits and capacities],[Table~8 gives evaluation limits. Table~9 fixes additional request limits for this version.],
-  [#decl("9")],[Entry],[`verificationKey` encodes the image ID (#rref("ZKVM-10")). Table~7 defines `parameters`.],
-  [#decl("10")],[Permitted choices],[Use the G12 round trip (@sec-zkvm-relation) of the form preserving the guest’s order on ties (#rref("ZKVM-6"), #rref("ZKVM-32")).],
-  [#decl("11")],[Public inputs and binding],[Image ID and journal (Tables 10, 12)],
-  [#decl("12")],[Commitment],[@sec-zkvm-commit],
-  [#decl("13")],[`proofValue`],[At most 16777216 bytes of #rref("ZKVM-13") JSON encoded per #mreq("VCQ-DOC-8"), at most 22369623 characters],
-  [#decl("14")],[Issuance link],[@sec-zkvm-dataset],
-  [#decl("15")],[Possession],[A recipient can forward the presentation. Acceptance establishes that a witness exists. In hidden mode it implies access to issuer signatures subject to B1 error (@sec-zkvm-backends). It does not establish possession after the request (@sec-zkvm-binding).],
-  [#decl("16")],[Entry points],[Evaluate, Prove, Verify (Table~14)],
-  [#decl("17")],[Soundness, completeness],[@sec-zkvm-soundness],
-  [#decl("18")],[Before costly work],[Tables 8–9, row 13 and @sec-zkvm-limits],
-  [],[Test vectors],[@sec-zkvm-vectors],
+  [#decl("1")],[IRI \[1\]],[`urn:sparq:vcq:method:risc0-authenticated-rdf:v5`],
+  [#decl("2")],[Proof \[1\]],[The backend selects the receipt kind.],
+  [#decl("3")],[Verifiers \[2\]],[The holder produces MP alone. Anyone with the request, statement and MP can verify.],
+  [#decl("4")],[Queries \[3\]],[SPARQL 1.2 SELECT, ASK and CONSTRUCT, default graph, simple entailment (@sec-zkvm-queries)],
+  [#decl("5")],[Result kind \[4\]],[Exact answer (#rref("ZKVM-5"))],
+  [#decl("6")],[Trust \[5\]],[@sec-zkvm-trust and @sec-zkvm-pq],
+  [#decl("7")],[Beyond the statement \[6\]],[@sec-zkvm-learns and @sec-zkvm-link],
+  [#decl("8a")],[Compatibility \[7\]],[The guest reads RDF quads (Table~3). The holder service runs all of Obtain Credential Graph (#mreq("VCQ-ISS-1")). Verify Proof and Convert Payload both use the #msec("sec-issuance-model") loader for RDF conversion. It allows only the two protocol contexts with #mreq("VCQ-DOC-3") digests, including `https://www.w3.org/ns/credentials/v2` (#msec("sec-vocab-defs")). Obtain Credential Graph raises `CREDENTIAL_NOT_ADMITTED_ERROR` on the first attempt to load another context, including through a credential’s or node’s `@context`, a scoped context or `@import`.],
+  [#decl("8b")],[Dataset \[8\]],[Whole credentials in ascending d order with distinct e and d (#rref("ZKVM-19"), #rref("ZKVM-20"))],
+  [#decl("8c")],[Issuer policy and modes \[7\]],[Tables 4–5],
+  [#decl("8d")],[Checks and trust lists \[9\]],[Supports step 1 rejects every credential check, including status. Step 4 rejects trust-list references.],
+  [#decl("8e")],[Limits and capacities \[10\]],[Table~8 gives evaluation limits. Table~9 fixes additional request limits for this version.],
+  [#decl("9")],[Entry \[10\]],[`verificationKey` encodes the image ID (#rref("ZKVM-10"), @sec-zkvm-key). Table~7 defines `parameters`.],
+  [#decl("10")],[Permitted choices \[11\]],[Use the G12 round trip on the form preserving the guest’s tie order (#rref("ZKVM-6"), #rref("ZKVM-32")).],
+  [#decl("11")],[Public inputs and binding \[12\]],[Image ID and journal (Tables 10, 12)],
+  [#decl("12")],[Commitment \[13\]],[@sec-zkvm-commit],
+  [#decl("13")],[`proofValue` \[14\]],[Encode up to 16777216 bytes of #rref("ZKVM-13") JSON in at most 22369623 characters per #mreq("VCQ-DOC-8").],
+  [#decl("14")],[Issuance link \[7\]],[@sec-zkvm-dataset],
+  [#decl("15")],[Possession \[15\]],[@sec-zkvm-binding],
+  [#decl("16")],[Entry points \[—\]],[Evaluate, Prove, Verify (Table~14)],
+  [#decl("17")],[Soundness, completeness and binding \[16\]],[@sec-zkvm-soundness and @sec-zkvm-binding],
+  [#decl("18")],[Before expensive work \[17\]],[Tables 8–9, row 13 and @sec-zkvm-limits],
+  [],[Test vectors \[—\]],[@sec-zkvm-vectors],
 )
 
 == Supported queries and results <sec-zkvm-queries>
 
 #rid("ZKVM-4") P and V MUST admit only SPARQL 1.2 SELECT, ASK or CONSTRUCT #cite("SPARQL12-QUERY") over the method dataset within 8192 UTF-8 bytes. They MUST reject dataset clauses, constructs outside Table~2 (including `GRAPH`) and algebra exceeding 1024 nodes.
 
-Test bytes, dataset clauses, `GRAPH`, templates and paths as written. Apply all other #rref("ZKVM-4") and Table~2 tests to one unoptimized translation tree (#cite("SPARQL12-QUERY") § 18.3). Replace each `ContextSolution` with an empty basic graph pattern (BGP) Z, then simplify `Join(Z,A)` and `Join(A,Z)` to A (#msec("sec-answers"), Definition 5). ToList and ToMultiSet contribute no node, visit or level. They inherit their operand’s certainly bound variables and static emptiness (defined below).
+Test bytes, dataset clauses, `GRAPH`, templates and paths as written. For all other tests, form one unoptimized translation tree (#cite("SPARQL12-QUERY") § 18.3). Normalize it per Definition 5 (#msec("sec-answers")). ToList and ToMultiSet contribute no node, visit or level. They inherit their operand’s certainly bound variables and static emptiness (defined below).
 
-Traverse the tree once from the root. Toward the 1024-node limit, count one node for each pattern operator (one per BGP regardless of size), expression and subexpression (including constants, variables, aggregate operands and order conditions), path and subpath (including IRIs and negated sets). Add one per `EXISTS` or `NOT EXISTS`. Count grouping with aggregates once and combined limit and offset once. Omit aggregates themselves, templates and `VALUES` rows.
+Traverse the tree once from the root. Toward the 1024-node limit, count one node for each pattern operator (one per basic graph pattern regardless of size), expression and subexpression (including constants, variables, aggregate operands and order conditions), path and subpath (including IRIs and negated sets). Add one per `EXISTS` or `NOT EXISTS`. Count grouping with aggregates once and combined limit and offset once. Omit aggregates themselves, templates and `VALUES` rows.
 
-Compute the #dfn[certainly bound variables] below, replacing the set with ∅ at each #dfn[statically empty] pattern. A pattern is statically empty (“empty” in the table) exactly when the condition in the last column holds.
+Compute the #dfn[certainly bound variables] by pattern. Replace the set with ∅ for a #dfn[statically empty] pattern. A pattern is statically empty (“empty”) exactly when the last column’s condition holds.
 
 #table(columns:(1.1fr,1fr,1fr),
   table.header([Pattern],[Certainly bound variables],[Static emptiness]),
-  [BGP or path],[Its variables],[Never],
+  [Basic graph pattern or path],[Its variables],[Never],
   [`VALUES`],[Variables bound in every row],[Zero rows],
   [Join],[Union],[Either operand empty],
   [`UNION`],[Intersection],[Both operands empty],
@@ -209,33 +193,31 @@ Compute the #dfn[certainly bound variables] below, replacing the set with ∅ at
 
 #table(columns:(auto,1fr),
   [Template],[CONSTRUCT with ≤64 triple patterns],
-  [Patterns],[BGP (≤64 triple patterns each), group, join, `OPTIONAL` including filter, `UNION`, `MINUS`, `FILTER`, `BIND`, `VALUES` (≤64 variables, ≤4096 rows), subqueries],
+  [Patterns],[Basic graph patterns (BGPs, ≤64 triple patterns each), group, join, `OPTIONAL` including filter, `UNION`, `MINUS`, `FILTER`, `BIND`, `VALUES` (≤64 variables, ≤4096 rows), subqueries],
   [Paths],[IRI, negated property set, inverse, alternative, sequence, `*`, `+`, `?`. Each match of each sequence member or repetition operand (including `?`) takes at least one step.],
   [Expressions],[Logical, comparison, arithmetic, `sameTerm`, `IN`, `NOT IN`, `IF`, `COALESCE`, `BOUND` and SPARQL 1.2 built-ins except `NOW`, `RAND`, `UUID`, `STRUUID`, `BNODE`, `TRIPLE`, `SUBJECT`, `PREDICATE`, `OBJECT`, `isTRIPLE`, `LANGDIR`, `hasLANG`, `hasLANGDIR`, `STRLANGDIR`],
   [Casts],[`xsd:integer`, `xsd:decimal`, `xsd:float`, `xsd:double`, `xsd:string`, `xsd:boolean`, `xsd:dateTime`],
   [`EXISTS`, `NOT EXISTS`],[Nesting is limited to one level. The body contains only BGPs, joins, `UNION`, `FILTER` and `MINUS`. Each inner `BOUND` names a variable outside scope at the existence test.],
-  [Grouping],[`GROUP BY` and built-in aggregates. Unless the grouped pattern is statically empty, each aggregate except `COUNT` takes as its operand a constant or a variable certainly bound by that pattern. For a grouping with such an aggregate, visit the grouped pattern. At each visited operator, visit exactly the operands used to derive its set. Allow ≤1024 operators, ≤128 levels below the pattern and ≤64 variables per set before emptiness replacement.],
+  [Grouping],[`GROUP BY` and built-in aggregates. Unless the grouped pattern is statically empty, each aggregate except `COUNT` takes as its operand a constant or a variable certainly bound by that pattern. For a grouping with any such aggregate, visit the grouped pattern. At each visited operator, visit exactly the operands used to derive its set. Allow ≤1024 operators, ≤128 levels below the pattern and ≤64 variables per set before emptiness replacement.],
   [Modifiers],[Projection (≤64 variables), `DISTINCT`, `REDUCED`, `ORDER BY`, `LIMIT`, `OFFSET`],
   [Terms],[IRIs, blank nodes and literals. Only literals without a base direction may carry language tags.],
 )
 
-#rid("ZKVM-36") P and G MUST use exactly the recognized datatypes and operator rules of #mreq("VCQ-ANS-7") (#msec("sec-answers")). Apply the most specific SPARQL 1.2 mapping first and `sameValue` only without a mapping.
-
-Use numeric equality for numeric pairs. `"NaN"^^xsd:double = "NaN"^^xsd:double` is false while `sameTerm` returns true. `IN` and `NOT IN` use `=` with its error rules. Joins (including `VALUES`), `DISTINCT`, grouping and `MINUS` use RDF term equality.
+#rid("ZKVM-36") P and G MUST use exactly the recognized datatypes and operator rules of #mreq("VCQ-ANS-7") (#msec("sec-answers")). `sameTerm` returns true for two `"NaN"^^xsd:double` operands.
 
 Integer and decimal division return exact `xsd:decimal` through 18 fractional digits, otherwise rounded half up to 18 #cite("XPATH-FUNCTIONS-31"). The #dfn[unscaled integer] of a decimal v is $v dot 10^s$ for the least nonnegative integer s that makes the product integral. For quotients use the rounded value. #rref("ZKVM-7") cases 3, 4 and 9 govern other finite overflow. XPath governs infinite operands.
 
 #rid("ZKVM-5") `ResultKind(request, entry, mode)` MUST return _exact answer_ if the product implements the entry configuration with the request’s policy form, query form and the supplied mode. Otherwise it MUST return an error. Check Result (#msec("sec-alg-result")) maps this error to `SIGNATURE_MODE_ERROR`.
 
-#rid("ZKVM-6") The answer MUST follow #msec("sec-answers") over the input dataset. Among #mreq("VCQ-ANS-4") choices, P MUST use the result of the entry’s approved guest on the input Evaluate forms from the request, entry, mode, ordered credentials C and salt. P MUST present the G12 canonical form (@sec-zkvm-relation). An ordered SELECT result MUST have a canonical row order (#msec("sec-canonical-result")).
+#rid("ZKVM-6") The answer MUST follow #msec("sec-answers") on the input dataset. Among #mreq("VCQ-ANS-4") choices (including `SAMPLE` and `LIMIT` without `ORDER BY`), P MUST use the result of the entry’s approved guest on the input Evaluate forms from the request, entry, mode, ordered credentials C and salt. P MUST present the G12 canonical form (@sec-zkvm-relation). Ordered SELECT results MUST follow a canonical row order (#msec("sec-canonical-result")).
 
 SELECT is ordered exactly when its algebra root reaches `ORDER BY` through nothing but at most one projection and any number of `DISTINCT`, `REDUCED`, `LIMIT`, `OFFSET` or `BIND` operators. Otherwise only solutions and multiplicities matter.
 
-The starting instant of an `xsd:date` is the `xsd:dateTime` at `00:00:00` on that local date, with zone `Z` when the date has none. Compare dates by those instants using `op:date-equal` and `op:date-less-than` #cite("XPATH-FUNCTIONS-31"). `ORDER BY` uses the main specification’s value order in each requested direction (exact numbers, date starting instants), then compares terms column by column per #msec("sec-canonical-result").
+An `xsd:date` starts at the `xsd:dateTime` for local midnight (`00:00:00`), with zone `Z` by default. `ORDER BY` follows the value and tie-breaking rules of #msec("sec-canonical-result").
 
-Operators comparing numbers use #cite("SPARQL12-QUERY") § 17.3 promotion and the XPath arithmetic of the promoted type. Comparison alone, including sorting, never triggers #rref("ZKVM-7") cases 3 and 4.
+Numeric comparisons use #cite("SPARQL12-QUERY") § 17.3 promotion and XPath arithmetic for the promoted type. For example, `9007199254740993 = 9007199254740992e0` is true after promotion to double, yet the latter sorts first in ascending order. Comparison alone, including sorting, never triggers #rref("ZKVM-7") cases 3 and 4.
 
-#rid("ZKVM-7") For an admitted query and otherwise valid inputs, G MUST end abnormally exactly when its fixed evaluation meets a procedure case below (#mreq("VCQ-ANS-4"), #mreq("VCQ-ANS-6")). P MUST refuse the whole result and Evaluate MUST raise `RESULT_NOT_PROVABLE_ERROR`. Evaluate tests case 2 on credentials at step 8 of Create Answer Presentation (Create, #msec("sec-alg-create"), #mreq("VCQ-STM-2")).
+#rid("ZKVM-7") For an admitted query and otherwise valid inputs, G MUST end abnormally exactly when its fixed evaluation meets a procedure case below (#mreq("VCQ-ANS-4"), #mreq("VCQ-ANS-6")). In that case P MUST refuse the whole result and Evaluate MUST raise `RESULT_NOT_PROVABLE_ERROR`. Evaluate tests case 2 on credentials at step 8 of Create Answer Presentation (Create, #msec("sec-alg-create"), #mreq("VCQ-STM-2")).
 
 + Let f be the canonical bytes preserving solution order on canonical row ties. If its round trip succeeds, let r be the returned bytes. Case 1 applies on a limit failure in the trip or in testing the result limits on either form (@sec-zkvm-statement).
 + `EXISTS` or `NOT EXISTS` occurs and any credential graph contains a blank node.
@@ -247,40 +229,55 @@ Operators comparing numbers use #cite("SPARQL12-QUERY") § 17.3 promotion and th
 + The CONSTRUCT result has no triples, which `resultGraph` cannot carry (Create step 8).
 + Arithmetic including aggregation on finite `xsd:float` or `xsd:double` operands overflows the result type (#cite("XPATH-FUNCTIONS-31") § 4.2).
 
-#rid("ZKVM-35") Only evaluation budgets in the approved guest’s publication (#rref("ZKVM-26")) determine case 7. The declaration MUST name each budget, the resource counted, the counting rule and the bound.
+#rid("ZKVM-35") P and G MUST decide case 7 using exactly the evaluation budgets declared in the approved guest’s publication (#rref("ZKVM-26")). The declaration MUST name each budget, the resource counted, the counting rule and the bound.
 
 == Credential suites, issuer policy and signature modes <sec-zkvm-suites>
 
-Table~3 follows #mreq("VCQ-MTH-8"), #msec("sec-profile-registry") and MRK. Each two-letter code in Tables 3–4 pairs a policy form (L for listed keys or O for open issuers) with a signature mode (H for hidden or R for revealed). Low, Protocol and Adapter are the three implementation entry points at `93c687c` (Table~14). Native tests run outside the zkVM. Executor tests run compiled guests through journal publication #cite("ZKSPARQL-IMPL"). On 16 December 2026 no published vector on main-specification documents covered any row. Dashes indicate none. The last column grants no support.
+Table~3 follows #mreq("VCQ-MTH-8"), #msec("sec-profile-registry") and MRK. Codes in Tables 3–4 combine policy (L for listed keys, O for open issuers) and mode (H for hidden, R for revealed). Low, Protocol and Adapter name the Table~14 entry points in sparq `93c687c`. Native tests run outside the zkVM. Executor tests run compiled guests through journal publication #cite("ZKSPARQL-IMPL"). The P-256 adapter test confirms that the zkVM and full-disclosure commitments match #cite("ZKSPARQL-DISCLOSURE") (#link("../zksparql-disclosure-methods/#sec-disc-vectors")[Test vectors]). No row had a published vector on 16 December 2026. Read policy and mode together, and entry point and sparq support together, line by line. Dashes mean none. Letters identify missing constructions.
 
 *Table 3. Compatibility and missing constructions*
 
-ECDSA means Elliptic Curve Digital Signature Algorithm #cite("VC-DI-ECDSA"). JCS means JSON Canonicalization Scheme and JWS means JSON Web Signature. COSE means CBOR Object Signing and Encryption, where CBOR means Concise Binary Object Representation.
-
 #[
 #set text(size:8pt)
-#table(columns:(2fr,1fr,1.35fr,1fr,2fr),inset:3pt,
-  table.header([Profile and identifier],[Specified],[Implemented],[Tests],[Missing construction]),
-  [`vcq:DataIntegrityRdfc` `eddsa-rdfc-2022`],[LH LR OR],[Low LH LR OR, Protocol and Adapter LH],[Native, executor],[—],
-  [`vcq:DataIntegrityRdfc` `ecdsa-rdfc-2019` P-256],[LH],[Low and Adapter LH],[Native, executor],[—],
-  [`vcq:DataIntegrityRdfc` `ecdsa-rdfc-2019` P-384],[—],[—],[—],[Distinct suite name and guest ECDSA P-384 SHA-384 verification],
-  [`vcq:DataIntegrityJcs` `eddsa-jcs-2022`],[—],[—],[—],[The issuer signs two hashes of the JCS JSON. The guest would parse the JSON and convert it to RDF with fixed contexts.],
-  [`vcq:DataIntegritySd` `ecdsa-sd-2023`],[—],[—],[—],[The derived proof authenticates a view. It requires a contained-result relation and guest verification.],
-  [`vcq:DataIntegritySd` `bbs-2023`],[—],[—],[—],[Same with derived BBS proof],
-  [`vcq:JoseCose` `EdDSA`],[—],[—],[—],[The guest would verify Ed25519 on the JWS signing input or COSE signature structure over JSON, parse the payload and convert to RDF with fixed contexts.],
-  [`vcq:JoseCose` `ES256`],[—],[—],[—],[Same with ECDSA P-256 SHA-256],
-  [`vcq:JoseCose` `ES384`],[—],[—],[—],[Same with ECDSA P-384 SHA-384],
-  [`vcq:MerkleRoot` `eddsa-sha256-merkle-2026`],[LH LR OR],[Low LH LR OR, Adapter LH],[Native],[—],
-  [`vcq:MerkleRoot` `eddsa-sha256-merkle-salted-2026`],[—],[—],[—],[Rebuild leaves with HMAC-SHA-256 salts derived from tree salt (MRK-16)],
-  [`vcq:MerkleRoot` `schnorr-poseidon2-merkle-2026`],[—],[—],[—],[Poseidon2 hashes, Schnorr over Baby Jubjub, #sig("SIG-1") #cite("ZK-SIGNATURE-ALGORITHMS")],
-  [`vcq:MerkleRoot` `lms-poseidon2-merkle-2026`],[—],[—],[—],[Poseidon2 hashes and verification of stateful signatures over Poseidon2 (#ssec("sec-sig-hbs"))],
-  [`vcq:MerkleRoot` `mldsa44-sha256-merkle-2026`],[—],[—],[—],[Original SHA-256 leaves and root, base key profile with #cite("XMLSCHEMA11-2") timezones, ML-DSA-44 verification. #enc("ENC-4") legacy reading can change leaves (#esec("sec-enc-vec-keys"), first contrasting date-time).],
-  [`vcq:MerkleRoot` `schnorr-poseidon2-merkle-pos-2026`],[—],[—],[—],[The guest would compute indexed Poseidon2 hashes, verify Schnorr over Baby Jubjub (#sig("SIG-1")), rebuild both roots from all credential quads and check MRK-53 (`sec-mrk-index`)],
-  [`vcq:Columns` `schnorr-poseidon2-columns-v2`],[—],[—],[—],[Column suite deriving projection and page roots from whole credential, recomputing #link("../zk-columnar-credentials/#req-col-16")[COL-16] message and verifying with #link("../zk-columnar-credentials/#req-col-17")[COL-17] challenge under #link("../zk-columnar-credentials/#req-col-24")[COL-24] #cite("ZK-COLUMNAR-CREDENTIALS")],
-  [`vcq:VcSdJwt` reserved],[—],[—],[—],[Main profile converting authenticated claims to credential graph],
-  [`vcq:SdJwtVc` reserved],[—],[—],[—],[Same claims conversion],
+#table(columns:(2.7fr,auto,auto,auto,auto,auto,1.2fr,auto,auto),inset:2pt,
+  table.header([Profile and identifier],[Specified],[Policy],[Mode],[Entry point],[In sparq],[Tests],[Vector],[Gap]),
+  [`vcq:DataIntegrityRdfc` `eddsa-rdfc-2022`],[Yes],[L \ O],[H, R \ R],[Low \ Protocol \ Adapter],[LH LR OR \ LH \ LH],[Native, executor],[—],[—],
+  [`vcq:DataIntegrityRdfc` `ecdsa-rdfc-2019` P-256],[Yes],[L],[H],[Low \ Adapter],[LH \ LH],[Native, executor, adapter (Commit)],[—],[—],
+  [`vcq:DataIntegrityRdfc` `ecdsa-rdfc-2019` P-384],[—],[—],[—],[—],[—],[—],[—],[A],
+  [`vcq:DataIntegrityJcs` `eddsa-jcs-2022`],[—],[—],[—],[—],[—],[—],[—],[B],
+  [`vcq:DataIntegritySd` `ecdsa-sd-2023`],[—],[—],[—],[—],[—],[—],[—],[C],
+  [`vcq:DataIntegritySd` `bbs-2023`],[—],[—],[—],[—],[—],[—],[—],[C],
+  [`vcq:JoseCose` `EdDSA`],[—],[—],[—],[—],[—],[—],[—],[D],
+  [`vcq:JoseCose` `ES256`],[—],[—],[—],[—],[—],[—],[—],[D],
+  [`vcq:JoseCose` `ES384`],[—],[—],[—],[—],[—],[—],[—],[D],
+  [`vcq:MerkleRoot` `eddsa-sha256-merkle-2026`],[Yes],[L \ O],[H, R \ R],[Low \ Adapter],[LH LR OR \ LH],[Native],[—],[—],
+  [`vcq:MerkleRoot` `eddsa-sha256-merkle-salted-2026`],[—],[—],[—],[—],[—],[—],[—],[E],
+  [`vcq:MerkleRoot` `schnorr-poseidon2-merkle-2026`],[—],[—],[—],[—],[—],[—],[—],[F],
+  [`vcq:MerkleRoot` `lms-poseidon2-merkle-2026`],[—],[—],[—],[—],[—],[—],[—],[G],
+  [`vcq:MerkleRoot` `mldsa44-sha256-merkle-2026`],[—],[—],[—],[—],[—],[—],[—],[H],
+  [`vcq:MerkleRoot` `schnorr-poseidon2-merkle-pos-2026`],[—],[—],[—],[—],[—],[—],[—],[I],
+  [`vcq:Columns` `schnorr-poseidon2-columns-v2`],[—],[—],[—],[—],[—],[—],[—],[J],
+  [`vcq:VcSdJwt` reserved],[—],[—],[—],[—],[—],[—],[—],[K],
+  [`vcq:SdJwtVc` reserved],[—],[—],[—],[—],[—],[—],[—],[K],
 )
 ]
+
+ECDSA means Elliptic Curve Digital Signature Algorithm #cite("VC-DI-ECDSA"). JCS means JSON Canonicalization Scheme and JWS means JSON Web Signature. COSE means CBOR Object Signing and Encryption, where CBOR means Concise Binary Object Representation.
+
+#table(columns:(auto,1fr),
+  table.header([Gap],[Missing construction]),
+  [A],[P-384 needs a distinct suite name and guest verification of ECDSA P-384 with SHA-384.],
+  [B],[The issuer signs two JCS hashes. The guest would parse the JSON and convert it to RDF with fixed contexts.],
+  [C],[Each derived proof authenticates a view. Both suites need a contained-result relation and guest verification of the derived proof.],
+  [D],[The guest would verify the JWS signing input or COSE signature structure over JSON, parse the payload and convert it to RDF with fixed contexts. `EdDSA` uses Ed25519. `ES256` and `ES384` use ECDSA with P-256 and SHA-256 or P-384 and SHA-384 respectively.],
+  [E],[The guest would rebuild leaves with HMAC-SHA-256 salts derived from the tree salt (#mrk("MRK-16")).],
+  [F],[The guest needs Poseidon2 hashing and Schnorr verification over Baby Jubjub (#sig("SIG-1"), #cite("ZK-SIGNATURE-ALGORITHMS")).],
+  [G],[The guest needs Poseidon2 hashing and verification of stateful signatures over Poseidon2 (#ssec("sec-sig-hbs")).],
+  [H],[The guest needs the original SHA-256 leaves and root, the base key profile with #cite("XMLSCHEMA11-2") timezones and ML-DSA-44 verification. The #enc("ENC-4") legacy reading can change leaves (#esec("sec-enc-vec-keys"), first contrasting date-time).],
+  [I],[The guest would compute indexed Poseidon2 hashes, verify Schnorr over Baby Jubjub (#sig("SIG-1")), rebuild both roots from all credential quads and check #mrk("MRK-53") (#mrksec("sec-mrk-index")).],
+  [J],[A column suite would derive projection and page roots from the whole credential, recompute the #link("../zk-columnar-credentials/#req-col-16")[COL-16] message and verify it with the #link("../zk-columnar-credentials/#req-col-17")[COL-17] challenge under #link("../zk-columnar-credentials/#req-col-24")[COL-24] #cite("ZK-COLUMNAR-CREDENTIALS").],
+  [K],[Both reservations need a main specification profile converting authenticated claims to a credential graph.],
+)
 
 === Credential suites <sec-zkvm-suite-registry>
 
@@ -288,7 +285,7 @@ Every credential in a presentation uses the suite selected by the entry (#rref("
 
 *Table 4. Registered suites (#rref("ZKVM-8"), #rref("ZKVM-19"), #rref("ZKVM-24"))*
 
-Use the Multikey bytes after the two-byte header (#msec("sec-key-conversion")). In hidden mode, G applies the signature rule in the row. In revealed mode, the service runs Check Revealed Signature Records (#msec("sec-alg-records")).
+Key bytes follow the two-byte Multikey header (#msec("sec-key-conversion")). In revealed mode, the service runs Check Revealed Signature Records (#msec("sec-alg-records")).
 
 #[
 #set text(size:8pt)
@@ -302,9 +299,9 @@ Use the Multikey bytes after the two-byte header (#msec("sec-key-conversion")). 
 
 *Suites 0 and 2.* Set d and e to SHA-256 of canonical graph N-Quads. The 64-byte `signedMessage` m is c ∥ d (#msec("sec-profile-rdfc") step 4, #cite("VC-DI-EDDSA") #cite("VC-DI-ECDSA")).
 
-*Suite 1.* Compute the root from ordered quad hashes (MRK-15, MRK-17). Both d and m equal the 32-byte MRK-18 signed message computed over the member name, tree salt, quad count, root and c. Set e to H(four-byte big-endian quad count ∥ root). G derives literal values from lexical form, datatype and any language tag (#enc("ENC-5")). Use comparison keys with the member profile's legacy timezone reading (#enc("ENC-4")) only to rebuild leaves. All literals supplied outside leaves, including constants and computed values, use the base key profile with #cite("XMLSCHEMA11-2") timezones. G4 applies #rref("ZKVM-9") to the proof configuration used for c (MRK-50, MRK-52) including MRK-29 and MRK-30.
+*Suite 1.* Compute the root from ordered quad hashes (#mrk("MRK-15"), #mrk("MRK-17")). Both d and m equal the 32-byte #mrk("MRK-18") signed message computed over the member name, tree salt, quad count, root and c. Set e to H(four-byte big-endian quad count ∥ root). G derives literal values from lexical form, datatype and any language tag (#enc("ENC-5")). Use comparison keys with the member profile's legacy timezone reading (#enc("ENC-4")) only to rebuild leaves. All literals supplied outside leaves, including constants and computed values, use the base key profile with #cite("XMLSCHEMA11-2") timezones. Suite 1 uses the checked configuration of #mrk("MRK-52"). G4 applies #rref("ZKVM-9"), including #mrk("MRK-29") and #mrk("MRK-30"), to the configuration hashed to c (#mrk("MRK-50") step 2).
 
-A revision registers a suite or backend with its interface in a new row of Table~4 or 6 respectively, retaining the method IRI. Changing registered rows, algorithms in @sec-zkvm-algorithms or #rref("ZKVM-24") requires a new method IRI (#mreq("VCQ-MTH-1")).
+A revision can add a suite or backend with its interface to Table~4 or 6 respectively under the existing method IRI. Changing a registered row, any encoding or algorithm of this specification or #rref("ZKVM-24") requires a new method IRI (#mreq("VCQ-MTH-1")).
 
 *Table 5. Authorization rows by issuer policy (#rref("ZKVM-8"), #rref("ZKVM-19"), #rref("ZKVM-22"), #rref("ZKVM-23"))*
 
@@ -332,12 +329,12 @@ Table~4 restricts the modes of each suite.
 
 == Backends <sec-zkvm-backends>
 
-A backend registration supplies the operations in #rref("ZKVM-31"), states how the backend meets B1, B3 and B4 and gives the Table~13 assurance for each property. It records B1 and B2 gaps in Table~13 and lists unproved dependencies in @sec-zkvm-assumptions.
+A backend registration supplies #rref("ZKVM-31") operations and explains how it meets B1, B3 and B4. It records assurance per property and B1 and B2 gaps in Table~13 and unproved dependencies in @sec-zkvm-assumptions.
 
 #table(columns:(auto,1fr),
-  [B1. Knowledge soundness],[For any successful producer, an extractor obtains an input that yields the claimed run on the named program. The backend bounds the probability of extraction failure (the knowledge error). For Groth16, extract a verified succinct receipt first, then apply B1 to it.],
-  [B2. Zero knowledge],[Given the journal, the other public inputs and the observations in @sec-zkvm-learns, a simulator can reproduce the verifier's view of the proof.],
-  [B3. Public input binding],[The verifier checks the proof against a claim digest covering the image ID, the exit status and the SHA-256 digest of the journal. Under collision resistance, an accepted receipt fixes the program and every byte of the journal.],
+  [B1. Knowledge soundness],[B1 requires KS (#msec("sec-premises")) with the guest input as witness and the backend’s knowledge error. For Groth16, extract a verified succinct receipt first, then apply B1 to it.],
+  [B2. Zero knowledge],[B2 requires ZK (#msec("sec-premises")) given the journal, the other public inputs and the observations in @sec-zkvm-learns.],
+  [B3. Public input binding],[The verifier checks the proof against the claim digest. Under collision resistance, an accepted receipt fixes the program and every journal byte.],
   [B4. Public verification],[By construction, anyone with the public parameters can verify the self-contained receipt in one check.],
 )
 
@@ -368,7 +365,7 @@ The suite fixes the document, proof configuration, RDFC signature input, Merkle 
 
 #note[#cite("ZKSPARQL-TEE") reuses this journal with SHA-256 pending separate selection and binding.]
 
-#rid("ZKVM-33") For each digest below that a product computes, it MUST hash the specified preimage with the effective entry H (P and V) or its sole H (G) (#mreq("VCQ-HASH-1"), #mreq("VCQ-HASH-2")). The guest request has no hash selector.
+#rid("ZKVM-33") For each digest below that a product computes, it MUST hash the specified preimage with entry H (P and V) or its sole H (G) (#mreq("VCQ-HASH-1"), #mreq("VCQ-HASH-2")). The guest request has no hash selector.
 
 #table(columns:(auto,1fr),
   [P, V],[Artifact digest in EstablishKey and open-issuer nonce],
@@ -376,9 +373,9 @@ The suite fixes the document, proof configuration, RDFC signature input, Merkle 
   [P, V, G],[Policy and guest request digests],
 )
 
-#rid("ZKVM-34") The effective in-proof hash MUST be `urn:sparq:vcq:hash:sha-256` #cite("FIPS180-4"). Supports and EstablishKey MUST fail for any other effective value. Every approved guest implements SHA-256. Using the main specification's `urn:sparq:vcq:hash:poseidon2-bn254` #cite("POSEIDON2") for these digests changes #rref("ZKVM-24") and Verify, requiring a new method IRI.
+#rid("ZKVM-34") The entry H MUST be `urn:sparq:vcq:hash:sha-256` #cite("FIPS180-4"). Supports and EstablishKey MUST fail for any other entry H. Every approved guest implements SHA-256. Using the main specification's `urn:sparq:vcq:hash:poseidon2-bn254` #cite("POSEIDON2") for these digests changes #rref("ZKVM-24") and Verify, requiring a new method IRI.
 
-The approved image and expected journal bind the effective H #cite("ZKSPARQL-SECURITY") (Configuration binding).
+The approved image and expected journal bind entry H #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-zkvm-binding")).
 
 == Proof method entry <sec-zkvm-entry>
 
@@ -414,7 +411,7 @@ The approved image and expected journal bind the effective H #cite("ZKSPARQL-SEC
   [`canonOutputBytes`],[For CONSTRUCT, count the canonical N-Quads bytes. For SELECT, add the bytes of the variable names, one byte per solution, all bound cell bytes and one byte per unbound variable per solution.],[1048576],
 )
 
-For the #dfn[limits text] (#rref("ZKVM-12"), #rref("ZKVM-15")), replace each bracketed name and its brackets in this exact single line with the effective decimal value.
+For the #dfn[limits text] (#rref("ZKVM-12"), #rref("ZKVM-15")), replace each placeholder, brackets included, with its effective decimal value on this single line.
 
 #[
 #show raw.where(block: true): it => context {
@@ -455,17 +452,15 @@ Only numbered maxima enter the policy digest. Count graph and proof configuratio
 
 #rid("ZKVM-13") MP MUST be at most 16777216 bytes of UTF-8 JSON #cite("RFC8259") with one outer object whose sole member is `receipt`. That value MUST be a receipt of the selected kind accepted by Serde `Receipt` 3.0.6 #cite("RISC0-ZKVM") when `serde_json` 1.0.151 #cite("SERDE-JSON") reads the entire proof with default options. These versions fix `inner`, `journal`, `metadata`, nested encodings, depth from the outer object and handling of unknown or repeated nested names. Verify MUST reject extra or repeated outer members and trailing bytes.
 
-For n bytes `proofValue` is `u` plus `ceil(4n/3)` characters (#mreq("VCQ-DOC-8")). JSON whitespace and metadata allow several proofs to verify for one statement, so nothing relies on proof uniqueness. VerifyReceipt uses the entry image and hashes the journal. Only the verifier parameter digest in metadata affects Verify. VerifyReceipt requires equality with the digest in the inner receipt.
+For n bytes, `proofValue` is `u` plus `ceil(4n/3)` characters (#mreq("VCQ-DOC-8")). JSON whitespace and metadata preclude assuming proof uniqueness. VerifyReceipt uses the entry image and hashes the journal. Only the verifier parameter digest in metadata affects Verify. VerifyReceipt checks it against the inner receipt’s digest.
 
-#rid("ZKVM-38") For Groth16, P MUST output the bytes `to_vec` #cite("SERDE-JSON") returns for a type with derived Serde support and a single field `receipt` of the pinned `Receipt` type. The field holds the receipt with its inner claim pruned to the digest. Each proof byte appears as a decimal number.
+#rid("ZKVM-38") For Groth16, P MUST serialize with `to_vec` #cite("SERDE-JSON") using a derived Serde type whose sole field `receipt` holds the pinned `Receipt` with its inner claim pruned to the digest. Each proof byte appears in decimal.
 
 == Method-specific encodings <sec-zkvm-encodings>
 
 === Word encoding <sec-zkvm-words>
 
-The word encoding and the hash inputs start from the same typed values.
-
-#rid("ZKVM-14") The #dfn[word encoding] MUST follow the type rules below. P, V and G MUST use it. For byte output, concatenate `u32le` of successive words.
+#rid("ZKVM-14") P, V and G MUST use the #dfn[word encoding] below. For byte output, concatenate `u32le` of successive words.
 
 #table(columns:(auto,1fr),
   [Integer 0…4294967295],[One word],
@@ -483,7 +478,7 @@ The word encoding and the hash inputs start from the same typed values.
 
 === Guest request and its digests <sec-zkvm-guest-request>
 
-In the guest request, encode the effective limits as ten words (#rref("ZKVM-14"), #rref("ZKVM-18"), #rref("ZKVM-24")) in the order `datasetBytes`, `datasetQuads`, `resultRows`, 16, `canonQuads`, `canonInputBytes`, `canonOutputBytes`, `canonHashCalls`, `canonPermutationSteps`, 0 (`OutgoingBlankNodeClosure`).
+Encode the guest request’s effective limits as ten words (#rref("ZKVM-14"), #rref("ZKVM-18"), #rref("ZKVM-24")) in the order `datasetBytes`, `datasetQuads`, `resultRows`, 16, `canonQuads`, `canonInputBytes`, `canonOutputBytes`, `canonHashCalls`, `canonPermutationSteps`, 0 (`OutgoingBlankNodeClosure`).
 
 Table~4 numbers select these policy strings (#rref("ZKVM-15")).
 
@@ -598,7 +593,7 @@ If `EstablishKey(request, entry)` fails, Admit Proof Method Entry raises `VERIFI
 
 == Order <sec-zkvm-order>
 
-At Build step 1 the holder service retains each graph and issuer record from Obtain Credential Graph, the proof configuration from the suite’s Verify Proof and the Merkle tree salt, if applicable, from MRK-44 step 5. It passes them to Order and includes them in the witness for Evaluate and Prove. Build step 2 calls `Order(request, entry, mode, credentials)` with the chosen mode. Failure raises `CREDENTIAL_NOT_ADMITTED_ERROR`.
+At Build step 1 the holder service retains each graph and issuer record from Obtain Credential Graph, the proof configuration from the suite’s Verify Proof and the Merkle tree salt, if applicable, from #mrk("MRK-44") step 5. It passes them to Order and includes them in the witness for Evaluate and Prove. Build step 2 calls `Order(request, entry, mode, credentials)` with the chosen mode. Failure raises `CREDENTIAL_NOT_ADMITTED_ERROR`.
 
 #rid("ZKVM-19") Order MUST perform these steps sequentially, returning sequence C or failure.
 
@@ -612,17 +607,19 @@ At Build step 1 the holder service retains each graph and issuer record from Obt
 
 Build step 3 enforces the applicable limits of Tables 8 and 9.
 
-The identity check rejects repeated credentials even across different tree salts (#mreq("VCQ-DAT-5"), #cite("ZKSPARQL-SECURITY"), Credential identity and issuance).
+The identity check rejects repeated credentials even across different tree salts (#mreq("VCQ-DAT-5"), #cite("ZKSPARQL-SECURITY"), #analysis("sec-sec-zkvm")).
 
 == GraphName, the dataset text and the issuance link <sec-zkvm-dataset>
 
 #rid("ZKVM-20") `GraphName(request, entry, i)` MUST return a blank node labelled `g` plus decimal i, starting at `g0`.
 
+Definition 1 (#msec("sec-input")) requires these names. G never reads them because #rref("ZKVM-4") rejects `GRAPH`.
+
 #rid("ZKVM-30") Build step 3 MUST prefix each blank node label in credential graph i with `k`, decimal i and `_`. Use canonical labels for RDFC suites and leaf labels for the Merkle suite.
 
-For the dataset text, process credentials in C order and their quads in #rref("ZKVM-18") order, one line per quad. For each quad, write the subject, predicate and object in canonical N-Triples #cite("RDF12-N-TRIPLES") separated by single spaces. Append a space, a full stop and LF. Apply #rref("ZKVM-30"). Exclude `UCHAR` in IRIs. Write language tags in lowercase (Convert Payload step 4). A quad shared by several credentials gives one line per occurrence. G queries the set of triples as the default graph (#msec("sec-input")). The method builds neither named graphs nor the issuer graph `vcq:verifiedIssuers` (#mreq("VCQ-DAT-1")).
+For the dataset text, visit credentials in C order and quads in #rref("ZKVM-18") order. Write one line per occurrence, including shared quads. Use canonical N-Triples #cite("RDF12-N-TRIPLES") with #rref("ZKVM-30") labels, lowercase language tags (Convert Payload step 4) and no IRI `UCHAR`. Separate subject, predicate and object with single spaces. Append a space, a full stop and LF. G queries the resulting triple set as the default graph. G omits named graphs and the issuer graph `vcq:verifiedIssuers` (#mreq("VCQ-DAT-1")).
 
-G5, G6 and G11 use the same complete set of credential quads for the signed message and the query (#mreq("VCQ-ISS-4"), #msec("sec-conversion")). #rref("ZKVM-21") covers Convert Payload steps 4–6. For the profile steps and Convert Payload steps 1–3 on JSON outside G, the holder service follows Table~1 row 8a and V relies on the issuer premise (@sec-zkvm-trust).
+G5, G6 and G11 use the same complete set of credential quads for the signed message and the query (#mreq("VCQ-ISS-4"), #msec("sec-conversion")). #rref("ZKVM-21") covers Convert Payload steps 4–6. For the profile steps and Convert Payload steps 1–3 on JSON outside G, the holder service follows Table~1 row 8a and the verifier relies on the issuer premise (@sec-zkvm-trust).
 
 #rid("ZKVM-21") Order and Prove MUST fail for a credential in any of the following cases.
 
@@ -630,7 +627,7 @@ G5, G6 and G11 use the same complete set of credential quads for the signed mess
 - The graph uses the predicate `sec:proof`, `sec:proofValue` or `vcq:verifiedIssuer`.
 - The number of nodes of type `cred:VerifiableCredential` in the graph differs from one.
 - That node has zero or multiple `cred:issuer` values, its issuer differs from the row issuer IRI, or it has no `cred:credentialSubject` value.
-- In suite 1, a literal in the graph or proof configuration has a lexical form containing a code point forbidden by MRK-62 after decoding N-Quads escapes.
+- In suite 1, a literal in the graph or proof configuration has a lexical form containing a code point forbidden by #mrk("MRK-62") after decoding N-Quads escapes.
 
 == Commit <sec-zkvm-commit>
 
@@ -638,19 +635,19 @@ G5, G6 and G11 use the same complete set of credential quads for the signed mess
 
 #rid("ZKVM-28") For holder-chosen credentials, P MUST draw 32 fresh uniform bytes per presentation from a source suitable for generating keys and MUST redraw all-zero values. For an agreed commitment, P MUST use its salt. Commit MUST fail on an all-zero salt.
 
-#rid("ZKVM-22") Commit MUST return H of the following concatenation. Build the Table~5 rows from the policy and issuer records. Compute the policy digest under #rref("ZKVM-15") using those rows, the selected mode, the entry suite and the entry limits.
+#rid("ZKVM-22") Build the Table~5 rows from the policy and issuer records. Compute the #rref("ZKVM-15") policy digest with those rows, the selected mode, entry suite and entry limits. Commit MUST return H of these bytes concatenated in order.
 
 + For all suites, start with `tag(sparq:proved-evaluator:authenticated-rdf:eddsa-rdfc-2022:scoped-union:v5)`.
 + Append the policy digest, the salt and `u32le(count(C))`.
 + Append d ∥ c for each credential in C order.
 
-The #dfn[committed data] (#mreq("VCQ-STM-3")) comprise whole graphs as d inputs and proof configurations as c inputs in C order. They fix the signed message, issuer IRI via `cred:issuer` and verification method via the proof configuration. The policy digest covers the key. The commitment excludes signatures and source JSON. Of the request values, Commit reads only the resolved policy and entry parameters. An agreed input reuses the same mode, suite, limits, rows and H (#mreq("VCQ-REQ-20")).
+The #dfn[committed data] (#mreq("VCQ-STM-3")) are whole graphs (inputs to d) and proof configurations (inputs to c) in C order. They fix m, the issuer via `cred:issuer` and the method via the proof configuration. The policy digest covers the key. Commit excludes signatures and source JSON. It reads only the resolved policy and entry parameters from the request. Agreement fixes the mode, suite, limits, rows and entry H (#mreq("VCQ-REQ-20")).
 
-Commit matches full disclosure #cite("ZKSPARQL-DISCLOSURE") given identical salt, canonical documents and proof configurations, the same cryptosuite, hidden mode, the same effective H, maximal evaluation limits (`EVALUATION`) and the same key table. Tables agree if every trust requirement listing a suite-type key names `vcq:DataIntegrityRdfc`.
+Commit equals full-disclosure Commit under the six conditions in #cite("ZKSPARQL-DISCLOSURE") (#link("../zksparql-disclosure-methods/#sec-disc-commit")[FD Commit]).
 
 == EncodeResult, DecodeResult and the expected journal <sec-zkvm-statement>
 
-For statement x (#msec("sec-statement")), `x.result` holds `CanonicalResult` bytes (#msec("sec-canonical-result")), canonical JSON for SELECT or ASK and canonical default-graph N-Quads for CONSTRUCT. Result alternative 0 holds a string list `vars`, an order word and a list of tuples. Each tuple is a list of optional strings. Alternative 1 holds a boolean and alternative 2 holds a string.
+In statement x (#msec("sec-statement")), `x.result` holds `CanonicalResult` bytes (#msec("sec-canonical-result")). Result alternative 0 holds a string list `vars`, an order word and a list of SELECT tuples. Alternative 1 holds a boolean and alternative 2 a string.
 
 *EncodeResult(request, entry, r)* returns #rref("ZKVM-14") result member bytes. Fail if the canonical bytes are unreadable for the query form.
 
@@ -675,17 +672,17 @@ For statement x (#msec("sec-statement")), `x.result` holds `CanonicalResult` byt
 + Read each tuple as one solution. Leave absent positions unbound. Parse cells as terms. Identical `_:` labels denote the same blank node. Require exact canonical N-Triples spelling without IRI `UCHAR`.
 + For ordered SELECT, require Check Result's canonical row order if all order conditions are variables in `vars`. For other ordered results retain tuple order (G11–G12).
 + For unordered SELECT, sort solutions into the main specification's canonical row order, preserving tuple order on ties.
-+ Label blank nodes `b0`, `b1`, … by first occurrence in solution order, then in `vars` order. Return CanonicalResult for SELECT.
++ Return CanonicalResult for SELECT.
 
-*Test result limits(request, entry, r)* reports a limit failure if any applicable result limit is exceeded. For SELECT, test `resultRows` on the solutions in the order of r, `canonQuads` and `canonInputBytes` on the result table, and `canonOutputBytes` on names, solutions, cells and unbound positions per Table~8. For CONSTRUCT, test `canonQuads`, `canonInputBytes` and `canonOutputBytes` on the graph, its lines and the bytes of r, respectively.
+*Test result limits(request, entry, r)* reports a limit failure for any exceeded Table~8 result bound. For SELECT, count solutions in r order, result table triples and bytes, and output bytes. For CONSTRUCT, count graph triples, line bytes and the bytes of r.
 
 G applies all eight Table~8 limits. V applies the work limits only at EncodeResult step 4 and DecodeResult step 2.
 
-The normal-form and result-limit tests propagate encoding and decoding failures. All failures in #rref("ZKVM-23") propagate to the caller. Preserve limit failures as such. Evaluate step 6 and Prove step 3 translate these failures to `PROOF_CREATION_ERROR`. At Verify step 4 they cause failure and the service raises `METHOD_PROOF_ERROR` (#mreq("VCQ-MTH-10")).
+Normal-form and result-limit tests propagate encoding and decoding failures. #rref("ZKVM-23") propagates all failures. Preserve limit failures as such. Evaluate step 6 and Prove step 3 translate failures to `PROOF_CREATION_ERROR`. Failure at Verify step 4 raises `METHOD_PROOF_ERROR` at the service (#mreq("VCQ-MTH-10")).
 
 #rid("ZKVM-32") On success Evaluate MUST return the normal form r from G12. Verify MUST fail for any result outside normal form.
 
-For a fixed request and entry, EncodeResult is injective on accepted results (distinct encodings) and successful round trips are idempotent (a second trip succeeds with the same output) (assumed, SA1, #mreq("VCQ-MTH-10"), #cite("ZKSPARQL-SECURITY"), Result encoding).
+For a fixed request and entry, EncodeResult is injective on accepted results and successful round trips are idempotent (assumed, SA1, #mreq("VCQ-MTH-10"), #cite("ZKSPARQL-SECURITY"), #analysis("sec-sec-guest")).
 
 The nonce equals h for listed keys and H(`tag(sparq:proved-evaluator:authenticated-rdf:open:v5)` ∥ h) for open issuers.
 
@@ -713,13 +710,13 @@ The field checks follow #mreq("VCQ-STM-4") and #mreq("VCQ-STM-6").
 #table(columns:(auto,1fr),
   table.header([Field],[Bound by]),
   [`request`],[The service compares `requestDigest` with h. Verify step 3 checks the digest. The guest request digest covers the nonce and query.],
-  [`entry`],[The service takes the entry from the stored request (#mreq("VCQ-STM-5")). Verify step 3 checks equality with the selected entry. The image ID fixes the program and H. The backend determines the receipt check and the policy digest covers the suite and limits.],
-  [`policy`],[Verify step 3 checks the resolved policy. For listed keys, the policy digest covers the rows and h covers the rest. For open issuers, the policy is the constant `open` and the rows come from the revealed records. The nonce identifies the policy form.],
+  [`entry`],[Verify step 3 compares the entry with the service’s selection from the stored request (#mreq("VCQ-STM-5")). The image ID fixes the program and H. The backend selects the receipt check. The policy digest covers the suite and limits.],
+  [`policy`],[Verify step 3 checks the resolved policy. The nonce identifies its form. The policy digest covers listed rows and h covers the rest. For open issuers, the policy is the constant `open` and revealed records supply the rows.],
   [`inputCommitment`],[The journal contains the commitment. For agreed inputs, the guest request digest also covers it.],
-  [`result`],[The journal encodes the result in its result member. Verify checks normal form.],
+  [`result`],[The journal contains the encoded result. Verify checks normal form.],
   [`signatureMode`],[The policy digest covers the mode. The journal lists messages only in revealed mode.],
   [`revealedRecords`],[Check Revealed Signature Records supplies the checked records. Verify step 3 checks the indices or the empty list. The journal fixes the count, method IRIs and messages. #rref("ZKVM-23") step 2 checks the profile and suite. For open issuers, the rows fix the issuer and key. `signatureValue` and `controller` lie outside x.],
-  [`resultKind`],[Verify step 3 checks the result kind against ResultKind (#rref("ZKVM-5")).],
+  [`resultKind`],[Verify step 3 compares it with ResultKind (#rref("ZKVM-5")).],
 )
 
 == Evaluate and Prove <sec-zkvm-prove>
@@ -728,9 +725,9 @@ The holder service runs `Evaluate(request, entry, policy, mode, C, salt)` with t
 
 The #dfn[input conditions] are G1–G5, G7, G8, G10, the G6 signature check in hidden mode and the G9 equality check if the guest request specifies agreement (@sec-zkvm-relation).
 
-#rid("ZKVM-37") P MUST bound every Execute and ProveRun by the total session cycles the zkVM reports for the call’s single guest input. P MUST fix the bound per configuration before its first Evaluate or Prove. Both calls on one input share the bound. Reaching it causes `PROOF_CREATION_ERROR`.
+#rid("ZKVM-37") P MUST fix one bound on total session cycles per configuration before its first Evaluate or Prove. P MUST stop each Execute and ProveRun call (one guest input per call) when the cycles reported by the zkVM reach that bound. The same bound applies separately to both calls on one input. Reaching it causes `PROOF_CREATION_ERROR`.
 
-Create step 8 runs Evaluate with the step 9 salt. It applies all its result checks to r, including size and whether `resultGraph` can carry a CONSTRUCT result. It propagates Evaluate errors. Step 9 alone compares k with an agreed commitment. A missing or unequal k then raises `INPUT_COMMITMENT_MISMATCH_ERROR`.
+Create step 8 runs Evaluate with the step 9 salt and propagates errors. It applies all result checks to r, including size and whether `resultGraph` can carry a CONSTRUCT result. Only step 9 compares k with an agreed commitment. A missing or unequal k at that step raises `INPUT_COMMITMENT_MISMATCH_ERROR`.
 
 *Evaluate* raises `RESULT_NOT_PROVABLE_ERROR` on refusal and `PROOF_CREATION_ERROR` on creation failure.
 
@@ -742,15 +739,15 @@ Create step 8 runs Evaluate with the step 9 salt. It applies all its result chec
 + Run DecodeResult on the journal result member to get r. Any error, failed normal-form or result-limit test, or journal commitment differing from a present k causes creation failure.
 + Return r and any k.
 
-When the agreed commitment matches, both guest runs refuse or both publish the same result member #cite("ZKSPARQL-SECURITY") (Consent and fixed evaluation).
+When the agreed commitment matches, both guest runs refuse or both publish the same result member #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-zkvm")).
 
 *Prove*
 
 After consent, Create step 12 calls `Prove(request, entry, x, witness)` without method release approval (#msec("sec-operations")). Create raises `RESULT_NOT_PROVABLE_ERROR` on refusal and `PROOF_CREATION_ERROR` on failure.
 
-+ For a query passing #rref("ZKVM-4"), refuse first if witness C meets #rref("ZKVM-7") case 2. Check the statement or fail. Repeat Evaluate steps 1, 3 and 4 with the witness, `x.policy`, `x.signatureMode`, the unchanged witness salt and the dataset choice from `request.inputCommitment`. Fail on error or unmet input conditions.
++ Run Evaluate step 1 on witness C. Check the statement or fail. Repeat Evaluate steps 3 and 4 with the witness, `x.policy`, `x.signatureMode`, the unchanged witness salt and the dataset choice from `request.inputCommitment`. Fail on error or unmet input conditions.
 + Execute the approved file on that input. Reaching the bound causes failure. Any other abnormal end causes refusal (#mreq("VCQ-ANS-6")).
-+ Test the result limits and normal form of `x.result`. Fail if either test fails. Compute the expected journal J per #rref("ZKVM-23"). Fail on error or any byte difference between the execution journal and J.
++ Require `x.result` to pass the result limits and normal-form test. Compute J per #rref("ZKVM-23"). Fail on error or any byte difference between J and the execution journal.
 + Disable development mode. Run ProveRun on the same approved file and input. Fail on error or reaching the bound.
 + Run VerifyReceipt with the entry’s image ID and the receipt. Fail on error or journal bytes differing from J.
 + Serialize per #rref("ZKVM-13") and, for Groth16, #rref("ZKVM-38"). Fail on error or excessive length.
@@ -770,17 +767,17 @@ Once the input conditions hold, G MUST use one fixed procedure to select the can
 
 #table(columns:(auto,1fr),
   [G1],[The input meets #rref("ZKVM-18") and has version 5. Its Table~4 suite supports its signature mode.],
-  [G2],[Nonce and salt each contain a nonzero byte. Enforce #rref("ZKVM-12") and common #rref("ZKVM-8") tests (1…16 rows, distinct method IRIs, IRI lengths and key validity). The policy digest covers checked rows. Order, guest request formation and #rref("ZKVM-23") handle policy form.],
-  [G3],[Require 1…4 credentials, Table~11 proof lengths and Table~9 capacities 4–14. Count quads by string lines.],
+  [G2],[The nonce and salt each contain a nonzero byte. The limits meet #rref("ZKVM-12"). The rows meet the common #rref("ZKVM-8") tests (1…16 rows, distinct method IRIs, IRI lengths and key validity). The policy digest covers the checked rows. Order, guest request formation and #rref("ZKVM-23") check the policy form.],
+  [G3],[The input contains 1…4 credentials and meets Table~11 proof lengths and Table~9 capacities 4–14. Each line of a graph or proof configuration counts as one quad.],
   [G4],[Each proof configuration meets #rref("ZKVM-9") with a row for its method.],
-  [G5],[For each credential, compute m, d and e per suite from the quads, proof configuration and any tree salt.],
+  [G5],[For each credential, G derives m, d and e from its quads, proof configuration and any tree salt under the suite rules.],
   [G6],[In hidden mode, each credential’s first 64 proof bytes form a valid suite signature on m under the row key and J lists no messages. In revealed mode, J lists the method IRI and m of each credential in C order.],
-  [G7],[Enforce #rref("ZKVM-21"). For each proof configuration’s method IRI, the #cite("URL") parser with no base URL returns a URL without validation errors. Any port is in 0…65535. Compare and hash IRIs as written.],
-  [G8],[Require distinct e values, distinct d values and C in ascending d order.],
+  [G7],[No #rref("ZKVM-21") exclusion applies. The #cite("URL") parser without a base URL parses each proof configuration’s method IRI without validation errors. For example, `https://user@example.org/key` fails. G compares and hashes IRIs as written.],
+  [G8],[All e values are distinct, all d values are distinct and C is in ascending d order.],
   [G9],[J contains the #rref("ZKVM-22") commitment for C, the salt and guest request values, matching any commitment in that guest request.],
   [G10],[The dataset text of C meets `datasetBytes` and `datasetQuads`.],
-  [G11],[R answers the query on the graph defined by the dataset text per #rref("ZKVM-6"), including the result and order the procedure selects.],
-  [G12],[J contains version 5, the guest request digest (#rref("ZKVM-16")), the corresponding dataset word and a result member. For queries passing #rref("ZKVM-4"), compute f and r for R per #rref("ZKVM-7") case 1. Require both to pass result limits, r to be normal and the member to equal EncodeResult of r.],
+  [G11],[R answers the query on the graph defined by the dataset text per #rref("ZKVM-6"). It preserves the result and order the procedure selects.],
+  [G12],[J contains version 5, the guest request digest (#rref("ZKVM-16")), the corresponding dataset word and a result member. For queries passing #rref("ZKVM-4"), f and r for R (#rref("ZKVM-7") case 1) both pass the result limits, r is in normal form and the member equals EncodeResult of r.],
 )
 
 == Verify <sec-zkvm-verify>
@@ -803,65 +800,65 @@ This section is non-normative. The exception is the trust declaration in @sec-zk
 
 == What the verifier has to trust <sec-zkvm-trust>
 
-The verifier relies on the operator to establish #rref("ZKVM-24"), including decision order and #rref("ZKVM-7"). It trusts the compiler, receipt verifier, parameters and accepted control identifiers. The image ID identifies the approved guest. The pinned backend provides B1, B3 and B4. Groth16 also requires a correct succinct verification circuit and Table~6 setup. The receipt attests to the identified execution.
+The verifier relies on the operator to establish #rref("ZKVM-24"), including decision order and #rref("ZKVM-7"). It trusts the compiler and the receipt verifier with its parameters and accepted control identifiers. It relies on the image ID to identify the approved guest and on the pinned backend for B1, B3 and B4. Groth16 also requires a correct succinct verification circuit and Table~6 setup. The receipt attests to the identified execution.
 
 Assume SHA-256 collision resistance and issuer signature resistance to #dfn[forgery] (signing a new message validly without the signing key). The verifier relies on its service for the checks in @sec-zkvm-soundness, including its open-issuer decision. Privacy also requires B2 and the salt conditions of @sec-zkvm-pq.
 
-An #dfn[accepted issuer] is the issuer of a resolved policy row under listed keys or, under open issuers, passes #mreq("VCQ-AUT-5") at Verify Answer Presentation step 14. The #dfn[issuer premise] is that each accepted issuer signs a graph and proof configuration only from a secured credential that Obtain Credential Graph admits under the suite profile, yielding an issuer record (#mreq("VCQ-ISS-1")). For open keys the premise applies only after that decision. Trust each accepted issuer for the content used.
+Under listed keys, an #dfn[accepted issuer] is the issuer of a resolved policy row. Under open issuers, it is an issuer that passes #mreq("VCQ-AUT-5") at Verify Answer Presentation step 14. The #dfn[issuer premise] is that each accepted issuer signs a graph and proof configuration only from a secured credential that Obtain Credential Graph admits under the suite profile, yielding an issuer record (#mreq("VCQ-ISS-1")). Under open issuers the premise applies only after that decision. Trust each accepted issuer for the content used.
 
-#note[With honest parameters, knowing the combined Groth16 setup secret breaks soundness while the proof still hides the witness for fixed public inputs #cite("ZKSPARQL-SECURITY") (Groth16 setup).]
+#note[With honest parameters, knowing the combined Groth16 setup secret breaks soundness while the proof still hides the witness for fixed public inputs #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-zkvm-verdicts")).]
 
 == Stated assumptions <sec-zkvm-assumptions>
 
 #table(columns:(auto,1fr),
-  [SA1],[Assume G1–G12 with the listed profile checks establish S1–S4 (#msec("sec-statement")). Assume distinct values of one type have distinct word encodings. Assume the result and binding properties in @sec-zkvm-statement and @sec-zkvm-binding. The #dfn[document premises] are that each passing graph and proof configuration has a JSON source meeting #mreq("VCQ-DOC-1"), using only protocol contexts and converting under the suite profile. No independent review or machine proof exists.],
-  [SA2],[Assume resistance to forgery on new messages after chosen-message queries (EUF-CMA) for revealed suite 0 with verification permitted by #cite("VC-DI-EDDSA").],
+  [SA1],[Assume G1–G12 and the profile checks listed in #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-zkvm")) establish S1–S4 (#msec("sec-statement")). Assume distinct values of one type have distinct word encodings. Assume the result and binding properties in @sec-zkvm-statement and @sec-zkvm-binding. The #dfn[document premises] are that each passing graph and proof configuration has a JSON source meeting #mreq("VCQ-DOC-1"), using only protocol contexts and converting under the suite profile. No independent review or machine proof exists.],
+  [SA2],[Assume EUF-CMA (#msec("sec-premises")) for revealed suite 0 with verification permitted by #cite("VC-DI-EDDSA").],
   [SA3],[Assume honest evaluation succeeds on eligible, unrefused inputs and proof production yields a verifying receipt for approved guests within capacities, evaluation limits and #rref("ZKVM-37") bounds.],
-  [SA4],[Assume random-function hiding (RF-SHA256) for commitments with independent secret high-entropy #rref("ZKVM-28") salt, including agreement only if the holder generated and protected it likewise. Assume it for revealed suite 1 quads with fresh unpredictable tree salt per credential.],
+  [SA4],[Assume random-function hiding (RF-SHA256) for commitments with an independent, secret, high-entropy salt (#rref("ZKVM-28")). An agreed salt qualifies only if the holder generated and protected it the same way. Assume RF-SHA256 for revealed suite 1 quads with a fresh, unpredictable tree salt per credential.],
   [SA5],[Assume the service challenge store meets STORE (#msec("sec-premises")).],
-  [SA6],[Assume B1 for 3.0.6 including recursion and the selected parameters for both backends classically and only succinct receipts against quantum adversaries. No property depends on quantum Groth16 knowledge soundness.],
-  [SA7],[Assume B2 for one 3.0.6 Groth16 proof under the Table~6 setup against either adversary. We make no B2 assumption for succinct receipts. No analysis of the pinned version is known.],
+  [SA6],[Assume B1 for 3.0.6 with the selected parameters, including recursion. This assumption covers both backends against classical adversaries and succinct receipts alone against quantum adversaries. No property depends on quantum Groth16 knowledge soundness.],
+  [SA7],[Assume B2 for one 3.0.6 Groth16 proof under the Table~6 setup against either adversary. No B2 assumption covers succinct receipts. No analysis of the pinned version is known.],
   [SA8],[For #mreq("VCQ-STM-1"), a classical adversary without accepted issuer secrets obtains signatures on chosen credentials and submits a presentation for a stored request selecting this method. Before the run, fix bounds n on distinct accepted keys (listed row count or service decision bound for open issuers) and q on signatures obtained across those keys and all IRIs. Let E mean the service returns `verified` true without a witness w satisfying ℛ(x,w) (#msec("sec-statement")). Assume `Pr[E] ≤ ε_KS + ε_CR + n·ε_SIG`. The knowledge error `ε_KS` includes both layers for Groth16. For the adversary combined with the B1 extractor, `ε_CR` is the SHA-256 collision probability and `ε_SIG` bounds forgery per key given all accepted keys and at most q signatures.],
   [SA9],[Assume Groth16 VerifyReceipt requires the default 3.0.6 parameter digest in the inner receipt and metadata and the normal-end claim digest for the supplied image and journal. Evidence is source inspection without external review or testing.],
 )
 
 == Soundness and completeness <sec-zkvm-soundness>
 
-Under @sec-zkvm-trust, SA1, SA6, SA8 and SA2 where applicable, classical service acceptance establishes S1–S4 within SA8's error bound #cite("ZKSPARQL-SECURITY") (Service soundness and reduction).
+Under @sec-zkvm-trust, SA1, SA6, SA8 and SA2 where applicable, classical service acceptance establishes S1–S4 within SA8's error bound #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-zkvm")).
 
-For listed keys, method and preceding service checks establish distinct admitted credentials and their commitment at Verify Answer Presentation step 13 (S1–S2, assumed, #mreq("VCQ-MTH-3"), #cite("ZKSPARQL-SECURITY"), S1 and S2).
+For listed keys, method and preceding service checks establish distinct admitted credentials and their commitment at Verify Answer Presentation step 13 (S1–S2, assumed, #mreq("VCQ-MTH-3"), #cite("ZKSPARQL-SECURITY"), #analysis("sec-sec-zkvm")).
 
-For open issuers, S1 at step 13 depends on SA1's document premises and Accept still requires the step 14 issuer decision (#mreq("VCQ-AUT-5"), #cite("ZKSPARQL-SECURITY"), Open issuers and profile enforcement).
+For open issuers, S1 at step 13 depends on SA1's document premises and Accept still requires the step 14 issuer decision (#mreq("VCQ-AUT-5"), #cite("ZKSPARQL-SECURITY"), #analysis("sec-sec-zkvm")).
 
-For admitted queries the verified answer covers the default graph and meets request limits (S3–S4, assumed, #cite("ZKSPARQL-SECURITY"), S3 and S4).
+For admitted queries the verified answer covers the default graph and meets request limits (S3–S4, assumed, #cite("ZKSPARQL-SECURITY"), #analysis("sec-sec-zkvm")).
 
-Under #mreq("VCQ-STM-2") an honest holder can obtain acceptance with a common approved program, a shared implementation of the combination with a mode the request lists, credentials passing Order, the fixed evaluation's unrefused G12 result, matching agreement if present and all execution, proof and presentation bounds met (assumed, SA3, #cite("ZKSPARQL-SECURITY"), Completeness).
+Under #mreq("VCQ-STM-2") an honest holder can obtain acceptance with a common approved program, a shared implementation of the combination with a mode the request lists, credentials passing Order, the fixed evaluation's unrefused G12 result, matching agreement if present and all execution, proof and presentation bounds met (assumed, SA3, #cite("ZKSPARQL-SECURITY"), #analysis("sec-sec-zkvm")).
 
-S1 attributes matches only to some accepted issuer in the table, so verifiers needing one issuer can restrict `IssuerKeys` to it #cite("ZKSPARQL-SECURITY") (Issuer attribution).
+S1 attributes matches only to some accepted issuer in the table, so verifiers needing one issuer can restrict `IssuerKeys` to it #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-zkvm")).
 
 == Binding, freshness and possession <sec-zkvm-binding>
 
-Under B3, SA1 and SHA-256 collision resistance (CR-SHA256), an accepted receipt fixes every Table~12 field including the request configuration #cite("ZKSPARQL-SECURITY") (Statement and commitment binding).
+Under B3, SA1 and SHA-256 collision resistance (CR-SHA256), an accepted receipt fixes every Table~12 field including the request configuration #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-zkvm-binding")).
 
-Accept consumes the challenge once under STORE for freshness, with h associating the request (assumed, SA5, #msec("sec-sec-replay"), #cite("ZKSPARQL-SECURITY"), Replay and challenge storage).
+Accept consumes the challenge once under STORE for freshness, with h associating the request (assumed, SA5, #msec("sec-sec-replay"), #cite("ZKSPARQL-SECURITY"), #analysis("sec-sec-zkvm-binding")).
 
-Acceptance establishes no presenter identity (Table~1, row 15) #cite("ZKSPARQL-SECURITY") (Possession and reuse).
+A recipient can forward a presentation. Acceptance establishes that a witness exists and, in hidden mode, implies access to issuer signatures subject to B1 error. It identifies no presenter and proves no possession after the request #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-zkvm-binding")).
 
 == Resource exhaustion <sec-zkvm-limits>
 
-Per-input limits bound individual operations including at most one receipt check per Verify, leaving repeated requests to operator policy #cite("ZKSPARQL-SECURITY") (Work and exhaustion).
+Per-input limits allow at most one receipt check per Verify. Operators need separate controls for repeated requests #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-zkvm-binding")).
 
 == Key and parameter handling <sec-zkvm-keys>
 
-Both operators need trusted builds and approvals and can disable development mode in production builds where supported #cite("ZKSPARQL-SECURITY") (Program and parameter substitution).
+Both operators need trusted builds and approvals and can disable development mode in production builds where supported #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-zkvm-binding")).
 
 == Cryptographic agility and lifetime <sec-zkvm-agility>
 
-A replacement guest needs a new approval and entry, and operators should record verification time separately because receipts attest only to execution #cite("ZKSPARQL-SECURITY") (Build identity and lifetime).
+A replacement guest needs a new approval and entry, and operators should record verification time separately because receipts attest only to execution #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-zkvm-binding")).
 
 == Security against classical and quantum adversaries <sec-zkvm-pq>
 
-Table~13 uses SHA-256 and the Table~4 suite numbers. #msec("sec-adversaries") includes recording now for later quantum analysis. Holds marks a procedural consequence, Assumed a stated premise, Open a missing argument, Fails a known defeat and n/a an absent mode. Conditions are cumulative. Answer soundness requires B1, authenticity and binding in the same column. Open unlinkability gives no guarantee (@sec-zkvm-link). See #msec("sec-premises") for KS (B1), ZK (B2) and estimates and #cite("ZKSPARQL-SECURITY") for lettered reasons and assurance.
+Table~13 uses SHA-256, the Table~4 suite numbers and the adversaries in #msec("sec-adversaries"). Assumed marks a stated premise, Open a missing argument, Fails a defeated property and n/a an absent mode. Conditions are cumulative. See #msec("sec-premises") for the named premises and #cite("ZKSPARQL-SECURITY") for estimates, lettered reasons and assurance.
 
 *Table 13. Security by configuration*
 
@@ -875,8 +872,8 @@ Table~13 uses SHA-256 and the Table~4 suite numbers. #msec("sec-adversaries") in
   [Revealed content hiding],[Fails (f)],[Fails (f)],[Assumed (g)],[Assumed (g)],[n/a (h)],[n/a (h)],
   [Statement and commitment binding],[Assumed (i)],[Assumed (j)],[Assumed (i)],[Assumed (j)],[Assumed (i)],[Assumed (j)],
   [Commitment hiding],[Assumed (k)],[Assumed (l)],[Assumed (k)],[Assumed (l)],[Assumed (k)],[Assumed (l)],
-  [Hidden unlinkability with fresh salts],[Open (m)],[Open (m)],[Open (m)],[Open (m)],[Open (m)],[Open (m)],
-  [Replay resistance],[Holds (n)],[Holds (n)],[Holds (n)],[Holds (n)],[Holds (n)],[Holds (n)],
+  [Hidden unlinkability with fresh salts],[Fails (m)],[Fails (m)],[Fails (m)],[Fails (m)],[Fails (m)],[Fails (m)],
+  [Replay resistance],[Assumed (n)],[Assumed (n)],[Assumed (n)],[Assumed (n)],[Assumed (n)],[Assumed (n)],
   [Answer soundness S1–S4],[Assumed (o)],[Fails (p)],[Assumed (o)],[Fails (p)],[Assumed (o)],[Fails (p)],
 )
 
@@ -888,32 +885,30 @@ Table~13 uses SHA-256 and the Table~4 suite numbers. #msec("sec-adversaries") in
   [Revealed content hiding],[Fails (f)],[Fails (f)],[Assumed (g)],[Assumed (g)],[n/a (h)],[n/a (h)],
   [Statement and commitment binding],[Assumed (i)],[Assumed (j)],[Assumed (i)],[Assumed (j)],[Assumed (i)],[Assumed (j)],
   [Commitment hiding],[Assumed (k)],[Assumed (l)],[Assumed (k)],[Assumed (l)],[Assumed (k)],[Assumed (l)],
-  [Hidden unlinkability with fresh salts],[Open (u)],[Open (u)],[Open (u)],[Open (u)],[Open (u)],[Open (u)],
-  [Replay resistance],[Holds (n)],[Holds (n)],[Holds (n)],[Holds (n)],[Holds (n)],[Holds (n)],
+  [Hidden unlinkability with fresh salts],[Fails (u)],[Fails (u)],[Fails (u)],[Fails (u)],[Fails (u)],[Fails (u)],
+  [Replay resistance],[Assumed (n)],[Assumed (n)],[Assumed (n)],[Assumed (n)],[Assumed (n)],[Assumed (n)],
   [Answer soundness S1–S4],[Assumed (o)],[Fails (p)],[Assumed (o)],[Fails (p)],[Assumed (o)],[Fails (p)],
 )
 ]
 
 #table(columns:(auto,1fr,auto,1fr),
-  [a,b],[SA6 succinct],[c],[Succinct privacy gap],
+  [a,b],[SA6 for succinct receipts],[c],[No B2 argument covers succinct receipts.],
   [d],[EUF-CMA, SA2 for revealed suite 0],[e],[DL-Ed25519, DL-P256],
-  [f],[Unsalted d],[g, h],[SA4 for g. Suite 2 lacks revealed mode.],
+  [f],[m contains the unsalted d.],[g, h],[SA4 governs g. Suite 2 lacks revealed mode.],
   [i,j],[SA1, B3, CR-SHA256],[k,l],[SA4, RF-SHA256],
-  [m,u],[#mreq("VCQ-MTH-11")],[n],[SA5],
+  [m,u],[Every configuration is linkable under #mreq("VCQ-MTH-11").],[n],[SA5],
   [o],[SA1, SA6, SA8],[p],[Issuer authenticity fails.],
   [q],[SA6],[r],[DL-BN254],
   [s,t],[SA7, SA9],[],[],
 )
 
-DL-X denotes the discrete-logarithm assumption in group X.
+Only succinct receipts have assumed quantum knowledge soundness and neither backend has a recursion analysis for this version #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-zkvm-verdicts")).
 
-Only succinct receipts have assumed quantum knowledge soundness and neither backend has a recursion analysis for this version #cite("ZKSPARQL-SECURITY") (Table 13 (a,b,q,r), receipt soundness).
+Execution privacy remains open for succinct receipts and assumed for individual Groth16 receipts even against quantum observers #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-zkvm-verdicts")).
 
-Execution privacy remains open for succinct receipts and assumed for individual Groth16 receipts even against quantum observers #cite("ZKSPARQL-SECURITY") (Table 13 (c,s,t), execution privacy).
+#mreq("VCQ-STM-1") is unmet for open issuers without a service bound on accepted keys and for every configuration against quantum adversaries #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-zkvm-verdicts")).
 
-#mreq("VCQ-STM-1") is unmet for open issuers without a service bound on accepted keys and for every configuration against quantum adversaries #cite("ZKSPARQL-SECURITY") (Table 13 (d,e,o,p), issuer authenticity and soundness).
-
-Statement and commitment binding depend on collision resistance, while commitment hiding requires the secret salt and random-function premise #cite("ZKSPARQL-SECURITY") (Table 13 (i,j,k,l,n), binding, hiding and replay).
+Statement and commitment binding depend on collision resistance, while commitment hiding requires the secret salt and random-function premise #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-zkvm-verdicts")).
 
 = Privacy Considerations <sec-zkvm-privacy>
 
@@ -925,31 +920,31 @@ The verifier sees the result, commitment, signature mode and resolved policy. Re
 
 Outside the statement the verifier sees revealed issuer signatures and the controllers stated by the holder for open issuers. In all modes it observes proof length, claim or digest, parameter digest, metadata, any succinct control identifier and whether and when an answer arrives. The holder service can mask errors (#mreq("VCQ-ALG-14")).
 
-For suite 1, MRK-51 classifies MRK-34 groups 2 and 3. The suite uses c whole.
+As #mrk("MRK-51") requires, the table classifies the values in #mrk("MRK-34") groups 2 and 3 for suite 1. This suite never splits c into halves.
 
 #table(columns:(auto,1fr,1fr),
   table.header([Value],[Hidden],[Revealed]),
   [m],[Private G5 computation],[Public `signedMessage` in journal],
   [Signature],[Private guest input],[Observed `signatureValue` checked by service],
   [Key],[Public candidates, private choice],[Public listed or open key. Policy digest covers both forms.],
-  [c],[Private],[Private, bound to m by MRK-18],
+  [c],[Private],[Private, bound to m by #mrk("MRK-18")],
   [Creation time],[Private in the proof configuration],[Private, bound through c to m],
   [Method],[Private choice],[Public beside m in journal],
 )
 
-Arrival time can reflect guest work even when recursion conceals execution length #cite("ZKSPARQL-SECURITY") (Timing and recursion).
+Arrival time can reflect guest work even when recursion conceals execution length #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-zkvm-verdicts")).
 
 == What stays hidden, and on what assumption <sec-zkvm-hiding>
 
-Beyond the journal and observations, hidden mode conceals quads, signatures, credential count, selected rows and dataset salt only under B2 and SA4, with a sole candidate evident #cite("ZKSPARQL-SECURITY") (Hidden witness and query disclosure).
+Under B2 and SA4, hidden mode conceals quads, signatures, credential count, selected rows and dataset salt beyond the journal and observations. A sole candidate row is evident #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-zkvm-verdicts")).
 
-Knowing the dataset salt enables testing candidate commitments and, with revealed Merkle messages, testing proof configurations jointly without guessing quads #cite("ZKSPARQL-SECURITY") (Guess verification).
+Knowing the dataset salt enables testing candidate commitments and, with revealed Merkle messages, testing proof configurations jointly without guessing quads #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-guest")).
 
-Revealed suite 0 enables direct tests of content guesses while suite 1 content hiding depends on SA4 #cite("ZKSPARQL-SECURITY") (Table 13 (f,g,h), revealed mode).
+Revealed suite 0 enables direct tests of content guesses while suite 1 content hiding depends on SA4 #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-zkvm-verdicts")).
 
 == Linkability <sec-zkvm-link>
 
-Under #mreq("VCQ-MTH-11"), request-determined values (D) depend only on the request and selected entry and mode. Fresh values (F) are drawn anew per presentation with the stated distribution. All other values are recurring and can identify credentials or holders. Unlinkability requires every value beyond the result to be D or F (#msec("sec-priv-correlation")). The main specification classifies entry and mode selection.
+#mreq("VCQ-MTH-11") defines request-determined (D), fresh (F) and recurring values and unlinkability. The main specification classifies entry and mode selection.
 
 #table(columns:(1fr,2fr),
   table.header([Carrier],[Classification across supported combinations unless qualified]),
@@ -960,31 +955,31 @@ Under #mreq("VCQ-MTH-11"), request-determined values (D) depend only on the requ
   [Journal guest request digest],[Listed D, open recurring (SA1)],
   [Journal commitment],[Agreed recurring, holder-chosen with fresh salt F under #rref("ZKVM-28") and SA4],
   [Succinct receipt],[The proof, outside members including the control identifier and MP length are recurring.],
-  [Groth16 receipt],[Version, image and parameters are D. Other fields outside the proof are fixed given the version, image and journal (SA9). The journal follows its own rows. The claim digest is recurring when the journal varies beyond request-determined values. The proof and MP length are recurring.],
+  [Groth16 receipt],[Version, image and parameters are D. Other fields outside the proof are fixed given the version, image and journal (SA9). The preceding rows classify the journal fields. The claim digest is recurring when the journal varies beyond request-determined values. The proof and MP length are recurring.],
   [Revealed suites 0 and 1, either policy],[The record count, each `credentialIndex`, journal m and method IRI, signature, issuer and key from lookup or open record are recurring.],
   [Open record],[The holder-stated `controller` is recurring.],
-  [Hidden],[Empty journal message list],
+  [Hidden],[The empty journal message list is D.],
 )
 
-Every configuration is linkable beyond its result under #mreq("VCQ-MTH-11") even with hidden signatures and fresh salts (#cite("VC-DATA-MODEL-2.0") § 5.7, #cite("ZKSPARQL-SECURITY"), Table 13 (m,u), recurring observations).
+Every configuration is linkable beyond its result under #mreq("VCQ-MTH-11") even with hidden signatures and fresh salts (#cite("VC-DATA-MODEL-2.0") § 5.7, #cite("ZKSPARQL-SECURITY"), #analysis("sec-sec-zkvm-verdicts")).
 
-Identifying results can correlate holders across verifiers and credentials regardless of salt or mode #cite("ZKSPARQL-SECURITY") (Result recurrence).
+Identifying results can correlate holders across verifiers and credentials regardless of salt or mode #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-zkvm-verdicts")).
 
 == The holder's choices <sec-zkvm-choices>
 
-The holder chooses among offered entries and modes and, for holder-chosen input, among eligible credentials. These choices can disclose information. The guest fixes the result. Create step 11 shows the Evaluate result, explains @sec-zkvm-learns for the policy and mode and obtains approval or a covering rule (#mreq("VCQ-ALG-8"), #msec("sec-priv-consent")). Step 14 checks the actual presentation and withholds it if approval does not cover it.
+Choosing an offered entry or mode can disclose information, as can selecting eligible credentials for holder-chosen input. The guest fixes the answer. Create step 11 shows the Evaluate result, explains @sec-zkvm-learns for the policy and mode and obtains approval or a covering rule (#mreq("VCQ-ALG-8"), #msec("sec-priv-consent")). Step 14 checks the actual presentation and withholds it unless covered.
 
 == The prover and third parties <sec-zkvm-third>
 
-A delegated prover reads graphs, proof configurations and salts in both modes and issuer signatures in hidden mode #cite("ZKSPARQL-SECURITY") (Delegation).
+A delegated prover reads graphs, proof configurations and salts in both modes and issuer signatures in hidden mode #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-zkvm-verdicts")).
 
-Results can expose other people named in credentials and revealed suite 0 can confirm guesses about them #cite("ZKSPARQL-SECURITY") (Third parties).
+Results can expose other people named in credentials and revealed suite 0 can confirm guesses about them #cite("ZKSPARQL-SECURITY") (#analysis("sec-sec-zkvm-verdicts")).
 
 = Appendix A: Test vectors <sec-zkvm-vectors>
 
 This section is non-normative.
 
-The JSON vectors at #link("https://w3id.org/sparq/vcq/vectors/")[`https://w3id.org/sparq/vcq/vectors/`] are keyed by requirement. See `index.json` for set status and #cite("ZKSPARQL-IMPL") for plans and publication (#mreq("VCQ-MTH-7")). Each positive case covers SELECT, ASK and CONSTRUCT on both backends with SHA-256, approval data and operation inputs and outputs. Negative and guest approval cases group by operation.
+#cite("ZKSPARQL-IMPL") tracks publication of JSON vectors keyed by requirement (#mreq("VCQ-MTH-7")). See `index.json` at #link("https://w3id.org/sparq/vcq/vectors/")[`https://w3id.org/sparq/vcq/vectors/`] for set status. Each planned positive case covers SELECT, ASK and CONSTRUCT on both backends with SHA-256, approval data and operation inputs and outputs. The plan groups negative and guest approval cases by operation.
 
 #table(columns:(auto,1fr,auto,auto),
   table.header([Vector],[Suite],[Policy],[Mode]),
@@ -1113,9 +1108,6 @@ The first method draft dates to 14 December 2026. Decisions through 16 December 
 This section is non-normative.
 
 #references((
-  ("ZKSPARQL-SECURITY", [The sparq project. #emph[Security Analysis of the ZK-SPARQL
-    Specifications]. Informative. Published on this site as `zksparql-security`,
-    #link("../zksparql-security/").]),
   ("GROTH16", [J. Groth.
     #link("https://eprint.iacr.org/2016/260")[_On the Size of Pairing-Based Non-interactive Arguments_].
     EUROCRYPT 2016. IACR Cryptology ePrint Archive, report 2016/260.]),
@@ -1139,7 +1131,10 @@ This section is non-normative.
     Unofficial Proposal Draft, 14 December 2026. `zksparql-disclosure-methods`.]),
   ("ZKSPARQL-IMPL", [sparq project.
     #link("../zksparql-implementation-report/")[_Implementation Report for SPARQL Query Answers over Verifiable Credentials_].
-    Unofficial Proposal Draft, 16 December 2026. `zksparql-implementation-report`.]),
+    Non-normative report, 16 December 2026. `zksparql-implementation-report`.]),
+  ("ZKSPARQL-SECURITY", [The sparq project. #emph[Security Analysis of the ZK-SPARQL
+    Specifications]. Informative. Published on this site as `zksparql-security`,
+    #link("../zksparql-security/").]),
   ("ZKSPARQL-TEE", [sparq project.
     #link("../zksparql-tee-method/")[_Trusted Execution Proof Method for SPARQL Query Answers_].
     Unofficial Proposal Draft, 14 December 2026. `zksparql-tee-method`.]),

@@ -462,7 +462,14 @@
       "requirements": [
         "VCQ-MTH-7",
         "EXACT-6",
+        "EXACT-10",
+        "EXACT-17",
+        "EXACT-22",
+        "EXACT-23",
+        "EXACT-26",
+        "EXACT-27",
         "EXACT-28",
+        "EXACT-37",
         "EXACT-40",
         "EXACT-41",
         "EXACT-42"
