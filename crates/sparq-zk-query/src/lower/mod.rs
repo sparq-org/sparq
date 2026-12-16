@@ -88,6 +88,7 @@ pub(crate) fn lower_with_table_rows(
     }
     let mut builder = Builder {
         blanks: Default::default(),
+        private_members: false,
         plan: Plan {
             bounds,
             capacity,
@@ -171,9 +172,22 @@ pub(crate) fn lower_with_table_rows(
 
 struct Builder {
     blanks: std::collections::BTreeMap<String, Var>,
+    private_members: bool,
     plan: Plan,
 }
 impl Builder {
+    // Correlated predicates generate one branch per input slot. They must
+    // see the private input bound while lowering the body of a reduction.
+    fn member_input(
+        &mut self,
+        lower: impl FnOnce(&mut Self) -> Result<NodeId, Error>,
+    ) -> Result<NodeId, Error> {
+        let outer = std::mem::replace(&mut self.private_members, true);
+        let result = lower(self);
+        self.private_members = outer;
+        result
+    }
+
     fn variable(&mut self, name: &str) -> Var {
         if let Some(i) = self.plan.variable_names.iter().position(|v| v == name) {
             i as Var
@@ -347,7 +361,7 @@ impl Builder {
             }
             G::Reduced { inner } => self.pattern(inner, outer),
             G::Distinct { inner } => {
-                let input = self.pattern(inner, outer)?;
+                let input = self.member_input(|b| b.pattern(inner, outer))?;
                 self.push(Operator::Distinct(input), self.schema(input))
             }
             G::Slice {

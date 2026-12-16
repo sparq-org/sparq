@@ -294,6 +294,74 @@ fn private_reductions_cover_the_rows_discarded_before_release() {
 }
 
 #[test]
+fn optional_keys_and_minus_reserve_private_rows_before_slicing() {
+    let data = "<urn:a> <urn:p> <urn:one> .\n<urn:b> <urn:p> <urn:one> .\n\
+                <urn:c> <urn:p> <urn:one> .\n<urn:a> <urn:q> <urn:key> .\n";
+    check_private_reductions(
+        data,
+        &[
+            "SELECT ?s { ?s <urn:p> ?v OPTIONAL { ?s <urn:q> ?k } } ORDER BY ?k ?s LIMIT 2",
+            "SELECT ?s { ?s <urn:p> ?v MINUS { ?s <urn:q> ?k } } ORDER BY ?s LIMIT 1",
+            "SELECT ?s { ?s <urn:q> ?v MINUS { ?s <urn:p> ?k } } ORDER BY ?s LIMIT 1",
+            "SELECT ?s { ?s <urn:q> ?v FILTER EXISTS { ?s <urn:p> ?k } } ORDER BY ?v LIMIT 1",
+            "SELECT ?s { ?s <urn:p> ?v OPTIONAL { ?s <urn:q> ?k }
+               FILTER NOT EXISTS { FILTER(?k = <urn:key>) } } ORDER BY DESC(?k) ?s LIMIT 2",
+            "SELECT ?s { ?s <urn:p> ?v OPTIONAL {
+               ?s <urn:q> ?k FILTER EXISTS { FILTER(?k = <urn:key>) }
+             } } ORDER BY DESC(?k) ?s LIMIT 2",
+        ],
+    );
+    // Two right matches of a unique left row do not remove the fallback
+    // for the unmatched row. All three rows must reach the sort.
+    let data = "<urn:a> <urn:p> <urn:one> .\n<urn:b> <urn:p> <urn:one> .\n\
+                <urn:a> <urn:q> <urn:two> .\n<urn:a> <urn:q> <urn:three> .\n";
+    check_private_reductions(
+        data,
+        &[
+            "SELECT ?s { ?s <urn:p> <urn:one> OPTIONAL { ?s <urn:q> ?k } }
+             ORDER BY ?k ?s LIMIT 2 OFFSET 1",
+        ],
+    );
+    // The two scans can use the same triples. Three matches for a and
+    // the b and c fallbacks exceed even the public quad budget.
+    let shared = "<urn:a> <urn:p> <urn:a> .\n<urn:b> <urn:p> <urn:a> .\n\
+                  <urn:c> <urn:p> <urn:a> .\n";
+    check_private_reductions(
+        shared,
+        &["SELECT ?s { ?s <urn:p> <urn:a> OPTIONAL { ?t <urn:p> ?s } }
+           ORDER BY ?t ?s LIMIT 2"],
+    );
+}
+
+#[test]
+fn check_capture_rows() {
+    use sparq_zk_query::{plan_closed::with_row_bounds, Error};
+    let bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 4,
+        rows_per_table: 4,
+    };
+    let query = "SELECT ?s { ?s <urn:p> ?k FILTER EXISTS { FILTER(?k = <urn:key>) } }
+                 ORDER BY ?k LIMIT 1";
+    let plan = lower(query, bounds).unwrap();
+    let nodes = plan.nodes().len();
+    let small = with_row_bounds(plan.clone(), bounds, &vec![2; nodes]).unwrap();
+    assert_eq!(small.result_schema().capacity, 2);
+    generate(&small).unwrap();
+
+    // Widening beyond the original four checks would admit rows for
+    // which the plan has no predicate. Reject this before opening data.
+    let wide = Bounds {
+        rows_per_table: 8,
+        ..bounds
+    };
+    assert_eq!(
+        with_row_bounds(plan, wide, &vec![8; nodes]).unwrap_err(),
+        Error::Capacity("EXISTS row bucket requires matching capture skeleton".into())
+    );
+}
+
+#[test]
 fn reduced_members_before_set_or_global_group_release() {
     let rdf = [2, 4, 2, 4]
         .into_iter()
@@ -446,15 +514,34 @@ fn a_scan_key_bound_by_the_other_side_keeps_each_matching_row_once() {
         .with_opening_profile(OpeningProfile::Wide);
     let mut rdf = String::new();
     let mut credentials = Vec::new();
+    let mut vocabulary = Vec::new();
     for i in 0..bounds.credentials {
         let graph = (0..bounds.quads_per_credential)
             .map(|s| format!("<urn:s{s}> <urn:p> <urn:{i}> .\n"))
             .collect::<String>();
         rdf.push_str(&graph);
-        credentials.extend(fixture::dataset(&graph).0);
+        let (data, terms) = fixture::dataset(&graph);
+        credentials.extend(data);
+        vocabulary.extend(terms);
     }
     let trace = evaluate(&plan, &credentials, &SuiteEncoder).unwrap();
     fixture::assert_engine(query, &rdf, &trace.result);
+    generate(&plan).unwrap();
+
+    // A window straddling two key values reads every matching extension
+    // from the four credentials, including the rows beyond the window.
+    let query = "SELECT ?s { ?s <urn:p> <urn:0> OPTIONAL { ?s <urn:p> ?k } }
+                 ORDER BY DESC(?k) ?s LIMIT 64 OFFSET 224";
+    let plan = lower(query, bounds)
+        .unwrap()
+        .with_opening_profile(OpeningProfile::Wide);
+    let mut trace = evaluate(&plan, &credentials, &SuiteEncoder).unwrap();
+    let answer = trace.release(&plan, &vocabulary, &SuiteEncoder).unwrap();
+    fixture::assert_engine_sequence(query, &rdf, &answer);
+    assert_eq!(
+        answer.encode_for_plan(&plan).unwrap(),
+        trace.witness_result(&plan).unwrap()
+    );
     generate(&plan).unwrap();
 
     // A single filter triple joins every value for the matching subject.

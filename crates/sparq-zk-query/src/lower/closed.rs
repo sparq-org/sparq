@@ -184,6 +184,16 @@ impl Builder {
         Ok(capacity)
     }
 
+    fn capture_rows(&mut self, id: NodeId) -> Result<u32, Error> {
+        let rows = self.bound_public_rows(id)?;
+        if !self.private_members {
+            return Ok(rows);
+        }
+        self.plan.reserve_members(id);
+        self.plan.apply_member_bounds()?;
+        Ok(self.plan.nodes[id as usize].output.capacity)
+    }
+
     // Joining one captured occurrence cannot enlarge the right input.
     fn bound_singleton_merge(
         &mut self,
@@ -252,7 +262,7 @@ impl Builder {
                 // The predicate array must match the input table. Size that
                 // table before duplicating the body for each possible row.
                 let mut rights = vec![];
-                for row in 0..self.bound_public_rows(input)? {
+                for row in 0..self.capture_rows(input)? {
                     let capture = self.capture(input, row, context)?;
                     rights.push(self.closed_in(body, Some(capture), graph)?);
                 }
@@ -339,6 +349,7 @@ impl Builder {
         let mut slots = match &self.plan.nodes[left as usize].operator {
             Operator::Unit | Operator::Closed(C::Unit { .. }) => 1,
             Operator::Values(rows) if rows.len() <= 1 => 1,
+            _ if self.private_members => self.capture_rows(left)?,
             _ => self.plan.capacity.rows_per_table,
         };
         // Scoped EXISTS needs a capture for each candidate merge. When
@@ -409,7 +420,7 @@ impl Builder {
                 variables,
                 aggregates,
             } => {
-                let input = self.closed_in(inner, context, graph)?;
+                let input = self.member_input(|b| b.closed_in(inner, context, graph))?;
                 self.closed_group(input, variables, aggregates)
             }
             G::LeftJoin {

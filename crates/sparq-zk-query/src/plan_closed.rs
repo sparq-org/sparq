@@ -658,7 +658,9 @@ pub fn with_row_bounds(
     }
     let capacity = bounds.capacity()?;
     // An OPTIONAL with an existence condition has one fallback branch per
-    // original left slot. Resizing that input requires lowering it again.
+    // original left slot. Compare its effective width after restoring
+    // private inputs that exceed the requested bucket.
+    let mut captures = Vec::new();
     for node in &plan.nodes {
         let Operator::Closed(ClosedOperator::LeftJoin { left, .. }) = node.operator else {
             continue;
@@ -668,11 +670,7 @@ pub fn with_row_bounds(
         else {
             continue;
         };
-        if rows[input as usize] != plan.nodes[input as usize].output.capacity {
-            return Err(Error::Capacity(
-                "OPTIONAL row bucket requires matching capture skeleton".into(),
-            ));
-        }
+        captures.push((input as usize, plan.nodes[input as usize].output.capacity));
     }
     for (node, &r) in plan.nodes.iter_mut().zip(rows) {
         let rounded = Bounds {
@@ -690,6 +688,42 @@ pub fn with_row_bounds(
     // Reserve complete private inputs before checking capture cardinalities.
     plan.bounds = bounds;
     plan.size_member_scans()?;
+    if captures
+        .iter()
+        .any(|&(input, width)| plan.nodes[input].output.capacity != width)
+    {
+        return Err(Error::Capacity(
+            "OPTIONAL row bucket requires matching capture skeleton".into(),
+        ));
+    }
+    for i in 0..plan.nodes.len() {
+        if let crate::plan::Operator::Join(left, right) = plan.nodes[i].operator {
+            if [
+                plan.nodes[left as usize].output.capacity,
+                plan.nodes[right as usize].output.capacity,
+                plan.nodes[i].output.capacity,
+            ]
+            .into_iter()
+            .any(|r| r > 4)
+            {
+                plan.nodes[i].operator =
+                    crate::plan::Operator::Closed(ClosedOperator::Join { left, right });
+            }
+        }
+    }
+    // The shared public result ABI uses this bucket. Other tables carry their
+    // own capacities above; the request ceiling remains in plan.bounds.
+    plan.capacity = crate::capacity::Capacity {
+        rows_per_table: plan.result_schema().capacity,
+        ..capacity
+    };
+    plan.read_capacities()?;
+    plan.check_graph_capacity()?;
+    Ok(plan)
+}
+
+pub(crate) fn check_capture_rows(plan: &crate::plan::Plan) -> Result<(), crate::Error> {
+    use crate::Error;
     fn predicate(p: &Predicate, bound: u32, nodes: &[crate::plan::Node]) -> Result<(), Error> {
         match p {
             Predicate::Exists(rights) => {
@@ -729,30 +763,7 @@ pub fn with_row_bounds(
             predicate(p, plan.nodes[*input as usize].output.capacity, &plan.nodes)?;
         }
     }
-    for i in 0..plan.nodes.len() {
-        if let crate::plan::Operator::Join(left, right) = plan.nodes[i].operator {
-            if [
-                plan.nodes[left as usize].output.capacity,
-                plan.nodes[right as usize].output.capacity,
-                plan.nodes[i].output.capacity,
-            ]
-            .into_iter()
-            .any(|r| r > 4)
-            {
-                plan.nodes[i].operator =
-                    crate::plan::Operator::Closed(ClosedOperator::Join { left, right });
-            }
-        }
-    }
-    // The shared public result ABI uses this bucket. Other tables carry their
-    // own capacities above; the request ceiling remains in plan.bounds.
-    plan.capacity = crate::capacity::Capacity {
-        rows_per_table: plan.result_schema().capacity,
-        ..capacity
-    };
-    plan.read_capacities()?;
-    plan.check_graph_capacity()?;
-    Ok(plan)
+    Ok(())
 }
 
 pub(crate) fn check_row_bound(node: &crate::plan::Node, len: usize) -> Result<(), crate::Error> {

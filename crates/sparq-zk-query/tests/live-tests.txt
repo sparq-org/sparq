@@ -9,6 +9,7 @@ live tests/coverage.rs::order_lane_local_structural_controls
 live tests/coverage.rs::order_lane_numeric_controls
 live tests/coverage.rs::order_lane_term_controls
 live tests/coverage.rs::order_lane_sequence_controls
+live tests/coverage.rs::order_lane_join_controls
 live tests/coverage.rs::optional_exists_package_witness_controls
 live tests/coverage.rs::construct_corpus_executes_with_altered_witness_controls
 live tests/coverage.rs::property_path_corpus_executes_with_altered_witness_controls

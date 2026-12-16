@@ -566,6 +566,19 @@ fn order_lane_sequence_controls() {
 
 #[test]
 #[ignore = "requires the pinned native query toolchain"]
+fn order_lane_join_controls() {
+    let Some(gate) = support::gate("order_lane_join_controls", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_corpus_cases(|fixture| {
+        let id = fixture["id"].as_str().unwrap();
+        id.starts_with("seq-optional-") || id == "seq-minus"
+    });
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
 fn order_lane_numeric_controls() {
     let Some(gate) = support::gate("order_lane_numeric_controls", &["nargo", "bb"]) else {
         return;

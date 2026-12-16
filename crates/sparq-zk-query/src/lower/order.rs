@@ -26,7 +26,7 @@ impl Builder {
         let G::OrderBy { inner, expression } = inner else {
             return Ok(None);
         };
-        let input = self.pattern(inner, false)?;
+        let input = self.member_input(|b| b.pattern(inner, false))?;
         let schema = self.schema(input);
         let mut keys = Vec::new();
         for item in expression {

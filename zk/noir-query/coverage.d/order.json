@@ -918,6 +918,134 @@
       }
     },
     {
+      "id": "seq-optional-key",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?s { ?s <urn:p> ?v OPTIONAL { ?s <urn:q> ?k } } ORDER BY ?k ?s LIMIT 2",
+        "dataset": "<urn:a> <urn:p> <urn:z> .\n<urn:b> <urn:p> <urn:x> .\n<urn:c> <urn:p> <urn:y> .\n<urn:a> <urn:q> <urn:key> .\n",
+        "rows": 2,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:c>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-optional-capture",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?s { ?s <urn:p> ?v OPTIONAL { ?s <urn:q> ?k } FILTER NOT EXISTS { FILTER(?k = <urn:key>) } } ORDER BY DESC(?k) ?s LIMIT 2",
+        "dataset": "<urn:a> <urn:p> <urn:z> .\n<urn:b> <urn:p> <urn:x> .\n<urn:c> <urn:p> <urn:y> .\n<urn:a> <urn:q> <urn:key> .\n",
+        "rows": 2,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:c>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-optional-many",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?s { ?s <urn:p> <urn:one> OPTIONAL { ?s <urn:q> ?k } } ORDER BY DESC(?k) ?s LIMIT 2 OFFSET 1",
+        "dataset": "<urn:a> <urn:p> <urn:one> .\n<urn:b> <urn:p> <urn:one> .\n<urn:a> <urn:q> <urn:two> .\n<urn:a> <urn:q> <urn:three> .\n",
+        "rows": 2,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "<urn:a>"
+                ],
+                [
+                  "<urn:b>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-minus",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?s { ?s <urn:p> ?v MINUS { ?s <urn:q> ?m } } ORDER BY DESC(?v) ?s LIMIT 2",
+        "dataset": "<urn:a> <urn:p> <urn:z> .\n<urn:b> <urn:p> <urn:x> .\n<urn:c> <urn:p> <urn:y> .\n<urn:a> <urn:q> <urn:key> .\n",
+        "rows": 2,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "<urn:c>"
+                ],
+                [
+                  "<urn:b>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
       "id": "seq-nested",
       "status": "passing",
       "fixture": {
@@ -2591,6 +2719,10 @@
         "seq-mixed",
         "seq-language",
         "seq-unbound",
+        "seq-optional-key",
+        "seq-optional-capture",
+        "seq-optional-many",
+        "seq-minus",
         "seq-nested",
         "seq-desc",
         "seq-asc",

@@ -148,6 +148,12 @@ filters, aliases and groups. A private inner join uses the product of its
 input bounds unless the query gives a tighter limit. A direct scan contributes
 at most one match per row when the other input binds its entire variable
 tuple. Scans with different fixed predicates split the quad budget.
+A private sort over OPTIONAL keeps all matching extensions and one
+fallback for each unmatched left row. Its hidden unbound keys sort
+before bound keys in ascending order. MINUS checks both complete inputs
+and can only remove left rows. Correlated EXISTS predicates in the sort
+input need one check per private input slot. The resulting program must
+fit the public plan size limit.
 A UNION adds its input bounds, including public VALUES.
 HAVING checks the full group table before filtering. An ordered subquery
 inside ASK retains the window even when the Boolean answer has one slot.

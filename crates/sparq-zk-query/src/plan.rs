@@ -520,29 +520,51 @@ impl Plan {
         node.dataset_pattern().is_some() && self.keys_from_one_scan(other, &node.output.variables)
     }
 
-    fn join_member_bound(&self, left: NodeId, right: NodeId, a: u32, b: u32) -> u32 {
+    fn join_member_bound(
+        &self,
+        left: NodeId,
+        right: NodeId,
+        a: u32,
+        b: u32,
+        optional: bool,
+    ) -> u32 {
         let left_unique = self.unique_scan_match(left, right);
         let right_unique = self.unique_scan_match(right, left);
+        let disjoint = matches!(
+            (self.fixed_predicate(left), self.fixed_predicate(right)),
+            (Some(p), Some(q)) if p != q
+        );
+        let domain = self.quad_bound();
+        if optional {
+            // Each left row contributes its matches or one fallback. With
+            // unique left keys, each right row can match only once, and
+            // at least one fallback disappears if there are any matches.
+            if right_unique || b <= 1 {
+                return a;
+            }
+            if left_unique {
+                let rows = a.saturating_add(b - 1);
+                return if disjoint { rows.min(domain) } else { rows };
+            }
+        }
         let rows = match (left_unique, right_unique) {
             (true, true) => a.min(b),
             (true, false) => b,
             (false, true) => a,
             (false, false) => a.saturating_mul(b),
         };
-        // Unequal predicates consume disjoint subsets of the quad budget.
+        if !disjoint {
+            return rows;
+        }
         // A one-to-one join spends two quads per pair. Otherwise the
-        // largest product occurs at the most even split.
-        match (self.fixed_predicate(left), self.fixed_predicate(right)) {
-            (Some(p), Some(q)) if p != q => {
-                let domain = self.quad_bound();
-                let half = domain / 2;
-                if left_unique && right_unique {
-                    rows.min(half)
-                } else {
-                    rows.min(half * domain.div_ceil(2))
-                }
-            }
-            _ => rows,
+        // largest product occurs at the most even split. OPTIONAL also
+        // allows the entire quad budget on the left with an empty right.
+        let half = domain / 2;
+        if left_unique && right_unique {
+            rows.min(half)
+        } else {
+            let pairs = half * domain.div_ceil(2);
+            rows.min(if optional { pairs.max(a) } else { pairs })
         }
     }
 
@@ -559,7 +581,7 @@ impl Plan {
                 let ground = self.nodes[input as usize].output.variables.is_empty();
                 (if ground { 1 } else { domain }, true)
             }
-            Operator::Unit => (1, false),
+            Operator::Unit | Operator::Closed(C::Unit { .. } | C::Capture { .. }) => (1, false),
             Operator::Values(ref rows) => (rows.len() as u32, false),
             Operator::Closed(C::Group { ref keys, .. }) if keys.is_empty() => (1, false),
             Operator::Closed(C::Group {
@@ -572,23 +594,32 @@ impl Plan {
             Operator::Project(input)
             | Operator::Distinct(input)
             | Operator::Filter(input, _)
-            | Operator::Closed(
+            | Operator::Closed(C::Extend {
+                input,
+                context: None,
+                ..
+            }) => self.reserve_members(input),
+            Operator::Closed(
                 C::Filter {
                     input,
+                    ref predicate,
                     context: None,
-                    ..
-                }
-                | C::Extend {
-                    input,
-                    context: None,
-                    ..
                 }
                 | C::BindBoolean {
                     input,
+                    ref predicate,
                     context: None,
                     ..
                 },
-            ) => self.reserve_members(input),
+            ) => {
+                // A semijoin can inspect a larger table than it emits.
+                let mut rights = Vec::new();
+                predicate.inputs(&mut rights);
+                for right in rights {
+                    self.reserve_members(right);
+                }
+                self.reserve_members(input)
+            }
             Operator::Closed(C::PathMatch { input, ref ends }) => {
                 // A repeated variable keeps only the diagonal of the closure.
                 let diagonal = ends[0] == ends[1];
@@ -641,10 +672,30 @@ impl Plan {
                 let (b, rhs) = self.reserve_members(right);
                 (a.saturating_add(b), lhs || rhs)
             }
-            Operator::Join(left, right) | Operator::Closed(C::Join { left, right }) => {
+            Operator::Closed(C::Minus { left, right }) => {
+                // Every right row can remove a left row, none can add one.
+                let (a, lhs) = self.reserve_members(left);
+                let (_, rhs) = self.reserve_members(right);
+                (a, lhs || rhs)
+            }
+            Operator::Join(left, right)
+            | Operator::Closed(
+                C::Join { left, right }
+                | C::LeftJoin {
+                    left,
+                    right,
+                    context: None,
+                    ..
+                },
+            ) => {
+                let optional = matches!(
+                    self.nodes[input as usize].operator,
+                    Operator::Closed(C::LeftJoin { .. })
+                );
                 let (a, lhs) = self.reserve_members(left);
                 let (b, rhs) = self.reserve_members(right);
-                (self.join_member_bound(left, right, a, b), lhs || rhs)
+                let rows = self.join_member_bound(left, right, a, b, optional);
+                (rows, lhs || rhs)
             }
             _ => (self.nodes[input as usize].output.capacity, false),
         };
@@ -696,6 +747,11 @@ impl Plan {
         {
             self.reserve_members(self.result);
         }
+        self.apply_member_bounds()?;
+        crate::plan_closed::check_capture_rows(self)
+    }
+
+    pub(crate) fn apply_member_bounds(&mut self) -> Result<(), crate::Error> {
         self.member_scans.clear();
         let dataset = self.quad_bound();
         for (&index, &scans) in &self.member_domains {
