@@ -35,19 +35,17 @@ specification.
     identities and openings in hidden and revealed mode.],
   [Unit tests of `crates/sparq-zk/src/hbs.rs` and `crates/sparq-merkle-suite/src/hbs.rs`],
   [Tweak packing, digits and checksum, signing and verification, refusal of a reused or
-    unrecorded leaf and refusal of altered signatures and keys
+    unrecorded leaf and rejection of invalid signatures and keys
     (#link("../zk-signature-algorithms/#sec-sig-hbs")[Section 2.2 of Poseidon2 Signature
     Algorithms for Verifiable Credentials]), and the length and prefix of the Multikey
     (#link("../zk-signature-algorithms/#sec-sig-keys")[Section 2.3 of Poseidon2 Signature
     Algorithms for Verifiable Credentials]).],
   [`crates/sparq-zk/tests/hbs_noir_vectors.rs` and the tests in
     `zk/compose/compose_core/src/hbs.nr`],
-  [The Rust test generates signatures of the native signer at leaf indices 0 and 3 of one
-    key and checks that the circuit library's fixture holds them. The Noir tests verify
-    those signatures in the circuit library and refuse an altered message, chain value,
-    randomiser, path value, leaf index within the tree and key identifier. A separate Noir
-    test, on a small instance of height 3 with other chain parameters, refuses the leaf
-    index 13, beyond that tree, at its range check.],
+  [The Rust test checks fixture agreement with the native signer at leaf indices
+    0 and 3. The Noir tests expect verification of both signatures. Negative
+    controls cover message and signature integrity, key identity and leaf
+    indices. Expect refusal, including for out-of-range indices in the small tree.],
 )
 Table 10: test files.
 
@@ -57,30 +55,24 @@ The test-vector plan adds the following cases.
 
 + For each member, one JSON-LD credential with proof options, canonical quads,
   canonical configuration, salt, leaves, roots, message, `proofValue` and the
-  verification result (#link("../zk-merkle-cryptosuite/#req-mrk-43")[MRK-43] through #link("../zk-merkle-cryptosuite/#req-mrk-49")[MRK-49]). For
-  `eddsa-sha256-merkle-2026`, Add Proof of #link("https://www.w3.org/TR/2025/REC-vc-data-integrity-20250515/")[\[VC-DATA-INTEGRITY\]] on the credential
-  with the values 18 and 19 of item 5 gives a document that Verify Proof accepts, and
-  Add Proof on that document raises `PROOF_GENERATION_ERROR` (#link("../zk-merkle-cryptosuite/#req-mrk-42")[MRK-42]). Add
-  Proof Set/Chain without `previousProof` on that document also raises
-  `PROOF_GENERATION_ERROR`, because it restores `proof` before it calls Add Proof.
+  verification result (#link("../zk-merkle-cryptosuite/#req-mrk-43")[MRK-43] through #link("../zk-merkle-cryptosuite/#req-mrk-49")[MRK-49]).
+  For `eddsa-sha256-merkle-2026` the #link("https://www.w3.org/TR/2025/REC-vc-data-integrity-20250515/")[\[VC-DATA-INTEGRITY\]]
+  cases cover Add Proof and Verify Proof with the credential of item 5
+  (values 18 and 19). Expect successful verification. For existing proofs
+  under #link("../zk-merkle-cryptosuite/#req-mrk-42")[MRK-42], expect
+  `PROOF_GENERATION_ERROR` in the Add Proof and Add Proof Set/Chain refusal cases.
 + A secured document for each refusal under #link("../zk-merkle-cryptosuite/#req-mrk-39")[MRK-39], #link("../zk-merkle-cryptosuite/#req-mrk-3")[MRK-3],
   #link("../zk-merkle-cryptosuite/#req-mrk-4")[MRK-4], #link("../zk-merkle-cryptosuite/#req-mrk-5")[MRK-5], #link("../zk-merkle-cryptosuite/#req-mrk-29")[MRK-29] and #link("../zk-merkle-cryptosuite/#req-mrk-30")[MRK-30], an input
-  exceeding a declared #link("../zk-merkle-cryptosuite/#req-mrk-28")[MRK-28] limit, and a document whose context repeats an
-  equivalent definition of a proof term, accepted when the quads of #link("../zk-merkle-cryptosuite/#req-mrk-29")[MRK-29] and
-  #link("../zk-merkle-cryptosuite/#req-mrk-30")[MRK-30] result. A quad with a triple term and a quad with a literal that has a
-  base direction, supplied directly to the check of #link("../zk-term-encodings/#req-enc-2")[ENC-2], since conversion
-  from JSON-LD produces no triple term and step 3 of Transformation refuses a base
-  direction first. A document with a value that has a base direction, as a test of that
-  step 3. Paired Create Proof and Verify Proof cases for a value with language tag
-  `en_US`, for which Create Proof raises `PROOF_TRANSFORMATION_ERROR` and Verify Proof,
-  given a proof over the quads without that statement, raises it under step 3 of
-  #link("../zk-merkle-cryptosuite/#req-mrk-44")[MRK-44], and for `en-US`, whose statement the canonical quads keep with tag
-  `en-us`. A document with a value object of type `rdf:dirLangString`, for which Create
-  Proof raises `PROOF_TRANSFORMATION_ERROR` and Verify Proof raises it under step 3 of
-  #link("../zk-merkle-cryptosuite/#req-mrk-44")[MRK-44]. A credential with the property `https://example.org/note` whose `@json`
-  value is the string `"</script>"`, supplied once with the slash escaped and once without:
-  both conversions give the lexical form `"</script>"`, and for fixed salt and
-  configuration both give the same signed message.
+  exceeding a declared #link("../zk-merkle-cryptosuite/#req-mrk-28")[MRK-28] limit,
+  and acceptance of equivalent context definitions that give the required quads.
+  The #link("../zk-term-encodings/#req-enc-2")[ENC-2] cases cover rejection of
+  triple terms and base directions. Transformation step 3 also covers base
+  directions. For invalid language tags and `rdf:dirLangString` value objects,
+  expect `PROOF_TRANSFORMATION_ERROR` in Create Proof and at Verify Proof step 3
+  (#link("../zk-merkle-cryptosuite/#req-mrk-44")[MRK-44]). The canonical quads
+  retain a valid `en-US` tag as `en-us`. Equivalent JSON spellings of the
+  `@json` string `"</script>"` give the same lexical form and, for fixed salt
+  and configuration, the same signed message.
 + One literal per row of Table 3 of
   #link("../zk-term-encodings/#sec-enc-key-classes")[RDF Term Encodings and Primitive
   Profiles for Zero-Knowledge Proofs] that each key profile and the legacy reading can
@@ -118,38 +110,33 @@ The test-vector plan adds the following cases.
   policy that accepts both issuers, over the credential with the values 18 and 19 issued
   once by `<urn:I>` and once by `<urn:J>`: each issuance gives an empty run, and the answer
   is true for the first and false for the second (#link("../zk-merkle-cryptosuite/#req-mrk-56")[MRK-56]). For the first, a
-  selection of no path also gives true. Include one secured document violating
-  each of the first three conditions of #link("../zk-merkle-cryptosuite/#req-mrk-58")[MRK-58]. For the fourth,
-  supply two equal index keys directly to the ordering operation, since
-  obtaining them from distinct quads would require a collision. The credential above,
-  alone and with an added named graph `<urn:empty>` that holds no triple, gives the same
-  canonical quads, and both pass #link("../zk-merkle-cryptosuite/#req-mrk-58")[MRK-58] and step 4 of Convert Payload, started
-  from the payload or from the quads. With one triple in `<urn:empty>`, issuance refuses
-  under condition 1 and both procedures refuse at step 4.
+  selection of no path also gives true. The plan covers all four refusal
+  conditions of #link("../zk-merkle-cryptosuite/#req-mrk-58")[MRK-58], including
+  index key uniqueness. Empty named graphs leave the canonical quads unchanged.
+  Expect issuance and Convert Payload step 4 to accept that case and reject
+  nonempty named graphs. Conversion covers both the payload and the quads.
 + The content values of two credentials with the same quads under different
   salts (#link("../zk-merkle-cryptosuite/#req-mrk-35")[MRK-35]).
 + For `lms-poseidon2-merkle-2026`, a signature on one message with its `Q`, digits and
-  path (#link("../zk-signature-algorithms/#req-sig-3")[SIG-3], #link("../zk-signature-algorithms/#req-sig-4")[SIG-4]), refusals of a signature with $q >= 2^20$,
-  with a field element at least `r`, with one chain value changed and with one path value
-  changed, and a signer that refuses a second signature with one leaf
-  (#link("../zk-signature-algorithms/#req-sig-5")[SIG-5]). Two signers that expect the same record value: one reserves and
-  signs, the other is refused. A signer interrupted after its reservation: the record
-  stays at its advanced value, and the reserved and the skipped leaves are refused
-  afterwards. An issuing processor given a provisioned key whose shared record stands at
-  3: it signs with leaf 3 or above and refuses leaves 0 to 2
-  (#link("../zk-merkle-cryptosuite/#req-mrk-64")[MRK-64]). A
-  credential with the object `"2000-02-29T00:00:00Z05:30"^^xsd:dateTime`, whose leaf,
-  root and message use the key of class `0x00` (#link("../zk-term-encodings/#req-enc-4")[ENC-4]).
-+ For `eddsa-sha256-merkle-2026` and `schnorr-poseidon2-merkle-2026`, one unsecured
-  document refused under #link("../zk-merkle-cryptosuite/#req-mrk-62")[MRK-62] for each
-  listed code point or range (U+0000 to U+0009, U+000B, U+000C, U+000E to U+001F, U+007F,
-  U+FFFE, U+FFFF), using U+0009 for the range U+0000 to U+0009, with clean proof options:
-  Create Proof raises `PROOF_TRANSFORMATION_ERROR`. The same documents secured with a proof
-  that passes steps 4 to 7 of #link("../zk-merkle-cryptosuite/#req-mrk-44")[MRK-44]:
-  Verify Proof raises `PROOF_TRANSFORMATION_ERROR` under its step 3. A whole-tree opening
-  with a checked configuration of the U+0009 document refuses under
-  #link("../zk-merkle-cryptosuite/#req-mrk-63")[MRK-63]. One accepted credential whose
-  literals contain LF, CR, `"` and `\`.
+  path (#link("../zk-signature-algorithms/#req-sig-3")[SIG-3],
+  #link("../zk-signature-algorithms/#req-sig-4")[SIG-4]). Expect rejection for
+  indices and field elements outside their ranges and for invalid chains and
+  paths. The #link("../zk-signature-algorithms/#req-sig-5")[SIG-5] cases cover
+  concurrent reservations, interruption and leaf reuse. Expect one successful
+  reservation per contested record value and refusal of reuse. After an
+  interruption following reservation, the advanced record persists and the
+  signer refuses reserved and skipped leaves. For a provisioned key, signing
+  starts at or above the recorded index
+  (#link("../zk-merkle-cryptosuite/#req-mrk-64")[MRK-64]). The
+  #link("../zk-term-encodings/#req-enc-4")[ENC-4] timezone case expects the
+  class `0x00` key for an ill-typed date-time in the leaf, root and message.
++ For `eddsa-sha256-merkle-2026` and `schnorr-poseidon2-merkle-2026`, the
+  document cases cover each code point or range in
+  #link("../zk-merkle-cryptosuite/#req-mrk-62")[MRK-62]. Expect
+  `PROOF_TRANSFORMATION_ERROR` from Create Proof and from Verify Proof step 3
+  (#link("../zk-merkle-cryptosuite/#req-mrk-44")[MRK-44]) and refusal of an
+  invalid whole-tree opening under #link("../zk-merkle-cryptosuite/#req-mrk-63")[MRK-63].
+  The accepted literals include LF, CR, `"` and `\`.
 
 === Implementation status (Status of This Document, Section 2.5 and Appendix B) <impl-mrk-status>
 
@@ -191,15 +178,14 @@ task.
     with the signature of `sparq-zk`, module `hbs`, at commit `9e28048d8`. The caller
     supplies a function `reserve(id, expected, next)` that atomically compares and
     durably advances the next usable leaf index that #link("../zk-signature-algorithms/#req-sig-5")[SIG-5] requires, selected
-    in the caller's store by the key identifier. The interface requires a distinct
-    identifier for each key\; drawing it uniformly under #link("../zk-signature-algorithms/#req-sig-5")[SIG-5] does not check
-    that the store holds no index for it.], [The circuit library
+    in the caller's store by the key identifier. Each key requires a distinct
+    identifier.], [The circuit library
     (`zk/compose/compose_core`, module `hbs`, and `zk/noir-query/core`, module
     `suite_pq`) and the circuit proof method, by whole-tree opening in hidden mode.],
     [Table 10 for the native signature and the circuit library. In
-    `crates/sparq-zk-query`, separately: generated programs of six queries executed, with
-    an altered result refused; one program with an altered randomiser refused; one
-    proof without credential checks created and verified, skipped by default.],
+    `crates/sparq-zk-query`, six generated query programs cover result checks.
+    A separate case covers signature integrity. Expect refusal in the negative cases.
+    An opt-in test covers proof creation and verification without credential checks.],
   [`schnorr-poseidon2-merkle-pos-2026`], [yes], [pending: module
     `indexed` of `sparq-merkle-suite`, in a change under review], [pending: path and
     range openings in the circuit library, in the same change], [pending],
@@ -237,13 +223,10 @@ that it issues therefore agree with the reading of #link("../zk-term-encodings/#
 `created` value of the proof configuration takes the reading of
 #link("https://www.w3.org/TR/2012/REC-xmlschema11-2-20120405/")[\[XMLSCHEMA11-2\]].
 
-At sparq commit `941bc2de2`, of the code that verifies Ed25519 issuer signatures only the
-module `sha256_salted` of `sparq-merkle-suite`, for `eddsa-sha256-merkle-salted-2026`,
-checks that the key bytes are the canonical encoding of their point, as
-#link("../zk-term-encodings/#req-enc-12")[ENC-12] requires. The module `sha256`, for
-`eddsa-sha256-merkle-2026`, and the authorization table of the zkVM relation model
-(`zk/sparql-evaluator/model`) check only that the point has order greater than 8.
-
-At commit `941bc2de2` neither `eddsa-sha256-merkle-2026` nor
-`schnorr-poseidon2-merkle-2026` implements
-#link("../zk-merkle-cryptosuite/#req-mrk-62")[MRK-62].
+At sparq commit `941bc2de2`, the `sha256_salted` module of
+`sparq-merkle-suite` covers Ed25519 key encoding for
+`eddsa-sha256-merkle-salted-2026`. Conformance to
+#link("../zk-term-encodings/#req-enc-12")[ENC-12] remains unestablished for
+the `sha256` module and the zkVM authorization table (`zk/sparql-evaluator/model`).
+Evidence for #link("../zk-merkle-cryptosuite/#req-mrk-62")[MRK-62] remains
+open for `eddsa-sha256-merkle-2026` and `schnorr-poseidon2-merkle-2026`.

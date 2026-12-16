@@ -60,7 +60,7 @@
   This section is non-normative.
 
   Two proof methods answer #cite("ZKSPARQL-ANSWERS") requests that list issuer keys and allow `disclosed` mode.
-  Full disclosure (`eddsa-rdfc-2022`, `ecdsa-rdfc-2019`) delivers whole credentials and proves exact ASK or SELECT answers. The holder and verifier can agree on the dataset in advance.
+  In this draft, full disclosure (`eddsa-rdfc-2022`, `ecdsa-rdfc-2019`) delivers whole credentials and proves exact ASK or SELECT answers. The holder and verifier can agree on the dataset in advance.
   Selective disclosure (`ecdsa-sd-2023`, `bbs-2023`) delivers mandatory and selected statements and establishes `true` for positive ASK queries.
   Classical and quantum assurances depend on the cryptosuite and hash.
 ]
@@ -148,7 +148,7 @@ For each method IRI and configuration, conformance requires the class condition 
   [#decl("2")],[Proof],[`Verify` recomputes the statement from whole credentials and a salt.],[The proof carries derived credentials and a salt.],
   [#decl("3")],[Verifier],both[Anyone with the stored request, the statement, the method proof and the fixed context copies],
   [#decl("4")],[Queries],both[For SPARQL 1.2 (@sec-disc-queries), FD declares no exclusions and SD declares two (#mreq("VCQ-ANS-6")). #mreq("VCQ-ANS-7") governs datatypes and value spaces.],
-  [#decl("5")],[Result in `disclosed`],[Exact answer],[Contained result, ASK `true`],
+  [#decl("5")],[Result in `disclosed`],[Exact answer for the registered FD rows],[Contained result, ASK `true`],
   [#decl("6")],[Trust],both[@sec-disc-sec-trust and @tab-security],
   [#decl("7")],[Disclosure],both[FD reveals whole credentials and SD reveals views with derived proofs. Both reveal the salt (@sec-disc-priv-learns, @sec-disc-priv-link).],
   [#decl("8a")],[Compatibility],both[For all supported rows in @tab-compat, the context loader (#msec("sec-issuance-model")) uses only #mreq("VCQ-DOC-3") protocol copies. Obtain Credential Graph refuses credentials naming other contexts anywhere. Adding a copy requires a new method IRI.],
@@ -182,7 +182,7 @@ For each method IRI and configuration, conformance requires the class condition 
     #cite("VC-DI-ECDSA")],[SD],[`vcq:DataIntegritySd` P-256 `zDna…`],[The derived proof’s `proofScopedPublicKey` (`0x80 0x24` followed by the 33-byte compressed point) identifies the base proof. The proof lacks request binding.],
   [`bbs-2023` \
     #cite("VC-DI-BBS")],[SD],[`vcq:DataIntegritySd` BLS12-381 G2 header `0xeb01`],[This row supports only the baseline feature option with the BLS12-381-SHA-256 ciphersuite #cite("CFRG-BBS"). Without a base-proof identity, #rref("DISC-12") permits one credential per issuer. The presentation header binds `h` (#rref("DISC-18")).],
-),caption:[Registered suites with FD `whole` coverage (#mreq("VCQ-DAT-4")) and SD `view` coverage (#mreq("VCQ-ANS-3"))]) <tab-suites>
+),caption:[Registered v2 suites with FD `whole` coverage (#mreq("VCQ-DAT-4")) and SD `view` coverage (#mreq("VCQ-ANS-3")). See @tab-compat for local v1 support.]) <tab-suites>
 ]
 
 A registration adds a complete row with a new `suite` value to @tab-suites. It gives an assurance level under #mreq("VCQ-MTH-6") for each applicable property.
@@ -248,41 +248,46 @@ A direct call to `Prove` tests both exclusions at step 1.
 
 == Compatibility, issuance link and credential checks <sec-disc-suites>
 
+The first five columns of @tab-compat describe the draft. The remaining columns are informative.
+
+#note[At `4b18f3d58`, each suite and variant identifies an exported entry point in `proof-methods/answers` (Table 9 of #cite("ZKSPARQL-IMPL")). Full and Selective denote the internal variants `Reevaluation::Full` and `Reevaluation::Selective`. Both use listed keys and `disclosed` mode. The #link("https://w3id.org/sparq/vcq/vectors/index.json")[vector index] lists the v2 set as unpublished. See @sec-disc-vectors for repository fixtures.]
+
 #compact[
 #let span(n,body) = table.cell(rowspan:n,body)
-#let unsupported(n) = (
-  span(n,[None]),table.cell(colspan:3,rowspan:n)[—],span(n,[No]),span(n,[None]))
-#let supported(method) = (
-  span(2,method),span(2,[Listed \ keys]),span(2,[`disclosed`]),span(2,[`Verify`]),span(2,[RDF \ form]))
-#figure(table(columns:(auto,auto,auto,auto,auto,auto,auto,1fr),inset:2pt,
-  table.header([Profile],[Identifier and key],[Method],[Policy],[Mode],[Entry \ point],[In \ sparq],[Test vector]),
-  span(3,[`vcq:DataIntegrityRdfc`]),[`eddsa-rdfc-2022` Ed25519],..supported([FD]),[None],
-  [`ecdsa-rdfc-2019` P-256],[One published credential],
-  [`ecdsa-rdfc-2019` P-384 (a)],..unsupported(2),
-  [`vcq:DataIntegrityJcs`],[`eddsa-jcs-2022` (b)],
-  span(2,[`vcq:DataIntegritySd`]),[`ecdsa-sd-2023` P-256],..supported([SD]),
-  span(2,[The profile check (#msec("sec-profile-sd")) verifies two published derived proofs per suite.]),
-  [`bbs-2023` (baseline)],
-  span(3,[`vcq:JoseCose` (c)]),[`EdDSA`],..unsupported(10),
-  [`ES256`],
-  [`ES384`],
-  span(6,[`vcq:MerkleRoot` (d)]),[`eddsa-sha256-merkle-2026`],
-  [`eddsa-sha256-merkle-salted-2026`],
-  [`schnorr-poseidon2-merkle-2026`],
-  [`lms-poseidon2-merkle-2026`],
-  [`mldsa44-sha256-merkle-2026`],
-  [`schnorr-poseidon2-merkle-pos-2026`],
-  [`vcq:Columns` (e)],[`schnorr-poseidon2-columns-v2`],
-),caption:[Compatibility (#mreq("VCQ-MTH-8")). Dashes mean inapplicable. The last two columns are informative (`proof-methods/answers` at `93c687c`, RDF vectors).]) <tab-compat>
+#let unsupported = ([No],[—],[—])
+#let unavailable = ([—],[—],[—],[—])
+#let registered(method) = (method,[Listed],[`disclosed`])
+#figure(table(columns:(auto,1fr,auto,auto,auto,auto,auto,auto,auto),inset:2pt,
+  table.header([Profile],[Identifier and key],[v2],[Policy],[Mode],[Local entry \ by variant],[sparq v1],[Vectors],[Fixtures]),
+  span(3,[`vcq:DataIntegrityRdfc`]),[`eddsa-rdfc-2022` Ed25519],..registered([FD]),[Full],[Exact],[Pending],[Local],
+  [`ecdsa-rdfc-2019` P-256],..registered([FD]),[Full],[Exact],[Pending],[Published],
+  [`ecdsa-rdfc-2019` P-384 (a)],..unsupported,..unavailable,
+  [`vcq:DataIntegrityJcs`],[`eddsa-jcs-2022` (b)],..unsupported,..unavailable,
+  [Local RDFC],[`mldsa44-rdfc-2024` (f)],..unsupported,[Full],[Exact],[—],[Local],
+  span(2,[`vcq:DataIntegritySd`]),[`ecdsa-sd-2023` P-256 (g)],..registered([SD]),[Full \ Selective],[Contained \ Contained],[Pending],[Local \ Published],
+  [`bbs-2023` baseline (g)],..registered([SD]),[Full \ Selective],[Exact \ Contained],[Pending],[Local \ Published],
+  span(3,[`vcq:JoseCose` (c)]),[`EdDSA`],..unsupported,..unavailable,
+  [`ES256` (`vc+jwt`)],..unsupported,[Full],[Exact],[—],[Local],
+  [`ES384`],..unsupported,..unavailable,
+  span(6,[`vcq:MerkleRoot` (d)]),[`eddsa-sha256-merkle-2026`],..unsupported,[Full],[Exact],[—],[Local],
+  [`eddsa-sha256-merkle-salted-2026`],..unsupported,..unavailable,
+  [`schnorr-poseidon2-merkle-2026`],..unsupported,..unavailable,
+  [`lms-poseidon2-merkle-2026`],..unsupported,..unavailable,
+  [`mldsa44-sha256-merkle-2026`],..unsupported,..unavailable,
+  [`schnorr-poseidon2-merkle-pos-2026`],..unsupported,..unavailable,
+  [`vcq:Columns` (e)],[`schnorr-poseidon2-columns-v2`],..unsupported,..unavailable,
+),caption:[Compatibility (#mreq("VCQ-MTH-8")). Read paired variants, results and fixtures in order. Dashes mean inapplicable.]) <tab-compat>
 ]
 
 #table(columns:(auto,1fr),
   [Case],[Conditions for support],
   [(a)],[P-384 needs an FD row for two signed SHA-384 digests and a 49-byte key.],
   [(b)],[Both signed hashes cover JSON Canonicalization Scheme (JCS) forms. FD needs a row specifying its own tag, the signed JCS inputs, their binding to the converted graph and the ordering and commitment hashes.],
-  [(c)],[Issuer records omit the JOSE or COSE envelope’s signing input. FD needs a row that hashes that input into the commitment.],
+  [(c)],[FD needs a row that commits to the JOSE or COSE signing input for each algorithm and envelope.],
   [(d)],[FD needs a row that hashes the signed salted message into the commitment. The Merkle profile has `whole` coverage #cite("ZK-MERKLE-CRYPTOSUITE"). SD needs a new profile or coverage extension defining a derived view and its coverage. Only `schnorr-poseidon2-merkle-pos-2026` supports path openings (#mrk("MRK-54"), #mrk("MRK-56")). The other five need a new member supporting partial openings (#mrk("MRK-57")).],
   [(e)],[FD needs a columnar row specifying its own tag, a Baby Jubjub key encoding and a commitment hashing the signed columnar message. SD needs a profile defining authenticated views and their coverage #cite("ZK-COLUMNAR-CREDENTIALS").],
+  [(f)],[ML-DSA-44 needs an issuance profile and an FD row defining key encoding, verification and commitment inputs.],
+  [(g)],[Each FD row needs whole-credential coverage and exact results.],
 )
 
 `Verify` establishes the issuance link (#mreq("VCQ-ISS-4")) by recomputation through Build Input Dataset (Build, #msec("sec-alg-dataset")). Build runs Obtain Credential Graph with authorized keys for every disclosed credential and assembles the returned graphs.
@@ -303,7 +308,7 @@ Queries can read signed status, validity periods and holder identifiers. The ver
   [`parameters`],both[`{}`],[Fixed limits],
   [`profile`],[`"credentialGraphs"`],[`"positiveDisclosed"`],[@tab-grammar column],
   [`suite`],[FD suite string],[SD suite string],[@tab-suites identifier],
-),caption:[Entry parameters]) <tab-parameters>
+),caption:[v2 entry parameters. For the local v1 offer see @sec-disc-status.]) <tab-parameters>
 
 #figure(table(columns:(auto,1fr,auto),
   table.header([Row],[Quantity per method proof unless stated],[Limit]),
@@ -695,27 +700,29 @@ This section is non-normative.
 #figure(table(columns:(auto,1fr,2fr),
   [File],[Operation],[Coverage],
   [`vectors.rs`],[SD derived proofs],[Two published examples per suite verify. Changed components fail. BBS uses published headers.],
-  [`vectors.rs`],[FD signatures],[Both FD suites verify the signed message `proofConfigurationHash ∥ documentHash`.],
-  [`answers.rs`],[`Prove`, `Verify`],[The exchange succeeds in all four SHA-256 configurations. Verification fails when the inputs change.],
+  [`vectors.rs`],[FD signatures],[Signing inputs cover `proofConfigurationHash ∥ documentHash` for both registered FD suites and local ML-DSA-44.],
+  [`answers.rs`],[`Prove`, `Verify`],[Three RDFC suites pass FD and both selective suites pass SD. Changed inputs fail.],
+  [`issuance.rs`],[Local FD],[All seven suites match the commitment from `ZkVm::development()` (development replay). Changes to the document or proof fail.],
   [`answers.rs`],[`ecdsa-sd-2023` refusals],[The prover refuses unsupported constructs and queries false on views. Check Result rejects presented `false`.],
-  [`answers.rs`],[P-256 FD Verify, Commit],[The published credential passes. Its commitment matches the zkVM commitment.],
-),caption:[RDF tests in `proof-methods/answers/tests` at `93c687c`]) <tab-vectors>
+  [`answers.rs`],[P-256 FD Verify, Commit],[The published credential passes. Its commitment matches development replay.],
+),caption:[Tests in `proof-methods/answers/tests` at `4b18f3d58`]) <tab-vectors>
 
 = Implementation status <sec-disc-status>
 This section is non-normative.
 
-sparq tracks conformance tasks by requirement identifier #cite("ZKSPARQL-IMPL").
+The local v1 methods use SHA-256 as their in-proof hash. #cite("ZKSPARQL-IMPL") compares the adapter with v2.
 
 #figure(table(columns:(1fr,1fr),
   [Part],[Implementation],
-  [Request, presentation, entry],[The prototype uses local types.],
-  [Disclosed credentials],[The prototype uses N-Quads records. JSON-LD support is pending.],
+  [Request, presentation, entry],[The request digest covers the five required #rref("DISC-9") fields plus `resultKind` and binds each issuer key to its suite. Verification checks the presented kind against the declaration.],
+  [Disclosed credentials],[RDF records carry N-Quads and proof bytes. For ES256 the adapter preserves the encoded header and payload of the JSON Web Signature (JWS), verifies their original bytes and expands the JSON-LD payload. General JSON-LD input remains pending.],
   [Disclosure frame],[The prototype uses a local frame. Conformance to #rref("DISC-11") is unverified.],
   [Service steps],[`answers.rs` exercises method `Verify`. The prototype’s use of Verify Answer Presentation, including Resolve Issuer Policy and challenge consumption by Accept, remains unverified (#msec("sec-alg-verify"), steps 9, 13 and 15).],
-  [Configurations],[The prototype supports all four suites with SHA-256 as the only in-proof hash.],
-  [Graph names and labels],[The labels differ from @sec-disc-names.],
+  [Configurations],[For `ecdsa-sd-2023` and baseline `bbs-2023`, local FD derives proofs over all available statements.],
+  [Result kind],[Six FD paths, including baseline BBS, give exact answers. FD with `ecdsa-sd-2023` and both SD paths use `positiveDisclosed`. Evidence for these paths covers contained positive ASK answered `true`.],
+  [Graph names and labels],[The adapter uses Poseidon2 for graph names and numbers credentials from 1 in blank node labels.],
   [Result comparison],[Canonical comparison is pending.],
-),caption:[`proof-methods/answers`]) <tab-implementation>
+),caption:[`proof-methods/answers` at `4b18f3d58`]) <tab-implementation>
 
 = Requirement index <sec-disc-req-index>
 
