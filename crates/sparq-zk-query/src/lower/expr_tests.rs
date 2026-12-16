@@ -361,7 +361,7 @@ fn noir_samples_match_host_mirror() {
         ("bad", "integer", "1", "integer"),
         ("1200", "byte", "2", "integer"),
         (
-            "5192296858534827.628530496329220095",
+            "42535295865117307932.921825928971026431",
             "decimal",
             "1",
             "integer",
@@ -531,10 +531,10 @@ fn cell_alias_binding_keeps_rdf_identity() {
 #[test]
 fn numeric_inputs_cannot_shrink_past_capacity() {
     for text in [
-        "\"5192296858534827.628530496329220096\"^^xsd:decimal * 0",
-        "\"5192296858534827.628530496329220096\"^^xsd:decimal = 1",
-        "FLOOR(\"5192296858534827.628530496329220096\"^^xsd:decimal)",
-        "IF(\"5192296858534827.628530496329220096\"^^xsd:decimal,true,false)",
+        "\"42535295865117307932.921825928971026432\"^^xsd:decimal * 0",
+        "\"42535295865117307932.921825928971026432\"^^xsd:decimal = 1",
+        "FLOOR(\"42535295865117307932.921825928971026432\"^^xsd:decimal)",
+        "IF(\"42535295865117307932.921825928971026432\"^^xsd:decimal,true,false)",
     ] {
         assert_eq!(
             mirror::eval(&expression(text), &BTreeMap::new()),
@@ -568,7 +568,7 @@ fn invalid_derived_facets_precede_numeric_capacity() {
 
 #[test]
 fn computed_capacity_survives_boolean_forms_and_empty_membership() {
-    let cap = "(\"5192296858534827.628530496329220095\"^^xsd:decimal + 0.000000000000000001)";
+    let cap = "(\"42535295865117307932.921825928971026431\"^^xsd:decimal + 0.000000000000000001)";
     for text in [
         format!("{cap} IN ()"),
         format!("{cap} NOT IN ()"),

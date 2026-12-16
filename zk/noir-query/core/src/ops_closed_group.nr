@@ -51,22 +51,35 @@ struct Prepared<let A: u32> {
     errors: [bool; A], extremum: [bool; A],
 }
 
+// DISTINCT is per group and uses RDF identity for the operand.
+// A missing operand must not mask another row's expression error.
+pub(crate) fn selection<let A: u32, let V: u32, let G: u32>(
+    input: Table<A, V>, columns: [u32; G], values: [TermCell; A],
+    errors: [bool; A], spec: Aggregate,
+) -> [bool; A] {
+    let mut selected = [false; A];
+    for i in 0..A {
+        let mut duplicate = false;
+        if spec.distinct {
+            for j in 0..A {
+                let same = if spec.kind == 0 { same_row(input.rows[i], input.rows[j]) }
+                    else { same_term(values[i], values[j]) & (errors[i] == errors[j]) };
+                duplicate = duplicate | ((j < i) & (j < input.len) & same_group(input.rows[i], input.rows[j], columns) & same);
+            }
+        }
+        selected[i] = (i < input.len) & !duplicate;
+    }
+    selected
+}
+
 fn prepare<let A: u32, let V: u32, let G: u32>(
     input: Table<A, V>, columns: [u32; G], errors: [bool; A], spec: Aggregate, types: NumericTypes,
 ) -> Prepared<A> {
     let mut data = Prepared { values: [unbound(); A], selected: [false; A], numbers: [0; A],
         errors: [false; A], extremum: [false; A] };
     for i in 0..A { for v in 0..V { if v == spec.column { data.values[i] = input.rows[i][v]; } } }
+    data.selected = selection(input, columns, data.values, errors, spec);
     for i in 0..A {
-        let mut duplicate = false;
-        if spec.distinct {
-            for j in 0..A {
-                let same = if spec.kind == 0 { same_row(input.rows[i], input.rows[j]) }
-                    else { same_term(data.values[i], data.values[j]) & (errors[i] == errors[j]) };
-                duplicate = duplicate | ((j < i) & (j < input.len) & same_group(input.rows[i], input.rows[j], columns) & same);
-            }
-        }
-        data.selected[i] = (i < input.len) & !duplicate;
         let present = data.selected[i] & data.values[i].bound & !errors[i];
         // A missing variable is skipped. Failed expressions invalidate
         // SUM and AVG, while MIN and MAX skip them in the engine.

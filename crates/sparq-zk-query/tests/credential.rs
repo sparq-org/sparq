@@ -787,11 +787,11 @@ fn private_value_read_bounds_do_not_restrict_unrelated_source_identity() {
                 "\"{}1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                 "0".repeat(32)
             ),
-            Error::Capacity("read scalar lexical bytes".into()),
+            None,
         ),
         (
             "\"1\"^^<http://www.w3.org/2001/XMLSchema#long>".into(),
-            Error::Unsupported("N0 credential value datatype".into()),
+            Some(Error::Unsupported("N0 credential value datatype".into())),
         ),
     ] {
         let data = vec![authenticated::sign(
@@ -822,7 +822,7 @@ fn private_value_read_bounds_do_not_restrict_unrelated_source_identity() {
                 [3; 32],
                 authenticated::issuer_root()
             )
-            .unwrap_err(),
+            .err(),
             error
         );
     }

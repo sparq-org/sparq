@@ -60,8 +60,35 @@ fn scalar_shape_binds_folded_rdf_results() {
 fn values_join_cannot_specialize_a_column_left_open_by_undef() {
     let closed = r#"SELECT (UCASE(?x) AS ?v) { ?s <urn:p> ?x VALUES ?x {"alice" "bob"} }"#;
     let open = closed.replace(r#""bob""#, "UNDEF");
-    assert!(lower(closed, BOUNDS).is_ok());
-    assert!(matches!(lower(&open, BOUNDS), Err(Error::Unsupported(_))));
+    let closed = lower(closed, BOUNDS).unwrap();
+    let open = lower(&open, BOUNDS).unwrap();
+    assert_ne!(open.hash(), closed.hash());
+    let alice = Parameter::Term(oxrdf::Literal::new_simple_literal("ALICE").into());
+    assert!(closed.parameters().contains(&alice));
+    assert!(!open.parameters().contains(&alice));
+}
+
+#[test]
+fn private_iri_binds_base_and_shares_uri_alias() {
+    let query = "BASE <urn:a/> SELECT (IRI(?x) AS ?i) { ?s <urn:p> ?x }";
+    let iri = lower(query, BOUNDS).unwrap();
+    let uri = lower(&query.replace("IRI(", "URI("), BOUNDS).unwrap();
+    let changed = lower(&query.replace("urn:a/", "urn:b/"), BOUNDS).unwrap();
+    assert_eq!(iri.hash(), uri.hash());
+    assert_ne!(iri.hash(), changed.hash());
+}
+
+#[test]
+fn private_arithmetic_binds_constants_and_operator_order() {
+    let hash = |expr: &str| {
+        let query = format!("ASK {{ ?s <urn:p> ?x FILTER({expr}) }}");
+        lower(&query, BOUNDS).unwrap().hash()
+    };
+    let original = hash("?x - 2 - 1 = 2");
+    assert_ne!(original, hash("?x - 3 - 1 = 2"));
+    assert_ne!(original, hash("?x - (2 - 1) = 2"));
+    assert_ne!(original, hash("?x - 2 + 1 = 2"));
+    assert_ne!(hash("?x IN (1 / 0, 1)"), hash("?x IN (1 / 0, 2)"));
 }
 
 #[test]
@@ -334,5 +361,41 @@ fn optional_envelope_consumers_are_part_of_circuit_identity() {
             "consumer selection reused another key"
         );
         assert_eq!(plan.canonical_bytes(), plan.clone().canonical_bytes());
+    }
+}
+
+#[test]
+fn extended_plan_capability_bytes_are_stable() {
+    let prefix = b"sparq.noir-query.plan\0";
+    for (query, expected) in [
+        ("ASK {}", &[6][..]),
+        (
+            "SELECT (UCASE(?x) AS ?v) { ?s <urn:p> ?x }",
+            &[15, 13, 0, 0, 0],
+        ),
+        (
+            "SELECT (ABS(?x) AS ?v) { ?s <urn:p> ?x }",
+            &[15, 21, 0, 0, 0],
+        ),
+        (
+            "SELECT (UCASE(?x) AS ?u) (ABS(?x) AS ?v) { ?s <urn:p> ?x }",
+            &[15, 29, 0, 0, 0],
+        ),
+        (
+            "SELECT (SUM(?x) AS ?v) { ?s <urn:p> ?x }",
+            &[15, 53, 0, 0, 0],
+        ),
+        (
+            "SELECT (SUM(?x + 1) AS ?v) { ?s <urn:p> ?x }",
+            &[15, 183, 0, 0, 0],
+        ),
+        (
+            "ASK { ?s <urn:p> ?x FILTER(?x + 2 = 7) }",
+            &[15, 71, 0, 0, 0],
+        ),
+    ] {
+        let bytes = lower(query, BOUNDS).unwrap().canonical_bytes();
+        let payload = bytes.strip_prefix(prefix).expect("plan domain");
+        assert_eq!(&payload[..expected.len()], expected, "{query}");
     }
 }

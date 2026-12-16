@@ -684,10 +684,21 @@ fn expression_padding_does_not_evaluate_values() {
     assert(!result[0].value & result[0].is_error);
     assert(!result[1].value & result[1].is_error);
 }
-#[test(should_fail_with="expression capacity")]
-fn expression_active_rows_keep_their_value_capacity() {
-    let huge=expression_cell(1,1000000000000000000,11);
-    let _result=crate::ops_core_expr::evaluate(Table {rows:[[unbound()]],len:1},[huge],[expr_step(1,0,0,0,0)]);
+#[test]
+fn expression_signed_integer_boundary_keeps_ebv_and_order() {
+    let high = expression_cell(1, 9223372036854775807, 11);
+    let low = expression_cell(1, -9223372036854775808, 12);
+    let zero = expression_cell(1, 0, 13);
+    let table = Table { rows: [[high], [low], [zero]], len: 3 };
+    let load = expr_step(0, 0, 0, 0, 0);
+    let truth = crate::ops_core_expr::evaluate(table, [high], [load]);
+    let compare = crate::ops_core_expr::evaluate(
+        table, [high], [load, expr_step(1, 0, 0, 0, 0), expr_step(2, 0, 1, 0, 1)],
+    );
+    for i in 0..3 {
+        assert(!truth[i].is_error & (truth[i].value == (i != 2)));
+        assert(!compare[i].is_error & (compare[i].value == (i != 0)));
+    }
 }
 #[test(should_fail_with="expression opcode")]
 fn expression_empty_input_still_checks_its_instruction_structure() {

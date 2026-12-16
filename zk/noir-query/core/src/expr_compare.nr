@@ -13,7 +13,7 @@ pub global LE: u8 = 2;
 pub global GT: u8 = 3;
 pub global GE: u8 = 4;
 
-fn relation(eq: bool, lt: bool, gt: bool, op: u8) -> bool {
+pub(crate) fn relation(eq: bool, lt: bool, gt: bool, op: u8) -> bool {
     assert(op <= GE, "comparison name");
     if op == EQ {
         eq

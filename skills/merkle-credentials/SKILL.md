@@ -258,6 +258,13 @@ open_digest_credential_revealed}` or their `_mixed_` forms with
 signed root binds `P(kind, framed, 0)`, so leaves, root and identities equal the
 byte opening. Reopen a resource's bytes with `term::open_lexical` if a read needs them.
 
+For `open_digest_credential_revealed` and `open_digest_credential_keyed`,
+let Noir infer the object datatype and language capacities from the digest
+rows. These two capacities can differ from those of the creation and method
+openings. The query adapter uses `ops_core_profile::BoundedQuadOpening<R, L, D, G>`
+for explicit object limits and `QuadOpening<R, L>` for compact credentials.
+Use the same object bounds for all rows, padding and expression reads.
+
 Both fixture entry points expose the issuer-key coordinates and verifier-agreed
 configuration digest halves. Hidden mode returns nothing; revealed mode releases
 only the salted signed message. Raw metadata, terms, keys, count, root, salts and

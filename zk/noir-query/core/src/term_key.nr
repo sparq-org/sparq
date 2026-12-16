@@ -48,28 +48,34 @@ pub(crate) fn recompute<let L: u32>(text: BoundedVec<u8, L>, dt: Field) -> (u8, 
     if integer | (dt == DT_DECIMAL) { decimal(text, dt, integer) }
     else if (dt == DT_DOUBLE) | (dt == DT_FLOAT) {
         let (valid, nan, bits) = crate::term_float::parse(text, dt == DT_FLOAT);
-        if !valid { class_key(CLASS_NONE, 0) }
-        else if nan { class_key(CLASS_UNREPRESENTABLE, 0) }
-        else {
-            let bits = if (bits & 0x7fffffffffffffff) == 0 { 0 } else { bits };
-            let key = if (bits >> 63) == 1 { !bits } else { bits ^ 0x8000000000000000 };
-            class_key(CLASS_DOUBLE, key as Field * 0x100000000000000000000000000000000000000000000)
-        }
+        float_key(valid, nan, bits)
     }
     else if dt == DT_BOOLEAN {
         let yes = equals(text, "true".as_bytes()) | equals(text, "1".as_bytes());
         let no = equals(text, "false".as_bytes()) | equals(text, "0".as_bytes());
         class_key(if yes | no { CLASS_BOOLEAN } else { CLASS_NONE }, if yes { 0x10000000000000000000000000000000000000000000000000000000000 } else { 0 })
     }
-    else if dt == DT_STRING {
-        let mut prefix: Field = 0;
-        let mut nul = false;
-        for i in 0..L { if i < text.len() { nul = nul | (text.get_unchecked(i) == 0); } }
-        for i in 0..30 { prefix = prefix * 256 + at(text, i) as Field; }
-        class_key(if (text.len() > 30) | nul { CLASS_STRING_PREFIX } else { CLASS_STRING }, prefix)
-    }
+    else if dt == DT_STRING { string_key(text) }
     else if (dt == DT_DATETIME) | (dt == DT_DATE) { temporal(text, dt == DT_DATE) }
     else { class_key(CLASS_NONE, 0) }
+}
+
+pub(crate) fn float_key(valid: bool, nan: bool, bits: u64) -> (u8, Field) {
+    if !valid { class_key(CLASS_NONE, 0) }
+    else if nan { class_key(CLASS_UNREPRESENTABLE, 0) }
+    else {
+        let bits = if (bits & 0x7fffffffffffffff) == 0 { 0 } else { bits };
+        let key = if (bits >> 63) == 1 { !bits } else { bits ^ 0x8000000000000000 };
+        class_key(CLASS_DOUBLE, key as Field * 0x100000000000000000000000000000000000000000000)
+    }
+}
+
+pub(crate) fn string_key<let L: u32>(text: BoundedVec<u8, L>) -> (u8, Field) {
+    let mut prefix: Field = 0;
+    let mut nul = false;
+    for i in 0..L { if i < text.len() { nul = nul | (text.get_unchecked(i) == 0); } }
+    for i in 0..30 { prefix = prefix * 256 + at(text, i) as Field; }
+    class_key(if (text.len() > 30) | nul { CLASS_STRING_PREFIX } else { CLASS_STRING }, prefix)
 }
 
 pub(crate) fn equals<let L: u32, let N: u32>(text: BoundedVec<u8, L>, expected: [u8; N]) -> bool {
@@ -90,7 +96,7 @@ pub(crate) fn equals<let L: u32, let N: u32>(text: BoundedVec<u8, L>, expected: 
     same & (N <= L)
 }
 
-fn decimal<let L: u32>(text: BoundedVec<u8, L>, dt: Field, integer: bool) -> (u8, Field) {
+pub(crate) fn decimal<let L: u32>(text: BoundedVec<u8, L>, dt: Field, integer: bool) -> (u8, Field) {
     let negative = at(text, 0) == 45;
     let start = if negative | (at(text, 0) == 43) { 1 } else { 0 };
     let mut valid = text.len() > start;
@@ -163,11 +169,37 @@ pub(crate) fn date_time_zone<let L: u32>(text: BoundedVec<u8, L>) -> (u8, bool) 
 }
 
 fn temporal_zone<let L: u32>(text: BoundedVec<u8, L>, date: bool) -> (u8, Field, bool) {
+    let c = calendar(text, date);
+    (c.class, c.key, c.zoned)
+}
+
+/// The same lexical validation feeds both the credential value key and
+/// component access. A local dateTime can have an unrepresentable key.
+pub(crate) struct Calendar {
+    pub class: u8,
+    pub key: Field,
+    pub zoned: bool,
+    pub offset: i64,
+    pub year: i64,
+    pub year_len: u32,
+    pub month: u32,
+    pub day: u32,
+    pub month_days: u32,
+    pub hour: u32,
+    pub minute: u32,
+    pub second: u32,
+    pub fraction: u32,
+    pub millis: u32,
+    pub zone: u32,
+}
+
+pub(crate) fn calendar<let L: u32>(text: BoundedVec<u8, L>, date: bool) -> Calendar {
     let negative = at(text, 0) == 45;
     let start = if negative { 1 } else { 0 };
     let mut year_end = L;
     let mut year_len: u32 = 0;
     let mut year: u32 = 0;
+    let mut local_year: i64 = 0;
     let mut modulo: u32 = 0;
     let mut valid = true;
     for i in 0..L {
@@ -179,6 +211,7 @@ fn temporal_zone<let L: u32>(text: BoundedVec<u8, L>, date: bool) -> (u8, Field,
                 let d = if digit(b) { (b - 48) as u32 } else { 0 };
                 modulo = (modulo * 10 + d) % 400;
                 if year_len < 4 { year = year * 10 + d; }
+                if year_len < 12 { local_year = local_year * 10 + d as i64; }
                 year_len = year_len + 1;
             }
         }
@@ -243,19 +276,24 @@ fn temporal_zone<let L: u32>(text: BoundedVec<u8, L>, date: bool) -> (u8, Field,
         }
     } else { valid = valid & (zone == text.len()); }
     let representable = !negative & (year_len == 4) & (year > 0) & (hour != 24) & precise & !(date & zoned);
-    let y = year as i64 - if month <= 2 { 1 } else { 0 };
-    // The representable year is positive; the sole negative intermediate is
-    // the refused year-zero January/February case. Euclidean era is explicit.
-    let era = if y < 0 { (y - 399) / 400 } else { y / 400 };
-    let yoe = y - era * 400;
-    let mp = (month as i64 + 9) % 12;
-    let civil = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + day as i64 - 1 - 719468;
+    let civil = civil_day(year as i64, month, day);
     let value = if date { civil } else { (civil * 86400 + hour as i64 * 3600 + minute as i64 * 60 + second as i64 - offset * 60) * 1000 + millis as i64 };
     let biased = (value as u64) ^ 0x8000000000000000;
     let (class, key) = if !valid { class_key(CLASS_NONE, 0) }
     else if !representable { class_key(CLASS_UNREPRESENTABLE, 0) }
     else { class_key(if date { CLASS_DATE } else if zoned { CLASS_DATE_TIME } else { CLASS_LOCAL_DATE_TIME }, biased as Field * 0x100000000000000000000000000000000000000000000) };
-    (class, key, zoned)
+    Calendar {
+        class, key, zoned, offset, year: if negative { -local_year } else { local_year },
+        year_len, month, day, month_days: days, hour, minute, second, fraction: date_end + 10, millis, zone,
+    }
+}
+
+pub(crate) fn civil_day(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y < 0 { (y - 399) / 400 } else { y / 400 };
+    let yoe = y - era * 400;
+    let mp = (month as i64 + 9) % 12;
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + day as i64 - 1 - 719468
 }
 
 #[test]

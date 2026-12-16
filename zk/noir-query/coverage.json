@@ -51,7 +51,34 @@
         "exists-joined-group-key",
         "expr-group",
         "expr-group-key",
-        "expr-group-promoted"
+        "expr-group-promoted",
+        "expr-signed-groups",
+        "expr-signed-group-error",
+        "expr-signed-key",
+        "expr-signed-sum",
+        "expr-signed-sum-error",
+        "expr-signed-total",
+        "expr-signed-total-scale",
+        "expr-signed-total-ieee",
+        "expr-signed-extrema",
+        "expr-signed-extrema-scale",
+        "expr-signed-extrema-nan",
+        "expr-signed-extrema-text",
+        "expr-signed-extrema-iri",
+        "expr-signed-extrema-date",
+        "expr-signed-extrema-type",
+        "expr-signed-scalars-fraction-0",
+        "expr-signed-scalars-fraction-1",
+        "expr-signed-scalars-fraction-2",
+        "expr-signed-totals-count",
+        "expr-signed-totals-group",
+        "expr-signed-totals-distinct",
+        "expr-signed-totals-missing",
+        "expr-signed-totals-failed",
+        "expr-signed-totals-wide",
+        "expr-signed-wide-negative",
+        "expr-signed-wide-positive",
+        "expr-signed-wide-near"
       ],
       "rejection_cases": [
         "reject-exists-aggregate-capture"
@@ -88,7 +115,8 @@
       "positive_cases": [
         "noir:ops_closed_bind_tests::bind_error_keeps_an_unbound_solution",
         "expr-bind-error",
-        "expr-mixed"
+        "expr-mixed",
+        "expr-signed-wide-relation"
       ],
       "rejection_cases": [
         "noir:ops_closed_bind_tests::bind_boolean_wrong_result"
@@ -117,7 +145,11 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "expr-casts",
-        "expr-timestamp"
+        "expr-timestamp",
+        "expr-signed-date-cast",
+        "expr-signed-cast",
+        "expr-signed-numcast",
+        "expr-signed-special"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -144,7 +176,9 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "date-comparison",
-        "expr-calendar"
+        "expr-calendar",
+        "expr-signed-date",
+        "expr-signed-scalars-seconds"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -166,7 +200,8 @@
       "positive_cases": [
         "error-or-true",
         "error-and-false",
-        "expr-branch"
+        "expr-branch",
+        "expr-signed-branch"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -225,7 +260,21 @@
         "expr-in",
         "expr-arithmetic-filter",
         "expr-filter-width",
-        "expr-divide-filter"
+        "expr-divide-filter",
+        "expr-signed-filter",
+        "expr-signed-in",
+        "expr-signed-zero",
+        "expr-signed-division",
+        "expr-signed-filter-mixed",
+        "expr-signed-in-mixed",
+        "expr-signed-filter-reject",
+        "expr-signed-in-wide",
+        "expr-signed-filter-limit",
+        "expr-signed-in-type",
+        "expr-signed-wide-small",
+        "expr-signed-wide-large",
+        "expr-signed-wide-concat",
+        "expr-signed-wide-capture"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -241,7 +290,14 @@
         "expr-identity",
         "expr-branch",
         "expr-in",
-        "expr-mixed"
+        "expr-mixed",
+        "expr-signed-branch",
+        "expr-signed-in",
+        "expr-signed-in-mixed",
+        "expr-signed-in-wide",
+        "expr-signed-in-type",
+        "expr-signed-scalars-unused",
+        "expr-signed-totals-missing"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -274,7 +330,8 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#func-hash",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-hashes"
+        "expr-hashes",
+        "expr-signed-hashes"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -358,7 +415,25 @@
         "expr-mixed",
         "expr-divide-filter",
         "expr-precision",
-        "expr-group-key"
+        "expr-group-key",
+        "expr-signed-filter",
+        "expr-signed-math",
+        "expr-signed-round",
+        "expr-signed-product",
+        "expr-signed-ieee",
+        "expr-signed-zero",
+        "expr-signed-division",
+        "expr-signed-scale",
+        "expr-signed-filter-mixed",
+        "expr-signed-filter-reject",
+        "expr-signed-filter-limit",
+        "expr-signed-scalars-float",
+        "expr-signed-totals-failed",
+        "expr-signed-wide-plus",
+        "expr-signed-wide-small",
+        "expr-signed-wide-large",
+        "expr-signed-wide-capture",
+        "expr-signed-wide-relation"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -548,7 +623,20 @@
         "expr-case",
         "expr-parts",
         "expr-search",
-        "expr-private-selection"
+        "expr-private-selection",
+        "expr-signed-lexical",
+        "expr-signed-pairs",
+        "expr-signed-construct",
+        "expr-signed-two",
+        "expr-signed-chain",
+        "expr-signed-case",
+        "expr-signed-pattern",
+        "expr-signed-substitution",
+        "expr-signed-scalars-ranges",
+        "expr-signed-scalars-patterns",
+        "expr-signed-scalars-substring",
+        "expr-signed-totals-wide",
+        "expr-signed-wide-concat"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -590,7 +678,12 @@
         "expr-identity",
         "expr-fixed",
         "expr-constructors",
-        "expr-lexical"
+        "expr-lexical",
+        "expr-signed-branch",
+        "expr-signed-lexical",
+        "expr-signed-construct",
+        "expr-signed-iri",
+        "expr-signed-relative"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -730,7 +823,8 @@
       "positive_cases": [
         "expr-test-filter",
         "expr-identity",
-        "expr-branch"
+        "expr-branch",
+        "expr-signed-branch"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -740,7 +834,10 @@
       "group": "functional_forms",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-branch"
+        "expr-branch",
+        "expr-signed-branch",
+        "expr-signed-scalars-unused",
+        "expr-signed-totals-missing"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -750,7 +847,9 @@
       "group": "functional_forms",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-branch"
+        "expr-branch",
+        "expr-signed-branch",
+        "expr-signed-scalars-unused"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -861,7 +960,8 @@
       "group": "term_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-lexical"
+        "expr-lexical",
+        "expr-signed-lexical"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -871,7 +971,8 @@
       "group": "term_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-lexical"
+        "expr-lexical",
+        "expr-signed-lexical"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -881,7 +982,8 @@
       "group": "term_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-lexical"
+        "expr-lexical",
+        "expr-signed-lexical"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -891,7 +993,9 @@
       "group": "term_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-fixed"
+        "expr-fixed",
+        "expr-signed-iri",
+        "expr-signed-relative"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -901,7 +1005,8 @@
       "group": "term_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-fixed"
+        "expr-fixed",
+        "expr-signed-iri"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -912,7 +1017,8 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "expr-fixed",
-        "expr-constructors"
+        "expr-constructors",
+        "expr-signed-construct"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -922,7 +1028,8 @@
       "group": "term_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-constructors"
+        "expr-constructors",
+        "expr-signed-construct"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -934,7 +1041,8 @@
       "positive_cases": [
         "expr-kinds",
         "expr-test-filter",
-        "expr-identity"
+        "expr-identity",
+        "expr-signed-branch"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -944,7 +1052,9 @@
       "group": "string_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-case"
+        "expr-case",
+        "expr-signed-lexical",
+        "expr-signed-chain"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -954,7 +1064,9 @@
       "group": "string_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-parts"
+        "expr-parts",
+        "expr-signed-pairs",
+        "expr-signed-scalars-substring"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -965,7 +1077,8 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "expr-case",
-        "expr-private-selection"
+        "expr-private-selection",
+        "expr-signed-case"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -975,7 +1088,8 @@
       "group": "string_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-case"
+        "expr-case",
+        "expr-signed-case"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -985,7 +1099,8 @@
       "group": "string_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-search"
+        "expr-search",
+        "expr-signed-pairs"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -995,7 +1110,8 @@
       "group": "string_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-search"
+        "expr-search",
+        "expr-signed-pairs"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1005,7 +1121,9 @@
       "group": "string_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-search"
+        "expr-search",
+        "expr-signed-pairs",
+        "expr-signed-two"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1015,7 +1133,9 @@
       "group": "string_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-parts"
+        "expr-parts",
+        "expr-signed-pairs",
+        "expr-signed-two"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1025,7 +1145,8 @@
       "group": "string_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-parts"
+        "expr-parts",
+        "expr-signed-pairs"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1035,7 +1156,9 @@
       "group": "string_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-case"
+        "expr-case",
+        "expr-signed-lexical",
+        "expr-signed-chain"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1046,7 +1169,11 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "expr-fixed",
-        "expr-parts"
+        "expr-parts",
+        "expr-signed-pairs",
+        "expr-signed-two",
+        "expr-signed-totals-wide",
+        "expr-signed-wide-concat"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1056,7 +1183,9 @@
       "group": "string_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-constructors"
+        "expr-constructors",
+        "expr-signed-construct",
+        "expr-signed-scalars-ranges"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1066,7 +1195,10 @@
       "group": "string_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-search"
+        "expr-search",
+        "expr-signed-pattern",
+        "expr-signed-substitution",
+        "expr-signed-scalars-patterns"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1077,7 +1209,10 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "expr-search",
-        "expr-private-selection"
+        "expr-private-selection",
+        "expr-signed-pattern",
+        "expr-signed-substitution",
+        "expr-signed-scalars-patterns"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1087,7 +1222,9 @@
       "group": "numeric_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-rounding"
+        "expr-rounding",
+        "expr-signed-round",
+        "expr-signed-scalars-float"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1097,7 +1234,8 @@
       "group": "numeric_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-rounding"
+        "expr-rounding",
+        "expr-signed-round"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1107,7 +1245,8 @@
       "group": "numeric_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-rounding"
+        "expr-rounding",
+        "expr-signed-round"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1117,7 +1256,8 @@
       "group": "numeric_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-rounding"
+        "expr-rounding",
+        "expr-signed-round"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1127,7 +1267,8 @@
       "group": "date_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-calendar"
+        "expr-calendar",
+        "expr-signed-date"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1137,7 +1278,8 @@
       "group": "date_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-calendar"
+        "expr-calendar",
+        "expr-signed-date"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1147,7 +1289,8 @@
       "group": "date_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-calendar"
+        "expr-calendar",
+        "expr-signed-date"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1157,7 +1300,8 @@
       "group": "date_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-calendar"
+        "expr-calendar",
+        "expr-signed-date"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1167,7 +1311,8 @@
       "group": "date_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-calendar"
+        "expr-calendar",
+        "expr-signed-date"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1177,7 +1322,9 @@
       "group": "date_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-calendar"
+        "expr-calendar",
+        "expr-signed-date",
+        "expr-signed-scalars-seconds"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1187,7 +1334,8 @@
       "group": "date_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-calendar"
+        "expr-calendar",
+        "expr-signed-date"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1197,7 +1345,8 @@
       "group": "date_functions",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-calendar"
+        "expr-calendar",
+        "expr-signed-date"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1253,7 +1402,10 @@
       "group": "casts",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-casts"
+        "expr-casts",
+        "expr-signed-cast",
+        "expr-signed-numcast",
+        "expr-signed-special"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1263,7 +1415,10 @@
       "group": "casts",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-casts"
+        "expr-casts",
+        "expr-signed-cast",
+        "expr-signed-numcast",
+        "expr-signed-special"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1273,7 +1428,10 @@
       "group": "casts",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-casts"
+        "expr-casts",
+        "expr-signed-cast",
+        "expr-signed-numcast",
+        "expr-signed-special"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1283,7 +1441,10 @@
       "group": "casts",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-casts"
+        "expr-casts",
+        "expr-signed-cast",
+        "expr-signed-numcast",
+        "expr-signed-special"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1293,7 +1454,10 @@
       "group": "casts",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-casts"
+        "expr-casts",
+        "expr-signed-cast",
+        "expr-signed-numcast",
+        "expr-signed-special"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1303,7 +1467,10 @@
       "group": "casts",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-casts"
+        "expr-casts",
+        "expr-signed-cast",
+        "expr-signed-numcast",
+        "expr-signed-special"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1313,7 +1480,8 @@
       "group": "casts",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-timestamp"
+        "expr-timestamp",
+        "expr-signed-date-cast"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1374,7 +1542,17 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "expr-group",
-        "expr-group-promoted"
+        "expr-group-promoted",
+        "expr-signed-groups",
+        "expr-signed-group-error",
+        "expr-signed-total",
+        "expr-signed-total-scale",
+        "expr-signed-total-ieee",
+        "expr-signed-totals-count",
+        "expr-signed-totals-group",
+        "expr-signed-totals-distinct",
+        "expr-signed-totals-missing",
+        "expr-signed-totals-failed"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1384,7 +1562,21 @@
       "group": "aggregates",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-group"
+        "expr-group",
+        "expr-signed-groups",
+        "expr-signed-extrema",
+        "expr-signed-extrema-scale",
+        "expr-signed-extrema-nan",
+        "expr-signed-extrema-text",
+        "expr-signed-extrema-iri",
+        "expr-signed-extrema-date",
+        "expr-signed-extrema-type",
+        "expr-signed-scalars-fraction-0",
+        "expr-signed-scalars-fraction-1",
+        "expr-signed-scalars-fraction-2",
+        "expr-signed-wide-negative",
+        "expr-signed-wide-positive",
+        "expr-signed-wide-near"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1394,7 +1586,22 @@
       "group": "aggregates",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "expr-group"
+        "expr-group",
+        "expr-signed-groups",
+        "expr-signed-extrema",
+        "expr-signed-extrema-scale",
+        "expr-signed-extrema-nan",
+        "expr-signed-extrema-text",
+        "expr-signed-extrema-iri",
+        "expr-signed-extrema-date",
+        "expr-signed-extrema-type",
+        "expr-signed-scalars-fraction-0",
+        "expr-signed-scalars-fraction-1",
+        "expr-signed-scalars-fraction-2",
+        "expr-signed-totals-wide",
+        "expr-signed-wide-negative",
+        "expr-signed-wide-positive",
+        "expr-signed-wide-near"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1405,7 +1612,15 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "expr-group",
-        "expr-group-promoted"
+        "expr-group-promoted",
+        "expr-signed-groups",
+        "expr-signed-group-error",
+        "expr-signed-total",
+        "expr-signed-total-scale",
+        "expr-signed-total-ieee",
+        "expr-signed-totals-count",
+        "expr-signed-totals-group",
+        "expr-signed-totals-distinct"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -2222,6 +2437,290 @@
     },
     {
       "id": "expr-private-selection",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-branch",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-groups",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-group-error",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-filter",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-in",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-lexical",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-date",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-date-cast",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-pairs",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-construct",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-two",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-hashes",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-chain",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-iri",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-relative",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-case",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-pattern",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-substitution",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-math",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-round",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-product",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-ieee",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-zero",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-division",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-key",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-sum",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-sum-error",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-cast",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-numcast",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-scale",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-special",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-filter-mixed",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-in-mixed",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-total",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-total-scale",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-total-ieee",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-extrema",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-extrema-scale",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-extrema-nan",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-extrema-text",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-extrema-iri",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-extrema-date",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-extrema-type",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-filter-reject",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-in-wide",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-filter-limit",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-in-type",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-scalars-seconds",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-scalars-ranges",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-scalars-patterns",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-scalars-substring",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-scalars-unused",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-scalars-float",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-scalars-fraction-0",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-scalars-fraction-1",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-scalars-fraction-2",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-totals-count",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-totals-group",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-totals-distinct",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-totals-missing",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-totals-failed",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-totals-wide",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-wide-plus",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-wide-negative",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-wide-positive",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-wide-near",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-wide-small",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-wide-large",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-wide-concat",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-wide-capture",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-wide-relation",
       "status": "passing"
     }
   ],

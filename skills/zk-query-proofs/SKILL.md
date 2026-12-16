@@ -387,14 +387,25 @@ when a test needs an unauthenticated fixture request. Authenticated proofs requi
 an authenticated request.
 
 Public request bounds can reach four credentials, 256 quads per credential
-and 64 rows per table. Use `OpeningProfile::Wide` for resources and objects
-of up to 256 UTF-8 bytes. Smaller existing profiles keep their own dimensions.
-For arithmetic, casts, calendar and string functions, use constants
-or a finite public `VALUES` domain. For predicates, lowering checks whether
+and 64 rows per table. `OpeningProfile::Wide` allows up to 256 UTF-8 bytes
+each for resources, object lexicals and datatype IRIs, and 128 bytes for a
+language tag. Select the profile before opening any credentials. Its limits
+apply to each signed object and to every expression read of that object.
+For example, `isNumeric` can check an `xsd:unsignedLong` and return false
+on a language-tagged literal in the same column.
+
+See [expressions on signed RDF terms](references/noir-expressions.md)
+for string, calendar and numeric functions, casts, arithmetic predicates,
+the `GroupAggregate::lexical` and `missing` fields and the version 15 capability flags.
+For supplied-cell fixtures use
+`interp::evaluate_with_vocabulary(&plan, &cells, &encoder, terms)` or
+`dataset.with_vocabulary(terms)` with a `Vec<oxrdf::Term>` of the input
+terms. The proof driver gathers them from the signed documents.
+For expressions over constants or a finite public `VALUES` domain,
+lowering can compute the alternatives in advance. For predicates it checks whether
 all public candidates fit the comparison keys. If any need extra precision,
 the plan records the engine's Boolean results and errors for the domain.
-Scalar plans bind folded RDF results
-in version 8. Version 9 additionally marks expression operands in groups.
+Scalar plans bind folded RDF results and mark expression operands in groups.
 `SUM` and `AVG` skip missing variables and propagate expression errors.
 A join can select rows privately from that domain. The generated
 program checks each selection by RDF identity and represents an expression

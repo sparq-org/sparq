@@ -293,15 +293,34 @@ impl Builder {
         context: Option<NodeId>,
         graph: Option<u32>,
     ) -> Result<NodeId, Error> {
-        let predicate = self.filter_predicate(expr, input, context, graph)?;
-        self.closed_push(
-            C::Filter {
-                input,
-                predicate,
-                context,
-            },
-            self.schema(input),
-        )
+        if context.is_none() && !has_exists(expr) {
+            if let Some(filtered) = self.computed_filter(input, expr)? {
+                return Ok(filtered);
+            }
+        }
+        let output = self.schema(input);
+        let (input, expr) = self.predicate_columns(input, context, expr)?;
+        let schema = self.schema(input);
+        let hidden = schema != output;
+        let filter = if hidden && matches!(expr, Expression::Variable(_)) {
+            let predicate = self.expression(&expr)?;
+            self.push(Operator::Filter(input, predicate), schema)?
+        } else {
+            let predicate = self.filter_predicate(&expr, input, context, graph)?;
+            self.closed_push(
+                C::Filter {
+                    input,
+                    predicate,
+                    context,
+                },
+                schema,
+            )?
+        };
+        if hidden {
+            self.push(Operator::Project(filter), output)
+        } else {
+            Ok(filter)
+        }
     }
 
     fn left_join(
@@ -478,6 +497,11 @@ impl Builder {
                         "EXISTS substitution into BIND target".into(),
                     ));
                 }
+                if context.is_none() {
+                    if let Some(expr) = self.private_predicate(expression, input) {
+                        return self.bind_column(input, var, expr);
+                    }
+                }
                 if context.is_none()
                     && super::scalar::computed(expression)
                     && !has_exists(expression)
@@ -490,13 +514,14 @@ impl Builder {
                 vars.dedup();
                 // Classify after lowering. A folded unary sign is a term,
                 // and a failed conversion is a missing slot, even in BIND.
-                let mut predicate = match expression {
+                let (input, prepared) = self.predicate_columns(input, context, expression)?;
+                let mut predicate = match &prepared {
                     // An alias copies the term, including numeric values for
                     // which the comparison key cannot represent an EBV.
                     Expression::Variable(_) | Expression::Literal(_) | Expression::NamedNode(_) => {
-                        Predicate::Expression(self.expression(expression)?)
+                        Predicate::Expression(self.expression(&prepared)?)
                     }
-                    _ => self.closed_predicate(expression, input, context, graph)?,
+                    _ => self.closed_predicate(&prepared, input, context, graph)?,
                 };
                 if let Predicate::Expression(Expr::Term(value)) = predicate {
                     return self.closed_push(

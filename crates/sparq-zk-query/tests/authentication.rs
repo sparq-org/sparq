@@ -8,7 +8,7 @@ mod support;
 use serde_json::{json, Value};
 use sparq_zk_compose::driver::ProgramProver;
 use sparq_zk_query::{
-    capacity::Bounds,
+    capacity::{Bounds, OpeningProfile},
     credential::SuiteEncoder,
     interp::{evaluate, CredentialCells},
     lower::lower,
@@ -420,7 +420,7 @@ fn check_signed_object_opening(plan: &sparq_zk_query::plan::Plan, input: &str, b
 }
 
 fn wide_iri_witness() -> (sparq_zk_query::plan::Plan, String) {
-    use sparq_zk_query::{capacity::OpeningProfile, interp::ResultValue};
+    use sparq_zk_query::interp::ResultValue;
     let iri = format!("<urn:{}>", "r".repeat(252));
     let source = format!("{iri} {iri} {iri} .");
     let credential = authenticated::sign(&source, 0);
@@ -470,6 +470,99 @@ fn wide_profile_checks_the_last_signed_iri_byte() {
     let (plan, input) = wide_iri_witness();
     check_signed_object_opening(&plan, &input, 255);
     support::complete(gate);
+}
+
+const NUMERIC_FILTER: &str = "ASK { ?s <urn:p> ?x FILTER(isNumeric(?x)) }";
+const NUMERIC_BIND: &str =
+    "ASK { ?s <urn:p> ?x BIND(isNumeric(?x) AS ?n) FILTER(sameTerm(?n, true)) }";
+
+fn wide_numeric_witnesses(query: &str, suffix: char) -> (sparq_zk_query::plan::Plan, Vec<String>) {
+    let tag = format!("x{}-abcd-abc{suffix}", "-abcdefgh".repeat(13));
+    assert_eq!(tag.len(), 128);
+    let datatype = format!("urn:{}{suffix}", "d".repeat(251));
+    let unsigned = "http://www.w3.org/2001/XMLSchema#unsignedLong";
+    let mut witnesses = vec![];
+    let mut plans = vec![];
+    for (object, expected) in [
+        (format!(r#""{}"@{tag}"#, "λ".repeat(64)), false),
+        (format!(r#""1"^^<{datatype}>"#), false),
+        (format!(r#""18446744073709551615"^^<{unsigned}>"#), true),
+        (format!(r#""18446744073709551616"^^<{unsigned}>"#), false),
+    ] {
+        let (plan, input) = issuer_ask_with_profile(
+            query,
+            &format!("<urn:s> <urn:p> {object} ."),
+            2,
+            expected,
+            OpeningProfile::Wide,
+        )
+        .unwrap();
+        plans.push(plan);
+        witnesses.push(input);
+    }
+    let plan = plans.pop().unwrap();
+    assert!(plans.iter().all(|p| p.hash() == plan.hash()));
+    (plan, witnesses)
+}
+
+#[test]
+fn wide_numeric_test_uses_one_plan_across_signed_datatypes() {
+    for query in [NUMERIC_FILTER, NUMERIC_BIND] {
+        wide_numeric_witnesses(query, 'd');
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn wide_numeric_test_binds_signed_literal_metadata() {
+    let Some(gate) = support::gate(
+        "wide_numeric_test_binds_signed_literal_metadata",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    for (query, read_prefix) in [(NUMERIC_FILTER, "reads_"), (NUMERIC_BIND, "closed_reads_")] {
+        check_numeric_metadata(query, read_prefix);
+    }
+    support::complete(gate);
+}
+
+fn check_numeric_metadata(query: &str, read_prefix: &str) {
+    let (plan, witnesses) = wide_numeric_witnesses(query, 'd');
+    let (other, changed) = wide_numeric_witnesses(query, 'e');
+    assert_eq!(plan.hash(), other.hash());
+    let package = sparq_zk_query::codegen::generate(&plan).unwrap();
+    let workspace = fixture_support::Workspace::new(&package);
+    let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+    for input in &witnesses {
+        driver.execute(input, "literal_metadata").unwrap();
+    }
+    for (i, field, last) in [(0, "language", 127), (1, "datatype", 255)] {
+        let mut forged = parse(&witnesses[i]);
+        let reads = forged
+            .iter_mut()
+            .find(|(k, _)| k.starts_with(read_prefix))
+            .unwrap()
+            .1;
+        change_field(&mut reads[0][0][field][last]);
+        fixture_support::assert_execution_refused(
+            &driver,
+            &render(&forged),
+            "altered_read_metadata",
+            "read opening differs from input cell",
+        );
+
+        // Changing one byte can reorder the signed quad hashes. Use the
+        // canonical order of the altered document with the original signature.
+        let mut forged = parse(&witnesses[i]);
+        forged["credential_0"] = parse(&changed[i]).remove("credential_0").unwrap();
+        fixture_support::assert_execution_refused(
+            &driver,
+            &render(&forged),
+            "altered_signed_metadata",
+            "challenge reduction not bound to its preimage",
+        );
+    }
 }
 
 fn incorrect_key_signed_witness(
@@ -790,11 +883,10 @@ fn numeric_validity_checks_the_signed_lexical_form() {
     ) else {
         return;
     };
-    let query = "ASK { ?s <urn:p> ?x FILTER(isNumeric(?x)) }";
     let witness = |value: &str, expected| {
         let source =
             format!(r#"<urn:s> <urn:p> "{value}"^^<http://www.w3.org/2001/XMLSchema#integer> ."#);
-        issuer_ask_witness(query, &source, 2, expected).unwrap()
+        issuer_ask_witness(NUMERIC_FILTER, &source, 2, expected).unwrap()
     };
     let (plan, valid) = witness(&"9".repeat(65), true);
     let (other, invalid) = witness("x", false);
@@ -913,6 +1005,22 @@ fn issuer_ask_witness(
     rows_per_table: u32,
     expected: bool,
 ) -> Result<(sparq_zk_query::plan::Plan, String), sparq_zk_query::Error> {
+    issuer_ask_with_profile(
+        query,
+        source,
+        rows_per_table,
+        expected,
+        OpeningProfile::default(),
+    )
+}
+
+fn issuer_ask_with_profile(
+    query: &str,
+    source: &str,
+    rows_per_table: u32,
+    expected: bool,
+    profile: OpeningProfile,
+) -> Result<(sparq_zk_query::plan::Plan, String), sparq_zk_query::Error> {
     use sparq_zk_query::{
         credential::assemble_issuer_dataset,
         interp::{evaluate_dataset, ResultValue},
@@ -934,7 +1042,8 @@ fn issuer_ask_witness(
             quads_per_credential: 4,
             rows_per_table,
         },
-    )?;
+    )?
+    .with_opening_profile(profile);
     let digest = [7; 32];
     let policy = authenticated::canonical_policy();
     let dataset = assemble_issuer_dataset(&data, &policy.trust_members, digest)?;
@@ -1163,31 +1272,73 @@ const ADD_ONE: &str = "ASK { <urn:s> <urn:p> ?n FILTER (?n + 1 = 2) }";
 const ADD_PUBLIC_INT: &str = r#"PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
     ASK { <urn:s> <urn:p> ?n FILTER (?n + "1"^^xsd:int = 2) }"#;
 
-fn assert_private_subtype_refused(query: &str, source: &str) {
-    assert_eq!(
-        arithmetic_witness(query, source).map(|_| ()),
-        Err(sparq_zk_query::Error::Unsupported(
-            "N0 credential value datatype".into()
-        ))
-    );
+const OPTIONAL_ADD: &str = "ASK { <urn:s> <urn:p> ?n OPTIONAL { VALUES ?y { <urn:ok> }
+    FILTER (EXISTS {} && (?n + 1 = 2)) } FILTER(BOUND(?y)) }";
+
+#[test]
+fn mixed_predicates_check_private_arithmetic_in_every_boolean_position() {
+    let captured = "ASK { <urn:s> <urn:p> ?n FILTER EXISTS {
+        VALUES ?flag { true } FILTER (?flag && !(?n + 1 < 2)) } }";
+    let bound = "ASK { <urn:s> <urn:p> ?n BIND((?n + 1 >= 2 || false) AS ?ok) FILTER(?ok) }";
+    let double = PRIVATE_INT.replace("#int>", "#double>");
+    let small = double.replace(r#""1""#, r#""0.5""#);
+    let invalid = PRIVATE_INT.replace(r#""1""#, r#""invalid""#);
+    for query in [OPTIONAL_ADD, captured, bound] {
+        let mut previous = None;
+        for (data, expected) in [
+            (PRIVATE_INT, true),
+            (&double, true),
+            (&small, false),
+            (&invalid, false),
+        ] {
+            let (plan, _) = issuer_ask_witness(query, data, 2, expected).unwrap();
+            if let Some(hash) = previous.replace(plan.hash()) {
+                assert_eq!(hash, plan.hash());
+            }
+        }
+    }
 }
 
 #[test]
 fn closed_arithmetic_checks_private_reads_before_proving() {
-    use sparq_zk_query::Error;
-    // A matching numeric key alone does not make a credential cell public.
     let different = PRIVATE_INT.replace(r#""1""#, r#""01""#);
-    assert_private_subtype_refused(ADD_ONE, PRIVATE_INT);
-    assert_private_subtype_refused(ADD_PUBLIC_INT, &different);
     let long = format!(
         r#"<urn:s> <urn:p> "{}1"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
-        "0".repeat(sparq_zk_query::credential::SCALAR_CAPACITY)
+        "0".repeat(
+            sparq_zk_query::capacity::OpeningProfile::default()
+                .limits()
+                .object as usize
+                - 1
+        )
     );
-    assert_eq!(
-        arithmetic_witness(ADD_ONE, &long).map(|_| ()),
-        Err(Error::Capacity("read scalar lexical bytes".into()))
-    );
-    arithmetic_witness(ADD_PUBLIC_INT, PRIVATE_INT).unwrap();
+    let float = PRIVATE_INT.replace("#int>", "#float>");
+    let invalid = PRIVATE_INT.replace(r#""1""#, r#""wrong""#);
+    for query in [ADD_ONE, ADD_PUBLIC_INT] {
+        let plan = lower(
+            query,
+            Bounds {
+                credentials: 1,
+                quads_per_credential: 4,
+                rows_per_table: 2,
+            },
+        )
+        .unwrap();
+        for source in [PRIVATE_INT, &different, &long, &float, &invalid] {
+            let (actual, input) = issuer_ask_witness(query, source, 2, source != invalid).unwrap();
+            assert_eq!(actual.hash(), plan.hash());
+            let openings = parse(&input);
+            let value = openings
+                .iter()
+                .find(|(name, _)| name.starts_with("lexical_"))
+                .unwrap();
+            let spelling = source.split('"').nth(1).unwrap();
+            assert_eq!(value.1[0]["lexical_len"], json!(spelling.len()));
+            assert_eq!(
+                &value.1[0]["lexical"].as_array().unwrap()[..spelling.len()],
+                json!(spelling.as_bytes()).as_array().unwrap()
+            );
+        }
+    }
 }
 
 #[test]
@@ -1199,14 +1350,31 @@ fn closed_arithmetic_executes_exact_public_subtype_read() {
     ) else {
         return;
     };
-    let optional = "ASK { <urn:s> <urn:p> ?n OPTIONAL { VALUES ?y { <urn:ok> }
-        FILTER (EXISTS {} && (?n + 1 = 2)) } }";
-    assert_private_subtype_refused(optional, PRIVATE_INT);
+    let (optional, witness) = arithmetic_witness(OPTIONAL_ADD, PRIVATE_INT).unwrap();
+    execute_issuer_ask(&optional, &witness, true);
     let (plan, input) = arithmetic_witness(ADD_PUBLIC_INT, PRIVATE_INT).unwrap();
     let package = sparq_zk_query::codegen::generate(&plan).unwrap();
     let workspace = fixture_support::Workspace::new(&package);
     let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
     driver.execute(&input, "exact_public_subtype").unwrap();
+    // A signed operand still needs a private opening even if its RDF
+    // identity also occurs as a public constant in the same expression.
+    let mut altered = parse(&input);
+    let (_, reads) = altered
+        .iter_mut()
+        .find(|(name, _)| name.starts_with("lexical_"))
+        .unwrap();
+    assert_eq!(reads[0]["lexical"][0], json!(49));
+    reads[0]["lexical"][0] = json!(50);
+    let error = driver
+        .execute(&render(&altered), "altered_numeric_lexical")
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("lexical opening differs from input cell"),
+        "{error}"
+    );
     support::complete(gate);
 }
 

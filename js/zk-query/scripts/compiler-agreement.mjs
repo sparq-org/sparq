@@ -108,14 +108,8 @@ export function checkPrograms(claims, { directory, prepare, check, cache }) {
   return results;
 }
 
-export async function agreement({ root, directory, nargo, bb }) {
-  const summaryPath = join(directory, 'compiler-agreement.json');
-  rmSync(summaryPath, { force: true });
-  const { compilerControl } = await import('./compiler-control.mjs');
-  const { wasmProverFits } = await import('../wasm-prover.mjs');
+export function corpusPrograms(root) {
   const host = createRequire(import.meta.url)('../wasm/sparq_zk_query_wasm.cjs');
-  await compilerControl({ directory, nargo, bb, equalArtifacts, equalKeys });
-  const table = JSON.parse(readFileSync(new URL('../assets/catalogue.json', import.meta.url)));
   const manifest = JSON.parse(readFileSync(join(root, 'zk/noir-query/coverage.json')));
   const corpus = JSON.parse(readFileSync(join(root, 'zk/sparql-evaluator/fixtures/conformance/cases.json')));
   corpus.cases.push(...JSON.parse(readFileSync(join(root, 'zk/noir-query', manifest.evidence.compiler_fixtures))));
@@ -130,6 +124,28 @@ export async function agreement({ root, directory, nargo, bb }) {
     assert(!fixtures.has(fixture.id), `duplicate coverage fixture: ${fixture.id}`);
     fixtures.set(fixture.id, fixture);
   }
+  return {
+    claims: manifest.cases.filter(c => c.status === 'passing'),
+    prepare(claim) {
+      const fixture = fixtures.get(claim.id);
+      assert(fixture, 'manifest fixture absent');
+      const { id, query, rows_per_table, signed_profile } = fixture;
+      const descriptor = { id, query, rows_per_table, signed_profile };
+      const generated = JSON.parse(host.hostCall('testCorpusFixture', JSON.stringify(descriptor)));
+      assert.equal(generated.name, `query_${generated.planHash}`, 'fixture plan and program identity');
+      return { descriptor, generated };
+    },
+  };
+}
+
+export async function agreement({ root, directory, nargo, bb }) {
+  const summaryPath = join(directory, 'compiler-agreement.json');
+  rmSync(summaryPath, { force: true });
+  const { compilerControl } = await import('./compiler-control.mjs');
+  const { wasmProverFits } = await import('../wasm-prover.mjs');
+  await compilerControl({ directory, nargo, bb, equalArtifacts, equalKeys });
+  const table = JSON.parse(readFileSync(new URL('../assets/catalogue.json', import.meta.url)));
+  const { claims, prepare } = corpusPrograms(root);
   const sources = JSON.parse(readFileSync(new URL('../assets/sources.json', import.meta.url))).files;
   const crsPins = readFileSync(new URL('../assets/crs.pins.json', import.meta.url));
   const crsPoints = JSON.parse(crsPins)['bn254_g1.dat'].bytes / 64 - 1;
@@ -175,12 +191,10 @@ export async function agreement({ root, directory, nargo, bb }) {
     if (keyed) step('key agreement', () => equalKeys(readFileSync(join(work, 'wasm.vk')), readFileSync(join(work, 'vk'))));
     return result(status);
   };
-  const claims = manifest.cases.filter(c => c.status === 'passing');
   const results = checkPrograms(claims, {
     directory,
     prepare(claim) {
-      const fixture = fixtures.get(claim.id); assert(fixture, 'manifest fixture absent');
-      const generated = JSON.parse(host.hostCall('testOperatorFixture', JSON.stringify({ query: fixture.query, bounds: { credentials: 1, quadsPerCredential: 16, rowsPerTable: 16 }, generateOnly: true })));
+      const { generated } = prepare(claim);
       return { name: generated.name, files: { ...sources, ...generated.files } };
     },
     check,

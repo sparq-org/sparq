@@ -28,9 +28,10 @@ if (!checked.verified) throw new Error(checked.reason);
 
 The verifier stores its own request and supplies that copy to `verify`.
 
-The reserved issuer graph changes the plan encoding and all catalogue plan hashes.
-The catalogue pins the keys for the resulting programs. Finish outstanding requests
-with the package version that issued them, or issue fresh requests after upgrading.
+The expression circuit update replaces all catalogue verification keys. The
+recycled-content MIN, SUM and HAVING examples also have new plan hashes.
+Finish outstanding requests with the package version that issued them, or
+issue fresh requests after upgrading, even when the plan hash is unchanged.
 A holder using the refreshed catalogue refuses a request with an older plan hash with
 `stored request reconstruction differs`.
 

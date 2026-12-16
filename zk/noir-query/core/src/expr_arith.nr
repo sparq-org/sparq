@@ -1,6 +1,6 @@
 // Research grade; not externally audited.
 use crate::expr_core::{
-    check_numeric, DECIMAL, DOUBLE, EXACT_LIMIT, FLOAT, floating, INTEGER, Lane, Numeric, SCALE,
+    check_numeric, DECIMAL, DOUBLE, EXACT_BITS, EXACT_LIMIT, FLOAT, floating, INTEGER, Lane, Numeric, SCALE,
     zero_numeric,
 };
 use sparq_ieee754::{f32, f64};
@@ -20,19 +20,20 @@ pub fn promoted_type(a: u8, b: u8, divide: bool) -> u8 {
     }
 }
 
-// Long division is fully constrained. n < 2^224, d < 2^112, so the
+// Long division is fully constrained. The numerator has twice the operand width, so the
 // remainder/doubling fits u128 and quotient accumulation never wraps Field.
 // Its fixed bit loop dominates exact multiplication/division cost.
 fn divmod(n: Field, d: Field) -> (Field, Field) {
-    n.assert_max_bit_size::<224>();
-    d.assert_max_bit_size::<112>();
+    assert(EXACT_BITS <= 126, "exact product width");
+    n.assert_max_bit_size::<EXACT_BITS * 2>();
+    d.assert_max_bit_size::<EXACT_BITS>();
     assert(d != 0, "internal divisor");
-    let bits = n.to_le_bits::<224>();
+    let bits = n.to_le_bits::<EXACT_BITS * 2>();
     let divisor = d as u128;
     let mut remainder: u128 = 0;
     let mut quotient: Field = 0;
-    for i in 0..224 {
-        remainder = remainder * 2 + bits[223 - i] as u128;
+    for i in 0..EXACT_BITS * 2 {
+        remainder = remainder * 2 + bits[EXACT_BITS * 2 - 1 - i] as u128;
         let digit = remainder >= divisor;
         remainder = remainder - (digit as u128) * divisor;
         quotient = quotient * 2 + digit as Field;
@@ -59,7 +60,7 @@ pub fn exact_to_bits<let M: u32, let B: u32>(a: Numeric) -> u64 {
             exponent = exponent - 1;
         }
     }
-    for _ in 0..53 {
+    for _ in 0..EXACT_BITS - 59 {
         if n >= d * 2 {
             d = d * 2;
             exponent = exponent + 1;

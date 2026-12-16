@@ -16,20 +16,9 @@ pub fn numeric(a: (Lane<Numeric>, bool), function: u8) -> (Lane<Numeric>, bool) 
     check_numeric(n);
     let mut capacity = a.capacity;
     if n.ty == INTEGER {
-        // This bucket's unscaled integer is below 2^53, safely inside i64.
-        let m = (n.magnitude as u128 / (SCALE as u128)) as i64;
-        let value = if n.negative { -m } else { m };
-        let out = if function == ABS {
-            sparq_xpath::abs_int(value)
-        } else if function == ROUND {
-            sparq_xpath::round_int(value)
-        } else if function == CEIL {
-            sparq_xpath::ceil_int(value)
-        } else {
-            sparq_xpath::floor_int(value)
-        };
-        n.negative = out < 0;
-        n.magnitude = (if out < 0 { -out } else { out }) as u64 as Field * SCALE;
+        // Rounding an integer leaves its magnitude unchanged. Keep the
+        // separate sign so taking the magnitude of i64::MIN cannot wrap.
+        n.negative = n.negative & (function != ABS);
     } else if n.ty == DECIMAL {
         if function == ABS {
             n.negative = false;

@@ -8,7 +8,7 @@ use sparq_zk_query::{
     capacity::Bounds,
     codegen::generate_operator_fixture,
     credential::SuiteEncoder,
-    interp::{evaluate, EncodeTerm},
+    interp::{evaluate, evaluate_with_vocabulary, EncodeTerm},
     lower::lower,
     witness::prover_toml,
 };
@@ -84,7 +84,7 @@ fn aggregate_corpus_executes_with_engine_expected_and_altered_controls() {
             .as_str()
             .map(str::to_owned)
             .unwrap_or_else(|| std::fs::read_to_string(root.join("../../zk/sparql-evaluator/fixtures/conformance/core.nt")).unwrap());
-        let (data, _) = fixture_support::dataset(&rdf);
+        let (data, vocabulary) = fixture_support::dataset(&rdf);
         let p = lower(
             query,
             Bounds {
@@ -93,7 +93,7 @@ fn aggregate_corpus_executes_with_engine_expected_and_altered_controls() {
             },
         )
         .unwrap();
-        let trace = evaluate(&p, &data, &SuiteEncoder).unwrap();
+        let trace = evaluate_with_vocabulary(&p, &data, &SuiteEncoder, vocabulary).unwrap();
         fixture_support::assert_engine(query, &rdf, &trace.result);
         let expected = &fixture["expected"]["result"];
         match &trace.result {
@@ -248,9 +248,8 @@ fn numeric_promotion_and_decimal_sum_bind_execute() {
     support::complete(gate);
 }
 
-/// MIN and MAX over values SPARQL leaves unordered refuse by name, never pick one;
-/// ordered pairs agree with the engine. SAMPLE returns one of the group's values
-/// (SPARQL allows any).
+/// The engine total order settles cross-kind MIN and MAX. SAMPLE can
+/// return either member under SPARQL.
 #[test]
 fn min_max_sample_over_unordered_values_match_the_engine() {
     let xsd = "http://www.w3.org/2001/XMLSchema#";
@@ -264,42 +263,31 @@ fn min_max_sample_over_unordered_values_match_the_engine() {
     for (i, a) in values.iter().enumerate() {
         for b in &values[i + 1..] {
             let rdf = format!("<urn:a> <urn:p> {a} .\n<urn:b> <urn:p> {b} .\n");
-            let (data, _) = fixture_support::dataset(&rdf);
+            let (data, vocabulary) = fixture_support::dataset(&rdf);
             for aggregate in ["MIN", "MAX", "SAMPLE"] {
                 let query = format!("SELECT ({aggregate}(?v) AS ?m) WHERE {{ ?s <urn:p> ?v }}");
                 let p = lower(&query, B).unwrap();
-                match evaluate(&p, &data, &SuiteEncoder) {
-                    Ok(trace) if aggregate == "SAMPLE" => {
-                        // SPARQL allows any member; the circuit's choice must be one.
-                        let sparq_zk_query::interp::ResultValue::Select { rows, .. } = &trace.result
-                        else {
-                            panic!("SELECT result")
-                        };
-                        let members = [a, b].map(|t| {
-                            let (_, terms) =
-                                fixture_support::dataset(&format!("<urn:s> <urn:p> {t} ."));
-                            Some(SuiteEncoder.encode(&terms[2]).unwrap().enc)
-                        });
-                        assert!(members.contains(&Some(rows[0][0].enc)), "{query}");
-                    }
-                    Ok(trace) => {
-                        fixture_support::assert_engine(&query, &rdf, &trace.result);
-                        compared += 1;
-                    }
-                    Err(e) => {
-                        // Only pairs SPARQL leaves unordered refuse, and by name.
-                        let numeric = |t: &str| t.contains("integer") || t.contains("decimal");
-                        assert!(!(numeric(a) && numeric(b)), "{query} over {a}, {b}: {e}");
-                        assert_eq!(
-                            e,
-                            sparq_zk_query::Error::Capacity("ORDER BY comparison capacity".into()),
-                            "{query} over {a}, {b}"
-                        );
-                    }
+                let trace = evaluate_with_vocabulary(&p, &data, &SuiteEncoder, vocabulary.clone())
+                    .unwrap_or_else(|e| panic!("{query} over {a}, {b}: {e}"));
+                if aggregate == "SAMPLE" {
+                    // SPARQL allows any member; the circuit's choice must be one.
+                    let sparq_zk_query::interp::ResultValue::Select { rows, .. } = &trace.result
+                    else {
+                        panic!("SELECT result")
+                    };
+                    let members = [a, b].map(|t| {
+                        let (_, terms) =
+                            fixture_support::dataset(&format!("<urn:s> <urn:p> {t} ."));
+                        Some(SuiteEncoder.encode(&terms[2]).unwrap().enc)
+                    });
+                    assert!(members.contains(&Some(rows[0][0].enc)), "{query}");
+                } else {
+                    fixture_support::assert_engine(&query, &rdf, &trace.result);
+                    compared += 1;
                 }
             }
         }
     }
-    // MIN and MAX over the ordered pair (integer, decimal) are compared with the engine.
-    assert_eq!(compared, 2);
+    // Compare both extrema for every unordered pair, including unlike kinds.
+    assert_eq!(compared, values.len() * (values.len() - 1));
 }

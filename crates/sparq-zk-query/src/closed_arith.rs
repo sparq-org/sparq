@@ -30,7 +30,8 @@ fn offset() -> Fr {
         .unwrap()
 }
 const SCALE: i128 = 1_000_000_000_000_000_000;
-const LIMIT: i128 = 1i128 << 112;
+pub(crate) const EXACT_BITS: u32 = 125;
+const LIMIT: i128 = 1i128 << EXACT_BITS;
 fn checked(n: i128) -> Result<i128, Error> {
     if n.unsigned_abs() >= LIMIT as u128 {
         Err(Error::Capacity("numeric capacity".into()))
@@ -40,7 +41,7 @@ fn checked(n: i128) -> Result<i128, Error> {
 }
 fn signed(n: Fr, negative: bool) -> Result<i128, Error> {
     let bytes = field_to_be_bytes_32(&n);
-    if bytes[..18] != [0; 18] {
+    if bytes[..16] != [0; 16] || bytes[16] >= 128 {
         return Err(Error::Capacity(
             "numeric capacity or exact precision".into(),
         ));

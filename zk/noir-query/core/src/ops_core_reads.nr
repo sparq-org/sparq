@@ -4,39 +4,39 @@
 use crate::table::{Table, equal_cell};
 use crate::suite_entry::BoundedTermOpening;
 
-pub fn check<let R:u32,let V:u32,let K:u32,let L:u32>(
-    input:Table<R,V>,raw:[[BoundedTermOpening<L,41,1>;K];R],columns:[u32;K]) {
+pub fn check<let R:u32,let V:u32,let K:u32,let L:u32,let D:u32,let G:u32>(
+    input:Table<R,V>,raw:[[BoundedTermOpening<L,D,G>;K];R],columns:[u32;K]) {
     check_with_parameters(input,raw,columns,[crate::table::unbound()]);
 }
 
 /// Public parameter cells are re-encoded by the verifier from its stored request.
 /// Exact equality establishes their canonical key without a private lexical input.
-pub fn check_with_parameters<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32>(
-    input:Table<R,V>,raw:[[BoundedTermOpening<L,41,1>;K];R],columns:[u32;K],parameters:[crate::table::TermCell;P]) {
-    check_mode::<R,V,K,L,P,0>(input,raw,columns,parameters);
+pub fn check_with_parameters<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let D:u32,let G:u32>(
+    input:Table<R,V>,raw:[[BoundedTermOpening<L,D,G>;K];R],columns:[u32;K],parameters:[crate::table::TermCell;P]) {
+    check_mode::<R,V,K,L,P,0,D,G>(input,raw,columns,parameters);
 }
 
 /// Equality and membership of plain strings use authenticated RDF identity.
 /// Typed literals remain value consumers on every active input row.
-pub fn check_identity_equalities<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32>(
-    input:Table<R,V>,raw:[[BoundedTermOpening<L,41,1>;K];R],columns:[u32;K],parameters:[crate::table::TermCell;P]) {
-    check_mode::<R,V,K,L,P,1>(input,raw,columns,parameters);
+pub fn check_identity_equalities<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let D:u32,let G:u32>(
+    input:Table<R,V>,raw:[[BoundedTermOpening<L,D,G>;K];R],columns:[u32;K],parameters:[crate::table::TermCell;P]) {
+    check_mode::<R,V,K,L,P,1,D,G>(input,raw,columns,parameters);
 }
 /// Reads whose columns carry compile-time datatype profiles (`ops_core_suite::READ_*`).
-pub fn check_profiled<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32>(
-    input:Table<R,V>,raw:[[BoundedTermOpening<L,41,1>;K];R],columns:[u32;K],profiles:[u32;K],parameters:[crate::table::TermCell;P]) {
-    check_profiled_mode::<R,V,K,L,P,0>(input,raw,columns,profiles,parameters);
+pub fn check_profiled<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let D:u32,let G:u32>(
+    input:Table<R,V>,raw:[[BoundedTermOpening<L,D,G>;K];R],columns:[u32;K],profiles:[u32;K],parameters:[crate::table::TermCell;P]) {
+    check_profiled_mode::<R,V,K,L,P,0,D,G>(input,raw,columns,profiles,parameters);
 }
-pub fn check_identity_profiled<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32>(
-    input:Table<R,V>,raw:[[BoundedTermOpening<L,41,1>;K];R],columns:[u32;K],profiles:[u32;K],parameters:[crate::table::TermCell;P]) {
-    check_profiled_mode::<R,V,K,L,P,1>(input,raw,columns,profiles,parameters);
+pub fn check_identity_profiled<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let D:u32,let G:u32>(
+    input:Table<R,V>,raw:[[BoundedTermOpening<L,D,G>;K];R],columns:[u32;K],profiles:[u32;K],parameters:[crate::table::TermCell;P]) {
+    check_profiled_mode::<R,V,K,L,P,1,D,G>(input,raw,columns,profiles,parameters);
 }
-fn check_mode<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let IDENTITY_STRINGS:u32>(
-    input:Table<R,V>,raw:[[BoundedTermOpening<L,41,1>;K];R],columns:[u32;K],parameters:[crate::table::TermCell;P]) {
-    check_profiled_mode::<R,V,K,L,P,IDENTITY_STRINGS>(input,raw,columns,[crate::ops_core_suite::READ_ALL;K],parameters);
+fn check_mode<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let IDENTITY_STRINGS:u32,let D:u32,let G:u32>(
+    input:Table<R,V>,raw:[[BoundedTermOpening<L,D,G>;K];R],columns:[u32;K],parameters:[crate::table::TermCell;P]) {
+    check_profiled_mode::<R,V,K,L,P,IDENTITY_STRINGS,D,G>(input,raw,columns,[crate::ops_core_suite::READ_ALL;K],parameters);
 }
-fn check_profiled_mode<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let IDENTITY_STRINGS:u32>(
-    input:Table<R,V>,raw:[[BoundedTermOpening<L,41,1>;K];R],columns:[u32;K],profiles:[u32;K],parameters:[crate::table::TermCell;P]) {
+fn check_profiled_mode<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let IDENTITY_STRINGS:u32,let D:u32,let G:u32>(
+    input:Table<R,V>,raw:[[BoundedTermOpening<L,D,G>;K];R],columns:[u32;K],profiles:[u32;K],parameters:[crate::table::TermCell;P]) {
     assert(input.len<=R,"read table capacity");
     for k in 0..K {
         assert(columns[k]<V,"read column");
@@ -64,14 +64,14 @@ fn check_profiled_mode<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let IDE
                 let opening=raw[r][k];
                 assert(!opening.bound & (opening.kind==0) & (opening.lexical_len==0)
                     & (opening.datatype_len==0) & (opening.language_len==0)
-                    & (opening.lexical==[0;L]) & (opening.datatype==[0;41])
-                    & (opening.language==[0;1]) & (opening.key==[0;31]),"unused read opening padding");
+                    & (opening.lexical==[0;L]) & (opening.datatype==[0;D])
+                    & (opening.language==[0;G]) & (opening.key==[0;31]),"unused read opening padding");
             }
         }
     }
 }
 
-fn integer(value:u8) -> BoundedTermOpening<65,41,1> {
+pub(crate) fn integer(value:u8) -> BoundedTermOpening<65,41,1> {
     let mut raw=crate::ops_core_profile::empty::<65>();raw.bound=true;raw.kind=3;
     raw.lexical[0]=48+value;raw.lexical_len=1;
     let dt="http://www.w3.org/2001/XMLSchema#integer".as_bytes();
@@ -204,35 +204,41 @@ fn profiled_reads_refuse_an_unsupported_datatype() {
     table.rows[1][0].dt=crate::suite_constants::DT_LONG;
     check_profiled(table,[[integer(1)],[integer(2)]],[0],[numeric],[crate::table::unbound()]);
 }
-// The comparator ignores cross-family payloads. Equality sites separately
-// validate the class and payload of each typed key before evaluation.
+// A string and a number have no common comparison type, including for
+// equality. Negation must preserve the error for every unused key payload.
+fn assert_mixed_literal_errors(table: Table<2,1>, constant: crate::table::TermCell) {
+    let step = |op: u8, a: u32, b: u32, comparison: u8|
+        crate::ops_core_expr::Step { op, a, b, parameter: 0, comparison };
+    let load = step(0, 0, 0, 0);
+    let parameter = step(1, 0, 0, 0);
+    for comparison in [0, 1, 2, 3, 4] {
+        let compare = step(2, 0, 1, comparison);
+        let compared = crate::ops_core_expr::evaluate(table, [constant], [load, parameter, compare]);
+        let negated = crate::ops_core_expr::evaluate(
+            table, [constant], [load, parameter, compare, step(5, 2, 2, 0)],
+        );
+        for r in 0..2 {
+            assert(!compared[r].value & compared[r].is_error);
+            assert(!negated[r].value & negated[r].is_error);
+        }
+    }
+}
 #[test]
 fn unchecked_out_of_profile_comparisons_ignore_key_payload() {
-    let step=|op:u8,a:u32,b:u32,parameter:u32,comparison:u8| crate::ops_core_expr::Step {op,a,b,parameter,comparison};
-    for key in [6*0x1000000000000000000000000000000000000000000000000000000000000,
-        6*0x1000000000000000000000000000000000000000000000000000000000000+0x3100000000000000000000000000000000000000000000000000000000] {
-        // A plain string in a column compared only with an integer constant.
-        let mut table=input();
-        table.rows[0][0]=crate::table::TermCell {bound:true,kind:3,enc:7,key_class:6,key,dt:crate::suite_constants::DT_STRING,lang:0,scope:0};
-        let integer_constant=[cell(integer(1))];
-        for comparison in [0,1,2,3,4] {
-            let compared=crate::ops_core_expr::evaluate(table,integer_constant,[step(0,0,0,0,0),step(1,0,0,0,0),step(2,0,1,0,comparison)]);
-            assert(!compared[0].value & (compared[0].is_error == (comparison != 0)));
-            let negated=crate::ops_core_expr::evaluate(table,integer_constant,[step(0,0,0,0,0),step(1,0,0,0,0),step(2,0,1,0,comparison),step(5,2,2,0,0)]);
-            assert((negated[0].value == (comparison == 0)) & (negated[0].is_error == (comparison != 0)));
-        }
-    }
-    for forged in [1,2] {
-        // An integer compared with a plain string.
-        let mut table=input();
-        table.rows[0][0].key=table.rows[0][0].key+forged;
-        let string_constant=[crate::table::TermCell {bound:true,kind:3,enc:9,key_class:6,
-            key:6*0x1000000000000000000000000000000000000000000000000000000000000,dt:crate::suite_constants::DT_STRING,lang:0,scope:0}];
-        for comparison in [0,1,2,3,4] {
-            let compared=crate::ops_core_expr::evaluate(table,string_constant,[step(0,0,0,0,0),step(1,0,0,0,0),step(2,0,1,0,comparison)]);
-            assert(!compared[0].value & (compared[0].is_error == (comparison != 0)));
-        }
-    }
+    let string = crate::table::TermCell {
+        bound: true, kind: 3, enc: 7, key_class: 6, dt: crate::suite_constants::DT_STRING,
+        key: 6 * 0x1000000000000000000000000000000000000000000000000000000000000,
+        lang: 0, scope: 0,
+    };
+    let number = cell(integer(1));
+    let mut strings = Table { rows: [[string]; 2], len: 2 };
+    strings.rows[1][0].key += 0x3100000000000000000000000000000000000000000000000000000000;
+    assert_mixed_literal_errors(strings, number);
+
+    let mut numbers = Table { rows: [[number]; 2], len: 2 };
+    numbers.rows[0][0].key += 1;
+    numbers.rows[1][0].key += 2;
+    assert_mixed_literal_errors(numbers, string);
 }
 #[test]
 fn profiled_temporal_reads_report_mixed_ordering_errors() {

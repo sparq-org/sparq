@@ -347,6 +347,16 @@ pub fn evaluate_cells_for_request(
     encoder: &impl EncodeTerm,
     digest: [u8; 32],
 ) -> Result<crate::interp::Trace, Error> {
+    evaluate_openings(plan, credentials, encoder, digest, vec![])
+}
+
+fn evaluate_openings(
+    plan: &Plan,
+    credentials: &[CredentialCells],
+    encoder: &impl EncodeTerm,
+    digest: [u8; 32],
+    vocabulary: Vec<oxrdf::Term>,
+) -> Result<crate::interp::Trace, Error> {
     let mut quads = vec![];
     let mut counts = vec![];
     let issuer_graph = is_profile(plan)
@@ -386,6 +396,7 @@ pub fn evaluate_cells_for_request(
         counts,
         graph_request: Some(digest),
         issuer_graph,
+        vocabulary,
     };
     check_trace(
         plan,
@@ -403,7 +414,14 @@ pub fn evaluate_for_request(
     digest: [u8; 32],
 ) -> Result<crate::interp::Trace, Error> {
     check_issuer_registry(plan, credentials)?;
-    evaluate_cells_for_request(plan, &open_cells(credentials)?, &SuiteEncoder, digest)
+    let vocabulary = crate::lexical::vocabulary(credentials.iter().map(Credential::quads))?;
+    evaluate_openings(
+        plan,
+        &open_cells(credentials)?,
+        &SuiteEncoder,
+        digest,
+        vocabulary,
+    )
 }
 
 fn check_trace(plan: &Plan, trace: crate::interp::Trace) -> Result<crate::interp::Trace, Error> {

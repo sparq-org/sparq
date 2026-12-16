@@ -537,12 +537,7 @@ impl Compiler {
                 holder_slots,
             },
         )?;
-        let mut vocabulary = Vec::new();
-        for c in credentials {
-            for quad in c.quads()? {
-                vocabulary.extend([quad.subject.into(), quad.predicate.into(), quad.object]);
-            }
-        }
+        let vocabulary = crate::lexical::vocabulary(credentials.iter().map(|c| c.quads()))?;
         let revealed_signatures = match request.signature_mode() {
             request::SignatureMode::Hidden => vec![],
             request::SignatureMode::Revealed => credential_pq::released_signatures(credentials)?,
@@ -653,7 +648,10 @@ impl Compiler {
             revealed_signatures,
         } = data;
         let encoder = &SuiteEncoder;
-        let dataset = crate::credential::assemble_dataset(cells, issuers, request.digest())?;
+        let mut dataset = crate::credential::assemble_dataset(cells, issuers, request.digest())?;
+        if plan.lexical_reads() {
+            dataset.vocabulary.extend_from_slice(vocabulary);
+        }
         let mut trace = interp::evaluate_for_holder(plan, &dataset, encoder, |reason| {
             if let Some(diagnostic) = &self.capacity_diagnostic {
                 diagnostic(reason);
@@ -862,11 +860,9 @@ pub fn release_vocabulary(
     vocabulary: &[Term],
 ) -> Result<Vec<Term>, Error> {
     let mut terms = vocabulary.to_vec();
-    for credential in credentials {
-        for quad in credential.quads()? {
-            terms.extend([quad.subject.into(), quad.predicate.into(), quad.object]);
-        }
-    }
+    terms.extend(crate::lexical::vocabulary(
+        credentials.iter().map(Credential::quads),
+    )?);
     Ok(terms)
 }
 

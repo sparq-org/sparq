@@ -324,7 +324,9 @@ pub fn assemble_dataset(
         .enumerate()
         .map(|(i, c)| c.cells(i as u32))
         .collect::<Result<Vec<_>, _>>()?;
-    credential::assemble_dataset(&opened, &issuers, request_digest)
+    let mut dataset = credential::assemble_dataset(&opened, &issuers, request_digest)?;
+    dataset.vocabulary = crate::lexical::vocabulary(credentials.iter().map(|c| c.quads()))?;
+    Ok(dataset)
 }
 
 /// Hash-based presentations carry no disclosed signatures.

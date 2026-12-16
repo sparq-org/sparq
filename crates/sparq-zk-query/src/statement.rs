@@ -686,6 +686,12 @@ fn structure(value: &serde_json::Value, expected: &[(&str, Abi)]) -> bool {
 mod literal_tests {
     use super::*;
 
+    fn noir_field(source: &str, prefix: &str) -> Fr {
+        let (_, tail) = source.split_once(prefix).expect("Noir field constant");
+        let (literal, _) = tail.split_once(';').unwrap();
+        field_from_hex_str_strict(literal).unwrap()
+    }
+
     #[test]
     fn noir_issuer_vocabulary_matches_the_suite() {
         use crate::{
@@ -699,17 +705,8 @@ mod literal_tests {
         ] {
             let term = oxrdf::NamedNode::new_unchecked(iri).into();
             let expected = crate::credential::SuiteEncoder.encode(&term).unwrap().enc;
-            let literal = source
-                .split_once(&format!("pub global {constant}: Field = "))
-                .unwrap()
-                .1
-                .split_once(';')
-                .unwrap()
-                .0;
-            assert_eq!(
-                field(expected).unwrap(),
-                field_from_hex_str_strict(literal).unwrap()
-            );
+            let prefix = format!("pub global {constant}: Field = ");
+            assert_eq!(field(expected).unwrap(), noir_field(source, &prefix));
         }
     }
 
@@ -724,43 +721,21 @@ mod literal_tests {
             .encode(&zero.into())
             .unwrap()
             .key;
-        for source in [
-            include_str!("../../../zk/noir-query/core/src/ops_core_expr.nr"),
-            include_str!("../../../zk/noir-query/core/src/ops_core_tests.nr"),
-        ] {
-            let literal = source
-                .split("let zero: Field = ")
-                .nth(1)
-                .unwrap()
-                .split(';')
-                .next()
-                .unwrap();
-            assert_eq!(
-                field(expected).unwrap(),
-                field_from_hex_str_strict(literal).unwrap()
-            );
-        }
+        let expr = include_str!("../../../zk/noir-query/core/src/ops_core_expr.nr");
+        let numeric = include_str!("../../../zk/noir-query/core/src/ops_closed_numeric.nr");
+        let tests = include_str!("../../../zk/noir-query/core/src/ops_core_tests.nr");
+        let prefix = noir_field(expr, "let prefix: Field = cell.key_class as Field * ");
+        let bias = noir_field(numeric, "pub global OFFSET:Field=");
+        let zero = field(expected).unwrap();
+        assert_eq!(zero, prefix + bias);
+        assert_eq!(zero, noir_field(tests, "let zero: Field = "));
     }
 
     #[test]
     fn noir_temporal_scalar_layout_matches_native_suite_keys() {
         let source = include_str!("../../../zk/noir-query/core/src/ops_core_expr.nr");
-        let scale = source
-            .split("let payload_scale:Field = ")
-            .nth(1)
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap();
-        let prefix = source
-            .split("let prefix=class as Field*")
-            .nth(1)
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap();
-        let scale = field_from_hex_str_strict(scale).unwrap();
-        let prefix = field_from_hex_str_strict(prefix).unwrap();
+        let scale = noir_field(source, "let payload_scale:Field = ");
+        let prefix = noir_field(source, "let prefix=class as Field*");
         for (datatype, text) in [
             ("date", "1970-01-01"),
             ("date", "2024-03-01Z"),

@@ -392,8 +392,14 @@ fn closed_filter_folds_only_successful_public_arithmetic() {
     assert_eq!(three.hash(), four.hash());
     assert_eq!(generate(&three).unwrap(), generate(&four).unwrap());
     assert_ne!(three.parameters(), four.parameters());
+    let (wide, _, n) = filter("?x + 0 < 9000000000000000 + 2");
+    assert_eq!(n, 2);
+    assert_eq!(three.hash(), wide.hash());
+    assert_ne!(three.parameters(), wide.parameters());
+    // This larger decimal exceeds the scaled arithmetic range even with
+    // the expanded integer profile. The public fallback binds its results.
     let (overflow, mut answer) = release(
-        "SELECT ?x WHERE { VALUES ?x { 1 3 UNDEF } FILTER(?x + 0 < 9000000000000000 + 2) }",
+        "SELECT ?x WHERE { VALUES ?x { 1 3 UNDEF } FILTER(?x + 0 < 90000000000000000000.0 + 2) }",
         "",
     );
     assert_ne!(three.hash(), overflow.hash());

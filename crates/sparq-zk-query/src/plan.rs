@@ -43,6 +43,94 @@ pub enum TermOp {
     Coalesce,
     /// Internal domain lookup, including the unbound entry.
     Matches,
+    /// Operations consuming the bytes of a checked RDF term.
+    Str = 32,
+    Lang,
+    Datatype,
+    StrLen,
+    EncodeForUri,
+    Year = 40,
+    Month,
+    Day,
+    Hours,
+    Minutes,
+    Seconds,
+    Tz,
+    Timezone,
+    DateTime,
+    StrStarts = 50,
+    StrEnds,
+    Contains,
+    StrBefore,
+    StrAfter,
+    Concat,
+    LangMatches,
+    StrLang,
+    StrDt,
+    SubStr,
+    Sha256 = 60,
+    Sha384,
+    Sha512,
+    MakeIri,
+    UCase,
+    LCase,
+    Regex,
+    Replace,
+    Add = 70,
+    Sub,
+    Mul,
+    Div,
+    ReverseSub,
+    ReverseDiv,
+    Positive,
+    Negative,
+    Abs,
+    Round,
+    Ceil,
+    Floor,
+    CastInteger,
+    CastDecimal,
+    CastFloat,
+    CastDouble,
+    CastBoolean,
+    CastString,
+    NumericPredicate,
+    /// Read a full lexical for a comparison with a folded literal.
+    LiteralComparison,
+}
+
+impl TermOp {
+    pub(crate) fn binary_number(self) -> bool {
+        (Self::Add as u8..=Self::ReverseDiv as u8).contains(&(self as u8))
+    }
+
+    pub(crate) fn number(self) -> bool {
+        (Self::Add as u8..=Self::NumericPredicate as u8).contains(&(self as u8))
+    }
+
+    pub(crate) fn cast(self) -> bool {
+        (Self::CastInteger as u8..=Self::CastString as u8).contains(&(self as u8))
+    }
+
+    pub(crate) fn pattern(self) -> bool {
+        matches!(self, Self::Regex | Self::Replace)
+    }
+
+    pub(crate) fn case_mapping(self) -> bool {
+        matches!(self, Self::UCase | Self::LCase)
+    }
+
+    pub(crate) fn calendar(self) -> bool {
+        (Self::Year as u8..=Self::DateTime as u8).contains(&(self as u8))
+    }
+
+    pub(crate) fn text_pair(self) -> bool {
+        (Self::StrStarts as u8..=Self::StrDt as u8).contains(&(self as u8))
+    }
+
+    pub(crate) fn digest(self) -> bool {
+        matches!(self, Self::Sha256 | Self::Sha384 | Self::Sha512)
+    }
 }
 
 /// Initial expression contract. Evaluation has an explicit error lane.
@@ -63,6 +151,25 @@ pub enum Expr {
 }
 
 impl Expr {
+    pub(crate) fn lexical(&self) -> Option<(TermOp, Var)> {
+        if let Self::Call(op, args) = self {
+            if *op as u8 >= TermOp::Str as u8 {
+                let [Self::Term(Slot::Variable(v)), ..] = args.as_slice() else {
+                    unreachable!("lexical operation on a private column")
+                };
+                return Some((*op, *v));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn extra_arguments(&self) -> &[Expr] {
+        let Self::Call(_, args) = self else {
+            unreachable!("scalar arguments")
+        };
+        &args[1..]
+    }
+
     pub(crate) fn visit_variables(&self, visit: &mut impl FnMut(Var)) {
         match self {
             Self::Call(_, args) => {
@@ -324,6 +431,23 @@ impl CommitmentHash {
     }
 }
 
+// Versions six and seven retain their exact bytes. The versioned extension
+// header is followed by one little-endian capability word. Additional
+// features can use a new bit without inventing a separate header layout.
+const EXTENDED_PLAN_VERSION: u8 = 15;
+
+#[repr(u32)]
+enum Capability {
+    Scalars = 1,
+    FoldedTerms = 1 << 1,
+    LexicalReads = 1 << 2,
+    Unicode = 1 << 3,
+    FloatOutput = 1 << 4,
+    NumericGroup = 1 << 5,
+    NumericPredicate = 1 << 6,
+    AggregateExpression = 1 << 7,
+}
+
 /// A plan is constructed only by lowering, with topologically ordered nodes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
@@ -452,6 +576,38 @@ impl Plan {
         &self.nodes[self.result as usize].output
     }
 
+    fn uses_lexical(&self, select: impl Fn(TermOp) -> bool) -> bool {
+        self.nodes.iter().any(|node| {
+            matches!(&node.operator,
+                Operator::Closed(crate::plan_closed::ClosedOperator::Compute { bindings, .. })
+                if bindings.iter().any(|(_, e)| e.lexical().is_some_and(|(op, _)| select(op))))
+        })
+    }
+
+    fn numeric_group(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|node| matches!(&node.operator, Operator::Closed(op) if op.numeric_group()))
+    }
+
+    pub(crate) fn lexical_reads(&self) -> bool {
+        self.numeric_group() || self.uses_lexical(|_| true)
+    }
+
+    pub(crate) fn unicode_mapping(&self) -> Option<&'static crate::unicode::Mapping> {
+        self.uses_lexical(TermOp::case_mapping)
+            .then(crate::unicode::mapping)
+    }
+
+    pub(crate) fn renders_numbers(&self) -> bool {
+        self.uses_lexical(|op| op.number() && op != TermOp::NumericPredicate)
+            || self.nodes.iter().any(|node| {
+                matches!(&node.operator,
+                    Operator::Closed(crate::plan_closed::ClosedOperator::Group { aggregates, .. })
+                    if aggregates.iter().any(|a| a.lexical && a.total()))
+            })
+    }
+
     pub(crate) fn supports_bucket_bound_check(&self) -> bool {
         self.bounds.rows_per_table == self.capacity.rows_per_table && self.has_uniform_row_bucket()
     }
@@ -478,14 +634,38 @@ impl Plan {
         // Preserve the exact version-six bytes for unaffected requests.
         let mut w = Encoding(b"sparq.noir-query.plan\0".to_vec(), &self.parameters);
         if self.scalar_program {
-            // An aggregate expression distinguishes failed evaluation from
-            // a missing variable operand. Version 9 binds this distinction.
+            let mapping = self.unicode_mapping();
+            let render = self.renders_numbers();
             let aggregate_expression = self.nodes.iter().any(|node| {
                 matches!(&node.operator,
                     Operator::Closed(crate::plan_closed::ClosedOperator::Group { aggregates, .. })
                     if aggregates.iter().any(|a| a.expression))
             });
-            w.u8(if aggregate_expression { 9 } else { 8 });
+            let mut flags = Capability::Scalars as u32;
+            for (flag, enabled) in [
+                (Capability::FoldedTerms, !self.folded_terms.is_empty()),
+                (Capability::LexicalReads, self.lexical_reads()),
+                (Capability::Unicode, mapping.is_some()),
+                (Capability::FloatOutput, render),
+                (Capability::NumericGroup, self.numeric_group()),
+                (
+                    Capability::NumericPredicate,
+                    self.uses_lexical(|op| op == TermOp::NumericPredicate),
+                ),
+                (Capability::AggregateExpression, aggregate_expression),
+            ] {
+                if enabled {
+                    flags |= flag as u32;
+                }
+            }
+            w.u8(EXTENDED_PLAN_VERSION);
+            w.u32(flags);
+            if render {
+                w.0.extend(crate::float_output::digest());
+            }
+            if let Some(mapping) = mapping {
+                w.0.extend(mapping.digest);
+            }
             // In addition to statement binding, pin the exact RDF constants
             // produced by public scalar specialization, including datatype.
             w.len(self.folded_terms.len());
@@ -622,7 +802,7 @@ impl Plan {
                 Operator::Filter(a, e) => {
                     w.u8(3);
                     w.u32(*a);
-                    w.expr(e);
+                    w.expr::<true>(e);
                 }
                 Operator::Project(a) => {
                     w.u8(4);
@@ -682,7 +862,7 @@ impl Plan {
 }
 
 /// Shape bytes, plus the parameters whose classes expression occurrences encode.
-struct Encoding<'a>(Vec<u8>, &'a [Parameter]);
+pub(crate) struct Encoding<'a>(pub(crate) Vec<u8>, pub(crate) &'a [Parameter]);
 impl Encoding<'_> {
     fn u8(&mut self, n: u8) {
         self.0.push(n);
@@ -693,7 +873,7 @@ impl Encoding<'_> {
     fn len(&mut self, n: usize) {
         self.u32(u32::try_from(n).expect("bounded plan length"));
     }
-    fn slot(&mut self, s: &Slot) {
+    pub(crate) fn slot(&mut self, s: &Slot) {
         match s {
             Slot::Variable(v) => {
                 self.u8(0);
@@ -705,14 +885,16 @@ impl Encoding<'_> {
             }
         }
     }
-    fn expr(&mut self, e: &Expr) {
+    // The original core IN-list encoding includes its capacity. Closed
+    // operators use the fixed list size implicitly in their legacy format.
+    pub(crate) fn expr<const CORE: bool>(&mut self, e: &Expr) {
         match e {
             Expr::Call(op, args) => {
                 self.u8(7);
                 self.u8(*op as u8);
                 self.len(args.len());
                 for arg in args {
-                    self.expr(arg);
+                    self.expr::<CORE>(arg);
                 }
             }
             Expr::Term(s) => {
@@ -731,29 +913,29 @@ impl Encoding<'_> {
                     Compare::Greater => 3,
                     Compare::GreaterOrEqual => 4,
                 });
-                self.expr(a);
-                self.expr(b);
+                self.expr::<CORE>(a);
+                self.expr::<CORE>(b);
             }
             Expr::And(a, b) => {
                 self.u8(2);
-                self.expr(a);
-                self.expr(b);
+                self.expr::<CORE>(a);
+                self.expr::<CORE>(b);
             }
             Expr::Or(a, b) => {
                 self.u8(3);
-                self.expr(a);
-                self.expr(b);
+                self.expr::<CORE>(a);
+                self.expr::<CORE>(b);
             }
             Expr::Not(a) => {
                 self.u8(4);
-                self.expr(a);
+                self.expr::<CORE>(a);
             }
             Expr::In(a, bs) => {
                 self.u8(5);
-                self.expr(a);
+                self.expr::<CORE>(a);
                 self.len(bs.len());
                 for b in bs {
-                    self.expr(b);
+                    self.expr::<CORE>(b);
                 }
             }
             Expr::InList {
@@ -762,10 +944,12 @@ impl Encoding<'_> {
                 count,
             } => {
                 self.u8(6);
-                self.expr(value);
+                self.expr::<CORE>(value);
                 self.u32(*start);
                 self.u32(*count);
-                self.u32(IN_CAPACITY as u32);
+                if CORE {
+                    self.u32(IN_CAPACITY as u32);
+                }
             }
         }
     }

@@ -192,16 +192,15 @@ impl Trace {
         // and the graph. Recover their lexical forms before private keys
         // are discarded. Only identities present in the result are released.
         let mut vocabulary = vocabulary.to_vec();
+        vocabulary.extend(self.lexical.computed().cloned());
         for (node, table) in plan.nodes().iter().zip(&self.tables) {
-            use crate::{
-                interp_closed_group::AggregateKind, plan::Operator, plan_closed::ClosedOperator,
-            };
+            use crate::{plan::Operator, plan_closed::ClosedOperator};
             if let Operator::Closed(ClosedOperator::Group {
                 keys, aggregates, ..
             }) = &node.operator
             {
                 for (i, agg) in aggregates.iter().enumerate() {
-                    if matches!(agg.kind, AggregateKind::Sum | AggregateKind::Avg) {
+                    if !agg.lexical && agg.total() {
                         for row in &table.rows {
                             let cell = row[keys.len() + i];
                             if cell.bound {

@@ -130,8 +130,9 @@ fn finish_opening<let N: u32, let C: u32>(quads: [[TermCell; 4]; N], salts: [Fie
 /// Digest opening for another suite member: the caller supplies the member's
 /// verification-key cell and suite identifier and verifies its signature on
 /// the returned message.
-pub fn open_digest_credential_keyed<let N: u32, let L: u32, let C: u32, let V: u32, let D: u32, let G: u32>(
-    raw: [DigestQuadOpening<L, D, G>; N], salts: [Field; N], salt: Field, count: u32,
+pub fn open_digest_credential_keyed<let N: u32, let L: u32, let C: u32, let V: u32,
+    let D: u32, let G: u32, let OD: u32, let OG: u32>(
+    raw: [DigestQuadOpening<L, OD, OG>; N], salts: [Field; N], salt: Field, count: u32,
     configuration: [u128; 2], created_raw: BoundedTermOpening<C, D, G>, method_raw: BoundedTermOpening<V, D, G>,
     key: TermCell, suite: Field, credential_index: u32,
 ) -> OpenedCredential<N> {
@@ -280,8 +281,9 @@ fn finish_bounded<let N: u32, let C: u32, let V: u32, let D: u32, let G: u32>(qu
 /// digest; objects keep their bytes. Leaves, root, identities and the returned
 /// opening equal the byte opening. Read resource bytes, if ever needed, with
 /// `term::open_lexical` against the returned cell.
-pub fn open_digest_credential_revealed<let N: u32, let L: u32, let C: u32, let V: u32, let D: u32, let G: u32>(
-    raw: [DigestQuadOpening<L, D, G>; N], salts: [Field; N], salt: Field, count: u32,
+pub fn open_digest_credential_revealed<let N: u32, let L: u32, let C: u32, let V: u32,
+    let D: u32, let G: u32, let OD: u32, let OG: u32>(
+    raw: [DigestQuadOpening<L, OD, OG>; N], salts: [Field; N], salt: Field, count: u32,
     configuration: [u128; 2], created_raw: BoundedTermOpening<C, D, G>, method_raw: BoundedTermOpening<V, D, G>,
     pk: Point, credential_index: u32,
 ) -> OpenedCredential<N> {

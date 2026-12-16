@@ -105,7 +105,7 @@ pub(super) fn number(term: &Term) -> std::result::Result<Number, Error> {
             if ty == LaneType::Integer && !integer_facets(&value, &dt) {
                 return Err(Error::Sparql);
             }
-            if value.abs() >= (BigInt::from(1) << 112) {
+            if value.abs() >= (BigInt::from(1) << crate::closed_arith::EXACT_BITS) {
                 return Err(Error::Capacity);
             }
             Ok(Number::Exact(value, ty))
@@ -366,7 +366,7 @@ fn arithmetic(a: &Term, b: &Term, op: &ExprOp) -> Result {
                 n / y
             }
         };
-        if z.abs() >= (BigInt::from(1) << 112) {
+        if z.abs() >= (BigInt::from(1) << crate::closed_arith::EXACT_BITS) {
             return Err(Error::Capacity);
         }
         Number::Exact(z, ty)

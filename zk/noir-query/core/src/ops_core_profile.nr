@@ -7,13 +7,16 @@ pub struct ResourceOpening<let R:u32> {
     pub lexical:[u8;R],
     pub lexical_len:u32,
 }
-pub struct ObjectOpening<let L:u32> {
+// Keep the compact ABI for existing programs. Wider requests supply the
+// datatype and language capacities at compile time, including on empty slots.
+pub type ObjectOpening<let L:u32> = BoundedObjectOpening<L,41,1>;
+pub struct BoundedObjectOpening<let L:u32,let D:u32,let G:u32> {
     pub kind:u8,
     pub lexical:[u8;L],
     pub lexical_len:u32,
-    pub datatype:[u8;41],
+    pub datatype:[u8;D],
     pub datatype_len:u32,
-    pub language:[u8;1],
+    pub language:[u8;G],
     pub language_len:u32,
     pub key:[u8;31],
 }
@@ -26,10 +29,11 @@ pub struct ResourceDigestOpening {
 /// Credential quad witness: resources by digest, the object by bytes (its datatype
 /// dispatches value reads). `R` is the opening profile's resource limit, which the
 /// digest opening no longer reads; it keeps the profile in the program's types.
-pub struct QuadOpening<let R:u32,let L:u32> {
+pub type QuadOpening<let R:u32,let L:u32> = BoundedQuadOpening<R,L,41,1>;
+pub struct BoundedQuadOpening<let R:u32,let L:u32,let D:u32,let G:u32> {
     pub subject:ResourceDigestOpening,
     pub predicate:ResourceDigestOpening,
-    pub object:ObjectOpening<L>,
+    pub object:BoundedObjectOpening<L,D,G>,
 }
 /// The digest of a byte resource opening, for fixtures and harnesses.
 pub fn digest<let R:u32>(raw:ResourceOpening<R>) -> ResourceDigestOpening {
@@ -67,14 +71,18 @@ pub fn method<let M:u32>(raw:ResourceOpening<128>) -> BoundedTermOpening<M,41,1>
         datatype:[0;41],datatype_len:0,language:[0;1],language_len:0,key:[0;31]}
 }
 pub fn empty<let L:u32>() -> BoundedTermOpening<L,41,1> {
+    empty_object()
+}
+fn empty_object<let L:u32,let D:u32,let G:u32>() -> BoundedTermOpening<L,D,G> {
     BoundedTermOpening {bound:false,kind:0,lexical:[0;L],lexical_len:0,
-        datatype:[0;41],datatype_len:0,language:[0;1],language_len:0,key:[0;31]}
+        datatype:[0;D],datatype_len:0,language:[0;G],language_len:0,key:[0;31]}
 }
 /// Position-derived bounds over the digest witness; every quad is in the default graph.
-pub fn normalize<let N:u32,let R:u32,let L:u32>(raw:[QuadOpening<R,L>;N],count:u32) -> [DigestQuadOpening<L,41,1>;N] {
+pub fn normalize<let N:u32,let R:u32,let L:u32,let D:u32,let G:u32>(
+    raw:[BoundedQuadOpening<R,L,D,G>;N],count:u32) -> [DigestQuadOpening<L,D,G>;N] {
     assert(count <= N,"credential normalization count");
     let padding=ResourceDigest {bound:false,kind:0,framed:0};
-    let mut quads=[DigestQuadOpening {subject:padding,predicate:padding,object:empty(),graph:padding};N];
+    let mut quads=[DigestQuadOpening {subject:padding,predicate:padding,object:empty_object(),graph:padding};N];
     for i in 0..N {
         let bound=i < count;
         let object=raw[i].object;

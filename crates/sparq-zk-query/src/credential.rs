@@ -20,9 +20,10 @@ pub const LEXICAL_CAPACITY: usize = crate::capacity::OpeningProfile::Wide.limits
 /// Maximum resource lexical backing across credential profiles.
 pub const RESOURCE_CAPACITY: usize =
     crate::capacity::OpeningProfile::Wide.limits().resource as usize;
-/// Scalar lexical backing used by value-key checks.
-pub const SCALAR_CAPACITY: usize = 32;
-/// Datatype and language backing in the bounded credential profile.
+/// Maximum credential scalar lexical backing. The actual key check
+/// uses the selected opening profile's object bound.
+pub const SCALAR_CAPACITY: usize = LEXICAL_CAPACITY;
+/// Datatype and language backing of compact objects and credential metadata.
 pub const DATATYPE_CAPACITY: usize = 41;
 pub const LANGUAGE_CAPACITY: usize = 1;
 /// Creation and verification-method witness backing capacities.
@@ -473,6 +474,7 @@ pub fn assemble_dataset(
         counts,
         graph_request: Some(request_digest),
         issuer_graph: Some(issuer_graph),
+        vocabulary: vec![],
     })
 }
 
@@ -549,7 +551,9 @@ pub fn assemble_issuer_dataset(
         Credential::authorization_path_for_member(&member, trust_members)?;
         issuers.push(SuiteEncoder.encode(&Term::NamedNode(member.issuer))?);
     }
-    assemble_dataset(&opened, &issuers, request_digest)
+    let mut dataset = assemble_dataset(&opened, &issuers, request_digest)?;
+    dataset.vocabulary = crate::lexical::vocabulary(credentials.iter().map(|c| c.quads()))?;
+    Ok(dataset)
 }
 
 /// Salted commitment to the ordered suite messages. This low-level encoding

@@ -29,6 +29,8 @@ impl Builder {
         let mut output = keys.clone();
         let mut specs = vec![];
         for (v, agg) in aggregates {
+            let mut lexical = false;
+            let mut missing = None;
             let (kind, operand, distinct) = match agg {
                 AggregateExpression::CountSolutions { distinct } => (K::CountAll, None, *distinct),
                 AggregateExpression::FunctionCall {
@@ -50,11 +52,25 @@ impl Builder {
                         }
                         _ => return Err(Error::Unsupported(format!("aggregate {name}"))),
                     };
+                    if matches!(kind, K::Sum | K::Avg | K::Min | K::Max) {
+                        lexical =
+                            self.open_operand(input, expr) || matches!(expr, Expression::If(..));
+                    }
                     let operand = if let Expression::Variable(arg) = expr {
                         self.variable(arg.as_str())
                     } else {
                         let var = self.variable(&format!("#operand-{}-{}", input, specs.len()));
+                        let flag = if matches!(kind, K::Sum | K::Avg) {
+                            self.missing_member(expr, input)?
+                        } else {
+                            None
+                        };
                         input = self.compute(input, var, expr)?;
+                        if let Some(flag) = flag {
+                            let bit = self.variable(&format!("#missing-{var}"));
+                            input = self.bind_column(input, bit, flag)?;
+                            missing = Some(bit);
+                        }
                         var
                     };
                     (kind, Some(operand), *distinct)
@@ -73,11 +89,24 @@ impl Builder {
                 operand,
                 expression: matches!(agg, AggregateExpression::FunctionCall { expr, .. }
                     if !matches!(expr, Expression::Variable(_))),
+                lexical,
+                missing,
                 distinct,
             });
         }
         if output.is_empty() {
             return Err(Error::Unsupported("GROUP BY without output columns".into()));
+        }
+        // The comparison key alone loses tiny decimals and cannot represent
+        // the engine's promotion to IEEE after a signed integer overflow.
+        // Choose the accumulator before seeing any credential.
+        if specs.iter().any(|a| a.lexical) {
+            self.plan.scalar_program = true;
+            // A mixed group shares membership but each numeric aggregate
+            // consumes the lexical form of its own operand.
+            for a in &mut specs {
+                a.lexical = matches!(a.kind, K::Sum | K::Avg | K::Min | K::Max);
+            }
         }
         let id = self.push(
             Operator::Closed(ClosedOperator::Group {

@@ -32,7 +32,18 @@ pub struct GroupAggregate {
     pub kind: crate::interp_closed_group::AggregateKind,
     pub operand: Option<Var>,
     pub expression: bool,
+    /// Companion Compute column bound when the expression selected a missing variable.
+    pub missing: Option<Var>,
+    /// Open RDF terms for totals and extrema beyond the comparison key.
+    pub lexical: bool,
     pub distinct: bool,
+}
+
+impl GroupAggregate {
+    pub(crate) fn total(&self) -> bool {
+        use crate::interp_closed_group::AggregateKind as K;
+        matches!(self.kind, K::Sum | K::Avg)
+    }
 }
 
 /// Set-valued property path repetition.
@@ -217,6 +228,10 @@ impl ClosedOperator {
         }
     }
 
+    pub(crate) fn numeric_group(&self) -> bool {
+        matches!(self, Self::Group { aggregates, .. } if aggregates.iter().any(|a| a.lexical))
+    }
+
     /// A tagged, length-prefixed encoding; constants remain public parameter slots, and an
     /// expression occurrence also encodes the constant's class (see `Plan::canonical_bytes`).
     pub(crate) fn canonical_bytes(&self, parameters: &[crate::plan::Parameter]) -> Vec<u8> {
@@ -315,8 +330,13 @@ impl ClosedOperator {
                     w.id(a.variable);
                     // Scalar plans encode the expression-error policy in
                     // the high bit. Earlier variable-only plans retain their tag.
-                    w.byte((a.kind as u8) | (u8::from(a.expression) << 7));
+                    w.byte(
+                        (a.kind as u8) | (u8::from(a.lexical) << 6) | (u8::from(a.expression) << 7),
+                    );
                     w.optional(a.operand);
+                    if a.expression {
+                        w.optional(a.missing);
+                    }
                     w.byte(u8::from(a.distinct));
                 }
             }
@@ -332,7 +352,7 @@ impl ClosedOperator {
                 w.optional(*context);
                 w.byte(u8::from(condition.is_some()));
                 if let Some(e) = condition {
-                    w.expr(e);
+                    w.expr::<false>(e);
                 }
             }
             Self::Minus { left, right } => {
@@ -351,7 +371,7 @@ impl ClosedOperator {
                 w.id(bindings.len() as u32);
                 for (target, expr) in bindings {
                     w.id(*target);
-                    w.expr(expr);
+                    w.expr::<false>(expr);
                 }
             }
             Self::Extend {
@@ -475,7 +495,7 @@ impl Predicate {
         }
     }
 }
-struct Writer<'a>(Vec<u8>, &'a [crate::plan::Parameter]);
+use crate::plan::Encoding as Writer;
 impl Writer<'_> {
     fn byte(&mut self, n: u8) {
         self.0.push(n);
@@ -495,77 +515,6 @@ impl Writer<'_> {
             self.id(credential);
         }
     }
-    fn slot(&mut self, s: &Slot) {
-        match s {
-            Slot::Variable(v) => {
-                self.byte(0);
-                self.id(*v);
-            }
-            Slot::Parameter(p) => {
-                self.byte(1);
-                self.id(*p);
-            }
-        }
-    }
-    fn expr(&mut self, e: &Expr) {
-        use crate::plan::Compare;
-        match e {
-            Expr::Call(op, args) => {
-                self.byte(7);
-                self.byte(*op as u8);
-                self.id(args.len() as u32);
-                for arg in args {
-                    self.expr(arg);
-                }
-            }
-            Expr::Term(s) => {
-                self.byte(0);
-                self.slot(s);
-                if let Slot::Parameter(p) = s {
-                    self.byte(crate::plan::class_byte(self.1, *p));
-                }
-            }
-            Expr::Compare(op, a, b) => {
-                self.byte(1);
-                self.byte(match op {
-                    Compare::Equal => 0,
-                    Compare::Less => 1,
-                    Compare::LessOrEqual => 2,
-                    Compare::Greater => 3,
-                    Compare::GreaterOrEqual => 4,
-                });
-                self.expr(a);
-                self.expr(b);
-            }
-            Expr::And(a, b) | Expr::Or(a, b) => {
-                self.byte(if matches!(e, Expr::And(..)) { 2 } else { 3 });
-                self.expr(a);
-                self.expr(b);
-            }
-            Expr::Not(a) => {
-                self.byte(4);
-                self.expr(a);
-            }
-            Expr::InList {
-                value,
-                start,
-                count,
-            } => {
-                self.byte(6);
-                self.expr(value);
-                self.id(*start);
-                self.id(*count);
-            }
-            Expr::In(a, bs) => {
-                self.byte(5);
-                self.expr(a);
-                self.id(bs.len() as u32);
-                for b in bs {
-                    self.expr(b);
-                }
-            }
-        }
-    }
     fn predicate(&mut self, p: &Predicate, with_context: bool, combined: bool) {
         match p {
             Predicate::Arithmetic(e) => {
@@ -582,7 +531,7 @@ impl Writer<'_> {
             Predicate::Expression(e) => {
                 // Contextual predicates evaluate a row-aligned overlay of checked tables.
                 self.byte(if with_context { 9 } else { 0 });
-                self.expr(e);
+                self.expr::<false>(e);
             }
             Predicate::Exists(ids) => {
                 self.byte(1);

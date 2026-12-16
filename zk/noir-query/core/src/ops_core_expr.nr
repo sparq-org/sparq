@@ -7,8 +7,8 @@ use crate::suite_constants::{DT_STRING, DT_LANGSTRING, DT_INTEGER, DT_DECIMAL, D
     DT_FLOAT, DT_BOOLEAN, DT_NONPOSITIVEINTEGER, DT_NEGATIVEINTEGER,
     DT_LONG, DT_INT, DT_SHORT, DT_BYTE, DT_NONNEGATIVEINTEGER, DT_UNSIGNEDLONG,
     DT_UNSIGNEDINT, DT_UNSIGNEDSHORT, DT_UNSIGNEDBYTE, DT_POSITIVEINTEGER};
-use crate::expr_core::{Lane, Scalar, Numeric, StringLane, TemporalLane, truth,
-    zero_numeric, TERM, BOOLEAN, NUMERIC, STRING, DATE, DATETIME, DECIMAL};
+use crate::expr_core::{Lane, Scalar, StringLane, TemporalLane, truth,
+    zero_numeric, TERM, BOOLEAN, NUMERIC, STRING, DATE, DATETIME};
 use crate::{expr_core, expr_compare};
 
 pub struct Step {
@@ -67,7 +67,7 @@ pub fn temporal_payload_for_class(key:Field,class:u8) -> Field {
     word
 }
 
-fn term_contract(cell:TermCell) -> crate::expr_term_contract::TermCell {
+pub(crate) fn term_contract(cell:TermCell) -> crate::expr_term_contract::TermCell {
     crate::expr_term_contract::TermCell {bound:cell.bound,kind:cell.kind,enc:cell.enc,
         key_class:cell.key_class,key:cell.key,dt:cell.dt,lang:cell.lang,credential:cell.scope}
 }
@@ -82,7 +82,6 @@ fn scalar(cell: TermCell, effective_boolean: bool, class_only:bool) -> (Lane<Sca
         temporal: TemporalLane { key_class: 0, key: 0 },
         term: term_contract(cell),
     };
-    let mut capacity = false;
     let invalid_ebv = cell.bound & (cell.kind == 3) & (cell.key_class == 0)
         & numeric_or_boolean(cell.dt);
     if cell.bound & (cell.kind == 3) {
@@ -98,13 +97,11 @@ fn scalar(cell: TermCell, effective_boolean: bool, class_only:bool) -> (Lane<Sca
             value.tag = if cell.dt == DT_BOOLEAN { BOOLEAN } else { NUMERIC };
             value.valid = false;
         } else if cell.key_class == 1 {
-            let zero: Field = 0x1800000000000000000000000000000000000000000000000000000000000;
-            let negative = cell.key.lt(zero);
-            let magnitude = if negative { zero - cell.key } else { cell.key - zero };
-            capacity = !magnitude.lt(expr_core::EXACT_LIMIT);
+            // EBV needs only the zero test. Comparisons below use the
+            // complete checked key, including the largest signed integers.
             value.tag = NUMERIC;
-            value.number = Numeric { ty: DECIMAL, negative: negative & !capacity,
-                magnitude: if capacity { 0 } else { magnitude }, bits: 0 };
+            let zero = prefix + crate::ops_closed_numeric::OFFSET;
+            value.number.magnitude = (cell.key != zero) as Field * expr_core::SCALE;
         } else if cell.key_class == 5 {
             value.tag = BOOLEAN;
             value.boolean = cell.key != prefix;
@@ -130,7 +127,7 @@ fn scalar(cell: TermCell, effective_boolean: bool, class_only:bool) -> (Lane<Sca
             }
         }
     }
-    (Lane { value, capacity }, !cell.bound)
+    (expr_core::lane(value), !cell.bound)
 }
 fn ebv(value: Value) -> (Lane<bool>, bool) {
     if value.is_boolean { value.boolean }
@@ -252,14 +249,10 @@ fn compare(op: u8, a: Value, b: Value, membership: bool) -> (Lane<bool>, bool) {
         let (mut x, xe) = scalar(a, false, class_only);
         let (mut y, ye) = scalar(b, false, class_only);
         let result = if (x.value.tag == NUMERIC) & (y.value.tag == NUMERIC) {
-            // Keep the exact-only bucket statically typed. Error and capacity
-            // remain separate, and no IEEE conversion is instantiated here.
-            let xn = Numeric { ty: DECIMAL, negative: x.value.number.negative,
-                magnitude: x.value.number.magnitude, bits: 0 };
-            let yn = Numeric { ty: DECIMAL, negative: y.value.number.negative,
-                magnitude: y.value.number.magnitude, bits: 0 };
-            expr_compare::numeric_compare((Lane { value: xn, capacity: x.capacity }, false),
-                (Lane { value: yn, capacity: y.capacity }, false), op)
+            // Integer and decimal keys share a prefix, a bias and a scale.
+            let eq = a.key == b.key;
+            let lt = a.key.lt(b.key);
+            truth(expr_compare::relation(eq, lt, !eq & !lt, op), false)
         } else {
             x.value.number = zero_numeric(); y.value.number = zero_numeric();
             if membership { expr_compare::in_list((x, xe), [(y, ye)]) }
@@ -378,7 +371,25 @@ fn evaluate_rows<let R:u32, let V:u32, let P:u32, let I:u32, let E:u32>(
         let mut values = [error(); E];
         for s in 0..E {
             let step = steps[s];
-            if step.op == 0 {
+            // The generator emits each subtree contiguously in postorder.
+            // For IF, (a,b] is the true branch and (b,j) the false branch.
+            // For COALESCE, the second alternative is (a,j). A skipped
+            // subtree keeps error() in its slots and never consumes a key.
+            let mut active = true;
+            for j in 0..E {
+                let parent = steps[j];
+                if (parent.a < s) & (s < j) {
+                    if parent.op == 15 {
+                        let (condition, failed) = ebv(values[parent.a]);
+                        active = active & !failed & (condition.value == (s <= parent.b));
+                    } else if parent.op == 16 {
+                        active = active & !as_cell(values[parent.a]).bound;
+                    }
+                }
+            }
+            if !active {
+                values[s] = error();
+            } else if step.op == 0 {
                 let mut cell = unbound();
                 for v in 0..V { if step.parameter == v { cell = input.rows[r][v]; } }
                 values[s] = term(cell);

@@ -102,7 +102,7 @@ pub(crate) fn sites(plan: &Plan, node: usize) -> Vec<ReadSite> {
             typed.extend(
                 aggregates
                     .iter()
-                    .filter(|a| matches!(a.kind, A::Sum | A::Avg | A::Min | A::Max))
+                    .filter(|a| !a.lexical && matches!(a.kind, A::Sum | A::Avg | A::Min | A::Max))
                     .filter_map(|a| a.operand.map(|v| (v, READ_ALL))),
             );
             inputs.push(*input);
@@ -150,32 +150,84 @@ mod tests {
             quads_per_credential: 2,
             rows_per_table: 4,
         };
-        for query in [
-            "ASK { <urn:s> <urn:p> ?n FILTER (?n + 1 = 4 || ?n = true) }",
-            "ASK { <urn:s> <urn:p> ?n FILTER EXISTS {
+        for (query, openings, constants, closed_sites) in [
+            (
+                "ASK { <urn:s> <urn:p> ?n FILTER (?n + 1 = 4 || ?n = true) }",
+                1,
+                2,
+                1,
+            ),
+            (
+                "ASK { <urn:s> <urn:p> ?n FILTER EXISTS {
                 VALUES (?n ?flag) { (UNDEF true) }
                 FILTER (?flag = true && (?n = true || !(?n + 1 < 4)))
             } }",
-            "SELECT (SUM(?n) AS ?sum) WHERE { ?s <urn:p> ?n }",
-            "ASK { GRAPH ?g { ?s <urn:p> ?n } FILTER (?n + 1 > 3) }",
+                4,
+                8,
+                8,
+            ),
+            (
+                "SELECT ?s (SUM(?n) AS ?sum) WHERE { ?s <urn:p> ?n } GROUP BY ?s",
+                1,
+                0,
+                0,
+            ),
+            ("SELECT (SUM(?n) AS ?sum) WHERE { ?s <urn:p> ?n }", 1, 0, 0),
+            (
+                "ASK { GRAPH ?g { ?s <urn:p> ?n } FILTER (?n + 1 > 3) }",
+                1,
+                2,
+                0,
+            ),
         ] {
             let plan = lower(query, bounds).unwrap();
-            let names: Vec<_> = (0..plan.nodes().len())
+            let mut names: Vec<_> = (0..plan.nodes().len())
                 .flat_map(|i| sites(&plan, i).into_iter().map(move |site| site.name(i)))
                 .collect();
-            assert!(!names.is_empty(), "{query}");
+            assert_eq!(names.len(), closed_sites, "{query}");
+            // The arithmetic predicate materializes a Boolean column.
+            // The following ordinary FILTER must authenticate that value.
+            if constants > 0 && names.is_empty() {
+                let filter = plan
+                    .nodes()
+                    .iter()
+                    .position(|node| matches!(node.operator, Operator::Filter(..)))
+                    .expect("filter over computed predicate");
+                names.push(format!("reads_{filter}"));
+            }
             for (package, expected) in [
                 (generate(&plan).unwrap(), names.as_slice()),
                 (generate_suite_fixture(&plan).unwrap(), names.as_slice()),
                 (generate_operator_fixture(&plan).unwrap(), &[][..]),
             ] {
                 let source = &package.files[&format!("{}/src/main.nr", package.name)];
+                // The numerical path authenticates the complete per-row
+                // preimage against its input cell even in operator fixtures.
+                assert_eq!(
+                    source.matches("ops_lexical::open(").count(),
+                    openings,
+                    "{query}"
+                );
+                assert_eq!(
+                    source.matches("ops_number::known(").count(),
+                    constants,
+                    "{query}"
+                );
+                assert_eq!(
+                    source.matches("ops_number::read(").count(),
+                    openings,
+                    "{query}"
+                );
                 let calls: Vec<_> = source
                     .lines()
                     .filter(|line| line.contains("ops_core_reads::"))
                     .collect();
                 assert_eq!(calls.len(), expected.len(), "{query}: {calls:?}");
-                assert_eq!(source.matches("closed_reads_").count(), 2 * expected.len());
+                let closed = expected
+                    .iter()
+                    .filter(|s| s.starts_with("closed_reads_"))
+                    .count();
+                assert_eq!(source.matches("closed_reads_").count(), 2 * closed);
                 for name in expected {
                     assert_eq!(source.matches(&format!("{name}: ")).count(), 1, "{query}");
                     let arg = format!(", {name},");
@@ -200,7 +252,7 @@ mod tests {
             (
                 "ASK { <urn:s> <urn:p> ?n FILTER (?n + 1 = 4 || ?n = true) }",
                 false,
-                "a4ada07aeaeb7844fe3a7c161f180506bfae4dd628e7e6807f2a90c014f9c054",
+                "cb40f15c28f8c5336628135de0def6ec73e8c39d4d76e2866bb9afe13533d7e6",
             ),
             (
                 "ASK { <urn:s> <urn:p> ?n FILTER EXISTS {
@@ -208,7 +260,7 @@ mod tests {
                     FILTER (?flag = true && (?n = true || !(?n + 1 < 4)))
                 } }",
                 true,
-                "272ab5d52afa6c9c424044cfbfa5b7089201a45c3a5bfe865a7377347cee63b8",
+                "e8a5eec0ff9f5f14b5622b68f82fed0f5da0df8842f714f82c190e1b1cbc1962",
             ),
         ] {
             let plan = lower(query, bounds).unwrap();
@@ -219,7 +271,10 @@ mod tests {
                 .find_map(|(i, node)| match &node.operator {
                     Operator::Closed(C::Filter {
                         input,
-                        predicate: Predicate::Or(..) | Predicate::And(..),
+                        predicate:
+                            Predicate::Expression(
+                                crate::plan::Expr::Or(..) | crate::plan::Expr::And(..),
+                            ),
                         context,
                     }) => Some((i, *input, *context)),
                     _ => None,

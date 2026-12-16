@@ -1,162 +1,30 @@
 #[path = "support/authenticated.rs"]
 mod authenticated;
+#[path = "support/corpus_sources.rs"]
+mod corpus_sources;
+#[path = "support/corpus.rs"]
+mod descriptors;
 #[path = "support/fixture.rs"]
 mod fixture_support;
 #[path = "../../sparq-zk-compose/tests/support/mod.rs"]
 mod support;
+use corpus_sources::{corpus, fragments, merged_manifest, root};
+use descriptors::{bounds, corpus_plan, B};
 use fixture_support::{dataset, FixtureEncoder, Workspace};
 use serde_json::Value;
 use sparq_zk_compose::driver::ProgramProver;
 use sparq_zk_query::{
     capacity::Bounds,
-    interp::{evaluate, Cell, CredentialCells, ResultValue, Trace},
+    codegen::Package,
+    credential::Credential,
+    interp::{evaluate_with_vocabulary, Cell, CredentialCells, ResultValue, Trace},
     lower::lower,
+    plan::{GenerationMode, Plan},
     witness::prover_toml,
 };
-use std::{collections::BTreeMap, sync::OnceLock};
 
-fn root() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../")
-}
-
-fn fragments() -> &'static BTreeMap<String, Value> {
-    static FRAGMENTS: OnceLock<BTreeMap<String, Value>> = OnceLock::new();
-    FRAGMENTS.get_or_init(|| {
-        std::fs::read_dir(root().join("zk/noir-query/coverage.d"))
-            .unwrap()
-            .map(Result::unwrap)
-            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-            .map(|entry| {
-                let name = entry.file_name().into_string().unwrap();
-                let bytes = std::fs::read(entry.path()).unwrap();
-                (name, serde_json::from_slice(&bytes).unwrap())
-            })
-            .collect()
-    })
-}
-
-fn corpus() -> Value {
-    let mut corpus: Value = serde_json::from_str(
-        &std::fs::read_to_string(
-            root().join("zk/sparql-evaluator/fixtures/conformance/cases.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    // The shared SELECT/ASK profile uses this identity query as an admission
-    // negative. For the graph profile its exact answer is the entire source.
-    let identity = corpus["cases"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|case| case["id"] == "reject-construct")
-        .unwrap();
-    let source = include_str!("../../../zk/sparql-evaluator/fixtures/conformance/core.nt");
-    let mut lines: Vec<_> = source.lines().collect();
-    lines.sort_unstable();
-    identity["expected"] = serde_json::json!({
-        "kind": "result", "result": {"Graph": {"ntriples": lines.join("\n") + "\n"}}
-    });
-    let local: Vec<Value> =
-        serde_json::from_str(include_str!("../../../zk/noir-query/fixtures/conformance.json"))
-            .unwrap();
-    let cases = corpus["cases"].as_array_mut().unwrap();
-    cases.extend(local);
-    for fragment in fragments().values() {
-        if let Some(fixtures) = fragment.get("fixtures") {
-            cases.extend(fixtures.as_array().unwrap().iter().cloned());
-        }
-    }
-    let mut ids = std::collections::BTreeSet::new();
-    for fixture in cases.iter() {
-        let id = fixture["id"].as_str().unwrap();
-        assert!(ids.insert(id), "duplicate coverage fixture: {id}");
-    }
-    corpus
-}
-fn merged_manifest() -> Value {
-    let mut m: Value = serde_json::from_str(
-        &std::fs::read_to_string(root().join("zk/noir-query/coverage.json")).unwrap(),
-    )
-    .unwrap();
-    let mut replaced = std::collections::BTreeSet::new();
-    for fragment in fragments().values() {
-        for (group, key) in [("cases", "id"), ("features", "id"), ("functions", "name")] {
-            for row in fragment[group].as_array().into_iter().flatten() {
-                let name = row[key].as_str().unwrap();
-                assert!(
-                    replaced.insert((group.to_owned(), name.to_owned())),
-                    "conflicting lane fragment: {group}/{name}"
-                );
-                let mut row = row.clone();
-                row["evidence"] = fragment["evidence"].clone();
-                if let Some(slot) = m[group]
-                    .as_array_mut()
-                    .unwrap()
-                    .iter_mut()
-                    .find(|r| r[key] == name)
-                {
-                    // Isolated controls supplement the central runner. Keep
-                    // its corpus identifiers under the passing-case check.
-                    if group != "cases" && row["evidence"]["layer"] == "isolated_gadget_execution" {
-                        for field in ["positive_cases", "rejection_cases"] {
-                            for id in slot[field].as_array().into_iter().flatten() {
-                                let ids = row[field].as_array_mut().unwrap();
-                                if !ids.contains(id) {
-                                    ids.push(id.clone());
-                                }
-                            }
-                        }
-                    }
-                    *slot = row;
-                } else {
-                    // These reviewed integration probes are outside the standard
-                    // inventory and cannot alter its passing floor.
-                    assert!(
-                        matches!(
-                            (group, name),
-                            ("features", "target_query_expressions")
-                                | ("features", "term_functions_second_group")
-                                | ("features", "temporal_functions_second_group")
-                                | ("features", "numeric_functions_second_group")
-                                | ("features", "literal_dispatch_and_capacity_controls")
-                                | ("functions", "to_term(boolean,integer,decimal)")
-                        ),
-                        "unknown inventory row: {group}/{name}"
-                    );
-                    assert_eq!(row["evidence"]["layer"], "isolated_gadget_execution");
-                    assert_eq!(row["guest_proof_evidence"], "not_asserted");
-                    assert_eq!(row["status"], "partial_fixture_coverage");
-                    if m["isolated_extensions"].is_null() {
-                        m["isolated_extensions"] = serde_json::json!([]);
-                    }
-                    m["isolated_extensions"].as_array_mut().unwrap().push(row);
-                }
-            }
-        }
-    }
-    m
-}
-const B: Bounds = Bounds {
-    credentials: 1,
-    quads_per_credential: 16,
-    rows_per_table: 4,
-};
-
-fn bounds(fixture: &Value) -> Bounds {
-    if fixture["id"].as_str().unwrap().starts_with("expr-") {
-        Bounds {
-            quads_per_credential: 4,
-            ..B
-        }
-    } else if fixture["id"] == "reject-construct" {
-        Bounds {
-            rows_per_table: 16,
-            ..B
-        }
-    } else {
-        B
-    }
+fn corpus_package(plan: &Plan, mode: GenerationMode) -> Package {
+    descriptors::package(plan, mode).unwrap()
 }
 
 fn package_optional_cases() -> impl Iterator<Item = (Value, sparq_zk_query::plan::Plan)> {
@@ -198,7 +66,7 @@ fn optional_exists_package_witness_controls() {
         return;
     };
     for (case, plan) in package_optional_cases() {
-        let (data, trace) = host_fixture(&case, &plan);
+        let (data, trace, _) = host_fixture(&case, &plan);
         let package = sparq_zk_query::codegen::generate_operator_fixture(&plan).unwrap();
         let workspace = Workspace::new(&package);
         let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
@@ -264,10 +132,10 @@ fn manifest_covers_the_corpus_without_overstating_and_never_lowers_the_floor() {
         match entry["status"].as_str().unwrap() {
             "passing" => {
                 assert_eq!(fixture["expected"]["kind"], "result");
-                lower(fixture["query"].as_str().unwrap(), bounds(fixture)).unwrap();
+                corpus_plan(fixture).unwrap();
             }
             "refused" => assert_eq!(
-                lower(fixture["query"].as_str().unwrap(), bounds(fixture))
+                lower(fixture["query"].as_str().unwrap(), bounds(fixture).unwrap())
                     .unwrap_err()
                     .to_string(),
                 entry["refusal"].as_str().unwrap()
@@ -588,6 +456,38 @@ fn expression_family(fixture: &Value) -> Option<&'static str> {
         return Some("promoted");
     }
     let id = fixture["id"].as_str().unwrap().strip_prefix("expr-")?;
+    if id.starts_with("signed-") {
+        assert!(fixture["signed_profile"].is_string());
+        return Some(match id {
+            "signed-filter"
+            | "signed-in"
+            | "signed-filter-mixed"
+            | "signed-in-mixed"
+            | "signed-filter-reject"
+            | "signed-filter-limit"
+            | "signed-in-wide"
+            | "signed-in-type" => "private_predicates",
+            name if name.starts_with("signed-scalars-") => "private_scalars",
+            name if name.starts_with("signed-totals-") => "private_totals",
+            name if name.starts_with("signed-wide-") => "private_wide",
+            "signed-lexical" => "private_text",
+            "signed-chain" | "signed-iri" | "signed-relative" => "private_iri",
+            "signed-date" | "signed-date-cast" => "private_calendar",
+            "signed-pairs" | "signed-construct" | "signed-two" => "private_strings",
+            "signed-hashes" => "private_hashes",
+            "signed-case" => "private_case",
+            "signed-math" | "signed-zero" | "signed-division" => "private_math",
+            "signed-ieee" | "signed-product" | "signed-scale" | "signed-round" => "private_numeric",
+            "signed-cast" | "signed-numcast" | "signed-special" => "private_casts",
+            "signed-sum" | "signed-sum-error" | "signed-key" | "signed-group-error"
+            | "signed-groups" | "signed-total" | "signed-total-scale" | "signed-total-ieee" => {
+                "private_groups"
+            }
+            name if name.starts_with("signed-extrema") => "private_groups",
+            "signed-pattern" | "signed-substitution" => "private_pattern",
+            _ => "signed",
+        });
+    }
     Some(match id {
         "fixed" | "hashes" => "constants",
         "kinds" | "test-filter" | "identity" | "branch" | "in" => "conditions",
@@ -639,6 +539,166 @@ fn expression_corpus_conditions() {
         return;
     };
     execute_expression_family("conditions");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_signed() {
+    let Some(gate) = support::gate("expression_corpus_signed", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("signed");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_text() {
+    let Some(gate) = support::gate("expression_corpus_private_text", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_text");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_iri() {
+    let Some(gate) = support::gate("expression_corpus_private_iri", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_iri");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_calendar() {
+    let Some(gate) = support::gate("expression_corpus_private_calendar", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_calendar");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_strings() {
+    let Some(gate) = support::gate("expression_corpus_private_strings", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_strings");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_hashes() {
+    let Some(gate) = support::gate("expression_corpus_private_hashes", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_hashes");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_case() {
+    let Some(gate) = support::gate("expression_corpus_private_case", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_case");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_pattern() {
+    let Some(gate) = support::gate("expression_corpus_private_pattern", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_pattern");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_predicates() {
+    let Some(gate) = support::gate("expression_corpus_private_predicates", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_predicates");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_totals() {
+    let Some(gate) = support::gate("expression_corpus_private_totals", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_totals");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_scalars() {
+    let Some(gate) = support::gate("expression_corpus_private_scalars", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_scalars");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_wide() {
+    let Some(gate) = support::gate("expression_corpus_private_wide", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_wide");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_math() {
+    let Some(gate) = support::gate("expression_corpus_private_math", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_math");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_numeric() {
+    let Some(gate) = support::gate("expression_corpus_private_numeric", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_numeric");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_casts() {
+    let Some(gate) = support::gate("expression_corpus_private_casts", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_casts");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_groups() {
+    let Some(gate) = support::gate("expression_corpus_private_groups", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_groups");
     support::complete(gate);
 }
 
@@ -747,25 +807,31 @@ fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
             .iter()
             .find(|c| c["id"] == fixture["id"])
             .unwrap();
-        let query = fixture["query"].as_str().unwrap();
         // In addition to the ratcheted claims, exercise every currently admitted
         // positive fixture so new lowering cannot bypass the differential runner.
         if fixture["expected"]["kind"] != "result" {
             continue;
         }
-        let plan = match lower(query, bounds(fixture)) {
+        let (plan, mode) = match corpus_plan(fixture) {
             Ok(plan) => plan,
             Err(_) if entry["status"] != "passing" => continue,
             Err(e) => panic!("{}: {e}", fixture["id"]),
         };
-        let (data, trace) = host_fixture(fixture, &plan);
-        eprintln!("Executing {}", fixture["id"]);
-        let package = sparq_zk_query::codegen::generate_operator_fixture(&plan).unwrap();
+        let (data, trace, credential) = host_fixture(fixture, &plan);
+        eprintln!("Executing {} ({mode:?})", fixture["id"]);
+        let package = corpus_package(&plan, mode);
         let workspace = workspaces
-            .entry(plan.hash())
+            .entry(plan.hash_for(mode))
             .or_insert_with(|| Workspace::new(&package));
         let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
-        let input = prover_toml(&plan, &data, &FixtureEncoder, &trace, [7; 32], [3; 32]).unwrap();
+        let render = |t: &Trace, digest| {
+            if mode == GenerationMode::Suite {
+                signed_input(&plan, credential.as_ref().unwrap(), t, digest)
+            } else {
+                prover_toml(&plan, &data, &FixtureEncoder, t, [digest; 32], [3; 32]).unwrap()
+            }
+        };
+        let input = render(&trace, 7);
         driver
             .execute(&input, "corpus")
             .unwrap_or_else(|e| panic!("{}: {e}", fixture["id"]));
@@ -781,18 +847,29 @@ fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
             } else {
                 changed.tables[n].rows[0][0].enc[31] ^= 1;
             }
-            let input =
+            let mutated =
                 prover_toml(&plan, &data, &FixtureEncoder, &changed, [7; 32], [3; 32]).unwrap();
+            // Replacing just the table keeps the honest signed openings in
+            // place even when the altered cell no longer has a known preimage.
+            let mutated = if mode == GenerationMode::Suite {
+                let name = format!("t{n} = ");
+                let old = input.lines().find(|l| l.starts_with(&name)).unwrap();
+                let new = mutated.lines().find(|l| l.starts_with(&name)).unwrap();
+                assert_ne!(old, new);
+                input.replacen(old, new, 1)
+            } else {
+                mutated
+            };
+            let error = driver.execute(&mutated, "altered_table").unwrap_err();
             assert!(
-                driver.execute(&input, "altered_table").is_err(),
-                "{}, node {n}",
+                matches!(&error, sparq_zk_compose::driver::DriverError::Tool { tool, stderr }
+                    if tool == "nargo execute" && !stderr.is_empty()),
+                "{}, node {n}: {error}",
                 fixture["id"]
             );
         }
-        fixture_support::assert_result_refused(&driver, &trace, |changed| {
-            prover_toml(&plan, &data, &FixtureEncoder, changed, [7; 32], [3; 32]).unwrap()
-        });
-        let alternate = prover_toml(&plan, &data, &FixtureEncoder, &trace, [8; 32], [3; 32]).unwrap();
+        fixture_support::assert_result_refused(&driver, &trace, |changed| render(changed, 7));
+        let alternate = render(&trace, 8);
         fixture_support::assert_digest_refused(&driver, &input, &alternate);
         executed += 1;
         eprintln!("Corpus execution and controls passed for {}", fixture["id"]);
@@ -824,16 +901,16 @@ fn compiler_agreement_for_every_passing_plan() {
             .iter()
             .find(|f| f["id"] == entry["id"])
             .unwrap();
-        let plan = lower(fixture["query"].as_str().unwrap(), bounds(fixture)).unwrap();
-        programs.entry(plan.hash()).or_insert(plan);
+        let (plan, mode) = corpus_plan(fixture).unwrap();
+        programs.entry(plan.hash_for(mode)).or_insert((plan, mode));
     }
     assert!(
         !programs.is_empty(),
         "compiler ratchet has no passing plans"
     );
     let mut compared = std::collections::BTreeMap::new();
-    for (hash, plan) in &programs {
-        let package = sparq_zk_query::codegen::generate_operator_fixture(plan).unwrap();
+    for (hash, (plan, mode)) in &programs {
+        let package = corpus_package(plan, *mode);
         let workspace = Workspace::new(&package);
         let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
         let artifact = driver.compile().unwrap();
@@ -882,10 +959,22 @@ fn compiler_agreement_for_every_passing_plan() {
     support::complete(gate);
 }
 
+fn signed_input(plan: &Plan, credential: &Credential, trace: &Trace, digest: u8) -> String {
+    sparq_zk_query::witness::prover_toml_suite_fixture(
+        plan,
+        std::slice::from_ref(credential),
+        trace,
+        [digest; 32],
+        [3; 32],
+        authenticated::issuer_root(),
+    )
+    .unwrap()
+}
+
 fn host_fixture(
     fixture: &Value,
     plan: &sparq_zk_query::plan::Plan,
-) -> (Vec<CredentialCells>, Trace) {
+) -> (Vec<CredentialCells>, Trace, Option<Credential>) {
     let query = fixture["query"].as_str().unwrap();
     let rdf = fixture
         .get("dataset")
@@ -897,20 +986,28 @@ fn host_fixture(
         });
     // The operator fixture permits an empty slot. The credential suite
     // requires a nonempty document, so there is nothing to sign in this case.
-    let cells = if rdf.is_empty() {
-        dataset(&rdf).0
+    let (cells, signed) = if rdf.is_empty() {
+        assert!(fixture.get("signed_profile").is_none());
+        (dataset(&rdf).0, None)
     } else {
         let credential = authenticated::sign(&rdf, 0);
         assert_eq!(
             credential.issuer_root().unwrap(),
             authenticated::issuer_root()
         );
-        vec![credential.cells(0).unwrap()]
+        let cells = if fixture.get("signed_profile").is_some() {
+            credential
+                .cells_with_profile(0, plan.opening_profile())
+                .unwrap()
+        } else {
+            credential.cells(0).unwrap()
+        };
+        (vec![cells], Some(credential))
     };
-    let mut trace = evaluate(plan, &cells, &FixtureEncoder)
+    let (_, vocabulary) = dataset(&rdf);
+    let mut trace = evaluate_with_vocabulary(plan, &cells, &FixtureEncoder, vocabulary.clone())
         .unwrap_or_else(|e| panic!("{}: {e}", fixture["id"]));
     if let Some(expected) = fixture["expected"]["result"]["Graph"]["ntriples"].as_str() {
-        let (_, vocabulary) = dataset(&rdf);
         let answer = trace.release(plan, &vocabulary, &FixtureEncoder).unwrap();
         assert_eq!(
             answer,
@@ -924,10 +1021,9 @@ fn host_fixture(
             trace.witness_result(plan).unwrap()
         );
         fixture_support::assert_engine_graph(query, &rdf, &answer);
-        return (cells, trace);
+        return (cells, trace, signed);
     }
     if is_expression_case(fixture) {
-        let (_, vocabulary) = dataset(&rdf);
         let answer = trace.release(plan, &vocabulary, &FixtureEncoder).unwrap();
         assert_eq!(
             answer.encode_for_plan(plan).unwrap(),
@@ -938,7 +1034,6 @@ fn host_fixture(
     if fixture["expected"]["result"]["Select"]["order"] == "Sequence" {
         // IRIs have no lexical order key in the proof table. Check the
         // complete ordered RDF release against the sequence oracle.
-        let (_, vocabulary) = dataset(&rdf);
         let answer = sparq_zk_query::answer::Answer::release(
             &trace.result, plan, &vocabulary, &FixtureEncoder,
         ).unwrap();
@@ -951,15 +1046,18 @@ fn host_fixture(
         assert_expected(&trace, fixture);
     }
     fixture_support::assert_engine(query, &rdf, &trace.result);
-    (cells, trace)
+    (cells, trace, signed)
 }
 
 #[test]
 fn admitted_corpus_suite_inputs_match_both_host_oracles() {
     for fixture in corpus()["cases"].as_array().unwrap() {
         if fixture["expected"]["kind"] == "result" {
-            if let Ok(plan) = lower(fixture["query"].as_str().unwrap(), bounds(fixture)) {
-                let _checked = host_fixture(fixture, &plan);
+            if let Ok((plan, mode)) = corpus_plan(fixture) {
+                let (_, trace, credential) = host_fixture(fixture, &plan);
+                if mode == GenerationMode::Suite {
+                    signed_input(&plan, credential.as_ref().unwrap(), &trace, 7);
+                }
             }
         }
     }

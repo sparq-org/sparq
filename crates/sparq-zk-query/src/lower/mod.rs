@@ -118,6 +118,8 @@ pub(crate) fn lower_with_table_rows(
         builder.construct(template)?;
     }
     builder.plan.split_disclosure();
+    crate::lexical::pin_dimensions(&mut builder.plan);
+    crate::lexical::check_widths(&builder.plan)?;
     // The ceiling is provisional until the verifier's table buckets are installed.
     if let Some(rows) = table_rows {
         return crate::plan_closed::with_row_bounds(builder.plan, bounds, rows);
@@ -225,6 +227,9 @@ impl Builder {
             }
             G::Filter { expr, inner } => {
                 let input = self.pattern(inner, false)?;
+                if let Some(filtered) = self.computed_filter(input, expr)? {
+                    return Ok(filtered);
+                }
                 let expression = self.filter_expression(expr, input)?;
                 self.push(Operator::Filter(input, expression), self.schema(input))
             }

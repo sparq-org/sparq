@@ -11,7 +11,9 @@ use crate::{
     Error,
 };
 use oxrdf::{BlankNode, Term};
+use sparq_core::temporal::ExactTemporal;
 use sparq_merkle_suite::key_class;
+use sparq_substrate::numeric::{as_numeric, cmp_plain_decimal, f64_exact_decimal, Num};
 use sparq_substrate::compare::{compare_terms, CompareTerm, LiteralKind, TermClass};
 use std::cmp::Ordering;
 
@@ -287,6 +289,8 @@ struct ReleasedKey<'a> {
     cell: Cell,
     kind: LiteralKind,
     lexical: &'a str,
+    numeric: Option<Num>,
+    temporal: Option<ExactTemporal<'a>>,
 }
 
 impl<'a> ReleasedKey<'a> {
@@ -326,8 +330,58 @@ impl<'a> ReleasedKey<'a> {
             cell,
             kind,
             lexical,
+            numeric: None,
+            temporal: None,
         })
     }
+
+    // A signed aggregate may read terms with no compact comparison key.
+    // Use the checked preimage to refine the engine's total order.
+    fn operand(cell: Cell, term: Option<&'a Term>) -> Self {
+        use oxrdf::vocab::xsd;
+        let mut key = Self {
+            cell,
+            kind: LiteralKind::Other,
+            lexical: "",
+            numeric: None,
+            temporal: None,
+        };
+        match term {
+            Some(Term::NamedNode(iri)) => key.lexical = iri.as_str(),
+            Some(Term::Literal(l)) => {
+                key.lexical = l.value();
+                let dt = l.datatype();
+                key.numeric = as_numeric(l);
+                key.temporal = ExactTemporal::of_lit(l.value(), dt.as_str());
+                key.kind = if key.numeric.is_some() || crate::numeric::plain(l) {
+                    LiteralKind::Numeric
+                } else if dt == xsd::BOOLEAN {
+                    LiteralKind::Boolean
+                } else if key.temporal.is_some() {
+                    if dt == xsd::DATE {
+                        LiteralKind::Date
+                    } else {
+                        LiteralKind::DateTime
+                    }
+                } else if dt == xsd::STRING {
+                    LiteralKind::String
+                } else if l.language().is_some() {
+                    LiteralKind::Lang
+                } else {
+                    LiteralKind::Other
+                };
+            }
+            _ => (),
+        }
+        key
+    }
+}
+
+pub(crate) fn aggregate_less(a: Cell, x: Option<&Term>, b: Cell, y: Option<&Term>) -> bool {
+    if a.kind == 2 && b.kind == 2 {
+        return row_key(&[a]) < row_key(&[b]);
+    }
+    compare_terms(&ReleasedKey::operand(a, x), &ReleasedKey::operand(b, y)) == Some(Ordering::Less)
 }
 
 impl CompareTerm for ReleasedKey<'_> {
@@ -346,14 +400,47 @@ impl CompareTerm for ReleasedKey<'_> {
         Some(self.lexical.to_owned())
     }
     fn as_f64(&self) -> Option<f64> {
-        self.lexical.parse().ok()
+        self.numeric
+            .map(Num::f64)
+            .or_else(|| self.lexical.parse().ok())
     }
     fn exact_cmp(&self, other: &Self) -> Option<Ordering> {
+        if let (Some(a), Some(b)) = (self.numeric, other.numeric) {
+            if let (Some(x), Some(y)) = (a.to_dec(), b.to_dec()) {
+                if x.cmp(y).is_none() {
+                    return cmp_plain_decimal(self.lexical, other.lexical);
+                }
+            }
+            return Some(a.cmp_total(b));
+        }
+        if self.kind == LiteralKind::Numeric && other.kind == LiteralKind::Numeric {
+            let exact = |n: Option<Num>| match n {
+                Some(n) if n.to_dec().is_none() => f64_exact_decimal(n.f64()),
+                _ => None,
+            };
+            let a = exact(self.numeric);
+            let b = exact(other.numeric);
+            return cmp_plain_decimal(
+                a.as_deref().unwrap_or(self.lexical),
+                b.as_deref().unwrap_or(other.lexical),
+            );
+        }
         Some(self.cell.key.cmp(&other.cell.key))
     }
     fn strict_cmp(&self, other: &Self) -> Option<Ordering> {
+        if let (Some(a), Some(b)) = (self.temporal, other.temporal) {
+            return Some(a.compare_total(b));
+        }
         match self.kind {
-            LiteralKind::String | LiteralKind::Lang => Some(self.lexical.cmp(other.lexical)),
+            LiteralKind::Boolean
+                if self.cell.key_class == key_class::NONE
+                    || other.cell.key_class == key_class::NONE =>
+            {
+                None
+            }
+            LiteralKind::String | LiteralKind::Lang | LiteralKind::Other => {
+                Some(self.lexical.cmp(other.lexical))
+            }
             _ => self.exact_cmp(other),
         }
     }

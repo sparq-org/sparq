@@ -8,9 +8,9 @@ use sparq_zk_compose::driver::ProgramProver;
 use sparq_zk_query::{
     capacity::Bounds,
     codegen::generate_operator_fixture,
-    interp::{evaluate, EncodeTerm, ResultValue, Trace},
+    interp::{evaluate, evaluate_with_vocabulary, CredentialCells, EncodeTerm, ResultValue, Trace},
     lower::lower,
-    plan::Parameter,
+    plan::{Parameter, Plan},
     witness::prover_toml,
 };
 
@@ -51,6 +51,14 @@ const ASK_CASES: &[(&str, bool)] = &[
     (r#"ASK { FILTER (1 IN (+"++1"^^xsd:integer, 1)) }"#, true),
     (r#"ASK { FILTER ((-"+1"^^xsd:integer) + 1 = 0) }"#, true),
     (SUBTRACTION, true),
+    (
+        "ASK { VALUES ?x { 9223372036854775807 } FILTER (?x + 1 = ?x + 2) }",
+        false,
+    ),
+    (
+        "ASK { VALUES ?x { 9223372036854775807 } FILTER ((?x + 1) / 1 = (?x + 2) / 1) }",
+        true,
+    ),
     (r#"ASK { FILTER ("5"^^xsd:int - (2 - 1) = 2) }"#, false),
     ("ASK { VALUES ?x { 5 } FILTER (?x - 2 - 1 = 2) }", true),
 ];
@@ -200,13 +208,48 @@ const DISJOINT: &str = r#"SELECT ?y { VALUES ?y { "abc" true } FILTER (1 + 1 != 
 const DISJOINT_OPTIONAL: &str = r#"SELECT ?y { OPTIONAL { VALUES ?y { "abc" "v"^^<urn:type> }
             FILTER (EXISTS {} && (?y != 1 + 1)) } }"#;
 
+fn checked_trace(query: &str, rdf: &str) -> (Plan, Vec<CredentialCells>, Trace) {
+    let plan = lower(query, B).unwrap();
+    let (data, vocabulary) = fixtures::dataset(rdf);
+    let trace = evaluate_with_vocabulary(&plan, &data, &FixtureEncoder, vocabulary).unwrap();
+    fixtures::assert_engine(query, rdf, &trace.result);
+    (plan, data, trace)
+}
+
+#[test]
+fn exact_comparisons_on_signed_integers_can_disagree_with_promoted_values() {
+    let data =
+        r#"<urn:s> <urn:p> "9223372036854775807"^^<http://www.w3.org/2001/XMLSchema#integer> ."#;
+    for (expr, expected) in [
+        ("?x + 1 = ?x + 2", false),
+        ("?x + 1 < 9223372036854775807 + 2", true),
+        ("(?x + 1) / 1 = (?x + 2) / 1", true),
+        ("(?x + 1) IN (?x + 2)", true),
+        ("?x + 1 != <urn:iri>", true),
+        ("!(?x + 1 = \"bad\")", false),
+    ] {
+        let query = format!("ASK {{ ?s <urn:p> ?x FILTER({expr}) }}");
+        let (_, _, trace) = checked_trace(&query, data);
+        assert_eq!(trace.result, ResultValue::Ask(expected), "{expr}");
+    }
+}
+
+#[test]
+fn public_total_promotion_survives_count_grouping_and_distinct() {
+    let data = "VALUES (?g ?x) { (1 9223372036854775807) (1 1) }";
+    for query in [
+        format!("SELECT (SUM(?x) AS ?s) (COUNT(*) AS ?n) {{ {data} }}"),
+        format!("SELECT ?g (AVG(?x) AS ?a) (SUM(?x) AS ?s) {{ {data} }} GROUP BY ?g"),
+        format!("SELECT (SUM(DISTINCT ?x) AS ?s) (COUNT(*) AS ?n) {{ {data} }}"),
+    ] {
+        checked_trace(&query, "");
+    }
+}
+
 #[test]
 fn arithmetic_matches_engine_in_both_filter_positions() {
     for (body, rdf) in cases() {
-        let query = format!("{PREFIX} {body}");
-        let plan = lower(&query, B).unwrap();
-        let trace = evaluate(&plan, &fixtures::dataset(rdf).0, &FixtureEncoder).unwrap();
-        fixtures::assert_engine(&query, rdf, &trace.result);
+        checked_trace(&format!("{PREFIX} {body}"), rdf);
     }
 }
 
@@ -276,10 +319,7 @@ fn closed_arithmetic_witness_controls() {
     };
     for (body, rdf) in cases().chain(ASK_CASES.iter().map(|&(q, _)| (q, ""))) {
         let query = format!("{PREFIX} {body}");
-        let plan = lower(&query, B).unwrap();
-        let data = fixtures::dataset(rdf).0;
-        let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
-        fixtures::assert_engine(&query, rdf, &trace.result);
+        let (plan, data, trace) = checked_trace(&query, rdf);
         let package = generate_operator_fixture(&plan).unwrap();
         let workspace = fixtures::Workspace::new(&package);
         let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();

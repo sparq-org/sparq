@@ -42,21 +42,13 @@ fn pair<let L: u32>(a: BoundedVec<u8, L>, i: u32) -> (u32, bool) {
         }, ok,
     )
 }
-// Input validity is checked independently of the key's representability. This
-// permits component extraction from fractional seconds finer than milliseconds.
-pub fn read_date<T, let L: u32, let D: u32, let G: u32>(
-    input: (Lane<T>, bool),
-) -> (Lane<TemporalValue>, bool)
-where
-    T: CheckedLexicalOpening<L, D, G>,
-{
-    let (a, upstream_error, upstream_capacity) = read_input(input);
+pub(crate) fn trim<let L: u32>(raw: BoundedVec<u8, L>) -> BoundedVec<u8, L> {
     let mut start: u32 = 0;
-    let mut end = a.lexical.len();
+    let mut end = raw.len();
     let mut leading = true;
     for i in 0..L {
-        if i < a.lexical.len() {
-            let b = a.lexical.get_unchecked(i);
+        if i < raw.len() {
+            let b = raw.get_unchecked(i);
             let ws = (b == 32) | (b == 9) | (b == 10) | (b == 13);
             if leading & ws {
                 start = i + 1;
@@ -68,8 +60,8 @@ where
     let mut trailing = true;
     for j in 0..L {
         let i = L - 1 - j;
-        if (i >= start) & (i < a.lexical.len()) {
-            let b = a.lexical.get_unchecked(i);
+        if (i >= start) & (i < raw.len()) {
+            let b = raw.get_unchecked(i);
             let ws = (b == 32) | (b == 9) | (b == 10) | (b == 13);
             if trailing & ws {
                 end = i;
@@ -81,9 +73,22 @@ where
     let mut text: BoundedVec<u8, L> = BoundedVec::new();
     for i in 0..L {
         if (i >= start) & (i < end) {
-            text.push(a.lexical.get_unchecked(i));
+            text.push(raw.get_unchecked(i));
         }
     }
+    text
+}
+
+// Input validity is checked independently of the key's representability. This
+// permits component extraction from fractional seconds finer than milliseconds.
+pub fn read_date<T, let L: u32, let D: u32, let G: u32>(
+    input: (Lane<T>, bool),
+) -> (Lane<TemporalValue>, bool)
+where
+    T: CheckedLexicalOpening<L, D, G>,
+{
+    let (a, upstream_error, upstream_capacity) = read_input(input);
+    let text = trim(a.lexical);
     let is_date = a.cell.datatype() == DT_DATE;
     let type_ok = (a.cell.datatype() == DT_DATE) | (a.cell.datatype() == DT_DATETIME);
     let negative = at(text, 0) == 45;

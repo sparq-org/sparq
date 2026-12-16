@@ -105,7 +105,7 @@ fn numeric(term: &Term, op: &ExprOp) -> Result {
                 let v = (q + BigInt::from(u8::from(inc))) * SCALE;
                 if negative { -v } else { v }
             };
-            if v.abs() >= (BigInt::from(1) << 112) {
+            if v.abs() >= (BigInt::from(1) << crate::closed_arith::EXACT_BITS) {
                 return Err(Error::Capacity);
             }
             Number::Exact(v, ty)

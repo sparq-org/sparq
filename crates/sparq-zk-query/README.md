@@ -4,20 +4,19 @@ Research grade, externally unaudited, unpublished and opt-in. The default compil
 
 ## ✨ Compiler contracts
 
-Public bounds select the smallest fitting credential, quad and table buckets. The key reveals capacities and query structure. Private counts cannot change buckets. Overflow stops proof preparation.
-Separate public quad limits choose the ordered credential-slot buckets. `OpeningProfile` selects compact
-`Solid` bounds, `LongObjects` for holder Multikey lexicals, or `Extended` for larger resource identifiers.
-The request stores selected opening bounds and optional envelope consumers. The plan hash commits both.
+Public bounds select the smallest fitting buckets for credentials, quads per credential and rows per table. The key reveals the structure and capacities. Private counts cannot change buckets. Overflow stops proof preparation.
+`OpeningProfile` selects `Solid` for compact inputs, `LongObjects` for holder Multikeys, `Extended` for larger resources, or `Wide` for 256-byte resources, object lexicals and datatype IRIs with 128-byte language tags.
+The compiler follows each [derived term](../../skills/zk-query-proofs/references/noir-expressions.md) through joins and projections and rejects widths above 8192 bytes per component. For equal values, MIN keeps the first term and MAX the last in canonical input order.
+Constants are public parameters. The plan hash binds wiring, schemas, bounds and buckets, envelope consumers, checks, generation mode, constant classes and specialized RDF terms.
+Case and floating-point plans bind digests of Unicode mappings and rounding scales generated with the pinned Rust toolchain. Upgrades can change plan hashes. Rebuild the host and catalogue together.
 
-Constants are public parameters. The plan hash commits to wiring, schemas, row buckets,
-bound-check selection, the generation mode and expression constant datatype classes.
 Rows sort lexicographically by term encoding in schema order. Core SCAN uses private `target[D]` and
 `source[R]` indices to check completeness, uniqueness and the first matching source payload.
 Repeated variables match by RDF term identity and keep the first position's payload.
 Default scans mask reserved issuer slots. Closed graph scans match graph terms. Subqueries keep the active graph. REDUCED preserves duplicates below other operators and uses DISTINCT at terminal release.
 Joins consume one output occurrence per compatible pair. FILTER checks its complete stable subsequence by destination rank. Leading projections preserve row order.
 `Answer::encode_for_plan` checks uniqueness, engine term order with canonical ties and computed columns.
-Use `Trace::witness_result` for [proved columns](../../research/zk-minimal-disclosure.md) and `driver::release_vocabulary(&credentials, &result_terms)?` for `Answer::release`.
+Use `Trace::witness_result` for [proved columns](../../research/zk-minimal-disclosure.md). Use `interp::evaluate_with_vocabulary` for supplied cells with lexical reads and `Trace::release` to include computed RDF terms.
 
 Native Noir proves ASK, SELECT and [CONSTRUCT](../../skills/zk-query-proofs/references/query-method-contracts.md#construct-graphs). Pair `QueryForm::Construct` with `ResultContract::GraphRdfc10`.
 Use `trace.release(&plan, &vocabulary, &SuiteEncoder)?` before rendering a graph witness. It returns `Answer::Construct { ntriples }` in RDFC-1.0 Appendix A form and prepares the blank labels with the same literal escapes. The plan binds template wiring. The final row bucket times template length must fit 64 pairs. Approve the plan with a custom bucket policy.

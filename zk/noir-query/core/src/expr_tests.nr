@@ -645,7 +645,7 @@ fn empty_membership_retains_capacity() {
 
 #[test]
 fn exact_capacity_boundary_is_literal() {
-    let max: Field = 5192296858534827628530496329220095;
+    let max: Field = 42535295865117307932921825928971026431;
     let input = (lane(exact(DECIMAL, false, max)), false);
     let (sum, e) = binary(input, (lane(exact(DECIMAL, false, 1)), false), ADD);
     assert(!e);

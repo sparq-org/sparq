@@ -290,8 +290,13 @@ fn language_matching_examples_and_nul() {
     tagged.lang = 1;
     check_bool(
         term_fn::lang_matches((lane(tagged), false), (lane(text("en".as_bytes())), false)),
-        false,
         true,
+        false,
+    );
+    check_bool(
+        term_fn::lang_matches((lane(text("".as_bytes())), false), (lane(text("".as_bytes())), false)),
+        true,
+        false,
     );
 }
 #[test]
@@ -420,13 +425,15 @@ fn iri_resolution_examples_and_capacity() {
         base,
     );
     assert(!e);
-    assert(v.capacity);
+    assert(!v.capacity);
+    check_text(v.value.lexical, "http://[::1]/".as_bytes());
     let (v, e) = term_fn::iri(
         (lane(short(KIND_LITERAL, DT_STRING, "é".as_bytes())), false),
         base,
     );
     assert(!e);
-    assert(v.capacity);
+    assert(!v.capacity);
+    check_text(v.value.lexical, "http://example.org/a/é".as_bytes());
 }
 fn check_number(
     a: (Lane<crate::expr_core::Numeric>, bool),
@@ -1005,27 +1012,56 @@ fn iri_absolute_string_preserves_lexical_form() {
 }
 
 #[test]
-fn iri_relative_rootless_base_is_capacity() {
+fn iri_relative_rootless_base() {
     let (v, e) = term_fn::iri(
         (lane(short(KIND_LITERAL, DT_STRING, "../c".as_bytes())), false),
         small_text("urn:a/b".as_bytes()),
     );
     assert(!e);
-    assert(v.capacity, "rootless base capacity");
+    assert(!v.capacity);
+    check_text(v.value.lexical, "urn:c".as_bytes());
 }
 
 #[test]
-fn iri_relative_base_capacity_table() {
-    for base in [
+fn iri_relative_base_table() {
+    let bases = [
         small_text("http://é.org/".as_bytes()),
         small_text("http://[::1]/".as_bytes()),
         small_text("urn:a/b".as_bytes()),
-    ] {
-        let (v, e) = term_fn::iri(
-            (lane(short(KIND_LITERAL, DT_STRING, "x".as_bytes())), false),
-            base,
-        );
-        assert(!e);
-        assert(v.capacity);
+        small_text("urn:base:".as_bytes()),
+    ];
+    let expected = [
+        small_text("http://é.org/x".as_bytes()),
+        small_text("http://[::1]/x".as_bytes()),
+        small_text("urn:a/x".as_bytes()),
+        small_text("urn:x".as_bytes()),
+    ];
+    for i in 0..4 {
+        let (v, e) = term_fn::iri((lane(short(KIND_LITERAL, DT_STRING, [120])), false), bases[i]);
+        assert(!e & !v.capacity);
+        assert_eq(v.value.lexical.len, expected[i].len);
+        assert_eq(v.value.lexical.bytes, expected[i].bytes);
     }
+}
+
+#[test]
+fn iri_brackets_and_dot_segments() {
+    let base = small_text("https://h/a/b".as_bytes());
+    let (v, e) = term_fn::iri(
+        (lane(short(KIND_LITERAL, DT_STRING, "./c/../x?q#f".as_bytes())), false), base,
+    );
+    assert(!e & !v.capacity);
+    check_text(v.value.lexical, "https://h/a/x?q#f".as_bytes());
+    let (_, e) = term_fn::iri(
+        (lane(short(KIND_LITERAL, DT_STRING, "http://[1::2::3]/".as_bytes())), false), base,
+    );
+    assert(e);
+    let (_, e) = term_fn::iri(
+        (lane(short(KIND_LITERAL, DT_STRING, "http://[::ffff:1.2.3.4]/".as_bytes())), false), base,
+    );
+    assert(!e);
+    let (_, e) = term_fn::iri(
+        (lane(short(KIND_LITERAL, DT_STRING, "x#f#bad".as_bytes())), false), base,
+    );
+    assert(e);
 }

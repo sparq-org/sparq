@@ -664,11 +664,7 @@ fn negated_literal_comparisons_check_cross_family_openings() {
             let (first, _) = rows.split_once('}').unwrap();
             assert!(first.contains("bound=true") && first.contains("kind=3"));
             let none = "key=[0,0,";
-            let (from, to) = if valid {
-                (typed, none)
-            } else {
-                (none, typed)
-            };
+            let (from, to) = if valid { (typed, none) } else { (none, typed) };
             assert!(first.contains(from), "{query} {value}");
             let changed = read.replacen(first, &first.replacen(from, to, 1), 1);
             let wrong = witness.replacen(read, &changed, 1);

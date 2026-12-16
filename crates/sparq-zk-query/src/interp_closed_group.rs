@@ -209,14 +209,31 @@ fn same_group(a: &[Cell], b: &[Cell], columns: &[usize]) -> bool {
     columns.iter().all(|&c| a[c].same_term(b[c]))
 }
 
-fn aggregate(
+pub(crate) fn partitions(input: &Table, columns: &[usize]) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = vec![];
+    for i in 0..input.rows.len() {
+        if let Some(members) = groups
+            .iter_mut()
+            .find(|g| same_group(&input.rows[i], &input.rows[g[0]], columns))
+        {
+            members.push(i);
+        } else {
+            groups.push(vec![i]);
+        }
+    }
+    if input.rows.is_empty() && columns.is_empty() {
+        groups.push(vec![]);
+    }
+    groups
+}
+
+pub(crate) fn selected_members(
     input: &Table,
     members: &[usize],
     errors: &[Vec<bool>],
     index: usize,
     spec: Aggregate,
-    codec: &impl NumericCodec,
-) -> Result<Cell, Error> {
+) -> Vec<usize> {
     use AggregateKind as K;
     let value = |i: usize| spec.column.map_or(Cell::default(), |c| input.rows[i][c]);
     let mut selected = vec![];
@@ -236,6 +253,20 @@ fn aggregate(
             selected.push(i);
         }
     }
+    selected
+}
+
+fn aggregate(
+    input: &Table,
+    members: &[usize],
+    errors: &[Vec<bool>],
+    index: usize,
+    spec: Aggregate,
+    codec: &impl NumericCodec,
+) -> Result<Cell, Error> {
+    use AggregateKind as K;
+    let value = |i: usize| spec.column.map_or(Cell::default(), |c| input.rows[i][c]);
+    let selected = selected_members(input, members, errors, index, spec);
     let vals: Vec<_> = selected
         .iter()
         .copied()
@@ -376,20 +407,7 @@ pub fn group(
     if let Some(h) = spec.having {
         h.rhs.validate()?;
     }
-    let mut groups: Vec<Vec<usize>> = vec![];
-    for i in 0..input.rows.len() {
-        if let Some(members) = groups
-            .iter_mut()
-            .find(|g| same_group(&input.rows[i], &input.rows[g[0]], &spec.columns))
-        {
-            members.push(i);
-        } else {
-            groups.push(vec![i]);
-        }
-    }
-    if input.rows.is_empty() && spec.columns.is_empty() {
-        groups.push(vec![]);
-    }
+    let groups = partitions(input, &spec.columns);
     let mut rows = vec![];
     for members in groups {
         let mut row: Row = spec

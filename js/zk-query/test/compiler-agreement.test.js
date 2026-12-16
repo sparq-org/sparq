@@ -122,7 +122,8 @@ test('an unset cache checks each attempt and keeps completed evidence after a fa
 test('a partially failing agreement rerun removes its prior summary', async t => {
   const root = scratch(t);
   const { agreement, agreementCacheInputs } = await copyAgreement(root);
-  const generated = { name: 'program', files: { 'src/main.nr': 'fn main() {}' } };
+  const planHash = hash('sha256', 'fixture plan');
+  const generated = { name: `query_${planHash}`, planHash, files: { 'src/main.nr': 'fn main() {}' } };
   const write = (name, contents) => {
     const path = join(root, name);
     mkdirSync(dirname(path), { recursive: true });
@@ -135,10 +136,19 @@ export function compilerControl({ directory }) {
   assert.equal(existsSync(join(directory, 'compiler-agreement.json')), false, 'stale summary at compiler control');
 }`);
   write('wasm-prover.mjs', 'export const wasmProverFits = () => true;');
-  write('wasm/sparq_zk_query_wasm.cjs', `exports.hostCall = () => ${JSON.stringify(JSON.stringify(generated))};`);
+  write('wasm/sparq_zk_query_wasm.cjs', `exports.hostCall = (operation, input) => {
+    const assert = require('node:assert/strict');
+    assert.equal(operation, 'testCorpusFixture');
+    const descriptor = JSON.parse(input);
+    if (descriptor.id === 'expression') {
+      assert.equal(descriptor.rows_per_table, 2);
+      assert.equal(descriptor.signed_profile, 'wide');
+    }
+    return ${JSON.stringify(JSON.stringify(generated))};
+  };`);
   write('assets/catalogue.json', '{"compilerAgreement":{"authenticated":[]}}');
   write('assets/sources.json', '{"files":{}}');
-  const fragment = { fixtures: [{ id: 'expression', query: 'ASK { FILTER(BOUND(?x)) }' }] };
+  const fragment = { fixtures: [{ id: 'expression', query: 'ASK { FILTER(BOUND(?x)) }', rows_per_table: 2, signed_profile: 'wide' }] };
   write('zk/noir-query/coverage.d/fixtures.json', JSON.stringify(fragment));
   write('zk/noir-query/compiler-fixtures.json', '[]');
   write('zk/sparql-evaluator/fixtures/conformance/cases.json', '{"cases":[{"id":"passing","query":"ASK {}"}]}');
@@ -169,7 +179,7 @@ export function compilerControl({ directory }) {
   writeManifest();
   await assert.rejects(agreement(options), /compiler agreement missing \(unknown program\): generate program: manifest fixture absent/);
   assert.equal(existsSync(summary), false);
-  assert.deepEqual(JSON.parse(readFileSync(join(directory, 'program/agreement-result.json'))), hit);
+  assert.deepEqual(JSON.parse(readFileSync(join(directory, generated.name, 'agreement-result.json'))), hit);
 
   write('zk/noir-query/coverage.d/duplicate.json', JSON.stringify(fragment));
   await assert.rejects(agreement(options), /duplicate coverage fixture: expression/);

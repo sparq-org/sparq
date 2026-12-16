@@ -118,6 +118,7 @@ pub struct Trace {
     pub tables: Vec<Table>,
     pub result: ResultValue,
     pub(crate) graph_labels: Vec<[u32; 2]>,
+    pub(crate) lexical: crate::lexical::Terms,
 }
 
 impl Trace {
@@ -141,8 +142,16 @@ pub struct Dataset {
     pub(crate) counts: Vec<usize>,
     pub(crate) graph_request: Option<Word>,
     pub(crate) issuer_graph: Option<Cell>,
+    pub(crate) vocabulary: Vec<Term>,
 }
 impl Dataset {
+    /// Attach the original RDF terms for functions that read lexical bytes.
+    /// An opening is usable only for the cell with the matching identity.
+    pub fn with_vocabulary(mut self, vocabulary: Vec<Term>) -> Self {
+        self.vocabulary = vocabulary;
+        self
+    }
+
     pub fn quads(&self) -> &[[Cell; 4]] {
         &self.quads
     }
@@ -155,6 +164,16 @@ pub fn evaluate(
     plan: &Plan,
     credentials: &[CredentialCells],
     encoder: &impl EncodeTerm,
+) -> Result<Trace, Error> {
+    evaluate_with_vocabulary(plan, credentials, encoder, vec![])
+}
+
+/// Evaluate supplied cells with the RDF preimages needed by lexical functions.
+pub fn evaluate_with_vocabulary(
+    plan: &Plan,
+    credentials: &[CredentialCells],
+    encoder: &impl EncodeTerm,
+    vocabulary: Vec<Term>,
 ) -> Result<Trace, Error> {
     let counts = credentials.iter().map(|c| c.quads.len()).collect::<Vec<_>>();
     plan.check_credential_counts(&counts)?;
@@ -185,6 +204,7 @@ pub fn evaluate(
             counts,
             graph_request: None,
             issuer_graph: None,
+            vocabulary,
         },
         encoder,
     )
@@ -214,6 +234,7 @@ pub fn evaluate_dataset(
 ) -> Result<Trace, Error> {
     plan.check_credential_counts(&input_dataset.counts)?;
     let params = parameter_cells(&plan.parameters, encoder)?;
+    let mut lexical = crate::lexical::Terms::new(plan, &input_dataset.vocabulary, encoder)?;
     let mut dataset = vec![];
     for quad in &input_dataset.quads {
         for cell in quad {
@@ -232,9 +253,16 @@ pub fn evaluate_dataset(
         let input = |id: NodeId| &tables[id as usize].rows;
         let schema = |id: NodeId| &plan.nodes[id as usize].output.variables;
         let mut rows = match &node.operator {
-            Operator::Closed(op) => {
-                closed::evaluate(op, node, plan, &tables, &dataset, input_dataset, &params)?
-            }
+            Operator::Closed(op) => closed::evaluate(
+                op,
+                node,
+                plan,
+                &tables,
+                &dataset,
+                input_dataset,
+                &params,
+                &mut lexical,
+            )?,
             Operator::Unit => vec![vec![]],
             Operator::Scan(pattern) => {
                 scan_rows(pattern, &node.output.variables, dataset.iter(), &params, None)
@@ -353,6 +381,7 @@ pub fn evaluate_dataset(
         tables,
         result,
         graph_labels,
+        lexical,
     })
 }
 
@@ -502,12 +531,11 @@ impl Value {
                     (false, false)
                 }
                 1 => {
-                    check_exact_magnitude(c)?;
+                    // A checked key represents zero exactly at the biased origin.
                     let mut zero = [0; 32];
+                    zero[1] = 1;
                     zero[2] = 0x80;
-                    let mut full_zero = zero;
-                    full_zero[1] = 1;
-                    (c.key != full_zero, false)
+                    (c.key != zero, false)
                 }
                 5 | 6 => {
                     let mut zero = [0; 32];
@@ -525,21 +553,6 @@ impl Value {
             },
         })
     }
-}
-
-// Lane D's exact numeric bucket applies equally to the host and circuit.
-fn check_exact_magnitude(c: Cell) -> Result<(), Error> {
-    let mut zero = [0; 32];
-    zero[1] = 1;
-    zero[2] = 0x80;
-    let a = crate::statement::field(c.key)?;
-    let b = crate::statement::field(zero)?;
-    let magnitude = if c.key < zero { b - a } else { a - b };
-    let bytes = sparq_zk::field::field_to_be_bytes_32(&magnitude);
-    if bytes[..18].iter().any(|b| *b != 0) {
-        return Err(Error::Capacity("exact numeric expression range".into()));
-    }
-    Ok(())
 }
 
 fn datatype_id(iri: &[u8]) -> Word {
@@ -616,11 +629,6 @@ fn compare<const RELEASED: bool>(op: Compare, a: Value, b: Value) -> Result<Valu
                 c.key = [0; 32];
                 c.key[1] = 6;
             }
-        }
-    }
-    for c in [a, b] {
-        if c.kind == 3 && c.key_class == 1 {
-            check_exact_magnitude(c)?;
         }
     }
     if a.key_class == 0x7f || b.key_class == 0x7f {
@@ -732,6 +740,7 @@ fn eval<const RELEASED: bool>(
                     }
                     TermOp::Coalesce => Value::Term(if c.bound { c } else { b()? }),
                     TermOp::If => unreachable!(),
+                    _ => unreachable!("lexical operation outside Compute"),
                 }
             }
         }

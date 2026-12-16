@@ -128,11 +128,16 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 .expect("index parameter")
         )
     };
+    crate::lexical::check_widths(plan)?;
     let cap = plan.capacity;
     let opening = plan.opening_profile().limits();
     let lexical = opening.object;
     let resource = opening.resource;
     let method = opening.method;
+    let datatype = opening.datatype;
+    let language = opening.language;
+    let compact = datatype == crate::credential::DATATYPE_CAPACITY as u32
+        && language == crate::credential::LANGUAGE_CAPACITY as u32;
     let check_keys = u8::from(source_key_checks());
     let features = plan.envelope_features();
     let (holder, status, validity, freshness) = (
@@ -159,16 +164,22 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
         layout.declarations()
     });
     if authenticated {
+        let quad = if compact {
+            format!("QuadOpening<{resource}, {lexical}>")
+        } else {
+            format!("BoundedQuadOpening<{resource}, {lexical}, {datatype}, {language}>")
+        };
         for (c, n) in capacities.iter().enumerate() {
             if let Some(bytes) = ecdsa {
                 writeln!(inputs, "    credential_{c}: [core::rdfc::Quad; {n}],\n    credential_proof_{c}: core::ecdsa::Proof<{}, {}>,", bytes.document_bytes, bytes.config_bytes).unwrap();
                 continue;
             }
-            if pq {
-                writeln!(inputs,"    credential_{c}: [core::ops_core_profile::QuadOpening<{resource}, {lexical}>; {n}],\n    credential_proof_{c}: core::suite_pq::{pq_proof}<{n}>,").unwrap();
-                continue;
-            }
-            writeln!(inputs,"    credential_{c}: [core::ops_core_profile::QuadOpening<{resource}, {lexical}>; {n}],\n    credential_proof_{c}: core::ops_core_suite::BoundedCredentialProof<{n}>,").unwrap();
+            let proof = if pq {
+                format!("suite_pq::{pq_proof}")
+            } else {
+                "ops_core_suite::BoundedCredentialProof".into()
+            };
+            writeln!(inputs,"    credential_{c}: [core::ops_core_profile::{quad}; {n}],\n    credential_proof_{c}: core::{proof}<{n}>,").unwrap();
         }
         writeln!(
             inputs,
@@ -227,8 +238,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             if let Operator::Filter(input, expr) = &node.operator {
                 let columns = read_columns(expr, &plan.nodes[*input as usize].output.variables);
                 if !columns.is_empty() {
-                    writeln!(inputs, "    reads_{i}: [[core::suite_entry::BoundedTermOpening<{lexical}, 41, 1>; {}]; {}],",
-                        columns.len(), plan.nodes[*input as usize].output.capacity).unwrap();
+                    emit_read_input(&mut inputs, &format!("reads_{i}"), plan, *input, &columns)?;
                 }
             }
         }
@@ -292,11 +302,19 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             if ecdsa.is_some() {
                 writeln!(source,"    let (opened_{c}, issuer_{c})=core::ecdsa::open_slot(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,revealed_messages[{c}],revealed_keys[{c}],policy);").unwrap();
             } else if canonical_envelope {
-                if pq {
-                    writeln!(source,"    let (opened_{c}, issuer_{c}, used_{c})=core::suite_pq::{pq_open}::<{n},{resource},{lexical},{method},{},{holder},{status},{validity},{freshness}>(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,revealed_messages[{c}],revealed_keys[{c}],policy,envelope_{c},holder_evidence);",cap.credentials).unwrap();
+                let opener = if pq {
+                    format!("suite_pq::{pq_open}")
+                } else if compact {
+                    "ops_core_envelope::open_slot_selected".into()
                 } else {
-                writeln!(source,"    let (opened_{c}, issuer_{c}, used_{c})=core::ops_core_envelope::open_slot_selected::<{n},{resource},{lexical},{method},{},{holder},{status},{validity},{freshness}>(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,revealed_messages[{c}],revealed_keys[{c}],policy,envelope_{c},holder_evidence);",cap.credentials).unwrap();
-                }
+                    "ops_core_envelope::open_slot_bounded".into()
+                };
+                let metadata = if pq || !compact {
+                    format!(",{datatype},{language}")
+                } else {
+                    String::new()
+                };
+                writeln!(source,"    let (opened_{c}, issuer_{c}, used_{c})=core::{opener}::<{n},{resource},{lexical},{method},{},{holder},{status},{validity},{freshness}{metadata}>(credential_{c},credential_proof_{c},counts[{c}],credential_flags[{c}],credential_quad_bounds[{c}],credential_index_{c},request_digest,signature_mode,revealed_messages[{c}],revealed_keys[{c}],policy,envelope_{c},holder_evidence);",cap.credentials).unwrap();
                 let previous = if c == 0 {
                     "holder_used_start".into()
                 } else {
@@ -304,7 +322,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 };
                 writeln!(source,"    let holder_used_{c}=core::ops_core_envelope::merge_coverage({previous},used_{c});").unwrap();
             } else {
-                writeln!(source,"    let opened_{c} = core::ops_core_suite::open_profile_mode_one::<{n}, {resource}, {lexical}, {check_keys}, {method}>(credential_{c}, credential_proof_{c}, counts[{c}], credential_flags[{c}], credential_quad_bounds[{c}], credential_index_{c}, issuer_root, request_digest, signature_mode, revealed_messages[{c}], revealed_keys[{c}]);").unwrap();
+                writeln!(source,"    let opened_{c} = core::ops_core_suite::open_profile_mode_one::<{n}, {resource}, {lexical}, {check_keys}, {method}, {datatype}, {language}>(credential_{c}, credential_proof_{c}, counts[{c}], credential_flags[{c}], credential_quad_bounds[{c}], credential_index_{c}, issuer_root, request_digest, signature_mode, revealed_messages[{c}], revealed_keys[{c}]);").unwrap();
             }
             let prior = if c == 0 {
                 "dataset_start".to_owned()
@@ -377,6 +395,23 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     } else {
         "core::ops_closed_common"
     };
+    if plan.renders_numbers() {
+        writeln!(
+            source,
+            "    let scales: core::ops_number_format::Scales = {:?};",
+            crate::float_output::scales()
+        )
+        .unwrap();
+    }
+    if let Some(mapping) = plan.unicode_mapping() {
+        writeln!(
+            source,
+            "    let case_table: [u128; {}] = {:?};",
+            mapping.data.len(),
+            mapping.data
+        )
+        .unwrap();
+    }
     for (i, node) in plan.nodes.iter().enumerate() {
         let schema = &node.output.variables;
         let columns = |id: NodeId| -> String {
@@ -565,11 +600,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
          use core::table::{TermCell, Table};\n\
          use core::{ops_core, ops_core_statement};\n\n",
     );
-    if plan.scalar_program || plan
-        .nodes
-        .iter()
-        .any(|node| matches!(node.operator, Operator::Filter(..) | Operator::Closed(_)))
-    {
+    if source.contains("ops_core_expr::") {
         program.push_str("use core::ops_core_expr;\n");
     }
     if wiring.uses_unbound {
@@ -615,6 +646,25 @@ fn ground_scalar_plan(plan: &Plan) -> bool {
 /// entire bounded input through the read-site adapter below.
 fn source_key_checks() -> bool {
     false
+}
+
+fn emit_read_input(
+    inputs: &mut String,
+    name: &str,
+    plan: &Plan,
+    input: NodeId,
+    columns: &[usize],
+) -> Result<(), Error> {
+    let limits = crate::lexical::limits(plan, input, columns)?;
+    let columns = columns.len();
+    let rows = plan.nodes[input as usize].output.capacity;
+    writeln!(
+        inputs,
+        "    {name}: [[core::suite_entry::BoundedTermOpening<{}, {}, {}>; {columns}]; {rows}],",
+        limits.object, limits.datatype, limits.language
+    )
+    .unwrap();
+    Ok(())
 }
 
 /// Static variable columns consumed by an expression, checked on its entire input.
@@ -672,6 +722,9 @@ pub(crate) fn term_reads(
             *out.entry(*v).or_default() |= required;
         }
         Expr::Term(_) => (),
+        // The numeric predicate checks raw openings, including values
+        // that cannot be represented in the table comparison key.
+        Expr::Call(TermOp::NumericPredicate | TermOp::LiteralComparison, _) => (),
         Expr::Call(op, args) => {
             for (i, arg) in args.iter().enumerate() {
                 let profile = match op {

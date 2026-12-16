@@ -363,7 +363,6 @@ pub(crate) fn render_authorized(
             )?)
         ));
     }
-    crate::witness_closed::append_authenticated(plan, credentials, trace, &mut out)?;
     Ok(out)
 }
 

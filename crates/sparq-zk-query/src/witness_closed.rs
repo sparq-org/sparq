@@ -61,34 +61,22 @@ pub fn prover_toml(
     issuer_root: [u8; 32],
 ) -> Result<String, Error> {
     crate::credential_graphs::check_issuer_registry(plan, credentials)?;
-    let mut out = crate::witness::prover_toml_suite_fixture(
-        plan,
-        credentials,
-        trace,
-        digest,
-        salt,
-        issuer_root,
-    )?;
-    append_authenticated(plan, credentials, trace, &mut out)?;
-    Ok(out)
+    crate::witness::prover_toml_suite_fixture(plan, credentials, trace, digest, salt, issuer_root)
 }
 
-/// Append closed value reads and inverse maps to an already authenticated witness.
-pub(crate) fn append_authenticated(
-    plan: &Plan,
-    credentials: &[Credential],
+// A computed value can have an IEEE or high-scale spelling that cannot
+// be reconstructed from a comparison key. Keep the original preimage.
+pub(crate) fn read_literal(
+    cell: Cell,
+    literals: &[(Cell, Term)],
     trace: &Trace,
-    out: &mut String,
-) -> Result<(), Error> {
-    let mut literals = vec![];
-    for c in credentials {
-        for q in c.quads()? {
-            if matches!(q.object, Term::Literal(_)) {
-                literals.push((SuiteEncoder.encode(&q.object)?, q.object));
-            }
-        }
-    }
-    append_reads(plan, &literals, trace, out)
+) -> Result<Term, Error> {
+    trace
+        .lexical
+        .get(cell)
+        .or_else(|| literals.iter().find(|(c, _)| *c == cell).map(|(_, t)| t))
+        .cloned()
+        .map_or_else(|| computed(cell), Ok)
 }
 
 pub(crate) fn append_reads(
@@ -110,6 +98,7 @@ pub(crate) fn append_reads(
         .dt;
     for i in 0..plan.nodes().len() {
         for site in crate::reads_closed::sites(plan, i) {
+            let opening = crate::lexical::limits(plan, site.input, &site.columns)?;
             let mut rows = vec![];
             for r in 0..plan.nodes()[site.input as usize].output.capacity as usize {
                 let mut row = vec![];
@@ -124,16 +113,13 @@ pub(crate) fn append_reads(
                             && !parameters.contains(c)
                             && !(site.identity_strings && c.dt == string_datatype)
                     }) {
-                        Some(match literals.iter().find(|(c, _)| *c == cell) {
-                            Some((_, t)) => t.clone(),
-                            None => computed(cell)?,
-                        })
+                        Some(read_literal(cell, literals, trace)?)
                     } else {
                         None
                     };
                     row.push(crate::witness::value_read_opening(
                         term.as_ref(),
-                        plan.opening_profile().limits().object as usize,
+                        opening,
                         profile,
                     )?);
                 }

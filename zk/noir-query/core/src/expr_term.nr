@@ -306,41 +306,32 @@ pub fn lang_matches<let L: u32, let M: u32>(
     let (b, be) = b;
     check_string(a.value);
     check_string(b.value);
-    let error = ae | be | (a.value.lang != 0) | (b.value.lang != 0);
-    let mut nul = false;
-    for i in 0..L {
-        nul = nul | ((i < a.value.len) & (a.value.bytes[i] == 0));
-    }
+    // The engine accepts both string literal kinds and compares their
+    // lexical forms, including empty ranges and embedded NUL bytes.
+    let error = ae | be;
+    let mut prefix = b.value.len <= a.value.len;
     for i in 0..M {
-        nul = nul | ((i < b.value.len) & (b.value.bytes[i] == 0));
+        if i < b.value.len {
+            let x = if i < L { a.value.bytes[i] } else { 0 };
+            let y = b.value.bytes[i];
+            let x = if (x >= 65) & (x <= 90) { x + 32 } else { x };
+            let y = if (y >= 65) & (y <= 90) { y + 32 } else { y };
+            prefix = prefix & (x == y);
+        }
     }
-    let result = if !nul {
-        sparq_xpath::lang_matches(str::from(a.value.bytes), str::from(b.value.bytes))
-    } else {
-        let mut prefix = (b.value.len > 0) & (b.value.len <= a.value.len);
-        for i in 0..M {
-            if i < b.value.len {
-                let x = if i < L { a.value.bytes[i] } else { 0 };
-                let y = b.value.bytes[i];
-                let x = if (x >= 65) & (x <= 90) { x + 32 } else { x };
-                let y = if (y >= 65) & (y <= 90) { y + 32 } else { y };
-                prefix = prefix & (x == y);
-            }
+    let mut boundary = a.value.len == b.value.len;
+    for i in 0..L {
+        boundary =
+            boundary | ((i == b.value.len) & (i < a.value.len) & (a.value.bytes[i] == 45));
+    }
+    let mut first: u8 = 0;
+    for i in 0..M {
+        if i == 0 {
+            first = b.value.bytes[i];
         }
-        let mut boundary = a.value.len == b.value.len;
-        for i in 0..L {
-            boundary =
-                boundary | ((i == b.value.len) & (i < a.value.len) & (a.value.bytes[i] == 45));
-        }
-        let mut first: u8 = 0;
-        for i in 0..M {
-            if i == 0 {
-                first = b.value.bytes[i];
-            }
-        }
-        let wildcard = (b.value.len == 1) & (first == 42);
-        (wildcard & (a.value.len > 0)) | (prefix & boundary)
-    };
+    }
+    let wildcard = (b.value.len == 1) & (first == 42);
+    let result = (wildcard & (a.value.len > 0)) | (prefix & boundary);
     (Lane { value: result & !error, capacity: a.capacity | b.capacity }, error)
 }
 fn plain<let L: u32, let D: u32, let G: u32>(a: LexicalOpening<L, D, G>) -> bool {
@@ -405,27 +396,6 @@ where
     )
 }
 
-fn put<let L: u32>(out: &mut StringLane<L>, byte: u8, capacity: &mut bool) {
-    if out.len < L {
-        out.bytes[out.len] = byte;
-        out.len = out.len + 1;
-    } else {
-        *capacity = true;
-    }
-}
-fn copy_range<let L: u32>(
-    out: &mut StringLane<L>,
-    a: StringLane<L>,
-    start: u32,
-    end: u32,
-    capacity: &mut bool,
-) {
-    for i in 0..L {
-        if (i >= start) & (i < end) {
-            put(out, a.bytes[i], capacity);
-        }
-    }
-}
 fn hex(c: u8) -> bool {
     digit(c) | ((c >= 65) & (c <= 70)) | ((c >= 97) & (c <= 102))
 }
@@ -497,202 +467,235 @@ fn reference<let L: u32>(a: StringLane<L>) -> (bool, u32, u32, u32, u32, bool) {
     }
     (valid, scheme, path, stop, hash, authority)
 }
-// ASCII reference grammar. Bracketed hosts and non-ASCII references use an
-// explicit capacity channel until the upstream URI resolver provides validation.
-fn reference_shape<let L: u32>(a: StringLane<L>) -> (bool, bool) {
-    let (basic, scheme, path, stop, hash, authority) = reference(a);
-    let mut valid = basic;
-    let mut capacity = false;
-    let mut hashes: u32 = 0;
-    let host_begin = scheme + 2;
-    let mut at_count: u32 = 0;
-    let mut host = host_begin;
-    let mut brackets = false;
-    for i in 0..L {
-        if i < a.len {
-            let c = a.bytes[i];
-            capacity = capacity | (c >= 128);
-            if c == 35 {
-                hashes = hashes + 1;
-            }
-            if authority & (i >= host_begin) & (i < path) {
-                if c == 64 {
-                    at_count = at_count + 1;
-                    host = i + 1;
+// IP literals in brackets use either IPv6, optionally with an IPv4 tail,
+// or IPvFuture. The surrounding authority parser fixes both delimiters.
+fn ipv6<let L: u32>(a: StringLane<L>, start: u32, end: u32) -> bool {
+    let mut good = (end >= start + 2) & (end <= start + 45);
+    let mut groups: u32 = 0;
+    let mut compressed = false;
+    let mut digits: u32 = 0;
+    let mut decimal = true;
+    let mut leading_zero = false;
+    let mut number: u32 = 0;
+    let mut dots: u32 = 0;
+    let mut colon = false;
+    let mut double = false;
+    for i in 0..46 {
+        let pos = start + i;
+        let c = if (pos < end) & (pos < L) { a.bytes[pos] } else { 0 };
+        if pos <= end {
+            let dot = c == 46;
+            let more = c == 58;
+            if more | dot | (pos == end) {
+                if dot | (dots > 0) {
+                    good = good & !more & decimal & (digits > 0) & (digits <= 3)
+                        & (!leading_zero | (digits == 1)) & (number <= 255);
+                    dots = dots + dot as u32;
+                } else if digits > 0 {
+                    groups = groups + 1;
+                } else if more & colon {
+                    good = good & !compressed;
+                    compressed = true;
+                } else if pos == end {
+                    good = good & double;
                 }
-                brackets = brackets | (c == 91) | (c == 93);
+                digits = 0;
+                decimal = true;
+                number = 0;
+            } else {
+                good = good & hex(c) & (digits < 4) & !((i == 1) & colon);
+                if digits == 0 { leading_zero = c == 48; }
+                digits = digits + 1;
+                decimal = decimal & digit(c);
+                number = (number % 10000) * 10 + (c & 15) as u32;
+            }
+            double = more & colon;
+            colon = more;
+        }
+    }
+    groups = groups + if dots == 3 { 2 } else { 0 };
+    good & ((dots == 0) | (dots == 3)) & (if compressed { groups < 8 } else { groups == 8 })
+}
+
+// RFC 3987 ucschar and iprivate. The lexical adapter already constrained
+// canonical UTF-8. Accumulate a scalar until the next leading byte.
+pub(crate) fn accumulate(cp: u32, byte: u8) -> u32 {
+    if byte < 128 { byte as u32 }
+    else if byte < 192 { (cp << 6) | (byte & 63) as u32 }
+    else if byte < 224 { (byte & 31) as u32 }
+    else if byte < 240 { (byte & 15) as u32 }
+    else { (byte & 7) as u32 }
+}
+
+fn allowed_scalar(cp: u32, query: bool) -> bool {
+    let plane = (cp & 65535) <= 65533;
+    ((cp >= 160) & (cp <= 0xd7ff)) | ((cp >= 0xf900) & (cp <= 0xfdcf))
+        | ((cp >= 0xfdf0) & (cp <= 0xffef))
+        | (plane & (((cp >= 65536) & (cp < 0xe0000)) | ((cp >= 0xe1000) & (cp < 0xf0000))))
+        | (query & (((cp >= 0xe000) & (cp < 0xf900)) | ((cp >= 0xf0000) & plane)))
+}
+
+fn reference_shape<let L: u32>(
+    a: StringLane<L>, scheme: u32, path: u32, stop: u32, hash: u32, authority: bool,
+) -> bool {
+    let mut valid = true;
+    let mut host = scheme + 2;
+    let mut cp: u32 = 0;
+    for i in 0..L {
+        let c = a.bytes[i];
+        cp = accumulate(cp, c);
+        let next = if i + 1 < L { a.bytes[i + 1] } else { 0 };
+        if i < a.len {
+            if (c >= 128) & ((next & 192) != 128) {
+                valid = valid & allowed_scalar(cp, (i > stop) & (i < hash));
+            }
+            if c == 35 { valid = valid & (i == hash); }
+            if authority & (i >= scheme + 2) & (i < path) & (c == 64) {
+                valid = valid & (host == scheme + 2);
+                host = i + 1;
+            }
+        }
+    }
+    let bracket = authority & (host < path) & (if host < L { a.bytes[host] == 91 } else { false });
+    let mut close = path;
+    let mut port = false;
+    let mut future = false;
+    let mut separator = path;
+    for i in 0..L {
+        let c = a.bytes[i];
+        if i < a.len {
+            if bracket & (i == host) {
+                assert_eq(c, 91);
+            } else if bracket & (i > host) & (i < close) {
+                if c == 93 {
+                    close = i;
+                } else if i == host + 1 {
+                    future = (c == 118) | (c == 86);
+                } else if future {
+                    if (separator == path) & (c == 46) {
+                        separator = i;
+                    } else if separator == path {
+                        valid = valid & hex(c);
+                    } else {
+                        valid = valid & (c < 128) & (c != 37) & (c != 91);
+                    }
+                }
             } else {
                 valid = valid & (c != 91) & (c != 93);
+                if authority & (i >= host) & (i < path) {
+                    if port { valid = valid & digit(c); }
+                    else if c == 58 { port = true; }
+                    else { valid = valid & !bracket; }
+                }
             }
         }
     }
-    valid = valid & (hashes <= 1) & (at_count <= 1);
-    capacity = capacity | brackets;
-    let mut port = false;
-    for i in 0..L {
-        if authority & (i >= host) & (i < path) & !brackets {
-            let c = a.bytes[i];
-            if c == 58 {
-                valid = valid & !port;
-                port = true;
-            } else if port {
-                valid = valid & digit(c);
-            }
-        }
+    if bracket {
+        let ip = if future { (separator > host + 2) & (separator + 1 < close) }
+            else { ipv6(a, host + 1, close) };
+        valid = valid & (close < path) & ip;
     }
-    let _unused = (stop, hash);
-    (valid, capacity)
+    valid
 }
-fn normalized_path<let L: u32>(p: StringLane<L>) -> Lane<StringLane<L>> {
+
+// Remove dot segments only from a path resolved relative to BASE. The
+// stack contains the output positions just after preceding path slashes.
+// A parent segment pops one position. Discarded suffixes are zero padded.
+fn normalize<let N: u32>(
+    raw: StringLane<N>, path: u32, start: u32, end: u32, authority: bool,
+) -> (StringLane<N>, bool) {
     let mut out = empty();
-    let mut cap = false;
-    let mut start: u32 = 0;
-    for i in 0..L + 1 {
-        let slash = if i < L { p.bytes[i] == 47 } else { false };
-        if (i <= p.len) & ((i == p.len) | slash) {
-            let one = (i == start + 1)
-                & (
-                    if start < L {
-                        p.bytes[start] == 46
-                    } else {
-                        false
-                    }
-                );
-            let two = (i == start + 2)
-                & (
-                    if start + 1 < L {
-                        (p.bytes[start] == 46) & (p.bytes[start + 1] == 46)
-                    } else {
-                        false
-                    }
-                );
-            if two {
-                let mut length: u32 = 0;
-                for j in 0..L {
-                    if (j + 1 < out.len) & (out.bytes[j] == 47) {
-                        length = j + 1;
-                    }
-                }
-                if (out.len == 1) & (out.bytes[0] == 47) {
-                    length = 1;
-                }
-                out.len = length;
-                for j in 0..L {
-                    if j >= length {
-                        out.bytes[j] = 0;
-                    }
-                }
-            } else if !one {
-                copy_range(&mut out, p, start, i, &mut cap);
-                if slash {
-                    put(&mut out, 47, &mut cap);
-                }
-            }
-            start = i + 1;
+    let mut positions = [0; N + 1];
+    positions[0] = path;
+    let mut depth: u32 = 0;
+    let mut resume: u32 = 0;
+    let mut valid = true;
+    for i in 0..N {
+        let c = raw.bytes[i];
+        let next = if i + 1 < N { raw.bytes[i + 1] } else { 0 };
+        let after = if i + 2 < N { raw.bytes[i + 2] } else { 0 };
+        let begins = (i == start) | (if i > 0 { raw.bytes[i - 1] == 47 } else { false });
+        let dot = begins & (i >= start) & (i < end) & (c == 46);
+        let one = dot & ((i + 1 == end) | (next == 47));
+        let two = dot & (next == 46) & ((i + 2 == end) | (after == 47));
+        if one | two {
+            let until = i + if two { 3 } else { 2 };
+            resume = if until < end { until } else { end };
+        }
+        if two & (depth > authority as u32) { depth = depth - 1; }
+        if two { out.len = positions[depth]; }
+        let take = (i >= resume) & (i < raw.len);
+        let slash = take & (i >= path) & (i < end) & (c == 47);
+        out.bytes[out.len] = c;
+        out.len = out.len + take as u32;
+        depth = depth + slash as u32;
+        positions[depth] = if slash { out.len } else { positions[depth] };
+        if (one | two) & !authority & (out.len > path + 1) {
+            valid = valid & !((out.bytes[path] == 47) & (out.bytes[path + 1] == 47));
         }
     }
-    Lane { value: out, capacity: cap }
+    for i in 0..N { out.bytes[i] = if i < out.len { out.bytes[i] } else { 0 }; }
+    (out, valid)
 }
-// `base` is the public query base parameter. RFC reference resolution is bounded
-// by L, including dot-segment removal; no host-supplied resolved value is used.
+
+// Resolution can grow the operand by at most the public base and one
+// slash. An absolute string and an IRI term both retain their spelling.
+pub(crate) fn resolve_iri<T, let L: u32, let D: u32, let G: u32, let B: u32>(
+    input: (Lane<T>, bool), base: StringLane<B>,
+) -> (Lane<StringLane<L + B + 1>>, bool)
+where
+    T: CheckedLexicalOpening<L, D, G>,
+{
+    let (a, error, capacity) = read_input(input);
+    check_string(base);
+    let source = text::<L, L>(a.lexical).value;
+    let (basic, scheme, path, end, hash, auth) = reference(source);
+    let valid = basic & reference_shape(source, scheme, path, end, hash, auth);
+    let (base_ok, bs, bp, be, bh, ba) = reference(base);
+    let base_valid = base_ok & (bs > 0) & reference_shape(base, bs, bp, be, bh, ba);
+    let identity = a.cell.kind() == KIND_IRI;
+    let relative = (scheme == 0) & !identity;
+    let merge = relative & !auth & (end > 0);
+    let mut directory = bp;
+    for i in 0..B {
+        if (i >= bp) & (i < be) & (base.bytes[i] == 47) { directory = i + 1; }
+    }
+    let rooted = source.bytes[0] == 47;
+    let prefix = if !relative { 0 }
+        else if auth { bs }
+        else if end == 0 { if end == hash { bh } else { be } }
+        else if rooted { bp }
+        else { directory };
+    let slash = merge & !rooted & ba & (bp == be);
+    let start = prefix + slash as u32;
+    let mut raw: StringLane<L + B + 1> = empty();
+    for i in 0..B { raw.bytes[i] = if i < prefix { base.bytes[i] } else { 0 }; }
+    raw.bytes[prefix] = if slash { 47 } else { 0 };
+    for i in 0..L { raw.bytes[start + i] = source.bytes[i]; }
+    raw.len = start + source.len;
+    let mut err = error | !a.cell.bound() | (!identity & (!plain(a) | !valid | (relative & !base_valid)));
+    if merge {
+        let (normalized, good) = normalize(raw, bp, start, start + end, ba);
+        raw = normalized;
+        err = err | !good;
+    }
+    (Lane { value: raw, capacity }, err)
+}
+
 pub fn iri<T, let L: u32, let D: u32, let G: u32>(
-    input: (Lane<T>, bool),
-    base: StringLane<L>,
+    input: (Lane<T>, bool), base: StringLane<L>,
 ) -> (Lane<TermParts<L, 0, 0>>, bool)
 where
     T: CheckedLexicalOpening<L, D, G>,
 {
-    let (a, error, input_capacity) = read_input(input);
-    check_string(base);
-    let source = text::<L, L>(a.lexical).value;
-    let (valid, scheme, path, end, hash, auth) = reference(source);
-    let (base_valid, base_scheme, base_path, base_end, base_hash, _) = reference(base);
-    let (source_shape, source_capacity) = reference_shape(source);
-    let (base_shape, base_capacity) = reference_shape(base);
-    let base_first = if base_path < L {
-        base.bytes[base_path]
-    } else {
-        0
-    };
-    // Relative references need a hierarchical base in this bounded profile.
-    // Rootless scheme paths remain outside it; absolute strings are retained.
-    let rootless_base = (base_path == base_scheme) & (base_first != 47);
-    let mut out = empty();
-    let mut p = empty();
-    let mut cap = false;
-    let mut query = source;
-    let mut query_start = end;
-    let mut query_end = hash;
-    if scheme > 0 {
-        copy_range(&mut out, source, 0, path, &mut cap);
-        copy_range(&mut p, source, path, end, &mut cap);
-    } else if auth {
-        copy_range(&mut out, base, 0, base_scheme, &mut cap);
-        copy_range(&mut out, source, 0, path, &mut cap);
-        copy_range(&mut p, source, path, end, &mut cap);
-    } else {
-        copy_range(&mut out, base, 0, base_path, &mut cap);
-        if path == end {
-            copy_range(&mut p, base, base_path, base_end, &mut cap);
-            if end == hash {
-                query = base;
-                query_start = base_end;
-                query_end = base_hash;
-            }
-        } else {
-            let first = if path < L { source.bytes[path] } else { 0 };
-            if first != 47 {
-                let mut directory = base_path;
-                for i in 0..L {
-                    if (i >= base_path) & (i < base_end) & (base.bytes[i] == 47) {
-                        directory = i + 1;
-                    }
-                }
-                copy_range(&mut p, base, base_path, directory, &mut cap);
-                if (base_path == base_end) & (base_path > base_scheme) {
-                    put(&mut p, 47, &mut cap);
-                }
-            }
-            copy_range(&mut p, source, path, end, &mut cap);
-        }
-    }
-    let p = normalized_path(p);
-    cap = cap | p.capacity;
-    copy_range(&mut out, p.value, 0, p.value.len, &mut cap);
-    copy_range(&mut out, query, query_start, query_end, &mut cap);
-    copy_range(&mut out, source, hash, source.len, &mut cap);
-    let identity = a.cell.kind() == KIND_IRI;
-    let err = error
-        | !a.cell.bound()
-        | (
-            !identity
-                & (
-                    !plain(a)
-                        | !valid
-                        | !source_shape
-                        | ((scheme == 0) & (!base_valid | !base_shape | (base_scheme == 0)))
-                )
-        );
-    (
-        Lane {
-            value: parts(
-                KIND_IRI,
-                if identity | (scheme > 0) { source } else { out },
-                empty(),
-                empty(),
-            ),
-            capacity: input_capacity
-                | (
-                    !identity
-                        & !err
-                        & (
-                            ((scheme == 0) & cap)
-                                | source_capacity
-                                | ((scheme == 0) & (base_capacity | rootless_base))
-                        )
-                ),
-        }, err,
-    )
+    let (resolved, err) = resolve_iri(input, base);
+    let mut value = empty();
+    value.len = if resolved.value.len <= L { resolved.value.len } else { 0 };
+    for i in 0..L { value.bytes[i] = if i < value.len { resolved.value.bytes[i] } else { 0 }; }
+    (Lane {
+        value: parts(KIND_IRI, value, empty(), empty()),
+        capacity: resolved.capacity | (!err & (resolved.value.len > L)),
+    }, err)
 }
 
 // Computed numeric results already carry their primitive datatype. This avoids

@@ -12,6 +12,7 @@ pub(super) fn evaluate(
     default_graph: &[[Cell; 4]],
     input_dataset: &Dataset,
     params: &[Option<Cell>],
+    lexical: &mut crate::lexical::Terms,
 ) -> Result<Vec<Row>, Error> {
     let needs_graphs = crate::credential_graphs::is_profile(plan)
         || matches!(
@@ -143,6 +144,7 @@ pub(super) fn evaluate(
                 keys,
                 aggregates,
                 plan.bounds().rows_per_table as usize,
+                lexical,
             )?
             .rows
         }
@@ -224,8 +226,17 @@ pub(super) fn evaluate(
                 let mut result: Row = vars.iter().map(|v| lookup(source, row, *v)).collect();
                 for (var, expr) in bindings {
                     let column = vars.iter().position(|v| v == var).expect("computed column");
-                    result[column] =
-                        eval::<false>(expr, source, row, params, &plan.parameters)?.cell()?;
+                    result[column] = if let Some((op, variable)) = expr.lexical() {
+                        lexical.evaluate(
+                            op,
+                            lookup(source, row, variable),
+                            expr.extra_arguments(),
+                            plan,
+                            |v| lookup(source, row, v),
+                        )?
+                    } else {
+                        eval::<false>(expr, source, row, params, &plan.parameters)?.cell()?
+                    };
                 }
                 output.push(result);
             }

@@ -531,7 +531,7 @@ fn noir_function_samples_match_host_mirror() {
             mirror::typed("NaN", "double"),
             mirror::typed("-INF", "float"),
             mirror::typed("281474976710656", "integer"),
-            mirror::typed("5192296858534827.628530496329220095", "decimal"),
+            mirror::typed("42535295865117307932.921825928971026431", "decimal"),
             mirror::typed("bad", "integer"),
         ] {
             compare_engine(&format!("{name}({term})"), None);
