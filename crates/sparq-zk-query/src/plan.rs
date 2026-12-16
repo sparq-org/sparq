@@ -472,46 +472,80 @@ impl Plan {
     pub fn form(&self) -> ResultForm {
         self.form
     }
-    /// Reserve a slot for every possible match before a private reduction.
-    /// Each path alternative can contribute its own occurrence of a quad.
-    pub(crate) fn reserve_members(&mut self, input: NodeId) -> u32 {
+    /// Reserve every occurrence before a private reduction. Track the
+    /// absolute row bound as well as whether it depends on the dataset.
+    /// A VALUES arm contributes its public length, even in a mixed UNION.
+    pub(crate) fn reserve_members(&mut self, input: NodeId) -> (u32, bool) {
         use crate::plan_closed::ClosedOperator as C;
-        let index = input as usize;
-        let scans = match self.nodes[index].operator {
-            Operator::Scan(_) | Operator::Closed(C::PathNegated { scope: None, .. }) => 1,
-            // A private reduction can see any of the original occurrences,
-            // even through aliases or a grouping before a sorted slice.
+        let domain = self.bounds.credentials * self.bounds.quads_per_credential;
+        let (rows, private) = match self.nodes[input as usize].operator {
+            Operator::Scan(_)
+            | Operator::Closed(C::DatasetScan { .. } | C::PathNegated { scope: None, .. }) => {
+                (domain, true)
+            }
+            Operator::Unit => (1, false),
+            Operator::Values(ref rows) => (rows.len() as u32, false),
+            Operator::Closed(C::Group { ref keys, .. }) if keys.is_empty() => (1, false),
             Operator::Project(input)
             | Operator::Distinct(input)
             | Operator::Filter(input, _)
             | Operator::Closed(
-                C::Filter { input, context: None, .. }
-                | C::Extend { input, context: None, .. }
+                C::Filter {
+                    input,
+                    context: None,
+                    ..
+                }
+                | C::Extend {
+                    input,
+                    context: None,
+                    ..
+                }
+                | C::BindBoolean {
+                    input,
+                    context: None,
+                    ..
+                }
                 | C::Group { input, .. }
                 | C::PathMatch { input, .. },
             ) => self.reserve_members(input),
             Operator::Concat { groups, .. } => self.reserve_members(groups),
+            Operator::Ordered { input, limit, .. } | Operator::Slice { input, limit, .. } => {
+                let (rows, private) = self.reserve_members(input);
+                let maximum = match limit.map(|p| &self.parameters[p as usize]) {
+                    Some(Parameter::Index(n)) => rows.min(*n),
+                    _ => rows,
+                };
+                (maximum, private)
+            }
             // A fixed start can reach either endpoint of each source quad.
             // If the seed is absent the entire relation is at most one row.
             Operator::Closed(C::PathReach {
                 seed: Some(_),
                 scope: None,
                 ..
-            }) => 2,
+            }) => (2 * domain, true),
             Operator::Closed(C::Union { left, right }) => {
-                let a = self.reserve_members(left);
-                let b = self.reserve_members(right);
-                if a == 0 || b == 0 {
-                    return 0;
-                }
-                a + b
+                let (a, lhs) = self.reserve_members(left);
+                let (b, rhs) = self.reserve_members(right);
+                (a.saturating_add(b), lhs || rhs)
             }
-            _ => return 0,
+            Operator::Join(left, right) | Operator::Closed(C::Join { left, right }) => {
+                let (a, lhs) = self.reserve_members(left);
+                let (b, rhs) = self.reserve_members(right);
+                (a.saturating_mul(b), lhs || rhs)
+            }
+            _ => (self.nodes[input as usize].output.capacity, false),
         };
-        if scans != 0 {
-            self.reserve_dataset_rows(input, scans);
+        // Never round a small, statically limited subquery back up to
+        // the entire dataset if the requested table already covers it.
+        let current = self
+            .bounds
+            .rows_per_table
+            .min(self.nodes[input as usize].output.capacity);
+        if private && (rows >= domain || rows > current) {
+            self.reserve_dataset_rows(input, rows.div_ceil(domain));
         }
-        scans
+        (rows, private)
     }
 
     pub(crate) fn reserve_dataset_rows(&mut self, id: NodeId, multiplier: u32) {
@@ -519,26 +553,59 @@ impl Plan {
         *required = (*required).max(multiplier);
     }
 
-    pub(crate) fn size_member_scans(&mut self) {
+    pub(crate) fn size_member_scans(&mut self) -> Result<(), crate::Error> {
+        use crate::interp_closed_group::AggregateKind as K;
+        use crate::plan_closed::ClosedOperator as C;
         for i in 0..self.nodes.len() {
             let input = match &self.nodes[i].operator {
                 Operator::Ordered { input, .. } | Operator::Concat { input, .. } => *input,
-                Operator::Closed(crate::plan_closed::ClosedOperator::Group {
-                    input, keys, ..
-                }) if !keys.is_empty() => *input,
+                Operator::Closed(C::Group {
+                    input,
+                    keys,
+                    aggregates,
+                }) if !keys.is_empty()
+                    || aggregates
+                        .iter()
+                        .any(|a| matches!(a.kind, K::Count | K::CountAll)) =>
+                {
+                    *input
+                }
+                // HAVING can discard every group except one. Check the entire
+                // grouping relation even when the answer has a tiny bucket.
+                Operator::Filter(input, _) | Operator::Closed(C::Filter { input, .. })
+                    if matches!(
+                        self.nodes[*input as usize].operator,
+                        Operator::Closed(C::Group { .. }) | Operator::Concat { .. }
+                    ) =>
+                {
+                    *input
+                }
                 _ => continue,
             };
             self.reserve_members(input);
         }
+        // A nested ORDER can emit multiple rows on the way to a single
+        // existence bit. No intermediate solution is released by ASK.
+        if self.form == ResultForm::Ask
+            && self
+                .nodes
+                .iter()
+                .any(|n| matches!(n.operator, Operator::Ordered { .. }))
+        {
+            self.reserve_members(self.result);
+        }
         self.member_scans.clear();
+        let dataset = self.bounds.credentials * self.bounds.quads_per_credential;
         for (&index, &scans) in &self.member_domains {
-            let domain = self.bounds.credentials * self.bounds.quads_per_credential * scans;
+            let overflow = || crate::Error::Capacity("private member rows".into());
+            let domain = dataset.checked_mul(scans).ok_or_else(overflow)?;
             let bucket = &mut self.nodes[index].output.capacity;
             if domain > self.bounds.rows_per_table.min(*bucket) {
-                *bucket = domain.next_power_of_two();
+                *bucket = domain.checked_next_power_of_two().ok_or_else(overflow)?;
                 self.member_scans.insert(index, scans);
             }
         }
+        Ok(())
     }
 
     // All sort and concatenation reads can come from the credential

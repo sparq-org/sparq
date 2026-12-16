@@ -1911,6 +1911,207 @@
           }
         }
       }
+    },
+    {
+      "id": "reduction-having",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates"
+        ],
+        "query": "SELECT ?v (COUNT(*) AS ?n) { ?s <urn:p> ?v } GROUP BY ?v HAVING (COUNT(*) > 1)",
+        "dataset": "<urn:a> <urn:p> <urn:one> .\n<urn:b> <urn:p> <urn:one> .\n<urn:c> <urn:p> <urn:two> .\n<urn:d> <urn:p> <urn:three> .\n",
+        "rows": 2,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "v",
+                "n"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "<urn:one>",
+                  "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "reduction-join-count",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates"
+        ],
+        "query": "SELECT ?v (COUNT(*) AS ?n) { ?s <urn:p> ?v . ?t <urn:p> ?v } GROUP BY ?v",
+        "dataset": "<urn:a> <urn:p> <urn:key> .\n<urn:b> <urn:p> <urn:key> .\n",
+        "rows": 2,
+        "quads": 2,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "v",
+                "n"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "<urn:key>",
+                  "\"4\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "reduction-arithmetic",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates",
+          "order_slice"
+        ],
+        "query": "SELECT ?g (SUM(?v) AS ?s) (AVG(?v) AS ?a) { VALUES (?g ?v) { (1 3) (1 4) (2 \"oops\") } } GROUP BY ?g ORDER BY DESC(?s)",
+        "dataset": "",
+        "rows": 3,
+        "quads": 1,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "g",
+                "s",
+                "a"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"7\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"3.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+                ],
+                [
+                  "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  null,
+                  null
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "reduction-ask-nested",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "ASK { { SELECT ?v { ?s <urn:p> ?v } ORDER BY ?v LIMIT 2 OFFSET 1 } }",
+        "dataset": "<urn:a> <urn:p> <urn:c> .\n<urn:b> <urn:p> <urn:a> .\n<urn:c> <urn:p> <urn:b> .\n",
+        "rows": 1,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Ask": true
+          }
+        }
+      }
+    },
+    {
+      "id": "chain-depth-eight",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "paths_sequence"
+        ],
+        "query": "SELECT ?end { <urn:a> <urn:p>/<urn:q>/<urn:r>/<urn:r>/<urn:r>/<urn:r>/<urn:r>/<urn:r> ?end }",
+        "dataset": "<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:q> <urn:c> .\n<urn:b> <urn:q> <urn:dead> .\n<urn:c> <urn:r> <urn:c> .\n",
+        "rows": 1,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "end"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "<urn:c>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "chain-reverse-bag",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "paths_sequence",
+          "paths_inverse"
+        ],
+        "query": "SELECT ?end { <urn:a> ^(^<urn:q>/^<urn:p>)/^<urn:r> ?end }",
+        "dataset": "<urn:a> <urn:p> <urn:b> .\n<urn:a> <urn:p> <urn:c> .\n<urn:b> <urn:q> <urn:d> .\n<urn:c> <urn:q> <urn:d> .\n<urn:e> <urn:r> <urn:d> .\n",
+        "rows": 2,
+        "quads": 5,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "end"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "<urn:e>"
+                ],
+                [
+                  "<urn:e>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "chain-ask",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "paths_sequence"
+        ],
+        "query": "ASK { <urn:a> <urn:p>/<urn:q>/<urn:r> ?end }",
+        "dataset": "<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:q> <urn:dead> .\n<urn:other> <urn:q> <urn:c> .\n<urn:c> <urn:r> <urn:d> .\n",
+        "rows": 1,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Ask": false
+          }
+        }
+      }
     }
   ],
   "features": [
@@ -1935,7 +2136,10 @@
         "concat-operand",
         "concat-group",
         "concat-hidden-slice",
-        "concat-nested-distinct"
+        "concat-nested-distinct",
+        "reduction-having",
+        "reduction-join-count",
+        "reduction-arithmetic"
       ],
       "rejection_cases": [
         "reject-exists-aggregate-capture"
@@ -2016,7 +2220,9 @@
         "seq-ieee-special",
         "seq-ieee-abs",
         "seq-ieee-slice",
-        "concat-hidden-slice"
+        "concat-hidden-slice",
+        "reduction-arithmetic",
+        "reduction-ask-nested"
       ],
       "rejection_cases": [
         "reject-exists-capture-limit-observed",
@@ -2030,12 +2236,27 @@
       "guest_proof_evidence": "not_asserted"
     },
     {
+      "id": "paths_sequence",
+      "spec": "https://www.w3.org/TR/sparql11-query/#propertypaths",
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "path-sequence",
+        "path-sequence-aggregate-bag",
+        "chain-depth-eight",
+        "chain-reverse-bag",
+        "chain-ask"
+      ],
+      "rejection_cases": [],
+      "guest_proof_evidence": "not_asserted"
+    },
+    {
       "id": "paths_inverse",
       "spec": "https://www.w3.org/TR/sparql11-query/#propertypaths",
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "path-inverse",
-        "struct-relative"
+        "struct-relative",
+        "chain-reverse-bag"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"

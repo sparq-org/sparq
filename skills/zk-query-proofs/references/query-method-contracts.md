@@ -166,7 +166,7 @@ binds ordered template slots by column, public parameter or first occurrence
 of a template blank. The stored query and reconstructed parameters bind
 constant values. With per-table bounds the final projection bucket replaces
 the global row ceiling for this check. Its product with the template length
-must fit 64 pairs, or lowering returns `Error::Capacity("CONSTRUCT row-template pairs")`.
+must fit 128 pairs, or lowering returns `Error::Capacity("CONSTRUCT row-template pairs")`.
 Each valid pair produces a triple. An unbound term, literal subject or non-IRI
 predicate skips that pair. Repeated solutions retain distinct template blanks.
 The proof checks set equality with the strictly ordered three-column result.
@@ -376,12 +376,13 @@ term identity, retaining blank-node scope. Value consumers call
 `term::open_key_checked` with fixed datatype identifiers. Raw lexical backing is
 bounded for objects and scalars; the resource limit remains a host admission
 bound. Shape encoding includes all these capacities.
-The verifier selects `capacity::OpeningProfile::{Solid, LongObjects, Extended}`. Its
+The verifier selects `capacity::OpeningProfile::{Solid, LongObjects, Extended, Wide}`. Its
 `limits()` reports the compiled resource, object, scalar, datatype, language,
 creation and verification-method bounds. `Solid` is the default. Choose
 `LongObjects` for holder Multikey lexical forms with compact resource/metadata
-bounds, or `Extended` for longer identifiers;
-the compiler never resizes a profile from private data. Admission through
+bounds, or `Extended` for longer identifiers. `Wide` admits 256-byte resource,
+object and datatype spellings and 128-byte language tags. The compiler
+never resizes a profile from private data. Admission through
 `Credential::cells_with_profile` and witness rendering refuse excess bytes.
 Use `Plan::with_opening_profile` for portable generation, or
 `Compiler::prepare_with_opening_profile(query, bounds, quad_bounds, profile)`
@@ -790,7 +791,22 @@ GROUP BY, the default planner reserves space for every possible member even
 when the result table is smaller. Plan v10 identifies these scans and checks
 their lengths against the product of the two public credential bounds.
 Before a private sort, filters, projections, aliases and groups keep this
-capacity. A fixed-start path can reach at most two endpoints per quad.
+capacity. This applies to global COUNT and the groups consumed by HAVING.
+An inner join before a private reduction reserves the product of the
+operand bounds. A UNION reserves their sum. Public VALUES contributes
+its row count. An ordered subquery inside ASK keeps its private window
+even when the outer statement has only one Boolean slot.
+The compiler rejects bounds that overflow the row counter
+or cannot be rounded to a table bucket. The indexed join checks the source
+pair count against the counter width, so either input can exceed 32 rows.
+Release checks numeric aggregate spellings against the result cell, including
+SUM and AVG values absent from the original graph.
+A fixed-start path can reach at most two endpoints per quad.
+For unscoped fixed predicate chains with independent endpoints, the
+compiler checks suffix existence backwards before joining three or more
+steps. Each prefix can then extend to a complete route. The forward joins
+preserve multiple routes to the same end. A bare ASK can check existence
+alone. A repeated endpoint variable still requires the full correlation.
 Even with explicit per-table buckets the planner reserves these private
 domains before checking the capture layout. The plan hash binds the final
 capacities. The result bucket still bounds a released slice.

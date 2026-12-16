@@ -233,18 +233,21 @@ fn order_profile_hidden_iri_slice() {
     let b = iri_opening(98);
     let first = table_cell(crate::suite_entry::open_bounded_cell(a, 0));
     let last = table_cell(crate::suite_entry::open_bounded_cell(b, 0));
-    let mut input = empty::<64,2>();
-    let mut permutation = [0;64];
-    let mut reads = [[a];64];
-    let mut out = empty::<64,1>();
-    for i in 0..64 {
-        input = append(input, [id(i+1), if i < 32 { first } else { last }], true);
-        permutation[i] = (i + 32) % 64;
-        if i < 32 { reads[i] = [b]; }
-        if (i > 0) & (i < 63) { out = append(out, [id(permutation[i]+1)], true); }
+    let mut input = empty::<66,2>();
+    let mut permutation = [0;66];
+    let mut reads = [[a];66];
+    for i in 0..66 {
+        input = append(input, [id(i+1), if i < 33 { first } else { last }], true);
+        permutation[i] = (i + 33) % 66;
+        if i < 33 { reads[i] = [b]; }
     }
+    // The high-key run has ids 34..66, the low-key run 1..33.
+    // OFFSET removes id 34 and LIMIT removes id 33.
+    let mut out = empty::<64,1>();
+    for i in 0..32 { out = append(out, [id(35 + i)], true); }
+    for i in 0..32 { out = append(out, [id(1 + i)], true); }
     ordered(input, permutation, reads, [Key { column: 1, absolute: false, descending: true }],
-        [0], [0], false, 1, 62, true, out);
+        [0], [0], false, 1, 64, true, out);
 }
 
 fn private_pair(order: [u32;2], bytes: [u8;2]) {

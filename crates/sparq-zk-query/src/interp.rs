@@ -312,6 +312,11 @@ pub fn evaluate_dataset(
     for (index, node) in plan.nodes.iter().enumerate() {
         let input = |id: NodeId| &tables[id as usize].rows;
         let schema = |id: NodeId| &plan.nodes[id as usize].output.variables;
+        let ceiling = if let Some(scans) = plan.member_scans.get(&index) {
+            plan.bounds.credentials * plan.bounds.quads_per_credential * scans
+        } else {
+            plan.bounds.rows_per_table
+        };
         let mut rows = match &node.operator {
             Operator::Closed(op) => {
                 closed::evaluate(op, node, plan, &tables, &dataset, input_dataset, &params)?
@@ -335,7 +340,7 @@ pub fn evaluate_dataset(
                         if compatible {
                             rows.push(row);
                         }
-                        if rows.len() > plan.bounds.rows_per_table as usize {
+                        if rows.len() > ceiling as usize {
                             return Err(Error::Capacity("join output".into()));
                         }
                     }
@@ -458,11 +463,6 @@ pub fn evaluate_dataset(
                 }
                 result
             }
-        };
-        let ceiling = if let Some(scans) = plan.member_scans.get(&index) {
-            plan.bounds.credentials * plan.bounds.quads_per_credential * scans
-        } else {
-            plan.bounds.rows_per_table
         };
         if rows.len() > ceiling as usize {
             return Err(Error::Capacity("operator output".into()));

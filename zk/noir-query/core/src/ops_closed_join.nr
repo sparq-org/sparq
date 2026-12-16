@@ -6,7 +6,8 @@ use crate::ops_closed_common::compatible;
 pub fn join<let A:u32,let B:u32,let R:u32,let VA:u32,let VB:u32,let V:u32>(
     left:Table<A,VA>,right:Table<B,VB>,ac:[u32;V],bc:[u32;V],
     pairs:[[u32;2];R],out:Table<R,V>) {
-    std::static_assert((A<=32)&(B<=32),"closed join capacity profile");
+    // Every compatible source pair contributes once to the u32 count.
+    std::static_assert((A as u64) * (B as u64) <= 0xffffffff, "closed join pair count");
     check_table(left);check_table(right);check_table(out);
     for v in 0..V {assert((ac[v]<=VA)&(bc[v]<=VB),"join column");}
     let mut count:u32=0;
@@ -60,3 +61,16 @@ fn relation(out:Table<4,3>){join(left(),right(),[0,1,2],[0,2,1],[[0,0],[1,1],[0,
     let a=crate::table::append(crate::table::append(crate::table::empty::<2,1>(),[iri(1)],true),[iri(1)],true);
     join(a,crate::table::append(crate::table::empty::<1,1>(),[iri(1)],true),[0],[0],[[0,0],[1,0]],a);
 }
+
+// A path can have many edges but few matches at the joining endpoint.
+// The last edge in the public domain must still contribute to the join.
+fn path_join_at_last_slot(pair: [u32; 2]) {
+    let mut edges = crate::table::empty::<64,1>();
+    for i in 0..64 { edges = crate::table::append(edges, [iri(i as Field + 1)], true); }
+    let last = Table { len: 1, rows: [[iri(64)]] };
+    join(edges, last, [0], [0], [pair], last);
+}
+#[test]
+fn order_profile_path_join() { path_join_at_last_slot([63, 0]); }
+#[test(should_fail_with = "join pair compatibility")]
+fn order_profile_path_join_reject_wrong_edge() { path_join_at_last_slot([62, 0]); }

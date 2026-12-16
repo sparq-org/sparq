@@ -394,7 +394,13 @@ impl Builder {
                 subject,
                 path,
                 object,
-            } => self.path_pattern(subject, path, object, context.map(|node| (node, graph))),
+            } => self.path_pattern(
+                subject,
+                path,
+                object,
+                context.map(|node| (node, graph)),
+                false,
+            ),
             G::Group { .. } if context.is_some() => Err(Error::Unsupported(
                 "correlated GROUP BY / aggregate substitution".into(),
             )),

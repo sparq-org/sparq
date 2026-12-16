@@ -121,8 +121,9 @@ For `ASK { ?x <urn:p> ?x }` and `ASK { ?x !<urn:q> ?x }`, Noir SCAN matches subj
 object by RDF term identity and keeps the subject's payload in the private trace.
 Default patterns read the credential merge.
 Use `GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer <urn:issuer> }`
-to match the issuer for a credential graph. Released COUNT results resolve to
-RDF integers within the public group input capacity. The Noir compiler accepts
+to match the issuer for a credential graph. Release re-encodes the computed
+integer or decimal spelling for COUNT, SUM and AVG and checks its RDF
+identity. The Noir compiler accepts
 `OPTIONAL { ?s <urn:q> ?y FILTER EXISTS { ?x <urn:allows> ?y } }` and its
 `NOT EXISTS` variant. The condition sees both the left binding of `?x` and
 the candidate `?y`. It can combine these tests with other supported filters.
@@ -130,7 +131,8 @@ Subqueries under GRAPH keep the active graph. REDUCED keeps duplicate
 occurrences through release. An ordered slice or a hidden ORDER BY column
 uses private key openings and a checked permutation before projection,
 DISTINCT and slicing. Complete ties use the projected row in canonical
-term order, then occurrence index for identical projections. GROUP_CONCAT
+identity order (bound flag, encoding, kind and scope), then occurrence
+index for identical projections. GROUP_CONCAT
 sorts private members by the operand’s UTF-8 bytes. Direct inline VALUES
 keep their public source order. Use
 `trace.release(&plan, &vocabulary, &SuiteEncoder)?` to resolve GROUP_CONCAT
@@ -141,9 +143,14 @@ The public `OpeningProfile::Wide` allows 256-byte object spellings and IRIs
 credentials, 256 quads per credential and 64 result rows. A direct scan
 feeding a private sort, GROUP_CONCAT or keyed GROUP BY reserves enough
 slots for all requested quads. This also covers intervening projections,
-filters, aliases and groups. Private slices over a fixed-start path reserve
-both endpoints per quad. Direct path steps and existential scans also use
-the dataset bound. A bare ASK over an acyclic basic graph pattern with
+filters, aliases and groups. A private inner join reserves the product of
+its input bounds. A UNION adds its input bounds, including public VALUES.
+HAVING checks the full group table before filtering. An ordered subquery
+inside ASK retains the window even when the Boolean answer has one slot.
+Private slices over a fixed-start path reserve both endpoints per quad.
+Direct path steps and existential scans also use the dataset bound.
+For longer fixed paths, backwards semijoins discard dead ends before
+forward joins enumerate each complete route with its multiplicity. A bare ASK over an acyclic basic graph pattern with
 query blank nodes uses semijoins to check for a common solution. Smaller
 explicit table buckets preserve the full private scan capacity.
 `BIND(- 1 AS ?n)` binds the integer −1, so EXISTS

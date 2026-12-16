@@ -689,7 +689,7 @@ pub fn with_row_bounds(
     }
     // Reserve complete private inputs before checking capture cardinalities.
     plan.bounds = bounds;
-    plan.size_member_scans();
+    plan.size_member_scans()?;
     fn predicate(p: &Predicate, bound: u32, nodes: &[crate::plan::Node]) -> Result<(), Error> {
         match p {
             Predicate::Exists(rights) => {

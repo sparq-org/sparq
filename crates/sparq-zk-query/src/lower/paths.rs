@@ -8,14 +8,25 @@ use crate::{
 };
 use spargebra::{algebra::PropertyPathExpression as P, term::TermPattern};
 
-// Preserve admission of the paths the parser normally expands into a BGP.
-pub(super) fn is_fixed_bgp(path: &P) -> bool {
+// Expand only a fixed chain. Reversing a sequence also reverses the
+// order of its steps. The admission pass only checks whether this succeeds.
+fn visit_fixed<'a>(path: &'a P, reverse: bool, step: &mut impl FnMut(&'a P, bool)) -> bool {
     match path {
-        P::NamedNode(_) => true,
-        P::Reverse(inner) => is_fixed_bgp(inner),
-        P::Sequence(a, b) => is_fixed_bgp(a) && is_fixed_bgp(b),
+        P::NamedNode(_) => {
+            step(path, reverse);
+            true
+        }
+        P::Reverse(inner) => visit_fixed(inner, !reverse, step),
+        P::Sequence(a, b) => {
+            let (left, right) = if reverse { (b, a) } else { (a, b) };
+            visit_fixed(left, reverse, step) && visit_fixed(right, reverse, step)
+        }
         _ => false,
     }
+}
+
+pub(super) fn is_fixed_bgp(path: &P) -> bool {
+    visit_fixed(path, false, &mut |_, _| {})
 }
 
 fn contains_nullable(path: &P) -> bool {
@@ -61,12 +72,66 @@ impl Builder {
         path: &P,
         object: &TermPattern,
         scope: PathContext,
+        existence_only: bool,
     ) -> Result<NodeId, Error> {
         let start = self.slot(subject)?;
         let end = self.slot(object)?;
+        // Repeated variables close a cycle. A suffix may then depend on
+        // the first endpoint as well as its immediate predecessor.
+        if scope.is_none() && !(start == end && matches!(start, Slot::Variable(_))) {
+            let mut steps = Vec::new();
+            if visit_fixed(path, false, &mut |p, rev| steps.push((p, rev)))
+                && (steps.len() > 2 || (existence_only && steps.len() == 2))
+            {
+                return self.fixed_chain(start, end, &steps, existence_only);
+            }
+        }
         let input = self.path(path, [start, end], scope)?;
         if scope.is_none() && self.plan.form == crate::plan::ResultForm::Ask {
             self.plan.reserve_members(input);
+        }
+        Ok(input)
+    }
+
+    // A backwards semijoin removes dead ends before expanding any
+    // prefix. Each surviving prefix extends to at least one complete
+    // solution, so its bag fits the final path table. Forward joins still
+    // enumerate every compatible pair, including repeated routes.
+    fn fixed_chain(
+        &mut self,
+        start: Slot,
+        end: Slot,
+        steps: &[(&P, bool)],
+        existence_only: bool,
+    ) -> Result<NodeId, Error> {
+        let mut edges = Vec::with_capacity(steps.len());
+        let mut from = start.clone();
+        for (index, &(step, reverse)) in steps.iter().enumerate() {
+            let to = if index + 1 == steps.len() {
+                end.clone()
+            } else {
+                Slot::Variable(self.hidden_path_variable())
+            };
+            let mut ends = [from, to.clone()];
+            if reverse {
+                ends.swap(0, 1);
+            }
+            let edge = self.path(step, ends, None)?;
+            self.plan.reserve_members(edge);
+            edges.push((edge, variables(&[start.clone(), to.clone()])));
+            from = to;
+        }
+        // For SELECT the first forward join checks the first edge.
+        let first = usize::from(!existence_only);
+        for i in (first..edges.len() - 1).rev() {
+            edges[i].0 = self.private_semijoin(edges[i].0, edges[i + 1].0)?;
+        }
+        let mut input = edges[0].0;
+        if !existence_only {
+            for (step, columns) in edges.into_iter().skip(1) {
+                let joined = self.join(input, step)?;
+                input = self.push(Operator::Project(joined), columns)?;
+            }
         }
         Ok(input)
     }

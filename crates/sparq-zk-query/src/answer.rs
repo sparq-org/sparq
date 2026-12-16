@@ -3,10 +3,8 @@
 use crate::{
     credential::SuiteEncoder,
     interp::{self, released_cell, row_key, Cell, EncodeTerm, ResultValue, Row},
-    interp_closed_group::AggregateKind,
     interp_closed_order::OrderKey,
-    plan::{Operator, Plan, Var},
-    plan_closed::ClosedOperator,
+    plan::{Plan, Var},
     statement::number,
     Error,
 };
@@ -140,7 +138,7 @@ impl Answer {
         })
     }
     /// Release a canonical RDF answer using the trusted plan and vocabulary.
-    /// COUNT results resolve within the public input capacity of each group.
+    /// Exact aggregate results are re-encoded from their computed spellings.
     pub fn release(
         value: &ResultValue,
         plan: &Plan,
@@ -173,20 +171,6 @@ impl Answer {
                 None
             }
         }));
-        let counts = plan.nodes().iter().filter_map(|node| match &node.operator {
-            Operator::Closed(ClosedOperator::Group {
-                input, aggregates, ..
-            }) if aggregates
-                .iter()
-                .any(|a| matches!(a.kind, AggregateKind::Count | AggregateKind::CountAll)) =>
-            {
-                Some(plan.nodes()[*input as usize].output.capacity)
-            }
-            _ => None,
-        });
-        if let Some(maximum) = counts.max() {
-            catalog.extend((0..=maximum).map(|n| oxrdf::Literal::from(n).into()));
-        }
         let catalog: Vec<_> = catalog
             .into_iter()
             .map(|term| {
@@ -208,6 +192,22 @@ impl Answer {
                     BlankNode::new(format!("b{label}"))
                         .map_err(|e| Error::Invalid(e.to_string()))?,
                 )));
+            }
+            // COUNT, SUM and AVG can produce terms absent from the source.
+            // Check the exact RDF identity before returning any such spelling.
+            // This also avoids enumerating every possible count of a large join.
+            if cell.kind == 3 {
+                let [text, datatype, _] = cell.opening.parts();
+                use oxrdf::vocab::xsd;
+                let numeric = [xsd::INTEGER, xsd::DECIMAL]
+                    .into_iter()
+                    .find(|dt| dt.as_str() == datatype);
+                if let Some(dt) = numeric {
+                    let term: Term = oxrdf::Literal::new_typed_literal(text, dt).into();
+                    if released_cell(encoder.encode(&term)?) == *cell {
+                        return Ok(Some(term));
+                    }
+                }
             }
             catalog
                 .iter()

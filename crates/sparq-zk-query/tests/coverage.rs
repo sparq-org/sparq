@@ -605,6 +605,26 @@ fn order_lane_term_controls() {
 
 #[test]
 #[ignore = "requires the pinned native query toolchain"]
+fn order_lane_reduction_controls() {
+    let Some(gate) = support::gate("order_lane_reduction_controls", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_corpus_cases(|fixture| fixture["id"].as_str().unwrap().starts_with("reduction-"));
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn order_lane_fixed_chain_controls() {
+    let Some(gate) = support::gate("order_lane_fixed_chain_controls", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_corpus_cases(|fixture| fixture["id"].as_str().unwrap().starts_with("chain-"));
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
 fn order_lane_concat_controls() {
     let Some(gate) = support::gate("order_lane_concat_controls", &["nargo", "bb"]) else {
         return;
@@ -910,8 +930,13 @@ fn host_fixture(
         return (cells, trace);
     }
     let sequence = fixture["expected"]["result"]["Select"]["order"] == "Sequence";
-    let grouped = query.contains("GROUP_CONCAT")
-        || fixture["id"].as_str().unwrap().starts_with("struct-group");
+    use sparq_zk_query::{plan::Operator, plan_closed::ClosedOperator};
+    let grouped = plan.nodes().iter().any(|node| {
+        matches!(
+            node.operator,
+            Operator::Concat { .. } | Operator::Closed(ClosedOperator::Group { .. })
+        )
+    });
     if sequence || grouped {
         // Include computed terms even when a group feeds an ordered subquery.
         let (_, vocabulary) = dataset(&rdf);

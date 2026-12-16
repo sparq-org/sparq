@@ -163,7 +163,7 @@ pub(crate) fn lower_with_table_rows(
     if let Some(rows) = table_rows {
         return crate::plan_closed::with_row_bounds(builder.plan, bounds, rows);
     }
-    builder.plan.size_member_scans();
+    builder.plan.size_member_scans()?;
     builder.plan.read_capacities()?;
     builder.plan.check_graph_capacity()?;
     Ok(builder.plan)
@@ -234,13 +234,27 @@ impl Builder {
         self.push(Operator::Scan(slots), variables)
     }
 
+    // Preserve all occurrences on the left with at least one matching
+    // right row. The right side is a predicate, never a multiplicity.
+    fn private_semijoin(&mut self, input: NodeId, right: NodeId) -> Result<NodeId, Error> {
+        use crate::plan_closed::{ClosedOperator, Predicate};
+        let filter = self.push(
+            Operator::Closed(ClosedOperator::Filter {
+                input,
+                predicate: Predicate::SemiJoin(right),
+                context: None,
+            }),
+            self.schema(input),
+        )?;
+        self.plan.reserve_members(filter);
+        Ok(filter)
+    }
+
     // A bare ASK needs only existence. A leaf can be checked by semijoin
     // when one neighbour contains every variable it shares with the rest.
     // This preserves the correlation of shared blanks without materializing
     // a potentially much larger bag of combinations. Cyclic cores still join.
     fn existential_bgp(&mut self, patterns: &[TriplePattern]) -> Result<NodeId, Error> {
-        use crate::plan_closed::{ClosedOperator, Predicate};
-
         let mut nodes = Vec::new();
         for pattern in patterns {
             let scan = self.triple_scan(pattern)?;
@@ -270,16 +284,7 @@ impl Builder {
             for &v in vars(leaf) {
                 occurrences[v as usize] -= 1;
             }
-            let filter = self.push(
-                Operator::Closed(ClosedOperator::Filter {
-                    input,
-                    predicate: Predicate::SemiJoin(leaf),
-                    context: None,
-                }),
-                self.schema(input),
-            )?;
-            self.plan.reserve_members(filter);
-            nodes[parent] = filter;
+            nodes[parent] = self.private_semijoin(input, leaf)?;
             nodes.remove(i);
         }
         nodes[1..]
@@ -298,7 +303,13 @@ impl Builder {
                 subject,
                 path,
                 object,
-            } => self.path_pattern(subject, path, object, None),
+            } => self.path_pattern(
+                subject,
+                path,
+                object,
+                None,
+                outer && self.plan.form == ResultForm::Ask,
+            ),
             G::Bgp { patterns } => {
                 let mut input = None;
                 for pattern in patterns {

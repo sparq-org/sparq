@@ -599,3 +599,57 @@ fn authenticated_paths_use_the_reserved_issuer_graph_only_in_graph_scope() {
     }
     support::complete(gate);
 }
+
+#[test]
+fn eight_step_path_does_not_cap_dead_ends_at_the_answer_size() {
+    use sparq_zk_query::capacity::OpeningProfile;
+    use std::fmt::Write;
+    let bounds = Bounds {
+        credentials: 4,
+        quads_per_credential: 256,
+        rows_per_table: 64,
+    };
+    let query = "SELECT ?end { <urn:start> <urn:p>/<urn:q>/<urn:r>/<urn:s>/<urn:t>/<urn:u>/<urn:v>/<urn:w> ?end }";
+    let plan = lower(query, bounds)
+        .unwrap()
+        .with_opening_profile(OpeningProfile::Wide);
+    let mut rdf = "<urn:start> <urn:p> <urn:next> .\n".to_string();
+    for n in 0..=bounds.rows_per_table {
+        writeln!(rdf, "<urn:next> <urn:q> <urn:branch{n}> .").unwrap();
+    }
+    rdf.push_str(
+        "<urn:branch0> <urn:r> <urn:3> .\n<urn:3> <urn:s> <urn:4> .\n\
+         <urn:4> <urn:t> <urn:5> .\n<urn:5> <urn:u> <urn:6> .\n\
+         <urn:6> <urn:v> <urn:7> .\n<urn:7> <urn:w> <urn:8> .\n",
+    );
+    let (data, _) = dataset(&rdf);
+    let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
+    assert_engine(query, &rdf, &trace.result);
+    assert_eq!(trace.tables[plan.result_node() as usize].rows.len(), 1);
+    generate_enveloped(&plan).unwrap();
+    prover_toml(&plan, &data, &FixtureEncoder, &trace, [7; 32], [3; 32]).unwrap();
+}
+
+#[test]
+fn fixed_path_existence_keeps_endpoint_correlations() {
+    let rdf = "<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:q> <urn:c> .\n\
+               <urn:c> <urn:r> <urn:d> .\n";
+    let (data, _) = dataset(rdf);
+    for (query, expected) in [
+        ("ASK { <urn:a> <urn:p>/<urn:q>/<urn:r> ?end }", true),
+        ("ASK { ?x <urn:p>/<urn:q>/<urn:r> ?x }", false),
+        (
+            "ASK { <urn:a> <urn:p>/<urn:q>/<urn:r> ?end FILTER(?end = <urn:d>) }",
+            true,
+        ),
+        (
+            "ASK { <urn:a> <urn:p>/<urn:q>/<urn:r> ?end FILTER(?end = <urn:a>) }",
+            false,
+        ),
+    ] {
+        let plan = lower(query, B).unwrap();
+        let result = evaluate(&plan, &data, &FixtureEncoder).unwrap().result;
+        assert_eq!(result, ResultValue::Ask(expected), "{query}");
+        assert_engine(query, rdf, &result);
+    }
+}

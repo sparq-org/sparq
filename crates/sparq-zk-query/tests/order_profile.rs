@@ -245,3 +245,121 @@ fn private_read_metadata_width_is_public_and_part_of_the_plan_hash() {
         Err(sparq_zk_query::Error::Capacity(reason)) if reason == "public lexical operand"
     ));
 }
+
+#[test]
+fn private_reductions_cover_the_rows_discarded_before_release() {
+    use sparq_zk_query::{
+        credential::SuiteEncoder, interp::evaluate, plan_closed::with_row_bounds,
+    };
+    let rdf = "<urn:a> <urn:p> <urn:one> .\n<urn:b> <urn:p> <urn:one> .\n\
+               <urn:c> <urn:p> <urn:two> .\n<urn:d> <urn:p> <urn:three> .\n";
+    let (data, terms) = fixture::dataset(rdf);
+    let bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 4,
+        rows_per_table: 2,
+    };
+    for query in [
+        "SELECT ?v (COUNT(*) AS ?n) { ?s <urn:p> ?v } GROUP BY ?v HAVING(COUNT(*) > 1)",
+        "SELECT (COUNT(*) AS ?n) { ?s <urn:p> ?v }",
+        "SELECT ?s { ?s <urn:p> ?v . ?t <urn:p> ?v } ORDER BY ?s ?t LIMIT 1 OFFSET 2",
+        "SELECT ?s { { ?s <urn:p> ?v } UNION { VALUES ?s { <urn:e> } } } ORDER BY ?s LIMIT 1",
+        "SELECT (GROUP_CONCAT(?v) AS ?x) { { SELECT ?v { ?s <urn:p> ?v } ORDER BY ?v } }",
+    ] {
+        let plan = lower(query, bounds).unwrap();
+        let rows = vec![2; plan.nodes().len()];
+        for p in [plan.clone(), with_row_bounds(plan, bounds, &rows).unwrap()] {
+            let mut trace =
+                evaluate(&p, &data, &SuiteEncoder).unwrap_or_else(|e| panic!("{query}: {e}"));
+            fixture::assert_engine(query, rdf, &trace.result);
+            let answer = trace.release(&p, &terms, &SuiteEncoder).unwrap();
+            assert_eq!(
+                answer.encode_for_plan(&p).unwrap(),
+                trace.witness_result(&p).unwrap()
+            );
+            assert_eq!(p.result_schema().capacity, 2);
+            assert!(trace.tables.iter().any(|t| t.rows.len() > 2));
+        }
+    }
+}
+
+#[test]
+fn grouped_numeric_results_release_without_source_literals() {
+    use sparq_zk_query::{credential::SuiteEncoder, interp::evaluate};
+    let query = "SELECT ?g (SUM(?v) AS ?s) (AVG(?v) AS ?a) {
+        VALUES (?g ?v) { (1 3) (1 4) (2 8) (2 12) }
+    } GROUP BY ?g ORDER BY DESC(?s)";
+    let plan = lower(query, SMALL).unwrap();
+    let mut trace = evaluate(&plan, &[], &SuiteEncoder).unwrap();
+    let answer = trace.release(&plan, &[], &SuiteEncoder).unwrap();
+    fixture::assert_engine_sequence(query, "", &answer);
+    assert_eq!(
+        answer.encode_for_plan(&plan).unwrap(),
+        trace.witness_result(&plan).unwrap()
+    );
+
+    // Keep the result identity and substitute a different group's spelling.
+    let sparq_zk_query::interp::ResultValue::Select { rows, .. } = &mut trace.result else {
+        panic!("expected grouped rows");
+    };
+    rows[0][1].opening = rows[1][1].opening;
+    assert_eq!(
+        trace.release(&plan, &[], &SuiteEncoder),
+        Err(sparq_zk_query::Error::Invalid(
+            "missing RDF result term".into()
+        ))
+    );
+}
+
+#[test]
+fn ordered_subquery_members_are_private_even_with_one_ask_slot() {
+    use sparq_zk_query::{
+        credential::SuiteEncoder, interp::evaluate, plan_closed::with_row_bounds,
+    };
+    for (limit, rows) in [(2, 1), (3, 2)] {
+        let query = format!(
+            "ASK {{ {{ SELECT ?v {{ ?s <urn:p> ?v }} ORDER BY ?v LIMIT {limit} OFFSET 1 }} }}"
+        );
+        let bounds = Bounds {
+            credentials: 1,
+            quads_per_credential: 4,
+            rows_per_table: rows,
+        };
+        let mut plan = lower(&query, bounds).unwrap();
+        if rows == 2 {
+            let buckets = vec![rows; plan.nodes().len()];
+            plan = with_row_bounds(plan, bounds, &buckets).unwrap();
+        }
+        for rdf in [
+            "<urn:a> <urn:p> <urn:b> .\n",
+            "<urn:a> <urn:p> <urn:c> .\n<urn:b> <urn:p> <urn:a> .\n\
+             <urn:c> <urn:p> <urn:b> .\n<urn:d> <urn:p> <urn:d> .\n",
+        ] {
+            let (data, _) = fixture::dataset(rdf);
+            let trace = evaluate(&plan, &data, &SuiteEncoder).unwrap();
+            fixture::assert_engine(&query, rdf, &trace.result);
+        }
+    }
+}
+
+#[test]
+fn unrepresentable_join_bags_are_rejected_from_the_public_request() {
+    let query = "SELECT (COUNT(*) AS ?n) {
+        ?a <urn:p> ?v . ?b <urn:p> ?v . ?c <urn:p> ?v . ?d <urn:p> ?v
+    }";
+    let small = lower(query, SMALL).unwrap();
+    assert_eq!(small.result_schema().capacity, SMALL.rows_per_table);
+    assert!(small
+        .nodes()
+        .iter()
+        .any(|node| node.output.capacity == 8u32.pow(4)));
+    let large = Bounds {
+        credentials: 4,
+        quads_per_credential: 256,
+        rows_per_table: 64,
+    };
+    assert!(matches!(
+        lower(query, large),
+        Err(sparq_zk_query::Error::Capacity(reason)) if reason == "private member rows"
+    ));
+}
