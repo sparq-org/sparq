@@ -3,11 +3,35 @@
 
 import argparse
 import csv
+import hashlib
 import json
 import re
 from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import geometric_mean, median
+
+SP2B = Path(__file__).resolve().parents[2] / "bench/sp2b"
+SEPARATE_LOADERS = {"oxigraph", "fuseki", "qlever"}
+
+
+def set_sp2b_references(queries, corpus_sha256):
+    """Resolve from the input bytes, including for v1 envelopes with scale-only references."""
+    data = json.loads((SP2B / "expected-5m-v1.01.json").read_text())
+    entries = data["queries"] if corpus_sha256 == data["corpus_sha256"] else {}
+    for query in queries:
+        digest = hashlib.sha256(query["text"].encode()).hexdigest()
+        recorded = query.setdefault("sha256", digest)
+        entry = entries.get(query["id"])
+        query["reference"] = entry["reference"] if entry and entry["sha256"] == digest == recorded else None
+
+
+def load_peak(engine, load):
+    """Recheck both components even when an older envelope reports a combined peak."""
+    if engine in SEPARATE_LOADERS:
+        peaks = [load.get("offline_peak_bytes"), load.get("server_peak_bytes")]
+    else:
+        peaks = [load.get("server_peak_bytes", load.get("peak_bytes"))]
+    return max(peaks) if all(type(p) is int and p > 0 for p in peaks) else None
 
 
 def answer(query, trial):
@@ -66,9 +90,12 @@ def compare(query, trials, voters):
     return checks
 
 
-def crosscheck(docs):
+def crosscheck(docs, table_v=None):
+    """Refresh SP²Bench references in memory before scoring the raw trials."""
     first = next(iter(docs.values()))
     for doc in docs.values():
+        if doc["suite"] == "sp2b":
+            set_sp2b_references(doc["queries"], doc["corpus"].get("sha256"))
         for key in (
             "run",
             "engines",
@@ -93,10 +120,57 @@ def crosscheck(docs):
             raw[engine, trial["instance"]].append(trial)
     for query in first["queries"]:
         key = query["id"]
+        if table_v and key in table_v:
+            query = dict(query, reference=table_v[key])
         votes = compare(query, {e: raw[e, key] for e in engines}, voters)
         for e in engines:
             checks[e][key] = votes[e]
     return checks
+
+
+def common_instances(checks):
+    return set.intersection(*({k for k, c in by_id.items() if c["validated"]} for by_id in checks.values()))
+
+
+def sensitivity(docs, checks, queries, common):
+    # Table V covers SELECT only. Keep the same input guards, ASK answers and voting rules.
+    title = "SP²Bench sensitivity to Table V SELECT counts"
+    counts = {
+        k: q["reference"] for k, q in queries.items() if q["kind"] == "SELECT" and q["reference"] is not None
+    }
+    if not counts:
+        return f"{title} is unavailable because no SELECT references matched the inputs."
+    published = {}
+    for line in (SP2B / "expected-rows-ec2.tsv").read_text().splitlines():
+        if line.startswith("5000000\t"):
+            _, key, rows = line.split("\t")
+            if key in counts:
+                published[key] = int(rows)
+    changes = []
+    alternate = crosscheck(docs, published)
+    fields = {
+        "validated": "validated",
+        "reference_match": "reference matches",
+        "disagreement": "disagreements",
+    }
+    for key, ref in counts.items():
+        if ref == published[key]:
+            continue
+        groups = defaultdict(list)
+        for engine, by_id in checks.items():
+            before, after = by_id[key], alternate[engine][key]
+            delta = [
+                f"{label} {after[field] - before[field]:+d}"
+                for field, label in fields.items()
+                if after[field] != before[field]
+            ]
+            if delta:
+                groups[", ".join(delta)].append(engine)
+        details = " / ".join(f"{', '.join(engines)} ({d} per engine)" for d, engines in groups.items())
+        changes.append(f"{key} ({ref} → {published[key]}) — {details or 'no scoring change'}")
+    changed = sorted(common ^ common_instances(alternate))
+    impact = f"changes for {', '.join(changed)}" if changed else "is unchanged"
+    return f"{title} — {' / '.join(changes) or 'no change for matching inputs'}. The common set {impact}."
 
 
 def latency_stats(valid, common, templates):
@@ -146,6 +220,7 @@ def summarize(directory, csv_path):
         raise ValueError(f"no resource paper envelopes in {directory}")
 
     coverage, latencies, loads, issues = [], [], [], []
+    sensitivity_line = None
     fields = [
         "run",
         "suite",
@@ -179,9 +254,9 @@ def summarize(directory, csv_path):
             queries = {q["id"]: q for q in first["queries"]}
             templates = {k: q["template"] for k, q in queries.items()}
             refs = sum(q["reference"] is not None for q in queries.values())
-            common = set.intersection(
-                *({k for k, c in by_id.items() if c["validated"]} for by_id in checks.values())
-            )
+            common = common_instances(checks)
+            if suite == "sp2b":
+                sensitivity_line = sensitivity(docs, checks, queries, common)
             for engine, by_id in checks.items():
                 doc = docs.get(engine, {})
                 valid = {k: c["median_ms"] for k, c in by_id.items() if c["validated"]}
@@ -215,13 +290,13 @@ def summarize(directory, csv_path):
                 stats = latency_stats(valid, common, templates)
                 latencies.append([label, engine, *map(fmt, stats[:4]), *stats[4:]])
                 load = doc.get("load", {})
-                peak = load.get("peak_bytes")
+                peak = load_peak(engine, load)
                 loads.append(
                     [
                         label,
                         engine,
                         fmt(load.get("seconds")),
-                        fmt(peak / 2**20 if peak is not None else None),
+                        fmt(peak / 2**20) if peak is not None else "unavailable",
                         load.get("source", "—"),
                     ]
                 )
@@ -267,6 +342,8 @@ def summarize(directory, csv_path):
         "match or a strict majority of participating engines (at least two). Conflicting hashes "
         "for a reference count require a majority. A dash means unavailable."
     )
+    if sensitivity_line:
+        print(f"\n{sensitivity_line}")
     if issues:
         print()
         print(*issues, sep="\n")
@@ -295,7 +372,8 @@ def summarize(directory, csv_path):
         loads,
     )
     print(
-        "\nPeak is the larger observed loader or server high-water mark through readiness. "
+        "\nPeak is the high-water mark through readiness. Separate loaders require both "
+        "loader and server readings and use the larger of the two. "
         "Container memory includes file cache."
     )
 

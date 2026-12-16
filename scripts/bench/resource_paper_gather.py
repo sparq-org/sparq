@@ -16,9 +16,9 @@ import time
 from contextlib import closing, contextmanager, redirect_stdout
 from pathlib import Path
 
+import resource_paper_summary as summary
 import tomllib
 from resource_paper_http import trials
-from resource_paper_summary import crosscheck, summarize
 
 RECIPES = {
     "sparq": "sparq-server",
@@ -33,6 +33,7 @@ OUT = Path(os.getenv("RESULTS_DIR", "bench/competitor-results/resource-paper"))
 SEED = 1
 LOAD_LIMIT = 720
 MAX_RESTARTS = 3
+PENDING_LOAD = {"seconds": None, "peak_bytes": None, "peak_unavailable": True}
 PROBE = {"text": "SELECT * WHERE { ?s ?p ?o } LIMIT 1", "kind": "SELECT"}
 
 
@@ -69,29 +70,23 @@ def machine():
     }
 
 
-def sp2b_queries(scale):
-    root = Path("bench/sp2b")
-    expected = {}
-    for line in (root / "expected-rows-ec2.tsv").read_text().splitlines():
-        if line.startswith(f"{scale}\t"):
-            _, name, rows = line.split("\t")
-            expected[name] = int(rows)
+def sp2b_queries(corpus_sha256):
     queries = []
-    for path in sorted(root.glob("queries*/*.rq")):
-        text = path.read_text()
+    for path in sorted(summary.SP2B.glob("queries*/*.rq")):
+        # Preserve the exact file bytes, including line endings, in the envelope.
+        text = path.read_bytes().decode()
         ask = bool(re.search(r"(?im)^ASK\b", text))
-        ref = expected.get(path.stem)
         queries.append(
             {
                 "id": path.stem,
                 "template": path.stem,
                 "text": text,
                 "kind": "ASK" if ask else "SELECT",
-                "reference": bool(ref) if ask and ref is not None else ref,
             }
         )
-    if len({q["id"] for q in queries}) != 17 or (scale == 5000000 and len(expected) != 9):
-        raise ValueError("incomplete SP2Bench workload or reference")
+    if len({q["id"] for q in queries}) != 17:
+        raise ValueError("incomplete SP2Bench workload")
+    summary.set_sp2b_references(queries, corpus_sha256)
     return queries
 
 
@@ -149,8 +144,9 @@ def workload(suite, work):
     path = work / ("sp2b.ttl" if sp else "watdiv.nt")
     subprocess.run(["bash", f"bench/{suite}/gen.sh", str(scale), path], check=True, timeout=1800)
     path.chmod(0o644)
+    corpus_sha256 = digest(path)
     if sp:
-        queries = sp2b_queries(scale)
+        queries = sp2b_queries(corpus_sha256)
     else:
         cache = Path(os.getenv("WATDIV_CACHE", "/tmp/watdiv")).resolve()
         queries = watdiv_queries(cache, int(os.getenv("WATDIV_INSTANCES", "3")))
@@ -161,7 +157,7 @@ def workload(suite, work):
     if not count:
         raise ValueError(f"empty corpus {path}")
     corpus = {
-        "sha256": digest(path),
+        "sha256": corpus_sha256,
         "triples": count,
         "format": path.suffix[1:],
         "generator": "sp2b_gen v1.01" if sp else "WatDiv v0.6 -d / -q (seed 1)",
@@ -338,16 +334,24 @@ def vm_hwm(pid):
         return None
 
 
-def loader_peak(pid):
-    # Include grandchildren (timeout -> tdb2.tdbloader -> java).
+def loader_peak(pid, oxigraph_bin=None):
+    """Find Oxigraph's load subcommand or Jena's loader JVM below the recipe and timeout."""
+    proc = Path(f"/proc/{pid}")
+    peaks = []
     try:
-        children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
-        peaks = [loader_peak(child) for child in children]
-        if Path(f"/proc/{pid}/comm").read_text().strip() in ("java", "oxigraph", "sparq-server"):
+        children = (proc / "task" / str(pid) / "children").read_text().split()
+        peaks.extend(loader_peak(child, oxigraph_bin) for child in children)
+        exe = proc / "exe"
+        args = (proc / "cmdline").read_bytes().split(b"\0")[1:]
+        if oxigraph_bin:
+            loading = exe.samefile(oxigraph_bin) and args[:1] == [b"load"]
+        else:
+            loading = exe.readlink().name == "java" and b"tdb2.tdbloader" in args
+        if loading:
             peaks.append(vm_hwm(pid))
-        return max((p for p in peaks if p), default=None)
     except OSError:
-        return None
+        pass  # A wrapper can exit after we have sampled its children.
+    return max((p for p in peaks if p), default=None)
 
 
 def cgroup(pid):
@@ -494,16 +498,17 @@ def wait_ready(proc, ready, env, doc, start, load):
                 server_peak = docker_peak(name) if engine in IMAGES else vm_hwm(name)
                 load.update(
                     seconds=elapsed,
-                    peak_bytes=max(peak or 0, server_peak or 0) or None,
                     offline_peak_bytes=peak,
                     server_peak_bytes=server_peak,
                 )
+                load["peak_bytes"] = summary.load_peak(engine, load)
+                load["peak_unavailable"] = load["peak_bytes"] is None
                 if engine in IMAGES:
                     doc["config"]["observed"] = docker_settings(engine, name, endpoint)
                 return endpoint, server
             last = probe.get("message", "probe did not return a triple")
         elif engine in ("fuseki", "oxigraph"):
-            peak = max(peak or 0, loader_peak(proc.pid) or 0) or None
+            peak = max(peak or 0, loader_peak(proc.pid, env.get("OXIGRAPH_BIN")) or 0) or None
         elif engine == "qlever":
             peak = max(peak or 0, docker_peak(env["QLEVER_INDEX_NAME"]) or 0) or None
         time.sleep(0.1)
@@ -586,7 +591,7 @@ def run_engine(doc, path, env, dest):
         ready.unlink(missing_ok=True)
         load = doc["load"]
         if attempt:
-            load = {"before_instance": queries[pos]["id"], "seconds": None}
+            load = {**PENDING_LOAD, "before_instance": queries[pos]["id"]}
             doc["restart_loads"].append(load)
         step(f"{label} loading" + (f" (restart {attempt}/{MAX_RESTARTS})" if attempt else ""))
         save(doc, dest)
@@ -641,8 +646,7 @@ def main():
                 dest = OUT / f"{suite}-{engine}.json"
                 config, env = configuration(engine, workload_info["deadline_s"])
                 load = {
-                    "seconds": None,
-                    "peak_bytes": None,
+                    **PENDING_LOAD,
                     "probe": PROBE["text"],
                     "source": "cgroup v2 memory.peak" if engine in IMAGES else "VmHWM",
                 }
@@ -677,11 +681,11 @@ def main():
                 save(doc, dest)
                 step(f"{dest} {doc['status']} {doc.get('message', '')}")
 
-            for engine, checks in crosscheck(docs).items():
+            for engine, checks in summary.crosscheck(docs).items():
                 docs[engine]["checks"] = checks
                 save(docs[engine], OUT / f"{suite}-{engine}.json")
     with (OUT / "summary.md").open("w") as report, redirect_stdout(report):
-        summarize(OUT, OUT / "trials.csv")
+        summary.summarize(OUT, OUT / "trials.csv")
     step(f"wrote {OUT}/summary.md and trials.csv")
 
 

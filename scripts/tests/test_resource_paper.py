@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -17,7 +18,7 @@ from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 BENCH = ROOT / "scripts/bench"
@@ -25,6 +26,8 @@ sys.path.insert(0, str(BENCH))
 import resource_paper_gather as gather
 import resource_paper_http as client
 import resource_paper_summary as summary
+
+SP2B_SHA256 = "a434c1e2eab38854d5190124c05eb4e9d42f0983fe354c82552948a4844a1afa"
 
 
 def select(rows):
@@ -133,6 +136,56 @@ class ResultTest(unittest.TestCase):
 
 
 class MemoryTest(unittest.TestCase):
+    def test_loader_identity_below_timeout(self):
+        # A renamed executable with the recipe's argv. Keep it alive on stdin after the marker.
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "resource-paper-oxigraph-v0.5.9"
+            shutil.copy("/bin/cat", exe)
+            for mode in ("load", "serve-read-only"):
+                (Path(tmp) / mode).write_text("ready\n")
+                with subprocess.Popen(
+                    ["timeout", "5", exe, mode, "-"], cwd=tmp, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+                ) as proc:
+                    self.assertEqual(proc.stdout.readline(), b"ready\n")
+                    self.assertIsNone(gather.loader_peak(proc.pid, "/bin/cat"))
+                    peak = gather.loader_peak(proc.pid, exe)
+                    if mode == "load":
+                        self.assertGreater(peak, 0)
+                    else:
+                        self.assertIsNone(peak)
+
+    def test_separate_loaders_require_both_peaks(self):
+        for engine in ("oxigraph", "fuseki", "qlever"):
+            for offline, server, expected in [(None, 1, None), (1, None, None), (2, 1, 2), (1, 2, 2)]:
+                ready = Mock()
+                ready.exists.side_effect = [False, True]
+                ready.read_text.return_value = "http://localhost\n123\n"
+                doc = {"engine": engine, "deadline_s": 1, "config": {"params": {}}}
+                env = {"QLEVER_INDEX_NAME": "index"}
+                if engine == "oxigraph":
+                    env["OXIGRAPH_BIN"] = "/tmp/renamed"
+                load = {}
+                with (
+                    patch.object(gather, "Server"),
+                    patch.object(gather, "trials", return_value=[{"status": "ok", "rows": 1}]),
+                    patch.object(gather, "loader_peak", return_value=offline) as loader,
+                    patch.object(gather, "vm_hwm", return_value=server),
+                    patch.object(gather, "docker_peak", side_effect=[offline, server]),
+                    patch.object(gather, "docker_settings"),
+                    patch.object(time, "sleep"),
+                ):
+                    gather.wait_ready(
+                        Mock(pid=123, poll=lambda: None), ready, env, doc, time.monotonic(), load
+                    )
+                if engine == "oxigraph":
+                    loader.assert_called_once_with(123, env["OXIGRAPH_BIN"])
+                self.assertEqual(load["offline_peak_bytes"], offline)
+                self.assertEqual(load["server_peak_bytes"], server)
+                self.assertEqual(load["peak_bytes"], expected)
+                self.assertIs(load["peak_unavailable"], expected is None)
+                self.assertIsNotNone(load["seconds"])
+        self.assertEqual(summary.load_peak("virtuoso", {"server_peak_bytes": 1}), 1)
+
     def test_memory_max(self):
         with patch.dict(os.environ, {}, clear=True):
             with patch.object(Path, "read_text", return_value="MemTotal:       12345 kB\n"):
@@ -316,7 +369,8 @@ HTTPServer(("127.0.0.1", int(sys.argv[2].split(":")[1])), Handler).serve_forever
             self.assertEqual(
                 crashes, [("timed", 1, False), ("die1", 0, True), ("die2", 0, False), ("die3", 0, False)]
             )
-            self.assertTrue(doc["checks"]["next"]["validated"])
+            # The synthetic SP²Bench corpus has no reference and only one surviving voter.
+            self.assertTrue(doc["checks"]["next"]["unverified"])
             self.assertEqual(doc["load"]["peak_bytes"], 1)
             loads = doc["restart_loads"]
             self.assertEqual([r["before_instance"] for r in loads], ["next", "die2", "die3"])
@@ -331,7 +385,7 @@ HTTPServer(("127.0.0.1", int(sys.argv[2].split(":")[1])), Handler).serve_forever
             self.assertTrue(following["checks"]["next"]["validated"])
             report = (root / "summary.md").read_text()
             self.assertIn("| Errors | Timeouts | Crashed | OOM | Skipped after crashes |", report)
-            self.assertIn("| sp2b (1) | sparq | error | 1/7 | 1/7 | 0 | 0 | 0 | 4 | 1 | 2 | 0 |", report)
+            self.assertIn("| sp2b (1) | sparq | error | 0/7 | — | 0 | 0 | 0 | 4 | 1 | 2 | 1 |", report)
             with (root / "trials.csv").open() as f:
                 flagged = [t["instance"] for t in csv.DictReader(f) if t["oom"] == "True"]
             self.assertEqual(flagged, ["die1"])
@@ -354,18 +408,83 @@ def votes(letter="a"):
 
 class ReportTest(unittest.TestCase):
     def test_reference_and_ask(self):
-        queries = gather.sp2b_queries(5000000)
+        queries = gather.sp2b_queries(SP2B_SHA256)
         refs = {q["id"]: q["reference"] for q in queries if q["reference"] is not None}
         self.assertEqual(len(queries), 17)
         self.assertEqual(len(refs), 9)
-        self.assertEqual(refs["q08"], 493)
-        self.assertEqual(refs["q03c"], 0)
+        self.assertEqual(
+            {k: v for k, v in refs.items() if type(v) is int},
+            {"q01": 1, "q03c": 0, "q08": 656, "q09": 4, "q10": 656, "q11": 10},
+        )
+        for q in queries:
+            (path,) = summary.SP2B.glob(f"queries*/{q['id']}.rq")
+            self.assertEqual(q["sha256"], gather.digest(path))
         self.assertIs(refs["q12a"], True)
         self.assertIs(refs["q12b"], True)
         self.assertIs(refs["q12c"], False)
         q = {"kind": "ASK", "reference": False}
         results = summary.compare(q, {"A": [dict(t, boolean=False) for t in votes()]}, 1)
         self.assertTrue(results["A"]["validated"])
+
+    def test_unmatched_hashes_fall_back_to_majority_per_query(self):
+        self.assertTrue(all(q["reference"] is None for q in gather.sp2b_queries("0" * 64)))
+        queries = gather.sp2b_queries(SP2B_SHA256)
+        by_id = {q["id"]: q for q in queries}
+        by_id["q08"]["text"] += "\n"
+        # A changed file can also have a consistent recorded hash of its own.
+        by_id["q09"]["text"] += "\n"
+        by_id["q09"]["sha256"] = hashlib.sha256(by_id["q09"]["text"].encode()).hexdigest()
+        by_id["q10"]["sha256"] = "0" * 64
+        summary.set_sp2b_references(queries, SP2B_SHA256)
+        self.assertIsNone(by_id["q08"]["reference"])
+        self.assertIsNone(by_id["q09"]["reference"])
+        self.assertIsNone(by_id["q10"]["reference"])
+        self.assertIs(by_id["q12c"]["reference"], False)
+        checks = summary.compare(by_id["q08"], {"A": votes(), "B": votes(), "C": votes("b")}, 3)
+        self.assertTrue(checks["A"]["validated"])
+        self.assertFalse(checks["A"]["reference_match"])
+        self.assertTrue(checks["C"]["disagreement"])
+
+    def test_legacy_summary_rechecks_references_and_incomplete_peak(self):
+        q = next(q for q in gather.sp2b_queries(SP2B_SHA256) if q["id"] == "q08")
+        del q["sha256"]
+        q["reference"] = 493
+        doc = {
+            "schema": "resource-paper-v1",
+            "suite": "sp2b",
+            "scale": 5000000,
+            "engine": "oxigraph",
+            "engines": ["oxigraph"],
+            "status": "ok",
+            "git_commit": "test",
+            "run": "g",
+            "machine": {"host_label": "local"},
+            "deadline_s": 1,
+            "corpus": {"sha256": SP2B_SHA256},
+            "queries": [q],
+            "trials": [dict(t, instance="q08", rows=656) for t in votes()],
+            "load": {"peak_bytes": 1, "server_peak_bytes": 1, "offline_peak_bytes": None},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rows, delta in [
+                (656, "validated -1, reference matches -1, disagreements +1"),
+                (493, "validated +1, reference matches +1, disagreements -1"),
+            ]:
+                for trial in doc["trials"]:
+                    trial["rows"] = rows
+                (root / "old.json").write_text(json.dumps(doc))
+                with redirect_stdout(io.StringIO()) as report:
+                    summary.summarize(root, root / "trials.csv")
+                self.assertIn("Table V", report.getvalue())
+                self.assertIn("q08 (656 → 493)", report.getvalue())
+                self.assertIn(delta, report.getvalue())
+                self.assertIn("common set changes for q08", report.getvalue())
+                self.assertIn("| oxigraph | — | unavailable |", report.getvalue())
+                with (root / "trials.csv").open() as f:
+                    trial = next(csv.DictReader(f))
+                self.assertEqual(trial["reference"], "656")
+                self.assertEqual(trial["validated"], str(rows == 656))
 
     def test_majority_and_hash_disputes(self):
         q = {"kind": "SELECT", "reference": 0}
