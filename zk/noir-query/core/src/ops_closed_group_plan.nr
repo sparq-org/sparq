@@ -16,7 +16,24 @@ fn normalize(mut c: TermCell) -> TermCell {
 pub fn group<let A:u32,let R:u32,let V:u32,let G:u32,let M:u32,let W:u32>(
     input:Table<A,V>,out:Table<R,W>,columns:[u32;G],specs:[Aggregate;M],
 ) {
+    expressions(input, out, columns, specs, [false; M]);
+}
+
+pub fn expressions<let A:u32,let R:u32,let V:u32,let G:u32,let M:u32,let W:u32>(
+    input: Table<A,V>, out: Table<R,W>, columns: [u32;G], specs: [Aggregate;M],
+    computed: [bool; M],
+) {
     check_table(input);check_table(out);
+    // The public plan tells us which columns were produced by an expression.
+    // Its failure bit is the absence of the checked result on a real row.
+    let mut errors = [[false; M]; A];
+    for m in 0..M {
+        for v in 0..V {
+            if computed[m] & (specs[m].column == v) {
+                for i in 0..A { errors[i][m] = (i < input.len) & !input.rows[i][v].bound; }
+            }
+        }
+    }
     let mut normalized=input;let mut expected=out;
     for i in 0..A {for v in 0..V {normalized.rows[i][v]=normalize(input.rows[i][v]);}}
     for i in 0..R {for v in 0..W {expected.rows[i][v]=normalize(out.rows[i][v]);}}
@@ -25,8 +42,8 @@ pub fn group<let A:u32,let R:u32,let V:u32,let G:u32,let M:u32,let W:u32>(
     if (G == 0) & (R > 0) {
         assert(out.len <= 1, "operator length");
         let singleton=Table {rows:[expected.rows[0]],len:expected.len};
-        crate::ops_closed_group::group(normalized,singleton,columns,specs,[[false;M];A],types,having,encode);
+        crate::ops_closed_group::group(normalized,singleton,columns,specs,errors,types,having,encode);
     } else {
-        crate::ops_closed_group::group(normalized,expected,columns,specs,[[false;M];A],types,having,encode);
+        crate::ops_closed_group::group(normalized,expected,columns,specs,errors,types,having,encode);
     }
 }

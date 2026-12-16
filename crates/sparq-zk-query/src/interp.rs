@@ -36,6 +36,16 @@ thread_local! {
 }
 
 impl Cell {
+    // Resources and language-tagged strings compare by RDF identity even
+    // when the other operand has a different supported literal family.
+    pub(crate) fn identity_only(self) -> bool {
+        matches!(self.kind, 1 | 2) || self.dt == *LANGUAGE_STRING_DATATYPE
+    }
+
+    fn temporal(self) -> bool {
+        matches!(self.key_class, 3 | 4 | 8)
+    }
+
     pub fn same_term(self, other: Self) -> bool {
         #[cfg(test)]
         SAME_TERM_CHECKS.set(SAME_TERM_CHECKS.get() + 1);
@@ -469,8 +479,9 @@ impl Value {
         match self {
             Self::Term(c) => Ok(c),
             Self::Boolean(_, true) => Ok(Cell::default()),
-            Self::Boolean(value, false) => crate::credential::SuiteEncoder
-                .encode(&oxrdf::Literal::from(value).into()),
+            Self::Boolean(value, false) => {
+                crate::credential::SuiteEncoder.encode(&oxrdf::Literal::from(value).into())
+            }
         }
     }
 
@@ -628,11 +639,7 @@ fn compare<const RELEASED: bool>(op: Compare, a: Value, b: Value) -> Result<Valu
         {
             return Err(Error::Unsupported("language-tagged string ordering".into()));
         }
-        if matches!(a.key_class, 3 | 4 | 8)
-            && matches!(b.key_class, 3 | 4 | 8)
-            && a.dt == b.dt
-            && a.key_class != b.key_class
-        {
+        if a.temporal() && b.temporal() && a.dt == b.dt && a.key_class != b.key_class {
             return Err(Error::Unsupported("mixed timezone comparison".into()));
         }
         if op == Compare::Equal && (string_cell(a) || string_cell(b)) {
@@ -664,13 +671,17 @@ fn compare<const RELEASED: bool>(op: Compare, a: Value, b: Value) -> Result<Valu
     Ok(Value::Boolean(false, true))
 }
 
-// Value-comparable operands take precedence. For the remaining families,
-// distinct literals raise an error for ill-typed or unsupported values.
-// The equality view above classifies language strings by datatype.
+// A failed value comparison must stay an error under negation and IN.
+// The equality view normalizes both short and long string classes.
 fn identity_equality(a: Cell, b: Cell) -> Value {
     let same = a.same_term(b);
-    let unknown = a.kind == 3 && b.kind == 3 && (a.key_class == 0 || b.key_class == 0);
-    Value::Boolean(same, !same && unknown)
+    let unknown = a.key_class == 0 || b.key_class == 0;
+    let incompatible = a.key_class != b.key_class
+        && !(a.temporal() && b.temporal())
+        && !a.identity_only()
+        && !b.identity_only();
+    let literals = a.kind == 3 && b.kind == 3;
+    Value::Boolean(same, !same && literals && (unknown || incompatible))
 }
 
 fn eval<const RELEASED: bool>(
@@ -705,13 +716,19 @@ fn eval<const RELEASED: bool>(
                     TermOp::Blank => Value::Boolean(c.kind == 2, !c.bound),
                     TermOp::Literal => Value::Boolean(c.kind == 3, !c.bound),
                     TermOp::Numeric => Value::Boolean(
-                        c.kind == 3 && c.key_class != 0 && (INTEGER_DATATYPES.contains(&c.dt)
-                            || c.dt == *DECIMAL_DATATYPE || FLOAT_BOOLEAN_DATATYPES[..2].contains(&c.dt)),
+                        c.kind == 3
+                            && c.key_class != 0
+                            && (INTEGER_DATATYPES.contains(&c.dt)
+                                || c.dt == *DECIMAL_DATATYPE
+                                || FLOAT_BOOLEAN_DATATYPES[..2].contains(&c.dt)),
                         !c.bound,
                     ),
                     TermOp::SameTerm | TermOp::Matches => {
                         let d = b()?;
-                        Value::Boolean(c.same_term(d), *op == TermOp::SameTerm && !(c.bound && d.bound))
+                        Value::Boolean(
+                            c.same_term(d),
+                            *op == TermOp::SameTerm && !(c.bound && d.bound),
+                        )
                     }
                     TermOp::Coalesce => Value::Term(if c.bound { c } else { b()? }),
                     TermOp::If => unreachable!(),

@@ -441,7 +441,7 @@ fn expression_cannot_reference_a_future_step() {
 #[test(should_fail_with = "expression opcode")]
 fn expression_refuses_unknown_instructions() {
     let _result=crate::ops_core_expr::evaluate(Table {rows:[[unbound()]],len:1},[unbound()],
-        [expr_step(7,0,0,0,0),expr_step(9,0,0,0,0)]);
+        [expr_step(7,0,0,0,0),expr_step(18,0,0,0,0)]);
 }
 
 #[test(should_fail_with = "operator length")]
@@ -653,25 +653,16 @@ fn expression_plain_and_language_string_equality_uses_its_type_class() {
     }
 }
 #[test]
-fn expression_string_numeric_equality_is_false() {
-    for plain in [plain_string_cell(6),plain_string_cell(7)] {
-        for pair in [[plain,expression_cell(1,1,12)],[expression_cell(1,1,12),plain]] {
-            let result=mixed_string_equality(pair[0],pair[1]);
-            assert(!result.value & !result.is_error);
+fn expression_string_equality_rejects_incompatible_typed_literals() {
+    for plain in [plain_string_cell(6), plain_string_cell(7)] {
+        for class in [1, 3, 4, 5, 8] {
+            let other = expression_cell(class, 1, 12);
+            for pair in [[plain, other], [other, plain]] {
+                let result = mixed_string_equality(pair[0], pair[1]);
+                assert(!result.value & result.is_error);
+            }
         }
     }
-}
-#[test]
-fn expression_string_date_equality_is_false() {
-    for plain in [plain_string_cell(6),plain_string_cell(7)] {
-        let result=mixed_string_equality(plain,expression_cell(8,1,12));
-        assert(!result.value & !result.is_error);
-    }
-}
-#[test]
-fn expression_string_boolean_equality_is_false() {
-    let result=mixed_string_equality(plain_string_cell(7),expression_cell(5,1,12));
-    assert(!result.value & !result.is_error);
 }
 #[test]
 fn expression_string_iri_equality_is_false_without_error() {
@@ -701,7 +692,7 @@ fn expression_active_rows_keep_their_value_capacity() {
 #[test(should_fail_with="expression opcode")]
 fn expression_empty_input_still_checks_its_instruction_structure() {
     let _result=crate::ops_core_expr::evaluate(empty::<2,1>(),[unbound()],
-        [expr_step(7,0,0,0,0),expr_step(9,0,0,0,0)]);
+        [expr_step(7,0,0,0,0),expr_step(18,0,0,0,0)]);
 }
 
 
@@ -1058,7 +1049,7 @@ fn rows_plain_string_identity_ignores_unused_key_classes() {
             crate::ops_core_expr::Step{op:6,a:0,b:1,parameter:0,comparison:0},
             crate::ops_core_expr::Step{op:5,a:2,b:2,parameter:0,comparison:0}]);
         assert(not_in[0].value&!not_in[0].is_error);
-        let mixed=mixed_string_equality(a,expression_cell(1,1,12));assert(!mixed.value&!mixed.is_error);
+        let mixed=mixed_string_equality(a,expression_cell(1,1,12));assert(!mixed.value&mixed.is_error);
     }
 }
 
@@ -1077,7 +1068,7 @@ fn rows_plain_string_numeric_class_is_not_a_numeric_value() {
     let number=expression_cell(1,1,12);let mut string=number;
     string.dt=crate::suite_constants::DT_STRING;string.enc=11;
     let result=mixed_string_equality(string,number);
-    assert(!result.value&!result.is_error);
+    assert(!result.value & result.is_error);
 }
 #[test]
 fn rows_plain_string_range_class_still_compares_identity() {

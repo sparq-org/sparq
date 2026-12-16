@@ -92,7 +92,8 @@ Pass credentials in presentation order. In either signature mode, repeating
 the same issuer IRI and canonical quads causes `CREDENTIAL_NOT_ADMITTED_ERROR`,
 even if the issuer changes the tree salt or signing key.
 In FILTER, membership and released bindings, a language-tagged literal compares
-unequal to a plain string or a well-typed number. For two distinct literal terms,
+unequal to a plain string or a well-typed number. A plain string compared with
+a number, boolean or date raises an expression error. For two distinct literal terms,
 an ill-typed literal or an unsupported datatype causes an expression error.
 Default graph patterns read the merged credential claims. In issuer-scoped
 queries, join the credential graph label to an assertion in the reserved graph.
@@ -183,6 +184,11 @@ salt as `backend: { type: 'native', presentationSaltHex }` (or the corresponding
 WebAssembly option). The salt is a full hexadecimal byte string, goes only into
 private witness inputs, and is checked against the stored commitment in Rust.
 Omitting this prover option draws a fresh random presentation salt.
+
+The request field `openingProfile` defaults to `solid`. The Rust generator also
+accepts `long-objects`, `extended` and `wide`. The last profile allows 256-byte
+IRIs and objects. Changing the profile changes the plan hash. Availability in
+Node depends on the selected catalogue entry.
 
 The consumer catalogue examples in
 [`consumer-cases.mjs`](../../js/zk-query/scripts/consumer-cases.mjs) include the

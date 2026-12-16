@@ -359,10 +359,16 @@ fn subqueries_project_scope_distinct_and_canonical_slice() {
     .unwrap_err()
     .to_string()
     .contains("ORDER BY"));
-    assert!(lower("SELECT ?x WHERE {BIND(ABS(1) AS ?x)}", B)
-        .unwrap_err()
-        .to_string()
-        .contains("ABS"));
+}
+
+#[test]
+fn scalar_bind_preserves_mapping_on_type_error() {
+    for operand in ["1", "-1", r#""bad""#] {
+        let query = format!("SELECT ?x WHERE {{BIND(ABS({operand}) AS ?x)}}");
+        let plan = lower(&query, B).unwrap();
+        let trace = evaluate(&plan, &[], &FixtureEncoder).unwrap();
+        fixtures::assert_engine(&query, "", &trace.result);
+    }
 }
 
 #[test]

@@ -320,11 +320,11 @@ fn language_filters_agree_with_engine() {
 
 #[test]
 fn mixed_string_equality_checks_method_and_engine_results() {
-    for (query, expected, engine_expected) in fixture_support::mixed_string_queries() {
+    for (query, expected) in fixture_support::mixed_string_queries() {
         let plan = lower(&query, BOUNDS).unwrap();
         let result = evaluate(&plan, &[], &FixtureEncoder).unwrap().result;
         assert_eq!(result, ResultValue::Ask(expected), "{query}");
-        fixture_support::assert_engine(&query, "", &ResultValue::Ask(engine_expected));
+        fixture_support::assert_engine(&query, "", &result);
     }
 }
 
@@ -348,12 +348,14 @@ fn malformed_numeric_and_boolean_ebv_is_false_without_a_sparql_error() {
 }
 
 #[test]
-fn zero_bytes_in_strings_preserve_ebv_and_identity_without_implying_lexical_order() {
+fn zero_bytes_in_public_strings_preserve_ebv_identity_and_order() {
     for (query, expected) in [
         (r#"ASK { FILTER("\u0000") }"#, true),
         (r#"ASK { FILTER(!"\u0000") }"#, false),
         (r#"ASK { FILTER("" = "\u0000") }"#, false),
         (r#"ASK { FILTER("a" = "a\u0000") }"#, false),
+        (r#"ASK { FILTER("a" < "a\u0000") }"#, true),
+        (r#"ASK { FILTER("a\u0000" < "a") }"#, false),
     ] {
         let expected = ResultValue::Ask(expected);
         fixture_support::assert_engine(query, "", &expected);
@@ -364,12 +366,6 @@ fn zero_bytes_in_strings_preserve_ebv_and_identity_without_implying_lexical_orde
             expected
         );
     }
-    let query = r#"ASK { FILTER("a" < "a\u0000") }"#;
-    fixture_support::assert_engine(query, "", &ResultValue::Ask(true));
-    assert_eq!(
-        evaluate(&lower(query, BOUNDS).unwrap(), &[], &FixtureEncoder).unwrap_err(),
-        sparq_zk_query::Error::Unsupported("string comparison capacity".into())
-    );
 }
 
 #[test]

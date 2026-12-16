@@ -75,9 +75,11 @@ pub(crate) fn prepare(input: &str, on_capacity: impl FnOnce(&str)) -> Result<Val
         input.holder_secret_key_hex.as_deref(),
         &input.status_lists,
     )?;
-    let mut trace = interp::evaluate_for_holder(&plan, &dataset, &SuiteEncoder, on_capacity)
+    let mut trace =
+        interp::evaluate_for_holder(&plan, &dataset, &SuiteEncoder, on_capacity).map_err(err)?;
+    let result = trace
+        .release(&plan, &vocabulary, &SuiteEncoder)
         .map_err(err)?;
-    let result = trace.release(&plan, &vocabulary, &SuiteEncoder).map_err(err)?;
     let salt = if let Some(salt) = input.presentation_salt_hex {
         crate::codec::word(&salt)?
     } else {

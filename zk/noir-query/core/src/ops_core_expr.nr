@@ -38,6 +38,9 @@ fn numeric_or_boolean(dt:Field) -> bool {
         | (dt == DT_NONNEGATIVEINTEGER) | (dt == DT_UNSIGNEDLONG) | (dt == DT_UNSIGNEDINT)
         | (dt == DT_UNSIGNEDSHORT) | (dt == DT_UNSIGNEDBYTE) | (dt == DT_POSITIVEINTEGER)
 }
+pub(crate) fn numeric_class(c: TermCell) -> bool {
+    (c.kind == 3) & numeric_or_boolean(c.dt) & (c.dt != DT_BOOLEAN) & (c.key_class != 0)
+}
 fn is_string(cell:TermCell) -> bool {
     cell.bound & (cell.kind == 3) & ((cell.key_class == 6) | (cell.key_class == 7))
 }
@@ -146,11 +149,22 @@ fn equality_view(mut cell:TermCell) -> TermCell {
     cell
 }
 
+// Both possible literal encodings are public. Derive them with the suite
+// encoder once, then constrain the per-row choice and error padding.
+fn boolean_cell(value: bool) -> TermCell {
+    let (cell, _) = crate::expr_to_term::boolean::<crate::ops_closed_extend::SuiteEncoder>(
+        truth(value, false),
+    );
+    crate::ops_closed_extend::table_cell(cell.value)
+}
+
 fn as_cell(v: Value) -> TermCell {
     if v.is_boolean {
-        let (cell, _) = crate::expr_to_term::boolean::<crate::ops_closed_extend::SuiteEncoder>(v.boolean);
-        assert(!cell.capacity, "computed Boolean capacity");
-        crate::ops_closed_extend::table_cell(cell.value)
+        let (value, err) = v.boolean;
+        assert(!value.capacity, "computed Boolean capacity");
+        let yes = comptime { boolean_cell(true) };
+        let no = comptime { boolean_cell(false) };
+        if err { unbound() } else if value.value { yes } else { no }
     } else { v.term }
 }
 
@@ -175,8 +189,7 @@ fn call(op: u8, a: Value, b: Value, other: Value) -> Value {
         } else if op <= 12 {
             boolean(truth(c.kind == op - 9, !c.bound))
         } else if op == 13 {
-            boolean(truth((c.kind == 3) & numeric_or_boolean(c.dt) & (c.dt != DT_BOOLEAN)
-                & (c.key_class != 0), !c.bound))
+            boolean(truth(numeric_class(c), !c.bound))
         } else if op == 14 {
             let d = as_cell(b);
             boolean(expr_compare::same_term(
@@ -304,6 +317,47 @@ pub fn evaluate_indexed<let R:u32, let V:u32, let P:u32, let I:u32, let E:u32>(
     results
 }
 
+/// Scalar plans over ground values retain canonical order when keys are
+/// stripped. Constrain the premise at the release boundary as well.
+pub fn select_ground<let R: u32, let V: u32>(input: Table<R, V>, result: Table<R, V>) {
+    crate::table::check_table(input);
+    let mut released = input;
+    for r in 0..R {
+        for v in 0..V {
+            assert(input.rows[r][v].kind != 2, "blank in ground result");
+            released.rows[r][v].key_class = 0;
+            released.rows[r][v].key = 0;
+        }
+    }
+    crate::table::assert_ordered(released, result);
+}
+
+pub fn constant<let R: u32, let V: u32>(input: Table<R, V>, value: TermCell) -> [TermCell; R] {
+    let mut cells = [unbound(); R];
+    for r in 0..R {
+        if r < input.len { cells[r] = value; }
+    }
+    cells
+}
+
+/// Ordered IF chain. Use full identity including unboundness. The first
+/// matching key wins even when its associated expression is an error.
+pub fn lookup<let R: u32, let V: u32, let N: u32>(
+    input: Table<R, V>, column: u32, pairs: [[TermCell; 2]; N], fallback: TermCell,
+) -> [TermCell; R] {
+    assert(column < V, "scalar lookup column");
+    let mut cells = constant(input, fallback);
+    for r in 0..R {
+        let mut found = false;
+        for pair in pairs {
+            let hit = crate::table::same_term(input.rows[r][column], pair[0]);
+            if (r < input.len) & hit & !found { cells[r] = pair[1]; }
+            found = found | hit;
+        }
+    }
+    cells
+}
+
 pub fn terms<let R:u32, let V:u32, let P:u32, let I:u32, let E:u32>(
     input:Table<R,V>, parameters:[TermCell;P], indices:[u32;I], steps:[Step;E],
 ) -> [TermCell;R] {
@@ -362,4 +416,22 @@ fn evaluate_rows<let R:u32, let V:u32, let P:u32, let I:u32, let E:u32>(
         }
     }
     results
+}
+
+#[test]
+fn scalar_boolean_terms_at_row_capacity() {
+    let mut input = crate::table::empty::<64, 1>();
+    input.len = 64;
+    input.rows[63][0] = boolean_cell(false);
+    let steps = [
+        Step { op: 0, a: 0, b: 0, parameter: 0, comparison: 0 },
+        Step { op: 9, a: 0, b: 0, parameter: 0, comparison: 0 },
+    ];
+    let cells = terms(input, [unbound()], [0], steps);
+    let yes = boolean_cell(true);
+    let no = boolean_cell(false);
+    for i in 0..64 {
+        assert(crate::table::equal_cell(cells[i], if i == 63 { yes } else { no }));
+    }
+    assert(crate::table::equal_cell(as_cell(error()), unbound()));
 }

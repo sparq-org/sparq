@@ -579,16 +579,14 @@ fn literal_dispatch_matches_recommendation() {
     let mut tagged_other_lang = tagged;
     tagged_other_lang.term.enc = 14;
     tagged_other_lang.string.lang = 2;
-    // Unequal supported literals have a defined negation.
+    // A language-tagged string is distinct from a plain string or number.
     for pair in [
         [plain, tagged],
         [tagged, plain],
         [tagged, tagged_other_text],
         [tagged, tagged_other_lang],
-        [plain, scalar(NUMERIC)],
-        [scalar(NUMERIC), plain],
-        [plain, scalar(DATE)],
-        [scalar(DATE), plain],
+        [tagged, scalar(NUMERIC)],
+        [scalar(NUMERIC), tagged],
     ] {
         check_bool(
             value_compare((lane(pair[0]), false), (lane(pair[1]), false), EQ),
@@ -602,6 +600,13 @@ fn literal_dispatch_matches_recommendation() {
             true,
             false,
         );
+    }
+    for other in [scalar(NUMERIC), scalar(DATE), scalar(BOOLEAN)] {
+        for pair in [[plain, other], [other, plain]] {
+            let result = value_compare((lane(pair[0]), false), (lane(pair[1]), false), EQ);
+            check_bool(result, false, true);
+            check_bool(logical_not(result), false, true);
+        }
     }
     check_bool(
         value_compare((lane(tagged), false), (lane(tagged), false), EQ),

@@ -139,7 +139,11 @@ fn signed_string_uses_the_shared_equality_rule() {
     let data = open(&plan(BYTES), &leaves, &credentials, [3; 32]).unwrap();
     let dataset = assemble_dataset(&data.cells, &data.issuers, [7; 32]).unwrap();
     // Negation distinguishes unequal values from an expression error.
-    for (rhs, expected) in [(r#""The School of Examples""#, false), ("1", true)] {
+    for (rhs, expected) in [
+        (r#""The School of Examples""#, false),
+        (r#""Another school""#, true),
+        ("1", false),
+    ] {
         let query = QUERY.replace(" }", &format!(" FILTER(!(?school = {rhs})) }}"));
         let plan = lower(&query, BOUNDS)
             .unwrap()

@@ -159,10 +159,7 @@ fn unbound_error_and_type_error_semantics() {
             &IntegerCodec::new(Encoder).unwrap(),
         )
         .unwrap();
-        assert_eq!(
-            plain.rows[0][1].bound,
-            matches!(kind, AggregateKind::Count | AggregateKind::Sample)
-        );
+        assert!(plain.rows[0][1].bound);
         e[input.rows.iter().position(|r| !r[1].bound).unwrap()][0] = true;
         let explicit = group(
             &input,
@@ -173,7 +170,7 @@ fn unbound_error_and_type_error_semantics() {
         .unwrap();
         assert_eq!(
             explicit.rows[0][1].bound,
-            matches!(kind, AggregateKind::Count | AggregateKind::Sample)
+            !matches!(kind, AggregateKind::Sum | AggregateKind::Avg)
         );
     }
     let input = canonical(vec![
@@ -238,15 +235,14 @@ fn capacity_precision_and_named_dependency_refusals() {
         vec![iri("urn:a"), int(0)],
         vec![iri("urn:a"), int(1)],
     ]);
-    assert!(matches!(
-        group(
-            &input,
-            &errors(&input, 1),
-            &spec(AggregateKind::Avg, false),
-            &codec
-        ),
-        Err(Error::Capacity(_))
-    ));
+    let average = group(
+        &input,
+        &errors(&input, 1),
+        &spec(AggregateKind::Avg, false),
+        &codec,
+    )
+    .unwrap();
+    assert_eq!(average.rows[0][1].key, key("0.333333333333333333"));
 }
 
 #[test]
@@ -429,6 +425,8 @@ fn differential_empty_distinct_average_sample_and_errors() {
         ("1 1.0", "COUNT(DISTINCT ?x)", AggregateKind::Count),
         ("1 4", "AVG(?x)", AggregateKind::Avg),
         ("1 3", "AVG(?x)", AggregateKind::Avg),
+        ("-2 0 0", "AVG(?x)", AggregateKind::Avg),
+        ("9223372036854775807 -1", "SUM(?x)", AggregateKind::Sum),
         ("-1 1", "AVG(?x)", AggregateKind::Avg),
         ("7 7", "SAMPLE(?x)", AggregateKind::Sample),
         ("1 1 UNDEF 2", "COUNT(DISTINCT ?x)", AggregateKind::Count),
@@ -448,18 +446,12 @@ fn differential_empty_distinct_average_sample_and_errors() {
             &["v"],
         );
         let actual = group(&input, &errors(&input, 1), &s, &codec).unwrap();
-        if values == "1 UNDEF 2" && kind == AggregateKind::Sum {
-            // Recommendation discriminator: the engine currently skips UNDEF.
-            assert_eq!(expected.rows, vec![vec![int(3)]]);
-            assert_eq!(actual.rows, vec![vec![Cell::default()]]);
-        } else {
-            assert_eq!(actual, expected, "{values}: {expression}");
-        }
+        assert_eq!(actual, expected, "{values}: {expression}");
     }
 }
 
 #[test]
-fn recommendation_error_operands_record_engine_divergences() {
+fn unbound_variable_operands_match_engine_aggregates() {
     let codec = IntegerCodec::new(Encoder).unwrap();
     let input = canonical(engine("", "SELECT ?x {VALUES ?x {1 UNDEF 3}}", &["x"]).rows);
     for (name, kind, engine_value) in [
@@ -483,8 +475,8 @@ fn recommendation_error_operands_record_engine_divergences() {
         );
         assert_eq!(expected.rows, vec![vec![engine_value]]);
         assert_eq!(
-            group(&input, &errors(&input, 1), &s, &codec).unwrap().rows,
-            vec![vec![Cell::default()]]
+            group(&input, &errors(&input, 1), &s, &codec).unwrap(),
+            expected
         );
     }
     let empty_values = canonical(vec![vec![Cell::default()]]);
@@ -496,7 +488,7 @@ fn recommendation_error_operands_record_engine_divergences() {
         group(&empty_values, &[vec![true]], &s, &codec)
             .unwrap()
             .rows,
-        vec![vec![int(0)]]
+        vec![vec![Cell::default()]]
     );
 }
 
@@ -614,7 +606,7 @@ fn decimal_aggregate_capacity_is_independent_of_expression_errors() {
     let term = Encoder
         .encode(
             &oxrdf::Literal::new_typed_literal(
-                "2596148429267413.814265248164610048",
+                "21267647932558653966.460912964485513216",
                 oxrdf::NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#decimal"),
             )
             .into(),

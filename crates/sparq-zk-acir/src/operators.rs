@@ -888,6 +888,7 @@ impl Context<'_> {
             }
         };
         Ok(match e {
+            Expr::Call(..) => return Err(Error::Unsupported("ACIR scalar call".into())),
             Expr::Compare(op, a, b) => compare(c, *op, term(a)?, term(b)?, row.live)?,
             Expr::In(lhs, options) => {
                 let x = term(lhs)?;

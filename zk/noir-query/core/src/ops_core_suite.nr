@@ -287,6 +287,20 @@ pub global READ_DATE:u32=8;
 pub global READ_DATETIME:u32=16;
 pub global READ_BOOLEAN:u32=32;
 pub global READ_ALL:u32=63;
+pub global READ_NUMERIC_VALID:u32=64;
+
+/// ISNUMERIC only consumes lexical validity. Bind the complete raw opening
+/// to the row before checking that one bit, including for out-of-range keys.
+pub(crate) fn numeric_class_opening<let L: u32>(raw: BoundedTermOpening<L,41,1>) -> TermCell {
+    let cell = table_cell(crate::suite_entry::open_bounded_cell(raw, 0));
+    assert(cell.kind == 3, "numeric read requires a literal");
+    let bytes = std::collections::bounded_vec::BoundedVec::from_parts_unchecked(
+        raw.lexical, raw.lexical_len,
+    );
+    let valid = crate::expr_term::numeric_lexical(cell.dt, bytes, true);
+    assert(valid == crate::ops_core_expr::numeric_class(cell), "numeric class disagrees with lexical form");
+    cell
+}
 /// Ordering against a temporal constant checks both date and dateTime keys.
 /// Equality and membership require all typed keys, even across families, since
 /// the lexical form determines whether a literal is ill-typed. Plain strings

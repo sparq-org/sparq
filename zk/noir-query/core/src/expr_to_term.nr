@@ -87,11 +87,14 @@ pub fn numeric_lexical(input: Numeric) -> BoundedVec<u8, 64> {
     check_numeric(input);
     assert(input.ty <= DECIMAL, "computed numeric term type");
     let magnitude = input.magnitude as u128;
+    decimal_digits(input.negative, input.ty == DECIMAL, magnitude / (SCALE as u128), magnitude % (SCALE as u128))
+}
+
+fn decimal_digits(negative: bool, decimal: bool, mut whole: u128, mut fraction: u128) -> BoundedVec<u8, 64> {
     let mut out = BoundedVec::new();
-    if input.negative {
+    if negative {
         out.push(45);
     }
-    let mut whole = magnitude / (SCALE as u128);
     let mut reverse = [0; 34];
     let mut len: u32 = 0;
     for i in 0..34 {
@@ -107,9 +110,8 @@ pub fn numeric_lexical(input: Numeric) -> BoundedVec<u8, 64> {
             out.push(reverse[len - 1 - i]);
         }
     }
-    if input.ty == DECIMAL {
+    if decimal {
         out.push(46);
-        let mut fraction = magnitude % (SCALE as u128);
         let mut divisor: u128 = 100000000000000000;
         for i in 0..18 {
             if (fraction != 0) | (i == 0) {
@@ -121,6 +123,48 @@ pub fn numeric_lexical(input: Numeric) -> BoundedVec<u8, 64> {
     }
     out
 }
+fn encode_scaled<E>(lexical: BoundedVec<u8, 64>, decimal: bool, key: Field) -> TermCell
+where
+    E: ComputedTermEncoder,
+{
+    let (datatype, dt) = if !decimal {
+        (padded("http://www.w3.org/2001/XMLSchema#integer".as_bytes()), DT_INTEGER)
+    } else {
+        (padded("http://www.w3.org/2001/XMLSchema#decimal".as_bytes()), DT_DECIMAL)
+    };
+    encode::<E>(lexical, datatype, key, dt, CLASS_DECIMAL)
+}
+
+// Split a bounded magnitude at 64 bits. The high limb is at most 66
+// bits and its remainder is smaller than the divisor, so the second
+// dividend always fits in u128. Both quotient steps are constrained.
+pub(crate) fn div_small(magnitude: Field, divisor: u64) -> (Field, u64) {
+    assert(divisor != 0, "division by zero");
+    let low = magnitude as u64;
+    let high = (magnitude - low as Field) / 18446744073709551616;
+    high.assert_max_bit_size::<66>();
+    let upper = high as u128;
+    let d = divisor as u128;
+    let lower = (upper % d) * 18446744073709551616 + (low as u128);
+    let q = (upper / d) as Field * 18446744073709551616 + (lower / d) as Field;
+    (q, (lower % d) as u64)
+}
+
+pub(crate) fn aggregate<E>(key: Field, decimal: bool) -> TermCell
+where
+    E: ComputedTermEncoder,
+{
+    key.assert_max_bit_size::<240>();
+    let bias = crate::ops_closed_numeric::OFFSET;
+    let negative = key.lt(bias);
+    let magnitude = if negative { bias - key } else { key - bias };
+    let (whole, fraction) = div_small(magnitude, SCALE as u64);
+    whole.assert_max_bit_size::<71>();
+    assert(decimal | (fraction == 0), "aggregate integer key is fractional");
+    let lexical = decimal_digits(negative, decimal, whole as u128, fraction as u128);
+    encode_scaled::<E>(lexical, decimal, key + crate::ops_closed_numeric::PREFIX)
+}
+
 pub fn numeric<E>(input: (Lane<Numeric>, bool)) -> (Lane<TermCell>, bool)
 where
     E: ComputedTermEncoder,
@@ -140,12 +184,7 @@ where
             } else {
                 bias + n.magnitude
             };
-        let (datatype, dt) = if n.ty == INTEGER {
-            (padded("http://www.w3.org/2001/XMLSchema#integer".as_bytes()), DT_INTEGER)
-        } else {
-            (padded("http://www.w3.org/2001/XMLSchema#decimal".as_bytes()), DT_DECIMAL)
-        };
-        encode::<E>(numeric_lexical(n), datatype, key, dt, CLASS_DECIMAL)
+        encode_scaled::<E>(numeric_lexical(n), n.ty != INTEGER, key)
     };
     (Lane { value, capacity }, error)
 }

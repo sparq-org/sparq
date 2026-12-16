@@ -115,7 +115,7 @@ catalogued combinations prove.
   allow-lists the compiled buckets and exact `rowsPerTable` limit before witness
   preparation. An intermediate row overflow refuses proving.
 - `openingProfile` selects the lexical opening limits: `solid` (default),
-  `long-objects` or `extended`.
+  `long-objects`, `extended` or `wide`. The selected profile must be in the catalogue.
 
 ```js
 const holder = holderKeygen();            // holder keeps secretKeyHex

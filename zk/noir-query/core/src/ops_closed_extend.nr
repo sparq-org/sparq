@@ -54,7 +54,8 @@ pub fn computed<let A:u32, let VA:u32, let R:u32, let V:u32, let K:u32>(
     cells: [[TermCell; A]; K], out: Table<R, V>,
 ) {
     check_table(input);
-    let mut expected = empty();
+    let mut expected = empty::<A, V>();
+    expected.len = input.len;
     for i in 0..A {
         let mut row = project_row(input.rows[i], columns);
         for k in 0..K {
@@ -63,7 +64,7 @@ pub fn computed<let A:u32, let VA:u32, let R:u32, let V:u32, let K:u32>(
             assert(!row[target].bound, "computed column already bound");
             row[target] = cells[k][i];
         }
-        expected = append(expected, row, i < input.len);
+        expected.rows[i] = row;
     }
-    assert_table(canonicalize(expected), out);
+    crate::table::assert_canonicalized(expected, out);
 }

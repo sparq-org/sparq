@@ -276,6 +276,9 @@ impl Builder {
             _ if has_exists(e) => {
                 return Err(Error::Unsupported("EXISTS in a value expression".into()))
             }
+            _ if context.is_none() && super::closed_arith::has_arithmetic(e) => {
+                self.arithmetic_predicate(e, input)?
+            }
             _ if super::closed_arith::has_arithmetic(e) => {
                 Predicate::Arithmetic(self.closed_arithmetic(e)?)
             }
@@ -400,6 +403,16 @@ impl Builder {
                 aggregates,
             } => {
                 let input = self.closed_in(inner, context, graph)?;
+                if graph.is_none()
+                    && matches!(
+                        self.plan.nodes[input as usize].operator,
+                        Operator::Values(_)
+                    )
+                {
+                    if let Some(output) = self.promoted_aggregate(pattern)? {
+                        return Ok(output);
+                    }
+                }
                 self.closed_group(input, variables, aggregates)
             }
             G::LeftJoin {
@@ -465,7 +478,10 @@ impl Builder {
                         "EXISTS substitution into BIND target".into(),
                     ));
                 }
-                if context.is_none() && super::scalar::computed(expression) && !has_exists(expression) {
+                if context.is_none()
+                    && super::scalar::computed(expression)
+                    && !has_exists(expression)
+                {
                     return self.compute(input, var, expression);
                 }
                 let mut vars = self.schema(input);
@@ -474,7 +490,14 @@ impl Builder {
                 vars.dedup();
                 // Classify after lowering. A folded unary sign is a term,
                 // and a failed conversion is a missing slot, even in BIND.
-                let mut predicate = self.closed_predicate(expression, input, context, graph)?;
+                let mut predicate = match expression {
+                    // An alias copies the term, including numeric values for
+                    // which the comparison key cannot represent an EBV.
+                    Expression::Variable(_) | Expression::Literal(_) | Expression::NamedNode(_) => {
+                        Predicate::Expression(self.expression(expression)?)
+                    }
+                    _ => self.closed_predicate(expression, input, context, graph)?,
+                };
                 if let Predicate::Expression(Expr::Term(value)) = predicate {
                     return self.closed_push(
                         C::Extend {

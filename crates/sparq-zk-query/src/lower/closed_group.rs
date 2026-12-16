@@ -71,6 +71,8 @@ impl Builder {
                 variable,
                 kind,
                 operand,
+                expression: matches!(agg, AggregateExpression::FunctionCall { expr, .. }
+                    if !matches!(expr, Expression::Variable(_))),
                 distinct,
             });
         }

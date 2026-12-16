@@ -186,7 +186,7 @@
         }
       },
       "features": [
-        "expressions"
+        "term_functions"
       ],
       "id": "expr-kinds",
       "probes": [
@@ -225,7 +225,8 @@
         }
       },
       "features": [
-        "expressions"
+        "functional_forms",
+        "term_functions"
       ],
       "id": "expr-test-filter",
       "probes": [
@@ -283,7 +284,8 @@
         }
       },
       "features": [
-        "expressions"
+        "functional_forms",
+        "term_functions"
       ],
       "id": "expr-identity",
       "probes": [
@@ -331,7 +333,8 @@
         }
       },
       "features": [
-        "expressions"
+        "ebv",
+        "functional_forms"
       ],
       "id": "expr-branch",
       "probes": [
@@ -362,7 +365,8 @@
         }
       },
       "features": [
-        "expressions"
+        "filter_errors",
+        "functional_forms"
       ],
       "id": "expr-in",
       "probes": [
@@ -424,7 +428,7 @@
         }
       },
       "features": [
-        "expressions"
+        "numeric_functions"
       ],
       "id": "expr-arithmetic",
       "probes": [
@@ -481,7 +485,7 @@
         }
       },
       "features": [
-        "expressions"
+        "numeric_functions"
       ],
       "id": "expr-rounding",
       "probes": [
@@ -522,7 +526,9 @@
         }
       },
       "features": [
-        "expressions"
+        "numeric_functions",
+        "string_functions",
+        "term_functions"
       ],
       "id": "expr-fixed",
       "probes": [
@@ -559,7 +565,7 @@
         }
       },
       "features": [
-        "expressions"
+        "hash_functions"
       ],
       "id": "expr-hashes",
       "probes": [
@@ -603,7 +609,8 @@
         }
       },
       "features": [
-        "expressions"
+        "bind_errors",
+        "numeric_functions"
       ],
       "id": "expr-bind-error",
       "probes": [
@@ -632,7 +639,8 @@
         }
       },
       "features": [
-        "expressions"
+        "filter_errors",
+        "numeric_functions"
       ],
       "id": "expr-arithmetic-filter",
       "probes": [
@@ -641,6 +649,91 @@
         "arithmetic-times"
       ],
       "query": "SELECT ?x {VALUES ?x {5 6 \"bad\" UNDEF} FILTER(?x - 2 - 1 = 2 && ?x + 2 = 7 && ?x * 2 = 10)}",
+      "spec": "https://www.w3.org/TR/sparql11-query/#expressions"
+    },
+    {
+      "dataset": "",
+      "expected": {
+        "kind": "result",
+        "result": {
+          "Select": {
+            "order": "Bag",
+            "rows": [
+              [
+                "\"9223372036854775806\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+              ],
+              [
+                "\"1e0\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ]
+            ],
+            "variables": [
+              "x"
+            ]
+          }
+        }
+      },
+      "features": [
+        "filter_errors",
+        "numeric_functions"
+      ],
+      "id": "expr-filter-width",
+      "probes": [
+        "arithmetic-plus",
+        "arithmetic-times",
+        "IEEE"
+      ],
+      "query": "SELECT ?x { VALUES ?x {9223372036854775806 1e0 0.000000000000000001 \"bad\"} FILTER (?x + 1 = 9223372036854775807 || ?x * ?x = 1) }",
+      "spec": "https://www.w3.org/TR/sparql11-query/#expressions"
+    },
+    {
+      "dataset": "<urn:a> <urn:p> \"abc\" .\n<urn:b> <urn:p> \"true\"^^<http://www.w3.org/2001/XMLSchema#boolean> .\n<urn:c> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:d> <urn:p> <urn:iri> .\n",
+      "expected": {
+        "kind": "result",
+        "result": {
+          "Select": {
+            "order": "Bag",
+            "rows": [
+              [
+                "<urn:d>",
+                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
+              ],
+              [
+                "<urn:a>",
+                null,
+                null
+              ],
+              [
+                "<urn:b>",
+                null,
+                null
+              ],
+              [
+                "<urn:c>",
+                "\"false\"^^<http://www.w3.org/2001/XMLSchema#boolean>",
+                "\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>"
+              ]
+            ],
+            "variables": [
+              "s",
+              "neq",
+              "member"
+            ]
+          }
+        }
+      },
+      "features": [
+        "bind_errors",
+        "functional_forms",
+        "numeric_functions"
+      ],
+      "id": "expr-mixed",
+      "probes": [
+        "arithmetic-plus",
+        "filter-error",
+        "in-error"
+      ],
+      "query": "SELECT ?s (1 + 1 != ?x AS ?neq) (?x IN (2,3) AS ?member) { ?s <urn:p> ?x }",
       "spec": "https://www.w3.org/TR/sparql11-query/#expressions"
     },
     {
@@ -662,7 +755,8 @@
         }
       },
       "features": [
-        "expressions"
+        "filter_errors",
+        "numeric_functions"
       ],
       "id": "expr-divide-filter",
       "probes": [
@@ -704,7 +798,7 @@
         }
       },
       "features": [
-        "expressions"
+        "numeric_functions"
       ],
       "id": "expr-precision",
       "probes": [
@@ -724,11 +818,12 @@
             "order": "Bag",
             "rows": [
               [
-                "\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>",
-                "\"1.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
-                "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
                 "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
-                "\"5\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                "\"0.666666666666666667\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                "\"-9223372036854775800\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"9223372036854775800\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                "\"5\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                null
               ]
             ],
             "variables": [
@@ -736,13 +831,14 @@
               "avg",
               "min",
               "max",
-              "adjusted"
+              "adjusted",
+              "failed"
             ]
           }
         }
       },
       "features": [
-        "expressions"
+        "aggregates"
       ],
       "id": "expr-group",
       "probes": [
@@ -752,7 +848,7 @@
         "SUM",
         "group-expression"
       ],
-      "query": "SELECT (SUM(?x) AS ?sum) (AVG(?x) AS ?avg) (MIN(?x) AS ?min) (MAX(?x) AS ?max) (SUM(?x+1) AS ?adjusted) {VALUES ?x {1 2}}",
+      "query": "SELECT (SUM(?x) AS ?sum) (AVG(?x) AS ?avg) (MIN(?x) AS ?min) (MAX(?x) AS ?max) (SUM(?x+1) AS ?adjusted) (SUM(1 / (?x - 2)) AS ?failed) {VALUES ?x {9223372036854775800 -9223372036854775800 2}}",
       "spec": "https://www.w3.org/TR/sparql11-query/#expressions"
     },
     {
@@ -784,13 +880,48 @@
         }
       },
       "features": [
-        "expressions"
+        "aggregates",
+        "numeric_functions"
       ],
       "id": "expr-group-key",
       "probes": [
         "group-expr"
       ],
       "query": "SELECT ?y (COUNT(*) AS ?n) {VALUES ?x {1 1 2 \"bad\"}} GROUP BY (?x+1 AS ?y)",
+      "spec": "https://www.w3.org/TR/sparql11-query/#expressions"
+    },
+    {
+      "dataset": "",
+      "expected": {
+        "kind": "result",
+        "result": {
+          "Select": {
+            "order": "Bag",
+            "rows": [
+              [
+                "\"1.8446744073709552E19\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"9.223372036854776E18\"^^<http://www.w3.org/2001/XMLSchema#double>",
+                "\"1.8446744073709552E19\"^^<http://www.w3.org/2001/XMLSchema#double>"
+              ]
+            ],
+            "variables": [
+              "sum",
+              "avg",
+              "computed"
+            ]
+          }
+        }
+      },
+      "features": [
+        "aggregates"
+      ],
+      "id": "expr-group-promoted",
+      "probes": [
+        "SUM",
+        "AVG",
+        "group-expression"
+      ],
+      "query": "SELECT (SUM(?x) AS ?sum) (AVG(?x) AS ?avg) (SUM(?x+0) AS ?computed) {VALUES ?x {9223372036854775807 9223372036854775807}}",
       "spec": "https://www.w3.org/TR/sparql11-query/#expressions"
     },
     {
@@ -856,7 +987,7 @@
         }
       },
       "features": [
-        "expressions"
+        "date_functions"
       ],
       "id": "expr-calendar",
       "probes": [
@@ -926,7 +1057,7 @@
         }
       },
       "features": [
-        "expressions"
+        "casts"
       ],
       "id": "expr-casts",
       "probes": [
@@ -970,7 +1101,7 @@
         }
       },
       "features": [
-        "expressions"
+        "casts"
       ],
       "id": "expr-timestamp",
       "probes": [
@@ -1018,7 +1149,8 @@
         }
       },
       "features": [
-        "expressions"
+        "string_functions",
+        "term_functions"
       ],
       "id": "expr-constructors",
       "probes": [
@@ -1067,7 +1199,7 @@
         }
       },
       "features": [
-        "expressions"
+        "term_functions"
       ],
       "id": "expr-lexical",
       "probes": [
@@ -1122,7 +1254,7 @@
         }
       },
       "features": [
-        "expressions"
+        "string_functions"
       ],
       "id": "expr-case",
       "probes": [
@@ -1178,7 +1310,7 @@
         }
       },
       "features": [
-        "expressions"
+        "string_functions"
       ],
       "id": "expr-parts",
       "probes": [
@@ -1243,7 +1375,7 @@
         }
       },
       "features": [
-        "expressions"
+        "string_functions"
       ],
       "id": "expr-search",
       "probes": [
@@ -1286,7 +1418,7 @@
         }
       },
       "features": [
-        "expressions"
+        "string_functions"
       ],
       "id": "expr-private-selection",
       "probes": [

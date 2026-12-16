@@ -141,8 +141,10 @@ fn equals<let L: u32, let N: u32>(
 }
 // Lexical validity is separate from numeric capacity: isNumeric of a valid huge
 // integer or a high-precision decimal is true. Facet arithmetic saturates at u64.
-fn numeric_valid<let L: u32, let D: u32, let G: u32>(a: LexicalOpening<L, D, G>) -> bool {
-    let dt = a.cell.datatype();
+pub(crate) fn numeric_lexical<let L: u32>(
+    dt: Field, lexical: BoundedVec<u8, L>, strict: bool,
+) -> bool {
+    assert(lexical.len() <= L, "numeric opening length");
     let integer = (dt == DT_INTEGER)
         | (dt == DT_NONPOSITIVEINTEGER)
         | (dt == DT_NEGATIVEINTEGER)
@@ -158,11 +160,11 @@ fn numeric_valid<let L: u32, let D: u32, let G: u32>(a: LexicalOpening<L, D, G>)
         | (dt == DT_POSITIVEINTEGER);
     let binary = (dt == DT_FLOAT) | (dt == DT_DOUBLE);
     let mut start: u32 = 0;
-    let mut end = a.lexical.len();
+    let mut end = lexical.len();
     let mut leading = true;
     for i in 0..L {
-        if i < a.lexical.len() {
-            if leading & whitespace(at(a.lexical, i)) {
+        if i < lexical.len() {
+            if leading & whitespace(at(lexical, i)) {
                 start = i + 1;
             } else {
                 leading = false;
@@ -172,17 +174,20 @@ fn numeric_valid<let L: u32, let D: u32, let G: u32>(a: LexicalOpening<L, D, G>)
     let mut trailing = true;
     for j in 0..L {
         let i = L - 1 - j;
-        if (i >= start) & (i < a.lexical.len()) {
-            if trailing & whitespace(at(a.lexical, i)) {
+        if (i >= start) & (i < lexical.len()) {
+            if trailing & whitespace(at(lexical, i)) {
                 end = i;
             } else {
                 trailing = false;
             }
         }
     }
-    let negative = at(a.lexical, start) == 45;
+    // Raw RDF literals use sparq_core's lexical grammar. The standalone
+    // XSD adapter also accepts whitespace-collapsed input.
+    if strict { start = 0; end = lexical.len(); }
+    let negative = at(lexical, start) == 45;
     let mut i0 = start;
-    if (at(a.lexical, start) == 43) | negative {
+    if (at(lexical, start) == 43) | negative {
         i0 = i0 + 1;
     }
     let mut valid = end > i0;
@@ -195,7 +200,7 @@ fn numeric_valid<let L: u32, let D: u32, let G: u32>(a: LexicalOpening<L, D, G>)
     let mut overflow = false;
     for i in 0..L {
         if (i >= i0) & (i < end) {
-            let b = at(a.lexical, i);
+            let b = at(lexical, i);
             if digit(b) {
                 if exp {
                     exponent_digits = exponent_digits + 1;
@@ -218,8 +223,8 @@ fn numeric_valid<let L: u32, let D: u32, let G: u32>(a: LexicalOpening<L, D, G>)
                 & exp
                 & (i > i0)
                 & (
-                    (at(a.lexical, if i > 0 { i - 1 } else { 0 }) == 69)
-                        | (at(a.lexical, if i > 0 { i - 1 } else { 0 }) == 101)
+                    (at(lexical, if i > 0 { i - 1 } else { 0 }) == 69)
+                        | (at(lexical, if i > 0 { i - 1 } else { 0 }) == 101)
                 ) {} else {
                 valid = false;
             }
@@ -228,9 +233,10 @@ fn numeric_valid<let L: u32, let D: u32, let G: u32>(a: LexicalOpening<L, D, G>)
     valid = valid & (digits > 0) & (!exp | (exponent_digits > 0));
     if binary {
         valid = valid
-            | equals(a.lexical, start, end, "INF".as_bytes())
-            | equals(a.lexical, start, end, "-INF".as_bytes())
-            | equals(a.lexical, start, end, "NaN".as_bytes());
+            | equals(lexical, start, end, "INF".as_bytes())
+            | equals(lexical, start, end, "-INF".as_bytes())
+            | (strict & equals(lexical, start, end, "+INF".as_bytes()))
+            | equals(lexical, start, end, "NaN".as_bytes());
     }
     if dt == DT_NONPOSITIVEINTEGER {
         valid = valid & (negative | !nonzero);
@@ -290,7 +296,7 @@ where
 {
     let (a, e, capacity) = read_input(input);
     let error = e | !a.cell.bound();
-    (Lane { value: (a.cell.kind() == KIND_LITERAL) & numeric_valid(a) & !error, capacity }, error)
+    (Lane { value: (a.cell.kind() == KIND_LITERAL) & numeric_lexical(a.cell.datatype(), a.lexical, false) & !error, capacity }, error)
 }
 pub fn lang_matches<let L: u32, let M: u32>(
     a: (Lane<StringLane<L>>, bool),

@@ -294,6 +294,14 @@ fn compare(a: &Term, b: &Term, op: &ExprOp) -> std::result::Result<bool, Error> 
             if !same {
                 check_literal(a, at)?;
                 check_literal(b, bt)?;
+                let temporal = |ty| matches!(ty, LaneType::Date | LaneType::DateTime);
+                if at != bt
+                    && left.language().is_none()
+                    && right.language().is_none()
+                    && !(temporal(at) && temporal(bt))
+                {
+                    return Err(Error::Sparql);
+                }
             }
             return Ok(if *op == ExprOp::Eq { same } else { !same });
         }

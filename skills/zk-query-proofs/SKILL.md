@@ -83,9 +83,10 @@ Omit `vcq:verifiedIssuer` everywhere. Both compilers return `Error::DuplicateCre
 for equal issuer IRIs and canonical quads, regardless of salt or signing key.
 Both signature modes enforce this in the proof. Verifying revealed Merkle signatures
 alone cannot detect reissuance with a different salt.
-Equality compares compatible values, including promoted numbers. Well-typed literals
-from disjoint supported families compare false, including a language string against
-a plain string or number. For two distinct literal terms, an ill-typed literal or
+Equality compares compatible values, including promoted numbers. A language
+string compares unequal to a plain string or number. Comparing a plain string to
+a number, boolean or date raises an expression error, including under negation.
+For two distinct literal terms, an ill-typed literal or
 an unsupported datatype causes an expression error in FILTER, IN and released expressions.
 Ordering an `xsd:date` against an `xsd:dateTime` produces an expression error
 in either direction. Negating the comparison preserves that error.
@@ -125,7 +126,8 @@ releases unique rows. `BIND(- 1 AS ?n)` binds the integer −1, so EXISTS
 can match that RDF term. Expression errors leave the target unbound.
 For arithmetic comparisons such as `?n + 1 != ?y`, use exact integers
 (including XSD integer subtypes in VALUES) or decimals. An IRI or blank
-node compares unequal to a numeric result. Float and double operands refuse.
+node compares unequal to a numeric result. For floats and doubles, supply
+constants or a finite public `VALUES` domain.
 A private arithmetic operand must fit the credential read profile unless
 its complete cell equals a public parameter. Matching the numeric value
 alone is insufficient.
@@ -383,6 +385,21 @@ Generate a supplied-cell operator program directly from the lowered plan with
 `codegen::generate_operator_fixture(&plan)`. Use `Request::new_operator_fixture`
 when a test needs an unauthenticated fixture request. Authenticated proofs require
 an authenticated request.
+
+Public request bounds can reach four credentials, 256 quads per credential
+and 64 rows per table. Use `OpeningProfile::Wide` for resources and objects
+of up to 256 UTF-8 bytes. Smaller existing profiles keep their own dimensions.
+For arithmetic, casts, calendar and string functions, use constants
+or a finite public `VALUES` domain. For predicates, lowering checks whether
+all public candidates fit the comparison keys. If any need extra precision,
+the plan records the engine's Boolean results and errors for the domain.
+Scalar plans bind folded RDF results
+in version 8. Version 9 additionally marks expression operands in groups.
+`SUM` and `AVG` skip missing variables and propagate expression errors.
+A join can select rows privately from that domain. The generated
+program checks each selection by RDF identity and represents an expression
+error as an unbound term. Term tests, `IF` and `COALESCE` can also consume
+credential columns. Use `Trace::release` to recover computed aggregate literals.
 
 Native holders start with the published Node catalogue's row bucket allow-list.
 For a custom list, start with `capacity::BucketPolicy::default()`, call

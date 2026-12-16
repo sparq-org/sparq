@@ -221,6 +221,7 @@ impl Policy {
                 OpeningProfile::Solid,
                 OpeningProfile::LongObjects,
                 OpeningProfile::Extended,
+                OpeningProfile::Wide,
             ]
             .into_iter()
             .find(|p| p.name() == name)

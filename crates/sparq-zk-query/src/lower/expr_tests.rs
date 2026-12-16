@@ -451,18 +451,7 @@ fn literal_dispatch_recommendation_table() {
             let expected =
                 expected.map(|v| mirror::bool_term(if op == ExprOp::Eq { v } else { !v }));
             assert_eq!(actual, expected, "{left} {} {right}", op.name());
-            let text = format!("({left}) {} ({right})", op.name());
-            if matches!((left, right), ("\"1\"", "1") | ("1", "\"1\""))
-                || right.ends_with("^^xsd:date")
-            {
-                // The engine still leaves these plain-string comparisons unbound.
-                let query = format!(
-                    "PREFIX xsd:<http://www.w3.org/2001/XMLSchema#> SELECT ({text} AS ?v) {{}}"
-                );
-                assert_eq!(engine(&query, ""), vec![vec![None]], "{text}");
-            } else {
-                compare_engine(&text, None);
-            }
+            compare_engine(&format!("({left}) {} ({right})", op.name()), None);
         }
     }
 }
@@ -477,9 +466,15 @@ impl LiteralPairCases {
             ("\"a\"@en", "\"a\"@en", Ok(true)),
             ("\"a\"@en", "\"b\"@en", Ok(false)),
             ("\"a\"@en", "\"a\"@fr", Ok(false)),
-            ("\"1\"", "1", Ok(false)),
-            ("1", "\"1\"", Ok(false)),
-            ("\"2026-11-13\"", "\"2026-11-13\"^^xsd:date", Ok(false)),
+            ("\"1\"", "1", Err(Error::Sparql)),
+            ("1", "\"1\"", Err(Error::Sparql)),
+            ("\"1\"@en", "1", Ok(false)),
+            ("true", "\"true\"", Err(Error::Sparql)),
+            (
+                "\"2026-11-13\"",
+                "\"2026-11-13\"^^xsd:date",
+                Err(Error::Sparql),
+            ),
             ("\"abc\"^^xsd:integer", "\"a\"", Err(Error::Sparql)),
             ("true", "\"128\"^^xsd:byte", Err(Error::Sparql)),
             ("\"1.2.3\"^^xsd:decimal", "\"a\"", Err(Error::Sparql)),

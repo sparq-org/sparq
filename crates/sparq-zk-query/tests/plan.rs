@@ -48,6 +48,23 @@ fn shape_hash_ignores_constant_values_and_variable_names() {
 }
 
 #[test]
+fn scalar_shape_binds_folded_rdf_results() {
+    let first = lower(r#"SELECT (UCASE("alice") AS ?v) {}"#, BOUNDS).unwrap();
+    let other = lower(r#"SELECT (UCASE("betty") AS ?v) {}"#, BOUNDS).unwrap();
+    assert_ne!(first.hash(), other.hash());
+    let equivalent = lower(r#"SELECT (UCASE("Alice") AS ?out) {}"#, BOUNDS).unwrap();
+    assert_eq!(first.hash(), equivalent.hash());
+}
+
+#[test]
+fn values_join_cannot_specialize_a_column_left_open_by_undef() {
+    let closed = r#"SELECT (UCASE(?x) AS ?v) { ?s <urn:p> ?x VALUES ?x {"alice" "bob"} }"#;
+    let open = closed.replace(r#""bob""#, "UNDEF");
+    assert!(lower(closed, BOUNDS).is_ok());
+    assert!(matches!(lower(&open, BOUNDS), Err(Error::Unsupported(_))));
+}
+
+#[test]
 fn plan_has_topological_inputs_and_parameterized_values_and_slice() {
     let p=lower("SELECT DISTINCT ?s WHERE { ?s <urn:p> ?x . ?s <urn:q> ?y VALUES ?x {1 2} FILTER(?x IN (1,2)) } LIMIT 1 OFFSET 2",BOUNDS).unwrap();
     for (i, n) in p.nodes().iter().enumerate() {
@@ -94,7 +111,7 @@ fn public_bounds_select_buckets_and_private_counts_only_refuse() {
             ..BOUNDS
         },
         Bounds {
-            rows_per_table: 33,
+            rows_per_table: 65,
             ..BOUNDS
         },
         Bounds {
@@ -108,7 +125,7 @@ fn public_bounds_select_buckets_and_private_counts_only_refuse() {
 
 #[test]
 fn solid_credential_and_quad_buckets_are_public_and_bounded() {
-    for quads in [8, 16, 64] {
+    for quads in [8, 16, 64, 128, 256] {
         let bounds = Bounds {
             credentials: 4,
             quads_per_credential: quads,
@@ -122,11 +139,32 @@ fn solid_credential_and_quad_buckets_are_public_and_bounded() {
         assert!(bounds.check_credentials(&[0; 5]).is_err());
     }
     assert!(Bounds {
-        quads_per_credential: 65,
+        quads_per_credential: 257,
         ..BOUNDS
     }
     .capacity()
     .is_err());
+}
+
+#[test]
+fn scalar_profile_reaches_the_public_limits_without_enlarging_small_plans() {
+    use sparq_zk_query::capacity::OpeningProfile;
+    let query = "SELECT (BOUND(?x) AS ?v) WHERE { ?s <urn:p> ?x }";
+    let bounds = Bounds {
+        credentials: 4,
+        quads_per_credential: 256,
+        rows_per_table: 64,
+    };
+    let plan = lower(query, bounds).unwrap();
+    let wide = plan.clone().with_opening_profile(OpeningProfile::Wide);
+    assert_ne!(wide.hash(), plan.hash());
+    assert_eq!(wide.capacity().rows_per_table, 64);
+    assert_eq!(wide.credential_quad_capacities(), vec![256; 4]);
+    sparq_zk_query::codegen::generate(&wide).unwrap();
+    assert_eq!(
+        lower(query, BOUNDS).unwrap().capacity(),
+        BOUNDS.capacity().unwrap()
+    );
 }
 
 #[test]
@@ -151,7 +189,7 @@ fn exclusions_and_stage_refusals_are_named() {
         ("SELECT (UUID() AS ?x) WHERE {}", "UUID", true),
         ("SELECT (STRUUID() AS ?x) WHERE {}", "STRUUID", true),
         ("SELECT (BNODE() AS ?x) WHERE {}", "BNODE", true),
-        ("ASK {FILTER(ABS(1)=1)}", "ABS", false),
+        (r#"ASK {FILTER(MD5("x")="y")}"#, "MD5", false),
         ("SELECT * WHERE {?s ?p ?o} ORDER BY ?s LIMIT 1", "ORDER BY", false),
     ] {
         let e = lower(query, BOUNDS).unwrap_err();

@@ -46,12 +46,20 @@ fn check_profiled_mode<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let IDE
             for p in 0..P {public=public | equal_cell(cell,parameters[p]);}
             let identity_only=(IDENTITY_STRINGS==1) & (cell.dt==crate::suite_constants::DT_STRING);
             if (r<input.len) & cell.bound & (cell.kind==3) & !public & !identity_only {
-                let checked=if profiles[k]==crate::ops_core_suite::READ_ALL {
-                    crate::ops_core_suite::checked_bounded_literal(cell,raw[r][k])
-                } else {
-                    crate::ops_core_suite::checked_profiled_literal(cell,raw[r][k],profiles[k])
-                };
-                assert(equal_cell(checked,cell),"read opening differs from input cell");
+                let keys = profiles[k] & crate::ops_core_suite::READ_ALL;
+                let numeric = (profiles[k] & crate::ops_core_suite::READ_NUMERIC_VALID) != 0;
+                if numeric {
+                    let checked = crate::ops_core_suite::numeric_class_opening(raw[r][k]);
+                    assert(equal_cell(checked,cell),"read opening differs from input cell");
+                }
+                if !numeric | (keys != 0) {
+                    let checked=if keys==crate::ops_core_suite::READ_ALL {
+                        crate::ops_core_suite::checked_bounded_literal(cell,raw[r][k])
+                    } else {
+                        crate::ops_core_suite::checked_profiled_literal(cell,raw[r][k],keys)
+                    };
+                    assert(equal_cell(checked,cell),"read opening differs from input cell");
+                }
             } else {
                 let opening=raw[r][k];
                 assert(!opening.bound & (opening.kind==0) & (opening.lexical_len==0)
@@ -281,17 +289,20 @@ fn cross_family_equality_and_membership_follow_the_lexical_form() {
         let other=if time {cell(epoch(false,true))} else {cell(integer(1))};
         for valid in [true,false] {
             let table=equality_read(epoch(time,valid),other);
+            // Date and dateTime are distinct temporal values. The
+            // date and integer pair has no common comparison type.
+            let comparable = time & valid;
             for op in [2,6] {
                 let compare=step(op,0,1);
                 let result=crate::ops_core_expr::evaluate(table,[other],[load,parameter,compare])[0];
-                assert(!result.value & (result.is_error == !valid));
+                assert(!result.value & (result.is_error == !comparable));
                 let negated=crate::ops_core_expr::evaluate(table,[other],[load,parameter,compare,negate])[0];
-                assert((negated.value == valid) & (negated.is_error == !valid));
+                assert((negated.value == comparable) & (negated.is_error == !comparable));
             }
             let list=step(8,0,0);
             let not=step(5,1,1);
             let result=crate::ops_core_expr::evaluate_indexed(table,[other;16],[1],[load,list,not])[0];
-            assert((result.value == valid) & (result.is_error == !valid));
+            assert((result.value == comparable) & (result.is_error == !comparable));
         }
     }
 }
@@ -313,3 +324,34 @@ fn equality_rejects_date_class_for_invalid_day() {swap_temporal_class(false,fals
 fn equality_rejects_missing_date_time_class() {swap_temporal_class(true,true);}
 #[test(should_fail_with="key disagrees with lexical form")]
 fn equality_rejects_date_time_class_for_invalid_day() {swap_temporal_class(true,false);}
+
+#[test]
+fn reads_numeric_class_accepts_both_errors_and_large_numbers() {
+    let mut invalid = integer(1);
+    invalid.lexical[0] = 120;
+    invalid.key = [0; 31];
+    let mut huge = integer(1);
+    huge.lexical = [57; 65];
+    huge.lexical_len = 65;
+    huge.key = [0; 31];
+    huge.key[0] = 127;
+    let table = Table {rows: [[cell(invalid)], [cell(huge)]], len: 2};
+    check_profiled(table, [[invalid], [huge]], [0],
+        [crate::ops_core_suite::READ_NUMERIC_VALID], [crate::table::unbound()]);
+}
+
+#[test(should_fail_with="numeric class disagrees with lexical form")]
+fn reads_numeric_class_rejects_a_forged_error() {
+    let mut raw = integer(1);
+    raw.key = [0; 31];
+    check_profiled(Table {rows: [[cell(raw)]], len: 1}, [[raw]], [0],
+        [crate::ops_core_suite::READ_NUMERIC_VALID], [crate::table::unbound()]);
+}
+
+#[test(should_fail_with="numeric class disagrees with lexical form")]
+fn reads_numeric_class_rejects_a_forged_number() {
+    let mut raw = integer(1);
+    raw.lexical[0] = 120;
+    check_profiled(Table {rows: [[cell(raw)]], len: 1}, [[raw]], [0],
+        [crate::ops_core_suite::READ_NUMERIC_VALID], [crate::table::unbound()]);
+}

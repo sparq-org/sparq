@@ -1,7 +1,7 @@
 //! Host mirror of the shared exact expression bucket over checked suite keys.
 //! Values use signed scaled magnitudes; errors and capacity refusals remain distinct.
 use crate::{
-    interp::{Cell, Word, DECIMAL_DATATYPE, INTEGER_DATATYPES, LANGUAGE_STRING_DATATYPE},
+    interp::{Cell, Word, DECIMAL_DATATYPE, INTEGER_DATATYPES},
     plan::{Compare, Slot, Var},
     Error,
 };
@@ -140,10 +140,7 @@ impl Integer {
                 if c.key_class == key_class::DOUBLE {
                     return Err(Error::Unsupported("floating-point arithmetic".into()));
                 }
-                if matches!(c.kind, 1 | 2)
-                    || c.dt == *LANGUAGE_STRING_DATATYPE
-                    || matches!(c.key_class, 3..=8)
-                {
+                if c.identity_only() {
                     return Ok(Operand::NonNumeric);
                 }
                 let integer = INTEGER_DATATYPES.contains(&c.dt);

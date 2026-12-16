@@ -98,6 +98,12 @@ pub fn string_compare<let L: u32>(a: StringLane<L>, b: StringLane<L>, op: u8) ->
     relation(equal, less, !equal & !less, op)
 }
 
+// Resources and language-tagged strings can be distinguished from a
+// number by identity alone, in either operand order.
+pub(crate) fn identity_only(kind: u8, tagged: bool) -> bool {
+    (kind == 1) | (kind == 2) | tagged
+}
+
 // Scalars reach this function only through CheckedOpening or computed typed
 // lanes. Key comparisons are valid within a class, never across class tags.
 pub fn value_compare<let L: u32>(
@@ -157,11 +163,16 @@ pub fn value_compare<let L: u32>(
         // Specific datatype mappings above take precedence, including NaN and
         // invalid lexical forms. Only the RDF-term fallback uses identity.
         value = identical;
-        // Different supported families are disjoint. A literal left in the
-        // generic TERM lane has no supported value comparison.
+        // Mixed typed literals without a common comparison raise an
+        // expression error. Negation and membership must preserve it.
         let literals = (x.term.kind() == 3) & (y.term.kind() == 3);
         let unsupported = (x.tag == TERM) | (y.tag == TERM);
-        error = error | (literals & !identical & (unsupported | !x.valid | !y.valid));
+        let temporal = ((x.tag == DATE) | (x.tag == DATETIME))
+            & ((y.tag == DATE) | (y.tag == DATETIME));
+        let distinct = temporal
+            | identity_only(x.term.kind(), (x.tag == STRING) & (x.string.lang != 0))
+            | identity_only(y.term.kind(), (y.tag == STRING) & (y.string.lang != 0));
+        error = error | (literals & !identical & (unsupported | !x.valid | !y.valid | !distinct));
     } else {
         error = true;
     }

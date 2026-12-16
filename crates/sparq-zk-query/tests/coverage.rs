@@ -13,10 +13,28 @@ use sparq_zk_query::{
     lower::lower,
     witness::prover_toml,
 };
+use std::{collections::BTreeMap, sync::OnceLock};
 
 fn root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../")
 }
+
+fn fragments() -> &'static BTreeMap<String, Value> {
+    static FRAGMENTS: OnceLock<BTreeMap<String, Value>> = OnceLock::new();
+    FRAGMENTS.get_or_init(|| {
+        std::fs::read_dir(root().join("zk/noir-query/coverage.d"))
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .map(|entry| {
+                let name = entry.file_name().into_string().unwrap();
+                let bytes = std::fs::read(entry.path()).unwrap();
+                (name, serde_json::from_slice(&bytes).unwrap())
+            })
+            .collect()
+    })
+}
+
 fn corpus() -> Value {
     let mut corpus: Value = serde_json::from_str(
         &std::fs::read_to_string(
@@ -42,13 +60,18 @@ fn corpus() -> Value {
     let local: Vec<Value> =
         serde_json::from_str(include_str!("../../../zk/noir-query/fixtures/conformance.json"))
             .unwrap();
-    corpus["cases"].as_array_mut().unwrap().extend(local);
-    let expressions: Value = serde_json::from_str(include_str!(
-        "../../../zk/noir-query/coverage.d/expr.json"
-    )).unwrap();
-    corpus["cases"].as_array_mut().unwrap().extend(
-        expressions["fixtures"].as_array().unwrap().iter().cloned()
-    );
+    let cases = corpus["cases"].as_array_mut().unwrap();
+    cases.extend(local);
+    for fragment in fragments().values() {
+        if let Some(fixtures) = fragment.get("fixtures") {
+            cases.extend(fixtures.as_array().unwrap().iter().cloned());
+        }
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for fixture in cases.iter() {
+        let id = fixture["id"].as_str().unwrap();
+        assert!(ids.insert(id), "duplicate coverage fixture: {id}");
+    }
     corpus
 }
 fn merged_manifest() -> Value {
@@ -56,15 +79,8 @@ fn merged_manifest() -> Value {
         &std::fs::read_to_string(root().join("zk/noir-query/coverage.json")).unwrap(),
     )
     .unwrap();
-    let mut fragments: Vec<_> = std::fs::read_dir(root().join("zk/noir-query/coverage.d"))
-        .unwrap()
-        .map(Result::unwrap)
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .collect();
-    fragments.sort_by_key(|e| e.file_name());
     let mut replaced = std::collections::BTreeSet::new();
-    for f in fragments {
-        let fragment: Value = serde_json::from_slice(&std::fs::read(f.path()).unwrap()).unwrap();
+    for fragment in fragments().values() {
         for (group, key) in [("cases", "id"), ("features", "id"), ("functions", "name")] {
             for row in fragment[group].as_array().into_iter().flatten() {
                 let name = row[key].as_str().unwrap();
@@ -80,6 +96,18 @@ fn merged_manifest() -> Value {
                     .iter_mut()
                     .find(|r| r[key] == name)
                 {
+                    // Isolated controls supplement the central runner. Keep
+                    // its corpus identifiers under the passing-case check.
+                    if group != "cases" && row["evidence"]["layer"] == "isolated_gadget_execution" {
+                        for field in ["positive_cases", "rejection_cases"] {
+                            for id in slot[field].as_array().into_iter().flatten() {
+                                let ids = row[field].as_array_mut().unwrap();
+                                if !ids.contains(id) {
+                                    ids.push(id.clone());
+                                }
+                            }
+                        }
+                    }
                     *slot = row;
                 } else {
                     // These reviewed integration probes are outside the standard
@@ -116,7 +144,12 @@ const B: Bounds = Bounds {
 };
 
 fn bounds(fixture: &Value) -> Bounds {
-    if fixture["id"] == "reject-construct" {
+    if fixture["id"].as_str().unwrap().starts_with("expr-") {
+        Bounds {
+            quads_per_credential: 4,
+            ..B
+        }
+    } else if fixture["id"] == "reject-construct" {
         Bounds {
             rows_per_table: 16,
             ..B
@@ -297,6 +330,35 @@ fn manifest_covers_the_corpus_without_overstating_and_never_lowers_the_floor() {
                 .any(|c| c["id"] == *id && c["status"] == "passing"),
             "coverage floor: {id}"
         );
+    }
+}
+
+#[test]
+fn expression_fixtures_retain_circuit_evidence_alongside_isolated_controls() {
+    let manifest = merged_manifest();
+    for fixture in fragments()["expr.json"]["fixtures"].as_array().unwrap() {
+        for (group, key, claims) in [
+            ("features", "id", "features"),
+            ("functions", "name", "probes"),
+        ] {
+            let inventory = manifest[group].as_array().unwrap();
+            for claim in fixture[claims].as_array().unwrap() {
+                let entry = inventory.iter().find(|row| row[key] == *claim);
+                // Named probes also include operators and syntax forms.
+                if group == "functions" && entry.is_none() {
+                    continue;
+                }
+                let entry = entry.unwrap_or_else(|| panic!("unknown {group} claim {claim}"));
+                assert!(
+                    entry["positive_cases"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&fixture["id"]),
+                    "missing circuit evidence for {claim} in {}",
+                    fixture["id"]
+                );
+            }
+        }
     }
 }
 
@@ -483,7 +545,7 @@ fn assert_expected(trace: &Trace, fixture: &Value) {
                 actual.sort();
                 expected_rows.sort();
             }
-            assert_eq!(actual, expected_rows);
+            assert_eq!(actual, expected_rows, "{}", fixture["id"]);
         }
     }
 }
@@ -516,20 +578,127 @@ fn property_path_corpus_executes_with_altered_witness_controls() {
     support::complete(gate);
 }
 
+fn expression_family(fixture: &Value) -> Option<&'static str> {
+    if fragments()["expr.json"]["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|case| case["id"] == fixture["id"])
+    {
+        return Some("promoted");
+    }
+    let id = fixture["id"].as_str().unwrap().strip_prefix("expr-")?;
+    Some(match id {
+        "fixed" | "hashes" => "constants",
+        "kinds" | "test-filter" | "identity" | "branch" | "in" => "conditions",
+        "arithmetic" | "arithmetic-filter" | "filter-width" | "divide-filter" | "rounding"
+        | "precision" | "bind-error" | "mixed" => "arithmetic",
+        "group" | "group-key" | "group-promoted" => "grouping",
+        "calendar" | "timestamp" => "temporal",
+        "casts" | "constructors" => "casts",
+        "lexical" | "case" | "parts" => "strings",
+        "search" | "private-selection" => "search",
+        _ => panic!("unassigned expression case {id}"),
+    })
+}
+
 fn is_expression_case(fixture: &Value) -> bool {
-    fixture["id"].as_str().unwrap().starts_with("expr-")
+    expression_family(fixture).is_some()
+}
+
+// Keep the tool acquisition and completion calls explicit in each live
+// test for the gate inventory. Every family uses the same controls.
+fn execute_expression_family(family: &str) {
+    execute_corpus_cases(|fixture| expression_family(fixture) == Some(family));
 }
 
 #[test]
 #[ignore = "requires the pinned native query toolchain"]
-fn expression_corpus_executes_with_altered_witness_controls() {
-    let Some(gate) = support::gate(
-        "expression_corpus_executes_with_altered_witness_controls",
-        &["nargo", "bb"],
-    ) else {
+fn expression_corpus_promoted() {
+    let Some(gate) = support::gate("expression_corpus_promoted", &["nargo", "bb"]) else {
         return;
     };
-    execute_corpus_cases(is_expression_case);
+    execute_expression_family("promoted");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_constants() {
+    let Some(gate) = support::gate("expression_corpus_constants", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("constants");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_conditions() {
+    let Some(gate) = support::gate("expression_corpus_conditions", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("conditions");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_arithmetic() {
+    let Some(gate) = support::gate("expression_corpus_arithmetic", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("arithmetic");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_grouping() {
+    let Some(gate) = support::gate("expression_corpus_grouping", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("grouping");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_temporal() {
+    let Some(gate) = support::gate("expression_corpus_temporal", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("temporal");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_casts() {
+    let Some(gate) = support::gate("expression_corpus_casts", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("casts");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_strings() {
+    let Some(gate) = support::gate("expression_corpus_strings", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("strings");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_search() {
+    let Some(gate) = support::gate("expression_corpus_search", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("search");
     support::complete(gate);
 }
 
@@ -760,7 +929,11 @@ fn host_fixture(
     if is_expression_case(fixture) {
         let (_, vocabulary) = dataset(&rdf);
         let answer = trace.release(plan, &vocabulary, &FixtureEncoder).unwrap();
-        assert_eq!(answer.encode_for_plan(plan).unwrap(), trace.witness_result(plan).unwrap(), "{query}");
+        assert_eq!(
+            answer.encode_for_plan(plan).unwrap(),
+            trace.witness_result(plan).unwrap(),
+            "{query}"
+        );
     }
     if fixture["expected"]["result"]["Select"]["order"] == "Sequence" {
         // IRIs have no lexical order key in the proof table. Check the

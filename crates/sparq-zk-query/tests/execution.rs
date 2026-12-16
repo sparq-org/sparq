@@ -617,11 +617,11 @@ fn mixed_string_classes_execute_and_refuse_rebound_wrong_traces() {
     let cases = fixture_support::mixed_string_queries();
     let traces = cases
         .iter()
-        .map(|(query, expected, engine_expected)| {
+        .map(|(query, expected)| {
             let plan = lower(query, bounds).unwrap();
             let trace = evaluate(&plan, &[], &FixtureEncoder).unwrap();
             assert_eq!(trace.result, ResultValue::Ask(*expected), "{query}");
-            fixture_support::assert_engine(query, "", &ResultValue::Ask(*engine_expected));
+            fixture_support::assert_engine(query, "", &trace.result);
             (plan, trace)
         })
         .collect::<Vec<_>>();
@@ -655,9 +655,9 @@ fn mixed_string_classes_execute_and_refuse_rebound_wrong_traces() {
 
 #[test]
 #[ignore = "requires the pinned native query toolchain"]
-fn inactive_expression_rows_skip_values_but_active_capacity_still_refuses() {
+fn public_large_predicates_bind_active_and_empty_results() {
     let Some(gate) = support::gate(
-        "inactive_expression_rows_skip_values_but_active_capacity_still_refuses",
+        "public_large_predicates_bind_active_and_empty_results",
         &["nargo", "bb"],
     ) else {
         return;
@@ -667,11 +667,11 @@ fn inactive_expression_rows_skip_values_but_active_capacity_still_refuses() {
         quads_per_credential: 4,
         rows_per_table: 2,
     };
-    let query = "ASK {?s <urn:p> ?x FILTER((1000000000000000000 > 0) || true)}";
+    let query = "ASK {?s <urn:p> ?x FILTER((1000000000000000000 > 0) || false)}";
     let large = lower(query, bounds).unwrap();
-    let small = lower(&query.replace("1000000000000000000", "1"), bounds).unwrap();
+    let opposite = lower(&query.replace("> 0", "< 0"), bounds).unwrap();
+    assert_ne!(large.hash(), opposite.hash());
     let package = generate(&large).unwrap();
-    assert_eq!(package, generate(&small).unwrap());
     let empty = evaluate(&large, &[], &FixtureEncoder).unwrap();
     assert_eq!(empty.result, ResultValue::Ask(false));
     fixture_support::assert_engine(query, "", &empty.result);
@@ -683,28 +683,23 @@ fn inactive_expression_rows_skip_values_but_active_capacity_still_refuses() {
             "inactive_values",
         )
         .unwrap();
-    let data = vec![sparq_zk_query::interp::CredentialCells {
-        quads: vec![fixture_support::quad(
-            &fixture_support::iri("urn:s"),
-            &fixture_support::iri("urn:p"),
-            &fixture_support::integer(1),
-        )],
-    }];
-    assert!(matches!(
-        evaluate(&large, &data, &FixtureEncoder),
-        Err(sparq_zk_query::Error::Capacity(_))
-    ));
-    let active = evaluate(&small, &data, &FixtureEncoder).unwrap();
+    let rdf = "<urn:s> <urn:p> <urn:o> .";
+    let data = fixture_support::dataset(rdf).0;
+    let active = evaluate(&large, &data, &FixtureEncoder).unwrap();
     assert_eq!(active.result, ResultValue::Ask(true));
-    driver
-        .execute(
-            &prover_toml(&small, &data, &FixtureEncoder, &active, [7; 32], [3; 32]).unwrap(),
-            "active_values",
-        )
-        .unwrap();
-    let rebound = prover_toml(&large, &data, &FixtureEncoder, &active, [7; 32], [3; 32]).unwrap();
-    let error = driver.execute(&rebound, "active_capacity").unwrap_err();
-    assert!(error.to_string().contains("expression capacity"), "{error}");
+    fixture_support::assert_engine(query, rdf, &active.result);
+    let render =
+        |t: &Trace| prover_toml(&large, &data, &FixtureEncoder, t, [7; 32], [3; 32]).unwrap();
+    driver.execute(&render(&active), "active_values").unwrap();
+    let rejected = evaluate(&opposite, &data, &FixtureEncoder).unwrap();
+    assert_eq!(rejected.result, ResultValue::Ask(false));
+    fixture_support::assert_execution_refused(
+        &driver,
+        &render(&rejected),
+        "wrong_predicate",
+        "operator length",
+    );
+    fixture_support::assert_result_refused(&driver, &active, render);
     support::complete(gate);
 }
 
@@ -751,5 +746,90 @@ fn folded_arithmetic_executes_with_bound_tables_results_and_digest() {
         fixture_support::assert_result_refused(&driver, &trace, |t| render(t, [7; 32]));
         fixture_support::assert_digest_refused(&driver, &input, &render(&trace, [8; 32]));
     }
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn term_test_on_four_full_credentials_releases_sixty_four_rows() {
+    use sparq_zk_query::capacity::OpeningProfile;
+    use std::fmt::Write;
+
+    let Some(gate) = support::gate(
+        "term_test_on_four_full_credentials_releases_sixty_four_rows",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let bounds = Bounds {
+        credentials: 4,
+        quads_per_credential: 256,
+        rows_per_table: 64,
+    };
+    let query = "SELECT (isIRI(?x) AS ?iri) { <urn:subject> <urn:p> ?x }";
+    let plan = lower(query, bounds)
+        .unwrap()
+        .with_opening_profile(OpeningProfile::Wide);
+    let mut data = vec![];
+    let mut rdf = String::new();
+    for c in 0..bounds.credentials {
+        let mut doc = String::new();
+        // Only the final sixteen triples of each input match. The last
+        // credential supplies both 256-byte IRIs and 128-byte literals.
+        for n in 0..bounds.quads_per_credential {
+            let suffix = format!("{c}{n:03}");
+            if n < 240 {
+                writeln!(doc, "<urn:subject> <urn:other> <urn:noise{suffix}> .").unwrap();
+            } else if n % 2 == 0 {
+                let iri = format!("urn:{}{suffix}", "r".repeat(248));
+                assert_eq!(iri.len(), 256);
+                writeln!(doc, "<urn:subject> <urn:p> <{iri}> .").unwrap();
+            } else {
+                let literal = format!("{}{suffix}", "λ".repeat(62));
+                assert_eq!(literal.len(), 128);
+                writeln!(doc, "<urn:subject> <urn:p> \"{literal}\" .").unwrap();
+            }
+        }
+        // Rust checks the signatures. The operator circuit consumes the
+        // resulting cells and checks the dataset commitment and query.
+        let credential = authenticated::sign(&doc, c.into());
+        assert_eq!(
+            credential.issuer_root().unwrap(),
+            authenticated::issuer_root()
+        );
+        let cells = credential
+            .cells_with_profile(c, OpeningProfile::Wide)
+            .unwrap();
+        assert_eq!(cells.quads.len(), 256);
+        data.push(cells);
+        rdf.push_str(&doc);
+    }
+    let mut trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
+    fixture_support::assert_engine(query, &rdf, &trace.result);
+    let ResultValue::Select { rows, .. } = &trace.result else {
+        panic!("expected SELECT")
+    };
+    assert_eq!(rows.len(), 64);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row[0].same_term(rows[0][0]))
+            .count(),
+        32
+    );
+    let answer = trace.release(&plan, &[], &FixtureEncoder).unwrap();
+    assert_eq!(
+        answer.encode_for_plan(&plan).unwrap(),
+        trace.witness_result(&plan).unwrap()
+    );
+
+    let package = generate(&plan).unwrap();
+    let workspace = Workspace::new(&package);
+    let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+    let render =
+        |t: &Trace, digest| prover_toml(&plan, &data, &FixtureEncoder, t, digest, [3; 32]).unwrap();
+    let input = render(&trace, [7; 32]);
+    driver.execute(&input, "full_term_test").unwrap();
+    fixture_support::assert_result_refused(&driver, &trace, |t| render(t, [7; 32]));
+    fixture_support::assert_digest_refused(&driver, &input, &render(&trace, [8; 32]));
     support::complete(gate);
 }

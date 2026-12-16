@@ -392,34 +392,27 @@ fn closed_filter_folds_only_successful_public_arithmetic() {
     assert_eq!(three.hash(), four.hash());
     assert_eq!(generate(&three).unwrap(), generate(&four).unwrap());
     assert_ne!(three.parameters(), four.parameters());
-    let overflow = lower(
+    let (overflow, mut answer) = release(
         "SELECT ?x WHERE { VALUES ?x { 1 3 UNDEF } FILTER(?x + 0 < 9000000000000000 + 2) }",
-        B,
-    )
-    .unwrap();
+        "",
+    );
     assert_ne!(three.hash(), overflow.hash());
-    assert!(matches!(
-        evaluate(&overflow, &[], &SuiteEncoder),
-        Err(Error::Capacity(_))
-    ));
+    assert_eq!(rows(&mut answer).len(), 2);
     let (_, predicate, n) = filter("!(1 + 2 = 3 && 4 - 1 = 2)");
     assert_eq!(n, 3);
     assert!(matches!(
         predicate,
         Predicate::Expression(Expr::Term(Slot::Parameter(_)))
     ));
-    for expr in [
-        "9000000000000000 + 1 = 0",
-        "?x + 0 < 0.000000000000000001 * 0.1",
-        "?x * 5000000000000000 < 1 + 2",
-        "1 + 2 = 3 || ?x * 5000000000000000 < 3",
+    for (expr, count) in [
+        ("9000000000000000 + 1 = 0", 0),
+        ("?x + 0 < 0.000000000000000001 * 0.1", 0),
+        ("?x * 5000000000000000 < 1 + 2", 0),
+        ("1 + 2 = 3 || ?x * 5000000000000000 < 3", 1),
     ] {
         let q = format!("SELECT ?x WHERE {{ VALUES ?x {{ 3 }} FILTER({expr}) }}");
-        let plan = lower(&q, B).unwrap();
-        assert!(
-            matches!(evaluate(&plan, &[], &SuiteEncoder), Err(Error::Capacity(_))),
-            "{q}"
-        );
+        let (_, mut answer) = release(&q, "");
+        assert_eq!(rows(&mut answer).len(), count, "{q}");
     }
 }
 

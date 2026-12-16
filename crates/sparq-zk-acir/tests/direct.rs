@@ -49,6 +49,14 @@ fn same_shape_uses_same_bytecode_across_query_constants() {
 }
 
 #[test]
+fn noir_scalar_calls_remain_outside_the_direct_backend() {
+    let mut example = catalogue("bgp");
+    example["query"] = "ASK { ?s <urn:p> ?x FILTER(isNumeric(?x)) }".into();
+    let plan = fixture::plan(&example).unwrap();
+    assert!(matches!(emit(&plan, None), Err(Error::Unsupported(name)) if name == "ACIR scalar call"));
+}
+
+#[test]
 fn refuses_unsupported_path_before_proving() {
     let mut x = catalogue("bgp");
     x["query"] = "SELECT ?x WHERE { <urn:s> <urn:p>+ ?x }".into();

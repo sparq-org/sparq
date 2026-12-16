@@ -25,12 +25,13 @@ pub enum Predicate {
     Or(Box<Predicate>, Box<Predicate>),
 }
 
-/// Aggregates read a variable column; expression operands belong to lane D.
+/// Distinguish a missing variable from a failed aggregate expression.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupAggregate {
     pub variable: Var,
     pub kind: crate::interp_closed_group::AggregateKind,
     pub operand: Option<Var>,
+    pub expression: bool,
     pub distinct: bool,
 }
 
@@ -312,7 +313,9 @@ impl ClosedOperator {
                 w.id(aggregates.len() as u32);
                 for a in aggregates {
                     w.id(a.variable);
-                    w.byte(a.kind as u8);
+                    // Scalar plans encode the expression-error policy in
+                    // the high bit. Earlier variable-only plans retain their tag.
+                    w.byte((a.kind as u8) | (u8::from(a.expression) << 7));
                     w.optional(a.operand);
                     w.byte(u8::from(a.distinct));
                 }

@@ -394,26 +394,82 @@ fn long_object_profile_executes_a_suite_multikey_opening() {
         authenticated::issuer_root(),
     )
     .unwrap();
-    let package = sparq_zk_query::codegen::generate_suite_fixture(&plan).unwrap();
+    check_signed_object_opening(&plan, &input, 0);
+}
+
+fn check_signed_object_opening(plan: &sparq_zk_query::plan::Plan, input: &str, byte: usize) {
+    let package = sparq_zk_query::codegen::generate_suite_fixture(plan).unwrap();
     let workspace = fixture_support::Workspace::new(&package);
     let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
     let artifact = driver.compile().unwrap();
-    Layout::new(&plan)
+    Layout::new(plan)
         .audit_authenticated_artifact(
             &serde_json::from_slice(&std::fs::read(artifact).unwrap()).unwrap(),
         )
         .unwrap();
-    driver
-        .execute(&input, "long_object_multikey_honest")
-        .unwrap();
-    let mut altered = parse(&input);
-    altered["credential_0"][0]["object"]["lexical"][0] = json!(98);
+    driver.execute(input, "signed_object_honest").unwrap();
+    let mut altered = parse(input);
+    let target = &mut altered["credential_0"][0]["object"]["lexical"][byte];
+    *target = json!(target.as_u64().unwrap() ^ 1);
     assert!(
         driver
-            .execute(&render(&altered), "long_object_multikey_changed")
+            .execute(&render(&altered), "signed_object_changed")
             .is_err(),
-        "altered suite Multikey lexical accepted"
+        "altered signed object byte {byte} accepted"
     );
+}
+
+fn wide_iri_witness() -> (sparq_zk_query::plan::Plan, String) {
+    use sparq_zk_query::{capacity::OpeningProfile, interp::ResultValue};
+    let iri = format!("<urn:{}>", "r".repeat(252));
+    let source = format!("{iri} {iri} {iri} .");
+    let credential = authenticated::sign(&source, 0);
+    let cells = credential
+        .cells_with_profile(0, OpeningProfile::Wide)
+        .unwrap();
+    let query = "ASK { ?s ?p ?o FILTER(isIRI(?o)) }";
+    let plan = lower(
+        query,
+        Bounds {
+            credentials: 1,
+            quads_per_credential: 4,
+            rows_per_table: 2,
+        },
+    )
+    .unwrap()
+    .with_opening_profile(OpeningProfile::Wide);
+    let trace = evaluate(&plan, &[cells], &SuiteEncoder).unwrap();
+    assert_eq!(trace.result, ResultValue::Ask(true));
+    fixture_support::assert_engine(query, &source, &trace.result);
+    let input = prover_toml_authenticated(
+        &plan,
+        &[credential],
+        &trace,
+        [7; 32],
+        [3; 32],
+        authenticated::issuer_root(),
+    )
+    .unwrap();
+    (plan, input)
+}
+
+#[test]
+fn wide_profile_authenticates_full_length_iris_in_all_positions() {
+    wide_iri_witness();
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn wide_profile_checks_the_last_signed_iri_byte() {
+    let Some(gate) = support::gate(
+        "wide_profile_checks_the_last_signed_iri_byte",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let (plan, input) = wide_iri_witness();
+    check_signed_object_opening(&plan, &input, 255);
+    support::complete(gate);
 }
 
 fn incorrect_key_signed_witness(
@@ -722,6 +778,46 @@ fn read_site_keys_bind_complete_consumer_inputs_and_lexical_openings() {
             .execute(&incomplete_input, "omitted_matching_scan_row")
             .is_err());
     }
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn numeric_validity_checks_the_signed_lexical_form() {
+    let Some(gate) = support::gate(
+        "numeric_validity_checks_the_signed_lexical_form",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let query = "ASK { ?s <urn:p> ?x FILTER(isNumeric(?x)) }";
+    let witness = |value: &str, expected| {
+        let source =
+            format!(r#"<urn:s> <urn:p> "{value}"^^<http://www.w3.org/2001/XMLSchema#integer> ."#);
+        issuer_ask_witness(query, &source, 2, expected).unwrap()
+    };
+    let (plan, valid) = witness(&"9".repeat(65), true);
+    let (other, invalid) = witness("x", false);
+    assert_eq!(plan.hash(), other.hash());
+    let package = sparq_zk_query::codegen::generate(&plan).unwrap();
+    let workspace = fixture_support::Workspace::new(&package);
+    let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+    driver.execute(&valid, "valid_numeric").unwrap();
+    driver.execute(&invalid, "invalid_numeric").unwrap();
+    let mut forged = parse(&valid);
+    let (_, reads) = forged
+        .iter_mut()
+        .find(|(name, _)| name.starts_with("reads_"))
+        .unwrap();
+    reads[0][0]["lexical"][0] = json!(120);
+    let error = driver
+        .execute(&render(&forged), "forged_numeric")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("numeric class disagrees with lexical form"),
+        "{error}"
+    );
     support::complete(gate);
 }
 

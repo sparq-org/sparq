@@ -36,19 +36,6 @@ impl NumericCodec for Codec {
     }
     fn encode_numeric(&self, key: Word, decimal: bool) -> Result<Cell, Error> {
         let lexical = key_lexical(key, decimal)?;
-        // Mirror the exact scaled capacity used by the shared expression encoder.
-        let offset: Fr = "883423532389192164791648750371459257913741948437809479060803100646309888"
-            .parse()
-            .unwrap();
-        let n = field(key) - offset;
-        let magnitude = field_to_be_bytes_32(&if key < field_to_be_bytes_32(&offset) {
-            -n
-        } else {
-            n
-        });
-        if magnitude[..18] != [0; 18] {
-            return Err(Error::Capacity("aggregate numeric capacity".into()));
-        }
         let datatype = if decimal { "decimal" } else { "integer" };
         normalize(
             SuiteEncoder.encode(
@@ -92,7 +79,16 @@ pub(crate) fn evaluate(
         having: None,
         capacity,
     };
-    let errors = vec![vec![false; aggregates.len()]; input.rows.len()];
+    let errors = input
+        .rows
+        .iter()
+        .map(|row| {
+            aggregates
+                .iter()
+                .map(|a| a.expression && a.operand.as_ref().is_some_and(|v| !row[column(v)].bound))
+                .collect()
+        })
+        .collect::<Vec<_>>();
     let mut result = group(&normalized, &errors, &spec, &Codec)?;
     let lang = SuiteEncoder.encode(&oxrdf::Literal::from(0).into())?.lang;
     for r in &mut result.rows {

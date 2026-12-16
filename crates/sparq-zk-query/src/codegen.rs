@@ -525,6 +525,11 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             "    core::table::assert_ordered(t{result}, result);"
         )
         .unwrap(),
+        ResultForm::Select if ground_scalar_plan(plan) => writeln!(
+            source,
+            "    ops_core_expr::select_ground(t{result}, result);"
+        )
+        .unwrap(),
         ResultForm::Select => writeln!(source, "    ops_core::select(t{result}, result);").unwrap(),
     }
     let binder = match plan.form {
@@ -560,7 +565,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
          use core::table::{TermCell, Table};\n\
          use core::{ops_core, ops_core_statement};\n\n",
     );
-    if plan
+    if plan.scalar_program || plan
         .nodes
         .iter()
         .any(|node| matches!(node.operator, Operator::Filter(..) | Operator::Closed(_)))
@@ -581,6 +586,31 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     Ok(Package { name, files })
 }
 
+// Ground VALUES and deterministic scalar constructors cannot produce blank
+// nodes. Keep the full relabeling path whenever a source could supply one.
+fn ground_scalar_plan(plan: &Plan) -> bool {
+    use crate::plan_closed::ClosedOperator as C;
+    plan.scalar_program
+        && plan.nodes.iter().all(|node| {
+            matches!(
+                node.operator,
+                Operator::Unit
+                    | Operator::Values(_)
+                    | Operator::Project(_)
+                    | Operator::Filter(..)
+                    | Operator::Distinct(_)
+                    | Operator::Slice { .. }
+                    | Operator::Closed(
+                        C::Compute { .. }
+                            | C::Filter { .. }
+                            | C::Group { .. }
+                            | C::Extend { .. }
+                            | C::BindBoolean { .. }
+                    )
+            )
+        })
+}
+
 /// Complete source openings authenticate identity. Value consumers check their
 /// entire bounded input through the read-site adapter below.
 fn source_key_checks() -> bool {
@@ -592,12 +622,18 @@ fn source_key_checks() -> bool {
 pub(crate) fn read_columns(expr: &Expr, schema: &[Var]) -> Vec<usize> {
     let mut typed = BTreeMap::new();
     read_profiles(expr, &[], &mut typed);
-    schema.iter().enumerate().filter_map(|(i, v)| typed.contains_key(v).then_some(i)).collect()
+    schema
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| typed.contains_key(v).then_some(i))
+        .collect()
 }
 
 /// Value-read datatype profile bits, equal to `ops_core_suite::READ_*` in the Noir core.
 pub(crate) const READ_STRING: u32 = 1;
 pub(crate) const READ_ALL: u32 = 63;
+/// Validate lexical membership without requiring a representable scalar key.
+pub(crate) const READ_NUMERIC_VALID: u32 = 64;
 
 /// Reads only the constant's [`ConstantClass`], which `Plan::canonical_bytes` encodes.
 fn constant_profile(parameter: Option<&Parameter>) -> u32 {
@@ -614,37 +650,60 @@ fn constant_profile(parameter: Option<&Parameter>) -> u32 {
     }
 }
 
-/// Only ordering against a constant can narrow a variable's read profile.
-/// The hashed plan fixes the operator and constant class. Equality and IN need
-/// every typed key to distinguish an ill-typed literal from a disjoint value.
-/// Identity-only sites strip the plain-string bit after combining all uses.
+/// Ordering against a constant narrows the read to its datatype family.
+/// Term tests use identity or numeric validity. Equality and IN consume typed
+/// keys of the resulting terms. Identity-only sites strip the plain-string bit
+/// after combining all uses.
 pub(crate) fn read_profiles(expr: &Expr, parameters: &[Parameter], out: &mut BTreeMap<Var, u32>) {
-    let mut all = |v| {
-        out.insert(v, READ_ALL);
-    };
+    term_reads(expr, parameters, out, READ_ALL)
+}
+
+/// Track the consumer of a returned term. IF conditions always consume EBV.
+/// Branches and COALESCE arguments inherit the outer consumer, which can
+/// just copy an authenticated term, check numeric validity or need its key.
+pub(crate) fn term_reads(
+    expr: &Expr,
+    parameters: &[Parameter],
+    out: &mut BTreeMap<Var, u32>,
+    required: u32,
+) {
     match expr {
-        // These read authenticated term identity or boundness only. A
-        // nested expression can itself consume a value, e.g. IF's condition.
-        Expr::Call(op, args) if *op != TermOp::Numeric => {
+        Expr::Term(Slot::Variable(v)) if required != 0 => {
+            *out.entry(*v).or_default() |= required;
+        }
+        Expr::Term(_) => (),
+        Expr::Call(op, args) => {
             for (i, arg) in args.iter().enumerate() {
-                if (*op == TermOp::If && i == 0) || !matches!(arg, Expr::Term(_)) {
-                    read_profiles(arg, parameters, out);
-                }
+                let profile = match op {
+                    TermOp::Numeric => READ_NUMERIC_VALID,
+                    TermOp::If if i == 0 => READ_ALL,
+                    TermOp::If | TermOp::Coalesce => required,
+                    _ => 0,
+                };
+                term_reads(arg, parameters, out, profile);
             }
         }
-        Expr::Compare(op, a, b) if *op != Compare::Equal => match (&**a, &**b) {
-            (Expr::Term(Slot::Variable(v)), Expr::Term(Slot::Parameter(p)))
-            | (Expr::Term(Slot::Parameter(p)), Expr::Term(Slot::Variable(v))) => {
-                *out.entry(*v).or_default() |= constant_profile(parameters.get(*p as usize));
+        Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => {
+            if matches!(expr, Expr::Compare(op, ..) if *op != Compare::Equal) {
+                if let (Expr::Term(Slot::Variable(v)), Expr::Term(Slot::Parameter(p)))
+                | (Expr::Term(Slot::Parameter(p)), Expr::Term(Slot::Variable(v))) = (&**a, &**b)
+                {
+                    *out.entry(*v).or_default() |= constant_profile(parameters.get(*p as usize));
+                    return;
+                }
             }
-            _ => expr.visit_variables(&mut all),
-        },
-        Expr::And(a, b) | Expr::Or(a, b) => {
+            // A comparison of a predicate's Boolean result does not turn the
+            // predicate's input into a scalar read.
             read_profiles(a, parameters, out);
             read_profiles(b, parameters, out);
         }
-        Expr::Not(a) => read_profiles(a, parameters, out),
-        _ => expr.visit_variables(&mut all),
+        Expr::Not(a) | Expr::InList { value: a, .. } => read_profiles(a, parameters, out),
+        Expr::In(value, list) => {
+            read_profiles(value, parameters, out);
+            for arg in list {
+                read_profiles(arg, parameters, out);
+            }
+        }
     }
 }
 
@@ -718,7 +777,9 @@ fn expression(
 ) -> usize {
     let step = match e {
         Expr::Call(op, args) => {
-            let mut arg = args.iter().map(|e| expression(e, schema, parameters, indices, steps));
+            let mut arg = args
+                .iter()
+                .map(|e| expression(e, schema, parameters, indices, steps));
             let a = arg.next().expect("nonempty term instruction");
             Step {
                 op: *op as u8,
@@ -822,6 +883,35 @@ fn expression(
 #[cfg(test)]
 mod read_profile_tests {
     use super::*;
+
+    #[test]
+    fn branch_read_profiles_follow_the_result_consumer() {
+        let var = |v| Expr::Term(Slot::Variable(v));
+        let expr = Expr::Call(
+            TermOp::If,
+            vec![
+                var(0),
+                var(1),
+                Expr::Call(TermOp::Coalesce, vec![var(2), var(3)]),
+            ],
+        );
+        let mut reads = BTreeMap::new();
+        term_reads(&expr, &[], &mut reads, 0);
+        assert_eq!(reads, BTreeMap::from([(0, READ_ALL)]));
+        read_profiles(
+            &Expr::Call(TermOp::Numeric, vec![expr.clone()]),
+            &[],
+            &mut reads,
+        );
+        for v in 1..4 {
+            assert_eq!(reads[&v], READ_NUMERIC_VALID);
+        }
+        let mut ebv = BTreeMap::new();
+        read_profiles(&expr, &[], &mut ebv);
+        for v in 0..4 {
+            assert_eq!(ebv[&v], READ_ALL);
+        }
+    }
 
     #[test]
     fn ordering_against_either_temporal_constant_checks_both_keys() {

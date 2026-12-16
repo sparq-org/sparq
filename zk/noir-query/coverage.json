@@ -48,7 +48,10 @@
         "aggregate-min-max",
         "aggregate-average-value",
         "aggregate-sample-unambiguous",
-        "exists-joined-group-key"
+        "exists-joined-group-key",
+        "expr-group",
+        "expr-group-key",
+        "expr-group-promoted"
       ],
       "rejection_cases": [
         "reject-exists-aggregate-capture"
@@ -83,7 +86,9 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#bind",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "noir:ops_closed_bind_tests::bind_error_keeps_an_unbound_solution"
+        "noir:ops_closed_bind_tests::bind_error_keeps_an_unbound_solution",
+        "expr-bind-error",
+        "expr-mixed"
       ],
       "rejection_cases": [
         "noir:ops_closed_bind_tests::bind_boolean_wrong_result"
@@ -109,8 +114,11 @@
     {
       "id": "casts",
       "spec": "https://www.w3.org/TR/sparql11-query/#FunctionMapping",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-casts",
+        "expr-timestamp"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -135,7 +143,8 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#func-date-time",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "date-comparison"
+        "date-comparison",
+        "expr-calendar"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -156,7 +165,8 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "error-or-true",
-        "error-and-false"
+        "error-and-false",
+        "expr-branch"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -211,7 +221,11 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#evaluation",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "filter-error-removes-only-error-row"
+        "filter-error-removes-only-error-row",
+        "expr-in",
+        "expr-arithmetic-filter",
+        "expr-filter-width",
+        "expr-divide-filter"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -222,7 +236,12 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "in-match-survives-error",
-        "not-in-absent"
+        "not-in-absent",
+        "expr-test-filter",
+        "expr-identity",
+        "expr-branch",
+        "expr-in",
+        "expr-mixed"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -253,8 +272,10 @@
     {
       "id": "hash_functions",
       "spec": "https://www.w3.org/TR/sparql11-query/#func-hash",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-hashes"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -327,7 +348,17 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#func-numerics",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "numeric-unary"
+        "numeric-unary",
+        "expr-arithmetic",
+        "expr-rounding",
+        "expr-fixed",
+        "expr-bind-error",
+        "expr-arithmetic-filter",
+        "expr-filter-width",
+        "expr-mixed",
+        "expr-divide-filter",
+        "expr-precision",
+        "expr-group-key"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -510,8 +541,15 @@
     {
       "id": "string_functions",
       "spec": "https://www.w3.org/TR/sparql11-query/#func-strings",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-fixed",
+        "expr-constructors",
+        "expr-case",
+        "expr-parts",
+        "expr-search",
+        "expr-private-selection"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -545,8 +583,15 @@
     {
       "id": "term_functions",
       "spec": "https://www.w3.org/TR/sparql11-query/#func-isIRI",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-kinds",
+        "expr-test-filter",
+        "expr-identity",
+        "expr-fixed",
+        "expr-constructors",
+        "expr-lexical"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -681,24 +726,32 @@
     {
       "name": "BOUND",
       "group": "functional_forms",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-test-filter",
+        "expr-identity",
+        "expr-branch"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "IF",
       "group": "functional_forms",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-branch"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "COALESCE",
       "group": "functional_forms",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-branch"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -708,7 +761,9 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "in-match-survives-error",
-        "not-in-absent"
+        "not-in-absent",
+        "expr-in",
+        "expr-mixed"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -749,312 +804,401 @@
     {
       "name": "isIRI",
       "group": "term_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-kinds",
+        "expr-test-filter"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "isURI",
       "group": "term_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-kinds",
+        "expr-test-filter"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "isBlank",
       "group": "term_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-kinds",
+        "expr-test-filter"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "isLiteral",
       "group": "term_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-kinds",
+        "expr-test-filter"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "isNumeric",
       "group": "term_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-kinds",
+        "expr-test-filter"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "STR",
       "group": "term_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-lexical"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "LANG",
       "group": "term_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-lexical"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "DATATYPE",
       "group": "term_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-lexical"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "IRI",
       "group": "term_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-fixed"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "URI",
       "group": "term_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-fixed"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "STRDT",
       "group": "term_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-fixed",
+        "expr-constructors"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "STRLANG",
       "group": "term_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-constructors"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "sameTerm",
       "group": "term_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-kinds",
+        "expr-test-filter",
+        "expr-identity"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "STRLEN",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-case"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "SUBSTR",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-parts"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "UCASE",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-case",
+        "expr-private-selection"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "LCASE",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-case"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "STRSTARTS",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-search"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "STRENDS",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-search"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "CONTAINS",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-search"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "STRBEFORE",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-parts"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "STRAFTER",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-parts"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "ENCODE_FOR_URI",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-case"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "CONCAT",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-fixed",
+        "expr-parts"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "LANGMATCHES",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-constructors"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "REGEX",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-search"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "REPLACE",
       "group": "string_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-search",
+        "expr-private-selection"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "ABS",
       "group": "numeric_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-rounding"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "ROUND",
       "group": "numeric_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-rounding"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "CEIL",
       "group": "numeric_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-rounding"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "FLOOR",
       "group": "numeric_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-rounding"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "YEAR",
       "group": "date_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-calendar"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "MONTH",
       "group": "date_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-calendar"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "DAY",
       "group": "date_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-calendar"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "HOURS",
       "group": "date_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-calendar"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "MINUTES",
       "group": "date_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-calendar"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "SECONDS",
       "group": "date_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-calendar"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "TIMEZONE",
       "group": "date_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-calendar"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "TZ",
       "group": "date_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-calendar"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -1077,80 +1221,100 @@
     {
       "name": "SHA256",
       "group": "hash_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-hashes"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "SHA384",
       "group": "hash_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-hashes"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "SHA512",
       "group": "hash_functions",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-hashes"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "xsd:integer",
       "group": "casts",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-casts"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "xsd:decimal",
       "group": "casts",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-casts"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "xsd:float",
       "group": "casts",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-casts"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "xsd:double",
       "group": "casts",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-casts"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "xsd:string",
       "group": "casts",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-casts"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "xsd:boolean",
       "group": "casts",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-casts"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "xsd:dateTime",
       "group": "casts",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-timestamp"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -1197,40 +1361,52 @@
     {
       "name": "COUNT",
       "group": "aggregates",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-group-key"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "SUM",
       "group": "aggregates",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-group",
+        "expr-group-promoted"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "MIN",
       "group": "aggregates",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-group"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "MAX",
       "group": "aggregates",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-group"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "AVG",
       "group": "aggregates",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "expr-group",
+        "expr-group-promoted"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -1985,6 +2161,14 @@
       "status": "passing"
     },
     {
+      "id": "expr-filter-width",
+      "status": "passing"
+    },
+    {
+      "id": "expr-mixed",
+      "status": "passing"
+    },
+    {
       "id": "expr-divide-filter",
       "status": "passing"
     },
@@ -1998,6 +2182,10 @@
     },
     {
       "id": "expr-group-key",
+      "status": "passing"
+    },
+    {
+      "id": "expr-group-promoted",
       "status": "passing"
     },
     {

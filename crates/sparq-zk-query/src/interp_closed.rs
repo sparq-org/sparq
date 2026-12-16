@@ -224,7 +224,8 @@ pub(super) fn evaluate(
                 let mut result: Row = vars.iter().map(|v| lookup(source, row, *v)).collect();
                 for (var, expr) in bindings {
                     let column = vars.iter().position(|v| v == var).expect("computed column");
-                    result[column] = eval::<false>(expr, source, row, params, &plan.parameters)?.cell()?;
+                    result[column] =
+                        eval::<false>(expr, source, row, params, &plan.parameters)?.cell()?;
                 }
                 output.push(result);
             }

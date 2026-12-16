@@ -30,6 +30,44 @@ fn steps(e: &Expr, vars: &[Var], ids: &[u32], plan: &Plan) -> String {
     expression(e, vars, ids, &indices, &mut out);
     array(out.iter().map(Step::source))
 }
+// A chain of IF(same identity, constant, next) over one column can use
+// one bounded lookup. More complex trees use the same step program as FILTER.
+fn public_column(expr: &Expr, input: NodeId, schema: &[Var], ids: &[u32]) -> Option<String> {
+    let constant = |e: &Expr| match e {
+        Expr::Term(Slot::Parameter(p)) => Some(term(*p, ids)),
+        Expr::Term(Slot::Variable(v)) if !schema.contains(v) => {
+            Some("core::table::unbound()".into())
+        }
+        _ => None,
+    };
+    let mut rest = expr;
+    let mut pairs = vec![];
+    let mut column = None;
+    while let Expr::Call(TermOp::If, args) = rest {
+        let [Expr::Call(TermOp::Matches, test), value, next] = args.as_slice() else {
+            return None;
+        };
+        let [Expr::Term(Slot::Variable(var)), key] = test.as_slice() else {
+            return None;
+        };
+        let index = schema.iter().position(|v| v == var)?;
+        if column.replace(index).is_some_and(|prior| prior != index) {
+            return None;
+        }
+        pairs.push(array([constant(key)?, constant(value)?]));
+        rest = next;
+    }
+    let default = constant(rest)?;
+    Some(if let Some(column) = column {
+        format!(
+            "ops_core_expr::lookup(t{input}, {column}, {}, {default})",
+            array(pairs)
+        )
+    } else {
+        format!("ops_core_expr::constant(t{input}, {default})")
+    })
+}
+
 pub(super) fn generate(
     op: &C,
     i: usize,
@@ -173,11 +211,21 @@ pub(super) fn generate(
             for (v, expr) in bindings {
                 let target = vars.iter().position(|x| x == v).expect("computed column");
                 targets.push(target.to_string());
-                let program = steps(expr, schema(*input), ids, plan);
-                values.push(format!("ops_core_expr::terms(t{input}, parameters, indices, {program})"));
+                values.push(
+                    public_column(expr, *input, schema(*input), ids).unwrap_or_else(|| {
+                        let program = steps(expr, schema(*input), ids, plan);
+                        format!("ops_core_expr::terms(t{input}, parameters, indices, {program})")
+                    }),
+                );
             }
-            writeln!(out, "    core::ops_closed_extend::computed(t{input}, {}, {}, {}, t{i});",
-                cols(*input), array(targets), array(values)).unwrap();
+            writeln!(
+                out,
+                "    core::ops_closed_extend::computed(t{input}, {}, {}, {}, t{i});",
+                cols(*input),
+                array(targets),
+                array(values)
+            )
+            .unwrap();
         }
         C::Extend {
             input,
@@ -490,11 +538,16 @@ fn group_source(
             a.distinct
         )
     }));
-    writeln!(
-        out,
-        "    core::ops_closed_group_plan::group(t{input}, t{i}, {columns}, {specs});"
-    )
-    .unwrap();
+    if aggregates.iter().any(|a| a.expression) {
+        let flags = array(aggregates.iter().map(|a| a.expression.to_string()));
+        writeln!(out, "    core::ops_closed_group_plan::expressions(t{input}, t{i}, {columns}, {specs}, {flags});").unwrap();
+    } else {
+        writeln!(
+            out,
+            "    core::ops_closed_group_plan::group(t{input}, t{i}, {columns}, {specs});"
+        )
+        .unwrap();
+    }
 }
 
 fn scan_source(

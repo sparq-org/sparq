@@ -193,8 +193,13 @@ impl Trace {
         // are discarded. Only identities present in the result are released.
         let mut vocabulary = vocabulary.to_vec();
         for (node, table) in plan.nodes().iter().zip(&self.tables) {
-            use crate::{interp_closed_group::AggregateKind, plan::Operator, plan_closed::ClosedOperator};
-            if let Operator::Closed(ClosedOperator::Group { keys, aggregates, .. }) = &node.operator {
+            use crate::{
+                interp_closed_group::AggregateKind, plan::Operator, plan_closed::ClosedOperator,
+            };
+            if let Operator::Closed(ClosedOperator::Group {
+                keys, aggregates, ..
+            }) = &node.operator
+            {
                 for (i, agg) in aggregates.iter().enumerate() {
                     if matches!(agg.kind, AggregateKind::Sum | AggregateKind::Avg) {
                         for row in &table.rows {

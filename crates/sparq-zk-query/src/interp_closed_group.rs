@@ -154,9 +154,12 @@ fn numeric_contract(c: Cell, key: Word, decimal: bool, types: NumericTypes) -> R
     Ok(())
 }
 
-fn check_magnitude(magnitude: Fr) -> Result<(), Error> {
+// A signed 64-bit input scaled by 10^18 fits in 124 bits. Up to 64
+// contributions require six extra bits, still well below the field modulus.
+fn check_magnitude(magnitude: Fr, bits: usize) -> Result<(), Error> {
     let bytes = field_to_be_bytes_32(&magnitude);
-    if bytes[..18] != [0; 18] {
+    let top = (256 - bits) / 8;
+    if bytes[..top].iter().any(|&b| b != 0) || bytes[top] >> (bits % 8) != 0 {
         return Err(Error::Capacity(
             "aggregate numeric capacity or precision".into(),
         ));
@@ -165,7 +168,7 @@ fn check_magnitude(magnitude: Fr) -> Result<(), Error> {
 }
 fn check_total(n: Fr) -> Result<(), Error> {
     let key = field_to_be_bytes_32(&(field(offset()) + n));
-    check_magnitude(if key < offset() { -n } else { n })
+    check_magnitude(if key < offset() { -n } else { n }, 130)
 }
 fn numeric(key: Fr, decimal: bool, codec: &impl NumericCodec) -> Result<Cell, Error> {
     let key = field_to_be_bytes_32(&key);
@@ -191,12 +194,12 @@ fn integer_key(c: Cell, types: NumericTypes) -> Result<Fr, Error> {
     }
     let n = field(c.key) - field(offset());
     let magnitude = if c.key < offset() { -n } else { n };
-    check_magnitude(magnitude)?;
+    check_magnitude(magnitude, 124)?;
     if c.dt == types.decimal_dt {
         return Ok(n);
     }
-    let quotient = field_to_be_bytes_32(&(magnitude / Fr::from(SCALE)));
-    if quotient[..9] != [0; 9] || quotient[9] >= 16 {
+    let (_, fraction) = div_small(field_to_be_bytes_32(&magnitude), SCALE);
+    if fraction != 0 {
         return Err(Error::Invalid("aggregate integer key is fractional".into()));
     }
     Ok(n)
@@ -253,9 +256,7 @@ fn aggregate(
     }
     if matches!(spec.kind, K::Sum | K::Avg) {
         let mut sum = Fr::from(0);
-        let mut error = selected
-            .iter()
-            .any(|&i| errors[i][index] || !value(i).bound);
+        let mut error = selected.iter().any(|&i| errors[i][index]);
         for &c in &vals {
             if c.kind == 3 && matches!(c.key_class, 1 | 2 | 127) {
                 sum += integer_key(c, codec.types())?;
@@ -264,25 +265,24 @@ fn aggregate(
                 error = true;
             }
         }
-        // The Recommendation explicitly defines AVG(M)=0 when Count(M)=0.
-        if spec.kind == K::Avg && vals.is_empty() {
-            return numeric(field(offset()), false, codec);
-        }
         if error {
             return Ok(Cell::default());
         }
+        if spec.kind == K::Avg && vals.is_empty() {
+            return numeric(field(offset()), false, codec);
+        }
         let decimal = spec.kind == K::Avg && !vals.is_empty()
             || vals.iter().any(|c| c.dt == codec.types().decimal_dt);
-        let divisor = if spec.kind == K::Avg && !vals.is_empty() {
-            vals.len()
-        } else {
-            1
-        };
-        return numeric(
-            field(offset()) + sum / Fr::from(divisor as u64),
-            decimal,
-            codec,
-        );
+        if spec.kind == K::Avg {
+            // Match Dec::checked_div, rounding ties away from zero at scale 18.
+            let negative = field_to_be_bytes_32(&(field(offset()) + sum)) < offset();
+            let magnitude = if negative { -sum } else { sum };
+            let divisor = vals.len() as u64;
+            let (quotient, remainder) = div_small(field_to_be_bytes_32(&magnitude), divisor);
+            let rounded = field(quotient) + Fr::from(u64::from(remainder * 2 >= divisor));
+            sum = if negative { -rounded } else { rounded };
+        }
+        return numeric(field(offset()) + sum, decimal, codec);
     }
     if matches!(spec.kind, K::Min | K::Max) {
         for &v in &vals {
@@ -290,13 +290,6 @@ fn aggregate(
             for &other in &vals {
                 order_pair(v, other)?;
             }
-        }
-        // Use the error-propagating ToList reading of the published algebra.
-        if selected
-            .iter()
-            .any(|&i| errors[i][index] || !value(i).bound)
-        {
-            return Ok(Cell::default());
         }
     }
     let direction = if spec.kind == K::Min {
@@ -350,7 +343,7 @@ pub fn group(
     use AggregateKind as K;
     let width = spec.input_width;
     table_shape(input, width)?;
-    if input.rows.len() > 32 {
+    if input.rows.len() > 64 {
         return Err(Error::Capacity("integer accumulator capacity".into()));
     }
     if errors.len() != input.rows.len() || errors.iter().any(|r| r.len() != spec.aggregates.len()) {

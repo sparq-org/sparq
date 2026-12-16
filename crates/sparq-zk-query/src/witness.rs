@@ -761,10 +761,11 @@ fn render_slots(
             if columns.is_empty() {
                 continue;
             }
+            let profiles = crate::codegen::filter_read_profiles(plan, input as u32, expr, &columns);
             let mut reads = Vec::new();
             for r in 0..plan.nodes()[input].output.capacity as usize {
                 let mut row = Vec::new();
-                for &column in &columns {
+                for (&column, &profile) in columns.iter().zip(&profiles) {
                     let cell = trace.tables[input].rows.get(r).map(|row| row[column]);
                     let term = if let Some(cell) = cell.filter(|c| {
                         c.bound
@@ -783,7 +784,11 @@ fn render_slots(
                     } else {
                         None
                     };
-                    row.push(value_read_opening(term.as_ref(), opening.object as usize)?);
+                    row.push(value_read_opening(
+                        term.as_ref(),
+                        opening.object as usize,
+                        profile,
+                    )?);
                 }
                 reads.push(serde_json::Value::Array(row));
             }
@@ -803,7 +808,11 @@ fn render_slots(
 pub(crate) fn value_read_opening(
     term: Option<&oxrdf::Term>,
     capacity: usize,
+    profile: u32,
 ) -> Result<serde_json::Value, Error> {
+    if profile == crate::codegen::READ_NUMERIC_VALID {
+        return term_opening_with_capacity(term, capacity);
+    }
     if let Some(oxrdf::Term::Literal(literal)) = term {
         match literal.datatype().as_str() {
             "http://www.w3.org/2001/XMLSchema#string" => {}

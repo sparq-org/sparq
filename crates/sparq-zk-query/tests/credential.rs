@@ -303,7 +303,7 @@ fn per_credential_limits_are_checked_before_the_result_and_bind_the_statement() 
 }
 
 #[test]
-fn suite_value_keys_preserve_false_ebv_and_refuse_pending_lexical_ebv() {
+fn suite_value_keys_and_public_lexical_ebv_match_the_engine() {
     use sparq_zk_query::interp::EncodeTerm;
     let integer = oxrdf::Literal::new_typed_literal(
         "0",
@@ -320,11 +320,12 @@ fn suite_value_keys_preserve_false_ebv_and_refuse_pending_lexical_ebv() {
             ResultValue::Ask(false)
         );
     }
-    let plan = lower("ASK {VALUES ?x {\"word\"@en} FILTER(?x)}", B).unwrap();
-    assert_eq!(
-        evaluate(&plan, &[], &SuiteEncoder).unwrap_err(),
-        Error::Unsupported("language-tagged effective boolean value".into())
-    );
+    for text in [r#""word"@en"#, r#"""@en"#] {
+        let query = format!("ASK {{VALUES ?x {{{text}}} FILTER(?x)}}");
+        let plan = lower(&query, B).unwrap();
+        let trace = evaluate(&plan, &[], &SuiteEncoder).unwrap();
+        fixture_support::assert_engine(&query, "", &trace.result);
+    }
 }
 
 #[test]
@@ -975,5 +976,47 @@ fn issuer_suites_require_a_time_zone_on_the_creation_time() {
                 .cells_with_profile(0, OpeningProfile::Extended)
                 .unwrap();
         }
+    }
+}
+
+#[test]
+fn numeric_tests_keep_validity_separate_from_scalar_capacity() {
+    let source = format!(
+        r#"<urn:a> <urn:p> "{}"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<urn:b> <urn:p> "not-a-number"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<urn:c> <urn:p> "NaN"^^<http://www.w3.org/2001/XMLSchema#double> .
+<urn:d> <urn:p> "9223372036854775807"^^<http://www.w3.org/2001/XMLSchema#long> ."#,
+        "9".repeat(65)
+    );
+    let data = [authenticated::canonical_sign(&source, 0)];
+    let policy = authenticated::canonical_policy();
+    let public = sparq_zk_query::envelope_policy::derive(&policy)
+        .unwrap()
+        .into();
+    let dataset =
+        sparq_zk_query::credential::assemble_issuer_dataset(&data, &policy.trust_members, [7; 32])
+            .unwrap();
+    for query in [
+        "SELECT ?s WHERE { ?s <urn:p> ?x FILTER(isNumeric(?x)) }",
+        "SELECT ?s WHERE { ?s <urn:p> ?x FILTER(isNumeric(?x) = true) }",
+        "SELECT ?s WHERE { ?s <urn:p> ?x FILTER(isNumeric(?x) IN (true)) }",
+        "SELECT ?s WHERE { ?s <urn:p> ?x FILTER(BOUND(?x) && isLiteral(?x)) }",
+        "SELECT ?s (isNumeric(?x) AS ?ok) WHERE { ?s <urn:p> ?x }",
+    ] {
+        let plan = lower(
+            query,
+            Bounds {
+                quads_per_credential: 8,
+                ..B
+            },
+        )
+        .unwrap();
+        let trace =
+            sparq_zk_query::interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+        fixture_support::assert_engine(query, &source, &trace.result);
+        sparq_zk_query::witness::prover_toml_authenticated_with_envelope(
+            &plan, &data, &trace, [7; 32], [3; 32], &public,
+        )
+        .unwrap();
     }
 }

@@ -1,7 +1,15 @@
 # Native query tests use the shared toolchain gate and runtime ledger.
 live tests/coverage.rs::corpus_cases_execute_with_engine_expected_result_and_altered_witness_controls
 live tests/coverage.rs::optional_exists_package_witness_controls
-live tests/coverage.rs::expression_corpus_executes_with_altered_witness_controls
+live tests/coverage.rs::expression_corpus_promoted
+live tests/coverage.rs::expression_corpus_constants
+live tests/coverage.rs::expression_corpus_conditions
+live tests/coverage.rs::expression_corpus_arithmetic
+live tests/coverage.rs::expression_corpus_grouping
+live tests/coverage.rs::expression_corpus_temporal
+live tests/coverage.rs::expression_corpus_casts
+live tests/coverage.rs::expression_corpus_strings
+live tests/coverage.rs::expression_corpus_search
 live tests/coverage.rs::construct_corpus_executes_with_altered_witness_controls
 live tests/coverage.rs::property_path_corpus_executes_with_altered_witness_controls
 live tests/execution.rs::generated_n0_shapes_execute_with_exact_table_controls
@@ -29,6 +37,8 @@ live tests/authentication.rs::suite_constant_scan_preserves_literal_identity
 live tests/authentication.rs::read_site_keys_bind_complete_consumer_inputs_and_lexical_openings
 live tests/authentication.rs::scoped_positive_object_witnesses
 live tests/authentication.rs::optional_graph_and_binding_witnesses
+live tests/authentication.rs::numeric_validity_checks_the_signed_lexical_form
+live tests/authentication.rs::wide_profile_checks_the_last_signed_iri_byte
 live tests/authentication.rs::mixed_arithmetic_predicate_executes_with_authenticated_reads
 live tests/authentication.rs::closed_arithmetic_executes_exact_public_subtype_read
 live tests/authentication.rs::request_values_use_exact_verifier_encoded_keys_without_private_openings
@@ -37,7 +47,7 @@ live tests/execution.rs::constant_membership_length_is_data_and_inactive_values_
 live src/lower/expr_live_targets.rs::noir_target_queries_match_host_mirror
 live tests/execution.rs::folded_arithmetic_executes_with_bound_tables_results_and_digest
 live tests/execution.rs::mixed_string_classes_execute_and_refuse_rebound_wrong_traces
-live tests/execution.rs::inactive_expression_rows_skip_values_but_active_capacity_still_refuses
+live tests/execution.rs::public_large_predicates_bind_active_and_empty_results
 live src/lower/expr_functions_tests.rs::noir_function_samples_match_host_mirror
 live tests/authentication.rs::authenticated_mixed_temporal_ordering_preserves_expression_errors
 live tests/authentication.rs::authenticated_temporal_ranges_use_the_checked_scalar_payload
@@ -101,3 +111,4 @@ live tests/solid_paths.rs::pq_checks_released_message
 live tests/solid_paths.rs::pq_checks_released_key
 live tests/solid_paths.rs::pq_checks_signed_holder_literal
 live tests/solid_paths.rs::pq_checks_issuer_membership
+live tests/execution.rs::term_test_on_four_full_credentials_releases_sixty_four_rows

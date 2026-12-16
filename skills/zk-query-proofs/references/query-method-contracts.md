@@ -412,11 +412,11 @@ For two distinct literal terms, equality raises an expression error if either
 literal has an unsupported datatype or its lexical form is invalid for its
 datatype. Negation preserves that error. Well-typed literals compare by value
 with numeric promotion. Language strings require identical text and language tag.
-Disjoint supported families compare false, as does an IRI or blank node compared
-with a literal. These rules apply to FILTER, IN, BIND and released expressions.
-The engine still reports an error for some plain-string comparisons with
-numbers, dates or booleans. Identity tokens cannot supply lexical input to
-string functions.
+An IRI or blank node compares unequal to a literal. A language string compares
+unequal to a plain string or number. Comparing a plain string with a number,
+date or boolean raises an expression error. These rules apply to FILTER, IN,
+BIND and released expressions. Identity tokens cannot supply lexical input
+to string functions.
 
 The query proof tests default to `SPARQ_NOIR_QUERY_PROOF_PROFILE=full`.
 `smoke` selects a small authenticated ASK sample for hosted CI. Unknown values
@@ -718,14 +718,16 @@ The holder refuses an unsupported private datatype before proving with
 
 Unary signs apply only after lexical validation. An invalid numeric operand
 raises a SPARQL expression error, which a surrounding AND or OR can mask.
-Representable float and double operands refuse with `floating-point arithmetic`.
-An unrepresentable key, including a variable bound to NaN, triggers a
-numeric capacity refusal.
+Use constants or finite public `VALUES` inputs for floats, doubles and
+predicates beyond the exact key range. Lowering binds each public outcome
+in the scalar plan. The private exact arithmetic relation requires
+representable integers or decimals.
 
-A successful numeric result compares unequal to an IRI, blank node, string
-(including a language string), boolean or temporal literal in either operand
-order. Ordering against these terms produces a type error, as does using
-a resource inside arithmetic. Errors inside the arithmetic still propagate.
+A successful numeric result compares unequal to an IRI, blank node or language
+string. Equality against a plain string, boolean or temporal literal raises an
+expression error in either operand order. Ordering against these terms produces
+a type error, as does using a resource inside arithmetic. Errors inside the
+arithmetic still propagate.
 
 The closed profile admits correlated EXISTS and NOT EXISTS in boolean FILTER,
 BIND and OPTIONAL conditions, implicit-group MIN/COUNT expressions, exact

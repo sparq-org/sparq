@@ -117,13 +117,19 @@ export async function agreement({ root, directory, nargo, bb }) {
   await compilerControl({ directory, nargo, bb, equalArtifacts, equalKeys });
   const table = JSON.parse(readFileSync(new URL('../assets/catalogue.json', import.meta.url)));
   const manifest = JSON.parse(readFileSync(join(root, 'zk/noir-query/coverage.json')));
+  const corpus = JSON.parse(readFileSync(join(root, 'zk/sparql-evaluator/fixtures/conformance/cases.json')));
+  corpus.cases.push(...JSON.parse(readFileSync(join(root, 'zk/noir-query', manifest.evidence.compiler_fixtures))));
   const replaced = new Set();
   for (const name of readdirSync(join(root, 'zk/noir-query/coverage.d')).sort()) if (name.endsWith('.json')) {
     const fragment = JSON.parse(readFileSync(join(root, 'zk/noir-query/coverage.d', name)));
+    corpus.cases.push(...(fragment.fixtures ?? []));
     for (const row of fragment.cases || []) { assert(!replaced.has(row.id), 'conflicting coverage fragment'); replaced.add(row.id); const index = manifest.cases.findIndex(c => c.id === row.id); assert(index >= 0); manifest.cases[index] = row; }
   }
-  const corpus = JSON.parse(readFileSync(join(root, 'zk/sparql-evaluator/fixtures/conformance/cases.json')));
-  corpus.cases.push(...JSON.parse(readFileSync(join(root, 'zk/noir-query', manifest.evidence.compiler_fixtures))));
+  const fixtures = new Map();
+  for (const fixture of corpus.cases) {
+    assert(!fixtures.has(fixture.id), `duplicate coverage fixture: ${fixture.id}`);
+    fixtures.set(fixture.id, fixture);
+  }
   const sources = JSON.parse(readFileSync(new URL('../assets/sources.json', import.meta.url))).files;
   const crsPins = readFileSync(new URL('../assets/crs.pins.json', import.meta.url));
   const crsPoints = JSON.parse(crsPins)['bn254_g1.dat'].bytes / 64 - 1;
@@ -173,7 +179,7 @@ export async function agreement({ root, directory, nargo, bb }) {
   const results = checkPrograms(claims, {
     directory,
     prepare(claim) {
-      const fixture = corpus.cases.find(c => c.id === claim.id); assert(fixture, 'manifest fixture absent');
+      const fixture = fixtures.get(claim.id); assert(fixture, 'manifest fixture absent');
       const generated = JSON.parse(host.hostCall('testOperatorFixture', JSON.stringify({ query: fixture.query, bounds: { credentials: 1, quadsPerCredential: 16, rowsPerTable: 16 }, generateOnly: true })));
       return { name: generated.name, files: { ...sources, ...generated.files } };
     },

@@ -5,11 +5,13 @@
 use super::{closed, Builder};
 use crate::{
     plan::{Expr, NodeId, Operator, Parameter, ParameterId, Slot, TermOp, Var},
-    plan_closed::ClosedOperator as C,
+    plan_closed::{ClosedOperator as C, Predicate},
     Error,
 };
 use spargebra::{
-    algebra::{Expression as E, Function as F, GraphPattern as G},
+    algebra::{
+        AggregateExpression, AggregateFunction, Expression as E, Function as F, GraphPattern as G,
+    },
     term::{GroundTerm, Variable},
 };
 
@@ -109,7 +111,18 @@ fn pure(e: &E) -> bool {
     }
 }
 
+fn public_graph() -> Result<sparq_core::Graph, Error> {
+    sparq_core::Graph::load_str("", "ntriples").map_err(|e| Error::Invalid(e.to_string()))
+}
+
 type Domain = Vec<Vec<Option<ParameterId>>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Consumer {
+    Term,
+    Boolean,
+    Arithmetic,
+}
 
 impl Builder {
     pub(super) fn call(&mut self, op: TermOp, args: Vec<Expr>) -> Expr {
@@ -147,6 +160,22 @@ impl Builder {
         )
     }
 
+    pub(super) fn coalesce(
+        &mut self,
+        args: &[E],
+        lower: impl Fn(&mut Self, &E) -> Result<Expr, Error>,
+    ) -> Result<Expr, Error> {
+        let (last, prefix) = args
+            .split_last()
+            .ok_or_else(|| Error::Unsupported("empty COALESCE".into()))?;
+        let mut value = lower(self, last)?;
+        for arg in prefix.iter().rev() {
+            let first = lower(self, arg)?;
+            value = self.call(TermOp::Coalesce, vec![first, value]);
+        }
+        Ok(value)
+    }
+
     fn scalar(&mut self, e: &E, input: NodeId) -> Result<Expr, Error> {
         match e {
             E::If(c, yes, no) => {
@@ -155,68 +184,101 @@ impl Builder {
                 let no = self.scalar(no, input)?;
                 Ok(self.call(TermOp::If, vec![c, yes, no]))
             }
-            E::Coalesce(args) => {
-                let mut args = args.iter().rev();
-                let mut value = self.scalar(
-                    args.next()
-                        .ok_or_else(|| Error::Unsupported("empty COALESCE".into()))?,
-                    input,
-                )?;
-                for arg in args {
-                    let first = self.scalar(arg, input)?;
-                    value = self.call(TermOp::Coalesce, vec![first, value]);
-                }
-                Ok(value)
-            }
-            _ => self.with_public_fallback(e, input, false),
+            E::Coalesce(args) => self.coalesce(args, |builder, arg| builder.scalar(arg, input)),
+            _ => self.scalar_expression(e, input, Consumer::Term),
         }
     }
 
     pub(super) fn filter_expression(&mut self, e: &E, input: NodeId) -> Result<Expr, Error> {
-        let mut reads = vec![];
-        closed::expression_variables(e, &mut reads);
-        if reads.is_empty() && pure(e) && matches!(e, E::And(..) | E::Or(..) | E::Equal(..)) {
-            let parameters = self.plan.parameters.len();
-            let folded = self.plan.folded_terms.len();
-            let value = self.with_public_fallback(e, input, true)?;
-            // An entirely public expression may compare values outside the
-            // scalar key representation (for example a cast to double).
-            if self.plan.folded_terms.len() != folded
-                && crate::interp::constant_ebv(&value, &self.plan.parameters).is_err()
-            {
-                self.plan.parameters.truncate(parameters);
-                self.plan.folded_terms.truncate(folded);
-                let ebv = E::Not(Box::new(E::Not(Box::new(e.clone()))));
-                return self.specialize(ebv, vec![], &[], vec![vec![]]);
-            }
-            return Ok(value);
-        }
-        self.with_public_fallback(e, input, true)
+        self.scalar_expression(e, input, Consumer::Boolean)
     }
 
-    fn with_public_fallback(&mut self, e: &E, input: NodeId, ebv: bool) -> Result<Expr, Error> {
-        let start = self.plan.parameters.len();
-        let names = self.plan.variable_names.len();
-        let folded = self.plan.folded_terms.len();
-        let refusal = match self.expression(e) {
-            Err(err @ Error::Unsupported(_)) if pure(e) => err,
-            result => return result,
+    fn scalar_expression(&mut self, e: &E, input: NodeId, usage: Consumer) -> Result<Expr, Error> {
+        let Predicate::Expression(expr) = self.with_public_fallback(e, input, usage)? else {
+            unreachable!("only arithmetic comparisons use the closed arithmetic evaluator")
         };
-        self.plan.parameters.truncate(start);
-        self.plan.variable_names.truncate(names);
-        self.plan.folded_terms.truncate(folded);
+        Ok(expr)
+    }
+
+    pub(super) fn arithmetic_predicate(
+        &mut self,
+        e: &E,
+        input: NodeId,
+    ) -> Result<Predicate, Error> {
+        self.with_public_fallback(e, input, Consumer::Arithmetic)
+    }
+
+    fn with_public_fallback(
+        &mut self,
+        e: &E,
+        input: NodeId,
+        usage: Consumer,
+    ) -> Result<Predicate, Error> {
+        let start = self.plan.parameters.len();
+        let folded = self.plan.folded_terms.len();
+        let direct = match usage {
+            Consumer::Arithmetic => self.closed_arithmetic(e).map(Predicate::Arithmetic),
+            _ => self.expression(e).map(Predicate::Expression),
+        };
+        if !pure(e) || (usage == Consumer::Term && direct.is_ok()) {
+            return direct;
+        }
         let mut reads = Vec::new();
         closed::expression_variables(e, &mut reads);
         reads.sort();
         reads.dedup();
         let vars: Vec<_> = reads.iter().map(|v| self.variable(v)).collect();
-        let cases = self.domain(input, &vars).ok_or(refusal)?;
-        let expression = if ebv {
-            E::Not(Box::new(E::Not(Box::new(e.clone()))))
-        } else {
+        let Some(cases) = self.domain(input, &vars) else {
+            return direct;
+        };
+        // A successful lowering alone doesn't guarantee the key representation
+        // can express the result. Check all public candidates before choosing
+        // the small direct evaluator, including values removed by a private join.
+        match &direct {
+            Ok(predicate) if self.predicate_fits(predicate, &vars, &cases)? => return direct,
+            Ok(_) | Err(Error::Unsupported(_)) => (),
+            Err(_) => return direct,
+        }
+        self.plan.parameters.truncate(start);
+        self.plan.folded_terms.truncate(folded);
+        let expression = if usage == Consumer::Term {
             e.clone()
+        } else {
+            E::Not(Box::new(E::Not(Box::new(e.clone()))))
         };
         self.specialize(expression, reads, &vars, cases)
+            .map(Predicate::Expression)
+    }
+
+    fn predicate_fits(
+        &self,
+        predicate: &Predicate,
+        vars: &[Var],
+        cases: &Domain,
+    ) -> Result<bool, Error> {
+        use crate::{credential::SuiteEncoder, interp};
+        let params = interp::parameter_cells(&self.plan.parameters, &SuiteEncoder)?;
+        for keys in cases {
+            let row: Vec<_> = keys
+                .iter()
+                .map(|k| k.and_then(|id| params[id as usize]).unwrap_or_default())
+                .collect();
+            match interp::closed::predicate_value::<false>(
+                predicate,
+                0,
+                vars,
+                &row,
+                &params,
+                &[],
+                &self.plan,
+            ) {
+                // SPARQL errors are already represented in the Boolean lane.
+                Ok(_) => (),
+                Err(Error::Capacity(_) | Error::Unsupported(_)) => return Ok(false),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(true)
     }
 
     // Return a superset of possible tuples. Never infer a domain from a
@@ -291,6 +353,78 @@ impl Builder {
         }
     }
 
+    // A global SUM or AVG over a literal VALUES table can promote to a
+    // floating RDF value even when each input is an integer. Specialize only
+    // this public aggregate. A scan, join, filter, graph or correlated input
+    // must never influence this choice.
+    pub(super) fn promoted_aggregate(&mut self, group: &G) -> Result<Option<NodeId>, Error> {
+        let G::Group {
+            inner,
+            variables,
+            aggregates,
+        } = group
+        else {
+            unreachable!()
+        };
+        if !variables.is_empty()
+            || !matches!(**inner, G::Values { .. })
+            || aggregates.is_empty()
+            || !aggregates.iter().all(|(_, agg)| {
+                matches!(agg,
+                AggregateExpression::FunctionCall {
+                    name: AggregateFunction::Sum | AggregateFunction::Avg, expr, ..
+                } if pure(expr))
+            })
+        {
+            return Ok(None);
+        }
+        let empty = public_graph()?;
+        let names: Vec<_> = aggregates.iter().map(|(v, _)| v.clone()).collect();
+        let row = self.public_row(&empty, names.clone(), group.clone())?;
+        if !row.iter().flatten().any(|term| {
+            matches!(term,
+            oxrdf::Term::Literal(l) if l.datatype() == oxrdf::vocab::xsd::DOUBLE
+                || l.datatype() == oxrdf::vocab::xsd::FLOAT)
+        }) {
+            return Ok(None);
+        }
+        self.plan.scalar_program = true;
+        let columns = names.iter().map(|v| self.variable(v.as_str())).collect();
+        let values = row.into_iter().map(|t| t.map(|t| self.folded(t))).collect();
+        self.push(Operator::Values(vec![values]), columns).map(Some)
+    }
+
+    fn folded(&mut self, term: oxrdf::Term) -> ParameterId {
+        let id = self.parameter(Parameter::Term(term));
+        self.plan.folded_terms.push(id);
+        id
+    }
+
+    fn public_row(
+        &self,
+        empty: &sparq_core::Graph,
+        variables: Vec<Variable>,
+        inner: G,
+    ) -> Result<Vec<Option<oxrdf::Term>>, Error> {
+        // Re-parsing Display can lose parentheses, lexical identity and BASE.
+        let mut query = self.scalar_query.clone();
+        let spargebra::Query::Select { pattern, .. } = &mut query else {
+            unreachable!()
+        };
+        let width = variables.len();
+        *pattern = G::Project {
+            variables,
+            inner: Box::new(inner),
+        };
+        let query = sparq_engine::PreparedQuery::from_query_with_versions(query, vec![])
+            .map_err(Error::Unsupported)?;
+        let mut answer = sparq_engine::query_prepared(empty, &query).map_err(Error::Unsupported)?;
+        if answer.rows.len() != 1 || answer.rows[0].len() != width {
+            return Err(Error::Invalid("public expression shape".into()));
+        }
+        Ok(answer.rows.remove(0))
+    }
+
     fn specialize(
         &mut self,
         expression: E,
@@ -303,8 +437,7 @@ impl Builder {
         let mut result = Expr::Term(missing.clone());
         let variables: Vec<_> = reads.into_iter().map(Variable::new_unchecked).collect();
         let target = Variable::new_unchecked("#scalar-result");
-        let empty = sparq_core::Graph::load_str("", "ntriples")
-            .map_err(|e| Error::Invalid(e.to_string()))?;
+        let empty = public_graph()?;
         for keys in cases {
             let values = keys
                 .iter()
@@ -317,39 +450,22 @@ impl Builder {
                     })
                 })
                 .collect();
-            // Pass the parsed tree directly. Re-parsing Display can lose
-            // parentheses, lexical identity and the request's BASE.
-            let mut query = self.scalar_query.clone();
-            let spargebra::Query::Select { pattern, .. } = &mut query else {
-                unreachable!()
-            };
-            *pattern = G::Project {
-                variables: vec![target.clone()],
-                inner: Box::new(G::Extend {
+            let mut row = self.public_row(
+                &empty,
+                vec![target.clone()],
+                G::Extend {
                     variable: target.clone(),
                     expression: expression.clone(),
                     inner: Box::new(G::Values {
                         variables: variables.clone(),
                         bindings: vec![values],
                     }),
-                }),
-            };
-            let query = sparq_engine::PreparedQuery::from_query_with_versions(query, vec![])
-                .map_err(Error::Unsupported)?;
-            let answer =
-                sparq_engine::query_prepared(&empty, &query).map_err(Error::Unsupported)?;
-            let [row] = answer.rows.as_slice() else {
-                return Err(Error::Invalid("public scalar cardinality".into()));
-            };
-            let value = match row.as_slice() {
-                [Some(term)] => {
-                    let p = self.parameter(Parameter::Term(term.clone()));
-                    self.plan.folded_terms.push(p);
-                    Expr::Term(Slot::Parameter(p))
-                }
-                [None] => Expr::Term(missing.clone()),
-                _ => return Err(Error::Invalid("public scalar width".into())),
-            };
+                },
+            )?;
+            let value = Expr::Term(match row.remove(0) {
+                Some(term) => Slot::Parameter(self.folded(term)),
+                None => missing.clone(),
+            });
             let mut guard = None;
             for (&v, key) in vars.iter().zip(keys) {
                 let arg = Expr::Term(Slot::Variable(v));

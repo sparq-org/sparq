@@ -1,6 +1,6 @@
-//! Typed, bounded algebra. The shape encoding excludes parameter values and variable names,
-//! but includes every property of a parameter that the generator reads (its [`ConstantClass`])
-//! and the [`GenerationMode`], so the plan hash names exactly one program.
+//! Typed, bounded algebra. The shape encoding excludes ordinary parameter values and
+//! variable names. It binds folded scalar results, the [`ConstantClass`] of constants
+//! used by the generator and the [`GenerationMode`], so each hash names one program.
 
 use crate::capacity::{Bounds, Capacity, OpeningProfile};
 use oxrdf::Term;
@@ -88,8 +88,8 @@ impl Expr {
 }
 
 /// The datatype family the generator reads from a public term constant in an expression.
-/// Two constants of one class generate the same program; this is the only parameter
-/// property in the hash.
+/// Two ordinary constants of one class generate the same program. Scalars
+/// produced by public specialization additionally bind their RDF terms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConstantClass {
     NonLiteral = 0,
@@ -471,15 +471,21 @@ impl Plan {
 
     /// Length-prefixed, tagged, little-endian shape encoding. No serializer defaults.
     /// Parameter kinds, occurrence positions, the generation mode and the class of every
-    /// constant an expression reads are encoded; parameter values are not, and neither are
-    /// the classes of public list members or pattern constants, which the generator never
-    /// reads.
+    /// constant an expression reads are encoded. Only folded RDF results contribute
+    /// their values. Classes of public list members and pattern constants are omitted.
     pub fn canonical_bytes_for(&self, mode: GenerationMode) -> Vec<u8> {
         let d = &self.disclosure;
         // Preserve the exact version-six bytes for unaffected requests.
         let mut w = Encoding(b"sparq.noir-query.plan\0".to_vec(), &self.parameters);
         if self.scalar_program {
-            w.u8(8);
+            // An aggregate expression distinguishes failed evaluation from
+            // a missing variable operand. Version 9 binds this distinction.
+            let aggregate_expression = self.nodes.iter().any(|node| {
+                matches!(&node.operator,
+                    Operator::Closed(crate::plan_closed::ClosedOperator::Group { aggregates, .. })
+                    if aggregates.iter().any(|a| a.expression))
+            });
+            w.u8(if aggregate_expression { 9 } else { 8 });
             // In addition to statement binding, pin the exact RDF constants
             // produced by public scalar specialization, including datatype.
             w.len(self.folded_terms.len());

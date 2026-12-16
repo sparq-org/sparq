@@ -113,7 +113,7 @@ pub(crate) fn append_reads(
             let mut rows = vec![];
             for r in 0..plan.nodes()[site.input as usize].output.capacity as usize {
                 let mut row = vec![];
-                for &column in &site.columns {
+                for (&column, &profile) in site.columns.iter().zip(&site.profiles) {
                     let cell = trace.tables[site.input as usize]
                         .rows
                         .get(r)
@@ -134,6 +134,7 @@ pub(crate) fn append_reads(
                     row.push(crate::witness::value_read_opening(
                         term.as_ref(),
                         plan.opening_profile().limits().object as usize,
+                        profile,
                     )?);
                 }
                 rows.push(serde_json::Value::Array(row));

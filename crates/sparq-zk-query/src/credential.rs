@@ -15,10 +15,11 @@ use std::collections::BTreeSet;
 
 /// The initial issuer registry uses the shared membership relation.
 pub const ISSUER_DEPTH: u32 = 4;
-/// Maximum object lexical backing in the extended opening profile.
-pub const LEXICAL_CAPACITY: usize = 160;
-/// Maximum resource lexical backing in the extended opening profile.
-pub const RESOURCE_CAPACITY: usize = 128;
+/// Maximum object lexical backing across credential profiles.
+pub const LEXICAL_CAPACITY: usize = crate::capacity::OpeningProfile::Wide.limits().object as usize;
+/// Maximum resource lexical backing across credential profiles.
+pub const RESOURCE_CAPACITY: usize =
+    crate::capacity::OpeningProfile::Wide.limits().resource as usize;
 /// Scalar lexical backing used by value-key checks.
 pub const SCALAR_CAPACITY: usize = 32;
 /// Datatype and language backing in the bounded credential profile.

@@ -138,10 +138,13 @@ export function compilerControl({ directory }) {
   write('wasm/sparq_zk_query_wasm.cjs', `exports.hostCall = () => ${JSON.stringify(JSON.stringify(generated))};`);
   write('assets/catalogue.json', '{"compilerAgreement":{"authenticated":[]}}');
   write('assets/sources.json', '{"files":{}}');
-  write('zk/noir-query/coverage.d/fixtures.json', '{}');
+  const fragment = { fixtures: [{ id: 'expression', query: 'ASK { FILTER(BOUND(?x)) }' }] };
+  write('zk/noir-query/coverage.d/fixtures.json', JSON.stringify(fragment));
   write('zk/noir-query/compiler-fixtures.json', '[]');
   write('zk/sparql-evaluator/fixtures/conformance/cases.json', '{"cases":[{"id":"passing","query":"ASK {}"}]}');
-  const manifest = { evidence: { compiler_fixtures: 'compiler-fixtures.json' }, cases: [{ id: 'passing', status: 'passing' }] };
+  const manifest = { evidence: { compiler_fixtures: 'compiler-fixtures.json' }, cases: [
+    { id: 'passing', status: 'passing' }, { id: 'expression', status: 'passing' },
+  ] };
   const writeManifest = () => write('zk/noir-query/coverage.json', JSON.stringify(manifest));
   writeManifest();
 
@@ -157,16 +160,19 @@ export function compilerControl({ directory }) {
   const sourceHash = hash('sha256', JSON.stringify(generated.files));
   agreementCache(cacheDir, agreementCacheInputs(options.nargo, options.bb, pins), expectedStatus).write(completed(sourceHash));
   const hit = { ...completed(sourceHash), cached: true };
-  const [first] = await agreement(options);
+  const results = await agreement(options);
   const summary = join(directory, 'compiler-agreement.json');
-  assert.deepEqual(first, { case: 'passing', ...hit });
-  assert.deepEqual(JSON.parse(readFileSync(summary)).cases, [first]);
+  assert.deepEqual(results, [{ case: 'passing', ...hit }, { case: 'expression', ...hit }]);
+  assert.deepEqual(JSON.parse(readFileSync(summary)).cases, results);
 
   manifest.cases.push({ id: 'missing', status: 'passing' });
   writeManifest();
   await assert.rejects(agreement(options), /compiler agreement missing \(unknown program\): generate program: manifest fixture absent/);
   assert.equal(existsSync(summary), false);
   assert.deepEqual(JSON.parse(readFileSync(join(directory, 'program/agreement-result.json'))), hit);
+
+  write('zk/noir-query/coverage.d/duplicate.json', JSON.stringify(fragment));
+  await assert.rejects(agreement(options), /duplicate coverage fixture: expression/);
 });
 
 test('one pass reports all failures and retains completed program checks', t => {

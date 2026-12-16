@@ -91,7 +91,7 @@ pub(crate) fn sites(plan: &Plan, node: usize) -> Vec<ReadSite> {
         }
         Operator::Closed(C::Compute { input, bindings }) => {
             for (_, expr) in bindings {
-                crate::codegen::read_profiles(expr, plan.parameters(), &mut typed);
+                crate::codegen::term_reads(expr, plan.parameters(), &mut typed, 0);
             }
             inputs.push(*input);
         }
