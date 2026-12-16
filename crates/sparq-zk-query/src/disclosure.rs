@@ -18,7 +18,7 @@ pub(crate) struct Disclosure {
     pub folded: bool,
 }
 
-/// Only peel the outer ORDER BY, before lowering rejects other orderings.
+/// Only peel the outer ORDER BY when every key can be checked from the release.
 /// A Slice or a subquery is a barrier even if today's parameters seem benign.
 pub(crate) fn order(pattern: &mut G) -> Result<Vec<OrderKey>, Error> {
     let project = match pattern {
@@ -42,12 +42,11 @@ pub(crate) fn order(pattern: &mut G) -> Result<Vec<OrderKey>, Error> {
             OrderExpression::Desc(e) => (e, true),
         };
         let Expression::Variable(v) = expr else {
-            return Err(Error::Unsupported("ORDER BY expression".into()));
+            return Ok(vec![]);
         };
-        let column = variables
-            .iter()
-            .position(|x| x == v)
-            .ok_or_else(|| Error::Unsupported("ORDER BY hidden key".into()))?;
+        let Some(column) = variables.iter().position(|x| x == v) else {
+            return Ok(vec![]);
+        };
         keys.push(OrderKey { column, descending });
     }
     *inner = std::mem::take(input);

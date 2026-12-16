@@ -24,6 +24,7 @@ mod closed_graph;
 mod closed_join;
 mod closed_arith;
 mod paths;
+mod order;
 
 use crate::{capacity::Bounds, plan::*, Error};
 use spargebra::{algebra::GraphPattern, SparqlParser};
@@ -77,16 +78,12 @@ pub(crate) fn lower_with_table_rows(
     let mut disclosure = crate::disclosure::Disclosure::default();
     if form == ResultForm::Select {
         disclosure.order = crate::disclosure::order(&mut pattern)?;
-        // Only terminal REDUCED chooses set equality at release. Elsewhere
-        // retain every occurrence for OFFSET and aggregates, as the engine does.
-        if let GraphPattern::Reduced { inner } = pattern {
-            pattern = GraphPattern::Distinct { inner };
-        }
     } else if form == ResultForm::Construct {
         // A final unsliced sort cannot change the graph. Slices stay in the plan.
         crate::disclosure::order(&mut pattern)?;
     }
     let mut builder = Builder {
+        blanks: Default::default(),
         plan: Plan {
             bounds,
             capacity,
@@ -118,6 +115,7 @@ pub(crate) fn lower_with_table_rows(
 }
 
 struct Builder {
+    blanks: std::collections::BTreeMap<String, Var>,
     plan: Plan,
 }
 impl Builder {
@@ -173,6 +171,9 @@ impl Builder {
     }
     fn pattern(&mut self, pattern: &GraphPattern, outer: bool) -> Result<NodeId, Error> {
         use GraphPattern as G;
+        if let Some(ordered) = self.ordered(pattern, outer)? {
+            return Ok(ordered);
+        }
         match pattern {
             _ if closed::handles(pattern, outer) => self.closed_pattern(pattern, None),
             G::Path {

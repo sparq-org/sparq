@@ -15,12 +15,12 @@ use sparq_canon::{
 use std::collections::BTreeMap;
 
 // Set coverage and blank correspondence both compare pairs quadratically.
-const MAX_PAIRS: usize = 64;
+const MAX_PAIRS: usize = 128;
 const LIMITS: CanonicalizationLimits = CanonicalizationLimits {
     max_quads: MAX_PAIRS,
     max_input_bytes: 1 << 20,
     max_output_bytes: 1 << 20,
-    max_hndq_calls: 64,
+    max_hndq_calls: MAX_PAIRS,
     max_permutation_steps: 1 << 20,
 };
 

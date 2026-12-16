@@ -179,14 +179,14 @@ fn capacity_is_checked_before_dedup_and_never_truncates_the_graph() {
     let template = "<urn:s> <urn:p> <urn:o> . ";
     let query = |count| format!("CONSTRUCT {{ {} }} WHERE {{}}", template.repeat(count));
     // An impossible template must refuse before its variables exhaust the projection width.
-    let wide = (0..33)
+    let wide = (0..65)
         .map(|i| format!("<urn:s> <urn:p> ?v{i} . "))
         .collect::<String>();
     assert_eq!(
         lower(&format!("CONSTRUCT {{ {wide} }} WHERE {{}}"), B).unwrap_err(),
         Error::Capacity("CONSTRUCT row-template pairs".into())
     );
-    let boundary = lower(&query(32), B).unwrap();
+    let boundary = lower(&query(64), B).unwrap();
     let rows = vec![4; boundary.nodes().len()];
     assert_eq!(
         sparq_zk_query::plan_closed::with_row_bounds(
@@ -201,7 +201,7 @@ fn capacity_is_checked_before_dedup_and_never_truncates_the_graph() {
         Error::Capacity("CONSTRUCT row-template pairs".into())
     );
     assert_eq!(
-        lower(&query(33), B).unwrap_err(),
+        lower(&query(65), B).unwrap_err(),
         Error::Capacity("CONSTRUCT row-template pairs".into())
     );
     let plan = lower(

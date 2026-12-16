@@ -94,7 +94,7 @@ fn public_bounds_select_buckets_and_private_counts_only_refuse() {
             ..BOUNDS
         },
         Bounds {
-            rows_per_table: 33,
+            rows_per_table: 65,
             ..BOUNDS
         },
         Bounds {
@@ -108,7 +108,7 @@ fn public_bounds_select_buckets_and_private_counts_only_refuse() {
 
 #[test]
 fn solid_credential_and_quad_buckets_are_public_and_bounded() {
-    for quads in [8, 16, 64] {
+    for quads in [8, 16, 64, 128, 256] {
         let bounds = Bounds {
             credentials: 4,
             quads_per_credential: quads,
@@ -122,7 +122,7 @@ fn solid_credential_and_quad_buckets_are_public_and_bounded() {
         assert!(bounds.check_credentials(&[0; 5]).is_err());
     }
     assert!(Bounds {
-        quads_per_credential: 65,
+        quads_per_credential: 257,
         ..BOUNDS
     }
     .capacity()
@@ -152,7 +152,7 @@ fn exclusions_and_stage_refusals_are_named() {
         ("SELECT (STRUUID() AS ?x) WHERE {}", "STRUUID", true),
         ("SELECT (BNODE() AS ?x) WHERE {}", "BNODE", true),
         ("ASK {FILTER(ABS(1)=1)}", "ABS", false),
-        ("SELECT * WHERE {?s ?p ?o} ORDER BY ?s LIMIT 1", "ORDER BY", false),
+        ("SELECT * WHERE {?s ?p ?o} ORDER BY STR(?s) LIMIT 1", "ORDER BY expression", false),
     ] {
         let e = lower(query, BOUNDS).unwrap_err();
         assert_eq!(

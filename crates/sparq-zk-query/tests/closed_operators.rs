@@ -556,16 +556,15 @@ fn reduced_subqueries_preserve_duplicates_for_offset_and_count() {
 }
 
 #[test]
-fn reduced_select_keeps_set_equality_only_at_release() {
+fn reduced_select_keeps_engine_multiplicity_at_every_scope() {
     let body = "?g WHERE { VALUES (?g ?x) { (1 1) (1 2) } }";
-    for (scope, count, terminal) in [
-        (format!("SELECT REDUCED {body}"), 1, true),
+    for (scope, count) in [
+        (format!("SELECT REDUCED {body}"), 2),
         (
             format!("SELECT ?g WHERE {{ {{ SELECT REDUCED {body} }} }}"),
             2,
-            false,
         ),
-        (format!("SELECT REDUCED {body} OFFSET 1"), 1, false),
+        (format!("SELECT REDUCED {body} OFFSET 1"), 1),
     ] {
         let plan = lower(&scope, B).unwrap();
         let plain = lower(&scope.replace("REDUCED", ""), B).unwrap();
@@ -574,13 +573,9 @@ fn reduced_select_keeps_set_equality_only_at_release() {
             panic!("expected SELECT");
         };
         assert_eq!(rows.len(), count, "{scope}");
-        assert_eq!(plan.released_set(), terminal, "{scope}");
-        if terminal {
-            assert_ne!(plan.hash(), plain.hash());
-        } else {
-            assert_eq!(plan.canonical_bytes(), plain.canonical_bytes(), "{scope}");
-            assert_eq!(generate(&plan).unwrap(), generate(&plain).unwrap());
-        }
+        assert!(!plan.released_set(), "{scope}");
+        assert_eq!(plan.canonical_bytes(), plain.canonical_bytes(), "{scope}");
+        assert_eq!(generate(&plan).unwrap(), generate(&plain).unwrap());
     }
 }
 

@@ -43,22 +43,44 @@ fn corpus() -> Value {
         serde_json::from_str(include_str!("../../../zk/noir-query/fixtures/conformance.json"))
             .unwrap();
     corpus["cases"].as_array_mut().unwrap().extend(local);
+    // A lane can supply its own positive fixture, including for an admission
+    // negative in the shared evaluator. Keep the original query in that case.
+    for fragment in lane_fragments() {
+        for row in fragment["cases"].as_array().into_iter().flatten() {
+            if let Some(fixture) = row.get("fixture") {
+                let cases = corpus["cases"].as_array_mut().unwrap();
+                if let Some(existing) = cases.iter_mut().find(|c| c["id"] == row["id"]) {
+                    assert_eq!(existing["expected"]["kind"], "rejection");
+                    assert_eq!(fixture["query"], Value::Null);
+                    existing["expected"] = fixture["expected"].clone();
+                } else {
+                    let mut fixture = fixture.clone();
+                    fixture["id"] = row["id"].clone();
+                    cases.push(fixture);
+                }
+            }
+        }
+    }
     corpus
 }
-fn merged_manifest() -> Value {
-    let mut m: Value = serde_json::from_str(
-        &std::fs::read_to_string(root().join("zk/noir-query/coverage.json")).unwrap(),
-    )
-    .unwrap();
+
+fn lane_fragments() -> impl Iterator<Item = Value> {
     let mut fragments: Vec<_> = std::fs::read_dir(root().join("zk/noir-query/coverage.d"))
         .unwrap()
         .map(Result::unwrap)
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
         .collect();
     fragments.sort_by_key(|e| e.file_name());
+    fragments.into_iter().map(|f| serde_json::from_slice(&std::fs::read(f.path()).unwrap()).unwrap())
+}
+
+fn merged_manifest() -> Value {
+    let mut m: Value = serde_json::from_str(
+        &std::fs::read_to_string(root().join("zk/noir-query/coverage.json")).unwrap(),
+    )
+    .unwrap();
     let mut replaced = std::collections::BTreeSet::new();
-    for f in fragments {
-        let fragment: Value = serde_json::from_slice(&std::fs::read(f.path()).unwrap()).unwrap();
+    for fragment in lane_fragments() {
         for (group, key) in [("cases", "id"), ("features", "id"), ("functions", "name")] {
             for row in fragment[group].as_array().into_iter().flatten() {
                 let name = row[key].as_str().unwrap();
@@ -75,6 +97,9 @@ fn merged_manifest() -> Value {
                     .find(|r| r[key] == name)
                 {
                     *slot = row;
+                } else if group == "cases" && row["fixture"]["expected"]["kind"] == "result" {
+                    assert_eq!(row["status"], "passing");
+                    m["cases"].as_array_mut().unwrap().push(row);
                 } else {
                     // These reviewed integration probes are outside the standard
                     // inventory and cannot alter its passing floor.
@@ -110,7 +135,13 @@ const B: Bounds = Bounds {
 };
 
 fn bounds(fixture: &Value) -> Bounds {
-    if fixture["id"] == "reject-construct" {
+    if let Some(rows) = fixture["rows"].as_u64() {
+        Bounds {
+            rows_per_table: rows.try_into().unwrap(),
+            quads_per_credential: fixture["quads"].as_u64().unwrap_or(4).try_into().unwrap(),
+            ..B
+        }
+    } else if fixture["id"] == "reject-construct" {
         Bounds {
             rows_per_table: 16,
             ..B
@@ -508,6 +539,46 @@ fn property_path_corpus_executes_with_altered_witness_controls() {
     support::complete(gate);
 }
 
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn order_lane_sequence_controls() {
+    let Some(gate) = support::gate("order_lane_sequence_controls", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_corpus_cases(|fixture| matches!(fixture["id"].as_str().unwrap(),
+        "ordered-limit-offset" | "subquery-order-does-not-order-outer-bag"
+        | "seq-private" | "seq-private-distinct" | "seq-tie" | "seq-slice"
+        | "seq-desc-slice" | "seq-abs" | "seq-constant-lang"));
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn order_lane_term_controls() {
+    let Some(gate) = support::gate("order_lane_term_controls", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_corpus_cases(|fixture| matches!(fixture["id"].as_str().unwrap(),
+        "seq-mixed" | "seq-unbound" | "seq-language" | "seq-nested" | "seq-construct-limit"
+        | "seq-desc" | "seq-asc" | "seq-short"));
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn order_lane_structural_controls() {
+    let Some(gate) = support::gate("order_lane_structural_controls", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_corpus_cases(|fixture| fixture["id"].as_str().unwrap().starts_with("struct-")
+        || matches!(fixture["id"].as_str().unwrap(),
+            "reject-query-blank-node" | "reject-nullable-path-nested-quantifier"
+            | "construct-bag-fresh" | "path-inverse" | "path-sequence" | "path-alternative-duplicates"
+            | "path-negated-set" | "path-zero-length" | "path-zero-or-one" | "path-transitive-deduplicates"
+            | "path-negated-both-orientations"));
+    support::complete(gate);
+}
+
 fn is_construct(fixture: &Value) -> bool {
     fixture["expected"]["result"]["Graph"].is_object()
 }
@@ -564,6 +635,7 @@ fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
             Err(_) if entry["status"] != "passing" => continue,
             Err(e) => panic!("{}: {e}", fixture["id"]),
         };
+        eprintln!("Executing {}", fixture["id"]);
         let (data, trace) = host_fixture(fixture, &plan);
         let package = sparq_zk_query::codegen::generate_operator_fixture(&plan).unwrap();
         let workspace = workspaces

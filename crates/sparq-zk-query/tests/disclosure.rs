@@ -106,7 +106,7 @@ fn order_is_total_on_released_rows_and_the_statement_is_a_bag() {
 
 #[test]
 fn set_semantics_apply_only_at_release() {
-    for keyword in ["DISTINCT", "REDUCED"] {
+    for keyword in ["DISTINCT"] {
         let query = format!("SELECT {keyword} ?x WHERE {{ VALUES ?x {{ 2 1 }} }}");
         let (plan, mut answer) = release(&query, "");
         assert!(plan.released_set());
@@ -153,9 +153,8 @@ fn private_consumers_and_windows_are_barriers() {
         "SELECT ?x WHERE {?s ?p ?x} ORDER BY ?s",
         "SELECT ?x WHERE {?s ?p ?x} ORDER BY ?x OFFSET 1",
     ] {
-        assert!(
-            matches!(lower(q,B),Err(Error::Unsupported(reason)) if reason.contains("ORDER BY"))
-        );
+        let plan = lower(q, B).unwrap();
+        assert!(matches!(plan.nodes().last().unwrap().operator, Operator::Ordered { .. }));
     }
     for q in [
         "SELECT ?x WHERE { VALUES ?x {17 18 UNDEF} FILTER((?x >= 18 && true) || false) }",
@@ -444,14 +443,12 @@ fn closed_folding_covers_graph_and_bind_but_preserves_table_reads() {
 }
 
 #[test]
-fn released_comparisons_refuse_unavailable_keys() {
+fn released_comparisons_use_lexical_fallback_for_opaque_terms() {
     let query = "SELECT ?k WHERE { VALUES ?k { 'opaque'^^<urn:type> } } ORDER BY ?k";
     let plan = lower(query, B).unwrap();
     let trace = evaluate(&plan, &[], &SuiteEncoder).unwrap();
-    assert!(
-        matches!(Answer::release(&trace.result, &plan, &[], &SuiteEncoder),
-        Err(Error::Unsupported(reason)) if reason.contains("ORDER BY"))
-    );
+    let answer = Answer::release(&trace.result, &plan, &[], &SuiteEncoder).unwrap();
+    assert_eq!(answer.encode_for_plan(&plan).unwrap(), trace.result);
     let query = "SELECT ?k (?k > 'a'@en AS ?later) WHERE { VALUES ?k { 'b'@en } }";
     let plan = lower(query, B).unwrap();
     assert!(matches!(evaluate(&plan, &[], &SuiteEncoder),

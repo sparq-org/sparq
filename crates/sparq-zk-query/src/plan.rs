@@ -132,11 +132,12 @@ pub enum Parameter {
     Index(u32),
 }
 
-/// Every operator produces lexicographically ordered term encodings in schema order.
+/// Intermediate bags are canonical. A terminal private sort retains its sequence.
 /// Ordering preserves multiplicity for bag-valued operators.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CanonicalOrder {
     TermEncoding,
+    Sequence,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,6 +155,14 @@ impl Schema {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SortKey {
+    /// The input column. A missing variable or a constant ties every row.
+    pub column: Option<usize>,
+    pub absolute: bool,
+    pub descending: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operator {
     Closed(crate::plan_closed::ClosedOperator),
     Unit,
@@ -161,6 +170,14 @@ pub enum Operator {
     Join(NodeId, NodeId),
     Filter(NodeId, Expr),
     Project(NodeId),
+    /// Sort the full input before projection, duplicate elimination and slicing.
+    Ordered {
+        input: NodeId,
+        keys: Vec<SortKey>,
+        distinct: bool,
+        offset: ParameterId,
+        limit: Option<ParameterId>,
+    },
     Distinct(NodeId),
     Slice {
         input: NodeId,
@@ -176,7 +193,7 @@ impl Operator {
             Self::Closed(op) => op.inputs(),
             Self::Join(a, b) => vec![*a, *b],
             Self::Filter(a, _) | Self::Project(a) | Self::Distinct(a) => vec![*a],
-            Self::Slice { input, .. } => vec![*input],
+            Self::Slice { input, .. } | Self::Ordered { input, .. } => vec![*input],
             Self::Unit | Self::Scan(_) | Self::Values(_) => vec![],
         }
     }
@@ -424,6 +441,17 @@ impl Plan {
     pub fn form(&self) -> ResultForm {
         self.form
     }
+    pub(crate) fn read_capacity(&self) -> usize {
+        let limits = self.opening_profile.limits();
+        self.parameters.iter().fold(limits.object.max(limits.resource) as usize, |n, p| {
+            n.max(match p {
+                Parameter::Term(Term::Literal(l)) => l.value().len(),
+                Parameter::Term(Term::NamedNode(iri)) => iri.as_str().len(),
+                _ => 0,
+            })
+        })
+    }
+
     pub fn result_schema(&self) -> &Schema {
         &self.nodes[self.result as usize].output
     }
@@ -454,10 +482,14 @@ impl Plan {
         let d = &self.disclosure;
         // Preserve the exact version-six bytes for unaffected requests.
         let mut w = Encoding(b"sparq.noir-query.plan\0".to_vec(), &self.parameters);
-        if *d == Default::default() {
+        let sequence = self.nodes.iter().any(|node| matches!(node.operator, Operator::Ordered { .. }));
+        if !sequence && *d == Default::default() {
             w.u8(6);
         } else {
-            w.u8(7);
+            w.u8(if sequence { 8 } else { 7 });
+            if sequence {
+                w.len(self.read_capacity());
+            }
             w.u8(u8::from(d.distinct));
             w.u8(u8::from(d.folded));
             w.len(d.order.len());
@@ -547,6 +579,7 @@ impl Plan {
             w.u32(node.output.capacity);
             w.u8(match node.output.order {
                 CanonicalOrder::TermEncoding => 0,
+                CanonicalOrder::Sequence => 1,
             });
             w.len(node.output.variables.len());
             for &v in &node.output.variables {
@@ -580,6 +613,19 @@ impl Plan {
                 Operator::Project(a) => {
                     w.u8(4);
                     w.u32(*a);
+                }
+                Operator::Ordered { input, keys, distinct, offset, limit } => {
+                    w.u8(10);
+                    w.u32(*input);
+                    w.len(keys.len());
+                    for key in keys {
+                        w.len(key.column.map_or(0, |i| i + 1));
+                        w.u8(u8::from(key.absolute));
+                        w.u8(u8::from(key.descending));
+                    }
+                    w.u8(u8::from(*distinct));
+                    w.u32(*offset);
+                    w.u32(limit.unwrap_or(u32::MAX));
                 }
                 Operator::Distinct(a) => {
                     w.u8(5);

@@ -66,6 +66,7 @@ pub enum OpeningProfile {
     Solid,
     LongObjects,
     Extended,
+    Wide,
     EcdsaRdfc2019(EcdsaBounds),
 }
 
@@ -112,6 +113,7 @@ impl OpeningProfile {
             Self::Solid => "solid",
             Self::LongObjects => "long-objects",
             Self::Extended => "extended",
+            Self::Wide => "wide",
             Self::EcdsaRdfc2019(_) => "ecdsa-rdfc-2019",
         }
     }
@@ -120,6 +122,7 @@ impl OpeningProfile {
             Self::Solid => (64, 65, 32),
             Self::LongObjects => (64, 137, 32),
             Self::Extended => (128, 160, 128),
+            Self::Wide => (256, 256, 128),
             Self::EcdsaRdfc2019(_) => (64, 65, 128),
         };
         OpeningLimits {
@@ -170,7 +173,7 @@ fn bucket(value: u32, choices: &[u32], name: &str) -> Result<u32, Error> {
 }
 
 pub(crate) fn row_bucket(rows: u32) -> Result<u32, Error> {
-    bucket(rows, &[2, 4, 8, 16, 32], "rows per table")
+    bucket(rows, &[2, 4, 8, 16, 32, 64], "rows per table")
 }
 
 impl Bounds {
@@ -180,7 +183,7 @@ impl Bounds {
             credentials: bucket(self.credentials, &[1, 2, MAX_CREDENTIALS], "credentials")?,
             quads_per_credential: bucket(
                 self.quads_per_credential,
-                &[4, 8, 16, 64],
+                &[4, 8, 16, 64, 128, 256],
                 "quads per credential",
             )?,
             rows_per_table: row_bucket(self.rows_per_table)?,

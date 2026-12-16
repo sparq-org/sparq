@@ -16,6 +16,54 @@ use std::{collections::BTreeSet, sync::LazyLock};
 /// Canonical field word, big endian. The suite adapter owns its derivation.
 pub type Word = [u8; 32];
 
+/// A bounded holder-side copy of the spelling used to produce an RDF identity.
+/// The proof checks the preimage independently at each lexical read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Lexical {
+    bytes: [u8; 336],
+    lengths: [u16; 3],
+}
+
+impl Default for Lexical {
+    fn default() -> Self {
+        Self { bytes: [0; 336], lengths: [0; 3] }
+    }
+}
+
+impl std::fmt::Debug for Lexical {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Lexical(..)")
+    }
+}
+
+impl Lexical {
+    pub(crate) fn new(term: &Term) -> Self {
+        let strings = match term {
+            Term::NamedNode(n) => [n.as_str(), "", ""],
+            Term::BlankNode(b) => [b.as_str(), "", ""],
+            Term::Literal(l) => [l.value(), l.datatype().as_str(), l.language().unwrap_or("")],
+            _ => return Self::default(),
+        };
+        let mut out = Self::default();
+        for (i, (start, limit)) in [(0, 256), (256, 64), (320, 16)].into_iter().enumerate() {
+            let bytes = strings[i].as_bytes();
+            if bytes.len() <= limit {
+                out.bytes[start..start + bytes.len()].copy_from_slice(bytes);
+                out.lengths[i] = bytes.len() as u16;
+            }
+        }
+        out
+    }
+
+    pub(crate) fn parts(&self) -> [&str; 3] {
+        std::array::from_fn(|i| {
+            let start = [0, 256, 320][i];
+            std::str::from_utf8(&self.bytes[start..start + self.lengths[i] as usize])
+                .expect("UTF-8 term")
+        })
+    }
+}
+
 /// The term-cell contract, including the credential scope of a blank node.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cell {
@@ -28,6 +76,9 @@ pub struct Cell {
     pub dt: Word,
     pub lang: Word,
     pub scope: u32,
+    /// Holder-only preimage for lexical consumers. Never serialized in a table.
+    pub opening: Lexical,
+
 }
 
 #[cfg(test)]
@@ -272,6 +323,21 @@ pub fn evaluate_dataset(
                         .collect()
                 })
                 .collect(),
+            Operator::Ordered { input: a, keys, distinct, offset, limit } => {
+                let mut seen = BTreeSet::new();
+                let index = |p: ParameterId| match plan.parameters[p as usize] {
+                    Parameter::Index(n) => n as usize,
+                    _ => unreachable!("index parameter"),
+                };
+                crate::answer::permutation(input(*a), keys)
+                    .into_iter()
+                    .map(|i| node.output.variables.iter()
+                        .map(|v| lookup(schema(*a), &input(*a)[i], *v)).collect::<Row>())
+                    .filter(|r| !distinct || seen.insert(row_key(r)))
+                    .skip(index(*offset))
+                    .take(limit.map(index).unwrap_or(usize::MAX))
+                    .collect()
+            }
             Operator::Distinct(a) => {
                 let mut seen = BTreeSet::new();
                 input(*a)
@@ -313,7 +379,9 @@ pub fn evaluate_dataset(
             return Err(Error::Capacity("operator output".into()));
         }
         crate::plan_closed::check_row_bound(node, rows.len())?;
-        rows.sort_by_key(|r| row_key(r));
+        if node.output.order == CanonicalOrder::TermEncoding {
+            rows.sort_by_key(|r| row_key(r));
+        }
         tables.push(Table { rows });
     }
     let output = tables[plan.result as usize].rows.clone();
@@ -438,7 +506,9 @@ fn release_rows(mut rows: Vec<Row>, plan: &Plan, params: &[Option<Cell>]) -> Res
             *c = released_cell(*c);
         }
     }
-    rows.sort_by_key(|r| row_key(r));
+    if plan.result_schema().order == CanonicalOrder::TermEncoding {
+        rows.sort_by_key(|r| row_key(r));
+    }
     Ok(rows)
 }
 

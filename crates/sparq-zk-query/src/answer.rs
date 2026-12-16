@@ -251,21 +251,16 @@ impl Answer {
         order.sort_by_cached_key(|&i| row_key(&rows[i]));
         for key in keys.iter().rev() {
             let mut column = Vec::with_capacity(rows.len());
-            let mut timezone = None;
             for (row, terms) in rows.iter().zip(terms) {
                 let i = key.column;
                 let cell = row
                     .get(i)
                     .ok_or_else(|| Error::Invalid("ORDER BY column".into()))?;
-                let term = ReleasedKey::new(*cell, terms[i].as_ref())?;
-                if term.kind == LiteralKind::DateTime {
-                    let class = cell.key_class;
-                    if timezone.replace(class).is_some_and(|old| old != class) {
-                        return Err(Error::Unsupported(
-                            "ORDER BY mixed timezone comparison pending".into(),
-                        ));
-                    }
-                }
+                let lexical = match terms[i].as_ref() {
+                    Some(Term::BlankNode(b)) => b.as_str(),
+                    _ => cell.opening.parts()[0],
+                };
+                let term = ReleasedKey::new(cell, lexical, false);
                 column.push(term);
             }
             order.sort_by(|&a, &b| {
@@ -284,54 +279,53 @@ impl Answer {
 /// Adapter for the engine's total order. Value keys come from re-encoding
 /// the released term. Lexical comparisons use the entire RDF spelling.
 struct ReleasedKey<'a> {
-    cell: Cell,
+    cell: &'a Cell,
     kind: LiteralKind,
     lexical: &'a str,
+    absolute: bool,
 }
 
 impl<'a> ReleasedKey<'a> {
-    fn new(cell: Cell, term: Option<&'a Term>) -> Result<Self, Error> {
+    fn new(cell: &'a Cell, lexical: &'a str, absolute: bool) -> Self {
         use key_class::*;
-        let (kind, lexical) = match term {
-            None => (LiteralKind::Other, ""),
-            Some(Term::BlankNode(b)) => (LiteralKind::Other, b.as_str()),
-            Some(Term::NamedNode(n)) => (LiteralKind::Other, n.as_str()),
-            Some(Term::Literal(l)) => {
-                let kind = match cell.key_class {
-                    DECIMAL => LiteralKind::Numeric,
-                    BOOLEAN => LiteralKind::Boolean,
-                    DATE_TIME | LOCAL_DATE_TIME => LiteralKind::DateTime,
-                    DATE => LiteralKind::Date,
-                    STRING | STRING_PREFIX => LiteralKind::String,
-                    NONE if l.language().is_some() => LiteralKind::Lang,
-                    UNREPRESENTABLE => {
-                        return Err(Error::Capacity("ORDER BY comparison capacity".into()))
-                    }
-                    DOUBLE => {
-                        return Err(Error::Unsupported(
-                            "ORDER BY double arithmetic pending".into(),
-                        ))
-                    }
-                    _ => {
-                        return Err(Error::Unsupported(
-                            "ORDER BY literal datatype or lexical form".into(),
-                        ))
-                    }
-                };
-                (kind, l.value())
-            }
-            _ => return Err(Error::Unsupported("ORDER BY term".into())),
+        let kind = match cell.key_class {
+            DECIMAL | DOUBLE => LiteralKind::Numeric,
+            BOOLEAN => LiteralKind::Boolean,
+            DATE_TIME | LOCAL_DATE_TIME => LiteralKind::DateTime,
+            DATE => LiteralKind::Date,
+            STRING | STRING_PREFIX => LiteralKind::String,
+            _ => match cell.opening.parts()[1] {
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString" => LiteralKind::Lang,
+                "http://www.w3.org/2001/XMLSchema#boolean" => LiteralKind::Boolean,
+                _ => LiteralKind::Other,
+            },
         };
-        Ok(Self {
-            cell,
-            kind,
-            lexical,
-        })
+        Self { cell, kind, lexical, absolute }
     }
+}
+
+/// The input is canonical. Stable sorting retains its ordinal for complete ties.
+pub(crate) fn permutation(rows: &[Row], keys: &[crate::plan::SortKey]) -> Vec<usize> {
+    let mut order: Vec<_> = (0..rows.len()).collect();
+    for key in keys.iter().rev() {
+        let Some(column) = key.column else { continue };
+        let value = |i: usize| {
+            let cell = &rows[i][column];
+            ReleasedKey::new(cell, cell.opening.parts()[0], key.absolute)
+        };
+        order.sort_by(|&a, &b| {
+            let cmp = compare_terms(&value(a), &value(b)).expect("scalar keys");
+            if key.descending { cmp.reverse() } else { cmp }
+        });
+    }
+    order
 }
 
 impl CompareTerm for ReleasedKey<'_> {
     fn term_class(&self) -> TermClass {
+        if self.absolute && self.kind != LiteralKind::Numeric {
+            return TermClass::ErrorOrUnbound;
+        }
         match self.cell.kind {
             0 => TermClass::ErrorOrUnbound,
             1 => TermClass::Iri,
@@ -346,14 +340,28 @@ impl CompareTerm for ReleasedKey<'_> {
         Some(self.lexical.to_owned())
     }
     fn as_f64(&self) -> Option<f64> {
-        self.lexical.parse().ok()
+        self.lexical.parse::<f64>().ok().map(|x| if self.absolute { x.abs() } else { x })
     }
     fn exact_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cell.key.cmp(&other.cell.key))
+        let magnitude = |c: &Cell| {
+            let mut key = c.key;
+            if self.absolute && key[2] < 128 {
+                // Reflect a negative scaled decimal about the suite bias.
+                let mut carry = true;
+                for b in key[2..].iter_mut().rev() {
+                    (*b, carry) = (!*b).overflowing_add(u8::from(carry));
+                }
+            }
+            key
+        };
+        Some(magnitude(self.cell).cmp(&magnitude(other.cell)))
     }
     fn strict_cmp(&self, other: &Self) -> Option<Ordering> {
         match self.kind {
-            LiteralKind::String | LiteralKind::Lang => Some(self.lexical.cmp(other.lexical)),
+            LiteralKind::DateTime => Some(self.cell.key[2..].cmp(&other.cell.key[2..])
+                .then(other.cell.key_class.cmp(&self.cell.key_class))),
+            LiteralKind::Boolean if self.cell.key_class == 0 || other.cell.key_class == 0 => None,
+            LiteralKind::String | LiteralKind::Lang | LiteralKind::Other => Some(self.lexical.cmp(other.lexical)),
             _ => self.exact_cmp(other),
         }
     }

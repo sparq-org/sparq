@@ -166,8 +166,8 @@ fn property_path_wiring_is_committed_by_the_plan_hash() {
         .hash(),
     );
     assert_eq!(
-        lower("ASK { _:ordinary <urn:p>/<urn:q> ?o }", B).unwrap_err(),
-        Error::Unsupported("query blank node".into()),
+        lower("ASK { _:ordinary <urn:p>/<urn:q> ?o }", B).unwrap().hash(),
+        lower("ASK { [] <urn:p>/<urn:q> ?o }", B).unwrap().hash(),
     );
 }
 

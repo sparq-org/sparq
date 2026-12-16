@@ -486,7 +486,9 @@ impl Layout {
                 if rows.iter().any(|r| r.len() != expected.len()) {
                     return Err(Error::Invalid("result row width".into()));
                 }
-                if rows.windows(2).any(|rs| row_key(&rs[0]) > row_key(&rs[1])) {
+                if plan.result_schema().order == crate::plan::CanonicalOrder::TermEncoding
+                    && rows.windows(2).any(|rs| row_key(&rs[0]) > row_key(&rs[1]))
+                {
                     return Err(Error::Invalid("result order".into()));
                 }
                 self.append_table(&mut words, rows)?;

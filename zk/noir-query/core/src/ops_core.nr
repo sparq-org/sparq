@@ -225,15 +225,25 @@ pub fn ask<let R: u32, let V: u32>(input: Table<R, V>, result: bool) {
 }
 
 pub fn select<let R: u32, let V: u32>(input: Table<R, V>, result: Table<R, V>) {
+    check_table(input);
     let released = label_rows!();
     crate::table::assert_canonicalized(released,result);
 }
 
-// Inline this block at both release sites. A separate runtime call changes
+/// Preserve the entire proved sequence including order and duplicates.
+pub fn select_sequence<let R: u32, let V: u32>(input: Table<R, V>, result: Table<R, V>) {
+    crate::ops_closed_order::check_sequence(input);
+    let released = label_rows!();
+    assert(released.len == result.len, "operator length");
+    for i in 0..R {
+        assert(crate::table::equal_row(released.rows[i], result.rows[i]), "canonical permutation");
+    }
+}
+
+// Inline this block at all release sites. A separate runtime call changes
 // the compiled witness numbering and keys of existing plain SELECT plans.
 comptime fn label_rows() -> Quoted {
     quote { {
-            check_table(input);
             let mut released = input;
             let mut labels: u32 = 0;
             for r in 0..input.rows.len() { for v in 0..V {
@@ -265,6 +275,7 @@ comptime fn label_rows() -> Quoted {
 /// Relabeling the entire canonical bag encounters blanks in exactly the
 /// same order as visiting the first row of each run.
 pub fn released_set<let A: u32, let R: u32, let V: u32>(input: Table<A, V>, out: Table<R, V>) {
+    check_table(input);
     let released = label_rows!();
     check_table(out);
     let mut witnessed = [false; R];

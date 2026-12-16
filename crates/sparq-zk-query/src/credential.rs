@@ -16,9 +16,9 @@ use std::collections::BTreeSet;
 /// The initial issuer registry uses the shared membership relation.
 pub const ISSUER_DEPTH: u32 = 4;
 /// Maximum object lexical backing in the extended opening profile.
-pub const LEXICAL_CAPACITY: usize = 160;
+pub const LEXICAL_CAPACITY: usize = 256;
 /// Maximum resource lexical backing in the extended opening profile.
-pub const RESOURCE_CAPACITY: usize = 128;
+pub const RESOURCE_CAPACITY: usize = 256;
 /// Scalar lexical backing used by value-key checks.
 pub const SCALAR_CAPACITY: usize = 32;
 /// Datatype and language backing in the bounded credential profile.
@@ -37,7 +37,9 @@ pub(crate) const DATASET_DOMAIN: &[u8; 16] = b"NQ/SUITE/V1\0\0\0\0\0";
 pub struct SuiteEncoder;
 impl EncodeTerm for SuiteEncoder {
     fn encode(&self, term: &Term) -> Result<Cell, Error> {
-        Ok(cell(suite::term_cell(term, 0).map_err(suite_error)?))
+        let mut c = cell(suite::term_cell(term, 0).map_err(suite_error)?);
+        c.opening = crate::interp::Lexical::new(term);
+        Ok(c)
     }
 }
 pub(crate) fn cell(c: suite::TermCell) -> Cell {
@@ -50,6 +52,7 @@ pub(crate) fn cell(c: suite::TermCell) -> Cell {
         dt: suite::field_bytes(c.dt),
         lang: suite::field_bytes(c.lang),
         scope: c.credential,
+        opening: Default::default(),
     }
 }
 // One conversion is shared by source cells, request parameters and released RDF.
@@ -319,12 +322,12 @@ pub(crate) fn open_cells(
             }
         }
         let encoded = suite::quad_cells(&quad, scope).map_err(suite_error)?;
-        quads.push([
-            cell(encoded[0].clone()),
-            cell(encoded[1].clone()),
-            cell(encoded[2].clone()),
-            Cell::default(),
-        ]);
+        let mut row = [Cell::default(); 4];
+        for (i, term) in terms.iter().enumerate() {
+            row[i] = cell(encoded[i].clone());
+            row[i].opening = crate::interp::Lexical::new(term);
+        }
+        quads.push(row);
     }
     Ok(CredentialCells { quads })
 }

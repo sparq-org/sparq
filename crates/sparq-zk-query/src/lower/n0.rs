@@ -21,7 +21,20 @@ impl Builder {
             TermPattern::Literal(n) => {
                 Slot::Parameter(self.parameter(Parameter::Term(n.clone().into())))
             }
-            TermPattern::BlankNode(_) => return Err(Error::Unsupported("query blank node".into())),
+            TermPattern::BlankNode(b) => {
+                // Parser-generated anonymous and list labels are randomized. Only
+                // first occurrence order enters the plan or the variable names.
+                let next = self.blanks.len();
+                let name = format!("#blank#{next}");
+                let v = if let Some(v) = self.blanks.get(b.as_str()) {
+                    *v
+                } else {
+                    let v = self.variable(&name);
+                    self.blanks.insert(b.as_str().into(), v);
+                    v
+                };
+                Slot::Variable(v)
+            }
             TermPattern::Triple(_) => return Err(Error::Excluded("triple term".into())),
         })
     }

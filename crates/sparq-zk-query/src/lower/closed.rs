@@ -384,6 +384,11 @@ impl Builder {
         graph: Option<u32>,
     ) -> Result<NodeId, Error> {
         use GraphPattern as G;
+        if context.is_none() && graph.is_none() {
+            if let Some(ordered) = self.ordered(pattern, false)? {
+                return Ok(ordered);
+            }
+        }
         match pattern {
             G::Path {
                 subject,

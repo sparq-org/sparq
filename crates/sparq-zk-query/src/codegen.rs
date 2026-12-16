@@ -419,6 +419,22 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 columns(*b)
             )
             .unwrap(),
+            Operator::Ordered { input, keys, distinct, offset, limit } => {
+                let src = &plan.nodes[*input as usize].output;
+                let n = src.capacity;
+                let width = src.abi_width();
+                let read = plan.read_capacity();
+                writeln!(wiring.inputs, "    permutation_{i}: [u32; {n}],").unwrap();
+                writeln!(wiring.inputs, "    keys_{i}: [[core::suite_entry::BoundedTermOpening<{read}, 64, 16>; {}]; {n}],", keys.len()).unwrap();
+                let specs = array(keys.iter().map(|key| format!(
+                    "core::ops_sequence::Key {{ column: {}, absolute: {}, descending: {} }}",
+                    key.column.unwrap_or(width), key.absolute, key.descending
+                )));
+                let sequence = node.output.order == CanonicalOrder::Sequence;
+                let offset = index(*offset);
+                let limit = limit.map(&index).unwrap_or_else(|| "4294967295".into());
+                writeln!(source, "    core::ops_sequence::ordered(t{input}, permutation_{i}, keys_{i}, {specs}, {}, {distinct}, {offset}, {limit}, {sequence}, t{i});", columns(*input)).unwrap();
+            }
             Operator::Project(a) => writeln!(
                 source,
                 "    ops_core::project(t{a}, {}, t{i});",
@@ -520,6 +536,9 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             .unwrap();
         }
         ResultForm::Ask => writeln!(source, "    ops_core::ask(t{result}, result);").unwrap(),
+        ResultForm::Select if plan.result_schema().order == CanonicalOrder::Sequence => {
+            writeln!(source, "    ops_core::select_sequence(t{result}, result);").unwrap()
+        }
         ResultForm::Select if plan.released_set() => writeln!(
             source,
             "    core::table::assert_ordered(t{result}, result);"

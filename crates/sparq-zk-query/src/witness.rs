@@ -175,6 +175,20 @@ fn prover_toml_with_scan_dataset(
     .unwrap();
     for (i, (t, node)) in trace.tables.iter().zip(plan.nodes()).enumerate() {
         writeln!(out, "t{i} = {}", table(&t.rows, &node.output)?).unwrap();
+        if let Operator::Ordered { input, keys, .. } = &node.operator {
+            let rows = &trace.tables[*input as usize].rows;
+            let n = plan.nodes()[*input as usize].output.capacity as usize;
+            let mut permutation = crate::answer::permutation(rows, keys);
+            permutation.extend(rows.len()..n);
+            writeln!(out, "permutation_{i} = {permutation:?}").unwrap();
+            let reads = array(permutation.iter().map(|&index| {
+                array(keys.iter().map(|k| {
+                    let c = k.column.and_then(|col| rows.get(index)?.get(col)).copied().unwrap_or_default();
+                    lexical_read(c, plan.read_capacity())
+                }))
+            }));
+            writeln!(out, "keys_{i} = {reads}").unwrap();
+        }
     }
     if plan
         .nodes()
@@ -865,6 +879,21 @@ fn metadata_opening(
     }
     Ok(opening)
 }
+fn lexical_read(cell: Cell, capacity: usize) -> String {
+    let [text, dt, lang] = cell.opening.parts();
+    let pad = |s: &str, n| {
+        let mut bytes = s.as_bytes().to_vec();
+        bytes.resize(n, 0);
+        bytes
+    };
+    json_toml(&serde_json::json!({
+        "bound": cell.bound, "kind": cell.kind, "key": &cell.key[1..],
+        "lexical": pad(text, capacity), "lexical_len": text.len(),
+        "datatype": pad(dt, 64), "datatype_len": dt.len(),
+        "language": pad(lang, 16), "language_len": lang.len(),
+    }))
+}
+
 fn term_opening_with_capacity(
     term: Option<&oxrdf::Term>,
     capacity: usize,

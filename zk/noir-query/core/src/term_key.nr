@@ -90,7 +90,7 @@ pub(crate) fn equals<let L: u32, let N: u32>(text: BoundedVec<u8, L>, expected: 
     same & (N <= L)
 }
 
-fn decimal<let L: u32>(text: BoundedVec<u8, L>, dt: Field, integer: bool) -> (u8, Field) {
+pub(crate) fn decimal<let L: u32>(text: BoundedVec<u8, L>, dt: Field, integer: bool) -> (u8, Field) {
     let negative = at(text, 0) == 45;
     let start = if negative | (at(text, 0) == 43) { 1 } else { 0 };
     let mut valid = text.len() > start;
@@ -151,7 +151,7 @@ fn pair<let L: u32>(text: BoundedVec<u8, L>, i: u32) -> (bool, u32) {
     let b = at(text, i + 1);
     (digit(a) & digit(b), if digit(a) & digit(b) { (a - 48) as u32 * 10 + (b - 48) as u32 } else { 0 })
 }
-fn temporal<let L: u32>(text: BoundedVec<u8, L>, date: bool) -> (u8, Field) {
+pub(crate) fn temporal<let L: u32>(text: BoundedVec<u8, L>, date: bool) -> (u8, Field) {
     let (class, key, _) = temporal_zone(text, date);
     (class, key)
 }

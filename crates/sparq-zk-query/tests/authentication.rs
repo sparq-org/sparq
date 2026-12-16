@@ -500,6 +500,7 @@ fn signed_key_witness(
             dt: suite::field_bytes(c.dt),
             lang: suite::field_bytes(c.lang),
             scope: c.credential,
+            opening: Default::default(),
         };
         let object = convert(cells[2].clone());
         let mut opening = raw["object"].clone();

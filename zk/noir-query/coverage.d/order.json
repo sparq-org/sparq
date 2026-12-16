@@ -1,0 +1,974 @@
+{
+  "evidence": {
+    "layer": "generated_circuit_execution",
+    "guest_proof_evidence": "not_asserted"
+  },
+  "cases": [
+    {
+      "id": "ordered-limit-offset",
+      "status": "passing"
+    },
+    {
+      "id": "subquery-order-does-not-order-outer-bag",
+      "status": "passing"
+    },
+    {
+      "id": "seq-private",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?s { ?s <urn:amount> ?v } ORDER BY ?v ?s",
+        "dataset": "<urn:a> <urn:amount> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:amount> \"10\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:c> <urn:amount> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:d> <urn:amount> \"-3\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "<urn:d>"
+                ],
+                [
+                  "<urn:a>"
+                ],
+                [
+                  "<urn:c>"
+                ],
+                [
+                  "<urn:b>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-private-distinct",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT DISTINCT ?v { ?s <urn:amount> ?v } ORDER BY ?s",
+        "dataset": "<urn:a> <urn:amount> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:amount> \"10\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:c> <urn:amount> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:d> <urn:amount> \"-3\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "v"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ],
+                [
+                  "\"10\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ],
+                [
+                  "\"-3\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-tie",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?s { ?s <urn:amount> ?v } ORDER BY DESC(?v) ASC(?s) OFFSET 1 LIMIT 1",
+        "dataset": "<urn:a> <urn:amount> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:amount> \"10\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:c> <urn:amount> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:d> <urn:amount> \"-3\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "<urn:a>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-slice",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?v { ?s <urn:amount> ?v } ORDER BY ?v LIMIT 1 OFFSET 1",
+        "dataset": "<urn:a> <urn:amount> \"20\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:amount> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:c> <urn:amount> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "v"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-desc-slice",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?v { ?s <urn:amount> ?v } ORDER BY DESC(?v) LIMIT 1 OFFSET 1",
+        "dataset": "<urn:a> <urn:amount> \"20\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:amount> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:c> <urn:amount> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:d> <urn:amount> \"10\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "v"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "\"10\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-abs",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?v { ?s <urn:amount> ?v } ORDER BY DESC(ABS(?v))",
+        "dataset": "<urn:a> <urn:amount> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:amount> \"10\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:c> <urn:amount> \"-11\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:d> <urn:amount> \"bad\" .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "v"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "\"-11\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ],
+                [
+                  "\"10\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ],
+                [
+                  "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ],
+                [
+                  "\"bad\""
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-constant-lang",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?v { ?s <urn:amount> ?v } ORDER BY ('a'@fr) DESC(?v)",
+        "dataset": "<urn:a> <urn:amount> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:amount> \"10\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:c> <urn:amount> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:d> <urn:amount> \"-3\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "v"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "\"10\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ],
+                [
+                  "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ],
+                [
+                  "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ],
+                [
+                  "\"-3\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-mixed",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?s { ?s <urn:amount> ?v } ORDER BY ?v",
+        "dataset": "<urn:a> <urn:amount> \"foo\" .\n<urn:b> <urn:amount> <urn:z> .\n<urn:c> <urn:amount> \"true\"^^<http://www.w3.org/2001/XMLSchema#boolean> .\n<urn:d> <urn:amount> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:d>"
+                ],
+                [
+                  "<urn:c>"
+                ],
+                [
+                  "<urn:a>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-language",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?s { ?s <urn:amount> ?v } ORDER BY ?v",
+        "dataset": "<urn:a> <urn:amount> \"éclair\"@fr .\n<urn:b> <urn:amount> \"z\" .\n<urn:c> <urn:amount> \"apple\"@en .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:c>"
+                ],
+                [
+                  "<urn:a>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-unbound",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?s WHERE { VALUES (?s ?x) { (<urn:a> 1) (<urn:b> UNDEF) (<urn:c> -1) } } ORDER BY ?x",
+        "dataset": "",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:c>"
+                ],
+                [
+                  "<urn:a>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-nested",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "ASK { { SELECT ?v { ?s <urn:amount> ?v } ORDER BY ?v LIMIT 2 OFFSET 1 } FILTER(?v = 10) }",
+        "dataset": "<urn:a> <urn:amount> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:amount> \"10\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:c> <urn:amount> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:d> <urn:amount> \"20\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Ask": true
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-construct-limit",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "graph_outputs"
+        ],
+        "query": "CONSTRUCT { ?s <urn:amount> ?v } WHERE { ?s <urn:amount> ?v } ORDER BY DESC(?v) LIMIT 1",
+        "dataset": "<urn:a> <urn:amount> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:amount> \"10\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:c> <urn:amount> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:d> <urn:amount> \"-3\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Graph": {
+              "ntriples": "<urn:b> <urn:amount> \"10\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-desc",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?s { ?s <urn:amount> ?v } ORDER BY DESC(?s)",
+        "dataset": "<urn:a> <urn:amount> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:amount> \"10\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:c> <urn:amount> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:d> <urn:amount> \"-3\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "<urn:d>"
+                ],
+                [
+                  "<urn:c>"
+                ],
+                [
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:a>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-asc",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?v { ?s <urn:amount> ?v } ORDER BY ASC(?v)",
+        "dataset": "<urn:a> <urn:amount> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:amount> \"10\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:c> <urn:amount> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:d> <urn:amount> \"-3\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "v"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "\"-3\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ],
+                [
+                  "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ],
+                [
+                  "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ],
+                [
+                  "\"10\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "seq-short",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "order_slice"
+        ],
+        "query": "SELECT ?x { VALUES ?x {\"b\" \"a\"} } ORDER BY ?x",
+        "dataset": "",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "x"
+              ],
+              "order": "Sequence",
+              "rows": [
+                [
+                  "\"a\""
+                ],
+                [
+                  "\"b\""
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "reject-query-blank-node",
+      "status": "passing",
+      "fixture": {
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "o"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "\"10\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ],
+                [
+                  "\"20\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ],
+                [
+                  "\"30\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "reject-nullable-path-nested-quantifier",
+      "status": "passing",
+      "fixture": {
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "o"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "<http://example.org/missing>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "struct-blank",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "blank_nodes"
+        ],
+        "query": "ASK { _:b <urn:p> ?x . _:b <urn:q> ?y }",
+        "dataset": "<urn:a> <urn:p> <urn:b> .\n<urn:c> <urn:q> <urn:d> .",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Ask": false
+          }
+        }
+      }
+    },
+    {
+      "id": "struct-anonymous",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "blank_nodes"
+        ],
+        "query": "ASK { [ <urn:account> ?a ] <urn:amount> ?v }",
+        "dataset": "<urn:a> <urn:account> <urn:b> .\n<urn:a> <urn:amount> \"8\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Ask": true
+          }
+        }
+      }
+    },
+    {
+      "id": "struct-collection",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "blank_nodes"
+        ],
+        "query": "ASK { ?s <urn:p> (1 2) }",
+        "dataset": "<urn:x> <urn:p> _:a .\n_:a <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n_:a <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> _:b .\n_:b <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n_:b <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> .\n",
+        "rows": 2,
+        "quads": 8,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Ask": true
+          }
+        }
+      }
+    },
+    {
+      "id": "struct-group",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates"
+        ],
+        "query": "SELECT ?v (COUNT(*) AS ?n) { ?s <urn:amount> ?v } GROUP BY ?v",
+        "dataset": "<urn:a> <urn:amount> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:amount> \"10\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:c> <urn:amount> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:d> <urn:amount> \"-3\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "v",
+                "n"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ],
+                [
+                  "\"10\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ],
+                [
+                  "\"-3\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "struct-reduced",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "reduced"
+        ],
+        "query": "SELECT REDUCED ?v { ?s <urn:amount> ?v }",
+        "dataset": "<urn:a> <urn:amount> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:amount> \"10\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:c> <urn:amount> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:d> <urn:amount> \"-3\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "v"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ],
+                [
+                  "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ],
+                [
+                  "\"10\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ],
+                [
+                  "\"-3\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "struct-explicit",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "graph_outputs"
+        ],
+        "query": "CONSTRUCT { ?s <urn:q> ?v } WHERE { ?s <urn:p> ?v }",
+        "dataset": "<urn:a> <urn:p> \"Alice\" .\n<urn:b> <urn:skip> \"Joe\" .",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Graph": {
+              "ntriples": "<urn:a> <urn:q> \"Alice\" .\n"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "struct-shorthand",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "graph_outputs"
+        ],
+        "query": "CONSTRUCT WHERE { ?s <urn:account> ?o }",
+        "dataset": "<urn:a> <urn:account> <urn:b> .\n<urn:a> <urn:skip> <urn:b> .",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Graph": {
+              "ntriples": "<urn:a> <urn:account> <urn:b> .\n"
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "struct-empty-template",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "graph_outputs"
+        ],
+        "query": "CONSTRUCT {} WHERE {}",
+        "dataset": "",
+        "rows": 2,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Graph": {
+              "ntriples": ""
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "struct-nullable",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "nullable_path_composition"
+        ],
+        "query": "ASK {<urn:absent> (<urn:account>?)+ <urn:absent>}",
+        "dataset": "<urn:a> <urn:account> <urn:b> .",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Ask": true
+          }
+        }
+      }
+    },
+    {
+      "id": "struct-paren",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "paths_transitive"
+        ],
+        "query": "SELECT ?v {<urn:s> (<urn:account>|<urn:amount>)+ ?v}",
+        "dataset": "<urn:s> <urn:account> <urn:a> .\n<urn:a> <urn:amount> <urn:b> .\n<urn:s> <urn:amount> <urn:b> .",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "v"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "<urn:a>"
+                ],
+                [
+                  "<urn:b>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "struct-relative",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "paths_inverse"
+        ],
+        "query": "SELECT ?a { ?s ^<urn:amount>/<urn:account> ?a }",
+        "dataset": "<urn:a> <urn:account> <urn:b> .\n<urn:a> <urn:amount> <urn:c> .\n<urn:a> <urn:amount> <urn:d> .",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "a"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:b>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    }
+  ],
+  "features": [
+    {
+      "id": "aggregates",
+      "spec": "https://www.w3.org/TR/sparql11-query/#defn_aggMin",
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "aggregate-min-max",
+        "aggregate-average-value",
+        "aggregate-sample-unambiguous",
+        "exists-joined-group-key",
+        "struct-group"
+      ],
+      "rejection_cases": [
+        "reject-exists-aggregate-capture"
+      ],
+      "guest_proof_evidence": "not_asserted"
+    },
+    {
+      "id": "blank_nodes",
+      "spec": "https://www.w3.org/TR/sparql11-query/#QSynBlankNodes",
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "struct-blank",
+        "struct-anonymous",
+        "struct-collection"
+      ],
+      "rejection_cases": [],
+      "guest_proof_evidence": "not_asserted"
+    },
+    {
+      "id": "graph_outputs",
+      "spec": "https://www.w3.org/TR/sparql11-query/#construct",
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "reject-construct",
+        "construct-bag-fresh",
+        "construct-skip-invalid",
+        "construct-empty",
+        "seq-construct-limit",
+        "struct-explicit",
+        "struct-shorthand",
+        "struct-empty-template"
+      ],
+      "rejection_cases": [],
+      "guest_proof_evidence": "not_asserted"
+    },
+    {
+      "id": "order_slice",
+      "spec": "https://www.w3.org/TR/sparql11-query/#modOffset",
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "limit-zero",
+        "exists-capture-limit-cardinality",
+        "not-exists-capture-nested-slice-cardinality",
+        "exists-optional-slice-emptiness",
+        "exists-outer-optional-slice-independent",
+        "ordered-unbound-first",
+        "exists-hidden-capture-reduced-offset",
+        "ordered-limit-offset",
+        "subquery-order-does-not-order-outer-bag",
+        "seq-private",
+        "seq-private-distinct",
+        "seq-tie",
+        "seq-slice",
+        "seq-desc-slice",
+        "seq-abs",
+        "seq-constant-lang",
+        "seq-mixed",
+        "seq-language",
+        "seq-unbound",
+        "seq-nested",
+        "seq-desc",
+        "seq-asc",
+        "seq-short"
+      ],
+      "rejection_cases": [
+        "reject-exists-capture-limit-observed",
+        "reject-not-exists-capture-offset-observed",
+        "reject-exists-capture-slice-before-distinct-offset",
+        "reject-exists-optional-slice-filtered",
+        "reject-exists-sliced-outer-capture",
+        "reject-exists-optional-label-capture",
+        "reject-exists-optional-condition-sliced-capture"
+      ],
+      "guest_proof_evidence": "not_asserted"
+    },
+    {
+      "id": "paths_inverse",
+      "spec": "https://www.w3.org/TR/sparql11-query/#propertypaths",
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "path-inverse",
+        "struct-relative"
+      ],
+      "rejection_cases": [],
+      "guest_proof_evidence": "not_asserted"
+    },
+    {
+      "id": "paths_transitive",
+      "spec": "https://www.w3.org/TR/sparql11-query/#PropertyPathPatterns",
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "path-transitive-deduplicates",
+        "struct-paren"
+      ],
+      "rejection_cases": [],
+      "guest_proof_evidence": "not_asserted"
+    },
+    {
+      "id": "reduced",
+      "spec": "https://www.w3.org/TR/sparql11-query/#modReduced",
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "reduced-unique-input",
+        "exists-hidden-capture-reduced-offset",
+        "struct-reduced"
+      ],
+      "rejection_cases": [],
+      "guest_proof_evidence": "not_asserted"
+    },
+    {
+      "id": "nullable_path_composition",
+      "spec": "https://www.w3.org/TR/sparql11-query/#defn_evalPP",
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "nullable-path-alternative-absent-constant",
+        "reject-nullable-path-nested-quantifier",
+        "struct-nullable"
+      ],
+      "rejection_cases": [
+        "reject-nullable-path-lowered-sequence"
+      ],
+      "guest_proof_evidence": "not_asserted"
+    }
+  ],
+  "functions": []
+}
