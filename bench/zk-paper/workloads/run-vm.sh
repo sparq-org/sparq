@@ -45,6 +45,7 @@ run() { # run DIR REPS METHODS [ENV...]
   local dir=$1 reps=$2 methods=$3; shift 3
   local queries methods_n expected written status tmp
   queries=$(($(wc -l < "$dir/manifest.tsv") - 1))
+  local a; for a in "$@"; do case $a in QUERIES=?*) queries=$(tr ',' '\n' <<< "${a#QUERIES=}" | wc -l) ;; esac; done
   methods_n=$(tr ',' '\n' <<< "$methods" | wc -l)
   expected=$((queries * methods_n))
   tmp=$(mktemp)
@@ -75,7 +76,12 @@ case $PART in
       [ -f "$WL/built/$fam/manifest.tsv" ] || { done_line error "unknown family $fam"; exit 0; }
       case $PART in
         se-*) run "$WL/built-small/$fam-small" "$PROVER_REPS" exact-g16 ;;
-        sc-*) run "$WL/built-small/$fam-small" "$PROVER_REPS" circuit CIRCUIT_PROVE=1 ;;
+        sc-*) # the probes first: a standard query's circuit can take half an hour
+          d=$WL/built-small/$fam-small
+          for kind in probe standard; do
+            ids=$(awk -F'\t' -v k="$kind" 'NR > 1 && $2 == k { print $1 }' "$d/manifest.tsv" | paste -sd,)
+            run "$d" "$PROVER_REPS" circuit CIRCUIT_PROVE=1 QUERIES="$ids"
+          done ;;
         fe-*) run "$WL/built/$fam" "$PROVER_REPS" exact-g16 ;;
       esac
     done ;;
