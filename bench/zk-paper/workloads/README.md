@@ -11,7 +11,7 @@ method admits), with every reference answer within 64 rows.
 
 ```sh
 python3 bench/zk-paper/workloads/build.py <out>                     # data, queries, manifests
-SCALE=small python3 bench/zk-paper/workloads/build.py <out-small>   # <family>-small: no fill
+SCALE=small python3 bench/zk-paper/workloads/build.py <out-small>   # <family>-small: little fill
 python3 bench/zk-paper/workloads/check.py <out> <sparq-cli> --strict  # coverage + reference answers
 ```
 
@@ -35,8 +35,11 @@ python3 bench/zk-paper/workloads/check.py <out> <sparq-cli> --strict  # coverage
   is the verifier's view: the credential merge as the default graph, one
   blank-named graph per credential, and the verified-issuer graph.
   Answers that are empty or false by design keep the query's own predicates
-  out of their filler. `SCALE=small` writes `<family>-small`: no filler, and a
-  probe's case keeps only the role statements its predicates name.
+  out of their filler. `SCALE=small` writes `<family>-small`: a standard
+  query's case gets at most 16 filler statements (48 for SP2Bench q05a and
+  q12a), and a probe's case has no filler and keeps only the role statements
+  whose predicates the query names (eight statements if none resolve, e.g.
+  under BASE).
 - `limits.json`: per-case fill budgets that keep answers within 64 rows
   (`check.py --fit` writes it; 0 means one match and no fill).
 - `check.py`: fails if any family lacks a query for a wanted probe, if the
