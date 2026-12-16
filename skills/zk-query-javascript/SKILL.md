@@ -20,7 +20,7 @@ if (!checked.verified) throw new Error(checked.reason);
 
 Use `verify` on the full RDF result. For eligible catalogue plans it
 recomputes projected bindings, checks unsliced order on disclosed keys
-and checks terminal DISTINCT or REDUCED uniqueness before accepting a proof.
+and checks terminal DISTINCT uniqueness before accepting a proof.
 The `released-bindings` example combines these checks. Its constant filter
 is folded at plan time. Issue a fresh request for the updated catalogue key.
 Hidden inputs, removed rows and sliced results still require circuit checks.
@@ -114,7 +114,19 @@ captured by FILTER, BIND or an OPTIONAL condition. A LIMIT 1 on an outer
 OPTIONAL that supplies only unrelated columns can preserve the captured
 bindings and row count. The compiler checks the condition and later captures
 together. A join on a captured group key can return an unrelated MAX.
-REDUCED keeps duplicate rows in subqueries and before LIMIT or OFFSET.
+REDUCED keeps duplicate rows through release. A private sort key or a sorted
+slice requires a catalogue entry with the corresponding circuit. Complete ties
+retain canonical input order. For GROUP_CONCAT the compiler preserves inline
+VALUES order and otherwise uses canonical bag order.
+The public `openingProfile` option accepts `'wide'` for resource and object
+spellings up to 256 UTF-8 bytes and language tags up to 16 bytes. A matching
+catalogue entry is required. The compiler supports bounds up to four
+credentials, 256 quads per credential and 64 result rows. A direct scan
+feeding a private sort, GROUP_CONCAT or keyed GROUP BY reserves enough
+space for all requested quads unless you set explicit `tableRowBounds`.
+Direct path steps and scans with query blank nodes use this same rule.
+For a bare ASK over acyclic triple patterns with query blank nodes, the
+compiler tests compatibility without enumerating all combinations.
 Optional `credentialQuadBounds` sets ordered slot limits. Request validity uses
 `notBefore` and `notAfter` in Unix seconds, defaulting to creation and an hour
 later. `maxResultSize` defaults to the table bound; `maxPresentationBytes` defaults

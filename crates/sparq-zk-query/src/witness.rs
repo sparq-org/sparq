@@ -175,6 +175,26 @@ fn prover_toml_with_scan_dataset(
     .unwrap();
     for (i, (t, node)) in trace.tables.iter().zip(plan.nodes()).enumerate() {
         writeln!(out, "t{i} = {}", table(&t.rows, &node.output)?).unwrap();
+        if let Operator::Concat { input, column, .. } = &node.operator {
+            let params = crate::interp::parameter_cells(plan.parameters(), encoder)?;
+            let members = crate::interp::concat_members(
+                plan,
+                *input,
+                &trace.tables[*input as usize].rows,
+                &params,
+            );
+            let src = &plan.nodes()[*input as usize];
+            let n = src.concat_capacity();
+            let reads = array((0..n).map(|index| {
+                let c = members
+                    .get(index)
+                    .and_then(|row| row.get(*column))
+                    .copied()
+                    .unwrap_or_default();
+                lexical_read(c, plan.read_capacity())
+            }));
+            writeln!(out, "members_{i} = {reads}").unwrap();
+        }
         if let Operator::Ordered { input, keys, .. } = &node.operator {
             let rows = &trace.tables[*input as usize].rows;
             let n = plan.nodes()[*input as usize].output.capacity as usize;
@@ -183,7 +203,11 @@ fn prover_toml_with_scan_dataset(
             writeln!(out, "permutation_{i} = {permutation:?}").unwrap();
             let reads = array(permutation.iter().map(|&index| {
                 array(keys.iter().map(|k| {
-                    let c = k.column.and_then(|col| rows.get(index)?.get(col)).copied().unwrap_or_default();
+                    let c = k
+                        .column
+                        .and_then(|col| rows.get(index)?.get(col))
+                        .copied()
+                        .unwrap_or_default();
                     lexical_read(c, plan.read_capacity())
                 }))
             }));
@@ -514,6 +538,14 @@ fn prover_toml_authenticated_mode(
     let input_commitment = crate::credential::dataset_commitment(credentials, presentation_salt)?;
     let capacities = plan.credential_quad_capacities();
     let opening = plan.opening_profile().limits();
+    let object_opening = |term: Option<&oxrdf::Term>| {
+        term_opening(
+            term,
+            opening.object as usize,
+            opening.datatype as usize,
+            opening.language as usize,
+        )
+    };
     let mut raw = vec![];
     let mut proofs = vec![];
     for (c, &capacity) in capacities.iter().enumerate() {
@@ -523,8 +555,7 @@ fn prover_toml_authenticated_mode(
                 return Err(Error::Invalid("issuer membership root".into()));
             }
             for q in credential.quads()? {
-                let mut object =
-                    term_opening_with_capacity(Some(&q.object), opening.object as usize)?;
+                let mut object = object_opening(Some(&q.object))?;
                 object.as_object_mut().unwrap().remove("bound");
                 quads.push(serde_json::json!({
                     "subject":resource_digest(Some(&oxrdf::Term::from(q.subject)))?,
@@ -577,7 +608,7 @@ fn prover_toml_authenticated_mode(
                 "method":resource_opening(None, crate::credential::METHOD_CAPACITY)?,"salt":"0","salts":vec!["0";capacity as usize],"config":["0","0"],
                 "pk":{"x":"0","y":"0"},"r":{"x":"0","y":"0"},"s":"0","e":"0","e_k":"0","issuer_index":0,"issuer_siblings":vec!["0";4]}));
         }
-        let mut object = term_opening_with_capacity(None, opening.object as usize)?;
+        let mut object = object_opening(None)?;
         object.as_object_mut().unwrap().remove("bound");
         let resource = resource_digest(None)?;
         quads.resize(

@@ -149,3 +149,23 @@ fn closed_row_bound_preserves_the_public_ceiling(){let input=append(append(empty
 fn closed_row_bound_refuses_a_zero_request_limit(){crate::ops_closed_common::check_bound(empty::<4,1>(),0);}
 #[test]
 fn closed_row_bound_preserves_rounded_request_limits(){crate::ops_closed_common::check_bound(append(empty::<4,1>(),[iri(1)],true),3);}
+
+#[test]
+fn order_profile_group_by_and_reduced() {
+    let input = Table { len: 64, rows: [[iri(1)]; 64] };
+    let out = Table { len: 1, rows: [[iri(1), int(64)]] };
+    crate::ops_closed_group_plan::group(input, out, [0], [Aggregate { kind: 0, column: 1, distinct: false }]);
+    crate::ops_core::select(input, input);
+}
+
+#[test]
+fn order_profile_dataset() {
+    let mut credentials = [[[iri(1), iri(2), iri(3), unbound()]; 256]; 4];
+    for c in 0..4 {
+        for j in 0..256 {
+            credentials[c][j][0] = iri((c * 256 + j + 1) as Field);
+        }
+    }
+    let data = crate::ops_core::open_dataset::<4,256,1024>(credentials, [256; 4], 4, [4, 256, 64]);
+    assert(data.active[1023] & (data.rows[1023][0].enc == 1024));
+}

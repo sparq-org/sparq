@@ -742,6 +742,8 @@ pub fn with_row_bounds(
             }
         }
     }
+    // An explicit table policy replaces automatic scan sizing.
+    plan.member_scans.clear();
     plan.bounds = bounds;
     // The shared public result ABI uses this bucket. Other tables carry their
     // own capacities above; the request ceiling remains in plan.bounds.

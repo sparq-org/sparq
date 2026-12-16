@@ -419,17 +419,26 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 columns(*b)
             )
             .unwrap(),
-            Operator::Ordered { input, keys, distinct, offset, limit } => {
+            Operator::Ordered {
+                input,
+                keys,
+                distinct,
+                offset,
+                limit,
+            } => {
                 let src = &plan.nodes[*input as usize].output;
                 let n = src.capacity;
                 let width = src.abi_width();
                 let read = plan.read_capacity();
                 writeln!(wiring.inputs, "    permutation_{i}: [u32; {n}],").unwrap();
                 writeln!(wiring.inputs, "    keys_{i}: [[core::suite_entry::BoundedTermOpening<{read}, 64, 16>; {}]; {n}],", keys.len()).unwrap();
-                let specs = array(keys.iter().map(|key| format!(
+                let specs =
+                    array(keys.iter().map(|key| {
+                        format!(
                     "core::ops_sequence::Key {{ column: {}, absolute: {}, descending: {} }}",
                     key.column.unwrap_or(width), key.absolute, key.descending
-                )));
+                )
+                    }));
                 let sequence = node.output.order == CanonicalOrder::Sequence;
                 let offset = index(*offset);
                 let limit = limit.map(&index).unwrap_or_else(|| "4294967295".into());
@@ -508,10 +517,8 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 limit.map(&index).unwrap_or_else(|| "0".into())
             )
             .unwrap(),
-            Operator::Values(rows) => writeln!(
-                source,
-                "    ops_core::values({}, t{i});",
-                array(rows.iter().map(|r| {
+            Operator::Values(rows) => {
+                let items = array(rows.iter().map(|r| {
                     if r.is_empty() {
                         return array([wiring.unbound()]);
                     }
@@ -519,11 +526,48 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                         r.iter()
                             .map(|p| p.map(&term).unwrap_or_else(|| wiring.unbound())),
                     )
-                }))
-            )
-            .unwrap(),
+                }));
+                // Only a direct GROUP_CONCAT operand also needs the public source order.
+                let items = if node.concat_bindings().is_some()
+                    && plan.nodes.iter().any(|consumer| {
+                        matches!(consumer.operator, Operator::Concat { input, .. } if input as usize == i)
+                    })
+                {
+                    writeln!(source, "    let values_{i} = {items};").unwrap();
+                    format!("values_{i}")
+                } else {
+                    items
+                };
+                writeln!(source, "    ops_core::values({items}, t{i});").unwrap();
+            }
+            Operator::Concat {
+                input,
+                groups,
+                keys,
+                column,
+                distinct,
+                separator,
+            } => {
+                let src = &plan.nodes[*input as usize];
+                let n = src.concat_capacity();
+                let members = if src.concat_bindings().is_some() {
+                    format!("Table {{ len: {n}, rows: values_{input} }}")
+                } else {
+                    format!("t{input}")
+                };
+                let read = plan.read_capacity();
+                let keys = array(keys.iter().map(usize::to_string));
+                let sep = array(separator.bytes().map(|byte| byte.to_string()));
+                writeln!(wiring.inputs, "    members_{i}: [core::suite_entry::BoundedTermOpening<{read}, 64, 16>; {n}],").unwrap();
+                writeln!(source, "    core::ops_concat::concat({members}, t{groups}, {keys}, {column}, {distinct}, {sep}, members_{i}, t{i});").unwrap();
+            }
         }
-        writeln!(source, "    {bound_checker}::check_bound(t{i}, bounds[2]);").unwrap();
+        let ceiling = match plan.member_scans.get(&i) {
+            None => "bounds[2]".to_owned(),
+            Some(1) => "bounds[0] * bounds[1]".to_owned(),
+            Some(n) => format!("bounds[0] * bounds[1] * {n}"),
+        };
+        writeln!(source, "    {bound_checker}::check_bound(t{i}, {ceiling});").unwrap();
     }
     let result = plan.result;
     match plan.form {

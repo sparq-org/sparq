@@ -188,17 +188,17 @@ pub fn canonicalize<let R: u32, let V: u32>(mut table: Table<R, V>) -> Table<R, 
         let (b, c) = exchange(b, c);
         rows = [a.row, b.row, c.row, d.row];
         for i in 0..R { table.rows[i] = rows[i]; }
-    } else if (R == 8) | (R == 16) | (R == 32) {
+    } else if (R == 8) | (R == 16) | (R == 32) | (R == 64) {
         let mut wires = [SortRow {row:[unbound();V],active:false,ordinal:0};R];
         for i in 0..R {
             wires[i] = SortRow {row:table.rows[i],active:i < table.len,ordinal:i};
         }
         // Bitonic stages compare a total key including the original ordinal.
         // Reversing intermediate runs therefore preserves stable final order.
-        for stage in 0..5 {
+        for stage in 0..6 {
             let width = 1u32 << (stage + 1);
             if width <= R {
-                for pass in 0..5 {
+                for pass in 0..6 {
                     if pass <= stage {
                         let stride = width >> (pass + 1);
                         for i in 0..R {

@@ -350,9 +350,6 @@ pub fn group(
     use AggregateKind as K;
     let width = spec.input_width;
     table_shape(input, width)?;
-    if input.rows.len() > 32 {
-        return Err(Error::Capacity("integer accumulator capacity".into()));
-    }
     if errors.len() != input.rows.len() || errors.iter().any(|r| r.len() != spec.aggregates.len()) {
         return Err(Error::Invalid("aggregate error lane shape".into()));
     }

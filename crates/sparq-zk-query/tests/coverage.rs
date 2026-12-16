@@ -71,7 +71,9 @@ fn lane_fragments() -> impl Iterator<Item = Value> {
         .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
         .collect();
     fragments.sort_by_key(|e| e.file_name());
-    fragments.into_iter().map(|f| serde_json::from_slice(&std::fs::read(f.path()).unwrap()).unwrap())
+    fragments
+        .into_iter()
+        .map(|f| serde_json::from_slice(&std::fs::read(f.path()).unwrap()).unwrap())
 }
 
 fn merged_manifest() -> Value {
@@ -545,10 +547,20 @@ fn order_lane_sequence_controls() {
     let Some(gate) = support::gate("order_lane_sequence_controls", &["nargo", "bb"]) else {
         return;
     };
-    execute_corpus_cases(|fixture| matches!(fixture["id"].as_str().unwrap(),
-        "ordered-limit-offset" | "subquery-order-does-not-order-outer-bag"
-        | "seq-private" | "seq-private-distinct" | "seq-tie" | "seq-slice"
-        | "seq-desc-slice" | "seq-abs" | "seq-constant-lang"));
+    execute_corpus_cases(|fixture| {
+        matches!(
+            fixture["id"].as_str().unwrap(),
+            "ordered-limit-offset"
+                | "subquery-order-does-not-order-outer-bag"
+                | "seq-private"
+                | "seq-private-distinct"
+                | "seq-tie"
+                | "seq-slice"
+                | "seq-desc-slice"
+                | "seq-abs"
+                | "seq-constant-lang"
+        )
+    });
     support::complete(gate);
 }
 
@@ -558,9 +570,35 @@ fn order_lane_term_controls() {
     let Some(gate) = support::gate("order_lane_term_controls", &["nargo", "bb"]) else {
         return;
     };
-    execute_corpus_cases(|fixture| matches!(fixture["id"].as_str().unwrap(),
-        "seq-mixed" | "seq-unbound" | "seq-language" | "seq-nested" | "seq-construct-limit"
-        | "seq-desc" | "seq-asc" | "seq-short"));
+    execute_corpus_cases(|fixture| {
+        matches!(
+            fixture["id"].as_str().unwrap(),
+            "seq-mixed"
+                | "seq-mixed-errors"
+                | "seq-temporal"
+                | "seq-precision"
+                | "seq-unbound"
+                | "seq-language"
+                | "seq-nested"
+                | "seq-construct-limit"
+                | "seq-desc"
+                | "seq-asc"
+                | "seq-short"
+        )
+    });
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn order_lane_concat_controls() {
+    let Some(gate) = support::gate("order_lane_concat_controls", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_corpus_cases(|fixture| {
+        let id = fixture["id"].as_str().unwrap();
+        id.starts_with("concat-") || id == "aggregate-group-concat-unambiguous"
+    });
     support::complete(gate);
 }
 
@@ -570,12 +608,33 @@ fn order_lane_structural_controls() {
     let Some(gate) = support::gate("order_lane_structural_controls", &["nargo", "bb"]) else {
         return;
     };
-    execute_corpus_cases(|fixture| fixture["id"].as_str().unwrap().starts_with("struct-")
-        || matches!(fixture["id"].as_str().unwrap(),
-            "reject-query-blank-node" | "reject-nullable-path-nested-quantifier"
-            | "construct-bag-fresh" | "path-inverse" | "path-sequence" | "path-alternative-duplicates"
-            | "path-negated-set" | "path-zero-length" | "path-zero-or-one" | "path-transitive-deduplicates"
-            | "path-negated-both-orientations"));
+    execute_corpus_cases(|fixture| {
+        matches!(
+            fixture["id"].as_str().unwrap(),
+            "reject-query-blank-node"
+                | "reject-nullable-path-nested-quantifier"
+                | "construct-bag-fresh"
+                | "path-inverse"
+                | "path-sequence"
+                | "path-alternative-duplicates"
+                | "path-negated-set"
+                | "path-zero-length"
+                | "path-zero-or-one"
+                | "path-transitive-deduplicates"
+                | "path-negated-both-orientations"
+                | "path-negated-private-ask"
+        )
+    });
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn order_lane_local_structural_controls() {
+    let Some(gate) = support::gate("order_lane_local_structural_controls", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_corpus_cases(|fixture| fixture["id"].as_str().unwrap().starts_with("struct-"));
     support::complete(gate);
 }
 
@@ -666,8 +725,41 @@ fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
                 fixture["id"]
             );
         }
+        if plan.result_schema().order == sparq_zk_query::plan::CanonicalOrder::Sequence {
+            let mut swapped = trace.clone();
+            let ResultValue::Select { rows, .. } = &mut swapped.result else {
+                panic!("sequence output requires SELECT");
+            };
+            if let Some(index) = rows.iter().position(|row| row != &rows[0]) {
+                rows.swap(0, index);
+                // Keep the bag, rebind the public statement, and leave all private inputs intact.
+                let input =
+                    prover_toml(&plan, &data, &FixtureEncoder, &swapped, [7; 32], [3; 32]).unwrap();
+                fixture_support::assert_execution_refused(
+                    &driver,
+                    &input,
+                    "swapped_rows",
+                    "canonical permutation",
+                );
+            }
+        }
         fixture_support::assert_result_refused(&driver, &trace, |changed| {
-            prover_toml(&plan, &data, &FixtureEncoder, changed, [7; 32], [3; 32]).unwrap()
+            let render = |p: &sparq_zk_query::plan::Plan, t: &Trace| {
+                prover_toml(p, &data, &FixtureEncoder, t, [7; 32], [3; 32])
+            };
+            let altered = render(&plan, changed);
+            if fixture["id"] == "struct-empty-template" {
+                // The host correctly rejects a nonempty result before rendering it.
+                // A one-slot template with an absent variable has the identical ABI
+                // and witness. Rebind the extra row and run the ORIGINAL circuit.
+                assert!(matches!(altered, Err(sparq_zk_query::Error::Capacity(_))));
+                let slot = lower("CONSTRUCT { ?x ?x ?x } WHERE {}", bounds(fixture)).unwrap();
+                let mut substitute = evaluate(&slot, &data, &FixtureEncoder).unwrap();
+                assert_eq!(render(&slot, &substitute).unwrap(), input);
+                substitute.result = changed.result.clone();
+                return render(&slot, &substitute).unwrap();
+            }
+            altered.unwrap()
         });
         let alternate = prover_toml(&plan, &data, &FixtureEncoder, &trace, [8; 32], [3; 32]).unwrap();
         fixture_support::assert_digest_refused(&driver, &input, &alternate);
@@ -802,6 +894,14 @@ fn host_fixture(
         );
         fixture_support::assert_engine_graph(query, &rdf, &answer);
         return (cells, trace);
+    }
+    if query.contains("GROUP_CONCAT") || fixture["id"] == "struct-group" {
+        let (_, vocabulary) = dataset(&rdf);
+        let answer = trace.release(plan, &vocabulary, &FixtureEncoder).unwrap();
+        assert_eq!(
+            answer.encode_for_plan(plan).unwrap(),
+            trace.witness_result(plan).unwrap()
+        );
     }
     if fixture["expected"]["result"]["Select"]["order"] == "Sequence" {
         // IRIs have no lexical order key in the proof table. Check the

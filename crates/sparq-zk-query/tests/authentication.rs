@@ -2463,3 +2463,120 @@ fn converted_credential_view_cannot_be_witnessed_or_constructed() {
     }
     support::complete(gate);
 }
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn wide_private_order_checks_signed_language_and_permutation() {
+    use sparq_zk_query::capacity::OpeningProfile;
+    let Some(gate) = support::gate(
+        "wide_private_order_checks_signed_language_and_permutation",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let prefix = "é".repeat(63);
+    let rdf = format!("<urn:a> <urn:p> \"{prefix}zz\"@fr .\n<urn:b> <urn:p> \"{prefix}aa\"@fr .");
+    let credentials = [authenticated::sign(&rdf, 0)];
+    let query = "SELECT ?s { ?s <urn:p> ?v } ORDER BY ?v LIMIT 1";
+    let plan = lower(
+        query,
+        Bounds {
+            credentials: 1,
+            quads_per_credential: 4,
+            rows_per_table: 2,
+        },
+    )
+    .unwrap()
+    .with_opening_profile(OpeningProfile::Wide);
+    let cells = [credentials[0]
+        .cells_with_profile(0, plan.opening_profile())
+        .unwrap()];
+    let mut trace = evaluate(&plan, &cells, &SuiteEncoder).unwrap();
+    let (_, terms) = fixture_support::dataset(&rdf);
+    let answer = trace.release(&plan, &terms, &SuiteEncoder).unwrap();
+    fixture_support::assert_engine_sequence(query, &rdf, &answer);
+    let input = prover_toml_authenticated(
+        &plan,
+        &credentials,
+        &trace,
+        [7; 32],
+        [3; 32],
+        authenticated::issuer_root(),
+    )
+    .unwrap();
+    let package = sparq_zk_query::codegen::generate_suite_fixture(&plan).unwrap();
+    let workspace = fixture_support::Workspace::new(&package);
+    let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+    driver.execute(&input, "private_order").unwrap();
+    let mut altered = parse(&input);
+    let permutation = &mut altered[&format!("permutation_{}", plan.result_node())];
+    permutation[1] = permutation[0].clone();
+    fixture_support::assert_execution_refused(
+        &driver,
+        &render(&altered),
+        "duplicate_index",
+        "sequence duplicate index",
+    );
+    let mut altered = parse(&input);
+    altered[&format!("keys_{}", plan.result_node())][0][0]["lexical"][127] = json!(122);
+    fixture_support::assert_execution_refused(
+        &driver,
+        &render(&altered),
+        "changed_key",
+        "sequence lexical opening",
+    );
+    support::complete(gate);
+}
+
+#[test]
+fn wide_order_witness_opens_four_full_signed_credentials() {
+    use sparq_zk_query::capacity::OpeningProfile;
+    use std::fmt::Write;
+
+    let bounds = Bounds {
+        credentials: 4,
+        quads_per_credential: 256,
+        rows_per_table: 64,
+    };
+    let query = "SELECT ?v { ?key <urn:ordered> ?v } ORDER BY ?key LIMIT 64 OFFSET 1";
+    let plan = lower(query, bounds)
+        .unwrap()
+        .with_opening_profile(OpeningProfile::Wide);
+    let mut credentials = Vec::new();
+    let mut cells = Vec::new();
+    let mut vocabulary = Vec::new();
+    let mut dataset = String::new();
+    for i in 0..bounds.credentials {
+        let mut rdf = String::new();
+        for j in 0..bounds.quads_per_credential {
+            let key = format!("urn:{}{}{:03}", "k".repeat(248), bounds.credentials - i, j);
+            assert_eq!(key.len(), 256);
+            let value = format!("urn:answer:{i}:{j}");
+            writeln!(rdf, "<{key}> <urn:ordered> <{value}> .").unwrap();
+            vocabulary.push(fixture_support::iri(&value));
+        }
+        dataset.push_str(&rdf);
+        let credential = authenticated::sign(&rdf, u64::from(i));
+        let opened = credential
+            .cells_with_profile(i, plan.opening_profile())
+            .unwrap();
+        assert_eq!(opened.quads.len(), bounds.quads_per_credential as usize);
+        cells.push(opened);
+        credentials.push(credential);
+    }
+    let mut trace = evaluate(&plan, &cells, &SuiteEncoder).unwrap();
+    assert_eq!(trace.tables[0].rows.len(), 1024);
+    assert_eq!(trace.tables[plan.result_node() as usize].rows.len(), 64);
+    let answer = trace.release(&plan, &vocabulary, &SuiteEncoder).unwrap();
+    fixture_support::assert_engine_sequence(query, &dataset, &answer);
+    let input = prover_toml_authenticated(
+        &plan,
+        &credentials,
+        &trace,
+        [7; 32],
+        [3; 32],
+        authenticated::issuer_root(),
+    )
+    .unwrap();
+    assert_eq!(parse(&input)["counts"], json!([256, 256, 256, 256]));
+}

@@ -7,7 +7,11 @@ use spargebra::algebra::{Expression as E, Function, GraphPattern as G, OrderExpr
 impl Builder {
     pub(super) fn ordered(&mut self, pattern: &G, outer: bool) -> Result<Option<NodeId>, Error> {
         let (inner, start, length) = match pattern {
-            G::Slice { inner, start, length } => (inner.as_ref(), *start, *length),
+            G::Slice {
+                inner,
+                start,
+                length,
+            } => (inner.as_ref(), *start, *length),
             _ => (pattern, 0, None),
         };
         let (inner, distinct) = match inner {
@@ -51,15 +55,30 @@ impl Builder {
                 }
                 _ => return Err(Error::Unsupported("ORDER BY expression".into())),
             };
-            keys.push(SortKey { column, absolute, descending });
+            keys.push(SortKey {
+                column,
+                absolute,
+                descending,
+            });
         }
         let output = projection.map_or(schema, |vars| {
             vars.iter().map(|v| self.variable(v.as_str())).collect()
         });
         let index = |n: usize| u32::try_from(n).map_err(|_| Error::Capacity("slice index".into()));
         let offset = self.parameter(Parameter::Index(index(start)?));
-        let limit = length.map(|n| index(n).map(|n| self.parameter(Parameter::Index(n)))).transpose()?;
-        let id = self.push(Operator::Ordered { input, keys, distinct, offset, limit }, output)?;
+        let limit = length
+            .map(|n| index(n).map(|n| self.parameter(Parameter::Index(n))))
+            .transpose()?;
+        let id = self.push(
+            Operator::Ordered {
+                input,
+                keys,
+                distinct,
+                offset,
+                limit,
+            },
+            output,
+        )?;
         if outer && self.plan.form == ResultForm::Select {
             self.plan.nodes[id as usize].output.order = CanonicalOrder::Sequence;
         }

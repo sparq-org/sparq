@@ -352,13 +352,15 @@ fn subqueries_project_scope_distinct_and_canonical_slice() {
     } else {
         panic!("SELECT");
     }
-    assert!(lower(
-        "SELECT * WHERE {{SELECT * WHERE {?s ?p ?o} ORDER BY ?s}}",
-        B
-    )
-    .unwrap_err()
-    .to_string()
-    .contains("ORDER BY"));
+    let rdf = "<urn:c> <urn:p> <urn:z> .\n<urn:a> <urn:p> <urn:x> .\n<urn:b> <urn:p> <urn:y> .";
+    let (cells, _) = fixtures::dataset(rdf);
+    for suffix in ["", " LIMIT 1 OFFSET 1"] {
+        let query =
+            format!("SELECT * WHERE {{{{SELECT * WHERE {{?s ?p ?o}} ORDER BY ?s{suffix}}}}}");
+        let plan = lower(&query, B).unwrap();
+        let nested = evaluate(&plan, &cells, &FixtureEncoder).unwrap();
+        fixtures::assert_engine(&query, rdf, &nested.result);
+    }
     assert!(lower("SELECT ?x WHERE {BIND(ABS(1) AS ?x)}", B)
         .unwrap_err()
         .to_string()

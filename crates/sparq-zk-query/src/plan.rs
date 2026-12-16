@@ -185,6 +185,15 @@ pub enum Operator {
         limit: Option<ParameterId>,
     },
     Values(Vec<Vec<Option<ParameterId>>>),
+    /// Append one GROUP_CONCAT result to each complete group.
+    Concat {
+        input: NodeId,
+        groups: NodeId,
+        keys: Vec<usize>,
+        column: usize,
+        distinct: bool,
+        separator: String,
+    },
 }
 
 impl Operator {
@@ -192,6 +201,7 @@ impl Operator {
         match self {
             Self::Closed(op) => op.inputs(),
             Self::Join(a, b) => vec![*a, *b],
+            Self::Concat { input, groups, .. } => vec![*input, *groups],
             Self::Filter(a, _) | Self::Project(a) | Self::Distinct(a) => vec![*a],
             Self::Slice { input, .. } | Self::Ordered { input, .. } => vec![*input],
             Self::Unit | Self::Scan(_) | Self::Values(_) => vec![],
@@ -203,6 +213,21 @@ impl Operator {
 pub struct Node {
     pub operator: Operator,
     pub output: Schema,
+}
+
+impl Node {
+    /// Direct VALUES operands retain their original public order and shape.
+    pub(crate) fn concat_bindings(&self) -> Option<usize> {
+        match &self.operator {
+            Operator::Values(rows) if !rows.is_empty() => Some(rows.len()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn concat_capacity(&self) -> usize {
+        self.concat_bindings()
+            .unwrap_or(self.output.capacity as usize)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -329,6 +354,9 @@ pub struct Plan {
     pub(crate) issuer_suite: IssuerSuite,
     pub(crate) commitment_hash: CommitmentHash,
     pub(crate) credential_quad_bounds: Vec<u32>,
+    // Multiples of the public dataset size reserved for private relations.
+    // Ordered indices make this part of the program identity deterministic.
+    pub(crate) member_scans: std::collections::BTreeMap<usize, u32>,
     pub(crate) nodes: Vec<Node>,
     pub(crate) parameters: Vec<Parameter>,
     pub(crate) variable_names: Vec<String>,
@@ -441,15 +469,67 @@ impl Plan {
     pub fn form(&self) -> ResultForm {
         self.form
     }
+    /// Reserve a slot for every possible match before a private reduction.
+    /// Each path alternative can contribute its own occurrence of a quad.
+    pub(crate) fn reserve_members(&mut self, input: NodeId) -> u32 {
+        use crate::plan_closed::ClosedOperator as C;
+        let index = input as usize;
+        let scans = match self.nodes[index].operator {
+            Operator::Scan(_) | Operator::Closed(C::PathNegated { scope: None, .. }) => 1,
+            Operator::Closed(C::Filter {
+                input,
+                predicate: crate::plan_closed::Predicate::SemiJoin(_),
+                context: None,
+            }) => self.reserve_members(input),
+            Operator::Closed(C::Union { left, right }) => {
+                let a = self.reserve_members(left);
+                let b = self.reserve_members(right);
+                if a == 0 || b == 0 {
+                    return 0;
+                }
+                a + b
+            }
+            _ => return 0,
+        };
+        self.reserve_dataset_rows(input, scans);
+        scans
+    }
+
+    pub(crate) fn reserve_dataset_rows(&mut self, id: NodeId, multiplier: u32) {
+        let domain = self.bounds.credentials * self.bounds.quads_per_credential * multiplier;
+        if domain > self.bounds.rows_per_table {
+            self.member_scans.insert(id as usize, multiplier);
+        }
+    }
+
+    pub(crate) fn size_member_scans(&mut self) {
+        for i in 0..self.nodes.len() {
+            let input = match &self.nodes[i].operator {
+                Operator::Ordered { input, .. } | Operator::Concat { input, .. } => *input,
+                Operator::Closed(crate::plan_closed::ClosedOperator::Group {
+                    input, keys, ..
+                }) if !keys.is_empty() => *input,
+                _ => continue,
+            };
+            self.reserve_members(input);
+        }
+        for (&index, &scans) in &self.member_scans {
+            let domain = self.bounds.credentials * self.bounds.quads_per_credential * scans;
+            self.nodes[index].output.capacity = domain.next_power_of_two();
+        }
+    }
+
     pub(crate) fn read_capacity(&self) -> usize {
         let limits = self.opening_profile.limits();
-        self.parameters.iter().fold(limits.object.max(limits.resource) as usize, |n, p| {
-            n.max(match p {
-                Parameter::Term(Term::Literal(l)) => l.value().len(),
-                Parameter::Term(Term::NamedNode(iri)) => iri.as_str().len(),
-                _ => 0,
+        self.parameters
+            .iter()
+            .fold(limits.object.max(limits.resource) as usize, |n, p| {
+                n.max(match p {
+                    Parameter::Term(Term::Literal(l)) => l.value().len(),
+                    Parameter::Term(Term::NamedNode(iri)) => iri.as_str().len(),
+                    _ => 0,
+                })
             })
-        })
     }
 
     pub fn result_schema(&self) -> &Schema {
@@ -482,12 +562,40 @@ impl Plan {
         let d = &self.disclosure;
         // Preserve the exact version-six bytes for unaffected requests.
         let mut w = Encoding(b"sparq.noir-query.plan\0".to_vec(), &self.parameters);
-        let sequence = self.nodes.iter().any(|node| matches!(node.operator, Operator::Ordered { .. }));
-        if !sequence && *d == Default::default() {
+        let sequence = self
+            .nodes
+            .iter()
+            .any(|node| matches!(node.operator, Operator::Ordered { .. }));
+        let concat = self
+            .nodes
+            .iter()
+            .any(|node| matches!(node.operator, Operator::Concat { .. }));
+        let dataset_bound = !self.member_scans.is_empty();
+        if !sequence && !concat && !dataset_bound && *d == Default::default() {
             w.u8(6);
         } else {
-            w.u8(if sequence { 8 } else { 7 });
-            if sequence {
+            let alternatives = self.member_scans.values().any(|&scans| scans > 1);
+            w.u8(if alternatives {
+                11
+            } else if dataset_bound {
+                10
+            } else if concat {
+                9
+            } else if sequence {
+                8
+            } else {
+                7
+            });
+            if dataset_bound {
+                w.len(self.member_scans.len());
+                for (&index, &scans) in &self.member_scans {
+                    w.len(index);
+                    if alternatives {
+                        w.u32(scans);
+                    }
+                }
+            }
+            if sequence || concat || dataset_bound {
                 w.len(self.read_capacity());
             }
             w.u8(u8::from(d.distinct));
@@ -614,7 +722,13 @@ impl Plan {
                     w.u8(4);
                     w.u32(*a);
                 }
-                Operator::Ordered { input, keys, distinct, offset, limit } => {
+                Operator::Ordered {
+                    input,
+                    keys,
+                    distinct,
+                    offset,
+                    limit,
+                } => {
                     w.u8(10);
                     w.u32(*input);
                     w.len(keys.len());
@@ -643,6 +757,26 @@ impl Plan {
                     if let Some(n) = limit {
                         w.u32(*n);
                     }
+                }
+                Operator::Concat {
+                    input,
+                    groups,
+                    keys,
+                    column,
+                    distinct,
+                    separator,
+                } => {
+                    w.u8(11);
+                    w.u32(*input);
+                    w.u32(*groups);
+                    w.len(keys.len());
+                    for &key in keys {
+                        w.len(key);
+                    }
+                    w.len(*column);
+                    w.u8(u8::from(*distinct));
+                    w.len(separator.len());
+                    w.0.extend_from_slice(separator.as_bytes());
                 }
                 Operator::Values(rows) => {
                     w.u8(7);

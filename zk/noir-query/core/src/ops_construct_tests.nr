@@ -57,3 +57,16 @@ fn descending_output() {
     result.rows = [result.rows[1], result.rows[0]];
     construct(bag(), [[blank(1), constant(term(1, 8)), column(0)]], [[1, 0], [2, 0]], result);
 }
+
+#[test]
+fn order_profile_fresh_per_duplicate() {
+    let input = Table { len: 64, rows: [[term(1, 7)]; 64] };
+    let mut result = empty::<64, 3>();
+    result.len = 64;
+    let mut labels = [[0; 2]; 64];
+    for i in 0..64 {
+        result.rows[i] = [term(2, (i + 1) as Field), term(1, 8), term(1, 7)];
+        labels[i][0] = i + 1;
+    }
+    construct(input, [[blank(1), constant(term(1, 8)), column(0)]], labels, result);
+}

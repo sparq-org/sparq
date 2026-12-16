@@ -112,3 +112,10 @@ fn path_rejects_out_of_bounds_length() {
     out.len = 3;
     reach(graph(evidence), unit_context(), edges, iri(1), false, true, out);
 }
+
+#[test]
+fn order_profile_depth_eight() {
+    let chain: [[Field; 2]; 8] = [[1,2], [2,3], [3,4], [4,5], [5,6], [6,7], [7,8], [8,9]];
+    let closure: Table<8,2> = pairs([[1,2], [1,3], [1,4], [1,5], [1,6], [1,7], [1,8], [1,9]]);
+    reach(graph(chain), unit_context(), pairs::<8,8>(chain), iri(1), false, true, closure);
+}

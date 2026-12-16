@@ -32,6 +32,7 @@ pub mod ops_closed_graph;
 pub mod ops_closed_group;
 pub mod ops_closed_order;
 pub mod ops_sequence;
+pub mod ops_concat;
 mod ops_closed_group_tests;
 mod ops_closed_order_tests;
 

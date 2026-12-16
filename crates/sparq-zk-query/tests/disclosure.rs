@@ -106,9 +106,9 @@ fn order_is_total_on_released_rows_and_the_statement_is_a_bag() {
 
 #[test]
 fn set_semantics_apply_only_at_release() {
-    for keyword in ["DISTINCT"] {
-        let query = format!("SELECT {keyword} ?x WHERE {{ VALUES ?x {{ 2 1 }} }}");
-        let (plan, mut answer) = release(&query, "");
+    {
+        let query = "SELECT DISTINCT ?x WHERE { VALUES ?x { 2 1 } }";
+        let (plan, mut answer) = release(query, "");
         assert!(plan.released_set());
         let table = rows(&mut answer);
         table.push(table[1].clone());
@@ -154,7 +154,10 @@ fn private_consumers_and_windows_are_barriers() {
         "SELECT ?x WHERE {?s ?p ?x} ORDER BY ?x OFFSET 1",
     ] {
         let plan = lower(q, B).unwrap();
-        assert!(matches!(plan.nodes().last().unwrap().operator, Operator::Ordered { .. }));
+        assert!(matches!(
+            plan.nodes().last().unwrap().operator,
+            Operator::Ordered { .. }
+        ));
     }
     for q in [
         "SELECT ?x WHERE { VALUES ?x {17 18 UNDEF} FILTER((?x >= 18 && true) || false) }",
@@ -279,6 +282,38 @@ fn check_release() {
         evaluate(&plan, &data, &SuiteEncoder),
         Err(Error::Capacity(_))
     ));
+}
+
+#[test]
+fn private_scan_size_is_independent_of_the_released_window() {
+    let query = "SELECT ?s WHERE { ?s <urn:p> ?k } ORDER BY ?k LIMIT 2 OFFSET 2";
+    let rdf = (0..6)
+        .map(|i| format!("<urn:s{i}> <urn:p> <urn:key{}> .\n", 5 - i))
+        .collect::<String>();
+    let (plan, answer) = release(query, &rdf);
+    fixture::assert_engine_sequence(query, &rdf, &answer);
+    let explicit = sparq_zk_query::plan_closed::with_row_bounds(
+        plan.clone(),
+        B,
+        &vec![B.rows_per_table; plan.nodes().len()],
+    )
+    .unwrap();
+    assert_ne!(plan.hash(), explicit.hash());
+    assert_ne!(generate(&plan).unwrap(), generate(&explicit).unwrap());
+}
+
+#[test]
+fn disclosed_order_compares_the_full_lexical_value() {
+    let common = "é".repeat(128);
+    let query =
+        format!("SELECT ?k {{ VALUES ?k {{ '{common}c' '{common}b' '{common}a' }} }} ORDER BY ?k");
+    let (plan, mut answer) = release(&query, "");
+    fixture::assert_engine_sequence(&query, "", &answer);
+    rows(&mut answer).swap(1, 2);
+    assert_eq!(
+        answer.encode_for_plan(&plan),
+        Err(Error::Invalid("result order".into()))
+    );
 }
 
 #[test]

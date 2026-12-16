@@ -138,7 +138,7 @@ impl Answer {
         })
     }
     /// Release a canonical RDF answer using the trusted plan and vocabulary.
-    /// COUNT results resolve within the public row bound.
+    /// COUNT results resolve within the public input capacity of each group.
     pub fn release(
         value: &ResultValue,
         plan: &Plan,
@@ -148,14 +148,14 @@ impl Answer {
         Self::release_with_labels(value, plan, vocabulary, encoder, None)
     }
 
-    pub(crate) fn release_with_labels(
+    pub(crate) fn release_with_labels<'a>(
         value: &ResultValue,
         plan: &Plan,
-        vocabulary: &[Term],
+        vocabulary: impl IntoIterator<Item = &'a Term>,
         encoder: &impl EncodeTerm,
         labels: Option<&mut [[u32; 2]]>,
     ) -> Result<Self, Error> {
-        let mut catalog = vocabulary.to_vec();
+        let mut catalog: Vec<_> = vocabulary.into_iter().cloned().collect();
         catalog.extend([true, false].map(|value| Term::Literal(oxrdf::Literal::from(value))));
         catalog.extend(
             [
@@ -171,16 +171,19 @@ impl Answer {
                 None
             }
         }));
-        if plan.nodes().iter().any(|node| {
-            matches!(
-                &node.operator,
-                Operator::Closed(ClosedOperator::Group { aggregates, .. })
-                    if aggregates.iter().any(|a| matches!(a.kind, AggregateKind::Count | AggregateKind::CountAll))
-            )
-        }) {
-            catalog.extend(
-                (0..=plan.bounds().rows_per_table).map(|n| oxrdf::Literal::from(n).into()),
-            );
+        let counts = plan.nodes().iter().filter_map(|node| match &node.operator {
+            Operator::Closed(ClosedOperator::Group {
+                input, aggregates, ..
+            }) if aggregates
+                .iter()
+                .any(|a| matches!(a.kind, AggregateKind::Count | AggregateKind::CountAll)) =>
+            {
+                Some(plan.nodes()[*input as usize].output.capacity)
+            }
+            _ => None,
+        });
+        if let Some(maximum) = counts.max() {
+            catalog.extend((0..=maximum).map(|n| oxrdf::Literal::from(n).into()));
         }
         let catalog: Vec<_> = catalog
             .into_iter()
@@ -258,7 +261,9 @@ impl Answer {
                     .ok_or_else(|| Error::Invalid("ORDER BY column".into()))?;
                 let lexical = match terms[i].as_ref() {
                     Some(Term::BlankNode(b)) => b.as_str(),
-                    _ => cell.opening.parts()[0],
+                    Some(Term::NamedNode(iri)) => iri.as_str(),
+                    Some(Term::Literal(l)) => l.value(),
+                    _ => "",
                 };
                 let term = ReleasedKey::new(cell, lexical, false);
                 column.push(term);
@@ -300,7 +305,12 @@ impl<'a> ReleasedKey<'a> {
                 _ => LiteralKind::Other,
             },
         };
-        Self { cell, kind, lexical, absolute }
+        Self {
+            cell,
+            kind,
+            lexical,
+            absolute,
+        }
     }
 }
 
@@ -315,7 +325,11 @@ pub(crate) fn permutation(rows: &[Row], keys: &[crate::plan::SortKey]) -> Vec<us
         };
         order.sort_by(|&a, &b| {
             let cmp = compare_terms(&value(a), &value(b)).expect("scalar keys");
-            if key.descending { cmp.reverse() } else { cmp }
+            if key.descending {
+                cmp.reverse()
+            } else {
+                cmp
+            }
         });
     }
     order
@@ -340,7 +354,10 @@ impl CompareTerm for ReleasedKey<'_> {
         Some(self.lexical.to_owned())
     }
     fn as_f64(&self) -> Option<f64> {
-        self.lexical.parse::<f64>().ok().map(|x| if self.absolute { x.abs() } else { x })
+        self.lexical
+            .parse::<f64>()
+            .ok()
+            .map(|x| if self.absolute { x.abs() } else { x })
     }
     fn exact_cmp(&self, other: &Self) -> Option<Ordering> {
         let magnitude = |c: &Cell| {
@@ -358,10 +375,15 @@ impl CompareTerm for ReleasedKey<'_> {
     }
     fn strict_cmp(&self, other: &Self) -> Option<Ordering> {
         match self.kind {
-            LiteralKind::DateTime => Some(self.cell.key[2..].cmp(&other.cell.key[2..])
-                .then(other.cell.key_class.cmp(&self.cell.key_class))),
+            LiteralKind::DateTime => Some(
+                self.cell.key[2..]
+                    .cmp(&other.cell.key[2..])
+                    .then(other.cell.key_class.cmp(&self.cell.key_class)),
+            ),
             LiteralKind::Boolean if self.cell.key_class == 0 || other.cell.key_class == 0 => None,
-            LiteralKind::String | LiteralKind::Lang | LiteralKind::Other => Some(self.lexical.cmp(other.lexical)),
+            LiteralKind::String | LiteralKind::Lang | LiteralKind::Other => {
+                Some(self.lexical.cmp(other.lexical))
+            }
             _ => self.exact_cmp(other),
         }
     }

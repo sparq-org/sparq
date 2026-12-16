@@ -278,18 +278,26 @@ and `GRAPH ?g` evaluates the path separately in each named graph. The separate
 V5 authenticated RDF evaluator refuses `GRAPH` in its host profile.
 [V5 authenticated RDF evaluator profile](vcq-authenticated-rdf-adapter.md).
 
-Both the path's single-step relation and its reachability table fit within the
-request's table limits. A reachability table overflow refuses proving even when
-projection or endpoint filtering would make the final answer fit. The holder's
-local diagnostic is `property path reachability table`. Repetition has no separate
+The default planner sizes direct step scans from the credential bounds. A
+step made of alternatives can include each edge once per arm, so plan v11
+also binds the number of contributing scans for those tables. When two
+constants or a repeated variable filter a default-graph closure, the compiler
+reserves space for the possible pairs before applying the endpoint test.
+A fixed start requires at most twice the number of quads. With a repeated
+variable the bound is the square of the possible node count. A single forward
+predicate under `+` needs only the square of the quad count. Explicit table
+sizes override these defaults. Other closure tables retain the requested row
+limit. Repetition has no separate
 depth parameter. A shortest derivation visits at most as many distinct pair rows as
 the table can hold, and the circuit checks that the table is closed under extension.
 Value comparisons over path endpoints use the same lexical read checks as other
 bindings. Arithmetic operands retain full reads when they also appear in typed
 comparisons.
 
-Sequences that contain `*` or `?`, and quantifiers over operands that contain
-`*` or `?`, receive the `nullable path composition` refusal. Residual property
+The compiler simplifies direct repetitions such as `(:p?)+` to `:p*`,
+including the zero-length pair for an absent fixed endpoint. An unscoped
+reflexive path between equal public terms reduces to a unit relation. Remaining
+unsupported nullable compositions receive the `nullable path composition` refusal. Residual property
 paths in EXISTS and NOT EXISTS receive the `residual property path in EXISTS`
 refusal. The Node package continues to require a catalogued plan.
 
@@ -736,13 +744,24 @@ merge. Each left occurrence with no passing merge survives once, with any
 right-only variables unbound. For a plain basic graph pattern in the default
 graph, a semi-join can avoid building a capture for every pair of slots.
 Unbound shared variables remain free to match. Scoped subqueries keep the
-active graph for the condition and its EXISTS body. A terminal SELECT REDUCED
-uses DISTINCT at release. Below other operators REDUCED keeps all projected
-occurrences, so OFFSET and COUNT see the same multiplicity as in the engine.
+active graph for the condition and its EXISTS body. REDUCED keeps all projected occurrences through release, so OFFSET and
+COUNT see the same multiplicity as in the engine.
 DISTINCT removes duplicates before those consumers. When the full expansion
 would exceed the node budget, public VALUES counts can bound the number
 of captures in GRAPH. Oversized plans refuse with `plan structure`.
-Nested ORDER BY refuses with `ORDER BY`.
+An independent subquery applies ORDER BY before OFFSET and LIMIT. Its outer
+consumer sees the selected multiset. A hidden key is opened privately against
+the whole input. Full key ties preserve canonical input order and occurrence
+ordinal. Unsliced ordering by disclosed columns breaks ties on the canonical
+projected row. GROUP_CONCAT visits inline VALUES in source order and other
+unordered bags in canonical input order. Its DISTINCT test uses RDF identity
+and unbound arguments contribute neither text nor a separator.
+
+For a direct default-graph scan feeding a private sort, GROUP_CONCAT or keyed
+GROUP BY, the default planner reserves space for every possible member even
+when the result table is smaller. Plan v10 identifies these scans and checks
+their lengths against the product of the two public credential bounds.
+Explicit per-table buckets retain the limits chosen by the requester.
 
 A signed literal keeps its spelling in BIND. A separate unary plus preserves
 the operand and a separate unary minus computes a numeric RDF term.

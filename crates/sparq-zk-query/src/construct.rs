@@ -52,7 +52,7 @@ pub(crate) fn wiring(plan: &Plan, term: impl Fn(ParameterId) -> String) -> Strin
     use crate::codegen::array;
     // Noir array lengths are positive. One always-invalid triple represents {}.
     if plan.template.is_empty() {
-        return "[[core::ops_construct::constant(unbound()); 3]]".into();
+        return "[[core::ops_construct::constant(core::table::unbound()); 3]]".into();
     }
     array(plan.template.iter().map(|triple| {
         array(triple.map(|slot| match slot {
@@ -191,7 +191,7 @@ impl Trace {
         let answer = Answer::release_with_labels(
             &self.result,
             plan,
-            vocabulary,
+            vocabulary.iter().chain(&self.computed),
             encoder,
             Some(&mut labels),
         )?;

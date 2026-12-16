@@ -23,11 +23,15 @@ mod closed_group;
 mod closed_graph;
 mod closed_join;
 mod closed_arith;
-mod paths;
 mod order;
+mod paths;
 
 use crate::{capacity::Bounds, plan::*, Error};
-use spargebra::{algebra::GraphPattern, SparqlParser};
+use spargebra::{
+    algebra::GraphPattern,
+    term::{TermPattern, TriplePattern},
+    SparqlParser,
+};
 
 pub(crate) const MAX_PARAMETERS: usize = 1024;
 pub(crate) const MAX_NODES: usize = 256;
@@ -92,6 +96,7 @@ pub(crate) fn lower_with_table_rows(
             issuer_suite: crate::plan::IssuerSuite::default(),
             commitment_hash: crate::plan::CommitmentHash::default(),
             credential_quad_bounds: vec![],
+            member_scans: Default::default(),
             nodes: vec![],
             parameters: vec![],
             variable_names: vec![],
@@ -101,15 +106,63 @@ pub(crate) fn lower_with_table_rows(
             disclosure,
         },
     };
-    builder.plan.result = builder.pattern(&pattern, true)?;
+    // The parser wraps ASK in a projection. Neither projected columns nor
+    // their multiplicity affect a bare existence test. Keep any slice intact.
+    let body = match &pattern {
+        GraphPattern::Project { inner, .. } if form == ResultForm::Ask => inner.as_ref(),
+        _ => &pattern,
+    };
+    builder.plan.result = match body {
+        GraphPattern::Bgp { patterns }
+            if form == ResultForm::Ask
+                && patterns.iter().any(|p| {
+                    matches!(p.subject, TermPattern::BlankNode(_))
+                        || matches!(p.object, TermPattern::BlankNode(_))
+                }) =>
+        {
+            builder.existential_bgp(patterns)?
+        }
+        GraphPattern::Path { .. } if form == ResultForm::Ask => builder.pattern(body, true)?,
+        _ => builder.pattern(&pattern, true)?,
+    };
     if form == ResultForm::Construct {
         builder.construct(template)?;
     }
     builder.plan.split_disclosure();
+    // Reject oversized public operands before choosing a lexical read shape.
+    if builder.plan.nodes.iter().any(|n| {
+        matches!(
+            n.operator,
+            Operator::Ordered { .. } | Operator::Concat { .. }
+        )
+    }) && builder
+        .plan
+        .parameters
+        .iter()
+        .any(|p| matches!(p, Parameter::Term(t) if !crate::interp::Lexical::fits(t)))
+    {
+        return Err(Error::Capacity("public lexical operand".into()));
+    }
     // The ceiling is provisional until the verifier's table buckets are installed.
     if let Some(rows) = table_rows {
         return crate::plan_closed::with_row_bounds(builder.plan, bounds, rows);
     }
+    // Existential variables can disappear from the answer even when many
+    // distinct source triples match. Their private scans cover the dataset.
+    if !builder.blanks.is_empty() {
+        for i in 0..builder.plan.nodes.len() {
+            let node = &builder.plan.nodes[i];
+            if matches!(node.operator, Operator::Scan(_))
+                && builder
+                    .blanks
+                    .values()
+                    .any(|v| node.output.variables.contains(v))
+            {
+                builder.plan.reserve_members(i as NodeId);
+            }
+        }
+    }
+    builder.plan.size_member_scans();
     builder.plan.check_graph_capacity()?;
     Ok(builder.plan)
 }
@@ -169,6 +222,69 @@ impl Builder {
         variables.dedup();
         self.push(Operator::Join(a, b), variables)
     }
+    fn triple_scan(&mut self, pattern: &TriplePattern) -> Result<NodeId, Error> {
+        let slots = [
+            self.slot(&pattern.subject)?,
+            self.named_slot(&pattern.predicate),
+            self.slot(&pattern.object)?,
+        ];
+        let variables = paths::variables(&slots);
+        self.push(Operator::Scan(slots), variables)
+    }
+
+    // A bare ASK needs only existence. A leaf can be checked by semijoin
+    // when one neighbour contains every variable it shares with the rest.
+    // This preserves the correlation of shared blanks without materializing
+    // a potentially much larger bag of combinations. Cyclic cores still join.
+    fn existential_bgp(&mut self, patterns: &[TriplePattern]) -> Result<NodeId, Error> {
+        use crate::plan_closed::{ClosedOperator, Predicate};
+
+        let mut nodes = Vec::new();
+        for pattern in patterns {
+            let scan = self.triple_scan(pattern)?;
+            self.plan.reserve_members(scan);
+            nodes.push(scan);
+        }
+        let mut occurrences = vec![0usize; self.plan.variable_names.len()];
+        for &id in &nodes {
+            for var in self.schema(id) {
+                occurrences[var as usize] += 1;
+            }
+        }
+        while nodes.len() > 1 {
+            let vars = |id: NodeId| &self.plan.nodes[id as usize].output.variables;
+            let pair = nodes.iter().enumerate().find_map(|(i, &leaf)| {
+                let parent = nodes.iter().position(|&id| {
+                    id != leaf
+                        && vars(leaf)
+                            .iter()
+                            .all(|v| occurrences[*v as usize] == 1 || vars(id).contains(v))
+                })?;
+                Some((i, parent))
+            });
+            let Some((i, parent)) = pair else { break };
+            let leaf = nodes[i];
+            let input = nodes[parent];
+            for &v in vars(leaf) {
+                occurrences[v as usize] -= 1;
+            }
+            let filter = self.push(
+                Operator::Closed(ClosedOperator::Filter {
+                    input,
+                    predicate: Predicate::SemiJoin(leaf),
+                    context: None,
+                }),
+                self.schema(input),
+            )?;
+            self.plan.reserve_members(filter);
+            nodes[parent] = filter;
+            nodes.remove(i);
+        }
+        nodes[1..]
+            .iter()
+            .try_fold(nodes[0], |a, &b| self.join(a, b))
+    }
+
     fn pattern(&mut self, pattern: &GraphPattern, outer: bool) -> Result<NodeId, Error> {
         use GraphPattern as G;
         if let Some(ordered) = self.ordered(pattern, outer)? {
@@ -184,21 +300,7 @@ impl Builder {
             G::Bgp { patterns } => {
                 let mut input = None;
                 for pattern in patterns {
-                    let slots = [
-                        self.slot(&pattern.subject)?,
-                        self.named_slot(&pattern.predicate),
-                        self.slot(&pattern.object)?,
-                    ];
-                    let mut variables: Vec<_> = slots
-                        .iter()
-                        .filter_map(|s| match s {
-                            Slot::Variable(v) => Some(*v),
-                            _ => None,
-                        })
-                        .collect();
-                    variables.sort_unstable();
-                    variables.dedup();
-                    let scan = self.push(Operator::Scan(slots), variables)?;
+                    let scan = self.triple_scan(pattern)?;
                     input = Some(match input {
                         None => scan,
                         Some(a) => self.join(a, scan)?,

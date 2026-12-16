@@ -7,13 +7,15 @@ pub struct ResourceOpening<let R:u32> {
     pub lexical:[u8;R],
     pub lexical_len:u32,
 }
+// Only the wide profile (L = 256) uses the larger metadata backing.
+// Preserve the existing compact witness for the smaller profiles.
 pub struct ObjectOpening<let L:u32> {
     pub kind:u8,
     pub lexical:[u8;L],
     pub lexical_len:u32,
-    pub datatype:[u8;41],
+    pub datatype:[u8;41 + (L / 256) * 23],
     pub datatype_len:u32,
-    pub language:[u8;1],
+    pub language:[u8;1 + (L / 256) * 15],
     pub language_len:u32,
     pub key:[u8;31],
 }
@@ -71,10 +73,10 @@ pub fn empty<let L:u32>() -> BoundedTermOpening<L,41,1> {
         datatype:[0;41],datatype_len:0,language:[0;1],language_len:0,key:[0;31]}
 }
 /// Position-derived bounds over the digest witness; every quad is in the default graph.
-pub fn normalize<let N:u32,let R:u32,let L:u32>(raw:[QuadOpening<R,L>;N],count:u32) -> [DigestQuadOpening<L,41,1>;N] {
+pub fn normalize<let N:u32,let R:u32,let L:u32>(raw:[QuadOpening<R,L>;N],count:u32) -> [DigestQuadOpening<L,41 + (L / 256) * 23,1 + (L / 256) * 15>;N] {
     assert(count <= N,"credential normalization count");
-    let padding=ResourceDigest {bound:false,kind:0,framed:0};
-    let mut quads=[DigestQuadOpening {subject:padding,predicate:padding,object:empty(),graph:padding};N];
+    std::static_assert(L <= 256, "object opening profile");
+    let mut quads = [std::mem::zeroed(); N];
     for i in 0..N {
         let bound=i < count;
         let object=raw[i].object;

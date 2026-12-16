@@ -15,6 +15,38 @@ const BOUNDS: Bounds = Bounds {
 };
 
 #[test]
+fn existential_blanks_keep_correlations_when_matches_exceed_the_row_limit() {
+    let query = "ASK { _:b <urn:p> ?x . _:b <urn:q> ?y . ?y <urn:r> ?z }";
+    let plan = lower(
+        query,
+        Bounds {
+            credentials: 1,
+            quads_per_credential: 16,
+            rows_per_table: 2,
+        },
+    )
+    .unwrap();
+    let inputs = (0..6)
+        .map(|i| format!("<urn:s> <urn:p> <urn:p{i}> .\n<urn:s> <urn:q> <urn:q{i}> .\n"))
+        .collect::<String>();
+    for (target, expected) in [("q5", true), ("p5", false)] {
+        let rdf = format!("{inputs}<urn:{target}> <urn:r> <urn:o> .\n");
+        let (data, _) = dataset(&rdf);
+        let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
+        assert_engine(query, &rdf, &trace.result);
+        assert_eq!(trace.result, ResultValue::Ask(expected));
+    }
+
+    // Pairwise consistency alone is insufficient for a cycle.
+    let cycle = "ASK { _:a <urn:p> _:b . _:b <urn:p> _:c . _:c <urn:p> _:a }";
+    let rdf = "<urn:x> <urn:p> <urn:y> .\n<urn:y> <urn:p> <urn:x> .\n";
+    let (data, _) = dataset(rdf);
+    let trace = evaluate(&lower(cycle, BOUNDS).unwrap(), &data, &FixtureEncoder).unwrap();
+    assert_engine(cycle, rdf, &trace.result);
+    assert_eq!(trace.result, ResultValue::Ask(false));
+}
+
+#[test]
 fn shared_interpreter_enforces_each_verifier_selected_table_bucket() {
     let bounds = Bounds {
         credentials: 1,

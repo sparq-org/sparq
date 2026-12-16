@@ -1,6 +1,9 @@
 # Native query tests use the shared toolchain gate and runtime ledger.
+live tests/authentication.rs::wide_private_order_checks_signed_language_and_permutation
 live tests/coverage.rs::corpus_cases_execute_with_engine_expected_result_and_altered_witness_controls
+live tests/coverage.rs::order_lane_concat_controls
 live tests/coverage.rs::order_lane_structural_controls
+live tests/coverage.rs::order_lane_local_structural_controls
 live tests/coverage.rs::order_lane_term_controls
 live tests/coverage.rs::order_lane_sequence_controls
 live tests/coverage.rs::optional_exists_package_witness_controls

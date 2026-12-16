@@ -152,7 +152,11 @@ fn exclusions_and_stage_refusals_are_named() {
         ("SELECT (STRUUID() AS ?x) WHERE {}", "STRUUID", true),
         ("SELECT (BNODE() AS ?x) WHERE {}", "BNODE", true),
         ("ASK {FILTER(ABS(1)=1)}", "ABS", false),
-        ("SELECT * WHERE {?s ?p ?o} ORDER BY STR(?s) LIMIT 1", "ORDER BY expression", false),
+        (
+            "SELECT * WHERE {?s ?p ?o} ORDER BY STR(?s) LIMIT 1",
+            "ORDER BY expression",
+            false,
+        ),
     ] {
         let e = lower(query, BOUNDS).unwrap_err();
         assert_eq!(

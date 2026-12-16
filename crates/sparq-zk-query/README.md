@@ -5,22 +5,22 @@ Research grade, externally unaudited, unpublished and opt-in. The default compil
 ## ✨ Compiler contracts
 
 Public bounds select the smallest fitting credential, quad and table buckets. The key reveals capacities and query structure. Private counts cannot change buckets. Overflow stops proof preparation.
-Separate public quad limits choose the ordered credential-slot buckets. `OpeningProfile` selects compact
-`Solid` bounds, `LongObjects` for holder Multikey lexicals, or `Extended` for larger resource identifiers.
-The request stores selected opening bounds and optional envelope consumers. The plan hash commits both.
+Separate public quad limits select the ordered credential-slot buckets. The largest bounds allow four credentials, 256 quads per credential and 64 result rows. A direct scan feeding a private sort, GROUP_CONCAT or keyed GROUP BY defaults to the complete public dataset capacity when it exceeds the row limit. Explicit table buckets override this default.
+`OpeningProfile` selects compact `Solid` bounds, `LongObjects` for holder Multikey lexicals, `Extended` for larger resource identifiers or `Wide` for 256-byte IRIs and objects. The plan hash binds these limits and envelope consumers.
 
 Constants are public parameters. The plan hash commits to wiring, schemas, row buckets,
 bound-check selection, the generation mode and expression constant datatype classes.
 Rows sort lexicographically by term encoding in schema order. Core SCAN uses private `target[D]` and
 `source[R]` indices to check completeness, uniqueness and the first matching source payload.
 Repeated variables match by RDF term identity and keep the first position's payload.
-Default scans mask reserved issuer slots. Closed graph scans match graph terms. Subqueries keep the active graph. REDUCED preserves duplicates below other operators and uses DISTINCT at terminal release.
+Default scans mask reserved issuer slots. Closed graph scans match graph terms. Subqueries keep the active graph. REDUCED preserves duplicates through release.
+For a hidden ORDER BY key or sorted slice, the circuit checks the full permutation before projection, DISTINCT and slicing. Ties retain canonical input order and occurrence ordinal. Unsliced order by disclosed columns breaks ties on the canonical projected row. GROUP_CONCAT preserves inline VALUES order and otherwise uses canonical bag order. Use `trace.release` to include derived strings.
 Joins consume one output occurrence per compatible pair. FILTER checks its complete stable subsequence by destination rank. Leading projections preserve row order.
 `Answer::encode_for_plan` checks uniqueness, engine term order with canonical ties and computed columns.
 Use `Trace::witness_result` for [proved columns](../../research/zk-minimal-disclosure.md) and `driver::release_vocabulary(&credentials, &result_terms)?` for `Answer::release`.
 
 Native Noir proves ASK, SELECT and [CONSTRUCT](../../skills/zk-query-proofs/references/query-method-contracts.md#construct-graphs). Pair `QueryForm::Construct` with `ResultContract::GraphRdfc10`.
-Use `trace.release(&plan, &vocabulary, &SuiteEncoder)?` before rendering a graph witness. It returns `Answer::Construct { ntriples }` in RDFC-1.0 Appendix A form and prepares the blank labels with the same literal escapes. The plan binds template wiring. The final row bucket times template length must fit 64 pairs. Approve the plan with a custom bucket policy.
+Use `trace.release(&plan, &vocabulary, &SuiteEncoder)?` before rendering a graph witness. It returns `Answer::Construct { ntriples }` in RDFC-1.0 Appendix A form and prepares the blank labels with the same literal escapes. The plan binds template wiring. The final row bucket times template length must fit 128 pairs. Approve the plan with a custom bucket policy.
 
 OPTIONAL with EXISTS or NOT EXISTS keeps every passing merge or falls back once. BIND preserves signed numeric terms and leaves errors unbound.
 Comparisons recompute keys from authenticated integer, decimal, date, dateTime, boolean and string lexicals. Temporal ordering checks both date and dateTime keys and returns an expression error for mixed pairs. Identity uses RDF term encoding.
@@ -37,7 +37,7 @@ EXISTS and NOT EXISTS carry captures through projection and OPTIONAL into nested
 Property paths use the active graph for every step. Zero-length matches use its subjects and objects or an explicit endpoint term.
 Sequences and alternatives preserve route multiplicity. Sequence midpoints are local to the join.
 Nonempty negated property sets deduplicate endpoint pairs per direction and follow SCAN's payload rule. `+`, `*` and `?` return distinct pairs.
-The complete reachability table must fit even when the released answer is smaller.
+Private step scans cover the dataset by default, including disconnected edges. The reachability table must still fit even when the released answer is smaller.
 See the [property path profile](../../skills/zk-query-proofs/references/query-method-contracts.md#property-paths) for capacity and composition limits.
 
 Status paths carry actual bit-tree depth; active paths constrain unused siblings to zero. Admission checks

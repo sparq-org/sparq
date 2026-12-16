@@ -26,7 +26,10 @@ pub struct Lexical {
 
 impl Default for Lexical {
     fn default() -> Self {
-        Self { bytes: [0; 336], lengths: [0; 3] }
+        Self {
+            bytes: [0; 336],
+            lengths: [0; 3],
+        }
     }
 }
 
@@ -37,15 +40,28 @@ impl std::fmt::Debug for Lexical {
 }
 
 impl Lexical {
-    pub(crate) fn new(term: &Term) -> Self {
-        let strings = match term {
+    fn spellings(term: &Term) -> [&str; 3] {
+        match term {
             Term::NamedNode(n) => [n.as_str(), "", ""],
             Term::BlankNode(b) => [b.as_str(), "", ""],
             Term::Literal(l) => [l.value(), l.datatype().as_str(), l.language().unwrap_or("")],
-            _ => return Self::default(),
-        };
+            _ => ["", "", ""],
+        }
+    }
+
+    const LAYOUT: [(usize, usize); 3] = [(0, 256), (256, 64), (320, 16)];
+
+    pub(crate) fn fits(term: &Term) -> bool {
+        Self::spellings(term)
+            .iter()
+            .zip(Self::LAYOUT)
+            .all(|(part, (_, limit))| part.len() <= limit)
+    }
+
+    pub(crate) fn new(term: &Term) -> Self {
         let mut out = Self::default();
-        for (i, (start, limit)) in [(0, 256), (256, 64), (320, 16)].into_iter().enumerate() {
+        let strings = Self::spellings(term);
+        for (i, (start, limit)) in Self::LAYOUT.into_iter().enumerate() {
             let bytes = strings[i].as_bytes();
             if bytes.len() <= limit {
                 out.bytes[start..start + bytes.len()].copy_from_slice(bytes);
@@ -57,7 +73,7 @@ impl Lexical {
 
     pub(crate) fn parts(&self) -> [&str; 3] {
         std::array::from_fn(|i| {
-            let start = [0, 256, 320][i];
+            let start = Self::LAYOUT[i].0;
             std::str::from_utf8(&self.bytes[start..start + self.lengths[i] as usize])
                 .expect("UTF-8 term")
         })
@@ -78,7 +94,6 @@ pub struct Cell {
     pub scope: u32,
     /// Holder-only preimage for lexical consumers. Never serialized in a table.
     pub opening: Lexical,
-
 }
 
 #[cfg(test)]
@@ -158,6 +173,7 @@ pub enum ResultValue {
 pub struct Trace {
     pub tables: Vec<Table>,
     pub result: ResultValue,
+    pub(crate) computed: Vec<Term>,
     pub(crate) graph_labels: Vec<[u32; 2]>,
 }
 
@@ -268,8 +284,9 @@ pub fn evaluate_dataset(
         }
         dataset.push(*quad);
     }
+    let mut computed = vec![];
     let mut tables: Vec<Table> = vec![];
-    for node in &plan.nodes {
+    for (index, node) in plan.nodes.iter().enumerate() {
         let input = |id: NodeId| &tables[id as usize].rows;
         let schema = |id: NodeId| &plan.nodes[id as usize].output.variables;
         let mut rows = match &node.operator {
@@ -323,7 +340,13 @@ pub fn evaluate_dataset(
                         .collect()
                 })
                 .collect(),
-            Operator::Ordered { input: a, keys, distinct, offset, limit } => {
+            Operator::Ordered {
+                input: a,
+                keys,
+                distinct,
+                offset,
+                limit,
+            } => {
                 let mut seen = BTreeSet::new();
                 let index = |p: ParameterId| match plan.parameters[p as usize] {
                     Parameter::Index(n) => n as usize,
@@ -331,8 +354,13 @@ pub fn evaluate_dataset(
                 };
                 crate::answer::permutation(input(*a), keys)
                     .into_iter()
-                    .map(|i| node.output.variables.iter()
-                        .map(|v| lookup(schema(*a), &input(*a)[i], *v)).collect::<Row>())
+                    .map(|i| {
+                        node.output
+                            .variables
+                            .iter()
+                            .map(|v| lookup(schema(*a), &input(*a)[i], *v))
+                            .collect::<Row>()
+                    })
                     .filter(|r| !distinct || seen.insert(row_key(r)))
                     .skip(index(*offset))
                     .take(limit.map(index).unwrap_or(usize::MAX))
@@ -362,20 +390,48 @@ pub fn evaluate_dataset(
                     .cloned()
                     .collect()
             }
-            Operator::Values(rows) => rows
-                .iter()
-                .map(|r| {
-                    r.iter()
-                        .map(|p| {
-                            p.map_or(Cell::default(), |p| {
-                                params[p as usize].expect("term parameter")
-                            })
-                        })
-                        .collect()
-                })
-                .collect(),
+            Operator::Values(rows) => values(rows, &params),
+            Operator::Concat {
+                input: a,
+                groups,
+                keys,
+                column,
+                distinct,
+                separator,
+            } => {
+                let members = concat_members(plan, *a, input(*a), &params);
+                let mut result = Vec::new();
+                for group in input(*groups) {
+                    let mut seen = BTreeSet::new();
+                    let mut strings = Vec::new();
+                    for row in members.iter() {
+                        let cell = &row[*column];
+                        if cell.bound
+                            && keys
+                                .iter()
+                                .enumerate()
+                                .all(|(i, &k)| row[k].same_term(group[i]))
+                            && (!distinct || seen.insert((cell.enc, cell.kind, cell.scope)))
+                        {
+                            strings.push(cell.opening.parts()[0]);
+                        }
+                    }
+                    let term: Term =
+                        oxrdf::Literal::new_simple_literal(strings.join(separator)).into();
+                    let mut row = group.clone();
+                    row.push(encoder.encode(&term)?);
+                    computed.push(term);
+                    result.push(row);
+                }
+                result
+            }
         };
-        if rows.len() > plan.bounds.rows_per_table as usize {
+        let ceiling = if let Some(scans) = plan.member_scans.get(&index) {
+            plan.bounds.credentials * plan.bounds.quads_per_credential * scans
+        } else {
+            plan.bounds.rows_per_table
+        };
+        if rows.len() > ceiling as usize {
             return Err(Error::Capacity("operator output".into()));
         }
         crate::plan_closed::check_row_bound(node, rows.len())?;
@@ -411,7 +467,36 @@ pub fn evaluate_dataset(
         tables,
         result,
         graph_labels,
+        computed,
     })
+}
+
+fn values(rows: &[Vec<Option<ParameterId>>], params: &[Option<Cell>]) -> Vec<Row> {
+    rows.iter()
+        .map(|row| {
+            row.iter()
+                .map(|p| {
+                    p.map_or(Cell::default(), |p| {
+                        params[p as usize].expect("term parameter")
+                    })
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The engine visits inline bindings in source order. Other input bags use
+/// the plan's canonical occurrence order where SPARQL leaves order unspecified.
+pub(crate) fn concat_members<'a>(
+    plan: &Plan,
+    input: NodeId,
+    rows: &'a [Row],
+    params: &[Option<Cell>],
+) -> std::borrow::Cow<'a, [Row]> {
+    match &plan.nodes[input as usize].operator {
+        Operator::Values(bindings) => values(bindings, params).into(),
+        _ => rows.into(),
+    }
 }
 
 pub(crate) fn parameter_cells(
@@ -523,18 +608,24 @@ pub(crate) fn row_key(row: &[Cell]) -> Vec<(bool, Word, u8, u32)> {
     row.iter().map(|c| c.identity()).collect()
 }
 pub(crate) fn lookup(schema: &[Var], row: &[Cell], v: Var) -> Cell {
+    *lookup_ref(schema, row, v)
+}
+
+fn lookup_ref<'a>(schema: &[Var], row: &'a [Cell], v: Var) -> &'a Cell {
+    static UNBOUND: LazyLock<Cell> = LazyLock::new(Cell::default);
     schema
         .iter()
         .position(|&a| a == v)
-        .map_or(Cell::default(), |i| row[i])
+        .map_or_else(|| &*UNBOUND, |i| &row[i])
 }
 
+// Keep recursive expression values small even for a wide lexical opening.
 #[derive(Clone, Copy)]
-enum Value {
-    Term(Cell),
+enum Value<'a> {
+    Term(&'a Cell),
     Boolean(bool, bool),
 }
-impl Value {
+impl Value<'_> {
     fn ebv(self) -> Result<(bool, bool), Error> {
         Ok(match self {
             Self::Boolean(v, e) => (v, e),
@@ -552,7 +643,7 @@ impl Value {
                     (false, false)
                 }
                 1 => {
-                    check_exact_magnitude(c)?;
+                    check_exact_magnitude(*c)?;
                     let mut zero = [0; 32];
                     zero[2] = 0x80;
                     let mut full_zero = zero;
@@ -632,9 +723,13 @@ fn string_cell(cell: Cell) -> bool {
     cell.kind == 3 && matches!(cell.key_class, 6 | 7)
 }
 
-fn compare<const RELEASED: bool>(op: Compare, a: Value, b: Value) -> Result<Value, Error> {
+fn compare<const RELEASED: bool>(
+    op: Compare,
+    a: Value<'_>,
+    b: Value<'_>,
+) -> Result<Value<'static>, Error> {
     let (mut a, mut b) = match (a, b) {
-        (Value::Term(a), Value::Term(b)) => (a, b),
+        (Value::Term(a), Value::Term(b)) => (*a, *b),
         (Value::Boolean(a, ae), Value::Boolean(b, be)) => {
             return Ok(Value::Boolean(
                 match op {
@@ -732,25 +827,25 @@ fn compare<const RELEASED: bool>(op: Compare, a: Value, b: Value) -> Result<Valu
 // Value-comparable operands take precedence. For the remaining families,
 // distinct literals raise an error for ill-typed or unsupported values.
 // The equality view above classifies language strings by datatype.
-fn identity_equality(a: Cell, b: Cell) -> Value {
+fn identity_equality(a: Cell, b: Cell) -> Value<'static> {
     let same = a.same_term(b);
     let unknown = a.kind == 3 && b.kind == 3 && (a.key_class == 0 || b.key_class == 0);
     Value::Boolean(same, !same && unknown)
 }
 
-fn eval<const RELEASED: bool>(
+fn eval<'a, const RELEASED: bool>(
     e: &Expr,
     schema: &[Var],
-    row: &[Cell],
-    params: &[Option<Cell>],
+    row: &'a [Cell],
+    params: &'a [Option<Cell>],
     public: &[Parameter],
-) -> Result<Value, Error> {
+) -> Result<Value<'a>, Error> {
     let operand = |e| eval::<RELEASED>(e, schema, row, params, public);
     let compare = compare::<RELEASED>;
     Ok(match e {
         Expr::Term(slot) => Value::Term(match slot {
-            Slot::Variable(v) => lookup(schema, row, *v),
-            Slot::Parameter(p) => params[*p as usize].expect("term parameter"),
+            Slot::Variable(v) => lookup_ref(schema, row, *v),
+            Slot::Parameter(p) => params[*p as usize].as_ref().expect("term parameter"),
         }),
         Expr::Compare(op, a, b) => compare(*op, operand(a)?, operand(b)?)?,
         Expr::Not(a) => {
@@ -782,6 +877,7 @@ fn eval<const RELEASED: bool>(
             let mut error = false;
             for i in 0..count {
                 let b = params[(*start + i) as usize]
+                    .as_ref()
                     .ok_or_else(|| Error::Invalid("IN term parameter".into()))?;
                 let (v, e) = compare(Compare::Equal, a, Value::Term(b))?.ebv()?;
                 matched |= v && !e;

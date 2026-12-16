@@ -2,6 +2,7 @@
 //! those removed by projection, DISTINCT or slicing, participate in the proof.
 use crate::table::{TermCell, Table, check_table, equal_cell, equal_row, same_row, empty, append, unbound};
 use crate::suite_entry::BoundedTermOpening;
+use crate::ops_core_suite::table_cell;
 use crate::suite_constants::{DT_DECIMAL, DT_DATE, DT_DATETIME, DT_BOOLEAN, DT_STRING, DT_LANGSTRING};
 use crate::ops_closed_numeric::{PREFIX, OFFSET};
 use std::collections::bounded_vec::BoundedVec;
@@ -13,11 +14,7 @@ pub struct Key {
 }
 
 pub(crate) fn check_read<let L: u32>(c: TermCell, raw: BoundedTermOpening<L, 64, 16>) {
-    let term = crate::suite_entry::open_bounded_cell(raw, c.scope);
-    let opened = TermCell {
-        bound: term.bound(), kind: term.kind(), enc: term.identity(), key_class: term.key_class(),
-        key: term.key(), dt: term.datatype(), lang: term.language(), scope: term.credential(),
-    };
+    let opened = table_cell(crate::suite_entry::open_bounded_cell(raw, c.scope));
     assert(equal_cell(c, opened), "sequence lexical opening");
 }
 
@@ -137,4 +134,84 @@ pub fn ordered<let A: u32, let V: u32, let R: u32, let W: u32, let L: u32, let K
     } else {
         crate::table::assert_canonicalized(expected, out);
     }
+}
+
+fn iri_opening(last: u8) -> BoundedTermOpening<256,64,16> {
+    let mut lexical = [97; 256];
+    for i in 0..4 { lexical[i] = "urn:".as_bytes()[i]; }
+    lexical[255] = last;
+    BoundedTermOpening {
+        bound: true, kind: 1, lexical, lexical_len: 256, datatype: [0; 64],
+        datatype_len: 0, language: [0; 16], language_len: 0, key: [0; 31],
+    }
+}
+
+fn id(n: u32) -> TermCell {
+    TermCell { bound: true, kind: 1, enc: n as Field, key_class: 0, key: 0, dt: 0, lang: 0, scope: 0 }
+}
+
+#[test]
+fn order_profile_hidden_iri_slice() {
+    let a = iri_opening(97);
+    let b = iri_opening(98);
+    let first = table_cell(crate::suite_entry::open_bounded_cell(a, 0));
+    let last = table_cell(crate::suite_entry::open_bounded_cell(b, 0));
+    let mut input = empty::<64,2>();
+    let mut permutation = [0;64];
+    let mut reads = [[a];64];
+    let mut out = empty::<64,1>();
+    for i in 0..64 {
+        input = append(input, [id(i+1), if i < 32 { first } else { last }], true);
+        permutation[i] = (i + 32) % 64;
+        if i < 32 { reads[i] = [b]; }
+        if (i > 0) & (i < 63) { out = append(out, [id(permutation[i]+1)], true); }
+    }
+    ordered(input, permutation, reads, [Key { column: 1, absolute: false, descending: true }],
+        [0], false, 1, 62, true, out);
+}
+
+fn private_pair(order: [u32;2], bytes: [u8;2]) {
+    let first = table_cell(crate::suite_entry::open_bounded_cell(iri_opening(97), 0));
+    let last = table_cell(crate::suite_entry::open_bounded_cell(iri_opening(98), 0));
+    let input = Table { len: 2, rows: [[id(1), first], [id(2), last]] };
+    let out = Table { len: 2, rows: [[id(order[0]+1)], [id(order[1]+1)]] };
+    ordered(input, order, [[iri_opening(bytes[0])], [iri_opening(bytes[1])]],
+        [Key { column: 1, absolute: false, descending: false }], [0], false, 0, 2, true, out);
+}
+
+#[test(should_fail_with = "sequence inversion")]
+fn order_profile_reject_inversion() { private_pair([1,0], [98,97]); }
+
+#[test(should_fail_with = "sequence duplicate index")]
+fn order_profile_reject_duplicate() { private_pair([0,0], [97,97]); }
+
+#[test(should_fail_with = "sequence lexical opening")]
+fn order_profile_reject_substituted_key() { private_pair([1,0], [97,98]); }
+
+fn typed<let L: u32, let D: u32>(lexical: [u8; L], datatype: [u8; D], dt: Field, absolute: bool) -> Scalar {
+    let (_, key) = crate::term_key::recompute(BoundedVec::from_parts_unchecked(lexical, L), dt);
+    let be = key.to_be_bytes::<32>();
+    let mut raw = BoundedTermOpening {
+        bound: true, kind: 3, lexical, lexical_len: L, datatype: [0; 64],
+        datatype_len: D, language: [0; 16], language_len: 0, key: [0; 31],
+    };
+    for i in 0..D { raw.datatype[i] = datatype[i]; }
+    for i in 0..31 { raw.key[i] = be[i+1]; }
+    scalar(table_cell(crate::suite_entry::open_bounded_cell(raw, 0)), raw, absolute)
+}
+
+#[test]
+fn order_profile_numeric_and_time() {
+    let minimum = typed("-9223372036854775808".as_bytes(), "http://www.w3.org/2001/XMLSchema#integer".as_bytes(),
+        crate::suite_constants::DT_INTEGER, true);
+    let fraction = typed("123456789.123456789".as_bytes(), "http://www.w3.org/2001/XMLSchema#decimal".as_bytes(),
+        DT_DECIMAL, false);
+    assert((minimum.rank == 3) & (minimum.value == OFFSET + 9223372036854775808000000000000000000));
+    assert((fraction.rank == 3) & (fraction.value == OFFSET + 123456789123456789000000000));
+    let dt = "http://www.w3.org/2001/XMLSchema#dateTime".as_bytes();
+    let zoned = typed("2024-01-02T05:45:00.001+05:45".as_bytes(), dt, DT_DATETIME, false);
+    let utc = typed("2024-01-02T00:00:00.002Z".as_bytes(), dt, DT_DATETIME, false);
+    let local = typed("2024-01-02T00:00:00.001".as_bytes(), dt, DT_DATETIME, false);
+    assert((zoned.rank == 5) & !zoned.local & local.local);
+    assert((local.value == zoned.value) & zoned.value.lt(utc.value));
 }

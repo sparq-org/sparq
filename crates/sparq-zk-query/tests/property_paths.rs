@@ -103,7 +103,7 @@ fn property_path_endpoint_bags_and_sets_match_engine() {
 }
 
 #[test]
-fn reachability_refuses_oversized_closure_even_if_result_fits() {
+fn endpoint_filtering_checks_the_full_private_closure() {
     let rdf = "<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:p> <urn:c> .\n<urn:c> <urn:p> <urn:d> .\n";
     let (data, _) = dataset(rdf);
     for (bounds, query) in [
@@ -117,10 +117,12 @@ fn reachability_refuses_oversized_closure_even_if_result_fits() {
         ),
     ] {
         let plan = lower(query, bounds).unwrap();
-        assert_eq!(
-            evaluate(&plan, &data, &FixtureEncoder).unwrap_err(),
-            Error::Capacity("property path reachability table".into()),
-        );
+        let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
+        assert_engine(query, rdf, &trace.result);
+        assert!(trace
+            .tables
+            .iter()
+            .any(|t| t.rows.len() > bounds.rows_per_table as usize));
     }
 }
 
@@ -166,7 +168,9 @@ fn property_path_wiring_is_committed_by_the_plan_hash() {
         .hash(),
     );
     assert_eq!(
-        lower("ASK { _:ordinary <urn:p>/<urn:q> ?o }", B).unwrap().hash(),
+        lower("ASK { _:ordinary <urn:p>/<urn:q> ?o }", B)
+            .unwrap()
+            .hash(),
         lower("ASK { [] <urn:p>/<urn:q> ?o }", B).unwrap().hash(),
     );
 }
@@ -208,9 +212,40 @@ fn row_ceiling_does_not_change_equal_path_programs() {
         &rows,
     ).unwrap();
     assert_ne!(default.hash(), independent.hash());
-    let rounded = lower(STAR, Bounds { rows_per_table: 3, ..B }).unwrap();
+    let rounded = lower(
+        STAR,
+        Bounds {
+            quads_per_credential: 3,
+            rows_per_table: 3,
+            ..B
+        },
+    )
+    .unwrap();
     assert_eq!(rounded.hash(), independent.hash());
-    assert_eq!(generate_enveloped(&rounded).unwrap(), generate_enveloped(&independent).unwrap());
+    assert_eq!(
+        generate_enveloped(&rounded).unwrap(),
+        generate_enveloped(&independent).unwrap()
+    );
+
+    // Four possible input edges need a different bound check even though
+    // both tables round to the same bucket.
+    let expanded = lower(
+        STAR,
+        Bounds {
+            rows_per_table: 3,
+            ..B
+        },
+    )
+    .unwrap();
+    assert_ne!(expanded.hash(), independent.hash());
+    assert_ne!(
+        generate_enveloped(&expanded).unwrap(),
+        generate_enveloped(&independent).unwrap()
+    );
+    let rdf = "<urn:a> <urn:p> <urn:b> .\n<urn:c> <urn:p> <urn:d> .\n\
+               <urn:d> <urn:p> <urn:e> .\n<urn:e> <urn:p> <urn:f> .";
+    let trace = evaluate(&expanded, &dataset(rdf).0, &FixtureEncoder).unwrap();
+    assert_engine(STAR, rdf, &trace.result);
 }
 
 #[test]

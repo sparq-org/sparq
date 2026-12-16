@@ -76,7 +76,6 @@ fn aggregate_corpus_executes_with_engine_expected_and_altered_controls() {
         serde_json::from_str(&std::fs::read_to_string(root.join("../../zk/sparql-evaluator/fixtures/conformance/cases.json")).unwrap()).unwrap();
     for fixture in corpus["cases"].as_array().unwrap().iter().filter(|c| {
         c["id"].as_str().unwrap().starts_with("aggregate-")
-            && c["id"] != "aggregate-group-concat-unambiguous"
     }) {
         let query = fixture["query"].as_str().unwrap();
         eprintln!("executing corpus {}", fixture["id"]);
@@ -152,7 +151,7 @@ fn aggregate_corpus_executes_with_engine_expected_and_altered_controls() {
                     n.operator,
                     sparq_zk_query::plan::Operator::Closed(
                         sparq_zk_query::plan_closed::ClosedOperator::Group { .. }
-                    )
+                    ) | sparq_zk_query::plan::Operator::Concat { .. }
                 )
             })
             .unwrap();

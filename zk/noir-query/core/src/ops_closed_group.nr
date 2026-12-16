@@ -172,7 +172,6 @@ pub fn group<Env, let A: u32, let R: u32, let V: u32, let G: u32, let M: u32, le
     encode: fn[Env](Field, bool) -> TermCell,
 ) {
     std::static_assert(W == G + M, "group output shape");
-    std::static_assert(A <= 32, "integer accumulator capacity");
     check_table(input);
     for c in columns { assert(c < V, "GROUP BY column"); }
     for m in 0..M {

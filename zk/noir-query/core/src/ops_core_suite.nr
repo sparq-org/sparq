@@ -55,7 +55,7 @@ fn checked_literal<let L: u32>(cell: crate::term::TermCell, raw: TermOpening<L>)
     }
 }
 
-fn table_cell(cell: crate::term::TermCell) -> TermCell {
+pub(crate) fn table_cell(cell: crate::term::TermCell) -> TermCell {
     TermCell {bound: cell.bound(), kind: cell.kind(), enc: table_identity(cell),
         key_class: cell.key_class(), key: cell.key(), dt: cell.datatype(),
         lang: cell.language(), scope: cell.credential()}
@@ -246,14 +246,14 @@ pub struct BoundedCredentialProof<let N:u32> {
     pub pk:Point, pub r:Point, pub s:Field, pub e:Field, pub e_k:Field,
     pub issuer_index:Field, pub issuer_siblings:[Field;4],
 }
-fn scalar_opening<let L:u32>(raw:BoundedTermOpening<L,41,1>) -> BoundedTermOpening<32,41,1> {
+fn scalar_opening<let L:u32,let D:u32,let G:u32>(raw:BoundedTermOpening<L,D,G>) -> BoundedTermOpening<32,D,G> {
     std::static_assert(L >= 32,"scalar source backing capacity");
     assert(raw.lexical_len <= 32,"credential scalar lexical capacity");
     let mut lexical=[0;32];for i in 0..32 {lexical[i]=raw.lexical[i];}
     BoundedTermOpening {bound:raw.bound,kind:raw.kind,lexical,lexical_len:raw.lexical_len,
         datatype:raw.datatype,datatype_len:raw.datatype_len,language:raw.language,language_len:raw.language_len,key:raw.key}
 }
-fn literal_profile<let L:u32>(cell:crate::term::TermCell,raw:BoundedTermOpening<L,41,1>) {
+fn literal_profile<let L:u32,let D:u32,let G:u32>(cell:crate::term::TermCell,raw:BoundedTermOpening<L,D,G>) {
     let dt=cell.datatype();
     assert((dt==DT_INTEGER)|(dt==DT_DECIMAL)|(dt==DT_DATE)|(dt==DT_DATETIME)|(dt==DT_BOOLEAN)|(dt==DT_STRING),
         "N0 credential literal datatype");
@@ -261,7 +261,7 @@ fn literal_profile<let L:u32>(cell:crate::term::TermCell,raw:BoundedTermOpening<
 }
 /// Reopen a literal through the suite's fixed-datatype constructors.
 /// The caller binds the returned cell to its authenticated input table.
-pub fn checked_bounded_literal<let L:u32>(cell:TermCell,raw:BoundedTermOpening<L,41,1>) -> TermCell {
+pub fn checked_bounded_literal<let L:u32,let D:u32,let G:u32>(cell:TermCell,raw:BoundedTermOpening<L,D,G>) -> TermCell {
     let checked=if cell.dt==DT_STRING {
         crate::term::open_key_checked(raw,0,DT_STRING).cell()
     } else {

@@ -116,7 +116,7 @@ pub(super) fn evaluate(
                     source.iter().flat_map(|q| [q[0], q[2]]),
                     seed.map(|p| params[p as usize].expect("path seed")),
                     *quantifier,
-                    plan.bounds.rows_per_table.min(node.output.capacity) as usize,
+                    node.output.capacity as usize,
                 )?
             }
         }

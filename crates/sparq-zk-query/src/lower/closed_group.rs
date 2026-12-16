@@ -28,6 +28,8 @@ impl Builder {
         }
         let mut output = keys.clone();
         let mut specs = vec![];
+        let mut concatenations = vec![];
+        let schema = self.schema(input);
         for (v, agg) in aggregates {
             let (kind, operand, distinct) = match agg {
                 AggregateExpression::CountSolutions { distinct } => (K::CountAll, None, *distinct),
@@ -43,10 +45,24 @@ impl Builder {
                         AggregateFunction::Max => K::Max,
                         AggregateFunction::Avg => K::Avg,
                         AggregateFunction::Sample => K::Sample,
-                        AggregateFunction::GroupConcat { .. } => {
-                            return Err(Error::Unsupported(
-                                "GROUP_CONCAT lexical opening required".into(),
-                            ))
+                        AggregateFunction::GroupConcat { separator } => {
+                            let Expression::Variable(arg) = expr else {
+                                return Err(Error::Unsupported("GROUP_CONCAT operand".into()));
+                            };
+                            let var = self.variable(arg.as_str());
+                            let column =
+                                schema.iter().position(|v| *v == var).ok_or_else(|| {
+                                    Error::Unsupported(
+                                        "aggregate operand outside input schema".into(),
+                                    )
+                                })?;
+                            concatenations.push((
+                                self.variable(v.as_str()),
+                                column,
+                                *distinct,
+                                separator.clone().unwrap_or_else(|| " ".into()),
+                            ));
+                            continue;
                         }
                         _ => return Err(Error::Unsupported(format!("aggregate {name}"))),
                     };
@@ -72,17 +88,45 @@ impl Builder {
                 distinct,
             });
         }
-        if output.is_empty() {
-            return Err(Error::Unsupported("GROUP BY without output columns".into()));
+        let columns: Vec<_> = keys
+            .iter()
+            .map(|key| {
+                schema
+                    .iter()
+                    .position(|v| v == key)
+                    .expect("checked group key")
+            })
+            .collect();
+        // The implicit global group exists even for an empty argument bag.
+        let mut id = if output.is_empty() {
+            if concatenations.is_empty() {
+                return Err(Error::Unsupported("GROUP BY without output columns".into()));
+            }
+            self.push(Operator::Unit, vec![])?
+        } else {
+            self.push(
+                Operator::Closed(ClosedOperator::Group {
+                    input,
+                    keys,
+                    aggregates: specs,
+                }),
+                output.clone(),
+            )?
+        };
+        for (variable, column, distinct, separator) in concatenations {
+            output.push(variable);
+            id = self.push(
+                Operator::Concat {
+                    input,
+                    groups: id,
+                    keys: columns.clone(),
+                    column,
+                    distinct,
+                    separator,
+                },
+                output.clone(),
+            )?;
         }
-        let id = self.push(
-            Operator::Closed(ClosedOperator::Group {
-                input,
-                keys,
-                aggregates: specs,
-            }),
-            output,
-        )?;
         Ok(id)
     }
 }

@@ -129,12 +129,12 @@ impl OpeningProfile {
             resource,
             object,
             scalar: 32,
-            datatype: if matches!(self, Self::EcdsaRdfc2019(_)) {
-                53
-            } else {
-                41
+            datatype: match self {
+                Self::Wide => 64,
+                Self::EcdsaRdfc2019(_) => 53,
+                _ => 41,
             },
-            language: if matches!(self, Self::EcdsaRdfc2019(_)) {
+            language: if matches!(self, Self::Wide | Self::EcdsaRdfc2019(_)) {
                 16
             } else {
                 1

@@ -31,7 +31,7 @@ fn nullable_composition() -> Error {
     Error::Unsupported("nullable path composition".into())
 }
 
-fn variables(slots: &[Slot]) -> Vec<Var> {
+pub(super) fn variables(slots: &[Slot]) -> Vec<Var> {
     let mut vars = slots
         .iter()
         .filter_map(|s| match s {
@@ -64,7 +64,11 @@ impl Builder {
     ) -> Result<NodeId, Error> {
         let start = self.slot(subject)?;
         let end = self.slot(object)?;
-        self.path(path, [start, end], scope)
+        let input = self.path(path, [start, end], scope)?;
+        if scope.is_none() && self.plan.form == crate::plan::ResultForm::Ask {
+            self.plan.reserve_members(input);
+        }
+        Ok(input)
     }
 
     fn path(&mut self, path: &P, ends: [Slot; 2], scope: PathContext) -> Result<NodeId, Error> {
@@ -94,6 +98,8 @@ impl Builder {
                 let mid = Slot::Variable(self.hidden_path_variable());
                 let left = self.path(a, [start, mid.clone()], scope)?;
                 let right = self.path(b, [mid, end], scope)?;
+                self.plan.reserve_members(left);
+                self.plan.reserve_members(right);
                 let joined = self.join(left, right)?;
                 self.push(Operator::Project(joined), variables(&ends))
             }
@@ -123,6 +129,15 @@ impl Builder {
                     P::ZeroOrMore(_) => PathQuantifier::ZeroOrMore,
                     _ => PathQuantifier::ZeroOrOne,
                 };
+                if quantifier != PathQuantifier::OneOrMore && scope.is_none() {
+                    if let [Slot::Parameter(a), Slot::Parameter(b)] = &ends {
+                        // A fixed term reaches itself even if absent. Unit binds
+                        // that public identity result without listing any edges.
+                        if self.plan.parameters[*a as usize] == self.plan.parameters[*b as usize] {
+                            return self.push(Operator::Unit, vec![]);
+                        }
+                    }
+                }
                 let reverse = matches!((&start, &end), (Slot::Variable(_), Slot::Parameter(_)));
                 let ends = if reverse { [end, start] } else { ends };
                 let seed = match ends[0] {
@@ -141,6 +156,7 @@ impl Builder {
                     },
                     scope,
                 )?;
+                self.plan.reserve_members(edges);
                 let reach = self.push(
                     Operator::Closed(C::PathReach {
                         edges,
@@ -150,6 +166,24 @@ impl Builder {
                     }),
                     vec![source, target],
                 )?;
+                // A fixed target or repeated variable filters the closure. Its
+                // private rows can exceed the final endpoint count. A seeded
+                // search needs at most the two endpoints per input quad. A
+                // single forward predicate has at most D starts and D ends.
+                if scope.is_none() {
+                    if matches!(ends, [Slot::Parameter(_), Slot::Parameter(_)]) {
+                        self.plan.reserve_dataset_rows(reach, 2);
+                    } else if ends[0] == ends[1] {
+                        let bounds = self.plan.bounds;
+                        let domain = bounds.credentials * bounds.quads_per_credential;
+                        let directed = quantifier == PathQuantifier::OneOrMore
+                            && matches!(inner, P::NamedNode(_));
+                        self.plan.reserve_dataset_rows(
+                            reach,
+                            if directed { domain } else { 4 * domain },
+                        );
+                    }
+                }
                 let vars = variables(&ends);
                 self.push(Operator::Closed(C::PathMatch { input: reach, ends }), vars)
             }
