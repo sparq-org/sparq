@@ -409,15 +409,21 @@ with the engine from the released terms, including long IRIs and strings.
 For mixed-zone dateTimes, relational comparison is indeterminate within
 fourteen hours inclusive. Ordering uses the instant, then timezone presence.
 
-For an unordered SELECT projecting just the object of a direct amount, p
-or q scan in the default graph, `NUMERIC4` uses signed object keys at a
-LIMIT or OFFSET boundary. The plan reports `quantity slice`. To reproduce
-the window in the plain engine, use `sparq-core/compact-index`. Sort the
+For a SELECT projecting just the object of a direct amount, p or q scan
+in the default graph, `NUMERIC4` uses signed object keys at a LIMIT or
+OFFSET boundary. The plan reports `quantity slice`. An explicit ORDER BY
+sets the primary ranks. The signed key chooses among equal ranks even
+for DESC. With no ORDER BY all rows share a rank. Regenerate setup for
+ordered quantity cuts made with the previous rule. The same issued
+`NUMERIC4` credentials work with either setup.
+
+To reproduce the window in the plain engine, use
+`sparq-core/compact-index`. Sort the
 dataset by N-Triples object spelling, then the full N-Quads line and load
 serially with `Graph::load_dataset_with_base`. The predicate index visits
 ordinary literals in dictionary order, then canonical integer literals
 from zero through 1073741823 in numeric order. Other index sets or load
-orders can choose different members. An explicit ORDER BY takes precedence.
+orders can choose different members when the ordering is incomplete.
 
 Other LIMIT and OFFSET boundaries break ties by projected term identities
 in column order. CONSTRUCT uses template variable order. An inner

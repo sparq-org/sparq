@@ -78,7 +78,16 @@ fn compare(r: &Request, graph: &sparq_core::Graph, p: &Relation) {
             s.variables,
             plain.vars.iter().map(|v| v.as_str()).collect::<Vec<_>>()
         );
-        assert_eq!(bag(&s.rows), bag(&plain.rows), "{}", r.query);
+        if p.statement
+            .shape
+            .program
+            .as_ref()
+            .is_some_and(|p| p.ordered_result())
+        {
+            assert_eq!(s.rows, plain.rows, "{}", r.query);
+        } else {
+            assert_eq!(bag(&s.rows), bag(&plain.rows), "{}", r.query);
+        }
         assert_eq!(Select::read(&s.json()).unwrap(), *s);
     } else {
         assert_eq!(
@@ -196,7 +205,6 @@ fn differential_algebra() {
 }
 
 #[test]
-#[ignore = "complete matrices and adversarial results, run with --release"]
 fn every_operator_constrained() {
     let alternate = Imported::import(&payments(2, 7)).unwrap();
     let doc = payments(1, 7);
@@ -359,7 +367,6 @@ fn admission_and_shape() {
 }
 
 #[test]
-#[ignore = "full table scans and named graphs, run with --release"]
 fn scoped_merge() {
     let docs = [payments(1, 7), payments(2, 3)];
     let wallet = docs.each_ref().map(|d| Imported::import(d).unwrap());
@@ -404,7 +411,6 @@ fn scoped_merge() {
 }
 
 #[test]
-#[ignore = "actual generated keys and randomized proofs, run with --release"]
 fn exchange_and_layout() {
     use service::{AcceptOnce, StoredRequest};
     struct Once(std::sync::Mutex<bool>);
@@ -829,7 +835,6 @@ fn closure_never_drops_excess_vertices() {
 }
 
 #[test]
-#[ignore = "full R1CS checks for the bounded expression and release profiles"]
 fn breadth_constraints() {
     let c = Imported::import(&payments(1, 7)).unwrap();
     let d = Imported::import(&payments(2, 7)).unwrap();

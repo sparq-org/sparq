@@ -33,9 +33,10 @@ extends the presentation draft. The Boolean `answer` reports nonemptiness.
 Reissue compact `LICENCE3` credentials with `columns::issue_with_times` using a dedicated Baby Jubjub key and fresh salt.
 For `LICWIDE3` use `columns::issue_for(columns::WIDE_SCHEMA, input, method, &key, salt, times)`. Call `Imported::import` once.
 Use `NUMERIC_SCHEMA` for bounded payment joins or `INDEXED_SCHEMA` for fixed subject and predicate lookup.
-For unordered windows on a single scanned quantity, `NUMERIC4` authenticates the projected literal's
-[compact index order](../../skills/zk-answers/SKILL.md#query-profile). The ordinary six-index engine can select
-different rows without ORDER BY. A unique explicit order makes the selection portable.
+For a window projecting a single scanned quantity, `NUMERIC4` authenticates the projected literal's
+[compact index order](../../skills/zk-answers/SKILL.md#query-profile). An explicit ORDER BY ranks rows first.
+The signed key breaks ties at the cut, including equal numbers with different RDF spellings.
+The ordinary six-index engine can select different rows. Use unique order keys for portable membership.
 The issuer asserts [complete projections](../../skills/merkle-credentials/SKILL.md#signed-tables) of the signed graph.
 `request.subject_age(cutoff, validity_ms, accepted_snapshot_digests)?` requires one licence, one subject, one date
 on that subject, validity, status and holder binding. The general age ASK considers every date.

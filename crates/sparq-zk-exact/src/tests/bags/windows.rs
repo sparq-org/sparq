@@ -44,6 +44,44 @@ fn numeric_ranks_precede_dictionary_ties_at_every_cut() {
                 let p = evaluate(&r, &entries);
                 compare(&r, &graph, &p);
                 assert!(p.statement.answer);
+                let t = local(r.shape().unwrap());
+                assert!(valid(&t, p.clone()));
+                let index = columns::table::PAGES
+                    .iter()
+                    .position(|(name, _)| *name == format!("urn:payments:{page}"))
+                    .unwrap();
+                let mut changed = p.clone();
+                changed.slots[0].table.quantity_keys[index].swap(0, 1);
+                assert!(!valid(&t, changed));
+                let mut wrong = p;
+                let mut select = wrong.statement.release.select.clone().unwrap();
+                let alternate = match &select.rows[0][0] {
+                    Some(Term::Literal(l)) if matches!(l.value(), "0" | "-0") => {
+                        if l.value() == "0" {
+                            "-0"
+                        } else {
+                            "0"
+                        }
+                    }
+                    Some(Term::Literal(l))
+                        if l.value() == "1" && l.datatype() == oxrdf::vocab::xsd::INTEGER =>
+                    {
+                        "01"
+                    }
+                    _ => "1",
+                };
+                select.rows[0][0] = Some(
+                    oxrdf::Literal::new_typed_literal(alternate, oxrdf::vocab::xsd::INTEGER).into(),
+                );
+                wrong.statement.release = wrong
+                    .statement
+                    .shape
+                    .program
+                    .as_ref()
+                    .unwrap()
+                    .release(Some(select))
+                    .unwrap();
+                assert!(!valid(&t, wrong));
                 entries.rotate_left(1);
             }
         }
@@ -309,4 +347,25 @@ fn prove_window(suffix: &str, other: &str, alternate: i64) {
             first = Some((bytes.len(), wire, commitment, proof));
         }
     }
+}
+
+#[test]
+fn named_path_includes_the_issuer_scan() {
+    let mut r = window("", 4);
+    r.query = format!("{PREFIX}SELECT ?v {{ GRAPH ?g {{ <urn:s> :p+ ?v }} }} ORDER BY (1)");
+    let report = r.explain();
+    assert_eq!(report.first_failure, None);
+    assert_eq!(
+        report
+            .steps
+            .iter()
+            .find(|s| s.operator == "scan")
+            .unwrap()
+            .physical_rows,
+        4
+    );
+    let doc = issue(1, &[("s", "1", "integer")]);
+    let p = evaluate(&r, &[&Imported::import(&doc).unwrap()]);
+    compare(&r, &reference(&[&doc]), &p);
+    assert!(valid(&local(r.shape().unwrap()), p));
 }

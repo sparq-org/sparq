@@ -34,7 +34,9 @@ pub(super) fn key(x: &Cell, live: &Bit) -> Result<Wire> {
         )?;
         ok |= mode;
     }
-    // Equal nominal instants put the local value first.
+    // Reserve the low bit for zone presence. Adjacent instants must be
+    // distinct even when only the earlier one has a zone.
+    v += (x.is(DATETIME)? | x.is(LOCAL_TIME)?).select(&x.value, &constant(0))?;
     v += Wire::from(x.is(DATETIME)?);
     ok.conditional_enforce_equal(&Bit::TRUE, live)?;
     live.select(&v, &constant(0))

@@ -921,7 +921,6 @@ fn companion_signature_domains() {
 }
 
 #[test]
-#[ignore = "calendar sweep, run with --release"]
 fn calendar_agreement() {
     use crate::r1cs::{date, Bit, Wire};
     use ark_r1cs_std::prelude::*;

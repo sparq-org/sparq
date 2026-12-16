@@ -753,6 +753,16 @@ impl Compiler<'_> {
         }
         page
     }
+    // GRAPH ?g also evaluates the issuer graph, including its masked
+    // rows. Its width is the slot count even on a narrower payment page.
+    fn scan_bound(&self, c: &Context, page: usize) -> usize {
+        let capacity = table::page_capacity(page, self.profile);
+        match c.graph {
+            Some(Atom::Param(_)) => self.slots,
+            Some(Atom::Var(_)) => capacity.max(self.slots),
+            None => capacity * self.slots,
+        }
+    }
     fn node(&mut self, g: &G, c: &Context) -> Result<Node> {
         use Multiplicity::*;
         match g {
@@ -773,18 +783,8 @@ impl Compiler<'_> {
                     ];
                     let page = self.access(page, c, &atoms[0], &atoms[1]);
                     let schema = atoms.iter().filter_map(Atom::variable).collect();
-                    let bound = match c.graph {
-                        Some(Atom::Param(_)) => self.slots,
-                        Some(Atom::Var(_)) => table::page_capacity(page, self.profile),
-                        None => table::page_capacity(page, self.profile) * self.slots,
-                    };
-                    let scan = self.build(
-                        c,
-                        Op::Scan(page, atoms),
-                        schema,
-                        bound.max(self.slots),
-                        Occurrences,
-                    )?;
+                    let bound = self.scan_bound(c, page);
+                    let scan = self.build(c, Op::Scan(page, atoms), schema, bound, Occurrences)?;
                     prev = Some(if let Some(l) = prev {
                         self.binary(c, l, scan, Binary::Join)?
                     } else {
@@ -1217,6 +1217,10 @@ impl Test {
     }
 }
 impl Program {
+    #[cfg(test)]
+    pub(crate) fn ordered_result(&self) -> bool {
+        self.ordered || self.public_order.is_some()
+    }
     pub fn compile(
         source: &str,
         slots: u8,
@@ -1511,11 +1515,7 @@ impl Compiler<'_> {
                     unreachable!()
                 };
                 let page = self.access(page, c, &s, &pred);
-                let bound = match c.graph {
-                    Some(Atom::Param(_)) => self.slots,
-                    Some(_) => table::page_capacity(page, self.profile),
-                    None => table::page_capacity(page, self.profile) * self.slots,
-                };
+                let bound = self.scan_bound(c, page);
                 let hide = pred.variable();
                 let atoms = [s, pred, o];
                 let scan = self.build(

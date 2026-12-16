@@ -912,3 +912,44 @@ fn directory_lookup_covers_absent_and_present_groups() {
         assert_eq!(lens[0], lens[1]);
     }
 }
+
+#[test]
+fn zoned_milliseconds_preserve_order() {
+    for second in ["001", "002"] {
+        let doc = signed(&format!(
+            r#"<urn:a> <urn:payments:category> "2026-01-01T00:00:00.{second}"^^<{XSD}dateTime> .
+<urn:b> <urn:payments:category> "2026-01-01T00:00:00.001Z"^^<{XSD}dateTime> .
+"#
+        ));
+        for q in [
+            "SELECT ?s { ?s :category ?v } ORDER BY ASC(?v) LIMIT 1",
+            "SELECT ?s { ?s :category ?v } ORDER BY DESC(?v) LIMIT 1",
+            "SELECT (MIN(?v) AS ?a) (MAX(?v) AS ?b) { ?s :category ?v }",
+        ] {
+            let r = req(q, 1);
+            let p = check_result(&r, &doc);
+            constrained(&r, &p);
+        }
+    }
+}
+
+#[test]
+fn wide_path_values_have_wide_bounds() {
+    for q in [
+        "SELECT (?v * 100 AS ?y) { <urn:a> :p+ ?v }",
+        "SELECT (SUM(?v) AS ?y) { <urn:a> :p+ ?v }",
+        "SELECT (AVG(?v) AS ?y) { <urn:a> :p* ?v }",
+    ] {
+        let mut r = req(q, 4);
+        for issuer in &mut r.issuers {
+            issuer.schema = columns::WIDE_SCHEMA;
+        }
+        let report = r.explain();
+        assert!(report.first_failure.is_some());
+        assert!(report
+            .expressions
+            .iter()
+            .any(|w| w.magnitude_scaled == (1 << 123) - 1));
+        assert!(r.admit(r.verification_key).is_err());
+    }
+}

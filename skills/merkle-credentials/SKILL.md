@@ -424,7 +424,7 @@ profile cannot be opened as another.
   `table::quantity` and `table::account_iri` expose these guarantees.
   `table::ordered_subject` identifies pages whose roots also bind full
   IRI sort keys. Amount, p and q also bind `Table::quantity_keys` for
-  [unordered numeric windows](../zk-answers/SKILL.md#query-profile).
+  [numeric windows and tied ranks](../zk-answers/SKILL.md#query-profile).
   Keep both arrays private. The issuer derives each quantity key from
   the full RDF spelling, with a separate range for canonical inline
   integers. Each key occupies `table::QUANTITY_WORDS` fields. Reissue

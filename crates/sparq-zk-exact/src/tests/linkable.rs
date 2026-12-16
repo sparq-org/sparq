@@ -90,7 +90,6 @@ impl AcceptOnce for Once {
 }
 
 #[test]
-#[ignore = "live template setup, approval and carrier, run with --release"]
 fn exchange() {
     let mut cache = HolderCache::default();
     let hidden = Setup::generate().unwrap();
@@ -238,7 +237,6 @@ fn exchange() {
 }
 
 #[test]
-#[ignore = "two-slot checked setup and proofs, run with --release"]
 fn canonical_pair_order_and_all_slot_checks() {
     let snapshot = checks::snapshot();
     let mut req = checks::policy(&snapshot);

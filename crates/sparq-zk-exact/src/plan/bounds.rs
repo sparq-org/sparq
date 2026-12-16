@@ -194,6 +194,18 @@ pub(super) fn check(program: &Program, report: &mut ResourceReport) -> Result<us
         .count())
 }
 impl Analysis<'_> {
+    fn input(&self) -> Domain {
+        if self.2 == sparq_merkle_suite::columns::SCHEMA {
+            Domain::any()
+        } else {
+            Domain {
+                magnitude: (1 << 123) - 1,
+                text: 128,
+                iri: 256,
+                ..Domain::any()
+            }
+        }
+    }
     fn atom(&self, a: &Atom, vars: &Domains) -> Result<Domain> {
         match a {
             Atom::Var(v) => Ok(vars.get(v).copied().unwrap_or_default()),
@@ -339,12 +351,7 @@ impl Analysis<'_> {
                         if name == table::NAME {
                             Domain::text(128, true)
                         } else {
-                            Domain {
-                                magnitude: (1 << 123) - 1,
-                                text: 128,
-                                iri: 256,
-                                ..Domain::any()
-                            }
+                            self.input()
                         },
                     )
                 } else {
@@ -483,10 +490,31 @@ impl Analysis<'_> {
                 out = child(a)?;
                 out.insert(*v, self.expr(e, &merge(out.clone(), outer))?);
             }
-            Op::Closure(_, _, _, _, _, _, edge) => {
-                self.node(edge, &Domains::new())?;
-                for v in &n.schema {
-                    out.insert(*v, Domain::any());
+            Op::Closure(s, o, x, y, zero, _, edge) => {
+                let endpoints = self.node(edge, &Domains::new())?;
+                // A nonempty path starts and ends on actual edge rows.
+                // At depth zero either the fixed endpoint or any node
+                // in the active graph can additionally occur on both sides.
+                let identity = if !zero {
+                    Domain::default()
+                } else if s.variable().is_none() {
+                    self.atom(s, outer)?
+                } else if o.variable().is_none() {
+                    self.atom(o, outer)?
+                } else {
+                    self.input()
+                        .union(self.atom(s, outer)?)
+                        .union(self.atom(o, outer)?)
+                };
+                for (atom, endpoint) in [(s, x), (o, y)] {
+                    if let Some(v) = atom.variable() {
+                        let edge_domain = endpoints
+                            .get(endpoint)
+                            .copied()
+                            .unwrap_or_else(|| self.input());
+                        let d = out.entry(v).or_default();
+                        *d = d.union(identity).union(edge_domain);
+                    }
                 }
             }
             Op::Group(keys, aggs, a) => {

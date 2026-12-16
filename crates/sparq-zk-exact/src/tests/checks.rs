@@ -533,7 +533,6 @@ fn definition_one_scoping() {
 }
 
 #[test]
-#[ignore = "full checked setup and proofs, run with --release"]
 fn checked_exchange() {
     use crate::service::{AcceptOnce, StoredRequest};
     use serde_json::Value;
