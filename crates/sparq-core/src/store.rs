@@ -511,6 +511,12 @@ fn radix_chunk_len(rows: usize) -> Option<usize> {
     (threads >= 4).then(|| rows.div_ceil(threads).max(32 * 1024))
 }
 
+#[cfg(all(test, feature = "parallel"))]
+thread_local! {
+    // The caller drives each sort synchronously, even as workers steal chunks.
+    static PARALLEL_RADIX_SORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Stable LSD sort by the first `columns` columns. Each pass partitions the
 /// *output* by digit, then by input chunk in source order. Workers can thus
 /// scatter independently without locks, even when every chunk has the same
@@ -526,19 +532,23 @@ fn parallel_radix_sort(
     if rows.len() < 2 {
         return;
     }
+    // Borrow each chunk's tables in place. Passing whole arrays through
+    // Rayon's iterators would copy them onto the workers' stacks.
+    const RADIX: usize = 256;
+    let slots = rows.len().div_ceil(chunk_len) * RADIX;
+    let mut counts = vec![0usize; slots];
+    let (counts, _) = counts.as_chunks_mut::<RADIX>();
     for col in (0..columns).rev() {
         for shift in [0, 8, 16, 24] {
             let digit = |row: &[Id; 3]| ((row[col] >> shift) & 255) as usize;
-            let counts: Vec<_> = rows
-                .par_chunks(chunk_len)
-                .map(|chunk| {
-                    let mut hist = [0usize; 256];
+            rows.par_chunks(chunk_len)
+                .zip_eq(counts.par_iter_mut())
+                .for_each(|(chunk, hist)| {
+                    hist.fill(0);
                     for row in chunk {
                         hist[digit(row)] += 1;
                     }
-                    hist
-                })
-                .collect();
+                });
             let first = digit(&rows[0]);
             if counts.iter().map(|hist| hist[first]).sum::<usize>() == rows.len() {
                 continue;
@@ -546,20 +556,20 @@ fn parallel_radix_sort(
 
             // Split once per (digit, chunk). Each cursor owns exactly the
             // slots counted above, consumed left to right by one worker.
-            let mut cursors: Vec<[_; 256]> = (0..counts.len())
-                .map(|_| std::array::from_fn(|_| std::slice::IterMut::default()))
-                .collect();
+            let mut cursors = Vec::with_capacity(slots);
+            cursors.resize_with(slots, std::slice::IterMut::default);
+            let (cursors, _) = cursors.as_chunks_mut::<RADIX>();
             let mut rest = scratch.as_mut_slice();
-            for d in 0..256 {
-                for (hist, chunk) in counts.iter().zip(&mut cursors) {
+            for d in 0..RADIX {
+                for (hist, chunk) in counts.iter().zip(cursors.iter_mut()) {
                     let (bucket, tail) = rest.split_at_mut(hist[d]);
                     chunk[d] = bucket.iter_mut();
                     rest = tail;
                 }
             }
             rows.par_chunks(chunk_len)
-                .zip_eq(cursors)
-                .for_each(|(chunk, mut buckets)| {
+                .zip_eq(cursors.par_iter_mut())
+                .for_each(|(chunk, buckets)| {
                     for row in chunk {
                         *buckets[digit(row)].next().expect("counted slot") = *row;
                     }
@@ -567,6 +577,8 @@ fn parallel_radix_sort(
             std::mem::swap(rows, scratch);
         }
     }
+    #[cfg(test)]
+    PARALLEL_RADIX_SORTS.set(PARALLEL_RADIX_SORTS.get() + 1);
 }
 
 /// The DERIVATION PLAN (sq-dzfzq): waves of `(source, destination)` permutation pairs.
@@ -735,6 +747,9 @@ impl TripleStore {
                 let mut rows = perms[src as usize]
                     .as_slice()
                     .par_iter()
+                    // Bound recursive splits when a worker steals a remap.
+                    // Allow a half chunk since Rayon divides ranges in two.
+                    .with_min_len(len / 2)
                     .map(Self::derive_mapping(src, dst))
                     .collect();
                 parallel_radix_sort(&mut rows, &mut scratch, 1, len);
@@ -1613,7 +1628,7 @@ mod tests {
 
     #[cfg(feature = "parallel")]
     #[test]
-    fn large_build_matches_wave_build_including_dedup_and_fallback() {
+    fn large_build_uses_parallel_radix_and_matches_comparison_sort() {
         let pool = |threads| {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
@@ -1622,24 +1637,47 @@ mod tests {
         };
         let narrow = pool(2);
         let wide = pool(4);
-        let n = 262_147;
-        assert!(narrow.install(|| radix_chunk_len(n)).is_none());
-        assert!(wide.install(|| radix_chunk_len(3072)).is_none());
-        assert!(wide.install(|| radix_chunk_len(n)).is_some());
-
-        // Both inputs start large. Only the first stays large after dedup.
-        for distinct in [n, 4099] {
+        // Exercise both dispatches: the SPO sort sees the full input,
+        // while the derived sorts see only the distinct rows.
+        for (n, distinct, sorts) in [
+            (262_144, 262_144, BUILT.len()),
+            (262_147, 4099, 1),
+            (3072, 3072, 0),
+        ] {
             let mut triples = Vec::with_capacity(2 * n);
             for i in (0..n).rev() {
                 let id = (i % distinct) as Id;
                 triples.push([id % 257, id % 7, id.wrapping_mul(0x9e37_79b9)]);
             }
             triples.extend_from_within(..101);
-            let reference = narrow.install(|| TripleStore::from_triples(triples.clone()));
-            let store = wide.install(|| TripleStore::from_triples(triples));
-            assert_eq!(store.len(), distinct);
+            let build = |pool: &rayon::ThreadPool, compressed: bool, expected_sorts| {
+                pool.install(|| {
+                    PARALLEL_RADIX_SORTS.set(0);
+                    let store = if compressed {
+                        TripleStore::from_triples_compressed(triples.clone())
+                    } else {
+                        TripleStore::from_triples(triples.clone())
+                    };
+                    assert_eq!(
+                        PARALLEL_RADIX_SORTS.get(),
+                        expected_sorts,
+                        "{distinct} distinct rows, compressed={compressed}"
+                    );
+                    assert_eq!(store.len(), distinct);
+                    store
+                })
+            };
+            let wave = build(&narrow, false, 0);
+            let raw = build(&wide, false, sorts);
+            let compressed = build(&wide, true, sorts);
             for &perm in BUILT {
-                let PermData::Owned(rows) = &store.perms[perm as usize] else {
+                let [a, b, c] = perm.order();
+                let mut expected: Vec<_> = triples.iter().map(|t| [t[a], t[b], t[c]]).collect();
+                expected.sort_unstable();
+                expected.dedup();
+
+                let i = perm as usize;
+                let PermData::Owned(rows) = &raw.perms[i] else {
                     panic!("missing {perm:?} index");
                 };
                 assert_eq!(
@@ -1647,12 +1685,33 @@ mod tests {
                     distinct,
                     "{perm:?} retained scratch capacity"
                 );
+                assert!(rows == &expected, "raw {perm:?} differs");
                 assert!(
-                    rows == reference.perms[perm as usize].as_slice(),
-                    "{perm:?} differs"
+                    wave.perms[i].as_slice() == expected,
+                    "wave {perm:?} differs"
                 );
+                assert!(matches!(compressed.perms[i], PermData::Compressed(_)));
+                let decoded = compressed.perms[i].rows_in([Id::MIN; 3], [Id::MAX; 3]);
+                assert!(decoded == expected, "compressed {perm:?} differs");
             }
         }
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn large_build_on_small_worker_stacks() {
+        // Unoptimized Rayon iterator frames need more room.
+        let stack_kib = if cfg!(debug_assertions) { 48 } else { 24 };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .stack_size(stack_kib * 1024)
+            .build()
+            .unwrap();
+        let n = 262_147;
+        let triples = (0..n).rev().map(|i| [i, i % 7, i % 257]).collect();
+        let store = pool.install(|| TripleStore::from_triples(triples));
+        assert_eq!(store.len(), n as usize);
+        assert!(store.contains([0, 0, 0]));
     }
 
     /// End-to-end build equivalence: each BUILT permutation of a radix-built store must
