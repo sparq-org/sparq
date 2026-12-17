@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **@sparq-org/sparq (wasm, wasm-node):** the published bundles now evaluate
+  `REGEX`/`REPLACE`, `MD5`/`SHA1`/`SHA256`/`SHA384`/`SHA512` and
+  `NOW`/`RAND`/`UUID`/`STRUUID`. New opt-in features: `sparq-wasm` `digest` and
+  `volatile-builtins`, and `sparq-engine` `wasm-volatile-builtins`, which reads
+  the clock from the host `Date` and entropy from `crypto.getRandomValues`. The
+  lean bundle is unchanged.
+
+- **sparq-engine:** the `xsd:date` constructor cast. A string must be a valid
+  date lexical; a dateTime keeps its local date and timezone.
+
 - **sparq-core:** `decimal_needs_exact_comparison` checks decimal precision and
   magnitude. `numeric_literal_f64` converts validated literals for approximate summaries.
 
@@ -26,6 +36,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused for LWS because it does not assure exclusive index ownership.
 
 ### Fixed
+
+- **sparq-server / sparq-engine:** the server's default build enables the equality-FILTER
+  value join. `FILTER(?a = ?b)` across otherwise disconnected pattern groups (the SP2Bench
+  q05a/q12a shape) runs as a hash join under the query deadline instead of a cross product,
+  including for ASK and LIMIT. The join polls the deadline and cancellation flag; a row or
+  byte budget still selects the original plan.
 
 - **sparq-core / sparq-engine:** the numeric cache skips decimals that can lose
   precision or underflow, so FILTER agrees with BIND (#7322). Opening an older

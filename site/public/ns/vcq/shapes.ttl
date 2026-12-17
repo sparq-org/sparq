@@ -89,7 +89,7 @@ vcqsh:QueryRequestShape a sh:NodeShape ;
   sh:or (
     [ sh:path sec:cryptosuite ; sh:minCount 1 ; rdfs:isDefinedBy spec:req-vcq-req-12 ]
     [ sh:path ( vcq:trustedIssuers vcq:securingMechanism ) ;
-      sh:not [ sh:in ( vcq:DataIntegrityRdfc vcq:DataIntegrityJcs vcq:DataIntegritySd vcq:MerkleRoot ) ] ]
+      sh:not [ sh:in ( vcq:DataIntegrityRdfc vcq:DataIntegrityJcs vcq:DataIntegritySd vcq:MerkleRoot vcq:Columns ) ] ]
   ) ;
   # VCQ-REQ-24: a listed reuseMode contains freshProof.
   sh:or (

@@ -68,9 +68,11 @@
 //!   needs that conjunct to be TRUE (false and type-error both eliminate), which
 //!   is exactly join semantics. An equality under `||` / `!` / `IF` is never used
 //!   as a key.
-//! * No query budget is armed (`budget::active()`), mirroring the vectorized
-//!   seam's I3 rule: the budget's debit schedule is plan-shaped, so the safe
-//!   answer is the verbatim plan. With the `zk` feature, an armed proof trace
+//! * No row or byte budget is armed (`budget::working_set_limited()`): those
+//!   debits are plan-shaped, so the safe answer is the verbatim plan. A deadline
+//!   or cancellation flag alone does not depend on the plan, so it keeps the
+//!   join (the join loops poll it), and so do proof-only capacity checks off.
+//!   Strict numeric capacity and a temporal year range decline. With the `zk` feature, an armed proof trace
 //!   also declines (the recorded FILTER obligation set must cover the full
 //!   product-side operand stream, exactly as `columnar_filter` I2 declines).
 //!
@@ -130,7 +132,8 @@ fn eligible(patterns: &[TriplePattern], filters: &[Expression]) -> bool {
         return false;
     }
     !DISABLED.with(Cell::get)
-        && !budget::active()
+        && !budget::working_set_limited()
+        && !budget::evaluation_capacity_active()
         && !patterns.iter().any(has_quoted_triple_term)
         && filters.iter().all(expr_total)
 }
@@ -710,10 +713,15 @@ fn value_join(
     let mut out_vars = left.vars.clone();
     out_vars.extend(right.vars.iter().cloned());
     let mut rows: Vec<Row> = Vec::new();
-    let emit = |rows: &mut Vec<Row>, l: &Row, r: &Row| {
+    // Polls the deadline and cancellation flag while the output grows.
+    let emit = |rows: &mut Vec<Row>, l: &Row, r: &Row| -> Result<(), String> {
         let mut row = l.clone();
         row.extend_from_slice(r);
         rows.push(row);
+        if rows.len().is_multiple_of(4096) {
+            budget::check(0)?;
+        }
+        Ok(())
     };
 
     // Keyed rows: build on the right, probe with the left.
@@ -729,7 +737,7 @@ fn value_join(
         }
         if let Some(idx) = table.get(lk) {
             for &ri in idx {
-                emit(&mut rows, &left.rows[li], &right.rows[ri as usize]);
+                emit(&mut rows, &left.rows[li], &right.rows[ri as usize])?;
             }
         }
     }
@@ -746,10 +754,11 @@ fn value_join(
         if !matches!(lk, JKey::Hard) {
             continue;
         }
+        budget::check(0)?;
         let ida = left.rows[li][lc];
         for (ri, rrow) in right.rows.iter().enumerate() {
             if pair_true(ida, rrow[rc])? {
-                emit(&mut rows, &left.rows[li], &right.rows[ri]);
+                emit(&mut rows, &left.rows[li], &right.rows[ri])?;
             }
         }
     }
@@ -757,13 +766,14 @@ fn value_join(
         if !matches!(rk, JKey::Hard) {
             continue;
         }
+        budget::check(0)?;
         let idb = right.rows[ri][rc];
         for (li, lk) in lkeys.iter().enumerate() {
             if matches!(lk, JKey::Hard) {
                 continue;
             }
             if pair_true(left.rows[li][lc], idb)? {
-                emit(&mut rows, &left.rows[li], &right.rows[ri]);
+                emit(&mut rows, &left.rows[li], &right.rows[ri])?;
             }
         }
     }
@@ -1748,6 +1758,42 @@ mod tests {
         let r = query_with_budget(&g, &q, &QueryBudget { max_rows: Some(1_000_000), ..Default::default() }).unwrap();
         assert_eq!(fired(), before, "must decline under an armed budget");
         assert_eq!(r.rows.len(), 1);
+    }
+
+    #[test]
+    fn fires_under_a_deadline_only_budget() {
+        let g = load("<http://ex/a> <http://ex/p> \"v\" .\n<http://ex/b> <http://ex/q> \"v\" .\n");
+        let q = format!(
+            "{PFX} SELECT ?x ?y WHERE {{ <http://ex/a> ex:p ?x . <http://ex/b> ex:q ?y . FILTER(?x = ?y) }}"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        let before = fired();
+        let r = query_with_budget(&g, &q, &QueryBudget { deadline: Some(deadline), ..Default::default() }).unwrap();
+        assert!(fired() > before, "a deadline alone must keep the value join");
+        assert_eq!(r.rows.len(), 1);
+    }
+
+    #[test]
+    fn ask_and_limit_use_the_value_join() {
+        let matching = load(concat!(
+            "<http://ex/a1> <http://ex/creator> <http://ex/p1> .\n",
+            "<http://ex/i1> <http://ex/editor> <http://ex/p2> .\n",
+            "<http://ex/p1> <http://ex/name> \"Ann\" .\n",
+            "<http://ex/p2> <http://ex/name> \"Ann\" .\n",
+        ));
+        let disjoint = load(concat!(
+            "<http://ex/a1> <http://ex/creator> <http://ex/p1> .\n",
+            "<http://ex/i1> <http://ex/editor> <http://ex/p2> .\n",
+            "<http://ex/p1> <http://ex/name> \"Ann\" .\n",
+            "<http://ex/p2> <http://ex/name> \"Bob\" .\n",
+        ));
+        let body = "?a ex:creator ?p1 . ?i ex:editor ?p2 . ?p1 ex:name ?n1 . ?p2 ex:name ?n2 FILTER(?n1 = ?n2)";
+        for g in [&matching, &disjoint] {
+            assert_on_off_equal(g, &format!("{PFX} ASK {{ {body} }}"));
+            assert_on_off_equal(g, &format!("{PFX} SELECT ?n1 WHERE {{ {body} }} LIMIT 1"));
+        }
+        assert_eq!(query(&matching, &format!("{PFX} ASK {{ {body} }}")).unwrap().rows.len(), 1);
+        assert!(query(&disjoint, &format!("{PFX} ASK {{ {body} }}")).unwrap().rows.is_empty());
     }
 
     // ---- direct unit coverage of the helpers ----

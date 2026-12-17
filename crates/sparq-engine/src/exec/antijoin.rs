@@ -63,7 +63,10 @@ impl crate::algebra_walk::Visitor for ProbeCondition {
             }
             F::Regex | F::Replace => cfg!(feature = "regex"),
             F::Md5 | F::Sha1 | F::Sha256 | F::Sha384 | F::Sha512 => cfg!(feature = "digest"),
-            F::Now => cfg!(not(any(target_arch = "wasm32", target_os = "zkvm"))),
+            F::Now => cfg!(all(
+                not(target_os = "zkvm"),
+                any(not(target_arch = "wasm32"), feature = "wasm-volatile-builtins")
+            )),
             // Only builtins handled unconditionally by eval_function_inner.
             // Volatile and unrecognized calls retain OPTIONAL evaluation.
             F::Str | F::Lang | F::LangMatches | F::Datatype | F::Iri | F::Abs | F::Ceil

@@ -1391,8 +1391,9 @@ SPARQL Update `USING` identity behavior.
   The owning `rewrite::rewrite_query(Query) -> Query` remains available as a convenience wrapper.
   When off, zero rewrite code compiles, the
   default native + wasm builds are byte-identical, and no new dependencies are added (no `unsafe`).
-- **Equality-FILTER → value join** is the non-default `value-join` cargo feature (bead
-  `sq-7d3dj.30.7`; the SP2Bench q05a/q12a star-intersection shape). With it ON, a conjunctive group
+- **Equality-FILTER → value join** is the `value-join` cargo feature (bead
+  `sq-7d3dj.30.7`; the SP2Bench q05a/q12a star-intersection shape). It is off in the
+  sparq-engine library default and on in the sparq-server default build. With it ON, a conjunctive group
   whose triple patterns form variable-DISJOINT connected components glued only by a top-level
   `FILTER(?a = ?b)` conjunct evaluates each component separately and joins them with a hash join
   keyed on the equality, instead of materialising the cross product and evaluating `=` per row.
@@ -1413,7 +1414,10 @@ SPARQL Update `USING` identity behavior.
   value stay distinct. A projected variable retains its stored term, e.g.
   `"1"^^xsd:boolean` when the constant was `true`. The algebra rewrite remains IRI-only.
   Both optimizations require mandatory equality conjuncts, filters without function calls or
-  EXISTS, no triple-term patterns, and no active budget or proof trace. Literal seeding also
+  EXISTS, no triple-term patterns, no row or byte budget, no strict numeric capacity or
+  temporal year range, and no proof trace. A deadline or cancellation flag alone keeps the
+  join, and the join polls it. ASK and LIMIT over such a group use the join instead of the
+  capped seed-block path. Literal seeding also
   declines correlated evaluation and constants without a safe key, including floats and dates.
   The `value-join` test suite compares result bags with these optimizations disabled.
 - **Materialised-view / query-result cache** is the non-default `result-cache` cargo feature (bead
@@ -1544,7 +1548,9 @@ SPARQL Update `USING` identity behavior.
 - **Default cargo features** (`parallel`, `regex`, `digest`): `regex` powers REGEX/REPLACE; `digest`
   powers MD5/SHA*; `parallel` enables rayon scan/join/sort/aggregate. The **wasm** crate
   (`sparq-wasm`) disables defaults, so on `wasm32-unknown-unknown` REGEX/hash builtins and
-  `QueryBudget::deadline` are absent (`max_rows` still works); UUID()/STRUUID() are native-only.
+  `QueryBudget::deadline` are absent (`max_rows` still works) unless `sparq-wasm` forwards its
+  `regex` / `digest` features. NOW()/RAND()/UUID()/STRUUID() need `wasm-volatile-builtins` on
+  wasm32 (js-sys clock, getrandom entropy); native always has them.
 - **Composition**: `with_functions` and `with_view` install thread-locally (propagated into rayon
   workers), nest in either order, and uninstall on return/unwind. The registry is cheap to clone
   (`Arc`-shared) — build once, reuse across queries/threads.

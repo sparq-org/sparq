@@ -565,6 +565,14 @@ curl -G http://127.0.0.1:3030/sparql -H 'Accept: application/ld+json' \
 > explicitly greedy-GOO build; the sparq-engine LIBRARY default remains OFF for lean library
 > consumers.
 
+<!-- value-join: comment separates the two adjacent blockquotes (markdownlint MD028). -->
+
+> **Default-on equality value join (`value-join` feature).** The server's default set also
+> lights sparq-engine's equality value join: `FILTER(?a = ?b)` across otherwise disconnected
+> pattern groups runs as a hash join instead of a cross product, under the query deadline and
+> for ASK and LIMIT too. It declines to the original plan under `--max-query-rows` /
+> `--max-query-bytes`, and the original FILTER rechecks every joined row.
+
 **2. EXPLAIN a query plan (no execution) or analyze (execute + per-operator trace).**
 `text/plain` response. Use `explain` / `explain=plan` (or `Accept: text/x-sparq-explain`)
 for the dry run, `explain=analyze` to run + trace (SELECT/ASK only):
