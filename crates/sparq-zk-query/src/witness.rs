@@ -769,11 +769,12 @@ fn render_slots(
                 for &column in &columns {
                     let cell = trace.tables[input].rows.get(r).map(|row| row[column]);
                     let term = if let Some(cell) = cell.filter(|c| {
-                        c.bound
-                            && c.kind == 3
-                            && !public_literals.contains(c)
-                            && !(crate::codegen::identity_string_reads(expr)
-                                && c.dt == string_datatype)
+                        needs_opening(
+                            *c,
+                            &public_literals,
+                            crate::codegen::identity_string_reads(expr),
+                            string_datatype,
+                        )
                     }) {
                         Some(
                             crate::witness_closed::read_literal(cell, &literals, trace).map_err(
@@ -806,6 +807,20 @@ fn render_slots(
 
 // The signed object, its padding and any later value read share the request's
 // public dimensions. Proof metadata has its own fixed ABI.
+// Equality with a public cell establishes the key. A class 0x7f key
+// carries no order, so its lexical bytes still need authentication.
+pub(crate) fn needs_opening(
+    cell: Cell,
+    parameters: &[Cell],
+    identity_strings: bool,
+    string_datatype: crate::interp::Word,
+) -> bool {
+    cell.bound
+        && cell.kind == 3
+        && (cell.key_class == 0x7f || !parameters.contains(&cell))
+        && !(identity_strings && cell.dt == string_datatype)
+}
+
 pub(crate) fn object_opening(
     term: Option<&oxrdf::Term>,
     opening: OpeningLimits,
@@ -902,12 +917,26 @@ fn term_opening_with_capacity(
         crate::credential::LANGUAGE_CAPACITY,
     )
 }
-pub(crate) fn term_opening(
+fn term_opening(
     term: Option<&oxrdf::Term>,
     capacity: usize,
     datatype: usize,
     language: usize,
 ) -> Result<serde_json::Value, Error> {
+    let fields = term_opening_fields(term, capacity, datatype, language)?;
+    Ok(serde_json::Value::Object(
+        fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+    ))
+}
+
+// Keep the canonical field order for generated Noir independent of
+// serde_json's map implementation. Witnesses use the same field values.
+pub(crate) fn term_opening_fields(
+    term: Option<&oxrdf::Term>,
+    capacity: usize,
+    datatype: usize,
+    language: usize,
+) -> Result<[(&'static str, serde_json::Value); 9], Error> {
     let (kind, text, dt, lang, key) = match term {
         None => (0, "", "", "", [0; 31]),
         Some(oxrdf::Term::NamedNode(n)) => (1, n.as_str(), "", "", [0; 31]),
@@ -929,10 +958,17 @@ pub(crate) fn term_opening(
         bytes.resize(capacity, 0);
         Ok(bytes)
     };
-    Ok(
-        serde_json::json!({"bound":term.is_some(),"kind":kind,"lexical":pad(text,capacity)?,"lexical_len":text.len(),
-        "datatype":pad(dt,datatype)?,"datatype_len":dt.len(),"language":pad(lang,language)?,"language_len":lang.len(),"key":key.as_slice()}),
-    )
+    Ok([
+        ("bound", term.is_some().into()),
+        ("datatype", pad(dt, datatype)?.into()),
+        ("datatype_len", dt.len().into()),
+        ("key", key.to_vec().into()),
+        ("kind", kind.into()),
+        ("language", pad(lang, language)?.into()),
+        ("language_len", lang.len().into()),
+        ("lexical", pad(text, capacity)?.into()),
+        ("lexical_len", text.len().into()),
+    ])
 }
 fn json_toml(value: &serde_json::Value) -> String {
     match value {

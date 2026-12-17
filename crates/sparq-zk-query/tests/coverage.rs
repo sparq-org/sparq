@@ -447,6 +447,9 @@ fn property_path_corpus_executes_with_altered_witness_controls() {
 }
 
 fn expression_family(fixture: &Value) -> Option<&'static str> {
+    if fixture["id"] == "optional-filter-correlated" {
+        return Some("merged");
+    }
     if fragments()["expr.json"]["cases"]
         .as_array()
         .unwrap()
@@ -476,6 +479,14 @@ fn expression_family(fixture: &Value) -> Option<&'static str> {
             name if name.starts_with("signed-guards-") => "private_guards",
             name if name.starts_with("signed-compare-") => "private_compare",
             name if name.starts_with("signed-widths-") => "private_widths",
+            name if name.starts_with("signed-lex-") => "private_lex",
+            name if name.starts_with("signed-truth-") => "private_truth",
+            name if name.starts_with("signed-absent-") => "private_absent",
+            name if name.starts_with("signed-choice-") => "private_choice",
+            name if name.starts_with("signed-correlated-") => "private_correlated",
+            name if name.starts_with("signed-search-") => "private_search",
+            name if name.starts_with("signed-beyond-") => "private_beyond",
+            name if name.starts_with("signed-order-") => "private_order",
             "signed-lexical" => "private_text",
             "signed-chain" | "signed-iri" | "signed-relative" => "private_iri",
             "signed-date" | "signed-date-cast" => "private_calendar",
@@ -725,6 +736,96 @@ fn expression_corpus_private_widths() {
         return;
     };
     execute_expression_family("private_widths");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_lex() {
+    let Some(gate) = support::gate("expression_corpus_private_lex", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_lex");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_truth() {
+    let Some(gate) = support::gate("expression_corpus_private_truth", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_truth");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_absent() {
+    let Some(gate) = support::gate("expression_corpus_private_absent", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_absent");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_choice() {
+    let Some(gate) = support::gate("expression_corpus_private_choice", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_choice");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_merged() {
+    let Some(gate) = support::gate("expression_corpus_merged", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("merged");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_correlated() {
+    let Some(gate) = support::gate("expression_corpus_private_correlated", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_correlated");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_search() {
+    let Some(gate) = support::gate("expression_corpus_private_search", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_search");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_beyond() {
+    let Some(gate) = support::gate("expression_corpus_private_beyond", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_beyond");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_order() {
+    let Some(gate) = support::gate("expression_corpus_private_order", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_order");
     support::complete(gate);
 }
 

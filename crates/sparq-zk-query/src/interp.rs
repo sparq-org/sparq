@@ -323,8 +323,15 @@ pub fn evaluate_dataset(
             Operator::Filter(a, e) => {
                 let mut rows = vec![];
                 for row in input(*a) {
-                    let (value, error) =
-                        eval::<false>(e, schema(*a), row, &params, &plan.parameters)?.ebv()?;
+                    let (value, error) = eval_opened::<false>(
+                        e,
+                        schema(*a),
+                        row,
+                        &params,
+                        &plan.parameters,
+                        Some(&lexical),
+                    )?
+                    .ebv()?;
                     if value && !error {
                         rows.push(row.clone());
                     }
@@ -398,7 +405,7 @@ pub fn evaluate_dataset(
                 .iter()
                 .map(|&v| plan.variable_names[v as usize].clone())
                 .collect(),
-            rows: release_rows(output, plan, &params)?,
+            rows: release_rows(output, plan, &params, &lexical)?,
         },
     };
     if plan.released_set() {
@@ -484,7 +491,12 @@ fn scan_rows(
 
 // Result blank nodes have presentation-local identities, independent of the
 // credential-local identities used by joins in private operator tables.
-fn release_rows(mut rows: Vec<Row>, plan: &Plan, params: &[Option<Cell>]) -> Result<Vec<Row>, Error> {
+fn release_rows(
+    mut rows: Vec<Row>,
+    plan: &Plan,
+    params: &[Option<Cell>],
+    terms: &crate::lexical::Terms,
+) -> Result<Vec<Row>, Error> {
     let mut labels = std::collections::BTreeMap::new();
     for row in &mut rows {
         for c in row.iter_mut() {
@@ -502,7 +514,7 @@ fn release_rows(mut rows: Vec<Row>, plan: &Plan, params: &[Option<Cell>]) -> Res
             }
         }
         if !plan.disclosure.bindings.is_empty() {
-            *row = plan.expand_row(row, params)?;
+            *row = plan.expand_row(row, params, terms)?;
         }
         for c in row {
             *c = released_cell(*c);
@@ -744,7 +756,18 @@ fn eval<const RELEASED: bool>(
     params: &[Option<Cell>],
     public: &[Parameter],
 ) -> Result<Value, Error> {
-    let operand = |e| eval::<RELEASED>(e, schema, row, params, public);
+    eval_opened::<RELEASED>(e, schema, row, params, public, None)
+}
+
+fn eval_opened<const RELEASED: bool>(
+    e: &Expr,
+    schema: &[Var],
+    row: &[Cell],
+    params: &[Option<Cell>],
+    public: &[Parameter],
+    terms: Option<&crate::lexical::Terms>,
+) -> Result<Value, Error> {
+    let operand = |e| eval_opened::<RELEASED>(e, schema, row, params, public, terms);
     let compare = compare::<RELEASED>;
     Ok(match e {
         Expr::Term(slot) => Value::Term(match slot {
@@ -789,7 +812,21 @@ fn eval<const RELEASED: bool>(
                 }
             }
         }
-        Expr::Compare(op, a, b) => compare(*op, operand(a)?, operand(b)?)?,
+        Expr::Compare(op, a, b) => {
+            let pair = (operand(a)?, operand(b)?);
+            if let (Some(terms), Value::Term(x), Value::Term(y)) = (terms, pair.0, pair.1) {
+                if *op != Compare::Equal && [x, y].iter().any(|c| c.key_class == 0x7f && !c.ieee())
+                {
+                    let source = |cell: Cell| crate::numeric::Source {
+                        term: terms.get(cell),
+                        blank: (cell.kind == 2).then_some(cell),
+                    };
+                    let result = crate::numeric::direct(*op, source(x), source(y));
+                    return Ok(Value::Boolean(result.unwrap_or(false), result.is_none()));
+                }
+            }
+            compare(*op, pair.0, pair.1)?
+        }
         Expr::Not(a) => {
             let (v, e) = operand(a)?.ebv()?;
             Value::Boolean(!v, e)

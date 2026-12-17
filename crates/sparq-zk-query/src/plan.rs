@@ -100,6 +100,27 @@ pub enum TermOp {
 }
 
 impl TermOp {
+    pub(crate) fn boolean(self) -> bool {
+        matches!(
+            self,
+            Self::Bound
+                | Self::Iri
+                | Self::Blank
+                | Self::Literal
+                | Self::Numeric
+                | Self::SameTerm
+                | Self::Matches
+                | Self::LiteralComparison
+                | Self::NumericPredicate
+                | Self::Regex
+                | Self::StrStarts
+                | Self::StrEnds
+                | Self::Contains
+                | Self::LangMatches
+                | Self::CastBoolean
+        )
+    }
+
     pub(crate) fn binary_number(self) -> bool {
         (Self::Add as u8..=Self::ReverseDiv as u8).contains(&(self as u8))
     }
@@ -615,19 +636,7 @@ impl Plan {
                     bindings,
                 }) => {
                     if bindings.iter().any(|(v, _)| *v == var) {
-                        return matches!(
-                            self.producer(input, var),
-                            Some(
-                                TermOp::LiteralComparison
-                                    | TermOp::NumericPredicate
-                                    | TermOp::Regex
-                                    | TermOp::StrStarts
-                                    | TermOp::StrEnds
-                                    | TermOp::Contains
-                                    | TermOp::LangMatches
-                                    | TermOp::CastBoolean
-                            )
-                        );
+                        return self.producer(input, var).is_some_and(TermOp::boolean);
                     }
                     *prev
                 }
@@ -666,6 +675,40 @@ impl Plan {
         self.nodes
             .iter()
             .any(|node| matches!(&node.operator, Operator::Closed(op) if op.numeric_group()))
+    }
+
+    // Ordering can need a spelling even when the public comparison
+    // parameter fits a reusable key. This does not change table widths.
+    pub(crate) fn needs_vocabulary(&self) -> bool {
+        fn ordered(e: &Expr) -> bool {
+            match e {
+                Expr::Compare(op, ..) => *op != Compare::Equal,
+                Expr::And(a, b) | Expr::Or(a, b) => ordered(a) || ordered(b),
+                Expr::Not(a) => ordered(a),
+                Expr::Call(_, args) => args.iter().any(ordered),
+                _ => false,
+            }
+        }
+        use crate::plan_closed::{ClosedOperator as C, Predicate};
+        fn comparison(p: &Predicate) -> bool {
+            match p {
+                Predicate::Expression(e) => ordered(e),
+                Predicate::And(a, b) | Predicate::Or(a, b) => comparison(a) || comparison(b),
+                Predicate::Not(a) => comparison(a),
+                _ => false,
+            }
+        }
+        let reads = |op: &C| match op {
+            C::Filter { predicate, .. } | C::BindBoolean { predicate, .. } => comparison(predicate),
+            _ => false,
+        };
+        self.lexical_reads()
+            || self.disclosure.bindings.iter().any(reads)
+            || self.nodes.iter().any(|node| match &node.operator {
+                Operator::Filter(_, expr) => ordered(expr),
+                Operator::Closed(op) => reads(op),
+                _ => false,
+            })
     }
 
     pub(crate) fn lexical_reads(&self) -> bool {

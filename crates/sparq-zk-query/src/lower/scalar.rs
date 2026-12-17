@@ -43,6 +43,26 @@ fn comparison(e: &E) -> Option<(Compare, &E, &E)> {
     }
 }
 
+// Closed predicates can read a merged or captured row with no standalone
+// FILTER read site. Materialize their parameter ordering on the same typed
+// operands as variable pairs.
+fn parameter_order(e: &E) -> bool {
+    matches!(
+        comparison(e),
+        Some((op, E::Variable(_), E::Literal(_) | E::NamedNode(_)))
+            | Some((op, E::Literal(_) | E::NamedNode(_), E::Variable(_)))
+            if op != Compare::Equal
+    )
+}
+
+pub(super) fn needs_merge(e: &E) -> bool {
+    match e {
+        E::And(a, b) | E::Or(a, b) => needs_merge(a) || needs_merge(b),
+        E::Not(a) => needs_merge(a),
+        _ => parameter_order(e) || numeric_predicate(e),
+    }
+}
+
 // Admit arithmetic trees with numeric operands. A public VALUES domain
 // still uses the existing exact/constant evaluator. A column from a scan
 // may contain any datatype, including a float or an ill-typed literal.
@@ -190,6 +210,12 @@ fn public_graph() -> Result<sparq_core::Graph, Error> {
     sparq_core::Graph::load_str("", "ntriples").map_err(|e| Error::Invalid(e.to_string()))
 }
 
+pub(super) enum AggregateEvaluation {
+    Keys,
+    Lexical,
+    Folded(NodeId),
+}
+
 type Domain = Vec<Vec<Option<ParameterId>>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -205,13 +231,13 @@ impl Builder {
         Expr::Call(op, args)
     }
 
-    // An IF may return an unbound variable unchanged. Carry a second
-    // column through the same row permutation, bound only on paths which
-    // select a missing variable. A condition error binds neither column.
+    // A missing variable or exhausted COALESCE yields Unbound. A
+    // separate marker lets SUM and AVG skip that result while treating
+    // arithmetic or IF condition errors as errors of the entire group.
     pub(super) fn missing_member(&mut self, e: &E, value: &Expr) -> Option<Expr> {
         let missing = Expr::Term(Slot::Variable(self.variable("#expression-error")));
         match (e, value) {
-            (E::Variable(_), _) => {
+            (E::Variable(_) | E::Coalesce(_), _) => {
                 let bound = self.call(TermOp::Bound, vec![value.clone()]);
                 let yes = Expr::Term(Slot::Parameter(
                     self.folded(oxrdf::Literal::from(true).into()),
@@ -240,7 +266,7 @@ impl Builder {
     }
 
     pub(super) fn computed_value(&mut self, input: &mut NodeId, e: &E) -> Result<Expr, Error> {
-        match self.private_column(e, *input) {
+        match self.private_column(e, *input)? {
             Some(expr) => Ok(expr),
             None => self.scalar(e, input, Consumer::Term),
         }
@@ -420,7 +446,7 @@ impl Builder {
         context: NodeId,
         expr: &E,
     ) -> Result<Option<(NodeId, Expr)>, Error> {
-        if !numeric_predicate(expr) {
+        if !numeric_predicate(expr) && !parameter_order(expr) {
             return Ok(None);
         }
         let mut reads = Vec::new();
@@ -462,12 +488,25 @@ impl Builder {
     // An unbound computed Boolean remains an error under NOT, AND and OR.
     pub(super) fn predicate_columns(
         &mut self,
-        mut input: NodeId,
+        input: NodeId,
         context: Option<NodeId>,
         e: &E,
     ) -> Result<(NodeId, E), Error> {
+        self.prepare_columns(input, context, e, false)
+    }
+
+    pub(super) fn prepare_columns(
+        &mut self,
+        mut input: NodeId,
+        context: Option<NodeId>,
+        e: &E,
+        merged: bool,
+    ) -> Result<(NodeId, E), Error> {
         let numeric = match context {
             Some(outer) => self.captured_predicate(input, outer, e)?,
+            None if merged && parameter_order(e) => {
+                self.value_predicate(e, input).map(|v| (input, v))
+            }
             None => self.filter_leaf(&mut input, e)?.map(|expr| (input, expr)),
         };
         if let Some((table, expr)) = numeric {
@@ -479,7 +518,7 @@ impl Builder {
             return Ok((input, E::Variable(Variable::new_unchecked(name))));
         }
         let mut child = |arg: &E| -> Result<Box<E>, Error> {
-            let (table, expr) = self.predicate_columns(input, context, arg)?;
+            let (table, expr) = self.prepare_columns(input, context, arg, merged)?;
             input = table;
             Ok(Box::new(expr))
         };
@@ -573,11 +612,13 @@ impl Builder {
         ))
     }
 
-    fn private_column(&mut self, e: &E, input: NodeId) -> Option<Expr> {
+    fn private_column(&mut self, e: &E, input: NodeId) -> Result<Option<Expr>, Error> {
         if let Some(predicate) = self.private_predicate(e, input) {
-            return Some(predicate);
+            return Ok(Some(predicate));
         }
-        let (op, variable, extra) = Self::row_call(e)?;
+        let Some((op, variable, extra)) = Self::row_call(e) else {
+            return Ok(None);
+        };
         let v = self.variable(variable.as_str());
         let mut columns = vec![v];
         let mut constants = vec![];
@@ -585,7 +626,7 @@ impl Builder {
             _ if op.pattern() => {
                 for part in extra {
                     let E::Literal(literal) = part else {
-                        return None;
+                        return Ok(None);
                     };
                     constants.push(literal.clone().into());
                 }
@@ -605,15 +646,18 @@ impl Builder {
             [E::NamedNode(iri)] if op == TermOp::StrDt => constants.push(iri.clone().into()),
             [_] | [_, _] if op == TermOp::SubStr => {
                 for part in extra {
-                    constants.push(position_literal(part)?.into());
+                    let Some(literal) = position_literal(part) else {
+                        return Ok(None);
+                    };
+                    constants.push(literal.into());
                 }
             }
             [] if !op.text_pair() && op != TermOp::SubStr => (),
-            _ => return None,
+            _ => return Ok(None),
         }
         let schema = self.schema(input);
         if columns.iter().any(|v| !schema.contains(v)) || self.domain(input, &columns).is_some() {
-            return None;
+            return Ok(None);
         }
         if op.pattern() {
             constants.push(crate::pattern::bind(op, &constants)?);
@@ -625,7 +669,14 @@ impl Builder {
         for constant in constants {
             operands.push(Expr::Term(Slot::Parameter(self.folded(constant))));
         }
-        Some(self.call(op, operands))
+        Ok(Some(self.call(op, operands)))
+    }
+
+    fn private_leaf(&mut self, e: &E, input: NodeId, scalar: bool) -> Result<Option<Expr>, Error> {
+        if let Some(value) = self.literal_comparison(e, input, scalar) {
+            return Ok(Some(value));
+        }
+        self.private_column(e, input)
     }
 
     pub(super) fn coalesce(
@@ -650,26 +701,11 @@ impl Builder {
         Ok(Expr::Term(Slot::Variable(flag)))
     }
 
-    // A selected arm or a string function can return a language
-    // literal. Its EBV needs the length, which is absent from its key.
+    // A numeric result may be smaller than the key's decimal unit,
+    // and the key need not carry a language string's length. Reopen
+    // every non-Boolean result before taking its effective Boolean value.
     fn boolean_value(&mut self, table: &mut NodeId, value: Expr) -> Result<Expr, Error> {
-        if matches!(
-            &value,
-            Expr::Call(
-                TermOp::If
-                    | TermOp::Coalesce
-                    | TermOp::StrLang
-                    | TermOp::StrDt
-                    | TermOp::StrBefore
-                    | TermOp::StrAfter
-                    | TermOp::Concat
-                    | TermOp::SubStr
-                    | TermOp::UCase
-                    | TermOp::LCase
-                    | TermOp::Replace,
-                _
-            )
-        ) {
+        if matches!(&value, Expr::Call(op, _) if !op.boolean()) {
             let value = self.materialize(table, value)?;
             Ok(self.call(TermOp::NumericPredicate, vec![value.clone(), value]))
         } else {
@@ -688,16 +724,13 @@ impl Builder {
             }
             _ => comparison(e).is_some_and(|(_, a, b)| simple(a) && simple(b)),
         };
-        let leaf = self
-            .literal_comparison(e, *input, true)
-            .or_else(|| self.private_column(e, *input))
-            .or_else(|| {
-                if direct {
-                    self.value_predicate(e, *input)
-                } else {
-                    None
-                }
-            });
+        let leaf = self.private_leaf(e, *input, true)?.or_else(|| {
+            if direct {
+                self.value_predicate(e, *input)
+            } else {
+                None
+            }
+        });
         if let Some(expr) = leaf {
             let value = if usage == Consumer::Boolean {
                 self.boolean_value(input, expr)?
@@ -755,7 +788,15 @@ impl Builder {
         let Some((op, a, b)) = comparison(e) else {
             return Ok(None);
         };
-        let other = |arg: &E| matches!(arg, E::Literal(l) if ConstantClass::of(&l.clone().into()) == ConstantClass::OtherLiteral);
+        let other = |arg: &E| {
+            use crate::{credential::SuiteEncoder, interp::EncodeTerm};
+            let E::Literal(l) = arg else { return false };
+            let term = l.clone().into();
+            ConstantClass::of(&term) == ConstantClass::OtherLiteral
+                || SuiteEncoder
+                    .encode(&term)
+                    .is_ok_and(|c| c.key_class == 0x7f)
+        };
         let unknown = op != Compare::Equal
             && ((matches!(a, E::Variable(_)) && other(b))
                 || (matches!(b, E::Variable(_)) && other(a)))
@@ -767,7 +808,7 @@ impl Builder {
                 && builder.open_operand(*table, arg)
             {
                 builder.scalar(arg, table, Consumer::Term)?
-            } else if let Some(value) = builder.private_column(arg, *table) {
+            } else if let Some(value) = builder.private_column(arg, *table)? {
                 value
             } else {
                 return Ok(None);
@@ -807,10 +848,7 @@ impl Builder {
     // Bind lexical leaves before assembling a Boolean tree. No hidden
     // projection may affect the visible columns or an EXISTS capture.
     fn filter_leaf(&mut self, table: &mut NodeId, e: &E) -> Result<Option<Expr>, Error> {
-        if let Some(value) = self
-            .literal_comparison(e, *table, false)
-            .or_else(|| self.private_column(e, *table))
-        {
+        if let Some(value) = self.private_leaf(e, *table, false)? {
             return self.boolean_value(table, value).map(Some);
         }
         if matches!(e, E::If(..) | E::Coalesce(..)) && self.open_operand(*table, e) {
@@ -934,15 +972,13 @@ impl Builder {
                 .iter()
                 .map(|k| k.and_then(|id| params[id as usize]).unwrap_or_default())
                 .collect();
-            match interp::closed::predicate_value::<false>(
-                predicate,
-                0,
-                vars,
-                &row,
-                &params,
-                &[],
-                &self.plan,
-            ) {
+            let values = interp::closed::Predicates {
+                params: &params,
+                tables: &[],
+                plan: &self.plan,
+                terms: None,
+            };
+            match values.value::<false>(predicate, 0, vars, &row) {
                 Ok((value, error)) => {
                     // Even when a key fits, overflow can change the XSD
                     // tier. Keep the parameterized path only if the engine
@@ -1040,11 +1076,18 @@ impl Builder {
         }
     }
 
-    // SUM or AVG over a literal VALUES table can promote to a
-    // floating RDF value even when each input is an integer. Specialize only
-    // this public aggregate. A scan, join, filter, graph or correlated input
-    // must never influence this choice.
-    pub(super) fn promoted_aggregate(&mut self, group: &G) -> Result<Option<NodeId>, Error> {
+    // Decide once for the whole group. A public column on a private
+    // relation proves neither membership nor multiplicity. Only a literal
+    // VALUES bag has both, and only small integer variables have a fixed
+    // spelling and a safe worst-case sum in the scaled-key evaluator.
+    pub(super) fn aggregate_evaluation(
+        &mut self,
+        group: &G,
+        public: bool,
+    ) -> Result<AggregateEvaluation, Error> {
+        use AggregateEvaluation::{Folded, Keys, Lexical};
+        use AggregateExpression::FunctionCall;
+        use AggregateFunction::{Avg, Count, Max, Min, Sum};
         let G::Group {
             inner,
             variables,
@@ -1053,57 +1096,66 @@ impl Builder {
         else {
             unreachable!()
         };
-        if !matches!(**inner, G::Values { .. })
-            || aggregates.is_empty()
-            || !aggregates.iter().any(|(_, agg)| {
-                matches!(
-                    agg,
-                    AggregateExpression::FunctionCall {
-                        name: AggregateFunction::Sum | AggregateFunction::Avg,
-                        ..
-                    }
-                )
-            })
-            || !aggregates.iter().all(|(_, agg)| match agg {
-                AggregateExpression::CountSolutions { .. } => true,
-                AggregateExpression::FunctionCall {
-                    name:
-                        AggregateFunction::Sum
-                        | AggregateFunction::Avg
-                        | AggregateFunction::Count
-                        | AggregateFunction::Min
-                        | AggregateFunction::Max,
-                    expr,
-                    ..
-                } => pure(expr),
+        let numeric = aggregates.iter().filter_map(|(_, agg)| match agg {
+            FunctionCall {
+                name: Sum | Avg | Min | Max,
+                expr,
+                ..
+            } => Some(expr),
+            _ => None,
+        });
+        if numeric.clone().next().is_none() {
+            return Ok(Keys);
+        }
+        let G::Values {
+            variables: columns,
+            bindings,
+        } = &**inner
+        else {
+            return Ok(Lexical);
+        };
+        if !public {
+            return Ok(Lexical);
+        }
+        let limit = i64::MAX as u64 / bindings.len().max(1) as u64;
+        if numeric.clone().all(|arg| {
+            let E::Variable(var) = arg else { return false };
+            let Some(col) = columns.iter().position(|v| v == var) else {
+                return false;
+            };
+            bindings.iter().all(|row| match &row[col] {
+                None => true,
+                Some(GroundTerm::Literal(l)) if l.datatype() == oxrdf::vocab::xsd::INTEGER => l
+                    .value()
+                    .parse::<i64>()
+                    .is_ok_and(|i| i.unsigned_abs() <= limit),
                 _ => false,
             })
-        {
-            return Ok(None);
+        }) {
+            return Ok(Keys);
+        }
+        if !aggregates.iter().all(|(_, agg)| match agg {
+            AggregateExpression::CountSolutions { .. } => true,
+            FunctionCall {
+                name: Sum | Avg | Count | Min | Max,
+                expr,
+                ..
+            } => pure(expr),
+            _ => false,
+        }) {
+            return Ok(Lexical);
         }
         let empty = public_graph()?;
         let mut names = variables.clone();
         names.extend(aggregates.iter().map(|(v, _)| v.clone()));
         let rows = self.public_rows(&empty, names.clone(), group.clone())?;
-        if !rows
-            .iter()
-            .flat_map(|r| &r[variables.len()..])
-            .flatten()
-            .any(|term| {
-                matches!(term,
-            oxrdf::Term::Literal(l) if l.datatype() == oxrdf::vocab::xsd::DOUBLE
-                || l.datatype() == oxrdf::vocab::xsd::FLOAT)
-            })
-        {
-            return Ok(None);
-        }
         self.plan.scalar_program = true;
         let columns = names.iter().map(|v| self.variable(v.as_str())).collect();
         let values = rows
             .into_iter()
             .map(|row| row.into_iter().map(|t| t.map(|t| self.folded(t))).collect())
             .collect();
-        self.push(Operator::Values(values), columns).map(Some)
+        self.push(Operator::Values(values), columns).map(Folded)
     }
 
     fn folded(&mut self, term: oxrdf::Term) -> ParameterId {

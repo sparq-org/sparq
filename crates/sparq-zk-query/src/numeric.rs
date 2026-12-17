@@ -38,14 +38,15 @@ fn operator(op: Op) -> ArithOp {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Operand {
+pub(crate) struct Operand<'a> {
+    pub(crate) beyond: Option<&'a str>,
     pub(crate) number: Option<Num>,
     pub(crate) identity: bool,
     pub(crate) decimal: Option<Dec>,
 }
 
-impl Operand {
-    pub(crate) fn constant(term: &Term) -> Self {
+impl<'a> Operand<'a> {
+    pub(crate) fn constant(term: &'a Term) -> Self {
         let identity = match term {
             Term::Literal(l) => l.language().is_some(),
             _ => true,
@@ -53,13 +54,17 @@ impl Operand {
         Self::read(Some(term), identity)
     }
 
-    pub(crate) fn read(term: Option<&Term>, identity: bool) -> Self {
+    pub(crate) fn read(term: Option<&'a Term>, identity: bool) -> Self {
         Self::from_literal(term.and_then(literal), identity)
     }
 
-    fn from_literal(literal: Option<&Literal>, identity: bool) -> Self {
+    fn from_literal(literal: Option<&'a Literal>, identity: bool) -> Self {
+        let number = literal.and_then(as_numeric);
         Self {
-            number: literal.and_then(as_numeric),
+            beyond: literal
+                .filter(|l| number.is_none() && plain(l))
+                .map(Literal::value),
+            number,
             identity,
             decimal: literal
                 .filter(|l| {
@@ -70,13 +75,14 @@ impl Operand {
     }
 }
 
-pub(crate) fn amount(e: &Expr, lookup: &impl Fn(&Slot) -> Operand) -> Operand {
+pub(crate) fn amount<'a>(e: &Expr, lookup: &impl Fn(&Slot) -> Operand<'a>) -> Operand<'a> {
     match e {
         Expr::Term(s) => lookup(s),
         Expr::Call(op, args) => {
             let a = amount(&args[0], lookup);
             let b = amount(&args[1], lookup);
             Operand {
+                beyond: None,
                 number: a
                     .number
                     .zip(b.number)
@@ -94,7 +100,20 @@ pub(crate) fn amount(e: &Expr, lookup: &impl Fn(&Slot) -> Operand) -> Operand {
     }
 }
 
-fn compare(op: Compare, a: Operand, b: Operand) -> Option<bool> {
+fn compare(op: Compare, a: Operand<'_>, b: Operand<'_>) -> Option<bool> {
+    // An exact literal can be valid beyond the numeric tower. A computed
+    // integer or decimal still has an exact spelling to compare against it.
+    if a.beyond.is_some() || b.beyond.is_some() {
+        let lexical = |value: Operand<'_>| match value.beyond {
+            Some(text) => Some(text.to_owned()),
+            None => value
+                .number
+                .filter(|n| n.to_dec().is_some())
+                .map(Num::lexical),
+        };
+        let order = sparq_substrate::numeric::cmp_plain_decimal(&lexical(a)?, &lexical(b)?)?;
+        return Some(relation(op, order));
+    }
     // Numeric equality with an IRI, blank node or language string is
     // false. A failed arithmetic operand instead propagates its error.
     if op == Compare::Equal
@@ -146,7 +165,7 @@ fn boolean(l: &Literal) -> Option<bool> {
     }
 }
 
-fn direct(op: Compare, x: Source<'_>, y: Source<'_>) -> Option<bool> {
+pub(crate) fn direct(op: Compare, x: Source<'_>, y: Source<'_>) -> Option<bool> {
     use sparq_core::temporal::ExactTemporal;
     let eq = op == Compare::Equal;
     if x.blank.is_some() || y.blank.is_some() {

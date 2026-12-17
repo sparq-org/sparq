@@ -507,12 +507,18 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                     &index_ids,
                     &mut steps,
                 );
-                writeln!(
-                    source,
-                    "    let predicate_{i} = {evaluator}::evaluate_indexed(t{a}, parameters, indices, {});",
-                    array(steps.iter().map(Step::source))
-                )
-                .unwrap();
+                let program = array(steps.iter().map(Step::source));
+                let opened = authenticated
+                    .then(|| parameter_reads(&steps, &read_columns, &term_ids, plan))
+                    .flatten();
+                let call = if let Some(reads) = opened {
+                    format!(
+                        "{evaluator}::evaluate_opened(t{a}, parameters, indices, {program}, reads_{i}, {reads})"
+                    )
+                } else {
+                    format!("{evaluator}::evaluate_indexed(t{a}, parameters, indices, {program})")
+                };
+                writeln!(source, "    let predicate_{i} = {call};").unwrap();
                 writeln!(source, "    ops_core::filter(t{a}, predicate_{i}, t{i});").unwrap();
             }
             Operator::Slice {
@@ -835,6 +841,40 @@ impl Step {
             self.op, self.a, self.b, self.parameter, self.comparison
         )
     }
+}
+
+// Direct ordering against an ordinary typed parameter keeps the parameter
+// public and reusable. The plan fixes the class, read column and operand
+// order. Other comparisons already consume complete lexical operands.
+fn parameter_reads(
+    steps: &[Step],
+    columns: &[usize],
+    terms: &[u32],
+    plan: &Plan,
+) -> Option<String> {
+    let read = |s: &Step| {
+        if s.op != 2 || s.comparison == 0 {
+            return None;
+        }
+        let (a, b) = (&steps[s.a], &steps[s.b]);
+        let (variable, constant, reverse) = match (a.op, b.op) {
+            (0, 1) => (a, b, false),
+            (1, 0) => (b, a, true),
+            _ => return None,
+        };
+        let k = columns.iter().position(|c| *c == variable.parameter)?;
+        // Zero denotes an instruction without a lexical read.
+        let family = class_byte(plan.parameters(), terms[constant.parameter]) + 1;
+        Some(format!("({family}, {k}, {reverse})"))
+    };
+    let reads: Vec<_> = steps.iter().map(read).collect();
+    reads.iter().any(Option::is_some).then(|| {
+        array(
+            reads
+                .into_iter()
+                .map(|r| r.unwrap_or_else(|| "(0, 0, false)".into())),
+        )
+    })
 }
 
 fn expression(

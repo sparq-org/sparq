@@ -276,11 +276,13 @@ impl Builder {
             _ if has_exists(e) => {
                 return Err(Error::Unsupported("EXISTS in a value expression".into()))
             }
-            _ if context.is_none() && super::closed_arith::has_arithmetic(e) => {
-                self.arithmetic_predicate(e, input)?
-            }
             _ if super::closed_arith::has_arithmetic(e) => {
-                Predicate::Arithmetic(self.closed_arithmetic(e)?)
+                // A remaining arithmetic value is not a captured comparison.
+                // Its missing outer variables must never be folded as UNDEF.
+                if context.is_some() && super::scalar::computed(e) {
+                    return Err(Error::Unsupported(format!("arithmetic expression {e}")));
+                }
+                self.arithmetic_predicate(e, input)?
             }
             _ if context.is_none() => Predicate::Expression(self.filter_expression(e, input)?),
             _ => Predicate::Expression(self.expression(e)?),
@@ -351,7 +353,7 @@ impl Builder {
     /// Filter compatible merges per left occurrence. Rejoining a surviving
     /// extension to its own singleton is the identity, and an empty selection
     /// produces exactly that singleton. A padded capture contributes nothing.
-    fn optional_exists(
+    fn optional_filter(
         &mut self,
         left: NodeId,
         right: NodeId,
@@ -359,6 +361,25 @@ impl Builder {
         context: Option<NodeId>,
         graph: Option<u32>,
     ) -> Result<NodeId, Error> {
+        // A condition that reads only left bindings can be checked once
+        // per left row. A right binding could fill an unbound left column,
+        // so evaluate shared reads on the actual compatible merge below.
+        let mut reads = Vec::new();
+        if expression_variables(expr, &mut reads)
+            && super::scalar::needs_merge(expr)
+            && reads.iter().all(|name| {
+                self.schema(right)
+                    .iter()
+                    .all(|&v| self.plan.variable_names[v as usize] != *name)
+            })
+        {
+            let (prepared, condition) = self.prepare_columns(left, context, expr, true)?;
+            if matches!(condition, Expression::Variable(_)) {
+                let flag = self.expression(&condition)?;
+                let joined = self.left_join(prepared, right, Some(flag), context)?;
+                return self.push(Operator::Project(joined), self.merged_schema(left, right));
+            }
+        }
         let mut slots = match &self.plan.nodes[left as usize].operator {
             Operator::Unit | Operator::Closed(C::Unit { .. }) => 1,
             Operator::Values(rows) if rows.len() <= 1 => 1,
@@ -422,17 +443,18 @@ impl Builder {
                 aggregates,
             } => {
                 let input = self.closed_in(inner, context, graph)?;
-                if graph.is_none()
+                use super::scalar::AggregateEvaluation;
+                let public = graph.is_none()
                     && matches!(
                         self.plan.nodes[input as usize].operator,
                         Operator::Values(_)
-                    )
-                {
-                    if let Some(output) = self.promoted_aggregate(pattern)? {
-                        return Ok(output);
-                    }
-                }
-                self.closed_group(input, variables, aggregates)
+                    );
+                let lexical = match self.aggregate_evaluation(pattern, public)? {
+                    AggregateEvaluation::Folded(output) => return Ok(output),
+                    AggregateEvaluation::Lexical => true,
+                    AggregateEvaluation::Keys => false,
+                };
+                self.closed_group(input, variables, aggregates, lexical)
             }
             G::LeftJoin {
                 left,
@@ -442,8 +464,12 @@ impl Builder {
                 // Both operands read the same outer solution before joining.
                 let a = self.closed_in(left, context, graph)?;
                 let b = self.closed_in(right, context, graph)?;
-                if let Some(e) = expression.as_ref().filter(|e| has_exists(e)) {
-                    return self.optional_exists(a, b, e, context, graph);
+                if let Some(e) = expression.as_ref().filter(|e| {
+                    has_exists(e)
+                        || super::scalar::needs_merge(e)
+                        || super::closed_arith::has_arithmetic(e)
+                }) {
+                    return self.optional_filter(a, b, e, context, graph);
                 }
                 // The OPTIONAL condition is evaluated for each pair of slots.
                 self.bound_public_rows(a)?;

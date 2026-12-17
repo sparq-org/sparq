@@ -240,8 +240,7 @@ fn date_functions_generated_against_engine() {
 }
 #[test]
 fn iri_public_base_resolution_against_engine() {
-    let base = NamedNode::new("http://example.org/a/b").unwrap();
-    for value in [
+    let values = [
         "../c",
         "?q",
         "#f",
@@ -252,7 +251,13 @@ fn iri_public_base_resolution_against_engine() {
         "bad space",
         "bad%XZ",
         "http://host:no",
-    ] {
+    ];
+    for (base, value) in values
+        .map(|value| ("http://example.org/a/b", value))
+        .into_iter()
+        .chain([("urn:/a/b", "..//x")])
+    {
+        let base = NamedNode::new(base).unwrap();
         let query = format!(
             "BASE <{}> SELECT (IRI({}) AS ?v) {{}}",
             base.as_str(),

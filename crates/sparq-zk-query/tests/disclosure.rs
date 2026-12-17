@@ -24,7 +24,13 @@ const B: Bounds = Bounds {
 fn release(query: &str, rdf: &str) -> (Plan, Answer) {
     let plan = lower(query, B).unwrap();
     let (data, terms) = fixture::dataset(rdf);
-    let trace = evaluate(&plan, &data, &SuiteEncoder).unwrap();
+    let trace = sparq_zk_query::interp::evaluate_with_vocabulary(
+        &plan,
+        &data,
+        &SuiteEncoder,
+        terms.clone(),
+    )
+    .unwrap();
     fixture::assert_engine(query, rdf, &trace.result);
     let answer = Answer::release(&trace.result, &plan, &terms, &SuiteEncoder).unwrap();
     let ResultValue::Select { variables, rows } = answer.encode_for_plan(&plan).unwrap() else {
@@ -44,6 +50,21 @@ fn rows(answer: &mut Answer) -> &mut Vec<Vec<Option<Term>>> {
         panic!()
     };
     rows
+}
+
+#[test]
+fn released_ordering_uses_the_proved_lexical_value() {
+    let query = "SELECT ?x (?x > 0 AS ?positive) WHERE { ?s <urn:p> ?x }";
+    let rdf =
+        r#"<urn:a> <urn:p> "0.0000000000000000001"^^<http://www.w3.org/2001/XMLSchema#decimal> ."#;
+    let (plan, mut answer) = release(query, rdf);
+    assert_eq!(plan.result_schema().variables.len(), 1);
+    assert_eq!(rows(&mut answer)[0][1], Some(Literal::from(true).into()));
+    rows(&mut answer)[0][1] = Some(Literal::from(false).into());
+    assert_eq!(
+        answer.encode_for_plan(&plan),
+        Err(Error::Invalid("released expression".into()))
+    );
 }
 
 #[test]

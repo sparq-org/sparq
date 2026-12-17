@@ -42,7 +42,7 @@ fn constant_column(plan: &Plan, id: u32, mut base: OpeningLimits) -> OpeningLimi
 // A public term from VALUES or another branch can reach a private read.
 // Pin any parameter whose shape can enlarge the smallest opening profile.
 pub(crate) fn pin_dimensions(plan: &mut Plan) {
-    if !plan.lexical_reads() {
+    if !plan.needs_vocabulary() {
         return;
     }
     let mut columns = std::collections::BTreeSet::new();
@@ -209,7 +209,7 @@ fn derived(
 // the columns read together at that particular site.
 pub(crate) fn widths(plan: &Plan) -> Result<Vec<Widths>, Error> {
     use ClosedOperator as C;
-    if !plan.lexical_reads() {
+    if !plan.needs_vocabulary() {
         return Ok(Vec::new());
     }
     let base = plan.opening_profile().limits();
@@ -357,7 +357,7 @@ impl Terms {
         encoder: &impl EncodeTerm,
     ) -> Result<Self, Error> {
         let mut out = Self::default();
-        if plan.lexical_reads() {
+        if plan.needs_vocabulary() {
             let parameters = plan.parameters().iter().filter_map(|p| match p {
                 Parameter::Term(t) => Some(t),
                 _ => None,

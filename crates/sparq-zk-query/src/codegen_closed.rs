@@ -28,11 +28,8 @@ fn fixed_operand(expr: &Expr, plan: &Plan, ids: &[u32], rows: u32) -> Result<Str
     };
     let value = crate::lexical::constant(expr, plan);
     let [l, d, g] = crate::lexical::dimensions(value).map(|n| n.max(1));
-    let raw = crate::witness::term_opening(Some(value), l, d, g)?;
-    let parts = raw
-        .as_object()
-        .unwrap()
-        .iter()
+    let parts = crate::witness::term_opening_fields(Some(value), l, d, g)?
+        .into_iter()
         .map(|(key, value)| format!("{key}: {value}"))
         .collect::<Vec<_>>()
         .join(", ");
@@ -63,6 +60,11 @@ fn known_amount(e: &Expr, plan: &Plan) -> Option<String> {
         };
         Operand::constant(term)
     });
+    // A valid literal outside i128 still participates in exact comparisons.
+    // Emit its checked lexical operand instead of folding it into an error.
+    if result.beyond.is_some() {
+        return None;
+    }
     let value = result.number.unwrap_or(Num::Int(0));
     let (mant, scale) = value.to_dec().map_or((0, 0), |d| (d.mant, d.scale));
     let (raw, digits) = result.decimal.map_or((0, 0), |d| (d.mant, d.scale));
@@ -114,7 +116,10 @@ fn numeric_tree(
     let prefix = "core::ops_number";
     Ok(match e {
         Expr::Term(Slot::Variable(v)) => format!("{prefix}::operand(number_{}[r])", column(*v)),
-        Expr::Term(Slot::Parameter(_)) => unreachable!("folded arithmetic literal"),
+        Expr::Term(Slot::Parameter(_)) => format!(
+            "{prefix}::operand({prefix}::read({})[0])",
+            fixed_operand(e, plan, ids, 1)?
+        ),
         Expr::Call(op, args) => format!(
             "{prefix}::combine({}, {}, {})",
             visit(&args[0])?,
@@ -178,6 +183,10 @@ fn numeric_tree(
 }
 
 fn steps(e: &Expr, vars: &[Var], ids: &[u32], plan: &Plan) -> String {
+    array(instructions(e, vars, ids, plan).iter().map(Step::source))
+}
+
+fn instructions(e: &Expr, vars: &[Var], ids: &[u32], plan: &Plan) -> Vec<Step> {
     let mut out = vec![];
     let indices = plan
         .parameters
@@ -186,7 +195,7 @@ fn steps(e: &Expr, vars: &[Var], ids: &[u32], plan: &Plan) -> String {
         .filter_map(|(i, p)| matches!(p, Parameter::Index(_)).then_some(i as u32))
         .collect::<Vec<_>>();
     expression(e, vars, ids, &indices, &mut out);
-    array(out.iter().map(Step::source))
+    out
 }
 // A chain of IF(same identity, constant, next) over one column can use
 // one bounded lookup. More complex trees use the same step program as FILTER.
@@ -768,7 +777,7 @@ pub(super) fn generate(
             predicate,
             context,
         } => {
-            let value = predicate_source(predicate, *input, *context, i, &mut 0, plan, ids, out);
+            let value = predicate_source(predicate, *input, *context, i, &mut 0, wiring, ids, out);
             let target = vars
                 .iter()
                 .position(|v| v == variable)
@@ -786,7 +795,8 @@ pub(super) fn generate(
             context,
         } => {
             let mut next = 0;
-            let value = predicate_source(predicate, *input, *context, i, &mut next, plan, ids, out);
+            let value =
+                predicate_source(predicate, *input, *context, i, &mut next, wiring, ids, out);
             writeln!(out, "    ops_core::filter(t{input}, {value}, t{i});").unwrap();
         }
     }
@@ -799,10 +809,11 @@ fn predicate_source(
     context: Option<NodeId>,
     node: usize,
     next: &mut usize,
-    plan: &Plan,
+    wiring: &Wiring<'_>,
     ids: &[u32],
     out: &mut String,
 ) -> String {
+    let plan = wiring.plan;
     let name = format!("closed_predicate_{node}_{}", *next);
     *next += 1;
     let expression_input = || {
@@ -873,20 +884,35 @@ fn predicate_source(
         }
         Predicate::Expression(e) => {
             let (source, vars) = expression_input();
+            let program = instructions(e, &vars, ids, plan);
+            let opened = if context.is_none() && wiring.mode != GenerationMode::Operator {
+                crate::reads_closed::sites(plan, node)
+                    .into_iter()
+                    .find(|site| site.input == input)
+                    .and_then(|site| {
+                        let reads = parameter_reads(&program, &site.columns, ids, plan)?;
+                        Some(format!(", {}, {reads}", site.name(node)))
+                    })
+            } else {
+                None
+            };
             let function = if context.is_some() {
                 "evaluate_overlaid"
+            } else if opened.is_some() {
+                "evaluate_opened"
             } else {
                 "evaluate_indexed"
             };
             writeln!(
                 out,
-                "    let {name} = core::ops_closed_expr::{function}({source}, parameters, indices, {});",
-                steps(e, &vars, ids, plan)
+                "    let {name} = core::ops_closed_expr::{function}({source}, parameters, indices, {}{});",
+                array(program.iter().map(Step::source)),
+                opened.unwrap_or_default()
             )
             .unwrap();
         }
         Predicate::Not(a) => {
-            let a = predicate_source(a, input, context, node, next, plan, ids, out);
+            let a = predicate_source(a, input, context, node, next, wiring, ids, out);
             writeln!(
                 out,
                 "    let {name} = core::ops_closed_common::combine({a}, {a}, 0);"
@@ -894,8 +920,8 @@ fn predicate_source(
             .unwrap();
         }
         Predicate::And(a, b) | Predicate::Or(a, b) => {
-            let a = predicate_source(a, input, context, node, next, plan, ids, out);
-            let b = predicate_source(b, input, context, node, next, plan, ids, out);
+            let a = predicate_source(a, input, context, node, next, wiring, ids, out);
+            let b = predicate_source(b, input, context, node, next, wiring, ids, out);
             writeln!(
                 out,
                 "    let {name} = core::ops_closed_common::combine({a}, {b}, {});",

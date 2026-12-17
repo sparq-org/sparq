@@ -217,6 +217,37 @@ fn checked_trace(query: &str, rdf: &str) -> (Plan, Vec<CredentialCells>, Trace) 
 }
 
 #[test]
+fn arithmetic_in_captured_and_merged_rows_uses_typed_operands() {
+    for (lexical, datatype) in [
+        ("9223372036854775807", "integer"),
+        ("1.5", "double"),
+        ("0.0000000000000000001", "decimal"),
+        ("bad", "integer"),
+    ] {
+        let rdf = format!(
+            r#"<urn:a> <urn:p> "{lexical}"^^<http://www.w3.org/2001/XMLSchema#{datatype}> ."#
+        );
+        for inner in [
+            "OPTIONAL { VALUES ?y { <urn:ok> } FILTER(?x + 1 > ?x) }",
+            "OPTIONAL { VALUES ?y { 1 } FILTER(?x + ?y > ?x) }",
+            "OPTIONAL { VALUES ?y { 1 } FILTER((?x + ?y) / 1 > ?x) }",
+            "FILTER EXISTS { VALUES ?y { 1 } FILTER(?x + ?y > ?x) }",
+        ] {
+            let query = format!("SELECT ?s ?y {{ ?s <urn:p> ?x {inner} }}");
+            checked_trace(&query, &rdf);
+        }
+    }
+}
+
+#[test]
+fn public_decimal_totals_keep_the_arithmetic_result_spelling() {
+    for (expr, source) in [("?x * ?x", "0.0000000001"), ("FLOOR(?x)", "2.5")] {
+        let query = format!("SELECT (SUM({expr}) AS ?s) {{ VALUES ?x {{ {source} }} }}");
+        checked_trace(&query, "");
+    }
+}
+
+#[test]
 fn exact_comparisons_on_signed_integers_can_disagree_with_promoted_values() {
     let data =
         r#"<urn:s> <urn:p> "9223372036854775807"^^<http://www.w3.org/2001/XMLSchema#integer> ."#;

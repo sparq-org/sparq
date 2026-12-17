@@ -395,7 +395,8 @@ For example, `isNumeric` can check an `xsd:unsignedLong` and return false
 on a language-tagged literal in the same column.
 
 See [expressions on signed RDF terms](references/noir-expressions.md)
-for string, calendar and numeric functions, casts, arithmetic predicates,
+for string functions and public regex limits, calendar and numeric functions,
+casts, arithmetic predicates,
 mixed `IN` lists, conditional comparisons, the `GroupAggregate::lexical`
 and `missing` fields and the version 15 capability flags.
 For supplied-cell fixtures use

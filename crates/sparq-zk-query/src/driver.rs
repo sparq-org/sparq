@@ -649,7 +649,7 @@ impl Compiler {
         } = data;
         let encoder = &SuiteEncoder;
         let mut dataset = crate::credential::assemble_dataset(cells, issuers, request.digest())?;
-        if plan.lexical_reads() {
+        if plan.needs_vocabulary() {
             dataset.vocabulary.extend_from_slice(vocabulary);
         }
         let mut trace = interp::evaluate_for_holder(plan, &dataset, encoder, |reason| {

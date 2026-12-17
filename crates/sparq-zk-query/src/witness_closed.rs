@@ -108,10 +108,12 @@ pub(crate) fn append_reads(
                         .get(r)
                         .map(|row| row[column]);
                     let term = if let Some(cell) = cell.filter(|c| {
-                        c.bound
-                            && c.kind == 3
-                            && !parameters.contains(c)
-                            && !(site.identity_strings && c.dt == string_datatype)
+                        crate::witness::needs_opening(
+                            *c,
+                            &parameters,
+                            site.identity_strings,
+                            string_datatype,
+                        )
                     }) {
                         Some(read_literal(cell, literals, trace)?)
                     } else {

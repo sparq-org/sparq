@@ -22,6 +22,15 @@ live tests/coverage.rs::expression_corpus_private_members
 live tests/coverage.rs::expression_corpus_private_guards
 live tests/coverage.rs::expression_corpus_private_compare
 live tests/coverage.rs::expression_corpus_private_widths
+live tests/coverage.rs::expression_corpus_private_lex
+live tests/coverage.rs::expression_corpus_private_truth
+live tests/coverage.rs::expression_corpus_private_absent
+live tests/coverage.rs::expression_corpus_private_choice
+live tests/coverage.rs::expression_corpus_merged
+live tests/coverage.rs::expression_corpus_private_correlated
+live tests/coverage.rs::expression_corpus_private_search
+live tests/coverage.rs::expression_corpus_private_beyond
+live tests/coverage.rs::expression_corpus_private_order
 live tests/coverage.rs::expression_corpus_private_math
 live tests/coverage.rs::expression_corpus_private_numeric
 live tests/coverage.rs::expression_corpus_private_casts

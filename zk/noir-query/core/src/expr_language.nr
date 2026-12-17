@@ -1,4 +1,5 @@
-// BCP 47 well-formedness for STRLANG. No registry membership is required.
+// STRLANG follows the engine's oxrdf parser. It checks subtag shape
+// and position but accepts repeated variants and extension singletons.
 use std::collections::bounded_vec::BoundedVec;
 fn alpha(c: u8) -> bool {
     (c >= 97) & (c <= 122)
@@ -76,39 +77,19 @@ pub fn valid<let N: u32>(text: BoundedVec<u8, N>) -> bool {
     if (cursor < count) & (((lens[i] == 2) & letters[i]) | ((lens[i] == 3) & digits[i])) {
         cursor = cursor + 1;
     }
-    let mut variants: [u64; N + 1] = [0; N + 1];
-    let mut variant_count: u32 = 0;
     for _ in 0..N {
         let i = index(cursor, count);
         if (cursor < count)
             & (((lens[i] >= 5) & (lens[i] <= 8)) | ((lens[i] == 4) & first_digit[i])) {
-            for j in 0..N + 1 {
-                if j < variant_count {
-                    result = result & (variants[j] != words[i]);
-                }
-            }
-            variants[variant_count] = words[i];
-            variant_count = variant_count + 1;
             cursor = cursor + 1;
         }
     }
-    let mut seen = [false; 36];
     let mut extension = false;
     let mut pieces: u32 = 0;
     for _ in 0..N {
         let i = index(cursor, count);
         if (cursor < count) & (lens[i] == 1) & (words[i] != 120) {
             result = result & (!extension | (pieces > 0));
-            let c = words[i] as u8;
-            let slot = if digit(c) {
-                (c - 48) as u32
-            } else if alpha(c) {
-                (c - 97) as u32 + 10
-            } else {
-                0
-            };
-            result = result & !seen[slot];
-            seen[slot] = true;
             extension = true;
             pieces = 0;
             cursor = cursor + 1;

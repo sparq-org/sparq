@@ -1,9 +1,10 @@
-//! Public regex compilation for private strings. An anchored leftmost-first
-//! automaton determines the end of a match at every UTF-8 boundary. This
-//! also supplies the non-overlapping spans used by REPLACE.
+//! Public regex compilation for private strings. REGEX scans once with
+//! an unanchored DFA. REPLACE needs leftmost-first endpoints at each
+//! character boundary and uses an anchored automaton.
 use crate::{
     lexical::constant,
     plan::{Expr, Plan, TermOp},
+    Error,
 };
 use oxrdf::{Literal, Term};
 use regex::Regex;
@@ -65,6 +66,15 @@ fn arguments<'a>(op: TermOp, args: &[&'a str]) -> Option<Arguments<'a>> {
     Some(Arguments { regex, replacement })
 }
 
+// Public limits on the reachable transition table. Also limit the
+// intermediate dense builder, including its determinization work space.
+const MAX_STATES: usize = 4096;
+const MAX_EDGES: usize = 1 << 18;
+
+fn capacity() -> Error {
+    Error::Capacity("regular expression DFA".into())
+}
+
 struct Program {
     starts: Vec<u32>,
     classes: Vec<u32>,
@@ -73,20 +83,37 @@ struct Program {
 }
 
 impl Program {
-    fn compile(regex: Option<&Regex>) -> Option<Self> {
+    fn compile(op: TermOp, regex: Option<&Regex>) -> Result<Self, Error> {
         let Some(regex) = regex else {
             // An ill-formed public pattern is an expression error in each row.
-            return Some(Self {
+            return Ok(Self {
                 starts: vec![0; 257],
                 classes: vec![0; 257],
                 edges: vec![vec![0]],
                 valid: false,
             });
         };
+        let search = op == TermOp::Regex;
+        let kind = if search {
+            StartKind::Unanchored
+        } else {
+            StartKind::Anchored
+        };
         let dfa = dense::Builder::new()
-            .configure(dense::Config::new().start_kind(StartKind::Anchored))
+            .configure(
+                dense::Config::new()
+                    .start_kind(kind)
+                    .dfa_size_limit(Some(8 * MAX_EDGES))
+                    .determinize_size_limit(Some(32 * MAX_EDGES)),
+            )
             .build(regex.as_str())
-            .ok()?;
+            .map_err(|e| {
+                if e.is_size_limit_exceeded() {
+                    capacity()
+                } else {
+                    Error::Unsupported("regular expression DFA".into())
+                }
+            })?;
         let mut states = Vec::new();
         let mut ids = std::collections::HashMap::new();
         let mut index = |id: StateID, states: &mut Vec<StateID>| {
@@ -102,9 +129,16 @@ impl Program {
         let mut representatives = vec![256u32; dfa.alphabet_len()];
         for byte in 0..=256u32 {
             let input = [byte as u8];
-            let offset = usize::from(byte < 256);
-            let input = Input::new(&input).range(offset..).anchored(Anchored::Yes);
-            starts.push(index(dfa.start_state_forward(&input).ok()?, &mut states));
+            let offset = usize::from(!search && byte < 256);
+            let input = Input::new(&input).range(offset..).anchored(if search {
+                Anchored::No
+            } else {
+                Anchored::Yes
+            });
+            let start = dfa
+                .start_state_forward(&input)
+                .map_err(|_| Error::Unsupported("regular expression start".into()))?;
+            starts.push(index(start, &mut states));
             let class = if byte == 256 {
                 representatives.len() - 1
             } else {
@@ -115,6 +149,9 @@ impl Program {
         }
         let mut edges = Vec::new();
         while edges.len() < states.len() {
+            if states.len() > MAX_STATES || states.len() > MAX_EDGES / representatives.len() {
+                return Err(capacity());
+            }
             let from = states[edges.len()];
             let mut row = Vec::new();
             for &byte in &representatives {
@@ -124,14 +161,14 @@ impl Program {
                     dfa.next_state(from, byte as u8)
                 };
                 if dfa.is_quit_state(to) {
-                    return None;
+                    return Err(Error::Unsupported("regular expression quit state".into()));
                 }
                 let id = index(to, &mut states);
-                row.push(id.checked_mul(2)? + u32::from(dfa.is_match_state(to)));
+                row.push(id * 2 + u32::from(dfa.is_match_state(to)));
             }
             edges.push(row);
         }
-        Some(Self {
+        Ok(Self {
             starts,
             classes,
             edges,
@@ -152,16 +189,18 @@ impl Program {
     }
 }
 
-pub(crate) fn bind(op: TermOp, args: &[Term]) -> Option<Term> {
+pub(crate) fn bind(op: TermOp, args: &[Term]) -> Result<Term, Error> {
     let text = args
         .iter()
         .map(|term| match term {
             Term::Literal(l) => Some(l.value()),
             _ => None,
         })
-        .collect::<Option<Vec<_>>>()?;
-    let args = arguments(op, &text)?;
-    Some(Program::compile(args.regex.as_ref())?.commitment())
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| Error::Unsupported("regular expression literal".into()))?;
+    let args = arguments(op, &text)
+        .ok_or_else(|| Error::Unsupported("regular expression arguments".into()))?;
+    Ok(Program::compile(op, args.regex.as_ref())?.commitment())
 }
 
 fn fixed<'a>(op: TermOp, extra: &[Expr], plan: &'a Plan) -> Arguments<'a> {
@@ -186,7 +225,7 @@ pub(crate) fn replacement<'a>(extra: &[Expr], plan: &'a Plan) -> &'a str {
 
 pub(crate) fn generate(op: TermOp, input: &str, extra: &[Expr], plan: &Plan) -> String {
     let args = fixed(op, extra, plan);
-    let program = Program::compile(args.regex.as_ref()).expect("lowered regex DFA");
+    let program = Program::compile(op, args.regex.as_ref()).expect("lowered regex DFA");
     assert_eq!(constant(extra.last().unwrap(), plan), &program.commitment());
     let dfa = program.source();
     if op == TermOp::Regex {
@@ -238,9 +277,18 @@ mod tests {
         ] {
             let args = arguments(TermOp::Regex, &[expr, flags]).unwrap();
             let re = args.regex.unwrap();
-            let dfa = Program::compile(Some(&re)).unwrap();
+            let dfa = Program::compile(TermOp::Replace, Some(&re)).unwrap();
+            let search = Program::compile(TermOp::Regex, Some(&re)).unwrap();
             for input in ["aaac123\nab", "ab\nx", "Κρκ", "", "a.b", "０１２3"] {
                 let bytes = input.as_bytes();
+                let mut state = search.starts[256] as usize;
+                let mut matched = false;
+                for symbol in bytes.iter().map(|&b| b as usize).chain([256]) {
+                    let edge = search.edges[state][search.classes[symbol] as usize];
+                    matched |= edge & 1 == 1;
+                    state = (edge >> 1) as usize;
+                }
+                assert_eq!(matched, re.is_match(input), "{expr} on {input:?}");
                 let mut rest = vec![None; dfa.edges.len()];
                 for pos in (0..=bytes.len()).rev() {
                     let symbol = bytes.get(pos).map_or(256, |b| *b as usize);
@@ -268,6 +316,22 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn determinization_refuses_exponential_public_patterns() {
+        let bounds = crate::capacity::Bounds {
+            credentials: 1,
+            quads_per_credential: 4,
+            rows_per_table: 2,
+        };
+        for call in [
+            r#"REGEX(?x, "[01]*1[01]{18}")"#,
+            r#"REPLACE(?x, "[01]*1[01]{18}", "r")"#,
+        ] {
+            let query = format!("SELECT ({call} AS ?y) {{ ?s <urn:p> ?x }}");
+            assert_eq!(crate::lower::lower(&query, bounds).unwrap_err(), capacity());
         }
     }
 }

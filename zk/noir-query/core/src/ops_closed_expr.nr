@@ -47,6 +47,26 @@ pub fn evaluate_overlaid<let R:u32,let V:u32,let C:u32,let VC:u32,let W:u32,let 
 fn evaluate_rows<let R:u32,let V:u32,let P:u32,let I:u32,let E:u32>(
     input:Table<R,V>,parameters:[TermCell;P],indices:[u32;I],steps:[Step;E],
 )->[Boolean;R] {
+    let (values, params) = checked(input, parameters, steps);
+    crate::ops_core_expr::evaluate_indexed(values,params,indices,steps)
+}
+
+pub fn evaluate_opened<
+    let R: u32, let V: u32, let P: u32, let I: u32, let E: u32,
+    let K: u32, let L: u32, let D: u32, let G: u32,
+>(
+    input: Table<R,V>, parameters: [TermCell;P], indices: [u32;I], steps: [Step;E],
+    raw: [[crate::suite_entry::BoundedTermOpening<L,D,G>; K]; R],
+    reads: [(u8, u32, bool); E],
+) -> [Boolean; R] {
+    crate::table::check_table(input);
+    let (values, params) = checked(input, parameters, steps);
+    crate::ops_core_expr::evaluate_opened(values, params, indices, steps, raw, reads)
+}
+
+fn checked<let R: u32, let V: u32, let P: u32, let E: u32>(
+    input: Table<R,V>, parameters: [TermCell;P], steps: [Step;E],
+) -> (Table<R,V>, [TermCell; P]) {
     let mut columns=[false;V];let mut used=[false;P];
     for step in steps {
         for v in 0..V {columns[v]=columns[v] | ((step.op==0)&(step.parameter==v));}
@@ -58,7 +78,7 @@ fn evaluate_rows<let R:u32,let V:u32,let P:u32,let I:u32,let E:u32>(
     let mut values=input;let mut params=parameters;
     for r in 0..R {for v in 0..V {if columns[v] {values.rows[r][v]=temporal(input.rows[r][v]);}}}
     for p in 0..P {crate::table::check_cell(parameters[p]);if used[p] {params[p]=temporal(parameters[p]);}}
-    crate::ops_core_expr::evaluate_indexed(values,params,indices,steps)
+    (values, params)
 }
 fn date<let N:u32>(text:[u8;N],days:i64)->TermCell {
     let biased=(days as u64)^0x8000000000000000;

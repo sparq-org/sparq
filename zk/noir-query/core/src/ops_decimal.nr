@@ -221,8 +221,23 @@ fn significant<let L: u32>(n: Digits<L>, i: u32) -> u8 {
 pub(crate) fn lexical_relation<let L: u32, let M: u32>(
     a: BoundedVec<u8, L>, b: BoundedVec<u8, M>, op: u8,
 ) -> bool {
-    let x = digits(a);
-    let y = digits(b);
+    compare_digits(digits(a), digits(b), op)
+}
+
+// A u128 needs at most 39 digits plus a sign. Shift the decimal order
+// directly so an arbitrarily deep fractional prefix never needs padding.
+pub(crate) fn lexical_amount<let L: u32>(
+    text: BoundedVec<u8, L>, n: Value, reverse: bool, op: u8,
+) -> bool {
+    let x = digits(text);
+    let mut y = digits(crate::ops_number_format::render::<40>(
+        n.negative, n.magnitude, 0, false, false,
+    ));
+    if n.magnitude != 0 { y.order = y.order - n.scale as i32; }
+    if reverse { compare_digits(y, x, op) } else { compare_digits(x, y, op) }
+}
+
+fn compare_digits<let L: u32, let M: u32>(x: Digits<L>, y: Digits<M>, op: u8) -> bool {
     let mut equal = x.order == y.order;
     let mut smaller = x.order < y.order;
     for i in 0..L + M {
@@ -252,4 +267,16 @@ fn decimal_scale_is_independent_of_comparison_key() {
     assert(!overflow & (sum.scale == 19) & (sum.magnitude == 20000000000000000001));
     let (v, _) = binary(x, large, crate::expr_arith::DIV);
     assert((v.magnitude == 0) & (v.scale == 18));
+}
+
+#[test]
+fn lexical_amount_handles_sign_scale_and_trailing_digits() {
+    let mut n = Value { negative: false, magnitude: 123, scale: 2, integer: false };
+    let more = BoundedVec::<u8, 42>::from_array("1.2300000000000000000000000000000000000001".as_bytes());
+    assert(lexical_amount(more, n, false, crate::expr_compare::GT));
+    assert(lexical_amount(more, n, true, crate::expr_compare::LT));
+    let equal = BoundedVec::<u8, 6>::from_array("-1.230".as_bytes());
+    n.negative = true;
+    assert(lexical_amount(equal, n, true, crate::expr_compare::EQ));
+    assert(lexical_amount(equal, zero(), false, crate::expr_compare::LT));
 }

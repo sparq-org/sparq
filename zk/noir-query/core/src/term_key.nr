@@ -97,6 +97,14 @@ pub(crate) fn equals<let L: u32, let N: u32>(text: BoundedVec<u8, L>, expected: 
 }
 
 pub(crate) fn decimal<let L: u32>(text: BoundedVec<u8, L>, dt: Field, integer: bool) -> (u8, Field) {
+    decimal_order(text, dt, integer).0
+}
+
+// An overflowing magnitude is beyond all ordinary comparison keys. A
+// nonzero suffix past scale 18 breaks ties in the direction of the sign.
+pub(crate) fn decimal_order<let L: u32>(
+    text: BoundedVec<u8, L>, dt: Field, integer: bool,
+) -> ((u8, Field), Field, bool) {
     let negative = at(text, 0) == 45;
     let start = if negative | (at(text, 0) == 43) { 1 } else { 0 };
     let mut valid = text.len() > start;
@@ -126,7 +134,7 @@ pub(crate) fn decimal<let L: u32>(text: BoundedVec<u8, L>, dt: Field, integer: b
                 } else { next = magnitude * 10 + d * 1000000000000000000; }
                 let in_range = field_lt(next, limit);
                 overflow = overflow | !in_range;
-                magnitude = if in_range { next } else { 0 };
+                magnitude = if in_range { next } else { limit };
             }
             dot = dot | (b == 46);
         }
@@ -147,9 +155,11 @@ pub(crate) fn decimal<let L: u32>(text: BoundedVec<u8, L>, dt: Field, integer: b
     if dt == DT_UNSIGNEDSHORT { bound = 65535; valid = valid & !neg; }
     if dt == DT_UNSIGNEDBYTE { bound = 255; valid = valid & !neg; }
     if bound != 0 { valid = valid & !overflow & !field_lt(bound * 1000000000000000000, magnitude); }
-    if !valid { class_key(CLASS_NONE, 0) }
-    else if overflow { class_key(CLASS_UNREPRESENTABLE, 0) }
-    else { class_key(CLASS_DECIMAL, if negative { limit - magnitude } else { limit + magnitude }) }
+    let rank = if negative { limit - magnitude } else { limit + magnitude };
+    let key = if !valid { class_key(CLASS_NONE, 0) }
+        else if overflow { class_key(CLASS_UNREPRESENTABLE, 0) }
+        else { class_key(CLASS_DECIMAL, rank) };
+    (key, rank, negative)
 }
 
 fn pair<let L: u32>(text: BoundedVec<u8, L>, i: u32) -> (bool, u32) {

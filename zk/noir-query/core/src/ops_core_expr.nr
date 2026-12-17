@@ -308,6 +308,10 @@ pub fn evaluate_indexed<let R:u32, let V:u32, let P:u32, let I:u32, let E:u32>(
     input:Table<R,V>, parameters:[TermCell;P], indices:[u32;I], steps:[Step;E],
 ) -> [Boolean;R] {
     let values = evaluate_rows(input, parameters, indices, steps);
+    flags(values)
+}
+
+fn flags<let R: u32>(values: [Value; R]) -> [Boolean; R] {
     let mut results = [Boolean {value: false, is_error: true}; R];
     for r in 0..R {
         let root = ebv(values[r]);
@@ -370,6 +374,31 @@ pub fn terms<let R:u32, let V:u32, let P:u32, let I:u32, let E:u32>(
 fn evaluate_rows<let R:u32, let V:u32, let P:u32, let I:u32, let E:u32>(
     input:Table<R,V>, parameters:[TermCell;P], indices:[u32;I], steps:[Step;E],
 ) -> [Value;R] {
+    let empty = crate::ops_core_profile::empty::<1>();
+    opened_rows(input, parameters, indices, steps, [[empty]; R], [(0, 0, false); E])
+}
+
+// The compiler fixes each parameter family, read column and direction.
+// Reuse the expression program's control flow, including skipped branches.
+pub fn evaluate_opened<
+    let R: u32, let V: u32, let P: u32, let I: u32, let E: u32,
+    let K: u32, let L: u32, let D: u32, let G: u32,
+>(
+    input: Table<R,V>, parameters: [TermCell;P], indices: [u32;I], steps: [Step;E],
+    raw: [[crate::suite_entry::BoundedTermOpening<L,D,G>; K]; R],
+    reads: [(u8, u32, bool); E],
+) -> [Boolean; R] {
+    flags(opened_rows(input, parameters, indices, steps, raw, reads))
+}
+
+fn opened_rows<
+    let R: u32, let V: u32, let P: u32, let I: u32, let E: u32,
+    let K: u32, let L: u32, let D: u32, let G: u32,
+>(
+    input: Table<R,V>, parameters: [TermCell;P], indices: [u32;I], steps: [Step;E],
+    raw: [[crate::suite_entry::BoundedTermOpening<L,D,G>; K]; R],
+    reads: [(u8, u32, bool); E],
+) -> [Value; R] {
     std::static_assert(E > 0, "expression root");
     check_steps::<P,I,E>(steps,indices);
     let mut results = [error(); R];
@@ -420,7 +449,20 @@ fn evaluate_rows<let R:u32, let V:u32, let P:u32, let I:u32, let E:u32>(
                     let other = if step.op == 15 { values[step.parameter] } else { error() };
                     values[s] = call(step.op, a, b, other);
                 } else if (step.op == 2) | (step.op == 6) {
-                    values[s] = boolean(compare(step.comparison, a, b, step.op == 6));
+                    let (family, column, reverse) = reads[s];
+                    let cell = if reverse { b.term } else { a.term };
+                    if (family != 0) & (cell.key_class == 0x7f) & !crate::ops_key_number::nan(cell) {
+                        let parameter = if reverse { a.term } else { b.term };
+                        let op = if !reverse | (step.comparison == 0) { step.comparison }
+                            else if step.comparison <= 2 { step.comparison + 2 }
+                            else { step.comparison - 2 };
+                        assert(column < K);
+                        values[s] = boolean(crate::ops_value::compare_parameter(
+                            cell, raw[r][column], parameter, family - 1, op,
+                        ));
+                    } else {
+                        values[s] = boolean(compare(step.comparison, a, b, step.op == 6));
+                    }
                 } else if step.op == 3 {
                     values[s] = boolean(expr_core::logical_and(ebv(a), ebv(b)));
                 } else if step.op == 4 {

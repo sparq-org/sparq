@@ -44,6 +44,9 @@ fn check_profiled_mode<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let IDE
             let cell=input.rows[r][columns[k]];
             let mut public=false;
             for p in 0..P {public=public | equal_cell(cell,parameters[p]);}
+            // Matching a parameter with an unavailable key does not
+            // supply the digits needed for its ordering comparisons.
+            public = public & (cell.key_class != 0x7f);
             let identity_only=(IDENTITY_STRINGS==1) & (cell.dt==crate::suite_constants::DT_STRING);
             if (r<input.len) & cell.bound & (cell.kind==3) & !public & !identity_only {
                 let keys = profiles[k] & crate::ops_core_suite::READ_ALL;

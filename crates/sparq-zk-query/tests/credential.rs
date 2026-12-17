@@ -257,15 +257,18 @@ fn suite_signature_opening_and_named_admission_guards_are_observable() {
             "{query}"
         );
     }
-    let plan=lower("ASK {?s <urn:p> ?x FILTER(?x >= \"2024-01-01Z\"^^<http://www.w3.org/2001/XMLSchema#date>)}",B).unwrap();
-    let zoned = authenticated::sign(
-        "<urn:a> <urn:p> \"2024-01-01Z\"^^<http://www.w3.org/2001/XMLSchema#date> .",
-        0,
-    );
-    assert_eq!(
-        evaluate(&plan, &[zoned.cells(0).unwrap()], &SuiteEncoder).unwrap_err(),
-        Error::Capacity("literal comparison range".into())
-    );
+    let query = r#"ASK {?s <urn:p> ?x FILTER(?x >= "2024-01-01Z"^^<http://www.w3.org/2001/XMLSchema#date>)}"#;
+    let rdf = r#"<urn:a> <urn:p> "2024-01-01Z"^^<http://www.w3.org/2001/XMLSchema#date> ."#;
+    let zoned = authenticated::sign(rdf, 0);
+    let trace = sparq_zk_query::interp::evaluate_with_vocabulary(
+        &lower(query, B).unwrap(),
+        &[zoned.cells(0).unwrap()],
+        &SuiteEncoder,
+        fixture_support::dataset(rdf).1,
+    )
+    .unwrap();
+    assert_eq!(trace.result, ResultValue::Ask(true));
+    fixture_support::assert_engine(query, rdf, &trace.result);
 }
 
 #[test]

@@ -45,7 +45,22 @@ The plan binds the standard library's Unicode mappings for private
 `UCASE` and `LCASE`. Both preserve the input language tag.
 For `REGEX` and `REPLACE`, supply a public pattern and optional flags.
 The plan commits to the compiled deterministic automaton. Replacement
-strings are public literals without capture substitutions.
+strings are public literals without capture substitutions. Boolean search
+runs one unanchored automaton across the input. Replacement uses anchored
+searches for match boundaries. The public compilation limits are 4096
+reachable states and 262144 class transitions, with separate memory
+limits on DFA construction. Exceeding a limit returns the capacity error
+`regular expression DFA` before any credential is read.
+
+The evaluator follows the engine's extensions for public arguments.
+`REGEX(?x, 3)` uses the lexical pattern `"3"`. With input `"33"`,
+`REPLACE(?x, "3", 4)` returns `"44"`. A malformed pattern, unsupported
+flags or a numeric input string operand produces an expression error.
+`LANGMATCHES` accepts language-tagged strings in either position and
+uses their lexical forms. A numeric range produces an error. These
+errors leave a BIND target unbound and remove the row in FILTER.
+`STRLANG` follows oxrdf's parsing of language tags, including repeated
+variants and repeated extension singletons.
 
 ## Arithmetic and numeric predicates
 

@@ -573,3 +573,15 @@ fn constant_classes_and_generation_modes_change_the_plan_hash() {
     );
     assert_eq!(p.hash(), modes[2]);
 }
+
+#[test]
+fn fixed_operand_package_is_identical_with_ordered_json() {
+    use sha2::{Digest, Sha256};
+    let plan = lower(r#"SELECT (CONCAT(?x, "é"@fr) AS ?v) { ?s <urn:p> ?x }"#, B).unwrap();
+    let package = sparq_zk_query::codegen::generate_suite_fixture(&plan).unwrap();
+    let digest = Sha256::digest(serde_json::to_vec(&package.files).unwrap());
+    assert_eq!(
+        format!("{digest:x}"),
+        "f20bca8a89a96dcc628b7adc77e7575626b12f9d954274ce5eb4bfd34b4a0ed8"
+    );
+}

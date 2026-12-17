@@ -16,6 +16,7 @@ impl Builder {
         mut input: NodeId,
         variables: &[Variable],
         aggregates: &[(Variable, AggregateExpression)],
+        lexical: bool,
     ) -> Result<NodeId, Error> {
         let keys: Vec<_> = variables
             .iter()
@@ -26,20 +27,12 @@ impl Builder {
                 "GROUP BY variable outside input schema".into(),
             ));
         }
-        // promoted_aggregate has checked the complete VALUES bag, including
-        // multiplicities. A public operand in a join or filtered table does
-        // not establish how often it contributes to SUM or AVG.
-        let fixed_bag = matches!(
-            self.plan.nodes[input as usize].operator,
-            Operator::Values(_)
-        );
         let mut output = keys.clone();
         let mut specs = vec![];
         // Reuse the same operand and missing-value marker across totals.
         // DISTINCT changes group membership only after projection.
         let mut operands = std::collections::HashMap::new();
         for (v, agg) in aggregates {
-            let mut lexical = false;
             let mut missing = None;
             let (kind, operand, distinct) = match agg {
                 AggregateExpression::CountSolutions { distinct } => (K::CountAll, None, *distinct),
@@ -62,11 +55,6 @@ impl Builder {
                         }
                         _ => return Err(Error::Unsupported(format!("aggregate {name}"))),
                     };
-                    if matches!(kind, K::Sum | K::Avg | K::Min | K::Max) {
-                        lexical = (matches!(kind, K::Sum | K::Avg) && !fixed_bag)
-                            || self.open_operand(input, expr)
-                            || matches!(expr, Expression::If(..));
-                    }
                     let key = (expr, matches!(kind, K::Sum | K::Avg));
                     let operand = if let Expression::Variable(arg) = expr {
                         self.variable(arg.as_str())
@@ -106,7 +94,7 @@ impl Builder {
                 operand,
                 expression: matches!(agg, AggregateExpression::FunctionCall { expr, .. }
                     if !matches!(expr, Expression::Variable(_))),
-                lexical,
+                lexical: lexical && matches!(kind, K::Sum | K::Avg | K::Min | K::Max),
                 missing,
                 distinct,
             });
@@ -114,17 +102,7 @@ impl Builder {
         if output.is_empty() {
             return Err(Error::Unsupported("GROUP BY without output columns".into()));
         }
-        // The comparison key alone loses tiny decimals and cannot represent
-        // the engine's promotion to IEEE after a signed integer overflow.
-        // Choose the accumulator before seeing any credential.
-        if specs.iter().any(|a| a.lexical) {
-            self.plan.scalar_program = true;
-            // A mixed group shares membership but each numeric aggregate
-            // consumes the lexical form of its own operand.
-            for a in &mut specs {
-                a.lexical = matches!(a.kind, K::Sum | K::Avg | K::Min | K::Max);
-            }
-        }
+        self.plan.scalar_program |= lexical;
         let id = self.push(
             Operator::Closed(ClosedOperator::Group {
                 input,

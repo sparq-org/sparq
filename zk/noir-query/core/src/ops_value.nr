@@ -107,3 +107,89 @@ pub fn compare<let L: u32, let M: u32>(x: Value<L>, y: Value<M>, op: u8) -> (Lan
         truth(crate::ops_text::relation(u.text, v.text, op), false)
     } else { truth(false, true) }
 }
+
+// Public numeric and calendar parameters with a compact key retain
+// their reusable circuit. The read checker authenticates every private
+// spelling. A non-keyable parameter uses the full pair comparison above.
+pub(crate) fn compare_parameter<let L: u32, let D: u32, let G: u32>(
+    cell: TermCell, raw: crate::suite_entry::BoundedTermOpening<L, D, G>,
+    parameter: TermCell, family: u8, op: u8,
+) -> (Lane<bool>, bool) {
+    assert(raw.lexical_len <= L);
+    let text = std::collections::bounded_vec::BoundedVec::from_parts_unchecked(
+        raw.lexical, raw.lexical_len,
+    );
+    if family == 1 {
+        let integer = crate::term_key::integer_datatype(cell.dt);
+        let (_, rank, negative) = crate::term_key::decimal_order(text, cell.dt, integer);
+        let target = parameter.key - crate::ops_closed_numeric::PREFIX;
+        let less = rank.lt(target) | ((rank == target) & negative);
+        // An unavailable exact key cannot equal a full key.
+        truth(relation(false, less, !less, op),
+            !(integer | (cell.dt == crate::suite_constants::DT_DECIMAL))
+            | (parameter.key_class != 1))
+    } else if (family == 2) | (family == 3) {
+        let date = family == 2;
+        let parts = crate::term_key::calendar(text, date);
+        let (second, fits) = crate::ops_calendar::instant(parts);
+        let target = crate::ops_core_expr::temporal_payload_for_class(
+            parameter.key, parameter.key_class,
+        ) as u64;
+        let time = (target ^ 0x8000000000000000) as i64;
+        // The public key is a civil day or a signed millisecond count.
+        let days = if date & (parameter.key_class == 8) { time } else { 0 };
+        assert((days >= -4000000) & (days <= 4000000));
+        let rem = time % 1000;
+        let before_epoch = rem < 0;
+        let ms = if date { 0 } else { (rem + if before_epoch { 1000 } else { 0 }) as u32 };
+        let whole = if date { days * 86400 }
+            else { time / 1000 - before_epoch as i64 };
+        let mut tail = false;
+        for i in 0..L {
+            tail = tail | (!date & (i >= parts.fraction + 3) & (i < parts.zone)
+                & (text.get_unchecked(i) != 48));
+        }
+        let (value, ambiguous) = crate::expr_compare::time_relation(
+            (second as u64) ^ 0x8000000000000000, (whole as u64) ^ 0x8000000000000000,
+            (parts.millis == ms) & !tail, parts.millis < ms,
+            parts.zoned != (parameter.key_class == 3), 50400, op,
+        );
+        let valid = if date { (cell.dt == DT_DATE) & (parameter.key_class == 8) }
+            else { (cell.dt == DT_DATETIME)
+                & ((parameter.key_class == 3) | (parameter.key_class == 4)) };
+        (value, ambiguous | !fits | !valid | (parts.class == 0))
+    } else { truth(false, true) }
+}
+
+#[test]
+fn ordered_parameters_retain_digits_beyond_the_comparison_key() {
+    let mut cell = crate::table::unbound();
+    cell.bound = true;
+    cell.kind = 3;
+    cell.key_class = 0x7f;
+    cell.dt = crate::suite_constants::DT_DECIMAL;
+    let mut raw = crate::ops_core_profile::empty::<21>();
+    raw.lexical = "0.0000000000000000001".as_bytes();
+    raw.lexical_len = 21;
+    let mut target = cell;
+    target.key_class = 1;
+    target.key = crate::ops_closed_numeric::PREFIX + crate::ops_closed_numeric::OFFSET;
+    let gt = crate::expr_compare::GT;
+    assert(crate::expr_core::filter_accept(compare_parameter(cell, raw, target, 1, gt)));
+    target.key = target.key + 1;
+    assert(crate::expr_core::filter_accept(compare_parameter(
+        cell, raw, target, 1, crate::expr_compare::LT,
+    )));
+    cell.dt = DT_DATETIME;
+    let mut earlier = crate::ops_core_profile::empty::<25>();
+    earlier.lexical = "1969-12-31T23:59:59.9991Z".as_bytes();
+    earlier.lexical_len = 25;
+    target.dt = DT_DATETIME;
+    let public_text = std::collections::bounded_vec::BoundedVec::<u8, 24>::from_array(
+        "1969-12-31T23:59:59.999Z".as_bytes(),
+    );
+    let parts = crate::term_key::calendar(public_text, false);
+    target.key_class = parts.class;
+    target.key = parts.key;
+    assert(crate::expr_core::filter_accept(compare_parameter(cell, earlier, target, 3, gt)));
+}

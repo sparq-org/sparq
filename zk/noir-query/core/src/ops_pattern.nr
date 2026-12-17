@@ -1,4 +1,4 @@
-//! Anchored automata compiled from public SPARQL patterns and flags.
+//! Automata compiled from public SPARQL patterns and flags.
 //! Each transition encodes the destination and one delayed match bit.
 use crate::ops_lexical::Opened;
 use crate::ops_text::{boolean, is_string, tagged};
@@ -45,6 +45,29 @@ fn ends<let L: u32, let S: u32, let C: u32>(
     result
 }
 
+// An unanchored DFA already tries every starting position. Only
+// consume the end marker once. Padding cannot generate a later match.
+fn search<let L: u32, let S: u32, let C: u32>(
+    text: BoundedVec<u8, L>, dfa: Dfa<S, C>,
+) -> bool {
+    let mut edges: [u32; S * C] = [0; S * C];
+    for i in 0..S {
+        for j in 0..C { edges[i * C + j] = dfa.edges[i][j]; }
+    }
+    let mut state = dfa.starts[256];
+    let mut matched = false;
+    for i in 0..L + 1 {
+        let b = if i < L { text.get_unchecked(i) as u32 } else { 0 };
+        let symbol = if i < text.len() { b } else { 256 };
+        let column = dfa.classes[symbol];
+        assert((state < S) & (column < C));
+        let edge = edges[state * C + column];
+        state = edge >> 1;
+        matched = matched | ((i <= text.len()) & ((edge & 1) == 1));
+    }
+    matched
+}
+
 pub fn test_pattern<let R: u32, let L: u32, let D: u32, let G: u32, let S: u32, let C: u32>(
     input: [Opened<L, D, G>; R], dfa: Dfa<S, C>,
 ) -> [TermCell; R] {
@@ -52,10 +75,7 @@ pub fn test_pattern<let R: u32, let L: u32, let D: u32, let G: u32, let S: u32, 
     for r in 0..R {
         let a = crate::expr_term_contract::read(input[r]);
         if dfa.valid & is_string(a.cell.datatype()) {
-            let spans = ends(a.lexical, dfa);
-            let mut matched = false;
-            for i in 0..L + 1 { matched = matched | (spans[i] > 0); }
-            result[r] = boolean(matched);
+            result[r] = boolean(search(a.lexical, dfa));
         }
     }
     result

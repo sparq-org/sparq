@@ -211,7 +211,9 @@ pub fn compare(x: Amount, y: Amount, op: u8) -> (crate::expr_core::Lane<bool>, b
 // The engine first tries Dec::parse and checked arithmetic for a
 // comparison. Keep this alongside the promoted value. If *either* side
 // loses exactness, both sides must use the ordinary numeric tower.
-pub struct Operand {
+pub struct Operand<let L: u32> {
+    beyond: bool,
+    text: BoundedVec<u8, L>,
     value: Amount,
     decimal: fixed::Value,
     available: bool,
@@ -219,33 +221,59 @@ pub struct Operand {
 
 pub fn folded(
     mut value: Amount, identity: bool, available: bool, negative: bool, magnitude: u128, scale: u32,
-) -> Operand {
+) -> Operand<1> {
     value.identity = identity;
-    Operand { value, decimal: fixed::Value { integer: false, negative, magnitude, scale }, available }
+    Operand {
+        value, decimal: fixed::Value { integer: false, negative, magnitude, scale }, available,
+        beyond: false, text: BoundedVec::new(),
+    }
 }
 
-pub fn operand<let L: u32>(input: Parsed<L>) -> Operand {
+pub fn operand<let L: u32>(input: Parsed<L>) -> Operand<L> {
     let valid = input.exact & (input.cell.key_class != crate::suite_constants::CLASS_NONE);
     let (decimal, available) = fixed::normalized(input.text, valid);
-    Operand { value: amount(input), decimal, available }
+    Operand {
+        value: amount(input), decimal, available, text: input.text, beyond: valid & !input.valid,
+    }
 }
 
-pub fn combine(x: Operand, y: Operand, operation: u8) -> Operand {
+pub fn combine<let L: u32, let M: u32>(
+    x: Operand<L>, y: Operand<M>, operation: u8,
+) -> Operand<1> {
     let value = calculate(x.value, y.value, operation);
     let (decimal, overflow) = if operation == arithmetic::DIV { (fixed::zero(), true) }
         else { fixed::binary(x.decimal, y.decimal, operation) };
-    Operand { value, decimal, available: x.available & y.available & !overflow }
+    Operand {
+        value, decimal, available: x.available & y.available & !overflow,
+        beyond: false, text: BoundedVec::new(),
+    }
 }
 
-pub fn relation(x: Operand, y: Operand, op: u8) -> (crate::expr_core::Lane<bool>, bool) {
+// Direct pairs use ops_value::compare. With at least one computed
+// operand only the direct term can have a valid beyond-tower spelling.
+fn promoted<let L: u32, let M: u32>(
+    x: Operand<L>, y: Operand<M>, op: u8,
+) -> (crate::expr_core::Lane<bool>, bool) {
+    if x.beyond & y.value.valid & y.value.exact {
+        crate::expr_core::truth(fixed::lexical_amount(x.text, y.value.number, false, op), false)
+    } else if y.beyond & x.value.valid & x.value.exact {
+        crate::expr_core::truth(fixed::lexical_amount(y.text, x.value.number, true, op), false)
+    } else { compare(x.value, y.value, op) }
+}
+
+pub fn relation<let L: u32, let M: u32>(
+    x: Operand<L>, y: Operand<M>, op: u8,
+) -> (crate::expr_core::Lane<bool>, bool) {
     let (result, overflow) = fixed::compare(x.decimal, y.decimal, op);
     if x.available & y.available & !overflow { crate::expr_core::truth(result, false) }
-    else { compare(x.value, y.value, op) }
+    else { promoted(x, y, op) }
 }
 
 // IN compares values after promotion, even when an argument was computed.
-pub fn member(x: Operand, y: Operand) -> (crate::expr_core::Lane<bool>, bool) {
-    compare(x.value, y.value, crate::expr_compare::EQ)
+pub fn member<let L: u32, let M: u32>(
+    x: Operand<L>, y: Operand<M>,
+) -> (crate::expr_core::Lane<bool>, bool) {
+    promoted(x, y, crate::expr_compare::EQ)
 }
 
 pub fn predicate(input: (crate::expr_core::Lane<bool>, bool)) -> TermCell {
@@ -526,7 +554,9 @@ fn arithmetic_relation_precedes_integer_promotion() {
             exact: true, number: promoted, ieee: floating(DOUBLE, 0), valid: true,
             intermediate: true, known_single: Option::none(), identity: false,
         };
-        Operand { value, decimal, available: true }
+        Operand {
+            value, decimal, available: true, beyond: false, text: BoundedVec::<u8, 1>::new(),
+        }
     };
     let x = integer(9223372036854775807);
     let one = integer(1);

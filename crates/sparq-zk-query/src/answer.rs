@@ -67,9 +67,14 @@ impl Answer {
         plan.check_release(variables, rows)?;
         if !plan.disclosure.bindings.is_empty() {
             let params = interp::parameter_cells(plan.parameters(), &SuiteEncoder)?;
+            let Self::Select { rows: released, .. } = self else {
+                return Err(Error::Invalid("result form".into()));
+            };
+            let vocabulary: Vec<_> = released.iter().flatten().flatten().cloned().collect();
+            let terms = crate::lexical::Terms::new(plan, &vocabulary, &SuiteEncoder)?;
             for row in rows.iter() {
                 let base = plan.base_row(row);
-                if plan.expand_row(&base, &params)? != *row {
+                if plan.expand_row(&base, &params, &terms)? != *row {
                     return Err(Error::Invalid("released expression".into()));
                 }
             }

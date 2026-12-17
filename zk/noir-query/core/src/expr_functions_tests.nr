@@ -918,6 +918,8 @@ fn date_xml_whitespace_and_language_well_formedness() {
         text("zh-cmn-Hans-CN".as_bytes()),
         text("x-private".as_bytes()),
         text("i-klingon".as_bytes()),
+        text("en-a-foo-a-bar".as_bytes()),
+        text("de-1901-1901".as_bytes()),
         text("en-a-foo-x-bar".as_bytes()),
     ] {
         let mut raw: BoundedVec<u8, 64> = BoundedVec::new();
@@ -931,8 +933,6 @@ fn date_xml_whitespace_and_language_well_formedness() {
     for tag in [
         text("abcd-USA".as_bytes()),
         text("en-a".as_bytes()),
-        text("en-a-foo-a-bar".as_bytes()),
-        text("de-1901-1901".as_bytes()),
         text("en-123456789".as_bytes()),
     ] {
         let mut raw: BoundedVec<u8, 64> = BoundedVec::new();
@@ -1009,6 +1009,16 @@ fn iri_absolute_string_preserves_lexical_form() {
     );
     assert(!e & !v.capacity);
     check_text(v.value.lexical, "urn:a/../b".as_bytes());
+}
+
+#[test]
+fn iri_relative_path_cannot_create_an_authority() {
+    let (v, e) = term_fn::iri(
+        (lane(short(KIND_LITERAL, DT_STRING, "..//x".as_bytes())), false),
+        small_text("urn:/a/b".as_bytes()),
+    );
+    assert(e);
+    assert(!v.capacity);
 }
 
 #[test]

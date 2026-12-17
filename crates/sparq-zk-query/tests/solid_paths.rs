@@ -363,10 +363,7 @@ fn canonical_renderer_executes_all_six_solid_targets() {
                 "duplicate {target} witness field {name}"
             );
         }
-        assert!(
-            names.iter().any(|name| name.starts_with("closed_reads_")),
-            "{target}"
-        );
+        assert_target_reads(target, &plan, &names);
         for line in signature.lines() {
             let (name, _) = line.trim().split_once(':').unwrap();
             assert!(
@@ -1512,11 +1509,66 @@ fn target_capacity_and_reserved_issuer_controls() {
         .contains("verifiedIssuer"));
 }
 
+// The recycled queries aggregate a private column. Even an operand
+// discarded by MIN has to open against its original input row.
+fn aggregate_read(plan: &Plan) -> (String, usize, usize) {
+    use sparq_zk_query::interp_closed_group::AggregateKind::{Min, Sum};
+    plan.nodes()
+        .iter()
+        .enumerate()
+        .find_map(|(i, n)| {
+            let Operator::Closed(ClosedOperator::Group {
+                input, aggregates, ..
+            }) = &n.operator
+            else {
+                return None;
+            };
+            let a = aggregates.iter().find(|a| matches!(a.kind, Min | Sum))?;
+            assert!(a.lexical);
+            let col = plan.nodes()[*input as usize]
+                .output
+                .variables
+                .iter()
+                .position(|v| Some(*v) == a.operand)?;
+            Some((format!("lexical_{i}_{col}"), *input as usize, col))
+        })
+        .expect("a lexical aggregate input")
+}
+
+fn assert_target_reads(target: &str, plan: &Plan, names: &std::collections::BTreeSet<&str>) {
+    if target.starts_with("recycled-") {
+        let (operand, _, _) = aggregate_read(plan);
+        assert!(
+            names.contains(operand.as_str()),
+            "{target} missing {operand}"
+        );
+    }
+    // HAVING consumes its group in a core FILTER. The other targets
+    // consume values in a closed predicate or BIND.
+    if target == "recycled-having" {
+        let filter = plan
+            .nodes()
+            .iter()
+            .position(|node| {
+                matches!(node.operator, Operator::Filter(input, _)
+                if matches!(plan.nodes()[input as usize].operator,
+                    Operator::Closed(ClosedOperator::Group { .. })))
+            })
+            .expect("HAVING filter");
+        assert!(names.contains(format!("reads_{filter}").as_str()));
+    } else {
+        assert!(
+            names.iter().any(|name| name.starts_with("closed_reads_")),
+            "{target}"
+        );
+    }
+}
+
 fn required_value_read(
     target: &str,
     p: &Plan,
     trace: &Trace,
-) -> (usize, u32, sparq_zk_query::interp::Cell) {
+) -> (String, sparq_zk_query::interp::Cell) {
     if target == "insurance-closed" {
         let d = p.variable_names().iter().position(|v| v == "d").unwrap() as u32;
         p.nodes()
@@ -1534,35 +1586,17 @@ fn required_value_read(
                 let row = trace.tables[*input as usize].rows.first()?;
                 // This real claim is rejected by the date FILTER in NOT EXISTS.
                 assert!(trace.tables[i].rows.is_empty());
-                Some((i, *input, row[col]))
+                Some((format!("closed_reads_{i}_{input}"), row[col]))
             })
             .expect("a non-output claim date read")
     } else {
-        p.nodes()
-            .iter()
-            .enumerate()
-            .find_map(|(i, n)| {
-                let Operator::Closed(ClosedOperator::Group {
-                    input, aggregates, ..
-                }) = &n.operator
-                else {
-                    return None;
-                };
-                let a = aggregates
-                    .iter()
-                    .find(|a| a.kind == sparq_zk_query::interp_closed_group::AggregateKind::Min)?;
-                let col = p.nodes()[*input as usize]
-                    .output
-                    .variables
-                    .iter()
-                    .position(|v| Some(*v) == a.operand)?;
-                let rows = &trace.tables[*input as usize].rows;
-                let smallest = rows.iter().map(|r| r[col].key).min()?;
-                let largest = rows.iter().map(|r| r[col]).max_by_key(|c| c.key)?;
-                assert!(largest.key > smallest);
-                Some((i, *input, largest))
-            })
-            .expect("a non-minimum aggregate operand read")
+        assert_eq!(target, "recycled-min");
+        let (field, input, col) = aggregate_read(p);
+        let rows = &trace.tables[input].rows;
+        let smallest = rows.iter().map(|r| r[col].key).min().unwrap();
+        let largest = rows.iter().map(|r| r[col]).max_by_key(|c| c.key).unwrap();
+        assert!(largest.key > smallest);
+        (field, largest)
     }
 }
 
@@ -1584,24 +1618,22 @@ fn required_closed_value_reads_fail_at_actual_query_sites() {
         let honest = render(&p, &data, &trace, true);
         execute(&gate, workspace.path(), &package.name, &honest, "reads_honest")
             .unwrap_or_else(|e| panic!("{target}: {e}"));
-        let (node, input, cell) = required_value_read(target, &p, &trace);
+        let (field, cell) = required_value_read(target, &p, &trace);
+        let lexical = field.starts_with("lexical_");
+        let key_marker = |bytes: &[u8]| {
+            if lexical {
+                format!("key = {bytes:?}")
+            } else {
+                format!("key={}", serde_json::to_string(bytes).unwrap())
+            }
+        };
         let key = cell.key[1..].to_vec();
-        let marker = format!(
-            "key=[{}]",
-            key.iter().map(u8::to_string).collect::<Vec<_>>().join(",")
-        );
+        let marker = key_marker(&key);
         let mut forged = key;
         let payload = if target == "insurance-closed" { 8 } else { 30 };
         forged[payload] ^= 1;
-        let changed_marker = format!(
-            "key=[{}]",
-            forged
-                .iter()
-                .map(u8::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        let prefix = format!("closed_reads_{node}_{input} = ");
+        let changed_marker = key_marker(&forged);
+        let prefix = format!("{field} = ");
         let line = honest
             .lines()
             .find(|line| line.starts_with(&prefix))
@@ -1617,10 +1649,12 @@ fn required_closed_value_reads_fail_at_actual_query_sites() {
             "forged_rejected_value_key",
         )
         .unwrap_err();
-        assert!(
-            error.contains("key disagrees with lexical form"),
-            "{target}: {error}"
-        );
+        let expected = if lexical {
+            "lexical opening differs from input cell"
+        } else {
+            "key disagrees with lexical form"
+        };
+        assert!(error.contains(expected), "{target}: {error}");
     }
     support::complete(gate);
 }
@@ -1983,7 +2017,8 @@ mod post_quantum {
     fn member_plans_change_only_their_own_hash() {
         let target = TARGETS[0];
         let default = canonical_plan(target, Size::Small);
-        // Captured from main (18700d3bb), insurance-count with bounds 2/8/2.
+        // The insurance-count shape at 2/8/2 is unchanged from 18700d3bb.
+        // Its generated source now passes checked reads for typed ordering.
         use sha2::{Digest, Sha256};
         assert_eq!(
             blake3::Hash::from(default.hash()).to_hex().as_str(),
@@ -1991,9 +2026,10 @@ mod post_quantum {
         );
         let package = codegen::generate(&default).unwrap();
         let source = &package.files[&format!("{}/src/main.nr", package.name)];
+        assert!(source.contains("ops_closed_expr::evaluate_opened("));
         assert_eq!(
             format!("{:x}", Sha256::digest(source)),
-            "98339ca57226f56d16462b98a686ed3049a1ab8193b8d3645b6b586ec79d44a2"
+            "3967930e01fc3fefe7c797859481f4d2622ec1975d623f0e55649a251560d1a8"
         );
         assert_eq!(
             default.hash(),
