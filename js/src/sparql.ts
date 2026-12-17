@@ -93,10 +93,6 @@ function parseRowBatch<T, Row>(
     if (repeated) repeated.lastIndex = i;
     const values = repeated?.exec(buf);
     if (values) {
-      for (const column of layout) {
-        size++;
-        row[column.name] = decode.term(column.type, values[size]!, column.datatype);
-      }
       i += values[0].length;
     } else for (;;) {
       const known = matching && size < layout.length ? layout[size] : undefined;
@@ -130,9 +126,22 @@ function parseRowBatch<T, Row>(
       if (buf[i] !== ',') break;
       i++;
     }
+    // Validate the final delimiter before emitting any part of a match.
     if (buf[i++] !== '}') break;
     if (i !== end && buf[i] !== ',') break;
-    rows.push(decode.row(row, size));
+    if (values) {
+      let capture = 1;
+      while (capture < values.length) {
+        const terms: Record<string, T> = capture === 1 ? row : {};
+        for (let j = 0; j < layout.length; j++) {
+          const column = layout[j]!;
+          terms[column.name] = decode.term(column.type, values[capture++]!, column.datatype);
+        }
+        rows.push(decode.row(terms, layout.length));
+      }
+    } else {
+      rows.push(decode.row(row, size));
+    }
     if (i === end) return rows;
 
     // Combine field checks only after two rows agree on the whole layout.
@@ -144,7 +153,10 @@ function parseRowBatch<T, Row>(
       // brace so a row with extra fields goes through the field parser.
       const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const fields = layout.map(col => escape(col.prefix) + value.source + escape(col.suffix));
-      repeated = new RegExp(fields.join(',') + '(?=\\})', 'y');
+      // Share a match array across adjacent rows. A short tail or any
+      // mismatch leaves the field parser at the start of the group.
+      const group = Array(4).fill(fields.join(',')).join('\\},\\{');
+      repeated = new RegExp(group + '(?=\\})', 'y');
     }
     start = i + 1;
   }

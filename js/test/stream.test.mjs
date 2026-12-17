@@ -527,3 +527,44 @@ test('a repeated compact layout matches whole rows and declines a different fiel
   const invalid = doc([first, first, row('bad'), ...rows]).replace('bad', '\x1f');
   assert.throws(() => new SparqlJsonRowsParser().push(invalid), SyntaxError);
 });
+
+test('compact results match adjacent rows together and resume at the first mismatch', (t) => {
+  const rows = Array.from({ length: 99 }, (_, i) => ({
+    s: { type: 'uri', value: 'urn:' + i },
+    o: { type: 'literal', value: i % 3 ? '字 ' + i : '', datatype: 'urn:[t]' },
+  }));
+  const doc = bindings => JSON.stringify({ head: {}, results: { bindings } });
+  const exec = t.mock.method(RegExp.prototype, 'exec');
+  const result = new SparqlJsonRowsParser().push(doc(rows));
+  exec.mock.restore();
+  assert.deepEqual(result, rows);
+  assert.ok(exec.mock.calls.filter(call => call.this.sticky).length < rows.length,
+    'use fewer matches than rows on a uniform batch');
+
+  // Change one row at different positions, including the tail of a group.
+  for (const [index, changed] of [
+    [2, { ...rows[2], extra: rows[2].s }],
+    [3, { o: rows[3].o }],
+    [4, { ...rows[4], o: { type: 'literal', value: 'a"b' } }],
+    [5, { ...rows[5], o: { ...rows[5].o, datatype: 'urn:t' } }],
+    [6, { x: rows[6].s, o: rows[6].o }],
+    [9, { ...rows[9], ['__proto__']: rows[9].s }],
+    [rows.length - 2, {}],
+  ]) {
+    const varied = rows.slice();
+    varied[index] = changed;
+    const input = doc(varied);
+    assert.deepEqual(new SparqlJsonRowsParser().push(input), JSON.parse(input).results.bindings);
+  }
+  const input = doc(rows);
+  const parser = new SparqlJsonRowsParser();
+  const split = input.indexOf(JSON.stringify(rows[7]));
+  assert.deepEqual([...parser.push(input.slice(0, split - 1)), ...parser.push(input.slice(split - 1))], rows);
+  for (const index of [3, 5, 9]) {
+    const comma = input.indexOf(JSON.stringify(rows[index + 1])) - 1;
+    const invalid = input.slice(0, comma) + 'x' + input.slice(comma + 1);
+    assert.throws(() => new SparqlJsonRowsParser().push(invalid), /unexpected .* in bindings array/);
+    const missingBrace = input.slice(0, comma - 1) + 'x' + input.slice(comma);
+    assert.throws(() => new SparqlJsonRowsParser().push(missingBrace), SyntaxError);
+  }
+});
