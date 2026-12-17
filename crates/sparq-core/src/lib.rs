@@ -9938,6 +9938,98 @@ fn next_terminator(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
+#[cfg(feature = "parallel")]
+enum TurtleUnit {
+    Directive(std::ops::Range<usize>),
+    Statement(std::ops::Range<usize>),
+}
+
+#[cfg(feature = "parallel")]
+struct TurtleBlock {
+    units: Vec<TurtleUnit>,
+    statements: usize,
+}
+
+/// Scan from a proposed statement boundary up to the end of `bytes`.
+/// Offsets stay relative to the document so a parse chunk can span blocks.
+#[cfg(feature = "parallel")]
+fn scan_turtle_block(bytes: &[u8], start: usize) -> Option<TurtleBlock> {
+    // Use line count only as a capacity hint. Cap it for whitespace-heavy
+    // input and allow the vector to grow for multiple statements per line.
+    let lines = memchr::memchr_iter(b'\n', &bytes[start..]).count();
+    let mut block = TurtleBlock {
+        units: Vec::with_capacity(lines.min(estimate_turtle_triples(bytes.len() - start))),
+        statements: 0,
+    };
+    let mut j = skip_ws_comments(bytes, start);
+    while j < bytes.len() {
+        let sparql = is_sparql_directive_start(bytes, j);
+        let end = if sparql {
+            next_sparql_directive_end(bytes, j)?
+        } else {
+            next_terminator(bytes, j)?
+        };
+        if sparql || bytes[j] == b'@' {
+            block.units.push(TurtleUnit::Directive(j..end));
+        } else {
+            block.units.push(TurtleUnit::Statement(j..end));
+            block.statements += 1;
+        }
+        j = skip_ws_comments(bytes, end);
+    }
+    Some(block)
+}
+
+#[cfg(feature = "parallel")]
+fn turtle_blocks(bytes: &[u8], target: usize) -> Option<Vec<TurtleBlock>> {
+    use rayon::prelude::*;
+
+    // A newline is only a candidate cut. Each non-final block includes
+    // its trailing LF, so a successful scan from a known boundary ends in
+    // top-level whitespace or a finished comment. By induction the next
+    // block then starts in the same state as a whole-document scan.
+    let count = target.min(bytes.len() / (256 * 1024));
+    if count > 1 {
+        let bounds = newline_chunk_bounds(bytes, count);
+        if bounds.len() > 1 {
+            let blocks: Option<Vec<_>> = bounds
+                .into_par_iter()
+                .map(|(start, end)| scan_turtle_block(&bytes[..end], start))
+                .collect();
+            if blocks.is_some() {
+                return blocks;
+            }
+        }
+    }
+    // A statement, long string or directive may cross the proposed cut.
+    // Retry the scanner with full context before giving up parallel parsing.
+    Some(vec![scan_turtle_block(bytes, 0)?])
+}
+
+#[cfg(feature = "parallel")]
+struct TurtleChunks<'a> {
+    // Each snapshot is a prefix of the same ordered directive history.
+    directives: Vec<u8>,
+    // End of the snapshot and the original, contiguous statement bytes.
+    bodies: Vec<(usize, &'a [u8])>,
+}
+
+#[cfg(feature = "parallel")]
+impl TurtleChunks<'_> {
+    fn len(&self) -> usize {
+        self.bodies.len()
+    }
+
+    /// Assemble only on the worker about to parse this chunk.
+    fn input(&self, index: usize) -> std::borrow::Cow<'_, [u8]> {
+        let (end, body) = self.bodies[index];
+        if end == 0 {
+            return std::borrow::Cow::Borrowed(body);
+        }
+        std::borrow::Cow::Owned([&self.directives[..end], body].concat())
+    }
+}
+
 /// Split Turtle `bytes` into independently-parseable chunks for parallel parsing, or `None` to
 /// fall back to serial. Each chunk is `directive-snapshot + a run of statements`, so every
 /// prefix/base in scope at that chunk's start is re-declared in the chunk.
@@ -9984,87 +10076,38 @@ fn next_terminator(bytes: &[u8], start: usize) -> Option<usize> {
 /// The parallel result therefore equals the serial parse up to anonymous blank-node ids,
 /// which differ run-to-run even between two serial parses.
 #[cfg(feature = "parallel")]
-fn turtle_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
-    let n = bytes.len();
-
-    // A parsed statement: its byte span `[start, end)` and how many `@`-directive spans precede
-    // it (so its chunk's synthetic preamble = the in-order concatenation of `dirs[..dirs_before]`).
-    struct Stmt {
-        start: usize,
-        end: usize,
-        dirs_before: usize,
-    }
-
-    // (T3) Single pass over the top level: classify each unit as a directive (recorded
-    // as an ordered byte-span) or a statement (recorded with the directive count in scope).
-    // Directives — BOTH the Turtle `@prefix`/`@base` form (`.`-terminated) AND the SPARQL-style
-    // `PREFIX`/`BASE` form (no `.`, delimited at its IRIREF by `next_sparql_directive_end`) — and
-    // statements may interleave freely. Each chunk's synthetic preamble replays every directive in
-    // scope verbatim, so a mid-body redefinition (either form) is correct.
-    let mut dirs: Vec<(usize, usize)> = Vec::new();
-    let mut stmts: Vec<Stmt> = Vec::new();
-    let mut j = skip_ws_comments(bytes, 0);
-    while j < n {
-        if is_sparql_directive_start(bytes, j) {
-            // SPARQL-style `PREFIX`/`BASE`: a directive span with no `.` terminator.
-            let end = next_sparql_directive_end(bytes, j)?;
-            dirs.push((j, end));
-            j = skip_ws_comments(bytes, end);
-            continue;
-        }
-        let is_directive = bytes[j] == b'@';
-        let end = next_terminator(bytes, j)?;
-        if is_directive {
-            dirs.push((j, end));
-        } else {
-            stmts.push(Stmt { start: j, end, dirs_before: dirs.len() });
-        }
-        j = skip_ws_comments(bytes, end);
-    }
-    if stmts.len() < 2 {
+fn turtle_chunks(bytes: &[u8], target: usize) -> Option<TurtleChunks<'_>> {
+    let blocks = turtle_blocks(bytes, target)?;
+    let statements: usize = blocks.iter().map(|b| b.statements).sum();
+    if statements < 2 {
         return None;
     }
 
-    // Build each chunk's synthetic preamble lazily: it depends only on `dirs_before`, which is
-    // monotonically non-decreasing in document order, so consecutive statements usually share it.
-    // The preamble is the verbatim, in-order bytes of `dirs[..dirs_before]`, joined by `\n` so
-    // adjacent directives never run together — an exact replay of the document's directive
-    // prelude as seen at that point (correct for redefinitions and relative `@base`).
-    let snapshot = |dirs_before: usize| -> Vec<u8> {
-        let mut pre = Vec::new();
-        for &(s, e) in &dirs[..dirs_before] {
-            pre.extend_from_slice(&bytes[s..e]);
-            pre.push(b'\n');
-        }
-        pre
-    };
-
-    // Partition the statements into ~target contiguous groups. A group must not straddle a
-    // change in `dirs_before` (a directive appearing mid-group), or the statements after the
-    // directive would parse under a stale snapshot — so split a group at any such change too.
-    let per = (stmts.len() / target.max(1)).max(1);
-    let mut chunks: Vec<Vec<u8>> = Vec::new();
-    let mut idx = 0;
-    while idx < stmts.len() {
-        let dirs_before = stmts[idx].dirs_before;
-        let group_start = stmts[idx].start;
-        let mut end_i = (idx + per).min(stmts.len());
-        // Shrink the group so every statement in it shares the same directive snapshot.
-        // (Range bounds are snapshotted at loop entry, so the in-loop `end_i` write only
-        // takes effect via the immediate `break`.)
-        for (k, stmt) in stmts.iter().enumerate().take(end_i).skip(idx + 1) {
-            if stmt.dirs_before != dirs_before {
-                end_i = k;
-                break;
+    // Keep the same grouping regardless of scan boundaries. Replay all
+    // directives in document order, including redefinitions and relative bases.
+    let per = (statements / target.max(1)).max(1);
+    let mut directives = Vec::new();
+    let mut bodies = Vec::new();
+    let mut units = blocks.into_iter().flat_map(|b| b.units).peekable();
+    while let Some(unit) = units.next() {
+        match unit {
+            TurtleUnit::Directive(span) => {
+                directives.extend_from_slice(&bytes[span]);
+                directives.push(b'\n');
+            }
+            TurtleUnit::Statement(mut span) => {
+                for _ in 1..per {
+                    let Some(TurtleUnit::Statement(next)) = units.peek() else {
+                        break;
+                    };
+                    span.end = next.end;
+                    units.next();
+                }
+                bodies.push((directives.len(), &bytes[span]));
             }
         }
-        let body_end = stmts[end_i - 1].end;
-        let mut chunk = snapshot(dirs_before);
-        chunk.extend_from_slice(&bytes[group_start..body_end]);
-        chunks.push(chunk);
-        idx = end_i;
     }
-    Some(chunks)
+    Some(TurtleChunks { directives, bodies })
 }
 
 /// Parse Turtle in parallel by statement-boundary chunking (see [`turtle_chunks`]). If the input
@@ -10105,15 +10148,13 @@ fn parse_turtle_chunked(bytes: &[u8], target: usize) -> Result<(Dict, Vec<[Id; 3
         _ => return serial(),
     };
     type Partials = Vec<(Dict, Vec<[Id; 3]>)>;
-    let partials: Result<Partials, String> = chunks
-        .par_iter()
-        .map(|chunk| {
+    let partials: Result<Partials, String> = (0..chunks.len())
+        .into_par_iter()
+        .map(|i| {
             let mut dict = Dict::new();
-            parse_turtle_chunk(chunk, &mut dict).map(|t| (dict, t))
+            parse_turtle_chunk(&chunks.input(i), &mut dict).map(|t| (dict, t))
         })
         .collect();
-    // The chunks own copies of the document with directive preambles.
-    // Neither consolidation nor the serial retry needs those copies.
     drop(chunks);
     let partials = match partials {
         Ok(p) => p,
@@ -11409,6 +11450,102 @@ mod tests {
         let iri = |s: &str| Term::NamedNode(NamedNode::new(s).unwrap());
         assert!(sub1.id_of(&iri("http://ex/a")).is_some()); // ex:a is in ex:g1
         assert!(sub1.id_of(&iri("http://ex/c")).is_none()); // ex:c is NOT in ex:g1
+    }
+
+    #[cfg(feature = "parallel")]
+    fn assert_turtle_matches_serial(bytes: &[u8], target: usize) {
+        let (dict, triples) = parse_turtle_chunked(bytes, target).unwrap();
+        let mut serial = Dict::new();
+        let reference = parse_turtle_chunk(bytes, &mut serial).unwrap();
+        assert_eq!(
+            canon_bnodes(&dict, &triples),
+            canon_bnodes(&serial, &reference)
+        );
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_turtle_scan_preserves_groups_and_scope() {
+        let header = "BASE <http://first/>\n@prefix ex: <names/> .\n";
+        let change = "@base <more/> .\nPREFIX ex: <other/>\n";
+        let rows = [
+            "_:shared ex:p <before> .",
+            r#"ex:a ex:p "literal . # \" hi" ."#,
+            "ex:b ex:q 1.5 .",
+            "ex:c ex:p _:shared .",
+            "ex:d ex:q <after> .",
+            "ex:e ex:p ex:escaped\\#name .",
+            "ex:f ex:p 'é' .",
+            "_:shared ex:q ex:z .",
+        ];
+        // Place scan boundaries in the gaps between statements. Groups can
+        // cross these boundaries but must stop at the prefix redefinition.
+        let gap = format!(" # . {}\r\n", "x".repeat(140_000));
+        let doc = format!(
+            "{header}{}{gap}{change}{}",
+            rows[..3].join(&gap),
+            rows[3..].join(&gap)
+        );
+        let bytes = doc.as_bytes();
+        for target in [2, 3, 4, 8] {
+            assert!(turtle_blocks(bytes, target).unwrap().len() > 1);
+            let chunks = turtle_chunks(bytes, target).unwrap();
+            assert_eq!(chunks.directives.len(), header.len() + change.len());
+            let mut actual = (0..chunks.len()).map(|i| chunks.input(i));
+            let per = rows.len() / target;
+            for (prefix, group) in [
+                (header.to_owned(), &rows[..3]),
+                (format!("{header}{change}"), &rows[3..]),
+            ] {
+                for part in group.chunks(per) {
+                    let expected = format!("{prefix}{}", part.join(&gap));
+                    assert_eq!(actual.next().unwrap().as_ref(), expected.as_bytes());
+                }
+            }
+            assert!(actual.next().is_none());
+            assert_turtle_matches_serial(bytes, target);
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_turtle_scan_retries_incomplete_blocks() {
+        // The first newline past the midpoint cuts through each construct.
+        let padding = " ".repeat(540_000);
+        for (before, after) in [
+            (
+                "<urn:s> <urn:p> \"\"\"not a terminator .",
+                "still in the string\"\"\" .",
+            ),
+            ("<urn:s> <urn:p> 1 ;", "<urn:q> 2 ."),
+            ("PREFIX ex:", "<urn:ex:>"),
+        ] {
+            let doc =
+                format!("{padding}{before}\n{after}\n<urn:a> <urn:p> 3 .\n<urn:b> <urn:p> 4 .");
+            let bytes = doc.as_bytes();
+            let cut = newline_chunk_bounds(bytes, 2)[0].1;
+            assert!(scan_turtle_block(&bytes[..cut], 0).is_none());
+            assert_eq!(turtle_blocks(bytes, 2).unwrap().len(), 1);
+            let chunks = turtle_chunks(bytes, 2).unwrap();
+            assert!(chunks.len() > 1);
+            if !before.starts_with("PREFIX") {
+                assert!(matches!(chunks.input(0), std::borrow::Cow::Borrowed(_)));
+            }
+            assert_turtle_matches_serial(bytes, 2);
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_turtle_scan_preserves_rejection() {
+        let gap = format!("# {}\n", "x".repeat(540_000));
+        let doc = format!(
+            "<urn:s> <urn:p> 1 .\n{gap}bad:s bad:p 2 .\nPREFIX bad: <urn:b:>\nbad:a bad:p 3 ."
+        );
+        let bytes = doc.as_bytes();
+        assert!(turtle_blocks(bytes, 2).unwrap().len() > 1);
+        let expected = parse_turtle_chunk(bytes, &mut Dict::new()).unwrap_err();
+        assert_eq!(parse_turtle_chunked(bytes, 2).err(), Some(expected));
     }
 
     #[cfg(feature = "parallel")]
