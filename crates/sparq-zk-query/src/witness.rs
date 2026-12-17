@@ -42,6 +42,11 @@ fn prover_toml_with_scan_dataset(
     presentation_salt: [u8; 32],
     scan_dataset: impl FnOnce() -> Vec<Option<[Cell; 3]>>,
 ) -> Result<String, Error> {
+    for (&id, term) in &trace.computed {
+        if encoder.encode(term)?.enc != id {
+            return Err(Error::Invalid("derived term identity".into()));
+        }
+    }
     if trace.tables.len() != plan.nodes().len() {
         return Err(Error::Invalid("trace node count".into()));
     }
@@ -177,6 +182,24 @@ fn prover_toml_with_scan_dataset(
     let metadata = plan.read_metadata();
     for (i, (t, node)) in trace.tables.iter().zip(plan.nodes()).enumerate() {
         writeln!(out, "t{i} = {}", table(&t.rows, &node.output)?).unwrap();
+        if let Some(site) = plan.text_filter(&node.operator) {
+            let Parameter::Term(term) = &plan.parameters()[site.parameter as usize] else {
+                unreachable!("string filter constant")
+            };
+            let read = |cell| lexical_read(cell, widths[i], metadata, &trace.computed);
+            let reference = read(encoder.encode(term)?);
+            let n = plan.nodes()[site.input as usize].output.capacity as usize;
+            let members = &trace.tables[site.input as usize].rows;
+            let values = array((0..n).map(|r| {
+                read(
+                    members
+                        .get(r)
+                        .map(|row| row[site.column])
+                        .unwrap_or_default(),
+                )
+            }));
+            writeln!(out, "reference_{i} = {reference}\ntexts_{i} = {values}").unwrap();
+        }
         if let Operator::Concat { input, column, .. } = &node.operator {
             let params = crate::interp::parameter_cells(plan.parameters(), encoder)?;
             let (members, mut order) = crate::interp::concat_members(
@@ -550,30 +573,18 @@ fn prover_toml_authenticated_mode(
     let input_commitment = crate::credential::dataset_commitment(credentials, presentation_salt)?;
     let capacities = plan.credential_quad_capacities();
     let opening = plan.opening_profile().limits();
-    let object_opening = |term: Option<&oxrdf::Term>| {
-        term_opening(
-            term,
-            opening.object as usize,
-            opening.datatype as usize,
-            opening.language as usize,
-        )
-    };
     let mut raw = vec![];
     let mut proofs = vec![];
     for (c, &capacity) in capacities.iter().enumerate() {
-        let mut quads = vec![];
-        if let Some(credential) = credentials.get(c) {
+        let credential = credentials.get(c);
+        let quads = credential
+            .map(crate::credential::Credential::quads)
+            .transpose()?
+            .unwrap_or_default();
+        raw.push(quad_openings(quads, capacity, opening)?);
+        if let Some(credential) = credential {
             if !canonical_envelope && credential.issuer_root()? != issuer_root {
                 return Err(Error::Invalid("issuer membership root".into()));
-            }
-            for q in credential.quads()? {
-                let mut object = object_opening(Some(&q.object))?;
-                object.as_object_mut().unwrap().remove("bound");
-                quads.push(serde_json::json!({
-                    "subject":resource_digest(Some(&oxrdf::Term::from(q.subject)))?,
-                    "predicate":resource_digest(Some(&oxrdf::Term::NamedNode(q.predicate)))?,
-                    "object":object,
-                }));
             }
             let config: [u8; 32] =
                 Sha256::digest(credential.credential.proof_config.as_bytes()).into();
@@ -620,14 +631,6 @@ fn prover_toml_authenticated_mode(
                 "method":resource_opening(None, crate::credential::METHOD_CAPACITY)?,"salt":"0","salts":vec!["0";capacity as usize],"config":["0","0"],
                 "pk":{"x":"0","y":"0"},"r":{"x":"0","y":"0"},"s":"0","e":"0","e_k":"0","issuer_index":0,"issuer_siblings":vec!["0";4]}));
         }
-        let mut object = object_opening(None)?;
-        object.as_object_mut().unwrap().remove("bound");
-        let resource = resource_digest(None)?;
-        quads.resize(
-            capacity as usize,
-            serde_json::json!({"subject":resource,"predicate":resource,"object":object}),
-        );
-        raw.push(serde_json::Value::Array(quads));
     }
     let mut literals = Vec::new();
     for credential in credentials {
@@ -684,7 +687,7 @@ fn render_slots(
         literals,
     } = slots;
     let issuer_root = envelope.issuer_root;
-    let opening = plan.opening_profile().limits();
+    let widths = plan.read_capacities()?;
     let statement = crate::statement::Statement {
         request_digest,
         input_commitment,
@@ -812,6 +815,9 @@ fn render_slots(
         .encode(&oxrdf::Literal::new_simple_literal("").into())?
         .dt;
     for (i, node) in plan.nodes().iter().enumerate() {
+        if plan.text_filter(&node.operator).is_some() {
+            continue;
+        }
         if let Operator::Filter(input, expr) = &node.operator {
             let input = *input as usize;
             let columns = crate::codegen::read_columns(expr, &plan.nodes()[input].output.variables);
@@ -830,17 +836,16 @@ fn render_slots(
                             && !(crate::codegen::identity_string_reads(expr)
                                 && c.dt == string_datatype)
                     }) {
-                        Some(match literals.iter().find(|(c, _)| *c == cell) {
-                            Some((_, term)) => term.clone(),
-                            None => crate::witness_closed::computed(cell).map_err(|e| match e {
+                        Some(crate::witness_closed::recover(cell, &literals, trace).map_err(|e| {
+                            match e {
                                 Error::Capacity(_) => e,
                                 _ => Error::Invalid("expression read opening".into()),
-                            })?,
-                        })
+                            }
+                        })?)
                     } else {
                         None
                     };
-                    row.push(value_read_opening(term.as_ref(), opening.object as usize)?);
+                    row.push(value_read_opening(term.as_ref(), widths[i])?);
                 }
                 reads.push(serde_json::Value::Array(row));
             }
@@ -852,6 +857,7 @@ fn render_slots(
             .unwrap();
         }
     }
+    crate::witness_closed::append_reads(plan, &literals, trace, &mut out)?;
     Ok(out)
 }
 
@@ -941,6 +947,38 @@ fn lexical_read(
         "datatype": pad(dt, datatype), "datatype_len": dt.len(),
         "language": pad(lang, language), "language_len": lang.len(),
     }))
+}
+
+// Both issuer families use the same object ABI for every active and
+// padded slot. Only their signature and metadata evidence differ.
+fn quad_openings(
+    quads: Vec<oxrdf::Quad>,
+    capacity: u32,
+    limits: crate::capacity::OpeningLimits,
+) -> Result<serde_json::Value, Error> {
+    let mut rows = Vec::with_capacity(capacity as usize);
+    let mut quads = quads.into_iter();
+    for _ in 0..capacity {
+        let quad = quads.next();
+        let mut object = term_opening(
+            quad.as_ref().map(|q| &q.object),
+            limits.object as usize,
+            limits.datatype as usize,
+            limits.language as usize,
+        )?;
+        object.as_object_mut().unwrap().remove("bound");
+        let subject = quad.as_ref().map(|q| oxrdf::Term::from(q.subject.clone()));
+        let predicate = quad.map(|q| oxrdf::Term::NamedNode(q.predicate));
+        rows.push(serde_json::json!({
+            "subject": resource_digest(subject.as_ref())?,
+            "predicate": resource_digest(predicate.as_ref())?,
+            "object": object,
+        }));
+    }
+    if quads.next().is_some() {
+        return Err(Error::Capacity("credential quad count".into()));
+    }
+    Ok(serde_json::Value::Array(rows))
 }
 
 fn term_opening_with_capacity(
@@ -1087,9 +1125,7 @@ pub(crate) fn render_ecdsa(
             "membership":{"index":opening.map_or(0,|o|o.index).to_string(),"siblings":siblings}
         }));
     }
-    let mut out = String::new();
-    crate::witness_closed::append_reads(plan, &literals, trace, &mut out)?;
-    out.push_str(&render_slots(
+    render_slots(
         plan,
         trace,
         digest,
@@ -1104,8 +1140,7 @@ pub(crate) fn render_ecdsa(
             proofs,
             literals,
         },
-    )?);
-    Ok(out)
+    )
 }
 
 #[cfg(test)]

@@ -25,13 +25,22 @@ pub enum Predicate {
     Or(Box<Predicate>, Box<Predicate>),
 }
 
-/// Aggregates read a variable column; expression operands belong to lane D.
+/// An aggregate reads a variable or a checked expression result column.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupAggregate {
     pub variable: Var,
     pub kind: crate::interp_closed_group::AggregateKind,
     pub operand: Option<Var>,
     pub distinct: bool,
+    /// An absent computed value signals expression failure. Absent
+    /// variable bindings are skipped without an error.
+    pub evaluated: bool,
+}
+
+impl GroupAggregate {
+    pub(crate) fn needs_error_mask(aggregates: &[Self]) -> bool {
+        aggregates.iter().any(|a| a.evaluated)
+    }
 }
 
 /// Set-valued property path repetition.
@@ -54,6 +63,9 @@ pub enum ClosedOperator {
     PathReach {
         edges: NodeId,
         seed: Option<ParameterId>,
+        /// A sequence prefix table and its midpoint column. Restricts
+        /// variable origins without treating them as fixed RDF terms.
+        origins: Option<(NodeId, u32)>,
         quantifier: PathQuantifier,
         /// Named graph seed table and graph slot, including the reserved issuer slot.
         /// The default graph uses `None`.
@@ -156,8 +168,14 @@ impl ClosedOperator {
         match self {
             Self::GraphScan { context, .. } => context.iter().copied().collect(),
             Self::CredentialProfile { .. } | Self::DatasetScan { .. } => vec![],
-            Self::PathReach { edges, scope, .. } => {
+            Self::PathReach {
+                edges,
+                origins,
+                scope,
+                ..
+            } => {
                 let mut ids = vec![*edges];
+                ids.extend(origins.map(|(input, _)| input));
                 ids.extend(scope.map(|(context, _)| context));
                 ids
             }
@@ -223,10 +241,17 @@ impl ClosedOperator {
             Self::PathReach {
                 edges,
                 seed,
+                origins,
                 quantifier,
                 scope,
             } => {
-                w.byte(17);
+                if let Some((input, column)) = origins {
+                    w.byte(20);
+                    w.id(*input);
+                    w.id(*column);
+                } else {
+                    w.byte(17);
+                }
                 w.id(*edges);
                 w.optional(*seed);
                 w.byte(match quantifier {
@@ -297,7 +322,8 @@ impl ClosedOperator {
                 keys,
                 aggregates,
             } => {
-                w.byte(11);
+                let evaluated = GroupAggregate::needs_error_mask(aggregates);
+                w.byte(if evaluated { 21 } else { 11 });
                 w.id(*input);
                 w.id(keys.len() as u32);
                 for key in keys {
@@ -309,6 +335,9 @@ impl ClosedOperator {
                     w.byte(a.kind as u8);
                     w.optional(a.operand);
                     w.byte(u8::from(a.distinct));
+                    if evaluated {
+                        w.byte(u8::from(a.evaluated));
+                    }
                 }
             }
             Self::LeftJoin {
@@ -687,6 +716,9 @@ pub fn with_row_bounds(
     }
     // Reserve complete private inputs before checking capture cardinalities.
     plan.bounds = bounds;
+    for (&index, (_, original)) in &mut plan.member_domains {
+        *original = plan.nodes[index].output.capacity;
+    }
     plan.size_member_scans()?;
     if captures
         .iter()

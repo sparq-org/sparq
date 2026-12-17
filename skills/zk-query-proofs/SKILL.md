@@ -81,8 +81,10 @@ ties use exact values, including the rounded value of an IEEE literal.
 ORDER BY retains all fractional digits of dateTime and dateTimeStamp keys.
 It compares dates as a separate family at midnight. Equal instants place an
 absent timezone before an explicit zone in ascending order.
-A GROUP_CONCAT string can feed another GROUP_CONCAT or a private ORDER BY.
+A GROUP_CONCAT string can feed another GROUP_CONCAT, a private ORDER BY
+or a relational FILTER or HAVING against a simple string constant.
 These consumers use the complete string even when it exceeds a single input slot.
+For example, `HAVING (GROUP_CONCAT(?v) < "z")` compares all the UTF-8 bytes.
 Use `evidence.check_slots(&plan, &credentials)?` to check the envelope counts before proving.
 Present credentials in holder order. Use a default graph with one VerifiableCredential
 root, one issuer IRI on that root and at least one `cred:credentialSubject` on it.
@@ -137,9 +139,22 @@ sorts private members by the operand’s UTF-8 bytes. Direct inline VALUES
 keep their public source order. Use
 `trace.release(&plan, &vocabulary, &SuiteEncoder)?` to resolve GROUP_CONCAT
 literals. An absent grouping variable gives one unbound key on nonempty input.
-COUNT and GROUP_CONCAT skip absent arguments.
+A blank GROUP_CONCAT member leaves that group’s result unbound.
+COUNT(DISTINCT *) compares solution variables, excluding query blank labels.
+COUNT, SUM, AVG, MIN, MAX and GROUP_CONCAT skip absent variable arguments.
+For a supported BIND expression such as `COUNT(?v + 1 > 2)`, the compiler
+sets `GroupAggregate::evaluated`. A missing computed operand signals an
+expression error. COUNT and the extrema skip that row.
+An empty numeric input gives zero for SUM and AVG. Expression errors and
+bound nonnumeric inputs leave SUM and AVG unbound. Exact aggregate operands
+use a scaled magnitude below 2^128. A larger member leaves only the affected
+SUM or AVG unbound. AVG rounds half up at 18 decimal places. The compiler rejects
+credential graph names as ORDER BY or GROUP_CONCAT operands, including
+aliases. Other columns of GRAPH matches can feed either operation.
 The public `OpeningProfile::Wide` allows 256-byte object spellings and IRIs
-(including datatype IRIs) with up to 128 language-tag bytes. Request bounds can select up to four
+(including datatype IRIs) with up to 128 language-tag bytes. The same
+profile applies to active and padded openings for all issuer suites.
+Request bounds can select up to four
 credentials, 256 quads per credential and 64 result rows. A direct scan
 feeding a private sort, DISTINCT or an aggregate reserves enough slots
 for all requested quads. This includes a single implicit group and a
@@ -158,10 +173,25 @@ A UNION adds its input bounds, including public VALUES.
 HAVING checks the full group table before filtering. An ordered subquery
 inside ASK retains the window even when the Boolean answer has one slot.
 Private slices over a fixed-start path reserve both endpoints per quad.
+Use `Plan::with_credential_quad_bounds` for smaller public limits per slot.
+Request planning, generation and evaluation reject oversized closures with
+`Error::Capacity("path closure relation")` before inspecting graph contents.
+See the [path contract](references/query-method-contracts.md#noir-query-compiler)
+for the public admission rule.
 With two variable endpoints, a private window or aggregate reserves
 space for all reachable pairs. Each positive walk starts and ends on
 a matched step. A nullable path also includes the identity pair for
-every subject and object in the graph.
+every subject and object in the graph. A fixed endpoint can supply its
+own identity even if absent. A variable midpoint in `:p*/:q*` must
+occur in the graph to start a zero-length suffix. The default-graph
+plan can restrict the suffix to the private prefix's midpoints and
+retains one result per matching route. The plan encoding binds both the
+prefix table and the column used by `PathReach.origins`. Extended shapes
+use version 17 with explicit fields for ordering, concatenation, path origins
+and complete private member tables, plus expression operands of groups.
+`plan.recognizes_shape(mode, bytes)`
+also recognizes matching stored headers from earlier compilers. Always
+derive the active program and verification key from the current plan.
 When a CONSTRUCT template omits WHERE bindings, the planner keeps
 matching rows through any ordered window and then removes duplicate
 template bindings. Templates with fresh blank nodes keep each occurrence.

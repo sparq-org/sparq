@@ -108,6 +108,7 @@ pub(crate) fn shaped_plan(
     if let Some(quad_bounds) = quad_bounds {
         plan = plan.with_credential_quad_bounds(quad_bounds)?;
     }
+    plan.check_path_capacity()?;
     Ok(plan)
 }
 

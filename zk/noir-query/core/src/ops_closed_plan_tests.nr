@@ -169,3 +169,17 @@ fn order_profile_dataset() {
     let data = crate::ops_core::open_dataset::<4,256,1024>(credentials, [256; 4], 4, [4, 256, 64]);
     assert(data.active[1023] & (data.rows[1023][0].enc == 1024));
 }
+
+fn evaluated_sums(first: TermCell) {
+    let rows: Table<2, 2> = append(empty(), [unbound(), unbound()], true);
+    let out: Table<1, 2> = append(empty(), [first, int(0)], true);
+    let args = [Aggregate { kind: 2, column: 0, distinct: false },
+                Aggregate { kind: 2, column: 1, distinct: false }];
+    crate::ops_closed_group_plan::group_evaluated(rows, out, [], args, [true, false]);
+}
+
+#[test]
+fn group_bridge_skips_missing_variables_only() { evaluated_sums(unbound()); }
+
+#[test(should_fail_with = "operator rows")]
+fn group_bridge_rejects_zero_for_a_failed_expression() { evaluated_sums(int(0)); }

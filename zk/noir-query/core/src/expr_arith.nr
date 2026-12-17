@@ -23,7 +23,7 @@ pub fn promoted_type(a: u8, b: u8, divide: bool) -> u8 {
 // Long division is fully constrained. n < 2^224, d < 2^112, so the
 // remainder/doubling fits u128 and quotient accumulation never wraps Field.
 // Its fixed bit loop dominates exact multiplication/division cost.
-fn divmod(n: Field, d: Field) -> (Field, Field) {
+pub(crate) fn divmod(n: Field, d: Field) -> (Field, Field) {
     n.assert_max_bit_size::<224>();
     d.assert_max_bit_size::<112>();
     assert(d != 0, "internal divisor");

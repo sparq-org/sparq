@@ -19,12 +19,17 @@ fn collect<let A: u32, let V: u32, let G: u32, let W: u32, let L: u32, let S: u3
     let mut text: BoundedVec<u8, A * (L + S)> = BoundedVec::new();
     let mut included = [false; A];
     let mut started = false;
+    let mut invalid = false;
     for i in 0..A {
         let cell = input.rows[i][column];
         let mut take = (i < input.len) & cell.bound;
         for k in 0..G {
             take = take & same_term(group[k], input.rows[i][keys[k]]);
         }
+        // STR of a blank node is an error for its group. Never
+        // incorporate a credential-local blank label into the literal.
+        invalid = invalid | (take & (cell.kind == 2));
+        take = take & (cell.kind != 2);
         if distinct {
             for j in 0..A {
                 if j < i {
@@ -41,7 +46,7 @@ fn collect<let A: u32, let V: u32, let G: u32, let W: u32, let L: u32, let S: u3
         }
         started = started | take;
     }
-    string_cell(text)
+    if invalid { crate::table::unbound() } else { string_cell(text) }
 }
 
 pub fn concat<let A: u32, let V: u32, let G: u32, let B: u32, let W: u32,
@@ -82,6 +87,29 @@ pub fn concat<let A: u32, let V: u32, let G: u32, let B: u32, let W: u32,
             }
         }
     }
+}
+
+// Relational FILTER and HAVING on a concatenation require the full bytes.
+// Both arguments are opened against their exact term identities. A missing
+// value or a type error drops the row.
+pub fn string_filter<let A: u32, let V: u32, let R: u32, let L: u32, let D: u32, let T: u32>(
+    input: Table<A,V>, column: u32, parameter: TermCell,
+    descending: bool, inclusive: bool, reference: BoundedTermOpening<L,D,T>,
+    reads: [BoundedTermOpening<L,D,T>; A], out: Table<R,V>,
+) {
+    assert(column < V, "string filter column");
+    crate::ops_sequence::check_read(parameter, reference);
+    let dt = crate::suite_constants::DT_STRING;
+    assert(parameter.bound & (parameter.kind == 3) & (parameter.dt == dt), "string filter constant");
+    let mut keep = [false; A];
+    for i in 0..A {
+        let cell = input.rows[i][column];
+        crate::ops_sequence::check_read(cell, reads[i]);
+        let (lt, eq) = crate::ops_sequence::lexical_order(reads[i], reference);
+        let valid = cell.bound & (cell.kind == 3) & (cell.dt == dt);
+        keep[i] = valid & (if eq { inclusive } else { lt != descending });
+    }
+    crate::table::assert_selection(input, keep, out);
 }
 
 #[test]

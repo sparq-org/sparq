@@ -117,6 +117,41 @@ const SMALL: Bounds = Bounds {
 };
 
 #[test]
+fn evaluated_group_operands_keep_expression_errors_separate_from_missing_variables() {
+    use sparq_zk_query::interp::evaluate;
+    for pattern in [r#""invalid""#, r#"0 "invalid" 2"#, ""] {
+        let query = format!(
+            "SELECT (COUNT(?v + 1 > 2) AS ?n) (SUM(?v + 1 > 2) AS ?s)
+                    (AVG(?v + 1 > 2) AS ?a) (SUM(?missing) AS ?zero)
+             WHERE {{ VALUES ?v {{ {pattern} }} }}"
+        );
+        let plan = lower(&query, SMALL).unwrap();
+        let data = fixture::dataset("").0;
+        let trace = evaluate(&plan, &data, &fixture::FixtureEncoder).unwrap();
+        fixture::assert_engine(&query, "", &trace.result);
+        generate(&plan).unwrap();
+    }
+}
+
+#[test]
+fn distinct_star_counts_visible_solutions_without_blank_witnesses() {
+    let rdf = "<urn:x> <urn:grp> <urn:a> .\n<urn:y> <urn:grp> <urn:a> .\n\
+               <urn:z> <urn:grp> <urn:b> .\n";
+    let (data, _) = fixture::dataset(rdf);
+    for pattern in [
+        "_:s <urn:grp> <urn:a>",
+        "_:s <urn:grp> ?g",
+        "?s <urn:grp> ?g",
+    ] {
+        let query = format!("SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT *) AS ?d) {{ {pattern} }}");
+        let plan = lower(&query, SMALL).unwrap();
+        let trace =
+            sparq_zk_query::interp::evaluate(&plan, &data, &fixture::FixtureEncoder).unwrap();
+        fixture::assert_engine(&query, rdf, &trace.result);
+    }
+}
+
+#[test]
 fn concat_separator_and_distinct_are_part_of_the_program() {
     let plan = |modifier: &str, separator: &str| {
         lower(
@@ -175,6 +210,45 @@ fn private_order_width_is_selected_from_the_public_request() {
 }
 
 #[test]
+fn lexical_shapes_ignore_constants_outside_the_read_column() {
+    for query in [
+        "SELECT ?s { VALUES (?s ?k ?unused) { (1 \"x\" <urn:unused>) } } ORDER BY ?k",
+        "SELECT (GROUP_CONCAT(?a) AS ?s) { VALUES ?k { \"x\" } BIND(?k AS ?a) BIND(<urn:unused> AS ?v) }",
+    ] {
+        let narrow = lower(query, SMALL).unwrap();
+        let wide = lower(&query.replace("unused>", &format!("{}>", "u".repeat(300))), SMALL)
+            .unwrap();
+        assert_eq!(narrow.hash(), wide.hash(), "{query}");
+        assert_eq!(generate(&narrow).unwrap(), generate(&wide).unwrap());
+    }
+}
+
+#[test]
+fn check_lexical_sources() {
+    for query in [
+        "SELECT ?g { GRAPH ?g { ?s <urn:p> ?o } } ORDER BY ?g",
+        "SELECT ?s { GRAPH ?g { ?s <urn:p> ?o } } ORDER BY ?g LIMIT 1",
+        "SELECT ?s { { SELECT ?s (?g AS ?k) { GRAPH ?g { ?s <urn:p> ?o } } } } ORDER BY ?k",
+        "SELECT (GROUP_CONCAT(?g) AS ?s) { GRAPH ?g { ?s1 <urn:p> ?o } }",
+        "SELECT (GROUP_CONCAT(?k) AS ?s) { GRAPH ?g { ?s1 <urn:p> ?o } BIND(?g AS ?k) }",
+        "SELECT (GROUP_CONCAT(?k) AS ?s) { { SELECT (?g AS ?k) { GRAPH ?g { ?s1 <urn:p> ?o } } } }",
+    ] {
+        assert!(
+            matches!(
+                lower(query, SMALL),
+                Err(sparq_zk_query::Error::Unsupported(reason)) if reason == "graph name as lexical operand"
+            ),
+            "{query}"
+        );
+    }
+    lower(
+        "SELECT ?g { GRAPH ?g { ?s <urn:p> ?o } } ORDER BY ?o LIMIT 1",
+        SMALL,
+    )
+    .unwrap();
+}
+
+#[test]
 fn private_concat_order_uses_the_full_result_and_public_member_bound() {
     use sparq_zk_query::{answer::Answer, credential::SuiteEncoder, interp::evaluate};
     let query = r#"SELECT ?id {
@@ -186,7 +260,7 @@ fn private_concat_order_uses_the_full_result_and_public_member_bound() {
         .with_opening_profile(OpeningProfile::Wide);
     assert!(plan
         .canonical_bytes()
-        .starts_with(b"sparq.noir-query.plan\0\x0f"));
+        .starts_with(b"sparq.noir-query.plan\0\x11"));
     for (prefix, expected) in [("a", 2), ("z", 0)] {
         let part = prefix.repeat(128);
         let rdf = format!("<urn:a> <urn:p> \"{part}\" .\n<urn:b> <urn:p> \"{part}\" .\n");
@@ -261,12 +335,28 @@ fn check_private_reductions(rdf: &str, queries: &[&str]) {
     for &query in queries {
         let plan = lower(query, bounds).unwrap();
         let rows = vec![2; plan.nodes().len()];
+        let named = query.contains("GRAPH ?g");
+        let graph = if named {
+            sparq_core::Graph::load_dataset(&rdf.replace(" .\n", " <urn:graph> .\n"), "nquads")
+        } else {
+            sparq_core::Graph::load_str(rdf, "ntriples")
+        }
+        .unwrap();
         for p in [plan.clone(), with_row_bounds(plan, bounds, &rows).unwrap()] {
-            let mut trace =
-                evaluate(&p, &data, &SuiteEncoder).unwrap_or_else(|e| panic!("{query}: {e}"));
-            fixture::assert_engine(query, rdf, &trace.result);
+            let mut trace = if named {
+                sparq_zk_query::credential_graphs::evaluate_cells_for_request(
+                    &p,
+                    &data,
+                    &SuiteEncoder,
+                    [7; 32],
+                )
+            } else {
+                evaluate(&p, &data, &SuiteEncoder)
+            }
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
+            fixture::assert_engine_on_graph(query, &graph, &trace.result, &SuiteEncoder);
             let answer = trace.release(&p, &terms, &SuiteEncoder).unwrap();
-            fixture::assert_engine_sequence(query, rdf, &answer);
+            fixture::assert_engine_sequence_on_graph(query, &graph, &answer);
             assert_eq!(
                 answer.encode_for_plan(&p).unwrap(),
                 trace.witness_result(&p).unwrap()
@@ -275,6 +365,18 @@ fn check_private_reductions(rdf: &str, queries: &[&str]) {
             assert!(trace.tables.iter().any(|t| t.rows.len() > 2));
         }
     }
+}
+
+#[test]
+fn graph_order_keeps_all_private_matches_before_the_slice() {
+    check_private_reductions(
+        "<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:p> <urn:c> .\n\
+         <urn:c> <urn:p> <urn:d> .\n<urn:d> <urn:p> <urn:e> .\n",
+        &[
+            "SELECT ?s { GRAPH ?g { ?s <urn:p> ?k } } ORDER BY ?k LIMIT 1",
+            "SELECT ?s { GRAPH ?g { ?s <urn:p>+ ?k } } ORDER BY DESC(?k) ?s LIMIT 1",
+        ],
+    );
 }
 
 #[test]

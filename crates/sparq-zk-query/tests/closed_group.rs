@@ -159,10 +159,7 @@ fn unbound_error_and_type_error_semantics() {
             &IntegerCodec::new(Encoder).unwrap(),
         )
         .unwrap();
-        assert_eq!(
-            plain.rows[0][1].bound,
-            matches!(kind, AggregateKind::Count | AggregateKind::Sample)
-        );
+        assert!(plain.rows[0][1].bound);
         e[input.rows.iter().position(|r| !r[1].bound).unwrap()][0] = true;
         let explicit = group(
             &input,
@@ -173,7 +170,7 @@ fn unbound_error_and_type_error_semantics() {
         .unwrap();
         assert_eq!(
             explicit.rows[0][1].bound,
-            matches!(kind, AggregateKind::Count | AggregateKind::Sample)
+            !matches!(kind, AggregateKind::Sum | AggregateKind::Avg)
         );
     }
     let input = canonical(vec![
@@ -196,7 +193,7 @@ fn unbound_error_and_type_error_semantics() {
 }
 
 #[test]
-fn capacity_precision_and_named_dependency_refusals() {
+fn capacity_named_dependency_and_exact_type_boundaries() {
     let input = data();
     let codec = IntegerCodec::new(Encoder).unwrap();
     let mut s = spec(AggregateKind::CountAll, false);
@@ -223,30 +220,15 @@ fn capacity_precision_and_named_dependency_refusals() {
             )
             .unwrap();
         let input = canonical(vec![vec![iri("urn:a"), c]]);
-        assert!(matches!(
-            group(
-                &input,
-                &errors(&input, 1),
-                &spec(AggregateKind::Sum, false),
-                &codec
-            ),
-            Err(Error::Unsupported(_))
-        ));
-    }
-    let input = canonical(vec![
-        vec![iri("urn:a"), int(0)],
-        vec![iri("urn:a"), int(0)],
-        vec![iri("urn:a"), int(1)],
-    ]);
-    assert!(matches!(
-        group(
+        let result = group(
             &input,
             &errors(&input, 1),
-            &spec(AggregateKind::Avg, false),
-            &codec
-        ),
-        Err(Error::Capacity(_))
-    ));
+            &spec(AggregateKind::Sum, false),
+            &codec,
+        )
+        .unwrap();
+        assert!(!result.rows[0][1].bound);
+    }
 }
 
 #[test]
@@ -428,6 +410,20 @@ fn differential_empty_distinct_average_sample_and_errors() {
         ),
         ("1 1.0", "COUNT(DISTINCT ?x)", AggregateKind::Count),
         ("1 4", "AVG(?x)", AggregateKind::Avg),
+        ("0 0 1", "AVG(?x)", AggregateKind::Avg),
+        ("0 0 -2", "AVG(?x)", AggregateKind::Avg),
+        ("0 -0.000000000000000001", "AVG(?x)", AggregateKind::Avg),
+        (
+            "3000000000000000.0 3000000000000000.0",
+            "SUM(?x)",
+            AggregateKind::Sum,
+        ),
+        (
+            "99999999999999999.9 99999999999999999.9",
+            "AVG(?x)",
+            AggregateKind::Avg,
+        ),
+        ("9223372036854775807", "SUM(?x)", AggregateKind::Sum),
         ("1 3", "AVG(?x)", AggregateKind::Avg),
         ("-1 1", "AVG(?x)", AggregateKind::Avg),
         ("7 7", "SAMPLE(?x)", AggregateKind::Sample),
@@ -448,18 +444,12 @@ fn differential_empty_distinct_average_sample_and_errors() {
             &["v"],
         );
         let actual = group(&input, &errors(&input, 1), &s, &codec).unwrap();
-        if values == "1 UNDEF 2" && kind == AggregateKind::Sum {
-            // Recommendation discriminator: the engine currently skips UNDEF.
-            assert_eq!(expected.rows, vec![vec![int(3)]]);
-            assert_eq!(actual.rows, vec![vec![Cell::default()]]);
-        } else {
-            assert_eq!(actual, expected, "{values}: {expression}");
-        }
+        assert_eq!(actual, expected, "{values}: {expression}");
     }
 }
 
 #[test]
-fn recommendation_error_operands_record_engine_divergences() {
+fn aggregate_members_skip_unbound_but_preserve_expression_errors() {
     let codec = IntegerCodec::new(Encoder).unwrap();
     let input = canonical(engine("", "SELECT ?x {VALUES ?x {1 UNDEF 3}}", &["x"]).rows);
     for (name, kind, engine_value) in [
@@ -484,7 +474,7 @@ fn recommendation_error_operands_record_engine_divergences() {
         assert_eq!(expected.rows, vec![vec![engine_value]]);
         assert_eq!(
             group(&input, &errors(&input, 1), &s, &codec).unwrap().rows,
-            vec![vec![Cell::default()]]
+            expected.rows
         );
     }
     let empty_values = canonical(vec![vec![Cell::default()]]);
@@ -496,12 +486,43 @@ fn recommendation_error_operands_record_engine_divergences() {
         group(&empty_values, &[vec![true]], &s, &codec)
             .unwrap()
             .rows,
-        vec![vec![int(0)]]
+        vec![vec![Cell::default()]]
     );
 }
 
 #[test]
-fn exact_numeric_limit_refuses_large_inputs_even_with_cancellation() {
+fn failed_addition_is_an_error_even_with_other_bound_group_members() {
+    let codec = IntegerCodec::new(Encoder).unwrap();
+    let pattern = r#"{ VALUES ?x { 1 "invalid" 3 } }"#;
+    let input = canonical(engine("", &format!("SELECT (?x + 1 AS ?y) {pattern}"), &["y"]).rows);
+    let failed: Vec<_> = input.rows.iter().map(|row| vec![!row[0].bound]).collect();
+    assert_eq!(failed.iter().filter(|row| row[0]).count(), 1);
+    for (name, kind) in [
+        ("COUNT", AggregateKind::Count),
+        ("SUM", AggregateKind::Sum),
+        ("AVG", AggregateKind::Avg),
+        ("MIN", AggregateKind::Min),
+        ("MAX", AggregateKind::Max),
+    ] {
+        let mut s = spec(kind, false);
+        s.input_width = 1;
+        s.columns.clear();
+        s.aggregates[0].column = Some(0);
+        let expected = engine(
+            "",
+            &format!("SELECT ({name}(?x + 1) AS ?v) {pattern}"),
+            &["v"],
+        );
+        assert_eq!(
+            group(&input, &failed, &s, &codec).unwrap(),
+            expected,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn out_of_range_members_leave_only_the_numeric_aggregate_unbound() {
     let n = "883423532389192164791648750371459257913741948437809479";
     let term = |lexical: &str| {
         Encoder
@@ -519,25 +540,16 @@ fn exact_numeric_limit_refuses_large_inputs_even_with_cancellation() {
     let codec = IntegerCodec::new(Encoder).unwrap();
     let mut s = spec(AggregateKind::Sum, false);
     s.columns.clear();
-    let input = canonical(vec![vec![iri("urn:a"), high], vec![iri("urn:a"), high]]);
-    assert!(matches!(
-        group(&input, &errors(&input, 1), &s, &codec),
-        Err(Error::Capacity(_))
-    ));
-    let input = canonical(vec![
-        vec![iri("urn:a"), high],
-        vec![iri("urn:a"), high],
-        vec![iri("urn:a"), low],
-    ]);
-    assert!(matches!(
-        group(&input, &errors(&input, 1), &s, &codec),
-        Err(Error::Capacity(_))
-    ));
-    let input = canonical(vec![vec![iri("urn:a"), low]]);
-    assert!(matches!(
-        group(&input, &errors(&input, 1), &s, &codec),
-        Err(Error::Capacity(_))
-    ));
+    s.aggregates.push(agg(AggregateKind::Avg, false));
+    s.aggregates.push(agg(AggregateKind::Count, false));
+    for values in [vec![high, high], vec![high, high, low], vec![low]] {
+        let input = canonical(values.iter().map(|&c| vec![iri("urn:a"), c]).collect());
+        let row = &group(&input, &errors(&input, 3), &s, &codec).unwrap().rows[0];
+        assert_eq!(
+            row,
+            &[Cell::default(), Cell::default(), int(values.len() as i64)]
+        );
+    }
 }
 
 #[test]
@@ -609,7 +621,7 @@ fn having_comparisons_errors_and_nonnumeric_filtering() {
 }
 
 #[test]
-fn decimal_aggregate_capacity_is_independent_of_expression_errors() {
+fn decimal_total_crosses_the_scalar_capacity_and_still_checks_errors() {
     let codec = IntegerCodec::new(Encoder).unwrap();
     let term = Encoder
         .encode(
@@ -623,10 +635,19 @@ fn decimal_aggregate_capacity_is_independent_of_expression_errors() {
     let input = canonical(vec![vec![iri("urn:a"), term], vec![iri("urn:a"), term]]);
     let mut s = spec(AggregateKind::Sum, false);
     s.columns.clear();
-    assert!(matches!(
-        group(&input, &errors(&input, 1), &s, &codec),
-        Err(Error::Capacity(_))
-    ));
+    let sum = group(&input, &errors(&input, 1), &s, &codec).unwrap();
+    let expected = codec
+        .encode_numeric(key("5192296858534827.628530496329220096"), true)
+        .unwrap();
+    assert_eq!(sum.rows, vec![vec![expected]]);
+    let mut invalid = input;
+    invalid.rows.push(vec![iri("urn:a"), Cell::default()]);
+    let invalid = canonical(invalid.rows);
+    let failed: Vec<_> = invalid.rows.iter().map(|r| vec![!r[1].bound]).collect();
+    assert_eq!(
+        group(&invalid, &failed, &s, &codec).unwrap().rows,
+        vec![vec![Cell::default()]]
+    );
 }
 
 #[test]

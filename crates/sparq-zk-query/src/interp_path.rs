@@ -8,6 +8,7 @@ pub(super) fn reach(
     edges: &[Row],
     nodes: impl Iterator<Item = Cell>,
     start: Option<Cell>,
+    origins: Option<(&[Row], usize)>,
     quantifier: Q,
     limit: usize,
 ) -> Result<Vec<Row>, Error> {
@@ -15,6 +16,16 @@ pub(super) fn reach(
     for cell in start.into_iter().chain(nodes) {
         payloads.entry(cell.identity()).or_insert(cell);
     }
+    let allowed = origins.map(|(rows, column)| {
+        rows.iter()
+            .map(|row| row[column].identity())
+            .collect::<BTreeSet<_>>()
+    });
+    let accepts = |s: Cell| {
+        allowed
+            .as_ref()
+            .is_none_or(|set| set.contains(&s.identity()))
+    };
     let mut seen = BTreeSet::new();
     let mut pending = VecDeque::new();
     let mut output = Vec::new();
@@ -33,12 +44,14 @@ pub(super) fn reach(
             insert(s, s, &mut pending)?;
         } else {
             for &s in payloads.values() {
-                insert(s, s, &mut pending)?;
+                if accepts(s) {
+                    insert(s, s, &mut pending)?;
+                }
             }
         }
     }
     for edge in edges {
-        if start.is_none_or(|s| s.same_term(edge[0])) {
+        if accepts(edge[0]) && start.is_none_or(|s| s.same_term(edge[0])) {
             insert(edge[0], edge[1], &mut pending)?;
         }
     }

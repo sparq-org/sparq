@@ -114,8 +114,10 @@ catalogued combinations prove.
 - `tableRowBounds` gives one row limit per plan node in plan order. The catalogue
   allow-lists the compiled buckets and exact `rowsPerTable` limit before witness
   preparation. An intermediate row overflow refuses proving.
-- `openingProfile` selects the lexical opening limits: `solid` (default),
-  `long-objects` or `extended`.
+- `openingProfile` selects `solid` (default), `long-objects`, `extended` or
+  `wide`. The wide profile admits up to 256 UTF-8 bytes for resources,
+  datatype IRIs and object spellings and 128 bytes for language tags.
+  It requires a matching catalogue entry.
 
 ```js
 const holder = holderKeygen();            // holder keeps secretKeyHex

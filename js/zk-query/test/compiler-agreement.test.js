@@ -16,7 +16,7 @@ function scratch(t) {
 
 const expectedStatus = () => 'agreement';
 const completed = sourceHash => ({ status: 'agreement', sourceHash, circuitSize: 8 });
-const inputFiles = ['scripts/compiler-agreement.mjs', 'scripts/compiler-agreement-case.mjs', 'package-lock.json', 'assets/toolchain.pins.json', 'assets/crs.pins.json', 'wasm-prover.mjs'];
+const inputFiles = ['scripts/compiler-agreement.mjs', 'scripts/compiler-agreement-case.mjs', 'scripts/compiler-fixtures.mjs', 'package-lock.json', 'assets/toolchain.pins.json', 'assets/crs.pins.json', 'wasm-prover.mjs'];
 
 function copyAgreement(directory) {
   for (const name of inputFiles) cpSync(new URL(`../${name}`, import.meta.url), join(directory, name));
@@ -72,7 +72,7 @@ test('each agreement input invalidates a completed cache entry', async t => {
     finally { writeFileSync(path, original); }
     assert.deepEqual(cache().read(result.sourceHash), hit);
   });
-  for (const name of ['scripts/compiler-agreement.mjs', 'scripts/compiler-agreement-case.mjs', 'internal/runtime.mjs', 'wasm-prover.mjs']) {
+  for (const name of ['scripts/compiler-agreement.mjs', 'scripts/compiler-agreement-case.mjs', 'scripts/compiler-fixtures.mjs', 'internal/runtime.mjs', 'wasm-prover.mjs']) {
     await vary(name, name, contents => contents + '\n');
   }
   for (const name of ['@noir-lang/noir_wasm', '@aztec/bb.js']) {
@@ -122,7 +122,7 @@ test('an unset cache checks each attempt and keeps completed evidence after a fa
 test('a partially failing agreement rerun removes its prior summary', async t => {
   const root = scratch(t);
   const { agreement, agreementCacheInputs } = await copyAgreement(root);
-  const generated = { name: 'program', files: { 'src/main.nr': 'fn main() {}' } };
+  const generated = { name: 'query_test', files: { 'src/main.nr': 'fn main() {}' } };
   const write = (name, contents) => {
     const path = join(root, name);
     mkdirSync(dirname(path), { recursive: true });
@@ -138,11 +138,12 @@ export function compilerControl({ directory }) {
   write('wasm/sparq_zk_query_wasm.cjs', `exports.hostCall = () => ${JSON.stringify(JSON.stringify(generated))};`);
   write('assets/catalogue.json', '{"compilerAgreement":{"authenticated":[]}}');
   write('assets/sources.json', '{"files":{}}');
-  write('zk/noir-query/coverage.d/fixtures.json', '{}');
-  write('zk/noir-query/compiler-fixtures.json', '[]');
-  write('zk/sparql-evaluator/fixtures/conformance/cases.json', '{"cases":[{"id":"passing","query":"ASK {}"}]}');
-  const manifest = { evidence: { compiler_fixtures: 'compiler-fixtures.json' }, cases: [{ id: 'passing', status: 'passing' }] };
-  const writeManifest = () => write('zk/noir-query/coverage.json', JSON.stringify(manifest));
+  // Simulate the native inventory boundary, including its plan hash.
+  write('scripts/compiler-fixtures.mjs', `import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+export const compilerCases = root => JSON.parse(readFileSync(join(root, 'fixtures.json')));`);
+  const manifest = { cases: [{ id: 'passing', query: 'ASK {}', planHash: 'test' }] };
+  const writeManifest = () => write('fixtures.json', JSON.stringify(manifest.cases));
   writeManifest();
 
   const directory = join(root, 'evidence'), cacheDir = join(root, 'cache');
@@ -162,11 +163,16 @@ export function compilerControl({ directory }) {
   assert.deepEqual(first, { case: 'passing', ...hit });
   assert.deepEqual(JSON.parse(readFileSync(summary)).cases, [first]);
 
-  manifest.cases.push({ id: 'missing', status: 'passing' });
+  manifest.cases[0].planHash = 'different';
+  writeManifest();
+  await assert.rejects(agreement(options), /native and WebAssembly operator plans differ/);
+  assert.equal(existsSync(summary), false);
+  manifest.cases[0].planHash = 'test';
+  manifest.cases.push({ id: 'missing' });
   writeManifest();
   await assert.rejects(agreement(options), /compiler agreement missing \(unknown program\): generate program: manifest fixture absent/);
   assert.equal(existsSync(summary), false);
-  assert.deepEqual(JSON.parse(readFileSync(join(directory, 'program/agreement-result.json'))), hit);
+  assert.deepEqual(JSON.parse(readFileSync(join(directory, 'query_test/agreement-result.json'))), hit);
 });
 
 test('one pass reports all failures and retains completed program checks', t => {

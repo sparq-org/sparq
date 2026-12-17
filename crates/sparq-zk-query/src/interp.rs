@@ -317,7 +317,28 @@ pub fn evaluate_dataset(
         } else {
             plan.bounds.rows_per_table
         };
+        let text = plan.text_filter(&node.operator);
         let mut rows = match &node.operator {
+            _ if text.is_some() => {
+                let site = text.unwrap();
+                let rhs = params[site.parameter as usize].expect("string filter constant");
+                input(site.input)
+                    .iter()
+                    .filter(|row| {
+                        let c = row[site.column];
+                        if !c.bound || c.kind != 3 || c.dt != *STRING_DATATYPE {
+                            return false;
+                        }
+                        let cmp = c.lexical(&computed).cmp(rhs.lexical(&computed));
+                        if cmp.is_eq() {
+                            site.inclusive
+                        } else {
+                            cmp.is_gt() == site.descending
+                        }
+                    })
+                    .cloned()
+                    .collect()
+            }
             Operator::Closed(op) => {
                 closed::evaluate(op, node, plan, &tables, &dataset, input_dataset, &params)?
             }
@@ -440,6 +461,7 @@ pub fn evaluate_dataset(
                 for group in input(*groups) {
                     let mut seen = BTreeSet::new();
                     let mut strings = Vec::new();
+                    let mut invalid = false;
                     for &i in &order {
                         let row = &members[i];
                         let cell = &row[*column];
@@ -450,15 +472,23 @@ pub fn evaluate_dataset(
                                 .all(|(i, &k)| row[k].same_term(group[i]))
                             && (!distinct || seen.insert((cell.enc, cell.kind, cell.scope)))
                         {
+                            if cell.kind == 2 {
+                                invalid = true;
+                                break;
+                            }
                             strings.push(cell.lexical(&computed));
                         }
                     }
-                    let term: Term =
-                        oxrdf::Literal::new_simple_literal(strings.join(separator)).into();
                     let mut row = group.clone();
-                    let cell = encoder.encode(&term)?;
-                    computed.insert(cell.enc, term);
-                    row.push(cell);
+                    row.push(if invalid {
+                        Cell::default()
+                    } else {
+                        let term =
+                            oxrdf::Literal::new_simple_literal(strings.join(separator)).into();
+                        let cell = encoder.encode(&term)?;
+                        computed.insert(cell.enc, term);
+                        cell
+                    });
                     result.push(row);
                 }
                 result

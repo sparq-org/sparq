@@ -1222,6 +1222,217 @@
       }
     },
     {
+      "id": "reject-nullable-path-lowered-sequence",
+      "status": "passing",
+      "fixture": {
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "o"
+              ],
+              "order": "Bag",
+              "rows": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "nullable-sequence-successors",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "nullable_path_composition",
+          "paths_sequence"
+        ],
+        "query": "SELECT ?o { <urn:a> <urn:p>*/<urn:q>* ?o }",
+        "dataset": "<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:q> <urn:c> .\n<urn:c> <urn:q> <urn:d> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "o"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "<urn:a>"
+                ],
+                [
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:c>"
+                ],
+                [
+                  "<urn:d>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "nullable-sequence-bag",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "nullable_path_composition",
+          "paths_sequence"
+        ],
+        "query": "SELECT ?o { <urn:a> <urn:p>*/<urn:p>* ?o }",
+        "dataset": "<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:p> <urn:c> .\n",
+        "rows": 8,
+        "quads": 2,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "o"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "<urn:a>"
+                ],
+                [
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:c>"
+                ],
+                [
+                  "<urn:c>"
+                ],
+                [
+                  "<urn:c>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "nullable-sequence-shared-midpoint",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "nullable_path_composition",
+          "paths_sequence"
+        ],
+        "query": "SELECT ?s ?o { ?s <urn:p>/<urn:q>* ?o }",
+        "dataset": "<urn:a> <urn:p> <urn:b> .\n<urn:c> <urn:p> <urn:b> .\n<urn:b> <urn:q> <urn:d> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s",
+                "o"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "<urn:a>",
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:a>",
+                  "<urn:d>"
+                ],
+                [
+                  "<urn:c>",
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:c>",
+                  "<urn:d>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "nullable-sequence-under-plus",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "nullable_path_composition",
+          "paths_sequence"
+        ],
+        "query": "SELECT ?o { <urn:a> (<urn:p>?/<urn:q>?)+ ?o }",
+        "dataset": "<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:q> <urn:c> .\n",
+        "rows": 4,
+        "quads": 2,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "o"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "<urn:a>"
+                ],
+                [
+                  "<urn:b>"
+                ],
+                [
+                  "<urn:c>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "nullable-alternative-under-plus",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "nullable_path_composition"
+        ],
+        "query": "SELECT ?o { <urn:x> (<urn:p>?|<urn:q>)+ ?o }",
+        "dataset": "<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:q> <urn:c> .\n",
+        "rows": 4,
+        "quads": 2,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "o"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "<urn:x>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
       "id": "reject-nullable-path-nested-quantifier",
       "status": "passing",
       "fixture": {
@@ -2622,6 +2833,373 @@
           }
         }
       }
+    },
+    {
+      "id": "operand-blank-count",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates",
+          "blank_nodes"
+        ],
+        "query": "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT *) AS ?d) WHERE { _:s <urn:grp> <urn:a> }",
+        "dataset": "<urn:x> <urn:grp> <urn:a> .\n<urn:y> <urn:grp> <urn:a> .\n",
+        "rows": 2,
+        "quads": 2,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "n",
+                "d"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "operand-absent",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates"
+        ],
+        "query": "SELECT (COUNT(?missing) AS ?n) (SUM(?missing) AS ?s) (AVG(?missing) AS ?a) (MIN(?missing) AS ?lo) (MAX(?missing) AS ?hi) WHERE { VALUES ?v { 1 } }",
+        "dataset": "",
+        "rows": 2,
+        "quads": 1,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "n",
+                "s",
+                "a",
+                "lo",
+                "hi"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  null,
+                  null
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "operand-undef",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates"
+        ],
+        "query": "SELECT (COUNT(?v) AS ?n) (SUM(?v) AS ?s) (AVG(?v) AS ?a) (MIN(?v) AS ?lo) (MAX(?v) AS ?hi) WHERE { VALUES ?v { 1 UNDEF 3 } }",
+        "dataset": "",
+        "rows": 4,
+        "quads": 1,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "n",
+                "s",
+                "a",
+                "lo",
+                "hi"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"4\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"2.0\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                  "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"3\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "operand-empty",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates"
+        ],
+        "query": "SELECT (COUNT(?v) AS ?n) (SUM(?v) AS ?s) (AVG(?v) AS ?a) (MIN(?v) AS ?lo) (MAX(?v) AS ?hi) WHERE { VALUES ?v { } }",
+        "dataset": "",
+        "rows": 2,
+        "quads": 1,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "n",
+                "s",
+                "a",
+                "lo",
+                "hi"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  null,
+                  null
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "concat-blank",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates"
+        ],
+        "query": "SELECT ?g (COUNT(*) AS ?n) (GROUP_CONCAT(DISTINCT ?s) AS ?v) { ?s <urn:p> ?g } GROUP BY ?g",
+        "dataset": "_:private <urn:p> <urn:a> .\n<urn:s> <urn:p> <urn:a> .\n<urn:t> <urn:p> <urn:b> .\n",
+        "rows": 4,
+        "quads": 4,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "g",
+                "n",
+                "v"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "<urn:a>",
+                  "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  null
+                ],
+                [
+                  "<urn:b>",
+                  "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"urn:t\""
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "concat-filter",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates"
+        ],
+        "query": "SELECT ?s { { SELECT (GROUP_CONCAT(?p) AS ?s) { ?x <urn:p> ?p } } FILTER (?s < \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab\") }",
+        "dataset": "<urn:a> <urn:p> \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" .\n<urn:b> <urn:p> \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" .\n",
+        "rows": 2,
+        "quads": 2,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "concat-having",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates"
+        ],
+        "query": "SELECT (GROUP_CONCAT(?p) AS ?s) { ?x <urn:p> ?p } HAVING (\"a\" > GROUP_CONCAT(?p))",
+        "dataset": "<urn:a> <urn:p> \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" .\n<urn:b> <urn:p> \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" .\n",
+        "rows": 2,
+        "quads": 2,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s"
+              ],
+              "order": "Bag",
+              "rows": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "operand-large-decimal",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates"
+        ],
+        "query": "SELECT (SUM(?v) AS ?s) (AVG(?v) AS ?a) WHERE { VALUES ?v { 99999999999999999.9 99999999999999999.9 } }",
+        "dataset": "",
+        "rows": 2,
+        "quads": 1,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s",
+                "a"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "\"199999999999999999.8\"^^<http://www.w3.org/2001/XMLSchema#decimal>",
+                  "\"99999999999999999.9\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "operand-rounded-average",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates"
+        ],
+        "query": "SELECT (AVG(?v) AS ?a) WHERE { VALUES ?v { 0 0 -2 } }",
+        "dataset": "",
+        "rows": 4,
+        "quads": 1,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "a"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "\"-0.666666666666666667\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "operand-large-integer",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates"
+        ],
+        "query": "SELECT (SUM(?v) AS ?s) (AVG(?v) AS ?a) WHERE { VALUES ?v { 9223372036854775807 0 } }",
+        "dataset": "",
+        "rows": 2,
+        "quads": 1,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "s",
+                "a"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "\"9223372036854775807\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"4611686018427387903.5\"^^<http://www.w3.org/2001/XMLSchema#decimal>"
+                ]
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "operand-expression-error",
+      "status": "passing",
+      "fixture": {
+        "features": [
+          "aggregates"
+        ],
+        "query": "SELECT (COUNT(?v) AS ?members) (COUNT(?v + 1 > 2) AS ?n) (SUM(?v + 1 > 2) AS ?s) (AVG(?v + 1 > 2) AS ?a) (MIN(?v + 1 > 2) AS ?lo) (MAX(?v + 1 > 2) AS ?hi) (SUM(?missing) AS ?zero) WHERE { VALUES ?v { \"invalid\" } }",
+        "dataset": "",
+        "rows": 2,
+        "quads": 1,
+        "expected": {
+          "kind": "result",
+          "result": {
+            "Select": {
+              "variables": [
+                "members",
+                "n",
+                "s",
+                "a",
+                "lo",
+                "hi",
+                "zero"
+              ],
+              "order": "Bag",
+              "rows": [
+                [
+                  "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+                  null,
+                  null,
+                  null,
+                  null,
+                  "\"0\"^^<http://www.w3.org/2001/XMLSchema#integer>"
+                ]
+              ]
+            }
+          }
+        }
+      }
     }
   ],
   "features": [
@@ -2654,7 +3232,18 @@
         "reduction-joined-filter",
         "reduction-split-join",
         "reduction-arithmetic",
-        "path-window-inverse"
+        "path-window-inverse",
+        "operand-blank-count",
+        "operand-absent",
+        "operand-undef",
+        "operand-empty",
+        "concat-blank",
+        "concat-filter",
+        "concat-having",
+        "operand-large-decimal",
+        "operand-rounded-average",
+        "operand-large-integer",
+        "operand-expression-error"
       ],
       "rejection_cases": [
         "reject-exists-aggregate-capture"
@@ -2668,7 +3257,8 @@
       "positive_cases": [
         "struct-blank",
         "struct-anonymous",
-        "struct-collection"
+        "struct-collection",
+        "operand-blank-count"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -2772,7 +3362,11 @@
         "path-sequence-aggregate-bag",
         "chain-depth-eight",
         "chain-reverse-bag",
-        "chain-ask"
+        "chain-ask",
+        "nullable-sequence-successors",
+        "nullable-sequence-bag",
+        "nullable-sequence-shared-midpoint",
+        "nullable-sequence-under-plus"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -2853,11 +3447,15 @@
         "struct-nullable-chain",
         "struct-optional-plus",
         "struct-fixed-endpoint",
-        "path-window-nullable"
+        "path-window-nullable",
+        "reject-nullable-path-lowered-sequence",
+        "nullable-sequence-successors",
+        "nullable-sequence-bag",
+        "nullable-sequence-shared-midpoint",
+        "nullable-sequence-under-plus",
+        "nullable-alternative-under-plus"
       ],
-      "rejection_cases": [
-        "reject-nullable-path-lowered-sequence"
-      ],
+      "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     }
   ],

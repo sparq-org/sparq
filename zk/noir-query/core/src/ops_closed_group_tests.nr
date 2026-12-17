@@ -203,7 +203,8 @@ fn wrong_group_membership() { run(2, output(num(5), num(3))); }
 fn unbound_and_expression_errors() {
     let data = Table { rows: [[unbound()], [num(2)], [num(4)]], len: 3 };
     for kind in [1, 2, 3, 4, 5, 6] {
-        let value = if (kind == 1) | (kind == 6) { num(2) } else { unbound() };
+        let value = if kind == 2 { num(6) } else if kind == 4 { num(4) }
+            else if kind == 5 { dec(3) } else { num(2) };
         group(data, Table { rows: [[value]], len: 1 }, [],
             [Aggregate { kind, column: 0, distinct: false }], [[false]; 3], types(), no_having(), encode);
         let value_error = if (kind == 2) | (kind == 5) { unbound() } else { value };
@@ -232,7 +233,7 @@ fn sum_numeric_range_overflow() {
     group(data, Table { rows: [[encode(OFFSET + large * 2 * SCALE, false)]], len: 1 }, [], [Aggregate { kind: 2, column: 0, distinct: false }], [[false]; 2], types(), no_having(), encode);
 }
 #[test(should_fail)]
-fn avg_does_not_round_nonterminating_decimal() {
+fn avg_rejects_field_division_for_nonterminating_decimal() {
     group(Table { rows: [[num(0)], [num(0)], [num(1)]], len: 3 }, Table { rows: [[encode(OFFSET + SCALE / 3, true)]], len: 1 }, [],
         [Aggregate { kind: 5, column: 0, distinct: false }], [[false]; 3], types(), no_having(), encode);
 }
@@ -380,16 +381,17 @@ fn distinct_count_cannot_claim_bag_count() {
 }
 
 #[test]
-fn avg_count_zero_clause_includes_only_error_operands() {
+fn avg_empty_and_failed_operands_differ() {
     for explicit_error in [false, true] {
-        group(Table { rows: [[unbound()]], len: 1 }, Table { rows: [[num(0)]], len: 1 }, [],
+        let result = if explicit_error { unbound() } else { num(0) };
+        group(Table { rows: [[unbound()]], len: 1 }, Table { rows: [[result]], len: 1 }, [],
             [Aggregate { kind: 5, column: 0, distinct: false }], [[explicit_error]], types(), no_having(), encode);
     }
 }
 #[test(should_fail_with = "operator rows")]
-fn sum_cannot_silently_omit_an_unbound_operand() {
+fn sum_cannot_silently_omit_a_failed_expression() {
     group(Table { rows: [[unbound()], [num(2)]], len: 2 }, Table { rows: [[num(2)]], len: 1 }, [],
-        [Aggregate { kind: 2, column: 0, distinct: false }], [[false]; 2], types(), no_having(), encode);
+        [Aggregate { kind: 2, column: 0, distinct: false }], [[true], [false]], types(), no_having(), encode);
 }
 
 #[test]
@@ -415,17 +417,34 @@ fn having_nonnumeric_error_cannot_release_a_group(){
         Having{enabled:true,column:1,comparison:0,rhs:iri(3)},encode);
 }
 
-#[test(should_fail_with="aggregate numeric capacity")]
-fn decimal_sum_at_exact_limit_is_capacity(){
+#[test]
+fn decimal_sum_crosses_the_scalar_limit(){
     let half=crate::expr_core::EXACT_LIMIT/2;
     let value=encode(OFFSET+half,true);
     group(Table{rows:[[value],[value]],len:2},Table{rows:[[encode(OFFSET+half*2,true)]],len:1},[],
         [Aggregate{kind:2,column:0,distinct:false}],[[false];2],types(),no_having(),encode);
 }
 
-#[test(should_fail_with="aggregate numeric capacity")]
-fn aggregate_error_does_not_absorb_sum_capacity(){
+#[test]
+fn aggregate_error_still_poisonous_with_a_large_total(){
     let value=encode(OFFSET+crate::expr_core::EXACT_LIMIT/2,true);
     group(Table{rows:[[unbound()],[value],[value]],len:3},Table{rows:[[unbound()]],len:1},[],
-        [Aggregate{kind:2,column:0,distinct:false}],[[false];3],types(),no_having(),encode);
+        [Aggregate{kind:2,column:0,distinct:false}],[[true],[false],[false]],types(),no_having(),encode);
+}
+
+#[test]
+fn aggregate_out_of_range_is_a_local_error() {
+    let big = encode(OFFSET + 0x100000000000000000000000000000000, true);
+    group(Table { rows: [[big]], len: 1 }, Table { rows: [[unbound(),unbound(),num(1)]], len: 1 },
+        [], [Aggregate { kind: 2, column: 0, distinct: false },
+             Aggregate { kind: 5, column: 0, distinct: false },
+             Aggregate { kind: 1, column: 0, distinct: false }],
+        [[false; 3]], types(), no_having(), encode);
+}
+
+#[test]
+fn aggregate_nonterminating_average_rounds_half_up() {
+    group(Table { rows: [[num(0 - 2)], [num(0)], [num(0)]], len: 3 },
+        Table { rows: [[encode(OFFSET - 666666666666666667, true)]], len: 1 }, [],
+        [Aggregate { kind: 5, column: 0, distinct: false }], [[false]; 3], types(), no_having(), encode);
 }

@@ -292,6 +292,48 @@ impl Builder {
             _ => Predicate::Expression(self.expression(e)?),
         })
     }
+    // A computed aggregate operand has the same checked value and error
+    // semantics as BIND. Only the consumer of a failed binding differs.
+    pub(super) fn extend_expression(
+        &mut self,
+        input: NodeId,
+        var: Var,
+        expression: &Expression,
+        context: Option<NodeId>,
+        graph: Option<u32>,
+    ) -> Result<NodeId, Error> {
+        let mut vars = self.schema(input);
+        vars.push(var);
+        vars.sort_unstable();
+        vars.dedup();
+        // Classify after lowering. A folded unary sign is a term,
+        // and a failed conversion is a missing slot, even in BIND.
+        let mut predicate = self.closed_predicate(expression, input, context, graph)?;
+        if let Predicate::Expression(Expr::Term(value)) = predicate {
+            return self.closed_push(
+                C::Extend {
+                    input,
+                    variable: var,
+                    value,
+                    context,
+                },
+                vars,
+            );
+        }
+        if super::closed_arith::has_arithmetic(expression) {
+            crate::disclosure::fold_closed(&mut predicate, &mut self.plan);
+        }
+        self.closed_push(
+            C::BindBoolean {
+                input,
+                variable: var,
+                predicate,
+                context,
+            },
+            vars,
+        )
+    }
+
     pub(super) fn closed_filter(
         &mut self,
         input: NodeId,
@@ -421,7 +463,7 @@ impl Builder {
                 aggregates,
             } => {
                 let input = self.member_input(|b| b.closed_in(inner, context, graph))?;
-                self.closed_group(input, variables, aggregates)
+                self.closed_group(input, variables, aggregates, graph)
             }
             G::LeftJoin {
                 left,
@@ -486,36 +528,7 @@ impl Builder {
                         "EXISTS substitution into BIND target".into(),
                     ));
                 }
-                let mut vars = self.schema(input);
-                vars.push(var);
-                vars.sort_unstable();
-                vars.dedup();
-                // Classify after lowering. A folded unary sign is a term,
-                // and a failed conversion is a missing slot, even in BIND.
-                let mut predicate = self.closed_predicate(expression, input, context, graph)?;
-                if let Predicate::Expression(Expr::Term(value)) = predicate {
-                    return self.closed_push(
-                        C::Extend {
-                            input,
-                            variable: var,
-                            value,
-                            context,
-                        },
-                        vars,
-                    );
-                }
-                if super::closed_arith::has_arithmetic(expression) {
-                    crate::disclosure::fold_closed(&mut predicate, &mut self.plan);
-                }
-                self.closed_push(
-                    C::BindBoolean {
-                        input,
-                        variable: var,
-                        predicate,
-                        context,
-                    },
-                    vars,
-                )
+                self.extend_expression(input, var, expression, context, graph)
             }
             G::Filter { inner, expr } => {
                 let input = self.closed_in(inner, context, graph)?;

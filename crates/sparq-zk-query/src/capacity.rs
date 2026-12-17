@@ -163,6 +163,8 @@ pub struct Capacity {
 
 /// Maximum number of credential slots supported by the query method.
 pub const MAX_CREDENTIALS: u32 = 4;
+pub(crate) const MAX_QUADS: u32 = 256;
+pub(crate) const MAX_ROWS: u32 = 64;
 
 fn bucket(value: u32, choices: &[u32], name: &str) -> Result<u32, Error> {
     choices
@@ -173,7 +175,7 @@ fn bucket(value: u32, choices: &[u32], name: &str) -> Result<u32, Error> {
 }
 
 pub(crate) fn row_bucket(rows: u32) -> Result<u32, Error> {
-    bucket(rows, &[2, 4, 8, 16, 32, 64], "rows per table")
+    bucket(rows, &[2, 4, 8, 16, 32, MAX_ROWS], "rows per table")
 }
 
 impl Bounds {
@@ -183,7 +185,7 @@ impl Bounds {
             credentials: bucket(self.credentials, &[1, 2, MAX_CREDENTIALS], "credentials")?,
             quads_per_credential: bucket(
                 self.quads_per_credential,
-                &[4, 8, 16, 64, 128, 256],
+                &[4, 8, 16, 64, 128, MAX_QUADS],
                 "quads per credential",
             )?,
             rows_per_table: row_bucket(self.rows_per_table)?,

@@ -23,10 +23,32 @@ fn same_group<let V: u32, let G: u32>(a: [TermCell; V], b: [TermCell; V], column
     same
 }
 
-fn numeric_key(c:TermCell,types:NumericTypes)->(crate::expr_core::Lane<crate::expr_core::Numeric>,bool){
-    assert((c.kind==3)&(c.key_class==1)&((c.dt==types.integer_dt)|(c.dt==types.decimal_dt)),"exact aggregate arithmetic required");
-    crate::ops_closed_numeric::read(c.key,c.dt==types.decimal_dt)
+// Each member contributes a signed scaled magnitude below 2^128.
+// A table has fewer than 2^32 rows, so every partial sum has magnitude
+// below 2^160. Neither the signed sum nor its offset encoding wraps.
+fn numeric_key(c: TermCell, types: NumericTypes) -> (Field, bool) {
+    let integer = c.dt == types.integer_dt;
+    let exact = (c.kind == 3) & (c.key_class == 1) & (integer | (c.dt == types.decimal_dt));
+    let key = if exact { c.key } else { OFFSET };
+    key.assert_max_bit_size::<240>();
+    let magnitude = if key.lt(OFFSET) { OFFSET - key } else { key - OFFSET };
+    let fits = magnitude.lt(0x100000000000000000000000000000000);
+    let active = exact & fits;
+    if active & integer {
+        assert((magnitude as u128) % (SCALE as u128) == 0, "aggregate integer key is fractional");
+    }
+    (if active { key - OFFSET } else { 0 }, !active)
 }
+
+fn average(sum: Field, count: u32) -> Field {
+    let negative = (sum + OFFSET).lt(OFFSET);
+    let magnitude = if negative { -sum } else { sum };
+    let (q, r) = crate::expr_arith::divmod(magnitude, count as Field);
+    // The checked remainder is smaller than a u32 count.
+    let rounded = q + ((r as u64) * 2 >= count as u64) as Field;
+    if negative { -rounded } else { rounded }
+}
+
 fn numeric<Env>(key: Field, decimal: bool, types: NumericTypes, encode: fn[Env](Field, bool) -> TermCell) -> TermCell {
     key.assert_max_bit_size::<240>();
     let c = encode(key, decimal);
@@ -38,7 +60,7 @@ fn numeric<Env>(key: Field, decimal: bool, types: NumericTypes, encode: fn[Env](
 }
 
 struct Prepared<let A: u32> {
-    values: [TermCell; A], selected: [bool; A], numbers: [(crate::expr_core::Lane<crate::expr_core::Numeric>,bool); A],
+    values: [TermCell; A], selected: [bool; A], numbers: [Field; A],
     errors: [bool; A], extremum: [bool; A],
 }
 
@@ -46,7 +68,10 @@ fn aggregate<Env, let A: u32>(
     members: [bool; A], data: Prepared<A>, spec: Aggregate, types: NumericTypes,
     encode: fn[Env](Field, bool) -> TermCell,
 ) -> TermCell {
-    let mut count: u32 = 0; let mut sum=(crate::expr_core::lane(crate::expr_core::zero_numeric()),false);let mut decimal_input=false; let mut error = false;
+    let mut count: u32 = 0;
+    let mut sum: Field = 0;
+    let mut decimal_input = false;
+    let mut error = false;
     let mut chosen = unbound(); let mut found = false;
     for i in 0..A {
         let selected = members[i] & data.selected[i];
@@ -55,7 +80,7 @@ fn aggregate<Env, let A: u32>(
         count = count + (if spec.kind == 0 { selected } else { present }) as u32;
         if members[i] {
             if data.selected[i] & data.values[i].bound & ((spec.kind==2)|(spec.kind==5)) & !data.errors[i] {
-                sum=crate::ops_closed_numeric::binary(sum,data.numbers[i],crate::expr_arith::ADD);
+                sum = sum + data.numbers[i];
                 decimal_input=decimal_input | (data.values[i].dt==types.decimal_dt);
             }
             error = error | data.errors[i];
@@ -64,19 +89,14 @@ fn aggregate<Env, let A: u32>(
             chosen = data.values[i]; found = true;
         }
     }
-    assert(!sum.0.capacity,"aggregate numeric capacity");
     let mut result = if (((spec.kind == 3) | (spec.kind == 4)) & !error) | (spec.kind == 6) { chosen } else { unbound() };
     if (spec.kind == 0) | (spec.kind == 1) { result = numeric(OFFSET + (count as Field) * SCALE, false, types, encode); }
-    if ((spec.kind == 2) & !error) | ((spec.kind == 5) & (!error | (count == 0))) {
+    if ((spec.kind == 2) | (spec.kind == 5)) & !error {
         let decimal = decimal_input | ((spec.kind == 5) & (count > 0));
-        if (spec.kind==5)&(count>0){
-            let divisor=crate::expr_core::exact(crate::expr_core::INTEGER,false,(count as Field)*SCALE);
-            sum=crate::ops_closed_numeric::binary(sum,(crate::expr_core::lane(divisor),false),crate::expr_arith::DIV);
+        if (spec.kind == 5) & (count > 0) {
+            sum = average(sum, count);
         }
-        let (value,failed)=sum;assert(!value.capacity,"aggregate numeric capacity");
-        assert(!failed,"aggregate arithmetic error");
-        let n=value.value;let key=if n.negative {OFFSET-n.magnitude}else{OFFSET+n.magnitude};
-        result=numeric(key,decimal,types,encode);
+        result = numeric(OFFSET + sum, decimal, types, encode);
     }
     result
 }
@@ -90,8 +110,15 @@ fn having_keeps<let W: u32>(row: [TermCell; W], having: Having) -> bool {
         check_cell(b);
         let compatible = a.bound & b.bound & (a.kind==3)&(b.kind==3)&(a.key_class==1)&(b.key_class==1);
         if compatible {
-            let left=crate::ops_closed_numeric::read(a.key,true);let right=crate::ops_closed_numeric::read(b.key,true);
-            keep=crate::expr_core::filter_accept(crate::ops_closed_numeric::compare(left,right,having.comparison));
+            a.key.assert_max_bit_size::<240>();
+            b.key.assert_max_bit_size::<240>();
+            let equal = a.key == b.key;
+            let less = a.key.lt(b.key);
+            keep = if having.comparison == 0 { equal }
+                else if having.comparison == 1 { less }
+                else if having.comparison == 2 { less | equal }
+                else if having.comparison == 3 { !less & !equal }
+                else { !less };
         }else{keep=false;}
     }
     keep
@@ -143,7 +170,7 @@ pub fn group<Env, let A: u32, let R: u32, let V: u32, let G: u32, let M: u32, le
         assert(having.comparison <= 4, "HAVING comparison");
         check_cell(having.rhs);
     }
-    let mut prepared = [Prepared { values: [unbound(); A], selected: [false; A], numbers: [(crate::expr_core::lane(crate::expr_core::zero_numeric()),false); A],
+    let mut prepared = [Prepared { values: [unbound(); A], selected: [false; A], numbers: [0; A],
         errors: [false; A], extremum: [false; A] }; M];
     // Keep the pair loops in the plan's aggregate loop. Otherwise Noir
     // expands them in isolation before it knows the public kind and
@@ -165,13 +192,13 @@ pub fn group<Env, let A: u32, let R: u32, let V: u32, let G: u32, let M: u32, le
             }
             data.selected[i] = (i < input.len) & !duplicate;
             let present = data.selected[i] & data.values[i].bound & !errors[i][m];
-            // Evaluating an unbound aggregate operand is an error, not SQL NULL.
-            data.errors[i] = data.selected[i] & !present & (spec.kind >= 2) & (spec.kind <= 5);
+            // Missing bindings are skipped. A failed expression poisons
+            // SUM and AVG. Extrema use the remaining bound values.
+            data.errors[i] = data.selected[i] & errors[i][m] & ((spec.kind == 2) | (spec.kind == 5));
             if ((spec.kind == 2) | (spec.kind == 5)) & present {
-                let numeric_type = (data.values[i].kind == 3) & ((data.values[i].key_class == 1)
-                    | (data.values[i].key_class == 2) | (data.values[i].key_class == 127));
-                if numeric_type { data.numbers[i] = numeric_key(data.values[i], types); }
-                else { data.errors[i] = true; }
+                let (value, invalid) = numeric_key(data.values[i], types);
+                data.numbers[i] = value;
+                data.errors[i] = invalid;
             }
             if ((spec.kind == 3) | (spec.kind == 4)) & present { check_order_cell(data.values[i]); }
             data.extremum[i] = present;

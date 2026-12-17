@@ -61,7 +61,16 @@ const CASES: &[(&str, &str, usize)] = &[
 ];
 
 fn fixture(query: &str, rdf: &str, count: usize) -> (Plan, Vec<CredentialCells>, Trace) {
-    let plan = lower(query, B).unwrap();
+    fixture_at(query, rdf, count, B)
+}
+
+fn fixture_at(
+    query: &str,
+    rdf: &str,
+    count: usize,
+    bounds: Bounds,
+) -> (Plan, Vec<CredentialCells>, Trace) {
+    let plan = lower(query, bounds).unwrap_or_else(|e| panic!("{query}: {e}"));
     let (data, _) = dataset(rdf);
     let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
     assert_engine(query, rdf, &trace.result);
@@ -104,6 +113,41 @@ fn property_path_endpoint_bags_and_sets_match_engine() {
         assert_engine(query, CYCLE, &trace.result);
         assert_eq!(trace.result, ResultValue::Ask(expected));
     }
+}
+
+#[test]
+fn nullable_sequences_keep_midpoint_multiplicity_and_endpoint_roles() {
+    let chain = "<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:q> <urn:c> .\n\
+                 <urn:c> <urn:q> <urn:d> .\n";
+    for (query, count) in [
+        ("SELECT ?y { <urn:a> <urn:p>*/<urn:q>* ?y }", 4),
+        ("SELECT ?y { <urn:b> <urn:q>*/<urn:q>* ?y }", 6),
+        ("SELECT ?y { <urn:a> <urn:p>?/<urn:q>? ?y }", 3),
+        ("SELECT ?x { ?x <urn:p>?/<urn:q>* <urn:d> }", 4),
+        ("SELECT ?x { ?x <urn:p>?/<urn:q>? ?x }", 4),
+        ("SELECT ?y { <urn:x> <urn:p>*/<urn:q>* ?y }", 0),
+        ("SELECT ?y { <urn:p> <urn:p>*/<urn:q>* ?y }", 0),
+        ("SELECT ?y { <urn:x> (<urn:p>?|<urn:q>)+ ?y }", 1),
+        ("SELECT ?y { <urn:x> (<urn:p>?/<urn:q>?)+ ?y }", 0),
+        ("SELECT ?y { <urn:a> (<urn:p>?/<urn:q>?)+ ?y }", 4),
+    ] {
+        let bounds = Bounds {
+            rows_per_table: 8,
+            ..B
+        };
+        fixture_at(query, chain, count, bounds);
+    }
+    // The unconnected cycle contributes four other q* pairs. They must
+    // never consume private suffix capacity for this one-row answer.
+    fixture_at(
+        "SELECT ?s ?o { ?s <urn:p>/<urn:q>* ?o }",
+        "<urn:a> <urn:p> <urn:b> .\n<urn:c> <urn:q> <urn:d> .\n<urn:d> <urn:q> <urn:c> .\n",
+        1,
+        Bounds {
+            rows_per_table: 1,
+            ..B
+        },
+    );
 }
 
 #[test]
@@ -164,6 +208,58 @@ fn unseeded_paths_keep_all_pairs_before_a_private_slice() {
         let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
         assert_engine(&ask, rdf, &trace.result);
     }
+}
+
+#[test]
+fn check_path_capacity() {
+    let query = "SELECT ?s { ?s <urn:p>+ ?o } ORDER BY ?o ?s LIMIT 1";
+    let bounds = Bounds {
+        credentials: 4,
+        quads_per_credential: 256,
+        rows_per_table: 16,
+    };
+    let wide = lower(query, bounds).unwrap();
+    let refused = Error::Capacity("path closure relation".into());
+    assert_eq!(generate_enveloped(&wide).unwrap_err(), refused);
+    assert_eq!(evaluate(&wide, &[], &FixtureEncoder).unwrap_err(), refused);
+    let narrow = wide.with_credential_quad_bounds(&[1, 1, 1, 1]).unwrap();
+    generate_enveloped(&narrow).unwrap();
+    let pair_capacity = |plan: &Plan| {
+        plan.nodes()
+            .iter()
+            .find(|n| {
+                matches!(
+                    n.operator,
+                    Operator::Closed(ClosedOperator::PathReach { .. })
+                )
+            })
+            .unwrap()
+            .output
+            .capacity
+    };
+    assert_eq!(pair_capacity(&narrow), 16);
+    let unequal = narrow
+        .clone()
+        .with_credential_quad_bounds(&[1, 2, 1, 1])
+        .unwrap();
+    assert_eq!(pair_capacity(&unequal), 32);
+    assert_ne!(unequal.hash(), narrow.hash());
+    let restored = unequal.with_credential_quad_bounds(&[1; 4]).unwrap();
+    assert_eq!(restored.hash(), narrow.hash());
+    assert_eq!(
+        restored.with_credential_quad_bounds(&[256; 4]).unwrap_err(),
+        refused
+    );
+    let mut data = vec![];
+    let mut rdf = String::new();
+    for (start, end) in [('a', 'b'), ('b', 'c'), ('c', 'd'), ('d', 'a')] {
+        let triple = format!("<urn:{start}> <urn:p> <urn:{end}> .\n");
+        data.extend(dataset(&triple).0);
+        rdf.push_str(&triple);
+    }
+    let trace = evaluate(&narrow, &data, &FixtureEncoder).unwrap();
+    assert_engine(query, &rdf, &trace.result);
+    assert!(trace.tables.iter().any(|table| table.rows.len() == 16));
 }
 
 #[test]

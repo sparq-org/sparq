@@ -230,7 +230,7 @@ fn hidden_numeric_keys_bind_the_private_comparator() {
     for plan in [&direct, &absolute, &inline] {
         assert!(plan
             .canonical_bytes()
-            .starts_with(b"sparq.noir-query.plan\0\x0f"));
+            .starts_with(b"sparq.noir-query.plan\0\x11"));
     }
     assert_ne!(direct.canonical_bytes(), absolute.canonical_bytes());
 }

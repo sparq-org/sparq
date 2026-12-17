@@ -24,6 +24,7 @@ pub mod issuer_policy;
 pub mod lower;
 pub mod plan;
 pub mod plan_closed;
+mod plan_reads;
 pub mod presentation;
 mod reads_closed;
 pub mod request;

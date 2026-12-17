@@ -56,6 +56,9 @@ fn identity_strings(p: &Predicate) -> bool {
     }
 }
 pub(crate) fn sites(plan: &Plan, node: usize) -> Vec<ReadSite> {
+    if plan.text_filter(&plan.nodes()[node].operator).is_some() {
+        return vec![];
+    }
     let mut inputs = vec![];
     let mut identities = false;
     let mut typed = BTreeMap::new();

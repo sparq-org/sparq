@@ -16,7 +16,25 @@ impl Builder {
         input: NodeId,
         variables: &[Variable],
         aggregates: &[(Variable, AggregateExpression)],
+        graph: Option<u32>,
     ) -> Result<NodeId, Error> {
+        // Evaluate each distinct expression once, on every member, before
+        // grouping. Existing variable operands still skip absent bindings.
+        let mut input = input;
+        let mut computed = std::collections::HashMap::new();
+        for (_, agg) in aggregates {
+            if let AggregateExpression::FunctionCall { name, expr, .. } = agg {
+                if matches!(name, AggregateFunction::GroupConcat { .. })
+                    || matches!(expr, Expression::Variable(_))
+                    || computed.contains_key(expr)
+                {
+                    continue;
+                }
+                let var = self.variable(&format!("#aggregate#{}", self.plan.nodes.len()));
+                input = self.extend_expression(input, var, expr, None, graph)?;
+                computed.insert(expr, var);
+            }
+        }
         let keys: Vec<_> = variables
             .iter()
             .map(|v| self.variable(v.as_str()))
@@ -24,8 +42,17 @@ impl Builder {
         // Variables absent from every mapping still name legal group
         // keys and aggregate arguments. Project once to add the checked
         // unbound columns, exactly as for an absent SELECT variable.
-        let mut schema = self.schema(input);
-        let width = schema.len();
+        let original = self.schema(input);
+        let mut schema = original.clone();
+        // Query blank labels correlate matches but do not bind solution
+        // variables. Project them away without changing bag multiplicity so
+        // the interpreter and circuit use the same COUNT(DISTINCT *) tuple.
+        if aggregates
+            .iter()
+            .any(|(_, a)| matches!(a, AggregateExpression::CountSolutions { distinct: true }))
+        {
+            schema.retain(|v| !self.blanks.values().any(|blank| blank == v));
+        }
         for &key in &keys {
             if !schema.contains(&key) {
                 schema.push(key);
@@ -43,7 +70,7 @@ impl Builder {
                 }
             }
         }
-        let input = if schema.len() == width {
+        let input = if schema == original {
             input
         } else {
             self.push(Operator::Project(input), schema.clone())?
@@ -52,6 +79,7 @@ impl Builder {
         let mut specs = vec![];
         let mut concatenations = vec![];
         for (v, agg) in aggregates {
+            let mut evaluated = false;
             let (kind, operand, distinct) = match agg {
                 AggregateExpression::CountSolutions { distinct } => (K::CountAll, None, *distinct),
                 AggregateExpression::FunctionCall {
@@ -85,12 +113,13 @@ impl Builder {
                         }
                         _ => return Err(Error::Unsupported(format!("aggregate {name}"))),
                     };
-                    let Expression::Variable(arg) = expr else {
-                        return Err(Error::Unsupported(
-                            "aggregate expression operand (lane D)".into(),
-                        ));
+                    let var = if let Expression::Variable(arg) = expr {
+                        self.variable(arg.as_str())
+                    } else {
+                        evaluated = true;
+                        computed[expr]
                     };
-                    (kind, Some(self.variable(arg.as_str())), *distinct)
+                    (kind, Some(var), *distinct)
                 }
             };
             let variable = self.variable(v.as_str());
@@ -100,6 +129,7 @@ impl Builder {
                 kind,
                 operand,
                 distinct,
+                evaluated,
             });
         }
         let columns: Vec<_> = keys

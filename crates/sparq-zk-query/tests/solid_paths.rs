@@ -2,6 +2,8 @@
 mod closed_native;
 #[path = "support/mod.rs"]
 mod support;
+#[path = "support/witness.rs"]
+mod witness;
 use sparq_zk_query::{
     answer::Answer,
     capacity::Bounds,
@@ -1779,6 +1781,46 @@ mod post_quantum {
                 holder_slots: &vec![0; case.data.len()],
             },
         )
+    }
+
+    #[test]
+    fn wide_openings_cover_active_and_padded_slots_in_both_suites() {
+        use sparq_zk_query::capacity::OpeningProfile;
+        let profile = OpeningProfile::Wide;
+        let limits = profile.limits();
+        for suite in [IssuerSuite::HashBased, IssuerSuite::MlDsa44] {
+            let mut fixture = case("recycled-min", suite);
+            fixture.plan = fixture.plan.with_opening_profile(profile);
+            let raw = witness::parse(&render(&fixture, &fixture.trace).unwrap());
+            let mut seen = [false; 2];
+            for (i, n) in fixture
+                .plan
+                .credential_quad_capacities()
+                .into_iter()
+                .enumerate()
+            {
+                let quads = raw[&format!("credential_{i}")].as_array().unwrap();
+                assert_eq!(quads.len(), n as usize);
+                let count = fixture.data.get(i).map_or(0, |c| c.count as usize);
+                for (j, q) in quads.iter().enumerate() {
+                    let object = &q["object"];
+                    let active = j < count;
+                    seen[usize::from(active)] = true;
+                    assert_eq!(object["kind"] != 0, active);
+                    for (field, size) in [
+                        ("lexical", limits.object),
+                        ("datatype", limits.datatype),
+                        ("language", limits.language),
+                    ] {
+                        let bytes = object[field].as_array().unwrap();
+                        assert_eq!(bytes.len(), size as usize, "{suite:?} {field}");
+                        let len = object[format!("{field}_len")].as_u64().unwrap() as usize;
+                        assert!(bytes[len..].iter().all(|b| *b == 0));
+                    }
+                }
+            }
+            assert_eq!(seen, [true, true]);
+        }
     }
 
     pub fn run(gate: &support::LiveToolchain, suite: IssuerSuite) {

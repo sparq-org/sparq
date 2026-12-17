@@ -985,6 +985,39 @@ mod sample_and_group_concat {
         assert!(result.is_some(), "SAMPLE over non-empty group must be bound, got None");
     }
 
+    #[test]
+    fn group_concat_never_exports_a_blank_node_label() {
+        for label in ["first", "renamed"] {
+            let graph = Graph::load_str(
+                &format!("_:{label} <urn:p> <urn:a> .\n<urn:s> <urn:p> <urn:a> .\n<urn:t> <urn:p> <urn:b> ."),
+                "ntriples",
+            )
+            .unwrap();
+            for distinct in ["", "DISTINCT"] {
+                let result = query(
+                    &graph,
+                    &format!(
+                        "SELECT (COUNT(*) AS ?n) (GROUP_CONCAT({distinct} ?s) AS ?joined)
+                         {{ ?s <urn:p> ?key }} GROUP BY ?key ORDER BY ?key"
+                    ),
+                )
+                .unwrap();
+                let rows: Vec<Vec<_>> = result
+                    .rows
+                    .into_iter()
+                    .map(|row| row.into_iter().map(|v| v.map(|t| t.to_string())).collect())
+                    .collect();
+                assert_eq!(
+                    rows,
+                    [
+                        vec![Some(int_lit(2)), None],
+                        vec![Some(int_lit(1)), Some(r#""urn:t""#.to_owned())],
+                    ]
+                );
+            }
+        }
+    }
+
     /// GROUP_CONCAT joins all member string values with the default separator (space).
     /// The result is a plain (simple) literal.
     #[test]

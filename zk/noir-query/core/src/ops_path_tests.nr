@@ -1,6 +1,6 @@
 use crate::ops_closed_dataset::unit_context;
 use crate::ops_core::Dataset;
-use crate::ops_path::reach;
+use crate::ops_path::{reach, reach_from};
 use crate::table::{TermCell, Table, append, empty, unbound};
 
 fn iri(enc: Field) -> TermCell {
@@ -118,4 +118,70 @@ fn order_profile_depth_eight() {
     let chain: [[Field; 2]; 8] = [[1,2], [2,3], [3,4], [4,5], [5,6], [6,7], [7,8], [8,9]];
     let closure: Table<8,2> = pairs([[1,2], [1,3], [1,4], [1,5], [1,6], [1,7], [1,8], [1,9]]);
     reach(graph(chain), unit_context(), pairs::<8,8>(chain), iri(1), false, true, closure);
+}
+
+#[test]
+fn order_profile_depth_eight_from_midpoints() {
+    let chain: [[Field; 2]; 8] = [[1,2], [2,3], [3,4], [4,5], [5,6], [6,7], [7,8], [8,9]];
+    // The first column is unrelated. Midpoint 10 is absent. Midpoint 9
+    // occurs only as an object. Vertex 1 appears twice in the prefix bag.
+    let prefix: Table<4,2> = pairs([[2,1], [3,1], [4,10], [5,9]]);
+    let closure: Table<10,2> = pairs([[1,1], [1,2], [1,3], [1,4], [1,5],
+        [1,6], [1,7], [1,8], [1,9], [9,9]]);
+    reach_from(graph(chain), unit_context(), pairs::<8,8>(chain), prefix, 1, true, true, closure);
+}
+
+fn suffix(out: Table<4,2>, column: u32) {
+    let edges = [[1,2], [2,3], [4,5]];
+    let prefix: Table<2,2> = pairs([[4,1]]);
+    reach_from(graph(edges), unit_context(), pairs::<3,3>(edges), prefix, column, true, true, out);
+}
+
+#[test(should_fail_with = "path missing seed or capacity")]
+fn path_rejects_missing_midpoint_identity() { suffix(pairs([[1,2], [1,3]]), 1); }
+
+#[test(should_fail_with = "path not at fixpoint or capacity")]
+fn path_rejects_suffix_cut_at_non_midpoint() { suffix(pairs([[1,1], [1,2]]), 1); }
+
+#[test(should_fail_with = "path unreachable pair")]
+fn path_rejects_unrelated_suffix_origin() { suffix(pairs([[1,1], [1,2], [1,3], [4,5]]), 1); }
+
+#[test(should_fail_with = "path midpoint column")]
+fn path_rejects_invalid_midpoint_column() { suffix(empty(), 2); }
+
+fn check_path_hint(distance: [u32; 3], targets: [[u32; 2]; 3]) {
+    let edges: Table<2, 2> = pairs([[1, 2], [2, 3]]);
+    let out: Table<3, 2> = pairs([[1, 2], [1, 3]]);
+    let reached = crate::ops_path::check_walks([true, false, false], edges, out, distance, targets);
+    assert(reached == [true, true, false], "path unreachable pair");
+}
+
+#[test(should_fail_with = "path successor index")]
+fn path_rejects_out_of_range_successor() {
+    check_path_hint([0, 1, 0], [[0, 3], [0, 0], [0, 0]]);
+}
+
+#[test(should_fail_with = "path not at fixpoint or capacity")]
+fn path_rejects_wrong_successor() {
+    check_path_hint([0, 1, 0], [[0, 0], [0, 0], [0, 0]]);
+}
+
+#[test(should_fail_with = "path initial distance")]
+fn path_rejects_nonzero_seed_distance() {
+    check_path_hint([1, 1, 0], [[0, 1], [0, 0], [0, 0]]);
+}
+
+#[test(should_fail_with = "path unreachable pair")]
+fn path_rejects_fake_start() {
+    check_path_hint([0, 0, 0], [[0, 1], [0, 0], [0, 0]]);
+}
+
+#[test(should_fail_with = "path distance shortcut")]
+fn path_rejects_inflated_distance() {
+    check_path_hint([0, 2, 0], [[0, 1], [0, 0], [0, 0]]);
+}
+
+#[test(should_fail_with = "path successor padding")]
+fn path_rejects_unused_successor() {
+    check_path_hint([0, 1, 0], [[0, 1], [0, 0], [1, 0]]);
 }

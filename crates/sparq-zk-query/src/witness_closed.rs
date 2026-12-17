@@ -22,7 +22,19 @@ fn toml(v: &serde_json::Value) -> String {
         _ => v.to_string(),
     }
 }
-pub(crate) fn computed(cell: Cell) -> Result<Term, Error> {
+/// Locate the authenticated spelling or reconstruct the producer's output.
+/// A derived literal may exceed the spelling stored inline in a table cell.
+pub(crate) fn recover(cell: Cell, literals: &[(Cell, Term)], trace: &Trace) -> Result<Term, Error> {
+    if let Some(term) = trace.computed.get(&cell.enc) {
+        if SuiteEncoder.encode(term)? != cell {
+            return Err(Error::Invalid("computed value-read opening".into()));
+        }
+        return Ok(term.clone());
+    }
+    if let Some((_, term)) = literals.iter().find(|(c, _)| *c == cell) {
+        return Ok(term.clone());
+    }
+
     for value in [false, true] {
         let term = Term::Literal(Literal::from(value));
         if SuiteEncoder.encode(&term)? == cell {
@@ -61,34 +73,7 @@ pub fn prover_toml(
     issuer_root: [u8; 32],
 ) -> Result<String, Error> {
     crate::credential_graphs::check_issuer_registry(plan, credentials)?;
-    let mut out = crate::witness::prover_toml_suite_fixture(
-        plan,
-        credentials,
-        trace,
-        digest,
-        salt,
-        issuer_root,
-    )?;
-    append_authenticated(plan, credentials, trace, &mut out)?;
-    Ok(out)
-}
-
-/// Append closed value reads and inverse maps to an already authenticated witness.
-pub(crate) fn append_authenticated(
-    plan: &Plan,
-    credentials: &[Credential],
-    trace: &Trace,
-    out: &mut String,
-) -> Result<(), Error> {
-    let mut literals = vec![];
-    for c in credentials {
-        for q in c.quads()? {
-            if matches!(q.object, Term::Literal(_)) {
-                literals.push((SuiteEncoder.encode(&q.object)?, q.object));
-            }
-        }
-    }
-    append_reads(plan, &literals, trace, out)
+    crate::witness::prover_toml_suite_fixture(plan, credentials, trace, digest, salt, issuer_root)
 }
 
 pub(crate) fn append_reads(
@@ -97,6 +82,7 @@ pub(crate) fn append_reads(
     trace: &Trace,
     out: &mut String,
 ) -> Result<(), Error> {
+    let widths = plan.read_capacities()?;
     let parameters = plan
         .parameters()
         .iter()
@@ -108,7 +94,7 @@ pub(crate) fn append_reads(
     let string_datatype = SuiteEncoder
         .encode(&Literal::new_simple_literal("").into())?
         .dt;
-    for i in 0..plan.nodes().len() {
+    for (i, width) in widths.into_iter().enumerate() {
         for site in crate::reads_closed::sites(plan, i) {
             let mut rows = vec![];
             for r in 0..plan.nodes()[site.input as usize].output.capacity as usize {
@@ -124,17 +110,11 @@ pub(crate) fn append_reads(
                             && !parameters.contains(c)
                             && !(site.identity_strings && c.dt == string_datatype)
                     }) {
-                        Some(match literals.iter().find(|(c, _)| *c == cell) {
-                            Some((_, t)) => t.clone(),
-                            None => computed(cell)?,
-                        })
+                        Some(recover(cell, literals, trace)?)
                     } else {
                         None
                     };
-                    row.push(crate::witness::value_read_opening(
-                        term.as_ref(),
-                        plan.opening_profile().limits().object as usize,
-                    )?);
+                    row.push(crate::witness::value_read_opening(term.as_ref(), width)?);
                 }
                 rows.push(serde_json::Value::Array(row));
             }

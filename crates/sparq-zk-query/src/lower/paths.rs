@@ -29,17 +29,16 @@ pub(super) fn is_fixed_bgp(path: &P) -> bool {
     visit_fixed(path, false, &mut |_, _| {})
 }
 
-fn contains_nullable(path: &P) -> bool {
+// Does the path admit (s, s) for a fixed start absent from the graph
+// and a free end? A sequence midpoint is a variable. The second arm
+// therefore cannot start at an absent term, even for two optional arms.
+fn admits_absent_seed(path: &P) -> bool {
     match path {
         P::ZeroOrMore(_) | P::ZeroOrOne(_) => true,
-        P::OneOrMore(a) | P::Reverse(a) => contains_nullable(a),
-        P::Sequence(a, b) | P::Alternative(a, b) => contains_nullable(a) || contains_nullable(b),
-        P::NamedNode(_) | P::NegatedPropertySet(_) => false,
+        P::OneOrMore(a) | P::Reverse(a) => admits_absent_seed(a),
+        P::Alternative(a, b) => admits_absent_seed(a) || admits_absent_seed(b),
+        P::Sequence(..) | P::NamedNode(_) | P::NegatedPropertySet(_) => false,
     }
-}
-
-fn nullable_composition() -> Error {
-    Error::Unsupported("nullable path composition".into())
 }
 
 pub(super) fn variables(slots: &[Slot]) -> Vec<Var> {
@@ -136,6 +135,33 @@ impl Builder {
         Ok(input)
     }
 
+    // Every suffix pair starting at a matching midpoint contributes at
+    // least one output occurrence when the end is free. Restrict only the
+    // origins of the closure. Later steps can visit arbitrary graph nodes.
+    fn restrict_origins(&mut self, left: NodeId, right: NodeId, mid: Var) -> bool {
+        let Operator::Closed(C::PathMatch { input, ref ends }) =
+            self.plan.nodes[right as usize].operator
+        else {
+            return false;
+        };
+        if ends[0] != Slot::Variable(mid) {
+            return false;
+        }
+        let column = self.plan.nodes[left as usize]
+            .output
+            .variables
+            .iter()
+            .position(|&v| v == mid)
+            .expect("sequence midpoint");
+        let Operator::Closed(C::PathReach { origins, .. }) =
+            &mut self.plan.nodes[input as usize].operator
+        else {
+            unreachable!("path match consumes the closure")
+        };
+        *origins = Some((left, column as u32));
+        true
+    }
+
     fn path(&mut self, path: &P, ends: [Slot; 2], scope: PathContext) -> Result<NodeId, Error> {
         let [start, end] = ends.clone();
         let graph_scope = scope.and_then(|(context, graph)| Some((context, graph?)));
@@ -157,14 +183,14 @@ impl Builder {
             }
             P::Reverse(inner) => self.path(inner, [end, start], scope),
             P::Sequence(a, b) => {
-                if contains_nullable(path) {
-                    return Err(nullable_composition());
-                }
-                let mid = Slot::Variable(self.hidden_path_variable());
-                let left = self.path(a, [start, mid.clone()], scope)?;
-                let right = self.path(b, [mid, end], scope)?;
+                let mid = self.hidden_path_variable();
+                let left = self.path(a, [start, Slot::Variable(mid)], scope)?;
+                let right = self.path(b, [Slot::Variable(mid), end], scope)?;
                 self.plan.reserve_members(left);
-                self.plan.reserve_members(right);
+                let free = matches!(ends[1], Slot::Variable(_)) && ends[0] != ends[1];
+                if scope.is_some() || !free || !self.restrict_origins(left, right, mid) {
+                    self.plan.reserve_members(right);
+                }
                 let joined = self.join(left, right)?;
                 self.push(Operator::Project(joined), variables(&ends))
             }
@@ -185,9 +211,7 @@ impl Builder {
                     repeat |= !matches!(inner, P::ZeroOrOne(_));
                     inner = step;
                 }
-                if contains_nullable(inner) {
-                    return Err(nullable_composition());
-                }
+                reflexive |= admits_absent_seed(inner);
                 let quantifier = match (reflexive, repeat) {
                     (false, _) => PathQuantifier::OneOrMore,
                     (true, true) => PathQuantifier::ZeroOrMore,
@@ -225,6 +249,7 @@ impl Builder {
                     Operator::Closed(C::PathReach {
                         edges,
                         seed,
+                        origins: None,
                         quantifier,
                         scope: graph_scope,
                     }),
@@ -232,10 +257,7 @@ impl Builder {
                 )?;
                 // Endpoint filtering can hide most of the closure, just
                 // like a subsequent ORDER window or aggregate.
-                if scope.is_none()
-                    && (matches!(ends, [Slot::Parameter(_), Slot::Parameter(_)])
-                        || ends[0] == ends[1])
-                {
+                if matches!(ends, [Slot::Parameter(_), Slot::Parameter(_)]) || ends[0] == ends[1] {
                     self.plan.reserve_members(reach);
                 }
                 let vars = variables(&ends);

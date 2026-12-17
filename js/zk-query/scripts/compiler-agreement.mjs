@@ -1,7 +1,7 @@
 // Research grade and not externally audited. Every manifest claim is visited.
 import assert from 'node:assert/strict';
 import { hash, randomUUID } from 'node:crypto';
-import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -52,7 +52,7 @@ export function agreementCache(directory, inputs, expectedStatus) {
 export function agreementCacheInputs(nargo, bb, crsPins) {
   const versions = [nargo, bb].map(tool => execFileSync(tool, ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim());
   assert(versions.every(Boolean), 'native tool version is missing');
-  const files = ['./compiler-agreement.mjs', './compiler-agreement-case.mjs', '../package-lock.json', '../assets/toolchain.pins.json', '../internal/runtime.mjs', '../wasm-prover.mjs'];
+  const files = ['./compiler-agreement.mjs', './compiler-agreement-case.mjs', './compiler-fixtures.mjs', '../package-lock.json', '../assets/toolchain.pins.json', '../internal/runtime.mjs', '../wasm-prover.mjs'];
   return [process.platform, process.arch, ...versions, hash('sha256', crsPins),
     ...files.map(name => hash('sha256', readFileSync(new URL(name, import.meta.url))))];
 }
@@ -116,14 +116,8 @@ export async function agreement({ root, directory, nargo, bb }) {
   const host = createRequire(import.meta.url)('../wasm/sparq_zk_query_wasm.cjs');
   await compilerControl({ directory, nargo, bb, equalArtifacts, equalKeys });
   const table = JSON.parse(readFileSync(new URL('../assets/catalogue.json', import.meta.url)));
-  const manifest = JSON.parse(readFileSync(join(root, 'zk/noir-query/coverage.json')));
-  const replaced = new Set();
-  for (const name of readdirSync(join(root, 'zk/noir-query/coverage.d')).sort()) if (name.endsWith('.json')) {
-    const fragment = JSON.parse(readFileSync(join(root, 'zk/noir-query/coverage.d', name)));
-    for (const row of fragment.cases || []) { assert(!replaced.has(row.id), 'conflicting coverage fragment'); replaced.add(row.id); const index = manifest.cases.findIndex(c => c.id === row.id); assert(index >= 0); manifest.cases[index] = row; }
-  }
-  const corpus = JSON.parse(readFileSync(join(root, 'zk/sparql-evaluator/fixtures/conformance/cases.json')));
-  corpus.cases.push(...JSON.parse(readFileSync(join(root, 'zk/noir-query', manifest.evidence.compiler_fixtures))));
+  const { compilerCases } = await import('./compiler-fixtures.mjs');
+  const claims = compilerCases(root);
   const sources = JSON.parse(readFileSync(new URL('../assets/sources.json', import.meta.url))).files;
   const crsPins = readFileSync(new URL('../assets/crs.pins.json', import.meta.url));
   const crsPoints = JSON.parse(crsPins)['bn254_g1.dat'].bytes / 64 - 1;
@@ -169,12 +163,13 @@ export async function agreement({ root, directory, nargo, bb }) {
     if (keyed) step('key agreement', () => equalKeys(readFileSync(join(work, 'wasm.vk')), readFileSync(join(work, 'vk'))));
     return result(status);
   };
-  const claims = manifest.cases.filter(c => c.status === 'passing');
   const results = checkPrograms(claims, {
     directory,
     prepare(claim) {
-      const fixture = corpus.cases.find(c => c.id === claim.id); assert(fixture, 'manifest fixture absent');
-      const generated = JSON.parse(host.hostCall('testOperatorFixture', JSON.stringify({ query: fixture.query, bounds: { credentials: 1, quadsPerCredential: 16, rowsPerTable: 16 }, generateOnly: true })));
+      const { query, bounds, planHash } = claim;
+      assert(query, 'manifest fixture absent');
+      const generated = JSON.parse(host.hostCall('testOperatorFixture', JSON.stringify({ query, bounds, generateOnly: true })));
+      assert.equal(generated.name, `query_${planHash}`, 'native and WebAssembly operator plans differ');
       return { name: generated.name, files: { ...sources, ...generated.files } };
     },
     check,

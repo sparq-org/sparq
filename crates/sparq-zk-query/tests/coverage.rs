@@ -14,142 +14,36 @@ use sparq_zk_query::{
     witness::prover_toml,
 };
 
-fn root() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../")
-}
-fn corpus() -> Value {
-    let mut corpus: Value = serde_json::from_str(
-        &std::fs::read_to_string(
-            root().join("zk/sparql-evaluator/fixtures/conformance/cases.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    // The shared SELECT/ASK profile uses this identity query as an admission
-    // negative. For the graph profile its exact answer is the entire source.
-    let identity = corpus["cases"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|case| case["id"] == "reject-construct")
-        .unwrap();
-    let source = include_str!("../../../zk/sparql-evaluator/fixtures/conformance/core.nt");
-    let mut lines: Vec<_> = source.lines().collect();
-    lines.sort_unstable();
-    identity["expected"] = serde_json::json!({
-        "kind": "result", "result": {"Graph": {"ntriples": lines.join("\n") + "\n"}}
-    });
-    let local: Vec<Value> =
-        serde_json::from_str(include_str!("../../../zk/noir-query/fixtures/conformance.json"))
+#[path = "support/coverage_manifest.rs"]
+mod inventory;
+use inventory::{bounds, corpus, merged_manifest, root, B};
+
+#[test]
+fn compiler_manifest_preserves_case_bounds_and_operator_plan_hashes() {
+    let claims = inventory::compiler_cases();
+    let corpus = corpus();
+    for (id, quads, rows) in [
+        ("reject-construct", 16, 16),
+        ("reject-nullable-path-lowered-sequence", 16, 4),
+        ("seq-private", 4, 4),
+        ("concat-private", 3, 2),
+    ] {
+        let claim = claims.iter().find(|c| c["id"] == id).unwrap();
+        let fixture = corpus["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["id"] == id)
             .unwrap();
-    corpus["cases"].as_array_mut().unwrap().extend(local);
-    // A lane can supply its own positive fixture, including for an admission
-    // negative in the shared evaluator. Keep the original query in that case.
-    for fragment in lane_fragments() {
-        for row in fragment["cases"].as_array().into_iter().flatten() {
-            if let Some(fixture) = row.get("fixture") {
-                let cases = corpus["cases"].as_array_mut().unwrap();
-                if let Some(existing) = cases.iter_mut().find(|c| c["id"] == row["id"]) {
-                    assert_eq!(existing["expected"]["kind"], "rejection");
-                    assert_eq!(fixture["query"], Value::Null);
-                    existing["expected"] = fixture["expected"].clone();
-                } else {
-                    let mut fixture = fixture.clone();
-                    fixture["id"] = row["id"].clone();
-                    cases.push(fixture);
-                }
-            }
-        }
-    }
-    corpus
-}
-
-fn lane_fragments() -> impl Iterator<Item = Value> {
-    let mut fragments: Vec<_> = std::fs::read_dir(root().join("zk/noir-query/coverage.d"))
-        .unwrap()
-        .map(Result::unwrap)
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .collect();
-    fragments.sort_by_key(|e| e.file_name());
-    fragments
-        .into_iter()
-        .map(|f| serde_json::from_slice(&std::fs::read(f.path()).unwrap()).unwrap())
-}
-
-fn merged_manifest() -> Value {
-    let mut m: Value = serde_json::from_str(
-        &std::fs::read_to_string(root().join("zk/noir-query/coverage.json")).unwrap(),
-    )
-    .unwrap();
-    let mut replaced = std::collections::BTreeSet::new();
-    for fragment in lane_fragments() {
-        for (group, key) in [("cases", "id"), ("features", "id"), ("functions", "name")] {
-            for row in fragment[group].as_array().into_iter().flatten() {
-                let name = row[key].as_str().unwrap();
-                assert!(
-                    replaced.insert((group.to_owned(), name.to_owned())),
-                    "conflicting lane fragment: {group}/{name}"
-                );
-                let mut row = row.clone();
-                row["evidence"] = fragment["evidence"].clone();
-                if let Some(slot) = m[group]
-                    .as_array_mut()
-                    .unwrap()
-                    .iter_mut()
-                    .find(|r| r[key] == name)
-                {
-                    *slot = row;
-                } else if group == "cases" && row["fixture"]["expected"]["kind"] == "result" {
-                    assert_eq!(row["status"], "passing");
-                    m["cases"].as_array_mut().unwrap().push(row);
-                } else {
-                    // These reviewed integration probes are outside the standard
-                    // inventory and cannot alter its passing floor.
-                    assert!(
-                        matches!(
-                            (group, name),
-                            ("features", "target_query_expressions")
-                                | ("features", "term_functions_second_group")
-                                | ("features", "temporal_functions_second_group")
-                                | ("features", "numeric_functions_second_group")
-                                | ("features", "literal_dispatch_and_capacity_controls")
-                                | ("functions", "to_term(boolean,integer,decimal)")
-                        ),
-                        "unknown inventory row: {group}/{name}"
-                    );
-                    assert_eq!(row["evidence"]["layer"], "isolated_gadget_execution");
-                    assert_eq!(row["guest_proof_evidence"], "not_asserted");
-                    assert_eq!(row["status"], "partial_fixture_coverage");
-                    if m["isolated_extensions"].is_null() {
-                        m["isolated_extensions"] = serde_json::json!([]);
-                    }
-                    m["isolated_extensions"].as_array_mut().unwrap().push(row);
-                }
-            }
-        }
-    }
-    m
-}
-const B: Bounds = Bounds {
-    credentials: 1,
-    quads_per_credential: 16,
-    rows_per_table: 4,
-};
-
-fn bounds(fixture: &Value) -> Bounds {
-    if let Some(rows) = fixture["rows"].as_u64() {
-        Bounds {
-            rows_per_table: rows.try_into().unwrap(),
-            quads_per_credential: fixture["quads"].as_u64().unwrap_or(4).try_into().unwrap(),
-            ..B
-        }
-    } else if fixture["id"] == "reject-construct" {
-        Bounds {
-            rows_per_table: 16,
-            ..B
-        }
-    } else {
-        B
+        assert_eq!(claim["query"], fixture["query"]);
+        assert_eq!(claim["bounds"]["quadsPerCredential"], quads);
+        assert_eq!(claim["bounds"]["rowsPerTable"], rows);
+        let plan = lower(fixture["query"].as_str().unwrap(), bounds(fixture)).unwrap();
+        let package = sparq_zk_query::codegen::generate_operator_fixture(&plan).unwrap();
+        assert_eq!(
+            package.name,
+            format!("query_{}", claim["planHash"].as_str().unwrap())
+        );
     }
 }
 
@@ -613,6 +507,16 @@ fn order_lane_term_controls() {
                 | "seq-short"
         )
     });
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn order_lane_group_operand_controls() {
+    let Some(gate) = support::gate("order_lane_group_operand_controls", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_corpus_cases(|fixture| fixture["id"].as_str().unwrap().starts_with("operand-"));
     support::complete(gate);
 }
 

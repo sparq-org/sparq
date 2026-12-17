@@ -130,21 +130,8 @@ pub(crate) fn lower_with_table_rows(
     if form == ResultForm::Construct {
         builder.construct(template)?;
     }
+    builder.plan.check_lexical_sources()?;
     builder.plan.split_disclosure();
-    // Reject oversized public operands before choosing a lexical read shape.
-    if builder.plan.nodes.iter().any(|n| {
-        matches!(
-            n.operator,
-            Operator::Ordered { .. } | Operator::Concat { .. }
-        )
-    }) && builder
-        .plan
-        .parameters
-        .iter()
-        .any(|p| matches!(p, Parameter::Term(t) if !crate::interp::Lexical::fits(t)))
-    {
-        return Err(Error::Capacity("public lexical operand".into()));
-    }
     // Existential variables can disappear from the answer even when many
     // distinct source triples match. Their private scans cover the dataset.
     if !builder.blanks.is_empty() {

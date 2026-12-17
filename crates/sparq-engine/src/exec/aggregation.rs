@@ -402,6 +402,11 @@ pub(super) fn eval_aggregate(graph: &Graph, local: &LocalVocab, b: &Bindings, me
                 AggregateFunction::Min => Ok(minmax_values(vals, Ordering::Less)),
                 AggregateFunction::Max => Ok(minmax_values(vals, Ordering::Greater)),
                 AggregateFunction::GroupConcat { separator } => {
+                    // A blank node has no SPARQL string value. Its local
+                    // dictionary spelling must never enter a result literal.
+                    if vals.iter().any(|v| matches!(v, Value::Term(Term::BlankNode(_)))) {
+                        return Ok(Value::Error);
+                    }
                     let sep = separator.clone().unwrap_or_else(|| " ".to_string());
                     let joined = vals.iter().filter_map(value_str).collect::<Vec<_>>().join(&sep);
                     Ok(Value::Term(Term::Literal(Literal::new_simple_literal(joined))))

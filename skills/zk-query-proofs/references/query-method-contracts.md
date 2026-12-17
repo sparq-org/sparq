@@ -279,25 +279,42 @@ V5 authenticated RDF evaluator refuses `GRAPH` in its host profile.
 [V5 authenticated RDF evaluator profile](vcq-authenticated-rdf-adapter.md).
 
 The default planner sizes direct step scans from the credential bounds. A
-step made of alternatives can include each edge once per arm, so plan v11
+step made of alternatives can include each edge once per arm, so the plan
 also binds the number of contributing scans for those tables. When two
-constants or a repeated variable filter a default-graph closure, the compiler
+constants or a repeated variable filter a closure, the compiler
 reserves space for the possible pairs before applying the endpoint test.
 A fixed start requires at most twice the number of quads. With a repeated
 variable the bound is the square of the possible node count. A single forward
-predicate under `+` needs only the square of the quad count. Explicit table
-sizes override these defaults. Other closure tables retain the requested row
-limit. Repetition has no separate
-depth parameter. A shortest derivation visits at most as many distinct pair rows as
-the table can hold, and the circuit checks that the table is closed under extension.
+predicate under `+` needs only the square of the quad count. A private
+reduction keeps the complete input even under a smaller explicit output bucket.
+Other closure tables retain the requested row limit. With per-credential
+quad bounds, a default-graph closure uses their sum and a scoped closure
+uses the corresponding slot. The issuer graph has one assertion per credential.
+
+Lowering produces the provisional shape. For a closure with R pair slots and
+E edge slots, the final request must satisfy `R * max(R, E) <= 2 * 4 * 256 * 64`.
+This public relation bound admits a full two-direction edge relation feeding
+the standard result profile. Apply `Plan::with_credential_quad_bounds` before
+generation to tighten a provisional plan. The check uses the compiled buckets.
+It never depends on how many edges actually match. Repetition has no separate
+depth parameter. The circuit checks every possible extension and a decreasing
+distance to a checked starting pair for every additional pair. A disconnected
+cycle therefore cannot justify itself.
 Value comparisons over path endpoints use the same lexical read checks as other
 bindings. Arithmetic operands retain full reads when they also appear in typed
 comparisons.
 
 The compiler simplifies direct repetitions such as `(:p?)+` to `:p*`,
 including the zero-length pair for an absent fixed endpoint. An unscoped
-reflexive path between equal public terms reduces to a unit relation. Remaining
-unsupported nullable compositions receive the `nullable path composition` refusal. Residual property
+reflexive path between equal public terms reduces to a unit relation.
+An alternative such as `(:p?|:q)+` can also supply an absent fixed seed.
+In `:p*/:q*` the intermediate variable has zero-length matches only on
+subjects and objects. Thus a missing fixed start produces no matches
+when the end is free. The default graph circuit can use the checked prefix
+table to restrict the initial steps of the suffix. Later steps can traverse
+any matching edge. The join preserves duplicate routes through each
+intermediate node, while repetition over the sequence deduplicates pairs.
+Residual property
 paths in EXISTS and NOT EXISTS receive the `residual property path in EXISTS`
 refusal. The Node package continues to require a catalogued plan.
 
@@ -713,8 +730,10 @@ and makes no credential-authentication claim. `evaluate_cells_for_request` keeps
 credential boundaries and request-scoped graph names; use the witness digest.
 `evaluate_for_request` is the complete-credential fixture evaluator. Value-read
 relations check every active candidate, including rejected NOT EXISTS rows and
-non-minimum aggregate operands. Boolean BIND leaves errors unbound; aggregate
-arithmetic keeps its capacity channel and refuses overflow.
+non-minimum aggregate operands. Boolean BIND leaves errors unbound. SUM and AVG accumulate signed
+integer and decimal values with 18 fractional digits. The accumulator covers
+the sum of a scaled 128-bit magnitude for every possible input row.
+Larger operands produce an unbound numeric aggregate for that group.
 
 Arithmetic comparisons in FILTER and OPTIONAL accept exact integer and decimal
 keys. The built-in XSD integer subtypes promote to integer, including in
@@ -752,8 +771,15 @@ would exceed the node budget, public VALUES counts can bound the number
 of captures in GRAPH. Oversized plans refuse with `plan structure`.
 An independent subquery applies ORDER BY before OFFSET and LIMIT. Its outer
 consumer sees the selected multiset. A hidden key is opened privately against
-the whole input. Plan v15 records the scan list and multiplicities, lexical
-width, datatype and language bounds for private ordering and GROUP_CONCAT.
+the whole input. Plan version 17 records five feature flags in order for
+private ordering, GROUP_CONCAT, path origins, complete member tables
+and evaluated aggregate operands.
+It records the scan list and multiplicities, then lexical width, datatype
+and language bounds. Only constants reachable at a lexical read affect
+these widths. Unextended versions 6 and 7 retain their previous encoding.
+For stored bytes use `plan.recognizes_shape(mode, bytes)` with the matching
+plan shape. This also recognizes legacy headers 10, 11, 15 and 16.
+The verifier still derives the current plan hash and uses the current key.
 The wide profile admits datatype IRIs of up to 256 bytes and language tags
 of up to 128 bytes. The request and public constants determine these widths.
 For ORDER BY, the verifier uses `sparq_core::temporal::ExactTemporal` for
@@ -778,6 +804,13 @@ permutation sorted by the operand's UTF-8 bytes. Its DISTINCT test uses RDF
 identity and unbound arguments contribute neither text nor a separator.
 SPARQL leaves member order unspecified, so scan order in another evaluation
 can give a different concatenation.
+The compiler follows ORDER BY and GROUP_CONCAT operands through aliases.
+A request-scoped graph name uses a dedicated encoding, so a lexical read of
+that column fails during lowering. Unrelated public constants do not widen
+private reads. Graph scans and scoped paths retain every match before a
+slice, including matches in the issuer graph when the pattern admits it.
+
+COUNT(DISTINCT *) ignores query blank labels when comparing solutions.
 A variable absent from all solutions is an unbound group key or argument.
 On nonempty input this key produces a single group. COUNT of an absent
 variable is zero and GROUP_CONCAT of that variable returns the empty string. A later sort or concatenation reads the full string. For a
@@ -788,7 +821,7 @@ must fit the circuit's 32-bit framed array lengths.
 
 For a direct default-graph scan feeding a private sort, DISTINCT or an
 aggregate, the planner reserves space for every possible member even
-when the result table is smaller. Plan v10 identifies these scans and checks
+when the result table is smaller. The plan identifies these scans and checks
 their lengths against the product of the two public credential bounds.
 Before a private sort, filters, projections, aliases and groups keep this
 capacity. This applies to every global aggregate and the groups consumed by HAVING.

@@ -39,7 +39,7 @@ pub(super) fn generate(
 ) -> Result<(), Error> {
     let plan = wiring.plan;
     if wiring.mode != GenerationMode::Operator {
-        emit_reads(i, plan, &mut wiring.inputs, out);
+        emit_reads(i, plan, wiring.widths[i], &mut wiring.inputs, out);
     }
     let schema = |id: NodeId| plan.nodes[id as usize].output.variables.as_slice();
     let vars = &plan.nodes[i].output.variables;
@@ -111,15 +111,20 @@ pub(super) fn generate(
         C::PathReach {
             edges,
             seed,
+            origins,
             quantifier,
             scope,
         } => {
             use crate::plan_closed::PathQuantifier as Q;
             let (dataset, context) = path_source(*scope, wiring, out);
-            let start = seed.map_or_else(|| wiring.unbound(), |p| term(p, ids));
             let reflexive = *quantifier != Q::OneOrMore;
             let repeat = *quantifier != Q::ZeroOrOne;
-            writeln!(out, "    core::ops_path::reach({dataset}, {context}, t{edges}, {start}, {reflexive}, {repeat}, t{i});").unwrap();
+            if let Some((prefix, column)) = origins {
+                writeln!(out, "    core::ops_path::reach_from({dataset}, {context}, t{edges}, t{prefix}, {column}, {reflexive}, {repeat}, t{i});").unwrap();
+            } else {
+                let start = seed.map_or_else(|| wiring.unbound(), |p| term(p, ids));
+                writeln!(out, "    core::ops_path::reach({dataset}, {context}, t{edges}, {start}, {reflexive}, {repeat}, t{i});").unwrap();
+            }
         }
         C::PathMatch { input, ends } => {
             let constants = path_constants(ends, ids, wiring);
@@ -478,9 +483,15 @@ fn group_source(
             a.distinct
         )
     }));
+    let (name, extra) = if crate::plan_closed::GroupAggregate::needs_error_mask(aggregates) {
+        let mask = array(aggregates.iter().map(|a| a.evaluated.to_string()));
+        ("group_evaluated", format!(", {mask}"))
+    } else {
+        ("group", String::new())
+    };
     writeln!(
         out,
-        "    core::ops_closed_group_plan::group(t{input}, t{i}, {columns}, {specs});"
+        "    core::ops_closed_group_plan::{name}(t{input}, t{i}, {columns}, {specs}{extra});"
     )
     .unwrap();
 }
@@ -705,10 +716,9 @@ fn ensure_graphs(wiring: &mut Wiring<'_>, out: &mut String) {
     }
 }
 
-fn emit_reads(i: usize, plan: &Plan, inputs: &mut String, out: &mut String) {
+fn emit_reads(i: usize, plan: &Plan, lexical: usize, inputs: &mut String, out: &mut String) {
     for site in crate::reads_closed::sites(plan, i) {
         let name = site.name(i);
-        let lexical = plan.opening_profile().limits().object;
         writeln!(
             inputs,
             "    {name}: [[core::suite_entry::BoundedTermOpening<{lexical}, 41, 1>; {}]; {}],",

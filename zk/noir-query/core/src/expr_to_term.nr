@@ -87,11 +87,15 @@ pub fn numeric_lexical(input: Numeric) -> BoundedVec<u8, 64> {
     check_numeric(input);
     assert(input.ty <= DECIMAL, "computed numeric term type");
     let magnitude = input.magnitude as u128;
+    scaled_lexical(input.negative, input.ty == DECIMAL,
+        magnitude / (SCALE as u128), magnitude % (SCALE as u128))
+}
+
+fn scaled_lexical(negative: bool, decimal: bool, mut whole: u128, mut fraction: u128) -> BoundedVec<u8, 64> {
     let mut out = BoundedVec::new();
-    if input.negative {
+    if negative {
         out.push(45);
     }
-    let mut whole = magnitude / (SCALE as u128);
     let mut reverse = [0; 34];
     let mut len: u32 = 0;
     for i in 0..34 {
@@ -107,9 +111,8 @@ pub fn numeric_lexical(input: Numeric) -> BoundedVec<u8, 64> {
             out.push(reverse[len - 1 - i]);
         }
     }
-    if input.ty == DECIMAL {
+    if decimal {
         out.push(46);
-        let mut fraction = magnitude % (SCALE as u128);
         let mut divisor: u128 = 100000000000000000;
         for i in 0..18 {
             if (fraction != 0) | (i == 0) {
@@ -132,22 +135,41 @@ where
         unbound()
     } else {
         let n = a.value;
-        let bias: Field = 0x800000000000000000000000000000000000000000000000000000000000;
-        let key = CLASS_DECIMAL as Field
-            * 0x1000000000000000000000000000000000000000000000000000000000000
-            + if n.negative {
-                bias - n.magnitude
-            } else {
-                bias + n.magnitude
-            };
-        let (datatype, dt) = if n.ty == INTEGER {
-            (padded("http://www.w3.org/2001/XMLSchema#integer".as_bytes()), DT_INTEGER)
-        } else {
-            (padded("http://www.w3.org/2001/XMLSchema#decimal".as_bytes()), DT_DECIMAL)
-        };
-        encode::<E>(numeric_lexical(n), datatype, key, dt, CLASS_DECIMAL)
+        let key = if n.negative { OFFSET - n.magnitude } else { OFFSET + n.magnitude };
+        exact_term::<E>(numeric_lexical(n), n.ty != INTEGER, key)
     };
     (Lane { value, capacity }, error)
+}
+
+global OFFSET: Field = 0x800000000000000000000000000000000000000000000000000000000000;
+
+fn exact_term<E>(lexical: BoundedVec<u8, 64>, decimal: bool, key: Field) -> TermCell
+where
+    E: ComputedTermEncoder,
+{
+    let (datatype, dt) = if decimal {
+        (padded("http://www.w3.org/2001/XMLSchema#decimal".as_bytes()), DT_DECIMAL)
+    } else {
+        (padded("http://www.w3.org/2001/XMLSchema#integer".as_bytes()), DT_INTEGER)
+    };
+    let prefix = CLASS_DECIMAL as Field * 0x1000000000000000000000000000000000000000000000000000000000000;
+    encode::<E>(lexical, datatype, prefix + key, dt, CLASS_DECIMAL)
+}
+
+// Group totals can exceed the scalar expression lane. Dividing the bounded
+// magnitude by 10^18 yields at most 101 whole bits and 60 fraction bits.
+pub(crate) fn aggregate<E>(key: Field, decimal: bool) -> TermCell
+where
+    E: ComputedTermEncoder,
+{
+    key.assert_max_bit_size::<240>();
+    let negative = key.lt(OFFSET);
+    let magnitude = if negative { OFFSET - key } else { key - OFFSET };
+    magnitude.assert_max_bit_size::<160>();
+    let (whole, fraction) = crate::expr_arith::divmod(magnitude, SCALE);
+    assert(decimal | (fraction == 0), "fractional aggregate integer");
+    let text = scaled_lexical(negative, decimal, whole as u128, fraction as u128);
+    exact_term::<E>(text, decimal, key)
 }
 
 // Existing RDF cells retain their lexical identity (including unary plus).

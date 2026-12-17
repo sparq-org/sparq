@@ -16,58 +16,10 @@ use sparq_zk_query::{
     witness::{prover_toml, prover_toml_suite_fixture as prover_toml_authenticated},
 };
 
-// The renderer uses only inline objects, arrays and JSON-compatible scalars.
-// Preserve strings while converting its bare field names into JSON object keys.
-fn parse(input: &str) -> serde_json::Map<String, Value> {
-    input
-        .lines()
-        .map(|line| {
-            let (name, value) = line.split_once(" = ").unwrap();
-            let mut out = String::new();
-            let bytes = value.as_bytes();
-            let mut i = 0;
-            while i < bytes.len() {
-                if bytes[i] == b'"' {
-                    let start = i;
-                    i += 1;
-                    while i < bytes.len() {
-                        if bytes[i] == b'\\' {
-                            i += 2;
-                        } else if bytes[i] == b'"' {
-                            i += 1;
-                            break;
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    out.push_str(&value[start..i]);
-                } else if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-                    let start = i;
-                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
-                    {
-                        i += 1;
-                    }
-                    let word = &value[start..i];
-                    if word == "true" || word == "false" {
-                        out.push_str(word);
-                    } else {
-                        out.push('"');
-                        out.push_str(word);
-                        out.push('"');
-                    }
-                } else {
-                    out.push(if bytes[i] == b'=' {
-                        ':'
-                    } else {
-                        bytes[i] as char
-                    });
-                    i += 1;
-                }
-            }
-            (name.to_owned(), serde_json::from_str(&out).unwrap())
-        })
-        .collect()
-}
+#[path = "support/witness.rs"]
+mod witness;
+use witness::parse;
+
 fn value_toml(v: &Value) -> String {
     match v {
         Value::Array(a) => format!(
@@ -2601,4 +2553,90 @@ fn wide_order_witness_opens_four_full_signed_credentials() {
     )
     .unwrap();
     assert_eq!(parse(&input)["counts"], json!([256, 256, 256, 256]));
+}
+
+fn signed_concat_input(query: &str, part: &str) -> (sparq_zk_query::plan::Plan, String) {
+    let rdf = format!("<urn:a> <urn:p> \"{part}\" .\n<urn:b> <urn:p> \"{part}\" .\n");
+    let credentials = [authenticated::sign(&rdf, 0)];
+    let plan = lower(
+        query,
+        Bounds {
+            credentials: 1,
+            quads_per_credential: 2,
+            rows_per_table: 2,
+        },
+    )
+    .unwrap();
+    let cells = [credentials[0].cells(0).unwrap()];
+    let mut trace = evaluate(&plan, &cells, &SuiteEncoder).unwrap();
+    let (_, terms) = fixture_support::dataset(&rdf);
+    let answer = trace.release(&plan, &terms, &SuiteEncoder).unwrap();
+    fixture_support::assert_engine_sequence(query, &rdf, &answer);
+    let witness = prover_toml_authenticated(
+        &plan,
+        &credentials,
+        &trace,
+        [7; 32],
+        [3; 32],
+        authenticated::issuer_root(),
+    )
+    .unwrap();
+    (plan, witness)
+}
+
+#[test]
+fn recovered_concat_literals_feed_compound_predicates() {
+    for query in [
+        r#"SELECT ?s { { SELECT (GROUP_CONCAT(?p) AS ?s) { ?x <urn:p> ?p } }
+            FILTER (?s > "a" && ?s < "z") }"#,
+        r#"SELECT (GROUP_CONCAT(?p) AS ?s) { ?x <urn:p> ?p }
+            HAVING (GROUP_CONCAT(?p) > "a" && GROUP_CONCAT(?p) < "z")"#,
+    ] {
+        let (_, witness) = signed_concat_input(query, "abc");
+        let parsed = parse(&witness);
+        assert!(
+            parsed
+                .iter()
+                .any(|(k, v)| { k.contains("reads_") && v[0][0]["lexical_len"] == 7 }),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn signed_concat_feeds_filter_and_having() {
+    let Some(gate) = support::gate("signed_concat_feeds_filter_and_having", &["nargo", "bb"])
+    else {
+        return;
+    };
+    for query in [
+        r#"SELECT ?s { { SELECT (GROUP_CONCAT(?p) AS ?s) { ?x <urn:p> ?p } }
+            FILTER (?s < "z") }"#,
+        r#"SELECT (GROUP_CONCAT(?p) AS ?s) { ?x <urn:p> ?p }
+            HAVING ("z" > GROUP_CONCAT(?p))"#,
+    ] {
+        let (plan, input) = signed_concat_input(query, &"b".repeat(40));
+        let package = sparq_zk_query::codegen::generate_suite_fixture(&plan).unwrap();
+        let workspace = fixture_support::Workspace::new(&package);
+        let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+        driver.execute(&input, "kept").unwrap();
+        let mut changed = parse(&input);
+        let read = changed
+            .iter_mut()
+            .find(|(k, _)| k.starts_with("texts_"))
+            .unwrap()
+            .1;
+        assert_eq!(read[0]["lexical_len"], 81);
+        read[0]["lexical"][80] = json!(99);
+        fixture_support::assert_execution_refused(
+            &driver,
+            &render(&changed),
+            "changed_concat",
+            "sequence lexical opening",
+        );
+        let (_, rejected) = signed_concat_input(query, &"z".repeat(40));
+        driver.execute(&rejected, "dropped").unwrap();
+    }
+    support::complete(gate);
 }

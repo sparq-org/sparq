@@ -104,6 +104,7 @@ pub(super) fn evaluate(
         C::PathReach {
             edges,
             seed,
+            origins,
             quantifier,
             scope,
         } => {
@@ -115,6 +116,7 @@ pub(super) fn evaluate(
                     rows(*edges),
                     source.iter().flat_map(|q| [q[0], q[2]]),
                     seed.map(|p| params[p as usize].expect("path seed")),
+                    origins.map(|(input, column)| (rows(input).as_slice(), column as usize)),
                     *quantifier,
                     node.output.capacity as usize,
                 )?

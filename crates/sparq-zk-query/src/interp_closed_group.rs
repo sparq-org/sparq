@@ -3,8 +3,9 @@
 //! Groups use RDF term identity, including blank-node credential scope, and
 //! cover the whole supplied table. Expression errors are an explicit input
 //! lane; the plan integration must wire it from checked expression outputs.
-//! Integer and decimal aggregates mirror the shared exact scaled numeric bucket.
-//! Floating input arithmetic and GROUP_CONCAT receive named refusals.
+//! Exact sums reserve one scaled u128 per member and one u32 for the count.
+//! The full aggregate therefore fits in 160 bits, including either sign.
+//! GROUP_CONCAT has a separate, lexical operator.
 
 use crate::interp::{row_key, Cell, EncodeTerm, Row, Table, Word};
 use crate::interp_closed_order::{order_cell, order_pair, table_shape, term_relation};
@@ -154,52 +155,43 @@ fn numeric_contract(c: Cell, key: Word, decimal: bool, types: NumericTypes) -> R
     Ok(())
 }
 
-fn check_magnitude(magnitude: Fr) -> Result<(), Error> {
-    let bytes = field_to_be_bytes_32(&magnitude);
-    if bytes[..18] != [0; 18] {
-        return Err(Error::Capacity(
-            "aggregate numeric capacity or precision".into(),
-        ));
-    }
-    Ok(())
-}
-fn check_total(n: Fr) -> Result<(), Error> {
-    let key = field_to_be_bytes_32(&(field(offset()) + n));
-    check_magnitude(if key < offset() { -n } else { n })
-}
 fn numeric(key: Fr, decimal: bool, codec: &impl NumericCodec) -> Result<Cell, Error> {
     let key = field_to_be_bytes_32(&key);
-    if key[..2] != [0; 2] {
-        return Err(Error::Capacity(
-            "aggregate numeric range or AVG precision".into(),
-        ));
-    }
-    check_total(field(key) - field(offset()))?;
     let cell = codec.encode_numeric(key, decimal)?;
     numeric_contract(cell, key, decimal, codec.types())?;
     Ok(cell)
 }
 
-fn integer_key(c: Cell, types: NumericTypes) -> Result<Fr, Error> {
+fn numeric_key(c: Cell, types: NumericTypes) -> Result<Option<Fr>, Error> {
     if c.kind != 3 || c.key_class != 1 || ![types.integer_dt, types.decimal_dt].contains(&c.dt) {
-        return Err(Error::Unsupported(
-            "exact aggregate arithmetic required".into(),
-        ));
+        return Ok(None);
     }
     if c.key[..2] != [0; 2] {
-        return Err(Error::Capacity("aggregate integer key".into()));
+        return Err(Error::Invalid("aggregate key prefix".into()));
     }
     let n = field(c.key) - field(offset());
-    let magnitude = if c.key < offset() { -n } else { n };
-    check_magnitude(magnitude)?;
-    if c.dt == types.decimal_dt {
-        return Ok(n);
+    let magnitude = field_to_be_bytes_32(&if c.key < offset() { -n } else { n });
+    if magnitude[..16] != [0; 16] {
+        return Ok(None);
     }
-    let quotient = field_to_be_bytes_32(&(magnitude / Fr::from(SCALE)));
-    if quotient[..9] != [0; 9] || quotient[9] >= 16 {
+    if c.dt == types.integer_dt && div_small(magnitude, SCALE).1 != 0 {
         return Err(Error::Invalid("aggregate integer key is fractional".into()));
     }
-    Ok(n)
+    Ok(Some(n))
+}
+
+// The engine rounds nonterminating decimal division half up at scale 18.
+// Work on the magnitude so negative halfway cases round away from zero.
+fn average(sum: Fr, count: u64) -> Fr {
+    let negative = field_to_be_bytes_32(&(field(offset()) + sum)) < offset();
+    let magnitude = field_to_be_bytes_32(&if negative { -sum } else { sum });
+    let (quotient, remainder) = div_small(magnitude, count);
+    let rounded = field(quotient) + Fr::from(u64::from(remainder * 2 >= count));
+    if negative {
+        -rounded
+    } else {
+        rounded
+    }
 }
 
 fn same_group(a: &[Cell], b: &[Cell], columns: &[usize]) -> bool {
@@ -253,36 +245,24 @@ fn aggregate(
     }
     if matches!(spec.kind, K::Sum | K::Avg) {
         let mut sum = Fr::from(0);
-        let mut error = selected
-            .iter()
-            .any(|&i| errors[i][index] || !value(i).bound);
+        let mut error = selected.iter().any(|&i| errors[i][index]);
         for &c in &vals {
-            if c.kind == 3 && matches!(c.key_class, 1 | 2 | 127) {
-                sum += integer_key(c, codec.types())?;
-                check_total(sum)?;
+            if let Some(value) = numeric_key(c, codec.types())? {
+                sum += value;
             } else {
                 error = true;
             }
         }
-        // The Recommendation explicitly defines AVG(M)=0 when Count(M)=0.
-        if spec.kind == K::Avg && vals.is_empty() {
-            return numeric(field(offset()), false, codec);
-        }
         if error {
             return Ok(Cell::default());
         }
+        // An empty bag of bound values has SUM = AVG = integer zero.
         let decimal = spec.kind == K::Avg && !vals.is_empty()
             || vals.iter().any(|c| c.dt == codec.types().decimal_dt);
-        let divisor = if spec.kind == K::Avg && !vals.is_empty() {
-            vals.len()
-        } else {
-            1
-        };
-        return numeric(
-            field(offset()) + sum / Fr::from(divisor as u64),
-            decimal,
-            codec,
-        );
+        if spec.kind == K::Avg && !vals.is_empty() {
+            sum = average(sum, vals.len() as u64);
+        }
+        return numeric(field(offset()) + sum, decimal, codec);
     }
     if matches!(spec.kind, K::Min | K::Max) {
         for &v in &vals {
@@ -290,13 +270,6 @@ fn aggregate(
             for &other in &vals {
                 order_pair(v, other)?;
             }
-        }
-        // Use the error-propagating ToList reading of the published algebra.
-        if selected
-            .iter()
-            .any(|&i| errors[i][index] || !value(i).bound)
-        {
-            return Ok(Cell::default());
         }
     }
     let direction = if spec.kind == K::Min {
@@ -329,8 +302,6 @@ fn having_keeps(row: &[Cell], having: Having) -> Result<bool, Error> {
     if a.key[..2] != [0; 2] || b.key[..2] != [0; 2] {
         return Err(Error::Capacity("HAVING comparison capacity".into()));
     }
-    check_total(field(a.key) - field(offset()))?;
-    check_total(field(b.key) - field(offset()))?;
     let cmp = a.key.cmp(&b.key);
     Ok(match having.comparison {
         HavingComparison::Equal => cmp == Ordering::Equal,

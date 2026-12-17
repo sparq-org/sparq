@@ -104,7 +104,16 @@ pub const DIFFERENTIAL_QUERIES: &[&str] = &[
 #[allow(dead_code)]
 pub fn assert_engine_sequence(query: &str, rdf: &str, answer: &sparq_zk_query::answer::Answer) {
     let graph = sparq_core::Graph::load_str(rdf, "ntriples").unwrap();
-    let expected = sparq_engine::query(&graph, query).unwrap();
+    assert_engine_sequence_on_graph(query, &graph, answer);
+}
+
+#[allow(dead_code)]
+pub fn assert_engine_sequence_on_graph(
+    query: &str,
+    graph: &sparq_core::Graph,
+    answer: &sparq_zk_query::answer::Answer,
+) {
+    let expected = sparq_engine::query(graph, query).unwrap();
     let sparq_zk_query::answer::Answer::Select { rows, .. } = answer else {
         panic!("expected SELECT");
     };
