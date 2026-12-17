@@ -11,8 +11,9 @@
 
 use crate::model::SparqlConstraint;
 use crate::report::ValidationResult;
+use crate::view::{GraphView, PredicateRanges, MIN_RANGE_FOCI};
 use oxrdf::{Term, Variable};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use spargebra::algebra::{Expression, Function, GraphPattern};
 use spargebra::term::GroundTerm;
 use spargebra::{Query, SparqlParser};
@@ -125,18 +126,52 @@ pub(crate) struct BatchedSparqlResult {
     pub(crate) failures: usize,
 }
 
+/// The fixed second edge is a test, never a source of additional rows.
+enum Membership {
+    Triple(Id, Id),
+    Subjects(FxHashSet<Id>),
+}
+
+impl Membership {
+    fn plan(data: &Graph, edge: Id, p: Id, o: Id, foci: usize) -> Self {
+        let pattern = [None, Some(p), Some(o)];
+        if foci < MIN_RANGE_FOCI {
+            return Self::Triple(p, o);
+        }
+        // Neither a small target set nor a rare outgoing edge can
+        // justify building a large set of potential matches.
+        let count = data.store().estimate(&pattern);
+        if count > foci || count > data.store().estimate(&[None, Some(edge), None]) {
+            return Self::Triple(p, o);
+        }
+        Self::Subjects(GraphView::new(data).subject_ids(p, o).collect())
+    }
+
+    fn matches(&self, data: &Graph, subject: Id) -> bool {
+        match self {
+            Self::Triple(p, o) => data.store().contains([subject, *p, *o]),
+            Self::Subjects(ids) => ids.contains(&subject),
+        }
+    }
+}
+
 /// A SELECT over an outgoing edge and an optional ground test on its
 /// object. With the subject fixed, the only free column is the object.
 /// Both the scan and the join on that column visit it in dictionary order.
 pub(crate) struct IndexedSelect {
     predicate: Id,
-    required: Option<(Id, Id)>,
+    required: Option<Membership>,
     columns: SolutionColumns,
     templates: Vec<Term>,
 }
 
 impl IndexedSelect {
-    fn plan(data: &Graph, query: &Query, constraint: &SparqlConstraint) -> Option<Self> {
+    fn plan(
+        data: &Graph,
+        query: &Query,
+        constraint: &SparqlConstraint,
+        foci: usize,
+    ) -> Option<Self> {
         use spargebra::term::{NamedNodePattern, TermPattern};
         let Query::Select {
             dataset: None,
@@ -169,6 +204,7 @@ impl IndexedSelect {
         {
             return None;
         }
+        let predicate = data.id_of(&predicate.clone().into())?;
         let required = if let Some(test) = test {
             let (
                 TermPattern::Variable(v),
@@ -181,9 +217,12 @@ impl IndexedSelect {
             if v != object {
                 return None;
             }
-            Some((
+            Some(Membership::plan(
+                data,
+                predicate,
                 data.id_of(&p.clone().into())?,
                 data.id_of(&o.clone().into())?,
+                foci,
             ))
         } else {
             None
@@ -196,7 +235,7 @@ impl IndexedSelect {
             SolutionColumns::new(std::slice::from_ref(subject))
         };
         Some(Self {
-            predicate: data.id_of(&predicate.clone().into())?,
+            predicate,
             required,
             columns,
             templates: crate::functions::messages(&constraint.node),
@@ -205,7 +244,7 @@ impl IndexedSelect {
 
     fn emit(
         &self,
-        data: &Graph,
+        ranges: &mut PredicateRanges<'_>,
         focus: &Term,
         fid: Id,
         constraint: &SparqlConstraint,
@@ -213,10 +252,12 @@ impl IndexedSelect {
         out: &mut Vec<ValidationResult>,
     ) {
         let mut row = [None, None];
-        for object in crate::view::GraphView::new(data).object_ids(fid, self.predicate) {
+        let data = ranges.data;
+        for object in ranges.neighbors(fid, self.predicate, true) {
             if self
                 .required
-                .is_some_and(|(p, o)| !data.store().contains([object, p, o]))
+                .as_ref()
+                .is_some_and(|test| !test.matches(data, object))
             {
                 continue;
             }
@@ -255,7 +296,7 @@ impl SparqlBatch {
     /// Returns false for a focus that still needs per-focus evaluation.
     pub(crate) fn emit(
         &mut self,
-        data: &Graph,
+        ranges: &mut PredicateRanges<'_>,
         focus: &Term,
         fid: Option<Id>,
         constraint: &SparqlConstraint,
@@ -264,8 +305,8 @@ impl SparqlBatch {
     ) -> bool {
         let (groups, single_use) = match self {
             Self::Indexed(plan) => {
-                if let Some(id) = fid.or_else(|| data.id_of(focus)) {
-                    plan.emit(data, focus, id, constraint, stamp, out);
+                if let Some(id) = fid.or_else(|| ranges.data.id_of(focus)) {
+                    plan.emit(ranges, focus, id, constraint, stamp, out);
                 }
                 return true;
             }
@@ -385,7 +426,9 @@ impl PreparedSparql {
         single_use: bool,
     ) -> SparqlBatch {
         if single_use && foci.iter().all(|f| matches!(f, Term::NamedNode(_))) {
-            if let Some(plan) = IndexedSelect::plan(data, self.query.query(), constraint) {
+            if let Some(plan) =
+                IndexedSelect::plan(data, self.query.query(), constraint, foci.len())
+            {
                 return SparqlBatch::Indexed(plan);
             }
         }
@@ -3506,6 +3549,63 @@ mod tests {
             }
         }
         assert_eq!(max_values_rows(&pattern), 2, "multi-row VALUES injected");
+    }
+
+    #[test]
+    fn indexed_membership_matches_individual_queries_and_core_paths() {
+        use crate::eval::{with_id_fastpath_disabled, with_sparql_batching_disabled};
+        let shapes = graph(
+            r#"
+            @prefix sh: <http://www.w3.org/ns/shacl#> .
+            @prefix ex: <urn:> .
+            ex:S sh:targetClass ex:T ; sh:sparql ex:Q .
+            ex:Q sh:message "Check {?this} and {?value}"@en ;
+                sh:select "SELECT ?value WHERE { $this <urn:p> ?value . ?value <urn:q> <urn:o> }" .
+            ex:C sh:targetClass ex:T ;
+                sh:property [ sh:path (ex:p [sh:inversePath ex:p]) ; sh:equals ex:p ] .
+        "#,
+        );
+        let model = crate::ShapesModel::parse(&shapes);
+        let constraint = &model.sparql[0];
+        let query = constraint.prepared.as_ref().unwrap();
+        // Tiny batch, balanced ranges, rare outgoing edge, oversized ranges.
+        for (targets, linked, extra, indexed) in [
+            (3, 3, 0, false),
+            (48, 48, 0, true),
+            (48, 2, 0, false),
+            (48, 48, 900, false),
+        ] {
+            let mut text = String::from("@prefix ex: <urn:> . ex:x ex:q ex:o . ");
+            for i in 0..targets {
+                text.push_str(&format!("ex:n{i} a ex:T . "));
+                if i < linked {
+                    text.push_str(&format!("ex:n{i} ex:p ex:x, ex:n{i} . "));
+                }
+                if i % 2 == 0 {
+                    text.push_str(&format!("ex:n{i} ex:q ex:o . "));
+                }
+            }
+            for i in 0..extra {
+                text.push_str(&format!("ex:m{i} ex:q ex:o ; ex:p ex:y . "));
+            }
+            let data = graph(&text);
+            let foci: Vec<_> = (0..targets).map(|i| iri(&format!("urn:n{i}"))).collect();
+            let SparqlBatch::Indexed(plan) = query.evaluate_batch(&data, &foci, constraint, true)
+            else {
+                panic!("expected an indexed projection");
+            };
+            assert_eq!(
+                matches!(plan.required, Some(Membership::Subjects(_))),
+                indexed
+            );
+            let run = || crate::validate_with_model(&data, &model);
+            let expected = with_id_fastpath_disabled(|| with_sparql_batching_disabled(run));
+            let before = exec_count();
+            let actual = run();
+            assert_eq!(exec_count(), before);
+            assert!(!actual.conforms);
+            assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+        }
     }
 
     /// End-to-end batched execution: one `evaluate_batch` groups solutions by focus

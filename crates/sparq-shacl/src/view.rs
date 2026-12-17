@@ -6,8 +6,11 @@
 //! (bound-prefix range scan on the best permutation), never a full-graph filter.
 
 use oxrdf::{NamedNode, Term};
+use rustc_hash::FxHashMap;
 use sparq_core::dict::Id;
+use sparq_core::store::Perm;
 use sparq_core::Graph;
+use std::borrow::Cow;
 
 pub(crate) const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 pub(crate) const RDF_FIRST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#first";
@@ -92,15 +95,12 @@ impl<'g> GraphView<'g> {
 
     /// Object ids of `(s, p, ?)` — id twin of [`Self::objects`], same row order.
     pub(crate) fn object_ids(&self, s: Id, p: Id) -> impl ExactSizeIterator<Item = Id> + '_ {
-        let scan = self.g.store().scan(&[Some(s), Some(p), None]);
-        // Own the scan so borrowed and decompressed rows can both stream.
-        (0..scan.rows.len()).map(move |i| scan.to_spo(&scan.rows[i])[2])
+        last_column(point_rows(self.g, s, p, true))
     }
 
     /// Subject ids of `(?, p, o)` — id twin of [`Self::subjects`], same row order.
-    pub(crate) fn subjects_ids(&self, p: Id, o: Id) -> Vec<Id> {
-        let scan = self.g.store().scan(&[None, Some(p), Some(o)]);
-        scan.rows.iter().map(|r| scan.to_spo(r)[0]).collect()
+    pub(crate) fn subject_ids(&self, p: Id, o: Id) -> impl ExactSizeIterator<Item = Id> + '_ {
+        last_column(point_rows(self.g, o, p, false))
     }
 
     /// `(predicate, object)` id pairs of triples with subject `s` — id twin of
@@ -311,6 +311,116 @@ impl<'g> GraphView<'g> {
     }
 }
 
+/// One predicate in PSO or POS order. The remaining columns are the
+/// lookup key and its neighbours, in the same order as a point scan.
+struct PredicateCursor<'g> {
+    rows: Cow<'g, [[Id; 3]]>,
+    next: usize,
+}
+
+impl PredicateCursor<'_> {
+    fn seek(&mut self, key: Id) -> &[[Id; 3]] {
+        let rows = &self.rows;
+        // Class targets usually arrive in dictionary order. Seek by binary
+        // search on a revisit, a backwards step or a long gap, so arbitrary
+        // path traversals never repeatedly walk a whole predicate.
+        let mut i = self.next;
+        if (i > 0 && rows[i - 1][1] >= key) || rows.get(i + 8).is_some_and(|r| r[1] < key) {
+            i = rows.partition_point(|r| r[1] < key);
+        } else {
+            while i < rows.len() && rows[i][1] < key {
+                i += 1;
+            }
+        }
+        let start = i;
+        while i < rows.len() && rows[i][1] == key {
+            i += 1;
+        }
+        self.next = i;
+        &rows[start..i]
+    }
+}
+
+/// Keep point scans when there are too few foci to amortize range setup.
+pub(crate) const MIN_RANGE_FOCI: usize = 32;
+
+/// Lazy per-focus-set scans shared by property paths and indexed SELECTs.
+pub(crate) struct PredicateRanges<'g> {
+    pub(crate) data: &'g Graph,
+    remaining: usize,
+    cursors: FxHashMap<(Id, bool), Option<PredicateCursor<'g>>>,
+}
+
+impl<'g> PredicateRanges<'g> {
+    pub(crate) fn new(data: &'g Graph, foci: usize) -> Self {
+        // Bound decoding and overlay merges to a small multiple of the
+        // number of point probes the scan could replace.
+        let remaining = if foci < MIN_RANGE_FOCI {
+            0
+        } else {
+            foci.saturating_mul(16)
+        };
+        Self {
+            data,
+            remaining,
+            cursors: FxHashMap::default(),
+        }
+    }
+
+    fn cursor(&mut self, predicate: Id, forward: bool) -> Option<&mut PredicateCursor<'g>> {
+        if self.remaining == 0 && self.cursors.is_empty() {
+            return None;
+        }
+        self.cursors
+            .entry((predicate, forward))
+            .or_insert_with(|| {
+                let pattern = [None, Some(predicate), None];
+                let store = self.data.store();
+                if self.remaining == 0 || store.estimate(&pattern) > self.remaining {
+                    return None;
+                }
+                let perm = if forward { Perm::Pso } else { Perm::Pos };
+                let rows = store.scan_perm(&pattern, perm)?.rows;
+                // Raw ranges borrow the index. Cap retained decoded or
+                // overlay-merged rows across the entire batch.
+                if matches!(rows, Cow::Owned(_)) {
+                    self.remaining -= rows.len();
+                }
+                Some(PredicateCursor { rows, next: 0 })
+            })
+            .as_mut()
+    }
+
+    pub(crate) fn neighbors(
+        &mut self,
+        node: Id,
+        predicate: Id,
+        forward: bool,
+    ) -> impl ExactSizeIterator<Item = Id> + '_ {
+        let data = self.data;
+        let rows = match self.cursor(predicate, forward) {
+            Some(c) => Cow::Borrowed(c.seek(node)),
+            None => point_rows(data, node, predicate, forward),
+        };
+        last_column(rows)
+    }
+}
+
+// In a point scan both bound positions lead the chosen permutation.
+// The remaining column has the same order as in the predicate cursor.
+fn point_rows(data: &Graph, node: Id, predicate: Id, forward: bool) -> Cow<'_, [[Id; 3]]> {
+    let pattern = if forward {
+        [Some(node), Some(predicate), None]
+    } else {
+        [None, Some(predicate), Some(node)]
+    };
+    data.store().scan(&pattern).rows
+}
+
+fn last_column(rows: Cow<'_, [[Id; 3]]>) -> impl ExactSizeIterator<Item = Id> + '_ {
+    (0..rows.len()).map(move |i| rows[i][2])
+}
+
 /// Order-preserving dedup.
 pub(crate) fn dedup(items: impl IntoIterator<Item = Term>) -> Vec<Term> {
     let mut seen: rustc_hash::FxHashSet<Term> = rustc_hash::FxHashSet::default();
@@ -383,6 +493,61 @@ mod tests {
             })
             .collect();
         crate::graph_from_triples(ts)
+    }
+
+    #[test]
+    fn predicate_ranges_match_point_scans_across_jumps_and_revisits() {
+        let triples: String = (0..320)
+            .map(|i| format!("<urn:n{i}> <urn:p> <urn:n{}>, <urn:hub> .\n", i % 7))
+            .collect();
+        let mut data = Graph::load_str(&triples, "turtle").unwrap();
+        let compressed = data.fork().into_compressed();
+        data.apply_delta_nquads(
+            "<urn:n1> <urn:p> <urn:added> .",
+            "<urn:n1> <urn:p> <urn:hub> .",
+        )
+        .unwrap();
+        for graph in [&data, &compressed] {
+            let view = GraphView::new(graph);
+            let p = view.pred_id("urn:p").unwrap();
+            let mut ids: Vec<_> = graph.iter_ids().flat_map(|[s, _, o]| [s, o]).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let has_pso = graph
+                .store()
+                .scan_perm(&[None, Some(p), None], Perm::Pso)
+                .is_some();
+            // Exercise hits, misses, long jumps, and rewinds from the end.
+            for (batch, enabled) in [(1, false), (32, false), (96, true)] {
+                let mut ranges = PredicateRanges::new(graph, batch);
+                for id in ids.iter().step_by(19).chain(ids.iter().rev()).chain(&ids) {
+                    for forward in [true, false] {
+                        let node = view.term_of(*id);
+                        let terms = if forward {
+                            view.objects(&node, "urn:p")
+                        } else {
+                            view.subjects("urn:p", &node)
+                        };
+                        let expected: Vec<_> =
+                            terms.iter().map(|t| view.id_of(t).unwrap()).collect();
+                        for _ in 0..2 {
+                            let actual = ranges.neighbors(*id, p, forward);
+                            assert_eq!(actual.len(), expected.len());
+                            assert_eq!(actual.collect::<Vec<_>>(), expected);
+                        }
+                    }
+                }
+                for forward in [true, false] {
+                    assert_eq!(
+                        ranges
+                            .cursors
+                            .get(&(p, forward))
+                            .is_some_and(Option::is_some),
+                        enabled && (!forward || has_pso)
+                    );
+                }
+            }
+        }
     }
 
     // ---- pattern scans + invalid-IRI guards ----

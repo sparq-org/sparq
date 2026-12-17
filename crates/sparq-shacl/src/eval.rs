@@ -7,7 +7,7 @@ use crate::model::{
 use crate::path::{Path, PathIds};
 use crate::report::{SeverityPolicy, ShapeDiagnostic, ValidationResult};
 use crate::sparql::{PreparedValidator, SparqlBatch};
-use crate::view::GraphView;
+use crate::view::{GraphView, PredicateRanges};
 use oxrdf::{Literal, Term};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::{is_inline, split_lang_dir, Id, TermParts};
@@ -132,10 +132,12 @@ pub(crate) fn validate_graph(
                 v.node_expr_cache = Some((sid, map));
             }
         }
+        v.ranges = PredicateRanges::new(data, foci.len());
         for (i, focus) in foci.iter().enumerate() {
             let hint = ids.get(i).copied().map(Some);
             v.validate_shape_at(sid, focus, hint, &mut out);
         }
+        v.ranges = PredicateRanges::new(data, 0);
         v.sparql_batch.clear();
         v.node_expr_cache = None;
     }
@@ -310,6 +312,7 @@ impl UniqueKeys {
 
 struct Validator<'a> {
     data: GraphView<'a>,
+    ranges: PredicateRanges<'a>,
     shapes: &'a ShapesModel,
     severity: SeverityPolicy,
     /// (focus, shape) pairs currently being validated — the recursion guard for
@@ -426,6 +429,7 @@ impl<'a> Validator<'a> {
             .collect();
         Validator {
             data: view,
+            ranges: PredicateRanges::new(data, 0),
             shapes,
             severity,
             stack: Vec::new(),
@@ -662,7 +666,7 @@ impl<'a> Validator<'a> {
     // ---- extended id-level surfaces (sq-j9hls) -------------------------
 
     /// The cached id-level subclass closure of `class` (see [`ClassClosure`]).
-    /// BFS over `subjects_ids(rdfs:subClassOf, c)` — the same scans, in the same
+    /// BFS over `subject_ids(rdfs:subClassOf, c)` — the same scans, in the same
     /// order, as the Term-level [`GraphView::subclass_closure`], so the closure
     /// contains exactly the ids of that walk's terms in the same discovery order.
     fn class_closure(&mut self, class: &Term) -> Rc<ClassClosure> {
@@ -679,7 +683,7 @@ impl<'a> Validator<'a> {
                 while i < order.len() {
                     let c = order[i];
                     i += 1;
-                    for sub in self.data.subjects_ids(sub_p, c) {
+                    for sub in self.data.subject_ids(sub_p, c) {
                         if set.insert(sub) {
                             order.push(sub);
                         }
@@ -722,13 +726,13 @@ impl<'a> Validator<'a> {
         // A single (rdf:type, class) scan has distinct subjects in an RDF
         // graph. Across subclasses a subject can have multiple matching types.
         if let [c] = closure.order.as_slice() {
-            return self.data.subjects_ids(tp, *c);
+            return self.data.subject_ids(tp, *c).collect();
         }
         crate::view::dedup_ids(
             closure
                 .order
                 .iter()
-                .flat_map(|&c| self.data.subjects_ids(tp, c)),
+                .flat_map(|&c| self.data.subject_ids(tp, c)),
         )
     }
 
@@ -748,11 +752,11 @@ impl<'a> Validator<'a> {
     /// The comparand path's value-node ids for focus id `fid`, via the per-run
     /// compiled comparand of `(sid, comp_idx)` (present for every comparand
     /// component — compiled eagerly in [`Self::new`]).
-    fn comparand_values_ids(&self, sid: usize, comp_idx: usize, fid: Id) -> Vec<Id> {
+    fn comparand_values_ids(&mut self, sid: usize, comp_idx: usize, fid: Id) -> Vec<Id> {
         self.compiled_comparands[sid]
             .get(&comp_idx)
             .expect("comparand path compiled in Validator::new")
-            .values_ids(&self.data, fid)
+            .values_ids(&mut self.ranges, fid)
     }
 
     /// The comparand path's value nodes as TERMS: the id-level walk +
@@ -760,7 +764,7 @@ impl<'a> Validator<'a> {
     /// through the same dictionary and the compiled walk mirrors `Path::values`
     /// order exactly, so the vectors are identical), else the Term-level walk.
     fn comparand_terms(
-        &self,
+        &mut self,
         sid: usize,
         comp_idx: usize,
         fid: Option<Id>,
@@ -930,7 +934,7 @@ impl<'a> Validator<'a> {
                 (Some(pids), Some(f)) => {
                     #[cfg(test)]
                     IDFAST_WALKS.with(|c| c.set(c.get() + 1));
-                    ValueNodes::Ids(pids.values_ids(&self.data, f))
+                    ValueNodes::Ids(pids.values_ids(&mut self.ranges, f))
                 }
                 _ => ValueNodes::Terms(path.values(&self.data, focus)),
             },
@@ -2462,7 +2466,7 @@ impl<'a> Validator<'a> {
         if self
             .sparql_batch
             .get_mut(&(sid, idx))
-            .is_some_and(|batch| batch.emit(self.data.graph(), focus, fid, constraint, stamp, out))
+            .is_some_and(|batch| batch.emit(&mut self.ranges, focus, fid, constraint, stamp, out))
         {
             return;
         }
