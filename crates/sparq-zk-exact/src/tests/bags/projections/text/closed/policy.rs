@@ -1,23 +1,23 @@
 use super::*;
-use crate::plan::PREPARATIONS;
+use sparq_engine::zk::take_preparation_count;
 
 fn request(q: &str) -> Request {
     wide(q, columns::WIDE_SCHEMA)
 }
 
 fn before_preparation(r: &Request, reason: &str) {
-    PREPARATIONS.with(|n| n.set(0));
+    take_preparation_count();
     let report = r.explain();
     assert_eq!(report.first_failure.as_deref(), Some(reason), "{}", r.query);
     assert_eq!(report.setup_bytes, 0);
     assert!(r.shape_for_generation().is_err());
-    assert_eq!(PREPARATIONS.with(|n| n.get()), 0);
+    assert_eq!(take_preparation_count(), 0);
 }
 
 #[test]
 fn extrema_cannot_change_having_by_switching_layout() {
     let prefix = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>";
-    let mut accepted = request("SELECT ('a_b' AS ?y) {}");
+    let mut accepted = request("VERSION '1.1' SELECT ('a_b' AS ?y) {}");
     let setup = Setup::generate_for(&accepted).unwrap();
     let owner = setup.verifier().unwrap();
     accepted.verification_key = owner.digest();
@@ -36,27 +36,54 @@ fn extrema_cannot_change_having_by_switching_layout() {
         )
         .unwrap();
     owner.verify(&accepted, &evidence).unwrap();
+    let mut other = accepted.clone();
+    other.query = other.query.replace("VERSION '1.1'", "VERSION '1.2'");
+    before_preparation(&other, "UnsupportedQuery");
+    assert_eq!(
+        owner.verify(&other, &evidence),
+        Err(Error::UnsupportedQuery)
+    );
+    let mut encoded = setup.encode();
+    let original = accepted.query.as_bytes();
+    let offset = encoded
+        .windows(original.len())
+        .position(|w| w == original)
+        .unwrap();
+    encoded[offset..offset + original.len()].copy_from_slice(other.query.as_bytes());
+    take_preparation_count();
+    assert!(matches!(
+        HolderCache::default().prefetch(owner.digest(), &encoded),
+        Err(Error::UnsupportedQuery)
+    ));
+    assert_eq!(take_preparation_count(), 0);
     for name in ["MIN", "MAX"] {
         for values in ["false '0'^^xsd:boolean", "'0'^^xsd:boolean false"] {
             for flags in ["", ",''"] {
-                let q = format!(
-                    "{prefix} SELECT (REPLACE('a-b','-','_'{flags}) AS ?y)
-                    WHERE {{ VALUES ?s {{ {values} }} }} HAVING (sameTerm({name}(?s), false))"
+                for (modifier, tail) in [
+                    ("", ""),
+                    ("", "LIMIT 1"),
+                    ("REDUCED", ""),
+                    ("", "ORDER BY STR(?y)"),
+                ] {
+                    let q = format!(
+                    "{prefix} SELECT {modifier} (REPLACE('a-b','-','_'{flags}) AS ?y)
+                    WHERE {{ VALUES ?s {{ {values} }} }} HAVING (sameTerm({name}(?s), false)) {tail}"
                 );
-                let mut r = request(&q);
-                r.verification_key = owner.digest();
-                assert!(sparq_engine::query(&sparq_core::Graph::new(), &r.query).is_ok());
-                before_preparation(&r, "UnsupportedQuery");
-                assert_eq!(owner.verify(&r, &evidence), Err(Error::UnsupportedQuery));
-                assert!(holder
-                    .prove(
-                        &r,
-                        &r.domain,
-                        &wallet,
-                        |_| panic!("wallet selection"),
-                        |_, _| panic!("consent")
-                    )
-                    .is_err());
+                    let mut r = request(&q);
+                    r.verification_key = owner.digest();
+                    assert!(sparq_engine::query(&sparq_core::Graph::new(), &r.query).is_ok());
+                    before_preparation(&r, "UnsupportedQuery");
+                    assert_eq!(owner.verify(&r, &evidence), Err(Error::UnsupportedQuery));
+                    assert!(holder
+                        .prove(
+                            &r,
+                            &r.domain,
+                            &wallet,
+                            |_| panic!("wallet selection"),
+                            |_, _| panic!("consent")
+                        )
+                        .is_err());
+                }
             }
         }
         for terms in ["1 1.0", "1 '01'^^xsd:integer"] {
@@ -98,9 +125,9 @@ fn decimal_scale_limits_precede_native_execution() {
     for (n, factor, length) in [(13, 1, 8194), (8, 32, 8256)] {
         let mut r = request(&square(n, "0.1", factor));
         r.min_credentials = 0;
-        PREPARATIONS.with(|n| n.set(0));
+        take_preparation_count();
         let p = evaluate(&r, &[]);
-        assert_eq!(PREPARATIONS.with(|n| n.get()), 1);
+        assert_eq!(take_preparation_count(), 1);
         compare(&r, &sparq_core::Graph::new(), &p);
         assert_eq!(
             p.statement.release.select.unwrap().rows,
@@ -131,7 +158,7 @@ fn decimal_scale_limits_precede_native_execution() {
         .starts_with("public intermediate bytes"));
     let mut large = square(13, "0.1", 1);
     large = large.replace("STR(?x13)", "STR(SUM(?x13) * SUM(?x13))");
-    before_preparation(&request(&large), "public intermediate bytes 16387 > 16384");
+    before_preparation(&request(&large), "UnsupportedQuery");
     before_preparation(
         &request(&square(70, "0.1", 1)),
         &format!("public intermediate bytes {} > 16384", usize::MAX),
@@ -193,7 +220,11 @@ fn selection_and_layout_are_independent() {
             ));
             for min in [0, 1] {
                 r.min_credentials = min;
-                let expected = (needed && min == 0).then_some("InvalidRequest");
+                let expected = if order.is_empty() && filter.contains("REGEX") {
+                    Some("UnsupportedQuery")
+                } else {
+                    (needed && min == 0).then_some("InvalidRequest")
+                };
                 assert_eq!(
                     r.explain().first_failure.as_deref(),
                     expected,
@@ -212,6 +243,13 @@ fn selection_and_layout_are_independent() {
             let mut r = request(&format!(
                 "SELECT ({value} AS ?v) {{ VALUES ?x {{1 2}} }}{order}"
             ));
+            if !order.is_empty() && !value.starts_with("IF") {
+                assert_eq!(
+                    r.explain().first_failure.as_deref(),
+                    Some("UnsupportedQuery")
+                );
+                continue;
+            }
             assert_eq!(r.explain().first_failure, None, "{}", r.query);
             r.min_credentials = 0;
             assert_eq!(
@@ -262,7 +300,14 @@ fn distinct_and_order_keep_the_engine_sequence() {
 }
 
 #[test]
-fn ordinary_matrix_pins_survive_closed_folding() {
+fn registered_matrix_pins_survive_closed_folding() {
+    // Two historical layouts disagree on both the shape and the minimum.
+    let mut conflicting =
+        request(r#"SELECT ?x { VALUES ?x { 1 2 } FILTER(true || REGEX("123","[0-9]")) }"#);
+    for minimum in [0, 1] {
+        conflicting.min_credentials = minimum;
+        before_preparation(&conflicting, "UnsupportedQuery");
+    }
     // Independent matrix digests from the pre-expansion v11 planner.
     // The artifact source is the original unprefixed query in each case.
     for (query, expected) in [
@@ -283,8 +328,8 @@ fn ordinary_matrix_pins_survive_closed_folding() {
             "425aec094243e0bc741e063f8a8dcbf3e98545d10fab4e2e4649e2570e9b2cb8",
         ),
         (
-            r#"SELECT ?x { VALUES ?x { 1 2 } FILTER(true || REGEX("123","[0-9]")) }"#,
-            "0f3cd9cba8f7ffa7dd6ab3652586e25bab8ed1954fd69333c169cba66873c276",
+            "SELECT (REPLACE(?s,'[0-9]','x') AS ?v) { VALUES ?s { 'A1' 'B2' 'A2' 'B1' UNDEF } } ORDER BY ASC(?v)",
+            "e5d1570e85028e480fa12a11643aa32492ec8afd86d483e348e52d7d5c9f230e",
         ),
         (
             r#"SELECT (IF(true,1,REGEX("123","[0-9]")) AS ?v) {}"#,
@@ -294,8 +339,9 @@ fn ordinary_matrix_pins_survive_closed_folding() {
         let mut r = request(query);
         r.query = query.into();
         let report = r.explain();
-        assert!(!report.public_projection);
-        assert_eq!(report.ordinary_failure, None);
+        let folded = query.contains("UNDEF");
+        assert_eq!(report.public_projection, folded);
+        assert_eq!(report.ordinary_failure.is_some(), folded);
         let matrix = local(r.shape().unwrap());
         let actual = matrix.digest().map(|b| format!("{b:02x}")).concat();
         assert_eq!(actual, expected, "{query}");

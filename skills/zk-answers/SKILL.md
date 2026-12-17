@@ -418,7 +418,7 @@ fail before selection. There is no path truncation. A repeated optional
 or reflexive edge has reflexive transitive closure. Inside EXISTS or
 NOT EXISTS, keep outer variables out of nullable path endpoints.
 
-Use GROUP BY, COUNT, SUM, MIN, MAX, AVG, SAMPLE, GROUP_CONCAT, per-aggregate
+For queries reading data, use GROUP BY, COUNT, SUM, MIN, MAX, AVG, SAMPLE, GROUP_CONCAT, per-aggregate
 DISTINCT and HAVING. ORDER BY accepts ASC or DESC expressions. Supported
 literal families sort as numbers, booleans, dateTimes, dates, short plain
 strings and short tagged strings, in that order. Private IRI order keys
@@ -437,7 +437,7 @@ projected term identities. For reproducible membership use unique ORDER BY keys.
 See [ordering, aggregates and wide string projections](references/exact-order.md)
 for the compact index configuration, aggregate rules and output limits.
 
-Use [`sparq_zk_exact::ClosedSelectPreview::classify(text)`](references/exact-order.md#closed-select-preview) for a structural independence check only.
+Use [`ClosedSelectPreview::classify(text)`](references/exact-order.md#closed-select-preview) to distinguish `SelectClassification::{Reads, ReadFreeUnsupported, Admitted}`. The v11 planner requires the default or VERSION 1.1 on every form and checks read-free SELECTs before choosing a layout.
 For [closed SELECTs on wide schemas](references/exact-order.md#closed-public-patterns), check `public_projection` for folding and
 `Request::explain().ordinary_failure` for a failed attempt to retain the ordinary setup layout.
 With `min_credentials = 0` a folded SELECT gives no evidence of credential possession.

@@ -1,6 +1,10 @@
 use super::*;
+use crate::Plan;
 use sparq_core::Graph;
+use sparq_engine::zk::take_preparation_count;
 use sparq_engine::{query, EbvSemantics};
+use sparq_engine::{query_prepared_with_budget_detailed, PreparedQuery};
+use sparq_merkle_suite::columns;
 
 fn populated() -> Graph {
     Graph::load_dataset(
@@ -10,23 +14,44 @@ fn populated() -> Graph {
     .unwrap()
 }
 
-fn reject(text: &str) {
-    negative(text, Err(NO));
-}
-
-fn reads(text: &str) {
-    negative(text, Ok(None));
-}
-
-fn negative(text: &str, expected: Result<Option<ClosedSelectPreview>>) {
-    // Invalid syntax would test only the parser.
+fn syntax(text: &str) {
     SparqlParser::new()
         .with_preserved_path_sequences()
         .parse_query(text)
         .unwrap_or_else(|e| panic!("{text}: {e}"));
-    PREPARATIONS.set(0);
-    assert_eq!(ClosedSelectPreview::classify(text), expected, "{text}");
-    assert_eq!(PREPARATIONS.get(), 0, "{text}");
+}
+
+fn reject(text: &str) {
+    syntax(text);
+    take_preparation_count();
+    assert!(
+        matches!(
+            ClosedSelectPreview::classify(text),
+            Ok(SelectClassification::ReadFreeUnsupported { .. }) | Err(Error::UnsupportedQuery)
+        ),
+        "{text}"
+    );
+    assert_eq!(take_preparation_count(), 0);
+}
+
+fn reads(text: &str) {
+    syntax(text);
+    take_preparation_count();
+    assert_eq!(
+        ClosedSelectPreview::classify(text),
+        Ok(SelectClassification::Reads {
+            versions: Vec::new()
+        }),
+        "{text}"
+    );
+    assert_eq!(take_preparation_count(), 0);
+}
+
+fn admitted(text: &str) -> ClosedSelectPreview {
+    let Ok(SelectClassification::Admitted(profile)) = ClosedSelectPreview::classify(text) else {
+        panic!("not admitted: {text}")
+    };
+    profile
 }
 
 #[test]
@@ -122,7 +147,7 @@ fn expressions_in_every_scope_are_checked() {
     else {
         unreachable!()
     };
-    assert!(reads_nothing(&pattern));
+    assert!(!reads::access(&pattern).reads);
     assert_eq!(admitted_shape(&pattern), Err(NO));
 }
 
@@ -158,7 +183,9 @@ fn versioned_native_answers_are_independent_of_wallet() {
         ),
     ] {
         let text = format!("{prologue} {body}");
-        let preview = ClosedSelectPreview::classify(&text).unwrap().unwrap();
+        take_preparation_count();
+        let preview = admitted(&text);
+        assert_eq!(take_preparation_count(), 0);
         assert_eq!(preview.versions, labels);
         assert_eq!(preview.row_bound, 2);
         assert_eq!(preview.descending, Some(false));
@@ -170,6 +197,15 @@ fn versioned_native_answers_are_independent_of_wallet() {
                 EbvSemantics::Draft20260912
             }
         );
+        let (algebra, versions) = parse(&text).unwrap();
+        let prepared = PreparedQuery::from_query_with_versions(algebra, versions).unwrap();
+        assert_eq!(take_preparation_count(), 1);
+        let strict =
+            query_prepared_with_budget_detailed(&Graph::new(), &prepared, &preview.engine_budget())
+                .unwrap();
+        assert_eq!(strict.vars, [Variable::new("v").unwrap()]);
+        let expected = vec![vec![Some(oxrdf::Literal::from("Ax").into())]; count];
+        assert_eq!(strict.rows, expected);
         let empty = query(&Graph::new(), &text).unwrap();
         let other = query(&populated(), &text).unwrap();
         assert_eq!(empty.vars, other.vars);
@@ -177,12 +213,34 @@ fn versioned_native_answers_are_independent_of_wallet() {
         assert_eq!(empty.rows.len(), count);
         if count == 1 {
             assert_eq!(empty.rows[0][0], Some(oxrdf::Literal::from("Ax").into()));
+            let plan = Plan::with_schema(&text, 1, 64, columns::WIDE_SCHEMA).unwrap();
+            let actual = plan.program.unwrap().evaluate(&[]).unwrap().1;
+            assert_eq!(actual.select.unwrap().rows, expected);
+            assert_eq!(
+                Plan::bounded(&text, 1, 64).is_ok(),
+                Plan::bounded(body, 1, 64).is_ok()
+            );
+        } else {
+            refuse_live(&text);
         }
     }
 }
 
 #[test]
 fn reductions_and_cuts_have_unambiguous_inputs() {
+    let cut = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+        SELECT (REPLACE('a-b','-','_') AS ?y)
+        WHERE { VALUES ?s { false '0'^^xsd:boolean } }
+        HAVING (sameTerm(MIN(?s), false)) LIMIT 1";
+    let reference = query(&Graph::new(), cut).unwrap();
+    assert_eq!(reference.vars, [Variable::new("y").unwrap()]);
+    assert_eq!(
+        reference.rows,
+        [vec![Some(Term::from(oxrdf::Literal::new_simple_literal(
+            "a_b"
+        )))]]
+    );
+    refuse_live(cut);
     for f in ["MIN", "MAX"] {
         for forms in [
             "false '0'^^<http://www.w3.org/2001/XMLSchema#boolean>",
@@ -195,8 +253,14 @@ fn reductions_and_cuts_have_unambiguous_inputs() {
                     ("REDUCED", ""),
                     ("", "ORDER BY STR(?y)"),
                 ] {
-                    reject(&format!("SELECT {modifier} (REPLACE('a-b','-','_'{flags}) AS ?y)
-                        WHERE {{ VALUES ?s {{ {forms} }} }} HAVING (sameTerm({f}(?s),false)) {tail}"));
+                    let text = format!("SELECT {modifier} (REPLACE('a-b','-','_'{flags}) AS ?y)
+                        WHERE {{ VALUES ?s {{ {forms} }} }} HAVING (sameTerm({f}(?s),false)) {tail}");
+                    reject(&text);
+                    assert_eq!(
+                        ClosedSelectPreview::classify(&text),
+                        Ok(SelectClassification::ReadFreeUnsupported { versions: vec![] })
+                    );
+                    refuse_live(&text);
                 }
             }
         }
@@ -234,7 +298,7 @@ fn reductions_and_cuts_have_unambiguous_inputs() {
         ("SELECT ?x {VALUES ?x {1}} ORDER BY ?x OFFSET 2",0,Some(false)),
         ("SELECT ?x { { SELECT ?x { VALUES ?x {1 2 3} } } }",3,None),
     ] {
-        let c = ClosedSelectPreview::classify(text).unwrap().unwrap_or_else(|| panic!("{text}"));
+        let c = admitted(text);
         assert_eq!((c.row_bound, c.descending), (bound, order));
         let empty = query(&Graph::new(), text).unwrap();
         assert!(empty.rows.len() <= bound);
@@ -250,13 +314,7 @@ fn bounds_apply_before_filter_aggregate_or_limit() {
             "1 ".repeat(n)
         )
     };
-    assert_eq!(
-        ClosedSelectPreview::classify(&values(256))
-            .unwrap()
-            .unwrap()
-            .row_bound,
-        1
-    );
+    assert_eq!(admitted(&values(256)).row_bound, 1);
     reject(&values(257));
     let product = (0..8)
         .map(|i| format!("VALUES ?x{i} {{ {} }} ", "1 ".repeat(16)))
@@ -269,7 +327,7 @@ fn bounds_apply_before_filter_aggregate_or_limit() {
     reject(&format!("SELECT ({} AS ?x) {{}}", "1+".repeat(100) + "1"));
     let mut full = "SELECT ?x { VALUES ?x {1} }".to_owned();
     full.push_str(&" ".repeat(MAX_QUERY_BYTES - full.len()));
-    assert!(ClosedSelectPreview::classify(&full).is_ok());
+    assert_eq!(admitted(&full).row_bound, 1);
     full.push(' ');
     assert_eq!(ClosedSelectPreview::classify(&full), Err(NO));
     let deeply_nested = format!("SELECT ?x {}{}", "{".repeat(8187), "}".repeat(8187));
@@ -279,13 +337,10 @@ fn bounds_apply_before_filter_aggregate_or_limit() {
 
 #[test]
 fn engine_backstop_refuses_numeric_capacity_in_filters() {
-    use sparq_engine::{
-        parse_versioned_query, query_prepared_with_budget_detailed, EvaluationCapacity,
-        PreparedQuery, QueryFailure,
-    };
+    use sparq_engine::{parse_versioned_query, EvaluationCapacity, QueryFailure};
     let text = "SELECT ?x { VALUES ?x {1}
         FILTER(9223372036854775807 + 1 > 9223372036854775807) }";
-    let preview = ClosedSelectPreview::classify(text).unwrap().unwrap();
+    let preview = admitted(text);
     let budget = preview.engine_budget();
     assert_eq!(budget.max_rows, Some(256));
     assert_eq!(budget.max_bytes, Some(16_777_216));
@@ -300,4 +355,223 @@ fn engine_backstop_refuses_numeric_capacity_in_filters() {
             EvaluationCapacity::NumericRepresentation
         ))
     ));
+}
+
+const SCHEMAS: [u64; 6] = [
+    columns::SCHEMA,
+    columns::WIDE_SCHEMA,
+    columns::NUMERIC_SCHEMA,
+    columns::INDEXED_SCHEMA,
+    columns::TEXT_SCHEMA,
+    columns::REFERENCE_SCHEMA,
+];
+
+fn refuse_live(text: &str) {
+    take_preparation_count();
+    for slots in [1, 4] {
+        assert!(
+            matches!(Plan::bounded(text, slots, 64), Err(Error::UnsupportedQuery)),
+            "{text}"
+        );
+        for schema in SCHEMAS {
+            assert!(
+                matches!(
+                    Plan::with_schema(text, slots, 64, schema),
+                    Err(Error::UnsupportedQuery)
+                ),
+                "{text}"
+            );
+            // Setup reconstruction does not use the age shortcut.
+            assert!(
+                matches!(
+                    Program::compile(text, slots, 64, schema, &mut ResourceReport::default()),
+                    Err(Error::UnsupportedQuery)
+                ),
+                "{text}"
+            );
+        }
+    }
+    assert_eq!(take_preparation_count(), 0, "{text}");
+}
+
+#[test]
+fn version_policy_precedes_shortcut_reads_and_setup() {
+    let age = crate::tests::QUERY;
+    for schema in SCHEMAS {
+        for label in ["", "VERSION '1.1'", "VERSION '1.1' VERSION \"1.1\""] {
+            assert!(Plan::with_schema(&format!("{label} {age}"), 1, 64, schema)
+                .unwrap()
+                .is_age_profile());
+        }
+    }
+    for body in [
+        age,
+        "ASK { ?s ?p ?o }",
+        "ASK {}",
+        "SELECT (1 AS ?x) {}",
+        "SELECT ?o { ?s ?p ?o }",
+        "CONSTRUCT { <urn:s> <urn:p> 1 } WHERE {}",
+    ] {
+        for label in [
+            "VERSION '1.2'",
+            "VERSION '1.2-basic'",
+            "VERSION '1.3'",
+            "VERSION '1.2' VERSION '1.1'",
+            "VERSION '1.1' PREFIX e: <urn:e> VERSION '1.2'",
+            r"VERSION '1.\u0031'",
+            r"VERSION '\U00000031.1'",
+            "# x\\u000A VERSION '1.2'\n",
+        ] {
+            refuse_live(&format!("{label} {body}"));
+        }
+    }
+    let reading = "SELECT ?v { ?s <https://schema.org/name> ?v }";
+    let labelled = format!("VERSION '1.2' {reading}");
+    assert_eq!(
+        ClosedSelectPreview::classify(&labelled),
+        Ok(SelectClassification::Reads {
+            versions: vec!["1.2".into()]
+        })
+    );
+    refuse_live(&labelled);
+    refuse_live(r#"SELECT ?s { ?s <urn:p> "caf\u00e9" }"#);
+    take_preparation_count();
+    Plan::with_schema(reading, 1, 64, columns::WIDE_SCHEMA).unwrap();
+    assert_eq!(take_preparation_count(), 0);
+    Plan::with_schema(
+        "VERSION '1.1' SELECT (1 AS ?v) {}",
+        1,
+        64,
+        columns::WIDE_SCHEMA,
+    )
+    .unwrap();
+    assert_eq!(take_preparation_count(), 1);
+}
+
+#[test]
+fn reads_do_not_hide_extensions_and_modifiers_do_not_hide_refusals() {
+    for text in [
+        "SELECT ?x { VALUES ?x {1} LATERAL { VALUES ?y {2} } }",
+        "SELECT (MIN(?x) AS ?m) { { VALUES ?x {1 1.0} } UNION { VALUES ?x {1} } }",
+        "SELECT ?x { VALUES ?x {1} OPTIONAL {VALUES ?y {1} FILTER(?x=?y)} }",
+        "SELECT (SUM(?x) AS ?s) { { SELECT ?x { VALUES ?x {3 1 2} } ORDER BY ?x LIMIT 2 } }",
+        "SELECT ?x { VALUES ?x {'ab' 'cd'} } ORDER BY STRLEN(?x) LIMIT 1",
+        "SELECT (COUNT(?x) AS ?n) { VALUES ?x {1 2} FILTER(true) }",
+        "SELECT (IF(true,'a',ADJUST(1,2)) AS ?v) {}",
+        "SELECT ?v { ?s <https://schema.org/name> ?v FILTER(true || ADJUST(1,2)) }",
+        "ASK { FILTER EXISTS { ?s ?p ?o FILTER (true || ADJUST(1,2)) } }",
+        "ASK { GRAPH ?g { ?s ?p ?o FILTER(true || ADJUST(1,2)) } }",
+        "CONSTRUCT {} WHERE { ?s ?p ?o FILTER(true || ADJUST(1,2)) }",
+    ] {
+        syntax(text);
+        refuse_live(text);
+    }
+    for agg in ["MIN", "MAX", "SUM", "AVG", "COUNT"] {
+        refuse_live(&format!(
+            "SELECT ({agg}(?x) AS ?v) {{ VALUES ?x {{1 UNDEF}} }}"
+        ));
+    }
+}
+
+#[test]
+fn order_keys_and_group_aliases_match_independent_typed_answers() {
+    let number = |i: i64| Some(Term::from(oxrdf::Literal::from(i)));
+    for (text, expected) in [
+        ("SELECT ?v { VALUES ?v { 9007199254740993 9007199254740992 UNDEF } } ORDER BY ?v LIMIT 2",
+            vec![vec![None], vec![number(9007199254740992)]]),
+        ("SELECT DISTINCT ?v {VALUES ?v { 2 1 2 UNDEF }} ORDER BY DESC(?v)",
+            vec![vec![number(2)], vec![number(1)], vec![None]]),
+        ("SELECT (COUNT(*) AS ?n) {VALUES ?x {1 1 2}} GROUP BY (?x AS ?k) HAVING (?k=1)",
+            vec![vec![number(2)]]),
+        ("SELECT ?k (COUNT(*) AS ?n) {VALUES ?x {1 1 2} BIND(?x AS ?k)} GROUP BY ?k HAVING (?k=1)",
+            vec![vec![number(1),number(2)]]),
+        ("SELECT ?k (COUNT(*) AS ?n) {VALUES ?x {1 1 2}} GROUP BY (?x AS ?k) HAVING (?k=1)",
+            vec![vec![number(1),number(2)]]),
+    ] {
+        let profile = admitted(text);
+        let (tree,labels) = parse(text).unwrap();
+        let prepared = PreparedQuery::from_query_with_versions(tree,labels).unwrap();
+        let actual = query_prepared_with_budget_detailed(&Graph::new(),&prepared,&profile.engine_budget()).unwrap();
+        assert_eq!(actual.rows,expected, "{text}");
+        let plan = Plan::with_schema(text,1,64,columns::WIDE_SCHEMA).unwrap_or_else(|e| panic!("{text} {e:?}"));
+        assert_eq!(plan.program.unwrap().evaluate(&[]).unwrap().1.select.unwrap().rows, expected, "{text}");
+    }
+    for text in [
+        "SELECT ?v {VALUES ?v {1 1.0} BIND(1 AS ?z)} ORDER BY ?v",
+        "SELECT (?x AS ?v) {VALUES ?x {1 '1'}} ORDER BY ?v",
+    ] {
+        admitted(text);
+        for schema in SCHEMAS {
+            assert!(Plan::with_schema(text, 1, 64, schema).is_err(), "{text}");
+        }
+    }
+}
+
+#[test]
+fn source_nesting_is_limited_before_algebra_simplification() {
+    for opener in ["{", "(", "ABS("] {
+        let wrap = |n: usize| {
+            if opener == "{" {
+                format!("SELECT * {}{}", "{".repeat(n), "}".repeat(n))
+            } else {
+                format!(
+                    "SELECT ({}1{} AS ?x) {{}}",
+                    opener.repeat(n - 1),
+                    ")".repeat(n - 1)
+                )
+            }
+        };
+        let at_limit = wrap(DEPTH);
+        nesting::check(&at_limit).unwrap();
+        parse(&at_limit).unwrap();
+        let above = wrap(DEPTH + 1);
+        assert_eq!(nesting::check(&above), Err(NO));
+        assert_eq!(ClosedSelectPreview::classify(&above), Err(NO));
+        refuse_live(&above);
+    }
+    let extra = "(".repeat(DEPTH + 1);
+    for value in [
+        format!("'{extra}'"),
+        format!("\"{extra}\""),
+        format!("'''\\'{extra}'''"),
+        format!("\"\"\"\\\"{extra}\"\"\""),
+        format!("<urn:{extra}>"),
+    ] {
+        admitted(&format!("SELECT ({value} AS ?x) {{}} # {extra}"));
+    }
+    admitted("PREFIX : <urn:p> SELECT (:a\\#b\\( AS ?x) { FILTER(1 < 2) }");
+    // As in IRIREF_TOKEN, a '<' with a complete IRI before the next
+    // delimiter cannot introduce a comparison, even without spaces.
+    let comparison = |n: usize, separator: &str| {
+        format!(
+            "SELECT (1<{}2{}{separator}3>1 AS ?x) {{}}",
+            "(".repeat(n),
+            ")".repeat(n)
+        )
+    };
+    let iri = comparison(DEPTH, "&&");
+    assert!(nesting::check(&iri).is_ok());
+    assert!(SparqlParser::new().parse_query(&iri).is_err());
+    parse(&comparison(DEPTH - 1, " && ")).unwrap();
+    assert_eq!(nesting::check(&comparison(DEPTH, " && ")), Err(NO));
+    assert_eq!(nesting::check(&comparison(DEPTH, "||")), Err(NO));
+}
+
+#[test]
+fn check_order_refuses_mixed_typed_cells() {
+    let number = Some(Term::from(oxrdf::Literal::from(1)));
+    let string = Some(Term::from(oxrdf::Literal::from("1")));
+    assert_eq!(check_order(&[vec![None], vec![number.clone()]]), Ok(()));
+    assert_eq!(
+        check_order(&[vec![number.clone()], vec![string.clone()]]),
+        Err(NO)
+    );
+    assert_eq!(check_order(&[vec![string], vec![number]]), Err(NO));
+    assert_eq!(check_order(&[vec![None, None]]), Err(NO));
+    assert_eq!(
+        check_order(&[vec![Some(Term::NamedNode(
+            oxrdf::NamedNode::new("urn:a").unwrap()
+        ))]]),
+        Err(NO)
+    );
 }

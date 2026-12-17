@@ -226,9 +226,21 @@ impl ZkTrace {
 
 thread_local! {
     static ENABLED: Cell<bool> = const { Cell::new(false) };
+    static PREPARATIONS: Cell<usize> = const { Cell::new(0) };
     /// Depth of FILTER (NOT) EXISTS evaluation (step/filter suppression).
     static EXISTS_DEPTH: Cell<u32> = const { Cell::new(0) };
     static STATE: RefCell<State> = RefCell::new(State::default());
+}
+
+pub(crate) fn record_preparation() {
+    PREPARATIONS.with(|n| n.set(n.get().saturating_add(1)));
+}
+
+/// Count and reset this thread's algebra preparation attempts, including
+/// rejected VERSION declarations. For tests of pre-evaluation checks.
+#[doc(hidden)]
+pub fn take_preparation_count() -> usize {
+    PREPARATIONS.with(|n| n.replace(0))
 }
 
 /// One pattern's accumulating input set. Terms are materialized at record

@@ -1,11 +1,11 @@
-use crate::plan::{Program, ResourceReport};
+use crate::plan::{ExactQuery, Program, ResourceReport};
 use crate::{Digest, Error, Result};
 use oxrdf::NamedNode;
 use sha2::{Digest as _, Sha256};
 use spargebra::{
     algebra::{Expression as E, GraphPattern as G},
     term::{NamedNodePattern as N, TermPattern as T, Variable},
-    Query, SparqlParser,
+    Query,
 };
 use sparq_merkle_suite::{columns, metadata::multikey};
 use sparq_zk::sig::PublicKey;
@@ -276,31 +276,33 @@ impl Plan {
         if !(1..=MAX_SLOTS as u8).contains(&slots) || max == 0 {
             return Err(Error::Capacity);
         }
-        if let Ok(plan) = Self::age(text) {
+        let parsed = ExactQuery::parse(text)?;
+        if let Ok(plan) = Self::age_query(parsed.query()) {
             return Ok(plan);
         }
         Ok(Self {
-            program: Some(Arc::new(Program::compile(
-                text, slots, max, schema, report,
+            program: Some(Arc::new(Program::compile_parsed(
+                parsed, slots, max, schema, report,
             )?)),
             cutoff: 10101,
             view: View::Default,
         })
     }
+    #[cfg(test)]
     pub(crate) fn age(text: &str) -> Result<Self> {
+        Self::age_query(ExactQuery::parse(text)?.query())
+    }
+    fn age_query(query: &Query) -> Result<Self> {
         use Error::UnsupportedQuery as Refuse;
-        if text.len() > 16384 {
-            return Err(Refuse);
-        }
         let Query::Ask {
             dataset: None,
             pattern,
             ..
-        } = SparqlParser::new().parse_query(text).map_err(|_| Refuse)?
+        } = query
         else {
             return Err(Refuse);
         };
-        let mut body = match &pattern {
+        let mut body = match pattern {
             G::Project { inner, .. } => inner.as_ref(),
             other => other,
         };

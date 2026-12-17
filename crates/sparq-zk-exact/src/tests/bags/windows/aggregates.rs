@@ -177,13 +177,32 @@ fn distinct_uses_the_same_typed_identity_for_stored_and_computed_terms() {
     ] {
         let expr = format!("IF(?v = 0, ?k, xsd:{dt}(?k))");
         let count = format!("COUNT(DISTINCT {expr})");
-        for (body, folded) in [
-            (format!("?s :p ?v . VALUES ?k {{ {k} }}"), false),
-            (format!("VALUES (?v ?k) {{ (0 {k}) (1 {k}) }}"), true),
+        let constant = format!("VALUES (?v ?k) {{ (0 {k}) (1 {k}) }}");
+        let q = format!("{PREFIX}{XSD}SELECT ({count} AS ?n) {{ {constant} }}");
+        assert!(matches!(
+            Plan::with_schema(&q, 1, 64, columns::NUMERIC_SCHEMA),
+            Err(Error::UnsupportedQuery)
+        ));
+        // The closed profile counts only direct columns. Check both term
+        // spellings there and computed identity in the ordinary planner.
+        let canonical = if n == 2 { "1" } else { k };
+        let (r, folded) = check(
+            &format!("SELECT (COUNT(DISTINCT ?k) AS ?n) {{ VALUES ?k {{ {k} {canonical} }} }}"),
+            &doc,
+        );
+        assert!(r.explain().public_projection);
+        assert_eq!(
+            folded.statement.release.select.as_ref().unwrap().rows,
+            [vec![Some(oxrdf::Literal::from(n).into())]]
+        );
+        disagree(&r, &folded, 0, Some(3 - n));
+        for body in [
+            format!("?s :p ?v . VALUES ?k {{ {k} }}"),
+            format!("{constant} FILTER EXISTS {{ <urn:a> :p ?source }}"),
         ] {
             let (r, p) = check(&format!("SELECT ({count} AS ?n) {{ {body} }}"), &doc);
             let preview = Plan::explain(&r.query, 1, 64, columns::NUMERIC_SCHEMA);
-            assert_eq!(preview.public_projection, folded);
+            assert!(!preview.public_projection);
             assert_eq!(
                 p.statement.release.select.as_ref().unwrap().rows,
                 [vec![Some(oxrdf::Literal::from(n).into())]]
@@ -212,8 +231,18 @@ fn distinct_uses_the_same_typed_identity_for_stored_and_computed_terms() {
 #[test]
 fn exhausted_coalesce_retains_errors_in_aggregates_and_having() {
     let doc = issue(1, &[("a", "0", "integer"), ("b", "1", "integer")]);
-    for body in ["?s :p ?v", "VALUES ?v { 0 1 }"] {
-        let expr = "COALESCE(IF(?v = 0, 1 / 0, 1), 1 / 0)";
+    let expr = "COALESCE(IF(?v = 0, 1 / 0, 1), 1 / 0)";
+    let earlier = format!(
+        "{PREFIX}{XSD}SELECT (SUM({expr}) AS ?s) (AVG({expr}) AS ?a) {{ VALUES ?v {{ 0 1 }} }}"
+    );
+    assert!(matches!(
+        Plan::with_schema(&earlier, 1, 64, columns::NUMERIC_SCHEMA),
+        Err(Error::UnsupportedQuery)
+    ));
+    for body in [
+        "?s :p ?v",
+        "VALUES ?v { 0 1 } FILTER EXISTS { <urn:a> :p ?source }",
+    ] {
         let (r, p) = check(
             &format!("SELECT (SUM({expr}) AS ?s) (AVG({expr}) AS ?a) {{ {body} }}"),
             &doc,

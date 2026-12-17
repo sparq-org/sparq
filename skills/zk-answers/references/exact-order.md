@@ -24,7 +24,7 @@ It certifies neither randomness nor the rank of the member. An empty group
 has no sample. A holder can choose which groups pass HAVING or a later FILTER,
 which rows survive a cut and hence an outer COUNT. Rely only on the existence of
 an eligible choice. Repeated draws can reveal additional members or frequencies.
-A closed public SAMPLE uses the least term identity.
+A read-free SELECT containing SAMPLE or GROUP_CONCAT is refused.
 
 To reproduce the window in the plain engine, use
 `sparq-core/compact-index`. Sort the
@@ -100,22 +100,31 @@ Use this separate structural check before considering native evaluation.
 It never evaluates a query, selects a wallet or switches proof methods.
 Success gives no evidence of credential possession or of a fact about a
 credential. It does not guarantee admission, bounded expression work,
-deterministic output or a supported proof. The v11 planner is unchanged.
+deterministic output or a supported proof.
+
+The v11 planner checks the original query before using the age shortcut,
+rebuilding a setup or choosing a layout. On every form and schema omit
+VERSION or use only `1.1`. ADJUST calls refuse even in a skipped arm of a
+data-reading query. Use literal UTF-8. Both classifiers refuse `\u` and `\U`
+anywhere, including in comments. A read-free SELECT must pass the structural
+screen on every schema. A data read goes to the ordinary planner.
 
 ```rust
-let preview = sparq_zk_exact::ClosedSelectPreview::classify(
+use sparq_zk_exact::{ClosedSelectPreview, SelectClassification};
+let SelectClassification::Admitted(preview) = ClosedSelectPreview::classify(
     "VERSION '1.1' SELECT ?x { VALUES ?x { 3 1 1 } } ORDER BY ?x LIMIT 2",
-).unwrap().expect("closed SELECT");
+).unwrap() else { panic!("expected a constant query") };
 assert_eq!(preview.versions, ["1.1"]);
 assert_eq!(preview.row_bound, 2);
 assert_eq!(preview.descending, Some(false));
 assert!(preview.engine_budget().strict_numeric_capacity);
 ```
 
-Only `Ok(Some(preview))` passes the structural screen. `Ok(None)` indicates
-a data access such as GRAPH, a dataset clause or EXISTS. A UNION of two
-constant tables reads no data but falls outside this profile, so it returns
-an error. Neither outcome selects a different method.
+Only `Admitted(preview)` passes the structural screen. `Reads { versions }`
+indicates a data access such as GRAPH, a dataset clause or EXISTS.
+`ReadFreeUnsupported { versions }` covers constant queries outside the
+profile, including UNION of VALUES. Syntax errors, unsupported labels,
+over-limit source nesting and non-SELECT forms return an error.
 
 `versions` preserves declarations in order. `ebv` identifies only the
 effective Boolean value rule. The default and 1.1 give `Rec2013`. Both
@@ -124,23 +133,28 @@ and Unicode escape markers anywhere in the source refuse.
 
 Start with the empty pattern or constant VALUES. Projection, aliases,
 filters, DISTINCT and grouping must preserve independence throughout.
-Use COUNT(*) or COUNT on a constant or a fully bound VALUES column.
+Use COUNT(*) or COUNT on a literal, IRI or a fully bound VALUES column.
+A column aggregate requires VALUES as the immediate child of the group.
+Even FILTER(true) between the two prevents admission. Arithmetic expressions
+are permitted outside those aggregates. Join, LeftJoin (OPTIONAL), Lateral,
+Union and Minus are the excluded binary graph operators.
 MIN, MAX, SUM and AVG require direct canonical signed integer columns
 without UNDEF. For SUM and AVG the sum of absolute values must fit a signed
-64-bit integer. The check rejects binary operators, graph access, paths,
+64-bit integer. The check rejects graph access, paths,
 dataset clauses, external or volatile calls, EXISTS, REDUCED, triple terms
-and directional literals, even in unused branches. The preview rejects
-ADJUST even if another dependency enables the parser's `sep-0002` feature.
+and directional literals, even in unused branches. Plans reject ADJUST on
+every query form, including calls skipped by short-circuit evaluation.
 
-The source limit is 16,384 bytes. Algebra and expressions share a depth
+The source limit is 16,384 bytes. A scan limits nested delimiters to 96
+before parsing, skipping strings, IRIs and comments. Algebra and expressions share a depth
 limit of 96. Use at most 16 columns per projection or VALUES block and
 256 rows at each node before cuts. `row_bound` includes duplicates.
 `descending` is `None` for a bag. Order only the sole projected variable.
 LIMIT or OFFSET must be outermost. The bare key must come from a VALUES
 column through at most filters and DISTINCT. Check its entire domain,
 including discarded rows, for canonical integers or simple strings,
-allowing UNDEF. A computed order without a cut still requires checking
-the full output separately.
+allowing UNDEF. For every unsliced order, check the same domain over
+the complete output at evaluation, including computed keys.
 
 `engine_budget()` returns the selected Boolean rules, strict numeric
 capacity and cooperative limits of 256 rows and 16 MiB. Apply it only
@@ -187,9 +201,8 @@ refuses admission. Use a positive minimum for Boolean values projected
 with AND, OR, IF or NOT. AND and OR combining FILTER tests alone do not
 impose this minimum. An evaluated NOT test does.
 
-For closed MIN and MAX on wide schemas use a variable directly over
-VALUES with canonical `xsd:integer` terms in the signed 64-bit range
-or UNDEF. For example, `MIN(?x)` over `VALUES ?x { 1 2 1 }` qualifies.
+For closed MIN and MAX on every schema use a variable directly over
+VALUES with bound canonical `xsd:integer` terms in the signed 64-bit range. For example, `MIN(?x)` over `VALUES ?x { 1 2 1 }` qualifies.
 Other inputs are refused before evaluation because an equal-value tie
 could change a later expression such as HAVING. This restriction keeps
 the same RDF term regardless of which equal occurrence wins.
@@ -204,7 +217,14 @@ Check `Request::explain()` before generating setup.
   A formerly ordinary query tries that layout first. If lowering fails,
   `ordinary_failure` reports the reason even when folding succeeds and
   `first_failure` is empty. If a development build used a different
-  layout, regenerate its setup, pin and stored requests.
+  layout, regenerate its setup, pin and stored requests. This includes
+  development builds that placed unbound cells in sorted order inside
+  a folded leaf and queries affected by corrected GROUP BY aliases.
+  The registered leaf precedes the final order. When it mixes bound and
+  unbound cells, the planner charges and evaluates the unordered input
+  as well. It checks the final sequence against the original query.
+  An unordered FILTER that skips an expanded pattern by short-circuiting
+  refuses when the previous layouts could disagree on the minimum.
 - Before native execution, each intermediate lexical value and annotation must
   fit 16,384 bytes. The shared 100,000-unit work limit includes estimated
   expression bytes across all possible input rows, including duplicates,

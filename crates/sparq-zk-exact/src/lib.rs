@@ -5,7 +5,8 @@ mod admission;
 mod artifacts;
 mod plan;
 pub use plan::{
-    ClosedSelectPreview, Construct, Intermediate, ResourceReport, Select, Width, WidthEncoding,
+    ClosedSelectPreview, Construct, Intermediate, ResourceReport, Select, SelectClassification,
+    Width, WidthEncoding,
 };
 mod r1cs;
 mod relation;

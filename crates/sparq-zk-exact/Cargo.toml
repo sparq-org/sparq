@@ -14,7 +14,8 @@ sparq-substrate = { path = "../sparq-substrate", default-features = false, featu
 sparq-merkle-suite = { path = "../sparq-merkle-suite" }
 sparq-zk = { path = "../sparq-zk" }
 sparq-canon = { path = "../sparq-canon" }
-spargebra.workspace = true
+# Match the full function enum in every build. Exact queries reject ADJUST.
+spargebra = { workspace = true, features = ["sep-0002"] }
 ark-groth16 = { version = "0.6", features = ["parallel"] }
 ark-bn254 = "0.6"
 ark-ed-on-bn254 = "0.6"
@@ -37,5 +38,3 @@ rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 tempfile = "3"
-# Check the complete Function enum without expanding the public query grammar.
-spargebra = { workspace = true, features = ["sep-0002"] }

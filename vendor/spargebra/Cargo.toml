@@ -21,7 +21,7 @@ rust-version = "1.87"
 # so `use spargebra::..` is unchanged and published sparq crates keep the patches instead
 # of silently resolving the unpatched upstream crate.
 name = "sparq-spargebra"
-version = "0.4.7"
+version = "0.4.8"
 authors = ["Tpt <thomas@pellissier-tanon.fr>", "sparq contributors"]
 build = false
 autolib = false

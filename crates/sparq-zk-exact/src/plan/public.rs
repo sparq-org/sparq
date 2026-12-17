@@ -6,18 +6,11 @@ use super::*;
 
 mod budget;
 mod classify;
-pub use classify::ClosedSelectPreview;
+pub(crate) use classify::ExactQuery;
+pub use classify::{ClosedSelectPreview, SelectClassification};
 mod pattern;
 use budget::Budget;
-
-#[cfg(test)]
-thread_local! {
-    pub(crate) static PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-fn pure(e: &E) -> bool {
-    pure_node(e, pure)
-}
+pub(super) use classify::check_order;
 
 fn pure_node(e: &E, child: impl Fn(&E) -> bool) -> bool {
     use E::*;
@@ -46,110 +39,25 @@ fn pure_node(e: &E, child: impl Fn(&E) -> bool) -> bool {
 
 fn allowed_call(f: &Function, args: &[E]) -> bool {
     use Function::*;
-    macro_rules! simple {
-        () => {
-            Str | Lang
-                | LangMatches
-                | Datatype
-                | Iri
-                | Abs
-                | Ceil
-                | Floor
-                | Round
-                | Concat
-                | SubStr
-                | StrLen
-                | UCase
-                | LCase
-                | EncodeForUri
-                | Contains
-                | StrStarts
-                | StrEnds
-                | StrBefore
-                | StrAfter
-                | Year
-                | Month
-                | Day
-                | Hours
-                | Minutes
-                | Seconds
-                | Timezone
-                | Tz
-                | StrLang
-                | StrDt
-                | IsIri
-                | IsBlank
-                | IsLiteral
-                | IsNumeric
-        };
-    }
-    let allowed = if let Custom(n) = f {
-        matches!(
+    match f {
+        Str | Lang | LangMatches | Datatype | Iri | Abs | Ceil | Floor | Round | Concat
+        | SubStr | StrLen | UCase | LCase | EncodeForUri | Contains | StrStarts | StrEnds
+        | StrBefore | StrAfter | Year | Month | Day | Hours | Minutes | Seconds | Timezone | Tz
+        | StrLang | StrDt | IsIri | IsBlank | IsLiteral | IsNumeric => true,
+        Regex | Replace => pattern::accepts(f, args),
+        Sha256 | Sha384 | Sha512 => matches!(args, [E::Literal(_)]),
+        Custom(n) => matches!(
             n.as_str().strip_prefix("http://www.w3.org/2001/XMLSchema#"),
             Some("integer" | "decimal" | "float" | "double" | "boolean" | "string" | "dateTime")
-        )
-    } else if matches!(f, Regex | Replace) {
-        pattern::accepts(f, args)
-    } else if matches!(f, Sha256 | Sha384 | Sha512) {
-        matches!(args, [E::Literal(_)])
-    } else {
-        matches!(f, simple!())
-    };
-    // Function::Adjust exists only when another crate enables SEP 0002.
-    // Compile the exhaustive match with all variants in the test build.
-    // New functions must be classified here and default to refusal above.
-    #[cfg(test)]
-    match f {
-        simple!() => assert!(allowed),
-        Regex | Replace | Sha256 | Sha384 | Sha512 | Custom(_) => (),
+        ),
         BNode | Rand | Now | Uuid | StrUuid | Md5 | Sha1 | Triple | Subject | Predicate
-        | Object | IsTriple | LangDir | HasLang | HasLangDir | StrLangDir | Adjust => {
-            assert!(!allowed)
-        }
-    }
-    allowed
-}
-
-fn closed(g: &G, depth: usize) -> bool {
-    if depth > 96 {
-        return false;
-    }
-    let child = |a| closed(a, depth + 1);
-    match g {
-        G::Bgp { patterns } => patterns.is_empty(),
-        G::Values {
-            variables,
-            bindings,
-        } => variables.len() <= 16 && bindings.len() <= 256,
-        G::Project { inner, variables } => variables.len() <= 16 && child(inner),
-        G::Extend {
-            inner, expression, ..
-        }
-        | G::Filter {
-            inner,
-            expr: expression,
-        } => pure(expression) && child(inner),
-        G::Distinct { inner } => child(inner),
-        G::Group {
-            inner, aggregates, ..
-        } => {
-            child(inner)
-                && aggregates.iter().all(|(_, a)| match a {
-                    A::CountSolutions { .. } => true,
-                    A::FunctionCall {
-                        name: F::Count | F::Sum | F::Avg | F::Min | F::Max,
-                        expr,
-                        ..
-                    } => pure(expr),
-                    _ => false,
-                })
-        }
-        _ => false,
+        | Object | IsTriple | LangDir | HasLang | HasLangDir | StrLangDir | Adjust => false,
     }
 }
 
 pub(super) struct Closed {
     pub ordinary: bool,
+    pub sliced: bool,
     pub order: Option<bool>,
     pub result: sparq_engine::QueryResult,
     selection: bool,
@@ -185,39 +93,54 @@ impl Closed {
     }
 }
 
-pub(super) fn inspect(query: &Query, report: &mut ResourceReport) -> Result<Option<Closed>> {
+pub(super) fn inspect(
+    query: &Query,
+    versions: &[String],
+    report: &mut ResourceReport,
+) -> Result<Closed> {
     let Query::Select {
         pattern,
         dataset: None,
         base_iri,
     } = query
     else {
-        return Ok(None);
+        return Err(NO);
     };
-    // Recognize only a terminal order on the sole projected column. Remove
-    // it from a copy for the no-read walk, never from the engine query.
-    let mut core = pattern.clone();
+    // The structural check already validated the order and the domain
+    // before a cut. Charge all input rows. A cut keeps its ordinary layout.
+    let sliced = matches!(pattern, G::Slice { .. });
+    let mut core = if let G::Slice { inner, .. } = pattern {
+        inner.as_ref().clone()
+    } else {
+        pattern.clone()
+    };
     let order = match &mut core {
         G::Distinct { inner } => take_order(inner, true),
         other => take_order(other, true),
     };
-    if !closed(&core, 0) {
-        return Ok(None);
-    }
     let budget = Budget::measure(&core, base_iri.as_ref().map_or(0, |b| b.as_str().len()));
     budget.check(report)?;
-    #[cfg(test)]
-    PREPARATIONS.with(|n| n.set(n.get() + 1));
-    let prepared = sparq_engine::PreparedQuery::from_query_with_versions(query.clone(), vec![])
-        .map_err(|_| NO)?;
-    let result =
-        sparq_engine::query_prepared(&sparq_core::Graph::new(), &prepared).map_err(|_| NO)?;
-    Ok(Some(Closed {
+    if order.is_none() && budget.skipped_pattern {
+        return Err(NO);
+    }
+    let result = evaluate(query, versions)?;
+    if order.is_some() {
+        check_order(&result.rows)?;
+    }
+    Ok(Closed {
+        sliced,
         ordinary: budget.ordinary || order.is_some(),
         selection: budget.selection,
         order,
         result,
-    }))
+    })
+}
+
+pub(super) fn evaluate(query: &Query, versions: &[String]) -> Result<sparq_engine::QueryResult> {
+    let prepared =
+        sparq_engine::PreparedQuery::from_query_with_versions(query.clone(), versions.to_vec())
+            .map_err(|_| NO)?;
+    sparq_engine::query_prepared(&sparq_core::Graph::new(), &prepared).map_err(|_| NO)
 }
 
 pub(super) fn fold(result: &sparq_engine::QueryResult, compiler: &mut Compiler) -> Result<Node> {
@@ -395,10 +318,13 @@ fn native_agreement_checks_the_sequence_or_joint_bag() {
         ),
         ("SELECT ?x { VALUES ?x { 1 2 1 } } ORDER BY ?x", true),
     ] {
-        let query = SparqlParser::new().parse_query(q).unwrap();
-        let native = inspect(&query, &mut ResourceReport::default())
-            .unwrap()
-            .unwrap();
+        let parsed = ExactQuery::parse(q).unwrap();
+        let native = inspect(
+            &parsed.query,
+            &parsed.versions,
+            &mut ResourceReport::default(),
+        )
+        .unwrap();
         let p = Program::compile(
             q,
             1,

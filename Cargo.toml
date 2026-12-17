@@ -113,7 +113,7 @@ oxrdfxml = { version = "0.2", features = ["rdf-12"] }
 # published sparq crates keep the SPARQ-PATCHES.md fixes — §8 (recursion-depth DoS cap) and
 # §10 (`MULTIPLICITY()`, used by sparq-engine) above all. A plain `spargebra = "0.4"` would
 # build against upstream 0.4.6 on crates.io and lose them.
-spargebra = { package = "sparq-spargebra", version = "0.4.7", path = "vendor/spargebra", features = ["sparql-12", "sep-0006"] }
+spargebra = { package = "sparq-spargebra", version = "0.4.8", path = "vendor/spargebra", features = ["sparql-12", "sep-0006"] }
 # The Python bridge and sparq-arrow exchange RecordBatch and Schema directly.
 arrow-array = "60"
 arrow-schema = "60"

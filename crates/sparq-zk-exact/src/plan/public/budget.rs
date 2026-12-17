@@ -64,7 +64,10 @@ impl Size {
 pub(in crate::plan) struct Budget {
     pub(super) ordinary: bool,
     pub(super) selection: bool,
-    ambiguous_extremum: bool,
+    // Some development templates folded the whole FILTER while others
+    // lowered the live arm. Do not reuse either shape in that case.
+    pub(super) skipped_pattern: bool,
+    expanded_patterns: usize,
     base: usize,
     peak: usize,
     work: usize,
@@ -85,9 +88,6 @@ impl Budget {
         report.check("public intermediate bytes", self.peak, MAX_QUERY_BYTES)?;
         report.work = self.work;
         report.check("work", self.work, 100_000)?;
-        if self.ambiguous_extremum {
-            return Err(NO);
-        }
         Ok(())
     }
 
@@ -162,10 +162,7 @@ impl Budget {
                             let input = self.expr(expr, rows);
                             match name {
                                 F::Count => bytes(3),
-                                F::Min | F::Max => {
-                                    self.ambiguous_extremum |= !unambiguous(inner, expr);
-                                    input
-                                }
+                                F::Min | F::Max => input,
                                 F::Sum => number(input.scale),
                                 F::Avg => number(input.scale.max(18)),
                                 _ => bytes(usize::MAX),
@@ -191,9 +188,11 @@ impl Budget {
         if let E::And(a, b) | E::Or(a, b) = e {
             self.test(a, rows);
             let before = self.selection;
+            let patterns = self.expanded_patterns;
             self.test(b, rows);
             if boolean_literal(a) == Some(matches!(e, E::Or(..))) {
                 self.selection = before;
+                self.skipped_pattern |= patterns != self.expanded_patterns;
             }
             self.charge(bytes(5), rows);
         } else {
@@ -263,8 +262,9 @@ impl Budget {
         use Function::*;
         let sizes = args.iter().map(|x| self.expr(x, rows)).collect::<Vec<_>>();
         let first = sizes.first().copied().unwrap_or_default();
-        if matches!(f, Regex | Replace) {
-            self.ordinary |= !text::original_fold(f, args);
+        if matches!(f, Regex | Replace) && !text::original_fold(f, args) {
+            self.expanded_patterns += 1;
+            self.ordinary = true;
         }
         let expand = |factor| Size {
             lexical: first.lexical.saturating_mul(factor),
@@ -316,33 +316,4 @@ impl Budget {
             _ => bytes(usize::MAX),
         }
     }
-}
-
-// The native engine may choose the first term in a value tie, while the
-// exact aggregate orders peers by identity. Require a domain in which
-// equal values have identical terms, before HAVING or any other consumer.
-fn unambiguous(inner: &G, expr: &E) -> bool {
-    let (
-        G::Values {
-            variables,
-            bindings,
-        },
-        E::Variable(v),
-    ) = (inner, expr)
-    else {
-        return false;
-    };
-    let Some(i) = variables.iter().position(|name| name == v) else {
-        return false;
-    };
-    bindings.iter().all(|row| match row.get(i) {
-        Some(None) => true,
-        Some(Some(GroundTerm::Literal(l))) => {
-            l.datatype() == oxrdf::vocab::xsd::INTEGER
-                && l.value()
-                    .parse::<i64>()
-                    .is_ok_and(|n| n.to_string() == l.value())
-        }
-        _ => false,
-    })
 }

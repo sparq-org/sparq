@@ -1689,13 +1689,12 @@ parser! {
 
         rule GroupClause() -> (Vec<Variable>, Vec<(Expression,Variable)>) = i("GROUP") _ i("BY") _ c:GroupCondition_item()+ {
             let mut projections: Vec<(Expression,Variable)> = Vec::new();
-            let clauses = c.into_iter().map(|(e, vo)| {
-                if let Expression::Variable(v) = e {
-                    v
-                } else {
-                    let v = vo.unwrap_or_else(variable);
-                    projections.push((e, v.clone()));
-                    v
+            let clauses = c.into_iter().map(|condition| match condition {
+                (Expression::Variable(v), None) => v,
+                (expr, alias) => {
+                    let key = alias.unwrap_or_else(variable);
+                    projections.push((expr, key.clone()));
+                    key
                 }
             }).collect();
             (clauses, projections)

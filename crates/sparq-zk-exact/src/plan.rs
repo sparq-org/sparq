@@ -20,9 +20,8 @@ mod product;
 mod projection;
 mod promotion;
 mod public;
-pub use public::ClosedSelectPreview;
-#[cfg(test)]
-pub(crate) use public::PREPARATIONS;
+pub(crate) use public::ExactQuery;
+pub use public::{ClosedSelectPreview, SelectClassification};
 mod resources;
 mod text;
 pub use graph::Construct;
@@ -1448,16 +1447,28 @@ impl Program {
         profile: u64,
         report: &mut ResourceReport,
     ) -> Result<Self> {
-        if source.len() > MAX_QUERY_BYTES || !(1..=4).contains(&slots) || max == 0 {
+        Self::compile_parsed(ExactQuery::parse(source)?, slots, max, profile, report)
+    }
+
+    pub(crate) fn compile_parsed(
+        parsed: ExactQuery<'_>,
+        slots: u8,
+        max: u32,
+        profile: u64,
+        report: &mut ResourceReport,
+    ) -> Result<Self> {
+        if !(1..=4).contains(&slots) || max == 0 {
             return Err(NO);
         }
-        let mut query = SparqlParser::new()
-            .with_preserved_path_sequences()
-            .parse_query(source)
-            .map_err(|_| NO)?;
+        let ExactQuery {
+            source,
+            mut query,
+            versions,
+            closed: read_free,
+        } = parsed;
         let wide = profile != sparq_merkle_suite::columns::SCHEMA;
-        let closed = if wide {
-            public::inspect(&query, report)?
+        let closed = if wide && read_free {
+            Some(public::inspect(&query, &versions, report)?)
         } else {
             None
         };
@@ -1482,10 +1493,24 @@ impl Program {
                     *report = ordinary;
                     return native.confirm(lowered);
                 }
+                Err(e) if native.sliced => return Err(e),
                 Err(e) => {
                     report.ordinary_failure =
                         Some(ordinary.first_failure.unwrap_or_else(|| format!("{e:?}")))
                 }
+            }
+        }
+        // The registered v11 folded leaf precedes the final order. In a
+        // single column only unbound positions affect the wiring. Recover
+        // them from the un-ordered query when both kinds of cell occur.
+        // Always confirm the final sequence against the untouched query.
+        let mut original_rows = None;
+        if let Some(native) = closed.as_ref().filter(|_| public_order.is_some()) {
+            let bound = native.result.rows.iter().flatten().flatten().count();
+            if bound != 0 && bound != native.result.rows.len() {
+                report.work = report.work.saturating_mul(2);
+                report.check("work", report.work, 100_000)?;
+                original_rows = Some(public::evaluate(&query, &versions)?);
             }
         }
         let lowered = Self::lower(
@@ -1494,11 +1519,19 @@ impl Program {
             max,
             Compiler::new(report, profile, slots),
             closed.as_ref().map_or(public_order, |n| n.order),
-            closed.as_ref().map(|n| &n.result),
+            original_rows
+                .as_ref()
+                .or_else(|| closed.as_ref().map(|n| &n.result)),
         )?;
         match closed {
             Some(native) => native.confirm(lowered),
-            None => Ok(lowered.0),
+            None => {
+                if read_free && lowered.0.ordered_result() {
+                    let select = lowered.1.and_then(|a| a.select).ok_or(NO)?;
+                    public::check_order(&select.rows)?;
+                }
+                Ok(lowered.0)
+            }
         }
     }
 

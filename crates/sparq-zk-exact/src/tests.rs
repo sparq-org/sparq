@@ -6,7 +6,7 @@ use sparq_merkle_suite::{
     poseidon::keypair_from_seed,
 };
 
-const QUERY: &str = r#"PREFIX schema: <https://schema.org/> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+pub(crate) const QUERY: &str = r#"PREFIX schema: <https://schema.org/> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 ASK { ?driver schema:birthDate ?dob . FILTER(?dob <= "2009-05-23"^^xsd:date) }"#;
 struct Clock(std::cell::Cell<u64>);
 impl service::ReleaseClock for Clock {

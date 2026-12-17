@@ -2338,7 +2338,7 @@ version = "0.1.8"
 
 [[package]]
 name = "sparq-spargebra"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "oxilangtag",
  "oxiri",

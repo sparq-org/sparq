@@ -157,13 +157,19 @@ fn canonical_choices_ignore_input_permutations() {
     for query in [
         "SELECT ?x { VALUES ?x { 'a' 'b' 'c' } } LIMIT 1",
         "SELECT ?x { VALUES ?x { 'a' 'b' 'c' } } ORDER BY (1) OFFSET 1 LIMIT 1",
-        "SELECT (SAMPLE(?x) AS ?s) { VALUES ?x { 'a' 'b' 'c' } }",
         "SELECT (GROUP_CONCAT(?x;SEPARATOR=',') AS ?s) { VALUES ?x { 'a' 'b' 'c' } }",
         "CONSTRUCT { <urn:s> :copy ?x } WHERE { VALUES ?x { 'a' 'b' 'c' } } LIMIT 1",
         "SELECT ?x { VALUES ?x { 5 5.0 05 } } ORDER BY ?x LIMIT 1",
         "CONSTRUCT { ?bad :drop ?x . <urn:s> :copy ?x } WHERE { VALUES (?x ?bad) { ('a' 3) ('b' 1) } } LIMIT 1",
     ] {
-        let oracle = req(query, 1);
+        let source = query.to_owned();
+        let query = if source.starts_with("SELECT ") {
+            assert_eq!(req(&source, 1).explain().first_failure.as_deref(), Some("UnsupportedQuery"));
+            source.replacen('{', "{ FILTER EXISTS { <urn:s0> :account <urn:a0> } ", 1)
+        } else {
+            source
+        };
+        let oracle = req(&query, 1);
         let mut r = oracle.clone();
         r.query = query
             .replace("'a' 'b' 'c'", "'c' 'a' 'b'")
@@ -179,10 +185,37 @@ fn canonical_choices_ignore_input_permutations() {
         constrained(&r, &p);
     }
 }
+
+#[test]
+fn sample_requires_a_read_and_selects_an_eligible_occurrence() {
+    let doc = payments(1, 7);
+    let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
+    let credential = Imported::import(&doc).unwrap();
+    for values in ["'a' 'b' 'c'", "'c' 'a' 'b'"] {
+        let body = format!("VALUES ?x {{ {values} }}");
+        let closed = req(&format!("SELECT (SAMPLE(?x) AS ?s) {{ {body} }}"), 1);
+        assert_eq!(
+            closed.explain().first_failure.as_deref(),
+            Some("UnsupportedQuery")
+        );
+        let pattern = format!("{{ FILTER EXISTS {{ <urn:s0> :account <urn:a0> }} {body} }}");
+        let request = req(&format!("SELECT (SAMPLE(?x) AS ?s) {pattern}"), 1);
+        let eligible =
+            sparq_engine::query(&graph, &format!("{PREFIX}SELECT ?x {pattern}")).unwrap();
+        let relation = evaluate(&request, &[&credential]);
+        let result = relation.statement.release.select.as_ref().unwrap();
+        assert_eq!(result.variables, ["s"]);
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(eligible.rows.len(), 3);
+        assert!(eligible.rows.contains(&result.rows[0]));
+        constrained(&request, &relation);
+    }
+}
+
 #[test]
 fn unsorted_concat_uses_canonical_argument_order() {
     let r = req(
-        "SELECT (GROUP_CONCAT(?x;SEPARATOR=',') AS ?s) { VALUES ?x { 'c' 'a' 'b' 'a' } }",
+        "SELECT (GROUP_CONCAT(?x;SEPARATOR=',') AS ?s) { FILTER EXISTS { <urn:s0> :account <urn:a0> } VALUES ?x { 'c' 'a' 'b' 'a' } }",
         1,
     );
     let doc = payments(1, 7);
@@ -198,7 +231,7 @@ fn unsorted_concat_uses_canonical_argument_order() {
     assert_eq!(plain.rows, row("c,a,b,a"));
     assert_eq!(result.rows, row("a,a,b,c"));
     let sorted = req(
-        "SELECT (GROUP_CONCAT(?x;SEPARATOR=',') AS ?s) { VALUES ?x { 'a' 'a' 'b' 'c' } }",
+        "SELECT (GROUP_CONCAT(?x;SEPARATOR=',') AS ?s) { FILTER EXISTS { <urn:s0> :account <urn:a0> } VALUES ?x { 'a' 'a' 'b' 'c' } }",
         1,
     );
     compare(&sorted, &graph, &p);
@@ -488,7 +521,15 @@ fn projected_order_and_rebinding() {
         });
         assert_eq!(a==b,same,"{q}");
     }
-    let r = req(r#"SELECT ?x { VALUES ?x { <urn:a> "z" } } ORDER BY (1)"#, 1);
+    let closed = r#"SELECT ?x { VALUES ?x { <urn:a> "z" } } ORDER BY (1)"#;
+    assert_eq!(
+        req(closed, 1).explain().first_failure.as_deref(),
+        Some("UnsupportedQuery")
+    );
+    let r = req(
+        &closed.replacen('{', "{ FILTER EXISTS { <urn:a> :amount ?n } ", 1),
+        1,
+    );
     let p = check_result(&r, &docs[0]);
     assert_eq!(
         p.statement.release.select.as_ref().unwrap().json()["results"]["bindings"][0]["x"]["value"],

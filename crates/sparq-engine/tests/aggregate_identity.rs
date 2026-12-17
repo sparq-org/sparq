@@ -67,3 +67,22 @@ fn aggregate_count_precedes_average_and_failed_coalesce_is_an_error() {
         [vec![number(4)]]
     );
 }
+
+#[test]
+fn variable_group_alias_binds_projection_and_having() {
+    for (input, key) in [
+        ("VALUES ?x {1 1 2}", "(?x AS ?k)"),
+        ("VALUES ?x {1 1 2} BIND(?x AS ?k)", "?k"),
+    ] {
+        let group = format!("GROUP BY {key} HAVING (?k = 1)");
+        assert_eq!(rows("(COUNT(*) AS ?n)", input, &group), [vec![number(2)]]);
+        assert_eq!(
+            rows("?k (COUNT(*) AS ?n)", input, &group),
+            [vec![number(1), number(2)]]
+        );
+        assert_eq!(
+            rows("?k", input, &format!("GROUP BY {key} ORDER BY ?k")),
+            [vec![number(1)], vec![number(2)]]
+        );
+    }
+}

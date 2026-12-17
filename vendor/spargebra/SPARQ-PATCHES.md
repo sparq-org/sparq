@@ -17,7 +17,7 @@ release — see the release watch below.
 Published sparq crates must keep these patches (§8 is a security control, §10 is load-bearing
 for `sparq-engine`), and a `[patch]` section never reaches crates.io consumers. So this tree
 is published as **`sparq-spargebra`** (library name still `spargebra`), and the workspace
-dependency is `spargebra = { package = "sparq-spargebra", version = "0.4.7", path =
+dependency is `spargebra = { package = "sparq-spargebra", version = "0.4.8", path =
 "vendor/spargebra", .. }`. Third-party crates that name upstream `spargebra` (oxigraph and
 friends in the bench/differential harnesses) reach it through the unpublished re-export shim
 `vendor/spargebra-shim`, which the root `[patch.crates-io]` points at. The fork is versioned
@@ -446,3 +446,12 @@ starts with `//` without an authority, resolution fails. Serializing such
 a path would introduce an authority. See
 [RFC 3986 section 5.2](https://www.rfc-editor.org/rfc/rfc3986#section-5.2)
 and the regression tests in `crates/sparq-engine/tests/query_base_scope.rs`.
+
+## 18. Bind variable aliases in GROUP BY
+
+Starting with `0.4.8`, the parser uses a bare variable directly only
+when it has no alias. For `GROUP BY (?x AS ?k)` it extends the input
+with `?k` bound to `?x`, then groups on `?k`. HAVING and projection
+can both use the key. The regression in
+`crates/sparq-engine/tests/aggregate_identity.rs` compares both forms
+against explicit typed answers.

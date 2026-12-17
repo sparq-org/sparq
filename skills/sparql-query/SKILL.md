@@ -223,6 +223,14 @@ and `describe_prepared_with_budget_detailed` return `QueryFailure` with typed
 restored; never infer a category from the diagnostic. Ordinary expression errors
 retain SPARQL semantics. Existing String-returning entry points are unchanged.
 
+With the opt-in `zk` feature, `sparq_engine::zk::take_preparation_count()`
+returns and resets the thread-local count of algebra preparation attempts,
+including failed version checks. This hidden diagnostic is for tests.
+
+Starting with `sparq-spargebra` 0.4.8, `GROUP BY (?x AS ?k)` binds `?k`
+for projection and HAVING just like `BIND(?x AS ?k)` followed by `GROUP BY ?k`.
+Use `GROUP BY ?x` to group on the original variable directly.
+
 For incremental rule evaluation, `query_bgp_with_pattern_source(graph, patterns,
 (index, store), input, budget)` evaluates a basic graph pattern with one
 zero-based occurrence reading an alternate `TripleStore`. Build that store

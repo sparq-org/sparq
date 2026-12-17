@@ -3,10 +3,10 @@ use super::*;
 use oxrdf::vocab::xsd;
 use spargebra::term::GroundTerm;
 
+mod nesting;
 mod reads;
 #[cfg(test)]
 mod tests;
-use reads::reads_nothing;
 
 const DEPTH: usize = 96;
 const MAX_ROWS: usize = 256;
@@ -40,21 +40,13 @@ impl ClosedSelectPreview {
         }
     }
 
-    /// Inspect the original SELECT without choosing a method. A data access
-    /// returns `Ok(None)`. Only `Ok(Some(_))` passes this structural check.
+    /// Classify the original SELECT without authorizing a proof method.
     ///
     /// # Errors
-    /// Refuses invalid syntax, unsupported declarations, non-SELECT forms
-    /// and read-free queries outside the structural profile.
-    pub fn classify(text: &str) -> Result<Option<Self>> {
-        if text.len() > MAX_QUERY_BYTES || text.contains("\\u") || text.contains("\\U") {
-            return Err(NO);
-        }
-        let (query, versions) = sparq_engine::parse_versioned_query(
-            SparqlParser::new().with_preserved_path_sequences(),
-            text,
-        )
-        .map_err(|_| NO)?;
+    /// Refuses invalid syntax, unsupported version declarations, Unicode
+    /// escapes, oversized inputs and non-SELECT forms.
+    pub fn classify(text: &str) -> Result<SelectClassification> {
+        let (query, versions) = parse(text)?;
         let mut rule = None;
         for label in &versions {
             let current = match label.as_str() {
@@ -66,27 +58,122 @@ impl ClosedSelectPreview {
                 return Err(NO);
             }
         }
-        let pattern = match &query {
-            Query::Select {
-                dataset: None,
-                pattern,
-                ..
-            } => pattern,
-            Query::Select {
-                dataset: Some(_), ..
-            } => return Ok(None),
-            Query::Construct { .. } | Query::Describe { .. } | Query::Ask { .. } => return Err(NO),
+        let Query::Select {
+            pattern, dataset, ..
+        } = &query
+        else {
+            return Err(NO);
         };
-        if !reads_nothing(pattern) {
-            return Ok(None);
-        }
-        let (row_bound, descending) = admitted_shape(pattern)?;
-        Ok(Some(Self {
+        Ok(classify(
+            pattern,
+            dataset.is_some() || reads::access(pattern).reads,
             versions,
-            ebv: rule.unwrap_or(sparq_engine::EbvSemantics::Rec2013),
+            rule.unwrap_or(sparq_engine::EbvSemantics::Rec2013),
+        ))
+    }
+}
+
+/// Structural classification of a SELECT. No case authorizes execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectClassification {
+    /// A dataset, graph pattern or expression may read data.
+    Reads {
+        /// Decoded declarations in source order.
+        versions: Vec<String>,
+    },
+    /// Independent of credential data but outside the structural profile.
+    ReadFreeUnsupported {
+        /// Decoded declarations in source order.
+        versions: Vec<String>,
+    },
+    /// Passes the structural screen only.
+    Admitted(ClosedSelectPreview),
+}
+
+fn classify(
+    pattern: &G,
+    reads: bool,
+    versions: Vec<String>,
+    ebv: sparq_engine::EbvSemantics,
+) -> SelectClassification {
+    if reads {
+        return SelectClassification::Reads { versions };
+    }
+    match admitted_shape(pattern) {
+        Ok((row_bound, descending)) => SelectClassification::Admitted(ClosedSelectPreview {
+            versions,
+            ebv,
             row_bound,
             descending,
-        }))
+        }),
+        Err(_) => SelectClassification::ReadFreeUnsupported { versions },
+    }
+}
+
+fn parse(text: &str) -> Result<(Query, Vec<String>)> {
+    if text.len() > MAX_QUERY_BYTES || text.contains("\\u") || text.contains("\\U") {
+        return Err(NO);
+    }
+    nesting::check(text)?;
+    sparq_engine::parse_versioned_query(SparqlParser::new().with_preserved_path_sequences(), text)
+        .map_err(|_| NO)
+}
+
+// Only this constructor can produce a query for the v11 shortcut, planner
+// or setup rebuild. Check the original algebra before removing any order.
+pub(crate) struct ExactQuery<'a> {
+    pub(in crate::plan) source: &'a str,
+    pub(in crate::plan) query: Query,
+    pub(in crate::plan) versions: Vec<String>,
+    pub(in crate::plan) closed: bool,
+}
+
+impl<'a> ExactQuery<'a> {
+    pub(crate) fn parse(source: &'a str) -> Result<Self> {
+        let (query, versions) = parse(source)?;
+        if versions.iter().any(|v| v != "1.1") {
+            return Err(NO);
+        }
+        let (pattern, select) = match &query {
+            Query::Select {
+                pattern,
+                dataset: None,
+                ..
+            } => (pattern, true),
+            Query::Select {
+                dataset: Some(_), ..
+            }
+            | Query::Describe { .. } => return Err(NO),
+            Query::Construct { pattern, .. } | Query::Ask { pattern, .. } => (pattern, false),
+        };
+        let access = reads::access(pattern);
+        if access.adjust {
+            return Err(NO);
+        }
+        let (versions, closed) = if select {
+            match classify(
+                pattern,
+                access.reads,
+                versions,
+                sparq_engine::EbvSemantics::Rec2013,
+            ) {
+                SelectClassification::Reads { versions } => (versions, false),
+                SelectClassification::ReadFreeUnsupported { .. } => return Err(NO),
+                SelectClassification::Admitted(preview) => (preview.versions, true),
+            }
+        } else {
+            (versions, false)
+        };
+        Ok(Self {
+            source,
+            query,
+            versions,
+            closed,
+        })
+    }
+
+    pub(crate) fn query(&self) -> &Query {
+        &self.query
     }
 }
 
@@ -252,10 +339,7 @@ fn column<'a>(g: &'a G, v: &Variable) -> Result<impl Iterator<Item = Option<&'a 
     Ok(bindings.iter().map(move |r| r[index].as_ref()))
 }
 
-fn integer(term: &GroundTerm) -> Option<i64> {
-    let GroundTerm::Literal(l) = term else {
-        return None;
-    };
+fn integer(l: &oxrdf::Literal) -> Option<i64> {
     let n = l.value().parse::<i64>().ok()?;
     (l.datatype() == xsd::INTEGER && n.to_string() == l.value()).then_some(n)
 }
@@ -271,7 +355,10 @@ fn aggregate_column(g: &G, expr: &E, name: &F) -> Result<()> {
         if *name == F::Count {
             continue;
         }
-        let n = integer(term).ok_or(NO)?;
+        let GroundTerm::Literal(l) = term else {
+            return Err(NO);
+        };
+        let n = integer(l).ok_or(NO)?;
         if matches!(name, F::Sum | F::Avg) {
             remaining = remaining.checked_sub(n.unsigned_abs()).ok_or(NO)?;
         }
@@ -284,17 +371,29 @@ fn ordered_column(g: &G, v: &Variable) -> bool {
         return false;
     };
     let mut numeric = None;
-    for term in terms.flatten() {
-        let is_integer = integer(term).is_some();
-        if !is_integer && !matches!(term, GroundTerm::Literal(l) if l.datatype() == xsd::STRING) {
-            return false;
-        }
-        if numeric
+    terms
+        .flatten()
+        .all(|t| matches!(t, GroundTerm::Literal(l) if ordered_key(&mut numeric, l)))
+}
+
+fn ordered_key(numeric: &mut Option<bool>, l: &oxrdf::Literal) -> bool {
+    let is_integer = integer(l).is_some();
+    (is_integer || l.datatype() == xsd::STRING)
+        && numeric
             .replace(is_integer)
-            .is_some_and(|prev| prev != is_integer)
-        {
-            return false;
+            .is_none_or(|prev| prev == is_integer)
+}
+
+// A BIND or projection can hide the input domain. Validate the actual
+// keys, including when the original VALUES table was not the direct child.
+pub(in crate::plan) fn check_order(rows: &[Vec<Option<Term>>]) -> Result<()> {
+    let mut numeric = None;
+    for row in rows {
+        match row.as_slice() {
+            [None] => (),
+            [Some(Term::Literal(l))] if ordered_key(&mut numeric, l) => (),
+            _ => return Err(NO),
         }
     }
-    true
+    Ok(())
 }
