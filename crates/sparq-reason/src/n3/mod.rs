@@ -2263,16 +2263,8 @@ impl<'a> Composition<'a> {
         }
         let mut pair = |left: &[Term; 3], right: &[Term; 3]| {
             let g = [left[0].clone(), self.output.clone(), right[2].clone()];
-            if !facts.contains(&g) {
-                emit(
-                    g,
-                    if self.reversed {
-                        [right, left]
-                    } else {
-                        [left, right]
-                    },
-                );
-            }
+            let premises = if self.reversed { [right, left] } else { [left, right] };
+            emit(g, premises);
         };
         // A naive round seeds just the first atom. Delta rounds seed each
         // position in turn, including both occurrences of a shared predicate.
@@ -2298,6 +2290,112 @@ impl<'a> Composition<'a> {
             } else {
                 a.rows.iter().map(Rc::as_ref).for_each(extend);
                 break;
+            }
+        }
+        true
+    }
+}
+
+#[derive(Clone)]
+enum DirectJoin<'a> {
+    Chain(Composition<'a>),
+    Predicate(PredicateJoin<'a>),
+}
+
+/// A mapping `?p M ?v` joins a fact `?s ?p ?o` on its predicate, in either
+/// premise order. The head projects the fact columns, the mapped value or
+/// constants without building a substitution for every pair.
+#[derive(Clone)]
+struct PredicateJoin<'a> {
+    mapping: &'a Term,
+    mapping_first: bool,
+    head: [Projection<'a>; 3],
+}
+
+#[derive(Clone, Copy)]
+enum Projection<'a> {
+    Fact(usize),
+    Mapped,
+    Constant(&'a Term),
+}
+
+impl<'a> PredicateJoin<'a> {
+    fn detect(rule: &'a Rule) -> Option<Self> {
+        let [a, b] = rule.premise.as_slice() else {
+            return None;
+        };
+        let [head] = rule.conclusion.as_slice() else {
+            return None;
+        };
+        let mapping_first = matches!(a[1], Term::Iri(_));
+        let (map, fact) = if mapping_first { (a, b) } else { (b, a) };
+        let [key, mapping @ Term::Iri(_), value] = map else {
+            return None;
+        };
+        if key != &fact[1] || !matches!(relation(mapping), Relation::Stored) {
+            return None;
+        }
+        // Any further equality constraint needs the general unifier.
+        let vars = [&fact[0], key, &fact[2], value];
+        for (i, t) in vars.iter().enumerate() {
+            if !matches!(t, Term::Var(v) if !unbindable_var(v)) || vars[..i].contains(t) {
+                return None;
+            }
+        }
+        let project = |t: &'a Term| match t {
+            Term::Iri(_) | Term::Lit(..) => Some(Projection::Constant(t)),
+            _ if t == value => Some(Projection::Mapped),
+            _ => fact.iter().position(|v| v == t).map(Projection::Fact),
+        };
+        Some(Self {
+            mapping,
+            mapping_first,
+            head: [project(&head[0])?, project(&head[1])?, project(&head[2])?],
+        })
+    }
+
+    /// The scheduler matches variable predicates against the full store each
+    /// round. Here the fact subject is a distinct, unbound variable, so even
+    /// a predicate bound to rdf:first/rest cannot compute over a bound list.
+    fn visit(&self, facts: &FactIndex, mut emit: impl FnMut([Term; 3], [&[Term; 3]; 2])) -> bool {
+        let Some(maps) = facts.p.get(self.mapping) else {
+            return true;
+        };
+        // Check before emitting. A new mapping can expose an older compound
+        // fact, and a new compound fact can join an existing mapping.
+        if maps.has_non_atomic_terms
+            || maps
+                .rows
+                .iter()
+                .any(|row| facts.p.get(&row[0]).is_some_and(|p| p.has_non_atomic_terms))
+        {
+            return false;
+        }
+        #[cfg(test)]
+        tests::PREDICATE_JOINS.set(tests::PREDICATE_JOINS.get() + 1);
+        let mut pair = |map: &[Term; 3], fact: &[Term; 3]| {
+            let g = self.head.map(|source| match source {
+                Projection::Fact(i) => fact[i].clone(),
+                Projection::Mapped => map[2].clone(),
+                Projection::Constant(t) => t.clone(),
+            });
+            let premises = if self.mapping_first { [map, fact] } else { [fact, map] };
+            emit(g, premises);
+        };
+        // Preserve the unifier's scan order for both possible first atoms.
+        if self.mapping_first {
+            for map in &maps.rows {
+                if let Some(target) = facts.p.get(&map[0]) {
+                    for fact in &target.rows {
+                        pair(map, fact);
+                    }
+                }
+            }
+        } else {
+            for fact in facts.iter() {
+                for map in maps.subjects.matching(&maps.rows, &fact[1]) {
+                    pair(map, fact);
+                }
             }
         }
         true
@@ -2481,10 +2579,11 @@ fn run_closure_in(
     let mut scratch = FiringScratch::default();
     let mut sk_counter = 0usize;
 
-    // Ordinary property chains project their two endpoints directly. Keep
+    // Simple binary joins can project conclusions directly. Keep
     // the general evaluator for backward proof paths and for metered joins,
     // which must charge every intermediate binding before each firing.
-    let mut compositions = vec![None; rules.len()];
+    let direct = bw.unnamed() && bw.work.is_unbounded();
+    let mut direct_joins = vec![None; rules.len()];
 
     // TRANSITIVITY fast path: rules of the exact shape `{?x P ?y. ?y P ?z} => {?x P ?z}`
     // (ground predicate, three distinct variables, single conclusion, no existentials, not
@@ -2508,13 +2607,19 @@ fn run_closure_in(
     for (ri, rule) in rules.iter().enumerate() {
         let (joins, needs_full) = &rule_meta[ri];
         // A premise universal must reach the firing check, which the fast path skips.
-        if *needs_full || premise_meta[ri].is_some() || joins.len() != 2 {
+        if premise_meta[ri].is_some() || joins.len() != 2 {
+            continue;
+        }
+        if *needs_full {
+            if direct {
+                direct_joins[ri] = PredicateJoin::detect(rule).map(DirectJoin::Predicate);
+            }
             continue;
         }
         let Some(chain) = Composition::detect(rule) else { continue };
         if chain.predicates != [chain.output; 2] {
-            if bw.unnamed() && bw.work.is_unbounded() {
-                compositions[ri] = Some(chain);
+            if direct {
+                direct_joins[ri] = Some(DirectJoin::Chain(chain));
             }
             continue;
         }
@@ -2667,16 +2772,24 @@ fn run_closure_in(
                     }
                     continue;
                 }
-                if let Some(chain) = compositions[ri] {
+                if let Some(join) = &direct_joins[ri] {
                     let changes = (!naive_round).then_some(&delta);
-                    if chain.visit(&facts, changes, |g, pair| {
+                    let emit = |g, pair: [&[Term; 3]; 2]| {
+                        if facts.contains(&g) {
+                            return;
+                        }
                         let prem = if record_premises {
                             pair.map(|row| Evidence::Fact(row.clone())).into()
                         } else {
                             Vec::new()
                         };
                         produced.push((g, ri, prem));
-                    }) {
+                    };
+                    let handled = match join {
+                        DirectJoin::Chain(chain) => chain.visit(&facts, changes, emit),
+                        DirectJoin::Predicate(plan) => plan.visit(&facts, emit),
+                    };
+                    if handled {
                         continue;
                     }
                 }
@@ -10753,6 +10866,7 @@ mod tests {
 
     thread_local! {
         pub(super) static INTERN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static PREDICATE_JOINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     #[test]
@@ -11148,10 +11262,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn composition_matches_general_firings_and_proofs() {
-        use super::*;
-
+    fn compare_join_with_metered(src: &str) {
         // Finite join allowances force the general evaluator. Compare even the
         // insertion and evidence order, including ties between paths and rules.
         let run = |src: &str, mode, limits| {
@@ -11174,6 +11285,84 @@ mod tests {
             max_join_rows: 10_000,
             ..ClosureLimits::default()
         };
+        for mode in [StepMode::None, StepMode::Conclusions, StepMode::Full] {
+            let before = PREDICATE_JOINS.get();
+            let general = run(src, mode, metered);
+            assert_eq!(PREDICATE_JOINS.get(), before);
+            assert_eq!(run(src, mode, ClosureLimits::default()), general, "{src}");
+        }
+    }
+
+    #[test]
+    fn predicate_joins_match_general_firings_and_proofs() {
+        for atoms in ["?p :map ?v . ?s ?p ?o", "?s ?p ?o . ?p :map ?v"] {
+            for head in [
+                "?s :kind ?v",
+                "?o :kind ?v",
+                "?s ?v ?o",
+                "?v :from ?p",
+                "?s :mark 7",
+                "?o :same ?o",
+            ] {
+                let src = format!(
+                    r#"@prefix : <http://ex/> .
+                    :p :map :q, :r . :r :map :t . :a :p :b, :c . :b :p :c .
+                    <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> :map :r .
+                    :x <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> :y .
+                    _:node :p "object" . :c :seed :d . :d :other :e . :a :kind :q .
+                    {{ ?x :seed ?y }} => {{ ?x :p ?y . :other :map :q . :p :map :t }} .
+                    {{ {atoms} }} => {{ {head} }} ."#
+                );
+                let before = PREDICATE_JOINS.get();
+                compare_join_with_metered(&src);
+                assert!(PREDICATE_JOINS.get() > before, "{src}");
+            }
+        }
+    }
+
+    #[test]
+    fn predicate_joins_decline_before_emitting_on_compound_terms() {
+        let src = "@prefix : <http://ex/> . :p :map :v . :a :p :b .
+                   { ?p :map ?v . ?s ?p ?o } => { ?o :kind ?v } .";
+        let parsed = parser::parse(src).unwrap();
+        let join = PredicateJoin::detect(&parsed.rules[0]).unwrap();
+        for (initial, added) in [
+            ("", ":a :p ( :x )"),
+            ("", ":p :map ( :x )"),
+            (":a :hidden ( :x ) .", ":hidden :map :v"),
+        ] {
+            // A newly mapped predicate can expose an older compound fact.
+            let doc = format!("{src} {initial} {{ :a :p :b }} => {{ {added} }} .");
+            compare_join_with_metered(&doc);
+            let parsed = parser::parse(&doc).unwrap();
+            let mut facts = FactIndex::from_iter(parsed.facts);
+            let row = Rc::new(parsed.rules[1].conclusion[0].clone());
+            let mut fired = 0;
+            assert!(join.visit(&facts, |_, _| fired += 1));
+            assert_eq!(fired, 1);
+            assert!(facts.insert(row));
+            assert!(!join.visit(&facts, |_, _| panic!("partial firing")));
+        }
+        for doc in [
+            src.replace("?s ?p ?o", "?o ?p ?o"),
+            src.replace("?s ?p ?o", "?s ?q ?o"),
+            src.replace("?o :kind ?v", "?other :kind ?v"),
+            src.replace(":map", "<http://www.w3.org/1999/02/22-rdf-syntax-ns#first>"),
+            src.replace("?o :kind ?v", "_:fresh :kind ?v"),
+            src.replace("?o :kind ?v", "?o :kind ( ?v )"),
+        ] {
+            let parsed = parser::parse(&doc).unwrap();
+            assert!(PredicateJoin::detect(&parsed.rules[0]).is_none());
+            compare_join_with_metered(&doc);
+        }
+        let backward = format!("{src} {{ :x :p :y }} <= {{ :a :p :b }} .");
+        let before = PREDICATE_JOINS.get();
+        compare_join_with_metered(&backward);
+        assert_eq!(PREDICATE_JOINS.get(), before);
+    }
+
+    #[test]
+    fn composition_matches_general_firings_and_proofs() {
         for (p, q, r) in [
             ("p", "q", "p"),
             ("p", "q", "q"),
@@ -11195,10 +11384,7 @@ mod tests {
                     {{ ?x :seed ?y }} => {{ :a :{r} :d }} ."#,
                     atoms[0], atoms[1]
                 );
-                for mode in [StepMode::None, StepMode::Conclusions, StepMode::Full] {
-                    let general = run(&src, mode, metered);
-                    assert_eq!(run(&src, mode, ClosureLimits::default()), general, "{src}");
-                }
+                compare_join_with_metered(&src);
             }
         }
     }
