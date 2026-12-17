@@ -146,6 +146,12 @@ impl PartialOrd for Evidence {
 /// One forward-chaining derivation step (conclusion, rule index, premises).
 type DerivationStep = ([Term; 3], usize, Vec<Evidence>);
 
+// A closure is local to one thread. Share each immutable triple across the
+// fact set, predicate rows and round deltas. Rc hashes and compares by value,
+// so a separately derived copy still deduplicates in the same traversal order.
+type SharedFact = Rc<[Term; 3]>;
+type FactSet = FxHashSet<SharedFact>;
+
 /// Positions in one predicate's append-only row vector, in insertion order.
 /// A rule may only probe one end of a relation, or just scan the predicate.
 /// Build the requested direction on its first probe and maintain it thereafter.
@@ -167,7 +173,7 @@ impl<const COLUMN: usize> Postings<COLUMN> {
 
     fn matching<'a>(
         &'a self,
-        rows: &'a [[Term; 3]],
+        rows: &'a [SharedFact],
         key: &Term,
     ) -> impl ExactSizeIterator<Item = &'a [Term; 3]> {
         let index = self.positions.get_or_init(|| {
@@ -178,13 +184,13 @@ impl<const COLUMN: usize> Postings<COLUMN> {
             index
         });
         let positions = index.get(key).map(Vec::as_slice).unwrap_or_default();
-        positions.iter().map(|&i| &rows[i])
+        positions.iter().map(|&i| rows[i].as_ref())
     }
 }
 
 #[derive(Default)]
 struct PredicateFacts {
-    rows: Vec<[Term; 3]>,
+    rows: Vec<SharedFact>,
     subjects: Postings<0>,
     objects: Postings<2>,
     // Variables and compounds need the general unifier. A later round can
@@ -196,7 +202,7 @@ struct PredicateFacts {
 /// each predicate, joins and list walks borrow the same rows in every index.
 #[derive(Default)]
 struct FactIndex {
-    all: FxHashSet<[Term; 3]>,
+    all: FactSet,
     p: FxHashMap<Term, PredicateFacts>,
 }
 
@@ -204,15 +210,24 @@ impl FactIndex {
     fn from_iter(facts: impl IntoIterator<Item = [Term; 3]>) -> FactIndex {
         let mut ix = FactIndex::default();
         for f in facts {
-            ix.insert(f);
+            ix.insert(Rc::new(f));
         }
         ix
     }
     fn contains(&self, t: &[Term; 3]) -> bool {
         self.all.contains(t)
     }
-    fn insert(&mut self, t: [Term; 3]) -> bool {
-        if !self.all.insert(t.clone()) {
+    fn iter(&self) -> impl ExactSizeIterator<Item = &[Term; 3]> {
+        self.all.iter().map(Rc::as_ref)
+    }
+    fn into_rows(self) -> Vec<[Term; 3]> {
+        // Release the predicate references first so term-level callers can
+        // take ownership of each row without copying its strings or subterms.
+        drop(self.p);
+        self.all.into_iter().map(Rc::unwrap_or_clone).collect()
+    }
+    fn insert(&mut self, t: SharedFact) -> bool {
+        if !self.all.insert(Rc::clone(&t)) {
             return false;
         }
         let pred = match self.p.get_mut(&t[1]) {
@@ -236,7 +251,7 @@ impl FactIndex {
         visit: impl FnMut(&'a [Term; 3]) -> bool,
     ) -> bool {
         if !p.is_ground() {
-            return self.all.iter().all(visit);
+            return self.iter().all(visit);
         }
         let Some(pred) = self.p.get(p) else {
             return true;
@@ -246,7 +261,7 @@ impl FactIndex {
         } else if o.is_ground() {
             pred.objects.matching(&pred.rows, o).all(visit)
         } else {
-            pred.rows.iter().all(visit)
+            pred.rows.iter().map(Rc::as_ref).all(visit)
         }
     }
 }
@@ -1252,7 +1267,7 @@ pub fn reason_n3_pass_all(src: &str, vars: RuleVars) -> Result<String, String> {
     // Universals are written as their own IRIs under `@forAll` declarations, so the output
     // re-parses to the very same `__ua.<iri>` terms — the identity a second reasoning pass
     // produces too (GH #5391, GH #6701 review).
-    let facts: Vec<&[Term; 3]> = facts.all.iter().collect();
+    let facts: Vec<&[Term; 3]> = facts.iter().collect();
     let echoed: Vec<(&Rule, RuleKind)> = rules
         .iter()
         .map(|r| (r, RuleKind::Forward))
@@ -1801,9 +1816,10 @@ fn stratified_in(
         let f = closure.read_further(&truncated);
         strata_facts.push(f.all.len());
         if i + 1 < strata.len() {
-            carried = f.all.iter().cloned().collect();
+            carried = f.into_rows();
+        } else {
+            facts = f;
         }
-        facts = f;
     }
     Ok(StratifiedN3Closure {
         facts: intern_closure::<NoKeys>(dict, &facts, &[])?.closure,
@@ -1913,13 +1929,12 @@ fn stratum_blanks(t: &[Term; 3], prefix: &str) -> [Term; 3] {
 /// Term-level closure and derivation steps for [`crate::MaterializedN3Graph::why`].
 /// Only facts enter the closure.
 #[cfg(feature = "explain")]
-#[allow(clippy::type_complexity)]
 pub(crate) fn reason_n3_terms_proof(
     src: &str,
     extra: impl IntoIterator<Item = [Term; 3]>,
     cuts: &Truncation,
     runtime: Option<&RuntimeDocs>,
-) -> Result<(FxHashSet<[Term; 3]>, Vec<DerivationStep>), String> {
+) -> Result<(FactSet, Vec<DerivationStep>), String> {
     let parsed = bounded::parse_n3_rules_with_facts(src, "", extra, cuts)?;
     let closure = run_closure(
         parsed,
@@ -2041,7 +2056,7 @@ pub(crate) fn reason_n3_terms_in(
     )?
     .top_level();
     Ok(N3Closure {
-        facts: facts.all.into_iter().collect(),
+        facts: facts.into_rows(),
         derived: steps.into_iter().map(|(g, _, _)| g).collect(),
         n_rules,
         n_backward_rules,
@@ -2074,7 +2089,7 @@ pub(crate) fn reason_n3_terms_with_facts(
     )?
     .top_level();
     Ok(N3Closure {
-        facts: facts.all.into_iter().collect(),
+        facts: facts.into_rows(),
         derived: steps.into_iter().map(|(g, _, _)| g).collect(),
         n_rules,
         n_backward_rules,
@@ -2178,7 +2193,7 @@ impl<'a> Composition<'a> {
     fn visit(
         &self,
         facts: &FactIndex,
-        delta: Option<&FxHashSet<[Term; 3]>>,
+        delta: Option<&FactSet>,
         mut emit: impl FnMut([Term; 3], [&[Term; 3]; 2]),
     ) -> bool {
         let [Some(a), Some(b)] = self.predicates.map(|p| facts.p.get(p)) else {
@@ -2222,7 +2237,7 @@ impl<'a> Composition<'a> {
                     }
                 }
             } else {
-                a.rows.iter().for_each(extend);
+                a.rows.iter().map(Rc::as_ref).for_each(extend);
                 break;
             }
         }
@@ -2427,7 +2442,7 @@ fn run_closure_in(
     struct TransState {
         pred: Term,                          // the ground predicate P
         gen_out: FxHashMap<Term, Vec<Term>>, // generator edges: subject -> objects
-        gen_set: FxHashSet<[Term; 3]>,       // generator membership
+        gen_set: FactSet,                    // generator membership
     }
     let mut trans_states: Vec<TransState> = Vec::new();
     let mut trans_rules: FxHashMap<usize, usize> = FxHashMap::default(); // rule -> state index
@@ -2461,7 +2476,7 @@ fn run_closure_in(
     // Seed the generators: every input P-edge.
     for st in trans_states.iter_mut() {
         for f in &facts.all {
-            if f[1] == st.pred && st.gen_set.insert(f.clone()) {
+            if f[1] == st.pred && st.gen_set.insert(Rc::clone(f)) {
                 st.gen_out.entry(f[0].clone()).or_default().push(f[2].clone());
             }
         }
@@ -2548,7 +2563,7 @@ fn run_closure_in(
                                 if !facts.contains(&g) {
                                     let prem = if record_premises {
                                         vec![
-                                            Evidence::Fact(f.clone()),
+                                            Evidence::Fact(f.as_ref().clone()),
                                             Evidence::Fact([
                                                 f[2].clone(),
                                                 st.pred.clone(),
@@ -2580,7 +2595,7 @@ fn run_closure_in(
                                                     st.pred.clone(),
                                                     f[0].clone(),
                                                 ]),
-                                                Evidence::Fact(f.clone()),
+                                                Evidence::Fact(f.as_ref().clone()),
                                             ]
                                         } else {
                                             Vec::new()
@@ -2706,11 +2721,11 @@ fn run_closure_in(
                     emit(&b, Some(&sk));
                 }
             }
-            let mut new_delta: FxHashSet<[Term; 3]> = FxHashSet::default();
+            let mut new_delta = FactSet::default();
             // Generator marking for the transitivity fast path: among this round's NEW facts on a
             // transitive predicate, those with at least one NON-transitive-rule derivation are
             // generators (a fact may be produced by several rules in one round — OR the flags).
-            let mut trans_new: FxHashMap<[Term; 3], bool> = FxHashMap::default();
+            let mut trans_new: FxHashMap<SharedFact, bool> = FxHashMap::default();
             // The proof step a fact records is the derivation at its FIRST entry in
             // `produced` — `facts.insert` below is the dedup — and `produced` is built in the
             // order the delta and fact hash sets yield their contents. THREE independent
@@ -2747,16 +2762,17 @@ fn run_closure_in(
                 }
             }
             for (g, ri, prem) in produced {
-                let is_new = facts.insert(g.clone());
+                let g = Rc::new(g);
+                let is_new = facts.insert(Rc::clone(&g));
                 if !trans_states.is_empty()
                     && (is_new || new_delta.contains(&g))
                     && trans_states.iter().any(|st| st.pred == g[1])
                 {
-                    *trans_new.entry(g.clone()).or_insert(false) |= !trans_rules.contains_key(&ri);
+                    *trans_new.entry(Rc::clone(&g)).or_default() |= !trans_rules.contains_key(&ri);
                 }
                 if is_new {
                     if mode != StepMode::None {
-                        steps.push((g.clone(), ri, prem));
+                        steps.push((g.as_ref().clone(), ri, prem));
                     }
                     new_delta.insert(g);
                 }
@@ -2766,7 +2782,7 @@ fn run_closure_in(
                     continue;
                 }
                 if let Some(st) = trans_states.iter_mut().find(|st| st.pred == g[1]) {
-                    if st.gen_set.insert(g.clone()) {
+                    if st.gen_set.insert(Rc::clone(&g)) {
                         st.gen_out
                             .entry(g[0].clone())
                             .or_default()
@@ -2857,11 +2873,10 @@ fn intern_closure<K: KeyMode>(
     let step_rows = steps
         .iter()
         .flat_map(|(g, _, prem)| std::iter::once(g).chain(prem.iter().map(Evidence::statement)));
-    let mut exp = ListExpander::new(facts.all.iter().chain(step_rows));
+    let mut exp = ListExpander::new(facts.iter().chain(step_rows));
     // Keys describe the original N3 values, followed by the generated list cells.
     let closure_keys = if K::COLLECT {
         facts
-            .all
             .iter()
             .chain(&exp.structure)
             .map(serialize::statement_keys)
@@ -2869,7 +2884,7 @@ fn intern_closure<K: KeyMode>(
     } else {
         Vec::new()
     };
-    let out = exp.intern_rows(dict, facts.all.iter())?;
+    let out = exp.intern_rows(dict, facts.iter())?;
     // Intern the proof steps (list terms expanded to their chain heads; the
     // chain structure itself is already in the closure rows above).
     let mut proof = Vec::with_capacity(steps.len());
@@ -3146,7 +3161,7 @@ enum JoinMode<'d> {
     /// Semi-naive: the join atom at premise index `k` matches only this DELTA set (the
     /// newly-derived facts), so the driver, by running once per join-atom index, considers
     /// only bindings that involve ≥1 new fact.
-    Delta(&'d FxHashSet<[Term; 3]>, usize),
+    Delta(&'d FactSet, usize),
     /// The rest of a semi-naive round: premise atom `k` is bound into the seed already and
     /// is skipped, every other atom matches all of `facts`.
     Without(usize),
@@ -6879,7 +6894,7 @@ fn with_formula_closure<R>(
     // log:conclusion output) plus the derivations, each once. The derivations name the
     // formula's own universals for their place in the result formula again.
     bw.visited.borrow_mut().docs.remove(&key);
-    let mut derived: Vec<[Term; 3]> = closed.all.into_iter().collect();
+    let mut derived = closed.into_rows();
     parser::own_universals_from(&mut derived, &lift);
     rename_var_prefix(&mut derived, &rigid, &parent);
     rename_var_prefix(&mut derived, &supplied, "");
@@ -10447,6 +10462,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn full_and_predicate_scans_share_asserted_and_derived_rows() {
+        let mut src = String::from(
+            "@prefix : <http://ex/> . :n0 :edge :n1 . :n0 :tag ( :a :b ) .
+             { ?x :edge ?y } => { ?x :path ?y } .
+             { ?x :edge ?y . ?y :edge ?z } => { ?x :path ?z } .
+             { ?x :path ?y . ?y :path ?z } => { ?x :path ?z } .",
+        );
+        for i in 0..12 {
+            src.push_str(&format!(" :n{i} :edge :n{} .", i + 1));
+        }
+        let parsed = parser::parse(&src).unwrap();
+        let mut inserted = parsed.facts.clone();
+        let (index, steps, _) = run_closure(
+            parsed,
+            None,
+            None,
+            &Truncation::top_level(),
+            StepMode::Conclusions,
+            NegationCycles::Reject,
+            None,
+        )
+        .unwrap()
+        .top_level();
+        assert_eq!(steps.len(), 12 * 13 / 2);
+        inserted.extend(steps.into_iter().map(|(row, _, _)| row));
+
+        // Replay the insertion order into an owned set, including the duplicate
+        // assertion and enough derived paths to force several table growths.
+        let mut owned = FxHashSet::default();
+        inserted.retain(|row| owned.insert(row.clone()));
+        let v = Term::Var("v".into());
+        let scan = |pred: &Term| {
+            let mut rows = Vec::new();
+            assert!(index.visit_candidates(&v, pred, &v, |row| {
+                rows.push(row);
+                true
+            }));
+            rows
+        };
+        let full = scan(&v);
+        assert!(full.iter().copied().eq(owned.iter()));
+        for pred in index.p.keys() {
+            let rows = scan(pred);
+            assert!(rows
+                .iter()
+                .copied()
+                .eq(inserted.iter().filter(|r| &r[1] == pred)));
+            for row in rows {
+                assert!(full.iter().any(|&f| std::ptr::eq(f, row)));
+            }
+        }
+        // Taking the closure moves the original strings into the result.
+        let predicate_ptr = |row: &[Term; 3]| match &row[1] {
+            Term::Iri(iri) => iri.as_ptr(),
+            _ => unreachable!(),
+        };
+        let pointers: Vec<_> = index.iter().map(predicate_ptr).collect();
+        let rows = index.into_rows();
+        assert!(rows.iter().eq(owned.iter()));
+        assert!(rows.iter().map(predicate_ptr).eq(pointers));
+    }
+
+    #[test]
     fn candidate_probes_borrow_rows_and_track_later_insertions() {
         let iri = |s: &str| Term::Iri(format!("urn:{s}"));
         let (p, q, a, b, c) = (iri("p"), iri("q"), iri("a"), iri("b"), iri("c"));
@@ -10474,8 +10552,8 @@ mod tests {
         assert!(index.p[&p].objects.positions.get().is_none());
 
         for i in 1..rows.len() {
-            assert!(index.insert(rows[i].clone()));
-            assert!(!index.insert(rows[0].clone()));
+            assert!(index.insert(Rc::new(rows[i].clone())));
+            assert!(!index.insert(Rc::new(rows[0].clone())));
             // Scan in insertion order. With both ends bound, the subject selects
             // the candidates and unification checks the object.
             let scan = |col: usize, key: &Term| {
@@ -10493,13 +10571,13 @@ mod tests {
         assert!(index.p[&p].objects.positions.get().is_some());
         assert_eq!(
             probe(&index, &a, &v, &b),
-            index.all.iter().cloned().collect::<Vec<_>>()
+            index.iter().cloned().collect::<Vec<_>>()
         );
         assert!(probe(&index, &v, &iri("missing"), &v).is_empty());
 
         // The same row is visited through each direction. A refused join
         // must stop there even when the posting contains further matches.
-        let first = &index.p[&p].rows[0];
+        let first = index.p[&p].rows[0].as_ref();
         for (s, o) in [(&a, &v), (&v, &b), (&v, &v)] {
             let mut visits = 0;
             assert!(!index.visit_candidates(s, &p, o, |row| {
@@ -10858,7 +10936,7 @@ mod tests {
             )
             .unwrap()
             .top_level();
-            (facts.all.into_iter().collect::<Vec<_>>(), steps)
+            (facts.into_rows(), steps)
         };
         let metered = ClosureLimits {
             max_join_rows: 10_000,
@@ -10909,8 +10987,8 @@ mod tests {
         assert_eq!(joined, [[iri("a"), iri("r"), iri("c")]]);
 
         // The guard is rechecked each round, including for a delta seed.
-        let row = [iri("b"), iri("q"), Term::List(vec![iri("d")])];
-        assert!(facts.insert(row.clone()));
+        let row = Rc::new([iri("b"), iri("q"), Term::List(vec![iri("d")])]);
+        assert!(facts.insert(Rc::clone(&row)));
         let delta = [row].into_iter().collect();
         for changes in [None, Some(&delta)] {
             assert!(!chain.visit(&facts, changes, |_, _| panic!("partial firing")));
