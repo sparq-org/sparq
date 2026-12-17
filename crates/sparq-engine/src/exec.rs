@@ -584,6 +584,9 @@ impl Bindings {
 mod entry;
 pub use self::entry::*;
 
+#[cfg(feature = "value-join")]
+mod distinct_join;
+
 mod dispatch;
 pub(crate) use self::dispatch::*;
 // Test-only observations pin retained preparation work, not timing.

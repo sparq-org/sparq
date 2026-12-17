@@ -331,8 +331,19 @@ fn top_conjuncts(e: &Expression) -> Vec<&Expression> {
     }
 }
 
+/// Commit to a value semijoin keyed by dictionary ID only when the
+/// complete domain on both sides consists of plain strings. In that
+/// domain equality of values is exactly equality of dictionary keys.
+pub(super) fn string_semijoin(graph: &Graph, mut keys: impl Iterator<Item = Id>) -> bool {
+    if DISABLED.with(Cell::get) || keys.any(|id| graph.dict().plain_string_value(id).is_none()) {
+        return false;
+    }
+    FIRED.with(|f| f.set(f.get() + 1));
+    true
+}
+
 /// `Some((a, b))` iff `e` is exactly `?a = ?b` for two distinct variables.
-fn as_var_eq(e: &Expression) -> Option<(&Variable, &Variable)> {
+pub(super) fn as_var_eq(e: &Expression) -> Option<(&Variable, &Variable)> {
     if let Expression::Equal(x, y) = e {
         if let (Expression::Variable(a), Expression::Variable(b)) = (x.as_ref(), y.as_ref()) {
             if a != b {
