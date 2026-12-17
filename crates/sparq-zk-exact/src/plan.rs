@@ -20,6 +20,7 @@ mod product;
 mod projection;
 mod promotion;
 mod public;
+pub use public::ClosedSelectPreview;
 #[cfg(test)]
 pub(crate) use public::PREPARATIONS;
 mod resources;

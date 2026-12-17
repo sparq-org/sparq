@@ -9,7 +9,7 @@ description = "Experimental exact bounded SPARQL answers using Groth16"
 
 [dependencies]
 sparq-core = { path = "../sparq-core" }
-sparq-engine = { path = "../sparq-engine" }
+sparq-engine = { path = "../sparq-engine", features = ["regex", "digest"] }
 sparq-substrate = { path = "../sparq-substrate", default-features = false, features = ["numeric"] }
 sparq-merkle-suite = { path = "../sparq-merkle-suite" }
 sparq-zk = { path = "../sparq-zk" }
@@ -37,3 +37,5 @@ rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 tempfile = "3"
+# Check the complete Function enum without expanding the public query grammar.
+spargebra = { workspace = true, features = ["sep-0002"] }

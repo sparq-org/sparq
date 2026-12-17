@@ -94,6 +94,59 @@ to the proof. The presentation contains no additional lexical input.
 These limits apply only to the final output. Nested expressions, private filters,
 grouping and hidden ordering keys still use the ordinary expression bounds.
 
+## Closed SELECT preview
+
+Use this separate structural check before considering native evaluation.
+It never evaluates a query, selects a wallet or switches proof methods.
+Success gives no evidence of credential possession or of a fact about a
+credential. It does not guarantee admission, bounded expression work,
+deterministic output or a supported proof. The v11 planner is unchanged.
+
+```rust
+let preview = sparq_zk_exact::ClosedSelectPreview::classify(
+    "VERSION '1.1' SELECT ?x { VALUES ?x { 3 1 1 } } ORDER BY ?x LIMIT 2",
+).unwrap().expect("closed SELECT");
+assert_eq!(preview.versions, ["1.1"]);
+assert_eq!(preview.row_bound, 2);
+assert_eq!(preview.descending, Some(false));
+assert!(preview.engine_budget().strict_numeric_capacity);
+```
+
+Only `Ok(Some(preview))` passes the structural screen. `Ok(None)` indicates
+a data access such as GRAPH, a dataset clause or EXISTS. A UNION of two
+constant tables reads no data but falls outside this profile, so it returns
+an error. Neither outcome selects a different method.
+
+`versions` preserves declarations in order. `ebv` identifies only the
+effective Boolean value rule. The default and 1.1 give `Rec2013`. Both
+1.2 and 1.2-basic give `Draft20260912`. Conflicting or unknown labels
+and Unicode escape markers anywhere in the source refuse.
+
+Start with the empty pattern or constant VALUES. Projection, aliases,
+filters, DISTINCT and grouping must preserve independence throughout.
+Use COUNT(*) or COUNT on a constant or a fully bound VALUES column.
+MIN, MAX, SUM and AVG require direct canonical signed integer columns
+without UNDEF. For SUM and AVG the sum of absolute values must fit a signed
+64-bit integer. The check rejects binary operators, graph access, paths,
+dataset clauses, external or volatile calls, EXISTS, REDUCED, triple terms
+and directional literals, even in unused branches. The preview rejects
+ADJUST even if another dependency enables the parser's `sep-0002` feature.
+
+The source limit is 16,384 bytes. Algebra and expressions share a depth
+limit of 96. Use at most 16 columns per projection or VALUES block and
+256 rows at each node before cuts. `row_bound` includes duplicates.
+`descending` is `None` for a bag. Order only the sole projected variable.
+LIMIT or OFFSET must be outermost. The bare key must come from a VALUES
+column through at most filters and DISTINCT. Check its entire domain,
+including discarded rows, for canonical integers or simple strings,
+allowing UNDEF. A computed order without a cut still requires checking
+the full output separately.
+
+`engine_budget()` returns the selected Boolean rules, strict numeric
+capacity and cooperative limits of 256 rows and 16 MiB. Apply it only
+after bounding all intermediates and expression work separately. Treat
+capacity errors as refusals before wallet access.
+
 ## Closed public patterns
 
 On a wide schema, use a closed SELECT over public VALUES or the unit

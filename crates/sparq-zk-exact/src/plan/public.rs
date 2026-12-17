@@ -5,6 +5,8 @@
 use super::*;
 
 mod budget;
+mod classify;
+pub use classify::ClosedSelectPreview;
 mod pattern;
 use budget::Budget;
 
@@ -14,6 +16,10 @@ thread_local! {
 }
 
 fn pure(e: &E) -> bool {
+    pure_node(e, pure)
+}
+
+fn pure_node(e: &E, child: impl Fn(&E) -> bool) -> bool {
     use E::*;
     match e {
         NamedNode(_) | Literal(_) | Variable(_) | Bound(_) => true,
@@ -28,39 +34,80 @@ fn pure(e: &E) -> bool {
         | Add(a, b)
         | Subtract(a, b)
         | Multiply(a, b)
-        | Divide(a, b) => pure(a) && pure(b),
-        UnaryPlus(x) | UnaryMinus(x) | Not(x) => pure(x),
-        In(x, xs) => pure(x) && xs.iter().all(pure),
-        If(a, b, c) => pure(a) && pure(b) && pure(c),
-        Coalesce(xs) => xs.iter().all(pure),
+        | Divide(a, b) => child(a) && child(b),
+        UnaryPlus(x) | UnaryMinus(x) | Not(x) => child(x),
+        In(x, xs) => child(x) && xs.iter().all(child),
+        If(a, b, c) => child(a) && child(b) && child(c),
+        Coalesce(xs) => xs.iter().all(child),
         Exists(_) => false,
-        FunctionCall(f, args) => {
-            use Function::*;
-            let allowed = match f {
-                Str | Lang | LangMatches | Datatype | Iri | Abs | Ceil | Floor | Round | Concat
-                | SubStr | StrLen | UCase | LCase | EncodeForUri | Contains | StrStarts
-                | StrEnds | StrBefore | StrAfter | Year | Month | Day | Hours | Minutes
-                | Seconds | Timezone | Tz | StrLang | StrDt | IsIri | IsBlank | IsLiteral
-                | IsNumeric => true,
-                Regex | Replace => pattern::accepts(f, args),
-                Sha256 | Sha384 | Sha512 => matches!(args.as_slice(), [Literal(_)]),
-                Custom(n) => matches!(
-                    n.as_str().strip_prefix("http://www.w3.org/2001/XMLSchema#"),
-                    Some(
-                        "integer"
-                            | "decimal"
-                            | "float"
-                            | "double"
-                            | "boolean"
-                            | "string"
-                            | "dateTime"
-                    )
-                ),
-                _ => false,
-            };
-            allowed && args.iter().all(pure)
+        FunctionCall(f, args) => allowed_call(f, args) && args.iter().all(child),
+    }
+}
+
+fn allowed_call(f: &Function, args: &[E]) -> bool {
+    use Function::*;
+    macro_rules! simple {
+        () => {
+            Str | Lang
+                | LangMatches
+                | Datatype
+                | Iri
+                | Abs
+                | Ceil
+                | Floor
+                | Round
+                | Concat
+                | SubStr
+                | StrLen
+                | UCase
+                | LCase
+                | EncodeForUri
+                | Contains
+                | StrStarts
+                | StrEnds
+                | StrBefore
+                | StrAfter
+                | Year
+                | Month
+                | Day
+                | Hours
+                | Minutes
+                | Seconds
+                | Timezone
+                | Tz
+                | StrLang
+                | StrDt
+                | IsIri
+                | IsBlank
+                | IsLiteral
+                | IsNumeric
+        };
+    }
+    let allowed = if let Custom(n) = f {
+        matches!(
+            n.as_str().strip_prefix("http://www.w3.org/2001/XMLSchema#"),
+            Some("integer" | "decimal" | "float" | "double" | "boolean" | "string" | "dateTime")
+        )
+    } else if matches!(f, Regex | Replace) {
+        pattern::accepts(f, args)
+    } else if matches!(f, Sha256 | Sha384 | Sha512) {
+        matches!(args, [E::Literal(_)])
+    } else {
+        matches!(f, simple!())
+    };
+    // Function::Adjust exists only when another crate enables SEP 0002.
+    // Compile the exhaustive match with all variants in the test build.
+    // New functions must be classified here and default to refusal above.
+    #[cfg(test)]
+    match f {
+        simple!() => assert!(allowed),
+        Regex | Replace | Sha256 | Sha384 | Sha512 | Custom(_) => (),
+        BNode | Rand | Now | Uuid | StrUuid | Md5 | Sha1 | Triple | Subject | Predicate
+        | Object | IsTriple | LangDir | HasLang | HasLangDir | StrLangDir | Adjust => {
+            assert!(!allowed)
         }
     }
+    allowed
 }
 
 fn closed(g: &G, depth: usize) -> bool {
