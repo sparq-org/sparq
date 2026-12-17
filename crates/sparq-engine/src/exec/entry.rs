@@ -111,7 +111,10 @@ fn plain_dp_candidate(patterns: &[TriplePattern]) -> bool {
     }
     (3..=crate::dp::MAX_PATTERNS).contains(&patterns.len())
         && crate::dp::active().is_some_and(|cfg| cfg.max_subgraphs > 0)
-        && !budget::active()
+        // Deadline and cancellation polls also run in the indexed joins.
+        // Keep the original intermediates for working-set and capacity checks.
+        && !budget::working_set_limited()
+        && !budget::evaluation_capacity_active()
         && !trace::enabled()
         && !view::default_is_empty()
         && !patterns.iter().any(has_quoted_triple_term)

@@ -16,11 +16,15 @@ pub(crate) struct Prepared {
     pub(crate) unsatisfiable: bool,
 }
 
+/// Relative cost of probing a key versus scanning one row. Shared by
+/// DP's estimate and the executor's decision on the actual driver size.
+pub(crate) const BIND_PROBE_COST: usize = 8;
+
 impl Prepared {
     /// The bind crossover for a pattern with one shared variable.
     #[inline]
     pub(super) fn prefer_bind(&self, rows: usize) -> bool {
-        rows.saturating_mul(8) < self.est
+        rows.saturating_mul(BIND_PROBE_COST) < self.est
     }
 
     /// Canonical position (0=s, 1=p, 2=o) of `v` in this pattern, if present.
@@ -364,8 +368,7 @@ pub(super) fn pattern_var_ndv(graph: &Graph, id_pat: &IdPattern, pos: usize, est
 
 // ---- (sq-iywur) DP join-order planner bridge -----------------------
 //
-// DPccp chooses the same tree for both executors. Only an unrestricted
-// top-level projection over a plain BGP can opt into indexed execution.
+// Only a top-level projection over a plain BGP can opt into indexed execution.
 
 /// Plans and evaluates a BGP with the DP enumerator, or returns `None` to fall back
 /// to greedy GOO (see `crate::dp::plan` for the fall-back conditions). The prepared
@@ -415,7 +418,7 @@ pub(super) fn eval_bgp_dp(
         && var_pats.iter().map(|m| m.count_ones() as usize - 1).sum::<usize>() == n - 1
         && prepared.iter().all(|p| distinct_pattern_vars(&p.pos_vars));
     let est: Vec<f64> = prepared.iter().map(|p| p.est as f64).collect();
-    let qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv);
+    let qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv, single_key);
     let tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
     if single_key {
         Some(eval_plain_tree(graph, prepared, &tree))
@@ -483,6 +486,7 @@ fn eval_plain_tree(
     };
     #[cfg(test)]
     bind_join_run_grouping::observe_dp_join(true);
+    budget::check(0)?;
     let eval = |child| eval_plain_tree(graph, prepared, child);
     let (driver, p) = match (l.as_ref(), r.as_ref()) {
         (Leaf(i), Leaf(j)) => {
@@ -507,6 +511,8 @@ fn eval_plain_tree(
         (Leaf(i), child) | (child, Leaf(i)) => (eval(child)?, &prepared[*i]),
         (left, right) => return Ok(join_dp_inputs(eval(left)?, eval(right)?)),
     };
+    // A parallel scan or a completed subtree can outlive the deadline.
+    budget::check(0)?;
     let (col, pos) = driver
         .vars
         .iter()

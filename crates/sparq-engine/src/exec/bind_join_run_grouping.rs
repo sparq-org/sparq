@@ -776,6 +776,125 @@ pub(super) fn observe_dp_join(indexed: bool) {
 
 #[cfg(feature = "dp-planner")]
 #[test]
+fn dp_prices_probes_even_when_they_produce_more_rows() {
+    let mut ttl = String::from("@prefix ex: <http://ex/> . ex:g0 ex:active true .\n");
+    for i in 0..256 {
+        ttl.push_str(&format!("ex:g{} ex:contains ex:n{i} .\n", i / 16));
+        if i % 32 == 0 {
+            ttl.push_str(&format!("ex:n{i} ex:flag true .\n"));
+        }
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let q = "PREFIX ex: <http://ex/> SELECT ?g ?n WHERE {
+        ?n ex:flag true . ?g ex:contains ?n . ?g ex:active true }";
+    take_observed();
+    let got = query_bag(crate::query(&g, q).unwrap());
+    // One group gives sixteen edges. Starting from the flags would
+    // yield only eight edges, but would need eight separate keys.
+    assert_eq!(take_observed().1, 1);
+    assert_eq!(got.len(), 1);
+    assert_eq!(
+        got,
+        crate::without_dp_planner(|| query_bag(crate::query(&g, q).unwrap()))
+    );
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_drives_a_wide_star_from_the_selective_key() {
+    let g = query_graph();
+    for body in [
+        "?k ex:seed 31 . ?k ex:payload ?x, ?y, ?z",
+        "?k ex:payload ?x, ?y, ?z . ?k ex:seed 31",
+    ] {
+        let q = format!("PREFIX ex: <http://ex/> SELECT ?k ?x WHERE {{ {body} }}");
+        take_observed();
+        let got = query_bag(crate::query(&g, &q).unwrap());
+        // Each payload leaf probes just one key, even as the bag doubles.
+        assert_eq!(take_observed().1, 3, "{body}");
+        assert_eq!(got.len(), 8);
+        assert_eq!(
+            got,
+            crate::without_dp_planner(|| query_bag(crate::query(&g, &q).unwrap()))
+        );
+    }
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn dp_interruptible_select_matches_generic_bags() {
+    use crate::QueryBudget;
+    use std::time::{Duration, Instant};
+
+    let g = query_graph();
+    let deadline = QueryBudget {
+        deadline: Some(Instant::now() + Duration::from_secs(60)),
+        ..Default::default()
+    };
+    for g in [g.fork(), g.into_compressed()] {
+        for (body, rows) in [
+            ("?k ex:seed ?v . ?k ex:payload ?x, ?y", 128),
+            (
+                "?k ex:payload ?x . ?other ex:payload ?x . ?k ex:seed ?v",
+                64,
+            ),
+            ("?k ex:payload ?x . ?k ex:seed 99 . ?k ex:payload ?y", 0),
+        ] {
+            let q = format!("PREFIX ex: <http://ex/> SELECT ?k ?x WHERE {{ {body} }}");
+            let run = |b: &QueryBudget, joins| {
+                DP_JOINS.take();
+                let bag = query_bag(crate::query_with_budget(&g, &q, b).unwrap());
+                assert_eq!(DP_JOINS.take(), joins, "{body} {b:?}");
+                assert_eq!(bag.len(), rows);
+                bag
+            };
+            let capped = QueryBudget {
+                max_rows: Some(65536),
+                ..deadline.clone()
+            };
+            let expected = run(&capped, (0, 2));
+            assert_eq!(run(&deadline, (2, 0)), expected);
+            assert_eq!(
+                run(&QueryBudget::cancelled_by(Default::default()), (2, 0)),
+                expected
+            );
+        }
+    }
+}
+
+#[cfg(all(feature = "dp-planner", not(target_arch = "wasm32")))]
+#[test]
+fn dp_interrupt_before_first_scan_preserves_the_typed_cause() {
+    use crate::{BudgetExceeded, PreparedQuery, QueryBudget, QueryFailure};
+    use std::sync::{atomic::AtomicBool, Arc};
+
+    let g = query_graph();
+    let q = PreparedQuery::parse(
+        "PREFIX ex: <http://ex/> SELECT ?k WHERE { ?k ex:seed ?v . ?k ex:payload ?x, ?y }",
+    )
+    .unwrap();
+    let expired = QueryBudget {
+        deadline: Some(std::time::Instant::now()),
+        ..Default::default()
+    };
+    let cancelled = QueryBudget::cancelled_by(Arc::new(AtomicBool::new(true)));
+    for (budget, why) in [
+        (expired, BudgetExceeded::Deadline),
+        (cancelled, BudgetExceeded::Cancelled),
+    ] {
+        DP_JOINS.take();
+        let err = crate::query_prepared_with_budget_detailed(&g, &q, &budget).unwrap_err();
+        assert_eq!(err, QueryFailure::Budget(why));
+        assert_eq!(
+            DP_JOINS.take(),
+            (1, 0),
+            "stop at the root before descending"
+        );
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
 fn dp_plain_select_only_reaches_indexed_joins_at_the_root() {
     use crate::QueryBudget;
     let g = query_graph();

@@ -301,7 +301,7 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
 
     // (sq-iywur) Optional DP join-order planner path. When the `dp-planner`
     // feature is compiled AND a planner is installed on this thread (`with_dp_planner`*),
-    // enumerate connected-subgraph-complement pairs (DPccp) for a Cout-optimal BUSHY join
+    // enumerate connected-subgraph-complement pairs (DPccp) for a minimum-cost BUSHY join
     // tree and evaluate that, instead of the greedy GOO order below. Falls back to greedy
     // (returns `None`) when no planner is installed, the BGP join graph is disconnected /
     // has an all-constant pattern (no single connected plan), or the connected-subgraph
