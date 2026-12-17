@@ -48,6 +48,8 @@ thread_local! {
     static IDFAST_WALKS: Cell<u64> = const { Cell::new(0) };
     /// Dictionary lookups required because a validation frame had no focus id hint.
     static FOCUS_LOOKUPS: Cell<u64> = const { Cell::new(0) };
+    /// Number of property signatures computed for uniqueness checks.
+    static KEY_READS: Cell<usize> = const { Cell::new(0) };
     /// (sq-j9hls) Test-only: counts the id-level checks taken by the
     /// EXTENDED surfaces (sh:class / comparand paths / sh:closed / focus-target
     /// enumeration / sh:hasValue / sh:in / sh:uniqueLang) — the same non-vacuity
@@ -269,6 +271,39 @@ struct ClassClosure {
     set: FxHashSet<Id>,
 }
 
+/// All `sh:uniqueValuesFor` constraints on a shape share its target set.
+struct UniqueTargets {
+    positions: FxHashMap<Term, usize>,
+    by_component: FxHashMap<usize, UniqueKeys>,
+}
+
+type ValueSignature = Vec<Vec<String>>;
+
+/// A target conflicts only if another target owns its key. A value outside
+/// the target set (e.g. reached via a property path) can match any owner.
+struct UniqueKeys {
+    owners: FxHashMap<ValueSignature, usize>,
+    repeated: Vec<bool>,
+}
+
+impl UniqueKeys {
+    fn build(data: &GraphView, positions: &FxHashMap<Term, usize>, props: &[String]) -> Self {
+        let mut owners = FxHashMap::default();
+        let mut repeated = vec![false; positions.len()];
+        for (node, &index) in positions {
+            let key = value_signature(data, node, props);
+            if key.iter().all(Vec::is_empty) {
+                continue;
+            }
+            if let Some(previous) = owners.insert(key, index) {
+                repeated[previous] = true;
+                repeated[index] = true;
+            }
+        }
+        Self { owners, repeated }
+    }
+}
+
 struct Validator<'a> {
     data: GraphView<'a>,
     shapes: &'a ShapesModel,
@@ -290,10 +325,8 @@ struct Validator<'a> {
     /// `datatype_range` workload); sharing one `Regex` through an `Rc` keeps its
     /// warm cache pool across all focus nodes. (sq-7d3dj.33.4)
     regexes: FxHashMap<String, Option<Rc<regex::Regex>>>,
-    /// (sq-vg3y) Per-shape target-node cache for `sh:uniqueValuesFor`
-    /// (the constraint needs every target node of the shape, but is evaluated once
-    /// per focus node — compute the target scan once).
-    uvf_targets: FxHashMap<usize, Vec<Term>>,
+    /// Lazily indexed on the first uniqueness check for each shape.
+    uvf_targets: FxHashMap<usize, UniqueTargets>,
     /// Each numeric `sh:min/max{In,Ex}clusive` bound, read once per run and keyed by
     /// `(shape id, component index)`; `None` for a non-numeric bound.
     num_bounds: FxHashMap<(usize, usize), Option<Rc<NumBound>>>,
@@ -2213,7 +2246,7 @@ impl<'a> Validator<'a> {
             }
             // One result per value node with a duplicated key, without sh:value.
             Component::UniqueValuesFor(props) => {
-                self.eval_unique_values_for(sid, focus, values, props, out)
+                self.eval_unique_values_for(sid, comp_idx, focus, values, props, out)
             }
             // sh:sparql — SPARQL-based constraints (SHACL §5.2). The
             // sh:select runs against the data graph with $this pre-bound to the
@@ -2608,43 +2641,57 @@ impl<'a> Validator<'a> {
     fn eval_unique_values_for(
         &mut self,
         sid: usize,
+        comp_idx: usize,
         focus: &Term,
         values: &[Term],
         props: &[String],
         out: &mut Vec<ValidationResult>,
     ) {
-        // The shape's target nodes (cached once per shape, reused across foci).
-        let targets = self.unique_values_targets(sid);
-        for v in values {
-            let sig_v = value_signature(&self.data, v, props);
-            if sig_v.iter().all(|s| s.is_empty()) {
-                continue; // V has no values for any property — never a violation
+        if !self.uvf_targets.contains_key(&sid) {
+            let targets = self.focus_nodes(sid).terms;
+            let mut positions =
+                FxHashMap::with_capacity_and_hasher(targets.len(), Default::default());
+            for node in targets {
+                let index = positions.len();
+                positions.entry(node).or_insert(index);
             }
-            if targets
-                .iter()
-                .any(|other| other != v && value_signature(&self.data, other, props) == sig_v)
-            {
-                out.push(self.result(
-                    sid,
-                    focus,
-                    None,
-                    "UniqueValuesForConstraintComponent",
-                    "Another target node has the same values for the unique properties".into(),
-                ));
-            }
+            self.uvf_targets.insert(
+                sid,
+                UniqueTargets {
+                    positions,
+                    by_component: FxHashMap::default(),
+                },
+            );
         }
-    }
-
-    /// The (deduplicated) target nodes of shape `sid`, for `sh:uniqueValuesFor`.
-    /// Memoised on first use so a shape's whole-target scan happens once even
-    /// though the constraint is evaluated once per focus node.
-    fn unique_values_targets(&mut self, sid: usize) -> Vec<Term> {
-        if let Some(cached) = self.uvf_targets.get(&sid) {
-            return cached.clone();
+        if values.is_empty() {
+            return;
         }
-        let targets = self.focus_nodes(sid).terms;
-        self.uvf_targets.insert(sid, targets.clone());
-        targets
+        let UniqueTargets {
+            positions,
+            by_component,
+        } = self.uvf_targets.get_mut(&sid).unwrap();
+        let keys = by_component
+            .entry(comp_idx)
+            .or_insert_with(|| UniqueKeys::build(&self.data, positions, props));
+        // Each conflict reports the focus, with no sh:value. Keep multiplicity.
+        let conflicts = values
+            .iter()
+            .filter(|v| match positions.get(*v) {
+                Some(&index) => keys.repeated[index],
+                None => keys
+                    .owners
+                    .contains_key(&value_signature(&self.data, v, props)),
+            })
+            .count();
+        for _ in 0..conflicts {
+            out.push(self.result(
+                sid,
+                focus,
+                None,
+                "UniqueValuesForConstraintComponent",
+                "Another target node has the same values for the unique properties".into(),
+            ));
+        }
     }
 
     #[allow(clippy::too_many_arguments)] // one call site per range component; a struct would obscure it
@@ -2904,7 +2951,9 @@ fn iri_set_message(label: &str, iris: &[String]) -> String {
 /// listed property (IN ORDER), the SORTED, deduplicated set of its data-graph
 /// values (rendered as terms). Two nodes share a key iff their signatures are
 /// equal — exact term match, so `"04"^^xsd:byte` ≠ `"4"^^xsd:integer`.
-fn value_signature(data: &GraphView, node: &Term, props: &[String]) -> Vec<Vec<String>> {
+fn value_signature(data: &GraphView, node: &Term, props: &[String]) -> ValueSignature {
+    #[cfg(test)]
+    KEY_READS.with(|n| n.set(n.get() + 1));
     props
         .iter()
         .map(|p| {
@@ -3555,6 +3604,72 @@ mod tests {
     fn ttl(body: &str) -> Graph {
         let prefixes = "@prefix ex: <urn:ex:> . @prefix sh: <http://www.w3.org/ns/shacl#> .";
         Graph::load_str(&format!("{prefixes} {body}"), "turtle").unwrap()
+    }
+
+    #[test]
+    fn unique_keys_match_pairwise_search_without_rereading_targets() {
+        // a and b collide on both keys, c only on the first. The non-target
+        // x shares c's otherwise unique composite key. Empty keys never match.
+        let data = ttl(
+            "ex:a a ex:T ; ex:k 1, 2 ; ex:scope ex:s ; ex:link ex:c, ex:x, ex:a .
+             ex:b a ex:T ; ex:k 2, 1 ; ex:scope ex:s ; ex:link ex:x, ex:d .
+             ex:c a ex:T ; ex:k 1, 2 ; ex:link ex:y, ex:z .
+             ex:x ex:k 2, 1 . ex:y ex:k 3 .
+             ex:d a ex:T . _:e a ex:T . ex:f a ex:T ; ex:k 2 .",
+        );
+        for (path, keys, expected) in [
+            ("", "ex:k", 3),
+            ("", "(ex:k ex:scope)", 2),
+            ("", "ex:k, (ex:k ex:scope)", 5),
+            ("", "ex:missing", 0),
+            ("sh:path ex:link ;", "(ex:k ex:scope)", 3),
+            ("sh:path ex:absent ;", "ex:k", 0),
+        ] {
+            let shapes = ttl(&format!(
+                "ex:S sh:targetClass ex:T ; sh:targetNode ex:a ; {path}
+                   sh:uniqueValuesFor {keys} ."
+            ));
+            let model = ShapesModel::parse(&shapes);
+            let mut v = Validator::new(&data, &model, SeverityPolicy::Shacl12);
+            let sid = model.targeted[0];
+            let shape = &model.shapes[sid];
+            let targets = v.focus_nodes(sid).terms;
+            let mut reference = Vec::new();
+            let mut outside = 0;
+            let mut indexed = 0;
+            for focus in &targets {
+                let values = shape
+                    .path
+                    .as_ref()
+                    .map_or_else(|| vec![focus.clone()], |p| p.values(&v.data, focus));
+                for component in &shape.components {
+                    let Component::UniqueValuesFor(props) = component else {
+                        unreachable!()
+                    };
+                    for value in &values {
+                        indexed = targets.len();
+                        outside += usize::from(!targets.contains(value));
+                        let key = value_signature(&v.data, value, props);
+                        if key.iter().any(|part| !part.is_empty())
+                            && targets
+                                .iter()
+                                .any(|t| t != value && value_signature(&v.data, t, props) == key)
+                        {
+                            reference.push(focus);
+                        }
+                    }
+                }
+            }
+            assert_eq!(reference.len(), expected);
+            let before = KEY_READS.with(Cell::get);
+            let report = crate::validate_with_model(&data, &model);
+            let reads = KEY_READS.with(Cell::get) - before;
+            assert_eq!(report.conforms, expected == 0);
+            assert!(report.results.iter().all(|r| r.value.is_none()));
+            let actual: Vec<_> = report.results.iter().map(|r| &r.focus_node).collect();
+            assert_eq!(actual, reference, "{path} {keys}");
+            assert_eq!(reads, indexed * shape.components.len() + outside);
+        }
     }
 
     #[test]
