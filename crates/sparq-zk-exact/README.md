@@ -69,8 +69,8 @@ The circuit folds the recomputed digests into the public input and retains the f
 
 Use `Setup::generate_for(&request)` per shape and retain `setup.verifier()?`. The artifact contains the public template query. Vary constants only within the same access plan. Publish only `setup.encode()`.
 For `VerifierKey::register_own`, keep a separate SHA-256 pin of the entire artifact. Only use your own setup or an exclusively trusted registry. Never reuse another verifier's key.
-Isolate setup and destroy secrets including temporary copies and crash dumps. Soundness assumes honest generation and destruction.
-The generator could simulate proofs, limiting third-party evidence to parties trusting that generator.
+Fixed-base setup uses variable-time table lookups indexed by secret scalars. Isolate setup and destroy secrets including temporary copies and crash dumps.
+Soundness assumes honest generation and destruction. The generator could simulate proofs, limiting third-party evidence to parties trusting that generator.
 
 For incoming artifacts use [ReleaseSlot::receive](../../skills/zk-answers/SKILL.md#exact-bounded-answers). It checks public eligibility before fetching and validating inside the agreed interval. Budget for cold validation.
 For local reuse `HolderCache::prefetch(vk_digest, &bytes)` keys approvals by the entire artifact digest. Each approval remembers the last complete public request and validated plan.
@@ -79,8 +79,9 @@ The default cache limits retention to eight artifacts and one GiB of tables. Use
 Within one trust context, [`ReleaseSlot::receive_with_cache`](../../skills/zk-answers/references/exact-prover.md#holder-memory) permits reuse after fetching the full artifact. Allow time for a miss. Use `receive` to avoid retaining approvals.
 `evict(pin)` removes all approvals under that verifier pin. Existing clones remain live.
 
-The holder checks group membership, powers, quotient relations and query vectors using its own Libsnark reduction and independent random batches.
-It compares the request's local matrix digest, checks the assignment against each row and self-verifies the three-point Groth16 proof. The extended setup and these checks require independent review.
+Holder approval and verifier key registration check canonical encodings and subgroup membership for every point. G2 query points share field inversions and each must pass its own BN254 subgroup test. Inconsistent vector lengths give `Error::Key`. Consistent dimensions that differ from the local template give `Error::Plan`.
+Both paths check powers, quotient relations and query vectors using the local Libsnark reduction and independent random batches. The G2 decoder and variable-time signed-window sums run with either prover. The holder validates the key before wallet inspection.
+The holder compares the request's local matrix digest, checks the assignment against each row and self-verifies the three-point Groth16 proof. The extended setup and these checks require independent review.
 
 The public input binds the request digest, domain, challenge, window, entry, key digest, policy, bounds, query constants, canonical answer, decoded rows and compressed commitment.
 Derive independent bases by SHA-256 of ASCII `sparq/exact-g16/commit/v1`, a byte index (blinder, high, low starting at zero) and big-endian u32 counter from zero.
@@ -89,8 +90,7 @@ BN254's classical strength limits active soundness. The passive hiding target fo
 
 ## Holder prover and timing
 
-The default `fast-prover` feature selects portable Rust. Disable defaults on `sparq-zk-exact` or its [answers adapter](../../skills/zk-answers/references/exact-prover.md) for stock arkworks. Cargo unifies features across dependencies.
-Check `sparq_zk_exact::PROVER` or the routing benchmark's `prover` field (`portable` or `arkworks`). The setup, proof encoding and arkworks verifier are identical.
+The default `fast-prover` feature selects portable Rust. Disable defaults on `sparq-zk-exact` or its [answers adapter](../../skills/zk-answers/references/exact-prover.md) for the stock arkworks prover. Cargo unifies features across dependencies. Check `sparq_zk_exact::PROVER` or the routing benchmark's `prover` field (`portable` or `arkworks`). Both use the same setup, proof encoding and arkworks verifier.
 
 Portable tables are bound to the validated key and matching local matrices. Only transforms for identical public domains are shared across keys. MSMs reject length mismatches. Edwards hints check the key point. Setup uses the original gadgets.
 Both paths check every constraint before proving and self-verify before consent. SHAKE256 binds fresh OS entropy to the private assignment hash, public input, verifier pin and complete artifact digest.

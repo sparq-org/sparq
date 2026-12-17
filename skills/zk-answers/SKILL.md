@@ -226,6 +226,7 @@ For the experimental `exact-g16` row, generate the verifier's own
 accessing the wallet. Fetch unconditionally, including on cache hits.
 The adapter forwards its default `fast-prover` feature to `sparq-zk-exact`. [Run either backend](references/exact-prover.md) with defaults for portable Rust or `--no-default-features` for stock arkworks.
 Check `sparq_zk_exact::PROVER` and the routing row's `prover` field (`portable` or `arkworks`). Both are [variable-time](../../crates/sparq-zk-exact/README.md#holder-prover-and-timing).
+Both use the same setup decoder and key checks. Local approval and registration report inconsistent key vector lengths as `Error::Key` and consistent dimensions that disagree with the local template as `Error::Plan`.
 Use `ExactG16::new(owner, approved, origin, select, consent)?` with an independently
 authenticated peer origin. At wallet import push the result of
 `sparq_zk_exact::Imported::import(&credential)?` into `Wallet::columns`.

@@ -254,7 +254,7 @@ _:s <https://www.w3.org/ns/credentials/status#statusPurpose> "revocation" .
         if let Some(label) = label {
             result["label"] = label.into();
         }
-        println!("{RESULT_MARKER}{result}");
+        routing_output::emit(&result);
     }
 }
 
@@ -384,6 +384,6 @@ fn linkable_rows(
         if let Some(label) = label {
             result["label"] = label.into();
         }
-        println!("{RESULT_MARKER}{result}");
+        routing_output::emit(&result);
     }
 }

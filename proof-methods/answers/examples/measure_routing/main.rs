@@ -46,6 +46,8 @@
 mod bench;
 mod checked;
 mod fixtures;
+#[path = "../../../routing_output.rs"]
+mod routing_output;
 
 use bench::{RESULT_MARKER, arg_or_env, is_refusal, stats, time};
 use fixtures::{Authority, Method, Store, options, request, verifier};
@@ -782,7 +784,7 @@ fn main() {
             if let Some(label) = &label {
                 line["label"] = label.as_str().into();
             }
-            println!("{RESULT_MARKER}{line}");
+            routing_output::emit(&line);
         }
     }
 }

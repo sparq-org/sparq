@@ -182,13 +182,36 @@ mod tests {
         for inputs in [&[][..], &[&seed[..]], &[&seed[..], &one[..]]] {
             assert_eq!(run(inputs).unwrap_err(), Error::Proof);
         }
-        // Exhaust either mask, even with a usable seed and hedge.
-        for mut draws in [
-            vec![seed.as_slice()],
-            vec![seed.as_slice(), zero.as_slice()],
-        ] {
-            draws.extend(std::iter::repeat_n(modulus.as_slice(), 128));
-            assert_eq!(run(&draws).unwrap_err(), Error::Proof);
+        // A stuck reader never reports an error. The sampler itself must
+        // stop, and the last allowed draw must still work for either mask.
+        for stuck in 0..2 {
+            for recover in [false, true] {
+                let mut draws = [0; 2];
+                let mut mask = 0;
+                let result = masked(&z, &[8; 32], &[9; 32], |dest| {
+                    if dest.len() == seed.len() {
+                        dest.copy_from_slice(&seed);
+                        return Ok(());
+                    }
+                    draws[mask] += 1;
+                    assert!(draws[mask] <= 128, "extra read for mask {mask}");
+                    if mask == stuck && !(recover && draws[mask] == 128) {
+                        dest.copy_from_slice(&modulus);
+                    } else {
+                        dest.copy_from_slice(&one);
+                        mask += 1;
+                    }
+                    Ok(())
+                });
+                assert_eq!(draws[stuck], 128);
+                if recover {
+                    assert_eq!(draws[1 - stuck], 1);
+                    assert_eq!(*result.unwrap(), [r + Fr::ONE, s + Fr::ONE]);
+                } else {
+                    assert_eq!(draws, if stuck == 0 { [128, 0] } else { [1, 128] });
+                    assert_eq!(result.unwrap_err(), Error::Proof);
+                }
+            }
         }
     }
 }

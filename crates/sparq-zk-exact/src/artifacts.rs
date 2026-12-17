@@ -1,9 +1,11 @@
 //! Verifier setup, independent holder compilation and CRS validation.
+mod decode;
+mod fixed;
+mod sum;
+
 use crate::{admission::Shape, relation::Relation, Digest, Error, Request};
 use ark_bn254::{Bn254, Fr, G1Affine, G1Projective as G1, G2Affine, G2Projective as G2};
-use ark_ec::{
-    pairing::Pairing, scalar_mul::BatchMulPreprocessing, AffineRepr, PrimeGroup, VariableBaseMSM,
-};
+use ark_ec::{pairing::Pairing, AffineRepr, PrimeGroup};
 use ark_ff::{Field, UniformRand, Zero};
 use ark_groth16::{
     prepare_verifying_key,
@@ -15,7 +17,9 @@ use ark_relations::gr1cs::{
     ConstraintSynthesizer, ConstraintSystem, ConstraintSystemRef, Matrix, SynthesisMode,
     R1CS_PREDICATE_LABEL,
 };
-use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
+#[cfg(test)]
+use ark_serialize::CanonicalDeserialize;
+use ark_serialize::CanonicalSerialize;
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest as _, Sha256};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -143,7 +147,8 @@ pub(crate) fn local(shape: Shape) -> Arc<Template> {
     }
 }
 
-#[derive(Clone, CanonicalSerialize, CanonicalDeserialize)]
+#[derive(Clone, CanonicalSerialize)]
+#[cfg_attr(test, derive(CanonicalDeserialize))]
 struct Artifact {
     pk: ProvingKey<Bn254>,
     powers: Vec<G1Affine>,
@@ -444,7 +449,7 @@ impl VerifierKey {
 }
 
 impl Setup {
-    pub fn encode(&self) -> Vec<u8> {
+    fn header(&self) -> Vec<u8> {
         let mut bytes = vec![
             self.1.slots,
             self.1.holder as u8,
@@ -468,7 +473,12 @@ impl Setup {
         bytes.extend((query.len() as u16).to_be_bytes());
         bytes.extend((limit as u16).to_be_bytes());
         bytes.extend(query.as_bytes());
-        bytes.extend(crate::witness::encode(&self.0));
+        bytes
+    }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = self.header();
+        bytes.reserve_exact(self.0.compressed_size());
+        self.0.serialize_compressed(&mut bytes).expect("vector");
         bytes
     }
     fn decode(bytes: &[u8]) -> crate::Result<Self> {
@@ -512,7 +522,7 @@ impl Setup {
         }
         .check()?;
         let setup = Self(Artifact::decode(rest)?, shape);
-        if setup.encode() != bytes {
+        if setup.header() != bytes[..bytes.len() - rest.len()] {
             return Err(Error::Key);
         }
         Ok(setup)
@@ -556,16 +566,6 @@ fn random(n: usize) -> Vec<Fr> {
 }
 
 impl Artifact {
-    fn decode(bytes: &[u8]) -> crate::Result<Self> {
-        let mut reader = bytes;
-        // Checked decoding covers every G1 and G2 point, including the vectors.
-        let artifact = Self::deserialize_compressed(&mut reader).map_err(|_| Error::Key)?;
-        if !reader.is_empty() || crate::witness::encode(&artifact) != bytes {
-            return Err(Error::Key);
-        }
-        Ok(artifact)
-    }
-
     fn generate(cs: ConstraintSystemRef<Fr>) -> crate::Result<Self> {
         let d = Domain::<Fr>::new(cs.num_constraints() + 2).ok_or(Error::Plan)?;
         let tau = Zeroizing::new(d.sample_element_outside_domain(&mut OsRng));
@@ -595,7 +595,7 @@ impl Artifact {
         )?);
         let g = G1::generator();
         let q = G2::generator();
-        let table = BatchMulPreprocessing::new(g, n);
+        let table = fixed::FixedBase::new(g, n);
         let vk = VerifyingKey {
             alpha_g1: (g * alpha).into(),
             beta_g2: (q * beta).into(),
@@ -609,7 +609,7 @@ impl Artifact {
             delta_g1: (g * delta).into(),
             a_query: table.batch_mul(&a),
             b_g1_query: table.batch_mul(&b),
-            b_g2_query: BatchMulPreprocessing::new(q, n).batch_mul(&b),
+            b_g2_query: fixed::FixedBase::new(q, n).batch_mul(&b),
             h_query: table.batch_mul(&h),
             l_query: table.batch_mul(&abc[2..]),
         };
@@ -700,7 +700,7 @@ impl Artifact {
             }
         }
         let r = random(t.variables);
-        let b2 = |r: &[Fr]| G2::msm(&p.b_g2_query, r).map_err(|_| Error::Plan);
+        let b2 = |r: &[Fr]| sum::checked::<G2>(&p.b_g2_query, r);
         if Bn254::pairing(msm(&p.b_g1_query, &r)?, q) != Bn254::pairing(g, b2(&r)?) {
             return Err(Error::Key);
         }
@@ -729,11 +729,13 @@ impl Artifact {
 }
 
 fn msm(points: &[G1Affine], r: &[Fr]) -> crate::Result<G1> {
-    G1::msm(points, r).map_err(|_| Error::Plan)
+    sum::checked::<G1>(points, r)
 }
 
 #[cfg(test)]
 mod tests {
+    mod mutations;
+
     use super::*;
     use crate::witness::encode;
     use ark_relations::lc;
@@ -748,7 +750,7 @@ mod tests {
 
     // Use the production generator and checker on a small matrix so every
     // index of every vector can be checked independently.
-    fn fixture() -> (Artifact, Template) {
+    pub(super) fn fixture() -> (Artifact, Template) {
         let cs = ConstraintSystem::new_ref();
         cs.set_mode(SynthesisMode::Setup);
         let x = cs.new_witness_variable(|| Ok(Fr::from(2))).unwrap();
@@ -786,15 +788,42 @@ mod tests {
     fn every_extended_key_element() {
         let (key, mut t) = fixture();
         key.validate_queries(&t).unwrap();
+        let local_error = |a: &Artifact, expected| {
+            let bytes = Setup(a.clone(), Shape::BASE).encode();
+            let owner = artifact_digest(&bytes).unwrap();
+            let pin = vk_digest(&a.pk.vk);
+            assert_eq!(
+                VerifierKey::register_own(&bytes, owner).err(),
+                Some(expected)
+            );
+            assert_eq!(
+                HolderCache::default().prefetch(pin, &bytes).err(),
+                Some(expected)
+            );
+        };
+        // The fixture has consistent dimensions but a smaller matrix
+        // than the full template for the same header.
+        local_error(&key, Error::Plan);
         let reject = |changed: Artifact| {
-            let decoded = Artifact::decode(&encode(&changed)).unwrap();
+            let bytes = encode(&changed);
+            let decoded = Artifact::decode(&bytes).unwrap();
+            let stock = Artifact::deserialize_compressed(&bytes[..]).unwrap();
+            assert_eq!(encode(&decoded), encode(&stock));
             assert!(decoded.validate_queries(&t).is_err());
         };
         macro_rules! perturb {
-            ($group:ty, $($field:ident).+ ) => {{
-                let mut changed = key.clone();
-                changed.$($field).+ = (changed.$($field).+ + <$group>::generator()).into();
-                reject(changed);
+            ($group:ty, $($field:ident).+ $([$index:expr])?) => {{
+                let p = key.$($field).+$([$index])?;
+                let replace = |point| {
+                    let mut changed = key.clone();
+                    changed.$($field).+$([$index])? = point;
+                    reject(changed);
+                };
+                replace((p + <$group>::generator()).into());
+                if !p.is_zero() {
+                    replace(-p);
+                    replace(<$group>::zero());
+                }
             }};
         }
         perturb!(G1Affine, pk.vk.alpha_g1);
@@ -808,14 +837,19 @@ mod tests {
         macro_rules! vector {
             ($group:ty, $($field:ident).+ ) => {{
                 for i in 0..key.$($field).+.len() {
-                    let mut changed = key.clone();
-                    let point = &mut changed.$($field).+[i];
-                    *point = (*point + <$group>::generator()).into();
-                    reject(changed);
+                    perturb!($group, $($field).+[i]);
                 }
                 let mut short = key.clone();
                 short.$($field).+.pop();
-                assert_eq!(short.validate_queries(&t),Err(Error::Plan));
+                let mut long = key.clone();
+                long.$($field).+.push(<$group>::zero());
+                for changed in [short, long] {
+                    let bytes = encode(&changed);
+                    assert!(Artifact::deserialize_compressed(&bytes[..]).is_ok());
+                    assert!(matches!(Artifact::decode(&bytes), Err(Error::Key)));
+                    local_error(&changed, Error::Key);
+                    assert_eq!(changed.validate_queries(&t), Err(Error::Plan));
+                }
             }};
         }
         vector!(G1Affine, powers);
@@ -880,7 +914,37 @@ mod tests {
         use ark_bn254::Fq2;
         let (key, t) = fixture();
         let mut bytes = encode(&key);
-        Artifact::decode(&bytes).unwrap();
+        let decoded = Artifact::decode(&bytes).unwrap();
+        let stock = Artifact::deserialize_compressed(&bytes[..]).unwrap();
+        assert_eq!(encode(&decoded), encode(&stock));
+        let setup = Setup(key.clone(), Shape::BASE);
+        let mut framed = vec![1, 0, 0, 0, 0, 0, 0];
+        framed.extend_from_slice(&bytes);
+        assert_eq!(setup.encode(), framed);
+        assert_eq!(Setup::decode(&framed).unwrap().encode(), framed);
+        framed[6] = 1;
+        assert!(Setup::decode(&framed).is_err());
+        let mut offset = key.pk.vk.compressed_size() + 2 * G1Affine::generator().compressed_size();
+        for len in [
+            key.pk.a_query.compressed_size(),
+            key.pk.b_g1_query.compressed_size(),
+            key.pk.b_g2_query.compressed_size(),
+            key.pk.h_query.compressed_size(),
+            key.pk.l_query.compressed_size(),
+            key.powers.compressed_size(),
+        ] {
+            let mut invalid = bytes.clone();
+            invalid[offset..offset + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+            assert!(Artifact::decode(&invalid).is_err());
+            assert!(Artifact::decode(&bytes[..offset + len - 1]).is_err());
+            offset += len;
+        }
+        let mut padded = key.clone();
+        padded.pk.a_query[0] = G1Affine::zero();
+        let mut bad = encode(&padded);
+        let start = key.pk.vk.compressed_size() + 2 * G1Affine::generator().compressed_size() + 8;
+        bad[start] = 1;
+        assert!(Artifact::decode(&bad).is_err());
         bytes.push(0);
         assert!(Artifact::decode(&bytes).is_err());
         let mut bad = encode(&key);
@@ -1031,6 +1095,9 @@ mod tests {
         assert_eq!(once.prefetch(pin, &bytes).unwrap().digest(), pin);
         assert!(!once.evict(pin));
         let req = request(pin);
+        assert_eq!(req.check_fields(pin), Ok(()));
+        assert_eq!(req.check_fields(other_pin), Err(Error::Key));
+        assert!(matches!(req.admit(other_pin), Err(Error::Key)));
         let plan = req.admit(pin).unwrap();
         let assignment = |dates: &[&str]| {
             Relation::prepare(&req, &plan, &imported(1, dates, false))

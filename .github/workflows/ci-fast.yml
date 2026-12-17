@@ -213,7 +213,7 @@ jobs:
         run: |
           driver=(cargo run --locked --release --manifest-path proof-methods/Cargo.toml
             -p sparq-zk-answers ${{ matrix.features }} --example measure_routing -- 1 exact-g16)
-          EXACT_PROVER="$EXPECTED" "${driver[@]}" \
+          SKIP_CIRCUIT=1 EXACT_PROVER="$EXPECTED" proof-methods/bench-routing.sh 1 \
             | sed -n 's/^SPARQ-BENCH-RESULT //p' \
             | jq -se 'map(select(.query == "age" and .method_name == "exact-g16"))
                 | length == 1 and (.[0] | .admitted and .prover == env.EXPECTED

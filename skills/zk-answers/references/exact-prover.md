@@ -14,7 +14,12 @@ Cargo unifies features. When embedding, disable defaults on every dependency pat
 
 The full routing script accepts `EXACT_PROVER=portable` (default) or `EXACT_PROVER=arkworks`. It passes that choice to the executable, which exits before setup on a mismatch. When run directly, the driver checks this variable only if set.
 
-Give each checkout its own `CARGO_TARGET_DIR`. The wrapper uses Python 3 and `sha256sum` or `shasum`. It runs private copies of the built drivers, checks their hashes and Cargo's paths before each measurement, and checks every exact prover label before forwarding a row. Keep results only if the final `SPARQ-BENCH-DONE` reports `ok`. Run both without the external circuit toolchain.
+Give each checkout its own `CARGO_TARGET_DIR`. The wrapper uses Python 3 and `sha256sum` or `shasum`. It copies the executables reported by Cargo, including when targeting a specific triple, and checks both paths against each saved hash before use.
+Leave `SPARQ_ROUTING_BUILD_ID` and `SPARQ_ROUTING_FRAMED` unset. The wrapper supplies a fresh ID at compile time and requests tagged output at run time. It checks every tag and method, removes the tags and publishes a step only after it succeeds. Direct runs keep the usual result format.
+
+By default the wrapper expects one ordinary `exact-g16` row per fixture. Set `ROUTING_QUERIES` to a comma-separated list such as `age,flag` to limit the answers driver. Linkable rows are additional. Every exact row and nested draft must name the requested prover. The age fixture must include its admitted answer and draft. Keep results only if the final `SPARQ-BENCH-DONE` reports `ok`.
+
+Run both without the external circuit toolchain.
 
 ```sh
 SKIP_CIRCUIT=1 proof-methods/bench-routing.sh
