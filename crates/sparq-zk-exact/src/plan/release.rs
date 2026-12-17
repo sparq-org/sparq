@@ -177,7 +177,7 @@ impl Select {
 #[derive(Clone, Copy)]
 enum Tie {
     Spelling,
-    Quantity,
+    Object,
     Identity,
 }
 
@@ -187,7 +187,7 @@ enum OrderKey {
     Blank(usize),
     Identity(bool, Fr),
     Iri(String),
-    Literal(Option<[Fr; QUANTITY_WORDS]>, String),
+    Literal(Option<u32>, String),
 }
 
 fn term_order(row: &[Option<Term>], tie: Tie) -> Vec<OrderKey> {
@@ -212,8 +212,18 @@ fn term_order(row: &[Option<Term>], tie: Tie) -> Vec<OrderKey> {
                 )
             }
             Some(t @ Term::NamedNode(_)) => OrderKey::Iri(t.to_string()),
-            Some(Term::Literal(l)) if matches!(tie, Tie::Quantity) => {
-                OrderKey::Literal(quantity_key(l), l.to_string())
+            Some(Term::Literal(l)) if matches!(tie, Tie::Object) => {
+                // The compact predicate index visits dictionary objects
+                // in spelling order, then canonical inline integers.
+                let inline = l
+                    .value()
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|i| {
+                        l.datatype() == oxrdf::vocab::xsd::INTEGER && i.to_string() == l.value()
+                    })
+                    .and_then(sparq_core::dict::inline_id_of_int);
+                OrderKey::Literal(inline, l.to_string())
             }
             Some(t) => OrderKey::Literal(None, t.to_string()),
         })
@@ -256,8 +266,8 @@ impl Program {
         };
         if !self.ordered_result() || self.projection.is_some() {
             Tie::Spelling
-        } else if source.projected_quantity(self.profile).is_some() {
-            Tie::Quantity
+        } else if source.projected_object().is_some() {
+            Tie::Object
         } else {
             Tie::Identity
         }

@@ -9,12 +9,13 @@ fn group_keys_follow_bind_scope() {
     };
     assert!(parse("(?x AS ?k) (?k + 1 AS ?next)").is_ok());
     assert!(parse("?x ?x").is_ok());
+    assert!(parse("(?x AS ?k) ?k").is_ok());
+    assert!(parse("(?x AS ?k) ?k (?k AS ?next)").is_ok());
     for keys in [
         "(?x AS ?y)",
         "(?x AS ?k) (?y AS ?k)",
         "(STR(?x) AS ?y)",
         "?k (?x AS ?k)",
-        "(?x AS ?k) ?k",
     ] {
         assert!(parse(keys).is_err(), "{keys}");
     }

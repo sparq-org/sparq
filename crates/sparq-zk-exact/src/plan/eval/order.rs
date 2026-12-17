@@ -195,6 +195,26 @@ pub(super) fn slice(
         }
         return Ok(());
     }
+    let ranks = ranks(rows, ordered, keys, bits)?;
+    for (r, rank) in rows.iter_mut().zip(ranks) {
+        // A projection including a subject can distinguish two members
+        // of one numeric rank. Authenticate their relative order as well.
+        if ordered && rank_by_scan {
+            r.order = rank.clone();
+        }
+        r.live &=
+            !small_lt(&rank, &constant(start as u64))? & small_lt(&rank, &constant(end as u64))?;
+    }
+    Ok(())
+}
+
+// Reuse the exact window order even when every occurrence fits.
+pub(super) fn ranks(
+    rows: &[Row],
+    ordered: bool,
+    keys: &[Vec<Wire>],
+    bits: usize,
+) -> Result<Vec<Wire>> {
     let mut ranks = vec![constant(0); rows.len()];
     for (i, r) in rows.iter().enumerate() {
         for (j, other) in rows[..i].iter().enumerate() {
@@ -214,14 +234,5 @@ pub(super) fn slice(
             ranks[i] += Wire::from(&other.live & !less);
         }
     }
-    for (r, rank) in rows.iter_mut().zip(ranks) {
-        // A projection including a subject can distinguish two members
-        // of one numeric rank. Authenticate their relative order as well.
-        if ordered && rank_by_scan {
-            r.order = rank.clone();
-        }
-        r.live &=
-            !small_lt(&rank, &constant(start as u64))? & small_lt(&rank, &constant(end as u64))?;
-    }
-    Ok(())
+    Ok(ranks)
 }

@@ -32,27 +32,38 @@ The proof keeps the winning key, RDF term and membership together. No
 key or eligibility bit is released. Rebuild setup, pins and requests
 for these operations and for affected table and window templates.
 
-An ORDER BY sets the primary ranks. A window over VALUES keeps input
-order within each rank. A direct signed quantity window visits objects
-in compact order within each rank. When different subjects with the same
-object can affect a cut, the scan uses the signed subject key too. With
-no ORDER BY, all members share the same rank. These choices can affect
-membership, a subsequent join or HAVING and even the final row count.
-Use `Request::explain` to check eligibility. A potentially observable cut
-without a supported input order or an order that determines the projected
-terms refuses before wallet access. LIMIT zero always discards every row.
+An ORDER BY sets the primary ranks. VALUES keeps input order within
+each rank, including equal boolean spellings under a filter. A direct
+signed quantity scan visits objects in compact order within a rank on
+both full releases and pages. If a cut can distinguish subjects with
+the same object, the scan uses the signed subject key too. For CONSTRUCT
+only variables used in the template can distinguish the emitted triples.
 
-To reproduce the direct scan, build `sparq-core/compact-index`. For the
+Use ORDER BY **inside the query that takes the page**. An outer sort cannot
+resolve an earlier choice. An observable unordered LIMIT or OFFSET over
+a private scan or a mask that may select individual members refuses, even
+if the scan has authenticated keys. Public VALUES order remains available.
+A ground existence check may enable or disable a whole public table.
+A cut can affect a join, filter, group or DISTINCT even under a final ASK.
+An effective sort key that may contain a private blank node can also
+cause refusal, including when that key is projected away.
+
+A plain projection followed by a global non-distinct `COUNT(*)` can use
+just the number of occurrences in a page. The same applies to an ASK or
+EXISTS that only tests for a row. LIMIT zero discards every row.
+Use `Request::explain()` to check admission before wallet access.
+
+The parity reference uses the canonical compact build. Enable
+`sparq-core/compact-index`. For the
 default graph, intern the IRIs in raw UTF-8 order in a fresh `Dict`.
 Then intern the triples in N-Triples object spelling order and use
 `Graph::from_parts`. Preserve the named graphs with `Graph::extend_named`
 if needed. The predicate index visits object first, then subject.
 Ordinary numeric literals follow dictionary order. Canonical integers
 from zero through 1073741823 are inline and follow them in numeric order.
-For an object-only query, sorting the dataset by N-Triples object spelling
-then full N-Quads line and loading serially with `Graph::load_dataset_with_base`
-also gives this object order. Other index sets or dictionary assignments
-can visit a different member first. Use unique order keys for portability.
+The default six-index build can visit subjects first. Other dictionary
+assignments can also change the selected member. Use unique order
+keys for portability.
 
 For other full ordered releases, projected columns compare in order.
 Unbound sorts first, then blanks, IRIs and literals. Signed term
@@ -75,8 +86,10 @@ term identity across stored and computed values. Use ground operands for
 SAMPLE, MIN and MAX. A grouping key has one RDF identity per group. Other
 eligible extrema include direct VALUES columns of canonical integers or
 booleans and the signed quantity scans above. An unrelated read cannot
-establish an operand's order. A GROUP BY alias must be fresh, even with
-respect to an otherwise unbound bare key in the same clause.
+establish an operand's order. The engine checks GROUP BY aliases in source order. For example,
+`GROUP BY (?x AS ?k) ?k` reads the fresh alias. Reversing the two keys
+tries to assign to a name already in scope and fails. In the exact
+profile omit the repeated key and use just `GROUP BY (?x AS ?k)`.
 
 ## Numeric expressions
 

@@ -463,10 +463,10 @@ expression aliases and unbound columns too. Use `GROUP BY ?x` to group
 on an existing variable. The same regression checks that an earlier key
 can be read and a variable hidden by a subquery can be reused.
 
-An alias also cannot be a separate grouping key, even if it was
-unbound in the input. Both `GROUP BY ?k (?x AS ?k)` and
-`GROUP BY (?x AS ?k) ?k` would bind both keys to the same value
-before grouping. Write `GROUP BY (?x AS ?k)` once.
+Check the keys in source order. A leading bare key reserves its name,
+so `GROUP BY ?k (?x AS ?k)` fails. The reverse order
+`GROUP BY (?x AS ?k) ?k` introduces a fresh alias and reads it again.
+It groups like `BIND(?x AS ?k)` followed by `GROUP BY ?k ?k`.
 
 ## 19. Separate the ADJUST algebra from its grammar
 

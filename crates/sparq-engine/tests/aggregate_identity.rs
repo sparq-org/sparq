@@ -16,7 +16,6 @@ fn group_aliases_must_introduce_fresh_variables() {
         "(?x AS ?k) (?y AS ?k)",
         "(?x AS ?k) (?k AS ?k)",
         "?k (?x AS ?k)",
-        "(?x AS ?k) ?k",
     ] {
         for input in [
             "VALUES (?x ?y) {(1 1)(2 1)}",
@@ -36,6 +35,23 @@ fn group_aliases_must_introduce_fresh_variables() {
         ),
         [vec![number(1), number(2), number(2)]]
     );
+}
+
+#[test]
+fn later_group_key_reads_the_fresh_alias() {
+    for (input, keys) in [
+        ("VALUES ?x {1 1 2}", "(?x AS ?k) ?k"),
+        ("VALUES ?x {1 1 2} BIND(?x AS ?k)", "?k ?k"),
+    ] {
+        assert_eq!(
+            rows(
+                "?k (COUNT(*) AS ?n)",
+                input,
+                &format!("GROUP BY {keys} ORDER BY ?k")
+            ),
+            [vec![number(1), number(2)], vec![number(2), number(1)]]
+        );
+    }
 }
 
 fn rows(expr: &str, body: &str, having: &str) -> Vec<Vec<Option<Term>>> {

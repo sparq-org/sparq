@@ -1,5 +1,7 @@
 //! Quantity windows use a public dictionary order within each rank.
 mod aggregates;
+mod canonical;
+mod consumers;
 mod extrema;
 mod products;
 mod promotion;
@@ -133,18 +135,51 @@ pub(super) fn window(suffix: &str, slots: u8) -> Request {
     r
 }
 
-// Build the reference independently of the signed index and proof.
-// Numeric literals can only occur as objects. The serial loader interns
-// ordinary literals in first-occurrence order and assigns inline IDs itself.
+// Build the reference from plain RDF alone. Intern all default-graph
+// IRIs first so an earlier object cannot decide a later subject tie.
+// The engine itself assigns inline IDs and chooses the index to scan.
 pub(super) fn reference(docs: &[&Credential]) -> sparq_core::Graph {
+    use sparq_core::{dict::Dict, Graph};
+    use std::collections::BTreeSet;
+
     let data = columns::dataset(docs, &[3; 32], METHOD).unwrap();
-    let mut lines = data
+    let mut triples: Vec<[Term; 3]> = data
         .iter()
-        .map(|q| (q.object.to_string(), format!("{q} .\n")))
-        .collect::<Vec<_>>();
-    lines.sort_unstable();
-    let input = lines.into_iter().map(|(_, line)| line).collect::<String>();
-    sparq_core::Graph::load_dataset_with_base(&input, "nquads", "urn:dataset").unwrap()
+        .filter(|q| q.graph_name == oxrdf::GraphNameRef::DefaultGraph)
+        .map(|q| {
+            [
+                q.subject.into_owned().into(),
+                q.predicate.into_owned().into(),
+                q.object.into_owned(),
+            ]
+        })
+        .collect();
+    let iris: BTreeSet<_> = triples
+        .iter()
+        .flatten()
+        .filter_map(|term| match term {
+            Term::NamedNode(iri) => Some(iri.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut dict = Dict::new();
+    for iri in iris {
+        dict.intern_iri(iri);
+    }
+    triples.sort_by_cached_key(|triple| triple[2].to_string());
+    let ids = triples
+        .into_iter()
+        .map(|triple| triple.map(|t| dict.intern(&t)))
+        .collect();
+    let mut graph = Graph::from_parts(dict, ids);
+    let input = data
+        .iter()
+        .filter(|q| q.graph_name != oxrdf::GraphNameRef::DefaultGraph)
+        .map(|q| format!("{q} .\n"))
+        .collect::<String>();
+    let mut named = Graph::load_dataset_with_base(&input, "nquads", "urn:dataset").unwrap();
+    graph.extend_named(named.take_named().unwrap()).unwrap();
+    graph
 }
 
 #[test]
@@ -174,7 +209,7 @@ fn every_quantity_boundary_matches_the_dictionary() {
     let wallet = docs.map(|c| Imported::import(c).unwrap());
     let mut entries = wallet.iter().collect::<Vec<_>>();
     for index in 0..=8 {
-        let r = window(&format!("OFFSET {index} LIMIT 1"), 4);
+        let r = window(&format!("ORDER BY (1) OFFSET {index} LIMIT 1"), 4);
         let p = evaluate(&r, &entries);
         compare(&r, &graph, &p);
         assert_eq!(p.statement.answer, index != 8);
@@ -183,8 +218,8 @@ fn every_quantity_boundary_matches_the_dictionary() {
     for suffix in [
         "LIMIT 0",
         "LIMIT 8",
-        "OFFSET 1",
-        "OFFSET 4 LIMIT 3",
+        "ORDER BY (1) OFFSET 1",
+        "ORDER BY (1) OFFSET 4 LIMIT 3",
         "ORDER BY DESC(?x) LIMIT 1",
     ] {
         let r = window(suffix, 4);
@@ -192,7 +227,7 @@ fn every_quantity_boundary_matches_the_dictionary() {
         assert!(plan.first_failure.is_none());
         assert_eq!(
             plan.steps.last().unwrap().operator == "quantity slice",
-            suffix.starts_with("OFFSET") || suffix.starts_with("ORDER BY")
+            suffix.starts_with("ORDER BY")
         );
         let p = evaluate(&r, &entries);
         compare(&r, &graph, &p);
@@ -209,7 +244,7 @@ fn signed_quantity_order_survives_reissue_and_hidden_subject_changes() {
     previous.schema = u64::from_be_bytes(*b"NUMERIC3");
     assert!(Imported::import(&previous).is_err());
     let inputs = [&a, &b, &c, &d].map(|c| Imported::import(c).unwrap());
-    let r = window("LIMIT 1", 1);
+    let r = window("ORDER BY (1) LIMIT 1", 1);
     let t = local(r.shape().unwrap());
     let original = evaluate(&r, &[&inputs[0]]);
     let expected: Term = oxrdf::Literal::new_typed_literal("01", oxrdf::vocab::xsd::INTEGER).into();
@@ -248,7 +283,7 @@ fn signed_quantity_order_survives_reissue_and_hidden_subject_changes() {
         .unwrap();
     assert!(!valid(&t, wrong));
 
-    let r = window("OFFSET 1", 2);
+    let r = window("ORDER BY (1) OFFSET 1", 2);
     let both = evaluate(&r, &[&inputs[0], &inputs[1]]);
     let reversed = evaluate(&r, &[&inputs[1], &inputs[0]]);
     assert_eq!(
@@ -282,7 +317,7 @@ fn signed_quantity_order_survives_reissue_and_hidden_subject_changes() {
 
 #[test]
 fn quantity_proofs_bind_the_window_and_hide_discarded_values() {
-    prove_window("LIMIT 1", "0", 0);
+    prove_window("ORDER BY (1) LIMIT 1", "0", 0);
     prove_window("ORDER BY DESC(?x) LIMIT 1", "1", 1);
 }
 
@@ -619,8 +654,8 @@ fn wide_amount_pages_use_the_same_tie_after_filtering() {
             xsd::INTEGER,
         )))]
     };
-    // The canonical integer is encoded before the hashed spelling.
-    let expected = [row("1"), row("01")];
+    // The compact index visits dictionary objects before inline integers.
+    let expected = [row("01"), row("1")];
     for modifier in ["", "DISTINCT"] {
         let query = format!(
             "SELECT {modifier} ?v {{ ?s :amount ?v FILTER(?v < 2) }} ORDER BY DESC(ABS(?v))"

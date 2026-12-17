@@ -4,7 +4,6 @@ use super::*;
 fn visible_group_targets_refuse_before_any_layout() {
     for alias in [
         "?k (?x AS ?k)",
-        "(?x AS ?k) ?k",
         "(?x AS ?y)",
         "(STR(?x) AS ?y)",
         "(?x AS ?k) (?y AS ?k)",
@@ -14,6 +13,12 @@ fn visible_group_targets_refuse_before_any_layout() {
         assert!(query(&Graph::new(), &q).is_err());
         refuse_live(&q);
     }
+    // The parser accepts a later read. v11 deliberately excludes a
+    // repeated key introduced by an Extend, even inside a subquery.
+    let later = "SELECT ?k (COUNT(*) AS ?n) { VALUES ?x {1 1 2} } GROUP BY (?x AS ?k) ?k";
+    assert_eq!(query(&Graph::new(), later).unwrap().rows.len(), 2);
+    refuse_live(later);
+    refuse_live(&format!("ASK {{ {{ {later} }} }}"));
     for q in [
         "SELECT ?k (COUNT(*) AS ?n) { VALUES (?x ?k) { (1 10) (1 11) (2 11) } } GROUP BY (?x AS ?k)",
         "SELECT ?k { VALUES (?x ?k) { (1 UNDEF) } } GROUP BY (?x AS ?k)",

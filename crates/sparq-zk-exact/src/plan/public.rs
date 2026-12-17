@@ -10,7 +10,9 @@ pub(crate) use classify::ExactQuery;
 pub use classify::{ClosedSelectPreview, SelectClassification};
 mod pattern;
 use budget::Budget;
-pub(super) use classify::{boolean_extremum, check_order, extremum_page, public_sample_input};
+pub(super) use classify::{
+    boolean_extremum, check_order, extremum_page, public_sample_input, window_input,
+};
 
 fn pure_node(e: &E, child: impl Fn(&E) -> bool) -> bool {
     use E::*;
@@ -207,8 +209,8 @@ pub(super) fn inspect(
         pattern.clone()
     };
     let order = match &mut core {
-        G::Distinct { inner } => take_order(inner, true),
-        other => take_order(other, true),
+        G::Distinct { inner } => take_order(inner, true, true),
+        other => take_order(other, true, true),
     };
     let budget = Budget::measure(&core, base_iri.as_ref().map_or(0, |b| b.as_str().len()));
     budget.check(report)?;
@@ -290,7 +292,7 @@ pub(super) fn fold(result: &sparq_engine::QueryResult, compiler: &mut Compiler) 
 // A final, unsliced ORDER BY on the sole released variable needs no
 // private ordering witness. Check the complete public bag in canonical
 // tie order on both sides. Never move an order across a slice or a group.
-pub(super) fn take_order(pattern: &mut G, wide: bool) -> Option<bool> {
+pub(super) fn take_order(pattern: &mut G, wide: bool, checked_domain: bool) -> Option<bool> {
     let G::Project { inner, variables } = pattern else {
         return None;
     };
@@ -312,6 +314,52 @@ pub(super) fn take_order(pattern: &mut G, wide: bool) -> Option<bool> {
     };
     if v != projected {
         return None;
+    }
+    // A bag cannot recover VALUES encounter order, including when an
+    // EXISTS condition masks its rows. The checked unary profile permits
+    // ties only between identical terms. Otherwise require a direct scan
+    // or an injective/canonical final projection of that scan.
+    if !checked_domain {
+        let mut source = child.as_ref();
+        if let G::Extend {
+            inner,
+            variable,
+            expression,
+        } = source
+        {
+            let E::FunctionCall(f, _) = expression else {
+                return None;
+            };
+            // A cast to a temporal type, for example, can preserve
+            // different lexical forms of equal instants.
+            let canonical = matches!(
+                f,
+                Function::Str
+                    | Function::Iri
+                    | Function::EncodeForUri
+                    | Function::Concat
+                    | Function::StrLang
+                    | Function::StrLen
+                    | Function::UCase
+                    | Function::LCase
+                    | Function::IsIri
+                    | Function::IsLiteral
+                    | Function::IsNumeric
+            ) || matches!(f, Function::Custom(dt) if matches!(dt.as_ref(),
+                oxrdf::vocab::xsd::INTEGER | oxrdf::vocab::xsd::BOOLEAN | oxrdf::vocab::xsd::DECIMAL
+            ));
+            if variable != projected || !canonical {
+                return None;
+            }
+            source = inner;
+        }
+        while let G::Filter { inner, .. } = source {
+            source = inner;
+        }
+        if !matches!(source, G::Bgp { patterns } if matches!(patterns.as_slice(), [t] if matches!(t.predicate, N::NamedNode(_))))
+        {
+            return None;
+        }
     }
     // A compact birth-date scan otherwise ranks every row in the
     // complete table even though all matching dates are disclosed.

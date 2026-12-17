@@ -285,17 +285,32 @@ struct Analysis<'a>(
     &'a Node,
     u64,
     std::cell::RefCell<&'a mut ResourceReport>,
-    bool,
 );
+// What the consumer of this node needs. A projection can hide a sort
+// operand without erasing its rank. A predicate can observe its input
+// even if the final result is just a count.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Need {
+    Cardinality,
+    Rows,
+    Ordered,
+}
+
 pub(super) fn check(program: &Program, report: &mut ResourceReport) -> Result<usize> {
+    let need = if program.names.is_none() && !program.construct() {
+        Need::Cardinality
+    } else if program.ordered {
+        Need::Ordered
+    } else {
+        Need::Rows
+    };
     let vars = Analysis(
         &program.params,
         &program.root,
         program.profile,
         std::cell::RefCell::new(report),
-        program.names.is_none() && !program.construct(),
     )
-    .node(&program.root, &Domains::new())?;
+    .node(&program.root, &Domains::new(), need)?;
     Ok(program
         .output
         .iter()
@@ -398,7 +413,7 @@ impl Analysis<'_> {
                 self.test(b, vars)?;
             }
             Test::Exists(n) => {
-                self.node(n, vars)?;
+                self.node(n, vars, Need::Cardinality)?;
             }
             Test::Compare(c, a, b) => {
                 let (left, right) = (self.expr(a, vars)?, self.expr(b, vars)?);
@@ -594,8 +609,16 @@ impl Analysis<'_> {
             }
         }
     }
-    fn node(&self, n: &Node, outer: &Domains) -> Result<Domains> {
-        let child = |a| self.node(a, outer);
+    fn node(&self, n: &Node, outer: &Domains, need: Need) -> Result<Domains> {
+        let child = |a| self.node(a, outer, Need::Rows);
+        let ranked = |a| {
+            let input = if need == Need::Ordered {
+                Need::Ordered
+            } else {
+                Need::Rows
+            };
+            self.node(a, outer, input)
+        };
         let mut out = Domains::new();
         match &n.op {
             Op::Scan(page, atoms) => {
@@ -677,7 +700,7 @@ impl Analysis<'_> {
                 }
             }
             Op::Filter(t, a) => {
-                out = child(a)?;
+                out = ranked(a)?;
                 self.test(t, &merge(out.clone(), outer))?;
             }
             Op::Order(keys, a) => {
@@ -685,6 +708,12 @@ impl Analysis<'_> {
                 let vars = merge(out.clone(), outer);
                 for (e, _) in keys {
                     let value = self.expr(e, &vars)?;
+                    // The circuit encodes the blank family but no private
+                    // lexical labels. Check even keys hidden by projection.
+                    self.guard(
+                        need != Need::Ordered || a.live <= 1 || !value.blank,
+                        "order key may distinguish blank nodes",
+                    )?;
                     if a.subject_page(e)
                         .is_some_and(|page| table::ordered_subject(page, self.2))
                     {
@@ -705,13 +734,16 @@ impl Analysis<'_> {
                     );
                 }
             }
-            Op::Project(a) => out = self.node(a, &Domains::new())?,
+            Op::Project(a) => out = self.node(a, &Domains::new(), need)?,
             Op::Slice(start, end, scan_order, a) => {
-                out = child(a)?;
+                let cut = end > start && *start < a.live && (*start != 0 || *end < a.live);
+                let chooses = cut && need != Need::Cardinality;
+                out = self.node(a, outer, if chooses { Need::Ordered } else { need })?;
                 // A single final tuple can label blanks by first occurrence
                 // within that tuple. For larger cuts, or a subquery reused in
                 // a join, require ground keys to avoid private label choices.
-                if end > start
+                if need != Need::Cardinality
+                    && end > start
                     && (*start != 0 || *end < a.bound)
                     && !(std::ptr::eq(n, self.1) && end - start == 1)
                 {
@@ -725,26 +757,31 @@ impl Analysis<'_> {
                 // A cut is observable only if it can separate occurrences.
                 // A direct key over an IRI or plain string identifies the
                 // original term. Numeric or temporal value equality cannot.
-                if end > start && *start < a.live && (*start != 0 || *end < a.live) {
+                if chooses {
                     let covered = n.projection.iter().all(|v| {
                         out.get(v).is_none_or(|d| {
                             a.projects_order_key(*v) && !d.typed && !d.blank && !d.tagged
                         })
                     });
-                    // A terminal ASK observes only existence. Projection
-                    // alone cannot make the surviving member observable.
-                    let mut root = self.1;
-                    while let Op::Project(inner) = &root.op {
-                        root = inner;
-                    }
-                    let existence_only = self.4 && std::ptr::eq(root, n);
                     self.guard(
-                        existence_only || scan_order.is_some() || a.inline_window() || covered,
+                        scan_order.is_some() || a.inline_window() || covered,
                         "slice input order is not determined",
+                    )?;
+                    // A deterministic private first member can still expose
+                    // the absence of earlier members in an unordered bag.
+                    self.guard(
+                        matches!(
+                            n.multiplicity,
+                            Multiplicity::Window {
+                                public_or_ordered: true
+                            }
+                        ),
+                        "unordered slice may distinguish private members",
                     )?;
                 }
             }
-            Op::Distinct(a) | Op::Hide(_, _, a) => out = child(a)?,
+            Op::Distinct(a) => out = ranked(a)?,
+            Op::Hide(_, _, a) => out = child(a)?,
             Op::Construct(items, a) => {
                 let vars = child(a)?;
                 for item in items {
@@ -758,11 +795,11 @@ impl Analysis<'_> {
                 }
             }
             Op::Extend(v, e, a) => {
-                out = child(a)?;
+                out = ranked(a)?;
                 out.insert(*v, self.expr(e, &merge(out.clone(), outer))?);
             }
             Op::Closure(s, o, x, y, zero, _, edge) => {
-                let endpoints = self.node(edge, &Domains::new())?;
+                let endpoints = self.node(edge, &Domains::new(), Need::Rows)?;
                 // A nonempty path starts and ends on actual edge rows.
                 // At depth zero either the fixed endpoint or any node
                 // in the active graph can additionally occur on both sides.
@@ -789,7 +826,16 @@ impl Analysis<'_> {
                 }
             }
             Op::Group(keys, aggs, a) => {
-                let vars = child(a)?;
+                let counts = keys.is_empty()
+                    && !aggs.is_empty()
+                    && aggs
+                        .iter()
+                        .all(|agg| agg.name == F::Count && agg.arg.is_none() && !agg.distinct);
+                let vars = if counts {
+                    self.node(a, outer, Need::Cardinality)?
+                } else {
+                    child(a)?
+                };
                 for v in keys {
                     out.insert(*v, vars.get(v).copied().unwrap_or_default());
                 }
@@ -896,7 +942,6 @@ fn divisor_at_the_remainder_boundary() {
         &program.root,
         program.profile,
         std::cell::RefCell::new(&mut report),
-        program.names.is_none() && !program.construct(),
     );
     assert!(analysis.average_divisor(8192).is_ok());
     assert!(analysis.average_divisor(8193).is_err());

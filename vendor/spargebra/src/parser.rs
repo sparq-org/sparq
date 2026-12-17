@@ -672,7 +672,7 @@ struct Selection {
 fn build_select(
     select: Selection,
     r#where: GraphPattern,
-    mut group: Option<(Vec<Variable>, Vec<(Expression, Variable)>)>,
+    mut group: Option<Vec<(Expression, Option<Variable>)>>,
     having: Option<Expression>,
     order_by: Option<Vec<OrderExpression>>,
     offset_limit: Option<(usize, Option<usize>)>,
@@ -685,34 +685,33 @@ fn build_select(
     // GROUP BY
     let aggregates = state.aggregates.pop().unwrap_or_default();
     if group.is_none() && !aggregates.is_empty() {
-        group = Some((vec![], vec![]));
+        group = Some(vec![]);
     }
 
-    if let Some((clauses, binds)) = group {
-        // Each aliased key introduces an Extend, with the same scope rule
-        // as BIND. Include UNDEF columns and the preceding keys, but not
-        // variables hidden by a subquery projection.
+    if let Some(conditions) = group {
+        // Apply the BIND scope rule in source order. An earlier bare key
+        // reserves its name, but a later read of a fresh alias is legal.
         let mut visible = HashSet::new();
-        if !binds.is_empty() {
-            // A target also used as a separate key would retroactively
-            // bind that key when the extensions run before grouping.
-            let mut keys = HashSet::new();
-            for key in &clauses {
-                if !keys.insert(key) {
-                    visible.insert(key.clone());
-                }
-            }
+        if conditions.iter().any(|(_, alias)| alias.is_some()) {
             p.on_in_scope_variable(|v| {
                 visible.insert(v.clone());
             });
         }
-        for (expression, variable) in binds {
-            if !visible.insert(variable.clone()) {
+        let mut clauses = Vec::with_capacity(conditions.len());
+        for (expression, alias) in conditions {
+            if let (Expression::Variable(v), None) = (&expression, &alias) {
+                visible.insert(v.clone());
+                clauses.push(v.clone());
+                continue;
+            }
+            let key = alias.unwrap_or_else(variable);
+            if !visible.insert(key.clone()) {
                 return Err("GROUP BY is overriding an existing variable");
             }
+            clauses.push(key.clone());
             p = GraphPattern::Extend {
                 inner: Box::new(p),
-                variable,
+                variable: key,
                 expression,
             };
         }
@@ -1707,18 +1706,7 @@ parser! {
             p
         }
 
-        rule GroupClause() -> (Vec<Variable>, Vec<(Expression,Variable)>) = i("GROUP") _ i("BY") _ c:GroupCondition_item()+ {
-            let mut projections: Vec<(Expression,Variable)> = Vec::new();
-            let clauses = c.into_iter().map(|condition| match condition {
-                (Expression::Variable(v), None) => v,
-                (expr, alias) => {
-                    let key = alias.unwrap_or_else(variable);
-                    projections.push((expr, key.clone()));
-                    key
-                }
-            }).collect();
-            (clauses, projections)
-        }
+        rule GroupClause() -> Vec<(Expression, Option<Variable>)> = i("GROUP") _ i("BY") _ c:GroupCondition_item()+ { c }
         rule GroupCondition_item() -> (Expression, Option<Variable>) = c:GroupCondition() _ { c }
 
         rule GroupCondition() -> (Expression, Option<Variable>) =

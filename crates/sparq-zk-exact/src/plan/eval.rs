@@ -476,7 +476,14 @@ impl Database {
         for (i, key) in &self.lookup_keys {
             key.enforce_equal(&self.params[*i].id)?;
         }
-        self.eval(&p.root, &Row::unit(), None)
+        let mut rows = self.eval(&p.root, &Row::unit(), None)?;
+        if let Some(key) = p.release_scan {
+            let ranks = order::ranks(&rows, true, &self.scan_keys(key), 250)?;
+            for (r, rank) in rows.iter_mut().zip(ranks) {
+                r.order = rank;
+            }
+        }
+        Ok(rows)
     }
     fn atom(&self, a: &Atom, row: &Row) -> Cell {
         match a {

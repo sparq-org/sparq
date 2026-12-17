@@ -9,6 +9,7 @@ pub(super) struct Access {
     pub too_deep: bool,
     pub ambiguous_extremum: bool,
     pub sliced: bool,
+    pub repeated_assignment: bool,
 }
 
 // Walk iteratively, including operators outside the depth-limited unary
@@ -82,6 +83,22 @@ pub(super) fn access_for(pattern: &G, profile: u64) -> Access {
                     variables,
                     aggregates,
                 } => {
+                    // v11 keeps the restriction on repeated computed group
+                    // keys local. After parsing, a fresh alias and an explicit
+                    // BIND followed by two reads have the same algebra.
+                    let mut keys = BTreeSet::new();
+                    let repeated: BTreeSet<_> =
+                        variables.iter().filter(|v| !keys.insert(*v)).collect();
+                    if !repeated.is_empty() {
+                        let mut source = inner.as_ref();
+                        while let G::Extend {
+                            variable, inner, ..
+                        } = source
+                        {
+                            result.repeated_assignment |= repeated.contains(variable);
+                            source = inner;
+                        }
+                    }
                     nodes.push((inner, next));
                     for (_, aggregate) in aggregates {
                         match aggregate {

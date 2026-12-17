@@ -14,6 +14,19 @@ const DEPTH: usize = 96;
 const MAX_ROWS: usize = 256;
 const MAX_COLUMNS: usize = 16;
 
+// Check the original slice operand, including masks with reads that
+// need no credential page (e.g. GRAPH membership). Only the modifier
+// attached to this cut establishes a requested private order.
+pub(in crate::plan) fn window_input(mut g: &G) -> bool {
+    if let G::Distinct { inner } | G::Reduced { inner } = g {
+        g = inner;
+    }
+    if let G::Project { inner, .. } = g {
+        g = inner;
+    }
+    matches!(g, G::OrderBy { .. }) || public_sample_input(g)
+}
+
 // SAMPLE discloses a member, not the absence of any earlier private
 // member. A ground existence condition enables the whole public table
 // or none of it. A correlated condition could mask individual rows.
@@ -190,7 +203,11 @@ impl<'a> ExactQuery<'a> {
         // Semantics and request policy apply before deciding whether the
         // native evaluator can run. In particular EXISTS cannot bypass
         // the identity check or move a graph read onto an empty graph.
-        if access.too_deep || access.adjust || access.ambiguous_extremum {
+        if access.too_deep
+            || access.adjust
+            || access.ambiguous_extremum
+            || access.repeated_assignment
+        {
             return Err(NO);
         }
         // Decide on the original tree. Failure of either the budget or

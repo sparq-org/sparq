@@ -130,7 +130,7 @@ enum Template {
 #[derive(Debug, Clone, PartialEq)]
 enum Multiplicity {
     Support,
-    Window,
+    Window { public_or_ordered: bool },
     Reachable,
     Triples,
     Occurrences,
@@ -164,6 +164,9 @@ pub(crate) struct Program {
     pub source: String,
     pub requires_selection: bool,
     ordered: bool,
+    // Complete ordered releases also need the encounter rank when
+    // different subjects can be distinguished inside one numeric tie.
+    release_scan: Option<ScanOrder>,
     public_order: Option<bool>,
     projection: Option<projection::Projection>,
     product: Option<product::Product>,
@@ -182,6 +185,7 @@ impl PartialEq for Program {
         self.profile == b.profile
             && self.root == b.root
             && self.ordered == b.ordered
+            && self.release_scan == b.release_scan
             && self.public_order == b.public_order
             && self.private == b.private
             && self.text.as_ref().map(text::Transform::shape)
@@ -935,7 +939,12 @@ impl<'a> Compiler<'a> {
     fn node(&mut self, g: &G, c: &Context) -> Result<Node> {
         self.lower_node(g, c, None)
     }
-    fn lower_node(&mut self, g: &G, c: &Context, template_width: Option<usize>) -> Result<Node> {
+    fn lower_node(
+        &mut self,
+        g: &G,
+        c: &Context,
+        template: Option<&[spargebra::term::TriplePattern]>,
+    ) -> Result<Node> {
         use Multiplicity::*;
         match g {
             G::Bgp { patterns } => {
@@ -1161,9 +1170,35 @@ impl<'a> Compiler<'a> {
                     } else {
                         bound * bound
                     };
-                    quantity_page = a.scan_order(self.profile);
-                    let width = quantity_page
-                        .map_or(template_width.unwrap_or(schema.len()), ScanOrder::width);
+                    // A template can distinguish equal objects only through
+                    // variables it actually uses. Do not allocate new variable
+                    // IDs or parameters ahead of normal template lowering.
+                    let mut dependencies = Scope::new();
+                    let template_width = template.map(|items| {
+                        let mut width = items.len();
+                        for item in items {
+                            for term in
+                                [&item.subject, &item.predicate.clone().into(), &item.object]
+                            {
+                                if let T::Variable(v) = term {
+                                    width += 1;
+                                    if let Some(id) = self.vars.get(v.as_str()) {
+                                        dependencies.insert(*id);
+                                    }
+                                }
+                            }
+                        }
+                        width
+                    });
+                    quantity_page = a.scan_order(self.profile, template.map(|_| &dependencies));
+                    // The same inline_window predicate selects the empty
+                    // comparison tuple for SELECT and CONSTRUCT in eval.
+                    let width = if a.inline_window() {
+                        0
+                    } else {
+                        quantity_page
+                            .map_or(template_width.unwrap_or(schema.len()), ScanOrder::width)
+                    };
                     let comparisons = if *start == 0 && end == 1 {
                         bound
                     } else {
@@ -1182,7 +1217,9 @@ impl<'a> Compiler<'a> {
                     Op::Slice((*start).min(bound), end, quantity_page, Box::new(a)),
                     schema,
                     bound,
-                    Window,
+                    Window {
+                        public_or_ordered: public::window_input(inner),
+                    },
                 )
             }
             G::Project { inner, variables } => {
@@ -1406,14 +1443,21 @@ impl Node {
     // projected object alone cannot distinguish equal-object occurrences.
     // Other projections need both keys. DISTINCT on a hidden object can
     // lose its first occurrence, so do not assume alignment through it.
-    fn scan_order(&self, profile: u64) -> Option<ScanOrder> {
+    fn scan_order(&self, profile: u64, template: Option<&Scope>) -> Option<ScanOrder> {
         if let Some(page) = self.projected_quantity(profile) {
             return Some(ScanOrder {
                 page,
                 subject: false,
             });
         }
-        let mut scan = self;
+        // With both endpoints visible, DISTINCT only masks duplicate
+        // copies of the same triple. Its two dictionary keys agree.
+        let distinct = matches!(self.op, Op::Distinct(_));
+        let mut scan = if let Op::Distinct(child) = &self.op {
+            child.as_ref()
+        } else {
+            self
+        };
         if let Op::Project(child) = &scan.op {
             scan = child;
         }
@@ -1427,23 +1471,25 @@ impl Node {
             return None;
         };
         let page = scan.quantity_column(*v, profile)?;
+        if distinct && !(self.projection.contains(s) && self.projection.contains(v)) {
+            return None;
+        }
         if self.projection.as_slice() == [*s] && self.projects_order_key(*s) {
             // A direct subject key already resolves every visible tie.
             return None;
         }
-        (*s != *v && table::ordered_subject(page, profile)).then_some(ScanOrder {
-            page,
-            subject: true,
-        })
+        let subject = template.is_none_or(|vars| vars.contains(s));
+        (*s != *v && (!subject || table::ordered_subject(page, profile)))
+            .then_some(ScanOrder { page, subject })
     }
 
     // A direct projection and an optional rank annotation preserve the
     // physical scan indices. At equal ranks only the projected object
     // may break the tie, regardless of subject or wallet position.
-    fn projected_quantity(&self, profile: u64) -> Option<usize> {
+    fn projected_object(&self) -> Option<(&Node, Var)> {
         if let Op::Distinct(child) | Op::Filter(_, child) = &self.op {
             // These operators only mask physical rows in place.
-            return child.projected_quantity(profile);
+            return child.projected_object();
         }
         let Op::Project(source) = &self.op else {
             return None;
@@ -1455,7 +1501,14 @@ impl Node {
         while let Op::Order(_, inner) | Op::Filter(_, inner) = &child.op {
             child = inner;
         }
-        child.quantity_column(*projected, profile)
+        let Op::Scan(_, [_, Atom::Param(_), Atom::Var(object)]) = &child.op else {
+            return None;
+        };
+        (child.graph.is_none() && projected == object).then_some((child, *projected))
+    }
+    fn projected_quantity(&self, profile: u64) -> Option<usize> {
+        let (child, projected) = self.projected_object()?;
+        child.quantity_column(projected, profile)
     }
     // Filters mask rows in place. All other plans except the direct scan
     // must use their own ordering, as their physical row indices can differ.
@@ -1574,7 +1627,7 @@ impl Program {
             None
         };
         let public_order = match &mut query {
-            Query::Select { pattern, .. } => public::take_order(pattern, wide),
+            Query::Select { pattern, .. } => public::take_order(pattern, wide, inspect),
             _ => None,
         };
         // Prefer the registered v11 layout where the original grammar
@@ -1723,20 +1776,8 @@ impl Program {
         let mut root = match folded.or(existence) {
             Some(leaf) => leaf,
             None => {
-                // Only the outer graph cut uses the template. Each item
-                // contributes a success bit and each variable occurrence
-                // contributes one identity, even for repeated variables.
-                let width = template.as_ref().map(|triples| {
-                    triples
-                        .iter()
-                        .map(|t| {
-                            1 + usize::from(matches!(t.subject, T::Variable(_)))
-                                + usize::from(matches!(t.predicate, N::Variable(_)))
-                                + usize::from(matches!(t.object, T::Variable(_)))
-                        })
-                        .sum()
-                });
-                compiler.lower_node(&pattern, &Context::default(), width)?
+                // Only the outer graph cut can use template dependencies.
+                compiler.lower_node(&pattern, &Context::default(), template.as_deref())?
             }
         };
         let mut output: Vec<_> = names.iter().flatten().map(|v| compiler.vars[v]).collect();
@@ -1794,6 +1835,27 @@ impl Program {
         }
         let ordered = names.is_some()
             && matches!(&result.op, Op::Project(child) if matches!(child.op,Op::Order(..)));
+        // A truncating slice already authenticated its ranks. Without
+        // truncation, do the same comparison once at the release boundary.
+        let release_scan = if ordered {
+            let source = match &root.op {
+                Op::Slice(0, end, None, child) if *end >= child.bound => Some(child.as_ref()),
+                Op::Slice(..) => None,
+                _ => Some(&root),
+            };
+            source
+                .and_then(|a| a.scan_order(profile, None))
+                .filter(|key| key.subject)
+        } else {
+            None
+        };
+        if let Some(key) = release_scan {
+            let n = root.bound;
+            compiler
+                .report
+                .comparisons(n * n.saturating_sub(1) / 2, key.width() * 250)?;
+            compiler.charge(n * n * (1 + key.width()))?;
+        }
         let limit = if names.is_some() || !output.is_empty() {
             root.live
         } else {
@@ -1875,6 +1937,7 @@ impl Program {
             label_capacity: 5,
             requires_selection: compiler.requires_selection,
             ordered,
+            release_scan,
             root,
             params: compiler.params,
             names,

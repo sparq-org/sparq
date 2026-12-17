@@ -316,23 +316,27 @@ fn changing_hidden_subjects_preserves_canonical_choices() {
             ambiguous.explain().first_failure.as_deref(),
             Some("slice input order is not determined")
         );
-        let r = req(
+        let mut r = req(
             &query.replace(
                 "?s :category ?v",
                 "VALUES ?v { 'a' 'b' } FILTER EXISTS { ?s :category ?v }",
             ),
             1,
         );
+        if !query.contains("ORDER BY") {
+            assert_eq!(
+                r.explain().first_failure.as_deref(),
+                Some("unordered slice may distinguish private members")
+            );
+            assert_eq!(r.explain().setup_bytes, 0);
+            r.query = r.query.replace("LIMIT", "ORDER BY (1) LIMIT");
+        }
         let [a, b] = docs
             .each_ref()
             .map(|doc| evaluate(&r, &[&Imported::import(doc).unwrap()]));
         assert_eq!(a.statement.release.words, b.statement.release.words);
-        let oracle = req(
-            &query.replace("?s :category ?v", "VALUES ?v { 'a' 'b' }"),
-            1,
-        );
         compare(
-            &oracle,
+            &r,
             &sparq_core::Graph::load_str(&docs[0].document, "ntriples").unwrap(),
             &a,
         );
@@ -532,10 +536,17 @@ fn projected_order_and_rebinding() {
         let mut r=req(q,1);
         if q.ends_with("LIMIT 1") {
             assert_eq!(r.explain().first_failure.as_deref(), Some("slice input order is not determined"));
-            r.query = if same {
+            let inherited = if same {
                 r.query.replace("?s :amount ?k", "VALUES ?k {3 2 1} FILTER EXISTS { ?s :amount ?k }")
             } else {
                 r.query.replace("ORDER BY ?k", "ORDER BY ?k ?s")
+            };
+            r.query = inherited;
+            assert_eq!(r.explain().first_failure.as_deref(), Some("unordered slice may distinguish private members"));
+            r.query = if same {
+                format!("{PREFIX}SELECT DISTINCT ?x {{ VALUES ?k {{3 2 1}} FILTER EXISTS {{ ?s :amount ?k }} BIND(IF(?k=2,2,1) AS ?x) }} ORDER BY ?k LIMIT 1")
+            } else {
+                format!("{PREFIX}SELECT ?s {{ ?s :amount ?k }} ORDER BY ?k ?s LIMIT 1")
             };
         }
         let [a,b]=docs.each_ref().map(|doc|{
@@ -1387,7 +1398,10 @@ fn comparison_cost_covers_nested_execution_and_key_words() {
     assert_eq!(r.first_failure, None);
     assert_eq!(r.comparison_bits, 28 * columns::table::IRI_WORDS * 247);
     let r = n("CONSTRUCT { ?s :amount ?v } WHERE { ?s :amount ?v } LIMIT 1");
-    assert_eq!(r.first_failure, None);
+    assert_eq!(
+        r.first_failure.as_deref(),
+        Some("unordered slice may distinguish private members")
+    );
     // After the cut, graph DISTINCT compares all three RDF positions.
     assert_eq!(
         r.comparison_bits,

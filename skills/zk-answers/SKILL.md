@@ -429,10 +429,10 @@ For mixed-zone dateTimes, relational comparison is indeterminate within
 fourteen hours inclusive. Ordering uses the instant, then timezone presence.
 
 A direct VALUES column keeps input order for SAMPLE and GROUP_CONCAT. SAMPLE takes the first eligible term.
-For a `NUMERIC4` quantity, the signed object key breaks ties. A cut that distinguishes subjects uses their signed order too.
-For equal numeric values MIN takes the first term and MAX the last. Use the documented compact dictionary for reproducibility.
-Use SAMPLE only for public choices, a single possible occurrence or a fixed identity. A private eligibility mask can cause refusal.
-Rebuild setup, pins and requests for affected aggregates and windows.
+For `NUMERIC4` use the canonical compact build as the parity reference. Other index sets may visit tied terms in a different order.
+The signed object key breaks quantity ties, followed by subject when needed. MIN keeps the first equal term and MAX the last.
+Use ORDER BY for observable private windows. Restrict SAMPLE to public choices, a single possible occurrence or a fixed identity.
+Use fresh GROUP BY aliases without repeated alias keys. Rebuild setup, pins and requests for affected aggregates and windows.
 See [ordering, aggregates and wide string projections](references/exact-order.md)
 for the compact index configuration, aggregate rules and output limits.
 
