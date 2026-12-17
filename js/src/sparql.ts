@@ -74,7 +74,7 @@ function parseRowBatch<T, Row>(
   const maxBatch = 128 * 1024;
   // Accept only unescaped JSON strings, excluding raw control characters.
   const field = /"([^"\\\x00-\x1f]*)":\{"type":"(uri|bnode|literal)","value":"([^"\\\x00-\x1f]*)"(?:,"datatype":"([^"\\\x00-\x1f]*)")?\}/y;
-  const value = /[^"\\\x00-\x1f]*"/y;
+  const value = /([^"\\\x00-\x1f]*)"/y;
   // Remember the exact text around each lexical value in the first row.
   const layout: {
     name: string;
@@ -83,13 +83,22 @@ function parseRowBatch<T, Row>(
     prefix: string;
     suffix: string;
   }[] = [];
+  let repeated: RegExp | undefined;
   const rows: (Row | JsonRow)[] = [];
   batch: while (buf.length <= maxBatch && buf[start] === '{') {
     const row: Record<string, T> = {};
     let i = start + 1;
     let matching = true;
     let size = 0;
-    for (;;) {
+    if (repeated) repeated.lastIndex = i;
+    const values = repeated?.exec(buf);
+    if (values) {
+      for (const column of layout) {
+        size++;
+        row[column.name] = decode.term(column.type, values[size]!, column.datatype);
+      }
+      i += values[0].length;
+    } else for (;;) {
       const known = matching && size < layout.length ? layout[size] : undefined;
       const pos = known ? i + known.prefix.length : i;
       value.lastIndex = pos;
@@ -125,6 +134,18 @@ function parseRowBatch<T, Row>(
     if (i !== end && buf[i] !== ',') break;
     rows.push(decode.row(row, size));
     if (i === end) return rows;
+
+    // Combine field checks only after two rows agree on the whole layout.
+    // Cap the source row length (which also bounds the number of captures)
+    // and leave short batches and single fields on the simpler path.
+    if (rows.length === 2 && matching && size === layout.length && size > 1 && i - start <= 1024 && end - i >= 4096) {
+      // Names and datatypes are literal text. Only the unescaped value
+      // captures vary, each ending at its first quote. Require the closing
+      // brace so a row with extra fields goes through the field parser.
+      const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const fields = layout.map(col => escape(col.prefix) + value.source + escape(col.suffix));
+      repeated = new RegExp(fields.join(',') + '(?=\\})', 'y');
+    }
     start = i + 1;
   }
 

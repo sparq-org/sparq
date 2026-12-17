@@ -441,3 +441,42 @@ test('SparqlJsonRowsParser reuses verified fields without assuming a fixed row l
   const invalid = prefix + '{"s":{"type":"uri","value":"a\nb"}}]}}';
   assert.throws(() => new SparqlJsonRowsParser().push(invalid), SyntaxError);
 });
+
+test('a repeated compact layout matches whole rows and declines a different field', (t) => {
+  const name = 'a.*[b](c)?^$+{|}🙂';
+  const type = 'urn:型/(a|b)+[.]$';
+  const row = value => ({
+    [name]: { type: 'uri', value },
+    o: { type: 'literal', value: 'text ' + value, datatype: type },
+    end: { type: 'bnode', value: 'x' },
+  });
+  const rows = Array.from({ length: 80 }, (_, i) => row(['', '字🙂},]', 'urn:a'][i % 3]));
+  const doc = bindings => JSON.stringify({ head: {}, results: { bindings } });
+  // An extra field must fall back to individual field checks without losing the compact prefix.
+  const input = doc([...rows, { ...rows[0], extra: rows[0].o }]);
+  const parse = t.mock.method(JSON, 'parse');
+  const exec = t.mock.method(RegExp.prototype, 'exec');
+  const result = new SparqlJsonRowsParser().push(input);
+  exec.mock.restore();
+  parse.mock.restore();
+  assert.equal(parse.mock.callCount(), 0);
+  assert.deepEqual(result, JSON.parse(input).results.bindings);
+  assert.ok(exec.mock.calls.filter(call => call.this.sticky).length <= rows.length + 9,
+    'after reading the layout, match the fields together');
+  assert.notEqual(result[0].o, result[3].o);
+
+  const first = rows[0];
+  for (const changed of [
+    row('a"b'), row('a\\b'), row('a\nb'),
+    { ...first, o: { ...first.o, datatype: 'urn:other' } },
+    { ...first, o: { type: 'literal', value: 'salut', 'xml:lang': 'fr' } },
+    { ...first, end: { type: 'uri', value: 'urn:x' } },
+    { [name.toUpperCase()]: first[name], o: first.o, end: first.end },
+    { [name]: first[name], o: first.o }, {},
+  ]) {
+    const text = doc([first, first, changed, ...rows]);
+    assert.deepEqual(new SparqlJsonRowsParser().push(text), JSON.parse(text).results.bindings);
+  }
+  const invalid = doc([first, first, row('bad'), ...rows]).replace('bad', '\x1f');
+  assert.throws(() => new SparqlJsonRowsParser().push(invalid), SyntaxError);
+});
