@@ -6,10 +6,11 @@ use ark_ff::PrimeField;
 use oxiri::Iri;
 use oxrdf::{NamedNode, Term};
 use sha2::{Digest, Sha256};
+use sparq_core::resolve_iri_reference;
 use sparq_zk::poseidon2::hash;
 use std::sync::LazyLock;
 
-pub const DOMAIN: u64 = u64::from_be_bytes(*b"IRIREF01");
+pub const DOMAIN: u64 = u64::from_be_bytes(*b"IRIREF02");
 const VIEWS: usize = 3;
 const BARE: usize = 0;
 const ROOT: usize = 1;
@@ -51,7 +52,7 @@ fn project(view: usize, raw: &str) -> Option<(usize, Fr)> {
     if Iri::parse(raw).is_ok() {
         return Some((ABSOLUTE, digest(raw)));
     }
-    let resolved = BASES[view].resolve(raw).ok()?;
+    let resolved = resolve_iri_reference(&BASES[view], raw)?;
     let s = resolved.as_str();
     let (selector, suffix) = if raw.is_empty() || raw.starts_with('#') {
         (QUERY, raw)
@@ -156,7 +157,7 @@ impl Resolver {
                 } else {
                     "../".repeat(up)
                 };
-                add(base.resolve(&rel).ok()?.as_str());
+                add(resolve_iri_reference(&base, &rel)?.as_str());
             }
         }
         Some(Self {
@@ -182,9 +183,7 @@ impl Resolver {
 
     /// Native result, independent of the issuer decomposition.
     pub fn resolve(&self, raw: &str) -> Option<Term> {
-        let iri = Iri::parse(raw.to_owned())
-            .or_else(|_| self.base.resolve(raw))
-            .ok()?;
+        let iri = resolve_iri_reference(&self.base, raw)?;
         Some(NamedNode::new_unchecked(iri.into_inner()).into())
     }
 
@@ -291,6 +290,58 @@ mod tests {
         }
         assert!(Resolver::new("v:/a/b").is_none());
         assert!(Resolver::new("not a base").is_none());
+    }
+
+    #[test]
+    fn authority_references_have_pinned_selectors_and_roots() {
+        let mut columns = Columns::default();
+        for raw in ["//other/a/../b", "//other/b"] {
+            columns.push(raw);
+        }
+        columns.finish();
+        let suffix: Fr =
+            "1152436068109838902171051970400768214645688603016471742065654086504500393"
+                .parse()
+                .unwrap();
+        for (view, expected) in [
+            "5117480294043894779728819668541167098040081847867912842591082742337740433693",
+            "16982009474497065640635106644908227516798910474077158152241230588274399182670",
+            "1169804049865848740100731745021868531158710765537493089918089702998600257247",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(columns.roots[view].to_string(), *expected);
+            assert_eq!(columns.data[view][..2], [[Fr::from(2), suffix]; 2]);
+        }
+        assert!(super::super::capacity(u64::from_be_bytes(*b"IRIPATH1")).is_none());
+    }
+
+    #[test]
+    fn generated_paths_reconstruct_the_signed_suffix() {
+        let mut seed = 71_u64;
+        let mut choose = |items: &[&str]| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            items[(seed >> 32) as usize % items.len()].to_owned()
+        };
+        for base in [
+            "v:x",
+            "v:/x",
+            "https://h/a/b",
+            "https://h/./b/../c//z?q#old",
+            "https://h",
+            "x://h/a/b/c/d/e/f/g/h/i/j/",
+        ] {
+            let resolver = Resolver::new(base).unwrap();
+            for _ in 0..1024 {
+                let mut raw = choose(&["", ".", "..", "/", "//other/", "urn:", "%2E/", "β/"]);
+                for _ in 0..24 {
+                    raw += &choose(&["./", "../", "/", "p/", "..", "%2e", "é", "a"]);
+                }
+                raw += &choose(&["", "..", "./", "?u/../x", "#./x", "%gg", "?β#δ"]);
+                check(&resolver, &raw);
+            }
+        }
     }
 
     #[test]

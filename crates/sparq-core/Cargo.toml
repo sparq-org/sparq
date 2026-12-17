@@ -110,13 +110,13 @@ dict-spill = ["mmap", "parallel", "dep:libc"]
 # pays nothing. See the `shared` module docs.
 shared = []
 # sq-7d3dj.18: prefix-memoized IRI-validation fast path in FRONT of the full
-# `oxiri` RFC-3987 automaton (see the `iri` module). OFF by default so the lean default / wasm
-# build never NAMES `oxiri` as a direct dep (it is already in-tree transitively via oxttl, so
-# enabling this adds ZERO new compilation) and the parser keeps its current unvalidated-fast
-# behaviour. When ON, the byte-level N-Triples / N-Quads loader validates each IRI through the
+# `oxiri` RFC-3987 automaton (see the `iri` module). OFF by default, independently
+# of SPARQL reference resolution. When ON, the N-Triples / N-Quads loader uses the
 # fast path (accepting EXACTLY what `oxiri` accepts — a mandatory differential-fuzz gate), so
 # the parallel loader reaches conformance parity with the serial oxttl path at fast-path cost.
 iri-fast = ["dep:oxiri"]
+# Shared SPARQL IRI()/URI() resolution, independent of the RDF parser features.
+iri-resolution = ["dep:oxiri"]
 # sq-jocpn: a native, hand-rolled byte-level Turtle tokenizer/parser (`ttl` module)
 # that interns S/P/O directly into the `Dict`, replacing the oxttl per-chunk worker on the
 # serial Turtle path. OFF by default so the incumbent oxttl path stays the shipped behaviour and
@@ -132,10 +132,9 @@ native-ttl = ["dep:oxiri"]
 [dependencies]
 oxrdf.workspace = true
 oxttl.workspace = true
-# sq-7d3dj.18: RFC-3987 IRI automaton, OPT-IN behind `iri-fast` (OFF by default).
-# Already present in-tree transitively (oxttl depends on oxiri), so naming it as a direct dep
-# under the feature adds no new compiled crate; the default build never references it.
-oxiri = { version = "0.2", optional = true }
+# The parser and SPARQL resolution features share this optional dependency.
+# Pin the version used for signed reference projections and ordinary queries.
+oxiri = { version = "=0.2.11", optional = true }
 # sq-dvyi: JSON-LD ingest for the in-memory loaders (`load_str` /
 # `load_dataset` / `load_reader`). Pure-Rust + wasm-portable, but OPT-IN behind the
 # `jsonld` feature (OFF by default) so the tracked lean wasm bundle never links it and

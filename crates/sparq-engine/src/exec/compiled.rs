@@ -2611,7 +2611,7 @@ pub(super) fn resolve_iri(s: &str) -> Option<oxrdf::NamedNode> {
     QUERY_BASE.with(|b| {
         b.borrow()
             .as_ref()
-            .and_then(|base| base.resolve(s).ok())
+            .and_then(|base| sparq_core::resolve_iri_reference(base, s))
             .map(|iri| oxrdf::NamedNode::new_unchecked(iri.into_inner()))
     })
 }

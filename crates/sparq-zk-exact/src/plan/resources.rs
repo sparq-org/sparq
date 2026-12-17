@@ -155,7 +155,7 @@ impl ResourceReport {
         );
         if let Some(resolver) = &p.resolver {
             self.expressions.push(Width {
-                encoding: WidthEncoding::Term,
+                encoding: WidthEncoding::SignedIdentity,
                 magnitude_scaled: 0,
                 fractional_digits: 0,
                 lexical_bytes: 0,

@@ -350,7 +350,7 @@ impl Setup {
                     sparq_merkle_suite::columns::NUMERIC_SCHEMA => 16,
                     sparq_merkle_suite::columns::INDEXED_SCHEMA => 32,
                     sparq_merkle_suite::columns::TEXT_SCHEMA => 64,
-                    sparq_merkle_suite::columns::REFERENCE_SCHEMA => 68,
+                    sparq_merkle_suite::columns::REFERENCE_SCHEMA => 80,
                     _ => 0,
                 }
                 | ((self.1.subject as u8) << 3),
@@ -382,7 +382,7 @@ impl Setup {
             16 => sparq_merkle_suite::columns::NUMERIC_SCHEMA,
             32 => sparq_merkle_suite::columns::INDEXED_SCHEMA,
             64 => sparq_merkle_suite::columns::TEXT_SCHEMA,
-            68 => sparq_merkle_suite::columns::REFERENCE_SCHEMA,
+            80 => sparq_merkle_suite::columns::REFERENCE_SCHEMA,
             _ => return Err(Error::Key),
         };
         let program = if query.is_empty() {

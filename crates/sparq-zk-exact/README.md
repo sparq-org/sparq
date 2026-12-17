@@ -4,15 +4,11 @@ Experimental, externally unaudited, unpublished and opt-in. The engine stays ind
 
 ## 🚀 Quickstart
 
-Use `urn:sparq:vcq:method:exact-g16:v1` with `Request::allowed_types` set to `vec![columns::LICENCE.into()]` and one to sixteen
-issuers sharing one signed schema. Use `IssuerKey::Hidden(public_key)` for the default hidden method. Choose a maximum of one to four
-credentials and a minimum up to that maximum. For bearer use set `Checks::default()`,
-`trust_list: None` and `input_commitment: None`.
+Use `urn:sparq:vcq:method:exact-g16:v1` with `Request::allowed_types` set to `vec![columns::LICENCE.into()]`. Choose one to sixteen issuers with `IssuerKey::Hidden(public_key)` and one shared schema.
+Set the maximum to one to four credentials and the minimum up to that maximum. For bearer use set `Checks::default()`, `trust_list: None` and `input_commitment: None`.
 
-**Exact answers cover only the credentials the holder presents.** Omitted eligible credentials can change absence, counts and
-rankings. Require `min_credentials >= 1` for negation, OPTIONAL, MINUS, groups, aggregates, slices including ORDER BY with LIMIT, and conditional or
-existence-valued expressions. A positive minimum still permits selection. For completeness require an issuer-certified collection
-or an agreed dataset. Use a query-visible credential count when the number matters.
+**Exact answers cover only the credentials the holder presents.** Omission can change absence, counts and rankings. Require `min_credentials >= 1` for negation, OPTIONAL, MINUS, groups, aggregates, slices including ORDER BY with LIMIT, and conditional or existence-valued expressions.
+A positive minimum still permits selection. For completeness require an issuer-certified collection or an agreed dataset. Make the count query-visible when it matters.
 
 ```sparql
 PREFIX schema: <https://schema.org/>
@@ -20,44 +16,27 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 ASK { ?driver schema:birthDate ?dob . FILTER(?dob <= "2009-05-23"^^xsd:date) }
 ```
 
-Use timezone-free, positive four-digit years. Missing dates give false. Regenerate setup and update verifier pins
-for `algebra-bn254-v10`. Existing credential schemas retain their signed encodings.
-Preview the compact shape with `Plan::bounded(query, slots, max_results)`. `Plan::explain(query, slots, max_results, schema)`
-reports operator bounds. Admission charges for key bits and field equalities, including repeated groups and DISTINCT width.
-`Request::explain()` includes carrier bytes, a separate 128 MiB serialized setup cap and the first failure.
-A zero `setup_bytes` means sizing has not run. A registered key provides the fixed size plus the request's source length.
-Integer overflow in bounded addition, subtraction, multiplication, negation and ABS can produce integral doubles.
-Admission checks magnitude, precision and subsequent operations. An out-of-range integer cast is an expression error.
-Both sides can compute closed public SELECTs with `sparq_engine`.
-Wide final [string projections](../../skills/zk-answers/references/exact-order.md#final-projections) accept a single bound
-name of up to 128 UTF-8 bytes or STR on a guaranteed IRI up to 256 bytes. Reversible functions use only the released term
-to reconstruct and check the source identity. AVG returns integer zero when COUNT is zero. An exhausted COALESCE is an error.
-`COUNT(DISTINCT *)` compares visible bindings. The default graph merges scoped triples. See [query limits and tie rules](../../skills/zk-answers/SKILL.md#exact-bounded-answers).
-Use `Acceptance::select` for rows or `Acceptance::graph` and `Construct::nquads()` for graphs. An empty `@graph` array
-extends the presentation draft. The Boolean `answer` reports nonemptiness.
+Use timezone-free, positive four-digit years. Missing dates give false. Regenerate setup and verifier pins for `algebra-bn254-v10`.
+Preview with `Plan::bounded(query, slots, max_results)`. Use `Plan::explain(query, slots, max_results, schema)` for operator bounds, including key bits, field equalities, repeated groups and DISTINCT width.
+`Request::explain()` reports carrier bytes, a separate 128 MiB serialized setup cap and the first failure. Zero `setup_bytes` means sizing has yet to run. Registered keys give fixed size plus source length.
+
+Both sides can evaluate closed public SELECTs with `sparq_engine`. Bounded integer overflow in addition, subtraction, multiplication, negation and ABS can produce integral doubles. Admission checks magnitude, precision and subsequent operations. Out-of-range integer casts are errors.
+Wide final [string projections](../../skills/zk-answers/references/exact-order.md#final-projections) take one bound name up to 128 UTF-8 bytes or STR on a guaranteed IRI up to 256 bytes. Reversible functions reconstruct and check source identity from the released term.
+AVG returns integer zero at count zero. Exhausted COALESCE is an error. `COUNT(DISTINCT *)` compares visible bindings. The default graph merges scoped triples. See [query limits and tie rules](../../skills/zk-answers/SKILL.md#exact-bounded-answers).
+Read `Acceptance::select` for rows or `Acceptance::graph` and `Construct::nquads()` for graphs. Empty `@graph` extends the presentation draft. The Boolean `answer` reports nonemptiness.
 
 ## ✨ Issuance and checks
 
-Reissue compact `LICENCE3` credentials with `columns::issue_with_times` using a dedicated Baby Jubjub key and fresh salt.
-For `LICWIDE3` use `columns::issue_for(columns::WIDE_SCHEMA, input, method, &key, salt, times)`. Call `Imported::import` once.
-Use `TEXT_SCHEMA` for [signed name views](../../skills/zk-answers/references/exact-order.md#signed-name-views), including
-Unicode case conversion and casts. Use `REFERENCE_SCHEMA` for IRI resolution with a public BASE.
-Reissue to add these private issuer assertions. `Table::roots_only()` retains every signed root for ASK shortcuts.
-`Width::encoding` identifies fixed-point terms, signed identities or final products. See the
-[expression widths and product limits](../../skills/zk-answers/references/exact-order.md#terminal-products).
-Use `NUMERIC_SCHEMA` for bounded payment joins or `INDEXED_SCHEMA` for fixed subject and predicate lookup.
-For a window projecting a single scanned quantity, `NUMERIC4` authenticates the projected literal's
-[compact index order](../../skills/zk-answers/SKILL.md#query-profile). An explicit ORDER BY ranks rows first.
-The signed key breaks ties across ordered release, DISTINCT and each cut. Private SAMPLE proves membership of a holder draw.
-The holder can influence dependent predicates, cuts and outer counts through that choice.
-Other ordered cuts and releases break ties by projected term identities.
-The ordinary six-index engine can select different rows. Use unique order keys for portable membership.
-The issuer asserts [complete projections](../../skills/merkle-credentials/SKILL.md#signed-tables) of the signed graph.
-`request.subject_age(cutoff, validity_ms, accepted_snapshot_digests)?` requires one licence, one subject, one date
-on that subject, validity, status and holder binding. The general age ASK considers every date.
+Reissue compact `LICENCE3` credentials with `columns::issue_with_times`, a dedicated Baby Jubjub key and fresh salt. For `LICWIDE3` use `columns::issue_for(columns::WIDE_SCHEMA, input, method, &key, salt, times)`. Call `Imported::import` once.
+For [IRI resolution with a public BASE](../../skills/zk-answers/references/exact-order.md#relative-iris), including paths with their own authority, use `columns::REFERENCE_SCHEMA` (`IRIPATH2`). Reissue provisional `IRIPATH1` credentials and regenerate setup and verifier pins.
+Issue `TEXT_SCHEMA` for [signed name views](../../skills/zk-answers/references/exact-order.md#signed-name-views), including Unicode case conversion and casts. The issuer asserts [complete projections](../../skills/merkle-credentials/SKILL.md#signed-tables). `Table::roots_only()` retains every root for ASK shortcuts.
+`Width::encoding` identifies fixed-point terms, signed identities or final products. See [expression widths and product limits](../../skills/zk-answers/references/exact-order.md#terminal-products).
 
-The circuit checks every selected credential, the minimum count and every live pair by issuer IRI and canonical graph SHA-256,
-including credentials contributing no match.
+Use `NUMERIC_SCHEMA` for bounded payment joins and `INDEXED_SCHEMA` for fixed subject and predicate lookup. For windows projecting one scanned quantity, `NUMERIC4` authenticates the literal’s [compact index order](../../skills/zk-answers/SKILL.md#query-profile).
+Explicit ORDER BY ranks rows first. The signed key breaks ties for ordered release, DISTINCT and cuts. Other ordered cuts and releases use projected term identities. The ordinary six-index engine can select different rows. Use unique order keys for portable membership.
+Private SAMPLE proves membership of a holder draw. That choice can influence dependent predicates, cuts and outer counts.
+`request.subject_age(cutoff, validity_ms, accepted_snapshot_digests)?` requires one licence, one subject, one date on that subject, validity, status and holder binding. The general age ASK considers every date.
+The circuit checks every selected credential including nonmatches, the minimum count and each live pair by issuer IRI and canonical graph SHA-256.
 
 - `TrustList::pin(url, &issuers)` encodes a compact JSON array of arrays containing suite, issuer, method and canonical Multikey
   strings. Preload the exact bytes (up to 64 KiB). Check SHA-256 before decoding.

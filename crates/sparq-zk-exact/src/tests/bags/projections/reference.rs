@@ -40,6 +40,10 @@ fn reference_views_bind_context_suffix_errors_and_padding() {
         let report = r.explain();
         assert_eq!(report.first_failure, None, "{base}");
         assert!(!report.public_projection);
+        assert_eq!(
+            report.expressions.last().unwrap().encoding,
+            WidthEncoding::SignedIdentity
+        );
         r.max_bytes = report.encoded_bytes as u32;
         let p = evaluate(&r, &[&imported]);
         compare(&r, &graph, &p);
@@ -82,13 +86,18 @@ fn proof_hides_relative_or_absolute_spelling() {
     let approved = HolderCache::default()
         .prefetch(owner.digest(), &bytes)
         .unwrap();
+    assert_eq!(bytes[2] & 116, 80);
+    let mut obsolete = bytes.clone();
+    obsolete[2] = 68;
+    let old_pin: Digest = <sha2::Sha256 as sha2::Digest>::digest(&obsolete).into();
+    assert!(VerifierKey::register_own(&obsolete, old_pin).is_err());
     let mut damaged = bytes;
     damaged[2] ^= 64;
     assert!(HolderCache::default()
         .prefetch(owner.digest(), &damaged)
         .is_err());
     let mut layout = None;
-    for raw in ["./x", "x", "https://h/a/x"] {
+    for raw in ["./x", "x", "https://h/a/x", "//h/other/../a/x"] {
         let doc = issue(raw, "", REFERENCE_SCHEMA);
         let wallet = [Imported::import(&doc).unwrap()];
         let ev = approved
@@ -126,4 +135,21 @@ fn proof_hides_relative_or_absolute_spelling() {
         changed.proof[0] ^= 1;
         assert!(owner.verify(&r, &changed).is_err());
     }
+}
+
+#[test]
+fn authority_references_preserve_duplicate_results() {
+    let r = resolve("https://h/a/b", "IRI");
+    let extra = "<urn:other> <https://schema.org/name> \"//other/b\" .\n";
+    let doc = issue("//other/a/../b", extra, REFERENCE_SCHEMA);
+    let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
+    let p = evaluate(&r, &[&Imported::import(&doc).unwrap()]);
+    compare(&r, &graph, &p);
+    let t = local(r.shape().unwrap());
+    assert!(valid(&t, p.clone()));
+    let mut answer = p.statement.release.select.clone().unwrap();
+    let term = |iri| Some(Term::NamedNode(oxrdf::NamedNode::new(iri).unwrap()));
+    assert_eq!(answer.rows, vec![vec![term("https://other/b")]; 2]);
+    answer.rows[0][0] = term("https://other/a/../b");
+    assert!(!valid(&t, repack(&p, answer)));
 }

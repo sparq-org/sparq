@@ -130,7 +130,7 @@ the usual presentation fields.
 
 ### Relative IRIs
 
-Issue `IRIPATH1` separately for a terminal IRI or URI expression on the same
+Issue `IRIPATH2` separately for a terminal IRI or URI expression on the same
 name scan. Provide a public absolute BASE of up to 256 UTF-8 bytes. Bases
 with authority may include arbitrary path segments. Other bases admit at
 most one leading slash and no further slash in the path.
@@ -140,10 +140,17 @@ BASE <https://h/a/b>
 SELECT (IRI(?name) AS ?v) WHERE { ?s <https://schema.org/name> ?name }
 ```
 
+Use fresh issuance, setup and verifier pins when migrating from `IRIPATH1`.
 The issuer signs normalized suffixes and prefix selectors. The verifier
 derives prefix candidates from BASE and matches the reconstructed suffix
 digests. An invalid reference keeps its row with an unbound result. The
 public answer can contain IRIs assembled from both the base and the input.
+Resolution removes literal dot segments from relative paths, including
+inherited directories and paths in references like `//other/a/../b`.
+If the same graph also contains `//other/b` on a different subject,
+the example above returns two copies of `<https://other/b>`. Absolute
+operands, percent-escaped dots and query and fragment data retain their
+spelling. The resource report marks these results as `SignedIdentity`.
 
 ### Terminal products
 

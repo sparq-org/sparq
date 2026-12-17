@@ -662,6 +662,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "memchr",
  "memmap2",
+ "oxiri",
  "oxrdf",
  "oxttl",
  "rayon",

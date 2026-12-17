@@ -16,7 +16,7 @@ sha256-salted = ["dep:hmac"]
 
 [dependencies]
 oxrdf.workspace = true
-oxiri = "0.2"
+oxiri = "=0.2.11"
 oxttl.workspace = true
 sha2 = "0.10"
 hmac = { version = "0.12", optional = true }
@@ -24,7 +24,7 @@ ed25519-dalek = "2"
 # ML-DSA-44 issuer signature of the out-of-circuit post-quantum member.
 ml-dsa = { version = "=0.1.3", default-features = false, features = ["alloc", "zeroize"] }
 sparq-canon = { path = "../sparq-canon" }
-sparq-core = { path = "../sparq-core" }
+sparq-core = { path = "../sparq-core", features = ["iri-resolution"] }
 sparq-zk = { path = "../sparq-zk" }
 ark-ff = { version = "0.6", default-features = false }
 getrandom = { version = "0.4", optional = true }

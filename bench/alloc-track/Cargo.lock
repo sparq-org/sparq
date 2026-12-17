@@ -502,6 +502,7 @@ version = "0.1.8"
 dependencies = [
  "hashbrown",
  "memchr",
+ "oxiri",
  "oxrdf",
  "oxttl",
  "rayon",

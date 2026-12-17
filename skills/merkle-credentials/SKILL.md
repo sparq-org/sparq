@@ -443,11 +443,15 @@ profile cannot be opened as another.
   Run `cargo test -p sparq-merkle-suite pinned_name_view` for fixed vectors.
   Keep the data, counts, roots and any intermediate results private.
   See [query limits](../zk-answers/references/exact-order.md#signed-name-views).
-- `REFERENCE_SCHEMA` (`IRIPATH1`) signs three additional roots for
+- `REFERENCE_SCHEMA` (`IRIPATH2`) signs three additional roots for
   `Table::references` over the wide name page. Issue separately for
   [BASE resolution](../zk-answers/references/exact-order.md#relative-iris).
-  The issuer uses oxiri 0.2.11 to derive a selector and normalized
-  suffix digest per row for opaque, rooted and authority bases.
+  Reissue provisional `IRIPATH1` credentials. Each view uses the `IRIREF02`
+  root domain. The issuer derives a selector and suffix digest per row
+  for opaque, rooted and authority bases. Issuance, BASE prefix generation
+  and resolution use `sparq_core::resolve_iri_reference` with oxiri 0.2.11.
+  Literal dot segments in a relative path are removed after merging, even
+  when the reference supplies its own authority. Keep escaped dots intact.
   `columns::reference::Resolver::new` validates the verifier's base.
   Use `Resolver::resolve` for the native result and `candidates` for
   the public result words. Import recomputes all three views.

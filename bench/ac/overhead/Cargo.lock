@@ -397,6 +397,7 @@ name = "sparq-core"
 version = "0.1.8"
 dependencies = [
  "hashbrown",
+ "oxiri",
  "oxrdf",
  "oxttl",
  "rustc-hash",

@@ -605,6 +605,7 @@ version = "0.1.8"
 dependencies = [
  "hashbrown 0.17.1",
  "memchr",
+ "oxiri",
  "oxrdf",
  "oxttl",
  "rayon",

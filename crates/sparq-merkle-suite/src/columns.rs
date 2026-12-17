@@ -27,7 +27,7 @@ pub const CAPACITY: usize = 64;
 /// Larger issuer-enforced profile, selected independently of the wallet.
 pub const WIDE_SCHEMA: u64 = u64::from_be_bytes(*b"LICWIDE3");
 /// Wide credentials with signed, aligned name reference components.
-pub const REFERENCE_SCHEMA: u64 = u64::from_be_bytes(*b"IRIPATH1");
+pub const REFERENCE_SCHEMA: u64 = u64::from_be_bytes(*b"IRIPATH2");
 /// Wide credentials with complete, position-aligned UTF-8 and unary name columns.
 pub const TEXT_SCHEMA: u64 = u64::from_be_bytes(*b"TEXTMAP1");
 /// Wide credentials with two ground payment observations per indexed

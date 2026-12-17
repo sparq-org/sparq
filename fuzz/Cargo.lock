@@ -1812,6 +1812,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "memchr",
  "memmap2",
+ "oxiri",
  "oxjsonld",
  "oxrdf 0.3.3",
  "oxttl 0.2.3",

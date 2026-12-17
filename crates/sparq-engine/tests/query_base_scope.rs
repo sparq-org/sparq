@@ -119,3 +119,38 @@ fn base_reaches_parallel_bind_workers() {
              WHERE { ?s ?p ?o BIND(IRI(\"rel\") AS ?r) }";
     assert_eq!(sparq_engine::construct_or_describe(&g, c).unwrap().len(), n);
 }
+
+#[test]
+fn iri_and_uri_resolve_only_relative_paths() {
+    let g = graph();
+    for function in ["IRI", "URI"] {
+        let q = format!(
+            r#"BASE <https://h/a/../b/c>
+               SELECT ({function}(?ref) AS ?iri) WHERE {{
+                   VALUES ?ref {{ "//other/a/../b" "//other/b" "x" "%2e/x"
+                                 "//other/./c?q/../d#f/." "https://other/a/../b" }}
+               }}"#
+        );
+        let mut actual: Vec<_> = query(&g, &q)
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|row| match &row[0] {
+                Some(Term::NamedNode(iri)) => iri.as_str().to_owned(),
+                other => panic!("expected IRI, got {other:?}"),
+            })
+            .collect();
+        actual.sort();
+        assert_eq!(
+            actual,
+            [
+                "https://h/b/%2e/x",
+                "https://h/b/x",
+                "https://other/a/../b",
+                "https://other/b",
+                "https://other/b",
+                "https://other/c?q/../d#f/.",
+            ]
+        );
+    }
+}

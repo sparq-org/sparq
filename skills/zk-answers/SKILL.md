@@ -317,9 +317,10 @@ the matrix size. Linkable proof bytes include all digest and signature pairs.
 For experimental, externally unaudited `algebra-bn254-v10`, regenerate setup,
 refresh verifier pins and recreate requests, including unsliced and DISTINCT
 orders. Both endpoints must agree on the profile before selection. The
-[existing schemas](../merkle-credentials/SKILL.md#signed-tables) retain their encodings.
-Use fresh issuance for [name views](references/exact-order.md#signed-name-views) with `columns::TEXT_SCHEMA`
-or relative IRIs with `columns::REFERENCE_SCHEMA`. Read `Width::encoding` before
+[signed schemas](../merkle-credentials/SKILL.md#signed-tables) include
+`IRIPATH2` for relative IRIs with `columns::REFERENCE_SCHEMA`. Reissue provisional
+`IRIPATH1` credentials and regenerate their setup and pins. Use fresh issuance for
+[name views](references/exact-order.md#signed-name-views) with `columns::TEXT_SCHEMA`. Read `Width::encoding` before
 using numeric bounds for [terminal products](references/exact-order.md#terminal-products) or signed views.
 `Setup::generate()` still selects the age and issuer template.
 Use `Setup::generate_for(&request)?` for general queries and set the maximum

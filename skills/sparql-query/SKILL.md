@@ -35,6 +35,15 @@ SPARQL results as before: a scale-zero decimal sum can be `"6"^^xsd:decimal`,
 plain SELECT and STR, as do MIN/MAX/SAMPLE when selecting an input term.
 Result writers preserve those terms.
 
+With a query BASE, `IRI()` and `URI()` resolve relative references using
+[the RFC 3986 algorithm](https://www.rfc-editor.org/rfc/rfc3986#section-5.2).
+For example, with `BASE <https://h/a/b>`, both `IRI("//other/a/../b")` and
+`URI("//other/b")` produce `<https://other/b>`. Absolute operands retain
+their spelling. Resolution preserves percent escapes, queries and fragments.
+For the same behavior in Rust, enable the default-off `sparq-core/iri-resolution`
+feature and call `sparq_core::resolve_iri_reference(&base, reference)` with
+an `oxiri::Iri<String>` base and a `&str` reference. Invalid inputs yield `None`.
+
 In EXISTS and NOT EXISTS, bound outer terms constrain subquery inputs before
 projection and both OPTIONAL operands before matching. Dependent nested tests
 inherit this substitution before MINUS compares solution domains, including
