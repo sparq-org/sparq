@@ -398,3 +398,46 @@ test('SparqlJsonRowsParser decodes simple terms directly and declines other JSON
     assert.deepEqual([...split.push(doc.slice(0, i)), ...split.push(doc.slice(i))], expected, `split at ${i}`);
   }
 });
+
+test('SparqlJsonRowsParser reuses verified fields without assuming a fixed row layout', (t) => {
+  const head = '{"head":{"vars":["s","o"]},"results":{"bindings":[';
+  const first = { s: { type: 'uri', value: 'urn:x' }, o: { type: 'literal', value: 'a' } };
+  const second = { s: { type: 'uri', value: 'urn:名前' }, o: { type: 'literal', value: '},]}} 🙂' } };
+  const typed = { ...first, o: { ...first.o, datatype: 'urn:t' } };
+  const rows = [typed, { ...second, o: { ...second.o, datatype: 'urn:t' } }, typed];
+  const doc = head + JSON.stringify(rows).slice(1) + '}}';
+  const exec = t.mock.method(RegExp.prototype, 'exec');
+  const parsed = new SparqlJsonRowsParser().push(doc);
+  exec.mock.restore();
+  assert.deepEqual(parsed, rows);
+  assert.notEqual(parsed[0].s, parsed[2].s);
+  const fullFields = exec.mock.calls.filter(({ result }) => result?.[0].includes('":{"type":'));
+  assert.equal(fullFields.length, 2, 'capture the repeated field layout only on the first row');
+
+  // After a common prefix, compare with the general decoder even if a field
+  // changes shape, is omitted, or repeats an earlier name.
+  const { s, o } = first;
+  for (const row of [
+    { s }, { o, s }, { s, x: o }, { s, other: o }, { s, o: { type: 'bnode', value: 'b' } },
+    { s, o: { ...o, value: '' } }, { s, o: { ...o, datatype: 'urn:t' } },
+    { s, o: { ...o, 'xml:lang': 'de' } }, { s, o: { ...o, value: 'a"b' } },
+    { s, o: { ...o, value: 'a\\b' } }, { s, o: { ...o, value: 'a\nb' } },
+    { s, ['__proto__']: o }, {},
+  ]) {
+    const input = head + JSON.stringify([first, row, second]).slice(1) + '}}';
+    assert.deepEqual(new SparqlJsonRowsParser().push(input), JSON.parse(input).results.bindings);
+  }
+  const changed = { s, o: { ...o, datatype: 'urn:x' } };
+  const varied = head + JSON.stringify([typed, changed, first, typed]).slice(1) + '}}';
+  assert.deepEqual(new SparqlJsonRowsParser().push(varied), JSON.parse(varied).results.bindings);
+  const prefix = head + JSON.stringify(first) + ',';
+  const duplicate = prefix + `{"o":${JSON.stringify(s)},"o":${JSON.stringify(o)}}]}}`;
+  const parse = t.mock.method(JSON, 'parse');
+  assert.deepEqual(new SparqlJsonRowsParser().push(duplicate), [first, { o }]);
+  assert.equal(parse.mock.callCount(), 1, 'leave duplicate names to JSON.parse');
+  parse.mock.restore();
+  const missingComma = prefix + `{"s":${JSON.stringify(s)}"o":${JSON.stringify(o)}}]}}`;
+  assert.throws(() => new SparqlJsonRowsParser().push(missingComma), SyntaxError);
+  const invalid = prefix + '{"s":{"type":"uri","value":"a\nb"}}]}}';
+  assert.throws(() => new SparqlJsonRowsParser().push(invalid), SyntaxError);
+});

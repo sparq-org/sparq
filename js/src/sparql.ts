@@ -46,8 +46,8 @@ export function termFromSparqlJson(term: SparqlJsonTerm): RDF.Term {
 }
 
 /**
- * Read a prefix of complete rows in the serializer's compact layout. A sticky
- * match must start at the current field and consume the entire term. Escapes,
+ * Read a prefix of complete rows in the serializer's compact layout. Each
+ * field must match in full at the current position. Escapes,
  * language tags and other layouts go through JSON.parse from the start of that row.
  */
 function parseRowBatch(buf: string, start: number, end: number): Record<string, SparqlJsonTerm>[] | undefined {
@@ -55,19 +55,51 @@ function parseRowBatch(buf: string, start: number, end: number): Record<string, 
   const maxBatch = 128 * 1024;
   // Accept only unescaped JSON strings, excluding raw control characters.
   const field = /"([^"\\\x00-\x1f]*)":\{"type":"(uri|bnode|literal)","value":"([^"\\\x00-\x1f]*)"(?:,"datatype":"([^"\\\x00-\x1f]*)")?\}/y;
+  const value = /[^"\\\x00-\x1f]*"/y;
+  // Remember the exact text around each lexical value in the first row.
+  const layout: {
+    name: string;
+    type: SparqlJsonTerm['type'];
+    datatype?: string;
+    prefix: string;
+    suffix: string;
+  }[] = [];
   const rows: Record<string, SparqlJsonTerm>[] = [];
   batch: while (buf.length <= maxBatch && buf[start] === '{') {
     const row: Record<string, SparqlJsonTerm> = {};
     let i = start + 1;
-    for (;;) {
-      field.lastIndex = i;
-      const match = field.exec(buf);
-      // Leave duplicates and inherited names (including __proto__) to JSON.parse.
-      if (!match || match[1]! in row) break batch;
-      const term: SparqlJsonTerm = { type: match[2] as SparqlJsonTerm['type'], value: match[3]! };
-      if (match[4] !== undefined) term.datatype = match[4];
-      row[match[1]!] = term;
-      i = field.lastIndex;
+    let matching = true;
+    for (let column = 0; ; column++) {
+      const known = matching && column < layout.length ? layout[column] : undefined;
+      const pos = known ? i + known.prefix.length : i;
+      value.lastIndex = pos;
+      if (
+        known && buf.slice(i, pos) === known.prefix && value.test(buf) &&
+        buf.slice(value.lastIndex, value.lastIndex + known.suffix.length) === known.suffix
+      ) {
+        const term: SparqlJsonTerm = { type: known.type, value: buf.slice(pos, value.lastIndex - 1) };
+        if (known.datatype !== undefined) term.datatype = known.datatype;
+        row[known.name] = term;
+        i = value.lastIndex + known.suffix.length;
+      } else {
+        // Only a matching prefix inherits the first row's duplicate-name check.
+        // On any difference, check this and all remaining fields individually.
+        matching = false;
+        field.lastIndex = i;
+        const match = field.exec(buf);
+        // Leave duplicates and inherited names (including __proto__) to JSON.parse.
+        if (!match || match[1]! in row) break batch;
+        const term: SparqlJsonTerm = { type: match[2] as SparqlJsonTerm['type'], value: match[3]! };
+        const datatype = match[4];
+        if (datatype !== undefined) term.datatype = datatype;
+        row[match[1]!] = term;
+        i = field.lastIndex;
+        if (!rows.length) {
+          const suffix = datatype === undefined ? '}' : `,"datatype":"${datatype}"}`;
+          const prefix = buf.slice(match.index, i - suffix.length - term.value.length - 1);
+          layout.push({ name: match[1]!, type: term.type, datatype, prefix, suffix });
+        }
+      }
       if (buf[i] !== ',') break;
       i++;
     }
