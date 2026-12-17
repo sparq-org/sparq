@@ -50,11 +50,11 @@ Ownership checks are advisory; concurrently creating nested stores or racing fil
 
 ## ✨ Features
 
-- **RDF parsing & ingest** — load Turtle, N-Triples, N-Quads, and TriG from a `&str` or any
-  `Read`; the opt-in `jsonld` and `rdfxml` features add JSON-LD and RDF/XML ingest (kept off
-  the lean default/wasm build). `load_reader*` accepts any `Read`, so you can wrap a `gzip` /
-  `bzip2` / `zstd` decoder around your file and stream it in — sparq does not content-sniff or
-  auto-decompress ([guide](../../skills/data-formats/SKILL.md)).
+- **RDF parsing & ingest** — load Turtle, N-Triples, N-Quads and TriG from a `&str` or any
+  `Read`. Opt into `jsonld` or `rdfxml` for JSON-LD or RDF/XML. With `mmap`,
+  `Graph::load_file(path, format)` buffers a UTF-8 file and folds named graphs into the
+  default graph. For compressed input, pass a gzip, bzip2 or zstd decoder to `load_reader*`.
+  There is no automatic detection or decompression ([guide](../../skills/data-formats/SKILL.md)).
 - **Opt-in validated fast ingest** — the `iri-fast` feature (OFF by default) has the byte-level
   N-Triples/N-Quads loader validate every IRI against RFC-3987 through a prefix-memoized fast
   path in front of `oxiri` — accepting *exactly* what `oxiri` accepts (a mandatory

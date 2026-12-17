@@ -49,6 +49,8 @@ pub mod extsort;
 #[cfg(feature = "iri-fast")]
 pub mod iri;
 pub mod json;
+#[cfg(feature = "mmap")]
+mod load_file;
 pub mod meter;
 mod named_index;
 #[cfg(test)]
@@ -1023,9 +1025,14 @@ impl Graph {
     /// depend on `sparq-reason`) parses, materializes the entailed triples, then calls
     /// [`from_parts`](Self::from_parts) — keeping all reasoning out of the core engine.
     pub fn parse_to_triples(text: &str, format: &str) -> Result<(Dict, Vec<[Id; 3]>), String> {
+        Self::parse_utf8(text.as_bytes(), format)
+    }
+
+    // A file load can relinquish its validated bytes as soon as the chunks own their terms.
+    fn parse_utf8(input: impl AsRef<[u8]>, format: &str) -> Result<(Dict, Vec<[Id; 3]>), String> {
         let mut dict = Dict::new();
         let mut triples: Vec<[Id; 3]> = Vec::new();
-        let bytes = text.as_bytes();
+        let bytes = input.as_ref();
 
         macro_rules! push_triple {
             ($s:expr, $p:expr, $o:expr) => {{
@@ -1046,7 +1053,7 @@ impl Graph {
                 // builds a partial dictionary, then the partials are merged).
                 #[cfg(feature = "parallel")]
                 {
-                    return parse_ntriples_parallel(bytes);
+                    return parse_ntriples_parallel(input);
                 }
                 #[cfg(not(feature = "parallel"))]
                 {
@@ -1099,7 +1106,7 @@ impl Graph {
                 // parallel with a serial fallback on any mis-split — see parse_turtle_parallel.
                 #[cfg(feature = "parallel")]
                 {
-                    return parse_turtle_parallel(bytes);
+                    return parse_turtle_parallel(input);
                 }
                 // (sq-jocpn) The non-parallel build (e.g. wasm) also routes through the
                 // native parser under `native-ttl` — a whole-document parse with no base.
@@ -9475,8 +9482,10 @@ pub fn bench_remap(n: usize, dict_size: usize, iters: usize) -> f64 {
 /// local-id triples, then the partials are merged into one global dictionary with the
 /// local ids remapped. Interning is per-thread (no shared lock); the merge is linear.
 #[cfg(feature = "parallel")]
-fn parse_ntriples_parallel(bytes: &[u8]) -> Result<(Dict, Vec<[Id; 3]>), String> {
-    Ok(merge_partials(parse_block(bytes)?))
+fn parse_ntriples_parallel(input: impl AsRef<[u8]>) -> Result<(Dict, Vec<[Id; 3]>), String> {
+    let partials = parse_block(input.as_ref())?;
+    drop(input);
+    Ok(merge_partials(partials))
 }
 
 /// (sq-25r3) Consolidates a set of per-chunk partial dicts + local-id triples into one
@@ -10116,7 +10125,8 @@ fn turtle_chunks(bytes: &[u8], target: usize) -> Option<TurtleChunks<'_>> {
 /// blank-node ids (which differ run-to-run even between two serial parses; labeled blank nodes
 /// and all ground terms are byte-identical).
 #[cfg(feature = "parallel")]
-fn parse_turtle_parallel(bytes: &[u8]) -> Result<(Dict, Vec<[Id; 3]>), String> {
+fn parse_turtle_parallel(input: impl AsRef<[u8]>) -> Result<(Dict, Vec<[Id; 3]>), String> {
+    let bytes = input.as_ref();
     let threads = rayon::current_num_threads().max(1);
     if threads == 1 {
         // No parallelism available: chunking is pure overhead (measured ~16% at 1T on the
@@ -10131,14 +10141,18 @@ fn parse_turtle_parallel(bytes: &[u8]) -> Result<(Dict, Vec<[Id; 3]>), String> {
         return parse_turtle_chunk(bytes, &mut dict).map(|t| (dict, t));
     }
     let target = (threads * 4).min(bytes.len() / 8192 + 1).max(1);
-    parse_turtle_chunked(bytes, target)
+    parse_turtle_chunked(input, target)
 }
 
 /// [`parse_turtle_parallel`] with an explicit chunk-count target — separated so the
 /// differential tests can force small documents to fan out.
 #[cfg(feature = "parallel")]
-fn parse_turtle_chunked(bytes: &[u8], target: usize) -> Result<(Dict, Vec<[Id; 3]>), String> {
+fn parse_turtle_chunked(
+    input: impl AsRef<[u8]>,
+    target: usize,
+) -> Result<(Dict, Vec<[Id; 3]>), String> {
     use rayon::prelude::*;
+    let bytes = input.as_ref();
     let serial = || {
         let mut dict = Dict::new();
         parse_turtle_chunk(bytes, &mut dict).map(|t| (dict, t))
@@ -10160,6 +10174,7 @@ fn parse_turtle_chunked(bytes: &[u8], target: usize) -> Result<(Dict, Vec<[Id; 3
         Ok(p) => p,
         Err(_) => return serial(), // an over-eager split produced invalid Turtle — redo serially
     };
+    drop(input);
     // (sq-eq26, T4) Consolidate the per-chunk partial dicts through the SHARED
     // `merge_partials`: serial `merge_remap` on one thread (proven byte-reference the
     // differential oracles pin), but on ≥2 threads the SHARDED `ShardedDict` merge the
