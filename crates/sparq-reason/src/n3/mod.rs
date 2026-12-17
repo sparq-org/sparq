@@ -146,13 +146,108 @@ impl PartialOrd for Evidence {
 /// One forward-chaining derivation step (conclusion, rule index, premises).
 type DerivationStep = ([Term; 3], usize, Vec<Evidence>);
 
-type PostingIndex = HashMap<Term, Vec<usize>>;
-
-fn posting<'a>(index: &'a PostingIndex, key: &Term) -> &'a [usize] {
-    #[cfg(test)]
-    tests::POSTING_LOOKUPS.with(|count| count.set(count.get() + 1));
-    index.get(key).map(Vec::as_slice).unwrap_or_default()
+/// Predicate rows, postings and bindings share the same immutable long terms.
+/// Hash the text once when it enters this representation. A shared term can
+/// probe any index, so use one random seed for these fingerprints. Each map
+/// still hashes its keys independently and compares the complete terms.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BoundTerm {
+    Inline(Term),
+    Shared { hash: u64, term: Rc<Term> },
 }
+
+impl BoundTerm {
+    #[inline]
+    fn new(term: Term) -> Self {
+        // Copy a leaf inline when its strings fit within one term's size.
+        // Share compounds without traversing them to estimate their size.
+        let inline = match &term {
+            Term::Iri(s) | Term::Blank(s) | Term::Var(s) => s.len() <= bounded::TERM_NODE_BYTES,
+            Term::Lit(..) => bounded::term_bytes(&term) <= 2 * bounded::TERM_NODE_BYTES,
+            _ => false,
+        };
+        if inline {
+            Self::Inline(term)
+        } else {
+            Self::shared(term)
+        }
+    }
+
+    fn shared(term: Term) -> Self {
+        use std::hash::{BuildHasher, RandomState};
+        static SEED: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+
+        #[cfg(test)]
+        tests::SHARED_HASHES.with(|count| count.set(count.get() + 1));
+        Self::Shared {
+            hash: SEED.hash_one(&term),
+            term: Rc::new(term),
+        }
+    }
+
+    fn term(&self) -> &Term {
+        match self {
+            Self::Inline(t) => t,
+            Self::Shared { term, .. } => term,
+        }
+    }
+
+    /// Like bounded::substitute, a variable takes its binding verbatim.
+    /// Only lists and triple terms require construction and a size check.
+    fn operand<'a>(
+        &'a self,
+        b: &'a Binding,
+        run: &Truncation,
+    ) -> Option<std::borrow::Cow<'a, Self>> {
+        use std::borrow::Cow;
+        match self.term() {
+            Term::Var(v) => Some(Cow::Borrowed(b.map.get(v.as_str()).unwrap_or(self))),
+            t @ (Term::List(_) | Term::Triple(_)) => {
+                bounded::substitute(t, b, run).map(|t| Cow::Owned(Self::new(t)))
+            }
+            _ => Some(Cow::Borrowed(self)),
+        }
+    }
+}
+
+impl std::hash::Hash for BoundTerm {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Inline(t) => t.hash(state),
+            Self::Shared { hash, .. } => state.write_u64(*hash),
+        }
+    }
+}
+
+/// Delta seeds and unbound predicate scans use the original fact set in
+/// its iteration order. Indexed joins can pass on a stored term directly.
+#[derive(Clone, Copy)]
+enum Candidate<'a> {
+    Raw(&'a [Term; 3]),
+    Indexed(&'a [BoundTerm; 3]),
+}
+
+impl<'a> Candidate<'a> {
+    fn term(self, i: usize) -> &'a Term {
+        match self {
+            Self::Raw(row) => &row[i],
+            Self::Indexed(row) => row[i].term(),
+        }
+    }
+
+    fn binding(self, i: usize) -> BoundTerm {
+        match self {
+            Self::Raw(row) => BoundTerm::new(row[i].clone()),
+            Self::Indexed(row) => row[i].clone(),
+        }
+    }
+
+    fn statement(self) -> [Term; 3] {
+        std::array::from_fn(|i| self.term(i).clone())
+    }
+}
+
+type PostingIndex = HashMap<BoundTerm, Vec<usize>>;
 
 /// Positions in one predicate's append-only row vector, in insertion order.
 /// A rule may only probe one end of a relation, or just scan the predicate.
@@ -163,17 +258,17 @@ struct Postings<const COLUMN: usize> {
 }
 
 impl<const COLUMN: usize> Postings<COLUMN> {
-    fn record(index: &mut PostingIndex, row: &[Term; 3], pos: usize) {
+    fn record(index: &mut PostingIndex, row: &[BoundTerm; 3], pos: usize) {
         index.entry(row[COLUMN].clone()).or_default().push(pos);
     }
 
-    fn append(&mut self, row: &[Term; 3], pos: usize) {
+    fn append(&mut self, row: &[BoundTerm; 3], pos: usize) {
         if let Some(index) = self.positions.get_mut() {
             Self::record(index, row, pos);
         }
     }
 
-    fn index(&self, rows: &[[Term; 3]]) -> &PostingIndex {
+    fn index(&self, rows: &[[BoundTerm; 3]]) -> &PostingIndex {
         self.positions.get_or_init(|| {
             let mut index = HashMap::new();
             for (pos, row) in rows.iter().enumerate() {
@@ -185,29 +280,21 @@ impl<const COLUMN: usize> Postings<COLUMN> {
 
     fn matching<'a>(
         &'a self,
-        rows: &'a [[Term; 3]],
-        key: &Term,
-    ) -> impl ExactSizeIterator<Item = &'a [Term; 3]> {
-        let positions = posting(self.index(rows), key);
+        rows: &'a [[BoundTerm; 3]],
+        key: &BoundTerm,
+    ) -> impl ExactSizeIterator<Item = &'a [BoundTerm; 3]> {
+        let positions = self
+            .index(rows)
+            .get(key)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         positions.iter().map(|&i| &rows[i])
     }
 }
 
-/// Each predicate and direction has its own map, which stays put while
-/// the atom borrows the fact store.
-struct PostingProbe<'a> {
-    index: &'a PostingIndex,
-    key: Term,
-    positions: &'a [usize],
-}
-
-/// Keep the last two lookups per atom so alternating predicates can reuse
-/// both postings. Only a new lookup displaces the older one.
-type RecentProbes<'a> = [Option<PostingProbe<'a>>; 2];
-
 #[derive(Default)]
 struct PredicateFacts {
-    rows: Vec<[Term; 3]>,
+    rows: Vec<[BoundTerm; 3]>,
     subjects: Postings<0>,
     objects: Postings<2>,
 }
@@ -239,6 +326,7 @@ impl FactIndex {
             Some(pred) => pred,
             None => self.p.entry(t[1].clone()).or_default(),
         };
+        let t = t.map(BoundTerm::new);
         pred.subjects.append(&t, pred.rows.len());
         pred.objects.append(&t, pred.rows.len());
         pred.rows.push(t);
@@ -248,44 +336,29 @@ impl FactIndex {
     /// Preserve candidate order and stop as soon as the join runs out of work allowance.
     fn visit_candidates<'a>(
         &'a self,
-        s: Term,
+        s: &BoundTerm,
         p: &Term,
-        o: Term,
-        recent: &mut RecentProbes<'a>,
-        mut visit: impl FnMut(&'a [Term; 3]) -> bool,
+        o: &BoundTerm,
+        mut visit: impl FnMut(Candidate<'a>) -> bool,
     ) -> bool {
         if !p.is_ground() {
-            return self.all.iter().all(visit);
+            return self.all.iter().map(Candidate::Raw).all(visit);
         }
         let Some(pred) = self.p.get(p) else {
             return true;
         };
-        let (index, key) = if s.is_ground() {
-            (pred.subjects.index(&pred.rows), s)
-        } else if o.is_ground() {
-            (pred.objects.index(&pred.rows), o)
+        let rows = &pred.rows;
+        if s.term().is_ground() {
+            pred.subjects
+                .matching(rows, s)
+                .all(|r| visit(Candidate::Indexed(r)))
+        } else if o.term().is_ground() {
+            pred.objects
+                .matching(rows, o)
+                .all(|r| visit(Candidate::Indexed(r)))
         } else {
-            return pred.rows.iter().all(visit);
-        };
-        // A fan-out in an earlier atom can repeat a long key. Keep even an
-        // empty posting, but always unify the candidates with this binding.
-        let positions = if let Some(probe) = recent
-            .iter()
-            .flatten()
-            .find(|probe| std::ptr::eq(index, probe.index) && key == probe.key)
-        {
-            probe.positions
-        } else {
-            let positions = posting(index, &key);
-            recent[1] = recent[0].take();
-            recent[0] = Some(PostingProbe {
-                index,
-                key,
-                positions,
-            });
-            positions
-        };
-        positions.iter().all(|&i| visit(&pred.rows[i]))
+            rows.iter().map(Candidate::Indexed).all(visit)
+        }
     }
 }
 
@@ -2534,11 +2607,14 @@ fn run_closure_in(
                         // path ending at its start (the po index, incl. same-round delta paths).
                         if st.gen_set.contains(f) {
                             if let Some(pred) = facts.p.get(&st.pred) {
-                                let paths = pred.objects.matching(&pred.rows, &f[0]);
+                                let paths = pred
+                                    .objects
+                                    .matching(&pred.rows, &BoundTerm::new(f[0].clone()));
                                 if !bw.work.charge(paths.len(), truncated) {
                                     break;
                                 }
                                 for [x, _, _] in paths {
+                                    let x = x.term();
                                     let g = [x.clone(), st.pred.clone(), f[2].clone()];
                                     if !facts.contains(&g) {
                                         let prem = if record_premises {
@@ -2976,35 +3052,6 @@ fn reachable_lists<'a>(t: &'a Term, out: &mut Vec<&'a Term>) {
     }
 }
 
-/// A join copies the seed binding for every candidate. Share a leaf when
-/// copying its text would already cost more bytes than boxing the term.
-/// Short names stay inline to avoid an allocation on every insertion.
-#[derive(Clone, Debug, PartialEq)]
-enum BoundTerm {
-    Inline(Term),
-    Shared(Rc<Term>),
-}
-
-impl BoundTerm {
-    fn new(term: Term) -> Self {
-        match &term {
-            Term::Lit(text, ..) | Term::Iri(text) | Term::Blank(text) | Term::Var(text)
-                if text.len() > std::mem::size_of::<Term>() =>
-            {
-                Self::Shared(Rc::new(term))
-            }
-            _ => Self::Inline(term),
-        }
-    }
-
-    fn term(&self) -> &Term {
-        match self {
-            Self::Inline(t) => t,
-            Self::Shared(t) => t,
-        }
-    }
-}
-
 /// A variable substitution — the `name → term` map a premise evaluation or a backward proof
 /// carries — with its KEY made cheap to copy.
 ///
@@ -3184,7 +3231,15 @@ fn match_premise_admitted(
         let mut seeds = Vec::new();
         let keys = atom_keys(&premise[k]);
         for fact in delta {
-            if !join_fact(k, &premise[k], &keys, fact, seed, bw, &mut seeds) {
+            if !join_fact(
+                k,
+                &premise[k],
+                &keys,
+                Candidate::Raw(fact),
+                seed,
+                bw,
+                &mut seeds,
+            ) {
                 return Vec::new();
             }
         }
@@ -3630,20 +3685,21 @@ fn match_premise_admitted(
             // PLUS goal-directed resolution against the backward (`<=`) rules.
             let mut next = Vec::new();
             let keys = atom_keys(pat);
-            let mut recent = RecentProbes::default();
+            let operands = pat.each_ref().map(|t| BoundTerm::new(t.clone()));
             for b in &bindings {
                 let run = &bw.truncated;
                 let (Some(s_a), Some(p_a), Some(o_a)) = (
-                    bounded::substitute(&pat[0], b, run),
-                    bounded::substitute(&pat[1], b, run),
-                    bounded::substitute(&pat[2], b, run),
+                    operands[0].operand(b, run),
+                    operands[1].operand(b, run),
+                    operands[2].operand(b, run),
                 ) else {
                     continue;
                 };
+                let p_a = p_a.term();
                 // Virtual rdf:first / rdf:rest over a first-class list value —
                 // cwm/EYE expose list structure to matching even though the
                 // list is a term, not triples (`?L rdf:first ?X` computes).
-                if let (Term::List(ms), Term::Iri(pi)) = (&s_a, &p_a) {
+                if let (Term::List(ms), Term::Iri(pi)) = (s_a.term(), p_a) {
                     if pi == parser::RDF_FIRST || pi == parser::RDF_REST {
                         if !ms.is_empty() {
                             // The tail is sized before it is built.
@@ -3663,7 +3719,7 @@ fn match_premise_admitted(
                         continue; // a list term is never the subject of stored first/rest triples
                     }
                 }
-                if !facts.visit_candidates(s_a, &p_a, o_a, &mut recent, |fact| {
+                if !facts.visit_candidates(&s_a, p_a, &o_a, |fact| {
                     join_fact(ai, pat, &keys, fact, b, bw, &mut next)
                 }) {
                     return Vec::new();
@@ -3671,7 +3727,7 @@ fn match_premise_admitted(
                 if !bw.rules.is_empty() {
                     let could_match =
                         bw.rules.iter().flat_map(|r| &r.conclusion).any(
-                            |c| !matches!((&p_a, &c[1]), (Term::Iri(a), Term::Iri(b)) if a != b),
+                            |c| !matches!((p_a, &c[1]), (Term::Iri(a), Term::Iri(b)) if a != b),
                         );
                     let step = bounded::backward_step(&bw.truncated, depth, could_match);
                     // `_frames` holds the step's unit of the run's stack allowance.
@@ -4497,14 +4553,14 @@ fn fact_list_refs<'f>(head: &Term, facts: &'f FactIndex) -> Bounded<Option<Vec<&
     let nil = Term::Iri(parser::RDF_NIL.into());
     let empty = Term::List(Vec::new());
     bounded::walk_list(
-        head.clone(),
-        |cur| *cur == nil || *cur == empty,
+        BoundTerm::new(head.clone()),
+        |cur| *cur.term() == nil || *cur.term() == empty,
         |cur| {
             let object = |p: &Term| {
                 let pred = facts.p.get(p)?;
                 Some(&pred.subjects.matching(&pred.rows, cur).next()?[2])
             };
-            Some((object(&first)?, object(&rest)?.clone()))
+            Some((object(&first)?.term(), object(&rest)?.clone()))
         },
     )
 }
@@ -4570,29 +4626,20 @@ fn atom_keys(pat: &[Term; 3]) -> AtomKeys<'_> {
 fn unify(
     pat: &[Term; 3],
     keys: &AtomKeys<'_>,
-    f: &[Term; 3],
+    f: Candidate<'_>,
     b: &Binding,
     run: &Truncation,
 ) -> Option<Binding> {
     let mut nb = b.clone();
     let mut steps = bounded::StepBudget::unification();
-    for i in 0..3 {
-        let decided = match (&pat[i], &keys[i]) {
-            (Term::Var(v), Some((name, cell))) => Some(unify_var_in(v, &f[i], &mut nb, || {
-                Rc::clone(cell.get_or_init(|| Rc::from(*name)))
-            })),
-            _ => FormulaMatch::First(&mut steps).term(&pat[i], &f[i], &mut nb),
-        };
-        match decided {
-            Some(true) => {}
-            Some(false) => return None,
-            None => {
-                bounded::unification_exhausted(run);
-                return None;
-            }
+    match FormulaMatch::First(&mut steps).atom(pat, keys, f, &mut nb) {
+        Some(true) => Some(nb),
+        Some(false) => None,
+        None => {
+            bounded::unification_exhausted(run);
+            None
         }
     }
-    Some(nb)
 }
 
 /// Is `v` a quoted formula's own `@forAll` universal (GH #6754)? Such a variable is bound
@@ -5139,17 +5186,23 @@ fn unify_term(pat: &Term, val: &Term, b: &mut Binding, run: &Truncation) -> bool
 }
 
 /// Unify the BINDABLE variable `v` with `val`, extending `b`: the one place a match binds a
-/// variable. `key` makes the substitution key, and is called only when the variable is not
+/// variable. `entry` makes the substitution entry, and is called only when the variable is not
 /// bound already and the binding is admitted — so a caller holding a ready key spends
 /// nothing on the names it does not bind.
-fn unify_var_in(v: &str, val: &Term, b: &mut Binding, key: impl FnOnce() -> Rc<str>) -> bool {
+fn unify_var_in(
+    v: &str,
+    val: &Term,
+    b: &mut Binding,
+    entry: impl FnOnce() -> (Rc<str>, BoundTerm),
+) -> bool {
     match b.get(v) {
         Some(existing) => existing == val,
         None => {
             if !v.starts_with(PATTERN_WILDCARD) && frees_quoted_universal(val) {
                 return false;
             }
-            b.insert(key(), val.clone());
+            let (key, value) = entry();
+            b.map.insert(key, value);
             true
         }
     }
@@ -5163,11 +5216,40 @@ enum FormulaMatch<'a, 's> {
 }
 
 impl<'a> FormulaMatch<'a, '_> {
+    /// Both matching modes bind a top-level variable from the stored
+    /// candidate, retaining its shared value and posting hash.
+    fn atom(
+        &mut self,
+        pat: &'a [Term; 3],
+        keys: &AtomKeys<'_>,
+        fact: Candidate<'a>,
+        b: &mut Binding,
+    ) -> Option<bool> {
+        for i in 0..3 {
+            let value = fact.term(i);
+            let matched = match (&pat[i], &keys[i]) {
+                (Term::Var(v), Some((name, cell))) => unify_var_in(v, value, b, || {
+                    (
+                        Rc::clone(cell.get_or_init(|| Rc::from(*name))),
+                        fact.binding(i),
+                    )
+                }),
+                _ => self.term(&pat[i], value, b)?,
+            };
+            if !matched {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+
     /// Unify ordered structure directly, sharing the formula search policy.
     fn term(&mut self, pat: &'a Term, val: &'a Term, b: &mut Binding) -> Option<bool> {
         match (pat, val) {
             (Term::Var(v), _) if unbindable_var(v) => Some(pat == val),
-            (Term::Var(v), _) => Some(unify_var_in(v, val, b, || Rc::from(v.as_str()))),
+            (Term::Var(v), _) => Some(unify_var_in(v, val, b, || {
+                (Rc::from(v.as_str()), BoundTerm::new(val.clone()))
+            })),
             (Term::List(ps), Term::List(vs)) => self.all(ps, vs, b),
             (Term::Triple(ps), Term::Triple(vs)) => self.all(&ps[..], &vs[..], b),
             (Term::Formula(ps), Term::Formula(vs)) => match self {
@@ -5210,7 +5292,7 @@ fn join_fact(
     at: usize,
     pat: &[Term; 3],
     keys: &AtomKeys<'_>,
-    fact: &[Term; 3],
+    fact: Candidate<'_>,
     seed: &Binding,
     bw: &BwCtx,
     rows: &mut Vec<Binding>,
@@ -5234,10 +5316,12 @@ fn join_fact(
     }
     let mut pairs = Vec::new();
     let mut b = seed.clone();
-    if FormulaMatch::Defer(&mut pairs).all(pat, fact, &mut b) != Some(true) {
+    if FormulaMatch::Defer(&mut pairs).atom(pat, keys, fact, &mut b) != Some(true) {
         return true;
     }
-    join_formulas(&pairs, &b, bw, rows, at, || Evidence::Fact(fact.clone()))
+    join_formulas(&pairs, &b, bw, rows, at, || {
+        Evidence::Fact(fact.statement())
+    })
 }
 
 /// Only asserted rules are evidence here, even when the store contains a
@@ -10422,10 +10506,10 @@ mod tests {
     use super::*;
 
     thread_local! {
-        pub(super) static POSTING_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static SHARED_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    fn check_join_probes(data: &str, query: &str, expected: &str, rows: usize, lookups: usize) {
+    fn check_join_probes(data: &str, query: &str, expected: &str, rows: usize, hashes: usize) {
         let expected = parser::parse(expected).unwrap().facts;
         let run = |max_join_rows| {
             let limits = ClosureLimits {
@@ -10435,9 +10519,9 @@ mod tests {
             query_terms_in(data, query, Truncation::top_level_with(limits))
         };
         assert!(run(rows - 1).unwrap_err().contains("max_join_rows"));
-        let before = POSTING_LOOKUPS.get();
+        let before = SHARED_HASHES.get();
         assert_eq!(run(rows).unwrap(), expected);
-        assert_eq!(POSTING_LOOKUPS.get() - before, lookups);
+        assert_eq!(SHARED_HASHES.get() - before, hashes);
     }
 
     #[test]
@@ -10455,12 +10539,12 @@ mod tests {
              { ?d :text ?t . ?d :link ?l . ?s :approved ?t } => { ?d :ok ?l } .",
             "@prefix : <urn:> . :a :ok :one, :two .",
             8, // Two text rows, four links and two matches, including the reused hit.
-            4, // One link lookup per document, then one approval hit and one miss.
+            3, // Each long fact term is hashed only at insertion.
         );
     }
 
     #[test]
-    fn alternating_predicates_reuse_posting_hits_and_misses() {
+    fn alternating_predicates_share_keys_across_hits_and_misses() {
         let text = "article ".repeat(2048);
         let data = format!(
             r#"@prefix : <urn:> .
@@ -10475,8 +10559,71 @@ mod tests {
              { ?d :text ?t . ?l :links ?d . :policy :checks ?p . ?s ?p ?t } => { ?d ?p ?l } .",
             "@prefix : <urn:> . :a :approved :one, :two . :b :accepted :three, :four .",
             18, // Two text rows, four links, eight policy rows and four matches.
-            7,  // Two documents, one policy and both predicates for each language.
+            4,  // Only the original text and approval facts hash long values.
         );
+    }
+
+    #[test]
+    fn cycling_three_long_keys_hashes_only_the_stored_terms() {
+        let text = "article ".repeat(2048);
+        let data = format!(
+            r#"@prefix : <urn:> .
+               :a :license :x . :b :license :x . :c :license :x .
+               :x :clause "{text}a", "{text}b", "{text}c" .
+               :r :disallows "{text}b" ."#
+        );
+        check_join_probes(
+            &data,
+            "@prefix : <urn:> .
+             { ?d :license ?l . ?l :clause ?c . ?r :disallows ?c } => { ?d :violates ?r } .",
+            "@prefix : <urn:> . :a :violates :r . :b :violates :r . :c :violates :r .",
+            15, // Three documents, nine clauses and three matches.
+            4,  // The three clauses and the disallowed value, regardless of fan-out.
+        );
+    }
+
+    #[test]
+    fn formula_join_reuses_a_long_subject_across_bindings() {
+        let name = "letter".repeat(80);
+        let data = format!(
+            "@prefix : <urn:> .
+             :a :group :g . :b :group :g .
+             :{name} :claims {{ :g :has :right }} .
+             :{name} :permits :right ."
+        );
+        check_join_probes(
+            &data,
+            "@prefix : <urn:> .
+             { ?d :group ?g . ?c :claims { ?g :has ?x } . ?c :permits ?x } => { ?d :ok ?x } .",
+            "@prefix : <urn:> . :a :ok :right . :b :ok :right .",
+            6,
+            4, // Two long subjects, the stored formula and the pattern formula.
+        );
+    }
+
+    #[test]
+    fn postings_hash_the_fingerprint_and_compare_the_full_term() {
+        use std::hash::{BuildHasher, RandomState};
+
+        let text = "article ".repeat(2048);
+        let value = |lang: &str| Term::Lit(text.clone(), "urn:text".into(), Some(lang.into()));
+        let key = BoundTerm::new(value("en"));
+        let BoundTerm::Shared { hash, .. } = key else {
+            panic!()
+        };
+        let state = RandomState::new();
+        assert_eq!(state.hash_one(&key), state.hash_one(hash));
+
+        // Force a collision between distinct language tags.
+        let other = BoundTerm::Shared {
+            hash,
+            term: Rc::new(value("fr")),
+        };
+        let mut index = PostingIndex::new();
+        index.insert(key, vec![0]);
+        index.insert(other.clone(), vec![1]);
+        assert_eq!(index[&BoundTerm::new(value("en"))], [0]);
+        assert_eq!(index[&other], [1]);
     }
 
     #[test]
@@ -10497,7 +10644,7 @@ mod tests {
         );
         for name in ["one", "two"] {
             let fact = [iri(name), iri("links"), iri("doc")];
-            let mut row = unify(&pat, &keys, &fact, &seed, &run).unwrap();
+            let mut row = unify(&pat, &keys, Candidate::Raw(&fact), &seed, &run).unwrap();
             assert_eq!(row.get("link"), Some(&iri(name)));
             assert!(std::ptr::eq(
                 row.get("text").unwrap(),
@@ -10510,34 +10657,30 @@ mod tests {
         }
     }
 
-    fn candidate_rows<'a>(
-        facts: &'a FactIndex,
-        (s, p, o): (&Term, &Term, &Term),
-        recent: &mut RecentProbes<'a>,
-    ) -> Vec<[Term; 3]> {
+    fn candidate_rows(facts: &FactIndex, (s, p, o): (&Term, &Term, &Term)) -> Vec<[Term; 3]> {
         let mut rows = Vec::new();
-        assert!(
-            facts.visit_candidates(s.clone(), p, o.clone(), recent, |row| {
-                rows.push(row.clone());
-                true
-            })
-        );
+        let (s, o) = (BoundTerm::new(s.clone()), BoundTerm::new(o.clone()));
+        assert!(facts.visit_candidates(&s, p, &o, |row| {
+            rows.push(row.statement());
+            true
+        }));
         rows
     }
 
     #[test]
-    fn repeated_posting_probes_match_fresh_lookups_across_indexes() {
+    fn repeated_posting_probes_match_scans_across_indexes() {
         let iri = |s: &str| Term::Iri(format!("urn:{s}"));
         let (p, q, a, b, c) = (iri("p"), iri("q"), iri("a"), iri("b"), iri("c"));
         let v = Term::Var("v".into());
-        let facts = FactIndex::from_iter([
+        let rows = [
             [a.clone(), p.clone(), b.clone()],
             [c.clone(), p.clone(), a.clone()],
             [a.clone(), p.clone(), c.clone()],
             [b.clone(), q.clone(), a.clone()],
             [a.clone(), q.clone(), c.clone()],
             [b.clone(), q.clone(), c.clone()],
-        ]);
+        ];
+        let facts = FactIndex::from_iter(rows.clone());
         let probes = [
             (&a, &p, &v),
             (&a, &p, &c), // same subject posting, different object constraint
@@ -10552,14 +10695,24 @@ mod tests {
             (&a, &v, &b), // unbound predicate
             (&a, &c, &b), // absent predicate
         ];
-        let fresh = probes.map(|pat| candidate_rows(&facts, pat, &mut RecentProbes::default()));
-        let mut recent = RecentProbes::default();
-        let before = POSTING_LOOKUPS.get();
-        assert_eq!(
-            probes.map(|pat| candidate_rows(&facts, pat, &mut recent)),
-            fresh
-        );
-        assert_eq!(POSTING_LOOKUPS.get() - before, 4);
+        for (s, p, o) in probes {
+            let expected = if !p.is_ground() {
+                facts.all.iter().cloned().collect::<Vec<_>>()
+            } else {
+                rows.iter()
+                    .filter(|row| {
+                        row[1] == *p
+                            && if s.is_ground() {
+                                row[0] == *s
+                            } else {
+                                !o.is_ground() || row[2] == *o
+                            }
+                    })
+                    .cloned()
+                    .collect()
+            };
+            assert_eq!(candidate_rows(&facts, (s, p, o)), expected);
+        }
     }
 
     #[test]
@@ -10567,9 +10720,7 @@ mod tests {
         let iri = |s: &str| Term::Iri(format!("urn:{s}"));
         let (p, q, a, b, c) = (iri("p"), iri("q"), iri("a"), iri("b"), iri("c"));
         let v = Term::Var("v".into());
-        let probe = |ix: &FactIndex, s: &Term, p: &Term, o: &Term| {
-            candidate_rows(ix, (s, p, o), &mut RecentProbes::default())
-        };
+        let probe = |ix: &FactIndex, s: &Term, p: &Term, o: &Term| candidate_rows(ix, (s, p, o));
 
         let row = |s: &Term, o: &Term| [s.clone(), p.clone(), o.clone()];
         let rows = [
@@ -10611,16 +10762,14 @@ mod tests {
         // The same row is visited through each direction. A refused join
         // must stop there even when the posting contains further matches.
         let first = &index.p[&p].rows[0];
-        let mut recent = RecentProbes::default();
         for (s, o) in [(&a, &v), (&v, &b), (&v, &v), (&a, &v), (&v, &b)] {
             let mut visits = 0;
-            assert!(
-                !index.visit_candidates(s.clone(), &p, o.clone(), &mut recent, |row| {
-                    visits += 1;
-                    assert!(std::ptr::eq(row, first));
-                    false
-                })
-            );
+            let (s, o) = (BoundTerm::new(s.clone()), BoundTerm::new(o.clone()));
+            assert!(!index.visit_candidates(&s, &p, &o, |row| {
+                visits += 1;
+                assert!(matches!(row, Candidate::Indexed(r) if std::ptr::eq(r, first)));
+                false
+            }));
             assert_eq!(visits, 1);
         }
         assert!(index.p[&q].subjects.positions.get().is_none());
@@ -13056,7 +13205,7 @@ mod tests {
             declined += keys.iter().filter(|k| k.is_none()).count();
             bound += keys.iter().filter(|k| k.is_some()).count();
             let run = Truncation::top_level();
-            let got = unify(&pat, &keys, &f, &seed, &run);
+            let got = unify(&pat, &keys, Candidate::Raw(&f), &seed, &run);
             let want = reference(&pat, &f, &seed, &Truncation::top_level());
             assert_eq!(got, want, "pat {pat:?} fact {f:?} seed {seed:?}");
             if got.is_some() {
@@ -13100,7 +13249,8 @@ mod tests {
         // 500 candidates that all match, so both positions bind on every row.
         for i in 0..500 {
             let fact = [iri(&format!("s{i}")), iri("p"), iri(&format!("o{i}"))];
-            let got = unify(&pat, &keys, &fact, &Binding::new(), &run).expect("must unify");
+            let got = unify(&pat, &keys, Candidate::Raw(&fact), &Binding::new(), &run)
+                .expect("must unify");
             for (i, v) in [(0usize, "a"), (2, "b")] {
                 let (_, cell) = keys[i].as_ref().unwrap();
                 let minted = cell.get().expect("a bound position must have minted its key");
@@ -13118,7 +13268,7 @@ mod tests {
         let partial = atom_keys(&pat);
         for i in 0..100 {
             let fact = [iri(&format!("s{i}")), iri("other"), iri(&format!("o{i}"))];
-            assert!(unify(&pat, &partial, &fact, &Binding::new(), &run).is_none());
+            assert!(unify(&pat, &partial, Candidate::Raw(&fact), &Binding::new(), &run).is_none());
         }
         assert!(
             partial[0].as_ref().unwrap().1.get().is_some(),
@@ -13135,7 +13285,7 @@ mod tests {
         let none = atom_keys(&lead);
         for i in 0..100 {
             let fact = [iri(&format!("other{i}")), iri("p"), iri("o")];
-            assert!(unify(&lead, &none, &fact, &Binding::new(), &run).is_none());
+            assert!(unify(&lead, &none, Candidate::Raw(&fact), &Binding::new(), &run).is_none());
         }
         for i in [1, 2] {
             assert!(
