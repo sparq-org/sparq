@@ -20,7 +20,8 @@
 //!
 //! For a plain SELECT projection with one key at each split and no repeated
 //! slots, indexed plans can use ordered scans, bind joins and optional semijoin
-//! filters, including under a deadline or cancellation flag. Working-set and
+//! filters, including under a deadline or cancellation flag. Eligible stars
+//! can intersect sorted index ranges directly before tree enumeration. Working-set and
 //! evaluation-capacity limits keep the generic plan and its intermediate sizes.
 //!
 //! ## Bounded blow-up: greedy fallback above a budget
@@ -42,7 +43,7 @@
 //! The whole module compiles only under the non-default `dp-planner` cargo feature,
 //! keeping `sparq-core` / `sparq-engine` lean when the feature is off (zero DP code
 //! compiles; the default native + wasm builds are byte-identical to the greedy-only
-//! build). When the feature IS compiled, DPccp runs **by default** on every thread
+//! build). When the feature IS compiled, the planner runs **by default** on every thread
 //! for any BGP within the `4096`-connected-subgraph budget — no explicit install is
 //! required.
 //!
@@ -148,8 +149,8 @@ pub(crate) fn active() -> Option<DpConfig> {
 }
 
 /// Runs `f` with the DP join-order planner installed at the default subgraph budget:
-/// every BGP the closure evaluates on this thread is planned by the DPccp enumerator
-/// when it fits the budget and is connected, and by greedy GOO otherwise. The result
+/// eligible connected groups within budget can use a direct star intersection or
+/// the DPccp enumerator. Other binary groups use greedy GOO. The result
 /// multiset of a BGP is independent of the chosen join order.
 ///
 /// This is equivalent to the compiled-in default and is provided for backward
