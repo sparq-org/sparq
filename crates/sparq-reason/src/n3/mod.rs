@@ -146,17 +146,55 @@ impl PartialOrd for Evidence {
 /// One forward-chaining derivation step (conclusion, rule index, premises).
 type DerivationStep = ([Term; 3], usize, Vec<Evidence>);
 
-/// Facts + access indexes, so a rule-body join atom is an O(1)/O(matches) lookup instead of a
-/// full scan. Indexed by (predicate, subject)→objects, (predicate, object)→subjects, and
-/// predicate→facts — the patterns that arise when a rule atom's predicate (and often one
-/// argument) is already bound. Maintained incrementally as the closure grows. Without this,
-/// even semi-naive evaluation degrades to O(N²) on recursive rule chains (DeepTaxonomy).
+/// Positions in one predicate's append-only row vector, in insertion order.
+/// A rule may only probe one end of a relation, or just scan the predicate.
+/// Build the requested direction on its first probe and maintain it thereafter.
+#[derive(Default)]
+struct Postings<const COLUMN: usize> {
+    positions: OnceCell<HashMap<Term, Vec<usize>>>,
+}
+
+impl<const COLUMN: usize> Postings<COLUMN> {
+    fn record(index: &mut HashMap<Term, Vec<usize>>, row: &[Term; 3], pos: usize) {
+        index.entry(row[COLUMN].clone()).or_default().push(pos);
+    }
+
+    fn append(&mut self, row: &[Term; 3], pos: usize) {
+        if let Some(index) = self.positions.get_mut() {
+            Self::record(index, row, pos);
+        }
+    }
+
+    fn matching<'a>(
+        &'a self,
+        rows: &'a [[Term; 3]],
+        key: &Term,
+    ) -> impl ExactSizeIterator<Item = &'a [Term; 3]> {
+        let index = self.positions.get_or_init(|| {
+            let mut index = HashMap::new();
+            for (pos, row) in rows.iter().enumerate() {
+                Self::record(&mut index, row, pos);
+            }
+            index
+        });
+        let positions = index.get(key).map(Vec::as_slice).unwrap_or_default();
+        positions.iter().map(|&i| &rows[i])
+    }
+}
+
+#[derive(Default)]
+struct PredicateFacts {
+    rows: Vec<[Term; 3]>,
+    subjects: Postings<0>,
+    objects: Postings<2>,
+}
+
+/// Keep the global set for deduplication and unbound-predicate scans. Within
+/// each predicate, joins and list walks borrow the same rows in every index.
 #[derive(Default)]
 struct FactIndex {
     all: FxHashSet<[Term; 3]>,
-    ps: FxHashMap<(Term, Term), Vec<Term>>, // (pred, subj) -> objects
-    po: FxHashMap<(Term, Term), Vec<Term>>, // (pred, obj) -> subjects
-    p: FxHashMap<Term, Vec<[Term; 3]>>,     // pred -> facts (predicate-only-bound)
+    p: FxHashMap<Term, PredicateFacts>,
 }
 
 impl FactIndex {
@@ -174,29 +212,36 @@ impl FactIndex {
         if !self.all.insert(t.clone()) {
             return false;
         }
-        let [s, p, o] = &t;
-        self.ps.entry((p.clone(), s.clone())).or_default().push(o.clone());
-        self.po.entry((p.clone(), o.clone())).or_default().push(s.clone());
-        self.p.entry(p.clone()).or_default().push(t.clone());
+        let pred = match self.p.get_mut(&t[1]) {
+            Some(pred) => pred,
+            None => self.p.entry(t[1].clone()).or_default(),
+        };
+        pred.subjects.append(&t, pred.rows.len());
+        pred.objects.append(&t, pred.rows.len());
+        pred.rows.push(t);
         true
     }
-    /// Candidate facts matching a (partially-ground) pattern, via the most selective index.
-    fn candidates(&self, s: &Term, p: &Term, o: &Term) -> Vec<[Term; 3]> {
-        let (sg, pg, og) = (s.is_ground(), p.is_ground(), o.is_ground());
-        if pg && sg {
-            self.ps
-                .get(&(p.clone(), s.clone()))
-                .map(|os| os.iter().map(|ob| [s.clone(), p.clone(), ob.clone()]).collect())
-                .unwrap_or_default()
-        } else if pg && og {
-            self.po
-                .get(&(p.clone(), o.clone()))
-                .map(|ss| ss.iter().map(|sb| [sb.clone(), p.clone(), o.clone()]).collect())
-                .unwrap_or_default()
-        } else if pg {
-            self.p.get(p).cloned().unwrap_or_default()
+
+    /// Preserve candidate order and stop as soon as the join runs out of work allowance.
+    fn visit_candidates<'a>(
+        &'a self,
+        s: &Term,
+        p: &Term,
+        o: &Term,
+        visit: impl FnMut(&'a [Term; 3]) -> bool,
+    ) -> bool {
+        if !p.is_ground() {
+            return self.all.iter().all(visit);
+        }
+        let Some(pred) = self.p.get(p) else {
+            return true;
+        };
+        if s.is_ground() {
+            pred.subjects.matching(&pred.rows, s).all(visit)
+        } else if o.is_ground() {
+            pred.objects.matching(&pred.rows, o).all(visit)
         } else {
-            self.all.iter().cloned().collect() // predicate unbound — rare; fall back to scan
+            pred.rows.iter().all(visit)
         }
     }
 }
@@ -1404,14 +1449,7 @@ fn query_terms_in(data: &str, query: &str, cuts: Truncation) -> Result<Vec<[Term
 /// whose conclusion is formula-valued.
 pub fn reason_n3_query(dict: &mut Dict, data: &str, query: &str) -> Result<Vec<[Id; 3]>, String> {
     let answers = query_terms_in(data, query, Truncation::top_level())?;
-    let mut exp = ListExpander::new(&answers);
-    let (mut rows, mut structure) = exp.expand_rows(&answers);
-    rows.append(&mut structure);
-    let mut out = Vec::with_capacity(rows.len());
-    for t in &rows {
-        out.push([intern(dict, &t[0])?, intern(dict, &t[1])?, intern(dict, &t[2])?]);
-    }
-    Ok(out)
+    ListExpander::new(&answers).intern_rows(dict, answers.iter())
 }
 
 /// A rule conclusion's EXISTENTIALS (its blank labels — instantiated fresh once per firing) and
@@ -2384,16 +2422,12 @@ fn run_closure_in(
         }
     }
 
-    let mut delta: FxHashSet<[Term; 3]> = facts.all.clone(); // round 0: every fact is "new"
     // The closure's round and fact allowance (the run's `ClosureLimits`): a rule set that
     // never saturates (GH #6757) stops with a cut and an error instead of running forever.
     // Its term-size allowance is checked where builtins derive terms (GH #6771).
     let mut allowance = bounded::ClosureRounds::forward(truncated);
     for (stratum, &close_naively) in close_naively.iter().enumerate() {
-        if stratum > 0 {
-            // Stratum boundary: everything closed so far is "new" to this stratum's rules.
-            delta = facts.all.clone();
-        }
+        let mut delta = FxHashSet::default();
         let mut first_round = true;
         // The current round is the stratum's closing naive round.
         let mut closing_check = false;
@@ -2422,7 +2456,9 @@ fn run_closure_in(
                     // Transitivity fast path (linearized; see `TransState` above). Bypasses the
                     // generic binding machinery: the join is two adjacency lookups per delta fact.
                     let st = &trans_states[si];
-                    for f in &delta {
+                    // Only transitivity reads a delta in a naive round. The whole
+                    // store is new then and stays immutable until every rule has run.
+                    for f in if naive_round { &facts.all } else { &delta } {
                         if f[1] != st.pred {
                             continue;
                         }
@@ -2454,11 +2490,12 @@ fn run_closure_in(
                         // backward: full ⋈ Δgen — a new GENERATOR edge extends every existing
                         // path ending at its start (the po index, incl. same-round delta paths).
                         if st.gen_set.contains(f) {
-                            if let Some(xs) = facts.po.get(&(st.pred.clone(), f[0].clone())) {
-                                if !bw.work.charge(xs.len(), truncated) {
+                            if let Some(pred) = facts.p.get(&st.pred) {
+                                let paths = pred.objects.matching(&pred.rows, &f[0]);
+                                if !bw.work.charge(paths.len(), truncated) {
                                     break;
                                 }
-                                for x in xs {
+                                for [x, _, _] in paths {
                                     let g = [x.clone(), st.pred.clone(), f[2].clone()];
                                     if !facts.contains(&g) {
                                         let prem = if record_premises {
@@ -2623,17 +2660,17 @@ fn run_closure_in(
             }
             for (g, ri, prem) in produced {
                 let is_new = facts.insert(g.clone());
-                if is_new {
-                    new_delta.insert(g.clone());
-                }
                 if !trans_states.is_empty()
                     && (is_new || new_delta.contains(&g))
                     && trans_states.iter().any(|st| st.pred == g[1])
                 {
                     *trans_new.entry(g.clone()).or_insert(false) |= !trans_rules.contains_key(&ri);
                 }
-                if is_new && mode != StepMode::None {
-                    steps.push((g, ri, prem));
+                if is_new {
+                    if mode != StepMode::None {
+                        steps.push((g.clone(), ri, prem));
+                    }
+                    new_delta.insert(g);
                 }
             }
             for (g, non_trans) in trans_new {
@@ -2660,7 +2697,6 @@ fn run_closure_in(
                 if (cfg!(debug_assertions) || close_naively) && !naive_round {
                     closing_check = true;
                     first_round = true;
-                    delta = facts.all.clone();
                     continue;
                 }
                 break;
@@ -2728,42 +2764,33 @@ fn intern_closure<K: KeyMode>(
     // First-class list values have no dictionary representation — expand them
     // into rdf:first/rest blank-node chains (one chain per list VALUE, shared
     // across the facts that mention it).
-    let fact_rows: Vec<[Term; 3]> = facts.all.iter().cloned().collect();
     // The same expander also expands the proof rows below, so its cell labels must be
     // fresh against THOSE blanks too — seed it from both.
     let step_rows = steps
         .iter()
         .flat_map(|(g, _, prem)| std::iter::once(g).chain(prem.iter().map(Evidence::statement)));
-    let mut exp = ListExpander::new(fact_rows.iter().chain(step_rows));
-    // Identity keys from the N3 terms BEFORE list expansion and interning.
-    let mut closure_keys: Vec<[String; 3]> = Vec::new();
-    if K::COLLECT {
-        closure_keys = fact_rows.iter().map(serialize::statement_keys).collect();
-    }
-    let (fact_rows, mut extra) = exp.expand_rows(&fact_rows);
-    if K::COLLECT {
-        closure_keys.extend(extra.iter().map(serialize::statement_keys));
-    }
-    // Intern the ground closure into the dictionary.
-    let mut out = Vec::with_capacity(fact_rows.len() + extra.len());
-    let mut rows = fact_rows;
-    rows.append(&mut extra);
-    for t in &rows {
-        out.push([intern(dict, &t[0])?, intern(dict, &t[1])?, intern(dict, &t[2])?]);
-    }
+    let mut exp = ListExpander::new(facts.all.iter().chain(step_rows));
+    // Keys describe the original N3 values, followed by the generated list cells.
+    let closure_keys = if K::COLLECT {
+        facts
+            .all
+            .iter()
+            .chain(&exp.structure)
+            .map(serialize::statement_keys)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let out = exp.intern_rows(dict, facts.all.iter())?;
     // Intern the proof steps (list terms expanded to their chain heads; the
     // chain structure itself is already in the closure rows above).
     let mut proof = Vec::with_capacity(steps.len());
     for (g, ri, prem) in steps {
-        let it = |t: &[Term; 3], d: &mut Dict, e: &mut ListExpander| -> Result<[Id; 3], String> {
-            let r = e.expand_row(t);
-            Ok([intern(d, &r[0])?, intern(d, &r[1])?, intern(d, &r[2])?])
-        };
-        let conclusion = it(g, dict, &mut exp)?;
+        let conclusion = exp.intern_row(dict, g)?;
         let rows = prem.iter().map(Evidence::statement);
         let premises = rows
             .clone()
-            .map(|p| it(p, dict, &mut exp))
+            .map(|p| exp.intern_row(dict, p))
             .collect::<Result<Vec<_>, _>>()?;
         proof.push(ProofStep {
             conclusion,
@@ -2829,13 +2856,36 @@ impl ListExpander {
         }
         exp
     }
-    fn expand_rows(&mut self, rows: &[[Term; 3]]) -> (Vec<[Term; 3]>, Vec<[Term; 3]>) {
-        let out: Vec<[Term; 3]> = rows.iter().map(|r| self.expand_row(r)).collect();
-        (out, std::mem::take(&mut self.structure))
+
+    /// All chains were built by `new`, including lists nested in triple terms.
+    /// Intern the original rows first, then their structure in canonical order.
+    fn intern_rows<'a>(
+        &mut self,
+        dict: &mut Dict,
+        rows: impl ExactSizeIterator<Item = &'a [Term; 3]>,
+    ) -> Result<Vec<[Id; 3]>, String> {
+        let mut out = Vec::with_capacity(rows.len() + self.structure.len());
+        for row in rows {
+            out.push(self.intern_row(dict, row)?);
+        }
+        for row in std::mem::take(&mut self.structure) {
+            out.push([
+                intern(dict, &row[0])?,
+                intern(dict, &row[1])?,
+                intern(dict, &row[2])?,
+            ]);
+        }
+        Ok(out)
     }
-    fn expand_row(&mut self, row: &[Term; 3]) -> [Term; 3] {
-        [self.expand(&row[0]), self.expand(&row[1]), self.expand(&row[2])]
+
+    fn intern_row(&mut self, dict: &mut Dict, row: &[Term; 3]) -> Result<[Id; 3], String> {
+        let mut id = |t: &Term| match t {
+            Term::List(_) | Term::Triple(_) => intern(dict, &self.expand(t)),
+            _ => intern(dict, t),
+        };
+        Ok([id(&row[0])?, id(&row[1])?, id(&row[2])?])
     }
+
     fn expand(&mut self, t: &Term) -> Term {
         // A quoted triple may carry list values in its components; expand them
         // in place (the chain structure is asserted in the OUTER graph) so the
@@ -3550,11 +3600,10 @@ fn match_premise_admitted(
                         continue; // a list term is never the subject of stored first/rest triples
                     }
                 }
-                let cands = facts.candidates(&s_a, &p_a, &o_a);
-                for fact in &cands {
-                    if !join_fact(ai, pat, &keys, fact, b, bw, &mut next) {
-                        return Vec::new();
-                    }
+                if !facts.visit_candidates(&s_a, &p_a, &o_a, |fact| {
+                    join_fact(ai, pat, &keys, fact, b, bw, &mut next)
+                }) {
+                    return Vec::new();
                 }
                 if !bw.rules.is_empty() {
                     let could_match =
@@ -4388,9 +4437,11 @@ fn fact_list_refs<'f>(head: &Term, facts: &'f FactIndex) -> Bounded<Option<Vec<&
         head.clone(),
         |cur| *cur == nil || *cur == empty,
         |cur| {
-            let f = facts.ps.get(&(first.clone(), cur.clone()))?.first()?;
-            let r = facts.ps.get(&(rest.clone(), cur.clone()))?.first()?.clone();
-            Some((f, r))
+            let object = |p: &Term| {
+                let pred = facts.p.get(p)?;
+                Some(&pred.subjects.matching(&pred.rows, cur).next()?[2])
+            };
+            Some((object(&first)?, object(&rest)?.clone()))
         },
     )
 }
@@ -10306,6 +10357,122 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn candidate_probes_borrow_rows_and_track_later_insertions() {
+        let iri = |s: &str| Term::Iri(format!("urn:{s}"));
+        let (p, q, a, b, c) = (iri("p"), iri("q"), iri("a"), iri("b"), iri("c"));
+        let v = Term::Var("v".into());
+        let probe = |ix: &FactIndex, s: &Term, pred: &Term, o: &Term| {
+            let mut found = Vec::new();
+            assert!(ix.visit_candidates(s, pred, o, |row| {
+                found.push(row.clone());
+                true
+            }));
+            found
+        };
+
+        let row = |s: &Term, o: &Term| [s.clone(), p.clone(), o.clone()];
+        let rows = [
+            row(&a, &b),
+            row(&c, &b),
+            row(&a, &c),
+            row(&b, &b),
+            row(&a, &a),
+        ];
+        let mut index = FactIndex::from_iter([rows[0].clone(), [a.clone(), q.clone(), b.clone()]]);
+        assert_eq!(probe(&index, &a, &p, &v), rows[..1]);
+        assert!(index.p[&p].subjects.positions.get().is_some());
+        assert!(index.p[&p].objects.positions.get().is_none());
+
+        for i in 1..rows.len() {
+            assert!(index.insert(rows[i].clone()));
+            assert!(!index.insert(rows[0].clone()));
+            // Scan in insertion order. With both ends bound, the subject selects
+            // the candidates and unification checks the object.
+            let scan = |col: usize, key: &Term| {
+                rows[..=i]
+                    .iter()
+                    .filter(|r| r[col] == *key)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(probe(&index, &v, &p, &v), rows[..=i]);
+            assert_eq!(probe(&index, &a, &p, &b), scan(0, &a));
+            assert_eq!(probe(&index, &v, &p, &b), scan(2, &b));
+            assert_eq!(probe(&index, &v, &p, &c), scan(2, &c));
+        }
+        assert!(index.p[&p].objects.positions.get().is_some());
+        assert_eq!(
+            probe(&index, &a, &v, &b),
+            index.all.iter().cloned().collect::<Vec<_>>()
+        );
+        assert!(probe(&index, &v, &iri("missing"), &v).is_empty());
+
+        // The same row is visited through each direction. A refused join
+        // must stop there even when the posting contains further matches.
+        let first = &index.p[&p].rows[0];
+        for (s, o) in [(&a, &v), (&v, &b), (&v, &v)] {
+            let mut visits = 0;
+            assert!(!index.visit_candidates(s, &p, o, |row| {
+                visits += 1;
+                assert!(std::ptr::eq(row, first));
+                false
+            }));
+            assert_eq!(visits, 1);
+        }
+        assert!(index.p[&q].subjects.positions.get().is_none());
+        assert!(index.p[&q].objects.positions.get().is_none());
+    }
+
+    #[test]
+    fn streaming_interning_matches_materialized_expansion() {
+        let iri = |s: &str| Term::Iri(format!("urn:{s}"));
+        let list = Term::List(vec![
+            Term::Blank("_l0_1".into()),
+            Term::List(vec![iri("m")]),
+        ]);
+        let triple = Term::Triple(Box::new([iri("a"), iri("p"), list.clone()]));
+        let rows = [
+            [iri("s"), iri("p"), iri("o")],
+            [iri("s"), iri("p"), list.clone()],
+            [iri("s"), iri("p"), Term::List(Vec::new())],
+            [list, iri("p"), triple],
+        ];
+        for len in 1..=rows.len() {
+            let input = &rows[..len];
+            let mut exp = ListExpander::new(input);
+            let mut expanded: Vec<_> = input
+                .iter()
+                .map(|r| r.each_ref().map(|t| exp.expand(t)))
+                .collect();
+            expanded.append(&mut exp.structure);
+            let mut expected = Dict::new();
+            let ids: Vec<_> = expanded
+                .iter()
+                .map(|r| r.each_ref().map(|t| intern(&mut expected, t).unwrap()))
+                .collect();
+
+            let mut actual = Dict::new();
+            let got = ListExpander::new(input)
+                .intern_rows(&mut actual, input.iter())
+                .unwrap();
+            assert_eq!(got, ids);
+            for id in ids.into_iter().flatten() {
+                assert_eq!(actual.term(id), expected.term(id));
+            }
+        }
+
+        // An unrepresentable row stops interning before the remaining input
+        // is materialized, even though list labels were assigned up front.
+        let invalid = [iri("s"), iri("p"), Term::Formula(Vec::new())];
+        let input = [invalid, rows[1].clone()];
+        let mut visited = 0;
+        let mut exp = ListExpander::new(&input);
+        let result = exp.intern_rows(&mut Dict::new(), input.iter().inspect(|_| visited += 1));
+        assert_eq!(result.unwrap_err(), "non-ground term in closure");
+        assert_eq!(visited, 1);
+    }
 
     /// #6735 review round 4: plain materialization never pays for proof identity — no
     /// statement is keyed on the `reason_n3` / stratified paths; the proof run keys every
