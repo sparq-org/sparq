@@ -6,7 +6,7 @@ use crate::model::{
 };
 use crate::path::{Path, PathIds};
 use crate::report::{SeverityPolicy, ShapeDiagnostic, ValidationResult};
-use crate::sparql::{BatchedSparqlResult, ComponentResultFields, PreparedValidator};
+use crate::sparql::{PreparedValidator, SparqlBatch};
 use crate::view::GraphView;
 use oxrdf::{Literal, Term};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -315,7 +315,7 @@ struct Validator<'a> {
     /// [`Validator::eval_sparql`], replacing the O(N_focus)-query per-focus loop.
     /// A `(sid, idx)` absent here (a non-batchable constraint, or a shape validated
     /// outside the top-level targeted loop) falls back to the per-focus path.
-    sparql_batch: FxHashMap<(usize, usize), FxHashMap<Term, BatchedSparqlResult>>,
+    sparql_batch: FxHashMap<(usize, usize), SparqlBatch>,
     /// (sq-7d3dj.33.5) Pre-computed node-expression value-node map.
     /// Set to `Some((sid, map))` by [`validate_graph`] before iterating over a
     /// shape's focus nodes when the shape carries `sh:values [ sh:select … ]` /
@@ -2325,17 +2325,17 @@ impl<'a> Validator<'a> {
     /// (sq-7d3dj.33.1) Stamps one `sh:sparql` solution's per-result
     /// [`crate::sparql::ResultFields`] with the shape-owned fields (source
     /// shape/constraint/component, severity, messages). Shared by the per-focus
-    /// [`Self::eval_sparql`] fallback and the batched [`Self::prime_sparql_batch`] so
+    /// [`Self::eval_sparql`] fallback and the batched report walk so
     /// both stamp identically — the load-bearing report-equivalence invariant.
     fn stamp_sparql(
-        &self,
+        shapes: &ShapesModel,
         sid: usize,
         idx: usize,
         focus: &Term,
         fields: crate::sparql::ResultFields,
     ) -> ValidationResult {
-        let shape = &self.shapes.shapes[sid];
-        let constraint = &self.shapes.sparql[idx];
+        let shape = &shapes.shapes[sid];
+        let constraint = &shapes.sparql[idx];
         // (sq-rnkdh) A constraint-level `sh:severity` on the
         // `sh:SPARQLConstraint` node OVERRIDES the shape's default severity (SHACL
         // 1.2 `sparql/node/sparql-001`); otherwise inherit the shape's severity.
@@ -2405,13 +2405,15 @@ impl<'a> Validator<'a> {
             if !prepared.is_batchable() {
                 continue; // non-batchable shape → per-focus fallback (documented)
             }
-            let map = prepared.evaluate_batch(
+            // A sole SPARQL component cannot recurse into this shape. The
+            // targeted walk visits each focus once and owns its results.
+            let batch = prepared.evaluate_batch(
                 self.data.graph(),
                 foci,
                 constraint,
-                |focus, fields| self.stamp_sparql(sid, idx, focus, fields),
+                self.shapes.shapes[sid].components.len() == 1,
             );
-            self.sparql_batch.insert((sid, idx), map);
+            self.sparql_batch.insert((sid, idx), batch);
         }
     }
 
@@ -2423,29 +2425,14 @@ impl<'a> Validator<'a> {
         idx: usize,
         out: &mut Vec<ValidationResult>,
     ) {
-        // (sq-7d3dj.33.1) Fast path: drain the results this focus already
-        // received when the shape's constraints were batch-evaluated (the common
-        // top-level targeted case). Every focus covered by the batch has an entry —
-        // even with zero violations — so a `Some(_)` here means "already computed",
-        // never "not yet run"; we must not fall through and re-execute per-focus.
-        let constraint = &self.shapes.sparql[idx];
-        if let Some(batch) = self
+        let shapes = self.shapes;
+        let constraint = &shapes.sparql[idx];
+        let stamp = |fields| Self::stamp_sparql(shapes, sid, idx, focus, fields);
+        if self
             .sparql_batch
             .get_mut(&(sid, idx))
-            .and_then(|per_focus| per_focus.get_mut(focus))
+            .is_some_and(|batch| batch.emit(focus, constraint, stamp, out))
         {
-            // Record failures in the scope that consumes the batch entry.
-            for _ in 0..batch.failures {
-                crate::functions::record_failure(&constraint.node);
-            }
-            // A sole SPARQL component cannot recurse into this shape. The
-            // targeted walk visits each focus once, so it owns these results.
-            // Mixed shapes may revisit a batch entry via another component.
-            if self.shapes.shapes[sid].components.len() == 1 {
-                out.append(&mut batch.results);
-            } else {
-                out.extend(batch.results.iter().cloned());
-            }
             return;
         }
         // Per-focus fallback: a non-batchable constraint, a focus outside the primed
@@ -2457,13 +2444,7 @@ impl<'a> Validator<'a> {
             return; // ill-formed sh:select — skipped (lenient, per crate policy)
         };
         let data = self.data.graph();
-        prepared.evaluate(
-            data,
-            focus,
-            constraint,
-            |fields| self.stamp_sparql(sid, idx, focus, fields),
-            out,
-        );
+        prepared.evaluate(data, focus, constraint, stamp, out);
     }
 
     /// SHACL §6 evaluation for one activated SPARQL-based constraint
@@ -2572,8 +2553,8 @@ impl<'a> Validator<'a> {
                     focus,
                     &bindings,
                     &messages,
-                    |fields: ComponentResultFields| ValidationResult {
-                        focus_node: fields.focus,
+                    |fields| ValidationResult {
+                        focus_node: focus.clone(),
                         path: fields.path.or_else(|| shape_path.clone()),
                         value: fields.value,
                         source_shape: shape_node.clone(),
@@ -3627,6 +3608,63 @@ mod tests {
     }
 
     #[test]
+    fn reports_build_component_iris_to_length() {
+        let data = ttl("ex:a a ex:T . ex:b a ex:T .");
+        let shapes = ttl(r#"ex:S sh:targetClass ex:T ; sh:class ex:Other ;
+               sh:sparql [ sh:select "SELECT $this WHERE {}" ] ."#);
+        let report = crate::validate(&data, &shapes);
+        let mut components: Vec<_> = report.results.iter().map(|r| &r.source_component).collect();
+        components.sort();
+        assert_eq!(components.len(), 4);
+        for (component, kind) in components
+            .iter()
+            .zip(["Class", "Class", "SPARQL", "SPARQL"])
+        {
+            assert_eq!(
+                component.as_str(),
+                format!("http://www.w3.org/ns/shacl#{kind}ConstraintComponent")
+            );
+            assert_eq!(component.capacity(), component.len());
+        }
+    }
+
+    #[test]
+    fn sparse_sparql_batches_distinguish_empty_and_uncovered_foci() {
+        // b has no solutions. The blank target cannot go in VALUES. Only
+        // recursive validation reaches c, which is outside the target set.
+        let data = ttl("ex:a a ex:T ; ex:p 0 ; ex:link ex:c . ex:b a ex:T .
+             _:z a ex:T ; ex:p 2 . ex:c ex:p 3 .");
+        for (extra, groups, queries, violations) in [
+            ("", 1, 2, 1),
+            ("sh:path ex:link ; sh:property ex:S ;", 2, 3, 2),
+        ] {
+            let shapes = ttl(&format!(
+                r#"ex:S sh:targetClass ex:T ; {extra}
+                   sh:sparql [ sh:message "focus {{$this}} value {{?value}}"@en ;
+                     sh:select """SELECT ?value (?value = 0 AS ?failure)
+                       WHERE {{ $this <urn:ex:p> ?value }}""" ] ."#
+            ));
+            let model = ShapesModel::parse(&shapes);
+            let sid = model.targeted[0];
+            let mut v = Validator::new(&data, &model, SeverityPolicy::Shacl12);
+            let foci = v.focus_nodes(sid).terms;
+            v.prime_sparql_batch(sid, &foci);
+            let batch = &v.sparql_batch.values().next().unwrap().groups;
+            assert_eq!(batch.len(), groups, "{extra}");
+            assert_eq!(batch.values().map(|b| b.failures).sum::<usize>(), 1);
+
+            let before = crate::sparql::exec_count();
+            let report = crate::validate_with_model(&data, &model);
+            assert_eq!(crate::sparql::exec_count() - before, queries, "{extra}");
+            assert_eq!(report.results.len(), violations, "{extra}");
+            assert_eq!(report.diagnostics.len(), 1, "{extra}");
+            let reference =
+                with_sparql_batching_disabled(|| crate::validate_with_model(&data, &model));
+            assert_eq!(format!("{report:?}"), format!("{reference:?}"), "{extra}");
+        }
+    }
+
+    #[test]
     fn sparql_batch_moves_only_single_use_results() {
         // The recursive property visits b both through a and as a target.
         let data = ttl("ex:a a ex:T ; ex:link ex:b ; ex:p 0 . ex:b a ex:T ; ex:p 1, 2 .");
@@ -3647,7 +3685,7 @@ mod tests {
             for focus in &foci {
                 v.validate_shape(sid, focus, &mut results);
             }
-            let group = v.sparql_batch.values().next().unwrap();
+            let group = &v.sparql_batch.values().next().unwrap().groups;
             assert_eq!(
                 group.values().map(|b| b.results.len()).sum::<usize>(),
                 remaining
