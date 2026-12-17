@@ -1161,23 +1161,19 @@ SPARQL Update `USING` identity behavior.
   EXISTS-re-entry refactor (splitting `eval_exists` into a thin wrapper + an always-compiled
   `eval_exists_inner`) MOVED bytes and shifted panic locations; this byte-move is declared in
   `bench/feature-off-declarations/1785.json` per the feature-OFF-declaration mechanism.
-  **Predicate-range widening (`sq-1ivw7`)** closes #1785's honest null result on the q08/q12b shape,
-  whose FILTER variables (`?author`, `?erdoes`) appear only as `dc:creator` OBJECT positions (which
-  the position-only analysis declined). The widened analysis credits an OBJECT-position variable as
-  non-literal when its predicate is a CONSTANT IRI whose object column has NO literal in the CURRENT
-  store snapshot — computed at query-execution time by `Graph::predicate_has_literal_object` (an
-  overlay-aware, early-exit scan of the predicate's objects; `dict::is_literal_id` classifies each
-  object id, with inline integers always literal). The requirement is NO LITERALS, not IRI-only:
-  bnode ids are identity-comparable exactly like IRIs for `=`/`!=` (distinct non-literals compare
-  FALSE per §17.4.1.7), so a bnode-object predicate still fires. Any literal object for the predicate,
-  or a VARIABLE predicate, or MIXED use of the variable (also an object of a literal-having predicate)
-  → decline. **Graph scoping (soundness):** the credit is scoped to ONE graph's object column, so an
+  **Predicate-range widening (`sq-1ivw7`)** also admits object variables of constant predicates
+  whose objects are all IRIs or blank nodes in the current snapshot. The engine scans the
+  predicate once per filter and stops at the first literal or RDF 1.2 triple term. Distinct
+  triple terms can compare equal by value when their objects compare equal, so these columns
+  use the exact comparison. Variable predicates and mixed uses that may bind such terms also
+  decline the shortcut. **Graph scoping (soundness):** the credit is scoped to ONE graph's object column, so an
   object variable bound under a `GRAPH <g>`/`GRAPH ?g` block stays literal-risk at an OUTER dispatch —
   a FILTER sitting outside the GRAPH block classifies against the default graph, but the object is
   bound from a self-contained named sub-graph with its own store/dict, so crediting it off the default
   column would be unsound (a named-graph literal would be id-compared). The inside-GRAPH dispatch is
   correct and unaffected (it evaluates against the named sub-graph, so its own classifier scans the
-  right store). `Graph::predicate_has_literal_object` answers for the receiver graph only.
+  right store). When a graph name or translated IRI is stored in the query-local vocabulary,
+  a comparison with a constant IRI checks that local term directly.
   **Snapshot soundness:** a prepared query in sparq is parse-only (`PreparedQuery` carries
   algebra, no plan); each evaluation borrows an immutable `&Graph` snapshot (a server request pins a
   generation), so the check is re-run against the LIVE graph every eval — an UPDATE inserting a
@@ -1415,10 +1411,12 @@ SPARQL Update `USING` identity behavior.
   temporal year range, and no proof trace. A deadline or cancellation flag alone keeps the
   join, and the join polls it. Literal seeding declines correlated evaluation and constants
   without a safe key, including floats and dates. ASK can first probe equal dictionary IDs
-  for a witness. Each candidate must satisfy the actual FILTER. A miss falls back to the
-  value join because distinct RDF terms can denote equal values. LIMIT retains the value join.
+  for a witness within a budget that grows sublinearly with the seed size. Each candidate
+  must satisfy the actual FILTER. A miss falls back to the value join because distinct RDF
+  terms can denote equal values. LIMIT retains the value join.
   An unordered SELECT or ASK over a selective basic graph pattern or a join with filtered
   UNION arms can also test variable inequalities as soon as both operands are bound.
+  The planner orders connected probes by estimated join output.
   These probes decline during tracing and discard any incomplete SELECT before retrying
   the general plan.
   The `value-join` test suite compares result bags with these optimizations disabled.

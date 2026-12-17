@@ -53,16 +53,16 @@ pub(super) enum CompiledExpr {
     Exists(Box<GraphPattern>),
 }
 
-/// (sq-7d3dj.30.11) A `=`/`!=` operand resolved to a single RAW ID at eval time:
-/// a bound column, or a constant IRI (resolved once against the graph dictionary). Both forms
-/// are statically non-literal (columns proven so by `nonliteral_vars`; a NamedNode is an IRI).
+/// An identity-comparable operand for a compiled `=` or `!=`. The static
+/// analysis restricts columns to IRIs and blank nodes. A constant can
+/// be compared directly against the IRI in either vocabulary.
 #[cfg(feature = "id-filter-fastpath")]
 #[derive(Clone, Debug)]
 pub(super) enum IdOperand {
     /// `row[c]` — a column proven non-literal by the static analysis.
     Col(usize),
-    /// A constant IRI. Its raw id (or `NO_ID` if the IRI is absent from the dictionary, in which
-    /// case it can never equal any bound id) is resolved once at rewrite time.
+    /// Keep the IRI itself because a graph dictionary miss is inconclusive
+    /// when the other operand is a query-local ID.
     ConstIri(oxrdf::NamedNode),
 }
 
@@ -2045,29 +2045,29 @@ pub(super) fn operand_single_id(graph: &Graph, row: &[Id], e: &CompiledExpr) -> 
     }
 }
 
-/// (sq-7d3dj.30.11) Evaluates `=` between two STATICALLY NON-LITERAL operands by raw-id
-/// (in)equality. Both operands are IRI/bnode (or absent-const → `NO_ID`); the canonicalising dict
-/// gives each such term one id, so `=` is id equality — result-identical to the general path (which
-/// decides IRI/bnode pairs by `p == q` term identity). An UNBOUND operand (`NO_ID` FROM A COLUMN)
-/// is a type error, exactly as the exact path treats an unbound variable. A constant-IRI operand is
-/// never unbound; its `NO_ID` (IRI absent from the dict) legitimately means "never equal".
+/// Compare identity-only operands in the binding's ID space. A graph name
+/// or a term translated out of GRAPH may only exist in the local vocabulary.
 #[cfg(feature = "id-filter-fastpath")]
 #[inline]
-pub(super) fn equal_idfast(graph: &Graph, row: &[Id], a: &IdOperand, c: &IdOperand) -> Value {
-    let resolve = |op: &IdOperand| -> (Id, bool) {
-        match op {
-            // A column can be unbound (NO_ID); that is a type error in `=`.
-            IdOperand::Col(col) => (row[*col], true),
-            // A constant IRI is always "bound"; NO_ID here means the IRI is not in the dict.
-            IdOperand::ConstIri(n) => (graph.id_of(&Term::NamedNode(n.clone())).unwrap_or(NO_ID), false),
+pub(super) fn equal_idfast(graph: &Graph, local: &LocalVocab, row: &[Id], a: &IdOperand, c: &IdOperand) -> Value {
+    use IdOperand::{Col, ConstIri};
+    match (a, c) {
+        (Col(x), Col(y)) => {
+            let (x, y) = (row[*x], row[*y]);
+            if x == NO_ID || y == NO_ID { Value::Error } else { Value::Bool(x == y) }
         }
-    };
-    let (ida, from_col_a) = resolve(a);
-    let (idc, from_col_c) = resolve(c);
-    if (from_col_a && ida == NO_ID) || (from_col_c && idc == NO_ID) {
-        return Value::Error; // unbound operand -> type error (matches the exact path)
+        (ConstIri(x), ConstIri(y)) => Value::Bool(x == y),
+        (Col(col), ConstIri(iri)) | (ConstIri(iri), Col(col)) => {
+            let id = row[*col];
+            if id == NO_ID {
+                Value::Error
+            } else if is_local(id) {
+                Value::Bool(matches!(local.term(id), Term::NamedNode(n) if n == iri))
+            } else {
+                Value::Bool(graph.id_of(&Term::NamedNode(iri.clone())) == Some(id))
+            }
+        }
     }
-    Value::Bool(ida == idc)
 }
 
 pub(super) fn equal_compiled(
@@ -2209,7 +2209,7 @@ pub(super) fn eval_compiled(
         }),
         Equal(a, c) => equal_compiled(graph, local, b, row, a, c),
         #[cfg(feature = "id-filter-fastpath")]
-        IdEqNonLit(a, c) => Ok(equal_idfast(graph, row, a, c)),
+        IdEqNonLit(a, c) => Ok(equal_idfast(graph, local, row, a, c)),
         SameTerm(a, c) => {
             let (x, y) = (eval_compiled(graph, local, b, row, a)?, eval_compiled(graph, local, b, row, c)?);
             Ok(same_term_value(&x, &y))

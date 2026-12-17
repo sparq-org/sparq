@@ -98,6 +98,7 @@ thread_local! {
 #[cfg(test)]
 thread_local! {
     static SCANS: std::cell::RefCell<Option<Vec<IdPattern>>> = const { std::cell::RefCell::new(None) };
+    pub(super) static PROBE_SCANS: Cell<usize> = const { Cell::new(0) };
     static PEAK_ROWS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -1788,6 +1789,81 @@ mod tests {
                 assert_eq!(scans.is_empty(), witness, "{q} {a} {b}");
                 assert_eq!(on, answer, "{a} {b}");
                 assert_on_off_equal(&g, &q);
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_probe_checks_selective_joins_before_expanding_pairs() {
+        let mut ttl = format!("{PFX} ex:s a ex:Team .");
+        for i in 0..200 {
+            ttl.push_str(&format!(" ex:s ex:member ex:m{i} ."));
+        }
+        for i in 0..1000 {
+            ttl.push_str(&format!(" ex:other{i} ex:zip {i} ."));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        for members in ["?a, ?b", "?b, ?a"] {
+            let body = format!("?s a ex:Team . ?s ex:member {members} . ?a ex:zip ?z FILTER(?a != ?b)");
+            for form in ["SELECT ?a ?b", "ASK"] {
+                let q = format!("{PFX} {form} WHERE {{ {body} }}");
+                PROBE_SCANS.set(0);
+                assert!(bag(&g, &q).is_empty());
+                let scans = PROBE_SCANS.get();
+                // A lookup per member is enough. A lookup per pair repeats the same misses.
+                assert!(scans <= 202, "{q}: {scans} scans");
+                if members == "?a, ?b" {
+                    assert!(scans > 0, "selective probe did not run");
+                }
+            }
+        }
+        let g = Graph::load_str(&format!("{ttl} ex:m0 ex:zip 1 ."), "turtle").unwrap();
+        let q = format!("{PFX} SELECT ?a ?b WHERE {{
+            ?s a ex:Team . ?s ex:member ?a, ?b . ?a ex:zip ?z FILTER(?a != ?b) }}");
+        assert_eq!(assert_on_off_equal(&g, &q).len(), 199);
+    }
+
+    #[test]
+    fn filtered_probe_bounds_unsuccessful_equality_lookups() {
+        let mut ttl = PFX.to_owned();
+        for i in 0..4096 {
+            ttl.push_str(&format!(" ex:s{i} ex:before ex:x{i} ; ex:after ex:y{i} ."));
+        }
+        for (extra, expected) in [("", false), (" ex:last ex:before 1 ; ex:after 1.0 .", true)] {
+            let g = Graph::load_str(&format!("{ttl}{extra}"), "turtle").unwrap();
+            for subject in ["?s", "?t"] {
+                let q = format!("{PFX} ASK {{ ?s ex:before ?a . {subject} ex:after ?b FILTER(?a = ?b) }}");
+                PROBE_SCANS.set(0);
+                assert_eq!(crate::ask(&g, &q).unwrap(), expected, "{q}");
+                let scans = PROBE_SCANS.get();
+                assert!(scans <= 128, "{q}: {scans} speculative scans");
+            }
+        }
+    }
+
+    #[cfg(feature = "id-filter-fastpath")]
+    #[test]
+    fn filtered_probe_triple_terms_agree_with_ask_and_limit() {
+        for (object, equal, different) in [
+            ("1.0", true, false),
+            ("2", false, true),
+            (r#""one""#, false, false),
+        ] {
+            let g = Graph::load_str(
+                &format!("{PFX} ex:s ex:p <<( ex:x ex:r 1 )>> ; ex:q <<( ex:x ex:r {object} )>> ."),
+                "turtle",
+            ).unwrap();
+            for (op, expected) in [("!=", different), ("=", equal)] {
+                let body = format!("{{ ?s ex:p ?a ; ex:q ?b FILTER(?a {op} ?b) }}");
+                let q = format!("{PFX} SELECT ?s WHERE {body}");
+                let rows = if op == "!=" {
+                    assert_on_off_equal(&g, &q)
+                } else {
+                    bag(&g, &q)
+                };
+                assert_eq!(rows.len(), usize::from(expected), "{object}: {q}");
+                assert_eq!(bag(&g, &format!("{q} LIMIT 1")), rows);
+                assert_eq!(crate::ask(&g, &format!("{PFX} ASK {body}")).unwrap(), expected);
             }
         }
     }

@@ -63,17 +63,32 @@ impl Probe {
             eqjoin::expr_vars(test, &mut vars);
             tests.push((vars, test));
         }
-        let mut pending = prepare_bgp(graph, patterns)?;
-        let seed = goo_seed(&pending);
-        if pending.iter().any(|p| p.unsatisfiable)
-            || (alias.is_none() && pending[seed].est > CAPPED_SEED_BLOCK)
+        let prepared = prepare_bgp(graph, patterns)?;
+        let seed = goo_seed(&prepared);
+        let seed_rows = prepared[seed].est;
+        if prepared.iter().any(|p| p.unsatisfiable)
+            || (alias.is_none() && seed_rows > CAPPED_SEED_BLOCK)
         {
             return Ok(None);
         }
+        // An identity miss still costs the entire value join. Sample sublinearly,
+        // allowing at least one complete path even on a tiny seed.
+        let remaining = if alias.is_some() {
+            seed_rows
+                .isqrt()
+                .clamp(patterns.len() + 1, CAPPED_SEED_BLOCK)
+        } else {
+            CAPPED_SEED_BLOCK_2
+        };
 
         let mut result = Bindings::unsorted(Vec::new(), Vec::new());
-        let mut steps = Vec::with_capacity(pending.len());
-        while !pending.is_empty() {
+        let mut steps = Vec::with_capacity(prepared.len());
+        let mut done = vec![false; prepared.len()];
+        let mut cs = CsCtx::new(&prepared);
+        let mut ndv = FxHashMap::default();
+        let mut card = seed_rows as f64;
+        let mut i = seed;
+        loop {
             // For ASK only, an equal ID on the opposite side of a mandatory
             // equality is worth probing. It can prove existence, never absence.
             let input = |v: &Variable| {
@@ -83,24 +98,14 @@ impl Probe {
                     _ => None,
                 })
             };
-            let Some((i, _)) = pending
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| {
-                    steps.is_empty() || p.pos_vars.iter().flatten().any(|v| input(v).is_some())
-                })
-                .min_by_key(|(_, p)| p.est)
-            else {
-                return Ok(None); // never speculate on a Cartesian product
-            };
-            let p = pending.remove(i);
+            let p = &prepared[i];
             let inputs = p.pos_vars.each_ref().map(|v| v.as_ref().and_then(input));
-            let outputs = p.pos_vars.map(|v| {
-                let v = v?;
-                if result.col(&v).is_some() {
+            let outputs = p.pos_vars.each_ref().map(|v| {
+                let v = v.as_ref()?;
+                if result.col(v).is_some() {
                     return None;
                 }
-                result.vars.push(v);
+                result.vars.push(v.clone());
                 Some(result.vars.len() - 1)
             });
             let mut ready = Vec::new();
@@ -118,6 +123,38 @@ impl Probe {
                 outputs,
                 tests: ready,
             });
+            if steps.len() == prepared.len() {
+                break;
+            }
+
+            // Score the next lookup on the bindings already available, including
+            // the opposite endpoint of an equality used as an index input.
+            done[i] = true;
+            cs.note_done(i);
+            record_pattern_ndv(graph, &prepared, i, card, &mut ndv, &cs);
+            if let Some((a, b)) = alias {
+                for (v, other) in [(a, b), (b, a)] {
+                    if let Some(&n) = ndv.get(v) {
+                        ndv.entry(other.clone()).or_insert(n);
+                    }
+                }
+            }
+            let (next, out, connected) = goo_pick(graph, &prepared, &done, &ndv, card, &cs);
+            if !connected {
+                return Ok(None);
+            }
+            // A large intermediate expansion can still win a tie when the
+            // selective pattern isn't connected yet. Let the general planner
+            // handle it if repeated binds would cost more than scanning.
+            if alias.is_none()
+                && steps.len() + 1 < prepared.len()
+                && out > CAPPED_SEED_BLOCK as f64
+                && !prepared[next].prefer_bind(card as usize)
+            {
+                return Ok(None);
+            }
+            i = next;
+            card = out;
         }
         if !tests.is_empty() {
             return Ok(None);
@@ -125,7 +162,7 @@ impl Probe {
         Ok(Some(Self {
             steps,
             result,
-            remaining: CAPPED_SEED_BLOCK_2,
+            remaining,
             ask,
         }))
     }
@@ -156,6 +193,8 @@ impl Probe {
                 *slot = Some(row[c]);
             }
         }
+        #[cfg(test)]
+        eqjoin::PROBE_SCANS.set(eqjoin::PROBE_SCANS.get() + 1);
         let mut error = None;
         let _ = graph.store().scan_batches(&pattern, None, |batch| {
             'candidate: for triple in batch.rows.iter() {
