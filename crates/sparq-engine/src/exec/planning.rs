@@ -518,7 +518,20 @@ fn eval_plain_tree(
                 .iter()
                 .position(|v| other.vars.contains(v))
                 .expect("connected split");
-            prune_star_keys(graph, prepared, tree, &mut driver, col)?;
+            let pending = pending_probes(prepared, tree, &driver);
+            if !pending.is_empty() {
+                let rhs = other.col(&driver.vars[col]).expect("shared variable");
+                let mut counts = FxHashMap::default();
+                for (i, row) in other.rows.iter().enumerate() {
+                    if i & 4095 == 0 {
+                        budget::check(0)?;
+                    }
+                    *counts.entry(row[rhs]).or_insert(0usize) += 1;
+                }
+                prune_driver(graph, &pending, &mut driver, col, |id| {
+                    counts.get(&id).copied().unwrap_or(0)
+                })?;
+            }
             return Ok(join_dp_inputs(driver, other));
         }
     };
@@ -530,9 +543,25 @@ fn eval_plain_tree(
         .enumerate()
         .find_map(|(col, v)| p.var_pos(v).map(|pos| (col, pos)))
         .expect("connected split");
-    prune_star_keys(graph, prepared, tree, &mut driver, col)?;
+    let pending = pending_probes(prepared, tree, &driver);
+    if !p.prefer_bind(driver.rows.len()) {
+        prune_driver(graph, &pending, &mut driver, col, |id| {
+            let mut pat = p.id_pat;
+            pat[pos] = Some(id);
+            graph.store().estimate(&pat)
+        })?;
+    }
+    // Pruning a scan driver can itself make probing cheaper.
     if p.prefer_bind(driver.rows.len()) {
-        return bind_join(graph, driver, &p.id_pat, &p.pos_vars, col, pos, None);
+        return bind_join_runs(
+            (graph, graph.store()),
+            driver,
+            &p.id_pat,
+            &p.pos_vars,
+            (col, pos),
+            None,
+            |run, matches| prune_bind_run(graph, &pending, col, run, matches),
+        );
     }
     let ordered = driver.sorted_by.as_ref() == Some(&driver.vars[col]);
     // A balanced merge with unique driver keys gains little from
@@ -559,17 +588,33 @@ fn eval_plain_tree(
     Ok(join_dp_inputs(driver, other))
 }
 
-/// Average cardinalities can hide a large product on a single key. For
-/// frequent driver keys, check the index ranges of the other mandatory
-/// arms before expanding. Only an empty range can eliminate a key.
+/// A mandatory pattern outside the current subtree. Binding even one
+/// driver variable to an empty range proves that row cannot contribute.
 #[cfg(feature = "dp-planner")]
-fn prune_star_keys(
-    graph: &Graph,
+struct PendingProbe {
+    col: usize,
+    pat: IdPattern,
+    pos: usize,
+}
+
+#[cfg(feature = "dp-planner")]
+impl PendingProbe {
+    fn matches(&self, graph: &Graph, row: &Row) -> bool {
+        let mut pat = self.pat;
+        pat[self.pos] = Some(row[self.col]);
+        graph
+            .store()
+            .scan_batches(&pat, None, |_| ControlFlow::Break(()))
+            .is_break()
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+fn pending_probes(
     prepared: &[Prepared],
     tree: &crate::dp::JoinTree,
-    driver: &mut Bindings,
-    col: usize,
-) -> Result<(), String> {
+    driver: &Bindings,
+) -> SmallVec<[PendingProbe; 4]> {
     use crate::dp::JoinTree::{self, Join, Leaf};
     fn leaves(tree: &JoinTree) -> u64 {
         match tree {
@@ -578,43 +623,99 @@ fn prune_star_keys(
         }
     }
 
-    // Amortize the index probes over a run of repeated keys.
-    const MIN_RUN: usize = 64;
-    if driver.rows.len() < MIN_RUN {
-        return Ok(());
-    }
-    let key = &driver.vars[col];
     let covered = leaves(tree);
-    let pending = prepared
+    prepared
         .iter()
         .enumerate()
         .filter(|(i, _)| covered & (1 << i) == 0)
-        .filter_map(|(_, p)| p.var_pos(key).map(|pos| (p.id_pat, pos)));
-    if pending.clone().next().is_none() {
+        .filter_map(|(_, p)| {
+            driver.vars.iter().enumerate().find_map(|(col, v)| {
+                p.var_pos(v).map(|pos| PendingProbe { col, pat: p.id_pat, pos })
+            })
+        })
+        .collect()
+}
+
+// Amortize the extra existence checks over the candidate product.
+#[cfg(feature = "dp-planner")]
+const MIN_PAIRS: usize = 4096;
+
+/// Bind joins already have both run lengths. Check shared-key arms once,
+/// then compact the run in place for arms that vary from row to row.
+#[cfg(feature = "dp-planner")]
+fn prune_bind_run(
+    graph: &Graph,
+    pending: &[PendingProbe],
+    col: usize,
+    run: &mut [Row],
+    matches: usize,
+) -> Result<usize, String> {
+    if pending.is_empty() || run.len().saturating_mul(matches) < MIN_PAIRS {
+        return Ok(run.len());
+    }
+    let mut kept = run.len();
+    for p in pending {
+        if p.col == col {
+            if !p.matches(graph, &run[0]) {
+                return Ok(0);
+            }
+        } else if matches >= BIND_PROBE_COST {
+            let mut n = 0;
+            for i in 0..kept {
+                if i & 1023 == 0 {
+                    budget::check(0)?;
+                }
+                if p.matches(graph, &run[i]) {
+                    run.swap(n, i);
+                    n += 1;
+                }
+            }
+            kept = n;
+        }
+    }
+    Ok(kept)
+}
+
+/// Before a merge or hash join, identify repeated keys large enough
+/// to justify checking pending arms. Use the sibling's bound index
+/// range for a leaf or its materialized key frequencies for a subtree.
+#[cfg(feature = "dp-planner")]
+fn prune_driver(
+    graph: &Graph,
+    pending: &[PendingProbe],
+    driver: &mut Bindings,
+    col: usize,
+    fanout: impl Fn(Id) -> usize,
+) -> Result<(), String> {
+    if pending.is_empty() || driver.rows.len() < 2 {
         return Ok(());
     }
+    let key = &driver.vars[col];
     let mut missing = FxHashSet::default();
-    let mut probe = |id| -> Result<(), String> {
+    let mut check_rows = FxHashSet::default();
+    let mut probe = |row: &Row, count: usize| -> Result<(), String> {
+        if count < 2 {
+            return Ok(());
+        }
+        let id = row[col];
+        let matches = fanout(id);
+        if count.saturating_mul(matches) < MIN_PAIRS {
+            return Ok(());
+        }
         budget::check(0)?;
-        for (mut pat, pos) in pending.clone() {
-            pat[pos] = Some(id);
-            // Stop at the first live batch, even with compression or updates.
-            if graph
-                .store()
-                .scan_batches(&pat, None, |_| ControlFlow::Break(()))
-                .is_continue()
-            {
-                missing.insert(id);
-                break;
-            }
+        if pending.iter().any(|p| p.col == col && !p.matches(graph, row)) {
+            missing.insert(id);
+        } else if matches >= BIND_PROBE_COST && pending.iter().any(|p| p.col != col) {
+            check_rows.insert(id);
         }
         Ok(())
     };
     if driver.sorted_by.as_ref() == Some(key) || driver.rows.is_sorted_by_key(|r| r[col]) {
-        for run in driver.rows.chunk_by(|a, b| a[col] == b[col]) {
-            if run.len() >= MIN_RUN {
-                probe(run[0][col])?;
+        for (i, run) in driver.rows.chunk_by(|a, b| a[col] == b[col]).enumerate() {
+            if i & 4095 == 0 {
+                budget::check(0)?;
             }
+            probe(&run[0], run.len())?;
         }
     } else {
         // An unavailable scan order or a hash join can scatter equal keys.
@@ -623,15 +724,20 @@ fn prune_star_keys(
             if i & 4095 == 0 {
                 budget::check(0)?;
             }
-            let count = counts.entry(row[col]).or_insert(0usize);
-            *count += 1;
-            if *count == MIN_RUN {
-                probe(row[col])?;
-            }
+            counts.entry(row[col]).or_insert((row, 0usize)).1 += 1;
+        }
+        for (row, count) in counts.into_values() {
+            probe(row, count)?;
         }
     }
-    if !missing.is_empty() {
-        driver.retain_rows(|r| !missing.contains(&r[col]));
+    if !missing.is_empty() || !check_rows.is_empty() {
+        driver.retain_rows(|r| {
+            !missing.contains(&r[col])
+                && (!check_rows.contains(&r[col])
+                    || (!budget::exhausted(0)
+                        && pending.iter().all(|p| p.col == col || p.matches(graph, r))))
+        });
+        budget::check(0)?;
     }
     Ok(())
 }

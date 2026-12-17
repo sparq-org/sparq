@@ -630,23 +630,20 @@ pub(super) fn hash_join_ref(left: &Bindings, right: &Bindings) -> Bindings {
     #[cfg(feature = "parallel")]
     if probe.rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
         use rayon::prelude::*;
-        // Budget snapshot for the workers (the installing thread's thread-local is
-        // invisible to them): a worker that hits the limits stops adding to its own
-        // accumulator; the caller's next on-thread check raises the actual error.
-        let snap = EngineSnapshot(budget::snapshot());
-        let rows: Vec<Row> = probe
+        let limits = budget::snapshot();
+        let rows = probe
             .rows
             .par_iter()
-            .fold(Vec::new, |mut acc, prow| {
-                if !sjoin::BudgetSnapshot::hit(&snap, acc.len()) {
-                    sjoin::probe_emit(prow, &keys, &build.rows, &tables, &probe_only, &mut acc);
-                }
-                acc
+            .try_fold(Vec::new, |mut acc, prow| {
+                limits.worker_check(acc.len())?;
+                sjoin::probe_emit(prow, &keys, &build.rows, &tables, &probe_only, &mut acc);
+                Ok(acc)
             })
-            .reduce(Vec::new, |mut a, mut b| {
+            .try_reduce(Vec::new, |mut a, mut b| {
                 a.append(&mut b);
-                a
-            });
+                Ok(a)
+            })
+            .unwrap_or_else(budget::failed_worker_rows);
         let _ = budget::exhausted(rows.len()); // sticky gate on the combined size
         return Bindings::unsorted(out_vars, rows);
     }
@@ -691,12 +688,24 @@ pub(super) fn bind_join(
 
 pub(super) fn bind_join_from(
     (graph, store): (&Graph, &sparq_core::store::TripleStore),
-    mut result: Bindings,
+    result: Bindings,
     id_pat: &IdPattern,
     pos_vars: &[Option<Variable>; 3],
     rk: usize,
     pp: usize,
     filt: Option<(usize, ScanCmp)>,
+) -> Result<Bindings, String> {
+    bind_join_runs((graph, store), result, id_pat, pos_vars, (rk, pp), filt, |run, _| Ok(run.len()))
+}
+
+pub(super) fn bind_join_runs(
+    (graph, store): (&Graph, &sparq_core::store::TripleStore),
+    mut result: Bindings,
+    id_pat: &IdPattern,
+    pos_vars: &[Option<Variable>; 3],
+    (rk, pp): (usize, usize),
+    filt: Option<(usize, ScanCmp)>,
+    prune: impl Fn(&mut [Row], usize) -> Result<usize, String>,
 ) -> Result<Bindings, String> {
     // The pattern's NEW variable columns (every variable position except the join one;
     // the only shared variable is the join variable, so the rest are new).
@@ -726,7 +735,8 @@ pub(super) fn bind_join_from(
     // Record filtered matches once under the original pattern key, across all runs.
     #[cfg(feature = "zk")]
     let mut zk_matched: Vec<[Id; 3]> = Vec::new();
-    for (i, run) in result.rows.chunk_by(|a, b| a[rk] == b[rk]).enumerate() {
+    let driver_len = result.rows.len();
+    for (i, run) in result.rows.chunk_by_mut(|a, b| a[rk] == b[rk]).enumerate() {
         if budget::exhausted(out_rows.len()) {
             break;
         }
@@ -753,7 +763,7 @@ pub(super) fn bind_join_from(
             // only if the key followed all constants. Otherwise scan_perm
             // declines and we keep making individual bound probes.
             if i == 0
-                && run.len() < result.rows.len()
+                && run.len() < driver_len
                 && !store.has_overlay()
                 && matches!(probe.rows, std::borrow::Cow::Borrowed(_))
             {
@@ -765,6 +775,11 @@ pub(super) fn bind_join_from(
             }
             probe
         };
+        let kept = prune(run, scan.rows.len())?;
+        if kept == 0 {
+            continue;
+        }
+        let run = &run[..kept];
         // Bound both dimensions of a run's product, including a long
         // sequence of matches with only a few driver rows per match.
         let mut until_poll = 1024;

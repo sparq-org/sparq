@@ -357,22 +357,20 @@ pub(super) fn single_pattern_scan_json_emit(
                 let frags: Vec<_> = rows
                     .par_chunks(chunk)
                     .map(|part| {
-                        // Row and byte caps stay serial. A deadline is checked by
-                        // each worker and again on the installing thread below.
+                        limits.worker_check(0)?;
                         let mut n = 0;
                         let mut fragment = String::new();
-                        if !limits.hit(0) {
-                            for spo in part.iter().filter_map(matching) {
-                                if n != 0 {
-                                    fragment.push(',');
-                                }
-                                write_row(spo, &mut fragment, &mut []);
-                                n += 1;
+                        for spo in part.iter().filter_map(matching) {
+                            if n != 0 {
+                                fragment.push(',');
                             }
+                            write_row(spo, &mut fragment, &mut []);
+                            n += 1;
                         }
-                        (n, fragment)
+                        Ok((n, fragment))
                     })
-                    .collect();
+                    .collect::<Result<_, _>>()
+                    .unwrap_or_else(budget::failed_worker_rows);
                 if budget::exhausted(0) {
                     return ControlFlow::Break(());
                 }
@@ -558,15 +556,7 @@ pub fn eval_select_json_emit(
             .rows
             .par_chunks(chunk)
             .map(|rows| {
-                // Coarse deadline/cancel re-check at the chunk boundary: once the budget is
-                // past, every later chunk produces nothing, so at most the chunks already in
-                // flight (~one per worker) run to completion. The post-fan-out gate below
-                // turns that into the budget error and discards this (now partial) result —
-                // a skipped chunk never escapes as a truncated body. Under no budget this is
-                // one non-tripping read per chunk.
-                if limits.hit(0) {
-                    return String::new();
-                }
+                limits.worker_check(0)?;
                 let mut f = String::new();
                 for (k, row) in rows.iter().enumerate() {
                     if k > 0 {
@@ -574,23 +564,17 @@ pub fn eval_select_json_emit(
                     }
                     write_row(row, &mut f);
                 }
-                f
+                Ok(f)
             })
-            .collect();
+            .collect::<Result<_, _>>()
+            .unwrap_or_else(budget::failed_worker_rows);
         // Accumulate into `s` (which already holds the head) and hand a chunk to `emit` at
         // each flush boundary. The concatenation is byte-identical to the old `emit_chunk`
-        // Vec layout; only the chunk boundaries differ. A skipped (empty) fragment is
-        // dropped rather than separated by a comma; every non-skipped chunk holds at least
-        // one row object, so on the untripped path the `wrote` flag is exactly `i > 0`.
-        let mut wrote = false;
-        for f in frags {
-            if f.is_empty() {
-                continue;
-            }
-            if wrote {
+        // Vec layout. Every successful chunk contains at least one row.
+        for (i, f) in frags.into_iter().enumerate() {
+            if i != 0 {
                 s.push(',');
             }
-            wrote = true;
             s.push_str(&f);
             if flush.is_some_and(|n| s.len() >= n) && emit(std::mem::take(&mut s)).is_break() {
                 return Ok(());

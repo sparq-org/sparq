@@ -864,6 +864,84 @@ fn dp_skewed_star_checks_other_arms_before_expansion() {
 
 #[cfg(feature = "dp-planner")]
 #[test]
+fn dp_skewed_chain_checks_each_driver_binding_before_expansion() {
+    let mut ttl = String::from("@prefix ex: <http://ex/> . ex:s0 ex:p ex:z0 .\n");
+    for i in 0..160 {
+        ttl.push_str(&format!(
+            "ex:hot ex:p ex:x{i} ; ex:q ex:y{i} . ex:z{i} ex:r 1, 2, 3, 4 .\n"
+        ));
+    }
+    for i in 0..320 {
+        ttl.push_str(&format!("ex:s{i} ex:q ex:v .\n"));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let q = "PREFIX ex: <http://ex/> SELECT ?s ?x ?z WHERE { ?s ex:p ?x ; ex:q ?y . ?x ex:r ?z }";
+    for mut g in [g.fork(), g.into_compressed()] {
+        for updated in [false, true] {
+            if updated {
+                // Keep just one value of ?x for the hot subject, including
+                // every duplicate from projecting away ?y.
+                g.apply_delta_nquads("<http://ex/x7> <http://ex/r> <http://ex/z> .", "")
+                    .unwrap();
+            }
+            let expected = crate::without_dp_planner(|| query_bag(crate::query(&g, q).unwrap()));
+            assert_eq!(expected.len(), if updated { 164 } else { 4 });
+            let got = cancel_at(1024..usize::MAX, |b| crate::query_with_budget(&g, q, b)).unwrap();
+            assert_eq!(query_bag(got), expected);
+        }
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_short_driver_checks_the_bound_probe_range() {
+    let mut ttl = String::from("@prefix ex: <http://ex/> . ex:s0 ex:p ex:x .\n");
+    for i in 0..16 {
+        ttl.push_str(&format!("ex:hot ex:p ex:x{i} .\n"));
+    }
+    // Both index sets have exact distinct-object statistics. Put the
+    // last arm's key there so both plans expand the same pair first.
+    for i in 0..2048 {
+        ttl.push_str(&format!(
+            "ex:s{i} ex:q ex:v . ex:a ex:r ex:s{i} . ex:b ex:r ex:s{i} .\n"
+        ));
+    }
+    ttl.push_str("ex:left ex:r ex:x7 . ex:right ex:r ex:x9 .\n");
+    for matches in [8, 1024] {
+        let mut data = ttl.clone();
+        for i in 0..matches {
+            data.push_str(&format!("ex:hot ex:q ex:y{i} .\n"));
+        }
+        let g = Graph::load_str(&data, "turtle").unwrap();
+        for g in [g.fork(), g.into_compressed()] {
+            for (arm, rows) in [("?s", 2), ("?x", 2 * matches)] {
+                let q = format!(
+                    "PREFIX ex: <http://ex/> SELECT ?s ?x ?z WHERE {{
+                        ?s ex:p ?x ; ex:q ?y . ?z ex:r {arm}
+                    }}"
+                );
+                let expected =
+                    crate::without_dp_planner(|| query_bag(crate::query(&g, &q).unwrap()));
+                assert_eq!(expected.len(), rows);
+                // Only the unpruned large product exceeds all inputs. On the
+                // chain two different ?x values in the same run must survive.
+                let got =
+                    cancel_at(4099..usize::MAX, |b| crate::query_with_budget(&g, &q, b)).unwrap();
+                assert_eq!(query_bag(got), expected);
+                if matches == 8 && arm == "?s" {
+                    // A small product declines the extra probes. Its full
+                    // intermediate is still visible to the budget poll.
+                    let err =
+                        cancel_at(129..130, |b| crate::query_with_budget(&g, &q, b)).unwrap_err();
+                    assert_eq!(err, "query budget exceeded (cancelled)");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
 fn dp_skewed_star_preserves_matching_duplicates_after_updates() {
     let mut ttl = String::from("@prefix ex: <http://ex/> . ex:a ex:r ex:v .\n");
     for i in 0..80 {
