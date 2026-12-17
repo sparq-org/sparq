@@ -809,6 +809,7 @@ fn dp_bushy_probes_both_arms_and_matches_nested_loops() {
 
 #[cfg(feature = "dp-planner")]
 thread_local! {
+    static DP_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DP_JOINS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
@@ -820,6 +821,134 @@ pub(super) fn observe_dp_join(indexed: bool) {
     } else {
         (fast, generic + 1)
     });
+}
+
+#[cfg(feature = "dp-planner")]
+pub(super) fn observe_dp_work(rows: usize) {
+    DP_WORK.set(DP_WORK.get() + rows);
+}
+
+// Compare with the generic DP plan selected by a working-set limit.
+// Each triple belongs to one leaf, so g.len() charges a full scan of
+// every leaf (an upper bound for bind). Also count bound scans, emitted
+// pairs, support lookups and rows traversed along remaining chains.
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_skew_work_is_bounded_by_generic_plan() {
+    use std::fmt::Write;
+    let mut rng = Rng(0x81d6_f297);
+    for (groups, p, q, pad, extra, fillers, arm, deep) in [
+        // Force each orientation of the same chain by widening one leaf.
+        (1, 160, 160, "p", 320, 160, "?x", false),
+        (1, 160, 160, "q", 320, 160, "?x", false),
+        // Only a constraint two hops away rules out the product.
+        (1, 160, 160, "p", 320, 160, "?x", true),
+        // Accumulate many modest products in scan and bind joins.
+        (10, 96, 42, "q", 1400, 700, "?s", false),
+        (6, 112, 24, "p", 1000, 600, "?x", false),
+        (6, 112, 24, "p", 1000, 600, "?s", false),
+    ] {
+        for round in 0..4 {
+            let mut ttl =
+                String::from("@prefix : <urn:> . :a :p :b ; :q :c . :a :r :z . :b :r :z .\n");
+            for i in 0..groups {
+                let width = if round == 0 { q } else { q - 3 + rng.below(7) };
+                for j in 0..p {
+                    writeln!(ttl, ":hot{i} :p :x{j} .").unwrap();
+                }
+                for j in 0..width {
+                    writeln!(ttl, ":hot{i} :q :y{j} .").unwrap();
+                }
+            }
+            for i in 0..extra {
+                writeln!(ttl, ":u{i} :{pad} :v{i} .").unwrap();
+            }
+            for i in 0..fillers {
+                writeln!(ttl, ":f{i} :r 1, 2, 3, 4 .").unwrap();
+            }
+            if round > 0 {
+                // Preserve every projected duplicate for a surviving value.
+                let hit = if arm == "?s" {
+                    format!("hot{}", rng.below(groups))
+                } else {
+                    format!("x{}", rng.below(p))
+                };
+                writeln!(ttl, ":{hit} :r :z .").unwrap();
+            }
+            let (tail, joins) = if deep {
+                for j in 0..p {
+                    writeln!(ttl, ":x{j} :r :missing .").unwrap();
+                }
+                for i in 0..400 {
+                    writeln!(ttl, ":t{i} :t 1 .").unwrap();
+                }
+                ttl.push_str(":z :t :w .");
+                (". ?z :t ?w", 3)
+            } else {
+                ("", 2)
+            };
+            let text = format!(
+                "PREFIX : <urn:> SELECT ?s ?x ?z WHERE {{ ?s :p ?x ; :q ?y . {arm} :r ?z {tail} }}"
+            );
+            let g = Graph::load_str(&ttl, "turtle").unwrap();
+            for g in [g.fork(), g.into_compressed()] {
+                let run = |budget: &crate::QueryBudget, expected| {
+                    DP_JOINS.take();
+                    DP_WORK.take();
+                    take_observed();
+                    let bag = query_bag(crate::query_with_budget(&g, &text, budget).unwrap());
+                    assert_eq!(DP_JOINS.take(), expected);
+                    (bag, g.len() + DP_WORK.take() + take_observed().1)
+                };
+                let generic = crate::QueryBudget {
+                    max_rows: Some(1 << 20),
+                    ..Default::default()
+                };
+                let (expected, base) = run(&generic, (0, joins));
+                let (got, work) = run(
+                    &crate::QueryBudget::cancelled_by(Arc::default()),
+                    (joins, 0),
+                );
+                assert_eq!(
+                    got, expected,
+                    "{text}, {groups} groups, pad {pad}, round {round}"
+                );
+                assert!(
+                    work <= 3 * base,
+                    "{text}, {groups} groups, pad {pad}, round {round}: indexed {work}, generic {base}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_working_set_limits_apply_before_a_disjoint_join() {
+    let mut ttl = String::from("@prefix : <urn:> .\n");
+    for i in 0..33 {
+        ttl.push_str(&format!(":a :p {i} ; :q {i} .\n"));
+    }
+    for i in 0..60 {
+        ttl.push_str(&format!(":d{i} :r 1 .\n"));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let text = "PREFIX : <urn:> SELECT ?s WHERE { ?s :p ?x ; :q ?y ; :r ?z }";
+    assert!(crate::query(&g, text).unwrap().is_empty());
+    for (max_rows, max_bytes, cause) in [
+        (Some(100), None, "max-rows"),
+        (None, Some(2000), "max-bytes"),
+    ] {
+        let limit = crate::QueryBudget {
+            max_rows,
+            max_bytes,
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::query_with_budget(&g, text, &limit).unwrap_err(),
+            format!("query budget exceeded ({cause})")
+        );
+    }
 }
 
 #[cfg(feature = "dp-planner")]
@@ -901,7 +1030,8 @@ fn dp_short_driver_checks_the_bound_probe_range() {
     }
     // Both index sets have exact distinct-object statistics. Put the
     // last arm's key there so both plans expand the same pair first.
-    for i in 0..2048 {
+    // Keep the last relation below the Yannakakis prepass threshold.
+    for i in 0..2046 {
         ttl.push_str(&format!(
             "ex:s{i} ex:q ex:v . ex:a ex:r ex:s{i} . ex:b ex:r ex:s{i} .\n"
         ));
@@ -925,9 +1055,11 @@ fn dp_short_driver_checks_the_bound_probe_range() {
                 assert_eq!(expected.len(), rows);
                 // Only the unpruned large product exceeds all inputs. On the
                 // chain two different ?x values in the same run must survive.
+                DP_JOINS.take();
                 let got =
                     cancel_at(4099..usize::MAX, |b| crate::query_with_budget(&g, &q, b)).unwrap();
                 assert_eq!(query_bag(got), expected);
+                assert_eq!(DP_JOINS.take(), (2, 0));
                 if matches == 8 && arm == "?s" {
                     // A small product declines the extra probes. Its full
                     // intermediate is still visible to the budget poll.

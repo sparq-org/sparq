@@ -695,17 +695,19 @@ pub(super) fn bind_join_from(
     pp: usize,
     filt: Option<(usize, ScanCmp)>,
 ) -> Result<Bindings, String> {
-    bind_join_runs((graph, store), result, id_pat, pos_vars, (rk, pp), filt, |run, _| Ok(run.len()))
+    bind_join_runs((graph, store), result, id_pat, pos_vars, (rk, pp), filt, |_, run, _| {
+        Ok((run.len(), |_: &[Id; 3]| Ok(true)))
+    })
 }
 
-pub(super) fn bind_join_runs(
+pub(super) fn bind_join_runs<F: Fn(&[Id; 3]) -> Result<bool, String>>(
     (graph, store): (&Graph, &sparq_core::store::TripleStore),
     mut result: Bindings,
     id_pat: &IdPattern,
     pos_vars: &[Option<Variable>; 3],
     (rk, pp): (usize, usize),
     filt: Option<(usize, ScanCmp)>,
-    prune: impl Fn(&mut [Row], usize) -> Result<usize, String>,
+    mut prune: impl FnMut(&[Variable], &mut [Row], usize) -> Result<(usize, F), String>,
 ) -> Result<Bindings, String> {
     // The pattern's NEW variable columns (every variable position except the join one;
     // the only shared variable is the join variable, so the rest are new).
@@ -713,6 +715,7 @@ pub(super) fn bind_join_runs(
         .filter(|&p| p != pp && pos_vars[p].is_some())
         .collect();
     let mut out_vars = result.vars;
+    let driver_width = out_vars.len();
     for &p in &new_positions {
         out_vars.push(pos_vars[p].clone().unwrap());
     }
@@ -732,6 +735,10 @@ pub(super) fn bind_join_runs(
     let col = id_pat.iter().flatten().count();
     let mut cursor = 0;
     let mut out_rows: Vec<Row> = Vec::new();
+    // The join key occupies one triple slot. Reuse the other two slots
+    // across all matches, including runs that span multiple budget polls.
+    let mut values = [NO_ID; 2];
+    let new_vals = &mut values[..new_positions.len()];
     // Record filtered matches once under the original pattern key, across all runs.
     #[cfg(feature = "zk")]
     let mut zk_matched: Vec<[Id; 3]> = Vec::new();
@@ -775,7 +782,7 @@ pub(super) fn bind_join_runs(
             }
             probe
         };
-        let kept = prune(run, scan.rows.len())?;
+        let (kept, keep_probe) = prune(&out_vars[..driver_width], run, scan.rows.len())?;
         if kept == 0 {
             continue;
         }
@@ -785,6 +792,9 @@ pub(super) fn bind_join_runs(
         let mut until_poll = 1024;
         for prow in scan.rows.iter() {
             let pspo = scan.to_spo(prow);
+            if !keep_probe(&pspo)? {
+                continue;
+            }
             if let Some((fpos, cmp)) = filt {
                 if !cmp.test_id(graph, pspo[fpos]) {
                     continue;
@@ -794,17 +804,20 @@ pub(super) fn bind_join_runs(
             if crate::zk::enabled() {
                 zk_matched.push(pspo);
             }
-            let new_vals: SmallVec<[Id; 4]> = new_positions.iter().map(|&p| pspo[p]).collect();
+            for (value, &pos) in new_vals.iter_mut().zip(&new_positions) {
+                *value = pspo[pos];
+            }
             let mut rest = run;
-            while rest.len() >= until_poll {
-                let (chunk, tail) = rest.split_at(until_poll);
-                sjoin::bind_combine_rows(chunk, &new_vals, &mut out_rows);
-                budget::check_with_width(out_rows.len(), out_vars.len())?;
-                until_poll = 1024;
+            while !rest.is_empty() {
+                let (chunk, tail) = rest.split_at(rest.len().min(until_poll));
+                sjoin::bind_combine_rows(chunk, new_vals, &mut out_rows);
+                until_poll -= chunk.len();
+                if until_poll == 0 {
+                    budget::check_with_width(out_rows.len(), out_vars.len())?;
+                    until_poll = 1024;
+                }
                 rest = tail;
             }
-            until_poll -= rest.len();
-            sjoin::bind_combine_rows(rest, &new_vals, &mut out_rows);
         }
     }
     // The last run has no following poll. Charge the full intermediate

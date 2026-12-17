@@ -421,7 +421,14 @@ pub(super) fn eval_bgp_dp(
     let qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv, single_key);
     let tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
     if single_key {
-        Some(eval_plain_tree(graph, prepared, &tree))
+        // Share the speculative work allowance across the entire tree.
+        let mut remaining = prepared.iter().map(|p| p.est).max().unwrap().min(UNCHECKED_PAIRS);
+        let result = eval_plain_tree(graph, prepared, &tree, &mut remaining);
+        #[cfg(test)]
+        if let Ok(b) = &result {
+            bind_join_run_grouping::observe_dp_work(b.rows.len());
+        }
+        Some(result)
     } else {
         Some(Ok(eval_join_tree(graph, prepared, &tree, pat_filters)))
     }
@@ -479,6 +486,7 @@ fn eval_plain_tree(
     graph: &Graph,
     prepared: &[Prepared],
     tree: &crate::dp::JoinTree,
+    remaining: &mut usize,
 ) -> Result<Bindings, String> {
     use crate::dp::JoinTree::{Join, Leaf};
     let Join(l, r) = tree else {
@@ -487,8 +495,13 @@ fn eval_plain_tree(
     #[cfg(test)]
     bind_join_run_grouping::observe_dp_join(true);
     budget::check(0)?;
-    let eval = |child| eval_plain_tree(graph, prepared, child);
-    let (mut driver, p) = match (l.as_ref(), r.as_ref()) {
+    let mut eval = |child| {
+        let rows = eval_plain_tree(graph, prepared, child, remaining)?;
+        #[cfg(test)]
+        bind_join_run_grouping::observe_dp_work(rows.rows.len());
+        Ok::<_, String>(rows)
+    };
+    let (driver, p) = match (l.as_ref(), r.as_ref()) {
         (Leaf(i), Leaf(j)) => {
             let (a, b) = (&prepared[*i], &prepared[*j]);
             let (p, rhs) = if a.est <= b.est { (a, b) } else { (b, a) };
@@ -510,29 +523,7 @@ fn eval_plain_tree(
         }
         (Leaf(i), child) | (child, Leaf(i)) => (eval(child)?, &prepared[*i]),
         (left, right) => {
-            let mut driver = eval(left)?;
-            let other = eval(right)?;
-            budget::check(0)?;
-            let col = driver
-                .vars
-                .iter()
-                .position(|v| other.vars.contains(v))
-                .expect("connected split");
-            let pending = pending_probes(prepared, tree, &driver);
-            if !pending.is_empty() {
-                let rhs = other.col(&driver.vars[col]).expect("shared variable");
-                let mut counts = FxHashMap::default();
-                for (i, row) in other.rows.iter().enumerate() {
-                    if i & 4095 == 0 {
-                        budget::check(0)?;
-                    }
-                    *counts.entry(row[rhs]).or_insert(0usize) += 1;
-                }
-                prune_driver(graph, &pending, &mut driver, col, |id| {
-                    counts.get(&id).copied().unwrap_or(0)
-                })?;
-            }
-            return Ok(join_dp_inputs(driver, other));
+            return join_dp_inputs(graph, prepared, tree, eval(left)?, eval(right)?, remaining);
         }
     };
     // A parallel scan or a completed subtree can outlive the deadline.
@@ -543,16 +534,8 @@ fn eval_plain_tree(
         .enumerate()
         .find_map(|(col, v)| p.var_pos(v).map(|pos| (col, pos)))
         .expect("connected split");
-    let pending = pending_probes(prepared, tree, &driver);
-    if !p.prefer_bind(driver.rows.len()) {
-        prune_driver(graph, &pending, &mut driver, col, |id| {
-            let mut pat = p.id_pat;
-            pat[pos] = Some(id);
-            graph.store().estimate(&pat)
-        })?;
-    }
-    // Pruning a scan driver can itself make probing cheaper.
     if p.prefer_bind(driver.rows.len()) {
+        let pending = std::cell::OnceCell::new();
         return bind_join_runs(
             (graph, graph.store()),
             driver,
@@ -560,7 +543,22 @@ fn eval_plain_tree(
             &p.pos_vars,
             (col, pos),
             None,
-            |run, matches| prune_bind_run(graph, &pending, col, run, matches),
+            |vars, run, matches| {
+                let (kept, probes) = if needs_pruning(remaining, run.len(), matches) {
+                    let (left, right) = pending
+                        .get_or_init(|| pending_probes(prepared, tree, vars, |v| p.var_pos(v)));
+                    (prune_bind_run(graph, left, run)?, right.as_slice())
+                } else {
+                    (run.len(), &[][..])
+                };
+                Ok((kept, move |spo: &[Id; 3]| {
+                    if probes.is_empty() {
+                        return Ok(true);
+                    }
+                    budget::check(0)?;
+                    Ok(supported(graph, probes, spo))
+                }))
+            },
         );
     }
     let ordered = driver.sorted_by.as_ref() == Some(&driver.vars[col]);
@@ -585,27 +583,89 @@ fn eval_plain_tree(
         #[cfg(feature = "semijoin-bitmap")]
         keys.as_ref().map(|k| (pos, k)),
     );
-    Ok(join_dp_inputs(driver, other))
+    join_dp_inputs(graph, prepared, tree, driver, other, remaining)
 }
 
-/// A mandatory pattern outside the current subtree. Binding even one
-/// driver variable to an empty range proves that row cannot contribute.
+/// One-key splits form an acyclic join. Each pending pattern that touches
+/// this subtree has exactly one bound variable, on the key or on one input.
+/// A missing range rules out a binding, never any of its matching copies.
 #[cfg(feature = "dp-planner")]
 struct PendingProbe {
     col: usize,
     pat: IdPattern,
     pos: usize,
+    children: Vec<PendingProbe>,
+    support: std::cell::RefCell<FxHashMap<Id, bool>>,
 }
 
 #[cfg(feature = "dp-planner")]
 impl PendingProbe {
-    fn matches(&self, graph: &Graph, row: &Row) -> bool {
-        let mut pat = self.pat;
-        pat[self.pos] = Some(row[self.col]);
-        graph
-            .store()
-            .scan_batches(&pat, None, |_| ControlFlow::Break(()))
-            .is_break()
+    // Follow only newly introduced variables. Siblings on the incoming
+    // variable are checked together at the parent. The incidence graph
+    // is a tree, so no two branches can constrain each other.
+    fn build(prepared: &[Prepared], seen: &mut u64, i: usize, col: usize, pos: usize) -> Self {
+        *seen |= 1 << i;
+        let p = &prepared[i];
+        let mut children = Vec::new();
+        for (j, next) in prepared.iter().enumerate() {
+            if *seen & (1 << j) != 0 {
+                continue;
+            }
+            for (slot, v) in p.pos_vars.iter().enumerate() {
+                if slot != pos {
+                    if let Some(bound) = v.as_ref().and_then(|v| next.var_pos(v)) {
+                        children.push(Self::build(prepared, seen, j, slot, bound));
+                        break;
+                    }
+                }
+            }
+        }
+        Self {
+            col,
+            pat: p.id_pat,
+            pos,
+            children,
+            support: Default::default(),
+        }
+    }
+
+    fn matches(&self, graph: &Graph, id: Id) -> bool {
+        // Repeated values can reach the same remaining chain many times.
+        // Remember support only within this split, never the matching rows.
+        *self.support.borrow_mut().entry(id).or_insert_with(|| {
+            #[cfg(test)]
+            bind_join_run_grouping::observe_dp_work(1);
+            let mut pat = self.pat;
+            pat[self.pos] = Some(id);
+            graph
+                .store()
+                .scan_batches(&pat, None, |batch| {
+                    if self.children.is_empty() {
+                        return ControlFlow::Break(());
+                    }
+                    for (i, row) in batch.rows.iter().enumerate() {
+                        if i & 1023 == 0 && budget::exhausted(0) {
+                            return ControlFlow::Break(());
+                        }
+                        #[cfg(test)]
+                        bind_join_run_grouping::observe_dp_work(1);
+                        if supported(graph, &self.children, &batch.to_spo(row)) {
+                            return ControlFlow::Break(());
+                        }
+                    }
+                    ControlFlow::Continue(())
+                })
+                .is_break()
+        })
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+fn leaves(tree: &crate::dp::JoinTree) -> u64 {
+    use crate::dp::JoinTree::{Join, Leaf};
+    match tree {
+        Leaf(i) => 1 << i,
+        Join(l, r) => leaves(l) | leaves(r),
     }
 }
 
@@ -613,142 +673,165 @@ impl PendingProbe {
 fn pending_probes(
     prepared: &[Prepared],
     tree: &crate::dp::JoinTree,
-    driver: &Bindings,
-) -> SmallVec<[PendingProbe; 4]> {
-    use crate::dp::JoinTree::{self, Join, Leaf};
-    fn leaves(tree: &JoinTree) -> u64 {
-        match tree {
-            Leaf(i) => 1 << i,
-            Join(l, r) => leaves(l) | leaves(r),
+    driver: &[Variable],
+    other_col: impl Fn(&Variable) -> Option<usize>,
+) -> (Vec<PendingProbe>, Vec<PendingProbe>) {
+    let mut covered = leaves(tree);
+    let (mut left, mut right) = (Vec::new(), Vec::new());
+    for (i, p) in prepared.iter().enumerate() {
+        if covered & (1 << i) != 0 {
+            continue;
+        }
+        for (pos, v) in p.pos_vars.iter().enumerate() {
+            let Some(v) = v else { continue };
+            // Assign a shared key to the driver once. Its support is
+            // memoized for the whole run, just like any repeated value.
+            let (probes, col) = if let Some(col) = driver.iter().position(|x| x == v) {
+                (&mut left, col)
+            } else if let Some(col) = other_col(v) {
+                (&mut right, col)
+            } else {
+                continue;
+            };
+            probes.push(PendingProbe::build(prepared, &mut covered, i, col, pos));
+            break;
         }
     }
-
-    let covered = leaves(tree);
-    prepared
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| covered & (1 << i) == 0)
-        .filter_map(|(_, p)| {
-            driver.vars.iter().enumerate().find_map(|(col, v)| {
-                p.var_pos(v).map(|pos| PendingProbe { col, pat: p.id_pat, pos })
-            })
-        })
-        .collect()
+    (left, right)
 }
 
-// Amortize the extra existence checks over the candidate product.
+// Count candidate pairs across the plan. A key unique on either side
+// costs at most a scan of the opposite input. Only many-to-many products
+// can exceed that bound. Once over budget, check every such product.
 #[cfg(feature = "dp-planner")]
-const MIN_PAIRS: usize = 4096;
+const UNCHECKED_PAIRS: usize = 4096;
 
-/// Bind joins already have both run lengths. Check shared-key arms once,
-/// then compact the run in place for arms that vary from row to row.
+#[cfg(feature = "dp-planner")]
+fn needs_pruning(remaining: &mut usize, left: usize, right: usize) -> bool {
+    if left < 2 || right < 2 {
+        return false;
+    }
+    *remaining = remaining.saturating_sub(left.saturating_mul(right));
+    *remaining == 0
+}
+
+#[cfg(feature = "dp-planner")]
+fn supported(graph: &Graph, probes: &[PendingProbe], row: &[Id]) -> bool {
+    probes.iter().all(|p| p.matches(graph, row[p.col]))
+}
+
+/// Compact the driver before a bind expansion. Probe-only bindings are
+/// checked in canonical triple order as the range is consumed.
 #[cfg(feature = "dp-planner")]
 fn prune_bind_run(
     graph: &Graph,
-    pending: &[PendingProbe],
-    col: usize,
+    probes: &[PendingProbe],
     run: &mut [Row],
-    matches: usize,
 ) -> Result<usize, String> {
-    if pending.is_empty() || run.len().saturating_mul(matches) < MIN_PAIRS {
+    if probes.is_empty() {
         return Ok(run.len());
     }
-    let mut kept = run.len();
-    for p in pending {
-        if p.col == col {
-            if !p.matches(graph, &run[0]) {
-                return Ok(0);
-            }
-        } else if matches >= BIND_PROBE_COST {
-            let mut n = 0;
-            for i in 0..kept {
-                if i & 1023 == 0 {
-                    budget::check(0)?;
-                }
-                if p.matches(graph, &run[i]) {
-                    run.swap(n, i);
-                    n += 1;
-                }
-            }
-            kept = n;
+    let mut kept = 0;
+    for i in 0..run.len() {
+        if i & 1023 == 0 {
+            budget::check(0)?;
+        }
+        if supported(graph, probes, &run[i]) {
+            run.swap(kept, i);
+            kept += 1;
         }
     }
     Ok(kept)
 }
 
-/// Before a merge or hash join, identify repeated keys large enough
-/// to justify checking pending arms. Use the sibling's bound index
-/// range for a leaf or its materialized key frequencies for a subtree.
+/// For merge and hash joins both inputs are already available. Count
+/// repeated keys once, then reduce both sides before emitting any pairs.
 #[cfg(feature = "dp-planner")]
-fn prune_driver(
+fn prune_inputs(
     graph: &Graph,
-    pending: &[PendingProbe],
-    driver: &mut Bindings,
-    col: usize,
-    fanout: impl Fn(Id) -> usize,
+    prepared: &[Prepared],
+    tree: &crate::dp::JoinTree,
+    left: &mut Bindings,
+    right: &mut Bindings,
+    remaining: &mut usize,
 ) -> Result<(), String> {
-    if pending.is_empty() || driver.rows.len() < 2 {
+    if left.rows.len() < 2 || right.rows.len() < 2 {
         return Ok(());
     }
-    let key = &driver.vars[col];
-    let mut missing = FxHashSet::default();
-    let mut check_rows = FxHashSet::default();
-    let mut probe = |row: &Row, count: usize| -> Result<(), String> {
-        if count < 2 {
-            return Ok(());
-        }
-        let id = row[col];
-        let matches = fanout(id);
-        if count.saturating_mul(matches) < MIN_PAIRS {
-            return Ok(());
-        }
-        budget::check(0)?;
-        if pending.iter().any(|p| p.col == col && !p.matches(graph, row)) {
-            missing.insert(id);
-        } else if matches >= BIND_PROBE_COST && pending.iter().any(|p| p.col != col) {
-            check_rows.insert(id);
-        }
-        Ok(())
-    };
-    if driver.sorted_by.as_ref() == Some(key) || driver.rows.is_sorted_by_key(|r| r[col]) {
-        for (i, run) in driver.rows.chunk_by(|a, b| a[col] == b[col]).enumerate() {
+    let (col, rhs) = left
+        .vars
+        .iter()
+        .enumerate()
+        .find_map(|(col, v)| right.col(v).map(|rhs| (col, rhs)))
+        .expect("connected split");
+    let mut counts = FxHashMap::default();
+    if left.sorted_by.as_ref() == Some(&left.vars[col]) || left.rows.is_sorted_by_key(|r| r[col]) {
+        for (i, run) in left.rows.chunk_by(|a, b| a[col] == b[col]).enumerate() {
             if i & 4095 == 0 {
                 budget::check(0)?;
             }
-            probe(&run[0], run.len())?;
+            if run.len() > 1 {
+                counts.insert(run[0][col], (run.len(), 0usize));
+            }
         }
     } else {
-        // An unavailable scan order or a hash join can scatter equal keys.
-        let mut counts = FxHashMap::default();
-        for (i, row) in driver.rows.iter().enumerate() {
+        for (i, row) in left.rows.iter().enumerate() {
             if i & 4095 == 0 {
                 budget::check(0)?;
             }
-            counts.entry(row[col]).or_insert((row, 0usize)).1 += 1;
+            counts.entry(row[col]).or_default().0 += 1;
         }
-        for (row, count) in counts.into_values() {
-            probe(row, count)?;
+        counts.retain(|_, (l, _)| *l > 1);
+    }
+    if counts.is_empty() {
+        return Ok(());
+    }
+    for (i, row) in right.rows.iter().enumerate() {
+        if i & 4095 == 0 {
+            budget::check(0)?;
+        }
+        if let Some((_, r)) = counts.get_mut(&row[rhs]) {
+            *r += 1;
         }
     }
-    if !missing.is_empty() || !check_rows.is_empty() {
-        driver.retain_rows(|r| {
-            !missing.contains(&r[col])
-                && (!check_rows.contains(&r[col])
-                    || (!budget::exhausted(0)
-                        && pending.iter().all(|p| p.col == col || p.matches(graph, r))))
-        });
-        budget::check(0)?;
+    if !counts
+        .values()
+        .any(|&(l, r)| needs_pruning(remaining, l, r))
+    {
+        return Ok(());
+    }
+    counts.retain(|_, (_, r)| *r > 1);
+    let (l, r) = pending_probes(prepared, tree, &left.vars, |v| right.col(v));
+    for (input, key, probes) in [(left, col, l), (right, rhs, r)] {
+        if !probes.is_empty() {
+            input.retain_rows(|row| {
+                !counts.contains_key(&row[key])
+                    || (!budget::exhausted(0) && supported(graph, &probes, row))
+            });
+            budget::check(0)?;
+        }
     }
     Ok(())
 }
 
 #[cfg(feature = "dp-planner")]
-fn join_dp_inputs(driver: Bindings, other: Bindings) -> Bindings {
+fn join_dp_inputs(
+    graph: &Graph,
+    prepared: &[Prepared],
+    tree: &crate::dp::JoinTree,
+    mut driver: Bindings,
+    mut other: Bindings,
+    remaining: &mut usize,
+) -> Result<Bindings, String> {
+    budget::check(0)?;
+    if leaves(tree).count_ones() as usize != prepared.len() {
+        prune_inputs(graph, prepared, tree, &mut driver, &mut other, remaining)?;
+    }
     // Compact indexes can decline a requested scan order.
-    match driver.sorted_by.as_ref() {
+    Ok(match driver.sorted_by.as_ref() {
         Some(key) if other.sorted_by.as_ref() == Some(key) => merge_join_ref(&driver, &other, key),
         _ => hash_join(driver, other),
-    }
+    })
 }
 
 /// Evaluates a DP `JoinTree`: a `Leaf` scans its pattern (applying any pushed-down
@@ -781,7 +864,10 @@ pub(super) fn eval_join_tree(
             bind_join_run_grouping::observe_dp_join(false);
             let left = eval_join_tree(graph, prepared, l, pat_filters);
             let right = eval_join_tree(graph, prepared, r, pat_filters);
-            join_bindings(left, right)
+            let result = join_bindings(left, right);
+            #[cfg(test)]
+            bind_join_run_grouping::observe_dp_work(result.rows.len());
+            result
         }
     }
 }

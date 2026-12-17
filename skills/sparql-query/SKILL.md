@@ -1325,10 +1325,11 @@ SPARQL Update `USING` identity behavior.
   share exactly one variable, and each pattern must have distinct variable
   slots. A selective subtree can drive a leaf lookup. Other scans can use
   the optional `semijoin-bitmap` prefilter. Matching actual orders allow a
-  merge join. Other connected inputs use a hash join. Before a large expansion,
-  the executor can check remaining mandatory patterns against the join key
-  or other variables already bound in each driver row. It discards a row only
-  when a required index range is empty and preserves matching duplicates.
+  merge join. Other connected inputs use a hash join. The executor counts
+  potential many-to-many pairs across keys and joins. For large cumulative
+  expansions it checks bindings on both inputs against the remaining mandatory
+  patterns, following chains as needed. It discards only bindings that cannot
+  extend to a solution and preserves matching duplicates.
 
   A deadline or cancellation flag alone allows indexed joins. The executor
   checks the budget before choosing a fallback, during large merge and bind
@@ -1336,7 +1337,8 @@ SPARQL Update `USING` identity behavior.
   parallel hash probing or JSON serialization reports it even if the flag is
   later cleared. Row or byte limits, evaluation-capacity checks,
   FILTER, expression projection, VALUES, LIMIT or OFFSET keep the ordinary
-  execution path so the same intermediates count against limits. Nested groups
+  execution path. Row and byte limits apply during merge expansion even
+  when a later join would discard the entire intermediate. Nested groups
   and tracing also keep their existing plans. A declined optimization leaves
   the original generic DP executor available. DP falls back to greedy GOO
   for fewer than three patterns, disconnected groups or exhausted enumeration
