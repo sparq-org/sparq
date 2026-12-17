@@ -461,16 +461,20 @@ impl<'a> Validator<'a> {
                     continue;
                 }
             };
-            let terms = ids.iter().map(|&id| self.data.term_of(id));
-            // Each index target is already distinct. Only unions need to
-            // deduplicate again, including overlaps with non-data targets.
-            if targets.len() == 1 {
-                return FocusNodes {
-                    terms: terms.collect(),
-                    ids,
-                };
+            // Distinct ids imply distinct foci only if materialization is
+            // lossless. Nested triple terms can reach the dictionary's depth
+            // limit. In that case use the same term deduplication as a union.
+            let mut keep_ids = targets.len() == 1;
+            out.extend(ids.iter().map(|&id| {
+                let term = self.data.term_of(id);
+                if term.is_triple() && keep_ids && self.data.id_of(&term) != Some(id) {
+                    keep_ids = false;
+                }
+                term
+            }));
+            if keep_ids {
+                return FocusNodes { terms: out, ids };
             }
-            out.extend(terms);
         }
         FocusNodes {
             terms: crate::view::dedup(out),
@@ -1919,9 +1923,10 @@ impl<'a> Validator<'a> {
                     let first_result = out.len();
                     let failures_before = crate::functions::failure_count();
                     self.stack.push((v.clone(), *child));
-                    // A node shape passes its own focus to its properties. A
-                    // path or value expression can instead supply another node.
-                    self.validate_shape_at(*child, v, (v == focus).then_some(fid), out);
+                    // A triple term from an id-level path may not round-trip.
+                    // Resolve the materialized term just as for a changed focus.
+                    let hint = (!v.is_triple() && v == focus).then_some(fid);
+                    self.validate_shape_at(*child, v, hint, out);
                     self.stack.pop();
                     if crate::functions::failure_count() != failures_before {
                         out.truncate(first_result);
@@ -3624,6 +3629,57 @@ mod tests {
         assert_eq!(FOCUS_LOOKUPS.with(Cell::get) - before, 1);
         assert_eq!(report.results.len(), 1);
         assert_eq!(report.results[0].focus_node.to_string(), "<urn:ex:b>");
+    }
+
+    // The two objects differ only at the innermost IRI. They materialize
+    // as distinct terms at depth 64 and as the same term at depth 65.
+    fn check_triple_term_foci(shape: &str) {
+        let shapes = ttl(shape);
+        for depth in [64, 65] {
+            let objects = ["<urn:o0>", "<urn:o1>"].map(|leaf| {
+                format!(
+                    "{}{leaf}{}",
+                    "<<( <urn:s> <urn:q> ".repeat(depth),
+                    " )>>".repeat(depth)
+                )
+            });
+            // Both shapes conform only for a single object reachable via r.
+            for (count, linked) in [(1, 0), (2, 0), (2, 1)] {
+                let mut text = String::new();
+                for object in &objects[..count] {
+                    text.push_str(&format!("<urn:a> <urn:p> {object} .\n"));
+                }
+                text.push_str(&format!("<urn:b> <urn:r> {} .\n", objects[linked]));
+                let data = Graph::load_str(&text, "ntriples").unwrap();
+                let report = crate::validate_strict(&data, &shapes).unwrap();
+                let conforms = depth == 64 && count == 1;
+                assert_eq!(report.conforms, conforms, "{depth}/{count}/{linked}");
+                assert_eq!(report.results.len(), usize::from(!conforms));
+                let reference =
+                    with_id_fastpath_disabled(|| crate::validate_strict(&data, &shapes).unwrap());
+                assert_eq!(format!("{report:?}"), format!("{reference:?}"));
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_triple_term_foci_are_distinct_by_term_before_conditions() {
+        check_triple_term_foci(
+            "ex:S sh:targetObjectsOf <urn:p> ;
+               sh:condition [ sh:path [ sh:inversePath <urn:r> ] ; sh:maxCount 0 ] ;
+               sh:nodeKind sh:IRI .",
+        );
+    }
+
+    #[test]
+    fn nested_properties_resolve_materialized_triple_term_foci() {
+        check_triple_term_foci(
+            "ex:S sh:targetNode <urn:a> ; sh:node [
+               sh:property [ sh:path <urn:p> ; sh:node [
+                 sh:property [ sh:path [ sh:inversePath <urn:r> ] ; sh:minCount 1 ]
+               ] ]
+             ] .",
+        );
     }
 
     #[test]
