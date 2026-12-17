@@ -10398,6 +10398,21 @@ mod tests {
         pub(super) static POSTING_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
+    fn check_join_probes(data: &str, query: &str, expected: &str, rows: usize, lookups: usize) {
+        let expected = parser::parse(expected).unwrap().facts;
+        let run = |max_join_rows| {
+            let limits = ClosureLimits {
+                max_join_rows,
+                ..Default::default()
+            };
+            query_terms_in(data, query, Truncation::top_level_with(limits))
+        };
+        assert!(run(rows - 1).unwrap_err().contains("max_join_rows"));
+        let before = POSTING_LOOKUPS.get();
+        assert_eq!(run(rows).unwrap(), expected);
+        assert_eq!(POSTING_LOOKUPS.get() - before, lookups);
+    }
+
     #[test]
     fn repeated_posting_hits_and_misses_still_charge_each_join_row() {
         let text = "article ".repeat(2048);
@@ -10407,24 +10422,34 @@ mod tests {
                :b :text "{text}"@fr . :b :link :three, :four .
                :s :approved "{text}"@en ."#
         );
-        let query = "@prefix : <urn:> .
-            { ?d :text ?t . ?d :link ?l . ?s :approved ?t } => { ?d :ok ?l } .";
-        let expected = parser::parse("@prefix : <urn:> . :a :ok :one, :two .")
-            .unwrap()
-            .facts;
-        let run = |max_join_rows| {
-            let limits = ClosureLimits {
-                max_join_rows,
-                ..Default::default()
-            };
-            query_terms_in(&data, query, Truncation::top_level_with(limits))
-        };
-        // Two text rows, four links and two matches, including the reused hit.
-        assert!(run(7).unwrap_err().contains("max_join_rows"));
-        let before = POSTING_LOOKUPS.get();
-        assert_eq!(run(8).unwrap(), expected);
-        // One link lookup per document, then one approval hit and one miss.
-        assert_eq!(POSTING_LOOKUPS.get() - before, 4);
+        check_join_probes(
+            &data,
+            "@prefix : <urn:> .
+             { ?d :text ?t . ?d :link ?l . ?s :approved ?t } => { ?d :ok ?l } .",
+            "@prefix : <urn:> . :a :ok :one, :two .",
+            8, // Two text rows, four links and two matches, including the reused hit.
+            4, // One link lookup per document, then one approval hit and one miss.
+        );
+    }
+
+    #[test]
+    fn alternating_predicates_reuse_posting_hits_and_misses() {
+        let text = "article ".repeat(2048);
+        let data = format!(
+            r#"@prefix : <urn:> .
+               :a :text "{text}"@en . :b :text "{text}"@fr .
+               :one :links :a . :two :links :a . :three :links :b . :four :links :b .
+               :policy :checks :approved, :accepted .
+               :s :approved "{text}"@en . :t :accepted "{text}"@fr ."#
+        );
+        check_join_probes(
+            &data,
+            "@prefix : <urn:> .
+             { ?d :text ?t . ?l :links ?d . :policy :checks ?p . ?s ?p ?t } => { ?d ?p ?l } .",
+            "@prefix : <urn:> . :a :approved :one, :two . :b :accepted :three, :four .",
+            18, // Two text rows, four links, eight policy rows and four matches.
+            7,  // Two documents, one policy and both predicates for each language.
+        );
     }
 
     fn candidate_rows<'a>(
@@ -10474,7 +10499,7 @@ mod tests {
             probes.map(|pat| candidate_rows(&facts, pat, &mut previous)),
             fresh
         );
-        assert_eq!(POSTING_LOOKUPS.get() - before, 5);
+        assert_eq!(POSTING_LOOKUPS.get() - before, 4);
     }
 
     #[test]
@@ -14756,5 +14781,19 @@ mod runtime_docs_table {
         // Exactly the standardized size: kept, the same formula.
         let at = run(standardized).expect("a formula at the limit is kept");
         assert_eq!(at.derived, closure.derived);
+    }
+}
+
+#[test]
+fn measure_probes_local() {
+    for path in std::env::var("N3_PROFILE").unwrap().split(':') {
+        let input = std::fs::read_to_string(path).unwrap();
+        tests::POSTING_LOOKUPS.set(0);
+        let rows = if let Some((data,query))=input.split_once('\x1f') {
+            reason_n3_query_terms(data,query).unwrap().len()
+        } else {
+            reason_n3(&mut Dict::new(),&input).unwrap().len()
+        };
+        eprintln!("{path}: {rows} rows {} probes", tests::POSTING_LOOKUPS.get());
     }
 }
