@@ -152,20 +152,69 @@ type DerivationStep = ([Term; 3], usize, Vec<Evidence>);
 type SharedFact = Rc<[Term; 3]>;
 type FactSet = FxHashSet<SharedFact>;
 
+/// Index the term in the first matching row without copying it. Both the
+/// owned key and a borrowed probe compare and hash just the indexed column.
+struct PostingKey<const COLUMN: usize>(SharedFact);
+
+impl<const COLUMN: usize> std::borrow::Borrow<Term> for PostingKey<COLUMN> {
+    fn borrow(&self) -> &Term {
+        &self.0[COLUMN]
+    }
+}
+
+impl<const COLUMN: usize> PartialEq for PostingKey<COLUMN> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0[COLUMN] == other.0[COLUMN]
+    }
+}
+
+impl<const COLUMN: usize> Eq for PostingKey<COLUMN> {}
+
+impl<const COLUMN: usize> std::hash::Hash for PostingKey<COLUMN> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0[COLUMN].hash(state);
+    }
+}
+
+/// Allocate a list only when a second row shares this endpoint.
+enum Positions {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl Positions {
+    fn push(&mut self, pos: usize) {
+        match self {
+            Self::One(first) => *self = Self::Many(vec![*first, pos]),
+            Self::Many(positions) => positions.push(pos),
+        }
+    }
+
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::One(pos) => std::slice::from_ref(pos),
+            Self::Many(positions) => positions,
+        }
+    }
+}
+
 /// Positions in one predicate's append-only row vector, in insertion order.
 /// A rule may only probe one end of a relation, or just scan the predicate.
 /// Build the requested direction on its first probe and maintain it thereafter.
 #[derive(Default)]
 struct Postings<const COLUMN: usize> {
-    positions: OnceCell<HashMap<Term, Vec<usize>>>,
+    positions: OnceCell<HashMap<PostingKey<COLUMN>, Positions>>,
 }
 
 impl<const COLUMN: usize> Postings<COLUMN> {
-    fn record(index: &mut HashMap<Term, Vec<usize>>, row: &[Term; 3], pos: usize) {
-        index.entry(row[COLUMN].clone()).or_default().push(pos);
+    fn record(index: &mut HashMap<PostingKey<COLUMN>, Positions>, row: &SharedFact, pos: usize) {
+        index
+            .entry(PostingKey(Rc::clone(row)))
+            .and_modify(|positions| positions.push(pos))
+            .or_insert(Positions::One(pos));
     }
 
-    fn append(&mut self, row: &[Term; 3], pos: usize) {
+    fn append(&mut self, row: &SharedFact, pos: usize) {
         if let Some(index) = self.positions.get_mut() {
             Self::record(index, row, pos);
         }
@@ -178,12 +227,19 @@ impl<const COLUMN: usize> Postings<COLUMN> {
     ) -> impl ExactSizeIterator<Item = &'a [Term; 3]> {
         let index = self.positions.get_or_init(|| {
             let mut index = HashMap::new();
+            // Avoid repeatedly hashing earlier keys on near-unique columns.
+            // Reserve for all rows only after a distinct prefix, bounding the
+            // estimate even if the remaining rows all share an endpoint.
+            let sample = rows.len() / 8;
             for (pos, row) in rows.iter().enumerate() {
+                if pos == sample && index.len() == sample {
+                    index.reserve(rows.len() - pos);
+                }
                 Self::record(&mut index, row, pos);
             }
             index
         });
-        let positions = index.get(key).map(Vec::as_slice).unwrap_or_default();
+        let positions = index.get(key).map(Positions::as_slice).unwrap_or_default();
         positions.iter().map(|&i| rows[i].as_ref())
     }
 }
@@ -10522,6 +10578,65 @@ mod tests {
         let rows = index.into_rows();
         assert!(rows.iter().eq(owned.iter()));
         assert!(rows.iter().map(predicate_ptr).eq(pointers));
+    }
+
+    #[test]
+    fn posting_keys_borrow_the_first_match_as_fanout_grows() {
+        fn check<const C: usize>(index: &Postings<C>, rows: &[SharedFact], term: &Term) {
+            let expected: Vec<_> = rows.iter().filter(|r| r[C] == *term).collect();
+            let mut matches = index.matching(rows, term);
+            for (i, row) in expected.iter().enumerate() {
+                assert_eq!(matches.len(), expected.len() - i);
+                assert!(std::ptr::eq(matches.next().unwrap(), row.as_ref()));
+            }
+            assert_eq!(matches.next(), None);
+            let entry = index.positions.get().unwrap().get_key_value(term);
+            if let Some(first) = expected.first() {
+                let (key, positions) = entry.unwrap();
+                let borrowed: &Term = std::borrow::Borrow::borrow(key);
+                assert!(std::ptr::eq(borrowed, &first[C]));
+                assert_eq!(matches!(positions, Positions::One(_)), expected.len() == 1);
+            } else {
+                assert!(entry.is_none());
+            }
+        }
+
+        let p = Term::Iri("urn:p".into());
+        let a = Term::Iri("a".into());
+        let b = Term::Blank("a".into());
+        let triple = [a.clone(), p.clone(), b.clone()];
+        let terms = [
+            a.clone(),
+            b.clone(),
+            Term::Lit("a".into(), "urn:dt".into(), None),
+            Term::Lit("a".into(), "urn:dt".into(), Some("fr".into())),
+            Term::Var("a".into()),
+            Term::List(vec![a, b]),
+            Term::Triple(Box::new(triple.clone())),
+            Term::Formula(vec![triple]),
+        ];
+        let mut facts = FactIndex::default();
+        for offset in 0..terms.len() {
+            for (i, term) in terms.iter().enumerate() {
+                let other = &terms[(i + offset) % terms.len()];
+                assert!(facts.insert(Rc::new([term.clone(), p.clone(), other.clone()])));
+            }
+            let pred = &facts.p[&p];
+            for key in terms.iter().chain([&p]) {
+                check(&pred.subjects, &pred.rows, key);
+                check(&pred.objects, &pred.rows, key);
+            }
+        }
+
+        // Delay the first probe until many rows share a single endpoint.
+        // This direction should decline the per-row capacity reservation.
+        let key = Term::Iri("urn:shared".into());
+        let facts = FactIndex::from_iter(
+            (0..128).map(|i| [Term::Iri(format!("urn:{i}")), p.clone(), key.clone()]),
+        );
+        let pred = &facts.p[&p];
+        check(&pred.objects, &pred.rows, &key);
+        assert!(pred.objects.positions.get().unwrap().capacity() < pred.rows.len());
     }
 
     #[test]
