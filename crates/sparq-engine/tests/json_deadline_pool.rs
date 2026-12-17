@@ -1,4 +1,4 @@
-//! An expired or cancelled SELECT must not queue behind unrelated Rayon work.
+//! SELECT JSON streaming must make progress when the Rayon pool is busy.
 #![cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 
 use sparq_core::Graph;
@@ -66,13 +66,46 @@ fn expired_json_does_not_wait_for_busy_rayon_pool() {
     );
 }
 
+fn multi_batch_query() -> String {
+    let values = (0..257).map(|i| format!(" {i}")).collect::<String>();
+    format!("SELECT ?x ?y WHERE {{ VALUES ?x {{ {values} }} VALUES ?y {{ {values} }} }}")
+}
+
+#[test]
+fn live_json_finishes_while_the_pool_is_busy_between_batches() {
+    single_worker_pool();
+    let graph = Graph::load_str("", "turtle").unwrap();
+    let query = multi_batch_query();
+    let expected = query_json(&graph, &query).unwrap();
+    let budget = QueryBudget {
+        deadline: Some(Instant::now() + Duration::from_secs(5)),
+        ..QueryBudget::unlimited()
+    };
+    let mut release = None;
+    let mut emitted = 0;
+    let mut body = String::new();
+    let result = query_json_stream_with_budget(&graph, &query, &budget, |chunk| {
+        body.push_str(&chunk);
+        emitted += 1;
+        if emitted == 2 {
+            release = Some(occupy_worker());
+        }
+        ControlFlow::Continue(())
+    });
+    release
+        .unwrap()
+        .send(())
+        .expect("stream waited for the pool to resume");
+    result.unwrap();
+    assert!(emitted > 2);
+    assert!(body == expected, "stream changed the JSON bytes or row order");
+}
+
 #[test]
 fn cancelled_json_does_not_queue_another_batch() {
     single_worker_pool();
     let graph = Graph::load_str("", "turtle").unwrap();
-    let values = (0..257).map(|i| format!(" {i}")).collect::<String>();
-    let query =
-        format!("SELECT ?x ?y WHERE {{ VALUES ?x {{ {values} }} VALUES ?y {{ {values} }} }}");
+    let query = multi_batch_query();
     let cancel = Arc::new(AtomicBool::new(false));
     let budget = QueryBudget::cancelled_by(cancel.clone());
     let mut release = None;
