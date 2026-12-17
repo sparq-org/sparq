@@ -200,6 +200,27 @@ fn rewrite_pattern(p: &GraphPattern) -> Option<GraphPattern> {
     }
 }
 
+/// Protocol callers can supply parsed algebra directly, bypassing the
+/// parse-time rewrite. Reuse the same IRI rule for a bare projected BGP.
+/// A hidden constant column need not be built just to project it away.
+pub(crate) fn projected_iri_filter(p: &GraphPattern, variables: &[Variable]) -> Option<GraphPattern> {
+    let GraphPattern::Filter { expr, inner } = p else { return None };
+    let GraphPattern::Bgp { patterns } = inner.as_ref() else { return None };
+    let (var, _) = as_iri_equality(expr)?;
+    if patterns.len() > 2 || patterns.iter().any(|p| {
+        matches!(p.subject, TermPattern::Triple(_)) || matches!(p.object, TermPattern::Triple(_))
+    }) {
+        return None;
+    }
+    let rewritten = rewrite_filter(expr, Cow::Borrowed(inner.as_ref()))?;
+    if !variables.contains(var) {
+        if let GraphPattern::Extend { inner, .. } = rewritten {
+            return Some(*inner);
+        }
+    }
+    Some(rewritten)
+}
+
 /// Reports a local or descendant rewrite, checking anti-join eligibility first.
 /// An owned child has already been rebuilt and must be moved through either
 /// pass (or retained under the original FILTER when both passes decline).

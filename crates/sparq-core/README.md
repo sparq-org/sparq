@@ -99,8 +99,8 @@ Ownership checks are advisory; concurrently creating nested stores or racing fil
   carrying its own **native-only** A/B harness against the incumbent codec (it times with
   `std::time::Instant`, so the `wasm32` half of the comparison is unresolved). Pure `std`, no new
   dependency.
-- **Named graphs & RDF 1.2** — full quad storage and
-  [triple terms](https://www.w3.org/TR/rdf12-concepts/).
+- **Named graphs & RDF 1.2** — full quad storage and [triple terms](https://www.w3.org/TR/rdf12-concepts/).
+- **String block bounds** — Native `Graph::plain_string_object_blocks` borrows PSO blocks with lexical object bounds built on demand. Pending updates disable these in-memory bounds.
 - **Thread-safe sharing** — `Graph` is `Send + Sync`, so one store serves many server threads;
   the opt-in `shared` feature adds an ergonomic `SharedGraph` handle for axum/actix state.
 

@@ -473,6 +473,8 @@ pub(super) fn subst_expr(e: &Expression, sub: &FxHashMap<Variable, oxrdf::NamedN
 
 pub(super) enum SipJoin<'a> {
     Inner,
+    #[cfg(feature = "value-join")]
+    FilteredRoot { ask: bool },
     CappedOptional {
         expression: Option<&'a Expression>,
         cap: usize,
@@ -605,6 +607,8 @@ pub(super) fn try_sip_join(
             return Ok(None);
         };
         let remaining = match join {
+            #[cfg(feature = "value-join")]
+            SipJoin::FilteredRoot { .. } => usize::MAX,
             SipJoin::Inner => usize::MAX,
             SipJoin::CappedOptional { cap, .. } => {
                 cap - result.as_ref().map_or(0, |b| b.rows.len())
@@ -614,6 +618,18 @@ pub(super) fn try_sip_join(
         // solution matches every member. Otherwise, a late match could
         // invalidate an apparent unmatched row.
         let capped = match (&join, &subst) {
+            #[cfg(feature = "value-join")]
+            (SipJoin::FilteredRoot { ask }, _) => {
+                // A partial right side is sound only when every solution
+                // matches the left group. Keep ordinary SIP on a decline.
+                if *ask && in_scope_vars(&subst).iter().any(|v| left.col(v).is_some()) {
+                    return Ok(None);
+                }
+                let Some(b) = filter_probe::try_union(graph, local, &subst, *ask)? else {
+                    return Ok(None);
+                };
+                Some(b)
+            }
             (
                 SipJoin::CappedOptional {
                     expression: None, ..
@@ -643,6 +659,13 @@ pub(super) fn try_sip_join(
         // outside this partition could match a member. The original left
         // rows supply the substituted columns to the OPTIONAL condition.
         let joined = match join {
+            #[cfg(feature = "value-join")]
+            SipJoin::FilteredRoot { ask: true } => {
+                sip::record(total_child_rows, index + 1);
+                return Ok(Some(join_bindings(a_c, b_prime)));
+            }
+            #[cfg(feature = "value-join")]
+            SipJoin::FilteredRoot { ask: false } => join_bindings(a_c, b_prime),
             SipJoin::Inner => join_bindings(a_c, b_prime),
             SipJoin::CappedOptional { expression, .. } => {
                 left_outer_join_capped(graph, local, a_c, b_prime, expression, remaining)?

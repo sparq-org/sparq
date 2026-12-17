@@ -170,6 +170,13 @@ checked-range behavior. Budgeted expression work stays on the calling thread so
 rayon cannot lose this state; nested calls restore their parent's budget. This
 is not a dataset validator: a proof profile must also validate input/query terms.
 
+Native `SELECT ?s ?v WHERE { ?s <urn:p> ?v } ORDER BY ?v LIMIT 5` and its
+descending and OFFSET variants can use lexical block bounds when all objects
+are plain strings and the requested prefix can skip at least half the range.
+The first eligible scan builds the bounds. Later slices
+reuse them and preserve input order on ties. Mixed objects and pending updates
+use the general evaluator. Row or byte limits retain intermediate accounting.
+
 Temporal comparisons, ORDER BY and MIN/MAX use exact integer-second/borrowed-fraction
 keys rather than the approximate epoch cache. Graph keys lazily memoize validated
 seconds/flags and borrow fraction slices; ORDER BY retains these keys without
@@ -1373,8 +1380,10 @@ SPARQL Update `USING` identity behavior.
   `tests/rewrite_pass.rs` plus the W3C conformance ratchet, which CI runs with the feature ON — the
   `sparq-conformance` harness lights it, and the nightly sparq-vs-oxigraph differential fuzzer covers
   the `FILTER(?v = <iri>)` trigger shape ON too since sq-7d3dj.30.13), and a shape that does
-  not exactly meet a rewrite's conditions is left **verbatim** (conservative). Note `From<Query>` does
-  NOT rewrite (it takes an already-built algebra as-is). Prepared execution under
+  not exactly meet a rewrite's conditions is left **verbatim** (conservative). `From<Query>` and
+  `from_query_with_versions` retain the supplied algebra. At execution, a plain projection over
+  an IRI equality on a basic graph pattern of up to two triples can still use the indexed rewrite.
+  The executor restores the constant column only if projected. Prepared execution under
   `strict_numeric_capacity` or `temporal_year_range` uses the retained original algebra: a
   bag-equivalent rewrite can otherwise hide a capacity failure by eliminating checked operands.
   Prepared parameter binding retains both plans; `with_query` evaluates its replacement algebra
@@ -1411,9 +1420,14 @@ SPARQL Update `USING` identity behavior.
   Both optimizations require mandatory equality conjuncts, filters without function calls or
   EXISTS, no triple-term patterns, no row or byte budget, no strict numeric capacity or
   temporal year range, and no proof trace. A deadline or cancellation flag alone keeps the
-  join, and the join polls it. ASK and LIMIT over such a group use the join instead of the
-  capped seed-block path. Literal seeding also
-  declines correlated evaluation and constants without a safe key, including floats and dates.
+  join, and the join polls it. Literal seeding declines correlated evaluation and constants
+  without a safe key, including floats and dates. ASK can first probe equal dictionary IDs
+  for a witness. Each candidate must satisfy the actual FILTER. A miss falls back to the
+  value join because distinct RDF terms can denote equal values. LIMIT retains the value join.
+  An unordered SELECT or ASK over a selective basic graph pattern or a join with filtered
+  UNION arms can also test variable inequalities as soon as both operands are bound.
+  These probes decline during tracing and discard any incomplete SELECT before retrying
+  the general plan.
   The `value-join` test suite compares result bags with these optimizations disabled.
 - **Materialised-view / query-result cache** is the non-default `result-cache` cargo feature (bead
   `sq-a9cn`): `ResultCache::new(capacity)` is a bounded, version-aware LRU that stores a SELECT/ASK
