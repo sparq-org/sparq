@@ -13,6 +13,7 @@ import {
   parseNTriples,
   quadsToNQuads,
   rdfRowsParser,
+  type SparqlJsonTerm,
   termToNT,
 } from './sparql.js';
 import { SparqSource, type SparqSourceOptions } from './source.js';
@@ -140,6 +141,10 @@ function position(term: MatchTerm, variable: string): { sparql: string; fixed: R
   // fresh variable), so scan with a variable and post-filter on the label.
   if (term.termType === 'BlankNode') return { sparql: `?${variable}`, fixed: undefined };
   return { sparql: termToNT(term), fixed: term };
+}
+
+function asBinding(row: Bindings | Record<string, SparqlJsonTerm>): Bindings {
+  return row instanceof Bindings ? row : bindingsFromRow(row);
 }
 
 export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultSupport> {
@@ -301,7 +306,7 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
   query(sparql: string): Bindings[] | boolean {
     const form = detectQueryForm(sparql)?.form;
     if (form === 'ASK') return this.queryBoolean(sparql);
-    return [...this.queryBindingsStream(sparql)];
+    return this.#collect(sparql, b => b);
   }
 
   /**
@@ -349,7 +354,7 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
    * RDF/JS event-stream pipeline; use this for synchronous Oxigraph migration.
    */
   querySolutions(sparql: string): Map<string, RDF.Term>[] {
-    return [...this.queryBindingsStream(sparql)].map((b) => b.toMap());
+    return this.#collect(sparql, b => b.toMap());
   }
 
   /**
@@ -372,6 +377,26 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
    * wasm-side cursor.
    */
   *queryBindingsStream(sparql: string): Generator<Bindings, void, undefined> {
+    for (const rows of this.#bindingBatches(sparql)) {
+      for (const row of rows) yield asBinding(row);
+    }
+  }
+
+  // Collect directly from the decoded batches. A Map result needs only the
+  // current batch of bindings in memory while its final array grows.
+  #collect<T>(sparql: string, project: (binding: Bindings) => T): T[] {
+    // A caller may have wrapped the row stream to filter or transform it.
+    if (this.queryBindingsStream !== defaultBindingsStream) {
+      return [...this.queryBindingsStream(sparql)].map(project);
+    }
+    const result: T[] = [];
+    for (const rows of this.#bindingBatches(sparql)) {
+      for (let i = 0; i < rows.length; i++) result.push(project(asBinding(rows[i]!)));
+    }
+    return result;
+  }
+
+  *#bindingBatches(sparql: string) {
     const cursor = this.#inner.queryChunks(sparql);
     try {
       const parser = rdfRowsParser(bindingsFromTerms);
@@ -382,9 +407,7 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
         if (typeof rows === 'boolean') {
           throw new Error('queryBindingsStream() requires a SELECT query (got an ASK boolean result)');
         }
-        for (const row of rows) {
-          yield row instanceof Bindings ? row : bindingsFromRow(row);
-        }
+        yield rows;
       }
     } finally {
       cursor.free();
@@ -730,5 +753,7 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
     this.free();
   }
 }
+
+const defaultBindingsStream = SparqStore.prototype.queryBindingsStream;
 
 export { Bindings, DataFactory, SparqSource };

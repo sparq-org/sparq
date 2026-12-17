@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { SparqlJsonRowsParser, SparqStore } from '../dist/index.js';
+import { Bindings, SparqlJsonRowsParser, SparqStore } from '../dist/index.js';
+import { QueryChunks } from '../wasm/sparq_wasm.js';
 
 /** N-Triples with `n` subjects × 3 predicates — big enough for several 64 KiB chunks. */
 function bigNT(n) {
@@ -56,6 +57,52 @@ test('queryBindingsStream decodes repeatable cursor results in batches', async (
   }
   assert.equal(i, N);
   store.free();
+});
+
+test('eager SELECT collects batches and agrees with the row stream', async (t) => {
+  const store = await load();
+  t.after(() => store.free());
+  for (const query of [
+    'SELECT ?s ?i WHERE { ?s <http://ex/index> ?i } ORDER BY ?s',
+    'SELECT * WHERE { VALUES (?s ?o) { (<urn:a> 1) (<urn:b> "hi"@en) (UNDEF UNDEF) (<urn:a> 1) } }',
+    'SELECT * WHERE { ?s <urn:missing> ?o }',
+  ]) {
+    const expected = [...store.queryBindingsStream(query)];
+    const next = t.mock.method(Object.getPrototypeOf(store.queryBindingsStream(query)), 'next');
+    const rows = store.query(query);
+    const maps = store.querySolutions(query);
+    next.mock.restore();
+    assert.equal(next.mock.callCount(), 0, 'do not pull materialized rows through the per-row generator');
+    assert.equal(rows.length, expected.length);
+    assert.equal(maps.length, expected.length);
+    for (const [i, binding] of expected.entries()) {
+      assert.deepEqual(rows[i], binding);
+      assert.deepEqual(maps[i], binding.toMap());
+    }
+  }
+
+  const stream = store.queryBindingsStream.bind(store);
+  store.queryBindingsStream = function* (query) {
+    for (const b of stream(query)) if (b.has('x')) yield b;
+  };
+  const query = 'SELECT ?x WHERE { VALUES ?x { 1 UNDEF 1 2 } }';
+  for (const rows of [store.query(query), store.querySolutions(query)]) {
+    assert.deepEqual(rows.map(b => b.get('x')?.value), ['1', '1', '2']);
+  }
+});
+
+test('querySolutions converts the first batch before pulling another and frees on failure', async (t) => {
+  const store = await load();
+  t.after(() => store.free());
+  const query = 'SELECT ?s ?name WHERE { ?s <http://ex/name> ?name }';
+  assert.ok([...store.queryJsonChunks(query)].length > 1);
+  const next = t.mock.method(QueryChunks.prototype, 'next');
+  const free = t.mock.method(QueryChunks.prototype, 'free');
+  const error = new Error('conversion stopped');
+  t.mock.method(Bindings.prototype, 'toMap', () => { throw error; });
+  assert.throws(() => store.querySolutions(query), error);
+  assert.equal(next.mock.callCount(), 1);
+  assert.equal(free.mock.callCount(), 1);
 });
 
 test('queryBindings returns an RDF/JS ResultStream with the same bindings as the cursor', async () => {
