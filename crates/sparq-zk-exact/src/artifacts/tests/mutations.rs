@@ -1,26 +1,60 @@
-//! Bounded differential tests on the small production setup fixture.
+//! Bounded differential tests of the public setup encoding.
 use super::*;
 use ark_bn254::{Fq, Fq2};
 use ark_ff::{BigInteger, PrimeField};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
-// Keep the encoded dimensions intact here. The separate length tests
-// exercise differences between structural checks and stock deserialization.
-fn compare(body: &[u8]) -> bool {
+// Seed both points and edits. These are unrelated public subgroup points
+// with the small fixture's dimensions, suitable only for decoder tests.
+fn public_body() -> Artifact {
+    let mut rng = StdRng::seed_from_u64(471);
+    Artifact {
+        pk: ProvingKey {
+            vk: VerifyingKey {
+                alpha_g1: G1Affine::rand(&mut rng),
+                beta_g2: G2Affine::rand(&mut rng),
+                gamma_g2: G2Affine::rand(&mut rng),
+                delta_g2: G2Affine::rand(&mut rng),
+                gamma_abc_g1: (0..2).map(|_| G1Affine::rand(&mut rng)).collect(),
+            },
+            beta_g1: G1Affine::rand(&mut rng),
+            delta_g1: G1Affine::rand(&mut rng),
+            a_query: (0..4).map(|_| G1Affine::rand(&mut rng)).collect(),
+            b_g1_query: (0..4).map(|_| G1Affine::rand(&mut rng)).collect(),
+            b_g2_query: (0..4).map(|_| G2Affine::rand(&mut rng)).collect(),
+            h_query: (0..3).map(|_| G1Affine::rand(&mut rng)).collect(),
+            l_query: (0..2).map(|_| G1Affine::rand(&mut rng)).collect(),
+        },
+        powers: (0..5).map(|_| G1Affine::rand(&mut rng)).collect(),
+        tau: G2Affine::rand(&mut rng),
+        tau_n: G2Affine::rand(&mut rng),
+    }
+}
+
+fn edits(original: &[u8], changed: &[u8]) -> Vec<(usize, u8)> {
+    original
+        .iter()
+        .zip(changed)
+        .enumerate()
+        .filter_map(|(i, (a, b))| (a != b).then_some((i, a ^ b)))
+        .collect()
+}
+
+// For point edits the encoded dimensions are intact, so compare both ways.
+fn compare(original: &[u8], body: &[u8]) -> bool {
     let stock = Artifact::deserialize_compressed(body)
         .ok()
         .map(|a| encode(&a))
         .filter(|canonical| canonical == body);
     let actual = Artifact::decode(body).ok().map(|a| encode(&a));
-    assert_eq!(actual, stock);
+    assert_eq!(actual, stock, "offset/XOR {:?}", edits(original, body));
     actual.is_some()
 }
 
 #[test]
 fn point_bytes_match_checked_canonical_decoding() {
-    let (key, _) = fixture();
-    let body = encode(&key);
-    assert!(compare(&body));
+    let body = encode(&public_body());
+    assert!(compare(&body, &body));
     // Walk the serialized layout independently of the decoder. Include
     // every element of every vector and both standalone twist anchors.
     let mut spans = Vec::new();
@@ -67,7 +101,7 @@ fn point_bytes_match_checked_canonical_decoding() {
         let replace = |bytes: &[u8]| {
             let mut changed = body.clone();
             changed[span.clone()].copy_from_slice(bytes);
-            compare(&changed)
+            compare(&body, &changed)
         };
         let mut p = vec![0; span.len()];
         *p.last_mut().unwrap() = 0x40;
@@ -93,17 +127,50 @@ fn point_bytes_match_checked_canonical_decoding() {
         }
     }
     let mut rng = StdRng::seed_from_u64(789);
-    for _ in 0..128 {
-        let mut changed = body.clone();
-        let span = &spans[rng.gen_range(0..spans.len())];
-        changed[rng.gen_range(span.clone())] ^= rng.gen_range(1..=u8::MAX);
-        compare(&changed);
+    for span in &spans {
+        for round in 0..128 {
+            let mut changed = body.clone();
+            let i = rng.gen_range(span.clone());
+            changed[i] ^= rng.gen_range(1..=u8::MAX);
+            if round % 2 != 0 {
+                let j = span.start + (i - span.start + rng.gen_range(1..span.len())) % span.len();
+                changed[j] ^= rng.gen_range(1..=u8::MAX);
+            }
+            compare(&body, &changed);
+        }
     }
 }
 
 #[test]
+fn accepted_body_edits_including_length_prefixes_are_canonical() {
+    let body = encode(&public_body());
+    let mut accepted = 0;
+    for i in 0..body.len() {
+        for count in [1, 3] {
+            let mut changed = body.clone();
+            for j in 0..count {
+                changed[(i + j) % body.len()] ^= 1 << ((i + j) % 8);
+            }
+            // Stock accepts some inconsistent lengths. Only pass it bodies
+            // whose dimensions the bounded decoder has already accepted.
+            if let Ok(decoded) = Artifact::decode(&changed) {
+                let stock = Artifact::deserialize_compressed(&changed[..]);
+                assert!(
+                    encode(&decoded) == changed
+                        && stock.is_ok_and(|s| s.pk == decoded.pk && encode(&s) == changed),
+                    "offset/XOR {:?}",
+                    edits(&body, &changed)
+                );
+                accepted += 1;
+            }
+        }
+    }
+    assert!(accepted > 0);
+}
+
+#[test]
 fn single_bit_header_changes_require_a_canonical_shape() {
-    let setup = Setup(fixture().0, Shape::BASE);
+    let setup = Setup(public_body(), Shape::BASE);
     let bytes = setup.encode();
     for i in 0..7 {
         for bit in 0..8 {
@@ -117,6 +184,48 @@ fn single_bit_header_changes_require_a_canonical_shape() {
             };
             let decoded = Setup::decode(&edited).ok().map(|s| s.encode());
             assert_eq!(decoded, valid.then_some(edited));
+        }
+    }
+}
+
+#[test]
+fn program_header_edits_require_a_canonical_compilable_ask() {
+    use crate::plan::Program;
+    let query = "ASK { ?s <urn:payments:amount> ?v }";
+    let compile =
+        |q: &str, slots, schema| Program::compile(q, slots, 1, schema, &mut Default::default());
+    let shape = Shape {
+        program: Some(Arc::new(compile(query, 1, Shape::BASE.schema).unwrap())),
+        ..Shape::BASE
+    };
+    let setup = Setup(public_body(), shape);
+    let bytes = setup.encode();
+    let end = 7 + query.len();
+    assert_eq!(&bytes[7..end], query.as_bytes());
+    assert_eq!(Setup::decode(&bytes).unwrap().encode(), bytes);
+    // A legal change to query spelling preserves the key, but produces a
+    // different artifact. The complete program belongs to the encoding.
+    let mut alias = bytes.clone();
+    alias[7] ^= 0x20;
+    let decoded = Setup::decode(&alias).unwrap();
+    assert_eq!(decoded.encode(), alias);
+    assert_eq!(vk_digest(&decoded.0.pk.vk), vk_digest(&setup.0.pk.vk));
+    assert_ne!(artifact_digest(&alias), artifact_digest(&bytes));
+    assert_eq!(encode(&decoded.0), encode(&setup.0));
+    for i in 0..end {
+        for bit in 0..8 {
+            let mut edited = bytes.clone();
+            edited[i] ^= 1 << bit;
+            let valid = match i {
+                0 => compile(query, edited[0], Shape::BASE.schema).is_ok(),
+                1 => edited[1] == 1,
+                2 => matches!(edited[2], 1 | 2 | 4 | 16 | 32 | 64),
+                3..=6 => false, // The body offset and canonical ASK limit are fixed.
+                _ => std::str::from_utf8(&edited[7..end])
+                    .is_ok_and(|q| compile(q, 1, Shape::BASE.schema).is_ok()),
+            };
+            let decoded = Setup::decode(&edited).ok().map(|s| s.encode());
+            assert_eq!(decoded, valid.then_some(edited), "byte {i}, bit {bit}");
         }
     }
 }

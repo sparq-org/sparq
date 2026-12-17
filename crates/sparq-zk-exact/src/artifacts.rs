@@ -1,10 +1,11 @@
 //! Verifier setup, independent holder compilation and CRS validation.
 mod decode;
 mod fixed;
+mod sum;
 
 use crate::{admission::Shape, relation::Relation, Digest, Error, Request};
 use ark_bn254::{Bn254, Fr, G1Affine, G1Projective as G1, G2Affine, G2Projective as G2};
-use ark_ec::{pairing::Pairing, AffineRepr, PrimeGroup, VariableBaseMSM};
+use ark_ec::{pairing::Pairing, AffineRepr, PrimeGroup};
 use ark_ff::{Field, UniformRand, Zero};
 use ark_groth16::{
     prepare_verifying_key,
@@ -596,7 +597,7 @@ impl Artifact {
             }
         }
         let r = random(t.variables);
-        let b2 = |r: &[Fr]| G2::msm(&p.b_g2_query, r).map_err(|_| Error::Plan);
+        let b2 = |r: &[Fr]| sum::checked::<G2>(&p.b_g2_query, r);
         if Bn254::pairing(msm(&p.b_g1_query, &r)?, q) != Bn254::pairing(g, b2(&r)?) {
             return Err(Error::Key);
         }
@@ -625,7 +626,7 @@ impl Artifact {
 }
 
 fn msm(points: &[G1Affine], r: &[Fr]) -> crate::Result<G1> {
-    G1::msm(points, r).map_err(|_| Error::Plan)
+    sum::checked::<G1>(points, r)
 }
 
 #[cfg(test)]

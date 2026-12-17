@@ -284,16 +284,23 @@ mod tests {
             assert!(!p.is_zero() && p.mul_bigint(order).is_zero());
             outsiders.push(p);
         }
+        // Populate every lane. Infinity is filtered before batch inversion.
+        let mut next = g.into_group();
+        let mut points = Vec::with_capacity(2 * BLOCK + 1);
+        for _ in 0..=2 * BLOCK {
+            points.push(next.into_affine());
+            next += g;
+        }
+        assert_eq!(g2(&encoded(&points)).unwrap(), points);
         for p in outsiders {
             assert!(p.is_on_curve() && !p.mul_bigint(Fr::MODULUS).is_zero());
             let bytes = encode(&p);
             assert!(G2Affine::deserialize_compressed(&bytes[..]).is_err());
             assert!(g2(&bytes).is_err());
-            let mut points = vec![G2Affine::zero(); 2 * BLOCK + 1];
-            for i in [0, BLOCK - 1, BLOCK, 2 * BLOCK] {
-                points[i] = p;
-                assert!(g2(&encoded(&points)).is_err());
-                points[i] = g;
+            for i in [0, BLOCK / 2, BLOCK - 1, BLOCK, 2 * BLOCK - 1, 2 * BLOCK] {
+                let original = std::mem::replace(&mut points[i], p);
+                assert!(g2(&encoded(&points)).is_err(), "position {i}");
+                points[i] = original;
             }
         }
     }
