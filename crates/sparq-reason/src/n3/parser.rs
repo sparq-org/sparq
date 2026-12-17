@@ -24,6 +24,8 @@
 //! prefixes must be declared, and PN_LOCAL/LANGTAG/escape rules are enforced
 //! (the TurtleTests suite passes 297/297 in this mode).
 
+use std::borrow::Cow;
+
 use super::model::{Rule, Term};
 use super::serialize::{
     formula_universal, CONCLUSION_UNIVERSAL, FORMULA_UNIVERSAL, PREMISE_BLANK_VAR, PREMISE_UNIVERSAL, UNIVERSAL_VAR,
@@ -1197,44 +1199,62 @@ impl<'a> Parser<'a> {
         }
     }
 
+    // IRIREFs and prefixed names only stop at ASCII delimiters or escapes.
+    // Validate each contiguous span once, including any multibyte characters.
+    fn token_span(&self, start: usize) -> Result<&'a str, String> {
+        std::str::from_utf8(&self.s[start..self.i]).map_err(|e| e.to_string())
+    }
+
+    /// Each escape contributes a character to the scratch string. With none
+    /// the entire token is still a slice of the input, even for an empty IRI.
+    fn finish_token(&self, start: usize, mut decoded: String) -> Result<Cow<'a, str>, String> {
+        let tail = self.token_span(start)?;
+        if decoded.is_empty() {
+            Ok(Cow::Borrowed(tail))
+        } else {
+            decoded.push_str(tail);
+            Ok(Cow::Owned(decoded))
+        }
+    }
+
     fn read_iriref(&mut self) -> Result<String, String> {
+        let iri = self.iriref_token()?;
+        self.resolved(&iri)
+    }
+
+    fn iriref_token(&mut self) -> Result<Cow<'a, str>, String> {
         if !self.eat(b'<') {
             return Err(format!("expected IRI at byte {}", self.i));
         }
+        let mut start = self.i;
         let mut iri = String::new();
         loop {
             let Some(c) = self.peek() else { return Err("unterminated IRI".into()) };
             match c {
                 b'>' => {
+                    let value = self.finish_token(start, iri)?;
                     self.i += 1;
-                    break;
+                    return Ok(value);
                 }
                 b'\\' => {
                     // only \uXXXX / \UXXXXXXXX are legal inside an IRIREF —
                     // and the DECODED character is held to the same charset.
+                    iri.push_str(self.token_span(start)?);
                     self.i += 1;
                     let ch = self.read_unicode_escape()?;
                     if (ch as u32) <= 0x20 || matches!(ch, '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`') {
                         return Err(format!("escaped character {ch:?} is not allowed in an IRI"));
                     }
                     iri.push(ch);
+                    start = self.i;
                 }
                 // IRIREF excludes control chars, space and <>"{}|^`
                 0x00..=0x20 | b'<' | b'"' | b'{' | b'}' | b'|' | b'^' | b'`' => {
                     return Err(format!("illegal character 0x{c:02x} in IRI"));
                 }
-                _ => {
-                    let len = utf8_len(c);
-                    iri.push_str(
-                        std::str::from_utf8(&self.s[self.i..self.i + len])
-                            .map_err(|e| e.to_string())?,
-                    );
-                    self.i += len;
-                }
+                _ => self.i += 1,
             }
         }
-        // `iri` is a scratch copy of the token; what is kept is its resolved form
-        self.resolved(&iri)
     }
 
     /// `\uXXXX` or `\UXXXXXXXX` with the backslash already consumed.
@@ -1272,11 +1292,9 @@ impl<'a> Parser<'a> {
         self.new_string(&[pfx])
     }
 
-    /// A prefixed name (or, under `@keywords`, a bare word), expanded: the IRI it names,
-    /// charged before the expansion is allocated. The token itself is read into a scratch
-    /// buffer no larger than it.
-    fn read_prefixed_name(&mut self) -> Result<String, String> {
+    fn pname_token(&mut self) -> Result<Cow<'a, str>, String> {
         let start = self.i;
+        let mut span = start;
         let mut tok = String::new();
         while self.i < self.s.len() {
             let c = self.s[self.i];
@@ -1287,6 +1305,7 @@ impl<'a> Parser<'a> {
             }
             if c == b'\\' {
                 // PN_LOCAL_ESC: the escaped punctuation char, literally.
+                tok.push_str(self.token_span(span)?);
                 self.i += 1;
                 let Some(e) = self.peek() else { return Err("truncated pname escape".into()) };
                 if !br"_~.-!$&'()*+,;=/?#@%".contains(&e) {
@@ -1294,8 +1313,11 @@ impl<'a> Parser<'a> {
                 }
                 tok.push(e as char);
                 self.i += 1;
+                span = self.i;
                 continue;
             }
+            // A colon cannot be escaped in PN_LOCAL_ESC.
+            let after_colon = self.strict && self.i > start && self.s[self.i - 1] == b':';
             if c == b'.' {
                 // a dot is part of the name only when followed by another
                 // name character (`:a.b` yes; `:a. ` no — statement dot).
@@ -1307,10 +1329,9 @@ impl<'a> Parser<'a> {
                 if !cont {
                     break;
                 }
-                if self.strict && tok.ends_with(':') {
+                if after_colon {
                     return Err("local name cannot start with '.'".into());
                 }
-                tok.push('.');
                 self.i += 1;
                 continue;
             }
@@ -1324,7 +1345,7 @@ impl<'a> Parser<'a> {
                     if !ok {
                         return Err("bad %-sequence in prefixed name".into());
                     }
-                } else if c == b'-' && tok.ends_with(':') {
+                } else if c == b'-' && after_colon {
                     return Err("local name cannot start with '-'".into());
                 } else if c.is_ascii()
                     && !c.is_ascii_alphanumeric()
@@ -1333,47 +1354,48 @@ impl<'a> Parser<'a> {
                     return Err(format!("character '{}' must be escaped in a local name", c as char));
                 }
             }
-            let len = utf8_len(c);
-            tok.push_str(std::str::from_utf8(&self.s[self.i..self.i + len]).map_err(|e| e.to_string())?);
-            self.i += len;
+            self.i += 1;
         }
-        let tok = tok.as_str();
-        let Some((pfx, local)) = tok.split_once(':') else {
-            // a BARE word: legal only under `@keywords` (cwm) — it reads as
-            // `:word` in the default prefix unless declared a keyword.
-            if self.keywords.as_ref().is_some_and(|kws| !tok.is_empty() && !kws.contains(tok)) {
-                return self.expand("", tok);
+        self.finish_token(span, tok)
+    }
+
+    /// Expand a prefixed name or a bare word under `@keywords`. Only the
+    /// expanded IRI is kept, and is charged before allocation.
+    fn read_prefixed_name(&mut self) -> Result<String, String> {
+        let start = self.i;
+        let token = self.pname_token()?;
+        let tok = token.as_ref();
+        let (pfx, local) = match tok.split_once(':') {
+            Some(parts) => parts,
+            None if self.keywords.as_ref().is_some_and(|kws| !tok.is_empty() && !kws.contains(tok)) => {
+                ("", tok)
             }
-            return Err(format!("bad token '{tok}' at {start}"));
+            None => return Err(format!("bad token '{tok}' at {start}")),
         };
-        if !self.prefixes.contains_key(pfx) {
+        let Some(mut ns) = self.prefixes.get(pfx) else {
             if self.strict {
                 return Err(format!("unknown prefix '{pfx}:'"));
             }
-            // cwm's reference outputs use the well-known SWAP/RDF prefixes
-            // without declaring them — resolve those like cwm does.
+            // cwm resolves the well-known SWAP/RDF prefixes without declaration.
             if let Some(ns) = well_known_prefix(pfx) {
                 return self.new_string(&[ns, local]);
             }
             if !pfx.is_empty() {
                 return Err(format!("unknown prefix '{pfx}:'"));
             }
-        }
-        self.expand(pfx, local)
-    }
-
-    /// `local` in the namespace of the prefix `pfx`, charged before it is allocated. An
-    /// undeclared default prefix reads as `@prefix : <#>.` (cwm/EYE: document-local names).
-    fn expand(&mut self, pfx: &str, local: &str) -> Result<String, String> {
-        let Some(n) = self.prefixes.get(pfx).map(String::len) else {
+            // An undeclared default prefix reads as @prefix : <#>.
             let ns = self.resolved("#")?;
             let out = self.new_string(&[&ns, local]);
             self.release(ns.len());
             return out;
         };
-        self.charge(n.saturating_add(local.len()))?;
-        let ns = &self.prefixes[pfx];
-        let mut out = String::with_capacity(n + local.len());
+        let len = ns.len().saturating_add(local.len());
+        // Only a charged parse needs to reborrow the namespace after mutating the parser.
+        if self.left.is_some() {
+            self.charge(len)?;
+            ns = &self.prefixes[pfx];
+        }
+        let mut out = String::with_capacity(len);
         out.push_str(ns);
         out.push_str(local);
         Ok(out)
@@ -2022,6 +2044,61 @@ pub(super) mod parse_surface_tests {
 
     fn iri(s: &str) -> Term {
         Term::Iri(s.into())
+    }
+
+    #[test]
+    fn unescaped_iri_tokens_borrow_the_source_and_match_decoded_tokens() {
+        // The delimiter after each spelling belongs to the enclosing production.
+        for (plain, escaped, expected) in [
+            ("<é/Ѡ🙂>", r"<\u00E9/Ѡ\U0001F642>", "é/Ѡ🙂"),
+            ("<aβb>", r"<\u0061β\u0062>", "aβb"),
+            ("é:Ѡ.x-y", r"é:Ѡ\.x\-y", "é:Ѡ.x-y"),
+            ("e:_%23", r"e:\_%23", "e:_%23"),
+        ] {
+            for strict in [false, true] {
+                for (spelling, borrowed) in [(plain, true), (escaped, false)] {
+                    let text = format!("{spelling};");
+                    let mut p = Parser::new(&text);
+                    p.strict = strict;
+                    let token = if spelling.starts_with('<') {
+                        p.iriref_token()
+                    } else {
+                        p.pname_token()
+                    }
+                    .unwrap();
+                    assert_eq!(token, expected);
+                    assert_eq!(matches!(token, Cow::Borrowed(_)), borrowed, "{text}");
+                    assert_eq!(p.peek(), Some(b';'));
+                }
+            }
+        }
+        assert!(matches!(
+            Parser::new("<>").iriref_token(),
+            Ok(Cow::Borrowed(""))
+        ));
+    }
+
+    #[test]
+    fn prefix_expansion_charges_decoded_terms_and_keeps_escaped_delimiters() {
+        let prefix = "@prefix e: <urn:> . ";
+        let expected = [[iri("urn:é"), iri("urn:p"), iri("urn:a#Ѡ;b")]];
+        let fits = std::mem::size_of::<(String, String)>()
+            + "e".len()
+            + "urn:".len()
+            + expected[0]
+                .iter()
+                .map(super::super::bounded::term_bytes)
+                .sum::<usize>();
+        for body in [r"e:é e:p e:a\#Ѡ\;b .", r"<urn:\u00e9> e:p <urn:a#Ѡ;b> ."] {
+            let src = format!("{prefix}{body}");
+            assert_eq!(parse_turtle_with_base(&src, "").unwrap().facts, expected);
+            let charged = |n| parse_charged_checked(&src, "", std::iter::empty(), Some(n));
+            let Ok(doc) = charged(fits) else {
+                panic!("{src} should fit")
+            };
+            assert_eq!(doc.facts, expected);
+            assert!(matches!(charged(fits - 1), Err(ParseFailure::Resource(_))));
+        }
     }
 
     #[test]
