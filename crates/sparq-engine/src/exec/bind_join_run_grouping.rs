@@ -1,6 +1,7 @@
 use super::*;
 use oxrdf::NamedNode;
 use sparq_core::store::{Perm, BUILT};
+use std::sync::{atomic::AtomicBool, Arc};
 
 // Thread-local observation keeps parallel tests independent and compiles out of
 // production. Small reachability fixtures execute on the calling thread.
@@ -8,6 +9,31 @@ std::thread_local! {
     static OBSERVED: std::cell::RefCell<(usize, Vec<Perm>)> = const {
         std::cell::RefCell::new((0, Vec::new()))
     };
+    static CANCEL_AT: std::cell::RefCell<Option<(std::ops::Range<usize>, Arc<AtomicBool>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+// Flip a real cancellation flag only if a poll occurs in the specified
+// output range. This distinguishes mid-run polls from a final budget gate.
+pub(super) fn observe_poll(rows: usize) {
+    CANCEL_AT.with_borrow(|trigger| {
+        if let Some((range, flag)) = trigger {
+            if range.contains(&rows) {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    });
+}
+
+pub(super) fn cancel_at<T>(
+    range: std::ops::Range<usize>,
+    run: impl FnOnce(&crate::QueryBudget) -> T,
+) -> T {
+    let flag = Arc::default();
+    CANCEL_AT.replace(Some((range, Arc::clone(&flag))));
+    let result = run(&crate::QueryBudget::cancelled_by(flag));
+    CANCEL_AT.take();
+    result
 }
 
 pub(super) fn observe_sort() {
@@ -61,6 +87,28 @@ fn expected(g: &Graph, subjects: &[Id]) -> Vec<(Id, Id)> {
         subjects.iter().flat_map(|&s| ages.iter().filter(move |(a, _)| *a == s).copied()).collect();
     out.sort_unstable();
     out
+}
+
+#[test]
+fn bind_cancels_within_a_single_key_in_either_dimension() {
+    for (drivers, matches) in [(1, 5000), (5000, 1), (80, 80)] {
+        let mut ttl = String::from("@prefix ex: <http://ex/> .\n");
+        for i in 0..matches {
+            ttl.push_str(&format!("ex:k ex:p {i} .\n"));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let k = Variable::new("k").unwrap();
+        let vals = [Some(k.clone()), None, Some(Variable::new("v").unwrap())];
+        let pat = [None, Some(id(&g, "http://ex/p")), None];
+        let row = Row::from_slice(&[id(&g, "http://ex/k")]);
+        let join = || {
+            let seed = Bindings::unsorted(vec![k.clone()], vec![row.clone(); drivers]);
+            bind_join(&g, seed, &pat, &vals, 0, 0, None)
+        };
+        let err = cancel_at(1..1025, |b| budget::with_budget(b, join)).err();
+        assert_eq!(err.as_deref(), Some("query budget exceeded (cancelled)"));
+        assert_eq!(join().unwrap().rows.len(), drivers * matches);
+    }
 }
 
 #[test]
@@ -776,6 +824,81 @@ pub(super) fn observe_dp_join(indexed: bool) {
 
 #[cfg(feature = "dp-planner")]
 #[test]
+fn dp_checks_the_completed_driver_before_starting_probes() {
+    let g = query_graph();
+    let q = "PREFIX ex: <http://ex/> SELECT ?k WHERE { ?k ex:seed 31 . ?k ex:payload ?x, ?y }";
+    take_observed();
+    let err = cancel_at(1..2, |b| crate::query_with_budget(&g, q, b)).unwrap_err();
+    assert_eq!(err, "query budget exceeded (cancelled)");
+    assert_eq!(take_observed().1, 0);
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_skewed_star_checks_other_arms_before_expansion() {
+    let mut ttl = String::from("@prefix ex: <http://ex/> .\n");
+    for i in 0..1600 {
+        ttl.push_str(&format!("ex:hot ex:p ex:x{i} ; ex:q ex:y{i} .\n"));
+    }
+    for i in 0..3200 {
+        ttl.push_str(&format!("ex:s{i} ex:q ex:v ; ex:r 1, 2 .\n"));
+    }
+    ttl.push_str("ex:s0 ex:p ex:x .");
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let q = "PREFIX ex: <http://ex/> SELECT * WHERE { ?s ex:p ?x ; ex:q ?y ; ex:r ?z }";
+    // An absent key's product would exceed even the largest input.
+    let expected = query_bag(
+        crate::query(
+            &g,
+            "PREFIX ex: <http://ex/> SELECT ?s ?x ?y ?z WHERE {
+            VALUES (?s ?x ?y ?z) { (ex:s0 ex:x ex:v 1) (ex:s0 ex:x ex:v 2) }
+        }",
+        )
+        .unwrap(),
+    );
+    for g in [g.fork(), g.into_compressed()] {
+        let got = cancel_at(6401..usize::MAX, |b| crate::query_with_budget(&g, q, b)).unwrap();
+        assert_eq!(query_bag(got), expected);
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_skewed_star_preserves_matching_duplicates_after_updates() {
+    let mut ttl = String::from("@prefix ex: <http://ex/> . ex:a ex:r ex:v .\n");
+    for i in 0..80 {
+        for s in ["a", "b"] {
+            ttl.push_str(&format!("ex:{s} ex:p ex:x{i} ; ex:q ex:y{i} .\n"));
+        }
+    }
+    for i in 0..320 {
+        ttl.push_str(&format!("ex:s{i} ex:q ex:v ; ex:r 1, 2 .\n"));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let q = "PREFIX ex: <http://ex/> SELECT ?s ?x WHERE { ?s ex:p ?x ; ex:q ?y ; ex:r ?z }";
+    let capped = crate::QueryBudget {
+        max_rows: Some(20000),
+        ..Default::default()
+    };
+    for mut g in [g.fork(), g.into_compressed()] {
+        for updated in [false, true] {
+            if updated {
+                g.apply_delta_nquads(
+                    "<http://ex/b> <http://ex/r> <http://ex/v> .",
+                    "<http://ex/a> <http://ex/r> <http://ex/v> .",
+                )
+                .unwrap();
+            }
+            let expected = query_bag(crate::query_with_budget(&g, q, &capped).unwrap());
+            assert_eq!(expected.len(), 80 * 80);
+            let got = cancel_at(6401..usize::MAX, |b| crate::query_with_budget(&g, q, b)).unwrap();
+            assert_eq!(query_bag(got), expected);
+        }
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
 fn dp_prices_probes_even_when_they_produce_more_rows() {
     let mut ttl = String::from("@prefix ex: <http://ex/> . ex:g0 ex:active true .\n");
     for i in 0..256 {
@@ -887,8 +1010,8 @@ fn dp_interrupt_before_first_scan_preserves_the_typed_cause() {
         assert_eq!(err, QueryFailure::Budget(why));
         assert_eq!(
             DP_JOINS.take(),
-            (1, 0),
-            "stop at the root before descending"
+            (0, 0),
+            "stop before entering any join"
         );
     }
 }

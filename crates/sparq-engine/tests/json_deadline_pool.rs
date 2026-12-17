@@ -2,13 +2,15 @@
 #![cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 
 use sparq_core::Graph;
-use sparq_engine::{query_json, query_json_stream_with_budget, QueryBudget};
+use sparq_engine::{
+    count_with_budget, query_json, query_json_stream_with_budget, query_with_budget, QueryBudget,
+};
 use std::ops::ControlFlow;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 #[test]
-fn expired_json_does_not_wait_for_busy_rayon_pool() {
+fn expired_select_does_not_wait_for_busy_rayon_pool() {
     // This integration-test process owns its global pool; unit tests cannot share it.
     rayon::ThreadPoolBuilder::new()
         .num_threads(1)
@@ -16,13 +18,15 @@ fn expired_json_does_not_wait_for_busy_rayon_pool() {
         .unwrap();
     let mut ttl = String::from("@prefix ex: <http://ex/> .\n");
     for i in 0..60_000 {
-        ttl.push_str(&format!("ex:s{i} ex:p \"value-{i}\" .\n"));
+        ttl.push_str(&format!(
+            "ex:s{i} ex:p \"value-{i}\" ; ex:q \"value-{i}\" ; ex:r ex:v .\n"
+        ));
     }
     let graph = Graph::load_str(&ttl, "turtle").unwrap();
     let query = "SELECT * WHERE { ?s ?p ?o }";
     assert_eq!(
         query_json(&graph, query).unwrap().matches("\"s\":").count(),
-        60_000
+        180_000
     );
 
     let (occupied_tx, occupied_rx) = mpsc::channel();
@@ -46,6 +50,17 @@ fn expired_json_does_not_wait_for_busy_rayon_pool() {
             emitted += 1;
             ControlFlow::Continue(())
         });
+        // Multi-key and disconnected groups enter the plain SELECT path
+        // but decline indexed joins. Neither fallback should queue a scan.
+        for body in ["?s :p ?x ; :q ?x ; :r ?z", "?s :p ?x ; :q ?y . ?t :r ?z"] {
+            let q = format!("PREFIX : <http://ex/> SELECT * WHERE {{ {body} }}");
+            for err in [
+                query_with_budget(&graph, &q, &budget).unwrap_err(),
+                count_with_budget(&graph, &q, &budget).unwrap_err(),
+            ] {
+                assert_eq!(err, "query budget exceeded (timeout)", "{body}");
+            }
+        }
         let elapsed = start.elapsed();
         let _ = done_tx.send(());
         (result, emitted, elapsed)

@@ -401,6 +401,8 @@ pub(crate) fn exhausted(rows: usize) -> bool {
     if !a.on {
         return false;
     }
+    #[cfg(test)]
+    super::bind_join_run_grouping::observe_poll(rows);
     if CAPACITY_EXCEEDED.with(|e| e.get()).is_some() || EXCEEDED.with(|e| e.get()).is_some() {
         return true;
     }

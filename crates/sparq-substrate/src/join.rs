@@ -35,8 +35,8 @@ use rustc_hash::FxBuildHasher;
 use smallvec::SmallVec;
 use std::cmp::Ordering;
 
-/// A cooperative-cancellation poll the join kernels call once per key-group /
-/// probe-row / distinct-value so a long join can be bounded without the kernel
+/// A cooperative-cancellation poll the join kernels call between key groups,
+/// probe rows or distinct values and during large merge groups, without the kernel
 /// knowing *how* the caller bounds it.
 ///
 /// This is a **generic type parameter** on each kernel, NOT a trait object: the
@@ -230,9 +230,8 @@ pub type JoinTable = HashMap<Key, Posting, FxBuildHasher>;
 /// row plus the `right_only` columns — per matching pair into `out`.
 ///
 /// The inputs are plain row slices; the caller owns the output buffer and the
-/// `out_vars` layout. `budget` is polled once per key group so a capped query
-/// truncates cleanly at a group boundary (identical to the engine's pre-move
-/// per-group check).
+/// `out_vars` layout. Polls between groups and within large products. If a poll
+/// stops the join mid-group, only previously completed groups are retained.
 // The column-layout arguments are the price of operating on plain row slices instead of the
 // engine's private `Bindings` struct — the whole point of the move (zero-overhead, shareable).
 #[allow(clippy::too_many_arguments)]
@@ -267,8 +266,20 @@ pub fn merge_join<B: Budget>(
                 while j2 < r.len() && r[j2][rk] == rv {
                     j2 += 1;
                 }
-                for lrow in l.iter().take(i2).skip(i) {
-                    for rrow in r.iter().take(j2).skip(j) {
+                let start = out.len();
+                let mut until_poll = 1024;
+                for lrow in &l[i..i2] {
+                    for rrow in &r[j..j2] {
+                        // Count candidate pairs even if another shared column
+                        // rejects most of them. Keep the group boundary contract.
+                        if until_poll == 0 {
+                            if budget.exhausted(out.len()) {
+                                out.truncate(start);
+                                return;
+                            }
+                            until_poll = 1024;
+                        }
+                        until_poll -= 1;
                         if extra_shared.iter().all(|&(lc, rc)| lrow[lc] == rrow[rc]) {
                             let mut row = lrow.clone();
                             for &rc in right_only {
@@ -1361,6 +1372,29 @@ mod tests {
         // Cap at 1 row: the second key group's pre-check trips and stops.
         merge_join(&left, 0, &right, 0, &[], &[], &Cap(1), &mut out);
         assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn merge_cancels_inside_one_group_and_keeps_completed_groups() {
+        struct Cancel(std::cell::Cell<usize>);
+        impl Budget for Cancel {
+            fn exhausted(&self, rows: usize) -> bool {
+                self.0.set(rows);
+                rows > 1
+            }
+        }
+        for (m, n) in [(1, 5000), (5000, 1), (80, 80)] {
+            let group = |len: usize| {
+                let mut v = vec![row(&[1])];
+                v.resize(len + 1, row(&[2]));
+                v
+            };
+            let cancel = Cancel(std::cell::Cell::new(0));
+            let mut out = Vec::new();
+            merge_join(&group(m), 0, &group(n), 0, &[], &[], &cancel, &mut out);
+            assert!((2..=1025).contains(&cancel.0.get()));
+            assert_eq!(out, [row(&[1])]);
+        }
     }
 
     #[test]

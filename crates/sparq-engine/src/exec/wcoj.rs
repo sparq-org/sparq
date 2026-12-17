@@ -765,6 +765,9 @@ pub(super) fn bind_join_from(
             }
             probe
         };
+        // Bound both dimensions of a run's product, including a long
+        // sequence of matches with only a few driver rows per match.
+        let mut until_poll = 1024;
         for prow in scan.rows.iter() {
             let pspo = scan.to_spo(prow);
             if let Some((fpos, cmp)) = filt {
@@ -777,7 +780,16 @@ pub(super) fn bind_join_from(
                 zk_matched.push(pspo);
             }
             let new_vals: SmallVec<[Id; 4]> = new_positions.iter().map(|&p| pspo[p]).collect();
-            sjoin::bind_combine_rows(run, &new_vals, &mut out_rows);
+            let mut rest = run;
+            while rest.len() >= until_poll {
+                let (chunk, tail) = rest.split_at(until_poll);
+                sjoin::bind_combine_rows(chunk, &new_vals, &mut out_rows);
+                budget::check_with_width(out_rows.len(), out_vars.len())?;
+                until_poll = 1024;
+                rest = tail;
+            }
+            until_poll -= rest.len();
+            sjoin::bind_combine_rows(rest, &new_vals, &mut out_rows);
         }
     }
     // The last run has no following poll. Charge the full intermediate

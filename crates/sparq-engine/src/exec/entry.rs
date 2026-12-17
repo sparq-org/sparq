@@ -94,13 +94,44 @@ fn select_bindings(
     if let GraphPattern::Project { inner, variables } = pattern {
         if let GraphPattern::Bgp { patterns } = inner.as_ref() {
             if plain_dp_candidate(patterns) {
+                // The flat path can still fall back to an ordinary parallel scan.
+                budget::check(0)?;
                 let b = eval_flat_binary_inner::<false>(graph, patterns, &[], &[], None, None, true)?
                     .unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![]));
+                budget::check(b.rows.len())?;
                 return Ok(project_bindings(b, variables));
             }
         }
     }
     eval_query_root(graph, local, pattern)
+}
+
+#[cfg(all(test, feature = "dp-planner"))]
+#[test]
+fn cancelled_merge_stops_before_projection() {
+    let mut ttl = String::from("@prefix : <http://ex/> . :a :r :hot .\n");
+    for i in 0..128 {
+        ttl.push_str(&format!(":x{i} :p :hot . :y{i} :q :hot . :a :r :k{i} .\n"));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let q = crate::PreparedQuery::parse(
+        "PREFIX : <http://ex/> SELECT ?x WHERE { ?x :p ?k . ?y :q ?k . :a :r ?k }",
+    )
+    .unwrap();
+    let spargebra::Query::Select { pattern, .. } = q.query() else {
+        unreachable!()
+    };
+    let run = || select_bindings(&g, &mut LocalVocab::for_dataset(&g), pattern);
+    // Only the final merge can reach this range. Exercise the binding
+    // boundary directly so the materialiser's final check cannot mask it.
+    let result = bind_join_run_grouping::cancel_at(1024..2048, |b| budget::with_budget(b, run));
+    assert_eq!(
+        result.err().as_deref(),
+        Some("query budget exceeded (cancelled)")
+    );
+    let projected = run().unwrap();
+    assert_eq!(projected.rows.len(), 128 * 128);
+    assert!(projected.rows.iter().all(|row| row.len() == 1));
 }
 
 #[cfg(feature = "dp-planner")]

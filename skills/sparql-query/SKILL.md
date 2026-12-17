@@ -1325,10 +1325,14 @@ SPARQL Update `USING` identity behavior.
   share exactly one variable, and each pattern must have distinct variable
   slots. A selective subtree can drive a leaf lookup. Other scans can use
   the optional `semijoin-bitmap` prefilter. Matching actual orders allow a
-  merge join. Other connected inputs use a hash join.
+  merge join. Other connected inputs use a hash join. For frequently repeated
+  driver keys, the executor checks remaining patterns sharing the key. It skips
+  a key only when a required index range is empty, preserving all duplicates
+  for matching keys.
 
-  A deadline or cancellation flag alone allows indexed joins and still
-  interrupts evaluation. Row or byte limits, evaluation-capacity checks,
+  A deadline or cancellation flag alone allows indexed joins. The executor
+  checks the budget before choosing a fallback, during large merge and bind
+  expansions, and before projection. Row or byte limits, evaluation-capacity checks,
   FILTER, expression projection, VALUES, LIMIT or OFFSET keep the ordinary
   execution path so the same intermediates count against limits. Nested groups
   and tracing also keep their existing plans. A declined optimization leaves

@@ -488,7 +488,7 @@ fn eval_plain_tree(
     bind_join_run_grouping::observe_dp_join(true);
     budget::check(0)?;
     let eval = |child| eval_plain_tree(graph, prepared, child);
-    let (driver, p) = match (l.as_ref(), r.as_ref()) {
+    let (mut driver, p) = match (l.as_ref(), r.as_ref()) {
         (Leaf(i), Leaf(j)) => {
             let (a, b) = (&prepared[*i], &prepared[*j]);
             let (p, rhs) = if a.est <= b.est { (a, b) } else { (b, a) };
@@ -509,16 +509,28 @@ fn eval_plain_tree(
             (seed, rhs)
         }
         (Leaf(i), child) | (child, Leaf(i)) => (eval(child)?, &prepared[*i]),
-        (left, right) => return Ok(join_dp_inputs(eval(left)?, eval(right)?)),
+        (left, right) => {
+            let mut driver = eval(left)?;
+            let other = eval(right)?;
+            budget::check(0)?;
+            let col = driver
+                .vars
+                .iter()
+                .position(|v| other.vars.contains(v))
+                .expect("connected split");
+            prune_star_keys(graph, prepared, tree, &mut driver, col)?;
+            return Ok(join_dp_inputs(driver, other));
+        }
     };
     // A parallel scan or a completed subtree can outlive the deadline.
-    budget::check(0)?;
+    budget::check(driver.rows.len())?;
     let (col, pos) = driver
         .vars
         .iter()
         .enumerate()
         .find_map(|(col, v)| p.var_pos(v).map(|pos| (col, pos)))
         .expect("connected split");
+    prune_star_keys(graph, prepared, tree, &mut driver, col)?;
     if p.prefer_bind(driver.rows.len()) {
         return bind_join(graph, driver, &p.id_pat, &p.pos_vars, col, pos, None);
     }
@@ -545,6 +557,83 @@ fn eval_plain_tree(
         keys.as_ref().map(|k| (pos, k)),
     );
     Ok(join_dp_inputs(driver, other))
+}
+
+/// Average cardinalities can hide a large product on a single key. For
+/// frequent driver keys, check the index ranges of the other mandatory
+/// arms before expanding. Only an empty range can eliminate a key.
+#[cfg(feature = "dp-planner")]
+fn prune_star_keys(
+    graph: &Graph,
+    prepared: &[Prepared],
+    tree: &crate::dp::JoinTree,
+    driver: &mut Bindings,
+    col: usize,
+) -> Result<(), String> {
+    use crate::dp::JoinTree::{self, Join, Leaf};
+    fn leaves(tree: &JoinTree) -> u64 {
+        match tree {
+            Leaf(i) => 1 << i,
+            Join(l, r) => leaves(l) | leaves(r),
+        }
+    }
+
+    // Amortize the index probes over a run of repeated keys.
+    const MIN_RUN: usize = 64;
+    if driver.rows.len() < MIN_RUN {
+        return Ok(());
+    }
+    let key = &driver.vars[col];
+    let covered = leaves(tree);
+    let pending = prepared
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| covered & (1 << i) == 0)
+        .filter_map(|(_, p)| p.var_pos(key).map(|pos| (p.id_pat, pos)));
+    if pending.clone().next().is_none() {
+        return Ok(());
+    }
+    let mut missing = FxHashSet::default();
+    let mut probe = |id| -> Result<(), String> {
+        budget::check(0)?;
+        for (mut pat, pos) in pending.clone() {
+            pat[pos] = Some(id);
+            // Stop at the first live batch, even with compression or updates.
+            if graph
+                .store()
+                .scan_batches(&pat, None, |_| ControlFlow::Break(()))
+                .is_continue()
+            {
+                missing.insert(id);
+                break;
+            }
+        }
+        Ok(())
+    };
+    if driver.sorted_by.as_ref() == Some(key) || driver.rows.is_sorted_by_key(|r| r[col]) {
+        for run in driver.rows.chunk_by(|a, b| a[col] == b[col]) {
+            if run.len() >= MIN_RUN {
+                probe(run[0][col])?;
+            }
+        }
+    } else {
+        // An unavailable scan order or a hash join can scatter equal keys.
+        let mut counts = FxHashMap::default();
+        for (i, row) in driver.rows.iter().enumerate() {
+            if i & 4095 == 0 {
+                budget::check(0)?;
+            }
+            let count = counts.entry(row[col]).or_insert(0usize);
+            *count += 1;
+            if *count == MIN_RUN {
+                probe(row[col])?;
+            }
+        }
+    }
+    if !missing.is_empty() {
+        driver.retain_rows(|r| !missing.contains(&r[col]));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "dp-planner")]
