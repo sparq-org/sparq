@@ -250,7 +250,24 @@ pub(super) fn eval_flat_binary<const MIXED: bool>(
     alternate: Option<(usize, &sparq_core::store::TripleStore)>,
     input: Option<Bindings>,
 ) -> Result<Option<Bindings>, String> {
-    eval_flat_binary_inner::<MIXED>(graph, patterns, pat_filters, seeds, alternate, input, false)
+    eval_flat_binary_inner::<MIXED>(
+        graph,
+        patterns,
+        pat_filters,
+        seeds,
+        alternate,
+        input,
+        #[cfg(feature = "dp-planner")]
+        BgpOutput::General(None),
+    )
+}
+
+#[cfg(feature = "dp-planner")]
+pub(super) enum BgpOutput<'a> {
+    /// Unrestricted root SELECT eligible for the indexed executor.
+    PlainSelect,
+    /// Ordinary execution, optionally with a projection at the root join.
+    General(Option<&'a [Variable]>),
 }
 
 pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
@@ -260,7 +277,7 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
     seeds: &[(&Variable, Id)],
     alternate: Option<(usize, &sparq_core::store::TripleStore)>,
     input: Option<Bindings>,
-    _plain_select: bool,
+    #[cfg(feature = "dp-planner")] output: BgpOutput,
 ) -> Result<Option<Bindings>, String> {
     let (alternate, mut input) = if MIXED {
         (alternate, input)
@@ -295,7 +312,7 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
     }
 
     #[cfg(all(feature = "dp-planner", feature = "yannakakis"))]
-    if !MIXED && _plain_select && prepared.iter().any(|p| p.est >= YANNAKAKIS_MIN_REL) {
+    if !MIXED && matches!(output, BgpOutput::PlainSelect) && prepared.iter().any(|p| p.est >= YANNAKAKIS_MIN_REL) {
         return eval_bgp_yannakakis(graph, patterns, pat_filters).map(Some);
     }
 
@@ -310,7 +327,7 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
     // (feature off) is byte-identical — this whole block compiles away.
     #[cfg(feature = "dp-planner")]
     if let Some(cfg) = (!MIXED).then(crate::dp::active).flatten() {
-        if let Some(bindings) = eval_bgp_dp(graph, &prepared, pat_filters, cfg, _plain_select) {
+        if let Some(bindings) = eval_bgp_dp(graph, &prepared, pat_filters, cfg, output) {
             return bindings.map(Some);
         }
     }

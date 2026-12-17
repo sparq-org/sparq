@@ -29,6 +29,45 @@ pub(super) fn project_bindings(mut b: Bindings, vars: &[Variable]) -> Bindings {
     b
 }
 
+/// Trim private columns before the final join replicates them across
+/// matches. Keep every shared key in its original order on both sides.
+/// Projection preserves row counts, including duplicate keys.
+#[cfg(feature = "dp-planner")]
+pub(super) fn join_projected(left: Bindings, right: Bindings, vars: &[Variable]) -> Bindings {
+    let shared = left.vars.iter().filter(|v| right.vars.contains(v)).count();
+    // Shared columns appear only once in the combined row.
+    let limit = Row::new().inline_size() + shared;
+    if left.vars.len() + right.vars.len() <= limit {
+        return join_bindings(left, right);
+    }
+    let keep = |side: &Bindings, other: &Bindings| {
+        side.vars
+            .iter()
+            .filter(|v| vars.contains(v) || other.vars.contains(v))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let left_vars = keep(&left, &right);
+    let right_vars = keep(&right, &left);
+    if left_vars.len() + right_vars.len() > limit {
+        return join_bindings(left, right);
+    }
+    // If one projection suffices, avoid rewriting a large probe input
+    // whose rows might mostly miss. Never swap the join's input order.
+    let left_only = left_vars.len() + right.vars.len() <= limit;
+    let right_only = left.vars.len() + right_vars.len() <= limit;
+    if left_only && (!right_only || left.rows.len() <= right.rows.len()) {
+        return join_bindings(project_bindings(left, &left_vars), right);
+    }
+    if right_only {
+        return join_bindings(left, project_bindings(right, &right_vars));
+    }
+    join_bindings(
+        project_bindings(left, &left_vars),
+        project_bindings(right, &right_vars),
+    )
+}
+
 // Width is fixed for a binding set, so padding with NO_ID preserves
 // equality even when some cells are unbound.
 #[cfg(not(target_arch = "wasm32"))]
@@ -665,6 +704,83 @@ pub(super) fn order_bindings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "dp-planner")]
+    #[test]
+    fn projected_join_keeps_all_keys_and_duplicate_matches() {
+        let vars: Vec<_> = (0..7)
+            .map(|i| Variable::new(format!("v{i}")).unwrap())
+            .collect();
+        let side = |cols: &[usize], values: &[[Id; 4]], sorted: bool| {
+            Bindings::new(
+                cols.iter().map(|&i| vars[i].clone()).collect(),
+                values.iter().map(|row| Row::from_slice(row)).collect(),
+                sorted.then(|| vars[0].clone()),
+            )
+        };
+        for (sorted, unbound) in [(true, false), (false, false), (false, true)] {
+            // Distinct payloads for the same key expose a change in match
+            // order. A near miss agrees on just the primary key.
+            let key = if unbound { NO_ID } else { 1 };
+            let left = || {
+                side(
+                    &[0, 1, 2, 3],
+                    &[[key, 8, 1, 2], [1, 8, 6, 3], [1, 9, 7, 5], [2, 7, 4, 5]],
+                    sorted,
+                )
+            };
+            let right = || {
+                side(
+                    &[4, 1, 0, 5],
+                    &[[9, 8, 1, 6], [5, 8, 1, 3], [9, 7, 1, 7], [3, 7, 2, 8]],
+                    sorted,
+                )
+            };
+            for (cols, narrow) in [
+                (&[2, 4][..], true),
+                (&[4, 2, 6], true),
+                (&[1], true),
+                (&[2, 3, 4], false),
+            ] {
+                let selected: Vec<_> = cols.iter().map(|&i| vars[i].clone()).collect();
+                let expected = project_bindings(join_bindings(left(), right()), &selected);
+                let joined = join_projected(left(), right(), &selected);
+                assert_eq!(joined.vars.len() <= Row::new().inline_size(), narrow);
+                let actual = project_bindings(joined, &selected);
+                assert_eq!(actual.vars, expected.vars);
+                assert_eq!(actual.rows, expected.rows);
+                assert_eq!(actual.sorted_by, expected.sorted_by);
+            }
+        }
+    }
+
+    #[cfg(feature = "dp-planner")]
+    #[test]
+    fn projected_join_leaves_the_larger_input_intact_when_one_side_suffices() {
+        let vars: Vec<_> = (0..7)
+            .map(|i| Variable::new(format!("v{i}")).unwrap())
+            .collect();
+        let small = || Bindings::unsorted(vars[..4].to_vec(), vec![Row::from_slice(&[1, 2, 3, 4])]);
+        let large = || {
+            Bindings::unsorted(
+                vars[3..].to_vec(),
+                vec![
+                    Row::from_slice(&[4, 5, 6, 7]),
+                    Row::from_slice(&[4, 8, 9, 0]),
+                ],
+            )
+        };
+        let selected = &vars[3..4];
+        for (left, right) in [(small(), large()), (large(), small())] {
+            let joined = join_projected(left, right, selected);
+            assert_eq!(joined.vars, large().vars);
+            assert_eq!(joined.rows, large().rows);
+            assert_eq!(
+                project_bindings(joined, selected).rows,
+                vec![Row::from_slice(&[4]); 2]
+            );
+        }
+    }
 
     #[test]
     fn projection_reuses_rows_and_distinct_keeps_the_first_solution() {

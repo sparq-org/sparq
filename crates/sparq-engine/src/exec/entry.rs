@@ -93,9 +93,12 @@ fn select_bindings(
     #[cfg(feature = "dp-planner")]
     if let GraphPattern::Project { inner, variables } = pattern {
         if let GraphPattern::Bgp { patterns } = inner.as_ref() {
-            if plain_dp_candidate(patterns) {
-                let b = eval_flat_binary_inner::<false>(graph, patterns, &[], &[], None, None, true)?
-                    .unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![]));
+            if patterns.len() >= 3
+                && !budget::active()
+                && flat_dp_candidate(patterns)
+                && bgp_uses_binary(patterns)
+            {
+                let b = eval_flat_select(graph, patterns, &[], BgpOutput::PlainSelect)?;
                 return Ok(project_bindings(b, variables));
             }
         }
@@ -104,18 +107,29 @@ fn select_bindings(
 }
 
 #[cfg(feature = "dp-planner")]
-fn plain_dp_candidate(patterns: &[TriplePattern]) -> bool {
+pub(super) fn flat_dp_candidate(patterns: &[TriplePattern]) -> bool {
     #[cfg(feature = "zk")]
     if crate::zk::enabled() {
         return false;
     }
-    (3..=crate::dp::MAX_PATTERNS).contains(&patterns.len())
+    (2..=crate::dp::MAX_PATTERNS).contains(&patterns.len())
         && crate::dp::active().is_some_and(|cfg| cfg.max_subgraphs > 0)
-        && !budget::active()
         && !trace::enabled()
         && !view::default_is_empty()
         && !patterns.iter().any(has_quoted_triple_term)
-        && bgp_uses_binary(patterns)
+}
+
+#[cfg(feature = "dp-planner")]
+pub(super) fn eval_flat_select(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    filters: &[Option<(usize, ScanCmp)>],
+    output: BgpOutput,
+) -> Result<Bindings, String> {
+    Ok(
+        eval_flat_binary_inner::<false>(graph, patterns, filters, &[], None, None, output)?
+            .unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![])),
+    )
 }
 
 /// Map `rows` through `materialise`, re-checking the installed budget's deadline and
