@@ -262,8 +262,6 @@ struct Triple {
 }
 #[derive(Default)]
 pub(crate) struct Database {
-    sample_cs: Option<Cs>,
-    pub(super) samples: std::cell::RefCell<Vec<usize>>,
     pages: BTreeMap<usize, Vec<Triple>>,
     subject_keys: BTreeMap<usize, Vec<Vec<Wire>>>,
     quantity_keys: BTreeMap<usize, Vec<Vec<Wire>>>,
@@ -456,7 +454,6 @@ impl Database {
         Ok(roots)
     }
     pub(super) fn run(&mut self, cs: &Cs, p: &Program, words: &mut Vec<Wire>) -> Result<Vec<Row>> {
-        self.sample_cs = p.private.then(|| cs.clone());
         for t in &p.params {
             let [i, k, v] = promotion::encode(t).expect("admitted");
             let x = Cell {
@@ -570,6 +567,15 @@ impl Database {
             .filter(move |t| graph.is_none_or(|i| i >= self.issuers.len() || i == t.slot))
             .map(move |t| (t, if graph.is_none() { &t.unique } else { &t.live }))
     }
+    fn scan_keys(&self, key: super::ScanOrder) -> Vec<Vec<Wire>> {
+        let mut rows = self.quantity_keys[&key.page].clone();
+        if key.subject {
+            for (row, subject) in rows.iter_mut().zip(&self.subject_keys[&key.page]) {
+                row.extend_from_slice(subject);
+            }
+        }
+        rows
+    }
     fn eval(&self, n: &Node, outer: &Row, graph: Option<usize>) -> Result<Vec<Row>> {
         let mut out = vec![];
         match &n.op {
@@ -669,13 +675,26 @@ impl Database {
             Op::Slice(start, end, quantity_page, child) => {
                 out = self.eval(child, outer, graph)?;
                 let projected;
-                let (keys, bits) = if let Some(page) = quantity_page {
-                    (&self.quantity_keys[page], 250)
+                let (keys, bits) = if child.inline_window() {
+                    // The rank pass keeps the earlier occurrence on a tie.
+                    projected = vec![vec![]; out.len()];
+                    (&projected, 0)
+                } else if let Some(key) = quantity_page {
+                    projected = self.scan_keys(*key);
+                    (&projected, 250)
                 } else {
                     projected = order::projected(&out, &n.projection)?;
                     (&projected, order::PROJECTED_BITS)
                 };
-                order::slice(&mut out, *start, *end, child.order().is_some(), keys, bits)?;
+                order::slice(
+                    &mut out,
+                    *start,
+                    *end,
+                    child.order().is_some(),
+                    keys,
+                    bits,
+                    quantity_page.is_some_and(|key| key.subject),
+                )?;
             }
             Op::Distinct(child) => {
                 // DISTINCT follows ORDER BY. A projected tuple inherits
@@ -700,7 +719,7 @@ impl Database {
                 // template triples contribute tie keys. Fresh blank labels
                 // are template constants here, never physical row indices.
                 let (source, window) = match &child.op {
-                    Op::Slice(start, end, _, a) => (a, Some((*start, *end))),
+                    Op::Slice(start, end, key, a) => (a, Some((*start, *end, *key))),
                     _ => (child, None),
                 };
                 let mut solutions = self.eval(source, outer, graph)?;
@@ -722,7 +741,7 @@ impl Database {
                             };
                             row.cells.insert(j, x);
                         }
-                        if window.is_some() {
+                        if matches!(window, Some((_, _, None))) && !source.inline_window() {
                             tuple.push(Wire::from(row.live.clone()));
                             for (j, part) in triple.iter().enumerate() {
                                 if matches!(part, Template::Value(Atom::Var(_))) {
@@ -734,7 +753,10 @@ impl Database {
                     }
                     keys.push(tuple);
                 }
-                if let Some((start, end)) = window {
+                if let Some((start, end, key)) = window {
+                    if let Some(key) = key {
+                        keys = self.scan_keys(key);
+                    }
                     order::slice(
                         &mut solutions,
                         start,
@@ -742,6 +764,7 @@ impl Database {
                         source.order().is_some(),
                         &keys,
                         250,
+                        false,
                     )?;
                     for (i, row) in out.iter_mut().enumerate() {
                         row.live &= &solutions[i / items.len()].live;
@@ -847,6 +870,8 @@ impl Database {
         let mut count = constant(0);
         let mut sum = constant(0);
         let mut best = Cell::empty();
+        let keys = agg.quantity_page.map(|p| self.quantity_keys[&p].as_slice());
+        let mut best_key = vec![constant(0); keys.map_or(0, |_| QUANTITY_WORDS)];
         // Errors are fatal for SUM/AVG even when a preceding unbound
         // cell has the same empty identity under DISTINCT.
         let mut bad = errors
@@ -856,9 +881,7 @@ impl Database {
         let mut decimal = Bit::FALSE;
         let mut integral_decimal = Bit::FALSE;
         if agg.name == F::Sample {
-            if let Some(cs) = &self.sample_cs {
-                return self.sample(cs, group, first, values.expect("sample operand"));
-            }
+            return sample::first(group, first, values.expect("sample operand"));
         }
         if let F::GroupConcat { separator } = &agg.name {
             return expressions::text::group(
@@ -874,22 +897,34 @@ impl Database {
                 let x = values[i].clone();
                 on &= x.bound()?;
                 match agg.name {
-                    F::Sample | F::Max | F::Min => {
+                    F::Max | F::Min => {
                         let have = best.bound()?;
-                        let better = if agg.name == F::Sample {
-                            order::before(&order::identity(&x)?, &order::identity(&best)?)?
-                        } else {
+                        let better = {
                             let a = order::key(&x, &on)?;
                             let b = order::key(&best, &have)?;
-                            let less = order::before(&a, &b)?
-                                | (a.is_eq(&b)? & order::before(&x.id, &best.id)?);
+                            let primary = order::before(&a, &b)?;
+                            let equal = a.is_eq(&b)?;
+                            let earlier = if let Some(keys) = keys {
+                                order::lex_before(&keys[i], &best_key)?
+                            } else if agg.encounter_ties {
+                                Bit::FALSE
+                            } else {
+                                order::before(&x.id, &best.id)?
+                            };
+                            let less = primary | (equal & earlier);
                             if agg.name == F::Min {
                                 less
                             } else {
                                 !less
                             }
                         };
-                        best = Cell::choose(&(&on & (!have | better)), &x, &best)?;
+                        let replace = &on & (!have | better);
+                        best = Cell::choose(&replace, &x, &best)?;
+                        if let Some(keys) = keys {
+                            for (word, saved) in keys[i].iter().zip(&mut best_key) {
+                                *saved = replace.select(word, saved)?;
+                            }
+                        }
                     }
                     F::Sum | F::Avg => {
                         bad |= &on & !x.numeric()?;
@@ -904,7 +939,7 @@ impl Database {
         }
         match agg.name {
             F::Count => Cell::number(count * Fr::from(SCALE), Bit::FALSE, Bit::FALSE),
-            F::Min | F::Max | F::Sample => Ok(best),
+            F::Min | F::Max => Ok(best),
             F::Sum | F::Avg => {
                 let mut v = bad.select(&constant(0), &sum)?;
                 if agg.name == F::Avg {

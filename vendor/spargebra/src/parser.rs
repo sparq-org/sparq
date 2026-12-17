@@ -694,6 +694,14 @@ fn build_select(
         // variables hidden by a subquery projection.
         let mut visible = HashSet::new();
         if !binds.is_empty() {
+            // A target also used as a separate key would retroactively
+            // bind that key when the extensions run before grouping.
+            let mut keys = HashSet::new();
+            for key in &clauses {
+                if !keys.insert(key) {
+                    visible.insert(key.clone());
+                }
+            }
             p.on_in_scope_variable(|v| {
                 visible.insert(v.clone());
             });

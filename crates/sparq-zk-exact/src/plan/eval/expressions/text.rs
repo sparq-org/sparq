@@ -275,31 +275,19 @@ pub(super) fn call(f: &Function, args: &[Cell], live: &Bit) -> Result<Cell> {
     Cell::choose(&ok, &result, &Cell::empty())
 }
 
-// Sort the contributing arguments by their term keys. Separate occurrence
-// presence from string length so empty strings still introduce separators.
+// Keep engine encounter order. Separate occurrence presence from string
+// length so empty strings still introduce separators.
 pub(in crate::plan::eval) fn group(
     values: &[Cell],
     group: &[Bit],
     first: &[Bit],
     separator: &str,
 ) -> Result<Cell> {
-    let mut sorted: Vec<Cell> = Vec::new();
+    let mut bytes = vec![];
+    let mut seen = Bit::FALSE;
     for ((x, member), unique) in values.iter().zip(group).zip(first) {
         let on = member & unique & x.bound()?;
         string_arg(x, &on)?.conditional_enforce_equal(&Bit::TRUE, &on)?;
-        let mut next = Cell::choose(&on, x, &Cell::empty())?;
-        for prior in &mut sorted {
-            let swap = order::before(&next.id, &prior.id)?;
-            let lower = Cell::choose(&swap, &next, prior)?;
-            next = Cell::choose(&swap, prior, &next)?;
-            *prior = lower;
-        }
-        sorted.push(next);
-    }
-    let mut bytes = vec![];
-    let mut seen = Bit::FALSE;
-    for x in sorted {
-        let on = x.bound()?;
         for byte in separator.bytes() {
             bytes.push((&seen & &on, constant(u64::from(byte) + 1)));
         }

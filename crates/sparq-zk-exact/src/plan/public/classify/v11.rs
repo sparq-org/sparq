@@ -28,6 +28,21 @@ fn tables(g: &G, depth: usize) -> Result<()> {
             expression: E::Variable(_),
             ..
         } => child(inner),
+        G::Extend {
+            inner,
+            expression: E::Literal(l),
+            ..
+        } if integer(l).is_some() && choice_group(inner) => child(inner),
+        G::Filter {
+            inner,
+            expr: E::SameTerm(a, b),
+        } if matches!(
+            (&**a, &**b),
+            (E::Variable(_), E::Literal(_)) | (E::Literal(_), E::Variable(_))
+        ) && choice_group(inner) =>
+        {
+            child(inner)
+        }
         G::Join { left, right }
         | G::Union { left, right }
         | G::Minus { left, right }
@@ -56,6 +71,7 @@ fn tables(g: &G, depth: usize) -> Result<()> {
                             return Err(NO);
                         }
                     }
+                    A::FunctionCall { .. } if boolean_extremum(inner, agg) => (),
                     A::FunctionCall { .. } => return Err(NO),
                 }
             }
@@ -72,6 +88,16 @@ fn tables(g: &G, depth: usize) -> Result<()> {
         | G::Service { .. }
         | G::Lateral { .. } => Err(NO),
     }
+}
+
+// Keep this circuit-only route local to the boolean aggregate and
+// its immediate HAVING, with no general scalar or native fallback.
+fn choice_group(mut g: &G) -> bool {
+    if let G::Filter { inner, .. } = g {
+        g = inner;
+    }
+    matches!(g, G::Group { inner, aggregates, .. }
+        if aggregates.iter().any(|(_, a)| boolean_extremum(inner, a)))
 }
 
 // The checked v11 fold also supported SUM and AVG over integer arithmetic.

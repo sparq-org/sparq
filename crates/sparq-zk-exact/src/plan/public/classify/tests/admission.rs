@@ -2,7 +2,13 @@ use super::*;
 
 #[test]
 fn visible_group_targets_refuse_before_any_layout() {
-    for alias in ["(?x AS ?y)", "(STR(?x) AS ?y)", "(?x AS ?k) (?y AS ?k)"] {
+    for alias in [
+        "?k (?x AS ?k)",
+        "(?x AS ?k) ?k",
+        "(?x AS ?y)",
+        "(STR(?x) AS ?y)",
+        "(?x AS ?k) (?y AS ?k)",
+    ] {
         let q =
             format!("SELECT (COUNT(*) AS ?n) {{ VALUES (?x ?y) {{(1 1)(2 1)}} }} GROUP BY {alias}");
         assert!(query(&Graph::new(), &q).is_err());
@@ -17,7 +23,7 @@ fn visible_group_targets_refuse_before_any_layout() {
 }
 
 #[test]
-fn extrema_require_one_identity_for_every_form_and_read_class() {
+fn extrema_need_a_unique_identity_or_an_authenticated_tie_order() {
     let prefix = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>";
     for agg in ["MIN", "MAX"] {
         for values in ["false '0'^^xsd:boolean", "'0'^^xsd:boolean false"] {
@@ -27,7 +33,7 @@ fn extrema_require_one_identity_for_every_form_and_read_class() {
                 "FILTER(true || EXISTS { ?a <urn:p> ?s })",
             ] {
                 let inner = format!(
-                    "{{ VALUES ?s {{ {values} }} {filter} }} HAVING (sameTerm({agg}(?s),false))"
+                    "{{ VALUES ?raw {{ {values} }} BIND(?raw AS ?s) {filter} }} HAVING (sameTerm({agg}(?s),false))"
                 );
                 let select = format!("SELECT (1 AS ?x) {inner}");
                 for form in ["ASK", "CONSTRUCT { <urn:s> <urn:p> 1 } WHERE"] {
@@ -44,13 +50,39 @@ fn extrema_require_one_identity_for_every_form_and_read_class() {
             }
         }
         for source in [
-            "?s <urn:payments:amount> ?v",
+            "?s <urn:payments:category> ?v",
+            "?v <urn:payments:p> ?o",
+            "?s ?p ?v",
+            "?s <urn:payments:amount> ?v . ?s <urn:payments:p> ?x",
+            "GRAPH ?g { ?s <urn:payments:amount> ?v }",
             "VALUES ?v { false '0'^^xsd:boolean } BIND(?v AS ?k)",
         ] {
             let q = format!("{prefix} SELECT ({agg}(?v) AS ?m) {{ {source} }}");
             syntax(&q);
             refuse_live(&q);
         }
+        let page = "?s <urn:payments:amount> ?v";
+        let q = format!("SELECT ({agg}(?v) AS ?m) {{ {page} }}");
+        take_preparation_count();
+        for slots in [1, 4] {
+            for schema in SCHEMAS {
+                let plan = Plan::with_schema(&q, slots, 64, schema);
+                let rebuilt =
+                    Program::compile(&q, slots, 64, schema, &mut ResourceReport::default());
+                if schema == columns::NUMERIC_SCHEMA {
+                    assert_eq!(plan.unwrap().program.as_deref(), Some(&rebuilt.unwrap()));
+                } else {
+                    assert!(matches!(plan, Err(Error::UnsupportedQuery)));
+                    assert!(matches!(rebuilt, Err(Error::UnsupportedQuery)));
+                }
+            }
+        }
+        assert_eq!(take_preparation_count(), 0);
+        refuse_live(&format!("SELECT ({agg}(?v + 0) AS ?m) {{ {page} }}"));
+        refuse_live(&format!("SELECT ?m {{ GRAPH ?g {{ {{ {q} }} }} }}"));
+        refuse_live(&format!(
+            "SELECT ({agg}(?v) AS ?m) ({agg}(?s) AS ?n) {{ {page} }}"
+        ));
     }
     // EXISTS is still a read. No evaluation on the empty graph is allowed.
     let q = "SELECT (MIN(?v) AS ?x) { VALUES ?v {2 1} FILTER EXISTS {} }";
@@ -98,7 +130,19 @@ fn adjacent_iri_and_escaped_backslash_are_not_delimiters() {
             SparqlParser::new().parse_query(q).unwrap()
         );
     }
-    refuse_live(r#"SELECT ("\u005c\u00750031" AS ?v) {}"#);
+    // UCHAR can produce the characters of another escape. The engine
+    // consumes them once, as data, including when the first is a slash.
+    for q in [
+        r#"SELECT ("\u005c\u00750031" AS ?v) {}"#,
+        r"SELECT ('\u005cu0031' AS ?v) {}",
+    ] {
+        let parsed = ExactQuery::parse(q).unwrap();
+        assert_eq!(parsed.source, q);
+        assert_eq!(
+            query(&Graph::new(), q).unwrap().rows,
+            [vec![Some(Term::from(oxrdf::Literal::from(r"\u0031")))]]
+        );
+    }
 }
 
 #[test]

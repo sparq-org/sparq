@@ -419,9 +419,8 @@ or reflexive edge has reflexive transitive closure. Inside EXISTS or
 NOT EXISTS, keep outer variables out of nullable path endpoints.
 
 For data reads use GROUP BY, COUNT, SUM, AVG, SAMPLE, GROUP_CONCAT, DISTINCT and HAVING.
-Use MIN and MAX only on a grouping key or a fully bound canonical integer VALUES column.
-ORDER BY accepts ASC or DESC expressions. Supported
-literal families sort as numbers, booleans, dateTimes, dates, short plain
+For MIN and MAX use a grouping key, canonical integer or boolean VALUES, or a direct `NUMERIC4` quantity.
+ORDER BY accepts ASC or DESC expressions. Literal families sort as numbers, booleans, dateTimes, dates, short plain
 strings and short tagged strings, in that order. Private IRI order keys
 must fit thirty bytes. Wide SELECT and direct compact birth-date scans can
 order the complete unsliced bag by its single output variable. Both endpoints
@@ -429,15 +428,15 @@ reconstruct that order from the released terms, including long IRIs and strings.
 For mixed-zone dateTimes, relational comparison is indeterminate within
 fourteen hours inclusive. Ordering uses the instant, then timezone presence.
 
-For direct `NUMERIC4` quantity projections, the signed object key breaks
-ties across full orders, DISTINCT and windows. For private SAMPLE the holder
-proves eligibility of a chosen member. Treat dependent HAVING, FILTER,
-cuts and outer aggregates as holder choices too. Other ordered cuts and releases use
-projected term identities. For reproducible membership use unique ORDER BY keys.
+A direct VALUES column keeps input order for SAMPLE and GROUP_CONCAT. SAMPLE takes the first eligible term.
+For a `NUMERIC4` quantity, the signed object key breaks ties. A cut that distinguishes subjects uses their signed order too.
+For equal numeric values MIN takes the first term and MAX the last. Use the documented compact dictionary for reproducibility.
+Use SAMPLE only for public choices, a single possible occurrence or a fixed identity. A private eligibility mask can cause refusal.
+Rebuild setup, pins and requests for affected aggregates and windows.
 See [ordering, aggregates and wide string projections](references/exact-order.md)
 for the compact index configuration, aggregate rules and output limits.
 
-Use [`ClosedSelectPreview::classify(text)`](references/exact-order.md#closed-select-preview) to distinguish `SelectClassification::{Reads, ReadFreeUnsupported, Admitted}`. The v11 planner separately checks bounded VALUES tables, decodes codepoint escapes and requires the default or VERSION 1.1 on every form.
+Use [`ClosedSelectPreview::classify(text)`](references/exact-order.md#closed-select-preview) to distinguish `SelectClassification::{Reads, ReadFreeUnsupported, Admitted}`. The v11 planner separately checks bounded VALUES tables and requires the default or VERSION 1.1 on every form. Use codepoint escapes only in strings and IRI references. The production parser reads the original bytes.
 For [closed SELECTs on wide schemas](references/exact-order.md#closed-public-patterns), check `public_projection` for folding and
 `Request::explain().ordinary_failure` for a failed attempt to retain the ordinary setup layout.
 With `min_credentials = 0` a folded SELECT gives no evidence of credential possession.

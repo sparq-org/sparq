@@ -254,12 +254,19 @@ impl Plan {
     }
     /// Preview the public bounds for a particular issuer profile.
     pub fn with_schema(text: &str, slots: u8, max: u32, schema: u64) -> Result<Self> {
-        Self::compile(text, slots, max, schema, &mut ResourceReport::default())
+        Self::compile(
+            text,
+            slots,
+            max,
+            schema,
+            None,
+            &mut ResourceReport::default(),
+        )
     }
     /// Run the same public analysis as admission, retaining the first failure.
     pub fn explain(text: &str, slots: u8, max: u32, schema: u64) -> ResourceReport {
         let mut report = ResourceReport::default();
-        let result = Self::compile(text, slots, max, schema, &mut report);
+        let result = Self::compile(text, slots, max, schema, None, &mut report);
         report.finish(result)
     }
     fn compile(
@@ -267,6 +274,7 @@ impl Plan {
         slots: u8,
         max: u32,
         schema: u64,
+        minimum: Option<u8>,
         report: &mut ResourceReport,
     ) -> Result<Self> {
         report.profile(schema, slots)?;
@@ -276,7 +284,13 @@ impl Plan {
         if !(1..=MAX_SLOTS as u8).contains(&slots) || max == 0 {
             return Err(Error::Capacity);
         }
-        let parsed = ExactQuery::parse(text)?;
+        let parsed = ExactQuery::parse_for(text, schema)?;
+        // Preview has no minimum. On an actual request reject any cut
+        // before preparing a constant SELECT. Lowering can still impose
+        // additional selection requirements on an unsliced request.
+        if minimum == Some(0) && parsed.sliced {
+            return Err(Error::InvalidRequest);
+        }
         if let Ok(plan) = Self::age_query(parsed.query()) {
             return Ok(plan);
         }
@@ -706,6 +720,7 @@ impl Request {
             self.max_credentials,
             self.max_results,
             self.schema(),
+            Some(self.min_credentials),
             report,
         )?;
         if matches!(plan.view, View::Subject)

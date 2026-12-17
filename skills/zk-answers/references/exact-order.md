@@ -12,39 +12,56 @@ birth-date sorts, repeated path endpoints and aggregates. Existing signed schema
 
 ## Ordering and aggregates
 
-For a SELECT projecting just the object of a direct amount, p or q scan
-in the default graph, `NUMERIC4` uses signed object keys at a LIMIT or
-OFFSET boundary. The plan reports `quantity slice`. An explicit ORDER BY
-sets the primary ranks. The signed key chooses among equal ranks even
-for DESC. Filters, DISTINCT and ordered release use the same tie rule. With no
-ORDER BY all rows share a rank at the cut.
-For a request reading private data, the holder draws a random eligible occurrence
-for SAMPLE. The proof checks membership and requires a choice when one exists.
-It certifies neither randomness nor the rank of the member. An empty group
-has no sample. A holder can choose which groups pass HAVING or a later FILTER,
-which rows survive a cut and hence an outer COUNT. Rely only on the existence of
-an eligible choice. Repeated draws can reveal additional members or frequencies.
-For a public VALUES table, v11 can instead use its circuit rules for
-SAMPLE and GROUP_CONCAT over a fully bound direct column. SAMPLE takes
-the first member in identity order. Concatenation uses that order too.
+Use the engine's input order for direct VALUES columns. A FILTER masks
+occurrences in place even when it contains EXISTS. SAMPLE selects the
+first eligible public occurrence. A ground EXISTS can enable or disable
+the whole table. A private mask that can distinguish members refuses. GROUP_CONCAT joins the kept terms in order,
+including empty strings. DISTINCT keeps the first occurrence of each
+term. In an empty group SAMPLE, MIN and MAX are unbound. For a direct
+boolean VALUES column MIN keeps the first equal value and MAX the last.
+For example, with `false` followed by `"0"^^xsd:boolean` the first term
+is the minimum. Reversing the inputs changes the exact term.
 
-To reproduce the window in the plain engine, use
-`sparq-core/compact-index`. Sort the
-dataset by N-Triples object spelling, then the full N-Quads line and load
-serially with `Graph::load_dataset_with_base`. The predicate index visits
-ordinary literals in dictionary order, then canonical integer literals
-from zero through 1073741823 in numeric order. Other index sets or load
-orders can choose different members when the ordering is incomplete.
+On `NUMERIC4` a direct default graph scan of amount, p or q authenticates
+the engine's compact object order. Selecting its first object as SAMPLE
+would reveal a bound on other group members. Use a grouping key, a constant
+or at most one possible occurrence for a private sample. Other private
+samples refuse before selection. MIN and MAX compare numeric value first, then take the
+least and greatest object keys respectively. A FILTER can mask rows.
+The proof keeps the winning key, RDF term and membership together. No
+key or eligibility bit is released. Rebuild setup, pins and requests
+for these operations and for affected table and window templates.
 
-Other ordered SELECTs compare projected columns in order, both for the full sequence
-and for every page. Unbound sorts first, then blanks, IRIs and literals. Signed term
+An ORDER BY sets the primary ranks. A window over VALUES keeps input
+order within each rank. A direct signed quantity window visits objects
+in compact order within each rank. When different subjects with the same
+object can affect a cut, the scan uses the signed subject key too. With
+no ORDER BY, all members share the same rank. These choices can affect
+membership, a subsequent join or HAVING and even the final row count.
+Use `Request::explain` to check eligibility. A potentially observable cut
+without a supported input order or an order that determines the projected
+terms refuses before wallet access. LIMIT zero always discards every row.
+
+To reproduce the direct scan, build `sparq-core/compact-index`. For the
+default graph, intern the IRIs in raw UTF-8 order in a fresh `Dict`.
+Then intern the triples in N-Triples object spelling order and use
+`Graph::from_parts`. Preserve the named graphs with `Graph::extend_named`
+if needed. The predicate index visits object first, then subject.
+Ordinary numeric literals follow dictionary order. Canonical integers
+from zero through 1073741823 are inline and follow them in numeric order.
+For an object-only query, sorting the dataset by N-Triples object spelling
+then full N-Quads line and loading serially with `Graph::load_dataset_with_base`
+also gives this object order. Other index sets or dictionary assignments
+can visit a different member first. Use unique order keys for portability.
+
+For other full ordered releases, projected columns compare in order.
+Unbound sorts first, then blanks, IRIs and literals. Signed term
 identities break ties within each family. For a blank use the first
 column in the row containing that blank. The holder keeps its label private.
 A final reversible projection ordered by its sole output uses that output
-directly. CONSTRUCT cuts compare success and variable occurrences in template order.
-Use ground projections for cuts. DISTINCT keeps the best rank for a repeated
-projection, including when a key is hidden. REDUCED preserves duplicates.
-Inner ranks can determine a cut. Only outer ORDER BY controls release order.
+directly. DISTINCT keeps the best rank for a repeated projection, including
+when a key is hidden. REDUCED preserves duplicates. Only outer ORDER BY
+controls release order.
 
 `COUNT(*)` preserves pattern occurrences. `COUNT(DISTINCT *)` compares the visible
 bindings and ignores internal pattern witnesses. The default engine and the exact
@@ -54,14 +71,12 @@ which retains a missing operand as an error.
 An exhausted COALESCE is an expression error. IF uses the selected branch.
 For SUM or AVG an active error makes the aggregate unbound even with DISTINCT,
 except that AVG returns integer zero when COUNT is zero. DISTINCT uses RDF
-term identity across stored and computed values. GROUP_CONCAT sorts by identity
-before joining. Use ground operands for SAMPLE, MIN and MAX. Before any
-layout decision, every query form must rule out different RDF identities
-tying at an extremum. Use a fully bound canonical signed integer VALUES
-column. On the data path a FILTER may remove occurrences from that column,
-and a variable used as a group key has only one identity per group.
-An unconstrained private operand fails even if a particular wallet has
-no ties. HAVING and expressions outside the group can observe a choice.
+term identity across stored and computed values. Use ground operands for
+SAMPLE, MIN and MAX. A grouping key has one RDF identity per group. Other
+eligible extrema include direct VALUES columns of canonical integers or
+booleans and the signed quantity scans above. An unrelated read cannot
+establish an operand's order. A GROUP BY alias must be fresh, even with
+respect to an otherwise unbound bare key in the same clause.
 
 ## Numeric expressions
 
@@ -112,9 +127,10 @@ deterministic output or a supported proof.
 The v11 planner checks the original query before using the age shortcut,
 rebuilding a setup or choosing a layout. On every form and schema omit
 VERSION or use only `1.1`. ADJUST calls refuse even in a skipped arm of a
-data-reading query. The exact planner retains the original request bytes
-and decodes `\u` and `\U` codepoints before nesting, VERSION and syntax
-checks. A substitution that creates another codepoint escape refuses.
+data-reading query. The exact planner passes the original bytes to the
+production parser. Use `\u` and `\U` codepoint escapes in strings and
+IRI references only. They refuse outside those tokens, including in
+comments. An escaped backslash inside a literal remains literal data.
 Both source nesting and algebra depth, including expressions and paths,
 are limited to 96. A data read goes to ordinary lowering.
 
@@ -219,11 +235,10 @@ refuses admission. Use a positive minimum for Boolean values projected
 with AND, OR, IF or NOT. AND and OR combining FILTER tests alone do not
 impose this minimum. An evaluated NOT test does.
 
-For closed MIN and MAX on every schema use a variable directly over
-VALUES with bound canonical `xsd:integer` terms in the signed 64-bit range. For example, `MIN(?x)` over `VALUES ?x { 1 2 1 }` qualifies.
-Other inputs are refused before evaluation because an equal-value tie
-could change a later expression such as HAVING. This restriction keeps
-the same RDF term regardless of which equal occurrence wins.
+For closed MIN and MAX use a direct VALUES column of bound canonical
+`xsd:integer` terms in the signed 64-bit range, or a bound boolean column
+on the circuit table path. For example, `MIN(?x)` over `VALUES ?x { 1 2 1 }`
+qualifies. The structural native preview remains narrower.
 Closed projections also support Unicode case mapping, numeric casts,
 floating-point expressions and relative IRIs with BASE.
 

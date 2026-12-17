@@ -5,6 +5,7 @@ use spargebra::term::GroundTerm;
 
 mod nesting;
 mod reads;
+pub(in crate::plan) use reads::{boolean_extremum, extremum_page};
 #[cfg(test)]
 mod tests;
 mod v11;
@@ -12,6 +13,28 @@ mod v11;
 const DEPTH: usize = 96;
 const MAX_ROWS: usize = 256;
 const MAX_COLUMNS: usize = 16;
+
+// SAMPLE discloses a member, not the absence of any earlier private
+// member. A ground existence condition enables the whole public table
+// or none of it. A correlated condition could mask individual rows.
+pub(in crate::plan) fn public_sample_input(mut g: &G) -> bool {
+    while let G::Filter {
+        expr: E::Exists(pattern),
+        inner,
+    } = g
+    {
+        if !matches!(pattern.as_ref(), G::Bgp { .. }) {
+            return false;
+        }
+        let mut ground = true;
+        pattern.on_in_scope_variable(|_| ground = false);
+        if !ground {
+            return false;
+        }
+        g = inner;
+    }
+    !reads::access(g).reads
+}
 
 /// Structural preview only. Success neither admits a proof request nor checks
 /// expression costs, engine output, evidence, or the wallet.
@@ -116,10 +139,10 @@ fn parse(text: &str) -> Result<(Query, Vec<String>)> {
     if text.len() > MAX_QUERY_BYTES || text.contains("\\u") || text.contains("\\U") {
         return Err(NO);
     }
-    parse_decoded(text)
+    parse_source(text)
 }
 
-fn parse_decoded(text: &str) -> Result<(Query, Vec<String>)> {
+fn parse_source(text: &str) -> Result<(Query, Vec<String>)> {
     nesting::check(text)?;
     sparq_engine::parse_versioned_query(SparqlParser::new().with_preserved_path_sequences(), text)
         .map_err(|_| NO)
@@ -132,17 +155,22 @@ pub(crate) struct ExactQuery<'a> {
     pub(in crate::plan) query: Query,
     pub(in crate::plan) versions: Vec<String>,
     pub(in crate::plan) inspect: bool,
-    pub(in crate::plan) sliced: bool,
+    pub(crate) sliced: bool,
 }
 
 impl<'a> ExactQuery<'a> {
+    #[cfg(test)]
     pub(crate) fn parse(source: &'a str) -> Result<Self> {
+        Self::parse_for(source, sparq_merkle_suite::columns::SCHEMA)
+    }
+
+    pub(crate) fn parse_for(source: &'a str, profile: u64) -> Result<Self> {
         // Bound and authenticate the original bytes. Scan and parse the
-        // same decoded input, including for the age shortcut and reload.
+        // same raw input, including for the age shortcut and reload.
         if source.len() > MAX_QUERY_BYTES {
             return Err(NO);
         }
-        let (query, versions) = parse_decoded(&nesting::decode(source)?)?;
+        let (query, versions) = parse_source(source)?;
         if versions.iter().any(|v| v != "1.1") {
             return Err(NO);
         }
@@ -158,7 +186,7 @@ impl<'a> ExactQuery<'a> {
             | Query::Describe { .. } => return Err(NO),
             Query::Construct { pattern, .. } | Query::Ask { pattern, .. } => (pattern, false),
         };
-        let access = reads::access(pattern);
+        let access = reads::access_for(pattern, profile);
         // Semantics and request policy apply before deciding whether the
         // native evaluator can run. In particular EXISTS cannot bypass
         // the identity check or move a graph read onto an empty graph.

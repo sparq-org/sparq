@@ -238,8 +238,6 @@ pub(crate) struct Release {
     pub positions: Vec<Fr>,
     pub words: Vec<Fr>,
     pub labels: Vec<Fr>,
-    // Holder-only witness, never part of the statement words.
-    pub samples: Vec<usize>,
 }
 impl Program {
     fn run_width(&self) -> usize {
@@ -380,7 +378,6 @@ impl Program {
             positions: vec![Fr::from(0); self.root.bound],
             words,
             labels: vec![Fr::from(0); self.label_capacity],
-            samples: Vec::new(),
         })
     }
     pub fn blank(&self) -> Release {
@@ -434,9 +431,7 @@ impl Program {
         let rows = db.run(&Cs::None, self, &mut vec![])?;
         let answer = any(&rows).value()?;
         if self.names.is_none() && !self.construct() {
-            let mut release = self.blank();
-            release.samples = db.samples.into_inner();
-            return Ok((answer, release));
+            return Ok((answer, self.blank()));
         };
         let mut labels = std::collections::HashMap::new();
         let mut result = Select {
@@ -562,7 +557,6 @@ impl Program {
         for (dst, b) in release.labels.iter_mut().zip(map) {
             *dst = labels[&b];
         }
-        release.samples = db.samples.into_inner();
         Ok((answer, release))
     }
     pub fn enforce(
@@ -572,7 +566,6 @@ impl Program {
         r: &Release,
         words: &mut Vec<Wire>,
     ) -> Synth<Bit> {
-        db.samples.get_mut().extend(r.samples.iter().rev().copied());
         let rows = db.run(cs, self, words)?;
         if (self.text.is_some() && db.images.len() != rows.len())
             || (self.resolver.is_some() && db.references.len() != rows.len())

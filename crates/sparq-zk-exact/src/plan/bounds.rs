@@ -285,6 +285,7 @@ struct Analysis<'a>(
     &'a Node,
     u64,
     std::cell::RefCell<&'a mut ResourceReport>,
+    bool,
 );
 pub(super) fn check(program: &Program, report: &mut ResourceReport) -> Result<usize> {
     let vars = Analysis(
@@ -292,6 +293,7 @@ pub(super) fn check(program: &Program, report: &mut ResourceReport) -> Result<us
         &program.root,
         program.profile,
         std::cell::RefCell::new(report),
+        program.names.is_none() && !program.construct(),
     )
     .node(&program.root, &Domains::new())?;
     Ok(program
@@ -704,7 +706,7 @@ impl Analysis<'_> {
                 }
             }
             Op::Project(a) => out = self.node(a, &Domains::new())?,
-            Op::Slice(start, end, _, a) => {
+            Op::Slice(start, end, scan_order, a) => {
                 out = child(a)?;
                 // A single final tuple can label blanks by first occurrence
                 // within that tuple. For larger cuts, or a subquery reused in
@@ -718,6 +720,27 @@ impl Analysis<'_> {
                             .iter()
                             .all(|v| !out.get(v).is_some_and(|d| d.blank)),
                         "slice key may contain a blank node",
+                    )?;
+                }
+                // A cut is observable only if it can separate occurrences.
+                // A direct key over an IRI or plain string identifies the
+                // original term. Numeric or temporal value equality cannot.
+                if end > start && *start < a.live && (*start != 0 || *end < a.live) {
+                    let covered = n.projection.iter().all(|v| {
+                        out.get(v).is_none_or(|d| {
+                            a.projects_order_key(*v) && !d.typed && !d.blank && !d.tagged
+                        })
+                    });
+                    // A terminal ASK observes only existence. Projection
+                    // alone cannot make the surviving member observable.
+                    let mut root = self.1;
+                    while let Op::Project(inner) = &root.op {
+                        root = inner;
+                    }
+                    let existence_only = self.4 && std::ptr::eq(root, n);
+                    self.guard(
+                        existence_only || scan_order.is_some() || a.inline_window() || covered,
+                        "slice input order is not determined",
                     )?;
                 }
             }
@@ -778,6 +801,11 @@ impl Analysis<'_> {
                         .map(|e| self.expr(e, &vars))
                         .transpose()?
                         .unwrap_or_default();
+                    let single_choice = || {
+                        a.live <= 1
+                            || matches!(&agg.arg, Some(Expr::Term(Atom::Param(_))))
+                            || matches!(&agg.arg, Some(Expr::Term(Atom::Var(v))) if keys.contains(v))
+                    };
                     let d = match &agg.name {
                         F::Count => Domain::numeric(count as u128 * UNIT, 0)?,
                         F::Sum | F::Avg => {
@@ -816,6 +844,10 @@ impl Analysis<'_> {
                         }
                         F::Sample => {
                             self.guard(!x.blank, "aggregate choice may contain a blank node")?;
+                            self.guard(
+                                single_choice() || agg.public_sample,
+                                "SAMPLE may distinguish private members",
+                            )?;
                             x
                         }
                         F::GroupConcat { separator } => {
@@ -830,6 +862,10 @@ impl Analysis<'_> {
                                 "GROUP_CONCAT result bytes",
                                 size as u128,
                                 TEXT_BYTES as u128,
+                            )?;
+                            self.guard(
+                                single_choice() || a.inline_order(),
+                                "GROUP_CONCAT input order is not determined",
                             )?;
                             Domain::text(size, x.unicode || !sep.is_ascii())
                         }
@@ -860,6 +896,7 @@ fn divisor_at_the_remainder_boundary() {
         &program.root,
         program.profile,
         std::cell::RefCell::new(&mut report),
+        program.names.is_none() && !program.construct(),
     );
     assert!(analysis.average_divisor(8192).is_ok());
     assert!(analysis.average_divisor(8193).is_err());

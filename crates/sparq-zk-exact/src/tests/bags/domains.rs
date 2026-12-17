@@ -150,7 +150,7 @@ fn public_domains_and_lazy_branches() {
     }
 }
 #[test]
-fn canonical_choices_ignore_input_permutations() {
+fn inline_choices_follow_the_engine_on_both_input_permutations() {
     let doc = payments(1, 7);
     let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
     let c = Imported::import(&doc).unwrap();
@@ -177,17 +177,16 @@ fn canonical_choices_ignore_input_permutations() {
             .replace("('a' 3) ('b' 1)", "('b' 1) ('a' 3)");
         r.query.insert_str(0, PREFIX);
         let p = evaluate(&r, &[&c]);
-        compare(&oracle, &graph, &p);
-        assert_eq!(
-            p.statement.release.select,
-            evaluate(&oracle, &[&c]).statement.release.select
-        );
+        compare(&r, &graph, &p);
+        let original = evaluate(&oracle, &[&c]);
+        compare(&oracle, &graph, &original);
         constrained(&r, &p);
+        constrained(&oracle, &original);
     }
 }
 
 #[test]
-fn sample_uses_public_identity_or_a_private_eligible_occurrence() {
+fn sample_uses_the_first_inline_member_even_under_exists() {
     let doc = payments(1, 7);
     let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
     let credential = Imported::import(&doc).unwrap();
@@ -195,10 +194,7 @@ fn sample_uses_public_identity_or_a_private_eligible_occurrence() {
         let body = format!("VALUES ?x {{ {values} }}");
         let closed = req(&format!("SELECT (SAMPLE(?x) AS ?s) {{ {body} }}"), 1);
         let public = evaluate(&closed, &[&credential]);
-        assert_eq!(
-            public.statement.release.select.as_ref().unwrap().rows,
-            [vec![Some(oxrdf::Literal::from("a").into())]]
-        );
+        compare(&closed, &graph, &public);
         constrained(&closed, &public);
         let pattern = format!("{{ FILTER EXISTS {{ <urn:s0> :account <urn:a0> }} {body} }}");
         let request = req(&format!("SELECT (SAMPLE(?x) AS ?s) {pattern}"), 1);
@@ -209,13 +205,14 @@ fn sample_uses_public_identity_or_a_private_eligible_occurrence() {
         assert_eq!(result.variables, ["s"]);
         assert_eq!(result.rows.len(), 1);
         assert_eq!(eligible.rows.len(), 3);
-        assert!(eligible.rows.contains(&result.rows[0]));
+        assert_eq!(result.rows[0], eligible.rows[0]);
+        compare(&request, &graph, &relation);
         constrained(&request, &relation);
     }
 }
 
 #[test]
-fn unsorted_concat_uses_canonical_argument_order() {
+fn unsorted_concat_preserves_argument_order_and_multiplicity() {
     let r = req(
         "SELECT (GROUP_CONCAT(?x;SEPARATOR=',') AS ?s) { FILTER EXISTS { <urn:s0> :account <urn:a0> } VALUES ?x { 'c' 'a' 'b' 'a' } }",
         1,
@@ -231,12 +228,18 @@ fn unsorted_concat_uses_canonical_argument_order() {
         ))]]
     };
     assert_eq!(plain.rows, row("c,a,b,a"));
-    assert_eq!(result.rows, row("a,a,b,c"));
+    assert_eq!(result.rows, row("c,a,b,a"));
+    compare(&r, &graph, &p);
     let sorted = req(
         "SELECT (GROUP_CONCAT(?x;SEPARATOR=',') AS ?s) { FILTER EXISTS { <urn:s0> :account <urn:a0> } VALUES ?x { 'a' 'a' 'b' 'c' } }",
         1,
     );
-    compare(&sorted, &graph, &p);
+    let sorted_answer = evaluate(&sorted, &[&Imported::import(&doc).unwrap()]);
+    compare(&sorted, &graph, &sorted_answer);
+    assert_eq!(
+        sorted_answer.statement.release.select.unwrap().rows,
+        row("a,a,b,c")
+    );
     constrained(&r, &p);
 }
 
@@ -308,7 +311,18 @@ fn changing_hidden_subjects_preserves_canonical_choices() {
         "SELECT ?v { ?s :category ?v } LIMIT 1",
         "CONSTRUCT { <urn:out> :copy ?v } WHERE { ?s :category ?v } LIMIT 1",
     ] {
-        let r = req(query, 1);
+        let ambiguous = req(query, 1);
+        assert_eq!(
+            ambiguous.explain().first_failure.as_deref(),
+            Some("slice input order is not determined")
+        );
+        let r = req(
+            &query.replace(
+                "?s :category ?v",
+                "VALUES ?v { 'a' 'b' } FILTER EXISTS { ?s :category ?v }",
+            ),
+            1,
+        );
         let [a, b] = docs
             .each_ref()
             .map(|doc| evaluate(&r, &[&Imported::import(doc).unwrap()]));
@@ -515,7 +529,15 @@ fn projected_order_and_rebinding() {
         ("SELECT ?s { { SELECT ?s { ?s :amount ?k } ORDER BY ?k } }",true),
         ("SELECT ?s { { SELECT ?s { ?s :amount ?k } ORDER BY ?k } } LIMIT 1",false),
     ]{
-        let r=req(q,1);
+        let mut r=req(q,1);
+        if q.ends_with("LIMIT 1") {
+            assert_eq!(r.explain().first_failure.as_deref(), Some("slice input order is not determined"));
+            r.query = if same {
+                r.query.replace("?s :amount ?k", "VALUES ?k {3 2 1} FILTER EXISTS { ?s :amount ?k }")
+            } else {
+                r.query.replace("ORDER BY ?k", "ORDER BY ?k ?s")
+            };
+        }
         let [a,b]=docs.each_ref().map(|doc|{
             let p=check_result(&r,doc);
             constrained(&r,&p);
@@ -614,7 +636,7 @@ fn admission_precedes_selection() {
         .starts_with("presentation bytes"));
     for q in [
         "SELECT ?d { ?s <https://schema.org/birthDate> ?d } ORDER BY ?d",
-        "SELECT (GROUP_CONCAT(?n) AS ?v) { { SELECT ?n { ?s <https://schema.org/name> ?n } LIMIT 1 } }",
+        "SELECT (GROUP_CONCAT(?n) AS ?v) { { SELECT ?n { ?s <https://schema.org/name> ?n } ORDER BY ?n LIMIT 1 } }",
     ]{
         let r=req(q,1);
         assert!(r.admit(r.verification_key).is_ok(),"{q} {:?}",r.explain());
@@ -978,8 +1000,8 @@ fn zoned_milliseconds_preserve_order() {
 "#
         ));
         for q in [
-            "SELECT ?s { ?s :category ?v } ORDER BY ASC(?v) LIMIT 1",
-            "SELECT ?s { ?s :category ?v } ORDER BY DESC(?v) LIMIT 1",
+            "SELECT ?s { ?s :category ?v } ORDER BY ASC(?v) ?s LIMIT 1",
+            "SELECT ?s { ?s :category ?v } ORDER BY DESC(?v) ?s LIMIT 1",
             // Use the smaller ground page for a full matrix per group.
             "SELECT (MIN(?v) AS ?a) (MAX(?v) AS ?b) { ?s :amount ?v } GROUP BY ?v",
         ] {
@@ -1082,7 +1104,7 @@ fn public_promotion_widths_and_setup_budget() {
 
 #[test]
 fn setup_budget_matches_serialization() {
-    let r = req("SELECT ?x { ?s :amount ?x } LIMIT 1", 1);
+    let r = req("SELECT ?s { ?s :amount ?x } ORDER BY ?s LIMIT 1", 1);
     let report = r.explain();
     assert_eq!(report.first_failure, None);
     let setup = Setup::generate_for(&r).unwrap();
@@ -1165,7 +1187,22 @@ fn absolute_order_at_signed_limits() {
         assert_eq!(p.statement.release.select.as_ref().unwrap().rows, expected);
         if dir == "ASC" {
             r.query.push_str(" LIMIT 1 OFFSET 1");
-            let cut = check_result(&r, &doc);
+            assert_eq!(
+                r.explain().first_failure.as_deref(),
+                Some("slice input order is not determined")
+            );
+            let mut r = windows::window(&format!("ORDER BY {dir}(ABS(?x)) LIMIT 1 OFFSET 1"), 2);
+            let a = windows::issue(
+                2,
+                &[
+                    ("s0", &i64::MIN.to_string(), "integer"),
+                    ("s1", &i64::MAX.to_string(), "integer"),
+                ],
+            );
+            let b = windows::issue(3, &[("s2", "1", "integer")]);
+            let wallet = [&a, &b].map(|c| Imported::import(c).unwrap());
+            let cut = evaluate(&r, &[&wallet[0], &wallet[1]]);
+            compare(&r, &windows::reference(&[&a, &b]), &cut);
             constrained(&r, &cut);
             let setup = Setup::generate_for(&r).unwrap();
             let owner = setup.verifier().unwrap();
@@ -1173,9 +1210,15 @@ fn absolute_order_at_signed_limits() {
             let approved = HolderCache::default()
                 .prefetch(owner.digest(), &setup.encode())
                 .unwrap();
-            let wallet = [Imported::import(&doc).unwrap()];
             let mut evidence = approved
-                .prove(&r, &r.domain, &wallet, |_| Some(0), |_, _| true)
+                .prove_many(
+                    &r,
+                    &r.domain,
+                    &wallet,
+                    &Inputs::default(),
+                    |_| Some(vec![0, 1]),
+                    |_, _| true,
+                )
                 .unwrap();
             owner.verify(&r, &evidence).unwrap();
             let rows = &mut evidence.select.as_mut().unwrap().rows;
@@ -1346,9 +1389,15 @@ fn comparison_cost_covers_nested_execution_and_key_words() {
     let r = n("CONSTRUCT { ?s :amount ?v } WHERE { ?s :amount ?v } LIMIT 1");
     assert_eq!(r.first_failure, None);
     // After the cut, graph DISTINCT compares all three RDF positions.
-    assert_eq!(r.comparison_bits, 8 * 3 * 250 + 28 * 3 * 2);
+    assert_eq!(
+        r.comparison_bits,
+        8 * (columns::table::QUANTITY_WORDS + columns::table::IRI_WORDS) * 250 + 28 * 3 * 2
+    );
     let r = n("SELECT ?v { GRAPH ?g { SELECT ?v { ?s :amount ?v } ORDER BY ?v LIMIT 1 } }");
-    assert_eq!(r.first_failure, None);
+    assert_eq!(
+        r.first_failure.as_deref(),
+        Some("slice input order is not determined")
+    );
     assert_eq!(r.comparison_bits, 5 * (6 * 247 + 4 * 251));
 }
 
@@ -1389,11 +1438,19 @@ fn aggregates_charge_each_masked_comparison_before_setup() {
         "GROUP_CONCAT(?v; separator='')",
         "?g <https://schema.org/name> ?v",
     );
-    // The early guard still counts an insertion for each pair in every group.
-    assert!(r.comparison_bits >= 16 * 120 * 250);
+    // Concatenation no longer sorts every group. It still charges group
+    // membership, the final window and every possible output byte.
+    assert_eq!(r.comparison_bits, 16 * 16 * 2 + 16 * 251);
+    assert_eq!(
+        r.first_failure.as_deref(),
+        Some("GROUP_CONCAT result bytes 192 > 12")
+    );
     assert_eq!(r.setup_bytes, 0);
     let r = preview("SAMPLE(?v)", "?g :amount ?v");
-    assert_eq!(r.first_failure, None);
+    assert_eq!(
+        r.first_failure.as_deref(),
+        Some("SAMPLE may distinguish private members")
+    );
     assert_eq!(r.comparison_bits, 8 * 8 * 2 + 8 * 251);
 }
 
@@ -1410,7 +1467,10 @@ fn construct_cuts_charge_the_final_template_once() {
     let body="?s :amount ?v . VALUES (?a ?b ?c ?d ?e) { (1 1 1 1 1) (2 2 2 2 2) (3 3 3 3 3) (4 4 4 4 4) }";
     let r = cut("<urn:out> :copy ?v", body);
     assert_eq!(r.comparison_bits, 496 * (2 * 250 + 3 * 2));
-    assert_eq!(r.first_failure, None);
+    assert_eq!(
+        r.first_failure.as_deref(),
+        Some("slice input order is not determined")
+    );
     let r = cut(
         "?s :copy ?v . ?s :tag ?v . ?s :again ?v",
         "?s :amount ?v . VALUES ?a { 1 2 3 4 }",
@@ -1422,7 +1482,10 @@ fn construct_cuts_charge_the_final_template_once() {
         "{ SELECT ?s ?v WHERE { ?s :amount ?v } LIMIT 2 }",
     );
     assert_eq!(r.comparison_bits, 28 * (2 * 251 + 3 * 250 + 3 * 2));
-    assert_eq!(r.first_failure, None);
+    assert_eq!(
+        r.first_failure.as_deref(),
+        Some("slice input order is not determined")
+    );
 }
 
 #[test]

@@ -1,70 +1,36 @@
 //! Bound source nesting before PEG parsing. This pass only counts delimiters.
 //! The parser still validates the tokens and the algebra has its own limit.
 use super::{Result, DEPTH, NO};
-use std::borrow::Cow;
 
-// SPARQL 1.1 codepoints are substituted before tokenization. A codepoint
-// can open a group, end a comment or even spell a VERSION keyword. Decode
-// once, independently of the linked parser's optional preprocessing pass.
-pub(super) fn decode(source: &str) -> Result<Cow<'_, str>> {
-    let mut rest = source;
-    let mut decoded = String::new();
-    while let Some(i) = rest
-        .as_bytes()
-        .windows(2)
-        .position(|pair| matches!(pair, b"\\u" | b"\\U"))
-    {
-        decoded.push_str(&rest[..i]);
-        let width = if rest.as_bytes()[i + 1] == b'u' { 4 } else { 8 };
-        let end = i + 2 + width;
-        let Some(hex) = rest
-            .get(i + 2..end)
-            .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
-        else {
-            // Leave non-escapes to the grammar (comments, escaped
-            // backslashes). Some parsers also accept a leading plus.
-            if rest[i + 2..].starts_with('+') {
-                return Err(NO);
-            }
-            decoded.push_str(&rest[i..i + 2]);
-            rest = &rest[i + 2..];
-            continue;
-        };
-        let value = u32::from_str_radix(hex, 16).map_err(|_| NO)?;
-        decoded.push(char::from_u32(value).ok_or(NO)?);
-        rest = &rest[end..];
-    }
-    if rest.len() == source.len() {
-        return Ok(Cow::Borrowed(source));
-    }
-    decoded.push_str(rest);
-    // Reject a newly synthesized escape before a linked parser can
-    // substitute it again, including across a substitution boundary.
-    for (i, _) in decoded.match_indices('\\') {
-        let width = match decoded.as_bytes().get(i + 1) {
-            Some(b'u') => 4,
-            Some(b'U') => 8,
-            _ => continue,
-        };
-        if decoded
-            .get(i + 2..i + 2 + width)
-            .is_some_and(|s| u32::from_str_radix(s, 16).is_ok())
-        {
-            return Err(NO);
-        }
-    }
-    Ok(Cow::Owned(decoded))
+// The production grammar decodes UCHAR inside strings and IRIREFs. Never
+// rewrite a backslash, including the second half of an escaped backslash.
+// Reject codepoint substitutions outside those tokens, even in comments.
+fn codepoint(bytes: &[u8]) -> Option<usize> {
+    let width = match bytes.get(1)? {
+        b'u' => 4,
+        b'U' => 8,
+        _ => return None,
+    };
+    (bytes.first() == Some(&b'\\') && bytes.get(2..2 + width)?.iter().all(u8::is_ascii_hexdigit))
+        .then_some(width + 2)
 }
 
 pub(super) fn check(text: &str) -> Result<()> {
     let mut bytes = text.as_bytes();
     let mut depth = 0usize;
     while let Some((&b, rest)) = bytes.split_first() {
+        if b == b'\\' && codepoint(bytes).is_some() {
+            return Err(NO);
+        }
         bytes = rest;
         match b {
             b'#' => {
                 let end = rest.iter().position(|b| matches!(b, b'\r' | b'\n'));
-                bytes = &rest[end.unwrap_or(rest.len())..];
+                let (comment, tail) = rest.split_at(end.unwrap_or(rest.len()));
+                if (0..comment.len()).any(|i| codepoint(&comment[i..]).is_some()) {
+                    return Err(NO);
+                }
+                bytes = tail;
             }
             b'\'' | b'"' => bytes = quoted(rest, b)?,
             // PN_LOCAL_ESC can escape parentheses, apostrophes and '#'.
@@ -101,13 +67,19 @@ pub(super) fn check(text: &str) -> Result<()> {
 }
 
 fn iri_end(bytes: &[u8]) -> Option<usize> {
-    for (i, &c) in bytes.iter().enumerate() {
+    let mut i = 0;
+    while let Some(&c) = bytes.get(i) {
+        if c == b'\\' {
+            i += codepoint(&bytes[i..])?;
+            continue;
+        }
         if c == b'>' {
             return Some(i + 1);
         }
         if c <= b' ' || b"<\"{}|^`\\".contains(&c) {
             return None;
         }
+        i += 1;
     }
     None
 }

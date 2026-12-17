@@ -68,8 +68,9 @@ impl Database {
                     .collect::<Result<Vec<_>>>()?,
             );
         }
-        // Rank is the number strictly before this row. Ties remain tied
-        // until projection determines the canonical secondary key.
+        // VALUES has a public encounter order. In an equal-key pair j
+        // precedes i, including when a hidden key is later projected away.
+        let stable = source.inline_order();
         for i in 0..rows.len() {
             for j in 0..i {
                 let mut eq = Bit::TRUE;
@@ -88,18 +89,23 @@ impl Database {
                 }
                 let both = &rows[i].live & &rows[j].live;
                 rows[j].order += Wire::from(&both & &before);
-                rows[i].order += Wire::from(both & !(before | eq));
+                let after = if stable { !before } else { !(before | eq) };
+                rows[i].order += Wire::from(both & after);
             }
         }
         Ok(())
     }
 }
 
-// Canonical secondary order is over released term identities. Blank
-// labels are private, so only their presence contributes a key. All
-// encoded ids (including scoped ones) are below 2^249.
-pub(super) fn identity(x: &Cell) -> Result<Wire> {
-    x.is(BLANK)?.select(&constant(1), &x.id)
+// Signed object keys are fixed-width sequences of big-endian words.
+pub(super) fn lex_before(a: &[Wire], b: &[Wire]) -> Result<Bit> {
+    let mut less = Bit::FALSE;
+    let mut equal = Bit::TRUE;
+    for (x, y) in a.iter().zip(b) {
+        less |= &equal & before(x, y)?;
+        equal &= x.is_eq(y)?;
+    }
+    Ok(less)
 }
 pub(super) fn before(a: &Wire, b: &Wire) -> Result<Bit> {
     less_at_width(a, b, 250)
@@ -145,6 +151,7 @@ pub(super) fn slice(
     ordered: bool,
     keys: &[Vec<Wire>],
     bits: usize,
+    rank_by_scan: bool,
 ) -> Result<()> {
     if start >= end {
         for row in rows {
@@ -208,6 +215,11 @@ pub(super) fn slice(
         }
     }
     for (r, rank) in rows.iter_mut().zip(ranks) {
+        // A projection including a subject can distinguish two members
+        // of one numeric rank. Authenticate their relative order as well.
+        if ordered && rank_by_scan {
+            r.order = rank.clone();
+        }
         r.live &=
             !small_lt(&rank, &constant(start as u64))? & small_lt(&rank, &constant(end as u64))?;
     }

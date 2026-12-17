@@ -81,6 +81,11 @@ struct Aggregate {
     solution: Scope,
     arg: Option<Expr>,
     distinct: bool,
+    // Part of structural equality, so setup cannot substitute a different
+    // page or the identity-only comparison for a quantity extremum.
+    quantity_page: Option<usize>,
+    encounter_ties: bool,
+    public_sample: bool,
 }
 #[derive(Debug, Clone, PartialEq)]
 enum Binary {
@@ -89,6 +94,16 @@ enum Binary {
     Optional(Option<Test>),
     Minus,
     Union,
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScanOrder {
+    page: usize,
+    subject: bool,
+}
+impl ScanOrder {
+    fn width(self) -> usize {
+        table::QUANTITY_WORDS + usize::from(self.subject) * table::IRI_WORDS
+    }
 }
 #[derive(Debug, Clone, PartialEq)]
 enum Op {
@@ -100,7 +115,7 @@ enum Op {
     Extend(Var, Expr, Box<Node>),
     Order(Vec<(Expr, bool)>, Box<Node>),
     Distinct(Box<Node>),
-    Slice(usize, usize, Option<usize>, Box<Node>),
+    Slice(usize, usize, Option<ScanOrder>, Box<Node>),
     Hide(Var, Vec<Atom>, Box<Node>),
     Closure(Atom, Atom, Var, Var, bool, bool, Box<Node>),
     Construct(Vec<[Template; 3]>, Box<Node>),
@@ -899,36 +914,20 @@ impl<'a> Compiler<'a> {
     }
     // Every candidate in every physical group runs the same comparisons,
     // including dead rows and duplicate groups.
-    fn aggregate_cost(
-        &mut self,
-        name: &F,
-        public_source: bool,
-        rows: usize,
-        groups: usize,
-        distinct: bool,
-    ) -> Result<()> {
+    fn aggregate_cost(&mut self, aggregate: &Aggregate, rows: usize, groups: usize) -> Result<()> {
         let candidates = rows * groups;
-        let work = match name {
-            // Closed expressions may still compare public term keys.
-            // A private draw checks eligibility and selects a complete cell.
-            F::Sample if public_source => {
-                self.report.comparisons(candidates, 250)?;
-                8
-            }
+        let work = match aggregate.name {
             F::Sample => 8,
             F::Min | F::Max => {
-                self.report.comparisons(candidates, 2 * 250)?;
-                32
+                let words = aggregate.quantity_page.map_or(1, |_| table::QUANTITY_WORDS);
+                self.report.comparisons(candidates, (1 + words) * 250)?;
+                16 * (1 + words)
             }
-            F::GroupConcat { .. } => {
-                self.report
-                    .comparisons(candidates * rows.saturating_sub(1) / 2, 250)?;
-                129 + rows * 8
-            }
+            F::GroupConcat { .. } => 129 + rows * 8,
             _ => 1,
         };
         self.charge(candidates * work)?;
-        if distinct {
+        if aggregate.distinct {
             self.charge(rows * rows)?;
         }
         Ok(())
@@ -1162,10 +1161,9 @@ impl<'a> Compiler<'a> {
                     } else {
                         bound * bound
                     };
-                    quantity_page = a.projected_quantity(self.profile);
-                    let width = template_width.unwrap_or_else(|| {
-                        quantity_page.map_or(schema.len(), |_| table::QUANTITY_WORDS)
-                    });
+                    quantity_page = a.scan_order(self.profile);
+                    let width = quantity_page
+                        .map_or(template_width.unwrap_or(schema.len()), ScanOrder::width);
                     let comparisons = if *start == 0 && end == 1 {
                         bound
                     } else {
@@ -1300,14 +1298,39 @@ impl<'a> Compiler<'a> {
                         let width = if arg.is_some() { 1 } else { solution.len() };
                         self.pair_cost(a.bound, width + keys.len())?;
                     }
-                    self.aggregate_cost(&name, a.reads.is_empty(), a.bound, bound, distinct)?;
-                    aggs.push(Aggregate {
+                    let quantity_page = public::extremum_page(inner, variables, agg, self.profile)?;
+                    if let Some(page) = quantity_page {
+                        // The signed key at i belongs to operand i only for
+                        // a direct default-graph scan with in-place masks.
+                        let Some(Expr::Term(Atom::Var(v))) = &arg else {
+                            return Err(NO);
+                        };
+                        if a.quantity_column(*v, self.profile) != Some(page) {
+                            return Err(NO);
+                        }
+                    }
+                    let encounter_ties = public::boolean_extremum(inner, agg);
+                    if encounter_ties && !a.inline_order() {
+                        return Err(NO);
+                    }
+                    let public_sample = name == F::Sample
+                        && matches!(&arg, Some(Expr::Term(Atom::Var(v))) if a.schema.contains(v))
+                        && a.graph.is_none()
+                        && a.correlation.is_empty()
+                        && a.inline_order()
+                        && public::public_sample_input(inner);
+                    let aggregate = Aggregate {
                         out,
                         solution,
                         name,
                         arg,
                         distinct,
-                    });
+                        quantity_page,
+                        encounter_ties,
+                        public_sample,
+                    };
+                    self.aggregate_cost(&aggregate, a.bound, bound)?;
+                    aggs.push(aggregate);
                 }
                 self.build(
                     c,
@@ -1331,6 +1354,42 @@ impl Atom {
     }
 }
 impl Node {
+    // These operators mask or decorate each original occurrence in place.
+    // Even a graph-dependent filter cannot reorder an inline VALUES table.
+    fn inline_order(&self) -> bool {
+        match &self.op {
+            Op::Values(_) => true,
+            Op::Filter(_, a) | Op::Project(a) | Op::Extend(_, _, a) | Op::Distinct(a) => {
+                a.inline_order()
+            }
+            _ => false,
+        }
+    }
+
+    fn inline_window(&self) -> bool {
+        match &self.op {
+            Op::Order(_, a) => a.inline_order(),
+            Op::Filter(_, a) | Op::Project(a) | Op::Extend(_, _, a) | Op::Distinct(a) => {
+                a.inline_window()
+            }
+            _ => self.inline_order(),
+        }
+    }
+
+    // An inherited rank still refers to its old operand if a subquery
+    // hides the key and a later BIND reuses its name.
+    fn projects_order_key(&self, v: Var) -> bool {
+        match &self.op {
+            Op::Order(keys, _) => keys
+                .iter()
+                .any(|(e, _)| matches!(e, Expr::Term(Atom::Var(k)) if *k == v)),
+            Op::Extend(k, _, a) => *k != v && a.projects_order_key(v),
+            Op::Project(a) => self.schema.contains(&v) && a.projects_order_key(v),
+            Op::Filter(_, a) | Op::Slice(_, _, _, a) | Op::Distinct(a) => a.projects_order_key(v),
+            _ => false,
+        }
+    }
+
     // The row at index i of a direct default-graph scan opens the
     // subject key at exactly i. A join or permutation loses that fact.
     fn subject_page(&self, e: &Expr) -> Option<usize> {
@@ -1343,6 +1402,41 @@ impl Node {
             _ => None,
         }
     }
+    // The compact POS index visits objects first, then subjects. A
+    // projected object alone cannot distinguish equal-object occurrences.
+    // Other projections need both keys. DISTINCT on a hidden object can
+    // lose its first occurrence, so do not assume alignment through it.
+    fn scan_order(&self, profile: u64) -> Option<ScanOrder> {
+        if let Some(page) = self.projected_quantity(profile) {
+            return Some(ScanOrder {
+                page,
+                subject: false,
+            });
+        }
+        let mut scan = self;
+        if let Op::Project(child) = &scan.op {
+            scan = child;
+        }
+        if let Op::Order(_, child) = &scan.op {
+            scan = child;
+        }
+        while let Op::Filter(_, child) = &scan.op {
+            scan = child;
+        }
+        let Op::Scan(_, [Atom::Var(s), _, Atom::Var(v)]) = &scan.op else {
+            return None;
+        };
+        let page = scan.quantity_column(*v, profile)?;
+        if self.projection.as_slice() == [*s] && self.projects_order_key(*s) {
+            // A direct subject key already resolves every visible tie.
+            return None;
+        }
+        (*s != *v && table::ordered_subject(page, profile)).then_some(ScanOrder {
+            page,
+            subject: true,
+        })
+    }
+
     // A direct projection and an optional rank annotation preserve the
     // physical scan indices. At equal ranks only the projected object
     // may break the tie, regardless of subject or wallet position.
@@ -1447,7 +1541,13 @@ impl Program {
         profile: u64,
         report: &mut ResourceReport,
     ) -> Result<Self> {
-        Self::compile_parsed(ExactQuery::parse(source)?, slots, max, profile, report)
+        Self::compile_parsed(
+            ExactQuery::parse_for(source, profile)?,
+            slots,
+            max,
+            profile,
+            report,
+        )
     }
 
     pub(crate) fn compile_parsed(
@@ -1493,9 +1593,7 @@ impl Program {
                 None,
             ) {
                 Ok(lowered) => {
-                    let checked = native.confirm(lowered)?;
-                    if native.ordinary {
-                        *report = ordinary;
+                    if let Some(checked) = native.check_ordinary(lowered, ordinary, report)? {
                         return Ok(checked);
                     }
                 }

@@ -405,7 +405,6 @@ fn version_policy_precedes_shortcut_reads_and_setup() {
             "VERSION '1.1'",
             "VERSION '1.1' VERSION \"1.1\"",
             r"VERSION '1.\u0031'",
-            r"\u0056ERSION '\U00000031.1'",
         ] {
             assert!(Plan::with_schema(&format!("{label} {age}"), 1, 64, schema)
                 .unwrap()
@@ -421,6 +420,7 @@ fn version_policy_precedes_shortcut_reads_and_setup() {
         "CONSTRUCT { <urn:s> <urn:p> 1 } WHERE {}",
     ] {
         for label in [
+            r"\u0056ERSION '\U00000031.1'",
             "VERSION '1.2'",
             "VERSION '1.2-basic'",
             "VERSION '1.3'",
@@ -457,18 +457,18 @@ fn version_policy_precedes_shortcut_reads_and_setup() {
 }
 
 #[test]
-fn escaped_source_is_checked_once_before_tokenization() {
+fn escaped_tokens_use_the_production_grammar_on_the_original_bytes() {
     for (escaped, plain) in [
         (
             r#"ASK { ?x <urn:payments:p> "A\u0041"@en }"#,
             r#"ASK { ?x <urn:payments:p> "AA"@en }"#,
         ),
         (
-            r#"\u0053ELECT (\u0027\u00E9\U0001F603\u0027 AS ?v) \u007b\u007d"#,
+            r"SELECT ('\u00E9\U0001F603' AS ?v) {}",
             "SELECT ('é😃' AS ?v) {}",
         ),
         (
-            r"\u0023 comment \u000aVERSION '1.1' SELECT (<urn:\u00E9> AS ?v) {}",
+            r"VERSION '1.1' SELECT (<urn:\u00E9> AS ?v) {}",
             "VERSION '1.1' SELECT (<urn:é> AS ?v) {}",
         ),
     ] {
@@ -485,22 +485,23 @@ fn escaped_source_is_checked_once_before_tokenization() {
             r"\U00000029".repeat(n)
         )
     };
-    ExactQuery::parse(&wrap(DEPTH - 1)).unwrap();
+    refuse_live(&wrap(DEPTH - 1));
     refuse_live(&wrap(DEPTH));
+    for q in [
+        r"\u0053ELECT (1 AS ?x) {}",
+        r"SELECT ?x \u007b VALUES ?x { 1 } }",
+        r"ASK { FILTER(1 < 2) } # \U00000041",
+        "ASK { VALUES ?x {1} # \\u000A FILTER(false)\n}",
+    ] {
+        refuse_live(q);
+    }
     let text = format!(r"SELECT ('{}' AS ?v) {{}}", r"\u0028".repeat(DEPTH + 1));
     ExactQuery::parse(&text).unwrap();
     refuse_live(&format!(
         "ASK {{}} # {}",
         r"\u0041".repeat(MAX_QUERY_BYTES / 6)
     ));
-    for invalid in [
-        r"\u12",
-        r"\u+041",
-        r"\u0éé",
-        r"\uD800",
-        r"\U00110000",
-        r"\u005cu0031",
-    ] {
+    for invalid in [r"\u12", r"\u+041", r"\u0éé", r"\uD800", r"\U00110000"] {
         refuse_live(&format!("SELECT ('{invalid}' AS ?x) {{}}"));
     }
 }

@@ -15,6 +15,8 @@ fn group_aliases_must_introduce_fresh_variables() {
         "(?x AS ?x)",
         "(?x AS ?k) (?y AS ?k)",
         "(?x AS ?k) (?k AS ?k)",
+        "?k (?x AS ?k)",
+        "(?x AS ?k) ?k",
     ] {
         for input in [
             "VALUES (?x ?y) {(1 1)(2 1)}",

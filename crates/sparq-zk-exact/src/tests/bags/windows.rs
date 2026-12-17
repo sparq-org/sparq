@@ -1,10 +1,11 @@
 //! Quantity windows use a public dictionary order within each rank.
 mod aggregates;
+mod extrema;
 mod products;
 mod promotion;
 use super::*;
 
-fn issue(salt: u8, facts: &[(&str, &str, &str)]) -> Credential {
+pub(super) fn issue(salt: u8, facts: &[(&str, &str, &str)]) -> Credential {
     issue_page("p", salt, facts)
 }
 
@@ -123,7 +124,7 @@ fn ordered_quantity_cut_binds_the_winning_spelling() {
     assert!(!valid(&t, repack(&first, select)));
 }
 
-fn window(suffix: &str, slots: u8) -> Request {
+pub(super) fn window(suffix: &str, slots: u8) -> Request {
     let mut r = req(&format!("SELECT ?x {{ ?s :p ?x }} {suffix}"), slots);
     for k in &mut r.issuers {
         k.schema = columns::NUMERIC_SCHEMA;
@@ -135,7 +136,7 @@ fn window(suffix: &str, slots: u8) -> Request {
 // Build the reference independently of the signed index and proof.
 // Numeric literals can only occur as objects. The serial loader interns
 // ordinary literals in first-occurrence order and assigns inline IDs itself.
-fn reference(docs: &[&Credential]) -> sparq_core::Graph {
+pub(super) fn reference(docs: &[&Credential]) -> sparq_core::Graph {
     let data = columns::dataset(docs, &[3; 32], METHOD).unwrap();
     let mut lines = data
         .iter()
@@ -550,76 +551,48 @@ fn graph_fanout_distinguishes_issuer_padding() {
 }
 
 #[test]
-fn private_sample_accepts_each_member_without_ranking_the_others() {
-    // Lexical order, arithmetic order and the inline integer range disagree.
-    let a = issue(
-        1,
-        &[
-            ("s", "-9223372036854775808", "integer"),
-            ("s", "1", "integer"),
-        ],
-    );
-    let b = issue(2, &[("s", "-1", "integer"), ("s", "2", "integer")]);
-    let plain = reference(&[&a, &b]);
-    let docs = [&a, &b].map(|doc| Imported::import(doc).unwrap());
-    let mut r = window("", 2);
-    r.query = format!("{PREFIX}SELECT (SAMPLE(?x) AS ?v) {{ ?s :p ?x }}");
-    assert_eq!(r.explain().comparison_bits, 0);
-    let t = local(r.shape().unwrap());
-    let members = sparq_engine::query(&plain, &format!("{PREFIX}SELECT ?x {{ ?s :p ?x }}"))
-        .unwrap()
-        .rows;
-    assert_eq!(members.len(), 4);
-    for selected in [[&docs[0], &docs[1]], [&docs[1], &docs[0]]] {
-        let p = evaluate(&r, &selected);
-        let select = p.statement.release.select.as_ref().unwrap();
-        assert!(members.contains(&select.rows[0]));
-        assert!(valid(&t, p.clone()));
-        for row in &members {
-            let id = columns::table::encode(row[0].as_ref().unwrap()).unwrap()[0];
-            let i = p
-                .slots
-                .iter()
-                .flat_map(|slot| &slot.table.pages[6])
-                .position(|x| x[3] == id)
-                .unwrap();
-            let mut chosen = select.clone();
-            chosen.rows[0] = row.clone();
-            let mut q = repack(&p, chosen);
-            q.statement.release.samples[0] = i;
-            assert!(valid(&t, q.clone()));
-            q.statement.release.samples[0] = (i + 1) % 4;
-            assert!(!valid(&t, q));
-        }
-        let mut wrong = select.clone();
-        wrong.rows[0][0] = Some(oxrdf::Literal::from(7).into());
-        assert!(!valid(&t, repack(&p, wrong)));
-        let mut altered = p.clone();
-        altered.slots[0].table.quantity_keys[6].swap(0, 1);
-        assert!(!valid(&t, altered));
-    }
+fn sample_cannot_reveal_a_bound_on_other_private_members() {
+    // Under the compact index the first object would be a dictionary
+    // minimum. Even a hidden eligibility mask over known terms could
+    // reveal which earlier terms were absent.
     for suffix in ["", "FILTER(?x > 0)", "FILTER(false)"] {
-        r.query =
-            format!("{PREFIX}SELECT (SAMPLE(?x) AS ?v) (COUNT(*) AS ?n) {{ ?s :p ?x {suffix} }}");
-        let p = evaluate(&r, &[&docs[0], &docs[1]]);
-        let members = sparq_engine::query(
-            &plain,
-            &format!("{PREFIX}SELECT ?x {{ ?s :p ?x {suffix} }}"),
-        )
-        .unwrap()
-        .rows;
-        let row = &p.statement.release.select.as_ref().unwrap().rows[0];
-        assert_eq!(
-            row[1],
-            Some(oxrdf::Literal::from(members.len() as i64).into())
-        );
-        if members.is_empty() {
-            assert_eq!(row[0], None);
-        } else {
-            assert!(members.contains(&vec![row[0].clone()]));
+        for distinct in ["", "DISTINCT"] {
+            let mut r = window("", 2);
+            r.query =
+                format!("{PREFIX}SELECT (SAMPLE({distinct} ?x) AS ?v) {{ ?s :p ?x {suffix} }}");
+            let report = r.explain();
+            assert_eq!(
+                report.first_failure.as_deref(),
+                Some("SAMPLE may distinguish private members")
+            );
+            assert_eq!(report.setup_bytes, 0);
+            assert!(matches!(
+                r.admit(r.verification_key),
+                Err(Error::UnsupportedQuery)
+            ));
         }
-        assert!(valid(&local(r.shape().unwrap()), p));
     }
+    let mut r = window("", 1);
+    r.query = format!(
+        "{PREFIX}SELECT (SAMPLE(?x) AS ?v) {{ VALUES ?x {{1 2}} FILTER EXISTS {{?s :p ?x}} }}"
+    );
+    assert_eq!(
+        r.explain().first_failure.as_deref(),
+        Some("SAMPLE may distinguish private members")
+    );
+
+    // A grouping key already has a single RDF identity per group.
+    r.query = format!("{PREFIX}SELECT (SAMPLE(?x) AS ?v) {{ ?s :p ?x }} GROUP BY ?x");
+    let doc = issue(1, &[("a", "1", "integer"), ("z", "01", "integer")]);
+    let p = evaluate(&r, &[&Imported::import(&doc).unwrap()]);
+    compare(&r, &reference(&[&doc]), &p);
+    let t = local(r.shape().unwrap());
+    assert!(valid(&t, p.clone()));
+    let mut other = p.statement.release.select.clone().unwrap();
+    assert_eq!(other.rows.len(), 2);
+    assert_ne!(other.rows[0], other.rows[1]);
+    other.rows[1] = other.rows[0].clone();
+    assert!(!valid(&t, repack(&p, other)));
 }
 
 #[test]
@@ -654,27 +627,26 @@ fn wide_amount_pages_use_the_same_tie_after_filtering() {
         );
         let full = sparq_engine::query(&plain, &format!("{PREFIX}{query}")).unwrap();
         assert_eq!(bag(&full.rows), bag(&expected));
-        for (start, len, suffix) in [
-            (0, 2, ""),
-            (0, 2, " LIMIT 2"),
-            (0, 1, " LIMIT 1"),
-            (1, 1, " OFFSET 1 LIMIT 1"),
-        ] {
+        for suffix in ["", " LIMIT 2", " LIMIT 1", " OFFSET 1 LIMIT 1"] {
             let mut r = req(&format!("{query}{suffix}"), 1);
             for issuer in &mut r.issuers {
                 issuer.schema = columns::WIDE_SCHEMA;
             }
+            if !suffix.is_empty() {
+                assert_eq!(
+                    r.explain().first_failure.as_deref(),
+                    Some("slice input order is not determined")
+                );
+                assert_eq!(r.explain().setup_bytes, 0);
+                continue;
+            }
             let p = evaluate(&r, &[&entry]);
             let answer = p.statement.release.select.as_ref().unwrap();
-            assert_eq!(answer.rows, expected[start..start + len]);
+            assert_eq!(answer.rows, expected);
             let t = local(r.shape().unwrap());
             assert!(valid(&t, p.clone()));
             let mut other = answer.clone();
-            if len == 1 {
-                other.rows[0] = expected[1 - start].clone();
-            } else {
-                other.rows.swap(0, 1);
-            }
+            other.rows.swap(0, 1);
             assert!(!valid(&t, repack(&p, other)));
         }
     }

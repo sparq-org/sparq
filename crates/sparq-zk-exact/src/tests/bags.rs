@@ -1,3 +1,4 @@
+mod choices;
 mod domains;
 mod projections;
 mod windows;
@@ -58,7 +59,6 @@ fn repack(p: &Relation, select: Select) -> Relation {
     let program = p.statement.shape.program.as_ref().unwrap();
     let mut release = program.release(Some(select)).unwrap();
     release.positions.clone_from(&p.statement.release.positions);
-    release.samples.clone_from(&p.statement.release.samples);
     release.labels.clone_from(&p.statement.release.labels);
     changed.statement.release = release;
     changed
@@ -389,7 +389,11 @@ fn admission_and_shape() {
         ("ASK FROM <urn:x> { ?s ?p ?o }", false),
         ("ASK { SERVICE <urn:x> { ?s ?p ?o } }", false),
         ("SELECT * { ?s ?p ?o } ORDER BY ?p", false),
-        ("SELECT * { ?s ?p ?o } LIMIT 1", true),
+        ("SELECT * { ?s ?p ?o } LIMIT 1", false),
+        (
+            "SELECT * { VALUES (?s ?p ?o) { (1 2 3) (4 5 6) } } LIMIT 1",
+            true,
+        ),
         ("SELECT DISTINCT ?x { ?s ?p ?x }", true),
         ("ASK { ?s ?p ?x . ?x ?a ?b . ?b ?c ?d }", false),
         ("ASK { ?s ?p ?x FILTER(RAND() > 0.5) }", false),
@@ -638,7 +642,7 @@ fn exchange_and_layout() {
     }
 }
 
-const ORDER: &str = "SELECT DISTINCT ?v { ?s :amount ?v } ORDER BY DESC(?v) LIMIT 2";
+const ORDER: &str = "SELECT DISTINCT ?s { ?s :amount ?v } ORDER BY DESC(?v) ASC(?s) LIMIT 2";
 const EMPTY_GRAPH: &str = "CONSTRUCT { ?s :copy ?v } WHERE { ?s :amount ?v FILTER(?v < 0) }";
 const GRAPH: &str =
     "CONSTRUCT { _:r :copy ?v . _:r :source ?s . <urn:all> :value ?v } WHERE { ?s :amount ?v }";
@@ -697,7 +701,7 @@ const MORE:&[&str]=&[
     r#"SELECT (CONCAT(LCASE(?s),"!") AS ?v) {VALUES ?s { "AB" "ABC" "BC" } FILTER(STRSTARTS(?s,"A") && STRENDS(?s,"C"))}"#,
     r#"SELECT (DAY(?d) AS ?d1) (MONTH(?d) AS ?m) (MINUTES(?d) AS ?n) (SECONDS(?d) AS ?s) (TZ(?d) AS ?z) (TIMEZONE(?d) AS ?t) { VALUES ?d { "2024-02-29T11:08:09Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> "2020-03-01T00:00:00"^^<http://www.w3.org/2001/XMLSchema#dateTime> } }"#,
     "CONSTRUCT { ?s :copy ?v . ?v :bad ?s . ?s ?v ?s . ?s :bad ?missing } WHERE { ?s :amount ?v }",
-    "CONSTRUCT { <urn:x> :copy ?v } WHERE { ?s :amount ?v } ORDER BY DESC(?v) LIMIT 1",
+    "CONSTRUCT { <urn:x> :copy ?s } WHERE { ?s :amount ?v } ORDER BY DESC(?v) ?s LIMIT 1",
 ];
 
 #[test]
@@ -1017,8 +1021,8 @@ fn selection_and_comparison_admission() {
         "ASK { OPTIONAL { ?s :account ?a } FILTER(!BOUND(?a)) }",
         "ASK { { SELECT ?s { ?s :amount ?v } LIMIT 1 } }",
         ORDER,
-        "SELECT ?s { ?s :amount ?v } ORDER BY ?v LIMIT 1",
-        "CONSTRUCT { ?s :x ?v } WHERE { ?s :amount ?v } ORDER BY ?v LIMIT 1",
+        "SELECT ?s { ?s :amount ?v } ORDER BY ?v ?s LIMIT 1",
+        "CONSTRUCT { ?s :x 1 } WHERE { ?s :amount ?v } ORDER BY ?v ?s LIMIT 1",
         "SELECT (EXISTS { ?s :amount ?v } AS ?hit) WHERE {}",
     ] {
         let mut r = req(q, 1);

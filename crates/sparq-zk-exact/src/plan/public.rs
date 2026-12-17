@@ -10,7 +10,7 @@ pub(crate) use classify::ExactQuery;
 pub use classify::{ClosedSelectPreview, SelectClassification};
 mod pattern;
 use budget::Budget;
-pub(super) use classify::check_order;
+pub(super) use classify::{boolean_extremum, check_order, extremum_page, public_sample_input};
 
 fn pure_node(e: &E, child: impl Fn(&E) -> bool) -> bool {
     use E::*;
@@ -65,8 +65,24 @@ pub(super) struct Closed {
 }
 
 impl Closed {
+    // A keyed fold still needs the independent lowering. Keep its costs
+    // when confirmation fails, or when this is the returned layout.
+    pub fn check_ordinary(
+        &self,
+        lowered: (Program, Option<Release>),
+        ordinary: ResourceReport,
+        report: &mut ResourceReport,
+    ) -> Result<Option<Program>> {
+        let checked = self.confirm(lowered);
+        if self.ordinary || checked.is_err() {
+            *report = ordinary;
+            return checked.map(Some);
+        }
+        Ok(None)
+    }
+
     // Only an independently lowered relation can check query semantics.
-    pub fn confirm(&self, (mut plan, answer): (Program, Option<Release>)) -> Result<Program> {
+    fn confirm(&self, (mut plan, answer): (Program, Option<Release>)) -> Result<Program> {
         if matches!(plan.root.op, Op::Values(_)) {
             return Err(NO);
         }
@@ -441,7 +457,19 @@ mod tests {
             assert_eq!(confirm(swapped), !ordered);
             let mut lost = release.clone();
             lost.select.as_mut().unwrap().rows.pop();
-            assert!(!confirm(lost));
+            assert!(!confirm(lost.clone()));
+            let mut failed = ResourceReport::default();
+            assert!(matches!(
+                native.check_ordinary((p.clone(), Some(lost)), report.clone(), &mut failed),
+                Err(Error::UnsupportedQuery)
+            ));
+            assert!(!report.steps.is_empty());
+            assert_eq!(failed.steps.len(), report.steps.len());
+            assert_eq!(
+                failed.steps.last().unwrap().operator,
+                report.steps.last().unwrap().operator
+            );
+            assert_eq!(failed.work, report.work);
             let mut header = release.clone();
             header.select.as_mut().unwrap().variables[0] = "z".into();
             assert!(!confirm(header));

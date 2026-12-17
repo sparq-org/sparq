@@ -107,7 +107,7 @@ fn extrema_cannot_change_having_by_switching_layout() {
                 "FILTER(true || EXISTS { ?a <urn:p> ?s })",
             ] {
                 let select = format!(
-                    "SELECT (1 AS ?x) {{ VALUES ?s {{ {values} }} {filter} }} HAVING (sameTerm({name}(?s), false))"
+                    "SELECT (1 AS ?x) {{ VALUES ?raw {{ {values} }} BIND(?raw AS ?s) {filter} }} HAVING (sameTerm({name}(?s), false))"
                 );
                 for q in [
                     format!("{prefix} {select}"),
@@ -449,6 +449,7 @@ fn cuts_keep_positive_minimum_for_every_schema() {
                     .unwrap_or_else(|e| panic!("{q} {schema} {e:?}"));
                 assert_eq!(plan.program.unwrap().requires_selection, !tail.is_empty());
                 r.min_credentials = 0;
+                take_preparation_count();
                 if tail.is_empty() {
                     r.admit(r.verification_key).unwrap();
                 } else {
@@ -458,8 +459,44 @@ fn cuts_keep_positive_minimum_for_every_schema() {
                         "{q} {schema}"
                     );
                     assert_eq!(r.explain().setup_bytes, 0);
+                    assert_eq!(take_preparation_count(), 0, "{q} {schema}");
                 }
             }
         }
     }
+}
+
+#[test]
+fn backslash_data_and_comment_boundaries_match_the_engine() {
+    let q = r#"ASK { FILTER("\\u005c" = "\\") }"#;
+    let graph = sparq_core::Graph::new();
+    assert!(!sparq_engine::ask(&graph, q).unwrap());
+    let mut r = request(q);
+    let setup = Setup::generate_for(&r).unwrap();
+    let owner = setup.verifier().unwrap();
+    r.verification_key = owner.digest();
+    let key = HolderCache::default()
+        .prefetch(owner.digest(), &setup.encode())
+        .unwrap();
+    let doc = issue("unrelated", "", columns::WIDE_SCHEMA);
+    let wallet = [Imported::import(&doc).unwrap()];
+    let p = evaluate(&r, &[&wallet[0]]);
+    compare(&r, &graph, &p);
+    assert!(!p.statement.answer);
+    let mut evidence = key
+        .prove(&r, &r.domain, &wallet, |_| Some(0), |_, _| true)
+        .unwrap();
+    owner.verify(&r, &evidence).unwrap();
+    assert!(!evidence.answer);
+    evidence.answer = true;
+    assert!(owner.verify(&r, &evidence).is_err());
+    let comment = "ASK { VALUES ?x {1} # \\u000A FILTER(false)\n}";
+    assert!(sparq_engine::ask(&graph, comment).unwrap());
+    let mut other = r.clone();
+    other.query = comment.into();
+    before_preparation(&other, "UnsupportedQuery");
+    assert_eq!(
+        owner.verify(&other, &evidence),
+        Err(Error::UnsupportedQuery)
+    );
 }

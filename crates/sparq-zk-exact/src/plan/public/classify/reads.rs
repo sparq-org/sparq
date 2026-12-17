@@ -14,6 +14,10 @@ pub(super) struct Access {
 // Walk iteratively, including operators outside the depth-limited unary
 // grammar. A structural limit must never masquerade as a data access.
 pub(super) fn access(pattern: &G) -> Access {
+    access_for(pattern, sparq_merkle_suite::columns::SCHEMA)
+}
+
+pub(super) fn access_for(pattern: &G, profile: u64) -> Access {
     let mut result = Access::default();
     let mut nodes = vec![(pattern, 1)];
     let mut expressions: Vec<(&E, usize)> = Vec::new();
@@ -82,11 +86,9 @@ pub(super) fn access(pattern: &G) -> Access {
                     for (_, aggregate) in aggregates {
                         match aggregate {
                             A::CountSolutions { .. } => (),
-                            A::FunctionCall { expr, name, .. } => {
-                                if matches!(name, F::Min | F::Max) {
-                                    result.ambiguous_extremum |=
-                                        !unique_choice(inner, variables, expr, name);
-                                }
+                            A::FunctionCall { expr, .. } => {
+                                result.ambiguous_extremum |=
+                                    extremum_page(inner, variables, aggregate, profile).is_err();
                                 expressions.push((expr, next));
                             }
                         }
@@ -146,18 +148,77 @@ pub(super) fn access(pattern: &G) -> Access {
     result
 }
 
-// A FILTER can remove occurrences, never add a different spelling. A
-// group key is already one RDF identity per group. In every other case
-// require a column whose possible ties are known identical before reading
-// any data. Even a projected constant can observe a tie through HAVING.
-fn unique_choice(mut input: &G, keys: &[Variable], expr: &E, name: &F) -> bool {
-    if matches!(expr, E::Variable(v) if keys.contains(v)) {
-        return true;
-    }
+// A lexical boolean tie is observable with sameTerm. In a VALUES
+// column the engine keeps the first minimum and the last maximum.
+pub(in crate::plan) fn boolean_extremum(mut input: &G, aggregate: &A) -> bool {
+    let A::FunctionCall {
+        name: F::Min | F::Max,
+        expr: E::Variable(v),
+        ..
+    } = aggregate
+    else {
+        return false;
+    };
     while let G::Filter { inner, .. } = input {
         input = inner;
     }
-    aggregate_column(input, expr, name).is_ok()
+    column(input, v).is_ok_and(|mut values| {
+        values.all(|term| {
+            matches!(term, Some(GroundTerm::Literal(l)) if l.datatype() == xsd::BOOLEAN
+            && matches!(l.value(), "true" | "false" | "0" | "1"))
+        })
+    })
+}
+
+// Even a projected constant can observe a choice through HAVING. Check
+// the original operand before any rewrite, then require the same signed
+// page on the physical scan during lowering. Filters only mask rows.
+pub(in crate::plan) fn extremum_page(
+    mut input: &G,
+    keys: &[Variable],
+    aggregate: &A,
+    profile: u64,
+) -> Result<Option<usize>> {
+    let A::FunctionCall {
+        name: name @ (F::Min | F::Max),
+        expr,
+        ..
+    } = aggregate
+    else {
+        return Ok(None);
+    };
+    let E::Variable(v) = expr else { return Err(NO) };
+    while let G::Filter { inner, .. } = input {
+        input = inner;
+    }
+    // A group key has one identity per group. A canonical integer column
+    // has one identity per value. Both keep the existing comparison.
+    if keys.contains(v)
+        || aggregate_column(input, expr, name).is_ok()
+        || boolean_extremum(input, aggregate)
+    {
+        return Ok(None);
+    }
+    let G::Bgp { patterns } = input else {
+        return Err(NO);
+    };
+    let [triple] = patterns.as_slice() else {
+        return Err(NO);
+    };
+    let (T::Variable(s), N::NamedNode(p), T::Variable(o)) =
+        (&triple.subject, &triple.predicate, &triple.object)
+    else {
+        return Err(NO);
+    };
+    if o != v || o == s || !table::quantity(p.as_str(), profile) {
+        return Err(NO);
+    }
+    Ok(Some(
+        PAGES
+            .iter()
+            .position(|(iri, _)| *iri == p.as_str())
+            .ok_or(NO)?,
+    ))
 }
 
 fn deep_path(path: &spargebra::algebra::PropertyPathExpression, depth: usize) -> bool {
