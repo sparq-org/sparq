@@ -5,7 +5,7 @@
  * deltas (applied in place through the engine's delta overlay, O(batch)).
  */
 import type * as RDF from '@rdfjs/types';
-import { Bindings } from './bindings.js';
+import { Bindings, bindingsFromRow } from './bindings.js';
 import { decompressToString, type CompressionCodec } from './decompress.js';
 import { checkOwlDl, normaliseOwlDlOptions, type OwlDlOptions, type OwlDlResult } from './owl-dl.js';
 import {
@@ -13,13 +13,11 @@ import {
   parseNTriples,
   quadsToNQuads,
   SparqlJsonRowsParser,
-  termFromSparqlJson,
   termToNT,
-  type SparqlJsonTerm,
 } from './sparql.js';
 import { SparqSource, type SparqSourceOptions } from './source.js';
 import { asResultStream, ResultStream, type SparqResultStream } from './result-stream.js';
-import { DataFactory, Quad, Variable } from './terms.js';
+import { DataFactory, Quad } from './terms.js';
 import { init, WasmStore } from './wasm.js';
 
 // [OPUS-4.8] sq-dvyi: `'jsonld'` added — the engine parses JSON-LD (oxjsonld) when the
@@ -133,16 +131,6 @@ export interface SparqStoreOptions {
 }
 
 type MatchTerm = RDF.Term | null | undefined;
-
-/** One SPARQL-JSON solution row as an RDF/JS `Bindings`. */
-function bindingsFromRow(row: Record<string, SparqlJsonTerm>): Bindings {
-  const entries: [RDF.Variable, RDF.Term][] = [];
-  // Avoid a temporary [name, term] pair per bound variable.
-  for (const name of Object.keys(row)) {
-    entries.push([new Variable(name), termFromSparqlJson(row[name]!)]);
-  }
-  return new Bindings(entries);
-}
 
 /** A position of a triple pattern: either an inline SPARQL constant or a variable. */
 function position(term: MatchTerm, variable: string): { sparql: string; fixed: RDF.Term | undefined } {

@@ -1,8 +1,9 @@
 /**
  * An immutable RDF/JS `Bindings` implementation (the Map-like solution row of
- * the RDF/JS Query specification), backed by a `Map` keyed on variable name.
+ * the RDF/JS Query specification), keyed on variable name.
  */
 import type * as RDF from '@rdfjs/types';
+import { termFromSparqlJson, type SparqlJsonTerm } from './sparql.js';
 import { Variable } from './terms.js';
 
 type Entry = [RDF.Variable, RDF.Term];
@@ -11,11 +12,57 @@ function keyName(key: RDF.Variable | string): string {
   return typeof key === 'string' ? key : key.value;
 }
 
+/** The cursor owns these freshly parsed objects. Their own keys already
+ * give us unique names in the same order as the general constructor. */
+class QueryRow {
+  private readonly entries: Record<string, Entry>;
+  readonly size: number;
+
+  constructor(row: Record<string, SparqlJsonTerm>) {
+    const names = Object.keys(row);
+    const data: Record<string, SparqlJsonTerm | Entry> = row;
+    for (const name of names) {
+      data[name] = [new Variable(name), termFromSparqlJson(row[name]!)];
+    }
+    this.entries = data as Record<string, Entry>;
+    this.size = names.length;
+  }
+
+  // Keep the same JSON representation as the Map used for iterable input.
+  toJSON() {
+    return {};
+  }
+
+  has(name: string): boolean {
+    return Object.hasOwn(this.entries, name);
+  }
+
+  get(name: string): Entry | undefined {
+    return this.has(name) ? this.entries[name] : undefined;
+  }
+
+  values(): IterableIterator<Entry> {
+    return Object.values(this.entries).values();
+  }
+
+  [Symbol.iterator](): Iterator<Entry> {
+    return this.values();
+  }
+}
+
+export function bindingsFromRow(row: Record<string, SparqlJsonTerm>): Bindings {
+  return new Bindings(new QueryRow(row));
+}
+
 export class Bindings implements RDF.Bindings {
   readonly type = 'bindings' as const;
-  private readonly entriesMap: Map<string, Entry>;
+  private readonly entriesMap: Map<string, Entry> | QueryRow;
 
   constructor(entries: Iterable<Entry> = []) {
+    if (entries instanceof QueryRow) {
+      this.entriesMap = entries;
+      return;
+    }
     this.entriesMap = new Map();
     for (const [variable, term] of entries) {
       this.entriesMap.set(variable.value, [variable, term]);
@@ -30,16 +77,22 @@ export class Bindings implements RDF.Bindings {
     return this.entriesMap.get(keyName(key))?.[1];
   }
 
+  private copy() {
+    // The iterator always takes the general constructor, with an independent writable index.
+    const next = new Bindings(this.entriesMap.values());
+    return { next, map: next.entriesMap as Map<string, Entry> };
+  }
+
   set(key: RDF.Variable | string, value: RDF.Term): Bindings {
     const variable = typeof key === 'string' ? new Variable(key) : key;
-    const next = new Bindings(this.entriesMap.values());
-    next.entriesMap.set(variable.value, [variable, value]);
+    const { next, map } = this.copy();
+    map.set(variable.value, [variable, value]);
     return next;
   }
 
   delete(key: RDF.Variable | string): Bindings {
-    const next = new Bindings(this.entriesMap.values());
-    next.entriesMap.delete(keyName(key));
+    const { next, map } = this.copy();
+    map.delete(keyName(key));
     return next;
   }
 
@@ -109,11 +162,11 @@ export class Bindings implements RDF.Bindings {
   }
 
   merge(other: RDF.Bindings): Bindings | undefined {
-    const next = new Bindings(this.entriesMap.values());
+    const { next, map } = this.copy();
     for (const [variable, term] of other) {
-      const existing = next.entriesMap.get(variable.value);
+      const existing = map.get(variable.value);
       if (existing && !existing[1].equals(term)) return undefined;
-      next.entriesMap.set(variable.value, [variable, term]);
+      map.set(variable.value, [variable, term]);
     }
     return next;
   }
@@ -122,11 +175,11 @@ export class Bindings implements RDF.Bindings {
     merger: (self: RDF.Term, other: RDF.Term, key: RDF.Variable) => RDF.Term,
     other: RDF.Bindings,
   ): Bindings {
-    const next = new Bindings(this.entriesMap.values());
+    const { next, map } = this.copy();
     for (const [variable, term] of other) {
-      const existing = next.entriesMap.get(variable.value);
+      const existing = map.get(variable.value);
       const merged = existing && !existing[1].equals(term) ? merger(existing[1], term, variable) : term;
-      next.entriesMap.set(variable.value, [variable, merged]);
+      map.set(variable.value, [variable, merged]);
     }
     return next;
   }

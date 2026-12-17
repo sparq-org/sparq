@@ -1,0 +1,66 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { Bindings, DataFactory as DF, SparqStore, termFromSparqlJson } from '../dist/index.js';
+
+test('SELECT reuses each decoded row index and agrees with iterable Bindings', async (t) => {
+  const store = await SparqStore.fromString('', 'turtle');
+  t.after(() => store.free());
+  const query = `SELECT * WHERE {
+    VALUES (?__proto__ ?constructor ?1 ?a ?hasOwnProperty) {
+      (<urn:s> "x"@fr 0 1 true)
+      (UNDEF "b" UNDEF 2 false)
+      (UNDEF UNDEF UNDEF UNDEF UNDEF)
+      (<urn:s> "x"@fr 0 1 true)
+      (<urn:t> "x"@fr 0 1 true)
+    }
+  }`;
+  const expected = JSON.parse(store.queryJson(query)).results.bindings.map(row =>
+    new Bindings(Object.entries(row).map(([name, term]) => [DF.variable(name), termFromSparqlJson(term)])),
+  );
+  const maps = t.mock.method(globalThis, 'Map');
+  const rows = store.query(query);
+  maps.mock.restore();
+  assert.equal(rows.length, expected.length);
+  assert.equal(maps.mock.callCount(), 0, 'no second name index for query results');
+
+  const extra = new Bindings([[DF.variable('a'), DF.literal('other')]]);
+  for (const [i, row] of rows.entries()) {
+    const ref = expected[i];
+    assert.ok(row instanceof Bindings && row.equals(ref) && ref.equals(row));
+    assert.deepEqual([...row], [...ref]);
+    assert.equal(JSON.stringify(row), JSON.stringify(ref));
+    assert.deepEqual([...row.keys()], [...ref.keys()]);
+    assert.deepEqual([...row.values()], [...ref.values()]);
+    const visited = [];
+    row.forEach((value, key) => visited.push([key, value]));
+    assert.deepEqual(visited, [...ref]);
+    assert.deepEqual(row.toMap(), ref.toMap());
+    for (const name of ['1', 'a', '__proto__', 'constructor', 'hasOwnProperty', 'toString']) {
+      assert.equal(row.has(name), ref.has(name));
+      assert.deepEqual(row.get(DF.variable(name)), ref.get(name));
+    }
+    const isLiteral = term => term.termType === 'Literal';
+    const lexical = term => DF.literal(term.value);
+    assert.deepEqual(row.filter(isLiteral), ref.filter(isLiteral));
+    assert.deepEqual(row.map(lexical), ref.map(lexical));
+    assert.deepEqual(row.set('a', DF.literal('new')), ref.set('a', DF.literal('new')));
+    assert.deepEqual(row.delete('constructor'), ref.delete('constructor'));
+    assert.deepEqual(row.merge(extra), ref.merge(extra));
+    const combine = (a, b) => DF.literal(a.value + b.value);
+    assert.deepEqual(row.mergeWith(combine, extra), ref.mergeWith(combine, extra));
+    assert.deepEqual([...row], [...ref], 'updates leave the original untouched');
+  }
+  const [first, duplicate] = rows.filter(row => row.get('__proto__')?.value === 'urn:s');
+  const other = rows.find(row => row.get('__proto__')?.value === 'urn:t');
+  assert.ok(other);
+  assert.notDeepEqual(first, other, 'different values remain visible to structural comparison');
+  assert.notEqual(first.entries().next().value, duplicate.entries().next().value);
+
+  // An external iterable can repeat a name and retain its input pairs.
+  const replacement = [DF.variable('a'), DF.literal('last')];
+  const copied = new Bindings([...first, replacement]);
+  replacement[1] = DF.literal('edited');
+  assert.equal(copied.size, first.size);
+  assert.equal(copied.get('a').value, 'last');
+  assert.deepEqual([...copied.keys()], [...first.keys()]);
+});
