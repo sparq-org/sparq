@@ -10,6 +10,8 @@ use std::collections::bounded_vec::BoundedVec;
 pub struct Opened<let L: u32, let D: u32, let G: u32> {
     constructed: [u8; 0],
     pub(crate) identity_only: bool,
+    // Blank nodes have identity and scope but no exposed spelling.
+    pub(crate) original: TermCell,
     raw: BoundedTermOpening<L, D, G>,
     cell: TermCell,
 }
@@ -30,7 +32,7 @@ pub fn open<let R: u32, let V: u32, let L: u32, let D: u32, let G: u32>(
     table: Table<R, V>, column: u32, raw: [BoundedTermOpening<L, D, G>; R],
 ) -> [Opened<L, D, G>; R] {
     assert((column < V) & (table.len <= R), "lexical column");
-    let mut out = [Opened { constructed: [], identity_only: false, raw: raw[0], cell: unbound() }; R];
+    let mut out = [Opened { constructed: [], identity_only: false, original: unbound(), raw: raw[0], cell: unbound() }; R];
     for i in 0..R {
         let c = table.rows[i][column];
         // No operation here exposes the internal spelling of a blank node.
@@ -38,7 +40,8 @@ pub fn open<let R: u32, let V: u32, let L: u32, let D: u32, let G: u32>(
         let cell = crate::ops_core_suite::table_cell(open_bounded_cell(raw[i], 0));
         assert(equal_cell(cell, expected), "lexical opening differs from input cell");
         let identity_only = crate::expr_compare::identity_only(c.kind, c.dt == DT_LANGSTRING);
-        out[i] = Opened { constructed: [], identity_only, raw: raw[i], cell };
+        let original = if (i < table.len) & (c.kind == KIND_BLANK_NODE) { c } else { cell };
+        out[i] = Opened { constructed: [], identity_only, original, raw: raw[i], cell };
     }
     out
 }

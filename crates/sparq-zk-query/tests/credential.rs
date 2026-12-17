@@ -248,10 +248,15 @@ fn suite_signature_opening_and_named_admission_guards_are_observable() {
         .result,
         ResultValue::Ask(true)
     );
-    assert!(
-        matches!(evaluate(&lower("ASK {?s <urn:p> ?x FILTER(?x = 1)}", B).unwrap(), &cells, &SuiteEncoder),
-        Err(Error::Unsupported(reason)) if reason == "floating-point comparison")
-    );
+    for expr in ["?x = 1", "?x IN (0, 1)", "?x > 0.5", "?x < 2"] {
+        let query = format!("ASK {{?s <urn:p> ?x FILTER({expr})}}");
+        let plan = lower(&query, B).unwrap();
+        assert_eq!(
+            evaluate(&plan, &cells, &SuiteEncoder).unwrap().result,
+            ResultValue::Ask(true),
+            "{query}"
+        );
+    }
     let plan=lower("ASK {?s <urn:p> ?x FILTER(?x >= \"2024-01-01Z\"^^<http://www.w3.org/2001/XMLSchema#date>)}",B).unwrap();
     let zoned = authenticated::sign(
         "<urn:a> <urn:p> \"2024-01-01Z\"^^<http://www.w3.org/2001/XMLSchema#date> .",
@@ -781,18 +786,13 @@ fn table_identity_keeps_kind_scope_and_excludes_value_metadata() {
 
 #[test]
 fn private_value_read_bounds_do_not_restrict_unrelated_source_identity() {
-    for (literal, error) in [
-        (
-            format!(
-                "\"{}1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
-                "0".repeat(32)
-            ),
-            None,
+    for literal in [
+        format!(
+            "\"{}1\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+            "0".repeat(32)
         ),
-        (
-            "\"1\"^^<http://www.w3.org/2001/XMLSchema#long>".into(),
-            Some(Error::Unsupported("N0 credential value datatype".into())),
-        ),
+        "\"1\"^^<http://www.w3.org/2001/XMLSchema#long>".into(),
+        "\"1\"^^<http://www.w3.org/2001/XMLSchema#float>".into(),
     ] {
         let data = vec![authenticated::sign(
             &format!("<urn:s> <urn:p> {literal} ."),
@@ -813,18 +813,16 @@ fn private_value_read_bounds_do_not_restrict_unrelated_source_identity() {
         .is_ok());
         let value = lower("ASK {?s <urn:p> ?x FILTER(?x >= 1)}", B).unwrap();
         let trace = evaluate(&value, &cells, &SuiteEncoder).unwrap();
-        assert_eq!(
-            prover_toml_authenticated(
-                &value,
-                &data,
-                &trace,
-                [7; 32],
-                [3; 32],
-                authenticated::issuer_root()
-            )
-            .err(),
-            error
-        );
+        assert_eq!(trace.result, ResultValue::Ask(true));
+        prover_toml_authenticated(
+            &value,
+            &data,
+            &trace,
+            [7; 32],
+            [3; 32],
+            authenticated::issuer_root(),
+        )
+        .unwrap();
     }
 }
 

@@ -303,6 +303,56 @@ fn differential(seed: u64) {
 }
 
 #[test]
+fn boolean_binds_keep_their_table_bounds_across_joins() {
+    let query = "SELECT ?result {
+        ?s <urn:p> ?x BIND(?x >= 1 AS ?a)
+        ?s <urn:q> ?y BIND(?y < 4 AS ?b)
+        BIND((?a && ?b) AS ?result)
+    }";
+    let rdf = r#"<urn:a> <urn:p> "1"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<urn:a> <urn:q> "2"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<urn:b> <urn:p> "error" .
+<urn:b> <urn:q> "5"^^<http://www.w3.org/2001/XMLSchema#integer> ."#;
+    let (data, vocabulary) = dataset(rdf);
+    let plan = lower(query, BOUNDS).unwrap();
+    // Two scans, one join, three BINDs and a projection.
+    let plan = sparq_zk_query::plan_closed::with_row_bounds(plan, BOUNDS, &[4; 7]).unwrap();
+    let result =
+        sparq_zk_query::interp::evaluate_with_vocabulary(&plan, &data, &FixtureEncoder, vocabulary)
+            .unwrap()
+            .result;
+    assert_engine(query, rdf, &result);
+    sparq_zk_query::codegen::generate_suite_fixture(&plan).unwrap();
+}
+
+#[test]
+fn private_branch_and_comparison_operands_keep_their_rdf_type() {
+    use sparq_zk_query::interp::evaluate_with_vocabulary;
+    let rdf = r#"<urn:a> <urn:p> "abc"@en .
+<urn:b> <urn:p> ""@en .
+<urn:c> <urn:p> "NaN"^^<http://www.w3.org/2001/XMLSchema#float> .
+<urn:d> <urn:p> "4"^^<http://www.w3.org/2001/XMLSchema#integer> ."#;
+    let (data, vocabulary) = dataset(rdf);
+    for body in [
+        r#"FILTER(BOUND(?x) && ?x)"#,
+        r#"FILTER(UCASE(?x))"#,
+        r#"BIND(?x AS ?y) FILTER(COALESCE(?y, 1))"#,
+        r#"FILTER(IF(COALESCE(?x, false), true, false))"#,
+        r#"FILTER(?x < "b"@en)"#,
+        r#"FILTER(CONCAT(?x, ?x) < UCASE(?x) || ?x < "b"@en)"#,
+        r#"FILTER(?x IN (1 / 0, "abc"@en, 4))"#,
+    ] {
+        let query = format!("SELECT ?s {{ ?s <urn:p> ?x {body} }}");
+        let plan = lower(&query, BOUNDS).unwrap();
+        let result = evaluate_with_vocabulary(&plan, &data, &FixtureEncoder, vocabulary.clone())
+            .unwrap()
+            .result;
+        assert_engine(&query, rdf, &result);
+        sparq_zk_query::codegen::generate_suite_fixture(&plan).unwrap();
+    }
+}
+
+#[test]
 fn language_filters_agree_with_engine() {
     let rdf = r#"<urn:d> <urn:p> "a"@en ."#;
     let (data, _) = dataset(rdf);

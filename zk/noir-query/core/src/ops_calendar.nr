@@ -32,6 +32,42 @@ pub(crate) fn is_stamp<let D: u32>(dt: BoundedVec<u8, D>) -> bool {
     crate::term_key::equals(dt, "http://www.w3.org/2001/XMLSchema#dateTimeStamp".as_bytes())
 }
 
+// A biased UTC second and a slice of fractional digits. Unzoned
+// values retain their local second until the comparison selects a rule.
+pub(crate) struct Moment {
+    pub valid: bool,
+    pub second: u64,
+    pub fraction: u32,
+    pub end: u32,
+    pub zoned: bool,
+}
+
+pub(crate) fn moment<let L: u32>(text: BoundedVec<u8, L>, date: bool, stamp: bool) -> Moment {
+    let parts = calendar(text, date);
+    let (seconds, fits) = instant(parts);
+    Moment {
+        valid: (parts.class != 0) & fits & (!stamp | parts.zoned),
+        second: (seconds as u64) ^ 0x8000000000000000,
+        fraction: parts.fraction, end: parts.zone, zoned: parts.zoned,
+    }
+}
+
+// Pad the shorter fraction with zeros. Only valid moments reach this
+// comparison, so each end is bounded by the authenticated lexical length.
+pub(crate) fn fraction_order<let L: u32, let M: u32>(
+    x: BoundedVec<u8, L>, a: u32, end_x: u32, y: BoundedVec<u8, M>, b: u32, end_y: u32,
+) -> (bool, bool) {
+    let mut equal = true;
+    let mut before = false;
+    for i in 0..(if L > M { L } else { M }) {
+        let av = if a + i < end_x { x.get(a + i) } else { 48 };
+        let bv = if b + i < end_y { y.get(b + i) } else { 48 };
+        before = before | (equal & (av < bv));
+        equal = equal & (av == bv);
+    }
+    (equal, before)
+}
+
 fn parse_one<let L: u32, let D: u32, let G: u32>(source: Opened<L, D, G>) -> Parsed<L> {
     let opening = crate::expr_term_contract::read(source);
     let stamp = is_stamp(opening.datatype);

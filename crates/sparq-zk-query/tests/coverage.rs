@@ -470,6 +470,12 @@ fn expression_family(fixture: &Value) -> Option<&'static str> {
             name if name.starts_with("signed-scalars-") => "private_scalars",
             name if name.starts_with("signed-totals-") => "private_totals",
             name if name.starts_with("signed-wide-") => "private_wide",
+            name if name.starts_with("signed-edges-") => "private_edges",
+            name if name.starts_with("signed-tally-") => "private_tally",
+            name if name.starts_with("signed-members-") => "private_members",
+            name if name.starts_with("signed-guards-") => "private_guards",
+            name if name.starts_with("signed-compare-") => "private_compare",
+            name if name.starts_with("signed-widths-") => "private_widths",
             "signed-lexical" => "private_text",
             "signed-chain" | "signed-iri" | "signed-relative" => "private_iri",
             "signed-date" | "signed-date-cast" => "private_calendar",
@@ -659,6 +665,66 @@ fn expression_corpus_private_wide() {
         return;
     };
     execute_expression_family("private_wide");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_edges() {
+    let Some(gate) = support::gate("expression_corpus_private_edges", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_edges");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_tally() {
+    let Some(gate) = support::gate("expression_corpus_private_tally", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_tally");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_members() {
+    let Some(gate) = support::gate("expression_corpus_private_members", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_members");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_guards() {
+    let Some(gate) = support::gate("expression_corpus_private_guards", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_guards");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_compare() {
+    let Some(gate) = support::gate("expression_corpus_private_compare", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_compare");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_widths() {
+    let Some(gate) = support::gate("expression_corpus_private_widths", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_widths");
     support::complete(gate);
 }
 

@@ -131,6 +131,19 @@ pub(crate) fn floating<let L: u32>(
 }
 
 #[test]
+fn single_precision_integral_boundary() {
+    // The three adjacent binary32 values have exponent 49. Their
+    // common decimal grid is 2^(49-54) * 10^3 = 125/4.
+    let scales: Scales = [[125, 4, 645]; 2046];
+    let below = floating::<32>(0x58635fa8, true, scales, ARITHMETIC);
+    let at = floating::<32>(0x58635fa9, true, scales, ARITHMETIC);
+    let above = floating::<32>(0x58635faa, true, scales, ARITHMETIC);
+    assert(crate::term_key::equals(below, "999999919882240".as_bytes()));
+    assert(crate::term_key::equals(at, "1.0E15".as_bytes()));
+    assert(crate::term_key::equals(above, "1.00000005E15".as_bytes()));
+}
+
+#[test]
 fn decimal_scale_and_exponent() {
     let text: BoundedVec<u8, 64> = render(false, 1, -36, true, false);
     assert_eq(text.len(), 38);

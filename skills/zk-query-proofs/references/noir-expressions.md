@@ -20,7 +20,9 @@ order. Use the pinned Rust toolchain when deriving plan hashes.
 
 A derived term can use up to 8192 bytes per lexical form, datatype or
 language tag. The compiler follows the public width of each producer
-through projections and joins. A wider chain fails during compilation.
+through projections and joins. A public replacement affects the output
+of its own call. Sibling expressions retain their own widths and scanned
+columns keep the selected profile. A wider chain fails during compilation.
 
 ## String, calendar and term operations
 
@@ -36,6 +38,8 @@ the exact RDF spelling of these public arguments. `SHA256`, `SHA384` and
 `SHA512` accept private simple literals and return lowercase hexadecimal.
 `IRI` and its alias `URI` accept a private column. Relative strings use
 the public query `BASE`, whose exact value is committed in the plan.
+A normalized path beginning with `//` requires an authority in the
+resolved IRI. An ambiguous relative path produces an expression error.
 
 The plan binds the standard library's Unicode mappings for private
 `UCASE` and `LCASE`. Both preserve the input language tag.
@@ -56,7 +60,9 @@ The evaluator keeps intermediate arithmetic values in the circuit for
 numeric comparisons and expression lists such as `?x IN (1 / 0, 1)`.
 The plan commits to each operator, its operands and the spelling of
 literal arguments. A matching list entry takes precedence over a prior
-expression error.
+expression error. For example, with `?x = "ok"`, the expression
+`?x IN (1 / 0, "ok")` is true. Each direct term retains its RDF
+comparison rules, including language tags and scoped blank identity.
 
 For a direct comparison, the engine first tries checked decimal arithmetic
 on both sides. If either side uses division, floating point or a value
@@ -73,7 +79,21 @@ outside the arithmetic tower.
 The circuit reads all bytes of the input, including computed terms.
 Exact numerics stay comparable outside the arithmetic accumulator range.
 A correlated arithmetic filter reads the captured binding at the same
-width as its producer.
+width as its producer. For a comparison between a decimal and a
+floating-point key, the circuit checks the decimal against the rounding
+interval of the selected IEEE width. Decimal casts accept XML whitespace.
+A nonbreaking space is outside that lexical space.
+
+## Conditions and ordering
+
+`IF` and `COALESCE` can select private values of different types. A failed
+comparison in a skipped arm leaves the selected arm unchanged. Use
+`IF(?x / 3 > 1, ?x, 0)` to compare the quotient before selecting a term.
+Numeric zero, NaN and empty language strings have false effective Boolean
+value. Computed strings compare on the complete lexical bytes, with
+matching language tags required for ordering. If just one dateTime has
+a timezone, a gap of at most 14 hours gives an indeterminate comparison.
+A larger gap gives the UTC order, including the fractional seconds.
 
 ## Aggregates
 
@@ -85,7 +105,9 @@ and exact comparison when two values round to the same double. Among
 ties, `MIN` keeps the first and `MAX` the last in canonical input order.
 
 Totals use numeric promotion and check the returned RDF spellings. An
-overflowing integer sum promotes to double. A missing variable contributes
+overflowing integer sum promotes to double. Even a constant operand
+or an operand from `VALUES` may repeat privately after a join. The
+accumulator accounts for the selected rows. A missing variable contributes
 no member to `SUM` or `AVG`. A failed operand expression makes the total
 unbound. The optional `GroupAggregate::missing` column identifies a
 missing binding selected by an `IF` argument. Extrema skip failed

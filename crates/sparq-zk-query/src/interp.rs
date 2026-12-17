@@ -42,6 +42,37 @@ impl Cell {
         matches!(self.kind, 1 | 2) || self.dt == *LANGUAGE_STRING_DATATYPE
     }
 
+    fn scalar_word(self) -> u64 {
+        u64::from_be_bytes(self.key[2..10].try_into().unwrap())
+    }
+
+    fn ieee(self) -> bool {
+        FLOAT_BOOLEAN_DATATYPES[..2].contains(&self.dt)
+    }
+
+    // The suite sorts both IEEE widths by their exact binary64 image.
+    // A decimal paired with binary32 must round directly to binary32.
+    fn promoted(self, single: bool) -> Result<f64, Error> {
+        if self.key_class == 2 {
+            let word = self.scalar_word();
+            let bits = if word >> 63 == 1 {
+                word ^ (1 << 63)
+            } else {
+                !word
+            };
+            Ok(f64::from_bits(bits))
+        } else {
+            let mut payload = self.key;
+            payload[1] = 0;
+            let text = crate::interp_closed_group::key_lexical(payload, true)?;
+            Ok(if single {
+                f64::from(text.parse::<f32>().expect("decimal key"))
+            } else {
+                text.parse().expect("decimal key")
+            })
+        }
+    }
+
     fn temporal(self) -> bool {
         matches!(self.key_class, 3 | 4 | 8)
     }
@@ -543,11 +574,8 @@ impl Value {
                     (c.key != zero, false)
                 }
                 7 => (true, false),
-                2 => {
-                    return Err(Error::Unsupported(
-                        "floating-point effective boolean value".into(),
-                    ))
-                }
+                2 => (c.scalar_word() != 1 << 63, false),
+                0x7f if c.ieee() => (false, false),
                 0x7f => return Err(Error::Capacity("literal value range".into())),
                 _ => (false, true),
             },
@@ -631,11 +659,24 @@ fn compare<const RELEASED: bool>(op: Compare, a: Value, b: Value) -> Result<Valu
             }
         }
     }
+    let nan = |c: Cell| c.key_class == 0x7f && c.ieee();
+    if nan(a) || nan(b) {
+        let other = if nan(a) { b } else { a };
+        let valid = nan(other)
+            || matches!(other.key_class, 1 | 2)
+            || (op == Compare::Equal && other.identity_only());
+        return Ok(Value::Boolean(false, !valid));
+    }
     if a.key_class == 0x7f || b.key_class == 0x7f {
         return Err(Error::Capacity("literal comparison range".into()));
     }
-    if a.kind == 3 && b.kind == 3 && (a.key_class == 2 || b.key_class == 2) {
-        return Err(Error::Unsupported("floating-point comparison".into()));
+    if matches!((a.key_class, b.key_class), (1, 2) | (2, 1)) {
+        let single = (if a.key_class == 2 { a } else { b }).dt == FLOAT_BOOLEAN_DATATYPES[1];
+        let order = a.promoted(single)?.partial_cmp(&b.promoted(single)?);
+        return Ok(Value::Boolean(
+            order.is_some_and(|o| crate::numeric::relation(op, o)),
+            false,
+        ));
     }
     if a.kind == 3 && b.kind == 3 {
         if op != Compare::Equal
@@ -647,29 +688,33 @@ fn compare<const RELEASED: bool>(op: Compare, a: Value, b: Value) -> Result<Valu
         {
             return Err(Error::Unsupported("language-tagged string ordering".into()));
         }
-        if a.temporal() && b.temporal() && a.dt == b.dt && a.key_class != b.key_class {
-            return Err(Error::Unsupported("mixed timezone comparison".into()));
+        if matches!((a.key_class, b.key_class), (3, 4) | (4, 3)) {
+            let (x, y) = (a.scalar_word(), b.scalar_word());
+            let ambiguous = x.abs_diff(y) <= 14 * 60 * 60 * 1000;
+            return Ok(Value::Boolean(
+                !ambiguous && crate::numeric::relation(op, x.cmp(&y)),
+                ambiguous,
+            ));
         }
         if op == Compare::Equal && (string_cell(a) || string_cell(b)) {
             return Ok(identity_equality(a, b));
         }
-        if string_cell(a) && string_cell(b) && (a.key_class == 7 || b.key_class == 7) {
-            return Err(Error::Unsupported("string comparison capacity".into()));
+        if string_cell(a) && string_cell(b) {
+            if a.key_class == 7 && b.key_class == 7 {
+                return Err(Error::Unsupported("string comparison capacity".into()));
+            }
+            // On equal payloads a prefix necessarily continues beyond
+            // the short string, including when the next byte is NUL.
+            let order = a.key[2..]
+                .cmp(&b.key[2..])
+                .then(a.key_class.cmp(&b.key_class));
+            return Ok(Value::Boolean(crate::numeric::relation(op, order), false));
         }
     }
-    if a.kind == 3
-        && b.kind == 3
-        && a.key_class == b.key_class
-        && matches!(a.key_class, 1 | 3 | 4 | 8 | 5 | 6)
+    if a.kind == 3 && b.kind == 3 && a.key_class == b.key_class && matches!(a.key_class, 1..=6 | 8)
     {
         return Ok(Value::Boolean(
-            match op {
-                Compare::Equal => a.key == b.key,
-                Compare::Less => a.key < b.key,
-                Compare::LessOrEqual => a.key <= b.key,
-                Compare::Greater => a.key > b.key,
-                Compare::GreaterOrEqual => a.key >= b.key,
-            },
+            crate::numeric::relation(op, a.key.cmp(&b.key)),
             false,
         ));
     }

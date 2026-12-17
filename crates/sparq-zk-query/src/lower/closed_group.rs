@@ -26,8 +26,18 @@ impl Builder {
                 "GROUP BY variable outside input schema".into(),
             ));
         }
+        // promoted_aggregate has checked the complete VALUES bag, including
+        // multiplicities. A public operand in a join or filtered table does
+        // not establish how often it contributes to SUM or AVG.
+        let fixed_bag = matches!(
+            self.plan.nodes[input as usize].operator,
+            Operator::Values(_)
+        );
         let mut output = keys.clone();
         let mut specs = vec![];
+        // Reuse the same operand and missing-value marker across totals.
+        // DISTINCT changes group membership only after projection.
+        let mut operands = std::collections::HashMap::new();
         for (v, agg) in aggregates {
             let mut lexical = false;
             let mut missing = None;
@@ -53,24 +63,31 @@ impl Builder {
                         _ => return Err(Error::Unsupported(format!("aggregate {name}"))),
                     };
                     if matches!(kind, K::Sum | K::Avg | K::Min | K::Max) {
-                        lexical =
-                            self.open_operand(input, expr) || matches!(expr, Expression::If(..));
+                        lexical = (matches!(kind, K::Sum | K::Avg) && !fixed_bag)
+                            || self.open_operand(input, expr)
+                            || matches!(expr, Expression::If(..));
                     }
+                    let key = (expr, matches!(kind, K::Sum | K::Avg));
                     let operand = if let Expression::Variable(arg) = expr {
                         self.variable(arg.as_str())
+                    } else if let Some(&(var, marker)) = operands.get(&key) {
+                        missing = marker;
+                        var
                     } else {
                         let var = self.variable(&format!("#operand-{}-{}", input, specs.len()));
+                        let value = self.computed_value(&mut input, expr)?;
                         let flag = if matches!(kind, K::Sum | K::Avg) {
-                            self.missing_member(expr, input)?
+                            self.missing_member(expr, &value)
                         } else {
                             None
                         };
-                        input = self.compute(input, var, expr)?;
+                        input = self.bind_column(input, var, value)?;
                         if let Some(flag) = flag {
                             let bit = self.variable(&format!("#missing-{var}"));
                             input = self.bind_column(input, bit, flag)?;
                             missing = Some(bit);
                         }
+                        operands.insert(key, (var, missing));
                         var
                     };
                     (kind, Some(operand), *distinct)

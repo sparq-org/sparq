@@ -123,7 +123,10 @@ pub(crate) fn sites(plan: &Plan, node: usize) -> Vec<ReadSite> {
                 .enumerate()
                 .filter_map(|(i, v)| {
                     let profile = *typed.get(v)?;
-                    Some((i, profile & !strip))
+                    Some((
+                        i,
+                        crate::codegen::column_profile(plan, input, *v, profile & !strip),
+                    ))
                 })
                 .unzip();
             (!columns.is_empty()).then_some(ReadSite {

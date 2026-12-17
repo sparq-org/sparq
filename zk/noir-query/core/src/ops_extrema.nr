@@ -48,14 +48,12 @@ fn candidate<let L: u32>(c: TermCell, x: Parsed<L>, stamp: bool) -> Candidate<L>
         if class == CLASS_BOOLEAN { key = checked; }
     } else if (c.dt == DT_DATE) | (c.dt == DT_DATETIME) | stamp {
         let date = c.dt == DT_DATE;
-        let parts = crate::term_key::calendar(x.text, date);
-        let (seconds, fits) = crate::ops_calendar::instant(parts);
-        if (parts.class != 0) & fits & (!stamp | parts.zoned) {
+        let parts = crate::ops_calendar::moment(x.text, date, stamp);
+        if parts.valid {
             rank = if date { 5 } else { 4 };
-            let biased = (seconds as u64) ^ 0x8000000000000000;
-            key = biased as Field;
+            key = parts.second as Field;
             fraction = parts.fraction;
-            end = parts.zone;
+            end = parts.end;
             zoned = parts.zoned;
         }
     } else if c.dt == DT_STRING { rank = 6; }
@@ -69,17 +67,10 @@ fn candidate<let L: u32>(c: TermCell, x: Parsed<L>, stamp: bool) -> Candidate<L>
 // Compare every fractional digit, padding the shorter decimal with zeros.
 // Only a tie at full precision reaches the timezone-presence tiebreak.
 fn earlier<let L: u32>(x: Candidate<L>, y: Candidate<L>) -> bool {
-    let mut equal = x.key == y.key;
-    let mut before = x.key.lt(y.key);
-    for i in 0..L {
-        let a = x.fraction + i;
-        let b = y.fraction + i;
-        let av = if a < x.end { x.text.get(a) } else { 48 };
-        let bv = if b < y.end { y.text.get(b) } else { 48 };
-        before = before | (equal & (av < bv));
-        equal = equal & (av == bv);
-    }
-    before | (equal & !x.zoned & y.zoned)
+    let (equal, before) = crate::ops_calendar::fraction_order(
+        x.text, x.fraction, x.end, y.text, y.fraction, y.end,
+    );
+    x.key.lt(y.key) | ((x.key == y.key) & (before | (equal & !x.zoned & y.zoned)))
 }
 
 fn less<let L: u32>(x: Candidate<L>, y: Candidate<L>) -> bool {

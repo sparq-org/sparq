@@ -630,7 +630,9 @@ fn normalize<let N: u32>(
         out.len = out.len + take as u32;
         depth = depth + slash as u32;
         positions[depth] = if slash { out.len } else { positions[depth] };
-        if (one | two) & !authority & (out.len > path + 1) {
+        // Oxiri rejects an ambiguous authority after dot removal and
+        // at the end of the path. A later slash can complete the pair.
+        if (one | two | (i + 1 == end)) & !authority & (out.len > path + 1) {
             valid = valid & !((out.bytes[path] == 47) & (out.bytes[path + 1] == 47));
         }
     }

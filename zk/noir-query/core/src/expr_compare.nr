@@ -13,6 +13,22 @@ pub global LE: u8 = 2;
 pub global GT: u8 = 3;
 pub global GE: u8 = 4;
 
+// A local clock denotes the closed interval of all timezone offsets
+// from -14h through +14h. Equal endpoints are still indeterminate.
+// The extra width preserves the upper endpoint across the u64 boundary.
+pub(crate) fn time_relation(
+    x: u64, y: u64, same_fraction: bool, earlier_fraction: bool,
+    mixed: bool, window: u64, op: u8,
+) -> (Lane<bool>, bool) {
+    let delta: u128 = if mixed { window as u128 } else { 0 };
+    let a = x as u128;
+    let b = y as u128;
+    let lt = (a + delta < b) | ((a + delta == b) & earlier_fraction);
+    let gt = (a > b + delta) | ((a == b + delta) & !same_fraction & !earlier_fraction);
+    let error = mixed & !lt & !gt;
+    crate::expr_core::truth(relation(!mixed & (x == y) & same_fraction, lt, gt, op), error)
+}
+
 pub(crate) fn relation(eq: bool, lt: bool, gt: bool, op: u8) -> bool {
     assert(op <= GE, "comparison name");
     if op == EQ {
@@ -117,7 +133,7 @@ pub fn value_compare<let L: u32>(
     let x = a.value;
     let y = b.value;
     let mut error = ae | be | !x.term.bound() | !y.term.bound();
-    let mut capacity = a.capacity | b.capacity;
+    let capacity = a.capacity | b.capacity;
     let mut value = false;
     if (x.tag == NUMERIC) & (y.tag == NUMERIC) {
         error = error | !x.valid | !y.valid;
@@ -147,17 +163,14 @@ pub fn value_compare<let L: u32>(
         }
     } else if ((x.tag == DATE) | (x.tag == DATETIME)) & (x.tag == y.tag) {
         error = error | !x.valid | !y.valid;
-        // A missing timezone would require an agreed implicit timezone. Different
-        // classes have no order here; this is a method capacity refusal.
-        capacity = capacity | (!error & (x.temporal.key_class != y.temporal.key_class));
         x.temporal.key.assert_max_bit_size::<64>();
         y.temporal.key.assert_max_bit_size::<64>();
-        value = relation(
-            x.temporal.key == y.temporal.key,
-            x.temporal.key.lt(y.temporal.key),
-            y.temporal.key.lt(x.temporal.key),
-            op,
+        let (order, ambiguous) = time_relation(
+            x.temporal.key as u64, y.temporal.key as u64, true, false,
+            x.temporal.key_class != y.temporal.key_class, 50400000, op,
         );
+        value = order.value;
+        error = error | ambiguous;
     } else if op == EQ {
         let identical = identity(x.term, y.term);
         // Specific datatype mappings above take precedence, including NaN and

@@ -70,14 +70,19 @@ fn numeric_predicate(e: &E) -> bool {
         | E::Less(a, b)
         | E::LessOrEqual(a, b)
         | E::Greater(a, b)
-        | E::GreaterOrEqual(a, b) => (arithmetic(a) || arithmetic(b)) && number(a) && number(b),
+        | E::GreaterOrEqual(a, b) => {
+            let pair = !matches!(e, E::Equal(..))
+                && matches!((&**a, &**b), (E::Variable(_), E::Variable(_)));
+            (pair || arithmetic(a) || arithmetic(b)) && number(a) && number(b)
+        }
         E::In(a, list) => {
             list.len() <= crate::plan::IN_CAPACITY
                 && number(a)
-                && list
-                    .iter()
-                    .all(|n| !matches!(n, E::Variable(_)) && number(n))
-                && list.iter().any(arithmetic)
+                && list.iter().all(number)
+                && (arithmetic(a)
+                    || list
+                        .iter()
+                        .any(|v| arithmetic(v) || matches!(v, E::Variable(_))))
         }
         _ => false,
     }
@@ -203,42 +208,51 @@ impl Builder {
     // An IF may return an unbound variable unchanged. Carry a second
     // column through the same row permutation, bound only on paths which
     // select a missing variable. A condition error binds neither column.
-    pub(super) fn missing_member(&mut self, e: &E, input: NodeId) -> Result<Option<Expr>, Error> {
+    pub(super) fn missing_member(&mut self, e: &E, value: &Expr) -> Option<Expr> {
         let missing = Expr::Term(Slot::Variable(self.variable("#expression-error")));
-        match e {
-            E::Variable(v) => {
-                let var = Expr::Term(Slot::Variable(self.variable(v.as_str())));
-                let bound = self.call(TermOp::Bound, vec![var]);
+        match (e, value) {
+            (E::Variable(_), _) => {
+                let bound = self.call(TermOp::Bound, vec![value.clone()]);
                 let yes = Expr::Term(Slot::Parameter(
                     self.folded(oxrdf::Literal::from(true).into()),
                 ));
-                Ok(Some(self.call(TermOp::If, vec![bound, missing, yes])))
+                Some(self.call(TermOp::If, vec![bound, missing, yes]))
             }
-            E::If(condition, yes, no) => {
-                let a = self.missing_member(yes, input)?;
-                let b = self.missing_member(no, input)?;
+            (E::If(_, yes, no), Expr::Call(TermOp::If, args)) => {
+                let a = self.missing_member(yes, &args[1]);
+                let b = self.missing_member(no, &args[2]);
                 if a.is_none() && b.is_none() {
-                    return Ok(None);
+                    return None;
                 }
-                let guard = self.filter_expression(condition, input)?;
-                Ok(Some(self.call(
+                // Reuse the lowered condition including its parameter
+                // slots and any materialized private subexpressions.
+                Some(self.call(
                     TermOp::If,
                     vec![
-                        guard,
+                        args[0].clone(),
                         a.unwrap_or_else(|| missing.clone()),
                         b.unwrap_or(missing),
                     ],
-                )))
+                ))
             }
-            _ => Ok(None),
+            _ => None,
         }
     }
 
-    pub(super) fn compute(&mut self, input: NodeId, variable: Var, e: &E) -> Result<NodeId, Error> {
-        let expr = match self.private_column(e, input) {
-            Some(expr) => expr,
-            None => self.scalar(e, input)?,
-        };
+    pub(super) fn computed_value(&mut self, input: &mut NodeId, e: &E) -> Result<Expr, Error> {
+        match self.private_column(e, *input) {
+            Some(expr) => Ok(expr),
+            None => self.scalar(e, input, Consumer::Term),
+        }
+    }
+
+    pub(super) fn compute(
+        &mut self,
+        mut input: NodeId,
+        variable: Var,
+        e: &E,
+    ) -> Result<NodeId, Error> {
+        let expr = self.computed_value(&mut input, e)?;
         self.bind_column(input, variable, expr)
     }
 
@@ -454,7 +468,7 @@ impl Builder {
     ) -> Result<(NodeId, E), Error> {
         let numeric = match context {
             Some(outer) => self.captured_predicate(input, outer, e)?,
-            None => self.private_predicate(e, input).map(|expr| (input, expr)),
+            None => self.filter_leaf(&mut input, e)?.map(|expr| (input, expr)),
         };
         if let Some((table, expr)) = numeric {
             // User variables cannot contain '#'. The name is used solely
@@ -480,7 +494,7 @@ impl Builder {
 
     // Equality of plain strings uses RDF identity. Ordering needs all
     // bytes, and an exact numeric can have no compact arithmetic key.
-    fn literal_comparison(&mut self, e: &E, input: NodeId) -> Option<Expr> {
+    fn literal_comparison(&mut self, e: &E, input: NodeId, scalar: bool) -> Option<Expr> {
         let (op, a, b) = comparison(e)?;
         let (v, n, op) = match (a, b) {
             (E::Variable(v), E::Literal(n)) => (v, n, op),
@@ -515,7 +529,13 @@ impl Builder {
             matches!(&node.operator, Operator::Closed(C::Compute { bindings, .. })
                 if bindings.iter().any(|(var, _)| *var == v))
         });
+        // A short NUL-free public string is fully represented by its
+        // key. Comparing one prefix against that key is also exact.
+        let prefix = n.datatype() == oxrdf::vocab::xsd::STRING
+            && (n.value().len() > 30 || n.value().contains('\0'));
         if !(derived
+            || (scalar && n.datatype() == oxrdf::vocab::xsd::STRING)
+            || prefix
             || (crate::numeric::plain(n) && sparq_substrate::numeric::as_numeric(n).is_none()))
         {
             return None;
@@ -534,6 +554,10 @@ impl Builder {
         if !numeric_predicate(e) {
             return None;
         }
+        self.value_predicate(e, input)
+    }
+
+    fn value_predicate(&mut self, e: &E, input: NodeId) -> Option<Expr> {
         let mut reads = Vec::new();
         closed::expression_variables(e, &mut reads);
         let vars: Vec<_> = reads.iter().map(|name| self.variable(name)).collect();
@@ -607,7 +631,7 @@ impl Builder {
     pub(super) fn coalesce(
         &mut self,
         args: &[E],
-        lower: impl Fn(&mut Self, &E) -> Result<Expr, Error>,
+        mut lower: impl FnMut(&mut Self, &E) -> Result<Expr, Error>,
     ) -> Result<Expr, Error> {
         let (last, prefix) = args
             .split_last()
@@ -620,16 +644,102 @@ impl Builder {
         Ok(value)
     }
 
-    fn scalar(&mut self, e: &E, input: NodeId) -> Result<Expr, Error> {
+    fn materialize(&mut self, table: &mut NodeId, value: Expr) -> Result<Expr, Error> {
+        let flag = self.variable(&format!("#filter-{table}-{}", self.schema(*table).len()));
+        *table = self.bind_column(*table, flag, value)?;
+        Ok(Expr::Term(Slot::Variable(flag)))
+    }
+
+    // A selected arm or a string function can return a language
+    // literal. Its EBV needs the length, which is absent from its key.
+    fn boolean_value(&mut self, table: &mut NodeId, value: Expr) -> Result<Expr, Error> {
+        if matches!(
+            &value,
+            Expr::Call(
+                TermOp::If
+                    | TermOp::Coalesce
+                    | TermOp::StrLang
+                    | TermOp::StrDt
+                    | TermOp::StrBefore
+                    | TermOp::StrAfter
+                    | TermOp::Concat
+                    | TermOp::SubStr
+                    | TermOp::UCase
+                    | TermOp::LCase
+                    | TermOp::Replace,
+                _
+            )
+        ) {
+            let value = self.materialize(table, value)?;
+            Ok(self.call(TermOp::NumericPredicate, vec![value.clone(), value]))
+        } else {
+            Ok(value)
+        }
+    }
+
+    // Read typed operands before the row permutation. A failed arm is an
+    // unbound intermediate, never a demand on the other arm's datatype.
+    fn scalar(&mut self, e: &E, input: &mut NodeId, usage: Consumer) -> Result<Expr, Error> {
+        let simple = |x: &E| matches!(x, E::Variable(_) | E::Literal(_) | E::NamedNode(_));
+        let direct = match e {
+            E::Variable(_) => usage == Consumer::Boolean,
+            E::In(a, list) => {
+                simple(a) && list.len() <= crate::plan::IN_CAPACITY && list.iter().all(simple)
+            }
+            _ => comparison(e).is_some_and(|(_, a, b)| simple(a) && simple(b)),
+        };
+        let leaf = self
+            .literal_comparison(e, *input, true)
+            .or_else(|| self.private_column(e, *input))
+            .or_else(|| {
+                if direct {
+                    self.value_predicate(e, *input)
+                } else {
+                    None
+                }
+            });
+        if let Some(expr) = leaf {
+            let value = if usage == Consumer::Boolean {
+                self.boolean_value(input, expr)?
+            } else {
+                expr
+            };
+            return self.materialize(input, value);
+        }
+        if usage == Consumer::Boolean
+            && matches!(e, E::If(..) | E::Coalesce(..))
+            && self.open_operand(*input, e)
+        {
+            let branch = self.scalar(e, input, Consumer::Term)?;
+            let ebv = self.boolean_value(input, branch)?;
+            return self.materialize(input, ebv);
+        }
+        if let Some(expr) = self.comparison_column(input, e)? {
+            return self.materialize(input, expr);
+        }
+        let mut condition =
+            |builder: &mut Self, arg: &E| builder.scalar(arg, input, Consumer::Boolean);
         match e {
             E::If(c, yes, no) => {
-                let c = self.filter_expression(c, input)?;
-                let yes = self.scalar(yes, input)?;
-                let no = self.scalar(no, input)?;
+                let c = condition(self, c)?;
+                let yes = self.scalar(yes, input, Consumer::Term)?;
+                let no = self.scalar(no, input, Consumer::Term)?;
                 Ok(self.call(TermOp::If, vec![c, yes, no]))
             }
-            E::Coalesce(args) => self.coalesce(args, |builder, arg| builder.scalar(arg, input)),
-            _ => self.scalar_expression(e, input, Consumer::Term),
+            E::Coalesce(args) => self.coalesce(args, |builder, arg| {
+                builder.scalar(arg, input, Consumer::Term)
+            }),
+            E::Not(v) => Ok(Expr::Not(Box::new(condition(self, v)?))),
+            E::And(a, b) | E::Or(a, b) => {
+                let a = Box::new(condition(self, a)?);
+                let b = Box::new(condition(self, b)?);
+                Ok(if matches!(e, E::And(..)) {
+                    Expr::And(a, b)
+                } else {
+                    Expr::Or(a, b)
+                })
+            }
+            _ => self.scalar_expression(e, *input, usage),
         }
     }
 
@@ -637,8 +747,88 @@ impl Builder {
         self.scalar_expression(e, input, Consumer::Boolean)
     }
 
-    // Materialize private function operands once, then apply the existing
-    // EBV or comparison evaluator. Hidden columns never escape the FILTER.
+    // A comparison of computed terms needs both full operands. Keep
+    // the same parameterized plan for all OtherLiteral arguments by
+    // materializing their public term as a column with a checked opening.
+    fn comparison_column(&mut self, table: &mut NodeId, e: &E) -> Result<Option<Expr>, Error> {
+        use crate::plan::ConstantClass;
+        let Some((op, a, b)) = comparison(e) else {
+            return Ok(None);
+        };
+        let other = |arg: &E| matches!(arg, E::Literal(l) if ConstantClass::of(&l.clone().into()) == ConstantClass::OtherLiteral);
+        let unknown = op != Compare::Equal
+            && ((matches!(a, E::Variable(_)) && other(b))
+                || (matches!(b, E::Variable(_)) && other(a)))
+            && self.open_operand(*table, e);
+        let mut operand = |builder: &mut Self, arg: &E| -> Result<Option<Expr>, Error> {
+            let value = if unknown && other(arg) {
+                builder.expression(arg)?
+            } else if matches!(arg, E::If(..) | E::Coalesce(..))
+                && builder.open_operand(*table, arg)
+            {
+                builder.scalar(arg, table, Consumer::Term)?
+            } else if let Some(value) = builder.private_column(arg, *table) {
+                value
+            } else {
+                return Ok(None);
+            };
+            builder.materialize(table, value).map(Some)
+        };
+        let left = operand(self, a)?;
+        let right = operand(self, b)?;
+        if left.is_none() && right.is_none() {
+            return Ok(None);
+        }
+        let mut finish = |value: Option<Expr>, arg: &E| -> Result<Expr, Error> {
+            let value = match value {
+                Some(value) => value,
+                None => self.expression(arg)?,
+            };
+            match value {
+                Expr::Term(Slot::Parameter(p)) => self.plan.folded_terms.push(p),
+                Expr::Term(Slot::Variable(v)) if self.schema(*table).contains(&v) => (),
+                _ => return Err(Error::Unsupported("computed comparison operand".into())),
+            }
+            Ok(value)
+        };
+        let left = finish(left, a)?;
+        let right = finish(right, b)?;
+        let column = match (&left, &right) {
+            (Expr::Term(Slot::Variable(v)), _) | (_, Expr::Term(Slot::Variable(v))) => *v,
+            _ => unreachable!("materialized comparison"),
+        };
+        let tree = Expr::Compare(op, Box::new(left), Box::new(right));
+        Ok(Some(self.call(
+            TermOp::NumericPredicate,
+            vec![Expr::Term(Slot::Variable(column)), tree],
+        )))
+    }
+
+    // Bind lexical leaves before assembling a Boolean tree. No hidden
+    // projection may affect the visible columns or an EXISTS capture.
+    fn filter_leaf(&mut self, table: &mut NodeId, e: &E) -> Result<Option<Expr>, Error> {
+        if let Some(value) = self
+            .literal_comparison(e, *table, false)
+            .or_else(|| self.private_column(e, *table))
+        {
+            return self.boolean_value(table, value).map(Some);
+        }
+        if matches!(e, E::If(..) | E::Coalesce(..)) && self.open_operand(*table, e) {
+            let branch = self.scalar(e, table, Consumer::Term)?;
+            return self.boolean_value(table, branch).map(Some);
+        }
+        if let E::Variable(variable) = e {
+            let var = self.variable(variable.as_str());
+            // An existing Boolean already represents false, true or
+            // unbound. Keep released BIND chains on that representation.
+            if self.plan.boolean_column(*table, var) {
+                return Ok(None);
+            }
+            return Ok(self.value_predicate(e, *table));
+        }
+        self.comparison_column(table, e)
+    }
+
     pub(super) fn computed_filter(
         &mut self,
         input: NodeId,
@@ -646,38 +836,17 @@ impl Builder {
     ) -> Result<Option<NodeId>, Error> {
         let schema = self.schema(input);
         let mut table = input;
-        let mut materialize = |builder: &mut Self, arg: &E| -> Result<Option<Expr>, Error> {
-            let Some(expr) = builder
-                .literal_comparison(arg, table)
-                .or_else(|| builder.private_column(arg, table))
-            else {
-                return Ok(None);
-            };
-            let v = builder.variable(&format!(
-                "#filter-{}-{}",
-                table,
-                builder.schema(table).len()
-            ));
-            table = builder.bind_column(table, v, expr)?;
-            Ok(Some(Expr::Term(Slot::Variable(v))))
-        };
-        let predicate = if let Some(expr) = materialize(self, e)? {
-            expr
-        } else if let Some((op, a, b)) = comparison(e) {
-            let left = materialize(self, a)?;
-            let right = materialize(self, b)?;
-            if left.is_none() && right.is_none() {
+        let predicate = if let Some(value) = self.filter_leaf(&mut table, e)? {
+            self.materialize(&mut table, value)?
+        } else if matches!(e, E::And(..) | E::Or(..) | E::Not(..))
+            && !super::closed_arith::has_arithmetic(e)
+        {
+            let (next, prepared) = self.predicate_columns(table, None, e)?;
+            if self.schema(next) == schema {
                 return Ok(None);
             }
-            let left = match left {
-                Some(e) => e,
-                None => self.expression(a)?,
-            };
-            let right = match right {
-                Some(e) => e,
-                None => self.expression(b)?,
-            };
-            Expr::Compare(op, Box::new(left), Box::new(right))
+            table = next;
+            self.filter_expression(&prepared, table)?
         } else {
             return Ok(None);
         };

@@ -84,16 +84,36 @@ fn known_amount(e: &Expr, plan: &Plan) -> Option<String> {
 // Keep the arithmetic tree in value space until its last comparison.
 // Its inputs have already been tied to the signed columns or to folded
 // parameters. No intermediate RDF spelling or private program is needed.
-fn numeric_tree(e: &Expr, plan: &Plan, column: &impl Fn(Var) -> String) -> Result<String, Error> {
+fn numeric_tree(
+    e: &Expr,
+    plan: &Plan,
+    ids: &[u32],
+    column: &impl Fn(Var) -> String,
+) -> Result<String, Error> {
     if matches!(e, Expr::Term(Slot::Parameter(_)) | Expr::Call(..)) {
         if let Some(known) = known_amount(e, plan) {
             return Ok(known);
         }
     }
-    let visit = |arg| numeric_tree(arg, plan, column);
+    let visit = |arg| numeric_tree(arg, plan, ids, column);
+    let term = |arg: &Expr| -> Result<String, Error> {
+        match arg {
+            Expr::Term(Slot::Parameter(_)) => Ok(format!(
+                "core::ops_value::constant({}[0])",
+                fixed_operand(arg, plan, ids, 1)?
+            )),
+            Expr::Term(Slot::Variable(v)) => {
+                let name = column(*v);
+                Ok(format!(
+                    "core::ops_value::read(opened_{name}[r], number_{name}[r])"
+                ))
+            }
+            _ => unreachable!("direct term operand"),
+        }
+    };
     let prefix = "core::ops_number";
     Ok(match e {
-        Expr::Term(Slot::Variable(v)) => format!("{prefix}::operand({}[r])", column(*v)),
+        Expr::Term(Slot::Variable(v)) => format!("{prefix}::operand(number_{}[r])", column(*v)),
         Expr::Term(Slot::Parameter(_)) => unreachable!("folded arithmetic literal"),
         Expr::Call(op, args) => format!(
             "{prefix}::combine({}, {}, {})",
@@ -101,6 +121,14 @@ fn numeric_tree(e: &Expr, plan: &Plan, column: &impl Fn(Var) -> String) -> Resul
             visit(&args[1])?,
             *op as u8 - TermOp::Add as u8
         ),
+        Expr::Compare(op, a, b) if matches!((&**a, &**b), (Expr::Term(_), Expr::Term(_))) => {
+            format!(
+                "core::ops_value::compare({}, {}, {})",
+                term(a)?,
+                term(b)?,
+                *op as u8
+            )
+        }
         Expr::Compare(op, a, b) => {
             format!(
                 "{prefix}::relation({}, {}, {})",
@@ -123,13 +151,27 @@ fn numeric_tree(e: &Expr, plan: &Plan, column: &impl Fn(Var) -> String) -> Resul
         }
         Expr::Not(a) => format!("core::expr_core::logical_not({})", visit(a)?),
         Expr::In(a, list) => {
-            let value = visit(a)?;
+            let mut bindings = String::new();
             let mut result = "core::expr_core::truth(false, false)".to_string();
+            let mut direct = false;
+            let mut promoted = false;
             for arg in list {
-                let test = format!("{prefix}::member(needle, {})", visit(arg)?);
+                let test = if matches!((&**a, arg), (Expr::Term(_), Expr::Term(_))) {
+                    if !direct {
+                        write!(bindings, "let rdf = {}; ", term(a)?).unwrap();
+                        direct = true;
+                    }
+                    format!("core::ops_value::compare(rdf, {}, 0)", term(arg)?)
+                } else {
+                    if !promoted {
+                        write!(bindings, "let needle = {}; ", visit(a)?).unwrap();
+                        promoted = true;
+                    }
+                    format!("{prefix}::member(needle, {})", visit(arg)?)
+                };
                 result = format!("core::expr_core::logical_or({result}, {test})");
             }
-            format!("{{ let needle = {value}; {result} }}")
+            format!("{{ {bindings}{result} }}")
         }
         Expr::InList { .. } => unreachable!("arithmetic IN has an expression list"),
     })
@@ -184,6 +226,44 @@ fn public_column(expr: &Expr, input: NodeId, schema: &[Var], ids: &[u32]) -> Opt
     })
 }
 
+// An ordering with a known string result can only compare strings.
+// In particular, a case expansion need not become a numeric parser input.
+fn text_order(plan: &Plan, input: NodeId, e: &Expr) -> Option<(Compare, Var, Var)> {
+    let Expr::Call(TermOp::NumericPredicate, args) = e else {
+        return None;
+    };
+    let Expr::Compare(op, a, b) = &args[1] else {
+        return None;
+    };
+    let (Expr::Term(Slot::Variable(x)), Expr::Term(Slot::Variable(y))) = (&**a, &**b) else {
+        return None;
+    };
+    let string = |v| {
+        matches!(
+            plan.producer(input, v),
+            Some(
+                TermOp::Str
+                    | TermOp::Lang
+                    | TermOp::EncodeForUri
+                    | TermOp::Tz
+                    | TermOp::StrBefore
+                    | TermOp::StrAfter
+                    | TermOp::Concat
+                    | TermOp::StrLang
+                    | TermOp::SubStr
+                    | TermOp::Sha256
+                    | TermOp::Sha384
+                    | TermOp::Sha512
+                    | TermOp::UCase
+                    | TermOp::LCase
+                    | TermOp::Replace
+                    | TermOp::CastString
+            )
+        )
+    };
+    (*op != Compare::Equal && (string(*x) || string(*y))).then_some((*op, *x, *y))
+}
+
 fn lexical_columns(
     op: &C,
     input: NodeId,
@@ -214,7 +294,9 @@ fn lexical_columns(
         .unwrap();
         let mut numeric = op.numeric_group();
         for (_, e) in bindings {
-            if e.lexical().is_some_and(|(op, _)| op.number()) {
+            if e.lexical().is_some_and(|(op, _)| op.number())
+                && text_order(plan, input, e).is_none()
+            {
                 e.visit_variables(&mut |v| numeric |= columns[&v] == *column);
             }
         }
@@ -428,10 +510,22 @@ pub(super) fn generate(
                         }
                         continue;
                     }
+                    if let Some((cmp, x, y)) = text_order(plan, *input, expr) {
+                        values.push(format!(
+                            "core::ops_text::order({}, {}, {})",
+                            opened(x),
+                            opened(y),
+                            cmp as u8,
+                        ));
+                        continue;
+                    }
                     if op == TermOp::NumericPredicate {
-                        let tree = numeric_tree(&args[0], plan, &|v| {
-                            format!("number_{i}_{}", columns[&v])
-                        })?;
+                        let tree = if matches!(args[0], Expr::Term(_)) {
+                            let name = format!("{i}_{}", columns[&variable]);
+                            format!("core::ops_value::ebv(core::ops_value::read(opened_{name}[r], number_{name}[r]))")
+                        } else {
+                            numeric_tree(&args[0], plan, ids, &|v| format!("{i}_{}", columns[&v]))?
+                        };
                         let rows = plan.nodes[*input as usize].output.capacity;
                         let name = format!("predicate_{i}_{target}");
                         writeln!(

@@ -108,7 +108,7 @@ fn compare(op: Compare, a: Operand, b: Operand) -> Option<bool> {
     Some(relation(op, order))
 }
 
-fn relation(op: Compare, order: std::cmp::Ordering) -> bool {
+pub(crate) fn relation(op: Compare, order: std::cmp::Ordering) -> bool {
     match op {
         Compare::Equal => order.is_eq(),
         Compare::Less => order.is_lt(),
@@ -126,35 +126,144 @@ fn logical(a: Option<bool>, b: Option<bool>, decisive: bool) -> Option<bool> {
     }
 }
 
-pub(crate) fn predicate(e: &Expr, lookup: &impl Fn(&Slot) -> Operand) -> Option<bool> {
+// A direct list member retains its RDF identity. An arithmetic subtree
+// instead produces a promoted number or an expression error. Blank nodes
+// carry their scoped cell and have no lexical opening.
+#[derive(Clone, Copy)]
+pub(crate) struct Source<'a> {
+    pub(crate) term: Option<&'a Term>,
+    pub(crate) blank: Option<crate::interp::Cell>,
+}
+
+fn boolean(l: &Literal) -> Option<bool> {
+    if l.datatype() != xsd::BOOLEAN {
+        return None;
+    }
+    match l.value() {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn direct(op: Compare, x: Source<'_>, y: Source<'_>) -> Option<bool> {
+    use sparq_core::temporal::ExactTemporal;
+    let eq = op == Compare::Equal;
+    if x.blank.is_some() || y.blank.is_some() {
+        return match (x.blank, y.blank) {
+            (Some(a), Some(b)) if eq => Some(a.same_term(b)),
+            _ if eq && (x.term.is_some() || y.term.is_some()) => Some(false),
+            _ => None,
+        };
+    }
+    let (x, y) = (x.term?, y.term?);
+    let (Term::Literal(a), Term::Literal(b)) = (x, y) else {
+        return eq.then_some(x == y);
+    };
+    if eq && a == b {
+        return Some(!as_numeric(a).is_some_and(Num::is_nan));
+    }
+    let temporal = |l: &Literal| {
+        let dt = l.datatype();
+        dt == xsd::DATE || dt == xsd::DATE_TIME || dt == xsd::DATE_TIME_STAMP
+    };
+    let order = if temporal(a) || temporal(b) {
+        let x = ExactTemporal::of_lit(a.value(), a.datatype().as_str());
+        let y = ExactTemporal::of_lit(b.value(), b.datatype().as_str());
+        if (temporal(a) && x.is_none()) || (temporal(b) && y.is_none()) {
+            return None;
+        }
+        if eq && (a.language().is_some() || b.language().is_some() || x?.kind != y?.kind) {
+            return Some(false);
+        }
+        x?.compare(y?)?
+    } else if a.language().is_some() || b.language().is_some() {
+        if a.language() != b.language() {
+            return eq.then_some(false);
+        }
+        a.value().cmp(b.value())
+    } else if a.datatype() == xsd::BOOLEAN || b.datatype() == xsd::BOOLEAN {
+        boolean(a)?.cmp(&boolean(b)?)
+    } else if plain(a) && plain(b) {
+        sparq_substrate::numeric::cmp_plain_decimal(a.value(), b.value())?
+    } else if let (Some(left), Some(right)) = (as_numeric(a), as_numeric(b)) {
+        return Some(
+            left.cmp_relational(right)
+                .is_some_and(|ord| relation(op, ord)),
+        );
+    } else {
+        let dt = a.datatype();
+        if dt != b.datatype()
+            || !dt.as_str().starts_with("http://www.w3.org/2001/XMLSchema#")
+            || sparq_core::is_integer_datatype(dt.as_str())
+            || dt == xsd::DECIMAL
+            || dt == xsd::DOUBLE
+            || dt == xsd::FLOAT
+        {
+            return None;
+        }
+        a.value().cmp(b.value())
+    };
+    Some(relation(op, order))
+}
+
+fn effective_boolean(source: Source<'_>) -> Option<bool> {
+    let l = literal(source.term?)?;
+    let dt = l.datatype();
+    if dt == xsd::STRING || l.language().is_some() {
+        Some(!l.value().is_empty())
+    } else if dt == xsd::BOOLEAN {
+        Some(boolean(l).unwrap_or(false))
+    } else if dt == xsd::DECIMAL || sparq_core::is_integer_datatype(dt.as_str()) {
+        Some(plain(l) && l.value().bytes().any(|b| matches!(b, b'1'..=b'9')))
+    } else if dt == xsd::FLOAT || dt == xsd::DOUBLE {
+        Some(as_numeric(l).is_some_and(|n| !n.is_zero() && !n.is_nan()))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn predicate<'a>(e: &Expr, source: &impl Fn(&Slot) -> Source<'a>) -> Option<bool> {
+    let lookup = |s: &Slot| {
+        let x = source(s);
+        x.term
+            .map_or_else(|| Operand::read(None, x.blank.is_some()), Operand::constant)
+    };
     match e {
+        Expr::Term(slot) => effective_boolean(source(slot)),
         Expr::Compare(op, a, b) => {
+            if let (Expr::Term(x), Expr::Term(y)) = (&**a, &**b) {
+                return direct(*op, source(x), source(y));
+            }
             // cmp_expr and eq_expr try exact decimal arithmetic first.
             // IN instead compares the promoted RDF values of its arguments.
-            let x = amount(a, lookup);
-            let y = amount(b, lookup);
+            let x = amount(a, &lookup);
+            let y = amount(b, &lookup);
             match x.decimal.zip(y.decimal).and_then(|(a, b)| a.cmp(b)) {
                 Some(order) => Some(relation(*op, order)),
                 None => compare(*op, x, y),
             }
         }
         Expr::And(a, b) | Expr::Or(a, b) => logical(
-            predicate(a, lookup),
-            predicate(b, lookup),
+            predicate(a, source),
+            predicate(b, source),
             matches!(e, Expr::Or(..)),
         ),
-        Expr::Not(a) => predicate(a, lookup).map(|v| !v),
+        Expr::Not(a) => predicate(a, source).map(|v| !v),
         Expr::In(a, list) => {
-            let value = amount(a, lookup);
+            let value = amount(a, &lookup);
             // A later match can still override an earlier expression error.
             let mut result = Some(false);
             for item in list {
-                let eq = compare(Compare::Equal, value, amount(item, lookup));
+                let eq = match (&**a, item) {
+                    (Expr::Term(x), Expr::Term(y)) => direct(Compare::Equal, source(x), source(y)),
+                    _ => compare(Compare::Equal, value, amount(item, &lookup)),
+                };
                 result = logical(result, eq, true);
             }
             result
         }
-        _ => unreachable!("checked numeric predicate"),
+        _ => unreachable!("checked predicate"),
     }
 }
 
@@ -224,15 +333,7 @@ fn cast(op: Op, input: &Term) -> Option<Term> {
     let lexical = l.value();
     let string =
         (l.datatype() == xsd::STRING).then(|| lexical.trim_matches([' ', '\t', '\r', '\n']));
-    let boolean = if l.datatype() == xsd::BOOLEAN {
-        match lexical {
-            "1" | "true" => Some(true),
-            "0" | "false" => Some(false),
-            _ => None,
-        }
-    } else {
-        None
-    };
+    let boolean = boolean(l);
     let number = as_numeric(l);
     let result = match op {
         Op::CastString => {
@@ -292,7 +393,15 @@ fn cast(op: Op, input: &Term) -> Option<Term> {
                 (_, Some(Num::Dec(d))) => d.lexical(),
                 (_, Some(n)) if decimal && !n.f64().is_finite() => return None,
                 (_, Some(n)) => plain_float(n.f64()),
-                _ if decimal => trimmed(Dec::parse_lexical(string?)?.lexical(), true),
+                _ if decimal => {
+                    let text = string?;
+                    // Dec's parser trims Unicode whitespace. XSD permits
+                    // only the XML whitespace stripped above.
+                    if !sparq_core::numeric_literal_valid(text, dt.as_str()) {
+                        return None;
+                    }
+                    trimmed(Dec::parse_lexical(text)?.lexical(), true)
+                }
                 _ if string?.parse::<i64>().is_ok() => string?.to_owned(),
                 _ if single => {
                     let f = parse_xsd_f32(string?)?;

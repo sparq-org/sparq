@@ -330,6 +330,7 @@ impl ClosedOperator {
                     w.id(a.variable);
                     // Scalar plans encode the expression-error policy in
                     // the high bit. Earlier variable-only plans retain their tag.
+                    assert!((a.kind as u8) < 64, "aggregate kind overlaps flags");
                     w.byte(
                         (a.kind as u8) | (u8::from(a.lexical) << 6) | (u8::from(a.expression) << 7),
                     );

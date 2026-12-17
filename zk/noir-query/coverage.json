@@ -78,7 +78,13 @@
         "expr-signed-totals-wide",
         "expr-signed-wide-negative",
         "expr-signed-wide-positive",
-        "expr-signed-wide-near"
+        "expr-signed-wide-near",
+        "expr-signed-edges-boolean",
+        "expr-signed-tally-join",
+        "expr-signed-tally-once",
+        "expr-signed-tally-constant",
+        "expr-signed-tally-filtered",
+        "expr-signed-guards-member"
       ],
       "rejection_cases": [
         "reject-exists-aggregate-capture"
@@ -116,7 +122,8 @@
         "noir:ops_closed_bind_tests::bind_error_keeps_an_unbound_solution",
         "expr-bind-error",
         "expr-mixed",
-        "expr-signed-wide-relation"
+        "expr-signed-wide-relation",
+        "expr-signed-members-mixed"
       ],
       "rejection_cases": [
         "noir:ops_closed_bind_tests::bind_boolean_wrong_result"
@@ -149,7 +156,8 @@
         "expr-signed-date-cast",
         "expr-signed-cast",
         "expr-signed-numcast",
-        "expr-signed-special"
+        "expr-signed-special",
+        "expr-signed-edges-decimal"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -178,7 +186,8 @@
         "date-comparison",
         "expr-calendar",
         "expr-signed-date",
-        "expr-signed-scalars-seconds"
+        "expr-signed-scalars-seconds",
+        "expr-signed-compare-range"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -201,7 +210,8 @@
         "error-or-true",
         "error-and-false",
         "expr-branch",
-        "expr-signed-branch"
+        "expr-signed-branch",
+        "expr-signed-guards-ebv"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -274,7 +284,12 @@
         "expr-signed-wide-small",
         "expr-signed-wide-large",
         "expr-signed-wide-concat",
-        "expr-signed-wide-capture"
+        "expr-signed-wide-capture",
+        "expr-signed-members-filter",
+        "expr-signed-members-numbers",
+        "expr-signed-compare-sum",
+        "expr-signed-compare-concat",
+        "expr-signed-compare-case"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -297,7 +312,14 @@
         "expr-signed-in-wide",
         "expr-signed-in-type",
         "expr-signed-scalars-unused",
-        "expr-signed-totals-missing"
+        "expr-signed-totals-missing",
+        "expr-signed-members-mixed",
+        "expr-signed-guards-skip",
+        "expr-signed-guards-used",
+        "expr-signed-guards-ebv",
+        "expr-signed-guards-quotient",
+        "expr-signed-guards-member",
+        "expr-signed-compare-range"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -433,7 +455,9 @@
         "expr-signed-wide-small",
         "expr-signed-wide-large",
         "expr-signed-wide-capture",
-        "expr-signed-wide-relation"
+        "expr-signed-wide-relation",
+        "expr-signed-guards-quotient",
+        "expr-signed-compare-sum"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -636,7 +660,11 @@
         "expr-signed-scalars-patterns",
         "expr-signed-scalars-substring",
         "expr-signed-totals-wide",
-        "expr-signed-wide-concat"
+        "expr-signed-wide-concat",
+        "expr-signed-edges-invalid",
+        "expr-signed-compare-concat",
+        "expr-signed-compare-case",
+        "expr-signed-widths-replace"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -683,7 +711,9 @@
         "expr-signed-lexical",
         "expr-signed-construct",
         "expr-signed-iri",
-        "expr-signed-relative"
+        "expr-signed-relative",
+        "expr-signed-edges-relative",
+        "expr-signed-edges-authority"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -837,7 +867,13 @@
         "expr-branch",
         "expr-signed-branch",
         "expr-signed-scalars-unused",
-        "expr-signed-totals-missing"
+        "expr-signed-totals-missing",
+        "expr-signed-guards-skip",
+        "expr-signed-guards-used",
+        "expr-signed-guards-ebv",
+        "expr-signed-guards-quotient",
+        "expr-signed-guards-member",
+        "expr-signed-compare-range"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -849,7 +885,9 @@
       "positive_cases": [
         "expr-branch",
         "expr-signed-branch",
-        "expr-signed-scalars-unused"
+        "expr-signed-scalars-unused",
+        "expr-signed-guards-skip",
+        "expr-signed-guards-used"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -995,7 +1033,9 @@
       "positive_cases": [
         "expr-fixed",
         "expr-signed-iri",
-        "expr-signed-relative"
+        "expr-signed-relative",
+        "expr-signed-edges-relative",
+        "expr-signed-edges-authority"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1078,7 +1118,8 @@
       "positive_cases": [
         "expr-case",
         "expr-private-selection",
-        "expr-signed-case"
+        "expr-signed-case",
+        "expr-signed-compare-case"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1173,7 +1214,9 @@
         "expr-signed-pairs",
         "expr-signed-two",
         "expr-signed-totals-wide",
-        "expr-signed-wide-concat"
+        "expr-signed-wide-concat",
+        "expr-signed-compare-concat",
+        "expr-signed-widths-replace"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1185,7 +1228,8 @@
       "positive_cases": [
         "expr-constructors",
         "expr-signed-construct",
-        "expr-signed-scalars-ranges"
+        "expr-signed-scalars-ranges",
+        "expr-signed-edges-invalid"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1198,7 +1242,8 @@
         "expr-search",
         "expr-signed-pattern",
         "expr-signed-substitution",
-        "expr-signed-scalars-patterns"
+        "expr-signed-scalars-patterns",
+        "expr-signed-edges-invalid"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1212,7 +1257,9 @@
         "expr-private-selection",
         "expr-signed-pattern",
         "expr-signed-substitution",
-        "expr-signed-scalars-patterns"
+        "expr-signed-scalars-patterns",
+        "expr-signed-edges-invalid",
+        "expr-signed-widths-replace"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1418,7 +1465,8 @@
         "expr-casts",
         "expr-signed-cast",
         "expr-signed-numcast",
-        "expr-signed-special"
+        "expr-signed-special",
+        "expr-signed-edges-decimal"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1552,7 +1600,12 @@
         "expr-signed-totals-group",
         "expr-signed-totals-distinct",
         "expr-signed-totals-missing",
-        "expr-signed-totals-failed"
+        "expr-signed-totals-failed",
+        "expr-signed-tally-join",
+        "expr-signed-tally-once",
+        "expr-signed-tally-constant",
+        "expr-signed-tally-filtered",
+        "expr-signed-guards-member"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1576,7 +1629,8 @@
         "expr-signed-scalars-fraction-2",
         "expr-signed-wide-negative",
         "expr-signed-wide-positive",
-        "expr-signed-wide-near"
+        "expr-signed-wide-near",
+        "expr-signed-edges-boolean"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1601,7 +1655,8 @@
         "expr-signed-totals-wide",
         "expr-signed-wide-negative",
         "expr-signed-wide-positive",
-        "expr-signed-wide-near"
+        "expr-signed-wide-near",
+        "expr-signed-edges-boolean"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1620,7 +1675,11 @@
         "expr-signed-total-ieee",
         "expr-signed-totals-count",
         "expr-signed-totals-group",
-        "expr-signed-totals-distinct"
+        "expr-signed-totals-distinct",
+        "expr-signed-tally-join",
+        "expr-signed-tally-once",
+        "expr-signed-tally-constant",
+        "expr-signed-tally-filtered"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -2721,6 +2780,94 @@
     },
     {
       "id": "expr-signed-wide-relation",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-edges-decimal",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-edges-relative",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-edges-authority",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-edges-boolean",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-edges-invalid",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-tally-join",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-tally-once",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-tally-constant",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-tally-filtered",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-members-mixed",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-members-filter",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-members-numbers",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-guards-skip",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-guards-used",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-guards-ebv",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-guards-quotient",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-guards-member",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-compare-range",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-compare-sum",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-compare-concat",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-compare-case",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-widths-replace",
       "status": "passing"
     }
   ],

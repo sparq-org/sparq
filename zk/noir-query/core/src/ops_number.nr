@@ -317,7 +317,7 @@ pub fn project<let R: u32, let L: u32>(
     result
 }
 
-fn truth_value<let L: u32>(text: BoundedVec<u8, L>) -> (bool, bool) {
+pub(crate) fn truth_value<let L: u32>(text: BoundedVec<u8, L>) -> (bool, bool) {
     let yes = equals(text, "true".as_bytes()) | equals(text, [49]);
     let no = equals(text, "false".as_bytes()) | equals(text, [48]);
     (yes, yes | no)

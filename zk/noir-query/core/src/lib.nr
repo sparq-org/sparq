@@ -28,6 +28,8 @@ pub mod ops_pattern;
 pub mod ops_number_format;
 mod ops_decimal;
 pub mod ops_number;
+pub mod ops_value;
+mod ops_key_number;
 pub mod ops_extrema;
 pub mod ops_digest;
 mod ops_core_tests;

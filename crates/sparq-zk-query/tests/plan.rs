@@ -92,6 +92,26 @@ fn private_arithmetic_binds_constants_and_operator_order() {
 }
 
 #[test]
+fn aggregate_if_uses_one_set_of_condition_parameters() {
+    let plan = lower(
+        "SELECT (SUM(IF(?x / 3 > 1, ?x, 0)) AS ?t)
+                (AVG(DISTINCT IF(?x / 3 > 1, ?x, 0)) AS ?a) { ?s <urn:p> ?x }",
+        BOUNDS,
+    )
+    .unwrap();
+    for n in [1, 3] {
+        let parameter = Parameter::Term(oxrdf::Literal::from(n).into());
+        assert_eq!(
+            plan.parameters()
+                .iter()
+                .filter(|p| **p == parameter)
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
 fn plan_has_topological_inputs_and_parameterized_values_and_slice() {
     let p=lower("SELECT DISTINCT ?s WHERE { ?s <urn:p> ?x . ?s <urn:q> ?y VALUES ?x {1 2} FILTER(?x IN (1,2)) } LIMIT 1 OFFSET 2",BOUNDS).unwrap();
     for (i, n) in p.nodes().iter().enumerate() {

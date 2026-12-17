@@ -197,8 +197,8 @@ fn profiled_reads_leave_a_string_in_a_numeric_column_unchecked() {
     table.rows[1][0]=crate::table::TermCell {bound:true,kind:3,enc:7,key_class:6,key:0,dt:crate::suite_constants::DT_STRING,lang:0,scope:0};
     check_profiled(table,[[integer(1)],[string_raw()]],[0],[numeric],[crate::table::unbound()]);
 }
-#[test(should_fail_with="N0 credential literal datatype")]
-fn profiled_reads_refuse_an_unsupported_datatype() {
+#[test(should_fail_with="datatype specialization differs")]
+fn profiled_reads_reject_substituted_integer_facets() {
     let numeric=crate::ops_core_suite::READ_INTEGER+crate::ops_core_suite::READ_DECIMAL;
     let mut table=input();
     table.rows[1][0].dt=crate::suite_constants::DT_LONG;
@@ -361,3 +361,21 @@ fn reads_numeric_class_rejects_a_forged_number() {
     check_profiled(Table {rows: [[cell(raw)]], len: 1}, [[raw]], [0],
         [crate::ops_core_suite::READ_NUMERIC_VALID], [crate::table::unbound()]);
 }
+
+fn read_double(forge: bool) {
+    let mut raw = integer(2);
+    let dt = "http://www.w3.org/2001/XMLSchema#double".as_bytes();
+    raw.datatype = [0; 41];
+    raw.datatype_len = dt.len();
+    for i in 0..dt.len() { raw.datatype[i] = dt[i]; }
+    raw.key = crate::term_key::float_key(true, false, 0x4000000000000000).1.to_be_bytes::<31>();
+    if forge { raw.lexical[0] = 49; }
+    let table = Table { rows: [[cell(raw)]], len: 1 };
+    check_profiled(table, [[raw]], [0], [crate::ops_core_suite::READ_INTEGER], [crate::table::unbound()]);
+}
+
+#[test]
+fn profiled_reads_recompute_promoted_ieee_keys() { read_double(false); }
+
+#[test(should_fail_with="key disagrees with lexical form")]
+fn profiled_reads_reject_ieee_key_with_a_different_spelling() { read_double(true); }

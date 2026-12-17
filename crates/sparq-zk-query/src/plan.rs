@@ -454,6 +454,9 @@ pub struct Plan {
     pub(crate) bounds: Bounds,
     pub(crate) capacity: Capacity,
     pub(crate) opening_profile: OpeningProfile,
+    // Compiled once per opening profile. Codegen and witness sites
+    // use the same column widths, which depend only on public inputs.
+    pub(crate) lexical_widths: Result<Vec<crate::lexical::Widths>, crate::Error>,
     pub(crate) envelope_features: EnvelopeFeatures,
     pub(crate) issuer_suite: IssuerSuite,
     pub(crate) commitment_hash: CommitmentHash,
@@ -491,6 +494,7 @@ impl Plan {
     /// Choose opening bounds from the verifier's request, independently of witnesses.
     pub fn with_opening_profile(mut self, profile: OpeningProfile) -> Self {
         self.opening_profile = profile;
+        self.lexical_widths = crate::lexical::widths(&self);
         self
     }
     pub fn opening_profile(&self) -> OpeningProfile {
@@ -574,6 +578,80 @@ impl Plan {
     }
     pub fn result_schema(&self) -> &Schema {
         &self.nodes[self.result as usize].output
+    }
+
+    // Specialize only directly produced columns. Crossing a union or a
+    // capture could introduce a value with a different datatype.
+    pub(crate) fn producer(&self, input: NodeId, var: Var) -> Option<TermOp> {
+        use crate::plan_closed::ClosedOperator;
+        let Operator::Closed(ClosedOperator::Compute { bindings, .. }) =
+            &self.nodes[input as usize].operator
+        else {
+            return None;
+        };
+        bindings.iter().find_map(|(target, e)| match e {
+            Expr::Call(op, _) if *target == var => Some(*op),
+            _ => None,
+        })
+    }
+
+    // Follow copies of a Boolean through later bindings and disjoint
+    // joins. A join can fill an unbound column from either input when
+    // both own the variable, so that case still needs the general EBV.
+    pub(crate) fn boolean_column(&self, mut input: NodeId, var: Var) -> bool {
+        use crate::plan_closed::ClosedOperator as C;
+        loop {
+            input = match &self.nodes[input as usize].operator {
+                Operator::Closed(C::BindBoolean {
+                    input, variable, ..
+                }) => {
+                    if *variable == var {
+                        return true;
+                    }
+                    *input
+                }
+                Operator::Closed(C::Compute {
+                    input: prev,
+                    bindings,
+                }) => {
+                    if bindings.iter().any(|(v, _)| *v == var) {
+                        return matches!(
+                            self.producer(input, var),
+                            Some(
+                                TermOp::LiteralComparison
+                                    | TermOp::NumericPredicate
+                                    | TermOp::Regex
+                                    | TermOp::StrStarts
+                                    | TermOp::StrEnds
+                                    | TermOp::Contains
+                                    | TermOp::LangMatches
+                                    | TermOp::CastBoolean
+                            )
+                        );
+                    }
+                    *prev
+                }
+                Operator::Closed(C::Extend {
+                    input, variable, ..
+                }) if *variable != var => *input,
+                Operator::Filter(input, _)
+                | Operator::Project(input)
+                | Operator::Distinct(input)
+                | Operator::Slice { input, .. }
+                | Operator::Closed(C::Filter { input, .. } | C::Minus { left: input, .. }) => {
+                    *input
+                }
+                Operator::Join(a, b) | Operator::Closed(C::Join { left: a, right: b }) => {
+                    let owns = |id: NodeId| self.nodes[id as usize].output.variables.contains(&var);
+                    match (owns(*a), owns(*b)) {
+                        (true, false) => *a,
+                        (false, true) => *b,
+                        _ => return false,
+                    }
+                }
+                _ => return false,
+            };
+        }
     }
 
     fn uses_lexical(&self, select: impl Fn(TermOp) -> bool) -> bool {

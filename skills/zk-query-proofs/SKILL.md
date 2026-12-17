@@ -396,7 +396,8 @@ on a language-tagged literal in the same column.
 
 See [expressions on signed RDF terms](references/noir-expressions.md)
 for string, calendar and numeric functions, casts, arithmetic predicates,
-the `GroupAggregate::lexical` and `missing` fields and the version 15 capability flags.
+mixed `IN` lists, conditional comparisons, the `GroupAggregate::lexical`
+and `missing` fields and the version 15 capability flags.
 For supplied-cell fixtures use
 `interp::evaluate_with_vocabulary(&plan, &cells, &encoder, terms)` or
 `dataset.with_vocabulary(terms)` with a `Vec<oxrdf::Term>` of the input

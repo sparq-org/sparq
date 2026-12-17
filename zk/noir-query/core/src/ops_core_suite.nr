@@ -283,11 +283,9 @@ pub(crate) fn numeric_class_opening<let L: u32, let D: u32, let G: u32>(raw: Bou
 /// Ordering against a temporal constant checks both date and dateTime keys.
 /// Equality and membership require all typed keys, even across families, since
 /// the lexical form determines whether a literal is ill-typed. Plain strings
-/// can use authenticated identity at identity-only sites. Unsupported private
-/// datatypes are refused.
+/// can use authenticated identity at identity-only sites. A datatype
+/// outside the requested family does not need a value-key interpretation.
 pub fn checked_profiled_literal<let L:u32,let D:u32,let G:u32>(cell:TermCell,raw:BoundedTermOpening<L,D,G>,profile:u32) -> TermCell {
-    assert((cell.dt==DT_STRING)|(cell.dt==DT_INTEGER)|(cell.dt==DT_DECIMAL)|(cell.dt==DT_DATE)
-        |(cell.dt==DT_DATETIME)|(cell.dt==DT_BOOLEAN),"N0 credential literal datatype");
     let mut checked=cell;
     if (profile & READ_STRING)!=0 {
         if cell.dt==DT_STRING {checked=table_cell(crate::term::open_key_checked(raw,0,DT_STRING).cell());}
@@ -297,8 +295,26 @@ pub fn checked_profiled_literal<let L:u32,let D:u32,let G:u32>(cell:TermCell,raw
             // Hash, validate padding and derive the key over exactly the
             // same backing selected by the public opening profile.
             let opened=crate::term::open_literal_for_key_check(raw,0);
-            if (profile & READ_INTEGER)!=0 {if cell.dt==DT_INTEGER {checked=table_cell(crate::term::check_literal_key_for(opened,DT_INTEGER).cell());}}
-            if (profile & READ_DECIMAL)!=0 {if cell.dt==DT_DECIMAL {checked=table_cell(crate::term::check_literal_key_for(opened,DT_DECIMAL).cell());}}
+            if (profile & (READ_INTEGER | READ_DECIMAL)) != 0 {
+                // Use the actual integer facet and IEEE width. A single
+                // conversion checks both floating datatypes, including NaN.
+                let integer = crate::term_key::integer_datatype(cell.dt);
+                let single = cell.dt == crate::suite_constants::DT_FLOAT;
+                let ieee = single | (cell.dt == crate::suite_constants::DT_DOUBLE);
+                if integer | (cell.dt == DT_DECIMAL) | ieee {
+                    let actual = table_cell(opened.cell());
+                    assert(actual.dt == cell.dt, "datatype specialization differs");
+                    let text = BoundedVec::from_parts_unchecked(raw.lexical, raw.lexical_len);
+                    let key = if ieee {
+                        let (valid, nan, bits) = crate::term_float::parse(text, single);
+                        crate::term_key::float_key(valid, nan, bits).1
+                    } else {
+                        crate::term_key::decimal(text, cell.dt, integer).1
+                    };
+                    assert(actual.key == key, "key disagrees with lexical form");
+                    checked = actual;
+                }
+            }
             if (profile & READ_DATE)!=0 {if cell.dt==DT_DATE {checked=table_cell(crate::term::check_literal_key_for(opened,DT_DATE).cell());}}
             if (profile & READ_DATETIME)!=0 {if cell.dt==DT_DATETIME {checked=table_cell(crate::term::check_literal_key_for(opened,DT_DATETIME).cell());}}
             if (profile & READ_BOOLEAN)!=0 {if cell.dt==DT_BOOLEAN {checked=table_cell(crate::term::check_literal_key_for(opened,DT_BOOLEAN).cell());}}

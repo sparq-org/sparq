@@ -42,6 +42,12 @@ fn shift<let W: u32>(a: [u32; W], bits: u32) -> [u32; W] {
     let words = bits / 32;
     let rem = bits % 32;
     for i in 0..W {
+        // Check the limbs falling off the top, including the high
+        // bits of the last partial word. This also covers bits >= 32*W.
+        let discarded = if words >= W - i { a[i] as u64 }
+            else if words + 1 == W - i { a[i] as u64 >> (32 - rem) as u64 }
+            else { 0 };
+        assert(discarded == 0, "float shift overflow");
         let low = if i >= words { (a[i - words] as u64 << rem as u64) as u32 } else { 0 };
         let high = if i > words { (a[i - words - 1] as u64 >> (32 - rem) as u64) as u32 } else { 0 };
         out[i] = low | high;
@@ -240,6 +246,21 @@ pub(crate) fn ranked<let L: u32>(text: BoundedVec<u8, L>, single: bool) -> (bool
     let bits = if inf { infinity } else { raw };
     let signed = bits | if negative { sign } else { 0 };
     (valid | inf | nan, nan, signed, if negative { 2 - position } else { position })
+}
+
+#[test]
+fn shift_keeps_the_last_bit() {
+    assert_eq(shift([1u32, 0], 63), [0, 0x80000000]);
+}
+
+#[test(should_fail_with="float shift overflow")]
+fn shift_cannot_drop_partial_word() {
+    let _ = shift([2u32, 0], 63);
+}
+
+#[test(should_fail_with="float shift overflow")]
+fn shift_cannot_drop_whole_word() {
+    let _ = shift([1u32, 0], 64);
 }
 
 #[test]

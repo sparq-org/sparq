@@ -85,12 +85,11 @@ fn scalar(cell: TermCell, effective_boolean: bool, class_only:bool) -> (Lane<Sca
     let invalid_ebv = cell.bound & (cell.kind == 3) & (cell.key_class == 0)
         & numeric_or_boolean(cell.dt);
     if cell.bound & (cell.kind == 3) {
+        let nan = crate::ops_key_number::nan(cell);
         if effective_boolean {
-            assert(cell.key_class != 0x7f, "literal value range");
-            assert(cell.key_class != 2, "floating-point EBV not yet supported");
+            assert((cell.key_class != 0x7f) | nan, "literal value range");
         } else {
-            assert(cell.key_class != 0x7f, "literal comparison range");
-
+            assert((cell.key_class != 0x7f) | nan, "literal comparison range");
         }
         let prefix: Field = cell.key_class as Field * 0x1000000000000000000000000000000000000000000000000000000000000;
         if invalid_ebv & effective_boolean {
@@ -102,6 +101,12 @@ fn scalar(cell: TermCell, effective_boolean: bool, class_only:bool) -> (Lane<Sca
             value.tag = NUMERIC;
             let zero = prefix + crate::ops_closed_numeric::OFFSET;
             value.number.magnitude = (cell.key != zero) as Field * expr_core::SCALE;
+        } else if (cell.key_class == 2) | nan {
+            value.tag = NUMERIC;
+            if effective_boolean & !nan {
+                let word = temporal_payload_for_class(cell.key, 2);
+                value.number.magnitude = (word != 0x8000000000000000) as Field * expr_core::SCALE;
+            }
         } else if cell.key_class == 5 {
             value.tag = BOOLEAN;
             value.boolean = cell.key != prefix;
@@ -228,18 +233,23 @@ fn compare(op: u8, a: Value, b: Value, membership: bool) -> (Lane<bool>, bool) {
                 (Lane {value:term_contract(b),capacity:false},false))
         } else {
         if a.bound & b.bound & (a.kind == 3) & (b.kind == 3) {
-            assert((a.key_class != 2) & (b.key_class != 2), "floating-point comparison not yet supported");
             let strings = is_string(a) & is_string(b);
             assert((op == 0) | !strings | ((a.dt != DT_LANGSTRING) & (b.dt != DT_LANGSTRING)
                 & ((a.lang == 0) | (a.dt == DT_STRING)) & ((b.lang == 0) | (b.dt == DT_STRING))), "language-tagged string ordering not yet supported");
-            let temporal_a = (a.key_class == 3) | (a.key_class == 4) | (a.key_class == 8);
-            let temporal_b = (b.key_class == 3) | (b.key_class == 4) | (b.key_class == 8);
-            // DATE and DATETIME use separate scalar tags. Ordering across them is an expression error.
-            assert(!(temporal_a & temporal_b) | (a.dt != b.dt) | (a.key_class == b.key_class), "mixed timezone comparison not yet supported");
         }
         let string_pair = is_string(a) & is_string(b);
         let same_string_type = string_pair & (a.dt == b.dt);
-        if (op == 0) & same_string_type {
+        if (op != 0) & string_pair {
+            // A short key is NUL-free. If a prefix has the same payload
+            // it must continue past that short string, even for U+0000.
+            // Two potential prefixes use the lexical evaluator instead.
+            assert((a.key_class != 7) | (b.key_class != 7), "string comparison capacity");
+            let x = a.key - a.key_class as Field * crate::ops_closed_numeric::PREFIX;
+            let y = b.key - b.key_class as Field * crate::ops_closed_numeric::PREFIX;
+            let eq = (x == y) & (a.key_class == b.key_class);
+            let lt = x.lt(y) | ((x == y) & (a.key_class < b.key_class));
+            truth(expr_compare::relation(eq, lt, !eq & !lt, op), false)
+        } else if (op == 0) & same_string_type {
             expr_compare::same_term((Lane {value:term_contract(a),capacity:false},false),
                 (Lane {value:term_contract(b),capacity:false},false))
         } else {
@@ -249,10 +259,7 @@ fn compare(op: u8, a: Value, b: Value, membership: bool) -> (Lane<bool>, bool) {
         let (mut x, xe) = scalar(a, false, class_only);
         let (mut y, ye) = scalar(b, false, class_only);
         let result = if (x.value.tag == NUMERIC) & (y.value.tag == NUMERIC) {
-            // Integer and decimal keys share a prefix, a bias and a scale.
-            let eq = a.key == b.key;
-            let lt = a.key.lt(b.key);
-            truth(expr_compare::relation(eq, lt, !eq & !lt, op), false)
+            crate::ops_key_number::compare(a, b, op)
         } else {
             x.value.number = zero_numeric(); y.value.number = zero_numeric();
             if membership { expr_compare::in_list((x, xe), [(y, ye)]) }

@@ -29,16 +29,41 @@ pub(crate) fn is_string(dt: Field) -> bool {
     (dt == DT_STRING) | (dt == DT_LANGSTRING)
 }
 
+pub(crate) fn relation<let L: u32, let M: u32>(
+    x: BoundedVec<u8, L>, y: BoundedVec<u8, M>, op: u8,
+) -> bool {
+    let left = term::text::<L + M, L>(x);
+    let right = term::text::<L + M, M>(y);
+    crate::expr_compare::string_compare(left.value, right.value, op)
+}
+
+// At least one column comes from a string producer. Ordering requires
+// both operands to be strings with the same language, including no tag.
+pub fn order<let R: u32, let L: u32, let D: u32, let G: u32, let M: u32, let E: u32, let H: u32>(
+    left: [Opened<L, D, G>; R], right: [Opened<M, E, H>; R], op: u8,
+) -> [TermCell; R] {
+    assert((op >= crate::expr_compare::LT) & (op <= crate::expr_compare::GE));
+    let mut result = [unbound(); R];
+    for r in 0..R {
+        let a = crate::expr_term_contract::read(left[r]);
+        let b = crate::expr_term_contract::read(right[r]);
+        let dt = a.cell.datatype();
+        if is_string(dt) & (dt == b.cell.datatype()) & (a.cell.language() == b.cell.language()) {
+            result[r] = boolean(relation(a.lexical, b.lexical, op));
+        }
+    }
+    result
+}
+
 pub fn compare_literal<let R: u32, let L: u32, let D: u32, let G: u32, let M: u32>(
     input: [Opened<L, D, G>; R], constant: [u8; M], op: u8,
 ) -> [TermCell; R] {
     let mut result = [unbound(); R];
-    let right = term::text::<L + M, M>(BoundedVec::from_array(constant));
+    let right = BoundedVec::<u8, M>::from_array(constant);
     for r in 0..R {
         let a = crate::expr_term_contract::read(input[r]);
         if a.cell.datatype() == DT_STRING {
-            let left = term::text::<L + M, L>(a.lexical);
-            result[r] = boolean(crate::expr_compare::string_compare(left.value, right.value, op));
+            result[r] = boolean(relation(a.lexical, right, op));
         }
     }
     result

@@ -760,6 +760,17 @@ pub(crate) fn term_reads(
     }
 }
 
+// A known Boolean column has no other possible datatype. Limit
+// its consumer to that parser even if it uses EBV or equality.
+pub(crate) fn column_profile(plan: &Plan, input: NodeId, var: Var, required: u32) -> u32 {
+    const READ_BOOLEAN: u32 = 32;
+    if plan.boolean_column(input, var) {
+        READ_BOOLEAN
+    } else {
+        required
+    }
+}
+
 /// Profiles for a canonical FILTER's read columns (identity-mode strings never reach a check).
 pub(crate) fn filter_read_profiles(
     plan: &Plan,
@@ -778,7 +789,12 @@ pub(crate) fn filter_read_profiles(
         .iter()
         .map(|&c| {
             let v = plan.nodes()[input as usize].output.variables[c];
-            typed.get(&v).copied().unwrap_or(READ_ALL) & !strip
+            column_profile(
+                plan,
+                input,
+                v,
+                typed.get(&v).copied().unwrap_or(READ_ALL) & !strip,
+            )
         })
         .collect()
 }

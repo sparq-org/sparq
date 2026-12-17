@@ -98,6 +98,7 @@ pub(crate) fn lower_with_table_rows(
             bounds,
             capacity,
             opening_profile: crate::capacity::OpeningProfile::default(),
+            lexical_widths: Ok(Vec::new()),
             envelope_features: crate::plan::EnvelopeFeatures::default(),
             issuer_suite: crate::plan::IssuerSuite::default(),
             commitment_hash: crate::plan::CommitmentHash::default(),
@@ -119,7 +120,7 @@ pub(crate) fn lower_with_table_rows(
     }
     builder.plan.split_disclosure();
     crate::lexical::pin_dimensions(&mut builder.plan);
-    crate::lexical::check_widths(&builder.plan)?;
+    builder.plan.lexical_widths = Ok(crate::lexical::widths(&builder.plan)?);
     // The ceiling is provisional until the verifier's table buckets are installed.
     if let Some(rows) = table_rows {
         return crate::plan_closed::with_row_bounds(builder.plan, bounds, rows);

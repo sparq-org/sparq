@@ -763,11 +763,10 @@ fn render_slots(
                 continue;
             }
             let opening = crate::lexical::limits(plan, input as u32, &columns)?;
-            let profiles = crate::codegen::filter_read_profiles(plan, input as u32, expr, &columns);
             let mut reads = Vec::new();
             for r in 0..plan.nodes()[input].output.capacity as usize {
                 let mut row = Vec::new();
-                for (&column, &profile) in columns.iter().zip(&profiles) {
+                for &column in &columns {
                     let cell = trace.tables[input].rows.get(r).map(|row| row[column]);
                     let term = if let Some(cell) = cell.filter(|c| {
                         c.bound
@@ -787,7 +786,7 @@ fn render_slots(
                     } else {
                         None
                     };
-                    row.push(value_read_opening(term.as_ref(), opening, profile)?);
+                    row.push(object_opening(term.as_ref(), opening)?);
                 }
                 reads.push(serde_json::Value::Array(row));
             }
@@ -805,33 +804,9 @@ fn render_slots(
     Ok(out)
 }
 
-// Identity-only source terms do not need the narrower scalar parser profile.
-// Admit those bounds only when a private lexical opening is consumed as a value.
-pub(crate) fn value_read_opening(
-    term: Option<&oxrdf::Term>,
-    opening: OpeningLimits,
-    profile: u32,
-) -> Result<serde_json::Value, Error> {
-    if profile == crate::codegen::READ_NUMERIC_VALID {
-        return object_opening(term, opening);
-    }
-    if let Some(oxrdf::Term::Literal(literal)) = term {
-        match literal.datatype().as_str() {
-            "http://www.w3.org/2001/XMLSchema#string" => {}
-            "http://www.w3.org/2001/XMLSchema#integer"
-            | "http://www.w3.org/2001/XMLSchema#decimal"
-            | "http://www.w3.org/2001/XMLSchema#date"
-            | "http://www.w3.org/2001/XMLSchema#dateTime"
-            | "http://www.w3.org/2001/XMLSchema#boolean" => {}
-            _ => return Err(Error::Unsupported("N0 credential value datatype".into())),
-        }
-    }
-    object_opening(term, opening)
-}
-
 // The signed object, its padding and any later value read share the request's
 // public dimensions. Proof metadata has its own fixed ABI.
-fn object_opening(
+pub(crate) fn object_opening(
     term: Option<&oxrdf::Term>,
     opening: OpeningLimits,
 ) -> Result<serde_json::Value, Error> {

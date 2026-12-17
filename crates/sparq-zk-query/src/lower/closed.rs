@@ -514,7 +514,11 @@ impl Builder {
                 vars.dedup();
                 // Classify after lowering. A folded unary sign is a term,
                 // and a failed conversion is a missing slot, even in BIND.
-                let (input, prepared) = self.predicate_columns(input, context, expression)?;
+                let (input, prepared) = if matches!(expression, Expression::Variable(_)) {
+                    (input, expression.clone())
+                } else {
+                    self.predicate_columns(input, context, expression)?
+                };
                 let mut predicate = match &prepared {
                     // An alias copies the term, including numeric values for
                     // which the comparison key cannot represent an EBV.

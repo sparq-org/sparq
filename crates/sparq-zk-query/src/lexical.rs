@@ -23,15 +23,44 @@ pub(crate) fn dimensions(value: &Term) -> [usize; 3] {
     }
 }
 
+// A standalone term expression encodes its constant class. The class
+// shared by language literals and other typed literals must have space
+// for rdf:langString even when the scan profile only uses XSD terms.
+fn constant_column(plan: &Plan, id: u32, mut base: OpeningLimits) -> OpeningLimits {
+    use crate::plan::ConstantClass;
+    if let Parameter::Term(term) = &plan.parameters[id as usize] {
+        if ConstantClass::of(term) == ConstantClass::OtherLiteral {
+            base.datatype = base
+                .datatype
+                .max(oxrdf::vocab::rdf::LANG_STRING.as_str().len() as u32);
+            base.language = base.language.max(16);
+        }
+    }
+    base
+}
+
 // A public term from VALUES or another branch can reach a private read.
 // Pin any parameter whose shape can enlarge the smallest opening profile.
 pub(crate) fn pin_dimensions(plan: &mut Plan) {
     if !plan.lexical_reads() {
         return;
     }
-    let base = OpeningProfile::Solid.limits();
+    let mut columns = std::collections::BTreeSet::new();
+    for node in &plan.nodes {
+        if let Operator::Closed(ClosedOperator::Compute { bindings, .. }) = &node.operator {
+            for (_, expr) in bindings {
+                if let Expr::Term(Slot::Parameter(id)) = expr {
+                    columns.insert(*id);
+                }
+            }
+        }
+    }
     for (id, parameter) in plan.parameters.iter().enumerate() {
         if let Parameter::Term(term) = parameter {
+            let mut base = OpeningProfile::Solid.limits();
+            if columns.contains(&(id as u32)) {
+                base = constant_column(plan, id as u32, base);
+            }
             let [l, d, g] = dimensions(term);
             if (l > base.object as usize
                 || d > base.datatype as usize
@@ -55,7 +84,46 @@ fn wider(mut a: OpeningLimits, b: OpeningLimits) -> OpeningLimits {
     a
 }
 
-type Widths = BTreeMap<Var, OpeningLimits>;
+pub(crate) type Widths = BTreeMap<Var, OpeningLimits>;
+
+fn parameter(plan: &Plan, id: u32) -> OpeningLimits {
+    let mut size = plan.opening_profile().limits();
+    if let Parameter::Term(value) = &plan.parameters[id as usize] {
+        // Only pinned terms can enlarge a column. Ordinary parameters
+        // retain the public profile so their values never affect codegen.
+        if plan.folded_terms.contains(&id) {
+            let [l, d, g] = dimensions(value).map(|x| u32::try_from(x).unwrap_or(u32::MAX));
+            size.object = size.object.max(l);
+            size.datatype = size.datatype.max(d);
+            size.language = size.language.max(g);
+        }
+    }
+    size
+}
+
+fn slot_width(slot: &Slot, plan: &Plan, source: &Widths) -> OpeningLimits {
+    match slot {
+        Slot::Variable(v) => source
+            .get(v)
+            .copied()
+            .unwrap_or(plan.opening_profile().limits()),
+        Slot::Parameter(id) => parameter(plan, *id),
+    }
+}
+
+// Only branches which can supply the returned term contribute to its
+// width. A test or lookup key cannot enlarge the selected binding.
+fn result_width(e: &Expr, plan: &Plan, source: &Widths) -> OpeningLimits {
+    match e {
+        Expr::Term(slot) => slot_width(slot, plan, source),
+        Expr::Call(op @ (TermOp::If | TermOp::Coalesce), args) => args
+            .iter()
+            .skip(usize::from(*op == TermOp::If))
+            .map(|arg| result_width(arg, plan, source))
+            .fold(plan.opening_profile().limits(), wider),
+        _ => plan.opening_profile().limits(),
+    }
+}
 
 fn derived(
     e: &Expr,
@@ -64,15 +132,21 @@ fn derived(
     base: OpeningLimits,
 ) -> Result<OpeningLimits, Error> {
     let overflow = || Error::Capacity("derived term width".into());
-    let lookup = |v: Var| source.get(&v).copied().unwrap_or(base);
     let Some((op, variable)) = e.lexical() else {
-        let mut bound = base;
-        e.visit_variables(&mut |v| bound = wider(bound, lookup(v)));
-        return Ok(bound);
+        let width = result_width(e, plan, source);
+        return Ok(match e {
+            Expr::Term(Slot::Parameter(id)) => constant_column(plan, *id, width),
+            _ => width,
+        });
     };
-    let input = lookup(variable);
+    if matches!(op, TermOp::NumericPredicate | TermOp::LiteralComparison) {
+        return Ok(base);
+    }
+    let input = source.get(&variable).copied().unwrap_or(base);
     let right = match e.extra_arguments().first() {
-        Some(Expr::Term(Slot::Variable(v))) => lookup(*v),
+        Some(Expr::Term(slot)) if op.text_pair() || op.binary_number() => {
+            slot_width(slot, plan, source)
+        }
         _ => base,
     };
     let mut bound = wider(input, right);
@@ -133,24 +207,15 @@ fn derived(
 // Propagate each output variable across aliases, projections, joins and
 // unions. A heterogeneous opening array needs a common width only for
 // the columns read together at that particular site.
-fn widths(
-    plan: &Plan,
-    profile: OpeningProfile,
-    upto: usize,
-) -> Result<(OpeningLimits, Widths), Error> {
+pub(crate) fn widths(plan: &Plan) -> Result<Vec<Widths>, Error> {
     use ClosedOperator as C;
-    let mut base = profile.limits();
-    let overflow = || Error::Capacity("derived term width".into());
-    for &p in &plan.folded_terms {
-        if let Parameter::Term(value) = &plan.parameters[p as usize] {
-            let [l, d, g] = dimensions(value);
-            base.object = base.object.max(u32::try_from(l).map_err(|_| overflow())?);
-            base.datatype = base.datatype.max(u32::try_from(d).map_err(|_| overflow())?);
-            base.language = base.language.max(u32::try_from(g).map_err(|_| overflow())?);
-        }
+    if !plan.lexical_reads() {
+        return Ok(Vec::new());
     }
+    let base = plan.opening_profile().limits();
+    let overflow = || Error::Capacity("derived term width".into());
     let mut tables: Vec<Widths> = Vec::new();
-    for node in &plan.nodes[..=upto] {
+    for node in &plan.nodes {
         let mut source = Widths::new();
         for input in node.operator.inputs() {
             for (&v, &size) in &tables[input as usize] {
@@ -159,6 +224,16 @@ fn widths(
             }
         }
         let mut out = source.clone();
+        if let Operator::Values(rows) = &node.operator {
+            for row in rows {
+                for (&var, p) in node.output.variables.iter().zip(row) {
+                    if let Some(id) = p {
+                        let width = out.entry(var).or_insert(base);
+                        *width = wider(*width, parameter(plan, *id));
+                    }
+                }
+            }
+        }
         if let Operator::Closed(op) = &node.operator {
             match op {
                 C::Compute { bindings, .. } => {
@@ -167,11 +242,9 @@ fn widths(
                     }
                 }
                 C::Extend {
-                    variable,
-                    value: Slot::Variable(v),
-                    ..
+                    variable, value, ..
                 } => {
-                    out.insert(*variable, source.get(v).copied().unwrap_or(base));
+                    out.insert(*variable, slot_width(value, plan, &source));
                 }
                 C::Group { aggregates, .. } => {
                     for a in aggregates {
@@ -197,22 +270,27 @@ fn widths(
         }
         tables.push(out);
     }
-    Ok((base, tables.pop().expect("producer node")))
+    Ok(tables)
 }
 
 pub(crate) fn check_widths(plan: &Plan) -> Result<(), Error> {
-    if plan.lexical_reads() {
-        widths(plan, plan.opening_profile(), plan.nodes.len() - 1)?;
-    }
-    Ok(())
+    plan.lexical_widths
+        .as_ref()
+        .map(|_| ())
+        .map_err(Clone::clone)
 }
 
 pub(crate) fn limits(plan: &Plan, input: u32, columns: &[usize]) -> Result<OpeningLimits, Error> {
-    if !plan.lexical_reads() {
-        return Ok(plan.opening_profile().limits());
-    }
     let input = input as usize;
-    let (base, sizes) = widths(plan, plan.opening_profile(), input)?;
+    let base = plan.opening_profile().limits();
+    let Some(sizes) = plan
+        .lexical_widths
+        .as_ref()
+        .map_err(Clone::clone)?
+        .get(input)
+    else {
+        return Ok(base);
+    };
     let schema = &plan.nodes[input].output.variables;
     Ok(columns
         .iter()
@@ -332,14 +410,20 @@ impl Terms {
                 self.recover(c)?;
             }
             let value = crate::numeric::predicate(&extra[0], &|slot| {
-                use crate::numeric::Operand;
+                use crate::numeric::Source;
                 match slot {
                     Slot::Variable(v) => {
                         let c = column(*v);
-                        Operand::read(self.get(c), c.identity_only())
+                        Source {
+                            term: self.get(c),
+                            blank: (c.kind == 2).then_some(c),
+                        }
                     }
                     Slot::Parameter(p) => match &plan.parameters[*p as usize] {
-                        Parameter::Term(term) => Operand::constant(term),
+                        Parameter::Term(term) => Source {
+                            term: Some(term),
+                            blank: None,
+                        },
                         _ => unreachable!("numeric constant"),
                     },
                 }
@@ -705,6 +789,32 @@ fn duration(zone: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::{capacity::Bounds, lower::lower};
+
+    #[test]
+    fn replacement_width_uses_the_scan_and_its_own_argument() {
+        let bounds = Bounds {
+            credentials: 1,
+            quads_per_credential: 2,
+            rows_per_table: 2,
+        };
+        let query = format!(
+            r#"SELECT ?x ?output ?other ?text {{ ?s <urn:p> ?x
+               BIND(REPLACE(?x, "a", "{}") AS ?output)
+               BIND(CONCAT(?x, "{}") AS ?other)
+               BIND(UCASE(?x) AS ?text) }}"#,
+            "b".repeat(100),
+            "c".repeat(200)
+        );
+        let plan = lower(&query, bounds).unwrap();
+        let base = plan.opening_profile().limits().object;
+        let width = |i| limits(&plan, plan.result, &[i]).unwrap().object;
+        assert_eq!(width(0), base);
+        assert_eq!(width(1), base + (base + 1) * 100);
+        assert_eq!(width(2), base + 200);
+        assert_eq!(width(3), base * 3);
+        let wide = plan.with_opening_profile(OpeningProfile::Wide);
+        assert!(check_widths(&wide).is_err());
+    }
 
     #[test]
     fn case_mapping_width_follows_only_the_selected_producer_chain() {

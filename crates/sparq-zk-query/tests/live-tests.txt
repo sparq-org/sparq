@@ -16,6 +16,12 @@ live tests/coverage.rs::expression_corpus_private_predicates
 live tests/coverage.rs::expression_corpus_private_scalars
 live tests/coverage.rs::expression_corpus_private_totals
 live tests/coverage.rs::expression_corpus_private_wide
+live tests/coverage.rs::expression_corpus_private_edges
+live tests/coverage.rs::expression_corpus_private_tally
+live tests/coverage.rs::expression_corpus_private_members
+live tests/coverage.rs::expression_corpus_private_guards
+live tests/coverage.rs::expression_corpus_private_compare
+live tests/coverage.rs::expression_corpus_private_widths
 live tests/coverage.rs::expression_corpus_private_math
 live tests/coverage.rs::expression_corpus_private_numeric
 live tests/coverage.rs::expression_corpus_private_casts
