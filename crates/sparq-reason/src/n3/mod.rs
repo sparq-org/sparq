@@ -144,13 +144,43 @@ impl PartialOrd for Evidence {
 }
 
 /// One forward-chaining derivation step (conclusion, rule index, premises).
-type DerivationStep = ([Term; 3], usize, Vec<Evidence>);
+type DerivationStep<Row = [Term; 3]> = (Row, usize, Vec<Evidence>);
 
 // A closure is local to one thread. Share each immutable triple across the
 // fact set, predicate rows and round deltas. Rc hashes and compares by value,
 // so a separately derived copy still deduplicates in the same traversal order.
 type SharedFact = Rc<[Term; 3]>;
 type FactSet = FxHashSet<SharedFact>;
+
+/// Facts newly inserted in one round. Keep a lone row inline. On the
+/// second insertion replay both rows into the usual set in arrival order
+/// so that subsequent joins see exactly the same iteration order.
+#[derive(Default)]
+struct RoundDelta {
+    single: Option<SharedFact>,
+    many: FactSet,
+}
+
+impl RoundDelta {
+    fn push(&mut self, row: SharedFact) {
+        if self.many.is_empty() {
+            let Some(first) = self.single.take() else {
+                self.single = Some(row);
+                return;
+            };
+            self.many.insert(first);
+        }
+        self.many.insert(row);
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &SharedFact> {
+        self.single.iter().chain(&self.many)
+    }
+
+    fn len(&self) -> usize {
+        self.many.len() + usize::from(self.single.is_some())
+    }
+}
 
 /// Index the term in the first matching row without copying it. Both the
 /// owned key and a borrowed probe compare and hash just the indexed column.
@@ -1751,7 +1781,7 @@ fn rank_keys(keys: &[String], order: &mut Vec<u64>) -> u64 {
 
 /// Canonical order of derivations of ONE conclusion (GH #6844). Compare
 /// the premise vectors lexicographically, then prefer the lower rule index.
-fn step_precedes(a: &DerivationStep, b: &DerivationStep) -> bool {
+fn step_precedes(a: &DerivationStep<SharedFact>, b: &DerivationStep<SharedFact>) -> bool {
     (&a.2, a.1) < (&b.2, b.1)
 }
 
@@ -2252,7 +2282,7 @@ impl<'a> Composition<'a> {
     fn visit(
         &self,
         facts: &FactIndex,
-        delta: Option<&FactSet>,
+        delta: Option<&RoundDelta>,
         mut emit: impl FnMut([Term; 3], [&[Term; 3]; 2]),
     ) -> bool {
         let [Some(a), Some(b)] = self.predicates.map(|p| facts.p.get(p)) else {
@@ -2282,7 +2312,7 @@ impl<'a> Composition<'a> {
                 }
             };
             if let Some(delta) = delta {
-                for row in delta {
+                for row in delta.iter() {
                     if &row[1] == self.predicates[i] {
                         extend(row);
                     }
@@ -2637,6 +2667,9 @@ fn run_closure_in(
         };
         trans_rules.insert(ri, si);
     }
+    // With only transitivity rules the input already contains every
+    // generator. Mixed programs must still mark all derivations of a row.
+    let track_generators = !trans_states.is_empty() && trans_rules.len() < rules.len();
     // Seed the generators: every input P-edge.
     for st in trans_states.iter_mut() {
         for f in &facts.all {
@@ -2681,7 +2714,10 @@ fn run_closure_in(
     // Its term-size allowance is checked where builtins derive terms (GH #6771).
     let mut allowance = bounded::ClosureRounds::forward(truncated);
     for (stratum, &close_naively) in close_naively.iter().enumerate() {
-        let mut delta = FxHashSet::default();
+        let mut delta = RoundDelta::default();
+        // Queue the same allocation the indexes will keep. Draining the
+        // buffer after each round reuses its slots for the next round.
+        let mut produced: Vec<DerivationStep<SharedFact>> = Vec::new();
         let mut first_round = true;
         // The current round is the stratum's closing naive round.
         let mut closing_check = false;
@@ -2697,7 +2733,6 @@ fn run_closure_in(
             }
             // A round with `first_round` set is NAIVE: every rule over the whole fact set.
             let naive_round = first_round;
-            let mut produced: Vec<DerivationStep> = Vec::new();
             for (ri, rule) in rules.iter().enumerate() {
                 if strata
                     .rule_stratum
@@ -2706,13 +2741,19 @@ fn run_closure_in(
                 {
                     continue;
                 }
+                let mut queue = |g, prem| produced.push((Rc::new(g), ri, prem));
                 if let Some(&si) = trans_rules.get(&ri) {
                     // Transitivity fast path (linearized; see `TransState` above). Bypasses the
                     // generic binding machinery: the join is two adjacency lookups per delta fact.
                     let st = &trans_states[si];
                     // Only transitivity reads a delta in a naive round. The whole
                     // store is new then and stays immutable until every rule has run.
-                    for f in if naive_round { &facts.all } else { &delta } {
+                    let (single, rows) = if naive_round {
+                        (None, &facts.all)
+                    } else {
+                        (delta.single.as_ref(), &delta.many)
+                    };
+                    for f in single.into_iter().chain(rows) {
                         if f[1] != st.pred {
                             continue;
                         }
@@ -2737,7 +2778,7 @@ fn run_closure_in(
                                     } else {
                                         Vec::new()
                                     };
-                                    produced.push((g, ri, prem));
+                                    queue(g, prem);
                                 }
                             }
                         }
@@ -2764,7 +2805,7 @@ fn run_closure_in(
                                         } else {
                                             Vec::new()
                                         };
-                                        produced.push((g, ri, prem));
+                                        queue(g, prem);
                                     }
                                 }
                             }
@@ -2783,7 +2824,7 @@ fn run_closure_in(
                         } else {
                             Vec::new()
                         };
-                        produced.push((g, ri, prem));
+                        queue(g, prem);
                     };
                     let handled = match join {
                         DirectJoin::Chain(chain) => chain.visit(&facts, changes, emit),
@@ -2856,7 +2897,7 @@ fn run_closure_in(
                                 } else {
                                     Vec::new()
                                 };
-                                produced.push((g, ri, prem));
+                                queue(g, prem);
                             }
                         }
                     }
@@ -2893,7 +2934,7 @@ fn run_closure_in(
                     emit(&b, Some(&sk));
                 }
             }
-            let mut new_delta = FactSet::default();
+            let mut new_delta = RoundDelta::default();
             // Generator marking for the transitivity fast path: among this round's NEW facts on a
             // transitive predicate, those with at least one NON-transitive-rule derivation are
             // generators (a fact may be produced by several rules in one round — OR the flags).
@@ -2917,38 +2958,30 @@ fn run_closure_in(
             // nothing else (GH #6844). Doing it here, once over the round, covers every
             // producer; collapsing one rule's bindings by firing key cannot.
             if record_premises && produced.len() > 1 {
-                let mut slot: FxHashMap<[Term; 3], usize> = FxHashMap::default();
+                let mut slot: FxHashMap<SharedFact, usize> = FxHashMap::default();
                 for i in 0..produced.len() {
-                    match slot.get(&produced[i].0) {
-                        // `j` always holds the best entry for this conclusion so far, so one
-                        // comparison per entry suffices.
-                        Some(&j) => {
-                            if step_precedes(&produced[i], &produced[j]) {
-                                produced.swap(i, j);
-                            }
-                        }
-                        None => {
-                            slot.insert(produced[i].0.clone(), i);
-                        }
+                    let j = *slot.entry(Rc::clone(&produced[i].0)).or_insert(i);
+                    if j != i && step_precedes(&produced[i], &produced[j]) {
+                        produced.swap(i, j);
                     }
                 }
             }
-            for (g, ri, prem) in produced {
-                let g = Rc::new(g);
+            for (g, ri, prem) in produced.drain(..) {
                 let is_new = facts.insert(Rc::clone(&g));
-                if !trans_states.is_empty()
-                    && (is_new || new_delta.contains(&g))
-                    && trans_states.iter().any(|st| st.pred == g[1])
-                {
+                // Every producer checked absence against the frozen store,
+                // so even a duplicate here is new in this round.
+                if track_generators && trans_states.iter().any(|st| st.pred == g[1]) {
                     *trans_new.entry(Rc::clone(&g)).or_default() |= !trans_rules.contains_key(&ri);
                 }
                 if is_new {
                     if mode != StepMode::None {
                         steps.push((g.as_ref().clone(), ri, prem));
                     }
-                    new_delta.insert(g);
+                    new_delta.push(g);
                 }
             }
+            #[cfg(test)]
+            tests::GENERATOR_MARKS.set(tests::GENERATOR_MARKS.get() + trans_new.len());
             for (g, non_trans) in trans_new {
                 if !non_trans {
                     continue;
@@ -2963,7 +2996,7 @@ fn run_closure_in(
                 }
             }
             first_round = false;
-            if new_delta.is_empty() {
+            if new_delta.len() == 0 {
                 // A stratum that a later negation or aggregation reads closes with a NAIVE
                 // round: every rule fully evaluated over the whole fact set, no delta
                 // seeding. Anything it derives resumes the loop, so the stratum ends at a
@@ -3373,7 +3406,7 @@ enum JoinMode<'d> {
     /// Semi-naive: the join atom at premise index `k` matches only this DELTA set (the
     /// newly-derived facts), so the driver, by running once per join-atom index, considers
     /// only bindings that involve ≥1 new fact.
-    Delta(&'d FactSet, usize),
+    Delta(&'d RoundDelta, usize),
     /// The rest of a semi-naive round: premise atom `k` is bound into the seed already and
     /// is skipped, every other atom matches all of `facts`.
     Without(usize),
@@ -3436,7 +3469,7 @@ fn match_premise_admitted(
     if let JoinMode::Delta(delta, k) = join {
         let mut seeds = Vec::new();
         let keys = atom_keys(&premise[k]);
-        for fact in delta {
+        for fact in delta.iter() {
             if !join_fact(k, &premise[k], &keys, fact, seed, bw, &mut seeds) {
                 return Vec::new();
             }
@@ -10676,6 +10709,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn round_delta_preserves_set_order_through_growth() {
+        let iri = |i| Term::Iri(format!("urn:{i}"));
+        let mut random = rng(123);
+        for size in [0, 1, 2, 3, 7, 80] {
+            let mut delta = RoundDelta::default();
+            let mut expected = FactSet::default();
+            for i in 0..size {
+                let row = Rc::new([iri(i), iri(99), iri(random(10))]);
+                expected.insert(Rc::clone(&row));
+                delta.push(row);
+                assert!(delta.iter().eq(expected.iter()));
+            }
+            assert_eq!(delta.len(), expected.len());
+            assert_eq!(delta.many.capacity() == 0, size <= 1);
+            assert!(delta.iter().zip(&expected).all(|(a, b)| Rc::ptr_eq(a, b)));
+        }
+    }
+
+    #[test]
+    fn transitive_rounds_match_generator_tracking_with_ordered_proofs() {
+        let run = |src: &str, mode| {
+            let before = GENERATOR_MARKS.get();
+            let (facts, steps, _) = run_closure(
+                parser::parse(src).unwrap(),
+                None,
+                None,
+                &Truncation::top_level(),
+                mode,
+                NegationCycles::Reject,
+                None,
+            )
+            .unwrap()
+            .top_level();
+            (GENERATOR_MARKS.get() - before, (facts.into_rows(), steps))
+        };
+        for edges in [
+            ":a :p :b . :b :p :c .",
+            ":a :p :b, :c . :b :p :d . :c :p :d . :d :p :e .",
+            ":a :p :b . :b :p :c . :c :p :a . :x :q :y . :y :q :z .",
+        ] {
+            let src = format!(
+                "@prefix : <urn:ex:> . {edges}
+                 {{ ?x :p ?y . ?y :p ?z }} => {{ ?x :p ?z }} .
+                 {{ ?y :q ?z . ?x :q ?y }} => {{ ?x :q ?z }} ."
+            );
+            // The extra producer forces tracking without changing the graph.
+            let mixed = format!("{src} {{ ?x :absent ?y }} => {{ ?x :p ?y }} .");
+            for mode in [StepMode::None, StepMode::Conclusions, StepMode::Full] {
+                let (marked, reference) = run(&mixed, mode);
+                assert!(marked > 0);
+                let (marked, actual) = run(&src, mode);
+                assert_eq!(marked, 0);
+                assert_eq!(actual, reference);
+            }
+        }
+
+        // A generator derived on its own must extend existing paths in
+        // both directions when it seeds the next round.
+        let src = "@prefix : <urn:ex:> . :a :p :b . :c :p :d . :b :bridge :c .
+                   { ?x :p ?y . ?y :p ?z } => { ?x :p ?z } .
+                   { ?x :bridge ?y } => { ?x :p ?y } .";
+        let (_, (_, steps)) = run(src, StepMode::Full);
+        let edge = |s, o| [s, "p", o].map(|v| Term::Iri(format!("urn:ex:{v}")));
+        assert_eq!(steps.len(), 4);
+        assert_eq!(steps[0].0, edge("b", "c"));
+        assert_eq!(steps[3].0, edge("a", "d"));
+        assert_eq!(
+            steps[3].2,
+            [Evidence::Fact(edge("a", "c")), Evidence::Fact(edge("c", "d"))]
+        );
+    }
+
+    #[test]
     fn full_and_predicate_scans_share_asserted_and_derived_rows() {
         let mut src = String::from(
             "@prefix : <http://ex/> . :n0 :edge :n1 . :n0 :tag ( :a :b ) .
@@ -10866,6 +10972,7 @@ mod tests {
 
     thread_local! {
         pub(super) static INTERN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static GENERATOR_MARKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static PREDICATE_JOINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
@@ -11407,7 +11514,8 @@ mod tests {
         // The guard is rechecked each round, including for a delta seed.
         let row = Rc::new([iri("b"), iri("q"), Term::List(vec![iri("d")])]);
         assert!(facts.insert(Rc::clone(&row)));
-        let delta = [row].into_iter().collect();
+        let mut delta = RoundDelta::default();
+        delta.push(row);
         for changes in [None, Some(&delta)] {
             assert!(!chain.visit(&facts, changes, |_, _| panic!("partial firing")));
         }
