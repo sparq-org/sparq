@@ -177,47 +177,36 @@ impl Select {
 #[derive(Clone, Copy)]
 enum Tie {
     Spelling,
-    Object,
-    Identity,
+    Object(usize),
+    Ranked,
 }
 
 #[derive(PartialOrd, Ord, PartialEq, Eq)]
 enum OrderKey {
     Unbound,
     Blank(usize),
-    Identity(bool, Fr),
     Iri(String),
     Literal(Option<u32>, String),
 }
 
 fn term_order(row: &[Option<Term>], tie: Tie) -> Vec<OrderKey> {
-    row.iter()
-        .enumerate()
-        .map(|(i, cell)| match cell {
+    // Primary ties either have complete ranks, or one direct
+    // object column determines their public encounter order.
+    let cells = match tie {
+        Tie::Ranked => return Vec::new(),
+        Tie::Object(i) => &row[i..=i],
+        Tie::Spelling => row,
+    };
+    cells.iter().map(|cell| match cell {
             None => OrderKey::Unbound,
-            Some(Term::BlankNode(_)) => {
-                // Match order::projected without comparing private labels.
-                let pos = if matches!(tie, Tie::Identity) {
-                    row[..i].iter().position(|t| t == cell).unwrap_or(i)
-                } else {
-                    0
-                };
-                OrderKey::Blank(pos)
-            }
-            Some(t) if matches!(tie, Tie::Identity) => {
-                // pack checks the encoding of every term separately.
-                OrderKey::Identity(
-                    t.is_literal(),
-                    promotion::encode(t).map_or(Fr::from(0), |words| words[0]),
-                )
-            }
+            Some(Term::BlankNode(_)) => OrderKey::Blank(0),
             // The compact dictionary interns raw IRIs before scanning
             // triples. A closing '>' would reverse prefix-related IRIs.
-            Some(Term::NamedNode(iri)) if matches!(tie, Tie::Object) => {
+            Some(Term::NamedNode(iri)) if matches!(tie, Tie::Object(_)) => {
                 OrderKey::Iri(iri.as_str().to_owned())
             }
             Some(t @ Term::NamedNode(_)) => OrderKey::Iri(t.to_string()),
-            Some(Term::Literal(l)) if matches!(tie, Tie::Object) => {
+            Some(Term::Literal(l)) if matches!(tie, Tie::Object(_)) => {
                 // The compact predicate index visits dictionary objects
                 // in spelling order, then canonical inline integers.
                 let inline = l
@@ -265,16 +254,12 @@ impl Program {
         }
     }
     fn tie(&self) -> Tie {
-        let source = match &self.root.op {
-            super::Op::Slice(_, _, _, inner) => inner.as_ref(),
-            _ => &self.root,
-        };
-        if !self.ordered_result() || self.projection.is_some() {
-            Tie::Spelling
-        } else if source.projected_object().is_some() {
-            Tie::Object
+        if let Some(index) = self.object_tie {
+            Tie::Object(index)
+        } else if self.ordered {
+            Tie::Ranked
         } else {
-            Tie::Identity
+            Tie::Spelling
         }
     }
     pub fn construct(&self) -> bool {

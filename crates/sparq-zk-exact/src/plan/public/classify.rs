@@ -24,91 +24,10 @@ pub(in crate::plan) fn window_input(mut g: &G) -> bool {
     if let G::Project { inner, .. } = g {
         g = inner;
     }
-    let G::OrderBy { inner, expression } = g else {
-        return public_sample_input(g);
-    };
-    if public_sample_input(inner) {
-        return true;
+    if let G::OrderBy { inner, .. } = g {
+        g = inner;
     }
-    // An explicit constant changes neither the chosen occurrence nor
-    // the information disclosed by an otherwise unordered private cut.
-    let variables = row_variables(inner);
-    expression.iter().any(|key| match key {
-        OrderExpression::Asc(e) | OrderExpression::Desc(e) => uses_row(e, &variables),
-    })
-}
-
-fn row_variables(g: &G) -> BTreeSet<&Variable> {
-    match g {
-        G::Extend {
-            inner,
-            variable,
-            expression,
-        } => {
-            let mut vars = row_variables(inner);
-            if uses_row(expression, &vars) {
-                vars.insert(variable);
-            }
-            vars
-        }
-        G::Filter { inner, .. }
-        | G::Distinct { inner }
-        | G::Reduced { inner }
-        | G::OrderBy { inner, .. }
-        | G::Slice { inner, .. } => row_variables(inner),
-        G::Project { inner, variables } => {
-            let mut vars = row_variables(inner);
-            vars.retain(|v| variables.contains(v));
-            vars
-        }
-        G::Values {
-            variables,
-            bindings,
-        } => variables
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| {
-                bindings
-                    .windows(2)
-                    .any(|pair| pair[0].get(*i) != pair[1].get(*i))
-            })
-            .map(|(_, v)| v)
-            .collect(),
-        _ => {
-            let mut vars = BTreeSet::new();
-            g.on_in_scope_variable(|v| {
-                vars.insert(v);
-            });
-            vars
-        }
-    }
-}
-
-// Require a row operand, including through aliases. This is a structural
-// check, not a claim that every possible pair of rows has a different key.
-fn uses_row(e: &E, vars: &BTreeSet<&Variable>) -> bool {
-    use E::*;
-    let uses = |child: &E| uses_row(child, vars);
-    match e {
-        Variable(v) | Bound(v) => vars.contains(v),
-        NamedNode(_) | Literal(_) | Exists(_) => false,
-        Or(a, b)
-        | And(a, b)
-        | Equal(a, b)
-        | SameTerm(a, b)
-        | Greater(a, b)
-        | GreaterOrEqual(a, b)
-        | Less(a, b)
-        | LessOrEqual(a, b)
-        | Add(a, b)
-        | Subtract(a, b)
-        | Multiply(a, b)
-        | Divide(a, b) => uses(a) || uses(b),
-        UnaryPlus(x) | UnaryMinus(x) | Not(x) => uses(x),
-        In(x, xs) => uses(x) || xs.iter().any(uses),
-        If(a, b, c) => uses(a) || uses(b) || uses(c),
-        Coalesce(xs) | FunctionCall(_, xs) => xs.iter().any(uses),
-    }
+    public_sample_input(g)
 }
 
 // SAMPLE discloses a member, not the absence of any earlier private

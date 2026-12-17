@@ -296,7 +296,7 @@ enum Need {
     Ordered,
 }
 
-pub(super) fn check(program: &Program, report: &mut ResourceReport) -> Result<usize> {
+pub(super) fn check(program: &Program, report: &mut ResourceReport, folded: bool) -> Result<(usize, Option<usize>)> {
     let need = if program.names.is_none() && !program.construct() {
         Need::Cardinality
     } else if program.ordered {
@@ -304,20 +304,86 @@ pub(super) fn check(program: &Program, report: &mut ResourceReport) -> Result<us
     } else {
         Need::Rows
     };
-    let vars = Analysis(
+    let analysis = Analysis(
         &program.params,
         &program.root,
         program.profile,
         std::cell::RefCell::new(report),
-    )
-    .node(&program.root, &Domains::new(), need)?;
-    Ok(program
+    );
+    let vars = if folded {
+        Domains::new()
+    } else {
+        analysis.node(&program.root, &Domains::new(), need)?
+    };
+    let tie = if program.ordered_result() {
+        let (source, key) = match &program.root.op {
+            Op::Slice(_, _, scan, a) => (a.as_ref(), *scan),
+            _ => (&program.root, None),
+        };
+        analysis.complete_order(source, &vars, program.release_scan.or(key), Some(program), &program.output)?
+    } else {
+        None
+    };
+    Ok((program
         .output
         .iter()
         .filter(|v| vars.get(v).is_some_and(|d| d.blank))
-        .count())
+        .count(), tie))
 }
 impl Analysis<'_> {
+    // Every ordered release and every observable cut needs a complete
+    // rank on distinct output tuples. A cut cannot consult hidden rows
+    // on the verifier. Only a full release can use a visible object.
+    fn complete_order(
+        &self,
+        input: &Node,
+        vars: &Domains,
+        scan: Option<ScanOrder>,
+        release: Option<&Program>,
+        projection: &[Var],
+    ) -> Result<Option<usize>> {
+        let public_sort = release.is_some_and(|p| p.public_order.is_some());
+        if let Some(p) = release {
+            if p.limit <= 1 || (public_sort && !p.private) {
+                // A checked closed SELECT is compared to the original
+                // query in full. Its public sort also checks key identity.
+                return Ok(None);
+            }
+            if public_sort {
+                self.guard(
+                    projection.iter().all(|v| !vars.get(v).is_some_and(|d| d.blank)),
+                    "order key may distinguish blank nodes",
+                )?;
+                if p.projection.is_some() || p.text.is_some() {
+                    // A reversible image ordered by that image alone.
+                    return Ok(None);
+                }
+            }
+        }
+        if input.inline_window() || scan.is_some_and(|k| k.refine || release.is_none()) {
+            return Ok(None);
+        }
+        if release.is_some() {
+            if let Some(i) = input.object_column() {
+                if vars.get(&projection[i]).is_some_and(|d| !d.blank) {
+                    return Ok(Some(i));
+                }
+            }
+        }
+        let covered = projection.iter().all(|v| {
+            vars.get(v).is_none_or(|d| {
+                (public_sort || input.projects_order_key(*v)) && !d.typed && !d.blank && !d.tagged
+            })
+        });
+        let reason = if release.is_some() {
+            "ordered result has no complete tie order"
+        } else {
+            "slice input order is not determined"
+        };
+        self.guard(covered, reason)?;
+        Ok(None)
+    }
+
     fn bound(&self, name: &str, actual: u128, limit: u128) -> Result<()> {
         if actual > limit {
             self.3
@@ -764,15 +830,7 @@ impl Analysis<'_> {
                 // A direct key over an IRI or plain string identifies the
                 // original term. Numeric or temporal value equality cannot.
                 if chooses {
-                    let covered = n.projection.iter().all(|v| {
-                        out.get(v).is_none_or(|d| {
-                            a.projects_order_key(*v) && !d.typed && !d.blank && !d.tagged
-                        })
-                    });
-                    self.guard(
-                        scan_order.is_some() || a.inline_window() || covered,
-                        "slice input order is not determined",
-                    )?;
+                    self.complete_order(a, &out, *scan_order, None, &n.projection)?;
                     // A deterministic private first member can still expose
                     // the absence of earlier members in an unordered bag.
                     self.guard(
