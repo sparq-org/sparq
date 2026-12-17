@@ -146,16 +146,24 @@ impl PartialOrd for Evidence {
 /// One forward-chaining derivation step (conclusion, rule index, premises).
 type DerivationStep = ([Term; 3], usize, Vec<Evidence>);
 
+type PostingIndex = HashMap<Term, Vec<usize>>;
+
+fn posting<'a>(index: &'a PostingIndex, key: &Term) -> &'a [usize] {
+    #[cfg(test)]
+    tests::POSTING_LOOKUPS.with(|count| count.set(count.get() + 1));
+    index.get(key).map(Vec::as_slice).unwrap_or_default()
+}
+
 /// Positions in one predicate's append-only row vector, in insertion order.
 /// A rule may only probe one end of a relation, or just scan the predicate.
 /// Build the requested direction on its first probe and maintain it thereafter.
 #[derive(Default)]
 struct Postings<const COLUMN: usize> {
-    positions: OnceCell<HashMap<Term, Vec<usize>>>,
+    positions: OnceCell<PostingIndex>,
 }
 
 impl<const COLUMN: usize> Postings<COLUMN> {
-    fn record(index: &mut HashMap<Term, Vec<usize>>, row: &[Term; 3], pos: usize) {
+    fn record(index: &mut PostingIndex, row: &[Term; 3], pos: usize) {
         index.entry(row[COLUMN].clone()).or_default().push(pos);
     }
 
@@ -165,21 +173,32 @@ impl<const COLUMN: usize> Postings<COLUMN> {
         }
     }
 
-    fn matching<'a>(
-        &'a self,
-        rows: &'a [[Term; 3]],
-        key: &Term,
-    ) -> impl ExactSizeIterator<Item = &'a [Term; 3]> {
-        let index = self.positions.get_or_init(|| {
+    fn index(&self, rows: &[[Term; 3]]) -> &PostingIndex {
+        self.positions.get_or_init(|| {
             let mut index = HashMap::new();
             for (pos, row) in rows.iter().enumerate() {
                 Self::record(&mut index, row, pos);
             }
             index
-        });
-        let positions = index.get(key).map(Vec::as_slice).unwrap_or_default();
+        })
+    }
+
+    fn matching<'a>(
+        &'a self,
+        rows: &'a [[Term; 3]],
+        key: &Term,
+    ) -> impl ExactSizeIterator<Item = &'a [Term; 3]> {
+        let positions = posting(self.index(rows), key);
         positions.iter().map(|&i| &rows[i])
     }
+}
+
+/// One atom's last indexed probe. Each predicate and direction has its own
+/// map, which stays put while the atom borrows the fact store.
+struct PostingProbe<'a> {
+    index: &'a PostingIndex,
+    key: Term,
+    positions: &'a [usize],
 }
 
 #[derive(Default)]
@@ -225,10 +244,11 @@ impl FactIndex {
     /// Preserve candidate order and stop as soon as the join runs out of work allowance.
     fn visit_candidates<'a>(
         &'a self,
-        s: &Term,
+        s: Term,
         p: &Term,
-        o: &Term,
-        visit: impl FnMut(&'a [Term; 3]) -> bool,
+        o: Term,
+        previous: &mut Option<PostingProbe<'a>>,
+        mut visit: impl FnMut(&'a [Term; 3]) -> bool,
     ) -> bool {
         if !p.is_ground() {
             return self.all.iter().all(visit);
@@ -236,13 +256,28 @@ impl FactIndex {
         let Some(pred) = self.p.get(p) else {
             return true;
         };
-        if s.is_ground() {
-            pred.subjects.matching(&pred.rows, s).all(visit)
+        let (index, key) = if s.is_ground() {
+            (pred.subjects.index(&pred.rows), s)
         } else if o.is_ground() {
-            pred.objects.matching(&pred.rows, o).all(visit)
+            (pred.objects.index(&pred.rows), o)
         } else {
-            pred.rows.iter().all(visit)
-        }
+            return pred.rows.iter().all(visit);
+        };
+        // A fan-out in an earlier atom can repeat a long key. Keep even an
+        // empty posting, but always unify the candidates with this binding.
+        let positions = match previous {
+            Some(last) if std::ptr::eq(index, last.index) && key == last.key => last.positions,
+            _ => {
+                let positions = posting(index, &key);
+                *previous = Some(PostingProbe {
+                    index,
+                    key,
+                    positions,
+                });
+                positions
+            }
+        };
+        positions.iter().all(|&i| visit(&pred.rows[i]))
     }
 }
 
@@ -3568,6 +3603,7 @@ fn match_premise_admitted(
             // PLUS goal-directed resolution against the backward (`<=`) rules.
             let mut next = Vec::new();
             let keys = atom_keys(pat);
+            let mut previous = None;
             for b in &bindings {
                 let run = &bw.truncated;
                 let (Some(s_a), Some(p_a), Some(o_a)) = (
@@ -3600,7 +3636,7 @@ fn match_premise_admitted(
                         continue; // a list term is never the subject of stored first/rest triples
                     }
                 }
-                if !facts.visit_candidates(&s_a, &p_a, &o_a, |fact| {
+                if !facts.visit_candidates(s_a, &p_a, o_a, &mut previous, |fact| {
                     join_fact(ai, pat, &keys, fact, b, bw, &mut next)
                 }) {
                     return Vec::new();
@@ -10358,19 +10394,96 @@ mod tests {
 
     use super::*;
 
+    thread_local! {
+        pub(super) static POSTING_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn repeated_posting_hits_and_misses_still_charge_each_join_row() {
+        let text = "article ".repeat(2048);
+        let data = format!(
+            r#"@prefix : <urn:> .
+               :a :text "{text}"@en . :a :link :one, :two .
+               :b :text "{text}"@fr . :b :link :three, :four .
+               :s :approved "{text}"@en ."#
+        );
+        let query = "@prefix : <urn:> .
+            { ?d :text ?t . ?d :link ?l . ?s :approved ?t } => { ?d :ok ?l } .";
+        let expected = parser::parse("@prefix : <urn:> . :a :ok :one, :two .")
+            .unwrap()
+            .facts;
+        let run = |max_join_rows| {
+            let limits = ClosureLimits {
+                max_join_rows,
+                ..Default::default()
+            };
+            query_terms_in(&data, query, Truncation::top_level_with(limits))
+        };
+        // Two text rows, four links and two matches, including the reused hit.
+        assert!(run(7).unwrap_err().contains("max_join_rows"));
+        let before = POSTING_LOOKUPS.get();
+        assert_eq!(run(8).unwrap(), expected);
+        // One link lookup per document, then one approval hit and one miss.
+        assert_eq!(POSTING_LOOKUPS.get() - before, 4);
+    }
+
+    fn candidate_rows<'a>(
+        facts: &'a FactIndex,
+        (s, p, o): (&Term, &Term, &Term),
+        previous: &mut Option<PostingProbe<'a>>,
+    ) -> Vec<[Term; 3]> {
+        let mut rows = Vec::new();
+        assert!(
+            facts.visit_candidates(s.clone(), p, o.clone(), previous, |row| {
+                rows.push(row.clone());
+                true
+            })
+        );
+        rows
+    }
+
+    #[test]
+    fn repeated_posting_probes_match_fresh_lookups_across_indexes() {
+        let iri = |s: &str| Term::Iri(format!("urn:{s}"));
+        let (p, q, a, b, c) = (iri("p"), iri("q"), iri("a"), iri("b"), iri("c"));
+        let v = Term::Var("v".into());
+        let facts = FactIndex::from_iter([
+            [a.clone(), p.clone(), b.clone()],
+            [c.clone(), p.clone(), a.clone()],
+            [a.clone(), p.clone(), c.clone()],
+            [b.clone(), q.clone(), a.clone()],
+            [a.clone(), q.clone(), c.clone()],
+            [b.clone(), q.clone(), c.clone()],
+        ]);
+        let probes = [
+            (&a, &p, &v),
+            (&a, &p, &c), // same subject posting, different object constraint
+            (&v, &p, &a), // same key, opposite direction
+            (&v, &q, &a), // same key, different predicate
+            (&v, &q, &b), // miss
+            (&v, &q, &b),
+            (&v, &q, &a),
+            (&v, &p, &v), // predicate scan
+            (&a, &v, &b), // unbound predicate
+            (&a, &c, &b), // absent predicate
+        ];
+        let fresh = probes.map(|pat| candidate_rows(&facts, pat, &mut None));
+        let mut previous = None;
+        let before = POSTING_LOOKUPS.get();
+        assert_eq!(
+            probes.map(|pat| candidate_rows(&facts, pat, &mut previous)),
+            fresh
+        );
+        assert_eq!(POSTING_LOOKUPS.get() - before, 5);
+    }
+
     #[test]
     fn candidate_probes_borrow_rows_and_track_later_insertions() {
         let iri = |s: &str| Term::Iri(format!("urn:{s}"));
         let (p, q, a, b, c) = (iri("p"), iri("q"), iri("a"), iri("b"), iri("c"));
         let v = Term::Var("v".into());
-        let probe = |ix: &FactIndex, s: &Term, pred: &Term, o: &Term| {
-            let mut found = Vec::new();
-            assert!(ix.visit_candidates(s, pred, o, |row| {
-                found.push(row.clone());
-                true
-            }));
-            found
-        };
+        let probe =
+            |ix: &FactIndex, s: &Term, p: &Term, o: &Term| candidate_rows(ix, (s, p, o), &mut None);
 
         let row = |s: &Term, o: &Term| [s.clone(), p.clone(), o.clone()];
         let rows = [
@@ -10414,11 +10527,13 @@ mod tests {
         let first = &index.p[&p].rows[0];
         for (s, o) in [(&a, &v), (&v, &b), (&v, &v)] {
             let mut visits = 0;
-            assert!(!index.visit_candidates(s, &p, o, |row| {
-                visits += 1;
-                assert!(std::ptr::eq(row, first));
-                false
-            }));
+            assert!(
+                !index.visit_candidates(s.clone(), &p, o.clone(), &mut None, |row| {
+                    visits += 1;
+                    assert!(std::ptr::eq(row, first));
+                    false
+                })
+            );
             assert_eq!(visits, 1);
         }
         assert!(index.p[&q].subjects.positions.get().is_none());
