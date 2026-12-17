@@ -469,25 +469,28 @@ pub fn eval_select_json_emit(
     budget::check(bindings.rows.len())?; // final gate (see eval_select)
 
     let out_vars: Vec<&Variable> = bindings.vars.iter().filter(|v| !v.as_str().starts_with(BNODE_VAR_PREFIX)).collect();
-    let col_of: Vec<Option<usize>> = out_vars.iter().map(|v| bindings.col(v)).collect();
-
+    // Reuse the escaped variable names in the header for every solution.
+    let mut cols = Vec::with_capacity(out_vars.len());
     let mut head = String::from("{\"head\":{\"vars\":[");
     for (i, v) in out_vars.iter().enumerate() {
         if i > 0 {
             head.push(',');
         }
+        let start = head.len();
         head.push('"');
         crate::json::escape_into(&mut head, v.as_str());
         head.push('"');
+        if let Some(col) = bindings.col(v) {
+            cols.push((col, start..head.len()));
+        }
     }
     head.push_str("]},\"results\":{\"bindings\":[");
 
     let write_row = |row: &Row, s: &mut String| {
         s.push('{');
         let mut first = true;
-        for (vi, &col) in col_of.iter().enumerate() {
-            let Some(ci) = col else { continue };
-            let id = row[ci];
+        for (col, key) in &cols {
+            let id = row[*col];
             if id == NO_ID {
                 continue; // unbound (e.g. OPTIONAL) — omitted from the binding
             }
@@ -495,15 +498,14 @@ pub fn eval_select_json_emit(
                 s.push(',');
             }
             first = false;
-            s.push('"');
-            crate::json::escape_into(s, out_vars[vi].as_str());
-            s.push_str("\":");
+            s.push_str(&head[key.clone()]);
+            s.push(':');
             write_id_json(graph, &local, id, s);
         }
         s.push('}');
     };
 
-    let mut s = head;
+    let mut s = head.clone();
     // (sq-yfcu2) The serialize loops below are budget-checked too: the
     // pre-serialize `budget::check` above prices the ROW / BYTE caps exactly (the rows
     // are already materialised, so the count is known — unlike the single-pattern
@@ -515,55 +517,49 @@ pub fn eval_select_json_emit(
     #[cfg(feature = "parallel")]
     if bindings.rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
         use rayon::prelude::*;
-        // Limit snapshot the workers re-check at each par-chunk boundary (the installing
-        // thread's sticky flag is out of reach inside rayon).
         let limits = budget::snapshot();
-        // One string per chunk (≈ per worker), not per row. Chunks stay in order → identical bytes.
-        let chunk = bindings.rows.len().div_ceil(rayon::current_num_threads() * 4).max(1);
-        let frags: Vec<String> = bindings
-            .rows
-            .par_chunks(chunk)
-            .map(|rows| {
-                // Coarse deadline/cancel re-check at the chunk boundary: once the budget is
-                // past, every later chunk produces nothing, so at most the chunks already in
-                // flight (~one per worker) run to completion. The post-fan-out gate below
-                // turns that into the budget error and discards this (now partial) result —
-                // a skipped chunk never escapes as a truncated body. Under no budget this is
-                // one non-tripping read per chunk.
-                if limits.hit(0) {
-                    return String::new();
-                }
-                let mut f = String::new();
-                for (k, row) in rows.iter().enumerate() {
-                    if k > 0 {
-                        f.push(',');
+        let workers = rayon::current_num_threads();
+        // Bound the number of rows encoded ahead of a streaming sink. Keep
+        // enough independent fragments per batch to balance uneven row sizes.
+        let chunk = bindings.rows.len().div_ceil(workers * 4).min(2048);
+        for (batch, rows) in bindings.rows.chunks(workers * 2 * chunk).enumerate() {
+            let fragments = rows
+                .par_chunks(chunk)
+                .enumerate()
+                .map(|(part, rows)| {
+                    if let Some(cause) = limits.why(0) {
+                        return Err(cause);
                     }
-                    write_row(row, &mut f);
+                    // Include the leading separator so the sink can take
+                    // ownership of a fragment without copying its contents.
+                    let mut f = String::new();
+                    for (i, row) in rows.iter().enumerate() {
+                        if batch != 0 || part != 0 || i != 0 {
+                            f.push(',');
+                        }
+                        write_row(row, &mut f);
+                    }
+                    Ok(f)
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|cause| {
+                    budget::record_worker_failure(cause);
+                    format!("query budget exceeded ({cause})")
+                })?;
+            for f in fragments {
+                if s.is_empty() {
+                    s = f;
+                } else {
+                    s.push_str(&f);
                 }
-                f
-            })
-            .collect();
-        // Accumulate into `s` (which already holds the head) and hand a chunk to `emit` at
-        // each flush boundary. The concatenation is byte-identical to the old `emit_chunk`
-        // Vec layout; only the chunk boundaries differ. A skipped (empty) fragment is
-        // dropped rather than separated by a comma; every non-skipped chunk holds at least
-        // one row object, so on the untripped path the `wrote` flag is exactly `i > 0`.
-        let mut wrote = false;
-        for f in frags {
-            if f.is_empty() {
-                continue;
-            }
-            if wrote {
-                s.push(',');
-            }
-            wrote = true;
-            s.push_str(&f);
-            if flush.is_some_and(|n| s.len() >= n) && emit(std::mem::take(&mut s)).is_break() {
-                return Ok(());
+                if flush.is_some_and(|n| s.len() >= n) {
+                    budget::check(bindings.rows.len())?;
+                    if emit(std::mem::take(&mut s)).is_break() {
+                        return Ok(());
+                    }
+                }
             }
         }
-        // Post-serialization gate: a deadline that fell due (or a cancellation raised)
-        // while the fan-out ran is the query's answer, not this now-late result.
         budget::check(bindings.rows.len())?;
         s.push_str("]}}");
         let _ = emit(s);
@@ -1006,5 +1002,89 @@ mod materialise_budget_tests {
         });
         assert!(gate.is_ok());
         assert_eq!(done, (0..5000u64).map(|i| i as Id).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(all(test, feature = "parallel"))]
+mod parallel_json_tests {
+    use super::*;
+    use crate::{query, query_json_stream_with_budget, QueryBudget};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn parallel_batches_preserve_json_bytes_and_stop_at_cancel() {
+        let graph = Graph::load_str(
+            r#"<http://ex/s> <http://ex/p> "line\n\"quote\""@en ."#,
+            "turtle",
+        )
+        .unwrap();
+        // A non-divisible tail, unbound cells on either side of a bound
+        // variable, escaped data, local terms, and a UTF-8 variable name.
+        let values = (0..255).map(|n| format!(" {n}")).collect::<String>();
+        let q = format!(
+            "SELECT ?missing ?é ?x ?y ?last WHERE {{
+                ?s ?p ?é VALUES ?x {{ UNDEF {values} \"local\" }} VALUES ?y {{ 1 {values} UNDEF }}
+            }}"
+        );
+        let result = query(&graph, &q).unwrap();
+        assert_eq!(result.len(), 257 * 257);
+        assert!(result.len() >= PAR_THRESHOLD);
+        let expected = crate::json::to_sparql_json(&result);
+        assert!(crate::query_json(&graph, &q).unwrap() == expected);
+        // An active evaluation capacity keeps serialization sequential.
+        let serial = QueryBudget {
+            strict_numeric_capacity: true,
+            ..QueryBudget::unlimited()
+        };
+        let chunks = crate::query_json_chunks_with_budget(&graph, &q, &serial).unwrap();
+        assert!(chunks.concat() == expected);
+        for workers in [1, 3] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let mut body = String::new();
+                let mut chunks = 0;
+                query_json_stream_with_budget(&graph, &q, &QueryBudget::unlimited(), |chunk| {
+                    chunks += 1;
+                    body.push_str(&chunk);
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+                assert!(chunks > 2);
+                assert!(body == expected, "different solution order or bytes");
+
+                // With one worker, cancelling on the second fragment
+                // exercises the worker check at the next batch boundary.
+                for stop in [1, 2] {
+                    let flag = Arc::new(AtomicBool::new(false));
+                    let budget = QueryBudget::cancelled_by(flag.clone());
+                    let mut prefix = String::new();
+                    let mut emitted = 0;
+                    let error = query_json_stream_with_budget(&graph, &q, &budget, |chunk| {
+                        emitted += 1;
+                        prefix.push_str(&chunk);
+                        if emitted == stop {
+                            flag.store(true, Ordering::Relaxed);
+                        }
+                        ControlFlow::Continue(())
+                    })
+                    .unwrap_err();
+                    assert_eq!(error, "query budget exceeded (cancelled)");
+                    assert_eq!(emitted, stop, "delivered more fragments after cancellation");
+                    assert!(expected.starts_with(&prefix));
+                    assert!(!prefix.ends_with("]}}"));
+                }
+                let mut calls = 0;
+                query_json_stream_with_budget(&graph, &q, &QueryBudget::unlimited(), |_| {
+                    calls += 1;
+                    ControlFlow::Break(())
+                })
+                .unwrap();
+                assert_eq!(calls, 1);
+            });
+        }
     }
 }
