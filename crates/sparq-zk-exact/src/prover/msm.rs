@@ -8,8 +8,9 @@ use ark_ec::{
 use ark_ff::{Field, PrimeField, Zero};
 use rayon::prelude::*;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct Scalar([u64; 4]);
+impl zeroize::DefaultIsZeroes for Scalar {}
 impl Scalar {
     #[inline]
     fn unit(self) -> i8 {
@@ -104,12 +105,10 @@ where
             *left = right;
             return;
         }
-        if left.x == right.x {
-            if left.y != right.y {
-                *left = Affine::zero();
-            } else {
-                *left = left.into_group().double().into();
-            }
+        // Inverse pairs (including a vertical tangent) contribute zero.
+        // A doubling uses the same batch inversion as a secant below.
+        if left.x == right.x && (left.y != right.y || left.y.is_zero()) {
+            *left = Affine::zero();
             return;
         }
         work.push(Pair {
@@ -124,7 +123,12 @@ where
         let mut acc = Fq::ONE;
         let mut prefix = Vec::with_capacity(self.work.len());
         for t in &self.work {
-            let (norm, conjugate) = (t.right.x - t.left.x).norm_and_conjugate();
+            let denominator = if t.left.x == t.right.x {
+                t.left.y.double()
+            } else {
+                t.right.x - t.left.x
+            };
+            let (norm, conjugate) = denominator.norm_and_conjugate();
             prefix.push((acc, norm, conjugate));
             acc *= norm;
         }
@@ -137,7 +141,13 @@ where
         for (t, (pre, norm, conjugate)) in self.work.iter().zip(prefix).rev() {
             let inv = conjugate.scale(acc * pre);
             acc *= norm;
-            let u = (t.right.y - t.left.y) * inv;
+            let numerator = if t.left.x == t.right.x {
+                let xx = t.left.x.square();
+                xx.double() + xx + P::COEFF_A
+            } else {
+                t.right.y - t.left.y
+            };
+            let u = numerator * inv;
             let x = u.square() - t.left.x - t.right.x;
             let y = u * (t.left.x - x) - t.left.y;
             Self::queue(
@@ -272,17 +282,27 @@ where
 // Public sparsity only. For each proof, group zero and signed unit scalars
 // as arkworks does. All other scalars use ordinary signed windows. No table
 // keyed by private scalars, no probes for equality across witness entries.
-pub(super) struct Query(Vec<usize>);
+pub(super) struct Query {
+    indices: Box<[usize]>,
+    w: usize,
+}
 
 impl Query {
     pub(super) fn new<P: SWCurveConfig>(bases: &[Affine<P>]) -> Self {
-        Self(
-            bases
-                .iter()
-                .enumerate()
-                .filter_map(|(i, p)| (!p.is_zero()).then_some(i))
-                .collect(),
-        )
+        let indices: Box<[_]> = bases
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| (!p.is_zero()).then_some(i))
+            .collect();
+        // Size the buckets once from public bases, before wallet access.
+        Self {
+            w: width(indices.len()),
+            indices,
+        }
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        std::mem::size_of_val(&*self.indices)
     }
 
     pub(super) fn run<P: SWCurveConfig>(
@@ -295,9 +315,9 @@ impl Query {
     {
         assert_eq!(bases.len(), scalars.len());
         let mut units = Projective::<P>::zero();
-        let mut points = Vec::with_capacity(self.0.len());
-        let mut digits = Vec::with_capacity(self.0.len());
-        for &i in &self.0 {
+        let mut points = Vec::with_capacity(self.indices.len());
+        let mut digits = zeroize::Zeroizing::new(Vec::with_capacity(self.indices.len()));
+        for &i in &self.indices {
             let z = scalars[i];
             if z.0 == [0; 4] {
                 continue;
@@ -314,7 +334,7 @@ impl Query {
         if points.is_empty() {
             return units;
         }
-        units + msm(&points, &digits, width(points.len()))
+        units + msm(&points, &digits, self.w)
     }
 }
 
@@ -325,6 +345,54 @@ mod tests {
     use ark_ec::{CurveGroup, PrimeGroup, VariableBaseMSM};
     use ark_ff::UniformRand;
     use rand::{rngs::StdRng, SeedableRng};
+
+    #[test]
+    fn public_width_and_batched_doublings() {
+        let g = G1Projective::generator().into_affine();
+        let mut bases = vec![g; 85_001];
+        for (end, w, next) in [
+            (1400, 8, 10),
+            (6000, 10, 11),
+            (15000, 11, 12),
+            (36000, 12, 13),
+            (85000, 13, 14),
+        ] {
+            assert_eq!(Query::new(&bases[..end]).w, w);
+            assert_eq!(Query::new(&bases[..=end]).w, next);
+        }
+        bases[1400] = Affine::zero();
+        assert_eq!(Query::new(&bases[..1401]).w, 8);
+
+        macro_rules! doubles {
+            ($group:ty) => {{
+                let g = <$group>::generator().into_affine();
+                let points = vec![g; 3 * BATCH];
+                let query = Query::new(&points);
+                let mut b = Buckets::new(1);
+                for _ in 0..2 * BATCH {
+                    Buckets::queue(&mut b.values, &mut b.work, 0, g);
+                }
+                assert_eq!(b.work.len(), BATCH);
+                b.flush();
+                assert_eq!(b.finish(0), g * Fr::from((2 * BATCH) as u64));
+                for count in [1400, 1401, points.len()] {
+                    let mut digits = vec![Scalar([0; 4]); points.len()];
+                    digits[..count].fill(Scalar::from_fr(Fr::from(512)));
+                    assert_eq!(
+                        query.run(&points, &digits),
+                        g * Fr::from((count * 512) as u64)
+                    );
+                    assert_eq!(query.w, 10);
+                }
+                let mut single = [g];
+                let mut jobs = Vec::new();
+                Buckets::queue(&mut single, &mut jobs, 0, -g);
+                assert!(single[0].is_zero() && jobs.is_empty());
+            }};
+        }
+        doubles!(G1Projective);
+        doubles!(G2Projective);
+    }
 
     #[test]
     fn signed_windows_cover_every_limb_and_carry() {
@@ -343,6 +411,18 @@ mod tests {
                     y += Fr::from(d);
                 }
                 assert_eq!(x, y);
+            }
+        }
+        for w in 8..=14 {
+            // A set sign bit alone encodes the negative half-window. All
+            // lower bits set (including the overlap) encode positive half.
+            for k in 0..(254 / w) {
+                let off = k * w;
+                let sign = Fr::from(2).pow([(off + w - 1) as u64]);
+                assert_eq!(Scalar::from_fr(sign).digit(off, w), -(1 << (w - 1)));
+                if off != 0 {
+                    assert_eq!(Scalar::from_fr(sign - Fr::ONE).digit(off, w), 1 << (w - 1));
+                }
             }
         }
     }
@@ -393,7 +473,7 @@ mod tests {
         let g1 = check!(G1Projective);
         check!(G2Projective);
         assert_eq!(
-            glv::Table::new(&g1).run(&g1, &x),
+            glv::Table::new(&g1).run(&g1, &x).unwrap(),
             G1Projective::msm(&g1, &x).unwrap()
         );
     }

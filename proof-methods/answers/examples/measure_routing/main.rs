@@ -607,6 +607,17 @@ fn main() {
             reps
         };
         let exact = (method == Method::ExactG16).then(|| {
+            // Cargo feature unification must not silently change a comparison.
+            let expected = if cfg!(feature = "fast-prover") {
+                "portable"
+            } else {
+                "arkworks"
+            };
+            assert_eq!(
+                sparq_zk_exact::PROVER,
+                expected,
+                "check the exact feature tree"
+            );
             let start = Instant::now();
             let setup = sparq_zk_exact::Setup::generate().expect("local verifier setup");
             let owner = setup.verifier().expect("own key");

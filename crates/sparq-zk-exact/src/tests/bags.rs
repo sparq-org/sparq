@@ -500,7 +500,7 @@ fn exchange_and_layout() {
             }
             if i == 0 {
                 if matches!(q, B | C | D | GRAPH) {
-                    crate::prover::cross_verify(&key, &r, &wallet[0], &Inputs::default());
+                    crate::prover::cross_verify(&key, &r, &[&wallet[0]], &Inputs::default());
                 }
                 let e = key
                     .prove(&r, &r.domain, &wallet, |_| Some(0), |_, _| true)

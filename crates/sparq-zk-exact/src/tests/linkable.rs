@@ -152,7 +152,7 @@ fn exchange() {
                 |_, _| true
             )
             .is_err());
-        crate::prover::cross_verify(&approved, req, &wallet[0], &inputs);
+        crate::prover::cross_verify(&approved, req, &[&wallet[0]], &inputs);
         let e = approved
             .prove_many(
                 req,

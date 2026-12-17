@@ -149,16 +149,30 @@ jobs:
         run: cargo test -p sparq-merkle-suite --locked --test sha_parity
 
   # Keep the native proof suite independent of core feature resolution.
-  # The test profile retains overflow and debug checks. Optimize the
-  # arithmetic and bound concurrent proof work on the hosted runner.
+  # Retain debug checks on the default build. The parallel release run
+  # also exercises the portable prover via the same-key differential tests.
   test-exact:
-    name: test (sparq-zk-exact, default features)
+    name: test (sparq-zk-exact, ${{ matrix.backend }})
     runs-on: ubuntu-latest
     timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: portable
+            threads: 1
+            profile: ""
+            features: ""
+          - backend: arkworks
+            threads: 2
+            profile: --release
+            features: --no-default-features
     env:
       CARGO_PROFILE_TEST_OPT_LEVEL: "2"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      RAYON_NUM_THREADS: "1"
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      RAYON_NUM_THREADS: ${{ matrix.threads }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -169,7 +183,19 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Native exact proofs and key validation
-        run: cargo test --locked -p sparq-zk-exact -- --test-threads=2
+        run: cargo test --locked -p sparq-zk-exact ${{ matrix.profile }} ${{ matrix.features }} -- --test-threads=2
+      - name: Verify the answers adapter and its nested exact draft
+        shell: bash
+        env:
+          ROUTING_QUERIES: age
+          EXPECTED: ${{ matrix.backend }}
+        run: |
+          cargo run --locked --release --manifest-path proof-methods/Cargo.toml \
+            -p sparq-zk-answers ${{ matrix.features }} --example measure_routing -- 1 exact-g16 \
+            | sed -n 's/^SPARQ-BENCH-RESULT //p' \
+            | jq -se 'map(select(.query == "age" and .method_name == "exact-g16"))
+                | length == 1 and (.[0] | .admitted and .prover == env.EXPECTED
+                    and .draft.prover == env.EXPECTED and .result.Ask == true and .draft.result == .result)'
 
   test-backing:
     name: storage backing (${{ matrix.backing }})

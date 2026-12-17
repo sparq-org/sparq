@@ -25,7 +25,7 @@ _:method <https://w3id.org/security#publicKeyMultibase> "{pk}"^^<https://w3id.or
 "#
     )
 }
-fn times() -> ProofTimes {
+pub(super) fn times() -> ProofTimes {
     ProofTimes {
         created: Some(INSTANT - 1),
         expires: Some(INSTANT + 1),
@@ -947,7 +947,7 @@ fn age_and_issuer_proofs_cover_empty_and_populated_name_views() {
                         let wallet = [Imported::import(&credential).unwrap()];
                         if subject_bound && names && age && schema == columns::TEXT_SCHEMA {
                             // Includes both issuer and holder signatures and live status paths.
-                            crate::prover::cross_verify(&approved, &r, &wallet[0], &inputs);
+                            crate::prover::cross_verify(&approved, &r, &[&wallet[0]], &inputs);
                         }
                         let ev = approved
                             .prove_many(

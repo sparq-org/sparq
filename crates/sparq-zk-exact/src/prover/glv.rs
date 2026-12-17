@@ -1,6 +1,7 @@
 //! Fixed-key GLV for the BN254 H query. Only the x-coordinate changes
 //! under the endomorphism, so retain a single Fq per base.
 use super::{combine, Buckets, Scalar, BATCH};
+use crate::{Error, Result};
 use ark_bn254::{g1::Config, Fq, Fr, G1Affine, G1Projective};
 use ark_ec::scalar_mul::glv::GLVConfig;
 use rayon::prelude::*;
@@ -15,7 +16,7 @@ const UC: [u64; 3] = [0x5398fd0300ff6565, 0x4ccef014a773d2d2, 2];
 const UB: [u64; 2] = [0xd91d232ec7e0b3d7, 2];
 
 #[inline(always)]
-fn nearest<const N: usize>(x: [u64; 4], u: [u64; N]) -> u128 {
+fn nearest<const N: usize>(x: [u64; 4], u: [u64; N]) -> Result<u128> {
     // The low half of a rounded high product can be discarded.
     let mut z = [0u64; 7];
     z[3] = 1 << 63;
@@ -28,23 +29,25 @@ fn nearest<const N: usize>(x: [u64; 4], u: [u64; N]) -> u128 {
         }
         z[i + 4] = carry as u64;
     }
-    debug_assert_eq!(z[6], 0);
-    z[4] as u128 | ((z[5] as u128) << 64)
+    if z[6] != 0 {
+        return Err(Error::Proof);
+    }
+    Ok(z[4] as u128 | ((z[5] as u128) << 64))
 }
 
 // Reciprocal rounding adds at most r/2^257 < 0.095 to the 0.5-unit
 // rounding error. Both residuals are below 0.595*(B+C) < 2^127.
 // This lets us recover the signed answers from their low 128 bits.
 #[inline(always)]
-fn split(k: Scalar) -> [i128; 2] {
-    let a = nearest(k.0, UC);
-    let b = nearest(k.0, UB);
+fn split(k: Scalar) -> Result<[i128; 2]> {
+    let a = nearest(k.0, UC)?;
+    let b = nearest(k.0, UB)?;
     let lo = k.0[0] as u128 | ((k.0[1] as u128) << 64);
-    [
+    Ok([
         lo.wrapping_sub(a.wrapping_mul(A))
             .wrapping_sub(b.wrapping_mul(B)) as i128,
         a.wrapping_mul(B).wrapping_sub(b.wrapping_mul(C)) as i128,
-    ]
+    ])
 }
 
 #[inline(always)]
@@ -70,15 +73,20 @@ impl Table {
             w,
         }
     }
-    pub(in crate::prover) fn run(&self, p: &[G1Affine], x: &[Fr]) -> G1Projective {
+    pub(in crate::prover) fn bytes(&self) -> usize {
+        self.beta_x.capacity() * size_of::<Fq>()
+    }
+    pub(in crate::prover) fn run(&self, p: &[G1Affine], x: &[Fr]) -> Result<G1Projective> {
         let w = self.w;
-        assert_eq!(p.len(), self.beta_x.len());
-        assert_eq!(p.len(), x.len());
-        let z: Vec<_> = x
-            .par_iter()
-            .with_min_len(256)
-            .map(|&t| split(Scalar::from_fr(t)))
-            .collect();
+        if p.len() != self.beta_x.len() || p.len() != x.len() {
+            return Err(Error::Plan);
+        }
+        let z = zeroize::Zeroizing::new(
+            x.par_iter()
+                .with_min_len(256)
+                .map(|&t| split(Scalar::from_fr(t)))
+                .collect::<Result<Vec<_>>>()?,
+        );
         let wins = (0..128usize.div_ceil(w))
             .into_par_iter()
             .map(|k| {
@@ -94,7 +102,7 @@ impl Table {
                         b.flush()
                     }
                 };
-                for ((&pt, &bx), &[a, c]) in p.iter().zip(&self.beta_x).zip(&z) {
+                for ((&pt, &bx), &[a, c]) in p.iter().zip(&self.beta_x).zip(z.iter()) {
                     insert(pt, a);
                     // Copy the infinity flag as well as y.
                     let mut image = pt;
@@ -104,7 +112,7 @@ impl Table {
                 b.weighted(w)
             })
             .collect::<Vec<_>>();
-        combine(&wins, w)
+        Ok(combine(&wins, w))
     }
 }
 
@@ -113,6 +121,51 @@ mod tests {
     use super::*;
     use ark_ff::{AdditiveGroup, Field, UniformRand};
     use rand::rngs::OsRng;
+    #[test]
+    fn h_query_across_window_sizes() {
+        use ark_ec::{AffineRepr, VariableBaseMSM};
+        let g = G1Affine::generator();
+        let points = [g, -g, G1Affine::identity(), g, g, -g];
+        let s = [
+            Fr::from(A),
+            Fr::from(B),
+            -Fr::ONE,
+            Fr::ZERO,
+            Fr::from(C),
+            Config::LAMBDA,
+        ];
+        let mut table = Table::new(&points);
+        let expected = G1Projective::msm(&points, &s).unwrap();
+        for w in [8, 10, 11, 12, 13, 14] {
+            table.w = w;
+            assert_eq!(table.run(&points, &s).unwrap(), expected);
+        }
+        assert_eq!(table.run(&points, &s[..5]), Err(Error::Plan));
+    }
+    #[test]
+    fn lattice_and_rounded_reciprocals_are_exact() {
+        use ark_ff::{BigInt, BigInteger, PrimeField};
+        let r = Fr::MODULUS;
+        let wide = |x: u128| BigInt([x as u64, (x >> 64) as u64, 0, 0]);
+        let (mut ac, high) = wide(A).mul(&wide(C));
+        assert_eq!(high, wide(0));
+        assert!(!ac.add_with_carry(&wide(B * B)));
+        assert_eq!(ac, r);
+        // u = round(2^256 * k / r) iff u*r + floor(r/2) has
+        // high half k and low half strictly below r (odd modulus).
+        for (k, u) in [
+            (C, BigInt([UC[0], UC[1], UC[2], 0])),
+            (B, BigInt([UB[0], UB[1], 0, 0])),
+        ] {
+            let (mut low, mut high) = u.mul(&r);
+            if low.add_with_carry(&r.divide_by_2_round_down()) {
+                assert!(!high.add_with_carry(&BigInt::from(1u8)));
+            }
+            assert_eq!(high, wide(k));
+            assert!(low < r);
+        }
+        assert_eq!(nearest([u64::MAX; 4], UC), Err(Error::Proof));
+    }
     #[test]
     fn signed_lattice_and_digits() {
         let from_signed = |x: i128| {
@@ -139,7 +192,7 @@ mod tests {
         .into_iter()
         .chain((0..4096).map(|_| Fr::rand(&mut OsRng)))
         {
-            let pair = split(Scalar::from_fr(x));
+            let pair = split(Scalar::from_fr(x)).unwrap();
             assert_eq!(
                 from_signed(pair[0]) + Config::LAMBDA * from_signed(pair[1]),
                 x

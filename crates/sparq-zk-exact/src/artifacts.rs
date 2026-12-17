@@ -219,6 +219,12 @@ impl Approved {
         Ok(plan)
     }
 
+    /// Allocated bytes of portable prover tables for this approval,
+    /// including its shareable domain transform. Stock arkworks returns zero.
+    pub fn prover_table_bytes(&self) -> usize {
+        self.prover.bytes(true)
+    }
+
     /// Number of constraints in the independently compiled matrix.
     pub fn constraints(&self) -> usize {
         self.template.matrices[0].len()
@@ -229,36 +235,113 @@ impl Approved {
     }
 }
 
+// Charge allocations by capacity, including spare elements and the row
+// headers of sparse matrices. No input from the peer sets these weights.
+fn vector_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity() * size_of::<T>()
+}
+
+struct Entry {
+    digest: Digest,
+    approved: Approved,
+    key_bytes: usize,
+    matrix_bytes: usize,
+}
+
+impl Entry {
+    fn new(digest: Digest, approved: Approved) -> Self {
+        let p = &approved.pk;
+        let key_bytes = vector_bytes(&p.vk.gamma_abc_g1)
+            + vector_bytes(&p.a_query)
+            + vector_bytes(&p.b_g1_query)
+            + vector_bytes(&p.b_g2_query)
+            + vector_bytes(&p.h_query)
+            + vector_bytes(&p.l_query);
+        let m = &approved.template.matrices;
+        let matrix_bytes = vector_bytes(m)
+            + m.iter()
+                .map(|matrix| vector_bytes(matrix) + matrix.iter().map(vector_bytes).sum::<usize>())
+                .sum::<usize>();
+        Self {
+            digest,
+            approved,
+            key_bytes,
+            matrix_bytes,
+        }
+    }
+
+    fn bytes(&self, previous: &[Self]) -> usize {
+        let a = &self.approved;
+        let same_matrix = previous
+            .iter()
+            .any(|e| Arc::ptr_eq(&a.template, &e.approved.template));
+        let same_transform = previous
+            .iter()
+            .any(|e| a.prover.shares_transform(&e.approved.prover));
+        let matrix = if same_matrix { 0 } else { self.matrix_bytes };
+        self.key_bytes + matrix + a.prover.bytes(!same_transform)
+    }
+}
+
 /// Least recently used eviction. Key on the entire artifact, including
 /// the prover queries and auxiliary material, even when the VK is unchanged.
-pub struct HolderCache(Vec<(Digest, Approved)>, usize);
+pub struct HolderCache {
+    entries: Vec<Entry>,
+    capacity: usize,
+    byte_limit: usize,
+}
+
 impl Default for HolderCache {
     fn default() -> Self {
-        Self::with_capacity(8)
+        Self::with_limits(8, 8 * MAX_ARTIFACT)
     }
 }
 
 impl HolderCache {
-    /// Retain approvals for at most this many artifacts. Zero disables retention.
+    /// Limit the number of artifacts only. Zero disables retention.
     pub fn with_capacity(artifacts: usize) -> Self {
-        Self(Vec::new(), artifacts)
+        Self::with_limits(artifacts, usize::MAX)
     }
+
+    /// Limit both entry count and retained table bytes. The default cache
+    /// retains at most eight entries and one GiB of tables. An approval
+    /// larger than the budget is returned without evicting other entries.
+    pub fn with_limits(artifacts: usize, bytes: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            capacity: artifacts,
+            byte_limit: bytes,
+        }
+    }
+
+    /// Allocated bytes of cached key query vectors, local matrix vectors and
+    /// prover tables. Shared tables count once. Excludes metadata, requests,
+    /// working memory and approvals held only by callers.
+    pub fn retained_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| e.bytes(&self.entries[..i]))
+            .sum()
+    }
+
     /// Remove a local approval by verifier pin. Outstanding clones remain valid.
     pub fn evict(&mut self, pin: Digest) -> bool {
-        let n = self.0.len();
-        self.0.retain(|(_, a)| a.digest() != pin);
-        self.0.len() != n
+        let n = self.entries.len();
+        self.entries.retain(|e| e.approved.digest() != pin);
+        self.entries.len() != n
     }
+
     /// Call on arrival, before wallet inspection. Supply the VK digest in X.
     pub fn prefetch(&mut self, pin: Digest, bytes: &[u8]) -> crate::Result<Approved> {
         let digest = artifact_digest(bytes)?;
-        if let Some(i) = self.0.iter().position(|(cached, _)| *cached == digest) {
-            if self.0[i].1.digest() != pin {
+        if let Some(i) = self.entries.iter().position(|e| e.digest == digest) {
+            if self.entries[i].approved.digest() != pin {
                 return Err(Error::Key);
             }
-            let entry = self.0.remove(i);
-            let approved = entry.1.clone();
-            self.0.push(entry);
+            let entry = self.entries.remove(i);
+            let approved = entry.approved.clone();
+            self.entries.push(entry);
             return Ok(approved);
         }
         let Setup(artifact, shape) = Setup::decode(bytes)?;
@@ -267,21 +350,32 @@ impl HolderCache {
         }
         let template = local(shape.clone());
         artifact.validate_queries(&template)?;
+        let verifier = VerifierKey::new(&artifact, shape)?;
+        let pk = Arc::new(artifact.pk);
+        let cached = self
+            .entries
+            .iter()
+            .find(|e| e.approved.template.domain == template.domain)
+            .map(|e| &e.approved.prover);
         let approved = Approved {
             last: Arc::default(),
             #[cfg(test)]
             comparisons: Arc::default(),
-            prover: crate::prover::Prover::prepare(&template, &artifact.pk)?,
+            prover: crate::prover::Prover::prepare(&template, &pk, cached)?,
             matrix_digest: template.digest(),
             template,
-            verifier: VerifierKey::new(&artifact, shape)?,
-            pk: Arc::new(artifact.pk),
+            verifier,
+            pk,
         };
-        if self.1 != 0 {
-            if self.0.len() == self.1 {
-                self.0.remove(0);
+        if self.capacity != 0 && self.byte_limit != 0 {
+            let entry = Entry::new(digest, approved.clone());
+            if entry.bytes(&[]) <= self.byte_limit {
+                self.entries.push(entry);
+                while self.entries.len() > self.capacity || self.retained_bytes() > self.byte_limit
+                {
+                    self.entries.remove(0);
+                }
             }
-            self.0.push((digest, approved.clone()));
         }
         Ok(approved)
     }
@@ -854,11 +948,29 @@ mod tests {
         let other_pin = other.verifier().unwrap().digest();
         let mut lru = HolderCache::with_capacity(2);
         let first = lru.prefetch(pin, &bytes).unwrap();
-        lru.prefetch(other_pin, &other.encode()).unwrap();
+        let one = lru.retained_bytes();
+        assert!(one > first.prover_table_bytes());
+        assert_eq!(
+            first.prover_table_bytes() != 0,
+            cfg!(feature = "fast-prover")
+        );
+        let second = lru.prefetch(other_pin, &other.encode()).unwrap();
+        assert_eq!(
+            first.prover.shares_transform(&second.prover),
+            cfg!(feature = "fast-prover")
+        );
+        assert!(!Arc::ptr_eq(&first.pk, &second.pk));
+        assert_eq!(
+            lru.retained_bytes(),
+            one + lru.entries[1].key_bytes + second.prover.bytes(false)
+        );
+        let two = lru.retained_bytes();
+        let second_alone = lru.entries[1].bytes(&[]);
         assert!(Arc::ptr_eq(
             &first.pk,
             &lru.prefetch(pin, &bytes).unwrap().pk
         ));
+        assert_eq!(lru.retained_bytes(), two);
         assert!(lru.prefetch(pin, &other.encode()).is_err());
         let third = Setup::generate().unwrap();
         let third_pin = third.verifier().unwrap().digest();
@@ -866,6 +978,24 @@ mod tests {
         assert!(!lru.evict(other_pin));
         assert!(lru.evict(third_pin));
         assert!(lru.evict(pin));
+        assert_eq!(lru.retained_bytes(), 0);
+        // Count alone permits both. The byte budget evicts the older key
+        // and still charges shared buffers retained by the new approval.
+        let mut limited = HolderCache::with_limits(2, two - 1);
+        let previous = limited.prefetch(pin, &bytes).unwrap();
+        let next = limited.prefetch(other_pin, &other.encode()).unwrap();
+        assert!(!limited.evict(pin));
+        assert_eq!(limited.retained_bytes(), second_alone);
+        assert!(limited.evict(other_pin));
+        assert_eq!(limited.retained_bytes(), 0);
+        assert_eq!(previous.digest(), pin);
+        assert_eq!(next.digest(), other_pin);
+        for limit in [0, one - 1, one] {
+            let mut c = HolderCache::with_limits(1, limit);
+            assert_eq!(c.prefetch(pin, &bytes).unwrap().digest(), pin);
+            assert_eq!(c.retained_bytes(), if limit < one { 0 } else { one });
+            assert_eq!(c.evict(pin), limit == one);
+        }
         let mut once = HolderCache::with_capacity(0);
         assert_eq!(once.prefetch(pin, &bytes).unwrap().digest(), pin);
         assert!(!once.evict(pin));

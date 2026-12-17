@@ -190,7 +190,7 @@ fn e2e() {
             |_, _| true,
         )
     };
-    crate::prover::cross_verify(&approved, &req, &c, &Inputs::default());
+    crate::prover::cross_verify(&approved, &req, &[&c], &Inputs::default());
     let e = prove(&req, &c).unwrap();
     assert!(e.answer);
     verifier.verify(&req, &e).unwrap();
@@ -329,6 +329,65 @@ fn incoming(v: &VerifierKey, artifact: &[u8], c: &Imported) {
     }
     let req = request(v.digest());
     let stored = StoredRequest::create(req.clone(), v, [23; 32]).unwrap();
+    // Reuse the approved key only after an unconditional in-slot fetch and
+    // full artifact digest comparison. A corrupted artifact under the same
+    // pin must fail before selection, even after a successful presentation.
+    let mut cache = HolderCache::default();
+    let first = cache.prefetch(v.digest(), artifact).unwrap();
+    for changed in [false, true, false] {
+        let clock = Clock::new(2);
+        let fetches = std::cell::Cell::new(0);
+        let selected = std::cell::Cell::new(false);
+        let msg = StoredRequest::create(req.clone(), v, [42; 32]).unwrap();
+        let outcome = clock.slot().receive_with_cache(
+            &mut cache,
+            Incoming {
+                request: msg.bytes(),
+                origin: &req.domain,
+                pin: v.digest(),
+                issuers: IssuerSource::Resolved(req.issuers.clone()),
+            },
+            || {
+                fetches.set(fetches.get() + 1);
+                let mut bytes = artifact.to_vec();
+                if changed {
+                    bytes.push(0);
+                }
+                Ok(bytes)
+            },
+            std::slice::from_ref(c),
+            &Inputs::default(),
+            |_| {
+                selected.set(true);
+                Some(vec![0])
+            },
+        );
+        assert_eq!(fetches.get(), 1);
+        assert_eq!(clock.0.get(), 3);
+        assert_eq!(selected.get(), !changed);
+        if changed {
+            assert_eq!(outcome, Err(Error::Refused));
+        } else {
+            assert!(
+                msg.verify(
+                    v,
+                    &outcome.unwrap(),
+                    &req.domain,
+                    &Once(std::cell::Cell::new(false))
+                )
+                .unwrap()
+                .answer
+            );
+        }
+        assert!(std::sync::Arc::ptr_eq(
+            &first.pk,
+            &cache.prefetch(v.digest(), artifact).unwrap().pk
+        ));
+    }
+    assert_eq!(
+        first.comparisons.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
     let mut expired = req.clone();
     expired.until = 10;
     let expired = StoredRequest::create(expired, v, [23; 32]).unwrap();

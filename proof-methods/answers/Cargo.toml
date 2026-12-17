@@ -7,7 +7,7 @@ publish.workspace = true
 description = "Research proof methods for request-bound SPARQL answers"
 
 [dependencies]
-sparq-zk-exact = { path = "../../crates/sparq-zk-exact" }
+sparq-zk-exact = { path = "../../crates/sparq-zk-exact", default-features = false }
 sparq-merkle-suite = { path = "../../crates/sparq-merkle-suite" }
 sparq-query-protocol = { path = "../../crates/sparq-query-protocol" }
 sparq-zk-query = { path = "../../crates/sparq-zk-query" }
@@ -36,7 +36,8 @@ sha2 = "0.10"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"], optional = true }
 
 [features]
-default = []
+default = ["fast-prover"]
+fast-prover = ["sparq-zk-exact/fast-prover"]
 # The Confidential Space workload (`sparq-vcq-tee-cs`): answers Q1-Q5 through
 # the TeeAttestation method, fetching launcher tokens, and measures them.
 confidential-space = ["dep:rustls", "sparq-vcq-disclosed/fixtures"]

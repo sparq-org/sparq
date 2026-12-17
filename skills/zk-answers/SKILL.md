@@ -224,9 +224,8 @@ For the experimental `exact-g16` row, generate the verifier's own
 `sparq_zk_exact::Setup`, obtain `owner = setup.verifier()?` and call
 `HolderCache::prefetch` with the requested VK digest and encoded setup before
 accessing the wallet. Fetch unconditionally, including on cache hits.
-The default `fast-prover` feature uses the portable holder. Disable default features on
-`sparq-zk-exact` for stock arkworks. Check `sparq_zk_exact::PROVER` or the routing row's
-`prover` field (`portable` or `arkworks`). Both are [variable-time](../../crates/sparq-zk-exact/README.md#holder-prover-and-timing).
+The adapter forwards its default `fast-prover` feature to `sparq-zk-exact`. [Run either backend](references/exact-prover.md) with defaults for portable Rust or `--no-default-features` for stock arkworks.
+Check `sparq_zk_exact::PROVER` and the routing row's `prover` field (`portable` or `arkworks`). Both are [variable-time](../../crates/sparq-zk-exact/README.md#holder-prover-and-timing).
 Use `ExactG16::new(owner, approved, origin, select, consent)?` with an independently
 authenticated peer origin. At wallet import push the result of
 `sparq_zk_exact::Imported::import(&credential)?` into `Wallet::columns`.
@@ -332,9 +331,8 @@ The holder recompiles this query and compares the actual request's algebra,
 page selection, variable wiring and bounds with the validated template.
 A new challenge, policy values or different scalar constants can reuse
 a key if the shape matches. Never select a plan from wallet contents.
-`HolderCache::with_capacity(n)` retains the `n` most recently used valid
-artifacts by full digest. The default is eight. Zero disables retention.
-`evict(pin)` removes all matching entries and leaves existing handles valid.
+Use [`HolderCache::with_limits(n, bytes)`](references/exact-prover.md#holder-memory) for a count and byte budget. The defaults are eight artifacts and one GiB of tables.
+`ReleaseSlot::receive_with_cache` permits reuse in one trust context after fetching the complete artifact. Use `receive` for isolated requests.
 The holder independently compiles the request, compares the matrix digest
 with the approval and checks every constraint before producing the proof.
 

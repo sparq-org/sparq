@@ -13,8 +13,20 @@ pub(super) struct Rows {
 }
 
 pub(super) struct Checked(pub(super) Vec<Fr>, pub(super) Vec<Fr>, pub(super) Vec<Fr>);
+impl Drop for Checked {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.0.zeroize();
+        self.1.zeroize();
+        self.2.zeroize();
+    }
+}
 
 impl Rows {
+    pub(super) fn bytes(&self) -> usize {
+        self.ids.capacity() * size_of::<[usize; 3]>()
+            + self.forms.capacity() * size_of::<(usize, usize)>()
+    }
     pub(super) fn new(t: &Template) -> Result<Self> {
         let [a, b, c] = t.matrices.as_slice() else {
             return Err(Error::Plan);
@@ -47,24 +59,25 @@ impl Rows {
     }
 
     pub(super) fn check(&self, t: &Template, z: &[Fr]) -> Result<Checked> {
-        let values = self
-            .forms
-            .par_iter()
-            .with_min_len(128)
-            .map(|&(j, i)| {
-                let mut value = Fr::ZERO;
-                for &(v, k) in &t.matrices[j][i] {
-                    if v == Fr::ONE {
-                        value += z[k];
-                    } else if v == -Fr::ONE {
-                        value -= z[k];
-                    } else {
-                        value += v * z[k];
+        let values = zeroize::Zeroizing::new(
+            self.forms
+                .par_iter()
+                .with_min_len(128)
+                .map(|&(j, i)| {
+                    let mut value = Fr::ZERO;
+                    for &(v, k) in &t.matrices[j][i] {
+                        if v == Fr::ONE {
+                            value += z[k];
+                        } else if v == -Fr::ONE {
+                            value -= z[k];
+                        } else {
+                            value += v * z[k];
+                        }
                     }
-                }
-                value
-            })
-            .collect::<Vec<_>>();
+                    value
+                })
+                .collect::<Vec<_>>(),
+        );
         let get = |id: usize| match id.cmp(&z.len()) {
             std::cmp::Ordering::Less => z[id],
             std::cmp::Ordering::Equal => Fr::ZERO,
@@ -72,9 +85,8 @@ impl Rows {
         };
         let n = t.domain.size();
         let m = self.ids.len();
-        let mut a = vec![Fr::ZERO; n];
-        let mut b = vec![Fr::ZERO; n];
-        let mut c = vec![Fr::ZERO; n];
+        let mut rows = Checked(vec![Fr::ZERO; n], vec![Fr::ZERO; n], vec![Fr::ZERO; n]);
+        let Checked(a, b, c) = &mut rows;
         // Preserve every row, even duplicate triples. Do not short-circuit
         // at the first failed constraint or report its position.
         let valid = self
@@ -94,7 +106,7 @@ impl Rows {
         }
         // LibsnarkReduction appends the constant and public input to A.
         a[m..m + 2].copy_from_slice(&z[..2]);
-        Ok(Checked(a, b, c))
+        Ok(rows)
     }
 }
 
@@ -119,7 +131,7 @@ mod tests {
         let rows = Rows::new(&t).unwrap();
         assert_eq!(rows.forms.len(), 1);
         let mut z = [Fr::ONE, Fr::from(9), Fr::from(9), Fr::from(10)];
-        let Checked(a, b, c) = rows.check(&t, &z).unwrap();
+        let Checked(a, b, c) = &rows.check(&t, &z).unwrap();
         assert_eq!(&a[..5], &[Fr::ONE, z[3], z[3], Fr::ONE, z[1]]);
         assert_eq!(&b[..3], &[z[1], Fr::ZERO, Fr::ONE]);
         assert_eq!(&c[..3], &[z[1], Fr::ZERO, z[3]]);

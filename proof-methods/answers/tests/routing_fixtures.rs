@@ -9,6 +9,16 @@ use fixtures::{Authority, Method, Store};
 use sparq_vcq_disclosed::fixtures::licence::{self, Variant};
 use sparq_zk_answers::*;
 
+#[test]
+fn exact_backend_follows_the_adapter_feature() {
+    let expected = if cfg!(feature = "fast-prover") {
+        "portable"
+    } else {
+        "arkworks"
+    };
+    assert_eq!(sparq_zk_exact::PROVER, expected);
+}
+
 fn method(m: Method) -> &'static dyn ProofMethod {
     match m {
         Method::Full => &FullDisclosure,

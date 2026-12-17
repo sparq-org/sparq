@@ -10,6 +10,33 @@ use std::any::TypeId;
 
 struct Hints;
 
+// Record actual invocations independently of the enable marker. Keeping
+// these on the CS also works when multiple tests synthesize in parallel.
+#[cfg(test)]
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Hits {
+    pub sponge: usize,
+    pub variable: usize,
+    pub fixed: usize,
+}
+
+#[cfg(test)]
+fn record(cs: &Cs, f: impl FnOnce(&mut Hits)) {
+    let system = cs.borrow().unwrap();
+    let mut cache = system.cache_map.borrow_mut();
+    let counts = cache
+        .entry(TypeId::of::<Hits>())
+        .or_insert_with(|| Box::<Hits>::default());
+    f(counts.downcast_mut::<Hits>().unwrap());
+}
+
+#[cfg(test)]
+pub(crate) fn hits(cs: &Cs) -> Hits {
+    let mut hits = Hits::default();
+    record(cs, |current| hits = *current);
+    hits
+}
+
 pub(crate) fn enable(cs: &Cs) -> Result<()> {
     if cs.is_in_setup_mode() || cs.should_construct_matrices() {
         return Err(SynthesisError::Unsatisfiable);
@@ -45,6 +72,8 @@ fn external([a, b, c, d]: [Fr; 4]) -> [Fr; 4] {
 // prefixes allocate nothing. Retain the last four outputs as variables for
 // the final linear combination, just like the ordinary gadget.
 pub(super) fn sponge(cs: &Cs, words: &[Wire]) -> Result<Wire> {
+    #[cfg(test)]
+    record(cs, |hits| hits.sponge += 1);
     let (diag, rounds) = sparq_zk::poseidon2::parameters();
     let mut x = [
         Fr::ZERO,
@@ -135,8 +164,16 @@ pub(crate) fn variable(key: &Point, bits: &[Bit]) -> Result<Point> {
     if !enabled(&key.cs()) || bits.iter().any(|b| b.is_constant()) {
         return key.scalar_mul_le(bits.iter());
     }
+    #[cfg(test)]
+    record(&key.cs(), |hits| hits.variable += 1);
     let mut acc = EdwardsProjective::zero();
-    let mut power = key.value()?;
+    // AffineVar::value calls an asserting constructor. Preserve its checks
+    // while reporting malformed coordinates as synthesis failures.
+    let point = EdwardsAffine::new_unchecked(key.x.value()?, key.y.value()?);
+    if !point.is_on_curve() || !point.is_in_correct_subgroup_assuming_on_curve() {
+        return Err(SynthesisError::Unsatisfiable);
+    }
+    let mut power = EdwardsProjective::from(point);
     let mut steps = Vec::with_capacity(2 * bits.len());
     for bit in bits {
         let tmp = acc + power;
@@ -165,6 +202,8 @@ pub(crate) fn variable(key: &Point, bits: &[Bit]) -> Result<Point> {
 // Use arkworks' two-bit lookups for each public pair of powers. Batch the
 // public table normalization and then the private prefix sums separately.
 pub(super) fn fixed(base: EdwardsProjective, bits: &[Bit]) -> Result<Point> {
+    #[cfg(test)]
+    record(&bits.cs(), |hits| hits.fixed += 1);
     let mut p = base;
     let mut powers = Vec::with_capacity(3 * (bits.len() / 2));
     for _ in bits.chunks_exact(2) {

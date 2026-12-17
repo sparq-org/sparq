@@ -309,6 +309,14 @@ impl Relation {
         self.assign_with(variables, cfg!(feature = "fast-prover"))
     }
     pub(crate) fn assign_with(self, variables: usize, hints: bool) -> Result<Vec<Fr>> {
+        let cs = self.assignment_cs(hints)?;
+        let assignment = [cs.instance_assignment()?, cs.witness_assignment()?].concat();
+        if assignment.len() != variables {
+            return Err(Error::Plan);
+        }
+        Ok(assignment)
+    }
+    fn assignment_cs(self, hints: bool) -> Result<crate::r1cs::Cs> {
         let cs = ConstraintSystem::new_ref();
         cs.set_mode(SynthesisMode::Prove {
             construct_matrices: false,
@@ -318,12 +326,36 @@ impl Relation {
             crate::r1cs::hints::enable(&cs)?;
         }
         self.generate_constraints(cs.clone())?;
-        let assignment = [cs.instance_assignment()?, cs.witness_assignment()?].concat();
-        if assignment.len() != variables {
-            return Err(Error::Plan);
-        }
-        Ok(assignment)
+        Ok(cs)
     }
+}
+
+#[test]
+fn hints_only_run_in_portable_assignment() {
+    use crate::{
+        admission::Shape,
+        r1cs::hints,
+        tests::{imported, request},
+    };
+    let setup = ConstraintSystem::new_ref();
+    setup.set_mode(SynthesisMode::Setup);
+    assert!(hints::enable(&setup).is_err());
+    Relation::template(Shape::BASE)
+        .generate_constraints(setup.clone())
+        .unwrap();
+    assert_eq!(hints::hits(&setup), hints::Hits::default());
+    let r = request([1; 32]);
+    let c = imported(1, &["2009-05-23"], false);
+    let relation = Relation::prepare(&r, &r.admit(r.verification_key).unwrap(), &c).unwrap();
+    let fast = relation.clone().assignment_cs(true).unwrap();
+    let plain = relation.assignment_cs(false).unwrap();
+    let h = hints::hits(&fast);
+    assert!(h.sponge > 0 && h.fixed > 0 && h.variable > 0, "{h:?}");
+    assert_eq!(hints::hits(&plain), hints::Hits::default());
+    assert_eq!(
+        fast.witness_assignment().unwrap(),
+        plain.witness_assignment().unwrap()
+    );
 }
 
 fn revealed_pairs(selected: &[&Imported]) -> Vec<u8> {

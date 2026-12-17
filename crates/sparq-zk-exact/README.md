@@ -75,7 +75,8 @@ The generator could simulate proofs, limiting third-party evidence to parties tr
 For incoming artifacts use [ReleaseSlot::receive](../../skills/zk-answers/SKILL.md#exact-bounded-answers). It checks public eligibility before fetching and validating inside the agreed interval. Budget for cold validation.
 For local reuse `HolderCache::prefetch(vk_digest, &bytes)` keys approvals by the entire artifact digest. Each approval remembers the last complete public request and validated plan.
 A fresh challenge with unchanged source, capacities and shape reuses the local matrix comparison after request admission.
-The default capacity is eight artifacts. `HolderCache::with_capacity(n)` sets a different bound with least recently used eviction. Zero disables retention.
+The default cache limits retention to eight artifacts and one GiB of tables. Use `HolderCache::with_limits(n, bytes)` for both bounds or `with_capacity(n)` for count only. Zero disables retention.
+Within one trust context, [`ReleaseSlot::receive_with_cache`](../../skills/zk-answers/references/exact-prover.md#holder-memory) permits reuse after fetching the full artifact. Allow time for a miss. Use `receive` to avoid retaining approvals.
 `evict(pin)` removes all approvals under that verifier pin. Existing clones remain live.
 
 The holder checks group membership, powers, quotient relations and query vectors using its own Libsnark reduction and independent random batches.
@@ -88,14 +89,15 @@ BN254's classical strength limits active soundness. The passive hiding target fo
 
 ## Holder prover and timing
 
-The default `fast-prover` feature selects portable Rust. Set `default-features = false` on `sparq-zk-exact` for stock arkworks. Cargo unifies features across dependencies.
+The default `fast-prover` feature selects portable Rust. Disable defaults on `sparq-zk-exact` or its [answers adapter](../../skills/zk-answers/references/exact-prover.md) for stock arkworks. Cargo unifies features across dependencies.
 Check `sparq_zk_exact::PROVER` or the routing benchmark's `prover` field (`portable` or `arkworks`). The setup, proof encoding and arkworks verifier are identical.
 
-Only the portable holder prepares public tables after key approval. Native Poseidon2 and batched Edwards hints supply witness values only. Setup always uses the original gadgets.
-Both paths check every constraint before proving, use fresh independent OS randomness for blinding and self-verify before consent. Failed checks refuse the request.
+Portable tables are bound to the validated key and matching local matrices. Only transforms for identical public domains are shared across keys. Internal MSMs assume the checked lengths. Edwards hints check the key point. Setup uses the original gadgets.
+Both paths check every constraint before proving and self-verify before consent. For each proof SHAKE256 mixes mandatory fresh OS entropy with the private assignment hash, public input and key digest, then samples two field elements by rejection.
+Restoring all inputs including the entropy can still repeat the blinders. Protect the OS generator and avoid cloning live prover state.
 
 **Both provers are variable-time.** Scalar classes, signed window digits, bucket accesses and exceptional point additions affect timing and memory access. A local observer may learn private information.
-The portable prover skips zeros and groups signed units. It never uses private scalars as hash table keys. Use an isolated holder process. Temporary copies have no general erasure guarantee.
+The portable prover chooses window widths from public bases, batches doublings, skips zeros and groups signed units. It never hashes private scalars for lookup. Use an isolated holder process. Clearing assignment and scalar buffers cannot guarantee erasure of all temporary copies.
 
 ## 📚 Exchange and disclosures
 

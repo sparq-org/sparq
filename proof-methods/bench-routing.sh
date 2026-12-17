@@ -13,7 +13,8 @@
 # SPARQ_CRS, CIRCUIT_QUADS and CIRCUIT_ROWS (see the driver's header).
 #
 # Environment: REPS (default 21), CIRCUIT_REPS (default 5); the arguments
-# win. SPARQ_BENCH_LABEL, CARGO_TARGET_DIR as in bench-methods.sh.
+# win. EXACT_PROVER selects portable (default) or arkworks.
+# SPARQ_BENCH_LABEL, CARGO_TARGET_DIR as in bench-methods.sh.
 set -uo pipefail
 
 LOG=
@@ -38,6 +39,11 @@ REPS=${1:-${REPS:-21}}
 CIRCUIT_REPS=${2:-${CIRCUIT_REPS:-5}}
 positive "$REPS" || fail "reps must be a positive integer"
 positive "$CIRCUIT_REPS" || fail "circuit reps must be a positive integer"
+case ${EXACT_PROVER:-portable} in
+  portable) answers_flags=() ;;
+  arkworks) answers_flags=(--no-default-features) ;;
+  *) fail "EXACT_PROVER must be portable or arkworks" ;;
+esac
 REPS=$((10#$REPS))
 CIRCUIT_REPS=$((10#$CIRCUIT_REPS))
 export REPS CIRCUIT_REPS
@@ -50,7 +56,7 @@ cargo build --locked --release --manifest-path "$MANIFEST" \
   -p sparq-vcq-tee --example measure_routing_native >>"$LOG" 2>&1 \
   || fail build-tee
 cargo build --locked --release --manifest-path "$MANIFEST" \
-  -p sparq-zk-answers --example measure_routing >>"$LOG" 2>&1 \
+  -p sparq-zk-answers "${answers_flags[@]}" --example measure_routing >>"$LOG" 2>&1 \
   || fail build-answers
 
 run() {
