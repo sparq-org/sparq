@@ -450,7 +450,7 @@ impl Database {
                     words,
                 )?;
             } else if !cs.is_none() {
-                sponge(&words).conditional_enforce_equal(&roots[page], live)?;
+                sponge(&words)?.conditional_enforce_equal(&roots[page], live)?;
             }
         }
         Ok(roots)

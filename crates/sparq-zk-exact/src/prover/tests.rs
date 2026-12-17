@@ -1,0 +1,98 @@
+use super::*;
+use crate::{Imported, Inputs, Request};
+use ark_ff::AdditiveGroup;
+use ark_groth16::r1cs_to_qap::{LibsnarkReduction, R1CSToQAP};
+use ark_poly::GeneralEvaluationDomain;
+use ark_serialize::CanonicalSerialize;
+
+// Exercise real, already approved setups from the family-specific exchange
+// tests. Both backends receive the same private statement, including its
+// blinder. Pin the complete assignment and the proof, not just verification.
+pub(crate) fn cross_verify(key: &Approved, req: &Request, c: &Imported, inputs: &Inputs<'_>) {
+    let plan = key.validated(req).unwrap();
+    let relation = Relation::select(req, &plan, &[c], inputs).unwrap();
+    let public = relation.statement.public();
+    let t = &key.template;
+    let ordinary = relation.clone().assign_with(t.variables, false).unwrap();
+    let hinted = relation.assign_with(t.variables, true).unwrap();
+    assert_eq!(ordinary.len(), hinted.len());
+    assert_eq!(ordinary[..2], [Fr::ONE, public]);
+    for (i, (a, b)) in ordinary.iter().zip(&hinted).enumerate() {
+        assert_eq!(a, b, "wire {i}");
+    }
+    let fast = match &key.prover {
+        Prover::Portable(_) => key.prover.clone(),
+        Prover::Arkworks => Prover::portable(t, &key.pk).unwrap(),
+    };
+    assert_eq!(
+        matches!(key.prover, Prover::Portable(_)),
+        cfg!(feature = "fast-prover")
+    );
+    let Prover::Portable(prepared) = &fast else {
+        unreachable!()
+    };
+    let rows = prepared.rows.check(t, &hinted).unwrap();
+    let quotient = prepared.transform.quotient(rows).unwrap();
+    let mut reference = LibsnarkReduction::witness_map_from_matrices::<
+        Fr,
+        GeneralEvaluationDomain<Fr>,
+    >(&t.matrices, 2, t.matrices[0].len(), &ordinary)
+    .unwrap();
+    assert_eq!(reference.pop(), Some(Fr::ZERO));
+    assert_eq!(quotient, reference);
+
+    let (r, s) = (Fr::rand(&mut OsRng), Fr::rand(&mut OsRng));
+    let expected = Prover::Arkworks.blinded(key, &ordinary, r, s).unwrap();
+    let actual = fast.blinded(key, &hinted, r, s).unwrap();
+    for proof in [&expected, &actual] {
+        assert_eq!(proof.compressed_size(), 128);
+        assert!(Groth16::<Bn254>::verify_proof(&key.verifier.prepared, proof, &[public]).unwrap());
+        assert!(!Groth16::<Bn254>::verify_proof(
+            &key.verifier.prepared,
+            proof,
+            &[public + Fr::ONE]
+        )
+        .unwrap());
+    }
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn fresh_blinding_and_wrong_witness() {
+    let setup = crate::Setup::generate().unwrap();
+    let owner = setup.verifier().unwrap();
+    let req = crate::tests::request(owner.digest());
+    let key = crate::HolderCache::default()
+        .prefetch(owner.digest(), &setup.encode())
+        .unwrap();
+    let c = crate::tests::imported(1, &["2009-05-23"], false);
+    let relation = Relation::prepare(&req, &key.validated(&req).unwrap(), &c).unwrap();
+    let public = relation.statement.public();
+    let fast = Prover::portable(&key.template, &key.pk).unwrap();
+    let mut wrong = relation.clone();
+    wrong.statement.answer = !wrong.statement.answer;
+    let mut z = relation
+        .clone()
+        .assign_with(key.template.variables, true)
+        .unwrap();
+    for prover in [&fast, &Prover::Arkworks] {
+        let a = prover.prove(&key, relation.clone()).unwrap();
+        let b = prover.prove(&key, relation.clone()).unwrap();
+        assert_ne!(a.a, b.a);
+        assert_ne!(a.b, b.b);
+        for proof in [a, b] {
+            assert!(Groth16::<Bn254>::verify_proof(&owner.prepared, &proof, &[public]).unwrap());
+        }
+        assert_eq!(prover.prove(&key, wrong.clone()), Err(Error::Proof));
+        let check = |z: &[Fr]| prover.blinded(&key, z, Fr::ONE, Fr::ONE);
+        assert_eq!(check(&z[1..]), Err(Error::Plan));
+        for i in [0, 1, 2, z.len() - 1] {
+            z[i] += Fr::ONE;
+            assert_eq!(
+                check(&z),
+                Err(if i == 0 { Error::Plan } else { Error::Proof })
+            );
+            z[i] -= Fr::ONE;
+        }
+    }
+}

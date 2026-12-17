@@ -7,7 +7,12 @@ rust-version.workspace = true
 publish = false
 description = "Experimental exact bounded SPARQL answers using Groth16"
 
+[features]
+default = ["fast-prover"]
+fast-prover = []
+
 [dependencies]
+rayon.workspace = true
 sparq-core = { path = "../sparq-core" }
 sparq-engine = { path = "../sparq-engine" }
 sparq-substrate = { path = "../sparq-substrate", default-features = false, features = ["numeric"] }

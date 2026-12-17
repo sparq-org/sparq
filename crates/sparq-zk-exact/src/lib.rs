@@ -5,6 +5,8 @@ mod admission;
 mod artifacts;
 mod plan;
 pub use plan::{Construct, Intermediate, ResourceReport, Select, Width, WidthEncoding};
+mod prover;
+pub use prover::PROVER;
 mod r1cs;
 mod relation;
 pub mod service;

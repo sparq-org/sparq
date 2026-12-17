@@ -190,6 +190,7 @@ fn e2e() {
             |_, _| true,
         )
     };
+    crate::prover::cross_verify(&approved, &req, &c, &Inputs::default());
     let e = prove(&req, &c).unwrap();
     assert!(e.answer);
     verifier.verify(&req, &e).unwrap();

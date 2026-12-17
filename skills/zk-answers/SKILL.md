@@ -224,6 +224,9 @@ For the experimental `exact-g16` row, generate the verifier's own
 `sparq_zk_exact::Setup`, obtain `owner = setup.verifier()?` and call
 `HolderCache::prefetch` with the requested VK digest and encoded setup before
 accessing the wallet. Fetch unconditionally, including on cache hits.
+The default `fast-prover` feature uses the portable holder. Disable default features on
+`sparq-zk-exact` for stock arkworks. Check `sparq_zk_exact::PROVER` or the routing row's
+`prover` field (`portable` or `arkworks`). Both are [variable-time](../../crates/sparq-zk-exact/README.md#holder-prover-and-timing).
 Use `ExactG16::new(owner, approved, origin, select, consent)?` with an independently
 authenticated peer origin. At wallet import push the result of
 `sparq_zk_exact::Imported::import(&credential)?` into `Wallet::columns`.

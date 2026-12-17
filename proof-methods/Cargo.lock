@@ -2529,6 +2529,7 @@ dependencies = [
  "chrono",
  "oxrdf 0.3.3",
  "rand 0.8.8",
+ "rayon",
  "rustix",
  "serde_json",
  "sha2 0.10.9",

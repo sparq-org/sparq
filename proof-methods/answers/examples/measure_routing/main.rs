@@ -567,7 +567,7 @@ fn measure_selection(
             .len();
         size = bytes.len();
     }
-    serde_json::json!({"api":"draft","constraints":holder.constraints(),"result":result,"proof_bytes":proof_bytes,"presentation_bytes":size,"holder":stats(proving),"verifier":stats(verifying)})
+    serde_json::json!({"api":"draft","prover":sparq_zk_exact::PROVER,"constraints":holder.constraints(),"result":result,"proof_bytes":proof_bytes,"presentation_bytes":size,"holder":stats(proving),"verifier":stats(verifying)})
 }
 
 fn main() {
@@ -685,6 +685,7 @@ fn main() {
                     line["key_check_cached_s"] = (*cached).into();
                     line["key_bytes"] = (*size).into();
                     line["shape"] = sparq_zk_exact::PROFILE.into();
+                    line["prover"] = sparq_zk_exact::PROVER.into();
                     line["prepare_s"] = (*setup + *cold).into();
                     line["api"] = "answers".into();
                     line["bounds"] = serde_json::json!({"credentials":1,"quads_per_credential":64});

@@ -172,6 +172,7 @@ pub struct Approved {
     pub(crate) template: Arc<Template>,
     pub(crate) matrix_digest: Digest,
     pub(crate) pk: Arc<ProvingKey<Bn254>>,
+    pub(crate) prover: crate::prover::Prover,
     pub(crate) verifier: VerifierKey,
 }
 
@@ -270,6 +271,7 @@ impl HolderCache {
             last: Arc::default(),
             #[cfg(test)]
             comparisons: Arc::default(),
+            prover: crate::prover::Prover::prepare(&template, &artifact.pk)?,
             matrix_digest: template.digest(),
             template,
             verifier: VerifierKey::new(&artifact, shape)?,
@@ -575,7 +577,7 @@ impl Artifact {
         }
 
         // Interpolate the local row sums, including LibsnarkReduction's
-        // input-consistency rows. The prover uses that reduction's coset FFT.
+        // input-consistency rows. Both provers use this monomial basis.
         let eval = |i: usize, r: &[Fr]| {
             let m = &t.matrices[i];
             let mut values = vec![Fr::zero(); n];

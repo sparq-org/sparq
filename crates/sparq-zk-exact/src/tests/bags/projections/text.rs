@@ -319,6 +319,9 @@ fn text_proofs_hide_case_preimages_and_bind_the_schema() {
     for input in ["ß", "ss", "SS"] {
         let doc = names(&[input]);
         let wallet = [Imported::import(&doc).unwrap()];
+        if input == "ß" {
+            crate::prover::cross_verify(&approved, &r, &wallet[0], &Inputs::default());
+        }
         let ev = approved
             .prove(&r, &r.domain, &wallet, |_| Some(0), |_, _| true)
             .unwrap();

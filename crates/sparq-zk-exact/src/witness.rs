@@ -304,12 +304,19 @@ impl Relation {
     pub(crate) fn assignment(self) -> Result<Vec<Fr>> {
         self.assign(crate::artifacts::TEMPLATE.variables)
     }
+    #[cfg(test)]
     pub(crate) fn assign(self, variables: usize) -> Result<Vec<Fr>> {
+        self.assign_with(variables, cfg!(feature = "fast-prover"))
+    }
+    pub(crate) fn assign_with(self, variables: usize, hints: bool) -> Result<Vec<Fr>> {
         let cs = ConstraintSystem::new_ref();
         cs.set_mode(SynthesisMode::Prove {
             construct_matrices: false,
             generate_lc_assignments: true,
         });
+        if hints {
+            crate::r1cs::hints::enable(&cs)?;
+        }
         self.generate_constraints(cs.clone())?;
         let assignment = [cs.instance_assignment()?, cs.witness_assignment()?].concat();
         if assignment.len() != variables {
@@ -434,18 +441,7 @@ impl Approved {
         let commitment = encode(&relation.statement.commitment)
             .try_into()
             .map_err(|_| Error::Commitment)?;
-        let assignment = relation.assign(self.template.variables)?;
-        self.template.check(&assignment)?;
-        let m = &self.template.matrices;
-        let proof = Groth16::<Bn254>::create_proof_with_reduction_and_matrices(
-            &self.pk,
-            Fr::rand(&mut OsRng),
-            Fr::rand(&mut OsRng),
-            m,
-            2,
-            m[0].len(),
-            &assignment,
-        )?;
+        let proof = self.prover.prove(self, relation)?;
         let mut proof = encode(&proof);
         if req.link_key().is_some() {
             proof.extend(revealed_pairs(selected));
