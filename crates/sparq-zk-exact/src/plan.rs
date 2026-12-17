@@ -1464,10 +1464,11 @@ impl Program {
             source,
             mut query,
             versions,
-            closed: read_free,
+            inspect,
+            sliced,
         } = parsed;
         let wide = profile != sparq_merkle_suite::columns::SCHEMA;
-        let closed = if wide && read_free {
+        let closed = if wide && inspect {
             Some(public::inspect(&query, &versions, report)?)
         } else {
             None
@@ -1479,7 +1480,9 @@ impl Program {
         // Prefer the registered v11 layout where the original grammar
         // used it, including patterns in dead branches. Only a lowering
         // failure can trigger a fold. A semantic mismatch always refuses.
-        if let Some(native) = closed.as_ref().filter(|n| n.ordinary) {
+        // A keyed group must agree with independent evaluation of the
+        // original algebra even when the registered layout is a fold.
+        if let Some(native) = closed.as_ref().filter(|n| n.ordinary || n.keyed) {
             let mut ordinary = report.clone();
             match Self::lower(
                 source,
@@ -1490,30 +1493,27 @@ impl Program {
                 None,
             ) {
                 Ok(lowered) => {
-                    *report = ordinary;
-                    return native.confirm(lowered);
+                    let checked = native.confirm(lowered)?;
+                    if native.ordinary {
+                        *report = ordinary;
+                        return Ok(checked);
+                    }
                 }
-                Err(e) if native.sliced => return Err(e),
+                Err(e) if native.sliced || native.keyed => {
+                    *report = ordinary;
+                    return Err(e);
+                }
                 Err(e) => {
                     report.ordinary_failure =
                         Some(ordinary.first_failure.unwrap_or_else(|| format!("{e:?}")))
                 }
             }
         }
-        // The registered v11 folded leaf precedes the final order. In a
-        // single column only unbound positions affect the wiring. Recover
-        // them from the un-ordered query when both kinds of cell occur.
-        // Always confirm the final sequence against the untouched query.
-        let mut original_rows = None;
-        if let Some(native) = closed.as_ref().filter(|_| public_order.is_some()) {
-            let bound = native.result.rows.iter().flatten().flatten().count();
-            if bound != 0 && bound != native.result.rows.len() {
-                report.work = report.work.saturating_mul(2);
-                report.check("work", report.work, 100_000)?;
-                original_rows = Some(public::evaluate(&query, &versions)?);
-            }
-        }
-        let lowered = Self::lower(
+        let original_rows = match &closed {
+            Some(native) if public_order.is_some() => native.before_order(&query)?,
+            _ => None,
+        };
+        let mut lowered = Self::lower(
             source,
             query,
             max,
@@ -1523,10 +1523,11 @@ impl Program {
                 .as_ref()
                 .or_else(|| closed.as_ref().map(|n| &n.result)),
         )?;
+        lowered.0.requires_selection |= sliced;
         match closed {
-            Some(native) => native.confirm(lowered),
+            Some(native) => native.check_fold(lowered),
             None => {
-                if read_free && lowered.0.ordered_result() {
+                if inspect && lowered.0.ordered_result() {
                     let select = lowered.1.and_then(|a| a.select).ok_or(NO)?;
                     public::check_order(&select.rows)?;
                 }

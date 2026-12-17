@@ -689,7 +689,19 @@ fn build_select(
     }
 
     if let Some((clauses, binds)) = group {
+        // Each aliased key introduces an Extend, with the same scope rule
+        // as BIND. Include UNDEF columns and the preceding keys, but not
+        // variables hidden by a subquery projection.
+        let mut visible = HashSet::new();
+        if !binds.is_empty() {
+            p.on_in_scope_variable(|v| {
+                visible.insert(v.clone());
+            });
+        }
         for (expression, variable) in binds {
+            if !visible.insert(variable.clone()) {
+                return Err("GROUP BY is overriding an existing variable");
+            }
             p = GraphPattern::Extend {
                 inner: Box::new(p),
                 variable,

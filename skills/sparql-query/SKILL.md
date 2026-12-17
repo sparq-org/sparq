@@ -229,7 +229,11 @@ including failed version checks. This hidden diagnostic is for tests.
 
 Starting with `sparq-spargebra` 0.4.8, `GROUP BY (?x AS ?k)` binds `?k`
 for projection and HAVING just like `BIND(?x AS ?k)` followed by `GROUP BY ?k`.
+Each alias must be fresh, including when the existing column is unbound.
 Use `GROUP BY ?x` to group on the original variable directly.
+The parser's default-off `sep-0002-algebra` feature exposes the ADJUST
+enum variant for visitors. Parsing that extension requires `sep-0002`,
+which is also off by default. The engine does not evaluate ADJUST.
 
 For incremental rule evaluation, `query_bgp_with_pattern_source(graph, patterns,
 (index, store), input, budget)` evaluates a basic graph pattern with one

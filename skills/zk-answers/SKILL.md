@@ -408,7 +408,7 @@ Use BGPs, GRAPH, joins, OPTIONAL, MINUS, correlated EXISTS and NOT EXISTS,
 UNION, VALUES with UNDEF, subqueries, FILTER, BIND and projection.
 Subqueries in EXISTS or NOT EXISTS must not reference outer variables, even
 in unprojected expressions. Use fixed predicates for ordered comparisons,
-ORDER BY, MIN and MAX. Admission checks the whole plan.
+and ORDER BY. Admission checks the whole plan.
 Path sequences, alternatives and inverses preserve route multiplicity.
 Negated property sets exclude directed predicates. With a fixed endpoint
 the circuit follows all reachable edges up to a public capacity of 32.
@@ -418,14 +418,14 @@ fail before selection. There is no path truncation. A repeated optional
 or reflexive edge has reflexive transitive closure. Inside EXISTS or
 NOT EXISTS, keep outer variables out of nullable path endpoints.
 
-For queries reading data, use GROUP BY, COUNT, SUM, MIN, MAX, AVG, SAMPLE, GROUP_CONCAT, per-aggregate
-DISTINCT and HAVING. ORDER BY accepts ASC or DESC expressions. Supported
+For data reads use GROUP BY, COUNT, SUM, AVG, SAMPLE, GROUP_CONCAT, DISTINCT and HAVING.
+Use MIN and MAX only on a grouping key or a fully bound canonical integer VALUES column.
+ORDER BY accepts ASC or DESC expressions. Supported
 literal families sort as numbers, booleans, dateTimes, dates, short plain
 strings and short tagged strings, in that order. Private IRI order keys
 must fit thirty bytes. Wide SELECT and direct compact birth-date scans can
 order the complete unsliced bag by its single output variable. Both endpoints
-reconstruct that order with the engine from the released terms, including long
-IRIs and strings.
+reconstruct that order from the released terms, including long IRIs and strings.
 For mixed-zone dateTimes, relational comparison is indeterminate within
 fourteen hours inclusive. Ordering uses the instant, then timezone presence.
 
@@ -437,7 +437,7 @@ projected term identities. For reproducible membership use unique ORDER BY keys.
 See [ordering, aggregates and wide string projections](references/exact-order.md)
 for the compact index configuration, aggregate rules and output limits.
 
-Use [`ClosedSelectPreview::classify(text)`](references/exact-order.md#closed-select-preview) to distinguish `SelectClassification::{Reads, ReadFreeUnsupported, Admitted}`. The v11 planner requires the default or VERSION 1.1 on every form and checks read-free SELECTs before choosing a layout.
+Use [`ClosedSelectPreview::classify(text)`](references/exact-order.md#closed-select-preview) to distinguish `SelectClassification::{Reads, ReadFreeUnsupported, Admitted}`. The v11 planner separately checks bounded VALUES tables, decodes codepoint escapes and requires the default or VERSION 1.1 on every form.
 For [closed SELECTs on wide schemas](references/exact-order.md#closed-public-patterns), check `public_projection` for folding and
 `Request::explain().ordinary_failure` for a failed attempt to retain the ordinary setup layout.
 With `min_credentials = 0` a folded SELECT gives no evidence of credential possession.

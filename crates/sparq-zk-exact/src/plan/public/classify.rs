@@ -7,6 +7,7 @@ mod nesting;
 mod reads;
 #[cfg(test)]
 mod tests;
+mod v11;
 
 const DEPTH: usize = 96;
 const MAX_ROWS: usize = 256;
@@ -99,7 +100,7 @@ fn classify(
     if reads {
         return SelectClassification::Reads { versions };
     }
-    match admitted_shape(pattern) {
+    match admitted_shape(pattern, Profile::Preview) {
         Ok((row_bound, descending)) => SelectClassification::Admitted(ClosedSelectPreview {
             versions,
             ebv,
@@ -111,9 +112,14 @@ fn classify(
 }
 
 fn parse(text: &str) -> Result<(Query, Vec<String>)> {
+    // The separate native screen requires literal UTF-8.
     if text.len() > MAX_QUERY_BYTES || text.contains("\\u") || text.contains("\\U") {
         return Err(NO);
     }
+    parse_decoded(text)
+}
+
+fn parse_decoded(text: &str) -> Result<(Query, Vec<String>)> {
     nesting::check(text)?;
     sparq_engine::parse_versioned_query(SparqlParser::new().with_preserved_path_sequences(), text)
         .map_err(|_| NO)
@@ -125,12 +131,18 @@ pub(crate) struct ExactQuery<'a> {
     pub(in crate::plan) source: &'a str,
     pub(in crate::plan) query: Query,
     pub(in crate::plan) versions: Vec<String>,
-    pub(in crate::plan) closed: bool,
+    pub(in crate::plan) inspect: bool,
+    pub(in crate::plan) sliced: bool,
 }
 
 impl<'a> ExactQuery<'a> {
     pub(crate) fn parse(source: &'a str) -> Result<Self> {
-        let (query, versions) = parse(source)?;
+        // Bound and authenticate the original bytes. Scan and parse the
+        // same decoded input, including for the age shortcut and reload.
+        if source.len() > MAX_QUERY_BYTES {
+            return Err(NO);
+        }
+        let (query, versions) = parse_decoded(&nesting::decode(source)?)?;
         if versions.iter().any(|v| v != "1.1") {
             return Err(NO);
         }
@@ -147,28 +159,21 @@ impl<'a> ExactQuery<'a> {
             Query::Construct { pattern, .. } | Query::Ask { pattern, .. } => (pattern, false),
         };
         let access = reads::access(pattern);
-        if access.adjust {
+        // Semantics and request policy apply before deciding whether the
+        // native evaluator can run. In particular EXISTS cannot bypass
+        // the identity check or move a graph read onto an empty graph.
+        if access.too_deep || access.adjust || access.ambiguous_extremum {
             return Err(NO);
         }
-        let (versions, closed) = if select {
-            match classify(
-                pattern,
-                access.reads,
-                versions,
-                sparq_engine::EbvSemantics::Rec2013,
-            ) {
-                SelectClassification::Reads { versions } => (versions, false),
-                SelectClassification::ReadFreeUnsupported { .. } => return Err(NO),
-                SelectClassification::Admitted(preview) => (preview.versions, true),
-            }
-        } else {
-            (versions, false)
-        };
+        // Decide on the original tree. Failure of either the budget or
+        // result check after this point cannot change the chosen route.
+        let inspect = select && !access.reads && v11::inspect(pattern)?;
         Ok(Self {
             source,
             query,
             versions,
-            closed,
+            inspect,
+            sliced: access.sliced,
         })
     }
 
@@ -177,9 +182,15 @@ impl<'a> ExactQuery<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Profile {
+    Preview,
+    Exact,
+}
+
 // Recognize the single permitted ordering position. A subquery cannot
 // supply an outer order. Validate the full input before applying any cut.
-fn admitted_shape(mut pattern: &G) -> Result<(usize, Option<bool>)> {
+fn admitted_shape(mut pattern: &G, profile: Profile) -> Result<(usize, Option<bool>)> {
     let mut depth = 1;
     let slice = if let G::Slice {
         inner,
@@ -198,14 +209,14 @@ fn admitted_shape(mut pattern: &G) -> Result<(usize, Option<bool>)> {
         depth += 1;
     }
     let G::Project { inner, variables } = pattern else {
-        rows(pattern, depth)?;
+        rows(pattern, depth, profile)?;
         return Err(NO);
     };
     if variables.len() > MAX_COLUMNS {
         return Err(NO);
     }
     let (mut bound, direction) = if let G::OrderBy { inner, expression } = inner.as_ref() {
-        let bound = rows(inner, depth + 2)?;
+        let bound = rows(inner, depth + 2, profile)?;
         let ([projected], [order]) = (variables.as_slice(), expression.as_slice()) else {
             return Err(NO);
         };
@@ -229,7 +240,7 @@ fn admitted_shape(mut pattern: &G) -> Result<(usize, Option<bool>)> {
         }
         (bound, Some(desc))
     } else {
-        (rows(inner, depth + 1)?, None)
+        (rows(inner, depth + 1, profile)?, None)
     };
     if let Some((start, length)) = slice {
         direction.ok_or(NO)?;
@@ -248,11 +259,11 @@ fn scalar(e: &E, depth: usize) -> bool {
     pure_node(e, |child| scalar(child, depth + 1))
 }
 
-fn rows(g: &G, depth: usize) -> Result<usize> {
+fn rows(g: &G, depth: usize, profile: Profile) -> Result<usize> {
     if depth > DEPTH {
         return Err(NO);
     }
-    let child = |g| rows(g, depth + 1);
+    let child = |g| rows(g, depth + 1, profile);
     match g {
         G::Bgp { patterns } => patterns.is_empty().then_some(1).ok_or(NO),
         G::Values {
@@ -302,6 +313,11 @@ fn rows(g: &G, depth: usize) -> Result<usize> {
                             return Err(NO);
                         }
                         match name {
+                            F::Sum | F::Avg
+                                if profile == Profile::Exact && !matches!(expr, E::Variable(_)) =>
+                            {
+                                v11::integer_reduction(inner, expr)?;
+                            }
                             F::Count | F::Min | F::Max | F::Sum | F::Avg => {
                                 aggregate_column(inner, expr, name)?;
                             }
@@ -327,7 +343,10 @@ fn rows(g: &G, depth: usize) -> Result<usize> {
     }
 }
 
-fn column<'a>(g: &'a G, v: &Variable) -> Result<impl Iterator<Item = Option<&'a GroundTerm>>> {
+pub(super) fn column<'a>(
+    g: &'a G,
+    v: &Variable,
+) -> Result<impl Iterator<Item = Option<&'a GroundTerm>>> {
     let G::Values {
         variables,
         bindings,
@@ -336,7 +355,9 @@ fn column<'a>(g: &'a G, v: &Variable) -> Result<impl Iterator<Item = Option<&'a 
         return Err(NO);
     };
     let index = variables.iter().position(|var| var == v).ok_or(NO)?;
-    Ok(bindings.iter().map(move |r| r[index].as_ref()))
+    Ok(bindings
+        .iter()
+        .map(move |r| r.get(index).and_then(Option::as_ref)))
 }
 
 fn integer(l: &oxrdf::Literal) -> Option<i64> {
@@ -382,6 +403,18 @@ fn ordered_key(numeric: &mut Option<bool>, l: &oxrdf::Literal) -> bool {
         && numeric
             .replace(is_integer)
             .is_none_or(|prev| prev == is_integer)
+}
+
+// Only after check_order has proved a homogeneous domain. In particular
+// never compare two integer keys after conversion to a floating point type.
+pub(super) fn compare_key(a: &Option<Term>, b: &Option<Term>) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(Term::Literal(x)), Some(Term::Literal(y))) => match (integer(x), integer(y)) {
+            (Some(m), Some(n)) => m.cmp(&n),
+            _ => x.value().cmp(y.value()),
+        },
+        _ => a.is_some().cmp(&b.is_some()),
+    }
 }
 
 // A BIND or projection can hide the input domain. Validate the actual

@@ -24,7 +24,9 @@ It certifies neither randomness nor the rank of the member. An empty group
 has no sample. A holder can choose which groups pass HAVING or a later FILTER,
 which rows survive a cut and hence an outer COUNT. Rely only on the existence of
 an eligible choice. Repeated draws can reveal additional members or frequencies.
-A read-free SELECT containing SAMPLE or GROUP_CONCAT is refused.
+For a public VALUES table, v11 can instead use its circuit rules for
+SAMPLE and GROUP_CONCAT over a fully bound direct column. SAMPLE takes
+the first member in identity order. Concatenation uses that order too.
 
 To reproduce the window in the plain engine, use
 `sparq-core/compact-index`. Sort the
@@ -53,8 +55,13 @@ An exhausted COALESCE is an expression error. IF uses the selected branch.
 For SUM or AVG an active error makes the aggregate unbound even with DISTINCT,
 except that AVG returns integer zero when COUNT is zero. DISTINCT uses RDF
 term identity across stored and computed values. GROUP_CONCAT sorts by identity
-before joining. MIN and MAX break equal-value ties by identity. Use ground
-operands for SAMPLE, MIN and MAX. These choices can differ from engine input order.
+before joining. Use ground operands for SAMPLE, MIN and MAX. Before any
+layout decision, every query form must rule out different RDF identities
+tying at an extremum. Use a fully bound canonical signed integer VALUES
+column. On the data path a FILTER may remove occurrences from that column,
+and a variable used as a group key has only one identity per group.
+An unconstrained private operand fails even if a particular wallet has
+no ties. HAVING and expressions outside the group can observe a choice.
 
 ## Numeric expressions
 
@@ -105,9 +112,20 @@ deterministic output or a supported proof.
 The v11 planner checks the original query before using the age shortcut,
 rebuilding a setup or choosing a layout. On every form and schema omit
 VERSION or use only `1.1`. ADJUST calls refuse even in a skipped arm of a
-data-reading query. Use literal UTF-8. Both classifiers refuse `\u` and `\U`
-anywhere, including in comments. A read-free SELECT must pass the structural
-screen on every schema. A data read goes to the ordinary planner.
+data-reading query. The exact planner retains the original request bytes
+and decodes `\u` and `\U` codepoints before nesting, VERSION and syntax
+checks. A substitution that creates another codepoint escape refuses.
+Both source nesting and algebra depth, including expressions and paths,
+are limited to 96. A data read goes to ordinary lowering.
+
+The structural preview has its own narrower grammar. For example, the
+exact planner can use bounded table operations over VALUES, including
+joins, UNION, MINUS and subquery slices, without native execution.
+It can also check SUM and AVG of integer additions, subtractions and
+multiplications over bound VALUES columns when all intermediate magnitudes
+and the aggregate fit a signed 64-bit integer. Use `Request::explain()`
+to check a specific request. Every LIMIT or OFFSET, including an inner
+cut, requires a positive credential minimum.
 
 ```rust
 use sparq_zk_exact::{ClosedSelectPreview, SelectClassification};
@@ -212,7 +230,10 @@ floating-point expressions and relative IRIs with BASE.
 Check `Request::explain()` before generating setup.
 
 - `public_projection` indicates that the setup uses a folded VALUES leaf.
-  Both layouts use the same native result check. The original v11 pattern
+  An ordinary relation is checked against the native result. For a fold
+  the engine supplies the cells and the planner checks that the encoded
+  leaf reproduces them. A keyed group also requires independent lowering
+  of the original group before folding. The original v11 pattern
   and order rules apply to the whole query, including skipped branches.
   A formerly ordinary query tries that layout first. If lowering fails,
   `ordinary_failure` reports the reason even when folding succeeds and
@@ -221,8 +242,10 @@ Check `Request::explain()` before generating setup.
   development builds that placed unbound cells in sorted order inside
   a folded leaf and queries affected by corrected GROUP BY aliases.
   The registered leaf precedes the final order. When it mixes bound and
-  unbound cells, the planner charges and evaluates the unordered input
-  as well. It checks the final sequence against the original query.
+  unbound cells, use a direct VALUES projection, variable alias or
+  REPLACE on a variable. The input column must determine all unbound
+  positions. The planner evaluates the original query once and checks
+  the final sequence. It refuses an indeterminate original layout.
   An unordered FILTER that skips an expanded pattern by short-circuiting
   refuses when the previous layouts could disagree on the minimum.
 - Before native execution, each intermediate lexical value and annotation must

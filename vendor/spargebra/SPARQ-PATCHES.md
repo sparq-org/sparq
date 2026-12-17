@@ -455,3 +455,17 @@ with `?k` bound to `?x`, then groups on `?k`. HAVING and projection
 can both use the key. The regression in
 `crates/sparq-engine/tests/aggregate_identity.rs` compares both forms
 against explicit typed answers.
+
+An alias must introduce a fresh variable, as for BIND. Given
+`VALUES (?x ?y) {(1 1)(2 1)}`, both `GROUP BY (?x AS ?y)` and
+`GROUP BY (?x AS ?k) (?y AS ?k)` are parse errors. This applies to
+expression aliases and unbound columns too. Use `GROUP BY ?x` to group
+on an existing variable. The same regression checks that an earlier key
+can be read and a variable hidden by a subquery can be reused.
+
+## 19. Separate the ADJUST algebra from its grammar
+
+The optional `sep-0002-algebra` feature exposes `Function::Adjust` and
+its formatting for exhaustive visitors. Only `sep-0002` enables ADJUST
+syntax. It includes the algebra feature. A production build alongside
+the exact planner therefore keeps the default parser grammar.

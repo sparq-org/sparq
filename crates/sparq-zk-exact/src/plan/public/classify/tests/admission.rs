@@ -1,0 +1,171 @@
+use super::*;
+
+#[test]
+fn visible_group_targets_refuse_before_any_layout() {
+    for alias in ["(?x AS ?y)", "(STR(?x) AS ?y)", "(?x AS ?k) (?y AS ?k)"] {
+        let q =
+            format!("SELECT (COUNT(*) AS ?n) {{ VALUES (?x ?y) {{(1 1)(2 1)}} }} GROUP BY {alias}");
+        assert!(query(&Graph::new(), &q).is_err());
+        refuse_live(&q);
+    }
+    for q in [
+        "SELECT ?k (COUNT(*) AS ?n) { VALUES (?x ?k) { (1 10) (1 11) (2 11) } } GROUP BY (?x AS ?k)",
+        "SELECT ?k { VALUES (?x ?k) { (1 UNDEF) } } GROUP BY (?x AS ?k)",
+    ] {
+        refuse_live(q);
+    }
+}
+
+#[test]
+fn extrema_require_one_identity_for_every_form_and_read_class() {
+    let prefix = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>";
+    for agg in ["MIN", "MAX"] {
+        for values in ["false '0'^^xsd:boolean", "'0'^^xsd:boolean false"] {
+            for filter in [
+                "",
+                "FILTER EXISTS {}",
+                "FILTER(true || EXISTS { ?a <urn:p> ?s })",
+            ] {
+                let inner = format!(
+                    "{{ VALUES ?s {{ {values} }} {filter} }} HAVING (sameTerm({agg}(?s),false))"
+                );
+                let select = format!("SELECT (1 AS ?x) {inner}");
+                for form in ["ASK", "CONSTRUCT { <urn:s> <urn:p> 1 } WHERE"] {
+                    refuse_live(&format!("{prefix} {form} {inner}"));
+                    let nested = format!("{prefix} {form} {{ {{ {select} }} }}");
+                    syntax(&nested);
+                    assert!(ExactQuery::parse(&nested).is_err());
+                    refuse_live(&nested);
+                }
+                let q = format!("{prefix} {select}");
+                syntax(&q);
+                assert!(ExactQuery::parse(&q).is_err());
+                refuse_live(&q);
+            }
+        }
+        for source in [
+            "?s <urn:payments:amount> ?v",
+            "VALUES ?v { false '0'^^xsd:boolean } BIND(?v AS ?k)",
+        ] {
+            let q = format!("{prefix} SELECT ({agg}(?v) AS ?m) {{ {source} }}");
+            syntax(&q);
+            refuse_live(&q);
+        }
+    }
+    // EXISTS is still a read. No evaluation on the empty graph is allowed.
+    let q = "SELECT (MIN(?v) AS ?x) { VALUES ?v {2 1} FILTER EXISTS {} }";
+    take_preparation_count();
+    let p = ExactQuery::parse(q).unwrap();
+    assert!(!p.inspect);
+    assert_eq!(take_preparation_count(), 0);
+}
+
+#[test]
+fn algebra_depth_covers_flat_chains_across_forms_and_paths() {
+    let sum = |n| format!("?v{}", "+1".repeat(n));
+    let ask = |n| format!("ASK {{ VALUES ?v {{ 1 }} FILTER({} > 0) }}", sum(n));
+    // Project, Filter, comparison and the final variable also count.
+    let near = DEPTH - 4;
+    ExactQuery::parse(&ask(near)).unwrap();
+    let path = vec!["<urn:p>"; DEPTH + 2].join("/");
+    let expr = sum(DEPTH + 1);
+    for q in [
+        ask(near + 1),
+        format!("SELECT ?v {{ ?s <https://schema.org/name> ?v FILTER({expr}>0) }}"),
+        format!("ASK {{ FILTER EXISTS {{ VALUES ?v {{1}} FILTER({expr}>0) }} }}"),
+        format!(
+            "CONSTRUCT {{ <urn:s> <urn:p> ?v }} WHERE {{ VALUES ?v {{ 1 }} FILTER({expr}>0) }}"
+        ),
+        format!("ASK {{ ?s {path} ?o }}"),
+        format!("ASK {{ {} }}", "VALUES ?v { 1 } ".repeat(DEPTH + 1)),
+    ] {
+        nesting::check(&q).unwrap();
+        syntax(&q);
+        assert!(ExactQuery::parse(&q).is_err(), "{q}");
+        refuse_live(&q);
+    }
+}
+
+#[test]
+fn adjacent_iri_and_escaped_backslash_are_not_delimiters() {
+    for q in [
+        "ASK { VALUES ?o {<urn:a>} FILTER(?o<<urn:x>) }",
+        r#"SELECT ("C:\\users" AS ?v) {}"#,
+        "# \\unknown\nASK {}",
+    ] {
+        assert_eq!(
+            ExactQuery::parse(q).unwrap().query,
+            SparqlParser::new().parse_query(q).unwrap()
+        );
+    }
+    refuse_live(r#"SELECT ("\u005c\u00750031" AS ?v) {}"#);
+}
+
+#[test]
+fn mixed_bound_projection_prepares_the_original_once() {
+    for direction in ["ASC", "DESC"] {
+        for input in ["'A1' 'B2' 'A2' 'B1' UNDEF", "UNDEF 'a2' UNDEF 'a1'"] {
+            let q = format!("SELECT (REPLACE(?s,'[0-9]','x') AS ?v) {{ VALUES ?s {{ {input} }} }} ORDER BY {direction}(?v)");
+            let expected = query(&Graph::new(), &q).unwrap();
+            take_preparation_count();
+            let mut report = ResourceReport::default();
+            let p = Program::compile(&q, 1, 64, columns::WIDE_SCHEMA, &mut report).unwrap();
+            assert!(report.public_projection);
+            let release = p.evaluate(&[]).unwrap().1;
+            assert_eq!(release.select.as_ref().unwrap().rows, expected.rows);
+            assert_eq!(take_preparation_count(), 1);
+            let parsed = ExactQuery::parse(&q).unwrap();
+            let native = super::super::super::inspect(
+                &parsed.query,
+                &parsed.versions,
+                &mut ResourceReport::default(),
+            )
+            .unwrap();
+            assert!(native.confirm((p.clone(), Some(release.clone()))).is_err());
+            assert!(native.check_fold((p, Some(release))).is_ok());
+        }
+    }
+}
+
+#[test]
+fn slice_error_retains_the_work_limit_and_preceding_step() {
+    let q = format!(
+        "SELECT ?x {{ VALUES ?x {{ {} }} }} ORDER BY ?x LIMIT 1",
+        "1 ".repeat(80)
+    );
+    let report = Plan::explain(&q, 1, 64, columns::WIDE_SCHEMA);
+    // Keep the native scan charge as well as the ordinary lowering.
+    assert_eq!(
+        report.first_failure.as_deref(),
+        Some("work 102560 > 100000")
+    );
+    assert_eq!(report.work, 102480 + 80);
+    assert_eq!(report.steps.len(), 1);
+    assert_eq!(report.steps[0].operator, "values");
+    assert_eq!(report.setup_bytes, 0);
+}
+
+#[test]
+fn keyed_fold_needs_an_independent_lowering_even_for_one_output() {
+    // A fold alone sees one answer row. Checking the original group
+    // requires comparing every key to every input before folding.
+    let q = format!(
+        "SELECT (COUNT(*) AS ?n) {{ VALUES ?x {{ {} }} }} GROUP BY (?x AS ?k)",
+        "1 ".repeat(256)
+    );
+    let answer = query(&Graph::new(), &q).unwrap();
+    assert_eq!(
+        answer.rows,
+        vec![vec![Some(Term::from(oxrdf::Literal::from(256_i64)))]]
+    );
+    for slots in [1, 4] {
+        let report = Plan::explain(&q, slots, 64, columns::WIDE_SCHEMA);
+        assert_eq!(
+            report.first_failure.as_deref(),
+            Some("work 133888 > 100000")
+        );
+        assert_eq!(report.comparison_bits, 2 * 256 * 256);
+        assert!(!report.public_projection);
+        assert_eq!(report.setup_bytes, 0);
+    }
+}

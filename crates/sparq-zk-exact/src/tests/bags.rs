@@ -126,31 +126,27 @@ fn compare(r: &Request, graph: &sparq_core::Graph, p: &Relation) {
         );
     }
 }
-// Closed calls outside the profile refuse. Keep checking the corresponding
-// operators below under an actual account lookup in each wallet mask.
+// Refuse ambiguous extrema even when a filter or aggregation reads data.
+// Exercise unambiguous inputs separately across every wallet mask.
 #[test]
 fn unsupported_constant_queries_refuse_before_setup() {
     for q in [
+    "SELECT (COUNT(*) AS ?n) (SUM(?v) AS ?s) (MIN(?v) AS ?lo) (MAX(?v) AS ?hi) { ?s1 :amount ?v }",
+    "SELECT (MIN(?n) AS ?s) (MAX(?n) AS ?c) { FILTER EXISTS { <urn:s0> :account <urn:a0> }  VALUES ?n { 1 1.0 1.00 } }",
     "SELECT (AVG(?n) AS ?c) { VALUES ?n { -0.000000000000000001 0 } }",
     "SELECT (AVG(?n) AS ?c) { VALUES ?n { 0.000000000000000001 0 } }",
     "SELECT (SUM(?n) AS ?c) { VALUES ?n { 1.00 1.00 } }",
     "SELECT (SUM(?n) AS ?c) { VALUES ?n { \"1\"^^<http://www.w3.org/2001/XMLSchema#decimal> } }",
     "SELECT (MIN(?n) AS ?s) (MAX(?n) AS ?c) { VALUES ?n { 1 1.0 1.00 } }",
-    "SELECT ?v { VALUES ?v { 1 2 } MINUS { VALUES ?x { 3 4 } } }",
     "SELECT ?x { VALUES ?x { 1 2 } OPTIONAL { VALUES ?z { 3 } FILTER(?missing) } }",
     "SELECT (SUM(?v) AS ?s) (AVG(?v) AS ?a) { VALUES ?v { 1 \"x\" } }",
-    "SELECT ?a ?b { VALUES (?a ?b) { (1 UNDEF) (1 2) (UNDEF 3) } MINUS { VALUES ?b { 2 } } }",
-    "SELECT ?a ?b { VALUES (?a ?b) { (1 UNDEF) (1 2) } VALUES ?b { 2 3 } }",
     "SELECT (AVG(?n) AS ?avg) (COUNT(?n) AS ?count) { VALUES ?n { 1 2 UNDEF } }",
     "SELECT ?x {{SELECT ?x {VALUES ?x {3 1 2}} ORDER BY ?x}} LIMIT 1",
     r#"SELECT ?x { VALUES ?x { false true "b" "a" } } ORDER BY ?x"#,
     r#"SELECT ?x { VALUES ?x { "a" true "b" false 5 } } ORDER BY ?x LIMIT 3"#,
     r#"SELECT ?x { VALUES ?x { "a"@fr "b" "2024-01-01"^^<http://www.w3.org/2001/XMLSchema#date> "2024-01-01T00:00:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> true false 1 } } ORDER BY ?x"#,
-    r#"SELECT (GROUP_CONCAT(DISTINCT ?s; SEPARATOR=":") AS ?a) {VALUES ?s {"" "a" "a" "b"}}"#,
     "SELECT REDUCED ?x { VALUES ?x { 3 3 2 2 } } ORDER BY ?x",
     "SELECT ?x { { SELECT ?x { VALUES ?x { 2 3 1 } } ORDER BY ?x LIMIT 2 } }",
-    "SELECT ?x { VALUES ?x { 3 1 2 } } OFFSET 9",
-    "SELECT (SAMPLE(?x) AS ?s) { VALUES ?x { 3 3 } }",
     ] {
         let r = req(q, 1);
         assert_eq!(r.admit(r.verification_key).unwrap_err(), Error::UnsupportedQuery, "{q}");
@@ -159,6 +155,9 @@ fn unsupported_constant_queries_refuse_before_setup() {
 }
 
 const CASES: &[&str] = &[
+    "SELECT ?v { VALUES ?v { 1 2 } MINUS { VALUES ?x { 3 4 } } }",
+    "SELECT ?a ?b { VALUES (?a ?b) { (1 UNDEF) (1 2) (UNDEF 3) } MINUS { VALUES ?b { 2 } } }",
+    "SELECT ?a ?b { VALUES (?a ?b) { (1 UNDEF) (1 2) } VALUES ?b { 2 3 } }",
     B,
     C,
     D,
@@ -174,7 +173,7 @@ const CASES: &[&str] = &[
     "SELECT (SUM(?n) AS ?c) { FILTER EXISTS { <urn:s0> :account <urn:a0> }  VALUES ?n { \"1\"^^<http://www.w3.org/2001/XMLSchema#decimal> } }",
     "SELECT (SUM(?n) AS ?c) { VALUES ?n { 1 2 } }",
     "SELECT (AVG(?n) AS ?c) { VALUES ?n { 1 2 4 } }",
-    "SELECT (MIN(?n) AS ?s) (MAX(?n) AS ?c) { FILTER EXISTS { <urn:s0> :account <urn:a0> }  VALUES ?n { 1 1.0 1.00 } }",
+    "SELECT (MIN(?n) AS ?s) (MAX(?n) AS ?c) { FILTER EXISTS { <urn:s0> :account <urn:a0> } VALUES ?n { 2 1 2 } }",
     "SELECT ?s { ?s :amount ?v FILTER EXISTS { ?x :account ?a FILTER(?x = ?s) } }",
     "SELECT ?s { ?s :amount ?v FILTER NOT EXISTS { ?s :account ?a FILTER NOT EXISTS { ?s :returned true } } }",
     "SELECT (COUNT(*) AS ?c) { ?s :amount ?v } HAVING (COUNT(*) > 0)",
@@ -215,7 +214,7 @@ const CASES: &[&str] = &[
     "SELECT ?s { ?s :amount ?v FILTER (?v != 1250) }",
     "SELECT ?s { ?s :amount ?v FILTER NOT EXISTS { ?x :returned true FILTER (?x = ?s) } }",
     "SELECT ?v { ?s :amount ?v . { SELECT ?v { ?s :amount ?v } } }",
-    "SELECT (COUNT(*) AS ?n) (SUM(?v) AS ?s) (MIN(?v) AS ?lo) (MAX(?v) AS ?hi) { ?s1 :amount ?v }",
+    "SELECT (COUNT(*) AS ?n) (SUM(?v) AS ?s) (MIN(?v) AS ?lo) (MAX(?v) AS ?hi) { ?s1 :amount ?v } GROUP BY ?v",
     "SELECT (AVG(?n) AS ?avg) (COUNT(?n) AS ?count) { FILTER EXISTS { <urn:s0> :account <urn:a0> }  VALUES ?n { 1 2 UNDEF } }",
     "SELECT (COUNT(DISTINCT ?n) AS ?count) (SUM(DISTINCT ?n) AS ?sum) { VALUES ?n { 1 1 2 } }",
     "SELECT ?g (COUNT(?s) AS ?n) { ?s :category ?g } GROUP BY ?g HAVING (COUNT(?s) > 1)",
@@ -648,6 +647,9 @@ const TEXT: &str = r#"SELECT (UCASE(?s) AS ?u) (STRLEN(?s) AS ?l) { VALUES ?s {"
 const TIME: &str = r#"SELECT (YEAR(?d) AS ?y) (HOURS(?d) AS ?h) (TZ(?d) AS ?z) (TIMEZONE(?d) AS ?t) { VALUES ?d {"2024-02-29T11:08:09-05:30"^^<http://www.w3.org/2001/XMLSchema#dateTime>} }"#;
 const PATH: &str = "SELECT ?a { <urn:s0> :account+ ?a }";
 const MORE:&[&str]=&[
+    r#"SELECT (GROUP_CONCAT(DISTINCT ?s; SEPARATOR=":") AS ?a) {VALUES ?s {"" "a" "a" "b"}}"#,
+    "SELECT ?x { VALUES ?x { 3 1 2 } } OFFSET 9",
+    "SELECT (SAMPLE(?x) AS ?s) { VALUES ?x { 3 3 } }",
     ORDER,GRAPH,MATH,TEXT,TIME,PATH,EMPTY_GRAPH,
     "CONSTRUCT {} WHERE {}",
     "CONSTRUCT { ?s :copy ?v } WHERE { VALUES ?s { 1 } }",

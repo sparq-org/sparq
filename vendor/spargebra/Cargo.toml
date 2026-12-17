@@ -47,7 +47,9 @@ rustdoc-args = [
 
 [features]
 default = []
-sep-0002 = []
+sep-0002 = ["sep-0002-algebra"]
+# Expose the enum variant for exhaustive visitors without enabling its syntax.
+sep-0002-algebra = []
 sep-0006 = []
 sparql-12 = ["oxrdf/rdf-12"]
 standard-unicode-escaping = []
@@ -75,6 +77,10 @@ path = "tests/recursion_depth.rs"
 [[test]]
 name = "custom_aggregate_distinct"
 path = "tests/custom_aggregate_distinct.rs"
+
+[[test]]
+name = "query_scope"
+path = "tests/query_scope.rs"
 
 [dependencies.oxilangtag]
 version = "0.1"

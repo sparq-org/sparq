@@ -63,6 +63,7 @@ impl Size {
 #[derive(Default)]
 pub(in crate::plan) struct Budget {
     pub(super) ordinary: bool,
+    pub(super) keyed: bool,
     pub(super) selection: bool,
     // Some development templates folded the whole FILTER while others
     // lowered the live arm. Do not reuse either shape in that case.
@@ -151,6 +152,7 @@ impl Budget {
                 variables,
                 aggregates,
             } => {
+                self.keyed |= !variables.is_empty();
                 self.selection = true;
                 let rows = self.node(inner);
                 let groups = if variables.is_empty() { 1 } else { rows };

@@ -57,6 +57,7 @@ fn allowed_call(f: &Function, args: &[E]) -> bool {
 
 pub(super) struct Closed {
     pub ordinary: bool,
+    pub keyed: bool,
     pub sliced: bool,
     pub order: Option<bool>,
     pub result: sparq_engine::QueryResult,
@@ -64,9 +65,28 @@ pub(super) struct Closed {
 }
 
 impl Closed {
-    // The setup layout is not a choice of semantics. Require the ordinary
-    // or folded relation to duplicate the native result without repairing it.
+    // Only an independently lowered relation can check query semantics.
     pub fn confirm(&self, (mut plan, answer): (Program, Option<Release>)) -> Result<Program> {
+        if matches!(plan.root.op, Op::Values(_)) {
+            return Err(NO);
+        }
+        self.compare(answer)?;
+        plan.requires_selection |= self.selection;
+        Ok(plan)
+    }
+
+    // For a folded layout the engine supplies the values. Check only
+    // that the encoding round-trips, including order and multiplicities.
+    pub fn check_fold(&self, (mut plan, answer): (Program, Option<Release>)) -> Result<Program> {
+        if !matches!(plan.root.op, Op::Values(_)) {
+            return Err(NO);
+        }
+        self.compare(answer)?;
+        plan.requires_selection |= self.selection;
+        Ok(plan)
+    }
+
+    fn compare(&self, answer: Option<Release>) -> Result<()> {
         let actual = answer.and_then(|a| a.select).ok_or(NO)?;
         let names = self.result.vars.iter().map(|v| v.as_str());
         if !names.eq(actual.variables.iter().map(String::as_str))
@@ -88,8 +108,64 @@ impl Closed {
                 *n = n.checked_sub(1).ok_or(NO)?;
             }
         }
-        plan.requires_selection = self.selection;
-        Ok(plan)
+        Ok(())
+    }
+
+    // The v11 matrix for a terminal order is wired before the sort.
+    // For a single column only the positions of the holes affect wiring.
+    // A strict projection cannot bind an absent input. If every other
+    // input produced a value, the original mask is therefore determined.
+    pub fn before_order(&self, query: &Query) -> Result<Option<sparq_engine::QueryResult>> {
+        let mut bound = self.result.rows.iter().filter(|row| row[0].is_some());
+        let count = bound.clone().count();
+        if count == 0 || count == self.result.rows.len() {
+            return Ok(None);
+        }
+        let Query::Select {
+            pattern: G::Project { inner, variables },
+            ..
+        } = query
+        else {
+            return Err(NO);
+        };
+        let [key] = variables.as_slice() else {
+            return Err(NO);
+        };
+        let (table, source) = match inner.as_ref() {
+            G::Extend {
+                inner,
+                variable,
+                expression,
+            } if variable == key => {
+                let source = match expression {
+                    E::Variable(v) => v,
+                    E::FunctionCall(Function::Replace, args) => {
+                        let Some(E::Variable(v)) = args.first() else {
+                            return Err(NO);
+                        };
+                        v
+                    }
+                    _ => return Err(NO),
+                };
+                (inner.as_ref(), source)
+            }
+            table => (table, key),
+        };
+        let mut rows = Vec::new();
+        for cell in classify::column(table, source)? {
+            rows.push(if cell.is_some() {
+                bound.next().ok_or(NO)?.clone()
+            } else {
+                vec![None]
+            });
+        }
+        if rows.len() != self.result.rows.len() || bound.next().is_some() {
+            return Err(NO);
+        }
+        Ok(Some(sparq_engine::QueryResult {
+            vars: self.result.vars.clone(),
+            rows,
+        }))
     }
 }
 
@@ -130,13 +206,14 @@ pub(super) fn inspect(
     Ok(Closed {
         sliced,
         ordinary: budget.ordinary || order.is_some(),
-        selection: budget.selection,
+        keyed: budget.keyed,
+        selection: sliced || budget.selection,
         order,
         result,
     })
 }
 
-pub(super) fn evaluate(query: &Query, versions: &[String]) -> Result<sparq_engine::QueryResult> {
+fn evaluate(query: &Query, versions: &[String]) -> Result<sparq_engine::QueryResult> {
     let prepared =
         sparq_engine::PreparedQuery::from_query_with_versions(query.clone(), versions.to_vec())
             .map_err(|_| NO)?;
@@ -244,6 +321,19 @@ pub(super) fn sort(mut result: Select, order: Option<bool>) -> Result<Select> {
     if result.rows.len() < 2 {
         return Ok(result);
     }
+    // The checked domain has one total order, including UNDEF. Reorder
+    // these released cells directly, without preparing a helper query.
+    if check_order(&result.rows).is_ok() {
+        result.rows.sort_by(|a, b| {
+            let order = classify::compare_key(&a[0], &b[0]);
+            if desc {
+                order.reverse()
+            } else {
+                order
+            }
+        });
+        return Ok(result);
+    }
     use spargebra::term::GroundTerm;
     let [value, kind, ordinal] = ["v", "kind", "n"].map(Variable::new_unchecked);
     let mut bindings = Vec::with_capacity(result.rows.len());
@@ -309,55 +399,66 @@ pub(super) fn sort(mut result: Select, order: Option<bool>) -> Result<Select> {
     Ok(result)
 }
 
-#[test]
-fn native_agreement_checks_the_sequence_or_joint_bag() {
-    for (q, ordered) in [
-        (
-            "SELECT ?x ?y { VALUES (?x ?y) { (1 'a') (1 'a') (2 'b') } }",
-            false,
-        ),
-        ("SELECT ?x { VALUES ?x { 1 2 1 } } ORDER BY ?x", true),
-    ] {
-        let parsed = ExactQuery::parse(q).unwrap();
-        let native = inspect(
-            &parsed.query,
-            &parsed.versions,
-            &mut ResourceReport::default(),
-        )
-        .unwrap();
-        let p = Program::compile(
-            q,
-            1,
-            4,
-            sparq_merkle_suite::columns::WIDE_SCHEMA,
-            &mut ResourceReport::default(),
-        )
-        .unwrap();
-        let release = p.evaluate(&[]).unwrap().1;
-        let confirm = |a| native.confirm((p.clone(), Some(a))).is_ok();
-        assert!(confirm(release.clone()));
-        let mut swapped = release.clone();
-        swapped.select.as_mut().unwrap().rows.reverse();
-        assert_eq!(confirm(swapped), !ordered);
-        let mut lost = release.clone();
-        lost.select.as_mut().unwrap().rows.pop();
-        assert!(!confirm(lost));
-        let mut header = release.clone();
-        header.select.as_mut().unwrap().variables[0] = "z".into();
-        assert!(!confirm(header));
-        let mut changed = release.clone();
-        let rows = &mut changed.select.as_mut().unwrap().rows;
-        let last = rows.iter().position(|r| r[0] != rows[0][0]).unwrap();
-        // Same total and support vocabulary, different multiplicities.
-        rows[0] = rows[last].clone();
-        assert!(!confirm(changed));
-        if !ordered {
-            // Keep both column multisets intact while changing the pairs.
-            let mut paired = release;
-            let rows = &mut paired.select.as_mut().unwrap().rows;
-            let (left, right) = rows.split_at_mut(last);
-            std::mem::swap(&mut left[0][0], &mut right[0][0]);
-            assert!(!confirm(paired));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_agreement_checks_the_sequence_or_joint_bag() {
+        for (q, ordered) in [
+            (
+                "SELECT ?x ?y { VALUES (?x ?y) { (1 'a') (1 'a') (2 'b') } }",
+                false,
+            ),
+            ("SELECT ?x { VALUES ?x { 1 2 1 } } ORDER BY ?x", true),
+        ] {
+            let parsed = ExactQuery::parse(q).unwrap();
+            let native = inspect(
+                &parsed.query,
+                &parsed.versions,
+                &mut ResourceReport::default(),
+            )
+            .unwrap();
+            let mut report = ResourceReport::default();
+            let schema = sparq_merkle_suite::columns::WIDE_SCHEMA;
+            let (p, _) = Program::lower(
+                q,
+                parsed.query,
+                4,
+                Compiler::new(&mut report, schema, 1),
+                None,
+                None,
+            )
+            .unwrap();
+            let release = p.evaluate(&[]).unwrap().1;
+            let confirm = |a| native.confirm((p.clone(), Some(a))).is_ok();
+            assert!(confirm(release.clone()));
+            assert!(native
+                .check_fold((p.clone(), Some(release.clone())))
+                .is_err());
+            let mut swapped = release.clone();
+            swapped.select.as_mut().unwrap().rows.reverse();
+            assert_eq!(confirm(swapped), !ordered);
+            let mut lost = release.clone();
+            lost.select.as_mut().unwrap().rows.pop();
+            assert!(!confirm(lost));
+            let mut header = release.clone();
+            header.select.as_mut().unwrap().variables[0] = "z".into();
+            assert!(!confirm(header));
+            let mut changed = release.clone();
+            let rows = &mut changed.select.as_mut().unwrap().rows;
+            let last = rows.iter().position(|r| r[0] != rows[0][0]).unwrap();
+            // Same total and support vocabulary, different multiplicities.
+            rows[0] = rows[last].clone();
+            assert!(!confirm(changed));
+            if !ordered {
+                // Keep both column multisets intact while changing the pairs.
+                let mut paired = release;
+                let rows = &mut paired.select.as_mut().unwrap().rows;
+                let (left, right) = rows.split_at_mut(last);
+                std::mem::swap(&mut left[0][0], &mut right[0][0]);
+                assert!(!confirm(paired));
+            }
         }
     }
 }

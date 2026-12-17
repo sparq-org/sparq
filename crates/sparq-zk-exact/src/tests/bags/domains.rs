@@ -163,7 +163,7 @@ fn canonical_choices_ignore_input_permutations() {
         "CONSTRUCT { ?bad :drop ?x . <urn:s> :copy ?x } WHERE { VALUES (?x ?bad) { ('a' 3) ('b' 1) } } LIMIT 1",
     ] {
         let source = query.to_owned();
-        let query = if source.starts_with("SELECT ") {
+        let query = if source.starts_with("SELECT ") && source.contains("ORDER BY") {
             assert_eq!(req(&source, 1).explain().first_failure.as_deref(), Some("UnsupportedQuery"));
             source.replacen('{', "{ FILTER EXISTS { <urn:s0> :account <urn:a0> } ", 1)
         } else {
@@ -187,17 +187,19 @@ fn canonical_choices_ignore_input_permutations() {
 }
 
 #[test]
-fn sample_requires_a_read_and_selects_an_eligible_occurrence() {
+fn sample_uses_public_identity_or_a_private_eligible_occurrence() {
     let doc = payments(1, 7);
     let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
     let credential = Imported::import(&doc).unwrap();
     for values in ["'a' 'b' 'c'", "'c' 'a' 'b'"] {
         let body = format!("VALUES ?x {{ {values} }}");
         let closed = req(&format!("SELECT (SAMPLE(?x) AS ?s) {{ {body} }}"), 1);
+        let public = evaluate(&closed, &[&credential]);
         assert_eq!(
-            closed.explain().first_failure.as_deref(),
-            Some("UnsupportedQuery")
+            public.statement.release.select.as_ref().unwrap().rows,
+            [vec![Some(oxrdf::Literal::from("a").into())]]
         );
+        constrained(&closed, &public);
         let pattern = format!("{{ FILTER EXISTS {{ <urn:s0> :account <urn:a0> }} {body} }}");
         let request = req(&format!("SELECT (SAMPLE(?x) AS ?s) {pattern}"), 1);
         let eligible =
@@ -971,12 +973,15 @@ fn zoned_milliseconds_preserve_order() {
         let doc = signed(&format!(
             r#"<urn:a> <urn:payments:category> "2026-01-01T00:00:00.{second}"^^<{XSD}dateTime> .
 <urn:b> <urn:payments:category> "2026-01-01T00:00:00.001Z"^^<{XSD}dateTime> .
+<urn:a> <urn:payments:amount> "2026-01-01T00:00:00.{second}"^^<{XSD}dateTime> .
+<urn:b> <urn:payments:amount> "2026-01-01T00:00:00.001Z"^^<{XSD}dateTime> .
 "#
         ));
         for q in [
             "SELECT ?s { ?s :category ?v } ORDER BY ASC(?v) LIMIT 1",
             "SELECT ?s { ?s :category ?v } ORDER BY DESC(?v) LIMIT 1",
-            "SELECT (MIN(?v) AS ?a) (MAX(?v) AS ?b) { ?s :category ?v }",
+            // Use the smaller ground page for a full matrix per group.
+            "SELECT (MIN(?v) AS ?a) (MAX(?v) AS ?b) { ?s :amount ?v } GROUP BY ?v",
         ] {
             let r = req(q, 1);
             let p = check_result(&r, &doc);
@@ -1200,9 +1205,14 @@ fn public_domain_refusals_identify_the_operand() {
             "SELECT (UCASE(?v) AS ?x) { ?s <https://schema.org/name> ?v }",
             "private case mapping may require Unicode",
         ),
+        ("SELECT (MIN(?v) AS ?x) { ?s :p ?v }", "UnsupportedQuery"),
         (
-            "SELECT (MIN(?v) AS ?x) { ?s :p ?v }",
+            "SELECT (MIN(?v) AS ?x) { ?s :p ?v } GROUP BY ?v",
             "private IRI order bytes 256 > 30",
+        ),
+        (
+            "SELECT (MIN(?v) AS ?a) (MAX(?v) AS ?b) { ?s :category ?v }",
+            "UnsupportedQuery",
         ),
     ] {
         let r = req(q, 1);
@@ -1354,7 +1364,15 @@ fn aggregates_charge_each_masked_comparison_before_setup() {
     };
     let join = "?g :category ?v . ?g :amount ?a";
     for agg in ["SAMPLE", "MIN", "MAX"] {
-        let r = preview(&format!("{agg}(?v)"), join);
+        let r = if agg == "SAMPLE" {
+            preview("SAMPLE(?v)", join)
+        } else {
+            let ambiguous = preview(&format!("{agg}(?v)"), join);
+            assert_eq!(ambiguous.first_failure.as_deref(), Some("UnsupportedQuery"));
+            assert_eq!(ambiguous.setup_bytes, 0);
+            // Retain the full comparison bound on one identity per group.
+            preview(&format!("{agg}(?g)"), join)
+        };
         assert_eq!(
             r.comparison_bits,
             128 * 128 * if agg == "SAMPLE" { 2 } else { 502 }

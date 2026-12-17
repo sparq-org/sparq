@@ -7,6 +7,35 @@ fn number(n: i64) -> Option<Term> {
     Some(Literal::from(n).into())
 }
 
+#[test]
+fn group_aliases_must_introduce_fresh_variables() {
+    for key in [
+        "(?x AS ?y)",
+        "(STR(?x) AS ?y)",
+        "(?x AS ?x)",
+        "(?x AS ?k) (?y AS ?k)",
+        "(?x AS ?k) (?k AS ?k)",
+    ] {
+        for input in [
+            "VALUES (?x ?y) {(1 1)(2 1)}",
+            "VALUES (?x ?y) {(1 UNDEF)}",
+            "VALUES ?x {1 2} BIND(1 AS ?y)",
+        ] {
+            let q = format!("SELECT (COUNT(*) AS ?n) {{ {input} }} GROUP BY {key}");
+            let error = query(&Graph::new(), &q).unwrap_err().to_string();
+            assert!(error.contains("GROUP BY is overriding"), "{q}: {error}");
+        }
+    }
+    assert_eq!(
+        rows(
+            "?y ?k (COUNT(*) AS ?n)",
+            "{ SELECT ?x { VALUES (?x ?y) { (1 1) (1 2) } } }",
+            "GROUP BY (?x AS ?y) (?y + 1 AS ?k)"
+        ),
+        [vec![number(1), number(2), number(2)]]
+    );
+}
+
 fn rows(expr: &str, body: &str, having: &str) -> Vec<Vec<Option<Term>>> {
     let q = format!(
         "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT {expr} {{ {body} }} {having}"

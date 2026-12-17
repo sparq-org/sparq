@@ -1,4 +1,6 @@
 use super::*;
+
+mod admission;
 use crate::Plan;
 use sparq_core::Graph;
 use sparq_engine::zk::take_preparation_count;
@@ -148,7 +150,7 @@ fn expressions_in_every_scope_are_checked() {
         unreachable!()
     };
     assert!(!reads::access(&pattern).reads);
-    assert_eq!(admitted_shape(&pattern), Err(NO));
+    assert_eq!(admitted_shape(&pattern, Profile::Preview), Err(NO));
 }
 
 #[test]
@@ -398,7 +400,13 @@ fn refuse_live(text: &str) {
 fn version_policy_precedes_shortcut_reads_and_setup() {
     let age = crate::tests::QUERY;
     for schema in SCHEMAS {
-        for label in ["", "VERSION '1.1'", "VERSION '1.1' VERSION \"1.1\""] {
+        for label in [
+            "",
+            "VERSION '1.1'",
+            "VERSION '1.1' VERSION \"1.1\"",
+            r"VERSION '1.\u0031'",
+            r"\u0056ERSION '\U00000031.1'",
+        ] {
             assert!(Plan::with_schema(&format!("{label} {age}"), 1, 64, schema)
                 .unwrap()
                 .is_age_profile());
@@ -418,8 +426,9 @@ fn version_policy_precedes_shortcut_reads_and_setup() {
             "VERSION '1.3'",
             "VERSION '1.2' VERSION '1.1'",
             "VERSION '1.1' PREFIX e: <urn:e> VERSION '1.2'",
-            r"VERSION '1.\u0031'",
-            r"VERSION '\U00000031.1'",
+            r"VERSION '1.\u0032'",
+            r"\U00000056ERSION '\U00000031.2'",
+            r"\u0023 x\U0000000AVERSION '1.2'",
             "# x\\u000A VERSION '1.2'\n",
         ] {
             refuse_live(&format!("{label} {body}"));
@@ -434,7 +443,6 @@ fn version_policy_precedes_shortcut_reads_and_setup() {
         })
     );
     refuse_live(&labelled);
-    refuse_live(r#"SELECT ?s { ?s <urn:p> "caf\u00e9" }"#);
     take_preparation_count();
     Plan::with_schema(reading, 1, 64, columns::WIDE_SCHEMA).unwrap();
     assert_eq!(take_preparation_count(), 0);
@@ -446,6 +454,55 @@ fn version_policy_precedes_shortcut_reads_and_setup() {
     )
     .unwrap();
     assert_eq!(take_preparation_count(), 1);
+}
+
+#[test]
+fn escaped_source_is_checked_once_before_tokenization() {
+    for (escaped, plain) in [
+        (
+            r#"ASK { ?x <urn:payments:p> "A\u0041"@en }"#,
+            r#"ASK { ?x <urn:payments:p> "AA"@en }"#,
+        ),
+        (
+            r#"\u0053ELECT (\u0027\u00E9\U0001F603\u0027 AS ?v) \u007b\u007d"#,
+            "SELECT ('é😃' AS ?v) {}",
+        ),
+        (
+            r"\u0023 comment \u000aVERSION '1.1' SELECT (<urn:\u00E9> AS ?v) {}",
+            "VERSION '1.1' SELECT (<urn:é> AS ?v) {}",
+        ),
+    ] {
+        let parsed = ExactQuery::parse(escaped).unwrap();
+        assert_eq!(parsed.source, escaped);
+        assert_eq!((parsed.query, parsed.versions), parse(plain).unwrap());
+        let plan = Plan::with_schema(escaped, 1, 64, columns::WIDE_SCHEMA).unwrap();
+        assert_eq!(plan.program.unwrap().source, escaped);
+    }
+    let wrap = |n| {
+        format!(
+            r"SELECT ({}1{} AS ?v) {{}}",
+            r"\u0028".repeat(n),
+            r"\U00000029".repeat(n)
+        )
+    };
+    ExactQuery::parse(&wrap(DEPTH - 1)).unwrap();
+    refuse_live(&wrap(DEPTH));
+    let text = format!(r"SELECT ('{}' AS ?v) {{}}", r"\u0028".repeat(DEPTH + 1));
+    ExactQuery::parse(&text).unwrap();
+    refuse_live(&format!(
+        "ASK {{}} # {}",
+        r"\u0041".repeat(MAX_QUERY_BYTES / 6)
+    ));
+    for invalid in [
+        r"\u12",
+        r"\u+041",
+        r"\u0éé",
+        r"\uD800",
+        r"\U00110000",
+        r"\u005cu0031",
+    ] {
+        refuse_live(&format!("SELECT ('{invalid}' AS ?x) {{}}"));
+    }
 }
 
 #[test]
@@ -574,4 +631,83 @@ fn check_order_refuses_mixed_typed_cells() {
         ))]]),
         Err(NO)
     );
+}
+
+#[test]
+fn table_layouts_are_independent_of_the_native_screen() {
+    let number = |n: i64| Some(Term::from(oxrdf::Literal::from(n)));
+    let string = |s: &str| Some(Term::from(oxrdf::Literal::new_simple_literal(s)));
+    for (text, expected, folded) in [
+        (
+            "SELECT (SAMPLE(?x) AS ?v) { VALUES ?x {1 2} }",
+            vec![vec![number(1)]],
+            false,
+        ),
+        (
+            "SELECT (GROUP_CONCAT(?x) AS ?v) { VALUES ?x {'a' 'b'} }",
+            vec![vec![string("a b")]],
+            false,
+        ),
+        (
+            "SELECT (GROUP_CONCAT(DISTINCT ?x; SEPARATOR=',') AS ?v) { VALUES ?x {'a' 'b' 'b'} }",
+            vec![vec![string("a,b")]],
+            false,
+        ),
+        (
+            "SELECT ?x { {SELECT ?x {VALUES ?x {1 1 2}} LIMIT 2} } VALUES ?x {1}",
+            vec![vec![number(1)], vec![number(1)]],
+            false,
+        ),
+        (
+            "SELECT (SUM(?x+1) AS ?n) { VALUES ?x {1 2} }",
+            vec![vec![number(5)]],
+            true,
+        ),
+        (
+            "SELECT (SUM((?n-2) * ?m) AS ?v) { VALUES (?n ?m) {(2 4) (-1 3)} }",
+            vec![vec![number(-9)]],
+            true,
+        ),
+    ] {
+        assert!(matches!(
+            ClosedSelectPreview::classify(text),
+            Ok(SelectClassification::ReadFreeUnsupported { .. })
+        ));
+        assert_eq!(query(&Graph::new(), text).unwrap().rows, expected);
+        for slots in [1, 4] {
+            take_preparation_count();
+            let mut report = ResourceReport::default();
+            let program =
+                Program::compile(text, slots, 64, columns::WIDE_SCHEMA, &mut report).unwrap();
+            assert_eq!(take_preparation_count(), usize::from(folded), "{text}");
+            assert_eq!(report.public_projection, folded, "{text}");
+            assert!(program.requires_selection);
+            assert_eq!(
+                program.evaluate(&[]).unwrap().1.select.unwrap().rows,
+                expected,
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn table_and_arithmetic_guards_precede_preparation() {
+    for text in [
+        "SELECT (SUM(?x+1) AS ?v) {VALUES ?x {9223372036854775807}}",
+        "SELECT (SUM(?x-2) AS ?v) {VALUES ?x {-9223372036854775807}}",
+        "SELECT (SUM(?x*2) AS ?v) {VALUES ?x {4000000000000000000 4000000000000000000}}",
+        "SELECT (SUM((?x*?x)*0) AS ?v) {VALUES ?x {3037000500}}",
+        "SELECT (AVG(?x*2) AS ?v) {VALUES ?x {1 UNDEF}}",
+        "SELECT (SUM(?x+1) AS ?v) {VALUES ?x {1.0 2.0}}",
+        "SELECT (SUM(?x+1) AS ?v) {VALUES ?x {1 2} FILTER(true)}",
+        "SELECT (SUM(?x+1) AS ?v) {VALUES ?x {1 2}} LIMIT 1",
+        "SELECT (SAMPLE(?x) AS ?v) {VALUES ?x {1 UNDEF}}",
+        "SELECT (GROUP_CONCAT(IF(true,'a',STR(RAND()))) AS ?v) {VALUES ?x {1 2}}",
+        "SELECT (SAMPLE(?x) AS ?v) (MAX(?x) AS ?m) {VALUES ?x {1 1.0}}",
+        "SELECT ?m {{SELECT (MIN(?x) AS ?m) {VALUES ?x {1 1.0}} LIMIT 1}} VALUES ?m {1}",
+    ] {
+        syntax(text);
+        refuse_live(text);
+    }
 }
