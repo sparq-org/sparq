@@ -828,3 +828,142 @@ fn one_subject_one_date() {
         assert!(bad.admit(bad.verification_key).is_err());
     }
 }
+
+#[test]
+fn shortcut_witnesses_include_all_schemas_without_private_rows() {
+    for schema in [
+        columns::SCHEMA,
+        columns::WIDE_SCHEMA,
+        columns::INDEXED_SCHEMA,
+        columns::NUMERIC_SCHEMA,
+        columns::TEXT_SCHEMA,
+        columns::REFERENCE_SCHEMA,
+    ] {
+        let doc = licence(1, &["1990-01-01"], false).document;
+        let credential = columns::issue_for(
+            schema,
+            &doc,
+            &issuer(1).method,
+            &keypair_from_seed(&[1; 32]),
+            [5; 32],
+            Default::default(),
+        )
+        .unwrap();
+        let table = columns::open(&credential).unwrap().table;
+        let roots = table.roots_only();
+        assert!(roots.signed_roots(schema).eq(table.signed_roots(schema)));
+        assert!(roots.dictionary.is_empty());
+        assert!(roots.pages.iter().all(Vec::is_empty));
+        assert!(roots.text.data.iter().all(Vec::is_empty));
+        assert!(roots.references.data.iter().all(Vec::is_empty));
+        let mut r = request([1; 32]);
+        for k in &mut r.issuers {
+            k.schema = schema;
+        }
+        let imported = Imported::import(&credential).unwrap();
+        let p = relation(&r, &[&imported], &Default::default());
+        let t = local(r.shape().unwrap());
+        assert!(valid(&t, p.clone()));
+        let mut wrong = p;
+        match schema {
+            columns::TEXT_SCHEMA => wrong.slots[0].table.text.roots[0] = Fr::from(0),
+            columns::REFERENCE_SCHEMA => wrong.slots[0].table.references.roots[0] = Fr::from(0),
+            columns::INDEXED_SCHEMA => wrong.slots[0].table.directories[0].root = Fr::from(0),
+            _ => wrong.slots[0].table.roots[0] = Fr::from(0),
+        }
+        assert!(!valid(&t, wrong));
+    }
+}
+
+#[test]
+fn age_and_issuer_proofs_cover_empty_and_populated_name_views() {
+    let s = snapshot();
+    let keys = [keypair_from_seed(&[9; 32])];
+    let inputs = Inputs {
+        keys: &keys,
+        snapshots: std::slice::from_ref(&s),
+        ..Default::default()
+    };
+    let doc = checked(1, Some(9), 8).document;
+    let verified = format!(
+        "ASK {{ GRAPH <{}> {{ ?g <{}> <urn:authority:1> }} }}",
+        crate::admission::ISSUERS,
+        crate::admission::VERIFIED
+    );
+    for schema in [columns::TEXT_SCHEMA, columns::REFERENCE_SCHEMA] {
+        let mut listing = request([1; 32]);
+        for k in &mut listing.issuers {
+            k.schema = schema;
+        }
+        let subject = listing
+            .clone()
+            .subject_age("2009-05-23", INSTANT, vec![s.digest()])
+            .unwrap();
+        for (mut r, subject_bound) in [(listing, false), (subject, true)] {
+            let setup = Setup::generate_for(&r).unwrap();
+            let owner = setup.verifier().unwrap();
+            r.verification_key = owner.digest();
+            let approved = HolderCache::default()
+                .prefetch(owner.digest(), &setup.encode())
+                .unwrap();
+            let mut queries = vec![(r.query.clone(), None)];
+            if !subject_bound {
+                queries.extend([
+                    ("ASK { ?s ?p ?o }".into(), Some(true)),
+                    (verified.clone(), Some(true)),
+                    (verified.replace("authority:1", "authority:2"), Some(false)),
+                ]);
+            }
+            for (query, fixed) in queries {
+                r.query = query;
+                assert!(r.admit(r.verification_key).unwrap().is_age_profile());
+                let mut layout = None;
+                for names in [true, false] {
+                    for (dob, age) in [("2000-01-01", true), ("2015-01-01", false)] {
+                        if fixed.is_some() && !age {
+                            continue;
+                        }
+                        let document = doc
+                            .lines()
+                            .filter(|line| names || !line.contains(columns::table::NAME))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                            .replace("1990-01-01", dob)
+                            + "\n";
+                        let credential = columns::issue_for(
+                            schema,
+                            &document,
+                            &issuer(1).method,
+                            &keypair_from_seed(&[1; 32]),
+                            [5; 32],
+                            times(),
+                        )
+                        .unwrap();
+                        let ds = columns::dataset(&[&credential], &r.digest, METHOD).unwrap();
+                        let nq = ds.iter().map(|q| format!("{q} .\n")).collect::<String>();
+                        let graph = sparq_core::Graph::load_dataset(&nq, "nquads").unwrap();
+                        let expected = fixed.unwrap_or(age);
+                        assert_eq!(sparq_engine::ask(&graph, &r.query).unwrap(), expected);
+                        let wallet = [Imported::import(&credential).unwrap()];
+                        let ev = approved
+                            .prove_many(
+                                &r,
+                                &r.domain,
+                                &wallet,
+                                &inputs,
+                                |_| Some(vec![0]),
+                                |_, _| true,
+                            )
+                            .unwrap();
+                        owner.verify(&r, &ev).unwrap();
+                        assert_eq!(ev.answer, expected);
+                        assert_eq!(*layout.get_or_insert(ev.proof.len()), ev.proof.len());
+                        let mut wrong = ev;
+                        wrong.answer = !expected;
+                        assert!(owner.verify(&r, &wrong).is_err());
+                    }
+                }
+            }
+        }
+    }
+}

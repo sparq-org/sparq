@@ -29,10 +29,11 @@ fn pure(e: &E) -> bool {
             use Function::*;
             let allowed = match f {
                 Str | Lang | LangMatches | Datatype | Iri | Abs | Ceil | Floor | Round | Concat
-                | SubStr | StrLen | Replace | UCase | LCase | EncodeForUri | Contains
-                | StrStarts | StrEnds | StrBefore | StrAfter | Year | Month | Day | Hours
-                | Minutes | Seconds | Timezone | Tz | StrLang | StrDt | IsIri | IsBlank
-                | IsLiteral | IsNumeric | Regex => true,
+                | SubStr | StrLen | UCase | LCase | EncodeForUri | Contains | StrStarts
+                | StrEnds | StrBefore | StrAfter | Year | Month | Day | Hours | Minutes
+                | Seconds | Timezone | Tz | StrLang | StrDt | IsIri | IsBlank | IsLiteral
+                | IsNumeric => true,
+                Regex | Replace => super::text::literal_test(f, args),
                 Sha256 | Sha384 | Sha512 => matches!(args.as_slice(), [Literal(_)]),
                 Custom(n) => matches!(
                     n.as_str().strip_prefix("http://www.w3.org/2001/XMLSchema#"),

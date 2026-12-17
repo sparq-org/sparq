@@ -2,7 +2,7 @@
 //! representable intervals before any wallet input is read.
 use super::*;
 use crate::plan::{Expr, Function};
-use ark_ff::{BigInteger, PrimeField};
+use ark_ff::{BigInteger, Field, PrimeField};
 use order::small_lt;
 use oxrdf::{Literal, Term};
 mod integral;
@@ -107,6 +107,11 @@ fn math(fixed: bool, op: char, x: Cell, y: Cell, live: &Bit) -> Result<Cell> {
         // to the decimal or binary64 tier can occur on this path.
         let decimal = x.is(DEC)? | y.is(DEC)?;
         let whole = !&decimal & (x.is(DEC_ZERO)? | y.is(DEC_ZERO)?);
+        // Keep the planned integer range as a circuit invariant too.
+        let integer = &ok & live & !(&decimal | &whole);
+        let raw =
+            integer.select(&v, &constant(0))? * Fr::from(SCALE).inverse().expect("nonzero scale");
+        let _ = (raw + Fr::from(1u64 << 63)).bounded_bits(64)?;
         Cell::number(v, decimal, whole)?
     } else {
         integral::binary(op, &x, &y, v, &(&ok & live))?

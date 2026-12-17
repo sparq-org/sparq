@@ -11,9 +11,23 @@ pub struct Intermediate {
     pub variables: usize,
 }
 
+/// How to interpret the reported expression widths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WidthEncoding {
+    /// The ordinary typed term representation, including fixed-point bounds.
+    Term,
+    /// An issuer-signed result identity. Only the serialized widths apply.
+    SignedIdentity,
+    /// A terminal product verified by its inverse interval. No scaled
+    /// result cell is allocated. Decimal precision and lexical width apply.
+    Product,
+}
+
 /// Upper bounds for an expression that can depend on a credential.
 #[derive(Debug, Clone)]
 pub struct Width {
+    pub encoding: WidthEncoding,
+    /// Fixed-point magnitude for Term only. Zero in other encodings is unused.
     pub magnitude_scaled: u128,
     pub fractional_digits: u32,
     pub lexical_bytes: usize,
@@ -139,9 +153,35 @@ impl ResourceReport {
                 .max()
                 .unwrap_or(0),
         );
+        if let Some(resolver) = &p.resolver {
+            self.expressions.push(Width {
+                encoding: WidthEncoding::Term,
+                magnitude_scaled: 0,
+                fractional_digits: 0,
+                lexical_bytes: 0,
+                iri_bytes: resolver.output_bytes(),
+            });
+            term = term.max(128 + resolver.output_bytes());
+        }
+        if let Some(product) = p.product {
+            // A terminal product is represented by an inverse interval,
+            // not a scaled field result. Report the full typed width.
+            self.expressions.push(Width {
+                encoding: WidthEncoding::Product,
+                magnitude_scaled: 0,
+                fractional_digits: if product.square() { 36 } else { 0 },
+                lexical_bytes: 41,
+                iri_bytes: 0,
+            });
+        }
         if let Some(text) = &p.text {
             let lexical_bytes = text.bytes();
             self.expressions.push(Width {
+                encoding: if matches!(text, text::Transform::Unary(_)) {
+                    WidthEncoding::SignedIdentity
+                } else {
+                    WidthEncoding::Term
+                },
                 magnitude_scaled: 0,
                 fractional_digits: 0,
                 lexical_bytes,
@@ -156,6 +196,7 @@ impl ResourceReport {
         if let Some(projection) = &p.projection {
             let lexical_bytes = projection.bytes();
             self.expressions.push(Width {
+                encoding: WidthEncoding::Term,
                 magnitude_scaled: 0,
                 fractional_digits: 0,
                 lexical_bytes,

@@ -430,6 +430,7 @@ impl Analysis<'_> {
     fn expr(&self, e: &Expr, vars: &Domains) -> Result<Domain> {
         let d = self.domain(e, vars)?;
         self.3.borrow_mut().expressions.push(Width {
+            encoding: WidthEncoding::Term,
             magnitude_scaled: d.magnitude,
             fractional_digits: d.scale,
             lexical_bytes: if d.text == usize::MAX { 128 } else { d.text },

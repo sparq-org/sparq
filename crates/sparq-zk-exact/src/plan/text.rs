@@ -3,6 +3,7 @@
 //! Merge duplicate triples using the original RDF identities before mapping.
 use super::*;
 use ark_bn254::Fr;
+use ark_ff::PrimeField;
 use oxrdf::{vocab::xsd, Literal};
 use sparq_merkle_suite::columns::{
     text::{self, View},
@@ -43,19 +44,17 @@ fn integer(e: &E) -> Option<usize> {
 }
 
 // Recognize only languages whose membership reduces exactly to a literal
-// byte test. The single-letter fold excludes the two ASCII letters with
-// non-ASCII simple-fold equivalents (long s and the Kelvin sign).
+// byte test. The single-letter fold excludes ASCII letters with non-ASCII
+// case variants (dotless i, long s and the Kelvin sign).
 fn regex(pattern: &str, flags: &str) -> Option<Transform> {
     use Transform::*;
-    if flags == "q" {
-        return Some(Contains(pattern.into()));
-    }
     if flags == "i" {
         let [b] = pattern.strip_suffix('+').unwrap_or(pattern).as_bytes() else {
             return None;
         };
         let b = b.to_ascii_lowercase();
-        return (b.is_ascii_lowercase() && !matches!(b, b's' | b'k')).then_some(FoldAscii(b));
+        return (b.is_ascii_lowercase() && !matches!(b, b'i' | b's' | b'k'))
+            .then_some(FoldAscii(b));
     }
     if !flags.is_empty() {
         return None;
@@ -78,8 +77,7 @@ fn regex(pattern: &str, flags: &str) -> Option<Transform> {
     })
 }
 
-pub(super) fn lower(pattern: &mut G, base: bool) -> Option<Transform> {
-    use Transform::*;
+fn name_call(pattern: &mut G) -> Option<(&mut E, Variable)> {
     let G::Project { inner, variables } = pattern else {
         return None;
     };
@@ -108,15 +106,38 @@ pub(super) fn lower(pattern: &mut G, base: bool) -> Option<Transform> {
     if predicate.as_str() != table::NAME || subject == object {
         return None;
     }
-    let E::FunctionCall(f, args) = expression else {
+    let E::FunctionCall(_, args) = expression else {
         return None;
     };
-    let [E::Variable(v), rest @ ..] = args.as_slice() else {
+    let [E::Variable(v), ..] = args.as_slice() else {
         return None;
     };
     if v != object {
         return None;
     }
+    Some((expression, object.clone()))
+}
+
+pub(super) fn resolve(
+    pattern: &mut G,
+    base: &str,
+) -> Option<sparq_merkle_suite::columns::reference::Resolver> {
+    let (expr, source) = name_call(pattern)?;
+    if !matches!(expr,E::FunctionCall(Function::Iri,args) if args.len()==1) {
+        return None;
+    }
+    let resolver = sparq_merkle_suite::columns::reference::Resolver::new(base)?;
+    *expr = E::Variable(source);
+    Some(resolver)
+}
+
+pub(super) fn lower(pattern: &mut G, base: bool) -> Option<Transform> {
+    use Transform::*;
+    let (expression, object) = name_call(pattern)?;
+    let E::FunctionCall(f, args) = expression else {
+        return None;
+    };
+    let rest = &args[1..];
     let op = match (f, rest) {
         (Function::UCase, []) => Unary(View::Upper),
         (Function::LCase, []) => Unary(View::Lower),
@@ -144,18 +165,104 @@ pub(super) fn lower(pattern: &mut G, base: bool) -> Option<Transform> {
             let ([a], [b]) = (plain(pattern)?.as_bytes(), plain(replacement)?.as_bytes()) else {
                 return None;
             };
-            if !a.is_ascii_alphanumeric() || *b == b'$' {
+            if !a.is_ascii_alphanumeric() || matches!(*b, b'$' | b'\\') {
                 return None;
             }
             Replace(*a, *b)
         }
         _ => return None,
     };
-    *expression = E::Variable(object.clone());
+    *expression = E::Variable(object);
     Some(op)
 }
 
+// Public SELECT folding must not bypass restrictions on pattern flags
+// or admit a malformed replacement through a different evaluation path.
+pub(super) fn literal_test(f: &Function, args: &[E]) -> bool {
+    let (pattern, flags) = match (f, args) {
+        (Function::Regex, [_, pattern, flags @ ..]) => (pattern, flags),
+        (Function::Replace, [_, pattern, replacement, flags @ ..])
+            if plain(replacement).is_some_and(|s| !s.contains(['$', '\\'])) =>
+        {
+            (pattern, flags)
+        }
+        _ => return false,
+    };
+    let Some(pattern) = plain(pattern) else {
+        return false;
+    };
+    let flags = match flags {
+        [] => "",
+        [flag] => match plain(flag) {
+            Some(value) => value,
+            None => return false,
+        },
+        _ => return false,
+    };
+    if matches!(f, Function::Regex) && regex(pattern, flags).is_some() {
+        return true;
+    }
+    // A closed expression can also repeat a nonempty literal group.
+    // Requiring a nonempty match excludes a zero-length REPLACE.
+    let body = pattern.strip_suffix('+').unwrap_or(pattern);
+    let body = body
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(body);
+    !body.is_empty()
+        && body.bytes().all(|c| c.is_ascii_alphanumeric())
+        && (flags.is_empty()
+            || flags == "i" && !body.to_ascii_lowercase().contains(['i', 'k', 's']))
+}
+
 impl Transform {
+    // Pattern values are statement parameters. Only structural choices
+    // (including the special language wildcard) may control synthesis.
+    pub(super) fn shape(&self) -> (std::mem::Discriminant<Self>, View, usize, bool) {
+        use Transform::*;
+        let len = match self {
+            Starts(s) | Ends(s) | Contains(s) | Before(s) | After(s) | Language(s) => s.len(),
+            _ => 0,
+        };
+        (
+            std::mem::discriminant(self),
+            self.view(),
+            len,
+            matches!(self,Language(s) if s=="*"),
+        )
+    }
+
+    pub(super) fn parameters(&self) -> Vec<Fr> {
+        use Transform::*;
+        let pack = |s: &str| {
+            s.as_bytes()
+                .chunks(text::CHUNK)
+                .map(Fr::from_be_bytes_mod_order)
+                .collect::<Vec<_>>()
+        };
+        match self {
+            Unary(_) => vec![],
+            Starts(s) | Contains(s) | Before(s) | After(s) => pack(s),
+            Ends(s) if s.is_empty() => vec![],
+            Ends(s) => {
+                let skip = MAX - s.len();
+                text::pack(s, true)
+                    .expect("bounded suffix")
+                    .into_iter()
+                    .skip(skip / text::CHUNK)
+                    .collect()
+            }
+            Language(s) if s == "*" => vec![],
+            Language(s) => pack(s)
+                .into_iter()
+                .chain(pack(&s.to_ascii_uppercase()))
+                .collect(),
+            FoldAscii(b) => vec![Fr::from(*b), Fr::from(b.to_ascii_uppercase())],
+            Prefix(n) => vec![Fr::from((*n + 1) as u64)],
+            Replace(a, b) => vec![Fr::from(*a), Fr::from(*b)],
+        }
+    }
+
     pub(super) fn view(&self) -> View {
         match self {
             Self::Unary(view) => *view,

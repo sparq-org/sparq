@@ -391,6 +391,7 @@ pub fn encode(t: &Term) -> Result<[Fr; 3], Error> {
 pub struct Table {
     pub roots: [Fr; PAGES.len()],
     pub text: super::text::Columns,
+    pub references: super::reference::Columns,
     pub directories: [super::directory::Directory; 2],
     pub subject_keys: [Vec<[Fr; IRI_WORDS]>; PAGES.len()],
     pub quantity_keys: [Vec<[Fr; QUANTITY_WORDS]>; PAGES.len()],
@@ -398,6 +399,21 @@ pub struct Table {
     pub dictionary: Vec<Term>,
 }
 impl Table {
+    /// For queries which need the signed message but open no table rows.
+    /// Keep the signature preimage complete without copying private data.
+    pub fn roots_only(&self) -> Self {
+        let mut out = Self {
+            roots: self.roots,
+            ..Default::default()
+        };
+        for (target, source) in out.directories.iter_mut().zip(&self.directories) {
+            target.root = source.root;
+        }
+        out.text.roots = self.text.roots;
+        out.references.roots = self.references.roots;
+        out
+    }
+
     pub fn signed_roots(&self, schema: u64) -> impl Iterator<Item = Fr> + '_ {
         self.roots
             .into_iter()
@@ -411,6 +427,13 @@ impl Table {
                     })
                     .map(|d| d.root),
             )
+            .chain(self.references.roots.iter().copied().take(
+                if schema == super::REFERENCE_SCHEMA {
+                    self.references.roots.len()
+                } else {
+                    0
+                },
+            ))
             .chain(
                 self.text
                     .roots
@@ -480,11 +503,15 @@ impl Table {
             if wide && predicate == NAME && t != Fr::from(STRING) && t != Fr::from(LONG) {
                 return Err(INVALID);
             }
-            if schema == super::TEXT_SCHEMA && predicate == NAME {
+            if matches!(schema, super::TEXT_SCHEMA | super::REFERENCE_SCHEMA) && predicate == NAME {
                 let Term::Literal(l) = &q.object else {
                     return Err(INVALID);
                 };
-                table.text.push(l.value());
+                if schema == super::REFERENCE_SCHEMA {
+                    table.references.push(l.value());
+                } else {
+                    table.text.push(l.value());
+                }
             }
             if !wide && text_limit(predicate).is_some() {
                 if predicate == NAME {
@@ -526,6 +553,8 @@ impl Table {
         }
         if schema == super::TEXT_SCHEMA {
             table.text.finish();
+        } else if schema == super::REFERENCE_SCHEMA {
+            table.references.finish();
         }
         if schema == super::INDEXED_SCHEMA {
             let skip = PAGES[1..]

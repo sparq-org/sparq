@@ -1,5 +1,6 @@
 //! Quantity windows use a public dictionary order within each rank.
 mod aggregates;
+mod products;
 mod promotion;
 use super::*;
 

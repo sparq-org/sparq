@@ -314,11 +314,13 @@ the matrix size. Linkable proof bytes include all digest and signature pairs.
 
 ### General exact queries
 
-For experimental, externally unaudited `algebra-bn254-v9`, regenerate setup,
+For experimental, externally unaudited `algebra-bn254-v10`, regenerate setup,
 refresh verifier pins and recreate requests, including unsliced and DISTINCT
 orders. Both endpoints must agree on the profile before selection. The
 [existing schemas](../merkle-credentials/SKILL.md#signed-tables) retain their encodings.
-Use fresh issuance for `columns::TEXT_SCHEMA` and its [name views](references/exact-order.md#signed-name-views).
+Use fresh issuance for [name views](references/exact-order.md#signed-name-views) with `columns::TEXT_SCHEMA`
+or relative IRIs with `columns::REFERENCE_SCHEMA`. Read `Width::encoding` before
+using numeric bounds for [terminal products](references/exact-order.md#terminal-products) or signed views.
 `Setup::generate()` still selects the age and issuer template.
 Use `Setup::generate_for(&request)?` for general queries and set the maximum
 credential count, check flags and `max_results` before setup. The public

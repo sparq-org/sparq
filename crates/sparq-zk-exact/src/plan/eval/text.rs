@@ -13,7 +13,7 @@ pub(super) fn open(
     live: &Bit,
     roots: &[Wire],
     rows: &[Triple],
-) -> Result<Vec<Wire>> {
+) -> Result<Vec<Vec<Wire>>> {
     let view = op.view();
     let index = view as usize;
     let count = rows
@@ -32,12 +32,7 @@ pub(super) fn open(
             w.conditional_enforce_equal(&constant(0), &!&row.live)?;
             words.push(w);
         }
-        let input = &words[start..];
-        images.push(if matches!(op, Transform::Unary(_)) {
-            input[0].clone()
-        } else {
-            apply(op, input)?
-        });
+        images.push(words[start..].to_vec());
     }
     if !cs.is_none() {
         sponge(&words).conditional_enforce_equal(&roots[PAGES.len() + index], live)?;
@@ -51,25 +46,83 @@ fn packed(bytes: &[Wire]) -> Wire {
 
 // Each compared piece fits injectively below the field modulus. Use the
 // complete pattern, even when it spans several field words.
-fn matches_at(bytes: &[Wire], pat: &[u8]) -> Result<Bit> {
+fn matches_at(bytes: &[Wire], pat: &[Wire]) -> Result<Bit> {
     let mut hit = Bit::TRUE;
-    for (input, pattern) in bytes.chunks(CHUNK).zip(pat.chunks(CHUNK)) {
-        hit &= packed(input).is_eq(&Wire::Constant(Fr::from_be_bytes_mod_order(pattern)))?;
+    for (input, pattern) in bytes.chunks(CHUNK).zip(pat) {
+        hit &= packed(input).is_eq(pattern)?;
     }
     Ok(hit)
 }
 
-fn either_case(byte: &Wire, lower: u8) -> Result<Bit> {
-    let equal = byte.is_eq(&constant(lower.into()))?;
-    Ok(if lower.is_ascii_lowercase() {
-        equal | byte.is_eq(&constant(lower.to_ascii_uppercase().into()))?
-    } else {
-        equal
-    })
+fn unpack(input: &[Wire], length: usize) -> Result<Vec<Wire>> {
+    let mut out = Vec::with_capacity(length);
+    for w in input {
+        let n = CHUNK.min(length - out.len());
+        for b in w.bounded_bits(n * 8)?.chunks_exact(8).rev() {
+            out.push(Bit::le_bits_to_fp(b)?);
+        }
+    }
+    Ok(out)
 }
 
-fn apply(op: &Transform, input: &[Wire]) -> Result<Wire> {
+// Full chunks are already injective. For the single boundary chunk
+// constrain its entire decomposition before discarding the unused bytes.
+fn anchored(input: &[Wire], params: &[Wire], len: usize, tail: bool) -> Result<Bit> {
+    if len == 0 {
+        return Ok(Bit::TRUE);
+    }
+    let start = if tail { MAX - len } else { 0 };
+    let end = start + len;
+    let mut hit = Bit::TRUE;
+    for (n, pattern) in params.iter().enumerate() {
+        let i = start / CHUNK + n;
+        let first = i * CHUNK;
+        let stop = (first + CHUNK).min(MAX);
+        let mut source = input[i].clone();
+        let mut expected = pattern.clone();
+        if first < start {
+            let bits = source.bounded_bits((stop - first) * 8)?;
+            let width = (stop - start) * 8;
+            source = Bit::le_bits_to_fp(&bits[..width])?;
+            // Suffix parameter words are left-padded with FF.
+            let pad = Fr::from_be_bytes_mod_order(&vec![255; stop - first])
+                - Fr::from_be_bytes_mod_order(&vec![255; stop - start]);
+            expected -= pad;
+        } else if stop > end {
+            let bits = source.bounded_bits((stop - first) * 8)?;
+            source = Bit::le_bits_to_fp(&bits[(stop - end) * 8..])?;
+        }
+        hit &= source.is_eq(&expected)?;
+    }
+    Ok(hit)
+}
+
+pub(super) fn images(op: &Transform, inputs: &[Vec<Wire>], words: &[Wire]) -> Result<Vec<Wire>> {
+    let mut bytes = Vec::new();
+    let params = if let Transform::Language(s) = op {
+        if s != "*" {
+            for part in [&words[..words.len() / 2], &words[words.len() / 2..]] {
+                bytes.extend(unpack(part, s.len())?);
+            }
+        }
+        bytes.as_slice()
+    } else {
+        words
+    };
+    inputs
+        .iter()
+        .map(|input| apply(op, input, params))
+        .collect()
+}
+
+fn apply(op: &Transform, input: &[Wire], params: &[Wire]) -> Result<Wire> {
     use Transform::*;
+    match op {
+        Unary(_) => return Ok(input[0].clone()),
+        Starts(s) => return Ok(anchored(input, params, s.len(), false)?.into()),
+        Ends(s) => return Ok(anchored(input, params, s.len(), true)?.into()),
+        _ => (),
+    }
     let mut bytes = Vec::with_capacity(MAX);
     let mut leaders = Vec::new();
     for word in input {
@@ -86,26 +139,24 @@ fn apply(op: &Transform, input: &[Wire]) -> Result<Wire> {
     }
     let pad = constant(255);
     match op {
-        Unary(_) => unreachable!(),
-        Starts(s) => return Ok(matches_at(&bytes[..s.len()], s.as_bytes())?.into()),
-        Ends(s) => return Ok(matches_at(&bytes[MAX - s.len()..], s.as_bytes())?.into()),
+        Unary(_) | Starts(_) | Ends(_) => unreachable!(),
         Language(s) => {
             if s == "*" {
                 return Ok(bytes[0].is_neq(&pad)?.into());
             }
             let mut hit = Bit::TRUE;
-            for (b, c) in bytes.iter().zip(s.bytes()) {
-                hit &= either_case(b, c)?;
+            for (i, b) in bytes.iter().take(s.len()).enumerate() {
+                hit &= b.is_eq(&params[i])? | b.is_eq(&params[i + s.len()])?;
             }
             if let Some(end) = bytes.get(s.len()) {
                 hit &= end.is_eq(&pad)? | end.is_eq(&constant(b'-'.into()))?;
             }
             return Ok(hit.into());
         }
-        FoldAscii(lower) => {
+        FoldAscii(_) => {
             let mut hit = Bit::FALSE;
             for b in &bytes {
-                hit |= either_case(b, *lower)?;
+                hit |= b.is_eq(&params[0])? | b.is_eq(&params[1])?;
             }
             return Ok(hit.into());
         }
@@ -114,7 +165,7 @@ fn apply(op: &Transform, input: &[Wire]) -> Result<Wire> {
             let mut matches = Vec::new();
             // Empty patterns hit before the first scalar.
             for i in 0..=MAX - s.len() {
-                seen |= matches_at(&bytes[i..i + s.len()], s.as_bytes())?;
+                seen |= matches_at(&bytes[i..i + s.len()], params)?;
                 matches.push(seen.clone());
             }
             if matches!(op, Contains(_)) {
@@ -132,20 +183,18 @@ fn apply(op: &Transform, input: &[Wire]) -> Result<Wire> {
                 *byte = keep.select(byte, &pad)?;
             }
         }
-        Prefix(n) => {
+        Prefix(_) => {
             let mut position = constant(0);
             let mut finished = Bit::FALSE;
             for (byte, lead) in bytes.iter_mut().zip(leaders) {
                 position += Wire::from(lead);
-                finished |= position.is_eq(&constant(*n as u64 + 1))?;
+                finished |= position.is_eq(&params[0])?;
                 *byte = finished.select(&pad, byte)?;
             }
         }
-        Replace(from, to) => {
+        Replace(..) => {
             for byte in &mut bytes {
-                *byte = byte
-                    .is_eq(&constant((*from).into()))?
-                    .select(&constant((*to).into()), byte)?;
+                *byte = byte.is_eq(&params[0])?.select(&params[1], byte)?;
             }
         }
     }

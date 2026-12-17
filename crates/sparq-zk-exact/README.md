@@ -21,7 +21,7 @@ ASK { ?driver schema:birthDate ?dob . FILTER(?dob <= "2009-05-23"^^xsd:date) }
 ```
 
 Use timezone-free, positive four-digit years. Missing dates give false. Regenerate setup and update verifier pins
-for `algebra-bn254-v9`. Existing credential schemas retain their signed encodings.
+for `algebra-bn254-v10`. Existing credential schemas retain their signed encodings.
 Preview the compact shape with `Plan::bounded(query, slots, max_results)`. `Plan::explain(query, slots, max_results, schema)`
 reports operator bounds. Admission charges for key bits and field equalities, including repeated groups and DISTINCT width.
 `Request::explain()` includes carrier bytes, a separate 128 MiB serialized setup cap and the first failure.
@@ -41,7 +41,10 @@ extends the presentation draft. The Boolean `answer` reports nonemptiness.
 Reissue compact `LICENCE3` credentials with `columns::issue_with_times` using a dedicated Baby Jubjub key and fresh salt.
 For `LICWIDE3` use `columns::issue_for(columns::WIDE_SCHEMA, input, method, &key, salt, times)`. Call `Imported::import` once.
 Use `TEXT_SCHEMA` for [signed name views](../../skills/zk-answers/references/exact-order.md#signed-name-views), including
-Unicode case conversion and casts. Reissue to add these private issuer assertions.
+Unicode case conversion and casts. Use `REFERENCE_SCHEMA` for IRI resolution with a public BASE.
+Reissue to add these private issuer assertions. `Table::roots_only()` retains every signed root for ASK shortcuts.
+`Width::encoding` identifies fixed-point terms, signed identities or final products. See the
+[expression widths and product limits](../../skills/zk-answers/references/exact-order.md#terminal-products).
 Use `NUMERIC_SCHEMA` for bounded payment joins or `INDEXED_SCHEMA` for fixed subject and predicate lookup.
 For a window projecting a single scanned quantity, `NUMERIC4` authenticates the projected literal's
 [compact index order](../../skills/zk-answers/SKILL.md#query-profile). An explicit ORDER BY ranks rows first.

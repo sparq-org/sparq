@@ -87,7 +87,7 @@ fn promotion_has_public_composition_limits() {
         "(?v + 1) = 9223372036854775807",
         "SUM(?v + 1)",
         "AVG(?v + 1)",
-        "?v * ?v",
+        "(?v * ?v) + 1",
     ] {
         let r = request_for(&format!("({expr} AS ?out)"));
         let report = r.explain();
@@ -252,7 +252,33 @@ fn arithmetic_cost_includes_negation_and_repetition() {
     }
     let r = preview("SELECT (COUNT(-?v) AS ?n) WHERE { ?a :category ?v }");
     assert_eq!(r.first_failure, None);
-    assert_eq!(r.comparison_bits, 16 * 4 * 67);
+    assert_eq!(r.comparison_bits, 16 * (4 * 67 + 126));
+    for expression in [
+        "FLOOR(?v)",
+        "CEIL(?v)",
+        "ROUND(?v)",
+        "?v * 1",
+        "?v / 2",
+        "ABS(ROUND(?v))",
+    ] {
+        let large = preview(&format!(
+            "SELECT (COUNT({expression}) AS ?n) {{ ?a :category ?v . ?b :category ?w . ?c :p ?z }}"
+        ));
+        assert!(
+            large.comparison_bits >= 2048 * 501,
+            "{expression} {large:?}"
+        );
+        assert!(large
+            .first_failure
+            .unwrap()
+            .starts_with("comparison key bytes"));
+        assert_eq!(large.setup_bytes, 0);
+        let small = preview(&format!(
+            "SELECT (COUNT({expression}) AS ?n) {{ ?a :category ?v }}"
+        ));
+        assert_eq!(small.first_failure, None, "{expression}");
+        assert!(small.comparison_bits >= 16 * 501);
+    }
     // Source parameters alone may turn promotion on. Their templates
     // must differ even if the syntax has the same operators.
     let a = req("SELECT (?v + 1 AS ?n) { ?a :category ?v }", 1);

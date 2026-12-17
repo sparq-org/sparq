@@ -206,10 +206,7 @@ impl Relation {
                 }
                 answer = o.subject_date <= plan.cutoff;
                 slot.date_digest = c.date_digest;
-                slot.table.roots = o.table.roots;
-                for (dst, src) in slot.table.directories.iter_mut().zip(&o.table.directories) {
-                    dst.root = src.root;
-                }
+                slot.table = o.table.roots_only();
             } else if plan.program.is_some() {
                 slot.table = o.table.clone();
                 slot.date_digest = c.date_digest;
@@ -220,10 +217,7 @@ impl Relation {
                     .iter()
                     .fold(false, |acc, &d| acc | ((d != 0) & (d <= plan.cutoff)));
                 answer |= plan.accepts(&o.issuer) & (plan.issuer_only() | hit);
-                slot.table.roots = o.table.roots;
-                for (dst, src) in slot.table.directories.iter_mut().zip(&o.table.directories) {
-                    dst.root = src.root;
-                }
+                slot.table = o.table.roots_only();
                 slot.dates = o.dates;
             }
             slot.schema = o.schema;

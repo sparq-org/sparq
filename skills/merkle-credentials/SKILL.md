@@ -416,7 +416,7 @@ The issuer must enforce UTF-8 byte limits in every triple position and the
 timestamp profile before signing. For the wide schemas run the shared
 boundary fixtures with `cargo test -p sparq-zk-exact wide_issuers_and_importers`.
 
-Three further issuer schemas retain the wide table and lexical capacities.
+Four further issuer schemas retain the wide table and lexical capacities.
 Pass the chosen schema word to `issue_for` and require that exact word
 in the request. Use direct hidden keys. A credential issued for one
 profile cannot be opened as another.
@@ -428,10 +428,30 @@ profile cannot be opened as another.
   `text::identity`. A failed cast or an invalid absolute IRI yields zero.
   The other two views use `text::pack` with right and left padding to
   `WIDE_TEXT_BYTES`. The issuer attests the correspondence of every
-  entry to the original page in canonical triple order. Both issuer
-  and importer must use the same Unicode mappings and cast semantics.
+  entry to the original page in canonical triple order. Issuance and
+  import require Unicode 17.0.0. Use Rust 1.97.1 with oxrdf 0.3.3 and
+  sparq-core 0.1.8. Indices 0 through 11 denote upper, lower, scalar
+  length, integer, boolean, decimal, double, float, dateTime, absolute
+  IRI, right-padded bytes and left-padded bytes in that order.
+  Casts trim XML whitespace. Integer uses i64, Boolean accepts true,
+  false, 1 and 0. Decimal requires an i128 mantissa before trimming
+  zeros and keeps a decimal point and at least one fractional digit.
+  Float and double retain i64 spellings. Otherwise they use XSD parsing,
+  direct rounding to the target precision, uppercase exponent formatting,
+  `INF`, `-INF` or `NaN`. DateTime validates with `ExactTimeline` and
+  keeps its trimmed spelling. Absolute IRI uses the untrimmed input.
+  Run `cargo test -p sparq-merkle-suite pinned_name_view` for fixed vectors.
   Keep the data, counts, roots and any intermediate results private.
   See [query limits](../zk-answers/references/exact-order.md#signed-name-views).
+- `REFERENCE_SCHEMA` (`IRIPATH1`) signs three additional roots for
+  `Table::references` over the wide name page. Issue separately for
+  [BASE resolution](../zk-answers/references/exact-order.md#relative-iris).
+  The issuer uses oxiri 0.2.11 to derive a selector and normalized
+  suffix digest per row for opaque, rooted and authority bases.
+  `columns::reference::Resolver::new` validates the verifier's base.
+  Use `Resolver::resolve` for the native result and `candidates` for
+  the public result words. Import recomputes all three views.
+  `Table::roots_only` copies all schema roots without private rows.
 - `NUMERIC_SCHEMA` (`NUMERIC4`) admits two rows each on the account,
   amount, p and q payment pages. Each needs an IRI subject. Accounts
   have IRI objects. The other three have integer or decimal objects.

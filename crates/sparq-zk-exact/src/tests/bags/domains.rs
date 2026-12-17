@@ -1402,6 +1402,7 @@ fn wide_issuers_and_importers_enforce_lexical_and_time_bounds() {
         columns::NUMERIC_SCHEMA,
         columns::INDEXED_SCHEMA,
         columns::TEXT_SCHEMA,
+        columns::REFERENCE_SCHEMA,
     ] {
         let check = |triple: String, expected: bool| {
             let document = format!("{}{triple} .\n", source.document);

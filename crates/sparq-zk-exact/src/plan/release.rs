@@ -242,6 +242,15 @@ pub(crate) struct Release {
     pub samples: Vec<usize>,
 }
 impl Program {
+    fn run_width(&self) -> usize {
+        if let Some(resolver) = &self.resolver {
+            1 + resolver.width()
+        } else if self.product.is_some() {
+            4 // cardinality, result family, inclusive lower and upper bounds
+        } else {
+            1 + self.output.len()
+        }
+    }
     fn tie(&self) -> Tie {
         let source = match &self.root.op {
             super::Op::Slice(_, _, _, inner) => inner.as_ref(),
@@ -273,6 +282,9 @@ impl Program {
             .iter()
             .flat_map(|t| promotion::encode(t).expect("compiled"))
             .collect::<Vec<_>>();
+        if let Some(op) = &self.text {
+            words.extend(op.parameters());
+        }
         let triples = graph.as_ref().map(Construct::rows);
         if let Some(s) = select.as_ref().or(triples.as_ref()) {
             let names = self.names.as_ref().unwrap_or(&s.variables);
@@ -292,7 +304,7 @@ impl Program {
                 return Err(Error::Encoding);
             }
             words.push(Fr::from(s.rows.len() as u64));
-            let end = words.len() + self.limit * (1 + names.len());
+            let end = words.len() + self.limit * self.run_width();
             let mut prior = None;
             let mut blanks = vec![];
             for run in s.rows.chunk_by(|a, b| !self.ordered && a == b) {
@@ -309,6 +321,14 @@ impl Program {
                     words.push(Fr::from(run.len() as u64));
                 }
                 for cell in &run[0] {
+                    if let Some(resolver) = &self.resolver {
+                        words.extend(resolver.candidates(cell.as_ref()).ok_or(Error::Encoding)?);
+                        continue;
+                    }
+                    if let Some(product) = self.product {
+                        words.extend(product.target(cell.as_ref())?);
+                        continue;
+                    }
                     if let Some(text) = &self.text {
                         words.push(text.identity(cell.as_ref())?);
                         continue;
@@ -425,6 +445,10 @@ impl Program {
         };
         let mut ranks = vec![];
         let mut live = vec![];
+        let operands = self
+            .product
+            .map(|op| db.products(op, &rows, self.output[0]))
+            .transpose()?;
         for (i, row) in rows.into_iter().enumerate() {
             if !row.live.value()? {
                 continue;
@@ -470,6 +494,37 @@ impl Program {
                 } else {
                     Some(computed(k, c.value.value()?)?)
                 });
+            }
+            if let Some(resolver) = &self.resolver {
+                let [Some(Term::Literal(source))] = binding.as_slice() else {
+                    return Err(Error::Encoding);
+                };
+                binding[0] = resolver.resolve(source.value());
+                let target = resolver
+                    .candidates(binding[0].as_ref())
+                    .ok_or(Error::Encoding)?
+                    .into_iter()
+                    .map(Wire::Constant)
+                    .collect::<Vec<_>>();
+                if !db
+                    .references
+                    .get(i)
+                    .ok_or(Error::Encoding)?
+                    .matches(&target)?
+                    .value()?
+                {
+                    return Err(Error::Encoding);
+                }
+            }
+            if let (Some(product), Some(operands)) = (self.product, &operands) {
+                let [cell] = binding.as_mut_slice() else {
+                    return Err(Error::Encoding);
+                };
+                *cell = Some(product.apply(cell.as_ref().ok_or(Error::Encoding)?)?);
+                let target = product.target(cell.as_ref())?.map(Wire::Constant);
+                if !operands[i].matches(&target)?.value()? {
+                    return Err(Error::Encoding);
+                }
             }
             if let Some(projection) = &self.projection {
                 let [cell] = binding.as_mut_slice() else {
@@ -519,7 +574,9 @@ impl Program {
     ) -> Synth<Bit> {
         db.samples.get_mut().extend(r.samples.iter().rev().copied());
         let rows = db.run(cs, self, words)?;
-        if self.text.is_some() && db.images.len() != rows.len() {
+        if (self.text.is_some() && db.images.len() != rows.len())
+            || (self.resolver.is_some() && db.references.len() != rows.len())
+        {
             return Err(ark_relations::gr1cs::SynthesisError::Unsatisfiable);
         }
         if self.names.is_some() || self.construct() {
@@ -534,7 +591,8 @@ impl Program {
                 }
                 labels.push(wire);
             }
-            let public = r.words[3 * self.params.len()..]
+            let patterns = self.text.as_ref().map_or(0, |op| op.parameters().len());
+            let public = r.words[3 * self.params.len() + patterns..]
                 .iter()
                 .map(|&x| alloc(cs, x))
                 .collect::<Synth<Vec<_>>>()?;
@@ -556,7 +614,27 @@ impl Program {
                 pos.conditional_enforce_equal(&constant(0), &!active)?;
             }
             let mut previous = constant(0);
-            for (i, run) in public[1..].chunks_exact(self.output.len() + 1).enumerate() {
+            let operands = self
+                .product
+                .map(|op| db.products(op, &rows, self.output[0]))
+                .transpose()?;
+            for (i, run) in public[1..].chunks_exact(self.run_width()).enumerate() {
+                if self.resolver.is_some() {
+                    let mut count = constant(0);
+                    for (row, reference) in rows.iter().zip(&db.references) {
+                        count += Wire::from(&row.live & reference.matches(&run[1..])?);
+                    }
+                    count.enforce_equal(&run[0])?;
+                    continue;
+                }
+                if let Some(operands) = &operands {
+                    let mut count = constant(0);
+                    for (row, operand) in rows.iter().zip(operands) {
+                        count += Wire::from(&row.live & operand.matches(&run[1..])?);
+                    }
+                    count.enforce_equal(&run[0])?;
+                    continue;
+                }
                 let mut target = vec![];
                 for id in &run[1..] {
                     let mut expected = id.clone();

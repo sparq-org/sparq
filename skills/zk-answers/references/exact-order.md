@@ -1,6 +1,6 @@
 # Exact ordering and projection rules
 
-These rules apply to the experimental, externally unaudited `algebra-bn254-v9` request profile.
+These rules apply to the experimental, externally unaudited `algebra-bn254-v10` request profile.
 They affect unsliced orders and DISTINCT as well as pages. Regenerate setup and refresh pins
 when migrating, including for in-circuit dateTime comparisons, graph paths, direct compact
 birth-date sorts, repeated path endpoints and aggregates. Existing signed schemas still work.
@@ -111,13 +111,57 @@ The circuit also uses fixed-width private UTF-8 columns for STRSTARTS, STRENDS,
 STRBEFORE, STRAFTER, CONTAINS and LANGMATCHES with a fixed plain second operand.
 SUBSTR accepts a start of one and a fixed nonnegative integer length in code points.
 REGEX accepts a literal pattern without metacharacters, optionally anchored at
-one end, or a quoted pattern with flag `q`. Flag `i` accepts a single ASCII
-letter other than K or S, optionally followed by `+`. REPLACE substitutes one
-ASCII alphanumeric with a single ASCII byte other than the dollar sign.
+one end. Flag `i` accepts a single ASCII letter except I, K and S in either
+case, optionally followed by `+`. These letters have non-ASCII case variants.
+The exact profile declines the engine extension `q`. REPLACE substitutes one
+ASCII alphanumeric with one ASCII byte excluding the dollar sign and backslash.
+Unsupported patterns and replacements fail admission. Closed public expressions
+can also use a nonempty ASCII alphanumeric group with optional `+` and the same
+restrictions on folded letters.
 
 Each input string and pattern fits 128 UTF-8 bytes. The output of case conversion
 can be longer. Use `Request::explain()` to check the public bounds. An outer
 ORDER BY on the entire released column is allowed. These views cannot feed
-hidden filters, joins, grouping, DISTINCT or a cut. Varying the view or a
-fixed pattern can require a different setup. The proof carries only the
-requested answer and the usual presentation fields.
+hidden filters, joins, grouping, DISTINCT or a cut. The verifier reconstructs
+packed pattern words from the request. Equal byte lengths with the same
+operation, alignment and wildcard mode can reuse setup. The request still
+binds the precise pattern. The proof carries only the requested answer and
+the usual presentation fields.
+
+### Relative IRIs
+
+Issue `IRIPATH1` separately for a terminal IRI or URI expression on the same
+name scan. Provide a public absolute BASE of up to 256 UTF-8 bytes. Bases
+with authority may include arbitrary path segments. Other bases admit at
+most one leading slash and no further slash in the path.
+
+```sparql
+BASE <https://h/a/b>
+SELECT (IRI(?name) AS ?v) WHERE { ?s <https://schema.org/name> ?name }
+```
+
+The issuer signs normalized suffixes and prefix selectors. The verifier
+derives prefix candidates from BASE and matches the reconstructed suffix
+digests. An invalid reference keeps its row with an unbound result. The
+public answer can contain IRIs assembled from both the base and the input.
+
+### Terminal products
+
+With `NUMERIC4` select a private quantity squared or multiplied in either
+order by a finite xsd:double literal. Use one default graph quantity scan
+with distinct subject and object variables. Project only the product.
+
+```sparql
+SELECT (?x * 1.5e1 AS ?v) WHERE { ?s <urn:payments:p> ?x }
+```
+
+The verifier reconstructs the inclusive interval of inputs that round to
+each double result. An exact square uses the magnitude of its square root.
+The relation checks datatype, range and multiplicity. The original decimal
+scale affects overflow. This route cannot serve as a general intermediate
+floating-point expression.
+
+Read the `WidthEncoding` of each reported expression. For `Term` the
+`magnitude_scaled` field bounds fixed-point values. For `SignedIdentity`
+use lexical and IRI byte bounds. For `Product` use lexical and fractional
+widths. Both latter encodings leave the magnitude field unused at zero.

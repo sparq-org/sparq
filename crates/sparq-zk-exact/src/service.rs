@@ -245,7 +245,7 @@ pub(crate) fn envelope_bytes(r: &Request) -> usize {
     )
     .len()
 }
-fn presentation(r: &Request, e: &Evidence) -> Vec<u8> {
+pub(super) fn presentation(r: &Request, e: &Evidence) -> Vec<u8> {
     let mut doc = json!({"@context":["https://www.w3.org/ns/credentials/v2",CTX],
         "type":["VerifiablePresentation","QueryAnswerPresentation"],
         "requestDigest":mb(&r.digest),"inputCommitment":mb(&e.commitment),"signatureMode":r.mode(),

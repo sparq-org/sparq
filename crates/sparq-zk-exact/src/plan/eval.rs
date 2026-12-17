@@ -4,6 +4,8 @@ mod directory;
 mod expressions;
 pub(super) mod order;
 mod paths;
+pub(super) mod product;
+mod reference;
 mod sample;
 mod schema;
 mod text;
@@ -269,6 +271,8 @@ pub(crate) struct Database {
     params: Vec<Cell>,
     lookup_keys: Vec<(usize, Wire)>,
     pub(super) images: Vec<Wire>,
+    name_words: Vec<Vec<Wire>>,
+    pub(super) references: Vec<reference::Reference>,
 }
 // Append the complete issuer projection to this page's preimage. Even
 // empty slots occupy their full number of rows and key words.
@@ -393,8 +397,18 @@ impl Database {
             if page == 0 {
                 n.enforce_equal(count)?;
             }
+            if let Some(resolver) = &plan.resolver {
+                self.references.extend(reference::open(
+                    cs,
+                    resolver,
+                    &slot.table.references,
+                    live,
+                    &roots,
+                    &rows[prior..],
+                )?);
+            }
             if let Some(op) = &plan.text {
-                self.images.extend(text::open(
+                self.name_words.extend(text::open(
                     cs,
                     op,
                     &slot.table.text,
@@ -452,6 +466,15 @@ impl Database {
             };
             words.extend([x.id.clone(), x.kind.clone(), x.value.clone()]);
             self.params.push(x);
+        }
+        if let Some(op) = &p.text {
+            let params = op
+                .parameters()
+                .into_iter()
+                .map(|v| alloc(cs, v))
+                .collect::<Result<Vec<_>>>()?;
+            self.images = text::images(op, &self.name_words, &params)?;
+            words.extend(params);
         }
         for (i, key) in &self.lookup_keys {
             key.enforce_equal(&self.params[*i].id)?;

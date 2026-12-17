@@ -1,3 +1,4 @@
+mod reference;
 mod text;
 use super::*;
 use oxrdf::{vocab::xsd, Literal};

@@ -37,6 +37,18 @@ fn differentials(doc: &Credential, exprs: &[&str]) {
         let r = request_for(expression);
         let p = evaluate(&r, &[&imported]);
         compare(&r, &graph, &p);
+        let t = local(r.shape().unwrap());
+        assert!(valid(&t, p.clone()), "{expression}");
+        let mut changed = p.statement.release.select.clone().unwrap();
+        if let Some(next) = changed.rows.iter().position(|row| *row != changed.rows[0]) {
+            changed.rows[next - 1] = changed.rows[next].clone();
+        } else if changed.rows.pop().is_none() {
+            let mut altered = p.clone();
+            altered.statement.answer = !altered.statement.answer;
+            assert!(!valid(&t, altered), "{expression}");
+            continue;
+        }
+        assert!(!valid(&t, repack(&p, changed)), "{expression}");
     }
 }
 
@@ -207,7 +219,6 @@ fn text_edges_cover_padding_expansion_xml_whitespace_and_cast_errors() {
             "STRAFTER(?name,'𝄞')",
             "REGEX(?name,'^a')",
             "REGEX(?name,'a$')",
-            "REGEX(?name,'a+','q')",
             "REGEX(?name,'a+','i')",
             "REPLACE(?name,'a','b')",
             &format!("CONTAINS(?name,'{needle}')"),
@@ -241,11 +252,17 @@ fn text_scope_and_layout_are_public() {
         request.shape().unwrap(),
         request_for("LCASE(?name)").shape().unwrap()
     );
-    assert_ne!(
+    assert_eq!(
         request_for("STRSTARTS(?name,'a')").shape().unwrap(),
         request_for("STRSTARTS(?name,'b')").shape().unwrap()
     );
     for expr in [
+        "REGEX(?name,'i','i')",
+        "REGEX(?name,'I','i')",
+        "REGEX(?name,'i+','i')",
+        "REGEX(?name,'a+','q')",
+        "REGEX(?name,'[','')",
+        r#"REPLACE(?name,'a','\\')"#,
         "REGEX(?name,'k','i')",
         "REGEX(?name,'s+','i')",
         "REGEX(?name,'a.*b')",
@@ -257,6 +274,17 @@ fn text_scope_and_layout_are_public() {
         let report = request_for(expr).explain();
         assert!(report.first_failure.is_some(), "{expr}");
         assert_eq!(report.setup_bytes, 0);
+    }
+    for expr in [
+        "REGEX('ı','i','i')",
+        "REGEX('a','[','')",
+        "REGEX('a','a+','q')",
+        "REPLACE('aa','','b')",
+        "REPLACE('aa','a','b','q')",
+        r#"REPLACE('aa','a','\\')"#,
+    ] {
+        let r = wide(&format!("SELECT ({expr} AS ?v) {{}}"), TEXT_SCHEMA);
+        assert!(r.explain().first_failure.is_some(), "{expr}");
     }
     for q in [
         "BASE <urn:base:> SELECT (IRI(?x) AS ?v) {?s <https://schema.org/name> ?x}",
@@ -306,7 +334,11 @@ fn text_proofs_hide_case_preimages_and_bind_the_schema() {
             .unwrap()
             .rows
         );
-        let current = (ev.proof.len(), sel.json());
+        let current = (
+            ev.proof.len(),
+            crate::service::presentation(&r, &ev).len(),
+            sel.json(),
+        );
         assert_eq!(layout.get_or_insert(current.clone()), &current);
         let mut forged = ev.clone();
         forged.select.as_mut().unwrap().rows[0][0] = literal("ss");
@@ -344,4 +376,124 @@ fn name_scans_merge_triples_before_mapping_values() {
     assert!(!valid(&t, repack(&p, s.clone())));
     s.rows.resize(5, vec![literal("A")]);
     assert!(!valid(&t, repack(&p, s)));
+}
+
+#[test]
+fn literal_languages_have_independent_expected_cells() {
+    let boolean = |b| Some(Term::from(Literal::from(b)));
+    for (name, expr, value) in [
+        ("ı", "REGEX(?name,'a+','i')", boolean(false)),
+        ("λAA", "REGEX(?name,'a+','i')", boolean(true)),
+        ("abc", "REGEX(?name,'^a')", boolean(true)),
+        ("ba", "REGEX(?name,'^a')", boolean(false)),
+        ("ıaa", "REPLACE(?name,'a','b')", literal("ıbb")),
+    ] {
+        let doc = names(&[name]);
+        let r = request_for(expr);
+        let p = evaluate(&r, &[&Imported::import(&doc).unwrap()]);
+        assert_eq!(
+            p.statement.release.select.as_ref().unwrap().rows,
+            [vec![value]]
+        );
+        compare(
+            &r,
+            &sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap(),
+            &p,
+        );
+        assert!(valid(&local(r.shape().unwrap()), p));
+    }
+}
+
+#[test]
+fn pattern_words_are_reusable_and_request_bound() {
+    for (a, b) in [
+        ("STRENDS(?name,'a')", "STRENDS(?name,'b')"),
+        ("STRBEFORE(?name,'a')", "STRBEFORE(?name,'b')"),
+        ("STRAFTER(?name,'a')", "STRAFTER(?name,'b')"),
+        ("CONTAINS(?name,'a')", "CONTAINS(?name,'b')"),
+        ("SUBSTR(?name,1,1)", "SUBSTR(?name,1,2)"),
+        ("LANGMATCHES(?name,'en')", "LANGMATCHES(?name,'de')"),
+        ("REGEX(?name,'a+','i')", "REGEX(?name,'b+','i')"),
+        ("REPLACE(?name,'a','b')", "REPLACE(?name,'b','c')"),
+    ] {
+        assert_eq!(
+            request_for(a).shape().unwrap(),
+            request_for(b).shape().unwrap()
+        );
+    }
+    let mut first = request_for("STRSTARTS(?name,'a')");
+    for expr in ["STRSTARTS(?name,'ab')", "STRENDS(?name,'a')"] {
+        assert_ne!(first.shape().unwrap(), request_for(expr).shape().unwrap());
+    }
+    let mut second = request_for("STRSTARTS(?name,'b')");
+    let setup = Setup::generate_for(&first).unwrap();
+    let owner = setup.verifier().unwrap();
+    first.verification_key = owner.digest();
+    second.verification_key = owner.digest();
+    let approved = HolderCache::default()
+        .prefetch(owner.digest(), &setup.encode())
+        .unwrap();
+    let wallet = [Imported::import(&names(&["abc"])).unwrap()];
+    let t = local(first.shape().unwrap());
+    for (r, other, value) in [(&first, &second, true), (&second, &first, false)] {
+        let mut p = evaluate(r, &[&wallet[0]]);
+        assert!(valid(&t, p.clone()));
+        let changed = evaluate(other, &[&wallet[0]]);
+        let index = p
+            .statement
+            .release
+            .words
+            .iter()
+            .zip(&changed.statement.release.words)
+            .position(|(a, b)| a != b)
+            .unwrap();
+        p.statement.release.words[index] = changed.statement.release.words[index];
+        assert!(!valid(&t, p));
+        let ev = approved
+            .prove(r, &r.domain, &wallet, |_| Some(0), |_, _| true)
+            .unwrap();
+        owner.verify(r, &ev).unwrap();
+        assert_eq!(
+            ev.select.as_ref().unwrap().rows,
+            [vec![Some(Literal::from(value).into())]]
+        );
+        assert!(owner.verify(other, &ev).is_err());
+    }
+}
+
+#[test]
+fn ordered_cast_reports_identity_and_proves_duplicates_and_errors() {
+    for expr in [
+        "xsd:integer(?name)",
+        "xsd:double(?name)",
+        "xsd:decimal(?name)",
+    ] {
+        let report = request_for(expr).explain();
+        let width = report.expressions.last().unwrap();
+        assert_eq!(width.encoding, crate::WidthEncoding::SignedIdentity);
+        assert!(width.lexical_bytes >= 128);
+    }
+    let doc = names(&["1.25", "1.250", "bad", "999999999999999999999999"]);
+    let mut r = request_for("xsd:decimal(?name)");
+    r.query.push_str(" ORDER BY ?v");
+    let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
+    let rows = sparq_engine::query(&graph, &r.query).unwrap().rows;
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0], [None]);
+    assert_eq!(rows[1], rows[2]);
+    assert!(rows[3][0].is_some());
+    let setup = Setup::generate_for(&r).unwrap();
+    let owner = setup.verifier().unwrap();
+    r.verification_key = owner.digest();
+    let approved = HolderCache::default()
+        .prefetch(owner.digest(), &setup.encode())
+        .unwrap();
+    let wallet = [Imported::import(&doc).unwrap()];
+    let mut ev = approved
+        .prove(&r, &r.domain, &wallet, |_| Some(0), |_, _| true)
+        .unwrap();
+    owner.verify(&r, &ev).unwrap();
+    assert_eq!(ev.select.as_ref().unwrap().rows, rows);
+    ev.select.as_mut().unwrap().rows.swap(0, 1);
+    assert!(owner.verify(&r, &ev).is_err());
 }

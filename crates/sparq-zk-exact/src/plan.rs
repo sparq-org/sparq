@@ -16,13 +16,14 @@ use std::collections::{BTreeMap, BTreeSet};
 mod bounds;
 mod eval;
 mod graph;
+mod product;
 mod projection;
 mod promotion;
 mod public;
 mod resources;
 mod text;
 pub use graph::Construct;
-pub use resources::{Intermediate, ResourceReport, Width};
+pub use resources::{Intermediate, ResourceReport, Width, WidthEncoding};
 use spargebra::algebra::{Function, OrderExpression, PropertyPathExpression as Path};
 mod release;
 pub(crate) use eval::Database;
@@ -146,6 +147,8 @@ pub(crate) struct Program {
     ordered: bool,
     public_order: Option<bool>,
     projection: Option<projection::Projection>,
+    product: Option<product::Product>,
+    resolver: Option<sparq_merkle_suite::columns::reference::Resolver>,
     text: Option<text::Transform>,
     pub limit: usize,
     label_capacity: usize,
@@ -162,7 +165,10 @@ impl PartialEq for Program {
             && self.ordered == b.ordered
             && self.public_order == b.public_order
             && self.private == b.private
-            && self.text == b.text
+            && self.text.as_ref().map(text::Transform::shape)
+                == b.text.as_ref().map(text::Transform::shape)
+            && self.product == b.product
+            && self.resolver == b.resolver
             && self.projection.as_ref().map(std::mem::discriminant)
                 == b.projection.as_ref().map(std::mem::discriminant)
             && self.output == b.output
@@ -264,10 +270,19 @@ impl Compiler<'_> {
         self.report.check("work", self.work, 100_000)?;
         self.report.check("nodes", self.nodes, 96)
     }
-    fn arithmetic(&mut self, n: usize) -> Result<()> {
-        // One physical invocation can need two operand decompositions,
-        // an exact result and a rounded result, including unary subtraction.
-        self.report.comparisons(n, 4 * 67)?;
+    fn arithmetic(&mut self, n: usize, op: char) -> Result<()> {
+        // Before the domain pass, cover either the fixed i64 check or
+        // both operand and both result decompositions of the promoted path.
+        // Division instead rounds with a 127-bit comparison. Every path
+        // bounds the result cell. Products and quotients also take two
+        // magnitudes and prove the quotient and both remainder inequalities.
+        let conversion = if op == '/' { 127 } else { 4 * 67 };
+        let division = if matches!(op, '*' | '/') {
+            2 * 126 + 3 * 125
+        } else {
+            0
+        };
+        self.report.comparisons(n, conversion + division + 126)?;
         self.charge(n * 24)
     }
     fn expr(&mut self, e: &E, c: &Context, n: usize) -> Result<Expr> {
@@ -298,7 +313,7 @@ impl Compiler<'_> {
             ),
             E::UnaryPlus(a) => Expr::Plus(Box::new(self.operand(a, false, c, n)?)),
             E::UnaryMinus(a) => {
-                self.arithmetic(n)?;
+                self.arithmetic(n, '-')?;
                 let zero = Expr::Term(self.param(oxrdf::Literal::from(0).into())?);
                 Expr::Math(
                     '-',
@@ -308,13 +323,13 @@ impl Compiler<'_> {
                 )
             }
             E::Add(a, b) | E::Subtract(a, b) | E::Multiply(a, b) | E::Divide(a, b) => {
-                self.arithmetic(n)?;
                 let op = match e {
                     E::Add(..) => '+',
                     E::Subtract(..) => '-',
                     E::Multiply(..) => '*',
                     _ => '/',
                 };
+                self.arithmetic(n, op)?;
                 Expr::Math(
                     op,
                     Box::new(self.operand(a, false, c, n)?),
@@ -401,6 +416,17 @@ impl Compiler<'_> {
                     }
                     _ => (),
                 }
+                let bits = match f {
+                    Abs => 126 + 67 + 126,
+                    Ceil | Floor | Round => {
+                        126 + 3 * 125 + 67 + 126 + usize::from(*f == Round) * 63
+                    }
+                    Custom(dt) if dt.as_str() == "http://www.w3.org/2001/XMLSchema#integer" => {
+                        126 + 3 * 125 + 67 + 126
+                    }
+                    _ => 0,
+                };
+                self.report.comparisons(n, bits)?;
                 let cost = match (f, args.len()) {
                     (Custom(dt), 1)
                         if matches!(
@@ -1462,7 +1488,7 @@ impl Program {
         } else {
             None
         };
-        let base = query.base_iri().is_some();
+        let base = query.base_iri().map(|iri| iri.as_str().to_owned());
         let folded = if wide {
             public::fold(query, &mut compiler)?
         } else {
@@ -1478,11 +1504,32 @@ impl Program {
         let text =
             if profile == sparq_merkle_suite::columns::TEXT_SCHEMA && !is_folded && names.is_some()
             {
-                text::lower(&mut pattern, base)
+                text::lower(&mut pattern, base.is_some())
             } else {
                 None
             };
-        let projection = if wide && !is_folded && names.is_some() && text.is_none() {
+        let resolver = if profile == sparq_merkle_suite::columns::REFERENCE_SCHEMA
+            && !is_folded
+            && names.is_some()
+            && public_order.is_none()
+        {
+            base.as_deref()
+                .and_then(|iri| text::resolve(&mut pattern, iri))
+        } else {
+            None
+        };
+        let product = if !is_folded && names.is_some() && public_order.is_none() {
+            product::lower(&mut pattern, profile)
+        } else {
+            None
+        };
+        let projection = if wide
+            && !is_folded
+            && names.is_some()
+            && text.is_none()
+            && product.is_none()
+            && resolver.is_none()
+        {
             projection::lower(&mut pattern, profile)
         } else {
             None
@@ -1589,7 +1636,7 @@ impl Program {
         if compiler.variable_predicate && compiler.ordered_comparison {
             return Err(NO);
         }
-        if let Some(op) = &text {
+        if text.is_some() || resolver.is_some() {
             use sparq_merkle_suite::columns::text::{PAGE, ROWS};
             if root.reads != BTreeSet::from([PAGE])
                 || root.bound != ROWS * compiler.slots
@@ -1598,6 +1645,8 @@ impl Program {
             {
                 return Err(NO);
             }
+        }
+        if let Some(op) = &text {
             // Unary columns authenticate one field per occurrence. Byte
             // views unpack the entire signed UTF-8 range, including padding.
             let width = if op.view().width() == 1 {
@@ -1608,7 +1657,29 @@ impl Program {
             compiler.charge(root.bound * width)?;
             compiler.report.comparisons(root.bound, 8 * width)?;
         }
+        if let Some(op) = &resolver {
+            compiler.charge(root.bound * (op.choices().len() + limit * op.width()))?;
+            compiler.report.comparisons(
+                root.bound,
+                3 * op.choices().len() + limit * (op.width() + 4),
+            )?;
+        }
+        if let Some(op) = product {
+            if root.reads != BTreeSet::from([op.page])
+                || root.bound != table::page_capacity(op.page, profile) * compiler.slots
+                || output.len() != 1
+                || ordered
+            {
+                return Err(NO);
+            }
+            // Two range comparisons per run, plus scale and tier classification.
+            let bits = 250 * limit + if op.square() { 1920 } else { 0 };
+            compiler.charge(root.bound * bits)?;
+            compiler.report.comparisons(root.bound, bits)?;
+        }
         let mut program = Self {
+            resolver,
+            product,
             text,
             profile,
             private: !public,
@@ -1637,7 +1708,10 @@ impl Program {
                         .report
                         .check("interacting blank labels", labels, 5)?;
                 }
-                program.label_capacity = if program.text.is_some() {
+                program.label_capacity = if program.text.is_some()
+                    || program.product.is_some()
+                    || program.resolver.is_some()
+                {
                     0
                 } else {
                     labels.max(5)

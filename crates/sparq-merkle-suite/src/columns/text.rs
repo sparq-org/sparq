@@ -7,6 +7,9 @@ use oxrdf::{vocab::xsd, Literal, NamedNode, Term};
 use sha2::{Digest, Sha256};
 use sparq_zk::poseidon2::hash;
 
+/// Case conversion tables signed under TEXTMAP1. A table change
+/// requires a separate schema, even on the issuer's build.
+pub const UNICODE_VERSION: (u8, u8, u8) = (17, 0, 0);
 pub const DOMAIN: u64 = u64::from_be_bytes(*b"TXTNAME1");
 pub const PAGE: usize = 5;
 pub const ROWS: usize = table::PAGES[PAGE].1;
@@ -18,17 +21,17 @@ pub const WORDS: usize = WIDE_TEXT_BYTES.div_ceil(CHUNK);
 #[repr(usize)]
 pub enum View {
     Upper = 0,
-    Lower,
-    Length,
-    Integer,
-    Boolean,
-    Decimal,
-    Double,
-    Float,
-    DateTime,
-    Iri,
-    Bytes,
-    Tail,
+    Lower = 1,
+    Length = 2,
+    Integer = 3,
+    Boolean = 4,
+    Decimal = 5,
+    Double = 6,
+    Float = 7,
+    DateTime = 8,
+    Iri = 9,
+    Bytes = 10,
+    Tail = 11,
 }
 use View::*;
 
@@ -268,6 +271,77 @@ mod tests {
             assert_ne!(pack("", tail), pack("\0", tail));
             assert_ne!(pack("a", tail), pack("a\0", tail));
             assert!(pack(&"x".repeat(129), tail).is_none());
+        }
+    }
+}
+
+#[cfg(test)]
+mod vectors {
+    use super::*;
+    use crate::{columns, poseidon::keypair_from_seed};
+    use serde_json::Value;
+
+    #[test]
+    fn pinned_name_view_identities_roots_and_messages() {
+        assert_eq!(char::UNICODE_VERSION, UNICODE_VERSION);
+        let vectors: Value = serde_json::from_str(include_str!("text/name_views.json")).unwrap();
+        let vc = "https://www.w3.org/2018/credentials#";
+        let ty = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+        let key = keypair_from_seed(&[1; 32]);
+        for vector in vectors.as_array().unwrap() {
+            let mut doc=format!("<urn:c> <{ty}> <{vc}VerifiableCredential> .\n<urn:c> <{ty}> <{}> .\n<urn:c> <{vc}issuer> <urn:i> .\n<urn:c> <{vc}credentialSubject> <urn:s> .\n",columns::LICENCE);
+            for (n, s) in vector["names"].as_array().unwrap().iter().enumerate().rev() {
+                doc += &format!(
+                    "<urn:n{n:02}> <https://schema.org/name> {} .\n",
+                    Literal::new_simple_literal(s.as_str().unwrap())
+                );
+            }
+            for (schema, roots, message) in [
+                (columns::TEXT_SCHEMA, "roots", "message"),
+                (
+                    columns::REFERENCE_SCHEMA,
+                    "reference_roots",
+                    "reference_message",
+                ),
+            ] {
+                let Some(expected) = vector[roots].as_array() else {
+                    assert_eq!(schema, columns::REFERENCE_SCHEMA);
+                    continue;
+                };
+                let credential =
+                    columns::issue_for(schema, &doc, "urn:key", &key, [3; 32], Default::default())
+                        .unwrap();
+                let opening = columns::open(&credential).unwrap();
+                let table = &opening.table;
+                if schema == columns::TEXT_SCHEMA {
+                    // Each triple is a view index, row index and fixed term identity.
+                    for id in vector["identities"].as_array().into_iter().flatten() {
+                        let (i, k) = (
+                            id[0].as_u64().unwrap() as usize,
+                            id[1].as_u64().unwrap() as usize,
+                        );
+                        assert_eq!(
+                            id[2],
+                            table.text.data[i][k].to_string(),
+                            "view {i}, input {}",
+                            vector["names"][k]
+                        );
+                    }
+                }
+                let actual = table
+                    .signed_roots(schema)
+                    .skip(table::PAGES.len())
+                    .map(|x| x.to_string())
+                    .collect::<Vec<_>>();
+                assert_eq!(*expected, actual);
+                assert_eq!(
+                    vector[message],
+                    opening
+                        .message("urn:key", credential.key, &credential.salt)
+                        .unwrap()
+                        .to_string()
+                );
+            }
         }
     }
 }
