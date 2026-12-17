@@ -5,7 +5,7 @@ use super::*;
 
 struct Step {
     pattern: IdPattern,
-    lookups_left: usize,
+    work_left: usize,
     inputs: [Option<usize>; 3],
     outputs: [Option<usize>; 3],
     tests: Vec<CompiledExpr>,
@@ -122,7 +122,9 @@ impl Probe {
             });
             steps.push(Step {
                 pattern: p.id_pat,
-                lookups_left: p.est,
+                // A small fixed allowance covers setup on tiny relations.
+                // Each larger input pays for at most its own range scan.
+                work_left: p.est.max(Prepared::BIND_COST.pow(2)),
                 inputs,
                 outputs,
                 tests: ready,
@@ -147,14 +149,10 @@ impl Probe {
             if !connected {
                 return Ok(None);
             }
-            // A large intermediate expansion can still win a tie when the
-            // selective pattern isn't connected yet. Let the general planner
-            // handle it if repeated binds would cost more than scanning.
-            if alias.is_none()
-                && steps.len() + 1 < prepared.len()
-                && out > CAPPED_SEED_BLOCK as f64
-                && !prepared[next].prefer_bind(card as usize)
-            {
+            // Price every join, including the final one. An identity
+            // search only samples the seed, even if the estimate is large.
+            let driver = (card as usize).min(remaining);
+            if driver > Prepared::BIND_COST && !prepared[next].prefer_bind(driver) {
                 return Ok(None);
             }
             i = next;
@@ -191,14 +189,17 @@ impl Probe {
         row: &mut Row,
         depth: usize,
     ) -> Result<(), String> {
-        // Skew can expand a small seed far beyond the join estimate. Count
-        // even empty lookups and stop once they outnumber the input rows.
+        // The seed is a single range scan, including when empty. Charge
+        // each bound lookup even on a miss, plus each candidate it returns.
+        // Skew can exhaust the allowance long before the row cap.
         let step = &mut self.steps[depth];
-        if step.lookups_left == 0 {
-            self.remaining = 0;
-            return Ok(());
+        if depth != 0 {
+            let Some(left) = step.work_left.checked_sub(Prepared::BIND_COST) else {
+                self.remaining = 0;
+                return Ok(());
+            };
+            step.work_left = left;
         }
-        step.lookups_left -= 1;
         let mut pattern = step.pattern;
         for (slot, col) in pattern.iter_mut().zip(step.inputs) {
             if let Some(c) = col {
@@ -210,10 +211,14 @@ impl Probe {
         let mut error = None;
         let _ = graph.store().scan_batches(&pattern, None, |batch| {
             'candidate: for triple in batch.rows.iter() {
+                #[cfg(test)]
+                eqjoin::PROBE_ROWS.set(eqjoin::PROBE_ROWS.get() + 1);
                 self.remaining -= 1;
-                if self.remaining == 0 {
+                if self.remaining == 0 || self.steps[depth].work_left == 0 {
+                    self.remaining = 0;
                     return ControlFlow::Break(());
                 }
+                self.steps[depth].work_left -= 1;
                 if self.remaining.is_multiple_of(256) {
                     if let Err(e) = budget::check(0) {
                         error = Some(e);
@@ -257,7 +262,7 @@ impl Probe {
 /// caller established that no remaining shared column can reject it.
 pub(super) fn try_union(
     graph: &Graph,
-    local: &LocalVocab,
+    local: &mut LocalVocab,
     union: &GraphPattern,
     ask: bool,
 ) -> Result<Option<Bindings>, String> {
@@ -270,13 +275,21 @@ pub(super) fn try_union(
     let Some(r) = Probe::plan(graph, local, right, ask)? else {
         return Ok(None);
     };
-    // Either arm can prove existence, but both must finish to prove absence.
-    match l.run(graph, local)? {
-        Some(b) if ask && !b.rows.is_empty() => Ok(Some(b)),
-        Some(b) => Ok(r.run(graph, local)?.map(|other| union_bindings(b, other))),
-        None if ask => Ok(r.run(graph, local)?.filter(|b| !b.rows.is_empty())),
-        None => Ok(None),
+    // A completed arm belongs to this group even if its sibling runs
+    // out of work. Only the inconclusive arm needs ordinary evaluation.
+    let l = l.run(graph, local)?;
+    if ask && l.as_ref().is_some_and(|b| !b.rows.is_empty()) {
+        return Ok(l);
     }
+    let r = r.run(graph, local)?;
+    if ask && r.as_ref().is_some_and(|b| !b.rows.is_empty()) {
+        return Ok(r);
+    }
+    let mut finish = |result, arm| match result {
+        Some(b) => Ok(b),
+        None => eval_graph_pattern(graph, local, arm),
+    };
+    Ok(Some(union_bindings(finish(l, left)?, finish(r, right)?)))
 }
 
 pub(super) fn try_root(
@@ -294,6 +307,8 @@ pub(super) fn try_root(
         return Ok(None);
     };
     if !matches!(inner.as_ref(), G::Filter { .. } | G::Join { .. })
+        // A bound lookup can traverse every pending deletion.
+        || graph.store().has_overlay()
         || trace::enabled()
         || view::default_is_empty()
     {

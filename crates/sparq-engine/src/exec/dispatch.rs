@@ -1861,7 +1861,7 @@ pub(super) fn eval_bgp_binary_capped(
                 result.vars.iter().filter(|v| prepared[i].var_pos(v).is_some()).cloned().collect();
             if connecting.len() == 1
                 && distinct_pattern_vars(&prepared[i].pos_vars)
-                && result.rows.len().saturating_mul(8) < prepared[i].est
+                && prepared[i].prefer_bind(result.rows.len())
             {
                 let jv = &connecting[0];
                 let rk = result.col(jv).unwrap();

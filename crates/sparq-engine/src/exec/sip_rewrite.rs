@@ -603,10 +603,13 @@ pub(super) fn try_sip_join(
                 if *ask && in_scope_vars(&subst).iter().any(|v| left.col(v).is_some()) {
                     return Ok(None);
                 }
-                let Some(b) = filter_probe::try_union(graph, local, &subst, *ask)? else {
+                let probed = filter_probe::try_union(graph, local, &subst, *ask)?;
+                // Substitution preserves the shape across groups, but costs
+                // vary by key. Keep completed groups when a later plan declines.
+                if probed.is_none() && index == 0 {
                     return Ok(None);
-                };
-                Some(b)
+                }
+                probed
             }
             (
                 SipJoin::CappedOptional {
@@ -658,7 +661,7 @@ pub(super) fn try_sip_join(
             // Avoid repeatedly copying the prefix when the layouts agree.
             // Different constants can change the planner's column order.
             Some(mut acc)
-                if matches!(join, SipJoin::CappedOptional { .. }) && acc.vars == joined.vars =>
+                if !matches!(join, SipJoin::Inner) && acc.vars == joined.vars =>
             {
                 acc.rows.extend(joined.rows);
                 acc.sorted_by = None;

@@ -17,10 +17,13 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
+    /// Cost of an index seek in units of sequentially scanned rows.
+    pub(super) const BIND_COST: usize = 8;
+
     /// The bind crossover for a pattern with one shared variable.
     #[inline]
     pub(super) fn prefer_bind(&self, rows: usize) -> bool {
-        rows.saturating_mul(8) < self.est
+        rows.saturating_mul(Self::BIND_COST) < self.est
     }
 
     /// Canonical position (0=s, 1=p, 2=o) of `v` in this pattern, if present.

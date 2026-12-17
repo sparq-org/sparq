@@ -99,6 +99,7 @@ thread_local! {
 thread_local! {
     static SCANS: std::cell::RefCell<Option<Vec<IdPattern>>> = const { std::cell::RefCell::new(None) };
     pub(super) static PROBE_SCANS: Cell<usize> = const { Cell::new(0) };
+    pub(super) static PROBE_ROWS: Cell<usize> = const { Cell::new(0) };
     static PEAK_ROWS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -1805,8 +1806,10 @@ mod tests {
         for i in 0..200 {
             ttl.push_str(&format!(" ex:s ex:member ex:m{i} ."));
         }
-        for i in 0..1000 {
-            ttl.push_str(&format!(" ex:other{i} ex:zip {i} ."));
+        // Both inner relations are large relative to the selected team.
+        for i in 0..2000 {
+            let team = i / 200;
+            ttl.push_str(&format!(" ex:other{i} ex:zip {i} . ex:team{team} ex:member ex:u{i} ."));
         }
         let g = Graph::load_str(&ttl, "turtle").unwrap();
         for members in ["?a, ?b", "?b, ?a"] {
@@ -1875,12 +1878,10 @@ mod tests {
             let before = fired();
             assert!(bag(&g, &q).is_empty());
             let scans = PROBE_SCANS.get();
-            // A second edge lookup per seed and at most one scan's worth of
-            // category probes, even when the hub expands into many pairs.
-            assert!((1..=1 + 500 + 1050).contains(&scans), "{q}: {scans} scans");
-            assert_eq!(fired(), before, "truncated probe must retry: {q}");
+            // An equally large second edge range already rules out binds.
+            assert_eq!(scans, 0, "{q}");
+            assert_eq!(fired(), before);
         }
-        // The same limit must discard any partial bag before retrying.
         let g = hub(&format!("{categories} ex:n0 ex:category ex:c ."));
         let q = format!("{PFX} SELECT * WHERE {body}");
         let rows = assert_declines(&g, &q);
@@ -1888,16 +1889,181 @@ mod tests {
         assert_eq!(rows, general_bag(&g, &q));
     }
 
-    fn matching_values(count: usize) -> Graph {
+    fn matching_values(count: usize, extra: &str) -> Graph {
         let data: String = (0..count)
             .map(|i| format!("ex:s{i} ex:before ex:v{i} ; ex:after ex:v{i} .\n"))
             .collect();
-        Graph::load_str(&format!("{PFX} {data}"), "turtle").unwrap()
+        Graph::load_str(&format!("{PFX} {data} {extra}"), "turtle").unwrap()
+    }
+
+    #[test]
+    fn filtered_probe_defers_comparable_ranges_to_regular_joins() {
+        let deletes: String = (0..4096)
+            .map(|i| format!("<urn:s{i}> <urn:extra> <urn:unused> .\n"))
+            .collect();
+        let mut updated = matching_values(1024, &deletes);
+        updated.apply_delta_nquads("", &deletes).unwrap();
+        assert!(updated.store().has_overlay());
+        for g in [
+            matching_values(1024, ""),
+            matching_values(1024, "").into_compressed(),
+            updated,
+        ] {
+            for form in ["ASK", "SELECT ?s"] {
+                let q = format!(
+                    "{PFX} {form} WHERE {{ ?s ex:before ?a ; ex:after ?b FILTER(?a != ?b) }}"
+                );
+                let (expected, scans) = with_scans(|| general_bag(&g, &q));
+                assert!(expected.is_empty());
+                assert_eq!(scans.len(), 2);
+                PROBE_SCANS.set(0);
+                let (actual, regular) = with_scans(|| bag(&g, &q));
+                assert_eq!(actual, expected);
+                assert_eq!(PROBE_SCANS.get(), 0, "{q}");
+                assert_eq!(regular, scans, "{q}");
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_probe_keeps_groups_before_an_empty_union_arm() {
+        let mut ttl = format!("{PFX} ex:boss ex:name \"0_0\" .");
+        for i in 0..40 {
+            ttl.push_str(&format!(" ex:t{i} ex:tag ex:team ; ex:admin ex:boss ."));
+            for j in 0..25 {
+                ttl.push_str(&format!(
+                    " ex:t{i} ex:member ex:m{i}_{j} . ex:m{i}_{j} ex:name \"{i}_{j}\" ."
+                ));
+            }
+        }
+        // Use the actual dictionary order, which can differ from input order.
+        let mut g = Graph::load_str(&ttl, "turtle").unwrap();
+        let prefix = format!("{PFX} SELECT ?s WHERE {{ ?s ex:tag ex:team }}");
+        let last = query(&g, &prefix).unwrap().rows.pop().unwrap();
+        let team = last[0].as_ref().unwrap();
+        g.apply_delta_nquads("", &format!("{team} <http://ex/admin> <http://ex/boss> ."))
+            .unwrap();
+        g.compact().unwrap();
+        assert_eq!(query(&g, &prefix).unwrap().rows.last(), Some(&last));
+        let (_, prefix_scans) = with_scans(|| bag(&g, &prefix));
+        for (left, right) in [("member", "admin"), ("admin", "member")] {
+            for (form, count) in [("SELECT DISTINCT ?n", 1000), ("SELECT ?n", 1039)] {
+                let q = format!(
+                    "{PFX} {form} WHERE {{ ?s ex:tag ex:team .
+                    {{ ?s ex:{left} ?m . ?m ex:name ?n FILTER(?s != ?m) }} UNION
+                    {{ ?s ex:{right} ?m . ?m ex:name ?n FILTER(?s != ?m) }} }}"
+                );
+                PROBE_SCANS.set(0);
+                let (actual, scans) = with_scans(|| bag(&g, &q));
+                assert_eq!(actual.len(), count);
+                assert_eq!(actual, general_bag(&g, &q));
+                assert_eq!(scans, prefix_scans, "replayed a group: {q}");
+                assert_eq!(PROBE_SCANS.get(), 40 * 2 + 1039, "{q}");
+            }
+        }
+
+        // First exhaust the lookup allowance on the last admin's aliases.
+        // Then make that group's driver too large to admit in the first place.
+        let aliases: String = (0..100)
+            .map(|i| format!("<urn:last> <http://ex/alias> <urn:n{i}> .\n"))
+            .collect();
+        g.apply_delta_nquads(
+            &format!("{aliases}{team} <http://ex/admin> <urn:last> ."),
+            "",
+        )
+        .unwrap();
+        let q = format!(
+            "{PFX} SELECT ?n WHERE {{ ?s ex:tag ex:team .
+            {{ ?s ex:member ?m . ?m ex:name ?n FILTER(?s != ?m) }} UNION
+            {{ ?s ex:admin ?m . ?m ex:alias ?n FILTER(?s != ?m) }} }}"
+        );
+        for declined in [false, true] {
+            if declined {
+                let more: String = (0..15)
+                    .map(|i| format!("{team} <http://ex/admin> <urn:other{i}> .\n"))
+                    .collect();
+                g.apply_delta_nquads(&more, "").unwrap();
+            }
+            g.compact().unwrap();
+            let (actual, scans) = with_scans(|| bag(&g, &q));
+            assert_eq!(actual.len(), 1100);
+            assert_eq!(actual, general_bag(&g, &q));
+            let scans_of = |p| {
+                let id = iri_id(&g, p);
+                scans.iter().filter(|scan| scan[1] == Some(id)).count()
+            };
+            assert_eq!(scans_of("http://ex/tag"), 1);
+            assert_eq!(scans_of("http://ex/admin"), 1);
+            assert_eq!(scans_of("http://ex/member"), usize::from(declined));
+        }
+    }
+
+    #[test]
+    fn filtered_probe_bounds_work_across_skew_and_updates() {
+        for (drivers, fanout) in [(12, 2), (24, 4), (48, 32), (96, 64)] {
+            let mut ttl = PFX.to_owned();
+            for i in 0..drivers {
+                ttl.push_str(&format!(" ex:s{i} ex:link ex:hub ."));
+            }
+            for i in 0..fanout {
+                ttl.push_str(&format!(" ex:hub ex:edge ex:m{i} ."));
+            }
+            for i in 0..drivers * 16 {
+                ttl.push_str(&format!(" ex:u{i} ex:edge ex:v{i} ; ex:name ex:n{i} ."));
+            }
+            let mut g = Graph::load_str(&ttl, "turtle").unwrap();
+            for (changed, overlay) in [(false, false), (true, true), (true, false)] {
+                if overlay {
+                    let deletes: String = (0..drivers * 4)
+                        .map(|i| format!("<http://ex/u{i}> <http://ex/name> <http://ex/n{i}> .\n"))
+                        .collect();
+                    g.apply_delta_nquads("<http://ex/m0> <http://ex/name> <urn:match> .", &deletes)
+                        .unwrap();
+                } else if changed {
+                    g.compact().unwrap();
+                }
+                assert_eq!(g.store().has_overlay(), overlay);
+                for form in ["SELECT ?s ?m ?n", "ASK"] {
+                    let q = format!(
+                        "{PFX} {form} WHERE {{
+                        ?s ex:link ?x . ?x ex:edge ?m . ?m ex:name ?n FILTER(?s != ?m) }}"
+                    );
+                    let (expected, regular) = with_scans(|| general_bag(&g, &q));
+                    PROBE_SCANS.set(0);
+                    PROBE_ROWS.set(0);
+                    let (rows, fallback) = with_scans(|| bag(&g, &q));
+                    assert_eq!(rows, expected, "{drivers} {fanout} {changed} {form}");
+                    assert_eq!(rows.is_empty(), !changed);
+                    let probes = PROBE_SCANS.get();
+                    if overlay || !fallback.is_empty() {
+                        assert_eq!(fallback, regular, "must use the ordinary plan");
+                    }
+                    if overlay {
+                        assert_eq!(probes, 0);
+                    } else {
+                        // The three predicate ranges partition the graph. Even
+                        // empty seeks must fit within one scan of these inputs.
+                        assert!(probes > 0);
+                        let work = (probes - 1) * 8 + PROBE_ROWS.get();
+                        assert!(work <= g.store().len(), "{drivers} {fanout}: {work}");
+                        // Count only full range scans in the reference plan.
+                        // Ignoring its bind joins gives a lower bound on work.
+                        let scan_rows = |scans: &[IdPattern]| {
+                            scans.iter().map(|p| g.store().estimate(p)).sum::<usize>()
+                        };
+                        assert!(work + scan_rows(&fallback) <= 3 * scan_rows(&regular));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
     fn filtered_probe_exhaustive_ask_miss_skips_general_scans() {
-        let g = matching_values(1024);
+        let extra: String = (0..9000)
+            .map(|i| format!(" ex:u{i} ex:after ex:v{i} ."))
+            .collect();
+        let g = matching_values(1024, &extra);
         let q = format!("{PFX} ASK {{ ?s ex:before ?a ; ex:after ?b FILTER(?a != ?b) }}");
         PROBE_SCANS.set(0);
         let (answer, general) = with_scans(|| crate::ask(&g, &q).unwrap());
@@ -1950,7 +2116,7 @@ mod tests {
 
     #[test]
     fn filtered_probe_finds_large_seed_equality_witness() {
-        let g = matching_values(4096);
+        let g = matching_values(4096, "");
         for subject in ["?s", "?t"] {
             let q =
                 format!("{PFX} ASK {{ ?s ex:before ?a . {subject} ex:after ?b FILTER(?a = ?b) }}");
@@ -2009,8 +2175,12 @@ mod tests {
 
     #[test]
     fn filtered_union_probes_preserve_bags_scope_and_projection() {
+        // Keep both arms selective even after estimating the longer chain.
+        let unrelated: String = (0..100)
+            .map(|i| format!(" ex:u{i} ex:p ex:v{i} . ex:v{i} ex:name {i} ."))
+            .collect();
         let g = Graph::load_str(
-            &format!(r#"{PFX}
+            &format!(r#"{PFX} {unrelated}
                 ex:a ex:tag ex:start . ex:b ex:tag ex:start .
                 ex:x ex:p ex:a, ex:b, ex:c . ex:y ex:p ex:a, ex:c .
                 ex:c ex:name "C", "See" . ex:b ex:name "B" ."#),
@@ -2055,11 +2225,20 @@ mod tests {
         .unwrap();
         let q = format!("{PFX} SELECT ?a ?b WHERE {{ ?s ex:p ?a, ?b FILTER(?a != ?b) }}");
         assert_eq!(assert_on_off_equal(&g, &q).len(), 8);
-        // The seed fits but the second scan outgrows the speculative work
-        // budget. A truncated SELECT would silently lose the tail of the bag.
+        // Comparable ranges decline before starting the probe.
         let ttl: String = (0..257).map(|i| format!("ex:z ex:p ex:v{i} .\n")).collect();
-        let wide = Graph::load_str(&format!("{PFX} {ttl}"), "turtle").unwrap();
+        let wide = Graph::load_str(&format!("{PFX} {ttl} ex:z ex:q ex:a, ex:b ."), "turtle").unwrap();
+        PROBE_SCANS.set(0);
         assert_eq!(assert_declines(&wide, &q).len(), 257 * 256);
+        assert_eq!(PROBE_SCANS.get(), 0);
+        // A selective seed can still reach the entire other input. Only
+        // complete results may survive the switch to the ordinary plan.
+        let skew = format!("{PFX} SELECT ?a ?b WHERE {{ ?s ex:q ?a ; ex:p ?b FILTER(?a != ?b) }}");
+        PROBE_ROWS.set(0);
+        let rows = assert_declines(&wide, &skew);
+        assert!(PROBE_ROWS.get() > 1);
+        assert_eq!(rows.len(), 2 * 257);
+        assert_eq!(rows, general_bag(&wide, &skew));
         let b = QueryBudget { max_rows: Some(100), ..Default::default() };
         let before = fired();
         assert_eq!(query_with_budget(&g, &q, &b).unwrap().len(), 8);
