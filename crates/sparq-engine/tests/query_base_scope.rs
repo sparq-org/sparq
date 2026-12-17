@@ -200,3 +200,47 @@ fn parser_and_functions_resolve_against_the_same_base() {
 fn iri(s: &str) -> Term {
     oxrdf::NamedNode::new(s).unwrap().into()
 }
+
+#[test]
+fn merging_a_path_cannot_turn_it_into_an_authority() {
+    let g = graph();
+    let result = query(
+        &g,
+        r#"BASE <urn:/x>
+           SELECT (IRI(".//y") AS ?a) (URI(".//y") AS ?b)
+                  (<//y> AS ?c) (IRI("urn://y") AS ?d)
+                  (URI("./a:b") AS ?e) (IRI("1:bad") AS ?f) {}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        result.rows,
+        vec![vec![
+            None,
+            None,
+            Some(iri("urn://y")),
+            Some(iri("urn://y")),
+            Some(iri("urn:/a:b")),
+            None,
+        ]]
+    );
+    assert!(query(&g, "BASE <urn:/x> SELECT (<.//y> AS ?v) {}").is_err());
+}
+
+#[test]
+fn parsed_update_terms_preserve_explicit_absolute_paths() {
+    let g = sparq_engine::update(
+        &Graph::new(),
+        r#"BASE <https://h/a/b> INSERT DATA {
+            <//other/a/../b> <urn:p> <https://other/a/../b>
+        }"#,
+    )
+    .unwrap();
+    let results = query(&g, "SELECT ?s ?o { ?s <urn:p> ?o }").unwrap();
+    assert_eq!(
+        results.rows,
+        vec![vec![
+            Some(iri("https://other/b")),
+            Some(iri("https://other/a/../b")),
+        ]]
+    );
+}

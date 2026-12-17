@@ -17,7 +17,7 @@ release — see the release watch below.
 Published sparq crates must keep these patches (§8 is a security control, §10 is load-bearing
 for `sparq-engine`), and a `[patch]` section never reaches crates.io consumers. So this tree
 is published as **`sparq-spargebra`** (library name still `spargebra`), and the workspace
-dependency is `spargebra = { package = "sparq-spargebra", version = "0.4.6", path =
+dependency is `spargebra = { package = "sparq-spargebra", version = "0.4.7", path =
 "vendor/spargebra", .. }`. Third-party crates that name upstream `spargebra` (oxigraph and
 friends in the bench/differential harnesses) reach it through the unpublished re-export shim
 `vendor/spargebra-shim`, which the root `[patch.crates-io]` points at. The fork is versioned
@@ -434,11 +434,15 @@ recognizes `?1` as a variable, while `? 1` and `*1` use path modifiers.
 
 ## 17. Resolve relative IRI references consistently
 
-The IRIREF rule calls `spargebra::resolve_iri_reference` for terms and
-relative BASE and PREFIX declarations in queries and updates. The same
-function resolves string operands of IRI and URI during evaluation.
+The fork exports `spargebra::resolve_iri_reference` starting with version
+`0.4.7`. The IRIREF rule uses it for parsed terms and relative BASE and
+PREFIX declarations in queries and updates. Query evaluation uses the
+same function for string operands of IRI and URI. UPDATE WHERE expressions
+do not yet receive the operation's BASE.
 It removes dot segments after merging relative paths, including when
 the reference supplies an authority or the base directory contains dot
-segments. Absolute RDF terms retain their spelling. See
+segments. Absolute RDF terms retain their spelling. If the merged path
+starts with `//` without an authority, resolution fails. Serializing such
+a path would introduce an authority. See
 [RFC 3986 section 5.2](https://www.rfc-editor.org/rfc/rfc3986#section-5.2)
 and the regression tests in `crates/sparq-engine/tests/query_base_scope.rs`.

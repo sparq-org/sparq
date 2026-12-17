@@ -40,10 +40,17 @@ declarations, `IRI()` and `URI()` resolve relative references using
 [the RFC 3986 algorithm](https://www.rfc-editor.org/rfc/rfc3986#section-5.2).
 For example, with `BASE <https://h/a/b>`, `<//other/a/../b>`, `IRI("//other/a/../b")` and
 `URI("//other/b")` produce `<https://other/b>`. Absolute operands retain
-their spelling. Resolution preserves percent escapes, queries and fragments.
+their spelling, including literal dot segments. Resolution preserves percent
+escapes, queries and fragments. A path that would start with `//` after
+merging without an authority is invalid. Under `BASE <urn:/x>`, `<.//y>`
+fails to parse and `IRI(".//y")` or `URI(".//y")` leaves a projected cell
+unbound. Explicit `<//y>` and `<urn://y>` both name `<urn://y>`.
+UPDATE resolves parsed IRI references, but its WHERE expressions do not
+yet receive the operation's BASE. Use absolute strings in those calls.
 For the same behavior in Rust, enable the default-off `sparq-core/iri-resolution`
 feature. It re-exports `spargebra::resolve_iri_reference` from the vendored
-SPARQL parser. Call `sparq_core::resolve_iri_reference(&base, reference)` with
+SPARQL parser (`sparq-spargebra` starting with `0.4.7`).
+Call `sparq_core::resolve_iri_reference(&base, reference)` with
 an `oxiri::Iri<String>` base and a `&str` reference. Invalid inputs yield `None`.
 
 In EXISTS and NOT EXISTS, bound outer terms constrain subquery inputs before
