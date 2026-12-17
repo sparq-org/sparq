@@ -193,13 +193,17 @@ impl<const COLUMN: usize> Postings<COLUMN> {
     }
 }
 
-/// One atom's last indexed probe. Each predicate and direction has its own
-/// map, which stays put while the atom borrows the fact store.
+/// Each predicate and direction has its own map, which stays put while
+/// the atom borrows the fact store.
 struct PostingProbe<'a> {
     index: &'a PostingIndex,
     key: Term,
     positions: &'a [usize],
 }
+
+/// Keep the last two lookups per atom so alternating predicates can reuse
+/// both postings. Only a new lookup displaces the older one.
+type RecentProbes<'a> = [Option<PostingProbe<'a>>; 2];
 
 #[derive(Default)]
 struct PredicateFacts {
@@ -247,7 +251,7 @@ impl FactIndex {
         s: Term,
         p: &Term,
         o: Term,
-        previous: &mut Option<PostingProbe<'a>>,
+        recent: &mut RecentProbes<'a>,
         mut visit: impl FnMut(&'a [Term; 3]) -> bool,
     ) -> bool {
         if !p.is_ground() {
@@ -265,17 +269,21 @@ impl FactIndex {
         };
         // A fan-out in an earlier atom can repeat a long key. Keep even an
         // empty posting, but always unify the candidates with this binding.
-        let positions = match previous {
-            Some(last) if std::ptr::eq(index, last.index) && key == last.key => last.positions,
-            _ => {
-                let positions = posting(index, &key);
-                *previous = Some(PostingProbe {
-                    index,
-                    key,
-                    positions,
-                });
-                positions
-            }
+        let positions = if let Some(probe) = recent
+            .iter()
+            .flatten()
+            .find(|probe| std::ptr::eq(index, probe.index) && key == probe.key)
+        {
+            probe.positions
+        } else {
+            let positions = posting(index, &key);
+            recent[1] = recent[0].take();
+            recent[0] = Some(PostingProbe {
+                index,
+                key,
+                positions,
+            });
+            positions
         };
         positions.iter().all(|&i| visit(&pred.rows[i]))
     }
@@ -2968,15 +2976,42 @@ fn reachable_lists<'a>(t: &'a Term, out: &mut Vec<&'a Term>) {
     }
 }
 
+/// A join copies the seed binding for every candidate. Share a leaf when
+/// copying its text would already cost more bytes than boxing the term.
+/// Short names stay inline to avoid an allocation on every insertion.
+#[derive(Clone, Debug, PartialEq)]
+enum BoundTerm {
+    Inline(Term),
+    Shared(Rc<Term>),
+}
+
+impl BoundTerm {
+    fn new(term: Term) -> Self {
+        match &term {
+            Term::Lit(text, ..) | Term::Iri(text) | Term::Blank(text) | Term::Var(text)
+                if text.len() > std::mem::size_of::<Term>() =>
+            {
+                Self::Shared(Rc::new(term))
+            }
+            _ => Self::Inline(term),
+        }
+    }
+
+    fn term(&self) -> &Term {
+        match self {
+            Self::Inline(t) => t,
+            Self::Shared(t) => t,
+        }
+    }
+}
+
 /// A variable substitution — the `name → term` map a premise evaluation or a backward proof
 /// carries — with its KEY made cheap to copy.
 ///
 /// It is still one flat [`HashMap`] keyed by the variable's name under SipHash. What changed
 /// is that the name is held as an `Rc<str>` instead of a `String`, so copying a substitution
 /// copies the table and bumps one reference count per entry where it used to allocate a
-/// fresh name string for each. (The VALUE is still a plain [`Term`] and is still deep-cloned
-/// by a copy — reference-counting it as well was implemented and measured, and is recorded
-/// below as the reason it is not here.)
+/// fresh name string for each. [`BoundTerm`] also shares long text values across copies.
 ///
 /// Copying is what the engine does most. The backward path copies the inherited
 /// substitution once per candidate site and once per solution ([`backward_prove`]), the
@@ -2986,17 +3021,9 @@ fn reachable_lists<'a>(t: &'a Term, out: &mut Vec<&'a Term>) {
 /// ([`rename_vars`]) stay in the substitution its whole subtree inherits. So the copies were
 /// quadratic in the proof depth in ALLOCATION COUNT, not merely in bytes: an entry cost two
 /// allocations and two frees per copy, one pair for the name and one for the term, and that
-/// allocator traffic dominated a recursive backward proof. This removes the name's pair and
-/// leaves the term's (GH #7080, and the residual GH #7095 left behind, which made every
-/// renamed name longer and so every key larger).
-///
-/// Reference-counting the VALUE too removes the other pair, and on a recursive backward proof
-/// it is a much larger saving still. It is nevertheless NOT done here, because it costs a
-/// heap box on every `insert` and a forward closure inserts once per bound variable per join
-/// row while copying substitutions that hold almost nothing: measured, a closure with no
-/// backward rule at all came out slower for it, which is a regression this is not worth. The
-/// saving it would unlock is real but belongs in [`Term`]'s own leaf payloads, where a bound
-/// value would already be cheap to clone and an insert would have nothing to box.
+/// allocator traffic dominated a recursive backward proof (GH #7080, GH #7095).
+/// Sharing every value would add a heap allocation per newly bound variable,
+/// even for forward rules that copy almost empty substitutions.
 ///
 /// **The hashing is unchanged, deliberately.** A key is hashed as the `str` it holds, since
 /// `Rc<str>` both [`Hash`](std::hash::Hash)es and [`Borrow`](std::borrow::Borrow)s as its
@@ -3013,7 +3040,7 @@ fn reachable_lists<'a>(t: &'a Term, out: &mut Vec<&'a Term>) {
 /// question of every entry.
 #[derive(Clone, Default, Debug, PartialEq)]
 pub(crate) struct Binding {
-    map: HashMap<Rc<str>, Term>,
+    map: HashMap<Rc<str>, BoundTerm>,
     /// Matches whose original statement order cannot be reconstructed by
     /// substitution. A delta seed may visit its atom out of premise order.
     #[cfg(feature = "explain")]
@@ -3040,7 +3067,7 @@ impl Binding {
     /// What `v` is bound to, or `None` — the same term the map it replaced handed back,
     /// found by the same hash of the same name bytes.
     fn get(&self, v: &str) -> Option<&Term> {
-        self.map.get(v)
+        self.map.get(v).map(BoundTerm::term)
     }
 
     /// Bind `v` to `t`, replacing any binding it had.
@@ -3055,7 +3082,7 @@ impl Binding {
     /// of this very map until the walk's borrow ends — hands over the key it already made
     /// instead of allocating a second one.
     fn insert(&mut self, v: impl Into<Rc<str>>, t: Term) {
-        self.map.insert(v.into(), t);
+        self.map.insert(v.into(), BoundTerm::new(t));
     }
 
     /// Drop every binding whose variable `keep` rejects.
@@ -3065,12 +3092,12 @@ impl Binding {
 
     /// Every binding, as the name and the term, in the table's (unspecified) order.
     fn iter(&self) -> impl Iterator<Item = (&str, &Term)> {
-        self.map.iter().map(|(k, v)| (&**k, v))
+        self.map.iter().map(|(k, v)| (&**k, v.term()))
     }
 
     /// Every bound value.
     fn values(&self) -> impl Iterator<Item = &Term> {
-        self.map.values()
+        self.map.values().map(BoundTerm::term)
     }
 }
 
@@ -3603,7 +3630,7 @@ fn match_premise_admitted(
             // PLUS goal-directed resolution against the backward (`<=`) rules.
             let mut next = Vec::new();
             let keys = atom_keys(pat);
-            let mut previous = None;
+            let mut recent = RecentProbes::default();
             for b in &bindings {
                 let run = &bw.truncated;
                 let (Some(s_a), Some(p_a), Some(o_a)) = (
@@ -3636,7 +3663,7 @@ fn match_premise_admitted(
                         continue; // a list term is never the subject of stored first/rest triples
                     }
                 }
-                if !facts.visit_candidates(s_a, &p_a, o_a, &mut previous, |fact| {
+                if !facts.visit_candidates(s_a, &p_a, o_a, &mut recent, |fact| {
                     join_fact(ai, pat, &keys, fact, b, bw, &mut next)
                 }) {
                     return Vec::new();
@@ -10452,14 +10479,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn join_branches_share_long_literals_but_bind_independently() {
+        let iri = |s: &str| Term::Iri(format!("urn:{s}"));
+        let pat = [
+            Term::Var("link".into()),
+            iri("links"),
+            Term::Var("d".into()),
+        ];
+        let keys = atom_keys(&pat);
+        let run = Truncation::top_level();
+        let mut seed = Binding::new();
+        seed.insert("d", iri("doc"));
+        seed.insert(
+            "text",
+            Term::Lit("article ".repeat(2048), "urn:text".into(), None),
+        );
+        for name in ["one", "two"] {
+            let fact = [iri(name), iri("links"), iri("doc")];
+            let mut row = unify(&pat, &keys, &fact, &seed, &run).unwrap();
+            assert_eq!(row.get("link"), Some(&iri(name)));
+            assert!(std::ptr::eq(
+                row.get("text").unwrap(),
+                seed.get("text").unwrap()
+            ));
+            assert!(!std::ptr::eq(row.get("d").unwrap(), seed.get("d").unwrap()));
+            row.insert("text", iri("replacement"));
+            assert_ne!(row.get("text"), seed.get("text"));
+            assert!(seed.get("link").is_none());
+        }
+    }
+
     fn candidate_rows<'a>(
         facts: &'a FactIndex,
         (s, p, o): (&Term, &Term, &Term),
-        previous: &mut Option<PostingProbe<'a>>,
+        recent: &mut RecentProbes<'a>,
     ) -> Vec<[Term; 3]> {
         let mut rows = Vec::new();
         assert!(
-            facts.visit_candidates(s.clone(), p, o.clone(), previous, |row| {
+            facts.visit_candidates(s.clone(), p, o.clone(), recent, |row| {
                 rows.push(row.clone());
                 true
             })
@@ -10485,6 +10543,8 @@ mod tests {
             (&a, &p, &c), // same subject posting, different object constraint
             (&v, &p, &a), // same key, opposite direction
             (&v, &q, &a), // same key, different predicate
+            (&v, &p, &a), // alternating hits from distinct object indexes
+            (&v, &q, &a),
             (&v, &q, &b), // miss
             (&v, &q, &b),
             (&v, &q, &a),
@@ -10492,11 +10552,11 @@ mod tests {
             (&a, &v, &b), // unbound predicate
             (&a, &c, &b), // absent predicate
         ];
-        let fresh = probes.map(|pat| candidate_rows(&facts, pat, &mut None));
-        let mut previous = None;
+        let fresh = probes.map(|pat| candidate_rows(&facts, pat, &mut RecentProbes::default()));
+        let mut recent = RecentProbes::default();
         let before = POSTING_LOOKUPS.get();
         assert_eq!(
-            probes.map(|pat| candidate_rows(&facts, pat, &mut previous)),
+            probes.map(|pat| candidate_rows(&facts, pat, &mut recent)),
             fresh
         );
         assert_eq!(POSTING_LOOKUPS.get() - before, 4);
@@ -10507,8 +10567,9 @@ mod tests {
         let iri = |s: &str| Term::Iri(format!("urn:{s}"));
         let (p, q, a, b, c) = (iri("p"), iri("q"), iri("a"), iri("b"), iri("c"));
         let v = Term::Var("v".into());
-        let probe =
-            |ix: &FactIndex, s: &Term, p: &Term, o: &Term| candidate_rows(ix, (s, p, o), &mut None);
+        let probe = |ix: &FactIndex, s: &Term, p: &Term, o: &Term| {
+            candidate_rows(ix, (s, p, o), &mut RecentProbes::default())
+        };
 
         let row = |s: &Term, o: &Term| [s.clone(), p.clone(), o.clone()];
         let rows = [
@@ -10550,10 +10611,11 @@ mod tests {
         // The same row is visited through each direction. A refused join
         // must stop there even when the posting contains further matches.
         let first = &index.p[&p].rows[0];
-        for (s, o) in [(&a, &v), (&v, &b), (&v, &v)] {
+        let mut recent = RecentProbes::default();
+        for (s, o) in [(&a, &v), (&v, &b), (&v, &v), (&a, &v), (&v, &b)] {
             let mut visits = 0;
             assert!(
-                !index.visit_candidates(s.clone(), &p, o.clone(), &mut None, |row| {
+                !index.visit_candidates(s.clone(), &p, o.clone(), &mut recent, |row| {
                     visits += 1;
                     assert!(std::ptr::eq(row, first));
                     false
@@ -14781,19 +14843,5 @@ mod runtime_docs_table {
         // Exactly the standardized size: kept, the same formula.
         let at = run(standardized).expect("a formula at the limit is kept");
         assert_eq!(at.derived, closure.derived);
-    }
-}
-
-#[test]
-fn measure_probes_local() {
-    for path in std::env::var("N3_PROFILE").unwrap().split(':') {
-        let input = std::fs::read_to_string(path).unwrap();
-        tests::POSTING_LOOKUPS.set(0);
-        let rows = if let Some((data,query))=input.split_once('\x1f') {
-            reason_n3_query_terms(data,query).unwrap().len()
-        } else {
-            reason_n3(&mut Dict::new(),&input).unwrap().len()
-        };
-        eprintln!("{path}: {rows} rows {} probes", tests::POSTING_LOOKUPS.get());
     }
 }
