@@ -34,7 +34,7 @@ fn safe_prefix_len(bytes: &[u8]) -> usize {
 pub fn escape_into(out: &mut String, s: &str) {
     let bytes = s.as_bytes();
     let iter = bytes.iter().enumerate();
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", test))]
     let iter = iter.skip(safe_prefix_len(bytes));
     let mut start = 0;
     for (i, &b) in iter {
@@ -89,12 +89,6 @@ mod tests {
             let len = if required { 1 } else { prefix.len() };
             assert_eq!(super::safe_prefix_len(&prefix), len, "byte {byte}");
         }
-        for s in ["", "é名", "é名\n\\", "\"a\t", "a\0b"] {
-            let offset = super::safe_prefix_len(s.as_bytes());
-            let (safe, rest) = s.split_at(offset);
-            assert_eq!(format!("{safe}{}", esc(rest)), esc(s));
-            assert_eq!(rest.is_empty(), esc(s) == s);
-        }
     }
 
     #[test]
@@ -110,10 +104,9 @@ mod tests {
         assert_eq!(esc("\u{7f}"), "\u{7f}");
     }
 
-    #[test]
-    fn every_char_escapes_exactly_as_json_requires() {
-        for c in (0u32..0x300).filter_map(char::from_u32) {
-            let want = match c {
+    fn reference_escape(s: &str) -> String {
+        s.chars()
+            .map(|c| match c {
                 '"' => "\\\"".to_string(),
                 '\\' => "\\\\".to_string(),
                 '\n' => "\\n".to_string(),
@@ -121,10 +114,28 @@ mod tests {
                 '\t' => "\\t".to_string(),
                 c if (c as u32) < 0x20 => format!("\\u{:04x}", c as u32),
                 c => c.to_string(),
-            };
+            })
+            .collect()
+    }
+
+    #[test]
+    fn wasm_escape_matches_char_reference_at_utf8_boundaries() {
+        for prefix in ["", "é", "é名", "é名😀"] {
+            for c in (0..=31).map(char::from).chain(['"', '\\']) {
+                let input = format!("{prefix}{c}中\n\\\"\0tail");
+                assert_eq!(esc(&input), reference_escape(&input), "{input:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_char_escapes_exactly_as_json_requires() {
+        for c in (0u32..0x300).filter_map(char::from_u32) {
+            let input = format!("a{c}b");
             let mut got = String::new();
-            push_string(&mut got, &format!("a{c}b"));
-            assert_eq!(got, format!("\"a{want}b\""), "U+{:04X}", c as u32);
+            push_string(&mut got, &input);
+            let want = reference_escape(&input);
+            assert_eq!(got, format!("\"{want}\""), "U+{:04X}", c as u32);
         }
     }
 }
