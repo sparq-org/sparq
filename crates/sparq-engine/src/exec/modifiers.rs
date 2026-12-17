@@ -398,6 +398,92 @@ pub(super) fn cmp_strid_val(graph: &Graph, a: Id, vclass: u8, vkind: u8, vkey: O
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn keep_best<T: Ord>(heap: &mut std::collections::BinaryHeap<T>, k: usize, entry: T) {
+    if heap.len() < k {
+        heap.push(entry);
+    } else if heap.peek().is_some_and(|worst| entry < *worst) {
+        *heap.peek_mut().expect("full heap") = entry;
+    }
+}
+
+/// Each better block contributes at least one row ahead of every row in
+/// a discarded block. On equal lexical bounds, the earlier block wins:
+/// PSO is the original scan order for this single fixed predicate.
+#[cfg(not(target_arch = "wasm32"))]
+fn select_string_blocks<'a, K: Ord>(
+    graph: &'a Graph,
+    blocks: impl Iterator<Item = sparq_core::store::StringObjectBlock<'a>>,
+    k: usize,
+    desc: bool,
+    key: impl Fn(&'a str) -> K,
+) -> Result<Vec<Row>, String> {
+    let value = |id| graph.dict().plain_string_value(id).expect("validated string block");
+    let mut candidates = std::collections::BinaryHeap::with_capacity(k);
+    for (i, block) in blocks.enumerate() {
+        if i.is_multiple_of(256) {
+            budget::check(0)?;
+        }
+        let bound = if desc { block.max } else { block.min };
+        keep_best(&mut candidates, k, (key(value(bound)), i, block.rows));
+    }
+    let mut winners = std::collections::BinaryHeap::with_capacity(k);
+    for (_, i, rows) in candidates {
+        budget::check(0)?;
+        for (j, &[_, s, o]) in rows.iter().enumerate() {
+            keep_best(&mut winners, k, (key(value(o)), i, j, s, o));
+        }
+    }
+    Ok(winners.into_sorted_vec().into_iter()
+        .map(|(_, _, _, s, o)| Row::from_slice(&[s, o]))
+        .collect())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn try_string_blocks(
+    graph: &Graph,
+    local: &LocalVocab,
+    inner: &GraphPattern,
+    exprs: &[OrderExpression],
+    k: usize,
+) -> Result<Option<Bindings>, String> {
+    let GraphPattern::Bgp { patterns } = inner else { return Ok(None) };
+    let [tp] = patterns.as_slice() else { return Ok(None) };
+    let (TermPattern::Variable(s), NamedNodePattern::NamedNode(p), TermPattern::Variable(o)) =
+        (&tp.subject, &tp.predicate, &tp.object) else { return Ok(None) };
+    let desc = match exprs {
+        [OrderExpression::Asc(Expression::Variable(v))] if v == o => false,
+        [OrderExpression::Desc(Expression::Variable(v))] if v == o => true,
+        _ => return Ok(None),
+    };
+    if s == o || k == 0 || local.substitute_exists_domains || trace::enabled()
+        || view::default_is_empty() || budget::working_set_limited() || budget::evaluation_capacity_active()
+    {
+        return Ok(None);
+    }
+    budget::check(0)?;
+    let Some(id) = graph.id_of(&Term::NamedNode(p.clone())) else { return Ok(None) };
+    // At most k blocks survive. Require enough rows to skip at least half
+    // the range even if every winning key comes from a different block.
+    let max_candidates = k.saturating_mul(sparq_core::store::StringObjectBlock::MAX_ROWS);
+    if graph.store().has_overlay()
+        || graph.store().estimate(&[None, Some(id), None]) / 2 < max_candidates
+    {
+        return Ok(None);
+    }
+    let Some(blocks) = graph.plain_string_object_blocks(id, || budget::check(0))? else {
+        return Ok(None);
+    };
+    let rows = if desc {
+        select_string_blocks(graph, blocks, k, true, std::cmp::Reverse)?
+    } else {
+        select_string_blocks(graph, blocks, k, false, std::convert::identity)?
+    };
+    #[cfg(test)]
+    STRING_BLOCKS_USED.set(true);
+    Ok(Some(Bindings::unsorted(vec![s.clone(), o.clone()], rows)))
+}
+
 /// A plain string's lexical bytes are its complete sort key. Retain only
 /// the best k borrowed keys, breaking ties by original position even for
 /// DESC. Leave the rows untouched on the first non-string or computed ID.
@@ -421,12 +507,7 @@ fn string_top_k<'a, K: Ord>(
         let Some(value) = graph.dict().plain_string_value(id) else {
             return Ok(false);
         };
-        let entry = (key(value), i);
-        if heap.len() < k {
-            heap.push(entry);
-        } else if heap.peek().is_some_and(|worst| entry < *worst) {
-            *heap.peek_mut().expect("full heap") = entry;
-        }
+        keep_best(&mut heap, k, (key(value), i));
     }
     reorder_rows(b, heap.into_sorted_vec());
     Ok(true)
@@ -630,6 +711,7 @@ pub(super) fn order_bindings(
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 thread_local! {
+    static STRING_BLOCKS_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STRING_HEAP_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -657,4 +739,56 @@ fn string_heap_matches_stable_slices_and_declines_mixed_columns() {
             }
         }
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn string_blocks_match_full_sort_with_skew_ties_and_declines() {
+    use sparq_core::store::{Perm, BUILT};
+    let pso = BUILT.contains(&Perm::Pso);
+    let deadline = crate::QueryBudget {
+        deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+        ..Default::default()
+    };
+    let check = |g: &Graph, order: &str, offset: usize, limit: usize, eligible: bool| {
+        let full = format!("SELECT ?s ?v WHERE {{ ?s <urn:p> ?v }} ORDER BY {order}");
+        let oracle = crate::query(g, &full).unwrap();
+        let q = format!("{full} LIMIT {limit} OFFSET {offset}");
+        STRING_BLOCKS_USED.set(false);
+        let result = crate::query_with_budget(g, &q, &deadline).unwrap();
+        assert_eq!(STRING_BLOCKS_USED.take(), pso && eligible, "{q}");
+        assert_eq!(result.vars, oracle.vars);
+        assert_eq!(result.rows, oracle.rows.into_iter().skip(offset).take(limit).collect::<Vec<_>>(), "{q}");
+    };
+    let mut ttl = String::new();
+    for i in 0..1027 {
+        // The best key can be in the partial last block. A hot value
+        // spans multiple blocks and crosses the slice boundaries.
+        let value = if i == 1026 { "" } else if i % 137 == 0 { "é" } else { "same" };
+        ttl.push_str(&format!("<urn:s{i}> <urn:p> \"{value}\" .\n"));
+    }
+    let mut g = Graph::load_str(&ttl, "turtle").unwrap();
+    for order in ["?v", "DESC(?v)"] {
+        for (offset, limit) in [(0, 1), (1, 2), (1, 3)] {
+            check(&g, order, offset, limit, true);
+        }
+        for (offset, limit) in [(1, 4), (121, 20), (997, 27)] {
+            check(&g, order, offset, limit, false);
+        }
+    }
+    check(&g, "?v ?s", 2, 3, false);
+    check(&g, "STR(?v)", 0, 1, false);
+    check(&g.fork().into_compressed(), "?v", 0, 2, false);
+    let q = "SELECT ?s WHERE { ?s <urn:p> ?v } ORDER BY ?v LIMIT 1";
+    let limited = crate::QueryBudget { max_rows: Some(10), ..Default::default() };
+    assert!(crate::query_with_budget(&g, q, &limited).unwrap_err().contains("max-rows"));
+
+    let snapshot = g.snapshot();
+    crate::update_in_place(&mut g, "DELETE DATA { <urn:s1026> <urn:p> \"\" }").unwrap();
+    check(&g, "?v", 0, 2, false);
+    check(&snapshot, "?v", 0, 2, true);
+    g.compact().unwrap();
+    check(&g, "?v", 0, 2, true);
+    ttl.push_str("<urn:last> <urn:p> 42 .");
+    check(&Graph::load_str(&ttl, "turtle").unwrap(), "DESC(?v)", 0, 2, false);
 }

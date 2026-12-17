@@ -468,6 +468,15 @@ let g = sparq_core::Graph::open(Path::new("/data/idx"))?;   // query with indexe
 On open, small persisted dictionary, cache and permutation files use owned memory;
 larger files remain mapped. This read choice leaves the stored format unchanged.
 
+On native builds, `g.plain_string_object_blocks(predicate_id, || Ok::<_, ()>(()))`
+returns a result containing an optional iterator of `sparq_core::store::StringObjectBlock`.
+Each block borrows up to `StringObjectBlock::MAX_ROWS` triples through `rows`
+in predicate, subject, object order. Its `min` and `max` are
+object IDs selected by lexical string order. Bounds are built lazily in memory and
+forks start cold. A callback error interrupts construction. Continue checking cancellation
+while consuming blocks. Use a regular scan on `None`, including small ranges, non-string
+objects, pending updates, or compressed or missing PSO.
+
 A six-index build can open raw or compressed images written with `compact-index`.
 For a nonempty compact base, `g.store().scan_perm` returns `None` for SOP, PSO
 and OPS, even on a fork with pending updates. Use `scan` for any matching order

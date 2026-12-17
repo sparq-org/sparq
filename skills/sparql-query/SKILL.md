@@ -170,6 +170,13 @@ checked-range behavior. Budgeted expression work stays on the calling thread so
 rayon cannot lose this state; nested calls restore their parent's budget. This
 is not a dataset validator: a proof profile must also validate input/query terms.
 
+Native `SELECT ?s ?v WHERE { ?s <urn:p> ?v } ORDER BY ?v LIMIT 5` and its
+descending and OFFSET variants can use lexical block bounds when all objects
+are plain strings and the requested prefix can skip at least half the range.
+The first eligible scan builds the bounds. Later slices
+reuse them and preserve input order on ties. Mixed objects and pending updates
+use the general evaluator. Row or byte limits retain intermediate accounting.
+
 Temporal comparisons, ORDER BY and MIN/MAX use exact integer-second/borrowed-fraction
 keys rather than the approximate epoch cache. Graph keys lazily memoize validated
 seconds/flags and borrow fraction slices; ORDER BY retains these keys without

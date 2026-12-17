@@ -203,7 +203,11 @@ pub(super) fn try_topk_orderby(
 /// matching row) in the sparq/artifact-keeper migration's claim-queue throughput
 /// investigation.
 ///
-/// SOUNDNESS. Only activates for a narrow, syntactically-verified "star" shape, and
+/// A separate native path checks lexical block bounds for a single
+/// plain-string pattern before trying the inline integer walk. Its
+/// deadline checks also cover cold construction of those bounds.
+///
+/// SOUNDNESS. The integer walk only activates for a narrow, syntactically-verified "star" shape, and
 /// declines (`Ok(None)`) at the first sign of anything it cannot prove safe — the
 /// caller's `eval_modified`-then-select path is always correct, just `O(n)`; this
 /// function's only job is to be a provably-equivalent shortcut, never a new source
@@ -246,7 +250,7 @@ pub(super) fn try_topk_orderby(
 /// the fallback's bulk join (measured; see `max_group`'s comment). This keeps
 /// the walk bounded, but setup and failed probes still precede a decline.
 ///
-/// Recovery-stage restriction: budgeted queries, repeated variables
+/// Integer walk restriction: budgeted queries, repeated variables
 /// and multi-valued probes use the existing evaluator. The historical timing notes
 /// below are unverified on current main; this candidate establishes no speedup.
 pub(super) fn try_topk_orderby_indexed(
@@ -259,6 +263,10 @@ pub(super) fn try_topk_orderby_indexed(
     #[cfg(feature = "zk")]
     if crate::zk::enabled() {
         return Ok(None);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(b) = try_string_blocks(graph, local, ord_inner, expression, row_budget)? {
+        return Ok(Some(b));
     }
     // Preserve the existing evaluator's intermediate row/byte
     // accounting and cooperative cancellation schedule before doing any new work.
