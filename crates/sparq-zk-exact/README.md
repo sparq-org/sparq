@@ -67,11 +67,11 @@ The circuit folds the recomputed digests into the public input and retains the f
 
 ## Setup and trust model
 
+Setup and local validation now order the factors of each constraint product from public matrices alone. Regenerate setup, replace both the artifact and verifier key pins and recreate requests even within the same profile.
 Use `Setup::generate_for(&request)` per shape and retain `setup.verifier()?`. The artifact contains the public template query. Vary constants only within the same access plan. Publish only `setup.encode()`.
 For `VerifierKey::register_own`, keep a separate SHA-256 pin of the entire artifact. Only use your own setup or an exclusively trusted registry. Never reuse another verifier's key.
 Fixed-base setup uses variable-time table lookups indexed by secret scalars.
-Isolate setup and destroy secrets including temporary copies and crash dumps. Soundness assumes honest generation and destruction.
-The generator could simulate proofs, limiting third-party evidence to parties trusting that generator.
+Isolate setup and destroy secrets including temporary copies and crash dumps. Soundness assumes honest generation and destruction. The generator could simulate proofs, limiting third-party evidence to parties trusting that generator.
 
 For incoming artifacts use [ReleaseSlot::receive](../../skills/zk-answers/SKILL.md#exact-bounded-answers). It checks public eligibility before fetching and validating inside the agreed interval. Budget for cold validation.
 For local reuse `HolderCache::prefetch(vk_digest, &bytes)` keys approvals by the entire artifact digest. Each approval remembers the last complete public request and validated plan.

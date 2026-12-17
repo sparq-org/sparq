@@ -1,6 +1,7 @@
 //! Verifier setup, independent holder compilation and CRS validation.
 mod decode;
 mod fixed;
+mod orient;
 mod sum;
 
 use crate::{admission::Shape, relation::Relation, Digest, Error, Request};
@@ -122,6 +123,12 @@ fn compile(shape: Shape) -> ConstraintSystemRef<Fr> {
 }
 
 fn template(cs: ConstraintSystemRef<Fr>) -> Template {
+    let mut t = extract(cs);
+    orient::orient(&mut t);
+    t
+}
+
+fn extract(cs: ConstraintSystemRef<Fr>) -> Template {
     assert_eq!(cs.num_instance_variables(), 2);
     let domain = Domain::new(cs.num_constraints() + 2).expect("bounded domain");
     let mut all = cs.to_matrices().expect("R1CS");
@@ -441,8 +448,9 @@ impl Setup {
         if bytes > MAX_ARTIFACT {
             return Err(Error::Capacity);
         }
-        let artifact = Artifact::generate(cs.clone())?;
-        artifact.check_shape(&template(cs))?;
+        let t = template(cs);
+        let artifact = Artifact::generate(&t)?;
+        artifact.check_shape(&t)?;
         if artifact.compressed_size() + 7 + shape.program.as_ref().map_or(0, |p| p.source.len())
             != bytes
         {
@@ -462,18 +470,37 @@ fn random(n: usize) -> Vec<Fr> {
         .collect()
 }
 
+impl Template {
+    // LibsnarkReduction::instance_map_with_evaluation on the same ordered
+    // matrices that the holder checks and the prover uses. The constant
+    // and public input get their own A rows immediately before padding.
+    fn evaluate(&self, tau: &Fr) -> [Zeroizing<Vec<Fr>>; 3] {
+        let basis = Zeroizing::new(self.domain.evaluate_all_lagrange_coefficients(*tau));
+        let rows = self.matrices[0].len();
+        let mut values = std::array::from_fn(|_| Zeroizing::new(vec![Fr::zero(); self.variables]));
+        values[0][..2].copy_from_slice(&basis[rows..rows + 2]);
+        for (matrix, out) in self.matrices.iter().zip(&mut values) {
+            for (row, weight) in matrix.iter().zip(&basis[..rows]) {
+                for &(coeff, j) in row {
+                    out[j] += *weight * coeff;
+                }
+            }
+        }
+        values
+    }
+}
+
 impl Artifact {
-    fn generate(cs: ConstraintSystemRef<Fr>) -> crate::Result<Self> {
-        let d = Domain::<Fr>::new(cs.num_constraints() + 2).ok_or(Error::Plan)?;
+    fn generate(t: &Template) -> crate::Result<Self> {
+        let d = &t.domain;
+        let n = d.size();
         let tau = Zeroizing::new(d.sample_element_outside_domain(&mut OsRng));
         let secrets = Zeroizing::new(std::array::from_fn::<_, 4, _>(|_| Fr::rand(&mut OsRng)));
         let [alpha, beta, gamma, delta] = &*secrets;
         let gi = Zeroizing::new(gamma.inverse().ok_or(Error::Key)?);
         let di = Zeroizing::new(delta.inverse().ok_or(Error::Key)?);
-        let (a, b, c, z, _, n) =
-            LibsnarkReduction::instance_map_with_evaluation::<Fr, Domain<Fr>>(cs, &tau)?;
-        let [a, b, c] = [a, b, c].map(Zeroizing::new);
-        let z = Zeroizing::new(z);
+        let [a, b, c] = t.evaluate(&tau);
+        let z = Zeroizing::new(d.evaluate_vanishing_polynomial(*tau));
         let abc = Zeroizing::new(
             (0..a.len())
                 .map(|j| (*beta * a[j] + *alpha * b[j] + c[j]) * if j < 2 { *gi } else { *di })
@@ -656,8 +683,9 @@ mod tests {
         cs.enforce_r1cs_constraint(|| lc!() + x, || lc!() + y, || lc!() + out)
             .unwrap();
         cs.finalize();
-        let key = Artifact::generate(cs.clone()).unwrap();
-        (key, template(cs))
+        let t = template(cs);
+        let key = Artifact::generate(&t).unwrap();
+        (key, t)
     }
 
     #[test]
