@@ -245,7 +245,7 @@ impl PathIds {
                 None => Vec::new(),
                 Some(p) => {
                     if forward {
-                        g.objects_ids(node, *p)
+                        g.object_ids(node, *p).collect()
                     } else {
                         g.subjects_ids(*p, node)
                     }

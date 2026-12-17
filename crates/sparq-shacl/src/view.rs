@@ -15,6 +15,11 @@ pub(crate) const RDF_REST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#re
 pub(crate) const RDF_NIL: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#nil";
 pub(crate) const RDFS_SUBCLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TERM_OBJECT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A borrowed, term-level view of a graph.
 #[derive(Clone, Copy)]
 pub struct GraphView<'g> {
@@ -86,9 +91,10 @@ impl<'g> GraphView<'g> {
     }
 
     /// Object ids of `(s, p, ?)` — id twin of [`Self::objects`], same row order.
-    pub(crate) fn objects_ids(&self, s: Id, p: Id) -> Vec<Id> {
+    pub(crate) fn object_ids(&self, s: Id, p: Id) -> impl ExactSizeIterator<Item = Id> + '_ {
         let scan = self.g.store().scan(&[Some(s), Some(p), None]);
-        scan.rows.iter().map(|r| scan.to_spo(r)[2]).collect()
+        // Own the scan so borrowed and decompressed rows can both stream.
+        (0..scan.rows.len()).map(move |i| scan.to_spo(&scan.rows[i])[2])
     }
 
     /// Subject ids of `(?, p, o)` — id twin of [`Self::subjects`], same row order.
@@ -122,6 +128,8 @@ impl<'g> GraphView<'g> {
     }
 
     pub fn objects(&self, s: &Term, p: &str) -> Vec<Term> {
+        #[cfg(test)]
+        TERM_OBJECT_LOOKUPS.with(|n| n.set(n.get() + 1));
         self.triples(Some(s), Some(p), None)
             .into_iter()
             .map(|[_, _, o]| o)

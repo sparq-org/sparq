@@ -16,6 +16,7 @@ use rustc_hash::FxHashMap;
 use spargebra::algebra::{Expression, Function, GraphPattern};
 use spargebra::term::GroundTerm;
 use spargebra::{Query, SparqlParser};
+use sparq_core::{dict::Id, Graph};
 use sparq_engine::PreparedQuery;
 use std::cell::Cell;
 
@@ -124,29 +125,160 @@ pub(crate) struct BatchedSparqlResult {
     pub(crate) failures: usize,
 }
 
-/// Keep the coverage rule with the groups it was used to build.
-pub(crate) struct SparqlBatch {
-    pub(crate) groups: FxHashMap<Term, BatchedSparqlResult>,
-    single_use: bool,
+/// A SELECT over an outgoing edge and an optional ground test on its
+/// object. With the subject fixed, the only free column is the object.
+/// Both the scan and the join on that column visit it in dictionary order.
+pub(crate) struct IndexedSelect {
+    predicate: Id,
+    required: Option<(Id, Id)>,
+    columns: SolutionColumns,
+    templates: Vec<Term>,
+}
+
+impl IndexedSelect {
+    fn plan(data: &Graph, query: &Query, constraint: &SparqlConstraint) -> Option<Self> {
+        use spargebra::term::{NamedNodePattern, TermPattern};
+        let Query::Select {
+            dataset: None,
+            pattern: GraphPattern::Project { inner, variables },
+            ..
+        } = query
+        else {
+            return None;
+        };
+        let GraphPattern::Bgp { patterns } = inner.as_ref() else {
+            return None;
+        };
+        let (edge, test) = match patterns.as_slice() {
+            [edge] => (edge, None),
+            [test, edge] if matches!(test.object, TermPattern::NamedNode(_)) => (edge, Some(test)),
+            [edge, test] => (edge, Some(test)),
+            _ => return None,
+        };
+        let (
+            TermPattern::Variable(subject),
+            NamedNodePattern::NamedNode(predicate),
+            TermPattern::Variable(object),
+        ) = (&edge.subject, &edge.predicate, &edge.object)
+        else {
+            return None;
+        };
+        if subject.as_str() != "this"
+            || object == subject
+            || variables.iter().any(|v| v != subject && v != object)
+        {
+            return None;
+        }
+        let required = if let Some(test) = test {
+            let (
+                TermPattern::Variable(v),
+                NamedNodePattern::NamedNode(p),
+                TermPattern::NamedNode(o),
+            ) = (&test.subject, &test.predicate, &test.object)
+            else {
+                return None;
+            };
+            if v != object {
+                return None;
+            }
+            Some((
+                data.id_of(&p.clone().into())?,
+                data.id_of(&o.clone().into())?,
+            ))
+        } else {
+            None
+        };
+        // Pre-binding adds ?this even when omitted. Hidden object variables
+        // must stay hidden from the message template and result mapping.
+        let columns = if variables.contains(object) {
+            SolutionColumns::new(&[subject.clone(), object.clone()])
+        } else {
+            SolutionColumns::new(std::slice::from_ref(subject))
+        };
+        Some(Self {
+            predicate: data.id_of(&predicate.clone().into())?,
+            required,
+            columns,
+            templates: crate::functions::messages(&constraint.node),
+        })
+    }
+
+    fn emit(
+        &self,
+        data: &Graph,
+        focus: &Term,
+        fid: Id,
+        constraint: &SparqlConstraint,
+        mut stamp: impl FnMut(ResultFields) -> ValidationResult,
+        out: &mut Vec<ValidationResult>,
+    ) {
+        let mut row = [None, None];
+        for object in crate::view::GraphView::new(data).object_ids(fid, self.predicate) {
+            if self
+                .required
+                .is_some_and(|(p, o)| !data.store().contains([object, p, o]))
+            {
+                continue;
+            }
+            row[0].get_or_insert_with(|| focus.clone());
+            if self.columns.names.len() == 2 {
+                row[1] = Some(data.dict().term(object));
+            }
+            if let Some(fields) =
+                self.columns
+                    .focus_fields(&mut row, focus, constraint, &self.templates)
+            {
+                out.push(stamp(fields));
+            }
+        }
+    }
+}
+
+/// Keep the coverage rule with the plan used for this focus set.
+pub(crate) enum SparqlBatch {
+    Indexed(IndexedSelect),
+    Grouped {
+        groups: FxHashMap<Term, BatchedSparqlResult>,
+        single_use: bool,
+    },
 }
 
 impl SparqlBatch {
+    #[cfg(test)]
+    pub(crate) fn groups(&self) -> &FxHashMap<Term, BatchedSparqlResult> {
+        let Self::Grouped { groups, .. } = self else {
+            panic!("expected a grouped batch");
+        };
+        groups
+    }
+
     /// Returns false for a focus that still needs per-focus evaluation.
     pub(crate) fn emit(
         &mut self,
+        data: &Graph,
         focus: &Term,
+        fid: Option<Id>,
         constraint: &SparqlConstraint,
         stamp: impl FnMut(ResultFields) -> ValidationResult,
         out: &mut Vec<ValidationResult>,
     ) -> bool {
-        let Some(group) = self.groups.get_mut(focus) else {
-            return self.single_use && is_ground(focus);
+        let (groups, single_use) = match self {
+            Self::Indexed(plan) => {
+                if let Some(id) = fid.or_else(|| data.id_of(focus)) {
+                    plan.emit(data, focus, id, constraint, stamp, out);
+                }
+                return true;
+            }
+            Self::Grouped { groups, single_use } => (groups, *single_use),
+        };
+        let Some(group) = groups.get_mut(focus) else {
+            return single_use && is_ground(focus);
         };
         // Record failures in the scope consuming the group, including revisits.
         for _ in 0..group.failures {
             crate::functions::record_failure(&constraint.node);
         }
-        if self.single_use {
+        if single_use {
             out.extend(group.results.drain(..).map(stamp));
         } else {
             out.extend(group.results.iter().cloned().map(stamp));
@@ -186,9 +318,7 @@ impl PreparedSparql {
         }))
     }
 
-    /// (sq-7d3dj.33.1) Whether this constraint may be evaluated for all
-    /// focus nodes in ONE batched execution (see the `batchable` field). A `false`
-    /// keeps the per-focus [`Self::evaluate`] path (still correct, just not sped up).
+    /// Whether this constraint can share a plan across the whole focus set.
     pub(crate) fn is_batchable(&self) -> bool {
         self.batchable
     }
@@ -197,9 +327,7 @@ impl PreparedSparql {
     /// [`ValidationResult`] per solution. `make_result` lets the caller stamp the
     /// shape-owned fields (source shape/component, severity, shape messages).
     ///
-    /// This is the per-focus path. [`Self::evaluate_batch`] runs the identical
-    /// mapping for ALL focus nodes in ONE execution when [`Self::is_batchable`];
-    /// both share [`SolutionColumns::fields`] so their reports are byte-for-byte identical.
+    /// This and [`Self::evaluate_batch`] share [`SolutionColumns::fields`].
     pub(crate) fn evaluate(
         &self,
         data: &sparq_core::Graph,
@@ -240,20 +368,13 @@ impl PreparedSparql {
         let messages = crate::functions::messages(&constraint.node);
         let columns = SolutionColumns::new(&result.vars);
         for mut row in result.rows {
-            if columns.failure(&row) {
-                crate::functions::record_failure(&constraint.node);
-                continue;
+            if let Some(fields) = columns.focus_fields(&mut row, focus, constraint, &messages) {
+                out.push(make_result(fields));
             }
-            out.push(make_result(columns.fields(
-                &mut row,
-                Some(focus),
-                &messages,
-                constraint.message.as_deref(),
-            )));
         }
     }
 
-    /// Group solutions by focus, leaving shape-owned fields for the report walk.
+    /// Plan direct focus lookups or group solutions for the report walk.
     /// A single-use batch covers every ground target implicitly. Reusable batches
     /// need explicit empty groups to distinguish nested non-targets from targets.
     pub(crate) fn evaluate_batch(
@@ -263,6 +384,11 @@ impl PreparedSparql {
         constraint: &SparqlConstraint,
         single_use: bool,
     ) -> SparqlBatch {
+        if single_use && foci.iter().all(|f| matches!(f, Term::NamedNode(_))) {
+            if let Some(plan) = IndexedSelect::plan(data, self.query.query(), constraint) {
+                return SparqlBatch::Indexed(plan);
+            }
+        }
         let mut grouped: FxHashMap<Term, BatchedSparqlResult> = FxHashMap::default();
         let ground: Vec<&Term> = foci.iter().filter(|f| is_ground(f)).collect();
         if !single_use {
@@ -303,7 +429,7 @@ impl PreparedSparql {
                 }
             }
         }
-        SparqlBatch {
+        SparqlBatch::Grouped {
             groups: grouped,
             single_use,
         }
@@ -337,6 +463,22 @@ impl SolutionColumns {
         matches!(self.failure.and_then(|i| row.get(i)), Some(Some(Term::Literal(value)))
             if value.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#boolean"
                 && matches!(value.value(), "true" | "1"))
+    }
+
+    /// Map a solution while validating its focus. Grouped solutions must
+    /// instead defer failures until the corresponding focus is visited.
+    fn focus_fields(
+        &self,
+        row: &mut [Option<Term>],
+        focus: &Term,
+        constraint: &SparqlConstraint,
+        templates: &[Term],
+    ) -> Option<ResultFields> {
+        if self.failure(row) {
+            crate::functions::record_failure(&constraint.node);
+            return None;
+        }
+        Some(self.fields(row, Some(focus), templates, constraint.message.as_deref()))
     }
 
     /// SHACL §5.2.2 and §6.3 share the same solution mapping. A single-focus
@@ -3398,9 +3540,8 @@ mod tests {
             iri("http://example.org/d"),
         ];
         let before = exec_count();
-        let grouped = prepared
-            .evaluate_batch(&data, &foci, &constraint, false)
-            .groups;
+        let batch = prepared.evaluate_batch(&data, &foci, &constraint, false);
+        let grouped = batch.groups();
         // Anti-vacuity: ONE execution for four focus nodes (not four).
         assert_eq!(
             exec_count() - before,
@@ -3447,7 +3588,7 @@ mod version_tests {
             assert_eq!(out.len(), count);
             let batched =
                 prepared.evaluate_batch(&graph, std::slice::from_ref(&focus), &constraint, false);
-            assert_eq!(batched.groups[&focus].results.len(), count);
+            assert_eq!(batched.groups()[&focus].results.len(), count);
             let PreparedValidator::Select(query) = PreparedValidator::build(&select, false).unwrap() else { panic!("SELECT validator") };
             out.clear();
             select_validate(

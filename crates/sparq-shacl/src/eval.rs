@@ -119,11 +119,8 @@ pub(crate) fn validate_graph(
     let mut out = Vec::new();
     for &sid in &shapes.targeted {
         // (sq-7d3dj.33.1) Enumerate this shape's focus nodes ONCE, then
-        // batch-evaluate its `sh:sparql` constraints over the whole focus set in a
-        // single query each (instead of re-running the full query per focus node —
-        // the O(N_focus × full-query) quadratic root cause). `validate_shape` then
-        // drains the primed per-focus results; a non-batchable constraint or a
-        // nested/data-graph focus falls back to the per-focus path unchanged.
+        // prepare its indexed or grouped `sh:sparql` plan for the focus walk.
+        // Non-batchable constraints and uncovered foci use individual queries.
         let FocusNodes { terms: foci, ids } = v.focus_nodes(sid);
         let shape = &shapes.shapes[sid];
         if !v.has_shape_conditions(sid) {
@@ -282,16 +279,19 @@ type ValueSignature = Vec<Vec<String>>;
 /// A target conflicts only if another target owns its key. A value outside
 /// the target set (e.g. reached via a property path) can match any owner.
 struct UniqueKeys {
+    predicates: Vec<Option<Id>>,
     owners: FxHashMap<ValueSignature, usize>,
     repeated: Vec<bool>,
 }
 
 impl UniqueKeys {
     fn build(data: &GraphView, positions: &FxHashMap<Term, usize>, props: &[String]) -> Self {
+        // Keep missing predicates as empty slots in a composite key.
+        let predicates: Vec<_> = props.iter().map(|p| data.pred_id(p)).collect();
         let mut owners = FxHashMap::default();
         let mut repeated = vec![false; positions.len()];
         for (node, &index) in positions {
-            let key = value_signature(data, node, props);
+            let key = value_signature(data, node, &predicates);
             if key.iter().all(Vec::is_empty) {
                 continue;
             }
@@ -300,7 +300,11 @@ impl UniqueKeys {
                 repeated[index] = true;
             }
         }
-        Self { owners, repeated }
+        Self {
+            predicates,
+            owners,
+            repeated,
+        }
     }
 }
 
@@ -702,9 +706,8 @@ impl<'a> Validator<'a> {
             return false;
         };
         self.data
-            .objects_ids(v, tp)
-            .iter()
-            .any(|t| closure.set.contains(t))
+            .object_ids(v, tp)
+            .any(|t| closure.set.contains(&t))
     }
 
     /// The same BFS class order and first-seen subject order as
@@ -2255,7 +2258,7 @@ impl<'a> Validator<'a> {
             // on a property shape sees `values` only through the query (e.g. by
             // re-traversing sh:path inside the SELECT), which matches the spec —
             // the constraint is responsible for its own value selection.
-            Component::Sparql(idx) => self.eval_sparql(sid, focus, *idx, out),
+            Component::Sparql(idx) => self.eval_sparql(sid, focus, fid, *idx, out),
             // SHACL §6: a SPARQL-based constraint COMPONENT that
             // activated on this shape. ASK validators run per value node
             // (ASK=false → violation); SELECT validators run per focus node
@@ -2398,15 +2401,9 @@ impl<'a> Validator<'a> {
         }
     }
 
-    /// (sq-7d3dj.33.1) Batch-evaluates shape `sid`'s `sh:sparql`
-    /// constraints over ALL its focus nodes in ONE execution each, priming
-    /// [`Self::sparql_batch`] for the per-focus drain in [`Self::eval_sparql`]. This
-    /// replaces the O(N_focus × full-query) per-focus re-execution with O(1) queries
-    /// (chunked at 10 000 foci) — the quadratic root cause fixed by this bead. A
-    /// constraint that is NOT batchable (a top-level `LIMIT`/`OFFSET`, a `GROUP
-    /// BY`/aggregate not keyed on `$this`, or `REDUCED` — see
-    /// `crate::sparql::PreparedSparql::is_batchable`) is left unprimed and falls back
-    /// to the per-focus path unchanged.
+    /// Prime a constraint for the whole focus set. An indexed projection
+    /// scans at the point of emission. Other batchable constraints group
+    /// solutions from VALUES queries for the same walk.
     fn prime_sparql_batch(&mut self, sid: usize, foci: &[Term]) {
         // (sq-7d3dj.33.1) Test-only knob so the in-crate differential test
         // can force the per-focus path and diff its report against the batched one.
@@ -2455,6 +2452,7 @@ impl<'a> Validator<'a> {
         &mut self,
         sid: usize,
         focus: &Term,
+        fid: Option<Id>,
         idx: usize,
         out: &mut Vec<ValidationResult>,
     ) {
@@ -2464,7 +2462,7 @@ impl<'a> Validator<'a> {
         if self
             .sparql_batch
             .get_mut(&(sid, idx))
-            .is_some_and(|batch| batch.emit(focus, constraint, stamp, out))
+            .is_some_and(|batch| batch.emit(self.data.graph(), focus, fid, constraint, stamp, out))
         {
             return;
         }
@@ -2680,7 +2678,7 @@ impl<'a> Validator<'a> {
                 Some(&index) => keys.repeated[index],
                 None => keys
                     .owners
-                    .contains_key(&value_signature(&self.data, v, props)),
+                    .contains_key(&value_signature(&self.data, v, &keys.predicates)),
             })
             .count();
         for _ in 0..conflicts {
@@ -2951,16 +2949,19 @@ fn iri_set_message(label: &str, iris: &[String]) -> String {
 /// listed property (IN ORDER), the SORTED, deduplicated set of its data-graph
 /// values (rendered as terms). Two nodes share a key iff their signatures are
 /// equal — exact term match, so `"04"^^xsd:byte` ≠ `"4"^^xsd:integer`.
-fn value_signature(data: &GraphView, node: &Term, props: &[String]) -> ValueSignature {
+fn value_signature(data: &GraphView, node: &Term, predicates: &[Option<Id>]) -> ValueSignature {
     #[cfg(test)]
     KEY_READS.with(|n| n.set(n.get() + 1));
-    props
+    let subject = data.id_of(node);
+    predicates
         .iter()
-        .map(|p| {
-            let mut vs: Vec<String> = data
-                .objects(node, p)
-                .iter()
-                .map(|t| t.to_string())
+        .map(|&predicate| {
+            let (Some(s), Some(p)) = (subject, predicate) else {
+                return Vec::new();
+            };
+            let mut vs: Vec<_> = data
+                .object_ids(s, p)
+                .map(|o| data.term_of(o).to_string())
                 .collect();
             vs.sort();
             vs.dedup();
@@ -3622,6 +3623,7 @@ mod tests {
             ("", "(ex:k ex:scope)", 2),
             ("", "ex:k, (ex:k ex:scope)", 5),
             ("", "ex:missing", 0),
+            ("", "(ex:missing ex:k)", 3),
             ("sh:path ex:link ;", "(ex:k ex:scope)", 3),
             ("sh:path ex:absent ;", "ex:k", 0),
         ] {
@@ -3646,14 +3648,29 @@ mod tests {
                     let Component::UniqueValuesFor(props) = component else {
                         unreachable!()
                     };
+                    // Independent term-level oracle for the indexed projection.
+                    let signature = |node| -> ValueSignature {
+                        props
+                            .iter()
+                            .map(|p| {
+                                let mut terms: Vec<_> = v
+                                    .data
+                                    .objects(node, p)
+                                    .iter()
+                                    .map(ToString::to_string)
+                                    .collect();
+                                terms.sort();
+                                terms.dedup();
+                                terms
+                            })
+                            .collect()
+                    };
                     for value in &values {
                         indexed = targets.len();
                         outside += usize::from(!targets.contains(value));
-                        let key = value_signature(&v.data, value, props);
+                        let key = signature(value);
                         if key.iter().any(|part| !part.is_empty())
-                            && targets
-                                .iter()
-                                .any(|t| t != value && value_signature(&v.data, t, props) == key)
+                            && targets.iter().any(|t| t != value && signature(t) == key)
                         {
                             reference.push(focus);
                         }
@@ -3661,6 +3678,7 @@ mod tests {
                 }
             }
             assert_eq!(reference.len(), expected);
+            let lookups = crate::view::TERM_OBJECT_LOOKUPS.with(Cell::get);
             let before = KEY_READS.with(Cell::get);
             let report = crate::validate_with_model(&data, &model);
             let reads = KEY_READS.with(Cell::get) - before;
@@ -3669,6 +3687,11 @@ mod tests {
             let actual: Vec<_> = report.results.iter().map(|r| &r.focus_node).collect();
             assert_eq!(actual, reference, "{path} {keys}");
             assert_eq!(reads, indexed * shape.components.len() + outside);
+            assert_eq!(
+                crate::view::TERM_OBJECT_LOOKUPS.with(Cell::get),
+                lookups,
+                "{path} {keys}"
+            );
         }
     }
 
@@ -3744,6 +3767,106 @@ mod tests {
     }
 
     #[test]
+    fn indexed_projection_matches_batched_select_in_focus_order() {
+        let data = ttl(r#"ex:a ex:p ex:y, ex:x, ex:z ; ex:b true, false .
+               ex:b ex:p ex:x ; ex:b "value"@fr . ex:c ex:p ex:z .
+               ex:x ex:q ex:yes . ex:y ex:q ex:yes . ex:z ex:q ex:no .
+               ex:outside ex:p ex:y . ex:a ex:link ex:a ; ex:term _:n, 3, "3" .
+               _:n ex:p ex:y . ex:b ex:link _:n ."#);
+        for (select, indexed, count) in [
+            ("SELECT $this ?value WHERE { $this ex:p ?value }", true, 5),
+            (
+                "SELECT ?value WHERE { $this ex:p ?value . ?value ex:q ex:yes }",
+                true,
+                3,
+            ),
+            (
+                "SELECT ?value WHERE { ?value ex:q ex:yes . $this ex:p ?value }",
+                true,
+                3,
+            ),
+            ("SELECT $this WHERE { $this ex:p ?value }", true, 5),
+            ("SELECT ?value WHERE { $this ex:term ?value }", true, 3),
+            ("SELECT ?path $this WHERE { $this ex:p ?path }", true, 5),
+            (
+                "SELECT $this ?message WHERE { $this ex:b ?message }",
+                true,
+                3,
+            ),
+            ("SELECT ?failure WHERE { $this ex:b ?failure }", true, 2),
+            (
+                "SELECT $this ?value WHERE { $this ex:p ?value } ORDER BY DESC(?value)",
+                false,
+                5,
+            ),
+            (
+                "SELECT DISTINCT $this WHERE { $this ex:p ?value }",
+                false,
+                3,
+            ),
+            ("SELECT $this WHERE { $this ex:link $this }", false, 1),
+            ("SELECT $this WHERE { $this ?p ex:x }", false, 2),
+            ("SELECT $this WHERE { $this ex:p ex:x }", false, 2),
+            (
+                "SELECT $this ?value WHERE { $this ex:p ?value . $this ex:q ex:yes }",
+                false,
+                0,
+            ),
+            (
+                "SELECT $this ?value WHERE { $this ex:p ?value . ?value ex:q ?kind }",
+                false,
+                5,
+            ),
+            (
+                "SELECT $this ?value WHERE { $this ex:p ?value FILTER (?value = ex:x) }",
+                false,
+                2,
+            ),
+            ("SELECT $this ?value WHERE { $this ex:p ?other }", false, 5),
+            ("SELECT $this ?value WHERE { ?s ex:p ?value }", false, 28),
+            (
+                "SELECT $this WHERE { $this ex:p ?value . ?value ex:q ex:yes . ?value ex:q ex:no }",
+                false,
+                0,
+            ),
+            (
+                "SELECT $this ?value FROM <urn:empty> WHERE { $this ex:p ?value }",
+                false,
+                0,
+            ),
+        ] {
+            let validate = |extra: &str| {
+                let shapes = ttl(&format!(
+                    r#"ex:S sh:targetNode ex:c, ex:a, ex:missing, ex:b ; {extra} sh:sparql ex:Q .
+                       ex:Q sh:message "focus {{$this}}, value {{?value}}, path {{?path}}"@en ;
+                         sh:select """PREFIX ex: <urn:ex:> {select}""" ."#
+                ));
+                let model = ShapesModel::parse(&shapes);
+                let before = crate::sparql::exec_count();
+                let report = crate::validate_with_model(&data, &model);
+                (report, crate::sparql::exec_count() - before)
+            };
+            // An additional satisfied component forces the reusable VALUES batch.
+            let (reference, queries) = validate("sh:nodeKind sh:IRI ;");
+            assert_eq!(queries, 1, "{select}");
+            assert_eq!(reference.results.len(), count, "{select}");
+            let (actual, queries) = validate("");
+            assert_eq!(format!("{actual:?}"), format!("{reference:?}"), "{select}");
+            assert_eq!(queries, u64::from(!indexed), "{select}");
+        }
+
+        // Blank targets need the existing non-ground pre-binding fallback.
+        let shapes = ttl(r#"ex:S sh:targetObjectsOf ex:link ; sh:sparql ex:Q .
+             ex:Q sh:select "SELECT ?value WHERE { $this <urn:ex:p> ?value }" ."#);
+        let before = crate::sparql::exec_count();
+        let report = crate::validate(&data, &shapes);
+        assert_eq!(crate::sparql::exec_count() - before, 2);
+        assert_eq!(report.results.len(), 4);
+        let reference = with_sparql_batching_disabled(|| crate::validate(&data, &shapes));
+        assert_eq!(format!("{report:?}"), format!("{reference:?}"));
+    }
+
+    #[test]
     fn sparse_sparql_batches_distinguish_empty_and_uncovered_foci() {
         // b has no solutions. The blank target cannot go in VALUES. Only
         // recursive validation reaches c, which is outside the target set.
@@ -3764,7 +3887,7 @@ mod tests {
             let mut v = Validator::new(&data, &model, SeverityPolicy::Shacl12);
             let foci = v.focus_nodes(sid).terms;
             v.prime_sparql_batch(sid, &foci);
-            let batch = &v.sparql_batch.values().next().unwrap().groups;
+            let batch = v.sparql_batch.values().next().unwrap().groups();
             assert_eq!(batch.len(), groups, "{extra}");
             assert_eq!(batch.values().map(|b| b.failures).sum::<usize>(), 1);
 
@@ -3800,7 +3923,7 @@ mod tests {
             for focus in &foci {
                 v.validate_shape(sid, focus, &mut results);
             }
-            let group = &v.sparql_batch.values().next().unwrap().groups;
+            let group = v.sparql_batch.values().next().unwrap().groups();
             assert_eq!(
                 group.values().map(|b| b.results.len()).sum::<usize>(),
                 remaining

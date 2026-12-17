@@ -379,20 +379,18 @@ let shapes = Graph::load_str(r#"
 let report = sparq_shacl::validate(&data, &shapes);   // source_component ends with "SPARQLConstraintComponent"
 ```
 
-*Focus-node batching (perf, sq-7d3dj.33.1).* Semantically each `sh:sparql` constraint
-is "run per focus node", but the engine evaluates it for **all** of a shape's focus
-nodes in ONE query: a single multi-row `VALUES ?this { … }` is injected (chunked at
-10 000 foci), executed once, and the solution rows are grouped by `?this` to build the
-per-focus results. This replaces the old O(N_focus × full-query) per-focus loop (which
-re-materialised the whole BGP for every focus node — quadratic) with O(1) queries per
-shape; the report is byte-for-byte identical. A constraint whose TOP-level form is
-NOT per-focus-equivalent — a `LIMIT`/`OFFSET`, a `GROUP BY`/aggregate not keyed on
-`$this` (an implicit single group or `GROUP BY ?other`), or `REDUCED` — falls back to
-the per-focus path automatically. Queries with subqueries, EXISTS or nested
-solution modifiers also use the per-focus path, as do queries using
-`$currentShape` or `$shapesGraph`. `sparq_shacl::sparql_constraint_executions()`
-exposes a per-thread `sh:sparql` query-execution counter (snapshot the delta across a
-`validate` call) so a perf guard can assert the batched path fired.
+*Focus-node batching (sq-7d3dj.33.1).* For a shape with multiple IRI targets
+and a sole `sh:sparql` constraint, a plain projection over `$this <p> ?object`
+can read the graph index directly. A second triple `?object <q> <constant>`
+can test membership with fixed IRIs. The same solution mapping handles
+messages, paths, failures and repeated results, even when the projection
+omits the object. This applies to the default graph without a dataset clause.
+
+Other eligible queries use a multi-row `VALUES ?this` table and group solutions
+by focus. The validator uses individual queries for unbatchable cases such as
+a top-level `LIMIT`, global aggregates, `REDUCED`, `$currentShape` or `$shapesGraph`.
+Compare `sparq_shacl::sparql_constraint_executions()` before and after validation
+on the same thread to count engine calls. Direct index lookups contribute zero.
 
 **SHACL-1.2 core constraints (always on, no feature flag).** The disjunctive
 *set* spellings of `sh:datatype` / `sh:nodeKind` — `sh:datatype ( xsd:string
