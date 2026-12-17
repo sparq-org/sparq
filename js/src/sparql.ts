@@ -50,8 +50,8 @@ export function termFromSparqlJson(term: SparqlJsonTerm): RDF.Term {
  * engine's chunk sequence concatenates to one valid document): feed chunks
  * with `push()`, get back the solution rows completed by each chunk. Holds at
  * most one chunk plus a partial row in memory — never the whole document.
- * Rows are extracted with a string-aware brace scanner, so it stays correct
- * even if a future engine splits a chunk mid-row.
+ * Parse whole-row chunks in one batch. For arbitrary splits a string-aware
+ * scanner emits the completed rows and keeps the unfinished one.
  */
 export class SparqlJsonRowsParser {
   #buf = '';
@@ -79,6 +79,26 @@ export class SparqlJsonRowsParser {
       }
       this.#buf = this.#buf.slice(start + '"bindings":['.length);
       this.#inBindings = true;
+    }
+    // queryChunks flushes after a row, with the comma on the next chunk.
+    // A brace alone cannot prove alignment (it may close a term or be text).
+    // Only consume the buffer if the entire candidate parses as row objects.
+    const buf = this.#buf;
+    const start = buf[0] === ',' ? 1 : 0;
+    const final = buf.endsWith(']}}');
+    const end = final ? buf.length - 3 : buf.length;
+    if (buf[start] === '{' && buf[end - 1] === '}') {
+      try {
+        const rows = JSON.parse(`[${buf.slice(start, end)}]`) as Record<string, SparqlJsonTerm>[];
+        if (rows.every((row) => row !== null && typeof row === 'object' && !Array.isArray(row))) {
+          this.#buf = '';
+          this.#done = final;
+          return rows;
+        }
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
+        // A partial last row and malformed JSON are distinguished by the scanner.
+      }
     }
     return this.#scanRows();
   }

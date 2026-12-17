@@ -137,8 +137,9 @@ type MatchTerm = RDF.Term | null | undefined;
 /** One SPARQL-JSON solution row as an RDF/JS `Bindings`. */
 function bindingsFromRow(row: Record<string, SparqlJsonTerm>): Bindings {
   const entries: [RDF.Variable, RDF.Term][] = [];
-  for (const [name, term] of Object.entries(row)) {
-    entries.push([new Variable(name), termFromSparqlJson(term)]);
+  // Avoid a temporary [name, term] pair per bound variable.
+  for (const name of Object.keys(row)) {
+    entries.push([new Variable(name), termFromSparqlJson(row[name]!)]);
   }
   return new Bindings(entries);
 }

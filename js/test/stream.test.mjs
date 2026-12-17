@@ -34,18 +34,28 @@ test('queryJsonChunks concatenates byte-identically to queryJson, in >1 chunk', 
   assert.equal(chunks.join(''), store.queryJson(sparql));
 });
 
-test('queryBindingsStream yields repeatable cursor results', async () => {
+test('queryBindingsStream decodes repeatable cursor results in batches', async (t) => {
   const store = await load();
   const sparql = 'SELECT ?s ?name ?i WHERE { ?s <http://ex/name> ?name ; <http://ex/index> ?i } ORDER BY ?s';
+  const chunks = [...store.queryJsonChunks(sparql)];
+  const expected = JSON.parse(chunks.join('')).results.bindings;
+  const parse = t.mock.method(JSON, 'parse');
   const materialised = [...store.queryBindingsStream(sparql)];
+  parse.mock.restore();
   assert.equal(materialised.length, N);
+  assert.ok(parse.mock.callCount() <= chunks.length, 'at most one JSON parse per complete chunk');
 
   let i = 0;
   for (const row of store.queryBindingsStream(sparql)) {
     assert.ok(row.equals(materialised[i]), `row ${i} differs`);
+    assert.deepEqual(
+      [...row].map(([v, term]) => [v.value, term.value]),
+      Object.entries(expected[i]).map(([name, term]) => [name, term.value]),
+    );
     i++;
   }
   assert.equal(i, N);
+  store.free();
 });
 
 test('queryBindings returns an RDF/JS ResultStream with the same bindings as the cursor', async () => {
@@ -284,4 +294,51 @@ test('SparqlJsonRowsParser is chunk-boundary-agnostic (split mid-row, mid-head)'
   assert.deepEqual(ask.push('{"head":{},"bool'), []);
   assert.deepEqual(ask.push('ean":true}'), []);
   assert.equal(ask.boolean, true);
+});
+
+test('SparqlJsonRowsParser decodes complete batches and falls back on split rows', (t) => {
+  const rows = [
+    {},
+    { s: { type: 'uri', value: 'http://example.org/名' } },
+    { s: { type: 'bnode', value: 'a' }, o: { type: 'literal', value: 'a]}},"\\\n🙂{' } },
+    { ['__proto__']: { type: 'literal', value: 'text', 'xml:lang': 'en', 'its:dir': 'ltr' } },
+    {},
+  ];
+  let doc = '{"head":{"vars":["s","o","__proto__"]},"results":{"bindings":[';
+  const ends = [];
+  for (const row of rows) {
+    if (ends.length) doc += ',';
+    doc += JSON.stringify(row);
+    ends.push(doc.length);
+  }
+  doc += ']}}';
+
+  // At every split, even inside escapes or right after a nested closing brace,
+  // return exactly the complete rows in the first push, then the remaining rows.
+  for (let split = 0; split <= doc.length; split++) {
+    const parser = new SparqlJsonRowsParser();
+    const completed = ends.filter((end) => end <= split).length;
+    assert.deepEqual(parser.push(doc.slice(0, split)), rows.slice(0, completed), `first at ${split}`);
+    assert.deepEqual(parser.push(doc.slice(split)), rows.slice(completed), `rest at ${split}`);
+  }
+
+  // The engine emits whole rows. Batch them without waiting for a later push.
+  const parser = new SparqlJsonRowsParser();
+  const parse = t.mock.method(JSON, 'parse');
+  assert.deepEqual(parser.push(doc.slice(0, ends[1])), rows.slice(0, 2));
+  assert.equal(parse.mock.callCount(), 1);
+  assert.deepEqual(parser.push(doc.slice(ends[1], ends[3])), rows.slice(2, 4));
+  assert.equal(parse.mock.callCount(), 2);
+  assert.deepEqual(parser.push(doc.slice(ends[3])), rows.slice(4));
+  assert.equal(parse.mock.callCount(), 3);
+  parse.mock.restore();
+
+  // A syntactically valid JSON array can still contain non-row values.
+  for (const invalid of ['null', 'false', '[]', '2', '"str"']) {
+    const malformed = new SparqlJsonRowsParser();
+    assert.throws(
+      () => malformed.push(`{"head":{},"results":{"bindings":[{},${invalid},{}]}}`),
+      /unexpected .* in bindings array/,
+    );
+  }
 });
