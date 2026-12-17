@@ -940,12 +940,21 @@ fn indexed_proofs_cover_padded_and_full_selections() {
                     doc += "<urn:s> <urn:payments:account> <urn:row0-1> .\n";
                 }
                 if full {
+                    if i == 1 {
+                        // A second permitted edge to the first endpoint.
+                        // Negated property paths return the endpoint once.
+                        doc += "<urn:s> <urn:another> <urn:row0-1> .\n";
+                    }
                     for j in 0..7 {
                         doc += &format!("<urn:s> <urn:item> <urn:obj{i}-{j}> .\n");
                     }
                     for j in 0..8 {
-                        doc +=
-                            &format!("<urn:nonempty{i}-{j}> <urn:payments:absent> <urn:item> .\n");
+                        // Repeat one triple across credentials. The default
+                        // graph merges it before COUNT evaluates the bag.
+                        let source = if i == 1 && j == 0 { 0 } else { i };
+                        doc += &format!(
+                            "<urn:nonempty{source}-{j}> <urn:payments:absent> <urn:item> .\n"
+                        );
                     }
                 } else {
                     doc += "<urn:s> <urn:payments:amount> <urn:excluded> .\n";
@@ -1009,7 +1018,7 @@ fn indexed_proofs_cover_padded_and_full_selections() {
             );
             assert_eq!(bag(&s.rows), bag(&plain.rows));
             if count {
-                let n = if docs.len() == 1 { 0 } else { 32 };
+                let n = if docs.len() == 1 { 0 } else { 31 };
                 assert_eq!(s.rows, vec![vec![Some(oxrdf::Literal::from(n).into())]]);
                 s.rows[0][0] = Some(oxrdf::Literal::from(n + 1).into());
             } else {

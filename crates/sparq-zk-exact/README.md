@@ -92,9 +92,10 @@ BN254's classical strength limits active soundness. The passive hiding target fo
 The default `fast-prover` feature selects portable Rust. Disable defaults on `sparq-zk-exact` or its [answers adapter](../../skills/zk-answers/references/exact-prover.md) for stock arkworks. Cargo unifies features across dependencies.
 Check `sparq_zk_exact::PROVER` or the routing benchmark's `prover` field (`portable` or `arkworks`). The setup, proof encoding and arkworks verifier are identical.
 
-Portable tables are bound to the validated key and matching local matrices. Only transforms for identical public domains are shared across keys. Internal MSMs assume the checked lengths. Edwards hints check the key point. Setup uses the original gadgets.
-Both paths check every constraint before proving and self-verify before consent. For each proof SHAKE256 mixes mandatory fresh OS entropy with the private assignment hash, public input and key digest, then samples two field elements by rejection.
-Restoring all inputs including the entropy can still repeat the blinders. Protect the OS generator and avoid cloning live prover state.
+Portable tables are bound to the validated key and matching local matrices. Only transforms for identical public domains are shared across keys. MSMs reject length mismatches. Edwards hints check the key point. Setup uses the original gadgets.
+Both paths check every constraint before proving and self-verify before consent. SHAKE256 binds fresh OS entropy to the private assignment hash, public input, verifier pin and complete artifact digest.
+Each Groth16 blinder adds its own independent, rejection-sampled OS field mask to a hedge output. With ideal OS draws the pair is exactly uniform even given the hedge, as required by the honest proof byte argument.
+Entropy failures and exhausted retries abort proving. The hedge alone offers only computational protection under entropy reuse. Restoring all inputs including the OS draws can repeat the blinders.
 
 **Both provers are variable-time.** Scalar classes, signed window digits, bucket accesses and exceptional point additions affect timing and memory access. A local observer may learn private information.
 The portable prover chooses window widths from public bases, batches doublings, skips zeros and groups signed units. It never hashes private scalars for lookup. Use an isolated holder process. Clearing assignment and scalar buffers cannot guarantee erasure of all temporary copies.

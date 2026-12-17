@@ -1,5 +1,6 @@
 //! Signed Booth Pippenger. A bucket holds one unpaired point. Two matching
 //! points form an independent job, so repeated hits never race an in-flight sum.
+use crate::{Error, Result};
 use ark_bn254::{Fq, Fq2, Fr};
 use ark_ec::{
     short_weierstrass::{Affine, Projective, SWCurveConfig},
@@ -267,16 +268,25 @@ where
     }
     b.weighted(w)
 }
-fn msm<P: SWCurveConfig>(points: &[Affine<P>], s: &[Scalar], w: usize) -> Projective<P>
+#[cfg(test)]
+thread_local! {
+    static LAST_WINDOW: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+fn msm<P: SWCurveConfig>(points: &[Affine<P>], s: &[Scalar], w: usize) -> Result<Projective<P>>
 where
     P::BaseField: Denominator,
 {
-    assert_eq!(points.len(), s.len());
+    if points.len() != s.len() || !(8..=14).contains(&w) {
+        return Err(Error::Plan);
+    }
+    #[cfg(test)]
+    LAST_WINDOW.set(Some((points.len(), w)));
     let wins = (0..255usize.div_ceil(w))
         .into_par_iter()
         .map(|k| ordinary_window(points, s, w, k * w))
         .collect::<Vec<_>>();
-    combine(&wins, w)
+    Ok(combine(&wins, w))
 }
 
 // Public sparsity only. For each proof, group zero and signed unit scalars
@@ -284,6 +294,7 @@ where
 // keyed by private scalars, no probes for equality across witness entries.
 pub(super) struct Query {
     indices: Box<[usize]>,
+    len: usize,
     w: usize,
 }
 
@@ -297,6 +308,7 @@ impl Query {
         // Size the buckets once from public bases, before wallet access.
         Self {
             w: width(indices.len()),
+            len: bases.len(),
             indices,
         }
     }
@@ -309,11 +321,13 @@ impl Query {
         &self,
         bases: &[Affine<P>],
         scalars: &[Scalar],
-    ) -> Projective<P>
+    ) -> Result<Projective<P>>
     where
         P::BaseField: Denominator,
     {
-        assert_eq!(bases.len(), scalars.len());
+        if bases.len() != self.len || scalars.len() != self.len {
+            return Err(Error::Plan);
+        }
         let mut units = Projective::<P>::zero();
         let mut points = Vec::with_capacity(self.indices.len());
         let mut digits = zeroize::Zeroizing::new(Vec::with_capacity(self.indices.len()));
@@ -332,9 +346,9 @@ impl Query {
             }
         }
         if points.is_empty() {
-            return units;
+            return Ok(units);
         }
-        units + msm(&points, &digits, self.w)
+        Ok(units + msm(&points, &digits, self.w)?)
     }
 }
 
@@ -378,11 +392,12 @@ mod tests {
                 for count in [1400, 1401, points.len()] {
                     let mut digits = vec![Scalar([0; 4]); points.len()];
                     digits[..count].fill(Scalar::from_fr(Fr::from(512)));
+                    LAST_WINDOW.set(None);
                     assert_eq!(
-                        query.run(&points, &digits),
+                        query.run(&points, &digits).unwrap(),
                         g * Fr::from((count * 512) as u64)
                     );
-                    assert_eq!(query.w, 10);
+                    assert_eq!(LAST_WINDOW.take(), Some((count, 10)));
                 }
                 let mut single = [g];
                 let mut jobs = Vec::new();
@@ -459,13 +474,17 @@ mod tests {
                 );
                 let q = Query::new(&bases);
                 let expected = <$group>::msm(&bases, &x).unwrap();
-                assert_eq!(q.run(&bases, &digits), expected);
+                assert_eq!(q.run(&bases, &digits).unwrap(), expected);
+                assert_eq!(q.run(&bases, &digits[1..]), Err(Error::Plan));
+                assert_eq!(q.run(&bases[1..], &digits[1..]), Err(Error::Plan));
+                assert_eq!(msm(&bases, &digits[1..], 8), Err(Error::Plan));
+                assert_eq!(msm(&bases, &digits, 0), Err(Error::Plan));
                 assert_eq!(
-                    q.run(&bases, &vec![Scalar([0; 4]); x.len()]),
+                    q.run(&bases, &vec![Scalar([0; 4]); x.len()]).unwrap(),
                     <$group>::ZERO
                 );
                 for w in [8, 10, 11, 12, 13, 14] {
-                    assert_eq!(msm(&bases, &digits, w), expected);
+                    assert_eq!(msm(&bases, &digits, w).unwrap(), expected);
                 }
                 bases
             }};

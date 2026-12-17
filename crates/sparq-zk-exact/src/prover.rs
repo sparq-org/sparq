@@ -104,12 +104,13 @@ impl Prover {
         let z = Zeroizing::new(
             relation.assign_with(key.template.variables, matches!(self, Self::Portable(_)))?,
         );
-        let (r, s) = coins::fresh(&z, &key.digest())?;
-        self.blinded(key, &z, r, s)
+        let coins = coins::fresh(&z, key)?;
+        self.blinded(key, &z, &coins)
     }
 
     // Only this module's differential tests can supply the coins directly.
-    fn blinded(&self, key: &Approved, z: &[Fr], r: Fr, s: Fr) -> Result<Proof<Bn254>> {
+    fn blinded(&self, key: &Approved, z: &[Fr], coins: &[Fr; 2]) -> Result<Proof<Bn254>> {
+        let [r, s] = coins;
         let t = &key.template;
         let pk = &key.pk;
         match self {
@@ -117,8 +118,8 @@ impl Prover {
                 t.check(z)?;
                 Ok(Groth16::<Bn254>::create_proof_with_reduction_and_matrices(
                     pk,
-                    r,
-                    s,
+                    *r,
+                    *s,
                     &t.matrices,
                     2,
                     t.matrices[0].len(),
@@ -140,10 +141,11 @@ impl Prover {
                         .map(|&x| msm::Scalar::from_fr(x))
                         .collect::<Vec<_>>(),
                 );
-                let a = plan.a.run(&pk.a_query, &scalars) + pk.vk.alpha_g1 + pk.delta_g1 * r;
-                let b1 = plan.b.run(&pk.b_g1_query, &scalars) + pk.beta_g1;
-                let b2 = plan.b2.run(&pk.b_g2_query, &scalars) + pk.vk.beta_g2 + pk.vk.delta_g2 * s;
-                let l = plan.l.run(&pk.l_query, &scalars[2..]);
+                let a = plan.a.run(&pk.a_query, &scalars)? + pk.vk.alpha_g1 + pk.delta_g1 * r;
+                let b1 = plan.b.run(&pk.b_g1_query, &scalars)? + pk.beta_g1;
+                let b2 =
+                    plan.b2.run(&pk.b_g2_query, &scalars)? + pk.vk.beta_g2 + pk.vk.delta_g2 * s;
+                let l = plan.l.run(&pk.l_query, &scalars[2..])?;
                 let high = plan.h.run(&pk.h_query, &h)?;
                 // s*A already includes r*s*delta. Using unblinded B1 here
                 // cancels the +r*s*delta and -r*s*delta of the stock formula.

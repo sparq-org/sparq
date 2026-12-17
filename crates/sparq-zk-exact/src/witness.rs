@@ -310,24 +310,49 @@ impl Relation {
     }
     pub(crate) fn assign_with(self, variables: usize, hints: bool) -> Result<Vec<Fr>> {
         let cs = self.assignment_cs(hints)?;
-        let assignment = [cs.instance_assignment()?, cs.witness_assignment()?].concat();
-        if assignment.len() != variables {
+        #[cfg(test)]
+        LAST_HINTS.set(Some(crate::r1cs::hints::hits(&cs.0)));
+        // Borrow the slices directly. The reference-level accessors would
+        // first clone both vectors, then concatenate those copies.
+        let system = cs.0.borrow().ok_or(Error::Plan)?;
+        let public = system.instance_assignment()?;
+        let private = system.witness_assignment()?;
+        if public.len() + private.len() != variables {
             return Err(Error::Plan);
         }
-        Ok(assignment)
+        Ok([public, private].concat())
     }
-    fn assignment_cs(self, hints: bool) -> Result<crate::r1cs::Cs> {
-        let cs = ConstraintSystem::new_ref();
-        cs.set_mode(SynthesisMode::Prove {
+    fn assignment_cs(self, hints: bool) -> Result<AssignmentCs> {
+        let cs = AssignmentCs(ConstraintSystem::new_ref());
+        cs.0.set_mode(SynthesisMode::Prove {
             construct_matrices: false,
             generate_lc_assignments: true,
         });
         if hints {
-            crate::r1cs::hints::enable(&cs)?;
+            crate::r1cs::hints::enable(&cs.0)?;
         }
-        self.generate_constraints(cs.clone())?;
+        self.generate_constraints(cs.0.clone())?;
         Ok(cs)
     }
+}
+
+// Own one assignment's scratch space, including on synthesis failure.
+struct AssignmentCs(crate::r1cs::Cs);
+
+impl Drop for AssignmentCs {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Some(mut cs) = self.0.borrow_mut() {
+            cs.assignments.instance_assignment.zeroize();
+            cs.assignments.witness_assignment.zeroize();
+            cs.assignments.lc_assignment.zeroize();
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LAST_HINTS: std::cell::Cell<Option<crate::r1cs::hints::Hits>> = const { std::cell::Cell::new(None) };
 }
 
 #[test]
@@ -349,13 +374,19 @@ fn hints_only_run_in_portable_assignment() {
     let relation = Relation::prepare(&r, &r.admit(r.verification_key).unwrap(), &c).unwrap();
     let fast = relation.clone().assignment_cs(true).unwrap();
     let plain = relation.assignment_cs(false).unwrap();
-    let h = hints::hits(&fast);
+    let h = hints::hits(&fast.0);
     assert!(h.sponge > 0 && h.fixed > 0 && h.variable > 0, "{h:?}");
-    assert_eq!(hints::hits(&plain), hints::Hits::default());
+    assert_eq!(hints::hits(&plain.0), hints::Hits::default());
     assert_eq!(
-        fast.witness_assignment().unwrap(),
-        plain.witness_assignment().unwrap()
+        fast.0.borrow().unwrap().witness_assignment().unwrap(),
+        plain.0.borrow().unwrap().witness_assignment().unwrap()
     );
+    let scratch = fast.0.clone();
+    drop(fast);
+    let system = scratch.borrow().unwrap();
+    assert!(system.assignments.instance_assignment.is_empty());
+    assert!(system.assignments.witness_assignment.is_empty());
+    assert!(system.assignments.lc_assignment.is_empty());
 }
 
 fn revealed_pairs(selected: &[&Imported]) -> Vec<u8> {

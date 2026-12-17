@@ -49,8 +49,8 @@ pub(crate) fn cross_verify(
     assert_eq!(quotient, reference);
 
     let (r, s) = (Fr::rand(&mut OsRng), Fr::rand(&mut OsRng));
-    let expected = Prover::Arkworks.blinded(key, &ordinary, r, s).unwrap();
-    let actual = fast.blinded(key, &hinted, r, s).unwrap();
+    let expected = Prover::Arkworks.blinded(key, &ordinary, &[r, s]).unwrap();
+    let actual = fast.blinded(key, &hinted, &[r, s]).unwrap();
     for proof in [&expected, &actual] {
         assert_eq!(proof.compressed_size(), 128);
         assert!(Groth16::<Bn254>::verify_proof(&key.verifier.prepared, proof, &[public]).unwrap());
@@ -84,8 +84,8 @@ fn fresh_blinding_and_wrong_witness() {
         .unwrap();
     // Change only one blinder at a time, including both field endpoints.
     let compare = |r, s| {
-        let proof = fast.blinded(&key, &z, r, s).unwrap();
-        assert_eq!(proof, Prover::Arkworks.blinded(&key, &z, r, s).unwrap());
+        let proof = fast.blinded(&key, &z, &[r, s]).unwrap();
+        assert_eq!(proof, Prover::Arkworks.blinded(&key, &z, &[r, s]).unwrap());
         assert!(Groth16::<Bn254>::verify_proof(&owner.prepared, &proof, &[public]).unwrap());
         proof
     };
@@ -99,11 +99,22 @@ fn fresh_blinding_and_wrong_witness() {
     let mut different_key = key.clone();
     different_key.pk = Arc::new((*key.pk).clone());
     assert_eq!(
-        fast.blinded(&different_key, &z, Fr::ONE, Fr::ONE),
+        fast.blinded(&different_key, &z, &[Fr::ONE, Fr::ONE]),
         Err(Error::Plan)
     );
     for prover in [&fast, &Prover::Arkworks] {
+        // Observe the actual synthesis selected by prove, not just an
+        // explicitly enabled assignment in the wire comparison above.
+        crate::witness::LAST_HINTS.set(None);
         let a = prover.prove(&key, relation.clone()).unwrap();
+        let hits = crate::witness::LAST_HINTS.take().unwrap();
+        match prover {
+            Prover::Portable(_) => assert!(
+                hits.sponge > 0 && hits.fixed > 0 && hits.variable > 0,
+                "{hits:?}"
+            ),
+            Prover::Arkworks => assert_eq!(hits, crate::r1cs::hints::Hits::default()),
+        }
         let b = prover.prove(&key, relation.clone()).unwrap();
         assert_ne!(a.a, b.a);
         assert_ne!(a.b, b.b);
@@ -117,7 +128,7 @@ fn fresh_blinding_and_wrong_witness() {
             assert!(Groth16::<Bn254>::verify_proof(&owner.prepared, &proof, &[public]).unwrap());
         }
         assert_eq!(prover.prove(&key, wrong.clone()), Err(Error::Proof));
-        let check = |z: &[Fr]| prover.blinded(&key, z, Fr::ONE, Fr::ONE);
+        let check = |z: &[Fr]| prover.blinded(&key, z, &[Fr::ONE, Fr::ONE]);
         assert_eq!(check(&z[1..]), Err(Error::Plan));
         for i in [0, 1, 2, z.len() - 1] {
             z[i] += Fr::ONE;

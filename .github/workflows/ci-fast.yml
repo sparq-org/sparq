@@ -190,12 +190,21 @@ jobs:
           ROUTING_QUERIES: age
           EXPECTED: ${{ matrix.backend }}
         run: |
-          cargo run --locked --release --manifest-path proof-methods/Cargo.toml \
-            -p sparq-zk-answers ${{ matrix.features }} --example measure_routing -- 1 exact-g16 \
+          driver=(cargo run --locked --release --manifest-path proof-methods/Cargo.toml
+            -p sparq-zk-answers ${{ matrix.features }} --example measure_routing -- 1 exact-g16)
+          EXACT_PROVER="$EXPECTED" "${driver[@]}" \
             | sed -n 's/^SPARQ-BENCH-RESULT //p' \
             | jq -se 'map(select(.query == "age" and .method_name == "exact-g16"))
                 | length == 1 and (.[0] | .admitted and .prover == env.EXPECTED
                     and .draft.prover == env.EXPECTED and .result.Ask == true and .draft.result == .result)'
+          other=portable
+          if [[ $EXPECTED == portable ]]; then other=arkworks; fi
+          if EXACT_PROVER="$other" "${driver[@]}" > mismatch.log 2>&1; then
+            echo "Accepted an executable with the wrong backend" >&2
+            exit 1
+          fi
+          grep -F "EXACT_PROVER does not match the running executable ($EXPECTED)" mismatch.log
+          if grep -q '^SPARQ-BENCH-RESULT ' mismatch.log; then exit 1; fi
 
   test-backing:
     name: storage backing (${{ matrix.backing }})

@@ -39,7 +39,8 @@ REPS=${1:-${REPS:-21}}
 CIRCUIT_REPS=${2:-${CIRCUIT_REPS:-5}}
 positive "$REPS" || fail "reps must be a positive integer"
 positive "$CIRCUIT_REPS" || fail "circuit reps must be a positive integer"
-case ${EXACT_PROVER:-portable} in
+EXACT_PROVER=${EXACT_PROVER:-portable}
+case $EXACT_PROVER in
   portable) answers_flags=() ;;
   arkworks) answers_flags=(--no-default-features) ;;
   *) fail "EXACT_PROVER must be portable or arkworks" ;;
@@ -71,7 +72,7 @@ run() {
 
 run tee-native "$TARGET/release/examples/measure_routing_native" "$REPS"
 run disclosure-zkrdf "$TARGET/release/examples/measure_routing" "$REPS" full,ecdsa-sd,bbs,zkrdf
-run exact-g16 "$TARGET/release/examples/measure_routing" "$REPS" exact-g16
+run exact-g16 env EXACT_PROVER="$EXACT_PROVER" "$TARGET/release/examples/measure_routing" "$REPS" exact-g16
 if [ "${SKIP_CIRCUIT:-0}" != 1 ]; then
   { nargo --version && bb --version; } >>"$LOG" 2>&1 || fail circuit-tools
   run circuit "$TARGET/release/examples/measure_routing" "$REPS" circuit "$CIRCUIT_REPS"

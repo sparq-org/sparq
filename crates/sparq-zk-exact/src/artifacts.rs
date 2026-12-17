@@ -166,6 +166,8 @@ struct Validated {
 /// Checked holder material cannot be used as a verifier's trust anchor.
 #[derive(Clone)]
 pub struct Approved {
+    // Distinct validated prover artifacts may share a verifier pin.
+    pub(crate) artifact_digest: Digest,
     last: Arc<Mutex<Option<Validated>>>,
     #[cfg(test)]
     pub(crate) comparisons: Arc<std::sync::atomic::AtomicUsize>,
@@ -242,16 +244,19 @@ fn vector_bytes<T>(v: &Vec<T>) -> usize {
 }
 
 struct Entry {
-    digest: Digest,
     approved: Approved,
     key_bytes: usize,
     matrix_bytes: usize,
 }
 
 impl Entry {
-    fn new(digest: Digest, approved: Approved) -> Self {
+    fn new(approved: Approved) -> Self {
         let p = &approved.pk;
+        let prepared = &approved.verifier.prepared;
         let key_bytes = vector_bytes(&p.vk.gamma_abc_g1)
+            + vector_bytes(&prepared.vk.gamma_abc_g1)
+            + vector_bytes(&prepared.gamma_g2_neg_pc.ell_coeffs)
+            + vector_bytes(&prepared.delta_g2_neg_pc.ell_coeffs)
             + vector_bytes(&p.a_query)
             + vector_bytes(&p.b_g1_query)
             + vector_bytes(&p.b_g2_query)
@@ -263,7 +268,6 @@ impl Entry {
                 .map(|matrix| vector_bytes(matrix) + matrix.iter().map(vector_bytes).sum::<usize>())
                 .sum::<usize>();
         Self {
-            digest,
             approved,
             key_bytes,
             matrix_bytes,
@@ -314,8 +318,8 @@ impl HolderCache {
         }
     }
 
-    /// Allocated bytes of cached key query vectors, local matrix vectors and
-    /// prover tables. Shared tables count once. Excludes metadata, requests,
+    /// Allocated bytes of key queries, prepared verifier vectors, local matrices
+    /// and prover tables. Shared tables count once. Excludes metadata, requests,
     /// working memory and approvals held only by callers.
     pub fn retained_bytes(&self) -> usize {
         self.entries
@@ -335,7 +339,11 @@ impl HolderCache {
     /// Call on arrival, before wallet inspection. Supply the VK digest in X.
     pub fn prefetch(&mut self, pin: Digest, bytes: &[u8]) -> crate::Result<Approved> {
         let digest = artifact_digest(bytes)?;
-        if let Some(i) = self.entries.iter().position(|e| e.digest == digest) {
+        if let Some(i) = self
+            .entries
+            .iter()
+            .position(|e| e.approved.artifact_digest == digest)
+        {
             if self.entries[i].approved.digest() != pin {
                 return Err(Error::Key);
             }
@@ -358,6 +366,7 @@ impl HolderCache {
             .find(|e| e.approved.template.domain == template.domain)
             .map(|e| &e.approved.prover);
         let approved = Approved {
+            artifact_digest: digest,
             last: Arc::default(),
             #[cfg(test)]
             comparisons: Arc::default(),
@@ -368,7 +377,7 @@ impl HolderCache {
             pk,
         };
         if self.capacity != 0 && self.byte_limit != 0 {
-            let entry = Entry::new(digest, approved.clone());
+            let entry = Entry::new(approved.clone());
             if entry.bytes(&[]) <= self.byte_limit {
                 self.entries.push(entry);
                 while self.entries.len() > self.capacity || self.retained_bytes() > self.byte_limit
@@ -939,6 +948,7 @@ mod tests {
         assert!(cache.evict(pin));
         assert!(!cache.evict(pin));
         assert_eq!(key.digest(), pin);
+        assert_eq!(key.artifact_digest, <Digest>::from(Sha256::digest(&bytes)));
         let replacement = cache.prefetch(pin, &bytes).unwrap();
         assert_eq!(replacement.digest(), pin);
         assert!(!Arc::ptr_eq(&key.pk, &replacement.pk));
@@ -948,8 +958,29 @@ mod tests {
         let other_pin = other.verifier().unwrap().digest();
         let mut lru = HolderCache::with_capacity(2);
         let first = lru.prefetch(pin, &bytes).unwrap();
-        let one = lru.retained_bytes();
-        assert!(one > first.prover_table_bytes());
+        // Compute the boundary independently using the retained clone.
+        // Prepared G2 lines each own three quadratic extension elements.
+        let stored = &lru.entries[0].approved;
+        let pk = &stored.pk;
+        let v = &stored.verifier.prepared;
+        let g1 = pk.a_query.capacity()
+            + pk.b_g1_query.capacity()
+            + pk.h_query.capacity()
+            + pk.l_query.capacity()
+            + pk.vk.gamma_abc_g1.capacity()
+            + v.vk.gamma_abc_g1.capacity();
+        let lines =
+            v.gamma_g2_neg_pc.ell_coeffs.capacity() + v.delta_g2_neg_pc.ell_coeffs.capacity();
+        assert!(lines > 0);
+        let m = &stored.template.matrices;
+        let one = g1 * size_of::<G1Affine>()
+            + pk.b_g2_query.capacity() * size_of::<G2Affine>()
+            + lines * size_of::<[ark_bn254::Fq2; 3]>()
+            + m.capacity() * size_of::<Matrix<Fr>>()
+            + m.iter().map(Vec::capacity).sum::<usize>() * size_of::<Vec<(Fr, usize)>>()
+            + m.iter().flatten().map(Vec::capacity).sum::<usize>() * size_of::<(Fr, usize)>()
+            + first.prover_table_bytes();
+        assert_eq!(lru.retained_bytes(), one);
         assert_eq!(
             first.prover_table_bytes() != 0,
             cfg!(feature = "fast-prover")
