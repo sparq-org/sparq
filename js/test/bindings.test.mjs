@@ -15,6 +15,37 @@ test('cursor conversion visits own fields without allocating a key array', (t) =
   assert.equal(bindings.has('inherited'), false);
 });
 
+test('cursor lookups use the term directly and iteration reuses each variable and pair', () => {
+  const iri = { type: 'uri', value: 'urn:s' };
+  const text = { type: 'literal', value: 'salut', 'xml:lang': 'fr' };
+  for (const input of [{ s: iri }, { s: iri, o: text }, { ['__proto__']: text, 2: iri, constructor: iri }]) {
+    const source = { ...input };
+    const row = bindingsFromRow(source);
+    const duplicate = bindingsFromRow({ ...input });
+    const expected = Object.entries(input).map(([name, term]) => [DF.variable(name), termFromSparqlJson(term)]);
+    for (const [v, term] of expected) {
+      assert.deepEqual(row.get(v), term);
+      assert.equal(source[v.value], row.get(v), 'keep the term in the cursor index');
+    }
+    assert.deepEqual([...row.values()], expected.map(([, term]) => term));
+    const map = row.toMap();
+    const entries = [...row];
+    assert.deepEqual(entries, expected);
+    assert.deepEqual(row, duplicate, 'reading keys does not affect structural equality');
+    assert.deepEqual(row.toMap(), map);
+    const next = [...row.entries()];
+    const keys = [...row.keys()];
+    const otherKeys = [...duplicate.keys()];
+    for (const [i, [v, term]] of entries.entries()) {
+      assert.equal(next[i], entries[i]);
+      assert.equal(keys[i], v);
+      assert.equal(row.get(v), term);
+      assert.equal(map.get(v.value), term);
+      assert.notEqual(otherKeys[i], v);
+    }
+  }
+});
+
 test('SELECT reuses each decoded row index and agrees with iterable Bindings', async (t) => {
   const store = await SparqStore.fromString('', 'turtle');
   t.after(() => store.free());
