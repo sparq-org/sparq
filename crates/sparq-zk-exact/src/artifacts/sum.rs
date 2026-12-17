@@ -19,6 +19,10 @@ fn digit(limbs: &[u64; 4], offset: usize, width: usize) -> i32 {
     ((raw + 1) >> 1) - ((raw >> width) << width)
 }
 
+fn window_width(terms: usize) -> usize {
+    (terms.ilog2() as usize).saturating_sub(3).clamp(4, 15)
+}
+
 pub(super) fn checked<G: CurveGroup<ScalarField = Fr>>(
     points: &[G::Affine],
     coefficients: &[Fr],
@@ -43,9 +47,7 @@ pub(super) fn checked<G: CurveGroup<ScalarField = Fr>>(
 
     // Use actual canonical bit lengths (including full-width IFFT outputs)
     // and one extra bit for the carry when the last window is full.
-    let width = (terms.len().ilog2() as usize)
-        .saturating_sub(3)
-        .clamp(4, 15);
+    let width = window_width(terms.len());
     let windows = (bits + 1).div_ceil(width);
     let sums: Vec<_> = (0..windows)
         .into_par_iter()
@@ -184,6 +186,8 @@ mod tests {
             // Exercise the real selector with exactly this many nonzero
             // terms. Keep most coefficients short to bound test cost.
             let n = 1 << (width + 3);
+            assert_eq!(window_width(n - 1), (width - 1).max(4));
+            assert_eq!(window_width(n), width);
             let mut bases: Vec<_> = [p, (-g).into_affine()]
                 .into_iter()
                 .cycle()
