@@ -2,8 +2,10 @@ use super::*;
 use crate::plan::Expr;
 use ark_ff::Field;
 
+pub(in crate::plan) const COUNT_BITS: usize = 15;
+
 pub(crate) fn small_lt(x: &Wire, y: &Wire) -> Result<Bit> {
-    let bits = (x - y + Fr::from(1 << 14)).bounded_bits(15)?;
+    let bits = (x - y + Fr::from(1 << 14)).bounded_bits(COUNT_BITS)?;
     Ok(!&bits[14])
 }
 
@@ -140,6 +142,23 @@ pub(super) fn projected(rows: &[Row], projection: &[Var]) -> Result<Vec<Vec<Wire
             Ok(tuple)
         })
         .collect()
+}
+
+// A consumer restricted to count or existence observes only the
+// number of occurrences. The i-th output bit is [start+i < live],
+// truncated at end. Never reuse the resulting cells as solution terms.
+pub(super) fn count_slice(rows: &mut [Row], start: usize, end: usize) -> Result<()> {
+    let live = rows
+        .iter()
+        .fold(constant(0), |n, r| n + Wire::from(r.live.clone()));
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.live = if start + i < end {
+            small_lt(&constant((start + i) as u64), &live)?
+        } else {
+            Bit::FALSE
+        };
+    }
+    Ok(())
 }
 
 // Count strictly preceding rows. Equal projected tuples have interchangeable

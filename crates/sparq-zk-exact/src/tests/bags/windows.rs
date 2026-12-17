@@ -209,7 +209,12 @@ fn every_quantity_boundary_matches_the_dictionary() {
     let wallet = docs.map(|c| Imported::import(c).unwrap());
     let mut entries = wallet.iter().collect::<Vec<_>>();
     for index in 0..=8 {
-        let r = window(&format!("ORDER BY (1) OFFSET {index} LIMIT 1"), 4);
+        let constant = window(&format!("ORDER BY (1) OFFSET {index} LIMIT 1"), 4);
+        if index < 8 {
+            consumers::refuse(&constant, "unordered slice may distinguish private members");
+        }
+        // One subject makes each object a tie on a real row key.
+        let r = window(&format!("ORDER BY ?s OFFSET {index} LIMIT 1"), 4);
         let p = evaluate(&r, &entries);
         compare(&r, &graph, &p);
         assert_eq!(p.statement.answer, index != 8);
@@ -218,8 +223,8 @@ fn every_quantity_boundary_matches_the_dictionary() {
     for suffix in [
         "LIMIT 0",
         "LIMIT 8",
-        "ORDER BY (1) OFFSET 1",
-        "ORDER BY (1) OFFSET 4 LIMIT 3",
+        "ORDER BY ?s OFFSET 1",
+        "ORDER BY ?s OFFSET 4 LIMIT 3",
         "ORDER BY DESC(?x) LIMIT 1",
     ] {
         let r = window(suffix, 4);
@@ -244,7 +249,7 @@ fn signed_quantity_order_survives_reissue_and_hidden_subject_changes() {
     previous.schema = u64::from_be_bytes(*b"NUMERIC3");
     assert!(Imported::import(&previous).is_err());
     let inputs = [&a, &b, &c, &d].map(|c| Imported::import(c).unwrap());
-    let r = window("ORDER BY (1) LIMIT 1", 1);
+    let r = window("ORDER BY DESC(?x) LIMIT 1", 1);
     let t = local(r.shape().unwrap());
     let original = evaluate(&r, &[&inputs[0]]);
     let expected: Term = oxrdf::Literal::new_typed_literal("01", oxrdf::vocab::xsd::INTEGER).into();
@@ -283,7 +288,7 @@ fn signed_quantity_order_survives_reissue_and_hidden_subject_changes() {
         .unwrap();
     assert!(!valid(&t, wrong));
 
-    let r = window("ORDER BY (1) OFFSET 1", 2);
+    let r = window("ORDER BY DESC(?x) OFFSET 1", 2);
     let both = evaluate(&r, &[&inputs[0], &inputs[1]]);
     let reversed = evaluate(&r, &[&inputs[1], &inputs[0]]);
     assert_eq!(
@@ -317,8 +322,8 @@ fn signed_quantity_order_survives_reissue_and_hidden_subject_changes() {
 
 #[test]
 fn quantity_proofs_bind_the_window_and_hide_discarded_values() {
-    prove_window("ORDER BY (1) LIMIT 1", "0", 0);
-    prove_window("ORDER BY DESC(?x) LIMIT 1", "1", 1);
+    prove_window("ORDER BY ASC(?x) LIMIT 1", "1", 1);
+    prove_window("ORDER BY DESC(?x) LIMIT 1", "0", 0);
 }
 
 fn prove_window(suffix: &str, other: &str, alternate: i64) {

@@ -21,6 +21,8 @@ term. In an empty group SAMPLE, MIN and MAX are unbound. For a direct
 boolean VALUES column MIN keeps the first equal value and MAX the last.
 For example, with `false` followed by `"0"^^xsd:boolean` the first term
 is the minimum. Reversing the inputs changes the exact term.
+A private mask on that VALUES column could disclose the first or last
+eligible spelling. MIN and MAX over such a mask refuse before setup.
 
 On `NUMERIC4` a direct default graph scan of amount, p or q authenticates
 the engine's compact object order. Selecting its first object as SAMPLE
@@ -38,24 +40,40 @@ signed quantity scan visits objects in compact order within a rank on
 both full releases and pages. If a cut can distinguish subjects with
 the same object, the scan uses the signed subject key too. For CONSTRUCT
 only variables used in the template can distinguish the emitted triples.
+A subject already compared as a primary key needs no second comparison.
+Direct copies through SELECT aliases and BIND retain the source order.
+For DISTINCT the first complete rank wins, even if the object key is
+hidden. Recreate setup, pins and requests for changed templates.
 
 Use ORDER BY **inside the query that takes the page**. An outer sort cannot
 resolve an earlier choice. An observable unordered LIMIT or OFFSET over
 a private scan or a mask that may select individual members refuses, even
-if the scan has authenticated keys. Public VALUES order remains available.
+if the scan has authenticated keys. A constant key such as `ORDER BY (1)`
+or a key copied from a constant supplies no row operand and cannot
+authorize that cut. The structural check does not require that every pair
+of rows have different keys. Within a tied rank the answer can still
+reveal encounter order. Public VALUES order remains available.
 A ground existence check may enable or disable a whole public table.
 A cut can affect a join, filter, group or DISTINCT even under a final ASK.
 An effective sort key that may contain a private blank node can also
-cause refusal, including when that key is projected away.
+cause refusal, including when that key is projected away or already
+released. Replacing a blank label with a public ordinal can change the
+pattern of repeated answers. For `SELECT ?s { ?s :p ?x } ORDER BY DESC(?s)`
+use `NUMERIC4` with its signed IRI subject guarantee. The wide profile
+allows blank subjects on that predicate.
 
 A plain projection followed by a global non-distinct `COUNT(*)` can use
 just the number of occurrences in a page. The same applies to an ASK or
-EXISTS that only tests for a row. LIMIT zero discards every row.
+EXISTS that only tests for a row. These pages compare the live count to
+the offset and limit. A filter or join consuming the page still needs
+actual rows. LIMIT zero discards every row.
 Use `Request::explain()` to check admission before wallet access.
 
 The parity reference uses the canonical compact build. Enable
 `sparq-core/compact-index`. For the
 default graph, intern the IRIs in raw UTF-8 order in a fresh `Dict`.
+This places `urn:a` before `urn:a0`, even though the closing angle bracket
+in a rendered IRI would reverse that comparison.
 Then intern the triples in N-Triples object spelling order and use
 `Graph::from_parts`. Preserve the named graphs with `Graph::extend_named`
 if needed. The predicate index visits object first, then subject.

@@ -87,6 +87,14 @@ fn boolean_extrema_keep_first_minimum_and_last_maximum() {
                     ),
                 ] {
                     let r = req(&q, 1);
+                    if filter.contains("?a") {
+                        // Even a lazy branch can contain a row-dependent mask.
+                        let plan = r.explain();
+                        assert_eq!(plan.setup_bytes, 0);
+                        assert!(plan.first_failure.is_some());
+                        assert!(r.admit(r.verification_key).is_err());
+                        continue;
+                    }
                     let p = evaluate(&r, &[&wallet]);
                     compare(&r, &graph, &p);
                     assert_eq!(p.statement.answer, expected == 1, "{q}");

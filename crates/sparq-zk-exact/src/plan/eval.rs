@@ -478,10 +478,7 @@ impl Database {
         }
         let mut rows = self.eval(&p.root, &Row::unit(), None)?;
         if let Some(key) = p.release_scan {
-            let ranks = order::ranks(&rows, true, &self.scan_keys(key), 250)?;
-            for (r, rank) in rows.iter_mut().zip(ranks) {
-                r.order = rank;
-            }
+            self.rank_scan(&mut rows, key)?;
         }
         Ok(rows)
     }
@@ -573,6 +570,13 @@ impl Database {
             .iter()
             .filter(move |t| graph.is_none_or(|i| i >= self.issuers.len() || i == t.slot))
             .map(move |t| (t, if graph.is_none() { &t.unique } else { &t.live }))
+    }
+    fn rank_scan(&self, rows: &mut [Row], key: super::ScanOrder) -> Result<()> {
+        let ranks = order::ranks(rows, true, &self.scan_keys(key), 250)?;
+        for (row, rank) in rows.iter_mut().zip(ranks) {
+            row.order = rank;
+        }
+        Ok(())
     }
     fn scan_keys(&self, key: super::ScanOrder) -> Vec<Vec<Wire>> {
         let mut rows = self.quantity_keys[&key.page].clone();
@@ -681,34 +685,48 @@ impl Database {
             }
             Op::Slice(start, end, quantity_page, child) => {
                 out = self.eval(child, outer, graph)?;
-                let projected;
-                let (keys, bits) = if child.inline_window() {
-                    // The rank pass keeps the earlier occurrence on a tie.
-                    projected = vec![vec![]; out.len()];
-                    (&projected, 0)
-                } else if let Some(key) = quantity_page {
-                    projected = self.scan_keys(*key);
-                    (&projected, 250)
+                if matches!(
+                    n.multiplicity,
+                    super::Multiplicity::Window {
+                        count_only: true,
+                        ..
+                    }
+                ) {
+                    order::count_slice(&mut out, *start, *end)?;
                 } else {
-                    projected = order::projected(&out, &n.projection)?;
-                    (&projected, order::PROJECTED_BITS)
-                };
-                order::slice(
-                    &mut out,
-                    *start,
-                    *end,
-                    child.order().is_some(),
-                    keys,
-                    bits,
-                    quantity_page.is_some_and(|key| key.subject),
-                )?;
+                    let projected;
+                    let (keys, bits) = if child.inline_window() {
+                        // The rank pass keeps the earlier occurrence on a tie.
+                        projected = vec![vec![]; out.len()];
+                        (&projected, 0)
+                    } else if let Some(key) = quantity_page {
+                        projected = self.scan_keys(*key);
+                        (&projected, 250)
+                    } else {
+                        projected = order::projected(&out, &n.projection)?;
+                        (&projected, order::PROJECTED_BITS)
+                    };
+                    order::slice(
+                        &mut out,
+                        *start,
+                        *end,
+                        child.order().is_some(),
+                        keys,
+                        bits,
+                        quantity_page.is_some_and(|key| key.refine),
+                    )?;
+                }
             }
-            Op::Distinct(child) => {
+            Op::Distinct(scan, child) => {
                 // DISTINCT follows ORDER BY. A projected tuple inherits
                 // its best rank even if a later projection dropped or
                 // rebound the variable supplying the original key.
                 let ordered = child.order().is_some();
-                for mut row in self.eval(child, outer, graph)? {
+                let mut rows = self.eval(child, outer, graph)?;
+                if let Some(key) = scan {
+                    self.rank_scan(&mut rows, *key)?;
+                }
+                for mut row in rows {
                     for prior in &mut out {
                         let duplicate =
                             &row.live & &prior.live & row.same(prior, n.schema.iter().copied())?;

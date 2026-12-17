@@ -331,6 +331,13 @@ fn changing_hidden_subjects_preserves_canonical_choices() {
             assert_eq!(r.explain().setup_bytes, 0);
             r.query = r.query.replace("LIMIT", "ORDER BY (1) LIMIT");
         }
+        let plan = r.explain();
+        assert_eq!(
+            plan.first_failure.as_deref(),
+            Some("unordered slice may distinguish private members")
+        );
+        assert_eq!(plan.setup_bytes, 0);
+        r.query = r.query.replace("ORDER BY (1)", "ORDER BY ?v");
         let [a, b] = docs
             .each_ref()
             .map(|doc| evaluate(&r, &[&Imported::import(doc).unwrap()]));
@@ -575,6 +582,15 @@ fn projected_order_and_rebinding() {
     for start in 0..2 {
         let mut cut = r.clone();
         cut.query += &format!(" OFFSET {start} LIMIT 1");
+        // A constant sort cannot authorize the page through a private
+        // read. A ground test enables the entire public table at once.
+        let plan = cut.explain();
+        assert_eq!(
+            plan.first_failure.as_deref(),
+            Some("unordered slice may distinguish private members")
+        );
+        assert_eq!(plan.setup_bytes, 0);
+        cut.query = cut.query.replace(":amount ?n", ":amount 3");
         let page = check_result(&cut, &docs[0]);
         let mut answer = page.statement.release.select.clone().unwrap();
         assert_eq!(answer.rows, full.rows[start..=start]);
@@ -1384,7 +1400,20 @@ fn integer_endpoints_and_safe_boolean_cast() {
 #[test]
 fn comparison_cost_covers_nested_execution_and_key_words() {
     let wide = |q: &str| Plan::explain(&format!("{PREFIX}{q}"), 4, 64, columns::WIDE_SCHEMA);
-    let r=wide("SELECT ?v WHERE { ?s :amount ?v FILTER EXISTS { SELECT ?x WHERE { ?t :amount ?x } LIMIT 2 } }");
+    let exists = "SELECT ?v WHERE { ?s :amount ?v FILTER EXISTS {
+        SELECT ?x WHERE { ?t :amount ?x } LIMIT 2
+    } }";
+    let r = wide(exists);
+    // EXISTS observes only the number of live rows, once per outer row.
+    assert_eq!(r.comparison_bits, 32 * 2 * 15);
+    assert_eq!(r.first_failure, None);
+    assert!(Plan::with_schema(&format!("{PREFIX}{exists}"), 4, 64, columns::WIDE_SCHEMA).is_ok());
+    // Reading the projected term restores the full comparison budget.
+    let r = wide(
+        "SELECT ?v WHERE { ?s :amount ?v FILTER EXISTS {
+            { SELECT ?x WHERE { ?t :amount ?x } LIMIT 2 } FILTER(BOUND(?x))
+        } }",
+    );
     assert_eq!(r.comparison_bits, 32 * 496 * 251);
     assert_eq!(r.setup_bytes, 0);
     assert!(r.first_failure.unwrap().starts_with("comparison key bytes"));

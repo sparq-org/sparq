@@ -209,8 +209,8 @@ pub(super) fn inspect(
         pattern.clone()
     };
     let order = match &mut core {
-        G::Distinct { inner } => take_order(inner, true, true),
-        other => take_order(other, true, true),
+        G::Distinct { inner } => take_order(inner, sparq_merkle_suite::columns::WIDE_SCHEMA, true),
+        other => take_order(other, sparq_merkle_suite::columns::WIDE_SCHEMA, true),
     };
     let budget = Budget::measure(&core, base_iri.as_ref().map_or(0, |b| b.as_str().len()));
     budget.check(report)?;
@@ -292,7 +292,7 @@ pub(super) fn fold(result: &sparq_engine::QueryResult, compiler: &mut Compiler) 
 // A final, unsliced ORDER BY on the sole released variable needs no
 // private ordering witness. Check the complete public bag in canonical
 // tie order on both sides. Never move an order across a slice or a group.
-pub(super) fn take_order(pattern: &mut G, wide: bool, checked_domain: bool) -> Option<bool> {
+pub(super) fn take_order(pattern: &mut G, profile: u64, checked_domain: bool) -> Option<bool> {
     let G::Project { inner, variables } = pattern else {
         return None;
     };
@@ -312,51 +312,89 @@ pub(super) fn take_order(pattern: &mut G, wide: bool, checked_domain: bool) -> O
     let (OrderExpression::Asc(E::Variable(v)) | OrderExpression::Desc(E::Variable(v))) = key else {
         return None;
     };
-    if v != projected {
+    let wide = profile != sparq_merkle_suite::columns::SCHEMA;
+    if v != projected && (checked_domain || !wide) {
         return None;
     }
     // A bag cannot recover VALUES encounter order, including when an
     // EXISTS condition masks its rows. The checked unary profile permits
     // ties only between identical terms. Otherwise require a direct scan
-    // or an injective/canonical final projection of that scan.
+    // or a supported final projection of that scan. Follow only copies
+    // within this scope. A subquery can hide and rebind the same name.
     if !checked_domain {
         let mut source = child.as_ref();
-        if let G::Extend {
-            inner,
-            variable,
-            expression,
-        } = source
-        {
-            let E::FunctionCall(f, _) = expression else {
-                return None;
-            };
-            // A cast to a temporal type, for example, can preserve
-            // different lexical forms of equal instants.
-            let canonical = matches!(
-                f,
-                Function::Str
-                    | Function::Iri
-                    | Function::EncodeForUri
-                    | Function::Concat
-                    | Function::StrLang
-                    | Function::StrLen
-                    | Function::UCase
-                    | Function::LCase
-                    | Function::IsIri
-                    | Function::IsLiteral
-                    | Function::IsNumeric
-            ) || matches!(f, Function::Custom(dt) if matches!(dt.as_ref(),
-                oxrdf::vocab::xsd::INTEGER | oxrdf::vocab::xsd::BOOLEAN | oxrdf::vocab::xsd::DECIMAL
-            ));
-            if variable != projected || !canonical {
-                return None;
+        let (mut output, mut operand) = (projected, v);
+        let mut computed = false;
+        loop {
+            match source {
+                G::Filter { inner, .. } => source = inner,
+                G::Extend {
+                    inner, variable, ..
+                } if variable != output && variable != operand => {
+                    source = inner;
+                }
+                G::Extend {
+                    inner,
+                    variable,
+                    expression: E::Variable(from),
+                } => {
+                    if variable == output {
+                        output = from;
+                    }
+                    if variable == operand {
+                        operand = from;
+                    }
+                    source = inner;
+                }
+                G::Extend {
+                    inner,
+                    variable,
+                    expression: E::FunctionCall(f, _),
+                } if variable == output && output == operand && !computed => {
+                    // A temporal cast, for instance, can retain different
+                    // lexical forms of equal instants.
+                    if !matches!(
+                        f,
+                        Function::Str
+                            | Function::Iri
+                            | Function::EncodeForUri
+                            | Function::Concat
+                            | Function::StrLang
+                            | Function::StrLen
+                            | Function::UCase
+                            | Function::LCase
+                            | Function::IsIri
+                            | Function::IsLiteral
+                            | Function::IsNumeric
+                    ) && !matches!(f, Function::Custom(dt) if matches!(dt.as_ref(),
+                            oxrdf::vocab::xsd::INTEGER | oxrdf::vocab::xsd::BOOLEAN | oxrdf::vocab::xsd::DECIMAL))
+                    {
+                        return None;
+                    }
+                    computed = true;
+                    source = inner;
+                }
+                _ => break,
             }
-            source = inner;
         }
-        while let G::Filter { inner, .. } = source {
-            source = inner;
+        let G::Bgp { patterns } = source else {
+            return None;
+        };
+        let [triple] = patterns.as_slice() else {
+            return None;
+        };
+        let N::NamedNode(predicate) = &triple.predicate else {
+            return None;
+        };
+        if output != operand {
+            return None;
         }
-        if !matches!(source, G::Bgp { patterns } if matches!(patterns.as_slice(), [t] if matches!(t.predicate, N::NamedNode(_))))
+        // The native sort has no access to private blank labels. Keep the
+        // order in the algebra for the normal pre-setup domain check.
+        let (subject, object) = scan_blanks(predicate.as_str(), profile);
+        if !computed
+            && ((subject && matches!(&triple.subject,T::Variable(s) if s == operand))
+                || (object && matches!(&triple.object,T::Variable(o) if o == operand)))
         {
             return None;
         }
@@ -404,7 +442,8 @@ pub(super) fn sort(mut result: Select, order: Option<bool>) -> Result<Select> {
     for (i, row) in result.rows.iter().enumerate() {
         let (class, term) = match row.as_slice() {
             [None] => (0, None),
-            [Some(Term::BlankNode(_))] => (1, None),
+            // Never collapse distinct blank labels into one absent key.
+            [Some(Term::BlankNode(_))] => return Err(Error::Encoding),
             [Some(Term::NamedNode(n))] => (2, Some(GroundTerm::NamedNode(n.clone()))),
             [Some(Term::Literal(l))] => (3, Some(GroundTerm::Literal(l.clone()))),
             _ => return Err(Error::Encoding),

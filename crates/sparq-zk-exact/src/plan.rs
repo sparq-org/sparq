@@ -32,6 +32,17 @@ pub(crate) use eval::Database;
 pub(crate) use release::Release;
 pub use release::Select;
 
+// Keep the public-sort decision and private operand analysis on the
+// same signed predicate guarantees.
+fn scan_blanks(predicate: &str, profile: u64) -> (bool, bool) {
+    let subject = !table::ground(predicate)
+        && !table::quantity(predicate, profile)
+        && !table::account_iri(predicate, profile);
+    let object =
+        subject && predicate != table::NAME && predicate != sparq_merkle_suite::columns::DATE;
+    (subject, object)
+}
+
 type Var = usize;
 type Scope = BTreeSet<Var>;
 const NO: Error = Error::UnsupportedQuery;
@@ -99,6 +110,9 @@ enum Binary {
 struct ScanOrder {
     page: usize,
     subject: bool,
+    // A sole object can break its own ties publicly. Other projections
+    // may still need ranks when the primary key includes the subject.
+    refine: bool,
 }
 impl ScanOrder {
     fn width(self) -> usize {
@@ -114,7 +128,7 @@ enum Op {
     Project(Box<Node>),
     Extend(Var, Expr, Box<Node>),
     Order(Vec<(Expr, bool)>, Box<Node>),
-    Distinct(Box<Node>),
+    Distinct(Option<ScanOrder>, Box<Node>),
     Slice(usize, usize, Option<ScanOrder>, Box<Node>),
     Hide(Var, Vec<Atom>, Box<Node>),
     Closure(Atom, Atom, Var, Var, bool, bool, Box<Node>),
@@ -130,7 +144,10 @@ enum Template {
 #[derive(Debug, Clone, PartialEq)]
 enum Multiplicity {
     Support,
-    Window { public_or_ordered: bool },
+    Window {
+        public_or_ordered: bool,
+        count_only: bool,
+    },
     Reachable,
     Triples,
     Occurrences,
@@ -555,12 +572,14 @@ impl<'a> Compiler<'a> {
                 let bits = self.report.comparison_bits;
                 let basic_minus = matches!(g.as_ref(),G::Minus{left,right}
                     if matches!(left.as_ref(),G::Bgp{..})&&matches!(right.as_ref(),G::Bgp{..}));
-                let node = self.node(
+                let node = self.lower_node(
                     g,
                     &Context {
                         basic_minus,
                         ..c.clone()
                     },
+                    None,
+                    true,
                 )?;
                 self.report
                     .comparisons(n.saturating_sub(1), self.report.comparison_bits - bits)?;
@@ -670,7 +689,7 @@ impl<'a> Compiler<'a> {
             }
             Op::Graph(_, a)
             | Op::Project(a)
-            | Op::Distinct(a)
+            | Op::Distinct(_, a)
             | Op::Slice(_, _, _, a)
             | Op::Construct(_, a)
             | Op::Hide(_, _, a) => collect(a),
@@ -701,7 +720,7 @@ impl<'a> Compiler<'a> {
             }
         }
         let projection = match &op {
-            Op::Distinct(a) | Op::Slice(_, _, _, a) => a.projection.clone(),
+            Op::Distinct(_, a) | Op::Slice(_, _, _, a) => a.projection.clone(),
             _ => schema.iter().copied().collect(),
         };
         let live = match &op {
@@ -712,7 +731,7 @@ impl<'a> Compiler<'a> {
             Op::Project(a)
             | Op::Filter(_, a)
             | Op::Order(_, a)
-            | Op::Distinct(a)
+            | Op::Distinct(_, a)
             | Op::Hide(_, _, a)
             | Op::Extend(_, _, a) => a.live,
             Op::Slice(start, end, _, a) => a.live.min(*end).saturating_sub(*start),
@@ -889,7 +908,7 @@ impl<'a> Compiler<'a> {
             },
             Op::Project(a)
             | Op::Filter(_, a)
-            | Op::Distinct(a)
+            | Op::Distinct(_, a)
             | Op::Extend(_, _, a)
             | Op::Hide(_, _, a)
             | Op::Order(_, a) => rows(a),
@@ -937,13 +956,14 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
     fn node(&mut self, g: &G, c: &Context) -> Result<Node> {
-        self.lower_node(g, c, None)
+        self.lower_node(g, c, None, false)
     }
     fn lower_node(
         &mut self,
         g: &G,
         c: &Context,
         template: Option<&[spargebra::term::TriplePattern]>,
+        count_only: bool,
     ) -> Result<Node> {
         use Multiplicity::*;
         match g {
@@ -1150,7 +1170,7 @@ impl<'a> Compiler<'a> {
                 self.build(c, Op::Order(keys, Box::new(a)), schema, bound, Occurrences)
             }
             // The engine elects to preserve duplicate occurrences.
-            G::Reduced { inner } => self.node(inner, c),
+            G::Reduced { inner } => self.lower_node(inner, c, None, count_only),
             G::Distinct { inner } => {
                 let a = self.node(inner, c)?;
                 self.distinct(c, a)
@@ -1160,11 +1180,18 @@ impl<'a> Compiler<'a> {
                 start,
                 length,
             } => {
-                let a = self.node(inner, c)?;
+                let a = self.lower_node(inner, c, None, count_only)?;
                 let (schema, bound) = (a.schema.clone(), a.bound);
                 let end = length.map_or(bound, |len| start.saturating_add(len).min(bound));
                 let mut quantity_page = None;
-                if *start < end && (*start != 0 || end < bound) {
+                let cut = *start < end && (*start != 0 || end < bound);
+                if cut && count_only {
+                    // Sum the live bits and compare only the thresholds
+                    // that could survive the page. No term keys are used.
+                    self.report
+                        .comparisons(end - start, eval::order::COUNT_BITS)?;
+                    self.charge(bound + end - start)?;
+                } else if cut {
                     let pairs = if *start == 0 && end == 1 {
                         bound
                     } else {
@@ -1219,6 +1246,7 @@ impl<'a> Compiler<'a> {
                     bound,
                     Window {
                         public_or_ordered: public::window_input(inner),
+                        count_only: cut && count_only,
                     },
                 )
             }
@@ -1228,12 +1256,14 @@ impl<'a> Compiler<'a> {
                 if schema.len() != variables.len() {
                     return Err(NO);
                 }
-                let a = self.node(
+                let a = self.lower_node(
                     inner,
                     &Context {
                         outer: Scope::new(),
                         ..c.clone()
                     },
+                    None,
+                    count_only,
                 )?;
                 // A subquery is evaluated independently. Inside EXISTS,
                 // substitution can reach even unprojected expressions.
@@ -1279,7 +1309,12 @@ impl<'a> Compiler<'a> {
                 variables,
                 aggregates,
             } => {
-                let a = self.node(inner, c)?;
+                let counts = variables.is_empty()
+                    && !aggregates.is_empty()
+                    && aggregates
+                        .iter()
+                        .all(|(_, agg)| matches!(agg, A::CountSolutions { distinct: false }));
+                let a = self.lower_node(inner, c, None, counts)?;
                 let keys: Vec<_> = variables.iter().map(|v| self.var(v)).collect();
                 let mut schema: Scope = keys.iter().copied().collect();
                 let ctx = Context {
@@ -1396,7 +1431,7 @@ impl Node {
     fn inline_order(&self) -> bool {
         match &self.op {
             Op::Values(_) => true,
-            Op::Filter(_, a) | Op::Project(a) | Op::Extend(_, _, a) | Op::Distinct(a) => {
+            Op::Filter(_, a) | Op::Project(a) | Op::Extend(_, _, a) | Op::Distinct(_, a) => {
                 a.inline_order()
             }
             _ => false,
@@ -1405,8 +1440,9 @@ impl Node {
 
     fn inline_window(&self) -> bool {
         match &self.op {
+            Op::Distinct(Some(_), _) => true,
             Op::Order(_, a) => a.inline_order(),
-            Op::Filter(_, a) | Op::Project(a) | Op::Extend(_, _, a) | Op::Distinct(a) => {
+            Op::Filter(_, a) | Op::Project(a) | Op::Extend(_, _, a) | Op::Distinct(_, a) => {
                 a.inline_window()
             }
             _ => self.inline_order(),
@@ -1422,73 +1458,107 @@ impl Node {
                 .any(|(e, _)| matches!(e, Expr::Term(Atom::Var(k)) if *k == v)),
             Op::Extend(k, _, a) => *k != v && a.projects_order_key(v),
             Op::Project(a) => self.schema.contains(&v) && a.projects_order_key(v),
-            Op::Filter(_, a) | Op::Slice(_, _, _, a) | Op::Distinct(a) => a.projects_order_key(v),
+            Op::Filter(_, a) | Op::Slice(_, _, _, a) | Op::Distinct(_, a) => {
+                a.projects_order_key(v)
+            }
             _ => false,
         }
     }
 
-    // The row at index i of a direct default-graph scan opens the
-    // subject key at exactly i. A join or permutation loses that fact.
-    fn subject_page(&self, e: &Expr) -> Option<usize> {
-        match (&self.op, e) {
-            (Op::Scan(page, [Atom::Var(s), _, _]), Expr::Term(Atom::Var(v)))
-                if s == v && self.graph.is_none() =>
-            {
-                Some(*page)
+    // Follow copies only while the physical scan index and lexical
+    // scope are preserved. In particular, stop at another Project.
+    fn scan_source(&self, mut v: Var) -> Option<(&Self, Var)> {
+        let mut a = self;
+        loop {
+            match &a.op {
+                Op::Filter(_, inner) => a = inner,
+                Op::Extend(to, expression, inner) => {
+                    if *to == v {
+                        let Expr::Term(Atom::Var(from)) = expression else {
+                            return None;
+                        };
+                        v = *from;
+                    }
+                    a = inner;
+                }
+                Op::Scan(..) if a.graph.is_none() => return Some((a, v)),
+                _ => return None,
             }
+        }
+    }
+
+    fn subject_page(&self, e: &Expr) -> Option<usize> {
+        let Expr::Term(Atom::Var(v)) = e else {
+            return None;
+        };
+        let (source, origin) = self.scan_source(*v)?;
+        match &source.op {
+            Op::Scan(page, [Atom::Var(s), _, _]) if *s == origin => Some(*page),
             _ => None,
         }
     }
-    // The compact POS index visits objects first, then subjects. A
-    // projected object alone cannot distinguish equal-object occurrences.
-    // Other projections need both keys. DISTINCT on a hidden object can
-    // lose its first occurrence, so do not assume alignment through it.
+
+    // The compact predicate index compares objects, then subjects. A
+    // previously ranked DISTINCT already carries its complete order.
     fn scan_order(&self, profile: u64, template: Option<&Scope>) -> Option<ScanOrder> {
+        if matches!(self.op, Op::Distinct(Some(_), _)) {
+            return None;
+        }
         if let Some(page) = self.projected_quantity(profile) {
             return Some(ScanOrder {
                 page,
                 subject: false,
+                refine: false,
             });
         }
-        // With both endpoints visible, DISTINCT only masks duplicate
-        // copies of the same triple. Its two dictionary keys agree.
-        let distinct = matches!(self.op, Op::Distinct(_));
-        let mut scan = if let Op::Distinct(child) = &self.op {
-            child.as_ref()
-        } else {
-            self
+        let mut source = self;
+        if let Op::Distinct(None, child) = &source.op {
+            source = child;
+        }
+        if let Op::Project(child) = &source.op {
+            source = child;
+        }
+        let (ordered, keys) = match &source.op {
+            Op::Order(keys, inner) => (inner.as_ref(), keys.as_slice()),
+            _ => (source, &[][..]),
         };
-        if let Op::Project(child) = &scan.op {
-            scan = child;
-        }
-        if let Op::Order(_, child) = &scan.op {
-            scan = child;
-        }
-        while let Op::Filter(_, child) = &scan.op {
+        let mut scan = ordered;
+        while let Op::Filter(_, child) | Op::Extend(_, _, child) = &scan.op {
             scan = child;
         }
         let Op::Scan(_, [Atom::Var(s), _, Atom::Var(v)]) = &scan.op else {
             return None;
         };
         let page = scan.quantity_column(*v, profile)?;
-        if distinct && !(self.projection.contains(s) && self.projection.contains(v)) {
+        let origin = |var| ordered.scan_source(var).map(|(_, key)| key);
+        // Without a complete rank before DISTINCT, only identical
+        // endpoints guarantee interchangeable collapsed occurrences.
+        if matches!(self.op, Op::Distinct(..))
+            && ![*s, *v]
+                .into_iter()
+                .all(|id| self.projection.iter().any(|var| origin(*var) == Some(id)))
+        {
             return None;
         }
-        if self.projection.as_slice() == [*s] && self.projects_order_key(*s) {
-            // A direct subject key already resolves every visible tie.
+        let by_subject = keys
+            .iter()
+            .any(|(e, _)| ordered.subject_page(e) == Some(page));
+        if by_subject && matches!(self.projection.as_slice(), [var] if origin(*var) == Some(*s)) {
             return None;
         }
-        let subject = template.is_none_or(|vars| vars.contains(s));
-        (*s != *v && (!subject || table::ordered_subject(page, profile)))
-            .then_some(ScanOrder { page, subject })
+        // An expression in the template may depend on the subject even
+        // if it is not a direct copy. Omit that key only for known objects.
+        let subject = !by_subject
+            && template.is_none_or(|vars| vars.iter().any(|var| origin(*var) != Some(*v)));
+        (*s != *v && (!subject || table::ordered_subject(page, profile))).then_some(ScanOrder {
+            page,
+            subject,
+            refine: true,
+        })
     }
 
-    // A direct projection and an optional rank annotation preserve the
-    // physical scan indices. At equal ranks only the projected object
-    // may break the tie, regardless of subject or wallet position.
     fn projected_object(&self) -> Option<(&Node, Var)> {
-        if let Op::Distinct(child) | Op::Filter(_, child) = &self.op {
-            // These operators only mask physical rows in place.
+        if let Op::Distinct(_, child) | Op::Filter(_, child) = &self.op {
             return child.projected_object();
         }
         let Op::Project(source) = &self.op else {
@@ -1497,14 +1567,15 @@ impl Node {
         let [projected] = self.projection.as_slice() else {
             return None;
         };
-        let mut child = source.as_ref();
-        while let Op::Order(_, inner) | Op::Filter(_, inner) = &child.op {
-            child = inner;
-        }
+        let source = match &source.op {
+            Op::Order(_, inner) => inner.as_ref(),
+            _ => source.as_ref(),
+        };
+        let (child, variable) = source.scan_source(*projected)?;
         let Op::Scan(_, [_, Atom::Param(_), Atom::Var(object)]) = &child.op else {
             return None;
         };
-        (child.graph.is_none() && projected == object).then_some((child, *projected))
+        (variable == *object).then_some((child, variable))
     }
     fn projected_quantity(&self, profile: u64) -> Option<usize> {
         let (child, projected) = self.projected_object()?;
@@ -1531,7 +1602,7 @@ impl Node {
         match &self.op {
             Op::Order(keys, _) => Some(keys),
             Op::Project(a) | Op::Filter(_, a) | Op::Extend(_, _, a) => a.order(),
-            Op::Slice(_, _, _, a) | Op::Distinct(a) => a.order(),
+            Op::Slice(_, _, _, a) | Op::Distinct(_, a) => a.order(),
             _ => None,
         }
     }
@@ -1627,7 +1698,7 @@ impl Program {
             None
         };
         let public_order = match &mut query {
-            Query::Select { pattern, .. } => public::take_order(pattern, wide, inspect),
+            Query::Select { pattern, .. } => public::take_order(pattern, profile, inspect),
             _ => None,
         };
         // Prefer the registered v11 layout where the original grammar
@@ -1777,7 +1848,12 @@ impl Program {
             Some(leaf) => leaf,
             None => {
                 // Only the outer graph cut can use template dependencies.
-                compiler.lower_node(&pattern, &Context::default(), template.as_deref())?
+                compiler.lower_node(
+                    &pattern,
+                    &Context::default(),
+                    template.as_deref(),
+                    names.is_none() && template.is_none(),
+                )?
             }
         };
         let mut output: Vec<_> = names.iter().flatten().map(|v| compiler.vars[v]).collect();
@@ -1830,7 +1906,7 @@ impl Program {
         // A subquery order may determine a following slice. Only the
         // outer SELECT's own ordering is part of the released sequence.
         let mut result = &root;
-        while let Op::Slice(_, _, _, child) | Op::Distinct(child) = &result.op {
+        while let Op::Slice(_, _, _, child) | Op::Distinct(_, child) = &result.op {
             result = child;
         }
         let ordered = names.is_some()
@@ -1845,16 +1921,12 @@ impl Program {
             };
             source
                 .and_then(|a| a.scan_order(profile, None))
-                .filter(|key| key.subject)
+                .filter(|key| key.refine)
         } else {
             None
         };
         if let Some(key) = release_scan {
-            let n = root.bound;
-            compiler
-                .report
-                .comparisons(n * n.saturating_sub(1) / 2, key.width() * 250)?;
-            compiler.charge(n * n * (1 + key.width()))?;
+            compiler.charge_scan_order(root.bound, key)?;
         }
         let limit = if names.is_some() || !output.is_empty() {
             root.live
@@ -2010,13 +2082,27 @@ impl Compiler<'_> {
         self.report
             .comparisons(rows * rows.saturating_sub(1) / 2, 2 * width)
     }
+    fn charge_scan_order(&mut self, n: usize, key: ScanOrder) -> Result<()> {
+        self.report
+            .comparisons(n * n.saturating_sub(1) / 2, key.width() * 250)?;
+        self.charge(n * n * (1 + key.width()))
+    }
     fn distinct(&mut self, c: &Context, a: Node) -> Result<Node> {
         let (schema, bound) = (a.schema.clone(), a.bound);
         self.pair_cost(bound, schema.len())?;
         self.charge(bound * bound * schema.len().max(1) / 2)?;
+        // Once an object is projected away, deduplication cannot recover
+        // the winning occurrence from a physical scan index. Rank first.
+        let rank = a
+            .order()
+            .and_then(|_| a.scan_order(self.profile, None))
+            .filter(|key| key.refine);
+        if let Some(key) = rank {
+            self.charge_scan_order(bound, key)?;
+        }
         self.build(
             c,
-            Op::Distinct(Box::new(a)),
+            Op::Distinct(rank, Box::new(a)),
             schema,
             bound,
             Multiplicity::Support,

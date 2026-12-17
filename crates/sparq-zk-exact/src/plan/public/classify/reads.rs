@@ -15,10 +15,16 @@ pub(super) struct Access {
 // Walk iteratively, including operators outside the depth-limited unary
 // grammar. A structural limit must never masquerade as a data access.
 pub(super) fn access(pattern: &G) -> Access {
-    access_for(pattern, sparq_merkle_suite::columns::SCHEMA)
+    // A mask can contain nested aggregates. Read checks must not start
+    // another walk of their masks while checking extremum eligibility.
+    walk(pattern, None)
 }
 
 pub(super) fn access_for(pattern: &G, profile: u64) -> Access {
+    walk(pattern, Some(profile))
+}
+
+fn walk(pattern: &G, profile: Option<u64>) -> Access {
     let mut result = Access::default();
     let mut nodes = vec![(pattern, 1)];
     let mut expressions: Vec<(&E, usize)> = Vec::new();
@@ -104,8 +110,11 @@ pub(super) fn access_for(pattern: &G, profile: u64) -> Access {
                         match aggregate {
                             A::CountSolutions { .. } => (),
                             A::FunctionCall { expr, .. } => {
-                                result.ambiguous_extremum |=
-                                    extremum_page(inner, variables, aggregate, profile).is_err();
+                                if let Some(profile) = profile {
+                                    result.ambiguous_extremum |=
+                                        extremum_page(inner, variables, aggregate, profile)
+                                            .is_err();
+                                }
                                 expressions.push((expr, next));
                             }
                         }
@@ -205,6 +214,11 @@ pub(in crate::plan) fn extremum_page(
         return Ok(None);
     };
     let E::Variable(v) = expr else { return Err(NO) };
+    // A private mask can expose the first or last eligible spelling
+    // of an equal boolean value, just as an unordered private cut can.
+    if boolean_extremum(input, aggregate) && !public_sample_input(input) {
+        return Err(NO);
+    }
     while let G::Filter { inner, .. } = input {
         input = inner;
     }

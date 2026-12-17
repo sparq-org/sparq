@@ -419,20 +419,20 @@ or reflexive edge has reflexive transitive closure. Inside EXISTS or
 NOT EXISTS, keep outer variables out of nullable path endpoints.
 
 For data reads use GROUP BY, COUNT, SUM, AVG, SAMPLE, GROUP_CONCAT, DISTINCT and HAVING.
-For MIN and MAX use a grouping key, canonical integer or boolean VALUES, or a direct `NUMERIC4` quantity.
+For MIN and MAX use a grouping key, canonical integer VALUES, publicly eligible boolean VALUES or a direct `NUMERIC4` quantity.
 ORDER BY accepts ASC or DESC expressions. Literal families sort as numbers, booleans, dateTimes, dates, short plain
 strings and short tagged strings, in that order. Private IRI order keys
-must fit thirty bytes. Wide SELECT and direct compact birth-date scans can
-order the complete unsliced bag by its single output variable. Both endpoints
-reconstruct that order from the released terms, including long IRIs and strings.
+must fit thirty bytes unless a signed subject key applies. A wide SELECT on a direct scan can
+order a complete single-column bag using released terms, including long IRIs and direct copies.
+This also works for compact birth dates. A potentially distinguishing private blank key refuses.
 For mixed-zone dateTimes, relational comparison is indeterminate within
 fourteen hours inclusive. Ordering uses the instant, then timezone presence.
 
 A direct VALUES column keeps input order for SAMPLE and GROUP_CONCAT. SAMPLE takes the first eligible term.
 For `NUMERIC4` use the canonical compact build as the parity reference. Other index sets may visit tied terms in a different order.
-The signed object key breaks quantity ties, followed by subject when needed. MIN keeps the first equal term and MAX the last.
-Use ORDER BY for observable private windows. Restrict SAMPLE to public choices, a single possible occurrence or a fixed identity.
-Use fresh GROUP BY aliases without repeated alias keys. Rebuild setup, pins and requests for affected aggregates and windows.
+Break quantity ties by signed object then subject if needed. DISTINCT retains the best complete rank even for hidden keys.
+Observable private cuts require a row operand in ORDER BY. Restrict SAMPLE to public choices, one possible occurrence or a fixed identity.
+Omit repeated GROUP BY alias keys. Rebuild setup, pins and requests for affected aggregates, copies, ordered DISTINCT and windows.
 See [ordering, aggregates and wide string projections](references/exact-order.md)
 for the compact index configuration, aggregate rules and output limits.
 

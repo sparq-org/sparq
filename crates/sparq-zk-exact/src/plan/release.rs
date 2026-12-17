@@ -211,6 +211,11 @@ fn term_order(row: &[Option<Term>], tie: Tie) -> Vec<OrderKey> {
                     promotion::encode(t).map_or(Fr::from(0), |words| words[0]),
                 )
             }
+            // The compact dictionary interns raw IRIs before scanning
+            // triples. A closing '>' would reverse prefix-related IRIs.
+            Some(Term::NamedNode(iri)) if matches!(tie, Tie::Object) => {
+                OrderKey::Iri(iri.as_str().to_owned())
+            }
             Some(t @ Term::NamedNode(_)) => OrderKey::Iri(t.to_string()),
             Some(Term::Literal(l)) if matches!(tie, Tie::Object) => {
                 // The compact predicate index visits dictionary objects

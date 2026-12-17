@@ -222,6 +222,35 @@ esac
                                         env=dict(os.environ, DOCS_REQUIRED=output))
                 self.assertEqual(result.returncode, 0 if accepted else 1)
 
+    def test_compact_step_requires_both_suites_and_a_successful_cargo_run(self):
+        job = workflow_jobs(CI_FAST)["test-exact"]
+        step = next(s for s in job.split("\n      - ")
+                    if s.startswith("name: Check the canonical predicate scan with the compact index\n"))
+        self.assertNotIn("continue-on-error:", step)
+        self.assertNotIn("        if:", step)
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        first = "test tests::bags::windows::canonical::max_spelling_controls_having_across_subjects ... ok"
+        second = ("test tests::bags::windows::extrema::"
+                  "construct_cut_distinguishes_subjects_with_the_same_object ... ok")
+        with tempfile.TemporaryDirectory() as tmp:
+            cargo = Path(tmp) / "cargo"
+            cargo.write_text("""#!/bin/bash
+set -eu
+test "$SPARQ_EXPECT_COMPACT" = 1
+[[ " $* " == *" --features sparq-core/compact-index "* ]]
+printf '%s\\n' "$RESULT"
+exit "$STATUS"
+""")
+            cargo.chmod(0o755)
+            for names, code, ok in [([first, second], 0, True), ([], 0, False), ([first], 0, False),
+                                    ([second], 0, False), ([first, second], 1, False)]:
+                with self.subTest(names=names, code=code):
+                    summary = f"test result: ok. {len(names)} passed; 0 failed;"
+                    env = dict(os.environ, PATH=f"{tmp}{os.pathsep}{os.environ['PATH']}",
+                               RUNNER_TEMP=tmp, RESULT="\n".join([*names, summary]), STATUS=str(code))
+                    result = subprocess.run(["bash", "-c", script], env=env, capture_output=True)
+                    self.assertEqual(result.returncode == 0, ok, result.stderr)
+
     def test_exact_and_documentation_results_control_required_check(self):
         aggregate = workflow_jobs(CI_FAST)["ci-fast"]
         self.assertIn("    name: ci-fast\n", aggregate)

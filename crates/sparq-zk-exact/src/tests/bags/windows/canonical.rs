@@ -25,11 +25,19 @@ fn select(docs: [&Credential; 2], query: &str, expected: Term, pso: Option<Term>
     let t = local(r.shape().unwrap());
     assert!(valid(&t, p.clone()));
     assert!(valid(&t, reversed));
+    if other == *result {
+        other.rows.clear();
+    }
     assert!(!valid(&t, repack(&p, other)));
 }
 
 #[test]
 fn max_spelling_controls_having_across_subjects() {
+    // The standalone compact CI step must exercise POS. A regular run
+    // also checks the different answer obtained with PSO.
+    if std::env::var_os("SPARQ_EXPECT_COMPACT").is_some() {
+        assert_eq!(BUILT, &[Perm::Spo, Perm::Pos, Perm::Osp]);
+    }
     let a = issue(1, &[("a", "0", "integer"), ("a", "1", "integer")]);
     let z = issue(2, &[("z", "01", "integer")]);
     select(
@@ -59,11 +67,16 @@ fn subject_cut_uses_object_then_iri_across_slots() {
         unordered.explain().first_failure.as_deref(),
         Some("unordered slice may distinguish private members")
     );
+    unordered.query = unordered.query.replace("OFFSET", "ORDER BY (1) OFFSET");
+    consumers::refuse(
+        &unordered,
+        "unordered slice may distinguish private members",
+    );
     select(
         [&z, &a],
-        "SELECT ?s { ?s :p ?x } ORDER BY (1) OFFSET 1 LIMIT 1",
+        "SELECT ?s { ?s :p ?x } ORDER BY ?x OFFSET 1 LIMIT 1",
         iri("urn:a"),
-        Some(iri("urn:z")),
+        Some(iri("urn:a")),
     );
     let mut r = window("", 2);
     r.query = format!(
@@ -193,4 +206,190 @@ fn construct_scans_charge_only_the_template_dependencies() {
         swapped.slots[0].table.subject_keys[6].swap(0, 1);
         assert!(!valid(&t, swapped));
     }
+}
+
+fn numeric_request(query: &str, slots: u8) -> Request {
+    let mut r = window("", slots);
+    r.query = format!("{PREFIX}{query}");
+    r
+}
+
+fn numeric_facts(extra: &str) -> Credential {
+    columns::issue_for(
+        columns::NUMERIC_SCHEMA,
+        &(licence(1, &[], false).document + extra),
+        &issuer(1).method,
+        &keypair_from_seed(&[1; 32]),
+        [1; 32],
+        Default::default(),
+    )
+    .unwrap()
+}
+
+fn sequence(r: &Request, docs: &[&Credential], expected: Vec<Term>) -> Relation {
+    let imported = docs
+        .iter()
+        .map(|c| Imported::import(c).unwrap())
+        .collect::<Vec<_>>();
+    let p = evaluate(r, &imported.iter().collect::<Vec<_>>());
+    let result = p.statement.release.select.as_ref().unwrap();
+    assert_eq!(
+        result.rows,
+        expected
+            .into_iter()
+            .map(|v| vec![Some(v)])
+            .collect::<Vec<_>>(),
+        "{}",
+        r.query
+    );
+    if BUILT != Perm::ALL {
+        compare(r, &reference(docs), &p);
+    }
+    p
+}
+
+fn reject_swap(r: &Request, p: Relation) {
+    let t = local(r.shape().unwrap());
+    assert!(valid(&t, p.clone()));
+    let mut bad = p.statement.release.select.clone().unwrap();
+    assert!(valid(&t, repack(&p, bad.clone())));
+    bad.rows.swap(0, 1);
+    let program = p.statement.shape.program.as_ref().unwrap();
+    match program.release(Some(bad.clone())) {
+        Err(Error::Encoding) => (),
+        Ok(_) => assert!(!valid(&t, repack(&p, bad))),
+        Err(e) => panic!("unexpected error {e:?}"),
+    }
+}
+
+#[test]
+fn quantity_aliases_follow_the_original_object_until_a_scope_boundary() {
+    let doc = issue(1, &[("s", "01", "integer"), ("a", "1", "integer")]);
+    let number = |s| {
+        Term::from(oxrdf::Literal::new_typed_literal(
+            s,
+            oxrdf::vocab::xsd::INTEGER,
+        ))
+    };
+    for query in [
+        "SELECT ?x { ?s :p ?x } ORDER BY ?x",
+        "SELECT (?x AS ?y) { ?s :p ?x } ORDER BY ?y",
+        "SELECT ?y { ?s :p ?x BIND(?x AS ?y) } ORDER BY ?y",
+        "SELECT (?z AS ?y) { ?s :p ?x BIND(?x AS ?z) } ORDER BY ?x",
+        "SELECT ?y { ?s :p ?x BIND(2 AS ?ignored) BIND(?x AS ?y) } ORDER BY ?y",
+    ] {
+        for (suffix, values) in [
+            ("", vec!["01", "1"]),
+            (" LIMIT 2", vec!["01", "1"]),
+            (" LIMIT 1", vec!["01"]),
+            (" OFFSET 1", vec!["1"]),
+        ] {
+            let r = numeric_request(&format!("{query}{suffix}"), 1);
+            let p = sequence(&r, &[&doc], values.into_iter().map(number).collect());
+            if suffix == " LIMIT 2" || suffix.is_empty() && query.contains("AS ?y") {
+                reject_swap(&r, p);
+            }
+        }
+    }
+    // A newly bound ?x does not expose the first query's ?x.
+    let rebound = numeric_request(
+        "SELECT ?x { { SELECT ?s { ?s :p ?x } } BIND(1 AS ?x) } ORDER BY ?x LIMIT 1",
+        1,
+    );
+    assert!(rebound.explain().first_failure.is_some());
+}
+
+#[test]
+fn distinct_inherits_the_first_complete_rank_even_if_the_key_is_hidden() {
+    let single = issue(1, &[("s", "01", "integer"), ("a", "1", "integer")]);
+    let early = issue(2, &[("s", "2", "integer"), ("a", "1", "integer")]);
+    let late = issue(3, &[("s", "01", "integer")]);
+    let iri = |s| Term::from(oxrdf::NamedNode::new(s).unwrap());
+    for docs in [vec![&single], vec![&early, &late], vec![&late, &early]] {
+        for (suffix, values) in [
+            ("", vec!["urn:s", "urn:a"]),
+            (" LIMIT 2", vec!["urn:s", "urn:a"]),
+            (" LIMIT 1", vec!["urn:s"]),
+            (" OFFSET 1 LIMIT 1", vec!["urn:a"]),
+        ] {
+            let r = numeric_request(
+                &format!("SELECT DISTINCT ?s {{ ?s :p ?x }} ORDER BY ?x{suffix}"),
+                docs.len() as u8,
+            );
+            let p = sequence(&r, &docs, values.into_iter().map(iri).collect());
+            if suffix.is_empty() {
+                let t = local(r.shape().unwrap());
+                let mut changed = p.clone();
+                changed.slots[0].table.quantity_keys[6].swap(0, 1);
+                assert!(!valid(&t, changed));
+                reject_swap(&r, p);
+            }
+        }
+    }
+}
+
+#[test]
+fn raw_prefix_iris_and_long_iri_copies_keep_the_compact_order() {
+    let iri = |s: &str| Term::from(oxrdf::NamedNode::new(s).unwrap());
+    for a in ["urn:a".to_string(), format!("urn:{}", "a".repeat(251))] {
+        let b = format!("{a}0");
+        let doc = numeric_facts(&format!(
+            "<urn:z> <urn:payments:account> <{b}> .\n<urn:z> <urn:payments:account> <{a}> .\n"
+        ));
+        for query in [
+            "SELECT ?v { ?s :account ?v } ORDER BY ?s",
+            "SELECT ?v { ?s :account ?v } ORDER BY ?v",
+            "SELECT (?v AS ?x) { ?s :account ?v } ORDER BY ?x",
+            "SELECT ?x { ?s :account ?v BIND(?v AS ?x) } ORDER BY ?x",
+            "SELECT (?v AS ?x) { ?s :account ?v } ORDER BY ?s",
+        ] {
+            let r = numeric_request(query, 1);
+            let p = sequence(&r, &[&doc], vec![iri(&a), iri(&b)]);
+            compare(&r, &reference(&[&doc]), &p);
+            if query.ends_with("?s") && a.len() < 30 {
+                reject_swap(&r, p);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_primary_subject_key_does_not_replace_the_object_tie_break() {
+    let doc = issue(1, &[("s", "1", "integer"), ("s", "01", "integer")]);
+    for (key, words) in [("?s ?x", 0), ("?x", columns::table::IRI_WORDS)] {
+        let r = numeric_request(&format!("SELECT ?s ?x {{ ?s :p ?x }} ORDER BY {key}"), 4);
+        let report = r.explain();
+        assert_eq!(report.first_failure, None);
+        let iri_words = columns::table::IRI_WORDS;
+        assert_eq!(
+            report.comparison_bits,
+            28 * ((1 + iri_words - words) * 247 + (columns::table::QUANTITY_WORDS + words) * 250)
+        );
+        let p = evaluate(&r, &[&Imported::import(&doc).unwrap()]);
+        compare(&r, &reference(&[&doc]), &p);
+        let rows = &p.statement.release.select.as_ref().unwrap().rows;
+        assert_eq!(
+            rows[0][1],
+            Some(oxrdf::Literal::new_typed_literal("01", oxrdf::vocab::xsd::INTEGER).into())
+        );
+        if words == 0 {
+            reject_swap(&r, p);
+        }
+    }
+}
+
+#[test]
+fn an_iri_subject_guarantee_permits_a_complete_public_sort() {
+    let query = "SELECT ?s {?s :p ?x} ORDER BY DESC(?s)";
+    let mut wide = req(query, 1);
+    for issuer in &mut wide.issuers {
+        issuer.schema = columns::WIDE_SCHEMA;
+    }
+    consumers::refuse(&wide, "order key may distinguish blank nodes");
+    let doc = issue(1, &[("a", "1", "integer"), ("s", "01", "integer")]);
+    let r = numeric_request(query, 1);
+    let expected = ["urn:s", "urn:a"].map(|s| Term::from(oxrdf::NamedNode::new(s).unwrap()));
+    let p = sequence(&r, &[&doc], expected.to_vec());
+    compare(&r, &reference(&[&doc]), &p);
+    reject_swap(&r, p);
 }

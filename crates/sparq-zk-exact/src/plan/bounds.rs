@@ -663,12 +663,7 @@ impl Analysis<'_> {
                 if table::account_iri(name, self.2) {
                     object = Domain::iri(256);
                 }
-                subject.blank = !table::ground(name)
-                    && !table::quantity(name, self.2)
-                    && !table::account_iri(name, self.2);
-                object.blank = subject.blank
-                    && name != table::NAME
-                    && name != sparq_merkle_suite::columns::DATE;
+                (subject.blank, object.blank) = scan_blanks(name, self.2);
                 for (a, d) in atoms.iter().zip([subject, Domain::iri(usize::MAX), object]) {
                     if let Atom::Var(v) = a {
                         out.insert(*v, d);
@@ -736,6 +731,17 @@ impl Analysis<'_> {
             }
             Op::Project(a) => out = self.node(a, &Domains::new(), need)?,
             Op::Slice(start, end, scan_order, a) => {
+                // Independently validate the consumer before accepting a
+                // matrix that discards row identities.
+                if matches!(
+                    n.multiplicity,
+                    Multiplicity::Window {
+                        count_only: true,
+                        ..
+                    }
+                ) {
+                    self.guard(need == Need::Cardinality, "slice requires row identities")?;
+                }
                 let cut = end > start && *start < a.live && (*start != 0 || *end < a.live);
                 let chooses = cut && need != Need::Cardinality;
                 out = self.node(a, outer, if chooses { Need::Ordered } else { need })?;
@@ -773,14 +779,15 @@ impl Analysis<'_> {
                         matches!(
                             n.multiplicity,
                             Multiplicity::Window {
-                                public_or_ordered: true
+                                public_or_ordered: true,
+                                ..
                             }
                         ),
                         "unordered slice may distinguish private members",
                     )?;
                 }
             }
-            Op::Distinct(a) => out = ranked(a)?,
+            Op::Distinct(_, a) => out = ranked(a)?,
             Op::Hide(_, _, a) => out = child(a)?,
             Op::Construct(items, a) => {
                 let vars = child(a)?;
