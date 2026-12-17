@@ -1,6 +1,8 @@
 use super::*;
 use columns::{text::View, TEXT_SCHEMA};
 
+mod closed;
+
 fn request_for(expression: &str) -> Request {
     wide(&format!("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT ({expression} AS ?v) {{ ?owner <https://schema.org/name> ?name }}"),TEXT_SCHEMA)
 }

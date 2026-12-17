@@ -4,6 +4,8 @@
 //! clock or random source, even behind a lazy expression.
 use super::*;
 
+mod pattern;
+
 fn pure(e: &E) -> bool {
     use E::*;
     match e {
@@ -33,7 +35,7 @@ fn pure(e: &E) -> bool {
                 | StrEnds | StrBefore | StrAfter | Year | Month | Day | Hours | Minutes
                 | Seconds | Timezone | Tz | StrLang | StrDt | IsIri | IsBlank | IsLiteral
                 | IsNumeric => true,
-                Regex | Replace => super::text::literal_test(f, args),
+                Regex | Replace => pattern::accepts(f, args),
                 Sha256 | Sha384 | Sha512 => matches!(args.as_slice(), [Literal(_)]),
                 Custom(n) => matches!(
                     n.as_str().strip_prefix("http://www.w3.org/2001/XMLSchema#"),

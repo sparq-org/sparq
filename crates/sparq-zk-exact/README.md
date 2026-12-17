@@ -21,7 +21,8 @@ Upgrade both endpoints to `algebra-bn254-v11` and recreate requests on every sch
 Preview with `Plan::bounded(query, slots, max_results)`. Use `Plan::explain(query, slots, max_results, schema)` for operator bounds, including key bits, field equalities, repeated groups and DISTINCT width.
 `Request::explain()` reports carrier bytes, a separate 128 MiB serialized setup cap and the first failure. Zero `setup_bytes` means sizing has yet to run. Registered keys give fixed size plus source length.
 
-Both sides can evaluate closed public SELECTs with `sparq_engine`. Bounded integer overflow in addition, subtraction, multiplication, negation and ABS can produce integral doubles. Admission checks magnitude, precision and subsequent operations. Out-of-range integer casts are errors.
+On wide schemas both sides can evaluate closed public SELECTs with `sparq_engine`. [Public REGEX and REPLACE](../../skills/zk-answers/references/exact-order.md#closed-public-patterns) support anchored patterns, ranges and repetition.
+Bounded integer overflow in addition, subtraction, multiplication, negation and ABS can produce integral doubles. Admission checks magnitude, precision and subsequent operations. Out-of-range integer casts are errors.
 Wide final [string projections](../../skills/zk-answers/references/exact-order.md#final-projections) take one bound name up to 128 UTF-8 bytes or STR on a guaranteed IRI up to 256 bytes. Reversible functions reconstruct and check source identity from the released term.
 AVG returns integer zero at count zero. Exhausted COALESCE is an error. `COUNT(DISTINCT *)` compares visible bindings. The default graph merges scoped triples. See [query limits and tie rules](../../skills/zk-answers/SKILL.md#exact-bounded-answers).
 Read `Acceptance::select` for rows or `Acceptance::graph` and `Construct::nquads()` for graphs. Empty `@graph` extends the presentation draft. The Boolean `answer` reports nonemptiness.

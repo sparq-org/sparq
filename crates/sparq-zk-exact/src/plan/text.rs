@@ -27,7 +27,7 @@ pub(super) enum Transform {
     Replace(u8, u8),
 }
 
-fn plain(e: &E) -> Option<&str> {
+pub(super) fn plain(e: &E) -> Option<&str> {
     match e {
         E::Literal(l) if l.datatype() == xsd::STRING && l.value().len() <= MAX => Some(l.value()),
         _ => None,
@@ -43,9 +43,13 @@ fn integer(e: &E) -> Option<usize> {
     }
 }
 
-// Recognize only languages whose membership reduces exactly to a literal
-// byte test. The single-letter fold excludes ASCII letters with non-ASCII
-// case variants (dotless i, long s and the Kelvin sign).
+// Exclude non-ASCII case variants (dotless i, long s and the Kelvin sign)
+// in both native matches and single-letter private byte tests.
+pub(super) fn portable_fold(b: u8) -> bool {
+    b.is_ascii() && !matches!(b.to_ascii_lowercase(), b'i' | b's' | b'k')
+}
+
+// Recognize only languages whose membership reduces exactly to a byte test.
 fn regex(pattern: &str, flags: &str) -> Option<Transform> {
     use Transform::*;
     if flags == "i" {
@@ -53,8 +57,7 @@ fn regex(pattern: &str, flags: &str) -> Option<Transform> {
             return None;
         };
         let b = b.to_ascii_lowercase();
-        return (b.is_ascii_lowercase() && !matches!(b, b'i' | b's' | b'k'))
-            .then_some(FoldAscii(b));
+        return (b.is_ascii_lowercase() && portable_fold(b)).then_some(FoldAscii(b));
     }
     if !flags.is_empty() {
         return None;
@@ -174,45 +177,6 @@ pub(super) fn lower(pattern: &mut G, base: bool) -> Option<Transform> {
     };
     *expression = E::Variable(object);
     Some(op)
-}
-
-// Public SELECT folding must not bypass restrictions on pattern flags
-// or admit a malformed replacement through a different evaluation path.
-pub(super) fn literal_test(f: &Function, args: &[E]) -> bool {
-    let (pattern, flags) = match (f, args) {
-        (Function::Regex, [_, pattern, flags @ ..]) => (pattern, flags),
-        (Function::Replace, [_, pattern, replacement, flags @ ..])
-            if plain(replacement).is_some_and(|s| !s.contains(['$', '\\'])) =>
-        {
-            (pattern, flags)
-        }
-        _ => return false,
-    };
-    let Some(pattern) = plain(pattern) else {
-        return false;
-    };
-    let flags = match flags {
-        [] => "",
-        [flag] => match plain(flag) {
-            Some(value) => value,
-            None => return false,
-        },
-        _ => return false,
-    };
-    if matches!(f, Function::Regex) && regex(pattern, flags).is_some() {
-        return true;
-    }
-    // A closed expression can also repeat a nonempty literal group.
-    // Requiring a nonempty match excludes a zero-length REPLACE.
-    let body = pattern.strip_suffix('+').unwrap_or(pattern);
-    let body = body
-        .strip_prefix('(')
-        .and_then(|s| s.strip_suffix(')'))
-        .unwrap_or(body);
-    !body.is_empty()
-        && body.bytes().all(|c| c.is_ascii_alphanumeric())
-        && (flags.is_empty()
-            || flags == "i" && !body.to_ascii_lowercase().contains(['i', 'k', 's']))
 }
 
 impl Transform {

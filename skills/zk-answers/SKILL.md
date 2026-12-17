@@ -437,12 +437,11 @@ projected term identities. For reproducible membership use unique ORDER BY keys.
 See [ordering, aggregates and wide string projections](references/exact-order.md)
 for the compact index configuration, aggregate rules and output limits.
 
-On wide requests both endpoints can evaluate a closed deterministic
-SELECT over public VALUES or the unit pattern using `sparq_engine` before
-setup. The verifier reconstructs the typed terms from the inspected query.
-This supports public Unicode case mapping, regex flags, numeric casts,
-floating-point expressions and relative IRIs. `public_projection` identifies
-this path. The following limits apply to expressions on private data.
+On wide schemas both endpoints evaluate closed deterministic SELECTs over
+public VALUES or the unit pattern with `sparq_engine` before setup. Check
+`public_projection` for Unicode case mapping, numeric casts, floating-point
+expressions, relative IRIs and [fixed REGEX and REPLACE patterns](references/exact-order.md#closed-public-patterns)
+with anchors, ranges and repetition. The following limits apply to private data.
 
 - Use Boolean operators, IF, COALESCE, BOUND, sameTerm, IN, NOT IN, comparisons,
   isIRI or isURI, isBlank, isLiteral and isNumeric. Expression errors leave

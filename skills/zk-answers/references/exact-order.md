@@ -94,6 +94,35 @@ to the proof. The presentation contains no additional lexical input.
 These limits apply only to the final output. Nested expressions, private filters,
 grouping and hidden ordering keys still use the ordinary expression bounds.
 
+## Closed public patterns
+
+On a wide schema, use a closed SELECT over public VALUES or the unit
+pattern. Both endpoints compute the typed cells before setup. For example,
+the following query returns `true` and `"axbx"` even when the wallet has
+no name triples.
+
+```sparql
+SELECT (REGEX(?s, "^a.*c$") AS ?match)
+       (REPLACE("a1b2", "[0-9]", "x") AS ?masked)
+WHERE { VALUES ?s { "abc" } }
+```
+
+Use fixed plain strings of up to 128 UTF-8 bytes for the pattern, optional
+flags and replacement. The pattern can have a leading `^` and a trailing
+`$`. Combine literal characters, wildcard `.`, nonempty ASCII alphanumeric
+groups such as `(ab)` and classes such as `[a-f0-9]`. A range stays within
+digits, uppercase letters or lowercase letters. Each atom can take one
+greedy quantifier from `?`, `*`, `+`, `{n}`, `{n,}` or `{n,m}`. Explicit
+counts range from zero to 128. Escapes, alternation and nested groups
+fall outside this subset.
+
+Omit the flags or use `""` or `"i"`. With `"i"`, use ASCII patterns
+excluding I, K and S in either case, including inside ranges. REPLACE
+requires a pattern that cannot match the empty string and a literal
+replacement without a dollar sign or backslash. These restrictions keep
+the accepted patterns within the shared [XPath matching and replacement rules](https://www.w3.org/TR/2010/REC-xpath-functions-20101214/#string.match).
+For a private input use the narrower rules below.
+
 ## Signed name views
 
 For a fresh `TEXTMAP1` credential set the issuer schema to `columns::TEXT_SCHEMA`.
@@ -120,9 +149,7 @@ one end. Flag `i` accepts a single ASCII letter except I, K and S in either
 case, optionally followed by `+`. These letters have non-ASCII case variants.
 The exact profile declines the engine extension `q`. REPLACE substitutes one
 ASCII alphanumeric with one ASCII byte excluding the dollar sign and backslash.
-Unsupported patterns and replacements fail admission. Closed public expressions
-can also use a nonempty ASCII alphanumeric group with optional `+` and the same
-restrictions on folded letters.
+Unsupported patterns and replacements fail admission.
 
 Each input string and pattern fits 128 UTF-8 bytes. The output of case conversion
 can be longer. Use `Request::explain()` to check the public bounds. An outer
