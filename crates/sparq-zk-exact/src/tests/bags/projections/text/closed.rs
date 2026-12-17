@@ -1,18 +1,22 @@
 use super::*;
 
+mod bounds;
+
 fn boolean(b: bool) -> Option<Term> {
     Some(Literal::from(b).into())
 }
 
 #[test]
 fn closed_patterns_prove_typed_cells_and_bind_the_request() {
-    let query = r#"SELECT (REGEX("abc","^abc$") AS ?a)
-        (REGEX("abc","^a.*c$") AS ?b) (REPLACE("a1b2","[0-9]","x") AS ?c)
+    let query = r#"SELECT (REGEX("abc","^abc$","") AS ?a)
+        (REGEX("Abc","^a.*c$","i") AS ?b) (REPLACE("a1b2","[0-9]","x") AS ?c)
         (REGEX("ac","^a[0-9]+c$") AS ?d) (REGEX("a12","^a[0-9]{1,2}$") AS ?e) {}"#;
     let mut r = wide(query, columns::WIDE_SCHEMA);
     let report = r.explain();
     assert!(report.public_projection);
-    r.max_bytes = report.encoded_bytes as u32;
+    // Leave room for the extra byte in false, so altered requests
+    // cannot fail only because their result exceeds the cap.
+    r.max_bytes = report.encoded_bytes as u32 + 1;
     let setup = Setup::generate_for(&r).unwrap();
     let owner = setup.verifier().unwrap();
     r.verification_key = owner.digest();
@@ -57,10 +61,24 @@ fn closed_patterns_prove_typed_cells_and_bind_the_request() {
             assert!(!valid(&t, repack(&p, row.clone())));
             assert!(owner.verify(&r, &changed).is_err());
         }
-        for pattern in ["^abd$", "^ab.$"] {
+        for (from, to, same_answer) in [
+            ("^abc$", "^abd$", false),
+            ("^abc$", "^ab.$", true),
+            (r#""^abc$","""#, r#""^abc$","i""#, true),
+            (r#""^a.*c$","i""#, r#""^a.*c$","""#, false),
+            (r#""x""#, r#""y""#, false),
+        ] {
             let mut changed = r.clone();
-            changed.query = r.query.replace("^abc$", pattern);
-            assert!(owner.verify(&changed, &ev).is_err());
+            changed.query = r.query.replace(from, to);
+            assert_ne!(r.query, changed.query);
+            let report = changed.explain();
+            assert!(
+                report.public_projection && report.first_failure.is_none(),
+                "{from}"
+            );
+            let ordinary = sparq_engine::query(&graph, &changed.query).unwrap();
+            assert_eq!(ordinary.rows == sel.rows, same_answer, "{from}");
+            assert!(owner.verify(&changed, &ev).is_err(), "{from}");
         }
         let mut altered = ev.clone();
         altered.commitment[0] ^= 1;
@@ -112,6 +130,24 @@ fn closed_patterns_preserve_duplicates_errors_and_greedy_matches() {
     assert_eq!(bag(&s.rows), bag(&rows));
     let t = local(r.shape().unwrap());
     assert!(valid(&t, p.clone()));
+    // Move one copy to the next distinct row. Both the length and
+    // the order of distinct rows must survive the redistribution.
+    let mut changed = s.clone();
+    let i = s
+        .rows
+        .windows(2)
+        .position(|pair| pair[0] == pair[1])
+        .unwrap();
+    assert_eq!(s.rows[i][3], literal("a12c"));
+    changed.rows[i + 1] = s.rows[i + 2].clone();
+    assert_eq!(s.rows.len(), changed.rows.len());
+    assert_ne!(bag(&s.rows), bag(&changed.rows));
+    let distinct = |mut rows: Vec<Vec<Option<Term>>>| {
+        rows.dedup();
+        rows
+    };
+    assert_eq!(distinct(s.rows.clone()), distinct(changed.rows.clone()));
+    assert!(!valid(&t, repack(&p, changed)));
     s.rows.pop();
     assert!(!valid(&t, repack(&p, s)));
 }

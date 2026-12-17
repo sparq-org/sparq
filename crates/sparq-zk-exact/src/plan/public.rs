@@ -4,7 +4,9 @@
 //! clock or random source, even behind a lazy expression.
 use super::*;
 
+mod budget;
 mod pattern;
+pub(super) use budget::Budget;
 
 fn pure(e: &E) -> bool {
     use E::*;
@@ -94,18 +96,21 @@ fn closed(g: &G, depth: usize) -> bool {
     }
 }
 
-pub(super) fn fold(query: Query, compiler: &mut Compiler) -> Result<Option<Node>> {
+pub(super) fn inspect(query: &Query) -> Option<Budget> {
     let Query::Select {
         pattern,
         dataset: None,
-        ..
-    } = &query
+        base_iri,
+    } = query
     else {
-        return Ok(None);
+        return None;
     };
-    if !closed(pattern, 0) {
-        return Ok(None);
-    }
+    closed(pattern, 0)
+        .then(|| Budget::measure(pattern, base_iri.as_ref().map_or(0, |b| b.as_str().len())))
+}
+
+pub(super) fn fold(query: Query, budget: Budget, compiler: &mut Compiler) -> Result<Node> {
+    budget.check(compiler)?;
     // Use the exact inspected AST. Re-parsing a different serialization
     // here would require a second proof of the no-reads invariant.
     let prepared =
@@ -117,6 +122,11 @@ pub(super) fn fold(query: Query, compiler: &mut Compiler) -> Result<Option<Node>
         .iter()
         .map(|v| compiler.var(v))
         .collect::<Vec<_>>();
+    // Keep one parameter per bound cell whenever the original layout fits.
+    // Otherwise reuse only identical RDF terms, in first occurrence order.
+    // Every occurrence still has its own row and its own variable bindings.
+    let compact = result.rows.iter().flatten().flatten().count() > MAX_PARAMS;
+    let mut terms = std::collections::HashMap::<Term, Atom>::new();
     let mut rows = Vec::new();
     for row in result.rows {
         let mut cells = Vec::new();
@@ -125,22 +135,35 @@ pub(super) fn fold(query: Query, compiler: &mut Compiler) -> Result<Option<Node>
                 if !matches!(&t, Term::NamedNode(_) | Term::Literal(_)) {
                     return Err(NO);
                 }
-                cells.push((v, compiler.param(t)?));
+                let atom = if compact {
+                    use std::collections::hash_map::Entry;
+                    match terms.entry(t) {
+                        Entry::Occupied(e) => e.get().clone(),
+                        Entry::Vacant(e) => {
+                            let atom = compiler.param(e.key().clone())?;
+                            e.insert(atom.clone());
+                            atom
+                        }
+                    }
+                } else {
+                    compiler.param(t)?
+                };
+                cells.push((v, atom));
             }
         }
         rows.push(cells);
     }
     let count = rows.len();
-    compiler.requires_selection = true;
     compiler
-        .build(
-            &Context::default(),
-            Op::Values(rows),
-            vars.into_iter().collect(),
-            count,
-            Multiplicity::Occurrences,
-        )
-        .map(Some)
+        .report
+        .check("parameters", compiler.params.len(), MAX_PARAMS)?;
+    compiler.build(
+        &Context::default(),
+        Op::Values(rows),
+        vars.into_iter().collect(),
+        count,
+        Multiplicity::Occurrences,
+    )
 }
 
 // A final, unsliced ORDER BY on the sole released variable needs no

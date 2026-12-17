@@ -437,11 +437,12 @@ projected term identities. For reproducible membership use unique ORDER BY keys.
 See [ordering, aggregates and wide string projections](references/exact-order.md)
 for the compact index configuration, aggregate rules and output limits.
 
-On wide schemas both endpoints evaluate closed deterministic SELECTs over
-public VALUES or the unit pattern with `sparq_engine` before setup. Check
-`public_projection` for Unicode case mapping, numeric casts, floating-point
-expressions, relative IRIs and [fixed REGEX and REPLACE patterns](references/exact-order.md#closed-public-patterns)
-with anchors, ranges and repetition. The following limits apply to private data.
+For closed SELECTs over public VALUES or the unit pattern on wide schemas,
+check `public_projection` for native folding. [Closed public patterns and limits](references/exact-order.md#closed-public-patterns)
+cover REGEX, REPLACE, Unicode, casts, relative IRIs and pre-evaluation bounds.
+The wildcard `.` follows [F&O 1.0](https://www.w3.org/TR/2010/REC-xpath-functions-20101214/#flags).
+It matches carriage return (CR) and excludes line feed (LF).
+The following limits apply to private data.
 
 - Use Boolean operators, IF, COALESCE, BOUND, sameTerm, IN, NOT IN, comparisons,
   isIRI or isURI, isBlank, isLiteral and isNumeric. Expression errors leave
@@ -484,7 +485,7 @@ with anchors, ranges and repetition. The following limits apply to private data.
   see [signed name views](references/exact-order.md#signed-name-views).
 
 Use up to 16384 query bytes, 96 nodes, 256 parameters, sixteen columns and
-8192 candidate rows per node, subject to a total work bound. Release at
+8192 candidate rows per node and up to 100,000 work units. Release at
 most 256 rows or triples within a one MiB carrier. A single possible
 blank column can use one label per row. Multiple interacting SELECT
 columns and interacting graph blanks allow up to five distinct labels. CONSTRUCT accepts up to

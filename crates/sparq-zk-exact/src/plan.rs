@@ -33,6 +33,8 @@ pub use release::Select;
 type Var = usize;
 type Scope = BTreeSet<Var>;
 const NO: Error = Error::UnsupportedQuery;
+const MAX_QUERY_BYTES: usize = 16_384;
+const MAX_PARAMS: usize = 256;
 #[derive(Debug, Clone, PartialEq)]
 enum Atom {
     Var(Var),
@@ -222,7 +224,25 @@ fn group_rows(keys: &[Var], live: usize) -> usize {
         live
     }
 }
-impl Compiler<'_> {
+impl<'a> Compiler<'a> {
+    fn new(report: &'a mut ResourceReport, profile: u64, slots: u8) -> Self {
+        Self {
+            profile,
+            report,
+            slots: slots as usize,
+            vars: BTreeMap::new(),
+            hidden: Scope::new(),
+            mentions: vec![],
+            params: vec![],
+            work: 0,
+            nodes: 0,
+            named_graphs: false,
+            requires_selection: false,
+            variable_predicate: false,
+            ordered_comparison: false,
+        }
+    }
+
     fn var(&mut self, v: &Variable) -> Var {
         let id = self.index(v.as_str().into());
         self.mentions.push(id);
@@ -1425,13 +1445,58 @@ impl Program {
         profile: u64,
         report: &mut ResourceReport,
     ) -> Result<Self> {
-        if source.len() > 16384 || !(1..=4).contains(&slots) || max == 0 {
+        if source.len() > MAX_QUERY_BYTES || !(1..=4).contains(&slots) || max == 0 {
             return Err(NO);
         }
-        let query = SparqlParser::new()
+        let mut query = SparqlParser::new()
             .with_preserved_path_sequences()
             .parse_query(source)
             .map_err(|_| NO)?;
+        let wide = profile != sparq_merkle_suite::columns::SCHEMA;
+        let public_order = match &mut query {
+            Query::Select { pattern, .. } => public::take_order(pattern, wide),
+            _ => None,
+        };
+        let budget = if wide { public::inspect(&query) } else { None };
+        // Preserve existing templates for eligible final orders and
+        // one-byte substitutions. Discard an unsuccessful trial's bounds.
+        if budget
+            .as_ref()
+            .is_some_and(|b| b.legacy || public_order.is_some())
+        {
+            let mut ordinary = report.clone();
+            if let Ok(program) = Self::lower(
+                source,
+                query.clone(),
+                max,
+                Compiler::new(&mut ordinary, profile, slots),
+                public_order,
+                None,
+            ) {
+                *report = ordinary;
+                return Ok(program);
+            }
+        }
+        Self::lower(
+            source,
+            query,
+            max,
+            Compiler::new(report, profile, slots),
+            public_order,
+            budget,
+        )
+    }
+
+    fn lower(
+        source: &str,
+        query: Query,
+        max: u32,
+        mut compiler: Compiler<'_>,
+        public_order: Option<bool>,
+        budget: Option<public::Budget>,
+    ) -> Result<Self> {
+        let profile = compiler.profile;
+        let wide = profile != sparq_merkle_suite::columns::SCHEMA;
         let (mut pattern, names, template) = match query.clone() {
             Query::Ask {
                 dataset: None,
@@ -1464,36 +1529,10 @@ impl Program {
             }
             _ => return Err(NO),
         };
-        let mut compiler = Compiler {
-            profile,
-            report,
-            slots: slots as usize,
-            vars: BTreeMap::new(),
-            hidden: Scope::new(),
-            mentions: vec![],
-            params: vec![],
-            work: 0,
-            nodes: 0,
-            named_graphs: false,
-            requires_selection: false,
-            variable_predicate: false,
-            ordered_comparison: false,
-        };
-        // A whole, deterministic public projection can be evaluated by
-        // both parties before setup. Its typed rows become statement
-        // parameters, with the usual exact multiplicity constraints.
-        let wide = profile != sparq_merkle_suite::columns::SCHEMA;
-        let public_order = if names.is_some() {
-            public::take_order(&mut pattern, wide)
-        } else {
-            None
-        };
         let base = query.base_iri().map(|iri| iri.as_str().to_owned());
-        let folded = if wide {
-            public::fold(query, &mut compiler)?
-        } else {
-            None
-        };
+        let folded = budget
+            .map(|b| public::fold(query, b, &mut compiler))
+            .transpose()?;
         let is_folded = folded.is_some();
         compiler.report.public_projection = is_folded;
         let existence = if wide && names.is_none() && template.is_none() {
@@ -1630,9 +1669,10 @@ impl Program {
             )?;
         }
         compiler.charge(root.bound * limit * output.len().max(1))?;
-        if limit > 256 || compiler.params.len() > 256 {
-            return Err(Error::Capacity);
-        }
+        compiler.report.check("result rows", limit, 256)?;
+        compiler
+            .report
+            .check("parameters", compiler.params.len(), MAX_PARAMS)?;
         if compiler.variable_predicate && compiler.ordered_comparison {
             return Err(NO);
         }
@@ -1694,7 +1734,7 @@ impl Program {
             source: source.into(),
             limit,
             output,
-            slots: slots as usize,
+            slots: compiler.slots,
         };
         if !is_folded {
             let blank_columns = bounds::check(&program, compiler.report)?;

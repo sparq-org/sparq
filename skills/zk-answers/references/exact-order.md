@@ -116,11 +116,40 @@ greedy quantifier from `?`, `*`, `+`, `{n}`, `{n,}` or `{n,m}`. Explicit
 counts range from zero to 128. Escapes, alternation and nested groups
 fall outside this subset.
 
+The wildcard `.` follows [XQuery 1.0 and XPath 2.0 Functions and Operators](https://www.w3.org/TR/2010/REC-xpath-functions-20101214/#flags)
+(F&O 1.0). It matches carriage return (CR) and excludes line feed (LF).
+
 Omit the flags or use `""` or `"i"`. With `"i"`, use ASCII patterns
 excluding I, K and S in either case, including inside ranges. REPLACE
 requires a pattern that cannot match the empty string and a literal
 replacement without a dollar sign or backslash. These restrictions keep
 the accepted patterns within the shared [XPath matching and replacement rules](https://www.w3.org/TR/2010/REC-xpath-functions-20101214/#string.match).
+
+For a single projected variable, use an unsliced `ORDER BY ?v`,
+`ASC(?v)` or `DESC(?v)`. Both endpoints sort the complete released
+bag, including duplicate rows and unbound cells. The original operators
+still determine the minimum credential count, even when the plan folds.
+Closed projections also support Unicode case mapping, numeric casts,
+floating-point expressions and relative IRIs with BASE.
+
+Check `Request::explain()` before generating setup.
+
+- `public_projection` indicates that both endpoints folded the inspected
+  SELECT with `sparq_engine`. Existing ordinary v11 templates keep their
+  layout for final orders and single-byte substitutions of space, hyphen
+  or underscore. If a development build instead folded a substitution
+  to VALUES alone, regenerate its setup, pin and stored requests.
+- Before folding, each intermediate lexical value and annotation must
+  fit 16,384 bytes. The shared 100,000-unit work limit includes estimated
+  expression bytes across all possible input rows, including duplicates,
+  BIND aliases and lazy branches. For REPLACE, multiply the input width
+  by the replacement width in bytes, using a factor of at least one.
+  A short STRLEN result can still exceed these conservative bounds.
+- A folded SELECT uses one parameter per bound cell up to 256. Above
+  that count, identical RDF terms share a slot in order of first use.
+  Different lexical forms, datatypes or languages remain distinct.
+  More than 256 distinct terms fail admission. All row counts remain exact.
+
 For a private input use the narrower rules below.
 
 ## Signed name views
