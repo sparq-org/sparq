@@ -232,6 +232,13 @@ struct FocusNodes {
     ids: Vec<Id>,
 }
 
+/// Materialization can truncate a nested triple term or derive a literal's
+/// datatype from its language and direction. The resulting term may look up
+/// under a different id, or have no id at all.
+fn needs_focus_id_check(term: &Term) -> bool {
+    term.is_triple() || matches!(term, Term::Literal(l) if l.language().is_some())
+}
+
 /// A node shape borrows its focus as its sole value. A property shape
 /// starts with path results. The id form comes from the compiled-path walk and lets
 /// the id-capable constraint arms check values without materialising terms.
@@ -461,13 +468,11 @@ impl<'a> Validator<'a> {
                     continue;
                 }
             };
-            // Distinct ids imply distinct foci only if materialization is
-            // lossless. Nested triple terms can reach the dictionary's depth
-            // limit. In that case use the same term deduplication as a union.
+            // If any id fails to round-trip, deduplicate by term as for a union.
             let mut keep_ids = targets.len() == 1;
             out.extend(ids.iter().map(|&id| {
                 let term = self.data.term_of(id);
-                if term.is_triple() && keep_ids && self.data.id_of(&term) != Some(id) {
+                if keep_ids && needs_focus_id_check(&term) && self.data.id_of(&term) != Some(id) {
                     keep_ids = false;
                 }
                 term
@@ -1923,9 +1928,9 @@ impl<'a> Validator<'a> {
                     let first_result = out.len();
                     let failures_before = crate::functions::failure_count();
                     self.stack.push((v.clone(), *child));
-                    // A triple term from an id-level path may not round-trip.
-                    // Resolve the materialized term just as for a changed focus.
-                    let hint = (!v.is_triple() && v == focus).then_some(fid);
+                    // An id inherited from a path can differ from the id of
+                    // the materialized focus even when the terms are equal.
+                    let hint = (!needs_focus_id_check(v) && v == focus).then_some(fid);
                     self.validate_shape_at(*child, v, hint, out);
                     self.stack.pop();
                     if crate::functions::failure_count() != failures_before {
@@ -3679,6 +3684,55 @@ mod tests {
                  sh:property [ sh:path [ sh:inversePath <urn:r> ] ; sh:minCount 1 ]
                ] ]
              ] .",
+        );
+    }
+
+    fn check_directional_foci(shape: &str, predicate: &str) {
+        let shapes = ttl(shape);
+        for tag in ["en--ltr", "ar--rtl"] {
+            let text = format!(r#"<urn:other> <urn:{predicate}> "Hello"@{tag} ."#);
+            let (mut dict, mut rows) = Graph::parse_to_triples(&text, "nt").unwrap();
+            // N3 log:langlit interns the whole tag with rdf:langString. The
+            // parser uses rdf:dirLangString for the same directional term.
+            let parsed = rows[0][2];
+            let inferred = dict.intern_lit("Hello", RDF_LANG_STRING, Some(tag));
+            assert_ne!(parsed, inferred);
+            assert_eq!(dict.term(parsed), dict.term(inferred));
+            rows.push([dict.intern_iri("urn:s"), dict.intern_iri("urn:p"), inferred]);
+            let data = Graph::from_parts(dict, rows);
+            let report = crate::validate_strict(&data, &shapes).unwrap();
+            let reference =
+                with_id_fastpath_disabled(|| crate::validate_strict(&data, &shapes).unwrap());
+            assert!(!reference.conforms);
+            assert_eq!(reference.results.len(), 1);
+            assert_eq!(format!("{report:?}"), format!("{reference:?}"), "{tag}");
+        }
+    }
+
+    #[test]
+    fn indexed_directional_foci_resolve_inverse_paths_by_term() {
+        check_directional_foci(
+            "ex:S sh:targetObjectsOf <urn:p> ;
+               sh:path [ sh:inversePath <urn:q> ] ; sh:maxCount 0 .",
+            "q",
+        );
+    }
+
+    #[test]
+    fn indexed_directional_foci_are_distinct_by_term() {
+        check_directional_foci(
+            "ex:S sh:targetObjectsOf <urn:p> ; sh:nodeKind sh:IRI .",
+            "p",
+        );
+    }
+
+    #[test]
+    fn nested_properties_resolve_materialized_directional_foci() {
+        check_directional_foci(
+            "ex:S sh:targetNode <urn:s> ; sh:path <urn:p> ; sh:node [
+               sh:property [ sh:path [ sh:inversePath <urn:q> ] ; sh:maxCount 0 ]
+             ] .",
+            "q",
         );
     }
 
