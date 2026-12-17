@@ -495,6 +495,8 @@ fn rewrite_term(t: &mut Term, into_formulae: bool, f: &impl Fn(&mut Term)) {
 }
 
 struct Parser<'a> {
+    // Keep the validated text for slicing spans and the byte view for scanning.
+    source: &'a str,
     s: &'a [u8],
     i: usize,
     base: String,
@@ -535,6 +537,7 @@ enum Shared {
 impl<'a> Parser<'a> {
     fn new(src: &'a str) -> Parser<'a> {
         Parser {
+            source: src,
             s: src.as_bytes(),
             i: 0,
             base: String::new(),
@@ -692,8 +695,9 @@ impl<'a> Parser<'a> {
     fn peek(&self) -> Option<u8> {
         self.s.get(self.i).copied()
     }
+    // Probe the current byte. The enclosing production skips whitespace and
+    // comments once before testing alternatives at the same token boundary.
     fn eat(&mut self, b: u8) -> bool {
-        self.ws();
         if self.peek() == Some(b) {
             self.i += 1;
             true
@@ -701,14 +705,12 @@ impl<'a> Parser<'a> {
             false
         }
     }
-    fn starts_with(&mut self, kw: &str) -> bool {
-        self.ws();
+    fn starts_with(&self, kw: &str) -> bool {
         self.s[self.i..].starts_with(kw.as_bytes())
     }
     /// Case-insensitive keyword test (the SPARQL-style `PREFIX`/`BASE`
     /// directives are case-insensitive in Turtle), as a WHOLE token.
-    fn starts_with_ci(&mut self, kw: &str) -> bool {
-        self.ws();
+    fn starts_with_ci(&self, kw: &str) -> bool {
         let end = self.i + kw.len();
         if end > self.s.len() {
             return false;
@@ -783,6 +785,7 @@ impl<'a> Parser<'a> {
             };
             self.charge(std::mem::size_of::<(String, Term)>())?; // the map entry
             self.quants.last_mut().expect("scope stack").insert(iri, term);
+            self.ws();
             if !self.eat(b',') {
                 break;
             }
@@ -836,6 +839,7 @@ impl<'a> Parser<'a> {
         let iri = self.read_iriref()?;
         self.charge(std::mem::size_of::<(String, String)>())?; // the map entry
         self.prefixes.insert(pfx, iri);
+        self.ws();
         let dotted = self.eat(b'.');
         if self.strict && at_form != dotted {
             return Err("'@prefix' needs a final '.'; SPARQL-style PREFIX must not have one".into());
@@ -848,6 +852,7 @@ impl<'a> Parser<'a> {
         self.ws();
         // read_iriref already resolves the new base against the current one.
         self.base = self.read_iriref()?;
+        self.ws();
         let dotted = self.eat(b'.');
         if self.strict && at_form != dotted {
             return Err("'@base' needs a final '.'; SPARQL-style BASE must not have one".into());
@@ -871,6 +876,7 @@ impl<'a> Parser<'a> {
             }
             self.charge(std::mem::size_of::<String>())?; // the set entry
             kws.insert(name);
+            self.ws();
             if !self.eat(b',') {
                 break;
             }
@@ -891,7 +897,6 @@ impl<'a> Parser<'a> {
     /// its triples were already emitted while reading the subject; N3 also
     /// allows a bare subject (`:a .`, `{:b} .` — zero predicates).
     fn statement(&mut self, out: &mut Vec<[Term; 3]>) -> Result<(), String> {
-        self.ws();
         let bracket_subject = self.peek() == Some(b'[');
         let subj = self.term(out)?;
         if self.strict
@@ -899,7 +904,6 @@ impl<'a> Parser<'a> {
         {
             return Err(format!("invalid Turtle subject {subj:?}"));
         }
-        self.ws();
         if matches!(self.peek(), Some(b'.') | Some(b'}') | None)
             && (if self.strict {
                 bracket_subject
@@ -928,7 +932,6 @@ impl<'a> Parser<'a> {
         let mut subj = Shared::Owned(subj);
         let mut first = None;
         loop {
-            self.ws();
             let (pred, swapped) = self.verb(out)?;
             let mut pred = Shared::Owned(pred);
             loop {
@@ -946,8 +949,10 @@ impl<'a> Parser<'a> {
             if !self.eat(b';') {
                 break;
             }
-            while self.eat(b';') {} // `;;` is legal (empty list items)
             self.ws();
+            while self.eat(b';') {
+                self.ws(); // `;;` is legal (empty list items)
+            }
             if matches!(self.peek(), Some(b'.') | Some(b']') | Some(b'}') | None) {
                 break; // trailing `;`
             }
@@ -960,7 +965,6 @@ impl<'a> Parser<'a> {
     /// classic N3 inverse-predicate syntax `is EXPR of` (object and subject
     /// trade places); `has EXPR` is the explicit forward form.
     fn verb(&mut self, _out: &mut Vec<[Term; 3]>) -> Result<(Term, bool), String> {
-        self.ws();
         if !self.strict {
             if self.starts_with("=>") {
                 self.i += 2;
@@ -1009,7 +1013,6 @@ impl<'a> Parser<'a> {
         if !self.strict {
             if self.keyword("is") {
                 let pred = self.term(_out)?;
-                self.ws();
                 if !self.keyword("of") {
                     return Err(format!("expected 'of' after 'is <pred>' at byte {}", self.i));
                 }
@@ -1040,10 +1043,8 @@ impl<'a> Parser<'a> {
         false
     }
 
-    /// Consume `kw` when it stands as a whole token (followed by whitespace);
-    /// under `@keywords`, the explicit `@kw` form is always a keyword.
+    /// Consume a whole keyword at the cursor, including the explicit `@kw` form.
     fn keyword(&mut self, kw: &str) -> bool {
-        self.ws();
         let at = self.peek() == Some(b'@');
         let start = self.i + usize::from(at);
         let end = start + kw.len();
@@ -1060,17 +1061,23 @@ impl<'a> Parser<'a> {
     }
 
     // ---- terms ---------------------------------------------------------------
-    /// A term, including N3 path expressions: `node (! pred | ^ pred)*`. `A!P` is the object
+    /// Parse a term and leave the cursor at the next token in both dialects.
+    #[inline]
+    fn term(&mut self, out: &mut Vec<[Term; 3]>) -> Result<Term, String> {
+        let base = self.atom(out)?;
+        self.ws();
+        if !self.strict && matches!(self.peek(), Some(b'!' | b'^')) {
+            return self.path(base, out);
+        }
+        Ok(base)
+    }
+
+    /// Continue an N3 path expression `node (! pred | ^ pred)*`. `A!P` is the object
     /// reached by `A P ?o`; `A^P` is the subject reaching `A` via `?s P A`. Each step
     /// introduces a fresh variable and emits the connecting triple into `out` (so paths in
     /// rule premises join correctly).
-    fn term(&mut self, out: &mut Vec<[Term; 3]>) -> Result<Term, String> {
-        let mut base = self.atom(out)?;
-        if self.strict {
-            return Ok(base); // paths are not Turtle
-        }
+    fn path(&mut self, mut base: Term, out: &mut Vec<[Term; 3]>) -> Result<Term, String> {
         loop {
-            self.ws();
             match self.peek() {
                 Some(b'!') => {
                     self.i += 1;
@@ -1097,6 +1104,7 @@ impl<'a> Parser<'a> {
                 }
                 _ => break,
             }
+            self.ws();
         }
         Ok(base)
     }
@@ -1153,6 +1161,7 @@ impl<'a> Parser<'a> {
             Some(b'_') => {
                 // _:label
                 self.i += 1;
+                self.ws();
                 self.eat(b':');
                 let label = self.read_blank_label()?;
                 self.node(Term::Blank(label))
@@ -1200,9 +1209,11 @@ impl<'a> Parser<'a> {
     }
 
     // IRIREFs and prefixed names only stop at ASCII delimiters or escapes.
-    // Validate each contiguous span once, including any multibyte characters.
+    // Check the boundaries on the original str without revalidating its contents.
     fn token_span(&self, start: usize) -> Result<&'a str, String> {
-        std::str::from_utf8(&self.s[start..self.i]).map_err(|e| e.to_string())
+        self.source
+            .get(start..self.i)
+            .ok_or_else(|| "invalid UTF-8 token boundary".to_string())
     }
 
     /// Each escape contributes a character to the scratch string. With none
@@ -1281,14 +1292,11 @@ impl<'a> Parser<'a> {
         while self.i < self.s.len() && self.s[self.i] != b':' && !is_ws_byte(self.s[self.i]) {
             self.i += 1;
         }
-        // Unreachable on valid UTF-8 now that the scan only stops on ASCII bytes
-        // (always char boundaries), but the parser must REPORT, never panic.
-        let end = self.i;
         if self.peek() != Some(b':') {
             return Err(format!("expected ':' after prefix name at byte {}", self.i));
         }
+        let pfx = self.token_span(start)?;
         self.i += 1;
-        let pfx = std::str::from_utf8(&self.s[start..end]).map_err(|e| e.to_string())?;
         self.new_string(&[pfx])
     }
 
@@ -1776,7 +1784,7 @@ fn has_scheme(iri: &str) -> bool {
 /// not token whitespace in Turtle/N3 anyway, so restricting to ASCII both fixes
 /// the split and matches the spec.
 fn is_ws_byte(b: u8) -> bool {
-    b.is_ascii() && (b as char).is_whitespace()
+    matches!(b, b' ' | b'\t'..=b'\r')
 }
 
 fn utf8_len(b: u8) -> usize {
@@ -2044,6 +2052,68 @@ pub(super) mod parse_surface_tests {
 
     fn iri(s: &str) -> Term {
         Term::Iri(s.into())
+    }
+
+    #[test]
+    fn terms_stop_at_the_next_token_and_only_n3_continues_paths() {
+        let one = Term::Blank("__path1".into());
+        let two = Term::Blank("__path2".into());
+        for gap in [" ", "\t# ignored ! ^\r\n", "\u{b}\u{c}", " # é\n # .\n"] {
+            for strict in [false, true] {
+                for suffix in ["", "! <p> ^ <q>", "^^ <dt>"] {
+                    let src = format!("<s>{gap}{}{gap};", suffix.replace(' ', gap));
+                    let mut p = Parser::new(&src);
+                    p.strict = strict;
+                    let mut rows = Vec::new();
+                    let term = p.term(&mut rows).unwrap();
+                    if !strict && suffix.starts_with('!') {
+                        assert_eq!(term, two);
+                        assert_eq!(
+                            rows,
+                            [
+                                [iri("s"), iri("p"), one.clone()],
+                                [two.clone(), iri("q"), one.clone()],
+                            ]
+                        );
+                    } else {
+                        assert_eq!(term, iri("s"));
+                        assert!(rows.is_empty());
+                    }
+                    let next = if strict && !suffix.is_empty() {
+                        suffix.as_bytes()[0]
+                    } else {
+                        b';'
+                    };
+                    assert_eq!(p.peek(), Some(next), "{src:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn token_probes_leave_separators_to_the_enclosing_production() {
+        let mut p = Parser::new(" # comment\n@prefix");
+        assert!(!p.starts_with("@prefix"));
+        assert!(!p.starts_with_ci("BASE"));
+        assert!(!p.keyword("is"));
+        assert!(!p.eat(b'@'));
+        assert_eq!(p.i, 0);
+        p.ws();
+        assert!(p.starts_with("@prefix"));
+
+        let turtle = |s: &str| parse_turtle_with_base(s, "").map(|p| p.facts);
+        for src in [
+            "@base <urn:base> . @prefix e: <urn:> . e:s e:p e:o , e:r ; ; a e:t ; .",
+            "PrEfIx e: <urn:> _ :s e:p e:o .",
+            r"@prefix ÅѠ: <urn:é/> . ÅѠ:β\.🙂 ÅѠ:p <é\u00E9Ѡ> .",
+            "[ <p> <o> ] <q> ( <a> <b> ) .",
+            "@forAll <x> , <y> . <x> is <p> of <y> .",
+            "@keywords a , is , of . [ id <s> <p> <o> ] @is <q> @of <t> .",
+        ] {
+            let spaced = src.replace(' ', " # separator\n");
+            assert_eq!(parse(&spaced).unwrap().facts, parse(src).unwrap().facts);
+            assert_eq!(turtle(&spaced), turtle(src));
+        }
     }
 
     #[test]
