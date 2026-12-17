@@ -116,7 +116,7 @@ shared = []
 # the parallel loader reaches conformance parity with the serial oxttl path at fast-path cost.
 iri-fast = ["dep:oxiri"]
 # Shared SPARQL IRI()/URI() resolution, independent of the RDF parser features.
-iri-resolution = ["dep:oxiri"]
+iri-resolution = ["dep:oxiri", "dep:spargebra"]
 # sq-jocpn: a native, hand-rolled byte-level Turtle tokenizer/parser (`ttl` module)
 # that interns S/P/O directly into the `Dict`, replacing the oxttl per-chunk worker on the
 # serial Turtle path. OFF by default so the incumbent oxttl path stays the shipped behaviour and
@@ -132,6 +132,7 @@ native-ttl = ["dep:oxiri"]
 [dependencies]
 oxrdf.workspace = true
 oxttl.workspace = true
+spargebra = { workspace = true, optional = true }
 # The parser and SPARQL resolution features share this optional dependency.
 # Pin the version used for signed reference projections and ordinary queries.
 oxiri = { version = "=0.2.11", optional = true }

@@ -1159,6 +1159,7 @@ dependencies = [
  "rayon",
  "rustc-hash",
  "same-file",
+ "sparq-spargebra",
  "winapi-util",
  "windows-sys",
 ]

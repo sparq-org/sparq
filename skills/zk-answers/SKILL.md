@@ -314,10 +314,10 @@ the matrix size. Linkable proof bytes include all digest and signature pairs.
 
 ### General exact queries
 
-For experimental, externally unaudited `algebra-bn254-v10`, regenerate setup,
-refresh verifier pins and recreate requests, including unsliced and DISTINCT
-orders. Both endpoints must agree on the profile before selection. The
-[signed schemas](../merkle-credentials/SKILL.md#signed-tables) include
+Upgrade both endpoints to experimental, externally unaudited `algebra-bn254-v11`.
+Recreate requests for every schema, including closed IRI projections. Mixed
+profiles fail before wallet selection. Refresh setup and pins for affected templates.
+The [signed schemas](../merkle-credentials/SKILL.md#signed-tables) include
 `IRIPATH2` for relative IRIs with `columns::REFERENCE_SCHEMA`. Reissue provisional
 `IRIPATH1` credentials and regenerate their setup and pins. Use fresh issuance for
 [name views](references/exact-order.md#signed-name-views) with `columns::TEXT_SCHEMA`. Read `Width::encoding` before

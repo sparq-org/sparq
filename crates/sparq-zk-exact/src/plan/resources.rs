@@ -16,7 +16,9 @@ pub struct Intermediate {
 pub enum WidthEncoding {
     /// The ordinary typed term representation, including fixed-point bounds.
     Term,
-    /// An issuer-signed result identity. Only the serialized widths apply.
+    /// The issuer signs the result identity or the components used to
+    /// reconstruct it. For `IRIPATH2` these are a prefix selector and a
+    /// suffix digest. The request supplies BASE. Only serialized widths apply.
     SignedIdentity,
     /// A terminal product verified by its inverse interval. No scaled
     /// result cell is allocated. Decimal precision and lexical width apply.

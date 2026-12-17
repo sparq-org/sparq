@@ -5703,6 +5703,7 @@ dependencies = [
  "rayon",
  "rustc-hash 2.1.4",
  "same-file",
+ "sparq-spargebra",
  "winapi-util",
  "windows-sys 0.61.2",
 ]

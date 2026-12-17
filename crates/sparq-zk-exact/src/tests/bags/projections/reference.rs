@@ -153,3 +153,149 @@ fn authority_references_preserve_duplicate_results() {
     answer.rows[0][0] = term("https://other/a/../b");
     assert!(!valid(&t, repack(&p, answer)));
 }
+
+#[test]
+fn relative_base_is_resolved_before_selecting_signed_prefixes() {
+    let r = wide(
+        "BASE <https://h/a/b> BASE <//other/a/../b> \
+         SELECT (IRI(?x) AS ?v) { ?s <https://schema.org/name> ?x }",
+        REFERENCE_SCHEMA,
+    );
+    let mut extra = String::new();
+    for (i, name) in ["?q", "#frag", "x"].iter().enumerate() {
+        extra += &format!("<urn:s{i}> <{}> \"{name}\" .\n", columns::table::NAME);
+    }
+    let doc = issue("", &extra, REFERENCE_SCHEMA);
+    let imported = Imported::import(&doc).unwrap();
+    let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
+    let p = evaluate(&r, &[&imported]);
+    compare(&r, &graph, &p);
+    let t = local(r.shape().unwrap());
+    assert!(valid(&t, p.clone()));
+    let mut answer = p.statement.release.select.clone().unwrap();
+    let mut iris: Vec<_> = answer
+        .rows
+        .iter()
+        .map(|row| row[0].as_ref().unwrap().to_string())
+        .collect();
+    iris.sort();
+    assert_eq!(
+        iris,
+        [
+            "<https://other/b#frag>",
+            "<https://other/b>",
+            "<https://other/b?q>",
+            "<https://other/x>",
+        ]
+    );
+    answer.rows[0][0] = Some(
+        oxrdf::NamedNode::new("https://other/a/../b")
+            .unwrap()
+            .into(),
+    );
+    assert!(!valid(&t, repack(&p, answer)));
+}
+
+#[test]
+fn closed_iri_queries_use_the_parser_base_on_wide_credentials() {
+    let doc = issue("x", "", columns::WIDE_SCHEMA);
+    let graph = sparq_core::Graph::load_str(&doc.document, "ntriples").unwrap();
+    let imported = Imported::import(&doc).unwrap();
+    for (q, expected) in [
+        (
+            r#"BASE <https://h/a/b> SELECT (sameTerm(IRI("//other/a/../b"), <//other/a/../b>) AS ?same) {}"#,
+            Term::from(Literal::from(true)),
+        ),
+        (
+            "BASE <https://h/a/b> PREFIX p: <//other/a/../dir/> SELECT (p:x AS ?v) {}",
+            oxrdf::NamedNode::new("https://other/dir/x").unwrap().into(),
+        ),
+        (
+            r#"BASE <https://h/a/../b/c> SELECT (sameTerm(IRI("x"), <x>) AS ?same) {}"#,
+            Literal::from(true).into(),
+        ),
+    ] {
+        let r = wide(q, columns::WIDE_SCHEMA);
+        let p = evaluate(&r, &[&imported]);
+        compare(&r, &graph, &p);
+        assert_eq!(
+            p.statement.release.select.as_ref().unwrap().rows,
+            [vec![Some(expected)]],
+            "{q}"
+        );
+        assert!(valid(&local(r.shape().unwrap()), p));
+    }
+}
+
+#[test]
+fn closed_iri_request_requires_agreement_before_wallet_selection() {
+    use crate::service::{Incoming, IssuerSource, StoredRequest};
+    use std::cell::Cell;
+    struct Once(Cell<bool>);
+    impl service::AcceptOnce for Once {
+        fn accept_once(&self, _: Digest, _: u64, _: u64) -> crate::Result<()> {
+            assert!(!self.0.replace(true));
+            Ok(())
+        }
+    }
+    let r = wide(
+        r#"BASE <https://h/a/b> SELECT (IRI("//other/a/../b") AS ?v) {}"#,
+        columns::WIDE_SCHEMA,
+    );
+    let setup = Setup::generate_for(&r).unwrap();
+    let owner = setup.verifier().unwrap();
+    let approved = HolderCache::default()
+        .prefetch(owner.digest(), &setup.encode())
+        .unwrap();
+    let stored = StoredRequest::create(r.clone(), &owner, [3; 32]).unwrap();
+    let current = std::str::from_utf8(stored.bytes()).unwrap();
+    assert!(current.contains(crate::PROFILE));
+    let previous = "algebra-bn254-v10";
+    assert!(!current.contains(previous));
+    let legacy = current.replace(crate::PROFILE, previous);
+    for (bytes, matches) in [(current.as_bytes(), true), (legacy.as_bytes(), false)] {
+        let local = StoredRequest::read(bytes, r.issuers.clone(), &approved);
+        if matches {
+            assert!(local.is_ok());
+        } else {
+            assert!(matches!(local, Err(Error::Refused)));
+        }
+        let fetched = Cell::new(false);
+        let selected = Cell::new(false);
+        let wallet = [Imported::import(&issue("x", "", columns::WIDE_SCHEMA)).unwrap()];
+        let result = crate::tests::Clock::new(1).slot().receive(
+            Incoming {
+                origin: &r.domain,
+                pin: owner.digest(),
+                issuers: IssuerSource::Resolved(r.issuers.clone()),
+                request: bytes,
+            },
+            || {
+                fetched.set(true);
+                Ok(setup.encode())
+            },
+            &wallet,
+            &Inputs::default(),
+            |_| {
+                selected.set(true);
+                Some(vec![0])
+            },
+        );
+        assert_eq!(fetched.get(), matches);
+        assert_eq!(selected.get(), matches);
+        if matches {
+            let answer = stored
+                .verify(&owner, &result.unwrap(), &r.domain, &Once(Cell::new(false)))
+                .unwrap();
+            assert_eq!(
+                answer.select.unwrap().rows[0][0]
+                    .as_ref()
+                    .unwrap()
+                    .to_string(),
+                "<https://other/b>"
+            );
+        } else {
+            assert!(matches!(result, Err(Error::Refused)));
+        }
+    }
+}

@@ -354,6 +354,7 @@ dependencies = [
  "oxrdf",
  "oxttl",
  "rustc-hash",
+ "sparq-spargebra",
 ]
 
 [[package]]

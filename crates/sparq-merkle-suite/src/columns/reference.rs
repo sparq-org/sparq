@@ -103,8 +103,10 @@ impl Columns {
     }
 }
 
-/// A public BASE determines the view and all candidate prefixes. Prefix
-/// slots are deduplicated so a shallow base pays for its actual depth.
+/// The `IRIPATH2` issuer signs roots over prefix selectors and suffix
+/// digests. The request supplies BASE, so one signed relative reference
+/// can yield different result IRIs under different bases. BASE determines
+/// the view and all candidate prefixes. Duplicate prefixes share one slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Resolver {
     base: Iri<String>,

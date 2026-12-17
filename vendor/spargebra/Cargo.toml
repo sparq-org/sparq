@@ -80,7 +80,7 @@ path = "tests/custom_aggregate_distinct.rs"
 version = "0.1"
 
 [dependencies.oxiri]
-version = "0.2.11"
+version = "=0.2.11"
 
 [dependencies.oxrdf]
 version = "=0.3.3"

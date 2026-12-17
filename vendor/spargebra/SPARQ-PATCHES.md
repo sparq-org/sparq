@@ -431,3 +431,14 @@ Under [SPARQL 1.1 grammar notes 3 and 6](https://www.w3.org/TR/sparql11-query/#g
 A comment and newline between the plus and the number also leave a path
 modifier. Neither `?` nor `*` starts a number. The existing variable check
 recognizes `?1` as a variable, while `? 1` and `*1` use path modifiers.
+
+## 17. Resolve relative IRI references consistently
+
+The IRIREF rule calls `spargebra::resolve_iri_reference` for terms and
+relative BASE and PREFIX declarations in queries and updates. The same
+function resolves string operands of IRI and URI during evaluation.
+It removes dot segments after merging relative paths, including when
+the reference supplies an authority or the base directory contains dot
+segments. Absolute RDF terms retain their spelling. See
+[RFC 3986 section 5.2](https://www.rfc-editor.org/rfc/rfc3986#section-5.2)
+and the regression tests in `crates/sparq-engine/tests/query_base_scope.rs`.

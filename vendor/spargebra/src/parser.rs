@@ -1329,11 +1329,11 @@ impl ParserState {
         self.recursion_depth = self.recursion_depth.saturating_sub(1);
     }
 
-    fn parse_iri(&self, iri: String) -> Result<Iri<String>, IriParseError> {
+    fn parse_iri(&self, iri: String) -> Option<Iri<String>> {
         if let Some(base_iri) = &self.base_iri {
-            base_iri.resolve(&iri)
+            crate::resolve_iri_reference(base_iri, &iri)
         } else {
-            Iri::parse(iri)
+            Iri::parse(iri).ok()
         }
     }
 
@@ -3041,7 +3041,7 @@ parser! {
         } / ANON() { anonymous_blank_node() }
 
         rule IRIREF() -> Iri<String> = "<" i:$((!['>'] [_])*) ">" {?
-            state.parse_iri(unescape_iriref(i)?).map_err(|_| "IRI parsing failed")
+            state.parse_iri(unescape_iriref(i)?).ok_or("IRI parsing failed")
         }
 
         rule PNAME_NS() -> &'input str = ns:$(PN_PREFIX()?) ":" {

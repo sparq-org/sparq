@@ -154,3 +154,49 @@ fn iri_and_uri_resolve_only_relative_paths() {
         );
     }
 }
+
+#[test]
+fn parser_and_functions_resolve_against_the_same_base() {
+    let g = graph();
+    for (q, terms) in [
+        (
+            r#"BASE <https://h/a/b>
+               SELECT (sameTerm(IRI("//other/a/../b"), <//other/a/../b>) AS ?same)
+                      (<//other/a/../b> AS ?iri) {}"#,
+            vec![Literal::from(true).into(), iri("https://other/b")],
+        ),
+        (
+            r##"BASE <https://h/a/b> BASE <//other/a/../b>
+                SELECT (<> AS ?a) (IRI("") AS ?b) (URI("?q") AS ?c)
+                       (IRI("#frag") AS ?d) (<x> AS ?e) {}"##,
+            vec![
+                iri("https://other/b"),
+                iri("https://other/b"),
+                iri("https://other/b?q"),
+                iri("https://other/b#frag"),
+                iri("https://other/x"),
+            ],
+        ),
+        (
+            r#"BASE <https://h/a/b> PREFIX p: <//other/a/../dir/>
+               SELECT (p:x AS ?a) (IRI("//other/dir/x") AS ?b) {}"#,
+            vec![iri("https://other/dir/x"); 2],
+        ),
+        (
+            r#"BASE <https://h/a/../b/c>
+               SELECT (IRI("x") AS ?a) (<x> AS ?b) (<https://h/a/../b/c> AS ?c) {}"#,
+            vec![
+                iri("https://h/b/x"),
+                iri("https://h/b/x"),
+                iri("https://h/a/../b/c"),
+            ],
+        ),
+    ] {
+        let expected = terms.into_iter().map(Some).collect::<Vec<_>>();
+        assert_eq!(query(&g, q).unwrap().rows, vec![expected], "{q}");
+    }
+}
+
+fn iri(s: &str) -> Term {
+    oxrdf::NamedNode::new(s).unwrap().into()
+}

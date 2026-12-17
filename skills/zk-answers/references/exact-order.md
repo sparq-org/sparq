@@ -1,6 +1,11 @@
 # Exact ordering and projection rules
 
-These rules apply to the experimental, externally unaudited `algebra-bn254-v10` request profile.
+These rules apply to the experimental, externally unaudited `algebra-bn254-v11` request profile.
+Upgrade holders and verifiers together and recreate all stored requests.
+Even a closed IRI expression on a `LICWIDE3` credential depends on the
+resolver. A profile mismatch fails before wallet selection. Rebuild setup
+and verifier pins for affected templates. The endpoint change alone
+requires no credential reissuance.
 They affect unsliced orders and DISTINCT as well as pages. Regenerate setup and refresh pins
 when migrating, including for in-circuit dateTime comparisons, graph paths, direct compact
 birth-date sorts, repeated path endpoints and aggregates. Existing signed schemas still work.
@@ -141,12 +146,15 @@ SELECT (IRI(?name) AS ?v) WHERE { ?s <https://schema.org/name> ?name }
 ```
 
 Use fresh issuance, setup and verifier pins when migrating from `IRIPATH1`.
-The issuer signs normalized suffixes and prefix selectors. The verifier
+The issuer signs roots over suffix digests and prefix selectors. The verifier
 derives prefix candidates from BASE and matches the reconstructed suffix
 digests. An invalid reference keeps its row with an unbound result. The
 public answer can contain IRIs assembled from both the base and the input.
 Resolution removes literal dot segments from relative paths, including
 inherited directories and paths in references like `//other/a/../b`.
+Relative BASE and PREFIX declarations and angle-bracket references use
+the same resolver. Following the example's BASE with `BASE <//other/a/../b>`
+makes `IRI("")` inherit `<https://other/b>`.
 If the same graph also contains `//other/b` on a different subject,
 the example above returns two copies of `<https://other/b>`. Absolute
 operands, percent-escaped dots and query and fragment data retain their

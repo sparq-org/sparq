@@ -16,7 +16,8 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 ASK { ?driver schema:birthDate ?dob . FILTER(?dob <= "2009-05-23"^^xsd:date) }
 ```
 
-Use timezone-free, positive four-digit years. Missing dates give false. Regenerate setup and verifier pins for `algebra-bn254-v10`.
+Use timezone-free, positive four-digit years. Missing dates give false.
+Upgrade both endpoints to `algebra-bn254-v11` and recreate requests on every schema. Mixed profiles are refused before wallet selection. Rebuild setup and pins for templates affected by IRI resolution. This endpoint upgrade alone requires no reissuance.
 Preview with `Plan::bounded(query, slots, max_results)`. Use `Plan::explain(query, slots, max_results, schema)` for operator bounds, including key bits, field equalities, repeated groups and DISTINCT width.
 `Request::explain()` reports carrier bytes, a separate 128 MiB serialized setup cap and the first failure. Zero `setup_bytes` means sizing has yet to run. Registered keys give fixed size plus source length.
 

@@ -1034,6 +1034,7 @@ dependencies = [
  "oxttl 0.2.3",
  "rayon",
  "rustc-hash",
+ "sparq-spargebra",
 ]
 
 [[package]]

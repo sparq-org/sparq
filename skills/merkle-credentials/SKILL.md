@@ -447,9 +447,10 @@ profile cannot be opened as another.
   `Table::references` over the wide name page. Issue separately for
   [BASE resolution](../zk-answers/references/exact-order.md#relative-iris).
   Reissue provisional `IRIPATH1` credentials. Each view uses the `IRIREF02`
-  root domain. The issuer derives a selector and suffix digest per row
-  for opaque, rooted and authority bases. Issuance, BASE prefix generation
-  and resolution use `sparq_core::resolve_iri_reference` with oxiri 0.2.11.
+  root domain. Each root commits to prefix selectors and suffix digests.
+  The request supplies BASE, so the same signed row can yield different
+  IRIs. Issuance, parsed references, BASE prefix generation and resolution
+  use `sparq_core::resolve_iri_reference` with oxiri 0.2.11.
   Literal dot segments in a relative path are removed after merging, even
   when the reference supplies its own authority. Keep escaped dots intact.
   `columns::reference::Resolver::new` validates the verifier's base.
