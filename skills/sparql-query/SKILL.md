@@ -1215,9 +1215,12 @@ SPARQL Update `USING` identity behavior.
   For a strict comparison of two projected plain strings, a shared variable can split
   the group into independent joins. The executor keeps unique pairs across all shared keys.
   Both pair plans fall back if the greedy planner estimates a larger intermediate
-  for an isolated group than for the full join.
+  for an isolated group than for the full join. For large potential products,
+  they also check shared keys in the live indexes and fall back if more than
+  one pattern in a group could multiply matches.
   Nested OPTIONALs with mandatory, right-only `!BOUND` witnesses and shared keys can use
-  two anti-joins. These plans decline under row or byte limits, evaluation capacity
+  two anti-joins. An empty mandatory input skips both OPTIONALs.
+  These plans decline under row or byte limits, evaluation capacity
   checks, proof recording and EXPLAIN ANALYZE. The ordinary plans handle other shapes.
 - **Characteristic-set anchor-incidence prune** is the opt-in `cs-anchor-incidence` Cargo feature
   (off by default). For large anchors, the DISTINCT semijoin builds a set of predicates that

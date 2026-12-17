@@ -102,6 +102,13 @@ thread_local! {
 }
 
 #[cfg(test)]
+pub(super) fn with_scans<T>(run: impl FnOnce() -> T) -> (T, Vec<IdPattern>) {
+    SCANS.set(Some(Vec::new()));
+    let result = run();
+    (result, SCANS.take().unwrap())
+}
+
+#[cfg(test)]
 pub(super) fn observe_scan(pattern: IdPattern) {
     SCANS.with_borrow_mut(|scans| {
         if let Some(scans) = scans {
@@ -856,12 +863,6 @@ mod tests {
     fn iri_id(g: &Graph, iri: &str) -> Id {
         let node = oxrdf::NamedNode::new(iri).unwrap();
         g.id_of(&Term::NamedNode(node)).unwrap()
-    }
-
-    fn with_scans<T>(run: impl FnOnce() -> T) -> (T, Vec<IdPattern>) {
-        SCANS.set(Some(Vec::new()));
-        let result = run();
-        (result, SCANS.take().unwrap())
     }
 
     #[test]

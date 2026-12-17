@@ -112,8 +112,12 @@ fn nested_anti(
     if !static_decline(cond, a, &bv.into_iter().collect()) {
         return Ok(None);
     }
+    let mandatory = arm_rows(graph, ap)?;
+    if mandatory.rows.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
     let exclude = minus_bindings(arm_rows(graph, bp)?, arm_rows(graph, cp)?);
-    let kept = minus_bindings(arm_rows(graph, ap)?, exclude);
+    let kept = minus_bindings(mandatory, exclude);
     let mut result = project_bindings(kept, std::slice::from_ref(output));
     distinct_bindings(&mut result);
     Ok(Some(result.rows))
@@ -159,7 +163,58 @@ fn pairs(
 }
 
 fn arm_exceeds_plan(graph: &Graph, arm: &[TriplePattern], peak: f64) -> Result<bool, String> {
-    Ok(arm.len() > 1 && binary_cardinalities(graph, &prepare_bgp(graph, arm)?).1 > peak)
+    if arm.len() < 2 {
+        return Ok(false);
+    }
+    let prepared = prepare_bgp(graph, arm)?;
+    if binary_cardinalities(graph, &prepared).1 > peak {
+        return Ok(true);
+    }
+
+    // Average fan-out can hide a single hot key. Unary patterns only
+    // restrict a connected join. Skip the key checks when even the full
+    // product of the binary relations is small.
+    let binary = prepared
+        .iter()
+        .filter(|p| matches!(&p.pos_vars, [Some(s), None, Some(o)] if s != o));
+    const SMALL_PRODUCT: usize = 16_384;
+    if binary.clone().count() < 2
+        || binary.clone().fold(1usize, |n, p| n.saturating_mul(p.est)) <= SMALL_PRODUCT
+    {
+        return Ok(false);
+    }
+
+    // Any connected intermediate can be enumerated from its one
+    // expanding relation if every other relation is unique on each
+    // shared key. This bounds its size even for a bushy join tree.
+    let shared = |v: &Variable| binary.clone().filter(|q| q.var_pos(v).is_some()).count() > 1;
+    let mut expanding = binary.clone().filter(|p| {
+        p.pos_vars
+            .iter()
+            .enumerate()
+            .any(|(pos, var)| var.as_ref().is_some_and(&shared) && !unique_on(graph, p, pos))
+    });
+    Ok(expanding.nth(1).is_some())
+}
+
+/// Check the live predicate range, including pending updates. A compact
+/// index may lack the requested order, in which case assume fan-out.
+fn unique_on(graph: &Graph, p: &Prepared, pos: usize) -> bool {
+    let mut last = None;
+    graph
+        .store()
+        .scan_batches(&p.id_pat, Some(pos), |scan| {
+            if scan.perm.order()[1] != pos {
+                return ControlFlow::Break(());
+            }
+            for rows in scan.rows.chunks(4096) {
+                if budget::exhausted(0) || rows.iter().any(|r| last.replace(r[1]) == Some(r[1])) {
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        })
+        .is_continue()
 }
 
 /// A triple with both projected endpoints and a fixed predicate already
@@ -404,11 +459,15 @@ mod tests {
 
     fn compare_on(data: &str, q: &str, fires: bool, budget: QueryBudget) -> usize {
         let graph = Graph::load_str(data, "turtle").unwrap();
+        compare_graph(&graph, q, fires, budget)
+    }
+
+    fn compare_graph(graph: &Graph, q: &str, fires: bool, budget: QueryBudget) -> usize {
         let text = format!("PREFIX : <urn:test:> {q}");
         let run = |enabled| {
             FIRED.set(false);
             let prev = distinct_pushdown::set_enabled(enabled);
-            let result = query_with_budget(&graph, &text, &budget);
+            let result = query_with_budget(graph, &text, &budget);
             distinct_pushdown::set_enabled(prev);
             let mut table = result.unwrap();
             table.rows.sort_by_cached_key(|row| format!("{row:?}"));
@@ -448,14 +507,29 @@ mod tests {
 
     #[test]
     fn selective_endpoint_prevents_expanding_a_hot_arm() {
+        check_hot_arm(false);
+    }
+
+    #[test]
+    fn cold_keys_do_not_hide_a_hot_arm() {
+        check_hot_arm(true);
+    }
+
+    fn check_hot_arm(skewed: bool) {
         use std::fmt::Write;
         let mut data = String::from(r#"@prefix : <urn:test:> . :absent :name "N" . "#);
-        for i in 0..100 {
+        let n = 256;
+        for i in 0..n {
             writeln!(
                 data,
                 r#":team :member :p{i} ; :zip :z{i} ; :label "Z{i}" ."#
             )
             .unwrap();
+            if skewed {
+                // Raise the distinct subject count without reducing the
+                // number of matches for the one team with members.
+                writeln!(data, ":cold{i} :zip :z{i} .").unwrap();
+            }
         }
         let q = "SELECT DISTINCT ?x ?name WHERE {
             ?x :name ?name . ?team :member ?x ; :zip ?zip .
@@ -472,7 +546,52 @@ mod tests {
         data.push_str(" :absent :city :elsewhere .");
         assert_eq!(compare_on(&data, q, false, QueryBudget::unlimited()), 0);
         data.push_str(" :absent :city :z1 .");
-        assert_eq!(compare_on(&data, q, false, QueryBudget::unlimited()), 100);
+        assert_eq!(compare_on(&data, q, false, QueryBudget::unlimited()), n);
+    }
+
+    #[test]
+    fn object_keys_use_live_multiplicity() {
+        use std::fmt::Write;
+        let mut data = String::from(r#"@prefix : <urn:test:> . :p1 :name "N" ."#);
+        for i in 0..256 {
+            writeln!(data, ":p{i} :memberOf :team . :z{i} :zipOf :cold{i} .").unwrap();
+        }
+        let mut graph = Graph::load_str_compressed(&data, "turtle").unwrap();
+        let q = "SELECT DISTINCT ?x ?name WHERE {
+            ?x :name ?name ; :memberOf ?team . ?zip :zipOf ?team .
+        }";
+        // The object key is unique in the ZIP relation until the update.
+        assert_eq!(compare_graph(&graph, q, true, QueryBudget::unlimited()), 0);
+        crate::update_in_place(
+            &mut graph,
+            "PREFIX : <urn:test:> INSERT DATA {
+            :a :zipOf :team . :b :zipOf :team .
+        }",
+        )
+        .unwrap();
+        assert_eq!(compare_graph(&graph, q, false, QueryBudget::unlimited()), 1);
+    }
+
+    #[test]
+    fn empty_mandatory_input_skips_both_optional_scans() {
+        let graph = Graph::load_str(DATA, "turtle").unwrap();
+        let q = "PREFIX : <urn:test:> SELECT DISTINCT ?x WHERE {
+            ?x :missing :on .
+            OPTIONAL {
+                ?team :p ?x ; :type ?t .
+                OPTIONAL { ?team :p ?f }
+                FILTER(!BOUND(?f))
+            }
+            FILTER(!BOUND(?team))
+        }";
+        FIRED.set(false);
+        let (result, scans) = eqjoin::with_scans(|| crate::query(&graph, q).unwrap());
+        assert!(FIRED.get());
+        assert_eq!(result.vars, [Variable::new_unchecked("x")]);
+        assert!(result.rows.is_empty());
+        // The mandatory predicate is absent from the dictionary, so
+        // preparation alone can rule out every row.
+        assert!(scans.is_empty(), "unexpected scans: {scans:?}");
     }
 
     #[test]
