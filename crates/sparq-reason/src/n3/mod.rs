@@ -262,6 +262,10 @@ struct FactIndex {
     p: FxHashMap<Term, PredicateFacts>,
 }
 
+fn is_atomic(t: &Term) -> bool {
+    matches!(t, Term::Iri(_) | Term::Blank(_) | Term::Lit(..))
+}
+
 impl FactIndex {
     fn from_iter(facts: impl IntoIterator<Item = [Term; 3]>) -> FactIndex {
         let mut ix = FactIndex::default();
@@ -290,8 +294,7 @@ impl FactIndex {
             Some(pred) => pred,
             None => self.p.entry(t[1].clone()).or_default(),
         };
-        let atomic = |v: &Term| matches!(v, Term::Iri(_) | Term::Blank(_) | Term::Lit(..));
-        pred.has_non_atomic_terms |= !atomic(&t[0]) || !atomic(&t[2]);
+        pred.has_non_atomic_terms |= !is_atomic(&t[0]) || !is_atomic(&t[2]);
         pred.subjects.append(&t, pred.rows.len());
         pred.objects.append(&t, pred.rows.len());
         pred.rows.push(t);
@@ -2911,6 +2914,36 @@ impl KeyMode for CollectKeys {
     const COLLECT: bool = true;
 }
 
+/// Atomic facts need no list or blank-label discovery. Check the predicate
+/// itself too, since the index flag covers only the endpoints.
+fn intern_atomic(dict: &mut Dict, facts: &FactIndex) -> Result<Option<Vec<[Id; 3]>>, String> {
+    if facts
+        .p
+        .iter()
+        .any(|(p, rows)| !is_atomic(p) || rows.has_non_atomic_terms)
+    {
+        return Ok(None);
+    }
+
+    // Dictionary IDs depend on first occurrence in the global fact order.
+    // Keep the two most recently interned predicates local to this call.
+    let mut predicates = [None; 2];
+    let mut out = Vec::with_capacity(facts.all.len());
+    for [s, p, o] in facts.iter() {
+        let subject = intern(dict, s)?;
+        let predicate = match predicates {
+            [Some((key, id)), _] | [_, Some((key, id))] if key == p => id,
+            _ => {
+                let id = intern(dict, p)?;
+                predicates = [Some((p, id)), predicates[0]];
+                id
+            }
+        };
+        out.push([subject, predicate, intern(dict, o)?]);
+    }
+    Ok(Some(out))
+}
+
 /// Intern a term-level closure + derivation into the dictionary ([`reason_n3`] /
 /// [`reason_n3_proof`] output form). Errors on formula-valued facts, which have
 /// no dictionary representation (use [`reason_n3_terms`] for those documents).
@@ -2921,6 +2954,16 @@ fn intern_closure<K: KeyMode>(
     facts: &FactIndex,
     steps: &[DerivationStep],
 ) -> Result<N3ProofRun, String> {
+    // Proof premises can contain lists even when the facts are all atomic.
+    if !K::COLLECT && steps.is_empty() {
+        if let Some(closure) = intern_atomic(dict, facts)? {
+            return Ok(N3ProofRun {
+                closure,
+                closure_keys: Vec::new(),
+                steps: Vec::new(),
+            });
+        }
+    }
     // First-class list values have no dictionary representation — expand them
     // into rdf:first/rest blank-node chains (one chain per list VALUE, shared
     // across the facts that mention it).
@@ -9302,6 +9345,8 @@ fn number_term(v: f64) -> Term {
 
 /// Intern an N3 ground term into the dictionary.
 fn intern(dict: &mut Dict, t: &Term) -> Result<Id, String> {
+    #[cfg(test)]
+    tests::INTERN_CALLS.set(tests::INTERN_CALLS.get() + 1);
     Ok(match t {
         Term::Iri(i) => dict.intern_iri(i),
         Term::Lit(v, dt, lang) => dict.intern_lit(v, dt, lang.as_deref()),
@@ -10704,6 +10749,78 @@ mod tests {
         }
         assert!(index.p[&q].subjects.positions.get().is_none());
         assert!(index.p[&q].objects.positions.get().is_none());
+    }
+
+    thread_local! {
+        pub(super) static INTERN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn atomic_interning_reuses_predicate_ids_in_global_order() {
+        let terms = [
+            Term::Iri("urn:a".into()),
+            Term::Iri("urn:b".into()),
+            Term::Blank("a".into()),
+            Term::Lit("a".into(), "urn:dt".into(), None),
+            Term::Lit("7".into(), parser::XSD_INTEGER.into(), None),
+        ];
+        for width in 1..=terms.len() {
+            let facts = FactIndex::from_iter((0..80).map(|i| {
+                [
+                    Term::Iri(format!("urn:s{i}")),
+                    terms[i % width].clone(),
+                    terms[i % terms.len()].clone(),
+                ]
+            }));
+            let mut actual = Dict::new();
+            let mut expected = Dict::new();
+            for dict in [&mut actual, &mut expected] {
+                dict.intern_iri("urn:b");
+                dict.intern_blank("a");
+            }
+            // Keyed materialization always uses the general expander.
+            let reference = intern_closure::<CollectKeys>(&mut expected, &facts, &[]).unwrap();
+            assert_eq!(reference.closure_keys.len(), facts.all.len());
+            let before = INTERN_CALLS.get();
+            let result = intern_closure::<NoKeys>(&mut actual, &facts, &[]).unwrap();
+            if width <= 2 {
+                assert_eq!(INTERN_CALLS.get() - before, 2 * facts.all.len() + width);
+            }
+            assert_eq!(result.closure, reference.closure);
+            assert!(result.closure_keys.is_empty() && result.steps.is_empty());
+            for id in result.closure.into_iter().flatten() {
+                assert_eq!(actual.term(id), expected.term(id));
+            }
+        }
+    }
+
+    #[test]
+    fn atomic_interning_declines_compounds_and_preserves_proof_lists() {
+        let iri = |s: &str| Term::Iri(format!("urn:{s}"));
+        let row = [Term::Blank("_l0_1".into()), iri("p"), iri("o")];
+        let list = Term::List(vec![iri("m")]);
+        let triple = Term::Triple(Box::new([iri("s"), iri("p"), list.clone()]));
+        for column in 0..3 {
+            let mut facts = FactIndex::from_iter([row.clone()]);
+            assert!(intern_atomic(&mut Dict::new(), &facts).unwrap().is_some());
+            let mut added = row.clone();
+            added[column] = triple.clone();
+            facts.insert(Rc::new(added));
+            let mut dict = Dict::new();
+            assert!(intern_atomic(&mut dict, &facts).unwrap().is_none());
+            assert!(dict.is_empty());
+            let result = intern_closure::<NoKeys>(&mut dict, &facts, &[]).unwrap();
+            assert_eq!(result.closure.len(), 4);
+        }
+
+        let facts = FactIndex::from_iter([row.clone()]);
+        let steps = [(row, 0, vec![Evidence::Fact([iri("s"), iri("p"), list])])];
+        let mut dict = Dict::new();
+        let run = intern_closure::<NoKeys>(&mut dict, &facts, &steps).unwrap();
+        assert_eq!(run.closure.len(), 3);
+        assert_eq!(run.steps[0].conclusion, run.closure[0]);
+        assert_eq!(run.steps[0].premises[0][2], run.closure[1][0]);
+        assert_ne!(run.closure[0][0], run.closure[1][0]);
     }
 
     #[test]
