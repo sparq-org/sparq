@@ -3,6 +3,12 @@ use super::*;
 // ---- Modifiers ----------------------------------------------------------------
 
 pub(super) fn project_bindings(mut b: Bindings, vars: &[Variable]) -> Bindings {
+    // A selective filter can leave the entire join allocation live while
+    // a sibling subquery runs. Keep ordinary growth slack, but compact
+    // buffers less than a quarter full, even for an identity projection.
+    if b.rows.capacity() > b.rows.len().saturating_mul(4) {
+        b.rows.shrink_to_fit();
+    }
     let cols: Vec<Option<usize>> = vars.iter().map(|v| b.col(v)).collect();
     // A join can already emit the requested columns in order. Reuse its
     // rows instead of copying the full fan-out into a second buffer.
@@ -602,6 +608,34 @@ pub(super) fn order_bindings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_releases_filtered_rows_before_the_next_subquery() {
+        let x = Variable::new("x").unwrap();
+        let y = Variable::new("y").unwrap();
+        let vars = vec![x.clone(), y.clone()];
+        for keep in [0, 1, 8, 255, 256, 512, 1024] {
+            for projection in [std::slice::from_ref(&x), vars.as_slice()] {
+                let rows = (0..1024).map(|i| Row::from_slice(&[i, i % 2])).collect();
+                let mut input = Bindings::new(vars.clone(), rows, Some(x.clone()));
+                let scope = input.bnode_solution(0).0;
+                input.retain_rows(|row| row[0] >= 1024 - keep);
+                let capacity = input.rows.capacity();
+                let projected = project_bindings(input, projection);
+
+                assert_eq!(projected.vars, projection);
+                assert_eq!(projected.sorted_by.as_ref(), Some(&x));
+                assert_eq!(projected.rows.len(), keep as usize);
+                for (i, row) in projected.rows.iter().enumerate() {
+                    let original = 1024 - keep + i as Id;
+                    assert_eq!(row.as_slice(), &[original, original % 2][..projection.len()]);
+                    assert_eq!(projected.bnode_solution(i), (scope, u64::from(original)));
+                }
+                let expected_capacity = if keep < 256 { keep as usize } else { capacity };
+                assert_eq!(projected.rows.capacity(), expected_capacity);
+            }
+        }
+    }
 
     #[test]
     fn projection_reuses_rows_and_distinct_keeps_the_first_solution() {

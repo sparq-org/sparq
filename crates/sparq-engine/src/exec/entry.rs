@@ -523,6 +523,9 @@ pub fn eval_select_json_emit(
         // enough independent fragments per batch to balance uneven row sizes.
         let chunk = bindings.rows.len().div_ceil(workers * 4).min(2048);
         for (batch, rows) in bindings.rows.chunks(workers * 2 * chunk).enumerate() {
+            // The sink may have cancelled while the pool became busy.
+            // Check on the caller before queuing more work.
+            budget::check(bindings.rows.len())?;
             let fragments = rows
                 .par_chunks(chunk)
                 .enumerate()
@@ -1057,7 +1060,7 @@ mod parallel_json_tests {
                 assert!(body == expected, "different solution order or bytes");
 
                 // With one worker, cancelling on the second fragment
-                // exercises the worker check at the next batch boundary.
+                // exercises the caller check at the next batch boundary.
                 for stop in [1, 2] {
                     let flag = Arc::new(AtomicBool::new(false));
                     let budget = QueryBudget::cancelled_by(flag.clone());
