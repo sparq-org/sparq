@@ -51,13 +51,11 @@ fn compare(original: &[u8], body: &[u8]) -> bool {
     actual.is_some()
 }
 
-#[test]
-fn point_bytes_match_checked_canonical_decoding() {
-    let body = encode(&public_body());
-    assert!(compare(&body, &body));
+fn layout(body: &[u8]) -> (Vec<std::ops::Range<usize>>, Vec<usize>) {
     // Walk the serialized layout independently of the decoder. Include
     // every element of every vector and both standalone twist anchors.
     let mut spans = Vec::new();
+    let mut prefixes = Vec::new();
     let mut offset = 0;
     for (width, vector) in [
         (32, false), // alpha
@@ -77,6 +75,7 @@ fn point_bytes_match_checked_canonical_decoding() {
         (64, false), // tau^n
     ] {
         let count = if vector {
+            prefixes.push(offset);
             let n = u64::from_le_bytes(body[offset..offset + 8].try_into().unwrap());
             offset += 8;
             n
@@ -89,6 +88,14 @@ fn point_bytes_match_checked_canonical_decoding() {
         }
     }
     assert_eq!(offset, body.len());
+    (spans, prefixes)
+}
+
+#[test]
+fn point_bytes_match_checked_canonical_decoding() {
+    let body = encode(&public_body());
+    assert!(compare(&body, &body));
+    let (spans, _) = layout(&body);
     let no_g1 = (0u64..64)
         .map(Fq::from)
         .find(|&x| G1Affine::get_point_from_x_unchecked(x, false).is_none())
@@ -137,6 +144,72 @@ fn point_bytes_match_checked_canonical_decoding() {
                 changed[j] ^= rng.gen_range(1..=u8::MAX);
             }
             compare(&body, &changed);
+        }
+    }
+}
+
+#[test]
+fn every_prefix_bit_and_neighbor_requires_matching_payload() {
+    let body = encode(&public_body());
+    let (_, prefixes) = layout(&body);
+    assert_eq!(prefixes.len(), 7);
+    for &offset in &prefixes {
+        let n = u64::from_le_bytes(body[offset..offset + 8].try_into().unwrap());
+        for length in (0..64).map(|bit| n ^ (1 << bit)).chain([n - 1, n + 1]) {
+            let mut changed = body.clone();
+            changed[offset..offset + 8].copy_from_slice(&length.to_le_bytes());
+            assert!(
+                matches!(Artifact::decode(&changed), Err(Error::Key)),
+                "prefix {offset}, length {length}"
+            );
+        }
+    }
+    // Even mutually consistent counts must not move the point boundaries.
+    for n in [3u64, 5] {
+        let mut changed = body.clone();
+        for (field, length) in [(1, n), (2, n), (3, n), (5, n - 2)] {
+            let i = prefixes[field];
+            changed[i..i + 8].copy_from_slice(&length.to_le_bytes());
+        }
+        assert!(matches!(Artifact::decode(&changed), Err(Error::Key)));
+    }
+}
+
+#[test]
+fn coordinated_query_lengths_still_require_the_local_template() {
+    let (original, template) = fixture();
+    original.validate_queries(&template).unwrap();
+    // Re-encode actual vectors so stock decoding succeeds. A, B1 and B2
+    // must agree, with L shorter by the constant and statement positions.
+    for n in [3, 5] {
+        for mask in 1..16 {
+            let mut changed = original.clone();
+            let pk = &mut changed.pk;
+            if mask & 1 != 0 {
+                pk.a_query.resize(n, G1Affine::generator());
+            }
+            if mask & 2 != 0 {
+                pk.b_g1_query.resize(n, G1Affine::generator());
+            }
+            if mask & 4 != 0 {
+                pk.b_g2_query.resize(n, G2Affine::generator());
+            }
+            if mask & 8 != 0 {
+                pk.l_query.resize(n - 2, G1Affine::generator());
+            }
+            let body = encode(&changed);
+            let stock = Artifact::deserialize_compressed(&body[..]).unwrap();
+            assert_eq!(encode(&stock), body);
+            if mask == 15 {
+                let decoded = Artifact::decode(&body).unwrap();
+                assert_eq!(encode(&decoded), body);
+                assert_eq!(decoded.validate_queries(&template), Err(Error::Plan));
+            } else {
+                assert!(
+                    matches!(Artifact::decode(&body), Err(Error::Key)),
+                    "mask {mask}, length {n}"
+                );
+            }
         }
     }
 }

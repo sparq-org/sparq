@@ -292,6 +292,15 @@ mod tests {
             next += g;
         }
         assert_eq!(g2(&encoded(&points)).unwrap(), points);
+        // A complete fallback would also accept these members. Only the
+        // normal path finishes [X]P in every accumulator of a full block.
+        let mut scratch = Scratch::new(BLOCK);
+        let block = &points[..BLOCK];
+        assert!(scratch.in_subgroup(block, &find_naf(Config::X)));
+        assert_eq!(scratch.acc.len(), BLOCK);
+        for (i, (p, acc)) in block.iter().zip(&scratch.acc).enumerate() {
+            assert_eq!(*acc, p.mul_bigint(Config::X).into_affine(), "lane {i}");
+        }
         for p in outsiders {
             assert!(p.is_on_curve() && !p.mul_bigint(Fr::MODULUS).is_zero());
             let bytes = encode(&p);

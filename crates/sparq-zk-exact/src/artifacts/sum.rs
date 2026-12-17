@@ -141,4 +141,71 @@ mod tests {
         compare::<G1>();
         compare::<G2>();
     }
+
+    fn exceptional_buckets<G: CurveGroup<ScalarField = Fr>>() {
+        let g = G::generator();
+        let p = g.into_affine();
+        let neg = (-g).into_affine();
+        // At width four the running sum encounters P and then -P in
+        // different buckets, so it must pass through the identity.
+        let r = [Fr::from(5), Fr::from(3)];
+        assert_eq!(checked::<G>(&[p, neg], &r).unwrap(), g.double());
+        let mut rng = StdRng::seed_from_u64(292);
+        let weights = [Fr::rand(&mut rng), Fr::rand(&mut rng)];
+        assert_ne!(weights[0], weights[1]);
+        for points in [[p, neg], [p, p]] {
+            assert_eq!(
+                checked::<G>(&points, &weights).unwrap(),
+                G::msm(&points, &weights).unwrap()
+            );
+        }
+        let mut points = Vec::new();
+        for _ in 0..128 {
+            let q = G::rand(&mut rng);
+            points.extend([q, q, -q, -q].map(CurveGroup::into_affine));
+        }
+        let r: Vec<_> = points.iter().map(|_| Fr::rand(&mut rng)).collect();
+        assert_eq!(
+            checked::<G>(&points, &r).unwrap(),
+            G::msm(&points, &r).unwrap()
+        );
+    }
+
+    #[test]
+    fn duplicate_and_opposite_buckets_match_arkworks() {
+        exceptional_buckets::<G1>();
+        exceptional_buckets::<G2>();
+    }
+
+    fn widths<G: CurveGroup<ScalarField = Fr>>() {
+        let g = G::generator();
+        let p = g.into_affine();
+        for width in 4..=15 {
+            // Exercise the real selector with exactly this many nonzero
+            // terms. Keep most coefficients short to bound test cost.
+            let n = 1 << (width + 3);
+            let mut bases: Vec<_> = [p, (-g).into_affine()]
+                .into_iter()
+                .cycle()
+                .take(n)
+                .collect();
+            let mut r: Vec<_> = (0..n).map(|i| Fr::from((i % 251 + 1) as u64)).collect();
+            // Hit the last bucket and force a carry above a full top window.
+            r[0] = Fr::from(1u64 << (width - 1));
+            r[1] = Fr::from(2).pow([(240 / width * width) as u64]) - Fr::ONE;
+            r[n - 1] = Fr::from(u128::MAX);
+            let net: Fr = r.chunks_exact(2).map(|pair| pair[0] - pair[1]).sum();
+            bases.extend([p, G::Affine::zero()]);
+            r.extend([Fr::ZERO, Fr::ONE]);
+            let actual = checked::<G>(&bases, &r).unwrap();
+            assert_eq!(actual, g * net, "signed sum at width {width}");
+            assert_eq!(actual, G::msm(&bases, &r).unwrap(), "width {width}");
+        }
+    }
+
+    #[test]
+    fn every_validation_width_matches_arkworks() {
+        widths::<G1>();
+        widths::<G2>();
+    }
 }
