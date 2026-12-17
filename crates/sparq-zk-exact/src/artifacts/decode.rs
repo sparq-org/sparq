@@ -1,0 +1,328 @@
+//! Checked decoding of the arkworks compressed artifact. Bound every vector by
+//! the input slice before allocating points. Only the large B2 query uses the
+//! short subgroup test. The verification key and anchors use arkworks directly.
+use super::{Artifact, Error, G1Affine, G2Affine, ProvingKey, VerifyingKey, G2, MAX_ARTIFACT};
+use ark_bn254::{Bn254, Config, Fq, Fq2};
+use ark_ec::{bn::BnConfig, short_weierstrass::SWFlags, AdditiveGroup, AffineRepr};
+use ark_ff::{biginteger::arithmetic::find_naf, Field, Zero};
+use ark_serialize::{CanonicalDeserialize, CanonicalDeserializeWithFlags, CanonicalSerialize};
+use rayon::prelude::*;
+
+const G1_BYTES: usize = 32;
+const G2_BYTES: usize = 64;
+const BLOCK: usize = 1024;
+
+fn read<T: CanonicalDeserialize>(input: &mut &[u8]) -> crate::Result<T> {
+    T::deserialize_compressed(input).map_err(|_| Error::Key)
+}
+
+fn take<'a>(input: &mut &'a [u8], size: usize) -> crate::Result<&'a [u8]> {
+    let (bytes, rest) = input.split_at_checked(size).ok_or(Error::Key)?;
+    *input = rest;
+    Ok(bytes)
+}
+
+fn vector<'a>(input: &mut &'a [u8], width: usize) -> crate::Result<&'a [u8]> {
+    let len = usize::try_from(read::<u64>(input)?).map_err(|_| Error::Key)?;
+    take(input, len.checked_mul(width).ok_or(Error::Key)?)
+}
+
+fn g1(bytes: &[u8]) -> crate::Result<Vec<G1Affine>> {
+    let mut points = vec![G1Affine::zero(); bytes.len() / G1_BYTES];
+    points
+        .par_iter_mut()
+        .zip_eq(bytes.par_chunks_exact(G1_BYTES))
+        .try_for_each(|(p, mut b)| -> crate::Result<()> {
+            *p = read(&mut b)?;
+            Ok(())
+        })?;
+    Ok(points)
+}
+
+fn g2(bytes: &[u8]) -> crate::Result<Vec<G2Affine>> {
+    let mut points = vec![G2Affine::zero(); bytes.len() / G2_BYTES];
+    let digits = find_naf(Config::X);
+    let capacity = points.len().min(BLOCK);
+    let blocks = points.len().div_ceil(BLOCK);
+    let min_blocks = (blocks / (2 * rayon::current_num_threads())).max(1);
+    points
+        .par_chunks_mut(BLOCK)
+        .zip_eq(bytes.par_chunks(BLOCK * G2_BYTES))
+        .with_min_len(min_blocks)
+        .try_for_each_init(
+            || Scratch::new(capacity),
+            |scratch, (out, chunk)| {
+                for (p, encoded) in out.iter_mut().zip(chunk.chunks_exact(G2_BYTES)) {
+                    let (x, flags): (Fq2, SWFlags) =
+                        Fq2::deserialize_with_flags(encoded).map_err(|_| Error::Key)?;
+                    if let Some(positive) = flags.is_positive() {
+                        // Square-root recovery alone gives no subgroup guarantee.
+                        *p =
+                            G2Affine::get_point_from_x_unchecked(x, !positive).ok_or(Error::Key)?;
+                        if p.is_zero() || !p.is_on_curve() || p.to_flags() != flags {
+                            return Err(Error::Key);
+                        }
+                    } else if !x.is_zero() {
+                        return Err(Error::Key);
+                    }
+                }
+                if !scratch.in_subgroup(out, &digits) {
+                    return Err(Error::Key);
+                }
+                Ok(())
+            },
+        )?;
+    Ok(points)
+}
+
+impl Artifact {
+    pub(super) fn decode(bytes: &[u8]) -> crate::Result<Self> {
+        if bytes.len() > MAX_ARTIFACT {
+            return Err(Error::Capacity);
+        }
+        let mut input = bytes;
+        // The constant and the single statement input have one IC point each.
+        let size = VerifyingKey::<Bn254>::default().compressed_size() + 2 * G1_BYTES;
+        let mut vk_bytes = take(&mut input, size)?;
+        let vk = read(&mut vk_bytes)?;
+        if !vk_bytes.is_empty() {
+            return Err(Error::Key);
+        }
+        let beta_g1 = read(&mut input)?;
+        let delta_g1 = read(&mut input)?;
+        let a = vector(&mut input, G1_BYTES)?;
+        let b1 = vector(&mut input, G1_BYTES)?;
+        let b2 = vector(&mut input, G2_BYTES)?;
+        let h = vector(&mut input, G1_BYTES)?;
+        let l = vector(&mut input, G1_BYTES)?;
+        let powers = vector(&mut input, G1_BYTES)?;
+        let tau = read(&mut input)?;
+        let tau_n = read(&mut input)?;
+        if !input.is_empty()
+            || a.len() != b1.len()
+            || a.len() / G1_BYTES != b2.len() / G2_BYTES
+            || a.len() != l.len() + 2 * G1_BYTES
+            || powers.len() != h.len() + 2 * G1_BYTES
+        {
+            return Err(Error::Key);
+        }
+        let artifact = Self {
+            pk: ProvingKey {
+                vk,
+                beta_g1,
+                delta_g1,
+                a_query: g1(a)?,
+                b_g1_query: g1(b1)?,
+                b_g2_query: g2(b2)?,
+                h_query: g1(h)?,
+                l_query: g1(l)?,
+            },
+            powers: g1(powers)?,
+            tau,
+            tau_n,
+        };
+        // Check the full canonical encoding independently with arkworks.
+        let mut canonical = Vec::with_capacity(bytes.len());
+        artifact
+            .serialize_compressed(&mut canonical)
+            .expect("vector");
+        if canonical != bytes {
+            return Err(Error::Key);
+        }
+        Ok(artifact)
+    }
+}
+
+// Untwist, apply Frobenius and twist back, in Jacobian coordinates.
+fn psi(mut t: G2) -> G2 {
+    t.x.frobenius_map_in_place(1);
+    t.y.frobenius_map_in_place(1);
+    t.z.frobenius_map_in_place(1);
+    t.x *= Config::TWIST_MUL_BY_Q_X;
+    t.y *= Config::TWIST_MUL_BY_Q_Y;
+    t
+}
+
+// Reuse bounded scratch space across blocks in the same Rayon task.
+struct Scratch {
+    bases: Vec<G2Affine>,
+    acc: Vec<G2Affine>,
+    prefix: Vec<(Fq, Fq, Fq2)>,
+}
+impl Scratch {
+    fn new(capacity: usize) -> Self {
+        Self {
+            bases: Vec::with_capacity(capacity),
+            acc: Vec::with_capacity(capacity),
+            prefix: Vec::with_capacity(capacity),
+        }
+    }
+    // For each on-twist point P, form T = [x]P for the positive BN254 seed.
+    // Check P + T + ψT + ψ²T = 2ψ³T separately (ePrint 2022/348, §5.1).
+    // No reduction modulo the subgroup order and no random combination of points.
+    fn in_subgroup(&mut self, block: &[G2Affine], digits: &[i8]) -> bool {
+        let Self { bases, acc, prefix } = self;
+        bases.clear();
+        bases.extend(block.iter().copied().filter(|p| !p.is_zero()));
+        if bases.is_empty() {
+            return true;
+        }
+        acc.clone_from(bases);
+        // The leading signed digit is +1. Start from P and process the rest.
+        for &digit in digits.iter().rev().skip(1) {
+            if step(acc, bases, 0, prefix).is_none()
+                || (digit != 0 && step(acc, bases, digit, prefix).is_none())
+            {
+                // Exceptional doubling or equal x coordinates. Recheck the
+                // original points with arkworks' complete group operations.
+                return bases
+                    .iter()
+                    .all(|p| p.is_in_correct_subgroup_assuming_on_curve());
+            }
+        }
+        bases.iter().zip(acc.iter()).all(|(&p, &t)| {
+            let t = t.into_group();
+            let a = psi(t);
+            let b = psi(a);
+            (t + p) + a + b == psi(b).double()
+        })
+    }
+}
+
+// Double each accumulator (digit zero) or add the signed base. Invert
+// nonzero denominators d via conjugate(d) / norm(d) and one Fq inverse.
+fn step(
+    acc: &mut [G2Affine],
+    bases: &[G2Affine],
+    digit: i8,
+    prefix: &mut Vec<(Fq, Fq, Fq2)>,
+) -> Option<()> {
+    prefix.clear();
+    let mut product = Fq::ONE;
+    for (a, b) in acc.iter().zip(bases) {
+        let d = if digit == 0 { a.y.double() } else { b.x - a.x };
+        let norm = d.norm();
+        prefix.push((product, norm, Fq2::new(d.c0, -d.c1)));
+        product *= norm;
+    }
+    let mut inverse = product.inverse()?;
+    for ((a, b), &(pre, norm, conjugate)) in acc.iter_mut().zip(bases).zip(prefix.iter()).rev() {
+        let inv = conjugate.mul_by_base_prime_field(&(inverse * pre));
+        inverse *= norm;
+        let (num, x2) = if digit == 0 {
+            let square = a.x.square();
+            (square.double() + square, a.x)
+        } else {
+            ((if digit < 0 { -b.y } else { b.y }) - a.y, b.x)
+        };
+        let slope = num * inv;
+        let x = slope.square() - a.x - x2;
+        a.y = slope * (a.x - x) - a.y;
+        a.x = x;
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::witness::encode;
+    use ark_bn254::Fr;
+    use ark_ec::CurveGroup;
+    use ark_ff::{PrimeField, UniformRand};
+    use rand::{rngs::StdRng, SeedableRng};
+
+    fn encoded(points: &[G2Affine]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for p in points {
+            p.serialize_compressed(&mut bytes).unwrap();
+        }
+        bytes
+    }
+
+    #[test]
+    fn individual_decisions_match_arkworks_and_integer_order() {
+        let mut rng = StdRng::seed_from_u64(117);
+        let digits = find_naf(Config::X);
+        let mut members = vec![G2Affine::zero()];
+        let mut outsiders = 0;
+        for _ in 0..96 {
+            let x = Fq2::rand(&mut rng);
+            let Some(p) = G2Affine::get_point_from_x_unchecked(x, false) else {
+                continue;
+            };
+            for point in [p, -p, p.clear_cofactor()] {
+                let member = point.mul_bigint(Fr::MODULUS).is_zero();
+                assert_eq!(point.is_in_correct_subgroup_assuming_on_curve(), member);
+                assert_eq!(Scratch::new(1).in_subgroup(&[point], &digits), member);
+                let bytes = encode(&point);
+                assert_eq!(
+                    g2(&bytes).ok(),
+                    G2Affine::deserialize_compressed(&bytes[..])
+                        .ok()
+                        .map(|q| vec![q])
+                );
+                if member {
+                    members.push(point)
+                } else {
+                    outsiders += 1
+                }
+            }
+        }
+        assert!(outsiders > 32 && members.len() > 16);
+        assert!(Scratch::new(members.len()).in_subgroup(&members, &digits));
+        assert_eq!(g2(&encoded(&members)).unwrap(), members);
+    }
+
+    #[test]
+    fn full_blocks_tail_infinity_and_opposite_nonmembers() {
+        let g = G2Affine::generator();
+        let mut points = vec![G2Affine::zero(); 2 * BLOCK + 1];
+        assert_eq!(g2(&encoded(&points)).unwrap(), points);
+        let mut next = g.into_group();
+        for p in &mut points[..BLOCK] {
+            *p = next.into_affine();
+            next += g;
+        }
+        points[BLOCK] = -g;
+        points[2 * BLOCK] = g;
+        assert_eq!(g2(&encoded(&points)).unwrap(), points);
+        let outside = (1u64..)
+            .filter_map(|i| G2Affine::get_point_from_x_unchecked(Fq2::from(i), false))
+            .find(|p| !p.is_in_correct_subgroup_assuming_on_curve())
+            .unwrap();
+        for i in [0, BLOCK - 1, BLOCK, 2 * BLOCK] {
+            let mut bad = points.clone();
+            bad[i] = outside;
+            assert!(g2(&encoded(&bad)).is_err());
+            bad[(i + 1) % points.len()] = -outside;
+            assert!(g2(&encoded(&bad)).is_err());
+        }
+        // Equal coordinates require the full group law, even if another
+        // lane has a perfectly ordinary denominator.
+        let mut acc = [g, points[1]];
+        assert!(step(&mut acc, &[g, g], 1, &mut Vec::new()).is_none());
+        assert_eq!(acc, [g, points[1]]);
+    }
+
+    #[test]
+    fn canonical_coordinates_flags_and_vector_sizes() {
+        let mut infinity = encode(&G2Affine::zero());
+        infinity[0] = 1;
+        assert!(g2(&infinity).is_err());
+        let mut flags = encode(&G2Affine::generator());
+        flags[G2_BYTES - 1] |= 0xc0;
+        assert!(g2(&flags).is_err());
+        for offset in [0, 32] {
+            let mut bytes = encode(&G2Affine::generator());
+            bytes[offset..offset + 32].fill(0xff);
+            bytes[G2_BYTES - 1] &= 0x3f;
+            assert!(g2(&bytes).is_err());
+        }
+        for len in [1u64, u64::MAX / G2_BYTES as u64 + 1, u64::MAX] {
+            let mut bytes = len.to_le_bytes().to_vec();
+            bytes.extend([0; G2_BYTES - 1]);
+            assert!(vector(&mut &bytes[..], G2_BYTES).is_err());
+        }
+    }
+}

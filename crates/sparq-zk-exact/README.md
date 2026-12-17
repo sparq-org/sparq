@@ -78,7 +78,8 @@ A fresh challenge with unchanged source, capacities and shape reuses the local m
 The default capacity is eight artifacts. `HolderCache::with_capacity(n)` sets a different bound with least recently used eviction. Zero disables retention.
 `evict(pin)` removes all approvals under that verifier pin. Existing clones remain live.
 
-The holder checks group membership, powers, quotient relations and query vectors using its own Libsnark reduction and independent random batches.
+Setup decoding checks the canonical encoding and subgroup membership of every point. For the G2 query, points share field inversions but each must pass its own BN254 subgroup test.
+The holder checks powers, quotient relations and query vectors using its own Libsnark reduction and independent random batches.
 It compares the request's local matrix digest, checks the assignment against each row and self-verifies the three-point Groth16 proof. The extended setup and these checks require independent review.
 
 The public input binds the request digest, domain, challenge, window, entry, key digest, policy, bounds, query constants, canonical answer, decoded rows and compressed commitment.

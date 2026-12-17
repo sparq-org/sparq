@@ -1,4 +1,6 @@
 //! Verifier setup, independent holder compilation and CRS validation.
+mod decode;
+
 use crate::{admission::Shape, relation::Relation, Digest, Error, Request};
 use ark_bn254::{Bn254, Fr, G1Affine, G1Projective as G1, G2Affine, G2Projective as G2};
 use ark_ec::{
@@ -15,7 +17,9 @@ use ark_relations::gr1cs::{
     ConstraintSynthesizer, ConstraintSystem, ConstraintSystemRef, Matrix, SynthesisMode,
     R1CS_PREDICATE_LABEL,
 };
-use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
+#[cfg(test)]
+use ark_serialize::CanonicalDeserialize;
+use ark_serialize::CanonicalSerialize;
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest as _, Sha256};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -143,7 +147,8 @@ pub(crate) fn local(shape: Shape) -> Arc<Template> {
     }
 }
 
-#[derive(Clone, CanonicalSerialize, CanonicalDeserialize)]
+#[derive(Clone, CanonicalSerialize)]
+#[cfg_attr(test, derive(CanonicalDeserialize))]
 struct Artifact {
     pk: ProvingKey<Bn254>,
     powers: Vec<G1Affine>,
@@ -341,7 +346,7 @@ impl VerifierKey {
 }
 
 impl Setup {
-    pub fn encode(&self) -> Vec<u8> {
+    fn header(&self) -> Vec<u8> {
         let mut bytes = vec![
             self.1.slots,
             self.1.holder as u8,
@@ -365,7 +370,12 @@ impl Setup {
         bytes.extend((query.len() as u16).to_be_bytes());
         bytes.extend((limit as u16).to_be_bytes());
         bytes.extend(query.as_bytes());
-        bytes.extend(crate::witness::encode(&self.0));
+        bytes
+    }
+    pub fn encode(&self) -> Vec<u8> {
+        let mut bytes = self.header();
+        bytes.reserve_exact(self.0.compressed_size());
+        self.0.serialize_compressed(&mut bytes).expect("vector");
         bytes
     }
     fn decode(bytes: &[u8]) -> crate::Result<Self> {
@@ -409,7 +419,7 @@ impl Setup {
         }
         .check()?;
         let setup = Self(Artifact::decode(rest)?, shape);
-        if setup.encode() != bytes {
+        if setup.header() != bytes[..bytes.len() - rest.len()] {
             return Err(Error::Key);
         }
         Ok(setup)
@@ -453,16 +463,6 @@ fn random(n: usize) -> Vec<Fr> {
 }
 
 impl Artifact {
-    fn decode(bytes: &[u8]) -> crate::Result<Self> {
-        let mut reader = bytes;
-        // Checked decoding covers every G1 and G2 point, including the vectors.
-        let artifact = Self::deserialize_compressed(&mut reader).map_err(|_| Error::Key)?;
-        if !reader.is_empty() || crate::witness::encode(&artifact) != bytes {
-            return Err(Error::Key);
-        }
-        Ok(artifact)
-    }
-
     fn generate(cs: ConstraintSystemRef<Fr>) -> crate::Result<Self> {
         let d = Domain::<Fr>::new(cs.num_constraints() + 2).ok_or(Error::Plan)?;
         let tau = Zeroizing::new(d.sample_element_outside_domain(&mut OsRng));
@@ -777,7 +777,37 @@ mod tests {
         use ark_bn254::Fq2;
         let (key, t) = fixture();
         let mut bytes = encode(&key);
-        Artifact::decode(&bytes).unwrap();
+        let decoded = Artifact::decode(&bytes).unwrap();
+        let stock = Artifact::deserialize_compressed(&bytes[..]).unwrap();
+        assert_eq!(encode(&decoded), encode(&stock));
+        let setup = Setup(key.clone(), Shape::BASE);
+        let mut framed = vec![1, 0, 0, 0, 0, 0, 0];
+        framed.extend_from_slice(&bytes);
+        assert_eq!(setup.encode(), framed);
+        assert_eq!(Setup::decode(&framed).unwrap().encode(), framed);
+        framed[6] = 1;
+        assert!(Setup::decode(&framed).is_err());
+        let mut offset = key.pk.vk.compressed_size() + 2 * G1Affine::generator().compressed_size();
+        for len in [
+            key.pk.a_query.compressed_size(),
+            key.pk.b_g1_query.compressed_size(),
+            key.pk.b_g2_query.compressed_size(),
+            key.pk.h_query.compressed_size(),
+            key.pk.l_query.compressed_size(),
+            key.powers.compressed_size(),
+        ] {
+            let mut invalid = bytes.clone();
+            invalid[offset..offset + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+            assert!(Artifact::decode(&invalid).is_err());
+            assert!(Artifact::decode(&bytes[..offset + len - 1]).is_err());
+            offset += len;
+        }
+        let mut padded = key.clone();
+        padded.pk.a_query[0] = G1Affine::zero();
+        let mut bad = encode(&padded);
+        let start = key.pk.vk.compressed_size() + 2 * G1Affine::generator().compressed_size() + 8;
+        bad[start] = 1;
+        assert!(Artifact::decode(&bad).is_err());
         bytes.push(0);
         assert!(Artifact::decode(&bytes).is_err());
         let mut bad = encode(&key);
