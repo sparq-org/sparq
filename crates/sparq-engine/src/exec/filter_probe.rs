@@ -5,6 +5,7 @@ use super::*;
 
 struct Step {
     pattern: IdPattern,
+    lookups_left: usize,
     inputs: [Option<usize>; 3],
     outputs: [Option<usize>; 3],
     tests: Vec<CompiledExpr>,
@@ -15,6 +16,7 @@ struct Probe {
     result: Bindings,
     remaining: usize,
     ask: bool,
+    identity_probe: bool,
 }
 
 impl Probe {
@@ -35,6 +37,7 @@ impl Probe {
         if !(2..=8).contains(&patterns.len())
             || !is_conjunctive(arm)
             || !eqjoin::eligible(patterns, std::slice::from_ref(expr))
+            || !bgp_uses_binary(patterns)
             || patterns.iter().any(|p| {
                 has_intra_triple_repeated_var(p)
                     || matches!(p.subject, TermPattern::BlankNode(_))
@@ -119,6 +122,7 @@ impl Probe {
             });
             steps.push(Step {
                 pattern: p.id_pat,
+                lookups_left: p.est,
                 inputs,
                 outputs,
                 tests: ready,
@@ -164,6 +168,7 @@ impl Probe {
             result,
             remaining,
             ask,
+            identity_probe: alias.is_some(),
         }))
     }
 
@@ -171,9 +176,9 @@ impl Probe {
         let mut row = Row::new();
         row.resize(self.result.vars.len(), NO_ID);
         self.visit(graph, local, &mut row, 0)?;
-        // A truncated SELECT or a failed identity probe must retry the original
-        // plan. Value equality can hold between different RDF terms.
-        if self.remaining == 0 || (self.ask && self.result.rows.is_empty()) {
+        // An exhaustive inequality search can prove absence. A truncated
+        // search or a miss on equal IDs cannot rule out a value match.
+        if self.remaining == 0 || (self.identity_probe && self.result.rows.is_empty()) {
             return Ok(None);
         }
         Ok(Some(self.result))
@@ -186,7 +191,14 @@ impl Probe {
         row: &mut Row,
         depth: usize,
     ) -> Result<(), String> {
-        let step = &self.steps[depth];
+        // Skew can expand a small seed far beyond the join estimate. Count
+        // even empty lookups and stop once they outnumber the input rows.
+        let step = &mut self.steps[depth];
+        if step.lookups_left == 0 {
+            self.remaining = 0;
+            return Ok(());
+        }
+        step.lookups_left -= 1;
         let mut pattern = step.pattern;
         for (slot, col) in pattern.iter_mut().zip(step.inputs) {
             if let Some(c) = col {
@@ -258,11 +270,12 @@ pub(super) fn try_union(
     let Some(r) = Probe::plan(graph, local, right, ask)? else {
         return Ok(None);
     };
-    match (l.run(graph, local)?, ask) {
-        (Some(b), true) => Ok(Some(b)),
-        (None, true) => r.run(graph, local),
-        (Some(b), false) => Ok(r.run(graph, local)?.map(|other| union_bindings(b, other))),
-        (None, false) => Ok(None),
+    // Either arm can prove existence, but both must finish to prove absence.
+    match l.run(graph, local)? {
+        Some(b) if ask && !b.rows.is_empty() => Ok(Some(b)),
+        Some(b) => Ok(r.run(graph, local)?.map(|other| union_bindings(b, other))),
+        None if ask => Ok(r.run(graph, local)?.filter(|b| !b.rows.is_empty())),
+        None => Ok(None),
     }
 }
 

@@ -818,6 +818,15 @@ mod tests {
         bag
     }
 
+    fn general_bag(g: &Graph, q: &str) -> Vec<Vec<String>> {
+        let before = fired();
+        set_disabled(true);
+        let off = bag(g, q);
+        set_disabled(false);
+        assert_eq!(fired(), before, "disabled value-join ran: {q}");
+        off
+    }
+
     /// The load-bearing differential: the SAME query through the value-join path
     /// (asserting it actually FIRED) and through the verbatim path (kill switch),
     /// which must produce the SAME bag. Returns the bag.
@@ -826,10 +835,7 @@ mod tests {
         let on = bag(g, q);
         let after = fired();
         assert!(after > before, "value-join must fire for this shape: {}", q);
-        set_disabled(true);
-        let off = bag(g, q);
-        set_disabled(false);
-        assert_eq!(fired(), after, "disabled value-join ran: {q}");
+        let off = general_bag(g, q);
         assert_eq!(on, off, "value-join result differs from the verbatim path: {}", q);
         on
     }
@@ -1821,6 +1827,139 @@ mod tests {
         let q = format!("{PFX} SELECT ?a ?b WHERE {{
             ?s a ex:Team . ?s ex:member ?a, ?b . ?a ex:zip ?z FILTER(?a != ?b) }}");
         assert_eq!(assert_on_off_equal(&g, &q).len(), 199);
+    }
+
+    fn hub(extra: &str) -> Graph {
+        let mut ttl = PFX.to_owned();
+        for i in 0..250 {
+            ttl.push_str(&format!(" ex:hub ex:p ex:n{i} . ex:n{i} ex:p ex:hub ."));
+        }
+        Graph::load_str(&format!("{ttl} {extra}"), "turtle").unwrap()
+    }
+
+    #[test]
+    fn filtered_probe_leaves_cycles_to_triejoin() {
+        for (extra, triangles) in [("", 0), ("ex:n1 ex:p ex:n2 .", 3)] {
+            let g = hub(extra);
+            for form in ["ASK", "SELECT *"] {
+                let q = format!(
+                    "{PFX} {form} WHERE {{
+                    ?x ex:p ?y . ?y ex:p ?z . ?z ex:p ?x FILTER(?x != ?z) }}"
+                );
+                PROBE_SCANS.set(0);
+                let rows = bag(&g, &q);
+                assert_eq!(PROBE_SCANS.get(), 0, "{q}");
+                assert_eq!(rows, general_bag(&g, &q));
+                assert_eq!(
+                    rows.len(),
+                    if form == "ASK" {
+                        triangles.min(1)
+                    } else {
+                        triangles
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_probe_bounds_repeated_lookups_on_skew() {
+        let categories: String = (0..1050)
+            .map(|i| format!("ex:u{i} ex:category ex:c .\n"))
+            .collect();
+        let g = hub(&categories);
+        let body = "{ ?x ex:p ?y . ?y ex:p ?z . ?z ex:category ?c FILTER(?x != ?z) }";
+        for form in ["ASK", "SELECT *"] {
+            let q = format!("{PFX} {form} WHERE {body}");
+            PROBE_SCANS.set(0);
+            let before = fired();
+            assert!(bag(&g, &q).is_empty());
+            let scans = PROBE_SCANS.get();
+            // A second edge lookup per seed and at most one scan's worth of
+            // category probes, even when the hub expands into many pairs.
+            assert!((1..=1 + 500 + 1050).contains(&scans), "{q}: {scans} scans");
+            assert_eq!(fired(), before, "truncated probe must retry: {q}");
+        }
+        // The same limit must discard any partial bag before retrying.
+        let g = hub(&format!("{categories} ex:n0 ex:category ex:c ."));
+        let q = format!("{PFX} SELECT * WHERE {body}");
+        let rows = assert_declines(&g, &q);
+        assert_eq!(rows.len(), 249);
+        assert_eq!(rows, general_bag(&g, &q));
+    }
+
+    fn matching_values(count: usize) -> Graph {
+        let data: String = (0..count)
+            .map(|i| format!("ex:s{i} ex:before ex:v{i} ; ex:after ex:v{i} .\n"))
+            .collect();
+        Graph::load_str(&format!("{PFX} {data}"), "turtle").unwrap()
+    }
+
+    #[test]
+    fn filtered_probe_exhaustive_ask_miss_skips_general_scans() {
+        let g = matching_values(1024);
+        let q = format!("{PFX} ASK {{ ?s ex:before ?a ; ex:after ?b FILTER(?a != ?b) }}");
+        PROBE_SCANS.set(0);
+        let (answer, general) = with_scans(|| crate::ask(&g, &q).unwrap());
+        assert!(!answer);
+        assert!(PROBE_SCANS.get() > 0);
+        assert!(general.is_empty(), "repeated scans: {general:?}");
+        assert!(assert_on_off_equal(&g, &q).is_empty());
+    }
+
+    #[test]
+    fn filtered_probe_ask_miss_checks_both_arms_and_all_prefixes() {
+        for hit in ["ex:a", "ex:b", "ex:c"] {
+            let g = Graph::load_str(
+                &format!(
+                    "{PFX} ex:a ex:tag ex:start ; ex:link ex:a ; ex:p 1 ; ex:q 1.0 .
+                    ex:b ex:tag ex:start ; ex:link ex:b ; ex:p 2 ; ex:q 2 .
+                    {hit} ex:q 3 ."
+                ),
+                "turtle",
+            )
+            .unwrap();
+            let miss = "?s ex:link ?x . ?x ex:p ?a ; ex:p ?b FILTER(?a != ?b)";
+            let test = "?s ex:link ?x . ?x ex:p ?a ; ex:q ?b FILTER(?a != ?b)";
+            for (left, right) in [(miss, test), (test, miss)] {
+                let q = format!(
+                    "{PFX} ASK {{ ?s ex:tag ex:start .
+                    {{ {left} }} UNION {{ {right} }} }}"
+                );
+                assert_eq!(assert_on_off_equal(&g, &q).is_empty(), hit == "ex:c", "{q}");
+            }
+        }
+        // Neither arm order can turn an inconclusive identity probe into a
+        // negative answer. Only value comparison finds the numeric alias.
+        let g = Graph::load_str(
+            &format!("{PFX} ex:s ex:tag ex:start ; ex:link ex:x . ex:x ex:p 1 ; ex:q 1.0 ."),
+            "turtle",
+        )
+        .unwrap();
+        for (a, b) in [("=", "!="), ("!=", "=")] {
+            let q = format!(
+                "{PFX} ASK {{ ?s ex:tag ex:start .
+                {{ ?s ex:link ?x . ?x ex:p ?a ; ex:q ?b FILTER(?a {a} ?b) }} UNION
+                {{ ?s ex:link ?x . ?x ex:p ?a ; ex:q ?b FILTER(?a {b} ?b) }} }}"
+            );
+            PROBE_SCANS.set(0);
+            assert!(crate::ask(&g, &q).unwrap());
+            assert!(PROBE_SCANS.get() > 0);
+        }
+    }
+
+    #[test]
+    fn filtered_probe_finds_large_seed_equality_witness() {
+        let g = matching_values(4096);
+        for subject in ["?s", "?t"] {
+            let q =
+                format!("{PFX} ASK {{ ?s ex:before ?a . {subject} ex:after ?b FILTER(?a = ?b) }}");
+            PROBE_SCANS.set(0);
+            let (answer, general) = with_scans(|| crate::ask(&g, &q).unwrap());
+            assert!(answer);
+            assert_eq!(PROBE_SCANS.get(), 2, "{q}");
+            assert!(general.is_empty(), "{q}: {general:?}");
+        }
     }
 
     #[test]

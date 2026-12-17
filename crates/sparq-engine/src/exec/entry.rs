@@ -633,9 +633,9 @@ pub fn eval_ask(graph: &Graph, pattern: &GraphPattern) -> Result<bool, String> {
     }
     let mut local = LocalVocab::for_dataset(graph);
     #[cfg(feature = "value-join")]
-    if filter_probe::try_root(graph, &mut local, &simplified, true)?.is_some() {
-        budget::check(1)?;
-        return Ok(true);
+    if let Some(b) = filter_probe::try_root(graph, &mut local, &simplified, true)? {
+        budget::check(b.rows.len())?;
+        return Ok(!b.rows.is_empty());
     }
     let sliced = GraphPattern::Slice { inner: Box::new(simplified), start: 0, length: Some(1) };
     let b = eval_query_root(graph, &mut local, &sliced)?;

@@ -639,6 +639,10 @@ pub(super) fn try_sip_join(
         let joined = match join {
             #[cfg(feature = "value-join")]
             SipJoin::FilteredRoot { ask: true } => {
+                // An empty UNION rules out only this group of prefix bindings.
+                if b_prime.rows.is_empty() && index + 1 < order.len() {
+                    continue;
+                }
                 sip::record(total_child_rows, index + 1);
                 return Ok(Some(join_bindings(a_c, b_prime)));
             }
