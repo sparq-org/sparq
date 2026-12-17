@@ -49,6 +49,9 @@ pub struct ResourceReport {
     pub steps: Vec<Intermediate>,
     pub expressions: Vec<Width>,
     pub public_projection: bool,
+    /// Why a previously ordinary closed SELECT needed a folded template.
+    /// A successful fold still leaves `first_failure` empty.
+    pub ordinary_failure: Option<String>,
     pub result_rows: usize,
     pub blank_labels: usize,
     pub work: usize,

@@ -20,6 +20,8 @@ mod product;
 mod projection;
 mod promotion;
 mod public;
+#[cfg(test)]
+pub(crate) use public::PREPARATIONS;
 mod resources;
 mod text;
 pub use graph::Construct;
@@ -227,6 +229,7 @@ fn group_rows(keys: &[Var], live: usize) -> usize {
 impl<'a> Compiler<'a> {
     fn new(report: &'a mut ResourceReport, profile: u64, slots: u8) -> Self {
         Self {
+            work: report.work,
             profile,
             report,
             slots: slots as usize,
@@ -234,7 +237,6 @@ impl<'a> Compiler<'a> {
             hidden: Scope::new(),
             mentions: vec![],
             params: vec![],
-            work: 0,
             nodes: 0,
             named_graphs: false,
             requires_selection: false,
@@ -1453,19 +1455,21 @@ impl Program {
             .parse_query(source)
             .map_err(|_| NO)?;
         let wide = profile != sparq_merkle_suite::columns::SCHEMA;
+        let closed = if wide {
+            public::inspect(&query, report)?
+        } else {
+            None
+        };
         let public_order = match &mut query {
             Query::Select { pattern, .. } => public::take_order(pattern, wide),
             _ => None,
         };
-        let budget = if wide { public::inspect(&query) } else { None };
-        // Preserve existing templates for eligible final orders and
-        // one-byte substitutions. Discard an unsuccessful trial's bounds.
-        if budget
-            .as_ref()
-            .is_some_and(|b| b.legacy || public_order.is_some())
-        {
+        // Prefer the registered v11 layout where the original grammar
+        // used it, including patterns in dead branches. Only a lowering
+        // failure can trigger a fold. A semantic mismatch always refuses.
+        if let Some(native) = closed.as_ref().filter(|n| n.ordinary) {
             let mut ordinary = report.clone();
-            if let Ok(program) = Self::lower(
+            match Self::lower(
                 source,
                 query.clone(),
                 max,
@@ -1473,18 +1477,28 @@ impl Program {
                 public_order,
                 None,
             ) {
-                *report = ordinary;
-                return Ok(program);
+                Ok(lowered) => {
+                    *report = ordinary;
+                    return native.confirm(lowered);
+                }
+                Err(e) => {
+                    report.ordinary_failure =
+                        Some(ordinary.first_failure.unwrap_or_else(|| format!("{e:?}")))
+                }
             }
         }
-        Self::lower(
+        let lowered = Self::lower(
             source,
             query,
             max,
             Compiler::new(report, profile, slots),
-            public_order,
-            budget,
-        )
+            closed.as_ref().map_or(public_order, |n| n.order),
+            closed.as_ref().map(|n| &n.result),
+        )?;
+        match closed {
+            Some(native) => native.confirm(lowered),
+            None => Ok(lowered.0),
+        }
     }
 
     fn lower(
@@ -1493,8 +1507,8 @@ impl Program {
         max: u32,
         mut compiler: Compiler<'_>,
         public_order: Option<bool>,
-        budget: Option<public::Budget>,
-    ) -> Result<Self> {
+        native: Option<&sparq_engine::QueryResult>,
+    ) -> Result<(Self, Option<Release>)> {
         let profile = compiler.profile;
         let wide = profile != sparq_merkle_suite::columns::SCHEMA;
         let (mut pattern, names, template) = match query.clone() {
@@ -1530,8 +1544,8 @@ impl Program {
             _ => return Err(NO),
         };
         let base = query.base_iri().map(|iri| iri.as_str().to_owned());
-        let folded = budget
-            .map(|b| public::fold(query, b, &mut compiler))
+        let folded = native
+            .map(|result| public::fold(result, &mut compiler))
             .transpose()?;
         let is_folded = folded.is_some();
         compiler.report.public_projection = is_folded;
@@ -1777,7 +1791,7 @@ impl Program {
                 .report
                 .check("result rows", compiler.report.result_rows, max as usize)?;
         }
-        Ok(program)
+        Ok((program, public_answer))
     }
 }
 

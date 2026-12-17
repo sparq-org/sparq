@@ -6,7 +6,12 @@ use super::*;
 
 mod budget;
 mod pattern;
-pub(super) use budget::Budget;
+use budget::Budget;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 fn pure(e: &E) -> bool {
     use E::*;
@@ -96,27 +101,79 @@ fn closed(g: &G, depth: usize) -> bool {
     }
 }
 
-pub(super) fn inspect(query: &Query) -> Option<Budget> {
+pub(super) struct Closed {
+    pub ordinary: bool,
+    pub order: Option<bool>,
+    pub result: sparq_engine::QueryResult,
+    selection: bool,
+}
+
+impl Closed {
+    // The setup layout is not a choice of semantics. Require the ordinary
+    // or folded relation to duplicate the native result without repairing it.
+    pub fn confirm(&self, (mut plan, answer): (Program, Option<Release>)) -> Result<Program> {
+        let actual = answer.and_then(|a| a.select).ok_or(NO)?;
+        let names = self.result.vars.iter().map(|v| v.as_str());
+        if !names.eq(actual.variables.iter().map(String::as_str))
+            || self.result.rows.len() != actual.rows.len()
+        {
+            return Err(NO);
+        }
+        if self.order.is_some() {
+            if self.result.rows != actual.rows {
+                return Err(NO);
+            }
+        } else {
+            let mut counts = std::collections::HashMap::new();
+            for row in &self.result.rows {
+                *counts.entry(row).or_insert(0usize) += 1;
+            }
+            for row in &actual.rows {
+                let n = counts.get_mut(row).ok_or(NO)?;
+                *n = n.checked_sub(1).ok_or(NO)?;
+            }
+        }
+        plan.requires_selection = self.selection;
+        Ok(plan)
+    }
+}
+
+pub(super) fn inspect(query: &Query, report: &mut ResourceReport) -> Result<Option<Closed>> {
     let Query::Select {
         pattern,
         dataset: None,
         base_iri,
     } = query
     else {
-        return None;
+        return Ok(None);
     };
-    closed(pattern, 0)
-        .then(|| Budget::measure(pattern, base_iri.as_ref().map_or(0, |b| b.as_str().len())))
-}
-
-pub(super) fn fold(query: Query, budget: Budget, compiler: &mut Compiler) -> Result<Node> {
-    budget.check(compiler)?;
-    // Use the exact inspected AST. Re-parsing a different serialization
-    // here would require a second proof of the no-reads invariant.
-    let prepared =
-        sparq_engine::PreparedQuery::from_query_with_versions(query, vec![]).map_err(|_| NO)?;
+    // Recognize only a terminal order on the sole projected column. Remove
+    // it from a copy for the no-read walk, never from the engine query.
+    let mut core = pattern.clone();
+    let order = match &mut core {
+        G::Distinct { inner } => take_order(inner, true),
+        other => take_order(other, true),
+    };
+    if !closed(&core, 0) {
+        return Ok(None);
+    }
+    let budget = Budget::measure(&core, base_iri.as_ref().map_or(0, |b| b.as_str().len()));
+    budget.check(report)?;
+    #[cfg(test)]
+    PREPARATIONS.with(|n| n.set(n.get() + 1));
+    let prepared = sparq_engine::PreparedQuery::from_query_with_versions(query.clone(), vec![])
+        .map_err(|_| NO)?;
     let result =
         sparq_engine::query_prepared(&sparq_core::Graph::new(), &prepared).map_err(|_| NO)?;
+    Ok(Some(Closed {
+        ordinary: budget.ordinary || order.is_some(),
+        selection: budget.selection,
+        order,
+        result,
+    }))
+}
+
+pub(super) fn fold(result: &sparq_engine::QueryResult, compiler: &mut Compiler) -> Result<Node> {
     let vars = result
         .vars
         .iter()
@@ -128,13 +185,14 @@ pub(super) fn fold(query: Query, budget: Budget, compiler: &mut Compiler) -> Res
     let compact = result.rows.iter().flatten().flatten().count() > MAX_PARAMS;
     let mut terms = std::collections::HashMap::<Term, Atom>::new();
     let mut rows = Vec::new();
-    for row in result.rows {
+    for row in &result.rows {
         let mut cells = Vec::new();
         for (&v, t) in vars.iter().zip(row) {
             if let Some(t) = t {
                 if !matches!(&t, Term::NamedNode(_) | Term::Literal(_)) {
                     return Err(NO);
                 }
+                let t = t.clone();
                 let atom = if compact {
                     use std::collections::hash_map::Entry;
                     match terms.entry(t) {
@@ -279,4 +337,54 @@ pub(super) fn sort(mut result: Select, order: Option<bool>) -> Result<Select> {
         );
     }
     Ok(result)
+}
+
+#[test]
+fn native_agreement_checks_the_sequence_or_joint_bag() {
+    for (q, ordered) in [
+        (
+            "SELECT ?x ?y { VALUES (?x ?y) { (1 'a') (1 'a') (2 'b') } }",
+            false,
+        ),
+        ("SELECT ?x { VALUES ?x { 1 2 1 } } ORDER BY ?x", true),
+    ] {
+        let query = SparqlParser::new().parse_query(q).unwrap();
+        let native = inspect(&query, &mut ResourceReport::default())
+            .unwrap()
+            .unwrap();
+        let p = Program::compile(
+            q,
+            1,
+            4,
+            sparq_merkle_suite::columns::WIDE_SCHEMA,
+            &mut ResourceReport::default(),
+        )
+        .unwrap();
+        let release = p.evaluate(&[]).unwrap().1;
+        let confirm = |a| native.confirm((p.clone(), Some(a))).is_ok();
+        assert!(confirm(release.clone()));
+        let mut swapped = release.clone();
+        swapped.select.as_mut().unwrap().rows.reverse();
+        assert_eq!(confirm(swapped), !ordered);
+        let mut lost = release.clone();
+        lost.select.as_mut().unwrap().rows.pop();
+        assert!(!confirm(lost));
+        let mut header = release.clone();
+        header.select.as_mut().unwrap().variables[0] = "z".into();
+        assert!(!confirm(header));
+        let mut changed = release.clone();
+        let rows = &mut changed.select.as_mut().unwrap().rows;
+        let last = rows.iter().position(|r| r[0] != rows[0][0]).unwrap();
+        // Same total and support vocabulary, different multiplicities.
+        rows[0] = rows[last].clone();
+        assert!(!confirm(changed));
+        if !ordered {
+            // Keep both column multisets intact while changing the pairs.
+            let mut paired = release;
+            let rows = &mut paired.select.as_mut().unwrap().rows;
+            let (left, right) = rows.split_at_mut(last);
+            std::mem::swap(&mut left[0][0], &mut right[0][0]);
+            assert!(!confirm(paired));
+        }
+    }
 }

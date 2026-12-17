@@ -11,18 +11,38 @@ const NUMBER: usize = 384;
 struct Size {
     lexical: usize,
     annotation: usize,
+    non_ascii: bool,
+    // A decimal can have a small mantissa and arbitrarily many fractional
+    // digits. Keep the scale independent of the floating-point width.
+    scale: usize,
 }
 
 fn bytes(lexical: usize) -> Size {
     Size {
         lexical,
-        annotation: 0,
+        non_ascii: lexical != 0,
+        ..Size::default()
+    }
+}
+
+fn number(scale: usize) -> Size {
+    // A signed i128 mantissa fits NUMBER including punctuation. When the
+    // fraction is longer than the mantissa, allow "-0." and all its zeros.
+    Size {
+        scale,
+        ..bytes(NUMBER.max(scale.saturating_add(3)))
     }
 }
 
 fn literal(value: &oxrdf::Literal) -> Size {
     Size {
         lexical: value.value().len(),
+        non_ascii: !value.value().is_ascii(),
+        scale: if value.datatype() == oxrdf::vocab::xsd::DECIMAL {
+            value.value().split_once('.').map_or(0, |(_, f)| f.len())
+        } else {
+            0
+        },
         annotation: value
             .language()
             .map_or_else(|| value.datatype().as_str().len(), str::len),
@@ -34,14 +54,17 @@ impl Size {
         Self {
             lexical: self.lexical.max(other.lexical),
             annotation: self.annotation.max(other.annotation),
+            non_ascii: self.non_ascii || other.non_ascii,
+            scale: self.scale.max(other.scale),
         }
     }
 }
 
 #[derive(Default)]
 pub(in crate::plan) struct Budget {
-    pub(in crate::plan) legacy: bool,
-    selection: bool,
+    pub(super) ordinary: bool,
+    pub(super) selection: bool,
+    ambiguous_extremum: bool,
     base: usize,
     peak: usize,
     work: usize,
@@ -58,12 +81,14 @@ impl Budget {
         b
     }
 
-    pub(super) fn check(self, compiler: &mut Compiler) -> Result<()> {
-        compiler.requires_selection |= self.selection;
-        compiler
-            .report
-            .check("public intermediate bytes", self.peak, MAX_QUERY_BYTES)?;
-        compiler.charge(self.work)
+    pub(super) fn check(&self, report: &mut ResourceReport) -> Result<()> {
+        report.check("public intermediate bytes", self.peak, MAX_QUERY_BYTES)?;
+        report.work = self.work;
+        report.check("work", self.work, 100_000)?;
+        if self.ambiguous_extremum {
+            return Err(NO);
+        }
+        Ok(())
     }
 
     fn charge(&mut self, size: Size, rows: usize) -> Size {
@@ -117,7 +142,7 @@ impl Budget {
             }
             G::Filter { inner, expr } => {
                 let rows = self.node(inner);
-                self.expr(expr, rows);
+                self.test(expr, rows);
                 rows
             }
             G::Distinct { inner } => self.node(inner),
@@ -137,8 +162,12 @@ impl Budget {
                             let input = self.expr(expr, rows);
                             match name {
                                 F::Count => bytes(3),
-                                F::Min | F::Max => input,
-                                F::Sum | F::Avg => bytes(NUMBER),
+                                F::Min | F::Max => {
+                                    self.ambiguous_extremum |= !unambiguous(inner, expr);
+                                    input
+                                }
+                                F::Sum => number(input.scale),
+                                F::Avg => number(input.scale.max(18)),
                                 _ => bytes(usize::MAX),
                             }
                         }
@@ -153,6 +182,22 @@ impl Budget {
                 self.peak = usize::MAX;
                 1
             }
+        }
+    }
+
+    // FILTER uses tests. In a value position AND/OR themselves require
+    // selection. Inspect even skipped branches for cost and compatibility.
+    fn test(&mut self, e: &E, rows: usize) {
+        if let E::And(a, b) | E::Or(a, b) = e {
+            self.test(a, rows);
+            let before = self.selection;
+            self.test(b, rows);
+            if boolean_literal(a) == Some(matches!(e, E::Or(..))) {
+                self.selection = before;
+            }
+            self.charge(bytes(5), rows);
+        } else {
+            self.expr(e, rows);
         }
     }
 
@@ -188,11 +233,18 @@ impl Budget {
                 bytes(5)
             }
             Add(a, b) | Subtract(a, b) | Multiply(a, b) | Divide(a, b) => {
-                self.expr(a, rows);
-                self.expr(b, rows);
-                bytes(NUMBER)
+                let left = self.expr(a, rows).scale;
+                let right = self.expr(b, rows).scale;
+                number(match e {
+                    Multiply(..) => left.saturating_add(right),
+                    Divide(..) => 18, // Dec::checked_div
+                    _ => left.max(right),
+                })
             }
-            UnaryPlus(a) | UnaryMinus(a) => self.expr(a, rows).widest(bytes(NUMBER)),
+            UnaryPlus(a) | UnaryMinus(a) => {
+                let input = self.expr(a, rows);
+                input.widest(number(input.scale))
+            }
             If(a, b, c) => {
                 self.expr(a, rows);
                 self.expr(b, rows).widest(self.expr(c, rows))
@@ -211,21 +263,21 @@ impl Budget {
         use Function::*;
         let sizes = args.iter().map(|x| self.expr(x, rows)).collect::<Vec<_>>();
         let first = sizes.first().copied().unwrap_or_default();
+        if matches!(f, Regex | Replace) {
+            self.ordinary |= !text::original_fold(f, args);
+        }
         let expand = |factor| Size {
             lexical: first.lexical.saturating_mul(factor),
             ..first
         };
         match f {
             Replace => {
-                // Before general patterns were supported only alphanumeric
-                // substitutions could fold. Keep ordinary templates for the
-                // remaining literal byte substitutions wherever they fit.
-                self.legacy |= args.len() == 3
-                    && matches!(text::plain(&args[1]), Some(" " | "-" | "_"))
-                    && sizes[2].lexical == 1;
                 // Each match consumes at least one byte. The grammar
                 // excludes backreferences and all replacement escapes.
-                expand(sizes[2].lexical.max(1))
+                Size {
+                    non_ascii: first.non_ascii || sizes[2].non_ascii,
+                    ..expand(sizes[2].lexical.max(1))
+                }
             }
             Regex | LangMatches | Contains | StrStarts | StrEnds | IsIri | IsBlank | IsLiteral
             | IsNumeric => bytes(5),
@@ -234,23 +286,63 @@ impl Budget {
             Lang | Datatype => bytes(first.annotation.max(64)),
             StrLang | StrDt => Size {
                 lexical: first.lexical,
+                non_ascii: first.non_ascii,
                 annotation: sizes[1].lexical,
+                scale: if *f == StrDt { first.lexical } else { 0 },
             },
             Concat => sizes.into_iter().fold(Size::default(), |a, b| Size {
                 lexical: a.lexical.saturating_add(b.lexical),
+                non_ascii: a.non_ascii || b.non_ascii,
                 annotation: a.annotation.max(b.annotation),
+                scale: 0,
             }),
-            // At most three Unicode scalars per input scalar, each up to
-            // four bytes. Percent encoding uses three bytes per input byte.
-            UCase | LCase => expand(12),
+            // ASCII maps to one byte. Each other input scalar takes at least
+            // two bytes and maps to at most three four-byte scalars.
+            UCase | LCase => expand(if first.non_ascii { 6 } else { 1 }),
             EncodeForUri => expand(3),
             Iri => bytes(first.lexical.saturating_add(self.base).saturating_add(1)),
             Sha256 => bytes(64),
             Sha384 => bytes(96),
             Sha512 => bytes(128),
-            Abs | Ceil | Floor | Round | Year | Month | Day | Hours | Minutes | Seconds
-            | Timezone | Tz | Custom(_) => first.widest(bytes(NUMBER)),
+            Abs => first.widest(number(first.scale)),
+            Seconds => number(first.lexical),
+            // String casts can preserve every fractional digit. A float
+            // converted to decimal can expand even a short exponent.
+            Custom(dt) if dt.as_str() == oxrdf::vocab::xsd::DECIMAL.as_str() => {
+                number(first.lexical.max(NUMBER))
+            }
+            Ceil | Floor | Round | Year | Month | Day | Hours | Minutes | Timezone | Tz
+            | Custom(_) => first.widest(bytes(NUMBER)),
             _ => bytes(usize::MAX),
         }
     }
+}
+
+// The native engine may choose the first term in a value tie, while the
+// exact aggregate orders peers by identity. Require a domain in which
+// equal values have identical terms, before HAVING or any other consumer.
+fn unambiguous(inner: &G, expr: &E) -> bool {
+    let (
+        G::Values {
+            variables,
+            bindings,
+        },
+        E::Variable(v),
+    ) = (inner, expr)
+    else {
+        return false;
+    };
+    let Some(i) = variables.iter().position(|name| name == v) else {
+        return false;
+    };
+    bindings.iter().all(|row| match row.get(i) {
+        Some(None) => true,
+        Some(Some(GroundTerm::Literal(l))) => {
+            l.datatype() == oxrdf::vocab::xsd::INTEGER
+                && l.value()
+                    .parse::<i64>()
+                    .is_ok_and(|n| n.to_string() == l.value())
+        }
+        _ => false,
+    })
 }

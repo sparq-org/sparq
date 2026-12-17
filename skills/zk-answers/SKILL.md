@@ -437,9 +437,9 @@ projected term identities. For reproducible membership use unique ORDER BY keys.
 See [ordering, aggregates and wide string projections](references/exact-order.md)
 for the compact index configuration, aggregate rules and output limits.
 
-For closed SELECTs over public VALUES or the unit pattern on wide schemas,
-check `public_projection` for native folding. [Closed public patterns and limits](references/exact-order.md#closed-public-patterns)
-cover REGEX, REPLACE, Unicode, casts, relative IRIs and pre-evaluation bounds.
+For [closed SELECTs on wide schemas](references/exact-order.md#closed-public-patterns), check `public_projection` for folding and
+`Request::explain().ordinary_failure` for a failed attempt to retain the ordinary setup layout.
+With `min_credentials = 0` a folded SELECT gives no evidence of credential possession.
 The wildcard `.` follows [F&O 1.0](https://www.w3.org/TR/2010/REC-xpath-functions-20101214/#flags).
 It matches carriage return (CR) and excludes line feed (LF).
 The following limits apply to private data.

@@ -126,27 +126,44 @@ replacement without a dollar sign or backslash. These restrictions keep
 the accepted patterns within the shared [XPath matching and replacement rules](https://www.w3.org/TR/2010/REC-xpath-functions-20101214/#string.match).
 
 For a single projected variable, use an unsliced `ORDER BY ?v`,
-`ASC(?v)` or `DESC(?v)`. Both endpoints sort the complete released
-bag, including duplicate rows and unbound cells. The original operators
-still determine the minimum credential count, even when the plan folds.
+`ASC(?v)` or `DESC(?v)`. DISTINCT can accompany this final order.
+Both endpoints execute the inspected query with `sparq_engine` before
+choosing a layout. They require the same typed rows, including duplicates
+and unbound cells, in the same sequence for ordered answers. A mismatch
+refuses admission. Use a positive minimum for Boolean values projected
+with AND, OR, IF or NOT. AND and OR combining FILTER tests alone do not
+impose this minimum. An evaluated NOT test does.
+
+For closed MIN and MAX on wide schemas use a variable directly over
+VALUES with canonical `xsd:integer` terms in the signed 64-bit range
+or UNDEF. For example, `MIN(?x)` over `VALUES ?x { 1 2 1 }` qualifies.
+Other inputs are refused before evaluation because an equal-value tie
+could change a later expression such as HAVING. This restriction keeps
+the same RDF term regardless of which equal occurrence wins.
 Closed projections also support Unicode case mapping, numeric casts,
 floating-point expressions and relative IRIs with BASE.
 
 Check `Request::explain()` before generating setup.
 
-- `public_projection` indicates that both endpoints folded the inspected
-  SELECT with `sparq_engine`. Existing ordinary v11 templates keep their
-  layout for final orders and single-byte substitutions of space, hyphen
-  or underscore. If a development build instead folded a substitution
-  to VALUES alone, regenerate its setup, pin and stored requests.
-- Before folding, each intermediate lexical value and annotation must
+- `public_projection` indicates that the setup uses a folded VALUES leaf.
+  Both layouts use the same native result check. The original v11 pattern
+  and order rules apply to the whole query, including skipped branches.
+  A formerly ordinary query tries that layout first. If lowering fails,
+  `ordinary_failure` reports the reason even when folding succeeds and
+  `first_failure` is empty. If a development build used a different
+  layout, regenerate its setup, pin and stored requests.
+- Before native execution, each intermediate lexical value and annotation must
   fit 16,384 bytes. The shared 100,000-unit work limit includes estimated
   expression bytes across all possible input rows, including duplicates,
-  BIND aliases and lazy branches. For REPLACE, multiply the input width
+  BIND aliases and lazy branches. Decimal products add the fractional
+  scales even for small mantissas. For case conversion allow one byte
+  per known ASCII byte or up to six per byte otherwise. For REPLACE, multiply the input width
   by the replacement width in bytes, using a factor of at least one.
   A short STRLEN result can still exceed these conservative bounds.
 - A folded SELECT uses one parameter per bound cell up to 256. Above
   that count, identical RDF terms share a slot in order of first use.
+  A different repetition pattern changes the setup shape even when
+  the numbers of rows and columns stay the same.
   Different lexical forms, datatypes or languages remain distinct.
   More than 256 distinct terms fail admission. All row counts remain exact.
 

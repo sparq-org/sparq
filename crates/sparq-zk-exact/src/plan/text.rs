@@ -80,6 +80,23 @@ fn regex(pattern: &str, flags: &str) -> Option<Transform> {
     })
 }
 
+// The original v11 structural choice, applied only after validating a
+// pattern. This decides whether to try an old matrix, never its semantics.
+pub(super) fn original_fold(f: &Function, args: &[E]) -> bool {
+    let pattern = plain(&args[1]).expect("validated pattern");
+    let pos = if *f == Function::Regex { 2 } else { 3 };
+    let flags = args.get(pos).and_then(plain).unwrap_or("");
+    if *f == Function::Regex && regex(pattern, flags).is_some() {
+        return true;
+    }
+    let body = pattern.strip_suffix('+').unwrap_or(pattern);
+    let body = body
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(body);
+    !body.is_empty() && body.bytes().all(|c| c.is_ascii_alphanumeric())
+}
+
 fn name_call(pattern: &mut G) -> Option<(&mut E, Variable)> {
     let G::Project { inner, variables } = pattern else {
         return None;
