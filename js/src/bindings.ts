@@ -19,13 +19,15 @@ class QueryRow {
   readonly size: number;
 
   constructor(row: Record<string, SparqlJsonTerm>) {
-    const names = Object.keys(row);
+    let size = 0;
     const data: Record<string, SparqlJsonTerm | Entry> = row;
-    for (const name of names) {
+    for (const name in row) {
+      if (!Object.hasOwn(row, name)) continue;
       data[name] = [new Variable(name), termFromSparqlJson(row[name]!)];
+      size++;
     }
     this.entries = data as Record<string, Entry>;
-    this.size = names.length;
+    this.size = size;
   }
 
   // Keep the same JSON representation as the Map used for iterable input.

@@ -46,6 +46,44 @@ export function termFromSparqlJson(term: SparqlJsonTerm): RDF.Term {
 }
 
 /**
+ * Read a prefix of complete rows in the serializer's compact layout. A sticky
+ * match must start at the current field and consume the entire term. Escapes,
+ * language tags and other layouts go through JSON.parse from the start of that row.
+ */
+function parseRowBatch(buf: string, start: number, end: number): Record<string, SparqlJsonTerm>[] | undefined {
+  // Captures can retain their input buffer. Use JSON.parse for oversized batches.
+  const maxBatch = 128 * 1024;
+  // Accept only unescaped JSON strings, excluding raw control characters.
+  const field = /"([^"\\\x00-\x1f]*)":\{"type":"(uri|bnode|literal)","value":"([^"\\\x00-\x1f]*)"(?:,"datatype":"([^"\\\x00-\x1f]*)")?\}/y;
+  const rows: Record<string, SparqlJsonTerm>[] = [];
+  batch: while (buf.length <= maxBatch && buf[start] === '{') {
+    const row: Record<string, SparqlJsonTerm> = {};
+    let i = start + 1;
+    for (;;) {
+      field.lastIndex = i;
+      const match = field.exec(buf);
+      // Leave duplicates and inherited names (including __proto__) to JSON.parse.
+      if (!match || match[1]! in row) break batch;
+      const term: SparqlJsonTerm = { type: match[2] as SparqlJsonTerm['type'], value: match[3]! };
+      if (match[4] !== undefined) term.datatype = match[4];
+      row[match[1]!] = term;
+      i = field.lastIndex;
+      if (buf[i] !== ',') break;
+      i++;
+    }
+    if (buf[i++] !== '}') break;
+    if (i !== end && buf[i] !== ',') break;
+    rows.push(row);
+    if (i === end) return rows;
+    start = i + 1;
+  }
+
+  const rest = JSON.parse(`[${buf.slice(start, end)}]`) as Record<string, SparqlJsonTerm>[];
+  if (!rest.every((row) => row !== null && typeof row === 'object' && !Array.isArray(row))) return undefined;
+  return rows.length ? rows.concat(rest) : rest;
+}
+
+/**
  * Incremental parser for a *chunked* SPARQL 1.1 JSON results document (the
  * engine's chunk sequence concatenates to one valid document): feed chunks
  * with `push()`, get back the solution rows completed by each chunk. Holds at
@@ -89,8 +127,8 @@ export class SparqlJsonRowsParser {
     const end = final ? buf.length - 3 : buf.length;
     if (buf[start] === '{' && buf[end - 1] === '}') {
       try {
-        const rows = JSON.parse(`[${buf.slice(start, end)}]`) as Record<string, SparqlJsonTerm>[];
-        if (rows.every((row) => row !== null && typeof row === 'object' && !Array.isArray(row))) {
+        const rows = parseRowBatch(buf, start, end);
+        if (rows) {
           this.#buf = '';
           this.#done = final;
           return rows;

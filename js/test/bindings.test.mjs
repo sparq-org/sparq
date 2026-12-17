@@ -1,6 +1,19 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Bindings, DataFactory as DF, SparqStore, termFromSparqlJson } from '../dist/index.js';
+import { bindingsFromRow } from '../dist/bindings.js';
+
+test('cursor conversion visits own fields without allocating a key array', (t) => {
+  const row = Object.create({ inherited: { type: 'literal', value: 'unused' } });
+  row.hasOwnProperty = { type: 'uri', value: 'urn:own' };
+  const keys = t.mock.method(Object, 'keys');
+  const bindings = bindingsFromRow(row);
+  keys.mock.restore();
+  assert.equal(keys.mock.callCount(), 0);
+  assert.equal(bindings.size, 1);
+  assert.equal(bindings.get('hasOwnProperty').value, 'urn:own');
+  assert.equal(bindings.has('inherited'), false);
+});
 
 test('SELECT reuses each decoded row index and agrees with iterable Bindings', async (t) => {
   const store = await SparqStore.fromString('', 'turtle');

@@ -342,3 +342,59 @@ test('SparqlJsonRowsParser decodes complete batches and falls back on split rows
     );
   }
 });
+
+test('SparqlJsonRowsParser decodes simple terms directly and declines other JSON shapes', (t) => {
+  const head = '{"head":{"vars":["s","o"]},"results":{"bindings":[';
+  const iri = { type: 'uri', value: 'urn:名前' };
+  const plain = { type: 'literal', value: '},]}} 😃' };
+  const rows = [
+    { s: iri, o: plain },
+    { s: { type: 'bnode', value: 'b0' } },
+    { o: { type: 'literal', value: '' }, s: { type: 'literal', value: '7', datatype: 'urn:number' } },
+    { s: iri, o: plain },
+  ];
+  const simple = JSON.stringify(rows).slice(1, -1);
+  const parse = t.mock.method(JSON, 'parse');
+  const parser = new SparqlJsonRowsParser();
+  const first = parser.push(head + simple);
+  assert.deepEqual(first, rows);
+  assert.notEqual(first[0].s, first[3].s);
+  assert.equal(parse.mock.callCount(), 0);
+  // Decline a complex row after a valid prefix, then resume at the next chunk.
+  const general = [
+    {},
+    { s: { type: 'literal', value: 'escape " \\ \n' }, o: iri },
+    { o: { type: 'literal', value: 'bonjour', 'xml:lang': 'fr', 'its:dir': 'ltr' } },
+    { ['__proto__']: iri, constructor: plain },
+    { s: { type: 'triple', value: { subject: iri, predicate: iri, object: plain } } },
+  ];
+  for (const row of general) {
+    const before = parse.mock.callCount();
+    assert.deepEqual(parser.push(`,${simple},${JSON.stringify(row)}`), [...rows, row]);
+    assert.equal(parse.mock.callCount(), before + 1);
+    assert.equal(parse.mock.calls[before].arguments[0], JSON.stringify([row]), 'skip the decoded prefix');
+  }
+  const duplicate = `{"s":${JSON.stringify(iri)},"s":${JSON.stringify(plain)}}`;
+  assert.deepEqual(parser.push(`,${duplicate}`), [{ s: plain }]);
+  const large = { s: { type: 'literal', value: 'x'.repeat(256 * 1024) } };
+  const prior = parse.mock.callCount();
+  assert.deepEqual(parser.push(`,${JSON.stringify(large)}`), [large]);
+  assert.equal(parse.mock.callCount(), prior + 1, 'avoid retaining oversized chunks in short captures');
+
+  const before = parse.mock.callCount();
+  assert.deepEqual(parser.push(`,${simple}]}}`), rows);
+  assert.equal(parse.mock.callCount(), before);
+  parse.mock.restore();
+
+  // A raw control character in an otherwise simple field is invalid JSON.
+  const invalid = '{"s":{"type":"literal","value":"a\nb"}}';
+  assert.throws(() => new SparqlJsonRowsParser().push(`${head}${simple},${invalid}]}}`), SyntaxError);
+
+  // Compare both sides of every split to the row sequence from a whole JSON document.
+  const doc = head + simple + ']}}';
+  const expected = JSON.parse(doc).results.bindings;
+  for (let i = 0; i <= doc.length; i++) {
+    const split = new SparqlJsonRowsParser();
+    assert.deepEqual([...split.push(doc.slice(0, i)), ...split.push(doc.slice(i))], expected, `split at ${i}`);
+  }
+});
