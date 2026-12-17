@@ -187,6 +187,9 @@ struct PredicateFacts {
     rows: Vec<[Term; 3]>,
     subjects: Postings<0>,
     objects: Postings<2>,
+    // Variables and compounds need the general unifier. A later round can
+    // introduce one even if every asserted fact was atomic.
+    has_non_atomic_terms: bool,
 }
 
 /// Keep the global set for deduplication and unbound-predicate scans. Within
@@ -216,6 +219,8 @@ impl FactIndex {
             Some(pred) => pred,
             None => self.p.entry(t[1].clone()).or_default(),
         };
+        let atomic = |v: &Term| matches!(v, Term::Iri(_) | Term::Blank(_) | Term::Lit(..));
+        pred.has_non_atomic_terms |= !atomic(&t[0]) || !atomic(&t[2]);
         pred.subjects.append(&t, pred.rows.len());
         pred.objects.append(&t, pred.rows.len());
         pred.rows.push(t);
@@ -2129,6 +2134,102 @@ impl Closure {
     }
 }
 
+/// A property chain `x P y, y Q z => x R z`, in either premise order.
+/// The caller has checked that both atoms are ordinary fact joins, with
+/// no premise universals or other store reads.
+#[derive(Clone, Copy)]
+struct Composition<'a> {
+    predicates: [&'a Term; 2],
+    output: &'a Term,
+    reversed: bool,
+}
+
+impl<'a> Composition<'a> {
+    fn detect(rule: &'a Rule) -> Option<Self> {
+        let [a, b] = rule.premise.as_slice() else {
+            return None;
+        };
+        let [[s, output @ Term::Iri(_), o]] = rule.conclusion.as_slice() else {
+            return None;
+        };
+        let connects = |left: &[Term; 3], right: &[Term; 3]| {
+            matches!((left, right), (
+                [Term::Var(x), Term::Iri(_), Term::Var(y)],
+                [Term::Var(mid), Term::Iri(_), Term::Var(z)]
+            ) if y == mid && x != y && y != z && x != z
+                && s == &left[0] && o == &right[2]
+                && ![x, y, z].iter().any(|v| unbindable_var(v)))
+        };
+        let reversed = !connects(a, b);
+        if reversed && !connects(b, a) {
+            return None;
+        }
+        Some(Self {
+            predicates: [&a[1], &b[1]],
+            output,
+            reversed,
+        })
+    }
+
+    /// Visit the same firings as the general join, in premise order even
+    /// when the second atom seeds a delta join. With atomic endpoints the
+    /// only unification constraint is equality of the shared middle term.
+    /// Decline before emitting anything if either relation needs substitution.
+    fn visit(
+        &self,
+        facts: &FactIndex,
+        delta: Option<&FxHashSet<[Term; 3]>>,
+        mut emit: impl FnMut([Term; 3], [&[Term; 3]; 2]),
+    ) -> bool {
+        let [Some(a), Some(b)] = self.predicates.map(|p| facts.p.get(p)) else {
+            return true;
+        };
+        if a.has_non_atomic_terms || b.has_non_atomic_terms {
+            return false;
+        }
+        let mut pair = |left: &[Term; 3], right: &[Term; 3]| {
+            let g = [left[0].clone(), self.output.clone(), right[2].clone()];
+            if !facts.contains(&g) {
+                emit(
+                    g,
+                    if self.reversed {
+                        [right, left]
+                    } else {
+                        [left, right]
+                    },
+                );
+            }
+        };
+        // A naive round seeds just the first atom. Delta rounds seed each
+        // position in turn, including both occurrences of a shared predicate.
+        for (i, other) in [b, a].into_iter().enumerate() {
+            let seed_right = self.reversed ^ (i == 1);
+            let mut extend = |seed: &[Term; 3]| {
+                if seed_right {
+                    for left in other.objects.matching(&other.rows, &seed[0]) {
+                        pair(left, seed);
+                    }
+                } else {
+                    for right in other.subjects.matching(&other.rows, &seed[2]) {
+                        pair(seed, right);
+                    }
+                }
+            };
+            if let Some(delta) = delta {
+                for row in delta {
+                    if &row[1] == self.predicates[i] {
+                        extend(row);
+                    }
+                }
+            } else {
+                a.rows.iter().for_each(extend);
+                break;
+            }
+        }
+        true
+    }
+}
+
 /// The semi-naive forward-chaining fixpoint shared by the id-level and
 /// term-level entry points ([`Closure`]), over a document whose own universals are its
 /// document-level `__ua.` ones ([`run_closure_in`]).
@@ -2306,6 +2407,11 @@ fn run_closure_in(
     let mut scratch = FiringScratch::default();
     let mut sk_counter = 0usize;
 
+    // Ordinary property chains project their two endpoints directly. Keep
+    // the general evaluator for backward proof paths and for metered joins,
+    // which must charge every intermediate binding before each firing.
+    let mut compositions = vec![None; rules.len()];
+
     // TRANSITIVITY fast path: rules of the exact shape `{?x P ?y. ?y P ?z} => {?x P ?z}`
     // (ground predicate, three distinct variables, single conclusion, no existentials, not
     // needs_full). The generic semi-naive join is NONLINEAR for these — a new fact joins the
@@ -2328,60 +2434,29 @@ fn run_closure_in(
     for (ri, rule) in rules.iter().enumerate() {
         let (joins, needs_full) = &rule_meta[ri];
         // A premise universal must reach the firing check, which the fast path skips.
-        if *needs_full
-            || premise_meta[ri].is_some()
-            || rule.premise.len() != 2
-            || joins.len() != 2
-            || rule.conclusion.len() != 1
-            || !concl_meta[ri].0.is_empty()
-        {
+        if *needs_full || premise_meta[ri].is_some() || joins.len() != 2 {
             continue;
         }
-        // Accept the two premise atoms in either textual order.
-        let detect = |a: &[Term; 3], b: &[Term; 3]| -> Option<(String, String)> {
-            match (&a[0], &a[1], &a[2], &b[0], &b[1], &b[2]) {
-                (
-                    Term::Var(x),
-                    Term::Iri(p1),
-                    Term::Var(y1),
-                    Term::Var(y2),
-                    Term::Iri(p2),
-                    Term::Var(z),
-                ) if p1 == p2
-                    && y1 == y2
-                    && x != y1
-                    && y1 != z
-                    && x != z
-                    && ![x, y1, z].iter().any(|v| unbindable_var(v)) =>
-                {
-                    Some((x.clone(), z.clone()))
-                }
-                _ => None,
+        let Some(chain) = Composition::detect(rule) else { continue };
+        if chain.predicates != [chain.output; 2] {
+            if bw.unnamed() && bw.work.is_unbounded() {
+                compositions[ri] = Some(chain);
+            }
+            continue;
+        }
+        let pred = chain.output;
+        let si = match trans_states.iter().position(|st| &st.pred == pred) {
+            Some(i) => i,
+            None => {
+                trans_states.push(TransState {
+                    pred: pred.clone(),
+                    gen_out: FxHashMap::default(),
+                    gen_set: FxHashSet::default(),
+                });
+                trans_states.len() - 1
             }
         };
-        let (xz, pred) = match detect(&rule.premise[0], &rule.premise[1]) {
-            Some(m) => (m, rule.premise[0][1].clone()),
-            None => match detect(&rule.premise[1], &rule.premise[0]) {
-                Some(m) => (m, rule.premise[0][1].clone()),
-                None => continue,
-            },
-        };
-        let c = &rule.conclusion[0];
-        let is_var = |t: &Term, n: &str| matches!(t, Term::Var(v) if v == n);
-        if c[1] == pred && is_var(&c[0], &xz.0) && is_var(&c[2], &xz.1) {
-            let si = match trans_states.iter().position(|st| st.pred == pred) {
-                Some(i) => i,
-                None => {
-                    trans_states.push(TransState {
-                        pred,
-                        gen_out: FxHashMap::default(),
-                        gen_set: FxHashSet::default(),
-                    });
-                    trans_states.len() - 1
-                }
-            };
-            trans_rules.insert(ri, si);
-        }
+        trans_rules.insert(ri, si);
     }
     // Seed the generators: every input P-edge.
     for st in trans_states.iter_mut() {
@@ -2517,6 +2592,19 @@ fn run_closure_in(
                         }
                     }
                     continue;
+                }
+                if let Some(chain) = compositions[ri] {
+                    let changes = (!naive_round).then_some(&delta);
+                    if chain.visit(&facts, changes, |g, pair| {
+                        let prem = if record_premises {
+                            pair.map(|row| Evidence::Fact(row.clone())).into()
+                        } else {
+                            Vec::new()
+                        };
+                        produced.push((g, ri, prem));
+                    }) {
+                        continue;
+                    }
                 }
                 let (joins, needs_full) = &rule_meta[ri];
                 let bindings: Vec<Binding> = if naive_round || *needs_full || joins.is_empty() {
@@ -10748,6 +10836,121 @@ mod tests {
             !s.iter().any(|[_, p, _]| *p == id(&d, "http://ex/looped")),
             "cyclic backward goal proves nothing"
         );
+    }
+
+    #[test]
+    fn composition_matches_general_firings_and_proofs() {
+        use super::*;
+
+        // Finite join allowances force the general evaluator. Compare even the
+        // insertion and evidence order, including ties between paths and rules.
+        let run = |src: &str, mode, limits| {
+            let cuts = Truncation::top_level_with(limits);
+            let parsed = bounded::parse_n3(src, "", &cuts).unwrap();
+            let (facts, steps, _) = run_closure(
+                parsed,
+                None,
+                None,
+                &cuts,
+                mode,
+                NegationCycles::Reject,
+                None,
+            )
+            .unwrap()
+            .top_level();
+            (facts.all.into_iter().collect::<Vec<_>>(), steps)
+        };
+        let metered = ClosureLimits {
+            max_join_rows: 10_000,
+            ..ClosureLimits::default()
+        };
+        for (p, q, r) in [
+            ("p", "q", "p"),
+            ("p", "q", "q"),
+            ("p", "q", "r"),
+            ("p", "p", "r"),
+        ] {
+            for reverse in [false, true] {
+                let mut atoms = [format!("?x :{p} ?y"), format!("?y :{q} ?z")];
+                if reverse {
+                    atoms.reverse();
+                }
+                let src = format!(
+                    r#"@prefix : <http://ex/> .
+                    :a :p :b, :c . :b :q :d . :c :q :d . :d :q :a . :b :p :c .
+                    :d :q "value" . _:k :p :a . :d :seed :e . :e :tail :f .
+                    {{ ?x :seed ?y }} => {{ ?x :p ?y }} .
+                    {{ ?x :tail ?y }} => {{ ?x :q ?y }} .
+                    {{ {} . {} }} => {{ ?x :{r} ?z }} .
+                    {{ ?x :seed ?y }} => {{ :a :{r} :d }} ."#,
+                    atoms[0], atoms[1]
+                );
+                for mode in [StepMode::None, StepMode::Conclusions, StepMode::Full] {
+                    let general = run(&src, mode, metered);
+                    assert_eq!(run(&src, mode, ClosureLimits::default()), general, "{src}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn composition_declines_before_emitting_and_preserves_join_limits() {
+        use super::*;
+
+        let src = "@prefix : <http://ex/> . :a :p :b . :b :q :c .
+                   { ?x :p ?y . ?y :q ?z } => { ?x :r ?z } .";
+        let parsed = parser::parse(src).unwrap();
+        let rule = &parsed.rules[0];
+        let chain = Composition::detect(rule).unwrap();
+        let mut facts = FactIndex::from_iter(parsed.facts);
+        let mut joined = Vec::new();
+        assert!(chain.visit(&facts, None, |g, _| joined.push(g)));
+        let iri = |name: &str| Term::Iri(format!("http://ex/{name}"));
+        assert_eq!(joined, [[iri("a"), iri("r"), iri("c")]]);
+
+        // The guard is rechecked each round, including for a delta seed.
+        let row = [iri("b"), iri("q"), Term::List(vec![iri("d")])];
+        assert!(facts.insert(row.clone()));
+        let delta = [row].into_iter().collect();
+        for changes in [None, Some(&delta)] {
+            assert!(!chain.visit(&facts, changes, |_, _| panic!("partial firing")));
+        }
+        let mixed = format!("{src} :b :seed :d . {{ :b :seed ?v }} => {{ :b :q ( ?v ) }} .");
+        let out = reason_n3_terms(&mixed, None).unwrap();
+        assert!(out
+            .derived
+            .contains(&[iri("a"), iri("r"), Term::List(vec![iri("d")])]));
+
+        for (name, limits) in [
+            (
+                "max_join_rows",
+                ClosureLimits {
+                    max_join_rows: 2,
+                    ..ClosureLimits::default()
+                },
+            ),
+            (
+                "max_total_join_rows",
+                ClosureLimits {
+                    max_total_join_rows: 2,
+                    ..ClosureLimits::default()
+                },
+            ),
+        ] {
+            // Two joined rows fit. The firing itself still has to be charged.
+            let Err(err) =
+                reason_n3_terms_with_limits(src, None, None, NegationCycles::Reject, limits)
+            else {
+                panic!("ignored {name}")
+            };
+            assert!(err.contains(name), "{err}");
+        }
+
+        // Repeating an endpoint adds an equality constraint.
+        let repeated = src.replace("?z", "?x");
+        let parsed = parser::parse(&repeated).unwrap();
+        assert!(Composition::detect(&parsed.rules[0]).is_none());
+        assert!(reason_n3_terms(&repeated, None).unwrap().derived.is_empty());
     }
 
     #[test]
