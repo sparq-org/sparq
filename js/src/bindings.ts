@@ -15,21 +15,9 @@ function keyName(key: RDF.Variable | string): string {
 /** The cursor owns these freshly parsed objects. Their own keys already
  * give us unique names in the same order as the general constructor. */
 class QueryRow {
-  private readonly terms: Record<string, RDF.Term>;
   #entries?: Record<string, Entry>;
-  readonly size: number;
 
-  constructor(row: Record<string, SparqlJsonTerm>) {
-    let size = 0;
-    const data: Record<string, SparqlJsonTerm | RDF.Term> = row;
-    for (const name in row) {
-      if (!Object.hasOwn(row, name)) continue;
-      data[name] = termFromSparqlJson(row[name]!);
-      size++;
-    }
-    this.terms = data as Record<string, RDF.Term>;
-    this.size = size;
-  }
+  constructor(private readonly terms: Record<string, RDF.Term>, readonly size: number) {}
 
   // Keep the same JSON representation as the Map used for iterable input.
   toJSON() {
@@ -68,7 +56,18 @@ class QueryRow {
 }
 
 export function bindingsFromRow(row: Record<string, SparqlJsonTerm>): Bindings {
-  return new Bindings(new QueryRow(row));
+  let size = 0;
+  const data: Record<string, SparqlJsonTerm | RDF.Term> = row;
+  for (const name in row) {
+    if (!Object.hasOwn(row, name)) continue;
+    data[name] = termFromSparqlJson(row[name]!);
+    size++;
+  }
+  return bindingsFromTerms(data as Record<string, RDF.Term>, size);
+}
+
+export function bindingsFromTerms(terms: Record<string, RDF.Term>, size: number): Bindings {
+  return new Bindings(new QueryRow(terms, size));
 }
 
 export class Bindings implements RDF.Bindings {

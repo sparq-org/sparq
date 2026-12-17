@@ -5,14 +5,14 @@
  * deltas (applied in place through the engine's delta overlay, O(batch)).
  */
 import type * as RDF from '@rdfjs/types';
-import { Bindings, bindingsFromRow } from './bindings.js';
+import { Bindings, bindingsFromRow, bindingsFromTerms } from './bindings.js';
 import { decompressToString, type CompressionCodec } from './decompress.js';
 import { checkOwlDl, normaliseOwlDlOptions, type OwlDlOptions, type OwlDlResult } from './owl-dl.js';
 import {
   detectQueryForm,
   parseNTriples,
   quadsToNQuads,
-  SparqlJsonRowsParser,
+  rdfRowsParser,
   termToNT,
 } from './sparql.js';
 import { SparqSource, type SparqSourceOptions } from './source.js';
@@ -374,14 +374,17 @@ export class SparqStore implements RDF.StringSparqlQueryable<RDF.BindingsResultS
   *queryBindingsStream(sparql: string): Generator<Bindings, void, undefined> {
     const cursor = this.#inner.queryChunks(sparql);
     try {
-      const parser = new SparqlJsonRowsParser();
+      const parser = rdfRowsParser(bindingsFromTerms);
       for (;;) {
         const chunk = cursor.next();
         if (chunk === undefined) break;
-        for (const row of parser.push(chunk)) yield bindingsFromRow(row);
-      }
-      if (parser.boolean !== undefined) {
-        throw new Error('queryBindingsStream() requires a SELECT query (got an ASK boolean result)');
+        const rows = parser.push(chunk);
+        if (typeof rows === 'boolean') {
+          throw new Error('queryBindingsStream() requires a SELECT query (got an ASK boolean result)');
+        }
+        for (const row of rows) {
+          yield row instanceof Bindings ? row : bindingsFromRow(row);
+        }
       }
     } finally {
       cursor.free();

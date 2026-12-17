@@ -15,6 +15,58 @@ test('cursor conversion visits own fields without allocating a key array', (t) =
   assert.equal(bindings.has('inherited'), false);
 });
 
+// Only the fallback needs a second walk over the parsed JSON fields.
+function trackJsonConversions(t, read) {
+  const hasOwn = Object.hasOwn;
+  const converted = [];
+  const spy = t.mock.method(Object, 'hasOwn', (row, name) => {
+    const own = hasOwn(row, name);
+    if (own && row[name]?.type) converted.push(row[name].value);
+    return own;
+  });
+  try {
+    return { result: read(), converted };
+  } finally {
+    spy.mock.restore();
+  }
+}
+
+test('SELECT builds compact RDF terms directly and converts only the general suffix', async (t) => {
+  const store = await SparqStore.fromString('_:x <urn:p> "blank" .', 'turtle');
+  t.after(() => store.free());
+  const [blank] = store.query('SELECT ?s WHERE { ?s <urn:p> ?o }');
+  assert.equal(blank.get('s').termType, 'BlankNode');
+  const prefix = '(<urn:a> 123) (<urn:b> 456) (UNDEF <urn:c>) (<urn:a> 123)';
+  for (const suffix of ['', '(<urn:d> "salut"@fr)', '(<urn:d> "a\\nb")', '(UNDEF UNDEF)']) {
+    const query = `SELECT * WHERE { VALUES (?s ?o) { ${prefix} ${suffix} (<urn:e> "end") } }`;
+    const json = JSON.parse(store.queryJson(query)).results.bindings;
+    const expected = json.map(row => Object.entries(row).map(([name, term]) =>
+      [DF.variable(name), termFromSparqlJson(term)]));
+    const { result: rows, converted } = trackJsonConversions(t, () => store.query(query));
+    const fallback = suffix ? json.slice(4) : [];
+    assert.deepEqual(converted, fallback.flatMap(row => Object.values(row).map(term => term.value)));
+    assert.deepEqual(rows.map(row => [...row]), expected);
+    assert.deepEqual(rows.map(row => row.size), expected.map(row => row.length));
+    assert.deepEqual(rows[0].get('s'), DF.namedNode('urn:a'));
+    assert.deepEqual(rows[1].get('o'), DF.literal('456', DF.namedNode('http://www.w3.org/2001/XMLSchema#integer')));
+    assert.deepEqual(rows.at(-1).get('o'), DF.literal('end'));
+    assert.notEqual(rows[0].get('s'), rows[3].get('s'));
+  }
+});
+
+test('a compact binding is ready before an unsupported term in the same chunk', async (t) => {
+  const store = await SparqStore.fromString('', 'turtle');
+  t.after(() => store.free());
+  const query = 'SELECT * WHERE { VALUES ?x { <urn:x> <<( <urn:s> <urn:p> <urn:o> )>> } }';
+  assert.equal([...store.queryJsonChunks(query)].length, 1);
+  const rows = store.queryBindingsStream(query);
+  const { result: first, converted } = trackJsonConversions(t, () => rows.next().value);
+  assert.deepEqual(converted, []);
+  assert.deepEqual(first.get('x'), DF.namedNode('urn:x'));
+  assert.throws(() => rows.next(), /unsupported SPARQL JSON term type: triple/);
+  assert.equal(rows.next().done, true);
+});
+
 test('cursor lookups use the term directly and iteration reuses each variable and pair', () => {
   const iri = { type: 'uri', value: 'urn:s' };
   const text = { type: 'literal', value: 'salut', 'xml:lang': 'fr' };
