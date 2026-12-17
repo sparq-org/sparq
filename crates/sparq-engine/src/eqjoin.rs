@@ -1806,9 +1806,10 @@ mod tests {
         for i in 0..200 {
             ttl.push_str(&format!(" ex:s ex:member ex:m{i} ."));
         }
-        // Both inner relations are large relative to the selected team.
+        // Spread unrelated members across smaller teams so the estimated
+        // pair expansion fits, even though the selected team is large.
         for i in 0..2000 {
-            let team = i / 200;
+            let team = i / 20;
             ttl.push_str(&format!(" ex:other{i} ex:zip {i} . ex:team{team} ex:member ex:u{i} ."));
         }
         let g = Graph::load_str(&ttl, "turtle").unwrap();
@@ -1897,6 +1898,44 @@ mod tests {
     }
 
     #[test]
+    fn filtered_probe_prices_balanced_fanout_before_scanning() {
+        // Full range, affordable candidates but unaffordable seeks plus
+        // candidates, global row cap, and a selective subset.
+        for (groups, fanout, probe) in [
+            (960, 64, false),
+            (900, 64, false),
+            (510, 128, false),
+            (96, 64, true),
+        ] {
+            let members = (0..fanout)
+                .map(|j| format!("ex:m{j}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut ttl = PFX.to_owned();
+            for i in 0..960 {
+                ttl.push_str(&format!(" ex:g{i} ex:member {members} ."));
+                if i < groups {
+                    ttl.push_str(&format!(" ex:g{i} a ex:Group ."));
+                }
+            }
+            let g = Graph::load_str(&ttl, "turtle").unwrap();
+            let q = format!(
+                "{PFX} SELECT DISTINCT ?s WHERE {{ ?s a ex:Group ; ex:member ?m FILTER(?s != ?m) }}"
+            );
+            PROBE_SCANS.set(0);
+            let rows = bag(&g, &q);
+            let scans = PROBE_SCANS.get();
+            assert_eq!(rows.len(), groups);
+            assert_eq!(rows, general_bag(&g, &q));
+            assert_eq!(
+                scans,
+                if probe { groups + 1 } else { 0 },
+                "{groups} x {fanout}"
+            );
+        }
+    }
+
+    #[test]
     fn filtered_probe_defers_comparable_ranges_to_regular_joins() {
         let deletes: String = (0..4096)
             .map(|i| format!("<urn:s{i}> <urn:extra> <urn:unused> .\n"))
@@ -1962,13 +2001,15 @@ mod tests {
             }
         }
 
+        // One unrelated alias keeps the estimated expansion selective.
         // First exhaust the lookup allowance on the last admin's aliases.
         // Then make that group's driver too large to admit in the first place.
         let aliases: String = (0..100)
             .map(|i| format!("<urn:last> <http://ex/alias> <urn:n{i}> .\n"))
             .collect();
         g.apply_delta_nquads(
-            &format!("{aliases}{team} <http://ex/admin> <urn:last> ."),
+            &format!("{aliases}<urn:unrelated> <http://ex/alias> <urn:n0> .\n\
+                      {team} <http://ex/admin> <urn:last> ."),
             "",
         )
         .unwrap();
@@ -2227,7 +2268,13 @@ mod tests {
         assert_eq!(assert_on_off_equal(&g, &q).len(), 8);
         // Comparable ranges decline before starting the probe.
         let ttl: String = (0..257).map(|i| format!("ex:z ex:p ex:v{i} .\n")).collect();
-        let wide = Graph::load_str(&format!("{PFX} {ttl} ex:z ex:q ex:a, ex:b ."), "turtle").unwrap();
+        // Singletons lower the average fan-out without changing the pairs
+        // or the actual work for the selected subject.
+        let wide = Graph::load_str(
+            &format!("{PFX} {ttl} ex:z ex:q ex:a, ex:b . ex:x ex:p ex:a . ex:y ex:p ex:b ."),
+            "turtle",
+        )
+        .unwrap();
         PROBE_SCANS.set(0);
         assert_eq!(assert_declines(&wide, &q).len(), 257 * 256);
         assert_eq!(PROBE_SCANS.get(), 0);

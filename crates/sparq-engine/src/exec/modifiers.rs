@@ -409,16 +409,30 @@ fn string_top_k<'a, K: Ord>(
     k: usize,
     key: impl Fn(&'a str) -> K,
 ) -> Result<bool, String> {
+    let string_value = |row: &Row| {
+        let id = row[col];
+        if id == NO_ID || is_local(id) {
+            return None;
+        }
+        graph.dict().plain_string_value(id)
+    };
+    // A later UNION arm can change the key type. Sample across the input
+    // and always check the tail before allocating a heap. Still check every
+    // key below, since an isolated non-string can fall between samples.
+    let stride = b.rows.len().div_ceil(8).max(1);
+    let mut sample = b.rows.iter().step_by(stride).chain(b.rows.last());
+    if sample.any(|row| string_value(row).is_none()) {
+        budget::check(0)?;
+        return Ok(false);
+    }
+    #[cfg(test)]
+    STRING_HEAP_STARTED.set(true);
     let mut heap = std::collections::BinaryHeap::with_capacity(k);
     for (i, row) in b.rows.iter().enumerate() {
         if i.is_multiple_of(1024) {
             budget::check(0)?;
         }
-        let id = row[col];
-        if id == NO_ID || is_local(id) {
-            return Ok(false);
-        }
-        let Some(value) = graph.dict().plain_string_value(id) else {
+        let Some(value) = string_value(row) else {
             return Ok(false);
         };
         let entry = (key(value), i);
@@ -630,7 +644,37 @@ pub(super) fn order_bindings(
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 thread_local! {
+    static STRING_HEAP_STARTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static STRING_HEAP_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn string_heap_checks_mixed_union_tail_and_unsampled_keys() {
+    let mut ttl = String::from(r#"<urn:a> <urn:alias> "alias"@en ; <urn:last> "last" ."#);
+    for i in 0..512 {
+        ttl.push_str(&format!(r#" <urn:s{i}> <urn:name> "{i}" ."#));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    for (left, right, suffix, starts) in [
+        ("name", "alias", "", false),
+        ("alias", "name", "", false),
+        // A final plain string places the tagged key between samples.
+        ("name", "alias", "UNION { ?s <urn:last> ?v }", true),
+    ] {
+        let q = format!(
+            "SELECT ?s ?v WHERE {{
+                {{ ?s <urn:{left}> ?v }} UNION {{ ?s <urn:{right}> ?v }} {suffix}
+            }} ORDER BY DESC(?v)"
+        );
+        let full = crate::query(&g, &q).unwrap();
+        STRING_HEAP_STARTED.set(false);
+        STRING_HEAP_USED.set(false);
+        let limited = crate::query(&g, &format!("{q} LIMIT 10")).unwrap();
+        assert_eq!(limited.rows, full.rows[..10]);
+        assert_eq!(STRING_HEAP_STARTED.take(), starts, "{q}");
+        assert!(!STRING_HEAP_USED.take(), "{q}");
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

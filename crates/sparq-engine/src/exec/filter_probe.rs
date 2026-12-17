@@ -90,7 +90,10 @@ impl Probe {
         let mut cs = CsCtx::new(&prepared);
         let mut ndv = FxHashMap::default();
         let mut card = seed_rows as f64;
+        let mut estimated_rows = seed_rows;
         let mut i = seed;
+        // Allow setup on tiny relations and at most one range scan on larger ones.
+        let allowance = |p: &Prepared| p.est.max(Prepared::BIND_COST.pow(2));
         loop {
             // For ASK only, an equal ID on the opposite side of a mandatory
             // equality is worth probing. It can prove existence, never absence.
@@ -122,9 +125,7 @@ impl Probe {
             });
             steps.push(Step {
                 pattern: p.id_pat,
-                // A small fixed allowance covers setup on tiny relations.
-                // Each larger input pays for at most its own range scan.
-                work_left: p.est.max(Prepared::BIND_COST.pow(2)),
+                work_left: allowance(p),
                 inputs,
                 outputs,
                 tests: ready,
@@ -149,10 +150,16 @@ impl Probe {
             if !connected {
                 return Ok(None);
             }
-            // Price every join, including the final one. An identity
-            // search only samples the seed, even if the estimate is large.
-            let driver = (card as usize).min(remaining);
-            if driver > Prepared::BIND_COST && !prepared[next].prefer_bind(driver) {
+            // Match visit's charges for both seeks and returned candidates.
+            // An identity search samples only a bounded part of the join.
+            let driver = (card.ceil() as usize).min(remaining);
+            let candidates = (out.ceil() as usize).min(remaining);
+            // SELECT must also finish all steps within the shared row cap.
+            // ASK can stop at a witness.
+            estimated_rows = estimated_rows.saturating_add(candidates);
+            if (!ask && estimated_rows >= remaining)
+                || driver * Prepared::BIND_COST + candidates >= allowance(&prepared[next])
+            {
                 return Ok(None);
             }
             i = next;
