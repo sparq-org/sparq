@@ -69,6 +69,7 @@ The circuit folds the recomputed digests into the public input and retains the f
 
 Use `Setup::generate_for(&request)` per shape and retain `setup.verifier()?`. The artifact contains the public template query. Vary constants only within the same access plan. Publish only `setup.encode()`.
 For `VerifierKey::register_own`, keep a separate SHA-256 pin of the entire artifact. Only use your own setup or an exclusively trusted registry. Never reuse another verifier's key.
+Fixed-base setup uses variable-time table lookups indexed by secret scalars.
 Isolate setup and destroy secrets including temporary copies and crash dumps. Soundness assumes honest generation and destruction.
 The generator could simulate proofs, limiting third-party evidence to parties trusting that generator.
 
@@ -79,6 +80,7 @@ The default capacity is eight artifacts. `HolderCache::with_capacity(n)` sets a 
 `evict(pin)` removes all approvals under that verifier pin. Existing clones remain live.
 
 Setup decoding checks the canonical encoding and subgroup membership of every point. For the G2 query, points share field inversions but each must pass its own BN254 subgroup test.
+Local approval and registration report inconsistent vector lengths within the encoded key as `Error::Key`. Consistent dimensions that differ from the locally compiled template give `Error::Plan`.
 The holder checks powers, quotient relations and query vectors using its own Libsnark reduction and independent random batches.
 It compares the request's local matrix digest, checks the assignment against each row and self-verifies the three-point Groth16 proof. The extended setup and these checks require independent review.
 

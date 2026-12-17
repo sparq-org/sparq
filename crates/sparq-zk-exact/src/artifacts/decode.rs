@@ -159,7 +159,13 @@ impl Scratch {
     }
     // For each on-twist point P, form T = [x]P for the positive BN254 seed.
     // Check P + T + ψT + ψ²T = 2ψ³T separately (ePrint 2022/348, §5.1).
-    // No reduction modulo the subgroup order and no random combination of points.
+    // On the twist over Fq2, ζ = ψ² acts by (ωX, -Y) for a primitive
+    // cube root ω, so ζ² - ζ + 1 = 0. The test annihilates P by A + Bψ,
+    // where A = x+1+xζ and B = x(1-2ζ). Multiplying by A - Bψ yields
+    // (2x+1) + (6x²+2x)ζ. Its norm (conjugate ζ to 1-ζ) is the prime
+    // r = 36x⁴+36x³+18x²+6x+1. Thus [r]P = 0. The twist cofactor
+    // r + 12x² is coprime to r. Conversely, on G2, ψ acts by the field
+    // characteristic p ≡ 6x² mod r, and 1+x+xp+xp²-2xp³ ≡ 0 mod r.
     fn in_subgroup(&mut self, block: &[G2Affine], digits: &[i8]) -> bool {
         let Self { bases, acc, prefix } = self;
         bases.clear();
@@ -240,6 +246,91 @@ mod tests {
         bytes
     }
 
+    fn cofactor_point() -> G2Affine {
+        let mut rng = StdRng::seed_from_u64(471);
+        for _ in 0..32 {
+            let x = Fq2::rand(&mut rng);
+            if let Some(p) = G2Affine::get_point_from_x_unchecked(x, false) {
+                let c = p.mul_bigint(Fr::MODULUS).into_affine();
+                if !c.is_zero() {
+                    return c;
+                }
+            }
+        }
+        panic!("missing cofactor component");
+    }
+
+    #[test]
+    fn cofactor_components_fail_individually_and_at_block_boundaries() {
+        use ark_ff::BigInt;
+        let g = G2Affine::generator();
+        let c = cofactor_point();
+        // Prime factors of the twist cofactor. Use unreduced integer
+        // multiplication to isolate each component, even outside G2.
+        let factors: [BigInt<4>; 4] = [
+            BigInt!("10069"),
+            BigInt!("5864401"),
+            BigInt!("1875725156269"),
+            BigInt!("197620364512881247228717050342013327560683201906968909"),
+        ];
+        let mut outsiders = vec![c, (g + c).into_affine()];
+        for order in factors {
+            let mut p = c;
+            for factor in factors {
+                if factor != order {
+                    p = p.mul_bigint(factor).into_affine();
+                }
+            }
+            assert!(!p.is_zero() && p.mul_bigint(order).is_zero());
+            outsiders.push(p);
+        }
+        for p in outsiders {
+            assert!(p.is_on_curve() && !p.mul_bigint(Fr::MODULUS).is_zero());
+            let bytes = encode(&p);
+            assert!(G2Affine::deserialize_compressed(&bytes[..]).is_err());
+            assert!(g2(&bytes).is_err());
+            let mut points = vec![G2Affine::zero(); 2 * BLOCK + 1];
+            for i in [0, BLOCK - 1, BLOCK, 2 * BLOCK] {
+                points[i] = p;
+                assert!(g2(&encoded(&points)).is_err());
+                points[i] = g;
+            }
+        }
+    }
+
+    #[test]
+    fn twist_frobenius_matches_field_order_and_square() {
+        let g = G2Affine::generator();
+        assert_eq!(psi(g.into_group()), g.mul_bigint(Fq::MODULUS));
+        let square = |p: G2Affine| psi(psi(p.into_group())).into_affine();
+        let omega = square(g).x / g.x;
+        assert_ne!(omega, Fq2::ONE);
+        assert_eq!(omega.square() * omega, Fq2::ONE);
+        for p in [g, cofactor_point()] {
+            let q = square(p);
+            assert_eq!((q.x, q.y), (omega * p.x, -p.y));
+        }
+    }
+
+    #[test]
+    fn exceptional_step_rechecks_the_entire_original_block() {
+        // Substitute the group order for the seed to force the final
+        // addition on a member to be -P + P, with a zero denominator.
+        let digits = find_naf(Fr::MODULUS.as_ref());
+        assert_eq!(digits[0], 1);
+        let g = G2Affine::generator();
+        let c = cofactor_point();
+        let mut scratch = Scratch::new(2);
+        for block in [[g, -g], [g, c], [c, g]] {
+            let expected = block
+                .iter()
+                .all(|p| p.is_in_correct_subgroup_assuming_on_curve());
+            assert_eq!(scratch.in_subgroup(&block, &digits), expected);
+            let i = usize::from(block[0] != g);
+            assert_eq!(scratch.acc[i], -g);
+        }
+    }
+
     #[test]
     fn individual_decisions_match_arkworks_and_integer_order() {
         let mut rng = StdRng::seed_from_u64(117);
@@ -270,7 +361,20 @@ mod tests {
             }
         }
         assert!(outsiders > 32 && members.len() > 16);
-        assert!(Scratch::new(members.len()).in_subgroup(&members, &digits));
+        // The complete fallback gives the same verdict. Check the actual
+        // accumulators so that always falling back cannot pass this test.
+        let mut scratch = Scratch::new(members.len());
+        let (key, _) = super::super::tests::fixture();
+        for block in [&members[..], &key.pk.b_g2_query, &members[..3]] {
+            assert!(scratch.in_subgroup(block, &digits));
+            let expected: Vec<_> = block
+                .iter()
+                .filter(|p| !p.is_zero())
+                .map(|p| p.mul_bigint(Config::X).into_affine())
+                .collect();
+            assert!(!expected.is_empty());
+            assert_eq!(scratch.acc, expected);
+        }
         assert_eq!(g2(&encoded(&members)).unwrap(), members);
     }
 

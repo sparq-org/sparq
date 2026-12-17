@@ -1,11 +1,10 @@
 //! Verifier setup, independent holder compilation and CRS validation.
 mod decode;
+mod fixed;
 
 use crate::{admission::Shape, relation::Relation, Digest, Error, Request};
 use ark_bn254::{Bn254, Fr, G1Affine, G1Projective as G1, G2Affine, G2Projective as G2};
-use ark_ec::{
-    pairing::Pairing, scalar_mul::BatchMulPreprocessing, AffineRepr, PrimeGroup, VariableBaseMSM,
-};
+use ark_ec::{pairing::Pairing, AffineRepr, PrimeGroup, VariableBaseMSM};
 use ark_ff::{Field, UniformRand, Zero};
 use ark_groth16::{
     prepare_verifying_key,
@@ -492,7 +491,7 @@ impl Artifact {
         )?);
         let g = G1::generator();
         let q = G2::generator();
-        let table = BatchMulPreprocessing::new(g, n);
+        let table = fixed::FixedBase::new(g, n);
         let vk = VerifyingKey {
             alpha_g1: (g * alpha).into(),
             beta_g2: (q * beta).into(),
@@ -506,7 +505,7 @@ impl Artifact {
             delta_g1: (g * delta).into(),
             a_query: table.batch_mul(&a),
             b_g1_query: table.batch_mul(&b),
-            b_g2_query: BatchMulPreprocessing::new(q, n).batch_mul(&b),
+            b_g2_query: fixed::FixedBase::new(q, n).batch_mul(&b),
             h_query: table.batch_mul(&h),
             l_query: table.batch_mul(&abc[2..]),
         };
@@ -631,6 +630,8 @@ fn msm(points: &[G1Affine], r: &[Fr]) -> crate::Result<G1> {
 
 #[cfg(test)]
 mod tests {
+    mod mutations;
+
     use super::*;
     use crate::witness::encode;
     use ark_relations::lc;
@@ -645,7 +646,7 @@ mod tests {
 
     // Use the production generator and checker on a small matrix so every
     // index of every vector can be checked independently.
-    fn fixture() -> (Artifact, Template) {
+    pub(super) fn fixture() -> (Artifact, Template) {
         let cs = ConstraintSystem::new_ref();
         cs.set_mode(SynthesisMode::Setup);
         let x = cs.new_witness_variable(|| Ok(Fr::from(2))).unwrap();
@@ -683,15 +684,42 @@ mod tests {
     fn every_extended_key_element() {
         let (key, mut t) = fixture();
         key.validate_queries(&t).unwrap();
+        let local_error = |a: &Artifact, expected| {
+            let bytes = Setup(a.clone(), Shape::BASE).encode();
+            let owner = artifact_digest(&bytes).unwrap();
+            let pin = vk_digest(&a.pk.vk);
+            assert_eq!(
+                VerifierKey::register_own(&bytes, owner).err(),
+                Some(expected)
+            );
+            assert_eq!(
+                HolderCache::default().prefetch(pin, &bytes).err(),
+                Some(expected)
+            );
+        };
+        // The fixture has consistent dimensions but a smaller matrix
+        // than the full template for the same header.
+        local_error(&key, Error::Plan);
         let reject = |changed: Artifact| {
-            let decoded = Artifact::decode(&encode(&changed)).unwrap();
+            let bytes = encode(&changed);
+            let decoded = Artifact::decode(&bytes).unwrap();
+            let stock = Artifact::deserialize_compressed(&bytes[..]).unwrap();
+            assert_eq!(encode(&decoded), encode(&stock));
             assert!(decoded.validate_queries(&t).is_err());
         };
         macro_rules! perturb {
-            ($group:ty, $($field:ident).+ ) => {{
-                let mut changed = key.clone();
-                changed.$($field).+ = (changed.$($field).+ + <$group>::generator()).into();
-                reject(changed);
+            ($group:ty, $($field:ident).+ $([$index:expr])?) => {{
+                let p = key.$($field).+$([$index])?;
+                let replace = |point| {
+                    let mut changed = key.clone();
+                    changed.$($field).+$([$index])? = point;
+                    reject(changed);
+                };
+                replace((p + <$group>::generator()).into());
+                if !p.is_zero() {
+                    replace(-p);
+                    replace(<$group>::zero());
+                }
             }};
         }
         perturb!(G1Affine, pk.vk.alpha_g1);
@@ -705,14 +733,19 @@ mod tests {
         macro_rules! vector {
             ($group:ty, $($field:ident).+ ) => {{
                 for i in 0..key.$($field).+.len() {
-                    let mut changed = key.clone();
-                    let point = &mut changed.$($field).+[i];
-                    *point = (*point + <$group>::generator()).into();
-                    reject(changed);
+                    perturb!($group, $($field).+[i]);
                 }
                 let mut short = key.clone();
                 short.$($field).+.pop();
-                assert_eq!(short.validate_queries(&t),Err(Error::Plan));
+                let mut long = key.clone();
+                long.$($field).+.push(<$group>::zero());
+                for changed in [short, long] {
+                    let bytes = encode(&changed);
+                    assert!(Artifact::deserialize_compressed(&bytes[..]).is_ok());
+                    assert!(matches!(Artifact::decode(&bytes), Err(Error::Key)));
+                    local_error(&changed, Error::Key);
+                    assert_eq!(changed.validate_queries(&t), Err(Error::Plan));
+                }
             }};
         }
         vector!(G1Affine, powers);
@@ -900,6 +933,9 @@ mod tests {
         assert_eq!(once.prefetch(pin, &bytes).unwrap().digest(), pin);
         assert!(!once.evict(pin));
         let req = request(pin);
+        assert_eq!(req.check_fields(pin), Ok(()));
+        assert_eq!(req.check_fields(other_pin), Err(Error::Key));
+        assert!(matches!(req.admit(other_pin), Err(Error::Key)));
         let plan = req.admit(pin).unwrap();
         let assignment = |dates: &[&str]| {
             Relation::prepare(&req, &plan, &imported(1, dates, false))
