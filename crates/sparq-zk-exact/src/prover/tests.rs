@@ -46,7 +46,7 @@ pub(crate) fn cross_verify(
     >(&t.matrices, 2, t.matrices[0].len(), &ordinary)
     .unwrap();
     assert_eq!(reference.pop(), Some(Fr::ZERO));
-    assert_eq!(quotient, reference);
+    assert_eq!(*quotient, reference);
 
     let (r, s) = (Fr::rand(&mut OsRng), Fr::rand(&mut OsRng));
     let expected = Prover::Arkworks.blinded(key, &ordinary, &[r, s]).unwrap();
@@ -69,19 +69,21 @@ fn fresh_blinding_and_wrong_witness() {
     let setup = crate::Setup::generate().unwrap();
     let owner = setup.verifier().unwrap();
     let req = crate::tests::request(owner.digest());
+    let bytes = setup.encode();
     let key = crate::HolderCache::default()
-        .prefetch(owner.digest(), &setup.encode())
+        .prefetch(owner.digest(), &bytes)
         .unwrap();
     let c = crate::tests::imported(1, &["2009-05-23"], false);
     let relation = Relation::prepare(&req, &key.validated(&req).unwrap(), &c).unwrap();
     let public = relation.statement.public();
-    let fast = Prover::portable(&key.template, &key.pk, None).unwrap();
+    let mut fast = Prover::portable(&key.template, &key.pk, None).unwrap();
     let mut wrong = relation.clone();
     wrong.statement.answer = !wrong.statement.answer;
     let mut z = relation
         .clone()
         .assign_with(key.template.variables, true)
         .unwrap();
+    coins::check_key_binding(&z, &key, owner.digest(), &bytes);
     // Change only one blinder at a time, including both field endpoints.
     let compare = |r, s| {
         let proof = fast.blinded(&key, &z, &[r, s]).unwrap();
@@ -139,4 +141,10 @@ fn fresh_blinding_and_wrong_witness() {
             z[i] -= Fr::ONE;
         }
     }
+    // Even a locally inconsistent query plan must return an error.
+    let Prover::Portable(plan) = &mut fast else {
+        unreachable!()
+    };
+    Arc::get_mut(plan).unwrap().a = msm::Query::new(&key.pk.a_query[1..]);
+    assert_eq!(fast.blinded(&key, &z, &[Fr::ONE; 2]), Err(Error::Plan));
 }

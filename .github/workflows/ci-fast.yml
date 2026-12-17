@@ -7,7 +7,7 @@ name: ci-fast
 #   * lint        — clippy -D warnings + path-filtered unsafe register/count checks
 #                   (fmt is informational: see below)
 #   * test        — nextest + doctests on the core crates, default features
-#   * test-exact — the native exact proof suite, including key validation
+#   * test-exact — native exact proofs, key validation and routing on both backends
 #   * test-reason — nextest + doctests on sparq-reason, default features
 #   * conformance — the W3C SPARQL conformance ratchet, the same command + floor as ci.yml
 #   * evaluator-docs — strict detached evaluator rustdoc and HTML links on relevant diffs
@@ -148,16 +148,19 @@ jobs:
       - name: Frozen SHA Merkle suite compatibility
         run: cargo test -p sparq-merkle-suite --locked --test sha_parity
 
-  # Keep the native proof suite independent of core feature resolution.
+  # Split each backend into complementary native filters and a separate
+  # routing build so cold builds do not share one timeout with every proof.
   # Retain debug checks on the default build. The parallel release run
   # also exercises the portable prover via the same-key differential tests.
   test-exact:
-    name: test (sparq-zk-exact, ${{ matrix.backend }})
+    name: test (sparq-zk-exact, ${{ matrix.backend }}, ${{ matrix.group }})
     runs-on: ubuntu-latest
     timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
+        backend: [portable, arkworks]
+        group: [domains, bags, other, routing]
         include:
           - backend: portable
             threads: 1
@@ -183,8 +186,26 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Native exact proofs and key validation
-        run: cargo test --locked -p sparq-zk-exact ${{ matrix.profile }} ${{ matrix.features }} -- --test-threads=2
+        if: matrix.group != 'routing'
+        shell: bash
+        run: |
+          case ${{ matrix.group }} in
+            domains) filter=(tests::bags::domains::) ;;
+            bags) filter=(tests::bags:: --skip tests::bags::domains::) ;;
+            other) filter=(--skip tests::bags::) ;;
+            *) exit 1 ;;
+          esac
+          cargo test --locked -p sparq-zk-exact ${{ matrix.profile }} ${{ matrix.features }} \
+            -- --test-threads=2 "${filter[@]}" | tee exact-tests.log
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed' exact-tests.log
+      - name: Recompute the exact blinding vector independently
+        if: matrix.group == 'routing'
+        run: python3 scripts/tests/test_exact_blinding.py
+      - name: Check routing wrapper selection and binary identity
+        if: matrix.group == 'routing'
+        run: python3 scripts/tests/test_bench_routing.py
       - name: Verify the answers adapter and its nested exact draft
+        if: matrix.group == 'routing'
         shell: bash
         env:
           ROUTING_QUERIES: age

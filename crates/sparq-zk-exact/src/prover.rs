@@ -135,7 +135,7 @@ impl Prover {
                 }
                 // Every original row must hold, also in release builds.
                 let rows = plan.rows.check(t, z)?;
-                let h = Zeroizing::new(plan.transform.quotient(rows)?);
+                let h = plan.transform.quotient(rows)?;
                 let scalars = Zeroizing::new(
                     z.par_iter()
                         .map(|&x| msm::Scalar::from_fr(x))

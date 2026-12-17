@@ -471,6 +471,26 @@ fn exchange_and_layout() {
         let mut cache = HolderCache::default();
         let bytes = setup.encode();
         let key = cache.prefetch(owner.digest(), &bytes).unwrap();
+        if q == C {
+            // Equivalent source text permits a second canonical artifact
+            // under the same verifier pin. Each hit must retain its own key.
+            let mut alternate = bytes.clone();
+            let start = bytes
+                .windows(r.query.len())
+                .position(|s| s == r.query.as_bytes())
+                .unwrap();
+            alternate[start] = b'p'; // PREFIX is case-insensitive.
+            let pin = owner.digest();
+            let second = cache.prefetch(pin, &alternate).unwrap();
+            assert_ne!(key.artifact_digest, second.artifact_digest);
+            assert!(!std::sync::Arc::ptr_eq(&key.pk, &second.pk));
+            for (blob, expected) in [(&bytes, &key), (&alternate, &second)] {
+                let hit = cache.prefetch(pin, blob).unwrap();
+                assert!(std::sync::Arc::ptr_eq(&expected.pk, &hit.pk));
+            }
+            assert!(cache.evict(pin));
+            assert_eq!(cache.retained_bytes(), 0);
+        }
         let stored = StoredRequest::create(r.clone(), &owner, [9; 32]).unwrap();
         let local = StoredRequest::read(stored.bytes(), r.issuers.clone(), &key).unwrap();
         let store = Once(Default::default());

@@ -323,21 +323,26 @@ impl Relation {
         Ok([public, private].concat())
     }
     fn assignment_cs(self, hints: bool) -> Result<AssignmentCs> {
-        let cs = AssignmentCs(ConstraintSystem::new_ref());
-        cs.0.set_mode(SynthesisMode::Prove {
-            construct_matrices: false,
-            generate_lc_assignments: true,
-        });
-        if hints {
-            crate::r1cs::hints::enable(&cs.0)?;
-        }
-        self.generate_constraints(cs.0.clone())?;
-        Ok(cs)
+        AssignmentCs(ConstraintSystem::new_ref()).synthesize(self, hints)
     }
 }
 
 // Own one assignment's scratch space, including on synthesis failure.
 struct AssignmentCs(crate::r1cs::Cs);
+
+impl AssignmentCs {
+    fn synthesize(self, relation: impl ConstraintSynthesizer<Fr>, hints: bool) -> Result<Self> {
+        self.0.set_mode(SynthesisMode::Prove {
+            construct_matrices: false,
+            generate_lc_assignments: true,
+        });
+        if hints {
+            crate::r1cs::hints::enable(&self.0)?;
+        }
+        relation.generate_constraints(self.0.clone())?;
+        Ok(self)
+    }
+}
 
 impl Drop for AssignmentCs {
     fn drop(&mut self) {
@@ -353,6 +358,37 @@ impl Drop for AssignmentCs {
 #[cfg(test)]
 thread_local! {
     pub(crate) static LAST_HINTS: std::cell::Cell<Option<crate::r1cs::hints::Hits>> = const { std::cell::Cell::new(None) };
+}
+
+#[test]
+fn failed_synthesis_clears_partial_assignments() {
+    struct Failing;
+    impl ConstraintSynthesizer<Fr> for Failing {
+        fn generate_constraints(self, cs: crate::r1cs::Cs) -> ark_relations::gr1cs::Result<()> {
+            let _ = cs.new_input_variable(|| Ok(Fr::from(2)))?;
+            let private = cs.new_witness_variable(|| Ok(Fr::from(3)))?;
+            // A unit coefficient would alias the witness without storing an LC.
+            let _ = cs.new_lc(|| (Fr::from(2), private).into())?;
+            let system = cs.borrow().unwrap();
+            assert_eq!(
+                system.assignments.instance_assignment.last(),
+                Some(&Fr::from(2))
+            );
+            assert_eq!(
+                system.assignments.witness_assignment.last(),
+                Some(&Fr::from(3))
+            );
+            assert_eq!(system.assignments.lc_assignment.last(), Some(&Fr::from(6)));
+            Err(ark_relations::gr1cs::SynthesisError::Unsatisfiable)
+        }
+    }
+    let scratch = ConstraintSystem::new_ref();
+    let result = AssignmentCs(scratch.clone()).synthesize(Failing, true);
+    assert!(matches!(result, Err(Error::Proof)));
+    let system = scratch.borrow().unwrap();
+    assert!(system.assignments.instance_assignment.is_empty());
+    assert!(system.assignments.witness_assignment.is_empty());
+    assert!(system.assignments.lc_assignment.is_empty());
 }
 
 #[test]

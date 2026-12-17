@@ -12,7 +12,9 @@ ROUTING_QUERIES=age cargo run --locked --release --manifest-path proof-methods/C
 For the admitted `exact-g16` row check that `prover` and `draft.prover` both read `portable` on the first run and `arkworks` on the second. A refusal reports only the configured backend.
 Cargo unifies features. When embedding, disable defaults on every dependency path that enables the portable holder and check `sparq_zk_exact::PROVER` before deployment. The routing driver rejects an unexpected selection.
 
-The full routing script accepts `EXACT_PROVER=portable` (default) or `EXACT_PROVER=arkworks`. It passes that choice to the executable, which exits before setup on a mismatch. When run directly, the driver checks this variable only if set. Run both without the external circuit toolchain.
+The full routing script accepts `EXACT_PROVER=portable` (default) or `EXACT_PROVER=arkworks`. It passes that choice to the executable, which exits before setup on a mismatch. When run directly, the driver checks this variable only if set.
+
+Give each checkout its own `CARGO_TARGET_DIR`. The wrapper uses Python 3 and `sha256sum` or `shasum`. It runs private copies of the built drivers, checks their hashes and Cargo's paths before each measurement, and checks every exact prover label before forwarding a row. Keep results only if the final `SPARQ-BENCH-DONE` reports `ok`. Run both without the external circuit toolchain.
 
 ```sh
 SKIP_CIRCUIT=1 proof-methods/bench-routing.sh

@@ -2,7 +2,7 @@
 //! on the entire hedge. The hedge gives a second line of defense on reuse.
 use crate::{Approved, Digest, Error, Result};
 use ark_bn254::Fr;
-use ark_ff::{AdditiveGroup, Field};
+use ark_ff::{AdditiveGroup, Field, PrimeField};
 use ark_serialize::CanonicalSerialize;
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest as _, Sha256};
@@ -12,9 +12,30 @@ use zeroize::{Zeroize, Zeroizing};
 type Coins = Zeroizing<[Fr; 2]>;
 
 pub(super) fn fresh(z: &[Fr], key: &Approved) -> Result<Coins> {
-    masked(z, &key.digest(), &key.artifact_digest, |dest| {
+    with_reader(z, key, |dest| {
         OsRng.try_fill_bytes(dest).map_err(|_| Error::Proof)
     })
+}
+
+fn with_reader(
+    z: &[Fr],
+    key: &Approved,
+    read: impl FnMut(&mut [u8]) -> Result<()>,
+) -> Result<Coins> {
+    masked(z, &key.digest(), &key.artifact_digest, read)
+}
+
+#[cfg(test)]
+pub(super) fn check_key_binding(z: &[Fr], key: &Approved, pin: Digest, bytes: &[u8]) {
+    let artifact = Sha256::digest(bytes).into();
+    assert_ne!(pin, artifact);
+    // A zero seed and two zero masks expose exactly the production offsets.
+    let observed = with_reader(z, key, |dest| {
+        dest.fill(0);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(observed, derive(&[0; 64], z, &pin, &artifact).unwrap());
 }
 
 fn masked(
@@ -64,19 +85,20 @@ fn derive(entropy: &[u8; 64], z: &[Fr], vk: &Digest, artifact: &Digest) -> Resul
     block.pad_with_zeros()[..].zeroize();
     encoded.map_err(|_| Error::Proof)?;
     let mut xof = Shake256::default();
-    xof.update(b"sparq/exact-g16/blinding/v2");
+    xof.update(b"sparq/exact-g16/blinding/v3");
     xof.update(entropy);
     xof.update(&*digest);
     xof.update(&crate::witness::encode(statement));
     xof.update(vk);
     xof.update(artifact);
     let mut reader = xof.finalize_xof();
+    // Every XOF output defines two offsets. Only the independent OS
+    // masks need uniform sampling, so the hedge never retries or refuses.
+    let mut wide = Zeroizing::new([0u8; 64]);
     let mut coins = Zeroizing::new([Fr::ZERO; 2]);
     for coin in coins.iter_mut() {
-        *coin = sample(|dest| {
-            reader.read(dest);
-            Ok(())
-        })?;
+        reader.read(&mut *wide);
+        *coin = Fr::from_le_bytes_mod_order(&*wide);
     }
     Ok(coins)
 }
@@ -84,7 +106,7 @@ fn derive(entropy: &[u8; 64], z: &[Fr], vk: &Digest, artifact: &Digest) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ark_ff::{MontFp, PrimeField};
+    use ark_ff::MontFp;
 
     #[test]
     fn repeated_entropy_is_bound_to_every_input() {
@@ -93,16 +115,17 @@ mod tests {
             *derive(&[seed; 64], z, &[vk; 32], &[artifact; 32]).unwrap()
         };
         let [r, s] = hedge(7, &z, 8, 9);
-        // Independently computed SHA-256/SHAKE256 vector. The first
-        // masked block is out of range, the next two are accepted.
+        // Independent SHA-256/SHAKE256 vector, two wide little-endian offsets.
         assert_eq!(
             r,
-            MontFp!("8085180143099527235453519518959509148194257655897900696850756866379934228900")
+            MontFp!(
+                "16390961856709624375005646103762166052259109808106496075341696186930792711784"
+            )
         );
         assert_eq!(
             s,
             MontFp!(
-                "19255844648157630822134390849344797139398929080288274979216799027916590306382"
+                "17659992900629232768301925961593736598196457144813863579755181452323120901306"
             )
         );
         let different = |[a, b]: [Fr; 2]| {
@@ -159,12 +182,13 @@ mod tests {
         for inputs in [&[][..], &[&seed[..]], &[&seed[..], &one[..]]] {
             assert_eq!(run(inputs).unwrap_err(), Error::Proof);
         }
-        assert_eq!(
-            sample(|buf| {
-                buf.fill(0xff);
-                Ok(())
-            }),
-            Err(Error::Proof)
-        );
+        // Exhaust either mask, even with a usable seed and hedge.
+        for mut draws in [
+            vec![seed.as_slice()],
+            vec![seed.as_slice(), zero.as_slice()],
+        ] {
+            draws.extend(std::iter::repeat_n(modulus.as_slice(), 128));
+            assert_eq!(run(&draws).unwrap_err(), Error::Proof);
+        }
     }
 }

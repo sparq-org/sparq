@@ -932,7 +932,7 @@ fn indexed_proofs_cover_padded_and_full_selections() {
         snapshots: &snapshots,
         ..Default::default()
     };
-    let documents = |full: bool| {
+    let documents = |full: bool, shared_subject_object: Option<&str>| {
         (0..if full { 4 } else { 1 })
             .map(|i| {
                 let mut doc = checks::checked(1, Some(9), 8).document;
@@ -949,11 +949,14 @@ fn indexed_proofs_cover_padded_and_full_selections() {
                         doc += &format!("<urn:s> <urn:item> <urn:obj{i}-{j}> .\n");
                     }
                     for j in 0..8 {
-                        // Repeat one triple across credentials. The default
-                        // graph merges it before COUNT evaluates the bag.
-                        let source = if i == 1 && j == 0 { 0 } else { i };
+                        // Share one subject across credentials, varying only
+                        // its second object to test exact triple identity.
+                        let (source, object) = match (i, j, shared_subject_object) {
+                            (1, 0, Some(object)) => (0, object),
+                            _ => (i, "urn:item"),
+                        };
                         doc += &format!(
-                            "<urn:nonempty{source}-{j}> <urn:payments:absent> <urn:item> .\n"
+                            "<urn:nonempty{source}-{j}> <urn:payments:absent> <{object}> .\n"
                         );
                     }
                 } else {
@@ -971,7 +974,12 @@ fn indexed_proofs_cover_padded_and_full_selections() {
             })
             .collect::<Vec<_>>()
     };
-    let wallets = [documents(false), documents(true)];
+    let wallets = [
+        (documents(false, None), 0),
+        (documents(true, Some("urn:item")), 31),
+        (documents(true, None), 32),
+        (documents(true, Some("urn:other")), 32),
+    ];
     for (query, count) in [
         ("SELECT ?v {<urn:s> !:amount ?v}", false),
         ("SELECT (COUNT(*) AS ?n) {?s :absent ?x}", true),
@@ -988,8 +996,10 @@ fn indexed_proofs_cover_padded_and_full_selections() {
             .prefetch(owner.digest(), &setup.encode())
             .unwrap();
         drop(setup);
-        for docs in &wallets {
-            r.challenge[0] = docs.len() as u8;
+        // The last two variants only change the COUNT input.
+        let cases = if count { &wallets[..] } else { &wallets[..2] };
+        for (index, (docs, n)) in cases.iter().enumerate() {
+            r.challenge[0] = index as u8 + 1;
             let wallet = docs
                 .iter()
                 .map(|c| Imported::import(c).unwrap())
@@ -1018,8 +1028,7 @@ fn indexed_proofs_cover_padded_and_full_selections() {
             );
             assert_eq!(bag(&s.rows), bag(&plain.rows));
             if count {
-                let n = if docs.len() == 1 { 0 } else { 31 };
-                assert_eq!(s.rows, vec![vec![Some(oxrdf::Literal::from(n).into())]]);
+                assert_eq!(s.rows, vec![vec![Some(oxrdf::Literal::from(*n).into())]]);
                 s.rows[0][0] = Some(oxrdf::Literal::from(n + 1).into());
             } else {
                 assert_eq!(s.rows.len(), if docs.len() == 1 { 1 } else { 29 });

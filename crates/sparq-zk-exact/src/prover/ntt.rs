@@ -4,6 +4,7 @@ use crate::{Error, Result};
 use ark_bn254::Fr;
 use ark_ff::{AdditiveGroup, FftField, Field};
 use rayon::prelude::*;
+use zeroize::Zeroizing;
 
 pub(super) struct Plan {
     forward: Vec<Fr>,
@@ -131,7 +132,7 @@ impl Plan {
     // The checked rows imply C = A*B mod (X^n - 1). Write A*B = L + X^n H,
     // with deg L < n. Cyclic convolution gives L+H, negacyclic convolution
     // on psi <omega> gives L-H. Half the difference is the monomial H.
-    pub(super) fn quotient(&self, mut rows: Checked) -> Result<Vec<Fr>> {
+    pub(super) fn quotient(&self, mut rows: Checked) -> Result<Zeroizing<Vec<Fr>>> {
         let Checked(a, b, c) = &mut rows;
         let n = a.len();
         let inv = |p: &mut [Fr]| butterfly::<true>(p, &self.inverse);
@@ -149,18 +150,21 @@ impl Plan {
             .with_min_len(512)
             .for_each(|(x, y)| *x *= y);
         inv(a);
-        let mut h = (0..n)
+        let mut h = Zeroizing::new(Vec::new());
+        (0..n)
             .into_par_iter()
             .with_min_len(512)
             .map(|i| {
                 let j = rev(i, n);
                 c[j] * self.scale - a[j] * self.untwist[j]
             })
-            .collect::<Vec<_>>();
+            .collect_into_vec(&mut h);
         // deg H <= n-2, exactly the length of the approved H query.
-        if h.pop() != Some(Fr::ZERO) {
+        // Retain even the invalid coefficient for wiping on error.
+        if h.last() != Some(&Fr::ZERO) {
             return Err(Error::Proof);
         }
+        h.pop();
         Ok(h)
     }
 }
