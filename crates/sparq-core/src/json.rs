@@ -2,6 +2,27 @@
 //! (SPARQL results, SHACL and policy reports, explain plans, change streams). Callers that
 //! carry no serde use this instead of keeping their own copy.
 
+// The WASM engine otherwise dispatches a multi-way branch for each byte,
+// even in an IRI or variable name with nothing to escape.
+#[cfg(any(target_arch = "wasm32", test))]
+fn safe_prefix_len(bytes: &[u8]) -> usize {
+    const SPECIAL: [bool; 256] = {
+        let mut special = [false; 256];
+        let mut i = 0;
+        while i < 0x20 {
+            special[i] = true;
+            i += 1;
+        }
+        special[b'"' as usize] = true;
+        special[b'\\' as usize] = true;
+        special
+    };
+    bytes
+        .iter()
+        .position(|&b| SPECIAL[b as usize])
+        .unwrap_or(bytes.len())
+}
+
 /// Appends `s` to `out` with JSON string escaping (no surrounding quotes): `"` and `\`,
 /// the short escapes `\n` `\r` `\t`, and `\u00XX` (lowercase hex) for every other C0
 /// control. Everything else, including DEL and non-ASCII, passes through verbatim.
@@ -12,8 +33,11 @@
 #[inline]
 pub fn escape_into(out: &mut String, s: &str) {
     let bytes = s.as_bytes();
+    let iter = bytes.iter().enumerate();
+    #[cfg(target_arch = "wasm32")]
+    let iter = iter.skip(safe_prefix_len(bytes));
     let mut start = 0;
-    for (i, &b) in bytes.iter().enumerate() {
+    for (i, &b) in iter {
         let esc: &str = match b {
             b'"' => "\\\"",
             b'\\' => "\\\\",
@@ -55,6 +79,22 @@ mod tests {
         let mut out = String::new();
         escape_into(&mut out, s);
         out
+    }
+
+    #[test]
+    fn wasm_escape_filter_only_skips_json_safe_bytes() {
+        for byte in 0..=u8::MAX {
+            let required = matches!(byte, 0..=31 | b'"' | b'\\');
+            let prefix = [b'a', byte, b'b'];
+            let len = if required { 1 } else { prefix.len() };
+            assert_eq!(super::safe_prefix_len(&prefix), len, "byte {byte}");
+        }
+        for s in ["", "é名", "é名\n\\", "\"a\t", "a\0b"] {
+            let offset = super::safe_prefix_len(s.as_bytes());
+            let (safe, rest) = s.split_at(offset);
+            assert_eq!(format!("{safe}{}", esc(rest)), esc(s));
+            assert_eq!(rest.is_empty(), esc(s) == s);
+        }
     }
 
     #[test]
