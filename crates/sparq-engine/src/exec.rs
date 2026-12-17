@@ -60,7 +60,20 @@ use std::cmp::Ordering;
 #[path = "eqjoin.rs"]
 mod eqjoin;
 #[cfg(feature = "value-join")]
+mod filter_probe;
+#[cfg(feature = "value-join")]
 pub(crate) use eqjoin::{component_join_plan, literal_seed_plan};
+
+/// Filter pushdown can change intermediate sizes and which operands are
+/// evaluated. Retain the original plan when either is observable.
+#[cfg(any(feature = "algebra-rewrite", feature = "value-join"))]
+fn filter_reordering_allowed() -> bool {
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        return false;
+    }
+    !budget::working_set_limited() && !budget::evaluation_capacity_active()
+}
 
 #[path = "numeric_capacity.rs"]
 mod numeric_capacity;
@@ -290,9 +303,9 @@ const PAR_THRESHOLD: usize = 50_000;
 
 /// Maximum `offset + limit` (row budget) for the bounded-heap ORDER BY path.
 /// When the requested budget k is at most this threshold AND k < n (total rows),
-/// the `Slice{...OrderBy{...}}` pattern uses bounded selection O(n + k log k)
-/// instead of a full stable sort O(n log n). The threshold avoids heap overhead
-/// when k is large relative to n. sq-7d3dj.30.2
+/// the `Slice{...OrderBy{...}}` pattern uses a bounded heap for plain strings
+/// or partial selection for general sort keys. The threshold limits the
+/// overhead of maintaining the heap. sq-7d3dj.30.2
 const TOP_K_ORDER_BY_THRESHOLD: usize = 1_024;
 
 /// A join / group key (the ids of the shared or grouping columns). Inlined up to

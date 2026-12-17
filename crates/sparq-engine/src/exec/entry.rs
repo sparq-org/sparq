@@ -90,6 +90,23 @@ fn select_bindings(
     local: &mut LocalVocab,
     pattern: &GraphPattern,
 ) -> Result<Bindings, String> {
+    #[cfg(feature = "algebra-rewrite")]
+    if let GraphPattern::Project { inner, variables } = pattern {
+        if matches!(inner.as_ref(), GraphPattern::Filter { .. })
+            && !trace::enabled()
+            && filter_reordering_allowed()
+        {
+            if let Some(rewritten) = crate::rewrite::projected_iri_filter(inner, variables) {
+                #[cfg(test)]
+                IRI_FILTER_USED.set(true);
+                return Ok(project_bindings(eval_modified(graph, local, &rewritten)?, variables));
+            }
+        }
+    }
+    #[cfg(feature = "value-join")]
+    if let Some(b) = filter_probe::try_root(graph, local, pattern, false)? {
+        return Ok(b);
+    }
     #[cfg(feature = "dp-planner")]
     if let GraphPattern::Project { inner, variables } = pattern {
         if let GraphPattern::Bgp { patterns } = inner.as_ref() {
@@ -614,8 +631,13 @@ pub fn eval_ask(graph: &Graph, pattern: &GraphPattern) -> Result<bool, String> {
         budget::check(0)?;
         return Ok(n > 0);
     }
-    let sliced = GraphPattern::Slice { inner: Box::new(simplified), start: 0, length: Some(1) };
     let mut local = LocalVocab::for_dataset(graph);
+    #[cfg(feature = "value-join")]
+    if filter_probe::try_root(graph, &mut local, &simplified, true)?.is_some() {
+        budget::check(1)?;
+        return Ok(true);
+    }
+    let sliced = GraphPattern::Slice { inner: Box::new(simplified), start: 0, length: Some(1) };
     let b = eval_query_root(graph, &mut local, &sliced)?;
     budget::check(b.rows.len())?;
     Ok(!b.rows.is_empty())
@@ -1006,5 +1028,49 @@ mod materialise_budget_tests {
         });
         assert!(gate.is_ok());
         assert_eq!(done, (0..5000u64).map(|i| i as Id).collect::<Vec<_>>());
+    }
+}
+
+#[cfg(all(test, feature = "algebra-rewrite"))]
+thread_local! {
+    static IRI_FILTER_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, feature = "algebra-rewrite"))]
+#[test]
+fn prepared_iri_filters_bind_before_scanning_and_preserve_the_projected_bag() {
+    let g = Graph::load_str(
+        r#"<urn:a> a <urn:T> ; <urn:p> 1, 2 ; <urn:q> 3 .
+           <urn:b> a <urn:T> ; <urn:q> 1 ."#,
+        "turtle",
+    )
+    .unwrap();
+    let general = crate::QueryBudget { strict_numeric_capacity: true, ..Default::default() };
+    for (filter, fires, n) in [
+        ("?p = <urn:p>", true, 2),
+        ("<urn:q> = ?p", true, 2),
+        ("sameTerm(?p, <urn:missing>)", true, 0),
+        ("?v = 1.0", false, 2),
+        ("?p = <urn:p> || ?p = <urn:q>", false, 4),
+    ] {
+        for projection in ["?s", "?s ?p ?v"] {
+            let q = format!("SELECT {projection} WHERE {{
+                ?s a <urn:T> . ?s ?p ?v FILTER({filter}) }}");
+            let raw = spargebra::SparqlParser::new().parse_query(&q).unwrap();
+            let prepared = crate::PreparedQuery::from_query_with_versions(raw, vec![]).unwrap();
+            IRI_FILTER_USED.set(false);
+            let actual = crate::query_prepared(&g, &prepared).unwrap();
+            assert_eq!(IRI_FILTER_USED.take(), fires, "{q}");
+            let expected = crate::query_prepared_with_budget(&g, &prepared, &general).unwrap();
+            assert!(!IRI_FILTER_USED.take());
+            assert_eq!(actual.vars, expected.vars);
+            assert_eq!(actual.len(), n, "{q}");
+            let bag = |r: crate::QueryResult| {
+                let mut rows: Vec<_> = r.rows.iter().map(|row| format!("{row:?}")).collect();
+                rows.sort();
+                rows
+            };
+            assert_eq!(bag(actual), bag(expected), "{q}");
+        }
     }
 }

@@ -1,0 +1,297 @@
+//! Index probes for unordered, filtered roots. Only the outer SELECT and ASK
+//! know that the consumer observes only a bag or a boolean, respectively.
+
+use super::*;
+
+struct Step {
+    pattern: IdPattern,
+    inputs: [Option<usize>; 3],
+    outputs: [Option<usize>; 3],
+    tests: Vec<CompiledExpr>,
+}
+
+struct Probe {
+    steps: Vec<Step>,
+    result: Bindings,
+    remaining: usize,
+    ask: bool,
+}
+
+impl Probe {
+    fn plan(
+        graph: &Graph,
+        local: &LocalVocab,
+        arm: &GraphPattern,
+        ask: bool,
+    ) -> Result<Option<Self>, String> {
+        let GraphPattern::Filter { expr, inner } = arm else {
+            return Ok(None);
+        };
+        let GraphPattern::Bgp { patterns } = inner.as_ref() else {
+            return Ok(None);
+        };
+        // Bound both recursive depth and speculative work. Decline unusual
+        // slots so every variable written by a scan has a unique position.
+        if !(2..=8).contains(&patterns.len())
+            || !is_conjunctive(arm)
+            || !eqjoin::eligible(patterns, std::slice::from_ref(expr))
+            || patterns.iter().any(|p| {
+                has_intra_triple_repeated_var(p)
+                    || matches!(p.subject, TermPattern::BlankNode(_))
+                    || matches!(p.object, TermPattern::BlankNode(_))
+            })
+        {
+            return Ok(None);
+        }
+        let simple =
+            |e: &Expression| matches!(e, Expression::Variable(_) | Expression::NamedNode(_));
+        let mut tests = Vec::new();
+        let mut alias = None;
+        for test in eqjoin::top_conjuncts(expr) {
+            match test {
+                Expression::Not(e) if matches!(e.as_ref(), Expression::Equal(a, b) if simple(a) && simple(b)) =>
+                    {}
+                Expression::Equal(..) if ask => {
+                    let Some(edge) = eqjoin::as_var_eq(test) else {
+                        return Ok(None);
+                    };
+                    alias = Some(edge);
+                }
+                _ => return Ok(None),
+            }
+            let mut vars = FxHashSet::default();
+            eqjoin::expr_vars(test, &mut vars);
+            tests.push((vars, test));
+        }
+        let mut pending = prepare_bgp(graph, patterns)?;
+        let seed = goo_seed(&pending);
+        if pending.iter().any(|p| p.unsatisfiable)
+            || (alias.is_none() && pending[seed].est > CAPPED_SEED_BLOCK)
+        {
+            return Ok(None);
+        }
+
+        let mut result = Bindings::unsorted(Vec::new(), Vec::new());
+        let mut steps = Vec::with_capacity(pending.len());
+        while !pending.is_empty() {
+            // For ASK only, an equal ID on the opposite side of a mandatory
+            // equality is worth probing. It can prove existence, never absence.
+            let input = |v: &Variable| {
+                result.col(v).or_else(|| match alias {
+                    Some((a, b)) if a == v => result.col(b),
+                    Some((a, b)) if b == v => result.col(a),
+                    _ => None,
+                })
+            };
+            let Some((i, _)) = pending
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| {
+                    steps.is_empty() || p.pos_vars.iter().flatten().any(|v| input(v).is_some())
+                })
+                .min_by_key(|(_, p)| p.est)
+            else {
+                return Ok(None); // never speculate on a Cartesian product
+            };
+            let p = pending.remove(i);
+            let inputs = p.pos_vars.each_ref().map(|v| v.as_ref().and_then(input));
+            let outputs = p.pos_vars.map(|v| {
+                let v = v?;
+                if result.col(&v).is_some() {
+                    return None;
+                }
+                result.vars.push(v);
+                Some(result.vars.len() - 1)
+            });
+            let mut ready = Vec::new();
+            tests.retain(|(vars, expr)| {
+                if vars.iter().all(|v| result.col(v).is_some()) {
+                    ready.push(compile_expr(expr, &result, local));
+                    false
+                } else {
+                    true
+                }
+            });
+            steps.push(Step {
+                pattern: p.id_pat,
+                inputs,
+                outputs,
+                tests: ready,
+            });
+        }
+        if !tests.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            steps,
+            result,
+            remaining: CAPPED_SEED_BLOCK_2,
+            ask,
+        }))
+    }
+
+    fn run(mut self, graph: &Graph, local: &LocalVocab) -> Result<Option<Bindings>, String> {
+        let mut row = Row::new();
+        row.resize(self.result.vars.len(), NO_ID);
+        self.visit(graph, local, &mut row, 0)?;
+        // A truncated SELECT or a failed identity probe must retry the original
+        // plan. Value equality can hold between different RDF terms.
+        if self.remaining == 0 || (self.ask && self.result.rows.is_empty()) {
+            return Ok(None);
+        }
+        Ok(Some(self.result))
+    }
+
+    fn visit(
+        &mut self,
+        graph: &Graph,
+        local: &LocalVocab,
+        row: &mut Row,
+        depth: usize,
+    ) -> Result<(), String> {
+        let step = &self.steps[depth];
+        let mut pattern = step.pattern;
+        for (slot, col) in pattern.iter_mut().zip(step.inputs) {
+            if let Some(c) = col {
+                *slot = Some(row[c]);
+            }
+        }
+        let mut error = None;
+        let _ = graph.store().scan_batches(&pattern, None, |batch| {
+            'candidate: for triple in batch.rows.iter() {
+                self.remaining -= 1;
+                if self.remaining == 0 {
+                    return ControlFlow::Break(());
+                }
+                if self.remaining.is_multiple_of(256) {
+                    if let Err(e) = budget::check(0) {
+                        error = Some(e);
+                        return ControlFlow::Break(());
+                    }
+                }
+                let step = &self.steps[depth];
+                for (col, id) in step.outputs.iter().zip(batch.to_spo(triple)) {
+                    if let Some(c) = col {
+                        row[*c] = id;
+                    }
+                }
+                for test in &step.tests {
+                    match eval_compiled(graph, local, &self.result, row, test) {
+                        Ok(v) if effective_boolean(&v, local.ebv_semantics) => (),
+                        Ok(_) => continue 'candidate,
+                        Err(e) => {
+                            error = Some(e);
+                            return ControlFlow::Break(());
+                        }
+                    }
+                }
+                if depth + 1 == self.steps.len() {
+                    self.result.rows.push(row.clone());
+                } else if let Err(e) = self.visit(graph, local, row, depth + 1) {
+                    error = Some(e);
+                    return ControlFlow::Break(());
+                }
+                if self.remaining == 0 || (self.ask && !self.result.rows.is_empty()) {
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        });
+        error.map_or(Ok(()), Err)
+    }
+}
+
+/// Evaluate a UNION after the correlated join has substituted the
+/// group's shared IRIs. A witness can skip the other arm only if the
+/// caller established that no remaining shared column can reject it.
+pub(super) fn try_union(
+    graph: &Graph,
+    local: &LocalVocab,
+    union: &GraphPattern,
+    ask: bool,
+) -> Result<Option<Bindings>, String> {
+    let GraphPattern::Union { left, right } = union else {
+        return Ok(None);
+    };
+    let Some(l) = Probe::plan(graph, local, left, ask)? else {
+        return Ok(None);
+    };
+    let Some(r) = Probe::plan(graph, local, right, ask)? else {
+        return Ok(None);
+    };
+    match (l.run(graph, local)?, ask) {
+        (Some(b), true) => Ok(Some(b)),
+        (None, true) => r.run(graph, local),
+        (Some(b), false) => Ok(r.run(graph, local)?.map(|other| union_bindings(b, other))),
+        (None, false) => Ok(None),
+    }
+}
+
+pub(super) fn try_root(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    root: &GraphPattern,
+    ask: bool,
+) -> Result<Option<Bindings>, String> {
+    use GraphPattern as G;
+    let (inner, distinct) = match root {
+        G::Distinct { inner } => (inner.as_ref(), true),
+        _ => (root, false),
+    };
+    let G::Project { inner, variables } = inner else {
+        return Ok(None);
+    };
+    if !matches!(inner.as_ref(), G::Filter { .. } | G::Join { .. })
+        || trace::enabled()
+        || view::default_is_empty()
+    {
+        return Ok(None);
+    }
+    budget::check(0)?;
+    let mut result = match inner.as_ref() {
+        G::Filter { .. } => {
+            let Some(plan) = Probe::plan(graph, local, inner, ask)? else {
+                return Ok(None);
+            };
+            let Some(b) = plan.run(graph, local)? else {
+                return Ok(None);
+            };
+            b
+        }
+        G::Join { left, right } => {
+            let (G::Bgp { patterns }, G::Union { .. }) = (left.as_ref(), right.as_ref()) else {
+                return Ok(None);
+            };
+            // Only revisit a small, pure prefix if the correlated probe declines.
+            if !sip::enabled()
+                || !(1..=2).contains(&patterns.len())
+                || !eqjoin::eligible(patterns, &[])
+                || collect_vars(patterns).len() != 1
+            {
+                return Ok(None);
+            }
+            let prefix_plan = prepare_bgp(graph, patterns)?;
+            if prefix_plan
+                .iter()
+                .any(|p| p.pos_vars.iter().all(Option::is_none))
+                || prefix_plan[goo_seed(&prefix_plan)].est > SIP_MAX_SMALL_ROWS
+            {
+                return Ok(None);
+            }
+            let prefix = eval_graph_pattern(graph, local, left)?;
+            let Some(joined) =
+                try_sip_join(graph, local, &prefix, right, SipJoin::FilteredRoot { ask })?
+            else {
+                return Ok(None);
+            };
+            joined
+        }
+        _ => return Ok(None),
+    };
+    eqjoin::record_probe();
+    result = project_bindings(result, variables);
+    if distinct {
+        distinct_bindings(&mut result);
+    }
+    Ok(Some(result))
+}

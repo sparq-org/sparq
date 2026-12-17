@@ -120,20 +120,19 @@ fn set_disabled(v: bool) {
     DISABLED.with(|d| d.set(v));
 }
 
+pub(super) fn record_probe() {
+    FIRED.with(|f| f.set(f.get() + 1));
+}
+
 #[cfg(test)]
 fn fired() -> u64 {
     FIRED.with(|f| f.get())
 }
 
-/// Both plans can change the row stream seen by a filter, budget or proof trace.
-fn eligible(patterns: &[TriplePattern], filters: &[Expression]) -> bool {
-    #[cfg(feature = "zk")]
-    if crate::zk::enabled() {
-        return false;
-    }
+/// All plans can change the row stream seen by a filter, budget or proof trace.
+pub(super) fn eligible(patterns: &[TriplePattern], filters: &[Expression]) -> bool {
     !DISABLED.with(Cell::get)
-        && !budget::working_set_limited()
-        && !budget::evaluation_capacity_active()
+        && filter_reordering_allowed()
         && !patterns.iter().any(has_quoted_triple_term)
         && filters.iter().all(expr_total)
 }
@@ -239,7 +238,7 @@ pub(super) fn try_eq_component_join(
     else {
         return Ok(None);
     };
-    FIRED.with(|f| f.set(f.get() + 1));
+    record_probe();
 
     let n_comps = components.len();
     let mut clusters: Vec<Option<Bindings>> = Vec::with_capacity(n_comps);
@@ -320,7 +319,7 @@ fn expr_total(e: &Expression) -> bool {
 /// expression is a single conjunct. A surviving FILTER row needs EVERY conjunct
 /// TRUE (false and type-error both eliminate), which is what licenses treating one
 /// equality conjunct as a join key.
-fn top_conjuncts(e: &Expression) -> Vec<&Expression> {
+pub(super) fn top_conjuncts(e: &Expression) -> Vec<&Expression> {
     match e {
         Expression::And(a, b) => {
             let mut v = top_conjuncts(a);
@@ -332,7 +331,7 @@ fn top_conjuncts(e: &Expression) -> Vec<&Expression> {
 }
 
 /// `Some((a, b))` iff `e` is exactly `?a = ?b` for two distinct variables.
-fn as_var_eq(e: &Expression) -> Option<(&Variable, &Variable)> {
+pub(super) fn as_var_eq(e: &Expression) -> Option<(&Variable, &Variable)> {
     if let Expression::Equal(x, y) = e {
         if let (Expression::Variable(a), Expression::Variable(b)) = (x.as_ref(), y.as_ref()) {
             if a != b {
@@ -347,7 +346,7 @@ fn as_var_eq(e: &Expression) -> Option<(&Variable, &Variable)> {
 /// [`expr_total`] shapes, so `EXISTS` / `FunctionCall` are unreachable — handled
 /// conservatively anyway (their variables are collected, keeping the ⊆-component
 /// check safe if the whitelist ever widens).
-fn expr_vars(e: &Expression, out: &mut FxHashSet<Variable>) {
+pub(super) fn expr_vars(e: &Expression, out: &mut FxHashSet<Variable>) {
     use Expression::*;
     match e {
         Variable(v) | Bound(v) => {
@@ -651,7 +650,7 @@ pub(super) fn try_literal_seed(
         }
     }
 
-    FIRED.with(|f| f.set(f.get() + 1));
+    record_probe();
     let var = plan.var;
     let empty = || Bindings::unsorted(collect_vars(patterns), vec![]);
     let mut result: Option<Bindings> = None;
@@ -1771,6 +1770,85 @@ mod tests {
         let r = query_with_budget(&g, &q, &QueryBudget { deadline: Some(deadline), ..Default::default() }).unwrap();
         assert!(fired() > before, "a deadline alone must keep the value join");
         assert_eq!(r.rows.len(), 1);
+    }
+
+    #[test]
+    fn ask_probes_only_accept_checked_witnesses_and_retry_value_aliases() {
+        for (a, b, answer, witness) in [
+            (r#""Ann""#, r#""Ann""#, true, true),
+            ("ex:a", "ex:a", true, true),
+            ("1", "1.0", true, false),
+            ("1", "2", false, false),
+            (r#""NaN"^^xsd:double"#, r#""NaN"^^xsd:double"#, false, false),
+        ] {
+            let g = Graph::load_str(&format!("{PFX} ex:s ex:p {a} . ex:t ex:q {b} ."), "turtle").unwrap();
+            for cmp in ["?a = ?b", "?b = ?a"] {
+                let q = format!("{PFX} ASK {{ ?s ex:p ?a . ?t ex:q ?b FILTER({cmp}) }}");
+                let (on, scans) = with_scans(|| crate::ask(&g, &q).unwrap());
+                assert_eq!(scans.is_empty(), witness, "{q} {a} {b}");
+                assert_eq!(on, answer, "{a} {b}");
+                assert_on_off_equal(&g, &q);
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_union_probes_preserve_bags_scope_and_projection() {
+        let g = Graph::load_str(
+            &format!(r#"{PFX}
+                ex:a ex:tag ex:start . ex:b ex:tag ex:start .
+                ex:x ex:p ex:a, ex:b, ex:c . ex:y ex:p ex:a, ex:c .
+                ex:c ex:name "C", "See" . ex:b ex:name "B" ."#),
+            "turtle",
+        )
+        .unwrap();
+        let arm = "?d ex:p ?s, ?v . ?v ex:name ?n FILTER(?s != ?v)";
+        let chain = "?d ex:p ?s, ?v . ?e ex:p ?v, ?w . ?w ex:name ?n
+                     FILTER(?s != ?v && ?d != ?e && ?w != ?v && ?w != ?s)";
+        for (l, r) in [(arm, arm), (chain, arm), (arm, chain)] {
+            let body = format!("?s ex:tag ex:start . {{ {l} }} UNION {{ {r} }}");
+            for form in ["SELECT ?n", "SELECT DISTINCT ?n", "SELECT ?d ?v ?e ?w ?n", "ASK"] {
+                let q = format!("{PFX} {form} WHERE {{ {body} }}");
+                let rows = assert_on_off_equal(&g, &q);
+                assert!(!rows.is_empty(), "{q}");
+                if form == "SELECT ?n" && l == r {
+                    assert_eq!(rows.len(), 14);
+                }
+            }
+        }
+        // A missing witness on the first arm still permits a right-arm hit.
+        let q = format!("{PFX} ASK {{ ?s ex:tag ex:start .
+            {{ ?d ex:p ?s, ?v . ?v ex:tag ?w FILTER(?v != ?w && ?w != ?w) }} UNION {{ {arm} }} }}");
+        assert_eq!(assert_on_off_equal(&g, &q).len(), 1);
+
+        // An outer binding must not turn an arm-local unbound error into true.
+        let q = format!("{PFX} SELECT ?n WHERE {{ ?s ex:tag ex:start .
+            {{ ?v ex:name ?n FILTER(?s != ?v) }} UNION {{ {arm} }} }}");
+        assert_eq!(assert_declines(&g, &q).len(), 7);
+        for filter in ["?s != ?v || ?v = ?s", "sameTerm(?v, ?s)"] {
+            let q = format!("{PFX} SELECT * WHERE {{ ?d ex:p ?s, ?v FILTER({filter}) }}");
+            assert!(!assert_declines(&g, &q).is_empty());
+        }
+    }
+
+    #[test]
+    fn filtered_probe_work_limit_discards_partial_results() {
+        let g = Graph::load_str(
+            &format!("{PFX} ex:x ex:p ex:a, ex:b, ex:c . ex:y ex:p ex:a, ex:b ."),
+            "turtle",
+        )
+        .unwrap();
+        let q = format!("{PFX} SELECT ?a ?b WHERE {{ ?s ex:p ?a, ?b FILTER(?a != ?b) }}");
+        assert_eq!(assert_on_off_equal(&g, &q).len(), 8);
+        // The seed fits but the second scan outgrows the speculative work
+        // budget. A truncated SELECT would silently lose the tail of the bag.
+        let ttl: String = (0..257).map(|i| format!("ex:z ex:p ex:v{i} .\n")).collect();
+        let wide = Graph::load_str(&format!("{PFX} {ttl}"), "turtle").unwrap();
+        assert_eq!(assert_declines(&wide, &q).len(), 257 * 256);
+        let b = QueryBudget { max_rows: Some(100), ..Default::default() };
+        let before = fired();
+        assert_eq!(query_with_budget(&g, &q, &b).unwrap().len(), 8);
+        assert_eq!(fired(), before);
     }
 
     #[test]

@@ -398,6 +398,48 @@ pub(super) fn cmp_strid_val(graph: &Graph, a: Id, vclass: u8, vkind: u8, vkey: O
     }
 }
 
+/// A plain string's lexical bytes are its complete sort key. Retain only
+/// the best k borrowed keys, breaking ties by original position even for
+/// DESC. Leave the rows untouched on the first non-string or computed ID.
+#[cfg(not(target_arch = "wasm32"))]
+fn string_top_k<'a, K: Ord>(
+    graph: &'a Graph,
+    b: &mut Bindings,
+    col: usize,
+    k: usize,
+    key: impl Fn(&'a str) -> K,
+) -> Result<bool, String> {
+    let mut heap = std::collections::BinaryHeap::with_capacity(k);
+    for (i, row) in b.rows.iter().enumerate() {
+        if i.is_multiple_of(1024) {
+            budget::check(0)?;
+        }
+        let id = row[col];
+        if id == NO_ID || is_local(id) {
+            return Ok(false);
+        }
+        let Some(value) = graph.dict().plain_string_value(id) else {
+            return Ok(false);
+        };
+        let entry = (key(value), i);
+        if heap.len() < k {
+            heap.push(entry);
+        } else if heap.peek().is_some_and(|worst| entry < *worst) {
+            *heap.peek_mut().expect("full heap") = entry;
+        }
+    }
+    reorder_rows(b, heap.into_sorted_vec());
+    Ok(true)
+}
+
+fn reorder_rows<K>(b: &mut Bindings, keyed: Vec<(K, usize)>) {
+    if let Some(scope) = b.bnode_scope.get_mut() {
+        scope.remap(keyed.iter().map(|(_, i)| *i));
+    }
+    b.rows = keyed.into_iter().map(|(_, i)| std::mem::take(&mut b.rows[i])).collect();
+    b.sorted_by = None;
+}
+
 /// Sort or bounded-select the bindings according to `exprs`.
 ///
 /// When `row_budget` is `Some(k)` AND `k < b.rows.len()`, uses bounded selection
@@ -427,6 +469,30 @@ pub(super) fn order_bindings(
             OrderExpression::Desc(e) => (true, compile_expr(e, b, local)),
         })
         .collect();
+
+    let n = b.rows.len();
+
+    if row_budget == Some(0) {
+        b.rows.clear();
+        b.sorted_by = None;
+        return Ok(());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (Some(k), [(desc, CompiledExpr::Var(Some(col)))]) = (row_budget, compiled_order.as_slice()) {
+        if k < n && !budget::evaluation_capacity_active() {
+            let sorted = if *desc {
+                string_top_k(graph, b, *col, k, std::cmp::Reverse)?
+            } else {
+                string_top_k(graph, b, *col, k, std::convert::identity)?
+            };
+            if sorted {
+                #[cfg(test)]
+                STRING_HEAP_USED.set(true);
+                return Ok(());
+            }
+        }
+    }
 
     // The sort key cell for one compiled ORDER expression of one row. Numeric keys use the
     // numerics cache; temporal keys borrow prevalidated exact cache entries. IRI
@@ -491,14 +557,6 @@ pub(super) fn order_bindings(
         }
         Ok((key, i))
     };
-
-    let n = b.rows.len();
-
-    if row_budget == Some(0) {
-        b.rows.clear();
-        b.sorted_by = None;
-        return Ok(());
-    }
 
     #[cfg(feature = "parallel")]
     let mut keyed: Vec<_> = if n >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
@@ -566,10 +624,37 @@ pub(super) fn order_bindings(
         keyed.sort_by(cmp);
     }
 
-    if let Some(scope) = b.bnode_scope.get_mut() {
-        scope.remap(keyed.iter().map(|(_, i)| *i));
-    }
-    b.rows = keyed.into_iter().map(|(_, i)| std::mem::take(&mut b.rows[i])).collect();
-    b.sorted_by = None;
+    reorder_rows(b, keyed);
     Ok(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    static STRING_HEAP_USED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn string_heap_matches_stable_slices_and_declines_mixed_columns() {
+    // Include equal keys on both sides of the cutoff and distinguish them by subject.
+    let data = r#"<urn:a> <urn:p> "z" . <urn:b> <urn:p> "" .
+        <urn:c> <urn:p> "é" . <urn:d> <urn:p> "10" . <urn:e> <urn:p> "2" .
+        <urn:f> <urn:p> "10" . <urn:g> <urn:p> "10" ."#;
+    for extra in ["", "1", "<urn:t>", r#""abc"@en"#] {
+        let mut ttl = data.to_owned();
+        if !extra.is_empty() {
+            ttl.push_str(&format!(" <urn:h> <urn:p> {extra} ."));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        for dir in ["ASC", "DESC"] {
+            let q = format!("SELECT ?s WHERE {{ ?s <urn:p> ?v }} ORDER BY {dir}(?v)");
+            let full = crate::query(&g, &q).unwrap();
+            for (offset, len) in [(0, 1), (1, 2), (3, 2)] {
+                STRING_HEAP_USED.set(false);
+                let slice = crate::query(&g, &format!("{q} OFFSET {offset} LIMIT {len}")).unwrap();
+                assert_eq!(STRING_HEAP_USED.take(), extra.is_empty(), "{q} {extra}");
+                assert_eq!(slice.rows, full.rows[offset..offset + len], "{q} {extra}");
+            }
+        }
+    }
 }
