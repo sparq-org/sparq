@@ -247,8 +247,9 @@ impl Approved {
             self.comparisons
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // Prefetch compiled the approved shape locally and checked the
-            // artifact against those matrices. Rehash that same template
-            // only for identical synthesis inputs, including source text.
+            // artifact against those matrices. Identical synthesis inputs,
+            // including source text, justify reuse. Rehash defensively to
+            // detect any divergence from the approved digest.
             let template = if shape.same_template(&self.verifier.shape) {
                 self.template.clone()
             } else {
@@ -296,7 +297,10 @@ impl HolderCache {
         self.0.retain(|(_, a)| a.digest() != pin);
         self.0.len() != n
     }
-    /// Call on arrival, before wallet inspection. Supply the VK digest in X.
+    /// Approve local bytes before wallet inspection. Supply the VK digest
+    /// in X. Call [`crate::service::StoredRequest::check_profile`] first
+    /// for a stored request. Use [`crate::service::ReleaseSlot::receive`]
+    /// when the peer can choose the artifact or observe retrieval.
     pub fn prefetch(&mut self, pin: Digest, bytes: &[u8]) -> crate::Result<Approved> {
         let digest = artifact_digest(bytes)?;
         if let Some(i) = self.0.iter().position(|(cached, _)| *cached == digest) {
@@ -1073,9 +1077,14 @@ mod tests {
             .unwrap();
         let point = &mut setup.0.pk.l_query[i];
         *point = (*point + G1Affine::generator()).into();
+        // Ensure this canonical but inconsistent query reaches the
+        // batched validation path with the same verifier pin.
+        assert!(setup.0.pk.l_query.iter().filter(|p| !p.is_zero()).count() >= 1 << 13);
         let changed = setup.encode();
         assert_eq!(setup.verifier().unwrap().digest(), pin);
+        sum::LAST_BATCH_TERMS.set(0);
         assert!(matches!(cache.prefetch(pin, &changed), Err(Error::Key)));
+        assert!(sum::LAST_BATCH_TERMS.get() >= 1 << 13);
         assert!(Arc::ptr_eq(
             &replacement.pk,
             &cache.prefetch(pin, &bytes).unwrap().pk

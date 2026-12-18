@@ -552,6 +552,8 @@ fn checked_exchange() {
     let setup = Setup::generate_for(&r).unwrap();
     let v = setup.verifier().unwrap();
     let bytes = setup.encode();
+    let stored = StoredRequest::create(r.clone(), &v, [3; 32]).unwrap();
+    StoredRequest::check_profile(stored.bytes()).unwrap();
     let holder = HolderCache::default().prefetch(v.digest(), &bytes).unwrap();
     drop((bytes, setup));
     let keys = [keypair_from_seed(&[9; 32]), keypair_from_seed(&[10; 32])];
@@ -569,7 +571,6 @@ fn checked_exchange() {
     ]
     .map(|(i, k, j)| Imported::import(&checked(i, k, j)).unwrap());
     let list = r.trust_list.as_ref().unwrap().content.clone();
-    let stored = StoredRequest::create(r.clone(), &v, [3; 32]).unwrap();
     let local = StoredRequest::read_pinned(stored.bytes(), list.clone(), &holder).unwrap();
     assert_eq!(stored.request().digest, local.request().digest);
     let mut corrupt = list.clone();

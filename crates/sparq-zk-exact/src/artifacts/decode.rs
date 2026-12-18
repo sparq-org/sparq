@@ -112,6 +112,8 @@ impl Artifact {
             tau,
             tau_n,
         };
+        #[cfg(test)]
+        let artifact = tests::inject_sign_error(artifact);
         // Check the full canonical encoding independently with arkworks.
         let mut canonical = Vec::with_capacity(bytes.len());
         artifact
@@ -235,6 +237,32 @@ mod tests {
 
     thread_local! {
         pub(super) static FULL_BLOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static FLIP_SIGN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) fn inject_sign_error(mut artifact: Artifact) -> Artifact {
+        if FLIP_SIGN.replace(false) {
+            let p = artifact
+                .pk
+                .b_g2_query
+                .iter_mut()
+                .find(|p| !p.is_zero())
+                .unwrap();
+            *p = -*p;
+        }
+        artifact
+    }
+
+    #[test]
+    fn canonical_round_trip_catches_a_wrong_recovered_sign() {
+        let (artifact, _) = super::super::tests::fixture();
+        let bytes = encode(&artifact);
+        Artifact::decode(&bytes).unwrap();
+        // Flip a checked finite point after all individual checks.
+        FLIP_SIGN.set(true);
+        assert!(matches!(Artifact::decode(&bytes), Err(Error::Key)));
+        assert!(!FLIP_SIGN.get());
+        Artifact::decode(&bytes).unwrap();
     }
 
     fn encoded(points: &[G2Affine]) -> Vec<u8> {

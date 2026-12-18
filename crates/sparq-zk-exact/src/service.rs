@@ -391,6 +391,41 @@ pub struct StoredRequest {
 }
 
 impl StoredRequest {
+    /// Check the request's profile before fetching or approving setup.
+    /// This only screens the bounded JSON and its single proof method.
+    /// It does not authenticate a request, admit a query or check the key.
+    /// Still call [`Self::read`] or [`Self::read_pinned`] on the same bytes
+    /// after approval. [`ReleaseSlot::receive`] screens before fetching.
+    pub fn check_profile(bytes: &[u8]) -> Result<()> {
+        let doc = Self::profile_document(bytes).map_err(|_| Error::Refused)?;
+        // Reject duplicate members, including a second profile. The full
+        // reader independently re-encodes every field from the request.
+        if doc.to_string().as_bytes() != bytes {
+            return Err(Error::Refused);
+        }
+        Ok(())
+    }
+
+    fn profile_document(bytes: &[u8]) -> Result<Value> {
+        if bytes.len() > MAX_REQUEST {
+            return Err(Error::Capacity);
+        }
+        let doc: Value = serde_json::from_slice(bytes).map_err(|_| Error::Encoding)?;
+        let Some([method]) = doc["proofMethod"].as_array().map(Vec::as_slice) else {
+            return Err(Error::Encoding);
+        };
+        if doc["type"] != "QueryRequest"
+            || !matches!(
+                method["method"].as_str(),
+                Some(crate::METHOD | crate::LINKABLE_METHOD)
+            )
+            || method["parameters"]["profile"] != PROFILE
+        {
+            return Err(Error::Encoding);
+        }
+        Ok(doc)
+    }
+
     /// Replace the template's digest, challenge and verifier pin.
     pub fn create(mut r: Request, v: &VerifierKey, session: Digest) -> Result<Self> {
         OsRng.fill_bytes(&mut r.challenge);
@@ -433,10 +468,7 @@ impl StoredRequest {
         content: Option<Vec<u8>>,
         pin: Digest,
     ) -> Result<Self> {
-        if bytes.len() > MAX_REQUEST {
-            return Err(Error::Capacity);
-        }
-        let doc: Value = serde_json::from_slice(bytes).map_err(|_| Error::Encoding)?;
+        let doc = Self::profile_document(bytes)?;
         let stamp = |name: &str| {
             doc.get(name)
                 .map(|v| {
@@ -493,9 +525,6 @@ impl StoredRequest {
                 .ok_or(Error::Encoding)
         };
         let params = &doc["proofMethod"][0]["parameters"];
-        if params["profile"] != PROFILE {
-            return Err(Error::Encoding);
-        }
         let count = |k: &str| {
             params[k]
                 .as_u64()
@@ -691,4 +720,55 @@ impl AcceptOnce for DirectoryStore<'_> {
             .and_then(|_| dir.sync_all())
             .map_err(|_| Error::Store)
     }
+}
+
+#[test]
+fn profile_screen_precedes_setup_and_requires_one_unambiguous_method() {
+    let (bytes, _) = request_bytes(&crate::tests::request([1; 32])).unwrap();
+    let screen = StoredRequest::check_profile;
+    assert_eq!(screen(&bytes), Ok(()));
+    let valid: Value = serde_json::from_slice(&bytes).unwrap();
+    let mut wrong = valid.clone();
+    wrong["proofMethod"][0]["parameters"]["profile"] = "algebra-bn254-v11".into();
+    let mut wrong_type = valid.clone();
+    wrong_type["type"] = "QueryResponse".into();
+    let mut wrong_method = valid.clone();
+    wrong_method["proofMethod"][0]["method"] = "unknown".into();
+    let mut many = valid.clone();
+    many["proofMethod"] = json!([valid["proofMethod"][0], wrong["proofMethod"][0]]);
+    let mut absent = valid.clone();
+    absent["proofMethod"][0]["parameters"]
+        .as_object_mut()
+        .unwrap()
+        .remove("profile");
+    let mut no_method = valid.clone();
+    no_method["proofMethod"] = json!([]);
+    for doc in [
+        wrong,
+        wrong_type,
+        wrong_method,
+        many,
+        absent,
+        no_method,
+        Value::Null,
+    ] {
+        assert_eq!(screen(doc.to_string().as_bytes()), Err(Error::Refused));
+    }
+    let duplicate = std::str::from_utf8(&bytes).unwrap().replace(
+        r#""profile":"#,
+        r#""profile":"algebra-bn254-v10","profile":"#,
+    );
+    assert_eq!(serde_json::from_str::<Value>(&duplicate).unwrap(), valid);
+    assert_eq!(screen(duplicate.as_bytes()), Err(Error::Refused));
+    assert_eq!(screen(&bytes[..bytes.len() - 1]), Err(Error::Refused));
+
+    // Screening is independent of admission. Pin the size boundary
+    // using a canonical JSON string, without a padding parse failure.
+    let mut long = valid;
+    long["query"] = "".into();
+    let size = long.to_string().len();
+    long["query"] = "x".repeat(MAX_REQUEST - size).into();
+    assert_eq!(screen(long.to_string().as_bytes()), Ok(()));
+    long["query"] = "x".repeat(MAX_REQUEST + 1 - size).into();
+    assert_eq!(screen(long.to_string().as_bytes()), Err(Error::Refused));
 }

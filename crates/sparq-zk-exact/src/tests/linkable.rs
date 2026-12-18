@@ -123,6 +123,7 @@ fn exchange() {
         let key = sign([7; 32]);
         let r = template(&key);
         let stored = StoredRequest::create(r.clone(), &v, [3; 32]).unwrap();
+        StoredRequest::check_profile(stored.bytes()).unwrap();
         let local = StoredRequest::read(stored.bytes(), r.issuers.clone(), &approved).unwrap();
         assert!(StoredRequest::read(stored.bytes(), hr.issuers.clone(), &hp).is_err());
         let req = local.request();

@@ -29,6 +29,17 @@ fn window_width(terms: usize) -> usize {
 #[cfg(test)]
 thread_local! {
     static BATCH_STATS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    pub(super) static LAST_BATCH_TERMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REINSERTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TANGENTS: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+    static CANCELLATIONS: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+#[cfg(test)]
+fn record(counter: &'static std::thread::LocalKey<std::cell::Cell<[usize; 2]>>) {
+    let mut counts = counter.get();
+    counts[usize::from(REINSERTING.get())] += 1;
+    counter.set(counts);
 }
 
 // Two finite points removed from one bucket. The pending additions
@@ -60,8 +71,12 @@ fn pair<P: SWCurveConfig>(
     let (numerator, denominator) = if left.x != point.x {
         (point.y - left.y, point.x - left.x)
     } else if left.y != point.y || left.y.is_zero() {
+        #[cfg(test)]
+        record(&CANCELLATIONS);
         return None;
     } else {
+        #[cfg(test)]
+        record(&TANGENTS);
         let xx = left.x.square();
         (xx.double() + xx + P::COEFF_A, left.y.double())
     };
@@ -88,6 +103,8 @@ fn reduce<P: SWCurveConfig>(
         product *= p.denominator;
     }
     let mut inverse = product.inverse().ok_or(Error::Key)?;
+    #[cfg(test)]
+    REINSERTING.set(true);
     let mut next = 0;
     for i in 0..jobs.len() {
         let p = &jobs[i];
@@ -103,6 +120,8 @@ fn reduce<P: SWCurveConfig>(
             next += 1;
         }
     }
+    #[cfg(test)]
+    REINSERTING.set(false);
     #[cfg(test)]
     BATCH_STATS.set((
         BATCH_STATS.get().0.max(jobs.len()),
@@ -120,6 +139,8 @@ fn batched<P: SWCurveConfig>(
     // Each task reuses the same affine buckets and bounded scratch
     // across consecutive windows. Input points have already passed the
     // decoder's individual curve and subgroup checks.
+    #[cfg(test)]
+    LAST_BATCH_TERMS.set(terms.len());
     let size = 1 << (width - 1);
     let capacity = (size / 4).min(256);
     let mut sums = vec![Bucket::<P>::ZERO; windows];
@@ -385,6 +406,8 @@ mod tests {
         let mut bases = vec![p; n];
         let mut r = vec![Fr::ONE; n];
         BATCH_STATS.set((0, 0));
+        TANGENTS.set([0; 2]);
+        CANCELLATIONS.set([0; 2]);
         let short = checked(&bases[..n - 1], &r[..n - 1]).unwrap();
         assert_eq!(short, g * Fr::from((n - 1) as u64));
         assert_eq!(BATCH_STATS.get(), (0, 0));
@@ -393,6 +416,24 @@ mod tests {
         assert_eq!(dense, Projective::<P>::msm(&bases, &r).unwrap());
         assert_eq!(BATCH_STATS.get().0, 128);
         assert!(BATCH_STATS.get().1 > 0);
+
+        // Cross the larger scratch cap and drain a final odd term.
+        BATCH_STATS.set((0, 0));
+        let wide = 32_769;
+        assert_eq!(
+            checked(&vec![p; wide], &vec![Fr::ONE; wide]).unwrap(),
+            g * Fr::from(wide as u64)
+        );
+        assert_eq!(BATCH_STATS.get().0, 256);
+        assert!(BATCH_STATS.get().1 > 0);
+
+        // Opposite runs straddle full batches. Every positive run
+        // cancels its negative counterpart, leaving the short tail.
+        for run in bases.chunks_exact_mut(600) {
+            run[300..].fill(-p);
+        }
+        let tail = g * Fr::from((n % 600) as u64);
+        assert_eq!(checked(&bases, &r).unwrap(), tail);
 
         let mut rng = StdRng::seed_from_u64(148);
         for (i, (base, scalar)) in bases.iter_mut().zip(&mut r).enumerate() {
@@ -407,6 +448,10 @@ mod tests {
         r.extend([Fr::ONE, Fr::ONE, Fr::ZERO]);
         let expected = Projective::<P>::msm(&bases, &r).unwrap();
         assert_eq!(checked(&bases, &r).unwrap(), expected);
+        // On this single worker, both special cases must occur both
+        // on input and when a completed sum collides on reinsertion.
+        assert!(TANGENTS.get().into_iter().all(|n| n > 0));
+        assert!(CANCELLATIONS.get().into_iter().all(|n| n > 0));
         rayon::ThreadPoolBuilder::new()
             .num_threads(3)
             .build()
@@ -421,6 +466,39 @@ mod tests {
         let mut jobs = vec![pair(&mut bucket, 0, q).unwrap()];
         jobs[0].denominator = P::BaseField::ZERO;
         assert_eq!(reduce(&mut bucket, &mut jobs), Err(Error::Key));
+    }
+
+    fn random_batches<P: SWCurveConfig<ScalarField = Fr>>() {
+        let mut rng = StdRng::seed_from_u64(318);
+        let mut bases = Vec::new();
+        for i in 0..(1 << 13) {
+            let p = Projective::<P>::rand(&mut rng).into_affine();
+            bases.push(p);
+            if i % 30 == 0 {
+                bases.extend([p, -p, Affine::zero()]);
+            }
+        }
+        let scalars: Vec<_> = bases.iter().map(|_| Fr::rand(&mut rng)).collect();
+        assert_eq!(
+            window_width(
+                bases
+                    .iter()
+                    .zip(&scalars)
+                    .filter(|(p, s)| !p.is_zero() && !s.is_zero())
+                    .count()
+            ),
+            10
+        );
+        assert_eq!(
+            checked(&bases, &scalars).unwrap(),
+            Projective::<P>::msm(&bases, &scalars).unwrap()
+        );
+    }
+
+    #[test]
+    fn independent_bases_with_repeats_match_arkworks() {
+        random_batches::<g1::Config>();
+        random_batches::<g2::Config>();
     }
 
     #[test]

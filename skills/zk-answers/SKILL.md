@@ -220,10 +220,11 @@ slicing (including ORDER BY with LIMIT), IF and existence or compound Boolean va
 an issuer-certified collection or an agreed dataset. Include a credential
 count in the query if the verifier needs to see it.
 
-For the experimental `exact-g16` row, generate the verifier's own
-`sparq_zk_exact::Setup`, obtain `owner = setup.verifier()?` and call
-`HolderCache::prefetch` with the requested VK digest and encoded setup before
-accessing the wallet. Fetch unconditionally, including on cache hits.
+Upgrade both endpoints together to experimental, externally unaudited `algebra-bn254-v12` for ordered constraint factors on all exact shapes, including age and linkable answers. Regenerate setup, pin the compiler revision with the full artifact and verifier key digests in trusted configuration and recreate requests.
+The setup header omits the compiler revision. Your application must check trusted revision metadata before calling `ReleaseSlot::receive`, which rejects earlier profiles before download and validates the key. `Incoming` takes only the verifier key pin. When pinning the full artifact, compare its SHA-256 with the trusted digest inside `fetch` before returning the bytes.
+Local matrix validation checks the actual order. For stored requests call `StoredRequest::check_profile(bytes)?` before setup retrieval or `HolderCache::prefetch`. It screens the profile and method only. After approval, always use `read` or `read_pinned` on the same bytes. `ReleaseSlot::receive` already screens incoming requests. Direct `prove_many` timing can reveal cache reuse.
+
+For the experimental `exact-g16` row, generate the verifier's own `sparq_zk_exact::Setup`, obtain `owner = setup.verifier()?` and call `HolderCache::prefetch` with the requested VK digest and encoded setup before accessing the wallet. Fetch unconditionally, including on cache hits.
 The default `fast-prover` feature uses the portable holder. Disable default features on
 `sparq-zk-exact` for stock arkworks. Check `sparq_zk_exact::PROVER` or the routing row's
 `prover` field (`portable` or `arkworks`). Both are [variable-time](../../crates/sparq-zk-exact/README.md#holder-prover-and-timing).
@@ -245,8 +246,7 @@ The comparison adapter supports listed keys and one bearer credential. It uses t
 half-open window. The nested draft measurement uses a separate stored
 request with `allowed_types: vec![columns::LICENCE.into()]` and inclusive
 clock checks. Call `stored.present(&approved, origin, &wallet.columns, slot, select)`.
-See the
-[exact crate](../../crates/sparq-zk-exact/README.md) for designated trust,
+See the [exact crate](../../crates/sparq-zk-exact/README.md) for designated trust,
 issuer assertions and the unaudited disclosure target.
 
 For checked exact ASK, SELECT or CONSTRUCT use the draft carrier directly. Set the credential
@@ -317,8 +317,7 @@ the matrix size. Linkable proof bytes include all digest and signature pairs.
 
 ### General exact queries
 
-Upgrade both endpoints together to experimental, externally unaudited `algebra-bn254-v12` for ordered constraint factors. Regenerate setup, pin the compiler revision with the full artifact and verifier key digests in trusted configuration and recreate requests.
-The setup header omits the compiler revision. Your application must check trusted revision metadata before calling `ReleaseSlot::receive`, which rejects earlier profiles before download and validates the key. `Incoming` takes only the verifier key pin. When pinning the full artifact, compare its SHA-256 with the trusted digest inside `fetch` before returning the bytes. The [existing schemas](../merkle-credentials/SKILL.md#signed-tables) retain their encodings.
+The [existing schemas](../merkle-credentials/SKILL.md#signed-tables) retain their encodings.
 Use fresh issuance for [name views](references/exact-order.md#signed-name-views) with `columns::TEXT_SCHEMA`
 or relative IRIs with `columns::REFERENCE_SCHEMA`. Read `Width::encoding` before
 using numeric bounds for [terminal products](references/exact-order.md#terminal-products) or signed views.

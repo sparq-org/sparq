@@ -328,7 +328,9 @@ fn ordered_profile_statement_context() {
         Default::default(),
         Default::default(),
     );
-    // SHA-256 of the v12 ASK context, split into big-endian limbs.
+    // Independent Python hashlib calculation over EXACTX02, the seven
+    // length-prefixed v12 ASK strings and the fixed big-endian fields.
+    // Split the SHA-256 digest into two big-endian limbs.
     // Both endpoints share the encoder, so a round trip cannot pin this.
     assert_eq!(
         statement.context,

@@ -140,3 +140,49 @@ fn retain_original_on_either_cost_tie() {
         assert_eq!(t.digest(), digest);
     }
 }
+
+#[test]
+fn instance_evaluation_at_domain_boundaries_and_real_shapes() {
+    use rand::{rngs::StdRng, SeedableRng};
+    let mut rng = StdRng::seed_from_u64(543);
+    let mut check = |cs: ConstraintSystemRef<Fr>| {
+        // Keep the original row order on both sides of this comparison.
+        let t = extract(cs.clone());
+        for point in [
+            t.domain.sample_element_outside_domain(&mut rng),
+            t.domain.element(t.matrices[0].len()),
+            t.domain.element(t.matrices[0].len() + 1),
+        ] {
+            let (a, b, c, z, vars, n) = LibsnarkReduction::instance_map_with_evaluation::<
+                Fr,
+                Domain<Fr>,
+            >(cs.clone(), &point)
+            .unwrap();
+            assert_eq!((vars + 1, n), (t.variables, t.domain.size()));
+            assert_eq!(z, t.domain.evaluate_vanishing_polynomial(point));
+            for (values, expected) in t.evaluate(&point).iter().zip([a, b, c]) {
+                assert_eq!(values.as_slice(), expected);
+            }
+        }
+    };
+
+    for rows in [5, 6, 7, 13, 14, 15] {
+        let cs = ConstraintSystem::new_ref();
+        cs.set_mode(SynthesisMode::Setup);
+        let public = cs.new_input_variable(|| Ok(Fr::from(4))).unwrap();
+        let x = cs.new_witness_variable(|| Ok(Fr::from(2))).unwrap();
+        for _ in 0..rows {
+            cs.enforce_r1cs_constraint(|| lc!() + x, || lc!() + x, || lc!() + public)
+                .unwrap();
+        }
+        cs.finalize();
+        assert_eq!(cs.num_constraints(), rows);
+        check(cs);
+    }
+    check(compile(Shape::BASE));
+    let mut req = crate::tests::request([1; 32]);
+    req.query = "SELECT ?v { ?s <urn:payments:amount> ?v }".into();
+    req.max_results = 8;
+    req.max_bytes = 1 << 18;
+    check(compile(req.shape().unwrap()));
+}
