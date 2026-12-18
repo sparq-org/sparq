@@ -2828,8 +2828,36 @@ impl ShardedDict {
         // Intern each LEAF shard's terms in parallel (single-writer per shard → no
         // contention), walking partials in order so per-shard id assignment matches the
         // serial routing.
+        // A compact or shared base may be routed many times without
+        // occupying a separate arena per partial. Keep ordinary growth there.
+        let owned = partials.iter().all(|(dict, _)| dict.base == 0);
         let intern_shard = |s: usize, shard: &mut Dict| {
+            // Sample the first group on a fresh shard. Project its distinct
+            // count across the remaining groups with one extra for skew.
+            // Bound the request by the number of incoming leaf IDs.
+            const GROUPS: usize = 8;
+            let sample = routed.len().div_ceil(GROUPS);
+            let fresh = owned && shard.is_empty();
+            let count =
+                |parts: &[RoutedPartial]| parts.iter().map(|p| p.leaves[s].len()).sum::<usize>();
+            let reserve = |shard: &mut Dict, extra| {
+                shard.terms.reserve_exact(extra);
+                shard.table.reserve(extra, |&id| {
+                    hash_stored(
+                        &shard.terms[id as usize - 1],
+                        &shard.prefixes,
+                        &shard.datatypes,
+                    )
+                });
+            };
+            if fresh {
+                reserve(shard, count(&routed[..sample]));
+            }
             for (pidx, per_partial) in routed.iter().enumerate() {
+                if fresh && pidx == sample {
+                    let extra = count(&routed[sample..]).min(shard.len().saturating_mul(GROUPS));
+                    reserve(shard, extra);
+                }
                 let SlotPtr(ptr, len) = scatter[pidx];
                 let pd = &partials[pidx].0;
                 for i in &per_partial.leaves[s] {
@@ -3566,6 +3594,54 @@ mod tests {
         assert_eq!(d2.term(iid), inner);
         assert_eq!(d2.lookup(&outer), oid);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn fresh_shard_sizes_for_overlap_and_keeps_ids_across_batches() {
+        for (chunks, distinct, shared) in [
+            (1, 1, false),
+            (73, 1, false),
+            (73, 73, false),
+            (73, 1, true),
+        ] {
+            let partials: Vec<_> = (0..chunks)
+                .map(|chunk| {
+                    let mut dict = Dict::new();
+                    for i in 0..83 {
+                        dict.intern_iri(&format!("urn:{}/{i}", chunk % distinct));
+                    }
+                    (if shared { dict.fork() } else { dict }, vec![])
+                })
+                .collect();
+            let mut shards = ShardedDict::new(1);
+            let maps = shards.intern_partials(&partials).unwrap();
+            let shard = &shards.shards[0];
+            assert_eq!(shard.len(), distinct * 83);
+            if shared {
+                assert!(shard.terms.capacity() < 2 * shard.len());
+            } else if distinct < chunks {
+                assert!(shard.terms.capacity() <= 10 * 83);
+            } else {
+                // An uneven number of disjoint chunks should fit in one
+                // reservation after the sample, without geometric slack.
+                assert_eq!(shard.terms.capacity(), shard.len());
+            }
+            for (chunk, map) in maps.iter().enumerate() {
+                for i in 0..83 {
+                    let expected = ((chunk % distinct) * 83 + i + 1) as Id;
+                    assert_eq!(map[i + 1], expected);
+                    assert_eq!(shard.term(expected), partials[chunk].0.term((i + 1) as Id));
+                }
+            }
+            let mut next = Dict::new();
+            next.intern_blank("extra");
+            next.intern_iri("urn:0/0");
+            let more = shards.intern_partials(&[(next, vec![])]).unwrap();
+            assert_eq!(more[0], [0, (distinct * 83 + 1) as Id, 1]);
+            let capacity = shards.shards[0].terms.capacity();
+            assert_eq!(shards.intern_partials(&partials).unwrap(), maps);
+            assert_eq!(shards.shards[0].terms.capacity(), capacity);
+        }
     }
 
     #[test]
