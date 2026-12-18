@@ -3090,6 +3090,27 @@ impl KeyMode for CollectKeys {
     const COLLECT: bool = true;
 }
 
+/// Gather IRI slices from scattered fact rows before probing the dictionary.
+/// Keep other terms intact for the usual literal and blank node handling.
+#[derive(Clone, Copy, PartialEq)]
+enum StagedTerm<'a> {
+    Iri(&'a str),
+    Other(&'a Term),
+}
+
+impl StagedTerm<'_> {
+    fn intern(self, dict: &mut Dict) -> Result<Id, String> {
+        match self {
+            Self::Iri(iri) => {
+                #[cfg(test)]
+                tests::STAGED_IRIS.set(tests::STAGED_IRIS.get() + 1);
+                Ok(dict.intern_iri(iri))
+            }
+            Self::Other(t) => intern(dict, t),
+        }
+    }
+}
+
 /// Atomic facts need no list or blank-label discovery. Check the predicate
 /// itself too, since the index flag covers only the endpoints.
 fn intern_atomic(dict: &mut Dict, facts: &FactIndex) -> Result<Option<Vec<[Id; 3]>>, String> {
@@ -3102,20 +3123,32 @@ fn intern_atomic(dict: &mut Dict, facts: &FactIndex) -> Result<Option<Vec<[Id; 3
     }
 
     // Dictionary IDs depend on first occurrence in the global fact order.
-    // Keep the two most recently interned predicates local to this call.
+    // Gather a bounded batch in that order, then intern it left to right.
+    // Keep the predicate cache across batch boundaries.
     let mut predicates = [None; 2];
     let mut out = Vec::with_capacity(facts.all.len());
-    for [s, p, o] in facts.iter() {
-        let subject = intern(dict, s)?;
-        let predicate = match predicates {
-            [Some((key, id)), _] | [_, Some((key, id))] if key == p => id,
-            _ => {
-                let id = intern(dict, p)?;
-                predicates = [Some((p, id)), predicates[0]];
-                id
-            }
-        };
-        out.push([subject, predicate, intern(dict, o)?]);
+    let mut rows = facts.iter();
+    let mut batch = [[StagedTerm::Iri(""); 3]; 32];
+    while rows.len() > 0 {
+        let n = rows.len().min(batch.len());
+        for (slot, row) in batch[..n].iter_mut().zip(&mut rows) {
+            *slot = row.each_ref().map(|t| match t {
+                Term::Iri(i) => StagedTerm::Iri(i),
+                _ => StagedTerm::Other(t),
+            });
+        }
+        for &[s, p, o] in &batch[..n] {
+            let subject = s.intern(dict)?;
+            let predicate = match predicates {
+                [Some((key, id)), _] | [_, Some((key, id))] if key == p => id,
+                _ => {
+                    let id = p.intern(dict)?;
+                    predicates = [Some((p, id)), predicates[0]];
+                    id
+                }
+            };
+            out.push([subject, predicate, o.intern(dict)?]);
+        }
     }
     Ok(Some(out))
 }
@@ -11006,10 +11039,34 @@ mod tests {
     }
 
     thread_local! {
+        pub(super) static STAGED_IRIS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static INTERN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static DEFERRED_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static GENERATOR_MARKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static PREDICATE_JOINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn check_atomic_interning(facts: &FactIndex) -> (usize, usize) {
+        let mut actual = Dict::new();
+        let mut expected = Dict::new();
+        for dict in [&mut actual, &mut expected] {
+            dict.intern_iri("urn:b");
+            dict.intern_blank("a");
+            dict.intern_iri("urn:α1");
+        }
+        // Keyed materialization always uses the general expander.
+        let reference = intern_closure::<CollectKeys>(&mut expected, facts, &[]).unwrap();
+        assert_eq!(reference.closure_keys.len(), facts.all.len());
+        let before = INTERN_CALLS.get();
+        let iris = STAGED_IRIS.get();
+        let result = intern_closure::<NoKeys>(&mut actual, facts, &[]).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        assert_eq!(result.closure, reference.closure);
+        assert!(result.closure_keys.is_empty() && result.steps.is_empty());
+        for id in result.closure.into_iter().flatten() {
+            assert_eq!(actual.term(id), expected.term(id));
+        }
+        (INTERN_CALLS.get() - before, STAGED_IRIS.get() - iris)
     }
 
     #[test]
@@ -11029,25 +11086,36 @@ mod tests {
                     terms[i % terms.len()].clone(),
                 ]
             }));
-            let mut actual = Dict::new();
-            let mut expected = Dict::new();
-            for dict in [&mut actual, &mut expected] {
-                dict.intern_iri("urn:b");
-                dict.intern_blank("a");
-            }
-            // Keyed materialization always uses the general expander.
-            let reference = intern_closure::<CollectKeys>(&mut expected, &facts, &[]).unwrap();
-            assert_eq!(reference.closure_keys.len(), facts.all.len());
-            let before = INTERN_CALLS.get();
-            let result = intern_closure::<NoKeys>(&mut actual, &facts, &[]).unwrap();
+            let (general, iris) = check_atomic_interning(&facts);
             if width <= 2 {
-                assert_eq!(INTERN_CALLS.get() - before, 2 * facts.all.len() + width);
+                assert_eq!(general + iris, 2 * facts.all.len() + width);
             }
-            assert_eq!(result.closure, reference.closure);
-            assert!(result.closure_keys.is_empty() && result.steps.is_empty());
-            for id in result.closure.into_iter().flatten() {
-                assert_eq!(actual.term(id), expected.term(id));
-            }
+        }
+    }
+
+    #[test]
+    fn atomic_batches_preserve_ids_across_mixed_rows_and_partial_tails() {
+        for size in [0, 1, 31, 32, 33, 64, 65, 257] {
+            let facts = FactIndex::from_iter((0..size).map(|i| {
+                let mut row = [
+                    Term::Iri(format!("urn:α{i}")),
+                    Term::Iri("urn:p".into()),
+                    Term::Iri(format!("urn:α{}", i + 1)),
+                ];
+                match i % 5 {
+                    1 => row[0] = Term::Blank("urn:p".into()),
+                    2 => row[1] = Term::Blank("urn:p".into()),
+                    3 => row[2] = Term::Lit("7".into(), parser::XSD_INTEGER.into(), None),
+                    4 => row[2] = Term::Lit("α".into(), RDF_LANG_STRING.into(), Some("el".into())),
+                    _ => {}
+                }
+                row
+            }));
+            let (general, iris) = check_atomic_interning(&facts);
+            // The blank predicate and non-IRI endpoints still use the general interner.
+            let endpoints = (0..size).filter(|i| matches!(i % 5, 1 | 3 | 4)).count();
+            assert_eq!(general, endpoints + usize::from(size > 2));
+            assert_eq!(iris, 2 * size - endpoints + usize::from(size > 0));
         }
     }
 
