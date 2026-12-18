@@ -16,15 +16,26 @@ pub(crate) struct Prepared {
     pub(crate) unsatisfiable: bool,
 }
 
-/// Relative cost of probing a key versus scanning one row. Shared by
-/// DP's estimate and the executor's decision on the actual driver size.
-pub(crate) const BIND_PROBE_COST: usize = 8;
+/// Raw index lookup cost in scan rows. Greedy plans keep their original
+/// crossover, including for working-set limited queries.
+pub(super) const BIND_PROBE_COST: usize = 8;
+
+/// A compressed seek decodes a block even for a single key. Discount the
+/// block cost because a full scan also projects and joins every decoded row.
+#[cfg(feature = "dp-planner")]
+fn bind_probe_cost(graph: &Graph) -> usize {
+    if graph.store().is_compressed() {
+        sparq_core::compress::BLOCK / 2
+    } else {
+        BIND_PROBE_COST
+    }
+}
 
 impl Prepared {
     /// The bind crossover for a pattern with one shared variable.
     #[inline]
-    pub(super) fn prefer_bind(&self, rows: usize) -> bool {
-        rows.saturating_mul(BIND_PROBE_COST) < self.est
+    pub(super) fn prefer_bind(&self, rows: usize, probe_cost: usize) -> bool {
+        rows.saturating_mul(probe_cost) < self.est
     }
 
     /// Canonical position (0=s, 1=p, 2=o) of `v` in this pattern, if present.
@@ -418,12 +429,13 @@ pub(super) fn eval_bgp_dp(
         && var_pats.iter().map(|m| m.count_ones() as usize - 1).sum::<usize>() == n - 1
         && prepared.iter().all(|p| distinct_pattern_vars(&p.pos_vars));
     let est: Vec<f64> = prepared.iter().map(|p| p.est as f64).collect();
-    let qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv, single_key);
+    let probe_cost = single_key.then(|| bind_probe_cost(graph));
+    let qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv, probe_cost);
     let tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
-    if single_key {
+    if let Some(probe_cost) = probe_cost {
         // Share the speculative work allowance across the entire tree.
         let mut remaining = prepared.iter().map(|p| p.est).max().unwrap().min(UNCHECKED_PAIRS);
-        let result = eval_plain_tree(graph, prepared, &tree, &mut remaining);
+        let result = eval_plain_tree(graph, prepared, &tree, &mut remaining, probe_cost);
         #[cfg(test)]
         if let Ok(b) = &result {
             bind_join_run_grouping::observe_dp_work(b.rows.len());
@@ -487,6 +499,7 @@ fn eval_plain_tree(
     prepared: &[Prepared],
     tree: &crate::dp::JoinTree,
     remaining: &mut usize,
+    probe_cost: usize,
 ) -> Result<Bindings, String> {
     use crate::dp::JoinTree::{Join, Leaf};
     let Join(l, r) = tree else {
@@ -496,7 +509,7 @@ fn eval_plain_tree(
     bind_join_run_grouping::observe_dp_join(true);
     budget::check(0)?;
     let mut eval = |child| {
-        let rows = eval_plain_tree(graph, prepared, child, remaining)?;
+        let rows = eval_plain_tree(graph, prepared, child, remaining, probe_cost)?;
         #[cfg(test)]
         bind_join_run_grouping::observe_dp_work(rows.rows.len());
         Ok::<_, String>(rows)
@@ -534,16 +547,16 @@ fn eval_plain_tree(
         .enumerate()
         .find_map(|(col, v)| p.var_pos(v).map(|pos| (col, pos)))
         .expect("connected split");
-    if p.prefer_bind(driver.rows.len()) {
+    if p.prefer_bind(driver.rows.len(), probe_cost) {
         // No remaining pattern can prune the last join.
         if leaves(tree).count_ones() as usize == prepared.len() {
             return bind_join(graph, driver, &p.id_pat, &p.pos_vars, col, pos, None);
         }
         // Only pending leaves can share a new variable in this one-key tree.
-        // A singleton fixes its slot for every run. Other small endpoints
+        // A singleton fixes its slot for every run. Other endpoints
         // are worth reading only when the actual bound range is wide.
         let mut probe = p.id_pat;
-        let mut endpoint = None;
+        let mut endpoint: Option<ChainEndpoint> = None;
         for (slot, var) in p.pos_vars.iter().enumerate() {
             let Some(var) = var else { continue };
             if slot == pos {
@@ -551,7 +564,7 @@ fn eval_plain_tree(
             }
             let Some((leaf, key)) = prepared
                 .iter()
-                .filter(|other| other.est < p.est && other.est <= UNCHECKED_PAIRS)
+                .filter(|other| other.est < p.est)
                 .filter_map(|other| other.var_pos(var).map(|key| (other, key)))
                 .min_by_key(|(other, _)| other.est)
             else {
@@ -562,17 +575,15 @@ fn eval_plain_tree(
                     probe[slot] = Some(batch.to_spo(&batch.rows[0])[key]);
                     ControlFlow::Break(())
                 });
-            } else {
+            } else if endpoint.is_none_or(|e| leaf.est < e.est) {
                 endpoint = Some(ChainEndpoint {
-                    leaf,
+                    pat: leaf.id_pat,
+                    est: leaf.est,
                     key,
                     slot,
-                    keys: Default::default(),
                 });
             }
         }
-        // With two free slots after binding the driver, keep the range scan.
-        let endpoint = endpoint.filter(|_| probe.iter().flatten().count() == 1);
         let pending = std::cell::OnceCell::new();
         return bind_join_runs(
             (graph, graph.store()),
@@ -585,12 +596,7 @@ fn eval_plain_tree(
                 let mut bound = probe;
                 bound[pos] = Some(run[0][col]);
                 let matches = matches.unwrap_or_else(|| graph.store().estimate(&bound));
-                let restricted = endpoint
-                    .as_ref()
-                    .filter(|end| end.leaf.est * BIND_PROBE_COST < matches)
-                    .map(|end| end.point_matches(graph, bound))
-                    .transpose()?;
-                let matches = restricted.as_ref().map_or(matches, Vec::len);
+                let restricted = endpoint.filter(|e| e.est.saturating_mul(probe_cost) < matches);
                 // A single binding can still fan out over a large index range.
                 // Check the driver once before copying it into every match.
                 // Probing the other side per match would lose that advantage.
@@ -643,45 +649,105 @@ fn eval_plain_tree(
     join_dp_inputs(graph, prepared, tree, driver, other, remaining)
 }
 
-/// Keys supplied by a mandatory leaf on the far side of a bind probe.
-/// Deduplicate only the restriction. The original join supplies all columns
-/// and multiplicities, including repeated values of the endpoint key.
+/// Distinct keys supplied by a mandatory leaf. The original join still
+/// supplies its other columns and all copies of repeated endpoint keys.
 #[cfg(feature = "dp-planner")]
-struct ChainEndpoint<'a> {
-    leaf: &'a Prepared,
+#[derive(Clone, Copy)]
+pub(super) struct ChainEndpoint {
+    pat: IdPattern,
+    est: usize,
     key: usize,
     slot: usize,
-    keys: std::cell::OnceCell<Vec<Id>>,
 }
 
 #[cfg(feature = "dp-planner")]
-impl ChainEndpoint<'_> {
-    fn point_matches(&self, graph: &Graph, mut bound: IdPattern) -> Result<Vec<[Id; 3]>, String> {
-        let keys = self.keys.get_or_init(|| {
-            let mut ids = Vec::with_capacity(self.leaf.est);
-            let _ = graph
-                .store()
-                .scan_batches(&self.leaf.id_pat, None, |batch| {
-                    ids.extend(batch.rows.iter().map(|r| batch.to_spo(r)[self.key]));
-                    ControlFlow::Continue(())
-                });
-            ids.sort_unstable();
-            ids.dedup();
-            ids
-        });
-        let mut rows = Vec::new();
-        for (i, &id) in keys.iter().enumerate() {
-            if i & 1023 == 0 {
-                budget::check(0)?;
+impl ChainEndpoint {
+    pub(super) fn visit_matches(
+        self,
+        graph: &Graph,
+        mut bound: IdPattern,
+        mut emit: impl FnMut([Id; 3]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let store = graph.store();
+        // With one free column, ascending keys can seek forward through
+        // a borrowed range. Never decode or merge the range just to seek it.
+        let range = (bound.iter().flatten().count() == 2
+            && !store.has_overlay()
+            && !store.is_compressed())
+            .then(|| store.scan(&bound));
+        let mut cursor = 0;
+        let mut last = None;
+        // Request key order so a single previous id suffices across batches.
+        // A compact index can lack that order. In that case only the first
+        // row of the key's bound range represents it, even across batches.
+        visit_chain_rows(store, &self.pat, Some(self.key), |row, sorted| {
+            let id = row[self.key];
+            if last == Some(id) {
+                return Ok(());
             }
+            if !sorted {
+                let mut pat = self.pat;
+                pat[self.key] = Some(id);
+                let mut first = false;
+                let _ = store.scan_batches(&pat, None, |batch| {
+                    first = batch.to_spo(&batch.rows[0]) == row;
+                    ControlFlow::Break(())
+                });
+                if !first {
+                    return Ok(());
+                }
+            }
+            last = Some(id);
+            #[cfg(test)]
+            bind_join_run_grouping::ENDPOINT_SEEKS.with(|n| n.set(n.get() + 1));
             bound[self.slot] = Some(id);
-            let triple = bound.map(Option::unwrap);
-            if graph.store().contains(triple) {
-                rows.push(triple);
+            if let [Some(s), Some(p), Some(o)] = bound {
+                let found = if let Some(scan) = range.as_ref().filter(|_| sorted) {
+                    #[cfg(test)]
+                    bind_join_run_grouping::FORWARD_SEEKS.with(|n| n.set(n.get() + 1));
+                    cursor += bind_seek(&scan.rows[cursor..], 2, |v| v < id);
+                    scan.rows.get(cursor).is_some_and(|r| r[2] == id)
+                } else {
+                    store.contains([s, p, o])
+                };
+                if found {
+                    emit([s, p, o])?;
+                }
+                Ok(())
+            } else {
+                // Two bound positions still form a prefix. Emit every value
+                // of the free slot, including multiple linking predicates.
+                visit_chain_rows(store, &bound, None, |triple, _| emit(triple))
+            }
+        })
+    }
+}
+
+/// Neither the endpoint nor an individual two-column seek needs a full
+/// buffer. Raw scans can lend an entire range, so also poll within batches.
+#[cfg(feature = "dp-planner")]
+fn visit_chain_rows(
+    store: &sparq_core::store::TripleStore,
+    pat: &IdPattern,
+    key: Option<usize>,
+    mut visit: impl FnMut([Id; 3], bool) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut result = Ok(());
+    let _ = store.scan_batches(pat, key, |batch| {
+        let sorted = batch.perm.order().into_iter().find(|&i| pat[i].is_none()) == key;
+        for chunk in batch.rows.chunks(1024) {
+            result = budget::check(0).and_then(|()| {
+                chunk
+                    .iter()
+                    .try_for_each(|r| visit(batch.to_spo(r), sorted))
+            });
+            if result.is_err() {
+                return ControlFlow::Break(());
             }
         }
-        Ok(rows)
-    }
+        ControlFlow::Continue(())
+    });
+    result
 }
 
 /// One-key splits form an acyclic join. Each pending pattern that touches
@@ -736,7 +802,8 @@ impl PendingProbe {
         graph: &Graph,
         keys: impl ExactSizeIterator<Item = Id>,
     ) -> Result<(), String> {
-        if !self.children.is_empty() || keys.len().saturating_mul(BIND_PROBE_COST) < self.est {
+        if !self.children.is_empty() || keys.len().saturating_mul(bind_probe_cost(graph)) < self.est
+        {
             return Ok(());
         }
         let support = self.support.get_mut();

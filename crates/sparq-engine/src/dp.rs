@@ -222,7 +222,8 @@ pub(crate) struct QueryGraph {
     neigh: Vec<u64>,
     /// Join variables (those in ≥2 patterns), for the cardinality model.
     vars: Vec<VarEntry>,
-    indexed: bool,
+    /// Scan rows per indexed lookup, or None for generic natural joins.
+    probe_cost: Option<usize>,
 }
 
 impl QueryGraph {
@@ -238,7 +239,7 @@ impl QueryGraph {
         est: Vec<f64>,
         var_pats: Vec<u64>,
         var_ndv: Vec<Vec<(usize, f64)>>,
-        indexed: bool,
+        probe_cost: Option<usize>,
     ) -> QueryGraph {
         let n = est.len();
         let mut neigh = vec![0u64; n];
@@ -252,13 +253,13 @@ impl QueryGraph {
                     m &= m - 1;
                     neigh[p] |= pats & !(1u64 << p);
                 }
-                if indexed {
+                if probe_cost.is_some() {
                     ndv.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
                 }
                 vars.push(VarEntry { pats, ndv });
             }
         }
-        QueryGraph { n, est, neigh, vars, indexed }
+        QueryGraph { n, est, neigh, vars, probe_cost }
     }
 
     /// The union of the neighbours of every node in `s`, excluding `s` itself.
@@ -320,7 +321,7 @@ impl QueryGraph {
         for v in &self.vars {
             let occ = (v.pats & s).count_ones();
             if occ >= 2 {
-                if self.indexed {
+                if self.probe_cost.is_some() {
                     // Sorted once at build time. Skip the minimum in THIS subset.
                     for &(_, d) in v.ndv.iter().filter(|(p, _)| s & (1 << p) != 0).skip(1) {
                         c /= d.max(1.0);
@@ -507,12 +508,12 @@ struct Entry {
 }
 
 impl Entry {
-    fn input_cost(&self, sibling: &Entry, indexed: bool) -> f64 {
-        if indexed && self.left == 0 {
+    fn input_cost(&self, sibling: &Entry, probe_cost: Option<usize>) -> f64 {
+        if let Some(cost) = probe_cost.filter(|_| self.left == 0) {
             // A subtree drives its sibling leaf. Between two leaves this
             // always prices the smaller as a scan and the larger as the
             // cheaper of a scan and probes, just like eval_plain_tree.
-            self.card.min(sibling.card * crate::exec::BIND_PROBE_COST as f64)
+            self.card.min(sibling.card * cost as f64)
         } else {
             self.cost
         }
@@ -582,7 +583,7 @@ pub(crate) fn plan(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
     for (s1, s2) in pairs {
         let s = s1 | s2;
         let inputs = match (best.get(&s1), best.get(&s2)) {
-            (Some(a), Some(b)) => a.input_cost(b, qg.indexed) + b.input_cost(a, qg.indexed),
+            (Some(a), Some(b)) => a.input_cost(b, qg.probe_cost) + b.input_cost(a, qg.probe_cost),
             _ => continue,
         };
         let entry = best.entry(s).or_insert_with(|| Entry {
@@ -620,7 +621,7 @@ mod tests {
             }
             var_ndv.push(v);
         }
-        QueryGraph::build(est.to_vec(), var_pats, var_ndv, false)
+        QueryGraph::build(est.to_vec(), var_pats, var_ndv, None)
     }
 
     /// Independent, obviously-correct reference: the minimum `Cout` over all bushy
@@ -684,7 +685,7 @@ mod tests {
             vec![40.0, 4.0, 10.0],
             vec![0b111],
             vec![vec![(0, 20.0), (1, 2.0), (2, 5.0)]],
-            true,
+            Some(8),
         );
         assert_eq!(g.card(0b011), 8.0);
         assert_eq!(g.card(0b101), 20.0);
@@ -879,7 +880,7 @@ mod tests {
                 }
                 var_ndv.push(v);
             }
-            let g = QueryGraph::build(est, var_pats, var_ndv, false);
+            let g = QueryGraph::build(est, var_pats, var_ndv, None);
             match (plan(&g, 1 << 20), ref_opt_cost(&g, n)) {
                 (Some(tree), Some(opt)) => {
                     let (cost, span) = tree_cost(&g, &tree);

@@ -1324,14 +1324,18 @@ SPARQL Update `USING` identity behavior.
   winning splits with ordered scans and index bind joins. Each split must
   share exactly one variable, and each pattern must have distinct variable
   slots. A selective subtree can drive a leaf lookup. Other scans can use
-  the optional `semijoin-bitmap` prefilter. Matching actual orders allow a
+  the optional `semijoin-bitmap` prefilter. For block-compressed indexes the
+  planner and executor price block decoding into each lookup, so a moderately
+  selective driver can use an ordered scan instead. Matching actual orders allow a
   merge join. Other connected inputs use a hash join. The executor counts
   potential many-to-many pairs across keys and joins. For large cumulative
   expansions it checks bindings on both inputs against the remaining mandatory
   patterns, following chains as needed. It can reject a driver binding before
-  decoding or merging a large probe range. For a wide chain lookup, a small
-  mandatory pattern at the other end can supply distinct keys for exact triple
-  lookups. For dense shared keys, one scan of a remaining leaf can establish
+  decoding or merging a large probe range. If a mandatory pattern at the far
+  end of a chain is cheaper to probe than the actual range is to scan, the
+  executor streams distinct keys from that pattern. Each key can select one
+  triple or a range of triples, preserving every matching predicate. For dense
+  shared keys, one scan of a remaining leaf can establish
   membership. The original join still runs and preserves matching duplicates.
 
   A deadline or cancellation flag alone allows indexed joins. The executor

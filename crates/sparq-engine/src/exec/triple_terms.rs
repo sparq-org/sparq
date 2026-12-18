@@ -422,7 +422,7 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
         if bound_input
             && connecting.len() == 1
             && distinct_pattern_vars(&prepared[i].pos_vars)
-            && prepared[i].prefer_bind(result.rows.len())
+            && prepared[i].prefer_bind(result.rows.len(), BIND_PROBE_COST)
         {
             let jv = &connecting[0];
             let rk = result.col(jv).unwrap();

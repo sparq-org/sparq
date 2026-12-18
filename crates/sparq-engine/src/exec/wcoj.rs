@@ -654,7 +654,7 @@ pub(super) fn hash_join_ref(left: &Bindings, right: &Bindings) -> Bindings {
 
 /// Exponential search keeps adjacent probes cheap and skips both sparse
 /// gaps and wide runs without walking every row before pruning.
-fn bind_seek(rows: &[[Id; 3]], col: usize, before: impl Fn(Id) -> bool) -> usize {
+pub(super) fn bind_seek(rows: &[[Id; 3]], col: usize, before: impl Fn(Id) -> bool) -> usize {
     let mut start = 0;
     let mut step = 1;
     while start + step <= rows.len() && before(rows[start + step - 1][col]) {
@@ -705,6 +705,7 @@ pub(super) fn bind_join_from(
         |_, run, _| {
             Ok(BindRun {
                 kept: run.len(),
+                #[cfg(feature = "dp-planner")]
                 restricted: None,
                 keep_probe: |_: &[Id; 3]| Ok(true),
             })
@@ -714,8 +715,8 @@ pub(super) fn bind_join_from(
 
 pub(super) struct BindRun<F> {
     pub(super) kept: usize,
-    // Exact point matches in canonical order can replace a wide index range.
-    pub(super) restricted: Option<Vec<[Id; 3]>>,
+    #[cfg(feature = "dp-planner")]
+    pub(super) restricted: Option<ChainEndpoint>,
     pub(super) keep_probe: F,
 }
 
@@ -797,6 +798,7 @@ pub(super) fn bind_join_runs<F: Fn(&[Id; 3]) -> Result<bool, String>>(
         };
         let BindRun {
             kept,
+            #[cfg(feature = "dp-planner")]
             restricted,
             keep_probe,
         } = prune(
@@ -807,12 +809,47 @@ pub(super) fn bind_join_runs<F: Fn(&[Id; 3]) -> Result<bool, String>>(
         if kept == 0 {
             continue;
         }
-        let scan = if let Some(rows) = restricted {
-            sparq_core::store::Scan {
-                rows: std::borrow::Cow::Owned(rows),
-                perm: sparq_core::store::Perm::Spo,
+        let run = &run[..kept];
+        // Bound both dimensions of a run's product, including a long
+        // sequence of matches with only a few driver rows per match.
+        let mut until_poll = 1024;
+        let mut emit = |pspo: [Id; 3]| -> Result<(), String> {
+            if !keep_probe(&pspo)? {
+                return Ok(());
             }
-        } else if let Some(slice) = slice {
+            if let Some((fpos, cmp)) = filt {
+                if !cmp.test_id(graph, pspo[fpos]) {
+                    return Ok(());
+                }
+            }
+            #[cfg(feature = "zk")]
+            if crate::zk::enabled() {
+                zk_matched.push(pspo);
+            }
+            for (value, &pos) in new_vals.iter_mut().zip(&new_positions) {
+                *value = pspo[pos];
+            }
+            let mut rest = run;
+            while !rest.is_empty() {
+                let (chunk, tail) = rest.split_at(rest.len().min(until_poll));
+                sjoin::bind_combine_rows(chunk, new_vals, &mut out_rows);
+                until_poll -= chunk.len();
+                if until_poll == 0 {
+                    budget::check_with_width(out_rows.len(), out_vars.len())?;
+                    until_poll = 1024;
+                }
+                rest = tail;
+            }
+            Ok(())
+        };
+        #[cfg(feature = "dp-planner")]
+        if let Some(endpoint) = restricted {
+            let mut bound = *id_pat;
+            bound[pp] = Some(val);
+            endpoint.visit_matches(graph, bound, emit)?;
+            continue;
+        }
+        let scan = if let Some(slice) = slice {
             slice
         } else {
             let probe = lookup();
@@ -834,38 +871,8 @@ pub(super) fn bind_join_runs<F: Fn(&[Id; 3]) -> Result<bool, String>>(
             }
             probe
         };
-        let run = &run[..kept];
-        // Bound both dimensions of a run's product, including a long
-        // sequence of matches with only a few driver rows per match.
-        let mut until_poll = 1024;
         for prow in scan.rows.iter() {
-            let pspo = scan.to_spo(prow);
-            if !keep_probe(&pspo)? {
-                continue;
-            }
-            if let Some((fpos, cmp)) = filt {
-                if !cmp.test_id(graph, pspo[fpos]) {
-                    continue;
-                }
-            }
-            #[cfg(feature = "zk")]
-            if crate::zk::enabled() {
-                zk_matched.push(pspo);
-            }
-            for (value, &pos) in new_vals.iter_mut().zip(&new_positions) {
-                *value = pspo[pos];
-            }
-            let mut rest = run;
-            while !rest.is_empty() {
-                let (chunk, tail) = rest.split_at(rest.len().min(until_poll));
-                sjoin::bind_combine_rows(chunk, new_vals, &mut out_rows);
-                until_poll -= chunk.len();
-                if until_poll == 0 {
-                    budget::check_with_width(out_rows.len(), out_vars.len())?;
-                    until_poll = 1024;
-                }
-                rest = tail;
-            }
+            emit(scan.to_spo(prow))?;
         }
     }
     // The last run has no following poll. Charge the full intermediate
