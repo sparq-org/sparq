@@ -2556,25 +2556,26 @@ impl<'a> Validator<'a> {
         let Some(prepared) = Self::batch_query(constraint, ids.len()) else {
             return false;
         };
-        let mut ranges = PredicateRanges::new(self.data.graph(), ids.len());
-        let Some(plan) = prepared.indexed_select(&mut ranges, constraint, ids.len()) else {
-            return false;
-        };
         if !self.iri_targets(ids) {
             return false;
         }
-        // Data-graph targets run after all shapes-graph targets and may
-        // append results even when this is the only targeted shape.
-        let sole_batch =
-            self.shapes.targeted.len() == 1 && self.data.pred_id(&sh("shape")).is_none();
-        plan.emit_targets(
-            &mut ranges,
-            sole_batch,
-            ids,
-            constraint,
-            |focus, fields| Self::stamp_sparql(self.shapes, sid, *idx, focus, fields),
-            out,
-        );
+        let mut ranges = PredicateRanges::new(self.data.graph(), ids.len());
+        let stamp = |focus, fields| Self::stamp_sparql(self.shapes, sid, *idx, focus, fields);
+        if let Some(plan) = prepared.indexed_select(&mut ranges, constraint, ids.len()) {
+            // Data-graph targets run after all shapes-graph targets and may
+            // append results even when this is the only targeted shape.
+            let sole_batch =
+                self.shapes.targeted.len() == 1 && self.data.pred_id(&sh("shape")).is_none();
+            plan.emit_targets(&mut ranges, sole_batch, ids, constraint, stamp, out);
+        } else if let Some(test) = prepared.indexed_exists(ranges.data, constraint) {
+            for &id in ids {
+                if let Some((node, fields)) = test.solution(&mut ranges, id, constraint) {
+                    out.push(stamp(node, fields));
+                }
+            }
+        } else {
+            return false;
+        }
         true
     }
 
@@ -3994,15 +3995,16 @@ mod tests {
     fn indexed_properties_decline_the_whole_shape_for_non_leaf_siblings() {
         let data = ttl("ex:a a ex:T ; ex:p ex:b . ex:b a ex:T ; ex:p ex:a .");
         for (inner, count) in [
-            ("sh:property ex:P", 2),
-            ("sh:node ex:S", 4),
-            ("sh:node ex:Other", 4),
+            ("ex:P . ex:P sh:path ex:p ; sh:property ex:P", 2),
+            ("ex:P . ex:P sh:path ex:p ; sh:node ex:S", 4),
+            ("ex:P . ex:P sh:path ex:p ; sh:node ex:Other", 4),
+            ("[ sh:path ex:p ; sh:node ex:S ]", 4),
+            ("[ sh:path ex:p ; sh:node ex:Other ]", 4),
         ] {
             let shapes = ttl(&format!(
                 "ex:S sh:targetClass ex:T ;
                    sh:property [ sh:path ex:q ; sh:minCount 1 ] ;
-                   sh:property ex:P .
-                 ex:P sh:path ex:p ; {inner} .
+                   sh:property {inner} .
                  ex:Other sh:nodeKind sh:Literal ."
             ));
             let model = ShapesModel::parse(&shapes);
@@ -4574,6 +4576,171 @@ mod tests {
         assert_eq!(report.results.len(), 4);
         let reference = with_sparql_batching_disabled(|| crate::validate(&data, &shapes));
         assert_eq!(format!("{report:?}"), format!("{reference:?}"));
+    }
+
+    #[test]
+    fn indexed_exists_matches_individual_queries_in_both_directions() {
+        use sparq_engine::{with_view, DatasetView, DefaultGraphMode};
+        let data = ttl(r#"ex:a a ex:T ; ex:p ex:x, ex:y, ex:b, "hi"@en .
+               ex:b a ex:T ; ex:p ex:b . ex:c a ex:T . ex:x ex:p ex:b .
+               ex:a ex:child _:n, ex:c ; ex:mixed ex:a, "hello"@en, "hi"@ar--rtl, <<(ex:b ex:p ex:b)>> .
+               ex:root ex:link ex:a, _:n . _:n ex:p true ."#);
+        let class = "sh:targetClass ex:T";
+        let explicit = "sh:targetNode ex:c, ex:missing, ex:b, ex:a";
+        let edge = "FILTER EXISTS { $this ex:p ?value }";
+        let missing = "FILTER NOT EXISTS { $this ex:p ?value }";
+        let nested = "sh:path ex:child ; sh:property ex:S ;";
+        let no_incoming = "FILTER NOT EXISTS { ?s ex:p $this }";
+        let absent = "FILTER NOT EXISTS { $this ex:absent ?x }";
+        let outer = "$this ex:p ?v FILTER EXISTS { $this ex:p ?v }";
+        let check = |graph: &Graph,
+                     target: &str,
+                     extra: &str,
+                     projection: &str,
+                     body: &str,
+                     count,
+                     calls| {
+            let shapes = ttl(&format!(
+                r#"ex:S {target} ; {extra} sh:sparql ex:Q .
+                   ex:Q sh:message "Check {{$this}} and {{?value}}"@en ;
+                     sh:select """PREFIX ex: <urn:ex:> SELECT {projection} WHERE {{ {body} }}""" ."#
+            ));
+            let model = ShapesModel::parse(&shapes);
+            let run = || crate::validate_with_model(graph, &model);
+            let before = crate::sparql::exec_count();
+            let reads = crate::view::TERM_READS.with(Cell::get);
+            let report = run();
+            let decoded = crate::view::TERM_READS.with(Cell::get) - reads;
+            let executions = crate::sparql::exec_count() - before;
+            let reference = with_sparql_batching_disabled(|| with_id_fastpath_disabled(run));
+            assert_eq!(format!("{report:?}"), format!("{reference:?}"), "{body}");
+            assert_eq!(report.results.len(), count, "{body}");
+            assert_eq!(executions, calls, "{target} {body}");
+            if calls == 0 && target == class && extra.is_empty() {
+                assert_eq!(decoded, count, "{body}");
+            }
+        };
+        for (target, extra, projection, body, count, calls) in [
+            (class, "", "$this", edge, 2, 0),
+            (class, "", "$this", missing, 1, 0),
+            (class, "", "$this", "FILTER EXISTS { ?s ex:p $this }", 1, 0),
+            (class, "", "$this", no_incoming, 2, 0),
+            (class, "", "$this", absent, 3, 0),
+            // Materialized targets, sibling constraints and paths use VALUES.
+            (explicit, "", "$this", edge, 2, 1),
+            (explicit, "", "$this", missing, 2, 1),
+            (class, "sh:nodeKind sh:IRI ;", "$this", missing, 1, 1),
+            (class, "sh:path ex:child ;", "$this", missing, 1, 1),
+            // Revisit c and validate an untargeted blank child individually.
+            (class, nested, "$this", edge, 3, 2),
+            (class, nested, "$this", missing, 2, 2),
+            // Preserve scope, equality, projection and pre-binding semantics.
+            (class, "", "$this ?value", edge, 2, 1),
+            (class, "", "?value", edge, 2, 1),
+            (class, "", "$this FROM <urn:empty>", edge, 0, 1),
+            (class, "", "$this", outer, 5, 1),
+            ("sh:targetObjectsOf ex:link", "", "$this", edge, 2, 2),
+            ("sh:targetObjectsOf ex:mixed", "", "$this", edge, 1, 1),
+        ] {
+            check(&data, target, extra, projection, body, count, calls);
+        }
+        for (pattern, count) in [
+            ("?x ex:p ?y", 3),
+            ("$this ex:p $this", 1),
+            ("$this ?p ?v", 3),
+            ("$this ex:p ex:x", 1),
+            ("$this ex:p ?v . ?v ex:p ?w", 2),
+            ("$this ex:p ?v FILTER(isIRI(?v))", 2),
+        ] {
+            let body = format!("FILTER EXISTS {{ {pattern} }}");
+            check(&data, class, "", "$this", &body, count, 1);
+        }
+
+        // Direct probes must respect the same graph view as an engine query.
+        let view = DatasetView {
+            base: &data,
+            named: Default::default(),
+            default: DefaultGraphMode::Empty,
+        };
+        with_view(&view, || {
+            check(&data, class, "", "$this", edge, 0, 1);
+            check(&data, explicit, "", "$this", no_incoming, 4, 1);
+        });
+
+        // Pending updates preclude the probe even for an absent predicate.
+        let mut updated = data.fork();
+        updated
+            .apply_delta_nquads("", "<urn:ex:b> <urn:ex:p> <urn:ex:b> .")
+            .unwrap();
+        assert!(updated.store().has_overlay());
+        check(&updated, class, "", "$this", edge, 1, 1);
+        check(&updated, class, "", "$this", absent, 3, 1);
+        check(&updated, explicit, "", "$this", no_incoming, 3, 1);
+    }
+
+    #[test]
+    fn recursive_exists_groups_shared_ancestors() {
+        let mut text = String::from("ex:ancestor a ex:T . ");
+        for i in 0..64 {
+            // All levels are targets, so even nested visits can reuse the batch.
+            text.push_str(&format!(
+                "ex:n{i} a ex:T . ex:p{i} a ex:T ; ex:parent ex:ancestor .
+                 ex:item0 ex:tag ex:n{i}, ex:p{i} . "
+            ));
+            for j in 0..64 {
+                text.push_str(&format!("ex:n{i} ex:parent ex:p{j} . "));
+            }
+        }
+        for i in 0..5000 {
+            text.push_str(&format!("ex:item{i} ex:tag ex:ancestor . "));
+        }
+        let data = ttl(&text).into_compressed();
+        check_grouped_not_exists(
+            &data,
+            "sh:path ex:parent ; sh:property ex:S ;",
+            "?x <urn:ex:tag> $this",
+        );
+    }
+
+    #[test]
+    fn pending_updates_leave_the_range_budget_for_the_property_path() {
+        let mut text = String::new();
+        for i in 0..64 {
+            text.push_str(&format!("ex:n{i} a ex:T ; ex:parent ex:mid0 . "));
+            for j in 0..15 {
+                text.push_str(&format!("ex:n{i} ex:note ex:v{j} . "));
+            }
+        }
+        for i in 0..60 {
+            text.push_str(&format!("ex:mid{i} ex:parent ex:mid{} . ", i + 1));
+        }
+        let mut removed = String::new();
+        for i in 0..1000 {
+            removed.push_str(&format!("<urn:ex:old{i}> <urn:ex:unused> <urn:ex:old> .\n"));
+        }
+        let mut data = ttl(&(text + &removed));
+        data.apply_delta_nquads("<urn:ex:aux> <urn:ex:note> <urn:ex:v0> .", &removed)
+            .unwrap();
+        assert_eq!(data.store().overlay_len(), 1001);
+
+        // The note range alone fits, but opening it would crowd out the path.
+        let edge = "$this <urn:ex:note> ?v";
+        let before = crate::view::OUTGOING_POINT_SCANS.with(Cell::get);
+        check_grouped_not_exists(&data, "sh:path [ sh:oneOrMorePath ex:parent ] ;", edge);
+        assert_eq!(crate::view::OUTGOING_POINT_SCANS.with(Cell::get), before);
+        // Even a sole node constraint must decline while updates are pending.
+        check_grouped_not_exists(&data, "", edge);
+    }
+
+    fn check_grouped_not_exists(data: &Graph, extra: &str, edge: &str) {
+        let shapes = ttl(&format!(
+            r#"ex:S sh:targetClass ex:T ; {extra} sh:sparql [
+                 sh:select "SELECT $this WHERE {{ FILTER NOT EXISTS {{ {edge} }} }}" ] ."#
+        ));
+        let before = crate::sparql::exec_count();
+        let report = crate::validate(data, &shapes);
+        assert!(report.conforms && report.results.is_empty() && report.diagnostics.is_empty());
+        assert_eq!(crate::sparql::exec_count() - before, 1, "{extra} {edge}");
     }
 
     #[test]
