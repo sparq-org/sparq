@@ -47,8 +47,13 @@ fn outcome_with(method: Method, pm: &dyn ProofMethod, query: &str, n: usize) -> 
         .find(|q| q.id == query)
         .unwrap();
     let issuers = Issuers::generate(n);
-    let wallet = issuers.issue(method, &Dataset::new(n, q.amounts));
-    let mut req = fixtures::request(&q.text, &issuers.keys(method), method);
+    let profile = if pm.declaration() == ZkRdfMatches.declaration() {
+        sparq_zkrdf::Profile::Matches
+    } else {
+        sparq_zkrdf::Profile::Ask
+    };
+    let wallet = issuers.issue_for(method, &Dataset::new(n, q.amounts), profile);
+    let mut req = fixtures::request(&q.text, &issuers.keys_for(method, profile), method);
     req.methods = vec![pm.declaration()];
     let p = match prove(pm, &req, &wallet, &fixtures::options()) {
         Ok(p) => p,

@@ -34,8 +34,17 @@ fn outcome_with(
         .iter()
         .find(|q| q.query.id == id)
         .expect("query id");
-    let wallet = authority.issue(m, q.variant);
-    let req = fixtures::request(q.query.text, &authority.keys(m), pm.declaration());
+    let profile = if pm.declaration() == ZkRdfMatches.declaration() {
+        sparq_zkrdf::Profile::Matches
+    } else {
+        sparq_zkrdf::Profile::Ask
+    };
+    let wallet = authority.issue_for(m, q.variant, profile);
+    let req = fixtures::request(
+        q.query.text,
+        &authority.keys_for(m, profile),
+        pm.declaration(),
+    );
     let p = prove(pm, &req, &wallet, &fixtures::options())?;
     let checked = verify(
         pm,

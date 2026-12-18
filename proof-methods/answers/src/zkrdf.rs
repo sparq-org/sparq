@@ -8,8 +8,22 @@ pub struct ZkRdf;
 /// Individually authenticated matches under a separate method and result kind.
 pub struct ZkRdfMatches;
 
+impl ZkRdfMatches {
+    /// Let the holder omit solutions with an unwitnessed OPTIONAL or an
+    /// unsupported operand. Use the ordinary matches declaration and verifier.
+    pub fn available(self) -> impl ProofMethod {
+        struct Available;
+        impl MaskedMethod for Available {
+            const PROFILE: Profile = Profile::Matches;
+            const OMIT_UNPROVABLE: bool = true;
+        }
+        Available
+    }
+}
+
 trait MaskedMethod {
     const PROFILE: Profile;
+    const OMIT_UNPROVABLE: bool = false;
 }
 impl MaskedMethod for ZkRdf {
     const PROFILE: Profile = Profile::Ask;
@@ -53,13 +67,13 @@ fn inner(profile: Profile, req: &Request, digest: Digest) -> QueryRequest {
     let issuers: BTreeMap<_, _> = req
         .keys
         .iter()
-        .filter_map(|k| match k.key {
-            Key::Bbs(pk) => Some((
+        .filter_map(|k| match (profile, &k.key) {
+            (Profile::Ask, Key::Bbs(pk)) | (Profile::Matches, Key::BbsMatches(pk)) => Some((
                 &k.verification_method,
                 sparq_zkrdf::IssuerKey {
                     issuer: k.issuer.clone(),
                     verification_method: k.verification_method.clone(),
-                    key: pk,
+                    key: *pk,
                 },
             )),
             _ => None,
@@ -114,8 +128,13 @@ impl<T: MaskedMethod> ProofMethod for T {
         _: Digest,
         _: &dyn Fn() -> u64,
     ) -> Outcome<Evidence> {
-        let p =
-            sparq_zkrdf::prove(&inner(T::PROFILE, req, digest), &wallet.zkrdf).map_err(refusal)?;
+        let request = inner(T::PROFILE, req, digest);
+        let p = if T::OMIT_UNPROVABLE {
+            sparq_zkrdf::prove_available_matches(&request, &wallet.zkrdf)
+        } else {
+            sparq_zkrdf::prove(&request, &wallet.zkrdf)
+        }
+        .map_err(refusal)?;
         Ok(Evidence {
             proof: p.encode().map_err(refusal)?,
             commitment: p.input_commitment,

@@ -21,6 +21,7 @@ fn present_with_issuer(
     stated: &str,
 ) -> (QueryRequest, Presentation) {
     present_range(
+        Profile::Ask,
         person,
         &format!(r#""{score}"^^<http://www.w3.org/2001/XMLSchema#integer>"#),
         result,
@@ -31,6 +32,7 @@ fn present_with_issuer(
 }
 
 fn present_range(
+    profile: Profile,
     person: &str,
     value: &str,
     result: Answer,
@@ -38,12 +40,17 @@ fn present_range(
     condition: &str,
     witness: i64,
 ) -> (QueryRequest, Presentation) {
+    let query = if profile == Profile::Matches {
+        "SELECT ?org"
+    } else {
+        "ASK"
+    };
     let registry = SecretKey::generate();
     let employer = SecretKey::generate();
     let req = QueryRequest {
-        profile: Profile::Ask,
+        profile,
         query: format!(
-            "ASK WHERE {{ ?s <urn:score> ?n . ?s <urn:works> ?org FILTER ({condition}) }}"
+            "{query} WHERE {{ ?s <urn:score> ?n . ?s <urn:works> ?org FILTER ({condition}) }}"
         ),
         domain: "urn:verifier".into(),
         challenge: [4; 32],
@@ -69,23 +76,25 @@ fn present_range(
     )
     };
     let credentials = [
-        issue(
-            &registry,
-            &format!(
-                r#"<urn:alice> <urn:score> {value} .
+        profile
+            .issue(
+                &registry,
+                &format!(
+                    r#"<urn:alice> <urn:score> {value} .
 {}"#,
-                metadata(stated)
-            ),
-        )
-        .unwrap(),
-        issue(
-            &employer,
-            &format!(
-                "<{person}> <urn:works> <urn:org> .\n{}",
-                metadata("urn:employer")
-            ),
-        )
-        .unwrap(),
+                    metadata(stated)
+                ),
+            )
+            .unwrap(),
+        profile
+            .issue(
+                &employer,
+                &format!(
+                    "<{person}> <urn:works> <urn:org> .\n{}",
+                    metadata("urn:employer")
+                ),
+            )
+            .unwrap(),
     ];
     let subject = Term::BlankNode(BlankNode::default());
     let node = BlankNode::default();
@@ -313,7 +322,9 @@ fn verify_signature_and_range_after_outer_digest_checks() {
 #[test]
 fn proof_initializations_require_exact_response_and_bit_counts() {
     let (req, p) = present("urn:alice", 21, Answer::Ask(true));
-    let layout = p.view[0].layout(req.trusted_issuers[0].key).unwrap();
+    let layout = p.view[0]
+        .layout(req.profile, req.trusted_issuers[0].key)
+        .unwrap();
     let mut proof = p.signatures[0].clone();
     let check = |proof: &Proof| {
         layout
@@ -324,7 +335,7 @@ fn proof_initializations_require_exact_response_and_bit_counts() {
     proof.hidden.push(bbs::random());
     assert_eq!(check(&proof), Err(Error::InvalidProof));
     let bounds = Bounds {
-        kind: Kind::Integer,
+        kind: Kind::LegacyInteger,
         lo: 18,
         hi: 31,
     };
@@ -349,7 +360,7 @@ fn holder_skips_a_choice_that_exceeds_the_view_limit() {
     let keys: Vec<_> = (0..5).map(|_| SecretKey::generate()).collect();
     let req = QueryRequest {
         profile: Profile::Ask,
-        query: "ASK { ?a <urn:in> <urn:A> . ?a <urn:knows> ?y }".into(),
+        query: "ASK { ?a <urn:in> <urn:A> ; <urn:k1> ?v1 ; <urn:k2> ?v2 ; <urn:k3> ?v3 ; <urn:k4> ?v4 }".into(),
         domain: "urn:verifier".into(),
         challenge: [5; 32],
         trusted_issuers: keys
@@ -380,13 +391,19 @@ fn holder_skips_a_choice_that_exceeds_the_view_limit() {
         .map(|k| {
             credential(
                 0,
-                &format!("<urn:a1> <urn:in> <urn:A> .\n<urn:a1> <urn:knows> <urn:z{k}> ."),
+                &format!(
+                    "<urn:a1> <urn:in> <urn:A> .\n{}",
+                    (1..5)
+                        .map(|i| format!("<urn:a1> <urn:k{i}> <urn:z{k}> ."))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ),
             )
         })
         .find(|c| c.document_hash() > first.document_hash())
         .unwrap();
     let others: Vec<_> = (1..5)
-        .map(|i| credential(i, &format!("<urn:a0> <urn:knows> <urn:b{i}> .")))
+        .map(|i| credential(i, &format!("<urn:a0> <urn:k{i}> <urn:b{i}> .")))
         .collect();
     // With `first`, the solutions need five views.
     let mut over = vec![first.clone()];
@@ -441,7 +458,7 @@ fn signed_views(
         });
         let text = format!("<urn:root> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
              <urn:root> <https://www.w3.org/2018/credentials#issuer> <urn:i{issuer}> .\n{doc}");
-        let signed = issue(&key, &text).unwrap();
+        let signed = Profile::Matches.issue(&key, &text).unwrap();
         let graph = View {
             issuer,
             statements: signed
@@ -640,7 +657,7 @@ fn holder_retries_when_the_masked_bag_cannot_distinguish_witnesses() {
         max_presentation_bytes: 100_000,
     };
     let credential = |i: usize, obj: &str| {
-        issue(&keys[i], &format!(
+        Profile::Matches.issue(&keys[i], &format!(
         "<urn:vc{i}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
         <urn:vc{i}> <https://www.w3.org/2018/credentials#issuer> <urn:i{i}> .\n\
         <urn:s{i}> <urn:p> <urn:{obj}> .")).unwrap()
@@ -649,10 +666,32 @@ fn holder_retries_when_the_masked_bag_cannot_distinguish_witnesses() {
     choices.sort_by_key(|(c, _)| c.document_hash());
     let [(first, obj), (next, _)] = choices;
     let other = credential(1, obj);
-    assert_eq!(
-        prove(&req, &[first.clone(), other.clone()]).unwrap_err(),
-        Error::ResultNotProvable
-    );
+    for wallet in [
+        [first.clone(), other.clone()],
+        [other.clone(), first.clone()],
+    ] {
+        let mut p = prove(&req, &wallet).unwrap();
+        assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+        assert_eq!(p.view.len(), 1);
+        assert_eq!(
+            p.result,
+            Answer::Select {
+                variables: vec!["o".into()],
+                rows: vec![vec![iri_term(&format!("urn:{obj}"))]],
+            }
+        );
+        let Answer::Select { rows, .. } = &mut p.result else {
+            unreachable!()
+        };
+        rows.push(rows[0].clone());
+        assert!(verify(&req, &p).is_err());
+        let mut sliced = req.clone();
+        sliced.query.push_str(" LIMIT 2");
+        assert_eq!(
+            prove(&sliced, &wallet).unwrap_err(),
+            Error::ResultNotProvable
+        );
+    }
     let p = prove(&req, &[first, next, other]).unwrap();
     assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
     assert_eq!(
@@ -702,9 +741,13 @@ fn range_openings_cannot_substitute_a_different_signed_type_or_instant() {
         (format!(r#""7"^^<{xsd}unsignedInt>"#), "?n = 8".into(), 8),
     ] {
         let (req, p) = present_range(
+            Profile::Matches,
             "urn:alice",
             &value,
-            Answer::Ask(true),
+            Answer::Select {
+                variables: vec!["org".into()],
+                rows: vec![vec![iri_term("urn:org")]],
+            },
             "urn:registry",
             &filter,
             witness,
@@ -724,4 +767,172 @@ fn declarations_reject_cross_profile_queries_and_mixed_result_kinds() {
     matches.result_kind = ResultKind::Contained;
     assert_eq!(matches.admit(select), Err(Error::UnsupportedQuery));
     assert_eq!(matches.admit(ask), Err(Error::UnsupportedQuery));
+}
+
+#[test]
+fn signing_domains_are_checked_even_if_a_credential_is_relabelled() {
+    let sk = SecretKey::generate();
+    let doc = "<urn:r> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
+        <urn:r> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n\
+        <urn:a> <urn:p> <urn:b> .";
+    for (profile, other, form) in [
+        (Profile::Ask, Profile::Matches, "ASK"),
+        (Profile::Matches, Profile::Ask, "SELECT ?s"),
+    ] {
+        let req = QueryRequest {
+            profile,
+            query: format!("{form} {{ ?s <urn:p> ?o }}"),
+            domain: "urn:domain".into(),
+            challenge: [7; 32],
+            trusted_issuers: vec![IssuerKey {
+                issuer: "urn:issuer".into(),
+                verification_method: "urn:issuer#key".into(),
+                key: sk.public_key(),
+            }],
+            max_result_size: 1,
+            max_presentation_bytes: 100_000,
+        };
+        let mut declared = profile.declaration();
+        declared.cryptosuite = other.declaration().cryptosuite;
+        assert_eq!(declared.admit(&req.query), Err(Error::UnsupportedQuery));
+        // Exercise the signature check independently of the wallet's filter.
+        let mut misplaced = other.issue(&sk, doc).unwrap();
+        misplaced.profile = profile;
+        assert!(matches!(
+            prove(&req, &[misplaced]),
+            Err(Error::InvalidProof | Error::InvalidSignature)
+        ));
+    }
+}
+
+#[test]
+fn signed_group_multiplicities_require_separate_public_keys() {
+    let answer = Answer::Select {
+        variables: vec!["s".into()],
+        rows: vec![vec![iri_term("urn:x")]; 2],
+    };
+    for (values, expected) in [
+        ("1 1", Err(Error::WrongAnswer)),
+        ("1 2", Ok(ResultKind::AuthenticatedMatches)),
+    ] {
+        let q = format!("SELECT ?s {{ ?s <urn:p> ?z VALUES ?k {{ {values} }} }} GROUP BY ?s ?k");
+        let (req, p) = signed_views(&q, &["<urn:x> <urn:p> <urn:a> ."], answer.clone(), false);
+        assert_eq!(verify(&req, &p), expected);
+    }
+}
+
+#[test]
+fn assignment_budget_counts_each_independent_choice() {
+    let mut remaining = 2;
+    let mut indices = [0; 2];
+    assert!(advance(&mut indices, &[2, 2], &mut remaining));
+    assert_eq!(indices, [0, 1]);
+    assert!(advance(&mut indices, &[2, 2], &mut remaining));
+    assert_eq!(indices, [1, 0]);
+    assert!(!advance(&mut indices, &[2, 2], &mut remaining));
+    assert_eq!(remaining, 0);
+}
+
+#[test]
+fn ask_admission_precedes_lowering_and_selects_only_one_witness() {
+    for q in [
+        "ASK { ?s <urn:p> ?n } LIMIT 10",
+        "ASK { ?s <urn:p> ?n } VALUES ?n { 1 }",
+        "ASK { ?s <urn:p> ?n OPTIONAL { ?s <urn:q> ?z } }",
+    ] {
+        assert_eq!(declaration().admit(q), Err(Error::UnsupportedQuery));
+    }
+    let q = "ASK { ?s <urn:p> ?n FILTER(?n >= 1 && ?n <= 4) }";
+    let plan = declaration().plan(q).unwrap();
+    let v = Variable::new("n").unwrap();
+    assert_eq!(plan.bounds(0, &v).unwrap().kind, Kind::LegacyInteger);
+    let facts = ["urn:x", "urn:y"].map(|s| {
+        [
+            iri_term(s),
+            iri_term("urn:p"),
+            Term::Literal(oxrdf::Literal::from(2i64)),
+        ]
+    });
+    let rows = plan.wallet_rows(facts.into(), false).unwrap();
+    assert_eq!(rows.len(), 2);
+    let options = plan.witnesses(rows);
+    assert_eq!(options.0.len(), 1);
+    assert_eq!(options.0[0].len(), 2);
+    assert_eq!(plan.origins(&options.select(&[0])).len(), 1);
+}
+
+#[test]
+fn construct_cannot_mint_extra_nodes_or_fill_a_limit_by_relabelling_one_fact() {
+    let doc = "<urn:x> <urn:p> <urn:y> .";
+    let graph = "<urn:s> <urn:q> <urn:y> .\n";
+    let blank = "_:c0t0 <urn:q> <urn:y> .\n_:c1t0 <urn:q> <urn:y> .\n";
+    // The same signed triple occurs in two views under independent labels.
+    // Its single distinct binding suffices only for the plain graph.
+    for (subject, limit, answer, valid) in [
+        ("<urn:s>", "", graph, true),
+        ("<urn:s>", " LIMIT 2", graph, false),
+        ("_:b", "", blank, false),
+    ] {
+        let q = format!("CONSTRUCT {{ {subject} <urn:q> ?o }} WHERE {{ [] <urn:p> ?o }}{limit}");
+        let (req, p) = signed_views(
+            &q,
+            &[doc, doc],
+            Answer::Construct {
+                nquads: answer.into(),
+            },
+            true,
+        );
+        if valid {
+            assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+        } else {
+            assert_eq!(verify(&req, &p), Err(Error::WrongAnswer));
+        }
+    }
+    // Two distinct signed positions in one credential can establish both
+    // a filled slice and two fresh nodes despite equal named bindings.
+    for (subject, limit, answer) in [("<urn:s>", " LIMIT 2", graph), ("_:b", "", blank)] {
+        let q = format!("CONSTRUCT {{ {subject} <urn:q> ?o }} WHERE {{ [] <urn:p> ?o }}{limit}");
+        let (req, p) = signed_views(
+            &q,
+            &["<urn:x> <urn:p> <urn:y> .\n<urn:z> <urn:p> <urn:y> ."],
+            Answer::Construct {
+                nquads: answer.into(),
+            },
+            true,
+        );
+        assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+    }
+}
+
+#[test]
+fn verifier_never_applies_holder_omissions_to_signed_evidence() {
+    for (pattern, extra, error) in [
+        (
+            "OPTIONAL { ?s <urn:q> ?v }",
+            r#"<urn:b> <urn:p> "7"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
+            Error::WrongAnswer,
+        ),
+        (
+            "",
+            r#"<urn:b> <urn:p> "7.0"^^<http://www.w3.org/2001/XMLSchema#decimal> ."#,
+            Error::UnsupportedComparison,
+        ),
+    ] {
+        let q = format!("SELECT ?s {{ ?s <urn:p> ?n {pattern} FILTER(?n = 7) }}");
+        let doc = format!(
+            r#"<urn:a> <urn:p> "7"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<urn:a> <urn:q> <urn:x> .
+{extra}"#
+        );
+        let (req, p) = signed_views(
+            &q,
+            &[&doc],
+            Answer::Select {
+                variables: vec!["s".into()],
+                rows: vec![vec![iri_term("urn:a")]],
+            },
+            false,
+        );
+        assert_eq!(verify(&req, &p), Err(error));
+    }
 }

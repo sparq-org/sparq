@@ -36,10 +36,16 @@ pub(crate) struct Patterns {
     pub scopes: Vec<Scope>,
     pub choices: Vec<Variable>,
     variables: Vec<Variable>,
+    keep_filters: bool,
+    pub optional: bool,
 }
 
 impl Patterns {
-    pub fn prepare(pattern: Pattern, required: &[Variable]) -> Result<(Self, Pattern)> {
+    pub fn prepare(
+        pattern: Pattern,
+        required: &[Variable],
+        keep_filters: bool,
+    ) -> Result<(Self, Pattern)> {
         let mut variables = Vec::new();
         pattern.on_in_scope_variable(|v| {
             if !variables.contains(v) {
@@ -52,6 +58,8 @@ impl Patterns {
         let mut traces = Self {
             scopes: vec![Scope::default()],
             choices: vec![],
+            optional: false,
+            keep_filters,
             variables,
         };
         let inner = traces.lower(pattern, 0)?;
@@ -139,8 +147,9 @@ impl Patterns {
             } => {
                 // Missing right matches would require absence evidence.
                 // A fresh marker detects even a ground OPTIONAL with no new columns.
-                if let Some(expr) = expression {
-                    add_filter(&mut self.scopes[scope], &expr, |v| {
+                self.optional = true;
+                if let Some(expr) = &expression {
+                    add_filter(&mut self.scopes[scope], expr, |v| {
                         binds(&left, v) || binds(&right, v)
                     })?;
                 }
@@ -156,12 +165,20 @@ impl Patterns {
                         variable: marker,
                         expression: Expr::Literal(value),
                     }),
-                    expression: None,
+                    expression: if self.keep_filters { expression } else { None },
                 }
             }
             Pattern::Filter { expr, inner } => {
                 add_filter(&mut self.scopes[scope], &expr, |v| binds(&inner, v))?;
-                self.lower(*inner, scope)?
+                let inner = self.lower(*inner, scope)?;
+                if self.keep_filters {
+                    Pattern::Filter {
+                        expr,
+                        inner: Box::new(inner),
+                    }
+                } else {
+                    inner
+                }
             }
             Pattern::Extend {
                 inner,
@@ -261,11 +278,11 @@ impl Patterns {
 // subsequent join may otherwise supply a value for an unbound operand.
 fn add_filter(scope: &mut Scope, expr: &Expr, bound: impl Fn(&Variable) -> bool) -> Result<()> {
     let mut local = BTreeMap::new();
-    filters(expr, &mut local)?;
+    filters(expr, false, &mut local)?;
     if !local.keys().all(bound) {
         return Err(Error::UnsupportedQuery);
     }
-    filters(expr, &mut scope.ranges)
+    filters(expr, false, &mut scope.ranges)
 }
 
 fn binds(p: &Pattern, v: &Variable) -> bool {

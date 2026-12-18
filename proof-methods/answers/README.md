@@ -48,7 +48,7 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 | `full-disclosure:v1` | `FullDisclosure`, `FullDisclosureMlDsa44`, `FullDisclosureEcdsa`, `FullDisclosureMerkle`, `FullDisclosureVcJwt`, `FullDisclosureEcdsaSd`, `FullDisclosureBbs` | Same as the V5 receipt method | Disclosed, all available statements |
 | `selective-disclosure:v1` | `SelectiveDisclosure`, `SelectiveDisclosureBbs` | `ecdsa-sd-2023`, `bbs-2023` (baseline) | Disclosed, authenticated subset |
 | `zkrdf:v1` | `ZkRdf` | `zkrdf-bbs-sha256-v1` only | Disclosed, true ASK |
-| `zkrdf-matches:v1` | `ZkRdfMatches` | Same BBS credential suite | Disclosed, individually authenticated matches |
+| `zkrdf-matches:ordered-v1` | `ZkRdfMatches` | `zkrdf-matches-bbs-sha256-ordered-v1` | Disclosed, individually authenticated matches |
 | `development-replay:v5` | `ZkVm::development` | Same as the V5 receipt method | Disclosed, native replay with public evidence, no receipt |
 | `disclosed-reevaluation:v1` | `DisclosedReevaluation` | Same as the V5 receipt method | Disclosed, public credentials and salt, re-evaluated by the verifier |
 | `tee-attestation:v1` | `TeeAttestation::nitro`, `TeeAttestation::confidential_space` | Same as the V5 receipt method | Hidden, enclave journal and attestation, default graph only |
@@ -214,31 +214,46 @@ Neither disclosure method supplies zero knowledge or holder authentication.
 
 ### zkRDF
 
-This method requires BBS by construction. Its signed term slots and proof
-transcript require `zkrdf-bbs-sha256-v1`. A `bbs-2023` credential cannot supply
-those slots.
+The [native profiles](../../crates/sparq-zkrdf/README.md) use separate BBS
+signing domains and term encodings. Store their credentials in `Wallet::zkrdf`.
+For ASK use `sparq_zkrdf::issue(&issuer, triples)` with `Key::Bbs`. For matches
+use `sparq_zkrdf::Profile::Matches.issue(&issuer, triples)` and authorize
+`Key::BbsMatches`. A `bbs-2023` credential cannot supply these term slots.
 
-Use [`sparq_zkrdf::issue`](../../crates/sparq-zkrdf/README.md) on ground N-Triples
-and put the credentials in `Wallet::zkrdf`. Supply trusted `Key::Bbs` keys in
-the request. The adapter orders issuer IRI, verification method IRI and key
+The adapter orders issuer IRI, verification method IRI and key
 entries by verification method IRI. Keys must be unique. Each presentation
 contains one to four contributing credentials, at most one per issuer IRI.
 Each view shows its credential type and the listed issuer on the same root. The
 adapter passes the audience, query and limits to the native verifier and
 compares the verified result and view commitment with the envelope.
 
-The profiles support hidden joins, UNION, VALUES, static term BIND and
-matched OPTIONAL over the default graph, with integer, date and zoned
-timestamp bounds. The verifier learns statement
+ASK proves one complete witness for a basic graph pattern with optional
+integer or date comparisons and no modifiers. Matches also support UNION,
+VALUES, static term BIND, witnessed OPTIONAL and zoned timestamp bounds.
+The verifier learns statement
 positions, issuer indices, predicates, visible terms, equality patterns and bounds.
 Use `ZkRdf` only for true ASK. Offer `ZkRdfMatches.declaration()` for
 nonempty SELECT and CONSTRUCT. This authenticates individual matches while
 allowing the overall answer to change as facts are added. SELECT supports
 DISTINCT, grouping keys and filled positive limits. CONSTRUCT reveals the
 full named projection. `nquads` holds sorted default-graph triples.
+The holder applies LIMIT to rows sorted lexically by N-Triples cells in
+projection order, including all named bindings for CONSTRUCT. A different
+unordered slice can also be valid.
 The commitment covers the view and fresh placeholders. `Options::salt` has no effect.
 
-Visibility follows the projected positions and required equalities. Hidden
-values that repeat across rows share a placeholder. Without DISTINCT, the
+By default the holder refuses rows missing an OPTIONAL witness or a
+provable comparison operand. To allow the holder to omit these rows,
+pass `&ZkRdfMatches.available()` to `prove`. Keep the original offer and
+pass `&ZkRdfMatches` to `verify`. The answer must still be nonempty and
+fill any positive LIMIT. When a SELECT bag cannot be proved, the holder
+may try one match per tuple for queries without GROUP BY or LIMIT.
+
+A signed position projected in one row also reveals its join partners in
+other rows. For example, a chain of two edges can expose the first edge
+when another match projects its target. An unrelated position holding
+the same term stays masked. Statement indices reveal lexical rank among
+the sorted N-Triples lines, including undisclosed siblings. Repeated
+hidden values share a placeholder across rows. Without DISTINCT, the
 witness count and shape are visible. Multiplicities are lower bounds. The
 verifier relies on issuers deduplicating triples before signing.

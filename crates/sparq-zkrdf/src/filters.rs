@@ -101,11 +101,14 @@ fn bound(lit: &Literal) -> Option<(Kind, i64)> {
 
 // A space after the sign can produce a separate unary operator.
 // Parse the signed lexical form as a whole, including i64::MIN.
-fn constant(expr: &Expr) -> Option<(Kind, i64)> {
+fn constant(expr: &Expr, legacy: bool) -> Option<(Kind, i64)> {
     match expr {
+        Expr::Literal(lit) if legacy => {
+            number(lit).filter(|(kind, _)| matches!(kind, Kind::Integer | Kind::Date))
+        }
         Expr::Literal(lit) => bound(lit),
         Expr::FunctionCall(Function::Custom(iri), args)
-            if matches!(iri.as_ref(), xsd::INTEGER | xsd::DATE_TIME | xsd::DATE) =>
+            if !legacy && matches!(iri.as_ref(), xsd::INTEGER | xsd::DATE_TIME | xsd::DATE) =>
         {
             let [Expr::Literal(lit)] = args.as_slice() else {
                 return None;
@@ -136,11 +139,15 @@ fn constant(expr: &Expr) -> Option<(Kind, i64)> {
     }
 }
 
-pub(crate) fn filters(expr: &Expr, ranges: &mut BTreeMap<Variable, Bounds>) -> Result<()> {
+pub(crate) fn filters(
+    expr: &Expr,
+    legacy: bool,
+    ranges: &mut BTreeMap<Variable, Bounds>,
+) -> Result<()> {
     let (left, right, lower, strict) = match expr {
         Expr::And(a, b) => {
-            filters(a, ranges)?;
-            return filters(b, ranges);
+            filters(a, legacy, ranges)?;
+            return filters(b, legacy, ranges);
         }
         Expr::Greater(a, b) => (a, b, true, true),
         Expr::GreaterOrEqual(a, b) | Expr::Equal(a, b) => (a, b, true, false),
@@ -154,7 +161,10 @@ pub(crate) fn filters(expr: &Expr, ranges: &mut BTreeMap<Variable, Bounds>) -> R
         (l, Expr::Variable(v)) => (v, l, !lower),
         _ => return Err(Error::UnsupportedComparison),
     };
-    let (kind, x) = constant(literal).ok_or(Error::UnsupportedComparison)?;
+    let (mut kind, x) = constant(literal, legacy).ok_or(Error::UnsupportedComparison)?;
+    if legacy && kind == Kind::Integer {
+        kind = Kind::LegacyInteger;
+    }
     let range = ranges.entry(var.clone()).or_insert(Bounds {
         kind,
         lo: i64::MIN,
@@ -197,30 +207,20 @@ pub(crate) fn filters(expr: &Expr, ranges: &mut BTreeMap<Variable, Bounds>) -> R
 // temporal domain for which we cannot prove the requested bounds.
 pub(crate) fn satisfies(lit: &Literal, bounds: Bounds) -> Result<bool> {
     if let Some((kind, value)) = number(lit) {
+        if bounds.kind == Kind::LegacyInteger {
+            if kind == Kind::UnsignedInt {
+                return Err(Error::UnsupportedComparison);
+            }
+            return Ok(kind == Kind::Integer && (bounds.lo..=bounds.hi).contains(&value));
+        }
         return Ok(kind.family() == bounds.kind && (bounds.lo..=bounds.hi).contains(&value));
     }
     let t = lit.datatype();
     let comparable = match bounds.kind {
-        Kind::Integer | Kind::UnsignedInt => matches!(
-            t,
-            xsd::INTEGER
-                | xsd::DECIMAL
-                | xsd::DOUBLE
-                | xsd::FLOAT
-                | xsd::LONG
-                | xsd::INT
-                | xsd::SHORT
-                | xsd::BYTE
-                | xsd::UNSIGNED_LONG
-                | xsd::UNSIGNED_INT
-                | xsd::UNSIGNED_SHORT
-                | xsd::UNSIGNED_BYTE
-                | xsd::POSITIVE_INTEGER
-                | xsd::NEGATIVE_INTEGER
-                | xsd::NON_POSITIVE_INTEGER
-                | xsd::NON_NEGATIVE_INTEGER
-        ),
-        Kind::Date => t == xsd::DATE,
+        Kind::LegacyInteger | Kind::Integer | Kind::UnsignedInt => {
+            sparq_core::numeric_literal_valid(lit.value(), t.as_str())
+        }
+        Kind::Date => t == xsd::DATE && lit.value().parse::<Date>().is_ok(),
         Kind::DateTime => {
             matches!(t, xsd::DATE_TIME | xsd::DATE_TIME_STAMP)
                 && lit

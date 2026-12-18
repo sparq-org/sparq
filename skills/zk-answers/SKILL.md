@@ -207,17 +207,34 @@ specification's `RESULT_NOT_PROVABLE_ERROR`. Treat each refusal as a failure
 to establish the answer.
 
 Offer `ZkRdf.declaration()` for true ASK and check `ResultKind::Contained`.
-For nonempty SELECT or CONSTRUCT offer `ZkRdfMatches.declaration()` instead.
+It proves one witness for a basic graph pattern with optional integer or
+date comparisons and no modifiers. For nonempty SELECT or CONSTRUCT sign
+the ground N-Triples with `sparq_zkrdf::Profile::Matches.issue(&issuer, triples)?`,
+store the credential in `Wallet::zkrdf`, authorize
+`Key::BbsMatches(issuer.public_key())` and offer `ZkRdfMatches.declaration()`.
 Pass `&ZkRdfMatches` at both ends and check `ResultKind::AuthenticatedMatches`.
 Each returned match is authenticated. Added facts can change the overall answer.
-Use bound variables or `*`, DISTINCT, grouping keys and filled positive limits.
+Use bound variables or `*` for SELECT. Only SELECT supports DISTINCT and GROUP BY.
 Read `Answer::Select { variables, rows }` as projected RDF terms. CONSTRUCT
 reveals all named bindings and returns sorted default-graph triples in
-`Answer::Construct { nquads }`. Both profiles support integer, date and zoned
-timestamp bounds. See [the native profile](../zkrdf/SKILL.md) for accepted
+`Answer::Construct { nquads }`. The holder slices in lexical N-Triples
+projection order, using all named bindings for CONSTRUCT. Only matches add
+unsigned integers and zoned timestamps to the two ASK comparison domains.
+See [the native profile](../zkrdf/SKILL.md) for accepted
 terms, positive patterns and limits.
 
-Visibility follows the projected positions and required equalities. Hidden
-values that repeat across rows share a placeholder. Without DISTINCT, the
+By default the holder refuses rows missing an OPTIONAL witness or a
+provable comparison operand. To allow the holder to omit these rows,
+pass `&ZkRdfMatches.available()` to `prove`. Keep the original offer and
+pass `&ZkRdfMatches` to `verify`. The answer must still be nonempty and
+fill any positive LIMIT. When a SELECT bag cannot be proved, the holder
+may try one match per tuple for queries without GROUP BY or LIMIT.
+
+A signed position projected in one row also reveals its join partners in
+other rows. For example, a chain of two edges can expose the first edge
+when another match projects its target. An unrelated position holding
+the same term stays masked. Statement indices reveal lexical rank among
+the sorted N-Triples lines, including undisclosed siblings. Repeated
+hidden values share a placeholder across rows. Without DISTINCT, the
 witness count and shape are visible. Multiplicities are lower bounds. The
 verifier relies on issuers deduplicating triples before signing.

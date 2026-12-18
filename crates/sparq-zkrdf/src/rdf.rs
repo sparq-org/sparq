@@ -1,7 +1,7 @@
 //! Canonical ground statements plus fixed term slots under one signature.
 use crate::bbs::{message, random, Parameters, PublicKey, SecretKey, Signature, RDF};
 use crate::filters::number;
-use crate::{Error, Fact, Result};
+use crate::{Error, Fact, Profile, Result};
 use bls12_381_plus::Scalar;
 use oxrdf::{
     vocab::{rdf, xsd},
@@ -12,7 +12,21 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 
-const HEADER: &[u8] = b"urn:sparq:vcq:zkrdf:ground-statements:v1";
+impl Profile {
+    fn api(self) -> &'static [u8] {
+        match self {
+            Self::Ask => RDF,
+            Self::Matches => b"BBS_BLS12381G1_XMD:SHA-256_SSWU_RO_ZKRDF_MATCHES_ORDERED_V1_",
+        }
+    }
+
+    fn header(self) -> &'static [u8] {
+        match self {
+            Self::Ask => b"urn:sparq:vcq:zkrdf:ground-statements:v1",
+            Self::Matches => b"urn:sparq:vcq:zkrdf-matches:ground-statements:ordered-v1",
+        }
+    }
+}
 pub(crate) const MAX_STATEMENTS: usize = 256;
 
 const VC_TYPE: &str = "https://www.w3.org/2018/credentials#VerifiableCredential";
@@ -35,27 +49,32 @@ fn line([s, p, o]: &Fact) -> String {
     format!("{s} {p} {o} .\n")
 }
 
-fn encode(t: &Term) -> Result<Scalar> {
+fn encode(profile: Profile, t: &Term) -> Result<Scalar> {
     match t {
-        Term::Literal(l) if l.datatype() == xsd::INTEGER || l.datatype() == xsd::DATE => {
+        Term::Literal(l)
+            if profile == Profile::Ask
+                && (l.datatype() == xsd::INTEGER || l.datatype() == xsd::DATE) =>
+        {
             let (kind, x) = number(l).ok_or(Error::UnsupportedRdf)?;
             Ok(kind.encode(x))
         }
-        Term::Literal(l) => Ok(match number(l) {
+        Term::Literal(l) if profile == Profile::Matches => Ok(match number(l) {
             Some((kind, x)) => kind.encode(x),
-            None => message(RDF, t.to_string().as_bytes()),
+            None => message(profile.api(), t.to_string().as_bytes()),
         }),
-        Term::NamedNode(_) => Ok(message(RDF, t.to_string().as_bytes())),
+        Term::NamedNode(_) | Term::Literal(_) => {
+            Ok(message(profile.api(), t.to_string().as_bytes()))
+        }
         _ => Err(Error::UnsupportedRdf),
     }
 }
 
-fn messages(facts: &[Fact]) -> Result<Vec<Scalar>> {
+fn messages(profile: Profile, facts: &[Fact]) -> Result<Vec<Scalar>> {
     let mut values = Vec::with_capacity(4 * facts.len());
     for fact in facts {
-        values.push(message(RDF, line(fact).as_bytes()));
+        values.push(message(profile.api(), line(fact).as_bytes()));
         for t in fact {
-            values.push(encode(t)?);
+            values.push(encode(profile, t)?);
         }
     }
     Ok(values)
@@ -64,6 +83,7 @@ fn messages(facts: &[Fact]) -> Result<Vec<Scalar>> {
 /// An issuer-signed private graph. Only derived presentations go to the verifier.
 #[derive(Clone)]
 pub struct Credential {
+    pub(crate) profile: Profile,
     pub(crate) issuer: PublicKey,
     pub(crate) facts: Vec<Fact>,
     pub(crate) signature: Signature,
@@ -80,26 +100,35 @@ impl Credential {
     }
 }
 
-/// Issue one credential from ground N-Triples. Statements are sorted and deduplicated.
+/// Issue a legacy ASK credential. Equivalent to calling [`Profile::issue`] on [`Profile::Ask`].
 pub fn issue(key: &SecretKey, triples: &str) -> Result<Credential> {
-    let mut facts = vec![];
-    for t in NTriplesParser::new().for_slice(triples) {
-        let t = t.map_err(|_| Error::UnsupportedRdf)?;
-        facts.push([t.subject.into(), t.predicate.into(), t.object]);
+    Profile::Ask.issue(key, triples)
+}
+
+impl Profile {
+    /// Sign sorted, deduplicated ground N-Triples for this profile only.
+    pub fn issue(self, key: &SecretKey, triples: &str) -> Result<Credential> {
+        let mut facts = vec![];
+        for t in NTriplesParser::new().for_slice(triples) {
+            let t = t.map_err(|_| Error::UnsupportedRdf)?;
+            facts.push([t.subject.into(), t.predicate.into(), t.object]);
+        }
+        facts.sort_by_cached_key(line);
+        facts.dedup();
+        if facts.is_empty() || facts.len() > MAX_STATEMENTS {
+            return Err(Error::Capacity);
+        }
+        let issuer = key.public_key();
+        let values = messages(self, &facts)?;
+        let signature =
+            Parameters::new(self.api(), issuer, self.header(), values.len()).sign(key, &values)?;
+        Ok(Credential {
+            profile: self,
+            issuer,
+            facts,
+            signature,
+        })
     }
-    facts.sort_by_cached_key(line);
-    facts.dedup();
-    if facts.is_empty() || facts.len() > MAX_STATEMENTS {
-        return Err(Error::Capacity);
-    }
-    let issuer = key.public_key();
-    let values = messages(&facts)?;
-    let signature = Parameters::new(RDF, issuer, HEADER, values.len()).sign(key, &values)?;
-    Ok(Credential {
-        issuer,
-        facts,
-        signature,
-    })
 }
 
 /// One graph in the view. The issuer indexes the verifier's key table.
@@ -144,7 +173,7 @@ impl View {
         Ok(())
     }
 
-    pub(crate) fn layout(&self, key: PublicKey) -> Result<Layout> {
+    pub(crate) fn layout(&self, profile: Profile, key: PublicKey) -> Result<Layout> {
         if self.statements.len() > MAX_STATEMENTS || self.statements.iter().all(Option::is_none) {
             return Err(Error::InvalidProof);
         }
@@ -165,19 +194,19 @@ impl View {
                 disclosed.push(None);
                 links.push(None);
             } else {
-                disclosed.push(Some(message(RDF, line(fact).as_bytes())));
+                disclosed.push(Some(message(profile.api(), line(fact).as_bytes())));
             }
             for t in fact {
                 if let Term::BlankNode(node) = t {
                     disclosed.push(None);
                     links.push(Some(node.clone()));
                 } else {
-                    disclosed.push(Some(encode(t)?));
+                    disclosed.push(Some(encode(profile, t)?));
                 }
             }
         }
         Ok(Layout {
-            params: Parameters::new(RDF, key, HEADER, disclosed.len()),
+            params: Parameters::new(profile.api(), key, profile.header(), disclosed.len()),
             disclosed,
             links,
         })
@@ -190,7 +219,7 @@ impl Credential {
         view: &View,
         masks: &mut HashMap<BlankNode, Scalar>,
     ) -> Result<(crate::bbs::Pending, Vec<u8>)> {
-        let layout = view.layout(self.issuer)?;
+        let layout = view.layout(self.profile, self.issuer)?;
         let mut links = layout.links.iter();
         let blindings: Vec<_> = layout
             .disclosed
@@ -208,7 +237,7 @@ impl Credential {
             .collect();
         layout.params.init(
             &self.signature,
-            &messages(&self.facts)?,
+            &messages(self.profile, &self.facts)?,
             &blindings,
             std::array::from_fn(|_| random()),
         )

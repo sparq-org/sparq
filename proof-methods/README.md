@@ -196,9 +196,16 @@ through the answer protocol, over the same credentials with one issuer each.
 This driver uses the true-ASK `ZkRdf` profile. It measures positive ASK
 variants (`equivalent_of`) and reports refusals with `admitted: false`.
 The separate [`ZkRdfMatches` extension](answers/README.md#zkrdf) authenticates
-individual SELECT and CONSTRUCT matches. Its result kind is `AuthenticatedMatches`.
+individual SELECT and CONSTRUCT matches with `AuthenticatedMatches`.
+It requires separate issuance with `sparq_zkrdf::Profile::Matches.issue` and
+`Key::BbsMatches`. The ASK driver still uses `sparq_zkrdf::issue` and
+`Key::Bbs` and proves one complete match.
+A holder can use `ZkRdfMatches.available()` to skip rows missing an
+OPTIONAL witness or a provable operand. Verification remains unchanged.
 Duplicate counts are lower bounds. Equal hidden values share placeholders
 across rows. Without DISTINCT the number and shape of witnesses are visible.
+A projected signed position reveals its join partners across rows, and
+statement indices reveal rank among sorted lines, even hidden ones.
 The verifier trusts issuers to deduplicate signed triples.
 `bench-methods.sh [reps]` builds and runs both drivers, prints only those
 lines and ends with a `SPARQ-BENCH-DONE` status line.

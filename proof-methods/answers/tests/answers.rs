@@ -1724,9 +1724,23 @@ fn selective_limits_apply_across_the_whole_frame() {
     }
 }
 
+fn bank_with_matches() -> (Wallet, Vec<IssuerKey>) {
+    let (mut wallet, mut keys) = bank();
+    let key = sparq_zkrdf::bbs::SecretKey::generate();
+    wallet
+        .zkrdf
+        .push(sparq_zkrdf::Profile::Matches.issue(&key, DOCUMENT).unwrap());
+    keys.push(IssuerKey {
+        issuer: "https://bank.example/".into(),
+        verification_method: "urn:bank:matches".into(),
+        key: Key::BbsMatches(key.public_key()),
+    });
+    (wallet, keys)
+}
+
 #[test]
 fn zkrdf_binds_authenticated_projection_and_hidden_range_before_consumption() {
-    let (wallet, keys) = bank();
+    let (wallet, keys) = bank_with_matches();
     let req = request(SELECT, &keys, &[&ZkRdfMatches, &SelectiveDisclosure]);
     let p = prove(&ZkRdfMatches, &req, &wallet, &options()).unwrap();
     assert_eq!(p.result_kind, ResultKind::AuthenticatedMatches);
@@ -1784,7 +1798,7 @@ fn zkrdf_binds_authenticated_projection_and_hidden_range_before_consumption() {
 
 #[test]
 fn zkrdf_binds_construct_group_and_limit_in_the_protocol() {
-    let (wallet, keys) = bank();
+    let (wallet, keys) = bank_with_matches();
     for q in [
         "CONSTRUCT { ?s <urn:v> ?v } WHERE { ?s <https://bank.example/vocab#amount> ?v }",
         "SELECT ?s { ?s <https://bank.example/vocab#amount> ?v } GROUP BY ?s LIMIT 1",
@@ -1832,7 +1846,7 @@ fn zkrdf_binds_construct_group_and_limit_in_the_protocol() {
 
 #[test]
 fn zk_profiles_bind_different_methods_and_result_kinds_into_the_request() {
-    let (wallet, keys) = bank();
+    let (wallet, keys) = bank_with_matches();
     assert_ne!(ZkRdf.declaration().iri, ZkRdfMatches.declaration().iri);
     for (q, method, other) in [
         (
@@ -1869,6 +1883,7 @@ fn zk_profiles_bind_different_methods_and_result_kinds_into_the_request() {
         assert_eq!(verify(other, &req, &p.encode(), &v), Err(Rejection::Method));
         let mut wrong = p.clone();
         wrong.method = other.declaration().iri.into();
+        wrong.suite = other.declaration().suite.into();
         wrong.result_kind = other.declaration().result_kind;
         assert_eq!(
             verify(other, &req, &wrong.encode(), &v),
@@ -1876,4 +1891,123 @@ fn zk_profiles_bind_different_methods_and_result_kinds_into_the_request() {
         );
         assert_eq!(verify(method, &req, &p.encode(), &v), Ok(p));
     }
+}
+
+#[test]
+fn zk_ask_checks_the_original_algebra_at_both_endpoints() {
+    let (wallet, keys) = bank();
+    let req = request(POSITIVE, &keys, &[&ZkRdf]);
+    let p = prove(&ZkRdf, &req, &wallet, &options()).unwrap();
+    let store = Store::default();
+    let v = verifier(&store);
+    for q in [
+        "ASK { ?s ?p ?o } LIMIT 10",
+        "ASK { ?s ?p ?o } VALUES ?s { <urn:record> }",
+        "ASK { ?s ?p ?o OPTIONAL { ?s ?p ?v } }",
+        "ASK { ?s ?p ?o } OFFSET 1",
+    ] {
+        let mut changed = req.clone();
+        changed.query = q.into();
+        let mut envelope = p.clone();
+        envelope.request_digest = changed.digest().unwrap();
+        assert_eq!(
+            prove(&ZkRdf, &changed, &wallet, &options()),
+            Err(Rejection::UnsupportedQuery)
+        );
+        assert_eq!(
+            verify(&ZkRdf, &changed, &envelope.encode(), &v),
+            Err(Rejection::UnsupportedQuery)
+        );
+    }
+    assert_eq!(verify(&ZkRdf, &req, &p.encode(), &v), Ok(p));
+}
+
+#[test]
+fn zk_issuer_key_authorization_is_bound_to_the_requested_suite() {
+    let (wallet, keys) = bank_with_matches();
+    assert_ne!(ZkRdf.declaration().suite, ZkRdfMatches.declaration().suite);
+    for (q, method, other) in [
+        (
+            POSITIVE,
+            &ZkRdf as &dyn ProofMethod,
+            &ZkRdfMatches as &dyn ProofMethod,
+        ),
+        (
+            SELECT,
+            &ZkRdfMatches as &dyn ProofMethod,
+            &ZkRdf as &dyn ProofMethod,
+        ),
+    ] {
+        let req = request(q, &keys, &[method, other]);
+        let p = prove(method, &req, &wallet, &options()).unwrap();
+        let mut wrong = req.clone();
+        wrong
+            .keys
+            .retain(|k| k.key.suite() != method.declaration().suite);
+        assert_eq!(
+            prove(method, &wrong, &wallet, &options()),
+            Err(Rejection::Issuer)
+        );
+        let mut envelope = p.clone();
+        envelope.request_digest = wrong.digest().unwrap();
+        let store = Store::default();
+        let v = verifier(&store);
+        assert_eq!(
+            verify(method, &wrong, &envelope.encode(), &v),
+            Err(Rejection::Issuer)
+        );
+        envelope = p.clone();
+        envelope.suite = other.declaration().suite.into();
+        assert_eq!(
+            verify(method, &req, &envelope.encode(), &v),
+            Err(Rejection::Method)
+        );
+        assert_eq!(verify(method, &req, &p.encode(), &v), Ok(p));
+    }
+}
+
+#[test]
+fn zk_available_matches_is_a_holder_choice_with_an_unchanged_verifier() {
+    let key = sparq_zkrdf::bbs::SecretKey::generate();
+    let keys = [IssuerKey {
+        issuer: "https://bank.example/".into(),
+        verification_method: "urn:bank:matches".into(),
+        key: Key::BbsMatches(key.public_key()),
+    }];
+    let doc = format!(
+        r#"{DOCUMENT}
+<urn:other> <https://bank.example/vocab#amount> "1310.0"^^<http://www.w3.org/2001/XMLSchema#decimal> ."#
+    );
+    let wallet = Wallet {
+        zkrdf: vec![sparq_zkrdf::Profile::Matches.issue(&key, &doc).unwrap()],
+        ..Wallet::default()
+    };
+    let q = "SELECT ?s { ?s <https://bank.example/vocab#amount> ?v FILTER(?v = 1310) }";
+    let req = request(q, &keys, &[&ZkRdfMatches]);
+    assert_eq!(
+        prove(&ZkRdfMatches, &req, &wallet, &options()),
+        Err(Rejection::ZkRdf(sparq_zkrdf::Error::UnsupportedComparison))
+    );
+    let holder = ZkRdfMatches.available();
+    assert_eq!(holder.declaration(), ZkRdfMatches.declaration());
+    let p = prove(&holder, &req, &wallet, &options()).unwrap();
+    assert_eq!(
+        p.result,
+        Answer::Select {
+            variables: vec!["s".into()],
+            rows: vec![vec![Some("<urn:payment:2026-07>".into())]],
+        }
+    );
+    let store = Store::default();
+    let v = verifier(&store);
+    let mut bad = p.clone();
+    let Answer::Select { rows, .. } = &mut bad.result else {
+        unreachable!()
+    };
+    rows[0][0] = Some("<urn:other>".into());
+    assert_eq!(
+        verify(&ZkRdfMatches, &req, &bad.encode(), &v),
+        Err(Rejection::ResultMismatch)
+    );
+    assert_eq!(verify(&ZkRdfMatches, &req, &p.encode(), &v), Ok(p));
 }

@@ -21,7 +21,10 @@ pub enum Key {
     Ed25519Merkle(Digest),
     Bbs2023(sparq_zkrdf::bbs::PublicKey),
     Schnorr(sparq_zk::sig::PublicKey),
+    /// Legacy true-ASK credential suite.
     Bbs(sparq_zkrdf::bbs::PublicKey),
+    /// Ordered term slots for the authenticated matches suite only.
+    BbsMatches(sparq_zkrdf::bbs::PublicKey),
 }
 
 impl Key {
@@ -36,6 +39,7 @@ impl Key {
             Self::Bbs2023(_) => sd::BBS_SUITE,
             Self::Schnorr(_) => "schnorr-poseidon2-merkle-2026",
             Self::Bbs(_) => sparq_zkrdf::declaration().cryptosuite,
+            Self::BbsMatches(_) => sparq_zkrdf::Profile::Matches.declaration().cryptosuite,
         }
     }
 
@@ -47,7 +51,7 @@ impl Key {
                 sparq_vc::ecdsa::compressed_p256_key(pk).map_err(|_| Rejection::Issuer)?;
                 ([0x80, 0x24], pk)
             }
-            Self::Bbs(pk) | Self::Bbs2023(pk) => ([0xeb, 1], &pk.to_bytes()), // bls12_381-g2-pub
+            Self::Bbs(pk) | Self::BbsMatches(pk) | Self::Bbs2023(pk) => ([0xeb, 1], &pk.to_bytes()), // bls12_381-g2-pub
             Self::Schnorr(pk) => {
                 return sparq_merkle_suite::metadata::multikey(pk).map_err(|_| Rejection::Issuer);
             }

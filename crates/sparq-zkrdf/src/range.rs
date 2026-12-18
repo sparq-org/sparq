@@ -22,6 +22,8 @@ static H: LazyLock<Point> = LazyLock::new(|| {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
+    // Original ASK proofs use the signed ordinal directly, with no subtype bit.
+    LegacyInteger,
     Integer,
     UnsignedInt,
     Date,
@@ -42,6 +44,7 @@ impl Kind {
     fn ordinal(self, value: i64) -> u128 {
         let n = u128::from(value.abs_diff(i64::MIN)) + 1;
         match self {
+            Self::LegacyInteger => n,
             Self::Integer => 2 * n,
             Self::UnsignedInt => 2 * n + 1,
             Self::Date => (1 << 64) + n,
@@ -85,6 +88,21 @@ impl Bounds {
             lower
         };
         [lower.ordinal(self.lo), upper.ordinal(self.hi)]
+    }
+
+    // Count just the two arrays of fixed-width commitments and responses.
+    // Omitting the surrounding object, keys and signatures gives a lower bound.
+    pub(crate) fn min_bytes(self) -> usize {
+        static BIT: LazyLock<usize> = LazyLock::new(|| {
+            crate::encode_presentation(&Bit {
+                commitment: Point::GENERATOR,
+                c0: Scalar::ZERO,
+                z: [Scalar::ZERO; 2],
+            })
+            .expect("serializable proof bit")
+            .len()
+        });
+        self.bits() * 2 * *BIT
     }
 
     fn bits(self) -> usize {
