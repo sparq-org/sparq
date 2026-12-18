@@ -132,32 +132,46 @@ enum Membership {
 }
 
 impl Membership {
-    fn plan(data: &Graph, edge: Id, p: Id, o: Id, foci: usize) -> Option<Self> {
+    fn plan(
+        data: &Graph,
+        edge: Id,
+        p: Id,
+        o: Id,
+        foci: impl ExactSizeIterator<Item = Option<Id>>,
+    ) -> Option<Self> {
         let pattern = [None, Some(p), Some(o)];
         let store = data.store();
         let count = store.estimate(&pattern);
-        let budget = foci.saturating_mul(ROWS_PER_FOCUS);
+        let budget = foci.len().saturating_mul(ROWS_PER_FOCUS);
         let edges = store.estimate(&[None, Some(edge), None]);
-        // A reverse join can start with the matching subjects. Without a
-        // subject set we pay a store lookup per edge, so only allow the
-        // focus budget in extra probes. Hash probes are cheaper, but even
-        // shared objects still cost a visit for every incoming edge.
-        let visit_limit = if count > budget {
-            count.saturating_add(budget)
-        } else {
-            count.saturating_mul(64)
-        };
+        // A reverse join can start with the matching subjects. Even with
+        // cheap hash probes, shared objects cost a visit per incoming edge.
         if edges > budget
-            && (edges > visit_limit
+            && (edges > count.saturating_mul(64)
                 || store
                     .pred_stat(edge)
-                    .is_some_and(|stat| stat.ndv_obj > count.saturating_mul(16)))
+                    .is_some_and(|s| s.ndv_obj > count.saturating_mul(16)))
         {
             return None;
         }
         // Cap the estimated probes since the predicate also includes non-targets.
         let probes = edges.min(budget);
         if probes < MIN_RANGE_PROBES || count > probes {
+            // Each edge now costs a separate store lookup. Allow a narrow
+            // scan, even on a predicate with many non-target subjects.
+            // Compact indexes lack distinct-subject counts, so count the
+            // actual target edges only until the probe allowance runs out.
+            let mut remaining = MIN_RANGE_PROBES.max(foci.len().saturating_mul(2));
+            if edges > remaining {
+                // Per-focus estimates can themselves walk pending deletions.
+                if store.has_overlay() || edges > count.saturating_add(budget) {
+                    return None;
+                }
+                for subject in foci.flatten() {
+                    let degree = store.estimate(&[Some(subject), Some(edge), None]);
+                    remaining = remaining.checked_sub(degree)?;
+                }
+            }
             return Some(Self::Triple(p, o));
         }
         Some(Self::Subjects(
@@ -189,7 +203,7 @@ impl PreparedSparql {
         &self,
         ranges: &mut PredicateRanges<'_>,
         constraint: &SparqlConstraint,
-        foci: usize,
+        foci: impl ExactSizeIterator<Item = Option<Id>>,
     ) -> Option<IndexedSelect> {
         use spargebra::term::{NamedNodePattern, TermPattern};
         if sparq_engine::view_empties_default_graph() {
@@ -479,7 +493,9 @@ impl PreparedSparql {
         single_use: bool,
     ) -> SparqlBatch {
         if single_use && foci.iter().all(|f| matches!(f, Term::NamedNode(_))) {
-            if let Some(plan) = self.indexed_select(ranges, constraint, foci.len()) {
+            let data = ranges.data;
+            let ids = foci.iter().map(|focus| data.id_of(focus));
+            if let Some(plan) = self.indexed_select(ranges, constraint, ids) {
                 return SparqlBatch::Indexed(plan);
             }
         }
@@ -3890,9 +3906,8 @@ mod tests {
                 assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
                 if calls == 0 {
                     let mut ranges = PredicateRanges::new(data, courses);
-                    let plan = query
-                        .indexed_select(&mut ranges, constraint, courses)
-                        .unwrap();
+                    let ids = (0..courses).map(|i| data.id_of(&iri(&format!("urn:c{i}"))));
+                    let plan = query.indexed_select(&mut ranges, constraint, ids).unwrap();
                     assert!(matches!(plan.required, Some(Membership::Subjects(_))));
                 }
             }
