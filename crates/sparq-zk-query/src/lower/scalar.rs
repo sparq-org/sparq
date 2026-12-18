@@ -437,9 +437,86 @@ impl Builder {
         }
     }
 
-    // A capture overlays the local bindings. Materialize the merged
-    // operands as private columns so that arithmetic checks the same
-    // openings it would use for a scan outside the correlated body.
+    // A capture overlays the local bindings. Use the same merged value
+    // for a direct arithmetic operand and the argument of a nested call.
+    fn capture_operand(
+        &mut self,
+        input: &mut NodeId,
+        context: NodeId,
+        v: Var,
+    ) -> Result<Var, Error> {
+        let mut columns = self.schema(*input);
+        if columns.contains(&v) && !self.schema(context).contains(&v) {
+            return Ok(v);
+        }
+        let variable = self.variable(&format!("#capture-{context}-{input}-{v}"));
+        columns.push(variable);
+        columns.sort_unstable();
+        *input = self.push(
+            Operator::Closed(C::Extend {
+                input: *input,
+                variable,
+                value: Slot::Variable(v),
+                context: Some(context),
+            }),
+            columns,
+        )?;
+        Ok(variable)
+    }
+
+    // Numeric predicates consume RDF terms or arithmetic subtrees. Open
+    // scalar calls into hidden columns first, preserving failed calls as
+    // unbound operands. Never specialize a captured variable as UNDEF.
+    fn arithmetic_calls(
+        &mut self,
+        input: &mut NodeId,
+        context: Option<NodeId>,
+        e: &mut E,
+    ) -> Result<(), Error> {
+        match e {
+            E::Equal(a, b)
+            | E::Less(a, b)
+            | E::Greater(a, b)
+            | E::LessOrEqual(a, b)
+            | E::GreaterOrEqual(a, b)
+            | E::Add(a, b)
+            | E::Subtract(a, b)
+            | E::Multiply(a, b)
+            | E::Divide(a, b) => {
+                self.arithmetic_calls(input, context, a)?;
+                self.arithmetic_calls(input, context, b)?;
+            }
+            E::In(a, items) => {
+                self.arithmetic_calls(input, context, a)?;
+                for item in items {
+                    self.arithmetic_calls(input, context, item)?;
+                }
+            }
+            _ => {
+                let Some((op, var, [])) = Self::row_call(e) else {
+                    return Ok(());
+                };
+                if !op.number() {
+                    return Ok(());
+                }
+                let mut v = self.variable(var.as_str());
+                if let Some(outer) = context {
+                    v = self.capture_operand(input, outer, v)?;
+                } else if !self.schema(*input).contains(&v) {
+                    return Ok(());
+                }
+                let value = self.call(op, vec![Expr::Term(Slot::Variable(v))]);
+                let Expr::Term(Slot::Variable(id)) = self.materialize(input, value)? else {
+                    unreachable!("materialized operand")
+                };
+                *e = E::Variable(Variable::new_unchecked(
+                    &self.plan.variable_names[id as usize],
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn captured_predicate(
         &mut self,
         mut input: NodeId,
@@ -459,20 +536,7 @@ impl Builder {
         let mut aliases = std::collections::BTreeMap::new();
         for name in reads {
             let v = self.variable(&name);
-            let variable = self.variable(&format!("#capture-{context}-{input}-{v}"));
-            let mut columns = self.schema(input);
-            columns.push(variable);
-            columns.sort_unstable();
-            input = self.push(
-                Operator::Closed(C::Extend {
-                    input,
-                    variable,
-                    value: Slot::Variable(v),
-                    context: Some(context),
-                }),
-                columns,
-            )?;
-            aliases.insert(v, variable);
+            aliases.insert(v, self.capture_operand(&mut input, context, v)?);
         }
         let tree = self.numeric_tree(expr, &|v| aliases[&v]);
         let first = *aliases.values().next().expect("captured variable");
@@ -502,6 +566,17 @@ impl Builder {
         e: &E,
         merged: bool,
     ) -> Result<(NodeId, E), Error> {
+        let mut prepared;
+        let e = if (comparison(e).is_some() || matches!(e, E::In(..)))
+            && !numeric_predicate(e)
+            && (context.is_some() || self.open_operand(input, e))
+        {
+            prepared = e.clone();
+            self.arithmetic_calls(&mut input, context, &mut prepared)?;
+            &prepared
+        } else {
+            e
+        };
         let numeric = match context {
             Some(outer) => self.captured_predicate(input, outer, e)?,
             None if merged && parameter_order(e) => {

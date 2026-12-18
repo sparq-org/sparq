@@ -149,10 +149,11 @@ impl Builder {
         id
     }
     fn push(&mut self, mut operator: Operator, variables: Vec<Var>) -> Result<NodeId, Error> {
+        use crate::plan_closed::ClosedOperator as C;
         // All FILTER paths, including optimized GRAPH scans, arrive here.
         match &mut operator {
             Operator::Filter(_, expr) => crate::disclosure::fold(expr, &mut self.plan),
-            Operator::Closed(crate::plan_closed::ClosedOperator::Filter { predicate, .. }) => {
+            Operator::Closed(C::Filter { predicate, .. }) => {
                 crate::disclosure::fold_closed(predicate, &mut self.plan);
             }
             _ => (),
@@ -164,11 +165,24 @@ impl Builder {
             return Err(Error::Capacity("plan structure".into()));
         }
         let id = self.plan.nodes.len() as NodeId;
+        // Keep the public bounds established for singleton merges through
+        // their predicate columns and filters. UNION preserves duplicates,
+        // so both input buckets contribute to its maximum cardinality.
+        let ceiling = self.plan.capacity.rows_per_table;
+        let rows = |input: NodeId| self.plan.nodes[input as usize].output.capacity;
+        let capacity = match &operator {
+            Operator::Filter(input, _)
+            | Operator::Closed(C::Compute { input, .. } | C::Filter { input, .. }) => rows(*input),
+            Operator::Closed(C::Union { left, right }) => {
+                crate::capacity::row_bucket((rows(*left) + rows(*right)).min(ceiling))?
+            }
+            _ => ceiling,
+        };
         self.plan.nodes.push(Node {
             operator,
             output: Schema {
                 variables,
-                capacity: self.plan.capacity.rows_per_table,
+                capacity,
                 order: CanonicalOrder::TermEncoding,
             },
         });

@@ -316,7 +316,16 @@ pub fn checked_profiled_literal<let L:u32,let D:u32,let G:u32>(cell:TermCell,raw
                 }
             }
             if (profile & READ_DATE)!=0 {if cell.dt==DT_DATE {checked=table_cell(crate::term::check_literal_key_for(opened,DT_DATE).cell());}}
-            if (profile & READ_DATETIME)!=0 {if cell.dt==DT_DATETIME {checked=table_cell(crate::term::check_literal_key_for(opened,DT_DATETIME).cell());}}
+            if (profile & READ_DATETIME) != 0 {
+                if cell.dt == DT_DATETIME {
+                    checked = table_cell(crate::term::check_literal_key_for(opened, DT_DATETIME).cell());
+                }
+                // Stamps have no compact comparison key. Bind the lexical
+                // opening to the row before the temporal comparison uses it.
+                if cell.dt == crate::suite_constants::DT_DATETIMESTAMP {
+                    checked = table_cell(opened.cell());
+                }
+            }
             if (profile & READ_BOOLEAN)!=0 {if cell.dt==DT_BOOLEAN {checked=table_cell(crate::term::check_literal_key_for(opened,DT_BOOLEAN).cell());}}
         }
     }

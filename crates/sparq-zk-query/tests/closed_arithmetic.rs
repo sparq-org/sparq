@@ -240,6 +240,61 @@ fn arithmetic_in_captured_and_merged_rows_uses_typed_operands() {
 }
 
 #[test]
+fn functions_in_exists_arithmetic_read_the_outer_row() {
+    for (exists, condition) in [
+        ("EXISTS", "ABS(?x) + 1 > 3"),
+        ("NOT EXISTS", "ABS(?x) + 1 > 3"),
+        ("NOT EXISTS", "ROUND(?x) + 0 > 1"),
+        ("NOT EXISTS", "?o != ?x && ABS(?x) + 1 > 3"),
+    ] {
+        let query = format!(
+            "SELECT ?s WHERE {{ ?s <urn:p> ?x FILTER {exists} {{
+                ?s <urn:q> ?o FILTER({condition}) }} }}"
+        );
+        for value in ["8", "-4", "1", "bad"] {
+            let rdf = format!(
+                r#"<urn:a> <urn:p> "{value}"^^<http://www.w3.org/2001/XMLSchema#integer> .
+                   <urn:a> <urn:q> <urn:b> ."#
+            );
+            checked_trace(&query, &rdf);
+        }
+    }
+}
+
+#[test]
+fn different_scales_compare_exactly_when_mantissa_alignment_overflows() {
+    let data = r#"<urn:a> <urn:p> "17014118346046923173168730371588410572.7"^^<http://www.w3.org/2001/XMLSchema#decimal> ."#;
+    let n = "(17014118346046923173168730371588410573 + 0)";
+    for test in [
+        format!("?x < {n}"),
+        format!("{n} > ?x"),
+        format!("?x = {n}"),
+        format!("?x IN ({n})"),
+        format!("{n} IN (?x)"),
+    ] {
+        let query = format!("SELECT ({test} AS ?hit) WHERE {{ ?s <urn:p> ?x }}");
+        checked_trace(&query, data);
+    }
+}
+
+#[test]
+fn optional_filter_uses_the_public_left_cardinality_before_unrolling() {
+    let bounds = Bounds {
+        rows_per_table: 64,
+        ..B
+    };
+    for query in [
+        "SELECT ?x ?y { VALUES ?x { 1 2 } OPTIONAL { VALUES ?y { 3 } FILTER(?x < ?y) } }",
+        "SELECT ?x ?y { VALUES ?x { 1 1 3 UNDEF } OPTIONAL { VALUES ?y { 2 2 } FILTER(?x < ?y) } }",
+    ] {
+        let plan = lower(query, bounds).unwrap();
+        let trace = evaluate(&plan, &[], &FixtureEncoder).unwrap();
+        fixtures::assert_engine(query, "", &trace.result);
+        generate_operator_fixture(&plan).unwrap();
+    }
+}
+
+#[test]
 fn public_decimal_totals_keep_the_arithmetic_result_spelling() {
     for (expr, source) in [("?x * ?x", "0.0000000001"), ("FLOOR(?x)", "2.5")] {
         let query = format!("SELECT (SUM({expr}) AS ?s) {{ VALUES ?x {{ {source} }} }}");

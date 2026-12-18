@@ -487,6 +487,10 @@ fn expression_family(fixture: &Value) -> Option<&'static str> {
             name if name.starts_with("signed-search-") => "private_search",
             name if name.starts_with("signed-beyond-") => "private_beyond",
             name if name.starts_with("signed-order-") => "private_order",
+            name if name.starts_with("signed-outer-") => "private_outer",
+            name if name.starts_with("signed-limits-") => "private_limits",
+            name if name.starts_with("signed-stamp-") => "private_stamp",
+            name if name.starts_with("signed-optional-") => "private_optional",
             "signed-lexical" => "private_text",
             "signed-chain" | "signed-iri" | "signed-relative" => "private_iri",
             "signed-date" | "signed-date-cast" => "private_calendar",
@@ -826,6 +830,46 @@ fn expression_corpus_private_order() {
         return;
     };
     execute_expression_family("private_order");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_outer() {
+    let Some(gate) = support::gate("expression_corpus_private_outer", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_outer");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_limits() {
+    let Some(gate) = support::gate("expression_corpus_private_limits", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_limits");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_stamp() {
+    let Some(gate) = support::gate("expression_corpus_private_stamp", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_stamp");
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn expression_corpus_private_optional() {
+    let Some(gate) = support::gate("expression_corpus_private_optional", &["nargo", "bb"]) else {
+        return;
+    };
+    execute_expression_family("private_optional");
     support::complete(gate);
 }
 

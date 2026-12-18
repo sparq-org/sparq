@@ -103,7 +103,16 @@ pub(crate) fn amount<'a>(e: &Expr, lookup: &impl Fn(&Slot) -> Operand<'a>) -> Op
 fn compare(op: Compare, a: Operand<'_>, b: Operand<'_>) -> Option<bool> {
     // An exact literal can be valid beyond the numeric tower. A computed
     // integer or decimal still has an exact spelling to compare against it.
-    if a.beyond.is_some() || b.beyond.is_some() {
+    let exact = a
+        .number
+        .and_then(Num::to_dec)
+        .zip(b.number.and_then(Num::to_dec));
+    if let Some(order) = exact.and_then(|(x, y)| x.cmp(y)) {
+        return Some(relation(op, order));
+    }
+    // Scale alignment can overflow even though both promoted numbers
+    // are exact. Their decimal spellings still determine a strict order.
+    if exact.is_some() || a.beyond.is_some() || b.beyond.is_some() {
         let lexical = |value: Operand<'_>| match value.beyond {
             Some(text) => Some(text.to_owned()),
             None => value

@@ -195,11 +195,11 @@ pub fn calculate(x: Amount, y: Amount, operation: u8) -> Amount {
 }
 
 pub fn compare(x: Amount, y: Amount, op: u8) -> (crate::expr_core::Lane<bool>, bool) {
-    let (result, overflow) = fixed::compare(x.number, y.number, op);
+    let (result, _) = fixed::compare(x.number, y.number, op);
     if (op == crate::expr_compare::EQ) & ((x.identity & y.valid) | (x.valid & y.identity)) {
         crate::expr_core::truth(false, false)
     } else if !x.valid | !y.valid { crate::expr_core::truth(false, true) }
-    else if x.exact & y.exact & !overflow { crate::expr_core::truth(result, false) }
+    else if x.exact & y.exact { crate::expr_core::truth(result, false) }
     else {
         let (a, b) = promote_pair(x, y);
         // The SPARQL operators return false for every unordered

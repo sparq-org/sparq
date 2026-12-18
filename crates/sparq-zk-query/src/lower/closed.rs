@@ -277,10 +277,18 @@ impl Builder {
                 return Err(Error::Unsupported("EXISTS in a value expression".into()))
             }
             _ if super::closed_arith::has_arithmetic(e) => {
-                // A remaining arithmetic value is not a captured comparison.
-                // Its missing outer variables must never be folded as UNDEF.
-                if context.is_some() && super::scalar::computed(e) {
-                    return Err(Error::Unsupported(format!("arithmetic expression {e}")));
+                // The public fallback only knows local columns. A read of
+                // the outer row anywhere in a remaining tree is not UNDEF.
+                if let Some(outer) = context {
+                    let mut reads = Vec::new();
+                    expression_variables(e, &mut reads);
+                    if self
+                        .schema(outer)
+                        .iter()
+                        .any(|&v| reads.contains(&self.plan.variable_names[v as usize]))
+                    {
+                        return Err(Error::Unsupported(format!("arithmetic expression {e}")));
+                    }
                 }
                 self.arithmetic_predicate(e, input)?
             }
@@ -385,9 +393,9 @@ impl Builder {
             Operator::Values(rows) if rows.len() <= 1 => 1,
             _ => self.plan.capacity.rows_per_table,
         };
-        // Scoped EXISTS needs a capture for each candidate merge. When
-        // the full square cannot fit, unroll only the public VALUES buckets.
-        let compact = graph.is_some() && (slots as usize).pow(2) >= super::MAX_NODES;
+        // Each candidate merge can need its own capture, in either graph.
+        // Size the left table before unrolling when a full square cannot fit.
+        let compact = (slots as usize).pow(2) >= super::MAX_NODES;
         if compact {
             slots = self.bound_public_rows(left)?;
         }

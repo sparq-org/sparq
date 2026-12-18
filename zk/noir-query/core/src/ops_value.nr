@@ -154,8 +154,9 @@ pub(crate) fn compare_parameter<let L: u32, let D: u32, let G: u32>(
             (parts.millis == ms) & !tail, parts.millis < ms,
             parts.zoned != (parameter.key_class == 3), 50400, op,
         );
+        let stamp = cell.dt == crate::suite_constants::DT_DATETIMESTAMP;
         let valid = if date { (cell.dt == DT_DATE) & (parameter.key_class == 8) }
-            else { (cell.dt == DT_DATETIME)
+            else { ((cell.dt == DT_DATETIME) | (stamp & parts.zoned))
                 & ((parameter.key_class == 3) | (parameter.key_class == 4)) };
         (value, ambiguous | !fits | !valid | (parts.class == 0))
     } else { truth(false, true) }
@@ -192,4 +193,10 @@ fn ordered_parameters_retain_digits_beyond_the_comparison_key() {
     target.key_class = parts.class;
     target.key = parts.key;
     assert(crate::expr_core::filter_accept(compare_parameter(cell, earlier, target, 3, gt)));
+    cell.dt = crate::suite_constants::DT_DATETIMESTAMP;
+    cell.key_class = 0;
+    assert(crate::expr_core::filter_accept(compare_parameter(cell, earlier, target, 3, gt)));
+    earlier.lexical_len = 24;
+    earlier.lexical[24] = 0;
+    assert(compare_parameter(cell, earlier, target, 3, gt).1);
 }

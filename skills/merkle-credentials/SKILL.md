@@ -154,6 +154,12 @@ RDF term identity is key-independent: use `TermCell::identity()` in Noir and
 parameters and released terms use identity; blank nodes also compare credential
 scope. `enc` stays for commitments; value consumers keep full key checks.
 
+In Noir, `suite_constants::DT_DATETIMESTAMP` identifies an
+`xsd:dateTimeStamp` literal. Its Poseidon2 cell has no compact order key.
+For ordering against an `xsd:dateTime` parameter, the query circuit checks
+the lexical opening against the row and requires a timezone on the stamp.
+Keep the opening even when the cell matches a public parameter.
+
 ## Noir constructors and openings
 
 Import `sparq_noir_query_core` from `zk/noir-query/core`. Its `term::open_term`

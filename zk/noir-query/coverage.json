@@ -194,7 +194,9 @@
         "expr-calendar",
         "expr-signed-date",
         "expr-signed-scalars-seconds",
-        "expr-signed-compare-range"
+        "expr-signed-compare-range",
+        "expr-signed-stamp-ordering",
+        "expr-signed-stamp-reverse"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -316,7 +318,16 @@
         "expr-signed-order-pair",
         "expr-signed-order-bound",
         "expr-signed-order-columns",
-        "expr-signed-order-shared"
+        "expr-signed-order-shared",
+        "expr-signed-outer-abs",
+        "expr-signed-outer-not-abs",
+        "expr-signed-outer-not-round",
+        "expr-signed-outer-not-conjunction",
+        "expr-signed-limits-alignment",
+        "expr-signed-limits-noncompact",
+        "expr-signed-stamp-ordering",
+        "expr-signed-stamp-reverse",
+        "expr-signed-optional-bucket"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -505,7 +516,13 @@
         "expr-signed-beyond-order",
         "expr-signed-beyond-member",
         "expr-signed-beyond-mixed",
-        "expr-signed-beyond-literal"
+        "expr-signed-beyond-literal",
+        "expr-signed-outer-abs",
+        "expr-signed-outer-not-abs",
+        "expr-signed-outer-not-round",
+        "expr-signed-outer-not-conjunction",
+        "expr-signed-limits-alignment",
+        "expr-signed-limits-noncompact"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -715,7 +732,8 @@
         "expr-signed-compare-case",
         "expr-signed-widths-replace",
         "expr-signed-search-end",
-        "expr-signed-search-line"
+        "expr-signed-search-line",
+        "expr-signed-limits-dimension"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -907,7 +925,8 @@
         "expr-test-filter",
         "expr-identity",
         "expr-branch",
-        "expr-signed-branch"
+        "expr-signed-branch",
+        "expr-signed-optional-bucket"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1339,7 +1358,10 @@
         "expr-signed-round",
         "expr-signed-scalars-float",
         "expr-signed-truth-abs",
-        "expr-signed-truth-filter-abs"
+        "expr-signed-truth-filter-abs",
+        "expr-signed-outer-abs",
+        "expr-signed-outer-not-abs",
+        "expr-signed-outer-not-conjunction"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1350,7 +1372,8 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "expr-rounding",
-        "expr-signed-round"
+        "expr-signed-round",
+        "expr-signed-outer-not-round"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -3084,6 +3107,46 @@
     },
     {
       "id": "expr-signed-order-shared",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-outer-abs",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-outer-not-abs",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-outer-not-round",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-outer-not-conjunction",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-limits-alignment",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-limits-noncompact",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-limits-dimension",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-stamp-ordering",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-stamp-reverse",
+      "status": "passing"
+    },
+    {
+      "id": "expr-signed-optional-bucket",
       "status": "passing"
     }
   ],

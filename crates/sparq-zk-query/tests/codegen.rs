@@ -446,6 +446,13 @@ fn equal_plan_hashes_generate_identical_programs() {
         .iter()
         .map(|c| c["query"].as_str().unwrap().to_owned())
         .collect();
+    // A VALUES term can enlarge the private read used by ordering.
+    for n in [1, 66] {
+        queries.push(format!(
+            r#"ASK {{ VALUES ?x {{ "{}" }} FILTER(?x < "z") }}"#,
+            "a".repeat(n)
+        ));
+    }
     // One shape with a constant of every class, plus same-class variants.
     for (constant, _) in CONSTANTS {
         queries.push(compared(constant));

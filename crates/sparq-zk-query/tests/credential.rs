@@ -272,6 +272,57 @@ fn suite_signature_opening_and_named_admission_guards_are_observable() {
 }
 
 #[test]
+fn noncompact_ordering_requires_the_vocabulary_for_bound_cells() {
+    let rdf =
+        r#"<urn:s> <urn:p> "0.0000000000000000001"^^<http://www.w3.org/2001/XMLSchema#decimal> ."#;
+    let query = "ASK { ?s <urn:p> ?x FILTER(?x > 0) }";
+    let plan = lower(query, B).unwrap();
+    let cells = [authenticated::sign(rdf, 0).cells(0).unwrap()];
+    assert_eq!(
+        evaluate(&plan, &cells, &SuiteEncoder).unwrap_err(),
+        Error::Invalid("missing RDF vocabulary".into())
+    );
+    let trace = sparq_zk_query::interp::evaluate_with_vocabulary(
+        &plan,
+        &cells,
+        &SuiteEncoder,
+        fixture_support::dataset(rdf).1,
+    )
+    .unwrap();
+    assert_eq!(trace.result, ResultValue::Ask(true));
+    fixture_support::assert_engine(query, rdf, &trace.result);
+}
+
+#[test]
+fn date_time_stamp_compares_with_date_time_using_the_signed_lexical() {
+    use sparq_zk_query::capacity::OpeningProfile;
+    let query = r#"ASK { ?s <urn:p> ?x FILTER(?x < "2025-01-01T00:00:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTime>) }"#;
+    let plan = lower(query, B)
+        .unwrap()
+        .with_opening_profile(OpeningProfile::Wide);
+    for date in [
+        "2024-01-01T00:00:00Z",
+        "2025-01-01T05:45:00.001+05:45",
+        "2024-01-01T00:00:00",
+        "invalid",
+    ] {
+        let rdf = format!(
+            r#"<urn:s> <urn:p> "{date}"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp> ."#
+        );
+        let trace = sparq_zk_query::interp::evaluate_with_vocabulary(
+            &plan,
+            &[authenticated::sign(&rdf, 0)
+                .cells_with_profile(0, OpeningProfile::Wide)
+                .unwrap()],
+            &SuiteEncoder,
+            fixture_support::dataset(&rdf).1,
+        )
+        .unwrap();
+        fixture_support::assert_engine(query, &rdf, &trace.result);
+    }
+}
+
+#[test]
 fn per_credential_limits_are_checked_before_the_result_and_bind_the_statement() {
     let bounds = Bounds {
         credentials: 4,

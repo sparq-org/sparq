@@ -451,7 +451,9 @@ fn opened_rows<
                 } else if (step.op == 2) | (step.op == 6) {
                     let (family, column, reverse) = reads[s];
                     let cell = if reverse { b.term } else { a.term };
-                    if (family != 0) & (cell.key_class == 0x7f) & !crate::ops_key_number::nan(cell) {
+                    let stamp = (family == 4) & (cell.dt == crate::suite_constants::DT_DATETIMESTAMP);
+                    let unavailable = (cell.key_class == 0x7f) & !crate::ops_key_number::nan(cell);
+                    if (family != 0) & (unavailable | stamp) {
                         let parameter = if reverse { a.term } else { b.term };
                         let op = if !reverse | (step.comparison == 0) { step.comparison }
                             else if step.comparison <= 2 { step.comparison + 2 }

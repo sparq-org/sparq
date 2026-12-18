@@ -71,6 +71,9 @@ pub(crate) fn pin_dimensions(plan: &mut Plan) {
             }
         }
     }
+    // Only the extended encoding commits the terms that size a read.
+    // A plain VALUES/FILTER plan can require one without a scalar call.
+    plan.scalar_program |= !plan.folded_terms.is_empty();
 }
 
 // A public ceiling on any one computed lexical, datatype or language.
@@ -375,14 +378,28 @@ impl Terms {
         self.source.get(&c.enc).or_else(|| self.derived.get(&c.enc))
     }
 
+    fn source(&self, c: Cell) -> crate::numeric::Source<'_> {
+        crate::numeric::Source {
+            term: self.get(c),
+            blank: (c.kind == 2).then_some(c),
+        }
+    }
+
+    pub(crate) fn required_source(&self, c: Cell) -> Result<crate::numeric::Source<'_>, Error> {
+        let source = self.source(c);
+        if c.bound && source.blank.is_none() && source.term.is_none() {
+            return Err(Error::Invalid("missing RDF vocabulary".into()));
+        }
+        Ok(source)
+    }
+
     pub(crate) fn computed(&self) -> impl Iterator<Item = &Term> {
         self.derived.values()
     }
 
     fn recover(&mut self, cell: Cell) -> Result<(), Error> {
-        if cell.bound && cell.kind != 2 && self.get(cell).is_none() {
-            let term = crate::witness_closed::computed(cell)
-                .map_err(|_| Error::Invalid("missing RDF vocabulary".into()))?;
+        if let Err(missing) = self.required_source(cell) {
+            let term = crate::witness_closed::computed(cell).map_err(|_| missing)?;
             self.derived.insert(cell.enc, term);
         }
         Ok(())
@@ -412,13 +429,7 @@ impl Terms {
             let value = crate::numeric::predicate(&extra[0], &|slot| {
                 use crate::numeric::Source;
                 match slot {
-                    Slot::Variable(v) => {
-                        let c = column(*v);
-                        Source {
-                            term: self.get(c),
-                            blank: (c.kind == 2).then_some(c),
-                        }
-                    }
+                    Slot::Variable(v) => self.source(column(*v)),
                     Slot::Parameter(p) => match &plan.parameters[*p as usize] {
                         Parameter::Term(term) => Source {
                             term: Some(term),

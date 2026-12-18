@@ -118,14 +118,45 @@ fn align(x: Value, y: Value) -> (u32, u128, u128, bool, bool) {
     (scale, a, b, bad_a, bad_b)
 }
 
-// Dec::cmp promotes only when signed alignment overflows.
+// Report signed alignment failure for the checked arithmetic fast path.
+// The promoted operands can still be exact. Only one magnitude can be
+// scaled up, so any nonzero product beyond u128 strictly exceeds the
+// other (signed, unscaled) magnitude. Zero stays zero at every scale.
 pub(crate) fn compare(x: Value, y: Value, op: u8) -> (bool, bool) {
     let (_, a, b, bad_a, bad_b) = align(x, y);
     let overflow = bad_a | bad_b | (a > limit(false, x.negative)) | (b > limit(false, y.negative));
+    let a = if bad_a & (x.magnitude != 0) { MAX } else { a };
+    let b = if bad_b & (y.magnitude != 0) { MAX } else { b };
     let eq = (a == b) & (x.negative == y.negative);
     let lt = if x.negative != y.negative { x.negative }
         else if x.negative { a > b } else { a < b };
     (crate::expr_compare::relation(eq, lt, !eq & !lt, op), overflow)
+}
+
+#[test]
+fn ordered_decimal_alignment_keeps_exact_digits() {
+    let mut a = zero();
+    a.magnitude = limit(false, false);
+    a.scale = 1;
+    let mut b = zero();
+    b.magnitude = a.magnitude / 10 + 1;
+    let (less, overflow) = compare(a, b, crate::expr_compare::LT);
+    assert(less & overflow);
+    assert(!compare(a, b, crate::expr_compare::EQ).0);
+    b.magnitude = a.magnitude;
+    assert(compare(b, a, crate::expr_compare::GT).0);
+    assert(compare(a, b, crate::expr_compare::LT).0);
+    a.negative = true;
+    b.negative = true;
+    assert(compare(b, a, crate::expr_compare::LT).0);
+    a.scale = 39;
+    assert(compare(b, a, crate::expr_compare::LT).0);
+    assert(compare(a, b, crate::expr_compare::GT).0);
+    assert(compare(a, zero(), crate::expr_compare::LT).0);
+    a.negative = false;
+    a.magnitude = 0;
+    assert(compare(zero(), a, crate::expr_compare::EQ).0);
+    assert(compare(a, zero(), crate::expr_compare::EQ).0);
 }
 
 fn sum(x: Value, y: Value, subtract: bool) -> (Value, bool) {

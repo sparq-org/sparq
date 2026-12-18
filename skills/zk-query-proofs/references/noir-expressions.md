@@ -84,7 +84,9 @@ on both sides. If either side uses division, floating point or a value
 outside that representation, it compares the promoted values. `IN`
 compares promoted values directly. At the largest signed 64-bit integer
 `?x`, this makes `?x + 1 = ?x + 2` false and `(?x + 1) IN (?x + 2)` true.
-Both results also apply to private inputs.
+Both results also apply to private inputs. When both promoted values
+remain exact, comparing them preserves their order even if aligning
+their decimal scales would overflow a signed mantissa.
 
 Ordinary numeric comparisons use the fixed comparison key and the
 request's full object width for scalar reads. `credential::SCALAR_CAPACITY`
@@ -94,7 +96,9 @@ outside the arithmetic tower.
 The circuit reads all bytes of the input, including computed terms.
 Exact numerics stay comparable outside the arithmetic accumulator range.
 A correlated arithmetic filter reads the captured binding at the same
-width as its producer. For a comparison between a decimal and a
+width as its producer. In `FILTER EXISTS` and `FILTER NOT EXISTS`,
+expressions such as `ABS(?x) + 1 > 3` can read the outer `?x`.
+For a comparison between a decimal and a
 floating-point key, the circuit checks the decimal against the rounding
 interval of the selected IEEE width. Decimal casts accept XML whitespace.
 A nonbreaking space is outside that lexical space.
@@ -109,6 +113,10 @@ value. Computed strings compare on the complete lexical bytes, with
 matching language tags required for ordering. If just one dateTime has
 a timezone, a gap of at most 14 hours gives an indeterminate comparison.
 A larger gap gives the UTC order, including the fractional seconds.
+Use the Wide opening profile for an `xsd:dateTimeStamp`. Its timezone
+is required when comparing its instant with an `xsd:dateTime`.
+When a public `VALUES` term widens a lexical read, the planner binds the
+term in the version 15 encoding, including for a plain ordering filter.
 
 ## Aggregates
 

@@ -31,6 +31,10 @@ live tests/coverage.rs::expression_corpus_private_correlated
 live tests/coverage.rs::expression_corpus_private_search
 live tests/coverage.rs::expression_corpus_private_beyond
 live tests/coverage.rs::expression_corpus_private_order
+live tests/coverage.rs::expression_corpus_private_outer
+live tests/coverage.rs::expression_corpus_private_limits
+live tests/coverage.rs::expression_corpus_private_stamp
+live tests/coverage.rs::expression_corpus_private_optional
 live tests/coverage.rs::expression_corpus_private_math
 live tests/coverage.rs::expression_corpus_private_numeric
 live tests/coverage.rs::expression_corpus_private_casts

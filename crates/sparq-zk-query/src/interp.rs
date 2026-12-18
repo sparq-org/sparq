@@ -191,6 +191,9 @@ impl Dataset {
     }
 }
 
+/// Evaluate cells without a private RDF dictionary. A bound operand
+/// requiring lexical bytes returns a missing RDF vocabulary error.
+/// Use [`evaluate_with_vocabulary`] to supply those preimages.
 pub fn evaluate(
     plan: &Plan,
     credentials: &[CredentialCells],
@@ -611,6 +614,7 @@ fn xsd_datatype(name: &str) -> Word {
     datatype_id(format!("http://www.w3.org/2001/XMLSchema#{name}").as_bytes())
 }
 pub(crate) static DECIMAL_DATATYPE: LazyLock<Word> = LazyLock::new(|| xsd_datatype("decimal"));
+pub(crate) static STAMP_DATATYPE: LazyLock<Word> = LazyLock::new(|| xsd_datatype("dateTimeStamp"));
 pub(crate) static INTEGER_DATATYPES: LazyLock<[Word; 13]> = LazyLock::new(|| {
     [
         "integer",
@@ -815,13 +819,18 @@ fn eval_opened<const RELEASED: bool>(
         Expr::Compare(op, a, b) => {
             let pair = (operand(a)?, operand(b)?);
             if let (Some(terms), Value::Term(x), Value::Term(y)) = (terms, pair.0, pair.1) {
-                if *op != Compare::Equal && [x, y].iter().any(|c| c.key_class == 0x7f && !c.ieee())
+                if *op != Compare::Equal
+                    && x.bound
+                    && y.bound
+                    && [x, y]
+                        .iter()
+                        .any(|c| (c.key_class == 0x7f && !c.ieee()) || c.dt == *STAMP_DATATYPE)
                 {
-                    let source = |cell: Cell| crate::numeric::Source {
-                        term: terms.get(cell),
-                        blank: (cell.kind == 2).then_some(cell),
-                    };
-                    let result = crate::numeric::direct(*op, source(x), source(y));
+                    let result = crate::numeric::direct(
+                        *op,
+                        terms.required_source(x)?,
+                        terms.required_source(y)?,
+                    );
                     return Ok(Value::Boolean(result.unwrap_or(false), result.is_none()));
                 }
             }

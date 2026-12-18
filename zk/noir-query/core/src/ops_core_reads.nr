@@ -46,7 +46,8 @@ fn check_profiled_mode<let R:u32,let V:u32,let K:u32,let L:u32,let P:u32,let IDE
             for p in 0..P {public=public | equal_cell(cell,parameters[p]);}
             // Matching a parameter with an unavailable key does not
             // supply the digits needed for its ordering comparisons.
-            public = public & (cell.key_class != 0x7f);
+            public = public & (cell.key_class != 0x7f)
+                & (cell.dt != crate::suite_constants::DT_DATETIMESTAMP);
             let identity_only=(IDENTITY_STRINGS==1) & (cell.dt==crate::suite_constants::DT_STRING);
             if (r<input.len) & cell.bound & (cell.kind==3) & !public & !identity_only {
                 let keys = profiles[k] & crate::ops_core_suite::READ_ALL;
@@ -84,7 +85,7 @@ pub(crate) fn integer(value:u8) -> BoundedTermOpening<65,41,1> {
     let bytes=key.to_be_bytes::<32>();for i in 0..31 {raw.key[i]=bytes[i+1];}
     raw
 }
-fn cell(raw:BoundedTermOpening<65,41,1>) -> crate::table::TermCell {
+fn cell<let L: u32, let D: u32, let G: u32>(raw: BoundedTermOpening<L, D, G>) -> crate::table::TermCell {
     let opened=crate::suite_entry::open_bounded_cell(raw,0);
     crate::table::TermCell {bound:opened.bound(),kind:opened.kind(),enc:opened.identity(),
         key_class:opened.key_class(),key:opened.key(),dt:opened.datatype(),lang:opened.language(),scope:opened.credential()}
@@ -147,7 +148,8 @@ fn reads_have_canonical_inactive_padding() {
     let mut table=input();table.len=1;table.rows[1]=[crate::table::unbound()];
     check(table,[[integer(1)],[integer(2)]],[0]);
 }
-#[test(should_fail_with="read scalar backing padding")]
+// check_bytes constrains the sum of unused chunks to zero bits.
+#[test(should_fail_with="call to assert_max_bit_size")]
 fn reads_have_canonical_scalar_backing() {
     let mut raw=integer(1);raw.lexical[64]=1;
     check(input(),[[raw],[integer(2)]],[0]);
@@ -382,3 +384,23 @@ fn profiled_reads_recompute_promoted_ieee_keys() { read_double(false); }
 
 #[test(should_fail_with="key disagrees with lexical form")]
 fn profiled_reads_reject_ieee_key_with_a_different_spelling() { read_double(true); }
+
+fn read_stamp(forge: bool) {
+    let mut raw: BoundedTermOpening<20, 46, 1> = BoundedTermOpening {
+        bound: true, kind: 3, lexical: "2024-01-01T00:00:00Z".as_bytes(), lexical_len: 20,
+        datatype: "http://www.w3.org/2001/XMLSchema#dateTimeStamp".as_bytes(), datatype_len: 46,
+        language: [0], language_len: 0, key: [0; 31],
+    };
+    let original = cell(raw);
+    assert(original.dt == crate::suite_constants::DT_DATETIMESTAMP);
+    if forge { raw.lexical[3] = 54; }
+    // Even equality to a public term gives no comparison key for a stamp.
+    check_profiled(Table { rows: [[original]], len: 1 }, [[raw]], [0],
+        [crate::ops_core_suite::READ_DATETIME], [original]);
+}
+
+#[test]
+fn stamp_read_opens_a_parameter_match() { read_stamp(false); }
+
+#[test(should_fail_with="read opening differs from input cell")]
+fn stamp_read_rejects_a_substituted_year() { read_stamp(true); }
