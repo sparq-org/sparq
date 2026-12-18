@@ -1410,7 +1410,8 @@ fn large_witness_sets_share_the_cover_budget() {
         assert!(search.smaller_cover(&req, &plan, &cover, &expected, holder, &mut remaining,));
         let sample = search.best.unwrap();
         assert_eq!(remaining, 0);
-        assert_eq!(sample.ties, MAX_SELECTIONS as u64);
+        // Both covers represent every combination, independent of quota.
+        assert_eq!(sample.ties, 2 * 128);
         assert_eq!(sample.view.len(), 1);
         issuers.insert(sample.view[0].issuer);
         if issuers.len() == 2 {
@@ -1473,13 +1474,15 @@ fn tied_witnesses_can_vary_every_key_after_the_budget_is_spent() {
     let pred = Variable::new("p").unwrap();
     for mask in 0..512usize {
         let mut bits = mask;
-        let (rows, all) = choices.draw(&plan, |n| {
-            assert_eq!(n, 2);
-            let next = bits & 1;
-            bits >>= 1;
-            next
-        });
-        assert!(all);
+        let (rows, all) = choices
+            .draw(&plan, 0, |n| {
+                assert_eq!(n, 2);
+                let next = bits & 1;
+                bits >>= 1;
+                next
+            })
+            .unwrap();
+        assert_eq!(all, 512);
         assert_eq!(plan.answer(&rows, None, 9).unwrap(), expected);
         assert!(selections.insert(rows.iter().map(|r| r[&pred].clone()).collect::<Vec<_>>()));
     }
@@ -1768,11 +1771,13 @@ fn hidden_term_width_and_repeated_patterns_do_not_break_ties() {
         let choices = plan.witnesses(plan.wallet_rows(facts, Selection::Strict).unwrap());
         assert_eq!(choices.count, 1);
         for i in [0, 1] {
-            let (selected, all) = choices.draw(&plan, |n| {
-                assert_eq!(n, 2);
-                i
-            });
-            assert!(all);
+            let (selected, all) = choices
+                .draw(&plan, 0, |n| {
+                    assert_eq!(n, 2);
+                    i
+                })
+                .unwrap();
+            assert_eq!(all, 2);
             assert_eq!(selected, [choices.groups[0][i].clone()]);
         }
     }
@@ -1803,13 +1808,15 @@ fn repeated_union_positions_stay_reachable_across_the_retry_boundary() {
         let mut seen = HashSet::new();
         assert_eq!(choices.selections().count(), 1 << n);
         for mut bits in 0..(1 << n) {
-            let (rows, all) = choices.draw(&plan, |k| {
-                assert_eq!(k, 2);
-                let next = bits & 1;
-                bits >>= 1;
-                next
-            });
-            assert!(all);
+            let (rows, all) = choices
+                .draw(&plan, 0, |k| {
+                    assert_eq!(k, 2);
+                    let next = bits & 1;
+                    bits >>= 1;
+                    next
+                })
+                .unwrap();
+            assert_eq!(all, 1 << n);
             assert_eq!(plan.answer(&rows, None, n).unwrap(), expected);
             assert!(seen.insert(rows.iter().map(|r| r.contains_key(&x)).collect::<Vec<_>>()));
         }
@@ -1898,4 +1905,287 @@ fn strict_retry_matches_repeated_terms_in_each_triple_position() {
     assert!(!plan.may_use(&fact));
     fact[2] = fact[1].clone();
     assert!(plan.may_use(&fact));
+}
+
+#[test]
+fn shared_range_prices_require_the_same_term_variable_scope_and_distinct_keys() {
+    let fact = |s: &str, p: &str, n: i64| {
+        [
+            iri_term(s),
+            iri_term(p),
+            Term::Literal(oxrdf::Literal::from(n)),
+        ]
+    };
+    let first = "urn:a";
+    let second = "urn:b";
+    let other = "urn:longer";
+    let prefix = "urn:prefix";
+    let plan = Plan::parse(
+        "SELECT DISTINCT ?s {
+        { ?s <urn:a> ?n FILTER (?n >= 1 && ?n <= 7) }
+        UNION { ?s <urn:longer> ?n FILTER (?n >= 1 && ?n <= 7) }
+    }",
+        false,
+    )
+    .unwrap();
+    let choices = |n, repeated_last| {
+        let mut rows = plan
+            .wallet_rows(
+                vec![
+                    fact(prefix, first, 4),
+                    fact(first, first, 1),
+                    fact(first, other, 2),
+                    fact(second, first, 2),
+                    fact(second, other, n),
+                ],
+                Selection::Strict,
+            )
+            .unwrap();
+        // Within one DISTINCT key a repeated alternative cannot save bytes.
+        rows.extend(
+            rows.iter()
+                .filter(|r| r[&Variable::new("s").unwrap()] == iri_term(first))
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+        let subject = Variable::new("s").unwrap();
+        // Start with an unrelated key so the alternatives also exercise
+        // reuse counting after an earlier range has already been priced.
+        rows.sort_by_key(|r| {
+            (
+                r[&subject] != iri_term(prefix),
+                (r[&subject] == iri_term(first)) == repeated_last,
+            )
+        });
+        plan.witnesses(rows)
+    };
+    for repeated_last in [false, true] {
+        assert!(choices(3, repeated_last)
+            .marginal(&plan, Selection::Strict)
+            .is_none());
+        let candidates = choices(2, repeated_last);
+        let shared = candidates.marginal(&plan, Selection::Strict).unwrap();
+        // The short arm also contains 2, but uses a different FILTER.
+        assert_eq!(
+            plan.origins(&shared),
+            [
+                fact(prefix, first, 4),
+                fact(first, other, 2),
+                fact(second, other, 2)
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert_eq!(
+            plan.answer(&shared, None, 3).unwrap(),
+            plan.answer(&candidates.first(), None, 3).unwrap()
+        );
+    }
+
+    let plan = Plan::parse(
+        "SELECT DISTINCT ?s {
+        ?s <urn:a> ?x ; <urn:b> ?y FILTER (?x >= 1 && ?x <= 7 && ?y >= 1 && ?y <= 7)
+    }",
+        false,
+    )
+    .unwrap();
+    let rows = plan
+        .wallet_rows(
+            vec![
+                fact(first, first, 1),
+                fact(first, first, 2),
+                fact(first, second, 3),
+                fact(second, first, 4),
+                fact(second, second, 2),
+            ],
+            Selection::Strict,
+        )
+        .unwrap();
+    assert!(plan
+        .witnesses(rows)
+        .marginal(&plan, Selection::Strict)
+        .is_none());
+}
+
+fn cover_request(query: &str, keys: &[SecretKey]) -> QueryRequest {
+    QueryRequest {
+        profile: Profile::Matches,
+        query: query.into(),
+        domain: "urn:v".into(),
+        challenge: [42; 32],
+        trusted_issuers: keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| IssuerKey {
+                issuer: format!("urn:issuer:{i}"),
+                verification_method: format!("urn:issuer:{i}#key"),
+                key: key.public_key(),
+            })
+            .collect(),
+        max_result_size: 10,
+        max_presentation_bytes: 100_000,
+    }
+}
+
+fn cover_document(keys: &[SecretKey], i: usize, body: &str) -> Credential {
+    Profile::Matches.issue(&keys[i], &format!(
+        "<urn:r> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
+         <urn:r> <https://www.w3.org/2018/credentials#issuer> <urn:issuer:{i}> .\n{body}"
+    )).unwrap()
+}
+
+#[test]
+fn repeated_pairs_enter_the_draw_once_even_with_a_different_quota() {
+    let keys = [1, 2, 3].map(|i| SecretKey::from_bytes(&[i; 32]).unwrap());
+    let req = cover_request(
+        "SELECT DISTINCT ?s { ?s <urn:p> ?x . ?x <urn:q> ?y }",
+        &keys,
+    );
+    let plan = req.plan().unwrap();
+    let a = cover_document(&keys, 0, "<urn:s> <urn:p> <urn:x> .");
+    let b = cover_document(&keys, 1, "<urn:x> <urn:q> <urn:b> .");
+    let c = ["c1", "c2"].map(|s| cover_document(&keys, 2, &format!("<urn:x> <urn:q> <urn:{s}> .")));
+    let result = Answer::Select {
+        variables: vec!["s".into()],
+        rows: vec![vec![iri_term("urn:s")]],
+    };
+    let checks = std::cell::Cell::new(0);
+    let holder = Holder {
+        policy: Selection::Strict,
+        budget: &|answer| {
+            assert_eq!(answer, &result);
+            checks.set(checks.get() + 1);
+            usize::MAX
+        },
+    };
+    let mut seen = HashSet::new();
+    for _ in 0..48 {
+        let mut search = Search::default();
+        checks.set(0);
+        for (i, tail) in c.iter().enumerate() {
+            let mut budget = MAX_SELECTIONS - i * 16;
+            assert!(search.smaller_cover(
+                &req,
+                &plan,
+                &[&a, &b, tail],
+                &result,
+                holder,
+                &mut budget
+            ));
+        }
+        let candidate = search.best.unwrap();
+        // AB, AC1 and AC2 each have one witness. AB occurs in both
+        // choices, but has only one of the three tickets.
+        assert_eq!(checks.get(), 3);
+        assert_eq!(candidate.ties, 3);
+        assert_eq!(candidate.contributors.len(), 2);
+        let other = candidate
+            .contributors
+            .iter()
+            .find(|&&doc| !std::ptr::eq(doc, &a))
+            .unwrap();
+        if seen.insert(other.document_hash()) {
+            let p = candidate.finish(&req).unwrap();
+            assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+        }
+    }
+    assert_eq!(seen.len(), 3);
+    let wallet = [a, b, c[0].clone(), c[1].clone()];
+    checks.set(0);
+    let p = prove_with(&req, &wallet, holder).unwrap();
+    assert_eq!(checks.get(), 3);
+    assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+    assert_eq!(p.result, result);
+}
+
+#[test]
+fn cover_cache_retries_a_failed_prefix_only_with_more_room() {
+    let keys = [SecretKey::generate()];
+    let c = cover_document(&keys, 0, "<urn:s> <urn:p> <urn:v> .");
+    let mut search = Search::default();
+    let mut calls = 0;
+    for (answer, quota, expected) in [(1, 2, 1), (1, 1, 1), (1, 4, 2), (2, 1, 3)] {
+        let mut remaining = quota;
+        let outcome = search.check_cover(&[&c], [answer; 32], &mut remaining, |r| {
+            calls += 1;
+            *r = 0;
+            Err(Error::Capacity)
+        });
+        assert_eq!(outcome, Err(Error::Capacity));
+        assert_eq!(calls, expected);
+        assert_eq!(remaining, 0);
+    }
+}
+
+#[test]
+fn reduction_charges_one_retry_and_only_the_winning_view_starts_a_proof() {
+    let keys = [1, 2].map(|i| SecretKey::from_bytes(&[i; 32]).unwrap());
+    let mut req = cover_request("SELECT ?o { ?s <urn:p> ?o }", &keys);
+    let wallet = [
+        cover_document(
+            &keys,
+            0,
+            "<urn:a> <urn:p> <urn:m> .\n<urn:a> <urn:p> <urn:z> .",
+        ),
+        cover_document(&keys, 0, "<urn:b> <urn:p> <urn:z> ."),
+        cover_document(&keys, 1, "<urn:c> <urn:p> <urn:m> ."),
+    ];
+    let expected = prove(&req, &wallet[..1]).unwrap();
+    for cap in [expected.encode().unwrap().len(), 100_000] {
+        req.max_presentation_bytes = cap;
+        PROOF_STARTS.with(|n| n.set(0));
+        let p = prove(&req, &wallet).unwrap();
+        PROOF_STARTS.with(|n| assert_eq!(n.get(), 1));
+        assert_eq!(p.result, expected.result);
+        assert_eq!(verify(&req, &p), Ok(ResultKind::AuthenticatedMatches));
+    }
+    let plan = req.plan().unwrap();
+    let cover = [&wallet[0], &wallet[2]];
+    let rows = plan.wallet_rows(facts(&cover), Selection::Strict).unwrap();
+    let holder = Holder {
+        policy: Selection::Strict,
+        budget: &|_| usize::MAX,
+    };
+    for quota in [0, 1, MAX_SELECTIONS] {
+        let retry = Search::default().build(&req, &plan, &cover, rows.clone(), holder, quota);
+        assert_eq!(
+            retry,
+            if quota == 0 {
+                Err(Error::ResultNotProvable)
+            } else {
+                Ok(Some(quota - 1))
+            }
+        );
+    }
+}
+
+#[test]
+fn unvisited_tie_weights_exclude_the_prefix_exactly() {
+    let plan = Plan::parse("SELECT DISTINCT ?s { ?s ?p <urn:v> }", false).unwrap();
+    let mut data = Vec::new();
+    for i in 0..7 {
+        for p in ["urn:a", "urn:b"] {
+            data.push([
+                iri_term(&format!("urn:s{i}")),
+                iri_term(p),
+                iri_term("urn:v"),
+            ]);
+        }
+    }
+    let choices = plan.witnesses(plan.wallet_rows(data, Selection::Strict).unwrap());
+    let all: Vec<_> = choices.selections().collect();
+    for (index, expected) in all.iter().skip(65).enumerate() {
+        let (picked, weight) = choices
+            .draw(&plan, 65, |n| {
+                assert_eq!(n, 63);
+                index
+            })
+            .unwrap();
+        assert_eq!(weight, 63);
+        assert_eq!(picked, *expected);
+    }
+    assert!(choices.draw(&plan, 128, |_| panic!("exhausted")).is_none());
+    let (last, weight) = choices.draw(&plan, 32, |n| n - 1).unwrap();
+    assert_eq!(last, all[127]);
+    assert_eq!(weight, 96);
 }

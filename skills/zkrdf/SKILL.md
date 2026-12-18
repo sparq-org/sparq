@@ -110,20 +110,22 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   refuses excess choices up front. Each newer profile has two retry
   budgets of this size per choice. Smaller covers share one with a quota
   per cover at a given size. The full selection has the other.
-  Repeated single-document covers can reuse an earlier check for the
-  same answer, bag policy and quota within this search.
-  Provider assignment is a bounded search scored by overlap. It may miss a
-  feasible assignment. For interchangeable rows the holder estimates
-  each signed statement once, with the required masks, range keys,
-  responses and bit proofs. Sharing facts across rows can alter the size.
-  The holder checks the signed view and exact size.
-  For the same answer it ranks by fewest views, smallest encoded frame,
-  then fewest disclosed facts. It samples among visited ties and can
-  draw one witness per tied key independently when search truncates.
-  Only a successful trial with identical cost and answer can replace
-  the deterministic fallback. Sampling need not be uniform over all
-  feasible combinations. Ranking can signal no preferred proof was
-  found. Search time depends on the wallet. Consider asynchronous delivery.
+  Count a successful document set once per answer, even across
+  different quotas. A failed search can retry with a larger quota.
+  Provider assignment is bounded and scored by overlap. It can miss
+  a fitting proof. When many witnesses compete, the holder can check
+  one additional combination per cover before enumeration. It prices
+  the change in mask visibility and hidden responses on reused facts.
+  Ordinary and available holders can also split a range cost across
+  rows with the same RDF term, variable and FILTER scope. Sharing a
+  range reveals equality. Separate masks do not assume such reuse.
+  For a fixed answer rank proofs by fewest views, smallest encoded
+  frame, then fewest disclosed facts. A draw from an unvisited group
+  enters the sample only after checking the full signed view, answer
+  and exact cost. The draw has the weight of its remaining group,
+  capped at `u64::MAX`. Estimated ties can differ in cost or feasibility.
+  Sampling need not be uniform across all feasible combinations.
+  Ranking can signal no preferred proof was found. Search time depends on the wallet. Consider asynchronous delivery.
   Strict selection can use positive rows to locate alternative credentials
   when their union has unsupported comparisons or unmatched OPTIONAL rows.
   It runs the original strict query on each choice. A surviving unsupported
@@ -141,9 +143,12 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   lexically by N-Triples cells and must fit `max_result_size`. Repeated rows
   require independently distinguishable matches. Only SELECT supports
   GROUP BY, with bound variable keys. Placeholders cannot be answer terms.
-  If the full bag cannot be proved, the holder may try one row per tuple
-  for SELECT without GROUP BY or LIMIT. It looks for a smaller set of
-  credentials for each reduced answer and ranks them by the same rules.
+  For SELECT without GROUP BY or LIMIT, a failed full bag can retry one
+  row per tuple, including after a row or byte overflow. The retry uses
+  the remaining full selection budget minus one and shares that allowance
+  with its smaller covers. A full answer takes priority over a different
+  lower bound. A reduction proving the same answer still competes on cost.
+  The verifier always checks the original query and both limits.
 - `prove` can return `Error::UntrustedIssuer` when an issuer check fails and
   no eligible match remains. With eligible input and no matching rows it
   returns `Error::ResultNotProvable`.

@@ -41,6 +41,25 @@ fn compare(query: &str, wallet: &Wallet, keys: &[IssuerKey], circuit: Option<&Ci
         assert_eq!(p.request_digest, req.digest().unwrap());
         let store = Store::default();
         let verifier = verifier(&store);
+        // Exercise the same carrier boundary for disclosure, VM and the
+        // native circuit before the clock or challenge store is touched.
+        for stale in [false, true] {
+            let mut graph = p.clone();
+            if stale {
+                graph.request_digest[0] ^= 1;
+            }
+            let mut kind = graph.clone();
+            kind.result_kind = ResultKind::AuthenticatedMatches;
+            graph.result = Answer::Construct {
+                nquads: String::new(),
+            };
+            for bad in [kind, graph] {
+                assert_eq!(
+                    verify(method, &req, &bad.encode(), &verifier),
+                    Err(Rejection::Malformed)
+                );
+            }
+        }
         let mut tampered = p.clone();
         tampered.result = Answer::Ask(query != POSITIVE);
         assert!(verify(method, &req, &tampered.encode(), &verifier).is_err());
@@ -2537,4 +2556,60 @@ fn original_ask_refuses_new_carrier_variants_before_the_digest() {
         ),
         Ok(p)
     );
+}
+
+#[test]
+fn zk_detached_bag_uses_the_remaining_envelope_budget_for_the_same_offer() {
+    let keys = [1, 2].map(|n| sparq_zkrdf::bbs::SecretKey::from_bytes(&[n; 32]).unwrap());
+    let issuers = [0, 1].map(|i| IssuerKey {
+        issuer: format!("urn:issuer:{i}"),
+        verification_method: format!("urn:issuer:{i}#key"),
+        key: Key::BbsMatches(keys[i].public_key()),
+    });
+    let mut wallet = Wallet::default();
+    for (i, pred) in ["p", "q"].into_iter().enumerate() {
+        let doc = format!(
+            "<urn:r> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
+             <urn:r> <https://www.w3.org/2018/credentials#issuer> <urn:issuer:{i}> .\n\
+             <urn:a> <urn:{pred}> <urn:v> ."
+        );
+        wallet
+            .zkrdf
+            .push(sparq_zkrdf::Profile::Matches.issue(&keys[i], &doc).unwrap());
+    }
+    let mut req = request("SELECT ?s { ?s ?p <urn:v> }", &issuers, &[&ZkRdfMatches]);
+    let expected = |n| Answer::Select {
+        variables: vec!["s".into()],
+        rows: vec![vec![Some("<urn:a>".into())]; n],
+    };
+    let check = |req: &Request, wallet: &Wallet, n| {
+        let p = prove(&ZkRdfMatches, req, wallet, &options()).unwrap();
+        assert_eq!(p.result, expected(n));
+        let mut changed = p.clone();
+        changed.result = expected(3 - n);
+        let store = Store::default();
+        let v = verifier(&store);
+        assert!(verify(&ZkRdfMatches, req, &changed.encode(), &v).is_err());
+        let bytes = p.encode();
+        assert_eq!(verify(&ZkRdfMatches, req, &bytes, &v), Ok(p));
+        bytes.len() as u32
+    };
+    req.max_result_size = 2;
+    let full = check(&req, &wallet, 2);
+    req.max_result_size = 1;
+    let single = check(&req, &wallet, 1);
+    assert!(full > single);
+    req.max_result_size = 2;
+    for _ in 0..2 {
+        req.max_presentation_bytes = single;
+        assert_eq!(check(&req, &wallet, 1), single);
+        req.max_presentation_bytes -= 1;
+        assert_eq!(
+            prove(&ZkRdfMatches, &req, &wallet, &options()),
+            Err(Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable))
+        );
+        req.max_presentation_bytes = full;
+        assert_eq!(check(&req, &wallet, 2), full);
+        wallet.zkrdf.reverse();
+    }
 }

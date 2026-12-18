@@ -510,6 +510,10 @@ impl Plan {
     // credential. Only the complete frame can account for cross-row reuse,
     // mandatory roots and the eventual choice of providers.
     fn witness_cost(&self, row: &Row) -> (i128, usize) {
+        self.estimate(row, &Reuse::default())
+    }
+
+    fn estimate(&self, row: &Row, reuse: &Reuse<'_>) -> (i128, usize) {
         let Ok((mut facts, local)) = self.row_disclosure(row) else {
             return (i128::MAX, usize::MAX);
         };
@@ -519,13 +523,18 @@ impl Plan {
             if crate::rdf::required(fact) {
                 continue;
             }
-            for (term, class) in fact.iter_mut().zip(classes) {
-                if class.is_some() {
+            let previous = reuse.statements.get(fact);
+            if let Some(masked) = previous {
+                bytes -= crate::rdf::statement_delta(masked);
+            } else {
+                count += 1;
+            }
+            for (i, (term, class)) in fact.iter_mut().zip(classes).enumerate() {
+                if class.is_some() && previous.is_none_or(|old| old[i].is_blank_node()) {
                     *term = Term::BlankNode(crate::placeholder(0));
                 }
             }
             bytes += crate::rdf::statement_delta(fact);
-            count += 1;
         }
         for (_, var, scope) in local.ranges {
             let bounds = self.patterns.scopes[scope].ranges[&var];
@@ -540,7 +549,13 @@ impl Plan {
             let header = crate::encode_presentation(&key.size_sample())
                 .expect("serializable range entry")
                 .len();
-            bytes += header as i128 + 1 + bounds.bit_bytes() as i128;
+            let uses = reuse
+                .ranges
+                .get(&(scope, &var, &row[&var]))
+                .map_or(1, |&(_, n)| n);
+            if uses != 0 {
+                bytes += (header + 1 + bounds.bit_bytes()).div_ceil(uses) as i128;
+            }
         }
         (bytes, count)
     }
@@ -1010,6 +1025,39 @@ fn substitute(pattern: &[TermPattern; 3], row: &Row) -> Fact {
     })
 }
 
+// Marginal estimates are local to one trial. The full view still
+// determines all transitive visibility links and provider assignments.
+#[derive(Default)]
+struct Reuse<'a> {
+    statements: HashMap<Fact, Fact>,
+    // Last group counted and number of potential users. Zero once paid.
+    ranges: HashMap<(usize, &'a Variable, &'a Term), (usize, usize)>,
+}
+
+impl<'a> Reuse<'a> {
+    fn record(&mut self, plan: &Plan, row: &'a Row) -> Result<()> {
+        let (facts, local) = plan.row_disclosure(row)?;
+        for (fact, slots) in facts.into_iter().zip(local.classes.chunks_exact(3)) {
+            let masked = self
+                .statements
+                .entry(fact.clone())
+                .or_insert_with(|| std::array::from_fn(|_| Term::BlankNode(crate::placeholder(0))));
+            for (i, slot) in slots.iter().enumerate() {
+                if slot.is_none() {
+                    masked[i] = fact[i].clone();
+                }
+            }
+        }
+        for (_, var, scope) in local.ranges {
+            let (var, term) = row.get_key_value(&var).ok_or(Error::Evaluation)?;
+            if let Some((_, uses)) = self.ranges.get_mut(&(scope, var, term)) {
+                *uses = 0;
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct Witnesses {
     pub groups: Vec<Vec<Row>>,
     pub count: usize,
@@ -1048,44 +1096,187 @@ impl Witnesses {
             .collect()
     }
 
-    // Nested enumeration can exhaust the budget before the first key
-    // varies. Draw across every tied key, including the LIMIT boundary.
-    // The caller rechecks the complete candidate against a feasible one.
-    // Report whether every alternative had a chance in this draw.
-    pub fn draw(&self, plan: &Plan, mut choose: impl FnMut(usize) -> usize) -> (Vec<Row>, bool) {
-        let mut all = true;
-        let mut seats: Vec<_> = (0..self.groups.len()).collect();
+    // Price a combination across the answer. A short ground fact
+    // saves hidden responses only the first time it is disclosed.
+    // A range can be cheaper across many groups than in any one row.
+    pub fn marginal(&self, plan: &Plan, policy: Selection) -> Option<Vec<Row>> {
+        if self.count < 2 {
+            return None;
+        }
+        let mut reuse = Reuse::default();
+        if policy != Selection::SeparateMasks
+            && plan.patterns.scopes.iter().any(|s| !s.ranges.is_empty())
+        {
+            for (i, group) in self.groups.iter().enumerate() {
+                for row in group {
+                    let (_, disclosure) = plan.row_disclosure(row).ok()?;
+                    for (_, var, scope) in disclosure.ranges {
+                        let (var, value) = row.get_key_value(&var)?;
+                        let (last, count) =
+                            reuse.ranges.entry((scope, var, value)).or_insert((i, 1));
+                        // Alternatives within a group compete for one seat.
+                        if *last != i {
+                            *last = i;
+                            *count = self.count.min(*count + 1);
+                        }
+                    }
+                }
+            }
+        }
+        let mut rows = Vec::with_capacity(self.groups.len());
+        for (index, group) in self.groups.iter().enumerate() {
+            let row = group.iter().min_by_key(|r| plan.estimate(r, &reuse))?;
+            if index < self.tied_from {
+                reuse.record(plan, row).ok()?;
+            }
+            rows.push(row);
+        }
+        if self.tied_from < self.count {
+            // Only the fixed prefix is certain to contribute to a LIMIT.
+            rows[self.tied_from..].sort_by_cached_key(|row| plan.estimate(row, &reuse));
+        }
+        rows.truncate(self.count);
+        rows.iter()
+            .zip(&self.groups)
+            .any(|(row, group)| *row != &group[0])
+            .then(|| rows.into_iter().cloned().collect())
+    }
+
+    fn rows(&self, (seats, indices): Picks) -> Vec<Row> {
+        seats
+            .into_iter()
+            .zip(indices)
+            .map(|(seat, i)| self.groups[seat][i].clone())
+            .collect()
+    }
+
+    fn combinations(&self) -> Combinations {
+        Combinations {
+            widths: self.groups.iter().map(Vec::len).collect(),
+            count: self.count,
+            fixed: self.tied_from,
+        }
+    }
+
+    pub fn exceeds(&self, allowance: usize) -> bool {
+        self.combinations().size() > allowance as u64
+    }
+
+    pub fn selections(&self) -> impl Iterator<Item = Vec<Row>> + '_ {
+        self.combinations().picks().map(|pick| self.rows(pick))
+    }
+
+    // Sample the unvisited part of the tied group. Each represented
+    // assignment uses the first provider for each fact. Other provider
+    // assignments already have their own entries in the reservoir.
+    pub fn draw(
+        &self,
+        plan: &Plan,
+        tried: usize,
+        mut choose: impl FnMut(usize) -> usize,
+    ) -> Option<(Vec<Row>, u64)> {
+        let mut ties = self.combinations();
         if self.tied_from < self.count {
             let price = |i: usize| plan.witness_cost(&self.groups[i][0]);
             let boundary = price(self.count - 1);
-            let tied = &mut seats[self.tied_from..];
-            let start = tied.partition_point(|&i| price(i) < boundary);
-            let end = tied.partition_point(|&i| price(i) <= boundary);
-            all = start == 0 && end == tied.len();
-            for i in start..self.count - self.tied_from {
-                tied.swap(i, i + choose(end - i));
+            let tied = &self.groups[self.tied_from..];
+            ties.fixed += tied.partition_point(|g| plan.witness_cost(&g[0]) < boundary);
+            let end =
+                self.tied_from + tied.partition_point(|g| plan.witness_cost(&g[0]) <= boundary);
+            ties.widths.truncate(end);
+        }
+        for (width, group) in ties.widths.iter_mut().zip(&self.groups) {
+            if *width > 1 {
+                let first = plan.witness_cost(&group[0]);
+                *width = group.partition_point(|row| plan.witness_cost(row) == first);
             }
         }
-        seats[..self.count].sort_unstable();
-        let rows = seats[..self.count]
+        // Give every subset of interchangeable LIMIT seats the same
+        // number of combinations. Further alternatives still compete
+        // individually in the deterministic search.
+        let boundary = &mut ties.widths[ties.fixed..];
+        if let Some(&width) = boundary.iter().min() {
+            boundary.fill(width);
+        }
+        let mut visited = 0;
+        let mut last = None;
+        for pick in self.combinations().picks().take(tried) {
+            if ties.contains(&pick) {
+                visited += 1;
+                last = Some(pick);
+            }
+        }
+        let size = ties.size();
+        let remaining = size.checked_sub(visited).filter(|&n| n > 0)?;
+        // Both iterators use the same lexicographic order. An exhausted
+        // prefix in the full search is also a prefix among the ties.
+        if remaining <= visited {
+            let at = visited as usize + choose(remaining as usize);
+            return Some((self.rows(ties.picks().nth(at)?), remaining));
+        }
+        // More than half of all draws qualify. Bound rejection sampling
+        // even for a broken source of randomness.
+        for _ in 0..128 {
+            let pick = ties.sample(&mut choose);
+            if last.as_ref().is_none_or(|prefix| &pick > prefix) {
+                return Some((self.rows(pick), remaining));
+            }
+        }
+        None
+    }
+}
+
+// First choose the output occurrences, then a witness for each of them.
+type Picks = (Vec<usize>, Vec<usize>);
+
+struct Combinations {
+    widths: Vec<usize>,
+    count: usize,
+    fixed: usize,
+}
+
+impl Combinations {
+    // Exact for equal-width boundary groups. For mixed widths this
+    // estimates only whether a marginal trial could be worthwhile.
+    fn size(&self) -> u64 {
+        let mut n = 1;
+        let available = self.widths.len() - self.fixed;
+        let needed = self.count - self.fixed;
+        for i in 0..needed.min(available - needed) {
+            n = (n * (available - i) as u128 / (i + 1) as u128).min(u64::MAX as u128);
+        }
+        self.widths[..self.count]
             .iter()
-            .map(|&seat| {
-                let group = &self.groups[seat];
-                if group.len() == 1 {
-                    return group[0].clone();
-                }
-                let first = plan.witness_cost(&group[0]);
-                let n = group.partition_point(|row| plan.witness_cost(row) == first);
-                all &= n == group.len();
-                group[choose(n)].clone()
-            })
-            .collect();
-        (rows, all)
+            .fold(n as u64, |a, &b| a.saturating_mul(b as u64))
     }
 
-    // Only the last projected tuple can have surplus occurrences. Iterate
-    // combinations lazily, without cloning its candidates for each seat.
-    pub fn selections(&self) -> impl Iterator<Item = Vec<Row>> + '_ {
+    fn contains(&self, (seats, indices): &Picks) -> bool {
+        seats[..self.fixed].iter().copied().eq(0..self.fixed)
+            && seats
+                .iter()
+                .zip(indices)
+                .all(|(&seat, &i)| self.widths.get(seat).is_some_and(|&n| i < n))
+    }
+
+    fn sample(&self, choose: &mut impl FnMut(usize) -> usize) -> Picks {
+        let mut seats: Vec<_> = (0..self.widths.len()).collect();
+        for i in self.fixed..self.count {
+            let j = i + choose(seats.len() - i);
+            seats.swap(i, j);
+        }
+        seats.truncate(self.count);
+        seats[self.fixed..].sort_unstable();
+        let indices = seats
+            .iter()
+            .map(|&i| match self.widths[i] {
+                1 => 0,
+                n => choose(n),
+            })
+            .collect();
+        (seats, indices)
+    }
+
+    fn picks(self) -> impl Iterator<Item = Picks> {
         let mut seats: Vec<_> = (0..self.count).collect();
         let mut indices = vec![0; self.count];
         let mut done = false;
@@ -1093,20 +1284,16 @@ impl Witnesses {
             if done {
                 return None;
             }
-            let rows = seats
-                .iter()
-                .zip(&indices)
-                .map(|(&seat, &i)| self.groups[seat][i].clone())
-                .collect();
+            let pick = (seats.clone(), indices.clone());
             for (&seat, index) in seats.iter().zip(&mut indices).rev() {
                 *index += 1;
-                if *index < self.groups[seat].len() {
-                    return Some(rows);
+                if *index < self.widths[seat] {
+                    return Some(pick);
                 }
                 *index = 0;
             }
-            done = !next_combination(&mut seats[self.tied_from..], self.groups.len());
-            Some(rows)
+            done = !next_combination(&mut seats[self.fixed..], self.widths.len());
+            Some(pick)
         })
     }
 }

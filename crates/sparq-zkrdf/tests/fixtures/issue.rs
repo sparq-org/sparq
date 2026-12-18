@@ -64,9 +64,38 @@ fn main() {
             let p = Presentation::decode(&request, proof.as_bytes()).unwrap();
             assert_eq!(p.encode().unwrap(), proof.as_bytes());
             assert_eq!(verify(&request, &p), Ok(ResultKind::Contained));
-            request.challenge[0] ^= 1;
-            assert!(verify(&request, &p).is_err());
-            println!("verified {name} and rejected a different challenge");
+            let mut changed = request.clone();
+            changed.challenge[0] ^= 1;
+            assert_eq!(verify(&changed, &p), Err(Error::InvalidProof));
+            let mut changed = request.clone();
+            changed.max_presentation_bytes = proof.len() - 1;
+            assert_eq!(verify(&changed, &p), Err(Error::Capacity));
+            assert_eq!(
+                Presentation::decode(&changed, proof.as_bytes()).unwrap_err(),
+                Error::Capacity
+            );
+            assert_eq!(
+                Presentation::decode(&request, b"{}").unwrap_err(),
+                Error::InvalidProof
+            );
+            let mut changed = request.clone();
+            changed.domain.clear();
+            assert_eq!(verify(&changed, &p), Err(Error::InvalidRequest));
+            let mut changed = request.clone();
+            let mut duplicate = changed.trusted_issuers[0].clone();
+            duplicate.verification_method.push('2');
+            changed.trusted_issuers.push(duplicate);
+            assert_eq!(verify(&changed, &p), Err(Error::InvalidKey));
+            let mut changed = request.clone();
+            changed.query = "ASK {".into();
+            assert_eq!(verify(&changed, &p), Err(Error::UnsupportedQuery));
+            let mut changed = p.clone();
+            changed.result_kind = ResultKind::Exact;
+            assert_eq!(verify(&request, &changed), Err(Error::WrongAnswer));
+            let mut changed = p.clone();
+            changed.result = Answer::Ask(false);
+            assert_eq!(verify(&request, &changed), Err(Error::FalseAsk));
+            println!("verified {name} and checked request, answer and decoding errors");
             return;
         }
         let wallet = [issue(&key, doc).unwrap()];

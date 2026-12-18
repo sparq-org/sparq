@@ -348,12 +348,13 @@ pub fn verify(
         return Err(Rejection::PresentationSize);
     }
     let p: AnswerPresentation = serde_json::from_slice(bytes).map_err(|_| Rejection::Malformed)?;
-    // The original ASK carrier could not decode either matches variant.
+    // The original carriers could not decode either matches variant.
     // Select this rule locally, before inspecting the untrusted digest.
     let declaration = method.declaration();
-    if declaration == ZkRdf.declaration()
-        && (p.result_kind == ResultKind::AuthenticatedMatches
-            || matches!(p.result, Answer::Construct { .. }))
+    if (p.result_kind == ResultKind::AuthenticatedMatches
+        || matches!(p.result, Answer::Construct { .. }))
+        && declaration != ZkRdfMatches.declaration()
+        && declaration != ZkRdfAskV2.declaration()
     {
         return Err(Rejection::Malformed);
     }

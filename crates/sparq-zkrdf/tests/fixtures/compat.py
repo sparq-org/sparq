@@ -57,12 +57,14 @@ def main():
         run("tar", "xf", "-", "-C", root, input=archive)
         original = build(args, root, PUBLISHED, root / src)
         current = build(args, root, "current", src)
-        run(original, "verify", cwd=FIXTURES.parent)
+        for verifier in [original, current]:
+            run(verifier, "verify", cwd=FIXTURES.parent)
         for issuer, verifier in [(current, original), (original, current)]:
             print(f"{verifier.name} verifies {issuer.name}", flush=True)
             work = root / f"from-{issuer.name}"
             work.mkdir()
             run(issuer, cwd=work)
+            run(issuer, "verify", cwd=work)
             run(verifier, "verify", cwd=work)
 
 

@@ -572,9 +572,11 @@ fn provider_choices<'a>(
 /// among tied candidates. Try up to [`MAX_SELECTIONS`] issuer choices
 /// and the same number of smaller covers per choice. The full selection
 /// is the fallback. Original ASK refuses excess issuer choices up front.
-/// For an ungrouped SELECT bag without LIMIT, if no full choice works,
-/// try a lower bound with one witness per projected tuple. The verifier
-/// still checks every returned match against the original query.
+/// A failed ungrouped SELECT bag without LIMIT can retry one witness
+/// per tuple, including after a row or byte overflow. A full choice
+/// takes priority over a different lower bound. A reduction giving
+/// exactly the same answer can still reduce the disclosure. The verifier
+/// checks every returned match against the original query and limits.
 /// When no choice establishes a result, it returns [`Error::ResultNotProvable`].
 pub fn prove(request: &QueryRequest, credentials: &[Credential]) -> Result<Presentation> {
     Selection::Strict.prove_with_budget(request, credentials, |_| usize::MAX)
@@ -791,11 +793,16 @@ fn prove_with(
             }
         }
     }
-    if let Some(candidate) = search.best {
-        return candidate.finish(request);
+    // A full answer takes precedence. A pending reduction can still
+    // produce that very answer with fewer views or a smaller frame.
+    if let Some(full) = &search.best {
+        reduced.target = Some(full.result.clone());
+        reduced.require_target = true;
+        // A cover already proving this answer has entered the draw.
+        // Failed full-bag checks say nothing about a lower bound.
+        search.checked.retain(|_, check| check.outcome.is_ok());
+        reduced.checked = search.checked;
     }
-    // Only lower the bag after trying every full choice. Rank reductions
-    // by the same criteria and generate the cryptographic proof once.
     let mut reduced_error = None;
     for (choice, remaining) in retries {
         let selection = select(choice);
@@ -807,6 +814,9 @@ fn prove_with(
         }
     }
     if let Some(candidate) = reduced.best {
+        Feasible::consider_answer(&mut search.best, candidate, reduced.target.as_ref());
+    }
+    if let Some(candidate) = search.best {
         return candidate.finish(request);
     }
     attempts?;
@@ -843,20 +853,65 @@ fn fresh_placeholder(labels: &mut HashSet<BlankNode>) -> BlankNode {
     }
 }
 
-// Local to one request, policy and bag phase. A single-document cover
-// can recur under many choices of the other issuers. Its outcome depends
-// on the required answer and the retry allowance, not those other issuers.
+// The same set of documents can recur under several issuer choices.
+// Keep only its outcome and work spent, scoped to one answer and bag
+// phase. Pointer identity is local to this borrowed wallet.
+#[derive(Hash, Eq, PartialEq)]
+struct Cover {
+    documents: Vec<*const Credential>,
+    answer: [u8; 32],
+}
+
+struct Checked {
+    allowance: usize,
+    spent: usize,
+    outcome: Result<()>,
+}
+
 #[derive(Default)]
 struct Search<'a> {
     target: Option<Answer>,
+    require_target: bool,
     reduced: bool,
     best: Option<Feasible<'a>>,
-    singles: HashMap<(*const Credential, [u8; 32], usize), (usize, bool)>,
+    checked: HashMap<Cover, Checked>,
 }
 
 impl<'a> Search<'a> {
-    fn consider(&mut self, candidate: Feasible<'a>) {
-        Feasible::consider_answer(&mut self.best, candidate, self.target.as_ref());
+    fn check_cover(
+        &mut self,
+        credentials: &[&'a Credential],
+        answer: [u8; 32],
+        remaining: &mut usize,
+        evaluate: impl FnOnce(&mut usize) -> Result<Feasible<'a>>,
+    ) -> Result<()> {
+        let mut documents: Vec<_> = credentials.iter().map(|&c| std::ptr::from_ref(c)).collect();
+        documents.sort_unstable();
+        let key = Cover { documents, answer };
+        let allowance = *remaining;
+        if let Some(previous) = self.checked.get(&key) {
+            // A successful group entered the draw once. Retry a failed
+            // search only when a larger quota could reach new witnesses.
+            if previous.outcome.is_ok()
+                || previous.spent < previous.allowance
+                || allowance <= previous.allowance
+            {
+                *remaining = allowance.saturating_sub(previous.spent);
+                return previous.outcome;
+            }
+        }
+        let outcome = evaluate(remaining).map(|candidate| {
+            Feasible::consider_answer(&mut self.best, candidate, self.target.as_ref());
+        });
+        self.checked.insert(
+            key,
+            Checked {
+                allowance,
+                spent: allowance - *remaining,
+                outcome,
+            },
+        );
+        outcome
     }
 
     fn build(
@@ -879,31 +934,38 @@ impl<'a> Search<'a> {
         } else {
             groups
         };
-        let result = plan.answer(&groups.first(), None, request.max_result_size)?;
-        plan.check_result(&result, request.max_result_size)?;
-        let mut smaller = remaining;
-        if self.smaller_cover(request, plan, &candidates, &result, holder, &mut smaller) {
-            return Ok(None);
-        }
-        // The full selection has an independent allowance. A reduced bag
-        // shares what is left of that allowance with its smaller covers.
-        if self.reduced {
-            remaining = smaller;
-        }
-        match try_cover(
-            request,
-            plan,
-            credentials,
-            &groups,
-            &result,
-            holder,
-            &mut remaining,
-        ) {
-            Ok(candidate) => {
-                self.consider(candidate);
-                Ok(None)
-            }
-            Err(Error::ResultNotProvable) if !self.reduced && remaining > 0 => {
+        let attempt = plan
+            .answer(&groups.first(), None, request.max_result_size)
+            .and_then(|result| {
+                plan.check_result(&result, request.max_result_size)?;
+                if self.require_target && self.target.as_ref() != Some(&result) {
+                    return Ok(());
+                }
+                let mut smaller = remaining;
+                if self.smaller_cover(request, plan, &candidates, &result, holder, &mut smaller) {
+                    return Ok(());
+                }
+                // Full answers have an independent cover allowance. A
+                // reduction shares what remains with its smaller covers.
+                if self.reduced {
+                    remaining = smaller;
+                }
+                self.check_cover(&candidates, digest(&result)?, &mut remaining, |retries| {
+                    try_cover(
+                        request,
+                        plan,
+                        &candidates,
+                        &groups,
+                        &result,
+                        holder,
+                        retries,
+                    )
+                })
+            });
+        match attempt {
+            Err(error @ (Error::Capacity | Error::ResultNotProvable))
+                if !self.reduced && remaining > 0 =>
+            {
                 let count = groups.count;
                 if plan
                     .bag_representatives(groups)
@@ -911,10 +973,10 @@ impl<'a> Search<'a> {
                 {
                     Ok(Some(remaining - 1))
                 } else {
-                    Err(Error::ResultNotProvable)
+                    Err(error)
                 }
             }
-            Err(error) => Err(error),
+            outcome => outcome.map(|()| None),
         }
     }
 
@@ -948,42 +1010,20 @@ impl<'a> Search<'a> {
                 covers -= 1;
                 *remaining -= 1;
                 let cover: Vec<_> = indices.iter().map(|&i| candidates[i]).collect();
-                let single = (size == 1).then(|| (std::ptr::from_ref(cover[0]), target, share));
-                if let Some(&(spent, success)) = single.as_ref().and_then(|k| self.singles.get(k)) {
-                    // A successful cover has already entered the reservoir.
-                    // Charge the same quota without counting that tie twice.
-                    *remaining -= spent;
-                    found |= success;
-                } else {
-                    let mut retries = share - 1;
-                    let mut success = false;
-                    if let Ok(matches) = plan.wallet_rows(facts(&cover), holder.policy) {
-                        let choices = plan.witnesses(matches);
-                        let choices = if self.reduced {
-                            plan.bag_representatives(choices).expect("reducible bag")
-                        } else {
-                            choices
-                        };
-                        if let Ok(p) = try_cover(
-                            request,
-                            plan,
-                            &cover,
-                            &choices,
-                            result,
-                            holder,
-                            &mut retries,
-                        ) {
-                            self.consider(p);
-                            success = true;
-                            found = true;
-                        }
-                    }
-                    let spent = share - 1 - retries;
-                    *remaining -= spent;
-                    if let Some(key) = single {
-                        self.singles.insert(key, (spent, success));
-                    }
-                }
+                let mut retries = share - 1;
+                let reduced = self.reduced;
+                let success = self.check_cover(&cover, target, &mut retries, |budget| {
+                    let matches = plan.wallet_rows(facts(&cover), holder.policy)?;
+                    let choices = plan.witnesses(matches);
+                    let choices = if reduced {
+                        plan.bag_representatives(choices).expect("reducible bag")
+                    } else {
+                        choices
+                    };
+                    try_cover(request, plan, &cover, &choices, result, holder, budget)
+                });
+                found |= success.is_ok();
+                *remaining -= share - 1 - retries;
                 if !query::next_combination(&mut indices, candidates.len()) {
                     break;
                 }
@@ -1038,6 +1078,34 @@ fn try_cover<'a>(
         first != choices.first()
             && plan.answer(&first, None, request.max_result_size).as_ref() == Ok(expected)
     });
+    let check = |rows: &[Row]| {
+        if plan.answer(rows, None, request.max_result_size).as_ref() != Ok(expected) {
+            return Err(Error::ResultNotProvable);
+        }
+        let selected = providers(plan, rows, credentials)
+            .into_iter()
+            .map(|(fact, available)| (fact, available[0]))
+            .collect();
+        prepare_candidate(
+            request,
+            plan,
+            credentials,
+            rows,
+            expected.clone(),
+            selected,
+            holder,
+        )
+    };
+    // Reserve one trial for marginal cost across rows. Keep the
+    // original prefix intact, including its provider retries.
+    let marginal = if choices.exceeds(*remaining + 1) {
+        choices
+            .marginal(plan, holder.policy)
+            .and_then(|rows| check(&rows).ok())
+    } else {
+        None
+    };
+    let mut tried = 0;
     let sets = std::iter::once(choices).chain(compatible);
     let mut truncated = false;
     for (attempt, rows) in sets.flat_map(query::Witnesses::selections).enumerate() {
@@ -1051,6 +1119,7 @@ fn try_cover<'a>(
         if plan.answer(&rows, None, request.max_result_size).as_ref() != Ok(expected) {
             return Err(Error::ResultNotProvable);
         }
+        tried += 1;
         let assignments = providers(plan, &rows, credentials);
         let counts: Vec<_> = assignments.iter().map(|(_, v)| v.len()).collect();
         let mut options = vec![0; assignments.len()];
@@ -1079,40 +1148,46 @@ fn try_cover<'a>(
             }
         }
     }
-    let mut best = best.ok_or(error.unwrap_or(Error::ResultNotProvable))?;
-    // Only sample once a deterministic search has established feasibility.
-    // Even a coupled draw that would disclose more or change the answer
-    // cannot revoke or replace that fallback.
-    if truncated || alternate.is_some() {
-        let shuffled = alternate.and_then(|_| plan.alternate_masks(facts(credentials), true));
-        let (rows, all) = shuffled
-            .as_ref()
-            .unwrap_or(choices)
-            .draw(plan, query::draw_index);
-        if plan.answer(&rows, None, request.max_result_size).as_ref() == Ok(expected) {
-            let selected = providers(plan, &rows, credentials)
-                .into_iter()
-                .map(|(fact, available)| (fact, available[0]))
-                .collect();
-            if let Ok(mut draw) = prepare_candidate(
-                request,
-                plan,
-                credentials,
-                &rows,
-                expected.clone(),
-                selected,
-                holder,
-            ) {
-                // If the estimate excluded some alternatives, keep a
-                // chance of using the reservoir of actual minimum frames.
-                if draw.cost() == best.cost() && (all || query::draw_index(2) == 0) {
-                    draw.ties = best.ties;
-                    best = draw;
-                }
+    // The seed can overlap either the prefix or the tied group. Use
+    // it only for a strict improvement so it cannot get a second vote.
+    if let Some(candidate) = marginal {
+        if best.as_ref().is_none_or(|b| candidate.cost() < b.cost()) {
+            best = Some(candidate);
+        }
+    }
+    let fallback = best
+        .as_ref()
+        .map(Feasible::cost)
+        .ok_or(error.unwrap_or(Error::ResultNotProvable))?;
+    // A sampled assignment may join the reservoir only at the exact
+    // established cost. Its weight counts the represented alternatives
+    // outside the deterministic prefix. It never overrides the draw.
+    let shuffled = alternate
+        .as_ref()
+        .and_then(|_| plan.alternate_masks(facts(credentials), true));
+    let sample = if let Some(other) = shuffled {
+        // A new mask order can repeat the forward or reverse choice.
+        other.draw(plan, 0, query::draw_index).filter(|(rows, _)| {
+            !std::iter::once(choices)
+                .chain(compatible)
+                .flat_map(query::Witnesses::selections)
+                .take(tried)
+                .any(|visited| visited == *rows)
+        })
+    } else if truncated {
+        choices.draw(plan, tried, query::draw_index)
+    } else {
+        None
+    };
+    if let Some((rows, weight)) = sample {
+        if let Ok(mut candidate) = check(&rows) {
+            if candidate.cost() == fallback {
+                candidate.ties = weight.into();
+                Feasible::consider(&mut best, candidate);
             }
         }
     }
-    Ok(best)
+    best.ok_or(Error::ResultNotProvable)
 }
 
 // Choose a signed position independently for each required fact. Prefer
@@ -1170,7 +1245,7 @@ struct Feasible<'a> {
     contributors: Vec<&'a Credential>,
     openings: Vec<(RangeKey, &'a Term, range::Bounds)>,
     predicted: usize,
-    ties: u64,
+    ties: u128,
 }
 
 fn prepare_candidate<'a>(
@@ -1351,10 +1426,9 @@ impl<'a> Feasible<'a> {
     }
 
     // Compare only candidates that already fit and reproduce the answer.
-    // Weight the reservoirs by visited minimum-cost candidates. A further
-    // draw for a truncated search can also reach unvisited alternatives.
-    // The mixture need not be uniform over every feasible witness.
-    // A draw never changes which candidates are tried or the retry budget.
+    // Carry group weights through both levels of the reservoir. Each
+    // cover contributes at most a u64 group plus its bounded prefix.
+    // The bounded number of covers leaves ample room in a u128 sum.
     fn consider(best: &mut Option<Self>, mut next: Self) {
         use rand_core::{OsRng, RngCore};
         let Some(current) = best else {
@@ -1367,9 +1441,10 @@ impl<'a> Feasible<'a> {
             std::cmp::Ordering::Equal => {
                 let total = current.ties + next.ties;
                 let threshold = total.wrapping_neg() % total;
-                let mut draw = OsRng.next_u64();
+                let random = || (u128::from(OsRng.next_u64()) << 64) | u128::from(OsRng.next_u64());
+                let mut draw = random();
                 while draw < threshold {
-                    draw = OsRng.next_u64();
+                    draw = random();
                 }
                 if draw % total < current.ties {
                     current.ties = total;

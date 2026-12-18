@@ -43,8 +43,10 @@ query blanks, modifiers, VALUES, OPTIONAL, UNION or BIND.
 
 Multiplicities are lower bounds. Without DISTINCT the number and shape of
 witness statements can be visible. Distinct labels alone prove no inequality.
-Issuers must deduplicate triples. If full SELECT bags fail, the holder may
-retry each choice with one row per tuple without GROUP BY or LIMIT.
+Issuers must deduplicate triples. Unsliced SELECT bags without GROUP BY can
+retry one row per tuple after a failed proof or a row or byte overflow. A retry
+takes the remaining full selection budget minus one. Full answers take
+priority. A reduced proof of that same answer still competes on cost.
 Both endpoints fill LIMIT in lexical N-Triples projection order, with all
 named CONSTRUCT variables. Count SELECT rows after modifiers and unique
 graph triples for `max_result_size`.
@@ -55,8 +57,9 @@ Try up to `MAX_SELECTIONS` issuer choices. Original ASK refuses excess
 choices up front. Prefer the wallet answer, then the first feasible answer
 in issuer and document hash order. Try larger covers when smaller ones fail
 the cap. For a given answer rank feasible proofs by fewest views, then bytes,
-then disclosed facts. Sample exact ties. The bounded overlap search can miss
-solutions and sampling can be uneven.
+then disclosed facts. Check shared statements and ranges across rows.
+Weight ties by group size and count each successful document set once.
+Bounded search can miss solutions and sample unevenly.
 Use up to four views with distinct issuer IRIs, two hundred and fifty-six
 statements each and one hundred thousand working rows.
 
@@ -92,8 +95,7 @@ BBS, discrete logs and the composite proof construction. No trusted setup.
 Views reveal issuer indices, graph sizes, visible terms, equality and bounds.
 Original ASK reveals lexical rank. Matches and ASK v2 use derived suite keys
 for HMAC-SHA-256 order. Verifiers cannot check it. Positions can link views.
-Ranking signals that no preferred proof was found. Holder time scales with
-the search. Use asynchronous delivery to limit exposure of computation time.
+Ranking signals that no preferred proof was found. Holder time scales with the search.
 
 Supply `QueryRequest.trusted_issuers` as `IssuerKey` entries sorted by
 verification method IRI. Each binds an issuer IRI to a unique method and key.
