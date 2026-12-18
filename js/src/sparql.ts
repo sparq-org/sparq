@@ -27,44 +27,35 @@ export interface SparqlJsonResults {
   boolean?: boolean;
 }
 
-type JsonRow = Record<string, SparqlJsonTerm>;
-type TermType = SparqlJsonTerm['type'];
-
 export function termFromSparqlJson(term: SparqlJsonTerm): RDF.Term {
-  const type = term.type;
-  if (type === 'literal' || type === 'typed-literal') {
-    if (term['xml:lang'] !== undefined) {
-      return new Literal(term.value, { language: term['xml:lang'], direction: term['its:dir'] });
-    }
-    return rdfTerm(type, term.value, term.datatype);
-  }
-  return rdfTerm(type, term.value);
-}
-
-function rdfTerm(type: TermType, value: string, datatype?: string): RDF.Term {
-  switch (type) {
+  switch (term.type) {
     case 'uri':
-      return new NamedNode(value);
+      return new NamedNode(term.value);
     case 'bnode':
-      return new BlankNode(value);
+      return new BlankNode(term.value);
     case 'literal':
     case 'typed-literal': // legacy alias emitted by some endpoints
-      return datatype === undefined ? new Literal(value) : new Literal(value, new NamedNode(datatype));
+      if (term['xml:lang'] !== undefined) {
+        return new Literal(term.value, { language: term['xml:lang'], direction: term['its:dir'] });
+      }
+      if (term.datatype !== undefined) return new Literal(term.value, new NamedNode(term.datatype));
+      return new Literal(term.value);
     default:
-      throw new Error(`unsupported SPARQL JSON term type: ${type}`);
+      throw new Error(`unsupported SPARQL JSON term type: ${(term as { type: string }).type}`);
   }
 }
 
-// Both consumers use the same validation and chunk handling. Only verified
-// compact fields can be converted before the consumer requests their row.
-interface CompactDecoder<T, Row> {
-  term(type: TermType, value: string, datatype?: string): T;
-  row(terms: Record<string, T>, size: number): Row;
+type JsonRow = Record<string, SparqlJsonTerm>;
+
+function compactTerm(type: SparqlJsonTerm['type'], value: string, datatype?: string): SparqlJsonTerm {
+  const term: SparqlJsonTerm = { type, value: detached(value) };
+  if (datatype !== undefined) term.datatype = datatype;
+  return term;
 }
 
 interface CompactField {
   name: string;
-  type: TermType;
+  type: SparqlJsonTerm['type'];
   datatype?: string;
   prefix: string;
   suffix: string;
@@ -77,25 +68,22 @@ function detached(value: string): string {
 }
 
 // An integer key can allocate indexed storage up to that key on every row.
-// Keep single digits bounded and leave larger decimal names to the Map path.
-export function isMultiDigitIndex(name: string): boolean {
+// Keep single digits bounded and leave larger decimal names to JSON.parse.
+function isMultiDigitIndex(name: string): boolean {
   return name.length > 1 && /^[1-9]\d+$/.test(name);
 }
 
 // Keep the loop over verified captures separate from layout discovery.
 // The first row can reuse the object prepared for the field parser.
-function appendMatchedRows<T, Row>(
-  values: RegExpExecArray, layout: CompactField[], decode: CompactDecoder<T, Row>,
-  rows: (Row | JsonRow)[], row: Record<string, T>,
-): void {
+function appendMatchedRows(values: RegExpExecArray, layout: CompactField[], rows: JsonRow[], row: JsonRow): void {
   let capture = 1;
   while (capture < values.length) {
-    const terms: Record<string, T> = capture === 1 ? row : {};
+    const terms: JsonRow = capture === 1 ? row : {};
     for (let j = 0; j < layout.length; j++) {
       const column = layout[j]!;
-      terms[column.name] = decode.term(column.type, detached(values[capture++]!), column.datatype);
+      terms[column.name] = compactTerm(column.type, values[capture++]!, column.datatype);
     }
-    rows.push(decode.row(terms, layout.length));
+    rows.push(terms);
   }
 }
 
@@ -104,9 +92,7 @@ function appendMatchedRows<T, Row>(
  * field must match in full at the current position. Escapes,
  * language tags and other layouts go through JSON.parse from the start of that row.
  */
-function parseRowBatch<T, Row>(
-  buf: string, start: number, end: number, decode: CompactDecoder<T, Row>,
-): (Row | JsonRow)[] | undefined {
+function parseRowBatch(buf: string, start: number, end: number): JsonRow[] | undefined {
   // Leave oversized batches to JSON.parse.
   const maxBatch = 128 * 1024;
   // Accept only unescaped JSON strings, excluding raw control characters.
@@ -115,9 +101,9 @@ function parseRowBatch<T, Row>(
   // Remember the exact text around each lexical value in the first row.
   const layout: CompactField[] = [];
   let repeated: RegExp | undefined;
-  const rows: (Row | JsonRow)[] = [];
+  const rows: JsonRow[] = [];
   batch: while (buf.length <= maxBatch && buf[start] === '{') {
-    const row: Record<string, T> = {};
+    const row: JsonRow = {};
     let i = start + 1;
     let matching = true;
     let size = 0;
@@ -133,7 +119,7 @@ function parseRowBatch<T, Row>(
         known && buf.slice(i, pos) === known.prefix && value.test(buf) &&
         buf.slice(value.lastIndex, value.lastIndex + known.suffix.length) === known.suffix
       ) {
-        row[known.name] = decode.term(known.type, detached(buf.slice(pos, value.lastIndex - 1)), known.datatype);
+        row[known.name] = compactTerm(known.type, buf.slice(pos, value.lastIndex - 1), known.datatype);
         i = value.lastIndex + known.suffix.length;
       } else {
         // Only a matching prefix inherits the first row's duplicate-name check.
@@ -143,9 +129,9 @@ function parseRowBatch<T, Row>(
         const match = field.exec(buf);
         // Leave duplicates and inherited names (including __proto__) to JSON.parse.
         if (!match || match[1]! in row || isMultiDigitIndex(match[1]!)) break batch;
-        const type = match[2] as TermType;
+        const type = match[2] as SparqlJsonTerm['type'];
         const datatype = match[4] === undefined ? undefined : detached(match[4]);
-        row[match[1]!] = decode.term(type, detached(match[3]!), datatype);
+        row[match[1]!] = compactTerm(type, match[3]!, datatype);
         i = field.lastIndex;
         if (!rows.length) {
           const suffix = datatype === undefined ? '}' : `,"datatype":"${datatype}"}`;
@@ -161,9 +147,9 @@ function parseRowBatch<T, Row>(
     if (buf[i++] !== '}') break;
     if (i !== end && buf[i] !== ',') break;
     if (values) {
-      appendMatchedRows(values, layout, decode, rows, row);
+      appendMatchedRows(values, layout, rows, row);
     } else {
-      rows.push(decode.row(row, size));
+      rows.push(row);
     }
     if (i === end) return rows;
 
@@ -198,48 +184,15 @@ function parseRowBatch<T, Row>(
  * scanner emits the completed rows and keeps the unfinished one.
  */
 export class SparqlJsonRowsParser {
-  #parser = new RowParser<SparqlJsonTerm, JsonRow>({
-    term(type, value, datatype) {
-      const term: SparqlJsonTerm = { type, value };
-      if (datatype !== undefined) term.datatype = datatype;
-      return term;
-    },
-    row: terms => terms,
-  });
+  #buf = '';
+  #inBindings = false;
+  #done = false;
 
   /** Set when the document is the ASK boolean form (it then has no rows). */
   boolean: boolean | undefined;
 
   /** Feeds the next chunk; returns the rows it completed. */
   push(chunk: string): Record<string, SparqlJsonTerm>[] {
-    const result = this.#parser.push(chunk);
-    if (typeof result !== 'boolean') return result;
-    this.boolean = result;
-    return [];
-  }
-}
-
-// An IRI needs only its lexical string until a binding exposes the term.
-export type CursorTerm = RDF.Term | string;
-
-function cursorTerm(type: TermType, value: string, datatype?: string): CursorTerm {
-  return type === 'uri' ? value : rdfTerm(type, value, datatype);
-}
-
-// Internal cursor adapter. Keep the general JSON suffix unconverted so
-// unsupported terms still fail only when the consumer reaches that row.
-export function rdfRowsParser<Row>(row: (terms: Record<string, CursorTerm>, size: number) => Row) {
-  return new RowParser({ term: cursorTerm, row });
-}
-
-class RowParser<T, Row> {
-  #buf = '';
-  #inBindings = false;
-  #done = false;
-
-  constructor(private readonly decode: CompactDecoder<T, Row>) {}
-
-  push(chunk: string): (Row | JsonRow)[] | boolean {
     if (this.#done) return [];
     this.#buf += chunk;
     if (!this.#inBindings) {
@@ -248,9 +201,9 @@ class RowParser<T, Row> {
         // The ASK boolean form has no bindings array at all.
         const bool = /"boolean"\s*:\s*(true|false)/.exec(this.#buf);
         if (bool) {
+          this.boolean = bool[1] === 'true';
           this.#done = true;
           this.#buf = '';
-          return bool[1] === 'true';
         }
         return []; // head not complete yet — keep buffering
       }
@@ -266,7 +219,7 @@ class RowParser<T, Row> {
     const end = final ? buf.length - 3 : buf.length;
     if (buf[start] === '{' && buf[end - 1] === '}') {
       try {
-        const rows = parseRowBatch(buf, start, end, this.decode);
+        const rows = parseRowBatch(buf, start, end);
         if (rows) {
           this.#buf = '';
           this.#done = final;

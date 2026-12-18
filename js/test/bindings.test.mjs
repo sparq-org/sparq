@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Bindings, DataFactory as DF, SparqStore, termFromSparqlJson } from '../dist/index.js';
-import { asBinding, bindingsFromRow, compactRow } from '../dist/bindings.js';
-import { rdfRowsParser } from '../dist/sparql.js';
 
 function assertImmutableUpdates(source, x) {
   const y = [DF.variable('y'), DF.literal('y')];
@@ -48,6 +46,31 @@ test('immutable updates work through a transparent proxy on cursor and iterable 
   const x = [DF.variable('x'), DF.namedNode('urn:x')];
   for (const source of [row, new Bindings([x])]) {
     assertImmutableUpdates(new Proxy(source, {}), x);
+  }
+});
+
+test('iterable and cursor bindings make independent Map-backed immutable copies', async (t) => {
+  const store = await SparqStore.empty();
+  t.after(() => store.free());
+  const x = [DF.variable('x'), DF.namedNode('urn:x')];
+  const y = [DF.variable('y'), DF.literal('other')];
+  const other = new Bindings([y]);
+  const [decoded] = store.query('SELECT ?x WHERE { VALUES ?x { <urn:x> } }');
+  for (const source of [new Bindings([x]), decoded]) {
+    const updated = source.set(...y);
+    const merged = source.merge(other);
+    for (const row of [updated, merged, source]) {
+      const field = Object.getOwnPropertyDescriptor(row, 'entriesMap');
+      assert.ok(field.value instanceof Map && field.writable && field.enumerable && field.configurable);
+      assert.deepEqual(Reflect.ownKeys(row), ['type', 'entriesMap']);
+      assert.equal(field.value.get('x'), row.entries().next().value);
+      assert.equal(row.get('x'), source.get('x'));
+    }
+    assert.deepEqual([...updated], [x, y]);
+    assert.deepEqual([...merged], [x, y]);
+    updated.entries().next().value[1] = DF.literal('changed');
+    assert.deepEqual([...merged], [x, y]);
+    assert.deepEqual([...source], [x]);
   }
 });
 
@@ -123,44 +146,6 @@ test('sparse numeric names use map-backed bindings for compact and general rows'
   }
 });
 
-test('compact bindings defer IRI objects and preserve identity in every read order', () => {
-  const uri = value => ({ type: 'uri', value });
-  const inputs = [
-    { x: uri('urn:x') },
-    { x: uri('urn:x'), '2': uri('urn:x'), '1': uri('urn:字') },
-    { x: uri('urn:x'), l: { type: 'literal', value: 'urn:x' }, b: { type: 'bnode', value: 'b' } },
-  ];
-  for (const input of inputs) {
-    const doc = JSON.stringify({ results: { bindings: [input, input] } });
-    const expected = bindingsFromRow({ ...input });
-    for (const read of [
-      row => row.get('x'),
-      row => row.toMap().get('x'),
-      row => [...row.values()][Object.keys(input).indexOf('x')],
-      row => [...row.entries()].find(([v]) => v.value === 'x')[1],
-    ]) {
-      const parser = rdfRowsParser((terms, size) => {
-        assert.equal(terms.x, input.x.value, 'pass the lexical IRI through the compact decoder');
-        return asBinding(compactRow(terms, size));
-      });
-      const [row, other] = parser.push(doc);
-      assert.equal(row.size, expected.size);
-      assert.ok(row.has('x') && !row.has('constructor'));
-      assert.equal(row.get('constructor'), undefined);
-      const first = read(row);
-      assert.deepEqual(first, DF.namedNode('urn:x'));
-      assert.equal(row.get(DF.variable('x')), first);
-      assert.equal(row.toMap().get('x'), first);
-      assert.deepEqual([...row], [...expected]);
-      assert.equal(row.get('x'), first);
-      assert.notEqual(row.get('2'), first);
-      assert.deepEqual(row, other);
-      assert.deepEqual(row, expected);
-      assert.notEqual(other.get('x'), first);
-    }
-  }
-});
-
 test('active value iterators read the current term of each exposed pair', async (t) => {
   const store = await SparqStore.empty();
   t.after(() => store.free());
@@ -179,51 +164,7 @@ test('active value iterators read the current term of each exposed pair', async 
   }
 });
 
-test('repeated first-value reads reuse the cursor row order', () => {
-  let scans = 0;
-  const terms = new Proxy({ x: 'urn:x', y: 'urn:y' }, {
-    ownKeys(target) {
-      scans++;
-      return Reflect.ownKeys(target);
-    },
-  });
-  const row = asBinding(compactRow(terms, 2));
-  const first = row.values().next().value;
-  assert.equal(first.value, 'urn:x');
-  scans = 0;
-  assert.equal(row.values().next().value, first);
-  assert.equal(scans, 0, 'reading the first value again must not enumerate every column');
-});
-
-test('cursor conversion visits own fields without allocating a key array', (t) => {
-  const row = Object.create({ inherited: { type: 'literal', value: 'unused' } });
-  row.hasOwnProperty = { type: 'uri', value: 'urn:own' };
-  const keys = t.mock.method(Object, 'keys');
-  const bindings = bindingsFromRow(row);
-  keys.mock.restore();
-  assert.equal(keys.mock.callCount(), 0);
-  assert.equal(bindings.size, 1);
-  assert.equal(bindings.get('hasOwnProperty').value, 'urn:own');
-  assert.equal(bindings.has('inherited'), false);
-});
-
-// Only the fallback needs a second walk over the parsed JSON fields.
-function trackJsonConversions(t, read) {
-  const hasOwn = Object.hasOwn;
-  const converted = [];
-  const spy = t.mock.method(Object, 'hasOwn', (row, name) => {
-    const own = hasOwn(row, name);
-    if (own && row[name]?.type) converted.push(row[name].value);
-    return own;
-  });
-  try {
-    return { result: read(), converted };
-  } finally {
-    spy.mock.restore();
-  }
-}
-
-test('SELECT builds compact RDF terms directly and converts only the general suffix', async (t) => {
+test('SELECT bindings agree with the raw cursor across compact and general rows', async (t) => {
   const store = await SparqStore.fromString('_:x <urn:p> "blank" .', 'turtle');
   t.after(() => store.free());
   const [blank] = store.query('SELECT ?s WHERE { ?s <urn:p> ?o }');
@@ -234,9 +175,7 @@ test('SELECT builds compact RDF terms directly and converts only the general suf
     const json = JSON.parse(store.queryJson(query)).results.bindings;
     const expected = json.map(row => Object.entries(row).map(([name, term]) =>
       [DF.variable(name), termFromSparqlJson(term)]));
-    const { result: rows, converted } = trackJsonConversions(t, () => store.query(query));
-    const fallback = suffix ? json.slice(4) : [];
-    assert.deepEqual(converted, fallback.flatMap(row => Object.values(row).map(term => term.value)));
+    const rows = store.query(query);
     assert.deepEqual(rows.map(row => [...row]), expected);
     assert.deepEqual(rows.map(row => row.size), expected.map(row => row.length));
     assert.deepEqual(rows[0].get('s'), DF.namedNode('urn:a'));
@@ -252,42 +191,10 @@ test('a compact binding is ready before an unsupported term in the same chunk', 
   const query = 'SELECT * WHERE { VALUES ?x { <urn:x> <<( <urn:s> <urn:p> <urn:o> )>> } }';
   assert.equal([...store.queryJsonChunks(query)].length, 1);
   const rows = store.queryBindingsStream(query);
-  const { result: first, converted } = trackJsonConversions(t, () => rows.next().value);
-  assert.deepEqual(converted, []);
+  const first = rows.next().value;
   assert.deepEqual(first.get('x'), DF.namedNode('urn:x'));
   assert.throws(() => rows.next(), /unsupported SPARQL JSON term type: triple/);
   assert.equal(rows.next().done, true);
-});
-
-test('cursor lookups use the term directly and iteration reuses each variable and pair', () => {
-  const iri = { type: 'uri', value: 'urn:s' };
-  const text = { type: 'literal', value: 'salut', 'xml:lang': 'fr' };
-  for (const input of [{ s: iri }, { s: iri, o: text }, { ['__proto__']: text, 2: iri, constructor: iri }]) {
-    const source = { ...input };
-    const row = bindingsFromRow(source);
-    const duplicate = bindingsFromRow({ ...input });
-    const expected = Object.entries(input).map(([name, term]) => [DF.variable(name), termFromSparqlJson(term)]);
-    for (const [v, term] of expected) {
-      assert.deepEqual(row.get(v), term);
-      assert.equal(source[v.value], row.get(v), 'keep the term in the cursor index');
-    }
-    assert.deepEqual([...row.values()], expected.map(([, term]) => term));
-    const map = row.toMap();
-    const entries = [...row];
-    assert.deepEqual(entries, expected);
-    assert.deepEqual(row, duplicate, 'reading keys does not affect structural equality');
-    assert.deepEqual(row.toMap(), map);
-    const next = [...row.entries()];
-    const keys = [...row.keys()];
-    const otherKeys = [...duplicate.keys()];
-    for (const [i, [v, term]] of entries.entries()) {
-      assert.equal(next[i], entries[i]);
-      assert.equal(keys[i], v);
-      assert.equal(row.get(v), term);
-      assert.equal(map.get(v.value), term);
-      assert.notEqual(otherKeys[i], v);
-    }
-  }
 });
 
 test('repeated equality checks reuse the ordered entries with independent iterators', async (t) => {
@@ -299,14 +206,6 @@ test('repeated equality checks reuse the ordered entries with independent iterat
   const entries = row.entries();
   const head = entries.next().value;
   assert.equal(row.equals(first), false);
-  const values = t.mock.method(Object, 'values');
-  const hasOwn = t.mock.method(Object, 'hasOwn');
-  const again = row.equals(first);
-  hasOwn.mock.restore();
-  values.mock.restore();
-  assert.equal(again, false);
-  assert.equal(values.mock.callCount(), 0, 'reuse the ordered entries on the left');
-  assert.equal(hasOwn.mock.callCount(), 0, 'reuse the matching variable lookup on the right');
   assert.equal(row.equals(last), false);
   assert.equal(row.equals(same), true);
   assert.deepEqual([head, ...entries], [...same]);
@@ -318,7 +217,7 @@ test('repeated equality checks reuse the ordered entries with independent iterat
   assert.equal(row.equals(first), true);
 });
 
-test('SELECT reuses each decoded row index and agrees with iterable Bindings', async (t) => {
+test('SELECT agrees with iterable Bindings for unusual variable names and unbound terms', async (t) => {
   const store = await SparqStore.fromString('', 'turtle');
   t.after(() => store.free());
   const query = `SELECT * WHERE {
@@ -333,11 +232,8 @@ test('SELECT reuses each decoded row index and agrees with iterable Bindings', a
   const expected = JSON.parse(store.queryJson(query)).results.bindings.map(row =>
     new Bindings(Object.entries(row).map(([name, term]) => [DF.variable(name), termFromSparqlJson(term)])),
   );
-  const maps = t.mock.method(globalThis, 'Map');
   const rows = store.query(query);
-  maps.mock.restore();
-  assert.equal(rows.length, expected.length);
-  assert.equal(maps.mock.callCount(), 0, 'no second name index for query results');
+  assert.deepEqual(rows, expected);
 
   const extra = new Bindings([[DF.variable('a'), DF.literal('other')]]);
   for (const [i, row] of rows.entries()) {
