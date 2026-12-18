@@ -319,6 +319,7 @@ fn execute_component_join(
             local,
             &component.patterns,
             component.filters,
+            None,
         )?));
     }
 
@@ -2055,7 +2056,7 @@ mod tests {
     fn filtered_plan_matches_ordinary_union_scans_and_bags() {
         let mut data = format!(
             r#"{PFX}
-            ex:a a ex:Person ; ex:tag "start" .
+            ex:a a ex:Person ; ex:tag "start" ; ex:name "A" .
             ex:b ex:name "B", "Bee" . ex:c ex:name "C" .
             ex:d ex:member ex:a, ex:b, ex:c . ex:e ex:member ex:b, ex:c .
             ex:other ex:member ex:a, ex:b ."#
@@ -2072,10 +2073,13 @@ mod tests {
         let long = "?d ex:member ?s, ?a . ?e ex:member ?a, ?b . ?b ex:name ?n
                     FILTER(?a != ?s && ?d != ?e && ?b != ?a && ?b != ?s)";
         let repeated = "?d ex:member ?s, ?d . ?d ex:name ?n FILTER(?d != ?s)";
+        // The document inequality permits ?a = ?s, so both copies of "A" must survive.
+        let unrelated = "?d ex:member ?s, ?a . ?a ex:name ?n FILTER(?d != ?a)";
         for (prefix, left, right, eligible) in [
             ("?s a ex:Person ; ex:tag \"start\"", short, long, true),
             ("?s a ex:Person ; ex:tag \"start\"", long, short, true),
             ("?s a ex:Person ; ex:tag \"start\"", short, repeated, false),
+            ("?s a ex:Person ; ex:tag \"start\"", short, unrelated, false),
             ("?s a ex:Person", short, long, false),
         ] {
             for form in ["SELECT ?n", "SELECT DISTINCT ?n", "ASK"] {
@@ -2086,9 +2090,9 @@ mod tests {
                 let before = fired();
                 let actual = access_plan(|| bag(&g, &q));
                 let enabled = cfg!(all(feature = "dp-planner", not(feature = "yannakakis")));
-                assert_eq!(fired() > before, eligible && enabled, "{q}");
                 // Compare every range in order, including duplicate patterns.
                 assert_eq!(actual, ordinary, "{q}");
+                assert_eq!(fired() > before, eligible && enabled, "{q}");
             }
         }
     }

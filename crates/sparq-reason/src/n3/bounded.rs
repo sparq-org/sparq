@@ -693,6 +693,11 @@ impl JoinWork {
         }
     }
 
+    /// Whether the evaluator may fuse joins and firings without counting intermediate rows.
+    pub(super) fn is_unbounded(&self) -> bool {
+        self.unbounded
+    }
+
     /// A new round: the full PER-ROUND allowance again, unless it was spent. The closure's
     /// total is not refilled — that is what makes it a total.
     pub(crate) fn round(&self) {

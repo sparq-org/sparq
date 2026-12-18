@@ -105,9 +105,12 @@ fn select_bindings(
     #[cfg(feature = "dp-planner")]
     if let GraphPattern::Project { inner, variables } = pattern {
         if let GraphPattern::Bgp { patterns } = inner.as_ref() {
-            if plain_dp_candidate(patterns) {
-                let b = eval_flat_binary_inner::<false>(graph, patterns, &[], &[], None, None, true)?
-                    .unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![]));
+            if patterns.len() >= 3
+                && !budget::active()
+                && flat_dp_candidate(patterns)
+                && bgp_uses_binary(patterns)
+            {
+                let b = eval_flat_select(graph, patterns, &[], BgpOutput::PlainSelect)?;
                 return Ok(project_bindings(b, variables));
             }
         }
@@ -170,18 +173,29 @@ fn predicate_bind_filter(graph: &Graph, inner: &GraphPattern) -> Result<Option<B
 }
 
 #[cfg(feature = "dp-planner")]
-fn plain_dp_candidate(patterns: &[TriplePattern]) -> bool {
+pub(super) fn flat_dp_candidate(patterns: &[TriplePattern]) -> bool {
     #[cfg(feature = "zk")]
     if crate::zk::enabled() {
         return false;
     }
-    (3..=crate::dp::MAX_PATTERNS).contains(&patterns.len())
+    (2..=crate::dp::MAX_PATTERNS).contains(&patterns.len())
         && crate::dp::active().is_some_and(|cfg| cfg.max_subgraphs > 0)
-        && !budget::active()
         && !trace::enabled()
         && !view::default_is_empty()
         && !patterns.iter().any(has_quoted_triple_term)
-        && bgp_uses_binary(patterns)
+}
+
+#[cfg(feature = "dp-planner")]
+pub(super) fn eval_flat_select(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    filters: &[Option<(usize, ScanCmp)>],
+    output: BgpOutput,
+) -> Result<Bindings, String> {
+    Ok(
+        eval_flat_binary_inner::<false>(graph, patterns, filters, &[], None, None, output)?
+            .unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![])),
+    )
 }
 
 /// Map `rows` through `materialise`, re-checking the installed budget's deadline and
@@ -202,6 +216,8 @@ fn materialise_budgeted<T>(rows: &[Row], materialise: impl Fn(&Row) -> T) -> Vec
 /// for the common (dictionary) case, which is the allocator-bound cost of materialising.
 #[inline]
 pub(super) fn write_id_json(graph: &Graph, local: &LocalVocab, id: Id, s: &mut String) {
+    #[cfg(all(test, feature = "parallel"))]
+    parallel_json_tests::CELLS.with(|n| n.set(n.get() + 1));
     if dict::is_inline(id) {
         crate::json::inline_int_json(s, id - dict::INLINE_BASE);
     } else if is_local(id) {
@@ -232,6 +248,32 @@ pub(super) fn write_store_id_json(graph: &Graph, id: Id, s: &mut String) {
             }
             parts => crate::json::parts_to_json(s, parts),
         }
+    }
+}
+
+// Byte ranges refer only to the current output string. A repeated ID
+// within that fragment needs neither a dictionary lookup nor escaping.
+const RECENT_TERMS: usize = 64;
+type RecentTerm = Option<(Id, usize, usize)>;
+
+#[inline]
+fn write_recent_term(
+    out: &mut String,
+    id: Id,
+    recent: &mut [RecentTerm],
+    write: impl FnOnce(&mut String),
+) {
+    let slot = recent.get_mut(id as usize % RECENT_TERMS);
+    if let Some(&Some((cached, start, end))) = slot.as_deref() {
+        if cached == id {
+            out.extend_from_within(start..end);
+            return;
+        }
+    }
+    let start = out.len();
+    write(out);
+    if let Some(slot) = slot {
+        *slot = Some((id, start, out.len()));
     }
 }
 
@@ -333,32 +375,17 @@ pub(super) fn single_pattern_scan_json_emit(
         return Some(());
     }
 
-    // Sorted scans repeat subjects and predicates. Remember offsets into
-    // the current chunk so a repeated id needs no dictionary lookup or
-    // escaping. A slot collision just replaces the older id.
-    const SLOTS: usize = 64;
-    let write_row = |spo: [Id; 3], s: &mut String, recent: &mut [Option<(Id, usize, usize)>]| {
+    let write_row = |spo: [Id; 3], s: &mut String, recent: &mut [RecentTerm]| {
         s.push('{');
         for (key, c) in &cols {
             s.push_str(key);
             let id = spo[*c];
-            let slot = recent.get_mut(id as usize % SLOTS);
-            if let Some(&Some((cached, start, end))) = slot.as_deref() {
-                if cached == id {
-                    s.extend_from_within(start..end);
-                    continue;
-                }
-            }
-            let start = s.len();
-            write_store_id_json(graph, id, s);
-            if let Some(slot) = slot {
-                *slot = Some((id, start, s.len()));
-            }
+            write_recent_term(s, id, recent, |s| write_store_id_json(graph, id, s));
         }
         s.push('}');
     };
 
-    let mut recent = [None; SLOTS];
+    let mut recent = [None; RECENT_TERMS];
     let mut s = head;
     let mut written = 0;
     let mut write_batch = |scan: sparq_core::store::Scan<'_>| {
@@ -548,7 +575,7 @@ pub fn eval_select_json_emit(
     }
     head.push_str("]},\"results\":{\"bindings\":[");
 
-    let write_row = |row: &Row, s: &mut String| {
+    let write_row = |row: &Row, s: &mut String, recent: &mut [RecentTerm]| {
         s.push('{');
         let mut first = true;
         for (vi, &col) in col_of.iter().enumerate() {
@@ -564,7 +591,7 @@ pub fn eval_select_json_emit(
             s.push('"');
             crate::json::escape_into(s, out_vars[vi].as_str());
             s.push_str("\":");
-            write_id_json(graph, &local, id, s);
+            write_recent_term(s, id, recent, |s| write_id_json(graph, &local, id, s));
         }
         s.push('}');
     };
@@ -600,11 +627,13 @@ pub fn eval_select_json_emit(
                     return String::new();
                 }
                 let mut f = String::new();
+                // Offsets belong to this fragment and never cross a flush boundary.
+                let mut recent = [None; RECENT_TERMS];
                 for (k, row) in rows.iter().enumerate() {
                     if k > 0 {
                         f.push(',');
                     }
-                    write_row(row, &mut f);
+                    write_row(row, &mut f, &mut recent);
                 }
                 f
             })
@@ -624,8 +653,12 @@ pub fn eval_select_json_emit(
             }
             wrote = true;
             s.push_str(&f);
-            if flush.is_some_and(|n| s.len() >= n) && emit(std::mem::take(&mut s)).is_break() {
-                return Ok(());
+            if flush.is_some_and(|n| s.len() >= n) {
+                // The previous sink call may have cancelled the query.
+                budget::check(bindings.rows.len())?;
+                if emit(std::mem::take(&mut s)).is_break() {
+                    return Ok(());
+                }
             }
         }
         // Post-serialization gate: a deadline that fell due (or a cancellation raised)
@@ -644,7 +677,7 @@ pub fn eval_select_json_emit(
         if i > 0 {
             s.push(',');
         }
-        write_row(row, &mut s);
+        write_row(row, &mut s, &mut []);
         if flush.is_some_and(|n| s.len() >= n) && emit(std::mem::take(&mut s)).is_break() {
             return Ok(());
         }
@@ -691,7 +724,11 @@ pub fn eval_ask(graph: &Graph, pattern: &GraphPattern) -> Result<bool, String> {
         budget::check(b.rows.len())?;
         return Ok(!b.rows.is_empty());
     }
-    let sliced = GraphPattern::Slice { inner: Box::new(simplified), start: 0, length: Some(1) };
+    let sliced = GraphPattern::Slice {
+        inner: Box::new(simplified),
+        start: 0,
+        length: Some(1),
+    };
     let b = eval_query_root(graph, &mut local, &sliced)?;
     budget::check(b.rows.len())?;
     Ok(!b.rows.is_empty())
@@ -876,6 +913,42 @@ mod lazy_scan_tests {
         })
         .unwrap();
         (body, INPUT.get().0)
+    }
+
+    #[test]
+    fn repeated_terms_require_an_exact_id_even_after_a_collision() {
+        let graph = Graph::load_str(r#"<http://ex/s> <http://ex/p> "stored" ."#, "turtle").unwrap();
+        let store = graph
+            .dict()
+            .lookup(&Term::Literal(Literal::new_simple_literal("stored")));
+        assert_ne!(store, NO_ID);
+        let mut local = LocalVocab::for_dataset(&graph);
+        let computed = local.intern(Term::Literal(Literal::new_simple_literal(
+            "Ω\n\"".repeat(100),
+        )));
+        let inline = dict::INLINE_BASE;
+        let ids = [
+            store, store, inline, computed, computed, inline, inline, store,
+        ];
+        let mut expected = String::new();
+        for id in ids {
+            write_id_json(&graph, &local, id, &mut expected);
+        }
+        // The local and inline IDs compete for one slot. The stored
+        // term survives in another, even as the string grows.
+        for (slots, misses) in [(0, ids.len()), (RECENT_TERMS, 4)] {
+            let mut recent = vec![None; slots];
+            let mut actual = String::new();
+            let mut writes = 0;
+            for id in ids {
+                write_recent_term(&mut actual, id, &mut recent, |s| {
+                    writes += 1;
+                    write_id_json(&graph, &local, id, s);
+                });
+            }
+            assert_eq!(actual, expected);
+            assert_eq!(writes, misses);
+        }
     }
 
     #[test]
@@ -1153,6 +1226,148 @@ fn prepared_predicate_filters_keep_the_bound_subject_and_projected_bag() {
             crate::query_prepared_with_budget(&updated, &prepared, &general).unwrap();
             assert_eq!(lookups, bind_join_run_grouping::take_observed(), "{q}");
             assert_eq!(bag(pending), expected, "{q}");
+        }
+    }
+}
+
+#[cfg(all(test, feature = "parallel"))]
+mod parallel_json_tests {
+    use super::*;
+    use crate::{query_json_stream_with_budget, QueryBudget};
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    thread_local! {
+        pub(super) static CELLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn materialised_json() -> (Graph, String, String, usize) {
+        let graph = Graph::load_str(
+            r#"<http://ex/s> <http://ex/p> "line\n\"quote\""@en ."#,
+            "turtle",
+        )
+        .unwrap();
+        // A non-divisible tail, unbound cells on either side of a bound
+        // variable, escaped data, local terms, and a UTF-8 variable name.
+        let values = (0..255).map(|n| format!(" {n}")).collect::<String>();
+        let q = format!(
+            "SELECT ?missing ?é ?x ?y ?last WHERE {{
+                ?s ?p ?é VALUES ?x {{ UNDEF {values} \"local\" }} VALUES ?y {{ 1 {values} UNDEF }}
+            }}"
+        );
+        let result = crate::query(&graph, &q).unwrap();
+        assert_eq!(result.len(), 257 * 257);
+        assert!(result.len() >= PAR_THRESHOLD);
+        let expected = crate::json::to_sparql_json(&result);
+        let bound = result.rows.iter().flatten().flatten().count();
+        (graph, q, expected, bound)
+    }
+
+    #[test]
+    fn other_streams_finish_encoding_on_the_pool_while_a_sink_is_busy() {
+        let (graph, q, expected, bound) = materialised_json();
+        assert!(crate::query_json(&graph, &q).unwrap() == expected);
+        // An active evaluation capacity keeps serialization sequential.
+        let serial = QueryBudget {
+            strict_numeric_capacity: true,
+            ..QueryBudget::unlimited()
+        };
+        CELLS.set(0);
+        let chunks = crate::query_json_chunks_with_budget(&graph, &q, &serial).unwrap();
+        assert!(chunks.concat() == expected);
+        assert_eq!(CELLS.get(), bound);
+
+        let budget = QueryBudget::unlimited();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+
+        let stream = || {
+            let mut body = String::new();
+            CELLS.set(0);
+            query_json_stream_with_budget(&graph, &q, &budget, |chunk| {
+                // A worker may help with the initial fan-out. After delivery
+                // starts, neither kind of caller should encode cells inline.
+                if body.is_empty() && rayon::current_thread_index().is_some() {
+                    CELLS.set(0);
+                }
+                body.push_str(&chunk);
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+            assert!(body == expected, "different solution order or bytes");
+            CELLS.get()
+        };
+
+        // Keep the outer sink on the stack while both kinds of caller run.
+        // Its final callback still holds any stream-lifetime resources.
+        let mut inline = None;
+        query_json_stream_with_budget(&graph, &q, &budget, |chunk| {
+            if chunk.ends_with("]}}") {
+                inline = Some((stream(), pool.install(stream)));
+            }
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(inline, Some((0, 0)), "inline cells (external, Rayon)");
+    }
+
+    #[test]
+    fn parallel_batches_preserve_json_bytes_and_stop_at_cancel() {
+        let (graph, q, expected, bound) = materialised_json();
+        for workers in [1, 3] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                CELLS.set(0);
+                let mut body = String::new();
+                let mut chunks = 0;
+                query_json_stream_with_budget(&graph, &q, &QueryBudget::unlimited(), |chunk| {
+                    chunks += 1;
+                    body.push_str(&chunk);
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+                assert!(chunks > 2);
+                assert!(body == expected, "different solution order or bytes");
+                if workers == 1 {
+                    // Every worker call was on this thread. Repetitions
+                    // must bypass the term writer inside each fragment.
+                    assert!((1..bound).contains(&CELLS.get()));
+                }
+
+                // All fragments are ready, but cancellation must stop delivery.
+                for stop in [1, 2] {
+                    let flag = Arc::new(AtomicBool::new(false));
+                    let budget = QueryBudget::cancelled_by(flag.clone());
+                    let mut prefix = String::new();
+                    let mut emitted = 0;
+                    let error = query_json_stream_with_budget(&graph, &q, &budget, |chunk| {
+                        emitted += 1;
+                        prefix.push_str(&chunk);
+                        if emitted == stop {
+                            flag.store(true, Ordering::Relaxed);
+                        }
+                        ControlFlow::Continue(())
+                    })
+                    .unwrap_err();
+                    assert_eq!(error, "query budget exceeded (cancelled)");
+                    assert_eq!(emitted, stop, "delivered more fragments after cancellation");
+                    assert!(expected.starts_with(&prefix));
+                    assert!(!prefix.ends_with("]}}"));
+                }
+                let mut calls = 0;
+                query_json_stream_with_budget(&graph, &q, &QueryBudget::unlimited(), |_| {
+                    calls += 1;
+                    ControlFlow::Break(())
+                })
+                .unwrap();
+                assert_eq!(calls, 1);
+            });
         }
     }
 }

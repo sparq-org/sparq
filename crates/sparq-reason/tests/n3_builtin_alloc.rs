@@ -431,6 +431,23 @@ fn cases() -> Vec<Case> {
             K * SMALL,
             SUBSTITUTION,
         ),
+        // The join should size the borrowed pattern even when it has no variables.
+        // The control short-circuits before reaching the same large operand.
+        checked(
+            Check::Allocated,
+            case(
+                "compound join operand",
+                ":a :kind :publication.\n".into(),
+                &format!(
+                    r#"{{ ?d :kind :publication. ?d :accepts (:v1 "{y}") }} => {{ ?d :out true }}."#
+                ),
+                &format!(
+                    r#"{{ ?d :kind :missing. ?d :accepts (:v1 "{y}") }} => {{ ?d :out true }}."#
+                ),
+                BIG,
+                SUBSTITUTION,
+            ),
+        ),
         case(
             "conclusion",
             small.clone(),

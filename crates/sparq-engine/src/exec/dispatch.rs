@@ -24,7 +24,7 @@ fn eval_modifiers(
     let _query_now = query_now::scope();
     match p {
         GraphPattern::Project { inner, variables } => {
-            let b = eval_modified(graph, local, inner)?;
+            let b = eval_project_input(graph, local, inner, variables)?;
             Ok(project_bindings(b, variables))
         }
         GraphPattern::Distinct { inner } => {
@@ -1653,7 +1653,13 @@ fn try_capped(
                     // This untraced BGP is already flat. Borrow it for the
                     // ordinary plan, retaining the operator's budget checks.
                     budget::check(0)?;
-                    direct = Some(eval_flat_conjunctive(graph, local, patterns, Vec::new())?);
+                    direct = Some(eval_flat_conjunctive(
+                        graph,
+                        local,
+                        patterns,
+                        Vec::new(),
+                        None,
+                    )?);
                     false
                 }
                 G::Bgp { .. } | G::Join { .. } | G::Union { .. } | G::Filter { .. } | G::Path { .. } => true,
@@ -2771,12 +2777,12 @@ fn eval_graph_pattern_inner(
     graph: &Graph, local: &mut LocalVocab, p: &GraphPattern, minus_operand: bool,
 ) -> Result<Bindings, String> {
     if !local.substitute_exists_domains {
-        return eval_graph_pattern_unsubstituted(graph, local, p);
+        return eval_graph_pattern_unsubstituted(graph, local, p, None);
     }
     let bindings = if exists_domain::independent_projected_set(p, &local.correlation, minus_operand) {
         exists_domain::eval_projected_set(graph, local, p)?
     } else {
-        eval_graph_pattern_unsubstituted(graph, local, p)?
+        eval_graph_pattern_unsubstituted(graph, local, p, None)?
     };
     // Charge the materialized intermediate before capture filtering and
     // projection reduce it. Tracing then sees the actual substituted output.
@@ -2784,7 +2790,12 @@ fn eval_graph_pattern_inner(
     Ok(exists_domain::restrict(graph, local, bindings))
 }
 
-pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalVocab, p: &GraphPattern) -> Result<Bindings, String> {
+fn eval_graph_pattern_unsubstituted(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    p: &GraphPattern,
+    projection: Option<&[Variable]>,
+) -> Result<Bindings, String> {
     budget::check(0)?; // coarse cooperative cancellation: once per operator entry
     if !local.substitute_exists_domains && is_conjunctive(p) {
         let mut patterns = Vec::new();
@@ -2800,7 +2811,7 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
         if let Some(b) = eqjoin::try_eq_component_join(graph, local, &patterns, &filters)? {
             return Ok(b);
         }
-        return eval_flat_conjunctive(graph, local, &patterns, filters);
+        return eval_flat_conjunctive(graph, local, &patterns, filters, projection);
     }
     match p {
         GraphPattern::Bgp { patterns } => eval_bgp(graph, patterns),
@@ -2978,6 +2989,45 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
     }
 }
 
+/// Pass the projection only to its immediate input. A modifier between
+/// them, or a correlated EXISTS, may still read columns outside SELECT.
+fn eval_project_input(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    inner: &GraphPattern,
+    _vars: &[Variable],
+) -> Result<Bindings, String> {
+    #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
+    if !local.substitute_exists_domains
+        && matches!(
+            inner,
+            GraphPattern::Bgp { .. } | GraphPattern::Filter { .. } | GraphPattern::Join { .. }
+        )
+    {
+        return eval_operator(graph, inner, &[], || {
+            eval_graph_pattern_unsubstituted(graph, local, inner, Some(_vars))
+        });
+    }
+    eval_modified(graph, local, inner)
+}
+
+/// Keep the full width for working-set accounting. A residual filter
+/// must be evaluable using only projected variables.
+#[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
+fn can_narrow_join(patterns: &[TriplePattern], residual: &[Expression], vars: &[Variable]) -> bool {
+    if vars.len() > Row::new().inline_size()
+        || budget::working_set_limited()
+        || !flat_dp_candidate(patterns)
+    {
+        return false;
+    }
+    if residual.is_empty() {
+        return true;
+    }
+    let visible = vars.iter().cloned().collect();
+    residual.iter().all(|f| filter_scope_ok(f, &visible))
+}
+
 /// Evaluates a flattened conjunctive group (triple `patterns` + group `filters`).
 ///
 /// Extracted VERBATIM from the `is_conjunctive` arm of [`eval_graph_pattern_inner`]
@@ -2991,6 +3041,7 @@ pub(super) fn eval_flat_conjunctive(
     local: &mut LocalVocab,
     patterns: &[TriplePattern],
     filters: Vec<Expression>,
+    projection: Option<&[Variable]>,
 ) -> Result<Bindings, String> {
     let (mut b, residual) = if bgp_uses_binary(patterns) {
         let (pat_filters, residual) = split_sargable(graph, patterns, &filters);
@@ -3000,13 +3051,20 @@ pub(super) fn eval_flat_conjunctive(
         let seeded = eqjoin::try_literal_seed(graph, local, patterns, &pat_filters, &residual)?;
         #[cfg(not(feature = "value-join"))]
         let seeded = None;
-        let bound = match seeded {
-            Some(b) => b,
+        let bound = match (seeded, projection) {
+            (Some(b), _) => b,
+            #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
+            (None, Some(vars)) if can_narrow_join(patterns, &residual, vars) => eval_flat_select(
+                graph,
+                patterns,
+                &pat_filters,
+                BgpOutput::General(Some(vars)),
+            )?,
             // The optional Yannakakis prepass cost-gates the unseeded binary join.
             #[cfg(feature = "yannakakis")]
-            None => eval_bgp_yannakakis(graph, patterns, &pat_filters)?,
+            (None, _) => eval_bgp_yannakakis(graph, patterns, &pat_filters)?,
             #[cfg(not(feature = "yannakakis"))]
-            None => eval_bgp_binary(graph, patterns, &pat_filters)?,
+            (None, _) => eval_bgp_binary(graph, patterns, &pat_filters)?,
         };
         (bound, residual)
     } else {
@@ -3756,5 +3814,59 @@ pub(crate) fn flatten_conjunction(p: &GraphPattern, patterns: &mut Vec<TriplePat
             filters.push(expr.clone());
         }
         _ => unreachable!(),
+    }
+}
+
+#[cfg(all(test, feature = "dp-planner", not(feature = "yannakakis")))]
+#[test]
+fn projected_join_respects_filter_scope_and_budget() {
+    use crate::QueryBudget;
+    use spargebra::{Query, SparqlParser};
+
+    let graph = Graph::load_str(
+        "@prefix x: <http://example.org/> .
+         x:s x:a 1, 3 ; x:b 2, 4 ; x:c 5, 6 ; x:d 7 ; x:e 8 .
+         x:t x:a 1 ; x:b 2 ; x:c 6 ; x:d 7 ; x:e 9 .",
+        "turtle",
+    )
+    .unwrap();
+    for (filter, limited, narrow, count) in [
+        ("", false, true, 9),
+        ("FILTER(?a < ?b)", false, true, 7),
+        ("FILTER(?a < ?b && ?c = 6)", false, false, 4),
+        ("FILTER(?a < ?b)", true, false, 7),
+    ] {
+        let query = format!(
+            "PREFIX x: <http://example.org/> SELECT ?b ?a WHERE {{
+                ?s x:a ?a ; x:b ?b ; x:c ?c ; x:d ?d ; x:e ?e . {filter} }}"
+        );
+        let Query::Select { pattern, .. } = SparqlParser::new().parse_query(&query).unwrap() else {
+            panic!()
+        };
+        let GraphPattern::Project { inner, variables } = &pattern else {
+            panic!()
+        };
+        let budget = QueryBudget {
+            max_bytes: limited.then_some(1 << 20),
+            // Exercise the general SELECT plan even for a plain BGP.
+            ..QueryBudget::cancelled_by(Default::default())
+        };
+        budget::with_budget(&budget, || {
+            let mut local = LocalVocab::for_dataset(&graph);
+            let full = eval_graph_pattern(&graph, &mut local, inner).unwrap();
+            assert_eq!(full.vars.len(), 6);
+            let expected = project_bindings(full, variables);
+            assert_eq!(expected.rows.len(), count);
+            let input = eval_project_input(&graph, &mut local, inner, variables).unwrap();
+            assert_eq!(input.rows.iter().all(|row| !row.spilled()), narrow);
+            assert_eq!(project_bindings(input, variables).rows, expected.rows);
+            let actual = eval_modified(&graph, &mut local, &pattern).unwrap();
+            assert_eq!(actual.vars, expected.vars);
+            assert_eq!(actual.rows, expected.rows);
+        });
+        NARROW_JOINS.set(0);
+        let result = crate::query_with_budget(&graph, &query, &budget).unwrap();
+        assert_eq!(NARROW_JOINS.get(), usize::from(narrow));
+        assert_eq!(result.rows.len(), count);
     }
 }
