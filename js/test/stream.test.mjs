@@ -645,18 +645,55 @@ test('empty bindings preserve multiplicity and let nonempty rows share a layout'
   }
 });
 
+function optionalRows(position, run) {
+  return Array.from({ length: 160 }, (_, i) => {
+    const fields = [
+      ['s', { type: 'uri', value: 'urn:' + i }],
+      ['o', { type: 'literal', value: String(i), datatype: 'urn:int' }],
+    ];
+    if ((Math.floor(i / run) + position) % 2) {
+      fields.splice(position, 0, ['x.', { type: 'literal', value: 'نص', 'xml:lang': 'ar', 'its:dir': 'rtl' }]);
+    }
+    return Object.fromEntries(fields);
+  });
+}
+
+function checkProjectionRows(t, rows, duplicateAt) {
+  const doc = bindingsDoc(rows);
+  const { result, parsed, matches, groups } = trackBatch(t, doc);
+  assert.deepEqual(result, rows);
+  assert.deepEqual(parsed, []);
+  const decoded = rdfRowsParser((row, size) => [size, Object.entries(row)]).push(doc);
+  assert.deepEqual(decoded, rows.map(row => [Object.keys(row).length, Object.entries(row).map(
+    ([name, term]) => [name, term.type === 'uri' ? term.value : termFromSparqlJson(term)],
+  )]));
+  for (const index of duplicateAt) {
+    const original = JSON.stringify(rows[index]);
+    const duplicate = original.replace('"o":', '"s":');
+    checkFallback(t, doc.replace(original, duplicate), JSON.stringify(rows.slice(index)).replace(original, duplicate));
+  }
+  return { matches, groups };
+}
+
+test('interleaved projections reuse whole rows and decline unexpected fields', (t) => {
+  for (const [position, run] of [[0, 1], [1, 2], [2, 3]]) {
+    const rows = optionalRows(position, run);
+    rows[40] = {};
+    rows[61] = { ...rows[61], extra: { type: 'bnode', value: 'b' } };
+    rows[62] = { ...rows[62], o: { type: 'literal', value: '語', 'xml:lang': 'ja' } };
+    const { matches } = checkProjectionRows(t, rows, [80, 81, 82]);
+    assert.ok(matches < rows.length * 2, 'reuse both projections even when runs are short');
+  }
+
+  // A successful group interrupts the sequence of width changes.
+  const doc = bindingsDoc(optionalRows(0, 11));
+  const { groups } = trackBatch(t, doc);
+  assert.ok(groups.at(-1)?.index > doc.length / 2, 'keep grouping through later runs');
+});
+
 test('runs of partially bound solutions reuse both layouts and keep the general suffix intact', (t) => {
   for (const position of [0, 1, 2]) {
-    const rows = Array.from({ length: 160 }, (_, i) => {
-      const fields = [
-        ['s', { type: 'uri', value: 'urn:' + i }],
-        ['o', { type: 'literal', value: String(i), datatype: 'urn:int' }],
-      ];
-      if ((Math.floor(i / 16) + position) % 2) {
-        fields.splice(position, 0, ['x.', { type: 'literal', value: 'نص', 'xml:lang': 'ar', 'its:dir': 'rtl' }]);
-      }
-      return Object.fromEntries(fields);
-    });
+    const rows = optionalRows(position, 16);
     const other = { other: { type: 'bnode', value: 'blank' } };
     rows[6] = other; // An isolated change must not displace the first layout.
     for (const i of [10, 11]) {
@@ -665,24 +702,11 @@ test('runs of partially bound solutions reuse both layouts and keep the general 
     }
     rows[67] = {};
     rows.fill(other, 80, 96); // A third layout stays on the field parser.
-    const doc = bindingsDoc(rows);
-    const { result, parsed, groups } = trackBatch(t, doc);
-    assert.deepEqual(result, rows);
-    assert.deepEqual(parsed, []);
+    const { groups } = checkProjectionRows(t, rows, [20, 39, 99]);
     const widths = groups.map(group => Object.keys(JSON.parse('[{' + group[0] + '}]')[0]).length);
     assert.deepEqual(new Set(widths), new Set([2, 3]));
     const runs = widths.filter((width, index) => width !== widths[index - 1]);
     assert.deepEqual(runs.slice(0, 3), [0, 16, 32].map(i => Object.keys(rows[i]).length));
-    const decoded = rdfRowsParser((row, size) => [size, Object.entries(row)]).push(doc);
-    assert.deepEqual(decoded, rows.map(row => [Object.keys(row).length, Object.entries(row).map(
-      ([name, term]) => [name, term.type === 'uri' ? term.value : termFromSparqlJson(term)],
-    )]));
-
-    for (const index of [20, 39, 99]) {
-      const original = JSON.stringify(rows[index]);
-      const duplicate = original.replace('"o":', '"s":');
-      checkFallback(t, doc.replace(original, duplicate), JSON.stringify(rows.slice(index)).replace(original, duplicate));
-    }
   }
 });
 

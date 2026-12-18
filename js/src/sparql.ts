@@ -97,6 +97,12 @@ interface CompactField {
   lastKindChange: number;
 }
 
+// A short tail or mismatch leaves the parser at the start of the row.
+function rowPattern(layout: CompactField[], count: number): RegExp {
+  const fields = layout.map(col => col.pattern.source).join(',');
+  return new RegExp(Array(count).fill(fields).join('\\},\\{') + '(?=\\})', 'y');
+}
+
 function capturedTerm<T, Row>(
   field: CompactField, match: RegExpExecArray, start: number, decode: CompactDecoder<T, Row>,
 ): T {
@@ -157,6 +163,8 @@ function parseRowBatch<T, Row>(
   let discoveringLayout = true;
   let repeated: RegExp | undefined;
   let previousSize = 0;
+  let widthChanges = 0;
+  let rowsPerMatch = groupSize;
   let alternate: { pattern: RegExp; layout: CompactField[] } | undefined;
   const rows: (Row | JsonRow)[] = [];
   batch: while (compact && buf[start] === '{') {
@@ -236,11 +244,19 @@ function parseRowBatch<T, Row>(
     }
     if (i === end) return rows;
 
-    // A run of partially bound rows can have a different projection. Keep
-    // the verified group for when it returns, and learn at most one more.
-    // Group matches and empty rows both reset the consecutive width check.
+    // Group matches and empty rows end a run of individual field checks.
+    if (!size) widthChanges = 0;
+    else if (previousSize && previousSize !== size) widthChanges++;
     const canGroup = size > 0 && i - start <= maxLayout && end - i >= 4096;
-    if (canGroup && repeated && !alternate && size !== layout.length && size === previousSize) {
+    const interleaved = rowsPerMatch > 1 && widthChanges >= groupSize;
+    if (canGroup && repeated && size !== layout.length && (interleaved || (!alternate && size === previousSize))) {
+      // Keep a verified projection and learn the other. If widths keep
+      // changing without a group hit, match one complete row at a time
+      // for the rest of this batch, still using only two layouts.
+      if (interleaved) {
+        rowsPerMatch = 1;
+        repeated = rowPattern(layout, rowsPerMatch);
+      }
       alternate = { pattern: repeated, layout };
       layout = [];
       discoveringLayout = true;
@@ -251,11 +267,7 @@ function parseRowBatch<T, Row>(
         discoveringLayout = false;
         if (size !== layout.length) layout.length = 0;
       } else if (canGroup && matching && size === layout.length) {
-        const fields = layout.map(col => col.pattern.source);
-        // Share a match array across adjacent rows. A short tail or any
-        // mismatch leaves the field parser at the start of the group.
-        const group = Array(groupSize).fill(fields.join(',')).join('\\},\\{');
-        repeated = new RegExp(group + '(?=\\})', 'y');
+        repeated = rowPattern(layout, rowsPerMatch);
       }
     }
     previousSize = size;
