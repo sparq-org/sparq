@@ -1052,7 +1052,9 @@ impl<'a> Validator<'a> {
         let shape = &self.shapes.shapes[sid];
         let (severity, messages) = match &self.active_meta {
             Some(meta) => (
-                meta.severity.clone().unwrap_or_else(|| shape.severity.clone()),
+                meta.severity
+                    .clone()
+                    .unwrap_or_else(|| shape.severity.clone()),
                 if meta.messages.is_empty() {
                     shape.messages.clone()
                 } else {
@@ -1467,9 +1469,9 @@ impl<'a> Validator<'a> {
                 });
                 for v in values {
                     let ok = match (&closures, fid) {
-                        (Some(cs), Some(f)) => self.value_id(focus, f, v).is_some_and(|vid| {
-                            cs.iter().any(|c| self.instance_in_closure(vid, c))
-                        }),
+                        (Some(cs), Some(f)) => self
+                            .value_id(focus, f, v)
+                            .is_some_and(|vid| cs.iter().any(|c| self.instance_in_closure(vid, c))),
                         _ => classes.iter().any(|cls| self.data.is_instance_of(v, cls)),
                     };
                     if !ok {
@@ -3094,7 +3096,10 @@ fn datatype_ok_id(g: &GraphView, id: Id, dts: &[String]) -> bool {
             value,
             datatype,
             lang,
-        } => dts.iter().any(|dt| dt == datatype) && well_formed_parts(value, datatype, lang.is_some()),
+        } => {
+            dts.iter().any(|dt| dt == datatype)
+                && well_formed_parts(value, datatype, lang.is_some())
+        }
         _ => false,
     }
 }
@@ -3205,14 +3210,7 @@ fn cmp_literals(a: &Literal, b: &Literal) -> Option<Ordering> {
 /// its lexical with one correctly-rounded conversion, whatever its length.
 /// `None` (incomparable, so a validation result) for an ill-typed lexical, such as
 /// `"1.5"^^xsd:integer` or an out-of-range `xsd:byte`, or a `NaN` operand.
-fn cmp_numeric(
-    a: &str,
-    ka: NumKind,
-    da: &str,
-    b: &str,
-    kb: NumKind,
-    db: &str,
-) -> Option<Ordering> {
+fn cmp_numeric(a: &str, ka: NumKind, da: &str, b: &str, kb: NumKind, db: &str) -> Option<Ordering> {
     match ka.max(kb) {
         NumKind::Double => floating::<f64>(a, ka, da)?.partial_cmp(&floating::<f64>(b, kb, db)?),
         NumKind::Float => floating::<f32>(a, ka, da)?.partial_cmp(&floating::<f32>(b, kb, db)?),
@@ -3377,10 +3375,7 @@ fn cmp_temporal(a: &str, da: &str, b: &str, db: &str) -> Option<Ordering> {
             let anchored = format!("1972-12-31T{v}");
             ExactTemporal::of_lit(&anchored, &dt)?;
             Some(match v.strip_prefix("24:00:00") {
-                Some(rest) => format!(
-                    "1972-12-31T00:00:00{}",
-                    rest.trim_start_matches(['.', '0'])
-                ),
+                Some(rest) => format!("1972-12-31T00:00:00{}", rest.trim_start_matches(['.', '0'])),
                 None => anchored,
             })
         };
@@ -3823,10 +3818,8 @@ mod tests {
     #[test]
     fn nested_property_resolves_a_changed_focus() {
         let data = ttl("ex:a a ex:T ; ex:p ex:b ; ex:q 1 .");
-        let shapes = ttl(
-            "ex:S sh:targetClass ex:T ;
-               sh:property [ sh:path ex:p ; sh:property [ sh:path ex:q ; sh:minCount 1 ] ] .",
-        );
+        let shapes = ttl("ex:S sh:targetClass ex:T ;
+               sh:property [ sh:path ex:p ; sh:property [ sh:path ex:q ; sh:minCount 1 ] ] .");
         let before = FOCUS_LOOKUPS.with(Cell::get);
         let report = crate::validate(&data, &shapes);
         assert_eq!(FOCUS_LOOKUPS.with(Cell::get) - before, 1);
@@ -4334,13 +4327,19 @@ mod tests {
         let pairs = [
             ("1970-01-01T04:12:16.1", "1970-01-01T18:12:16.1Z"),
             ("1969-12-31T14:16:40.1", "1970-01-01T04:16:40.1Z"),
-            ("1969-12-31T14:16:40.0000005", "1970-01-01T04:16:40.0000005Z"),
+            (
+                "1969-12-31T14:16:40.0000005",
+                "1970-01-01T04:16:40.0000005Z",
+            ),
         ];
         for (a, b) in pairs {
             assert_eq!(cmp_literals(&lit(a), &lit(b)), None, "{a} vs {b}");
         }
         assert_eq!(
-            cmp_literals(&lit("2000-01-01T00:00:00"), &lit("2000-01-01T14:00:00.0000004Z")),
+            cmp_literals(
+                &lit("2000-01-01T00:00:00"),
+                &lit("2000-01-01T14:00:00.0000004Z")
+            ),
             Some(Ordering::Less),
             "a fraction past the window edge is determinate"
         );

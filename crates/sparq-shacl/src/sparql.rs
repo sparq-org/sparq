@@ -94,8 +94,7 @@ impl PreBindingViolation {
                 "SHACL-SPARQL pre-binding is not defined across a MINUS clause".to_string()
             }
             PreBindingViolation::Values => {
-                "a VALUES table mentions a potentially pre-bound variable"
-                    .to_string()
+                "a VALUES table mentions a potentially pre-bound variable".to_string()
             }
             PreBindingViolation::Service => {
                 "a SERVICE clause cannot be evaluated under SHACL pre-binding".to_string()
@@ -825,10 +824,7 @@ impl PreparedSelectExpr {
         foci: &[Term],
     ) -> FxHashMap<Term, Vec<Term>> {
         let mut grouped: FxHashMap<Term, Vec<Term>> = FxHashMap::default();
-        let ground: Vec<&Term> = foci
-            .iter()
-            .filter(|f| is_ground(f))
-            .collect();
+        let ground: Vec<&Term> = foci.iter().filter(|f| is_ground(f)).collect();
         for f in &ground {
             grouped.entry((*f).clone()).or_default();
         }
@@ -936,7 +932,13 @@ pub(crate) fn construct_bound(
     query: &Query,
     bindings: &[Binding],
 ) -> Result<Vec<oxrdf::Triple>, String> {
-    let Query::Construct { template, dataset, pattern, base_iri } = query else {
+    let Query::Construct {
+        template,
+        dataset,
+        pattern,
+        base_iri,
+    } = query
+    else {
         return Err("Expected CONSTRUCT".into());
     };
     let bound = Query::Construct {
@@ -1581,9 +1583,14 @@ fn push_values_down(pattern: &GraphPattern, values: &GraphPattern) -> GraphPatte
                 inner: Box::new(push_values_down(inner, values)),
             };
             if matches!(name, spargebra::term::NamedNodePattern::Variable(_)) {
-                GraphPattern::Join { left: Box::new(values.clone()), right: Box::new(graph) }
-            } else { graph }
-        },
+                GraphPattern::Join {
+                    left: Box::new(values.clone()),
+                    right: Box::new(graph),
+                }
+            } else {
+                graph
+            }
+        }
         // Both sides of OPTIONAL receive the same pre-binding table.
         GraphPattern::LeftJoin {
             left,
@@ -2600,7 +2607,11 @@ mod tests {
         let data = graph(DATA);
         let query = SparqlParser::new().parse_query(ask).unwrap();
         let this = Term::NamedNode(NamedNode::new("http://example.org/alice").unwrap());
-        ask_violates(&query.clone().into(), &data, &[("this", &this), ("value", value)])
+        ask_violates(
+            &query.clone().into(),
+            &data,
+            &[("this", &this), ("value", value)],
+        )
     }
 
     #[test]
@@ -3264,7 +3275,11 @@ mod tests {
         let before = exec_count();
         let grouped = expr.eval_batch(&data, &foci);
         // Anti-vacuity: 4 foci → 1 execution, not 4.
-        assert_eq!(exec_count() - before, 1, "eval_batch must fire exactly once");
+        assert_eq!(
+            exec_count() - before,
+            1,
+            "eval_batch must fire exactly once"
+        );
         // Every expressible focus gets an entry; each has its color literal.
         assert_eq!(grouped.len(), 4);
         assert_eq!(
@@ -3369,9 +3384,7 @@ mod tests {
             Err(PreBindingViolation::Values)
         );
         assert_eq!(
-            check_select(
-                "SELECT $this WHERE { $this ?x ?any . SERVICE <http://e/> { ?a ?b ?c } }"
-            ),
+            check_select("SELECT $this WHERE { $this ?x ?any . SERVICE <http://e/> { ?a ?b ?c } }"),
             Err(PreBindingViolation::Service)
         );
     }
@@ -3425,7 +3438,8 @@ mod tests {
     #[test]
     fn pre_binding_accepts_subselect_dropping_this() {
         // SHACL 1.2 permits a sub-SELECT that hides the pre-bound variable.
-        let q = "SELECT $this WHERE { $this ?x ?any . { SELECT ?other ?b WHERE { ?other ?b ?c } } }";
+        let q =
+            "SELECT $this WHERE { $this ?x ?any . { SELECT ?other ?b WHERE { ?other ?b ?c } } }";
         assert_eq!(check_select(q), Ok(()));
         // The table reaches the inner BGP without expanding SELECT *'s projection.
         let star = "SELECT $this WHERE { { SELECT * WHERE { FILTER ($this = <http://e/x>) } } }";
@@ -3453,7 +3467,9 @@ mod tests {
             Ok(())
         );
         assert_eq!(
-            check_select("SELECT $this WHERE { BIND ($this AS ?that) FILTER (?that = <http://e/x>) }"),
+            check_select(
+                "SELECT $this WHERE { BIND ($this AS ?that) FILTER (?that = <http://e/x>) }"
+            ),
             Ok(())
         );
         assert_eq!(
@@ -3851,11 +3867,18 @@ mod tests {
 mod version_tests {
     use super::*;
     fn record(focus: &Term) -> ValidationResult {
-        ValidationResult { focus_node: focus.clone(), path: None, value: None,
-            source_shape: focus.clone(), source_constraint: None,
+        ValidationResult {
+            focus_node: focus.clone(),
+            path: None,
+            value: None,
+            source_shape: focus.clone(),
+            source_constraint: None,
             source_component: crate::model::sh("SPARQLConstraintComponent"),
-            severity: crate::model::sh("Violation"), messages: vec![],
-            default_message: String::new(), details: vec![] }
+            severity: crate::model::sh("Violation"),
+            messages: vec![],
+            default_message: String::new(),
+            details: vec![],
+        }
     }
     #[test]
     fn all_prebinding_paths_preserve_version_ebv() {
@@ -3867,10 +3890,21 @@ mod version_tests {
             let expr = PreparedSelectExpr::build_select("", &text).unwrap();
             assert_eq!(expr.eval(&graph, &focus).len(), count);
             assert_eq!(expr.eval_target(&graph).len(), count);
-            assert_eq!(expr.eval_batch(&graph, std::slice::from_ref(&focus))[&focus].len(), count);
+            assert_eq!(
+                expr.eval_batch(&graph, std::slice::from_ref(&focus))[&focus].len(),
+                count
+            );
             let select = format!("VERSION '{label}' SELECT ?this WHERE {{{body}}}");
-            let constraint = SparqlConstraint { current_shape: None, node: focus.clone(), select: select.clone(),
-                prefixes: String::new(), message: None, severity: None, deactivated: false, prepared: None };
+            let constraint = SparqlConstraint {
+                current_shape: None,
+                node: focus.clone(),
+                select: select.clone(),
+                prefixes: String::new(),
+                message: None,
+                severity: None,
+                deactivated: false,
+                prepared: None,
+            };
             let prepared = PreparedSparql::build(&constraint).unwrap().unwrap();
             let mut out = Vec::new();
             prepared.evaluate(&graph, &focus, &constraint, |_| record(&focus), &mut out);
@@ -3878,7 +3912,11 @@ mod version_tests {
             let batched =
                 prepared.evaluate_batch(&graph, std::slice::from_ref(&focus), &constraint, false);
             assert_eq!(batched.groups()[&focus].results.len(), count);
-            let PreparedValidator::Select(query) = PreparedValidator::build(&select, false).unwrap() else { panic!("SELECT validator") };
+            let PreparedValidator::Select(query) =
+                PreparedValidator::build(&select, false).unwrap()
+            else {
+                panic!("SELECT validator")
+            };
             out.clear();
             select_validate(
                 &query,
@@ -3891,11 +3929,21 @@ mod version_tests {
             );
             assert_eq!(out.len(), count);
             let ask = format!("VERSION '{label}' ASK {{{body}}}");
-            let PreparedValidator::Ask(query) = PreparedValidator::build(&ask, true).unwrap() else { panic!("ASK validator") };
-            assert_eq!(ask_violates(&query, &graph, &[("this", &focus)]), count == 0);
+            let PreparedValidator::Ask(query) = PreparedValidator::build(&ask, true).unwrap()
+            else {
+                panic!("ASK validator")
+            };
+            assert_eq!(
+                ask_violates(&query, &graph, &[("this", &focus)]),
+                count == 0
+            );
         }
         for prefix in ["VERSION 'bogus'", "VERSION '1.1' VERSION '1.2'"] {
-            assert!(PreparedSelectExpr::build_select("", &format!("{prefix} SELECT ?this WHERE {{}}")).is_none());
+            assert!(PreparedSelectExpr::build_select(
+                "",
+                &format!("{prefix} SELECT ?this WHERE {{}}")
+            )
+            .is_none());
             assert!(PreparedValidator::build(&format!("{prefix} ASK {{}}"), true).is_none());
         }
     }
