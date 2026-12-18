@@ -3854,7 +3854,8 @@ fn projected_join_respects_filter_scope_and_budget() {
         };
         let budget = QueryBudget {
             max_bytes: limited.then_some(1 << 20),
-            ..QueryBudget::unlimited()
+            // Exercise the general SELECT plan even for a plain BGP.
+            ..QueryBudget::cancelled_by(Default::default())
         };
         budget::with_budget(&budget, || {
             let mut local = LocalVocab::for_dataset(&graph);
@@ -3869,5 +3870,9 @@ fn projected_join_respects_filter_scope_and_budget() {
             assert_eq!(actual.vars, expected.vars);
             assert_eq!(actual.rows, expected.rows);
         });
+        NARROW_JOINS.set(0);
+        let result = crate::query_with_budget(&graph, &query, &budget).unwrap();
+        assert_eq!(NARROW_JOINS.get(), usize::from(narrow));
+        assert_eq!(result.rows.len(), count);
     }
 }

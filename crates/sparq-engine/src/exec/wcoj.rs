@@ -587,10 +587,12 @@ fn try_indexed_probe(
     if snap.0.working_set_limited()
         || rayon::current_num_threads() == 1
         || distinct == 0
-        || build.len() / 2 < distinct
+        || build.len() / 4 < distinct
     {
         return None;
     }
+    #[cfg(test)]
+    indexed_probe_tests::INDEXED_PROBES.set(indexed_probe_tests::INDEXED_PROBES.get() + 1);
     // The parallel collector preserves probe order. Each nonempty posting
     // occupies one contiguous range, with its indices already in build order.
     let runs = probe
@@ -959,6 +961,37 @@ mod indexed_probe_tests {
             .unwrap()
     }
 
+    thread_local! {
+        pub(super) static INDEXED_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn select_uses_indexed_probe_and_parallel_projection() {
+        let graph = Graph::load_str("", "turtle").unwrap();
+        // The product probes a repeated key. OFFSET keeps the final answer
+        // small without limiting either the probe or the projection.
+        let query = format!(
+            "SELECT ?v ?b WHERE {{
+                VALUES ?k {{ {} }} VALUES ?v {{ {} }}
+                VALUES (?k ?b) {{ (1 2) (1 3) (1 4) (1 5) }}
+            }} OFFSET 262140",
+            "1 ".repeat(256),
+            (0..256).map(|v| format!(" {v}")).collect::<String>()
+        );
+        let run = |workers| {
+            pool(workers).install(|| {
+                INDEXED_PROBES.set(0);
+                PARALLEL_PROJECTS.set(0);
+                let answer = crate::query(&graph, &query).unwrap();
+                assert_eq!(INDEXED_PROBES.get(), usize::from(workers > 1));
+                assert_eq!(PARALLEL_PROJECTS.get(), usize::from(workers > 1));
+                assert_eq!(answer.rows.len(), 4);
+                answer.rows
+            })
+        };
+        assert_eq!(run(2), run(1));
+    }
+
     fn serial(
         build: &[Row],
         probe: &[Row],
@@ -1053,6 +1086,8 @@ mod indexed_probe_tests {
         for (threads, repeats, limits, eligible) in [
             (2, 4, &free, true),
             (1, 4, &free, false),
+            (2, 3, &free, false),
+            (2, 2, &free, false),
             (2, 1, &free, false),
             (2, 0, &free, false),
             (2, 4, &rows, false),
