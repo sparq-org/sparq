@@ -682,7 +682,10 @@ pub(super) fn hash_join_ref(left: &Bindings, right: &Bindings) -> Bindings {
     // The join column layout for the shared substrate kernel: `key_cols` are the (build, probe)
     // shared-variable index pairs (the equi-join key); the probe-only columns are appended after
     // the build row. Both probe paths share the substrate lookup and row layout.
-    let keys = sjoin::JoinKeys { key_cols: shared, right_only: probe_only };
+    let keys = sjoin::JoinKeys {
+        key_cols: shared,
+        right_only: probe_only,
+    };
     // Build phase. Above PAR_THRESHOLD the build is radix-partitioned (Tier-1 #5 of
     // research/parallelism-scaling.md): rows are tagged with their key-hash partition in
     // parallel, then each partition builds its private map lock-free. Within a partition rows

@@ -1653,7 +1653,13 @@ fn try_capped(
                     // This untraced BGP is already flat. Borrow it for the
                     // ordinary plan, retaining the operator's budget checks.
                     budget::check(0)?;
-                    direct = Some(eval_flat_conjunctive(graph, local, patterns, Vec::new(), None)?);
+                    direct = Some(eval_flat_conjunctive(
+                        graph,
+                        local,
+                        patterns,
+                        Vec::new(),
+                        None,
+                    )?);
                     false
                 }
                 G::Bgp { .. } | G::Join { .. } | G::Union { .. } | G::Filter { .. } | G::Path { .. } => true,
@@ -3051,9 +3057,12 @@ pub(super) fn eval_flat_conjunctive(
         let bound = match (seeded, projection) {
             (Some(b), _) => b,
             #[cfg(all(feature = "dp-planner", not(feature = "yannakakis")))]
-            (None, Some(vars)) if can_narrow_join(patterns, &residual, vars) => {
-                eval_flat_select(graph, patterns, &pat_filters, BgpOutput::General(Some(vars)))?
-            }
+            (None, Some(vars)) if can_narrow_join(patterns, &residual, vars) => eval_flat_select(
+                graph,
+                patterns,
+                &pat_filters,
+                BgpOutput::General(Some(vars)),
+            )?,
             // The optional Yannakakis prepass cost-gates the unseeded binary join.
             #[cfg(feature = "yannakakis")]
             (None, _) => eval_bgp_yannakakis(graph, patterns, &pat_filters)?,
