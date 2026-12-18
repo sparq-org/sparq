@@ -147,84 +147,127 @@ impl PartialOrd for Evidence {
 type DerivationStep = ([Term; 3], usize, Vec<Evidence>);
 
 /// Predicate rows, postings and bindings share the same immutable long terms.
-/// Hash the text once when it enters shared storage. A shared term can
-/// probe any index, so use one random seed for these fingerprints. Each map
-/// still hashes its keys independently and compares the complete terms.
+/// Compute a fingerprint on the first posting lookup and share it with all
+/// copies. Each map still hashes its keys independently and compares full terms.
 #[derive(Clone, Debug, Eq)]
 enum BoundTerm {
     Inline(Term),
-    Shared {
-        hash: u64,
-        term: Rc<Term>,
-    },
-    /// A substituted list or triple term can probe at most one posting.
-    /// Keep it unshared and fingerprint it only if that lookup happens.
-    Probe(Term),
+    Shared(Rc<(Term, OnceCell<u64>)>),
 }
 
 impl BoundTerm {
     #[inline]
-    fn new(term: Term) -> Self {
+    fn fits_inline(term: &Term) -> bool {
         // Copy a leaf inline when its strings fit within one term's size.
         // Share compounds without traversing them to estimate their size.
-        let inline = match &term {
+        match term {
             Term::Iri(s) | Term::Blank(s) | Term::Var(s) => s.len() <= bounded::TERM_NODE_BYTES,
-            Term::Lit(..) => bounded::term_bytes(&term) <= 2 * bounded::TERM_NODE_BYTES,
+            Term::Lit(..) => bounded::term_bytes(term) <= 2 * bounded::TERM_NODE_BYTES,
             _ => false,
-        };
-        if inline {
-            Self::Inline(term)
-        } else {
-            Self::Shared {
-                hash: Self::fingerprint(&term),
-                term: Rc::new(term),
-            }
         }
     }
 
-    fn fingerprint(term: &Term) -> u64 {
-        use std::hash::{BuildHasher, RandomState};
+    #[inline]
+    fn new(term: Term) -> Self {
+        if Self::fits_inline(&term) {
+            Self::Inline(term)
+        } else {
+            Self::Shared(Rc::new((term, OnceCell::new())))
+        }
+    }
+
+    /// Hash lists and triple terms from their ordered component hashes. This
+    /// lets a substituted probe reuse the fixed parts of its pattern while
+    /// producing the same key as the stored term, including nested compounds.
+    fn hash_parts(term: &Term, mut part: impl FnMut(&Term) -> u64) -> u64 {
+        use std::hash::{BuildHasher, Hash, Hasher, RandomState};
         static SEED: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
 
-        #[cfg(test)]
-        tests::SHARED_HASHES.with(|count| count.set(count.get() + 1));
-        SEED.hash_one(term)
+        let members: &[Term] = match term {
+            Term::List(ms) => ms,
+            Term::Triple(tr) => &tr[..],
+            _ => {
+                #[cfg(test)]
+                if !Self::fits_inline(term) {
+                    tests::SHARED_HASHES.with(|count| count.set(count.get() + 1));
+                }
+                return SEED.hash_one(term);
+            }
+        };
+        let mut state = SEED.build_hasher();
+        std::mem::discriminant(term).hash(&mut state);
+        state.write_usize(members.len());
+        for member in members {
+            state.write_u64(part(member));
+        }
+        state.finish()
+    }
+
+    fn fingerprint(term: &Term) -> u64 {
+        Self::hash_parts(term, Self::fingerprint)
+    }
+
+    fn cached_hash(&self) -> u64 {
+        match self {
+            Self::Inline(t) => Self::fingerprint(t),
+            Self::Shared(v) => *v.1.get_or_init(|| Self::fingerprint(&v.0)),
+        }
+    }
+
+    /// Fixed subterms occur in the same order in every binding of this
+    /// operand. Cache them by position, independent of the number of rows.
+    /// Only ground probes reach this point, so each variable has a binding.
+    fn probe_hash(t: &Term, b: &Binding, fixed: &mut Vec<u64>, pos: &mut usize) -> u64 {
+        if let Term::Var(v) = t {
+            return b.map[v.as_str()].cached_hash();
+        }
+        if t.is_ground() {
+            let i = *pos;
+            *pos += 1;
+            if i == fixed.len() {
+                fixed.push(Self::fingerprint(t));
+            }
+            return fixed[i];
+        }
+        Self::hash_parts(t, |m| Self::probe_hash(m, b, fixed, pos))
     }
 
     fn term(&self) -> &Term {
         match self {
-            Self::Inline(t) | Self::Probe(t) => t,
-            Self::Shared { term, .. } => term,
+            Self::Inline(t) => t,
+            Self::Shared(value) => &value.0,
         }
     }
 
-    /// Like bounded::substitute, a variable takes its binding verbatim.
-    /// Only lists and triple terms require construction and a size check.
+    /// A variable takes its binding verbatim. Only lists and triple terms
+    /// need substitution, which checks the borrowed pattern before copying.
     fn operand<'a>(
-        &'a self,
+        pattern: &Term,
+        constant: &'a OnceCell<Self>,
         b: &'a Binding,
         run: &Truncation,
     ) -> Option<std::borrow::Cow<'a, Self>> {
         use std::borrow::Cow;
-        match self.term() {
-            Term::Var(v) => Some(Cow::Borrowed(b.map.get(v.as_str()).unwrap_or(self))),
-            t @ (Term::List(_) | Term::Triple(_)) => {
-                bounded::substitute(t, b, run).map(|t| Cow::Owned(Self::Probe(t)))
-            }
-            _ => Some(Cow::Borrowed(self)),
+        if matches!(pattern, Term::List(_) | Term::Triple(_)) {
+            return bounded::substitute(pattern, b, run).map(|t| Cow::Owned(Self::new(t)));
         }
+        if let Term::Var(v) = pattern {
+            if let Some(value) = b.map.get(v.as_str()) {
+                return Some(Cow::Borrowed(value));
+            }
+        }
+        Some(Cow::Borrowed(
+            constant.get_or_init(|| Self::new(pattern.clone())),
+        ))
     }
 }
 
 impl PartialEq for BoundTerm {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            // Inline leaves use a different hash representation. Only compound
-            // probes can match a stored key across representations.
             (Self::Inline(a), Self::Inline(b)) => a == b,
-            (Self::Inline(_), _) | (_, Self::Inline(_)) => false,
-            (Self::Shared { term: a, .. }, Self::Shared { term: b, .. }) => a == b,
-            _ => self.term() == other.term(),
+            (Self::Shared(a), Self::Shared(b)) => Rc::ptr_eq(a, b) || a.0 == b.0,
+            _ => false,
         }
     }
 }
@@ -233,8 +276,7 @@ impl std::hash::Hash for BoundTerm {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         match self {
             Self::Inline(t) => t.hash(state),
-            Self::Shared { hash, .. } => state.write_u64(*hash),
-            Self::Probe(t) => state.write_u64(Self::fingerprint(t)),
+            Self::Shared(_) => state.write_u64(self.cached_hash()),
         }
     }
 }
@@ -257,7 +299,13 @@ impl<'a> Candidate<'a> {
 
     fn binding(self, i: usize) -> BoundTerm {
         match self {
-            Self::Raw(row) => BoundTerm::new(row[i].clone()),
+            Self::Raw(row) => {
+                #[cfg(test)]
+                if matches!(row[i], Term::List(_) | Term::Triple(_)) {
+                    tests::RAW_COMPOUND_BINDS.with(|count| count.set(count.get() + 1));
+                }
+                BoundTerm::new(row[i].clone())
+            }
             Self::Indexed(row) => row[i].clone(),
         }
     }
@@ -277,6 +325,10 @@ struct Postings<const COLUMN: usize> {
     positions: OnceCell<PostingIndex>,
 }
 
+#[expect(
+    clippy::mutable_key_type,
+    reason = "the cached fingerprint is a pure function of the immutable term and never affects equality"
+)]
 impl<const COLUMN: usize> Postings<COLUMN> {
     fn record(index: &mut PostingIndex, row: &[BoundTerm; 3], pos: usize) {
         index.entry(row[COLUMN].clone()).or_default().push(pos);
@@ -359,6 +411,7 @@ impl FactIndex {
         s: &BoundTerm,
         p: &Term,
         o: &BoundTerm,
+        prepare: impl FnOnce(usize, &BoundTerm),
         mut visit: impl FnMut(Candidate<'a>) -> bool,
     ) -> bool {
         if !p.is_ground() {
@@ -369,10 +422,12 @@ impl FactIndex {
         };
         let rows = &pred.rows;
         if s.term().is_ground() {
+            prepare(0, s);
             pred.subjects
                 .matching(rows, s)
                 .all(|r| visit(Candidate::Indexed(r)))
         } else if o.term().is_ground() {
+            prepare(2, o);
             pred.objects
                 .matching(rows, o)
                 .all(|r| visit(Candidate::Indexed(r)))
@@ -3709,17 +3764,12 @@ fn match_premise_admitted(
             // PLUS goal-directed resolution against the backward (`<=`) rules.
             let mut next = Vec::new();
             let keys = atom_keys(pat);
-            let operands = pat.each_ref().map(|t| match t {
-                Term::List(_) | Term::Triple(_) => BoundTerm::Probe(t.clone()),
-                _ => BoundTerm::new(t.clone()),
-            });
+            let constants = [const { OnceCell::new() }; 3];
+            let mut fixed = [const { Vec::new() }; 3];
             for b in &bindings {
                 let run = &bw.truncated;
-                let (Some(s_a), Some(p_a), Some(o_a)) = (
-                    operands[0].operand(b, run),
-                    operands[1].operand(b, run),
-                    operands[2].operand(b, run),
-                ) else {
+                let operand = |i: usize| BoundTerm::operand(&pat[i], &constants[i], b, run);
+                let (Some(s_a), Some(p_a), Some(o_a)) = (operand(0), operand(1), operand(2)) else {
                     continue;
                 };
                 let p_a = p_a.term();
@@ -3746,7 +3796,18 @@ fn match_premise_admitted(
                         continue; // a list term is never the subject of stored first/rest triples
                     }
                 }
-                if !facts.visit_candidates(&s_a, p_a, &o_a, |fact| {
+                let prepare = |i: usize, key: &BoundTerm| {
+                    if bindings.len() == 1 {
+                        return;
+                    }
+                    if let (Term::List(_) | Term::Triple(_), BoundTerm::Shared(v)) = (&pat[i], key)
+                    {
+                        v.1.get_or_init(|| {
+                            BoundTerm::probe_hash(&pat[i], b, &mut fixed[i], &mut 0)
+                        });
+                    }
+                };
+                if !facts.visit_candidates(&s_a, p_a, &o_a, prepare, |fact| {
                     #[cfg(test)]
                     tests::JOIN_CANDIDATES.with(|count| count.set(count.get() + 1));
                     join_fact(ai, pat, &keys, fact, b, bw, &mut next)
@@ -10535,7 +10596,9 @@ mod tests {
     use super::*;
 
     thread_local! {
+        // Count full hashes of long leaves, including those inside list and triple keys.
         pub(super) static SHARED_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static RAW_COMPOUND_BINDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static JOIN_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
@@ -10573,7 +10636,7 @@ mod tests {
              { ?d :text ?t . ?d :link ?l . ?s :approved ?t } => { ?d :ok ?l } .",
             "@prefix : <urn:> . :a :ok :one, :two .",
             8, // Two text rows, four links and two matches, including the reused hit.
-            3, // Each long fact term is hashed only at insertion.
+            3, // Each long fact term is hashed once across all lookups.
         );
     }
 
@@ -10599,8 +10662,8 @@ mod tests {
                 );
                 let before = SHARED_HASHES.get();
                 assert_eq!(reason_n3_query_terms(&data, &query).unwrap(), expected);
-                // Only the three stored terms, regardless of article count.
-                assert_eq!(SHARED_HASHES.get() - before, 3);
+                // Only subject postings are used, all keyed by short IRIs.
+                assert_eq!(SHARED_HASHES.get(), before);
                 let limits = ClosureLimits {
                     max_term_bytes: 512,
                     ..Default::default()
@@ -10622,8 +10685,72 @@ mod tests {
                 let scan = by_object.replace(":accepts", "?p");
                 let before = SHARED_HASHES.get();
                 assert_eq!(reason_n3_query_terms(&data, &scan).unwrap(), expected);
-                assert_eq!(SHARED_HASHES.get() - before, 3);
+                assert_eq!(SHARED_HASHES.get(), before);
             }
+        }
+    }
+
+    #[test]
+    fn unused_nested_bindings_and_delta_constants_skip_fingerprints() {
+        let text = "license ".repeat(128);
+        let src = format!(
+            r#"@prefix : <urn:> .
+               :a :license :x . :b :license :y .
+               :x :terms (:v1 "{text}" :active) . :y :terms (:v2 "{text}" :expired) .
+               {{ ?d :license ?lic . ?lic :terms (?v ?text :active) }} => {{ ?d :ok ?v }} .
+               {{ ?d :license ?lic }} => {{ ?d :kind :article }} .
+               :a :accepts "{text}" .
+               {{ ?d :kind :article . ?d :accepts "{text}" }} => {{ ?d :accepted :yes }} ."#
+        );
+        let expected = parser::parse(
+            "@prefix : <urn:> . :a :ok :v1 . :a :kind :article . :b :kind :article .
+             :a :accepted :yes .",
+        )
+        .unwrap()
+        .facts;
+        let before = SHARED_HASHES.get();
+        let derived = reason_n3_terms(&src, None).unwrap().derived;
+        assert_eq!(derived.len(), expected.len());
+        assert!(expected.iter().all(|row| derived.contains(row)));
+        assert_eq!(SHARED_HASHES.get(), before);
+    }
+
+    #[test]
+    fn compound_postings_reuse_fixed_parts_across_different_bindings() {
+        let text = "agreement ".repeat(128);
+        let literal = format!(r#""{text}"@en"#);
+        for pattern in [
+            format!("<<( ?a :accepts {literal} )>> :source :verified"),
+            format!("?who :source (?a ({literal}))"),
+            "?who :source (<<( ?a :accepts ?t )>> ?a)".into(),
+        ] {
+            let row = pattern
+                .replace("?a", ":x")
+                .replace("?who", ":verified")
+                .replace("?t", &literal);
+            let data = format!(
+                "@prefix : <urn:> .
+                 :policy :text {literal} .
+                 :a :owner :x . :b :owner :y . :c :owner :x . :d :owner :y .
+                 {row} . {} .",
+                row.replace(":x", ":y").replace("@en", "@fr")
+            );
+            let query = format!(
+                "@prefix : <urn:> .
+                 {{ :policy :text ?t . ?d :owner ?a . {pattern} }} => {{ ?d :ok :yes }} ."
+            );
+            let expected = "@prefix : <urn:> . :a :ok :yes . :c :ok :yes .";
+            // Hash the two stored texts and the constant or shared binding once each.
+            check_join_probes(&data, &query, expected, 7, 3);
+            // A variable predicate forces a scan. The same rows must match,
+            // without hashing either the constant or the bound text.
+            let scan = query.replace(":source", "?p");
+            let before = SHARED_HASHES.get();
+            assert_eq!(
+                reason_n3_query_terms(&data, &scan).unwrap(),
+                parser::parse(expected).unwrap().facts
+            );
+            assert_eq!(SHARED_HASHES.get(), before);
         }
     }
 
@@ -10637,13 +10764,13 @@ mod tests {
                {{ ?d :tag :yes }} => {{ ?d :category :class }} .
                {{ ?s :source ?d }} => {{ ?d :annotated :yes }} ."#
         );
-        let before = SHARED_HASHES.get();
+        let before = RAW_COMPOUND_BINDS.get();
         let closure = reason_n3_terms(&src, None).unwrap();
         assert_eq!(closure.derived.len(), 3);
         let expected = parser::parse("@prefix : <urn:> . :doc :annotated :yes .").unwrap();
         assert!(closure.derived.contains(&expected.facts[0]));
-        // The body, the derived triple term and its matching delta binding.
-        assert_eq!(SHARED_HASHES.get() - before, 3);
+        // Only the matching delta atom should bind the derived triple term.
+        assert_eq!(RAW_COMPOUND_BINDS.get() - before, 1);
     }
 
     #[test]
@@ -10700,7 +10827,7 @@ mod tests {
              { ?d :group ?g . ?c :claims { ?g :has ?x } . ?c :permits ?x } => { ?d :ok ?x } .",
             "@prefix : <urn:> . :a :ok :right . :b :ok :right .",
             6,
-            4, // Two long subjects, the stored formula and the pattern formula.
+            2, // The two long subjects are used as posting keys.
         );
     }
 
@@ -10711,35 +10838,28 @@ mod tests {
         let text = "article ".repeat(2048);
         let value = |lang: &str| Term::Lit(text.clone(), "urn:text".into(), Some(lang.into()));
         let key = BoundTerm::new(value("en"));
-        let BoundTerm::Shared { hash, .. } = key else {
-            panic!()
-        };
+        let BoundTerm::Shared(v) = &key else { panic!() };
         let state = RandomState::new();
-        assert_eq!(state.hash_one(&key), state.hash_one(hash));
+        let copy = key.clone();
+        assert!(v.1.get().is_none());
+        let hashed = state.hash_one(&copy);
+        let hash = *v.1.get().unwrap();
+        assert_eq!(hashed, state.hash_one(hash));
+        assert_eq!(key, BoundTerm::new(value("en")));
 
         // Force a collision between distinct language tags.
-        let other = BoundTerm::Shared {
-            hash,
-            term: Rc::new(value("fr")),
-        };
-        let mut index = PostingIndex::new();
-        index.insert(key, vec![0]);
-        index.insert(other.clone(), vec![1]);
-        assert_eq!(index[&BoundTerm::new(value("en"))], [0]);
-        assert_eq!(index[&other], [1]);
+        let other = BoundTerm::Shared(Rc::new((value("fr"), OnceCell::from(hash))));
+        let rows = [key, other.clone()].map(|k| [k.clone(), k.clone(), k]);
+        let postings = Postings::<0>::default();
+        assert_eq!(postings.index(&rows)[&BoundTerm::new(value("en"))], [0]);
+        assert_eq!(postings.index(&rows)[&other], [1]);
 
-        // A temporary compound must also distinguish colliding stored keys.
         let list = |lang| Term::List(vec![value(lang)]);
-        let probe = BoundTerm::Probe(list("en"));
-        let stored = BoundTerm::new(list("en"));
-        assert_eq!(probe, stored);
-        assert_eq!(state.hash_one(&probe), state.hash_one(&stored));
+        let probe = BoundTerm::new(list("en"));
+        let hash = BoundTerm::fingerprint(probe.term());
         assert_ne!(
             probe,
-            BoundTerm::Shared {
-                hash: BoundTerm::fingerprint(probe.term()),
-                term: Rc::new(list("fr")),
-            }
+            BoundTerm::Shared(Rc::new((list("fr"), OnceCell::from(hash))))
         );
     }
 
@@ -10777,10 +10897,16 @@ mod tests {
     fn candidate_rows(facts: &FactIndex, (s, p, o): (&Term, &Term, &Term)) -> Vec<[Term; 3]> {
         let mut rows = Vec::new();
         let (s, o) = (BoundTerm::new(s.clone()), BoundTerm::new(o.clone()));
-        assert!(facts.visit_candidates(&s, p, &o, |row| {
-            rows.push(row.statement());
-            true
-        }));
+        assert!(facts.visit_candidates(
+            &s,
+            p,
+            &o,
+            |_, _| {},
+            |row| {
+                rows.push(row.statement());
+                true
+            }
+        ));
         rows
     }
 
@@ -10882,11 +11008,17 @@ mod tests {
         for (s, o) in [(&a, &v), (&v, &b), (&v, &v), (&a, &v), (&v, &b)] {
             let mut visits = 0;
             let (s, o) = (BoundTerm::new(s.clone()), BoundTerm::new(o.clone()));
-            assert!(!index.visit_candidates(&s, &p, &o, |row| {
-                visits += 1;
-                assert!(matches!(row, Candidate::Indexed(r) if std::ptr::eq(r, first)));
-                false
-            }));
+            assert!(!index.visit_candidates(
+                &s,
+                &p,
+                &o,
+                |_, _| {},
+                |row| {
+                    visits += 1;
+                    assert!(matches!(row, Candidate::Indexed(r) if std::ptr::eq(r, first)));
+                    false
+                }
+            ));
             assert_eq!(visits, 1);
         }
         assert!(index.p[&q].subjects.positions.get().is_none());
