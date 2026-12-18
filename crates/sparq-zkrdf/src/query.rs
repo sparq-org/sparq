@@ -4,8 +4,9 @@
 use crate::filters::{filters, satisfies};
 use crate::patterns::Patterns;
 use crate::range::Bounds;
-use crate::{Answer, Error, Fact, Result, View};
+use crate::{Answer, Error, Fact, Result, Selection, View};
 use oxrdf::{BlankNode, Term, Variable};
+use rand_core::{OsRng, RngCore};
 use spargebra::algebra::GraphPattern as Pattern;
 use spargebra::term::TermPattern;
 use spargebra::{Query, SparqlParser};
@@ -15,6 +16,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub(crate) type Row = HashMap<Variable, Term>;
 pub(crate) type Claims = HashSet<(BlankNode, Variable, usize)>;
+
+#[derive(PartialEq)]
+enum Evaluation {
+    StrictWallet,
+    AvailableWallet,
+    SignedView,
+}
 
 enum Form {
     Ask,
@@ -213,16 +221,71 @@ impl Plan {
             .ok_or(Error::InvalidProof)
     }
 
-    pub fn wallet_rows(&self, facts: Vec<Fact>, omit_unprovable: bool) -> Result<Vec<Row>> {
-        self.evaluate(facts, &Claims::new(), omit_unprovable)
+    pub fn wallet_rows(&self, facts: Vec<Fact>, policy: Selection) -> Result<Vec<Row>> {
+        // True ASK needs just one witness. Omit unsupported alternatives
+        // only here, before building the strictly checked signed view.
+        let omit = self.is_ask() || policy != Selection::Strict;
+        let mode = if omit {
+            Evaluation::AvailableWallet
+        } else {
+            Evaluation::StrictWallet
+        };
+        let mut rows = self.evaluate(facts, &Claims::new(), mode)?;
+        if policy == Selection::SeparateMasks {
+            self.retain_compatible(&mut rows)?;
+        }
+        Ok(rows)
     }
 
-    fn evaluate(
-        &self,
-        facts: Vec<Fact>,
-        claims: &Claims,
-        omit_unprovable: bool,
-    ) -> Result<Vec<Row>> {
+    // A signed slot has one visibility in a view. Compare the visibility
+    // needed by each match alone, before combining their join equalities.
+    // Ignoring a conflicting row must not reserve any of its other slots.
+    fn retain_compatible(&self, rows: &mut Vec<Row>) -> Result<()> {
+        self.sort_rows(rows, |row| row);
+        let mut masks = HashMap::new();
+        let mut kept = Vec::new();
+        for row in rows.drain(..) {
+            let single = std::slice::from_ref(&row);
+            let facts = self.origins(single);
+            let facts: Vec<_> = facts.iter().collect();
+            let origins = facts.iter().enumerate().map(|(i, &f)| (f, 3 * i)).collect();
+            let mut roots = HashMap::new();
+            let mut links = vec![];
+            for (i, &fact) in facts.iter().enumerate() {
+                if crate::rdf::required(fact) {
+                    if let Some(other) = roots.insert(&fact[0], i) {
+                        links.push((other, i));
+                    }
+                }
+            }
+            let local = self.disclosure(single, &facts, &origins, &links)?;
+            let required = facts.iter().enumerate().map(|(i, &fact)| {
+                // Both mandatory statements share the root subject, and their
+                // predicates and objects are always public.
+                let key = if crate::rdf::required(fact) {
+                    &fact[..1]
+                } else {
+                    &fact[..]
+                };
+                let mask: [bool; 3] = std::array::from_fn(|j| local.classes[3 * i + j].is_some());
+                (key, mask)
+            });
+            if required
+                .clone()
+                .any(|(key, mask)| masks.get(key).is_some_and(|m| *m != mask))
+            {
+                continue;
+            }
+            for (key, mask) in required {
+                masks.entry(key.to_vec()).or_insert(mask);
+            }
+            kept.push(row);
+        }
+        *rows = kept;
+        Ok(())
+    }
+
+    fn evaluate(&self, facts: Vec<Fact>, claims: &Claims, mode: Evaluation) -> Result<Vec<Row>> {
         let mut graph = Graph::new();
         graph
             .apply_delta(&facts, &[])
@@ -232,32 +295,16 @@ impl Plan {
             max_rows: Some(100_000),
             ..QueryBudget::unlimited()
         };
-        // A holder opting into omissions keeps only positive right-side
-        // witnesses. All other callers must check unmatched survivors too.
-        if let Some(guard) = self.optional.as_ref().filter(|_| !omit_unprovable) {
-            // Placeholders must be checked using the signed range claims,
-            // never evaluated as real FILTER operands by the engine.
-            if !signed
-                .iter()
-                .flatten()
-                .any(|t| matches!(t, Term::BlankNode(_)))
-            {
-                let original = query_prepared_with_budget(&graph, guard, &budget)
-                    .map_err(|_| Error::Evaluation)?;
-                for terms in original.rows {
-                    let row = original
-                        .vars
-                        .iter()
-                        .cloned()
-                        .zip(terms)
-                        .filter_map(|(v, t)| t.map(|t| (v, t)))
-                        .collect();
-                    self.patterns.inputs(&row)?;
-                }
-            }
-        }
-        let result = query_prepared_with_budget(&graph, &self.prepared, &budget)
-            .map_err(|_| Error::Evaluation)?;
+        // Keep the plaintext engine's original scope for a strict holder.
+        // A subsequent VALUES cannot revive a mapping already filtered out.
+        // For signed views evaluate bounds using the authenticated claims.
+        let query = self
+            .optional
+            .as_ref()
+            .filter(|_| mode == Evaluation::StrictWallet)
+            .unwrap_or(&self.prepared);
+        let result =
+            query_prepared_with_budget(&graph, query, &budget).map_err(|_| Error::Evaluation)?;
         let mut rows = vec![];
         let mut unsupported = false;
         'solution: for terms in result.rows {
@@ -268,31 +315,37 @@ impl Plan {
                 .zip(terms)
                 .filter_map(|(var, term)| term.map(|v| (var, v)))
                 .collect();
+            // Recombining positive witnesses may create additional
+            // left-only rows. They can never substantiate an answer.
+            if self.patterns.left_only(&row) {
+                if mode == Evaluation::StrictWallet {
+                    return Err(Error::ResultNotProvable);
+                }
+                continue;
+            }
             let mut matches = true;
             for (index, scope) in self.patterns.active(&row) {
                 for (var, bounds) in &scope.ranges {
-                    matches &= match row.get(var) {
+                    let test = match row.get(var) {
                         Some(Term::BlankNode(node)) => {
-                            claims.contains(&(node.clone(), var.clone(), index))
+                            Ok(claims.contains(&(node.clone(), var.clone(), index)))
                         }
-                        Some(Term::Literal(lit)) => match satisfies(lit, *bounds) {
-                            Err(Error::UnsupportedComparison) if omit_unprovable => {
-                                unsupported = true;
-                                continue 'solution;
-                            }
-                            outcome => outcome?,
-                        },
-                        _ => false,
+                        Some(Term::Literal(lit)) => satisfies(lit, *bounds),
+                        _ => Ok(false),
+                    };
+                    matches &= match test {
+                        Err(Error::UnsupportedComparison)
+                            if mode == Evaluation::AvailableWallet =>
+                        {
+                            unsupported = true;
+                            continue 'solution;
+                        }
+                        outcome => outcome?,
                     };
                 }
             }
             if matches {
-                match self.patterns.inputs(&row) {
-                    Err(Error::ResultNotProvable) if omit_unprovable => continue,
-                    other => {
-                        other?;
-                    }
-                }
+                self.patterns.inputs(&row)?;
                 if self
                     .form
                     .projection()
@@ -324,6 +377,10 @@ impl Plan {
     // verifies. DISTINCT after grouping needs only one witness per visible
     // tuple since every projected variable must be a key.
     pub fn witnesses(&self, rows: Vec<Row>) -> Witnesses {
+        self.ranked_witnesses(rows, || OsRng.next_u64())
+    }
+
+    pub(crate) fn ranked_witnesses(&self, rows: Vec<Row>, tie: impl FnMut() -> u64) -> Witnesses {
         let keys = match &self.form {
             Form::Ask => Some(&[][..]),
             // Equal named bindings produce the same graph triples. Retain
@@ -347,7 +404,7 @@ impl Plan {
             _ if !self.group.is_empty() => Some(self.group.as_slice()),
             _ => None,
         };
-        self.by_keys(rows, keys)
+        self.by_keys(rows, keys, tie)
     }
 
     // The holder may omit indistinguishable duplicates from an unsliced
@@ -363,12 +420,25 @@ impl Plan {
         if self.limit.is_some() || !self.group.is_empty() {
             return None;
         }
-        let count = choices.0.len();
-        let groups = self.by_keys(choices.take_first(), Some(variables));
-        (groups.0.len() < count).then_some(groups)
+        Some(self.by_keys(choices.take_first(), Some(variables), || OsRng.next_u64()))
     }
 
-    fn by_keys(&self, rows: Vec<Row>, keys: Option<&[Variable]>) -> Witnesses {
+    fn sort_rows<T>(&self, rows: &mut [T], first: impl Fn(&T) -> &Row) {
+        rows.sort_by_cached_key(|item| {
+            self.form
+                .projection()
+                .iter()
+                .map(|v| first(item)[v].to_string())
+                .collect::<Vec<_>>()
+        });
+    }
+
+    fn by_keys(
+        &self,
+        rows: Vec<Row>,
+        keys: Option<&[Variable]>,
+        mut tie: impl FnMut() -> u64,
+    ) -> Witnesses {
         let mut groups: Vec<Vec<Row>> = Vec::new();
         if let Some(keys) = keys {
             let mut positions = HashMap::new();
@@ -382,29 +452,46 @@ impl Plan {
             }
             // A mandatory statement is already in every participating view.
             // Prefer it over adding a statement with a different mask.
+            // Only the holder randomizes ties, within a single output key.
+            // Keep the order of groups and the verifier's slice unchanged.
             for group in groups.iter_mut().filter(|g| g.len() > 1) {
                 group.sort_by_cached_key(|row| {
-                    self.patterns
+                    let extra = self
+                        .patterns
                         .triples(row)
                         .filter(|p| !crate::rdf::required(&substitute(p, row)))
-                        .count()
+                        .count();
+                    (extra, tie())
                 });
             }
         } else {
             groups = rows.into_iter().map(|row| vec![row]).collect();
         }
-        if let Some(limit) = self.limit {
-            // Without ORDER BY, select a saturated prefix by public columns.
-            groups.sort_by_cached_key(|group| {
-                self.form
-                    .projection()
-                    .iter()
-                    .map(|v| group[0][v].to_string())
-                    .collect::<Vec<_>>()
-            });
-            groups.truncate(limit);
+        let count = self.limit.unwrap_or(groups.len()).min(groups.len());
+        let mut tied_from = count;
+        if self.limit.is_some() {
+            // Keep the entire run straddling the slice. Each of its
+            // occurrences can be used at most once in a filled LIMIT.
+            self.sort_rows(&mut groups, |group| &group[0]);
+            if count > 0 && count < groups.len() {
+                let same = |g: &Vec<Row>| {
+                    self.form
+                        .projection()
+                        .iter()
+                        .all(|v| g[0][v] == groups[count - 1][0][v])
+                };
+                let extra = groups[count..].iter().take_while(|g| same(g)).count();
+                if extra > 0 {
+                    tied_from -= groups[..count].iter().rev().take_while(|g| same(g)).count();
+                }
+                groups.truncate(count + extra);
+            }
         }
-        Witnesses(groups)
+        Witnesses {
+            groups,
+            count,
+            tied_from,
+        }
     }
 
     pub fn check_result(&self, result: &Answer, max_size: usize) -> Result<()> {
@@ -452,9 +539,10 @@ impl Plan {
             other => other,
         };
         let rows = self
-            .witnesses(
-                self.evaluate(facts, claims, false)
+            .ranked_witnesses(
+                self.evaluate(facts, claims, Evaluation::SignedView)
                     .map_err(as_verification_error)?,
+                || 0,
             )
             .take_first();
         if let Answer::Select { rows: claimed, .. } = expected {
@@ -749,23 +837,70 @@ fn substitute(pattern: &[TermPattern; 3], row: &Row) -> Fact {
     })
 }
 
-pub(crate) struct Witnesses(pub Vec<Vec<Row>>);
+pub(crate) struct Witnesses {
+    pub groups: Vec<Vec<Row>>,
+    pub count: usize,
+    tied_from: usize,
+}
 
 impl Witnesses {
     fn take_first(self) -> Vec<Row> {
-        self.0
+        self.groups
             .into_iter()
+            .take(self.count)
             .map(|mut group| group.swap_remove(0))
             .collect()
     }
 
-    pub fn select(&self, indices: &[usize]) -> Vec<Row> {
-        self.0
+    pub fn first(&self) -> Vec<Row> {
+        self.groups[..self.count]
             .iter()
-            .zip(indices)
-            .map(|(group, &i)| group[i].clone())
+            .map(|group| group[0].clone())
             .collect()
     }
+
+    // Only the last projected tuple can have surplus occurrences. Iterate
+    // combinations lazily, without cloning its candidates for each seat.
+    pub fn selections(&self) -> impl Iterator<Item = Vec<Row>> + '_ {
+        let mut seats: Vec<_> = (0..self.count).collect();
+        let mut indices = vec![0; self.count];
+        let mut done = false;
+        std::iter::from_fn(move || {
+            if done {
+                return None;
+            }
+            let rows = seats
+                .iter()
+                .zip(&indices)
+                .map(|(&seat, &i)| self.groups[seat][i].clone())
+                .collect();
+            for (&seat, index) in seats.iter().zip(&mut indices).rev() {
+                *index += 1;
+                if *index < self.groups[seat].len() {
+                    return Some(rows);
+                }
+                *index = 0;
+            }
+            done = !next_combination(&mut seats[self.tied_from..], self.groups.len());
+            Some(rows)
+        })
+    }
+}
+
+// Advance a sorted subset without replacement. A fixed prefix of smaller
+// indices may have been omitted by the caller.
+pub(crate) fn next_combination(indices: &mut [usize], end: usize) -> bool {
+    let Some(i) = (0..indices.len())
+        .rev()
+        .find(|&i| indices[i] < end - indices.len() + i)
+    else {
+        return false;
+    };
+    indices[i] += 1;
+    for j in i + 1..indices.len() {
+        indices[j] = indices[j - 1] + 1;
+    }
+    true
 }
 
 // CONSTRUCT uses the complete named projection. Assign template blank nodes

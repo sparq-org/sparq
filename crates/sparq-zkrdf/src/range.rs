@@ -90,9 +90,9 @@ impl Bounds {
         [lower.ordinal(self.lo), upper.ordinal(self.hi)]
     }
 
-    // Count just the two arrays of fixed-width commitments and responses.
-    // Omitting the surrounding object, keys and signatures gives a lower bound.
-    pub(crate) fn min_bytes(self) -> usize {
+    // Additional bytes inside the two empty arrays in the size sample.
+    // Each side uses one fewer separator than the number of bits.
+    pub(crate) fn bit_bytes(self) -> usize {
         static BIT: LazyLock<usize> = LazyLock::new(|| {
             crate::encode_presentation(&Bit {
                 commitment: Point::GENERATOR,
@@ -102,7 +102,7 @@ impl Bounds {
             .expect("serializable proof bit")
             .len()
         });
-        self.bits() * 2 * *BIT
+        2 * (self.bits() * (*BIT + 1) - 1)
     }
 
     fn bits(self) -> usize {
@@ -178,12 +178,23 @@ pub(crate) struct Side {
     response: Scalar,
 }
 
+impl Side {
+    pub(crate) fn size_sample() -> Self {
+        Self {
+            bits: Vec::new(),
+            response: Scalar::ZERO,
+        }
+    }
+}
+
 pub(crate) fn init(
     bounds: Bounds,
     x: i64,
     mask: Scalar,
     out: &mut Vec<u8>,
 ) -> Result<[Pending; 2]> {
+    #[cfg(test)]
+    crate::PROOF_STARTS.with(|count| count.set(count.get() + 1));
     if !(bounds.lo..=bounds.hi).contains(&x) {
         return Err(Error::InvalidProof);
     }

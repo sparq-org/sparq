@@ -415,7 +415,7 @@ fn zkrdf_checks_issuer_method_and_entire_offer_before_consumption() {
     );
     assert_eq!(
         prove(&ZkRdf, &other, &wallet, &options()),
-        Err(Rejection::Issuer)
+        Err(Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable))
     );
 
     let mut other = req.clone();
@@ -1651,7 +1651,7 @@ fn zkrdf_requires_the_listed_issuer_for_the_signing_key() {
     wallet.zkrdf = vec![sparq_zkrdf::issue(&key, claims).unwrap()];
     assert_eq!(
         prove(&ZkRdf, &req, &wallet, &options()),
-        Err(Rejection::Issuer)
+        Err(Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable))
     );
     wallet.zkrdf = vec![sparq_zkrdf::issue(&key, &claims.replace(ISSUER, "urn:registry")).unwrap()];
     let p = prove(&ZkRdf, &req, &wallet, &options()).unwrap();
@@ -1662,10 +1662,12 @@ fn zkrdf_requires_the_listed_issuer_for_the_signing_key() {
         key: Key::Bbs(key.public_key()),
     });
     let duplicate = request(&req.query, &keys, &[&ZkRdf]);
-    assert_eq!(
-        prove(&ZkRdf, &duplicate, &wallet, &options()),
-        Err(Rejection::Issuer)
-    );
+    for candidate in [&wallet, &Wallet::default()] {
+        assert_eq!(
+            prove(&ZkRdf, &duplicate, candidate, &options()),
+            Err(Rejection::Issuer)
+        );
+    }
 }
 
 #[test]
@@ -1986,7 +1988,7 @@ fn zk_available_matches_is_a_holder_choice_with_an_unchanged_verifier() {
     let req = request(q, &keys, &[&ZkRdfMatches]);
     assert_eq!(
         prove(&ZkRdfMatches, &req, &wallet, &options()),
-        Err(Rejection::ZkRdf(sparq_zkrdf::Error::UnsupportedComparison))
+        Err(Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable))
     );
     let holder = ZkRdfMatches.available();
     assert_eq!(holder.declaration(), ZkRdfMatches.declaration());
@@ -2010,4 +2012,202 @@ fn zk_available_matches_is_a_holder_choice_with_an_unchanged_verifier() {
         Err(Rejection::ResultMismatch)
     );
     assert_eq!(verify(&ZkRdfMatches, &req, &p.encode(), &v), Ok(p));
+}
+
+#[test]
+fn zk_separate_masks_disclose_one_chain_match_under_the_original_offer() {
+    let key = sparq_zkrdf::bbs::SecretKey::generate();
+    let keys = [IssuerKey {
+        issuer: ISSUER.into(),
+        verification_method: "urn:bank:matches".into(),
+        key: Key::BbsMatches(key.public_key()),
+    }];
+    let doc = format!(
+        "{DOCUMENT}\n<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:p> <urn:c> .\n<urn:c> <urn:p> <urn:d> ."
+    );
+    let wallet = Wallet {
+        zkrdf: vec![sparq_zkrdf::Profile::Matches.issue(&key, &doc).unwrap()],
+        ..Wallet::default()
+    };
+    let q = "SELECT ?x { ?x <urn:p> ?y . ?y <urn:p> ?z }";
+    let req = request(q, &keys, &[&ZkRdfMatches]);
+    let ordinary = prove(&ZkRdfMatches, &req, &wallet, &options()).unwrap();
+    let holder = ZkRdfMatches.separate_masks();
+    assert_eq!(holder.declaration(), ZkRdfMatches.declaration());
+    let p = prove(&holder, &req, &wallet, &options()).unwrap();
+    assert_eq!(p.request_digest, ordinary.request_digest);
+    assert_eq!(p.result_kind, ResultKind::AuthenticatedMatches);
+    assert_eq!(
+        p.result,
+        Answer::Select {
+            variables: vec!["x".into()],
+            rows: vec![vec![Some("<urn:a>".into())]],
+        }
+    );
+    assert!(
+        String::from_utf8(proof_bytes(&ordinary))
+            .unwrap()
+            .contains("urn:b")
+    );
+    assert!(
+        !String::from_utf8(proof_bytes(&p))
+            .unwrap()
+            .contains("urn:b")
+    );
+    let store = Store::default();
+    let v = verifier(&store);
+    let mut bad = p.clone();
+    bad.result = ordinary.result;
+    assert_eq!(
+        verify(&ZkRdfMatches, &req, &bad.encode(), &v),
+        Err(Rejection::ResultMismatch)
+    );
+    assert_eq!(verify(&ZkRdfMatches, &req, &p.encode(), &v), Ok(p.clone()));
+    assert_eq!(
+        verify(&holder, &req, &p.encode(), &v),
+        Err(Rejection::Replay)
+    );
+}
+
+#[test]
+fn zk_detached_search_keeps_the_short_witness_as_the_budget_grows() {
+    let key = sparq_zkrdf::bbs::SecretKey::generate();
+    let keys = [IssuerKey {
+        issuer: "urn:issuer:0".into(),
+        verification_method: "urn:issuer:0#key".into(),
+        key: Key::BbsMatches(key.public_key()),
+    }];
+    let doc = format!(
+        "<urn:vc:0> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
+         <urn:vc:0> <https://www.w3.org/2018/credentials#issuer> <urn:issuer:0> .\n\
+         <urn:a> <http://a.org/{}> <urn:v> .\n<urn:a> <urn:p> <urn:v> .",
+        "x".repeat(1900)
+    );
+    let wallet = Wallet {
+        zkrdf: vec![sparq_zkrdf::Profile::Matches.issue(&key, &doc).unwrap()],
+        ..Wallet::default()
+    };
+    let query = "SELECT DISTINCT ?s { ?s ?p <urn:v> }";
+    let mut req = request(query, &keys, &[&ZkRdfMatches]);
+    let mut size = None;
+    for cap in [4000, 5000] {
+        req.max_presentation_bytes = cap;
+        let p = prove(&ZkRdfMatches, &req, &wallet, &options()).unwrap();
+        assert_eq!(p.request_digest, req.digest().unwrap());
+        assert_eq!(
+            p.result,
+            Answer::Select {
+                variables: vec!["s".into()],
+                rows: vec![vec![Some("<urn:a>".into())]]
+            }
+        );
+        assert!(p.encode().len() <= cap as usize);
+        assert_eq!(*size.get_or_insert(p.encode().len()), p.encode().len());
+        assert!(
+            !String::from_utf8(proof_bytes(&p))
+                .unwrap()
+                .contains("http://a.org/")
+        );
+        assert_eq!(
+            verify(
+                &ZkRdfMatches,
+                &req,
+                &p.encode(),
+                &verifier(&Store::default())
+            ),
+            Ok(p)
+        );
+    }
+    req.max_presentation_bytes = size.unwrap() as u32;
+    let p = prove(&ZkRdfMatches, &req, &wallet, &options()).unwrap();
+    assert_eq!(p.encode().len(), req.max_presentation_bytes as usize);
+    assert_eq!(
+        verify(
+            &ZkRdfMatches,
+            &req,
+            &p.encode(),
+            &verifier(&Store::default())
+        ),
+        Ok(p)
+    );
+    req.max_presentation_bytes -= 1;
+    assert_eq!(
+        prove(&ZkRdfMatches, &req, &wallet, &options()),
+        Err(Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable))
+    );
+
+    // Force the long predicate to rank first, regardless of random ties.
+    // Its native proof fits but the carrier needs the two-triple witness.
+    let doc = doc.replace(
+        "<urn:a> <urn:p> <urn:v> .",
+        "<urn:a> <urn:p> <urn:x> .\n<urn:a> <urn:q> <urn:x> .",
+    );
+    let wallet = Wallet {
+        zkrdf: vec![sparq_zkrdf::Profile::Matches.issue(&key, &doc).unwrap()],
+        ..Wallet::default()
+    };
+    let query = "SELECT DISTINCT ?s { { ?s ?p <urn:v> } UNION { ?s <urn:p> ?x ; <urn:q> ?x } }";
+    let mut req = request(query, &keys, &[&ZkRdfMatches]);
+    req.max_presentation_bytes = 5000;
+    let p = prove(&ZkRdfMatches, &req, &wallet, &options()).unwrap();
+    let proof = String::from_utf8(proof_bytes(&p)).unwrap();
+    assert!(!proof.contains("http://a.org/"));
+    assert!(proof.contains("urn:p") && proof.contains("urn:q"));
+    assert_eq!(
+        verify(
+            &ZkRdfMatches,
+            &req,
+            &p.encode(),
+            &verifier(&Store::default())
+        ),
+        Ok(p)
+    );
+}
+
+#[test]
+fn zk_wallet_failures_share_a_public_refusal_after_admission() {
+    let (wallet, keys) = bank_with_matches();
+    let refused = Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable);
+    let available = ZkRdfMatches.available();
+    let separate = ZkRdfMatches.separate_masks();
+    for (method, query) in [
+        (
+            &ZkRdf as &dyn ProofMethod,
+            "ASK { ?s <https://bank.example/vocab#amount> ?v }",
+        ),
+        (
+            &ZkRdfMatches,
+            "SELECT ?s { ?s <https://bank.example/vocab#amount> ?v }",
+        ),
+        (
+            &available,
+            "SELECT ?s { ?s <https://bank.example/vocab#amount> ?v }",
+        ),
+        (
+            &separate,
+            "SELECT ?s { ?s <https://bank.example/vocab#amount> ?v }",
+        ),
+    ] {
+        let mut req = request(query, &keys, &[method]);
+        let p = prove(method, &req, &wallet, &options()).unwrap();
+        assert_eq!(
+            verify(method, &req, &p.encode(), &verifier(&Store::default())),
+            Ok(p.clone())
+        );
+        assert_eq!(
+            prove(method, &req, &Wallet::default(), &options()),
+            Err(refused)
+        );
+        req.commitment = Some([0; 32]);
+        assert_eq!(prove(method, &req, &wallet, &options()), Err(refused));
+        req.commitment = None;
+        req.max_presentation_bytes = (p.encode().len() - 1) as u32;
+        assert_eq!(prove(method, &req, &wallet, &options()), Err(refused));
+        assert_eq!(
+            verify(method, &req, &p.encode(), &verifier(&Store::default())),
+            Err(Rejection::PresentationSize)
+        );
+        req.max_presentation_bytes = 100;
+        assert_eq!(prove(method, &req, &wallet, &options()), Err(refused));
+    }
 }

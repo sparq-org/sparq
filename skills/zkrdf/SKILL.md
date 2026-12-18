@@ -65,8 +65,12 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
 - Use ground N-Triples, canonical signed 64-bit `xsd:integer` or timezone-free
   `xsd:date` in four-digit positive years. ASK needs a basic graph pattern
   without blank nodes, VALUES or modifiers. It shows one complete witness.
+  The holder may skip unprovable operands. A comparison type error drops
+  its row. Original ASK verifiers can refuse a wildcard comparison when
+  it also selects an issuer or type IRI. Use a fixed predicate with those
+  verifiers.
   Only matches compare canonical `xsd:unsignedInt` and whole-second zoned
-  `xsd:dateTime` and `xsd:dateTimeStamp`. Hidden terms share placeholders.
+  `xsd:dateTime` and `xsd:dateTimeStamp`.
   Supply exactly one credential root and one issuer IRI on that root. Every
   contributing view discloses both objects and uses the same subject IRI or
   placeholder for both statements. The verifier rejects a hidden type object
@@ -77,11 +81,15 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
 - Present one to four contributing credentials, at most one per issuer IRI
   across all authorized keys. Unused wallet entries do not count. A fifth
   view returns `Error::Capacity` on proof generation, decoding and verification.
-  When contributing credentials share an issuer IRI, `prove` keeps one of
-  each. It tries the choices first by issuer IRI, then by the hash of the
+  Every document covering a required fact is eligible. Identical copies
+  from the same signing key count once. When an issuer has alternatives,
+  `prove` tries the choices first by issuer IRI, then by the hash of the
   signed N-Triples, and presents the first that proves. A failing choice moves
   to the next. Beyond `MAX_SELECTIONS` choices it returns
-  `Error::SelectionLimit`.
+  `Error::SelectionLimit`. Each choice has two retry budgets of this
+  size. The smaller covers share one and the full wallet has the other.
+  The holder prefers witnesses using fewer additional triple patterns.
+  Ties for a single key, including true ASK, use fresh random ordering.
 - For SELECT issue a separate credential with
   `sparq_zkrdf::Profile::Matches.issue(&issuer, triples)?` on the same
   N-Triples text. Set the request profile to `sparq_zkrdf::Profile::Matches`, admit
@@ -94,7 +102,8 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   require independently distinguishable matches. Only SELECT supports
   GROUP BY, with bound variable keys. Placeholders cannot be answer terms.
   If the full bag cannot be proved, the holder may try one row per tuple
-  for SELECT without GROUP BY or LIMIT.
+  for SELECT without GROUP BY or LIMIT. It looks for a smaller set of
+  credentials for that reduced answer too.
 - `prove` returns `Error::ResultNotProvable` when no choice gives a match.
   It is the specification's `RESULT_NOT_PROVABLE_ERROR`. `FalseAsk` remains
   the refusal of a false ASK answer by `Declaration::admit_answer` and `verify`.
@@ -106,11 +115,26 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   A positive LIMIT must be filled for either match form. The holder sorts
   N-Triples cells lexically in projection order before slicing, using all
   named bindings for CONSTRUCT.
+  The verifier slices its signed view by the same rule. Projection ties
+  retain each engine’s local order, including hidden grouping keys.
+  At the slice boundary the holder can try other witnesses with the same
+  projected cells. Each occurrence can be selected only once.
   A plain engine can choose a different slice. Aggregate functions are refused.
 - To omit rows lacking an OPTIONAL witness or a provable FILTER operand,
   explicitly call `sparq_zkrdf::prove_available_matches(&request, &credentials)`.
   Standard `prove` refuses them. Both paths require a nonempty answer,
   respect the original limits and use the ordinary `verify`.
+- To limit disclosure across matches, call
+  `sparq_zkrdf::prove_with_separate_masks(&request, &credentials)`.
+  This also allows the omissions above. In lexical projection order the
+  holder keeps a row if each shared position can keep the visibility it
+  would have in that row alone. This greedy choice may omit otherwise
+  provable rows. Each independent hidden binding gets its own placeholder,
+  even for equal terms. Required joins and credential roots remain linked.
+  Repeated comparisons may need more range proofs. A short LIMIT or a byte
+  cap can cause refusal. The holder never retries with shared masks.
+  Signed facts can recombine into a left-only OPTIONAL row. The verifier
+  skips such rows. They cannot contribute to the answer or fill a limit.
 - For matches combine triples with joins, UNION, VALUES, a static term in
   BIND or OPTIONAL with a witnessed right match in each returned row.
   Each row needs a signed triple. Use conjunctive variable-versus-constant
@@ -122,17 +146,31 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   [profile](../../crates/sparq-zkrdf/README.md) lists the exact operators and limits.
   Handle `AbsenceDependent`, `ResultNotProvable`, `FalseAsk`, `Aggregate`,
   `UnsupportedComparison` and `UnsupportedQuery` as refusals. Never turn one into
-  a verified negative answer.
+  a verified negative answer. Keep the specific error on the holder.
+  Return a single generic refusal to remote callers so the reason does
+  not disclose missing values, unsupported domains or size limits.
+- For a custom carrier, use
+  `Selection::Strict.prove_with_budget(&request, &credentials, budget)`.
+  Return a native byte limit for each candidate after accounting for your
+  frame and encoding. Keep candidate answers local. The signed request
+  limit still applies. `Selection::Available` and `Selection::SeparateMasks`
+  correspond to the two optional matches policies. The holder sizes the
+  candidate before starting proofs and checks the actual bytes on output.
+  Call `Presentation::decode` on the bytes as received. For original ASK
+  proofs the typed verifier preserves the compact JSON budget. Re-encoding
+  with fixed-width digest fields can exceed that original budget.
 - The draft byte API (`bbs::sign`, `verify`, `proof_gen`, `proof_verify`) is
   separate from the RDF profile. For RDF use `Profile::issue` and the crate-level
   `prove` and `verify` so that all term slots and bounds are bound together.
 
-A signed position projected in one row also reveals its join partners in
-other rows. For example, a chain of two edges can expose the first edge
-when another match projects its target. An unrelated position holding
+With ordinary or available matches, a projected signed position reveals
+its join partners in other rows. On the chain Alice to Bob to Carol to Dave,
+projecting both starting points of two-edge paths reveals Alice’s edge to
+Bob. With separate masks the holder can return just Alice and hide Bob.
+An unrelated position holding
 the same term stays masked. Statement indices reveal lexical rank among
-the sorted N-Triples lines, including undisclosed siblings. Repeated
-hidden values share a placeholder across rows. Without DISTINCT, the
+the sorted N-Triples lines, including undisclosed siblings. By default,
+equal hidden terms share a placeholder across rows. Without DISTINCT, the
 witness count and shape are visible. Multiplicities are lower bounds. The
 verifier relies on issuers deduplicating triples before signing.
 
@@ -150,7 +188,13 @@ store. Check `accepted.result_kind == ResultKind::Contained` for true ASK.
 For SELECT and CONSTRUCT authorize `Key::BbsMatches(issuer.public_key())`,
 offer `ZkRdfMatches.declaration()`, pass `&ZkRdfMatches` at both ends and
 check `ResultKind::AuthenticatedMatches`. A holder opting into omissions
-passes `&ZkRdfMatches.available()` to `prove` only. The method
+passes `&ZkRdfMatches.available()` or `&ZkRdfMatches.separate_masks()` to
+`prove` only. The method
 `urn:sparq:vcq:method:zkrdf-matches:ordered-v1` requires
-`zkrdf-matches-bbs-sha256-ordered-v1`. Legacy ASK issuance and evidence
-retain their original encoding.
+`zkrdf-matches-bbs-sha256-ordered-v1`. Reissue interim `zkrdf-matches:v1`
+credentials with `Profile::Matches.issue` and authorize `Key::BbsMatches`.
+Original ASK credentials retain their term encoding. The interim shared
+ordered encoding could change integer ranges and unsigned or timestamp
+messages. Reissue those ASK credentials with `issue` and `Key::Bbs`.
+The adapter reserves space for the envelope and encodes wallet-dependent
+failures as `Rejection::ZkRdf(Error::ResultNotProvable)`.

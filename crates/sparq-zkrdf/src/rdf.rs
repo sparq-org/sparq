@@ -148,6 +148,21 @@ pub(crate) struct Layout {
 }
 
 impl View {
+    // Every omitted statement hides all four messages. A partially
+    // disclosed one hides the statement message and each masked slot.
+    pub(crate) fn hidden_responses(&self) -> usize {
+        self.statements
+            .iter()
+            .map(|entry| match entry {
+                None => 4,
+                Some(fact) => {
+                    let hidden = fact.iter().filter(|t| t.is_blank_node()).count();
+                    hidden + usize::from(hidden > 0)
+                }
+            })
+            .sum()
+    }
+
     // Subjects may share a placeholder. Type and issuer objects must be visible.
     pub(crate) fn check_issuer(&self, issuer: &str) -> Result<()> {
         let mut root = None;
@@ -219,6 +234,8 @@ impl Credential {
         view: &View,
         masks: &mut HashMap<BlankNode, Scalar>,
     ) -> Result<(crate::bbs::Pending, Vec<u8>)> {
+        #[cfg(test)]
+        crate::PROOF_STARTS.with(|count| count.set(count.get() + 1));
         let layout = view.layout(self.profile, self.issuer)?;
         let mut links = layout.links.iter();
         let blindings: Vec<_> = layout

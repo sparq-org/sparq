@@ -276,6 +276,26 @@ fn check_statement(
     Ok(())
 }
 
+fn envelope(
+    request: &Request,
+    digest: Digest,
+    declaration: &Declaration,
+    evidence: Evidence,
+) -> AnswerPresentation {
+    AnswerPresentation {
+        method: declaration.iri.into(),
+        suite: declaration.suite.into(),
+        request_digest: digest,
+        challenge: request.challenge,
+        audience: request.audience.clone(),
+        mode: declaration.mode,
+        commitment: evidence.commitment,
+        result_kind: declaration.result_kind,
+        result: evidence.result,
+        proof: multibase(&evidence.proof),
+    }
+}
+
 /// Prepare a presentation using the same admission rules as the relying party.
 pub fn prove(
     method: &dyn ProofMethod,
@@ -297,21 +317,19 @@ pub fn prove(
         salt
     });
     let evidence = method.make_evidence(request, digest, wallet, salt, options.now)?;
-    let answer = AnswerPresentation {
-        method: declaration.iri.into(),
-        suite: declaration.suite.into(),
-        request_digest: digest,
-        challenge: request.challenge,
-        audience: request.audience.clone(),
-        mode: declaration.mode,
-        commitment: evidence.commitment,
-        result_kind: declaration.result_kind,
-        result: evidence.result,
-        proof: multibase(&evidence.proof),
+    let answer = envelope(request, digest, &declaration, evidence);
+    // Once a masked holder has consulted the wallet, even a local
+    // commitment mismatch or a carrier size failure is private.
+    let public_error = |error| {
+        if declaration.disclosure == Disclosure::MaskedStatements {
+            zkrdf::HOLDER_REFUSAL
+        } else {
+            error
+        }
     };
-    check_statement(request, &declaration, &answer)?;
+    check_statement(request, &declaration, &answer).map_err(public_error)?;
     if answer.encode().len() > request.max_presentation_bytes as usize {
-        return Err(Rejection::PresentationSize);
+        return Err(public_error(Rejection::PresentationSize));
     }
     Ok(answer)
 }

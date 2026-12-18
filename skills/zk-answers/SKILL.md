@@ -230,11 +230,32 @@ pass `&ZkRdfMatches` to `verify`. The answer must still be nonempty and
 fill any positive LIMIT. When a SELECT bag cannot be proved, the holder
 may try one match per tuple for queries without GROUP BY or LIMIT.
 
-A signed position projected in one row also reveals its join partners in
-other rows. For example, a chain of two edges can expose the first edge
-when another match projects its target. An unrelated position holding
-the same term stays masked. Statement indices reveal lexical rank among
-the sorted N-Triples lines, including undisclosed siblings. Repeated
-hidden values share a placeholder across rows. Without DISTINCT, the
+With ordinary or available matches, projecting a signed position can
+reveal its join partners in another row. Equal hidden terms share a
+placeholder. To limit both disclosures, pass `&ZkRdfMatches.separate_masks()`
+to `prove` only. This also allows the omissions above. The holder considers
+rows in lexical projection order and skips conflicting uses of a position.
+It separates independent hidden bindings, even when equal. This may cost
+more range proofs. Required joins and credential roots remain linked.
+A short LIMIT or byte cap can cause refusal. The verifier slices the
+view in the same lexical order, retaining local engine order on ties.
+At a LIMIT boundary the holder may try other occurrences of the same
+tuple without replacement. Left-only OPTIONAL combinations of signed
+facts never contribute to a verified result.
+
+ASK skips unprovable candidates and drops rows with type errors. Original
+ASK verifiers can refuse a wildcard comparison that includes root IRIs.
+Use original ASK credentials with `Key::Bbs`. Reissue interim ordered
+credentials, including `zkrdf-matches:v1` under the new matches suite,
+and authorize `Key::BbsMatches` for matches.
+
+The holder randomizes tied witnesses within a key. It accounts for
+the encoded result, envelope and multibase expansion during selection.
+After admission, wallet-dependent refusals use
+`Rejection::ZkRdf(sparq_zkrdf::Error::ResultNotProvable)`.
+Admission and verification retain their specific errors.
+
+Statement indices reveal lexical rank among sorted N-Triples lines,
+including undisclosed siblings, under all holder policies. Without DISTINCT, the
 witness count and shape are visible. Multiplicities are lower bounds. The
 verifier relies on issuers deduplicating triples before signing.

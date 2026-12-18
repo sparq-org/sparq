@@ -330,6 +330,21 @@ pub(crate) struct Proof {
     pub(crate) hidden: Vec<Scalar>,
 }
 
+impl Proof {
+    // Only the number of hidden responses varies the encoded length.
+    pub(crate) fn size_sample(hidden: usize) -> Self {
+        Self {
+            a: Point::GENERATOR,
+            b: Point::GENERATOR,
+            d: Point::GENERATOR,
+            e: Scalar::ZERO,
+            r1: Scalar::ZERO,
+            r3: Scalar::ZERO,
+            hidden: vec![Scalar::ZERO; hidden],
+        }
+    }
+}
+
 fn map(messages: &[&[u8]]) -> Vec<Scalar> {
     messages.iter().map(|m| message(API, m)).collect()
 }

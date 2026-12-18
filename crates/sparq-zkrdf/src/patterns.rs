@@ -21,6 +21,7 @@ struct Table {
 pub(crate) struct Scope {
     arm: Option<(Variable, Term)>,
     required: Bindings,
+    right_matches: Bindings,
     tables: Vec<Table>,
     pub patterns: Vec<[TermPattern; 3]>,
     pub ranges: BTreeMap<Variable, Bounds>,
@@ -156,7 +157,7 @@ impl Patterns {
                 let marker = self.fresh();
                 let value = Literal::from(true);
                 self.scopes[scope]
-                    .required
+                    .right_matches
                     .push((marker.clone(), value.clone().into()));
                 Pattern::LeftJoin {
                     left: Box::new(self.lower(*left, scope)?),
@@ -247,6 +248,18 @@ impl Patterns {
         self.active(row).flat_map(|(_, s)| &s.patterns)
     }
 
+    // An absent marker distinguishes a left-only solution even when a
+    // later join supplies every variable of the missing right pattern.
+    pub fn left_only(&self, row: &Row) -> bool {
+        self.optional
+            && self.active(row).any(|(_, scope)| {
+                scope
+                    .right_matches
+                    .iter()
+                    .any(|(v, _)| !row.contains_key(v))
+            })
+    }
+
     // Validate external bindings before they can stand in for a signed
     // position. Only a bound VALUES cell imposes a public term constraint.
     pub fn inputs<'a>(&'a self, row: &Row) -> Result<HashSet<&'a Variable>> {
@@ -262,6 +275,7 @@ impl Patterns {
                 Ok(())
             };
             check(&scope.required)?;
+            check(&scope.right_matches)?;
             for table in &scope.tables {
                 let values = row
                     .get(&table.marker)

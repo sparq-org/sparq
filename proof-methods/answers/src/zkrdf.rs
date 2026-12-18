@@ -1,6 +1,6 @@
 //! Positive answers over a holder-selected, BBS-authenticated RDF view.
 use super::*;
-use sparq_zkrdf::{Answer as NativeAnswer, Error, Presentation, Profile, QueryRequest};
+use sparq_zkrdf::{Answer as NativeAnswer, Error, Presentation, Profile, QueryRequest, Selection};
 
 /// Open-world selective disclosure with hidden joins and integer or date bounds.
 pub struct ZkRdf;
@@ -15,15 +15,29 @@ impl ZkRdfMatches {
         struct Available;
         impl MaskedMethod for Available {
             const PROFILE: Profile = Profile::Matches;
-            const OMIT_UNPROVABLE: bool = true;
+            const SELECTION: Selection = Selection::Available;
         }
         Available
     }
+
+    /// Omit rows that need incompatible visibility for a shared position.
+    /// Use separate placeholders for independent hidden terms, even if equal.
+    /// Like [`Self::available`], this changes only the holder's selection.
+    pub fn separate_masks(self) -> impl ProofMethod {
+        struct Separate;
+        impl MaskedMethod for Separate {
+            const PROFILE: Profile = Profile::Matches;
+            const SELECTION: Selection = Selection::SeparateMasks;
+        }
+        Separate
+    }
 }
+
+pub(super) const HOLDER_REFUSAL: Rejection = Rejection::ZkRdf(Error::ResultNotProvable);
 
 trait MaskedMethod {
     const PROFILE: Profile;
-    const OMIT_UNPROVABLE: bool = false;
+    const SELECTION: Selection = Selection::Strict;
 }
 impl MaskedMethod for ZkRdf {
     const PROFILE: Profile = Profile::Ask;
@@ -129,14 +143,34 @@ impl<T: MaskedMethod> ProofMethod for T {
         _: &dyn Fn() -> u64,
     ) -> Outcome<Evidence> {
         let request = inner(T::PROFILE, req, digest);
-        let p = if T::OMIT_UNPROVABLE {
-            sparq_zkrdf::prove_available_matches(&request, &wallet.zkrdf)
-        } else {
-            sparq_zkrdf::prove(&request, &wallet.zkrdf)
-        }
-        .map_err(refusal)?;
+        // The outer digest and commitment have fixed-width encodings. The
+        // empty proof already includes the multibase prefix. Its unpadded
+        // base64url payload needs ceil(4 * bytes / 3) additional characters.
+        let declaration = self.declaration();
+        let budget = |candidate: &NativeAnswer| {
+            let frame = envelope(
+                req,
+                digest,
+                &declaration,
+                Evidence {
+                    commitment: [0; 32],
+                    result: answer(candidate.clone()),
+                    proof: Vec::new(),
+                },
+            );
+            let room = (req.max_presentation_bytes as usize).saturating_sub(frame.encode().len());
+            room / 4 * 3 + room % 4 * 3 / 4
+        };
+        let p = T::SELECTION
+            .prove_with_budget(&request, &wallet.zkrdf, budget)
+            .map_err(|error| match error {
+                // The native request rejects a repeated public key before
+                // inspecting even the first credential.
+                Error::InvalidKey => Rejection::Issuer,
+                _ => HOLDER_REFUSAL,
+            })?;
         Ok(Evidence {
-            proof: p.encode().map_err(refusal)?,
+            proof: p.encode().map_err(|_| HOLDER_REFUSAL)?,
             commitment: p.input_commitment,
             result: answer(p.result),
         })
