@@ -762,20 +762,24 @@ impl Plan {
         }
         // The two graphs can enumerate solutions in different orders.
         projected.sort_by_cached_key(|r| r.iter().map(ToString::to_string).collect::<Vec<_>>());
+        // Check the actual graph size before comparing duplicate witnesses.
+        // The claimed graph alone does not bound a join over the signed view.
+        let graph = if let Form::Construct { template, .. } = &self.form {
+            Some(construct(template, variables, &projected, max_size)?)
+        } else {
+            None
+        };
         if let Some(view) = view {
             if !matches!(self.form, Form::Select { distinct: true, .. })
                 && projected.windows(2).any(|p| p[0] == p[1])
             {
-                self.check_multiplicity(rows, view, variables)?;
+                self.check_multiplicity(rows, view, variables, max_size)?;
             }
         }
-        if let Form::Construct { template, .. } = &self.form {
-            return construct(template, variables, &projected, max_size);
-        }
-        Ok(Answer::Select {
+        Ok(graph.unwrap_or_else(|| Answer::Select {
             variables: variables.iter().map(|v| v.as_str().to_owned()).collect(),
             rows: projected,
-        })
+        }))
     }
 
     // A duplicate projected tuple needs a distinction for each pair of
@@ -786,6 +790,7 @@ impl Plan {
         rows: &[Row],
         view: &[View],
         projected: &[Variable],
+        max_size: usize,
     ) -> Result<()> {
         // UNION arms and VALUES rows are public sources of multiplicity,
         // but never evidence that two grouping keys are different.
@@ -824,6 +829,11 @@ impl Plan {
             }
         }
         let mut cache = HashMap::new();
+        // A filled LIMIT can collapse to one triple. Invalid template triples
+        // can also omit fresh nodes. Bound the total pairwise work across all
+        // groups even when the graph cannot bound the number of witnesses.
+        let pairs = |n: usize| (n as u128) * (n.saturating_sub(1) as u128) / 2;
+        let mut remaining = pairs(max_size);
         for group in groups.values().filter(|g| g.len() > 1) {
             let mut witnesses = vec![Vec::new(); group.len()];
             for (index, scope) in self.patterns.active(group[0]) {
@@ -867,8 +877,13 @@ impl Plan {
             {
                 continue;
             }
+            remaining = remaining
+                .checked_sub(pairs(group.len()))
+                .ok_or(Error::Capacity)?;
             for (i, a) in witnesses.iter().enumerate() {
                 for (j, b) in witnesses[..i].iter().enumerate() {
+                    #[cfg(test)]
+                    crate::tests::PAIR_COMPARISONS.with(|n| n.set(n.get() + 1));
                     if self
                         .group
                         .iter()
@@ -1103,6 +1118,10 @@ pub(crate) struct Witnesses {
 // Uniform independent choices without modulo bias.
 pub(crate) fn draw_index(len: usize) -> usize {
     use rand_core::{OsRng, RngCore};
+    #[cfg(test)]
+    if let Some(i) = crate::tests::scripted_index(len) {
+        return i;
+    }
     if len == 1 {
         return 0;
     }

@@ -299,7 +299,9 @@ or byte overflow. The retry takes the remaining full selection budget
 minus one, with at least one trial. Prefer a feasible full answer.
 A reduction of the same answer still competes on cost. Count each
 successful document set once per answer. Weight ties by estimated group
-size. Bounded sampling can be uneven.
+size. Bounded sampling can be uneven. Ranking can reveal that the search
+found no preferred proof. Search time depends on the wallet, so consider
+asynchronous delivery.
 The holder caches envelope room per answer for one request and accounts
 for multibase expansion.
 For these profiles, wallet-dependent refusals after admission use
@@ -318,7 +320,9 @@ to recover the correct encoding from cached JSON.
 Original ASK statement indices reveal lexical rank. New matches and
 ASK v2 issuance uses HMAC-SHA-256 order with a suite key derived from
 the issuer secret. Verifiers rely on issuers to follow this order.
-Reissue older matches credentials to change their order. Stable positions can
-still link presentations. Without DISTINCT, the
+Issuance order is fixed per issuer and suite, so known lines constrain
+which hidden lines can precede a disclosed line.
+Reissue older matches credentials to change their order. Views reveal
+graph sizes and stable positions can link presentations. Without DISTINCT,
 witness count and shape are visible. Multiplicities are lower bounds. The
 verifier relies on issuers deduplicating triples before signing.

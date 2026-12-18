@@ -3,6 +3,30 @@ use bbs::SecretKey;
 use oxrdf::NamedNode;
 use range::{Bounds, Kind};
 
+thread_local! {
+    pub(super) static PAIR_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INDICES: std::cell::Cell<Option<&'static [usize]>> = const { std::cell::Cell::new(None) };
+}
+
+// Script only witness indices on this test thread. Signature randomness,
+// placeholders and the choice among verified ties still use the OS.
+pub(super) fn scripted_index(len: usize) -> Option<usize> {
+    let (&i, rest) = INDICES
+        .get()?
+        .split_first()
+        .expect("unexpected witness draw");
+    assert!(i < len);
+    INDICES.set(Some(rest));
+    Some(i)
+}
+
+fn with_indices<T>(indices: &'static [usize], run: impl FnOnce() -> T) -> T {
+    assert!(INDICES.replace(Some(indices)).is_none());
+    let result = run();
+    assert_eq!(INDICES.take(), Some(&[][..]));
+    result
+}
+
 fn iri_term(iri: &str) -> Term {
     NamedNode::new(iri).unwrap().into()
 }
@@ -977,6 +1001,116 @@ fn construct_cannot_mint_extra_nodes_or_fill_a_limit_by_relabelling_one_fact() {
 }
 
 #[test]
+fn construct_checks_the_signed_join_before_comparing_pairs() {
+    // The named projection includes x and y. Anonymous objects instead
+    // produce one duplicate group for the same two-view join.
+    let docs = [0, 1].map(|issuer| {
+        (0..127)
+            .map(|i| format!("<urn:s> <urn:p> <urn:x{issuer}-{i}> .\n<urn:s> <urn:q> <urn:y{issuer}-{i}> .\n"))
+            .collect::<String>()
+    });
+    for (x, y) in [("?x", "?y"), ("[]", "[]")] {
+        let q = format!(
+            "CONSTRUCT {{ _:b <urn:seen> ?s }} WHERE {{ ?s <urn:p> {x} . ?s <urn:q> {y} }}"
+        );
+        let claim = Answer::Construct {
+            nquads: "_:c0t0 <urn:seen> <urn:s> .\n".into(),
+        };
+        let (req, p) = signed_views(&q, &[&docs[0], &docs[1]], claim, false);
+        assert_eq!(p.view.len(), 2);
+        assert!(p
+            .view
+            .iter()
+            .all(|v| v.statements.len() == rdf::MAX_STATEMENTS));
+        assert!(p.encode().unwrap().len() < req.max_presentation_bytes);
+        req.plan()
+            .unwrap()
+            .check_result(&p.result, req.max_result_size)
+            .unwrap();
+        PAIR_COMPARISONS.set(0);
+        assert_eq!(verify(&req, &p), Err(Error::Capacity));
+        assert_eq!(PAIR_COMPARISONS.get(), 0);
+    }
+}
+
+#[test]
+fn construct_pair_budget_counts_the_whole_view_and_keeps_filled_slices() {
+    let graph = |lines: &str| Answer::Construct {
+        nquads: lines.into(),
+    };
+    let plain = "<urn:r> <urn:seen> <urn:s> .\n";
+    let facts = |start, end, value| {
+        (start..end)
+            .map(|i| format!("<urn:x{i}> <urn:p> <urn:{value}> .\n"))
+            .collect::<String>()
+    };
+    let left = facts(0, 6, "s");
+    let right = facts(6, 12, "s");
+    let check = |template: &str, slice: &str, a: &str, b: &str, answer, expected| {
+        let query = format!("CONSTRUCT {{ {template} }} WHERE {{ [] <urn:p> ?s }}{slice}");
+        let (req, p) = signed_views(&query, &[a, b], answer, false);
+        assert_eq!(req.max_result_size, 12);
+        PAIR_COMPARISONS.set(0);
+        assert_eq!(verify(&req, &p), expected);
+        PAIR_COMPARISONS.get()
+    };
+    // Both issuers contribute to one group. All pairs need checking.
+    let ok = Ok(ResultKind::AuthenticatedMatches);
+    let template = "<urn:r> <urn:seen> ?s";
+    assert_eq!(
+        check(template, " LIMIT 12", &left, &right, graph(plain), ok),
+        66
+    );
+    // The graph itself overflows before even an affordable pair check.
+    assert_eq!(
+        check(
+            "_:b <urn:seen> ?s ; <urn:also> ?s",
+            "",
+            &left,
+            &right,
+            graph(plain),
+            Err(Error::Capacity)
+        ),
+        0
+    );
+    // A filled slice can emit a single triple. Enforce the same comparison
+    // budget even if a template node occurs only in an omitted triple.
+    let extra = facts(6, 13, "s");
+    for (template, limit) in [
+        (template, " LIMIT 13"),
+        ("<urn:r> <urn:seen> ?s . _:b <urn:p> ?missing", ""),
+    ] {
+        assert_eq!(
+            check(
+                template,
+                limit,
+                &left,
+                &extra,
+                graph(plain),
+                Err(Error::Capacity)
+            ),
+            0
+        );
+    }
+    // Seven and ten rows cost exactly the same as one twelve-row group.
+    // Eight and ten exceed it, in either iteration order.
+    let a = facts(0, 3, "s") + &facts(0, 5, "t");
+    let b = facts(3, 7, "s") + &facts(5, 10, "t");
+    let both = format!("{plain}<urn:r> <urn:seen> <urn:t> .\n");
+    assert_eq!(check(template, " LIMIT 17", &a, &b, graph(&both), ok), 66);
+    let b = b + &facts(7, 8, "s");
+    let pairs = check(
+        template,
+        " LIMIT 18",
+        &a,
+        &b,
+        graph(&both),
+        Err(Error::Capacity),
+    );
+    assert!(matches!(pairs, 28 | 45));
+}
+
+#[test]
 fn only_positive_optional_rows_can_back_the_signed_answer() {
     let q = "SELECT ?s { ?s <urn:p> ?n OPTIONAL { ?s <urn:q> ?v } FILTER(?n = 7) }";
     let doc = r#"<urn:a> <urn:p> "7"^^<http://www.w3.org/2001/XMLSchema#integer> .
@@ -1574,13 +1708,13 @@ fn mask_draw_reaches_the_middle_of_three_conflicting_rows() {
         .unwrap();
     assert_eq!(rows.len(), 3);
     let mut seen = HashSet::new();
-    for _ in 0..96 {
-        let chosen = plan.alternate_masks(facts.clone(), true).unwrap().first();
+    // Fisher-Yates draws that put each of the three arms first.
+    for indices in [&[2, 1], &[2, 0], &[0, 1]] {
+        let chosen = with_indices(indices, || plan.alternate_masks(facts.clone(), true))
+            .unwrap()
+            .first();
         assert_eq!(chosen.len(), 1);
         seen.insert(rows.iter().position(|r| r == &chosen[0]).unwrap());
-        if seen.len() == 3 {
-            break;
-        }
     }
     assert_eq!(seen.len(), 3);
 }
@@ -2208,14 +2342,17 @@ fn overlapping_mask_orders_credit_only_the_new_sample() {
     assert_eq!(choices.selections().count(), 4);
     let reverse = plan.alternate_masks(facts(&cover), false).unwrap();
     assert_eq!(reverse.selections().count(), 4);
-    // Four combinations per order. After an exhaustive search there
-    // must be no further sample. With a short prefix a shuffle can
-    // repeat a visited combination or add one checked choice.
-    for (quota, visited) in [(MAX_SELECTIONS, 8), (4, 5)] {
-        let mut weights = HashSet::new();
-        for _ in 0..64 {
-            let mut remaining = quota;
-            let best = try_cover(
+    // Four combinations per order. An exhaustive search must take no
+    // sample. After five visits, keep the input order and draw the first
+    // pair (visited), then reverse it and draw the last pair (new).
+    for (quota, visited, indices, votes) in [
+        (MAX_SELECTIONS, 8, &[][..], 8),
+        (4, 5, &[7, 6, 5, 4, 3, 2, 1, 0, 0], 5),
+        (4, 5, &[0, 1, 2, 3, 3, 2, 1, 1, 1], 6),
+    ] {
+        let mut remaining = quota;
+        let best = with_indices(indices, || {
+            try_cover(
                 &req,
                 &plan,
                 &cover,
@@ -2224,20 +2361,11 @@ fn overlapping_mask_orders_credit_only_the_new_sample() {
                 holder,
                 &mut remaining,
             )
-            .unwrap();
-            assert_eq!(quota - remaining, visited - 1);
-            assert!(
-                best.ties == visited as u128
-                    || (remaining == 0 && best.ties == visited as u128 + 1)
-            );
-            if weights.insert(best.ties) {
-                let proof = best.finish(&req).unwrap();
-                assert_eq!(verify(&req, &proof), Ok(ResultKind::AuthenticatedMatches));
-            }
-            if weights.len() == 2 {
-                break;
-            }
-        }
-        assert_eq!(weights.len(), if quota == MAX_SELECTIONS { 1 } else { 2 });
+        })
+        .unwrap();
+        assert_eq!(quota - remaining, visited - 1);
+        assert_eq!(best.ties, votes);
+        let proof = best.finish(&req).unwrap();
+        assert_eq!(verify(&req, &proof), Ok(ResultKind::AuthenticatedMatches));
     }
 }

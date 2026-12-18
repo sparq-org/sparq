@@ -41,38 +41,36 @@ query blanks, modifiers, VALUES, OPTIONAL, UNION or BIND.
   Only SELECT supports GROUP BY, with bound keys. CONSTRUCT reveals all named
   bindings and returns sorted unique triples with fresh template nodes per solution.
 
-Multiplicities are lower bounds. Without DISTINCT the number and shape of
-witness statements can be visible. Distinct labels alone prove no inequality.
-Issuers must deduplicate triples. Unsliced SELECT bags without GROUP BY can
-retry one row per tuple after a failed proof or a row or byte overflow. A retry
-gets the remaining full selection budget minus one, with at least one trial.
-Full answers take priority. A reduction of the same answer competes on cost.
-Both endpoints fill LIMIT in lexical N-Triples projection order, with all
-named CONSTRUCT variables. Count SELECT rows after modifiers and unique
-graph triples for `max_result_size`.
+Issuers must deduplicate triples. Multiplicities are lower bounds. Without
+DISTINCT, witness count and shape can be visible. Labels alone prove no
+inequality. After proof or capacity failure, unsliced SELECT bags without
+GROUP BY can retry one row per tuple with the remaining budget minus one
+and at least one trial. Full answers win. Equal answers compete on cost.
+Fill LIMIT in lexical N-Triples order over all projected terms, including
+all named CONSTRUCT variables. `max_result_size` bounds SELECT rows after
+modifiers or unique graph triples. It also bounds pairwise witness checks.
 
-ASK v2 and matches check issuer eligibility, then group providers by
-used facts. Strict retries include potential inputs to rejected rows.
-Try up to `MAX_SELECTIONS` issuer choices. Original ASK refuses excess
-choices up front. Prefer the wallet answer, then the first feasible answer
-in issuer and document hash order. Try larger covers when smaller ones fail
-the cap. For a given answer rank feasible proofs by fewest views, then bytes,
-then disclosed facts. Estimate shared statement and range costs across rows.
-Count successful document sets once and weight ties by estimated group size.
-Search can miss solutions and sample unevenly. Use up to four views with distinct
-issuer IRIs, two hundred and fifty-six statements each and one hundred thousand working rows.
+ASK v2 and matches group eligible providers by used facts. Strict retries
+include potential inputs to rejected rows. Try up to `MAX_SELECTIONS`
+issuer choices. Original ASK refuses excess choices up front. Prefer the
+wallet answer, then issuer and document hash order. Try larger covers as
+needed. Rank proofs of that answer by fewest views, bytes, then disclosed
+facts. Estimate shared costs across rows. Weight successful document sets
+once by estimated group size. Search can miss solutions and sample unevenly.
+Use up to four views from distinct issuers, two hundred and fifty-six
+statements per view and one hundred thousand working rows.
 
 All profiles allow conjunctive variable-versus-constant FILTERs with
 `<`, `<=`, `=`, `>=` or `>` on canonical signed 64-bit `xsd:integer`
 and timezone-free `YYYY-MM-DD` dates. Matches evaluate visible operands in
 their FILTER scope and require range proofs for hidden operands.
 
-Matches support joins, UNION, VALUES, static term BIND and OPTIONAL. Each row needs a signed triple, bound projection and key terms.
-`prove` refuses missing OPTIONAL witnesses and unprovable comparisons.
-`prove_available_matches` can skip these rows. `prove_with_separate_masks`
-also skips rows with conflicting visibility for a shared position and
-separates independent hidden bindings. This can require more range proofs.
-Left-only combinations in the signed view never prove a match.
+Matches support joins, UNION, VALUES, static term BIND and OPTIONAL.
+Rows need a signed triple and bound projection and key terms. `prove`
+refuses missing OPTIONAL witnesses and unprovable comparisons.
+`prove_available_matches` can skip them. `prove_with_separate_masks` also
+skips visibility conflicts and separates independent hidden bindings,
+which can require more range proofs. Left-only rows never prove a match.
 Matches also support `xsd:unsignedInt` and whole-second zoned
 `xsd:dateTime` and `xsd:dateTimeStamp`. Comparisons use the instant while
 signed terms retain offsets and datatypes. Query blank nodes and fixed paths
@@ -94,7 +92,9 @@ BBS, discrete logs and the composite proof construction. No trusted setup.
 Views reveal issuer indices, graph sizes, visible terms, equality and bounds.
 Original ASK reveals lexical rank. Matches and ASK v2 use derived suite keys
 for HMAC-SHA-256 order. Verifiers cannot check it. Positions can link views.
-Ranking signals that no preferred proof was found. Consider asynchronous
+Issuance order is fixed per issuer and suite, so known lines constrain
+which hidden lines can precede a disclosed line.
+Ranking can signal that no preferred proof was found. Consider asynchronous
 delivery to limit exposure of wallet-dependent search time.
 
 Supply `QueryRequest.trusted_issuers` as `IssuerKey` entries sorted by

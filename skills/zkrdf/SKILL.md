@@ -169,7 +169,11 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
   with blank nodes requires evidence for each fresh instance.
   A positive LIMIT must be filled for either match form. The holder sorts
   N-Triples cells lexically in projection order before slicing, using all
-  named bindings for CONSTRUCT.
+  named bindings for CONSTRUCT. The verifier checks the graph size
+  before comparing duplicate witnesses. Across all groups, it allows
+  at most as many pairwise comparisons as there are unordered pairs
+  of `max_result_size` rows. Larger checks return `Error::Capacity`
+  even when repeated triples collapse to a small graph.
   The verifier slices its signed view by the same projected cells.
   Tied keys may use different witnesses at each endpoint.
   At the slice boundary the holder can try other witnesses with the same
@@ -230,8 +234,10 @@ New matches and ASK v2 issuance deduplicates lines and orders them by
 HMAC-SHA-256 of each domain-tagged canonical line. A separate HMAC over
 a key derivation label and suite header derives the ordering key from the
 issuer secret. The verifier relies on the issuer to follow this procedure.
-Positions can still link repeated disclosures. Reissue older matches credentials to
-replace their lexical ordering. By default,
+Issuance order is fixed per issuer and suite, so known lines constrain
+which hidden lines can precede a disclosed line.
+Positions can still link repeated disclosures. Reissue older matches
+credentials to replace their lexical ordering. By default,
 equal hidden terms share a placeholder across rows. Without DISTINCT, the
 witness count and shape are visible. Multiplicities are lower bounds. The
 verifier relies on issuers deduplicating triples before signing.
