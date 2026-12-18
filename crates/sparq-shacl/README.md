@@ -9,7 +9,7 @@
 
 Opt-in **SHACL Core + SHACL-SPARQL** validation over [`sparq_core::Graph`]s.
 Core constraints scan indexes by dictionary ID. A sole `sh:sparql` constraint over multiple IRI targets
-can also project an outgoing edge directly, optionally testing a fixed triple on its object.
+can project an outgoing edge directly from the store's default graph and optionally test a fixed triple on its object.
 Only calls to `sparq-engine` count toward `sparql_constraint_executions()`. Reports include
 `conforms` and result details via `to_turtle()`, `to_ntriples()`, `to_json()` and `to_text()`.
 
