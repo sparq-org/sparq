@@ -1723,8 +1723,7 @@ mod tests {
     }
 
     #[cfg(feature = "parallel")]
-    #[test]
-    fn large_build_uses_parallel_radix_and_matches_comparison_sort() {
+    fn radix_test_pools() -> (rayon::ThreadPool, rayon::ThreadPool) {
         let pool = |threads| {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
@@ -1732,8 +1731,56 @@ mod tests {
                 .build()
                 .unwrap()
         };
-        let narrow = pool(2);
-        let wide = pool(4);
+        (pool(2), pool(4))
+    }
+
+    #[cfg(feature = "parallel")]
+    fn radix_test_triples(n: usize, distinct: usize) -> Vec<[Id; 3]> {
+        let mut triples = Vec::with_capacity(2 * n);
+        for i in (0..n).rev() {
+            let id = (i % distinct) as Id;
+            triples.push([id % 257, id % 7, id.wrapping_mul(0x9e37_79b9)]);
+        }
+        triples.extend_from_within(..101);
+        triples
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn large_build_matches_wave_build_including_dedup_and_fallback() {
+        let (narrow, wide) = radix_test_pools();
+        let n = 262_147;
+        assert!(narrow.install(|| radix_chunk_len(n)).is_none());
+        assert!(wide.install(|| radix_chunk_len(3072)).is_none());
+        assert!(wide.install(|| radix_chunk_len(n)).is_some());
+
+        // Both inputs start large. Only the first stays large after dedup.
+        for distinct in [n, 4099] {
+            let triples = radix_test_triples(n, distinct);
+            let reference = narrow.install(|| TripleStore::from_triples(triples.clone()));
+            let store = wide.install(|| TripleStore::from_triples(triples));
+            assert_eq!(store.len(), distinct);
+            for &perm in BUILT {
+                let PermData::Owned(rows) = &store.perms[perm as usize] else {
+                    panic!("missing {perm:?} index");
+                };
+                assert_eq!(
+                    rows.capacity(),
+                    distinct,
+                    "{perm:?} retained scratch capacity"
+                );
+                assert!(
+                    rows == reference.perms[perm as usize].as_slice(),
+                    "{perm:?} differs"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn large_build_uses_parallel_radix_and_matches_comparison_sort() {
+        let (narrow, wide) = radix_test_pools();
         // Exercise both dispatches: the SPO sort sees the full input,
         // while the derived sorts see only the distinct rows.
         for (n, distinct, sorts) in [
@@ -1741,12 +1788,7 @@ mod tests {
             (262_147, 4099, 1),
             (3072, 3072, 0),
         ] {
-            let mut triples = Vec::with_capacity(2 * n);
-            for i in (0..n).rev() {
-                let id = (i % distinct) as Id;
-                triples.push([id % 257, id % 7, id.wrapping_mul(0x9e37_79b9)]);
-            }
-            triples.extend_from_within(..101);
+            let triples = radix_test_triples(n, distinct);
             let build = |pool: &rayon::ThreadPool, compressed: bool, expected_sorts| {
                 pool.install(|| {
                     PARALLEL_RADIX_SORTS.set(0);

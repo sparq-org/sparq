@@ -820,14 +820,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Graph::load_str("", "turtle").map_err(|e| format!("init: {e}"))?
         }
         (Some(path), false) => {
-            let text = std::fs::read_to_string(path)?;
             eprintln!("loading {path} ({format}) ...");
-            // The dictionary and encoded triples own their data. Release the
-            // input before allocating the permutation indexes and sort buffer.
-            let (dict, triples) = Graph::parse_to_triples(&text, &format)
-                .map_err(|e| format!("failed to load {path}: {e}"))?;
-            drop(text);
-            Graph::from_parts(dict, triples)
+            Graph::load_file(path, &format).map_err(|e| format!("failed to load {path}: {e}"))?
         }
         (None, false) => {
             eprintln!("no data file given — starting with an empty default graph");
