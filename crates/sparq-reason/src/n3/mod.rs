@@ -158,6 +158,8 @@ struct StoredFact {
 
 impl SharedFact {
     fn new(terms: [Term; 3]) -> Self {
+        #[cfg(test)]
+        tests::FACT_ALLOCATIONS.set(tests::FACT_ALLOCATIONS.get() + 1);
         Self(Rc::new(StoredFact {
             terms,
             slots: Default::default(),
@@ -233,10 +235,6 @@ impl RoundDelta {
             self.many.insert(first);
         }
         self.many.insert(row);
-    }
-
-    fn contains(&self, row: &[Term; 3]) -> bool {
-        self.single.as_deref() == Some(row) || self.many.contains(row)
     }
 
     fn iter(&self) -> impl Iterator<Item = &SharedFact> {
@@ -2591,38 +2589,31 @@ impl<'a> Composition<'a> {
         Ok(())
     }
 
-    /// Publish the final rule's delta directly to the membership set. Its
-    /// inputs are the previous delta and predicate rows, which must stay
-    /// frozen until both seed directions have finished.
+    /// Stream the final rule into a new predicate. For an existing predicate,
+    /// the scheduler filters old facts by reference after a bounded prefix.
     fn insert_delta(
         &self,
         facts: &mut FactIndex,
         delta: &RoundDelta,
         next: &mut RoundDelta,
     ) -> bool {
-        let mut pending = Vec::new();
+        if facts.p.contains_key(self.output) {
+            return false;
+        }
+        let mut target = PredicateFacts::default();
         let handled = self.visit(&facts.p, Some(delta), |row, _| {
-            // Only duplicates from earlier rounds were filtered before
-            // insertion. At capacity this distinction affects scan order.
-            if facts.all.len() == facts.all.capacity()
-                && facts.all.contains(&row)
-                && !next.contains(&row)
-            {
-                return;
-            }
+            // Every duplicate is from this round, so insert even at capacity
+            // to preserve the queued evaluator's growth and scan order.
             let row = SharedFact::new(row);
             if facts.all.insert(row.clone()) {
                 next.push(row.clone());
-                pending.push(row);
-            }
-        });
-        if !pending.is_empty() {
-            #[cfg(test)]
-            tests::STREAMED_ROWS.set(tests::STREAMED_ROWS.get() + pending.len());
-            let target = facts.p.entry(self.output.clone()).or_default();
-            for row in pending {
                 target.append(row);
             }
+        });
+        if !target.rows.is_empty() {
+            #[cfg(test)]
+            tests::STREAMED_ROWS.set(tests::STREAMED_ROWS.get() + target.rows.len());
+            facts.p.insert(self.output.clone(), target);
         }
         handled
     }
@@ -12180,6 +12171,7 @@ mod tests {
     thread_local! {
         pub(super) static STAGED_IRIS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static INTERN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static FACT_ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static STREAMED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static CHAIN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static DEFERRED_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -12845,23 +12837,41 @@ mod tests {
     }
 
     #[test]
+    fn wide_chain_bounds_allocations_on_a_precomputed_hierarchy() {
+        // The first round reaches every superclass. Later paths only
+        // rediscover facts, even with room left in the membership set.
+        let doc = "@prefix : <urn:> . :s :type :a .
+                   :a :sub :b, :c, :d, :e . :b :sub :c, :d, :e .
+                   :c :sub :d, :e . :d :sub :e .
+                   { ?x :type ?y . ?y :sub ?z } => { ?x :type ?z } .";
+        let before = FACT_ALLOCATIONS.get();
+        let rows = reason_n3(&mut Dict::new(), doc).unwrap();
+        assert_eq!(rows.len(), 15);
+        // The scheduler can defer membership checks for at most the
+        // width of the delta (the four types derived in round one).
+        assert!((rows.len()..=rows.len() + 4).contains(&(FACT_ALLOCATIONS.get() - before)));
+        compare_join_with_metered(doc);
+    }
+
+    #[test]
     fn final_chain_deduplicates_wide_deltas_in_firing_order() {
         let check = |doc: &str, expected| {
             let before = STREAMED_ROWS.get();
             compare_join_with_metered(doc);
             assert_eq!(STREAMED_ROWS.get() - before, expected, "{doc}");
         };
-        let seed = ":s :p :b, :c . :b :q :d . :c :q :e .";
+        let seed = ":s :src :d, :e . { ?x :src ?y } => { ?x :p ?y } .";
         for body in ["?x :p ?y . ?y :q ?z", "?y :q ?z . ?x :p ?y"] {
-            let rule = format!("{{ {body} }} => {{ ?x :p ?z }} .");
+            let rule = format!("{{ {body} }} => {{ ?x :out ?z }} .");
             let paths = format!("@prefix : <urn:> . {seed} :d :q :f . :e :q :f .");
-            // The later q edge must see the accepted p row in the index.
+            // A later q edge joins the p rows after the output is populated.
             check(
-                &format!("{paths} {{ :s :p :f }} => {{ :f :q :g }} . {rule}"),
+                &format!("{paths} {{ :s :out :f }} => {{ :e :q :g }} . {rule}"),
                 1,
             );
             for (before, after) in [
                 ("{ ?x :p ?y } <= { ?x :missing ?y } .", ""),
+                (":z :out :other .", ""),
                 (":z :q (:list) .", ""),
                 (":z :p (:list) .", ""),
                 ("{ ?x :p :d } => { ?x :other :y } .", ""),
@@ -12877,9 +12887,9 @@ mod tests {
             let mut set = FxHashSet::<[Term; 3]>::default();
             set.reserve(12);
             for (extra, asserted, fresh) in [
-                (":s :p :f .", 7, 0),
-                ("", 6, 1),
-                (":d :q :g . :e :q :g .", 8, 2),
+                (":s :out :f .", 5, 0),
+                ("", 4, 1),
+                (":d :q :g . :e :q :g .", 6, 2),
             ] {
                 let mut doc = format!("{paths} {extra} {rule}");
                 for i in asserted + 2 + fresh..set.capacity() {
@@ -12891,8 +12901,8 @@ mod tests {
 
         // A lone delta continues through the existing scheduler.
         check(
-            "@prefix : <urn:> . :s :p :a . :a :q :b . :b :q :c, :d .
-             { ?x :p ?y . ?y :q ?z } => { ?x :p ?z } .",
+            "@prefix : <urn:> . :s :src :b . :b :q :c, :d .
+             { ?x :src ?y } => { ?x :p ?y } . { ?x :p ?y . ?y :q ?z } => { ?x :out ?z } .",
             0,
         );
 
