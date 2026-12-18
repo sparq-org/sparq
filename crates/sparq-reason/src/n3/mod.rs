@@ -289,6 +289,17 @@ struct PredicateFacts {
 }
 
 impl PredicateFacts {
+    /// Rows added in the last round form a suffix in each predicate index.
+    /// A full scan has no old rows. An unchanged predicate takes one probe.
+    fn old_len(&self, delta: Option<&RoundDelta>) -> usize {
+        let Some(delta) = delta else { return 0 };
+        if self.rows.last().is_some_and(|row| delta.contains(row)) {
+            self.rows.partition_point(|row| !delta.contains(row))
+        } else {
+            self.rows.len()
+        }
+    }
+
     fn append(&mut self, row: SharedFact) {
         self.has_non_atomic_terms |= !is_atomic(&row[0]) || !is_atomic(&row[2]);
         self.subjects.append(&row, self.rows.len());
@@ -2496,10 +2507,15 @@ impl<'a> PredicateJoin<'a> {
         })
     }
 
-    /// The scheduler matches variable predicates against the full store each
-    /// round. Here the fact subject is a distinct, unbound variable, so even
-    /// a predicate bound to rdf:first/rest cannot compute over a bound list.
-    fn visit(&self, facts: &FactIndex, mut emit: impl FnMut([Term; 3], [&[Term; 3]; 2])) -> bool {
+    /// The fact subject is a distinct, unbound variable, so even a predicate
+    /// bound to rdf:first/rest cannot compute over a bound list. Both inputs
+    /// come from stored rows and only pairs with a new row can add facts.
+    fn visit(
+        &self,
+        facts: &FactIndex,
+        delta: Option<&RoundDelta>,
+        mut emit: impl FnMut([Term; 3], [&[Term; 3]; 2]),
+    ) -> bool {
         let Some(maps) = facts.p.get(self.mapping) else {
             return true;
         };
@@ -2513,9 +2529,9 @@ impl<'a> PredicateJoin<'a> {
         {
             return false;
         }
-        #[cfg(test)]
-        tests::PREDICATE_JOINS.set(tests::PREDICATE_JOINS.get() + 1);
         let mut pair = |map: &[Term; 3], fact: &[Term; 3]| {
+            #[cfg(test)]
+            tests::PREDICATE_JOINS.set(tests::PREDICATE_JOINS.get() + 1);
             let g = self.head.map(|source| match source {
                 Projection::Fact(i) => fact[i].clone(),
                 Projection::Mapped => map[2].clone(),
@@ -2526,17 +2542,37 @@ impl<'a> PredicateJoin<'a> {
         };
         // Preserve the unifier's scan order for both possible first atoms.
         if self.mapping_first {
-            for map in &maps.rows {
+            let old_maps = maps.old_len(delta);
+            for (i, map) in maps.rows.iter().enumerate() {
                 if let Some(target) = facts.p.get(&map[0]) {
-                    for fact in &target.rows {
+                    // A new mapping can match the entire relation. An old
+                    // mapping only needs the newly appended suffix.
+                    let start = if i < old_maps {
+                        target.old_len(delta)
+                    } else {
+                        0
+                    };
+                    for fact in &target.rows[start..] {
                         pair(map, fact);
                     }
                 }
             }
         } else {
+            // The global scan follows hash order, so it has no delta suffix.
+            // Skip it altogether when neither side of the join changed.
+            if let Some(delta) = delta {
+                if !delta.iter().any(|row| {
+                    &row[1] == self.mapping
+                        || maps.subjects.matching(&maps.rows, &row[1]).len() != 0
+                }) {
+                    return true;
+                }
+            }
             for fact in facts.iter() {
                 for map in maps.subjects.matching(&maps.rows, &fact[1]) {
-                    pair(map, fact);
+                    if delta.is_none_or(|d| d.contains(fact) || d.contains(map)) {
+                        pair(map, fact);
+                    }
                 }
             }
         }
@@ -2686,6 +2722,8 @@ fn run_closure_in(
     // rule whose premise reads the store outside its joins, by its relations' [`StoreRead`]
     // declarations ([`reads_store_outside_joins`]): scoped operators, list walks over a
     // stored list, and virtual list matches, none of which a join delta announces.
+    // A direct predicate join can still use the delta when it proves the
+    // variable predicate only matches stored rows (see PredicateJoin::visit).
     // Pure-builtin rules over rule-local values (no join atom, no store read) fire only in
     // the naive rounds.
     let rule_meta: Vec<(Vec<usize>, bool)> = rules
@@ -2993,7 +3031,7 @@ fn run_closure_in(
                     };
                     let handled = match join {
                         DirectJoin::Chain(chain) => chain.visit(&facts.p, changes, emit),
-                        DirectJoin::Predicate(plan) => plan.visit(&facts, emit),
+                        DirectJoin::Predicate(plan) => plan.visit(&facts, changes, emit),
                     };
                     if handled {
                         continue;
@@ -11682,6 +11720,33 @@ mod tests {
     }
 
     #[test]
+    fn predicate_joins_project_each_pair_once_before_the_closing_check() {
+        for atoms in ["?p :map ?v . ?s ?p ?o", "?s ?p ?o . ?p :map ?v"] {
+            // New facts can match old mappings, new mappings can expose old
+            // facts, and a pair with both sides new must fire only once.
+            for (added, pairs) in [
+                (":x :other :y", 2),
+                (":x :p :c . :y :p :d", 6),
+                (":p :map :C . :other :map :D", 4),
+                (":p :map :C . :x :p :c . :z :q :d . :q :map :D", 7),
+                (":map :map :C . :q :map :D", 6),
+                (":q :map :D, :E . :z :q :d", 4),
+            ] {
+                let src = format!(
+                    "@prefix : <urn:ex:> . :p :map :A, :B . :a :p :b . :u :other :v .
+                     {{ :a :p :b }} => {{ {added} }} .
+                     {{ {atoms} }} => {{ ?s :out ?v }} ."
+                );
+                let before = PREDICATE_JOINS.get();
+                compare_join_with_metered(&src);
+                // Each unmetered mode also runs a full closing round in debug.
+                let scans = 1 + usize::from(cfg!(debug_assertions));
+                assert_eq!(PREDICATE_JOINS.get() - before, 3 * scans * pairs, "{src}");
+            }
+        }
+    }
+
+    #[test]
     fn predicate_joins_decline_before_emitting_on_compound_terms() {
         let src = "@prefix : <http://ex/> . :p :map :v . :a :p :b .
                    { ?p :map ?v . ?s ?p ?o } => { ?o :kind ?v } .";
@@ -11699,10 +11764,14 @@ mod tests {
             let mut facts = FactIndex::from_iter(parsed.facts);
             let row = Rc::new(parsed.rules[1].conclusion[0].clone());
             let mut fired = 0;
-            assert!(join.visit(&facts, |_, _| fired += 1));
+            assert!(join.visit(&facts, None, |_, _| fired += 1));
             assert_eq!(fired, 1);
+            let mut delta = RoundDelta::default();
+            delta.push(Rc::clone(&row));
             assert!(facts.insert(row));
-            assert!(!join.visit(&facts, |_, _| panic!("partial firing")));
+            for changes in [None, Some(&delta)] {
+                assert!(!join.visit(&facts, changes, |_, _| panic!("partial firing")));
+            }
         }
         for doc in [
             src.replace("?s ?p ?o", "?o ?p ?o"),
