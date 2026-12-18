@@ -15,12 +15,52 @@ pub(super) fn project_bindings(mut b: Bindings, vars: &[Variable]) -> Bindings {
     if cols.len() == b.vars.len() && cols.iter().enumerate().all(|(i, c)| *c == Some(i)) {
         return b;
     }
+    let recycle = cols.len() == b.vars.len() && cols.len() > Row::new().inline_size();
+    #[cfg(feature = "parallel")]
+    let projected = try_parallel_project(&mut b.rows, &cols, recycle);
+    #[cfg(not(feature = "parallel"))]
+    let projected = false;
+    if !projected {
+        project_block(&mut b.rows, &cols, recycle);
+    }
+    b.sorted_by = b.sorted_by.filter(|sv| vars.contains(sv));
+    b.vars = vars.to_vec();
+    b
+}
+
+#[cfg(test)]
+thread_local! {
+    #[cfg(feature = "parallel")]
+    pub(super) static PARALLEL_PROJECTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(feature = "dp-planner")]
+    pub(super) static NARROW_JOINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "parallel")]
+fn try_parallel_project(rows: &mut [Row], cols: &[Option<usize>], recycle: bool) -> bool {
+    use rayon::prelude::*;
+
+    // A synchronous submission can wait behind unrelated work past a
+    // deadline or cancellation. Keep budgeted projections on the caller.
+    if rows.len() < PAR_THRESHOLD || budget::active() || rayon::current_num_threads() == 1 {
+        return false;
+    }
+    #[cfg(test)]
+    PARALLEL_PROJECTS.set(PARALLEL_PROJECTS.get() + 1);
+    // Each block owns its scratch row. Rewriting disjoint slots in place
+    // preserves solution order and the associated blank-node identities.
+    rows.par_chunks_mut(2048)
+        .for_each(|block| project_block(block, cols, recycle));
+    true
+}
+
+#[inline]
+fn project_block(rows: &mut [Row], cols: &[Option<usize>], recycle: bool) {
     // Read every source cell before overwriting the row (permutations and
     // repeated columns). For wide permutations recycle the previous row's
     // allocation. A narrowing projection should release its excess storage.
     let mut scratch = Row::new();
-    let recycle = cols.len() == b.vars.len() && cols.len() > scratch.inline_size();
-    for row in &mut b.rows {
+    for row in rows {
         let cells = cols.iter().map(|c| c.map_or(NO_ID, |i| row[i]));
         if recycle {
             scratch.clear();
@@ -30,9 +70,47 @@ pub(super) fn project_bindings(mut b: Bindings, vars: &[Variable]) -> Bindings {
             *row = cells.collect();
         }
     }
-    b.sorted_by = b.sorted_by.filter(|sv| vars.contains(sv));
-    b.vars = vars.to_vec();
-    b
+}
+
+/// Trim private columns before the final join replicates them across
+/// matches. Keep every shared key in its original order on both sides.
+/// Projection preserves row counts, including duplicate keys.
+#[cfg(feature = "dp-planner")]
+pub(super) fn join_projected(left: Bindings, right: Bindings, vars: &[Variable]) -> Bindings {
+    let shared = left.vars.iter().filter(|v| right.vars.contains(v)).count();
+    // Shared columns appear only once in the combined row.
+    let limit = Row::new().inline_size() + shared;
+    if left.vars.len() + right.vars.len() <= limit {
+        return join_bindings(left, right);
+    }
+    let keep = |side: &Bindings, other: &Bindings| {
+        side.vars
+            .iter()
+            .filter(|v| vars.contains(v) || other.vars.contains(v))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let left_vars = keep(&left, &right);
+    let right_vars = keep(&right, &left);
+    if left_vars.len() + right_vars.len() > limit {
+        return join_bindings(left, right);
+    }
+    #[cfg(test)]
+    NARROW_JOINS.set(NARROW_JOINS.get() + 1);
+    // If one projection suffices, avoid rewriting a large probe input
+    // whose rows might mostly miss. Never swap the join's input order.
+    let left_only = left_vars.len() + right.vars.len() <= limit;
+    let right_only = left.vars.len() + right_vars.len() <= limit;
+    if left_only && (!right_only || left.rows.len() <= right.rows.len()) {
+        return join_bindings(project_bindings(left, &left_vars), right);
+    }
+    if right_only {
+        return join_bindings(left, project_bindings(right, &right_vars));
+    }
+    join_bindings(
+        project_bindings(left, &left_vars),
+        project_bindings(right, &right_vars),
+    )
 }
 
 pub(super) fn distinct_bindings(b: &mut Bindings) {
@@ -608,6 +686,175 @@ pub(super) fn order_bindings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "dp-planner")]
+    #[test]
+    fn projected_join_keeps_all_keys_and_duplicate_matches() {
+        let vars: Vec<_> = (0..7)
+            .map(|i| Variable::new(format!("v{i}")).unwrap())
+            .collect();
+        let side = |cols: &[usize], values: &[[Id; 4]], sorted: bool| {
+            Bindings::new(
+                cols.iter().map(|&i| vars[i].clone()).collect(),
+                values.iter().map(|row| Row::from_slice(row)).collect(),
+                sorted.then(|| vars[0].clone()),
+            )
+        };
+        for (sorted, unbound) in [(true, false), (false, false), (false, true)] {
+            // Distinct payloads for the same key expose a change in match
+            // order. A near miss agrees on just the primary key.
+            let key = if unbound { NO_ID } else { 1 };
+            let left = || {
+                side(
+                    &[0, 1, 2, 3],
+                    &[[key, 8, 1, 2], [1, 8, 6, 3], [1, 9, 7, 5], [2, 7, 4, 5]],
+                    sorted,
+                )
+            };
+            let right = || {
+                side(
+                    &[4, 1, 0, 5],
+                    &[[9, 8, 1, 6], [5, 8, 1, 3], [9, 7, 1, 7], [3, 7, 2, 8]],
+                    sorted,
+                )
+            };
+            for (cols, narrow) in [
+                (&[2, 4][..], true),
+                (&[4, 2, 6], true),
+                (&[1], true),
+                (&[2, 3, 4], false),
+            ] {
+                let selected: Vec<_> = cols.iter().map(|&i| vars[i].clone()).collect();
+                let expected = project_bindings(join_bindings(left(), right()), &selected);
+                let joined = join_projected(left(), right(), &selected);
+                assert_eq!(joined.vars.len() <= Row::new().inline_size(), narrow);
+                let actual = project_bindings(joined, &selected);
+                assert_eq!(actual.vars, expected.vars);
+                assert_eq!(actual.rows, expected.rows);
+                assert_eq!(actual.sorted_by, expected.sorted_by);
+            }
+        }
+    }
+
+    #[cfg(feature = "dp-planner")]
+    #[test]
+    fn projected_join_leaves_the_larger_input_intact_when_one_side_suffices() {
+        let vars: Vec<_> = (0..7)
+            .map(|i| Variable::new(format!("v{i}")).unwrap())
+            .collect();
+        let small = || Bindings::unsorted(vars[..4].to_vec(), vec![Row::from_slice(&[1, 2, 3, 4])]);
+        let large = || {
+            Bindings::unsorted(
+                vars[3..].to_vec(),
+                vec![
+                    Row::from_slice(&[4, 5, 6, 7]),
+                    Row::from_slice(&[4, 8, 9, 0]),
+                ],
+            )
+        };
+        let selected = &vars[3..4];
+        for (left, right) in [(small(), large()), (large(), small())] {
+            let joined = join_projected(left, right, selected);
+            assert_eq!(joined.vars, large().vars);
+            assert_eq!(joined.rows, large().rows);
+            assert_eq!(
+                project_bindings(joined, selected).rows,
+                vec![Row::from_slice(&[4]); 2]
+            );
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_projection_preserves_cells_and_solution_positions() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let n = PAR_THRESHOLD + 13;
+        let vars: Vec<_> = (0..7)
+            .map(|i| Variable::new(format!("v{i}")).unwrap())
+            .collect();
+        pool.install(|| {
+            // Reorder, repeat and omit columns across block boundaries. Include
+            // absent variables, unbound values, and rows on both sides of a spill.
+            for (width, indices) in [
+                (3, &[1, 2][..]),
+                (4, &[2, 0, 2, 6]),
+                (3, &[]),
+                (3, &[2, 1, 0, 6, 0]),
+                (6, &[3, 5, 0]),
+                (6, &[5, 4, 3, 2, 1, 0]),
+            ] {
+                let rows: Vec<Row> = (0..n as Id)
+                    .map(|i| Row::from_slice(&[i, i % 5, NO_ID, 0, Id::MAX - i, i % 13][..width]))
+                    .collect();
+                let cols: Vec<_> = indices.iter().map(|&i| (i < width).then_some(i)).collect();
+                let projection: Vec<_> = indices.iter().map(|&i| vars[i].clone()).collect();
+                let mut serial = rows.clone();
+                let recycle = width == indices.len() && width > Row::new().inline_size();
+                project_block(&mut serial, &cols, recycle);
+                let mut parallel = rows.clone();
+                assert!(try_parallel_project(&mut parallel, &cols, recycle));
+                assert_eq!(parallel, serial);
+
+                let input_vars = vars[..width].to_vec();
+                let mut input = Bindings::new(input_vars, rows, Some(vars[0].clone()));
+                let scope = input.bnode_solution(0).0;
+                input.bnode_scope.get_mut().unwrap().remap((0..n).rev());
+                let buffer = input.rows.as_ptr();
+                let output = project_bindings(input, &projection);
+                assert_eq!(output.rows.as_ptr(), buffer);
+                assert_eq!(output.vars, projection);
+                assert_eq!(output.sorted_by.is_some(), indices.contains(&0));
+                assert_eq!(output.rows, serial);
+                for i in 0..n {
+                    assert_eq!(output.bnode_solution(i), (scope, (n - i - 1) as u64));
+                }
+            }
+        });
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_projection_declines_before_writing() {
+        use crate::QueryBudget;
+
+        let free = QueryBudget::unlimited();
+        let limited = QueryBudget {
+            max_bytes: Some(1 << 24),
+            ..free.clone()
+        };
+        let strict = QueryBudget {
+            strict_numeric_capacity: true,
+            ..free.clone()
+        };
+        let cancellable = QueryBudget::cancelled_by(Default::default());
+        let vars = [Variable::new("a").unwrap(), Variable::new("b").unwrap()];
+        for (workers, n, limits) in [
+            (2, PAR_THRESHOLD - 1, &free),
+            (1, PAR_THRESHOLD, &free),
+            (2, PAR_THRESHOLD, &limited),
+            (2, PAR_THRESHOLD, &strict),
+            (2, PAR_THRESHOLD, &cancellable),
+        ] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                budget::with_budget(limits, || {
+                    let mut b =
+                        Bindings::unsorted(vars.to_vec(), vec![Row::from_slice(&[1, 2]); n]);
+                    assert!(!try_parallel_project(&mut b.rows, &[Some(1)], false));
+                    assert!(b.rows.iter().all(|r| r.as_slice() == [1, 2]));
+                    let out = project_bindings(b, &vars[1..]);
+                    assert_eq!(out.rows.len(), n);
+                    assert!(out.rows.iter().all(|r| r.as_slice() == [2]));
+                })
+            });
+        }
+    }
 
     #[test]
     fn projection_releases_filtered_rows_before_the_next_subquery() {

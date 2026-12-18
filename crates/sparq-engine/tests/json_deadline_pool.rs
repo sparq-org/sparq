@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-// Only one test at a time may submit jobs to this process's single worker.
+// Only one test at a time may submit jobs to the global pool.
 static POOL: LazyLock<Mutex<()>> = LazyLock::new(|| {
     rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
+        .num_threads(2)
         .build_global()
         .unwrap();
     Mutex::new(())
@@ -43,6 +43,19 @@ fn occupy_worker_after(jobs: usize) -> mpsc::SyncSender<()> {
     release_tx
 }
 
+// Use a multi-worker pool so parallel modifiers are eligible. Keep the
+// spare occupied even when the other worker may run one submission.
+fn occupy_pool_after(jobs: usize) -> impl FnOnce() {
+    let workers = [occupy_worker_after(0), occupy_worker_after(jobs)];
+    move || {
+        for worker in workers {
+            worker
+                .send(())
+                .expect("request waited for unrelated Rayon work");
+        }
+    }
+}
+
 #[test]
 fn expired_json_does_not_wait_for_busy_rayon_pool() {
     let _pool = POOL.lock().unwrap();
@@ -57,7 +70,7 @@ fn expired_json_does_not_wait_for_busy_rayon_pool() {
         60_000
     );
 
-    let release = occupy_worker_after(0);
+    let release = occupy_pool_after(0);
     let budget = QueryBudget {
         deadline: Some(Instant::now() - Duration::from_millis(1)),
         ..QueryBudget::unlimited()
@@ -67,9 +80,7 @@ fn expired_json_does_not_wait_for_busy_rayon_pool() {
         emitted += 1;
         ControlFlow::Continue(())
     });
-    release
-        .send(())
-        .expect("expired request waited for unrelated Rayon work");
+    release();
     assert_eq!(result.unwrap_err(), "query budget exceeded (timeout)");
     assert_eq!(
         emitted, 0,
@@ -97,12 +108,36 @@ fn buffered_json_finishes_with_one_rayon_submission() {
     let expected =
         sparq_engine::json::to_sparql_json(&sparq_engine::query(&graph, &query).unwrap());
 
-    let release = occupy_worker_after(1);
+    let release = occupy_pool_after(1);
     let result = query_json_with_budget(&graph, &query, &live_budget());
-    release
-        .send(())
-        .expect("buffered request waited for another Rayon submission");
+    release();
     assert!(result.unwrap() == expected, "buffered output changed");
+}
+
+#[test]
+fn live_hash_probe_finishes_with_one_rayon_submission() {
+    let _pool = POOL.lock().unwrap();
+    let graph = Graph::load_str("", "turtle").unwrap();
+    // The product probes a four-row posting. OFFSET leaves only the last
+    // probe's matches, so writing the answer needs no pool submission.
+    let query = format!(
+        "SELECT ?v ?b WHERE {{
+            VALUES ?k {{ {} }} VALUES ?v {{ {} }}
+            VALUES (?k ?b) {{ (1 2) (1 3) (1 4) (1 5) }}
+        }} OFFSET 262140",
+        "1 ".repeat(256),
+        (0..256).map(|v| format!(" {v}")).collect::<String>()
+    );
+    let expected = query_json(
+        &graph,
+        "SELECT ?v ?b WHERE { VALUES (?v ?b) { (255 2) (255 3) (255 4) (255 5) } }",
+    )
+    .unwrap();
+
+    let release = occupy_pool_after(1);
+    let result = query_json_with_budget(&graph, &query, &live_budget());
+    release();
+    assert_eq!(result.unwrap(), expected);
 }
 
 #[test]
@@ -121,14 +156,11 @@ fn live_json_finishes_while_the_pool_is_busy_during_delivery() {
         emitted += 1;
         if emitted == 2 {
             // Hold the worker until the entire document has been delivered.
-            release = Some(occupy_worker_after(0));
+            release = Some(occupy_pool_after(0));
         }
         ControlFlow::Continue(())
     });
-    release
-        .unwrap()
-        .send(())
-        .expect("stream waited for the pool to resume");
+    release.unwrap()();
     result.unwrap();
     assert!(emitted > 2);
     assert!(
@@ -150,14 +182,55 @@ fn cancelled_json_does_not_wait_for_the_pool_or_close_the_document() {
         assert!(!chunk.ends_with("]}}"), "closed a cancelled result");
         emitted += 1;
         if emitted == 2 {
-            release = Some(occupy_worker_after(0));
+            release = Some(occupy_pool_after(0));
             cancel.store(true, Ordering::Relaxed);
         }
         ControlFlow::Continue(())
     });
-    release
-        .unwrap()
-        .send(())
-        .expect("cancelled request queued another batch");
+    release.unwrap()();
     assert_eq!(result.unwrap_err(), "query budget exceeded (cancelled)");
+}
+
+#[test]
+fn live_modifiers_finish_while_both_workers_are_busy() {
+    let _pool = POOL.lock().unwrap();
+    let mut ttl = String::new();
+    for s in 0..256 {
+        for i in 0..16 {
+            ttl.push_str(&format!(
+                "<urn:s{s}> <urn:tag> {i} ; <urn:category> {i} .\n"
+            ));
+        }
+    }
+    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    // Both scans and both final answers are small. Only the joined rows
+    // cross the parallel threshold, before DISTINCT or OFFSET takes effect.
+    for query in [
+        "SELECT ?t ?c WHERE { ?s <urn:tag> ?t ; <urn:category> ?c } OFFSET 65535",
+        "SELECT DISTINCT ?t ?c WHERE { ?s <urn:tag> ?t ; <urn:category> ?c }",
+    ] {
+        let expected = query_json(&graph, query).unwrap();
+        let release = occupy_pool_after(0);
+        let result = query_json_with_budget(&graph, query, &live_budget());
+        release();
+        assert_eq!(result.unwrap(), expected);
+    }
+}
+
+#[test]
+fn duplicate_heavy_distinct_needs_no_pool_even_without_a_budget() {
+    let _pool = POOL.lock().unwrap();
+    let graph = Graph::load_str("", "turtle").unwrap();
+    // Identity projection isolates DISTINCT. The small product contains
+    // the same pairs once each, in order of first occurrence.
+    let values = (0..16).map(|i| format!(" {i}")).collect::<String>();
+    let query = |v: &str| {
+        format!("SELECT DISTINCT ?x ?y WHERE {{ VALUES ?x {{ {v} }} VALUES ?y {{ {v} }} }}")
+    };
+    let expected = query_json(&graph, &query(&values)).unwrap();
+    let repeated = query(&values.repeat(16));
+    let release = occupy_pool_after(0);
+    let result = query_json(&graph, &repeated);
+    release();
+    assert_eq!(result.unwrap(), expected);
 }
