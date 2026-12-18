@@ -88,13 +88,14 @@ test('SELECT builds compact RDF terms directly and converts only the general suf
   const [blank] = store.query('SELECT ?s WHERE { ?s <urn:p> ?o }');
   assert.equal(blank.get('s').termType, 'BlankNode');
   const prefix = '(<urn:a> 123) (<urn:b> 456) (UNDEF <urn:c>) (<urn:a> 123) (<urn:d> "salut"@fr) (<urn:d> "نص"@ar--rtl)';
-  for (const suffix of ['', '(<urn:d> "a\\nb"@fr)', '(<urn:d> "a\\nb")', '(UNDEF UNDEF)']) {
+  const emptyRow = '(UNDEF UNDEF)';
+  for (const suffix of ['', '(<urn:d> "a\\nb"@fr)', '(<urn:d> "a\\nb")', emptyRow]) {
     const query = `SELECT * WHERE { VALUES (?s ?o) { ${prefix} ${suffix} (<urn:e> "end") } }`;
     const json = JSON.parse(store.queryJson(query)).results.bindings;
     const expected = json.map(row => Object.entries(row).map(([name, term]) =>
       [DF.variable(name), termFromSparqlJson(term)]));
     const { result: rows, converted } = trackJsonConversions(t, () => store.query(query));
-    const fallback = suffix ? json.slice(6) : [];
+    const fallback = suffix === emptyRow ? json.slice(6) : [];
     assert.deepEqual(converted, fallback.flatMap(row => Object.values(row).map(term => term.value)));
     assert.deepEqual(rows.map(row => [...row]), expected);
     assert.deepEqual(rows.map(row => row.size), expected.map(row => row.length));

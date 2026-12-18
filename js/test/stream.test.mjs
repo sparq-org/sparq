@@ -461,12 +461,13 @@ test('SparqlJsonRowsParser decodes complete batches and falls back on split rows
   const parser = new SparqlJsonRowsParser();
   const parse = t.mock.method(JSON, 'parse');
   assert.deepEqual(parser.push(doc.slice(0, ends[1])), rows.slice(0, 2));
-  assert.equal(parse.mock.callCount(), 1);
   assert.deepEqual(parser.push(doc.slice(ends[1], ends[3])), rows.slice(2, 4));
-  assert.equal(parse.mock.callCount(), 2);
   assert.deepEqual(parser.push(doc.slice(ends[3])), rows.slice(4));
-  assert.equal(parse.mock.callCount(), 3);
   parse.mock.restore();
+  assert.deepEqual(parse.mock.calls.map(c => c.arguments[0]), [
+    JSON.stringify(rows.slice(0, 2)), JSON.stringify(rows[2].o.value),
+    JSON.stringify([rows[3]]), JSON.stringify([rows[4]]),
+  ]);
 
   // A syntactically valid JSON array can still contain non-row values.
   for (const invalid of ['null', 'false', '[]', '2', '"str"']) {
@@ -499,7 +500,7 @@ test('SparqlJsonRowsParser decodes simple terms directly and declines other JSON
   // Decline a complex row after a valid prefix, then resume at the next chunk.
   const general = [
     {},
-    { s: { type: 'literal', value: 'escape " \\ \n' }, o: iri },
+    { s: { type: 'literal', value: 'escape " \\ \n', datatype: 'urn:t"u' }, o: iri },
     { o: { ...iri, 'xml:lang': 'fr' } },
     { o: { ...plain, 'xml:lang': 'fr', 'its:dir': 'unknown' } },
     { o: { ...plain, 'its:dir': 'rtl' } },
@@ -591,16 +592,21 @@ function bindingsDoc(bindings) {
   return JSON.stringify({ head: {}, results: { bindings } });
 }
 
-function parseCompactBatch(t, rows) {
-  const input = bindingsDoc(rows);
+function trackBatch(t, input) {
   const parse = t.mock.method(JSON, 'parse');
   const exec = t.mock.method(RegExp.prototype, 'exec');
   const result = new SparqlJsonRowsParser().push(input);
   exec.mock.restore();
   parse.mock.restore();
-  assert.equal(parse.mock.callCount(), 0);
+  const parsed = parse.mock.calls.map(call => call.arguments[0]);
+  return { result, parsed, matches: exec.mock.calls.filter(call => call.this.sticky).length };
+}
+
+function parseCompactBatch(t, rows) {
+  const { result, parsed, matches } = trackBatch(t, bindingsDoc(rows));
+  assert.deepEqual(parsed, []);
   assert.deepEqual(result, rows);
-  return { result, matches: exec.mock.calls.filter(call => call.this.sticky).length };
+  return { result, matches };
 }
 
 test('compact language literals reuse only the exact tag and direction of a repeated field', (t) => {
@@ -634,11 +640,9 @@ test('changing literal annotations still allow adjacent rows to be decoded toget
   ];
   const literal = (value, i) => ({ type: 'literal', value, ...variants[i % variants.length] });
   function checkFallback(doc, suffix) {
-    const parse = t.mock.method(JSON, 'parse');
-    const actual = new SparqlJsonRowsParser().push(doc);
-    parse.mock.restore();
-    assert.deepEqual(actual, JSON.parse(doc).results.bindings);
-    assert.deepEqual(parse.mock.calls.map(call => call.arguments[0]), suffix ? [suffix] : []);
+    const { result, parsed } = trackBatch(t, doc);
+    assert.deepEqual(result, JSON.parse(doc).results.bindings);
+    assert.deepEqual(parsed, suffix ? [suffix] : []);
   }
   for (const change of [1, 9]) {
     const rows = Array.from({ length: 107 }, (_, i) => ({
@@ -660,7 +664,7 @@ test('changing literal annotations still allow adjacent rows to be decoded toget
       [{ ...rows[22], 'x.': rest.middle }, false],
       [{ ...rows[22], extra: x }, false],
       [{ ...rows[22], y: { ...x, 'its:dir': 'other' } }, true],
-      [{ ...rows[22], y: literal('a"b', 3) }, true],
+      [{ ...rows[22], y: { ...x, 'xml:lang': 'a"b' } }, true],
       [{ ...rows[22], y: { ...x, 'xml:lang': 'en--GB' } }, true],
     ]) {
       const varied = rows.slice().fill(different, 22, 24);
@@ -671,6 +675,44 @@ test('changing literal annotations still allow adjacent rows to be decoded toget
     const duplicate = original.replace('"x."', '"middle"');
     checkFallback(bindingsDoc(rows).replace(original, duplicate),
       JSON.stringify(rows.slice(22)).replace(original, duplicate));
+  }
+});
+
+test('escaped term values preserve grouped decoding and JSON fallback boundaries', (t) => {
+  const special = ['a"b', 'x\\y', 'line\n\r\t', '\b\f\0\x1f', '\\n', '🙂"},{', '字', '\ud800', ''];
+  const term = (type, value) => ({ type, value });
+  const rows = Array.from({ length: 103 }, (_, i) => ({
+    s: term('uri', 'urn:' + i),
+    label: { ...term('literal', special[i % special.length]), ...(i % 2 ? { 'xml:lang': 'fr' } : {}) },
+    tail: term('literal', i === 17 ? '"late"' : String(i)),
+  }));
+  // Include escapes JSON.stringify normally leaves as literal characters.
+  const doc = bindingsDoc(rows).replace('"urn:0"', '"urn:\\u0030"')
+    .replace('"字"', '"\\u5b57"').replace('🙂', '\\ud83d\\ude42').replace('"18"', '"a\\/b"');
+  const expected = JSON.parse(doc).results.bindings;
+  const { result, parsed, matches } = trackBatch(t, doc);
+  assert.deepEqual(result, expected);
+  assert.ok(parsed.every(s => s.startsWith('"') && s.includes('\\')), 'only parse escaped scalars');
+  assert.ok(matches < rows.length, 'match adjacent rows');
+  const terms = rdfRowsParser(row => [row.s, row.label, row.tail]).push(doc);
+  assert.deepEqual(terms, expected.map(({ s, label, tail }) =>
+    [s.value, termFromSparqlJson(label), termFromSparqlJson(tail)]));
+
+  // A backslash outside the value must not enable escapes in keys or metadata.
+  const row = JSON.stringify(rows[17]);
+  for (const changed of [
+    row.replace('"tail"', '"\\u0074ail"'),
+    row.replace('"fr"', '"f\\u0072"'),
+    row.replace('"tail"', '"s"'),
+  ]) {
+    const input = doc.replace(row, changed);
+    const { result, parsed } = trackBatch(t, input);
+    assert.deepEqual(result, JSON.parse(input).results.bindings);
+    assert.deepEqual(parsed.filter(s => s.startsWith('[')),
+      ['[' + input.slice(input.indexOf(changed), -2)]);
+  }
+  for (const bad of ['\\q', '\\u0', '\\uD800\\uZZZZ', '\n']) {
+    assert.throws(() => new SparqlJsonRowsParser().push(doc.replace('\\u5b57', bad)), SyntaxError);
   }
 });
 

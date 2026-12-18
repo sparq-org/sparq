@@ -65,15 +65,19 @@ interface CompactDecoder<T, Row> {
   row(terms: Record<string, T>, size: number): Row;
 }
 
-// Only unescaped JSON strings without raw control characters qualify.
+// Field names and metadata must be unescaped. In lexical values, consume
+// each backslash with the following character so escaped quotes can't end
+// the string. JSON.parse validates and decodes the escapes themselves.
+const STRING_RUN = /[^"\\\x00-\x1f]*/.source;
+const COMPACT_STRING = `"(${STRING_RUN})"`;
+const ESCAPABLE_VALUE = String.raw`"(${STRING_RUN}(?:\\.${STRING_RUN})*)"`;
 // The same suffix grammar captures datatype, language and direction in
 // both the initial field match and any column whose annotation varies.
-const COMPACT_STRING = /"([^"\\\x00-\x1f]*)"/.source;
 const LANGTAG_SOURCE = /[a-zA-Z]+(?:-[a-zA-Z0-9]+)*/.source;
 const COMPACT_SUFFIX = String.raw`(?:,"datatype":${COMPACT_STRING}|,"xml:lang":"(${LANGTAG_SOURCE})"(?:,"its:dir":"(ltr|rtl)")?)?\}`;
 // Capture the prefix, name, kind, lexical value and suffix before its three parts.
 const COMPACT_FIELD = new RegExp(
-  String.raw`(${COMPACT_STRING}:\{"type":"(uri|bnode|literal)","value":)${COMPACT_STRING}(${COMPACT_SUFFIX})`, 'y',
+  String.raw`(${COMPACT_STRING}:\{"type":"(uri|bnode|literal)","value":)${ESCAPABLE_VALUE}(${COMPACT_SUFFIX})`, 'y',
 );
 
 function annotationAt(match: RegExpExecArray, start: number): LiteralAnnotation | undefined {
@@ -115,21 +119,30 @@ function appendMatchedRows<T, Row>(
 
 /**
  * Read a prefix of complete rows in the serializer's compact layout. Each
- * field must match in full at the current position. Escapes and other
- * layouts go through JSON.parse from the start of that row.
+ * field must match in full at the current position. Unsupported layouts
+ * go through JSON.parse from the start of that row.
  */
 function parseRowBatch<T, Row>(
-  buf: string, start: number, end: number, decode: CompactDecoder<T, Row>,
+  buf: string, start: number, end: number, decoder: CompactDecoder<T, Row>,
 ): (Row | JsonRow)[] | undefined {
   // Captures can retain their input buffer. Use JSON.parse for oversized batches.
-  const maxBatch = 128 * 1024;
+  const compact = buf.length <= 128 * 1024;
+  const escaped = compact && buf.includes('\\');
+  const valuePattern = escaped ? ESCAPABLE_VALUE : COMPACT_STRING;
+  const decode: CompactDecoder<T, Row> = escaped ? {
+    term(type, value, annotation) {
+      if (value.includes('\\')) value = JSON.parse(`"${value}"`) as string;
+      return decoder.term(type, value, annotation);
+    },
+    row: decoder.row,
+  } : decoder;
   const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   // Bound both individual patterns and the number of grouped captures.
   const maxLayout = 1024;
   const layout: CompactField[] = [];
   let repeated: RegExp | undefined;
   const rows: (Row | JsonRow)[] = [];
-  batch: while (buf.length <= maxBatch && buf[start] === '{') {
+  batch: while (compact && buf[start] === '{') {
     const row: Record<string, T> = {};
     let i = start + 1;
     let matching = true;
@@ -163,7 +176,7 @@ function parseRowBatch<T, Row>(
         const varying = known && known.name === name && known.type === type && type === 'literal';
         if (varying || (!rows.length && i - start <= maxLayout)) {
           const suffix = varying ? COMPACT_SUFFIX : escape(match[5]!);
-          const pattern = new RegExp(escape(match[1]!) + COMPACT_STRING + suffix, 'y');
+          const pattern = new RegExp(escape(match[1]!) + valuePattern + suffix, 'y');
           layout[size] = { name, type, annotation: varying ? null : annotation, pattern };
           repeated = undefined;
         } else {
