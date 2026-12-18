@@ -32,7 +32,6 @@ fn eligible_arm(arm: &GraphPattern, key: &Variable) -> bool {
         || anchor.subject != sibling.subject
         || anchor.predicate != sibling.predicate
         || !rest.iter().any(|p| pattern_var_pos(p, excluded).is_some())
-        || !eqjoin::eligible(patterns, std::slice::from_ref(expr))
         || patterns.iter().any(|p| {
             !matches!(p.subject, TermPattern::Variable(_))
                 || !matches!(p.predicate, NamedNodePattern::NamedNode(_))
@@ -46,17 +45,37 @@ fn eligible_arm(arm: &GraphPattern, key: &Variable) -> bool {
     {
         return false;
     }
+    // Walk the left-associated chain without flattening it. Each right
+    // operand must be a single inequality, as must the final left operand.
     let mut mandatory = false;
-    for test in eqjoin::top_conjuncts(expr) {
+    let mut remaining = expr;
+    loop {
+        let (next, test) = match remaining {
+            Expression::And(left, right) => (Some(left.as_ref()), right.as_ref()),
+            test => (None, test),
+        };
         let Expression::Not(inner) = test else {
             return false;
         };
         let Some((a, b)) = eqjoin::as_var_eq(inner) else {
             return false;
         };
+        // The ordinary ID filter can compare two triple terms by ID.
+        // A subject or the substituted IRI rules out that pair.
+        if cfg!(feature = "id-filter-fastpath")
+            && a != key
+            && b != key
+            && !patterns
+                .iter()
+                .any(|p| matches!(&p.subject, TermPattern::Variable(v) if v == a || v == b))
+        {
+            return false;
+        }
         mandatory |= (a == key && b == excluded) || (b == key && a == excluded);
+        let Some(left) = next else { break };
+        remaining = left;
     }
-    mandatory
+    mandatory && eqjoin::eligible(patterns, std::slice::from_ref(expr))
 }
 
 impl<'a> Arm<'a> {
@@ -172,13 +191,12 @@ pub(super) fn try_union(
 }
 
 /// Restrict the shortcut to unordered roots. Two constant tests on the same
-/// subject with a singleton seed can produce at most one binding. Run
-/// exactly the ordinary prefix plan, including the capped plan for ASK.
+/// subject with a singleton seed can produce at most one binding. The
+/// capped binary plan therefore evaluates the complete prefix for SELECT too.
 pub(super) fn try_root(
     graph: &Graph,
     local: &mut LocalVocab,
     root: &GraphPattern,
-    ask: bool,
 ) -> Result<Option<Bindings>, String> {
     use GraphPattern as G;
     let (project, distinct) = match root {
@@ -228,19 +246,13 @@ pub(super) fn try_root(
         1 => {}
         _ => return Ok(None),
     }
-    let prefix = if ask {
-        let Some(b) = eval_bgp_binary_capped(graph, local, patterns, &[], 1)? else {
-            return Ok(None);
-        };
-        b
-    } else {
-        eval_graph_pattern(graph, local, left)?
-    };
-    // The prefix is complete even on a miss. A blank subject, an
-    // unpushable arm or a declined DP plan keeps ordinary join semantics.
-    let joined = if ask && prefix.rows.is_empty() {
-        prefix
-    } else if let Some(b) = try_sip_join(graph, local, &prefix, right, SipJoin::FilteredRoot)? {
+    let prefix = eval_bgp_binary_capped(graph, local, patterns, &[], 1, prepared)?;
+    // Nonempty ranges can still be disjoint. Neither arm can add a solution.
+    if prefix.rows.is_empty() {
+        return Ok(Some(Bindings::unsorted(variables.clone(), vec![])));
+    }
+    let joined = if let Some(b) = try_sip_join(graph, local, &prefix, right, SipJoin::FilteredRoot)?
+    {
         b
     } else {
         join_bindings(prefix, eval_graph_pattern(graph, local, right)?)

@@ -420,7 +420,7 @@ fn expr_total(e: &Expression) -> bool {
 /// expression is a single conjunct. A surviving FILTER row needs EVERY conjunct
 /// TRUE (false and type-error both eliminate), which is what licenses treating one
 /// equality conjunct as a join key.
-pub(super) fn top_conjuncts(e: &Expression) -> Vec<&Expression> {
+fn top_conjuncts(e: &Expression) -> Vec<&Expression> {
     match e {
         Expression::And(a, b) => {
             let mut v = top_conjuncts(a);
@@ -2059,7 +2059,9 @@ mod tests {
             ex:a a ex:Person ; ex:tag "start" ; ex:name "A" .
             ex:b ex:name "B", "Bee" . ex:c ex:name "C" .
             ex:d ex:member ex:a, ex:b, ex:c . ex:e ex:member ex:b, ex:c .
-            ex:other ex:member ex:a, ex:b ."#
+            ex:other ex:member ex:a, ex:b .
+            ex:u ex:member ex:a, <<( ex:x ex:r 1 )>> .
+            ex:v ex:member <<( ex:x ex:r 1 )>>, <<( ex:x ex:r 1.0 )>> ; ex:name "V" ."#
         );
         // Reuse member keys so the DP tree has a multi-leaf right subtree.
         for i in 0..128 {
@@ -2072,12 +2074,24 @@ mod tests {
         let short = "?d ex:member ?s, ?a . ?a ex:name ?n FILTER(?a != ?s)";
         let long = "?d ex:member ?s, ?a . ?e ex:member ?a, ?b . ?b ex:name ?n
                     FILTER(?a != ?s && ?d != ?e && ?b != ?a && ?b != ?s)";
+        let objects = "?d ex:member ?s, ?a . ?e ex:member ?a, ?b . ?e ex:name ?n
+                       FILTER(?a != ?s && ?a != ?b)";
+        let nested = "?d ex:member ?s, ?a . ?a ex:name ?n
+                      FILTER(?a != ?s && (?d != ?s && ?d != ?a))";
         let repeated = "?d ex:member ?s, ?d . ?d ex:name ?n FILTER(?d != ?s)";
         // The document inequality permits ?a = ?s, so both copies of "A" must survive.
         let unrelated = "?d ex:member ?s, ?a . ?a ex:name ?n FILTER(?d != ?a)";
         for (prefix, left, right, eligible) in [
             ("?s a ex:Person ; ex:tag \"start\"", short, long, true),
             ("?s a ex:Person ; ex:tag \"start\"", long, short, true),
+            (
+                "?s a ex:Person ; ex:tag \"start\"",
+                short,
+                objects,
+                !cfg!(feature = "id-filter-fastpath"),
+            ),
+            ("?s a ex:Person ; ex:tag \"start\"", short, nested, false),
+            ("?s a ex:Person ; ex:tag \"start\"", nested, long, false),
             ("?s a ex:Person ; ex:tag \"start\"", short, repeated, false),
             ("?s a ex:Person ; ex:tag \"start\"", short, unrelated, false),
             ("?s a ex:Person", short, long, false),
@@ -2243,22 +2257,28 @@ mod tests {
 
     #[cfg(feature = "id-filter-fastpath")]
     #[test]
-    fn filtered_triple_terms_agree_with_ask_and_limit() {
-        for (object, equal, different) in [
-            ("1.0", true, false),
-            ("2", false, true),
-            (r#""one""#, false, false),
+    fn filtered_triple_terms_use_dictionary_identity() {
+        for (object, equal) in [
+            ("1", true),
+            ("1.0", false),
+            ("2", false),
+            (r#""one""#, false),
         ] {
             let g = Graph::load_str(
                 &format!("{PFX} ex:s ex:p <<( ex:x ex:r 1 )>> ; ex:q <<( ex:x ex:r {object} )>> ."),
                 "turtle",
             )
             .unwrap();
-            for (op, expected) in [("!=", different), ("=", equal)] {
+            for (op, expected) in [("!=", !equal), ("=", equal)] {
                 let body = format!("{{ ?s ex:p ?a ; ex:q ?b FILTER(?a {op} ?b) }}");
                 let q = format!("{PFX} SELECT ?s WHERE {body}");
                 let rows = assert_declines(&g, &q);
-                assert_eq!(rows.len(), usize::from(expected), "{object}: {q}");
+                let want = if expected {
+                    vec![vec!["?s=<http://ex/s>"]]
+                } else {
+                    vec![]
+                };
+                assert_eq!(rows, want, "{object}: {q}");
                 assert_eq!(bag(&g, &format!("{q} LIMIT 1")), rows);
                 assert_eq!(
                     crate::ask(&g, &format!("{PFX} ASK {body}")).unwrap(),

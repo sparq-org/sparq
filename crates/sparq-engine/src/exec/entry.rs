@@ -99,7 +99,7 @@ fn select_bindings(
         }
     }
     #[cfg(all(feature = "value-join", feature = "dp-planner"))]
-    if let Some(b) = filter_probe::try_root(graph, local, pattern, false)? {
+    if let Some(b) = filter_probe::try_root(graph, local, pattern)? {
         return Ok(b);
     }
     #[cfg(feature = "dp-planner")]
@@ -724,7 +724,7 @@ pub fn eval_ask(graph: &Graph, pattern: &GraphPattern) -> Result<bool, String> {
         return Ok(answer);
     }
     #[cfg(all(feature = "value-join", feature = "dp-planner"))]
-    if let Some(b) = filter_probe::try_root(graph, &mut local, &simplified, true)? {
+    if let Some(b) = filter_probe::try_root(graph, &mut local, &simplified)? {
         budget::check(b.rows.len())?;
         return Ok(!b.rows.is_empty());
     }
@@ -1206,7 +1206,7 @@ fn missing_filter_anchors_prepare_the_bgp_once() {
         r#"@prefix : <urn:> .
            :a a :Employee ; :id "A" ; :team :t ; :role :lead .
            :idle a :Team .
-           :b :role :staff . :project :member :a, :b ; :reviewer :a, :b ."#,
+           :b :role :staff ; :team :other . :project :member :a, :b ; :reviewer :a, :b ."#,
         "turtle",
     )
     .unwrap();
@@ -1233,6 +1233,8 @@ fn missing_filter_anchors_prepare_the_bgp_once() {
         ("SELECT ?r ?s", r#"?s a :absent ; :id "A""#),
         ("SELECT DISTINCT ?r", r#"?s :unknown "A" ; a :Employee"#),
         ("ASK", "?s a :Employee ; :team :idle"),
+        ("ASK", r#"?s :id "A" ; :team :other"#),
+        ("SELECT ?r ?s", r#"?s :team :other ; :id "A""#),
         ("SELECT ?r ?s", "?s :team :idle ; a :Employee"),
     ] {
         check(&format!(

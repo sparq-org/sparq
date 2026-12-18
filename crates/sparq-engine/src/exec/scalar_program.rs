@@ -346,7 +346,7 @@ pub(super) fn eval_scalar(
                 cmp_compiled(graph, local, b, row, a, c, |o| cmp.eval(o))?
             }
             #[cfg(feature = "id-filter-fastpath")]
-            Op::IdEq(a, c) => equal_idfast(graph, local, row, a, c),
+            Op::IdEq(a, c) => equal_idfast(graph, row, a, c),
             Op::Binary(op) => as_numeric(&values[dst])
                 .zip(as_numeric(&values[dst + 1]))
                 .and_then(|(a, b)| numeric_capacity::binop(a, b, op))

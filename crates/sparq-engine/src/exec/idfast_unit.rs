@@ -333,7 +333,7 @@ fn equal_idfast_unbound_column_is_type_error() {
     let g = mixed_graph();
     let row = [NO_ID, 5u32];
     // A COLUMN holding NO_ID is unbound -> type error, not false.
-    let v = equal_idfast(&g, &LocalVocab::default(), &row, &IdOperand::Col(0), &IdOperand::Col(1));
+    let v = equal_idfast(&g, &row, &IdOperand::Col(0), &IdOperand::Col(1));
     assert!(matches!(v, Value::Error), "unbound operand must be a type error");
 }
 
@@ -342,29 +342,36 @@ fn equal_idfast_absent_const_iri_is_false_not_error() {
     let g = mixed_graph();
     let ids = object_ids(&g);
     let row = [ids[0], 0]; // ids[0] = <http://ex/o1>
-    // A constant IRI absent from both vocabularies cannot match a bound column.
+    // A constant IRI absent from the dict resolves to NO_ID but is NOT unbound -> "never equal".
     let absent = IdOperand::ConstIri(nn("http://ex/NOT_IN_GRAPH"));
-    let v = equal_idfast(&g, &LocalVocab::default(), &row, &IdOperand::Col(0), &absent);
+    let v = equal_idfast(&g, &row, &IdOperand::Col(0), &absent);
     assert!(matches!(v, Value::Bool(false)), "absent const IRI compares as not-equal, not error");
 }
 
 #[test]
-fn graph_iri_filter_compares_query_local_and_absent_constants() {
+fn graph_iri_filters_use_graph_dictionary_ids() {
     let g = Graph::load_dataset(
         "<urn:g> { <urn:s> <urn:p> <urn:o> . } <urn:h> { <urn:t> <urn:p> <urn:o> . }",
         "trig",
     )
     .unwrap();
+    // These names and translated subjects occur only in the query-local vocabulary.
+    assert!(g.id_of(&Term::NamedNode(nn("urn:g"))).is_none());
     for (expr, expected) in [
-        ("?g = <urn:g>", Some("urn:g")),
-        ("<urn:g> != ?g", Some("urn:h")),
-        ("?s = <urn:s>", Some("urn:g")),
-        ("?g = <urn:absent>", None),
-        ("<urn:left> = <urn:right>", None),
+        ("?g = <urn:g>", &[][..]),
+        ("<urn:g> != ?g", &["urn:g", "urn:h"]),
+        ("?s = <urn:s>", &[]),
+        ("?g = <urn:absent>", &[]),
+        ("<urn:left> = <urn:right>", &["urn:g", "urn:h"]),
     ] {
-        let q = format!("SELECT ?g WHERE {{ GRAPH ?g {{ ?s <urn:p> ?o }} FILTER({expr}) }}");
+        let q = format!(
+            "SELECT ?g WHERE {{ GRAPH ?g {{ ?s <urn:p> ?o }} FILTER({expr}) }} ORDER BY ?g"
+        );
         let rows = crate::query(&g, &q).unwrap().rows;
-        let want: Vec<_> = expected.into_iter().map(|iri| vec![Some(Term::NamedNode(nn(iri)))]).collect();
+        let want: Vec<_> = expected
+            .iter()
+            .map(|iri| vec![Some(Term::NamedNode(nn(iri)))])
+            .collect();
         assert_eq!(rows, want, "{expr}");
     }
 }
@@ -373,11 +380,10 @@ fn graph_iri_filter_compares_query_local_and_absent_constants() {
 fn equal_idfast_iri_identity() {
     let g = mixed_graph();
     let ids = object_ids(&g);
-    let local = LocalVocab::default();
     let row = [ids[0], ids[0]];
-    assert!(matches!(equal_idfast(&g, &local, &row, &IdOperand::Col(0), &IdOperand::Col(1)), Value::Bool(true)));
+    assert!(matches!(equal_idfast(&g, &row, &IdOperand::Col(0), &IdOperand::Col(1)), Value::Bool(true)));
     let row2 = [ids[0], ids[7]]; // o1 vs "01"^^integer literal id — different ids
-    assert!(matches!(equal_idfast(&g, &local, &row2, &IdOperand::Col(0), &IdOperand::Col(1)), Value::Bool(false)));
+    assert!(matches!(equal_idfast(&g, &row2, &IdOperand::Col(0), &IdOperand::Col(1)), Value::Bool(false)));
 }
 
 // ---- DIFFERENTIAL: fast path vs ground-truth exact semantics, every id pair --------------
@@ -747,7 +753,7 @@ fn mutation_wrong_shortcircuit_would_be_caught() {
     let local = LocalVocab::default();
     let ids = object_ids(&g);
     let id = ids[4]; // "hi" simple literal
-    let correct = equal_idfast(&g, &local, &[id, id], &IdOperand::Col(0), &IdOperand::Col(1));
+    let correct = equal_idfast(&g, &[id, id], &IdOperand::Col(0), &IdOperand::Col(1));
     assert!(matches!(correct, Value::Bool(true)));
     // The reference agrees with the correct verdict...
     assert_eq!(reference_equal(&g, &local, id, id), Some(true));

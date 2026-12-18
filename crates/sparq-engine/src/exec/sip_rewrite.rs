@@ -85,28 +85,46 @@ pub(super) fn certain_vars(p: &GraphPattern, out: &mut FxHashSet<Variable>) {
     }
 }
 
-/// Columns whose possible bindings all compare by identity. Subjects and
-/// predicates qualify, as do objects of constant predicates whose range in
-/// this snapshot contains only IRIs and blank nodes. A literal or triple
-/// term in any branch requires value comparison. Unanalysed producers
-/// conservatively exclude their variables from the ID shortcut.
+/// (sq-7d3dj.30.11) Static term-kind analysis for the id-level FILTER fast path:
+/// the REAL variables a graph pattern proves can never bind to a LITERAL — i.e. every place
+/// the variable is (or could be) bound is a subject or predicate slot of a triple/path pattern.
+/// Subjects are IRIs / blank nodes (or RDF 1.2 quoted triples) and predicates are always IRIs;
+/// none of those is a literal. A variable is EXCLUDED the moment it appears anywhere it could
+/// take a literal: an OBJECT slot, a `BIND` target, a `VALUES` column, or under any construct we
+/// do not analyse (`SERVICE`, a sub-`SELECT` projecting it, …). Sound UNDER-approximation: it
+/// only reports a variable when literal-binding is provably impossible, so a `=`/`!=` over two
+/// reported variables (or a reported variable and a constant IRI) is exactly id (in)equality.
+///
+/// Implementation: collect `nonlit_positioned` (appears in a subject/predicate slot at least
+/// once) and `lit_possible` (appears in a literal-capable position, or is produced by an
+/// unanalysable construct), then return `nonlit_positioned \ lit_possible`.
+///
+/// (sq-1ivw7) The `obj_may_be_literal` classifier extends the reach to OBJECT-position
+/// variables: a BGP object slot with a CONSTANT predicate whose object column is provably
+/// literal-free in the CURRENT store snapshot is treated as a non-literal slot (like a subject),
+/// rather than poisoned to literal-risk. `obj_may_be_literal(p)` returns `true` when predicate `p`
+/// MIGHT have a literal object (the conservative default), so the object stays literal-risk. It is
+/// snapshot-scoped: the caller must build it against the same `&Graph` the query executes on, and
+/// the whole analysis is re-run per evaluation (see `predicate_has_literal_object`).
 #[cfg(feature = "id-filter-fastpath")]
-pub(super) fn nonliteral_vars(p: &GraphPattern, needs_value_comparison: &dyn Fn(&oxrdf::NamedNode) -> bool) -> FxHashSet<Variable> {
+pub(super) fn nonliteral_vars(p: &GraphPattern, obj_may_be_literal: &dyn Fn(&oxrdf::NamedNode) -> bool) -> FxHashSet<Variable> {
     let mut nonlit_positioned = FxHashSet::default();
     let mut lit_possible = FxHashSet::default();
-    collect_kind_positions(p, &mut nonlit_positioned, &mut lit_possible, needs_value_comparison);
+    collect_kind_positions(p, &mut nonlit_positioned, &mut lit_possible, obj_may_be_literal);
     nonlit_positioned.retain(|v| !lit_possible.contains(v));
     nonlit_positioned
 }
 
-/// Track identity-comparable positions and possible value comparisons
-/// separately so an occurrence in a sibling branch can veto the shortcut.
+/// Walks `p`, recording each REAL variable into `nonlit` if it appears in a subject/predicate
+/// slot (or a literal-free constant-predicate object slot) and into `maybe_lit` if it appears
+/// anywhere it could be bound to a literal (a literal-capable object slot, a `BIND`/`VALUES`
+/// binding, or any un-analysed construct that could bind it).
 #[cfg(feature = "id-filter-fastpath")]
 pub(super) fn collect_kind_positions(
     p: &GraphPattern,
     nonlit: &mut FxHashSet<Variable>,
     maybe_lit: &mut FxHashSet<Variable>,
-    needs_value_comparison: &dyn Fn(&oxrdf::NamedNode) -> bool,
+    obj_may_be_literal: &dyn Fn(&oxrdf::NamedNode) -> bool,
 ) {
     use GraphPattern as G;
     // A quoted-triple slot (`TermPattern::Triple`) recurses: its INNER object can itself be a
@@ -151,11 +169,15 @@ pub(super) fn collect_kind_positions(
                 if let Some(v) = nnp_var_ref(&tp.predicate) {
                     nonlit.insert(v.clone());
                 }
-                // Only a plain variable can inherit the predicate's range.
-                // An inner slot of a triple term may still contain a literal.
+                // The object slot can bind a literal (directly or inside a quoted triple) — UNLESS
+                // the predicate is a CONSTANT IRI proven literal-free in this snapshot, in which
+                // case a plain object VARIABLE is non-literal (an IRI or bnode), like a subject.
+                // (sq-1ivw7) A quoted-triple object still poisons (its inner object can be
+                // a literal regardless of the outer predicate), so the credit applies only to the
+                // bare `TermPattern::Variable` object form.
                 match (&tp.predicate, &tp.object) {
                     (NamedNodePattern::NamedNode(pred), TermPattern::Variable(ov))
-                        if !needs_value_comparison(pred) =>
+                        if !obj_may_be_literal(pred) =>
                     {
                         nonlit.insert(ov.clone());
                     }
@@ -173,39 +195,39 @@ pub(super) fn collect_kind_positions(
             poison_slot(object, maybe_lit);
         }
         G::Join { left, right } | G::Union { left, right } => {
-            collect_kind_positions(left, nonlit, maybe_lit, needs_value_comparison);
-            collect_kind_positions(right, nonlit, maybe_lit, needs_value_comparison);
+            collect_kind_positions(left, nonlit, maybe_lit, obj_may_be_literal);
+            collect_kind_positions(right, nonlit, maybe_lit, obj_may_be_literal);
         }
         // LATERAL binds its right side correlated on the left; the right can be any construct
         // (incl. a sub-SELECT projecting a computed literal), so poison the right's in-scope vars
         // and analyse the left normally.
         G::Lateral { left, right } => {
-            collect_kind_positions(left, nonlit, maybe_lit, needs_value_comparison);
+            collect_kind_positions(left, nonlit, maybe_lit, obj_may_be_literal);
             poison_all(right, maybe_lit);
         }
         // OPTIONAL / MINUS: the right side still POSITIONS its variables, so its subject/predicate
         // occurrences remain non-literal evidence and its object occurrences remain literal-risk.
         G::LeftJoin { left, right, .. } => {
-            collect_kind_positions(left, nonlit, maybe_lit, needs_value_comparison);
-            collect_kind_positions(right, nonlit, maybe_lit, needs_value_comparison);
+            collect_kind_positions(left, nonlit, maybe_lit, obj_may_be_literal);
+            collect_kind_positions(right, nonlit, maybe_lit, obj_may_be_literal);
         }
         G::Minus { left, right } => {
-            collect_kind_positions(left, nonlit, maybe_lit, needs_value_comparison);
-            collect_kind_positions(right, nonlit, maybe_lit, needs_value_comparison);
+            collect_kind_positions(left, nonlit, maybe_lit, obj_may_be_literal);
+            collect_kind_positions(right, nonlit, maybe_lit, obj_may_be_literal);
         }
         G::Filter { inner, .. }
         | G::OrderBy { inner, .. }
         | G::Distinct { inner }
         | G::Reduced { inner }
-        | G::Slice { inner, .. } => collect_kind_positions(inner, nonlit, maybe_lit, needs_value_comparison),
+        | G::Slice { inner, .. } => collect_kind_positions(inner, nonlit, maybe_lit, obj_may_be_literal),
         G::Graph { name, inner } => {
             // A GRAPH-name variable binds a graph IRI — non-literal.
             if let NamedNodePattern::Variable(v) = name {
                 nonlit.insert(v.clone());
             }
             // (sq-1ivw7) Recurse with the ALWAYS-CONSERVATIVE classifier (`&|_| true`),
-            // NOT the caller's `needs_value_comparison`. The predicate-range object credit is scoped to
-            // ONE graph's object column: `needs_value_comparison` is built by `nonliteral_filter_cols`
+            // NOT the caller's `obj_may_be_literal`. The predicate-range object credit is scoped to
+            // ONE graph's object column: `obj_may_be_literal` is built by `nonliteral_filter_cols`
             // against the graph the OUTER dispatch executes on (default graph for a FILTER sitting
             // OUTSIDE the GRAPH block), but a plain object variable inside `GRAPH <g>`/`GRAPH ?g`
             // is bound from a DIFFERENT store (the named sub-graph). Crediting it off the outer
@@ -219,7 +241,7 @@ pub(super) fn collect_kind_positions(
         // A BIND target can evaluate to a literal — literal-risk.
         G::Extend { inner, variable, .. } => {
             maybe_lit.insert(variable.clone());
-            collect_kind_positions(inner, nonlit, maybe_lit, needs_value_comparison);
+            collect_kind_positions(inner, nonlit, maybe_lit, obj_may_be_literal);
         }
         // Every VALUES column can carry a literal — literal-risk for all of them.
         G::Values { variables, .. } => {
@@ -234,7 +256,7 @@ pub(super) fn collect_kind_positions(
         G::Project { inner, variables } => {
             let mut inner_nl = FxHashSet::default();
             let mut inner_ml = FxHashSet::default();
-            collect_kind_positions(inner, &mut inner_nl, &mut inner_ml, needs_value_comparison);
+            collect_kind_positions(inner, &mut inner_nl, &mut inner_ml, obj_may_be_literal);
             let proj: FxHashSet<&Variable> = variables.iter().collect();
             for v in inner_nl.into_iter().filter(|v| proj.contains(v)) {
                 nonlit.insert(v);
@@ -250,7 +272,7 @@ pub(super) fn collect_kind_positions(
         G::Group { inner, variables, aggregates } => {
             let mut inner_nl = FxHashSet::default();
             let mut inner_ml = FxHashSet::default();
-            collect_kind_positions(inner, &mut inner_nl, &mut inner_ml, needs_value_comparison);
+            collect_kind_positions(inner, &mut inner_nl, &mut inner_ml, obj_may_be_literal);
             let keys: FxHashSet<&Variable> = variables.iter().collect();
             for v in inner_nl.into_iter().filter(|v| keys.contains(v)) {
                 nonlit.insert(v);
