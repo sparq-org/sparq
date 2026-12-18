@@ -137,8 +137,9 @@ The four id-tuple join kernels over `&[Row]` slices. Requires `rows`; pulls `rus
 | Function | Kind |
 |----------|------|
 | `merge_join` | sorted merge join — one shared key column |
-| `build_table` + `build_partitioned` | build `JoinTable` (serial) or `Vec<JoinTable>` (radix-partitioned for parallel workers) |
-| `probe_matches` | Borrow the matching build-row indices in build order. A miss returns an empty slice. |
+| `build_table` + `build_partitioned` | Build one `JoinTable` over all rows or a `Vec<JoinTable>` from per-row partition tags. |
+| `build_table_from_indices(build, keys, indices)` | Build one table from indices into the original rows. Repeated indices produce repeated matches. Supply each partition’s indices in ascending order to match the serial build. |
+| `probe_matches` | Borrow the matching build-row indices in posting order. A miss returns an empty slice. |
 | `probe_emit` | per-row probe emit — single-hash (FxHash once for partition + `raw_entry().from_hash`), `reserve` before materialising (batch-emission contract) |
 | `probe_gather_indices` | M4 batch-emission primitive — collect build-row indices WITHOUT materialising `Row`s; morsel pipeline calls this, then materialises per output chunk (sq-pntvh.7) |
 | `hash_probe_serial` | probe loop: calls `probe_emit` per row with a `Budget` cooperative-cancel poll |
