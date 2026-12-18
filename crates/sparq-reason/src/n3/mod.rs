@@ -2733,6 +2733,16 @@ fn run_closure_in(
             }
             // A round with `first_round` set is NAIVE: every rule over the whole fact set.
             let naive_round = first_round;
+            // On delta joins, let insertion reject duplicates in a bounded
+            // prefix of the queue. Proof selection and mixed transitivity
+            // need to know which rows were absent at the start of the round.
+            // Stay within the set's spare capacity: even a duplicate insert
+            // into a full set can trigger growth and reorder subsequent scans.
+            let defer_until = if naive_round || record_premises || track_generators {
+                0
+            } else {
+                delta.len().min(facts.all.capacity() - facts.all.len())
+            };
             for (ri, rule) in rules.iter().enumerate() {
                 if strata
                     .rule_stratum
@@ -2741,6 +2751,27 @@ fn run_closure_in(
                 {
                     continue;
                 }
+                let (joins, needs_full) = &rule_meta[ri];
+                let mut remaining = if *needs_full {
+                    0
+                } else {
+                    defer_until.saturating_sub(produced.len())
+                };
+                let mut should_queue = |g: &[Term; 3]| {
+                    // Bound the extra live data even on a high fan-out join
+                    // that reproduces old facts with large or compound terms.
+                    if remaining > 0 {
+                        remaining -= 1;
+                        if g.iter().all(|t| {
+                            is_atomic(t) && bounded::term_bytes(t) <= 2 * bounded::TERM_NODE_BYTES
+                        }) {
+                            #[cfg(test)]
+                            tests::DEFERRED_PROBES.set(tests::DEFERRED_PROBES.get() + 1);
+                            return true;
+                        }
+                    }
+                    !facts.contains(g)
+                };
                 let mut queue = |g, prem| produced.push((Rc::new(g), ri, prem));
                 if let Some(&si) = trans_rules.get(&ri) {
                     // Transitivity fast path (linearized; see `TransState` above). Bypasses the
@@ -2765,7 +2796,7 @@ fn run_closure_in(
                             }
                             for z in zs {
                                 let g = [f[0].clone(), st.pred.clone(), z.clone()];
-                                if !facts.contains(&g) {
+                                if should_queue(&g) {
                                     let prem = if record_premises {
                                         vec![
                                             Evidence::Fact(f.as_ref().clone()),
@@ -2792,7 +2823,7 @@ fn run_closure_in(
                                 }
                                 for [x, _, _] in paths {
                                     let g = [x.clone(), st.pred.clone(), f[2].clone()];
-                                    if !facts.contains(&g) {
+                                    if should_queue(&g) {
                                         let prem = if record_premises {
                                             vec![
                                                 Evidence::Fact([
@@ -2816,7 +2847,7 @@ fn run_closure_in(
                 if let Some(join) = &direct_joins[ri] {
                     let changes = (!naive_round).then_some(&delta);
                     let emit = |g, pair: [&[Term; 3]; 2]| {
-                        if facts.contains(&g) {
+                        if !should_queue(&g) {
                             return;
                         }
                         let prem = if record_premises {
@@ -2834,7 +2865,6 @@ fn run_closure_in(
                         continue;
                     }
                 }
-                let (joins, needs_full) = &rule_meta[ri];
                 let bindings: Vec<Binding> = if naive_round || *needs_full || joins.is_empty() {
                     // A naive round, or a rule that reads the store outside its joins
                     // (every round): full evaluation, with no delta seeding. A constant
@@ -2968,8 +2998,8 @@ fn run_closure_in(
             }
             for (g, ri, prem) in produced.drain(..) {
                 let is_new = facts.insert(Rc::clone(&g));
-                // Every producer checked absence against the frozen store,
-                // so even a duplicate here is new in this round.
+                // With generator tracking every producer checked absence
+                // against the frozen store, so duplicates are new this round.
                 if track_generators && trans_states.iter().any(|st| st.pred == g[1]) {
                     *trans_new.entry(Rc::clone(&g)).or_default() |= !trans_rules.contains_key(&ri);
                 }
@@ -10744,8 +10774,10 @@ mod tests {
             .top_level();
             (GENERATOR_MARKS.get() - before, (facts.into_rows(), steps))
         };
+        let before = DEFERRED_PROBES.get();
         for edges in [
             ":a :p :b . :b :p :c .",
+            ":a :p :b . :b :p :c . :c :p :d . :d :p :e . :e :p :f .",
             ":a :p :b, :c . :b :p :d . :c :p :d . :d :p :e .",
             ":a :p :b . :b :p :c . :c :p :a . :x :q :y . :y :q :z .",
         ] {
@@ -10757,13 +10789,16 @@ mod tests {
             // The extra producer forces tracking without changing the graph.
             let mixed = format!("{src} {{ ?x :absent ?y }} => {{ ?x :p ?y }} .");
             for mode in [StepMode::None, StepMode::Conclusions, StepMode::Full] {
+                let deferred = DEFERRED_PROBES.get();
                 let (marked, reference) = run(&mixed, mode);
+                assert_eq!(DEFERRED_PROBES.get(), deferred);
                 assert!(marked > 0);
                 let (marked, actual) = run(&src, mode);
                 assert_eq!(marked, 0);
                 assert_eq!(actual, reference);
             }
         }
+        assert!(DEFERRED_PROBES.get() > before);
 
         // A generator derived on its own must extend existing paths in
         // both directions when it seeds the next round.
@@ -10972,6 +11007,7 @@ mod tests {
 
     thread_local! {
         pub(super) static INTERN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static DEFERRED_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static GENERATOR_MARKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static PREDICATE_JOINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
@@ -11394,9 +11430,14 @@ mod tests {
         };
         for mode in [StepMode::None, StepMode::Conclusions, StepMode::Full] {
             let before = PREDICATE_JOINS.get();
+            let deferred = DEFERRED_PROBES.get();
             let general = run(src, mode, metered);
             assert_eq!(PREDICATE_JOINS.get(), before);
+            assert_eq!(DEFERRED_PROBES.get(), deferred);
             assert_eq!(run(src, mode, ClosureLimits::default()), general, "{src}");
+            if mode == StepMode::Full {
+                assert_eq!(DEFERRED_PROBES.get(), deferred);
+            }
         }
     }
 
@@ -11421,8 +11462,10 @@ mod tests {
                     {{ {atoms} }} => {{ {head} }} ."#
                 );
                 let before = PREDICATE_JOINS.get();
+                let deferred = DEFERRED_PROBES.get();
                 compare_join_with_metered(&src);
                 assert!(PREDICATE_JOINS.get() > before, "{src}");
+                assert_eq!(DEFERRED_PROBES.get(), deferred);
             }
         }
     }
@@ -11466,6 +11509,46 @@ mod tests {
         let before = PREDICATE_JOINS.get();
         compare_join_with_metered(&backward);
         assert_eq!(PREDICATE_JOINS.get(), before);
+    }
+
+    #[test]
+    fn delta_joins_defer_only_bounded_probes_and_preserve_fact_order() {
+        // The second round revisits an asserted fact before deriving a
+        // fresh one. A second rule can produce the same row in that round.
+        let chain = "{ ?x :p ?y . ?y :q ?z } => { ?x :p ?z } .";
+        let transitive = "{ ?x :r ?y . ?y :r ?z } => { ?x :r ?z } .";
+        let large = format!("<urn:{}>", "s".repeat(bounded::TERM_NODE_BYTES));
+        for (subject, extra, deferred) in [
+            (":s", "", true),
+            ("_:s", chain, true),
+            (large.as_str(), "", false),
+            ("(:s)", "", false),
+            (":s", transitive, false),
+        ] {
+            let src = format!(
+                "@prefix : <urn:ex:> . {subject} :p :b .
+                 :b :q :c . :c :q :b, :d . :d :q :e . {chain} {extra}"
+            );
+            let before = DEFERRED_PROBES.get();
+            compare_join_with_metered(&src);
+            assert_eq!(DEFERRED_PROBES.get() > before, deferred, "{src}");
+        }
+
+        // Fill the set exactly before closing the cycle. In the second
+        // case an earlier rule in the same round consumes the last slot.
+        let mut set = FactSet::default();
+        set.reserve(4);
+        for earlier in ["", "{ ?x :p :c } => { ?x :r :d } ."] {
+            let mut src =
+                format!("@prefix : <urn:ex:> . :a :p :b . :b :q :c . :c :q :b . {earlier} {chain}");
+            let used = 4 + usize::from(!earlier.is_empty());
+            for i in used..set.capacity() {
+                src.push_str(&format!(" :s :tag :n{i} ."));
+            }
+            let before = DEFERRED_PROBES.get();
+            compare_join_with_metered(&src);
+            assert_eq!(DEFERRED_PROBES.get(), before);
+        }
     }
 
     #[test]
