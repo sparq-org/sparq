@@ -10,6 +10,12 @@ fn equality_filters_fix_iri_and_string_branches() {
         (SCHEMA, ":category", "?c=<urn:books>", "?c=<urn:food>"),
         (
             SCHEMA,
+            ":category",
+            "?c IN (<urn:books>, <urn:books>)",
+            "?c=<urn:food>",
+        ),
+        (
+            SCHEMA,
             "schema:name",
             r#"sameTerm("Ann",?c)"#,
             r#"?c="Bob""#,
@@ -57,5 +63,60 @@ fn duplicate_terms_leave_room_for_distinct_lexical_peers() {
             Plan::with_schema(&query, 1, 64, NUMERIC_SCHEMA).is_ok(),
             "{query}"
         );
+    }
+}
+
+#[test]
+fn equivalent_filters_cannot_make_a_fixed_key_vary() {
+    let mut missed = vec![];
+    for condition in [
+        "FILTER(?x IN (5,5))",
+        "BIND(5 AS ?f) FILTER(?x=?f)",
+        "BIND(5 AS ?f) BIND(?f AS ?g) FILTER(sameTerm(?g,?x))",
+        "FILTER(?x>=5 && ?x<=5)",
+        "FILTER(5>=?x && 5<=?x)",
+        "FILTER(!(?x!=5))",
+        "FILTER(?x=5 || ?x=5)",
+        "FILTER((?x=5 && ?s=<urn:a>) || ?x IN (5,5))",
+    ] {
+        let body = format!("{PREFIX}SELECT ?s {{ ?s :p ?x {condition} }} ORDER BY ?x");
+        for page in ["LIMIT 1", "OFFSET 1"] {
+            let q = format!("{body} {page}");
+            let report = Plan::explain(&q, 1, 64, NUMERIC_SCHEMA);
+            if report.first_failure.as_deref()
+                != Some("private slice ORDER BY key variation not established")
+                || !matches!(
+                    Plan::with_schema(&q, 1, 64, NUMERIC_SCHEMA),
+                    Err(Error::UnsupportedQuery)
+                )
+            {
+                missed.push((condition, page, report.first_failure));
+            }
+            // A different operand can still supply the requested order.
+            let sibling = format!("{body} ?s {page}");
+            assert!(
+                Plan::with_schema(&sibling, 1, 64, NUMERIC_SCHEMA).is_ok(),
+                "{sibling}"
+            );
+        }
+    }
+    assert!(missed.is_empty(), "{missed:?}");
+}
+
+#[test]
+fn distinct_constants_and_inequalities_leave_room_for_variation() {
+    for condition in [
+        "FILTER(?x IN (5,5,6))",
+        "FILTER(?x=5 || ?x=6)",
+        "FILTER(?x=5 || ?s=<urn:a>)",
+        "FILTER(?x>=5 && ?x<=6)",
+        "FILTER(5<=?x && ?x>=5)",
+        "FILTER(?x!=5)",
+        "FILTER(!(?x=5))",
+        "BIND(?x AS ?f) FILTER(?x=?f)",
+        "BIND(5 AS ?f) FILTER(?x=?f || ?x=6)",
+    ] {
+        let q = format!("{PREFIX}SELECT ?s {{ ?s :p ?x {condition} }} ORDER BY ?x LIMIT 1");
+        assert!(Plan::with_schema(&q, 1, 64, NUMERIC_SCHEMA).is_ok(), "{q}");
     }
 }

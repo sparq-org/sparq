@@ -1114,6 +1114,11 @@ fn private_cuts_respect_conjunctive_filter_constants() {
         ("FILTER(5=?x)", "?x"),
         ("FILTER(?x > 1 && ?x=5)", "(?x+1)"),
         ("FILTER(?x IN (5))", "?x"),
+        ("FILTER(?x IN (5,5))", "?x"),
+        ("FILTER(?x=5 || 5=?x)", "?x"),
+        ("FILTER(?x>=5 && ?x<=5)", "?x"),
+        ("FILTER(!(?x!=5))", "?x"),
+        ("BIND(5 AS ?k) FILTER(?x=?k)", "?x"),
         ("BIND(?x AS ?y) FILTER(sameTerm(5,?y))", "?x"),
         ("BIND(?x AS ?y) FILTER(sameTerm(?x,5))", "?y"),
         ("BIND(?x+1 AS ?y) FILTER(?y=6)", "?y"),
@@ -1153,6 +1158,37 @@ fn private_cuts_respect_conjunctive_filter_constants() {
         let r = numeric_request(q, 1);
         let p = evaluate(&r, &[&wallet]);
         compare(&r, &reference(&[&doc]), &p);
+        assert!(valid(&local(r.shape().unwrap()), p), "{q}");
+    }
+}
+
+#[test]
+fn fixed_subject_and_trimmed_orders_reject_swapped_rows() {
+    // Both wallets have the same public page. Change the other subject
+    // and its quantity without changing the shape or any released word.
+    let common = issue(1, &[("a", "2", "integer"), ("a", "3", "integer")]);
+    let a = issue(2, &[("c", "4", "integer")]);
+    let b = issue(3, &[("d", "9", "integer")]);
+    let fixed = Imported::import(&common).unwrap();
+    for q in [
+        "SELECT ?x { ?s :p ?x FILTER(?s IN (<urn:a>,<urn:a>)) } ORDER BY ?x LIMIT 2",
+        "SELECT ?x { ?s :p ?x } ORDER BY (COALESCE(?x,EXISTS { ?s :q ?y })) LIMIT 2",
+    ] {
+        let r = numeric_request(q, 2);
+        let [left, right] = [&a, &b].map(|doc| {
+            let wallet = Imported::import(doc).unwrap();
+            let p = evaluate(&r, &[&fixed, &wallet]);
+            compare(&r, &reference(&[&common, doc]), &p);
+            let result = p.statement.release.select.as_ref().unwrap();
+            assert_eq!(
+                result.rows,
+                [2, 3].map(|n| vec![Some(oxrdf::Literal::from(n).into())])
+            );
+            p
+        });
+        assert_eq!(left.statement.release.words, right.statement.release.words);
+        assert!(valid(&local(r.shape().unwrap()), right));
+        reject_swap(&r, left);
     }
 }
 
@@ -1172,6 +1208,7 @@ fn unknown_examples_retry_both_rows() {
                 p.statement.release.select.as_ref().unwrap().rows,
                 [vec![Some(oxrdf::Literal::from(expected).into())]]
             );
+            assert!(valid(&local(r.shape().unwrap()), p), "{q}");
         }
     }
     for key in [

@@ -811,6 +811,8 @@ impl<'a> Compiler<'a> {
             multiplicity,
             reads,
             graph: c.graph.clone(),
+            // Keep the full enclosing scope even when EXISTS does not
+            // mention it. A nested SAMPLE cannot assume a public input.
             correlation: c.outer.clone(),
         })
     }
@@ -1526,6 +1528,8 @@ impl Node {
     fn guaranteed(&self) -> Scope {
         match &self.op {
             Op::Scan(..) => self.schema.clone(),
+            // On an empty VALUES table this holds vacuously. There is
+            // no live row on which a fallback could be evaluated.
             Op::Values(rows) => self
                 .schema
                 .iter()

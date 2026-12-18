@@ -249,6 +249,7 @@ esac
             "fractional_and_iri_branches_can_order_pages",
             "projected_page_keys_use_legal_scan_terms",
             "private_cuts_respect_conjunctive_filter_constants",
+            "fixed_subject_and_trimmed_orders_reject_swapped_rows",
             "unknown_examples_retry_both_rows",
             "bound_fallbacks_keep_the_direct_matrix",
             "distinct_subject_cuts",

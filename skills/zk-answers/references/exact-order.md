@@ -15,7 +15,11 @@ birth-date sorts, repeated path endpoints and aggregates. Existing signed schema
 Use the engine's input order for direct VALUES columns. A FILTER masks
 occurrences in place even when it contains EXISTS. SAMPLE selects the
 first eligible public occurrence. A ground EXISTS can enable or disable
-the whole table. A private mask that can distinguish members refuses. GROUP_CONCAT joins the kept terms in order,
+the whole table. A private mask that can distinguish members refuses.
+Inside EXISTS the planner retains the enclosing scope even if the
+pattern does not reference it. Where that scope is nonempty, SAMPLE
+cannot use the public occurrence rule. The private rules below apply.
+GROUP_CONCAT joins the kept terms in order,
 including empty strings. DISTINCT keeps the first occurrence of each
 term. In an empty group SAMPLE, MIN and MAX are unbound. For a direct
 boolean VALUES column MIN keeps the first equal value and MAX the last.
@@ -83,12 +87,20 @@ yield different final keys in the same example. If only the second row
 has a known key, the planner retries it with the next candidate. It
 evaluates both rows again because EXISTS can observe either one.
 
-A positive FILTER conjunct comparing a variable to a constant with
-`sameTerm`, `=` or a singleton IN pins that operand. For example,
+A FILTER can fix an operand. For example,
 `FILTER(sameTerm(?x,5)) ORDER BY ?x LIMIT 1` cannot use `?x` to
-authorize a cut. Direct copies carry the restriction. For value equality
-the check tries only the written spelling. A second key can still vary.
-Other filters can leave only ties in a particular wallet.
+authorize a cut. The check recognizes `sameTerm`, `=`, IN lists of
+one repeated or single term, and matching inclusive lower and upper
+bounds within a filter. It follows constants and direct copies through
+BIND within their scope. Double negation keeps a restriction. Both
+branches of OR must imply it. For instance, `?x=5 || ?x IN (5,5)`
+fixes the key while `?x=5 || ?x=6` leaves it free.
+
+Comparisons across branches and list entries use RDF term identity.
+For value equality the check tries only the written spelling. A second
+key can still vary. Other filters can leave only ties in a particular
+wallet. These checks restrict planning examples only. Execution uses
+the original filter and all order keys.
 
 The planner checks at most 32 distinct lowered keys and 512 example rows
 per private cut. It tries direct keys first, sharing a check for repeated
@@ -114,8 +126,8 @@ When lowering BIND and ORDER BY, a constant or a variable known to be
 bound on every live row ends COALESCE. The remaining arms still undergo
 syntax, scope and selection checks. They add no page reads or comparator
 work. An optional column or a VALUES column containing UNDEF needs its
-fallback. On a guaranteed
-quantity, `COALESCE(?x,1) * 0` always sorts as zero. With an unbound
+fallback. Empty VALUES guarantees each listed column on every live row
+because there are no live rows. On a guaranteed quantity, `COALESCE(?x,1) * 0` always sorts as zero. With an unbound
 input a zero product can still distinguish an error from a number.
 Integer and decimal zero tie in numeric order but can differ inside
 `sameTerm`. An IRI compared to itself with `<` can raise a type error

@@ -101,25 +101,7 @@ fn add_examples<'a>(cells: &mut Vec<Cell>, candidates: impl Iterator<Item = &'a 
     }
 }
 
-// Only positive conjuncts restrict every surviving row. A disjunction,
-// negated test or an optional condition does not supply such a restriction.
-fn restrictions(test: &Test, pins: &mut BTreeMap<Var, usize>) {
-    let (left, right) = match test {
-        Test::And(a, b) => {
-            restrictions(a, pins);
-            restrictions(b, pins);
-            return;
-        }
-        Test::Compare(Comparison::Same | Comparison::Eq, a, b) => (a, b),
-        Test::In(a, xs) if xs.len() == 1 => (a, &xs[0]),
-        _ => return,
-    };
-    if let (Expr::Term(Atom::Var(v)), Expr::Term(Atom::Param(i)))
-    | (Expr::Term(Atom::Param(i)), Expr::Term(Atom::Var(v))) = (left, right)
-    {
-        pins.insert(*v, *i);
-    }
-}
+mod pins;
 
 // No comparison may cross example databases. A same-page EXISTS can
 // observe the other member, so retry the whole pair with a known row.
@@ -156,14 +138,14 @@ struct Key<'a> {
 }
 
 impl<'a> Key<'a> {
-    fn new(expr: &'a Expr, mut source: &'a Node) -> Option<Self> {
+    fn new(expr: &'a Expr, trace: &pins::Trace<'a>) -> Option<Self> {
         let mut pins = BTreeMap::new();
         let mut inputs = Inputs::default();
         inputs.expr(expr);
         let mut steps = vec![];
-        loop {
-            match &source.op {
-                Op::Extend(v, e, inner) => {
+        for &(node, ref fixed) in &trace.steps {
+            match &node.op {
+                Op::Extend(v, e, _) => {
                     if let Some(i) = pins.remove(v) {
                         if let Expr::Term(Atom::Var(from)) = e {
                             pins.insert(*from, i);
@@ -175,31 +157,23 @@ impl<'a> Key<'a> {
                     }
                     if inputs.vars.remove(v) {
                         inputs.expr(e);
-                        steps.push(source);
+                        steps.push(node);
                     }
-                    source = inner;
                 }
-                Op::Project(inner) => {
-                    inputs.vars.retain(|v| source.schema.contains(v));
-                    pins.retain(|v, _| source.schema.contains(v));
-                    steps.push(source);
-                    source = inner;
+                Op::Project(_) => {
+                    inputs.vars.retain(|v| node.schema.contains(v));
+                    pins.retain(|v, _| node.schema.contains(v));
+                    steps.push(node);
                 }
-                Op::Filter(test, inner) => {
-                    restrictions(test, &mut pins);
-                    source = inner;
-                }
-                Op::Distinct(_, inner) | Op::Order(_, inner) | Op::Slice(_, _, _, inner) => {
-                    source = inner
-                }
-                _ => break,
+                Op::Filter(..) => pins.extend(fixed),
+                _ => return None,
             }
         }
         pins.retain(|v, _| inputs.vars.contains(v));
         Some(Self {
             expr,
             steps,
-            source,
+            source: trace.source,
             inputs,
             pins,
         })
@@ -460,6 +434,7 @@ impl Node {
         let reason = "private slice ORDER BY key variation not established";
         // This order is for public examples only. The execution comparator
         // still evaluates every original key, direction and tie in order.
+        let trace = pins::Trace::new(input, params);
         let mut seen = Vec::new();
         let mut checks = Vec::new();
         for (expr, _) in keys {
@@ -470,7 +445,7 @@ impl Node {
                 return Err("private slice ORDER BY distinct key budget exceeded");
             }
             seen.push(expr);
-            if let Some(key) = Key::new(expr, input) {
+            if let Some(key) = Key::new(expr, &trace) {
                 checks.push(key);
             }
         }
