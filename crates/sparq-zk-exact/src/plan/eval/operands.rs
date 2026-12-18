@@ -101,6 +101,7 @@ fn add_examples<'a>(cells: &mut Vec<Cell>, candidates: impl Iterator<Item = &'a 
     }
 }
 
+mod identity;
 mod pins;
 
 // No comparison may cross example databases. A same-page EXISTS can
@@ -109,6 +110,7 @@ enum Variation {
     Different,
     KeepFirst,
     KeepSecond,
+    Neither,
 }
 
 // The limit covers all attempted keys together, including VALUES.
@@ -134,26 +136,20 @@ struct Key<'a> {
     steps: Vec<&'a Node>,
     source: &'a Node,
     inputs: Inputs,
-    pins: BTreeMap<Var, usize>,
+    pins: &'a BTreeMap<Var, pins::Pin>,
 }
 
 impl<'a> Key<'a> {
-    fn new(expr: &'a Expr, trace: &pins::Trace<'a>) -> Option<Self> {
-        let mut pins = BTreeMap::new();
+    fn new(expr: &'a Expr, trace: &'a pins::Trace<'a>) -> Option<Self> {
         let mut inputs = Inputs::default();
         inputs.expr(expr);
         let mut steps = vec![];
-        for &(node, ref fixed) in &trace.steps {
+        for &(node, blocked) in &trace.steps {
             match &node.op {
                 Op::Extend(v, e, _) => {
-                    if let Some(i) = pins.remove(v) {
-                        if let Expr::Term(Atom::Var(from)) = e {
-                            pins.insert(*from, i);
-                        } else if inputs.vars.contains(v) {
-                            // A fixed computed binding cannot be inverted to
-                            // construct a legal input. Try the next key.
-                            return None;
-                        }
+                    // We cannot invert a pinned computation to build its input.
+                    if blocked && inputs.vars.contains(v) {
+                        return None;
                     }
                     if inputs.vars.remove(v) {
                         inputs.expr(e);
@@ -162,20 +158,18 @@ impl<'a> Key<'a> {
                 }
                 Op::Project(_) => {
                     inputs.vars.retain(|v| node.schema.contains(v));
-                    pins.retain(|v, _| node.schema.contains(v));
                     steps.push(node);
                 }
-                Op::Filter(..) => pins.extend(fixed),
+                Op::Filter(..) => {}
                 _ => return None,
             }
         }
-        pins.retain(|v, _| inputs.vars.contains(v));
         Some(Self {
             expr,
             steps,
             source: trace.source,
             inputs,
-            pins,
+            pins: &trace.pins,
         })
     }
 
@@ -196,7 +190,9 @@ impl<'a> Key<'a> {
             }
             _ => return None,
         }
-        source.params.extend(self.pins.values().copied());
+        source
+            .params
+            .extend(self.pins.values().map(|pin| pin.index));
         let mut cells = vec![Cell::empty(); params.len()];
         for &i in self.inputs.params.union(&source.params) {
             cells[i] = cell(params.get(i)?)?;
@@ -209,7 +205,7 @@ impl<'a> Key<'a> {
 
     fn varies(&self, db: &mut Database) -> Result<Variation> {
         let mut first = None;
-        for (i, mut row) in db
+        'rows: for (i, mut row) in db
             .eval(self.source, &Row::unit(), None)?
             .into_iter()
             .enumerate()
@@ -217,14 +213,12 @@ impl<'a> Key<'a> {
             if row.live != Bit::TRUE {
                 continue;
             }
-            // For value equality, choosing only the written RDF spelling
-            // conservatively excludes other equal numeric spellings.
-            if self
-                .pins
-                .iter()
-                .any(|(&v, &p)| row.get(v).id.value() != db.params[p].id.value())
-            {
-                continue;
+            // Even an unreferenced column constrains a joint VALUES row
+            // or the page seen by a correlated lookup.
+            for (&v, &pin) in self.pins {
+                if !pin.accepts(&row.get(v), &db.params[pin.index])? {
+                    continue 'rows;
+                }
             }
             db.unknown = Some(Scope::new());
             for node in self.steps.iter().rev() {
@@ -255,10 +249,10 @@ impl<'a> Key<'a> {
                 return Ok(Variation::Different);
             }
         }
-        Ok(if matches!(first, Some((1, _))) {
-            Variation::KeepSecond
-        } else {
-            Variation::KeepFirst
+        Ok(match first {
+            None => Variation::Neither,
+            Some((1, _)) => Variation::KeepSecond,
+            Some(_) => Variation::KeepFirst,
         })
     }
 
@@ -277,7 +271,7 @@ impl<'a> Key<'a> {
                     .map(|&i| (&params[i], &db.params[i]));
                 let fixed = |a: &Atom| match a {
                     Atom::Param(i) => Some(*i),
-                    Atom::Var(v) => self.pins.get(v).copied(),
+                    Atom::Var(v) => self.pins.get(v).map(|pin| pin.index),
                 };
                 // Bound public work even when a key contains a long IN list.
                 // An incomplete search cannot authorize a private cut.
@@ -302,8 +296,10 @@ impl<'a> Key<'a> {
                         subjects
                     }
                 };
-                let mut objects = if let Some(i) = fixed(o) {
-                    vec![db.params[i].clone()]
+                let mut objects = if let Some(pin) = o.variable().and_then(|v| self.pins.get(&v)) {
+                    pin.examples(params, db, &self.inputs)
+                } else if let Atom::Param(i) = o {
+                    vec![db.params[*i].clone()]
                 } else if account_iri(predicate, profile) {
                     iris()
                 } else if predicate == NAME {
@@ -394,7 +390,7 @@ impl<'a> Key<'a> {
                         db.pages.insert(*page, rows.into());
                         match self.varies(db) {
                             Ok(Variation::Different) => return true,
-                            Ok(Variation::KeepSecond) => first = Some(cells),
+                            Ok(Variation::KeepSecond | Variation::Neither) => first = Some(cells),
                             _ => {}
                         }
                     }
@@ -434,17 +430,18 @@ impl Node {
         let reason = "private slice ORDER BY key variation not established";
         // This order is for public examples only. The execution comparator
         // still evaluates every original key, direction and tie in order.
-        let trace = pins::Trace::new(input, params);
+        let trace = pins::Trace::new(input, params).ok_or(reason)?;
         let mut seen = Vec::new();
         let mut checks = Vec::new();
         for (expr, _) in keys {
-            if seen.contains(&expr) {
+            let identity = identity::of(expr, &trace.ids);
+            if seen.contains(&identity) {
                 continue;
             }
             if seen.len() == DISTINCT_KEYS {
                 return Err("private slice ORDER BY distinct key budget exceeded");
             }
-            seen.push(expr);
+            seen.push(identity);
             if let Some(key) = Key::new(expr, &trace) {
                 checks.push(key);
             }
@@ -525,6 +522,6 @@ fn repeated_aliases_share_example_work() {
         assert_eq!(measure(n, "(?x + 1)"), cost);
     }
     let mut trials = Trials::default();
-    assert!(trials.charge(EXAMPLE_ROWS));
+    assert!(trials.charge(512));
     assert!(!trials.charge(1));
 }

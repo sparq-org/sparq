@@ -252,6 +252,51 @@ struct Context {
     guaranteed: Scope,
     basic_minus: bool,
 }
+// Demand and a possible public sort are chosen before constructing the
+// child node. Use only transparent paths to a binding source here. The
+// lowered expression must independently simplify to the same direct copy.
+fn bound_copy<'a>(e: &'a E, input: &G) -> Option<&'a Variable> {
+    fn guaranteed(v: &Variable, g: &G) -> bool {
+        match g {
+            G::Bgp { patterns } => matches!(patterns.as_slice(), [p] if
+                matches!(&p.subject,T::Variable(x) if x==v)
+                || matches!(&p.object,T::Variable(x) if x==v)
+                || matches!(&p.predicate,N::Variable(x) if x==v)),
+            G::Values {
+                variables,
+                bindings,
+            } => variables.iter().position(|x| x == v).is_some_and(|i| {
+                bindings
+                    .iter()
+                    .all(|row| row.get(i).is_some_and(Option::is_some))
+            }),
+            G::Project { inner, variables } => variables.contains(v) && guaranteed(v, inner),
+            G::OrderBy { inner, .. }
+            | G::Filter { inner, .. }
+            | G::Slice { inner, .. }
+            | G::Distinct { inner }
+            | G::Reduced { inner } => guaranteed(v, inner),
+            G::Extend {
+                inner,
+                variable,
+                expression,
+            } => {
+                if variable == v {
+                    matches!(expression, E::Variable(from) if guaranteed(from,inner))
+                } else {
+                    guaranteed(v, inner)
+                }
+            }
+            _ => false,
+        }
+    }
+    let E::Coalesce(args) = e else { return None };
+    match args.as_slice() {
+        [E::Variable(v), _, ..] if guaranteed(v, input) => Some(v),
+        _ => None,
+    }
+}
+
 fn boolean_literal(e: &E) -> Option<bool> {
     let E::Literal(l) = e else { return None };
     boolean_value(l)
@@ -381,7 +426,16 @@ impl<'a> Compiler<'a> {
             E::Coalesce(args) if !args.is_empty() => {
                 let mut live = Vec::new();
                 for (i, arg) in args.iter().enumerate() {
-                    let value = self.expr(arg, c, n)?;
+                    // A proven direct copy has already paid for its one
+                    // emitted term above. The tail still incurs validation.
+                    let value = if i == 0
+                        && args.len() > 1
+                        && matches!(arg, E::Variable(v) if self.vars.get(v.as_str()).is_some_and(|id| c.guaranteed.contains(id)))
+                    {
+                        Expr::Term(self.atom(arg)?)
+                    } else {
+                        self.expr(arg, c, n)?
+                    };
                     let total = match &value {
                         Expr::Term(Atom::Param(_)) => true,
                         Expr::Term(Atom::Var(v)) => c.guaranteed.contains(v),
@@ -1366,7 +1420,8 @@ impl<'a> Compiler<'a> {
             } => {
                 // A direct copy preserves the consumer's cardinality or
                 // membership demand. Other expressions inspect actual rows.
-                let input = if matches!(expression, E::Variable(_)) {
+                let simplified = demand != Demand::Rows && bound_copy(expression, inner).is_some();
+                let input = if matches!(expression, E::Variable(_)) || simplified {
                     demand
                 } else {
                     Demand::Rows
@@ -1386,6 +1441,9 @@ impl<'a> Compiler<'a> {
                     },
                     a.bound,
                 )?;
+                if simplified && !matches!(arg, Expr::Term(Atom::Var(_))) {
+                    return Err(NO);
+                }
                 let bound = a.bound;
                 self.build(
                     c,
@@ -1802,6 +1860,12 @@ impl Program {
             .transpose()?;
         let is_folded = folded.is_some();
         compiler.report.public_projection = is_folded;
+        let candidate = if !is_folded && wide && names.is_some() && public_order.is_none() {
+            public::take_bound_order(&mut pattern, profile)
+        } else {
+            None
+        };
+        let public_order = public_order.or_else(|| candidate.as_ref().map(|(desc, _)| *desc));
         let existence = if wide && names.is_none() && template.is_none() {
             compiler.existence(&pattern)?
         } else {
@@ -1857,6 +1921,22 @@ impl Program {
             }
         };
         let mut output: Vec<_> = names.iter().flatten().map(|v| compiler.vars[v]).collect();
+        if let Some((_, original)) = candidate {
+            // Check the original expression on the actual child. Discarded
+            // arms still undergo syntax, selection and scope validation.
+            let Op::Project(input) = &root.op else {
+                return Err(NO);
+            };
+            let ctx = Context {
+                outer: input.schema.clone(),
+                guaranteed: input.guaranteed(),
+                ..Context::default()
+            };
+            compiler.validate_only(|c| match c.expr(&original, &ctx, 1)? {
+                Expr::Term(Atom::Var(v)) if output == [v] => Ok(()),
+                _ => Err(NO),
+            })?;
+        }
         if let Some(triples) = template {
             let mut ids = BTreeMap::new();
             let mut items = vec![];

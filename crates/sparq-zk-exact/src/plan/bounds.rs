@@ -69,6 +69,9 @@ impl Integers {
 
 #[derive(Clone, Copy, Default)]
 struct Domain {
+    // True only with positive evidence of absence. Missing analysis
+    // and the default domain must never discharge a tie.
+    unbound: bool,
     // Maximum scaled magnitude and maximum written fractional digits.
     magnitude: u128,
     // An integer operand may trigger promotion on signed overflow.
@@ -100,8 +103,16 @@ fn require(ok: bool) -> Result<()> {
     ok.then_some(()).ok_or(NO)
 }
 impl Domain {
+    fn unbound() -> Self {
+        Self {
+            unbound: true,
+            ..Self::default()
+        }
+    }
+
     fn union(self, b: Self) -> Self {
         Self {
+            unbound: self.unbound && b.unbound,
             magnitude: self.magnitude.max(b.magnitude),
             integer: match (self.integer, b.integer) {
                 (Some(x), Some(y)) => Some(x.union(y)),
@@ -185,6 +196,7 @@ impl Domain {
     }
     fn any() -> Self {
         Self {
+            unbound: false,
             magnitude: INPUT,
             integer: Some(Integers::bounded(INPUT)),
             decimal: Some(INPUT),
@@ -275,8 +287,9 @@ impl Domain {
 }
 fn merge(mut a: Domains, b: &Domains) -> Domains {
     for (&v, &d) in b {
-        let old = a.entry(v).or_default();
-        *old = old.union(d);
+        a.entry(v)
+            .and_modify(|old| *old = old.union(d))
+            .or_insert(d);
     }
     a
 }
@@ -387,7 +400,11 @@ impl Analysis<'_> {
         }
         let covered = projection.iter().all(|v| {
             vars.get(v).is_some_and(|d| {
-                (public_sort || input.projects_order_key(*v)) && !d.typed && !d.blank && !d.tagged
+                d.unbound
+                    || ((public_sort || input.projects_order_key(*v))
+                        && !d.typed
+                        && !d.blank
+                        && !d.tagged)
             })
         });
         let reason = if release.is_some() {
@@ -756,6 +773,10 @@ impl Analysis<'_> {
                     let d = out.entry(*v).or_default();
                     *d = d.union(self.atom(a, outer)?);
                 }
+                // No supplied cell in any row, including an empty table.
+                for v in &n.schema {
+                    out.entry(*v).or_insert_with(Domain::unbound);
+                }
             }
             Op::Binary(op, a, b) => {
                 if matches!(op, Binary::Minus)
@@ -810,7 +831,12 @@ impl Analysis<'_> {
                     );
                 }
             }
-            Op::Project(a) => out = self.node(a, &Domains::new(), need)?,
+            Op::Project(a) => {
+                out = self.node(a, &Domains::new(), need)?;
+                for v in n.schema.difference(&a.schema) {
+                    out.insert(*v, Domain::unbound());
+                }
+            }
             Op::Slice(start, end, scan_order, a) => {
                 // Independently validate the consumer before accepting a
                 // matrix that discards row identities.

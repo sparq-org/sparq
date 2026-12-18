@@ -16,9 +16,12 @@ Use the engine's input order for direct VALUES columns. A FILTER masks
 occurrences in place even when it contains EXISTS. SAMPLE selects the
 first eligible public occurrence. A ground EXISTS can enable or disable
 the whole table. A private mask that can distinguish members refuses.
-Inside EXISTS the planner retains the enclosing scope even if the
-pattern does not reference it. Where that scope is nonempty, SAMPLE
-cannot use the public occurrence rule. The private rules below apply.
+A retained nonempty outer scope rules out the public occurrence rule.
+An independent SELECT inside EXISTS starts a fresh scope. For example,
+`FILTER EXISTS { SELECT (SAMPLE(?x) AS ?pick) WHERE { VALUES ?x { 1 2 } } }`
+can use the public table. Replacing that table with a private scan or
+adding a per-row private lookup can distinguish members and refuses.
+The planner also checks outer variable collisions in a subquery.
 GROUP_CONCAT joins the kept terms in order,
 including empty strings. DISTINCT keeps the first occurrence of each
 term. In an empty group SAMPLE, MIN and MAX are unbound. For a direct
@@ -83,29 +86,54 @@ string part of the second budget.
 Repeated RDF terms count once. An integer and a decimal can supply
 separate examples even when their numeric ranks tie. The predicate and
 schema can rule out any of these examples. Two schema-valid rows must
-yield different final keys in the same example. If only the second row
-has a known key, the planner retries it with the next candidate. It
-evaluates both rows again because EXISTS can observe either one.
+yield different final keys in the same example. When the first row has
+no known key, try the second row with the next candidate, even if both
+were unknown together. Evaluate both again because EXISTS can observe
+either member of the pair.
 
 A FILTER can fix an operand. For example,
 `FILTER(sameTerm(?x,5)) ORDER BY ?x LIMIT 1` cannot use `?x` to
-authorize a cut. The check recognizes `sameTerm`, `=`, IN lists of
-one repeated or single term, and matching inclusive lower and upper
-bounds within a filter. It follows constants and direct copies through
-BIND within their scope. Double negation keeps a restriction. Both
-branches of OR must imply it. For instance, `?x=5 || ?x IN (5,5)`
-fixes the key while `?x=5 || ?x=6` leaves it free.
+authorize a cut. The check recognizes equality, `sameTerm`, IN lists
+with one common value and matching inclusive lower and upper bounds.
+It follows constants, direct copies and Boolean tests through BIND
+within their scope. Negation can turn a strict comparison into an
+inclusive bound. Both alternatives of OR must imply the restriction.
+For instance, `?x=5 || ?x IN (5,5.0)` fixes the numeric rank while
+`?x=5 || ?x=6` leaves it free.
 
-Comparisons across branches and list entries use RDF term identity.
-For value equality the check tries only the written spelling. A second
-key can still vary. Other filters can leave only ties in a particular
-wallet. These checks restrict planning examples only. Execution uses
-the original filter and all order keys.
+The planner keeps restrictions on all source columns, including those
+seen only through joint VALUES rows or a lookup. It combines restrictions
+through copies. For `sameTerm(?x,1) && ?x=1.0` the example must use
+integer `1` in either conjunct order. Conflicting requirements supply
+no example. A scan starts with a written representative. For a value
+restriction it tries up to four more matching key terms or numeric
+spellings. VALUES retains each qualifying spelling. Thus `?x IN (1,1)`
+can leave integer `1` and decimal `1.0` tied under `ORDER BY ?x` while
+`ORDER BY (sameTerm(?x,1))` can separate them. Resolve direct aliases
+before pairing bounds or combining alternatives, even across a projection.
+The check is syntactic. It does
+not solve arbitrary arithmetic equalities or invert computed bindings.
+Other filters can still leave only ties. The original filter and all
+keys run during execution.
 
 The planner checks at most 32 distinct lowered keys and 512 example rows
 per private cut. It tries direct keys first, sharing a check for repeated
-operands. This leaves execution order and ASC or DESC unchanged.
+operands. Repeated expressions share the check when their parameter
+slots refer to identical RDF terms. Integer `1` and decimal `1.0` remain
+distinct here. This leaves execution order and ASC or DESC unchanged.
 Exceeding either budget refuses the cut before setup.
+
+A projected variable absent from the input schema and a VALUES column
+containing only UNDEF cannot distinguish ties. Missing domain analysis
+for a potentially bound variable still refuses. Joining one all-UNDEF
+row adds no bindings or occurrences to the other input.
+
+When a first variable is guaranteed bound and COALESCE has a fallback,
+a complete single-column release can use the same public sort as the
+direct variable. A count can pass through such a copy without requesting
+unobserved inner ranks. Nullable inputs keep their fallback and a cut
+that determines DISTINCT membership still needs its ranks. The planner
+checks discarded expressions for validity, scope and selection policy.
 
 For example, `SELECT (IF(?c=<urn:food>,"Y","N") AS ?k)
 { ?s <urn:payments:category> ?c } ORDER BY ?k LIMIT 1` can use the IRI

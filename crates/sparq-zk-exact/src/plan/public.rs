@@ -289,6 +289,44 @@ pub(super) fn fold(result: &sparq_engine::QueryResult, compiler: &mut Compiler) 
     )
 }
 
+// Try the ordinary public-sort rules on the first arm only when the
+// original order is a guaranteed copy of the complete output. The caller
+// checks the full expression in its original scope after lowering.
+pub(super) fn take_bound_order(pattern: &mut G, profile: u64) -> Option<(bool, E)> {
+    let G::Project { inner, variables } = pattern else {
+        return None;
+    };
+    let G::OrderBy {
+        inner: input,
+        expression,
+    } = inner.as_ref()
+    else {
+        return None;
+    };
+    let [OrderExpression::Asc(key) | OrderExpression::Desc(key)] = expression.as_slice() else {
+        return None;
+    };
+    let [output] = variables.as_slice() else {
+        return None;
+    };
+    if bound_copy(key, input)? != output {
+        return None;
+    }
+    let original = key.clone();
+    let mut trial = G::Project {
+        inner: Box::new(G::OrderBy {
+            inner: input.clone(),
+            expression: vec![OrderExpression::Asc(E::Variable(output.clone()))],
+        }),
+        variables: variables.clone(),
+    };
+    // Eligibility does not depend on direction. Preserve the requested one.
+    let desc = matches!(expression[0], OrderExpression::Desc(_));
+    take_order(&mut trial, profile, false)?;
+    *pattern = trial;
+    Some((desc, original))
+}
+
 // A final, unsliced ORDER BY on the sole released variable needs no
 // private ordering witness. Check the complete public bag in canonical
 // tie order on both sides. Never move an order across a slice or a group.

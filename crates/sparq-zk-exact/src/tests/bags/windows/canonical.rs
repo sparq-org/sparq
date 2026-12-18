@@ -692,6 +692,17 @@ fn count_discards_ranks_but_keeps_distinct_membership() {
     let wallet = [&a, &b].map(|doc| Imported::import(doc).unwrap());
     for (dir, count) in [("ASC", 1), ("DESC", 2)] {
         let q = format!("SELECT (COUNT(*) AS ?n) {{ {{ SELECT DISTINCT ?s {{ {{ SELECT ?s ?x {{ ?s :p ?x }} ORDER BY {dir}(?x) LIMIT 2 }} }} ORDER BY ?s LIMIT 2 }} }}");
+        let copy = q
+            .replace("DISTINCT ?s", "DISTINCT (COALESCE(?s,<urn:never>) AS ?t)")
+            .replace("ORDER BY ?s LIMIT 2", "ORDER BY ?t LIMIT 2");
+        let copied = numeric_request(&copy, 2);
+        let kept = evaluate(&copied, &[&wallet[0], &wallet[1]]);
+        compare(&copied, &reference(&[&a, &b]), &kept);
+        assert_eq!(
+            kept.statement.release.select.as_ref().unwrap().rows,
+            [vec![Some(oxrdf::Literal::from(count).into())]]
+        );
+        assert!(valid(&local(copied.shape().unwrap()), kept));
         let r = numeric_request(&q, 2);
         let p = evaluate(&r, &[&wallet[0], &wallet[1]]);
         compare(&r, &reference(&[&a, &b]), &p);
@@ -1167,19 +1178,30 @@ fn fixed_subject_and_trimmed_orders_reject_swapped_rows() {
     // Both wallets have the same public page. Change the other subject
     // and its quantity without changing the shape or any released word.
     let common = issue(1, &[("a", "2", "integer"), ("a", "3", "integer")]);
-    let a = issue(2, &[("c", "4", "integer")]);
-    let b = issue(3, &[("d", "9", "integer")]);
     let fixed = Imported::import(&common).unwrap();
-    for q in [
-        "SELECT ?x { ?s :p ?x FILTER(?s IN (<urn:a>,<urn:a>)) } ORDER BY ?x LIMIT 2",
-        "SELECT ?x { ?s :p ?x } ORDER BY (COALESCE(?x,EXISTS { ?s :q ?y })) LIMIT 2",
+    for (q, quantities) in [
+        (
+            "SELECT ?x { ?s :p ?x FILTER(?s IN (<urn:a>,<urn:a>)) } ORDER BY ?x LIMIT 2",
+            ["0", "1"],
+        ),
+        (
+            "SELECT ?x { ?s :p ?x } ORDER BY (COALESCE(?x,EXISTS { ?s :q ?y })) LIMIT 2",
+            ["4", "9"],
+        ),
     ] {
+        let a = issue(2, &[("c", quantities[0], "integer")]);
+        let b = issue(3, &[("d", quantities[1], "integer")]);
         let r = numeric_request(q, 2);
         let [left, right] = [&a, &b].map(|doc| {
             let wallet = Imported::import(doc).unwrap();
             let p = evaluate(&r, &[&fixed, &wallet]);
             compare(&r, &reference(&[&common, doc]), &p);
             let result = p.statement.release.select.as_ref().unwrap();
+            if q.contains("FILTER") {
+                let unfiltered = r.query.replace("FILTER(?s IN (<urn:a>,<urn:a>))", "");
+                let plain = sparq_engine::query(&reference(&[&common, doc]), &unfiltered).unwrap();
+                assert_ne!(plain.rows, result.rows);
+            }
             assert_eq!(
                 result.rows,
                 [2, 3].map(|n| vec![Some(oxrdf::Literal::from(n).into())])
@@ -1197,7 +1219,13 @@ fn unknown_examples_retry_both_rows() {
     let doc = issue(1, &[("c", "-1", "integer"), ("d", "1", "integer")]);
     let wallet = Imported::import(&doc).unwrap();
     let graph = reference(&[&doc]);
-    for guard in ["?x=0", "?x=1", "?s=<urn:a>", "?s=<urn:b>"] {
+    for guard in [
+        "?x=0",
+        "?x=1",
+        "?s=<urn:a>",
+        "?s=<urn:b>",
+        "EXISTS { ?t :p 0 }",
+    ] {
         let key = format!("IF({guard},IF(EXISTS {{ ?s :q ?y }},5,6),?x)");
         for (cut, expected) in [("LIMIT 1", -1), ("OFFSET 1", 1)] {
             let q = format!("SELECT ?x {{ ?s :p ?x }} ORDER BY ({key}) {cut}");
@@ -1259,4 +1287,207 @@ fn bound_fallbacks_keep_the_direct_matrix() {
         let p = evaluate(&r, &[&wallet]);
         compare(&r, &graph, &p);
     }
+}
+
+#[test]
+fn restricted_pages_keep_the_varying_branch() {
+    let peers = issue(3, &[("a", "1", "integer"), ("b", "1.0", "decimal")]);
+    let both = Imported::import(&peers).unwrap();
+    let graph = reference(&[&peers]);
+    for source in [
+        "?s :p ?x",
+        "VALUES (?s ?x) { (<urn:a> 1) (<urn:b> 1.0) } FILTER EXISTS { ?s :p ?n }",
+    ] {
+        for (cut, expected) in [("LIMIT 1", "urn:b"), ("OFFSET 1", "urn:a")] {
+            let q = format!(
+                "SELECT ?s {{ {source} FILTER(?x IN (1,1)) }} ORDER BY (sameTerm(?x,1)) {cut}"
+            );
+            let r = numeric_request(&q, 1);
+            let p = evaluate(&r, &[&both]);
+            compare(&r, &graph, &p);
+            assert_eq!(
+                p.statement.release.select.as_ref().unwrap().rows,
+                [vec![Some(Term::from(
+                    oxrdf::NamedNode::new(expected).unwrap()
+                ))]]
+            );
+            assert!(valid(&local(r.shape().unwrap()), p));
+        }
+    }
+    let doc = issue(1, &[("a", "1", "integer"), ("b", "1", "integer")]);
+    let extra = numeric_facts(concat!(
+        "<urn:b> <urn:payments:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        "<urn:c> <urn:payments:q> \"9\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        "<urn:a> <urn:payments:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+    ));
+    let other_wallet = Imported::import(&extra).unwrap();
+    let repeated = format!(
+        "SELECT ?s {{ ?s :p ?x FILTER(?x IN (1,1.0)) }} ORDER BY {}DESC(?s)",
+        "(?x+1) ".repeat(33)
+    );
+    let wallet = Imported::import(&doc).unwrap();
+    let graph = reference(&[&doc]);
+    for query in [
+        repeated.as_str(),
+        "SELECT ?s { ?s :p ?x FILTER(sameTerm(?x,1) && ?x IN (1.0,1.0)) } ORDER BY (sameTerm(?x,1) && ?s=<urn:a>)",
+        "SELECT ?s { ?s :p ?x FILTER(sameTerm(?x,1) && ?x=1.0) } ORDER BY (IF(sameTerm(?x,1),IF(?s=<urn:a>,2,1),0))",
+        "SELECT ?s { ?s :p ?x BIND(?x AS ?y) FILTER(?x=1.0 && sameTerm(?y,1)) } ORDER BY (IF(sameTerm(?x,1),IF(?s=<urn:a>,2,1),0))",
+        "SELECT ?s { ?s :p ?x FILTER(sameTerm(?x,1)) } ORDER BY (EXISTS { ?s :p 1 }) DESC(?s)",
+        "SELECT ?s { VALUES (?x ?s ?k) { (1 <urn:a> 0) (1 <urn:b> 0) (2 <urn:c> 1) } FILTER(?x=1) FILTER EXISTS { ?s :p ?n } } ORDER BY ?k DESC(?s)",
+    ] {
+        for (cut, subject, other) in [("LIMIT 1","urn:b","urn:a"),("OFFSET 1","urn:a","urn:b")] {
+            let r = numeric_request(&format!("{query} {cut}"), 1);
+            let p = evaluate(&r, &[&wallet]);
+            compare(&r, &graph, &p);
+            let mut result = p.statement.release.select.clone().unwrap();
+            let iri = |s| Some(Term::from(oxrdf::NamedNode::new(s).unwrap()));
+            assert_eq!(result.rows, [vec![iri(subject)]]);
+            let t = local(r.shape().unwrap());
+            assert!(valid(&t, p.clone()));
+            if cut == "LIMIT 1" {
+                let second = evaluate(&r, &[&other_wallet]);
+                compare(&r, &reference(&[&extra]), &second);
+                assert_eq!(p.statement.release.words,second.statement.release.words);
+                assert!(valid(&t, second));
+            }
+            result.rows[0][0] = iri(other);
+            assert!(!valid(&t, repack(&p, result)), "{}", r.query);
+        }
+    }
+}
+
+#[test]
+fn unbound_columns_are_identical_on_ties() {
+    let account = numeric_facts(
+        "<urn:a> <urn:payments:account> <urn:x> .\n<urn:b> <urn:payments:account> <urn:y> .\n",
+    );
+    let category = payments(1, 3);
+    for (doc, base, subjects) in [
+        (
+            &account,
+            numeric_request("SELECT ?s ?unused { ?s :account ?x } ORDER BY ?s", 1),
+            ["urn:a", "urn:b"],
+        ),
+        (
+            &category,
+            req(
+                "SELECT ?s ?unused { VALUES ?unused { UNDEF } ?s :category ?x } ORDER BY ?s",
+                1,
+            ),
+            ["urn:s0", "urn:s1"],
+        ),
+    ] {
+        let wallet = Imported::import(doc).unwrap();
+        let graph = reference(&[doc]);
+        let rows =
+            subjects.map(|s| vec![Some(Term::from(oxrdf::NamedNode::new(s).unwrap())), None]);
+        for (suffix, range) in [("", 0..2), (" LIMIT 1", 0..1), (" OFFSET 1", 1..2)] {
+            let mut r = base.clone();
+            r.query.push_str(suffix);
+            let p = evaluate(&r, &[&wallet]);
+            compare(&r, &graph, &p);
+            let mut result = p.statement.release.select.clone().unwrap();
+            assert_eq!(result.rows, rows[range]);
+            let t = local(r.shape().unwrap());
+            assert!(valid(&t, p.clone()));
+            result.rows[0][1] = result.rows[0][0].clone();
+            assert!(!valid(&t, repack(&p, result)));
+            if suffix.is_empty() {
+                reject_swap(&r, p);
+            }
+        }
+    }
+}
+
+#[test]
+fn sample_subquery_starts_with_its_own_scope() {
+    let query = |body: &str| {
+        numeric_request(&format!(
+        "SELECT ?s {{ ?s :p ?v FILTER EXISTS {{ {{ SELECT (SAMPLE(?x) AS ?pick) WHERE {{ {body} }} }} FILTER(?pick=1) }} }}"
+    ), 1)
+    };
+    let doc = issue(1, &[("a", "7", "integer")]);
+    let wallet = Imported::import(&doc).unwrap();
+    for (values, expected) in [("1 2", 1), ("2 1", 0)] {
+        let r = query(&format!("VALUES ?x {{ {values} }}"));
+        let p = evaluate(&r, &[&wallet]);
+        compare(&r, &reference(&[&doc]), &p);
+        assert_eq!(
+            p.statement.release.select.as_ref().unwrap().rows.len(),
+            expected
+        );
+        assert!(valid(&local(r.shape().unwrap()), p));
+    }
+    let collision = query("VALUES ?x { 1 2 }");
+    let mut conflict = collision.clone();
+    conflict.query = collision.query.replace("?x", "?v");
+    assert!(matches!(conflict.shape(), Err(Error::UnsupportedQuery)));
+    for body in ["?t :q ?x", "VALUES ?x { 1 2 } FILTER EXISTS { ?t :q ?x }"] {
+        consumers::refuse(&query(body), "SAMPLE may distinguish private members");
+    }
+}
+
+#[test]
+fn bound_copies_share_public_sort_and_count_demand() {
+    let doc = columns::issue_for(
+        columns::WIDE_SCHEMA,
+        &(licence(1, &[], false).document
+            + "<urn:b> <https://schema.org/name> \"A second long name\" .\n"),
+        &issuer(1).method,
+        &keypair_from_seed(&[1; 32]),
+        [5; 32],
+        Default::default(),
+    )
+    .unwrap();
+    let wallet = Imported::import(&doc).unwrap();
+    let name = |order: &str| {
+        let mut r = req(
+            &format!("SELECT ?v {{ ?s <https://schema.org/name> ?v }} ORDER BY {order}"),
+            1,
+        );
+        for issuer in &mut r.issuers {
+            issuer.schema = columns::WIDE_SCHEMA;
+        }
+        r
+    };
+    for dir in ["ASC", "DESC"] {
+        let plain = name(&format!("{dir}(?v)"));
+        let r = name(&format!(r#"{dir}(COALESCE(?v,""))"#));
+        let p = evaluate(&r, &[&wallet]);
+        compare(&r, &reference(&[&doc]), &p);
+        assert_eq!(p.statement.release.select.as_ref().unwrap().rows.len(), 2);
+        assert_eq!(
+            local(r.shape().unwrap()).digest(),
+            local(plain.shape().unwrap()).digest()
+        );
+        reject_swap(&r, p);
+    }
+    assert!(name("(COALESCE(?v,RAND()))").shape().is_err());
+    let lookup = name("(COALESCE(?v, EXISTS { ?s :q ?y }))").shape().unwrap();
+    assert!(lookup.program.as_ref().unwrap().requires_selection);
+
+    let count = |expr: &str| {
+        numeric_request(
+        &format!("SELECT (COUNT(*) AS ?n) {{ {{ SELECT ({expr} AS ?t) {{ {{ SELECT ?s ?x {{ ?s :p ?x }} ORDER BY ABS(?x) LIMIT 1 }} }} }} }}"),4
+    )
+    };
+    let direct = count("?s");
+    let simplified = count("COALESCE(?s,<urn:never>)");
+    let report = direct.explain();
+    let other = simplified.explain();
+    assert_eq!(report.first_failure, None);
+    assert_eq!(other.first_failure, None);
+    assert_eq!(report.comparison_bits, 15);
+    assert_eq!(report.comparison_bits, other.comparison_bits);
+    assert_eq!(report.work, other.work);
+    assert_eq!(
+        local(direct.shape().unwrap()).digest(),
+        local(simplified.shape().unwrap()).digest()
+    );
+    assert!(count("COALESCE(?s,RAND())").shape().is_err());
+    let doc = issue(1, &[("s", "2", "integer"), ("t", "3", "integer")]);
+    let wallet = Imported::import(&doc).unwrap();
+    let p = evaluate(&simplified, &[&wallet]);
+    compare(&simplified, &reference(&[&doc]), &p);
+    assert!(valid(&local(simplified.shape().unwrap()), p));
 }
