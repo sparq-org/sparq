@@ -465,8 +465,7 @@ test('SparqlJsonRowsParser decodes complete batches and falls back on split rows
   assert.deepEqual(parser.push(doc.slice(ends[3])), rows.slice(4));
   parse.mock.restore();
   assert.deepEqual(parse.mock.calls.map(c => c.arguments[0]), [
-    JSON.stringify(rows.slice(0, 2)), JSON.stringify(rows[2].o.value),
-    JSON.stringify([rows[3]]), JSON.stringify([rows[4]]),
+    JSON.stringify(rows[2].o.value), JSON.stringify([rows[3]]),
   ]);
 
   // A syntactically valid JSON array can still contain non-row values.
@@ -499,7 +498,7 @@ test('SparqlJsonRowsParser decodes simple terms directly and declines other JSON
   assert.equal(parse.mock.callCount(), 0);
   // Decline a complex row after a valid prefix, then resume at the next chunk.
   const general = [
-    {},
+    { o: { type: 'typed-literal', value: 'a', datatype: 'urn:t' } },
     { s: { type: 'literal', value: 'escape " \\ \n', datatype: 'urn:t"u' }, o: iri },
     { o: { ...iri, 'xml:lang': 'fr' } },
     { o: { ...plain, 'xml:lang': 'fr', 'its:dir': 'unknown' } },
@@ -616,6 +615,35 @@ function checkFallback(t, doc, suffix) {
   assert.deepEqual(result, JSON.parse(doc).results.bindings);
   assert.deepEqual(parsed, suffix ? [suffix] : []);
 }
+
+test('empty bindings preserve multiplicity and let nonempty rows share a layout', (t) => {
+  const bound = Array.from({ length: 140 }, (_, i) => ({
+    s: { type: 'uri', value: 'urn:' + i },
+    o: { type: 'literal', value: String(i), 'xml:lang': 'en' },
+  }));
+  for (const start of [0, 1, 5, 139, 140]) {
+    const rows = bound.slice();
+    rows.splice(start, 0, {}, {}, {});
+    const { result, matches } = parseCompactBatch(t, rows);
+    assert.notEqual(result[start], result[start + 1]);
+    assert.ok(matches < bound.length, 'discover the layout even after leading empty bindings');
+    const sizes = rdfRowsParser((_, size) => size).push(bindingsDoc(rows));
+    assert.deepEqual(sizes, rows.map(row => Object.keys(row).length));
+  }
+  const empty = Array.from({ length: 2000 }, () => ({}));
+  parseCompactBatch(t, empty);
+  const afterEmpty = parseCompactBatch(t, [...empty, ...bound]);
+  assert.ok(afterEmpty.matches < bound.length, 'a run of empty rows must not establish a zero-field layout');
+  const suffix = [{ x: { type: 'typed-literal', value: 't' } }, {}, bound[0]];
+  checkFallback(t, bindingsDoc([...empty, ...bound, {}, ...suffix]), JSON.stringify(suffix));
+  for (const [bad, error] of [
+    ['{}x{}', /unexpected .* in bindings array/],
+    ['{"x":{"type":"uri","value":"a"},}', SyntaxError],
+  ]) {
+    const doc = bindingsDoc([{}, {}]).replace('{},{}', bad);
+    assert.throws(() => new SparqlJsonRowsParser().push(doc), error);
+  }
+});
 
 test('compact language literals reuse only the exact tag and direction of a repeated field', (t) => {
   const plain = { type: 'literal', value: 'نص' };

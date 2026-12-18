@@ -93,7 +93,7 @@ interface CompactField {
   annotation: LiteralAnnotation | undefined | null;
   pattern: RegExp;
   captures: number;
-  // Row zero establishes the layout, so it cannot be a kind mismatch.
+  // A kind mismatch requires a preceding row, so zero is a safe sentinel.
   lastKindChange: number;
 }
 
@@ -154,6 +154,7 @@ function parseRowBatch<T, Row>(
   const maxLayout = 1024;
   const groupSize = 4;
   const layout: CompactField[] = [];
+  let discoveringLayout = true;
   let repeated: RegExp | undefined;
   const rows: (Row | JsonRow)[] = [];
   batch: while (compact && buf[start] === '{') {
@@ -161,11 +162,14 @@ function parseRowBatch<T, Row>(
     let i = start + 1;
     let matching = true;
     let size = 0;
+    // An all-unbound solution still contributes one row. Keep the layout
+    // of the surrounding rows and validate its delimiter as usual.
+    const empty = buf[i] === '}';
     if (repeated) repeated.lastIndex = i;
-    const values = repeated?.exec(buf);
+    const values = empty ? undefined : repeated?.exec(buf);
     if (values) {
       i += values[0].length;
-    } else for (;;) {
+    } else if (!empty) for (;;) {
       const known = matching && size < layout.length ? layout[size] : undefined;
       if (known) known.pattern.lastIndex = i;
       const captured = known?.pattern.exec(buf);
@@ -195,7 +199,7 @@ function parseRowBatch<T, Row>(
           const pattern = new RegExp(String.raw`"${escape(name)}":\{"type":(?:${node}|${literal})`, 'y');
           layout[size] = { name, type: null, annotation: null, pattern, captures: 6, lastKindChange: 0 };
           repeated = undefined;
-        } else if (varying || (!rows.length && i - start <= maxLayout)) {
+        } else if (varying || (discoveringLayout && i - start <= maxLayout)) {
           const suffix = varying ? COMPACT_SUFFIX : escape(match[5]!);
           const pattern = new RegExp(escape(match[1]!) + valuePattern + suffix, 'y');
           layout[size] = {
@@ -224,17 +228,18 @@ function parseRowBatch<T, Row>(
     }
     if (i === end) return rows;
 
-    // Combine checks only after two rows agree on the whole layout.
-    if (rows.length === 1 && size !== layout.length) layout.length = 0;
-    if (
-      !repeated && rows.length >= 2 && matching && size === layout.length &&
-      i - start <= maxLayout && end - i >= 4096
-    ) {
-      const fields = layout.map(col => col.pattern.source);
-      // Share a match array across adjacent rows. A short tail or any
-      // mismatch leaves the field parser at the start of the group.
-      const group = Array(groupSize).fill(fields.join(',')).join('\\},\\{');
-      repeated = new RegExp(group + '(?=\\})', 'y');
+    // Combine checks only after two nonempty rows agree on the whole layout.
+    if (!repeated && size > 0) {
+      if (discoveringLayout) {
+        discoveringLayout = false;
+        if (size !== layout.length) layout.length = 0;
+      } else if (matching && size === layout.length && i - start <= maxLayout && end - i >= 4096) {
+        const fields = layout.map(col => col.pattern.source);
+        // Share a match array across adjacent rows. A short tail or any
+        // mismatch leaves the field parser at the start of the group.
+        const group = Array(groupSize).fill(fields.join(',')).join('\\},\\{');
+        repeated = new RegExp(group + '(?=\\})', 'y');
+      }
     }
     start = i + 1;
   }

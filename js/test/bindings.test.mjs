@@ -88,15 +88,13 @@ test('SELECT builds compact RDF terms directly and converts only the general suf
   const [blank] = store.query('SELECT ?s WHERE { ?s <urn:p> ?o }');
   assert.equal(blank.get('s').termType, 'BlankNode');
   const prefix = '(<urn:a> 123) (<urn:b> 456) (UNDEF <urn:c>) (<urn:a> 123) (<urn:d> "salut"@fr) (<urn:d> "نص"@ar--rtl)';
-  const emptyRow = '(UNDEF UNDEF)';
-  for (const suffix of ['', '(<urn:d> "a\\nb"@fr)', '(<urn:d> "a\\nb")', emptyRow]) {
+  for (const suffix of ['', '(<urn:d> "a\\nb"@fr)', '(<urn:d> "a\\nb")', '(UNDEF UNDEF)']) {
     const query = `SELECT * WHERE { VALUES (?s ?o) { ${prefix} ${suffix} (<urn:e> "end") } }`;
     const json = JSON.parse(store.queryJson(query)).results.bindings;
     const expected = json.map(row => Object.entries(row).map(([name, term]) =>
       [DF.variable(name), termFromSparqlJson(term)]));
     const { result: rows, converted } = trackJsonConversions(t, () => store.query(query));
-    const fallback = suffix === emptyRow ? json.slice(6) : [];
-    assert.deepEqual(converted, fallback.flatMap(row => Object.values(row).map(term => term.value)));
+    assert.deepEqual(converted, []);
     assert.deepEqual(rows.map(row => [...row]), expected);
     assert.deepEqual(rows.map(row => row.size), expected.map(row => row.length));
     assert.deepEqual(rows[0].get('s'), DF.namedNode('urn:a'));
@@ -104,6 +102,13 @@ test('SELECT builds compact RDF terms directly and converts only the general suf
     assert.deepEqual(rows.at(-1).get('o'), DF.literal('end'));
     assert.notEqual(rows[0].get('s'), rows[3].get('s'));
   }
+
+  // A binding whose name is inherited still starts the general suffix.
+  const query = 'SELECT * WHERE { VALUES (?s ?constructor) { (<urn:a> UNDEF) (UNDEF UNDEF) (UNDEF "x") (<urn:e> UNDEF) } }';
+  const { result, converted } = trackJsonConversions(t, () => store.query(query));
+  assert.deepEqual(converted, ['x', 'urn:e']);
+  assert.equal(result[1].size, 0);
+  assert.equal(result[2].get('constructor').value, 'x');
 });
 
 test('a compact binding is ready before an unsupported term in the same chunk', async (t) => {
